@@ -294,7 +294,9 @@ public sealed partial class TasksPage
         }
         else
         {
-            lines.Add($"本次预计下载：{package.MissingBytes / 1048576d:F1} MiB；已就绪的私有运行时或组件不会重复下载。");
+            lines.Add(package.RuntimeBundled && !package.Runtime.Ready
+                ? $"MAS 后端运行时随安装包内置；本次只需下载插件 {package.MissingBytes / 1048576d:F1} MiB，已就绪组件不会重复下载。"
+                : $"本次预计下载：{package.MissingBytes / 1048576d:F1} MiB；已就绪的私有运行时或组件不会重复下载。");
             if (installed is { Ready: true } && installed.Plugin.Hash != package.Plugin.Hash)
             {
                 lines.Add($"将更新已安装的 {installed.Version}。新版本先写入独立目录并核对哈希；正在运行的任务继续使用旧版，" +

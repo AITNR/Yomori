@@ -132,6 +132,8 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 [InstallDelete]
 ; 清除旧安装包铺设的 .NET 代理目录，目标会话副本由代理部署流程迁移。
 Type: filesandordirs; Name: "{app}\agent"
+; MAS 包内组件只含运行时与清单；升级前清掉旧目录，避免残留历史插件 ZIP。
+Type: filesandordirs; Name: "{app}\mas-components"
 
 [Files]
 ; 主程序与其余文件：照旧全部覆盖（ignoreversion 是有意的 —— 界面/服务里的时间戳不可靠）。

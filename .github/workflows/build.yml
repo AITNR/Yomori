@@ -18,7 +18,7 @@ on:
   workflow_call:
     inputs:
       mas_tag:
-        description: 本次 MAS 组件归档标签；非空时下载同次运行的 mas-components 工件并写入组件清单
+        description: 本次 MAS 组件归档标签；构建会下载同次运行的 mas-components 工件、嵌入清单并内置运行时后端
         type: string
         default: ''
         required: false
@@ -111,15 +111,29 @@ jobs:
         with:
           fetch-depth: 0
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: 取回本次 MAS 组件工件
-        if: inputs.mas_tag != ''
         uses: actions/download-artifact@v4
         with:
           name: mas-components
           path: mas-assets
 
+      - name: 校验 MAS 组件归档
+        shell: pwsh
+        env:
+          MAS_TAG: ${{ inputs.mas_tag }}
+        run: |
+          $tag = $env:MAS_TAG.Trim()
+          if ($tag -cnotmatch '^[0-9A-Za-z][0-9A-Za-z._+-]{0,119}$') { throw "无效的 MAS 组件标签：$tag" }
+          python winui3/mas-host/package_runtime.py --verify-manifest mas-assets/mas-components.json --assets mas-assets --tag $tag
+          if ($LASTEXITCODE -ne 0) { throw 'MAS 组件归档校验失败' }
+          python winui3/tests/verify_mas_packaging.py
+          if ($LASTEXITCODE -ne 0) { throw 'MAS 打包静态回归失败' }
+
       - name: 嵌入本次 MAS 组件校验清单
-        if: inputs.mas_tag != ''
         shell: pwsh
         env:
           MAS_TAG: ${{ inputs.mas_tag }}
@@ -827,10 +841,6 @@ jobs:
           ./winui3/tools/Test-WinUiLogCoverageFixtures.ps1
           ./winui3/tools/Test-WinUiLogCoverage.ps1 -Check
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
       - name: 验证 MAS Worker 协议
         run: |
           python winui3/mas-host/tests/worker_protocol_check.py
@@ -1215,6 +1225,8 @@ jobs:
             '--assets', 'assets',
             # Rust 代理是默认实现，必需（package_release.py 把 --agent-rust-dir 定为 required）
             '--agent-rust-dir', 'winui3/agent-rs/target/release',
+            # 安装包只内置 MAS 运行时后端与清单；插件 ZIP 由清单标签对应的 Release 提供下载。
+            '--mas-assets', 'mas-assets',
             '--out', 'dist',
             '--name', $name,
             # 用仓库锁定依赖的许可证原文生成随包 THIRD-PARTY-NOTICES.txt。
@@ -1224,6 +1236,27 @@ jobs:
           python @argv
           if ($LASTEXITCODE -ne 0) { throw "发布包自检失败（exit $LASTEXITCODE）" }
           "zip_name=$name.zip" >> $env:GITHUB_OUTPUT
+
+      - name: 校验发布包只内置 MAS 运行时与清单
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:GITHUB_WORKSPACE 'dist/${{ steps.pack.outputs.zip_name }}'
+          if (-not (Test-Path -LiteralPath $zip -PathType Leaf)) { throw "缺少绿色版 ZIP：$zip" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $names = @($archive.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
+            foreach ($name in @('mas-components/mas-components.json', 'mas-components/mas-runtime.zip')) {
+              if (-not ($names -contains $name)) { throw "绿色版缺少内置 MAS 文件：$name" }
+            }
+            $bundledPlugins = @($names | Where-Object { $_ -match '^mas-components/auto-mas-.*\.zip$' })
+            if ($bundledPlugins.Count -gt 0) {
+              throw ("绿色版不应内置插件 ZIP：" + ($bundledPlugins -join '、'))
+            }
+          } finally {
+            $archive.Dispose()
+          }
+          Write-Host '✅ 绿色版已内置 MAS 运行时与清单，且未内置插件'
 
       # 绿色版 ZIP 之外再出一个安装版：装到 Program Files，开始菜单 + 卸载入口都有。
       # package_release.py 已经把要装的东西铺到 dist/app 了，这里直接打包它。
@@ -1321,6 +1354,15 @@ jobs:
           if (-not (Test-Path (Join-Path $env:GITHUB_WORKSPACE 'dist/app/agent-rust/Yomori.Agent.exe'))) {
             throw '安装包缺少 Rust 会话代理载荷'
           }
+          $masDir = Join-Path $env:GITHUB_WORKSPACE 'dist/app/mas-components'
+          foreach ($name in @('mas-components.json', 'mas-runtime.zip')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $masDir $name) -PathType Leaf)) {
+              throw "安装包缺少内置 MAS 文件：mas-components/$name"
+            }
+          }
+          if (@(Get-ChildItem -LiteralPath $masDir -Filter 'auto-mas-*.zip' -ErrorAction SilentlyContinue).Count -gt 0) {
+            throw '安装包不应内置 MAS 插件 ZIP'
+          }
           # UU 修复载荷必须走 dontcopy：只要它回到安装列表，占用检查就会把
           # GameViewerService 列出来，用户又被逼着停服务（= 断远控）。
           if (-not ($issLines -match 'Excludes:\s*"[^"]*uu_session_fix\.dll')) {
@@ -1414,6 +1456,14 @@ jobs:
             }
             if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "安装验证 $case 找不到 $exe" }
             if (Test-Path -LiteralPath $model) { throw "安装验证 $case 发现随包模型目录" }
+            foreach ($name in @('mas-components.json', 'mas-runtime.zip')) {
+              if (-not (Test-Path -LiteralPath (Join-Path $app "mas-components/$name") -PathType Leaf)) {
+                throw "安装验证 $case 缺少内置 MAS 文件：mas-components/$name"
+              }
+            }
+            if (@(Get-ChildItem -LiteralPath (Join-Path $app 'mas-components') -Filter 'auto-mas-*.zip' -ErrorAction SilentlyContinue).Count -gt 0) {
+              throw "安装验证 $case 不应内置 MAS 插件 ZIP"
+            }
             ./winui3/tools/stage_shared_rdp.ps1 -VerifyDir $app -Manifest 'winui3/src/Yomori.RdpNative/build/Release/shared-rdp-files.json'
           }
 

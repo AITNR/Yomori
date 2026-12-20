@@ -255,6 +255,7 @@ static void ConfigureDownloads(Dictionary<string, byte[]> assets, List<string>? 
 
 var root = Path.Combine(Path.GetTempPath(), "yomori-mas-components-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(root);
+var defaultBundledAssetRoot = MasComponents.BundledAssetRoot;
 MasComponents.ComponentRoot = root;
 MasComponents.ResetCatalogForTests();
 try
@@ -974,10 +975,99 @@ try
         "重解析点", "version-directory reparse point is rejected before execution");
     Directory.Delete(sealedPluginDirectory);
     Directory.Move(stashedVersion, sealedPluginDirectory);
+
+    var bundledRuntimeZip = Convert.FromBase64String(RuntimeZipBase64);
+    var bundledDir = Path.Combine(isolatedRoot, "bundled-runtime");
+    Directory.CreateDirectory(bundledDir);
+    File.WriteAllBytes(Path.Combine(bundledDir, "mas-runtime.zip"), bundledRuntimeZip);
+    var bundledRoot = Path.Combine(isolatedRoot, "bundled-components");
+    Directory.CreateDirectory(bundledRoot);
+    MasComponents.BundledAssetRoot = bundledDir;
+    MasComponents.ComponentRoot = bundledRoot;
+    MasComponents.ResetCatalogForTests();
+    await RefreshAsync(remote);
+    var bundledTarget = MasComponents.FindTarget(MainPackage) ??
+        throw new InvalidOperationException("bundled target missing");
+    var bundledDependency = MasComponents.FindTarget(DependencyPackage) ??
+        throw new InvalidOperationException("bundled dependency target missing");
+    Check(bundledTarget.RuntimeBundled && !bundledTarget.Runtime.Ready &&
+          bundledTarget.MissingBytes == mainZip.Length + dependencyZip.Length,
+        "bundled runtime is detected without charging its bytes as a download");
+
+    var bundledUrls = new List<string>();
+    ConfigureDownloads(downloads, bundledUrls);
+    await MasComponents.InstallAsync(bundledTarget, new UpdateNetworkSettings("none", string.Empty),
+        new NoProgress(), CancellationToken.None);
+    Check(bundledTarget.Ready && bundledDependency.Ready &&
+          File.Exists(Path.Combine(bundledRoot, "mas-runtime", RuntimeHash, "python.exe")),
+        "bundled runtime installs the same runtime directory used by later executions");
+    Check(bundledUrls.Count == 2 &&
+          bundledUrls.All(url => !url.EndsWith("/mas-runtime.zip", StringComparison.Ordinal)) &&
+          bundledUrls[0].EndsWith("/mas-catalog-v1/auto-mas-sample-dependency.zip", StringComparison.Ordinal) &&
+          bundledUrls[1].EndsWith("/mas-catalog-v1/auto-mas-sample-adapter.zip", StringComparison.Ordinal),
+        "bundled runtime skips runtime download while plugins still download in dependency order");
+
+    var corruptBundledDir = Path.Combine(isolatedRoot, "corrupt-bundled-runtime");
+    Directory.CreateDirectory(corruptBundledDir);
+    File.WriteAllBytes(Path.Combine(corruptBundledDir, "mas-runtime.zip"), new byte[RuntimeBytes]);
+    var fallbackRoot = Path.Combine(isolatedRoot, "bundled-fallback-components");
+    Directory.CreateDirectory(fallbackRoot);
+    MasComponents.BundledAssetRoot = corruptBundledDir;
+    MasComponents.ComponentRoot = fallbackRoot;
+    MasComponents.ResetCatalogForTests();
+    await RefreshAsync(remote);
+    var fallbackTarget = MasComponents.FindTarget(MainPackage) ??
+        throw new InvalidOperationException("bundled fallback target missing");
+    var fallbackUrls = new List<string>();
+    ConfigureDownloads(downloads, fallbackUrls);
+    await MasComponents.InstallAsync(fallbackTarget, new UpdateNetworkSettings("none", string.Empty),
+        new NoProgress(), CancellationToken.None);
+    Check(fallbackTarget.Ready &&
+          fallbackUrls.Count == 3 &&
+          fallbackUrls[0].EndsWith("/build-test/mas-runtime.zip", StringComparison.Ordinal),
+        "corrupted bundled runtime falls back to the trusted online runtime archive");
+
+    var remoteCopyRoot = Path.Combine(isolatedRoot, "bundled-remote-copy");
+    Directory.CreateDirectory(remoteCopyRoot);
+    MasComponents.BundledAssetRoot = bundledDir;
+    MasComponents.ComponentRoot = remoteCopyRoot;
+    MasComponents.ResetCatalogForTests();
+    await RefreshAsync(remote);
+    var bundledRemoteRuntime = Path.Combine(isolatedRoot, "bundled-remote-runtime.zip");
+    UpdateService.DownloadHandler = (_, _, _, _) =>
+        throw new InvalidOperationException("bundled runtime must not trigger a network download");
+    await MasComponents.DownloadTrustedAssetAsync(MainPackage, runtime: true, bundledRemoteRuntime,
+        new UpdateNetworkSettings("none", string.Empty), CancellationToken.None);
+    Check(File.Exists(bundledRemoteRuntime) &&
+          File.ReadAllBytes(bundledRemoteRuntime).AsSpan().SequenceEqual(bundledRuntimeZip),
+        "remote sync copies bundled runtime without a network download");
+
+    var remotePluginUrl = string.Empty;
+    UpdateService.DownloadHandler = (url, targetPath, _, _) =>
+    {
+        remotePluginUrl = url;
+        File.WriteAllBytes(targetPath, mainZip);
+        return Task.FromResult((true, string.Empty));
+    };
+    var remotePluginCopy = Path.Combine(isolatedRoot, "bundled-remote-plugin.zip");
+    await MasComponents.DownloadTrustedAssetAsync(MainPackage, runtime: false, remotePluginCopy,
+        new UpdateNetworkSettings("none", string.Empty), CancellationToken.None);
+    Check(remotePluginUrl.EndsWith("/mas-catalog-v1/auto-mas-sample-adapter.zip", StringComparison.Ordinal) &&
+          File.ReadAllBytes(remotePluginCopy).AsSpan().SequenceEqual(mainZip),
+        "remote sync still downloads plugins from the trusted release");
+
+    var linkedBundledRoot = Path.Combine(isolatedRoot, "linked-bundled-runtime");
+    Directory.CreateSymbolicLink(linkedBundledRoot, bundledDir);
+    MasComponents.BundledAssetRoot = linkedBundledRoot;
+    var bundledCandidateRejected = !MasComponents.TryGetBundledArchive(
+        bundledTarget.Runtime, out _);
+    Check(bundledCandidateRejected,
+        "bundled runtime root reparse point is rejected");
 }
 finally
 {
     MasComponents.ResetCatalogForTests();
+    MasComponents.BundledAssetRoot = defaultBundledAssetRoot;
     try
     {
         if (Directory.Exists(root)) Directory.Delete(root, recursive: true);

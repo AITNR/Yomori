@@ -834,11 +834,11 @@ public static class UpdateService
                 assetNames.Add(name);
                 var downloadUrl = GetString(asset, "browser_download_url");
 
-                if (setupUrl is null && name.EndsWith("-setup.exe", StringComparison.OrdinalIgnoreCase))
+                if (setupUrl is null && IsAppSetupAssetName(name))
                 {
                     setupUrl = downloadUrl;
                 }
-                else if (zipUrl is null && name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                else if (zipUrl is null && IsAppZipAssetName(name))
                 {
                     zipUrl = downloadUrl;
                 }
@@ -916,6 +916,18 @@ public static class UpdateService
 
         return match.Success && match.Groups.Count > 1 ? match.Groups[1].Value.Trim() : null;
     }
+
+    /// <summary>
+    /// 应用安装包只认 <c>Yomori-&lt;版本&gt;-setup.exe</c>；正式/测试 Release 还可能附带
+    /// MAS 组件 ZIP，不能用宽泛的 <c>*.zip</c> / <c>*-setup.exe</c> 规则把组件误当成应用更新包。
+    /// </summary>
+    private static bool IsAppSetupAssetName(string name) =>
+        System.Text.RegularExpressions.Regex.IsMatch(
+            name, @"^Yomori-.+-setup\.exe$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+    internal static bool IsAppZipAssetName(string name) =>
+        System.Text.RegularExpressions.Regex.IsMatch(
+            name, @"^Yomori-winui3-.+-x64\.zip$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 
     /// <summary>是不是形如 <c>2.1.0</c> / <c>2.4.1-dev.42</c> 的版本号（宽松判断，只用来挡住明显的 tag 名）。</summary>
     internal static bool LooksLikeVersion(string text)

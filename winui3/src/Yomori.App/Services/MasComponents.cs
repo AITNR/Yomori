@@ -37,6 +37,8 @@ internal static class MasComponents
     internal const string ExecutionPrivilegeInheritAdmin = "inherit-admin";
     internal const int ExecutionPolicyVersion = 1;
     private const string AdminPolicyResource = "Yomori.MasAdminPolicy";
+    private const string MasComponentsDir = "mas-components";
+    private const string RuntimeAssetName = "mas-runtime";
     private const string TrustedInstallerSidValue =
         "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
     private static readonly string[] AllModes = { "AutoProxy", "ScriptConfig", "ScriptView" };
@@ -51,6 +53,7 @@ internal static class MasComponents
     private static readonly SemaphoreSlim RefreshGate = new(1, 1);
     private static string _componentRoot = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Yomori.Components", "MAS");
+    private static string _bundledAssetRoot = Path.Combine(AppContext.BaseDirectory, MasComponentsDir);
     private static Catalog? _active;
     private static Lazy<Catalog?> _initialCatalog = new(LoadInitialCatalog, isThreadSafe: true);
 
@@ -73,6 +76,74 @@ internal static class MasComponents
 
     internal static string CatalogCachePath =>
         Path.Combine(ComponentRoot, ".catalog", "mas-catalog-v1.json");
+
+    internal static string BundledAssetRoot
+    {
+        get => Volatile.Read(ref _bundledAssetRoot);
+        set
+        {
+            if (string.IsNullOrWhiteSpace(value) || !Path.IsPathFullyQualified(value))
+                throw new ArgumentException("内置组件目录必须是绝对路径", nameof(value));
+            Volatile.Write(ref _bundledAssetRoot, Path.GetFullPath(value));
+        }
+    }
+
+    /// <summary>仅判断内置归档候选是否存在且大小匹配，供界面显示用，不在 UI 线程计算大文件哈希。</summary>
+    internal static bool HasBundledArchiveCandidate(Asset asset)
+    {
+        try
+        {
+            if (!TryResolveBundledArchivePath(asset, out var path)) return false;
+            return new FileInfo(path).Length == asset.Bytes;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+                                       ArgumentException or NotSupportedException)
+        {
+            FailureLog.Write("mas.bundled.candidate", error, level: FailureLog.Level.Warning);
+            return false;
+        }
+    }
+
+    /// <summary>完整校验安装包内置归档（大小与 SHA-256）后才允许使用。</summary>
+    internal static bool TryGetBundledArchive(Asset asset, out string path)
+    {
+        path = string.Empty;
+        try
+        {
+            if (!TryResolveBundledArchivePath(asset, out var candidate)) return false;
+            var info = new FileInfo(candidate);
+            if (info.Length != asset.Bytes || !HashMatches(candidate, asset.Hash))
+            {
+                FailureLog.Write("mas.bundled.archive-mismatch", level: FailureLog.Level.Warning);
+                return false;
+            }
+            path = candidate;
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+                                       ArgumentException or NotSupportedException)
+        {
+            FailureLog.Write("mas.bundled.archive", error, level: FailureLog.Level.Warning);
+            return false;
+        }
+    }
+
+    private static bool TryResolveBundledArchivePath(Asset asset, out string path)
+    {
+        path = string.Empty;
+        // 安装包只内置 MAS 运行时；插件无论是否存在同名文件都走在线下载。
+        if (asset is null || asset.Name != RuntimeAssetName) return false;
+        var root = Path.GetFullPath(BundledAssetRoot);
+        if (!Directory.Exists(root)) return false;
+        if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0) return false;
+        var prefix = root.EndsWith(Path.DirectorySeparatorChar) ? root : root + Path.DirectorySeparatorChar;
+        var candidate = Path.GetFullPath(Path.Combine(root, asset.Name + ".zip"));
+        if (!candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
+        if (!File.Exists(candidate)) return false;
+        if ((File.GetAttributes(candidate) & FileAttributes.ReparsePoint) != 0) return false;
+        path = candidate;
+        return true;
+    }
 
     private static (string ScriptType, MasEditorSchema Schema)? ResolveProfileSchema(string name)
     {
@@ -122,6 +193,7 @@ internal static class MasComponents
         internal bool CoreReady => Runtime.Ready && Plugin.Ready;
         internal bool Ready => MasComponents.IsPackageReady(this);
         internal long MissingBytes => MasComponents.MissingPackageBytes(this);
+        internal bool RuntimeBundled => MasComponents.HasBundledArchiveCandidate(Runtime);
         internal bool SupportsMode(string mode) => SupportedModes.Contains(mode, StringComparer.Ordinal);
     }
 
@@ -924,7 +996,7 @@ internal static class MasComponents
 
     private static long MissingPackageBytes(Package package)
     {
-        long total = package.Runtime.Ready ? 0 : package.Runtime.Bytes;
+        long total = package.Runtime.Ready || HasBundledArchiveCandidate(package.Runtime) ? 0 : package.Runtime.Bytes;
         if (!package.Plugin.Ready) total += package.Plugin.Bytes;
         if (Current is not { } catalog || package.ServicePlugins.Count == 0) return total;
         var visited = new HashSet<string>(StringComparer.Ordinal) { PackageNodeKey(package) };
@@ -2150,24 +2222,41 @@ internal static class MasComponents
         token.ThrowIfCancellationRequested();
         var temp = Path.Combine(parent, Guid.NewGuid().ToString("N"));
         var zip = temp + ".zip";
+        var downloaded = false;
         try
         {
-            status.Report($"正在下载 {label}…");
-            var progress = new Progress<double>(p => status.Report($"正在下载 {label} · {p:P0}"));
-            var url = AssetUrl(tag, asset.Name);
-            var result = await UpdateService.DownloadAsync(
-                url, zip, network, progress, token, TimeSpan.FromMinutes(30), asset.Hash,
-                readIdleTimeout: TimeSpan.FromSeconds(90), mirrorDelivery: false).ConfigureAwait(false);
-            token.ThrowIfCancellationRequested();
-            if (!result.Ok) throw new IOException(result.Message);
-            if (!File.Exists(zip) || new FileInfo(zip).Length != asset.Bytes)
-                throw new InvalidDataException("组件文件大小不匹配");
-            if (!HashMatches(zip, asset.Hash))
-                throw new InvalidDataException("组件文件哈希不匹配");
+            string archivePath;
+            var (hasBundled, bundled) = await Task.Run(() =>
+            {
+                var ok = TryGetBundledArchive(asset, out var path);
+                return (ok, path);
+            }, token).ConfigureAwait(false);
+            if (hasBundled)
+            {
+                status.Report($"正在安装内置 {label}…");
+                archivePath = bundled;
+            }
+            else
+            {
+                downloaded = true;
+                status.Report($"正在下载 {label}…");
+                var progress = new Progress<double>(p => status.Report($"正在下载 {label} · {p:P0}"));
+                var url = AssetUrl(tag, asset.Name);
+                var result = await UpdateService.DownloadAsync(
+                    url, zip, network, progress, token, TimeSpan.FromMinutes(30), asset.Hash,
+                    readIdleTimeout: TimeSpan.FromSeconds(90), mirrorDelivery: false).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                if (!result.Ok) throw new IOException(result.Message);
+                if (!File.Exists(zip) || new FileInfo(zip).Length != asset.Bytes)
+                    throw new InvalidDataException("组件文件大小不匹配");
+                if (!HashMatches(zip, asset.Hash))
+                    throw new InvalidDataException("组件文件哈希不匹配");
+                archivePath = zip;
+            }
             status.Report($"正在解压 {label}…");
             await Task.Run(() =>
             {
-                ExtractArchive(zip, temp, token);
+                ExtractArchive(archivePath, temp, token);
                 token.ThrowIfCancellationRequested();
                 if (!File.Exists(Path.Combine(temp, asset.Entry))) throw new InvalidDataException("组件缺少入口文件");
                 if (!HasLicenseFile(temp)) throw new InvalidDataException("组件缺少许可文件");
@@ -2181,8 +2270,11 @@ internal static class MasComponents
         {
             try
             {
-                File.Delete(zip);
-                File.Delete(zip + ".part");
+                if (downloaded)
+                {
+                    File.Delete(zip);
+                    File.Delete(zip + ".part");
+                }
                 if (Directory.Exists(temp)) Directory.Delete(temp, true);
             }
             catch (Exception error) { FailureLog.Write("mas.cleanup", error); }
@@ -2297,6 +2389,30 @@ internal static class MasComponents
     {
         var (_, asset, tag) = ResolveTrustedAsset(packageName, runtime);
         if (!IsSafeTag(tag)) throw new InvalidDataException("组件发布标签包含不允许的字符");
+        token.ThrowIfCancellationRequested();
+        if (TryGetBundledArchive(asset, out var bundled))
+        {
+            try
+            {
+                File.Copy(bundled, targetPath, overwrite: true);
+                if (!File.Exists(targetPath) || new FileInfo(targetPath).Length != asset.Bytes ||
+                    !HashMatches(targetPath, asset.Hash))
+                    throw new InvalidDataException("内置组件复制后大小或哈希与受信清单不一致");
+                return;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                FailureLog.Write("mas.bundled.copy", error, level: FailureLog.Level.Warning);
+                try
+                {
+                    if (File.Exists(targetPath)) File.Delete(targetPath);
+                }
+                catch (Exception cleanupError) when (cleanupError is IOException or UnauthorizedAccessException)
+                {
+                    FailureLog.Write("mas.bundled.copy-cleanup", cleanupError, level: FailureLog.Level.Info);
+                }
+            }
+        }
         var url = AssetUrl(tag, asset.Name);
         var result = await UpdateService.DownloadAsync(url, targetPath, network, null, token,
             TimeSpan.FromMinutes(30), asset.Hash, readIdleTimeout: TimeSpan.FromSeconds(90), mirrorDelivery: false);

@@ -47,17 +47,51 @@ permissions:
   contents: read
 
 jobs:
+  prepare:
+    name: 准备发布版本标签
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - name: 归一化版本号
+        id: tag
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${VERSION#v}"
+          version="${version#V}"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+            echo "::error::版本号格式不对：$VERSION（应形如 2.1.0 或 2.1.0-rc1）"
+            exit 1
+          fi
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  mas-components:
+    name: MAS 运行环境、执行器及插件验证
+    needs: prepare
+    uses: ./.github/workflows/mas-components.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+    permissions:
+      contents: read
+
   build:
     name: 编译
+    needs: [prepare, mas-components]
     uses: ./.github/workflows/build.yml
     with:
-      version: ${{ inputs.version }}
+      mas_tag: ${{ needs.mas-components.outputs.tag }}
+      version: ${{ needs.prepare.outputs.version }}
       self_contained: ${{ inputs.self_contained }}
       retention_days: 7
 
   release:
     name: 发布 Release
-    needs: build
+    needs: [prepare, build, mas-components]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -68,6 +102,12 @@ jobs:
         with:
           name: ${{ needs.build.outputs.artifact_name }}
           path: dist
+
+      - name: 取回 MAS 组件归档
+        uses: actions/download-artifact@v4
+        with:
+          name: mas-components
+          path: mas-assets
 
       - name: 校验版本号与 tag 是否可用
         env:
@@ -129,11 +169,14 @@ jobs:
           if [ -n "$SETUP" ] && [ -f "dist/$SETUP" ]; then
             assets=("dist/$SETUP" "dist/$ZIP")
           fi
+          test -f mas-assets/mas-components.json
+          test -f mas-assets/mas-runtime.zip
+          assets+=(mas-assets/mas-runtime.zip mas-assets/auto-mas-*.zip mas-assets/mas-components.json)
 
           gh release create "v$VER" "${assets[@]}" "${args[@]}"
 
           echo "✅ 已发布 v$VER" >> "$GITHUB_STEP_SUMMARY"
-          echo "资产：$SETUP（安装版）、$ZIP（绿色版，自包含：${{ inputs.self_contained }}）" >> "$GITHUB_STEP_SUMMARY"
+          echo "资产：$SETUP（安装版）、$ZIP（绿色版，自包含：${{ inputs.self_contained }}）；另附 MAS 运行时与插件 ZIP 供按需下载" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Trigger MirrorChyanUploading
         if: ${{ !inputs.draft && !contains(needs.build.outputs.version, 'dev') }}

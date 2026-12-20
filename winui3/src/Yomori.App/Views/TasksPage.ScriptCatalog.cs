@@ -524,9 +524,12 @@ public sealed partial class TasksPage
             }
             else if (target != null)
             {
+                var missingText = target.RuntimeBundled && !target.Runtime.Ready
+                    ? $"插件需下载 {target.MissingBytes / 1048576d:F1} MiB（MAS 运行时已内置）"
+                    : $"需下载 {target.MissingBytes / 1048576d:F1} MiB";
                 prefix.Add(updateAvailable
                     ? $"已安装 {installed!.Version}，可更新到 {target.Version}"
-                    : installedReady ? $"已安装 {target.Version}" : $"需下载 {target.MissingBytes / 1048576d:F1} MiB");
+                    : installedReady ? $"已安装 {target.Version}" : missingText);
             }
             if (execution.Summary.Length > 0) prefix.Add(execution.Summary);
             if (execution.Reason.Length > 0) prefix.Add("运行限制：" + execution.Reason);

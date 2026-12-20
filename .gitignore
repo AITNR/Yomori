@@ -86,3 +86,7 @@ updates/
 
 # Isolated native dependency builds
 .native-work/
+
+# 构建阶段生成的 MAS 组件清单与归档（由 CI 的 mas-components 工作流产出）
+mas-assets/
+winui3/src/Yomori.App/mas-components.json
