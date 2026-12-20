@@ -1506,7 +1506,8 @@ async def main():
                 served.clear()
                 assert await drive(service_wire) == 0
                 assert served and served[-1]['service_plugins'] == expected_services, served
-                assert any(str(service_package / 'src') == root_path
+                expected_service_root = (service_package / 'src').resolve()
+                assert any(Path(root_path).resolve() == expected_service_root
                            for root_path in served[-1]['import_roots']), served[-1]['import_roots']
                 assert await drive(wire_for(settle_ok=False)) == 1
                 for bad_hello in ({'type': 'hello', 'version': 2, 'token': 'token'},
