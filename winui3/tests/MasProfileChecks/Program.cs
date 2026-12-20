@@ -704,7 +704,7 @@ var missingLocalizations = new List<string>();
 foreach (var pluginNode in fixedPlugins)
 {
     var plugin = pluginNode!.AsObject();
-    var module = plugin["module"]!.GetValue<string>();
+    var pluginModule = plugin["module"]!.GetValue<string>();
     var branch = plugin["branch"]!.GetValue<string>();
     if (branch == "dev") devPluginCount++;
     else if (branch == "pinned-only") pinnedOnlyPluginCount++;
@@ -724,19 +724,19 @@ foreach (var pluginNode in fixedPlugins)
             Options = options,
         };
         coverageFields++;
-        var presentation = MasEditorLocalization.Present(field, pluginId: module);
+        var presentation = MasEditorLocalization.Present(field, pluginId: pluginModule);
         var key = $"{field.Section}/{field.Group}/{field.Field}";
         if (presentation.UsedGenericTitle)
-            missingLocalizations.Add($"{module} {key} title");
+            missingLocalizations.Add($"{pluginModule} {key} title");
         if (presentation.UsedGenericGroup)
-            missingLocalizations.Add($"{module} {key} group");
+            missingLocalizations.Add($"{pluginModule} {key} group");
         if (presentation.UsedGenericDescription)
-            missingLocalizations.Add($"{module} {key} description");
+            missingLocalizations.Add($"{pluginModule} {key} description");
         foreach (var choice in presentation.Options)
         {
             coverageChoices++;
             if (choice.UsedGenericLabel)
-                missingLocalizations.Add($"{module} {key}={choice.Value} choice");
+                missingLocalizations.Add($"{pluginModule} {key}={choice.Value} choice");
         }
     }
 }
