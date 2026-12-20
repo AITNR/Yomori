@@ -977,6 +977,12 @@ try
     Directory.Move(stashedVersion, sealedPluginDirectory);
 
     var bundledRuntimeZip = Convert.FromBase64String(RuntimeZipBase64);
+    var bundledDownloads = new Dictionary<string, byte[]>
+    {
+        ["mas-runtime"] = bundledRuntimeZip,
+        [MainPackage] = mainZip,
+        [DependencyPackage] = dependencyZip,
+    };
     var bundledDir = Path.Combine(isolatedRoot, "bundled-runtime");
     Directory.CreateDirectory(bundledDir);
     File.WriteAllBytes(Path.Combine(bundledDir, "mas-runtime.zip"), bundledRuntimeZip);
@@ -995,7 +1001,7 @@ try
         "bundled runtime is detected without charging its bytes as a download");
 
     var bundledUrls = new List<string>();
-    ConfigureDownloads(downloads, bundledUrls);
+    ConfigureDownloads(bundledDownloads, bundledUrls);
     await MasComponents.InstallAsync(bundledTarget, new UpdateNetworkSettings("none", string.Empty),
         new NoProgress(), CancellationToken.None);
     Check(bundledTarget.Ready && bundledDependency.Ready &&
@@ -1019,7 +1025,7 @@ try
     var runtimeFallbackTarget = MasComponents.FindTarget(MainPackage) ??
         throw new InvalidOperationException("bundled fallback target missing");
     var fallbackUrls = new List<string>();
-    ConfigureDownloads(downloads, fallbackUrls);
+    ConfigureDownloads(bundledDownloads, fallbackUrls);
     await MasComponents.InstallAsync(runtimeFallbackTarget, new UpdateNetworkSettings("none", string.Empty),
         new NoProgress(), CancellationToken.None);
     Check(runtimeFallbackTarget.Ready &&
