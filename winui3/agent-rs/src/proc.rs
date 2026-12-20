@@ -6,7 +6,7 @@
 // 后代一律按 PID 登记，不按名字（按名字会误伤 conhost）。
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::OsStr;
+use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
@@ -30,6 +30,11 @@ const ERROR_CANCELLED: i32 = 1223;
 const ERROR_ELEVATION_REQUIRED: i32 = 740;
 const TASKKILL_WAIT_MS: u32 = 10_000;
 const TASKKILL_STOP_WAIT_MS: u32 = 1_000;
+const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION: i32 = 1;
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+pub(crate) const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0000_0800;
+pub(crate) const JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK: u32 = 0x0000_1000;
+pub(crate) const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotEntry {
@@ -125,6 +130,18 @@ unsafe extern "system" {
     fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> isize;
     fn Process32FirstW(snapshot: isize, entry: *mut ProcessEntry32W) -> i32;
     fn Process32NextW(snapshot: isize, entry: *mut ProcessEntry32W) -> i32;
+    fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> isize;
+    fn SetInformationJobObject(job: isize, class: i32, info: *mut c_void, len: u32) -> i32;
+    fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+    fn TerminateJobObject(job: isize, exit_code: u32) -> i32;
+    fn QueryInformationJobObject(
+        job: isize,
+        class: i32,
+        info: *mut c_void,
+        len: u32,
+        returned: *mut u32,
+    ) -> i32;
+    fn IsProcessInJob(process: isize, job: isize, result: *mut i32) -> i32;
     fn CloseHandle(handle: isize) -> i32;
     fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
     fn TerminateProcess(handle: isize, exit_code: u32) -> i32;
@@ -507,6 +524,227 @@ fn wait_for_taskkill(child: &mut Child, pid: u32, wait_ms: u32, report: &mut imp
     Err(format!("{message}，{cleanup}"))
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct JobBasicLimitInformation {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct IoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct JobExtendedLimitInformation {
+    basic_limit_information: JobBasicLimitInformation,
+    io_info: IoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct JobBasicAccountingInformation {
+    total_user_time: i64,
+    total_kernel_time: i64,
+    this_period_total_user_time: i64,
+    this_period_total_kernel_time: i64,
+    total_page_fault_count: u32,
+    total_processes: u32,
+    active_processes: u32,
+    total_terminated_processes: u32,
+}
+
+fn win32_error_code() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+}
+
+pub(crate) fn create_kill_on_close_job() -> Result<OwnedHandle, String> {
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+        if job == 0 || job == INVALID_HANDLE {
+            return Err(format!("CreateJobObjectW 失败（Win32 {}）", win32_error_code()));
+        }
+        let owned = OwnedHandle::from_raw_handle(job as _);
+        let mut info = JobExtendedLimitInformation::default();
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            (&mut info as *mut JobExtendedLimitInformation).cast::<c_void>(),
+            std::mem::size_of_val(&info) as u32,
+        ) == 0
+        {
+            return Err(format!(
+                "SetInformationJobObject 失败（Win32 {}）",
+                win32_error_code()
+            ));
+        }
+        Ok(owned)
+    }
+}
+
+pub(crate) fn assign_process_to_job(job: &OwnedHandle, process: isize) -> Result<(), String> {
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle() as isize, process) } == 0 {
+        Err(format!(
+            "AssignProcessToJobObject 失败（Win32 {}）",
+            win32_error_code()
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn is_process_in_job(job: &OwnedHandle, process: isize) -> Result<bool, String> {
+    let mut result = 0i32;
+    if unsafe {
+        IsProcessInJob(
+            process,
+            job.as_raw_handle() as isize,
+            &mut result,
+        )
+    } == 0
+    {
+        return Err(format!("IsProcessInJob 失败（Win32 {}）", win32_error_code()));
+    }
+    Ok(result != 0)
+}
+
+pub(crate) fn open_process_for_query(pid: u32) -> Result<isize, u32> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle == 0 || handle == INVALID_HANDLE {
+        Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(-1) as u32)
+    } else {
+        Ok(handle)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn job_limit_flags(job: &OwnedHandle) -> Result<u32, String> {
+    let mut info = JobExtendedLimitInformation::default();
+    let mut returned = 0u32;
+    if unsafe {
+        QueryInformationJobObject(
+            job.as_raw_handle() as isize,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            (&mut info as *mut JobExtendedLimitInformation).cast::<c_void>(),
+            std::mem::size_of_val(&info) as u32,
+            &mut returned,
+        )
+    } == 0
+    {
+        return Err(format!(
+            "QueryInformationJobObject 失败（Win32 {}）",
+            win32_error_code()
+        ));
+    }
+    Ok(info.basic_limit_information.limit_flags)
+}
+
+fn job_active_processes(job: isize) -> Result<u32, u32> {
+    let mut info = JobBasicAccountingInformation::default();
+    let mut returned = 0u32;
+    let ok = unsafe {
+        QueryInformationJobObject(
+            job,
+            JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+            (&mut info as *mut JobBasicAccountingInformation).cast::<c_void>(),
+            std::mem::size_of_val(&info) as u32,
+            &mut returned,
+        )
+    };
+    if ok == 0 {
+        Err(win32_error_code() as u32)
+    } else {
+        Ok(info.active_processes)
+    }
+}
+
+fn terminate_job_with(
+    job: isize,
+    pid: u32,
+    report: &mut impl FnMut(ProcessFailure),
+) -> TerminateResult {
+    if unsafe { TerminateJobObject(job, 1) } == 0 {
+        let failure = ProcessFailure::last("agent_proc_job_terminate", pid);
+        report(failure);
+        let fallback = terminate_process_tree_with(pid, report);
+        return TerminateResult {
+            ok: fallback.ok,
+            detail: format!(
+                "作业对象取消失败（Win32 {}），回退进程树回收：{}",
+                failure.code, fallback.detail
+            ),
+        };
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match job_active_processes(job) {
+            Ok(0) => {
+                return TerminateResult {
+                    ok: true,
+                    detail: format!("已通过作业对象结束整棵进程树（PID {pid}）"),
+                };
+            }
+            Ok(_) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(count) => {
+                report(ProcessFailure {
+                    event: "agent_proc_job_residual",
+                    pid,
+                    code: count as i32,
+                });
+                let fallback = terminate_process_tree_with(pid, report);
+                return TerminateResult {
+                    ok: fallback.ok,
+                    detail: format!(
+                        "作业对象仍有 {count} 个活动进程，回退进程树回收：{}",
+                        fallback.detail
+                    ),
+                };
+            }
+            Err(code) => {
+                report(ProcessFailure {
+                    event: "agent_proc_job_query",
+                    pid,
+                    code: code as i32,
+                });
+                let fallback = terminate_process_tree_with(pid, report);
+                return TerminateResult {
+                    ok: fallback.ok,
+                    detail: format!(
+                        "查询作业对象失败（Win32 {code}），回退进程树回收：{}",
+                        fallback.detail
+                    ),
+                };
+            }
+        }
+    }
+}
+
+pub(crate) fn terminate_job(job: &OwnedHandle, pid: u32) -> TerminateResult {
+    terminate_job_with(job.as_raw_handle() as isize, pid, &mut |_| {})
+}
+
 /// 五步终止整棵树。结论只来自复查，不来自 taskkill 退出码。
 pub fn terminate_process_tree(pid: u32) -> TerminateResult {
     terminate_process_tree_with(pid, &mut |_| {})
@@ -685,6 +923,7 @@ pub(crate) fn start_elevated(file: &str, arguments: &str, working_directory: &st
 pub enum ProcessOwner {
     Child(Child),
     Opened { pid: u32, handle: OwnedHandle },
+    Managed { pid: u32, handle: OwnedHandle, job: OwnedHandle },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -699,6 +938,7 @@ impl ProcessOwner {
         match self {
             ProcessOwner::Child(child) => child.id(),
             ProcessOwner::Opened { pid, .. } => *pid,
+            ProcessOwner::Managed { pid, .. } => *pid,
         }
     }
 
@@ -720,6 +960,9 @@ impl ProcessOwner {
                 })),
             },
             ProcessOwner::Opened { handle, pid } => observe_process_handle(handle.as_raw_handle() as isize, *pid),
+            ProcessOwner::Managed { handle, pid, .. } => {
+                observe_process_handle(handle.as_raw_handle() as isize, *pid)
+            }
         }
     }
 
@@ -733,11 +976,21 @@ impl ProcessOwner {
     }
 
     pub fn terminate_tree(&self) -> TerminateResult {
-        terminate_process_tree(self.pid())
+        match self {
+            ProcessOwner::Managed { pid, job, .. } => {
+                terminate_job_with(job.as_raw_handle() as isize, *pid, &mut |_| {})
+            }
+            _ => terminate_process_tree(self.pid()),
+        }
     }
 
     pub(crate) fn terminate_tree_with(&self, report: &mut impl FnMut(ProcessFailure)) -> TerminateResult {
-        terminate_process_tree_with(self.pid(), report)
+        match self {
+            ProcessOwner::Managed { pid, job, .. } => {
+                terminate_job_with(job.as_raw_handle() as isize, *pid, report)
+            }
+            _ => terminate_process_tree_with(self.pid(), report),
+        }
     }
 }
 

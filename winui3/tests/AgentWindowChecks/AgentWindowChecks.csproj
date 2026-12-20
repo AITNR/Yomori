@@ -8,6 +8,9 @@
   <ItemGroup>
     <Compile Include="..\..\src\Yomori.App\Services\AgentProtocol.cs" Link="Production\AgentProtocol.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentSessionServer.cs" Link="Production\AgentSessionServer.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\MasRemoteTransport.cs" Link="Production\MasRemoteTransport.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\MasRemoteDownloads.cs" Link="Production\MasRemoteDownloads.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\MasComponentTransport.cs" Link="Production\MasComponentTransport.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\WindowActivation.cs" Link="Production\WindowActivation.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\RdpResizePolicy.cs" Link="Production\RdpResizePolicy.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\DirectGpuReadiness.cs" Link="Production\DirectGpuReadiness.cs" />

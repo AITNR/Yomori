@@ -1,8 +1,10 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Text.Json.Serialization;
 using Yomori.Helpers;
+using Yomori.Services;
 
 namespace Yomori.Models;
 
@@ -78,6 +80,52 @@ public sealed class SubtaskConfig : ObservableObject
 /// </summary>
 public sealed class TaskConfig : ObservableObject, ICloneable
 {
+    private string? _masPlugin;
+    private string? _masProfileJson;
+
+    [JsonPropertyName("mas_plugin")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? MasPlugin
+    {
+        get => _masPlugin;
+        set => SetProperty(ref _masPlugin, string.IsNullOrWhiteSpace(value) ? null : value.Trim());
+    }
+
+    // DPAPI 加密后的 {script,users,user,plans} 正文；配置会被导出/备份，明文凭据不落盘。
+    [JsonPropertyName("mas_profile_json")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? MasProfileJson
+    {
+        get => _masProfileJson;
+        set
+        {
+            var text = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+            // Older callers may assign plaintext JSON; never keep credentials unencrypted on disk.
+            if (text is not null && text.StartsWith('{'))
+                text = MasProfile.Encrypt(MasProfile.ValidateJson(text));
+            SetProperty(ref _masProfileJson, text);
+        }
+    }
+
+    /// <summary>解密 MAS 任务配置；未配置时回落旧版 yomori-mas.json，二者都没有返回 null。</summary>
+    public string? ReadMasProfileJson()
+    {
+        if (!string.IsNullOrWhiteSpace(MasProfileJson))
+        {
+            var json = MasProfile.Decrypt(MasProfileJson!);
+            return MasProfile.ValidateJson(json);
+        }
+        return MasPlugin is null ? null : MasProfile.ReadLegacyFile(ScriptPath);
+    }
+
+    /// <summary>写入明文 JSON 并以当前 Windows 账户的 DPAPI 加密保存；null 清空。</summary>
+    public void SetMasProfileJson(string? profileJson) => MasProfileJson = string.IsNullOrWhiteSpace(profileJson)
+        ? null
+        : MasProfile.Encrypt(MasProfile.ValidateJson(profileJson));
+
+    // Bound only by the WinUI controller. Test and legacy hosts fail closed.
+    internal static Func<TaskConfig, int, int, Func<bool>, System.Threading.CancellationToken, TaskConfig>? BindMas { get; set; }
+
     [JsonPropertyName("mcp_task_id")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? McpTaskId { get; set; }
@@ -368,6 +416,30 @@ public sealed class TaskConfig : ObservableObject, ICloneable
                 OnPropertyChanged(nameof(HasScriptPath));
                 OnPropertyChanged(nameof(BadgeText));
             }
+        }
+    }
+
+    /// <summary>脚本路径变化后，把同一路径按插件声明同步到任务加密配置的脚本根字段。</summary>
+    internal void SynchronizeMasScriptRoot()
+    {
+        if (string.IsNullOrWhiteSpace(_masPlugin) || string.IsNullOrWhiteSpace(_masProfileJson)) return;
+        try
+        {
+            if (MasProfile.PluginSchemaResolver?.Invoke(_masPlugin!) is not { } resolved) return;
+            var schema = MasProfile.NormalizeSchema(resolved.ScriptType, resolved.Schema);
+            var root = MasProfile.ScriptValueFromScriptPath(_scriptPath, schema);
+            if (root is null) return;
+            var profile = MasProfile.Parse(MasProfile.ValidateJson(MasProfile.Decrypt(_masProfileJson!)),
+                resolved.ScriptType, schema);
+            var before = profile.ToJson();
+            profile.SetScriptRootPath(root);
+            var after = profile.ToJson();
+            if (after != before)
+                _masProfileJson = MasProfile.Encrypt(MasProfile.ValidateJson(after));
+        }
+        catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            FailureLog.Write("mas.profile.root-sync", error, level: FailureLog.Level.Info);
         }
     }
 

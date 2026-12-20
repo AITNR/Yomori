@@ -3,6 +3,9 @@ using System.Net.Sockets;
 using Yomori.Services;
 
 PreviewStallChecks.Run();
+MasRemoteTransportChecks.Run().GetAwaiter().GetResult();
+MasComponentTransportChecks.Run().GetAwaiter().GetResult();
+MasRemoteDownloadChecks.Run().GetAwaiter().GetResult();
 {
     static System.Text.Json.JsonElement Fields(string extra) => System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(
         "{\"channel_id\":\"a\",\"process_exe\":\"app.exe\"," + extra + "}");
@@ -194,6 +197,10 @@ try
     using var server = new AgentSessionServer(0, user, keyPath, Console.WriteLine);
     server.Start();
     using var legacy = await Connect();
+    var legacyGeneration = server.CurrentGeneration;
+    Require(legacyGeneration is not null && server.CurrentMasAccountSid(legacyGeneration) is null &&
+        server.DescribeRemoteMasRejection(legacyGeneration).Contains("版本过旧"),
+        "Old agent must be rejected for remote MAS execution");
     var absent = server.CaptureWindowAsync(processExe, deadline.Token);
     var capabilities = legacy.Expect("window_capabilities");
     Require(capabilities.ProcessExe is null, "Capability probe must use the old wire shape");
@@ -742,7 +749,16 @@ sealed class FakeAgent : IDisposable
 namespace Yomori.Models
 {
     // This check links the production TCP protocol but does not submit task commands.
-    public sealed class TaskConfig { public bool HasEnabledSubtasks => false; }
+    public sealed class TaskConfig
+    {
+        public bool HasEnabledSubtasks => false;
+        public string? MasProfileJson { get; set; }
+        public string ScriptPath { get; set; } = "";
+        public bool UseArgs { get; set; }
+        public string Args { get; set; } = "";
+        public string WaitMode { get; set; } = "";
+        public TaskConfig Clone() => (TaskConfig)MemberwiseClone();
+    }
     public sealed class RdpTaskEvent { }
     public sealed class RdpCandidateProcess { }
     internal sealed class AnalyzedTaskError { }

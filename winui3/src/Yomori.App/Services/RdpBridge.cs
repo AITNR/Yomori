@@ -240,11 +240,40 @@ public sealed class RdpBridge : IRdpChannelGateway
 
     public bool WriteCommand(RdpCommand command)
     {
+        if (command.Tasks.Any(task => task.Enabled && task.MasPlugin != null))
+        {
+            LastError = "MAS 任务需要本机实时代理连接，文件桥无法处理执行器回执。请更新代理并重新连接。";
+            FailureLog.Write("mas.file-bridge.unsupported", correlation: command.Id);
+            return false;
+        }
         try
         {
             EnsureDirectory();
             LastError = string.Empty;
-            if (!WriteAtomic(CommandPath, JsonSerializer.Serialize(command, WriteOptions), command.Id))
+            var dispatch = new RdpCommand
+            {
+                Id = command.Id,
+                CreatedAt = command.CreatedAt,
+                ControllerUser = command.ControllerUser,
+                Tasks = command.Tasks.Select(task =>
+                {
+                    // File-bridge commands are written to a shared directory. Disabled MAS
+                    // tasks and ordinary tasks may still reference an encrypted profile; strip
+                    // it from the dispatch copy only, leaving the caller's object untouched.
+                    var copy = task.Clone();
+                    copy.MasProfileJson = null;
+                    return copy;
+                }).ToList(),
+                ShutdownAfterDone = command.ShutdownAfterDone,
+                ShutdownDelaySeconds = command.ShutdownDelaySeconds,
+                EnableTimeoutScreenshot = command.EnableTimeoutScreenshot,
+                EnableLogErrorScreenshot = command.EnableLogErrorScreenshot,
+                EnableModelLogErrorScreenshot = command.EnableModelLogErrorScreenshot,
+                PreWaitDoneForOrder = command.PreWaitDoneForOrder,
+                NotifyOnTaskDone = command.NotifyOnTaskDone,
+                NotifyOnAllDone = command.NotifyOnAllDone,
+            };
+            if (!WriteAtomic(CommandPath, JsonSerializer.Serialize(dispatch, WriteOptions), command.Id))
             {
                 return false;
             }

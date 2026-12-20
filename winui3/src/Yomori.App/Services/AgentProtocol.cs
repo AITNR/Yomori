@@ -35,6 +35,20 @@ public static class AgentMessageTypes
     public const string Bye = "bye";
     public const string McpCall = "mcp_call";
     public const string McpReply = "mcp_reply";
+    public const string MasData = "mas_data";
+    public const string MasAck = "mas_ack";
+    public const string MasReady = "mas_ready";
+    public const string MasClosed = "mas_closed";
+    public const string MasComponentBegin = "mas_component_begin";
+    public const string MasComponentData = "mas_component_data";
+    public const string MasComponentAck = "mas_component_ack";
+    public const string MasComponentAbort = "mas_component_abort";
+    public const string MasComponentResult = "mas_component_result";
+    public const string MasDownloadBegin = "mas_download_begin";
+    public const string MasDownloadData = "mas_download_data";
+    public const string MasDownloadAck = "mas_download_ack";
+    public const string MasDownloadAbort = "mas_download_abort";
+    public const string MasDownloadResult = "mas_download_result";
 }
 
 public abstract class AgentFrame
@@ -95,6 +109,14 @@ public sealed class HelloFrame : AgentFrame
 
     [JsonPropertyName("supportsPause")]
     public bool SupportsPause { get; set; }
+
+    /// <summary>MAS 按任务执行能力版本。0 = 旧代理，不支持受控 Worker 拉起与清单校验；2 = 支持跨机双向执行流。</summary>
+    [JsonPropertyName("masExecutor")]
+    public int MasExecutor { get; set; }
+
+    /// <summary>代理当前账户的 SID，用于绑定跨机 MAS 执行账户。</summary>
+    [JsonPropertyName("accountSid")]
+    public string AccountSid { get; set; } = "";
 }
 
 public sealed class HelloOkFrame : AgentFrame
@@ -428,6 +450,192 @@ public sealed class McpReplyFrame : AgentFrame
     [JsonIgnore] internal bool? CleanupConfirmed { get; init; }
 }
 
+public sealed class MasDataFrame : AgentFrame
+{
+    [JsonPropertyName("executionId")]
+    public string ExecutionId { get; set; } = "";
+
+    [JsonPropertyName("seq")]
+    public long Seq { get; set; }
+
+    [JsonPropertyName("data")]
+    public string Data { get; set; } = "";
+}
+
+public sealed class MasAckFrame : AgentFrame
+{
+    [JsonPropertyName("executionId")]
+    public string ExecutionId { get; set; } = "";
+
+    [JsonPropertyName("seq")]
+    public long Seq { get; set; }
+}
+
+public sealed class MasReadyFrame : AgentFrame
+{
+    [JsonPropertyName("executionId")]
+    public string ExecutionId { get; set; } = "";
+
+    [JsonPropertyName("pid")]
+    public int Pid { get; set; }
+}
+
+public sealed class MasClosedFrame : AgentFrame
+{
+    [JsonPropertyName("executionId")]
+    public string ExecutionId { get; set; } = "";
+
+    [JsonPropertyName("reason")]
+    public string Reason { get; set; } = "";
+}
+
+public sealed class MasComponentBeginFrame : AgentFrame
+{
+    [JsonPropertyName("executionId")]
+    public string ExecutionId { get; set; } = "";
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("hash")]
+    public string Hash { get; set; } = "";
+
+    [JsonPropertyName("bytes")]
+    public long Bytes { get; set; }
+}
+
+public sealed class MasComponentDataFrame : AgentFrame
+{
+    [JsonPropertyName("executionId")]
+    public string ExecutionId { get; set; } = "";
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("seq")]
+    public long Seq { get; set; }
+
+    [JsonPropertyName("data")]
+    public string Data { get; set; } = "";
+}
+
+public sealed class MasComponentAckFrame : AgentFrame
+{
+    [JsonPropertyName("executionId")]
+    public string ExecutionId { get; set; } = "";
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("seq")]
+    public long Seq { get; set; }
+}
+
+public sealed class MasComponentAbortFrame : AgentFrame
+{
+    [JsonPropertyName("executionId")]
+    public string ExecutionId { get; set; } = "";
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("reason")]
+    public string Reason { get; set; } = "";
+}
+
+public sealed class MasComponentResultFrame : AgentFrame
+{
+    [JsonPropertyName("executionId")]
+    public string ExecutionId { get; set; } = "";
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("ok")]
+    public bool Ok { get; set; }
+
+    [JsonPropertyName("error")]
+    public string Error { get; set; } = "";
+}
+
+public sealed class MasDownloadBeginFrame : AgentFrame
+{
+    [JsonPropertyName("executionId")]
+    public string ExecutionId { get; set; } = "";
+
+    [JsonPropertyName("transferId")]
+    public string TransferId { get; set; } = "";
+
+    [JsonPropertyName("accountSid")]
+    public string AccountSid { get; set; } = "";
+
+    [JsonPropertyName("name")]
+    public string Name { get; set; } = "";
+
+    [JsonPropertyName("hash")]
+    public string Hash { get; set; } = "";
+
+    [JsonPropertyName("bytes")]
+    public long Bytes { get; set; }
+}
+
+public sealed class MasDownloadDataFrame : AgentFrame
+{
+    [JsonPropertyName("executionId")]
+    public string ExecutionId { get; set; } = "";
+
+    [JsonPropertyName("transferId")]
+    public string TransferId { get; set; } = "";
+
+    [JsonPropertyName("seq")]
+    public long Seq { get; set; }
+
+    [JsonPropertyName("data")]
+    public string Data { get; set; } = "";
+}
+
+public sealed class MasDownloadAckFrame : AgentFrame
+{
+    [JsonPropertyName("executionId")]
+    public string ExecutionId { get; set; } = "";
+
+    [JsonPropertyName("transferId")]
+    public string TransferId { get; set; } = "";
+
+    [JsonPropertyName("seq")]
+    public long Seq { get; set; }
+}
+
+public sealed class MasDownloadAbortFrame : AgentFrame
+{
+    [JsonPropertyName("executionId")]
+    public string ExecutionId { get; set; } = "";
+
+    [JsonPropertyName("transferId")]
+    public string TransferId { get; set; } = "";
+
+    [JsonPropertyName("reason")]
+    public string Reason { get; set; } = "";
+}
+
+public sealed class MasDownloadResultFrame : AgentFrame
+{
+    [JsonPropertyName("executionId")]
+    public string ExecutionId { get; set; } = "";
+
+    [JsonPropertyName("transferId")]
+    public string TransferId { get; set; } = "";
+
+    [JsonPropertyName("ok")]
+    public bool Ok { get; set; }
+
+    [JsonPropertyName("error")]
+    public string Error { get; set; } = "";
+
+    [JsonPropertyName("path")]
+    public string Path { get; set; } = "";
+}
+
 public static class AgentProtocol
 {
     /// <summary>普通帧单行上限 1 MB。</summary>
@@ -489,6 +697,8 @@ public static class AgentProtocol
                 if (!string.IsNullOrEmpty(f.ActiveCommandId)) fields["activeCommandId"] = f.ActiveCommandId;
                 fields["lastPhase"] = f.LastPhase;
                 fields["supportsPause"] = f.SupportsPause;
+                if (f.MasExecutor > 0) fields["masExecutor"] = f.MasExecutor;
+                if (!string.IsNullOrEmpty(f.AccountSid)) fields["accountSid"] = f.AccountSid;
                 break;
             case HelloOkFrame f:
                 fields["serverVersion"] = f.ServerVersion;
@@ -608,6 +818,82 @@ public static class AgentProtocol
                 if (f.WindowBinding is not null) fields["windowBinding"] = f.WindowBinding;
                 if (f.FrameTimingUs is not null) fields["frameTimingUs"] = f.FrameTimingUs;
                 break;
+            case MasDataFrame f:
+                fields["executionId"] = f.ExecutionId;
+                fields["seq"] = f.Seq;
+                fields["data"] = f.Data;
+                break;
+            case MasAckFrame f:
+                fields["executionId"] = f.ExecutionId;
+                fields["seq"] = f.Seq;
+                break;
+            case MasReadyFrame f:
+                fields["executionId"] = f.ExecutionId;
+                fields["pid"] = f.Pid;
+                break;
+            case MasClosedFrame f:
+                fields["executionId"] = f.ExecutionId;
+                fields["reason"] = f.Reason;
+                break;
+            case MasComponentBeginFrame f:
+                fields["executionId"] = f.ExecutionId;
+                fields["name"] = f.Name;
+                fields["hash"] = f.Hash;
+                fields["bytes"] = f.Bytes;
+                break;
+            case MasComponentDataFrame f:
+                fields["executionId"] = f.ExecutionId;
+                fields["name"] = f.Name;
+                fields["seq"] = f.Seq;
+                fields["data"] = f.Data;
+                break;
+            case MasComponentAckFrame f:
+                fields["executionId"] = f.ExecutionId;
+                fields["name"] = f.Name;
+                fields["seq"] = f.Seq;
+                break;
+            case MasComponentAbortFrame f:
+                fields["executionId"] = f.ExecutionId;
+                fields["name"] = f.Name;
+                fields["reason"] = f.Reason;
+                break;
+            case MasComponentResultFrame f:
+                fields["executionId"] = f.ExecutionId;
+                fields["name"] = f.Name;
+                fields["ok"] = f.Ok;
+                fields["error"] = f.Error;
+                break;
+            case MasDownloadBeginFrame f:
+                fields["executionId"] = f.ExecutionId;
+                fields["transferId"] = f.TransferId;
+                fields["accountSid"] = f.AccountSid;
+                fields["name"] = f.Name;
+                fields["hash"] = f.Hash;
+                fields["bytes"] = f.Bytes;
+                break;
+            case MasDownloadDataFrame f:
+                fields["executionId"] = f.ExecutionId;
+                fields["transferId"] = f.TransferId;
+                fields["seq"] = f.Seq;
+                fields["data"] = f.Data;
+                break;
+            case MasDownloadAckFrame f:
+                fields["executionId"] = f.ExecutionId;
+                fields["transferId"] = f.TransferId;
+                fields["seq"] = f.Seq;
+                break;
+            case MasDownloadAbortFrame f:
+                fields["executionId"] = f.ExecutionId;
+                fields["transferId"] = f.TransferId;
+                fields["reason"] = f.Reason;
+                break;
+            case MasDownloadResultFrame f:
+                fields["executionId"] = f.ExecutionId;
+                fields["transferId"] = f.TransferId;
+                fields["ok"] = f.Ok;
+                fields["error"] = f.Error;
+                fields["path"] = f.Path;
+                break;
             default:
                 throw new InvalidDataException($"未知协议帧类型：{frame.GetType().Name}");
         }
@@ -635,6 +921,20 @@ public static class AgentProtocol
         ByeFrame => AgentMessageTypes.Bye,
         McpCallFrame => AgentMessageTypes.McpCall,
         McpReplyFrame => AgentMessageTypes.McpReply,
+        MasDataFrame => AgentMessageTypes.MasData,
+        MasAckFrame => AgentMessageTypes.MasAck,
+        MasReadyFrame => AgentMessageTypes.MasReady,
+        MasClosedFrame => AgentMessageTypes.MasClosed,
+        MasComponentBeginFrame => AgentMessageTypes.MasComponentBegin,
+        MasComponentDataFrame => AgentMessageTypes.MasComponentData,
+        MasComponentAckFrame => AgentMessageTypes.MasComponentAck,
+        MasComponentAbortFrame => AgentMessageTypes.MasComponentAbort,
+        MasComponentResultFrame => AgentMessageTypes.MasComponentResult,
+        MasDownloadBeginFrame => AgentMessageTypes.MasDownloadBegin,
+        MasDownloadDataFrame => AgentMessageTypes.MasDownloadData,
+        MasDownloadAckFrame => AgentMessageTypes.MasDownloadAck,
+        MasDownloadAbortFrame => AgentMessageTypes.MasDownloadAbort,
+        MasDownloadResultFrame => AgentMessageTypes.MasDownloadResult,
         _ => throw new InvalidDataException($"未知协议帧类型：{frame.GetType().Name}"),
     };
 
@@ -666,12 +966,35 @@ public static class AgentProtocol
             AgentMessageTypes.Bye => JsonSerializer.Deserialize<ByeFrame>(line, ReadOptions)!,
             AgentMessageTypes.McpCall => JsonSerializer.Deserialize<McpCallFrame>(line, ReadOptions)!,
             AgentMessageTypes.McpReply => JsonSerializer.Deserialize<McpReplyFrame>(line, ReadOptions)!,
+            AgentMessageTypes.MasData => JsonSerializer.Deserialize<MasDataFrame>(line, ReadOptions)!,
+            AgentMessageTypes.MasAck => JsonSerializer.Deserialize<MasAckFrame>(line, ReadOptions)!,
+            AgentMessageTypes.MasReady => JsonSerializer.Deserialize<MasReadyFrame>(line, ReadOptions)!,
+            AgentMessageTypes.MasClosed => JsonSerializer.Deserialize<MasClosedFrame>(line, ReadOptions)!,
+            AgentMessageTypes.MasComponentBegin => JsonSerializer.Deserialize<MasComponentBeginFrame>(line, ReadOptions)!,
+            AgentMessageTypes.MasComponentData => JsonSerializer.Deserialize<MasComponentDataFrame>(line, ReadOptions)!,
+            AgentMessageTypes.MasComponentAck => JsonSerializer.Deserialize<MasComponentAckFrame>(line, ReadOptions)!,
+            AgentMessageTypes.MasComponentAbort => JsonSerializer.Deserialize<MasComponentAbortFrame>(line, ReadOptions)!,
+            AgentMessageTypes.MasComponentResult => JsonSerializer.Deserialize<MasComponentResultFrame>(line, ReadOptions)!,
+            AgentMessageTypes.MasDownloadBegin => JsonSerializer.Deserialize<MasDownloadBeginFrame>(line, ReadOptions)!,
+            AgentMessageTypes.MasDownloadData => JsonSerializer.Deserialize<MasDownloadDataFrame>(line, ReadOptions)!,
+            AgentMessageTypes.MasDownloadAck => JsonSerializer.Deserialize<MasDownloadAckFrame>(line, ReadOptions)!,
+            AgentMessageTypes.MasDownloadAbort => JsonSerializer.Deserialize<MasDownloadAbortFrame>(line, ReadOptions)!,
+            AgentMessageTypes.MasDownloadResult => JsonSerializer.Deserialize<MasDownloadResultFrame>(line, ReadOptions)!,
             _ => throw new InvalidDataException("未知协议消息类型"),
         };
     }
 
     public static int LimitFor(string type) =>
         type is AgentMessageTypes.Shot or AgentMessageTypes.McpReply ? MaxShotLineBytes : MaxLineBytes;
+
+    /// <summary>MAS 双向执行流内部 4 字节帧上限，与 Python Worker 和宿主保持一致。</summary>
+    public const int MaxMasFrameBytes = 32 * 1024 * 1024;
+
+    /// <summary>MAS 传输分片：每个 mas_data 帧携带的原始字节数。</summary>
+    public const int MasChunkBytes = 64 * 1024;
+
+    /// <summary>每个方向的在途分片窗口。</summary>
+    public const int MasWindow = 4;
 }
 
 /// <summary>

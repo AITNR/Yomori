@@ -1,0 +1,6052 @@
+{
+  "schemaVersion": 1,
+  "masCore": {
+    "branch": "dev",
+    "sha": "965e545425ecd26133ba7d39b5ec1dfa4ee8d007"
+  },
+  "plugins": [
+    {
+      "folder": "baah",
+      "module": "baah_adapter",
+      "scriptType": "BAAH",
+      "branch": "dev",
+      "sha": "c656d747f193d72ae70a31495c6706e37b2d25cf",
+      "fields": [
+        {
+          "section": "script",
+          "group": "Update",
+          "field": "TakeoverEnabled",
+          "kind": "bool",
+          "description": "运行前由 MAS 下载校验并安装 BAAH 官方更新包，普通下载失败后沿用当前安装"
+        },
+        {
+          "section": "script",
+          "group": "Update",
+          "field": "Channel",
+          "kind": "enum",
+          "description": "BAAH 更新通道",
+          "options": [
+            "stable",
+            "beta"
+          ]
+        },
+        {
+          "section": "script",
+          "group": "Update",
+          "field": "MirrorChyanCDK",
+          "kind": "secret",
+          "description": "BAAH Mirror 酱 CDK，留空使用全局 CDK，无 CDK 使用 GitHub"
+        },
+        {
+          "section": "script",
+          "group": "Info",
+          "field": "Name",
+          "kind": "string",
+          "description": "托管名称"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "HardTimeLimit",
+          "kind": "int",
+          "description": "单账号运行总时限（分钟），包含等待和全部重试"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "RunTimeLimit",
+          "kind": "int",
+          "description": "运行时间限制（分钟）"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "RunTimesLimit",
+          "kind": "int",
+          "description": "运行次数限制"
+        },
+        {
+          "section": "script",
+          "group": "Script",
+          "field": "BAAHPath",
+          "kind": "path",
+          "description": "BAAH 主程序路径；程序目录、配置目录与日志目录都从它派生"
+        },
+        {
+          "section": "script",
+          "group": "Script",
+          "field": "IfManageConfig",
+          "kind": "bool",
+          "description": "是否由本软件托管运行所需的关键配置项"
+        },
+        {
+          "section": "script",
+          "group": "Script",
+          "field": "PushLogEnabled",
+          "kind": "bool",
+          "description": "是否在任务报告中展示 BAAH 的任务节点详情"
+        },
+        {
+          "section": "account",
+          "group": "Info",
+          "field": "ActivityLineType",
+          "kind": "enum",
+          "description": "仅用于 MAS 活动日历提醒的服务器，不参与 BAAH 扫荡或任务编排",
+          "options": [
+            "JP",
+            "Globle",
+            "CN"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "Info",
+          "field": "ConfigName",
+          "kind": "string",
+          "description": "默认使用的 BAAH 配置文件名（BAAH_CONFIGS 目录下的文件名，不含 .json 后缀）"
+        },
+        {
+          "section": "account",
+          "group": "Info",
+          "field": "IfQuickConfig",
+          "kind": "bool",
+          "description": "兼容字段；BAAH 运行不消费此开关，运行期写入仅由配置托管开关决定"
+        },
+        {
+          "section": "account",
+          "group": "Notify",
+          "field": "ServerChanKey",
+          "kind": "secret",
+          "description": "Server 酱密钥"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "mode",
+          "kind": "enum",
+          "description": "配置来源",
+          "options": [
+            "shared",
+            "independent",
+            "native"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "if_quick_config",
+          "kind": "bool",
+          "description": "覆写常规配置"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "plan_id",
+          "kind": "string",
+          "description": "关联计划表 uid；- 表示未选"
+        }
+      ]
+    },
+    {
+      "folder": "bettergi",
+      "module": "bettergi_adapter",
+      "scriptType": "BetterGI",
+      "branch": "dev",
+      "sha": "2825e0aa622db568675c9499b4f9b7091ba138d9",
+      "fields": [
+        {
+          "section": "script",
+          "group": "Update",
+          "field": "TakeoverEnabled",
+          "kind": "bool",
+          "description": "运行前由 MAS 下载校验 BetterGI 官方安装包并静默更新，普通检查下载失败后沿用当前安装；运行期暂时屏蔽本体更新提示，结束恢复"
+        },
+        {
+          "section": "script",
+          "group": "Update",
+          "field": "Channel",
+          "kind": "enum",
+          "description": "BetterGI 正式版或公测版（上游 alpha）",
+          "options": [
+            "stable",
+            "beta"
+          ]
+        },
+        {
+          "section": "script",
+          "group": "Update",
+          "field": "MirrorChyanCDK",
+          "kind": "secret",
+          "description": "BetterGI Mirror 酱 CDK，留空使用全局 CDK，无 CDK 使用 GitHub"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "CloseOnFinish",
+          "kind": "bool",
+          "description": "任务结束后关闭游戏"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "IfAutoUpdate",
+          "kind": "bool",
+          "description": "是否在启动 BetterGI 前由 MAS 检查并接管原神客户端更新"
+        },
+        {
+          "section": "script",
+          "group": "Info",
+          "field": "Name",
+          "kind": "string",
+          "description": "托管名称"
+        },
+        {
+          "section": "script",
+          "group": "Info",
+          "field": "RootPath",
+          "kind": "path",
+          "description": "脚本根目录"
+        },
+        {
+          "section": "script",
+          "group": "Shared",
+          "field": "AutoBossStrategyName",
+          "kind": "string",
+          "description": "战斗策略（对应 BetterGI 一条龙的 AutoBossStrategyName，留空不覆盖） 默认「根据队伍自动选择」为 BetterGI 内置策略名"
+        },
+        {
+          "section": "script",
+          "group": "Shared",
+          "field": "CustomGroups",
+          "kind": "string",
+          "description": "自定义配置组列表：JSON 数组字符串，元素为 {\"name\": str, \"enabled\": bool}"
+        },
+        {
+          "section": "script",
+          "group": "Shared",
+          "field": "DailyRewardPartyName",
+          "kind": "string",
+          "description": "领取奖励队伍（对应 BetterGI 一条龙的 DailyRewardPartyName，留空不覆盖）"
+        },
+        {
+          "section": "script",
+          "group": "Shared",
+          "field": "DefaultAdvancedStrategy",
+          "kind": "string",
+          "description": "队伍配置默认项的高级策略（预留文本；不参与运行时策略解析）"
+        },
+        {
+          "section": "script",
+          "group": "Shared",
+          "field": "Groups",
+          "kind": "json",
+          "description": "一条龙要执行的内置配置组（按组名，默认全部 8 组开启）"
+        },
+        {
+          "section": "script",
+          "group": "Shared",
+          "field": "IfUseCustomGroups",
+          "kind": "bool",
+          "description": "是否管理自定义配置组（总开关；OFF 时沿 BetterGI 原生设置，自定义组原样保留）"
+        },
+        {
+          "section": "script",
+          "group": "Shared",
+          "field": "IfUseTeams",
+          "kind": "bool",
+          "description": "「队伍配置」总开关（胶囊开关）：ON 时表格内队伍参与运行时「战斗场景」选队； OFF 时数据保留但不参与匹配（通用队伍 PartyName/AutoBossStrategyName 照旧生效）。"
+        },
+        {
+          "section": "script",
+          "group": "Shared",
+          "field": "PartyName",
+          "kind": "string",
+          "description": "战斗队伍（对应 BetterGI 一条龙的通用 PartyName，留空不覆盖）"
+        },
+        {
+          "section": "script",
+          "group": "Shared",
+          "field": "Plan",
+          "kind": "string",
+          "description": "一条龙执行计划（Plan）JSON 字符串：{version, steps:[{uid,kind,name,enabled,settings}]}。 战斗 4 项（自动秘境/自动地脉花/自动幽境危战/自动首领讨伐）直连执行层时由本字段 承载其 per-任务参数；右栏对应设置仅写入本字段（不落原生一条龙配置）。"
+        },
+        {
+          "section": "script",
+          "group": "Shared",
+          "field": "Queue",
+          "kind": "string",
+          "description": "一条龙队列（可视化编排）：JSON 数组字符串，按执行顺序存储，元素为 {\"kind\": str, \"name\": str}（kind ∈ builtin/js/pathing/scriptgroup/custom， 内置组名命中时后端强制 builtin）。仅表达顺序与成员（含同名重复实例）， 行启停仍由 Groups / CustomGroups 承载；为空或非法时回退旧行为 （按副本 TaskOrder 相对顺序，不重排）。"
+        },
+        {
+          "section": "script",
+          "group": "Shared",
+          "field": "Teams",
+          "kind": "string",
+          "description": "队伍配置表：JSON 数组字符串，数组顺序即界面展示顺序（可拖拽重排），元素为 {\"name\": str, # 队伍名称（游戏内队伍名） \"strategy\": str, # 战斗策略名（留空 = 跟随通用策略 AutoBossStrategyName） \"advancedStrategy\": str, # 预留高级策略文本 \"scenes\": { # 战斗场景（可跨标签页任意叠加，空则本行不参与匹配） \"domain\": [{\"region\": str, \"domain\":"
+        },
+        {
+          "section": "script",
+          "group": "Shared",
+          "field": "UseExecutionLayer",
+          "kind": "bool",
+          "description": "是否启用「直连执行层」：战斗 4 项由 MAS 自编排 Plan 驱动（按需求恒开，预留开关）。"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "AccountSwitchMethod",
+          "kind": "enum",
+          "description": "账号切换方式（托管级，参考 MaaEnd Run.AccountSwitchMethod）： BGI = BetterGI「切换账号多模式」脚本执行（国际服请改用此方式）；MAS = MAS 侧 前台 OCR 直接操控游戏切号（官服/B服，游戏由 MAS 托管启动），官服/B服推荐。 默认值双轨：新建托管取类默认 MAS；既有托管（配置无该键）由 load 迁移固化 旧默认 BGI（见 _migrate_bgi_account_switch_default），保持升级前行为。",
+          "options": [
+            "BGI",
+            "MAS"
+          ]
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "HardTimeLimit",
+          "kind": "int",
+          "description": "单账号运行总时限（分钟），包含等待和全部重试"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "ProxyTimesLimit",
+          "kind": "int",
+          "description": "每日代理次数限制"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "RunTimeLimit",
+          "kind": "int",
+          "description": "日志超时限制"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "RunTimesLimit",
+          "kind": "int",
+          "description": "重试次数限制"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "UseAdmin",
+          "kind": "bool",
+          "description": "以管理员身份运行 MAS 时 BetterGI 也以管理员权限启动（子进程继承令牌）；MAS 未提权时以普通权限启动，并在调度日志提示。不会单独用 runas 提权 BGI——提权后的 BGI 无法被 MAS 接管（OpenProcess 拒绝访问）或可靠终止。"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "failure_replay_enabled",
+          "kind": "bool",
+          "description": "OBS 失败回放"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "name",
+          "kind": "string",
+          "description": "账号名称"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "enabled",
+          "kind": "bool",
+          "description": "是否启用"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "mode",
+          "kind": "enum",
+          "description": "base 来源（shared=托管级共享/independent=账号独立/native=原生）：shared 时任务字段写在托管的 Shared 段、副本落在 data/{script}/Default，所有 shared 账号共用一份；independent 按账号独立；native 不读写 MAS 配置",
+          "options": [
+            "shared",
+            "independent",
+            "native"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "plan_id",
+          "kind": "string",
+          "description": "关联计划表 uid；- 表示未选"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "notes",
+          "kind": "string",
+          "description": "备注"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "remained_day",
+          "kind": "int",
+          "description": "剩余天数"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "id",
+          "kind": "secret",
+          "description": "账号"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "password",
+          "kind": "secret",
+          "description": "密码"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "if_script_after_task",
+          "kind": "bool",
+          "description": "是否在任务后执行脚本"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "if_script_before_task",
+          "kind": "bool",
+          "description": "是否在任务前执行脚本"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "script_after_task",
+          "kind": "path",
+          "description": "任务后脚本路径"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "script_before_task",
+          "kind": "path",
+          "description": "任务前脚本路径"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "enabled",
+          "kind": "bool",
+          "description": "是否启用用户通知"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "if_send_mail",
+          "kind": "bool",
+          "description": "是否发送邮件通知"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "to_address",
+          "kind": "string",
+          "description": "邮件接收地址"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "if_server_chan",
+          "kind": "bool",
+          "description": "是否启用 Server 酱"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "server_chan_key",
+          "kind": "secret",
+          "description": "Server 酱推送密钥"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "if_send_drop_statistics",
+          "kind": "bool",
+          "description": "是否统计掉落（BGI「奖励识别」）：默认开启；开启后运行前强制打开奖励识别， 并把日志里的逐轮识别结果汇总进统计通知"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "if_send_statistic",
+          "kind": "bool",
+          "description": "是否发送账号统计信息"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "push_log_mode",
+          "kind": "enum",
+          "description": "任务报告节点详情的推送模式（一条龙/执行层分步表）： 关闭 = 不注入；逐条 = 逐条带回时间戳；汇总 = 按状态聚合",
+          "options": [
+            "关闭",
+            "逐条",
+            "汇总"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "OneDragon",
+          "field": "AutoBossStrategyName",
+          "kind": "string",
+          "description": "战斗策略（对应 BetterGI 一条龙的 AutoBossStrategyName，留空不覆盖） 默认「根据队伍自动选择」为 BetterGI 内置策略名"
+        },
+        {
+          "section": "account",
+          "group": "OneDragon",
+          "field": "CustomGroups",
+          "kind": "string",
+          "description": "自定义配置组列表：JSON 数组字符串，元素为 {\"name\": str, \"enabled\": bool}"
+        },
+        {
+          "section": "account",
+          "group": "OneDragon",
+          "field": "DailyRewardPartyName",
+          "kind": "string",
+          "description": "领取奖励队伍（对应 BetterGI 一条龙的 DailyRewardPartyName，留空不覆盖）"
+        },
+        {
+          "section": "account",
+          "group": "OneDragon",
+          "field": "DefaultAdvancedStrategy",
+          "kind": "string",
+          "description": "队伍配置默认项的高级策略（预留文本；不参与运行时策略解析）"
+        },
+        {
+          "section": "account",
+          "group": "OneDragon",
+          "field": "Groups",
+          "kind": "json",
+          "description": "一条龙要执行的内置配置组（按组名，默认全部 8 组开启）"
+        },
+        {
+          "section": "account",
+          "group": "OneDragon",
+          "field": "IfUseCustomGroups",
+          "kind": "bool",
+          "description": "是否管理自定义配置组（总开关；OFF 时沿 BetterGI 原生设置，自定义组原样保留）"
+        },
+        {
+          "section": "account",
+          "group": "OneDragon",
+          "field": "IfUseTeams",
+          "kind": "bool",
+          "description": "「队伍配置」总开关（胶囊开关）：ON 时表格内队伍参与运行时「战斗场景」选队； OFF 时数据保留但不参与匹配（通用队伍 PartyName/AutoBossStrategyName 照旧生效）。"
+        },
+        {
+          "section": "account",
+          "group": "OneDragon",
+          "field": "PartyName",
+          "kind": "string",
+          "description": "战斗队伍（对应 BetterGI 一条龙的通用 PartyName，留空不覆盖）"
+        },
+        {
+          "section": "account",
+          "group": "OneDragon",
+          "field": "Plan",
+          "kind": "string",
+          "description": "一条龙执行计划（Plan）JSON 字符串：{version, steps:[{uid,kind,name,enabled,settings}]}。 战斗 4 项（自动秘境/自动地脉花/自动幽境危战/自动首领讨伐）直连执行层时由本字段 承载其 per-任务参数；右栏对应设置仅写入本字段（不落原生一条龙配置）。"
+        },
+        {
+          "section": "account",
+          "group": "OneDragon",
+          "field": "Queue",
+          "kind": "string",
+          "description": "一条龙队列（可视化编排）：JSON 数组字符串，按执行顺序存储，元素为 {\"kind\": str, \"name\": str}（kind ∈ builtin/js/pathing/scriptgroup/custom， 内置组名命中时后端强制 builtin）。仅表达顺序与成员（含同名重复实例）， 行启停仍由 Groups / CustomGroups 承载；为空或非法时回退旧行为 （按副本 TaskOrder 相对顺序，不重排）。"
+        },
+        {
+          "section": "account",
+          "group": "OneDragon",
+          "field": "Teams",
+          "kind": "string",
+          "description": "队伍配置表：JSON 数组字符串，数组顺序即界面展示顺序（可拖拽重排），元素为 {\"name\": str, # 队伍名称（游戏内队伍名） \"strategy\": str, # 战斗策略名（留空 = 跟随通用策略 AutoBossStrategyName） \"advancedStrategy\": str, # 预留高级策略文本 \"scenes\": { # 战斗场景（可跨标签页任意叠加，空则本行不参与匹配） \"domain\": [{\"region\": str, \"domain\":"
+        },
+        {
+          "section": "account",
+          "group": "OneDragon",
+          "field": "UseExecutionLayer",
+          "kind": "bool",
+          "description": "是否启用「直连执行层」：战斗 4 项由 MAS 自编排 Plan 驱动（按需求恒开，预留开关）。"
+        },
+        {
+          "section": "account",
+          "group": "Switch",
+          "field": "GamePath",
+          "kind": "path",
+          "description": "游戏客户端路径（账号级覆盖，可空）：官服/B服/国际服是三个互相隔离的客户端， B站账号只能登录B服客户端。留空 = 跟随 BetterGI 全局配置的游戏路径；填写后该账号运行时由 MAS 按此路径临时拉起游戏（不修改 BetterGI 配置），实现同托管 混服账号各用各的客户端"
+        },
+        {
+          "section": "account",
+          "group": "Switch",
+          "field": "Resource",
+          "kind": "enum",
+          "description": "切换账号配置（BetterGI「切换账号多模式」脚本专项适配） 账号/密码复用 info.id / info.password（密码经 EncryptValidator 加密） 切换模式不再由账号配置，运行时按密码是否填写推断： 填密码 → 「账号+密码+OCR」，未填 → 「下拉列表」；B服 强制「B服切换另一个账号匹配+键鼠」。 游戏服务器（账号所在服务器：官服/B服/国际服各服务器）",
+          "options": [
+            "官服",
+            "B服",
+            "亚服",
+            "欧服",
+            "美服",
+            "港澳台服"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "Switch",
+          "field": "Uid",
+          "kind": "string",
+          "description": "账号 UID（可不填，切换前识别一致将不执行切换动作；仅 BetterGI 脚本方式生效）"
+        },
+        {
+          "section": "account",
+          "group": "Task",
+          "field": "OneDragonConfigName",
+          "kind": "string",
+          "description": "BetterGI「一条龙」配置名，对应脚本一条龙页面中已保存的配置名称"
+        }
+      ]
+    },
+    {
+      "folder": "general_emulator",
+      "module": "general_emulator_adapter",
+      "scriptType": "",
+      "branch": "pinned-only",
+      "sha": "53234a935e0983b7f6ec13cfe747cd4c962c5b23",
+      "fields": []
+    },
+    {
+      "folder": "ldplayer",
+      "module": "ldplayer_adapter",
+      "scriptType": "",
+      "branch": "pinned-only",
+      "sha": "01547a9027e6568e60a90ab5de1dee5707efd28d",
+      "fields": []
+    },
+    {
+      "folder": "maa",
+      "module": "maa_adapter",
+      "scriptType": "MAA",
+      "branch": "pinned-only",
+      "sha": "5ef50a4576407df22592cad7983c12b9c324d41f",
+      "fields": [
+        {
+          "section": "script",
+          "group": "game",
+          "field": "game_id",
+          "kind": "enum",
+          "description": "模拟器；- 表示未选择",
+          "options": [
+            "-"
+          ]
+        },
+        {
+          "section": "script",
+          "group": "info",
+          "field": "name",
+          "kind": "string",
+          "description": "MAA 托管名称"
+        },
+        {
+          "section": "script",
+          "group": "info",
+          "field": "path",
+          "kind": "path",
+          "description": "MAA 路径"
+        },
+        {
+          "section": "script",
+          "group": "run",
+          "field": "task_transition_method",
+          "kind": "enum",
+          "description": "任务切换方式",
+          "options": [
+            "NoAction",
+            "ExitGame",
+            "ExitEmulator"
+          ]
+        },
+        {
+          "section": "script",
+          "group": "run",
+          "field": "proxy_times_limit",
+          "kind": "int",
+          "description": "代理次数限制"
+        },
+        {
+          "section": "script",
+          "group": "run",
+          "field": "hard_time_limit",
+          "kind": "int",
+          "description": "单账号运行总时限（分钟），包含等待和全部重试"
+        },
+        {
+          "section": "script",
+          "group": "run",
+          "field": "annihilation_time_limit",
+          "kind": "int",
+          "description": "剿灭时间限制（分钟）"
+        },
+        {
+          "section": "script",
+          "group": "run",
+          "field": "routine_time_limit",
+          "kind": "int",
+          "description": "日常时间限制（分钟）"
+        },
+        {
+          "section": "script",
+          "group": "run",
+          "field": "run_times_limit",
+          "kind": "int",
+          "description": "运行次数限制"
+        },
+        {
+          "section": "script",
+          "group": "run",
+          "field": "failure_replay_enabled",
+          "kind": "bool",
+          "description": "OBS 失败回放"
+        },
+        {
+          "section": "script",
+          "group": "run",
+          "field": "if_check_game_update",
+          "kind": "bool",
+          "description": "是否在启动 MAA 前检查游戏更新"
+        },
+        {
+          "section": "script",
+          "group": "run",
+          "field": "if_auto_install_game_apk",
+          "kind": "bool",
+          "description": "是否允许自动下载并安装游戏安装包（仅官服）"
+        },
+        {
+          "section": "script",
+          "group": "run",
+          "field": "game_update_time_limit",
+          "kind": "int",
+          "description": "游戏更新时间限制（分钟）"
+        },
+        {
+          "section": "script",
+          "group": "updates",
+          "field": "package_mode",
+          "kind": "enum",
+          "description": "更新方式：全量或优先增量；增量依赖完整且匹配的基线，必要时回退全量。",
+          "options": [
+            "full",
+            "incremental"
+          ]
+        },
+        {
+          "section": "script",
+          "group": "updates",
+          "field": "mirror_chyan_cdk",
+          "kind": "secret",
+          "description": "本托管的 Mirror 酱 CDK（加密存储，留空回退 MAS 全局配置）"
+        },
+        {
+          "section": "script",
+          "group": "updates",
+          "field": "takeover_enabled",
+          "kind": "bool",
+          "description": "是否接管 MAA 本体与资源更新（关=完全由 MAA 自行处理）"
+        },
+        {
+          "section": "script",
+          "group": "updates",
+          "field": "channel",
+          "kind": "enum",
+          "description": "MAA 更新通道：正式版或公测版",
+          "options": [
+            "stable",
+            "beta"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "name",
+          "kind": "string",
+          "description": "账号名称"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "enabled",
+          "kind": "bool",
+          "description": "是否启用"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "mode",
+          "kind": "enum",
+          "description": "base 来源（shared=共享/independent=独立/native=原生）",
+          "options": [
+            "shared",
+            "independent",
+            "native"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "if_quick_config",
+          "kind": "bool",
+          "description": "是否启用覆写常规配置（与配置来源独立，按账号保存）"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "plan_id",
+          "kind": "string",
+          "description": "关联计划表 uid；- 表示未选"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "id",
+          "kind": "string",
+          "description": "账号 ID"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "if_script_after_task",
+          "kind": "bool",
+          "description": "任务后执行脚本"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "if_script_before_task",
+          "kind": "bool",
+          "description": "任务前执行脚本"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "notes",
+          "kind": "string",
+          "description": "备注"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "password",
+          "kind": "secret",
+          "description": "密码"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "remained_day",
+          "kind": "int",
+          "description": "剩余天数"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "script_after_task",
+          "kind": "path",
+          "description": "任务后脚本路径"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "script_before_task",
+          "kind": "path",
+          "description": "任务前脚本路径"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "server",
+          "kind": "enum",
+          "description": "游戏服务器",
+          "options": [
+            "Official",
+            "Bilibili",
+            "YoStarEN",
+            "YoStarJP",
+            "YoStarKR",
+            "txwy"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "enabled",
+          "kind": "bool",
+          "description": "是否启用用户通知"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "if_send_mail",
+          "kind": "bool",
+          "description": "是否发送邮件通知"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "to_address",
+          "kind": "string",
+          "description": "邮件接收地址"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "if_server_chan",
+          "kind": "bool",
+          "description": "是否启用 Server 酱"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "server_chan_key",
+          "kind": "secret",
+          "description": "Server 酱推送密钥"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "if_send_statistic",
+          "kind": "bool",
+          "description": "是否发送统计信息"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "if_send_six_star",
+          "kind": "bool",
+          "description": "是否发送六星通知"
+        },
+        {
+          "section": "account",
+          "group": "stage",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "理智药数量"
+        },
+        {
+          "section": "account",
+          "group": "stage",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "stage",
+          "field": "stage",
+          "kind": "string",
+          "description": "主关卡"
+        },
+        {
+          "section": "account",
+          "group": "stage",
+          "field": "stage_mode",
+          "kind": "string",
+          "description": "关卡模式（Fixed 或关卡计划表 UUID）"
+        },
+        {
+          "section": "account",
+          "group": "stage",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 1"
+        },
+        {
+          "section": "account",
+          "group": "stage",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 2"
+        },
+        {
+          "section": "account",
+          "group": "stage",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 3"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "activity_medicine_numb",
+          "kind": "int",
+          "description": "活动关优先任务吃理智药数量"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "activity_stage_index",
+          "kind": "int",
+          "description": "优先刷取的活动关卡序号"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "annihilation",
+          "kind": "enum",
+          "description": "剿灭模式",
+          "options": [
+            "Close",
+            "Annihilation",
+            "Chernobog@Annihilation",
+            "LungmenOutskirts@Annihilation",
+            "LungmenDowntown@Annihilation"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "annihilation_start_weekday",
+          "kind": "enum",
+          "description": "剿灭开始星期",
+          "options": [
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "cultivate_auto_raise",
+          "kind": "bool",
+          "description": "是否注入 MAA 原生干员培养任务"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "cultivate_all_owned",
+          "kind": "bool",
+          "description": "是否托管全部已有干员，按森空岛练度补充精二与技能七级目标"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "cultivate_skip_during_activity",
+          "kind": "bool",
+          "description": "活动期间是否跳过养成计划"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "cultivate_skip_during_resource_collection",
+          "kind": "bool",
+          "description": "资源收集期是否跳过养成计划"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "cultivate_monthly_card",
+          "kind": "bool",
+          "description": "预计材料时间是否计入月卡每日额外 80 理智，仅用于估算"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "cultivate_skland_account",
+          "kind": "string",
+          "description": "森空岛绑定：签到账号组 UUID（凭据引用，凭据本体只存签到域）"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "cultivate_skland_uid",
+          "kind": "string",
+          "description": "森空岛绑定：绑定角色的游戏 uid（非森空岛 userId）"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "depot_maintain_medicine_numb",
+          "kind": "int",
+          "description": "普通库存保持每条计划使用理智药数量；留空沿用 MAA 配置"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "depot_maintain_stone_numb",
+          "kind": "int",
+          "description": "普通库存保持每条计划使用源石数量；留空沿用 MAA 配置"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "cultivate_medicine_numb",
+          "kind": "int",
+          "description": "干员养成每条计划使用理智药数量；留空沿用 MAA 配置"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "cultivate_stone_numb",
+          "kind": "int",
+          "description": "干员养成每条计划使用源石数量；留空沿用 MAA 配置"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "cultivate_targets",
+          "kind": "string",
+          "description": "干员养成目标"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "depot_maintain_plans",
+          "kind": "string",
+          "description": "库存保持计划（覆写常规配置面板维护；MAA 侧同名 PlanList 为透传载体）"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "event_depot_maintain_plans",
+          "kind": "string",
+          "description": "活动库存保持计划，保存材料关序号及目标库存，运行时解析当前活动"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "event_depot_maintain_medicine_numb",
+          "kind": "int",
+          "description": "活动库存保持每条计划使用理智药数量；留空沿用 MAA 配置"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "event_depot_maintain_stone_numb",
+          "kind": "int",
+          "description": "活动库存保持每条计划使用源石数量；留空沿用 MAA 配置"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "if_activity_first",
+          "kind": "bool",
+          "description": "活动期间是否优先刷活动关"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "if_award",
+          "kind": "bool",
+          "description": "是否领取奖励"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "if_cultivate",
+          "kind": "bool",
+          "description": "是否干员养成"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "if_depot_maintain",
+          "kind": "bool",
+          "description": "是否库存保持"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "if_event_depot_maintain",
+          "kind": "bool",
+          "description": "是否启用活动关均衡理智"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "if_fight",
+          "kind": "bool",
+          "description": "是否理智作战"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "if_green_ticket_store",
+          "kind": "bool",
+          "description": "是否每月自动购买一次绿票商店"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "if_infrast",
+          "kind": "bool",
+          "description": "是否基建换班"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "if_mall",
+          "kind": "bool",
+          "description": "是否信用收支"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "if_recruit",
+          "kind": "bool",
+          "description": "是否公开招募"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "if_start_up",
+          "kind": "bool",
+          "description": "是否自动唤醒"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "if_switch_theme",
+          "kind": "bool",
+          "description": "是否更换主题（主题名称在 MAA 侧配置，MAS 仅透传）"
+        },
+        {
+          "section": "account",
+          "group": "task",
+          "field": "infrast_mode",
+          "kind": "enum",
+          "description": "基建模式",
+          "options": [
+            "Normal",
+            "Rotation",
+            "Custom"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "all",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "all",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "all",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "all",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "all",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "all",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "friday",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "friday",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "friday",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "friday",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "friday",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "friday",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day1",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day1",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day1",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day1",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day1",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day1",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day2",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day2",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day2",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day2",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day2",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day2",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day3",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day3",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day3",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day3",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day3",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day3",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day4",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day4",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day4",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day4",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day4",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day4",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day5",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day5",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day5",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day5",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day5",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day5",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day6",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day6",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day6",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day6",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day6",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day6",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day7",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day7",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day7",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day7",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day7",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day7",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day8",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day8",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day8",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day8",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day8",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day8",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day9",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day9",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day9",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day9",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day9",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day9",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day10",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day10",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day10",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day10",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day10",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day10",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day11",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day11",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day11",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day11",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day11",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day11",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day12",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day12",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day12",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day12",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day12",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day12",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day13",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day13",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day13",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day13",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day13",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day13",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day14",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day14",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day14",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day14",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day14",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day14",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day15",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day15",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day15",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day15",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day15",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day15",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day16",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day16",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day16",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day16",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day16",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day16",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day17",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day17",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day17",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day17",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day17",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day17",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day18",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day18",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day18",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day18",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day18",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day18",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day19",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day19",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day19",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day19",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day19",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day19",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day20",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day20",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day20",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day20",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day20",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day20",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day21",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day21",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day21",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day21",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day21",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day21",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day22",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day22",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day22",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day22",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day22",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day22",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day23",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day23",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day23",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day23",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day23",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day23",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day24",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day24",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day24",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day24",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day24",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day24",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day25",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day25",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day25",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day25",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day25",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day25",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day26",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day26",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day26",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day26",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day26",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day26",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day27",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day27",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day27",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day27",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day27",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day27",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day28",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day28",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day28",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day28",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day28",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day28",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day29",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day29",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day29",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day29",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day29",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day29",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day30",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day30",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day30",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day30",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day30",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day30",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "day31",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "day31",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "day31",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "day31",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "day31",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "day31",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "info",
+          "field": "name",
+          "kind": "string",
+          "description": "计划表名称"
+        },
+        {
+          "section": "plan",
+          "group": "info",
+          "field": "rotate_days",
+          "kind": "int",
+          "description": "多天轮换天数"
+        },
+        {
+          "section": "plan",
+          "group": "info",
+          "field": "mode",
+          "kind": "enum",
+          "description": "计划表模式",
+          "options": [
+            "ALL",
+            "Weekly",
+            "Rotate"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "monday",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "monday",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "monday",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "monday",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "monday",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "monday",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "saturday",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "saturday",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "saturday",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "saturday",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "saturday",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "saturday",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "sunday",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "sunday",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "sunday",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "sunday",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "sunday",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "sunday",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "thursday",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "thursday",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "thursday",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "thursday",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "thursday",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "thursday",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "tuesday",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "tuesday",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "tuesday",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "tuesday",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "tuesday",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "tuesday",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        },
+        {
+          "section": "plan",
+          "group": "wednesday",
+          "field": "medicine_numb",
+          "kind": "int",
+          "description": "吃理智药"
+        },
+        {
+          "section": "plan",
+          "group": "wednesday",
+          "field": "series_numb",
+          "kind": "enum",
+          "description": "代理倍率",
+          "options": [
+            "0",
+            "10",
+            "9",
+            "8",
+            "7",
+            "6",
+            "5",
+            "4",
+            "3",
+            "2",
+            "1",
+            "-1"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "wednesday",
+          "field": "stage",
+          "kind": "string",
+          "description": "关卡选择"
+        },
+        {
+          "section": "plan",
+          "group": "wednesday",
+          "field": "stage_1",
+          "kind": "string",
+          "description": "备选关卡 - 1"
+        },
+        {
+          "section": "plan",
+          "group": "wednesday",
+          "field": "stage_2",
+          "kind": "string",
+          "description": "备选关卡 - 2"
+        },
+        {
+          "section": "plan",
+          "group": "wednesday",
+          "field": "stage_3",
+          "kind": "string",
+          "description": "备选关卡 - 3"
+        }
+      ]
+    },
+    {
+      "folder": "mod_avd",
+      "module": "mod_avd_adapter",
+      "scriptType": "",
+      "branch": "pinned-only",
+      "sha": "3257203ae6d45c7ccde84fe9793e22117587ff3b",
+      "fields": []
+    },
+    {
+      "folder": "mumu",
+      "module": "mumu_adapter",
+      "scriptType": "",
+      "branch": "pinned-only",
+      "sha": "78a6fa13845b62695a2ed6db247df3579c010b1b",
+      "fields": []
+    },
+    {
+      "folder": "obs_replay",
+      "module": "auto_mas_obs_replay",
+      "scriptType": "",
+      "branch": "pinned-only",
+      "sha": "b7d399445f2005d10b6ecfb25da8ea616cad1cdc",
+      "fields": []
+    },
+    {
+      "folder": "oknte",
+      "module": "auto_mas_oknte_adapter",
+      "scriptType": "OkNte",
+      "branch": "pinned-only",
+      "sha": "15cb5bdba34d91183e2145a08ea8fce9776a1d07",
+      "fields": [
+        {
+          "section": "script",
+          "group": "game",
+          "field": "game_id",
+          "kind": "enum",
+          "description": "游戏客户端",
+          "options": [
+            "-"
+          ]
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "AccountSwitch",
+          "kind": "bool",
+          "description": "运行前强制切换账号（依赖游戏配置启用；用户未填手机号时不切换）"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "Arguments",
+          "kind": "string",
+          "description": "游戏启动参数"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "CloseOnFinish",
+          "kind": "bool",
+          "description": "任务结束后是否关闭游戏"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "Enabled",
+          "kind": "bool",
+          "description": "游戏相关功能是否启用"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "IfForceClose",
+          "kind": "bool",
+          "description": "是否强制关闭游戏进程"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "LaunchBeforeTask",
+          "kind": "bool",
+          "description": "任务开始前是否由 MAS 启动游戏"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "LaunchMode",
+          "kind": "enum",
+          "description": "静默启动（Autoplay）= 启动器带 /autoplay 拉起，不点按钮；启动器界面启动（LauncherUi）= 打开启动器界面，由 OCR 点「开始游戏」及其弹窗/更新分支。",
+          "options": [
+            "Autoplay",
+            "LauncherUi"
+          ]
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "Path",
+          "kind": "path",
+          "description": "异环直启 HTGame.exe 会卡界面，此路径为启动器 exe（NTELauncher/NTEGame.exe），旧值为 HTGame.exe 时运行时自动反推同安装根下的启动器"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "ProcessName",
+          "kind": "string",
+          "description": "游戏进程名称"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "Type",
+          "kind": "enum",
+          "description": "类型: PC端, URL协议",
+          "options": [
+            "Client",
+            "URL"
+          ]
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "URL",
+          "kind": "string",
+          "description": "自定义协议URL"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "WaitTime",
+          "kind": "int",
+          "description": "游戏等待启动时间"
+        },
+        {
+          "section": "script",
+          "group": "Info",
+          "field": "Name",
+          "kind": "string",
+          "description": "托管名称"
+        },
+        {
+          "section": "script",
+          "group": "Info",
+          "field": "RootPath",
+          "kind": "path",
+          "description": "脚本根目录"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "HardTimeLimit",
+          "kind": "int",
+          "description": "单账号运行总时限（分钟），包含等待和全部重试"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "ProxyTimesLimit",
+          "kind": "int",
+          "description": "每日代理次数限制"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "RunTimeLimit",
+          "kind": "int",
+          "description": "日志超时限制"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "RunTimesLimit",
+          "kind": "int",
+          "description": "重试次数限制"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "failure_replay_enabled",
+          "kind": "bool",
+          "description": "OBS 失败回放"
+        },
+        {
+          "section": "script",
+          "group": "Script",
+          "field": "Arguments",
+          "kind": "string",
+          "description": "OkNte 运行参数建议由账号配置（-t / -e 由账号配置 Task 决定），但仍保留高级参数入口"
+        },
+        {
+          "section": "script",
+          "group": "Script",
+          "field": "ConfigPath",
+          "kind": "path",
+          "description": "配置文件路径"
+        },
+        {
+          "section": "script",
+          "group": "Script",
+          "field": "ConfigPathMode",
+          "kind": "enum",
+          "description": "配置文件类型: 单个文件, 文件夹",
+          "options": [
+            "File",
+            "Folder"
+          ]
+        },
+        {
+          "section": "script",
+          "group": "Script",
+          "field": "ErrorLog",
+          "kind": "string",
+          "description": "错误时日志"
+        },
+        {
+          "section": "script",
+          "group": "Script",
+          "field": "ErrorLogMode",
+          "kind": "enum",
+          "description": "错误时日志匹配模式: 关键字子串包含, 正则表达式",
+          "options": [
+            "Split",
+            "Regex"
+          ]
+        },
+        {
+          "section": "script",
+          "group": "Script",
+          "field": "IfTrackProcess",
+          "kind": "bool",
+          "description": "是否追踪脚本子进程"
+        },
+        {
+          "section": "script",
+          "group": "Script",
+          "field": "LogPath",
+          "kind": "path",
+          "description": "日志文件路径"
+        },
+        {
+          "section": "script",
+          "group": "Script",
+          "field": "LogPathFormat",
+          "kind": "string",
+          "description": "日志文件名格式"
+        },
+        {
+          "section": "script",
+          "group": "Script",
+          "field": "LogTimeEnd",
+          "kind": "int",
+          "description": "日志时间戳结束位置"
+        },
+        {
+          "section": "script",
+          "group": "Script",
+          "field": "LogTimeFormat",
+          "kind": "string",
+          "description": "日志时间戳格式"
+        },
+        {
+          "section": "script",
+          "group": "Script",
+          "field": "LogTimeStart",
+          "kind": "int",
+          "description": "日志时间戳开始位置"
+        },
+        {
+          "section": "script",
+          "group": "Script",
+          "field": "ScriptPath",
+          "kind": "path",
+          "description": "脚本可执行文件路径"
+        },
+        {
+          "section": "script",
+          "group": "Script",
+          "field": "SuccessLog",
+          "kind": "string",
+          "description": "成功时日志"
+        },
+        {
+          "section": "script",
+          "group": "Script",
+          "field": "SuccessLogMode",
+          "kind": "enum",
+          "description": "成功时日志匹配模式: 关键字子串包含, 正则表达式",
+          "options": [
+            "Split",
+            "Regex"
+          ]
+        },
+        {
+          "section": "script",
+          "group": "Script",
+          "field": "TrackProcessCmdline",
+          "kind": "string",
+          "description": "追踪进程启动命令行参数"
+        },
+        {
+          "section": "script",
+          "group": "Script",
+          "field": "TrackProcessExe",
+          "kind": "string",
+          "description": "追踪进程文件路径"
+        },
+        {
+          "section": "script",
+          "group": "Script",
+          "field": "TrackProcessName",
+          "kind": "string",
+          "description": "追踪进程名称"
+        },
+        {
+          "section": "script",
+          "group": "Script",
+          "field": "UpdateConfigMode",
+          "kind": "enum",
+          "description": "更新配置时机, 从不, 仅成功时, 仅失败时, 任务结束时",
+          "options": [
+            "Never",
+            "Success",
+            "Failure",
+            "Always"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "game",
+          "field": "game_id",
+          "kind": "enum",
+          "description": "游戏客户端；@parent 继承托管，- 不订阅",
+          "options": [
+            "-",
+            "@parent"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "name",
+          "kind": "string",
+          "description": "账号名称"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "enabled",
+          "kind": "bool",
+          "description": "是否启用"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "config_path",
+          "kind": "string",
+          "description": "配置文件来源路径"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "mode",
+          "kind": "enum",
+          "description": "base 来源（shared=共享、independent=独立、native=脚本原生配置）",
+          "options": [
+            "shared",
+            "independent",
+            "native"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "if_quick_config",
+          "kind": "bool",
+          "description": "是否启用覆写常规配置（与配置来源独立）"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "plan_id",
+          "kind": "string",
+          "description": "关联计划表 uid；- 表示未选"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "notes",
+          "kind": "string",
+          "description": "备注"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "remained_day",
+          "kind": "int",
+          "description": "剩余天数"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "id",
+          "kind": "secret",
+          "description": "账号"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "password",
+          "kind": "secret",
+          "description": "密码"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "if_script_after_task",
+          "kind": "bool",
+          "description": "是否在任务后执行脚本"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "if_script_before_task",
+          "kind": "bool",
+          "description": "是否在任务前执行脚本"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "script_after_task",
+          "kind": "path",
+          "description": "任务后脚本路径"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "script_before_task",
+          "kind": "path",
+          "description": "任务前脚本路径"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "plan_mode",
+          "kind": "enum",
+          "description": "固定配置或 OkNte 计划表",
+          "options": [
+            "Fixed"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "server",
+          "kind": "enum",
+          "description": "游戏服务器",
+          "options": [
+            "官服"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "enabled",
+          "kind": "bool",
+          "description": "是否启用用户通知"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "if_send_mail",
+          "kind": "bool",
+          "description": "是否发送邮件通知"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "to_address",
+          "kind": "string",
+          "description": "邮件接收地址"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "if_server_chan",
+          "kind": "bool",
+          "description": "是否启用 Server 酱"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "server_chan_key",
+          "kind": "secret",
+          "description": "Server 酱推送密钥"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "if_send_statistic",
+          "kind": "bool",
+          "description": "是否发送统计信息"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "push_log_mode",
+          "kind": "enum",
+          "description": "任务报告节点详情的推送模式（log_box 采集的关键节点）： 关闭 = 不采集；逐条 = 采集并逐条带回时间戳；汇总 = 采集并按状态聚合",
+          "options": [
+            "关闭",
+            "逐条",
+            "汇总"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "Task",
+          "field": "ExitOnFinish",
+          "kind": "bool",
+          "description": "任务结束后退出（-e）"
+        },
+        {
+          "section": "account",
+          "group": "Task",
+          "field": "TaskIndex",
+          "kind": "int",
+          "description": "ok-nte.exe -t N -e；新版上游 DailyRoutineTask 是 -t 2"
+        },
+        {
+          "section": "plan",
+          "group": "ALL",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Monday",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Tuesday",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Wednesday",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Thursday",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Friday",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Saturday",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Sunday",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day1",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day2",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day3",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day4",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day5",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day6",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day7",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day8",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day9",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day10",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day11",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day12",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day13",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day14",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day15",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day16",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day17",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day18",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day19",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day20",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day21",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day22",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day23",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day24",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day25",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day26",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day27",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day28",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day29",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day30",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day31",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Info",
+          "field": "Name",
+          "kind": "string",
+          "description": "计划表名称"
+        },
+        {
+          "section": "plan",
+          "group": "Info",
+          "field": "Mode",
+          "kind": "enum",
+          "description": "计划模式",
+          "options": [
+            "ALL",
+            "Weekly",
+            "Rotate"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "Info",
+          "field": "RotateDays",
+          "kind": "int",
+          "description": "轮换天数"
+        }
+      ]
+    },
+    {
+      "folder": "okww",
+      "module": "okww_adapter",
+      "scriptType": "Okww",
+      "branch": "pinned-only",
+      "sha": "735e6331b3e1db2a0c9a2aea740aaacfd11820ba",
+      "fields": [
+        {
+          "section": "script",
+          "group": "game",
+          "field": "game_id",
+          "kind": "enum",
+          "description": "游戏客户端",
+          "options": [
+            "-"
+          ]
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "AccountSwitchMethod",
+          "kind": "enum",
+          "description": "账号切换方式：NONE 不切换；MAS 切换（推荐）；OKWW_SINGLE 由脚本逐账号切换、分别运行和重试；OKWW 批量切换并补跑未完成账号",
+          "options": [
+            "NONE",
+            "MAS",
+            "OKWW_SINGLE",
+            "OKWW"
+          ]
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "Arguments",
+          "kind": "string",
+          "description": "鸣潮启动参数（直启默认补充 -krqlv=hd，可用 -krqlv=sd 或 -krqlv=uhd 覆盖，需已安装对应资源）"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "ClientPath",
+          "kind": "path",
+          "description": "直启模式下手动指定的客户端程序路径（留空则由启动器路径自动定位）"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "Enabled",
+          "kind": "bool",
+          "description": "是否由 MAS 管理游戏进程"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "IfAutoUpdate",
+          "kind": "bool",
+          "description": "任务前是否由 MAS 检查并接管更新游戏"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "Path",
+          "kind": "path",
+          "description": "鸣潮官方启动器路径（两种启动方式均由它定位游戏安装目录）"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "Type",
+          "kind": "enum",
+          "description": "游戏启动方式：Client=直启客户端（资源档位默认 HD，可通过启动参数覆盖），Launcher=经官方启动器 默认值必须排首位：值非法时 correct() 回落到 options[0]",
+          "options": [
+            "Client",
+            "Launcher"
+          ]
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "UpdateFullSyncLimit",
+          "kind": "int",
+          "description": "整文件同步体积上限（GB），超过则中止并提示手动处理"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "WaitTime",
+          "kind": "int",
+          "description": "等待游戏启动时间"
+        },
+        {
+          "section": "script",
+          "group": "Info",
+          "field": "Name",
+          "kind": "string",
+          "description": "托管名称"
+        },
+        {
+          "section": "script",
+          "group": "Info",
+          "field": "RootPath",
+          "kind": "path",
+          "description": "OK-WW 脚本根目录"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "HardTimeLimit",
+          "kind": "int",
+          "description": "单账号运行总时限（分钟），包含等待和全部重试"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "ProxyTimesLimit",
+          "kind": "int",
+          "description": "每日代理次数上限"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "RunTimeLimit",
+          "kind": "int",
+          "description": "单次运行超时时间"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "RunTimesLimit",
+          "kind": "int",
+          "description": "单次任务重试次数"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "failure_replay_enabled",
+          "kind": "bool",
+          "description": "OBS 失败回放"
+        },
+        {
+          "section": "account",
+          "group": "game",
+          "field": "game_id",
+          "kind": "enum",
+          "description": "游戏客户端；@parent 继承托管，- 不订阅",
+          "options": [
+            "-",
+            "@parent"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "name",
+          "kind": "string",
+          "description": "账号名称"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "enabled",
+          "kind": "bool",
+          "description": "是否启用"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "mode",
+          "kind": "enum",
+          "description": "base 来源（shared=共享、independent=独立、native=脚本原生配置）",
+          "options": [
+            "shared",
+            "independent",
+            "native"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "if_quick_config",
+          "kind": "bool",
+          "description": "是否启用 MAS 覆写常规配置覆盖高频任务字段"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "notes",
+          "kind": "string",
+          "description": "备注"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "remained_day",
+          "kind": "int",
+          "description": "剩余天数"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "if_script_after_task",
+          "kind": "bool",
+          "description": "是否在任务后执行脚本"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "if_script_before_task",
+          "kind": "bool",
+          "description": "是否在任务前执行脚本"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "script_after_task",
+          "kind": "path",
+          "description": "任务后脚本路径"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "script_before_task",
+          "kind": "path",
+          "description": "任务前脚本路径"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "plan_mode",
+          "kind": "enum",
+          "description": "固定配置或 Okww 计划表",
+          "options": [
+            "Fixed"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "id",
+          "kind": "secret",
+          "description": "账号"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "server",
+          "kind": "enum",
+          "description": "游戏服务器",
+          "options": [
+            "官服",
+            "国际服"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "enabled",
+          "kind": "bool",
+          "description": "是否启用用户通知"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "if_send_mail",
+          "kind": "bool",
+          "description": "是否发送邮件通知"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "to_address",
+          "kind": "string",
+          "description": "邮件接收地址"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "if_server_chan",
+          "kind": "bool",
+          "description": "是否启用 Server 酱"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "server_chan_key",
+          "kind": "secret",
+          "description": "Server 酱推送密钥"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "if_send_statistic",
+          "kind": "bool",
+          "description": "是否发送账号统计信息"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "push_log_mode",
+          "kind": "enum",
+          "description": "任务报告节点详情的推送模式（log_box 采集的关键节点）： 关闭 = 不采集；逐条 = 采集并逐条带回时间戳；汇总 = 采集并按状态聚合",
+          "options": [
+            "关闭",
+            "逐条",
+            "汇总"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "Task",
+          "field": "AdditionalTasks",
+          "kind": "json",
+          "description": "每日任务后运行的附加任务"
+        },
+        {
+          "section": "account",
+          "group": "Task",
+          "field": "FarmNightmareNestForDailyEcho",
+          "kind": "bool",
+          "description": "使用梦魇巢穴完成日常声骸"
+        },
+        {
+          "section": "account",
+          "group": "Task",
+          "field": "MaterialSelection",
+          "kind": "enum",
+          "description": "模拟领域材料",
+          "options": [
+            "Resonator EXP",
+            "Weapon EXP",
+            "Shell Credit"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "Task",
+          "field": "WhichForgeryChallengeToFarm",
+          "kind": "int",
+          "description": "凝素领域序号"
+        },
+        {
+          "section": "account",
+          "group": "Task",
+          "field": "WhichTacetSuppressionToFarm",
+          "kind": "int",
+          "description": "无音区序号"
+        },
+        {
+          "section": "account",
+          "group": "Task",
+          "field": "WhichToFarm",
+          "kind": "enum",
+          "description": "每日任务体力用途（日常任务按账号覆写或绑定计划生效）",
+          "options": [
+            "Tacet Suppression",
+            "Forgery Challenge",
+            "Simulation Challenge"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "Task",
+          "field": "NativeConfigs",
+          "kind": "json",
+          "description": "专项高级面板的原生配置"
+        },
+        {
+          "section": "account",
+          "group": "Task",
+          "field": "DailyConfig",
+          "kind": "json",
+          "description": "日常任务原生配置面板"
+        },
+        {
+          "section": "account",
+          "group": "Task",
+          "field": "FarmEchoConfig",
+          "kind": "json",
+          "description": "4C 声骸原生配置覆写，空值继承来源配置"
+        },
+        {
+          "section": "account",
+          "group": "Task",
+          "field": "IfCustomArguments",
+          "kind": "bool",
+          "description": "启用自定义启动参数"
+        },
+        {
+          "section": "account",
+          "group": "Task",
+          "field": "CustomArguments",
+          "kind": "string",
+          "description": "自定义启动参数，开启后原样传递给 ok-ww"
+        },
+        {
+          "section": "plan",
+          "group": "ALL",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Monday",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Tuesday",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Wednesday",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Thursday",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Friday",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Saturday",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Sunday",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day1",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day2",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day3",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day4",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day5",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day6",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day7",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day8",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day9",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day10",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day11",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day12",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day13",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day14",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day15",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day16",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day17",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day18",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day19",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day20",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day21",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day22",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day23",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day24",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day25",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day26",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day27",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day28",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day29",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day30",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Day31",
+          "field": "Key",
+          "kind": "json",
+          "description": "体力计划参数"
+        },
+        {
+          "section": "plan",
+          "group": "Info",
+          "field": "Name",
+          "kind": "string",
+          "description": "计划表名称"
+        },
+        {
+          "section": "plan",
+          "group": "Info",
+          "field": "Mode",
+          "kind": "enum",
+          "description": "计划模式",
+          "options": [
+            "ALL",
+            "Weekly",
+            "Rotate"
+          ]
+        },
+        {
+          "section": "plan",
+          "group": "Info",
+          "field": "RotateDays",
+          "kind": "int",
+          "description": "轮换天数"
+        }
+      ]
+    },
+    {
+      "folder": "running_overview",
+      "module": "running_overview",
+      "scriptType": "",
+      "branch": "pinned-only",
+      "sha": "afaca6f2c2ac10289818eb60c43e3489693db654",
+      "fields": []
+    },
+    {
+      "folder": "src",
+      "module": "src_adapter",
+      "scriptType": "SRC",
+      "branch": "pinned-only",
+      "sha": "3ebe763343064598c8ed11653b34f855ca7568b1",
+      "fields": [
+        {
+          "section": "script",
+          "group": "game",
+          "field": "game_id",
+          "kind": "string",
+          "description": "模拟器；- 表示未选择"
+        },
+        {
+          "section": "script",
+          "group": "updates",
+          "field": "takeover_enabled",
+          "kind": "bool",
+          "description": "运行前由 MAS 预取 SRC 原生代码源并调用官方安装器完成更新，普通下载失败后沿用当前安装；运行期暂停原生更新并在任务结束后恢复"
+        },
+        {
+          "section": "script",
+          "group": "info",
+          "field": "name",
+          "kind": "string",
+          "description": "SRC 托管名称"
+        },
+        {
+          "section": "script",
+          "group": "info",
+          "field": "path",
+          "kind": "path",
+          "description": "SRC 路径"
+        },
+        {
+          "section": "script",
+          "group": "run",
+          "field": "game_update_time_limit",
+          "kind": "int",
+          "description": "游戏更新时间限制（分钟）"
+        },
+        {
+          "section": "script",
+          "group": "run",
+          "field": "hard_time_limit",
+          "kind": "int",
+          "description": "单账号运行总时限（分钟），包含等待和全部重试"
+        },
+        {
+          "section": "script",
+          "group": "run",
+          "field": "if_auto_install_game_apk",
+          "kind": "bool",
+          "description": "版本落后时是否由 MAS 自动下载并安装安装包"
+        },
+        {
+          "section": "script",
+          "group": "run",
+          "field": "if_check_game_update",
+          "kind": "bool",
+          "description": "是否在登录游戏前检查游戏更新"
+        },
+        {
+          "section": "script",
+          "group": "run",
+          "field": "proxy_times_limit",
+          "kind": "int",
+          "description": "代理次数限制"
+        },
+        {
+          "section": "script",
+          "group": "run",
+          "field": "run_time_limit",
+          "kind": "int",
+          "description": "运行时间限制（分钟）"
+        },
+        {
+          "section": "script",
+          "group": "run",
+          "field": "run_times_limit",
+          "kind": "int",
+          "description": "运行次数限制"
+        },
+        {
+          "section": "script",
+          "group": "run",
+          "field": "task_transition_method",
+          "kind": "enum",
+          "description": "任务切换方式",
+          "options": [
+            "ExitGame",
+            "ExitEmulator"
+          ]
+        },
+        {
+          "section": "script",
+          "group": "run",
+          "field": "failure_replay_enabled",
+          "kind": "bool",
+          "description": "OBS 失败回放"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "name",
+          "kind": "string",
+          "description": "账号名称"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "enabled",
+          "kind": "bool",
+          "description": "是否启用"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "mode",
+          "kind": "enum",
+          "description": "base 来源（shared=共享/independent=独立/native=原生）",
+          "options": [
+            "shared",
+            "independent",
+            "native"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "if_quick_config",
+          "kind": "bool",
+          "description": "是否启用覆写常规配置（与配置来源独立，按账号保存）"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "plan_id",
+          "kind": "string",
+          "description": "关联计划表 uid；- 表示未选"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "id",
+          "kind": "string",
+          "description": "账号 ID"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "if_script_after_task",
+          "kind": "bool",
+          "description": "任务后执行脚本"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "if_script_before_task",
+          "kind": "bool",
+          "description": "任务前执行脚本"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "notes",
+          "kind": "string",
+          "description": "备注"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "password",
+          "kind": "secret",
+          "description": "密码"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "remained_day",
+          "kind": "int",
+          "description": "剩余天数"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "script_after_task",
+          "kind": "path",
+          "description": "任务后脚本路径"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "script_before_task",
+          "kind": "path",
+          "description": "任务前脚本路径"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "server",
+          "kind": "enum",
+          "description": "游戏服务器",
+          "options": [
+            "CN-Official",
+            "CN-Bilibili",
+            "VN-Official",
+            "OVERSEA-America",
+            "OVERSEA-Asia",
+            "OVERSEA-Europe",
+            "OVERSEA-TWHKMO"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "enabled",
+          "kind": "bool",
+          "description": "是否启用用户通知"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "if_send_mail",
+          "kind": "bool",
+          "description": "是否发送邮件通知"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "to_address",
+          "kind": "string",
+          "description": "邮件接收地址"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "if_server_chan",
+          "kind": "bool",
+          "description": "是否启用 Server 酱"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "server_chan_key",
+          "kind": "secret",
+          "description": "Server 酱推送密钥"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "if_send_statistic",
+          "kind": "bool",
+          "description": "是否发送统计信息"
+        },
+        {
+          "section": "account",
+          "group": "stage",
+          "field": "channel",
+          "kind": "enum",
+          "description": "关卡通道",
+          "options": [
+            "Relic",
+            "Materials",
+            "Ornament"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "stage",
+          "field": "echo_of_war",
+          "kind": "enum",
+          "description": "历战余响关卡",
+          "options": [
+            "-",
+            "Echo_of_War_The_Comedy_of_Doom",
+            "Echo_of_War_Rusted_Crypt_of_the_Iron_Carcass",
+            "Echo_of_War_Glance_of_Twilight",
+            "Echo_of_War_Inner_Beast_Battlefield",
+            "Echo_of_War_Salutations_of_Ashen_Dreams",
+            "Echo_of_War_Borehole_Planet_Past_Nightmares",
+            "Echo_of_War_Divine_Seed",
+            "Echo_of_War_End_of_the_Eternal_Freeze",
+            "Echo_of_War_Destruction_Beginning"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "stage",
+          "field": "extract_reserved_trailblaze_power",
+          "kind": "bool",
+          "description": "使用储备开拓力"
+        },
+        {
+          "section": "account",
+          "group": "stage",
+          "field": "fuel_reserve",
+          "kind": "int",
+          "description": "保留的燃料数量"
+        },
+        {
+          "section": "account",
+          "group": "stage",
+          "field": "materials",
+          "kind": "enum",
+          "description": "材料关卡",
+          "options": [
+            "-",
+            "Calyx_Golden_Memories_Planarcadia",
+            "Calyx_Golden_Memories_Amphoreus",
+            "Calyx_Golden_Memories_Penacony",
+            "Calyx_Golden_Memories_The_Xianzhou_Luofu",
+            "Calyx_Golden_Memories_Jarilo_VI",
+            "Calyx_Golden_Aether_Planarcadia",
+            "Calyx_Golden_Aether_Amphoreus",
+            "Calyx_Golden_Aether_Penacony",
+            "Calyx_Golden_Aether_The_Xianzhou_Luofu",
+            "Calyx_Golden_Aether_Jarilo_VI",
+            "Calyx_Golden_Treasures_Planarcadia",
+            "Calyx_Golden_Treasures_Amphoreus",
+            "Calyx_Golden_Treasures_Penacony",
+            "Calyx_Golden_Treasures_The_Xianzhou_Luofu",
+            "Calyx_Golden_Treasures_Jarilo_VI",
+            "Calyx_Crimson_Destruction_Herta_StorageZone",
+            "Calyx_Crimson_Destruction_Luofu_ScalegorgeWaterscape",
+            "Calyx_Crimson_Destruction_Planarcadia_InkfordHermitage",
+            "Calyx_Crimson_Preservation_Herta_SupplyZone",
+            "Calyx_Crimson_Preservation_Penacony_ClockStudiosThemePark",
+            "Calyx_Crimson_The_Hunt_Jarilo_OutlyingSnowPlains",
+            "Calyx_Crimson_The_Hunt_Penacony_SoulGladScorchsandAuditionVenue",
+            "Calyx_Crimson_The_Hunt_Amphoreus_MemortisShoreRuinsofTime",
+            "Calyx_Crimson_Abundance_Jarilo_BackwaterPass",
+            "Calyx_Crimson_Abundance_Luofu_FyxestrollGarden",
+            "Calyx_Crimson_Erudition_Jarilo_RivetTown",
+            "Calyx_Crimson_Erudition_Penacony_PenaconyGrandTheater",
+            "Calyx_Crimson_Erudition_Planarcadia_SeafeldTVTower",
+            "Calyx_Crimson_Harmony_Jarilo_RobotSettlement",
+            "Calyx_Crimson_Harmony_Penacony_TheReverieDreamscape",
+            "Calyx_Crimson_Nihility_Jarilo_GreatMine"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "stage",
+          "field": "ornament",
+          "kind": "enum",
+          "description": "饰品关卡",
+          "options": [
+            "-",
+            "Divergent_Universe_Bugs_Incoming",
+            "Divergent_Universe_Gilded_Recollection",
+            "Divergent_Universe_Within_the_West_Wind",
+            "Divergent_Universe_Moonlit_Blood",
+            "Divergent_Universe_Unceasing_Strife",
+            "Divergent_Universe_Famished_Worker",
+            "Divergent_Universe_Eternal_Comedy",
+            "Divergent_Universe_To_Sweet_Dreams",
+            "Divergent_Universe_Pouring_Blades",
+            "Divergent_Universe_Fruit_of_Evil",
+            "Divergent_Universe_Permafrost",
+            "Divergent_Universe_Gentle_Words",
+            "Divergent_Universe_Smelted_Heart",
+            "Divergent_Universe_Untoppled_Walls"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "stage",
+          "field": "relic",
+          "kind": "enum",
+          "description": "遗器关卡",
+          "options": [
+            "-",
+            "Cavern_of_Corrosion_Path_of_the_Secret_Actor",
+            "Cavern_of_Corrosion_Path_of_Insight",
+            "Cavern_of_Corrosion_Path_of_Possession",
+            "Cavern_of_Corrosion_Path_of_Hidden_Salvation",
+            "Cavern_of_Corrosion_Path_of_Thundersurge",
+            "Cavern_of_Corrosion_Path_of_Aria",
+            "Cavern_of_Corrosion_Path_of_Uncertainty",
+            "Cavern_of_Corrosion_Path_of_Cavalier",
+            "Cavern_of_Corrosion_Path_of_Dreamdive",
+            "Cavern_of_Corrosion_Path_of_Darkness",
+            "Cavern_of_Corrosion_Path_of_Elixir_Seekers",
+            "Cavern_of_Corrosion_Path_of_Conflagration",
+            "Cavern_of_Corrosion_Path_of_Holy_Hymn",
+            "Cavern_of_Corrosion_Path_of_Providence",
+            "Cavern_of_Corrosion_Path_of_Drifting",
+            "Cavern_of_Corrosion_Path_of_Jabbing_Punch",
+            "Cavern_of_Corrosion_Path_of_Gelid_Wind"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "stage",
+          "field": "simulated_universe_world",
+          "kind": "enum",
+          "description": "模拟宇宙关卡",
+          "options": [
+            "-",
+            "Simulated_Universe_World_3",
+            "Simulated_Universe_World_4",
+            "Simulated_Universe_World_5",
+            "Simulated_Universe_World_6",
+            "Simulated_Universe_World_8"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "stage",
+          "field": "use_fuel",
+          "kind": "bool",
+          "description": "使用燃料"
+        }
+      ]
+    },
+    {
+      "folder": "virtual_display",
+      "module": "auto_mas_virtual_display",
+      "scriptType": "",
+      "branch": "pinned-only",
+      "sha": "603ab17b0455e9400b83f16254ca39212e7bfd20",
+      "fields": []
+    },
+    {
+      "folder": "whimbox",
+      "module": "whimbox_adapter",
+      "scriptType": "Whimbox",
+      "branch": "pinned-only",
+      "sha": "515aecf3b5b8ecb228958769bf8af5ab399d5670",
+      "fields": [
+        {
+          "section": "script",
+          "group": "Info",
+          "field": "Name",
+          "kind": "string",
+          "description": "托管名称"
+        },
+        {
+          "section": "script",
+          "group": "Info",
+          "field": "RootPath",
+          "kind": "path",
+          "description": "奇想盒安装根目录（whimbox_app.exe 所在目录；configs/logs 与其同级）"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "HardTimeLimit",
+          "kind": "int",
+          "description": "单账号运行总时限（分钟），包含等待和全部重试"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "ProxyTimesLimit",
+          "kind": "int",
+          "description": "每日代理次数上限（0=不限）"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "RunTimeLimit",
+          "kind": "int",
+          "description": "运行超时（分钟）：日志静默超过该时长判定卡死"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "RunTimesLimit",
+          "kind": "int",
+          "description": "失败重试次数：只用于「没有上游结论」的异常（进程提前退出/卡死）； 上游自己判负时，仅当失败原因与上一轮不同才继续重试（同一结论连着出现即收口）"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "UseAdmin",
+          "kind": "bool",
+          "description": "以管理员权限启动奇想盒后端（上游强制管理员，缺权限会在起跑即退出； MAS 自身已提权时不重复触发 UAC，子进程自动继承管理员令牌）"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "failure_replay_enabled",
+          "kind": "bool",
+          "description": "OBS 失败回放"
+        },
+        {
+          "section": "script",
+          "group": "Update",
+          "field": "TakeoverEnabled",
+          "kind": "bool",
+          "description": "运行前检查并安装奇想盒官方后端正式版，更新完成后启动任务；不更新 app"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "name",
+          "kind": "string",
+          "description": "账号名称"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "enabled",
+          "kind": "bool",
+          "description": "账号状态"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "config_path",
+          "kind": "string",
+          "description": "配置文件来源路径"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "mode",
+          "kind": "enum",
+          "description": "base 来源三态（shared=共享/independent=独立/native=原生）：共享/独立= 用 MAS 面板配置（当前运行行为一致，为后续特殊功能预留），原生=直接用奇想盒 自带配置（MAS 零写入）",
+          "options": [
+            "shared",
+            "independent",
+            "native"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "if_quick_config",
+          "kind": "bool",
+          "description": "是否启用覆写层（覆写常规配置，与来源独立，按账号保存，默认关）：开启时原生态 也会在任务前把面板覆盖集写入奇想盒（overlay，任务结束还原）；共享/独立态 面板本就是 base 来源，开关暂无额外消费点，为后续特殊功能预留。默认关保证 「原生=零写入」与 _write_config_or_hint 报错里「切原生绕开写入」的出路成立"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "plan_id",
+          "kind": "string",
+          "description": "关联计划表 uid；- 表示未选"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "if_script_after_task",
+          "kind": "bool",
+          "description": "是否在任务后执行脚本"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "if_script_before_task",
+          "kind": "bool",
+          "description": "是否在任务前执行脚本"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "notes",
+          "kind": "string",
+          "description": "备注"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "remained_day",
+          "kind": "int",
+          "description": "剩余天数"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "script_after_task",
+          "kind": "path",
+          "description": "任务后脚本路径"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "script_before_task",
+          "kind": "path",
+          "description": "任务前脚本路径"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "enabled",
+          "kind": "bool",
+          "description": "是否启用用户通知"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "if_send_mail",
+          "kind": "bool",
+          "description": "是否发送邮件通知"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "to_address",
+          "kind": "string",
+          "description": "邮件接收地址"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "if_server_chan",
+          "kind": "bool",
+          "description": "是否启用 Server 酱"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "server_chan_key",
+          "kind": "secret",
+          "description": "Server 酱推送密钥"
+        },
+        {
+          "section": "account",
+          "group": "notify",
+          "field": "if_send_statistic",
+          "kind": "bool",
+          "description": "是否发送账号统计信息"
+        },
+        {
+          "section": "account",
+          "group": "OneDragon",
+          "field": "IfRunAllAccounts",
+          "kind": "bool",
+          "description": "一条龙是否循环全部游戏账号（物化为上游 OneDragon.change_account； 账号列表由奇想盒运行期 OCR 动态发现，MAS 不做账号定向）"
+        },
+        {
+          "section": "account",
+          "group": "Task",
+          "field": "Options",
+          "kind": "string",
+          "description": "目标/参数覆盖集：JSON map {键: 值}，常规参数用原键，体力和自定义步骤用节名.键名，只存显式覆盖"
+        },
+        {
+          "section": "account",
+          "group": "Task",
+          "field": "Tasks",
+          "kind": "string",
+          "description": "步骤开关覆盖集：JSON map {步骤键: bool}，键集来自任务目录 （上游 OneDragonDefaultSteps 节），只存用户勾选结果"
+        }
+      ]
+    },
+    {
+      "folder": "win_process",
+      "module": "win_process_adapter",
+      "scriptType": "",
+      "branch": "pinned-only",
+      "sha": "b8767724815a393c2177367011e604bb1ee828ee",
+      "fields": []
+    },
+    {
+      "folder": "zzzod",
+      "module": "zzzod_adapter",
+      "scriptType": "ZzzOd",
+      "branch": "dev",
+      "sha": "fe7b10639718e72478d6ae4d27592323301343db",
+      "fields": [
+        {
+          "section": "script",
+          "group": "game",
+          "field": "game_id",
+          "kind": "enum",
+          "description": "游戏客户端",
+          "options": [
+            "-"
+          ]
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "AccountSwitch",
+          "kind": "enum",
+          "description": "多账号账号切换方式（托管级下拉，value 对应 manager 的分派分支）： 单实例切换（默认，推荐）= 逐账号独立会话：注入该账号配置 → 单实例 运行（仅运行当前，无槽间切换）→ 跑完关闭 → 下一个账号。失败域 隔离最好，重试只重启失败账号； 多实例切换（不推荐）= 全部启用账号合并为一轮多账号运行，一条龙内部 依次切换账号。总时长最短，但单槽失败会拖整轮重试、切换次数随 账号数线性增长； MAS切换 = MAS 侧 OCR 操控游戏完成账号切换后交一条龙运行（暂未",
+          "options": [
+            "单实例切换",
+            "多实例切换",
+            "MAS切换"
+          ]
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "Arguments",
+          "kind": "string",
+          "description": "游戏启动参数"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "CloseOnFinish",
+          "kind": "bool",
+          "description": "任务结束后由 MAS 关闭游戏（收尾/手动停止时按进程名结束游戏本体， 覆盖失败重试与手动停止场景，是「结束后操作」的兜底）。与账号级 OneDragon.AfterDone 下发的 --close-game 相互独立，同时配置会各 执行一次（无害）"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "Enabled",
+          "kind": "bool",
+          "description": "是否由 MAS 管理游戏进程（任务前启动游戏由此开关总控）"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "LaunchBeforeTask",
+          "kind": "bool",
+          "description": "任务前由 MAS 启动游戏（检测到游戏进程正在运行时跳过重复启动）"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "Path",
+          "kind": "path",
+          "description": "游戏路径（游戏本体 ZenlessZoneZero.exe）"
+        },
+        {
+          "section": "script",
+          "group": "Game",
+          "field": "WaitTime",
+          "kind": "int",
+          "description": "启动游戏后的等待时间（秒）"
+        },
+        {
+          "section": "script",
+          "group": "Info",
+          "field": "Name",
+          "kind": "string",
+          "description": "托管名称"
+        },
+        {
+          "section": "script",
+          "group": "Info",
+          "field": "RootPath",
+          "kind": "path",
+          "description": "zzz-od 安装根目录（含 OneDragon 启动器、src 与 config）"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "HardTimeLimit",
+          "kind": "int",
+          "description": "单账号运行总时限（分钟），包含等待和全部重试"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "ProxyTimesLimit",
+          "kind": "int",
+          "description": "每日代理次数上限"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "RunTimeLimit",
+          "kind": "int",
+          "description": "单次运行超时时间（分钟）；这是日志停滞超时（latest_time 距今），不是 总时长上限——一条龙持续写日志就不会触发；启动器层故障（不写应用层 日志）也靠它兜底超时后切换启动器"
+        },
+        {
+          "section": "script",
+          "group": "Run",
+          "field": "RunTimesLimit",
+          "kind": "int",
+          "description": "单次任务重试次数"
+        },
+        {
+          "section": "account",
+          "group": "game",
+          "field": "game_id",
+          "kind": "enum",
+          "description": "游戏客户端；@parent 继承托管，- 不订阅",
+          "options": [
+            "-",
+            "@parent"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "Game",
+          "field": "BilibiliAccountName",
+          "kind": "string",
+          "description": "B服登录账号名"
+        },
+        {
+          "section": "account",
+          "group": "Game",
+          "field": "CustomWinTitle",
+          "kind": "string",
+          "description": "自定义窗口标题"
+        },
+        {
+          "section": "account",
+          "group": "Game",
+          "field": "Dx12",
+          "kind": "bool",
+          "description": "DX12 启动（MAS 便捷开关：注入时把 -use-d3d12 合并进一条龙的 launch_argument_advance；上游无独立字段，勾选框是唯一权威）"
+        },
+        {
+          "section": "account",
+          "group": "Game",
+          "field": "FullScreen",
+          "kind": "enum",
+          "description": "全屏模式（上游枚举原值为字符串：'0'=窗口化 '1'=全屏）",
+          "options": [
+            "0",
+            "1"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "Game",
+          "field": "GameLanguage",
+          "kind": "enum",
+          "description": "游戏界面语言",
+          "options": [
+            "cn",
+            "en"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "Game",
+          "field": "GamePath",
+          "kind": "path",
+          "description": "游戏 exe 完整路径（ZenlessZoneZero.exe）"
+        },
+        {
+          "section": "account",
+          "group": "Game",
+          "field": "GameRegion",
+          "kind": "enum",
+          "description": "游戏区服（zzz-od game_account.yml 的 game_region 取值）",
+          "options": [
+            "cn",
+            "cn_b",
+            "us",
+            "eu",
+            "asia",
+            "twhkmo"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "Game",
+          "field": "LaunchArgument",
+          "kind": "bool",
+          "description": "一条龙游戏启动参数（game.yml 六字段，照抄上游 BasicGameConfig 默认值与取值；一条龙启动游戏时消费，总开关关闭则全部不生效）： 启动参数总开关"
+        },
+        {
+          "section": "account",
+          "group": "Game",
+          "field": "LaunchArgumentAdvance",
+          "kind": "string",
+          "description": "高级参数（原样透传给一条龙拼接，上游不解析，不做 shlex 校验）"
+        },
+        {
+          "section": "account",
+          "group": "Game",
+          "field": "Monitor",
+          "kind": "enum",
+          "description": "显示器序号（上游枚举原值为字符串）",
+          "options": [
+            "1",
+            "2",
+            "3",
+            "4"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "Game",
+          "field": "Platform",
+          "kind": "enum",
+          "description": "游戏平台（上游枚举 GamePlatformEnum.PC 的真实值为大写 'PC'）",
+          "options": [
+            "PC"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "Game",
+          "field": "PopupWindow",
+          "kind": "bool",
+          "description": "无边框窗口（一条龙拼参时转 -popupwindow）"
+        },
+        {
+          "section": "account",
+          "group": "Game",
+          "field": "ScreenSize",
+          "kind": "enum",
+          "description": "窗口尺寸（上游枚举原值）",
+          "options": [
+            "1920x1080",
+            "2560x1440",
+            "3840x2160"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "Game",
+          "field": "UseCustomWinTitle",
+          "kind": "bool",
+          "description": "是否使用自定义窗口标题"
+        },
+        {
+          "section": "account",
+          "group": "Info",
+          "field": "Id",
+          "kind": "secret",
+          "description": "登录账号（手机号/邮箱；留空沿用 zzz-od 已保存的登录态）"
+        },
+        {
+          "section": "account",
+          "group": "Info",
+          "field": "Password",
+          "kind": "secret",
+          "description": "登录密码（DPAPI 加密落盘，注入/回读写 game_account.yml 时经 get/set 自动加解密）"
+        },
+        {
+          "section": "account",
+          "group": "Info",
+          "field": "Base",
+          "kind": "enum",
+          "description": "base 来源（shared=共享/independent=独立/native=原生）",
+          "options": [
+            "shared",
+            "independent",
+            "native"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "Info",
+          "field": "LauncherMode",
+          "kind": "enum",
+          "description": "一条龙启动器选择（原生/独立两态通用）： 自动 = 优先用「上次成功」的启动器，启动失败自动换另一个重试并记住下一次 成功的那个；原始/集成 = 固定用对应启动器（对应 exe 未安装时回退可用项）",
+          "options": [
+            "自动",
+            "原始",
+            "集成"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "Notify",
+          "field": "Enabled",
+          "kind": "bool",
+          "description": "是否启用账号通知"
+        },
+        {
+          "section": "account",
+          "group": "Notify",
+          "field": "IfSendMail",
+          "kind": "bool",
+          "description": "是否发送邮件"
+        },
+        {
+          "section": "account",
+          "group": "Notify",
+          "field": "IfSendStatistic",
+          "kind": "bool",
+          "description": "是否发送账号统计信息"
+        },
+        {
+          "section": "account",
+          "group": "Notify",
+          "field": "IfServerChan",
+          "kind": "bool",
+          "description": "是否启用 Server 酱"
+        },
+        {
+          "section": "account",
+          "group": "Notify",
+          "field": "PushLogMode",
+          "kind": "enum",
+          "description": "任务报告节点详情的推送模式（运行记录 diff 出的各任务结果）： 关闭 = 不采集；逐条 = 逐条带回时间戳；汇总 = 按状态聚合",
+          "options": [
+            "关闭",
+            "逐条",
+            "汇总"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "Notify",
+          "field": "ServerChanKey",
+          "kind": "secret",
+          "description": "Server 酱密钥"
+        },
+        {
+          "section": "account",
+          "group": "Notify",
+          "field": "ToAddress",
+          "kind": "string",
+          "description": "账号通知收件地址"
+        },
+        {
+          "section": "account",
+          "group": "OneDragon",
+          "field": "AfterDone",
+          "kind": "enum",
+          "description": "游戏结束后操作（仅 MAS 拉起的一条龙运行消费：CLI 传参 --close-game / --shutdown 60；无=不传参，游戏保持运行。 与一条龙原生 GUI 的「结束后」下拉无关——原生 after_done 只在 从 GUI 内启动运行时被消费，CLI 路径不读它）",
+          "options": [
+            "无",
+            "关闭游戏",
+            "关机"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "OneDragon",
+          "field": "AppList",
+          "kind": "string",
+          "description": "一条龙任务编排（JSON 数组字符串 [{\"app_id\": \"...\", \"enabled\": true}, ...]， 数组顺序即执行顺序；enabled=false 的任务由 zzz-od 跳过）"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "config_path",
+          "kind": "string",
+          "description": "配置文件来源路径"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "mode",
+          "kind": "enum",
+          "description": "配置来源",
+          "options": [
+            "shared",
+            "independent",
+            "native"
+          ]
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "if_quick_config",
+          "kind": "bool",
+          "description": "覆写常规配置"
+        },
+        {
+          "section": "account",
+          "group": "info",
+          "field": "plan_id",
+          "kind": "string",
+          "description": "关联计划表 uid；- 表示未选"
+        }
+      ]
+    }
+  ]
+}
