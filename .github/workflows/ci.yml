@@ -123,6 +123,10 @@ jobs:
         run: |
           dotnet run --project winui3/tests/CalendarV2Checks/CalendarV2Checks.csproj --configuration Release
           if ($LASTEXITCODE -ne 0) { throw '任务库与日历 V2 回归未通过' }
+          python winui3/tests/verify_tasks_script_settings.py
+          if ($LASTEXITCODE -ne 0) { throw '任务库与编排页面静态回归未通过' }
+          dotnet run --project winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj --configuration Release -- --calendar-v2
+          if ($LASTEXITCODE -ne 0) { throw '任务库 MCP 与备份恢复回归未通过' }
 
   build:
     name: 编译

@@ -13,6 +13,14 @@ if (args.Length is 2 or 3 && args[0] == "--adaptations")
     return 0;
 }
 
+if (args is ["--calendar-v2"])
+{
+    await YomoriMcpServer.CheckOrchestrationAsync();
+    OrchestrationBackupChecks.Run();
+    Console.WriteLine("PASS calendar V2 MCP task isolation and backup/restore");
+    return 0;
+}
+
 if (args is ["--task-log-gpu-parity", var assetDirectory, var backend])
 {
     TaskLogModelChecks.RunGpuParity(assetDirectory, backend);
