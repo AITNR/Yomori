@@ -807,10 +807,8 @@ class _PipeWorkerProcess:
         self.native.close_handle(self.launcher_handle)
         self.launcher_handle = None
         if previous is not None:
-            try:
-                previous.close()
-            except ValueError:
-                pass
+            previous.wait(timeout=1.0)
+            self.process = None
         if self.log_stream is not None:
             self.log_stream.close()
         self.fallback_used = True
