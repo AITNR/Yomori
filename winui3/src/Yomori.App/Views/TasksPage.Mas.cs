@@ -228,8 +228,10 @@ public sealed partial class TasksPage
         {
             case "bool":
             {
-                var initial = current is JsonValue boolNode &&
-                              boolNode.TryGetValue<bool>(out var value) && value;
+                var initial = false;
+                var hasValue = current is JsonValue boolNode &&
+                               boolNode.TryGetValue<bool>(out initial);
+                var edited = false;
                 var toggle = new ToggleSwitch
                 {
                     Header = header,
@@ -237,8 +239,13 @@ public sealed partial class TasksPage
                     OffContent = "关闭",
                     IsOn = initial,
                 };
+                toggle.Toggled += (_, _) => edited = true;
                 input = toggle;
-                save = () => write(field, ValidateMasField(field, JsonValue.Create(toggle.IsOn)));
+                save = () =>
+                {
+                    JsonNode? value = !hasValue && !edited ? null : JsonValue.Create(toggle.IsOn);
+                    write(field, ValidateMasField(field, value));
+                };
                 break;
             }
             case "enum" when field.HasOptions:
@@ -926,6 +933,11 @@ public sealed partial class TasksPage
             if (!scriptJsonDirty) return;
             profile.SetScriptJson(scriptBox.Text);
             scriptJsonDirty = false;
+            scriptFieldBindings.Clear();
+            scriptFieldsPanel.Children.Clear();
+            scriptFieldsHeader.Visibility = scriptFieldsPanel.Visibility = Visibility.Collapsed;
+            scriptFieldsPager.Visibility = Visibility.Collapsed;
+            LoadScriptFields();
         }
         void FlushPlans()
         {
@@ -973,9 +985,8 @@ public sealed partial class TasksPage
             {
                 if (scriptJsonDirty)
                 {
-                    ApplyScriptEditor();
                     scriptFieldPage += delta;
-                    LoadScriptFields();
+                    ApplyScriptEditor();
                     ClearError();
                     return;
                 }

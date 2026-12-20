@@ -8,11 +8,14 @@ import argparse
 import ast
 import hashlib
 import json
+import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 import zipfile
 
@@ -60,6 +63,26 @@ RUNTIME_PERMISSIONS = [
     '仅在任务 Worker 中按需运行，不加入系统 PATH 或注册表',
     '只读加载固定运行环境与插件，运行数据写入本次任务的私有目录',
 ]
+RUNTIME_DISPLAY_NAME = '私有 Python 和 MAS SDK'
+RUNTIME_LICENSE = 'PSF-2.0 AND AGPL-3.0-or-later'
+RUNTIME_PTH = 'Lib\nDLLs\n.\nLib/site-packages\nsdk\nimport site\n'
+RUNTIME_CACHE_SCHEMA = 1
+RUNTIME_CACHE_ARCHIVE = 'mas-runtime.zip'
+RUNTIME_CACHE_METADATA = 'runtime-cache.json'
+RUNTIME_CACHE_RUNTIME_FIELDS = {
+    'entry', 'sdk', 'license', 'source', 'permissions', 'sha256', 'bytes',
+}
+RUNTIME_BASE_PATTERNS = ('python.exe', '*.dll', 'LICENSE.txt')
+RUNTIME_LIB_IGNORED = {'site-packages', 'test', 'idlelib', 'ensurepip'}
+RUNTIME_MAS_FILES = ('LICENSE', 'pyproject.toml', 'uv.lock', 'interface.json')
+RUNTIME_REQUIREMENTS = 'requirements-runtime.txt'
+RUNTIME_MAS_TREES = (
+    ('app', 'app'),
+    ('res', 'res'),
+    ('plugins/auto_mas_core/src', 'sdk'),
+)
+RUNTIME_IGNORED_NAMES = {'.git', '__pycache__', '.venv'}
+RUNTIME_TEMP_SUFFIXES = ('.tmp', '.temp', '.swp', '.swo', '~')
 
 # Trusted plugin sources. Only these repositories at these exact commits may
 # contribute code to the embedded component manifest. Permissions describe the
@@ -315,6 +338,234 @@ def package(source, name):
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
     print(name, path.stat().st_size, digest)
     return {'sha256': digest, 'bytes': path.stat().st_size}
+
+
+def _sha256_file(path):
+    with Path(path).open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def _is_runtime_temp_name(name):
+    lowered = name.lower()
+    return lowered.startswith('~$') or lowered.endswith(RUNTIME_TEMP_SUFFIXES)
+
+
+def _is_runtime_ignored(relative, extra=()):
+    ignored = {name.lower() for name in RUNTIME_IGNORED_NAMES}
+    ignored.update(name.lower() for name in extra)
+    for part in Path(relative).parts:
+        if part.lower() in ignored or _is_runtime_temp_name(part):
+            return True
+    return False
+
+
+def _iter_runtime_files(root, extra=()):
+    root = Path(root)
+    if not root.is_dir():
+        return []
+    result = []
+    for path in sorted(root.rglob('*')):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(root)
+        if _is_runtime_ignored(relative, extra):
+            continue
+        result.append((path, relative))
+    return result
+
+
+def _base_runtime_files(base):
+    base = Path(base)
+    found = {}
+    for pattern in RUNTIME_BASE_PATTERNS:
+        for path in base.glob(pattern):
+            if not path.is_file():
+                continue
+            relative = path.relative_to(base)
+            if _is_runtime_ignored(relative):
+                continue
+            logical = relative.as_posix()
+            found[logical] = (path, logical)
+    for folder, extra in (('DLLs', ()), ('Lib', RUNTIME_LIB_IGNORED)):
+        directory = base / folder
+        if not directory.is_dir():
+            raise ValueError(f'Missing Python runtime directory: {directory}')
+        for path, relative in _iter_runtime_files(directory, extra):
+            logical = (Path(folder) / relative).as_posix()
+            found[logical] = (path, logical)
+    return [found[key] for key in sorted(found)]
+
+
+def _mas_runtime_files(mas_root):
+    mas_root = Path(mas_root)
+    found = {}
+    for name in RUNTIME_MAS_FILES:
+        path = mas_root / name
+        if not path.is_file() or _is_runtime_ignored(Path(name)):
+            raise ValueError(f'Missing MAS runtime file: {path}')
+        found[name] = (path, name, name)
+    for folder, target in RUNTIME_MAS_TREES:
+        directory = mas_root / folder
+        if not directory.is_dir():
+            raise ValueError(f'Missing MAS runtime tree: {directory}')
+        for path, relative in _iter_runtime_files(directory):
+            logical = (Path(folder) / relative).as_posix()
+            runtime_path = (Path(target) / relative).as_posix()
+            found[logical] = (path, logical, runtime_path)
+    return [found[key] for key in sorted(found)]
+
+
+def _host_runtime_files(host_dir):
+    host_dir = Path(host_dir)
+    found = {}
+    for path in sorted(host_dir.glob('yomori_*.py')):
+        if path.is_file() and not _is_runtime_ignored(Path(path.name)):
+            found[path.name] = path
+    editor_fields = host_dir / 'editor_fields.py'
+    if not editor_fields.is_file():
+        raise ValueError(f'Missing packaging helper: {editor_fields}')
+    found[editor_fields.name] = editor_fields
+    return sorted(found.items())
+
+
+def _runtime_file_record(path, logical_path, runtime_path):
+    path = Path(path)
+    return {
+        'path': logical_path,
+        'runtime_path': runtime_path,
+        'bytes': path.stat().st_size,
+        'sha256': _sha256_file(path),
+    }
+
+
+def _canonical_json_bytes(value):
+    return json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(',', ':')
+    ).encode('utf8')
+
+
+def _run_quiet(args, cwd=None):
+    result = subprocess.run(
+        args, cwd=cwd, capture_output=True, text=True, encoding='utf8', errors='replace')
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()
+        raise RuntimeError(f"{' '.join(args)} failed: {detail}")
+    return result.stdout.strip()
+
+
+def _uv_version():
+    version = _run_quiet(['uv', '--version'])
+    if not version:
+        raise RuntimeError('uv version missing')
+    return version
+
+
+def _export_runtime_requirements():
+    output = Path(MAS) / RUNTIME_REQUIREMENTS
+    _run_quiet([
+        'uv', 'export', '--frozen', '--no-dev', '--no-emit-project', '--no-header',
+        '--output-file', RUNTIME_REQUIREMENTS,
+    ], cwd=MAS)
+    if not output.is_file():
+        raise RuntimeError('uv export did not produce requirements-runtime.txt')
+    return output.read_bytes()
+
+
+def _runtime_platform_info():
+    system = 'windows' if sys.platform == 'win32' else platform.system().lower()
+    machine = platform.machine().lower()
+    arch = {
+        'amd64': 'x64',
+        'x86_64': 'x64',
+    }.get(machine, machine)
+    return {'os': system or sys.platform, 'arch': arch}
+
+
+def _runtime_python_info():
+    return {
+        'implementation': sys.implementation.name,
+        'version': platform.python_version(),
+        'build': ' '.join(sys.version.split()),
+    }
+
+
+def runtime_cache_identity(
+    *,
+    base=None,
+    mas_root=None,
+    host_dir=None,
+    package_path=None,
+    uv_version=None,
+    requirements_sha256=None,
+    platform_info=None,
+    python_info=None,
+    mas_repository=None,
+    mas_commit=None,
+):
+    base = Path(sys.base_prefix if base is None else base)
+    mas_root = Path(MAS if mas_root is None else mas_root)
+    host_dir = Path(HOST_DIR if host_dir is None else host_dir)
+    package_path = Path(Path(__file__) if package_path is None else package_path)
+    if platform_info is None:
+        platform_info = _runtime_platform_info()
+    if python_info is None:
+        python_info = _runtime_python_info()
+    if uv_version is None:
+        uv_version = _uv_version()
+    if requirements_sha256 is None:
+        requirements_sha256 = hashlib.sha256(_export_runtime_requirements()).hexdigest()
+    if not isinstance(requirements_sha256, str) or not re.fullmatch(r'[0-9a-f]{64}', requirements_sha256):
+        raise ValueError('Runtime requirements hash invalid')
+
+    if mas_repository is None or mas_commit is None:
+        mas_project = tomllib.loads((mas_root / 'pyproject.toml').read_text('utf8')).get('project') or {}
+        repository = (mas_project.get('urls') or {}).get('Repository') or \
+            'https://github.com/AUTO-MAS-Project/AUTO-MAS'
+        if mas_repository is None:
+            mas_repository = normalize_repository(repository)
+        if mas_commit is None:
+            mas_commit = git_commit(mas_root)
+    if isinstance(mas_repository, str):
+        mas_repository = normalize_repository(mas_repository)
+    if isinstance(mas_commit, str):
+        mas_commit = mas_commit.strip().lower()
+    if not isinstance(mas_repository, str) or not re.fullmatch(
+            REPOSITORY.pattern, mas_repository, re.IGNORECASE):
+        raise ValueError('MAS repository invalid for runtime cache')
+    if not isinstance(mas_commit, str) or not re.fullmatch(r'[0-9a-f]{40}', mas_commit):
+        raise ValueError('MAS checkout commit missing for runtime cache')
+
+    inputs = {
+        'schema': RUNTIME_CACHE_SCHEMA,
+        'platform': platform_info,
+        'python': python_info,
+        'base_files': [
+            _runtime_file_record(path, logical, logical)
+            for path, logical in _base_runtime_files(base)
+        ],
+        'mas': {
+            'repository': mas_repository,
+            'commit': mas_commit,
+            'files': [
+                _runtime_file_record(path, logical, runtime_path)
+                for path, logical, runtime_path in _mas_runtime_files(mas_root)
+            ],
+        },
+        'host_files': [
+            _runtime_file_record(path, name, name)
+            for name, path in _host_runtime_files(host_dir)
+        ],
+        'package_runtime': _runtime_file_record(
+            package_path, 'winui3/mas-host/package_runtime.py', 'winui3/mas-host/package_runtime.py'),
+        'uv': {
+            'version': uv_version,
+            'requirements_sha256': requirements_sha256,
+        },
+    }
+    return {
+        'cache_key': hashlib.sha256(_canonical_json_bytes(inputs)).hexdigest(),
+        'inputs': inputs,
+    }
 
 
 def _node_name(node):
@@ -1434,7 +1685,202 @@ def _reused_runtime(zip_path, manifest_path, sdk, expected_source=None):
     return result
 
 
-def build(tag='unpublished', reuse_runtime_zip=None, reuse_runtime_manifest=None):
+def _atomic_copy_file(source, target):
+    source = Path(source)
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if source.resolve() == target.resolve():
+            return
+    except OSError:
+        pass
+    handle, temp_name = tempfile.mkstemp(
+        prefix=f'.{target.name}.', suffix='.tmp', dir=target.parent)
+    os.close(handle)
+    temp = Path(temp_name)
+    try:
+        shutil.copy2(source, temp)
+        os.replace(temp, target)
+    finally:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+
+
+def _atomic_write_text(target, value):
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle, temp_name = tempfile.mkstemp(
+        prefix=f'.{target.name}.', suffix='.tmp', dir=target.parent)
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(handle, 'w', encoding='utf8', newline='\n') as stream:
+            stream.write(value)
+        os.replace(temp, target)
+    finally:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+
+
+def _discard_runtime_cache(cache_dir):
+    cache_dir = Path(cache_dir)
+    for name in (RUNTIME_CACHE_ARCHIVE, RUNTIME_CACHE_METADATA):
+        try:
+            (cache_dir / name).unlink()
+        except OSError:
+            pass
+    try:
+        cache_dir.rmdir()
+    except OSError:
+        pass
+
+
+def _runtime_cache_record(runtime, sdk, expected_source):
+    if not isinstance(runtime, dict) or set(runtime) != RUNTIME_CACHE_RUNTIME_FIELDS:
+        raise ValueError('Runtime cache runtime fields invalid')
+    if runtime['entry'] != 'python.exe':
+        raise ValueError('Runtime cache entry must be python.exe')
+    if not isinstance(runtime['sdk'], str) or runtime['sdk'] != sdk or not sdk.strip():
+        raise ValueError('Runtime cache SDK mismatch')
+    if runtime['license'] != RUNTIME_LICENSE:
+        raise ValueError('Runtime cache license mismatch')
+    if not isinstance(runtime['source'], str) or not SOURCE_URL.fullmatch(runtime['source']):
+        raise ValueError('Runtime cache source is not a pinned AUTO-MAS repository URL')
+    if not isinstance(expected_source, str) or runtime['source'] != expected_source:
+        raise ValueError('Runtime cache source mismatch')
+    if runtime['permissions'] != RUNTIME_PERMISSIONS:
+        raise ValueError('Runtime cache permissions mismatch')
+    sha256 = runtime['sha256']
+    byte_count = runtime['bytes']
+    if not isinstance(sha256, str) or not re.fullmatch(r'[0-9a-f]{64}', sha256):
+        raise ValueError('Runtime cache sha256 invalid')
+    if type(byte_count) is not int or byte_count <= 0 or byte_count > MAX_ARCHIVE_BYTES:
+        raise ValueError('Runtime cache bytes invalid')
+    return {
+        'entry': runtime['entry'],
+        'sdk': runtime['sdk'],
+        'license': runtime['license'],
+        'source': runtime['source'],
+        'permissions': list(runtime['permissions']),
+        'sha256': sha256,
+        'bytes': byte_count,
+    }
+
+
+def _cached_runtime(cache_dir, identity, sdk, expected_source):
+    cache_dir = Path(cache_dir)
+    archive = cache_dir / RUNTIME_CACHE_ARCHIVE
+    metadata_path = cache_dir / RUNTIME_CACHE_METADATA
+    if not archive.exists() and not metadata_path.exists():
+        return None
+    try:
+        if not archive.is_file() or not metadata_path.is_file():
+            raise ValueError('incomplete runtime cache')
+        metadata = json.loads(metadata_path.read_text('utf8'))
+        if not isinstance(metadata, dict) or set(metadata) != {
+                'schema', 'cache_key', 'inputs', 'runtime'}:
+            raise ValueError('runtime cache metadata fields invalid')
+        if type(metadata['schema']) is not int or metadata['schema'] != RUNTIME_CACHE_SCHEMA:
+            raise ValueError('runtime cache schema mismatch')
+        key = metadata['cache_key']
+        if not isinstance(key, str) or not re.fullmatch(r'[0-9a-f]{64}', key) or \
+                key != identity['cache_key']:
+            raise ValueError('runtime cache key mismatch')
+        if _canonical_json_bytes(metadata['inputs']) != _canonical_json_bytes(identity['inputs']):
+            raise ValueError('runtime cache inputs mismatch')
+        runtime = _runtime_cache_record(metadata['runtime'], sdk, expected_source)
+        _verify_archive(archive, runtime['sha256'], runtime['bytes'], ['python.exe'])
+        target = OUT / RUNTIME_CACHE_ARCHIVE
+        _atomic_copy_file(archive, target)
+        _verify_archive(target, runtime['sha256'], runtime['bytes'], ['python.exe'])
+        runtime['display_name'] = RUNTIME_DISPLAY_NAME
+        return runtime
+    except Exception as exc:
+        _discard_runtime_cache(cache_dir)
+        print(f'Runtime cache miss: {exc}', file=sys.stderr)
+        return None
+
+
+def _write_runtime_cache(cache_dir, identity, runtime):
+    cache_dir = Path(cache_dir)
+    record = _runtime_cache_record(
+        {key: runtime[key] for key in RUNTIME_CACHE_RUNTIME_FIELDS},
+        runtime.get('sdk'), runtime.get('source'))
+    archive = OUT / RUNTIME_CACHE_ARCHIVE
+    _verify_archive(archive, record['sha256'], record['bytes'], ['python.exe'])
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    _atomic_copy_file(archive, cache_dir / RUNTIME_CACHE_ARCHIVE)
+    metadata = {
+        'schema': RUNTIME_CACHE_SCHEMA,
+        'cache_key': identity['cache_key'],
+        'inputs': identity['inputs'],
+        'runtime': record,
+    }
+    _atomic_write_text(
+        cache_dir / RUNTIME_CACHE_METADATA,
+        json.dumps(metadata, indent=2, ensure_ascii=False, sort_keys=True) + '\n',
+    )
+
+
+def _build_runtime(sdk, mas_source, requirements=None):
+    if requirements is None:
+        requirements = _export_runtime_requirements()
+    RUNTIME.mkdir()
+    base = Path(sys.base_prefix)
+    for source, logical in _base_runtime_files(base):
+        target = RUNTIME / logical
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+    requirements_path = Path(MAS) / RUNTIME_REQUIREMENTS
+    requirements_path.write_bytes(requirements)
+    subprocess.run([
+        'uv', 'pip', 'install', '--target', str(RUNTIME / 'Lib/site-packages'),
+        '--require-hashes', '-r', RUNTIME_REQUIREMENTS,
+    ], cwd=MAS, check=True)
+    (RUNTIME / 'python312._pth').write_text(RUNTIME_PTH, encoding='ascii')
+    for source, _logical, runtime_path in _mas_runtime_files(MAS):
+        target = RUNTIME / runtime_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+    for name, source in _host_runtime_files(HOST_DIR):
+        shutil.copy2(source, RUNTIME / name)
+    runtime = package(RUNTIME, 'mas-runtime')
+    runtime.update(
+        entry='python.exe',
+        sdk=sdk,
+        license=RUNTIME_LICENSE,
+        source=mas_source,
+        display_name=RUNTIME_DISPLAY_NAME,
+        permissions=list(RUNTIME_PERMISSIONS),
+    )
+    return runtime
+
+
+def _runtime_for_build(sdk, mas_source, reuse_runtime_zip=None, reuse_runtime_manifest=None,
+                       runtime_cache_dir=None):
+    if reuse_runtime_zip:
+        return _reused_runtime(reuse_runtime_zip, reuse_runtime_manifest, sdk, mas_source)
+    if runtime_cache_dir is None:
+        return _build_runtime(sdk, mas_source)
+    requirements = _export_runtime_requirements()
+    identity = runtime_cache_identity(
+        requirements_sha256=hashlib.sha256(requirements).hexdigest())
+    runtime = _cached_runtime(runtime_cache_dir, identity, sdk, mas_source)
+    if runtime is not None:
+        return runtime
+    runtime = _build_runtime(sdk, mas_source, requirements)
+    try:
+        _write_runtime_cache(runtime_cache_dir, identity, runtime)
+    except Exception as exc:
+        print(f'Runtime cache write failed; using new archive: {exc}', file=sys.stderr)
+    return runtime
+
+
+def build(tag='unpublished', reuse_runtime_zip=None, reuse_runtime_manifest=None,
+          runtime_cache_dir=None):
     if sys.platform != 'win32' or sys.version_info[:2] != (3, 12):
         raise RuntimeError('Windows CPython 3.12 required')
     tag = (tag or '').strip()
@@ -1442,47 +1888,19 @@ def build(tag='unpublished', reuse_runtime_zip=None, reuse_runtime_manifest=None
         raise ValueError(f'Invalid component tag: {tag!r}')
     if bool(reuse_runtime_zip) != bool(reuse_runtime_manifest):
         raise ValueError('--reuse-runtime-zip and --reuse-runtime-manifest must be used together')
+    if runtime_cache_dir is not None:
+        runtime_cache_dir = str(runtime_cache_dir).strip()
+        if not runtime_cache_dir:
+            raise ValueError('--runtime-cache-dir must not be empty')
+        if reuse_runtime_zip:
+            raise ValueError('--runtime-cache-dir cannot be combined with runtime reuse')
     OUT.mkdir()
     sdk = tomllib.loads((MAS / 'plugins/auto_mas_core/pyproject.toml').read_text('utf8'))['project']['version']
     mas_project = tomllib.loads((MAS / 'pyproject.toml').read_text('utf8'))['project']
     mas_source = source_url(
         mas_project.get('urls', {}).get('Repository') or 'https://github.com/AUTO-MAS-Project/AUTO-MAS', MAS)
-    if reuse_runtime_zip:
-        runtime = _reused_runtime(reuse_runtime_zip, reuse_runtime_manifest, sdk, mas_source)
-    else:
-        RUNTIME.mkdir()
-        base = Path(sys.base_prefix)
-        for pattern in ('python.exe', '*.dll', 'LICENSE.txt'):
-            for file in base.glob(pattern):
-                shutil.copy2(file, RUNTIME)
-        shutil.copytree(base / 'DLLs', RUNTIME / 'DLLs')
-        shutil.copytree(base / 'Lib', RUNTIME / 'Lib', ignore=shutil.ignore_patterns('site-packages', '__pycache__', 'test', 'idlelib', 'ensurepip'))
-        subprocess.run(['uv', 'export', '--frozen', '--no-dev', '--no-emit-project', '-o', 'requirements-runtime.txt'], cwd=MAS, check=True)
-        subprocess.run(['uv', 'pip', 'install', '--target', str(RUNTIME / 'Lib/site-packages'),
-                        '--require-hashes', '-r', str(MAS / 'requirements-runtime.txt')], check=True)
-        # The private interpreter never inherits system Python packages or PYTHONPATH.
-        (RUNTIME / 'python312._pth').write_text('Lib\nDLLs\n.\nLib/site-packages\nsdk\nimport site\n', encoding='ascii')
-        for folder in ('app', 'res'):
-            shutil.copytree(MAS / folder, RUNTIME / folder)
-        shutil.copytree(MAS / 'plugins/auto_mas_core/src', RUNTIME / 'sdk')
-        for file in ('LICENSE', 'pyproject.toml', 'uv.lock', 'interface.json'):
-            shutil.copy2(MAS / file, RUNTIME / file)
-        host_dir = ROOT / 'winui3/mas-host'
-        for file in host_dir.glob('yomori_*.py'):
-            shutil.copy2(file, RUNTIME / file.name)
-        editor_fields = host_dir / 'editor_fields.py'
-        if not editor_fields.is_file():
-            raise ValueError(f'Missing packaging helper: {editor_fields}')
-        shutil.copy2(editor_fields, RUNTIME / editor_fields.name)
-        runtime = package(RUNTIME, 'mas-runtime')
-        runtime.update(
-            entry='python.exe',
-            sdk=sdk,
-            license='PSF-2.0 AND AGPL-3.0-or-later',
-            source=mas_source,
-            display_name='私有 Python 和 MAS SDK',
-            permissions=list(RUNTIME_PERMISSIONS),
-        )
+    runtime = _runtime_for_build(
+        sdk, mas_source, reuse_runtime_zip, reuse_runtime_manifest, runtime_cache_dir)
 
     analyses = {}
     plugins = {}
@@ -1800,16 +2218,33 @@ def verify_manifest_file(manifest_path, assets_dir=None, expected_tag=None):
     print(f'Verified {count} plugins in {path}')
 
 
-if __name__ == '__main__':
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tag', default='unpublished', help='component archive tag')
     parser.add_argument('--reuse-runtime-zip', help='reuse an existing mas-runtime.zip without repackaging')
     parser.add_argument('--reuse-runtime-manifest', help='manifest describing the reused runtime hash and bytes')
+    parser.add_argument('--runtime-cache-key', action='store_true',
+                        help='print the exact runtime cache key and exit')
+    parser.add_argument('--runtime-cache-dir',
+                        help='verified runtime cache directory for the regular build')
     parser.add_argument('--verify-manifest', help='verify an existing mas-components.json and its archives')
     parser.add_argument('--assets', default=str(OUT), help='asset directory for --verify-manifest')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.runtime_cache_key:
+        if args.verify_manifest or args.reuse_runtime_zip or args.reuse_runtime_manifest or \
+                args.runtime_cache_dir is not None:
+            parser.error('--runtime-cache-key cannot be combined with build, reuse, or verification options')
+        print(runtime_cache_identity()['cache_key'])
+        return 0
+    if args.runtime_cache_dir is not None and (args.reuse_runtime_zip or args.reuse_runtime_manifest):
+        parser.error('--runtime-cache-dir cannot be combined with runtime reuse')
     if args.verify_manifest:
         expected = None if args.tag == 'unpublished' else args.tag
         verify_manifest_file(args.verify_manifest, args.assets, expected)
     else:
-        build(args.tag, args.reuse_runtime_zip, args.reuse_runtime_manifest)
+        build(args.tag, args.reuse_runtime_zip, args.reuse_runtime_manifest, args.runtime_cache_dir)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

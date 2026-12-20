@@ -152,16 +152,82 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: 安装固定版本 uv
+        shell: pwsh
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
+        run: |
+          python -m pip install --disable-pip-version-check --no-input "uv==0.12.3"
+          if ($LASTEXITCODE -ne 0) { throw 'uv 安装失败' }
+          uv --version
+          $cache = (& uv cache dir).Trim()
+          if ($LASTEXITCODE -ne 0) { throw '无法读取 uv 缓存目录' }
+          $expected = [IO.Path]::GetFullPath($env:UV_CACHE_DIR)
+          if (-not [string]::Equals([IO.Path]::GetFullPath($cache), $expected, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "uv 缓存目录不一致：$cache / $expected"
+          }
+          "uv cache dir：$cache"
+      - name: 计算依赖缓存键
+        id: cache_keys
+        shell: pwsh
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Get-TextHash([string]$text) {
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try {
+              return ([Convert]::ToHexString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text)))).ToLowerInvariant()
+            } finally {
+              $sha.Dispose()
+            }
+          }
+          $rust = @(& rustc -Vv; & cargo -V) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw '无法读取 Rust 工具链版本' }
+          $python = (& python -c "import platform; print(platform.python_version())").Trim()
+          if ($LASTEXITCODE -ne 0) { throw '无法读取 Python 版本' }
+          $uv = (& uv --version).Trim()
+          if ($LASTEXITCODE -ne 0) { throw '无法读取 uv 版本' }
+          "cargo_toolchain=$((Get-TextHash $rust).Substring(0, 16))" >> $env:GITHUB_OUTPUT
+          "uv_prefix=$((Get-TextHash ("$python`n$uv")).Substring(0, 16))" >> $env:GITHUB_OUTPUT
+      - name: 还原 Cargo 依赖缓存
+        id: cargo_cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.cargo_toolchain }}-${{ hashFiles('winui3/agent-rs/Cargo.lock') }}
+          restore-keys: |
+            cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.cargo_toolchain }}-
+      - name: 还原 uv 依赖缓存
+        id: uv_cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/uv-cache
+          key: uv-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.uv_prefix }}-${{ hashFiles('upstream/mas/uv.lock', 'upstream/mas/pyproject.toml') }}
+          restore-keys: |
+            uv-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.uv_prefix }}-
+      - name: 编译 MAS 单元测试
+        shell: pwsh
+        run: ./winui3/tools/Run-MasCiSuite.ps1 -Mode Build
       - name: 测试分帧与非法输入
-        run: 'cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib mas::tests::'
+        shell: pwsh
+        run: ./winui3/tools/Run-MasCiSuite.ps1 -Mode Test -Filter 'mas::tests::'
       - name: 测试跨机 MAS 传输窗口与标识
-        run: 'cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib mas_transport::tests::'
+        shell: pwsh
+        run: ./winui3/tools/Run-MasCiSuite.ps1 -Mode Test -Filter 'mas_transport::tests::'
       - name: 测试 MAS 组件同步校验
-        run: 'cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib mas_assets::tests::'
+        shell: pwsh
+        run: ./winui3/tools/Run-MasCiSuite.ps1 -Mode Test -Filter 'mas_assets::tests::'
       - name: 测试 ZIP 安全解压
-        run: 'cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib zip_safe::tests::'
+        shell: pwsh
+        run: ./winui3/tools/Run-MasCiSuite.ps1 -Mode Test -Filter 'zip_safe::tests::'
       - name: 测试 MAS 下载安全校验
-        run: 'cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib mas_downloads::tests::'
+        shell: pwsh
+        run: ./winui3/tools/Run-MasCiSuite.ps1 -Mode Test -Filter 'mas_downloads::tests::'
       - name: Worker 协议与组件路径校验
         run: python winui3/mas-host/tests/worker_protocol_check.py
       - name: Worker 日志脱敏与动态凭据校验
@@ -172,8 +238,9 @@ jobs:
         run: python winui3/mas-host/tests/service_catalog_check.py
       - name: 准备固定版本依赖
         working-directory: upstream/mas
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
         run: |
-          python -m pip install uv
           uv export --frozen --no-emit-project --output-file requirements-ci.txt
           uv pip install --system -r requirements-ci.txt
       - name: 核对 SDK 与插件声明兼容性
@@ -191,10 +258,29 @@ jobs:
           $env:MAS_PATHS = @{source_root=$root; work_path=$work; cwd=$work; data_path=$work} | ConvertTo-Json -Compress
           python winui3/mas-host/tests/provider_check.py
           if ($LASTEXITCODE -ne 0) { throw 'MAS 通道绑定检查失败' }
-          cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib mas::tests:: -- --ignored --nocapture --test-threads=1
+          ./winui3/tools/Run-MasCiSuite.ps1 -Mode Test -Filter 'mas::tests::' -Ignored
       - name: 上游合成任务端到端回归
         working-directory: upstream/mas
         run: python -m pytest -q tests/core/test_execution_session.py -k test_real_l3_replays_validation_and_derived_result
+      - name: 计算 MAS 运行时缓存键
+        id: runtime_key
+        shell: pwsh
+        env:
+          PYTHONUTF8: '1'
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
+        run: |
+          $key = & python winui3/mas-host/package_runtime.py --runtime-cache-key
+          if ($LASTEXITCODE -ne 0) { throw 'MAS 运行时缓存键计算失败' }
+          $key = (@($key) -join "`n").Trim()
+          if ($key -notmatch '^[0-9a-f]{64}$') { throw "无效的 MAS 运行时缓存键：$key" }
+          "runtime=$key" >> $env:GITHUB_OUTPUT
+      - name: 还原 MAS 运行时缓存
+        id: runtime_cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/mas-runtime-cache
+          key: mas-runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.runtime_key.outputs.runtime }}
 
       - name: 创建私有 Python 和插件组件
         id: runtime
@@ -204,13 +290,14 @@ jobs:
           PR_NUM: ${{ github.event.pull_request.number }}
           RUN_NUM: ${{ github.run_number }}
           PYTHONUTF8: '1'
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
         run: |
           if ($env:EVENT -eq 'pull_request') {
             $tag = "pr-$($env:PR_NUM)-$($env:RUN_NUM)"
           } else {
             $tag = "build-$($env:RUN_NUM)"
           }
-          python winui3/mas-host/package_runtime.py --tag $tag
+          python winui3/mas-host/package_runtime.py --tag $tag --runtime-cache-dir "$env:RUNNER_TEMP/mas-runtime-cache"
           if ($LASTEXITCODE -ne 0) { throw 'MAS 打包失败' }
           python winui3/mas-host/package_runtime.py --verify-manifest mas-assets/mas-components.json --assets mas-assets --tag $tag
           if ($LASTEXITCODE -ne 0) { throw 'MAS 组件清单校验失败' }
@@ -221,6 +308,33 @@ jobs:
           if ($null -eq $manifestData.plugins -or @($manifestData.plugins.PSObject.Properties).Count -eq 0) { throw 'MAS 组件清单缺少插件' }
           if ($null -eq $manifestData.services) { throw 'MAS 组件清单缺少根 services 表' }
           "tag=$tag" >> $env:GITHUB_OUTPUT
+      - name: 校验 MAS 运行时缓存逻辑
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
+        run: python winui3/mas-host/tests/runtime_cache_check.py
+      - name: 保存 Cargo 依赖缓存
+        if: steps.cargo_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.cargo_toolchain }}-${{ hashFiles('winui3/agent-rs/Cargo.lock') }}
+      - name: 保存 uv 依赖缓存
+        if: steps.uv_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/uv-cache
+          key: uv-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.uv_prefix }}-${{ hashFiles('upstream/mas/uv.lock', 'upstream/mas/pyproject.toml') }}
+      - name: 保存 MAS 运行时缓存
+        if: steps.runtime_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/mas-runtime-cache
+          key: mas-runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.runtime_key.outputs.runtime }}
       - uses: actions/upload-artifact@v4
         with:
           name: mas-components
