@@ -548,9 +548,9 @@ Check(MasEditorLocalization.Present(planModeField).Options
     "known plan modes display in Chinese");
 
 var localizedEditorJson = (JsonObject)declaredEditorJson.DeepClone();
-var localizedEditorField = localizedEditorJson["fields"]!.AsArray()
-    .First(node => node!.AsObject()["section"]?.GetValue<string>() == "script" &&
-                    node.AsObject()["field"]?.GetValue<string>() == "Mode")!.AsObject();
+var localizedEditorField = localizedEditorJson["script_fields"]!.AsArray()
+    .OfType<JsonObject>()
+    .First(node => node["field"]?.GetValue<string>() == "Mode");
 localizedEditorField["label_i18n"] = new JsonObject { ["zh-CN"] = "运行模式（本地化）" };
 localizedEditorField["description_i18n"] = new JsonObject { ["zh-CN"] = "插件提供的中文说明。" };
 localizedEditorField["group_label_i18n"] = new JsonObject { ["zh-CN"] = "扩展设置" };
@@ -583,9 +583,9 @@ Check(localizedModeAgain.ChineseLabel == "运行模式（本地化）" &&
     "optional Chinese field metadata roundtrips and resolves values case-insensitively");
 
 var invalidLocalizationJson = (JsonObject)declaredEditorJson.DeepClone();
-var invalidLocalizationField = invalidLocalizationJson["fields"]!.AsArray()
-    .First(node => node!.AsObject()["section"]?.GetValue<string>() == "script" &&
-                    node.AsObject()["field"]?.GetValue<string>() == "Mode")!.AsObject();
+var invalidLocalizationField = invalidLocalizationJson["script_fields"]!.AsArray()
+    .OfType<JsonObject>()
+    .First(node => node["field"]?.GetValue<string>() == "Mode");
 invalidLocalizationField["label_i18n"] = "not-an-object";
 invalidLocalizationField["description_i18n"] = new JsonObject { ["zh-CN"] = new string('长', 241) };
 invalidLocalizationField["option_labels"] = new JsonObject
@@ -602,9 +602,9 @@ Check(invalidLocalizedMode.ChineseLabel == string.Empty &&
     "invalid or oversized localization metadata is ignored without breaking the schema");
 
 var fallbackOptionLocalizationJson = (JsonObject)declaredEditorJson.DeepClone();
-var fallbackOptionLocalizationField = fallbackOptionLocalizationJson["fields"]!.AsArray()
-    .First(node => node!.AsObject()["section"]?.GetValue<string>() == "script" &&
-                    node.AsObject()["field"]?.GetValue<string>() == "Mode")!.AsObject();
+var fallbackOptionLocalizationField = fallbackOptionLocalizationJson["script_fields"]!.AsArray()
+    .OfType<JsonObject>()
+    .First(node => node["field"]?.GetValue<string>() == "Mode");
 fallbackOptionLocalizationField["option_labels"] = new JsonObject
 {
     ["zh-CN"] = new JsonObject { ["unknown"] = "无效条目" },
