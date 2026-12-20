@@ -23,6 +23,12 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      mas_measure:
+        description: 启用 MAS 运行时内存验收
+        required: false
+        default: false
+        type: boolean
 
 # 同一分支的多个提交排队跑，**不取消**：取消了那一版就没有归档了。
 # 代价是连续 push 时会排队；想省 minutes 就把下面改成 true。
@@ -34,6 +40,322 @@ permissions:
   contents: read
 
 jobs:
+  mas-compatibility:
+    name: MAS 运行环境、执行器及插件验证
+    outputs:
+      tag: ${{ steps.runtime.outputs.tag }}
+    if: github.event_name == 'workflow_dispatch' && github.ref_name == 'feat/mas-plugin-host'
+    runs-on: windows-latest
+    timeout-minutes: 24
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS
+          ref: d6f9081c65c328d40a15d566289eab0806d1d490
+          path: upstream/mas
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-BetterGI-Adapter
+          ref: 53683fc707f85769c0d412fc15ab8b6b854683b3
+          path: upstream/bettergi
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-MAA-Adapter
+          ref: 5ef50a4576407df22592cad7983c12b9c324d41f
+          path: upstream/maa
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-Okww-Adapter
+          ref: 735e6331b3e1db2a0c9a2aea740aaacfd11820ba
+          path: upstream/okww
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-Whimbox-Adapter
+          ref: 515aecf3b5b8ecb228958769bf8af5ab399d5670
+          path: upstream/whimbox
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-ZzzOd-Adapter
+          ref: b3da3ef0420c74ebb99ec82b272421670ebf86e4
+          path: upstream/zzzod
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-OkNte-Adapter
+          ref: 15cb5bdba34d91183e2145a08ea8fce9776a1d07
+          path: upstream/oknte
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-SRC-Adapter
+          ref: 3ebe763343064598c8ed11653b34f855ca7568b1
+          path: upstream/src
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-BAAH-Adapter
+          ref: 2a369074f4d620e1a788673adc6f4205a700b766
+          path: upstream/baah
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-General-Emulator-Adapter
+          ref: 53234a935e0983b7f6ec13cfe747cd4c962c5b23
+          path: upstream/general_emulator
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-LDPlayer-Adapter
+          ref: 01547a9027e6568e60a90ab5de1dee5707efd28d
+          path: upstream/ldplayer
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-ModAVD-Adapter
+          ref: 3257203ae6d45c7ccde84fe9793e22117587ff3b
+          path: upstream/mod_avd
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-MuMu-Adapter
+          ref: 78a6fa13845b62695a2ed6db247df3579c010b1b
+          path: upstream/mumu
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-Win-Process-Adapter
+          ref: b8767724815a393c2177367011e604bb1ee828ee
+          path: upstream/win_process
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-Running-Overview
+          ref: afaca6f2c2ac10289818eb60c43e3489693db654
+          path: upstream/running_overview
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/auto-mas-plugin-tool-obs-replay
+          ref: b7d399445f2005d10b6ecfb25da8ea616cad1cdc
+          path: upstream/obs_replay
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AUTO-MAS-Project/auto-mas-plugin-tool-virtual-display
+          ref: 603ab17b0455e9400b83f16254ca39212e7bfd20
+          path: upstream/virtual_display
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 安装固定版本 uv
+        shell: pwsh
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
+        run: |
+          python -m pip install --disable-pip-version-check --no-input "uv==0.12.3"
+          if ($LASTEXITCODE -ne 0) { throw 'uv 安装失败' }
+          uv --version
+          $cache = (& uv cache dir).Trim()
+          if ($LASTEXITCODE -ne 0) { throw '无法读取 uv 缓存目录' }
+          $expected = [IO.Path]::GetFullPath($env:UV_CACHE_DIR)
+          if (-not [string]::Equals([IO.Path]::GetFullPath($cache), $expected, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "uv 缓存目录不一致：$cache / $expected"
+          }
+          "uv cache dir：$cache"
+      - name: 计算依赖缓存键
+        id: cache_keys
+        shell: pwsh
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Get-TextHash([string]$text) {
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try {
+              return ([Convert]::ToHexString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text)))).ToLowerInvariant()
+            } finally {
+              $sha.Dispose()
+            }
+          }
+          $rust = @(& rustc -Vv; & cargo -V) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw '无法读取 Rust 工具链版本' }
+          $python = (& python -c "import platform; print(platform.python_version())").Trim()
+          if ($LASTEXITCODE -ne 0) { throw '无法读取 Python 版本' }
+          $uv = (& uv --version).Trim()
+          if ($LASTEXITCODE -ne 0) { throw '无法读取 uv 版本' }
+          "cargo_toolchain=$((Get-TextHash $rust).Substring(0, 16))" >> $env:GITHUB_OUTPUT
+          "uv_prefix=$((Get-TextHash ("$python`n$uv")).Substring(0, 16))" >> $env:GITHUB_OUTPUT
+      - name: 还原 Cargo 依赖缓存
+        id: cargo_cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.cargo_toolchain }}-${{ hashFiles('winui3/agent-rs/Cargo.lock') }}
+          restore-keys: |
+            cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.cargo_toolchain }}-
+      - name: 还原 uv 依赖缓存
+        id: uv_cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/uv-cache
+          key: uv-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.uv_prefix }}-${{ hashFiles('upstream/mas/uv.lock', 'upstream/mas/pyproject.toml') }}
+          restore-keys: |
+            uv-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.uv_prefix }}-
+      - name: 编译 MAS 单元测试
+        shell: pwsh
+        run: ./winui3/tools/Run-MasCiSuite.ps1 -Mode Build
+      - name: 测试分帧与非法输入
+        shell: pwsh
+        run: ./winui3/tools/Run-MasCiSuite.ps1 -Mode Test -Filter 'mas::tests::'
+      - name: 测试跨机 MAS 传输窗口与标识
+        shell: pwsh
+        run: ./winui3/tools/Run-MasCiSuite.ps1 -Mode Test -Filter 'mas_transport::tests::'
+      - name: 测试 MAS 组件同步校验
+        shell: pwsh
+        run: ./winui3/tools/Run-MasCiSuite.ps1 -Mode Test -Filter 'mas_assets::tests::'
+      - name: 测试 ZIP 安全解压
+        shell: pwsh
+        run: ./winui3/tools/Run-MasCiSuite.ps1 -Mode Test -Filter 'zip_safe::tests::'
+      - name: 测试 MAS 下载安全校验
+        shell: pwsh
+        run: ./winui3/tools/Run-MasCiSuite.ps1 -Mode Test -Filter 'mas_downloads::tests::'
+      - name: Worker 协议与组件路径校验
+        run: python winui3/mas-host/tests/worker_protocol_check.py
+      - name: Worker 日志脱敏与动态凭据校验
+        run: python winui3/mas-host/tests/redaction_check.py
+      - name: 编辑字段元数据校验
+        run: python winui3/mas-host/tests/editor_fields_check.py
+      - name: MAS 服务依赖目录校验
+        run: python winui3/mas-host/tests/service_catalog_check.py
+      - name: MAS 管理员权限策略与清单校验
+        run: python winui3/mas-host/tests/admin_policy_check.py
+      - name: 准备固定版本依赖
+        working-directory: upstream/mas
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
+        run: |
+          uv export --frozen --no-emit-project --output-file requirements-ci.txt
+          uv pip install --system -r requirements-ci.txt
+      - name: 核对 SDK 与插件声明兼容性
+        run: python winui3/mas-host/tests/compatibility_check.py
+      - name: 原版 Worker 握手与 BetterGI 类型校验
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path upstream/mas).Path
+          $work = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP mas-work)).FullName
+          $env:MAS_PYTHON = (Get-Command python).Source
+          $env:PYTHONUTF8 = '1'
+          $env:PYTHONPATH = @($root, "$root/plugins/auto_mas_core/src", (Resolve-Path upstream/bettergi/src).Path, (Resolve-Path upstream/okww/src).Path, (Resolve-Path winui3/mas-host).Path, (Resolve-Path winui3/mas-host/tests).Path) -join ';'
+          $env:MAS_ROOTS = python -c "import json,sys; print(json.dumps(sys.path))"
+          $env:MAS_PATHS = @{source_root=$root; work_path=$work; cwd=$work; data_path=$work} | ConvertTo-Json -Compress
+          python winui3/mas-host/tests/provider_check.py
+          if ($LASTEXITCODE -ne 0) { throw 'MAS 通道绑定检查失败' }
+          ./winui3/tools/Run-MasCiSuite.ps1 -Mode Test -Filter 'mas::tests::' -Ignored
+      - name: 上游合成任务端到端回归
+        working-directory: upstream/mas
+        run: python -m pytest -q tests/core/test_execution_session.py -k test_real_l3_replays_validation_and_derived_result
+      - name: 计算 MAS 运行时缓存键
+        id: runtime_key
+        shell: pwsh
+        env:
+          PYTHONUTF8: '1'
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
+        run: |
+          $key = & python winui3/mas-host/package_runtime.py --runtime-cache-key
+          if ($LASTEXITCODE -ne 0) { throw 'MAS 运行时缓存键计算失败' }
+          $key = (@($key) -join "`n").Trim()
+          if ($key -notmatch '^[0-9a-f]{64}$') { throw "无效的 MAS 运行时缓存键：$key" }
+          "runtime=$key" >> $env:GITHUB_OUTPUT
+      - name: 还原 MAS 运行时缓存
+        id: runtime_cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/mas-runtime-cache
+          key: mas-runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.runtime_key.outputs.runtime }}
+
+      - name: 创建私有 Python 和插件组件
+        id: runtime
+        shell: pwsh
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+          RUN_NUM: ${{ github.run_number }}
+          PYTHONUTF8: '1'
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
+        run: |
+          if ($env:EVENT -eq 'pull_request') {
+            $tag = "pr-$($env:PR_NUM)-$($env:RUN_NUM)"
+          } else {
+            $tag = "build-$($env:RUN_NUM)"
+          }
+          python winui3/mas-host/package_runtime.py --tag $tag --runtime-cache-dir "$env:RUNNER_TEMP/mas-runtime-cache"
+          if ($LASTEXITCODE -ne 0) { throw 'MAS 打包失败' }
+          python winui3/mas-host/package_runtime.py --verify-manifest mas-assets/mas-components.json --assets mas-assets --tag $tag
+          if ($LASTEXITCODE -ne 0) { throw 'MAS 组件清单校验失败' }
+          $manifestData = Get-Content mas-assets/mas-components.json -Raw | ConvertFrom-Json
+          if ($manifestData.tag -ne $tag) { throw "MAS 组件清单标签与归档标签不一致：$($manifestData.tag) / $tag" }
+          if ($null -eq $manifestData.plugins -or @($manifestData.plugins.PSObject.Properties).Count -eq 0) { throw 'MAS 组件清单缺少插件' }
+          if ($null -eq $manifestData.services) { throw 'MAS 组件清单缺少根 services 表' }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+      - name: 验证 MAS 独立环境加载
+        shell: pwsh
+        env:
+          PYTHONUTF8: '1'
+          YOMORI_MAS_MEASURE: ${{ inputs.mas_measure && '1' || '0' }}
+        run: |
+          python winui3/mas-host/tests/relocated.py
+          if ($LASTEXITCODE -ne 0) { throw '独立环境加载失败' }
+      - name: 校验 MAS 运行时缓存逻辑
+        env:
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
+        run: python winui3/mas-host/tests/runtime_cache_check.py
+      - name: 保存 Cargo 依赖缓存
+        if: steps.cargo_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.cargo_toolchain }}-${{ hashFiles('winui3/agent-rs/Cargo.lock') }}
+      - name: 保存 uv 依赖缓存
+        if: steps.uv_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/uv-cache
+          key: uv-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.uv_prefix }}-${{ hashFiles('upstream/mas/uv.lock', 'upstream/mas/pyproject.toml') }}
+      - name: 保存 MAS 运行时缓存
+        if: steps.runtime_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/mas-runtime-cache
+          key: mas-runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.runtime_key.outputs.runtime }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mas-components
+          path: mas-assets/
+          compression-level: 0
+          if-no-files-found: error
+
   adaptations:
     name: 校验脚本适配
     runs-on: windows-latest
@@ -95,17 +417,22 @@ jobs:
 
   build:
     name: 编译
-    needs: adaptations
-    if: needs.adaptations.outputs.data_only != 'true'
+    needs: [adaptations, mas-compatibility]
+    if: >-
+      !cancelled() && needs.adaptations.result == 'success' &&
+      needs.adaptations.outputs.data_only != 'true' &&
+      (needs.mas-compatibility.result == 'success' || needs.mas-compatibility.result == 'skipped')
     uses: ./.github/workflows/build.yml
     with:
+      mas_tag: ${{ needs.mas-compatibility.outputs.tag || '' }}
       self_contained: true # 测试版也做成解压即用（只比框架依赖大 30MB 左右）
 
   # ─────────────────────────────────── 每一次编译都归档一份
   archive:
     name: 归档本次构建
-    needs: build
+    needs: [build, mas-compatibility]
     if: >-
+      !cancelled() &&
       needs.build.result == 'success' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository)
@@ -121,15 +448,23 @@ jobs:
           name: ${{ needs.build.outputs.artifact_name }}
           path: dist
 
+      - uses: actions/download-artifact@v4
+        if: needs.mas-compatibility.result == 'success'
+        with:
+          name: mas-components
+          path: mas-assets
       - name: 计算归档标签
         id: tag
         env:
           EVENT: ${{ github.event_name }}
           PR_NUM: ${{ github.event.pull_request.number }}
           RUN_NUM: ${{ github.run_number }}
+          MAS_TAG: ${{ needs.mas-compatibility.outputs.tag || '' }}
         run: |
           set -euo pipefail
-          if [ "$EVENT" = "pull_request" ]; then
+          if [ -n "$MAS_TAG" ]; then
+            tag="$MAS_TAG"
+          elif [ "$EVENT" = "pull_request" ]; then
             tag="pr-${PR_NUM}-${RUN_NUM}"
           else
             tag="build-${RUN_NUM}"
@@ -137,10 +472,143 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "::notice::本次构建的归档标签：$tag"
 
+      - name: 校验 MAS 归档清单与组件哈希
+        if: needs.mas-compatibility.result == 'success'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          manifest='mas-assets/mas-components.json'
+          test -f "$manifest"
+          jq -e --arg tag "$TAG" '
+            . as $root |
+            ([
+              {
+                name: "auto-mas-whimbox-adapter",
+                module: "whimbox_adapter",
+                script_type: "Whimbox",
+                repository: "https://github.com/AUTO-MAS-Project/AUTO-MAS-Whimbox-Adapter",
+                ref: "515aecf3b5b8ecb228958769bf8af5ab399d5670"
+              },
+              {
+                name: "auto-mas-zzzod-adapter",
+                module: "zzzod_adapter",
+                script_type: "ZzzOd",
+                repository: "https://github.com/AUTO-MAS-Project/AUTO-MAS-ZzzOd-Adapter",
+                ref: "b3da3ef0420c74ebb99ec82b272421670ebf86e4"
+              }
+            ]) as $admins |
+            ($admins | map(.name)) as $admin_names |
+            .schema == 2 and
+            .tag == $tag and
+            (.sdk | type == "string" and length > 0) and
+            (.runtime.entry == "python.exe") and
+            (.runtime.sdk == $root.sdk) and
+            (.runtime.license | type == "string" and length > 0 and length <= 120) and
+            (.runtime.sha256 | test("^[0-9a-f]{64}$")) and
+            (.runtime.tree_sha256 | test("^[0-9a-f]{64}$")) and
+            (.runtime.bytes > 0 and .runtime.bytes <= 8589934592) and
+            (.runtime.source | test("^https://github\\.com/AUTO-MAS-Project/[A-Za-z0-9._-]+/tree/[0-9a-f]{40}$")) and
+            ((.runtime.permissions | type) == "array") and
+            ((.runtime.permissions | length) > 0) and
+            (all(.runtime.permissions[]; type == "string" and length > 0 and length <= 400)) and
+            ((.plugins | type) == "object") and
+            ((.plugins | length) > 0) and
+            (($admins | all(.[]; . as $admin |
+              $root.plugins[$admin.name] != null and
+              $root.plugins[$admin.name].execution_privilege == "inherit-admin" and
+              $root.plugins[$admin.name].requires_elevation == true and
+              $root.plugins[$admin.name].module == $admin.module and
+              $root.plugins[$admin.name].script_type == $admin.script_type and
+              $root.plugins[$admin.name].repository == $admin.repository and
+              $root.plugins[$admin.name].source == ($admin.repository + "/tree/" + $admin.ref)
+            ))) and
+            ((.services | type) == "object") and
+            (all(.services | to_entries[];
+              (.value | type) == "object" and
+              .value.plugin_package == .key and
+              ($root.plugins[.value.plugin_package] != null) and
+              ($root.plugins[.value.plugin_package].execution_privilege == "ordinary") and
+              ($root.plugins[.value.plugin_package].requires_elevation | not) and
+              (.value.plugin_hash | test("^[0-9a-f]{64}$")) and
+              .value.plugin_hash == $root.plugins[.value.plugin_package].sha256
+            )) and
+            (all(.plugins | to_entries[];
+              .key as $name | .value as $plugin |
+              ($admin_names | index($name) != null) as $isAdmin |
+              $plugin.requires_elevation as $requiresElevation |
+              ($requiresElevation and $plugin.execution_privilege != "inherit-admin") as $blocked |
+              (.key | test("^auto-mas-[a-z0-9][a-z0-9-]{0,70}$")) and
+              ($plugin.version | type == "string" and length > 0) and
+              ($plugin.module | type == "string" and test("^[A-Za-z_][A-Za-z0-9_]{0,63}$")) and
+              ($plugin.entry == "src/\($plugin.module)/__init__.py") and
+              ($plugin.script_type | type == "string" and length <= 80) and
+              ($plugin.supported_modes | type == "array") and
+              (all($plugin.supported_modes[]; . == "AutoProxy" or . == "ScriptConfig" or . == "ScriptView")) and
+              (($plugin.supported_modes | length) == ($plugin.supported_modes | unique | length)) and
+              (($plugin.script_type | length) > 0 or ($plugin.supported_modes | length) == 0) and
+              (($plugin.script_type | length) == 0 or ($plugin.supported_modes | length) > 0) and
+              ($plugin.declared_supports_execution | type == "boolean") and
+              ($plugin.supports_execution | type == "boolean") and
+              ($plugin.supports_main_execution | type == "boolean") and
+              ($requiresElevation | type == "boolean") and
+              ($plugin.execution_privilege == (if $isAdmin then "inherit-admin" else "ordinary" end)) and
+              ($plugin.policy_version == 1) and
+              ($plugin.tree_sha256 | test("^[0-9a-f]{64}$")) and
+              ($plugin.supports_execution == ($plugin.declared_supports_execution and ($blocked | not))) and
+              (($plugin.declared_supports_execution | not) or ($plugin.supported_modes | index("AutoProxy") != null)) and
+              (($plugin.supports_execution | not) or ($plugin.supported_modes | index("AutoProxy") != null)) and
+              ($plugin.supports_main_execution == (($plugin.script_type | length) > 0 and ($blocked | not))) and
+              (($plugin.script_type | length) > 0 or (($plugin.supports_execution | not) and ($plugin.supports_main_execution | not))) and
+              (($isAdmin | not) or (($plugin.service_plugins // []) | length) == 0) and
+              ($plugin.dependencies | type == "array") and
+              (all($plugin.dependencies[]; . == "auto-mas-core==" + $root.sdk or (startswith("auto-mas-core") | not))) and
+              (($plugin.script_type | length) == 0 or ($plugin.dependencies | index("auto-mas-core==" + $root.sdk) != null)) and
+              ($plugin.sha256 | test("^[0-9a-f]{64}$")) and
+              ($plugin.bytes > 0 and $plugin.bytes <= 8589934592) and
+              ($plugin.source | test("^https://github\\.com/AUTO-MAS-Project/[A-Za-z0-9._-]+/tree/[0-9a-f]{40}$")) and
+              ($plugin.repository | test("^https://github\\.com/AUTO-MAS-Project/[A-Za-z0-9._-]+$")) and
+              ($plugin.license | type == "string" and length > 0 and length <= 120) and
+              ($plugin.permissions | type == "array" and length > 0) and
+              (all($plugin.permissions[]; type == "string" and length > 0 and length <= 400)) and
+              (($plugin.service_plugins // []) | type == "array") and
+              (all(($plugin.service_plugins // [])[];
+                . as $service |
+                ((keys | sort) == ["config","module","name","phase","plugin_hash","plugin_package"]) and
+                ($service.name | type == "string" and length > 0) and
+                ($service.phase == "before" or $service.phase == "after") and
+                ($service.module | test("^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$")) and
+                ($service.config == null or ($service.config | type) == "object") and
+                ($service.plugin_package != $name) and
+                ($root.plugins[$service.plugin_package] != null) and
+                ($service.plugin_hash == $root.plugins[$service.plugin_package].sha256) and
+                ($root.plugins[$service.plugin_package].execution_privilege == "ordinary") and
+                ($root.plugins[$service.plugin_package].requires_elevation | not) and
+                (($service.module | split(":")[0]) as $moduleRoot |
+                  $moduleRoot == $root.plugins[$service.plugin_package].module or
+                  ($moduleRoot | startswith($root.plugins[$service.plugin_package].module + "."))) and
+                ([$root.services[] | select(.plugin_package == $service.plugin_package and .plugin_hash == $service.plugin_hash)] | length == 1)
+              ))
+            ))
+          ' "$manifest" >/dev/null
+          verify_asset() {
+            local name="$1" expected_bytes="$2" expected_sha="$3" file="mas-assets/$1.zip"
+            test -f "$file"
+            test "$(stat -c%s "$file")" = "$expected_bytes"
+            test "$(sha256sum "$file" | cut -d' ' -f1)" = "$expected_sha"
+          }
+          verify_asset mas-runtime \
+            "$(jq -r '.runtime.bytes' "$manifest")" \
+            "$(jq -r '.runtime.sha256' "$manifest")"
+          while IFS=$'\t' read -r name bytes sha; do
+            verify_asset "$name" "$bytes" "$sha"
+          done < <(jq -r '.plugins | to_entries[] | [.key, (.value.bytes | tostring), .value.sha256] | @tsv' "$manifest" | tr -d '\r')
+
       - name: 发布归档（预发布）
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
+          BUILD_SHA: ${{ github.sha }}
           ZIP: ${{ needs.build.outputs.zip_name }}
           SETUP: ${{ needs.build.outputs.setup_name }}
           VER: ${{ needs.build.outputs.version }}
@@ -155,7 +623,7 @@ jobs:
           # 重跑同一轮 run 时 tag 会撞同名 —— 先删旧的（连 tag），保证留下来的是这一份
           gh release delete "$TAG" --yes --cleanup-tag --repo "$GITHUB_REPOSITORY" || true
 
-          SHORT_SHA="${GITHUB_SHA:0:7}"
+          SHORT_SHA="${BUILD_SHA:0:7}"
 
           # PR 事件没有 head_commit.message，兜一句说明，免得说明里空一块
           COMMIT_LINE="$COMMIT_MSG"
@@ -218,8 +686,10 @@ jobs:
             assets=("dist/$SETUP" "dist/$ZIP")
           fi
 
+          if [ -d mas-assets ]; then assets+=(mas-assets/*.zip mas-assets/mas-components.json); fi
           gh release create "$TAG" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" \
+            --target "$BUILD_SHA" \
             --title "$TITLE" \
             --notes-file notes.md \
             --prerelease

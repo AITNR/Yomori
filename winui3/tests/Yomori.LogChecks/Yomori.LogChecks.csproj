@@ -15,6 +15,7 @@
     <Compile Include="PerformanceRegressionChecks.cs" />
     <Compile Include="WorkingSetTrimChecks.cs" />
     <Compile Include="WorkingSetTrimDispatchStubs.cs" />
+    <Compile Include="MasComponentTransportChecks.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\WorkingSetTrimScheduler.cs;..\..\src\Yomori.App\Services\WorkingSetTrimmer.cs" />
     <Compile Include="AgentTestStubs.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentPayloadIdentity.cs" Link="Production\Services\AgentPayloadIdentity.cs" />
@@ -27,6 +28,7 @@
     <Compile Include="..\..\src\Yomori.App\Models\AppConfig.cs;..\..\src\Yomori.App\Models\WindowConfig.cs;..\..\src\Yomori.App\Models\WindowBackdrops.cs;..\..\src\Yomori.App\Models\ExportOptions.cs;..\..\src\Yomori.App\Models\TaskScopePlanner.cs;..\..\src\Yomori.App\Models\ChannelScope.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\Enums.cs" Link="Production\Models\Enums.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\TaskConfig.cs" Link="Production\Models\TaskConfig.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\MasProfile.cs" Link="Production\Models\MasProfile.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\TaskTypeModels.cs" Link="Production\Models\TaskTypeModels.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\*LogAdapter.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\ExternalLogModels.cs" Link="Production\Models\ExternalLogModels.cs" />
@@ -41,6 +43,9 @@
 
     <Compile Include="..\..\src\Yomori.App\Services\RdpBridge.cs" Link="Production\Services\RdpBridge.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentProtocol.cs" Link="Production\Services\AgentProtocol.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\MasRemoteTransport.cs" Link="Production\Services\MasRemoteTransport.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\MasRemoteDownloads.cs" Link="Production\Services\MasRemoteDownloads.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\MasComponentTransport.cs" Link="Production\Services\MasComponentTransport.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\MstscaxHostIpc.cs" Link="Production\Services\MstscaxHostIpc.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentKeyStore.cs;..\..\src\Yomori.App\Services\AgentSessionServer.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentSessionManager.cs;..\..\src\Yomori.App\Services\AgentSessionGateway.cs;..\..\src\Yomori.App\Services\AgentLogProjector.cs" />
@@ -55,6 +60,7 @@
     <Compile Include="..\..\src\Yomori.App\Services\TaskLogModel.cs" Link="Production\Services\TaskLogModel.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\TaskLogModelInput.cs;..\..\src\Yomori.App\Services\TaskLogModelProcess.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\FailureLog.cs" Link="Production\Services\FailureLog.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\MasSettlementPolicy.cs" Link="Production\Services\MasSettlementPolicy.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\TaskLogPanel.cs" Link="Production\Services\TaskLogPanel.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\TaskLogTokenizer.cs" Link="Production\Services\TaskLogTokenizer.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ExternalLogTail.cs" Link="Production\Services\ExternalLogTail.cs" />

@@ -537,6 +537,8 @@ pub struct Runner {
     dropped_log_frames: std::sync::atomic::AtomicUsize,
     log_drop_reasons: std::sync::atomic::AtomicUsize,
     snapshot_failures: Mutex<HashMap<proc::ProcessFailure, (u32, Instant)>>,
+    mas_transport: Arc<crate::mas_transport::MasTransport>,
+    mas_assets: Arc<crate::mas_assets::MasAssets>,
 }
 
 impl Runner {
@@ -548,6 +550,8 @@ impl Runner {
         stats: Arc<StatsRecorder>,
         shot_dir: PathBuf,
         status_cache: Arc<Mutex<Option<Frame>>>,
+        mas_transport: Arc<crate::mas_transport::MasTransport>,
+        mas_assets: Arc<crate::mas_assets::MasAssets>,
     ) -> Arc<Self> {
         Arc::new(Self {
             config,
@@ -563,6 +567,8 @@ impl Runner {
             dropped_log_frames: std::sync::atomic::AtomicUsize::new(0),
             log_drop_reasons: std::sync::atomic::AtomicUsize::new(0),
             snapshot_failures: Mutex::new(HashMap::new()),
+            mas_transport,
+            mas_assets,
         })
     }
 
@@ -1364,12 +1370,17 @@ impl Runner {
 
         let name = task.display_name();
         let script_text = task.script_path.trim().to_string();
+        let remote_mas = task.mas_plugin.is_some() && crate::mas::is_remote_arguments(&task.args);
         let timeout_seconds = task.timeout_seconds();
 
         self.log(&format!("开始执行任务：{name}"));
         self.log(&session_marker(&name, "START"));
-        self.log(&format!("脚本路径：{script_text}"));
-        if task.use_args && !task.args.trim().is_empty() {
+        if task.mas_plugin.is_some() {
+            self.log(&format!("MAS 插件：{}", task.mas_plugin.as_deref().unwrap_or_default()));
+        } else {
+            self.log(&format!("脚本路径：{script_text}"));
+        }
+        if task.mas_plugin.is_none() && task.use_args && !task.args.trim().is_empty() {
             self.log(&format!("启动参数：{}", task.args.trim()));
         }
 
@@ -1385,53 +1396,80 @@ impl Runner {
                 monitor_spec.describe(), MONITOR_ABSENT_GRACE_SECONDS as i32));
         }
 
-        if script_text.is_empty() {
-            self.log.trace("script_start_path_unset", &self.config.command_id, index, 0, 0);
-            let message = format!("任务「{name}」脚本路径为空，已跳过。");
-            self.log(&message);
-            self.mark_task_error(&message);
-            self.raise_task_completed(&name, index, total, 0, "脚本路径为空，已跳过", true);
-            return RunOutcome::Continue;
-        }
-
-        let script_path = match expand_path(&script_text) {
-            Some(path) => path,
-            None => {
-                self.log.trace("script_start_path_invalid", &self.config.command_id, index, 0, 0);
-                let message = format!("任务「{name}」脚本路径非法，已跳过：{script_text}");
+        let (script_path, file_name, arguments, working_directory) = if remote_mas {
+            let remote = match crate::mas::parse_remote_arguments(&task.args) {
+                Ok(remote) => remote,
+                Err(error) => {
+                    self.log.trace("mas_worker_manifest_rejected", &self.config.command_id, index, 0, 0);
+                    let message = format!("任务「{name}」MAS 远端描述无效，已跳过：{error}");
+                    self.log(&message);
+                    self.mark_task_error(&message);
+                    self.raise_task_completed(&name, index, total, 0, "MAS 执行前校验失败，已跳过", true);
+                    return RunOutcome::Continue;
+                }
+            };
+            let resolved = match crate::mas::resolve_remote_launch(task, &remote) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    self.log.trace("mas_worker_manifest_rejected", &self.config.command_id, index, 0, 0);
+                    let message = format!("任务「{name}」MAS 执行前校验失败，已跳过：{error}");
+                    self.log(&message);
+                    self.mark_task_error(&message);
+                    self.raise_task_completed(&name, index, total, 0, "MAS 执行前校验失败，已跳过", true);
+                    return RunOutcome::Continue;
+                }
+            };
+            (resolved.file.clone(), resolved.file, task.args.clone(), resolved.working_directory)
+        } else {
+            if script_text.is_empty() {
+                self.log.trace("script_start_path_unset", &self.config.command_id, index, 0, 0);
+                let message = format!("任务「{name}」脚本路径为空，已跳过。");
                 self.log(&message);
                 self.mark_task_error(&message);
-                self.raise_task_completed(&name, index, total, 0, "脚本路径非法，已跳过", true);
+                self.raise_task_completed(&name, index, total, 0, "脚本路径为空，已跳过", true);
                 return RunOutcome::Continue;
             }
-        };
 
-        if let Err(error) = check_script_entry(&script_path) {
-            self.log.trace("script_start_path_stat_failed", &self.config.command_id, index,
-                i64::from(error.raw_os_error().unwrap_or(-1)), 0);
-            let cause = script_entry_cause(error.kind());
-            let message = format!("任务「{name}」{cause}，已跳过：{script_path}");
-            self.log(&message);
-            self.mark_task_error(&message);
-            self.raise_task_completed(&name, index, total, 0, &format!("{cause}，已跳过"), true);
-            return RunOutcome::Continue;
-        }
+            let script_path = match expand_path(&script_text) {
+                Some(path) => path,
+                None => {
+                    self.log.trace("script_start_path_invalid", &self.config.command_id, index, 0, 0);
+                    let message = format!("任务「{name}」脚本路径非法，已跳过：{script_text}");
+                    self.log(&message);
+                    self.mark_task_error(&message);
+                    self.raise_task_completed(&name, index, total, 0, "脚本路径非法，已跳过", true);
+                    return RunOutcome::Continue;
+                }
+            };
 
-        let (file_name, arguments) = match build_command(&script_path, task.use_args, &task.args) {
-            Ok(pair) => pair,
-            Err(error) => {
-                let message = format!("任务「{name}」构建启动命令失败，已跳过：{error}");
+            if let Err(error) = check_script_entry(&script_path) {
+                self.log.trace("script_start_path_stat_failed", &self.config.command_id, index,
+                    i64::from(error.raw_os_error().unwrap_or(-1)), 0);
+                let cause = script_entry_cause(error.kind());
+                let message = format!("任务「{name}」{cause}，已跳过：{script_path}");
                 self.log(&message);
                 self.mark_task_error(&message);
-                self.raise_task_completed(&name, index, total, 0, "构建启动命令失败，已跳过", true);
+                self.raise_task_completed(&name, index, total, 0, &format!("{cause}，已跳过"), true);
                 return RunOutcome::Continue;
             }
-        };
 
-        let working_directory = std::path::Path::new(&script_path)
-            .parent()
-            .map(|path| path.to_string_lossy().to_string())
-            .unwrap_or_default();
+            let (file_name, arguments) = match build_command(&script_path, task.use_args, &task.args) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    let message = format!("任务「{name}」构建启动命令失败，已跳过：{error}");
+                    self.log(&message);
+                    self.mark_task_error(&message);
+                    self.raise_task_completed(&name, index, total, 0, "构建启动命令失败，已跳过", true);
+                    return RunOutcome::Continue;
+                }
+            };
+
+            let working_directory = std::path::Path::new(&script_path)
+                .parent()
+                .map(|path| path.to_string_lossy().to_string())
+                .unwrap_or_default();
+            (script_path, file_name, arguments, working_directory)
+        };
 
         let mut window_diagnostics = MonitorDiagnostics { runner: self, task_index: index, active: HashMap::new(),
             observed: HashSet::new(), commandline_failure: None };
@@ -1474,10 +1512,16 @@ impl Runner {
         let mut report = |stage, code| self.log.trace(stage, &self.config.command_id, index,
             i64::from(code), startup.elapsed().as_millis() as u64);
         let elevation = launch_ok_ap.then(|| crate::integrity::probe_with_log(&self.log, &self.config.command_id, index));
-        let start = if launch_ok_ap && elevation.flatten() != Some(true) {
+        let start = if task.mas_plugin.is_some() {
+            crate::mas::start_worker(task, &file_name, &arguments, &working_directory,
+                &self.log, &self.config.command_id, index, &mut report, &self.tx, &self.mas_transport,
+                &self.mas_assets)
+        } else if launch_ok_ap && elevation.flatten() != Some(true) {
             report("script_start_runas_selected", 0);
             proc::start_elevated(&file_name, &arguments, &working_directory, &mut report)
-        } else { proc::start_process(&file_name, &arguments, &working_directory, &mut report) };
+        } else {
+            proc::start_process(&file_name, &arguments, &working_directory, &mut report)
+        };
         let owner = match start {
             Ok(owner) => owner,
             Err(error) => {
@@ -1549,7 +1593,7 @@ impl Runner {
                 self.mark_task_error(&message);
             }
             if found { LaunchConfirmation::Confirmed } else { LaunchConfirmation::Failed }
-        } else if monitor_ok_window {
+        } else if monitor_ok_window || task.mas_plugin.is_some() {
             // OK 的直接进程可以在更新交接时先退出，主循环仍需等待本轮脚本窗口。
             LaunchConfirmation::Confirmed
         } else {
@@ -1720,6 +1764,11 @@ impl Runner {
                             return self.finish_task_with_log(task, pid, &name, index, total, started, message, true);
                         };
                         self.log.trace("script_exit", &self.config.command_id, index, i64::from(code), self.stop.elapsed(started).as_millis() as u64);
+                        if task.mas_plugin.is_some() && code != 0 {
+                            let message = format!("MAS 插件执行失败，退出码：{code}。未通过业务终态校验或异常退出，请查看插件日志、脚本目录、账号和权限。");
+                            self.mark_task_error(&message);
+                            return self.finish_task_with_log(task, pid, &name, index, total, started, &message, true);
+                        }
                         if track_ok_ap && code != 0 {
                             let message = format!("ok-ap 工作进程异常退出，退出码：{code}");
                             self.mark_task_error(&message);
@@ -2063,8 +2112,24 @@ impl Runner {
         Some(file_name)
     }
 
+    fn should_reap_mas_on_timeout(task: &TaskSpec) -> bool {
+        timeout_action::normalize(&task.timeout_action) == timeout_action::SKIP_AND_CONTINUE
+            && task.mas_plugin.is_some()
+    }
+
     fn handle_timeout(&self, task: &TaskSpec, pid: u32, name: &str) -> RunOutcome {
-        match timeout_action::normalize(&task.timeout_action) {
+        let action = timeout_action::normalize(&task.timeout_action);
+        if Self::should_reap_mas_on_timeout(task) {
+            // A MAS Worker left running keeps the account lock and pipe alive; the next task
+            // would either fail busy or race the old execution. Always reap it on timeout.
+            self.log(&format!(
+                "任务「{name}」超时：MAS 任务不允许保留旧 Worker（会继续占用账号锁和管道），正在强制收尾本次进程树后继续下一个任务。"));
+            self.terminate_tracked_tree(pid, "超时处理");
+            self.untrack(pid);
+            self.raise_status("运行中");
+            return RunOutcome::Continue;
+        }
+        match action {
             timeout_action::SKIP_AND_CONTINUE => {
                 self.log(&format!(
                     "任务「{name}」超时：按照配置不结束当前脚本，直接继续下一个任务。注意：这可能导致多个脚本同时运行。"));
@@ -2924,10 +2989,15 @@ fn build_cleanup_plan(task: &TaskSpec, script_path: Option<&str>) -> Vec<(&'stat
         }
     };
 
-    if let Some(path) = script_path {
-        if path.to_lowercase().ends_with(".exe") {
-            if let Some(name) = std::path::Path::new(path).file_name() {
-                push(&mut launcher, &name.to_string_lossy());
+    // MAS tasks execute the private runtime interpreter, not the selected game script.
+    // Never register python.exe for name-based cleanup: another channel or account may be
+    // running its own Worker. MAS cleanup relies on the tracked process tree instead.
+    if task.mas_plugin.is_none() {
+        if let Some(path) = script_path {
+            if path.to_lowercase().ends_with(".exe") {
+                if let Some(name) = std::path::Path::new(path).file_name() {
+                    push(&mut launcher, &name.to_string_lossy());
+                }
             }
         }
     }
@@ -3099,6 +3169,17 @@ fn schedule_shutdown(delay_seconds: i32, log: Arc<AgentLog>, command_id: String)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mas_timeout_never_leaves_worker_running() {
+        let task = |value: &str| serde_json::from_str::<TaskSpec>(value).unwrap();
+        assert!(Runner::should_reap_mas_on_timeout(&task(
+            r#"{"timeout_action":"skip_and_continue","mas_plugin":"auto-mas-bettergi-adapter"}"#)));
+        assert!(!Runner::should_reap_mas_on_timeout(&task(
+            r#"{"timeout_action":"skip_and_continue"}"#)));
+        assert!(!Runner::should_reap_mas_on_timeout(&task(
+            r#"{"timeout_action":"kill_and_continue","mas_plugin":"auto-mas-bettergi-adapter"}"#)));
+    }
 
     #[test]
     fn log_pump_flushes_once_when_runner_releases_its_sender() {

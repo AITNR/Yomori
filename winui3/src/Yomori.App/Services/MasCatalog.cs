@@ -1,0 +1,379 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net.Http;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Yomori.Services;
+
+internal sealed record MasListing(
+    string Package, string Name, string Version, string Description, string Dependencies,
+    string License, string Author, string Repository, string Homepage, string Category, string Tags)
+{
+    public override string ToString()
+    {
+        var component = MasComponents.FindTarget(Package);
+        var privilege = component is null ? string.Empty : "  ·  " + MasCatalog.PrivilegeLabel(component);
+        return $"{Name}  ·  {Version}  ·  {Category}{privilege}\n{Package}";
+    }
+
+    public string Details
+    {
+        get
+        {
+            var lines = new List<string>();
+            if (Description.Length > 0) lines.Add(Description);
+            lines.Add($"分类：{Category}");
+            if (Author.Length > 0) lines.Add($"作者：{Author}");
+            lines.Add($"许可证：{(License.Length > 0 ? License : "未声明")}");
+            var source = Repository.Length > 0 ? Repository : Homepage;
+            if (source.Length > 0) lines.Add($"来源：{source}");
+            lines.Add($"依赖：{Dependencies}");
+            lines.Add($"包名：{Package}");
+            var component = MasComponents.FindTarget(Package);
+            if (component is null)
+            {
+                lines.Add("当前受信组件清单（内置及已验证的在线目录）未包含此插件的兼容版本，仅可浏览；目录浏览或导入不等同于兼容，不会安装或执行。");
+                return string.Join("\n", lines);
+            }
+            if (!string.Equals(component.Version, Version, StringComparison.Ordinal))
+                lines.Add($"目录版本 {Version}；受信清单版本 {component.Version}，安装按受信清单版本执行。");
+            else if (component.ScriptType.Length > 0)
+                lines.Add($"受信清单版本 {component.Version}（{component.ScriptType} · {component.Module}）");
+            else
+                lines.Add($"受信清单版本 {component.Version}（非脚本组件 · {component.Module}）");
+            lines.Add("权限档：" + MasCatalog.PrivilegeLabel(component));
+            lines.Add(MasCatalog.PrivilegeExplanation(component));
+            var modes = component.SupportedModes.Length == 0
+                ? "未声明"
+                : string.Join("、", component.SupportedModes.Select(ModeLabel));
+            lines.Add($"插件 ID：{component.PluginId} · 入口：{component.Plugin.Entry.Replace((char)92, '/')}");
+            lines.Add($"支持模式：{modes}");
+            if (component.Dependencies.Length > 0)
+                lines.Add("声明依赖：" + string.Join("；", component.Dependencies));
+            lines.Add($"组件许可证：{component.License}");
+            lines.Add($"组件来源：{component.Source}");
+            if (component.Permissions.Length > 0) lines.Add("运行权限：" + string.Join("；", component.Permissions));
+            if (component.RuntimeLicense.Length > 0) lines.Add($"私有运行环境许可：{component.RuntimeLicense}");
+            if (component.RuntimeSource.Length > 0) lines.Add($"私有运行环境来源：{component.RuntimeSource}");
+            if (component.RuntimePermissions.Length > 0)
+                lines.Add("运行环境权限：" + string.Join("；", component.RuntimePermissions));
+            if (component.SupportsExecution && component.SupportsMode("AutoProxy"))
+                lines.Add(component.InheritAdmin
+                    ? "执行会话：插件声明支持本地用户独立执行会话；沿用当前管理员权限仅在运行该任务的代理以管理员启动且目标会话已登录时可用，不触发 UAC。"
+                    : "执行会话：插件声明支持本地用户独立执行会话，使用 Yomori 通道的当前登录会话运行，不接管或注销会话。");
+            else if (component.SupportsMainExecution)
+                lines.Add(component.InheritAdmin
+                    ? "执行会话：插件仅支持与主控同一用户主会话，可加入本机队列，但不能用于独立用户会话或跨机执行；沿用当前管理员权限仅在运行该任务的进程以管理员启动且目标会话已登录时可用，不触发 UAC。"
+                    : "执行会话：插件仅支持与主控同一用户主会话，可加入本机队列，但不能用于独立用户会话或跨机执行。");
+            else
+                lines.Add("执行会话：插件未声明可用的本地用户独立执行会话或主控主会话，仅可安装，不能加入执行队列。");
+            return string.Join("\n", lines);
+        }
+    }
+
+    private static string ModeLabel(string mode) => mode switch
+    {
+        "AutoProxy" => "自动代理（AutoProxy）",
+        "ScriptConfig" => "脚本配置（ScriptConfig）",
+        "ScriptView" => "脚本查看（ScriptView）",
+        _ => mode,
+    };
+}
+
+internal static class MasCatalog
+{
+    private const string Url = "https://data.auto-mas.top/api/v1/files/auto-mas/Client/plugins/download";
+    private const int Limit = 8 * 1024 * 1024;
+    private static MasListing[]? _last;
+    internal static MasListing[]? Last => Volatile.Read(ref _last);
+
+    private static readonly string CachePath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Yomori", "MAS", "catalog-cache.json");
+
+    internal static MasListing[] Bundled() => MasComponents.All().Select(package => new MasListing(
+        package.Name, package.DisplayName, package.Version,
+        "当前受信组件清单（内置及已验证的在线目录）内的固定版本，可离线查看安装状态。",
+        package.Dependencies.Length > 0
+            ? string.Join("、", package.Dependencies)
+            : string.IsNullOrEmpty(MasComponents.SdkVersion) ? "由本机构建清单固定" : "auto-mas-core " + MasComponents.SdkVersion,
+        package.License, "AUTO-MAS Team",
+        package.Repository.Length > 0 ? package.Repository : package.Source, string.Empty,
+        BundledCategory(package), string.Empty)).ToArray();
+
+    internal static string PrivilegeLabel(MasComponents.Package component) =>
+        component.InheritAdmin ? "沿用当前管理员权限" : "普通权限";
+
+    internal static string PrivilegeExplanation(MasComponents.Package component) =>
+        component.InheritAdmin
+            ? "权限说明：沿用当前管理员权限由 Yomori 受信准入表决定；仅当运行该任务的代理以管理员权限启动且目标账户已登录在对应交互会话时可用，不调用 runas，不触发 UAC。代理未提升、目标会话不符、完整性校验失败、来源不符或旧代理缺少权限档能力时拒绝启动并提示原因，请确认代理运行状态并更新重连代理。"
+            : "权限说明：普通权限使用目标账户的关联普通令牌，不继承管理员权限；普通插件不能申请管理员权限，也不会触发 UAC。";
+
+    private static string BundledCategory(MasComponents.Package package)
+    {
+        if (package.ScriptType.Length > 0 && package.Editor is not null)
+            return "脚本";
+        var metadata = string.Join("\n", package.Name, package.DisplayName, package.Module,
+            package.PluginId, package.Repository, package.Source);
+        if (metadata.Contains("模拟器", StringComparison.Ordinal) ||
+            metadata.Contains("emulator", StringComparison.OrdinalIgnoreCase))
+            return "模拟器";
+        if (metadata.Contains("服务", StringComparison.Ordinal) ||
+            metadata.Contains("service", StringComparison.OrdinalIgnoreCase))
+            return "服务";
+        if (metadata.Contains("工具", StringComparison.Ordinal) ||
+            metadata.Contains("tool", StringComparison.OrdinalIgnoreCase))
+            return "工具";
+        return "组件";
+    }
+
+    internal static async Task<MasListing[]> ReadAsync(UpdateNetworkSettings settings, CancellationToken token)
+    {
+        var client = UpdateService.NetworkClient(settings, allowAutoRedirect: false);
+        var uri = new Uri(Url);
+        for (int hop = 0; hop < 4; hop++)
+        {
+            using var response = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+            if ((int)response.StatusCode is >= 300 and < 400 && response.Headers.Location is { } location)
+            {
+                uri = new Uri(uri, location);
+                if (uri.Scheme != "https" || !uri.IsDefaultPort || uri.UserInfo.Length != 0 ||
+                    uri.IdnHost is not ("data.auto-mas.top" or "data2.auto-mas.top"))
+                    throw new InvalidDataException("插件目录跳转到了未受信任的地址。");
+                continue;
+            }
+            response.EnsureSuccessStatusCode();
+            await response.Content.LoadIntoBufferAsync(Limit).WaitAsync(token).ConfigureAwait(false);
+            var bytes = await response.Content.ReadAsByteArrayAsync(token).ConfigureAwait(false);
+            var entries = Parse(bytes);
+            Volatile.Write(ref _last, entries);
+            SaveCache(entries);
+            return entries;
+        }
+        throw new InvalidDataException("插件目录重定向次数过多。");
+    }
+
+    internal static MasListing[]? Cached()
+    {
+        try
+        {
+            if (!File.Exists(CachePath)) return null;
+            var info = new FileInfo(CachePath);
+            if (info.Length is <= 0 or > Limit) return null;
+            using var doc = JsonDocument.Parse(File.ReadAllBytes(CachePath));
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("schema", out var schema) ||
+                !schema.TryGetInt32(out var version) || version != 1 ||
+                !root.TryGetProperty("entries", out var entries) || entries.ValueKind != JsonValueKind.Array)
+                return null;
+            var items = new List<MasListing>();
+            foreach (var entry in entries.EnumerateArray())
+            {
+                if (entry.ValueKind != JsonValueKind.Object) continue;
+                var package = Field(entry, "package");
+                var name = Field(entry, "name");
+                var versionText = Field(entry, "version");
+                var category = Field(entry, "category");
+                if (!IsPackage(package) || !IsText(name, 80) || !IsText(versionText, 80) ||
+                    category is not ("脚本" or "模拟器" or "服务" or "工具")) continue;
+                var repository = Field(entry, "repository");
+                var homepage = Field(entry, "homepage");
+                var license = Field(entry, "license");
+                items.Add(new MasListing(package, name, versionText, Text(Field(entry, "description"), 1200),
+                    Text(Field(entry, "dependencies"), 500), Text(license, 80), Text(Field(entry, "author"), 80),
+                    IsHttpUrl(repository) ? repository : string.Empty, IsHttpUrl(homepage) ? homepage : string.Empty,
+                    category, Text(Field(entry, "tags"), 200)));
+                if (items.Count >= 500) break;
+            }
+            return items.Count == 0 ? null : Order(items).ToArray();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            FailureLog.Write("mas.catalog.cache-read", error, level: FailureLog.Level.Info);
+            return null;
+        }
+    }
+
+    internal static MasListing[] Parse(byte[] bytes)
+    {
+        if (bytes.Length is <= 0 or > Limit) throw new InvalidDataException("插件目录大小无效。");
+        JsonDocument doc;
+        try { doc = JsonDocument.Parse(bytes); }
+        catch (JsonException error)
+        {
+            FailureLog.Write("mas.catalog.parse", error, level: FailureLog.Level.Info);
+            throw new InvalidDataException("插件目录不是有效的 JSON。");
+        }
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("plugins", out var plugins) || plugins.ValueKind != JsonValueKind.Array)
+                throw new InvalidDataException("插件目录缺少 plugins 数组。");
+            var items = new Dictionary<string, MasListing>(StringComparer.OrdinalIgnoreCase);
+            var count = 0;
+            foreach (var entry in plugins.EnumerateArray())
+            {
+                if (++count > 500) break;
+                if (entry.ValueKind != JsonValueKind.Object) continue;
+                string Local(string key)
+                {
+                    if (!entry.TryGetProperty(key, out var node) || node.ValueKind != JsonValueKind.Object) return string.Empty;
+                    var name = Field(node, "zh_CN");
+                    return name.Length > 0 ? name : Field(node, "en");
+                }
+                string LocalTags()
+                {
+                    if (!entry.TryGetProperty("tags_i18n", out var node) || node.ValueKind != JsonValueKind.Object) return string.Empty;
+                    IEnumerable<JsonElement> list = Array.Empty<JsonElement>();
+                    if (node.TryGetProperty("zh_CN", out var zh) && zh.ValueKind == JsonValueKind.Array)
+                        list = zh.EnumerateArray();
+                    else if (node.TryGetProperty("en", out var en) && en.ValueKind == JsonValueKind.Array)
+                        list = en.EnumerateArray();
+                    return Text(string.Join("、", list.Where(item => item.ValueKind == JsonValueKind.String)
+                        .Select(item => (item.GetString() ?? string.Empty).Trim()).Where(item => item.Length > 0)), 200);
+                }
+                var package = Field(entry, "package_name");
+                var version = Field(entry, "version");
+                if (!IsPackage(package) || !IsText(version, 80)) continue;
+                var name = Text(Local("display_name_i18n"), 80);
+                if (name.Length == 0) name = package;
+                var tags = LocalTags();
+                var dependencies = entry.TryGetProperty("requires_dist", out var deps) && deps.ValueKind == JsonValueKind.Array
+                    ? Text(string.Join("、", deps.EnumerateArray().Where(d => d.ValueKind == JsonValueKind.String)
+                        .Select(d => (d.GetString() ?? string.Empty).Trim()).Where(d => d.Length > 0).Take(20)), 500)
+                    : string.Empty;
+                var repository = UrlField(entry, "repository");
+                var homepage = UrlField(entry, "homepage");
+                var license = NormalizeLicense(Field(entry, "license"));
+                items.TryAdd(package, new MasListing(package, name, version,
+                    Text(Local("description_i18n"), 1200), dependencies.Length == 0 ? "未声明" : dependencies,
+                    license, Text(Field(entry, "author"), 80), repository, homepage, Category(tags), tags));
+            }
+            if (items.Count == 0) throw new InvalidDataException("目录中没有有效插件。");
+            return Order(items.Values).ToArray();
+        }
+    }
+
+    private static IEnumerable<MasListing> Order(IEnumerable<MasListing> items) => items
+        .OrderBy(item => item.Category switch { "脚本" => 0, "模拟器" => 1, "服务" => 2, _ => 3 })
+        .ThenBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase);
+
+    private static void SaveCache(MasListing[] entries)
+    {
+        try
+        {
+            var directory = Path.GetDirectoryName(CachePath)!;
+            Directory.CreateDirectory(directory);
+            var array = new JsonArray();
+            foreach (var entry in entries)
+            {
+                array.Add(new JsonObject
+                {
+                    ["package"] = entry.Package,
+                    ["name"] = entry.Name,
+                    ["version"] = entry.Version,
+                    ["description"] = entry.Description,
+                    ["dependencies"] = entry.Dependencies,
+                    ["license"] = entry.License,
+                    ["author"] = entry.Author,
+                    ["repository"] = entry.Repository,
+                    ["homepage"] = entry.Homepage,
+                    ["category"] = entry.Category,
+                    ["tags"] = entry.Tags,
+                });
+            }
+            var payload = new JsonObject { ["schema"] = 1, ["entries"] = array }.ToJsonString();
+            if (Encoding.UTF8.GetByteCount(payload) > Limit) return;
+            var temp = CachePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(temp, payload);
+                File.Move(temp, CachePath, overwrite: true);
+            }
+            finally
+            {
+                try { File.Delete(temp); }
+                catch (IOException error) { FailureLog.Write("mas.catalog.cache-cleanup", error, level: FailureLog.Level.Info); }
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            FailureLog.Write("mas.catalog.cache-write", error, level: FailureLog.Level.Info);
+        }
+    }
+
+    private static string Field(JsonElement node, string key) =>
+        node.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String
+            ? (value.GetString() ?? string.Empty).Trim() : string.Empty;
+
+    private static string UrlField(JsonElement node, string key)
+    {
+        var value = Field(node, key);
+        return IsHttpUrl(value) ? value : string.Empty;
+    }
+
+    private static string Text(string value, int max)
+    {
+        var builder = new StringBuilder(Math.Min(Math.Max(value.Length, 16), max));
+        var space = false;
+        foreach (var ch in value)
+        {
+            if (char.IsControl(ch) || char.IsWhiteSpace(ch))
+            {
+                if (space || builder.Length == 0) continue;
+                space = true;
+                builder.Append(' ');
+            }
+            else
+            {
+                space = false;
+                builder.Append(ch);
+            }
+            if (builder.Length >= max) break;
+        }
+        return builder.ToString().Trim();
+    }
+
+    private static string NormalizeLicense(string value)
+    {
+        var text = Text(value, 4000);
+        if (text.Length == 0) return string.Empty;
+        var upper = text.ToUpperInvariant();
+        if (upper.Contains("AFFERO")) return "AGPL-3.0-or-later";
+        if (upper.Contains("LGPL") || upper.Contains("LESSER GENERAL PUBLIC")) return "LGPL";
+        if (upper.Contains("APACHE")) return "Apache-2.0";
+        if (upper.Contains("MIT LICENSE") || upper == "MIT") return "MIT";
+        if (upper.Contains("GENERAL PUBLIC LICENSE")) return "GPL";
+        return text.Length <= 60 ? text : "见项目页面";
+    }
+
+    private static string Category(string tags)
+    {
+        if (tags.Contains("模拟器", StringComparison.Ordinal) || tags.Contains("emulator", StringComparison.OrdinalIgnoreCase))
+            return "模拟器";
+        if (tags.Contains("服务", StringComparison.Ordinal) || tags.Contains("service", StringComparison.OrdinalIgnoreCase))
+            return "服务";
+        if (tags.Contains("脚本", StringComparison.Ordinal) || tags.Contains("适配", StringComparison.Ordinal) ||
+            tags.Contains("专项", StringComparison.Ordinal) || tags.Contains("adapter", StringComparison.OrdinalIgnoreCase))
+            return "脚本";
+        return "工具";
+    }
+
+    private static bool IsText(string? value, int max) =>
+        !string.IsNullOrWhiteSpace(value) && value.Length <= max && value.All(ch => !char.IsControl(ch));
+
+    private static bool IsPackage(string value) =>
+        value.Length is > 0 and <= 160 &&
+        (char.IsAsciiLetterOrDigit(value[0]) && char.IsAsciiLetterOrDigit(value[^1])) &&
+        value.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '.' or '_' or '-');
+
+    private static bool IsHttpUrl(string value) =>
+        value.Length <= 400 && Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
+        uri.Scheme is "https" or "http" && uri.UserInfo.Length == 0;
+}

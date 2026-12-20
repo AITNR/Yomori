@@ -16,6 +16,7 @@ public partial class App : Application
     public App()
     {
         InitializeComponent();
+        Models.TaskConfig.BindMas = MasRunHost.Bind;
         UnhandledException += OnUnhandledException;
 
         // 崩溃落盘必须在构造时就装：App 的构造是 XAML 启动之后第一批跑的代码，

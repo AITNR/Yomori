@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "plugins": {
+    "auto-mas-whimbox-adapter": {
+      "module": "whimbox_adapter",
+      "script_type": "Whimbox",
+      "repository": "https://github.com/AUTO-MAS-Project/AUTO-MAS-Whimbox-Adapter",
+      "ref": "515aecf3b5b8ecb228958769bf8af5ab399d5670"
+    },
+    "auto-mas-zzzod-adapter": {
+      "module": "zzzod_adapter",
+      "script_type": "ZzzOd",
+      "repository": "https://github.com/AUTO-MAS-Project/AUTO-MAS-ZzzOd-Adapter",
+      "ref": "b3da3ef0420c74ebb99ec82b272421670ebf86e4"
+    }
+  }
+}

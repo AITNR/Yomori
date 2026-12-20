@@ -1298,13 +1298,31 @@ public sealed class ScriptRunner
         }
 
         var name = task.DisplayName;
+        if (task.MasPlugin != null)
+        {
+            try
+            {
+                using var current = Process.GetCurrentProcess();
+                task = (TaskConfig.BindMas ?? throw new InvalidOperationException("MAS 宿主未初始化"))(
+                    task, current.Id, current.SessionId, () => true, _stopCancellation.Token);
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("mas.local.prepare", error, _correlation);
+                var failure = $"MAS 任务准备失败：{error.Message}";
+                Log(failure);
+                MarkTaskError(failure, name);
+                RaiseTaskCompleted(name, index, total, 0, failure, abnormal: true);
+                return RunOutcome.Continue;
+            }
+        }
         var scriptText = task.ScriptPath.Trim();
         var timeoutSeconds = task.TimeoutSeconds;
 
         Log($"开始执行任务：{name}");
         Log(FileLogger.BuildSessionMarker(name, "START"));
-        Log($"脚本路径：{scriptText}");
-        if (task.UseArgs && task.Args.Trim().Length > 0)
+        Log(task.MasPlugin == null ? $"脚本路径：{scriptText}" : $"MAS 插件：{task.MasPlugin}");
+        if (task.MasPlugin == null && task.UseArgs && task.Args.Trim().Length > 0)
         {
             Log($"启动参数：{task.Args.Trim()}");
         }
@@ -1487,7 +1505,7 @@ public sealed class ScriptRunner
         else
         {
             // OK 的直接进程可以在更新交接时先退出，主循环仍需等待本轮脚本窗口。
-            confirmed = monitorOkWindow || ConfirmLaunchSuccess(task, process, name, stopwatch, monitorSpec, gameTracker, windowDiagnostics);
+            confirmed = task.MasPlugin != null || monitorOkWindow || ConfirmLaunchSuccess(task, process, name, stopwatch, monitorSpec, gameTracker, windowDiagnostics);
         }
 
         if (!confirmed)
@@ -1687,6 +1705,12 @@ public sealed class ScriptRunner
             else if (exitCode is not null)
             {
                 scriptExited = true;
+                if (task.MasPlugin != null && exitCode != 0)
+                {
+                    var reason = $"MAS 插件执行失败，退出码：{exitCode}。未通过业务终态校验或异常退出，请查看插件日志、脚本目录、账号和权限。";
+                    MarkTaskError(reason, name);
+                    return FinishWithLog(reason, abnormal: true);
+                }
                 if (trackOkAp && exitCode != 0)
                 {
                     var message = $"ok-ap 工作进程异常退出，退出码：{exitCode}";
@@ -1865,6 +1889,13 @@ public sealed class ScriptRunner
     {
         switch (task.TimeoutAction)
         {
+            case TimeoutActions.SkipAndContinue when task.MasPlugin != null:
+                Log($"任务「{name}」超时：MAS 任务不允许保留旧 Worker（会继续占用账号锁和管道），正在强制收尾本次进程树后继续下一个任务。");
+                CleanupProcessesForTasks(new List<TaskConfig> { task }, new List<IMonitoredProcess> { process }, "超时处理", includeWindowKeywords: true);
+                UntrackProcess(process);
+                RaiseStatus("运行中");
+                return RunOutcome.Continue;
+
             case TimeoutActions.SkipAndContinue:
                 Log($"任务「{name}」超时：按照配置不结束当前脚本，直接继续下一个任务。注意：这可能导致多个脚本同时运行。");
                 UntrackProcess(process);
@@ -2893,7 +2924,11 @@ public sealed class ScriptRunner
         var mainNames = new List<string>();
         var gameNames = new List<string>();
 
-        if (scriptPath is not null && Path.GetExtension(scriptPath).Equals(".exe", StringComparison.OrdinalIgnoreCase))
+        // MAS tasks execute the private runtime interpreter, not the selected game script.
+        // Never register python.exe for name-based cleanup: another channel or account may be
+        // running its own Worker. MAS cleanup relies on the tracked process tree instead.
+        if (task.MasPlugin == null && scriptPath is not null &&
+            Path.GetExtension(scriptPath).Equals(".exe", StringComparison.OrdinalIgnoreCase))
         {
             AddUnique(launcherNames, Path.GetFileName(scriptPath));
         }
