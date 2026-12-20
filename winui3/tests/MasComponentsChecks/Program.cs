@@ -568,7 +568,7 @@ try
         ("LICENSE", "MIT"),
         ("src/sample_adapter/__init__.py", "# newer readable main"));
     var fallbackMainHash = Sha256(fallbackMainZip);
-    var fallbackServices = new JsonObject
+    var fallbackServiceTable = new JsonObject
     {
         ["sample_dependency"] = new JsonObject
         {
@@ -576,7 +576,7 @@ try
             ["plugin_hash"] = dependencyHash2,
         },
     };
-    var fallbackManifest = Manifest("mas-catalog-v1", Sdk, Runtime(), fallbackServices,
+    var fallbackManifest = Manifest("mas-catalog-v1", Sdk, Runtime(), fallbackServiceTable,
         (MainPackage, Plugin(MainPackage, "sample_adapter", "Sample", "3.0.0",
             fallbackMainHash, fallbackMainZip.Length, supportsExecution: true,
             supportsMainExecution: true, servicePlugins: servicePlugins)),
