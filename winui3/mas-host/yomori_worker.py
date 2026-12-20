@@ -18,6 +18,12 @@ from yomori_worker_runtime import (
     validate_session_envelope,
     verify_loaded_plugin_class,
 )
+from yomori_admin import (
+    authorize_execution,
+    install_launch_guard,
+    verify_script_type,
+    verify_service_plan,
+)
 
 HOME = Path(sys.executable).resolve().parent
 _PIPE = re.compile(r'YomoriMas_[0-9a-f]{32}')
@@ -59,14 +65,23 @@ _MAX_FRAME = 32 * 1024 * 1024
 
 
 def parse_options(args):
-    options = {'limited': False}
+    options = {'limited': False, 'inherit_admin': False}
     index = 0
     while index < len(args):
         name = args[index]
         if name == '--limited':
+            if options['limited']:
+                raise ValueError('duplicate worker argument')
             options['limited'] = True
             index += 1
+        elif name == '--inherit-admin':
+            if options['inherit_admin']:
+                raise ValueError('duplicate worker argument')
+            options['inherit_admin'] = True
+            index += 1
         elif name in ('--mas-package', '--mas-module', '--mas-hash', '--mas-runtime') and index + 1 < len(args):
+            if name in options:
+                raise ValueError('duplicate worker argument')
             options[name] = args[index + 1]
             index += 2
         else:
@@ -1119,9 +1134,22 @@ async def run(wire, work, options=None, log=None):
         _SessionUnsupported = ValueError
     validate_session_envelope(request, _SessionUnsupported)
     request_digest = request.get('plugin_hash')
+    declared_package = request.get('plugin_package')
     module, plugin = _verify_component(request, options)
+    request_package = declared_package
+    if request_package is None:
+        request_package = 'auto-mas-' + module.replace('_', '-')
+    admin_policy = authorize_execution(
+        HOME,
+        request_package,
+        module,
+        request.get('execution_privilege'),
+        request.get('policy_version'),
+        bool(options.get('inherit_admin', False)),
+    )
     request['module'] = module
     service_plan = _validate_service_plugins(request, module, plugin)
+    verify_service_plan(admin_policy, service_plan)
     request['service_plugins'] = [
         {
             'name': item['name'],
@@ -1182,6 +1210,7 @@ async def run(wire, work, options=None, log=None):
             if not schema_emitted and isinstance(spec, str) and spec == module:
                 schema_emitted = True
                 decl = getattr(plugin_cls, 'decl', None)
+                verify_script_type(admin_policy, getattr(plugin_cls, 'script_type_key', None))
                 schema = _build_plugin_schema(plugin_cls, request, module, request_digest)
                 request['config'] = _apply_script_constraints(
                     _project_section(request.get('config'), schema['projection']['script']),
@@ -1198,7 +1227,8 @@ async def run(wire, work, options=None, log=None):
         bridge = Bridge(channel, channel)
         if log is not None:
             bridge = _bind_log_bridge(bridge, log)
-        await serve(request, bridge)
+        with install_launch_guard(admin_policy is not None):
+            await serve(request, bridge)
     finally:
         if callable(original_import):
             _worker_entry._import_plugin_class = original_import
@@ -1546,16 +1576,16 @@ def main():
         options = parse_options(sys.argv[2:])
     except ValueError:
         return 2
-    if not options['limited'] and ct.windll.shell32.IsUserAnAdmin():
-        # The elevated agent only spawns the linked ordinary-token Worker; the Worker itself
-        # never imports third-party adapters with administrator rights.
+    if options['inherit_admin'] and options['limited']:
+        return 2
+    if not options['inherit_admin'] and not options['limited'] and ct.windll.shell32.IsUserAnAdmin():
+        # Ordinary tasks always drop to the linked token. Only an executor-confirmed
+        # --inherit-admin Worker may import an allowlisted plugin with existing rights.
         extra = []
         for name in ('--mas-package', '--mas-module', '--mas-hash', '--mas-runtime'):
             if name in options:
                 extra.extend((name, options[name]))
         return limited_child(pipe, extra)
-    if not options['limited'] and ct.windll.shell32.IsUserAnAdmin():
-        return 3
     with tempfile.TemporaryDirectory(prefix='YomoriMas-', ignore_cleanup_errors=True) as folder:
         stream = None
         safe = None

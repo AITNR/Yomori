@@ -141,4 +141,7 @@
   <ItemGroup Condition="Exists('mas-components.json')">
     <EmbeddedResource Include="mas-components.json" LogicalName="Yomori.MasComponents" />
   </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\mas-host\admin_policy.json" LogicalName="Yomori.MasAdminPolicy" />
+  </ItemGroup>
 </Project>

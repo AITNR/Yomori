@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -33,10 +32,6 @@ const ERROR_PIPE_CONNECTED: u32 = 535;
 const ERROR_OPERATION_ABORTED: u32 = 995;
 const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_NO_DATA: u32 = 232;
-const TOKEN_QUERY: u32 = 0x0008;
-const TOKEN_USER: i32 = 1;
-const TOKEN_ELEVATION: i32 = 20;
-const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -55,29 +50,18 @@ unsafe extern "system" {
     fn WriteFile(handle: isize, buffer: *const u8, length: u32, written: *mut u32, overlapped: *mut c_void) -> i32;
     fn CancelIoEx(handle: isize, overlapped: *mut c_void) -> i32;
     fn GetNamedPipeClientProcessId(handle: isize, pid: *mut u32) -> i32;
-    fn GetCurrentProcess() -> isize;
-    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
-    fn QueryFullProcessImageNameW(handle: isize, flags: u32, path: *mut u16, size: *mut u32) -> i32;
     fn CloseHandle(handle: isize) -> i32;
     fn CreateEventW(attributes: *mut c_void, manual_reset: i32, initial_state: i32, name: *const u16) -> isize;
     fn ResetEvent(handle: isize) -> i32;
     fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
     fn GetOverlappedResult(handle: isize, overlapped: *mut c_void, transferred: *mut u32, wait: i32) -> i32;
-    fn LocalFree(ptr: *mut c_void) -> *mut c_void;
-}
-
-#[link(name = "advapi32")]
-unsafe extern "system" {
-    fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
-    fn GetTokenInformation(token: isize, class: i32, info: *mut c_void, len: u32, returned: *mut u32) -> i32;
-    fn ConvertSidToStringSidW(sid: *mut c_void, text: *mut *mut u16) -> i32;
 }
 
 fn last_error() -> u32 {
     io::Error::last_os_error().raw_os_error().unwrap_or(-1) as u32
 }
 
-fn valid_sid_text(value: &str) -> bool {
+pub(crate) fn valid_sid_text(value: &str) -> bool {
     if value.len() > 184 {
         return false;
     }
@@ -108,6 +92,7 @@ struct RunPolicy {
     package: String,
     module: String,
     plugin_hash: String,
+    privilege: crate::mas_worker::ExecutionPrivilege,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,143 +171,17 @@ fn validate_controller_frame(
     })
 }
 
-fn token_user_sid(token: isize) -> String {
-    unsafe {
-        let mut needed = 0u32;
-        GetTokenInformation(token, TOKEN_USER, std::ptr::null_mut(), 0, &mut needed);
-        if needed == 0 {
-            return String::new();
-        }
-        let words = (needed as usize + std::mem::size_of::<usize>() - 1) / std::mem::size_of::<usize>();
-        let mut buffer = vec![0usize; words];
-        if GetTokenInformation(
-            token,
-            TOKEN_USER,
-            buffer.as_mut_ptr().cast::<c_void>(),
-            needed,
-            &mut needed,
-        ) == 0
-        {
-            return String::new();
-        }
-        let sid = *(buffer.as_ptr() as *const *mut c_void);
-        if sid.is_null() {
-            return String::new();
-        }
-        let mut text: *mut u16 = std::ptr::null_mut();
-        if ConvertSidToStringSidW(sid, &mut text) == 0 || text.is_null() {
-            return String::new();
-        }
-        let mut len = 0usize;
-        while *text.add(len) != 0 {
-            len += 1;
-        }
-        let value = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
-        LocalFree(text.cast::<c_void>());
-        value
-    }
-}
-
-fn token_is_elevated(token: isize) -> Option<bool> {
-    let mut value = 0u32;
-    let mut returned = 0u32;
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TOKEN_ELEVATION,
-            (&mut value as *mut u32).cast::<c_void>(),
-            4,
-            &mut returned,
-        )
-    };
-    (ok != 0 && returned == 4).then_some(value != 0)
-}
-
-fn process_image(handle: isize) -> Option<String> {
-    let mut buffer = vec![0u16; 32768];
-    let mut len = buffer.len() as u32;
-    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut len) };
-    if ok == 0 || len == 0 {
-        return None;
-    }
-    Some(String::from_utf16_lossy(&buffer[..len as usize]))
-}
-
-fn comparable_path(value: &str) -> String {
-    let resolved = std::fs::canonicalize(value).unwrap_or_else(|_| PathBuf::from(value));
-    let text = resolved.to_string_lossy();
-    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-    if let Some(rest) = text.strip_prefix("UNC\\") {
-        format!(r"\\{}", rest.to_lowercase())
-    } else {
-        text.to_lowercase()
-    }
-}
-
-fn same_path(left: &str, right: &str) -> bool {
-    !left.is_empty() && !right.is_empty() && comparable_path(left) == comparable_path(right)
-}
-
 /// 当前代理账户的 SID。读取失败时返回空串，由握手消费方拒绝跨机执行。
 pub fn current_account_sid() -> String {
-    unsafe {
-        let mut token: isize = 0;
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token == 0 {
-            return String::new();
-        }
-        let sid = token_user_sid(token);
-        CloseHandle(token);
-        if valid_sid_text(&sid) { sid } else { String::new() }
-    }
+    crate::mas_worker::current_account_sid()
 }
 
-fn verify_pipe_client(pid: u32, expected_python: &str) -> Result<(), String> {
-    if pid == 0 {
-        return Err("MAS 管道客户端进程标识无效".to_string());
-    }
-    let Some(agent_session) = crate::wts::current_session_id() else {
-        return Err("无法读取代理登录会话".to_string());
-    };
-    let Some(client_session) = crate::wts::process_session_id(pid) else {
-        return Err("无法读取 MAS Worker 登录会话".to_string());
-    };
-    if agent_session != client_session {
-        return Err("MAS Worker 登录会话与代理不一致".to_string());
-    }
-    let expected_sid = current_account_sid();
-    if expected_sid.is_empty() {
-        return Err("无法读取代理账户 SID".to_string());
-    }
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if handle == 0 {
-        return Err(format!("无法打开 MAS Worker 进程（Win32 {}）", last_error()));
-    }
-    let outcome = (|| -> Result<(), String> {
-        let mut token: isize = 0;
-        if unsafe { OpenProcessToken(handle, TOKEN_QUERY, &mut token) } == 0 || token == 0 {
-            return Err(format!("无法读取 MAS Worker 令牌（Win32 {}）", last_error()));
-        }
-        let outcome = (|| -> Result<(), String> {
-            let sid = token_user_sid(token);
-            if !valid_sid_text(&sid) || !sid.eq_ignore_ascii_case(&expected_sid) {
-                return Err("MAS Worker 账户与代理不一致".to_string());
-            }
-            match token_is_elevated(token) {
-                Some(false) => {}
-                Some(true) => return Err("MAS Worker 需要普通用户令牌".to_string()),
-                None => return Err("无法核对 MAS Worker 令牌提权状态".to_string()),
-            }
-            let image = process_image(handle).ok_or_else(|| "无法读取 MAS Worker 解释器路径".to_string())?;
-            if !same_path(&image, expected_python) {
-                return Err("MAS Worker 解释器路径与组件不符".to_string());
-            }
-            Ok(())
-        })();
-        unsafe { CloseHandle(token); }
-        outcome
-    })();
-    unsafe { CloseHandle(handle); }
-    outcome
+fn verify_pipe_client(
+    pid: u32,
+    expected_python: &str,
+    privilege: crate::mas_worker::ExecutionPrivilege,
+) -> Result<(), String> {
+    crate::mas_worker::verify_pipe_process(pid, expected_python, privilege)
 }
 
 pub struct RemotePipe {
@@ -773,6 +632,7 @@ impl MasTransport {
         package: &str,
         module: &str,
         plugin_hash: &str,
+        privilege: crate::mas_worker::ExecutionPrivilege,
         output: Arc<SessionOutput>,
     ) -> Result<(), String> {
         if !valid_execution_id(execution_id)
@@ -813,6 +673,7 @@ impl MasTransport {
                 package: package.to_string(),
                 module: module.to_string(),
                 plugin_hash: plugin_hash.to_string(),
+                privilege,
             };
             let driver_exec = Arc::clone(&execution);
             let spawned = thread::Builder::new().name("mas-pipe".into()).spawn(move || {
@@ -861,7 +722,7 @@ fn pipe_driver(
         execution.finish("pipe-client-unknown", true, true);
         return;
     }
-    if let Err(reason) = verify_pipe_client(client_pid, &expected_python) {
+    if let Err(reason) = verify_pipe_client(client_pid, &expected_python, policy.privilege) {
         execution.log.line(&format!("MAS 远端 Worker 身份校验失败：{reason}"));
         execution.finish("pipe-client-rejected", true, true);
         return;
@@ -1083,6 +944,7 @@ mod tests {
             package: "auto-mas-main".to_string(),
             module: "main_mod".to_string(),
             plugin_hash: "b".repeat(64),
+            privilege: crate::mas_worker::ExecutionPrivilege::Ordinary,
         }
     }
 

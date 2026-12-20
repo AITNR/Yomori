@@ -40,40 +40,165 @@ public sealed partial class TasksPage
             permission.Contains("UAC", StringComparison.OrdinalIgnoreCase) ||
             permission.Contains("提权", StringComparison.Ordinal));
 
+    private static (bool HasField, bool Enabled, string Path) MasElevationFields(JsonNode? node)
+    {
+        var firstPath = string.Empty;
+        var enabledPath = string.Empty;
+        void Visit(JsonNode? current, string prefix, int depth)
+        {
+            if (current is null || depth > 8) return;
+            if (current is JsonObject obj)
+            {
+                foreach (var (key, value) in obj)
+                {
+                    var path = prefix.Length == 0 ? key : prefix + "." + key;
+                    var normalized = key.Replace("_", string.Empty).ToLowerInvariant();
+                    if (normalized is "useadmin" or "runasadmin")
+                    {
+                        if (firstPath.Length == 0) firstPath = path;
+                        if (enabledPath.Length == 0 && value is JsonValue scalar &&
+                            ((scalar.TryGetValue<bool>(out var flag) && flag) ||
+                             (scalar.TryGetValue<string>(out var text) && text.Trim().Length > 0 &&
+                              !string.Equals(text.Trim(), "false", StringComparison.OrdinalIgnoreCase) &&
+                              text.Trim() != "0")))
+                            enabledPath = path;
+                        continue;
+                    }
+                    Visit(value, path, depth + 1);
+                }
+            }
+            else if (current is JsonArray array)
+            {
+                for (var index = 0; index < array.Count; index++)
+                    Visit(array[index], $"{prefix}[{index}]", depth + 1);
+            }
+        }
+        Visit(node, string.Empty, 0);
+        return (firstPath.Length > 0, enabledPath.Length > 0, enabledPath.Length > 0 ? enabledPath : firstPath);
+    }
+
+    private static string? MasElevationConfigNotice(MasComponents.Package component, MasProfile? profile)
+    {
+        if (profile is null) return null;
+        var elevation = MasElevationFields(profile.Script);
+        if (component.InheritAdmin)
+            return elevation.HasField
+                ? $"配置字段 {elevation.Path} 保留原值，但实际管理员权限由 Yomori 权限档决定，不按该字段调用 runas 或触发 UAC。"
+                : "配置中的 UseAdmin 等提权字段（如存在）保留原值，实际管理员权限由 Yomori 权限档决定，不调用 runas 或触发 UAC。";
+        if (!elevation.Enabled) return null;
+        return $"普通插件不能申请管理员权限：当前配置仍包含 {elevation.Path}，该字段不会触发提权或 UAC；需要管理员权限的动作会被拒绝或按普通权限限制执行。";
+    }
+
+    private static readonly string[] MasUnsupportedDeviceFields =
+        { "game_id", "device_id", "GameId", "DeviceId", "GameID" };
+
+    private static string[] MasAccountDeviceBindings(JsonObject user)
+    {
+        var game = user["game"] as JsonObject ?? user["Game"] as JsonObject;
+        if (game is null) return Array.Empty<string>();
+        return MasUnsupportedDeviceFields
+            .Where(name => game[name] is JsonValue value && value.TryGetValue<string>(out var text) &&
+                !string.IsNullOrWhiteSpace(text) && text.Trim() != "-")
+            .ToArray();
+    }
+
+    private static bool MasRemoveAccountDeviceBindings(JsonObject user)
+    {
+        var removed = false;
+        foreach (var groupName in new[] { "game", "Game" })
+        {
+            if (user[groupName] is not JsonObject game) continue;
+            foreach (var field in MasUnsupportedDeviceFields)
+            {
+                if (game[field] is not JsonValue value || !value.TryGetValue<string>(out var text) ||
+                    string.IsNullOrWhiteSpace(text) || text.Trim() == "-") continue;
+                game.Remove(field);
+                removed = true;
+            }
+        }
+        return removed;
+    }
+
+    private static List<string> MasUnsupportedDeviceAccounts(MasProfile profile)
+    {
+        var result = new List<string>();
+        var previous = profile.SelectedAccountId;
+        try
+        {
+            var ids = profile.AccountIds;
+            for (var index = 0; index < ids.Count; index++)
+            {
+                var uid = ids[index];
+                if (!profile.SelectAccount(uid) || !profile.AccountEnabled) continue;
+                if (MasAccountDeviceBindings(profile.User).Length == 0) continue;
+                var name = profile.AccountDisplayName(uid).Trim();
+                result.Add(name.Length == 0 ? $"账号 {index + 1}" : $"账号 {index + 1}「{name}」");
+            }
+        }
+        finally
+        {
+            if (!string.IsNullOrEmpty(previous)) profile.SelectAccount(previous);
+        }
+        return result;
+    }
+
+    private static string MasUnsupportedDeviceMessage(IReadOnlyList<string> accounts) =>
+        "当前宿主不支持由 MAS 接管游戏与模拟器设备。以下已启用账号仍保存了 game/device 绑定：" +
+        string.Join("、", accounts) +
+        "。请在编辑配置时点击「解除当前账号的设备绑定」，或手动删除 game / Game 下的 game_id、device_id、GameId、DeviceId、GameID（留空或改为「-」）；" +
+        "也可以停用或删除该账号后再保存或加入队列。";
+
     private bool IsControllerMainMasSession(string channelId) =>
         string.IsNullOrWhiteSpace(channelId) && !ScriptRunsOnRemoteHost(channelId);
 
     private static (bool CanRun, string Reason, string Summary) MasExecutionState(
         MasComponents.Package component, bool remote, bool mainSession)
     {
-        var summary = mainSession
-            ? "执行方式：主控本机真实主会话"
-            : remote
-                ? "执行方式：目标电脑的独立用户会话"
-                : "执行方式：当前目标账户的独立用户会话";
+        var summary = (mainSession
+                ? "执行方式：主控本机真实主会话"
+                : remote
+                    ? "执行方式：目标电脑的独立用户会话"
+                    : "执行方式：当前目标账户的独立用户会话")
+            + " · 权限档：" + MasCatalog.PrivilegeLabel(component);
         if (component.ScriptType.Length == 0 || component.Editor is null)
-            return (false, "该目录项不是可执行的脚本插件，只能作为工具、服务或依赖浏览，不能加入任务队列。", summary);
-        if (MasRequiresElevation(component))
+            return (false, "该目录项不是可执行的脚本插件，只能作为模拟器、工具、服务或依赖浏览，不能加入任务队列。", summary);
+        if (!component.InheritAdmin && MasRequiresElevation(component))
         {
             return (false, mainSession
-                ? "该插件声明需要管理员权限或 UAC 提权；Yomori 不会提升 Worker 权限，不能加入主控本机主会话队列。"
-                : "该插件声明要求管理员权限或 UAC 提权，无法由普通账户 Worker 满足；仅可安装，不能加入执行队列。", summary);
+                ? "该插件属于普通权限档，但声明需要管理员权限或 UAC 提权；普通插件不能申请管理员权限，Yomori 不会提权或触发 UAC，不能加入主控本机主会话队列。"
+                : "该插件属于普通权限档，但声明要求管理员权限或 UAC 提权；普通插件不能申请管理员权限，Yomori 不会提权或触发 UAC，不能加入执行队列。", summary);
         }
         if (mainSession)
         {
             if (component.SupportsMainExecution)
-                return (true, string.Empty, summary + "（插件声明支持主控主会话执行）。");
+                return (true, string.Empty, summary + (component.InheritAdmin
+                    ? "（插件声明支持主控主会话执行；沿用当前管理员权限需运行该任务的进程已提升且目标会话已登录，不触发 UAC）。"
+                    : "（插件声明支持主控主会话执行）。"));
             if (component.SupportsExecution)
                 return (false, "该插件仅声明独立用户执行会话，不能加入主控本机主会话队列；请改用带会话代理的通道。", summary);
             return (false, "该插件未声明主控本机主会话执行，仅可安装，不能加入执行队列。", summary);
         }
         if (remote && !MasRemoteTransport.Enabled)
             return (false, "跨电脑 MAS 执行默认关闭；需在主控端与目标代理显式设置 YOMORI_ENABLE_REMOTE_MAS=1 并重启后才可使用。", summary);
+        if (remote)
+        {
+            try
+            {
+                MasComponents.RequireRemoteCompatible(component);
+            }
+            catch (InvalidOperationException error)
+            {
+                FailureLog.Write("mas.remote.compat", error, level: FailureLog.Level.Info);
+                return (false, error.Message, summary);
+            }
+        }
         if (!component.SupportsExecution)
             return (false, "该插件未通过本地用户独立执行会话声明（需同时声明 AutoProxy 与有效的 execution_session_check），仅可安装，不能加入执行队列。", summary);
         if (!component.SupportsMode("AutoProxy"))
             return (false, "该插件未声明 AutoProxy 执行模式，仅可安装，不能加入执行队列。", summary);
-        return (true, string.Empty, summary + "（插件声明支持 AutoProxy 与 execution_session_check）。");
+        return (true, string.Empty, summary + (component.InheritAdmin
+            ? "（插件声明支持 AutoProxy 与 execution_session_check；沿用当前管理员权限需通道代理已提升且目标会话已登录，旧代理需更新并重连）。"
+            : "（插件声明支持 AutoProxy 与 execution_session_check）。"));
     }
 
     private static string MasDeclarationSummary(MasComponents.Package component, MasProfile? profile,
@@ -82,6 +207,8 @@ public sealed partial class TasksPage
         var state = MasExecutionState(component, remote, mainSession);
         var lines = new List<string> { state.Summary };
         if (state.Reason.Length > 0) lines.Add("运行限制：" + state.Reason);
+        lines.Add(MasCatalog.PrivilegeExplanation(component));
+        if (MasElevationConfigNotice(component, profile) is { } notice) lines.Add(notice);
         var modes = component.SupportedModes.Length == 0
             ? "未声明"
             : string.Join("、", component.SupportedModes.Select(MasModeLabel));
@@ -156,6 +283,7 @@ public sealed partial class TasksPage
             "运行环境权限：" + runtimePermissions,
             $"声明模式：{modes}",
             state.Summary,
+            MasCatalog.PrivilegeExplanation(package),
         };
         if (state.Reason.Length > 0) lines.Add("运行限制：" + state.Reason);
         if (remoteSelection)
@@ -429,7 +557,7 @@ public sealed partial class TasksPage
         var mainSession = IsControllerMainMasSession(task.ChannelId);
         MasPluginTitle.Text = component is null
             ? $"MAS 任务 · {task.MasPlugin}"
-            : $"{component.DisplayName} · {component.ScriptType} · 受信清单版本 {component.Version}";
+            : $"{component.DisplayName} · {component.ScriptType} · 受信清单版本 {component.Version} · {MasCatalog.PrivilegeLabel(component)}";
         var lines = new List<string>();
         if (component is null)
             lines.Add("当前 Yomori 构建未内置该插件的受信清单，无法安装执行；目录浏览或导入不等同于兼容。");
@@ -442,6 +570,7 @@ public sealed partial class TasksPage
                 lines.Add(state.Reason);
             else
                 lines.Add(state.Summary);
+            lines.Add(MasCatalog.PrivilegeExplanation(component));
             var modes = component.SupportedModes.Length == 0
                 ? "未声明"
                 : string.Join("、", component.SupportedModes.Select(MasModeLabel));
@@ -470,6 +599,10 @@ public sealed partial class TasksPage
             {
                 var profile = MasProfile.Parse(json, component?.ScriptType ?? string.Empty, component?.Editor);
                 lines.Add(profile.Describe());
+                if (component is not null && MasElevationConfigNotice(component, profile) is { } notice)
+                    lines.Add(notice);
+                var bound = MasUnsupportedDeviceAccounts(profile);
+                if (bound.Count > 0) lines.Add(MasUnsupportedDeviceMessage(bound));
                 if (task.MasProfileJson is null && MasProfile.ReadLegacyFile(task.ScriptPath) is not null)
                     lines.Add("当前读取旧版 yomori-mas.json；编辑并保存后会加密写入任务配置，旧文件保持不变。");
             }
@@ -583,6 +716,16 @@ public sealed partial class TasksPage
             OffContent = "停用",
             IsOn = profile.AccountEnabled,
         };
+        var deviceBindingHint = new TextBlock
+        {
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 12,
+            Foreground = ThemeBrush("YomoriDangerSemanticBrush"),
+        };
+        var unbindDeviceButton = new Button { Content = "解除当前账号的设备绑定" };
+        var deviceBindingPanel = new StackPanel { Spacing = 6, Visibility = Visibility.Collapsed };
+        deviceBindingPanel.Children.Add(deviceBindingHint);
+        deviceBindingPanel.Children.Add(unbindDeviceButton);
 
         ComboBox? planPicker = null;
         StackPanel? planButtons = null;
@@ -797,12 +940,28 @@ public sealed partial class TasksPage
                 : profile.AccountPlanId;
             RefreshPlanPicker(preferred);
         }
+        void UpdateDeviceBindingState()
+        {
+            var fields = MasAccountDeviceBindings(profile.User);
+            if (fields.Length == 0)
+            {
+                deviceBindingPanel.Visibility = Visibility.Collapsed;
+                deviceBindingHint.Text = string.Empty;
+                return;
+            }
+            deviceBindingPanel.Visibility = Visibility.Visible;
+            var fieldList = string.Join("、", fields);
+            deviceBindingHint.Text = enabledToggle.IsOn
+                ? $"当前宿主不支持由 MAS 接管游戏与模拟器设备；当前账号仍保存了绑定字段：{fieldList}（位于 game 或 Game 组）。请解除绑定或停用账号后再保存。"
+                : $"当前账号已停用，保存或加入队列时不会因这些 game/device 绑定字段（{fieldList}）被拦截；如要启用该账号，请先解除绑定。";
+        }
         void LoadCurrentAccount()
         {
             nameBox.Text = profile.AccountName;
             idBox.Text = profile.AccountId;
             passwordBox.Password = profile.AccountPassword;
             enabledToggle.IsOn = profile.AccountEnabled;
+            UpdateDeviceBindingState();
             if (oneDragonBox is not null) oneDragonBox.Text = profile.BetterGiPlanText;
             RefreshPlanPicker(profile.AccountPlanId);
             LoadAccountFields(resetPage: true);
@@ -1070,6 +1229,27 @@ public sealed partial class TasksPage
         accountNextButton.Click += (_, _) => NavigateAccountFields(1);
         planPreviousButton.Click += (_, _) => NavigatePlanFields(-1);
         planNextButton.Click += (_, _) => NavigatePlanFields(1);
+        enabledToggle.Toggled += (_, _) => UpdateDeviceBindingState();
+        unbindDeviceButton.Click += (_, _) =>
+        {
+            try
+            {
+                FlushAll();
+                ClearError();
+                if (MasRemoveAccountDeviceBindings(profile.User)) LoadCurrentAccount();
+                else UpdateDeviceBindingState();
+            }
+            catch (InvalidDataException error)
+            {
+                FailureLog.Write("mas.profile.device-binding-remove", error, level: FailureLog.Level.Info);
+                ShowError(error.Message);
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("mas.profile.device-binding-remove", error);
+                ShowError("解除设备绑定失败，请检查当前填写内容后重试。");
+            }
+        };
 
         accountPicker.SelectionChanged += (_, _) =>
         {
@@ -1323,6 +1503,7 @@ public sealed partial class TasksPage
         if (profile.HasAccountId) content.Children.Add(idBox);
         if (profile.UsesPassword) content.Children.Add(passwordBox);
         content.Children.Add(enabledToggle);
+        content.Children.Add(deviceBindingPanel);
         content.Children.Add(accountFieldsHeader);
         content.Children.Add(accountFieldsPanel);
         content.Children.Add(accountFieldsPager);
@@ -1428,7 +1609,9 @@ public sealed partial class TasksPage
                 if (scriptNameBox is not null) profile.ScriptName = scriptNameBox.Text.Trim();
                 profile.SetScriptRootPath(MasProfile.ScriptValueFromScriptPath(task.ScriptPath, profile.Schema) ?? string.Empty);
                 var json = profile.ToJson();
-                MasProfile.ValidateJson(json);
+                var validated = MasProfile.Parse(MasProfile.ValidateJson(json), component.ScriptType, profile.Schema);
+                var boundAccounts = MasUnsupportedDeviceAccounts(validated);
+                if (boundAccounts.Count > 0) throw new InvalidDataException(MasUnsupportedDeviceMessage(boundAccounts));
                 var previous = task.MasProfileJson;
                 task.SetMasProfileJson(json);
                 RecordUndo("mas-profile", _ =>

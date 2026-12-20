@@ -15,7 +15,12 @@ internal sealed record MasListing(
     string Package, string Name, string Version, string Description, string Dependencies,
     string License, string Author, string Repository, string Homepage, string Category, string Tags)
 {
-    public override string ToString() => $"{Name}  ·  {Version}  ·  {Category}\n{Package}";
+    public override string ToString()
+    {
+        var component = MasComponents.FindTarget(Package);
+        var privilege = component is null ? string.Empty : "  ·  " + MasCatalog.PrivilegeLabel(component);
+        return $"{Name}  ·  {Version}  ·  {Category}{privilege}\n{Package}";
+    }
 
     public string Details
     {
@@ -38,8 +43,12 @@ internal sealed record MasListing(
             }
             if (!string.Equals(component.Version, Version, StringComparison.Ordinal))
                 lines.Add($"目录版本 {Version}；受信清单版本 {component.Version}，安装按受信清单版本执行。");
-            else
+            else if (component.ScriptType.Length > 0)
                 lines.Add($"受信清单版本 {component.Version}（{component.ScriptType} · {component.Module}）");
+            else
+                lines.Add($"受信清单版本 {component.Version}（非脚本组件 · {component.Module}）");
+            lines.Add("权限档：" + MasCatalog.PrivilegeLabel(component));
+            lines.Add(MasCatalog.PrivilegeExplanation(component));
             var modes = component.SupportedModes.Length == 0
                 ? "未声明"
                 : string.Join("、", component.SupportedModes.Select(ModeLabel));
@@ -55,11 +64,15 @@ internal sealed record MasListing(
             if (component.RuntimePermissions.Length > 0)
                 lines.Add("运行环境权限：" + string.Join("；", component.RuntimePermissions));
             if (component.SupportsExecution && component.SupportsMode("AutoProxy"))
-                lines.Add("执行会话：插件声明支持本地用户独立执行会话，使用 Yomori 通道的当前登录会话运行，不接管或注销会话。");
+                lines.Add(component.InheritAdmin
+                    ? "执行会话：插件声明支持本地用户独立执行会话；沿用当前管理员权限仅在运行该任务的代理以管理员启动且目标会话已登录时可用，不触发 UAC。"
+                    : "执行会话：插件声明支持本地用户独立执行会话，使用 Yomori 通道的当前登录会话运行，不接管或注销会话。");
             else if (component.SupportsMainExecution)
-                lines.Add("执行会话：插件仅支持与主控同一用户主会话，可加入本机队列，但不能用于独立用户会话或跨机执行。");
+                lines.Add(component.InheritAdmin
+                    ? "执行会话：插件仅支持与主控同一用户主会话，可加入本机队列，但不能用于独立用户会话或跨机执行；沿用当前管理员权限仅在运行该任务的进程以管理员启动且目标会话已登录时可用，不触发 UAC。"
+                    : "执行会话：插件仅支持与主控同一用户主会话，可加入本机队列，但不能用于独立用户会话或跨机执行。");
             else
-                lines.Add("执行会话：插件未声明可用的本地用户独立执行会话或主控主会话，或其运行权限无法由普通账户 Worker 满足，仅可安装，不能加入执行队列。");
+                lines.Add("执行会话：插件未声明可用的本地用户独立执行会话或主控主会话，仅可安装，不能加入执行队列。");
             return string.Join("\n", lines);
         }
     }
@@ -91,7 +104,33 @@ internal static class MasCatalog
             : string.IsNullOrEmpty(MasComponents.SdkVersion) ? "由本机构建清单固定" : "auto-mas-core " + MasComponents.SdkVersion,
         package.License, "AUTO-MAS Team",
         package.Repository.Length > 0 ? package.Repository : package.Source, string.Empty,
-        "脚本", string.Empty)).ToArray();
+        BundledCategory(package), string.Empty)).ToArray();
+
+    internal static string PrivilegeLabel(MasComponents.Package component) =>
+        component.InheritAdmin ? "沿用当前管理员权限" : "普通权限";
+
+    internal static string PrivilegeExplanation(MasComponents.Package component) =>
+        component.InheritAdmin
+            ? "权限说明：沿用当前管理员权限由 Yomori 受信准入表决定；仅当运行该任务的代理以管理员权限启动且目标账户已登录在对应交互会话时可用，不调用 runas，不触发 UAC。代理未提升、目标会话不符、完整性校验失败、来源不符或旧代理缺少权限档能力时拒绝启动并提示原因，请确认代理运行状态并更新重连代理。"
+            : "权限说明：普通权限使用目标账户的关联普通令牌，不继承管理员权限；普通插件不能申请管理员权限，也不会触发 UAC。";
+
+    private static string BundledCategory(MasComponents.Package package)
+    {
+        if (package.ScriptType.Length > 0 && package.Editor is not null)
+            return "脚本";
+        var metadata = string.Join("\n", package.Name, package.DisplayName, package.Module,
+            package.PluginId, package.Repository, package.Source);
+        if (metadata.Contains("模拟器", StringComparison.Ordinal) ||
+            metadata.Contains("emulator", StringComparison.OrdinalIgnoreCase))
+            return "模拟器";
+        if (metadata.Contains("服务", StringComparison.Ordinal) ||
+            metadata.Contains("service", StringComparison.OrdinalIgnoreCase))
+            return "服务";
+        if (metadata.Contains("工具", StringComparison.Ordinal) ||
+            metadata.Contains("tool", StringComparison.OrdinalIgnoreCase))
+            return "工具";
+        return "组件";
+    }
 
     internal static async Task<MasListing[]> ReadAsync(UpdateNetworkSettings settings, CancellationToken token)
     {

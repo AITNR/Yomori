@@ -65,7 +65,7 @@ static class MasComponentTransportChecks
                         {
                             Id = CommandId, ExecutionId = executionId, Name = Name, Seq = data.Seq,
                         }, out var ackError), "Component ack rejected: " + ackError);
-                        if (data.Seq == 6)
+                        if (data.Seq == 7)
                         {
                             Require(upload!.TryAcceptResult(new MasComponentResultFrame
                             {

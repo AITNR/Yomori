@@ -23,6 +23,12 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      mas_measure:
+        description: 启用 MAS 运行时内存验收
+        required: false
+        default: false
+        type: boolean
 
 # 同一分支的多个提交排队跑，**不取消**：取消了那一版就没有归档了。
 # 代价是连续 push 时会排队；想省 minutes 就把下面改成 true。
@@ -40,7 +46,7 @@ jobs:
       tag: ${{ steps.runtime.outputs.tag }}
     if: github.event_name == 'workflow_dispatch' && github.ref_name == 'feat/mas-plugin-host'
     runs-on: windows-latest
-    timeout-minutes: 18
+    timeout-minutes: 24
     permissions:
       contents: read
     steps:
@@ -236,6 +242,8 @@ jobs:
         run: python winui3/mas-host/tests/editor_fields_check.py
       - name: MAS 服务依赖目录校验
         run: python winui3/mas-host/tests/service_catalog_check.py
+      - name: MAS 管理员权限策略与清单校验
+        run: python winui3/mas-host/tests/admin_policy_check.py
       - name: 准备固定版本依赖
         working-directory: upstream/mas
         env:
@@ -301,13 +309,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'MAS 打包失败' }
           python winui3/mas-host/package_runtime.py --verify-manifest mas-assets/mas-components.json --assets mas-assets --tag $tag
           if ($LASTEXITCODE -ne 0) { throw 'MAS 组件清单校验失败' }
-          python winui3/mas-host/tests/relocated.py
-          if ($LASTEXITCODE -ne 0) { throw '独立环境加载失败' }
           $manifestData = Get-Content mas-assets/mas-components.json -Raw | ConvertFrom-Json
           if ($manifestData.tag -ne $tag) { throw "MAS 组件清单标签与归档标签不一致：$($manifestData.tag) / $tag" }
           if ($null -eq $manifestData.plugins -or @($manifestData.plugins.PSObject.Properties).Count -eq 0) { throw 'MAS 组件清单缺少插件' }
           if ($null -eq $manifestData.services) { throw 'MAS 组件清单缺少根 services 表' }
           "tag=$tag" >> $env:GITHUB_OUTPUT
+      - name: 验证 MAS 独立环境加载
+        shell: pwsh
+        env:
+          PYTHONUTF8: '1'
+          YOMORI_MAS_MEASURE: ${{ inputs.mas_measure && '1' || '0' }}
+        run: |
+          python winui3/mas-host/tests/relocated.py
+          if ($LASTEXITCODE -ne 0) { throw '独立环境加载失败' }
       - name: 校验 MAS 运行时缓存逻辑
         env:
           UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
@@ -468,6 +482,23 @@ jobs:
           test -f "$manifest"
           jq -e --arg tag "$TAG" '
             . as $root |
+            ([
+              {
+                name: "auto-mas-whimbox-adapter",
+                module: "whimbox_adapter",
+                script_type: "Whimbox",
+                repository: "https://github.com/AUTO-MAS-Project/AUTO-MAS-Whimbox-Adapter",
+                ref: "515aecf3b5b8ecb228958769bf8af5ab399d5670"
+              },
+              {
+                name: "auto-mas-zzzod-adapter",
+                module: "zzzod_adapter",
+                script_type: "ZzzOd",
+                repository: "https://github.com/AUTO-MAS-Project/AUTO-MAS-ZzzOd-Adapter",
+                ref: "b3da3ef0420c74ebb99ec82b272421670ebf86e4"
+              }
+            ]) as $admins |
+            ($admins | map(.name)) as $admin_names |
             .schema == 2 and
             .tag == $tag and
             (.sdk | type == "string" and length > 0) and
@@ -475,6 +506,7 @@ jobs:
             (.runtime.sdk == $root.sdk) and
             (.runtime.license | type == "string" and length > 0 and length <= 120) and
             (.runtime.sha256 | test("^[0-9a-f]{64}$")) and
+            (.runtime.tree_sha256 | test("^[0-9a-f]{64}$")) and
             (.runtime.bytes > 0 and .runtime.bytes <= 8589934592) and
             (.runtime.source | test("^https://github\\.com/AUTO-MAS-Project/[A-Za-z0-9._-]+/tree/[0-9a-f]{40}$")) and
             ((.runtime.permissions | type) == "array") and
@@ -482,16 +514,30 @@ jobs:
             (all(.runtime.permissions[]; type == "string" and length > 0 and length <= 400)) and
             ((.plugins | type) == "object") and
             ((.plugins | length) > 0) and
+            (($admins | all(.[]; . as $admin |
+              $root.plugins[$admin.name] != null and
+              $root.plugins[$admin.name].execution_privilege == "inherit-admin" and
+              $root.plugins[$admin.name].requires_elevation == true and
+              $root.plugins[$admin.name].module == $admin.module and
+              $root.plugins[$admin.name].script_type == $admin.script_type and
+              $root.plugins[$admin.name].repository == $admin.repository and
+              $root.plugins[$admin.name].source == ($admin.repository + "/tree/" + $admin.ref)
+            ))) and
             ((.services | type) == "object") and
             (all(.services | to_entries[];
               (.value | type) == "object" and
               .value.plugin_package == .key and
               ($root.plugins[.value.plugin_package] != null) and
+              ($root.plugins[.value.plugin_package].execution_privilege == "ordinary") and
+              ($root.plugins[.value.plugin_package].requires_elevation | not) and
               (.value.plugin_hash | test("^[0-9a-f]{64}$")) and
               .value.plugin_hash == $root.plugins[.value.plugin_package].sha256
             )) and
             (all(.plugins | to_entries[];
               .key as $name | .value as $plugin |
+              ($admin_names | index($name) != null) as $isAdmin |
+              $plugin.requires_elevation as $requiresElevation |
+              ($requiresElevation and $plugin.execution_privilege != "inherit-admin") as $blocked |
               (.key | test("^auto-mas-[a-z0-9][a-z0-9-]{0,70}$")) and
               ($plugin.version | type == "string" and length > 0) and
               ($plugin.module | type == "string" and test("^[A-Za-z_][A-Za-z0-9_]{0,63}$")) and
@@ -505,14 +551,16 @@ jobs:
               ($plugin.declared_supports_execution | type == "boolean") and
               ($plugin.supports_execution | type == "boolean") and
               ($plugin.supports_main_execution | type == "boolean") and
-              ($plugin.requires_elevation | type == "boolean") and
-              ($plugin.supports_execution == (($plugin.declared_supports_execution) and (($plugin.requires_elevation | not)))) and
+              ($requiresElevation | type == "boolean") and
+              ($plugin.execution_privilege == (if $isAdmin then "inherit-admin" else "ordinary" end)) and
+              ($plugin.policy_version == 1) and
+              ($plugin.tree_sha256 | test("^[0-9a-f]{64}$")) and
+              ($plugin.supports_execution == ($plugin.declared_supports_execution and ($blocked | not))) and
               (($plugin.declared_supports_execution | not) or ($plugin.supported_modes | index("AutoProxy") != null)) and
-              (($plugin.requires_elevation | not) or (($plugin.supports_execution | not) and ($plugin.supports_main_execution | not))) and
               (($plugin.supports_execution | not) or ($plugin.supported_modes | index("AutoProxy") != null)) and
-              (($plugin.supports_main_execution | not) or (($plugin.script_type | length) > 0 and ($plugin.requires_elevation | not))) and
-              (($plugin.script_type | length) == 0 or ($plugin.supports_main_execution == ($plugin.requires_elevation | not))) and
+              ($plugin.supports_main_execution == (($plugin.script_type | length) > 0 and ($blocked | not))) and
               (($plugin.script_type | length) > 0 or (($plugin.supports_execution | not) and ($plugin.supports_main_execution | not))) and
+              (($isAdmin | not) or (($plugin.service_plugins // []) | length) == 0) and
               ($plugin.dependencies | type == "array") and
               (all($plugin.dependencies[]; . == "auto-mas-core==" + $root.sdk or (startswith("auto-mas-core") | not))) and
               (($plugin.script_type | length) == 0 or ($plugin.dependencies | index("auto-mas-core==" + $root.sdk) != null)) and
@@ -534,6 +582,7 @@ jobs:
                 ($service.plugin_package != $name) and
                 ($root.plugins[$service.plugin_package] != null) and
                 ($service.plugin_hash == $root.plugins[$service.plugin_package].sha256) and
+                ($root.plugins[$service.plugin_package].execution_privilege == "ordinary") and
                 ($root.plugins[$service.plugin_package].requires_elevation | not) and
                 (($service.module | split(":")[0]) as $moduleRoot |
                   $moduleRoot == $root.plugins[$service.plugin_package].module or

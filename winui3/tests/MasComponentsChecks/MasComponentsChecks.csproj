@@ -19,5 +19,6 @@
     <Compile Include="../../src/Yomori.App/Helpers/KeywordHelper.cs" Link="KeywordHelper.cs" />
     <Compile Include="../../src/Yomori.App/Services/FailureLog.cs" Link="FailureLog.cs" />
     <EmbeddedResource Include="mas-components.json" LogicalName="Yomori.MasComponents" />
+    <EmbeddedResource Include="../../mas-host/admin_policy.json" LogicalName="Yomori.MasAdminPolicy" />
   </ItemGroup>
 </Project>

@@ -99,20 +99,38 @@ internal sealed class AgentMasAssetUpload
         if (source is null) throw new ArgumentNullException(nameof(source));
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _cancel.Token);
         var token = linked.Token;
+        Exception? failure;
         try
         {
-            // 目标可能在 begin 阶段立即返回拒绝结果。
             if (_result.Task.IsCompleted)
             {
-                var early = await _result.Task.ConfigureAwait(false);
-                if (!early.Ok) throw new InvalidOperationException(early.Error.Length > 0 ? early.Error : "目标代理拒绝组件同步");
-                lock (_gate) { _closed = true; }
+                ResolveCompletedResult();
                 return;
             }
+            failure = await UploadCoreAsync(source, token).ConfigureAwait(false);
+            if (_result.Task.IsCompleted)
+            {
+                ResolveCompletedResult();
+                return;
+            }
+        }
+        finally
+        {
+            Release();
+        }
+        if (failure is not null) ExceptionDispatchInfo.Capture(failure).Throw();
+        throw new InvalidOperationException("组件同步未完成");
+    }
+
+    private async Task<Exception?> UploadCoreAsync(Stream source, CancellationToken token)
+    {
+        try
+        {
             var buffer = new byte[AgentProtocol.MasChunkBytes];
             long total = 0;
             while (true)
             {
+                if (_result.Task.IsCompleted) return null;
                 token.ThrowIfCancellationRequested();
                 ThrowIfUnavailable();
                 int read = 0;
@@ -122,10 +140,16 @@ internal sealed class AgentMasAssetUpload
                     if (count == 0) break;
                     read += count;
                 }
+                if (_result.Task.IsCompleted) return null;
                 if (read == 0) break;
                 total += read;
                 if (total > Bytes) throw new InvalidDataException("组件文件大小超过构建清单");
-                await _window.WaitAsync(token).ConfigureAwait(false);
+                if (!await WaitForWindowAsync(token).ConfigureAwait(false)) return null;
+                if (_result.Task.IsCompleted)
+                {
+                    _window.Release();
+                    return null;
+                }
                 long seq;
                 lock (_gate)
                 {
@@ -135,7 +159,11 @@ internal sealed class AgentMasAssetUpload
                         ThrowFaultLocked();
                         throw new IOException("组件同步流已关闭");
                     }
-                    if (_nextSendSeq == long.MaxValue) throw new InvalidOperationException("组件发送序号已耗尽");
+                    if (_nextSendSeq == long.MaxValue)
+                    {
+                        _window.Release();
+                        throw new InvalidOperationException("组件发送序号已耗尽");
+                    }
                     seq = ++_nextSendSeq;
                 }
                 var frame = new MasComponentDataFrame
@@ -153,37 +181,39 @@ internal sealed class AgentMasAssetUpload
                 }
                 catch (Exception error)
                 {
+                    if (_result.Task.IsCompleted) return null;
                     FailureLog.Write("agent-mas.component-data-send", error, CommandId, 0);
-                    Fault(error is OperationCanceledException ? error : new IOException("组件数据帧发送失败", error));
-                    throw;
+                    var failure = error is OperationCanceledException ? error : new IOException("组件数据帧发送失败", error);
+                    Fault(failure);
+                    return failure;
                 }
                 if (!sent)
                 {
+                    if (_result.Task.IsCompleted) return null;
                     var failure = new IOException("组件数据帧发送失败：代理会话已变更或未连接");
                     Fault(failure);
-                    throw failure;
+                    return failure;
                 }
             }
             if (total != Bytes) throw new InvalidDataException("组件文件大小与构建清单不一致");
-            var result = await _result.Task.WaitAsync(token).ConfigureAwait(false);
-            if (!result.Ok) throw new InvalidOperationException(result.Error.Length > 0 ? result.Error : "目标代理组件安装失败");
-            lock (_gate) { _closed = true; }
+            if (!_result.Task.IsCompleted)
+                await _result.Task.WaitAsync(token).ConfigureAwait(false);
+            return null;
         }
         catch (OperationCanceledException error) when (token.IsCancellationRequested)
         {
+            if (_result.Task.IsCompleted) return null;
             FailureLog.Write("agent-mas.component-cancel", error, CommandId, 0, level: FailureLog.Level.Info);
-            Fault(new OperationCanceledException("组件同步已取消"));
-            throw;
+            var failure = new OperationCanceledException("组件同步已取消");
+            Fault(failure);
+            return failure;
         }
         catch (Exception error)
         {
+            if (_result.Task.IsCompleted) return null;
             FailureLog.Write("agent-mas.component-upload", error, CommandId, 0);
             Fault(error);
-            throw;
-        }
-        finally
-        {
-            Release();
+            return error;
         }
     }
 
@@ -236,6 +266,11 @@ internal sealed class AgentMasAssetUpload
         }
         lock (_gate)
         {
+            if (_closed || _faulted)
+            {
+                error = "组件同步流已关闭";
+                return false;
+            }
             if (_resultDelivered)
             {
                 error = "重复的组件结果帧";
@@ -245,6 +280,45 @@ internal sealed class AgentMasAssetUpload
         }
         _result.TrySetResult(frame);
         return true;
+    }
+
+    private async Task<bool> WaitForWindowAsync(CancellationToken cancellationToken)
+    {
+        if (_result.Task.IsCompleted) return false;
+        using var waitCancel = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var wait = _window.WaitAsync(waitCancel.Token);
+        if (wait.IsCompleted)
+        {
+            await wait.ConfigureAwait(false);
+            return true;
+        }
+        var completed = await Task.WhenAny(wait, _result.Task).ConfigureAwait(false);
+        if (completed == _result.Task)
+        {
+            waitCancel.Cancel();
+            try
+            {
+                await wait.ConfigureAwait(false);
+                if (wait.Status == TaskStatus.RanToCompletion) _window.Release();
+            }
+            catch (OperationCanceledException error) when (waitCancel.IsCancellationRequested)
+            {
+                FailureLog.Write("agent-mas.component-window-cancel", error,
+                    CommandId, 0, level: FailureLog.Level.Info);
+            }
+            return false;
+        }
+        await wait.ConfigureAwait(false);
+        return true;
+    }
+
+    private void ResolveCompletedResult()
+    {
+        if (!_result.Task.IsCompletedSuccessfully) _result.Task.GetAwaiter().GetResult();
+        var result = _result.Task.Result;
+        if (!result.Ok)
+            throw new InvalidOperationException(result.Error.Length > 0 ? result.Error : "目标代理组件安装失败");
+        lock (_gate) { _closed = true; }
     }
 
     public void CancelFromServer(string reason, bool notifyPeer)

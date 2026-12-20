@@ -141,6 +141,17 @@ jobs:
           $maxManifestBytes = 8 * 1024 * 1024
           $maxArchiveBytes = 8L * 1024 * 1024 * 1024
           $maxServiceConfigBytes = 512 * 1024
+          $adminPolicy = [System.Collections.Generic.Dictionary[string, object]]::new($ordinal)
+          $adminPolicy['auto-mas-whimbox-adapter'] = [pscustomobject]@{
+            Module = 'whimbox_adapter'; ScriptType = 'Whimbox';
+            Repository = 'https://github.com/AUTO-MAS-Project/AUTO-MAS-Whimbox-Adapter';
+            Ref = '515aecf3b5b8ecb228958769bf8af5ab399d5670'
+          }
+          $adminPolicy['auto-mas-zzzod-adapter'] = [pscustomobject]@{
+            Module = 'zzzod_adapter'; ScriptType = 'ZzzOd';
+            Repository = 'https://github.com/AUTO-MAS-Project/AUTO-MAS-ZzzOd-Adapter';
+            Ref = 'b3da3ef0420c74ebb99ec82b272421670ebf86e4'
+          }
 
           function Test-Object($value) {
             return ($null -ne $value -and $value.ValueKind -eq [System.Text.Json.JsonValueKind]::Object)
@@ -201,6 +212,16 @@ jobs:
             if ($value.ValueKind -eq [System.Text.Json.JsonValueKind]::True) { return $true }
             if ($value.ValueKind -eq [System.Text.Json.JsonValueKind]::False) { return $false }
             throw "$label 不是布尔值"
+          }
+
+          function Read-RequiredBoolean($element, [string]$name, [string]$label) {
+            $value = Get-Field $element $name
+            if ($null -eq $value -or
+                ($value.ValueKind -ne [System.Text.Json.JsonValueKind]::True -and
+                 $value.ValueKind -ne [System.Text.Json.JsonValueKind]::False)) {
+              throw "$label 不是布尔值"
+            }
+            return $value.ValueKind -eq [System.Text.Json.JsonValueKind]::True
           }
 
           function Read-TextList($value, [string]$label, [int]$maxLength, [int]$maxCount) {
@@ -344,12 +365,13 @@ jobs:
             throw 'MAS 组件清单缺少运行环境字段'
           }
           $runtimeHash = Read-String (Get-Field $runtime 'sha256')
+          $runtimeTreeHash = Read-String (Get-Field $runtime 'tree_sha256')
           $runtimeBytes = Read-Int64 (Get-Field $runtime 'bytes')
           $runtimeEntry = Read-String (Get-Field $runtime 'entry')
           $runtimeSdk = Read-Text (Get-Field $runtime 'sdk') 40
           $runtimeLicense = Read-Text (Get-Field $runtime 'license') 120
           $runtimeSource = Read-Text (Get-Field $runtime 'source') 400
-          if (-not (Test-Hash $runtimeHash) -or $null -eq $runtimeBytes -or
+          if (-not (Test-Hash $runtimeHash) -or -not (Test-Hash $runtimeTreeHash) -or $null -eq $runtimeBytes -or
               $runtimeBytes -lt 1 -or $runtimeBytes -gt $maxArchiveBytes) {
             throw 'MAS 运行环境摘要或大小无效'
           }
@@ -411,6 +433,29 @@ jobs:
             if ($repository.Length -gt 0 -and -not (Test-TrustedRepository $repository)) {
               throw "MAS 插件声明仓库不是受信任来源：$name"
             }
+            $treeHash = Read-String (Get-Field $plugin 'tree_sha256')
+            if (-not (Test-Hash $treeHash)) { throw "MAS 插件版本封条摘要无效：$name" }
+            $privilege = Read-Text (Get-Field $plugin 'execution_privilege') 32
+            if ($null -eq $privilege -or $privilege -cnotin @('ordinary', 'inherit-admin')) {
+              throw "MAS 插件执行权限档无效：$name"
+            }
+            $policyVersion = Read-Int64 (Get-Field $plugin 'policy_version')
+            if ($null -eq $policyVersion -or $policyVersion -ne 1) {
+              throw "MAS 插件执行策略版本无效：$name"
+            }
+            $isAdmin = $adminPolicy.ContainsKey($name)
+            $expectedPrivilege = if ($isAdmin) { 'inherit-admin' } else { 'ordinary' }
+            if ($privilege -cne $expectedPrivilege) {
+              throw "MAS 插件执行权限档与固定策略不符：$name"
+            }
+            if ($isAdmin) {
+              $adminIdentity = $adminPolicy[$name]
+              if ($module -cne $adminIdentity.Module -or $scriptType -cne $adminIdentity.ScriptType -or
+                  $repository -cne $adminIdentity.Repository -or
+                  $source -cne "$($adminIdentity.Repository)/tree/$($adminIdentity.Ref)") {
+                throw "MAS 管理员插件身份与固定策略不符：$name"
+              }
+            }
             $permissions = @(Read-TextList (Get-Field $plugin 'permissions') "MAS 插件权限 $name" 400 64)
             if ($permissions.Count -eq 0) { throw "MAS 插件缺少权限说明：$name" }
             $modes = @(Read-TextList (Get-Field $plugin 'supported_modes') "MAS 插件支持模式 $name" 80 3)
@@ -419,11 +464,28 @@ jobs:
             }
             if (@($modes | Select-Object -Unique).Count -ne $modes.Count) { throw "MAS 插件支持模式重复：$name" }
             if ($isScript -and $modes.Count -eq 0) { throw "MAS 脚本插件缺少支持模式：$name" }
-            $rawSupportsExecution = Read-Boolean (Get-Field $plugin 'supports_execution') "MAS 插件 supports_execution：$name"
-            $requiresElevation = Read-Boolean (Get-Field $plugin 'requires_elevation') "MAS 插件 requires_elevation：$name"
-            $rawSupportsMain = Read-Boolean (Get-Field $plugin 'supports_main_execution') "MAS 插件 supports_main_execution：$name"
-            $supportsExecution = $rawSupportsExecution -and -not $requiresElevation
-            $supportsMainExecution = $rawSupportsMain -and -not $requiresElevation
+            $declaredSupportsExecution = Read-RequiredBoolean $plugin 'declared_supports_execution' "MAS 插件 declared_supports_execution：$name"
+            $reportedSupportsExecution = Read-RequiredBoolean $plugin 'supports_execution' "MAS 插件 supports_execution：$name"
+            $requiresElevation = Read-RequiredBoolean $plugin 'requires_elevation' "MAS 插件 requires_elevation：$name"
+            $reportedSupportsMain = Read-RequiredBoolean $plugin 'supports_main_execution' "MAS 插件 supports_main_execution：$name"
+            if ($isAdmin -and -not $requiresElevation) {
+              throw "MAS 管理员插件缺少固定提权声明：$name"
+            }
+            $blockedByElevation = $requiresElevation -and ($privilege -cne 'inherit-admin')
+            $supportsExecution = $declaredSupportsExecution -and -not $blockedByElevation
+            $supportsMainExecution = $isScript -and -not $blockedByElevation
+            if (-not $isScript -and $declaredSupportsExecution) {
+              throw "MAS 非脚本插件不能声明独立会话执行能力：$name"
+            }
+            if ($declaredSupportsExecution -and $modes -cnotcontains 'AutoProxy') {
+              throw "MAS 插件声明执行能力但缺少 AutoProxy：$name"
+            }
+            if ($reportedSupportsExecution -ne $supportsExecution) {
+              throw "MAS 插件 supports_execution 与声明不一致：$name"
+            }
+            if ($reportedSupportsMain -ne $supportsMainExecution) {
+              throw "MAS 插件 supports_main_execution 与声明不一致：$name"
+            }
             if ($supportsExecution -and $modes -cnotcontains 'AutoProxy') {
               throw "MAS 插件未声明 AutoProxy 却标记可执行：$name"
             }
@@ -456,6 +518,8 @@ jobs:
               Hash = $hash
               Source = $source
               RequiresElevation = $requiresElevation
+              ExecutionPrivilege = $privilege
+              PolicyVersion = $policyVersion
               SupportsExecution = $supportsExecution
               SupportsMainExecution = $supportsMainExecution
             }
@@ -463,6 +527,11 @@ jobs:
           foreach ($required in $requiredPlugins) {
             if (-not $knownPlugins.Contains($required)) {
               throw "MAS 组件清单缺少原定插件：$required"
+            }
+          }
+          foreach ($adminName in $adminPolicy.Keys) {
+            if (-not $knownPlugins.Contains($adminName)) {
+              throw "MAS 组件清单缺少固定管理员插件：$adminName"
             }
           }
 
@@ -484,6 +553,9 @@ jobs:
           function Register-Ref([string]$alias, [string]$packageName, [string]$hashHint) {
             if ([string]::IsNullOrEmpty($alias)) { return $true }
             $package = $packages[$packageName]
+            if ($package.ExecutionPrivilege -ceq 'inherit-admin' -or $package.RequiresElevation) {
+              throw "MAS 组件 services 表不能登记管理员或提权插件：$packageName"
+            }
             if (-not [string]::IsNullOrEmpty($hashHint)) {
               if (-not (Test-Hash $hashHint) -or $hashHint -cne $package.Hash) { return $false }
             }
@@ -597,6 +669,10 @@ jobs:
                 $servicePlugins.GetArrayLength() -gt 64) {
               throw "MAS 插件 service_plugins 无效：$name"
             }
+            if ($servicePlugins.GetArrayLength() -gt 0 -and
+                $packages[$name].ExecutionPrivilege -ceq 'inherit-admin') {
+              throw "MAS 管理员插件不能加载服务插件：$name"
+            }
             $serviceNames = [System.Collections.Generic.HashSet[string]]::new($ordinal)
             foreach ($item in $servicePlugins.EnumerateArray()) {
               if (-not (Test-Object $item)) { throw "MAS 插件 service_plugins 条目无效：$name" }
@@ -652,6 +728,10 @@ jobs:
               if (-not $packages.ContainsKey($dependencyName) -or
                   $packages[$dependencyName].Hash -cne $dependencyHash) {
                 throw "MAS 插件 service_plugins 依赖与受信包哈希不一致：$name $serviceName"
+              }
+              if ($packages[$dependencyName].ExecutionPrivilege -ceq 'inherit-admin' -or
+                  $packages[$dependencyName].RequiresElevation) {
+                throw "MAS 插件 service_plugins 不能依赖管理员或提权插件：$name $serviceName"
               }
               if ($packageHint.Length -gt 0 -and $packageHint -cne $dependencyName) {
                 throw "MAS 插件 service_plugins 依赖包名不一致：$name $serviceName"
@@ -755,6 +835,9 @@ jobs:
         run: |
           python winui3/mas-host/tests/worker_protocol_check.py
           python winui3/mas-host/tests/redaction_check.py
+
+      - name: 验证 MAS 管理员权限策略与清单校验
+        run: python winui3/mas-host/tests/admin_policy_check.py
 
       - name: 还原 NuGet 缓存
         uses: actions/cache@v4

@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 from pathlib import PurePosixPath, PureWindowsPath
 import re
@@ -29,38 +30,40 @@ SERVICE_FIELDS = {'name', 'module', 'phase', 'config', 'plugin_package', 'plugin
 EXPECTED_PLUGINS = {
     'auto-mas-bettergi-adapter': {
         'module': 'bettergi_adapter', 'script_type': 'BetterGI', 'modes': ALL_MODES,
-        'declared': True, 'elevation': False, 'supports': True,
+        'declared': True, 'elevation': False, 'supports': True, 'privilege': 'ordinary',
     },
     'auto-mas-maa-adapter': {
         'module': 'maa_adapter', 'script_type': 'MAA', 'modes': ALL_MODES,
-        'declared': False, 'elevation': False, 'supports': False,
+        'declared': False, 'elevation': False, 'supports': False, 'privilege': 'ordinary',
     },
     'auto-mas-okww-adapter': {
         'module': 'okww_adapter', 'script_type': 'Okww', 'modes': ALL_MODES,
-        'declared': True, 'elevation': False, 'supports': True,
+        'declared': True, 'elevation': False, 'supports': True, 'privilege': 'ordinary',
     },
     'auto-mas-whimbox-adapter': {
         'module': 'whimbox_adapter', 'script_type': 'Whimbox', 'modes': {'AutoProxy', 'ScriptConfig'},
-        'declared': True, 'elevation': True, 'supports': False,
+        'declared': True, 'elevation': True, 'supports': True, 'privilege': 'inherit-admin',
     },
     'auto-mas-zzzod-adapter': {
         'module': 'zzzod_adapter', 'script_type': 'ZzzOd', 'modes': ALL_MODES,
-        'declared': True, 'elevation': True, 'supports': False,
+        'declared': True, 'elevation': True, 'supports': True, 'privilege': 'inherit-admin',
     },
     'auto-mas-oknte-adapter': {
         'module': 'auto_mas_oknte_adapter', 'script_type': 'OkNte', 'modes': ALL_MODES,
-        'declared': True, 'elevation': False, 'supports': True,
+        'declared': True, 'elevation': False, 'supports': True, 'privilege': 'ordinary',
     },
     'auto-mas-src-adapter': {
         'module': 'src_adapter', 'script_type': 'SRC', 'modes': ALL_MODES,
-        'declared': False, 'elevation': False, 'supports': False,
+        'declared': False, 'elevation': False, 'supports': False, 'privilege': 'ordinary',
     },
     'auto-mas-baah-adapter': {
         'module': 'baah_adapter', 'script_type': 'BAAH', 'modes': {'AutoProxy'},
-        'declared': False, 'elevation': False, 'supports': False,
+        'declared': False, 'elevation': False, 'supports': False, 'privilege': 'ordinary',
     },
 }
 assets = Path(__file__).resolve().parents[3] / 'mas-assets'
+POLICY_PATH = Path(__file__).resolve().parents[1] / 'admin_policy.json'
+ADMIN_POLICY = json.loads(POLICY_PATH.read_text('utf8'))
 
 
 def verify_asset(path, entry, label):
@@ -79,6 +82,28 @@ def verify_asset(path, entry, label):
         label, 'bytes', expected_bytes)
     assert size == expected_bytes, (label, 'bytes', size, expected_bytes)
     assert digest.hexdigest() == expected_hash, (label, 'sha256', digest.hexdigest(), expected_hash)
+
+
+def verify_tree_sha256(root, expected, label):
+    assert isinstance(expected, str) and SHA256.fullmatch(expected), (
+        label, 'tree_sha256', expected)
+    entries = []
+    root = Path(root)
+    for path in root.rglob('*'):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(root).as_posix()
+        if relative in ('.ready', '.component.json'):
+            continue
+        digest = hashlib.sha256()
+        with path.open('rb') as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                digest.update(chunk)
+        entries.append((relative, digest.hexdigest()))
+    entries.sort(key=lambda item: item[0].encode('utf8'))
+    payload = ''.join(f'{digest}  {path}\n' for path, digest in entries).encode('utf8')
+    actual = hashlib.sha256(payload).hexdigest()
+    assert actual == expected, (label, 'tree_sha256', actual, expected)
 
 
 def safe_extract(archive, destination, label):
@@ -142,6 +167,10 @@ def read_root_services(manifest):
         digest = item.get('plugin_hash') or item.get('hash') or item.get('sha256')
         assert package in manifest['plugins'] and isinstance(digest, str), (
             'root services package', alias, package, digest)
+        assert manifest['plugins'][package].get('execution_privilege') != 'inherit-admin', (
+            'root services admin package', alias, package)
+        assert manifest['plugins'][package].get('requires_elevation') is not True, (
+            'root services elevated package', alias, package)
         assert digest == manifest['plugins'][package]['sha256'], (
             'root services hash', alias, digest, manifest['plugins'][package]['sha256'])
         refs[alias] = (package, digest)
@@ -154,6 +183,8 @@ def validate_service_plugins(owner, plugin, manifest, service_refs):
     if raw is None:
         return
     assert isinstance(raw, list) and len(raw) <= 64, (owner, 'service_plugins', raw)
+    assert not raw or plugin.get('execution_privilege') != 'inherit-admin', (
+        owner, 'inherit-admin plugin cannot load service plugins')
     names = set()
     for index, item in enumerate(raw):
         label = (owner, 'service_plugins', index)
@@ -186,6 +217,8 @@ def validate_service_plugins(owner, plugin, manifest, service_refs):
         target = manifest['plugins'][package]
         assert digest == target['sha256'], (label, 'hash mismatch', digest, target['sha256'])
         assert target.get('requires_elevation') is not True, (label, 'elevated dependency', package)
+        assert target.get('execution_privilege') != 'inherit-admin', (
+            label, 'admin dependency', package)
         target_module = target['module']
         assert module_root == target_module or module_root.startswith(target_module + '.'), (
             label, 'module ownership', module_root, target_module)
@@ -203,7 +236,8 @@ def validate_plugin_entry(name, entry, expected=None):
     assert isinstance(entry, dict), (name, 'entry', type(entry).__name__)
     for field in ('plugin_id', 'display_name', 'version', 'module', 'entry',
                   'sha256', 'bytes', 'license', 'source', 'repository',
-                  'permissions', 'dependencies'):
+                  'permissions', 'dependencies', 'tree_sha256',
+                  'execution_privilege', 'policy_version'):
         assert field in entry and entry[field] is not None, (name, field)
     script_type = entry.get('script_type') or ''
     assert isinstance(script_type, str), (name, 'script_type', script_type)
@@ -220,6 +254,12 @@ def validate_plugin_entry(name, entry, expected=None):
     assert isinstance(entry['sha256'], str) and SHA256.fullmatch(entry['sha256']), (
         name, 'sha256', entry['sha256'])
     assert type(entry['bytes']) is int and entry['bytes'] > 0, (name, 'bytes', entry['bytes'])
+    assert isinstance(entry['tree_sha256'], str) and SHA256.fullmatch(entry['tree_sha256']), (
+        name, 'tree_sha256', entry['tree_sha256'])
+    assert entry['execution_privilege'] in ('ordinary', 'inherit-admin'), (
+        name, 'execution_privilege', entry['execution_privilege'])
+    assert type(entry['policy_version']) is int and entry['policy_version'] == 1, (
+        name, 'policy_version', entry['policy_version'])
     modes = entry.get('supported_modes', [])
     assert isinstance(modes, list) and all(isinstance(item, str) for item in modes), (
         name, 'supported_modes', modes)
@@ -231,11 +271,12 @@ def validate_plugin_entry(name, entry, expected=None):
         assert type(entry.get(field)) is bool, (name, field, entry.get(field))
     assert type(entry.get('supports_main_execution')) is bool, (
         name, 'supports_main_execution', entry.get('supports_main_execution'))
+    blocked = entry['requires_elevation'] and entry['execution_privilege'] != 'inherit-admin'
     assert entry['supports_execution'] == (
-        entry['declared_supports_execution'] and not entry['requires_elevation']
+        entry['declared_supports_execution'] and not blocked
     ), name
     assert entry['supports_main_execution'] == (
-        bool(script_type) and not entry['requires_elevation']
+        bool(script_type) and not blocked
     ), (name, 'supports_main_execution', entry['supports_main_execution'])
     if entry['supports_execution']:
         assert 'AutoProxy' in modes, (name, 'supports_execution without AutoProxy', modes)
@@ -261,7 +302,10 @@ def validate_plugin_entry(name, entry, expected=None):
         assert entry['declared_supports_execution'] is expected['declared'], name
         assert entry['requires_elevation'] is expected['elevation'], name
         assert entry['supports_execution'] is expected['supports'], name
-        if expected['elevation']:
+        assert entry['execution_privilege'] == expected['privilege'], (
+            name, entry['execution_privilege'])
+        expected_blocked = expected['elevation'] and expected['privilege'] != 'inherit-admin'
+        if expected_blocked:
             assert ELEVATION_NOTE in permissions, (name, permissions)
             assert MAIN_SESSION_ONLY_NOTE not in permissions and NON_SCRIPT_NOTE not in permissions, name
         elif not expected['supports']:
@@ -270,13 +314,10 @@ def validate_plugin_entry(name, entry, expected=None):
         else:
             assert MAIN_SESSION_ONLY_NOTE not in permissions and ELEVATION_NOTE not in permissions, name
             assert NON_SCRIPT_NOTE not in permissions, name
-    if expected is not None:
-        assert entry['supports_main_execution'] is (not expected['elevation']), name
-    for note in NOTE_TEXTS:
-        if expected is not None and note == INSTALL_ONLY_NOTE:
-            assert note not in permissions, (name, note, permissions)
-    if expected is None:
-        if entry['requires_elevation']:
+        assert entry['supports_main_execution'] is (not expected_blocked), name
+        assert INSTALL_ONLY_NOTE not in permissions, (name, permissions)
+    else:
+        if blocked:
             expected_note = ELEVATION_NOTE
         elif script_type and not entry['supports_execution']:
             expected_note = MAIN_SESSION_ONLY_NOTE
@@ -295,6 +336,9 @@ manifest = json.loads((assets / 'mas-components.json').read_text('utf8'))
 assert manifest['schema'] == 2, manifest
 assert manifest['runtime']['entry'] == 'python.exe'
 assert manifest['runtime']['license'] and manifest['runtime']['source'].startswith('https://')
+assert isinstance(manifest['runtime'].get('tree_sha256'), str) and \
+    SHA256.fullmatch(manifest['runtime']['tree_sha256']), (
+        'runtime tree_sha256', manifest['runtime'].get('tree_sha256'))
 sdk = manifest.get('sdk')
 assert isinstance(sdk, str) and sdk.strip(), manifest.get('sdk')
 assert isinstance(manifest.get('plugins'), dict) and set(EXPECTED_PLUGINS) <= set(manifest['plugins']), (
@@ -303,6 +347,21 @@ service_refs = read_root_services(manifest)
 for plugin_name, plugin_entry in manifest['plugins'].items():
     validate_plugin_entry(
         plugin_name, plugin_entry, EXPECTED_PLUGINS.get(plugin_name))
+manifest_admins = {
+    name for name, entry in manifest['plugins'].items()
+    if entry.get('execution_privilege') == 'inherit-admin'
+}
+expected_admins = ADMIN_POLICY['plugins']
+assert manifest_admins == set(expected_admins), (manifest_admins, sorted(expected_admins))
+for plugin_name, policy_entry in expected_admins.items():
+    plugin_entry = manifest['plugins'][plugin_name]
+    assert plugin_entry['module'] == policy_entry['module'], (plugin_name, plugin_entry['module'])
+    assert plugin_entry['script_type'] == policy_entry['script_type'], (
+        plugin_name, plugin_entry['script_type'])
+    assert plugin_entry['repository'] == policy_entry['repository'], (
+        plugin_name, plugin_entry['repository'])
+    assert plugin_entry['source'] == f"{policy_entry['repository']}/tree/{policy_entry['ref']}", (
+        plugin_name, plugin_entry['source'])
 for plugin_name, plugin_entry in manifest['plugins'].items():
     validate_service_plugins(
         plugin_name, plugin_entry, manifest, service_refs)
@@ -313,6 +372,11 @@ with tempfile.TemporaryDirectory(prefix='MAS 验证 ') as scratch:
     with zipfile.ZipFile(runtime_archive) as archive:
         assert archive.testzip() is None, 'mas-runtime'
         safe_extract(archive, home, 'mas-runtime')
+    verify_tree_sha256(home, manifest['runtime']['tree_sha256'], 'mas-runtime')
+    policy_runtime = home / 'admin_policy.json'
+    assert policy_runtime.is_file(), 'mas-runtime missing admin_policy.json'
+    assert policy_runtime.read_bytes() == POLICY_PATH.read_bytes(), \
+        'mas-runtime admin_policy.json differs from fixed policy'
     assert any(path.is_file() and path.name.upper().startswith('LICENSE') for path in home.iterdir())
     for name, entry in manifest['plugins'].items():
         root = Path(scratch) / name / entry['sha256']
@@ -321,6 +385,7 @@ with tempfile.TemporaryDirectory(prefix='MAS 验证 ') as scratch:
         with zipfile.ZipFile(plugin_archive) as archive:
             assert archive.testzip() is None, name
             safe_extract(archive, root, name)
+        verify_tree_sha256(root, entry['tree_sha256'], name)
         assert any(path.is_file() and path.name.upper().startswith('LICENSE') for path in root.iterdir()), name
         module_entry = root / entry['entry']
         assert module_entry.is_file(), (name, entry['entry'])
@@ -345,6 +410,7 @@ project = tomllib.loads((plugin_root / 'pyproject.toml').read_text('utf8'))['pro
 assert project['name'] == sys.argv[7], project['name']
 is_script = sys.argv[11] == '1'
 supports_main = sys.argv[12]
+inherit_admin = sys.argv[13] == '1'
 dependencies = project.get('dependencies') or []
 assert isinstance(dependencies, list) and all(isinstance(item, str) and item for item in dependencies), dependencies
 core_dependencies = [item for item in dependencies if item.startswith('auto-mas-core')]
@@ -386,15 +452,25 @@ else:
         assert callable(check), sys.argv[2]
     else:
         assert check is None, sys.argv[2]
-    assert declared and not elevation if supports else True
+    blocked = elevation and not inherit_admin
+    assert supports == (declared and not blocked), (supports, declared, elevation, inherit_admin)
     if elevation:
-        assert declared and not supports, 'elevation plugin must stay install-only'
+        if inherit_admin:
+            assert declared and supports and supports_main == '1', \
+                'inherit-admin plugin must support execution'
+        else:
+            assert not supports and supports_main != '1', \
+                'elevation plugin must stay install-only'
     if not declared:
         assert not elevation and not supports, 'undeclared plugin must stay install-only'
+    if inherit_admin:
+        assert elevation and supports and supports_main == '1', \
+            'inherit-admin plugin must be elevated and executable'
     if supports_main == '1':
-        assert not elevation, 'elevation plugin cannot support main execution'
+        assert not blocked, 'elevation plugin cannot support main execution'
     print('Isolated plugin contract:', sys.argv[2], sys.argv[7], 'declared=', declared,
-          'elevation=', elevation, 'supports=', supports, 'main=', supports_main, flush=True)
+          'elevation=', elevation, 'privilege=', 'inherit-admin' if inherit_admin else 'ordinary',
+          'supports=', supports, 'main=', supports_main, flush=True)
 '''
         subprocess.run([home / 'python.exe', '-I', '-B', '-X', 'utf8', '-c', code,
                         str(root / 'src'), entry['module'], entry.get('script_type') or '',
@@ -404,7 +480,8 @@ else:
                         '1' if entry['supports_execution'] else '0',
                         '1' if entry.get('script_type') else '0',
                         '1' if entry.get('supports_main_execution') is True
-                        else '0' if entry.get('supports_main_execution') is False else '?'],
+                        else '0' if entry.get('supports_main_execution') is False else '?',
+                        '1' if entry['execution_privilege'] == 'inherit-admin' else '0'],
                        cwd=home, check=True, timeout=60)
     # Failure boundaries in the shipped isolated worker: component validation and frame handling.
     code = r'''
@@ -881,3 +958,12 @@ exec(compile(source, compat, 'exec'), scope)
         summary = json.loads(result_path.read_text('utf8'))
         verify(summary, case)
         print('Relocated scenario passed:', scenario, flush=True)
+    if os.environ.get('YOMORI_MAS_MEASURE') == '1':
+        from worker_memory_check import run_memory_acceptance
+
+        run_memory_acceptance(
+            runtime_home=home,
+            runtime_hash=manifest['runtime']['sha256'],
+            workspace=Path(scratch) / 'memory acceptance',
+            probe_source=Path(__file__).resolve().parent / 'memory_probe_adapter.py',
+        )

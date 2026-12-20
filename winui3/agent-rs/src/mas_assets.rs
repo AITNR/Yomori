@@ -9,12 +9,19 @@ use crate::log::AgentLog;
 use crate::proto::Frame;
 use crate::session::SessionOutput;
 use crate::zip_safe;
+use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
-use std::os::windows::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::marker::PhantomData;
+use std::os::raw::c_void;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -27,6 +34,16 @@ const MAX_SERVICE_PLUGINS: usize = 64;
 const MAX_SERVICE_CONFIG_BYTES: usize = 512 * 1024;
 const MAX_TOTAL_SERVICE_CONFIG_BYTES: usize = 4 * 1024 * 1024;
 const MANIFEST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mas_components.json"));
+const ADMIN_POLICY: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../mas-host/admin_policy.json"));
+const ADMIN_POLICY_VERSION: u64 = 1;
+const EXECUTION_ORDINARY: &str = "ordinary";
+const EXECUTION_INHERIT_ADMIN: &str = "inherit-admin";
+const TREE_SEAL_FILE: &str = ".files";
+const TREE_READY_FILE: &str = ".ready";
+const TREE_COMPONENT_FILE: &str = ".component.json";
+const MAX_TREE_SEAL_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_TREE_FILES: usize = 20_000;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 fn invalid(message: &str) -> String {
     message.to_string()
@@ -84,6 +101,183 @@ fn valid_entry(value: &str) -> bool {
         && !value.bytes().any(|b| b < 0x20 || b == b':')
 }
 
+struct UniqueMap<T>(HashMap<String, T>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for UniqueMap<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct UniqueMapVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for UniqueMapVisitor<T> {
+            type Value = UniqueMap<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object without duplicate keys")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut values = HashMap::new();
+                while let Some((key, value)) = map.next_entry::<String, T>()? {
+                    if values.insert(key, value).is_some() {
+                        return Err(de::Error::custom("duplicate administrator policy field"));
+                    }
+                }
+                Ok(UniqueMap(values))
+            }
+        }
+
+        deserializer.deserialize_map(UniqueMapVisitor(PhantomData))
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAdminPlugin {
+    module: String,
+    script_type: String,
+    repository: String,
+    #[serde(rename = "ref")]
+    git_ref: String,
+}
+
+struct RawAdminPolicy {
+    version: u64,
+    plugins: UniqueMap<RawAdminPlugin>,
+}
+
+impl<'de> Deserialize<'de> for RawAdminPolicy {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PolicyVisitor;
+
+        impl<'de> Visitor<'de> for PolicyVisitor {
+            type Value = RawAdminPolicy;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an administrator policy object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut version = None;
+                let mut plugins = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "version" => {
+                            if version.is_some() {
+                                return Err(de::Error::custom("duplicate administrator policy field"));
+                            }
+                            version = Some(map.next_value::<u64>()?);
+                        }
+                        "plugins" => {
+                            if plugins.is_some() {
+                                return Err(de::Error::custom("duplicate administrator policy field"));
+                            }
+                            plugins = Some(map.next_value::<UniqueMap<RawAdminPlugin>>()?);
+                        }
+                        _ => {
+                            let _: de::IgnoredAny = map.next_value()?;
+                            return Err(de::Error::unknown_field(&key, &["version", "plugins"]));
+                        }
+                    }
+                }
+                Ok(RawAdminPolicy {
+                    version: version.ok_or_else(|| de::Error::missing_field("version"))?,
+                    plugins: plugins.ok_or_else(|| de::Error::missing_field("plugins"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(PolicyVisitor)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AdminPlugin {
+    module: String,
+    script_type: String,
+    repository: String,
+    git_ref: String,
+}
+
+#[derive(Clone, Debug)]
+struct AdminPolicy {
+    version: u64,
+    plugins: HashMap<String, AdminPlugin>,
+}
+
+fn valid_policy_repository(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("https://github.com/AUTO-MAS-Project/") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest.len() <= 100
+        && !rest.ends_with(".git")
+        && rest.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn valid_script_type(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= 128
+        && value.chars().all(|ch| ch >= '\u{20}' && ch != '\u{7f}')
+}
+
+fn valid_policy_ref(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn parse_admin_policy(bytes: &[u8]) -> Result<AdminPolicy, String> {
+    if bytes.is_empty() || bytes.len() > 64 * 1024 {
+        return Err("固定管理员策略大小无效".to_string());
+    }
+    let raw: RawAdminPolicy = serde_json::from_slice(bytes).map_err(|_| "固定管理员策略不是合法 JSON".to_string())?;
+    if raw.version != ADMIN_POLICY_VERSION {
+        return Err("固定管理员策略版本不受支持".to_string());
+    }
+    if raw.plugins.0.is_empty() || raw.plugins.0.len() > 64 {
+        return Err("固定管理员策略插件表无效".to_string());
+    }
+    let mut plugins = HashMap::with_capacity(raw.plugins.0.len());
+    for (package, entry) in raw.plugins.0 {
+        if !valid_package(&package) {
+            return Err("固定管理员策略包含无效包名".to_string());
+        }
+        if !valid_module(&entry.module) {
+            return Err(format!("固定管理员策略中 {package} 的模块名无效"));
+        }
+        if !valid_script_type(&entry.script_type) {
+            return Err(format!("固定管理员策略中 {package} 的脚本类型无效"));
+        }
+        if !valid_policy_repository(&entry.repository) {
+            return Err(format!("固定管理员策略中 {package} 的仓库无效"));
+        }
+        if !valid_policy_ref(&entry.git_ref) {
+            return Err(format!("固定管理员策略中 {package} 的提交摘要无效"));
+        }
+        plugins.insert(package, AdminPlugin {
+            module: entry.module,
+            script_type: entry.script_type,
+            repository: entry.repository,
+            git_ref: entry.git_ref,
+        });
+    }
+    Ok(AdminPolicy { version: raw.version, plugins })
+}
+
+fn embedded_admin_policy() -> Result<&'static AdminPolicy, String> {
+    static POLICY_CACHE: std::sync::OnceLock<Result<AdminPolicy, String>> = std::sync::OnceLock::new();
+    POLICY_CACHE.get_or_init(|| parse_admin_policy(ADMIN_POLICY)).as_ref().map_err(Clone::clone)
+}
+
 pub fn enabled() -> bool {
     std::env::var("YOMORI_ENABLE_REMOTE_MAS").map(|v| v == "1").unwrap_or(false)
 }
@@ -96,6 +290,7 @@ pub struct TrustedAsset {
     pub entry: String,
     pub module: String,
     pub runtime: bool,
+    pub tree_sha256: Option<String>,
     pub metadata: Option<String>,
 }
 
@@ -150,6 +345,45 @@ fn parse_hash_bytes(node: &Value) -> Result<(String, u64), String> {
     Ok((hash, bytes))
 }
 
+fn parse_tree_sha256(node: &Value, label: &str) -> Result<Option<String>, String> {
+    match node.get("tree_sha256") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if valid_hash(value) => Ok(Some(value.clone())),
+        Some(_) => Err(format!("{label} 的版本封条摘要无效")),
+    }
+}
+
+fn validate_execution_fields(node: &Value, label: &str, plugin: bool) -> Result<(), String> {
+    let tree = parse_tree_sha256(node, label)?;
+    let privilege = match node.get("execution_privilege") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value))
+            if value == EXECUTION_ORDINARY || value == EXECUTION_INHERIT_ADMIN =>
+            Some(value),
+        Some(_) => return Err(format!("{label} 的执行权限档无效")),
+    };
+    let policy_version = match node.get("policy_version") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(value)) if value.as_u64() == Some(ADMIN_POLICY_VERSION) => Some(ADMIN_POLICY_VERSION),
+        Some(_) => return Err(format!("{label} 的执行策略版本无效")),
+    };
+    if plugin {
+        if tree.is_some() != privilege.is_some() || tree.is_some() != policy_version.is_some() {
+            return Err(format!("{label} 的版本封条与执行策略字段不完整"));
+        }
+    } else {
+        if privilege.is_some() || policy_version.is_some() {
+            return Err(format!("{label} 不应声明执行权限档"));
+        }
+    }
+    if let Some(value) = node.get("requires_elevation") {
+        if !value.is_null() && !value.is_boolean() {
+            return Err(format!("{label} 的 requires_elevation 字段无效"));
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, String> {
     let root: Value = serde_json::from_slice(bytes).map_err(|_| "嵌入的组件清单不是合法 JSON".to_string())?;
     let object = root.as_object().ok_or_else(|| "嵌入的组件清单格式无效".to_string())?;
@@ -165,6 +399,7 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, String> {
     if !valid_entry(&entry) {
         return Err("MAS 运行环境入口无效".to_string());
     }
+    validate_execution_fields(runtime_node, "MAS 运行环境", false)?;
     let runtime = TrustedAsset {
         name: "mas-runtime".to_string(),
         hash: runtime_hash.clone(),
@@ -172,6 +407,7 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, String> {
         entry,
         module: String::new(),
         runtime: true,
+        tree_sha256: parse_tree_sha256(runtime_node, "MAS 运行环境")?,
         metadata: None,
     };
     let plugins_node = object.get("plugins").and_then(Value::as_object)
@@ -203,6 +439,7 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, String> {
         if license.is_empty() || license.len() > 120 || source.is_empty() || source.len() > 400 {
             return Err(format!("组件 {name} 缺少许可或来源"));
         }
+        validate_execution_fields(node, &format!("组件 {name}"), true)?;
         let mut metadata = node.as_object().cloned().unwrap_or_else(Map::new);
         metadata.insert("tag".into(), Value::String(tag.clone()));
         metadata.insert("runtime_sha256".into(), Value::String(runtime_hash.clone()));
@@ -217,8 +454,12 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, String> {
             entry,
             module,
             runtime: false,
+            tree_sha256: parse_tree_sha256(node, &format!("组件 {name}"))?,
             metadata: Some(metadata_text),
         });
+    }
+    if plugins.values().any(|plugin| plugin.tree_sha256.is_some()) && runtime.tree_sha256.is_none() {
+        return Err("MAS 运行环境缺少版本封条摘要".to_string());
     }
     Ok(Manifest { runtime: Some(runtime), plugins, services })
 }
@@ -244,24 +485,680 @@ fn has_license(directory: &Path) -> bool {
     let Ok(entries) = fs::read_dir(directory) else { return false };
     entries.flatten().any(|entry| {
         entry.file_name().to_string_lossy().to_ascii_uppercase().starts_with("LICENSE")
-            && entry.path().is_file()
+            && fs::symlink_metadata(entry.path())
+                .map(|meta| meta.is_file() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+                .unwrap_or(false)
     })
 }
 
-fn asset_ready_at(root: &Path, asset: &TrustedAsset) -> bool {
-    let directory = root.join(&asset.name).join(&asset.hash);
-    let marker_ok = fs::read_to_string(directory.join(".ready")).map(|text| text == asset.hash).unwrap_or(false);
-    if !marker_ok {
-        return false;
+fn is_root_management(relative: &str) -> bool {
+    matches!(relative, TREE_READY_FILE | TREE_COMPONENT_FILE | TREE_SEAL_FILE)
+}
+
+fn plain_symlink_metadata(path: &Path) -> Result<fs::Metadata, String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("检查 MAS 组件路径失败（{}）：{error}", path.display()))?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(format!("MAS 组件路径包含符号链接、联接点或重解析点：{}", path.display()));
     }
-    if !directory.join(&asset.entry).is_file() || !has_license(&directory) {
-        return false;
+    Ok(metadata)
+}
+
+fn validate_plain_absolute_path(path: &Path, final_directory: bool) -> Result<(), String> {
+    let mut has_prefix = false;
+    let mut has_root = false;
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) if !has_prefix && !has_root => has_prefix = true,
+            Component::RootDir if has_prefix && !has_root => has_root = true,
+            Component::Normal(_) if has_root => {}
+            _ => return Err("MAS 组件路径必须是无相对段的绝对路径".to_string()),
+        }
+    }
+    if !has_root {
+        return Err("MAS 组件路径缺少根目录".to_string());
+    }
+    let components: Vec<Component<'_>> = path.components().collect();
+    let mut current = PathBuf::new();
+    for (index, component) in components.iter().enumerate() {
+        match component {
+            Component::Prefix(_) => {
+                current.push(component.as_os_str());
+                continue;
+            }
+            Component::RootDir | Component::Normal(_) => current.push(component.as_os_str()),
+            _ => return Err("MAS 组件路径包含无效段".to_string()),
+        }
+        let metadata = plain_symlink_metadata(&current)?;
+        let is_last = index + 1 == components.len();
+        if !metadata.is_dir() && (!is_last || final_directory) {
+            return Err(format!("MAS 组件路径段不是目录：{}", current.display()));
+        }
+    }
+    Ok(())
+}
+
+fn checked_asset_directory(root: &Path, asset: &TrustedAsset) -> Result<PathBuf, String> {
+    validate_plain_absolute_path(root, true)?;
+    verify_shared_acl_path(root)?;
+    let root_canonical = fs::canonicalize(root)
+        .map_err(|error| format!("解析 MAS 组件根目录失败（{}）：{error}", root.display()))?;
+    let parent = root.join(&asset.name);
+    let parent_metadata = plain_symlink_metadata(&parent)?;
+    if !parent_metadata.is_dir() {
+        return Err(format!("MAS 组件包目录不是目录：{}", parent.display()));
+    }
+    let directory = parent.join(&asset.hash);
+    let directory_metadata = plain_symlink_metadata(&directory)?;
+    if !directory_metadata.is_dir() {
+        return Err(format!("MAS 组件版本目录不是目录：{}", directory.display()));
+    }
+    let canonical = fs::canonicalize(&directory)
+        .map_err(|error| format!("解析 MAS 组件目录失败（{}）：{error}", directory.display()))?;
+    if !canonical.starts_with(&root_canonical) {
+        return Err("MAS 组件目录越出组件根目录".to_string());
+    }
+    Ok(canonical)
+}
+
+fn valid_tree_relative_path(relative: &str) -> bool {
+    !relative.is_empty()
+        && !relative.contains('\\')
+        && !relative.contains(':')
+        && zip_safe::validate_entry_name(relative.as_bytes()).is_ok()
+}
+
+struct PlainTree {
+    files: Vec<(String, PathBuf)>,
+    dirs: Vec<(String, PathBuf)>,
+}
+
+fn walk_tree_plain(directory: &Path) -> Result<PlainTree, String> {
+    fn visit(
+        current: &Path,
+        prefix: &str,
+        files: &mut Vec<(String, PathBuf)>,
+        dirs: &mut Vec<(String, PathBuf)>,
+    ) -> Result<(), String> {
+        let entries = fs::read_dir(current)
+            .map_err(|error| format!("读取 MAS 组件目录失败（{}）：{error}", current.display()))?;
+        let mut entries: Vec<fs::DirEntry> = entries
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("枚举 MAS 组件目录失败（{}）：{error}", current.display()))?;
+        entries.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
+        for entry in entries {
+            let name = entry.file_name().into_string()
+                .map_err(|_| format!("MAS 组件目录包含非 UTF-8 文件名：{}", current.display()))?;
+            let relative = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            if !valid_tree_relative_path(&relative) {
+                return Err(format!("MAS 组件目录包含无效相对路径：{relative}"));
+            }
+            let path = entry.path();
+            let metadata = plain_symlink_metadata(&path)?;
+            if metadata.is_dir() {
+                if dirs.len() + files.len() >= MAX_TREE_FILES * 2 {
+                    return Err("MAS 组件目录条目数量超过上限".to_string());
+                }
+                dirs.push((relative.clone(), path.clone()));
+                visit(&path, &relative, files, dirs)?;
+            } else if metadata.is_file() {
+                if files.len() >= MAX_TREE_FILES {
+                    return Err("MAS 组件文件数量超过上限".to_string());
+                }
+                files.push((relative, path));
+            } else {
+                return Err(format!("MAS 组件目录包含不支持的文件类型：{relative}"));
+            }
+        }
+        Ok(())
+    }
+
+    let mut tree = PlainTree { files: Vec::new(), dirs: Vec::new() };
+    visit(directory, "", &mut tree.files, &mut tree.dirs)?;
+    Ok(tree)
+}
+
+fn read_bounded_plain_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let metadata = plain_symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(format!("MAS 组件路径不是普通文件：{}", path.display()));
+    }
+    if metadata.len() > limit {
+        return Err(format!("MAS 组件文件超过大小上限：{}", path.display()));
+    }
+    let mut file = File::open(path)
+        .map_err(|error| format!("打开 MAS 组件文件失败（{}）：{error}", path.display()))?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.read_to_end(&mut bytes)
+        .map_err(|error| format!("读取 MAS 组件文件失败（{}）：{error}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("MAS 组件文件超过大小上限：{}", path.display()));
+    }
+    Ok(bytes)
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path)
+        .map_err(|error| format!("打开 MAS 组件文件失败（{}）：{error}", path.display()))?;
+    let mut hasher = crate::secret::Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)
+            .map_err(|error| format!("读取 MAS 组件文件失败（{}）：{error}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize_hex())
+}
+
+fn tree_manifest_bytes(files: &[(String, PathBuf)]) -> Result<Vec<u8>, String> {
+    let mut entries = Vec::with_capacity(files.len());
+    for (relative, path) in files {
+        entries.push((relative.clone(), sha256_file(path)?));
+    }
+    entries.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+    let mut output = Vec::new();
+    for (relative, digest) in entries {
+        output.extend_from_slice(digest.as_bytes());
+        output.extend_from_slice(b"  ");
+        output.extend_from_slice(relative.as_bytes());
+        output.push(b'\n');
+    }
+    Ok(output)
+}
+
+fn prepare_tree_seal(directory: &Path, expected_tree: &str) -> Result<(), String> {
+    let walk = walk_tree_plain(directory)?;
+    for (relative, _) in &walk.files {
+        if is_root_management(relative) {
+            return Err("组件归档包含保留的版本管理文件".to_string());
+        }
+    }
+    if walk.files.is_empty() {
+        return Err("组件归档没有可封存文件".to_string());
+    }
+    let bytes = tree_manifest_bytes(&walk.files)?;
+    if crate::secret::sha256_hex(&bytes) != expected_tree {
+        return Err("组件文件树摘要与构建清单不一致".to_string());
+    }
+    fs::write(directory.join(TREE_SEAL_FILE), bytes)
+        .map_err(|error| format!("写入组件版本封条失败：{error}"))
+}
+
+fn parse_tree_seal(bytes: &[u8], expected_tree: &str) -> Result<HashMap<String, String>, String> {
+    if bytes.is_empty() || bytes.len() as u64 > MAX_TREE_SEAL_BYTES {
+        return Err("MAS 组件版本封条大小无效".to_string());
+    }
+    if crate::secret::sha256_hex(bytes) != expected_tree {
+        return Err("MAS 组件版本封条摘要不匹配".to_string());
+    }
+    if bytes.last() != Some(&b'\n') {
+        return Err("MAS 组件版本封条格式无效".to_string());
+    }
+    let mut entries = HashMap::new();
+    let mut previous: Option<&[u8]> = None;
+    for line in bytes[..bytes.len() - 1].split(|byte| *byte == b'\n') {
+        if line.len() < 67 || line[64..66] != *b"  " {
+            return Err("MAS 组件版本封条行格式无效".to_string());
+        }
+        let digest = std::str::from_utf8(&line[..64])
+            .ok()
+            .filter(|value| valid_hash(value))
+            .ok_or_else(|| "MAS 组件版本封条文件摘要无效".to_string())?;
+        let path_bytes = &line[66..];
+        if let Some(previous) = previous {
+            if previous >= path_bytes {
+                return Err("MAS 组件版本封条路径未排序或重复".to_string());
+            }
+        }
+        previous = Some(path_bytes);
+        let relative = std::str::from_utf8(path_bytes)
+            .map_err(|_| "MAS 组件版本封条路径不是 UTF-8".to_string())?;
+        if !valid_tree_relative_path(relative) || is_root_management(relative) {
+            return Err(format!("MAS 组件版本封条包含无效路径：{relative}"));
+        }
+        if entries.insert(relative.to_string(), digest.to_string()).is_some() {
+            return Err("MAS 组件版本封条路径重复".to_string());
+        }
+        if entries.len() > MAX_TREE_FILES {
+            return Err("MAS 组件版本封条条目数量超过上限".to_string());
+        }
+    }
+    if entries.is_empty() {
+        return Err("MAS 组件版本封条为空".to_string());
+    }
+    Ok(entries)
+}
+
+fn expected_tree_dirs(entries: &HashMap<String, String>) -> HashSet<String> {
+    let mut dirs = HashSet::new();
+    for relative in entries.keys() {
+        let parts: Vec<&str> = relative.split('/').collect();
+        for index in 1..parts.len() {
+            dirs.insert(parts[..index].join("/"));
+        }
+    }
+    dirs
+}
+
+fn check_plain_descendant(directory: &Path, relative: &str, final_directory: bool) -> Result<PathBuf, String> {
+    let mut current = directory.to_path_buf();
+    let parts: Vec<&str> = relative.split('/').collect();
+    if parts.is_empty() || parts.iter().any(|part| part.is_empty() || *part == "." || *part == "..") {
+        return Err("MAS 组件相对路径无效".to_string());
+    }
+    for (index, part) in parts.iter().enumerate() {
+        current.push(part);
+        let metadata = plain_symlink_metadata(&current)?;
+        let last = index + 1 == parts.len();
+        if metadata.is_dir() && (last && !final_directory) {
+            return Err(format!("MAS 组件路径不是普通文件：{}", current.display()));
+        }
+        if !metadata.is_dir() && (!last || final_directory) {
+            return Err(format!("MAS 组件路径不是目录：{}", current.display()));
+        }
+    }
+    Ok(current)
+}
+
+fn verify_legacy_asset_at(directory: &Path, asset: &TrustedAsset) -> Result<(), String> {
+    let ready = read_bounded_plain_file(&directory.join(TREE_READY_FILE), 256)?;
+    if ready != asset.hash.as_bytes() {
+        return Err("MAS 组件安装标记不匹配".to_string());
+    }
+    check_plain_descendant(directory, &asset.entry, false)?;
+    if !has_license(directory) {
+        return Err("MAS 组件缺少许可文件".to_string());
     }
     if asset.runtime {
-        directory.join("python312._pth").is_file()
+        check_plain_descendant(directory, "python312._pth", false)?;
     } else {
-        directory.join("src").join(&asset.module).join("__init__.py").is_file()
+        check_plain_descendant(directory, &format!("src/{}/__init__.py", asset.module), false)?;
     }
+    Ok(())
+}
+
+fn verify_sealed_asset_at(directory: &Path, asset: &TrustedAsset) -> Result<(), String> {
+    let expected_tree = asset.tree_sha256.as_deref()
+        .ok_or_else(|| "MAS 组件缺少版本封条摘要".to_string())?;
+    verify_shared_acl_path(directory)?;
+    if let Some(parent) = directory.parent() {
+        verify_shared_acl_path(parent)?;
+    }
+    let ready = read_bounded_plain_file(&directory.join(TREE_READY_FILE), 256)?;
+    if ready != asset.hash.as_bytes() {
+        return Err("MAS 组件安装标记不匹配".to_string());
+    }
+    let seal = read_bounded_plain_file(&directory.join(TREE_SEAL_FILE), MAX_TREE_SEAL_BYTES)?;
+    let expected = parse_tree_seal(&seal, expected_tree)?;
+    let walk = walk_tree_plain(directory)?;
+    let expected_dirs = expected_tree_dirs(&expected);
+    for (relative, path) in &walk.dirs {
+        if !expected_dirs.contains(relative) {
+            return Err(format!("MAS 组件目录包含未封存目录：{relative}"));
+        }
+        verify_shared_acl_path(path)?;
+    }
+    let mut seen = HashSet::new();
+    for (relative, path) in &walk.files {
+        if is_root_management(relative) {
+            verify_shared_acl_path(path)?;
+            continue;
+        }
+        let expected_digest = expected.get(relative)
+            .ok_or_else(|| format!("MAS 组件目录包含未封存文件：{relative}"))?;
+        if !seen.insert(relative.as_str()) {
+            return Err(format!("MAS 组件目录包含重复文件：{relative}"));
+        }
+        if &sha256_file(path)? != expected_digest {
+            return Err(format!("MAS 组件文件摘要与版本封条不一致：{relative}"));
+        }
+        verify_shared_acl_path(path)?;
+    }
+    if seen.len() != expected.len() {
+        return Err("MAS 组件文件缺失或版本封条不一致".to_string());
+    }
+    if !expected.contains_key(&asset.entry) {
+        return Err("MAS 组件入口缺少版本封条记录".to_string());
+    }
+    if !expected.keys().any(|relative| {
+        !relative.contains('/') && relative.to_ascii_uppercase().starts_with("LICENSE")
+    }) {
+        return Err("MAS 组件版本封条缺少许可文件".to_string());
+    }
+    if asset.runtime {
+        if !expected.contains_key("python312._pth") {
+            return Err("MAS 运行环境缺少 python312._pth".to_string());
+        }
+    } else if !expected.contains_key(&format!("src/{}/__init__.py", asset.module)) {
+        return Err("MAS 插件缺少模块入口".to_string());
+    }
+    Ok(())
+}
+
+fn verify_asset_at(directory: &Path, asset: &TrustedAsset) -> Result<(), String> {
+    if asset.tree_sha256.is_some() {
+        verify_sealed_asset_at(directory, asset)
+    } else {
+        verify_legacy_asset_at(directory, asset)
+    }
+}
+
+#[repr(C)]
+struct Acl {
+    _revision: u8,
+    _sbz1: u8,
+    _acl_size: u16,
+    _ace_count: u16,
+    _sbz2: u16,
+}
+
+#[repr(C)]
+struct AclSizeInformation {
+    ace_count: u32,
+    _acl_bytes_in_use: u32,
+    _acl_bytes_free: u32,
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn GetNamedSecurityInfoW(
+        object_name: *const u16,
+        object_type: u32,
+        security_info: u32,
+        owner: *mut *mut c_void,
+        group: *mut *mut c_void,
+        dacl: *mut *mut Acl,
+        sacl: *mut *mut Acl,
+        security_descriptor: *mut *mut c_void,
+    ) -> u32;
+    fn GetAclInformation(
+        acl: *const Acl,
+        information: *mut c_void,
+        information_length: u32,
+        information_class: u32,
+    ) -> i32;
+    fn GetAce(acl: *const Acl, index: u32, ace: *mut *mut c_void) -> i32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LocalFree(memory: *mut c_void) -> *mut c_void;
+}
+
+struct SecurityDescriptorGuard(*mut c_void);
+
+impl Drop for SecurityDescriptorGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = LocalFree(self.0);
+            }
+        }
+    }
+}
+
+fn read_u32_le(pointer: *const u8, offset: usize) -> u32 {
+    let mut bytes = [0u8; 4];
+    unsafe {
+        ptr::copy_nonoverlapping(pointer.add(offset), bytes.as_mut_ptr(), 4);
+    }
+    u32::from_le_bytes(bytes)
+}
+
+fn sid_string(pointer: *const u8, available: usize) -> Option<String> {
+    if available < 8 {
+        return None;
+    }
+    let revision = unsafe { *pointer };
+    let count = unsafe { *pointer.add(1) } as usize;
+    if revision != 1 || count > 15 || 8usize.checked_add(count.checked_mul(4)?)? > available {
+        return None;
+    }
+    let mut authority = 0u64;
+    for index in 2..8 {
+        authority = (authority << 8) | u64::from(unsafe { *pointer.add(index) });
+    }
+    let mut text = format!("S-{revision}-{authority}");
+    for index in 0..count {
+        text.push('-');
+        text.push_str(&read_u32_le(pointer, 8 + index * 4).to_string());
+    }
+    Some(text)
+}
+
+fn untrusted_write_sid(sid: &str) -> bool {
+    matches!(
+        sid,
+        "S-1-1-0"
+            | "S-1-3-1"
+            | "S-1-5-32-545"
+            | "S-1-5-32-546"
+            | "S-1-5-32-547"
+            | "S-1-5-32-554"
+            | "S-1-5-32-555"
+            | "S-1-5-11"
+            | "S-1-5-4"
+            | "S-1-5-7"
+            | "S-1-5-2"
+            | "S-1-5-14"
+            | "S-1-5-6"
+            | "S-1-5-12"
+            | "S-1-5-13"
+            | "S-1-5-19"
+            | "S-1-5-20"
+            | "S-1-2-0"
+            | "S-1-2-1"
+            | "S-1-3-0"
+            | "S-1-15-2-1"
+            | "S-1-15-2-2"
+    )
+}
+
+fn verify_shared_acl_path(path: &Path) -> Result<(), String> {
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const ACL_SIZE_INFORMATION: u32 = 2;
+    const ACE_FLAGS_INHERIT_ONLY: u8 = 0x08;
+    const WRITE_MASK: u32 = 0x0000_0002
+        | 0x0000_0004
+        | 0x0000_0010
+        | 0x0000_0040
+        | 0x0000_0100
+        | 0x0001_0000
+        | 0x0004_0000
+        | 0x0008_0000
+        | 0x0200_0000
+        | 0x4000_0000
+        | 0x1000_0000;
+
+    let object_name: Vec<u16> = OsStr::new(path).encode_wide().chain(std::iter::once(0)).collect();
+    let mut dacl: *mut Acl = ptr::null_mut();
+    let mut security_descriptor: *mut c_void = ptr::null_mut();
+    let result = unsafe {
+        GetNamedSecurityInfoW(
+            object_name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut security_descriptor,
+        )
+    };
+    let _guard = SecurityDescriptorGuard(security_descriptor);
+    if result != 0 {
+        return Err(format!("读取 MAS 组件 ACL 失败（{}，错误码 {result}）", path.display()));
+    }
+    if dacl.is_null() {
+        return Err(format!("MAS 组件路径缺少访问控制列表：{}", path.display()));
+    }
+    let mut information = AclSizeInformation {
+        ace_count: 0,
+        _acl_bytes_in_use: 0,
+        _acl_bytes_free: 0,
+    };
+    let ok = unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut information as *mut AclSizeInformation).cast(),
+            std::mem::size_of::<AclSizeInformation>() as u32,
+            ACL_SIZE_INFORMATION,
+        )
+    };
+    if ok == 0 {
+        return Err(format!("读取 MAS 组件 ACL 条目失败：{}", path.display()));
+    }
+    for index in 0..information.ace_count {
+        let mut ace: *mut c_void = ptr::null_mut();
+        if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
+            return Err(format!("读取 MAS 组件 ACL 条目失败：{}", path.display()));
+        }
+        let pointer = ace.cast::<u8>();
+        let header = unsafe { std::slice::from_raw_parts(pointer, 4) };
+        let ace_type = header[0];
+        let flags = header[1];
+        let ace_size = usize::from(u16::from_le_bytes([header[2], header[3]]));
+        if ace_size < 8 || (flags & ACE_FLAGS_INHERIT_ONLY) != 0 {
+            continue;
+        }
+        let (mask, sid_offset) = match ace_type {
+            0 | 9 => (read_u32_le(pointer, 4), 8usize),
+            4 => {
+                if ace_size < 12 {
+                    continue;
+                }
+                (read_u32_le(pointer, 4), 12usize)
+            }
+            5 | 13 => {
+                if ace_size < 12 {
+                    continue;
+                }
+                let mask = read_u32_le(pointer, 4);
+                let object_flags = read_u32_le(pointer, 8);
+                let mut offset = 12usize;
+                if object_flags & 1 != 0 {
+                    offset += 16;
+                }
+                if object_flags & 2 != 0 {
+                    offset += 16;
+                }
+                (mask, offset)
+            }
+            _ => continue,
+        };
+        if mask & WRITE_MASK == 0 {
+            continue;
+        }
+        if sid_offset >= ace_size {
+            return Err(format!("MAS 组件 ACL 条目缺少 SID：{}", path.display()));
+        }
+        let sid = unsafe { sid_string(pointer.add(sid_offset), ace_size - sid_offset) }
+            .ok_or_else(|| format!("MAS 组件 ACL 包含无效 SID：{}", path.display()))?;
+        if untrusted_write_sid(&sid) {
+            return Err(format!(
+                "MAS 组件路径允许不可信账户写入（{}，{sid}）",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_worker_files_at(
+    root: &Path,
+    manifest: &Manifest,
+    policy: &AdminPolicy,
+    package: &str,
+    module: &str,
+    runtime_hash: &str,
+    plugin_hash: &str,
+) -> Result<bool, String> {
+    if !valid_package(package) || !valid_module(module) || !valid_hash(runtime_hash) || !valid_hash(plugin_hash) {
+        return Err("MAS 组件执行身份无效".to_string());
+    }
+    let runtime = manifest.runtime.as_ref().ok_or_else(|| "嵌入的组件清单缺少运行环境".to_string())?;
+    if runtime.hash != runtime_hash {
+        return Err("MAS 运行环境摘要与构建清单不符".to_string());
+    }
+    let plugin = manifest.plugins.get(package)
+        .ok_or_else(|| "MAS 插件不在当前构建清单中".to_string())?;
+    if plugin.hash != plugin_hash || plugin.module != module {
+        return Err("MAS 插件摘要或模块与构建清单不符".to_string());
+    }
+    let execution = asset_execution_policy(manifest, policy, plugin)?;
+    let runtime_directory = checked_asset_directory(root, runtime)?;
+    let plugin_directory = checked_asset_directory(root, plugin)?;
+    if execution.sealed() {
+        if runtime.tree_sha256.is_none() {
+            return Err("MAS 运行环境缺少版本封条摘要".to_string());
+        }
+        verify_sealed_asset_at(&runtime_directory, runtime)?;
+    } else {
+        verify_asset_at(&runtime_directory, runtime)?;
+    }
+    verify_asset_at(&plugin_directory, plugin)?;
+
+    let declarations = read_service_declarations(manifest, plugin)?;
+    if execution.inherit_admin() && !declarations.is_empty() {
+        return Err("管理员档插件不能依赖额外服务插件".to_string());
+    }
+    for declaration in declarations {
+        let dependency = manifest.plugins.get(&declaration.package)
+            .ok_or_else(|| "MAS 服务依赖不在当前构建清单中".to_string())?;
+        if dependency.hash != declaration.hash {
+            return Err("MAS 服务依赖摘要与构建清单不一致".to_string());
+        }
+        if !execution.sealed() && dependency.tree_sha256.is_none() {
+            let dependency_directory = checked_asset_directory(root, dependency)?;
+            verify_legacy_asset_at(&dependency_directory, dependency)?;
+            continue;
+        }
+        if dependency.tree_sha256.is_none() {
+            return Err("MAS 服务依赖缺少版本封条摘要".to_string());
+        }
+        let metadata = asset_metadata(dependency)?;
+        if let Some(privilege) = metadata.get("execution_privilege") {
+            if privilege.as_str() != Some(EXECUTION_ORDINARY) || policy.plugins.contains_key(&dependency.name) {
+                return Err("MAS 服务依赖不能使用管理员权限档".to_string());
+            }
+        }
+        if required_metadata_string(&metadata, "runtime_sha256")? != runtime_hash
+            || metadata.get("runtime_bytes").and_then(Value::as_u64) != Some(runtime.bytes)
+        {
+            return Err("MAS 服务依赖与主插件使用的运行环境版本不一致".to_string());
+        }
+        let dependency_directory = checked_asset_directory(root, dependency)?;
+        verify_sealed_asset_at(&dependency_directory, dependency)?;
+    }
+    Ok(execution.inherit_admin())
+}
+
+pub fn verify_worker_files(
+    package: &str,
+    module: &str,
+    runtime_hash: &str,
+    plugin_hash: &str,
+) -> Result<bool, String> {
+    let manifest = embedded_manifest()?;
+    let policy = embedded_admin_policy()?;
+    verify_worker_files_at(
+        &component_root(),
+        &manifest,
+        policy,
+        package,
+        module,
+        runtime_hash,
+        plugin_hash,
+    )
+}
+
+fn asset_ready_at(root: &Path, asset: &TrustedAsset) -> bool {
+    let Ok(directory) = checked_asset_directory(root, asset) else { return false };
+    verify_asset_at(&directory, asset).is_ok()
 }
 
 pub fn verify_remote_launch(
@@ -270,8 +1167,7 @@ pub fn verify_remote_launch(
     runtime_hash: &str,
     plugin_hash: &str,
 ) -> Result<(), String> {
-    let manifest = embedded_manifest()?;
-    verify_remote_launch_with_manifest(&manifest, package, module, runtime_hash, plugin_hash)
+    verify_worker_files(package, module, runtime_hash, plugin_hash).map(|_| ())
 }
 
 fn verify_remote_launch_with_manifest(
@@ -311,11 +1207,109 @@ fn asset_requires_elevation(asset: &TrustedAsset) -> Result<bool, String> {
     Ok(asset_bool(&metadata, "requires_elevation")?.unwrap_or(false))
 }
 
+fn required_metadata_string(metadata: &Value, key: &str) -> Result<String, String> {
+    match metadata.get(key) {
+        Some(Value::String(value)) if !value.trim().is_empty() => Ok(value.trim().to_string()),
+        _ => Err(format!("组件可信清单缺少有效字段 {key}")),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AssetExecution {
+    LegacyOrdinary,
+    OrdinarySealed,
+    InheritAdminSealed,
+}
+
+impl AssetExecution {
+    fn inherit_admin(self) -> bool {
+        self == Self::InheritAdminSealed
+    }
+
+    fn sealed(self) -> bool {
+        self != Self::LegacyOrdinary
+    }
+}
+
+fn asset_execution_policy(
+    manifest: &Manifest,
+    policy: &AdminPolicy,
+    asset: &TrustedAsset,
+) -> Result<AssetExecution, String> {
+    let metadata = asset_metadata(asset)?;
+    let privilege = match metadata.get("execution_privilege") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.as_str()),
+        Some(_) => return Err("组件执行权限档无效".to_string()),
+    };
+    match privilege {
+        None => {
+            if policy.plugins.contains_key(&asset.name) {
+                return Err("固定管理员插件缺少执行权限档".to_string());
+            }
+            if asset.tree_sha256.is_some() {
+                return Err("组件缺少执行权限档".to_string());
+            }
+            verify_remote_plugin_capability(asset)?;
+            Ok(AssetExecution::LegacyOrdinary)
+        }
+        Some(EXECUTION_INHERIT_ADMIN) => {
+            let entry = policy.plugins.get(&asset.name)
+                .ok_or_else(|| "插件不在固定管理员策略中，不能继承管理员权限".to_string())?;
+            if policy.version != ADMIN_POLICY_VERSION {
+                return Err("固定管理员策略版本不受支持".to_string());
+            }
+            let manifest_module = required_metadata_string(&metadata, "module")?;
+            if asset.module != entry.module || manifest_module != entry.module {
+                return Err("管理员插件模块与固定管理员策略不符".to_string());
+            }
+            if required_metadata_string(&metadata, "script_type")? != entry.script_type {
+                return Err("管理员插件脚本类型与固定管理员策略不符".to_string());
+            }
+            if required_metadata_string(&metadata, "repository")? != entry.repository {
+                return Err("管理员插件仓库与固定管理员策略不符".to_string());
+            }
+            let expected_source = format!("{}/tree/{}", entry.repository, entry.git_ref);
+            if required_metadata_string(&metadata, "source")? != expected_source {
+                return Err("管理员插件来源提交与固定管理员策略不符".to_string());
+            }
+            if let Some(value) = metadata.get("ref") {
+                if !value.is_null() && value.as_str() != Some(entry.git_ref.as_str()) {
+                    return Err("管理员插件提交摘要与固定管理员策略不符".to_string());
+                }
+            }
+            if metadata.get("policy_version").and_then(Value::as_u64) != Some(ADMIN_POLICY_VERSION) {
+                return Err("管理员插件策略版本不受支持".to_string());
+            }
+            if asset.tree_sha256.is_none() {
+                return Err("管理员插件缺少版本封条摘要".to_string());
+            }
+            if !read_service_declarations(manifest, asset)?.is_empty() {
+                return Err("管理员档插件不能依赖额外服务插件".to_string());
+            }
+            verify_remote_plugin_capability(asset)?;
+            Ok(AssetExecution::InheritAdminSealed)
+        }
+        Some(EXECUTION_ORDINARY) => {
+            if policy.plugins.contains_key(&asset.name) {
+                return Err("固定管理员插件不能降级为普通权限启动".to_string());
+            }
+            if metadata.get("policy_version").and_then(Value::as_u64) != Some(ADMIN_POLICY_VERSION) {
+                return Err("插件策略版本不受支持".to_string());
+            }
+            if asset.tree_sha256.is_none() {
+                return Err("插件缺少版本封条摘要".to_string());
+            }
+            verify_remote_plugin_capability(asset)?;
+            Ok(AssetExecution::OrdinarySealed)
+        }
+        Some(_) => Err("插件执行权限档无效".to_string()),
+    }
+}
+
 fn verify_remote_plugin_capability(asset: &TrustedAsset) -> Result<(), String> {
     let metadata = asset_metadata(asset)?;
-    if asset_bool(&metadata, "requires_elevation")?.unwrap_or(false) {
-        return Err("MAS 远端插件需要提权，拒绝执行".to_string());
-    }
+    let _ = asset_bool(&metadata, "requires_elevation")?;
     if asset_bool(&metadata, "supports_execution")? != Some(true) {
         return Err("MAS 远端插件未声明 supports_execution".to_string());
     }
@@ -992,6 +1986,9 @@ fn install_asset_locked(
     } else if !temp_dir.join("src").join(&receiver.asset.module).join("__init__.py").is_file() {
         return Err("MAS 插件缺少模块入口".to_string());
     }
+    if let Some(tree_sha256) = receiver.asset.tree_sha256.as_deref() {
+        prepare_tree_seal(temp_dir, tree_sha256)?;
+    }
     if let Some(metadata) = &receiver.asset.metadata {
         fs::write(temp_dir.join(".component.json"), metadata).map_err(|e| format!("写入组件清单失败：{e}"))?;
     }
@@ -1117,7 +2114,7 @@ fn asset_worker(assets: Arc<MasAssets>, receiver: Arc<Receiver>, mut file: File,
     if temp_dir.exists() {
         let _ = fs::remove_dir_all(&temp_dir);
     }
-    assets.remove(&receiver.execution_id, &receiver.asset.name);
+    assets.remove_receiver(&receiver);
     receiver.active.store(false, Ordering::SeqCst);
 }
 
@@ -1136,9 +2133,12 @@ impl MasAssets {
         Arc::new(Self { receivers: Mutex::new(HashMap::new()), log })
     }
 
-    fn remove(&self, execution_id: &str, name: &str) {
+    fn remove_receiver(&self, receiver: &Arc<Receiver>) {
         let mut map = self.receivers.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&(execution_id.to_string(), name.to_string()));
+        let key = (receiver.execution_id.clone(), receiver.asset.name.clone());
+        if matches!(map.get(&key), Some(current) if Arc::ptr_eq(current, receiver)) {
+            map.remove(&key);
+        }
     }
 
     pub fn begin(
@@ -1205,7 +2205,7 @@ impl MasAssets {
             asset_worker(worker_assets, worker_receiver, file, Some(tx), rx, worker_zip_path, worker_temp_dir);
         });
         if let Err(error) = spawn {
-            self.remove(execution_id, &receiver.asset.name);
+            self.remove_receiver(&receiver);
             let _ = fs::remove_file(&zip_path);
             return Err(format!("启动组件同步线程失败：{error}"));
         }
@@ -1248,12 +2248,15 @@ impl MasAssets {
 
     pub fn abort(&self, command_id: &str, execution_id: &str, name: &str, reason: &str) -> bool {
         let receiver = {
-            let map = self.receivers.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(&(execution_id.to_string(), name.to_string())).cloned()
-                .filter(|r| r.command_id == command_id)
+            let mut map = self.receivers.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (execution_id.to_string(), name.to_string());
+            if map.get(&key).is_some_and(|r| r.command_id == command_id) {
+                map.remove(&key)
+            } else {
+                None
+            }
         };
         if let Some(receiver) = receiver {
-            self.remove(execution_id, name);
             receiver.cancel(reason);
             true
         } else {
@@ -1363,7 +2366,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("yomori-assets-test-{}-{nanos}", std::process::id()));
         let asset = TrustedAsset {
             name: "auto-mas-probe".into(), hash: "b".repeat(64), bytes: 1, entry: "src/probe/__init__.py".into(),
-            module: "probe".into(), runtime: false, metadata: None,
+            module: "probe".into(), runtime: false, tree_sha256: None, metadata: None,
         };
         let directory = root.join(&asset.name).join(&asset.hash);
         fs::create_dir_all(directory.join("src").join("probe")).unwrap();
@@ -1509,7 +2512,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_launch_requires_executable_non_elevated_autoproxy_plugin() {
+    fn remote_launch_requires_executable_autoproxy_plugin() {
         let value = remote_manifest_value();
         let manifest = remote_manifest(&value);
         let runtime_hash = "a".repeat(64);
@@ -1531,12 +2534,15 @@ mod tests {
             &remote_manifest(&no_auto_proxy), "auto-mas-main", "main_mod", &runtime_hash, &plugin_hash
         ).is_err());
 
-        let mut elevated = value;
+        let mut elevated = value.clone();
         elevated["plugins"]["auto-mas-main"]["requires_elevation"] = json!(true);
-        let error = verify_remote_launch_with_manifest(
+        assert!(verify_remote_launch_with_manifest(
             &remote_manifest(&elevated), "auto-mas-main", "main_mod", &runtime_hash, &plugin_hash
-        ).unwrap_err();
-        assert!(error.contains("提权"), "unexpected error: {error}");
+        ).is_ok());
+
+        let mut invalid_elevation = value;
+        invalid_elevation["plugins"]["auto-mas-main"]["requires_elevation"] = json!("yes");
+        assert!(parse_manifest(invalid_elevation.to_string().as_bytes()).is_err());
     }
 
     #[test]
@@ -1659,5 +2665,872 @@ mod tests {
         forged["services"] = remote_manifest_value()["services"].clone();
         forged["manifest"] = remote_manifest_value();
         assert!(verify_fixture_run(&manifest, &forged).is_err());
+    }
+
+    fn repeated_hash(ch: char) -> String {
+        ch.to_string().repeat(64)
+    }
+
+    fn tree_hash_for(files: &[(&str, &[u8])]) -> String {
+        let mut entries: Vec<(&str, String)> = files
+            .iter()
+            .map(|(path, bytes)| (*path, crate::secret::sha256_hex(bytes)))
+            .collect();
+        entries.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+        let mut payload = Vec::new();
+        for (path, digest) in entries {
+            payload.extend_from_slice(digest.as_bytes());
+            payload.extend_from_slice(b"  ");
+            payload.extend_from_slice(path.as_bytes());
+            payload.push(b'\n');
+        }
+        crate::secret::sha256_hex(&payload)
+    }
+
+    fn install_test_asset(
+        root: &Path,
+        name: &str,
+        hash: &str,
+        files: &[(&str, &[u8])],
+    ) -> String {
+        let directory = root.join(name).join(hash);
+        let mut paths = Vec::with_capacity(files.len());
+        for (relative, bytes) in files {
+            let path = directory.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+            paths.push(((*relative).to_string(), path));
+        }
+        let seal = tree_manifest_bytes(&paths).unwrap();
+        let tree = crate::secret::sha256_hex(&seal);
+        assert_eq!(tree, tree_hash_for(files));
+        fs::write(directory.join(TREE_SEAL_FILE), &seal).unwrap();
+        fs::write(directory.join(TREE_READY_FILE), hash).unwrap();
+        fs::write(directory.join(TREE_COMPONENT_FILE), b"{}").unwrap();
+        tree
+    }
+
+    fn admin_policy_fixture() -> Value {
+        json!({
+            "version": 1,
+            "plugins": {
+                "auto-mas-whimbox-adapter": {
+                    "module": "whimbox_adapter",
+                    "script_type": "Whimbox",
+                    "repository": "https://github.com/AUTO-MAS-Project/AUTO-MAS-Whimbox-Adapter",
+                    "ref": "515aecf3b5b8ecb228958769bf8af5ab399d5670"
+                }
+            }
+        })
+    }
+
+    fn admin_manifest_value() -> Value {
+        let runtime_hash = repeated_hash('a');
+        let plugin_hash = repeated_hash('b');
+        let runtime_tree = repeated_hash('1');
+        let plugin_tree = repeated_hash('2');
+        json!({
+            "schema": 2,
+            "tag": "build-admin",
+            "runtime": {
+                "sha256": runtime_hash, "bytes": 10, "entry": "python.exe",
+                "tree_sha256": runtime_tree,
+                "license": "PSF", "source": "https://example.invalid/runtime"
+            },
+            "plugins": {
+                "auto-mas-whimbox-adapter": {
+                    "sha256": plugin_hash, "bytes": 20, "module": "whimbox_adapter",
+                    "entry": "src/whimbox_adapter/__init__.py", "version": "1.0",
+                    "script_type": "Whimbox",
+                    "repository": "https://github.com/AUTO-MAS-Project/AUTO-MAS-Whimbox-Adapter",
+                    "source": "https://github.com/AUTO-MAS-Project/AUTO-MAS-Whimbox-Adapter/tree/515aecf3b5b8ecb228958769bf8af5ab399d5670",
+                    "ref": "515aecf3b5b8ecb228958769bf8af5ab399d5670",
+                    "execution_privilege": "inherit-admin",
+                    "policy_version": 1,
+                    "tree_sha256": plugin_tree,
+                    "supported_modes": ["AutoProxy"],
+                    "supports_execution": true,
+                    "requires_elevation": true,
+                    "license": "MIT"
+                }
+            }
+        })
+    }
+
+    fn sealed_fixture(
+        tag: &str,
+    ) -> (PathBuf, Manifest, AdminPolicy, String, String) {
+        let root = transport_test_root(tag);
+        let runtime_hash = repeated_hash('a');
+        let plugin_hash = repeated_hash('b');
+        let runtime_files: &[(&str, &[u8])] = &[
+            ("python.exe", b"MZ-runtime"),
+            ("python312._pth", b"python312.zip\n"),
+            ("LICENSE.txt", b"PSF"),
+        ];
+        let plugin_files: &[(&str, &[u8])] = &[
+            ("src/whimbox_adapter/__init__.py", b"def main():\n    return True\n"),
+            ("src/whimbox_adapter/data/a.json", b"{}"),
+            ("LICENSE", b"MIT"),
+        ];
+        let runtime_tree = install_test_asset(&root, "mas-runtime", &runtime_hash, runtime_files);
+        let plugin_tree = install_test_asset(
+            &root,
+            "auto-mas-whimbox-adapter",
+            &plugin_hash,
+            plugin_files,
+        );
+        let mut value = admin_manifest_value();
+        value["runtime"]["tree_sha256"] = json!(runtime_tree);
+        value["plugins"]["auto-mas-whimbox-adapter"]["tree_sha256"] = json!(plugin_tree);
+        let manifest = parse_manifest(value.to_string().as_bytes()).unwrap();
+        let policy = parse_admin_policy(admin_policy_fixture().to_string().as_bytes()).unwrap();
+        (root, manifest, policy, runtime_hash, plugin_hash)
+    }
+
+    #[test]
+    fn admin_policy_rejects_invalid_or_duplicate_entries() {
+        assert_eq!(parse_admin_policy(ADMIN_POLICY).unwrap().plugins.len(), 2);
+        let valid = admin_policy_fixture().to_string();
+        assert!(parse_admin_policy(valid.as_bytes()).is_ok());
+
+        let entry = r#""auto-mas-whimbox-adapter":{"module":"whimbox_adapter","script_type":"Whimbox","repository":"https://github.com/AUTO-MAS-Project/AUTO-MAS-Whimbox-Adapter","ref":"515aecf3b5b8ecb228958769bf8af5ab399d5670"}"#;
+        let invalid = [
+            format!(r#"{{"version":2,"plugins":{{{entry}}}}}"#),
+            format!(r#"{{"version":1,"version":1,"plugins":{{{entry}}}}}"#),
+            format!(r#"{{"version":1,"plugins":{{{entry},{entry}}}}}"#),
+            format!(r#"{{"version":1,"unexpected":true,"plugins":{{{entry}}}}}"#),
+            format!(
+                r#"{{"version":1,"plugins":{{"auto-mas-whimbox-adapter":{{"module":"whimbox_adapter","script_type":"Whimbox","repository":"https://github.com/AUTO-MAS-Project/AUTO-MAS-Whimbox-Adapter.git","ref":"515aecf3b5b8ecb228958769bf8af5ab399d5670"}}}}}}"#
+            ),
+            format!(
+                r#"{{"version":1,"plugins":{{"auto-mas-whimbox-adapter":{{"module":"whimbox_adapter","script_type":"Whimbox","repository":"https://github.com/AUTO-MAS-Project/AUTO-MAS-Whimbox-Adapter","ref":"515AECF3B5B8ECB228958769BF8AF5AB399D5670"}}}}}}"#
+            ),
+            format!(
+                r#"{{"version":1,"plugins":{{"auto-mas-whimbox-adapter":{{"module":"whimbox_adapter","script_type":"Whimbox","repository":"https://github.com/AUTO-MAS-Project/AUTO-MAS-Whimbox-Adapter","ref":"515aecf3b5b8ecb228958769bf8af5ab399d567"}}}}}}"#
+            ),
+            format!(
+                r#"{{"version":1,"plugins":{{"auto-mas-whimbox-adapter":{{"module":"whimbox_adapter","script_type":"Whimbox","repository":"https://github.com/other/AUTO-MAS-Whimbox-Adapter","ref":"515aecf3b5b8ecb228958769bf8af5ab399d5670"}}}}}}"#
+            ),
+            r#"{"version":1,"plugins":{}}"#.to_string(),
+            "not-json".to_string(),
+        ];
+        for text in invalid {
+            assert!(parse_admin_policy(text.as_bytes()).is_err(), "accepted policy: {text}");
+        }
+    }
+
+    #[test]
+    fn sealed_manifest_requires_complete_execution_fields() {
+        let value = admin_manifest_value();
+        assert!(parse_manifest(value.to_string().as_bytes()).is_ok());
+        for field in ["tree_sha256", "execution_privilege", "policy_version"] {
+            let mut broken = value.clone();
+            broken["plugins"]["auto-mas-whimbox-adapter"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(
+                parse_manifest(broken.to_string().as_bytes()).is_err(),
+                "manifest without {field} was accepted"
+            );
+        }
+
+        let mut wrong_privilege = value.clone();
+        wrong_privilege["plugins"]["auto-mas-whimbox-adapter"]["execution_privilege"] =
+            json!("elevated");
+        assert!(parse_manifest(wrong_privilege.to_string().as_bytes()).is_err());
+
+        let mut wrong_policy = value.clone();
+        wrong_policy["plugins"]["auto-mas-whimbox-adapter"]["policy_version"] = json!(2);
+        assert!(parse_manifest(wrong_policy.to_string().as_bytes()).is_err());
+
+        let mut runtime_privilege = value.clone();
+        runtime_privilege["runtime"]["execution_privilege"] = json!("inherit-admin");
+        assert!(parse_manifest(runtime_privilege.to_string().as_bytes()).is_err());
+
+        let mut runtime_policy = value.clone();
+        runtime_policy["runtime"]["policy_version"] = json!(1);
+        assert!(parse_manifest(runtime_policy.to_string().as_bytes()).is_err());
+
+        let mut runtime_tree_missing = value;
+        runtime_tree_missing["runtime"]
+            .as_object_mut()
+            .unwrap()
+            .remove("tree_sha256");
+        assert!(parse_manifest(runtime_tree_missing.to_string().as_bytes()).is_err());
+    }
+
+    #[test]
+    fn verify_worker_files_authorizes_only_pinned_admin_identity() {
+        let (root, manifest, policy, runtime_hash, plugin_hash) = sealed_fixture("admin-ok");
+        assert_eq!(
+            verify_worker_files_at(
+                &root,
+                &manifest,
+                &policy,
+                "auto-mas-whimbox-adapter",
+                "whimbox_adapter",
+                &runtime_hash,
+                &plugin_hash,
+            ),
+            Ok(true)
+        );
+        assert!(verify_worker_files_at(
+            &root,
+            &manifest,
+            &policy,
+            "auto-mas-whimbox-adapter",
+            "wrong_module",
+            &runtime_hash,
+            &plugin_hash,
+        )
+        .is_err());
+        assert_eq!(
+            verify_worker_files_at(
+                &root,
+                &manifest,
+                &policy,
+                "auto-mas-whimbox-adapter",
+                "whimbox_adapter",
+                &repeated_hash('f'),
+                &plugin_hash,
+            ),
+            Err("MAS 运行环境摘要与构建清单不符".to_string())
+        );
+        let _ = fs::remove_dir_all(root);
+
+        let (root, manifest, policy, runtime_hash, plugin_hash) = sealed_fixture("admin-identity");
+        let mut value = admin_manifest_value();
+        value["runtime"]["tree_sha256"] =
+            json!(manifest.runtime.as_ref().unwrap().tree_sha256.clone().unwrap());
+        value["plugins"]["auto-mas-whimbox-adapter"]["tree_sha256"] =
+            json!(manifest.plugins["auto-mas-whimbox-adapter"].tree_sha256.clone().unwrap());
+        for (key, replacement) in [
+            ("script_type", json!("Other")),
+            ("module", json!("other_module")),
+            ("repository", json!("https://github.com/AUTO-MAS-Project/Other-Adapter")),
+            (
+                "source",
+                json!("https://github.com/AUTO-MAS-Project/AUTO-MAS-Whimbox-Adapter/tree/0000000000000000000000000000000000000000"),
+            ),
+            ("ref", json!("0000000000000000000000000000000000000000")),
+        ] {
+            let mut changed = value.clone();
+            changed["plugins"]["auto-mas-whimbox-adapter"][key] = replacement;
+            if key == "module" {
+                changed["plugins"]["auto-mas-whimbox-adapter"]["entry"] =
+                    json!("src/other_module/__init__.py");
+            }
+            let changed_manifest = parse_manifest(changed.to_string().as_bytes()).unwrap();
+            assert!(
+                verify_worker_files_at(
+                    &root,
+                    &changed_manifest,
+                    &policy,
+                    "auto-mas-whimbox-adapter",
+                    if key == "module" { "other_module" } else { "whimbox_adapter" },
+                    &runtime_hash,
+                    &plugin_hash,
+                )
+                .is_err(),
+                "admin identity accepted after changing {key}"
+            );
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn verify_worker_files_rejects_unpinned_admin_and_policy_downgrade() {
+        let (root, manifest, policy, runtime_hash, plugin_hash) = sealed_fixture("unpinned-admin");
+        let runtime_tree = manifest.runtime.as_ref().unwrap().tree_sha256.clone().unwrap();
+        let mut value = admin_manifest_value();
+        value["plugins"]["auto-mas-whimbox-adapter"]["execution_privilege"] = json!("ordinary");
+        let downgraded = parse_manifest(value.to_string().as_bytes()).unwrap();
+        let error = verify_worker_files_at(
+            &root,
+            &downgraded,
+            &policy,
+            "auto-mas-whimbox-adapter",
+            "whimbox_adapter",
+            &runtime_hash,
+            &plugin_hash,
+        )
+        .unwrap_err();
+        assert!(error.contains("不能降级"), "{error}");
+
+        let unpinned_hash = repeated_hash('c');
+        let unpinned_tree = install_test_asset(
+            &root,
+            "auto-mas-unpinned",
+            &unpinned_hash,
+            &[
+                ("src/other_module/__init__.py", b"pass\n"),
+                ("LICENSE", b"MIT"),
+            ],
+        );
+        let value = json!({
+            "schema": 2,
+            "tag": "build-unpinned",
+            "runtime": {
+                "sha256": runtime_hash, "bytes": 10, "entry": "python.exe",
+                "tree_sha256": runtime_tree, "license": "PSF",
+                "source": "https://example.invalid/runtime"
+            },
+            "plugins": {
+                "auto-mas-unpinned": {
+                    "sha256": unpinned_hash, "bytes": 20, "module": "other_module",
+                    "entry": "src/other_module/__init__.py", "version": "1.0",
+                    "script_type": "Whimbox", "license": "MIT",
+                    "source": "https://example.invalid/untrusted",
+                    "execution_privilege": "inherit-admin", "policy_version": 1,
+                    "tree_sha256": unpinned_tree, "supports_execution": true,
+                    "supported_modes": ["AutoProxy"], "requires_elevation": true
+                }
+            }
+        });
+        let unpinned = parse_manifest(value.to_string().as_bytes()).unwrap();
+        let error = verify_worker_files_at(
+            &root,
+            &unpinned,
+            &policy,
+            "auto-mas-unpinned",
+            "other_module",
+            &runtime_hash,
+            &unpinned_hash,
+        )
+        .unwrap_err();
+        assert!(error.contains("不在固定管理员策略中"), "{error}");
+        assert_eq!(
+            verify_worker_files_at(
+                &root,
+                &manifest,
+                &policy,
+                "auto-mas-whimbox-adapter",
+                "whimbox_adapter",
+                &runtime_hash,
+                &plugin_hash,
+            ),
+            Ok(true)
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn verify_worker_files_rejects_modified_missing_and_added_files() {
+        let (root, manifest, policy, runtime_hash, plugin_hash) = sealed_fixture("tree-tamper");
+        let plugin_dir = root.join("auto-mas-whimbox-adapter").join(&plugin_hash);
+        let entry = plugin_dir.join("src/whimbox_adapter/__init__.py");
+        let original = fs::read(&entry).unwrap();
+        fs::write(&entry, b"def main():\n    return False\n").unwrap();
+        let error = verify_worker_files_at(
+            &root, &manifest, &policy, "auto-mas-whimbox-adapter", "whimbox_adapter",
+            &runtime_hash, &plugin_hash,
+        )
+        .unwrap_err();
+        assert!(error.contains("摘要与版本封条不一致"), "{error}");
+        fs::write(&entry, &original).unwrap();
+
+        fs::write(plugin_dir.join("src/whimbox_adapter/extra.py"), b"pass\n").unwrap();
+        let error = verify_worker_files_at(
+            &root, &manifest, &policy, "auto-mas-whimbox-adapter", "whimbox_adapter",
+            &runtime_hash, &plugin_hash,
+        )
+        .unwrap_err();
+        assert!(error.contains("未封存文件"), "{error}");
+        fs::remove_file(plugin_dir.join("src/whimbox_adapter/extra.py")).unwrap();
+
+        fs::remove_file(&entry).unwrap();
+        let error = verify_worker_files_at(
+            &root, &manifest, &policy, "auto-mas-whimbox-adapter", "whimbox_adapter",
+            &runtime_hash, &plugin_hash,
+        )
+        .unwrap_err();
+        assert!(error.contains("文件缺失"), "{error}");
+        fs::write(&entry, &original).unwrap();
+
+        fs::create_dir_all(plugin_dir.join("empty")).unwrap();
+        let error = verify_worker_files_at(
+            &root, &manifest, &policy, "auto-mas-whimbox-adapter", "whimbox_adapter",
+            &runtime_hash, &plugin_hash,
+        )
+        .unwrap_err();
+        assert!(error.contains("未封存目录"), "{error}");
+        fs::remove_dir(plugin_dir.join("empty")).unwrap();
+
+        let mut seal = fs::read(plugin_dir.join(TREE_SEAL_FILE)).unwrap();
+        let last = seal.len() - 2;
+        seal[last] = if seal[last] == b'0' { b'1' } else { b'0' };
+        fs::write(plugin_dir.join(TREE_SEAL_FILE), &seal).unwrap();
+        let error = verify_worker_files_at(
+            &root, &manifest, &policy, "auto-mas-whimbox-adapter", "whimbox_adapter",
+            &runtime_hash, &plugin_hash,
+        )
+        .unwrap_err();
+        assert!(error.contains("封条摘要不匹配"), "{error}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn verify_worker_files_rejects_ready_marker_and_seal_digest_mismatch() {
+        let (root, manifest, policy, runtime_hash, plugin_hash) = sealed_fixture("ready-tamper");
+        let plugin_dir = root.join("auto-mas-whimbox-adapter").join(&plugin_hash);
+        fs::write(plugin_dir.join(TREE_READY_FILE), b"wrong").unwrap();
+        let error = verify_worker_files_at(
+            &root, &manifest, &policy, "auto-mas-whimbox-adapter", "whimbox_adapter",
+            &runtime_hash, &plugin_hash,
+        )
+        .unwrap_err();
+        assert!(error.contains("安装标记不匹配"), "{error}");
+        fs::write(plugin_dir.join(TREE_READY_FILE), &plugin_hash).unwrap();
+
+        let mut value = admin_manifest_value();
+        value["runtime"]["tree_sha256"] =
+            json!(manifest.runtime.as_ref().unwrap().tree_sha256.clone().unwrap());
+        value["plugins"]["auto-mas-whimbox-adapter"]["tree_sha256"] = json!(repeated_hash('9'));
+        let mismatched = parse_manifest(value.to_string().as_bytes()).unwrap();
+        let error = verify_worker_files_at(
+            &root, &mismatched, &policy, "auto-mas-whimbox-adapter", "whimbox_adapter",
+            &runtime_hash, &plugin_hash,
+        )
+        .unwrap_err();
+        assert!(error.contains("封条摘要不匹配"), "{error}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn verify_worker_files_rejects_reparse_points_and_untrusted_acl() {
+        let (root, manifest, policy, runtime_hash, plugin_hash) = sealed_fixture("reparse");
+        let plugin_dir = root.join("auto-mas-whimbox-adapter").join(&plugin_hash);
+        let link = plugin_dir.join("junction");
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run mklink");
+        assert!(status.success(), "could not create a test junction");
+        let error = verify_worker_files_at(
+            &root, &manifest, &policy, "auto-mas-whimbox-adapter", "whimbox_adapter",
+            &runtime_hash, &plugin_hash,
+        )
+        .unwrap_err();
+        assert!(error.contains("重解析点"), "{error}");
+        let _ = fs::remove_dir(&link);
+        let _ = fs::remove_dir_all(root);
+
+        let (root, manifest, policy, runtime_hash, plugin_hash) = sealed_fixture("acl");
+        let plugin_dir = root.join("auto-mas-whimbox-adapter").join(&plugin_hash);
+        let status = std::process::Command::new("icacls")
+            .arg(&plugin_dir)
+            .args(["/grant", "*S-1-5-32-545:M"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run icacls");
+        assert!(status.success(), "could not grant Users modify for ACL test");
+        let error = verify_worker_files_at(
+            &root, &manifest, &policy, "auto-mas-whimbox-adapter", "whimbox_adapter",
+            &runtime_hash, &plugin_hash,
+        )
+        .unwrap_err();
+        assert!(error.contains("不可信账户写入"), "{error}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prepare_tree_seal_matches_manifest_contract_and_hides_management_files() {
+        let root = transport_test_root("tree-seal");
+        let hash = repeated_hash('b');
+        let directory = root.join("auto-mas-probe").join(&hash);
+        fs::create_dir_all(directory.join("src/probe")).unwrap();
+        fs::write(directory.join("LICENSE"), b"MIT").unwrap();
+        fs::write(directory.join("src/probe/__init__.py"), b"pass\n").unwrap();
+        fs::write(directory.join("src/probe/z.txt"), b"z").unwrap();
+        fs::write(directory.join("src/probe/a.txt"), b"a").unwrap();
+        let files = [
+            ("LICENSE", b"MIT".as_slice()),
+            ("src/probe/__init__.py", b"pass\n".as_slice()),
+            ("src/probe/a.txt", b"a".as_slice()),
+            ("src/probe/z.txt", b"z".as_slice()),
+        ];
+        let expected = tree_hash_for(&files);
+        prepare_tree_seal(&directory, &expected).unwrap();
+        let seal = fs::read_to_string(directory.join(TREE_SEAL_FILE)).unwrap();
+        assert!(seal.contains("  src/probe/a.txt\n"));
+        assert!(seal.find("src/probe/a.txt").unwrap() < seal.find("src/probe/z.txt").unwrap());
+        assert!(!seal.contains(TREE_READY_FILE));
+        assert!(!seal.contains(TREE_COMPONENT_FILE));
+
+        fs::write(directory.join(TREE_READY_FILE), &hash).unwrap();
+        fs::write(directory.join(TREE_COMPONENT_FILE), b"{}").unwrap();
+        let asset = TrustedAsset {
+            name: "auto-mas-probe".into(),
+            hash: hash.clone(),
+            bytes: 1,
+            entry: "src/probe/__init__.py".into(),
+            module: "probe".into(),
+            runtime: false,
+            tree_sha256: Some(expected.clone()),
+            metadata: None,
+        };
+        assert!(verify_asset_at(&directory, &asset).is_ok());
+        fs::write(directory.join("src/probe/a.txt"), b"changed").unwrap();
+        assert!(verify_asset_at(&directory, &asset).is_err());
+        fs::write(directory.join("src/probe/a.txt"), b"a").unwrap();
+
+        assert!(prepare_tree_seal(&directory, &expected).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn verify_worker_files_checks_service_dependencies() {
+        let root = transport_test_root("services");
+        let runtime_hash = repeated_hash('a');
+        let main_hash = repeated_hash('b');
+        let dep_hash = repeated_hash('c');
+        let runtime_files: &[(&str, &[u8])] = &[
+            ("python.exe", b"MZ-runtime"),
+            ("python312._pth", b"python312.zip\n"),
+            ("LICENSE.txt", b"PSF"),
+        ];
+        let main_files: &[(&str, &[u8])] = &[
+            ("src/ordinary_mod/__init__.py", b"pass\n"),
+            ("LICENSE", b"MIT"),
+        ];
+        let dep_files: &[(&str, &[u8])] = &[
+            ("src/dep_mod/__init__.py", b"pass\n"),
+            ("LICENSE", b"MIT"),
+        ];
+        let runtime_tree = install_test_asset(&root, "mas-runtime", &runtime_hash, runtime_files);
+        let main_tree =
+            install_test_asset(&root, "auto-mas-ordinary", &main_hash, main_files);
+        let dep_tree = install_test_asset(&root, "auto-mas-dep", &dep_hash, dep_files);
+        let admin_hash = repeated_hash('d');
+        let admin_tree = install_test_asset(
+            &root,
+            "auto-mas-whimbox-adapter",
+            &admin_hash,
+            &[
+                ("src/whimbox_adapter/__init__.py", b"pass\n"),
+                ("LICENSE", b"MIT"),
+            ],
+        );
+        let value = json!({
+            "schema": 2,
+            "tag": "build-services",
+            "runtime": {
+                "sha256": runtime_hash, "bytes": 10, "entry": "python.exe",
+                "tree_sha256": runtime_tree, "license": "PSF",
+                "source": "https://example.invalid/runtime"
+            },
+            "services": {
+                "sample_dependency": {
+                    "plugin_package": "auto-mas-dep",
+                    "plugin_hash": dep_hash
+                }
+            },
+            "plugins": {
+                "auto-mas-ordinary": {
+                    "sha256": main_hash, "bytes": 20, "module": "ordinary_mod",
+                    "entry": "src/ordinary_mod/__init__.py", "version": "1.0",
+                    "script_type": "Probe", "license": "MIT",
+                    "source": "https://example.invalid/main",
+                    "execution_privilege": "ordinary", "policy_version": 1,
+                    "tree_sha256": main_tree, "supports_execution": true,
+                    "supported_modes": ["AutoProxy"], "requires_elevation": false,
+                    "service_plugins": [{
+                        "name": "sample_dependency",
+                        "module": "dep_mod.plugin:Plugin",
+                        "phase": "before",
+                        "config": {"limit": 1}
+                    }]
+                },
+                "auto-mas-dep": {
+                    "sha256": dep_hash, "bytes": 30, "module": "dep_mod",
+                    "entry": "src/dep_mod/__init__.py", "version": "1.0",
+                    "script_type": "Dep", "license": "MIT",
+                    "source": "https://example.invalid/dep",
+                    "execution_privilege": "ordinary", "policy_version": 1,
+                    "tree_sha256": dep_tree, "supports_execution": false,
+                    "supported_modes": [], "requires_elevation": false
+                },
+                "auto-mas-whimbox-adapter": {
+                    "sha256": admin_hash, "bytes": 25, "module": "whimbox_adapter",
+                    "entry": "src/whimbox_adapter/__init__.py", "version": "1.0",
+                    "script_type": "Whimbox",
+                    "repository": "https://github.com/AUTO-MAS-Project/AUTO-MAS-Whimbox-Adapter",
+                    "source": "https://github.com/AUTO-MAS-Project/AUTO-MAS-Whimbox-Adapter/tree/515aecf3b5b8ecb228958769bf8af5ab399d5670",
+                    "ref": "515aecf3b5b8ecb228958769bf8af5ab399d5670",
+                    "execution_privilege": "inherit-admin", "policy_version": 1,
+                    "tree_sha256": admin_tree, "supports_execution": true,
+                    "supported_modes": ["AutoProxy"], "requires_elevation": true,
+                    "license": "MIT",
+                    "service_plugins": [{
+                        "name": "sample_dependency",
+                        "module": "dep_mod.plugin:Plugin",
+                        "phase": "before",
+                        "config": {"limit": 1}
+                    }]
+                }
+            }
+        });
+        let manifest = parse_manifest(value.to_string().as_bytes()).unwrap();
+        let policy = parse_admin_policy(admin_policy_fixture().to_string().as_bytes()).unwrap();
+        assert_eq!(
+            verify_worker_files_at(
+                &root,
+                &manifest,
+                &policy,
+                "auto-mas-ordinary",
+                "ordinary_mod",
+                &runtime_hash,
+                &main_hash,
+            ),
+            Ok(false)
+        );
+
+        let error = verify_worker_files_at(
+            &root,
+            &manifest,
+            &policy,
+            "auto-mas-whimbox-adapter",
+            "whimbox_adapter",
+            &runtime_hash,
+            &admin_hash,
+        )
+        .unwrap_err();
+        assert!(error.contains("不能依赖额外服务插件"), "{error}");
+
+        fs::write(
+            root.join("auto-mas-dep").join(&dep_hash).join("src/dep_mod/__init__.py"),
+            b"tampered\n",
+        )
+        .unwrap();
+        let error = verify_worker_files_at(
+            &root,
+            &manifest,
+            &policy,
+            "auto-mas-ordinary",
+            "ordinary_mod",
+            &runtime_hash,
+            &main_hash,
+        )
+        .unwrap_err();
+        assert!(error.contains("版本封条不一致"), "{error}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn verify_worker_files_keeps_legacy_ordinary_manifest_compatible() {
+        let root = transport_test_root("legacy");
+        let runtime_hash = repeated_hash('a');
+        let plugin_hash = repeated_hash('b');
+        let runtime_files: &[(&str, &[u8])] = &[
+            ("python.exe", b"MZ-runtime"),
+            ("python312._pth", b"python312.zip\n"),
+            ("LICENSE.txt", b"PSF"),
+        ];
+        let plugin_files: &[(&str, &[u8])] = &[
+            ("src/probe/__init__.py", b"pass\n"),
+            ("LICENSE", b"MIT"),
+        ];
+        for (name, hash, files) in [
+            ("mas-runtime", runtime_hash.as_str(), runtime_files),
+            ("auto-mas-probe", plugin_hash.as_str(), plugin_files),
+        ] {
+            let directory = root.join(name).join(hash);
+            for (relative, bytes) in files {
+                let path = directory.join(relative);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes).unwrap();
+            }
+            fs::write(directory.join(TREE_READY_FILE), hash).unwrap();
+        }
+        let value = json!({
+            "schema": 2,
+            "tag": "build-legacy",
+            "runtime": {
+                "sha256": runtime_hash, "bytes": 10, "entry": "python.exe",
+                "license": "PSF", "source": "https://example.invalid/runtime"
+            },
+            "plugins": {
+                "auto-mas-probe": {
+                    "sha256": plugin_hash, "bytes": 20, "module": "probe",
+                    "entry": "src/probe/__init__.py", "version": "1.0",
+                    "script_type": "Probe", "license": "MIT",
+                    "source": "https://example.invalid/probe",
+                    "supports_execution": true,
+                    "supported_modes": ["AutoProxy"],
+                    "requires_elevation": false
+                }
+            }
+        });
+        let manifest = parse_manifest(value.to_string().as_bytes()).unwrap();
+        let policy = parse_admin_policy(admin_policy_fixture().to_string().as_bytes()).unwrap();
+        assert_eq!(
+            verify_worker_files_at(
+                &root,
+                &manifest,
+                &policy,
+                "auto-mas-probe",
+                "probe",
+                &runtime_hash,
+                &plugin_hash,
+            ),
+            Ok(false)
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn transport_test_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "yomori-mas-transport-{tag}-{}-{nanos}", std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn transport_receiver(root: &Path, command_id: &str, execution_id: &str, name: &str)
+        -> (Arc<Receiver>, mpsc::Receiver<(i64, Vec<u8>)>)
+    {
+        let (sender, receiver_rx) = mpsc::sync_channel(ASSET_QUEUE);
+        let asset = TrustedAsset {
+            name: name.to_string(),
+            hash: "b".repeat(64),
+            bytes: 10,
+            entry: "src/probe/__init__.py".to_string(),
+            module: "probe".to_string(),
+            runtime: false,
+            tree_sha256: None,
+            metadata: None,
+        };
+        let receiver = Arc::new(Receiver {
+            command_id: command_id.to_string(),
+            execution_id: execution_id.to_string(),
+            asset,
+            root: root.to_path_buf(),
+            log: Arc::new(AgentLog::for_test(root.join("agent.log"))),
+            output: Arc::new(SessionOutput::default()),
+            cancelled: AtomicBool::new(false),
+            state: Mutex::new(RxState { next_seq: 0, sender: Some(sender) }),
+            active: AtomicBool::new(true),
+        });
+        (receiver, receiver_rx)
+    }
+
+    #[test]
+    fn accept_data_enforces_chunk_limits_and_contiguous_sequence() {
+        let root = transport_test_root("accept-data");
+        let assets = MasAssets::new(Arc::new(AgentLog::for_test(root.join("agent.log"))));
+        let exec = "a".repeat(32);
+        let name = "auto-mas-probe";
+        let command = "aaa111aaa111";
+        let (receiver, rx) = transport_receiver(&root, command, &exec, name);
+        {
+            let mut map = assets.receivers.lock().unwrap();
+            map.insert((exec.clone(), name.to_string()), Arc::clone(&receiver));
+        }
+
+        let chunk = vec![7u8; ASSET_CHUNK_BYTES];
+        let max_b64 = crate::secret::base64_encode(&chunk);
+        assert_eq!(max_b64.len(), 87384);
+        let over_b64 = crate::secret::base64_encode(&vec![1u8; ASSET_CHUNK_BYTES + 1]);
+        let too_long = "A".repeat((ASSET_CHUNK_BYTES + 2) / 3 * 4 + 5);
+        let payload = crate::secret::base64_encode(b"12345");
+
+        for (seq, data, expected) in [
+            (1, "", "长度无效"),
+            (1, too_long.as_str(), "长度无效"),
+            (1, "!!!!", "不是合法 base64"),
+            (1, over_b64.as_str(), "超过上限"),
+        ] {
+            let error = assets.accept_data(command, &exec, name, seq, data).unwrap_err();
+            assert!(error.contains(expected), "unexpected error for {expected}: {error}");
+        }
+        let error = assets.accept_data("bbb222bbb222", &exec, name, 1, &payload).unwrap_err();
+        assert!(error.contains("命令标识不匹配"), "{error}");
+        let error = assets.accept_data(command, &"b".repeat(32), name, 1, &payload).unwrap_err();
+        assert!(error.contains("不存在或已结束"), "{error}");
+        let error = assets.accept_data(command, &exec, name, 0, &payload).unwrap_err();
+        assert!(error.contains("序号不连续"), "{error}");
+        let error = assets.accept_data(command, &exec, name, 2, &payload).unwrap_err();
+        assert!(error.contains("期望 1，收到 2"), "{error}");
+
+        assets.accept_data(command, &exec, name, 1, &payload).unwrap();
+        assert_eq!(rx.recv().unwrap(), (1, b"12345".to_vec()));
+        let error = assets.accept_data(command, &exec, name, 1, &payload).unwrap_err();
+        assert!(error.contains("期望 2，收到 1"), "{error}");
+        let error = assets.accept_data(command, &exec, name, 3, &payload).unwrap_err();
+        assert!(error.contains("期望 2，收到 3"), "{error}");
+        assets.accept_data(command, &exec, name, 2, &payload).unwrap();
+        assert_eq!(rx.recv().unwrap(), (2, b"12345".to_vec()));
+
+        assert!(assets.abort(command, &exec, name, "done"));
+        assert!(!assets.has_pending(command, &exec));
+        let error = assets.accept_data(command, &exec, name, 3, &payload).unwrap_err();
+        assert!(error.contains("不存在或已结束"), "{error}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stale_worker_removal_keeps_replacement_receiver_for_same_key() {
+        let root = transport_test_root("replacement");
+        let assets = MasAssets::new(Arc::new(AgentLog::for_test(root.join("agent.log"))));
+        let exec = "c".repeat(32);
+        let name = "auto-mas-probe";
+        let (old, _old_rx) = transport_receiver(&root, "aaa111aaa111", &exec, name);
+        let key = (exec.clone(), name.to_string());
+        assets.receivers.lock().unwrap().insert(key.clone(), Arc::clone(&old));
+        assert!(assets.abort(&old.command_id, &exec, name, "cancelled"));
+        assert!(old.cancelled.load(Ordering::SeqCst));
+
+        let (new, _new_rx) = transport_receiver(&root, "bbb222bbb222", &exec, name);
+        assets.receivers.lock().unwrap().insert(key.clone(), Arc::clone(&new));
+        let stale_abort = assets.abort(&old.command_id, &exec, name, "stale");
+        assert!(!stale_abort, "stale abort evicted the replacement receiver");
+        assert!(assets.has_pending(&new.command_id, &exec));
+
+        assets.remove_receiver(&old);
+        let still_current = {
+            let map = assets.receivers.lock().unwrap();
+            map.get(&key).is_some_and(|current| Arc::ptr_eq(current, &new))
+        };
+        assert!(still_current, "stale worker cleanup evicted the replacement receiver");
+        assert!(assets.has_pending(&new.command_id, &exec));
+
+        assets.remove_receiver(&new);
+        assert!(!assets.has_pending(&new.command_id, &exec));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn disconnect_abort_all_clears_receivers_and_closes_queues() {
+        let root = transport_test_root("disconnect");
+        let assets = MasAssets::new(Arc::new(AgentLog::for_test(root.join("agent.log"))));
+        let (first, first_rx) = transport_receiver(&root, "aaa111aaa111", &"d".repeat(32), "auto-mas-probe");
+        let (second, second_rx) = transport_receiver(&root, "bbb222bbb222", &"e".repeat(32), "auto-mas-runtime");
+        {
+            let mut map = assets.receivers.lock().unwrap();
+            map.insert((first.execution_id.clone(), first.asset.name.clone()), Arc::clone(&first));
+            map.insert((second.execution_id.clone(), second.asset.name.clone()), Arc::clone(&second));
+        }
+        assert!(assets.abort_all("connection-closed"));
+        assert!(assets.receivers.lock().unwrap().is_empty());
+        assert!(!assets.has_pending(&first.command_id, &first.execution_id));
+        assert!(!assets.has_pending(&second.command_id, &second.execution_id));
+        for receiver in [&first, &second] {
+            assert!(receiver.cancelled.load(Ordering::SeqCst));
+            assert!(receiver.state.lock().unwrap().sender.is_none());
+        }
+        assert_eq!(first_rx.recv(), Err(mpsc::RecvError));
+        assert_eq!(second_rx.recv(), Err(mpsc::RecvError));
+        assert!(!assets.abort_all("connection-closed"));
+        let _ = fs::remove_dir_all(root);
     }
 }

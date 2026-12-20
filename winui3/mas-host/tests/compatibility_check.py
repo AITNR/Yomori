@@ -63,14 +63,15 @@ PLUGIN_CONTRACTS = {
     'whimbox_adapter': {
         'package': 'auto-mas-whimbox-adapter', 'folder': 'whimbox', 'script_type': 'Whimbox',
         'modes': {'AutoProxy', 'ScriptConfig'}, 'declared': True, 'elevation': True,
-        'supports': False, 'used_slots': False,
+        'privilege': 'inherit-admin', 'supports': True, 'used_slots': False,
         'script_root': {'group': 'Info', 'field': 'RootPath'},
         'required_user_fields': [('Data', 'LastProxyDate', 'string'), ('Data', 'ProxyTimes', 'int'),
                                  ('Data', 'LastProxyStatus', 'string')],
     },
     'zzzod_adapter': {
         'package': 'auto-mas-zzzod-adapter', 'folder': 'zzzod', 'script_type': 'ZzzOd',
-        'modes': ALL_MODES, 'declared': True, 'elevation': True, 'supports': False,
+        'modes': ALL_MODES, 'declared': True, 'elevation': True,
+        'privilege': 'inherit-admin', 'supports': True,
         'used_slots': True, 'script_root': {'group': 'Info', 'field': 'RootPath'},
         'required_user_fields': [('Data', 'LastProxyDate', 'string'), ('Data', 'ProxyTimes', 'int'),
                                  ('Data', 'LastProxyStatus', 'string'), ('Data', 'LauncherLastGood', 'string')],
@@ -223,12 +224,21 @@ def _declaration_checks():
         assert set(info['supported_modes']) == contract['modes'], (module_name, info['supported_modes'])
         assert info['declared_supports_execution'] is contract['declared'], (module_name, info)
         assert info['requires_elevation'] is contract['elevation'], (module_name, info)
+        privilege = contract.get('privilege', 'ordinary')
+        blocked = contract['elevation'] and privilege != 'inherit-admin'
+        assert info['execution_privilege'] == privilege, (module_name, info)
+        assert info['policy_version'] == 1, (module_name, info)
         assert info['supports_execution'] is contract['supports'], (module_name, info)
-        assert info['supports_main_execution'] is (not contract['elevation']), (module_name, info)
+        assert info['supports_main_execution'] is (not blocked), (module_name, info)
         assert info['dependencies'] == [f'auto-mas-core=={sdk}'], (module_name, info['dependencies'])
         permissions = info['permissions']
-        if contract['elevation']:
+        if blocked:
             assert package_runtime.ELEVATION_NOTE in permissions, (module_name, permissions)
+            assert package_runtime.INSTALL_ONLY_NOTE not in permissions, (module_name, permissions)
+            assert package_runtime.MAIN_SESSION_ONLY_NOTE not in permissions, (module_name, permissions)
+            assert package_runtime.NON_SCRIPT_NOTE not in permissions, (module_name, permissions)
+        elif privilege == 'inherit-admin':
+            assert package_runtime.ELEVATION_NOTE not in permissions, (module_name, permissions)
             assert package_runtime.INSTALL_ONLY_NOTE not in permissions, (module_name, permissions)
             assert package_runtime.MAIN_SESSION_ONLY_NOTE not in permissions, (module_name, permissions)
             assert package_runtime.NON_SCRIPT_NOTE not in permissions, (module_name, permissions)
@@ -414,7 +424,8 @@ def _declaration_checks():
             assert callable(check), module_name
         else:
             assert check is None, module_name
-        assert contract['supports'] == (contract['declared'] and not contract['elevation']), module_name
+        blocked = contract['elevation'] and contract.get('privilege', 'ordinary') != 'inherit-admin'
+        assert contract['supports'] == (contract['declared'] and not blocked), module_name
 
     check_declaration(whimbox, 'whimbox_adapter')
     assert callable(whimbox.decl.execution_session_check)

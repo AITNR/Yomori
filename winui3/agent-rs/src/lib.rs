@@ -11,6 +11,7 @@ pub mod mas;
 pub mod mas_assets;
 pub mod mas_downloads;
 pub mod mas_transport;
+pub mod mas_worker;
 pub mod monitor;
 pub mod proc;
 pub mod proto;

@@ -650,11 +650,11 @@ mod tests {
             last_phase: String::new(),
             supports_pause: true,
             conditional_queue_terminal: true,
-            mas_executor: 3,
+            mas_executor: 4,
             account_sid: "S-1-5-21-1".into(),
         };
         let line = hello.to_line().unwrap();
-        assert!(line.contains(r#""masExecutor":3"#));
+        assert!(line.contains(r#""masExecutor":4"#));
         assert!(line.ends_with(r#","accountSid":"S-1-5-21-1"}"#) || line.contains(r#""accountSid":"S-1-5-21-1""#));
     }
 }

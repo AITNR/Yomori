@@ -11,6 +11,7 @@
     <Compile Include="../../src/Yomori.App/Services/MasScriptPathProjection.cs" Link="MasScriptPathProjection.cs" />
     <Compile Include="../../src/Yomori.App/Services/MasServicePlugins.cs" Link="MasServicePlugins.cs" />
     <Compile Include="../../src/Yomori.App/Services/MasSharedSlots.cs" Link="MasSharedSlots.cs" />
+    <Compile Include="../../src/Yomori.App/Services/MasRunPolicy.cs" Link="MasRunPolicy.cs" />
     <Compile Include="../../src/Yomori.App/Services/FailureLog.cs" Link="FailureLog.cs" />
   </ItemGroup>
 </Project>

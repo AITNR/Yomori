@@ -88,6 +88,7 @@ def _fixture(root):
         'yomori_worker.py': b'worker',
         'yomori_provider.py': b'provider',
         'editor_fields.py': b'editor',
+        'admin_policy.json': (HOST_ROOT / 'admin_policy.json').read_bytes(),
         'yomori_hidden.tmp': b'temp',
         '__pycache__/ignored.pyc': b'cache',
     }.items():
@@ -131,6 +132,11 @@ def _runtime_zip(entries=None):
 
 
 def _runtime_record(data, sha256, byte_count, **overrides):
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        entries = [
+            (info.filename, hashlib.sha256(archive.read(info)).hexdigest())
+            for info in archive.infolist() if not info.is_dir()
+        ]
     record = {
         'entry': 'python.exe',
         'sdk': SDK,
@@ -140,6 +146,7 @@ def _runtime_record(data, sha256, byte_count, **overrides):
         'permissions': list(runtime.RUNTIME_PERMISSIONS),
         'sha256': sha256,
         'bytes': byte_count,
+        'tree_sha256': runtime._tree_sha256_entries(entries),
     }
     record.update(overrides)
     return record
@@ -171,7 +178,9 @@ def test_identity_complete_deterministic_and_excludes_cache_files():
             for part in ('__pycache__', '.git', '.venv', '.tmp')
         )
         host_names = {item['path'] for item in inputs['host_files']}
-        assert host_names == {'editor_fields.py', 'yomori_provider.py', 'yomori_worker.py'}
+        assert host_names == {
+            'admin_policy.json', 'editor_fields.py', 'yomori_provider.py', 'yomori_worker.py',
+        }
 
         for name in (
             'app/__pycache__/new.pyc', 'app/new.tmp', 'app/.git/HEAD',
@@ -232,6 +241,7 @@ def test_cache_invalidation_matrix():
         ('host-file', lambda f: _write(f['host'] / 'yomori_worker.py', b'changed'), {}),
         ('host-add', lambda f: _write(f['host'] / 'yomori_extra.py', b'new'), {}),
         ('host-editor', lambda f: _write(f['host'] / 'editor_fields.py', b'changed'), {}),
+        ('host-admin-policy', lambda f: _write(f['host'] / 'admin_policy.json', b'changed'), {}),
         ('package-runtime', lambda f: _write(f['package'], b'changed'), {}),
         ('uv-version', lambda _f: None, {'uv_version': 'uv 0.9.6'}),
         ('requirements-hash', lambda _f: None, {'requirements_sha256': '2' * 64}),
@@ -325,7 +335,7 @@ def _mutate_bad_cache(kind, metadata, metadata_path, archive_path):
             else f'{MAS_REPOSITORY}/tree/{"b" * 40}'
         )
         write_metadata()
-    elif kind in ('entry', 'sdk', 'license', 'permissions', 'sha', 'bytes'):
+    elif kind in ('entry', 'sdk', 'license', 'permissions', 'sha', 'bytes', 'tree'):
         replacements = {
             'entry': 'other.exe',
             'sdk': '9.9.9',
@@ -333,6 +343,7 @@ def _mutate_bad_cache(kind, metadata, metadata_path, archive_path):
             'permissions': ['changed'],
             'sha': '0' * 64,
             'bytes': metadata['runtime']['bytes'] + 1,
+            'tree': '0' * 64,
         }
         metadata['runtime'][kind] = replacements[kind]
         write_metadata()
@@ -360,6 +371,7 @@ def test_bad_cache_matrix_falls_back_without_touching_output():
     kinds = (
         'schema', 'key', 'inputs', 'old-manifest', 'source-unpinned', 'source-other',
         'entry', 'sdk', 'license', 'permissions', 'sha', 'bytes',
+        'tree',
         'missing-python', 'unsafe-entry', 'bad-zip', 'missing-metadata',
         'missing-archive', 'bad-json',
     )
@@ -402,6 +414,7 @@ def test_build_runtime_uses_relative_requirements_in_mas_cwd():
         _write(mas / 'LICENSE', b'license')
         _write(mas / 'app/foo.py', b'foo')
         _write(host / 'editor_fields.py', b'editor')
+        _write(host / 'admin_policy.json', (HOST_ROOT / 'admin_policy.json').read_bytes())
         _write(mas / runtime.RUNTIME_REQUIREMENTS, b'old\n')
         calls = []
 
@@ -419,7 +432,10 @@ def test_build_runtime_uses_relative_requirements_in_mas_cwd():
                 (mas / 'LICENSE', 'LICENSE', 'LICENSE'),
                 (mas / 'app/foo.py', 'app/foo.py', 'app/foo.py'),
             ],
-            _host_runtime_files=lambda _host: [('editor_fields.py', host / 'editor_fields.py')],
+            _host_runtime_files=lambda _host: [
+                ('admin_policy.json', host / 'admin_policy.json'),
+                ('editor_fields.py', host / 'editor_fields.py'),
+            ],
         ), _patched(runtime.subprocess, run=fake_run):
             with contextlib.redirect_stdout(io.StringIO()):
                 result = runtime._build_runtime(
@@ -435,7 +451,7 @@ def test_build_runtime_uses_relative_requirements_in_mas_cwd():
         assert kwargs.get('cwd') == mas and kwargs.get('check') is True
         with zipfile.ZipFile(assets / runtime.RUNTIME_CACHE_ARCHIVE) as archive:
             names = set(archive.namelist())
-            assert {'python.exe', 'LICENSE', 'app/foo.py', 'editor_fields.py',
+            assert {'python.exe', 'LICENSE', 'app/foo.py', 'admin_policy.json', 'editor_fields.py',
                     'python312._pth'} <= names
             assert runtime.RUNTIME_REQUIREMENTS not in names
             pth = archive.read('python312._pth').decode('ascii').replace('\r\n', '\n')
@@ -488,19 +504,46 @@ def test_reused_runtime_interface_is_preserved():
         archive_bytes, sha256, byte_count = _runtime_zip()
         archive_path = root / 'source-runtime.zip'
         archive_path.write_bytes(archive_bytes)
+        full_runtime = _runtime_record(archive_bytes, sha256, byte_count)
         manifest_path = root / 'source-manifest.json'
         manifest_path.write_text(json.dumps({
             'schema': 2,
             'tag': 'old',
-            'runtime': _runtime_record(archive_bytes, sha256, byte_count),
+            'runtime': full_runtime,
         }), 'utf8')
         assets = root / 'assets'
         assets.mkdir()
         with _patched(runtime, OUT=assets):
             result = runtime._reused_runtime(archive_path, manifest_path, SDK, MAS_SOURCE)
         assert result['sha256'] == sha256
+        assert result['tree_sha256'] == full_runtime['tree_sha256']
         assert result['display_name'] == runtime.RUNTIME_DISPLAY_NAME
         assert (assets / runtime.RUNTIME_CACHE_ARCHIVE).read_bytes() == archive_bytes
+
+        legacy_manifest = root / 'legacy-manifest.json'
+        legacy_runtime = dict(full_runtime)
+        legacy_runtime.pop('tree_sha256')
+        legacy_manifest.write_text(json.dumps({
+            'schema': 2,
+            'tag': 'old',
+            'runtime': legacy_runtime,
+        }), 'utf8')
+        with _patched(runtime, OUT=assets):
+            reused = runtime._reused_runtime(archive_path, legacy_manifest, SDK, MAS_SOURCE)
+        assert reused['sha256'] == sha256 and reused['tree_sha256'] == full_runtime['tree_sha256']
+
+        bad_tree_manifest = root / 'bad-tree-manifest.json'
+        bad_tree_manifest.write_text(json.dumps({
+            'schema': 2,
+            'runtime': _runtime_record(archive_bytes, sha256, byte_count, tree_sha256='0' * 64),
+        }), 'utf8')
+        with _patched(runtime, OUT=assets):
+            try:
+                runtime._reused_runtime(archive_path, bad_tree_manifest, SDK, MAS_SOURCE)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError('reused runtime tree hash mismatch accepted')
 
         bad_manifest = root / 'bad-manifest.json'
         bad_manifest.write_text(json.dumps({

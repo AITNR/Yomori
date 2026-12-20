@@ -381,7 +381,8 @@ public sealed partial class TasksPage
             var detail = listing?.Details ?? string.Empty;
             if (execution.Summary.Length > 0)
                 detail = string.Join("\n", detail.Split('\n').Where(line =>
-                    !line.StartsWith("执行会话：", StringComparison.Ordinal)));
+                    !line.StartsWith("执行会话：", StringComparison.Ordinal) &&
+                    !line.StartsWith("权限档：", StringComparison.Ordinal)));
             details.Text = prefix.Count > 0 ? string.Join("\n", prefix) + (detail.Length > 0 ? "\n" + detail : string.Empty) : detail;
             detailScroll.ChangeView(null, 0, null, true);
             if (target == null)
@@ -682,15 +683,21 @@ public sealed partial class TasksPage
                     await DialogHelper.ShowMessageAsync("无法添加 MAS 任务", "找不到所选脚本程序。");
                     return;
                 }
+                var schema = MasProfile.NormalizeSchema(component.ScriptType, component.Editor);
+                var profile = MasProfile.CreateDefault(component.ScriptType,
+                    MasProfile.ScriptValueFromScriptPath(exe, schema), component.DisplayName, schema);
+                var boundAccounts = MasUnsupportedDeviceAccounts(profile);
+                if (boundAccounts.Count > 0)
+                {
+                    await DialogHelper.ShowMessageAsync("无法添加 MAS 任务", MasUnsupportedDeviceMessage(boundAccounts));
+                    return;
+                }
                 if (VM.AddTaskRelativeToSelection(TaskKinds.Script, append: true) is { } added)
                 {
                     added.MasPlugin = component.Name;
                     added.Name = component.DisplayName;
                     added.ScriptPath = exe;
                     added.WaitMode = WaitModes.DirectProcess;
-                    var schema = MasProfile.NormalizeSchema(component.ScriptType, component.Editor);
-                    var profile = MasProfile.CreateDefault(component.ScriptType,
-                        MasProfile.ScriptValueFromScriptPath(exe, schema), component.DisplayName, schema);
                     added.SetMasProfileJson(profile.ToJson());
                     RecordAddedTask(added);
                     TaskList.ScrollIntoView(added);

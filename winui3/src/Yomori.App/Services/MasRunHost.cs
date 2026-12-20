@@ -21,8 +21,9 @@ using Yomori.Models;
 namespace Yomori.Services;
 
 // Each queue entry owns a one-shot local pipe. Only the controller reads the task profile.
-// The worker runs with the target account's ordinary token and never receives an interpreter
-// path, module or component hash from plugin messages.
+// Ordinary plugins run with the target account's non-elevated token; only the fixed
+// inherit-admin profile may inherit the channel agent's elevated token. The worker never
+// receives an interpreter path, module or component hash from plugin messages.
 internal sealed class MasRunHost
 {
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -47,6 +48,13 @@ internal sealed class MasRunHost
     private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(60);
 
+    private enum TokenRequirement
+    {
+        Any,
+        Ordinary,
+        Elevated,
+    }
+
     private sealed class UserSlot
     {
         internal string Uid = string.Empty;
@@ -63,7 +71,6 @@ internal sealed class MasRunHost
         internal bool GameAcquired;
         internal string UserStatus = string.Empty;
         internal List<string> HistoryStatuses = new();
-        internal int HistoryCount;
         internal bool HistoryWriteFailed;
         internal bool Failed;
         internal bool Cancelled;
@@ -108,7 +115,6 @@ internal sealed class MasRunHost
     private string _sessionKind = "local_user";
     private string _scriptStatus = string.Empty;
     private readonly List<string> _historyStatuses = new();
-    private int _historyCount;
     private bool _historyWriteFailed;
     private bool _failed;
     private bool _cancelled;
@@ -183,9 +189,13 @@ internal sealed class MasRunHost
         var scriptKey = new Guid(scriptHash.AsSpan(0, 16)).ToString();
         _scriptStatePath = Path.Combine(scriptsRoot, scriptKey + ".json");
         _scriptLockPath = _scriptStatePath + ".lock";
+        if (!MasRunPolicy.AllowsServicePlugins(_package.InheritAdmin, _package.ServicePlugins.Count))
+            throw new InvalidOperationException("管理员档 MAS 插件不支持附加服务插件");
         _servicePlugins = _remote
             ? ResolveRemoteServicePlugins(_package)
             : MasServicePlugins.Normalize(MasComponents.ServicePluginsFor(_packageName));
+        if (!MasRunPolicy.AllowsServicePlugins(_package.InheritAdmin, _servicePlugins.Count))
+            throw new InvalidOperationException("管理员档 MAS 插件不支持附加服务插件");
 
         BuildUsers(profile, defaultUser, sid);
         LoadScriptPatch();
@@ -237,7 +247,7 @@ internal sealed class MasRunHost
         var dependency = MasComponents.FindTarget(item.Package)
             ?? throw new InvalidDataException(
                 $"MAS 服务插件 {item.Name} 无法执行：必需依赖 {item.Package} 不在当前受信组件目录中");
-        if (dependency.RequiresElevation)
+        if (dependency.RequiresElevation || dependency.InheritAdmin)
             throw new InvalidDataException(
                 $"MAS 服务插件 {item.Name} 无法执行：依赖 {dependency.Name} 需要提权，普通权限会话不可用");
         if (!Hex(item.Hash) || !string.Equals(dependency.Plugin.Hash, item.Hash, StringComparison.Ordinal))
@@ -640,7 +650,7 @@ internal sealed class MasRunHost
         var executionSession = _sessionKind == "main"
             ? new JsonObject { ["kind"] = "main" }
             : new JsonObject { ["kind"] = "local_user", ["channel_id"] = _channel };
-        return new JsonObject
+        var request = new JsonObject
         {
             ["type"] = "run",
             ["module"] = _module,
@@ -675,6 +685,8 @@ internal sealed class MasRunHost
                 ["users"] = treeUsers
             }
         };
+        MasRunPolicy.ApplyExecutionProfile(request, _package.InheritAdmin);
+        return request;
     }
 
     private JsonObject ProjectScript()
@@ -855,16 +867,26 @@ internal sealed class MasRunHost
         }
     }
 
-    private static SecurityIdentifier Identity(Process process, int session, bool limited)
+    private static SecurityIdentifier Identity(Process process, int session, TokenRequirement requirement)
     {
         if (process.SessionId != session || !OpenProcessToken(process.SafeHandle, 8, out var token))
             throw new UnauthorizedAccessException("无法核对 MAS 会话身份");
         using (token)
         using (var identity = new WindowsIdentity(token.DangerousGetHandle()))
         {
-            if (limited && (!GetTokenInformation(token, 20, out var elevated, 4, out _) || elevated != 0))
-                throw new UnauthorizedAccessException("MAS 执行器需要普通用户令牌");
-            return identity.User ?? throw new UnauthorizedAccessException();
+            var user = identity.User ?? throw new UnauthorizedAccessException();
+            if (requirement == TokenRequirement.Any) return user;
+            var localSystem = user.IsWellKnown(WellKnownSidType.LocalSystemSid);
+            if (localSystem)
+                throw new UnauthorizedAccessException("MAS 执行器不能以系统账户运行");
+            if (!GetTokenInformation(token, 20, out var elevated, 4, out _))
+                throw new UnauthorizedAccessException("无法核对 MAS 执行器令牌");
+            if (!MasRunPolicy.WorkerTokenAccepted(
+                    requirement == TokenRequirement.Elevated, elevated != 0, localSystem))
+                throw new UnauthorizedAccessException(requirement == TokenRequirement.Elevated
+                    ? "管理员档 MAS 插件需要以最高权限运行的通道代理"
+                    : "MAS 执行器需要普通用户令牌");
+            return user;
         }
     }
 
@@ -878,7 +900,7 @@ internal sealed class MasRunHost
             return;
         }
         // main 只代表与主控进程当前登录用户、交互会话完全一致的真实会话；
-        // 不因为插件声明支持就伪造 main，也不把 main 当作绕过普通令牌限制的通道。
+        // 不因为插件声明支持就伪造 main，也不把 main 当作绕过权限档或令牌限制的通道。
         var useMain = _package.SupportsMainExecution && IsControllerMainSession(sid, session);
         if (!useMain && !_package.SupportsExecution)
             throw new InvalidOperationException("该插件仅支持主控主会话，当前目标不在同一用户会话");
@@ -899,8 +921,10 @@ internal sealed class MasRunHost
     {
         if (pid <= 0 || session <= 0 || !current()) throw new InvalidOperationException("通道代理已变更");
         using var peer = Process.GetProcessById(pid);
-        var sid = Identity(peer, session, false);
+        var sid = Identity(peer, session, TokenRequirement.Any);
         var host = new MasRunHost(task, sid, remote: false);
+        if (host._package.InheritAdmin)
+            _ = Identity(peer, session, TokenRequirement.Elevated);
         host.ConfigureSession(sid, session, remote: false);
         if (!Token(host._packageName, 80) || !Token(host._module, 64))
             throw new InvalidOperationException("MAS 组件标识无效");
@@ -918,6 +942,7 @@ internal sealed class MasRunHost
         bound.WaitMode = WaitModes.DirectProcess;
         if (!File.Exists(bound.ScriptPath) || !host._package.Ready)
             throw new InvalidOperationException("MAS 运行时尚未安装完整，请重新安装组件");
+        MasComponents.VerifyExecutionFiles(host._package);
         var acl = new PipeSecurity();
         acl.SetAccessRuleProtection(true, false);
         acl.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null), PipeAccessRights.FullControl, AccessControlType.Deny));
@@ -1105,7 +1130,10 @@ internal sealed class MasRunHost
                     throw new UnauthorizedAccessException("无法核对 MAS 执行器身份");
                 using var child = Process.GetProcessById(checked((int)pid));
                 var runtime = Path.GetFullPath(Path.Combine(_package.Runtime.DirectoryPath, "python.exe"));
-                if (!sid.Equals(Identity(child, session, true)) || !string.Equals(
+                var requirement = _package.InheritAdmin
+                    ? TokenRequirement.Elevated
+                    : TokenRequirement.Ordinary;
+                if (!sid.Equals(Identity(child, session, requirement)) || !string.Equals(
                         Path.GetFullPath(child.MainModule?.FileName ?? string.Empty), runtime, StringComparison.OrdinalIgnoreCase))
                     throw new UnauthorizedAccessException("MAS 执行器身份或解释器路径不符");
                 _childPid = child.Id;
@@ -1665,8 +1693,6 @@ internal sealed class MasRunHost
             if (recordBytes.Length > HistoryRecordLimit)
                 throw new InvalidDataException("MAS 历史记录过大");
         }
-        _historyCount++;
-        slot.HistoryCount++;
         _historyStatuses.Add(status);
         slot.HistoryStatuses.Add(status);
         if (status == "error")
@@ -2151,31 +2177,15 @@ internal sealed class MasRunHost
         slot.UserStatus = status;
     }
 
-    private static bool BadStatus(string status) =>
-        status.Contains("异常", StringComparison.Ordinal) || status.Contains("失败", StringComparison.Ordinal) ||
-        status.Contains("错误", StringComparison.Ordinal) || status is "error" or "failed";
-
-    private static bool CancelledStatus(string status) =>
-        status.Contains("取消", StringComparison.Ordinal) || status is "cancelled" or "canceled" or "stopped";
-
     private bool Settle(string code)
     {
-        if (code == "cancelled" || _cancelled || CancelledStatus(_scriptStatus) ||
-            _users.Values.Any(slot => slot.Cancelled || CancelledStatus(slot.UserStatus)))
-            return false;
-        if (code != "ok" || _failed || _historyWriteFailed ||
-            _users.Values.Any(slot => slot.Failed || slot.HistoryWriteFailed))
-            return false;
-        if (_scriptStatus.Length == 0 || _users.Values.Any(slot => slot.UserStatus.Length == 0))
-            return false;
-        if (BadStatus(_scriptStatus) || _users.Values.Any(slot => BadStatus(slot.UserStatus)))
-            return false;
-        var skipped = _scriptStatus == "跳过";
-        if (!skipped && _scriptStatus != "完成") return false;
-        var statuses = _users.Values.Select(slot => slot.UserStatus).ToList();
-        if (!skipped && !statuses.Any(status => status is "完成" or "跳过")) return false;
-        if (skipped && !statuses.All(status => status is "跳过" or "完成")) return false;
-        if (_historyCount > 0 && !_historyStatuses.Any(status => status is "success" or "skipped")) return false;
-        return true;
+        return MasSettlementPolicy.CanSettle(
+            code,
+            _cancelled || _users.Values.Any(slot => slot.Cancelled),
+            _failed || _historyWriteFailed ||
+                _users.Values.Any(slot => slot.Failed || slot.HistoryWriteFailed),
+            _scriptStatus,
+            _users.Values.Select(slot => slot.UserStatus).ToArray(),
+            _historyStatuses);
     }
 }

@@ -326,7 +326,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
         last_phase,
         supports_pause: true,
         conditional_queue_terminal: true,
-        mas_executor: 3,
+        mas_executor: crate::mas::MAS_EXECUTOR_CAPABILITY,
         account_sid: crate::mas_transport::current_account_sid(),
     }).map_err(|_| "写线程已退出".to_string())?;
 

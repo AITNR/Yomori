@@ -765,6 +765,7 @@ public sealed partial class AgentSessionServer : IDisposable
     internal string? CurrentGeneration => _session is { IsFresh: true } session ? session.Generation : null;
 
     internal const int MinimumMasExecutor = 1;
+    internal const int MinimumMasExecutorInheritAdmin = 4;
     internal const int MinimumRemoteMasExecutor = MasRemoteTransport.MinimumRemoteMasExecutor;
 
     internal int CurrentMasAgent(string generation) =>
@@ -781,7 +782,18 @@ public sealed partial class AgentSessionServer : IDisposable
         s.Generation == generation && s.MasExecutor >= MinimumRemoteMasExecutor &&
         MasRemoteTransport.IsAccountSid(s.AccountSid) ? s.AccountSid : null;
 
-    internal string DescribeRemoteMasRejection(string? generation)
+    internal string DescribeMasInheritAdminRejection(string? generation)
+    {
+        var session = _session;
+        if (session is null || !session.IsFresh || generation is null || session.Generation != generation)
+            return "代理会话未连接或连接代次已变化，请重新连接后再试。";
+        if (!string.Equals(session.Implementation, "rust", StringComparison.OrdinalIgnoreCase) ||
+            session.MasExecutor < MinimumMasExecutorInheritAdmin)
+            return "该 MAS 插件需要沿用管理员权限，当前通道代理版本过旧；请更新并重连代理后重试。";
+        return string.Empty;
+    }
+
+    internal string DescribeRemoteMasRejection(string? generation, bool requireInheritAdmin = false)
     {
         var session = _session;
         if (session is null || !session.IsFresh || generation is null || session.Generation != generation)
@@ -790,6 +802,8 @@ public sealed partial class AgentSessionServer : IDisposable
             return "跨电脑 MAS 执行需要新版 Rust 代理。";
         if (session.MasExecutor < MinimumRemoteMasExecutor)
             return "目标代理版本过旧，不支持跨电脑 MAS 执行；请更新并重新部署代理后重连。";
+        if (requireInheritAdmin && session.MasExecutor < MinimumMasExecutorInheritAdmin)
+            return "该 MAS 插件需要沿用管理员权限，目标代理版本过旧；请更新并重连代理后重试。";
         if (session.WindowsSession <= 0)
             return "目标代理未上报有效的 Windows 会话。";
         if (!MasRemoteTransport.IsAccountSid(session.AccountSid))
@@ -797,10 +811,11 @@ public sealed partial class AgentSessionServer : IDisposable
         return string.Empty;
     }
 
-    internal AgentMasDuplexStream CreateRemoteMasStream(string generation, string commandId, string executionId, string accountSid)
+    internal AgentMasDuplexStream CreateRemoteMasStream(string generation, string commandId, string executionId,
+        string accountSid, bool requireInheritAdmin = false)
     {
         var session = _session;
-        var rejection = DescribeRemoteMasRejection(generation);
+        var rejection = DescribeRemoteMasRejection(generation, requireInheritAdmin);
         if (rejection.Length > 0) throw new InvalidOperationException(rejection);
         if (session is null || !string.Equals(session.AccountSid, accountSid, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("目标代理账户与请求账户不一致。");
@@ -860,10 +875,10 @@ public sealed partial class AgentSessionServer : IDisposable
     }
 
     internal AgentMasAssetUpload CreateMasAssetUpload(string generation, string commandId, string executionId,
-        string accountSid, string name, string hash, long bytes)
+        string accountSid, string name, string hash, long bytes, bool requireInheritAdmin = false)
     {
         var session = _session;
-        var rejection = DescribeRemoteMasRejection(generation);
+        var rejection = DescribeRemoteMasRejection(generation, requireInheritAdmin);
         if (rejection.Length > 0) throw new InvalidOperationException(rejection);
         if (session is null || !string.Equals(session.AccountSid, accountSid, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("目标代理账户与请求账户不一致。");

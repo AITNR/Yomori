@@ -1171,6 +1171,34 @@ static HttpResponseMessage BodyResponse(byte[] body, HttpStatusCode status = Htt
         () => new MasSharedSlots("local", "sid", "auto-mas-test", " "),
         "shared slots reject empty folder");
 }
+{
+    var ordinary = new JsonObject();
+    MasRunPolicy.ApplyExecutionProfile(ordinary, inheritAdmin: false);
+    Check((string?)ordinary["execution_privilege"] == "ordinary" &&
+          (int?)ordinary["policy_version"] == 1,
+        "ordinary run request declares ordinary privilege and policy version");
+    var inherited = new JsonObject();
+    MasRunPolicy.ApplyExecutionProfile(inherited, inheritAdmin: true);
+    Check((string?)inherited["execution_privilege"] == "inherit-admin" &&
+          (int?)inherited["policy_version"] == 1,
+        "inherit-admin run request declares inherited privilege and policy version");
+    Check(MasRunPolicy.ExecutionPrivilege(false) == "ordinary" &&
+          MasRunPolicy.ExecutionPrivilege(true) == "inherit-admin",
+        "execution privilege wire values stay stable");
+    Check(MasRunPolicy.WorkerTokenAccepted(false, elevated: false, localSystem: false) &&
+          !MasRunPolicy.WorkerTokenAccepted(false, elevated: true, localSystem: false),
+        "ordinary workers require a non-elevated token");
+    Check(MasRunPolicy.WorkerTokenAccepted(true, elevated: true, localSystem: false) &&
+          !MasRunPolicy.WorkerTokenAccepted(true, elevated: false, localSystem: false),
+        "inherit-admin workers require an elevated token");
+    Check(!MasRunPolicy.WorkerTokenAccepted(true, elevated: true, localSystem: true) &&
+          !MasRunPolicy.WorkerTokenAccepted(false, elevated: false, localSystem: true),
+        "LocalSystem is rejected in both privilege profiles");
+    Check(MasRunPolicy.AllowsServicePlugins(false, 2) &&
+          MasRunPolicy.AllowsServicePlugins(true, 0) &&
+          !MasRunPolicy.AllowsServicePlugins(true, 1),
+        "inherit-admin plugins reject extra service plugins");
+}
 
 Console.WriteLine($"MasHostServiceChecks passed: {assertions} assertions");
 

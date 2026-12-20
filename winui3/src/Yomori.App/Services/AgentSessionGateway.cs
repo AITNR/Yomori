@@ -94,8 +94,10 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     internal UpdateNetworkSettings Network { get; init; } = new("system", "");
 
     private sealed record RemoteAssetPlan(AgentMasAssetUpload Upload, string PackageName, bool Runtime);
+    private sealed record RemoteManifestSnapshot(MasComponents.Package Root,
+        IReadOnlyList<MasComponents.Package> Packages);
     private sealed record RemoteRun(TaskConfig Task, SecurityIdentifier Sid, AgentMasDuplexStream Stream,
-        IReadOnlyList<RemoteAssetPlan> Assets);
+        IReadOnlyList<RemoteAssetPlan> Assets, RemoteManifestSnapshot Manifest);
 
     /// <summary>会话是否建立且 20 秒内有消息（开跑闸门的唯一在线判据）。</summary>
     public bool IsOnline => Volatile.Read(ref _disposed) == 0 && _server.IsOnline;
@@ -160,6 +162,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         var remoteStreams = new List<AgentMasDuplexStream>();
         var remoteAssets = new List<AgentMasAssetUpload>();
         var remoteRuns = new List<RemoteRun>();
+        var remoteManifests = new List<RemoteManifestSnapshot>();
         try
         {
             if (mas)
@@ -192,8 +195,10 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                 {
                     if (RdpTargets.IsLocal(CaptureHost, command.Id))
                     {
+                        RequireMasInheritAdminCapability(generation, MasComponents.Find(task.MasPlugin));
                         var bound = TaskConfig.BindMas!(task, _server.CurrentMasAgent(generation!), _server.CurrentWindowsSession(generation) ?? 0,
                             () => _server.IsCurrentGeneration(generation), round!.Token);
+                        RequireMasInheritAdminCapability(generation, MasComponents.Find(task.MasPlugin));
                         if (ReferenceEquals(bound, task)) bound = task.Clone();
                         bound.MasProfileJson = null;
                         frame.Tasks.Add(bound);
@@ -204,22 +209,32 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                         var targetPackage = MasComponents.FindTarget(packageName);
                         if (targetPackage is null || !targetPackage.SupportsExecution)
                             throw new InvalidOperationException($"插件 {packageName} 未声明可执行能力或不在当前组件清单中。");
+                        MasComponents.RequireRemoteCompatible(targetPackage);
+                        var adminRejection = _server.DescribeRemoteMasRejection(generation, targetPackage.InheritAdmin);
+                        if (adminRejection.Length > 0) throw new InvalidOperationException(adminRejection);
                         var assetSources = ResolveRemoteAssets(targetPackage);
+                        var manifest = CaptureRemoteManifest(targetPackage, assetSources);
+                        remoteManifests.Add(manifest);
                         foreach (var source in assetSources)
+                        {
+                            RequireRemoteManifestCurrent(manifest);
                             _ = MasComponents.TrustedAssetUrl(source.PackageName, source.Runtime);
+                        }
+                        RequireRemoteManifestCurrent(manifest);
                         var executionId = MasRemoteTransport.NewExecutionId();
                         var prepared = MasRemoteTransport.PrepareRemoteTask(task, targetPackage.Name, targetPackage.Module,
                             targetPackage.Runtime.Hash, targetPackage.Plugin.Hash, executionId);
                         var sidText = _server.CurrentMasAccountSid(generation!);
                         if (sidText is null) throw new InvalidOperationException("目标代理未上报有效的账户 SID，无法绑定跨机执行账户。");
                         var sid = new SecurityIdentifier(sidText);
-                        var stream = _server.CreateRemoteMasStream(generation!, command.Id, executionId, sidText);
+                        var stream = _server.CreateRemoteMasStream(generation!, command.Id, executionId, sidText,
+                            targetPackage.InheritAdmin);
                         remoteStreams.Add(stream);
                         var plans = new List<RemoteAssetPlan>();
                         foreach (var source in assetSources)
                         {
                             var upload = _server.CreateMasAssetUpload(generation!, command.Id, executionId, sidText,
-                                source.Asset.Name, source.Asset.Hash, source.Asset.Bytes);
+                                source.Asset.Name, source.Asset.Hash, source.Asset.Bytes, targetPackage.InheritAdmin);
                             remoteAssets.Add(upload);
                             plans.Add(new RemoteAssetPlan(upload, source.PackageName, source.Runtime));
                         }
@@ -227,10 +242,13 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                         {
                             beginTimeout.CancelAfter(TimeSpan.FromSeconds(15));
                             foreach (var plan in plans)
+                            {
+                                RequireRemoteManifestCurrent(manifest);
                                 _server.SendMasAssetBegin(plan.Upload, beginTimeout.Token);
+                            }
                         }
                         frame.Tasks.Add(prepared);
-                        remoteRuns.Add(new RemoteRun(task.Clone(), sid, stream, plans));
+                        remoteRuns.Add(new RemoteRun(task.Clone(), sid, stream, plans, manifest));
                     }
                 }
                 else
@@ -261,6 +279,8 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         {
             lock (_gate)
             {
+                foreach (var manifest in remoteManifests)
+                    RequireRemoteManifestCurrent(manifest);
                 sent = _server.SendCommand(frame, out error, generation);
                 if (sent)
                 {
@@ -331,21 +351,27 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     /// 不读取主控本机已安装的组件版本；任一依赖缺失、提权、摘要或模块不匹配即拒绝。
     /// </summary>
     internal static List<(string PackageName, bool Runtime, MasComponents.Asset Asset)> ResolveRemoteAssets(
+        MasComponents.Package targetPackage) =>
+        ResolveRemotePackages(targetPackage)
+            .Select(source => (source.Package.Name, source.Runtime, source.Asset))
+            .ToList();
+
+    private static List<(MasComponents.Package Package, bool Runtime, MasComponents.Asset Asset)> ResolveRemotePackages(
         MasComponents.Package targetPackage)
     {
         if (targetPackage is null) throw new ArgumentNullException(nameof(targetPackage));
-        var result = new List<(string PackageName, bool Runtime, MasComponents.Asset Asset)>();
+        var result = new List<(MasComponents.Package Package, bool Runtime, MasComponents.Asset Asset)>();
         var seen = new Dictionary<string, string>(StringComparer.Ordinal);
 
-        void Add(string packageName, bool runtime, MasComponents.Asset asset)
+        void Add(MasComponents.Package package, bool runtime, MasComponents.Asset asset)
         {
             if (asset is null || string.IsNullOrWhiteSpace(asset.Name) ||
                 !MasRemoteTransport.IsDigest(asset.Hash) || asset.Bytes <= 0)
                 throw new InvalidOperationException("MAS 组件清单校验值无效。");
-            var expectedName = runtime ? "mas-runtime" : packageName;
+            var expectedName = runtime ? "mas-runtime" : package.Name;
             if (!string.Equals(asset.Name, expectedName, StringComparison.Ordinal))
                 throw new InvalidOperationException("MAS 组件清单条目与包名不一致。");
-            var key = (runtime ? "runtime:" : "plugin:") + packageName;
+            var key = (runtime ? "runtime:" : "plugin:") + package.Name;
             if (seen.TryGetValue(key, out var existing))
             {
                 if (!string.Equals(existing, asset.Hash, StringComparison.Ordinal))
@@ -353,11 +379,11 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                 return;
             }
             seen.Add(key, asset.Hash);
-            result.Add((packageName, runtime, asset));
+            result.Add((package, runtime, asset));
         }
 
-        Add(targetPackage.Name, true, targetPackage.Runtime);
-        Add(targetPackage.Name, false, targetPackage.Plugin);
+        Add(targetPackage, true, targetPackage.Runtime);
+        Add(targetPackage, false, targetPackage.Plugin);
         var visited = new HashSet<string>(StringComparer.Ordinal) { PackageKey(targetPackage) };
         var pending = new Queue<MasComponents.Package>();
         pending.Enqueue(targetPackage);
@@ -381,14 +407,63 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                 if (!ServiceModuleBelongs(service.Module, dependency.Module))
                     throw new InvalidOperationException(
                         $"MAS 服务插件 {service.Name} 的模块不属于依赖 {dependency.Name}。");
-                Add(dependency.Name, false, dependency.Plugin);
+                Add(dependency, false, dependency.Plugin);
                 if (visited.Add(PackageKey(dependency))) pending.Enqueue(dependency);
             }
+        }
+        foreach (var source in result)
+        {
+            if (!ReferenceEquals(MasComponents.FindTarget(source.Package.Name), source.Package))
+                throw new InvalidOperationException("MAS 组件清单在准备期间已刷新，请重新派发任务。");
         }
         return result;
 
         static string PackageKey(MasComponents.Package package) =>
             package.Name + "\0" + package.Plugin.Hash;
+    }
+
+    private static RemoteManifestSnapshot CaptureRemoteManifest(
+        MasComponents.Package targetPackage,
+        IReadOnlyList<(string PackageName, bool Runtime, MasComponents.Asset Asset)> sources)
+    {
+        if (!ReferenceEquals(MasComponents.FindTarget(targetPackage.Name), targetPackage))
+            throw RefreshedManifest();
+        var packages = new List<MasComponents.Package> { targetPackage };
+        foreach (var source in sources)
+        {
+            var current = MasComponents.FindTarget(source.PackageName);
+            if (current is null)
+                throw RefreshedManifest();
+            var expected = source.Runtime ? current.Runtime : current.Plugin;
+            if (!Equals(expected, source.Asset))
+                throw RefreshedManifest();
+            if (!packages.Any(package => ReferenceEquals(package, current)))
+                packages.Add(current);
+        }
+        return new RemoteManifestSnapshot(targetPackage, packages);
+    }
+
+    private static void RequireRemoteManifestCurrent(RemoteManifestSnapshot manifest)
+    {
+        var current = MasComponents.FindTarget(manifest.Root.Name);
+        if (!ReferenceEquals(current, manifest.Root))
+            throw RefreshedManifest();
+        MasComponents.RequireRemoteCompatible(current);
+        foreach (var package in manifest.Packages)
+        {
+            if (!ReferenceEquals(MasComponents.FindTarget(package.Name), package))
+                throw RefreshedManifest();
+        }
+    }
+
+    private static InvalidOperationException RefreshedManifest() =>
+        new("MAS 组件清单在派发前已刷新，请重新派发任务。");
+
+    private void RequireMasInheritAdminCapability(string? generation, MasComponents.Package? package)
+    {
+        if (package is not { InheritAdmin: true }) return;
+        var rejection = _server.DescribeMasInheritAdminRejection(generation);
+        if (rejection.Length > 0) throw new InvalidOperationException(rejection);
     }
 
     private static bool ServiceModuleBelongs(string moduleSpec, string packageModule)
@@ -436,12 +511,14 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                 token.ThrowIfCancellationRequested();
                 if (!_server.IsCurrentGeneration(generation))
                     throw new IOException("目标代理连接已变更，取消跨机 MAS 执行。");
+                RequireRemoteManifestCurrent(run.Manifest);
                 var zip = Path.Combine(Path.GetTempPath(), $"yomori-mas-asset-{Guid.NewGuid():N}.zip");
                 try
                 {
                     await MasComponents.DownloadTrustedAssetAsync(plan.PackageName, plan.Runtime, zip, Network, token)
                         .ConfigureAwait(false);
                     token.ThrowIfCancellationRequested();
+                    RequireRemoteManifestCurrent(run.Manifest);
                     await using var file = new FileStream(zip, FileMode.Open, FileAccess.Read, FileShare.Read,
                         64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
                     await plan.Upload.UploadAsync(file, token).ConfigureAwait(false);

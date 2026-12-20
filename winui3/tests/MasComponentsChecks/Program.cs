@@ -185,6 +185,14 @@ static JsonObject Manifest(string tag, string sdk, JsonObject runtime, JsonObjec
     return root;
 }
 
+static JsonObject EmbeddedManifest()
+{
+    using var stream = typeof(MasComponents).Assembly.GetManifestResourceStream("Yomori.MasComponents") ??
+        throw new InvalidOperationException("embedded MAS manifest resource missing");
+    return JsonNode.Parse(stream) as JsonObject ??
+        throw new InvalidOperationException("embedded MAS manifest is not an object");
+}
+
 static async Task<int> RefreshAsync(JsonObject manifest, bool redirect = false, string? redirectLocation = null)
 {
     var bytes = JsonSerializer.SerializeToUtf8Bytes(manifest);
@@ -611,6 +619,217 @@ try
         "when every installed version has a damaged dependency execution still fails clearly");
     File.WriteAllText(dependencyV1Marker, dependencyHash);
     File.WriteAllText(dependencyV2Marker, dependencyHash2);
+
+    var isolatedRoot = Path.Combine(root, "isolated");
+    var runtimeRoot = Path.Combine(isolatedRoot, "runtime-recovery");
+    Directory.CreateDirectory(runtimeRoot);
+    MasComponents.ComponentRoot = runtimeRoot;
+    MasComponents.ResetCatalogForTests();
+
+    const string EmbeddedDependencyHash =
+        "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    var alternateRuntimeHash = new string('c', 64);
+    var alternateRuntime = Path.Combine(runtimeRoot, "mas-runtime", alternateRuntimeHash);
+    Directory.CreateDirectory(alternateRuntime);
+    File.WriteAllText(Path.Combine(alternateRuntime, "python.exe"), "old runtime");
+    File.WriteAllText(Path.Combine(alternateRuntime, ".ready"), alternateRuntimeHash);
+    var embeddedPlugin = Path.Combine(runtimeRoot, DependencyPackage, EmbeddedDependencyHash);
+    Directory.CreateDirectory(Path.Combine(embeddedPlugin, "src", "sample_dependency"));
+    File.WriteAllText(Path.Combine(embeddedPlugin, "src", "sample_dependency", "__init__.py"), "# plugin");
+    File.WriteAllText(Path.Combine(embeddedPlugin, ".ready"), EmbeddedDependencyHash);
+    File.WriteAllText(Path.Combine(embeddedPlugin, ".component.json"), new JsonObject
+    {
+        ["version"] = "0.9.0",
+        ["module"] = "sample_dependency",
+        ["script_type"] = "",
+        ["entry"] = "src/sample_dependency/__init__.py",
+        ["bytes"] = 1024,
+        ["runtime_sha256"] = alternateRuntimeHash,
+        ["runtime_bytes"] = RuntimeBytes,
+    }.ToJsonString());
+    var rejectedOldRuntime = MasComponents.Find(DependencyPackage);
+    Check(rejectedOldRuntime is { Ready: false } &&
+          rejectedOldRuntime.Runtime.Hash == RuntimeHash &&
+          rejectedOldRuntime.Plugin.Hash == EmbeddedDependencyHash,
+        "installed component with a non-current runtime is not reused");
+
+    var compatibleRuntime = Path.Combine(runtimeRoot, "mas-runtime", RuntimeHash);
+    Directory.CreateDirectory(compatibleRuntime);
+    File.WriteAllText(Path.Combine(compatibleRuntime, "python.exe"), "fixed runtime");
+    File.WriteAllText(Path.Combine(compatibleRuntime, ".ready"), RuntimeHash);
+    Directory.Delete(embeddedPlugin, recursive: true);
+    var compatiblePluginHash = new string('7', 64);
+    var compatiblePlugin = Path.Combine(runtimeRoot, DependencyPackage, compatiblePluginHash);
+    Directory.CreateDirectory(Path.Combine(compatiblePlugin, "src", "sample_dependency"));
+    File.WriteAllText(Path.Combine(compatiblePlugin, "src", "sample_dependency", "__init__.py"), "# old compatible");
+    File.WriteAllText(Path.Combine(compatiblePlugin, ".ready"), compatiblePluginHash);
+    File.WriteAllText(Path.Combine(compatiblePlugin, ".component.json"), new JsonObject
+    {
+        ["version"] = "0.8.0",
+        ["module"] = "sample_dependency",
+        ["script_type"] = "",
+        ["entry"] = "src/sample_dependency/__init__.py",
+        ["bytes"] = 900,
+        ["runtime_sha256"] = RuntimeHash,
+        ["runtime_bytes"] = RuntimeBytes,
+    }.ToJsonString());
+    var compatibleFallback = MasComponents.Find(DependencyPackage);
+    Check(compatibleFallback is { Ready: true, Version: "0.8.0" } &&
+          compatibleFallback.Plugin.Hash == compatiblePluginHash &&
+          compatibleFallback.Runtime.Hash == RuntimeHash,
+        "older compatible plugin with the pinned runtime remains reusable offline");
+
+    var interruptedPrevious = Path.Combine(runtimeRoot, DependencyPackage,
+        $".{compatiblePluginHash}.previous-interrupted");
+    Directory.Move(compatiblePlugin, interruptedPrevious);
+    var recoveredInterrupted = MasComponents.Find(DependencyPackage);
+    Check(recoveredInterrupted is { Ready: true, Version: "0.8.0" } &&
+          recoveredInterrupted.Plugin.Hash == compatiblePluginHash &&
+          Directory.Exists(compatiblePlugin) && !Directory.Exists(interruptedPrevious),
+        "interrupted activation restores the previous component directory");
+
+    var damagedPrevious = Path.Combine(runtimeRoot, DependencyPackage,
+        $".{compatiblePluginHash}.previous-damaged");
+    Directory.Move(compatiblePlugin, damagedPrevious);
+    Directory.CreateDirectory(compatiblePlugin);
+    File.WriteAllText(Path.Combine(compatiblePlugin, ".ready"), "damaged");
+    var recoveredDamaged = MasComponents.Find(DependencyPackage);
+    Check(recoveredDamaged is { Ready: true, Version: "0.8.0" } &&
+          recoveredDamaged.Plugin.Hash == compatiblePluginHash &&
+          Directory.Exists(compatiblePlugin) && !Directory.Exists(damagedPrevious),
+        "failed activation with a damaged destination restores the prior component");
+
+    var damagedBackupHash = new string('8', 64);
+    var damagedBackupDestination = Path.Combine(runtimeRoot, DependencyPackage, damagedBackupHash);
+    var invalidBackup = Path.Combine(runtimeRoot, DependencyPackage,
+        $".{damagedBackupHash}.previous-invalid");
+    Directory.CreateDirectory(damagedBackupDestination);
+    File.WriteAllText(Path.Combine(damagedBackupDestination, "SENTINEL"), "original destination");
+    File.WriteAllText(Path.Combine(damagedBackupDestination, ".ready"), "damaged");
+    Directory.CreateDirectory(Path.Combine(invalidBackup, "src", "sample_dependency"));
+    File.WriteAllText(Path.Combine(invalidBackup, "src", "sample_dependency", "__init__.py"), "# broken");
+    File.WriteAllText(Path.Combine(invalidBackup, ".ready"), "wrong backup marker");
+    File.WriteAllText(Path.Combine(invalidBackup, "SENTINEL"), "invalid backup");
+    MasComponents.Find(DependencyPackage);
+    Check(File.Exists(Path.Combine(damagedBackupDestination, "SENTINEL")) &&
+          File.ReadAllText(Path.Combine(damagedBackupDestination, "SENTINEL")) == "original destination" &&
+          File.Exists(Path.Combine(invalidBackup, "SENTINEL")),
+        "invalid backup is skipped and leaves an unready destination untouched");
+
+    var mixedBackupHash = new string('9', 64);
+    var mixedDestination = Path.Combine(runtimeRoot, DependencyPackage, mixedBackupHash);
+    var validPrevious = Path.Combine(runtimeRoot, DependencyPackage,
+        $".{mixedBackupHash}.previous-valid");
+    var invalidPrevious = Path.Combine(runtimeRoot, DependencyPackage,
+        $".{mixedBackupHash}.previous-newer-invalid");
+    Directory.CreateDirectory(Path.Combine(mixedDestination, "src", "sample_dependency"));
+    File.WriteAllText(Path.Combine(mixedDestination, "src", "sample_dependency", "__init__.py"), "# valid");
+    File.WriteAllText(Path.Combine(mixedDestination, ".component.json"), new JsonObject
+    {
+        ["version"] = "0.7.0",
+        ["module"] = "sample_dependency",
+        ["script_type"] = "",
+        ["entry"] = "src/sample_dependency/__init__.py",
+        ["bytes"] = 800,
+        ["runtime_sha256"] = RuntimeHash,
+        ["runtime_bytes"] = RuntimeBytes,
+    }.ToJsonString());
+    File.WriteAllText(Path.Combine(mixedDestination, ".ready"), mixedBackupHash);
+    Directory.Move(mixedDestination, validPrevious);
+    File.SetLastWriteTimeUtc(Path.Combine(validPrevious, ".component.json"),
+        new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+    Directory.CreateDirectory(Path.Combine(invalidPrevious, "src", "sample_dependency"));
+    File.WriteAllText(Path.Combine(invalidPrevious, "src", "sample_dependency", "__init__.py"), "# newer invalid");
+    File.WriteAllText(Path.Combine(invalidPrevious, ".component.json"), new JsonObject
+    {
+        ["version"] = "0.6.0",
+        ["module"] = "sample_dependency",
+        ["script_type"] = "",
+        ["entry"] = "src/sample_dependency/__init__.py",
+        ["bytes"] = 700,
+        ["runtime_sha256"] = RuntimeHash,
+        ["runtime_bytes"] = RuntimeBytes,
+    }.ToJsonString());
+    File.SetLastWriteTimeUtc(Path.Combine(invalidPrevious, ".component.json"),
+        new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+    File.WriteAllText(Path.Combine(invalidPrevious, ".ready"), "damaged");
+    MasComponents.Find(DependencyPackage);
+    Check(Directory.Exists(mixedDestination) &&
+          File.ReadAllText(Path.Combine(mixedDestination, ".ready")) == mixedBackupHash &&
+          File.Exists(Path.Combine(mixedDestination, "src", "sample_dependency", "__init__.py")) &&
+          !Directory.Exists(validPrevious) && !Directory.Exists(invalidPrevious),
+        "mixed backups skip the newer invalid copy and restore the valid copy");
+
+    var switchFailureHash = new string('a', 64);
+    var switchDestination = Path.Combine(runtimeRoot, DependencyPackage, switchFailureHash);
+    Directory.CreateDirectory(switchDestination);
+    File.WriteAllText(Path.Combine(switchDestination, "SENTINEL"), "original before switch");
+    File.WriteAllText(Path.Combine(switchDestination, ".ready"), "not ready");
+    var failedTemp = Path.Combine(runtimeRoot, DependencyPackage, Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(Path.Combine(failedTemp, "src", "sample_dependency"));
+    File.WriteAllText(Path.Combine(failedTemp, "src", "sample_dependency", "__init__.py"), "# incomplete");
+    var switchAsset = new MasComponents.Asset(
+        DependencyPackage, switchFailureHash, 600, "src/sample_dependency/__init__.py");
+    ThrowsContains<IOException>(() => MasComponents.ActivateAsset(switchAsset, failedTemp),
+        "组件安装校验失败", "activation verification failure aborts the switch");
+    Check(File.Exists(Path.Combine(switchDestination, "SENTINEL")) &&
+          File.ReadAllText(Path.Combine(switchDestination, "SENTINEL")) == "original before switch" &&
+          !Directory.EnumerateDirectories(Path.GetDirectoryName(switchDestination)!,
+              $".{switchFailureHash}.previous-*").Any(),
+        "failed activation switch restores the original component directory");
+
+    var cacheFailureRoot = Path.Combine(isolatedRoot, "cache-failure");
+    Directory.CreateDirectory(cacheFailureRoot);
+    File.WriteAllText(Path.Combine(cacheFailureRoot, ".catalog"), "not a directory");
+    MasComponents.ComponentRoot = cacheFailureRoot;
+    MasComponents.ResetCatalogForTests();
+    var cacheFailureManifest = EmbeddedManifest();
+    cacheFailureManifest["tag"] = "mas-catalog-v1";
+    await ThrowsContainsAsync<InvalidDataException>(() => RefreshAsync(cacheFailureManifest),
+        "离线缓存写入失败", "catalog cache write failure reports that offline reuse is unavailable");
+    Check(MasComponents.FindTarget(MainPackage)?.Version == "1.0.0",
+        "failed catalog cache write retains the previously validated catalog");
+
+    var compatibilityRoot = Path.Combine(isolatedRoot, "remote-compatibility");
+    Directory.CreateDirectory(compatibilityRoot);
+    MasComponents.ComponentRoot = compatibilityRoot;
+    MasComponents.ResetCatalogForTests();
+    var embeddedTarget = MasComponents.FindTarget(MainPackage) ??
+        throw new InvalidOperationException("embedded target missing");
+    var embeddedAccepted = true;
+    try { MasComponents.RequireRemoteCompatible(embeddedTarget); }
+    catch { embeddedAccepted = false; }
+    Check(embeddedAccepted, "embedded package and dependencies pass remote compatibility");
+
+    var mismatchedPluginManifest = EmbeddedManifest();
+    mismatchedPluginManifest["tag"] = "mas-catalog-v1";
+    var mismatchedPlugin = mismatchedPluginManifest["plugins"]!.AsObject()[MainPackage]!.AsObject();
+    mismatchedPlugin["sha256"] = new string('e', 64);
+    await RefreshAsync(mismatchedPluginManifest);
+    var mismatchedPluginTarget = MasComponents.FindTarget(MainPackage) ??
+        throw new InvalidOperationException("mismatched plugin target missing");
+    ThrowsContains<InvalidOperationException>(
+        () => MasComponents.RequireRemoteCompatible(mismatchedPluginTarget),
+        "插件归档", "remote compatibility rejects a plugin hash not embedded in the build");
+    ThrowsContains<InvalidOperationException>(
+        () => MasComponents.RequireRemoteCompatible(mismatchedPluginTarget),
+        "同一构建", "remote compatibility asks both sides to update to the same build");
+
+    var mismatchedDependencyManifest = EmbeddedManifest();
+    mismatchedDependencyManifest["tag"] = "mas-catalog-v1";
+    var changedDependencyHash = new string('f', 64);
+    var dependencyPlugins = mismatchedDependencyManifest["plugins"]!.AsObject();
+    dependencyPlugins[DependencyPackage]!.AsObject()["sha256"] = changedDependencyHash;
+    dependencyPlugins[MainPackage]!.AsObject()["service_plugins"]!.AsArray()[0]!.AsObject()["plugin_hash"] =
+        changedDependencyHash;
+    mismatchedDependencyManifest["services"]!.AsObject()["sample_dependency"]!.AsObject()["plugin_hash"] =
+        changedDependencyHash;
+    await RefreshAsync(mismatchedDependencyManifest);
+    var mismatchedDependencyTarget = MasComponents.FindTarget(MainPackage) ??
+        throw new InvalidOperationException("mismatched dependency target missing");
+    ThrowsContains<InvalidOperationException>(
+        () => MasComponents.RequireRemoteCompatible(mismatchedDependencyTarget),
+        "sample_dependency", "remote compatibility recursively rejects a changed service dependency");
 }
 finally
 {

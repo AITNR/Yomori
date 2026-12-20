@@ -69,8 +69,14 @@ RUNTIME_PTH = 'Lib\nDLLs\n.\nLib/site-packages\nsdk\nimport site\n'
 RUNTIME_CACHE_SCHEMA = 1
 RUNTIME_CACHE_ARCHIVE = 'mas-runtime.zip'
 RUNTIME_CACHE_METADATA = 'runtime-cache.json'
+ADMIN_POLICY_FILE = 'admin_policy.json'
+ADMIN_POLICY_PATH = HOST_DIR / ADMIN_POLICY_FILE
+POLICY_VERSION = 1
+EXECUTION_PRIVILEGES = {'ordinary', 'inherit-admin'}
+ADMIN_POLICY_FIELDS = {'module', 'script_type', 'repository', 'ref'}
+TREE_HASH_ROOT_MARKERS = {'.ready', '.component.json'}
 RUNTIME_CACHE_RUNTIME_FIELDS = {
-    'entry', 'sdk', 'license', 'source', 'permissions', 'sha256', 'bytes',
+    'entry', 'sdk', 'license', 'source', 'permissions', 'sha256', 'bytes', 'tree_sha256',
 }
 RUNTIME_BASE_PATTERNS = ('python.exe', '*.dll', 'LICENSE.txt')
 RUNTIME_LIB_IGNORED = {'site-packages', 'test', 'idlelib', 'ensurepip'}
@@ -125,10 +131,10 @@ TRUSTED_PLUGINS = [
         'repository': 'https://github.com/AUTO-MAS-Project/AUTO-MAS-Whimbox-Adapter',
         'ref': '515aecf3b5b8ecb228958769bf8af5ab399d5670',
         'display_name': '奇想盒专项',
-        # Backend is forced to run as administrator; Yomori workers use the ordinary user token.
+        'execution_privilege': 'inherit-admin',
         'requires_elevation': True,
         'permissions': [
-            '以当前 Windows 账户的普通权限运行',
+            '沿用目标会话代理已有的管理员权限，不触发 UAC',
             '读写所选奇想盒目录及其自身配置',
             '读写本任务按 Windows 账户、通道和脚本目录隔离的数据目录',
         ],
@@ -138,10 +144,10 @@ TRUSTED_PLUGINS = [
         'repository': 'https://github.com/AUTO-MAS-Project/AUTO-MAS-ZzzOd-Adapter',
         'ref': 'b3da3ef0420c74ebb99ec82b272421670ebf86e4',
         'display_name': '绝区零一条龙专项',
-        # auto_proxy.py / gui_session.py always launch the launcher with elevated=True (UAC).
+        'execution_privilege': 'inherit-admin',
         'requires_elevation': True,
         'permissions': [
-            '以当前 Windows 账户的普通权限运行',
+            '沿用目标会话代理已有的管理员权限，不触发 UAC',
             '读写所选绝区零一条龙目录及其自身配置',
             '读写本任务按 Windows 账户、通道和脚本目录隔离的数据目录',
         ],
@@ -301,6 +307,105 @@ def normalize_repository(value):
     return text.lower()
 
 
+def _load_json_strict(text, label):
+    def object_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f'{label}: duplicate JSON key {key!r}')
+            result[key] = value
+        return result
+    try:
+        return json.loads(text, object_pairs_hook=object_pairs)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f'{label}: invalid JSON') from exc
+
+
+def load_admin_policy(path=None):
+    path = Path(ADMIN_POLICY_PATH if path is None else path)
+    if not path.is_file():
+        raise ValueError(f'Missing admin policy: {path}')
+    raw = _load_json_strict(path.read_text('utf8'), str(path))
+    if not isinstance(raw, dict) or set(raw) != {'version', 'plugins'}:
+        raise ValueError('Admin policy must contain exactly version and plugins')
+    if type(raw['version']) is not int or raw['version'] != POLICY_VERSION:
+        raise ValueError(f'Unsupported admin policy version: {raw["version"]!r}')
+    plugins = raw['plugins']
+    admin_specs = [
+        spec for spec in ALL_PLUGIN_SPECS
+        if spec.get('execution_privilege', 'ordinary') == 'inherit-admin'
+    ]
+    if not isinstance(plugins, dict) or len(plugins) != len(admin_specs):
+        raise ValueError('Admin policy plugin table must cover the fixed admin identities')
+    specs_by_origin = {}
+    for spec in admin_specs:
+        origin = (spec['repository'], spec['ref'])
+        if origin in specs_by_origin:
+            raise ValueError(f'Duplicate pinned admin identity: {origin}')
+        specs_by_origin[origin] = spec
+    normalized = {}
+    seen_modules = set()
+    seen_script_types = set()
+    seen_repositories = set()
+    seen_refs = set()
+    for name, entry in plugins.items():
+        if not isinstance(name, str) or not PACKAGE_NAME.fullmatch(name):
+            raise ValueError(f'Invalid admin policy package name: {name!r}')
+        if not isinstance(entry, dict) or set(entry) != ADMIN_POLICY_FIELDS:
+            raise ValueError(f'{name}: admin policy entry must contain exactly {sorted(ADMIN_POLICY_FIELDS)}')
+        module = entry['module']
+        script_type = entry['script_type']
+        repository = entry['repository']
+        ref = entry['ref']
+        if not isinstance(module, str) or not MODULE_NAME.fullmatch(module):
+            raise ValueError(f'{name}: invalid admin policy module')
+        if not isinstance(script_type, str) or not script_type or script_type != script_type.strip() or \
+                len(script_type) > 80 or any(ord(ch) < 32 or ord(ch) == 127 for ch in script_type):
+            raise ValueError(f'{name}: invalid admin policy script type')
+        if not isinstance(repository, str) or not REPOSITORY.fullmatch(repository) or \
+                repository.lower().endswith('.git'):
+            raise ValueError(f'{name}: invalid admin policy repository')
+        if not isinstance(ref, str) or not re.fullmatch(r'[0-9a-f]{40}', ref):
+            raise ValueError(f'{name}: invalid admin policy commit')
+        if module in seen_modules or script_type in seen_script_types or \
+                repository in seen_repositories or ref in seen_refs:
+            raise ValueError(f'{name}: duplicate admin policy identity')
+        origin = (repository, ref)
+        if origin not in specs_by_origin:
+            raise ValueError(f'{name}: admin policy does not match a pinned admin plugin')
+        seen_modules.add(module)
+        seen_script_types.add(script_type)
+        seen_repositories.add(repository)
+        seen_refs.add(ref)
+        normalized[name] = {
+            'module': module,
+            'script_type': script_type,
+            'repository': repository,
+            'ref': ref,
+        }
+    if {(entry['repository'], entry['ref']) for entry in normalized.values()} != set(specs_by_origin):
+        raise ValueError('Admin policy does not cover exactly the pinned admin identities')
+    return {'version': raw['version'], 'plugins': normalized}
+
+
+def _resolve_execution_privilege(name, module, script_type, spec, policy):
+    expected = spec.get('execution_privilege', 'ordinary')
+    if expected not in EXECUTION_PRIVILEGES:
+        raise ValueError(f'{name}: invalid pinned execution privilege {expected!r}')
+    entry = policy['plugins'].get(name)
+    if expected == 'inherit-admin':
+        if entry is None:
+            raise ValueError(f'{name}: package is not a pinned inherit-admin identity')
+        if entry['repository'] != spec['repository'] or entry['ref'] != spec['ref']:
+            raise ValueError(f'{name}: admin policy repository or commit does not match pinned plugin')
+        if entry['module'] != module or entry['script_type'] != script_type:
+            raise ValueError(f'{name}: admin policy module or script type does not match plugin declaration')
+        return 'inherit-admin'
+    if entry is not None:
+        raise ValueError(f'{name}: ordinary package cannot claim an inherit-admin identity')
+    return 'ordinary'
+
+
 def verify_trusted_checkout(source, spec):
     if not source.is_dir():
         raise ValueError(f"Missing trusted plugin checkout: {source}")
@@ -326,23 +431,75 @@ def package(source, name):
     path = OUT / f'{name}.zip'
     with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED, compresslevel=4) as archive:
         for file in sorted(source.rglob('*')):
-            if file.is_file() and not set(file.parts).intersection({'.git', '__pycache__', '.venv'}):
-                # Checkout times differ on every runner. The archive hash is also the install key.
-                entry = zipfile.ZipInfo(file.relative_to(source).as_posix())
-                entry.compress_type = zipfile.ZIP_DEFLATED
-                entry.create_system = 0
-                entry.external_attr = 0x20
-                with file.open('rb') as src, archive.open(entry, 'w') as dest:
-                    shutil.copyfileobj(src, dest, length=1024 * 1024)
+            if not file.is_file():
+                continue
+            relative = file.relative_to(source)
+            if set(relative.parts).intersection({'.git', '__pycache__', '.venv'}):
+                continue
+            if len(relative.parts) == 1 and relative.name in TREE_HASH_ROOT_MARKERS:
+                continue
+            # Checkout times differ on every runner. The archive hash is also the install key.
+            entry = zipfile.ZipInfo(relative.as_posix())
+            entry.compress_type = zipfile.ZIP_DEFLATED
+            entry.create_system = 0
+            entry.external_attr = 0x20
+            with file.open('rb') as src, archive.open(entry, 'w') as dest:
+                shutil.copyfileobj(src, dest, length=1024 * 1024)
     with path.open('rb') as stream:
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
     print(name, path.stat().st_size, digest)
-    return {'sha256': digest, 'bytes': path.stat().st_size}
+    return {
+        'sha256': digest,
+        'bytes': path.stat().st_size,
+        'tree_sha256': _tree_sha256_zip(path),
+    }
 
 
 def _sha256_file(path):
     with Path(path).open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def _tree_sha256_entries(entries):
+    prepared = []
+    for path, digest in entries:
+        if not isinstance(path, str) or not isinstance(digest, str) or \
+                not re.fullmatch(r'[0-9a-f]{64}', digest):
+            raise ValueError(f'Invalid tree hash entry: {path!r}')
+        normalized = path.replace('\\', '/')
+        if normalized in TREE_HASH_ROOT_MARKERS:
+            continue
+        prepared.append((normalized.encode('utf8'), normalized, digest))
+    prepared.sort(key=lambda item: item[0])
+    payload = b''.join(
+        f'{digest}  {path}\n'.encode('utf8')
+        for _, path, digest in prepared
+    )
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _tree_sha256_zip(path):
+    path = Path(path)
+    entries = []
+    seen = set()
+    with zipfile.ZipFile(path) as archive:
+        for info in archive.infolist():
+            if info.is_dir():
+                continue
+            name = info.filename
+            _verify_zip_name(name)
+            normalized = name.replace('\\', '/')
+            if normalized in seen:
+                raise ValueError(f'Duplicate archive entry: {path}:{name}')
+            seen.add(normalized)
+            if normalized in TREE_HASH_ROOT_MARKERS:
+                continue
+            digest = hashlib.sha256()
+            with archive.open(info) as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                    digest.update(chunk)
+            entries.append((normalized, digest.hexdigest()))
+    return _tree_sha256_entries(entries)
 
 
 def _is_runtime_temp_name(name):
@@ -425,6 +582,10 @@ def _host_runtime_files(host_dir):
     if not editor_fields.is_file():
         raise ValueError(f'Missing packaging helper: {editor_fields}')
     found[editor_fields.name] = editor_fields
+    admin_policy = host_dir / ADMIN_POLICY_FILE
+    if not admin_policy.is_file():
+        raise ValueError(f'Missing admin policy: {admin_policy}')
+    found[admin_policy.name] = admin_policy
     return sorted(found.items())
 
 
@@ -1428,9 +1589,10 @@ def _parse_plugin_declaration(index):
     return common
 
 
-def inspect_plugin(source, spec, sdk, mas_root):
+def inspect_plugin(source, spec, sdk, mas_root, policy=None):
     source = Path(source)
     mas_root = Path(mas_root)
+    policy = load_admin_policy() if policy is None else policy
     pyproject = tomllib.loads((source / 'pyproject.toml').read_text('utf8'))
     project = pyproject.get('project')
     if not isinstance(project, dict):
@@ -1497,12 +1659,17 @@ def inspect_plugin(source, spec, sdk, mas_root):
     editor = _editor_metadata(decl, module_root, mas_root) if is_script else None
 
     display_name = _read_readme_display_name(source) or spec['display_name']
+    execution_privilege = _resolve_execution_privilege(
+        name, module, decl['script_type'], spec, policy)
+    if execution_privilege == 'inherit-admin':
+        repository = policy['plugins'][name]['repository']
     requires_elevation = bool(spec.get('requires_elevation', False))
+    blocked_by_elevation = requires_elevation and execution_privilege != 'inherit-admin'
     declared_supports_execution = bool(decl['declared_supports_execution'])
-    supports_execution = declared_supports_execution and not requires_elevation
-    supports_main_execution = is_script and not requires_elevation
+    supports_execution = declared_supports_execution and not blocked_by_elevation
+    supports_main_execution = is_script and not blocked_by_elevation
     permissions = list(spec['permissions'])
-    if requires_elevation:
+    if blocked_by_elevation:
         permissions.append(ELEVATION_NOTE)
     elif is_script and not supports_execution:
         permissions.append(MAIN_SESSION_ONLY_NOTE)
@@ -1520,6 +1687,8 @@ def inspect_plugin(source, spec, sdk, mas_root):
         'supported_modes': decl['supported_modes'],
         'declared_supports_execution': declared_supports_execution,
         'requires_elevation': requires_elevation,
+        'execution_privilege': execution_privilege,
+        'policy_version': policy['version'],
         'supports_execution': supports_execution,
         'supports_main_execution': supports_main_execution,
         'dependencies': dependencies,
@@ -1560,6 +1729,8 @@ def _build_service_catalog(plugins, analyses, tag):
         for service in info['_provides_services']:
             if service in providers:
                 raise ValueError(f'Duplicate service provider {service}: {providers[service]} / {name}')
+            if info.get('execution_privilege', 'ordinary') == 'inherit-admin' or info['requires_elevation']:
+                raise ValueError(f'Admin or elevated plugin {name} cannot provide services')
             providers[service] = name
     package_order = list(plugins)
     for name in package_order:
@@ -1574,8 +1745,8 @@ def _build_service_catalog(plugins, analyses, tag):
             info = analyses[provider_name]
             if info['_kind'] == 'game':
                 return
-            if info['requires_elevation']:
-                raise ValueError(f'Service dependency {provider_name} requires elevation')
+            if info.get('execution_privilege', 'ordinary') == 'inherit-admin' or info['requires_elevation']:
+                raise ValueError(f'Service dependency {provider_name} requires admin inheritance or elevation')
             visiting.add(provider_name)
             for service_name in info['_requires']:
                 provider = providers.get(service_name)
@@ -1591,6 +1762,8 @@ def _build_service_catalog(plugins, analyses, tag):
                 visit(provider, 'before')
 
         provided_services = set(root_info['_provides_services'])
+        if root_info.get('execution_privilege', 'ordinary') == 'inherit-admin' and ordered:
+            raise ValueError(f'Admin plugin {name} cannot load service plugins')
         grown = bool(provided_services)
         while grown:
             grown = False
@@ -1611,8 +1784,8 @@ def _build_service_catalog(plugins, analyses, tag):
                     if provider is not None and provider not in visited:
                         visit(provider, 'after')
                 if other not in visited:
-                    if info['requires_elevation']:
-                        raise ValueError(f'Service dependency {other} requires elevation')
+                    if info.get('execution_privilege', 'ordinary') == 'inherit-admin' or info['requires_elevation']:
+                        raise ValueError(f'Service dependency {other} requires admin inheritance or elevation')
                     visited.add(other)
                     ordered.append((other, 'after'))
                     provided_services.update(provides)
@@ -1678,9 +1851,17 @@ def _reused_runtime(zip_path, manifest_path, sdk, expected_source=None):
     target = OUT / 'mas-runtime.zip'
     shutil.copy2(zip_path, target)
     _verify_archive(target, sha256, byte_count, ['python.exe'])
+    actual_tree = _tree_sha256_zip(target)
+    declared_tree = runtime.get('tree_sha256')
+    if declared_tree is not None:
+        if not isinstance(declared_tree, str) or not re.fullmatch(r'[0-9a-f]{64}', declared_tree):
+            raise ValueError('Reused runtime tree_sha256 is invalid')
+        if declared_tree != actual_tree:
+            raise ValueError('Reused runtime tree_sha256 does not match archive contents')
     result = dict(runtime)
     result['sdk'] = sdk
     result['entry'] = 'python.exe'
+    result['tree_sha256'] = actual_tree
     result['display_name'] = result.get('display_name') or '私有 Python 和 MAS SDK'
     return result
 
@@ -1755,8 +1936,11 @@ def _runtime_cache_record(runtime, sdk, expected_source):
         raise ValueError('Runtime cache permissions mismatch')
     sha256 = runtime['sha256']
     byte_count = runtime['bytes']
+    tree_sha256 = runtime['tree_sha256']
     if not isinstance(sha256, str) or not re.fullmatch(r'[0-9a-f]{64}', sha256):
         raise ValueError('Runtime cache sha256 invalid')
+    if not isinstance(tree_sha256, str) or not re.fullmatch(r'[0-9a-f]{64}', tree_sha256):
+        raise ValueError('Runtime cache tree_sha256 invalid')
     if type(byte_count) is not int or byte_count <= 0 or byte_count > MAX_ARCHIVE_BYTES:
         raise ValueError('Runtime cache bytes invalid')
     return {
@@ -1767,6 +1951,7 @@ def _runtime_cache_record(runtime, sdk, expected_source):
         'permissions': list(runtime['permissions']),
         'sha256': sha256,
         'bytes': byte_count,
+        'tree_sha256': tree_sha256,
     }
 
 
@@ -1793,6 +1978,8 @@ def _cached_runtime(cache_dir, identity, sdk, expected_source):
             raise ValueError('runtime cache inputs mismatch')
         runtime = _runtime_cache_record(metadata['runtime'], sdk, expected_source)
         _verify_archive(archive, runtime['sha256'], runtime['bytes'], ['python.exe'])
+        if _tree_sha256_zip(archive) != runtime['tree_sha256']:
+            raise ValueError('runtime cache tree hash mismatch')
         target = OUT / RUNTIME_CACHE_ARCHIVE
         _atomic_copy_file(archive, target)
         _verify_archive(target, runtime['sha256'], runtime['bytes'], ['python.exe'])
@@ -1811,6 +1998,8 @@ def _write_runtime_cache(cache_dir, identity, runtime):
         runtime.get('sdk'), runtime.get('source'))
     archive = OUT / RUNTIME_CACHE_ARCHIVE
     _verify_archive(archive, record['sha256'], record['bytes'], ['python.exe'])
+    if _tree_sha256_zip(archive) != record['tree_sha256']:
+        raise ValueError('Runtime cache tree hash mismatch')
     cache_dir.mkdir(parents=True, exist_ok=True)
     _atomic_copy_file(archive, cache_dir / RUNTIME_CACHE_ARCHIVE)
     metadata = {
@@ -1894,6 +2083,7 @@ def build(tag='unpublished', reuse_runtime_zip=None, reuse_runtime_manifest=None
             raise ValueError('--runtime-cache-dir must not be empty')
         if reuse_runtime_zip:
             raise ValueError('--runtime-cache-dir cannot be combined with runtime reuse')
+    policy = load_admin_policy()
     OUT.mkdir()
     sdk = tomllib.loads((MAS / 'plugins/auto_mas_core/pyproject.toml').read_text('utf8'))['project']['version']
     mas_project = tomllib.loads((MAS / 'pyproject.toml').read_text('utf8'))['project']
@@ -1906,7 +2096,7 @@ def build(tag='unpublished', reuse_runtime_zip=None, reuse_runtime_manifest=None
     plugins = {}
     for spec in ALL_PLUGIN_SPECS:
         source = _locate_trusted_checkout(spec)
-        info = inspect_plugin(source, spec, sdk, MAS)
+        info = inspect_plugin(source, spec, sdk, MAS, policy)
         project = tomllib.loads((source / 'pyproject.toml').read_text('utf8'))['project']
         name = project['name']
         if name in plugins:
@@ -1918,8 +2108,15 @@ def build(tag='unpublished', reuse_runtime_zip=None, reuse_runtime_manifest=None
         print('Plugin', name, 'kind=' + info['_kind'], 'module=' + info['module'],
               'script_type=' + info['script_type'],
               'modes=' + ','.join(info['supported_modes']),
+              'privilege=' + info['execution_privilege'],
               'supports_execution=' + str(info['supports_execution']).lower(),
               'supports_main_execution=' + str(info['supports_main_execution']).lower())
+    admin_packages = {
+        name for name, info in analyses.items()
+        if info['execution_privilege'] == 'inherit-admin'
+    }
+    if admin_packages != set(policy['plugins']):
+        raise ValueError('Admin policy identities do not match the generated manifest')
     services = _build_service_catalog(plugins, analyses, tag)
     manifest = {
         'schema': 2,
@@ -1996,7 +2193,7 @@ def _manifest_editor_ok(editor, is_script):
     return True
 
 
-def verify_manifest(manifest, assets_dir=None, expected_tag=None):
+def verify_manifest(manifest, assets_dir=None, expected_tag=None, policy=None):
     if not isinstance(manifest, dict):
         raise ValueError('Manifest must be a JSON object')
     if manifest.get('schema') != 2:
@@ -2009,6 +2206,9 @@ def verify_manifest(manifest, assets_dir=None, expected_tag=None):
     sdk = manifest.get('sdk')
     if not isinstance(sdk, str) or not sdk.strip():
         raise ValueError('Manifest SDK missing')
+    policy = load_admin_policy() if policy is None else policy
+    if policy.get('version') != POLICY_VERSION:
+        raise ValueError('Admin policy version invalid')
     runtime = manifest.get('runtime')
     if not isinstance(runtime, dict):
         raise ValueError('Manifest runtime missing')
@@ -2024,6 +2224,9 @@ def verify_manifest(manifest, assets_dir=None, expected_tag=None):
         raise ValueError('Runtime license missing')
     if not isinstance(runtime.get('source'), str) or not SOURCE_URL.fullmatch(runtime['source']):
         raise ValueError('Runtime source invalid')
+    runtime_tree = runtime.get('tree_sha256')
+    if not isinstance(runtime_tree, str) or not re.fullmatch(r'[0-9a-f]{64}', runtime_tree):
+        raise ValueError('Runtime tree_sha256 invalid')
     runtime_permissions = runtime.get('permissions')
     if not isinstance(runtime_permissions, list) or not runtime_permissions or any(
             not isinstance(item, str) or not item.strip() for item in runtime_permissions):
@@ -2037,7 +2240,8 @@ def verify_manifest(manifest, assets_dir=None, expected_tag=None):
         if not isinstance(name, str) or not PACKAGE_NAME.fullmatch(name) or not isinstance(plugin, dict):
             raise ValueError(f'Invalid plugin entry: {name!r}')
         for key in ('plugin_id', 'display_name', 'version', 'module', 'entry', 'license',
-                    'source', 'repository', 'permissions'):
+                    'source', 'repository', 'permissions', 'tree_sha256',
+                    'execution_privilege', 'policy_version'):
             if key not in plugin:
                 raise ValueError(f'{name}: missing field {key}')
         if not isinstance(plugin['version'], str) or not plugin['version'].strip():
@@ -2054,12 +2258,27 @@ def verify_manifest(manifest, assets_dir=None, expected_tag=None):
             raise ValueError(f'{name}: duplicate pinned plugin source')
         seen_sources.add(plugin['source'])
         spec = pinned[plugin['source']]
+        execution_privilege = _resolve_execution_privilege(
+            name, plugin['module'], plugin.get('script_type') or '', spec, policy)
+        if plugin['execution_privilege'] != execution_privilege:
+            raise ValueError(f'{name}: execution_privilege does not match fixed admin policy')
+        if type(plugin['policy_version']) is not int or plugin['policy_version'] != policy['version']:
+            raise ValueError(f'{name}: policy_version does not match fixed admin policy')
+        if execution_privilege == 'inherit-admin':
+            entry = policy['plugins'][name]
+            if plugin['source'] != f"{entry['repository']}/tree/{entry['ref']}":
+                raise ValueError(f'{name}: admin source does not match fixed policy')
+            if plugin['repository'] != entry['repository']:
+                raise ValueError(f'{name}: admin repository does not match fixed policy')
         if not isinstance(plugin['repository'], str) or not REPOSITORY.fullmatch(plugin['repository']):
             raise ValueError(f'{name}: untrusted repository')
         sha = plugin.get('sha256')
         size = plugin.get('bytes')
+        tree = plugin.get('tree_sha256')
         if not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{64}', sha):
             raise ValueError(f'{name}: invalid sha256')
+        if not isinstance(tree, str) or not re.fullmatch(r'[0-9a-f]{64}', tree):
+            raise ValueError(f'{name}: invalid tree_sha256')
         if not isinstance(size, int) or size <= 0 or size > MAX_ARCHIVE_BYTES:
             raise ValueError(f'{name}: invalid bytes')
         permissions = plugin['permissions']
@@ -2094,23 +2313,24 @@ def verify_manifest(manifest, assets_dir=None, expected_tag=None):
             raise ValueError(f'{name}: capability fields must be booleans')
         if requires_elevation != bool(spec.get('requires_elevation', False)):
             raise ValueError(f'{name}: requires_elevation does not match pinned manifest')
+        blocked_by_elevation = requires_elevation and execution_privilege != 'inherit-admin'
         if not is_script and declared_supports_execution:
             raise ValueError(f'{name}: non-script plugin cannot declare execution support')
         if declared_supports_execution and 'AutoProxy' not in modes:
             raise ValueError(f'{name}: declared execution requires AutoProxy')
-        if supports_execution != (declared_supports_execution and not requires_elevation):
+        if supports_execution != (declared_supports_execution and not blocked_by_elevation):
             raise ValueError(f'{name}: supports_execution does not match verified declaration')
-        if supports_execution and requires_elevation:
-            raise ValueError(f'{name}: elevated plugin cannot support independent execution')
         if supports_execution and 'AutoProxy' not in modes:
             raise ValueError(f'{name}: independent execution requires AutoProxy')
-        if supports_main_execution != (is_script and not requires_elevation):
+        if supports_main_execution != (is_script and not blocked_by_elevation):
             raise ValueError(f'{name}: supports_main_execution does not match verified script declaration')
         if not is_script and (supports_execution or supports_main_execution):
             raise ValueError(f'{name}: non-script plugin cannot support execution')
-        if requires_elevation:
+        if blocked_by_elevation:
             if ELEVATION_NOTE not in permissions:
                 raise ValueError(f'{name}: elevated plugin permission note missing')
+        elif execution_privilege == 'inherit-admin' and ELEVATION_NOTE in permissions:
+            raise ValueError(f'{name}: inherit-admin plugin must not carry elevation-blocked note')
         elif is_script and not supports_execution:
             if MAIN_SESSION_ONLY_NOTE not in permissions:
                 raise ValueError(f'{name}: main-session-only permission note missing')
@@ -2128,6 +2348,12 @@ def verify_manifest(manifest, assets_dir=None, expected_tag=None):
             raise ValueError(f'{name}: invalid editor metadata')
     if seen_sources != set(pinned):
         raise ValueError('Manifest does not contain every pinned official plugin')
+    manifest_admins = {
+        name for name, plugin in plugins.items()
+        if plugin.get('execution_privilege') == 'inherit-admin'
+    }
+    if manifest_admins != set(policy['plugins']):
+        raise ValueError('Manifest admin identities do not match the fixed admin policy')
 
     service_refs = {}
     services = manifest.get('services', {})
@@ -2151,6 +2377,9 @@ def verify_manifest(manifest, assets_dir=None, expected_tag=None):
         digest = entry.get('plugin_hash') or entry.get('hash') or entry.get('sha256')
         if package not in plugins or not isinstance(digest, str) or plugins[package]['sha256'] != digest:
             raise ValueError(f'Root service {alias!r} does not match a trusted plugin hash')
+        if plugins[package].get('execution_privilege') == 'inherit-admin' or \
+                plugins[package]['requires_elevation']:
+            raise ValueError(f'Root service {alias!r} cannot use an admin or elevated plugin')
         service_refs[alias] = (package, digest)
         if package not in service_refs:
             service_refs[package] = (package, digest)
@@ -2160,6 +2389,8 @@ def verify_manifest(manifest, assets_dir=None, expected_tag=None):
             items = []
         if not isinstance(items, list) or len(items) > 64:
             raise ValueError(f'{name}: invalid service_plugins')
+        if items and plugin.get('execution_privilege') == 'inherit-admin':
+            raise ValueError(f'{name}: inherit-admin plugin cannot load service plugins')
         names = set()
         for item in items:
             if not isinstance(item, dict) or set(item) != {
@@ -2187,8 +2418,8 @@ def verify_manifest(manifest, assets_dir=None, expected_tag=None):
             target = plugins[dependency]
             if dependency_hash != target['sha256']:
                 raise ValueError(f'{name}: service dependency hash mismatch')
-            if target['requires_elevation']:
-                raise ValueError(f'{name}: service dependency requires elevation')
+            if target['requires_elevation'] or target.get('execution_privilege') == 'inherit-admin':
+                raise ValueError(f'{name}: service dependency requires admin inheritance or elevation')
             module_root = item['module'].split(':', 1)[0]
             if module_root != target['module'] and not module_root.startswith(target['module'] + '.'):
                 raise ValueError(f'{name}: service module does not belong to dependency')
@@ -2199,10 +2430,14 @@ def verify_manifest(manifest, assets_dir=None, expected_tag=None):
     if assets_dir is not None:
         assets = Path(assets_dir)
         _verify_archive(assets / 'mas-runtime.zip', runtime_sha, runtime_bytes, ['python.exe'])
+        if _tree_sha256_zip(assets / 'mas-runtime.zip') != runtime_tree:
+            raise ValueError('Runtime tree_sha256 does not match archive contents')
         for name, plugin in plugins.items():
             _verify_archive(
                 assets / f'{name}.zip', plugin['sha256'], plugin['bytes'],
                 ['pyproject.toml', plugin['entry']])
+            if _tree_sha256_zip(assets / f'{name}.zip') != plugin['tree_sha256']:
+                raise ValueError(f'{name}: tree_sha256 does not match archive contents')
             with zipfile.ZipFile(assets / f'{name}.zip') as archive:
                 root_names = [info.filename for info in archive.infolist()]
                 if not any(name_.split('/')[-1].upper().startswith('LICENSE') and '/' not in name_.rstrip('/')
@@ -2211,10 +2446,10 @@ def verify_manifest(manifest, assets_dir=None, expected_tag=None):
     return len(plugins)
 
 
-def verify_manifest_file(manifest_path, assets_dir=None, expected_tag=None):
+def verify_manifest_file(manifest_path, assets_dir=None, expected_tag=None, policy=None):
     path = Path(manifest_path)
     manifest = json.loads(path.read_text('utf8'))
-    count = verify_manifest(manifest, assets_dir, expected_tag)
+    count = verify_manifest(manifest, assets_dir, expected_tag, policy)
     print(f'Verified {count} plugins in {path}')
 
 
