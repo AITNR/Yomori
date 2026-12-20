@@ -793,8 +793,9 @@ public sealed partial class TasksPage
                     return root.ToJsonString();
                 }
             }
-            catch (JsonException)
+            catch (JsonException error)
             {
+                FailureLog.Write("mas.profile.fingerprint", error, level: FailureLog.Level.Info);
             }
             return json;
         }
@@ -1403,8 +1404,9 @@ public sealed partial class TasksPage
                     }
                 }
             }
-            catch (JsonException)
+            catch (JsonException error)
             {
+                FailureLog.Write("mas.profile.plans-usage", error, level: FailureLog.Level.Info);
             }
             Profile.SetPlansJson(plansText);
             _plansJsonDirty = false;

@@ -528,8 +528,9 @@ public sealed partial class TasksPage
                             documentOptions: new JsonDocumentOptions { MaxDepth = 64 });
                         return !JsonNode.DeepEquals(parsed, committed);
                     }
-                    catch (JsonException)
+                    catch (JsonException error)
                     {
+                        FailureLog.Write("mas.profile.field-json-dirty", error, level: FailureLog.Level.Info);
                         return true;
                     }
                 }
