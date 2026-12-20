@@ -347,7 +347,9 @@ var claimedAt = new DateTimeOffset(2026, 12, 28, 8, 0, 0, TimeSpan.FromHours(8))
         }, revision), "不同日期可分别 Claim");
 
         var claimed = store.Read();
-        Check(claimed.Runs.Count == 5, "不同日期、时段与通道的占用分别持久化");
+        Check(claimed.Runs.Select(run => run.Token).OrderBy(token => token, StringComparer.Ordinal)
+            .SequenceEqual(new[] { "token-1", "token-3", "token-4", "token-5" }),
+            "不同日期、时段与通道的成功占用完整持久化，拒绝项不落盘");
         Check(claimed.Runs.Any(run => run.Token == "token-1" && run.Status == "claimed"
             && run.ClaimedAt == claimedAt), "Claim 持久化令牌、状态与时间");
         Check(claimed.Revision == revision, "派发登记不递增编辑修订号");
