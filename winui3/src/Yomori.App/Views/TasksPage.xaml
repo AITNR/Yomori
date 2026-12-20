@@ -108,7 +108,7 @@
         </DataTemplate>
     </Page.Resources>
 
-    <Grid Padding="22,8,22,18" ColumnSpacing="16">
+    <Grid x:Name="TaskLayout" Padding="22,8,22,18" ColumnSpacing="16">
         <Grid.ColumnDefinitions>
             <ColumnDefinition x:Name="ChannelColumn" Width="0.29*" MinWidth="220" />
             <ColumnDefinition x:Name="QueueColumn" Width="0.37*" MinWidth="276" />
@@ -921,7 +921,7 @@
 
                         <TextBox x:Name="TaskNameBox" Header="游戏 / 脚本名称" Text="{Binding Name, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                         <StackPanel x:Name="TaskTiming" Spacing="10" Visibility="Collapsed">
-                            <Grid ColumnSpacing="12">
+                            <Grid x:Name="LegacyTaskToggle" ColumnSpacing="12">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
@@ -966,7 +966,7 @@
                         </StackPanel>
 
                         <StackPanel x:Name="SettingsSteps" Visibility="Collapsed" Spacing="10">
-                            <TextBlock Text="子任务沿用父任务的超时设置。返回编排可拖动调整顺序。" TextWrapping="Wrap"
+                            <TextBlock x:Name="SubtaskHint" Text="子任务沿用父任务的超时设置。返回编排可拖动调整顺序。" TextWrapping="Wrap"
                                        Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                             <ItemsControl ItemsSource="{Binding Subtasks}">
                                 <ItemsControl.ItemTemplate>
@@ -1423,8 +1423,12 @@
                                       OnContent="启用" OffContent="关闭"
                                       Toggled="OnSubtaskEditorToggled" />
 
-                        <TextBlock FontSize="12" Opacity="0.6" TextWrapping="Wrap"
+                        <TextBlock x:Name="StepSaveHint" FontSize="12" Opacity="0.6" TextWrapping="Wrap"
                                    Text="最大运行时间、超时处理与完成判断沿用父任务；字段失焦或按 Enter 即时保存。" />
+                        <StackPanel x:Name="LibraryStepControls" Orientation="Horizontal" Spacing="8" Visibility="Collapsed">
+                            <Button Content="上移" Tag="-1" Click="OnMoveLibraryStep"/>
+                            <Button Content="下移" Tag="1" Click="OnMoveLibraryStep"/>
+                        </StackPanel>
 
                         <Button Content="删除这条子任务"
                                 HorizontalAlignment="Left"

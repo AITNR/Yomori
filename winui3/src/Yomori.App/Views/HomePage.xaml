@@ -200,7 +200,7 @@
                         </Grid.ColumnDefinitions>
                         <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
                             <FontIcon Glyph="&#xE768;" FontSize="13" Foreground="#FFFFFFFF" />
-                            <TextBlock Text="一键开始日常"
+                            <TextBlock x:Name="HeroStartLabel" Text="一键开始日常"
                                        FontSize="15"
                                        FontWeight="Bold"
                                        CharacterSpacing="8"
@@ -437,7 +437,7 @@
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
-                            <TextBlock Text="启动软件后自动开跑" FontSize="13" VerticalAlignment="Center"
+                            <TextBlock x:Name="DrawerAutoStartLabel" Text="启动软件后自动开跑" FontSize="13" VerticalAlignment="Center"
                                        Foreground="{ThemeResource YomoriTextPrimaryBrush}" />
                             <ToggleSwitch x:Name="DrawerAutoStartSwitch"
                                           Grid.Column="1" MinWidth="0" OnContent="" OffContent=""
@@ -503,7 +503,7 @@
                             Click="OnOpenTasks">
                         <StackPanel Orientation="Horizontal" Spacing="6">
                             <FontIcon Glyph="&#xE8FD;" FontSize="12" />
-                            <TextBlock Text="完整任务编排" FontSize="12.5" />
+                            <TextBlock x:Name="DrawerTasksLabel" Text="完整任务编排" FontSize="12.5" />
                         </StackPanel>
                     </Button>
                     <Button Grid.Column="1"

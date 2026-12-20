@@ -184,7 +184,7 @@ public sealed partial class HomePage : Page
 
     private void OnHudManageLinkClicked(object sender, RoutedEventArgs e)
     {
-        VM.Navigate(_showingQueueTab ? "tasks" : "channel-mgmt");
+        VM.Navigate(_showingQueueTab ? TaskDestination : "channel-mgmt");
     }
 
     private static readonly SolidColorBrush TransparentBrush = new(Colors.Transparent);
@@ -379,7 +379,15 @@ public sealed partial class HomePage : Page
     {
         HomeQuickTaskRows.Children.Clear();
         DrawerTaskRows.Children.Clear();
+        if (VM.CalendarModeActive)
+        {
+            ShowCalendarTasks();
+            return;
+        }
 
+        HeroStartLabel.Text = "一键开始日常";
+        DrawerTasksLabel.Text = "完整任务编排";
+        ToolTipService.SetToolTip(HeroLaunchButton, "按已启用通道与脚本队列在后台开始执行");
         var resources = Application.Current.Resources;
         var tasks = VM.ScopeTasks.Where(t => !t.IsFinishTask).ToList();
         if (tasks.Count == 0)
@@ -405,6 +413,60 @@ public sealed partial class HomePage : Page
         {
             HomeQuickTaskRows.Children.Add(BuildQuickTaskRow(task, resources, compact: true));
             DrawerTaskRows.Children.Add(BuildQuickTaskRow(task, resources, compact: false));
+        }
+    }
+
+    private string TaskDestination => VM.CalendarModeActive ? "date-orchestration" : "tasks";
+
+    private void ShowCalendarTasks()
+    {
+        HeroStartLabel.Text = DrawerTasksLabel.Text = "查看今日安排";
+        DrawerScopeHeaderText.Text = "今日日历";
+        ToolTipService.SetToolTip(HeroLaunchButton, "查看今天的时段与通道，确认后再启动");
+        try
+        {
+            var doc = VM.CalendarPlans.Read();
+            var today = DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local);
+            var slots = doc.Resolve(today);
+            var count = 0;
+            foreach (var slot in slots)
+            {
+                foreach (var queue in slot.Queues.Where(q => q.Enabled))
+                {
+                    var channel = queue.ChannelId.Length == 0 ? "本地执行" :
+                        VM.Config.Rdp.Channels.FirstOrDefault(x => x.Id == queue.ChannelId)?.DisplayName ?? "通道已移除";
+                    var tasks = queue.Entries.Where(e => e.Enabled && e.TaskId.Length != 0)
+                        .Select(e => doc.Library.FirstOrDefault(t => t.Id == e.TaskId && !t.Archived))
+                        .Where(t => t != null).Select(t => t!.Task.DisplayName).ToArray();
+                    if (tasks.Length == 0) continue;
+                    count += tasks.Length;
+                    var caption = $"{slot.Time ?? "手动"} · {channel}　{string.Join(" → ", tasks)}";
+                    AddRow(caption);
+                }
+            }
+            HeroTaskCountText.Text = DrawerScopeCountText.Text = $"{count} 项安排";
+            if (count == 0) AddRow("今日暂无安排，点击编排");
+        }
+        catch (Exception ex)
+        {
+            FailureLog.Write("home.calendar", ex);
+            HeroTaskCountText.Text = DrawerScopeCountText.Text = "日历读取失败";
+            AddRow("打开今日安排检查");
+        }
+
+        void AddRow(string text)
+        {
+            foreach (var panel in new[] { HomeQuickTaskRows, DrawerTaskRows })
+            {
+                var row = new Button
+                {
+                    Content = new TextBlock { Text = text, TextTrimming = TextTrimming.CharacterEllipsis },
+                    HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left,
+                };
+                ToolTipService.SetToolTip(row, text);
+                row.Click += OnOpenTasks;
+                panel.Children.Add(row);
+            }
         }
     }
 
@@ -620,7 +682,9 @@ public sealed partial class HomePage : Page
         try
         {
             DrawerShutdownSwitch.IsOn = VM.Config.ShutdownAfterDone;
-            DrawerAutoStartSwitch.IsOn = VM.Config.AutoStartTasks;
+            DrawerAutoStartSwitch.IsEnabled = !VM.CalendarModeActive;
+            DrawerAutoStartLabel.Text = VM.CalendarModeActive ? "日历模式下停用旧版自启" : "启动软件后自动开跑";
+            DrawerAutoStartSwitch.IsOn = !VM.CalendarModeActive && VM.Config.AutoStartTasks;
             DrawerTrimRamSwitch.IsOn = VM.Config.TrimWorkingSetOnIdle;
         }
         finally
@@ -652,7 +716,7 @@ public sealed partial class HomePage : Page
 
     // ---------------- 页面导航与壁纸右键菜单 ----------------
 
-    private void OnOpenTasks(object sender, RoutedEventArgs e) => VM.Navigate("tasks");
+    private void OnOpenTasks(object sender, RoutedEventArgs e) => VM.Navigate(TaskDestination);
 
     private void OnOpenStats(object sender, RoutedEventArgs e) => VM.Navigate("stats");
 

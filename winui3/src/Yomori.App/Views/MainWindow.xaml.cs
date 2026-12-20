@@ -155,6 +155,12 @@ public sealed partial class MainWindow : Window
 
         VM.ShutdownPromptRequested += OnShutdownPromptRequested;
         VM.RequestNavigation += (_, tag) => NavigateTo(tag);
+        VM.CalendarStartRequested += () =>
+        {
+            if (ContentFrame.Content is Views.TaskWorkspacePage workspace && _currentTag == "date-orchestration")
+                workspace.GoToday();
+            else NavigateTo("date-orchestration");
+        };
 
         // 会话通道（M4 / 计划书 §8.1）：「会话通道」是**父项**，下面挂子菜单 ——
         //   父项本身        = 只负责展开/收起子菜单，点击**不导航**（否则和子项重复）；
@@ -485,7 +491,7 @@ public sealed partial class MainWindow : Window
         UpdateTitleBarCaptionColors(RootGrid.ActualTheme == ElementTheme.Dark);
     }
 
-    private bool IsPlanPage => string.Equals(_currentTag, "daily-orchestration", StringComparison.Ordinal);
+    private bool IsPlanPage => Views.TaskWorkspacePage.Supports(_currentTag) || _currentTag == "legacy-calendar";
 
     private void SyncHeaderRunVisibility()
     {
@@ -495,6 +501,7 @@ public sealed partial class MainWindow : Window
         HeaderCenterCapsule.Visibility = IsPlanPage && !active ? Visibility.Collapsed : Visibility.Visible;
         HeaderSubpageRunGroup.Visibility = (!home && !IsPlanPage) || active ? Visibility.Visible : Visibility.Collapsed;
         CurrentChannelButton.Visibility = IsPlanPage ? Visibility.Collapsed : Visibility.Visible;
+        HeaderStartLabel.Text = _currentTag == "tasks" ? "运行旧队列" : VM.CalendarModeActive ? "今日安排" : "开始";
         StartButton.Visibility = IsPlanPage || VM.IsRunning ? Visibility.Collapsed : Visibility.Visible;
     }
 
@@ -3064,7 +3071,7 @@ public sealed partial class MainWindow : Window
 
         if (string.Equals(tag, _currentTag, StringComparison.Ordinal))
         {
-            if (!_scriptSettingsTransitionActive && TryGetScriptSettingsDraftTasksPage(out var tasksPage))
+            if (ContentFrame.Content is Views.TasksPage && !_scriptSettingsTransitionActive && TryGetScriptSettingsDraftTasksPage(out var tasksPage))
             {
                 _ = LeaveScriptSettingsWithoutNavigationAsync(tasksPage!);
             }
@@ -3099,6 +3106,12 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (ContentFrame.Content is Views.TaskWorkspacePage workspace && Views.TaskWorkspacePage.Supports(tag))
+        {
+            _ = SwitchWorkspaceAsync(workspace, tag);
+            return;
+        }
+
         if (TryGetScriptSettingsDraftTasksPage(out var tasksPage))
         {
             _ = NavigateToAfterScriptSettingsAsync(tasksPage!, tag, animate);
@@ -3106,6 +3119,30 @@ public sealed partial class MainWindow : Window
         }
 
         NavigateToCore(tag, animate);
+    }
+
+    private async Task SwitchWorkspaceAsync(Views.TaskWorkspacePage workspace, string tag)
+    {
+        _scriptSettingsTransitionActive = true;
+        try
+        {
+            if (await workspace.SwitchPageAsync(tag) && ReferenceEquals(ContentFrame.Content, workspace))
+            {
+                _currentTag = tag;
+                SyncWallpaperVeilAndRunBar();
+                UpdateCurrentChannelButton();
+                SyncToolbarContextualButtons();
+            }
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("task-workspace.navigate", error);
+        }
+        finally
+        {
+            _scriptSettingsTransitionActive = false;
+            RestoreNavigationSelection();
+        }
     }
 
     private static string NormalizeNavigationTag(string tag)
@@ -3156,7 +3193,13 @@ public sealed partial class MainWindow : Window
                     tasksPage.SetNarrowLayout(_isNarrowLayout);
                 }
                 break;
+            case "task-library":
             case "daily-orchestration":
+            case "weekly-orchestration":
+            case "date-orchestration":
+                ContentFrame.Navigate(typeof(Views.TaskWorkspacePage), tag);
+                break;
+            case "legacy-calendar":
                 ContentFrame.Navigate(typeof(Views.DailyOrchestrationPage));
                 break;
             case "stats":
@@ -3347,7 +3390,8 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        VM.Start();
+        if (ContentFrame.Content is Views.TasksPage) VM.StartLegacyTasks();
+        else VM.Start();
     }
 
     private void OnPauseClicked(object sender, RoutedEventArgs e) => VM.Pause();

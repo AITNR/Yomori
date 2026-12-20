@@ -19,6 +19,7 @@
     <Compile Include="McpBrowseChecks.cs" />
     <Compile Include="McpConfigurationChecks.cs" />
     <Compile Include="McpConfigurationRpcChecks.cs" />
+    <Compile Include="McpOrchestrationChecks.cs" />
     <Compile Include="../../src/Yomori.App/Services/LocalMcpAccess.cs" />
     <Compile Include="McpChannelAgentRpcChecks.cs" />
     <Compile Include="..\\..\\src\\Yomori.App\\Services\\YomoriMcpServer.ChannelAgent.cs" />
@@ -27,6 +28,12 @@
     <Compile Include="..\..\src\Yomori.App\Services\McpConfiguration.Layout.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\McpSubtaskMaterial.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\YomoriMcpServer.Configuration.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\YomoriMcpServer.Orchestration.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\McpOrchestrationConfiguration.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\OrchestrationBackup.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\CalendarStore.cs" Link="Production\Services\CalendarStore.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\CalendarPlan.cs" Link="Production\Models\CalendarPlan.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\DailyOrchestration.cs" Link="Production\Models\DailyOrchestration.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ScriptSetup.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ScriptTransferGate.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ScriptPackageInstall.cs" />

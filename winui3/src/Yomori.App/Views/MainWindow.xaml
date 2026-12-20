@@ -136,7 +136,7 @@
                                 Click="OnStartClicked">
                             <StackPanel Orientation="Horizontal" Spacing="5">
                                 <FontIcon Glyph="&#xE768;" FontSize="10" />
-                                <TextBlock Text="开始" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                <TextBlock x:Name="HeaderStartLabel" Text="开始" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
                             </StackPanel>
                         </Button>
 
@@ -389,15 +389,33 @@
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
 
-                <NavigationViewItem Tag="tasks" Content="任务" ToolTipService.ToolTip="任务脚本编排">
+                <NavigationViewItem Tag="task-library" Content="任务设置" ToolTipService.ToolTip="新建任务与脚本设置">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE8FD;" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
 
-                <NavigationViewItem Tag="daily-orchestration" Content="编排" ToolTipService.ToolTip="每日循环、每周循环与指定日期">
+                <NavigationViewItem Tag="daily-orchestration" Content="每日循环" ToolTipService.ToolTip="每天的时段、通道和任务">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE787;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+
+                <NavigationViewItem Tag="weekly-orchestration" Content="每周循环" ToolTipService.ToolTip="按星期设置独立安排">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE8A1;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+
+                <NavigationViewItem Tag="date-orchestration" Content="指定日期" ToolTipService.ToolTip="查看今日安排或指定日期">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE823;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+
+                <NavigationViewItem Tag="tasks" Content="旧版编排" ToolTipService.ToolTip="任务脚本编排（旧版）">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE81C;" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
 

@@ -130,11 +130,11 @@
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                        <TextBlock Text="启动后自动运行队列" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="启动后自动运行" Body="打开 Yomori 后无需手动点击，直接按当前已启用的通道与任务顺序开始执行。" />
+                                        <TextBlock Text="启动后自动运行旧版队列" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
+                                        <yc:HelpTip Title="启动后自动运行" Body="启用日历模式时暂停此设置，保留原有选择。切回旧版启动方式后重新生效。" />
                                     </StackPanel>
                                     <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
-                                                  IsOn="{x:Bind VM.Config.AutoStartTasks, Mode=TwoWay}" />
+                                                  x:Name="LegacyAutoStartSwitch" IsEnabled="{x:Bind LegacyAutoStartAvailable}" IsOn="{x:Bind VM.Config.AutoStartTasks, Mode=TwoWay}" />
                                 </Grid>
                                 <Border Style="{StaticResource YomoriRowDividerStyle}" />
 
@@ -842,7 +842,7 @@
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="配置备份" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="导入覆盖范围" Body="导入任务列表会替换当前队列，开机自启与自动关机等本机偏好保持不变。" />
+                                        <yc:HelpTip Title="导入覆盖范围" Body="此处只导入或导出旧版队列，开机自启与自动关机等本机偏好保持不变。任务库与日历请在任务设置标题旁的下拉菜单中备份或恢复。" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
                                         <Button Content="导出" Click="OnExport" />

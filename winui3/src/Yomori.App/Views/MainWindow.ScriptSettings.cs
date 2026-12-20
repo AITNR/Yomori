@@ -12,9 +12,9 @@ public sealed partial class MainWindow
     private bool _scriptSettingsTransitionActive;
     private bool _restoringNavigationSelection;
 
-    private bool TryGetScriptSettingsDraftTasksPage(out Views.TasksPage? tasksPage)
+    private bool TryGetScriptSettingsDraftTasksPage(out Views.ITaskDraftPage? tasksPage)
     {
-        tasksPage = ContentFrame?.Content as Views.TasksPage;
+        tasksPage = ContentFrame?.Content as Views.ITaskDraftPage;
         return tasksPage is not null && tasksPage.HasScriptSettingsDraft;
     }
 
@@ -31,7 +31,7 @@ public sealed partial class MainWindow
         }
     }
 
-    private async Task<bool> GuardScriptSettingsLeaveAsync(Views.TasksPage tasksPage)
+    private async Task<bool> GuardScriptSettingsLeaveAsync(Views.ITaskDraftPage tasksPage)
     {
         if (_scriptSettingsTransitionActive)
         {
@@ -54,7 +54,7 @@ public sealed partial class MainWindow
         }
     }
 
-    private async Task<bool> GuardScriptSettingsSaveAsync(Views.TasksPage tasksPage)
+    private async Task<bool> GuardScriptSettingsSaveAsync(Views.ITaskDraftPage tasksPage)
     {
         if (_scriptSettingsTransitionActive)
         {
@@ -77,7 +77,7 @@ public sealed partial class MainWindow
         }
     }
 
-    private async Task NavigateToAfterScriptSettingsAsync(Views.TasksPage tasksPage, string tag, bool animate)
+    private async Task NavigateToAfterScriptSettingsAsync(Views.ITaskDraftPage tasksPage, string tag, bool animate)
     {
         if (!await GuardScriptSettingsLeaveAsync(tasksPage)
             || !ReferenceEquals(ContentFrame.Content, tasksPage))
@@ -96,7 +96,7 @@ public sealed partial class MainWindow
         }
     }
 
-    private async Task LeaveScriptSettingsWithoutNavigationAsync(Views.TasksPage tasksPage)
+    private async Task LeaveScriptSettingsWithoutNavigationAsync(Views.ITaskDraftPage tasksPage)
     {
         if (!await GuardScriptSettingsLeaveAsync(tasksPage))
         {
@@ -114,7 +114,7 @@ public sealed partial class MainWindow
         return await GuardScriptSettingsLeaveAsync(tasksPage!);
     }
 
-    private async Task RequestExitAfterScriptSettingsAsync(Views.TasksPage tasksPage, string? diagnosticCorrelation)
+    private async Task RequestExitAfterScriptSettingsAsync(Views.ITaskDraftPage tasksPage, string? diagnosticCorrelation)
     {
         if (!await GuardScriptSettingsLeaveAsync(tasksPage) || _exiting)
         {
@@ -131,7 +131,7 @@ public sealed partial class MainWindow
         }
     }
 
-    private async Task StartAfterSavingScriptSettingsAsync(Views.TasksPage tasksPage, bool updateTrayState = false)
+    private async Task StartAfterSavingScriptSettingsAsync(Views.ITaskDraftPage tasksPage, bool updateTrayState = false)
     {
         if (!await GuardScriptSettingsSaveAsync(tasksPage))
         {
@@ -140,7 +140,8 @@ public sealed partial class MainWindow
 
         try
         {
-            VM.Start();
+            if (!updateTrayState && tasksPage is Views.TasksPage) VM.StartLegacyTasks();
+            else VM.Start();
         }
         catch (Exception error)
         {
@@ -176,7 +177,7 @@ public sealed partial class MainWindow
         _ = SwitchCurrentChannelScopeAfterScriptSettingsAsync(scopeId, tasksPage!);
     }
 
-    private async Task SwitchCurrentChannelScopeAfterScriptSettingsAsync(string scopeId, Views.TasksPage tasksPage)
+    private async Task SwitchCurrentChannelScopeAfterScriptSettingsAsync(string scopeId, Views.ITaskDraftPage tasksPage)
     {
         if (!await GuardScriptSettingsLeaveAsync(tasksPage))
         {
@@ -231,7 +232,7 @@ public sealed partial class MainWindow
         _ = RunScopeStartAsync(scopeId);
     }
 
-    private async Task StartScopeAfterSavingScriptSettingsAsync(string scopeId, Views.TasksPage tasksPage)
+    private async Task StartScopeAfterSavingScriptSettingsAsync(string scopeId, Views.ITaskDraftPage tasksPage)
     {
         if (!await GuardScriptSettingsSaveAsync(tasksPage))
         {

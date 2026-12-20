@@ -1,0 +1,1154 @@
+using Yomori.Models;
+using Yomori.Services;
+
+var assertions = 0;
+
+void Check(bool condition, string name)
+{
+    if (!condition) throw new InvalidOperationException(name);
+    assertions++;
+    Console.WriteLine($"PASS {name}");
+}
+
+T Expect<T>(Action action, string name) where T : Exception
+{
+    try
+    {
+        action();
+    }
+    catch (Exception error)
+    {
+        if (error is T expected)
+        {
+            assertions++;
+            Console.WriteLine($"PASS {name}");
+            return expected;
+        }
+        throw new InvalidOperationException(
+            $"{name}：期望 {typeof(T).Name}，实际 {error.GetType().Name}：{error.Message}", error);
+    }
+    throw new InvalidOperationException($"{name}：期望抛出 {typeof(T).Name}");
+}
+
+static CalendarSlot Slot(string id, string? time = null, params CalendarQueue[] queues) => new()
+{
+    Id = id,
+    Time = time,
+    Queues = queues.ToList(),
+};
+
+static CalendarQueue MakeQueue(string channelId, params string[] taskIds) => new()
+{
+    ChannelId = channelId,
+    Enabled = true,
+    Finish = "keep",
+    Entries = taskIds.Select(taskId => new CalendarEntry
+    {
+        TaskId = taskId,
+        Enabled = true,
+        WaitSeconds = 0,
+    }).ToList(),
+};
+
+static TaskDefinition Definition(string id, string name) => new()
+{
+    Id = id,
+    Task = new TaskConfig { Name = name, ScriptPath = name + ".exe" },
+    Version = 1,
+};
+
+static CalendarRun Run(
+    string day,
+    string slotId,
+    string channelId,
+    string token,
+    DateTimeOffset claimedAt,
+    string status = "claimed") => new()
+{
+    Day = day,
+    SlotId = slotId,
+    ChannelId = channelId,
+    Token = token,
+    Status = status,
+    ClaimedAt = claimedAt,
+};
+
+static CalendarQueue? FindQueue(CalendarSlot slot, string channelId) =>
+    slot.Queues.SingleOrDefault(queue => string.Equals(queue.ChannelId, channelId, StringComparison.Ordinal));
+
+static string Shape(IEnumerable<CalendarSlot>? slots) =>
+    string.Join("|", (slots ?? Enumerable.Empty<CalendarSlot>()).Select(slot =>
+        $"{slot.Id}@{slot.Time ?? "-"}:" +
+        string.Join(";", (slot.Queues ?? new List<CalendarQueue>()).Select(queue =>
+            $"{queue.ChannelId}[{(queue.Enabled ? "on" : "off")}]=" +
+            string.Join(",", (queue.Entries ?? new List<CalendarEntry>()).Select(entry =>
+                (entry.Enabled ? "" : "!") + entry.TaskId))))));
+
+static string NewTempDir(string label)
+{
+    var directory = Path.Combine(
+        Path.GetTempPath(),
+        "yomori-calendar-v2-" + label + "-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(directory);
+    return directory;
+}
+
+static void DeleteTempDir(string directory)
+{
+    try
+    {
+        if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+    }
+    catch
+    {
+    }
+}
+
+var monday = new DateOnly(2026, 12, 28);
+var tuesday = monday.AddDays(1);
+var wednesday = monday.AddDays(2);
+var thursday = monday.AddDays(3);
+var nextMonday = monday.AddDays(7);
+var laterMonday = monday.AddDays(14);
+var claimedAt = new DateTimeOffset(2026, 12, 28, 8, 0, 0, TimeSpan.FromHours(8));
+
+// 模型解析：指定日期 → 星期 → 每日，显式空列表表示休息。
+{
+    var document = new CalendarDocument
+    {
+        Library =
+        {
+            Definition("task-a", "任务A"),
+            Definition("task-b", "任务B"),
+        },
+        Daily =
+        {
+            Slot("daily-1", "08:00",
+                MakeQueue("", "task-a", "task-b"),
+                MakeQueue("remote", "task-b")),
+            Slot("daily-2", "20:00", MakeQueue("remote", "task-a")),
+        },
+    };
+    document.Week[1] = new List<CalendarSlot>
+    {
+        Slot("tue-1", "21:00", MakeQueue("remote", "task-b")),
+    };
+    document.Week[2] = new List<CalendarSlot>();
+    document.Days["2026-12-28"] = new List<CalendarSlot>
+    {
+        Slot("day-1", "09:00", MakeQueue("", "task-a")),
+    };
+    document.Days["2027-01-04"] = new List<CalendarSlot>();
+
+    Check(document.Resolve(tuesday).Single().Id == "tue-1", "星期覆盖优先于每日规则");
+    Check(document.Resolve(wednesday).Count == 0, "星期显式休息不回落每日规则");
+    Check(document.Resolve(thursday).Select(slot => slot.Id).SequenceEqual(new[] { "daily-1", "daily-2" }),
+        "未设置星期继续继承每日规则");
+    Check(document.Resolve(monday).Single().Id == "day-1", "指定日期覆盖优先于星期规则");
+    Check(document.Resolve(nextMonday).Count == 0, "指定日期显式休息不回落继承");
+    Check(document.Resolve(laterMonday)[0].Id == "daily-1", "单日休息不影响后续同星期日期");
+
+    var thursdaySlots = document.Resolve(thursday);
+    Check(FindQueue(thursdaySlots[0], "")!.Entries.Select(entry => entry.TaskId)
+            .SequenceEqual(new[] { "task-a", "task-b" }),
+        "每日队列顺序保留");
+    Check(FindQueue(thursdaySlots[0], "remote")!.Entries.Select(entry => entry.TaskId)
+            .SequenceEqual(new[] { "task-b" }),
+        "同一任务可跨通道复用");
+    Check(FindQueue(thursdaySlots[1], "remote")!.Entries.Select(entry => entry.TaskId)
+            .SequenceEqual(new[] { "task-a" }),
+        "同一任务可跨时段复用");
+
+    thursdaySlots[0].Queues[0].Entries[0].TaskId = "changed";
+    Check(document.Daily[0].Queues[0].Entries[0].TaskId == "task-a"
+        && document.Resolve(thursday)[0].Queues[0].Entries[0].TaskId == "task-a",
+        "Resolve 返回与文档隔离的副本");
+
+    var copy = document.Copy();
+    copy.Library[0].Task.Name = "改过的库任务";
+    copy.Daily[0].Id = "changed-daily";
+    copy.Week[1][0].Id = "changed-week";
+    copy.Days["2026-12-28"][0].Id = "changed-day";
+    Check(document.Library[0].Task.Name == "任务A"
+        && document.Daily[0].Id == "daily-1"
+        && document.Week[1][0].Id == "tue-1"
+        && document.Days["2026-12-28"][0].Id == "day-1",
+        "Copy 深拷贝任务库与全部日历规则");
+}
+
+// 存储：文件锁、修订号、损坏文件保护与原子替换边界。
+{
+    var directory = NewTempDir("store");
+    try
+    {
+        var path = Path.Combine(directory, "daily_orchestration.v2.json");
+        var store = new CalendarStore(path);
+        var fresh = store.Read();
+        Check(fresh.SchemaVersion == 2 && fresh.Revision == 0 && fresh.Daily.Count == 0
+            && fresh.Week.Count == 0 && fresh.Days.Count == 0 && fresh.Library.Count == 0,
+            "不存在的文件读取为空 V2 文档");
+
+        var initial = new CalendarDocument
+        {
+            Daily =
+            {
+                Slot("daily-1", "08:00", MakeQueue("", "task-a")),
+            },
+        };
+        Check(store.Save(initial, 0), "首次保存接受修订号 0");
+        Check(initial.Revision == 1, "保存回写新修订号");
+        var reopened = new CalendarStore(path).Read();
+        Check(reopened.Revision == 1 && reopened.Daily.Single().Id == "daily-1",
+            "重新打开后读取已保存内容与版本");
+
+        var stale = new CalendarDocument
+        {
+            Daily = { Slot("stale", null, MakeQueue("", "task-a")) },
+        };
+        Check(!store.Save(stale, 0), "旧修订号保存被拒绝");
+        Check(new CalendarStore(path).Read().Daily.Single().Id == "daily-1",
+            "旧修订号保存不覆盖新内容");
+
+        var withRest = new CalendarDocument
+        {
+            Daily = { Slot("daily-1", "08:00", MakeQueue("", "task-a")) },
+        };
+        withRest.Week[2] = new List<CalendarSlot>();
+        withRest.Days["2026-12-31"] = new List<CalendarSlot>();
+        withRest.Days["2027-01-04"] = new List<CalendarSlot>();
+        Check(store.Save(withRest, reopened.Revision), "保存显式休息规则");
+        var restored = new CalendarStore(path).Read();
+        Check(restored.Week.TryGetValue(2, out var wedSlots) && wedSlots.Count == 0
+            && restored.Days.TryGetValue("2026-12-31", out var daySlots) && daySlots.Count == 0
+            && restored.Days.TryGetValue("2027-01-04", out var mondaySlots) && mondaySlots.Count == 0,
+            "休息规则以显式空列表持久化");
+        Check(restored.Resolve(wednesday).Count == 0 && restored.Resolve(thursday).Count == 0
+            && restored.Resolve(nextMonday).Count == 0 && restored.Resolve(tuesday).Count == 1,
+            "重开后休息不会回落继承");
+
+        var conflictBase = restored.Revision;
+        using var saveBarrier = new Barrier(2);
+        async Task<bool> RaceSave(CalendarDocument document)
+        {
+            await Task.Run(() =>
+            {
+                if (!saveBarrier.SignalAndWait(TimeSpan.FromSeconds(10)))
+                    throw new TimeoutException("并发保存未同时开始");
+            });
+            return new CalendarStore(path).Save(document, conflictBase);
+        }
+        var leftSave = new CalendarDocument { Daily = { Slot("left") } };
+        var rightSave = new CalendarDocument { Daily = { Slot("right") } };
+        var saveResults = await Task.WhenAll(RaceSave(leftSave), RaceSave(rightSave));
+        var savedAfterRace = new CalendarStore(path).Read();
+        Check(saveResults.Count(result => result) == 1, "文件锁保证同一修订号只有一个并发保存成功");
+        Check(savedAfterRace.Revision == conflictBase + 1
+            && (savedAfterRace.Daily.Single().Id is "left" or "right"),
+            "并发保存后落盘内容来自唯一成功者");
+
+        File.WriteAllText(path, "{ invalid");
+        var broken = new CalendarStore(path);
+        Expect<System.Text.Json.JsonException>(() => broken.Read(), "损坏 JSON 读取失败");
+        Expect<System.Text.Json.JsonException>(
+            () => broken.Save(new CalendarDocument(), 0), "损坏文件时拒绝覆盖保存");
+        Check(File.ReadAllText(path) == "{ invalid", "损坏 JSON 原始内容保持不变");
+
+        var invalidPath = Path.Combine(directory, "invalid.json");
+        var invalidStore = new CalendarStore(invalidPath);
+        Check(invalidStore.Save(new CalendarDocument { Daily = { Slot("ok") } }, 0),
+            "准备有效文档用于非法输入检查");
+        var validBefore = File.ReadAllText(invalidPath);
+        var invalid = new CalendarDocument { Daily = { Slot("bad", "25:99") } };
+        Expect<InvalidDataException>(() => invalidStore.Save(invalid, 1),
+            "非法时段时刻在写入前被拒绝");
+        Check(File.ReadAllText(invalidPath) == validBefore, "非法草稿不覆盖上次有效文件");
+
+        var legacySchemaPath = Path.Combine(directory, "legacy-schema.json");
+        File.WriteAllText(legacySchemaPath, "{\"SchemaVersion\":1,\"Revision\":0}");
+        Expect<InvalidDataException>(() => new CalendarStore(legacySchemaPath).Read(),
+            "旧版本日历文档不会被误当 V2 读取");
+    }
+    finally
+    {
+        DeleteTempDir(directory);
+    }
+}
+
+// Claim：重复登记、跨通道/时段并行、批次回写、并发竞争与迁移通配占用。
+{
+    var directory = NewTempDir("claims");
+    try
+    {
+        var path = Path.Combine(directory, "daily_orchestration.v2.json");
+        var store = new CalendarStore(path);
+        var seed = new CalendarDocument
+        {
+            Daily =
+            {
+                Slot("slot-a", "08:00", MakeQueue("Remote", "task-a")),
+            },
+        };
+        Check(store.Save(seed, 0), "初始化 Claim 测试日历");
+        var revision = store.Read().Revision;
+
+        Check(store.TryClaim(new CalendarRun
+        {
+            Day = "2026-12-28",
+            SlotId = "slot-a",
+            ChannelId = "Remote",
+            Token = "token-1",
+            Status = "claimed",
+            ClaimedAt = claimedAt,
+        }, revision), "首次 Claim 成功");
+        Check(!store.TryClaim(new CalendarRun
+        {
+            Day = "2026-12-28",
+            SlotId = "SLOT-A",
+            ChannelId = "remote",
+            Token = "token-2",
+            Status = "claimed",
+            ClaimedAt = claimedAt,
+        }, revision), "同一日期、时段、通道的重复 Claim 被拒绝（忽略大小写）");
+        Check(!store.TryClaim(new CalendarRun
+        {
+            Day = "2026-12-28",
+            SlotId = "*",
+            ChannelId = "*",
+            Token = "wildcard-after-normal",
+            Status = "legacy",
+            ClaimedAt = claimedAt,
+        }, revision), "已有普通占用时同日不能用通配占用覆盖");
+        Check(store.TryClaim(new CalendarRun
+        {
+            Day = "2026-12-28",
+            SlotId = "slot-a",
+            ChannelId = "",
+            Token = "token-3",
+            Status = "claimed",
+            ClaimedAt = claimedAt,
+        }, revision), "同一时段的不同通道可分别 Claim");
+        Check(store.TryClaim(new CalendarRun
+        {
+            Day = "2026-12-28",
+            SlotId = "slot-b",
+            ChannelId = "Remote",
+            Token = "token-4",
+            Status = "claimed",
+            ClaimedAt = claimedAt,
+        }, revision), "同一通道的不同时段可分别 Claim");
+        Check(store.TryClaim(new CalendarRun
+        {
+            Day = "2026-12-29",
+            SlotId = "slot-a",
+            ChannelId = "Remote",
+            Token = "token-5",
+            Status = "claimed",
+            ClaimedAt = claimedAt,
+        }, revision), "不同日期可分别 Claim");
+
+        var claimed = store.Read();
+        Check(claimed.Runs.Count == 5, "不同日期、时段与通道的占用分别持久化");
+        Check(claimed.Runs.Any(run => run.Token == "token-1" && run.Status == "claimed"
+            && run.ClaimedAt == claimedAt), "Claim 持久化令牌、状态与时间");
+        Check(claimed.Revision == revision, "派发登记不递增编辑修订号");
+
+        store.NoteBatch("token-1", " batch-1 ", "dispatched");
+        var noted = store.Read();
+        var notedRun = noted.Runs.Single(run => run.Token == "token-1");
+        Check(notedRun.BatchId == "batch-1" && notedRun.Status == "dispatched"
+            && noted.Revision == revision, "NoteBatch 更新批次与状态且不改变修订号");
+        Expect<InvalidDataException>(() => store.NoteBatch("missing", "batch", "failed"),
+            "未知占用令牌登记批次被拒绝");
+
+        Check(store.Save(store.Read(), revision), "保存新的编辑版本");
+        var nextRevision = store.Read().Revision;
+        Check(!store.TryClaim(new CalendarRun
+        {
+            Day = "2026-12-30",
+            SlotId = "slot-a",
+            ChannelId = "Remote",
+            Token = "stale-token",
+            ClaimedAt = claimedAt,
+        }, revision), "旧修订号不能登记 Claim");
+
+        Expect<ArgumentException>(() => store.TryClaim(new CalendarRun
+        {
+            Day = "2026/12/30",
+            SlotId = "slot-a",
+            ChannelId = "",
+        }, nextRevision), "无效日期键 Claim 被拒绝");
+        Expect<ArgumentException>(() => store.TryClaim(new CalendarRun
+        {
+            Day = "2026-12-30",
+            SlotId = " ",
+            ChannelId = "",
+        }, nextRevision), "空时段 ID Claim 被拒绝");
+
+        using var claimBarrier = new Barrier(2);
+        async Task<(bool Claimed, CalendarRun Run)> RaceClaim(CalendarRun run)
+        {
+            await Task.Run(() =>
+            {
+                if (!claimBarrier.SignalAndWait(TimeSpan.FromSeconds(10)))
+                    throw new TimeoutException("并发 Claim 未同时开始");
+            });
+            var claimedResult = new CalendarStore(path).TryClaim(run, nextRevision);
+            return (claimedResult, run);
+        }
+        var raceRuns = await Task.WhenAll(
+            RaceClaim(new CalendarRun
+            {
+                Day = "2027-01-01",
+                SlotId = "race-slot",
+                ChannelId = "race-channel",
+                Token = "race-1",
+                Status = "claimed",
+                ClaimedAt = claimedAt,
+            }),
+            RaceClaim(new CalendarRun
+            {
+                Day = "2027-01-01",
+                SlotId = "race-slot",
+                ChannelId = "race-channel",
+                Token = "race-2",
+                Status = "claimed",
+                ClaimedAt = claimedAt,
+            }));
+        var raceWinner = raceRuns.Single(result => result.Claimed).Run;
+        var raced = store.Read().Runs.Where(run => run.Day == "2027-01-01").ToList();
+        Check(raced.Count == 1 && raced[0].Token == raceWinner.Token,
+            "文件锁保证并发重复 Claim 只登记一次");
+
+        var migrationPath = Path.Combine(directory, "migration.json");
+        var migrationStore = new CalendarStore(migrationPath);
+        Check(migrationStore.Save(new CalendarDocument
+        {
+            Daily = { Slot("slot-a", null, MakeQueue("", "task-a")) },
+        }, 0), "初始化迁移测试日历");
+        var migrationRevision = migrationStore.Read().Revision;
+        Check(migrationStore.TryClaim(new CalendarRun
+        {
+            Day = "2026-12-28",
+            SlotId = "slot-a",
+            ChannelId = "",
+            Token = "normal",
+            Status = "dispatched",
+            ClaimedAt = claimedAt,
+        }, migrationRevision), "迁移前旧记录正常 Claim");
+
+        var migrating = migrationStore.Read();
+        migrating.Migrated = true;
+        migrating.Runs.Add(new CalendarRun
+        {
+            Day = "2026-12-29",
+            SlotId = "*",
+            ChannelId = "*",
+            Token = "legacy-day",
+            Status = "legacy",
+            ClaimedAt = claimedAt,
+        });
+        migrating.Runs.Add(new CalendarRun
+        {
+            Day = "2026-12-28",
+            SlotId = "slot-a",
+            ChannelId = "",
+            Token = "duplicate-key",
+            Status = "legacy",
+            ClaimedAt = claimedAt,
+        });
+        var beforeMigration = migrationStore.Read().Revision;
+        Check(migrationStore.Save(migrating, beforeMigration), "迁移保存合并现有与导入派发记录");
+        Check(migrating.Revision == beforeMigration + 1 && migrating.Migrated
+            && migrating.Runs.Count == 2
+            && migrating.Runs.Any(run => run.Token == "legacy-day")
+            && migrating.Runs.All(run => run.Token != "duplicate-key"),
+            "迁移保存后内存 Runs 与迁移标记同步");
+        var migrated = migrationStore.Read();
+        Check(migrated.Migrated && migrated.Revision == beforeMigration + 1,
+            "迁移保存写入迁移标记并递增版本");
+        Check(migrated.Runs.Count == 2
+            && migrated.Runs.Any(run => run.Token == "normal")
+            && migrated.Runs.Any(run => run.Token == "legacy-day")
+            && migrated.Runs.All(run => run.Token != "duplicate-key"),
+            "迁移合并去重并保留旧派发与通配占用");
+        Check(!migrationStore.TryClaim(new CalendarRun
+        {
+            Day = "2026-12-29",
+            SlotId = "new-slot",
+            ChannelId = "remote",
+            Token = "blocked-by-wildcard",
+            ClaimedAt = claimedAt,
+        }, migrated.Revision), "迁移的通配占用阻止同日任何 Claim");
+        Check(migrationStore.TryClaim(new CalendarRun
+        {
+            Day = "2026-12-30",
+            SlotId = "new-slot",
+            ChannelId = "remote",
+            Token = "other-day",
+            ClaimedAt = claimedAt,
+        }, migrated.Revision), "通配占用不影响其他日期");
+
+        var forged = migrationStore.Read();
+        forged.Runs.Add(new CalendarRun
+        {
+            Day = "2026-12-31",
+            SlotId = "forged",
+            ChannelId = "",
+            Token = "forged",
+            ClaimedAt = claimedAt,
+        });
+        Check(migrationStore.Save(forged, forged.Revision), "迁移完成后的普通保存");
+        Check(forged.Runs.All(run => run.Token != "forged"),
+            "普通保存后内存 Runs 丢弃未写入的派发记录");
+        var afterForged = migrationStore.Read();
+        Check(afterForged.Runs.All(run => run.Token != "forged")
+            && afterForged.Runs.Any(run => run.Token == "legacy-day"),
+            "迁移完成后的普通保存不会注入派发记录");
+
+        var editorMigrationPath = Path.Combine(directory, "editor-migration.json");
+        var editorMigrationStore = new CalendarStore(editorMigrationPath);
+        var migrationEditor = new CalendarEditor(editorMigrationStore);
+        migrationEditor.Update(document =>
+        {
+            document.Migrated = true;
+            document.Runs.Add(new CalendarRun
+            {
+                Day = "2026-12-29",
+                SlotId = "*",
+                ChannelId = "*",
+                Token = "editor-legacy",
+                Status = "legacy",
+                ClaimedAt = claimedAt,
+            });
+        });
+        migrationEditor.Save();
+        var editorMigrated = editorMigrationStore.Read();
+        Check(editorMigrated.Migrated
+            && editorMigrated.Runs.Any(run => run.Token == "editor-legacy"),
+            "编辑器保存迁移通配占用");
+        Check(!editorMigrationStore.TryClaim(new CalendarRun
+        {
+            Day = "2026-12-29",
+            SlotId = "slot-a",
+            ChannelId = "remote",
+            Token = "editor-blocked",
+            ClaimedAt = claimedAt,
+        }, editorMigrated.Revision), "编辑器迁移的通配占用阻止同日重复 Claim");
+    }
+    finally
+    {
+        DeleteTempDir(directory);
+    }
+}
+
+// 批量 Claim：单次锁去重、过期批次不写、Token 对应与并发批次。
+{
+    var directory = NewTempDir("claims-many");
+    try
+    {
+        var path = Path.Combine(directory, "daily_orchestration.v2.json");
+        var store = new CalendarStore(path);
+        Check(store.Save(new CalendarDocument
+        {
+            Daily = { Slot("slot-a", "08:00", MakeQueue("Remote", "task-a")) },
+        }, 0), "初始化批量 Claim 日历");
+        var revision = store.Read().Revision;
+        Check(store.TryClaim(Run("2026-12-28", "slot-a", "Remote", "existing", claimedAt), revision),
+            "准备已有 Claim 占用");
+
+        var existingDup = Run("2026-12-28", "SLOT-A", "remote", "dup-existing", claimedAt);
+        var validChannel = Run("2026-12-28", "slot-a", "Local", "valid-channel", claimedAt);
+        var validSlot = Run("2026-12-28", "slot-b", "Remote", "valid-slot", claimedAt);
+        var batchDup = Run("2026-12-28", "SLOT-B", "remote", "dup-batch", claimedAt);
+        var wildcard = Run("2026-12-29", "*", "*", "wildcard", claimedAt, "legacy");
+        var blockedByWildcard = Run("2026-12-29", "slot-a", "Remote", "blocked", claimedAt);
+        var blankToken = Run("2026-12-30", "slot-c", "Remote", "", claimedAt);
+        var batch = new[]
+        {
+            existingDup,
+            validChannel,
+            validSlot,
+            batchDup,
+            wildcard,
+            blockedByWildcard,
+            blankToken,
+        };
+        var before = store.Read().Runs.Count;
+        var claimed = store.TryClaimMany(batch, revision);
+        var after = store.Read();
+        var claimedTokens = claimed.Select(run => run.Token).ToHashSet(StringComparer.Ordinal);
+        Check(blankToken.Token.Length > 0
+            && blankToken.Token != "valid-channel"
+            && blankToken.Token != "valid-slot"
+            && blankToken.Token != "wildcard",
+            "批量 Claim 为空令牌请求生成独立令牌");
+        var expectedTokens = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "valid-channel",
+            "valid-slot",
+            "wildcard",
+            blankToken.Token,
+        };
+        Check(claimed.Count == 4 && claimedTokens.SetEquals(expectedTokens),
+            "批量 Claim 单次锁内去重并返回成功项令牌");
+        Check(!claimedTokens.Contains("dup-existing")
+            && !claimedTokens.Contains("dup-batch")
+            && !claimedTokens.Contains("blocked"),
+            "批量 Claim 不返回已占用、批内重复或被通配阻止的请求");
+        Check(existingDup.Token == "dup-existing"
+            && batchDup.Token == "dup-batch"
+            && blockedByWildcard.Token == "blocked",
+            "批量 Claim 不修改被拒绝请求的令牌");
+        var persistedTokens = after.Runs.Select(run => run.Token).ToHashSet(StringComparer.Ordinal);
+        Check(after.Runs.Count == before + 4
+            && persistedTokens.Count == before + 4
+            && claimedTokens.All(persistedTokens.Contains),
+            "批量 Claim 成功项以 Token 与落盘记录对应");
+        Check(after.Revision == revision, "批量 Claim 不改变编辑修订号");
+
+        Check(store.Save(after, revision), "保存以推进批量 Claim 修订版本");
+        var staleText = File.ReadAllText(path);
+        var staleBatch = new[]
+        {
+            Run("2027-01-02", "slot-x", "remote", "stale-a", claimedAt),
+            Run("2027-01-03", "slot-y", "remote", "stale-b", claimedAt),
+        };
+        var staleClaimed = store.TryClaimMany(staleBatch, revision);
+        Check(staleClaimed.Count == 0
+            && File.ReadAllText(path) == staleText
+            && new CalendarStore(path).Read().Runs.All(run =>
+                run.Token != "stale-a" && run.Token != "stale-b"),
+            "过期修订号的批量 Claim 不写入任何记录");
+
+        var currentRevision = new CalendarStore(path).Read().Revision;
+        var invalidBefore = File.ReadAllText(path);
+        var invalidBatch = new[]
+        {
+            Run("2027-01-04", "slot-x", "remote", "must-not-write", claimedAt),
+            Run("2027/01/05", "slot-x", "remote", "invalid-day", claimedAt),
+        };
+        Expect<ArgumentException>(() => store.TryClaimMany(invalidBatch, currentRevision),
+            "批量 Claim 遇到无效记录时整批拒绝");
+        Check(File.ReadAllText(path) == invalidBefore
+            && new CalendarStore(path).Read().Runs.All(run => run.Token != "must-not-write"),
+            "无效批量 Claim 不产生部分写入");
+
+        using var batchBarrier = new Barrier(2);
+        async Task<List<CalendarRun>> RaceBatch(CalendarRun[] runs)
+        {
+            await Task.Run(() =>
+            {
+                if (!batchBarrier.SignalAndWait(TimeSpan.FromSeconds(10)))
+                    throw new TimeoutException("并发批量 Claim 未同时开始");
+            });
+            return new CalendarStore(path).TryClaimMany(runs, currentRevision);
+        }
+        var overlapA = new[]
+        {
+            Run("2027-02-01", "slot-x", "remote", "race-a-x", claimedAt),
+            Run("2027-02-02", "slot-y", "remote", "race-a-y", claimedAt),
+        };
+        var overlapB = new[]
+        {
+            Run("2027-02-01", "slot-x", "remote", "race-b-x", claimedAt),
+            Run("2027-02-03", "slot-z", "remote", "race-b-z", claimedAt),
+        };
+        var raceResults = await Task.WhenAll(RaceBatch(overlapA), RaceBatch(overlapB));
+        var raceTokens = raceResults.SelectMany(result => result).Select(run => run.Token).ToList();
+        var persistedRace = new CalendarStore(path).Read().Runs
+            .Where(run => run.Day is "2027-02-01" or "2027-02-02" or "2027-02-03")
+            .ToList();
+        Check(raceTokens.Count == 3
+            && persistedRace.Count == 3
+            && persistedRace.Select(run => run.Token).ToHashSet(StringComparer.Ordinal).SetEquals(raceTokens)
+            && persistedRace.Select(run => run.Day).Distinct(StringComparer.Ordinal).Count() == 3,
+            "并发批量 Claim 在单次锁内去重且每项只落盘一次");
+    }
+    finally
+    {
+        DeleteTempDir(directory);
+    }
+}
+
+// 迁移导入保存：普通 Save 不变，SaveImport 只合入双*历史并同步内存 Runs。
+{
+    var directory = NewTempDir("save-import");
+    try
+    {
+        var path = Path.Combine(directory, "daily_orchestration.v2.json");
+        var store = new CalendarStore(path);
+        Check(store.Save(new CalendarDocument
+        {
+            Daily = { Slot("slot-a", "08:00", MakeQueue("Remote", "task-a")) },
+        }, 0), "初始化迁移导入测试日历");
+        var revision = store.Read().Revision;
+
+        var normalDoc = store.Read();
+        normalDoc.Runs.Add(Run("2026-12-28", "*", "*", "normal-day28", claimedAt, "legacy"));
+        normalDoc.Runs.Add(Run("2026-12-28", "*", "*", "normal-day28-dup", claimedAt, "legacy"));
+        normalDoc.Runs.Add(Run("2026-12-29", "*", "*", "normal-day29", claimedAt, "legacy"));
+        normalDoc.Runs.Add(Run("2026-12-30", "slot-a", "Remote", "normal-plain", claimedAt));
+        Check(store.Save(normalDoc, revision), "普通 Save 保存成功");
+        var afterNormal = store.Read();
+        Check(afterNormal.Revision == revision + 1 && afterNormal.Runs.Count == 0,
+            "普通 Save 不引入未登记的迁移历史");
+        Check(normalDoc.Revision == afterNormal.Revision && normalDoc.Runs.Count == 0,
+            "普通 Save 成功后内存 Runs 与实际写入同步");
+
+        var importDoc = store.Read();
+        importDoc.Runs.Add(Run("2026-12-28", "*", "*", "import-day28", claimedAt, "legacy"));
+        importDoc.Runs.Add(Run("2026-12-28", "*", "*", "import-day28-dup", claimedAt, "legacy"));
+        importDoc.Runs.Add(Run("2026-12-29", "*", "*", "import-day29", claimedAt, "legacy"));
+        importDoc.Runs.Add(Run("2026-12-30", "slot-a", "Remote", "import-normal", claimedAt));
+        importDoc.Runs.Add(Run("2026-12-31", "*", "Remote", "import-single-star", claimedAt, "legacy"));
+        var beforeImport = store.Read().Revision;
+        Check(store.SaveImport(importDoc, beforeImport), "SaveImport 合入双*迁移历史");
+        var afterImport = store.Read();
+        var afterImportTokens = afterImport.Runs.Select(run => run.Token)
+            .ToHashSet(StringComparer.Ordinal);
+        var importDocTokens = importDoc.Runs.Select(run => run.Token)
+            .ToHashSet(StringComparer.Ordinal);
+        Check(afterImport.Revision == beforeImport + 1
+            && afterImport.Runs.Count == 2
+            && afterImportTokens.SetEquals(new[] { "import-day28", "import-day29" })
+            && afterImport.Runs.All(run => run.SlotId == "*" && run.ChannelId == "*"),
+            "SaveImport 只为尚未登记旧占用的日期合入双*记录");
+        Check(importDoc.Revision == afterImport.Revision
+            && importDoc.Runs.Count == 2
+            && importDocTokens.SetEquals(afterImportTokens),
+            "SaveImport 成功后内存 Runs 与实际写入同步");
+
+        var repeatImport = store.Read();
+        repeatImport.Runs.Add(Run("2026-12-28", "*", "*", "repeat-skip-day28", claimedAt, "legacy"));
+        repeatImport.Runs.Add(Run("2026-12-30", "*", "*", "repeat-new-day30", claimedAt, "legacy"));
+        repeatImport.Runs.Add(Run("2026-12-30", "*", "*", "repeat-dup-day30", claimedAt, "legacy"));
+        repeatImport.Runs.Add(Run("2026-12-31", "slot-a", "Remote", "repeat-normal", claimedAt));
+        Check(store.SaveImport(repeatImport, afterImport.Revision), "重复调用 SaveImport 合并新增旧日期");
+        var afterRepeat = store.Read();
+        var repeatTokens = afterRepeat.Runs.Select(run => run.Token).ToHashSet(StringComparer.Ordinal);
+        Check(afterRepeat.Runs.Count == 3
+            && repeatTokens.SetEquals(new[]
+            {
+                "import-day28",
+                "import-day29",
+                "repeat-new-day30",
+            })
+            && afterRepeat.Runs.All(run => run.Day != "2026-12-28" || run.Token == "import-day28")
+            && afterRepeat.Runs.All(run => run.Day != "2026-12-30" || run.Token == "repeat-new-day30"),
+            "重复导入不重复登记同日双*历史或普通记录");
+        Check(repeatImport.Revision == afterRepeat.Revision
+            && repeatImport.Runs.Count == 3
+            && repeatImport.Runs.Any(run => run.Token == "repeat-new-day30"),
+            "重复 SaveImport 后内存 Runs 同步实际结果");
+
+        var migratedImport = store.Read();
+        migratedImport.Migrated = true;
+        migratedImport.Runs.Add(Run("2026-12-28", "*", "*", "migrated-dup", claimedAt, "legacy"));
+        migratedImport.Runs.Add(Run("2026-12-31", "*", "*", "migrated-new-31", claimedAt, "legacy"));
+        migratedImport.Runs.Add(Run("2026-12-31", "*", "*", "migrated-dup-31", claimedAt, "legacy"));
+        Check(store.SaveImport(migratedImport, afterRepeat.Revision),
+            "SaveImport 在迁移标记已设置时合并新增双*历史");
+        var afterMigratedImport = store.Read();
+        Check(afterMigratedImport.Migrated
+            && afterMigratedImport.Runs.Count == 4
+            && afterMigratedImport.Runs.Any(run => run.Token == "migrated-new-31")
+            && afterMigratedImport.Runs.All(run =>
+                run.Token != "migrated-dup" && run.Token != "migrated-dup-31"),
+            "已迁移导入只登记尚未存在的双*日期");
+        Check(migratedImport.Migrated
+            && migratedImport.Runs.Count == 4
+            && migratedImport.Runs.Any(run => run.Token == "migrated-new-31"),
+            "SaveImport 同步内存迁移标记与 Runs");
+
+        var alreadyMigratedImport = store.Read();
+        alreadyMigratedImport.Runs.Add(Run("2027-01-01", "*", "*", "post-migrated-new", claimedAt, "legacy"));
+        alreadyMigratedImport.Runs.Add(Run("2026-12-28", "*", "*", "post-migrated-dup", claimedAt, "legacy"));
+        alreadyMigratedImport.Runs.Add(Run("2027-01-02", "slot-a", "Remote", "post-migrated-normal", claimedAt));
+        Check(store.SaveImport(alreadyMigratedImport, afterMigratedImport.Revision),
+            "已迁移文档继续 SaveImport 合入新的双*历史");
+        var afterPostImport = store.Read();
+        Check(afterPostImport.Migrated
+            && afterPostImport.Runs.Count == 5
+            && afterPostImport.Runs.Any(run => run.Token == "post-migrated-new")
+            && afterPostImport.Runs.All(run =>
+                run.Token != "post-migrated-dup" && run.Token != "post-migrated-normal")
+            && alreadyMigratedImport.Runs.Count == 5,
+            "已迁移后 SaveImport 只登记新增双*日期并同步内存 Runs");
+    }
+    finally
+    {
+        DeleteTempDir(directory);
+    }
+}
+
+// 编辑器：跨通道移动撤销、20 步上限、继承/休息/恢复。
+{
+    var directory = NewTempDir("editor");
+    try
+    {
+        var path = Path.Combine(directory, "daily_orchestration.v2.json");
+        var store = new CalendarStore(path);
+        var editor = new CalendarEditor(store);
+
+        Check(!editor.IsDirty && !editor.CanUndo && editor.IsInherited("w2")
+            && editor.SourceKey("w2") == "daily",
+            "新编辑器从空文档加载且星期继承每日");
+
+        editor.Edit("daily", slots =>
+        {
+            slots.Add(Slot("s1", "08:00",
+                MakeQueue("", "task-a", "task-a", "task-b"),
+                MakeQueue("remote", "task-c")));
+            slots.Add(Slot("s2", "20:00", MakeQueue("remote", "task-b")));
+        });
+        var normalized = editor.Slots("daily");
+        Check(normalized[0].Queues[0].Entries.Select(entry => entry.TaskId)
+                .SequenceEqual(new[] { "task-a", "task-b" }),
+            "编辑同一队列时任务去重且保序");
+        Check(FindQueue(normalized[1], "remote")!.Entries.Single().TaskId == "task-b",
+            "同一任务可跨时段复用");
+        Check(editor.IsDirty && editor.CanUndo, "编辑生成草稿与撤销记录");
+
+        var detached = editor.Slots("daily");
+        detached[0].Queues[0].Entries[0].TaskId = "mutated";
+        Check(editor.Document.Daily[0].Queues[0].Entries[0].TaskId == "task-a",
+            "Slots 返回与编辑器文档隔离的副本");
+
+        var beforeMove = Shape(editor.Slots("daily"));
+        editor.Edit("daily", slots =>
+        {
+            var local = FindQueue(slots[0], "")!;
+            var remote = FindQueue(slots[0], "remote")!;
+            var moved = local.Entries.Single(entry => entry.TaskId == "task-b");
+            local.Entries.Remove(moved);
+            remote.Entries.Add(moved);
+        });
+        var moved = editor.Slots("daily");
+        Check(FindQueue(moved[0], "")!.Entries.Select(entry => entry.TaskId)
+                .SequenceEqual(new[] { "task-a" }),
+            "跨通道移动从源队列移除任务");
+        Check(FindQueue(moved[0], "remote")!.Entries.Select(entry => entry.TaskId)
+                .SequenceEqual(new[] { "task-c", "task-b" }),
+            "跨通道移动保持目标队列顺序");
+        Check(FindQueue(moved[1], "remote")!.Entries.Single().TaskId == "task-b",
+            "移动一个时段的引用不影响其他时段复用");
+        Check(editor.Undo() == "daily" && Shape(editor.Slots("daily")) == beforeMove,
+            "撤销跨通道移动恢复原通道与顺序");
+
+        editor.Reload();
+        for (var index = 1; index <= 21; index++)
+        {
+            var slotId = $"undo-{index}";
+            editor.Edit("daily", slots => slots.Add(Slot(slotId)));
+        }
+        for (var index = 0; index < 20; index++) editor.Undo();
+        Check(editor.Document.Daily.Count == 1 && editor.Document.Daily[0].Id == "undo-1"
+            && !editor.CanUndo,
+            "撤销最多保留最近 20 步");
+        editor.Reload();
+
+        editor.Edit("daily", slots =>
+            slots.Add(Slot("daily-1", "08:00", MakeQueue("", "task-a"))));
+        Check(editor.IsInherited("w2") && Shape(editor.Slots("w2")) == Shape(editor.Slots("daily")),
+            "未设置星期返回每日继承内容");
+        editor.Edit("w2", slots => slots.Clear());
+        Check(!editor.IsInherited("w2") && editor.SourceKey("w2") == "w2"
+            && editor.Slots("w2").Count == 0,
+            "清空继承内容生成显式休息覆盖");
+        Check(editor.Slots("daily").Count == 1, "星期休息不改动每日规则");
+        editor.Save();
+
+        var saved = store.Read();
+        Check(saved.Revision == 1 && saved.Daily.Count == 1
+            && saved.Week.TryGetValue(2, out var savedRest) && savedRest.Count == 0,
+            "每日规则与星期休息一次保存");
+        Check(saved.Resolve(wednesday).Count == 0
+            && saved.Resolve(thursday).Single().Id == "daily-1",
+            "保存后星期休息不回落而其他星期继续继承");
+        Check(!editor.IsDirty && !editor.CanUndo, "保存后清除脏状态与撤销历史");
+
+        editor.Edit("w2", slots =>
+            slots.Add(Slot("wed-1", "19:00", MakeQueue("remote", "task-b"))));
+        editor.Save();
+        Check(store.Read().Resolve(wednesday).Single().Id == "wed-1",
+            "每周覆盖只替换选中星期");
+        editor.Restore("w2");
+        Check(editor.IsInherited("w2") && Shape(editor.Slots("w2")) == Shape(editor.Slots("daily")),
+            "恢复继承后重新返回每日内容");
+        editor.Save();
+        Check(store.Read().Resolve(wednesday).Single().Id == "daily-1",
+            "每周恢复继承持久化");
+
+        var dateKey = "2026-12-30";
+        editor.Edit(dateKey, slots => slots.Clear());
+        editor.Save();
+        Check(store.Read().Resolve(wednesday).Count == 0
+            && store.Read().Resolve(thursday).Count == 1,
+            "指定日期可单独休息且不影响其他日期");
+        editor.Restore(dateKey);
+        editor.Save();
+        Check(store.Read().Resolve(wednesday).Single().Id == "daily-1",
+            "指定日期恢复继承");
+        Expect<InvalidOperationException>(() => editor.Restore("daily"),
+            "每日循环没有可恢复的继承来源");
+    }
+    finally
+    {
+        DeleteTempDir(directory);
+    }
+}
+
+// 任务库刷新：有草稿时保留加载修订，保存仍可三方合并；无草稿时直接采用最新版本。
+{
+    var directory = NewTempDir("refresh-library");
+    try
+    {
+        var path = Path.Combine(directory, "daily_orchestration.v2.json");
+        var store = new CalendarStore(path);
+        Check(store.Save(new CalendarDocument
+        {
+            Library = { Definition("task-a", "任务A") },
+            Daily = { Slot("daily-old", "08:00", MakeQueue("", "task-a")) },
+        }, 0), "初始化任务库刷新测试日历");
+        var loadedRevision = store.Read().Revision;
+        var editor = new CalendarEditor(store);
+        editor.Edit("w1", slots =>
+        {
+            slots.Clear();
+            slots.Add(Slot("local-week", "21:00", MakeQueue("remote", "task-b")));
+        });
+        Check(editor.IsDirty && editor.Document.Revision == loadedRevision,
+            "编辑器准备未保存排期草稿");
+
+        var remoteEditor = new CalendarEditor(store);
+        remoteEditor.Edit("daily", slots => slots[0].Id = "daily-remote");
+        remoteEditor.Update(document => document.Library.Add(Definition("task-remote", "远端任务")));
+        remoteEditor.Save();
+        var remoteRevision = new CalendarStore(path).Read().Revision;
+        Check(remoteRevision == loadedRevision + 1, "外部编辑器保存远端排期与任务库");
+
+        editor.RefreshLibrary();
+        Check(editor.Document.Revision == loadedRevision && editor.Document.Revision != remoteRevision,
+            "有未保存草稿时 RefreshLibrary 不提升到未加载排期的版本");
+        Check(editor.IsDirty && editor.Slots("w1").Single().Id == "local-week",
+            "RefreshLibrary 保留未保存排期草稿");
+        Check(editor.Document.Daily.Single().Id == "daily-old",
+            "RefreshLibrary 不替换尚未加载的远端排期基线");
+        Check(editor.Document.Library.Any(item => item.Id == "task-a")
+            && editor.Document.Library.Any(item => item.Id == "task-remote"),
+            "RefreshLibrary 合入远端任务库");
+
+        editor.Save();
+        var merged = new CalendarStore(path).Read();
+        Check(merged.Revision == remoteRevision + 1
+            && merged.Daily.Single().Id == "daily-remote"
+            && merged.Week[1].Single().Id == "local-week"
+            && merged.Library.Any(item => item.Id == "task-remote"),
+            "RefreshLibrary 后保存合并双方排期与任务库改动");
+
+        var undoEditor = new CalendarEditor(store);
+        undoEditor.Edit("w2", slots =>
+        {
+            slots.Clear();
+            slots.Add(Slot("local-w2", "22:00", MakeQueue("remote", "task-b")));
+        });
+        var undoLoadedRevision = undoEditor.Document.Revision;
+        var laterEditor = new CalendarEditor(store);
+        laterEditor.Edit("daily", slots => slots[0].Time = "10:00");
+        laterEditor.Save();
+        undoEditor.RefreshLibrary();
+        Check(undoEditor.Document.Revision == undoLoadedRevision,
+            "RefreshLibrary 在未保存草稿下保留撤销基线版本");
+        Check(undoEditor.Undo() == "w2" && undoEditor.Document.Revision == undoLoadedRevision
+            && !undoEditor.IsDirty,
+            "RefreshLibrary 后撤销不跳转到未加载排期的版本");
+
+        var cleanEditor = new CalendarEditor(store);
+        var external = new CalendarStore(path);
+        var next = external.Read();
+        next.Daily[0].Time = "11:30";
+        Check(external.Save(next, next.Revision), "外部保存新的排期版本");
+        var latestRevision = external.Read().Revision;
+        cleanEditor.RefreshLibrary();
+        Check(cleanEditor.Document.Revision == latestRevision
+            && cleanEditor.Document.Daily.Single().Time == "11:30",
+            "无草稿时 RefreshLibrary 采用最新修订与排期");
+    }
+    finally
+    {
+        DeleteTempDir(directory);
+    }
+}
+
+// 编辑器冲突：保留草稿、撤销后采用远端、不同规则自动合并、任务库冲突。
+{
+    var directory = NewTempDir("conflicts");
+    try
+    {
+        var path = Path.Combine(directory, "daily_orchestration.v2.json");
+        var store = new CalendarStore(path);
+        var first = new CalendarEditor(store);
+        var second = new CalendarEditor(store);
+        first.Edit("daily", slots => slots.Add(Slot("a")));
+        second.Edit("daily", slots => slots.Add(Slot("b")));
+        first.Save();
+
+        var conflict = Expect<InvalidOperationException>(() => second.Save(),
+            "同一规则并发保存报告冲突");
+        Check(conflict.Message.Contains("冲突", StringComparison.Ordinal),
+            "冲突消息说明保存冲突原因");
+        Check(new CalendarStore(path).Read().Daily.Single().Id == "a",
+            "规则冲突时不覆盖已保存内容");
+        Check(second.IsDirty && second.Slots("daily").Single().Id == "b",
+            "规则冲突保留本地草稿");
+        Check(second.Undo() == "daily" && second.Slots("daily").Count == 0,
+            "规则冲突后可撤销本地修改");
+        second.Save();
+        Check(new CalendarStore(path).Read().Daily.Single().Id == "a"
+            && second.Slots("daily").Single().Id == "a" && !second.IsDirty,
+            "撤销冲突草稿后采用远端版本");
+
+        var left = new CalendarEditor(store);
+        var right = new CalendarEditor(store);
+        left.Edit("daily", slots => slots[0].Time = "09:00");
+        right.Edit("w1", slots =>
+        {
+            slots.Clear();
+            slots.Add(Slot("tue-1", "21:00", MakeQueue("remote", "task-b")));
+        });
+        left.Save();
+        right.Save();
+        var merged = new CalendarStore(path).Read();
+        Check(merged.Daily.Single().Time == "09:00"
+            && merged.Week[1].Single().Id == "tue-1",
+            "不同规则的并发保存自动合并");
+
+        var libraryLeft = new CalendarEditor(store);
+        var libraryRight = new CalendarEditor(store);
+        libraryLeft.Update(document => document.Library.Add(Definition("task-x", "左侧")));
+        libraryRight.Update(document => document.Library.Add(Definition("task-x", "右侧")));
+        libraryLeft.Save();
+        Expect<InvalidOperationException>(() => libraryRight.Save(),
+            "任务库同 ID 并发修改报告冲突");
+        Check(new CalendarStore(path).Read().Library.Single().Task.Name == "左侧",
+            "任务库冲突不覆盖已保存定义");
+        Check(libraryRight.Document.Library.Single().Task.Name == "右侧",
+            "任务库冲突保留本地草稿");
+        libraryRight.Reload();
+        Check(libraryRight.Document.Library.Single().Task.Name == "左侧",
+            "任务库重新载入采用远端定义");
+    }
+    finally
+    {
+        DeleteTempDir(directory);
+    }
+}
+
+// 任务库会话：草稿隔离、新建/复制、跨通道引用替换、删除保护与定义冲突。
+{
+    var directory = NewTempDir("library");
+    try
+    {
+        var path = Path.Combine(directory, "daily_orchestration.v2.json");
+        var store = new CalendarStore(path);
+        var seed = new CalendarDocument
+        {
+            Library =
+            {
+                Definition("task-a", "日常"),
+                Definition("task-b", "备用"),
+            },
+            Daily =
+            {
+                Slot("s1", null,
+                    MakeQueue("", "task-a"),
+                    MakeQueue("remote", "task-a")),
+                Slot("s2", null, MakeQueue("remote", "task-a")),
+            },
+        };
+        Check(store.Save(seed, 0), "初始化带跨通道与跨时段引用的任务库");
+
+        var session = new TaskLibrarySession(store);
+        session.Select("task-a");
+        Check(session.Draft?.Name == "日常" && !session.IsDirty,
+            "选择任务加载独立草稿");
+        session.Draft!.Name = "日常改";
+        Check(session.IsDirty
+            && session.Document.Library.Single(item => item.Id == "task-a").Task.Name == "日常",
+            "未保存草稿不修改任务库文档");
+        session.Discard();
+        Check(session.Draft?.Name == "日常" && !session.IsDirty,
+            "放弃草稿恢复保存版本");
+
+        session.Create(new TaskConfig
+        {
+            Name = "新任务",
+            ScriptPath = "new.exe",
+            ChannelId = "remote",
+            Order = 7,
+            ConcurrentGroup = "group",
+            Enabled = false,
+        });
+        Check(session.IsNew && session.Draft is not null
+            && session.Draft.ChannelId == "" && session.Draft.Order == 1
+            && session.Draft.ConcurrentGroup == "" && session.Draft.Enabled,
+            "任务库新建清除运行通道、顺序、并发组并启用任务");
+        session.Save();
+        var createdDefinition = new CalendarStore(path).Read()
+            .Library.Single(item => item.Id == session.SelectedId);
+        Check(createdDefinition.Version == 1 && createdDefinition.Task.Name == "新任务"
+            && createdDefinition.Task.ScriptPath == "new.exe"
+            && createdDefinition.Task.ChannelId == "",
+            "新任务保存为版本 1 的独立任务定义");
+
+        session.Select("task-a");
+        session.Duplicate();
+        Check(session.IsNew && session.Draft?.Name == "日常（副本）",
+            "复制任务生成独立草稿与副本名称");
+        session.Save();
+        var afterDuplicate = new CalendarStore(path).Read();
+        Check(afterDuplicate.Library.Count == 4
+            && afterDuplicate.Library.Count(item => item.Task.Name == "日常（副本）") == 1,
+            "复制任务保存为不复制排期的新定义");
+
+        session.Archive("task-a", true);
+        Check(new CalendarStore(path).Read().Library.Single(item => item.Id == "task-a").Archived,
+            "被引用任务可归档并保留引用");
+        Expect<InvalidOperationException>(() => session.Delete("task-a"),
+            "被排期引用的任务禁止删除");
+        session.ReplaceReferences("task-a", "task-b");
+        var replaced = new CalendarStore(path).Read();
+        var referencedTaskIds = replaced.Daily
+            .SelectMany(slot => slot.Queues)
+            .SelectMany(queue => queue.Entries)
+            .Select(entry => entry.TaskId)
+            .ToList();
+        Check(referencedTaskIds.Count == 3
+            && referencedTaskIds.All(taskId => taskId == "task-b"),
+            "替换引用覆盖跨通道与跨时段的全部队列");
+        session.Delete("task-a");
+        Check(new CalendarStore(path).Read().Library.All(item => item.Id != "task-a"),
+            "无引用任务删除后持久化");
+
+        var firstSession = new TaskLibrarySession(store);
+        var secondSession = new TaskLibrarySession(store);
+        firstSession.Select("task-b");
+        firstSession.Draft!.Name = "备用-1";
+        secondSession.Select("task-b");
+        secondSession.Draft!.Name = "备用-2";
+        firstSession.Save();
+        Expect<InvalidOperationException>(() => secondSession.Save(),
+            "任务定义并发修改报告冲突");
+        Check(secondSession.IsDirty && secondSession.Draft!.Name == "备用-2",
+            "任务定义冲突保留本地草稿");
+        secondSession.Reload();
+        Check(secondSession.Draft!.Name == "备用-1" && !secondSession.IsDirty,
+            "任务定义重新载入采用远端版本");
+    }
+    finally
+    {
+        DeleteTempDir(directory);
+    }
+}
+
+Console.WriteLine($"全部通过：{assertions} 项回归检查");

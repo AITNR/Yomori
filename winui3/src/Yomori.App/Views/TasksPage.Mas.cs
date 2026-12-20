@@ -150,8 +150,11 @@ public sealed partial class TasksPage
         "。请在编辑配置时点击「解除当前账号的设备绑定」，或手动删除 game / Game 下的 game_id、device_id、GameId、DeviceId、GameID（留空或改为「-」）；" +
         "也可以停用或删除该账号后再保存或加入队列。";
 
-    private bool IsControllerMainMasSession(string channelId) =>
-        string.IsNullOrWhiteSpace(channelId) && !ScriptRunsOnRemoteHost(channelId);
+    private bool IsControllerMainMasSession(string channelId)
+    {
+        var environment = LibraryOwner is null ? channelId : LibraryEnvironment;
+        return string.IsNullOrWhiteSpace(environment) && !ScriptRunsOnRemoteHost(environment);
+    }
 
     private static (bool CanRun, string Reason, string Summary) MasExecutionState(
         MasComponents.Package component, bool remote, bool mainSession)
@@ -734,7 +737,7 @@ public sealed partial class TasksPage
 
     private async void OnEditMasProfile(object sender, RoutedEventArgs e)
     {
-        if (!_isPageLoaded || VM.SelectedTask is not { } task || task.MasPlugin is null) return;
+        if (!_isPageLoaded || EditorTask is not { } task || task.MasPlugin is null) return;
         await EditMasProfileAsync(task);
     }
 

@@ -69,6 +69,12 @@ var tests = new (string Name, Func<Task> Run)[]
     ("MCP settings and full-access config editing", McpConfigurationChecks.Run),
     ("MCP channel agent direct check and deploy", YomoriMcpServer.CheckChannelAgentAsync),
     ("MCP real config handlers save directly and roll back failures", YomoriMcpServer.CheckConfigurationAsync),
+    ("MCP calendar library stays separate from legacy tasks and hides secrets", YomoriMcpServer.CheckOrchestrationAsync),
+    ("Calendar V2 backup restore preserves mode, claims and ciphertext", () =>
+    {
+        OrchestrationBackupChecks.Run();
+        return Task.CompletedTask;
+    }),
     ("Catalog projects resolve installed versions from supported release layouts", ScriptVersionChecks.Run),
     ("Catalog binds configured entry files of all supported formats", TestCatalogEntryFormats),
     ("Single script installers are distinguished from portable packages", TestSingleScriptInstaller),

@@ -431,6 +431,7 @@ public sealed partial class SettingsPage : Page
     }
 
     public MainViewModel VM => App.ViewModel;
+    public bool LegacyAutoStartAvailable => !VM.CalendarModeActive;
 
     public IReadOnlyList<KeyValuePair<string, string>> ThemeItems => AppConfig.ThemeItems;
 
@@ -2085,6 +2086,7 @@ public sealed partial class SettingsPage : Page
     /// </remarks>
     private async void OnPageLoaded(object sender, RoutedEventArgs e)
     {
+        LegacyAutoStartSwitch.IsEnabled = LegacyAutoStartAvailable;
         SyncClientModeSelection();
         SyncRenderBackendSelection();
         SyncDecodeBackendSelection();

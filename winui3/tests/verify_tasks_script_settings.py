@@ -1,4 +1,4 @@
-"""Regression checks for keeping script settings inside TasksPage.
+"""Regression checks for the task library, calendar and legacy TasksPage.
 
 This script is intentionally read-only and needs no build or running application:
 
@@ -577,7 +577,10 @@ def test_draft_leave_save_and_navigation_guards() -> None:
         "VM.SaveConfig()",
         where="SaveMasDraftInternalAsync",
     )
-    rollback = re.search(r"if \(!VM\.SaveConfig\(\)\) \{(.*?)\}", save)
+    rollback = re.search(
+        r"if \(LibraryOwner is not null \? !LibraryOwner\.PersistDraft\(\) : !VM\.SaveConfig\(\)\) \{(.*?)\}",
+        save,
+    )
     require(
         rollback is not None
         and "targetTask.MasProfileJson = previousProfile;" in rollback.group(1),
@@ -874,7 +877,7 @@ def test_keyboard_selftest_and_existing_controls_remain() -> None:
     )
 
     preview = method_code(page, "OnTasksPagePreviewKeyDown")
-    preview_guard = preview.find("if (_settingsTask is not null ||")
+    preview_guard = preview.find("if (LibraryOwner is not null || _settingsTask is not null ||")
     preview_undo = preview.find("UndoLastTaskEdit()")
     require(
         0 <= preview_guard < preview_undo,
@@ -897,7 +900,75 @@ def test_keyboard_selftest_and_existing_controls_remain() -> None:
         require(token in selftest, f"existing in-app UI selftest lost `{token}`")
 
 
+def test_task_workspace_navigation_and_events() -> None:
+    nav = ET.parse(VIEWS / "MainWindow.xaml").getroot()
+    tags = [item.get("Tag") for item in nav.iter() if item.tag.endswith("}NavigationViewItem")]
+    window = read_text(VIEWS / "MainWindow.xaml.cs")
+    for tag in ("task-library", "daily-orchestration", "weekly-orchestration", "date-orchestration", "tasks"):
+        require(tags.count(tag) == 1, f"navigation item missing or duplicated: {tag}")
+        require(f'case "{tag}":' in window, f"missing page route for {tag}")
+    require("ContentFrame.Navigate(typeof(Views.TaskWorkspacePage), tag)" in window,
+            "the library and calendar must share the workspace")
+    require("ContentFrame.Navigate(typeof(Views.TasksPage))" in window, "legacy queue route lost")
+    page = ET.parse(VIEWS / "TaskWorkspacePage.xaml").getroot()
+    sources = "\n".join(read_text(p) for p in VIEWS.glob("TaskWorkspacePage*.cs"))
+    for element in page.iter():
+        for event in ("Click", "KeyDown", "SizeChanged", "TextChanged"):
+            handler = element.get(event)
+            if handler:
+                require(re.search(rf"\bvoid\s+{re.escape(handler)}\s*\(", sources) is not None,
+                        f"workspace XAML handler missing: {handler}")
+    require("Views.ITaskDraftPage" in read_text(VIEWS / "MainWindow.ScriptSettings.cs"),
+            "exit and navigation guards must cover both editors")
+
+
+def test_library_owns_editor_target() -> None:
+    adapter = read_text(VIEWS / "TasksPage.LibraryEditor.cs")
+    library = read_text(VIEWS / "TaskWorkspacePage.Library.cs")
+    catalog = read_text(VIEWS / "TasksPage.ScriptCatalog.cs")
+    require("LibraryOwner is null ? VM.SelectedTask : LibraryOwner.Draft" in adapter,
+            "the library must never fall through to the legacy selection")
+    require("LibraryOwner.CreateDraft(added, false)" in catalog and "ScriptSetup.NewScript(project" in catalog,
+            "both catalog paths must support independent creation")
+    for forbidden in ("VM.SelectedTask =", "VM.AddTaskRelativeToSelection(", "VM.SaveConfig(", "VM.Start("):
+        require(forbidden not in library, f"library touched the legacy queue via {forbidden}")
+    require_in_order(method_code(library, "ImportAsync"), "VM.PreviewCalendarImport(",
+                     "VM.BackupCalendarImport()", "VM.CalendarPlans.SaveImport(", "VM.RefreshCalendarClock()",
+                     where="calendar import")
+    require_in_order(method_code(library, "PersistDraft"), "_library.Save()", "VM.RefreshCalendarClock()",
+                     where="library save")
+
+
+def test_calendar_editor_and_start_are_separate() -> None:
+    calendar = read_text(VIEWS / "TaskWorkspacePage.Calendar.cs")
+    queues = read_text(VIEWS / "TaskWorkspacePage.Queues.cs")
+    save = method_code(calendar, "SaveCalendarAsync")
+    require_in_order(save, "_calendar.Save()", "VM.RefreshCalendarClock()", where="calendar save")
+    require("StartCalendarSlotAsync(" not in save, "saving must never dispatch tasks")
+    start = method_code(calendar, "StartAsync")
+    require_in_order(start, "!IsToday", "!_calendar.Document.CalendarMode", "_calendar.IsDirty",
+                     "current.Revision != revision", "VM.PreviewCalendarSlot(", "await Ask(", "VM.StartCalendarSlotAsync(",
+                     where="explicit calendar start")
+    require("VM.ScopeTasks" not in queues and "VM.SelectedScope" not in queues,
+            "calendar task choices must be independent of the legacy queue")
+    for token in ("_calendar.Document.Library", "VM.CalendarTargetKey(", "AcceptDrop(", "WaitAsync(", "FinishAsync("):
+        require(token in queues, f"calendar queue controls lost {token}")
+
+
+def test_workspace_mode_refresh_and_claim_preview() -> None:
+    window = method_code(read_text(VIEWS / "MainWindow.xaml.cs"), "SwitchWorkspaceAsync")
+    require_in_order(window, "workspace.SwitchPageAsync", "_currentTag = tag", "SyncWallpaperVeilAndRunBar()", "UpdateCurrentChannelButton()", where="workspace navigation")
+    home = method_code(read_text(VIEWS / "HomePage.xaml.cs"), "RefreshTaskListsAndCta")
+    require_in_order(home, "ShowCalendarTasks()", "return;", "HeroStartLabel.Text", "DrawerTasksLabel.Text", "ToolTipService.SetToolTip", where="legacy home restoration")
+    start = method_code(read_text(VIEWS / "TaskWorkspacePage.Calendar.cs"), "StartAsync")
+    require_in_order(start, "CalendarStore.IsOccupied", "remaining.Count == 0", "remaining.Select", "VM.PreviewCalendarSlot", "await Ask(", "VM.StartCalendarSlotAsync(", where="claim-aware confirmation")
+
+
 TESTS = (
+    ("workspace mode refresh and occupied-channel preview", test_workspace_mode_refresh_and_claim_preview),
+    ("workspace navigation, XAML handlers and draft guards", test_task_workspace_navigation_and_events),
+    ("independent task library and migration", test_library_owns_editor_target),
+    ("calendar editing and explicit dispatch", test_calendar_editor_and_start_are_separate),
     ("TasksPage.xaml keeps orchestration and adds inline settings", test_xaml_keeps_orchestration_and_adds_inline_settings),
     ("script settings use the same page at full width", test_same_page_layout_is_full_width),
     ("entry points use OpenScriptSettings and the old MAS dialog is gone", test_entry_points_and_old_mas_dialog_removal),

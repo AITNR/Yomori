@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../src/Yomori.App/Models/CalendarPlan.cs" Link="Production/Models/CalendarPlan.cs" />
+    <Compile Include="../../src/Yomori.App/Models/TaskConfig.cs" Link="Production/Models/TaskConfig.cs" />
+    <Compile Include="../../src/Yomori.App/Models/MasProfile.cs" Link="Production/Models/MasProfile.cs" />
+    <Compile Include="../../src/Yomori.App/Models/MasEditorLocalization.cs" Link="Production/Models/MasEditorLocalization.cs" />
+    <Compile Include="../../src/Yomori.App/Models/MasEditorLocalizationCatalog.cs" Link="Production/Models/MasEditorLocalizationCatalog.cs" />
+    <Compile Include="../../src/Yomori.App/Services/MasHostSchema.cs" Link="Production/Services/MasHostSchema.cs" />
+    <Compile Include="../../src/Yomori.App/Models/Enums.cs" Link="Production/Models/Enums.cs" />
+    <Compile Include="../../src/Yomori.App/Models/TaskTypeModels.cs" Link="Production/Models/TaskTypeModels.cs" />
+    <Compile Include="../../src/Yomori.App/Models/ExternalLogModels.cs" Link="Production/Models/ExternalLogModels.cs" />
+    <Compile Include="../../src/Yomori.App/Models/ExternalLogGrammar.cs" Link="Production/Models/ExternalLogGrammar.cs" />
+    <Compile Include="../../src/Yomori.App/Helpers/ObservableObject.cs" Link="Production/Helpers/ObservableObject.cs" />
+    <Compile Include="../../src/Yomori.App/Helpers/KeywordHelper.cs" Link="Production/Helpers/KeywordHelper.cs" />
+    <Compile Include="../../src/Yomori.App/Services/FailureLog.cs" Link="Production/Services/FailureLog.cs" />
+    <Compile Include="../../src/Yomori.App/Services/CalendarStore.cs" Link="Production/Services/CalendarStore.cs" />
+    <Compile Include="../../src/Yomori.App/Services/CalendarEditor.cs" Link="Production/Services/CalendarEditor.cs" />
+    <Compile Include="../../src/Yomori.App/Services/TaskLibrarySession.cs" Link="Production/Services/TaskLibrarySession.cs" />
+  </ItemGroup>
+</Project>

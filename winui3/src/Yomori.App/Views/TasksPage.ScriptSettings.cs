@@ -41,6 +41,7 @@ public sealed partial class TasksPage
     }
 
     private bool IsSettingsTarget(TaskConfig task) =>
+        LibraryOwner is not null ? task.IsScriptTask && ReferenceEquals(EditorTask, task) :
         task.IsScriptTask && VM.Tasks.Contains(task) && VM.ScopeTasks.Contains(task)
         && ReferenceEquals(VM.SelectedTask, task) && task.ChannelId == _settingsChannel;
 
@@ -196,6 +197,13 @@ public sealed partial class TasksPage
             _ => string.Empty,
         };
         if (overview) RefreshSettingsOverview(task);
+        if (LibraryOwner is not null)
+        {
+            LegacyTaskToggle.Visibility = Visibility.Collapsed;
+            SettingsOverview.Visibility = Visibility.Collapsed;
+            SettingsHeader.Visibility = Visibility.Collapsed;
+            if (overview) LibraryOwner.ShowOverview();
+        }
         if (_editingSubtaskDraft is not null) SettingsBackLabel.Text = "返回子任务";
     }
 
@@ -302,7 +310,7 @@ public sealed partial class TasksPage
             else if (group == "host") AdvancedRoot.IsExpanded = true;
             else if (group == "script") BasicSection.IsExpanded = true;
 
-            FocusSettings(SettingsBack);
+            if (LibraryOwner is null) FocusSettings(SettingsBack);
         }
         catch (Exception error)
         {

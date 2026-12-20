@@ -95,6 +95,8 @@ public sealed partial class MainViewModel
             || (IsRunning && _runAbortRequested))
             return "当前正在启动、停止或传输脚本，请稍后再试。";
         if (day != DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local)) return "只可手动启动今天的安排。";
+        var calendarBlocked = CalendarV2DailyStartBlocked(day);
+        if (calendarBlocked is not null) return calendarBlocked;
         _dailyStarting = true;
         _pendingScriptStarts++;
         try
@@ -119,6 +121,13 @@ public sealed partial class MainViewModel
                 if (ScriptTransferGate.BlocksStart || (IsRunning && _runAbortRequested))
                 {
                     result = "状态已变化，未启动。";
+                    return;
+                }
+
+                var blockedAfterProbe = CalendarV2DailyStartBlocked(day);
+                if (blockedAfterProbe is not null)
+                {
+                    result = blockedAfterProbe;
                     return;
                 }
 
@@ -165,6 +174,31 @@ public sealed partial class MainViewModel
                 return (entry.Id, entry.Target, false);
             }
         }
+    }
+
+    private string? CalendarV2DailyStartBlocked(DateOnly day)
+    {
+        CalendarDocument calendar;
+        try
+        {
+            calendar = CalendarPlans.Read();
+            if (calendar is null) throw new InvalidDataException("新版日历计划为空。");
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("daily-plan.calendar-v2-check", error);
+            return "无法读取新版日历计划，未启动旧版每日编排。请检查日历文件后再试。";
+        }
+
+        if (calendar.CalendarMode)
+            return "已启用新版日历模式，旧版每日编排不会自动或手动启动；请在今日安排中查看并手动执行。";
+
+        var today = DailyCalendar.Key(day);
+        if ((calendar.Runs ?? new List<CalendarRun>()).Any(run => run is not null &&
+                string.Equals(run.Day, today, StringComparison.Ordinal)))
+            return "新版日历今天已有派发记录，旧版每日编排不会重复执行整日安排。";
+
+        return null;
     }
 
     private ExecutionPlan MaterializeDailyPlan(DailySchedule snapshot)

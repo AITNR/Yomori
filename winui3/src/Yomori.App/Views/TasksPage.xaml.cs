@@ -26,7 +26,7 @@ namespace Yomori.Views;
 /// 排序、改归属、重编序号这些逻辑全在 <see cref="TaskScopePlanner"/>（纯函数，可脱离 WinUI 测）——
 /// 塞进页面里就没法写冒烟了。
 /// </summary>
-public sealed partial class TasksPage : Page
+public sealed partial class TasksPage : Page, ITaskDraftPage
 {
     private const int MaxUndoSteps = 20;
     private readonly List<(string Operation, int Revision, Func<string, bool> Undo)> _undoActions = new(MaxUndoSteps);
@@ -69,6 +69,11 @@ public sealed partial class TasksPage : Page
 
         Loaded += (_, _) =>
         {
+            if (LibraryOwner is not null)
+            {
+                _isPageLoaded = true;
+                return;
+            }
             VM.PropertyChanged -= _vmPropertyChanged;
             VM.PropertyChanged += _vmPropertyChanged;
             VM.StopNoticeRequested -= OnStopNoticeRequested;
@@ -103,6 +108,7 @@ public sealed partial class TasksPage : Page
         };
         Unloaded += (_, _) =>
         {
+            if (LibraryOwner is not null) { _isPageLoaded = false; _scriptTransfer?.Cancel(); return; }
             CommitAndDetachBeforeUnload();
             VM.PropertyChanged -= _vmPropertyChanged;
             VM.StopNoticeRequested -= OnStopNoticeRequested;
@@ -139,6 +145,7 @@ public sealed partial class TasksPage : Page
 
     private async void OnManualSaveClicked(object sender, RoutedEventArgs e)
     {
+        if (LibraryOwner is not null) { await LibraryOwner.SaveLibraryAsync(); return; }
         var savingMas = HasMasDraft;
         if (!await SaveScriptSettingsDraftAsync() || savingMas) return;
         if (VM.SaveConfig()) return;
@@ -348,7 +355,7 @@ public sealed partial class TasksPage : Page
 
     private void OnScopeSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_syncing || !_isPageLoaded || _settingsTask is not null || ScopeList.SelectedItem is not ChannelScope scope)
+        if (LibraryOwner is not null || _syncing || !_isPageLoaded || _settingsTask is not null || ScopeList.SelectedItem is not ChannelScope scope)
         {
             return;
         }
@@ -458,20 +465,20 @@ public sealed partial class TasksPage : Page
 
     private void OnAddSubtaskClick(object sender, RoutedEventArgs e)
     {
-        if (VM.SelectedTask is not { IsFinishTask: false } parent || VM.IsRunning)
+        if (EditorTask is not { IsFinishTask: false } parent || VM.IsRunning)
         {
             ShowToggleNotice("请先停止执行，并选择一个父任务。", "知道了", null);
             return;
         }
 
-        var created = VM.AddSubtaskToSelectedParent();
+        var created = LibraryOwner is null ? VM.AddSubtaskToSelectedParent() : AddLibraryStep(parent);
         if (created is null)
         {
             ShowToggleNotice("子任务未能保存，请检查是否正在执行。", "知道了", null);
             return;
         }
 
-        RecordUndo("subtask-add", correlation => VM.TrySaveSubtasks(parent,
+        if (LibraryOwner is null) RecordUndo("subtask-add", correlation => VM.TrySaveSubtasks(parent,
             parent.Subtasks.Where(step => step.Id != created.Id).ToList(), correlation));
         var index = parent.Subtasks.FindIndex(step => string.Equals(step.Id, created.Id, StringComparison.Ordinal));
         BeginSubtaskEdit(parent, created, index);
@@ -617,7 +624,7 @@ public sealed partial class TasksPage : Page
     {
         var index = parent.Subtasks.FindIndex(step => string.Equals(step.Id, draft.Id, StringComparison.Ordinal));
         var correlation = NewEditId();
-        if (!VM.Tasks.Contains(parent) || index < 0)
+        if (!IsEditorTarget(parent) || index < 0)
         {
             FailureLog.Write("task-edit.subtask-editor-target-missing", correlation: correlation, level: FailureLog.Level.Warning);
             ShowEditFailure("子任务已不存在，无法保存草稿", correlation);
@@ -653,6 +660,12 @@ public sealed partial class TasksPage : Page
 
     private bool SaveSubtasksWithUndo(TaskConfig parent, List<SubtaskConfig> updated, string? correlation = null)
     {
+        if (LibraryOwner != null)
+        {
+            if (!IsEditorTarget(parent)) return false;
+            parent.Subtasks = updated;
+            return true;
+        }
         var previous = parent.Subtasks.Select(step => step.Clone()).ToList();
         if (!VM.TrySaveSubtasks(parent, updated, correlation))
         {
@@ -782,7 +795,7 @@ public sealed partial class TasksPage : Page
             return;
         }
 
-        var parent = VM.Tasks.FirstOrDefault(task =>
+        var parent = LibraryOwner is not null ? EditorTask : VM.Tasks.FirstOrDefault(task =>
             task.Subtasks.Any(item => string.Equals(item.Id, step.Id, StringComparison.Ordinal)));
         if (parent is null)
         {
@@ -791,7 +804,7 @@ public sealed partial class TasksPage : Page
         }
 
         var index = parent.Subtasks.FindIndex(item => string.Equals(item.Id, step.Id, StringComparison.Ordinal));
-        if (!ReferenceEquals(VM.SelectedTask, parent))
+        if (LibraryOwner is null && !ReferenceEquals(VM.SelectedTask, parent))
         {
             VM.SelectedTask = parent;
         }
@@ -800,6 +813,7 @@ public sealed partial class TasksPage : Page
 
     private void OnSubtaskEnabledToggled(object sender, RoutedEventArgs e)
     {
+        if (LibraryOwner is not null) return;
         if (!_isPageLoaded
             || sender is not ToggleSwitch toggle
             || Controls.SafeToggle.GetIsSyncing(toggle)
@@ -873,7 +887,7 @@ public sealed partial class TasksPage : Page
 
     private void OnTasksPagePreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (_settingsTask is not null || e.Key != Windows.System.VirtualKey.Z)
+        if (LibraryOwner is not null || _settingsTask is not null || e.Key != Windows.System.VirtualKey.Z)
         {
             return;
         }
@@ -913,6 +927,15 @@ public sealed partial class TasksPage : Page
             return;
         }
 
+        if (LibraryOwner is not null)
+        {
+            if (e.Key == Windows.System.VirtualKey.Escape && !e.KeyStatus.WasKeyDown)
+            {
+                e.Handled = true;
+                LibraryOwner.BackFromEditor();
+            }
+            return;
+        }
         var focused = FocusManager.GetFocusedElement() as DependencyObject;
         var textEntry = focused is TextBox or NumberBox or ComboBox or PasswordBox or AutoSuggestBox;
 
@@ -1190,6 +1213,7 @@ public sealed partial class TasksPage : Page
 
     private void OnTaskEnabledToggled(object sender, RoutedEventArgs e)
     {
+        if (LibraryOwner is not null) return;
         if (!_isPageLoaded
             || sender is not ToggleSwitch toggle
             || Controls.SafeToggle.GetIsSyncing(toggle)
@@ -2481,7 +2505,7 @@ public sealed partial class TasksPage : Page
 
     private void OnSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_syncing || !_isPageLoaded || _settingsTask is not null)
+        if (LibraryOwner is not null || _syncing || !_isPageLoaded || _settingsTask is not null)
         {
             return;
         }
@@ -2853,7 +2877,7 @@ public sealed partial class TasksPage : Page
 
     private void OnScriptPathTextChanged(object sender, TextChangedEventArgs e)
     {
-        if (_syncing || VM.SelectedTask is not { } task)
+        if (_syncing || EditorTask is not { } task)
         {
             return;
         }
@@ -2863,11 +2887,11 @@ public sealed partial class TasksPage : Page
 
     private void UpdateTimeoutHint(string action)
     {
-        TimeoutActionHint.Text = VM.SelectedTask?.TimeoutMinutes == 0
+        TimeoutActionHint.Text = EditorTask?.TimeoutMinutes == 0
             ? "0 表示不限时。已保留超时动作，当前不会触发。"
             : action switch
         {
-            TimeoutActions.SkipAndContinue when VM.SelectedTask?.MasPlugin is not null =>
+            TimeoutActions.SkipAndContinue when EditorTask?.MasPlugin is not null =>
                 "超时后先结束 MAS 托管，再执行下一项。",
             TimeoutActions.SkipAndContinue => "不结束：超时后不杀进程，直接执行下一项。",
             TimeoutActions.StopAll => "停止全部任务：超时后结束当前项并停止本轮执行。",
@@ -3092,7 +3116,7 @@ public sealed partial class TasksPage : Page
         _syncing = true;
         try
         {
-            var task = VM.SelectedTask;
+            var task = EditorTask;
             FormHost.DataContext = task;
             RefreshScriptSummary(task);
 
@@ -3185,7 +3209,7 @@ public sealed partial class TasksPage : Page
 
     private void OnWaitSecondsChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
     {
-        if (_syncing || !_isPageLoaded || VM.SelectedTask is not TaskConfig task || double.IsNaN(args.NewValue))
+        if (_syncing || !_isPageLoaded || EditorTask is not TaskConfig task || double.IsNaN(args.NewValue))
         {
             return;
         }
@@ -3197,7 +3221,7 @@ public sealed partial class TasksPage : Page
     {
         if (_syncing
             || !_isPageLoaded
-            || VM.SelectedTask is not TaskConfig task
+            || EditorTask is not TaskConfig task
             || WaitTimingBox.SelectedValue is not string key
             || string.Equals(task.WaitTiming, key, StringComparison.Ordinal))
         {
@@ -3211,7 +3235,7 @@ public sealed partial class TasksPage : Page
     {
         if (_syncing
             || !_isPageLoaded
-            || VM.SelectedTask is not TaskConfig task
+            || EditorTask is not TaskConfig task
             || PostTaskActionBox.SelectedValue is not string key
             || string.Equals(task.PostTaskAction, key, StringComparison.Ordinal))
         {
@@ -3281,28 +3305,28 @@ public sealed partial class TasksPage : Page
 
     private void OnTimeoutChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
     {
-        if (_syncing || !_isPageLoaded || VM.SelectedTask is null)
+        if (_syncing || !_isPageLoaded || EditorTask is null)
         {
             return;
         }
 
-        VM.SelectedTask.TimeoutMinutes = (int)Math.Round(double.IsNaN(args.NewValue) ? 0 : args.NewValue);
-        UpdateTimeoutHint(VM.SelectedTask.TimeoutAction);
+        EditorTask.TimeoutMinutes = (int)Math.Round(double.IsNaN(args.NewValue) ? 0 : args.NewValue);
+        UpdateTimeoutHint(EditorTask.TimeoutAction);
     }
 
     private void OnConfirmEnterChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
     {
-        if (_syncing || !_isPageLoaded || VM.SelectedTask is null)
+        if (_syncing || !_isPageLoaded || EditorTask is null)
         {
             return;
         }
 
-        VM.SelectedTask.ConfirmEnterDelaySeconds = (int)Math.Round(double.IsNaN(args.NewValue) ? 0 : args.NewValue);
+        EditorTask.ConfirmEnterDelaySeconds = (int)Math.Round(double.IsNaN(args.NewValue) ? 0 : args.NewValue);
     }
 
     private void OnTimeoutActionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_syncing || !_isPageLoaded || VM.SelectedTask is null)
+        if (_syncing || !_isPageLoaded || EditorTask is null)
         {
             return;
         }
@@ -3310,14 +3334,14 @@ public sealed partial class TasksPage : Page
         var key = SelectedKey((ComboBox)sender, e);
         if (key is not null)
         {
-            VM.SelectedTask.TimeoutAction = key;
+            EditorTask.TimeoutAction = key;
             UpdateTimeoutHint(key);
         }
     }
 
     private void OnWaitModeChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_syncing || !_isPageLoaded || VM.SelectedTask is null)
+        if (_syncing || !_isPageLoaded || EditorTask is null)
         {
             return;
         }
@@ -3325,8 +3349,8 @@ public sealed partial class TasksPage : Page
         var key = SelectedKey((ComboBox)sender, e);
         if (key is not null)
         {
-            VM.SelectedTask.WaitMode = key;
-            SyncWaitMode(VM.SelectedTask);
+            EditorTask.WaitMode = key;
+            SyncWaitMode(EditorTask);
         }
     }
 
@@ -3423,13 +3447,13 @@ public sealed partial class TasksPage : Page
     {
         if (!_isPageLoaded || _argsFlyout is not null || _argsPresetRevision == LaunchPresetStore.Library.Rev) return;
         ReloadArgsForCurrentTask(autoFillPrimary: false);
-        RefreshScriptSummary(VM.SelectedTask);
+        RefreshScriptSummary(EditorTask);
     }
 
     private void OnArgsDropClick(object sender, RoutedEventArgs e)
     {
         RefreshScriptAdaptationLibrary();
-        var task = VM.SelectedTask;
+        var task = EditorTask;
         if (task is null)
         {
             return;
@@ -3512,7 +3536,7 @@ public sealed partial class TasksPage : Page
             return;
         }
 
-        var task = VM.SelectedTask;
+        var task = EditorTask;
         var match = task is null ? null : LaunchPresetResolver.Match(_argsChoices, task.Args);
         if (match is not null)
         {
@@ -3523,7 +3547,7 @@ public sealed partial class TasksPage : Page
     /// <summary>把一条候选写进任务；界面上的 Text 会跟着 Args 由绑定更新。</summary>
     private void ApplyChoice(LaunchChoice choice)
     {
-        var task = VM.SelectedTask;
+        var task = EditorTask;
         if (task is null)
         {
             return;
@@ -3544,7 +3568,7 @@ public sealed partial class TasksPage : Page
     /// </summary>
     private void ReloadArgsForCurrentTask(bool autoFillPrimary)
     {
-        var task = VM.SelectedTask;
+        var task = EditorTask;
         var saved = _suppressArgsEvents;
         _suppressArgsEvents = true;
         try
@@ -3612,7 +3636,7 @@ public sealed partial class TasksPage : Page
     /// </summary>
     private void ApplyLogPlan()
     {
-        var task = VM.SelectedTask;
+        var task = EditorTask;
         if (task is null || _argsLogPlan is null || !_argsLogPlan.Enabled || !_argsLogPlan.HasDirectory)
         {
             RefreshProfileHints();
@@ -3664,7 +3688,7 @@ public sealed partial class TasksPage : Page
 
     private void OnExternalLogViewChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_syncing || !_isPageLoaded || VM.SelectedTask is not { } task)
+        if (_syncing || !_isPageLoaded || EditorTask is not { } task)
         {
             return;
         }
@@ -3678,7 +3702,7 @@ public sealed partial class TasksPage : Page
 
     private void OnExternalLogEncodingChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_syncing || !_isPageLoaded || VM.SelectedTask is not { } task)
+        if (_syncing || !_isPageLoaded || EditorTask is not { } task)
         {
             return;
         }
@@ -3705,7 +3729,7 @@ public sealed partial class TasksPage : Page
             return;
         }
 
-        var task = VM.SelectedTask;
+        var task = EditorTask;
         if (task is null || task.ExternalLogTouched)
         {
             return;
@@ -3733,7 +3757,7 @@ public sealed partial class TasksPage : Page
     /// <summary>状态行 + 两个按钮的可用性，全部由"识别结果 + 是否已自定义"推导。</summary>
     private void RefreshLogProfileHint()
     {
-        var task = VM.SelectedTask;
+        var task = EditorTask;
         ApplyLogPresetButton.IsEnabled = false;
         RestoreLogPresetButton.Visibility = Visibility.Collapsed;
 
@@ -3801,11 +3825,11 @@ public sealed partial class TasksPage : Page
     }
 
     private void OnCleanupFieldGotFocus(object sender, RoutedEventArgs e)
-        => _cleanupSnapshot = CleanupFingerprint(VM.SelectedTask);
+        => _cleanupSnapshot = CleanupFingerprint(EditorTask);
 
     private void OnCleanupFieldLostFocus(object sender, RoutedEventArgs e)
     {
-        var task = VM.SelectedTask;
+        var task = EditorTask;
         if (task is null)
         {
             return;
@@ -3831,7 +3855,7 @@ public sealed partial class TasksPage : Page
     /// </summary>
     private void OnResetCleanupClick(object sender, RoutedEventArgs e)
     {
-        var task = VM.SelectedTask;
+        var task = EditorTask;
         if (task is null)
         {
             return;
@@ -3863,7 +3887,7 @@ public sealed partial class TasksPage : Page
     /// </summary>
     private void RefreshCleanupHint()
     {
-        var task = VM.SelectedTask;
+        var task = EditorTask;
         CleanupResetButton.Visibility = Visibility.Collapsed;
 
         if (task is null)
@@ -3921,7 +3945,7 @@ public sealed partial class TasksPage : Page
     /// </summary>
     private void OnFillCleanupFromRunClick(object sender, RoutedEventArgs e)
     {
-        var task = VM.SelectedTask;
+        var task = EditorTask;
         if (task is null)
         {
             return;
@@ -4015,7 +4039,7 @@ public sealed partial class TasksPage : Page
     /// <summary>当前参数命中的那条预设所带的清理建议（手打参数时可能没有）。</summary>
     private LaunchCleanup? CurrentCleanup()
     {
-        var task = VM.SelectedTask;
+        var task = EditorTask;
         if (task is null)
         {
             return null;
@@ -4062,7 +4086,7 @@ public sealed partial class TasksPage : Page
     /// </summary>
     private void RefreshArgsHint()
     {
-        var task = VM.SelectedTask;
+        var task = EditorTask;
         if (task is null)
         {
             ArgsHintText.Text = string.Empty;
@@ -4176,7 +4200,7 @@ public sealed partial class TasksPage : Page
 
     private async void OnBrowseScript(object sender, RoutedEventArgs e)
     {
-        if (VM.SelectedTask is not { } task)
+        if (EditorTask is not { } task)
         {
             return;
         }
@@ -4190,7 +4214,7 @@ public sealed partial class TasksPage : Page
 
         // 选文件期间用户可能切走、删掉或新建了任务：认准同一个对象再写，
         // 否则脚本路径与自动生成的任务名会落到相邻那一条上。
-        if (string.IsNullOrEmpty(path) || !ReferenceEquals(VM.SelectedTask, task))
+        if (string.IsNullOrEmpty(path) || !ReferenceEquals(EditorTask, task))
         {
             return;
         }

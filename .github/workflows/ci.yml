@@ -108,11 +108,28 @@ jobs:
           dotnet run --project winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj --configuration Release -- --adaptations $payload $icons | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+  calendar-v2:
+    name: 校验任务库与日历 V2
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: 执行任务库与日历 V2 回归
+        shell: pwsh
+        run: |
+          dotnet run --project winui3/tests/CalendarV2Checks/CalendarV2Checks.csproj --configuration Release
+          if ($LASTEXITCODE -ne 0) { throw '任务库与日历 V2 回归未通过' }
+
   build:
     name: 编译
-    needs: [adaptations, mas-compatibility]
+    needs: [adaptations, calendar-v2, mas-compatibility]
     if: >-
       !cancelled() && needs.adaptations.result == 'success' &&
+      needs.calendar-v2.result == 'success' &&
       needs.adaptations.outputs.data_only != 'true' &&
       (needs.mas-compatibility.result == 'success' || needs.mas-compatibility.result == 'skipped')
     uses: ./.github/workflows/build.yml

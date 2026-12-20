@@ -97,7 +97,7 @@ public sealed partial class TasksPage
         return task is not null && _isPageLoaded && VM.CanEdit && !HasMasDraft
             && _settingsGroup == "host"
             && ReferenceEquals(_settingsTask, task)
-            && ReferenceEquals(VM.SelectedTask, task)
+            && ReferenceEquals(EditorTask, task)
             && IsSettingsTarget(task)
             && task.MasPlugin is not null;
     }
@@ -181,7 +181,7 @@ public sealed partial class TasksPage
             if (!StillSameTarget()) return;
             var previousPath = task.ScriptPath;
             var previousProfile = task.MasProfileJson;
-            if (!VM.TrySaveEdit("mas-program", correlation, () =>
+            if (!ApplyEditorChange("mas-program", correlation, () =>
                 {
                     task.ScriptPath = path;
                     if (updatedProfileJson is not null) task.SetMasProfileJson(updatedProfileJson);
@@ -191,7 +191,7 @@ public sealed partial class TasksPage
                     task.MasProfileJson = previousProfile;
                 }))
             {
-                if (_isPageLoaded && ReferenceEquals(VM.SelectedTask, task)) RefreshScriptSummary(task);
+                if (_isPageLoaded && ReferenceEquals(EditorTask, task)) RefreshScriptSummary(task);
                 ShowEditFailure("未能更换 MAS 托管程序，已还原原配置", correlation);
                 return;
             }
@@ -203,7 +203,7 @@ public sealed partial class TasksPage
                 ShowEditFailure("未能更换 MAS 托管程序", correlation);
             return;
         }
-        if (_isPageLoaded && ReferenceEquals(VM.SelectedTask, task)) RefreshScriptSummary(task);
+        if (_isPageLoaded && ReferenceEquals(EditorTask, task)) RefreshScriptSummary(task);
     }
 
     private async Task ShowScriptCatalogAsync(TaskConfig? managementTask)
@@ -214,13 +214,13 @@ public sealed partial class TasksPage
         {
             if (!IsMasHostTarget(managementTask)) return;
         }
-        else
+        else if (LibraryOwner is null)
         {
             if (VM.SelectedScope is not { CanAddTask: true } selectedScope) return;
             scope = selectedScope;
         }
 
-        var channelId = managementTask?.ChannelId ?? scope!.Id;
+        var channelId = LibraryOwner is not null ? LibraryEnvironment : managementTask?.ChannelId ?? scope!.Id;
         var remote = ScriptRunsOnRemoteHost(channelId);
         var mainSession = IsControllerMainMasSession(channelId);
         var theme = Application.Current.Resources;
@@ -346,7 +346,7 @@ public sealed partial class TasksPage
         var dialog = new ContentDialog
         {
             Title = header,
-            PrimaryButtonText = managementTask is not null ? "正在读取组件…" : "选择并加入队列",
+            PrimaryButtonText = managementTask is not null ? "正在读取组件…" : LibraryOwner != null ? "创建任务" : "选择并加入队列",
             CloseButtonText = managementTask is not null ? "关闭" : "取消",
             DefaultButton = ContentDialogButton.Primary,
             IsPrimaryButtonEnabled = false,
@@ -595,7 +595,7 @@ public sealed partial class TasksPage
             }
             else
             {
-                dialog.PrimaryButtonText = "选择脚本并加入队列";
+                dialog.PrimaryButtonText = LibraryOwner != null ? "创建 MAS 任务" : "选择脚本并加入队列";
                 dialog.SecondaryButtonText = updateAvailable ? $"更新到 {target.Version}" : string.Empty;
                 dialog.IsPrimaryButtonEnabled = !installingMas;
                 dialog.IsSecondaryButtonEnabled = !installingMas && updateAvailable;
@@ -801,7 +801,7 @@ public sealed partial class TasksPage
             dialog.IsPrimaryButtonEnabled = !browsingMas && list.SelectedItem is ScriptCatalogItem;
             search.Text = browsingMas ? "" : localSearch;
             Filter();
-            if (!browsingMas) { dialog.PrimaryButtonText = "选择并加入队列"; dialog.SecondaryButtonText = string.Empty; RefreshCatalog(); return; }
+            if (!browsingMas) { dialog.PrimaryButtonText = LibraryOwner != null ? "创建任务" : "选择并加入队列"; dialog.SecondaryButtonText = string.Empty; RefreshCatalog(); return; }
             ShowMasSelection();
             await RefreshMasCatalogAsync();
         };
@@ -836,7 +836,7 @@ public sealed partial class TasksPage
                 if (IsMasHostTarget(managementTask)) RefreshScriptSummary(managementTask);
                 return;
             }
-            if (!_isPageLoaded || scope is null || VM.SelectedScope?.Id != scope.Id) return;
+            if (!_isPageLoaded || (LibraryOwner is null && (scope is null || VM.SelectedScope?.Id != scope.Id))) return;
 
             MasComponents.Package? component = null;
             if (browsingMas && result == ContentDialogResult.Primary &&
@@ -850,7 +850,7 @@ public sealed partial class TasksPage
             {
                 var exe = await PickMasProgramPathAsync(window, component, taskPath: string.Empty, remote,
                     "无法添加 MAS 任务",
-                    () => _isPageLoaded && VM.CanEdit && scope is not null && VM.SelectedScope?.Id == scope.Id);
+                    () => _isPageLoaded && VM.CanEdit && (LibraryOwner is not null || (scope is not null && VM.SelectedScope?.Id == scope.Id)));
                 if (exe is null) return;
                 var schema = MasProfile.NormalizeSchema(component.ScriptType, component.Editor);
                 var profile = MasProfile.CreateDefault(component.ScriptType,
@@ -861,13 +861,18 @@ public sealed partial class TasksPage
                     await DialogHelper.ShowMessageAsync("无法添加 MAS 任务", MasUnsupportedDeviceMessage(boundAccounts));
                     return;
                 }
-                if (VM.AddTaskRelativeToSelection(TaskKinds.Script, append: true) is { } added)
+                if ((LibraryOwner is not null ? new TaskConfig() : VM.AddTaskRelativeToSelection(TaskKinds.Script, append: true)) is { } added)
                 {
                     added.MasPlugin = component.Name;
                     added.Name = component.DisplayName;
                     added.ScriptPath = exe;
                     added.WaitMode = WaitModes.DirectProcess;
                     added.SetMasProfileJson(profile.ToJson());
+                    if (LibraryOwner is not null)
+                    {
+                        LibraryOwner.CreateDraft(added, false);
+                        return;
+                    }
                     RecordAddedTask(added);
                     TaskList.ScrollIntoView(added);
                     await EditMasProfileAsync(added);
@@ -878,6 +883,12 @@ public sealed partial class TasksPage
             var project = selected is null ? null : LaunchPresetStore.Library.Projects.FirstOrDefault(candidate =>
                 candidate.Id.Equals(selected.Project.Id, StringComparison.OrdinalIgnoreCase));
             if (project is null && !(addManually && result == ContentDialogResult.None)) return;
+
+            if (LibraryOwner is not null)
+            {
+                LibraryOwner.CreateDraft(project is null ? new TaskConfig { Name = "" } : ScriptSetup.NewScript(project, ""), true);
+                return;
+            }
 
             if (VM.AddTaskRelativeToSelection(TaskKinds.Script, project, append: true) is { } task)
             {
@@ -951,7 +962,7 @@ public sealed partial class TasksPage
         ScriptTransferStatus.Visibility = transferringTask ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private bool ScriptRunsOnRemoteHost(TaskConfig task) => ScriptRunsOnRemoteHost(task.ChannelId);
+    private bool ScriptRunsOnRemoteHost(TaskConfig task) => ScriptRunsOnRemoteHost(LibraryOwner is null ? task.ChannelId : LibraryEnvironment);
 
     private async Task<string?> PromptRemoteMasProgramPathAsync(string displayName, string taskPath)
     {
@@ -1046,13 +1057,13 @@ public sealed partial class TasksPage
     }
 
     private bool CanSetScriptPath(TaskConfig task, string channelId) =>
-        _isPageLoaded && VM.CanEdit && VM.Tasks.Contains(task) && task.IsScriptTask && task.ChannelId == channelId;
+        _isPageLoaded && VM.CanEdit && IsEditorTarget(task) && task.IsScriptTask && task.ChannelId == channelId;
 
     private async void OnChooseScriptDirectory(object sender, RoutedEventArgs e)
     {
         var library = LaunchPresetStore.Library;
         if (_scriptFolderTask is not null || _scriptTransfer is not null
-            || App.MainWindow is not { } window || VM.SelectedTask is not { } task
+            || App.MainWindow is not { } window || EditorTask is not { } task
             || FindScriptProject(task, library) is not { } project || !VM.CanEdit) return;
 
         var channelId = task.ChannelId;
@@ -1133,7 +1144,7 @@ public sealed partial class TasksPage
         {
             var onUi = await DialogHelper.ToUiThreadAsync(window);
             _scriptFolderTask = null;
-            if (onUi && _isPageLoaded) RefreshScriptSummary(VM.SelectedTask);
+            if (onUi && _isPageLoaded) RefreshScriptSummary(EditorTask);
         }
     }
 
@@ -1222,7 +1233,7 @@ public sealed partial class TasksPage
         }
 
         if (task.MasPlugin is not null) task.SynchronizeMasScriptRoot();
-        if (ReferenceEquals(task, VM.SelectedTask)) SyncForm();
+        if (ReferenceEquals(task, EditorTask)) SyncForm();
     }
 
     private void OnManageScriptPackage(object sender, RoutedEventArgs e) => _ = TransferScriptAsync();
@@ -1230,7 +1241,7 @@ public sealed partial class TasksPage
     private void OnScriptMirrorChyanClick(object sender, RoutedEventArgs e)
     {
         VM.Config.PreferMirrorChyanForScripts = ScriptMirrorChyanCheckBox.IsChecked == true;
-        RefreshScriptSummary(VM.SelectedTask);
+        RefreshScriptSummary(EditorTask);
     }
 
     private void OnCancelScriptTransfer(object sender, RoutedEventArgs e) => _scriptTransfer?.Cancel();
@@ -1238,7 +1249,7 @@ public sealed partial class TasksPage
     private async Task TransferScriptAsync()
     {
         var library = LaunchPresetStore.Library;
-        if (App.MainWindow is not { } window || VM.SelectedTask is not { } task || FindScriptProject(task, library) is not { } project
+        if (App.MainWindow is not { } window || EditorTask is not { } task || FindScriptProject(task, library) is not { } project
             || !VM.CanEdit || _scriptTransfer is not null || _scriptFolderTask is not null) return;
 
         using var packageLease = ScriptTransferGate.TryEnter();
@@ -1630,7 +1641,7 @@ public sealed partial class TasksPage
             var onUi = await DialogHelper.ToUiThreadAsync(window, correlation);
             _scriptTransfer = null;
             _scriptTransferTask = null;
-            if (onUi && _isPageLoaded) RefreshScriptSummary(VM.SelectedTask);
+            if (onUi && _isPageLoaded) RefreshScriptSummary(EditorTask);
         }
     }
 
@@ -1742,7 +1753,7 @@ public sealed partial class TasksPage
     {
         _scriptTransferStatus = status;
         _scriptTransferPercent = percent;
-        if (_isPageLoaded) RefreshScriptSummary(VM.SelectedTask);
+        if (_isPageLoaded) RefreshScriptSummary(EditorTask);
     }
 
     private async Task OfferScriptDownloadPageAsync(string page, string message, string title = "无法自动获取脚本",

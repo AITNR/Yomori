@@ -8,6 +8,7 @@ namespace Yomori.Services;
 // Link the production handlers and archive installer. Only the UI, HTTP transport and release source are fakes.
 public sealed partial class YomoriMcpServer
 {
+    private LocalMcpAccess _access = new("fixture-only");
     private readonly string PackageRoot = Directory.CreateTempSubdirectory("yomori-script-check-").FullName;
     private string McpMaterialRoot => Path.Combine(PackageRoot, "gui_profiles");
     private readonly object _lifecycleGate = new();
@@ -31,6 +32,15 @@ public sealed partial class YomoriMcpServer
         internal ConfigManager? ConfigStore;
         internal int RefreshDisplayCalls;
         internal int RefreshAppearanceCalls;
+        internal CalendarStore CalendarPlans { get; set; } = new(Path.Combine(
+            Path.GetTempPath(), "yomori-mcp-calendar-" + Guid.NewGuid().ToString("N") + ".json"));
+        internal bool CalendarModeActive { get; set; }
+        internal int CalendarRefreshCalls;
+        internal void RefreshCalendarClock()
+        {
+            CalendarModeActive = CalendarPlans.Read().CalendarMode;
+            CalendarRefreshCalls++;
+        }
         internal void RefreshMcpDisplayPreferences(bool clientModeChanged) => RefreshDisplayCalls++;
         internal void RefreshMcpAppearance() => RefreshAppearanceCalls++;
         internal bool TrySaveSubtasks(TaskConfig parent, List<SubtaskConfig> draft, bool fromMcp)

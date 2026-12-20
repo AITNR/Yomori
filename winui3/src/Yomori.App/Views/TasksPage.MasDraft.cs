@@ -272,7 +272,7 @@ public sealed partial class TasksPage
             {
                 try
                 {
-                    if (!VM.SaveConfig())
+                    if (LibraryOwner is not null ? !LibraryOwner.PersistDraft() : !VM.SaveConfig())
                     {
                         targetTask.MasProfileJson = previousProfile;
                         session.ShowError("写入磁盘失败，已恢复任务原值；草稿仍保留，请检查后重试。");
@@ -299,7 +299,7 @@ public sealed partial class TasksPage
                     ? $"已加密写回任务并保存到磁盘 {DateTime.Now:HH:mm:ss}"
                     : "已加密写回任务配置。");
                 VM.AppendLog($"[MAS] 已更新本任务的加密账号、声明配置与计划（{session.Profile.AccountCount} 个账号）。");
-                RefreshMasSummary(VM.SelectedTask);
+                RefreshMasSummary(EditorTask);
             }
             return true;
         }

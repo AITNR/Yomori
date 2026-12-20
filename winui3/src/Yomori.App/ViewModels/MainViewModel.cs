@@ -226,6 +226,8 @@ public sealed partial class MainViewModel : ObservableObject
         {
             _agentSessions.StartListeners(new[] { ChannelFromSettings() });
         }
+
+        InitializeCalendarClockState();
     }
 
     // ---------------- 通知中心（铃铛） ----------------
@@ -988,6 +990,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         // 自动保存从这里开始生效：此前的一切赋值都是程序自己的加载与规整，不该写盘。
         EnableAutoSave();
+        InitializeCalendarClock();
 
         // 遥测只在主控端运行；代理模式/自检会话由 ShouldRun 单入口拦截。
         Services.TelemetryService.Start(Config);
@@ -1021,7 +1024,7 @@ public sealed partial class MainViewModel : ObservableObject
         _memorySampleTimer.Tick += (_, _) => LogMemorySample();
         _memorySampleTimer.Start();
 
-        if (Config.AutoStartTasks)
+        if (Config.AutoStartTasks && TryScheduleLegacyAutoStart())
         {
             AppendLog("已启用程序启动后自动开始执行任务。");
             _ = Task.Run(async () =>
@@ -2640,8 +2643,31 @@ public sealed partial class MainViewModel : ObservableObject
     ///
     /// 分组与截断全部由纯函数 <see cref="RdpChannelPlanner.Plan"/> 决定（可单测），
     /// 这里只负责把规划结果落到运行时。
+    /// 日历模式下仅请求打开今日安排，不会自动启动旧队列；旧页手动启动走 <see cref="StartLegacyTasks"/>。
     /// </summary>
     public void Start()
+    {
+        if (CalendarModeActive)
+        {
+            RequestCalendarStart();
+            return;
+        }
+
+        if (CalendarStoreUnavailable)
+        {
+            _ = DialogHelper.ShowMessageAsync("提示",
+                "日历计划文件无法读取，已暂停自动执行。请修复后重新保存日历计划；如确需运行旧版队列，请到旧版编排页手动启动。");
+            return;
+        }
+
+        StartLegacyTasks();
+    }
+
+    /// <summary>
+    /// 明确从旧版页面手动启动原有任务队列。日历模式开启时仍保留此入口，
+    /// 与日历定时共用现有运行互斥和停止流程。
+    /// </summary>
+    public void StartLegacyTasks()
     {
         if (IsRunning || ScriptTransferGate.BlocksStart)
         {

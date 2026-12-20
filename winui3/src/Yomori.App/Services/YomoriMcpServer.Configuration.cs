@@ -26,7 +26,17 @@ public sealed partial class YomoriMcpServer
         var hasPage = limit is not null || cursor is not null;
         var section = McpConfiguration.Text(args, "section") ?? "settings";
         var useTask = args.TryGetProperty("task_id", out _);
-        if (useTask && section is not ("tasks" or "subtasks")) return Err("MCP_CONFIG_INVALID_ARGUMENTS");
+        if (useTask && section is not ("tasks" or "subtasks" or "task_library")) return Err("MCP_CONFIG_INVALID_ARGUMENTS");
+        if (section == "calendar")
+        {
+            if (useScope || useTask || hasPage) return Err("MCP_CONFIG_INVALID_ARGUMENTS");
+            return PublicCalendar();
+        }
+        if (section == "task_library")
+        {
+            if (useScope || useTask && hasPage) return Err("MCP_CONFIG_INVALID_ARGUMENTS");
+            return PublicTaskLibrary(useTask ? McpConfiguration.Text(args, "task_id") : null, limit, cursor);
+        }
         if (section == "settings" && !useScope && !hasPage) return PublicSettings();
         if (section == "layout" && !useScope && !hasPage) return PublicLayout();
         if (section == "appearance" && !useScope && !hasPage) return PublicAppearance();
@@ -67,6 +77,12 @@ public sealed partial class YomoriMcpServer
             "subtask_reorder" => new[] { "action", "expected_revision", "channel_id", "task_id", "subtask_ids" },
             "subtask_remove" => new[] { "action", "expected_revision", "channel_id", "task_id", "subtask_id" },
             "subtask_bind" => new[] { "action", "expected_revision", "channel_id", "task_id", "subtask_id", "material_id" },
+            "calendar_task_create" => new[] { "action", "expected_revision", "patch" },
+            "calendar_task_update" or "calendar_task_archive"
+                => new[] { "action", "expected_revision", "task_id", "patch" },
+            "calendar_task_remove" => new[] { "action", "expected_revision", "task_id" },
+            "calendar_rule_replace" => new[] { "action", "expected_revision", "rule", "slots" },
+            "calendar_rule_restore" => new[] { "action", "expected_revision", "rule" },
             _ => Array.Empty<string>(),
         };
         if (allowed.Length == 0 || !McpConfiguration.Fields(args, allowed))
@@ -76,6 +92,12 @@ public sealed partial class YomoriMcpServer
             return Err("MCP_CONFIG_INVALID_ARGUMENTS");
         if (!_vm.CanEditMcpConfiguration) return Err("MCP_CONFIG_BUSY");
         args.TryGetProperty("patch", out var patch);
+        if (action.StartsWith("calendar_", StringComparison.Ordinal))
+        {
+            // Loopback alone does not identify the caller of a change affecting a future run.
+            if (!_access.TokenRequired) return Err("MCP_CALENDAR_WRITE_REQUIRES_TOKEN");
+            return EditCalendar(action, revision, args);
+        }
         var scoped = McpConfiguration.Text(args, "channel_id");
         var target = FindConfigChannel(scoped);
         return action switch
