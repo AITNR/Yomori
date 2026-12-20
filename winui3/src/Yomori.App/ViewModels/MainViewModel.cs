@@ -9191,7 +9191,6 @@ public sealed partial class MainViewModel : ObservableObject
     /// </summary>
     private void ApplyChannelTick(RdpChannelSession session, RdpChannelTick tick)
     {
-        ObserveQueueProgress(session, tick);
         var tag = session.DisplayName;
 
         // ① 归属不匹配：桥里还是上一轮指令的状态（或本指令尚未落地）→
