@@ -283,7 +283,11 @@ public sealed partial class TasksPage : Page
                 SyncTaskSelection();
                 if (_settingsTask is { } current)
                 {
-                    if (IsSettingsTarget(current)) SyncSettingsHeader(current);
+                    if (IsSettingsTarget(current))
+                    {
+                        SyncSettingsHeader(current);
+                        RefreshSettingsTaskPicker(current);
+                    }
                     else SyncForm();
                 }
                 break;

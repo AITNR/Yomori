@@ -685,6 +685,177 @@ def test_draft_leave_save_and_navigation_guards() -> None:
     )
 
 
+def test_settings_task_picker_avoids_selection_reentrancy() -> None:
+    settings = read_text(VIEWS / "TasksPage.ScriptSettings.cs")
+    page = read_text(VIEWS / "TasksPage.xaml.cs")
+    picker_mutation = re.compile(
+        r"SettingsTaskPicker\s*\.\s*(?:"
+        r"Items\s*\.\s*(?:Clear|Add|Insert|RemoveAt|Remove)\s*\(|"
+        r"ItemsSource\s*=)"
+    )
+
+    def masked_method(source: str, name: str) -> str:
+        return collapse_ws(mask_csharp(method_body(source, name)))
+
+    def method_block(text: str, marker: str, where: str) -> str:
+        start = text.find(marker)
+        require(start >= 0, f"{where}: missing `{marker}`")
+        open_brace = text.find("{", start + len(marker))
+        require(open_brace >= 0, f"{where}: missing block after `{marker}`")
+        close_brace = matching_delimiter(text, open_brace, "{", "}")
+        require(close_brace >= 0, f"{where}: unbalanced block after `{marker}`")
+        return text[open_brace : close_brace + 1]
+
+    handler = masked_method(settings, "OnSettingsTaskChanged")
+    require(
+        not picker_mutation.search(handler),
+        "OnSettingsTaskChanged must not clear or rebuild SettingsTaskPicker.Items",
+    )
+    require(
+        "RefreshSettingsTaskPicker(" not in handler,
+        "OnSettingsTaskChanged must not call RefreshSettingsTaskPicker during SelectionChanged",
+    )
+
+    rollback = method_block(
+        handler,
+        "if (!await FinishSettingsEditAsync())",
+        "OnSettingsTaskChanged rollback",
+    )
+    require(
+        "DispatcherQueue.TryEnqueue(" in rollback
+        and "SelectSettingsTaskPickerItem(current);" in rollback,
+        "failed task switch must defer restoring the original picker selection",
+    )
+    require(
+        not picker_mutation.search(rollback),
+        "failed task switch must not rebuild picker Items",
+    )
+
+    invalid_target = method_block(
+        handler,
+        "if (!IsSettingsTarget(current)",
+        "OnSettingsTaskChanged invalid target",
+    )
+    require_in_order(
+        invalid_target,
+        "DispatcherQueue.TryEnqueue(",
+        "CloseSettingsView();",
+        where="OnSettingsTaskChanged invalid target",
+    )
+    require(
+        not picker_mutation.search(invalid_target),
+        "invalid task target must not rebuild picker Items",
+    )
+
+    header = masked_method(settings, "SyncSettingsHeader")
+    require(
+        not picker_mutation.search(header),
+        "SyncSettingsHeader must not mutate SettingsTaskPicker.Items",
+    )
+    require(
+        "SettingsTaskPicker.Items" not in header
+        and "SettingsTaskPicker.SelectedItem" not in header,
+        "SyncSettingsHeader must not touch picker Items or SelectedItem",
+    )
+
+    select = masked_method(settings, "SelectSettingsTaskPickerItem")
+    require(
+        not picker_mutation.search(select),
+        "SelectSettingsTaskPickerItem must not rebuild picker Items",
+    )
+    require(
+        "SettingsTaskPicker.SelectedItem = selected;" in select,
+        "SelectSettingsTaskPickerItem must restore the existing selected item",
+    )
+    require(
+        "if (ReferenceEquals(SettingsTaskPicker.SelectedItem, selected)) return;" in select,
+        "SelectSettingsTaskPickerItem must skip assigning the same selected item",
+    )
+
+    refresh = masked_method(settings, "RefreshSettingsTaskPicker")
+    require(
+        "if (SettingsTaskPicker.IsDropDownOpen)" in refresh,
+        "RefreshSettingsTaskPicker must preserve the open-dropdown guard",
+    )
+    require(
+        "_settingsTaskPickerRefreshPending = true;" in refresh
+        and "_settingsTaskPickerRefreshPending = false;" in refresh,
+        "RefreshSettingsTaskPicker must maintain the pending refresh marker",
+    )
+    require_in_order(
+        refresh,
+        "SettingsTaskPicker.Items.Clear();",
+        "SettingsTaskPicker.Items.Add(entry);",
+        where="RefreshSettingsTaskPicker",
+    )
+
+    _, _, _, refresh_open, refresh_close = locate_method(
+        settings, "RefreshSettingsTaskPicker", require_body=True
+    )
+    for path in sorted(VIEWS.glob("TasksPage*.cs")):
+        masked = mask_csharp(read_text(path))
+        matches = list(picker_mutation.finditer(masked))
+        if path.name == "TasksPage.ScriptSettings.cs":
+            require(
+                matches,
+                "RefreshSettingsTaskPicker must own SettingsTaskPicker Items Clear/Add",
+            )
+            for match in matches:
+                require(
+                    refresh_open <= match.start() <= refresh_close,
+                    "SettingsTaskPicker.Items may only be rebuilt inside RefreshSettingsTaskPicker",
+                )
+        else:
+            require(
+                not matches,
+                f"{path.name} must not rebuild SettingsTaskPicker.Items",
+            )
+
+    for method_name in ("OpenScriptSettings", "ReturnToOverviewAsync"):
+        code = masked_method(settings, method_name)
+        require_in_order(
+            code,
+            "RefreshSettingsTaskPicker(task);",
+            "SyncSettingsHeader(task);",
+            where=method_name,
+        )
+
+    property_changed = masked_method(page, "OnViewModelPropertyChanged")
+    scope_case = re.search(
+        r"case nameof\(MainViewModel\.ScopeTasks\):(.*?)\bbreak;",
+        property_changed,
+        re.S,
+    )
+    require(scope_case is not None, "OnViewModelPropertyChanged lost its ScopeTasks branch")
+    require(
+        "RefreshSettingsTaskPicker(current);" in scope_case.group(1),
+        "ScopeTasks changes must refresh SettingsTaskPicker outside SelectionChanged",
+    )
+
+    root = ET.parse(VIEWS / "TasksPage.xaml").getroot()
+    picker = next(
+        (node for node in root.iter() if node.get(XAML_NAME) == "SettingsTaskPicker"),
+        None,
+    )
+    require(picker is not None, "TasksPage.xaml lost SettingsTaskPicker")
+    require(
+        picker.get("DropDownClosed") == "OnSettingsTaskPickerDropDownClosed",
+        "SettingsTaskPicker must handle DropDownClosed for pending refreshes",
+    )
+
+    dropdown_closed = masked_method(settings, "OnSettingsTaskPickerDropDownClosed")
+    require(
+        "if (!_settingsTaskPickerRefreshPending) return;" in dropdown_closed,
+        "DropDownClosed handler must ignore refreshes when none are pending",
+    )
+    require_in_order(
+        dropdown_closed,
+        "DispatcherQueue.TryEnqueue(",
+        "RefreshSettingsTaskPicker(task);",
+        where="OnSettingsTaskPickerDropDownClosed",
+    )
+
+
 def test_keyboard_selftest_and_existing_controls_remain() -> None:
     page = read_text(VIEWS / "TasksPage.xaml.cs")
 
@@ -732,6 +903,7 @@ TESTS = (
     ("entry points use OpenScriptSettings and the old MAS dialog is gone", test_entry_points_and_old_mas_dialog_removal),
     ("settings groups route correctly and isolate MAS tasks", test_group_routes_and_mas_isolation),
     ("draft leave, save and navigation guards stay intact", test_draft_leave_save_and_navigation_guards),
+    ("settings task picker avoids SelectionChanged reentrancy", test_settings_task_picker_avoids_selection_reentrancy),
     ("keyboard isolation and existing UI selftest remain", test_keyboard_selftest_and_existing_controls_remain),
 )
 

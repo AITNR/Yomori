@@ -665,7 +665,8 @@
                 </Grid>
                 <ComboBox x:Name="SettingsTaskPicker" Grid.Column="2" MinWidth="135" MaxWidth="255"
                           AutomationProperties.Name="切换当前通道的脚本任务"
-                          SelectionChanged="OnSettingsTaskChanged" VerticalAlignment="Center" />
+                          SelectionChanged="OnSettingsTaskChanged" DropDownClosed="OnSettingsTaskPickerDropDownClosed"
+                          VerticalAlignment="Center" />
                 <StackPanel Grid.Row="1" Grid.ColumnSpan="2" Orientation="Horizontal" Spacing="8">
                     <TextBlock x:Name="SettingsOverviewTitle" Text="设置总览" FontWeight="SemiBold" VerticalAlignment="Center" />
                     <HyperlinkButton x:Name="SettingsHome" Content="设置总览" Padding="0,4" Click="OnSettingsHome" />

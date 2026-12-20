@@ -17,6 +17,7 @@ public sealed partial class TasksPage
     private string? _settingsChannel;
     private bool _changingSettings;
     private bool _syncingSettingsPicker;
+    private bool _settingsTaskPickerRefreshPending;
     private bool _narrowTasks;
     private double _quickScroll;
 
@@ -65,6 +66,7 @@ public sealed partial class TasksPage
         ApplySettingsLayout();
         // 新任务先选中，随后才写入目录或 MAS 元数据。
         SyncForm();
+        RefreshSettingsTaskPicker(task);
         SyncSettingsHeader(task);
         if (group is not null) EnterSettingsGroup(group);
         else FocusSettings(LaunchCard);
@@ -87,7 +89,16 @@ public sealed partial class TasksPage
         SettingsIcon.ProjectId = task.ScriptProjectId;
         SettingsIcon.TaskName = task.Name;
         SettingsIcon.ScriptPath = task.ScriptPath;
+    }
 
+    private void RefreshSettingsTaskPicker(TaskConfig task)
+    {
+        if (SettingsTaskPicker.IsDropDownOpen)
+        {
+            _settingsTaskPickerRefreshPending = true;
+            return;
+        }
+        _settingsTaskPickerRefreshPending = false;
         _syncingSettingsPicker = true;
         try
         {
@@ -105,6 +116,38 @@ public sealed partial class TasksPage
             SettingsTaskPicker.IsEnabled = SettingsTaskPicker.Items.Count > 1;
         }
         finally { _syncingSettingsPicker = false; }
+    }
+
+    private void SelectSettingsTaskPickerItem(TaskConfig task)
+    {
+        object? selected = null;
+        foreach (var entry in SettingsTaskPicker.Items)
+        {
+            if (entry is ComboBoxItem { Tag: TaskConfig tagged } && ReferenceEquals(tagged, task))
+            {
+                selected = entry;
+                break;
+            }
+        }
+        if (ReferenceEquals(SettingsTaskPicker.SelectedItem, selected)) return;
+
+        _syncingSettingsPicker = true;
+        try
+        {
+            SettingsTaskPicker.SelectedItem = selected;
+        }
+        finally { _syncingSettingsPicker = false; }
+    }
+
+    private void OnSettingsTaskPickerDropDownClosed(object sender, object e)
+    {
+        if (!_settingsTaskPickerRefreshPending) return;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_isPageLoaded || _changingSettings || _settingsTask is not { } task ||
+                !IsSettingsTarget(task)) return;
+            RefreshSettingsTaskPicker(task);
+        });
     }
 
     private void SyncSettingsSections(TaskConfig task)
@@ -308,6 +351,7 @@ public sealed partial class TasksPage
             return;
         }
         _settingsGroup = null;
+        RefreshSettingsTaskPicker(task);
         SyncSettingsHeader(task);
         RefreshScriptSummary(task);
         SyncSettingsSections(task);
@@ -359,7 +403,7 @@ public sealed partial class TasksPage
         _settingsGroup = null;
         SettingsOverview.Visibility = MasGroupHost.Visibility = Visibility.Collapsed;
         MasGroupHost.Content = null;
-        SettingsTaskPicker.Items.Clear();
+        _settingsTaskPickerRefreshPending = false;
         ApplySettingsLayout();
     }
 
@@ -373,14 +417,23 @@ public sealed partial class TasksPage
         if (!await FinishSettingsEditAsync())
         {
             SyncSettingsHeader(current);
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!_isPageLoaded || _changingSettings || !ReferenceEquals(_settingsTask, current)) return;
+                SelectSettingsTaskPickerItem(current);
+            });
             return;
         }
         if (!_isPageLoaded) return;
         if (!IsSettingsTarget(current) || !VM.ScopeTasks.Contains(target) || !target.IsScriptTask ||
             target.ChannelId != _settingsChannel)
         {
-            CloseSettingsView();
-            ShowToggleNotice("通道任务已变更，请重新选择脚本。", "知道了", null);
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!_isPageLoaded || _changingSettings || !ReferenceEquals(_settingsTask, current)) return;
+                CloseSettingsView();
+                ShowToggleNotice("通道任务已变更，请重新选择脚本。", "知道了", null);
+            });
             return;
         }
         _settingsGroup = null;
