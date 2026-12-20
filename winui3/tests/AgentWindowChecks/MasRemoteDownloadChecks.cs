@@ -167,7 +167,7 @@ static class MasRemoteDownloadChecks
         var otherChunks = 0;
         AgentMasDuplexStream? otherStream = null;
         otherStream = new AgentMasDuplexStream(Generation, CommandId, otherExecution, Sid,
-            (frame, _) =>
+            (frame, cancellationToken) =>
             {
                 lock (otherFrames) otherFrames.Add(frame);
                 if (frame is MasDownloadDataFrame data)
@@ -205,7 +205,7 @@ static class MasRemoteDownloadChecks
         var chunks = 0;
         AgentMasDuplexStream? failedStream = null;
         failedStream = new AgentMasDuplexStream(Generation, CommandId, executionId, Sid,
-            (frame, _) =>
+            (frame, cancellationToken) =>
             {
                 lock (frames) frames.Add(frame);
                 if (frame is MasDownloadDataFrame data)
@@ -238,7 +238,7 @@ static class MasRemoteDownloadChecks
         var duplicateChunks = 0;
         AgentMasDuplexStream? duplicateStream = null;
         duplicateStream = new AgentMasDuplexStream(Generation, CommandId, duplicateExecution, Sid,
-            (frame, _) =>
+            (frame, cancellationToken) =>
             {
                 lock (duplicateFrames) duplicateFrames.Add(frame);
                 if (frame is MasDownloadDataFrame data)
