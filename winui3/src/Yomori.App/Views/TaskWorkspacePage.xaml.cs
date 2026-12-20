@@ -78,7 +78,7 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
                 _calendar.Document.Runs = current.Runs;
                 RenderPage();
             }
-            catch (Exception ex) { Report(ex); }
+            catch (Exception ex) { FailureLog.Write("task-workspace.sessions-refresh", ex); Report(ex); }
         });
     }
 
@@ -103,6 +103,7 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
         }
         catch (Exception ex)
         {
+            FailureLog.Write("task-workspace.load", ex);
             _ready = false;
             Actions.Children.Clear();
             Actions.Children.Add(Command("重新读取", LoadWorkspace));
@@ -222,13 +223,12 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
         if (_busy) return;
         _busy = true;
         try { await action(); }
-        catch (Exception ex) { Report(ex); }
+        catch (Exception ex) { FailureLog.Write("task-workspace.action", ex); Report(ex); }
         finally { _busy = false; }
     }
 
     private void Report(Exception ex)
     {
-        FailureLog.Write("task-workspace", ex);
         Inform("操作未完成", ex is InvalidOperationException or System.IO.InvalidDataException
             ? ex.Message : "请检查文件权限或配置内容，修复后重试。详情已记录到日志。", InfoBarSeverity.Error);
     }

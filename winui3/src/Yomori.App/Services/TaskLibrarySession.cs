@@ -310,6 +310,7 @@ public sealed class TaskLibrarySession
         }
         catch (Exception error) when (IsStorageFailure(error))
         {
+            FailureLog.Write("task-library.read", error);
             throw new InvalidOperationException("读取任务库失败，请稍后重试。", error);
         }
     }
@@ -322,6 +323,7 @@ public sealed class TaskLibrarySession
         }
         catch (Exception error) when (IsStorageFailure(error))
         {
+            FailureLog.Write("task-library.save", error);
             throw new InvalidOperationException(
                 "保存任务库失败，当前草稿已保留，请稍后重试。", error);
         }

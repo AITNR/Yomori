@@ -54,6 +54,7 @@ public static class OrchestrationBackup
         }
         catch (JsonException error)
         {
+            FailureLog.Write("calendar-restore.manifest", error);
             throw new InvalidDataException("备份清单无法解析，未恢复。", error);
         }
 
@@ -83,6 +84,7 @@ public static class OrchestrationBackup
         }
         catch (JsonException error)
         {
+            FailureLog.Write("calendar-restore.document", error);
             throw new InvalidDataException("备份中的日历 V2 无法解析，未恢复。", error);
         }
 
@@ -100,6 +102,7 @@ public static class OrchestrationBackup
             catch (Exception error) when (error is IOException or UnauthorizedAccessException
                                               or InvalidDataException or JsonException)
             {
+                FailureLog.Write("calendar-restore.read", error);
                 throw new InvalidOperationException("当前日历计划无法读取，未覆盖原文件。请先处理当前文件后重试。", error);
             }
 
@@ -114,6 +117,7 @@ public static class OrchestrationBackup
             catch (Exception error) when (error is IOException or UnauthorizedAccessException
                                               or InvalidDataException or JsonException)
             {
+                FailureLog.Write("calendar-restore.save", error);
                 throw new InvalidOperationException("保存恢复后的日历计划失败，当前文件未被覆盖。", error);
             }
         }

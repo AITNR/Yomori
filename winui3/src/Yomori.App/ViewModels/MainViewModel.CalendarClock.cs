@@ -613,14 +613,16 @@ public sealed partial class MainViewModel
                 string? result = null;
                 Exception? failure = null;
                 try { result = await dispatchTask; }
-                catch (Exception error) { failure = error; }
+                catch (Exception error)
+                {
+                    failure = error;
+                    FailureLog.Write("calendar-clock.dispatch", error, item.SlotId, level: FailureLog.Level.Warning);
+                }
 
                 await RunOnUiThreadAsync(() =>
                 {
                     if (failure is not null)
                     {
-                        FailureLog.Write("calendar-clock.dispatch", failure, item.SlotId,
-                            level: FailureLog.Level.Warning);
                         AppendLog($"[日历定时] {item.DisplayTime} 自动启动失败，详情已写入诊断日志。");
                     }
                     else if (!string.IsNullOrWhiteSpace(result))

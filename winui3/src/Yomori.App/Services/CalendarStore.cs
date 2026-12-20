@@ -184,14 +184,21 @@ public sealed class CalendarStore
         var directory = Path.GetDirectoryName(_path);
         if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
         var deadline = Environment.TickCount64 + LockTimeoutMilliseconds;
+        var reported = false;
         while (true)
         {
             try
             {
                 return new FileStream(_lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             }
-            catch (IOException) when (Environment.TickCount64 < deadline)
+            catch (IOException error) when (Environment.TickCount64 < deadline)
             {
+                // Brief contention is expected. Report a sustained wait once, not every retry.
+                if (!reported && deadline - Environment.TickCount64 < LockTimeoutMilliseconds - 1000)
+                {
+                    reported = true;
+                    FailureLog.Write("calendar-store.lock-wait", error, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+                }
                 Thread.Sleep(10);
             }
         }
@@ -217,8 +224,9 @@ public sealed class CalendarStore
             {
                 if (File.Exists(temp)) File.Delete(temp);
             }
-            catch
+            catch (Exception cleanupError)
             {
+                FailureLog.Write("calendar-store.temp-cleanup", cleanupError, level: FailureLog.Level.Warning);
             }
         }
     }

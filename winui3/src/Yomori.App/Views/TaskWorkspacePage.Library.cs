@@ -184,7 +184,7 @@ public sealed partial class TaskWorkspacePage
             if (_form.EditingStep) { _form.BackToSteps(); return; }
             if (await _form.FinishLibraryGroupAsync()) ShowOverview();
         }
-        catch (Exception ex) { Report(ex); }
+        catch (Exception ex) { FailureLog.Write("task-library.editor-back", ex); Report(ex); }
     }
 
     private async Task RenameAsync()
@@ -250,7 +250,7 @@ public sealed partial class TaskWorkspacePage
             Inform("任务已保存", "后续执行会使用新配置，已启动的任务不受影响。", InfoBarSeverity.Success);
             return true;
         }
-        catch (Exception ex) { Report(ex); return false; }
+        catch (Exception ex) { FailureLog.Write("task-library.persist-draft", ex); Report(ex); return false; }
     }
 
     internal async Task<bool> SaveLibraryAsync()

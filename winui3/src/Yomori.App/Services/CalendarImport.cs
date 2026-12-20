@@ -329,10 +329,11 @@ internal static class CalendarImport
             stream.Flush(flushToDisk: true);
             return folder;
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("calendar-import.backup", error);
             try { Directory.Delete(folder, recursive: true); }
-            catch { }
+            catch (Exception cleanupError) { FailureLog.Write("calendar-import.cleanup", cleanupError, level: FailureLog.Level.Warning); }
             throw;
         }
     }
@@ -348,6 +349,7 @@ internal static class CalendarImport
         }
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
+            FailureLog.Write("calendar-import.source-absent", level: FailureLog.Level.Info, localOnly: true, coalesce: true);
             return new BackupEntry(kind, sourcePath, Path.GetFileName(destination) ?? string.Empty, false, 0);
         }
 

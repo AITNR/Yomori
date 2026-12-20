@@ -668,6 +668,7 @@ public sealed partial class MainViewModel
         }
         catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException)
         {
+            FailureLog.Write("calendar-path.combine", error, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             return trimmed;
         }
     }
@@ -684,6 +685,7 @@ public sealed partial class MainViewModel
         }
         catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException)
         {
+            FailureLog.Write("calendar-path.rooted", error, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             return false;
         }
     }

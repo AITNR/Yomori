@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Yomori.Models;
+using Yomori.Services;
 
 namespace Yomori.Views;
 
@@ -94,6 +95,11 @@ public sealed partial class TasksPage
     {
         if (LibraryOwner is null) return VM.TrySaveEdit(operation, correlation, apply, rollback);
         try { apply(); return true; }
-        catch { rollback(); throw; }
+        catch (Exception error)
+        {
+            FailureLog.Write("task-library.editor-apply", error);
+            rollback();
+            throw;
+        }
     }
 }
