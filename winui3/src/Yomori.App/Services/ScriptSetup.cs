@@ -27,6 +27,10 @@ internal sealed record ScriptRequest(string Action, string? ProjectId, string? C
             ("yomori_scripts", "installed") => new ScriptRequest(action, Read("projectId"), Read("channelId"), null, null, null, null, null),
             ("yomori_scripts", "inspect") or ("yomori_script_package", "cancel") =>
                 new ScriptRequest(action, null, null, null, null, null, null, Need("operationId")),
+            ("yomori_script_package", "import_preview") => new ScriptRequest(action, Need("projectId"), null,
+                null, null, null, null, null),
+            ("yomori_script_package", "import") => new ScriptRequest(action, Need("projectId"), null,
+                null, null, null, Need("confirmation"), null),
             ("yomori_script_package", "download" or "update") => new ScriptRequest(action, Need("projectId"), null,
                 null, action == "update" ? Need("entryId") : null, null, Read("confirmation"), null),
             ("yomori_script_task", "create" or "update") => new ScriptRequest(action, Need("projectId"), Need("channelId"),
@@ -98,6 +102,33 @@ internal static class ScriptSetup
             presets = Choices.Select(c => new { presetId = c.Key, label = c.Summary, primary = c.Primary }),
             needsManualSetup = Choices.Count == 0,
         };
+    }
+
+    // Display only: a wrapper name does not authorize an entry, preset or settings adapter.
+    internal static object? ProjectHint(LaunchPresetLibrary library, TaskConfig task)
+    {
+        if (!string.IsNullOrEmpty(task.ScriptProjectId)) return null;
+        var leaf = Path.GetFileName(task.ScriptPath);
+        var words = Path.GetFileNameWithoutExtension(leaf).Split(['-', '_', '.', ' ', '(', ')'], StringSplitOptions.RemoveEmptyEntries);
+        var possible = library.Projects.Where(p => p.Entries.Contains(leaf, StringComparer.OrdinalIgnoreCase)
+            || (p.Id.Length >= 3 && words.Contains(p.Id, StringComparer.OrdinalIgnoreCase))
+            || (p.Game.Length >= 2 && task.Name.Contains(p.Game, StringComparison.OrdinalIgnoreCase))).Take(2).ToArray();
+        return possible is [var project] ? new { project_id = project.Id, game = project.Game, script = project.Name,
+            basis = "display_name_or_filename", verified = false } : null;
+    }
+
+    internal static object Readiness(LaunchProject project, Entry entry)
+    {
+        var adapters = ManagedScriptSettings.Adapters.Where(a => a.Script == project.Id && a.Version == entry.Version
+            && entry.Choices.Any(c => a.Presets.Contains(c.Key))).ToArray();
+        return new { installed = true, initialized = "unknown", game_configured = "unknown", runnable = "unknown",
+            supports_settings = adapters.Length > 0, supports_daily = "unknown", session_access = "unknown",
+            needs_manual_setup = entry.Choices.Count == 0 ? "yes" : "unknown",
+            available_presets = entry.Choices.Select(c => c.Key).ToArray(), available_tasks = Array.Empty<string>(),
+            task_discovery = "unknown", settings_fields = adapters.Select(a => a.Field).ToArray(),
+            next = adapters.Length > 0 ? "query_enrolled_settings" : "verify_in_target_session",
+            checks = new[] { "first_launch", "runtime", "game_path", "session_access", "login", "daily_task_contents" },
+            blockers = entry.Choices.Count == 0 ? new[] { "manual_setup_required" } : Array.Empty<string>() };
     }
 
     internal static bool LocalPath(string path)

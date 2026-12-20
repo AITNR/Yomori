@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using Yomori.Models;
@@ -30,6 +31,8 @@ public sealed partial class YomoriMcpServer
         public bool V2;
         public long Last, Used = Environment.TickCount64;
         public McpReplyFrame? Outstanding;
+        public long? AfterInputSequence;
+        public bool Diagnostics;
         private int _disposed;
         public bool Invalid => Lifetime.IsCancellationRequested || Server.CaptureEpoch(Generation) != Epoch ||
             (!V2 && (Bridge == null || (Independent ? !Bridge.WindowSessionActive : !Bridge.IsGpuActive || Bridge.PreferredAdapterLuid != Luid)));
@@ -365,6 +368,8 @@ public sealed partial class YomoriMcpServer
         var op = s.Independent ? "gpu_window_read" : s.Format == "png" ? "gpu_png" : s.Control ? "gpu_control" : "gpu_read";
         if (s.V2) op = s.Format == "png" ? "gpu_v2_png" : "gpu_v2_read";
         var (r, _, _) = await s.Server.CaptureGpuAsync(new McpCallFrame { Op = op, Text = s.Slot.Target,
+            AfterInputSequence = s.AfterInputSequence,
+            Diagnostics = s.Diagnostics,
             Key = s.Binding ?? "", ProcessExe = s.Exe, Width = s.Width, Height = s.Height, Button = lease ?? "" },
             s.Generation, token, s.Epoch, s.Slot.Timings).ConfigureAwait(false);
         FrameReplyValidation.CheckCapture(r, s.Width, s.Height, s.Last, s.Exe == null || s.Control ? null : s.Binding,
@@ -377,12 +382,18 @@ public sealed partial class YomoriMcpServer
     private async Task<(McpReplyFrame Reply, string Png)> ReadFrameAsync(FrameStream s, CancellationToken token,
         int maxWidth = 0, string? lease = null)
     {
+        var started = s.Diagnostics ? Stopwatch.GetTimestamp() : 0;
         var r = await CaptureSourceAsync(s, token, lease).ConfigureAwait(false);
         var ticks = r.FrameSeq;
+        var delivery = s.Diagnostics ? Stopwatch.GetTimestamp() : 0;
         var png = s.Slot.Deliver(ticks, maxWidth);
+        if (r.FrameDiagnostics is { } stages) stages["frame_delivery_us"] = Stopwatch.GetElapsedTime(delivery).Ticks / 10;
         await ValidateAsync(s).ConfigureAwait(false);
         CheckAge(r);
         token.ThrowIfCancellationRequested();
+        if (s.AfterInputSequence is long seq && !s.Server.HasInputFence(s.Generation, s.Epoch, seq))
+            throw new InvalidOperationException("WINDOW_INPUT_FENCE_INVALID");
+        if (r.FrameDiagnostics is { } summary) summary["acquire_work_us"] = Stopwatch.GetElapsedTime(started).Ticks / 10;
         s.Last = ticks;
         return (r, png);
     }
@@ -395,7 +406,8 @@ public sealed partial class YomoriMcpServer
         await ValidateAsync(s).ConfigureAwait(false);
         CheckAge(source);
         if (s.Exe == null || source.WindowBinding != null) return source;
-        var (r, _, _) = await s.Server.CaptureGpuAsync(new McpCallFrame { Op = s.V2 ? "gpu_v2_confirm" : "gpu_confirm", Text = s.Slot.Target, Key = source.Data, Button = s.V2 ? lease ?? "" : "" },
+        var (r, _, _) = await s.Server.CaptureGpuAsync(new McpCallFrame { Op = s.V2 ? "gpu_v2_confirm" : "gpu_confirm",
+            AfterInputSequence = s.AfterInputSequence, Text = s.Slot.Target, Key = source.Data, Button = s.V2 ? lease ?? "" : "" },
             s.Generation, s.Lifetime, s.Epoch, s.Slot.Timings, validateReply: reply =>
             {
                 FrameReplyValidation.CheckConfirmation(reply, source, s.Width, s.Height);
@@ -407,10 +419,12 @@ public sealed partial class YomoriMcpServer
     }
 
     private async Task<(McpReplyFrame Reply, string? Generation)> CapturePngAsync(string id, AgentSessionServer server,
-        DirectGpuBridge? bridge, string? exe, int[]? crop, int maxWidth, string? lease, WindowFrameOpen? request = null)
+        DirectGpuBridge? bridge, string? exe, int[]? crop, int maxWidth, string? lease, WindowFrameOpen? request = null,
+        long? afterInputSequence = null)
     {
         if (exe != null && (crop != null || maxWidth != 0)) throw new InvalidOperationException("窗口观察必须使用原生客户区");
         using var s = await OpenFrameAsync(id, server, bridge, exe, "png", request?.Access == "control", crop, request?.Luid, request).ConfigureAwait(false);
+        s.AfterInputSequence = request?.AfterInputSequence ?? afterInputSequence;
         var (source, png) = await ReadFrameAsync(s, s.Lifetime, maxWidth, lease).ConfigureAwait(false);
         var r = await ConfirmAsync(s, source, lease).ConfigureAwait(false);
         (r.Width, r.Height) = s.Slot.Layout.Scaled(maxWidth);
@@ -424,7 +438,7 @@ public sealed partial class YomoriMcpServer
         var action = Text("action");
         string[] keys = action switch {
             "open" => ["action", "channel_id", "scope", "process_exe", "format", "for_input"],
-            "acquire" => ["action", "stream", "after_seq", "timeout_ms"],
+            "acquire" => ["action", "stream", "after_seq", "after_input_sequence", "timeout_ms", "diagnostics"],
             "release" => ["action", "stream", "source_seq"],
             "close" => ["action", "stream"], _ => [] };
         var fields = args.EnumerateObject().Select(p => p.Name).ToArray();
@@ -459,14 +473,32 @@ public sealed partial class YomoriMcpServer
                 if (s.Outstanding is not { } pending || args.GetProperty("source_seq").GetInt64() != s.Last)
                     return Err("不能归还其他帧");
                 s.Slot.CheckReturned();
+                var confirmStart = s.Diagnostics ? Stopwatch.GetTimestamp() : 0;
                 var r = await ConfirmAsync(s, pending).ConfigureAwait(false);
+                var confirmUs = s.Diagnostics ? Stopwatch.GetElapsedTime(confirmStart).Ticks / 10 : 0;
                 s.Outstanding = null;
                 s.Used = Environment.TickCount64;
                 timing?.Confirmed(r.CapturedAtMs);
                 return Ok(new { stream = s.Id, sourceSeq = s.Last, sessionGeneration = s.Generation, channelId = s.Channel,
-                    windowBinding = r.WindowBinding, frameSeq = r.FrameSeq, capturedAtMs = r.CapturedAtMs });
+                    windowBinding = r.WindowBinding, frameSeq = r.FrameSeq, capturedAtMs = r.CapturedAtMs,
+                    diagnostics = s.Diagnostics ? new { confirmation_us = confirmUs } : null });
             }
             if (s.Outstanding != null || args.GetProperty("after_seq").GetInt64() != s.Last) return Err("请先归还上一帧并使用最近的源序号");
+            s.AfterInputSequence = null;
+            s.Diagnostics = false;
+            if (args.TryGetProperty("diagnostics", out var diagnostic))
+            {
+                if (!s.Control || s.Exe == null || diagnostic.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                    return Err("WINDOW_DIAGNOSTICS_INVALID");
+                s.Diagnostics = diagnostic.GetBoolean();
+                if (s.Diagnostics && !s.Server.HasFrameDiagnostics(s.Generation)) return Err("WINDOW_DIAGNOSTICS_UNAVAILABLE");
+            }
+            if (args.TryGetProperty("after_input_sequence", out var fence))
+            {
+                if (!s.Control || s.Exe == null || fence.ValueKind != JsonValueKind.Number ||
+                    !fence.TryGetInt64(out var seq) || seq <= 0) return Err("WINDOW_INPUT_FENCE_INVALID");
+                s.AfterInputSequence = seq;
+            }
             var timeout = args.TryGetProperty("timeout_ms", out var ms) ? ms.GetInt32() : 4000;
             if (timeout is < 1 or > 5000) return Err("超时范围为 1–5000 毫秒");
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(s.Lifetime);
@@ -485,6 +517,7 @@ public sealed partial class YomoriMcpServer
             var cpu = s.Format == "bgra8";
             return Ok(new { stream = s.Id, sourceSeq = s.Last, slotGeneration = s.Id, channelId = s.Channel,
                 sessionGeneration = s.Generation, capturedAtMs = source.CapturedAtMs, width = s.Width, height = s.Height,
+                diagnostics = source.FrameDiagnostics,
                 format = s.Format, resource = s.Slot.Resource, adapterLuid = s.Luid.ToString(),
                 stride = cpu ? s.Width * 4 : 0, length = cpu ? s.Width * s.Height * 4 + 16 : 0,
                 acquireKey = cpu ? (int?)null : 1, releaseKey = cpu ? (int?)null : 0 });

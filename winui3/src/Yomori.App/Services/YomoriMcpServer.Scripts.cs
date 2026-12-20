@@ -27,14 +27,39 @@ public sealed partial class YomoriMcpServer
         internal object Describe() => new
         {
             operationId = Id, diagnosticId = DiagnosticId, projectId, status = State, entryIds = EntryIds,
+            reason = State switch { "hash_mismatch" => "checksum_mismatch", "manual_required" => "manual_setup_required",
+                "download_failed" or "invalid_package" or "no_entry" or "rollback_failed" => State, _ => null },
             downloadPercent = Volatile.Read(ref _percent), next = Next,
         };
     }
 
-    private static object ScriptError(string code, string message) => new
+    private static object ScriptError(string code, string message, string? reason = null, string? diagnosticId = null, string? stage = null) => new
     {
         isError = true, content = new[] { new { type = "text", text = message } },
-        structuredContent = new { status = code, message },
+        structuredContent = new { status = code, message, reason, diagnosticId, stage,
+            retryable = reason is "transfer_active" or "config_applying" or "toggle_pending" or "start_pending" or "source_unreachable" or "api_rate_limited",
+            retry_after_ms = reason is "config_applying" or "toggle_pending" or "start_pending" ? 500 : reason == "transfer_active" ? 2000 : (int?)null },
+    };
+
+    private readonly Dictionary<string, (long Expires, object Detail)> _scriptFailures = new();
+    private object ScriptFailure(string id, string status, string reason, string stage, string message)
+    {
+        lock (_scriptFailures)
+        {
+            if (_scriptFailures.Count >= 128) _scriptFailures.Remove(_scriptFailures.Keys.First());
+            _scriptFailures[id] = (Environment.TickCount64 + 3_600_000, new { diagnosticId = id, status, stage, reason, message });
+        }
+        return ScriptError(status, $"{message}（{reason}）。诊断编号 {id}", reason, id, stage);
+    }
+
+    private static string ScriptFailureReason(Exception ex) => ex switch
+    {
+        UnauthorizedAccessException => "permission_denied",
+        System.Net.Http.HttpRequestException h when h.InnerException?.GetType().Name == "RateLimitedException" || (int?)h.StatusCode == 429 => "api_rate_limited",
+        System.Net.Http.HttpRequestException h when (int?)h.StatusCode == 407 || h.HttpRequestError == System.Net.Http.HttpRequestError.ProxyTunnelError => "proxy_error",
+        System.Net.Http.HttpRequestException or System.Net.Sockets.SocketException => "source_unreachable",
+        InvalidDataException => "invalid_package",
+        _ => "request_unavailable",
     };
 
     private async Task<object> ScriptsAsync(string tool, JsonElement args)
@@ -61,7 +86,7 @@ public sealed partial class YomoriMcpServer
         catch (Exception ex)
         {
             FailureLog.Write("mcp-script.request", ex, diagnosticId);
-            return ScriptError("unavailable", $"无法核对脚本目录或发布源，请在任务编排中检查。诊断编号 {diagnosticId}");
+            return ScriptFailure(diagnosticId, "unavailable", ScriptFailureReason(ex), "request", "无法核对脚本目录或发布源");
         }
     }
 
@@ -116,7 +141,8 @@ public sealed partial class YomoriMcpServer
                 presets = LaunchPresetResolver.BuildChoices(LaunchPresetResolver.ForProject(library, p, null),
                     new LauncherProfile(), out _).Where(c => c.Verified).Select(c => new { presetId = c.Key, label = c.Summary }) }),
         });
-        if (!read && (!_vm.CanEditScripts || ScriptTransferGate.Busy)) return ScriptError("busy", "队列、任务编辑或脚本传输正忙。");
+        if (!read && (_vm.ScriptEditBlocker ?? (ScriptTransferGate.Busy ? "transfer_active" : null)) is { } busy)
+            return ScriptFailure(diagnosticId, "busy", busy, "edit", "脚本操作暂不可用");
         var channels = _vm.Config.Rdp.Channels.Where(c => c is not null && c.Id.Length > 0)
             .GroupBy(c => c.Id, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() == 1)
             .Select(g => g.Single()).Where(c => RdpTargets.IsLocal(c.Host)).ToArray();
@@ -130,14 +156,23 @@ public sealed partial class YomoriMcpServer
         var tasks = refs.Select(r => r.task).ToArray();
         var paths = _vm.Tasks.Where(t => t.IsScriptTask && t.ScriptProjectId is not null && channels.Any(c => c.Id == t.ChannelId))
             .ToLookup(t => t.ScriptProjectId!, t => t.ScriptPath);
+        var registrations = _vm.Config.LocalScriptEntries;
+        IEnumerable<string> Known(string id) => paths[id].Concat(registrations?.GetValueOrDefault(id) ?? []);
+        if (request.Action is "import_preview" or "import")
+            return await ImportScriptAsync(request, projects.Single(), library, lifetime);
         if (read)
         {
             var summaries = refs.Where(r => request.ProjectId is null || r.task.ScriptProjectId == request.ProjectId)
-                .Select(r => new { taskRef = r.id, projectId = r.task.ScriptProjectId, channelId = r.task.ChannelId,
+                .Select(r => new { taskRef = r.id, taskId = r.task.McpTaskId, projectId = r.task.ScriptProjectId, channelId = r.task.ChannelId,
+                    projectHint = ScriptSetup.ProjectHint(library, r.task),
+                    game = projects.FirstOrDefault(p => p.Id == r.task.ScriptProjectId)?.Game,
+                    script = projects.FirstOrDefault(p => p.Id == r.task.ScriptProjectId)?.Name,
+                    order = r.task.Order, timeoutMinutes = r.task.TimeoutMinutes,
                     name = r.task.Name, enabled = r.task.Enabled, type = ScriptSetup.EntryType(r.task.ScriptPath),
                     presetId = r.task.LaunchPresetId, customArguments = r.task.UseArgs && r.task.LaunchPresetId.Length == 0 }).ToArray();
-            var found = await Task.Run(() => projects.SelectMany(p => ScriptSetup.Entries(library, p, PackageRoot, paths[p.Id])
-                .Select(e => new { projectId = p.Id, entry = e.Describe() })).ToArray(), lifetime);
+            var found = await Task.Run(() => projects.SelectMany(p => ScriptSetup.Entries(library, p, PackageRoot, Known(p.Id))
+                .Select(e => new { projectId = p.Id, entry = e.Describe(), source = e.Managed ? "managed" : "local_unverified",
+                    readiness = ScriptSetup.Readiness(p, e) })).ToArray(), lifetime);
             return Ok(new { revision = library.Rev, entries = found, tasks = summaries });
         }
         var project = projects.Single();
@@ -147,7 +182,7 @@ public sealed partial class YomoriMcpServer
             tasks = _vm.Tasks });
         bool Current() => !lifetime.IsCancellationRequested && _vm.Config.McpAllowControl && _vm.CanEditScripts &&
             ReferenceEquals(library, LaunchPresetStore.Library) && snapshot == Revision();
-        var entries = await Task.Run(() => ScriptSetup.Entries(library, project, PackageRoot, paths[project.Id]).ToList(), lifetime);
+        var entries = await Task.Run(() => ScriptSetup.Entries(library, project, PackageRoot, Known(project.Id)).ToList(), lifetime);
         var entry = entries.SingleOrDefault(e => e.Id == request.EntryId);
         if (request.EntryId is not null && entry is null) return ScriptError("stale", "请重新查询可用入口。");
         if (!Current() || ScriptTransferGate.Busy) return ScriptError("stale", "任务、目录或权限已变更。");
@@ -185,23 +220,33 @@ public sealed partial class YomoriMcpServer
                 verifySessionAccess = true,
                 file = Path.GetFileName(entry.Path), presetId = choice?.Key, enabled = false, needsManualSetup = choice is null };
             if (Confirm(draft, preview) is { } reply) return reply;
-            return _vm.SaveScriptEdit(current, draft, diagnosticId) ? Ok(new { status = "saved", task = preview })
+            return _vm.SaveScriptEdit(current, draft, diagnosticId) ? Ok(new { status = "saved", task = preview, taskId = draft.McpTaskId })
                 : ScriptError("save_failed", $"保存失败，未应用任务修改。诊断编号 {diagnosticId}");
         }
 
         if (entry is not null && !entry.Managed) return ScriptError("manual_required", "非受管安装请在任务编排中更新。");
         if (entry is null && (entries.Count != 0 || Directory.Exists(ScriptSetup.Folder(PackageRoot, project))))
-            return ScriptError("conflict", "已有安装，请查询入口或使用更新操作。");
+            return ScriptFailure(diagnosticId, "conflict", "directory_conflict", "destination", "已有安装，请查询入口或使用更新操作");
         var network = UpdateNetworkSettings.FromConfig(_vm.Config);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
         timeout.CancelAfter(TimeSpan.FromSeconds(45));
-        var candidate = await Task.Run(() => ScriptPackageTransfer.ResolveAsync(project, network, mirror, entry?.Path,
-            timeout.Token, _scriptPackageTestTransport?.ReadRelease), timeout.Token);
+        var failure = "manual_setup_required";
+        ScriptPackageTransfer.Candidate? candidate;
+        try
+        {
+            candidate = await Task.Run(() => ScriptPackageTransfer.ResolveAsync(project, network, mirror, entry?.Path,
+                timeout.Token, _scriptPackageTestTransport?.ReadRelease, reason => failure = reason), timeout.Token);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            FailureLog.Write("mcp-script.resolve", error, diagnosticId, localOnly: true);
+            return ScriptFailure(diagnosticId, "unavailable", ScriptFailureReason(error), "resolve", "无法核对脚本发布源");
+        }
         if (!Current() || ScriptTransferGate.Busy) return ScriptError("stale", "请重新检查队列和脚本目录。");
-        if (candidate is null) return ScriptError("manual_required", "没有可用的自动下载源，请在任务编排中选择安装目录或官方成品。");
+        if (candidate is null) return ScriptFailure(diagnosticId, "manual_required", failure, "resolve", "没有匹配的自动下载包");
         var package = candidate.Package;
         if (candidate.MirrorPlatform is null && package.Sha256 is null)
-            return ScriptError("unverified_package", "该官方发布资产没有可校验的 SHA-256，未执行自动安装。");
+            return ScriptFailure(diagnosticId, "unverified_package", "checksum_unavailable", "verify", "官方发布资产缺少 SHA-256，未自动安装");
         if (entry is not null && ScriptInstalledVersion.Normalize(entry.Version) is { } local &&
             ScriptInstalledVersion.NormalizeRelease(project, package.Version) is { } published && UpdateService.CompareVersions(local, published) >= 0)
             return Ok(new { status = "up_to_date" });
@@ -211,7 +256,7 @@ public sealed partial class YomoriMcpServer
         if (Confirm(new { summary, candidate }, summary) is { } pending)
             return pending;
         var lease = ScriptTransferGate.TryEnter(fromMcp: true);
-        if (lease is null) return ScriptError("busy", "已有下载或更新。");
+        if (lease is null) return ScriptFailure(diagnosticId, "busy", "transfer_active", "transfer", "已有下载或更新");
         var job = new ScriptJob(project.Id, lifetime);
         if (_scriptJobs.Count >= 16) _scriptJobs.Remove(_scriptJobs.Keys.First());
         _scriptJobs.Add(job.Id, job);

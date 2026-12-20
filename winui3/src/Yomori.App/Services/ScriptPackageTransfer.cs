@@ -27,7 +27,8 @@ internal static class ScriptPackageTransfer
 
     internal static async Task<Candidate?> ResolveAsync(LaunchProject project, UpdateNetworkSettings network,
         bool mirror, string? installed, CancellationToken token,
-        Func<LaunchProject, UpdateNetworkSettings, CancellationToken, string?, Task<ScriptPackageService.Release?>>? readRelease = null)
+        Func<LaunchProject, UpdateNetworkSettings, CancellationToken, string?, Task<ScriptPackageService.Release?>>? readRelease = null,
+        Action<string>? report = null)
     {
         if (installed is not null && project.Id == "okap") return null; // server/variant must be picked manually
         if (mirror && project.MirrorChyanRid.Length > 0)
@@ -40,7 +41,9 @@ internal static class ScriptPackageTransfer
         if (ScriptPackageService.GetSource(project) is null) return null;
         var latest = await (readRelease is null ? ScriptPackageService.GetLatestAsync(project, network, token, installed)
             : readRelease(project, network, token, installed)).ConfigureAwait(false);
-        return latest?.Package is { } upstream ? new Candidate(upstream, null) : null;
+        if (latest?.Package is { } upstream) return new Candidate(upstream, null);
+        report?.Invoke(latest is null ? "release_not_found" : latest.Failure ?? "asset_not_matched");
+        return null;
     }
 
     // A preview must never request a paid delivery URL. A source change needs a fresh preview.

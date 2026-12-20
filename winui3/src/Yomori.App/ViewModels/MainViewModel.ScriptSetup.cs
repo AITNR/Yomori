@@ -7,7 +7,9 @@ public sealed partial class MainViewModel
 {
     internal Views.TasksPage? ScriptEditor { get; set; }
     internal List<Func<bool>> PendingScriptUndo { get; } = new();
-    internal bool CanEditScripts => CanEdit && _pendingScriptStarts == 0 && !_applyingConfig && ScriptEditor?.HasUncommittedScriptEdit != true;
+    internal string? ScriptEditBlocker => !CanEdit ? "queue_running" : _pendingScriptStarts > 0 ? "start_pending"
+        : _applyingConfig ? "config_applying" : ScriptEditor?.ScriptEditBlocker;
+    internal bool CanEditScripts => ScriptEditBlocker is null;
 
     internal bool SaveScriptEdit(TaskConfig? current, TaskConfig draft, string diagnosticId)
     {

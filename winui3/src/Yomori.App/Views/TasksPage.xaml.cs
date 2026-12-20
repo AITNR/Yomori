@@ -1020,9 +1020,11 @@ public sealed partial class TasksPage : Page
         ShowToggleNotice("停止未在 3 秒内完成。", "重试停止", () => App.MainWindow?.RetryStop());
     }
 
-    internal bool HasUncommittedScriptEdit => _detailDirty || _editingSubtaskDraft is not null
-        || _dragTask is not null || _dragSubtaskParent is not null || _scriptFolderTask is not null
-        || _pendingTaskToggles.Count != 0 || _pendingScopeToggles.Count != 0;
+    internal string? ScriptEditBlocker => _editingSubtaskDraft is not null ? "subtask_draft"
+        : _dragTask is not null || _dragSubtaskParent is not null ? "drag_active"
+        : _scriptFolderTask is not null ? "folder_picker"
+        : _pendingTaskToggles.Count != 0 || _pendingScopeToggles.Count != 0 ? "toggle_pending"
+        : _detailDirty ? "editor_dirty" : null;
 
     internal void ScriptEditSaved(Func<bool>? undo)
     {
@@ -2671,7 +2673,8 @@ public sealed partial class TasksPage : Page
     {
         if (!_syncing)
         {
-            _detailDirty = true;
+            // TextChanged from a programmatic form refresh can arrive after SyncForm returns.
+            if (sender is TextBox { FocusState: not FocusState.Unfocused }) _detailDirty = true;
         }
     }
 
@@ -2724,7 +2727,7 @@ public sealed partial class TasksPage : Page
     {
         if (!_syncing)
         {
-            _detailDirty = true;
+            if (sender is ComboBox { FocusState: not FocusState.Unfocused } or ComboBox { IsDropDownOpen: true }) _detailDirty = true;
         }
     }
 
@@ -2732,7 +2735,7 @@ public sealed partial class TasksPage : Page
     {
         if (!_syncing)
         {
-            _detailDirty = true;
+            if (sender.FocusState != FocusState.Unfocused) _detailDirty = true;
         }
     }
 

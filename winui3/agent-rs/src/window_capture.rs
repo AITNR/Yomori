@@ -32,6 +32,7 @@ struct Window {
 unsafe extern "system" {
     fn EnumWindows(callback: extern "system" fn(isize, isize) -> i32, arg: isize) -> i32;
     fn GetForegroundWindow() -> isize;
+    fn GetCursorPos(point: *mut Point) -> i32;
     fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
     fn GetClientRect(hwnd: isize, rect: *mut Rect) -> i32;
     fn ClientToScreen(hwnd: isize, point: *mut Point) -> i32;
@@ -249,6 +250,8 @@ fn identify(expected: &str) -> Result<Window, String> {
 
 #[path = "window_selection.rs"]
 mod selection;
+#[path = "window_diagnostics.rs"]
+mod diagnostics;
 fn inspect(expected: &str, foreground: Option<isize>) -> Result<Window, String> {
     inspect_selected(expected, foreground, None)
 }
@@ -369,6 +372,22 @@ impl BoundWindow {
         else { Err("目标窗口、进程或客户区已变化".to_string()) }
     }
 
+    // Sample in the same physical coordinate space used by hit testing. A failed
+    // sample must never be replaced with the requested position.
+    pub(crate) fn pointer_position(&self) -> Option<[i32; 2]> {
+        let _dpi = PhysicalPixels::enter().ok()?;
+        let mut point = Point::default();
+        if unsafe { GetCursorPos(&mut point) } == 0 { return None; }
+        let rect = self.window.client;
+        Some([point.x.checked_sub(rect.left)?, point.y.checked_sub(rect.top)?])
+    }
+
+    pub(crate) fn click_position(&self, x: i32, y: i32) -> Result<Option<[i32; 2]>, String> {
+        let _dpi = PhysicalPixels::enter()?;
+        self.check_point(x, y)?;
+        Ok(self.pointer_position())
+    }
+
     pub(crate) fn pointer(&self, x: i32, y: i32, action: desktop::WindowPointer) -> Result<(), String> {
         let _dpi = PhysicalPixels::enter()?;
         let (px, py) = self.check_point(x, y)?;
@@ -419,6 +438,8 @@ pub(crate) struct WindowFrames {
     epoch: u64,
     pick: Option<activation::Pick>,
     input_source: String,
+    pub(crate) input_gpu: Option<String>,
+    pub(crate) input_fence: Option<(i64, i64)>,
     capture_report: Option<wgc_capture::WgcReporter>,
 }
 
@@ -449,6 +470,7 @@ impl WindowFrames {
                 let (binding, frame_seq) = self.record_bound(&target);
                 self.latest_input = Some((target, began));
                 self.input_source.clear();
+                self.input_gpu = None;
                 Frame::McpReply { id, ok: true, error: String::new(), width, height,
                     source_width: width, source_height: height, frame_seq, captured_at_ms: time,
                     frame_timing_us: None,

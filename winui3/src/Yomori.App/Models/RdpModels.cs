@@ -1379,8 +1379,37 @@ public sealed class RdpTaskEvent
     public bool IsAbnormal { get; set; }
 
     [JsonIgnore]
+    internal (string Stage, string? Code, string? Reason) Result
+    {
+        get
+        {
+            if (!IsAbnormal) return ("ended", null, null);
+            // Only accept the runner's fixed task_done status, optionally followed by its exact duration.
+            var seconds = Math.Max(0, ElapsedSeconds);
+            var duration = seconds >= 3600 ? $"{seconds / 3600:00}:{seconds / 60 % 60:00}:{seconds % 60:00}"
+                : $"{seconds / 60:00}:{seconds % 60:00}";
+            var suffix = $"（{duration}）";
+            var text = Message ?? "";
+            if (text.EndsWith(suffix, StringComparison.Ordinal)) text = text[..^suffix.Length];
+            return text switch
+            {
+                "脚本不存在，已跳过" => ("skipped", "script_not_found", text),
+                "脚本路径为空，已跳过" => ("skipped", "script_path_empty", text),
+                "脚本路径非法，已跳过" => ("skipped", "script_path_invalid", text),
+                "无法访问脚本，已跳过" => ("skipped", "script_inaccessible", text),
+                "构建启动命令失败，已跳过" => ("skipped", "command_build_failed", text),
+                "启动失败，已跳过" => ("skipped", "process_start_failed", text),
+                "启动失败或提前退出" => ("abnormal", "process_exited_early", text),
+                _ => ("abnormal", "task_abnormal", "任务异常结束"),
+            };
+        }
+    }
+
+    [JsonIgnore]
     public string Headline => Kind switch
     {
+        RdpEventKinds.TaskDone when Result is { Stage: "skipped", Reason: { } why } => $"已跳过：{TaskName}（{why[..^4]}）",
+        RdpEventKinds.TaskDone when IsAbnormal => $"异常结束：{TaskName}",
         RdpEventKinds.TaskDone => $"已完成：{TaskName}",
         RdpEventKinds.TaskStarted => $"开始：{TaskName}",
         RdpEventKinds.Finished => "全部任务结束",

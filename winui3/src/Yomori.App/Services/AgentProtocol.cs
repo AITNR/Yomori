@@ -426,6 +426,8 @@ public sealed class McpCallFrame : AgentFrame
     [JsonPropertyName("text")] public string Text { get; set; } = "";
     [JsonPropertyName("processExe")] public string? ProcessExe { get; set; }
     [JsonPropertyName("windowInput")] public WindowInputFrame? WindowInput { get; set; }
+    [JsonPropertyName("afterInputSequence")] public long? AfterInputSequence { get; set; }
+    [JsonPropertyName("diagnostics")] public bool Diagnostics { get; set; }
     [JsonPropertyName("frameTiming")] public bool FrameTiming { get; set; }
 }
 
@@ -442,6 +444,8 @@ public sealed class McpReplyFrame : AgentFrame
     [JsonPropertyName("data")] public string Data { get; set; } = "";
     [JsonPropertyName("windowBinding")] public string? WindowBinding { get; set; }
     [JsonPropertyName("frameTimingUs")] public long?[]? FrameTimingUs { get; set; }
+    [JsonIgnore] internal InputExtensions Extensions { get; init; } = InputExtensions.None;
+    [JsonIgnore] internal Dictionary<string, long?>? FrameDiagnostics { get; set; }
     [JsonIgnore] internal bool DeliveryUncertain { get; init; }
     [JsonIgnore] internal bool? CleanupConfirmed { get; init; }
 }
@@ -797,6 +801,8 @@ public static class AgentProtocol
                 fields["text"] = f.Text;
                 if (f.ProcessExe is not null) fields["processExe"] = f.ProcessExe;
                 if (f.WindowInput is not null) fields["windowInput"] = f.WindowInput;
+                if (f.AfterInputSequence is long sequence) fields["afterInputSequence"] = sequence;
+                if (f.Diagnostics) fields["diagnostics"] = true;
                 if (f.FrameTiming) fields["frameTiming"] = true;
                 break;
             case McpReplyFrame f:
@@ -1143,5 +1149,19 @@ public sealed class AgentFrameWriter
             _stream.Flush();
         }
         finally { _gate.Release(); }
+    }
+}
+
+internal sealed record InputExtensions(bool InputDiagnostics, bool MoveSync, bool FrameDiagnostics)
+{
+    internal const string Probe = "window_input_extensions_v1";
+    internal static readonly InputExtensions None = new(false, false, false);
+
+    internal static InputExtensions Parse(Dictionary<string, JsonElement>? fields)
+    {
+        if (fields == null || !fields.TryGetValue("version", out var version) || version.ValueKind != JsonValueKind.Number ||
+            !version.TryGetInt32(out var n) || n != 1) return None;
+        bool Has(string name) => fields.TryGetValue(name, out var field) && field.ValueKind == JsonValueKind.True;
+        return new(Has("input_diagnostics"), Has("move_frame_sync"), Has("frame_diagnostics"));
     }
 }

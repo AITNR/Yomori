@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 const LEASE_TERM: Duration = Duration::from_secs(5);
 const RELEASE_PENDING: &str = "未确认释放全部租约输入；代理正在重试，拒绝新输入";
 pub(crate) const CAPABILITY: &str = "window_input_v1";
+pub(crate) const V2: &str = "window_input_v2";
+#[path = "window_click.rs"]
+mod click;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Held {
@@ -132,6 +135,11 @@ impl Lease {
 #[derive(Default)]
 pub(crate) struct InputState {
     lease: Option<Lease>,
+    click: Option<click::Pending>,
+    sequence: i64,
+    last_release: Option<(i64, i64)>,
+    pub(crate) release_gpu: Option<String>,
+    last_move: Option<(i64, i64, String)>,
     epoch: u64,
     last_closed: Option<String>,
     log: Option<Arc<AgentLog>>,
@@ -163,6 +171,7 @@ impl InputState {
     }
     pub(crate) fn epoch(&self) -> u64 { self.epoch }
     pub(crate) fn blocks_legacy(&self) -> bool { self.lease.is_some() }
+    pub(crate) fn recovery_clear(&self) -> bool { self.lease.is_none() && self.click.is_none() }
     pub(crate) fn owns_lease(&self, id: &str) -> bool {
         self.lease.as_ref().is_some_and(|l| !l.releasing && l.id == id && l.expires > Instant::now())
     }
@@ -189,9 +198,16 @@ impl InputState {
 
     fn stop_at(&mut self, now: Instant, send: impl FnMut(Held, bool) -> Result<(), InputSendFailure>) -> Result<(), String> {
         self.epoch = self.epoch.wrapping_add(1);
+        self.last_release = None;
+        self.release_gpu = None;
+        self.last_move = None;
+        let interrupted = self.click.take();
         if let Some(lease) = &mut self.lease {
             lease.releasing = true;
             let failures = lease.held.clear(send);
+            if let Some(click) = interrupted {
+                click.interrupt(failures.is_empty(), &lease.target);
+            }
             if !failures.is_empty() {
                 lease.report_release_failures(self.log.as_deref(), &failures, now);
                 return Err(RELEASE_PENDING.to_owned());
@@ -220,11 +236,34 @@ impl InputState {
             }
             return self.stop_at(now, send);
         }
-        Ok(())
+        self.release_due(now, send)
+    }
+
+    fn checked_target<'a>(&mut self, frames: &'a WindowFrames, input: &WindowInput,
+        epoch: u64, observed_epoch: Option<u64>, busy: bool) -> Result<&'a BoundWindow, String> {
+        if busy { return Err("该通道正在执行代理任务".to_string()); }
+        if self.epoch != epoch || observed_epoch != Some(epoch) { return Err("请在上次停止或租约到期后重新观察窗口".to_string()); }
+        let binding = input.binding.as_deref();
+        let target = frames.for_input(binding, input.frame_seq)?;
+        if self.lease.as_ref().is_some_and(|lease| &lease.target != target || binding != Some(lease.binding.as_str())) || target.verify().is_err() {
+            self.stop()?;
+            return Err("绑定的窗口已改变，请重新观察".to_string());
+        }
+        Ok(target)
+    }
+
+    pub(crate) fn fence(&self, seq: i64) -> Option<(&String, i64)> {
+        if let Some((n, time, source)) = &self.last_move {
+            if *n == seq && self.owns_lease(&self.lease.as_ref()?.id) && self.click.is_none() {
+                return Some((source, *time));
+            }
+        }
+        Some((self.release_gpu.as_ref()?, self.release_floor(seq)?))
     }
 
     pub(crate) fn execute(
         &mut self, frames: &WindowFrames, input: &WindowInput, call: &CallParams, epoch: u64, observed_epoch: Option<u64>, busy: bool,
+        trace: &mut Option<serde_json::Value>,
     ) -> Result<String, String> {
         self.tick()?;
         // This is only a receipt. Never dispatch, renew or revive an old frame.
@@ -241,6 +280,7 @@ impl InputState {
             let lease = self.lease.as_ref().ok_or("没有有效输入租约")?;
             if input.lease_id.as_deref() != Some(lease.id.as_str()) { return Err("租约 ID 不匹配".to_string()); }
             if action == "close" { return self.stop().map(|()| String::new()); }
+            if self.click.is_some() { return Err("WINDOW_CLICK_BUSY".into()); }
             if matches!(action, "key_up" | "mouse_up") {
                 let key = Held::parse(action, call)?;
                 let lease = self.lease.as_mut().unwrap();
@@ -262,15 +302,9 @@ impl InputState {
         } else if self.lease.is_some() {
             return Err("此通道已有输入租约或尚未确认释放".to_string());
         }
-        if busy { return Err("该通道正在执行代理任务".to_string()); }
-        if observed_epoch != Some(epoch) { return Err("请在上次停止或租约到期后重新观察窗口".to_string()); }
-        let binding = input.binding.as_deref();
-        let target = frames.for_input(binding, input.frame_seq)?;
-        if self.lease.as_ref().is_some_and(|lease| &lease.target != target || binding != Some(lease.binding.as_str())) || target.verify().is_err() {
-            self.stop()?;
-            return Err("绑定的窗口已改变，请重新观察".to_string());
-        }
+        let target = self.checked_target(frames, input, epoch, observed_epoch, busy)?;
         if action == "acquire" {
+            let binding = input.binding.as_deref();
             let id = secret::base64_encode(&secret::random_bytes(24));
             self.last_closed = None;
             self.lease = Some(Lease { id: id.clone(), binding: binding.unwrap().to_owned(), target: target.clone(),
@@ -292,7 +326,7 @@ impl InputState {
                     Held::Key(..) => send_logged(key, false, Held::dispatch),
                 })?;
             }
-            "move" => target.pointer(call.x, call.y, WindowPointer::Move)?,
+            "move" => return self.move_pointer(frames, call, target, trace),
             "wheel" => target.pointer(call.x, call.y, WindowPointer::Wheel(call.delta))?,
             _ => unreachable!(),
         }
@@ -357,12 +391,72 @@ mod tests {
         }
     }
 
+    #[test]
+    fn click_deadline_and_cleanup_have_one_release_owner() {
+        use crate::proto::Frame;
+        for ms in [1, 60, 1000] {
+            let now = Instant::now();
+            let end = now + Duration::from_millis(ms);
+            let mut state = holding(now + LEASE_TERM);
+            let rx = click::fixture(&mut state, end, ms as i32);
+            state.tick_with(now, |_| Ok(()), |_, _| panic!("early release")).unwrap();
+            assert!(rx.try_recv().is_err());
+            state.tick_with(end, |_| Ok(()), |key, up| {
+                assert_eq!((key, up), (Held::Button(WindowButton::Left), true)); Ok(())
+            }).unwrap();
+            assert!(matches!(rx.try_recv(), Ok(Frame::McpReply { ok: true, .. })));
+            assert!(state.release_floor(7).is_some() && state.release_floor(6).is_none());
+            state.stop_with(|_, _| panic!("duplicate up")).unwrap();
+            assert!(state.release_floor(7).is_none());
+        }
+    }
+
+    #[test]
+    fn interrupted_click_never_publishes_a_release_fence() {
+        for reason in 0..4 {
+            let now = Instant::now();
+            let mut state = holding(now + LEASE_TERM);
+            let rx = click::fixture(&mut state, now, 60);
+            match reason {
+                0 => state.stop_with(|_, _| Ok(())).unwrap(),
+                1 => state.disconnect_with(|_, _| Ok(())).unwrap(),
+                2 => state.tick_with(now, |_| Err("focus".into()), |_, _| Ok(())).unwrap(),
+                _ => {
+                    assert!(state.tick_with(now, |_| Ok(()), |_, _| Err(failed(5))).is_err());
+                    assert!(state.blocks_legacy());
+                    state.tick_with(now, |_| panic!(), |_, up| { assert!(up); Ok(()) }).unwrap();
+                }
+            }
+            assert!(matches!(rx.try_recv(), Ok(crate::proto::Frame::McpReply { ok: false, .. })));
+            assert!(state.release_floor(7).is_none() && !state.blocks_legacy());
+            state.tick_with(now, |_| panic!(), |_, _| panic!("stale timer")).unwrap();
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn move_and_click_fences_are_independent_and_revoked_together() {
+        let mut state = holding(Instant::now() + LEASE_TERM);
+        state.lease.as_mut().unwrap().held = HeldInputs::default();
+        state.last_release = Some((1, 101));
+        state.release_gpu = Some("gpu".into());
+        state.last_move = Some((2, 202, "gpu".into()));
+        assert_eq!(state.fence(1).map(|(_, t)| t), Some(101));
+        assert_eq!(state.fence(2).map(|(_, t)| t), Some(202));
+        state.last_move = Some((3, 303, "other".into()));
+        assert!(state.fence(2).is_none());
+        assert_eq!(state.fence(3).unwrap().0, "other");
+        assert_eq!(state.fence(1).unwrap().0, "gpu");
+        state.disconnect_with(|_, _| panic!()).unwrap();
+        assert!(state.fence(1).is_none() && state.fence(3).is_none());
+    }
+
     fn request(state: &mut InputState, action: &str, id: &str, epoch: u64) -> Result<String, String> {
         let input = WindowInput { action: action.into(), binding: None, frame_seq: None, lease_id: Some(id.into()) };
         let call = CallParams { id: "test".into(), op: "window_input".into(), x: 0, y: 0, end_x: 0, end_y: 0,
             width: 0, height: 0, max_width: 0, delta: 0, scancode: 0, extended: false, hold_ms: 0,
             button: String::new(), key: String::new(), text: String::new() };
-        state.execute(&WindowFrames::default(), &input, &call, epoch, None, false)
+        state.execute(&WindowFrames::default(), &input, &call, epoch, None, false, &mut None)
     }
 
     #[test]
@@ -422,12 +516,14 @@ mod tests {
         let mut b = holding(now + LEASE_TERM);
         assert!(a.stop_with(|_, _| Err(failed(0))).is_err());
         assert!(a.blocks_legacy());
+        assert!(!a.recovery_clear(), "pending cleanup must block queue resolution");
         assert_eq!(a.epoch(), 1);
         a.tick_with(now, |_| panic!("cleanup must not revalidate target"), |key, up| {
             assert_eq!((key, up), (Held::Key(0x11, false), true));
             Ok(())
         }).unwrap();
         assert!(!a.blocks_legacy());
+        assert!(a.recovery_clear() && !b.recovery_clear());
         b.tick_with(now, |_| Ok(()), |_, _| panic!("other session must not release")).unwrap();
         assert!(b.blocks_legacy());
         assert_eq!(b.epoch(), 0);

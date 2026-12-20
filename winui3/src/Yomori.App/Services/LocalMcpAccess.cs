@@ -50,7 +50,7 @@ internal sealed class LocalMcpAccess
     }
 
     internal static bool QueueActionAllowed(bool enabled, string? action) =>
-        enabled || action is "receipt" or "cancel";
+        enabled || action is "receipt" or "cancel" or "recovery_list" or "recovery_inspect" or "recovery_resolve";
 
     internal static bool CanOpen(bool window, bool control, bool allowControl) => !control || (window && allowControl);
 }

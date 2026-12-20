@@ -420,3 +420,29 @@ YomoriAgent_<账户名>_<通道 id>
 - 延迟以父进程成功创建为起点；等待任务则从进入等待算。子任务按 `delay_seconds` 升序排队，同延迟按列表顺序执行。父任务提前退出不取消子任务；若进程没有创建成功，则不安排子任务。停止会取消等待并尝试结束正在运行的子任务。含已启用子任务的并发组等待组内全部任务及其子任务完成后再继续。
 - 远程子任务通过状态帧中的 `subtask` 事件回传，`taskName` 为“父任务 / 子任务”，`elapsedSeconds` 表示从父任务起点经过的秒数，失败标记为 `isAbnormal`，但不改写父任务结果。
 - 自动回放只从主控或代理自身目录的 `gui` 子目录加载随包代码。定位 JSON 和模板图是用户数据，需由执行账户读取；路径不会通过任务指令自动传输。
+
+## 窗口输入扩展 v2（代理 3.2.15）
+
+主控发送 `window_input_capabilities`，用 `text=window_input_v2` 显式探测。新版代理仅对该标记返回 `data=window_input_v2`，无标记仍返回 `window_input_v1`。旧代理返回 v1 时主控不派发 click。协商结果仅在当前连接有效。
+
+`window_input` 的 `windowInput.action=click` 使用 `x/y/button/holdMs`。代理本地计时并松开，确认后才回复。v2 的 move 和 click 使用 `data` 内的 JSON 对象传落点；成功点击附带 `input_sequence`、`pressed_at_us`、`released_at_us`、`hold_us`、`released_at_100ns`、`clock=qpc_100ns`。偏移或中断时 `ok=false`，可附实测数据。不得重放。
+
+窗口控制 GPU 读取与确认都可携带 `afterInputSequence`。代理按当前租约解析精确时间下界；WGC 源时间与 QPC 同域，不用 UTC `capturedAtMs` 比较。省略字段保持原协议，纹理槽布局不变。
+
+### v2 可选诊断（3.2.16）
+
+仅在初次 v2 协商成功且调用方查询 capabilities 后，主控用 `window_input_capabilities` 和 `text=window_input_extensions_v1` 只读探测。`data` 为 `version:1` 的 JSON 对象及三个独立布尔值 `input_diagnostics`、`move_frame_sync`、`frame_diagnostics`。旧代理的 v1 字符串不启用扩展。缓存只对当前连接有效。
+
+支持移动同步时 `move` 使用相同扩展标记，成功移动记录新 QPC 时间和递增输入号；无有效 GPU 源或时钟则 `move_sync_available:false`。`afterInputSequence` 既能标识点击释放也能标识移动完成。`diagnostics:true` 仅按请求发送。输入 `data` 可附 `diagnostics`；控制读取的诊断 `data` 使用 JSON 封装 `source` 字符串及源时间差，主控核实后还原原始数字字符串再走原确认流程。未请求诊断时仍是原始数字字符串。保留 `frameTimingUs` 五项顺序和槽 ABI。
+
+### 全屏观察与绑定（代理 3.2.17）
+
+`fullscreen_capabilities` 仅在返回 `fullscreen_v1` 时可用。`fullscreen_inspect` 以 `text` 和 `key` 分别传可选进程文件名和窗口引用，返回 `windows` 与 `partial`。引用不授予控制。`fullscreen_bind` 在无租约、无任务时核对引用、前台、几何及桌面物理像素命中，返回内部窗口绑定、序号和客户区坐标，不发送输入。
+
+主控只在最新一次观察后 5 秒内使用该绑定，按原 `window_input` 协议申请独占租约。`fullscreen_key` 是租约内单键定时按放，复用点击的释放定时器和清理路径，不把键盘动作当作鼠标命中。超时、回执不全或清理未确认时不得重放。旧代理不降级派发。
+
+### 条件队列重启核查（Rust 3.2.18）
+
+在同一认证连接代次用 `mcp_call` 的 `queue_capabilities` 探测 `queue_recovery_v1`。`queue_inspect` 的 `text` 是原命令号，未绑定为空。桌面串行工作线程在先前输入退出后采样，返回 `session / command / idle / released / epoch / phase / sample / guarded`。`phase` 仅在最近结束的命令号相符时返回；`sample` 是 `[存在关联进程, [[PID, 父PID, 映像名], ...]]`，不完整返回 null。进程数据只供主控本地核查，不透传外部 MCP。
+
+本地确认后 `queue_guard` 携带随机 `key` 再采样，短时阻止新指令和桌面请求。主控复核证据与行版本后原子写入，最后用相同 `key` 发送 `queue_release`；保护最多 10 秒，释放的是核查保护而非按键或租约。失败保持未决。`task_done` 沿用严格旧帧：主控仅按异常标记、固定状态及对应耗时后缀映射脱敏原因，不解析自由日志。

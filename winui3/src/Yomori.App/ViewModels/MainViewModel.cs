@@ -186,6 +186,16 @@ public sealed partial class MainViewModel : ObservableObject
         MstscaxVisibilityGate.Resumed += ResumeAllMstscaxHosts;
 
         Config = _configManager.LoadForStartup(initializationCompleted);
+        try
+        {
+            if (!ScriptTaskIdentity.Migrate(Config.Tasks, Config.ManagedScriptProfiles?.Select(p => p?.TaskId) ?? [], null,
+                () => { _configManager.Save(Config, Guid.NewGuid().ToString("N")); return true; }))
+                FailureLog.Write("mcp.task-identity-conflict", level: FailureLog.Level.Warning);
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("mcp.task-identity-migration", error, level: FailureLog.Level.Warning, localOnly: true);
+        }
         TaskLogModel.SetEnabled(Config.UseTaskLogModel, Config.UseTaskLogModelForErrors);
 
         // 开发者模式一改就要重排日志页（不然开关看着像没生效）
@@ -1099,6 +1109,7 @@ public sealed partial class MainViewModel : ObservableObject
             ChannelId = scope.Id,
         };
 
+        task.McpTaskId = Guid.NewGuid().ToString("N");
         Tasks.Add(task);
 
         // 这条通道第一次有任务 → 同时补上那条固定的收尾任务（每通道恰好一条，见 §3 D4）
@@ -1152,6 +1163,7 @@ public sealed partial class MainViewModel : ObservableObject
             }
         }
 
+        if (task.IsScriptTask) task.McpTaskId = Guid.NewGuid().ToString("N");
         Tasks.Insert(insertAt, task);
 
         var created = TaskScopePlanner.EnsureFinishTask(Tasks, scope.Id, Config.Rdp.Channels);
@@ -2358,6 +2370,8 @@ public sealed partial class MainViewModel : ObservableObject
                     Tasks.Clear();
                     foreach (var task in imported.Tasks)
                     {
+                        // Imported copies must not inherit an existing local settings grant.
+                        if (task.IsScriptTask) task.McpTaskId = Guid.NewGuid().ToString("N");
                         Tasks.Add(task);
                     }
                 }
@@ -9275,6 +9289,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// </summary>
     private void ApplyChannelTick(RdpChannelSession session, RdpChannelTick tick)
     {
+        ObserveQueueProgress(session, tick);
         var tag = session.DisplayName;
 
         // ① 归属不匹配：桥里还是上一轮指令的状态（或本指令尚未落地）→
@@ -9312,6 +9327,11 @@ public sealed partial class MainViewModel : ObservableObject
                 {
                     var title = NotificationService.TaskDoneTitle(ev.Index, ev.Total, ev.IsAbnormal);
                     var body = NotificationService.TaskDoneBody(ev.TaskName, ev.ElapsedSeconds);
+                    if (ev.Result.Stage == "skipped")
+                    {
+                        title = $"任务已跳过（{ev.Index}/{ev.Total}）";
+                        body = ev.Headline;
+                    }
                     if (!NotificationService.Show(title, body, session.CommandId, ev.Index))
                     {
                         FailureLog.Write("dispatch.task-notification-rejected", correlation: session.CommandId, code: ev.Index);
@@ -9746,7 +9766,9 @@ public sealed partial class MainViewModel : ObservableObject
     private void OnRunnerTaskCompleted(object? sender, TaskCompletedInfo info) => Post(() =>
     {
         if (!ReferenceEquals(_runner, sender)) return;
-        AppendLog($"任务完成：{info.Name}（{FormatHelper.FormatSeconds(info.ElapsedSeconds)}）{info.Status}");
+        var done = new RdpTaskEvent { Kind = RdpEventKinds.TaskDone, TaskName = info.Name, Message = info.Status ?? "",
+            IsAbnormal = info.IsAbnormal, ElapsedSeconds = info.ElapsedSeconds };
+        AppendLog(info.IsAbnormal ? done.Headline : $"任务完成：{info.Name}（{FormatHelper.FormatSeconds(info.ElapsedSeconds)}）{info.Status}");
 
         // 异常任务的结束原因就地留一份：本地组收尾时并进整轮汇总，
         // 让状态栏的「有异常」能说出是哪个任务、为什么（原来只剩一个计数）。
@@ -9757,7 +9779,9 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         if (RdpSettings.NotifyLocalTaskDone &&
-            !NotificationService.ShowTaskDone(info.Name, info.Index, info.Total, info.ElapsedSeconds, info.IsAbnormal, _runBatch.Id))
+            !(done.Result.Stage == "skipped"
+                ? NotificationService.Show($"任务已跳过（{info.Index}/{info.Total}）", done.Headline, _runBatch.Id, info.Index)
+                : NotificationService.ShowTaskDone(info.Name, info.Index, info.Total, info.ElapsedSeconds, info.IsAbnormal, _runBatch.Id)))
         {
             FailureLog.Write("run.local-task-notification-rejected", correlation: _runBatch.Id, code: info.Index);
         }
