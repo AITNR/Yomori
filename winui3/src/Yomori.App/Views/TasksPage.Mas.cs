@@ -971,6 +971,14 @@ public sealed partial class TasksPage
             var previous = scriptFieldPage;
             try
             {
+                if (scriptJsonDirty)
+                {
+                    ApplyScriptEditor();
+                    scriptFieldPage += delta;
+                    LoadScriptFields();
+                    ClearError();
+                    return;
+                }
                 FlushScriptFields();
                 scriptFieldPage += delta;
                 LoadScriptFields();

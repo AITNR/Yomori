@@ -752,6 +752,7 @@ impl MasDownloads {
         }
         let worker_downloads = Arc::clone(self);
         let worker_receiver = Arc::clone(&receiver);
+        let worker_temp_path = temp_path.clone();
         let spawned = thread::Builder::new()
             .name("mas-download".into())
             .spawn(move || {
@@ -761,7 +762,7 @@ impl MasDownloads {
                     file,
                     Some(tx),
                     rx,
-                    temp_path,
+                    worker_temp_path,
                     final_path,
                     transfer_path,
                 );
