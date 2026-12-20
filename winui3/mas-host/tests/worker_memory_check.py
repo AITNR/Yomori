@@ -7,6 +7,7 @@ import ntpath
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import sys
 import threading
@@ -46,6 +47,7 @@ ERROR_NO_DATA = 232
 ERROR_PIPE_NOT_CONNECTED = 233
 ERROR_NO_MORE_FILES = 18
 ERROR_PIPE_CONNECTED = 535
+ERROR_NO_SUCH_LOGON_SESSION = 1312
 PIPE_ACCESS_DUPLEX = 0x00000003
 FILE_FLAG_OVERLAPPED = 0x40000000
 FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000
@@ -62,6 +64,18 @@ EOF_ERRORS = (
 PDH_FMT_LARGE = 0x00000400
 PDH_MORE_DATA = 0x800007D2
 PDH_STATUS_OK = 0
+
+NO_LOGON_SESSION_FALLBACK_REASON = (
+    'ERROR_NO_SUCH_LOGON_SESSION (WinError 1312) while creating the '
+    'linked limited-token Worker')
+NO_LOGON_SESSION_FALLBACK_LIMITATIONS = [
+    'The memory acceptance Worker used the current process token because the '
+    'linked limited-token Worker could not be created in this logon session.',
+    'If the acceptance process is elevated, fallback Workers are elevated too; '
+    'this run does not prove ordinary-token plugin isolation or least-privilege execution.',
+    'This test-only fallback does not change production ordinary Workers, which still '
+    'fail instead of inheriting an elevated token.',
+]
 
 
 class _PROCESSENTRY32W(ctypes.Structure):
@@ -605,6 +619,19 @@ def _normal_path(path):
     return ntpath.normcase(ntpath.normpath(os.path.realpath(str(path))))
 
 
+def _is_no_logon_session_failure(log_text):
+    """Match only limited_child's WinError 1312 failure from a Worker log."""
+    if not isinstance(log_text, str) or not log_text:
+        return False
+    tail = log_text[-8000:]
+    code = ERROR_NO_SUCH_LOGON_SESSION
+    pattern = (
+        rf'(?:\[WinError\s+{code}\]|ERROR_NO_SUCH_LOGON_SESSION|'
+        rf'\bWinError(?:\s+|\(){code}\b)'
+    )
+    return 'limited_child' in tail and bool(re.search(pattern, tail))
+
+
 def _path_under(path, root):
     if not path:
         return False
@@ -675,7 +702,8 @@ def _rpc_value(frame, spec):
 class _PipeWorkerProcess:
     def __init__(
             self, runtime_home, runtime_hash, python_exe, plugin_hash,
-            request, workspace, group_start, startup_timeout):
+            request, workspace, group_start, startup_timeout,
+            privilege_callback=None):
         self.native = _native()
         self.runtime_home = Path(runtime_home)
         self.runtime_python = _normal_path(python_exe)
@@ -707,6 +735,11 @@ class _PipeWorkerProcess:
         self.worker_handle = None
         self.pipe_handle = None
         self.process = None
+        self.fallback_used = False
+        self.fallback_reason = None
+        self.limitations = []
+        self.privilege_mode = 'pending'
+        self.privilege_callback = privilege_callback
         self.log_path = (
             self.workspace / f'{WORKER_LOG_PREFIX}{uuid.uuid4().hex}.log')
         self.log_stream = None
@@ -729,35 +762,74 @@ class _PipeWorkerProcess:
         try:
             self.workspace.mkdir(parents=True, exist_ok=True)
             self.pipe_handle = self.native.create_pipe(self.pipe_name)
-            self.log_stream = self.log_path.open('wb')
-            self.spawn_started = time.perf_counter()
-            self.spawn_offset_ms = (
-                self.spawn_started - self.group_start) * 1000.0
-            arguments = [
-                str(self.runtime_python),
-                '-I', '-B', '-X', 'utf8', '-m', 'yomori_worker',
-                self.pipe_name,
-                '--mas-package', PROBE_PACKAGE,
-                '--mas-module', PROBE_MODULE,
-                '--mas-hash', self.plugin_hash,
-                '--mas-runtime', self.runtime_hash,
-            ]
-            self.process = subprocess.Popen(
-                arguments,
-                cwd=str(self.runtime_home),
-                stdin=subprocess.DEVNULL,
-                stdout=self.log_stream,
-                stderr=subprocess.STDOUT,
-                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
-            )
-            self.launcher_pid = int(self.process.pid)
-            self.launcher_handle = self.native.open_process(self.launcher_pid)
+            self._spawn_worker()
             self.connection_thread = threading.Thread(
                 target=self._connect, daemon=True)
             self.connection_thread.start()
         except Exception:
             self.cleanup()
             raise
+
+    def _spawn_worker(self):
+        self.log_path = (
+            self.workspace / f'{WORKER_LOG_PREFIX}{uuid.uuid4().hex}.log')
+        self.log_stream = self.log_path.open('wb')
+        if self.spawn_started is None:
+            self.spawn_started = time.perf_counter()
+            self.spawn_offset_ms = (
+                self.spawn_started - self.group_start) * 1000.0
+        arguments = [
+            str(self.runtime_python),
+            '-I', '-B', '-X', 'utf8', '-m', 'yomori_worker',
+            self.pipe_name,
+            '--mas-package', PROBE_PACKAGE,
+            '--mas-module', PROBE_MODULE,
+            '--mas-hash', self.plugin_hash,
+            '--mas-runtime', self.runtime_hash,
+        ]
+        if self.fallback_used:
+            # Skip yomori_worker's automatic limited_child launch for this
+            # acceptance-only retry. The report records the resulting limit.
+            arguments.append('--limited')
+        self.process = subprocess.Popen(
+            arguments,
+            cwd=str(self.runtime_home),
+            stdin=subprocess.DEVNULL,
+            stdout=self.log_stream,
+            stderr=subprocess.STDOUT,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        self.launcher_pid = int(self.process.pid)
+        self.launcher_handle = self.native.open_process(self.launcher_pid)
+
+    def _restart_current_token_worker(self):
+        previous = self.process
+        self.native.close_handle(self.launcher_handle)
+        self.launcher_handle = None
+        if previous is not None:
+            try:
+                previous.close()
+            except ValueError:
+                pass
+        if self.log_stream is not None:
+            self.log_stream.close()
+        self.fallback_used = True
+        self.privilege_mode = 'current-token-fallback'
+        self.fallback_reason = NO_LOGON_SESSION_FALLBACK_REASON
+        self.limitations = list(NO_LOGON_SESSION_FALLBACK_LIMITATIONS)
+        self._record_privilege()
+        self._spawn_worker()
+
+    def _record_privilege(self):
+        if self.privilege_callback is None:
+            return
+        self.privilege_callback({
+            'worker_pid': self.worker_pid,
+            'launcher_pid': self.launcher_pid,
+            'privilege_mode': self.privilege_mode,
+            'fallback_reason': self.fallback_reason,
+            'limitations': list(self.limitations),
+        })
 
     def _connect(self):
         try:
@@ -775,9 +847,14 @@ class _PipeWorkerProcess:
             if self.process.poll() is not None:
                 time.sleep(0.05)
                 if not self.connection_event.is_set():
+                    log_text = self.log_tail(limit=8000)
+                    if not self.fallback_used and \
+                            _is_no_logon_session_failure(log_text):
+                        self._restart_current_token_worker()
+                        continue
                     raise RuntimeError(
                         f'worker launcher exited before pipe connect '
-                        f'(exit={self.process.returncode})\n{self.log_tail()}')
+                        f'(exit={self.process.returncode})\n{log_text}')
             if time.perf_counter() >= deadline:
                 raise TimeoutError(
                     f'worker pipe connect timed out\n{self.log_tail()}')
@@ -903,6 +980,13 @@ class _PipeWorkerProcess:
                 f'{self.runtime_python!r}')
         self.marker_path = (
             self.package_root / '.memory-ready' / f'{worker_pid}.json')
+        if self.fallback_used:
+            self.privilege_mode = 'current-token-fallback'
+            self.limitations = list(NO_LOGON_SESSION_FALLBACK_LIMITATIONS)
+        elif worker_pid != self.launcher_pid:
+            self.privilege_mode = 'limited-token'
+        else:
+            self.privilege_mode = 'current-token'
         self.identity = {
             'worker_pid': worker_pid,
             'launcher_pid': self.launcher_pid,
@@ -916,6 +1000,9 @@ class _PipeWorkerProcess:
             'role_basis': (
                 'ready-frame-pid=named-pipe-client-pid; '
                 'image=private-mas-runtime-python'),
+            'privilege_mode': self.privilege_mode,
+            'fallback_reason': self.fallback_reason,
+            'limitations': list(self.limitations),
             'launcher_split': worker_pid != self.launcher_pid,
             'sampled_pids': [worker_pid],
             'excluded_pids': sorted({
@@ -923,6 +1010,7 @@ class _PipeWorkerProcess:
                 self.launcher_pid,
             } - {worker_pid}),
         }
+        self._record_privilege()
 
     def _wait_frame(self, kind, deadline):
         with self.condition:
@@ -1279,11 +1367,27 @@ def _update_memory_stats(stats, sample):
             item['process_peak_commit_bytes'], peak_commit)
 
 
+def _record_worker_privilege(report, record):
+    mode = record.get('privilege_mode')
+    if not mode or mode == 'pending':
+        return
+    if mode == 'current-token-fallback':
+        report['privilege_mode'] = mode
+        report['fallback_reason'] = record.get('fallback_reason')
+        report['limitations'] = list(record.get('limitations') or [])
+        return
+    current = report.get('privilege_mode')
+    if current in (None, 'pending', mode):
+        report['privilege_mode'] = mode
+    elif current != 'current-token-fallback':
+        report['privilege_mode'] = 'mixed'
+
+
 def _measure_load(
         runtime_home, runtime_hash, python_exe, package_root, plugin_hash,
         workspace, count, startup_timeout, shutdown_timeout, warmup_seconds,
         window_seconds, interval_seconds, residual_seconds,
-        residual_interval_seconds):
+        residual_interval_seconds, report=None):
     native = _native()
     load_workspace = workspace / f'load-{count}'
     load_workspace.mkdir(parents=True, exist_ok=True)
@@ -1302,6 +1406,11 @@ def _measure_load(
     }
     try:
         group_start = time.perf_counter()
+
+        def record_privilege(record):
+            if report is not None:
+                _record_worker_privilege(report, record)
+
         for _ in range(count):
             request = _worker_request(plugin_hash, str(load_workspace))
             worker = _PipeWorkerProcess(
@@ -1313,6 +1422,7 @@ def _measure_load(
                 load_workspace,
                 group_start,
                 startup_timeout,
+                record_privilege,
             )
             workers.append(worker)
         startup_deadline = group_start + startup_timeout
@@ -1366,6 +1476,17 @@ def _measure_load(
             }
             for index, worker in enumerate(workers)
         ]
+        modes = sorted({worker.privilege_mode for worker in workers})
+        result['privilege_mode'] = (
+            modes[0] if len(modes) == 1 else 'mixed')
+        fallback_worker = next(
+            (worker for worker in workers if worker.fallback_used), None)
+        if fallback_worker is not None:
+            result['fallback_reason'] = fallback_worker.fallback_reason
+            result['limitations'] = list(fallback_worker.limitations)
+        else:
+            result['fallback_reason'] = None
+            result['limitations'] = []
 
         sampler.collect()
         time.sleep(warmup_seconds)
@@ -1524,6 +1645,7 @@ def _emit_report(report):
         '## MAS 私有 Python Worker 内存采样（合成隔离场景）',
         '',
         f'- 状态：`{report.get("status")}`',
+        f'- 权限模式：`{report.get("privilege_mode", "pending")}`',
         f'- 运行时：`{report["environment"]["runtime_hash"]}`（私有 `mas-runtime` Python）',
         '- 负载：单路 / 双路 / 四路同负载合成探针，不启动游戏、不操作设备或真实会话；'
         '结果不代表真实插件或真实游戏会话。',
@@ -1537,6 +1659,10 @@ def _emit_report(report):
         '全部启动运行 (ms) | 最大退出 (ms) | 退出残留 |',
         '| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     ]
+    if report.get('fallback_reason'):
+        lines.append(f'- 回退原因：`{report["fallback_reason"]}`')
+    for limitation in report.get('limitations') or []:
+        lines.append(f'- 限制：{limitation}')
     for load in report.get('loads', []):
         memory = load.get('memory', {})
         startup = load.get('startup', {})
@@ -1634,6 +1760,9 @@ def run_memory_acceptance(
                 'shutdown_timeout_ms': round(shutdown_timeout_seconds * 1000.0, 3),
             },
         },
+        'privilege_mode': 'pending',
+        'fallback_reason': None,
+        'limitations': [],
         'loads': [],
     }
     try:
@@ -1653,6 +1782,7 @@ def run_memory_acceptance(
                 interval_seconds,
                 residual_seconds,
                 residual_interval_seconds,
+                report,
             )
             report['loads'].append(result)
             if not result.get('passed'):
