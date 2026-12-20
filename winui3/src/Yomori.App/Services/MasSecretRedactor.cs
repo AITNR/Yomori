@@ -109,8 +109,8 @@ internal sealed class MasSecretRedactor
         if (node is JsonObject obj)
         {
             var copy = new JsonObject();
-            foreach (var (name, value) in obj)
-                copy[name] = RedactNode(value);
+            foreach (var (name, entryValue) in obj)
+                copy[name] = RedactNode(entryValue);
             return copy;
         }
         if (node is JsonArray array)
