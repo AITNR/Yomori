@@ -1246,10 +1246,13 @@ jobs:
           $archive = [IO.Compression.ZipFile]::OpenRead($zip)
           try {
             $names = @($archive.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
-            foreach ($name in @('mas-components/mas-components.json', 'mas-components/mas-runtime.zip')) {
+            $rootName = '${{ steps.pack.outputs.zip_name }}' -replace '\.zip$', ''
+            $manifestEntry = "$rootName/mas-components/mas-components.json"
+            $runtimeEntry = "$rootName/mas-components/mas-runtime.zip"
+            foreach ($name in @($manifestEntry, $runtimeEntry)) {
               if (-not ($names -contains $name)) { throw "绿色版缺少内置 MAS 文件：$name" }
             }
-            $bundledPlugins = @($names | Where-Object { $_ -match '^mas-components/auto-mas-.*\.zip$' })
+            $bundledPlugins = @($names | Where-Object { $_ -match "^$([regex]::Escape($rootName))/mas-components/auto-mas-.*\.zip$" })
             if ($bundledPlugins.Count -gt 0) {
               throw ("绿色版不应内置插件 ZIP：" + ($bundledPlugins -join '、'))
             }
