@@ -89,11 +89,11 @@ internal static class MasComponents
             {
                 try
                 {
-                    var marker = Path.Combine(DirectoryPath, ".ready");
-                    return File.Exists(Path.Combine(DirectoryPath, Entry)) && File.Exists(marker) &&
-                        new FileInfo(marker).Length == 64 && File.ReadAllText(marker) == Hash;
+                    VerifyComponentAsset(this, requireSeal: false, "MAS 组件", verifyLegacyLayout: false);
+                    return true;
                 }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+                                               InvalidDataException or ArgumentException)
                 {
                     FailureLog.Write("mas.check-marker", error);
                     return false;
@@ -358,10 +358,15 @@ internal static class MasComponents
 
     private static bool IsAdminRepository(string value, out string repository)
     {
-        repository = value;
-        var parts = value.Split('/');
-        return parts.Length == 2 && parts[0] == "AUTO-MAS-Project" && IsRepoName(parts[1]) &&
-            !parts[1].EndsWith(".git", StringComparison.OrdinalIgnoreCase);
+        const string prefix = "https://github.com/AUTO-MAS-Project/";
+        repository = string.Empty;
+        if (!value.StartsWith(prefix, StringComparison.Ordinal)) return false;
+        var name = value[prefix.Length..];
+        if (name is "." or ".." || !IsRepoName(name) ||
+            name.EndsWith(".git", StringComparison.OrdinalIgnoreCase))
+            return false;
+        repository = prefix + name;
+        return true;
     }
 
     private static bool MatchesAdminPolicy(Package package) =>
@@ -374,68 +379,54 @@ internal static class MasComponents
             !policy.Plugins.TryGetValue(packageName, out var expected) ||
             !string.Equals(expected.Module, module, StringComparison.Ordinal) ||
             !string.Equals(expected.ScriptType, scriptType, StringComparison.Ordinal) ||
-            !IsAdminRepository(expected.Repository, out _))
+            !IsAdminRepository(expected.Repository, out var expectedRepository) ||
+            !IsAdminRepository(repository, out var actualRepository) ||
+            !string.Equals(actualRepository, expectedRepository, StringComparison.Ordinal))
             return false;
-        if (!Uri.TryCreate(source, UriKind.Absolute, out var sourceUri) ||
-            sourceUri.Scheme != Uri.UriSchemeHttps || !sourceUri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase) ||
-            !sourceUri.IsDefaultPort || sourceUri.UserInfo.Length != 0 || sourceUri.Query.Length != 0 ||
-            sourceUri.Fragment.Length != 0)
-            return false;
-        var sourceParts = sourceUri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (sourceParts.Length != 4 || sourceParts[2] != "tree" ||
-            sourceParts[0] != "AUTO-MAS-Project" || sourceParts[1] != expected.Repository.Split('/')[1] ||
-            !IsCommitSha(sourceParts[3]) || sourceParts[3] != expected.Ref)
-            return false;
-        if (!Uri.TryCreate(repository, UriKind.Absolute, out var repositoryUri) ||
-            repositoryUri.Scheme != Uri.UriSchemeHttps || !repositoryUri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase) ||
-            !repositoryUri.IsDefaultPort || repositoryUri.UserInfo.Length != 0 || repositoryUri.Query.Length != 0 ||
-            repositoryUri.Fragment.Length != 0)
-            return false;
-        var repositoryParts = repositoryUri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        return repositoryParts.Length == 2 &&
-            $"{repositoryParts[0]}/{repositoryParts[1]}".Equals(expected.Repository, StringComparison.Ordinal);
+        return string.Equals(source, $"{expectedRepository}/tree/{expected.Ref}", StringComparison.Ordinal);
     }
 
     private static bool TryReadExecutionPolicy(JsonElement plugin, string name, string module, string scriptType,
-        string source, string repository, Asset runtime, Asset pluginAsset, out bool inheritAdmin, out string reason)
+        string source, string repository, Asset runtime, Asset pluginAsset,
+        out bool inheritAdmin, out int policyVersion, out string reason)
     {
         inheritAdmin = false;
+        policyVersion = ExecutionPolicyVersion;
         reason = string.Empty;
-        var declared = false;
-        if (plugin.TryGetProperty("execution_privilege", out var privilegeElement))
+        if (!TryReadOptionalPolicyFields(plugin, out var privilege, out var treeDeclared,
+                out var declaredPolicyVersion, out reason))
+            return false;
+        var privilegeDeclared = privilege.Length > 0;
+        var policyDeclared = declaredPolicyVersion > 0;
+        if (treeDeclared != privilegeDeclared || treeDeclared != policyDeclared)
         {
-            declared = true;
-            if (privilegeElement.ValueKind != JsonValueKind.String)
-            {
-                reason = "execution_privilege 必须是字符串";
-                return false;
-            }
-            var privilege = (privilegeElement.GetString() ?? string.Empty).Trim();
-            if (privilege is not (ExecutionPrivilegeOrdinary or ExecutionPrivilegeInheritAdmin))
-            {
-                reason = "execution_privilege 只能是 ordinary 或 inherit-admin";
-                return false;
-            }
-            inheritAdmin = privilege == ExecutionPrivilegeInheritAdmin;
-        }
-        var policyDeclared = plugin.TryGetProperty("policy_version", out var policyElement);
-        if (policyDeclared && (policyElement.ValueKind != JsonValueKind.Number ||
-                               !policyElement.TryGetInt32(out var policyVersion) ||
-                               policyVersion != ExecutionPolicyVersion))
-        {
-            reason = "policy_version 与当前管理员策略不兼容";
+            reason = "tree_sha256、execution_privilege 与 policy_version 必须同时声明";
             return false;
         }
-        if (!inheritAdmin) return true;
-        if (!declared || !policyDeclared)
+        if (!treeDeclared)
         {
-            reason = "管理员档缺少 execution_privilege 或 policy_version";
-            return false;
+            if (EmbeddedAdminPolicy.Value?.Plugins.ContainsKey(name) == true)
+            {
+                reason = "固定管理员插件缺少版本封条与执行权限档";
+                return false;
+            }
+            return true;
         }
+        inheritAdmin = privilege == ExecutionPrivilegeInheritAdmin;
         if (!IsHash(runtime.TreeSha256) || !IsHash(pluginAsset.TreeSha256))
         {
-            reason = "管理员档缺少运行时或插件的 tree_sha256";
+            reason = "组件清单缺少有效的运行时或插件 tree_sha256";
             return false;
+        }
+        policyVersion = declaredPolicyVersion;
+        if (!inheritAdmin)
+        {
+            if (EmbeddedAdminPolicy.Value?.Plugins.ContainsKey(name) == true)
+            {
+                reason = "固定管理员插件不能降级为普通执行权限档";
+                return false;
+            }
+            return true;
         }
         if (!MatchesAdminPolicy(name, module, scriptType, source, repository))
         {
@@ -445,25 +436,112 @@ internal static class MasComponents
         return true;
     }
 
+    private static bool TryReadOptionalPolicyFields(JsonElement node, out string privilege,
+        out bool treeDeclared, out int policyVersion, out string reason)
+    {
+        privilege = string.Empty;
+        treeDeclared = false;
+        policyVersion = 0;
+        reason = string.Empty;
+        if (node.ValueKind != JsonValueKind.Object) return true;
+        if (node.TryGetProperty("tree_sha256", out var tree) && tree.ValueKind != JsonValueKind.Null)
+        {
+            if (tree.ValueKind != JsonValueKind.String || !IsHash(tree.GetString()))
+            {
+                reason = "tree_sha256 必须是 64 位小写 SHA-256";
+                return false;
+            }
+            treeDeclared = true;
+        }
+        if (node.TryGetProperty("execution_privilege", out var privilegeElement) &&
+            privilegeElement.ValueKind != JsonValueKind.Null)
+        {
+            if (privilegeElement.ValueKind != JsonValueKind.String)
+            {
+                reason = "execution_privilege 必须是字符串";
+                return false;
+            }
+            privilege = privilegeElement.GetString() ?? string.Empty;
+            if (privilege is not (ExecutionPrivilegeOrdinary or ExecutionPrivilegeInheritAdmin))
+            {
+                reason = "execution_privilege 只能是 ordinary 或 inherit-admin";
+                return false;
+            }
+        }
+        if (node.TryGetProperty("policy_version", out var policyElement) &&
+            policyElement.ValueKind != JsonValueKind.Null)
+        {
+            if (policyElement.ValueKind != JsonValueKind.Number ||
+                !policyElement.TryGetInt32(out policyVersion) || policyVersion != ExecutionPolicyVersion)
+            {
+                reason = "policy_version 与当前管理员策略不兼容";
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static bool TryReadInstalledExecutionPolicy(JsonObject node, Package target, string module,
         string scriptType, string source, string repository, Asset runtime, Asset plugin,
-        int serviceCount, out bool inheritAdmin, out string reason)
+        int serviceCount, out bool inheritAdmin, out int policyVersion, out string reason)
     {
         inheritAdmin = false;
+        policyVersion = ExecutionPolicyVersion;
         reason = string.Empty;
-        var privilege = ReadString(node, "execution_privilege");
-        if (node.ContainsKey("execution_privilege") &&
-            privilege is not (ExecutionPrivilegeOrdinary or ExecutionPrivilegeInheritAdmin))
+        var privilegeDeclared = false;
+        var declaredPrivilege = string.Empty;
+        if (node.TryGetPropertyValue("execution_privilege", out var privilegeNode) &&
+            privilegeNode is not null)
         {
-            reason = "已安装元数据的 execution_privilege 无效";
+            if (privilegeNode is not JsonValue privilegeValue ||
+                !privilegeValue.TryGetValue<string>(out declaredPrivilege) ||
+                declaredPrivilege is not (ExecutionPrivilegeOrdinary or ExecutionPrivilegeInheritAdmin))
+            {
+                reason = "已安装元数据的 execution_privilege 无效";
+                return false;
+            }
+            privilegeDeclared = true;
+        }
+        var policyDeclared = false;
+        var declaredPolicyVersion = 0;
+        if (node.TryGetPropertyValue("policy_version", out var policyNode) && policyNode is not null)
+        {
+            if (policyNode is not JsonValue policyValue ||
+                !policyValue.TryGetValue<long>(out var parsedPolicyVersion) ||
+                parsedPolicyVersion != ExecutionPolicyVersion)
+            {
+                reason = "已安装元数据的 policy_version 与当前策略不兼容";
+                return false;
+            }
+            declaredPolicyVersion = checked((int)parsedPolicyVersion);
+            policyDeclared = true;
+        }
+        if (privilegeDeclared != policyDeclared)
+        {
+            reason = "已安装元数据的 execution_privilege 与 policy_version 不完整";
             return false;
         }
-        if (node.ContainsKey("policy_version") && ReadLong(node, "policy_version") != ExecutionPolicyVersion)
+        var treeDeclared = node.ContainsKey("tree_sha256");
+        if (treeDeclared != privilegeDeclared)
         {
-            reason = "已安装元数据的 policy_version 与当前策略不兼容";
+            reason = "已安装元数据的 tree_sha256 与执行权限档不完整";
             return false;
         }
-        var claimsAdmin = privilege == ExecutionPrivilegeInheritAdmin;
+        if (!privilegeDeclared)
+        {
+            if (target.InheritAdmin)
+            {
+                reason = "固定管理员插件缺少执行权限档元数据";
+                return false;
+            }
+            if (target.Plugin.TreeSha256.Length > 0)
+            {
+                reason = "已封存插件缺少执行权限档元数据";
+                return false;
+            }
+            return true;
+        }
+        var claimsAdmin = declaredPrivilege == ExecutionPrivilegeInheritAdmin;
         if (claimsAdmin != target.InheritAdmin)
         {
             reason = claimsAdmin
@@ -471,7 +549,16 @@ internal static class MasComponents
                 : "当前清单要求管理员档，但已安装元数据未记录同一权限档";
             return false;
         }
-        if (!claimsAdmin) return true;
+        if (!claimsAdmin)
+        {
+            if (!IsHash(runtime.TreeSha256) || !IsHash(plugin.TreeSha256))
+            {
+                reason = "已安装元数据的普通权限档缺少有效版本封条";
+                return false;
+            }
+            policyVersion = declaredPolicyVersion;
+            return true;
+        }
         if (serviceCount > 0 || !MatchesAdminPolicy(target.Name, module, scriptType, source, repository) ||
             !IsHash(runtime.TreeSha256) || !IsHash(plugin.TreeSha256))
         {
@@ -479,6 +566,7 @@ internal static class MasComponents
             return false;
         }
         inheritAdmin = true;
+        policyVersion = declaredPolicyVersion;
         return true;
     }
 
@@ -515,23 +603,61 @@ internal static class MasComponents
         var directory = Path.GetFullPath(asset.DirectoryPath);
         var key = directory + "\0" + asset.Hash + "\0" + asset.TreeSha256;
         if (!verified.Add(key)) return;
-        if (IsReparsePoint(directory) || !Directory.Exists(directory))
-            throw new InvalidDataException($"{label} 目录不存在或包含重解析点");
+        VerifyComponentAsset(asset, requireSeal, label);
+    }
+
+    private static void VerifyComponentAsset(Asset asset, bool requireSeal, string label,
+        bool verifyLegacyLayout = true)
+    {
+        var directory = VerifyComponentDirectoryChain(asset, label);
+        VerifyReadyDirectory(asset, directory, requireSeal, label, verifyLegacyLayout);
+    }
+
+    private static string VerifyComponentDirectoryChain(Asset asset, string label)
+    {
+        if (!IsAssetName(asset.Name) || !IsHash(asset.Hash))
+            throw new InvalidDataException($"{label} 的组件目录标识无效");
+        var root = Path.GetFullPath(ComponentRoot);
+        var package = Path.GetFullPath(Path.Combine(root, asset.Name));
+        var directory = Path.GetFullPath(Path.Combine(package, asset.Hash));
+        if (!string.Equals(directory, Path.GetFullPath(asset.DirectoryPath), StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException($"{label} 的版本目录与受信组件根不一致");
+        RequirePlainDirectory(root, $"{label} 组件根目录");
+        RequirePlainDirectory(package, $"{label} 包目录");
+        RequirePlainDirectory(directory, label);
+        return directory;
+    }
+
+    private static void RequirePlainDirectory(string path, string label)
+    {
+        if (!Directory.Exists(path) || IsReparsePoint(path))
+            throw new InvalidDataException($"{label} 不存在或包含重解析点");
+    }
+
+    private static void VerifyReadyDirectory(Asset asset, string directory, bool requireSeal, string label,
+        bool verifyLegacyLayout = true)
+    {
+        if (!IsHash(asset.Hash))
+            throw new InvalidDataException($"{label} 的版本摘要无效");
         var marker = Path.Combine(directory, ".ready");
-        if (!File.Exists(marker) || IsReparsePoint(marker) ||
-            new FileInfo(marker).Length != asset.Hash.Length ||
-            !string.Equals(File.ReadAllText(marker), asset.Hash, StringComparison.Ordinal))
+        if (!File.Exists(marker) || IsReparsePoint(marker) || new FileInfo(marker).Length != asset.Hash.Length)
             throw new InvalidDataException($"{label} 安装标记与受信清单不一致");
-        if (asset.TreeSha256.Length > 0)
+        var markerBytes = ReadBoundedFile(marker, asset.Hash.Length);
+        if (!string.Equals(Encoding.ASCII.GetString(markerBytes), asset.Hash, StringComparison.Ordinal))
+            throw new InvalidDataException($"{label} 安装标记与受信清单不一致");
+        if (asset.TreeSha256.Length > 0 || HasTreeSealEntry(directory))
         {
-            if (!IsHash(asset.TreeSha256))
+            if (asset.TreeSha256.Length > 0 && !IsHash(asset.TreeSha256))
                 throw new InvalidDataException($"{label} 的 tree_sha256 无效");
             VerifySealedExecutionDirectory(directory, asset, label);
             return;
         }
         if (requireSeal)
             throw new InvalidDataException($"{label} 缺少版本封条摘要，不能沿用管理员权限执行");
-        VerifyLegacyExecutionDirectory(directory, asset, label);
+        if (verifyLegacyLayout)
+            VerifyLegacyExecutionDirectory(directory, asset, label);
+        else if (!IsPlainDescendant(directory, asset.Entry, finalDirectory: false))
+            throw new InvalidDataException($"{label} 入口不是普通文件");
     }
 
     private static void VerifySealedExecutionDirectory(string directory, Asset asset, string label)
@@ -541,10 +667,17 @@ internal static class MasComponents
         if (!File.Exists(sealPath) || IsReparsePoint(sealPath))
             throw new InvalidDataException($"{label} 缺少版本封条");
         var seal = ReadBoundedFile(sealPath, MaxTreeSealBytes);
-        if (seal.Length == 0 || !HashMatches(seal, expectedTree))
+        if (seal.Length == 0 || (expectedTree.Length > 0 && !HashMatches(seal, expectedTree)))
             throw new InvalidDataException($"{label} 版本封条摘要不匹配");
         var expected = ParseTreeSeal(seal, label);
-        var actual = EnumeratePlainFiles(directory, label);
+        var directories = new HashSet<string>(StringComparer.Ordinal);
+        var actual = EnumeratePlainFiles(directory, label, directories);
+        var expectedDirectories = ExpectedTreeDirectories(expected);
+        foreach (var relative in directories)
+        {
+            if (!expectedDirectories.Contains(relative))
+                throw new InvalidDataException($"{label} 包含未封存目录：{relative}");
+        }
         foreach (var relative in actual.Keys)
         {
             if (IsRootManagement(relative)) continue;
@@ -565,9 +698,13 @@ internal static class MasComponents
             throw new InvalidDataException($"{label} 缺少私有 Python 启动配置");
     }
 
+    private static bool HasTreeSealEntry(string directory) =>
+        Directory.EnumerateFileSystemEntries(directory)
+            .Any(path => string.Equals(Path.GetFileName(path), TreeSealFile, StringComparison.Ordinal));
+
     private static Dictionary<string, string> ParseTreeSeal(byte[] bytes, string label)
     {
-        if (bytes.Length == 0 || bytes[^1] != (byte)'\n')
+        if (bytes.Length == 0 || bytes.Length > MaxTreeSealBytes || bytes[^1] != (byte)'\n')
             throw new InvalidDataException($"{label} 版本封条格式无效");
         var entries = new Dictionary<string, string>(StringComparer.Ordinal);
         byte[]? previous = null;
@@ -605,7 +742,19 @@ internal static class MasComponents
         return entries;
     }
 
-    private static Dictionary<string, string> EnumeratePlainFiles(string root, string label)
+    private static HashSet<string> ExpectedTreeDirectories(IReadOnlyDictionary<string, string> entries)
+    {
+        var directories = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var relative in entries.Keys)
+        {
+            for (var slash = relative.IndexOf('/'); slash >= 0; slash = relative.IndexOf('/', slash + 1))
+                directories.Add(relative[..slash]);
+        }
+        return directories;
+    }
+
+    private static Dictionary<string, string> EnumeratePlainFiles(string root, string label,
+        HashSet<string>? directories = null)
     {
         var files = new Dictionary<string, string>(StringComparer.Ordinal);
         void Visit(string current, string prefix)
@@ -620,6 +769,7 @@ internal static class MasComponents
                     throw new InvalidDataException($"{label} 目录包含无效路径：{relative}");
                 if (Directory.Exists(path))
                 {
+                    directories?.Add(relative);
                     Visit(path, relative);
                     continue;
                 }
@@ -630,6 +780,39 @@ internal static class MasComponents
         }
         Visit(root, string.Empty);
         return files;
+    }
+
+    internal static void PrepareTreeSeal(string directory, Asset asset)
+    {
+        if (asset.TreeSha256.Length == 0) return;
+        if (!IsHash(asset.TreeSha256))
+            throw new InvalidDataException("组件清单的 tree_sha256 无效");
+        var files = EnumeratePlainFiles(directory, "组件安装目录");
+        var entries = new List<(byte[] Path, string Digest, string Relative)>();
+        foreach (var (relative, path) in files)
+        {
+            if (IsRootManagement(relative))
+                throw new InvalidDataException($"组件归档包含保留的版本管理文件：{relative}");
+            entries.Add((new UTF8Encoding(false, true).GetBytes(relative), HashFile(path), relative));
+        }
+        if (entries.Count == 0)
+            throw new InvalidDataException("组件归档没有可封存文件");
+        entries.Sort((left, right) => left.Path.AsSpan().SequenceCompareTo(right.Path));
+        using var output = new MemoryStream();
+        foreach (var (pathBytes, digest, _) in entries)
+        {
+            if (output.Length + digest.Length + pathBytes.Length + 3 > MaxTreeSealBytes)
+                throw new InvalidDataException("组件版本封条超过大小上限");
+            output.Write(Encoding.ASCII.GetBytes(digest));
+            output.WriteByte((byte)' ');
+            output.WriteByte((byte)' ');
+            output.Write(pathBytes);
+            output.WriteByte((byte)'\n');
+        }
+        var manifest = output.ToArray();
+        if (!HashMatches(manifest, asset.TreeSha256))
+            throw new InvalidDataException("组件文件树摘要与受信清单不一致");
+        File.WriteAllBytes(Path.Combine(directory, TreeSealFile), manifest);
     }
 
     private static void VerifyLegacyExecutionDirectory(string directory, Asset asset, string label)
@@ -835,8 +1018,10 @@ internal static class MasComponents
         if (expected.SupportsExecution != actual.SupportsExecution ||
             expected.SupportsMainExecution != actual.SupportsMainExecution ||
             expected.RequiresElevation != actual.RequiresElevation ||
+            expected.InheritAdmin != actual.InheritAdmin ||
+            expected.PolicyVersion != actual.PolicyVersion ||
             !expected.SupportedModes.SequenceEqual(actual.SupportedModes, StringComparer.Ordinal))
-            return "执行能力、提权要求或支持模式与内嵌清单不一致";
+            return "执行能力、提权要求、权限策略或支持模式与内嵌清单不一致";
         if (!expected.Dependencies.SequenceEqual(actual.Dependencies, StringComparer.Ordinal))
             return "依赖声明与内嵌清单不一致";
         if (!string.Equals(expected.License, actual.License, StringComparison.Ordinal) ||
@@ -868,7 +1053,8 @@ internal static class MasComponents
         string.Equals(left.Name, right.Name, StringComparison.Ordinal) &&
         string.Equals(left.Hash, right.Hash, StringComparison.Ordinal) &&
         left.Bytes == right.Bytes &&
-        string.Equals(left.Entry, right.Entry, StringComparison.Ordinal);
+        string.Equals(left.Entry, right.Entry, StringComparison.Ordinal) &&
+        string.Equals(left.TreeSha256, right.TreeSha256, StringComparison.Ordinal);
 
     private static bool SameConfig(JsonObject? left, JsonObject? right) =>
         left is null ? right is null : right is not null && JsonNode.DeepEquals(left, right);
@@ -1006,7 +1192,8 @@ internal static class MasComponents
                 if (!string.Equals(sdk, baseline.Sdk, StringComparison.Ordinal) ||
                     runtimeAsset.Hash != baseline.Runtime.Hash ||
                     runtimeAsset.Bytes != baseline.Runtime.Bytes ||
-                    !string.Equals(runtimeAsset.Entry, baseline.Runtime.Entry, StringComparison.Ordinal))
+                    !string.Equals(runtimeAsset.Entry, baseline.Runtime.Entry, StringComparison.Ordinal) ||
+                    !string.Equals(runtimeAsset.TreeSha256, baseline.Runtime.TreeSha256, StringComparison.Ordinal))
                     throw new InvalidDataException("在线组件清单与当前构建的 SDK 或运行时哈希不兼容。");
             }
 
@@ -1331,14 +1518,33 @@ internal static class MasComponents
             return;
         }
         foreach (var hash in hashes)
-            RecoverInterruptedAsset(new Asset(target.Name, hash, 0, target.Plugin.Entry));
+        {
+            var tree = string.Equals(hash, target.Plugin.Hash, StringComparison.Ordinal)
+                ? target.Plugin.TreeSha256
+                : string.Empty;
+            RecoverInterruptedAsset(new Asset(target.Name, hash, target.Plugin.Bytes,
+                target.Plugin.Entry, tree));
+        }
     }
 
     private static void RecoverInterruptedAsset(Asset asset)
     {
-        var destination = asset.DirectoryPath;
-        var parent = Path.GetDirectoryName(destination);
-        if (parent is null || !Directory.Exists(parent)) return;
+        if (!IsAssetName(asset.Name) || !IsHash(asset.Hash)) return;
+        var root = Path.GetFullPath(ComponentRoot);
+        var parent = Path.GetFullPath(Path.Combine(root, asset.Name));
+        var destination = Path.GetFullPath(Path.Combine(parent, asset.Hash));
+        if (!string.Equals(destination, Path.GetFullPath(asset.DirectoryPath), StringComparison.OrdinalIgnoreCase))
+            return;
+        try
+        {
+            RequirePlainDirectory(root, "组件根目录");
+            RequirePlainDirectory(parent, "组件包目录");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            FailureLog.Write("mas.install.recover-path", error, level: FailureLog.Level.Info);
+            return;
+        }
         var pattern = $".{asset.Hash}.previous-*";
         string[] previous;
         try
@@ -1358,6 +1564,13 @@ internal static class MasComponents
         {
             guard = new FileStream(Path.Combine(parent, asset.Hash + ".install"),
                 FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
+            if (Directory.Exists(destination) && IsReparsePoint(destination))
+            {
+                FailureLog.Write("mas.install.recover-reparse",
+                    new InvalidDataException($"组件版本目录包含重解析点：{destination}"),
+                    level: FailureLog.Level.Warning);
+                return;
+            }
             if (!asset.Ready)
             {
                 var restore = previous.FirstOrDefault(path => IsUsableBackup(asset, path));
@@ -1423,42 +1636,25 @@ internal static class MasComponents
         }
     }
 
-    private static bool IsUsableBackup(Asset asset, string directory)
+    internal static bool IsUsableBackup(Asset asset, string directory)
     {
         try
         {
-            if (!Directory.Exists(directory)) return false;
+            if (!IsAssetName(asset.Name) || !IsHash(asset.Hash) || !Directory.Exists(directory)) return false;
+            var componentRoot = Path.GetFullPath(ComponentRoot);
+            var package = Path.GetFullPath(Path.Combine(componentRoot, asset.Name));
             var root = Path.GetFullPath(directory);
-            if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0) return false;
-            var marker = Path.Combine(root, ".ready");
-            if (!File.Exists(marker) ||
-                (File.GetAttributes(marker) & FileAttributes.ReparsePoint) != 0 ||
-                new FileInfo(marker).Length != asset.Hash.Length ||
-                !string.Equals(File.ReadAllText(marker), asset.Hash, StringComparison.Ordinal))
+            if (!string.Equals(Path.GetDirectoryName(root), package, StringComparison.OrdinalIgnoreCase) ||
+                !Path.GetFileName(root).StartsWith($".{asset.Hash}.previous-", StringComparison.Ordinal))
                 return false;
-            var segments = asset.Entry.Split('/');
-            if (segments.Length == 0 ||
-                segments.Any(segment => segment.Length == 0 || segment is "." or ".."))
-                return false;
-            var current = root;
-            for (var index = 0; index < segments.Length - 1; index++)
-            {
-                current = Path.Combine(current, segments[index]);
-                if (!Directory.Exists(current) ||
-                    (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
-                    return false;
-            }
-            var entry = Path.GetFullPath(Path.Combine(root, Path.Combine(segments)));
-            var rootPrefix = root.EndsWith(Path.DirectorySeparatorChar)
-                ? root
-                : root + Path.DirectorySeparatorChar;
-            if (!entry.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase) ||
-                !File.Exists(entry) ||
-                (File.GetAttributes(entry) & FileAttributes.ReparsePoint) != 0)
-                return false;
+            RequirePlainDirectory(componentRoot, "组件根目录");
+            RequirePlainDirectory(package, "组件包目录");
+            RequirePlainDirectory(root, "组件恢复目录");
+            VerifyReadyDirectory(asset, root, requireSeal: false, "组件恢复目录", verifyLegacyLayout: false);
             return true;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+                                       InvalidDataException or ArgumentException)
         {
             FailureLog.Write("mas.install.backup-check", error, level: FailureLog.Level.Info);
             return false;
@@ -1467,7 +1663,18 @@ internal static class MasComponents
 
     internal static void ActivateAsset(Asset asset, string temp)
     {
-        var parent = Directory.CreateDirectory(Path.Combine(ComponentRoot, asset.Name)).FullName;
+        if (!IsAssetName(asset.Name) || !IsHash(asset.Hash))
+            throw new InvalidDataException("组件目录标识无效");
+        var root = Path.GetFullPath(ComponentRoot);
+        if (!Directory.Exists(root)) Directory.CreateDirectory(root);
+        RequirePlainDirectory(root, "组件根目录");
+        var parent = Path.GetFullPath(Path.Combine(root, asset.Name));
+        if (!Directory.Exists(parent)) Directory.CreateDirectory(parent);
+        RequirePlainDirectory(parent, "组件包目录");
+        var destination = Path.GetFullPath(Path.Combine(parent, asset.Hash));
+        if (Directory.Exists(destination) && IsReparsePoint(destination))
+            throw new InvalidDataException("组件版本目录包含重解析点");
+        RequirePlainDirectory(Path.GetFullPath(temp), "组件暂存目录");
         using var guard = new FileStream(Path.Combine(parent, asset.Hash + ".install"),
             FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
         if (asset.Ready) return;
@@ -1570,10 +1777,27 @@ internal static class MasComponents
         var entry = ReadString(node, "entry").Replace('\\', '/');
         var expectedEntry = $"src/{module}/__init__.py";
         if (entry.Length == 0) entry = expectedEntry;
-        var plugin = new Asset(target.Name, hash, ReadLong(node, "bytes"), entry);
+        if (!TryReadOptionalHashField(node, "tree_sha256", out var savedPluginTree) ||
+            !TryReadOptionalHashField(node, "runtime_tree_sha256", out var savedRuntimeTree))
+        {
+            reason = "组件元数据的版本封条摘要无效";
+            return false;
+        }
+        if (!string.Equals(savedPluginTree, target.Plugin.TreeSha256, StringComparison.Ordinal))
+        {
+            reason = "插件版本封条与当前受信目录不一致";
+            return false;
+        }
+        var plugin = new Asset(target.Name, hash, ReadLong(node, "bytes"), entry, savedPluginTree);
         var savedRuntimeHash = ReadString(node, "runtime_sha256");
         var savedRuntimeBytes = ReadLong(node, "runtime_bytes");
-        var runtime = new Asset("mas-runtime", savedRuntimeHash, savedRuntimeBytes, "python.exe");
+        if (!string.Equals(savedRuntimeTree, target.Runtime.TreeSha256, StringComparison.Ordinal))
+        {
+            reason = "运行环境版本封条与当前构建固定的运行时不一致";
+            return false;
+        }
+        var runtime = new Asset("mas-runtime", savedRuntimeHash, savedRuntimeBytes, "python.exe",
+            savedRuntimeTree);
         if (!IsHash(savedRuntimeHash) || savedRuntimeBytes <= 0)
         {
             reason = "运行环境版本记录无效";
@@ -1615,14 +1839,22 @@ internal static class MasComponents
             reason = "服务插件元数据无效或与受信目录不一致";
             return false;
         }
+        if (!TryReadInstalledExecutionPolicy(node, target, module, scriptType, source, repository,
+                runtime, plugin, servicePlugins.Length, out var inheritAdmin, out var policyVersion,
+                out var policyReason))
+        {
+            reason = policyReason;
+            return false;
+        }
         var modes = ReadStrings(node, "supported_modes");
         modes = modes.Where(mode => target.SupportsMode(mode)).ToArray();
         if (modes.Length == 0) modes = target.SupportedModes;
         var requiresElevation = target.RequiresElevation || ReadBool(node, "requires_elevation");
+        var blockedByElevation = requiresElevation && !inheritAdmin;
         var supportsExecution = target.SupportsExecution && ReadBool(node, "supports_execution") &&
-            !requiresElevation && modes.Contains("AutoProxy", StringComparer.Ordinal);
+            !blockedByElevation && modes.Contains("AutoProxy", StringComparer.Ordinal);
         var supportsMainExecution = target.SupportsMainExecution &&
-            ReadBool(node, "supports_main_execution") && !requiresElevation;
+            ReadBool(node, "supports_main_execution") && !blockedByElevation;
         var dependencies = ReadStrings(node, "dependencies");
         if (dependencies.Length == 0) dependencies = target.Dependencies;
         var pluginId = ReadString(node, "plugin_id");
@@ -1654,6 +1886,8 @@ internal static class MasComponents
             SupportsMainExecution = supportsMainExecution,
             RequiresElevation = requiresElevation,
             ServicePlugins = servicePlugins,
+            InheritAdmin = inheritAdmin,
+            PolicyVersion = policyVersion,
         };
         return true;
     }
@@ -1739,6 +1973,7 @@ internal static class MasComponents
         if (entry != expectedEntry) return false;
         var pluginAsset = ReadAsset(name, plugin, entry);
         if (pluginAsset is null) return false;
+        if (pluginAsset.TreeSha256.Length > 0 && runtimeAsset.TreeSha256.Length == 0) return false;
         var displayName = ReadStringElement(plugin, "display_name");
         if (!IsText(displayName, 80)) displayName = name;
         var license = ReadStringElement(plugin, "license");
@@ -1747,6 +1982,13 @@ internal static class MasComponents
         if (!IsText(source, 400) || !IsTrustedPluginSource(source)) return false;
         var repository = ReadStringElement(plugin, "repository");
         if (repository.Length > 0 && !IsTrustedRepository(repository)) return false;
+        if (!TryReadExecutionPolicy(plugin, name, module, scriptType, source, repository,
+                runtimeAsset, pluginAsset, out var inheritAdmin, out var policyVersion, out var policyReason))
+        {
+            FailureLog.Write("mas.manifest.execution-policy", new InvalidDataException(policyReason),
+                level: FailureLog.Level.Info);
+            return false;
+        }
         var permissions = ReadStringArray(plugin, "permissions");
         if (permissions.Length == 0 || permissions.Any(item => !IsText(item, 400))) return false;
         var pluginId = ReadStringElement(plugin, "plugin_id");
@@ -1760,10 +2002,11 @@ internal static class MasComponents
         if (isScript && modes.Length == 0) return false;
         var rawSupportsExecution = ReadBoolElement(plugin, "supports_execution");
         var requiresElevation = ReadBoolElement(plugin, "requires_elevation");
-        if (rawSupportsExecution && requiresElevation) return false;
-        var supportsExecution = rawSupportsExecution && !requiresElevation;
+        var blockedByElevation = requiresElevation && !inheritAdmin;
+        if (rawSupportsExecution && blockedByElevation) return false;
+        var supportsExecution = rawSupportsExecution && !blockedByElevation;
         if (supportsExecution && !modes.Contains("AutoProxy", StringComparer.Ordinal)) return false;
-        var supportsMainExecution = ReadBoolElement(plugin, "supports_main_execution") && !requiresElevation;
+        var supportsMainExecution = ReadBoolElement(plugin, "supports_main_execution") && !blockedByElevation;
         var sdk = ReadStringElement(root, "sdk");
         if (!IsText(sdk, 40)) return false;
         var dependencies = ReadStringArray(plugin, "dependencies");
@@ -1793,16 +2036,24 @@ internal static class MasComponents
         {
             SupportsMainExecution = supportsMainExecution,
             RequiresElevation = requiresElevation,
+            InheritAdmin = inheritAdmin,
+            PolicyVersion = policyVersion,
         };
         return true;
     }
 
     private static Asset? ReadAsset(string name, JsonElement element, string entry)
     {
+        if (name == "mas-runtime" &&
+            (HasNonNullPolicyField(element, "execution_privilege") ||
+             HasNonNullPolicyField(element, "policy_version")))
+            return null;
         var hash = ReadStringElement(element, "sha256");
         var bytes = ReadLongElement(element, "bytes");
-        if (!IsHash(hash) || bytes <= 0 || bytes > MaxArchiveBytes) return null;
-        return new Asset(name, hash, bytes, entry);
+        if (!IsHash(hash) || bytes <= 0 || bytes > MaxArchiveBytes ||
+            !TryReadOptionalHash(element, "tree_sha256", out var treeSha256))
+            return null;
+        return new Asset(name, hash, bytes, entry, treeSha256);
     }
 
     internal static async Task InstallAsync(Package package, UpdateNetworkSettings network, IProgress<string> status, CancellationToken token)
@@ -1889,7 +2140,11 @@ internal static class MasComponents
     private static async Task InstallAssetAsync(Asset asset, string tag, string label, Package? metadataPackage,
         UpdateNetworkSettings network, IProgress<string> status, CancellationToken token)
     {
+        var root = Path.GetFullPath(ComponentRoot);
+        if (!Directory.Exists(root)) Directory.CreateDirectory(root);
+        RequirePlainDirectory(root, "组件根目录");
         var parent = Directory.CreateDirectory(Path.Combine(ComponentRoot, asset.Name)).FullName;
+        RequirePlainDirectory(parent, "组件包目录");
         RecoverInterruptedAsset(asset);
         if (asset.Ready) return;
         token.ThrowIfCancellationRequested();
@@ -1916,6 +2171,7 @@ internal static class MasComponents
                 token.ThrowIfCancellationRequested();
                 if (!File.Exists(Path.Combine(temp, asset.Entry))) throw new InvalidDataException("组件缺少入口文件");
                 if (!HasLicenseFile(temp)) throw new InvalidDataException("组件缺少许可文件");
+                PrepareTreeSeal(temp, asset);
                 if (metadataPackage is not null) WriteMetadata(temp, metadataPackage);
                 File.WriteAllText(Path.Combine(temp, ".ready"), asset.Hash);
                 ActivateAsset(asset, temp);
@@ -2345,6 +2601,30 @@ internal static class MasComponents
     private static string ReadString(JsonObject node, string key) =>
         node[key] is JsonValue value && value.TryGetValue<string>(out var text) ? text.Trim() : string.Empty;
 
+    private static bool TryReadOptionalHashField(JsonObject node, string key, out string hash)
+    {
+        hash = string.Empty;
+        if (!node.TryGetPropertyValue(key, out var value) || value is null) return true;
+        if (value is not JsonValue json || !json.TryGetValue<string>(out var text) || !IsHash(text))
+            return false;
+        hash = text;
+        return true;
+    }
+
+    private static bool TryReadOptionalHash(JsonElement element, string key, out string hash)
+    {
+        hash = string.Empty;
+        if (!element.TryGetProperty(key, out var value) || value.ValueKind == JsonValueKind.Null) return true;
+        if (value.ValueKind != JsonValueKind.String) return false;
+        var text = value.GetString();
+        if (!IsHash(text)) return false;
+        hash = text;
+        return true;
+    }
+
+    private static bool HasNonNullPolicyField(JsonElement element, string key) =>
+        element.TryGetProperty(key, out var value) && value.ValueKind != JsonValueKind.Null;
+
     private static string ReadString(JsonElement value) =>
         value.ValueKind == JsonValueKind.String ? (value.GetString() ?? string.Empty).Trim() : string.Empty;
 
@@ -2392,6 +2672,8 @@ internal static class MasComponents
 
     private static bool IsName(string? name) =>
         name is { Length: > 0 and <= 80 } && name.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_' or '.');
+
+    private static bool IsAssetName(string? name) => name == "mas-runtime" || IsPackageName(name);
 
     private static bool IsPackageName(string? value) =>
         value is { Length: > 9 and <= 90 } &&

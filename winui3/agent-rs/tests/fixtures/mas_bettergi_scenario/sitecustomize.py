@@ -14,6 +14,7 @@ _SCENARIOS = {'success', 'cancel', 'exception'}
 
 if _SCENARIO in _SCENARIOS:
     import contextlib
+    import importlib
     import sys
     from importlib.machinery import PathFinder
 
@@ -42,6 +43,19 @@ if _SCENARIO in _SCENARIOS:
         module.program_update.confirm_current_install = _patched_async_noop
         module.archive_native_backup = lambda *args, **kwargs: None
         module.prepare_program_update = _patched_async_noop
+        original_build_worker = module.BetterGIExpander.build_worker
+
+        def guarded_build_worker(self, *args, **kwargs):
+            importlib.import_module('bettergi_adapter.AutoProxy')
+            if not (
+                _patched['manager'] and _patched['auto'] and _patched['hit']
+            ):
+                raise RuntimeError(
+                    'bettergi_adapter scenario stand-in was not installed'
+                )
+            return original_build_worker(self, *args, **kwargs)
+
+        module.BetterGIExpander.build_worker = guarded_build_worker
 
     def _patch_auto(module) -> None:
         task_cls = module.AutoProxyTask
@@ -135,13 +149,9 @@ if _SCENARIO in _SCENARIOS:
             def exec_module(module):
                 original_exec(module)
                 if fullname == 'bettergi_adapter':
-                    if not (
-                        _patched['manager']
-                        and _patched['auto']
-                        and _patched['hit']
-                    ):
+                    if not _patched['manager']:
                         raise RuntimeError(
-                            'bettergi_adapter scenario stand-in was not installed'
+                            'bettergi_adapter manager scenario stand-in was not installed'
                         )
                 elif fullname == 'bettergi_adapter.manager':
                     _patch_manager(module)

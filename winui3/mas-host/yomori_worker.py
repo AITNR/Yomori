@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -62,6 +63,56 @@ def _is_secret_key(name):
 def _valid_token(value):
     return isinstance(value, str) and 0 < len(value) <= 128 and all(32 <= ord(ch) < 127 for ch in value)
 _MAX_FRAME = 32 * 1024 * 1024
+_PIPE_CLOSED_ERRORS = frozenset((6, 109, 232, 233))
+
+
+class _PipeWire:
+    """Non-blocking reads over the Worker's synchronous duplex named pipe.
+
+    A synchronous ReadFile waiting for input on a duplex named pipe can prevent
+    a simultaneous WriteFile on the same handle from making progress. The
+    protocol keeps one reader pending while the main thread sends frames, so
+    wait with PeekNamedPipe and issue ReadFile only after bytes are available.
+    """
+
+    def __init__(self, stream):
+        import msvcrt
+        self.stream = stream
+        self.handle = msvcrt.get_osfhandle(stream.fileno())
+        self.closed = threading.Event()
+        self.kernel32 = ct.WinDLL('kernel32', use_last_error=True)
+        self.kernel32.PeekNamedPipe.argtypes = [
+            wt.HANDLE, wt.LPVOID, wt.DWORD, wt.LPVOID,
+            ct.POINTER(wt.DWORD), ct.POINTER(wt.DWORD),
+        ]
+        self.kernel32.PeekNamedPipe.restype = wt.BOOL
+
+    def read(self, count):
+        if count <= 0:
+            return b''
+        available = wt.DWORD()
+        while not self.closed.is_set():
+            if self.kernel32.PeekNamedPipe(
+                    self.handle, None, 0, None, ct.byref(available), None):
+                if available.value:
+                    return self.stream.read(min(count, int(available.value)))
+                self.closed.wait(0.005)
+                continue
+            error = ct.get_last_error()
+            if error in _PIPE_CLOSED_ERRORS:
+                return b''
+            raise ct.WinError(error)
+        return b''
+
+    def write(self, data):
+        return self.stream.write(data)
+
+    def flush(self):
+        return self.stream.flush()
+
+    def close(self):
+        self.closed.set()
+        return self.stream.close()
 
 
 def parse_options(args):
@@ -1594,7 +1645,8 @@ def main():
             safe = _SafeLog(stream)
             sys.stdout = safe
             sys.stderr = safe
-            with open('\\\\.\\pipe\\' + pipe, 'r+b', buffering=0) as wire:
+            with open('\\\\.\\pipe\\' + pipe, 'r+b', buffering=0) as stream:
+                wire = _PipeWire(stream)
                 return asyncio.run(run(wire, Path(folder), options, log=safe))
         except BaseException as error:
             # Do not let a Python traceback become the protocol stream.

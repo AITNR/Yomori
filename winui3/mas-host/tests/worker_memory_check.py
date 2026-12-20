@@ -517,7 +517,7 @@ class _PdhSampler:
                 ctypes.byref(capacity), ctypes.byref(items), buffer,
             )) & 0xffffffff
             if status == PDH_STATUS_OK:
-                values = {}
+                values = []
                 pointer = ctypes.cast(
                     buffer, ctypes.POINTER(_PDH_FMT_COUNTERVALUE_ITEM_W))
                 for index in range(items.value):
@@ -527,7 +527,8 @@ class _PdhSampler:
                     item_status = int(item.FmtValue.CStatus)
                     if item_status not in (0, 1):
                         continue
-                    values[item.szName] = int(item.FmtValue.value.large_value)
+                    values.append(
+                        (item.szName, int(item.FmtValue.value.large_value)))
                 return values
             if status != PDH_MORE_DATA:
                 raise RuntimeError(
@@ -546,12 +547,17 @@ class _PdhSampler:
                 key: self._counter_values(counter)
                 for key, counter in self.counters.items()
             }
-            pid_names = {
-                pid: name
-                for name, pid in tables['id_process'].items()
-                if pid in target
-            }
-            missing = target - set(pid_names)
+            ids = tables['id_process']
+            lengths = {key: len(rows) for key, rows in tables.items()}
+            if len(set(lengths.values())) != 1:
+                last_error = f'PDH instance counts diverged: {lengths}'
+                time.sleep(0.03)
+                continue
+            pid_indexes = {}
+            for index, (name, pid) in enumerate(ids):
+                if pid in target:
+                    pid_indexes[pid] = index
+            missing = target - set(pid_indexes)
             if missing:
                 last_error = f'PDH instances missing for PIDs {sorted(missing)}'
                 time.sleep(0.03)
@@ -559,15 +565,17 @@ class _PdhSampler:
             result = {}
             incomplete = False
             for pid in sorted(target):
-                name = pid_names[pid]
+                index = pid_indexes[pid]
+                name = ids[index][0]
                 row = {}
                 for output_key in (
                         'private_working_set', 'private_commit', 'working_set',
                         'peak_working_set', 'peak_commit'):
-                    if name not in tables[output_key]:
+                    rows = tables[output_key]
+                    if index >= len(rows) or rows[index][0] != name:
                         incomplete = True
                         break
-                    row[output_key] = tables[output_key][name]
+                    row[output_key] = rows[index][1]
                 if incomplete:
                     break
                 if row['private_working_set'] < 0 or row['private_commit'] < 0:
@@ -945,8 +953,12 @@ class _PipeWorkerProcess:
                         f'(exit={self.process.returncode})\n{self.log_tail()}')
                 remaining = deadline - time.perf_counter()
                 if remaining <= 0:
+                    detail = self.log_tail()
+                    internal = self.worker_internal_log_tail()
+                    if internal:
+                        detail = f'{detail}\n--- Worker internal log ---\n{internal}'
                     raise TimeoutError(
-                        f'timed out waiting for Worker {kind}\n{self.log_tail()}')
+                        f'timed out waiting for Worker {kind}\n{detail}')
                 self.condition.wait(min(remaining, 0.05))
 
     def send_run(self):
@@ -969,9 +981,13 @@ class _PipeWorkerProcess:
                     f'Worker protocol error before task marker: '
                     f'{self.io_error or self.protocol_error}\n{self.log_tail()}')
             if time.perf_counter() >= deadline:
+                detail = self.log_tail()
+                internal = self.worker_internal_log_tail()
+                if internal:
+                    detail = f'{detail}\n--- Worker internal log ---\n{internal}'
                 raise TimeoutError(
                     f'timed out waiting for task marker {self.marker_path.name}\n'
-                    f'{self.log_tail()}')
+                    f'{detail}')
             time.sleep(0.01)
         try:
             marker = json.loads(self.marker_path.read_text('utf8'))
@@ -1040,6 +1056,29 @@ class _PipeWorkerProcess:
         except OSError:
             return '(worker log unavailable)'
         return text[-limit:] if len(text) > limit else text
+
+    def worker_internal_log_tail(self, limit=2000):
+        base = os.environ.get('LOCALAPPDATA')
+        if not base or not self.worker_pid:
+            return ''
+        directory = Path(base) / 'Yomori' / 'MAS' / 'logs'
+        try:
+            candidates = sorted(
+                directory.glob(f'worker-{self.worker_pid}-*.log'),
+                key=lambda item: item.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            return ''
+        if not candidates:
+            return ''
+        path = candidates[0]
+        try:
+            text = path.read_text('utf8', errors='replace')
+        except OSError:
+            return ''
+        tail = text[-limit:] if len(text) > limit else text
+        return f'{path}\n{tail}' if tail else f'{path}\n(log empty)'
 
     def close_pipe(self):
         with self.write_lock:

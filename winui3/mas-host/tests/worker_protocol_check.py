@@ -1,12 +1,16 @@
 """Pure-Python protocol checks for yomori_worker; no MAS runtime packages required."""
 import asyncio
 import contextlib
+import ctypes as ct
+from ctypes import wintypes as wt
 import dataclasses
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import types
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -1304,6 +1308,74 @@ def log_redaction_checks():
     assert log.write('after close' + chr(10)) >= 0
 
 
+async def duplex_pipe_checks():
+    if sys.platform != 'win32':
+        return
+    kernel32 = ct.WinDLL('kernel32', use_last_error=True)
+    kernel32.CreateNamedPipeW.argtypes = [
+        wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.DWORD,
+        wt.DWORD, wt.DWORD, wt.DWORD, ct.c_void_p,
+    ]
+    kernel32.CreateNamedPipeW.restype = wt.HANDLE
+    kernel32.ConnectNamedPipe.argtypes = [wt.HANDLE, ct.c_void_p]
+    kernel32.ConnectNamedPipe.restype = wt.BOOL
+    kernel32.ReadFile.argtypes = [
+        wt.HANDLE, ct.c_void_p, wt.DWORD, ct.POINTER(wt.DWORD), ct.c_void_p,
+    ]
+    kernel32.ReadFile.restype = wt.BOOL
+    kernel32.CloseHandle.argtypes = [wt.HANDLE]
+    kernel32.CloseHandle.restype = wt.BOOL
+
+    name = f'YomoriMasWireProbe-{os.getpid()}-{threading.get_ident()}'
+    path = '\\\\.\\pipe\\' + name
+    server = kernel32.CreateNamedPipeW(path, 3, 8, 1, 65536, 65536, 0, None)
+    if not server or server == wt.HANDLE(-1).value:
+        raise ct.WinError(ct.get_last_error())
+    stream = None
+    started = threading.Event()
+    reader = None
+    try:
+        stream = open(path, 'r+b', buffering=0)
+        if not kernel32.ConnectNamedPipe(server, None):
+            error = ct.get_last_error()
+            if error != 535:  # ERROR_PIPE_CONNECTED
+                raise ct.WinError(error)
+
+        wire = worker._PipeWire(stream)
+        original_read = wire.read
+
+        def marked_read(count):
+            started.set()
+            return original_read(count)
+
+        wire.read = marked_read
+        channel = worker.Channel(wire, Path('.'))
+        reader = asyncio.create_task(channel.readexactly(1))
+        assert await asyncio.to_thread(started.wait, 2)
+        await asyncio.sleep(0.03)  # Keep one read pending, as serve() does.
+        payload = frame({'type': 'host_schema', 'version': 1, 'schema': {}})
+        await asyncio.wait_for(asyncio.to_thread(channel.write, payload), 2)
+
+        received = bytearray()
+        while len(received) < len(payload):
+            buffer = ct.create_string_buffer(len(payload) - len(received))
+            count = wt.DWORD()
+            if not kernel32.ReadFile(server, buffer, len(buffer), ct.byref(count), None):
+                raise ct.WinError(ct.get_last_error())
+            assert count.value
+            received.extend(buffer.raw[:count.value])
+        assert bytes(received) == payload
+        channel.close()
+        await asyncio.wait_for(asyncio.gather(reader, return_exceptions=True), 2)
+    finally:
+        if reader is not None and not reader.done():
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+        if stream is not None and not stream.closed:
+            stream.close()
+        kernel32.CloseHandle(server)
+
+
 async def main():
     policy_behavior_checks()
     host_policy_checks()
@@ -1316,6 +1388,7 @@ async def main():
     await request_setting_checks()
     await execution_session_checks()
     await used_slots_hook_checks()
+    await duplex_pipe_checks()
     assert worker.parse_options([])['limited'] is False
     assert worker.parse_options(['--mas-package', 'auto-mas-bettergi-adapter', '--limited'])['limited'] is True
     for bad in (['--unknown'], ['--mas-package'], ['--mas-package', 'x', '--mas-module']):

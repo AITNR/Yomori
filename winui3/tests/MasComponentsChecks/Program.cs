@@ -86,6 +86,34 @@ async Task ThrowsContainsAsync<T>(Func<Task> action, string expected, string nam
 static string Sha256(byte[] bytes) =>
     Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
 
+static string WriteTreeFixture(string directory, params (string Relative, string Content)[] files)
+{
+    Directory.CreateDirectory(directory);
+    foreach (var (relative, content) in files)
+    {
+        var path = Path.Combine(directory, Path.Combine(relative.Split('/')));
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, content);
+    }
+    var rows = files
+        .Select(item => (
+            PathBytes: new UTF8Encoding(false, true).GetBytes(item.Relative),
+            Digest: Sha256(new UTF8Encoding(false, true).GetBytes(item.Content))))
+        .OrderBy(item => item.PathBytes,
+            Comparer<byte[]>.Create((left, right) => left.AsSpan().SequenceCompareTo(right)))
+        .ToArray();
+    using var manifest = new MemoryStream();
+    foreach (var row in rows)
+    {
+        manifest.Write(Encoding.ASCII.GetBytes(row.Digest));
+        manifest.WriteByte((byte)' ');
+        manifest.WriteByte((byte)' ');
+        manifest.Write(row.PathBytes);
+        manifest.WriteByte((byte)'\n');
+    }
+    return Sha256(manifest.ToArray());
+}
+
 static byte[] CacheEnvelope(byte[] manifest) =>
     JsonSerializer.SerializeToUtf8Bytes(new JsonObject
     {
@@ -830,6 +858,122 @@ try
     ThrowsContains<InvalidOperationException>(
         () => MasComponents.RequireRemoteCompatible(mismatchedDependencyTarget),
         "sample_dependency", "remote compatibility recursively rejects a changed service dependency");
+
+    var integrityRoot = Path.Combine(root, "integrity");
+    Directory.CreateDirectory(integrityRoot);
+    MasComponents.ComponentRoot = integrityRoot;
+    MasComponents.ResetCatalogForTests();
+    var integrityTemplate = MasComponents.FindTarget(DependencyPackage) ??
+        throw new InvalidOperationException("integrity template missing");
+    var sealedPluginHash = new string('5', 64);
+    var sealedRuntimeHash = new string('6', 64);
+    var sealedPluginDirectory = Path.Combine(integrityRoot, DependencyPackage, sealedPluginHash);
+    var sealedRuntimeDirectory = Path.Combine(integrityRoot, "mas-runtime", sealedRuntimeHash);
+    const string PluginEntry = "src/sample_dependency/__init__.py";
+    var pluginTreeSha256 = WriteTreeFixture(sealedPluginDirectory,
+        ("LICENSE", "MIT"),
+        (PluginEntry, "# signed plugin"),
+        ("data/non-entry.txt", "original payload"));
+    var runtimeTreeSha256 = WriteTreeFixture(sealedRuntimeDirectory,
+        ("LICENSE", "PSF-2.0"),
+        ("python.exe", "signed runtime"),
+        ("python312._pth", "python312.zip\n.\n"));
+    var sealedPlugin = new MasComponents.Asset(
+        DependencyPackage, sealedPluginHash, 4096, PluginEntry, pluginTreeSha256);
+    var sealedRuntime = new MasComponents.Asset(
+        "mas-runtime", sealedRuntimeHash, 8192, "python.exe", runtimeTreeSha256);
+    MasComponents.PrepareTreeSeal(sealedPluginDirectory, sealedPlugin);
+    MasComponents.PrepareTreeSeal(sealedRuntimeDirectory, sealedRuntime);
+    File.WriteAllText(Path.Combine(sealedPluginDirectory, ".ready"), sealedPluginHash);
+    File.WriteAllText(Path.Combine(sealedRuntimeDirectory, ".ready"), sealedRuntimeHash);
+    var sealedPackage = integrityTemplate with
+    {
+        Runtime = sealedRuntime,
+        Plugin = sealedPlugin,
+        ServicePlugins = Array.Empty<MasComponents.ServicePlugin>(),
+    };
+    Check(sealedPlugin.Ready && sealedRuntime.Ready,
+        "sealed component with a valid managed file tree is ready");
+    MasComponents.VerifyExecutionFiles(sealedPackage);
+    assertions++;
+    Console.WriteLine("PASS sealed component passes execution file verification");
+
+    var nonEntryPath = Path.Combine(sealedPluginDirectory, "data", "non-entry.txt");
+    File.WriteAllText(nonEntryPath, "tampered payload");
+    Check(!sealedPlugin.Ready,
+        "sealed component with a damaged non-entry file is not ready");
+    ThrowsContains<InvalidDataException>(() => MasComponents.VerifyExecutionFiles(sealedPackage),
+        "文件摘要", "damaged non-entry file is rejected before execution");
+    File.WriteAllText(nonEntryPath, "original payload");
+    Check(sealedPlugin.Ready, "restoring a sealed non-entry file restores readiness");
+
+    var pluginSealPath = Path.Combine(sealedPluginDirectory, ".files");
+    File.WriteAllText(pluginSealPath, "damaged\n");
+    Check(!sealedPlugin.Ready, "sealed component with a damaged seal is not ready");
+    ThrowsContains<InvalidDataException>(() => MasComponents.VerifyExecutionFiles(sealedPackage),
+        "封条摘要", "damaged version seal is rejected before execution");
+    File.Delete(pluginSealPath);
+    var legacyPlugin = sealedPlugin with { TreeSha256 = string.Empty };
+    var legacyPackage = sealedPackage with { Plugin = legacyPlugin };
+    Check(legacyPlugin.Ready,
+        "legacy installed component without tree_sha256 remains ready");
+    MasComponents.VerifyExecutionFiles(legacyPackage);
+    assertions++;
+    Console.WriteLine("PASS legacy component without tree_sha256 remains executable");
+    File.Delete(Path.Combine(sealedPluginDirectory, ".ready"));
+    MasComponents.PrepareTreeSeal(sealedPluginDirectory, sealedPlugin);
+    File.WriteAllText(Path.Combine(sealedPluginDirectory, ".ready"), sealedPluginHash);
+    Check(sealedPlugin.Ready, "recreated version seal restores sealed readiness");
+
+    var unsealedDirectory = Path.Combine(sealedPluginDirectory, "empty-extra");
+    Directory.CreateDirectory(unsealedDirectory);
+    Check(!sealedPlugin.Ready,
+        "sealed component with an extra unsealed directory is not ready");
+    ThrowsContains<InvalidDataException>(() => MasComponents.VerifyExecutionFiles(sealedPackage),
+        "未封存目录", "extra unsealed directory is rejected before execution");
+    Directory.Delete(unsealedDirectory);
+
+    var sealedPackageDirectory = Path.GetDirectoryName(sealedPluginDirectory)!;
+    var validBackup = Path.Combine(sealedPackageDirectory,
+        $".{sealedPluginHash}.previous-valid");
+    Directory.Move(sealedPluginDirectory, validBackup);
+    Check(MasComponents.IsUsableBackup(sealedPlugin, validBackup),
+        "complete sealed backup is accepted for interrupted-install recovery");
+    var backupNonEntry = Path.Combine(validBackup, "data", "non-entry.txt");
+    File.WriteAllText(backupNonEntry, "damaged backup payload");
+    Check(!MasComponents.IsUsableBackup(sealedPlugin, validBackup),
+        "sealed backup with a damaged non-entry file is rejected for recovery");
+    File.WriteAllText(backupNonEntry, "original payload");
+    Directory.Move(validBackup, sealedPluginDirectory);
+
+    var linkedRoot = Path.Combine(root, "integrity-linked");
+    Directory.CreateSymbolicLink(linkedRoot, integrityRoot);
+    MasComponents.ComponentRoot = linkedRoot;
+    Check(!sealedPlugin.Ready,
+        "component root reparse point prevents sealed readiness");
+    ThrowsContains<InvalidDataException>(() => MasComponents.VerifyExecutionFiles(sealedPackage),
+        "组件根目录", "component root reparse point is rejected before execution");
+    MasComponents.ComponentRoot = integrityRoot;
+
+    var stashedPackage = Path.Combine(root, "integrity-package-real");
+    Directory.Move(sealedPackageDirectory, stashedPackage);
+    Directory.CreateSymbolicLink(sealedPackageDirectory, stashedPackage);
+    Check(!sealedPlugin.Ready,
+        "package-directory reparse point prevents sealed readiness");
+    ThrowsContains<InvalidDataException>(() => MasComponents.VerifyExecutionFiles(sealedPackage),
+        "包目录", "package-directory reparse point is rejected before execution");
+    Directory.Delete(sealedPackageDirectory);
+    Directory.Move(stashedPackage, sealedPackageDirectory);
+
+    var stashedVersion = Path.Combine(sealedPackageDirectory, ".actual-version");
+    Directory.Move(sealedPluginDirectory, stashedVersion);
+    Directory.CreateSymbolicLink(sealedPluginDirectory, stashedVersion);
+    Check(!sealedPlugin.Ready,
+        "version-directory reparse point prevents sealed readiness");
+    ThrowsContains<InvalidDataException>(() => MasComponents.VerifyExecutionFiles(sealedPackage),
+        "重解析点", "version-directory reparse point is rejected before execution");
+    Directory.Delete(sealedPluginDirectory);
+    Directory.Move(stashedVersion, sealedPluginDirectory);
 }
 finally
 {
