@@ -552,9 +552,9 @@ internal static partial class MasCommunity
             if (pluginPackage.Length > 0)
             {
                 try { pluginPackage = NormalizePackageName(pluginPackage); }
-                catch (InvalidDataException error)
+                catch (InvalidDataException exception)
                 {
-                    FailureLog.Write("mas.community.service-plugin", error, level: FailureLog.Level.Info);
+                    FailureLog.Write("mas.community.service-plugin", exception, level: FailureLog.Level.Info);
                     continue;
                 }
             }
