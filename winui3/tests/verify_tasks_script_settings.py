@@ -1103,6 +1103,34 @@ def test_library_owns_editor_target() -> None:
                      where="library save")
 
 
+def test_new_task_catalog_uses_the_visible_dialog_root() -> None:
+    workspace = read_text(VIEWS / "TaskWorkspacePage.Library.cs")
+    adapter = read_text(VIEWS / "TasksPage.LibraryEditor.cs")
+    catalog = read_text(VIEWS / "TasksPage.ScriptCatalog.cs")
+    new_task = method_code(workspace, "NewTaskAsync")
+    require('ActionButton("新建任务", NewTaskAsync' in workspace
+            and "await _form.AddLibraryTaskAsync();" in new_task
+            and "AddLibraryTaskAsync() => ShowScriptCatalogAsync(null);" in adapter,
+            "the task-library button must use the script picker without opening the editor")
+    require("FormSlot.Visibility = Visibility.Collapsed;" in method_code(workspace, "ShowOverview")
+            and "FormSlot.Visibility" not in new_task,
+            "opening the picker must not depend on showing the editor")
+    require("await ShowScriptCatalogAsync(managementTask: null);" in catalog,
+            "the legacy queue must continue to use the same script picker")
+
+    picker = method_code(catalog, "ShowScriptCatalogAsync")
+    require_in_order(picker,
+                     "var dialogRoot = (LibraryOwner is { } owner ? owner.XamlRoot : XamlRoot) ?? window.Content?.XamlRoot;",
+                     'if (dialogRoot is null) { FailureLog.Write("script-catalog.no-xaml-root"',
+                     "return;", "var viewport = dialogRoot.Size;",
+                     "Math.Clamp(viewport.Height - 252, 165, 364)",
+                     "Math.Clamp(viewport.Width - 96, 240, 660)", "XamlRoot = dialogRoot,",
+                     "await DialogHelper.ShowAsync(dialog);",
+                     where="script picker root, dimensions and display")
+    require("XamlRoot.Size" not in picker,
+            "the picker must not directly read the hidden editor root")
+
+
 def test_calendar_editor_and_start_are_separate() -> None:
     calendar = read_text(VIEWS / "TaskWorkspacePage.Calendar.cs")
     queues = read_text(VIEWS / "TaskWorkspacePage.Queues.cs")
@@ -1133,6 +1161,7 @@ TESTS = (
     ("workspace mode refresh and occupied-channel preview", test_workspace_mode_refresh_and_claim_preview),
     ("workspace navigation, XAML handlers and draft guards", test_task_workspace_navigation_and_events),
     ("independent task library and migration", test_library_owns_editor_target),
+    ("new task opens the script picker on the visible host", test_new_task_catalog_uses_the_visible_dialog_root),
     ("calendar editing and explicit dispatch", test_calendar_editor_and_start_are_separate),
     ("TasksPage.xaml keeps orchestration and adds inline settings", test_xaml_keeps_orchestration_and_adds_inline_settings),
     ("script settings use the same page at full width", test_same_page_layout_is_full_width),

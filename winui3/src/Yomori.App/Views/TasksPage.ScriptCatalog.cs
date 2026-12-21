@@ -219,6 +219,15 @@ public sealed partial class TasksPage
             scope = selectedScope;
         }
 
+        // 新建任务时编辑器仍可能折叠，弹窗使用可见宿主而不是编辑器的 XamlRoot。
+        var dialogRoot = (LibraryOwner is { } owner ? owner.XamlRoot : XamlRoot) ?? window.Content?.XamlRoot;
+        if (dialogRoot is null)
+        {
+            FailureLog.Write("script-catalog.no-xaml-root", level: FailureLog.Level.Warning);
+            return;
+        }
+
+        var viewport = dialogRoot.Size;
         var channelId = LibraryOwner is not null ? LibraryEnvironment : managementTask?.ChannelId ?? scope!.Id;
         var remote = ScriptRunsOnRemoteHost(channelId);
         var mainSession = IsControllerMainMasSession(channelId);
@@ -272,7 +281,7 @@ public sealed partial class TasksPage
             ItemsPanel = (ItemsPanelTemplate)Resources["ScriptCatalogItemsPanel"],
             ItemContainerStyle = (Style)Resources["ScriptCatalogItemStyle"],
             ItemTemplate = (DataTemplate)Resources["ScriptCatalogItemTemplate"],
-            Height = Math.Clamp(XamlRoot.Size.Height - 252, 165, 364),
+            Height = Math.Clamp(viewport.Height - 252, 165, 364),
         };
         ScrollViewer.SetHorizontalScrollMode(list, ScrollMode.Disabled);
         ScrollViewer.SetHorizontalScrollBarVisibility(list, ScrollBarVisibility.Disabled);
@@ -289,7 +298,7 @@ public sealed partial class TasksPage
         results.Children.Add(list);
         results.Children.Add(noResults);
         results.Visibility = managementTask is not null ? Visibility.Collapsed : Visibility.Visible;
-        var dialogContentWidth = Math.Clamp(XamlRoot.Size.Width - 96, 240, 660);
+        var dialogContentWidth = Math.Clamp(viewport.Width - 96, 240, 660);
         var content = new StackPanel { Spacing = 12, Width = dialogContentWidth };
         content.Children.Add(searchControls);
         content.Children.Add(results);
@@ -345,6 +354,7 @@ public sealed partial class TasksPage
         var dialog = new ContentDialog
         {
             Title = header,
+            XamlRoot = dialogRoot,
             PrimaryButtonText = managementTask is not null ? "正在读取组件…" : LibraryOwner != null ? "创建任务" : "选择并加入队列",
             CloseButtonText = managementTask is not null ? "关闭" : "取消",
             DefaultButton = ContentDialogButton.Primary,
