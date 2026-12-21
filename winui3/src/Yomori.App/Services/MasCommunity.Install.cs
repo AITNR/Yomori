@@ -101,7 +101,7 @@ internal static partial class MasCommunity
                     ? string.Empty
                     : (IsHash(listing.WheelSha256.ToLowerInvariant()) ? listing.WheelSha256.ToLowerInvariant()
                         : throw new InvalidDataException("插件来源提供的摘要无效。"));
-                wheel = new WheelFile(url, Uri.UnescapeDataString(Path.GetFileName(new Uri(url).AbsolutePath)),
+                wheel = new WheelFile(url.AbsoluteUri, Uri.UnescapeDataString(Path.GetFileName(url.AbsolutePath)),
                     sha, 0, 0);
             }
             else
@@ -636,9 +636,9 @@ internal static partial class MasCommunity
         ZipArchiveEntry? metadata = null;
         foreach (var entry in archive.Entries)
         {
-            var name = entry.FullName.Replace('\\', '/');
-            if (name.EndsWith(".dist-info/METADATA", StringComparison.OrdinalIgnoreCase) &&
-                name.Count(ch => ch == '/') == 1)
+            var entryName = entry.FullName.Replace('\\', '/');
+            if (entryName.EndsWith(".dist-info/METADATA", StringComparison.OrdinalIgnoreCase) &&
+                entryName.Count(ch => ch == '/') == 1)
             {
                 metadata = entry;
                 break;
@@ -735,9 +735,9 @@ internal static partial class MasCommunity
     {
         using var archive = OpenWheel(wheelPath);
         var candidates = new Dictionary<(string Module, string ImportRoot), int>();
-        foreach (var entry in archive.Entries)
+        foreach (var zipEntry in archive.Entries)
         {
-            var name = entry.FullName.Replace('\\', '/');
+            var name = zipEntry.FullName.Replace('\\', '/');
             if (name.EndsWith('/')) continue;
             var parts = name.Split('/');
             string? module = null;
@@ -1278,9 +1278,9 @@ internal static partial class MasCommunity
         }
 
         string? scriptNameGroup = null, scriptNameField = null;
-        foreach (var (group, fields) in EnumerateProjection(scriptProjection))
+        foreach (var (group, groupFields) in EnumerateProjection(scriptProjection))
         {
-            foreach (var field in fields)
+            foreach (var field in groupFields)
             {
                 if (field.Equals("Name", StringComparison.OrdinalIgnoreCase) ||
                     field.Equals("name", StringComparison.OrdinalIgnoreCase))
