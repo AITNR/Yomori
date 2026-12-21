@@ -308,8 +308,9 @@ internal static partial class MasCommunity
                 return installed;
             }
         }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("mas.community.install-cleanup", error, level: FailureLog.Level.Info, coalesce: true);
             if (!recordExisted) TryDeleteFile(provisionalRecordPath);
             if (createdPlugin && pluginFinal is not null) TryDeleteDirectory(pluginFinal);
             if (createdEnv && envFinal is not null) TryDeleteDirectory(envFinal);
@@ -339,8 +340,9 @@ internal static partial class MasCommunity
             {
                 Directory.Move(staging, final);
             }
-            catch
+            catch (Exception error)
             {
+                FailureLog.Write("mas.community.activate-rollback", error, level: FailureLog.Level.Warning);
                 if (!Directory.Exists(final) && Directory.Exists(backup)) Directory.Move(backup, final);
                 throw;
             }
@@ -367,6 +369,7 @@ internal static partial class MasCommunity
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
         {
+            FailureLog.Write("mas.community.seal-tree", error, level: FailureLog.Level.Info);
             tree = string.Empty;
             return false;
         }
@@ -784,6 +787,7 @@ internal static partial class MasCommunity
         }
         catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException)
         {
+            FailureLog.Write("mas.community.wheel-open", error, level: FailureLog.Level.Warning);
             throw new InvalidDataException("wheel 归档损坏或无法读取。", error);
         }
     }
@@ -1109,6 +1113,7 @@ internal static partial class MasCommunity
                 }
                 catch (EndOfStreamException error)
                 {
+                    FailureLog.Write("mas.community.worker-eof", error, level: FailureLog.Level.Warning);
                     var details = await WaitWorkerErrorAsync(process, stdout, stderr, token).ConfigureAwait(false);
                     throw new InvalidDataException("读取插件声明失败：" + details, error);
                 }
@@ -1126,7 +1131,11 @@ internal static partial class MasCommunity
         }
         finally
         {
-            try { pipe.Dispose(); } catch (Exception) { }
+            try { pipe.Dispose(); }
+            catch (Exception error)
+            {
+                FailureLog.Write("mas.community.pipe-dispose", error, level: FailureLog.Level.Info);
+            }
             try
             {
                 if (!process.HasExited)
@@ -1156,6 +1165,7 @@ internal static partial class MasCommunity
             catch (Exception error) when (error is ArgumentException or System.ComponentModel.Win32Exception or
                                            InvalidOperationException or UnauthorizedAccessException)
             {
+                FailureLog.Write("mas.community.worker-identity", error, level: FailureLog.Level.Warning);
                 throw new InvalidDataException("无法核对本机 MAS Worker 身份。", error);
             }
         }
@@ -1202,6 +1212,7 @@ internal static partial class MasCommunity
         }
         catch (JsonException error)
         {
+            FailureLog.Write("mas.community.worker-json", error, level: FailureLog.Level.Warning);
             throw new InvalidDataException("MAS Worker 帧不是有效 JSON。", error);
         }
     }
@@ -1213,7 +1224,10 @@ internal static partial class MasCommunity
         {
             await process.WaitForExitAsync(token).WaitAsync(TimeSpan.FromSeconds(10), token).ConfigureAwait(false);
         }
-        catch (Exception) { }
+        catch (Exception error)
+        {
+            FailureLog.Write("mas.community.worker-wait", error, level: FailureLog.Level.Info, coalesce: true);
+        }
         try
         {
             var text = await stderr.WaitAsync(TimeSpan.FromSeconds(1), token).ConfigureAwait(false);
@@ -1223,8 +1237,9 @@ internal static partial class MasCommunity
                 .LastOrDefault() ?? string.Empty;
             return last.Length > 300 ? last[..300] : last.Length > 0 ? last : "Worker 未返回配置声明";
         }
-        catch (Exception)
+        catch (Exception error)
         {
+            FailureLog.Write("mas.community.worker-error-text", error, level: FailureLog.Level.Info);
             return "Worker 未返回配置声明";
         }
     }

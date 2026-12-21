@@ -153,8 +153,9 @@ internal static partial class MasCommunity
             package = NormalizePackageName(text[ReferencePrefix.Length..]);
             return package.Length > 0;
         }
-        catch (InvalidDataException)
+        catch (InvalidDataException error)
         {
+            FailureLog.Write("mas.community.reference", error, level: FailureLog.Level.Info);
             return false;
         }
     }
@@ -205,6 +206,7 @@ internal static partial class MasCommunity
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
         {
+            FailureLog.Write("mas.community.reparse", error, level: FailureLog.Level.Info);
             return true;
         }
     }
@@ -253,6 +255,7 @@ internal static partial class MasCommunity
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
         {
+            FailureLog.Write("mas.community.directory-check", error, level: FailureLog.Level.Info);
             return false;
         }
     }
@@ -345,6 +348,7 @@ internal static partial class MasCommunity
             }
             catch (DecoderFallbackException error)
             {
+                FailureLog.Write("mas.community.seal-utf8", error, level: FailureLog.Level.Warning);
                 throw new InvalidDataException($"{label} 版本封条路径不是 UTF-8。", error);
             }
             if (!IsSafeRelativePath(relative) || IsRootManagement(relative) ||
@@ -401,6 +405,7 @@ internal static partial class MasCommunity
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or
                                        InvalidDataException or ArgumentException or DecoderFallbackException)
         {
+            FailureLog.Write("mas.community.verify-directory", error, level: FailureLog.Level.Info);
             reason = error.Message;
             return false;
         }
@@ -434,6 +439,7 @@ internal static partial class MasCommunity
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
         {
+            FailureLog.Write("mas.community.verify-asset", error, level: FailureLog.Level.Info);
             reason = error.Message;
             return false;
         }
@@ -546,7 +552,11 @@ internal static partial class MasCommunity
             if (pluginPackage.Length > 0)
             {
                 try { pluginPackage = NormalizePackageName(pluginPackage); }
-                catch (InvalidDataException) { continue; }
+                catch (InvalidDataException error)
+                {
+                    FailureLog.Write("mas.community.service-plugin", error, level: FailureLog.Level.Info);
+                    continue;
+                }
             }
             if (name.Length == 0 || module.Length == 0 || phase is not ("before" or "after")) continue;
             var config = item["config"] is JsonObject configObject ? (JsonObject)configObject.DeepClone() : null;
@@ -594,7 +604,11 @@ internal static partial class MasCommunity
     {
         string normalized;
         try { normalized = NormalizePackageName(packageName); }
-        catch (InvalidDataException) { return null; }
+        catch (InvalidDataException error)
+        {
+            FailureLog.Write("mas.community.package-name", error, level: FailureLog.Level.Info);
+            return null;
+        }
         MasCommunityRecord? best = null;
         var bestAt = DateTimeOffset.MinValue;
         foreach (var record in EnumerateRecords(normalized))
@@ -638,6 +652,7 @@ internal static partial class MasCommunity
         }
         catch (InvalidDataException exception)
         {
+            FailureLog.Write("mas.community.find-installed", exception, level: FailureLog.Level.Info);
             error = exception.Message;
             return false;
         }
@@ -759,6 +774,7 @@ internal static partial class MasCommunity
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or
                                            JsonException or InvalidDataException or ArgumentException)
         {
+            FailureLog.Write("mas.community.load-record", exception, level: FailureLog.Level.Info);
             error = "社区插件安装记录损坏或字段无效。";
             return false;
         }
@@ -832,8 +848,9 @@ internal static partial class MasCommunity
             {
                 return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             }
-            catch (IOException) when (Environment.TickCount64 < deadline)
+            catch (IOException error) when (Environment.TickCount64 < deadline)
             {
+                FailureLog.Write("mas.community.lock-retry", error, level: FailureLog.Level.Info, coalesce: true);
                 await Task.Delay(200, token).ConfigureAwait(false);
             }
         }
