@@ -21,7 +21,8 @@
 
 ## 3. 无状态键鼠输入与窗口操作（`yomori_input`、`yomori_window`、`yomori_stop`）
 
-- **`yomori_input`**：直接执行 `click`、`double_click`、`move`、`drag`、`wheel`、`key`、`type`，坐标与 `yomori_screenshot` 1:1 一致；并发调用自动短排队，不再秒拒 `WINDOW_BUSY`；无需租约、无需 `confirm_input`、无需像素摘要绑定。
+- **`yomori_input`**：直接执行 `click`、`double_click`、`move`、`move_relative`、`drag`、`wheel`、`key`、`type`，绝对坐标与 `yomori_screenshot` 1:1 一致；并发调用自动短排队，不再秒拒 `WINDOW_BUSY`；无需租约、无需 `confirm_input`、无需像素摘要绑定。
+  - `action="move_relative"` 用于 3D 锁光标视角旋转等相对鼠标移动场景，传入 `dx` / `dy`（`[-20000, 20000]`，至少一项非零），可选 `steps`（`1–100`，默认按每段 ≤100 像素自动分段）、`step_delay_ms`（`0–200`，多段默认 `10` ms、单段默认 `0` ms，总间隔 ≤6000 ms）和 `button`（默认不按键，显式传入 `left`/`right`/`middle` 时按住移动并在结束、异常或 `yomori_stop` 中止时自动释放）；需通道部署 Rust `3.2.20+` 会话代理并重连。
 - **`yomori_window`**：`action` 支持 `list`（枚举通道可见窗口，可按 `process_exe` 筛选）、`activate`（置前窗口）、`restore`（恢复最小化窗口）。
 - **`yomori_stop`**：一键中断全部按住/拖拽动作并释放全部键鼠，可选同时停止任务队列。
 

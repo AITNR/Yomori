@@ -5917,6 +5917,14 @@ public sealed partial class MainViewModel : ObservableObject
 
     internal AgentSessionServer? FindExistingAgentServer(RdpChannel channel) => _agentSessions.FindExisting(channel)?.Server;
 
+    internal AgentSessionServer? TryGetAgentServer(string? channelId)
+    {
+        if (string.IsNullOrEmpty(channelId)) return null;
+        var channel = Config.Rdp.Channels.FirstOrDefault(candidate =>
+            string.Equals(candidate.Id, channelId, StringComparison.OrdinalIgnoreCase));
+        return channel is null ? null : FindExistingAgentServer(channel);
+    }
+
     /// <summary>供本机 MCP 无弹窗发起指定通道连接（不弹阻塞对话框，兼容全部四种远程连接方式）。</summary>
     public async Task<(bool Started, string Error)> ConnectChannelFromMcpAsync(string channelId)
     {

@@ -35,6 +35,7 @@ public static class AgentMessageTypes
     public const string Bye = "bye";
     public const string McpCall = "mcp_call";
     public const string McpReply = "mcp_reply";
+    public const string RelMouse = "rel_mouse";
     public const string MasData = "mas_data";
     public const string MasAck = "mas_ack";
     public const string MasReady = "mas_ready";
@@ -450,6 +451,16 @@ public sealed class McpReplyFrame : AgentFrame
     [JsonIgnore] internal bool? CleanupConfirmed { get; init; }
 }
 
+public sealed class RelMouseFrame : AgentFrame
+{
+    [JsonPropertyName("dx")] public int Dx { get; set; }
+    [JsonPropertyName("dy")] public int Dy { get; set; }
+    [JsonPropertyName("wheel")] public int Wheel { get; set; }
+    [JsonPropertyName("down")] public int Down { get; set; }
+    [JsonPropertyName("up")] public int Up { get; set; }
+    [JsonPropertyName("releaseAll")] public bool ReleaseAll { get; set; }
+}
+
 public sealed class MasDataFrame : AgentFrame
 {
     [JsonPropertyName("executionId")]
@@ -818,6 +829,14 @@ public static class AgentProtocol
                 if (f.WindowBinding is not null) fields["windowBinding"] = f.WindowBinding;
                 if (f.FrameTimingUs is not null) fields["frameTimingUs"] = f.FrameTimingUs;
                 break;
+            case RelMouseFrame f:
+                if (f.Dx != 0) fields["dx"] = f.Dx;
+                if (f.Dy != 0) fields["dy"] = f.Dy;
+                if (f.Wheel != 0) fields["wheel"] = f.Wheel;
+                if (f.Down != 0) fields["down"] = f.Down;
+                if (f.Up != 0) fields["up"] = f.Up;
+                if (f.ReleaseAll) fields["releaseAll"] = true;
+                break;
             case MasDataFrame f:
                 fields["executionId"] = f.ExecutionId;
                 fields["seq"] = f.Seq;
@@ -921,6 +940,7 @@ public static class AgentProtocol
         ByeFrame => AgentMessageTypes.Bye,
         McpCallFrame => AgentMessageTypes.McpCall,
         McpReplyFrame => AgentMessageTypes.McpReply,
+        RelMouseFrame => AgentMessageTypes.RelMouse,
         MasDataFrame => AgentMessageTypes.MasData,
         MasAckFrame => AgentMessageTypes.MasAck,
         MasReadyFrame => AgentMessageTypes.MasReady,
@@ -966,6 +986,7 @@ public static class AgentProtocol
             AgentMessageTypes.Bye => JsonSerializer.Deserialize<ByeFrame>(line, ReadOptions)!,
             AgentMessageTypes.McpCall => JsonSerializer.Deserialize<McpCallFrame>(line, ReadOptions)!,
             AgentMessageTypes.McpReply => JsonSerializer.Deserialize<McpReplyFrame>(line, ReadOptions)!,
+            AgentMessageTypes.RelMouse => JsonSerializer.Deserialize<RelMouseFrame>(line, ReadOptions)!,
             AgentMessageTypes.MasData => JsonSerializer.Deserialize<MasDataFrame>(line, ReadOptions)!,
             AgentMessageTypes.MasAck => JsonSerializer.Deserialize<MasAckFrame>(line, ReadOptions)!,
             AgentMessageTypes.MasReady => JsonSerializer.Deserialize<MasReadyFrame>(line, ReadOptions)!,

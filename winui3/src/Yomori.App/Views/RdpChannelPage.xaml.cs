@@ -484,6 +484,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
     protected override void OnNavigatedFrom(NavigationEventArgs e)
     {
         _pageAlive = false;
+        RelativeMouseController.Instance.Exit(null);
 
         // 主窗口不能带着全屏状态被导航走 —— 页面上已经没有退出全屏的入口了
         _mstscaxFullScreen?.Exit();

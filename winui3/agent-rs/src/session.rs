@@ -609,7 +609,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                     }
                     _ => {
                         let is_input = matches!(call.op.trim().to_ascii_lowercase().as_str(),
-                            "move" | "click" | "double_click" | "drag" | "wheel" | "key" | "key_press" | "type");
+                            "move" | "move_relative" | "click" | "double_click" | "drag" | "wheel" | "key" | "key_press" | "type");
                         if is_input && owner.window_input.lock().unwrap().blocks_legacy() {
                             desktop::fail_reply(&call.id, "该会话的窗口输入被租约占用或尚未确认释放")
                         } else {
@@ -830,6 +830,24 @@ fn send_mcp_reply(tx: &Sender<Frame>, reply: Frame, log: &AgentLog, stage: &str)
     })
 }
 
+struct RelativeButtonGuard<'a> {
+    held: u8,
+    shared: &'a Arc<Shared>,
+}
+
+impl Drop for RelativeButtonGuard<'_> {
+    fn drop(&mut self) {
+        if self.held == 0 {
+            return;
+        }
+        if let Err(error) = desktop::inject_relative_stream(0, 0, 0, self.held, 0, false, &self.shared.log) {
+            self.shared.legacy_uncertain.store(true, Ordering::SeqCst);
+            self.shared.log.diagnostic(&format!("断开会话时释放相对鼠标按键失败：{error}"));
+        }
+        self.held = 0;
+    }
+}
+
 fn read_loop<R: std::io::Read>(
     reader: &mut LineReader<R>,
     tx: &Sender<Frame>,
@@ -840,6 +858,7 @@ fn read_loop<R: std::io::Read>(
     heartbeat: Duration,
 ) -> Result<String, String> {
     let mut last_beat = Instant::now();
+    let mut rel_buttons = RelativeButtonGuard { held: 0, shared };
     loop {
         // 读 socket 只做这一件事：解析 → 投递。任务在别的线程跑。
         let frame = match reader.next()? {
@@ -944,6 +963,7 @@ fn read_loop<R: std::io::Read>(
                     if normalized != "window_input_stop" { mcp_abort.store(true, Ordering::Release); }
                     let released = shared.window_input.lock().unwrap().stop();
                     let mut reply = if normalized != "window_input_stop" {
+                        rel_buttons.held = 0;
                         let result = desktop::release_all(&id, &shared.log);
                         shared.legacy_uncertain.store(!matches!(&result, Frame::McpReply { ok: true, .. }), Ordering::SeqCst);
                         result
@@ -966,6 +986,29 @@ fn read_loop<R: std::io::Read>(
                         shared.log.trace("agent_mcp_request_queue_failed", &err.0.call.id, 0, 0, 0);
                         "投递桌面操作失败：工作线程已退出"
                     })?;
+                }
+            }
+            Frame::RelMouse { dx, dy, wheel, down, up, release_all, .. } => {
+                if shared.window_input.lock().unwrap().blocks_legacy() {
+                    if release_all {
+                        rel_buttons.held = 0;
+                    }
+                    continue;
+                }
+                match desktop::inject_relative_stream(dx, dy, down, up, wheel, release_all, &shared.log) {
+                    Ok(()) => {
+                        if release_all {
+                            rel_buttons.held = 0;
+                        } else {
+                            rel_buttons.held = (rel_buttons.held | (down & desktop::REL_BTN_ALL)) & !(up & desktop::REL_BTN_ALL);
+                        }
+                    }
+                    Err(error) => {
+                        if release_all || up != 0 || down != 0 {
+                            shared.legacy_uncertain.store(true, Ordering::SeqCst);
+                        }
+                        shared.log.diagnostic(&format!("相对鼠标流注入失败：{error}"));
+                    }
                 }
             }
             Frame::MasData { id, execution_id, seq, data } => {

@@ -69,6 +69,71 @@ var timingProbe = new McpCallFrame { Op = "gpu_read" };
 Require(!AgentProtocol.Serialize(timingProbe).Contains("frameTiming"), "Unexpected timing by default");
 timingProbe.FrameTiming = true;
 Require(AgentProtocol.Deserialize(AgentProtocol.Serialize(timingProbe)) is McpCallFrame { FrameTiming: true }, "Timing flag");
+var relativeCall = new McpCallFrame { Op = "move_relative", X = -320, Y = 45, Delta = 4, HoldMs = 10, Button = "" };
+Require(AgentProtocol.Deserialize(AgentProtocol.Serialize(relativeCall)) is McpCallFrame
+{ Op: "move_relative", X: -320, Y: 45, Delta: 4, HoldMs: 10, Button: "" }, "Relative mouse call round-trip");
+var relStream = new RelMouseFrame { Dx = -18, Dy = 7 };
+var relJson = AgentProtocol.Serialize(relStream);
+Require(!relJson.Contains("wheel") && !relJson.Contains("down") && !relJson.Contains("releaseAll"),
+    "RelMouseFrame serialized redundant zero fields");
+Require(AgentProtocol.Deserialize(relJson) is RelMouseFrame { Dx: -18, Dy: 7, Wheel: 0, Down: 0, Up: 0, ReleaseAll: false },
+    "RelMouseFrame move round-trip");
+Require(AgentProtocol.Deserialize(AgentProtocol.Serialize(new RelMouseFrame { ReleaseAll = true })) is RelMouseFrame { ReleaseAll: true },
+    "RelMouseFrame releaseAll round-trip");
+{
+    var coalescer = new RelativeMouseCoalescer();
+    coalescer.AddMove(12, -5);
+    coalescer.AddMove(8, -10);
+    coalescer.RecordButton(RelativeMouseButtons.Left, isDown: true);
+    coalescer.AddMove(50_000, -50_000);
+    coalescer.AddWheel(-120);
+    coalescer.AddWheel(-120);
+    Require(coalescer.HeldButtons == RelativeMouseButtons.Left, "Coalescer lost held button state");
+    Require(coalescer.TryDequeue(out var p1) && p1 == new RelativeMousePacket(20, -15, 0, 0, 0, false),
+        "Coalescer did not preserve move-before-click order");
+    Require(coalescer.TryDequeue(out var p2) && p2 == new RelativeMousePacket(0, 0, RelativeMouseButtons.Left, 0, 0, false),
+        "Coalescer did not emit button down packet");
+    Require(coalescer.TryDequeue(out var p3) && p3 == new RelativeMousePacket(10_000, -10_000, 0, 0, -240, false),
+        "Coalescer did not clamp delta or coalesce wheel");
+    coalescer.AddMove(5, 5);
+    coalescer.RequestReleaseAll();
+    Require(coalescer.HeldButtons == 0 && coalescer.TryDequeue(out var p4) && p4 == new RelativeMousePacket(0, 0, 0, 0, 0, true),
+        "RequestReleaseAll did not supersede pending moves");
+    Require(!coalescer.TryDequeue(out _), "Coalescer left unexpected trailing packets");
+
+    Require(System.Runtime.InteropServices.Marshal.SizeOf<RelativeMouseNativeLayout.RawMouse>() == 24,
+        "RAWMOUSE ABI size mismatch");
+    if (IntPtr.Size == 8)
+    {
+        Require(System.Runtime.InteropServices.Marshal.SizeOf<RelativeMouseNativeLayout.RawInputHeader>() == 24,
+            "RAWINPUTHEADER x64 ABI size mismatch");
+        Require(System.Runtime.InteropServices.Marshal.SizeOf<RelativeMouseNativeLayout.MsllHookStruct>() == 32,
+            "MSLLHOOKSTRUCT x64 ABI size mismatch");
+    }
+    var rawMouse = new RelativeMouseNativeLayout.RawInputMouse
+    {
+        Header = new RelativeMouseNativeLayout.RawInputHeader { Type = RelativeMouseNativeLayout.RimTypeMouse },
+        Mouse = new RelativeMouseNativeLayout.RawMouse { Flags = 0, LastX = -42, LastY = 19 },
+    };
+    var rawBytes = new byte[System.Runtime.InteropServices.Marshal.SizeOf<RelativeMouseNativeLayout.RawInputMouse>()];
+    System.Runtime.InteropServices.MemoryMarshal.Write(rawBytes, in rawMouse);
+    Require(RelativeMouseNativeLayout.TryParseRawMouse(rawBytes, out var parsedDx, out var parsedDy) &&
+        parsedDx == -42 && parsedDy == 19, "TryParseRawMouse failed on relative packet");
+    rawMouse.Mouse.Flags = RelativeMouseNativeLayout.MouseMoveAbsolute;
+    System.Runtime.InteropServices.MemoryMarshal.Write(rawBytes, in rawMouse);
+    Require(!RelativeMouseNativeLayout.TryParseRawMouse(rawBytes, out _, out _),
+        "TryParseRawMouse accepted absolute mouse packet");
+    Require(RelativeMouseNativeLayout.TryMapHookMouseMessage(RelativeMouseNativeLayout.WmMouseMove, 0, 0, out var dm, out var um, out var wh) &&
+        dm == 0 && um == 0 && wh == 0, "WM_MOUSEMOVE hook mapping");
+    Require(RelativeMouseNativeLayout.TryMapHookMouseMessage(RelativeMouseNativeLayout.WmRButtonDown, 0, 0, out dm, out um, out wh) &&
+        dm == RelativeMouseButtons.Right && um == 0, "WM_RBUTTONDOWN hook mapping");
+    Require(RelativeMouseNativeLayout.TryMapHookMouseMessage(RelativeMouseNativeLayout.WmXButtonUp, 2u << 16, 0, out dm, out um, out wh) &&
+        dm == 0 && um == RelativeMouseButtons.X2, "WM_XBUTTONUP X2 hook mapping");
+    Require(RelativeMouseNativeLayout.TryMapHookMouseMessage(RelativeMouseNativeLayout.WmMouseWheel, unchecked((uint)(-120 << 16)), 0, out dm, out um, out wh) &&
+        wh == -120, "WM_MOUSEWHEEL negative delta mapping");
+    Require(!RelativeMouseNativeLayout.TryMapHookMouseMessage(RelativeMouseNativeLayout.WmLButtonDown, 0, 1u, out _, out _, out _),
+        "Injected hook event must be ignored");
+}
 Require(RdpResizePolicy.IsNoOp(true, false, false, 1920, 1080, 1920, 1080),
     "Duplicate size notification must not retire a direct-only presentation");
 Require(!RdpResizePolicy.IsNoOp(true, false, false, 1920, 1080, 1280, 720),
@@ -571,9 +636,25 @@ try
     RequireRecord(journal, "agent-server.window-input-cleanup-unconfirmed", acquireCall.Id);
     Require(!journal.Contains("private-capability-marker") && !journal.Contains("private-cleanup-detail") &&
         !journal.Contains("private-confirmation-binding") && !journal.Contains("private-capture-source"), "Private window data reached the failure journal");
+    Require(!server.SupportsRelativeMouse, "Legacy agent version must not advertise relative mouse support");
+    Require(!server.SendRelativeMouse(10, -5), "Legacy agent must reject relative mouse stream");
+    using var fourth = await Connect(agentVersion: AgentSessionServer.MinimumRelativeMouseVersion);
+    Require(server.SupportsRelativeMouse, "Agent 3.2.20+ must advertise relative mouse support");
+    var relativeTask = server.CallMcpAsync(new McpCallFrame { Op = "move_relative", X = -180, Y = 24, Delta = 2, HoldMs = 10, Button = "" },
+        TimeSpan.FromSeconds(5), deadline.Token);
+    var sentRelative = fourth.Expect("move_relative");
+    Require(sentRelative.X == -180 && sentRelative.Y == 24 && sentRelative.Delta == 2 && sentRelative.HoldMs == 10 && sentRelative.Button == "",
+        "Relative mouse call payload changed in flight");
+    fourth.Reply(sentRelative, true, "");
+    Require((await relativeTask).Ok, "Relative mouse reply failed");
+    Require(server.SendRelativeMouse(-25, 14, downMask: RelativeMouseButtons.Left, wheel: -120), "Agent 3.2.20+ rejected relative mouse stream");
+    Require(fourth.Read() is RelMouseFrame { Dx: -25, Dy: 14, Down: RelativeMouseButtons.Left, Up: 0, Wheel: -120, ReleaseAll: false },
+        "Relative mouse stream frame changed in flight");
+    Require(server.SendRelativeMouse(0, 0, releaseAll: true), "Agent 3.2.20+ rejected releaseAll frame");
+    Require(fourth.Read() is RelMouseFrame { ReleaseAll: true }, "Relative mouse releaseAll frame changed in flight");
     Console.WriteLine("Window MCP session checks passed.");
 
-    async Task<FakeAgent> Connect(AgentSessionServer? target = null)
+    async Task<FakeAgent> Connect(AgentSessionServer? target = null, string agentVersion = "3.2.5")
     {
         var tcp = new TcpClient();
         try
@@ -581,7 +662,7 @@ try
             await tcp.ConnectAsync("127.0.0.1", (target ?? server).ListeningPort, deadline.Token);
             tcp.ReceiveTimeout = 5000;
             tcp.SendTimeout = 5000;
-            var fake = new FakeAgent(tcp, user, key);
+            var fake = new FakeAgent(tcp, user, key, agentVersion);
             // hello_ok is flushed before publication. The next ping confirms read-loop entry.
             fake.ConfirmReady();
             return fake;
@@ -707,7 +788,7 @@ sealed class FakeAgent : IDisposable
     private readonly AgentFrameReader _reader;
     private readonly AgentFrameWriter _writer;
 
-    public FakeAgent(TcpClient tcp, string user, string key)
+    public FakeAgent(TcpClient tcp, string user, string key, string agentVersion = "3.2.5")
     {
         _tcp = tcp;
         var stream = tcp.GetStream();
@@ -716,7 +797,7 @@ sealed class FakeAgent : IDisposable
         var challenge = (ChallengeFrame)_reader.ReadFrame()!;
         var nonce = new byte[16];
         _writer.Write(new AuthFrame { Mac = Convert.ToBase64String(AgentKeyStore.ComputeMac(key, Convert.FromBase64String(challenge.Nonce), nonce)), AgentNonce = Convert.ToBase64String(nonce) });
-        _writer.Write(new HelloFrame { AgentVersion = "3.2.5", Impl = "rust", User = user, SessionId = 73,
+        _writer.Write(new HelloFrame { AgentVersion = agentVersion, Impl = "rust", User = user, SessionId = 73,
             ConditionalQueueTerminal = true, LastCommandId = "previous-completed", ActiveCommandId = "round6-check" });
         if (_reader.ReadFrame() is not HelloOkFrame) throw new InvalidOperationException("Mock agent denied");
     }

@@ -33,6 +33,7 @@ internal sealed class MstscaxCaptureWindow : Window
         {
             if (args.WindowActivationState == WindowActivationState.Deactivated)
             {
+                RelativeMouseController.Instance.ExitIfWindow(WinRT.Interop.WindowNative.GetWindowHandle(this), null);
                 _keyboard.Remove();
                 _view.ReleaseRemoteInput();
             }
@@ -51,6 +52,7 @@ internal sealed class MstscaxCaptureWindow : Window
         _fullScreenButton.Click += (_, _) => ToggleFullScreen();
         root.Children.Add(_fullScreenButton);
         _view.FullScreenToggleRequested += (_, _) => ToggleFullScreen();
+        _view.RelativeMouseToggleRequested += (_, _) => ToggleRelativeMouse();
         root.KeyDown += (_, e) =>
         {
             if (e.Handled || e.Key != Windows.System.VirtualKey.F11) return;
@@ -66,6 +68,11 @@ internal sealed class MstscaxCaptureWindow : Window
     private bool InterceptKey(ulong virtualKey, ushort scanCode, bool extended, bool down)
     {
         if (!IsFullScreen || GetForegroundWindow() != WinRT.Interop.WindowNative.GetWindowHandle(this)) return false;
+        if (virtualKey == 0x78)
+        {
+            if (down) DispatcherQueue.TryEnqueue(ToggleRelativeMouse);
+            return true;
+        }
         if (virtualKey != 0x7A) return _view.ForwardFullScreenKey(virtualKey, scanCode, extended, down);
         if (down && !_exitQueued)
         {
@@ -81,8 +88,23 @@ internal sealed class MstscaxCaptureWindow : Window
 
     private bool IsFullScreen => AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen;
 
+    private void ToggleRelativeMouse()
+    {
+        var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        if (hwnd == IntPtr.Zero || App.ViewModel.IsSurfaceInputLocked(_channelId)) return;
+        RelativeMouseController.Instance.Toggle(
+            _channelId,
+            hwnd,
+            DispatcherQueue,
+            canStayActive: () => App.ViewModel.MstscaxState(_channelId) == MstscaxSurfaceState.Connected && !App.ViewModel.IsSurfaceInputLocked(_channelId),
+            beforeEnter: _view.ReleaseRemoteInput,
+            onEntered: () => _view.Focus(FocusState.Programmatic),
+            getClipRect: () => RelativeMouseController.TryGetElementScreenRect(_view, hwnd));
+    }
+
     private void ToggleFullScreen()
     {
+        RelativeMouseController.Instance.ExitIfWindow(WinRT.Interop.WindowNative.GetWindowHandle(this), null);
         SetFullScreen(!IsFullScreen);
     }
 
@@ -121,6 +143,7 @@ internal sealed class MstscaxCaptureWindow : Window
 
     private void StopFullScreenInput()
     {
+        RelativeMouseController.Instance.ExitIfWindow(WinRT.Interop.WindowNative.GetWindowHandle(this), null);
         _keyboard.Remove();
         if (!_view.FullScreenInput) return;
         _view.ReleaseRemoteInput();
@@ -156,6 +179,7 @@ internal sealed class MstscaxCaptureWindow : Window
             OpenWindows.Add(channelId, window);
             window.Closed += (_, _) =>
             {
+                RelativeMouseController.Instance.ExitIfWindow(WinRT.Interop.WindowNative.GetWindowHandle(window), null);
                 vm.SurfaceRefreshRequested -= window.Refresh;
                 window.StopFullScreenInput();
                 window._view.Detach();

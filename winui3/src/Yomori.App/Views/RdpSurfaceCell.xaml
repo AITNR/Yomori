@@ -235,6 +235,21 @@
                         </Grid>
                     </Button>
 
+                    <!-- 相对鼠标（3D 锁视角）：按需开启，通过 Rust 3.2.20+ 代理发送纯相对鼠标增量，F9 / Ctrl+Alt 退出。 -->
+                    <Button x:Name="RelativeMouseButton"
+                            Click="OnRelativeMouseClicked"
+                            Width="34" Height="32"
+                            Padding="0"
+                            ToolTipService.ToolTip="开启相对鼠标模式（3D 锁视角，F9 切换 / Ctrl+Alt 退出）">
+                        <Grid>
+                            <FontIcon x:Name="RelativeMouseIcon"
+                                      Glyph="&#xE962;"
+                                      FontSize="16"
+                                      HorizontalAlignment="Center"
+                                      VerticalAlignment="Center" />
+                        </Grid>
+                    </Button>
+
                     <!-- 锁定：开锁 / 闭锁 两态。
                          语义 = 这把锁**当前**的状态：没锁时显示开锁，锁上了显示闭锁。
                          可见性由 ApplyLockChrome 切，XAML 里的初值对应「未锁定」。 -->

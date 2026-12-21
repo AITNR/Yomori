@@ -24,8 +24,25 @@ const MOUSE_RIGHT_DOWN: u32 = 0x0008;
 const MOUSE_RIGHT_UP: u32 = 0x0010;
 const MOUSE_MIDDLE_DOWN: u32 = 0x0020;
 const MOUSE_MIDDLE_UP: u32 = 0x0040;
+const MOUSE_XDOWN: u32 = 0x0080;
+const MOUSE_XUP: u32 = 0x0100;
+const XBUTTON1: u32 = 0x0001;
+const XBUTTON2: u32 = 0x0002;
 const MOUSE_WHEEL: u32 = 0x0800;
 const MOUSE_ABS_DESK: u32 = 0x4000 | 0x8000;
+const RELATIVE_MAX_DELTA: i32 = 20_000;
+const RELATIVE_MAX_STEPS: usize = 100;
+const RELATIVE_AUTO_CHUNK: i32 = 100;
+const RELATIVE_MAX_STEP_DELAY_MS: i32 = 200;
+const RELATIVE_MAX_TOTAL_DELAY_MS: u64 = 6_000;
+const REL_STREAM_MAX_DELTA: i32 = 10_000;
+const REL_STREAM_MAX_WHEEL: i32 = 2_880;
+pub(crate) const REL_BTN_LEFT: u8 = 1 << 0;
+pub(crate) const REL_BTN_RIGHT: u8 = 1 << 1;
+pub(crate) const REL_BTN_MIDDLE: u8 = 1 << 2;
+pub(crate) const REL_BTN_X1: u8 = 1 << 3;
+pub(crate) const REL_BTN_X2: u8 = 1 << 4;
+pub(crate) const REL_BTN_ALL: u8 = REL_BTN_LEFT | REL_BTN_RIGHT | REL_BTN_MIDDLE | REL_BTN_X1 | REL_BTN_X2;
 
 const KEY_EXT: u32 = 0x0001;
 const KEY_UP: u32 = 0x0002;
@@ -138,6 +155,7 @@ pub fn execute(call: CallParams, abort: &AtomicBool, log: &Arc<AgentLog>) -> Fra
     let desktop_reply = match op.as_str() {
         "observe" => Some(capture_screen(&call, &diagnostics)),
         "move" => Some(mouse_move(&call, &diagnostics)),
+        "move_relative" => Some(mouse_move_relative(&call, abort, &diagnostics)),
         "click" => Some(mouse_click(&call, 1, abort, &diagnostics)),
         "double_click" => Some(mouse_click(&call, 2, abort, &diagnostics)),
         "drag" => Some(mouse_drag(&call, abort, &diagnostics)),
@@ -549,6 +567,202 @@ fn mouse_move(call: &CallParams, diagnostics: &DesktopCallLog<'_>) -> Frame {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RelativeMovePlan {
+    dx: i32,
+    dy: i32,
+    steps: usize,
+    step_delay_ms: u64,
+    button: Option<(u32, u32)>,
+}
+
+fn parse_relative_button(btn: &str) -> Result<Option<(u32, u32)>, String> {
+    match btn.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(None),
+        "left" => Ok(Some((MOUSE_LEFT_DOWN, MOUSE_LEFT_UP))),
+        "right" => Ok(Some((MOUSE_RIGHT_DOWN, MOUSE_RIGHT_UP))),
+        "middle" => Ok(Some((MOUSE_MIDDLE_DOWN, MOUSE_MIDDLE_UP))),
+        other => Err(format!("不支持的鼠标键：{other}")),
+    }
+}
+
+fn resolve_relative_plan(call: &CallParams) -> Result<RelativeMovePlan, String> {
+    let (dx, dy) = (call.x, call.y);
+    if dx == 0 && dy == 0 {
+        return Err("move_relative 的 dx 和 dy 不能同时为 0".to_string());
+    }
+    if !(-RELATIVE_MAX_DELTA..=RELATIVE_MAX_DELTA).contains(&dx)
+        || !(-RELATIVE_MAX_DELTA..=RELATIVE_MAX_DELTA).contains(&dy)
+    {
+        return Err(format!("move_relative 的 dx 和 dy 须在 [-{RELATIVE_MAX_DELTA}, {RELATIVE_MAX_DELTA}] 之间"));
+    }
+    let steps = if call.delta == 0 {
+        let peak = dx.abs().max(dy.abs());
+        (((peak + RELATIVE_AUTO_CHUNK - 1) / RELATIVE_AUTO_CHUNK) as usize).clamp(1, RELATIVE_MAX_STEPS)
+    } else if (1..=RELATIVE_MAX_STEPS as i32).contains(&call.delta) {
+        call.delta as usize
+    } else {
+        return Err(format!("move_relative 的 steps 须在 1 到 {RELATIVE_MAX_STEPS} 之间"));
+    };
+    let step_delay_ms = if call.hold_ms == -1 {
+        if steps > 1 { 10 } else { 0 }
+    } else if (0..=RELATIVE_MAX_STEP_DELAY_MS).contains(&call.hold_ms) {
+        call.hold_ms as u64
+    } else {
+        return Err(format!("move_relative 的 step_delay_ms 须在 0 到 {RELATIVE_MAX_STEP_DELAY_MS} 毫秒之间"));
+    };
+    let total_delay_ms = (steps.saturating_sub(1) as u64).saturating_mul(step_delay_ms);
+    if total_delay_ms > RELATIVE_MAX_TOTAL_DELAY_MS {
+        return Err(format!("move_relative 总分段间隔超过 {RELATIVE_MAX_TOTAL_DELAY_MS} 毫秒上限"));
+    }
+    let button = parse_relative_button(&call.button)?;
+    Ok(RelativeMovePlan { dx, dy, steps, step_delay_ms, button })
+}
+
+fn round_div_i64(numerator: i64, denominator: i64) -> i32 {
+    if numerator >= 0 {
+        ((numerator + denominator / 2) / denominator) as i32
+    } else {
+        -(((-numerator) + denominator / 2) / denominator) as i32
+    }
+}
+
+fn distribute_relative_steps(dx: i32, dy: i32, steps: usize) -> Vec<(i32, i32)> {
+    let total = steps.max(1);
+    let den = total as i64;
+    let mut result = Vec::with_capacity(total);
+    let (mut prev_x, mut prev_y) = (0i32, 0i32);
+    for step in 1..=total {
+        let cur_x = round_div_i64(i64::from(dx) * (step as i64), den);
+        let cur_y = round_div_i64(i64::from(dy) * (step as i64), den);
+        result.push((cur_x - prev_x, cur_y - prev_y));
+        prev_x = cur_x;
+        prev_y = cur_y;
+    }
+    result
+}
+
+fn run_relative_move(
+    plan: &RelativeMovePlan,
+    abort: &AtomicBool,
+    mut send: impl FnMut(&[NativeInput], &'static str) -> Result<(), String>,
+) -> Result<(), String> {
+    if abort.load(Ordering::Relaxed) {
+        return Err("相对移动已中止".to_string());
+    }
+    if let Some((down, _)) = plan.button {
+        send(&[mouse_in(0, 0, 0, down)], "agent_desktop_send_input")?;
+    }
+
+    let deltas = distribute_relative_steps(plan.dx, plan.dy, plan.steps);
+    let mut aborted = false;
+    let mut move_error = None;
+    for (idx, (step_dx, step_dy)) in deltas.into_iter().enumerate() {
+        if idx > 0 && plan.step_delay_ms > 0 {
+            if sleep_abortable(Duration::from_millis(plan.step_delay_ms), abort) {
+                aborted = true;
+                break;
+            }
+        } else if abort.load(Ordering::Relaxed) {
+            aborted = true;
+            break;
+        }
+        if step_dx == 0 && step_dy == 0 {
+            continue;
+        }
+        if let Err(error) = send(&[mouse_in(step_dx, step_dy, 0, MOUSE_MOVE)], "agent_desktop_send_input") {
+            move_error = Some(error);
+            break;
+        }
+    }
+
+    if let Some((_, up)) = plan.button {
+        let release = send(&[mouse_in(0, 0, 0, up)], "agent_desktop_send_release");
+        if let Some(error) = release.err().or(move_error) {
+            return Err(error);
+        }
+        if aborted {
+            return Err("相对移动已中止并松开".to_string());
+        }
+        return Ok(());
+    }
+
+    if let Some(error) = move_error {
+        Err(error)
+    } else if aborted {
+        Err("相对移动已中止".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn mouse_move_relative(call: &CallParams, abort: &AtomicBool, diagnostics: &DesktopCallLog<'_>) -> Frame {
+    let plan = match resolve_relative_plan(call) { Ok(p) => p, Err(e) => return fail_reply(&call.id, e) };
+    let (_, _, sw, sh) = match get_bounds() { Ok(b) => b, Err(e) => return fail_reply(&call.id, e) };
+    match run_relative_move(&plan, abort, |inputs, stage| send_inputs(inputs, diagnostics, stage)) {
+        Ok(()) => ok_reply(&call.id, sw, sh),
+        Err(e) => fail_reply(&call.id, e),
+    }
+}
+
+fn push_relative_button_flags(inputs: &mut Vec<NativeInput>, mask: u8, up: bool) {
+    if (mask & REL_BTN_LEFT) != 0 {
+        inputs.push(mouse_in(0, 0, 0, if up { MOUSE_LEFT_UP } else { MOUSE_LEFT_DOWN }));
+    }
+    if (mask & REL_BTN_RIGHT) != 0 {
+        inputs.push(mouse_in(0, 0, 0, if up { MOUSE_RIGHT_UP } else { MOUSE_RIGHT_DOWN }));
+    }
+    if (mask & REL_BTN_MIDDLE) != 0 {
+        inputs.push(mouse_in(0, 0, 0, if up { MOUSE_MIDDLE_UP } else { MOUSE_MIDDLE_DOWN }));
+    }
+    if (mask & REL_BTN_X1) != 0 {
+        inputs.push(mouse_in(0, 0, XBUTTON1, if up { MOUSE_XUP } else { MOUSE_XDOWN }));
+    }
+    if (mask & REL_BTN_X2) != 0 {
+        inputs.push(mouse_in(0, 0, XBUTTON2, if up { MOUSE_XUP } else { MOUSE_XDOWN }));
+    }
+}
+
+fn build_relative_stream_inputs(dx: i32, dy: i32, down: u8, up: u8, wheel: i32, release_all: bool) -> Vec<NativeInput> {
+    let mut inputs = Vec::with_capacity(8);
+    if release_all {
+        push_relative_button_flags(&mut inputs, REL_BTN_ALL, true);
+        return inputs;
+    }
+    let dx = dx.clamp(-REL_STREAM_MAX_DELTA, REL_STREAM_MAX_DELTA);
+    let dy = dy.clamp(-REL_STREAM_MAX_DELTA, REL_STREAM_MAX_DELTA);
+    let wheel = wheel.clamp(-REL_STREAM_MAX_WHEEL, REL_STREAM_MAX_WHEEL);
+    if dx != 0 || dy != 0 {
+        inputs.push(mouse_in(dx, dy, 0, MOUSE_MOVE));
+    }
+    push_relative_button_flags(&mut inputs, down & REL_BTN_ALL, false);
+    if wheel != 0 {
+        inputs.push(mouse_in(0, 0, wheel as u32, MOUSE_WHEEL));
+    }
+    push_relative_button_flags(&mut inputs, up & REL_BTN_ALL, true);
+    inputs
+}
+
+pub fn inject_relative_stream(
+    dx: i32,
+    dy: i32,
+    down: u8,
+    up: u8,
+    wheel: i32,
+    release_all: bool,
+    log: &Arc<AgentLog>,
+) -> Result<(), String> {
+    let inputs = build_relative_stream_inputs(dx, dy, down, up, wheel, release_all);
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let diagnostics = DesktopCallLog { log, id: "rel_mouse", started: Instant::now() };
+    ensure_dpi_aware(&diagnostics);
+    send_inputs(&inputs, &diagnostics, if release_all { "agent_desktop_send_release" } else { "agent_desktop_send_input" })?;
+    crate::gpu_direct_capture::notify_input_activity();
+    Ok(())
+}
+
 fn mouse_click(call: &CallParams, count: i32, abort: &AtomicBool, diagnostics: &DesktopCallLog<'_>) -> Frame {
     let (_, _, sw, sh) = match get_bounds() { Ok(b) => b, Err(e) => return fail_reply(&call.id, e) };
     if let Err(e) = check_point(call.x, call.y, sw, sh) { return fail_reply(&call.id, e); }
@@ -914,5 +1128,157 @@ mod tests {
             assert!(raw.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
             assert!(raw.ends_with(&[0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]));
         }
+    }
+
+    fn relative_call(dx: i32, dy: i32, steps: i32, step_delay_ms: i32, button: &str) -> CallParams {
+        CallParams {
+            id: "rel1".to_string(), op: "move_relative".to_string(), x: dx, y: dy, end_x: 0, end_y: 0,
+            width: 0, height: 0, max_width: 0, delta: steps, scancode: 0, extended: false,
+            hold_ms: step_delay_ms, button: button.to_string(), key: String::new(), text: String::new(),
+        }
+    }
+
+    fn mouse_event_tuple(input: &NativeInput) -> (u32, i32, i32, u32) {
+        let mi = unsafe { input.u.mi };
+        (input.input_type, mi.dx, mi.dy, mi.dw_flags)
+    }
+
+    #[test]
+    fn relative_move_auto_chunks_and_preserves_exact_total_delta() {
+        let small = resolve_relative_plan(&relative_call(50, -30, 0, -1, "")).unwrap();
+        assert_eq!((small.steps, small.step_delay_ms, small.button), (1, 0, None));
+
+        let medium = resolve_relative_plan(&relative_call(350, -120, 0, -1, "")).unwrap();
+        assert_eq!((medium.steps, medium.step_delay_ms, medium.button), (4, 10, None));
+
+        let max_delta = resolve_relative_plan(&relative_call(20_000, -20_000, 0, -1, "")).unwrap();
+        assert_eq!((max_delta.steps, max_delta.step_delay_ms), (100, 10));
+
+        for (dx, dy, steps) in [(10, -7, 3), (-1, 0, 2), (350, -120, 4), (5, -5, 10), (-20_000, 19_999, 100)] {
+            let deltas = distribute_relative_steps(dx, dy, steps);
+            assert_eq!(deltas.len(), steps);
+            let sum_x: i32 = deltas.iter().map(|(x, _)| *x).sum();
+            let sum_y: i32 = deltas.iter().map(|(_, y)| *y).sum();
+            assert_eq!((sum_x, sum_y), (dx, dy));
+        }
+    }
+
+    #[test]
+    fn relative_move_uses_pure_relative_flags_without_button_by_default() {
+        let plan = resolve_relative_plan(&relative_call(10, -7, 3, 0, "")).unwrap();
+        let abort = AtomicBool::new(false);
+        let mut sent = Vec::new();
+        run_relative_move(&plan, &abort, |inputs, stage| {
+            assert_eq!(inputs.len(), 1);
+            sent.push((mouse_event_tuple(&inputs[0]), stage));
+            Ok(())
+        }).unwrap();
+
+        assert_eq!(sent.len(), 3);
+        let mut total_x = 0;
+        let mut total_y = 0;
+        for ((kind, dx, dy, flags), stage) in sent {
+            assert_eq!(kind, INPUT_MOUSE);
+            assert_eq!(flags, MOUSE_MOVE);
+            assert_eq!(flags & MOUSE_ABS_DESK, 0);
+            assert_eq!(stage, "agent_desktop_send_input");
+            total_x += dx;
+            total_y += dy;
+        }
+        assert_eq!((total_x, total_y), (10, -7));
+    }
+
+    #[test]
+    fn relative_move_holds_and_releases_optional_button_even_on_error_or_abort() {
+        let plan = resolve_relative_plan(&relative_call(20, 0, 2, 0, "right")).unwrap();
+        let abort = AtomicBool::new(false);
+        let mut events = Vec::new();
+        run_relative_move(&plan, &abort, |inputs, stage| {
+            events.push((mouse_event_tuple(&inputs[0]), stage));
+            Ok(())
+        }).unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0], ((INPUT_MOUSE, 0, 0, MOUSE_RIGHT_DOWN), "agent_desktop_send_input"));
+        assert_eq!(events[1], ((INPUT_MOUSE, 10, 0, MOUSE_MOVE), "agent_desktop_send_input"));
+        assert_eq!(events[2], ((INPUT_MOUSE, 10, 0, MOUSE_MOVE), "agent_desktop_send_input"));
+        assert_eq!(events[3], ((INPUT_MOUSE, 0, 0, MOUSE_RIGHT_UP), "agent_desktop_send_release"));
+
+        let left_plan = resolve_relative_plan(&relative_call(30, 0, 3, 0, "left")).unwrap();
+        let mut error_events = Vec::new();
+        let err = run_relative_move(&left_plan, &abort, |inputs, stage| {
+            let ev = mouse_event_tuple(&inputs[0]);
+            error_events.push((ev, stage));
+            if error_events.len() == 3 {
+                Err("injected send failure".to_string())
+            } else {
+                Ok(())
+            }
+        }).unwrap_err();
+        assert_eq!(err, "injected send failure");
+        assert_eq!(error_events.last(), Some(&((INPUT_MOUSE, 0, 0, MOUSE_LEFT_UP), "agent_desktop_send_release")));
+
+        let mid_plan = resolve_relative_plan(&relative_call(40, 0, 4, 0, "middle")).unwrap();
+        let abort_flag = AtomicBool::new(false);
+        let mut abort_events = Vec::new();
+        let abort_err = run_relative_move(&mid_plan, &abort_flag, |inputs, stage| {
+            let ev = mouse_event_tuple(&inputs[0]);
+            abort_events.push((ev, stage));
+            if abort_events.len() == 2 {
+                abort_flag.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        }).unwrap_err();
+        assert_eq!(abort_err, "相对移动已中止并松开");
+        assert_eq!(abort_events.len(), 3);
+        assert_eq!(abort_events[2], ((INPUT_MOUSE, 0, 0, MOUSE_MIDDLE_UP), "agent_desktop_send_release"));
+    }
+
+    #[test]
+    fn relative_move_rejects_invalid_parameters() {
+        for bad in [
+            relative_call(0, 0, 0, 0, ""),
+            relative_call(20_001, 0, 1, 0, ""),
+            relative_call(i32::MIN, 0, 1, 0, ""),
+            relative_call(10, 0, -1, 0, ""),
+            relative_call(10, 0, 101, 0, ""),
+            relative_call(10, 0, 1, -2, ""),
+            relative_call(10, 0, 1, 201, ""),
+            relative_call(10, 0, 100, 100, ""),
+            relative_call(10, 0, 1, 0, "x1"),
+        ] {
+            assert!(resolve_relative_plan(&bad).is_err(), "expected rejection for {bad:?}");
+        }
+        let abort = AtomicBool::new(false);
+        let path = std::env::temp_dir().join(format!("yomori-desktop-rel-{}-{}.log", std::process::id(), now_ms()));
+        let log = Arc::new(AgentLog::for_test(path.clone()));
+        let reply = execute(relative_call(0, 0, 0, 0, ""), &abort, &log);
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(reply, Frame::McpReply { ok: false, .. }));
+    }
+
+    #[test]
+    fn relative_stream_builds_pure_relative_moves_buttons_wheel_and_release_all() {
+        assert!(build_relative_stream_inputs(0, 0, 0, 0, 0, false).is_empty());
+
+        let mixed = build_relative_stream_inputs(25_000, -25_000, REL_BTN_LEFT | REL_BTN_X1, REL_BTN_RIGHT | REL_BTN_X2, -120, false);
+        assert_eq!(mixed.len(), 6);
+        let unpack = |input: &NativeInput| {
+            let mi = unsafe { input.u.mi };
+            (input.input_type, mi.dx, mi.dy, mi.mouse_data, mi.dw_flags)
+        };
+        assert_eq!(unpack(&mixed[0]), (INPUT_MOUSE, REL_STREAM_MAX_DELTA, -REL_STREAM_MAX_DELTA, 0, MOUSE_MOVE));
+        assert_eq!(unpack(&mixed[1]), (INPUT_MOUSE, 0, 0, 0, MOUSE_LEFT_DOWN));
+        assert_eq!(unpack(&mixed[2]), (INPUT_MOUSE, 0, 0, XBUTTON1, MOUSE_XDOWN));
+        assert_eq!(unpack(&mixed[3]), (INPUT_MOUSE, 0, 0, (-120i32) as u32, MOUSE_WHEEL));
+        assert_eq!(unpack(&mixed[4]), (INPUT_MOUSE, 0, 0, 0, MOUSE_RIGHT_UP));
+        assert_eq!(unpack(&mixed[5]), (INPUT_MOUSE, 0, 0, XBUTTON2, MOUSE_XUP));
+
+        let released = build_relative_stream_inputs(99, 99, REL_BTN_LEFT, 0, 120, true);
+        assert_eq!(released.len(), 5);
+        assert_eq!(unpack(&released[0]), (INPUT_MOUSE, 0, 0, 0, MOUSE_LEFT_UP));
+        assert_eq!(unpack(&released[1]), (INPUT_MOUSE, 0, 0, 0, MOUSE_RIGHT_UP));
+        assert_eq!(unpack(&released[2]), (INPUT_MOUSE, 0, 0, 0, MOUSE_MIDDLE_UP));
+        assert_eq!(unpack(&released[3]), (INPUT_MOUSE, 0, 0, XBUTTON1, MOUSE_XUP));
+        assert_eq!(unpack(&released[4]), (INPUT_MOUSE, 0, 0, XBUTTON2, MOUSE_XUP));
     }
 }

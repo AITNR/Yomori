@@ -76,6 +76,7 @@ public sealed partial class MstscaxCaptureView : UserControl
     public string ChannelId => _channelId;
 
     public event EventHandler? FullScreenToggleRequested;
+    public event EventHandler? RelativeMouseToggleRequested;
 
     private static MainViewModel VM => App.ViewModel;
 
@@ -183,6 +184,7 @@ public sealed partial class MstscaxCaptureView : UserControl
     /// <summary>解绑并停止呈现（连接保留）。</summary>
     public void Detach()
     {
+        RelativeMouseController.Instance.ExitIfChannel(_channelId, null);
         if (_session is not null)
         {
             ReleaseRemoteInput();
@@ -438,6 +440,12 @@ public sealed partial class MstscaxCaptureView : UserControl
         {
             e.Handled = true;
             if (!e.KeyStatus.WasKeyDown) toggle(this, EventArgs.Empty);
+            return;
+        }
+        if (e.Key == VirtualKey.F9 && RelativeMouseToggleRequested is { } relToggle)
+        {
+            e.Handled = true;
+            if (!e.KeyStatus.WasKeyDown) relToggle(this, EventArgs.Empty);
             return;
         }
 

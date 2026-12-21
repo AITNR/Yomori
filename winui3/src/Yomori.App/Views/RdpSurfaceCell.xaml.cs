@@ -9,6 +9,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Shapes;
+using Yomori.Models;
 using Yomori.Services;
 using Yomori.ViewModels;
 
@@ -88,6 +89,7 @@ public sealed partial class RdpSurfaceCell : UserControl
         _compactChrome = compact;
         var chrome = compact ? Visibility.Collapsed : Visibility.Visible;
         PopOutButton.Visibility = chrome;
+        RelativeMouseButton.Visibility = chrome;
         LockButton.Visibility = ShowFullScreenButton ? Visibility.Visible : chrome;
 
         // 紧凑态会改变状态文字的写法（缩略格只留连接状态，丢掉了「· 代理离线」）。
@@ -117,7 +119,9 @@ public sealed partial class RdpSurfaceCell : UserControl
 
         if (!_compactChrome)
         {
-            return baseText;
+            return RelativeMouseController.Instance.IsActiveFor(_channelId)
+                ? $"{baseText} · 相对鼠标(F9退)"
+                : baseText;
         }
 
         var sep = baseText.IndexOf(" · ", StringComparison.Ordinal);
@@ -206,6 +210,7 @@ public sealed partial class RdpSurfaceCell : UserControl
     // （2026-10-27 21:47，RdpChannelPage 的 1Hz 定时器 → RefreshSurface → UpdateChrome）
     // 文案没变就不要再设，既省掉每秒几次的对象重建，也避开那条路径。
     private string? _muteTip;
+    private string? _relativeMouseTip;
     private string? _lockTip;
     private string? _fullScreenTip;
 
@@ -230,10 +235,23 @@ public sealed partial class RdpSurfaceCell : UserControl
 
         // 画面上的 F11 全屏请求 —— 带上本格通道 id，页面才知道该全屏哪一路
         SurfaceView.FullScreenToggleRequested += (_, _) => FullScreenRequested?.Invoke(this, _channelId);
+        SurfaceView.RelativeMouseToggleRequested += (_, _) => ToggleRelativeMouse();
+        MstscaxCaptureSurface.RelativeMouseToggleRequested += (_, _) => ToggleRelativeMouse();
 
         // 锁定状态由画面控件自己维护（它才知道有没有卡住的键要放）；
         // 这里只需要跟着刷新按钮文案。
-        SurfaceView.InputLockChanged += (_, locked) => ApplyLockChrome(locked);
+        SurfaceView.InputLockChanged += (_, locked) =>
+        {
+            ApplyLockChrome(locked);
+            ApplyRelativeMouseChrome(IsSurfaceConnectedForRelativeMouse());
+        };
+
+        Loaded += (_, _) => RelativeMouseController.Instance.ActiveChannelChanged += OnRelativeMouseStateChanged;
+        Unloaded += (_, _) =>
+        {
+            RelativeMouseController.Instance.ActiveChannelChanged -= OnRelativeMouseStateChanged;
+            RelativeMouseController.Instance.ExitIfChannel(_channelId, null);
+        };
     }
 
     // ---------------- M3：槽位交换把手 ----------------
@@ -271,10 +289,11 @@ public sealed partial class RdpSurfaceCell : UserControl
         PromoteButton.TabIndex = start;
         PopOutButton.TabIndex = start + 1;
         MuteButton.TabIndex = start + 2;
-        LockButton.TabIndex = start + 3;
-        FullScreenButton.TabIndex = start + 4;
-        DisconnectButton.TabIndex = start + 5;
-        SwapGripHost.TabIndex = start + 6;
+        RelativeMouseButton.TabIndex = start + 3;
+        LockButton.TabIndex = start + 4;
+        FullScreenButton.TabIndex = start + 5;
+        DisconnectButton.TabIndex = start + 6;
+        SwapGripHost.TabIndex = start + 7;
     }
 
     private void UpdateSwapGrip()
@@ -641,6 +660,7 @@ public sealed partial class RdpSurfaceCell : UserControl
             ? Visibility.Visible : Visibility.Collapsed;
 
         ApplyLockChrome(locked);
+        ApplyRelativeMouseChrome(connected);
 
         // 弹窗过渡的模糊底图跟着一起刷（每次界面刷新都会调到这里）
         UpdateDialogBlur();
@@ -772,6 +792,10 @@ public sealed partial class RdpSurfaceCell : UserControl
 
         // RdpView 的锁不分通道（一个格子一个 RdpView），每次按当前值刷一遍即可。
         SurfaceView.IsLayoutInputLocked = locked;
+        if (locked)
+        {
+            RelativeMouseController.Instance.ExitIfChannel(_channelId, "画格切换为缩略视图，已自动退出相对鼠标模式");
+        }
 
         if (!changed && !channelChanged)
         {
@@ -797,7 +821,12 @@ public sealed partial class RdpSurfaceCell : UserControl
     /// <summary>把本格分配给某条通道（只设身份与标题，不碰画面）。</summary>
     public void Assign(string channelId, string displayName)
     {
-        _channelId = channelId ?? string.Empty;
+        var next = channelId ?? string.Empty;
+        if (!string.Equals(_channelId, next, StringComparison.OrdinalIgnoreCase))
+        {
+            RelativeMouseController.Instance.ExitIfChannel(_channelId, null);
+        }
+        _channelId = next;
         TitleText.Text = displayName;
         TopBar.Visibility = _channelId.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -817,6 +846,7 @@ public sealed partial class RdpSurfaceCell : UserControl
 
         if (client is null)
         {
+            RelativeMouseController.Instance.ExitIfChannel(_channelId, null);
             SurfaceView.DetachClient();
         }
         else
@@ -862,6 +892,7 @@ public sealed partial class RdpSurfaceCell : UserControl
         SurfaceView.IsInputLocked = hasClient && VM.IsSurfaceInputLocked(_channelId);
         ApplyLockChrome(SurfaceView.IsInputLocked);
         ApplyMuteChrome(hasClient && VM.IsSurfaceMuted(_channelId));
+        ApplyRelativeMouseChrome(hasClient);
 
         StateText.Text = ComposeStateText(VM.SurfaceStateText(_channelId));
 
@@ -957,6 +988,76 @@ public sealed partial class RdpSurfaceCell : UserControl
         VM.SetSurfaceInputLocked(_channelId, SurfaceView.IsInputLocked);
     }
 
+    private void OnRelativeMouseClicked(object sender, RoutedEventArgs e) => ToggleRelativeMouse();
+
+    private void ToggleRelativeMouse()
+    {
+        if (_channelId.Length == 0 || _layoutInputLocked || !IsSurfaceConnectedForRelativeMouse())
+        {
+            return;
+        }
+        if (App.MainWindow is not { } mainWindow)
+        {
+            return;
+        }
+
+        var targetHwnd = mainWindow.NativeHandle;
+        RelativeMouseController.Instance.Toggle(
+            _channelId,
+            targetHwnd,
+            DispatcherQueue,
+            canStayActive: () => !_layoutInputLocked && _channelId.Length > 0 && IsSurfaceConnectedForRelativeMouse(),
+            beforeEnter: () =>
+            {
+                if (_mstscaxCaptureMode) MstscaxCaptureSurface.ReleaseRemoteInput();
+                else if (!_mstscaxMode) SurfaceView.ReleaseStuckButtons();
+            },
+            onEntered: () =>
+            {
+                if (_mstscaxCaptureMode) MstscaxCaptureSurface.Focus(FocusState.Programmatic);
+                else if (!_mstscaxMode) SurfaceView.Focus(FocusState.Programmatic);
+            },
+            getClipRect: () => RelativeMouseController.TryGetElementScreenRect(ActiveSurfaceElement(), targetHwnd));
+    }
+
+    private FrameworkElement ActiveSurfaceElement() =>
+        _mstscaxCaptureMode ? MstscaxCaptureSurface : (_mstscaxMode ? MstscaxAnchor : SurfaceView);
+
+    private bool IsSurfaceConnectedForRelativeMouse()
+    {
+        if (_channelId.Length == 0) return false;
+        if (IsMstscaxFamily) return VM.MstscaxState(_channelId) == MstscaxSurfaceState.Connected;
+        return _client is { State: RdpClientState.Connected };
+    }
+
+    private void OnRelativeMouseStateChanged(object? sender, string? activeChannel)
+    {
+        ApplyRelativeMouseChrome(IsSurfaceConnectedForRelativeMouse());
+        if (_stateTextBase.Length > 0)
+        {
+            StateText.Text = ComposeStateText(_stateTextBase);
+        }
+    }
+
+    private void ApplyRelativeMouseChrome(bool connected)
+    {
+        var locked = _layoutInputLocked || VM.IsSurfaceInputLocked(_channelId);
+        var active = connected && !locked && RelativeMouseController.Instance.IsActiveFor(_channelId);
+        var supports = connected && VM.TryGetAgentServer(_channelId) is { IsOnline: true, SupportsRelativeMouse: true };
+
+        RelativeMouseButton.IsEnabled = connected && !locked;
+        RelativeMouseButton.Background = active ? AccentTint : null;
+        RelativeMouseButton.Foreground = active ? AccentFg : NormalFg;
+        RelativeMouseButton.BorderBrush = active ? AccentBorder : null;
+
+        var tip = active
+            ? "相对鼠标模式已开启（3D 锁视角）：按 F9 或 Ctrl+Alt 退出，失焦自动解除"
+            : (supports
+                ? "开启相对鼠标模式（3D 锁视角，F9 切换 / Ctrl+Alt 退出）"
+                : $"相对鼠标模式（3D 锁视角）：需通道代理升级至 Rust {AgentSessionServer.MinimumRelativeMouseVersion}+ 并重连");
+        SetTipIfChanged(ref _relativeMouseTip, RelativeMouseButton, tip);
+    }
+
     /// <summary>
     /// 按锁定状态切图标（开锁 ↔ 闭锁）并给生效态加淡强调色底。
     /// 不换 AccentButtonStyle：那个样式会把底色和图标一起染成强调色，
@@ -1018,6 +1119,7 @@ public sealed partial class RdpSurfaceCell : UserControl
         // 两态按钮的「未生效」那一态也在这里兜住，
         // 这样即使 Apply*Chrome 还没跑过（首帧）颜色也是对的。
         MuteButton.Foreground = NormalFg;
+        RelativeMouseButton.Foreground = NormalFg;
         LockButton.Foreground = NormalFg;
         FullScreenButton.Foreground = NormalFg;
     }

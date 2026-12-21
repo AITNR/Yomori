@@ -13,6 +13,7 @@ namespace Yomori.Views;
 /// </summary>
 internal sealed class MstscaxFullScreenCoordinator : IDisposable
 {
+    private const int VkF9 = 0x78;
     private const int VkF11 = 0x7A;
 
     /// <summary>全局唯一的「当前全屏者」。页面被导航重建后新实例也能把旧的全屏收掉。</summary>
@@ -77,6 +78,7 @@ internal sealed class MstscaxFullScreenCoordinator : IDisposable
         }
 
         _diagnosticId = diagnosticId ?? Guid.NewGuid().ToString("N")[..12];
+        RelativeMouseController.Instance.Exit(null);
         // 同一时刻只允许一个全屏：换一条通道再点全屏时，先把前一个收掉
         if (s_active is { } other && !ReferenceEquals(other, this))
         {
@@ -114,7 +116,11 @@ internal sealed class MstscaxFullScreenCoordinator : IDisposable
         _overlay = overlay;
         _surface = shown ? surface : null;
         _overlayShown = shown;
-        overlay.Deactivated += ReleaseKeys;
+        overlay.Deactivated += () =>
+        {
+            RelativeMouseController.Instance.ExitIfWindow(overlay.Hwnd, null);
+            ReleaseKeys();
+        };
         overlay.CloseRequested += QueueExit;
         IsFullScreen = true;
         s_active = this;
@@ -140,6 +146,10 @@ internal sealed class MstscaxFullScreenCoordinator : IDisposable
         _exitQueued = false;
 
         // 钩子纪律：先摘钩子，再动窗口
+        if (_overlay is { } activeOverlay)
+        {
+            RelativeMouseController.Instance.ExitIfWindow(activeOverlay.Hwnd, null);
+        }
         var hadKeyboardHook = _kbdHook?.Active == true;
         _kbdHook?.Remove();
         ReleaseKeys();
@@ -174,6 +184,24 @@ internal sealed class MstscaxFullScreenCoordinator : IDisposable
         {
             if (isDown) QueueExit();
             return _exitQueued;
+        }
+        if (virtualKey == VkF9)
+        {
+            if (isDown && _diagnosticId is { Length: > 0 } channelId && App.MainWindow is { } main)
+            {
+                main.DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (!IsFullScreen || !ReferenceEquals(overlay, _overlay)) return;
+                    if (_surface is not { State: MstscaxSurfaceState.Connected, InputEnabled: true }) return;
+                    RelativeMouseController.Instance.Toggle(
+                        channelId,
+                        overlay.Hwnd,
+                        main.DispatcherQueue,
+                        canStayActive: () => IsFullScreen && ReferenceEquals(overlay, _overlay) &&
+                            _surface is { State: MstscaxSurfaceState.Connected, InputEnabled: true });
+                });
+            }
+            return true;
         }
 
         if (_surface is not { State: MstscaxSurfaceState.Connected, InputEnabled: true } surface) return false;

@@ -91,6 +91,7 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
         }
 
         // 同一时刻只允许一个全屏窗口：换一条通道再点全屏时，先把前一个收掉
+        RelativeMouseController.Instance.Exit(null);
         if (s_active is not null && !ReferenceEquals(s_active, this))
         {
             s_active.Exit();
@@ -137,6 +138,7 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
         {
             if (args.WindowActivationState == WindowActivationState.Deactivated)
             {
+                RelativeMouseController.Instance.ExitIfWindow(window.Handle, null);
                 hook.Remove();
                 ReleaseInput(window.View);
             }
@@ -153,6 +155,7 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
             stopFollowingLock();
             client.Disconnected -= OnDisconnected;
             window.View.FullScreenToggleRequested -= OnFullScreenViewToggleRequested;
+            RunStep("rdp-fullscreen.exit-rel-mouse", () => RelativeMouseController.Instance.ExitIfWindow(window.Handle, null), client.DiagnosticChannelId);
             RunStep("rdp-fullscreen.remove-hook", hook.Remove, client.DiagnosticChannelId);
             _kbdHook = null;
             RunStep("rdp-fullscreen.release-input", () => ReleaseInput(window.View), client.DiagnosticChannelId);
@@ -201,6 +204,10 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
         }
 
         // 钩子纪律：先摘钩子，再关窗。反过来的话关窗那几毫秒里本地键盘会失灵
+        if (_fullWindow is { } closingWindow)
+        {
+            RelativeMouseController.Instance.ExitIfWindow(closingWindow.Handle, null);
+        }
         var hadKeyboardHook = _kbdHook?.Active == true;
         _kbdHook?.Remove();
         try { _fullWindow?.Close(); }
@@ -256,6 +263,27 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
             }
 
             return _exitQueued;
+        }
+
+        // F9（0x78）：全屏下直接开启/切换相对鼠标模式（3D 锁视角）
+        if (virtualKey == 0x78)
+        {
+            if (isDown)
+            {
+                window.DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (!ReferenceEquals(_fullWindow, window) || !IsFullScreen || view.IsInputLocked) return;
+                    var channelId = view.InputDiagnosticChannelId;
+                    if (string.IsNullOrEmpty(channelId)) return;
+                    RelativeMouseController.Instance.Toggle(
+                        channelId,
+                        window.Handle,
+                        window.DispatcherQueue,
+                        canStayActive: () => ReferenceEquals(_fullWindow, window) && IsFullScreen && !view.IsInputLocked,
+                        beforeEnter: view.ReleaseStuckButtons);
+                });
+            }
+            return true;
         }
 
         // 其余键：走与页面内 KeyDown 同一张映射表，转投远端

@@ -213,6 +213,7 @@ public sealed partial class MainWindow : Window
             _passthroughFailures.End(recovered: false);
             _bellAnimationFailures.End(recovered: false);
             RunWindowCleanup("window.dispose-mcp", () => App.McpServer?.Dispose(), correlation);
+            RunWindowCleanup("window.dispose-rel-mouse", RelativeMouseController.Instance.Dispose, correlation);
             RunWindowCleanup("window.close-mstscax-capture", MstscaxCaptureWindow.CloseAll, correlation);
             RunWindowCleanup("window.dispose-working-set-trim", VM.DisposeWorkingSetTrim, correlation);
             RunWindowCleanup("window.dispose-embedded-client", VM.DisposeEmbedClient, correlation);
@@ -1059,6 +1060,8 @@ public sealed partial class MainWindow : Window
 
         // 先退掉 mstscax 的全屏：主窗口带着 FullScreen presenter 弹确认框，
         // 对话框会显示异常 —— 用户看到的就是「点了关闭没反应」。
+        try { RelativeMouseController.Instance.Exit(null); }
+        catch (Exception error) { FailureLog.Write("window.close-exit-rel-mouse", error); }
         try { MstscaxFullScreenCoordinator.ExitActive(); }
         catch (Exception error) { FailureLog.Write("window.close-exit-fullscreen", error); }
 

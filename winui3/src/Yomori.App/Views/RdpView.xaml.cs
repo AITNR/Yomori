@@ -290,6 +290,9 @@ namespace Yomori.Views
         /// <summary>全屏切换请求（F11）。由页面/宿主决定是否进入全屏。</summary>
         public event EventHandler? FullScreenToggleRequested;
 
+        /// <summary>相对鼠标切换请求（F9）。由页面/宿主决定是否进入或退出相对鼠标模式。</summary>
+        public event EventHandler? RelativeMouseToggleRequested;
+
         /// <summary>诊断日志出口（页面注入 VM.AppendLog）。</summary>
         public Action<string>? DiagnosticLog;
 
@@ -718,6 +721,7 @@ namespace Yomori.Views
                 // 锁定瞬间把「按下的键」补一个释放，免得远端卡键（拖拽中的鼠标同理）
                 if (value)
                 {
+                    RelativeMouseController.Instance.ExitIfChannel(_client?.DiagnosticChannelId, "画面输入已锁定，已自动退出相对鼠标模式");
                     ReleaseStuckButtons();
                 }
 
@@ -1860,6 +1864,16 @@ namespace Yomori.Views
             {
                 e.Handled = true;
                 FullScreenToggleRequested?.Invoke(this, EventArgs.Empty);
+                return;
+            }
+            // F9：相对鼠标模式切换（3D 锁视角）
+            if ((ulong)e.Key == 0x78)
+            {
+                e.Handled = true;
+                if (!e.KeyStatus.WasKeyDown)
+                {
+                    RelativeMouseToggleRequested?.Invoke(this, EventArgs.Empty);
+                }
                 return;
             }
             if (!InputForwardingEnabled)

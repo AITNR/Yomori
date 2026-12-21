@@ -6,6 +6,7 @@
 // WinUI 3 不允许把可视树元素跨窗口移动，所以"弹出" ≠ 搬运控件，而是第二个渲染器接管。
 // 区别只在于这里不设全屏、不装键盘钩子（那是"全屏操作"才需要的）。
 using Microsoft.UI.Xaml;
+using Yomori.Models;
 using Yomori.Services;
 
 namespace Yomori.Views
@@ -24,10 +25,31 @@ namespace Yomori.Views
 
             // 默认给一个能看清整屏又不铺满的尺寸；用户可自由缩放 / 并排
             AppWindow.Resize(new Windows.Graphics.SizeInt32(1024, 640));
+            var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
             View.SetIndependentWindow(true);
+            View.RelativeMouseToggleRequested += (_, _) =>
+            {
+                if (View.IsInputLocked || hwnd == IntPtr.Zero) return;
+                RelativeMouseController.Instance.Toggle(
+                    channelId,
+                    hwnd,
+                    DispatcherQueue,
+                    canStayActive: () => !View.IsInputLocked && client.State == RdpClientState.Connected,
+                    beforeEnter: View.ReleaseStuckButtons,
+                    onEntered: () => View.Focus(FocusState.Programmatic),
+                    getClipRect: () => RelativeMouseController.TryGetElementScreenRect(View, hwnd));
+            };
+            Activated += (_, args) =>
+            {
+                if (args.WindowActivationState == WindowActivationState.Deactivated)
+                {
+                    RelativeMouseController.Instance.ExitIfWindow(hwnd, null);
+                }
+            };
             var stopFollowingLock = View.FollowManualInputLock(channelId);
             Closed += (_, _) =>
             {
+                RelativeMouseController.Instance.ExitIfWindow(hwnd, null);
                 stopFollowingLock();
                 View.SetIndependentWindow(false);
             };

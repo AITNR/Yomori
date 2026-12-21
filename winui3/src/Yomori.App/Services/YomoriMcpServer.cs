@@ -22,7 +22,7 @@ public sealed partial class YomoriMcpServer : IDisposable
     private const string ServerInstructions =
         "Yomori 多会话远程桌面与自动化任务控制服务（全面放权模式）。" +
         "仅单通道在线/配置时可省略 channel；yomori_screenshot 自适应优先走 GPU 显存直连返回 1:1 物理像素 PNG（不经过 FreeRDP 压缩），" +
-        "本地视觉程序如需零拷贝高速连续显存帧请使用 yomori_frames；yomori_input 坐标与截图一致，按键支持直观键名（Esc、Enter、Space、F8、Ctrl+C），文本输入用 action=\"type\"。" +
+        "本地视觉程序如需零拷贝高速连续显存帧请使用 yomori_frames；yomori_input 绝对坐标与截图一致，3D 视角旋转用 action=\"move_relative\" + dx/dy，按键支持直观键名（Esc、Enter、Space、F8、Ctrl+C），文本输入用 action=\"type\"。" +
         "yomori_tasks 以及 yomori_config 的 tasks/subtasks 只操作旧版队列；日历任务库与排期使用 yomori_config 的 task_library/calendar，MCP 不会切换日历模式。";
 
     private static readonly string[] SupportedProtocols = { "2025-06-18", "2025-03-26", "2024-11-05" };
@@ -49,8 +49,8 @@ public sealed partial class YomoriMcpServer : IDisposable
             """{"type":"object","properties":{"action":{"enum":["open","acquire","release","close","pipe_open","pipe_status","pipe_close"]},"channel_id":{"type":"string"},"scope":{"enum":["channel","window"]},"process_exe":{"type":"string"},"adapter_luid":{"type":"string","description":"可选有符号十进制显卡 LUID，用于开启独立窗口流"},"access":{"enum":["observe","control"]},"window_ref":{"type":"string"},"format":{"enum":["d3d11","bgra8"]},"for_input":{"type":"boolean"},"stream":{"type":"string"},"after_seq":{"type":"integer","minimum":0},"after_input_sequence":{"type":"integer","minimum":1},"diagnostics":{"type":"boolean"},"source_seq":{"type":"integer","minimum":1},"timeout_ms":{"type":"integer","minimum":1,"maximum":5000},"client_pid":{"type":"integer","minimum":1,"description":"pipe_open 时传入本机读者进程 PID"},"window":{"type":"object","description":"pipe_open 时传入目标窗口对象 {channel_id, process_exe, adapter_luid, window_ref}"}},"required":["action"],"additionalProperties":false}""",
             readOnly: false, destructive: false, idempotent: false),
         Tool("yomori_input", "执行无状态键鼠与文本输入",
-            "向已连接通道执行原子桌面输入：click / double_click / move / drag / wheel / key / type。按键支持键名（Esc、Enter、F8、Ctrl+C）；文本输入用 action=\"type\" + text。",
-            """{"type":"object","properties":{"channel":{"type":"string","description":"通道名、用户名或 ID；单通道在线时可省略"},"action":{"type":"string","enum":["click","double_click","move","drag","wheel","key","type"],"description":"输入类型"},"x":{"type":"integer","minimum":0,"description":"目标横坐标（鼠标类动作必填）"},"y":{"type":"integer","minimum":0,"description":"目标纵坐标（鼠标类动作必填）"},"end_x":{"type":"integer","minimum":0,"description":"拖拽终点横坐标（drag 必填）"},"end_y":{"type":"integer","minimum":0,"description":"拖拽终点纵坐标（drag 必填）"},"delta":{"type":"integer","minimum":-24,"maximum":24,"description":"滚轮格数（正数向上滚，负数向下滚）"},"key":{"type":"string","description":"键名或组合键，如 Esc、Enter、Space、F8、Up、Ctrl+C"},"text":{"type":"string","maxLength":2000,"description":"action=\"type\" 时输入的中英文文本"},"scancode":{"type":"integer","minimum":1,"maximum":255,"description":"可选硬件扫描码兜底"},"extended":{"type":"boolean","description":"扫描码扩展键标志"},"hold_ms":{"type":"integer","minimum":0,"maximum":6000,"description":"按住或拖拽持续毫秒数"},"button":{"type":"string","enum":["left","right","middle"],"description":"鼠标按键，默认 left"}},"required":["action"],"additionalProperties":false}""",
+            "向已连接通道执行原子桌面输入：click / double_click / move / move_relative / drag / wheel / key / type。3D 锁光标视角旋转用 action=\"move_relative\" + dx/dy（可选 steps、step_delay_ms、button）；按键支持键名（Esc、Enter、F8、Ctrl+C）；文本输入用 action=\"type\" + text。",
+            """{"type":"object","properties":{"channel":{"type":"string","description":"通道名、用户名或 ID；单通道在线时可省略"},"action":{"type":"string","enum":["click","double_click","move","move_relative","drag","wheel","key","type"],"description":"输入类型"},"x":{"type":"integer","minimum":0,"description":"目标横坐标（绝对鼠标动作必填）"},"y":{"type":"integer","minimum":0,"description":"目标纵坐标（绝对鼠标动作必填）"},"dx":{"type":"integer","minimum":-20000,"maximum":20000,"description":"相对水平位移像素（move_relative 使用，正数向右、负数向左，默认 0；dx 与 dy 至少一项非零）"},"dy":{"type":"integer","minimum":-20000,"maximum":20000,"description":"相对垂直位移像素（move_relative 使用，正数向下、负数向上，默认 0；dx 与 dy 至少一项非零）"},"steps":{"type":"integer","minimum":1,"maximum":100,"description":"move_relative 分段次数（1–100）；省略时按每段 ≤100 像素自动分段"},"step_delay_ms":{"type":"integer","minimum":0,"maximum":200,"description":"move_relative 每段间隔毫秒（0–200）；省略时多段默认 10、单段默认 0"},"end_x":{"type":"integer","minimum":0,"description":"拖拽终点横坐标（drag 必填）"},"end_y":{"type":"integer","minimum":0,"description":"拖拽终点纵坐标（drag 必填）"},"delta":{"type":"integer","minimum":-24,"maximum":24,"description":"滚轮格数（正数向上滚，负数向下滚）"},"key":{"type":"string","description":"键名或组合键，如 Esc、Enter、Space、F8、Up、Ctrl+C"},"text":{"type":"string","maxLength":2000,"description":"action=\"type\" 时输入的中英文文本"},"scancode":{"type":"integer","minimum":1,"maximum":255,"description":"可选硬件扫描码兜底"},"extended":{"type":"boolean","description":"扫描码扩展键标志"},"hold_ms":{"type":"integer","minimum":0,"maximum":6000,"description":"按住或拖拽持续毫秒数"},"button":{"type":"string","enum":["left","right","middle"],"description":"鼠标按键：click/double_click/drag 默认 left；move_relative 省略时不按键，显式传入时按住移动后自动释放"}},"required":["action"],"additionalProperties":false}""",
             readOnly: false, destructive: false, idempotent: false),
         Tool("yomori_window", "枚举或激活通道窗口",
             "list 枚举副会话可见窗口（可选按 process_exe 筛选）；activate 置前指定进程窗口；restore 恢复最小化窗口。",
@@ -559,16 +559,58 @@ public sealed partial class YomoriMcpServer : IDisposable
     {
         var action = (args.Action ?? string.Empty).Trim().ToLowerInvariant();
         if (action == "key_press") action = "key";
-        if (action is not ("click" or "double_click" or "move" or "drag" or "wheel" or "key" or "type"))
+        if (action is not ("click" or "double_click" or "move" or "move_relative" or "drag" or "wheel" or "key" or "type"))
             return Err($"不支持的输入动作：{args.Action}");
 
         var (endX, endY) = (args.EndX ?? args.ToX, args.EndY ?? args.ToY);
+        int relDx = 0, relDy = 0, relSteps = 0, relStepDelayMs = 0;
+        var relButton = "";
         if (action is "click" or "double_click" or "move" or "drag" or "wheel")
         {
             if (args.X is null || args.Y is null) return Err($"{action} 需要提供目标像素坐标 x 和 y");
             if (action == "drag" && (endX is null || endY is null)) return Err("drag 需要提供终点像素坐标 end_x 和 end_y");
             if (action == "wheel" && (args.Delta is null or 0 || Math.Abs(args.Delta.Value) > 24))
                 return Err("wheel 需要提供 [-24, 24] 内的非零整数 delta（正数向上滚，负数向下滚）");
+        }
+        else if (action == "move_relative")
+        {
+            if (args.Dx is null && args.Dy is null)
+                return Err("move_relative 需要提供相对位移 dx 或 dy");
+            relDx = args.Dx ?? 0;
+            relDy = args.Dy ?? 0;
+            if (relDx == 0 && relDy == 0)
+                return Err("move_relative 的 dx 和 dy 不能同时为 0");
+            if (relDx is < -20_000 or > 20_000 || relDy is < -20_000 or > 20_000)
+                return Err("move_relative 的 dx 和 dy 须在 [-20000, 20000] 之间");
+            if (args.Steps is { } requestedSteps)
+            {
+                if (requestedSteps is < 1 or > 100)
+                    return Err("move_relative 的 steps 须在 1 到 100 之间");
+                relSteps = requestedSteps;
+            }
+            else
+            {
+                var peak = Math.Max(Math.Abs(relDx), Math.Abs(relDy));
+                relSteps = Math.Clamp((peak + 99) / 100, 1, 100);
+            }
+            if (args.StepDelayMs is { } requestedDelay)
+            {
+                if (requestedDelay is < 0 or > 200)
+                    return Err("move_relative 的 step_delay_ms 须在 0 到 200 毫秒之间");
+                relStepDelayMs = requestedDelay;
+            }
+            else
+            {
+                relStepDelayMs = relSteps > 1 ? 10 : 0;
+            }
+            if ((relSteps - 1) * relStepDelayMs > 6000)
+                return Err("move_relative 总分段间隔超过 6000 毫秒上限，请减小 steps 或 step_delay_ms");
+            if (!string.IsNullOrWhiteSpace(args.Button))
+            {
+                relButton = args.Button.Trim().ToLowerInvariant();
+                if (relButton is not ("left" or "right" or "middle"))
+                    return Err($"move_relative 不支持的鼠标键：{args.Button}");
+            }
         }
         else if (action == "key" && string.IsNullOrWhiteSpace(args.Key) && (args.Scancode is null or <= 0 or > 255))
             return Err("key 需要提供键名（如 Esc/Enter/F8/Ctrl+C）或 1–255 的 scancode");
@@ -579,22 +621,36 @@ public sealed partial class YomoriMcpServer : IDisposable
         if (ch is null) return Err(err);
         if (ch.Server is not { IsOnline: true }) return Err($"通道「{ch.Name}」未连接或会话代理离线");
         if (!ch.Server.SupportsMcpDesktop) return Err($"通道「{ch.Name}」会话代理需升级至 Rust 3.1.0+（当前 {ch.AgentImpl} {ch.AgentVersion}），请在设置页重新部署会话代理");
+        if (action == "move_relative" && !ch.Server.SupportsRelativeMouse)
+            return Err($"通道「{ch.Name}」的 move_relative 需要 Rust {AgentSessionServer.MinimumRelativeMouseVersion}+ 会话代理（当前 {ch.AgentImpl} {ch.AgentVersion}），请通过 yomori_config(agent_deploy) 或设置页重新部署并重连会话代理");
 
         await _inputGate.WaitAsync().ConfigureAwait(false);
         try
         {
+            var isRelative = action == "move_relative";
             var call = new McpCallFrame
             {
-                Op = action, X = args.X ?? 0, Y = args.Y ?? 0, EndX = endX ?? 0, EndY = endY ?? 0,
-                Delta = args.Delta ?? 0, Key = args.Key ?? "", Text = args.Text ?? "",
-                Scancode = args.Scancode ?? 0, Extended = args.Extended ?? false,
-                HoldMs = args.HoldMs ?? 0, Button = args.Button ?? "left",
+                Op = action,
+                X = isRelative ? relDx : (args.X ?? 0),
+                Y = isRelative ? relDy : (args.Y ?? 0),
+                EndX = endX ?? 0,
+                EndY = endY ?? 0,
+                Delta = isRelative ? relSteps : (args.Delta ?? 0),
+                Key = args.Key ?? "",
+                Text = args.Text ?? "",
+                Scancode = args.Scancode ?? 0,
+                Extended = args.Extended ?? false,
+                HoldMs = isRelative ? relStepDelayMs : (args.HoldMs ?? 0),
+                Button = isRelative ? relButton : (args.Button ?? "left"),
             };
-            var timeoutMs = Math.Clamp(call.HoldMs, 0, 6000) + (action == "type" ? Math.Min(15_000, call.Text.Length * 15 + 5000) : 5000);
+            var timeoutMs = isRelative
+                ? Math.Clamp((relSteps - 1) * relStepDelayMs, 0, 6000) + 5000
+                : Math.Clamp(call.HoldMs, 0, 6000) + (action == "type" ? Math.Min(15_000, call.Text.Length * 15 + 5000) : 5000);
             var reply = await ch.Server.CallMcpAsync(call, TimeSpan.FromMilliseconds(timeoutMs), CancellationToken.None).ConfigureAwait(false);
-            return reply.Ok
-                ? Ok(new { channelId = ch.Id, channelName = ch.Name, action, dispatched = true, desktopSize = new[] { reply.SourceWidth, reply.SourceHeight }, executedAtMs = reply.CapturedAtMs })
-                : Err(string.IsNullOrEmpty(reply.Error) ? $"输入失败：{action}" : reply.Error);
+            if (!reply.Ok) return Err(string.IsNullOrEmpty(reply.Error) ? $"输入失败：{action}" : reply.Error);
+            return isRelative
+                ? Ok(new { channelId = ch.Id, channelName = ch.Name, action, dispatched = true, dx = relDx, dy = relDy, steps = relSteps, stepDelayMs = relStepDelayMs, button = string.IsNullOrEmpty(relButton) ? (string?)null : relButton, desktopSize = new[] { reply.SourceWidth, reply.SourceHeight }, executedAtMs = reply.CapturedAtMs })
+                : Ok(new { channelId = ch.Id, channelName = ch.Name, action, dispatched = true, desktopSize = new[] { reply.SourceWidth, reply.SourceHeight }, executedAtMs = reply.CapturedAtMs });
         }
         finally { _inputGate.Release(); }
     }
@@ -812,6 +868,10 @@ public sealed partial class YomoriMcpServer : IDisposable
         [JsonPropertyName("action")] public string? Action { get; init; }
         [JsonPropertyName("x")] public int? X { get; init; }
         [JsonPropertyName("y")] public int? Y { get; init; }
+        [JsonPropertyName("dx")] public int? Dx { get; init; }
+        [JsonPropertyName("dy")] public int? Dy { get; init; }
+        [JsonPropertyName("steps")] public int? Steps { get; init; }
+        [JsonPropertyName("step_delay_ms")] public int? StepDelayMs { get; init; }
         [JsonPropertyName("end_x")] public int? EndX { get; init; }
         [JsonPropertyName("end_y")] public int? EndY { get; init; }
         [JsonPropertyName("to_x")] public int? ToX { get; init; }

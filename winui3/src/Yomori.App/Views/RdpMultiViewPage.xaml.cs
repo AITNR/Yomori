@@ -290,6 +290,7 @@ public sealed partial class RdpMultiViewPage : Page
     {
         if (!_pageAlive) return;
         _pageAlive = false;
+        RelativeMouseController.Instance.Exit(null);
         lock (_freezeCacheFailures)
         {
             Interlocked.Increment(ref _freezeCacheGeneration);

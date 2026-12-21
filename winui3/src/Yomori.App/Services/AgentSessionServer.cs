@@ -704,7 +704,50 @@ public sealed partial class AgentSessionServer : IDisposable
     }
 
     private const string WindowCaptureCapability = "window_capture_v1";
+    internal const string MinimumRelativeMouseVersion = "3.2.20";
     public bool SupportsMcpDesktop => _session is { IsFresh: true, SupportsMcpDesktop: true };
+    public bool SupportsRelativeMouse => _session is { IsFresh: true } session &&
+        string.Equals(session.Implementation, "rust", StringComparison.OrdinalIgnoreCase) &&
+        AgentVersionInfo.IsAtLeast(session.Version, MinimumRelativeMouseVersion);
+
+    public bool SendRelativeMouse(int dx, int dy, int downMask = 0, int upMask = 0, int wheel = 0, bool releaseAll = false)
+    {
+        if (_session is not { IsFresh: true } session ||
+            !string.Equals(session.Implementation, "rust", StringComparison.OrdinalIgnoreCase) ||
+            !AgentVersionInfo.IsAtLeast(session.Version, MinimumRelativeMouseVersion))
+        {
+            return false;
+        }
+
+        dx = Math.Clamp(dx, -10_000, 10_000);
+        dy = Math.Clamp(dy, -10_000, 10_000);
+        wheel = Math.Clamp(wheel, -2_880, 2_880);
+        downMask &= 0x1F;
+        upMask &= 0x1F;
+        if (!releaseAll && dx == 0 && dy == 0 && downMask == 0 && upMask == 0 && wheel == 0)
+        {
+            return true;
+        }
+
+        try
+        {
+            session.Send(new RelMouseFrame
+            {
+                Dx = releaseAll ? 0 : dx,
+                Dy = releaseAll ? 0 : dy,
+                Down = releaseAll ? 0 : downMask,
+                Up = releaseAll ? 0 : upMask,
+                Wheel = releaseAll ? 0 : wheel,
+                ReleaseAll = releaseAll,
+            });
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+            FailureLog.Write("agent-server.send-rel-mouse", ex, session.Id, session.Pid, FailureLog.Level.Warning);
+            return false;
+        }
+    }
 
     public Task<McpReplyFrame> CallMcpAsync(McpCallFrame call, TimeSpan timeout, CancellationToken cancellation)
     {

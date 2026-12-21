@@ -49,6 +49,7 @@ pub struct CandidateProcess {
 
 fn is_zero(value: &u64) -> bool { *value == 0 }
 fn is_zero_i32(value: &i32) -> bool { *value == 0 }
+fn is_zero_u8(value: &u8) -> bool { *value == 0 }
 fn is_false(value: &bool) -> bool { !*value }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -352,6 +353,23 @@ pub enum Frame {
         #[serde(rename = "frameTimingUs", default, skip_serializing_if = "Option::is_none")]
         frame_timing_us: Option<[Option<u64>; 5]>,
     },
+    #[serde(rename = "rel_mouse")]
+    RelMouse {
+        #[serde(default)]
+        id: String,
+        #[serde(default, skip_serializing_if = "is_zero_i32")]
+        dx: i32,
+        #[serde(default, skip_serializing_if = "is_zero_i32")]
+        dy: i32,
+        #[serde(default, skip_serializing_if = "is_zero_i32")]
+        wheel: i32,
+        #[serde(default, skip_serializing_if = "is_zero_u8")]
+        down: u8,
+        #[serde(default, skip_serializing_if = "is_zero_u8")]
+        up: u8,
+        #[serde(rename = "releaseAll", default, skip_serializing_if = "is_false")]
+        release_all: bool,
+    },
     MasData {
         #[serde(default)]
         id: String,
@@ -553,6 +571,7 @@ impl Frame {
             | Frame::Bye { id, .. }
             | Frame::McpCall { id, .. }
             | Frame::McpReply { id, .. }
+            | Frame::RelMouse { id, .. }
             | Frame::MasData { id, .. }
             | Frame::MasAck { id, .. }
             | Frame::MasReady { id, .. }
@@ -633,6 +652,28 @@ mod tests {
             let value: Value = serde_json::from_str(&parse_line(&call).unwrap().to_line().unwrap()).unwrap();
             assert!(value.get("windowInput").is_none());
         }
+        let relative = r#"{"type":"mcp_call","id":"c4","op":"move_relative","x":-320,"y":45,"delta":4,"holdMs":10,"button":"right"}"#;
+        let frame = parse_line(relative).unwrap();
+        assert!(matches!(&frame, Frame::McpCall { op, x: -320, y: 45, delta: 4, hold_ms: 10, button, .. }
+            if op == "move_relative" && button == "right"));
+        let value: Value = serde_json::from_str(&frame.to_line().unwrap()).unwrap();
+        assert_eq!(
+            (value["op"].as_str(), value["x"].as_i64(), value["y"].as_i64(), value["delta"].as_i64(), value["holdMs"].as_i64(), value["button"].as_str()),
+            (Some("move_relative"), Some(-320), Some(45), Some(4), Some(10), Some("right"))
+        );
+        let stream_move = r#"{"type":"rel_mouse","id":"","dx":-18,"dy":7}"#;
+        let frame = parse_line(stream_move).unwrap();
+        assert!(matches!(&frame, Frame::RelMouse { dx: -18, dy: 7, wheel: 0, down: 0, up: 0, release_all: false, .. }));
+        assert_eq!(frame.to_line().unwrap(), stream_move);
+        let stream_release = r#"{"type":"rel_mouse","id":"","wheel":-120,"down":1,"up":2,"releaseAll":true}"#;
+        let frame = parse_line(stream_release).unwrap();
+        assert!(matches!(&frame, Frame::RelMouse { dx: 0, dy: 0, wheel: -120, down: 1, up: 2, release_all: true, .. }));
+        let value: Value = serde_json::from_str(&frame.to_line().unwrap()).unwrap();
+        assert_eq!(
+            (value["type"].as_str(), value["wheel"].as_i64(), value["down"].as_u64(), value["up"].as_u64(), value["releaseAll"].as_bool()),
+            (Some("rel_mouse"), Some(-120), Some(1), Some(2), Some(true))
+        );
+        assert!(value.get("dx").is_none() && value.get("dy").is_none());
     }
 
     #[test]

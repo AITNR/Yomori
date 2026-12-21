@@ -8,6 +8,7 @@
   <ItemGroup>
     <Compile Include="..\..\src\Yomori.App\Services\AgentProtocol.cs" Link="Production\AgentProtocol.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentSessionServer.cs" Link="Production\AgentSessionServer.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\RelativeMouseCoalescer.cs" Link="Production\RelativeMouseCoalescer.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\MasRemoteTransport.cs" Link="Production\MasRemoteTransport.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\MasRemoteDownloads.cs" Link="Production\MasRemoteDownloads.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\MasComponentTransport.cs" Link="Production\MasComponentTransport.cs" />
