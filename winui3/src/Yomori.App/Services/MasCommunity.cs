@@ -562,7 +562,7 @@ internal static partial class MasCommunity
             pluginAsset,
             record.Module,
             record.ScriptType,
-            supportsExecution: true,
+            SupportsExecution: true,
             record.License,
             record.Source.Length > 0 ? record.Source : record.WheelUrl,
             record.Repository,
@@ -590,10 +590,10 @@ internal static partial class MasCommunity
         return true;
     }
 
-    internal static MasComponents.Package? FindInstalledLatest(string? package)
+    internal static MasComponents.Package? FindInstalledLatest(string? packageName)
     {
         string normalized;
-        try { normalized = NormalizePackageName(package); }
+        try { normalized = NormalizePackageName(packageName); }
         catch (InvalidDataException) { return null; }
         MasCommunityRecord? best = null;
         var bestAt = DateTimeOffset.MinValue;
@@ -607,8 +607,8 @@ internal static partial class MasCommunity
                 bestAt = at;
             }
         }
-        if (best is null || !TryBuildPackage(best, out var package, out _)) return null;
-        return package;
+        if (best is null || !TryBuildPackage(best, out var installed, out _)) return null;
+        return installed;
     }
 
     internal static bool TryFindInstalled(string packageName, string? wheelHash,
