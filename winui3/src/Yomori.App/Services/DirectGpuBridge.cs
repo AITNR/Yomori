@@ -84,6 +84,8 @@ public sealed class DirectGpuBridge : IDisposable
     private DirectGpuReadiness? _readiness;
     private DirectGpuRecovery? _recovery;
     private Task<bool>? _legacyRecoveryProbe;
+    private readonly DirectGpuDesktopWait _desktopWait = new();
+    private Task<(bool IsWaiting, bool SecureDesktop)>? _legacyDesktopWaitProbe;
     private bool _hasPresented;
     private (AgentSessionServer Server, string Generation, string StartRequest)? _publisher;
     private int _disposed;
@@ -297,6 +299,8 @@ public sealed class DirectGpuBridge : IDisposable
             {
                 _fatal = true;
                 _readiness?.Cancel();
+                _desktopWait.Reset();
+                _legacyDesktopWaitProbe = null;
                 _fatalError = reason;
                 _statusMessage = $"显存直传失败：{reason}";
                 shouldLog = true;
@@ -457,6 +461,8 @@ public sealed class DirectGpuBridge : IDisposable
             _boundHeight = renderer.RemoteHeight;
             _warmupVerified = false;
             _legacyRecoveryProbe = null;
+            _desktopWait.Reset();
+            _legacyDesktopWaitProbe = null;
             textureGeneration = _gpuSharedGeneration = Interlocked.Increment(ref _nextGpuSharedGeneration);
             _startupDeadline = now + StartupTimeoutMs;
             _statusMessage = recovery is not null ? "显存直传恢复中：正在换绑共享纹理…"
@@ -683,6 +689,7 @@ public sealed class DirectGpuBridge : IDisposable
                 if (!rebindRequired)
                 {
                     if (shared || !_warmupVerified || !IsBoundRenderer(renderer) ||
+                        (flags & DirectGpuControlBlock.FlagGpuDesktopWaiting) != 0 ||
                         AgentVersionInfo.IsAtLeast(origin.Server.AgentVersion, RecoveryAgentVersion))
                     {
                         _legacyRecoveryProbe = null;
@@ -697,6 +704,8 @@ public sealed class DirectGpuBridge : IDisposable
                     if (!_legacyRecoveryProbe.GetAwaiter().GetResult()) return null;
                 }
                 _legacyRecoveryProbe = null;
+                _desktopWait.Reset();
+                _legacyDesktopWaitProbe = null;
                 origin.Cancel();
                 _recovery = new DirectGpuRecovery(origin, now, ctrl.PublishedSeq);
             }
@@ -741,6 +750,123 @@ public sealed class DirectGpuBridge : IDisposable
             CancellationToken.None).ConfigureAwait(false);
         return reply.Ok && binding.Current && binding.IsLegacyWriteTimeout(control, reply.Data);
     });
+
+    private static Task<(bool IsWaiting, bool SecureDesktop)> ProbeLegacyDesktopWait(DirectGpuReadiness binding, string control) => Task.Run(async () =>
+    {
+        try
+        {
+            var call = new McpCallFrame { Op = "gpu_direct_status" };
+            var reply = await binding.Server.CallMcpAsync(binding.Generation, call, TimeSpan.FromSeconds(2),
+                CancellationToken.None).ConfigureAwait(false);
+            if (!reply.Ok || !binding.Current) return (false, false);
+            return binding.TryClassifyTransientDesktopWait(control, reply.Data, out var secureDesktop)
+                ? (true, secureDesktop)
+                : (false, false);
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("direct-gpu.probe-desktop-wait", error, level: FailureLog.Level.Warning,
+                localOnly: true, coalesce: true);
+            return (false, false);
+        }
+    });
+
+    private bool ObserveDesktopWaitOnUi(DirectGpuControlBlock ctrl, uint flags, bool heartbeatFresh, long nowTick)
+    {
+        var connected = _client.State == RdpClientState.Connected;
+        var seq = ctrl.PublishedSeq;
+        DirectGpuWaitKind? logKind = null;
+        string? status = null;
+        bool shouldWait;
+
+        lock (_gate)
+        {
+            var binding = _readiness;
+            var connectionCurrent = binding is { Current: true } && ReferenceEquals(_serverProvider(), binding.Server);
+            var nativeFlagsSupported = binding is not null && DirectGpuDesktopWait.SupportsNativeFlags(binding.Server.AgentVersion);
+
+            var disposition = _desktopWait.EvaluateNative(
+                connected,
+                heartbeatFresh,
+                connectionCurrent,
+                flags,
+                nativeFlagsSupported,
+                nowTick,
+                seq,
+                out var stateChanged);
+
+            if (disposition == DirectGpuWaitDisposition.FailOffline)
+            {
+                _legacyDesktopWaitProbe = null;
+                return false;
+            }
+
+            if (disposition == DirectGpuWaitDisposition.Wait)
+            {
+                _legacyDesktopWaitProbe = null;
+                if (stateChanged)
+                    logKind = _desktopWait.Kind;
+                status = _desktopWait.StatusMessage;
+                shouldWait = true;
+            }
+            else if (binding is null)
+            {
+                _desktopWait.Reset();
+                _legacyDesktopWaitProbe = null;
+                return false;
+            }
+            else
+            {
+                if (_legacyDesktopWaitProbe is { IsCompleted: true } completed)
+                {
+                    _legacyDesktopWaitProbe = null;
+                    var (isWaiting, secureDesktop) = completed.GetAwaiter().GetResult();
+                    _desktopWait.RecordLegacyProbeResult(nowTick, isWaiting, secureDesktop);
+                    if (!isWaiting)
+                    {
+                        _desktopWait.Reset();
+                        return false;
+                    }
+                }
+
+                if (_legacyDesktopWaitProbe is null && _desktopWait.ShouldProbeLegacy(nowTick))
+                {
+                    _legacyDesktopWaitProbe = ProbeLegacyDesktopWait(binding, ctrl.MappingName);
+                }
+
+                if (_desktopWait.HasValidLegacyConfirmation(nowTick, out var legacyKind))
+                {
+                    if (_desktopWait.Enter(legacyKind, nowTick, seq))
+                        logKind = legacyKind;
+                    status = _desktopWait.StatusMessage;
+                    shouldWait = true;
+                }
+                else if (_legacyDesktopWaitProbe is not null)
+                {
+                    status = "显存直传恢复中：正在确认副会话桌面状态…";
+                    shouldWait = true;
+                }
+                else
+                {
+                    _desktopWait.Reset();
+                    return false;
+                }
+            }
+        }
+
+        if (logKind is { } transition)
+            LogDesktopWaitTransition(transition, seq);
+        if (status is not null)
+            Volatile.Write(ref _statusMessage, status);
+        return shouldWait;
+    }
+
+    private void LogDesktopWaitTransition(DirectGpuWaitKind kind, ulong seq)
+    {
+        _log?.Invoke(kind == DirectGpuWaitKind.SecureDesktop
+            ? $"[direct-gpu] 远端进入 UAC 或锁屏安全桌面，暂停显存直传并保持连接等待自动恢复（seq={seq}）。"
+            : $"[direct-gpu] 远端桌面变化或正在重建 WGC，暂停显存直传并等待自动恢复（seq={seq}）。");
+    }
 
     private void FailRecovery(RdpD3DRenderer renderer, DirectGpuRecovery recovery, string stage, string reason)
     {
@@ -830,10 +956,20 @@ public sealed class DirectGpuBridge : IDisposable
             return DirectTickOutcome.Fatal;
         }
 
-        if (recovery is null && !_warmupVerified && Environment.TickCount64 >= _startupDeadline)
+        var nowTick = Environment.TickCount64;
+        var heartbeatFresh = HasFreshProducer(ctrl);
+        var nativeWaitKind = DirectGpuDesktopWait.KindFromFlags(flags);
+        if (recovery is null && !_warmupVerified)
         {
-            FailFatal(renderer, "first-visible-frame-timeout", $"等待首个非黑直呈帧超时（{StartupTimeoutMs / 1000} 秒，WGC 重建 {_wgcResetCount} 次）");
-            return DirectTickOutcome.Fatal;
+            if (_hasPresented && heartbeatFresh && nativeWaitKind != DirectGpuWaitKind.None)
+            {
+                _startupDeadline = nowTick + StartupTimeoutMs;
+            }
+            else if (nowTick >= _startupDeadline)
+            {
+                FailFatal(renderer, "first-visible-frame-timeout", $"等待首个非黑直呈帧超时（{StartupTimeoutMs / 1000} 秒，WGC 重建 {_wgcResetCount} 次）");
+                return DirectTickOutcome.Fatal;
+            }
         }
 
         var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -853,12 +989,36 @@ public sealed class DirectGpuBridge : IDisposable
         {
             if (_warmupVerified)
             {
+                if (ObserveDesktopWaitOnUi(ctrl, flags, heartbeatFresh, nowTick))
+                {
+                    return DirectTickOutcome.Starting;
+                }
                 FailFatal(renderer, "publisher-offline", $"副会话显存代理离线或心跳超时（online={ctrl.ProducerOnline}, gpuActive={ctrl.IsGpuSharedActive}）");
                 return DirectTickOutcome.Fatal;
             }
-            Volatile.Write(ref _statusMessage, "显存直传初始化中：等待副会话共享显存生产者就绪…");
+            if (nativeWaitKind == DirectGpuWaitKind.SecureDesktop)
+            {
+                Volatile.Write(ref _statusMessage, "显存直传初始化中：远端处于 UAC 或锁屏安全桌面，等待返回交互桌面…");
+            }
+            else
+            {
+                Volatile.Write(ref _statusMessage, "显存直传初始化中：等待副会话共享显存生产者就绪…");
+            }
             return DirectTickOutcome.Starting;
         }
+
+        string? desktopWaitStatus = null;
+        lock (_gate)
+        {
+            _legacyDesktopWaitProbe = null;
+            if (_desktopWait.Active)
+            {
+                _desktopWait.MarkProducerReady();
+                desktopWaitStatus = _desktopWait.StatusMessage;
+            }
+        }
+        if (desktopWaitStatus is not null)
+            Volatile.Write(ref _statusMessage, desktopWaitStatus);
 
         DirectBgraSpanConsumer? warmup = null;
         int nonBlack = -1;
@@ -892,11 +1052,25 @@ public sealed class DirectGpuBridge : IDisposable
                 Volatile.Write(ref _statusMessage,
                     $"显存直传初始化中：等待非黑桌面帧（非黑采样 {nonBlack}/16，WGC 重建 {_wgcResetCount}/{MaxStaleWgcResets}）…");
             }
-            return _warmupVerified ? DirectTickOutcome.KeepLastFrame : DirectTickOutcome.Starting;
+            bool desktopWaitActive;
+            lock (_gate) { desktopWaitActive = _desktopWait.Active; }
+            return _warmupVerified && !desktopWaitActive ? DirectTickOutcome.KeepLastFrame : DirectTickOutcome.Starting;
         }
 
         stall?.NoteDirectPresent();
         _hasPresented = true;
+        bool desktopWaitCompleted;
+        long desktopWaitMs;
+        ulong desktopWaitSeq;
+        lock (_gate)
+        {
+            desktopWaitCompleted = _desktopWait.CompleteOnPresent(nowTick, ctrl.PublishedSeq, out desktopWaitMs, out desktopWaitSeq);
+        }
+        if (desktopWaitCompleted)
+        {
+            Volatile.Write(ref _statusMessage, "显存直传已就绪");
+            _log?.Invoke($"[direct-gpu] 远端交互桌面已恢复，显存直传重新出帧（耗时={desktopWaitMs}ms，seq={desktopWaitSeq}->{ctrl.PublishedSeq}）。");
+        }
         if (recovery is not null)
         {
             lock (_gate) { _recovery = null; }
@@ -1042,11 +1216,15 @@ public sealed class DirectGpuBridge : IDisposable
         DirectGpuControlBlock? ctrl;
         RdpD3DRenderer? renderer = null;
         DirectGpuRecovery? recovery;
+        bool wasDesktopWaiting;
         lock (_gate)
         {
             recovery = _recovery;
             _recovery = null;
             _legacyRecoveryProbe = null;
+            wasDesktopWaiting = _desktopWait.Active;
+            _desktopWait.Reset();
+            _legacyDesktopWaitProbe = null;
             _readiness?.Cancel();
             _readiness = null;
             ctrl = _ctrl;
@@ -1059,6 +1237,8 @@ public sealed class DirectGpuBridge : IDisposable
         }
         if (recovery is not null)
             _log?.Invoke($"[direct-gpu] 连接关闭，已取消显存直传恢复（代理代际={recovery.Origin.Generation}，纹理代际={_gpuSharedGeneration}，尝试={recovery.Attempts}，耗时={Environment.TickCount64 - recovery.Started}ms，seq={recovery.OriginalSequence}）。");
+        if (wasDesktopWaiting)
+            _log?.Invoke("[direct-gpu] 连接关闭，已结束显存直传桌面等待。");
         renderer?.ReleaseSharedTexture();
         ctrl?.Dispose();
     }
