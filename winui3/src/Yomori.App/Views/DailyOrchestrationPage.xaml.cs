@@ -254,7 +254,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
 
     private static (int Channels, int Scripts) CountSlots(IEnumerable<CalendarSlot>? slots)
     {
-        var list = (slots ?? new()).Where(slot => slot is not null).ToList();
+        var list = (slots ?? Array.Empty<CalendarSlot>()).Where(slot => slot is not null).ToList();
         var enabledQueues = list.SelectMany(slot => slot.Queues ?? new())
             .Where(queue => queue is not null && queue.Enabled).ToList();
         var channels = enabledQueues.Select(queue => TaskScopePlanner.NormalizeId(queue.ChannelId))
