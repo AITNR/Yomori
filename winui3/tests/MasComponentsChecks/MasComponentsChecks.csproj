@@ -8,6 +8,8 @@
   <ItemGroup>
     <Compile Include="../../src/Yomori.App/Services/MasComponents.cs" Link="MasComponents.cs" />
     <Compile Include="../../src/Yomori.App/Services/MasCatalog.cs" Link="MasCatalog.cs" />
+    <Compile Include="../../src/Yomori.App/Services/MasCatalog.Releases.cs" Link="MasCatalog.Releases.cs" />
+    <Compile Include="../../src/Yomori.App/Services/MasReleaseVersion.cs" Link="MasReleaseVersion.cs" />
     <Compile Include="../../src/Yomori.App/Models/MasProfile.cs" Link="MasProfile.cs" />
     <Compile Include="../../src/Yomori.App/Services/MasHostSchema.cs" Link="MasHostSchema.cs" />
     <Compile Include="../../src/Yomori.App/Models/TaskConfig.cs" Link="TaskConfig.cs" />

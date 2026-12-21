@@ -30,6 +30,42 @@ void Check(bool condition, string name)
     Console.WriteLine($"PASS {name}");
 }
 
+var releaseChoices = MasReleaseVersion.Latest(new[]
+{
+    "0.1.1", "0.1.9", "0.1.10", "1.0.0b1", "1.0.0b10", "1.0.0rc1", "999.0.dev1", "not-a-release",
+});
+Check(releaseChoices == ("0.1.10", "1.0.0rc1"), "stable and preview use distinct PEP 440 ordering without a runtime");
+Check(MasReleaseVersion.Latest(new[] { "2!1.0", "1!7.1", "2!1.0.post1", "2!1.0.post0" }).Stable ==
+    "2!1.0.post1", "epoch, release padding and post revisions are ordered");
+Check(MasReleaseVersion.Latest(new[] { "1.0.1-alpha9", "1.0.1beta", "1.0.1c2", "1.0.1rc1" }).Preview ==
+    "1.0.1c2", "normalized alpha beta and candidate alternatives compare by phase");
+Check(MasReleaseVersion.Latest(new[] { "1.0.0b1", "1.0.0.dev2" }).Stable is null,
+    "a preview is never substituted for a missing stable version");
+Check(MasReleaseVersion.Channel("1.0.0b1.dev2") == "dev" && MasReleaseVersion.Channel("bogus") == "unknown",
+    "dev builds and malformed versions are not opted into the preview channel");
+
+var listing = new MasListing("auto-mas-maaend-adapter", "MaaEnd", "0.1.1", "", "", "", "", "", "", "脚本", "")
+    { FromUpstream = true, UpstreamPluginId = "maaend_adapter" };
+const string PreviewMetadata = """
+{"info":{"name":"Auto_Mas.MaaEnd-Adapter","version":"1.0.0b1","keywords":"auto-mas-plugin, auto-mas-id:maaend_adapter",
+"requires_dist":["auto-mas-core==5.10.0b2.dev6","auto-mas-maafw-interface==0.5.0"]},
+"urls":[{"yanked":false,"packagetype":"bdist_wheel","url":"https://must-not-be-read.invalid/plugin.whl"}]}
+""";
+MasListing? MatchPreview(string json)
+{
+    using var doc = JsonDocument.Parse(json);
+    return MasCatalog.MatchRelease(doc.RootElement, listing, listing.Package, "1.0.0b1");
+}
+Check(MatchPreview(PreviewMetadata) is { Version: "1.0.0b1" } preview &&
+    preview.UpstreamRequirements.Contains("auto-mas-maafw-interface==0.5.0"),
+    "candidate metadata is version-specific and package identity is normalized");
+Check(MatchPreview(PreviewMetadata.Replace("id:maaend_adapter", "id:replacement")) is null,
+    "a different plugin identity cannot replace a card");
+Check(MatchPreview(PreviewMetadata.Replace("1.0.0b1", "1.0.0b2")) is null,
+    "metadata of another release cannot represent the requested version");
+Check(MatchPreview(PreviewMetadata.Replace("\"yanked\":false", "\"yanked\":true")) is null,
+    "a withdrawn wheel cannot represent a channel candidate");
+
 async Task ThrowsAsync<T>(Func<Task> action, string name) where T : Exception
 {
     try

@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Yomori.Helpers;
 using Yomori.Models;
 using Yomori.Services;
@@ -15,6 +16,8 @@ public sealed partial class TaskWorkspacePage
 {
     private string _filter = "all";
     private Button? _listSwitch;
+    private Button? _newTaskButton;
+    private MenuFlyout? _newTaskMenu;
     private TaskDefinition? Selected => _library.Document.Library.FirstOrDefault(x => x.Id == _library.SelectedId);
 
     private void ArrangeLibrary()
@@ -39,7 +42,18 @@ public sealed partial class TaskWorkspacePage
         });
         Actions.Children.Add(_listSwitch);
         if (_returnTo != null) Actions.Children.Add(Command("返回编排", ReturnToCalendar, "\uE72B"));
-        Actions.Children.Add(ActionButton("新建任务", NewTaskAsync, "\uE710", primary: true));
+        var menu = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
+        _newTaskMenu = menu;
+        var native = new MenuFlyoutItem { Text = "Yomori 适配" };
+        var mas = new MenuFlyoutItem { Text = "MAS 插件中心" };
+        native.Click += (_, _) => QueueNewTask(menu, false);
+        mas.Click += (_, _) => QueueNewTask(menu, true);
+        menu.Items.Add(native);
+        menu.Items.Add(mas);
+        _newTaskButton = ActionButton("新建任务", () => { ShowNewTaskMenu(); return Task.CompletedTask; },
+            "\uE710", primary: true);
+        _newTaskButton.Content = Row(Glyph("\uE710", 14), Label("新建任务"), Glyph("\uE70D", 10));
+        Actions.Children.Add(_newTaskButton);
         ArrangeLibrary();
         RenderList();
         ShowOverview();
@@ -226,11 +240,34 @@ public sealed partial class TaskWorkspacePage
         if (open) DispatcherQueue.TryEnqueue(() => OpenGroup("script", "启动与完成判断"));
     }
 
-    private async Task NewTaskAsync()
+    private void QueueNewTask(MenuFlyout menu, bool mas)
+    {
+        void AfterMenuClosed(object? sender, object args)
+        {
+            menu.Closed -= AfterMenuClosed;
+            if (_page == LibraryTag && ReferenceEquals(_newTaskMenu, menu))
+                DispatcherQueue.TryEnqueue(async () =>
+                {
+                    if (_page == LibraryTag && ReferenceEquals(_newTaskMenu, menu))
+                        await RunAsync(() => NewTaskAsync(mas));
+                });
+        }
+
+        if (menu.IsOpen) menu.Closed += AfterMenuClosed;
+        else AfterMenuClosed(menu, EventArgs.Empty);
+    }
+
+    private void ShowNewTaskMenu()
+    {
+        if (_page == LibraryTag && _newTaskButton is { XamlRoot: not null } anchor)
+            _newTaskMenu?.ShowAt(anchor);
+    }
+
+    private async Task NewTaskAsync(bool mas)
     {
         if (!await LeaveLibraryAsync()) return;
         if (VM.IsRunning || !VM.CanEdit) { Inform("暂时无法创建", "请先等待运行结束。"); return; }
-        await _form.AddLibraryTaskAsync();
+        await _form.AddLibraryTaskAsync(mas);
     }
 
     private async void OnEnvironment(object sender, RoutedEventArgs e) => await RunAsync(ChooseEnvironmentAsync);

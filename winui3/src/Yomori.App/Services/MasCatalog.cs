@@ -52,7 +52,7 @@ internal sealed record MasListing(
                 return string.Join("\n", lines);
             }
             if (!string.Equals(component.Version, Version, StringComparison.Ordinal))
-                lines.Add($"目录版本 {Version}；受信清单版本 {component.Version}，安装按受信清单版本执行。");
+                lines.Add($"目录版本 {Version}；受信清单版本 {component.Version}；两者不一致时不会用该安装包替代所选版本。");
             else if (component.ScriptType.Length > 0)
                 lines.Add($"受信清单版本 {component.Version}（{component.ScriptType} · {component.Module}）");
             else
@@ -96,7 +96,7 @@ internal sealed record MasListing(
     };
 }
 
-internal static class MasCatalog
+internal static partial class MasCatalog
 {
     private const string Url = "https://data.auto-mas.top/api/v1/files/auto-mas/Client/plugins/download";
     private const int Limit = 8 * 1024 * 1024;
@@ -114,7 +114,7 @@ internal static class MasCatalog
             : string.IsNullOrEmpty(MasComponents.SdkVersion) ? "由本机构建清单固定" : "auto-mas-core " + MasComponents.SdkVersion,
         package.License, "AUTO-MAS Team",
         package.Repository.Length > 0 ? package.Repository : package.Source, string.Empty,
-        BundledCategory(package), string.Empty)).ToArray();
+        BundledCategory(package), string.Empty) { UpstreamPluginId = package.PluginId }).ToArray();
 
     internal static string PrivilegeLabel(MasComponents.Package component) =>
         component.InheritAdmin ? "沿用当前管理员权限" : "普通权限";
@@ -335,7 +335,8 @@ internal static class MasCatalog
         }
     }
 
-    internal sealed record UpstreamDecision(bool UpdateAvailable, string SdkState, string? InstalledVersion);
+    internal sealed record UpstreamDecision(bool UpdateAvailable, string SdkState, string? InstalledVersion,
+        string Channel, string InstalledComparison);
 
     /// <summary>
     /// One bounded read-only batch per market refresh. Results are presentation only;
@@ -345,7 +346,7 @@ internal static class MasCatalog
         MasListing[] listings, CancellationToken cancellation)
     {
         var empty = new Dictionary<string, UpstreamDecision>(StringComparer.OrdinalIgnoreCase);
-        if (!listings.Any(row => row.FromUpstream && row.UpstreamPluginId.Length > 0)) return empty;
+        if (!listings.Any(row => row.UpstreamPluginId.Length > 0)) return empty;
         try
         {
             await MasComponents.RefreshDisplayStatusesAsync().WaitAsync(cancellation).ConfigureAwait(false);
@@ -358,7 +359,7 @@ internal static class MasCatalog
         var runtime = MasComponents.GetVerifiedDisplayRuntime();
         if (runtime is null) return empty;
 
-        var rows = listings.Where(row => row.FromUpstream && row.UpstreamPluginId.Length > 0)
+        var rows = listings.Where(row => row.UpstreamPluginId.Length > 0)
             .Select(row =>
             {
                 var installed = MasComponents.GetDisplayStatus(row.Package)?.Installed;
@@ -374,13 +375,40 @@ internal static class MasCatalog
                 };
             }).ToArray();
         var request = JsonSerializer.Serialize(new { sdk = runtime.Sdk, rows });
-        if (Encoding.UTF8.GetByteCount(request) > Limit) return empty;
+        var response = await RunUpstreamBridgeAsync(runtime, request, cancellation).ConfigureAwait(false);
+        if (response is null) return empty;
+        try
+        {
+            using var document = JsonDocument.Parse(response);
+            if (document.RootElement.ValueKind != JsonValueKind.Object) return empty;
+            foreach (var row in rows)
+            {
+                if (!document.RootElement.TryGetProperty(row.package, out var value) ||
+                    value.ValueKind != JsonValueKind.Object) continue;
+                var sdk = Field(value, "sdk");
+                if (sdk is not ("match" or "mismatch" or "unknown")) continue;
+                var channel = Field(value, "channel");
+                var relation = Field(value, "installedComparison");
+                var available = value.TryGetProperty("update", out var update) && update.ValueKind == JsonValueKind.True;
+                empty[row.package] = new UpstreamDecision(available, sdk, row.installedVersion, channel, relation);
+            }
+        }
+        catch (JsonException error)
+        {
+            FailureLog.Write("mas.catalog.upstream-evaluate", error, level: FailureLog.Level.Info);
+        }
+        return empty;
+    }
 
+    private static async Task<string?> RunUpstreamBridgeAsync(
+        MasComponents.DisplayRuntime runtime, string request, CancellationToken cancellation)
+    {
+        if (Encoding.UTF8.GetByteCount(request) > Limit) return null;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         timeout.CancelAfter(TimeSpan.FromSeconds(10));
         var python = Path.Combine(runtime.Root, "python.exe");
         var script = Path.Combine(runtime.Root, "yomori_upstream_catalog.py");
-        if (!File.Exists(script)) return empty; // Builds before this bridge report unknown.
+        if (!File.Exists(script)) return null; // Builds before this bridge report unknown.
         var start = new ProcessStartInfo(python)
         {
             WorkingDirectory = runtime.Root, UseShellExecute = false, CreateNoWindow = true,
@@ -394,7 +422,7 @@ internal static class MasCatalog
         try
         {
             timeout.Token.ThrowIfCancellationRequested();
-            if (!process.Start()) return empty;
+            if (!process.Start()) return null;
             launched = true;
             var output = process.StandardOutput.ReadToEndAsync(timeout.Token);
             // Drain but never persist interpreter output which can include machine-specific paths.
@@ -407,27 +435,16 @@ internal static class MasCatalog
             if (process.ExitCode != 0 || response.Length > Limit)
             {
                 FailureLog.Write("mas.catalog.upstream-evaluate", level: FailureLog.Level.Info);
-                return empty;
+                return null;
             }
-            using var document = JsonDocument.Parse(response);
-            if (document.RootElement.ValueKind != JsonValueKind.Object) return empty;
-            foreach (var row in rows)
-            {
-                if (!document.RootElement.TryGetProperty(row.package, out var value) ||
-                    value.ValueKind != JsonValueKind.Object) continue;
-                var sdk = Field(value, "sdk");
-                if (sdk is not ("match" or "mismatch" or "unknown")) continue;
-                var available = value.TryGetProperty("update", out var update) && update.ValueKind == JsonValueKind.True;
-                empty[row.package] = new UpstreamDecision(available, sdk, row.installedVersion);
-            }
-            return empty;
+            return response;
         }
         catch (Exception error) when (error is IOException or Win32Exception or InvalidOperationException or
                                               JsonException or OperationCanceledException)
         {
             if (!cancellation.IsCancellationRequested)
                 FailureLog.Write("mas.catalog.upstream-evaluate", error, level: FailureLog.Level.Info);
-            return empty;
+            return null;
         }
         finally
         {

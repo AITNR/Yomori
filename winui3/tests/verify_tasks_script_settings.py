@@ -1092,7 +1092,8 @@ def test_library_owns_editor_target() -> None:
     catalog = read_text(VIEWS / "TasksPage.ScriptCatalog.cs")
     require("LibraryOwner is null ? VM.SelectedTask : LibraryOwner.Draft" in adapter,
             "the library must never fall through to the legacy selection")
-    require("LibraryOwner.CreateDraft(added, false)" in catalog and "ScriptSetup.NewScript(project" in catalog,
+    mas_center = read_text(VIEWS / "TasksPage.MasPluginCenter.cs")
+    require("LibraryOwner.CreateDraft(added, false)" in mas_center and "ScriptSetup.NewScript(project" in catalog,
             "both catalog paths must support independent creation")
     for forbidden in ("VM.SelectedTask =", "VM.AddTaskRelativeToSelection(", "VM.SaveConfig(", "VM.Start("):
         require(forbidden not in library, f"library touched the legacy queue via {forbidden}")
@@ -1108,14 +1109,15 @@ def test_new_task_catalog_uses_the_visible_dialog_root() -> None:
     adapter = read_text(VIEWS / "TasksPage.LibraryEditor.cs")
     catalog = read_text(VIEWS / "TasksPage.ScriptCatalog.cs")
     new_task = method_code(workspace, "NewTaskAsync")
-    require('ActionButton("新建任务", NewTaskAsync' in workspace
-            and "await _form.AddLibraryTaskAsync();" in new_task
-            and "AddLibraryTaskAsync() => ShowScriptCatalogAsync(null);" in adapter,
-            "the task-library button must use the script picker without opening the editor")
+    require('ActionButton("新建任务", () => { ShowNewTaskMenu();' in workspace
+            and 'Text = "Yomori 适配"' in workspace and 'Text = "MAS 插件中心"' in workspace
+            and "await _form.AddLibraryTaskAsync(mas);" in new_task
+            and "=> mas ? ShowMasPluginCenterAsync(null) : ShowScriptCatalogAsync();" in adapter,
+            "both task-library menu choices must open separate pickers without showing the editor")
     require("FormSlot.Visibility = Visibility.Collapsed;" in method_code(workspace, "ShowOverview")
             and "FormSlot.Visibility" not in new_task,
             "opening the picker must not depend on showing the editor")
-    require("await ShowScriptCatalogAsync(managementTask: null);" in catalog,
+    require("await ShowScriptCatalogAsync();" in catalog,
             "the legacy queue must continue to use the same script picker")
 
     picker = method_code(catalog, "ShowScriptCatalogAsync")
@@ -1129,6 +1131,26 @@ def test_new_task_catalog_uses_the_visible_dialog_root() -> None:
                      where="script picker root, dimensions and display")
     require("XamlRoot.Size" not in picker,
             "the picker must not directly read the hidden editor root")
+    mas = read_text(VIEWS / "TasksPage.MasPluginCenter.cs")
+    picker = method_code(mas, "ShowMasPluginCenterAsync")
+    require_in_order(picker,
+                     "var dialogRoot = (LibraryOwner is { } owner ? owner.XamlRoot : XamlRoot) ?? window.Content?.XamlRoot;",
+                     'Title = "MAS 插件中心",', "XamlRoot = dialogRoot,", "await DialogHelper.ShowAsync(dialog);",
+                     where="MAS picker root and display")
+    require("MasCatalog.ReadAsync" not in method_code(catalog, "ShowScriptCatalogAsync")
+            and "browsingMas" not in catalog, "the script picker must not open or refresh the MAS market")
+    require("TryEnqueue(ShowNewTaskMenu)" in read_text(VIEWS / "TaskWorkspacePage.xaml.cs"),
+            "returning from queue creation must reopen the same task entry menu")
+    require('Template)Resources["MasPluginCardTemplate"]' in mas and
+            'Template)Resources["ScriptCatalogItemsPanel"]' in mas,
+            "MAS cards must use the shared script grid")
+    require_in_order(mas, "void SelectChannel", "MasPreviewPluginIds", "VM.SaveConfig()", "card.Preview = preview;",
+                     "void ShowMasSelection", "async Task InstallMasAsync",
+                     where="one-plugin channel preference and separate explicit installation")
+    require("target.Version, candidate.Version" in mas and "target.PluginId, candidate.UpstreamPluginId" in mas
+            and "ExactTarget(card), pendingPackage" in mas,
+            "same-version same-identity and confirmation guards are required")
+
 
 
 def test_calendar_editor_and_start_are_separate() -> None:

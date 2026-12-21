@@ -150,7 +150,7 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
         if (_page == LibraryTag && _createOnReturn)
         {
             _createOnReturn = false;
-            DispatcherQueue.TryEnqueue(async () => await RunAsync(NewTaskAsync));
+            DispatcherQueue.TryEnqueue(ShowNewTaskMenu);
         }
         else _workspaceMotion.Show(_page == LibraryTag ? LibraryArea : CalendarArea);
         return true;

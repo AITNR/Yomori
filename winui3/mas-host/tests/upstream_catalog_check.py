@@ -53,14 +53,21 @@ def main():
     ]
     payload = {"sdk": SDK, "rows": [row for row, _ in cases]}
     expected = {row["package"]: {"update": update, "sdk": sdk} for row, (update, sdk) in cases}
-    assert evaluate(payload) == expected
+    observed = evaluate(payload)
+    assert {key: {field: value[field] for field in ("update", "sdk")}
+            for key, value in observed.items()} == expected
+    assert observed[MAAEND]["channel"] == "preview"
+    assert observed["auto-mas-maaend-market"]["channel"] == "stable"
+    assert observed["auto-mas-rc"]["installedComparison"] == "older"
+    assert observed["auto-mas-equal"]["installedComparison"] == "equal"
+    assert observed["auto-mas-id"]["installedComparison"] == "unknown"
     output = subprocess.check_output(
         [sys.executable, "-B", "-X", "utf8", str(_HERE.parent / "yomori_upstream_catalog.py")],
         input=json.dumps(payload).encode("utf-8"),
         timeout=15,
     )
-    assert json.loads(output) == expected
-    print(f"AUTO-MAS catalog bridge: {len(cases)} cases and stdin/stdout protocol passed")
+    assert json.loads(output) == observed
+    print(f"AUTO-MAS catalog bridge: {len(cases)} SDK cases, 5 channel/comparison checks and stdin/stdout protocol passed")
 
 
 if __name__ == "__main__":

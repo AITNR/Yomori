@@ -22,6 +22,12 @@ from app.plugin.runtime.solver_input import (
 _MAX_BYTES = 8 * 1024 * 1024
 
 
+def release_channel(version: Version) -> str:
+    if version.is_devrelease:
+        return "dev"
+    return "preview" if version.is_prerelease else "stable"
+
+
 def evaluate(data: dict) -> dict[str, dict[str, str | bool]]:
     sdk = SdkIdentity(Version(data["sdk"]), "explicit")
     markers = build_marker_environment(normalize_python_version(None), normalize_platform(None))
@@ -33,16 +39,24 @@ def evaluate(data: dict) -> dict[str, dict[str, str | bool]]:
         # Same upstream semantics as PluginMeta.compute_update_available: an
         # installed release of the same plugin identity, strictly lower per PEP 440.
         newer = False
+        relation = "unknown"
+        channel = "unknown"
         try:
+            published = Version(release)
+            channel = release_channel(published)
             if (plugin_id and plugin_id == row.get("installedId") and
                     row.get("installedVersion") and row.get("installedPackage") and
                     canonicalize_name(name) == canonicalize_name(row["installedPackage"])):
-                newer = Version(release) > Version(row["installedVersion"])
+                installed = Version(row["installedVersion"])
+                newer = published > installed
+                relation = "newer" if newer else "older" if published < installed else "equal"
         except InvalidVersion:
             pass
         match = match_sdk_requirement(row["requiresDist"], sdk, marker_env=markers)
         result[name] = {
             "update": newer,
+            "channel": channel,
+            "installedComparison": relation,
             "sdk": ("match" if match["matchesTarget"] else "mismatch") if match["declared"] else "unknown",
         }
     return result

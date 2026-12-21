@@ -24,7 +24,7 @@ public sealed partial class TasksPage
     internal bool EditingLibraryGroup => _settingsGroup != null;
     internal bool EditingStep => _editingSubtaskDraft != null;
     internal bool PendingLibraryInput => _detailDirty || _masDraft?.HasPendingChanges() == true;
-    internal Task AddLibraryTaskAsync() => ShowScriptCatalogAsync(null);
+    internal Task AddLibraryTaskAsync(bool mas) => mas ? ShowMasPluginCenterAsync(null) : ShowScriptCatalogAsync();
     internal void SetLibraryActive(bool active) => _isPageLoaded = active;
     internal (bool HasPlan, string Script, string Account, string Plan) LibraryMasSummary(TaskConfig task)
         => GetMasCardSummary(task);
