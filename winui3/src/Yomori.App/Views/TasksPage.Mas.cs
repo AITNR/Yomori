@@ -159,6 +159,16 @@ public sealed partial class TasksPage
     private static (bool CanRun, string Reason, string Summary) MasExecutionState(
         MasComponents.Package component, bool remote, bool mainSession)
     {
+        if (component.Community)
+        {
+            const string communitySummary = "执行方式：本机社区插件 · 权限档：普通权限";
+            if (remote)
+                return (false, "社区插件仅支持本机执行，不支持跨电脑或远端通道。", communitySummary);
+            if (component.ScriptType.Length == 0 || component.Editor is null)
+                return (false, "社区插件缺少可用的插件声明，请按同一版本在 MAS 插件中心重新安装。", communitySummary);
+            return (true, string.Empty, communitySummary +
+                "（社区插件不进入官方受信组件清单，只按声明的 MAS 后端/SDK 兼容性安装，不逐项检测插件代码）。");
+        }
         var summary = (mainSession
                 ? "执行方式：主控本机真实主会话"
                 : remote
@@ -671,21 +681,40 @@ public sealed partial class TasksPage
 
         MasSection.Visibility = Visibility.Visible;
         var remote = ScriptRunsOnRemoteHost(task);
-        var status = remote ? null : MasComponents.GetDisplayStatus(task.MasPlugin);
-        var component = status?.Installed ?? MasComponents.FindTarget(task.MasPlugin);
-        if (!remote && status is null && refreshOnComplete && component is not null)
+        var communityTask = MasPluginResolver.IsCommunity(task);
+        var status = remote || communityTask ? null : MasComponents.GetDisplayStatus(task.MasPlugin);
+        var component = communityTask
+            ? MasPluginResolver.Resolve(task, remote)
+            : (!remote ? status?.Installed : null) ?? MasComponents.FindTarget(task.MasPlugin);
+        if (!remote && !communityTask && status is null && refreshOnComplete && component is not null)
             _ = RefreshMasSummaryWhenReadyAsync(task);
         var mainSession = IsControllerMainMasSession(task.ChannelId);
         MasPluginTitle.Text = component is null
-            ? $"MAS 任务 · {task.MasPlugin}"
-            : $"{component.DisplayName} · {component.ScriptType} · 受信清单版本 {component.Version} · {MasCatalog.PrivilegeLabel(component)}";
+            ? communityTask ? $"MAS 任务 · 社区插件 {task.MasPlugin}" : $"MAS 任务 · {task.MasPlugin}"
+            : component.Community
+                ? $"{component.DisplayName} · {component.ScriptType} · 社区插件 {component.Version} · 普通权限"
+                : $"{component.DisplayName} · {component.ScriptType} · 受信清单版本 {component.Version} · {MasCatalog.PrivilegeLabel(component)}";
         var lines = new List<string>();
         if (component is null)
-            lines.Add("当前没有可用于此插件的受信安装包；这是本机安装状态，不代表 AUTO-MAS 未适配。");
+            if (communityTask)
+                lines.Add(remote
+                    ? "社区插件仅支持在本机执行，不支持跨电脑或远端通道。"
+                    : "社区插件缺失或文件校验失败；请在 MAS 插件中心按同一版本重新安装，原任务配置与凭据已保留。");
+            else
+                lines.Add("当前没有可用于此插件的受信安装包；这是本机安装状态，不代表 AUTO-MAS 未适配。");
         else
         {
             var state = MasExecutionState(component, remote, mainSession);
-            if (!remote && status is null)
+            if (communityTask)
+            {
+                if (!remote && !component.Ready)
+                    lines.Add("社区插件文件校验失败或缺失，请按同一版本在 MAS 插件中心重新安装。");
+                else if (!state.CanRun)
+                    lines.Add(state.Reason);
+                else
+                    lines.Add(state.Summary);
+            }
+            else if (!remote && status is null)
                 lines.Add("组件状态尚未确认；执行前仍会检查。");
             else if (!remote && status?.Installed is null)
                 lines.Add("未检测到可用组件，请通过 MAS 插件中心查看。");

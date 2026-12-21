@@ -113,6 +113,14 @@ public sealed partial class TasksPage
         searchRow.Children.Add(search);
         searchRow.Children.Add(officialPreviewButton);
         searchControls.Children.Add(searchRow);
+        var localWheel = new Button
+        {
+            Content = "安装本地 WHEEL",
+            Visibility = remote || managementTask is not null ? Visibility.Collapsed : Visibility.Visible,
+            HorizontalAlignment = HorizontalAlignment.Left,
+        };
+        AutomationProperties.SetName(localWheel, "安装本地社区插件 WHEEL 文件");
+        searchControls.Children.Add(localWheel);
         searchControls.Children.Add(adaptationStatus);
         var dialogContentWidth = Math.Clamp(viewport.Width - 96, 240, 660);
         var content = new StackPanel { Spacing = 12, Width = dialogContentWidth };
@@ -206,6 +214,15 @@ public sealed partial class TasksPage
             return target;
         }
 
+        static bool CommunityPackage(string package) => MasComponents.FindTarget(package) is null;
+        string? ManagedPackage()
+        {
+            if (managementTask?.MasPlugin is not { } plugin) return null;
+            return MasCommunity.TryGetReferencePackage(plugin, out var normalized) ? normalized : plugin;
+        }
+        bool IsCommunityCard(MasPluginCard? card) =>
+            card is not null && CommunityPackage(card.Listing.Package);
+
         void Filter()
         {
             var previous = (plugins.SelectedItem as MasPluginCard)?.Key;
@@ -228,8 +245,9 @@ public sealed partial class TasksPage
                     return row;
                 }).ToArray();
             plugins.ItemsSource = matches;
+            var managed = ManagedPackage();
             plugins.SelectedItem = matches.FirstOrDefault(item => item.Key == previous) ??
-                matches.FirstOrDefault(item => item.Listing.Package.Equals(managementTask?.MasPlugin, StringComparison.OrdinalIgnoreCase)) ??
+                matches.FirstOrDefault(item => item.Listing.Package.Equals(managed, StringComparison.OrdinalIgnoreCase)) ??
                 matches.FirstOrDefault();
             noResults.Visibility = matches.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
             SizeColumns();
@@ -237,7 +255,7 @@ public sealed partial class TasksPage
 
         void SelectManagedMasListing()
         {
-            if (managementTask?.MasPlugin is not { } name || search.Text.Length != 0 ||
+            if (ManagedPackage() is not { } name || search.Text.Length != 0 ||
                 plugins.ItemsSource is not MasPluginCard[] matches) return;
             if (matches.FirstOrDefault(item => item.Listing.Package.Equals(name, StringComparison.OrdinalIgnoreCase)) is { } managed)
                 plugins.SelectedItem = managed;
@@ -367,6 +385,90 @@ public sealed partial class TasksPage
             string.Equals(installed?.Version, decision.InstalledVersion, StringComparison.Ordinal) &&
             string.Equals(listing.Version, target.Version, StringComparison.Ordinal);
 
+        void ShowCommunityMasSelection(MasPluginCard card, MasListing listing)
+        {
+            if (pendingMasListing is not null || !IsCurrent()) return;
+            if (installingMas) return;
+            var compatibility = MasCommunityCompat.Evaluate(listing);
+            var installed = !remote ? MasCommunity.FindInstalledLatest(listing.Package) : null;
+            var installedReady = installed is { Ready: true };
+            var installedMatches = installedReady &&
+                string.Equals(installed!.Version, listing.Version, StringComparison.OrdinalIgnoreCase);
+            (bool CanRun, string Reason, string Summary) execution = installedReady
+                ? MasExecutionState(installed!, remote, mainSession)
+                : (false, string.Empty, string.Empty);
+            var canPreview = !remote && card.Candidate is { FromUpstream: true };
+            officialPreviewButton.Visibility = canPreview ? Visibility.Visible : Visibility.Collapsed;
+            officialPreviewButton.IsEnabled = canPreview && !officialPreviewRunning && !installingMas;
+            var prefix = new List<string>();
+            if (card.Candidate is { } candidate)
+                prefix.Add($"所选{card.ChannelName}：{candidate.Version}");
+            else
+                prefix.Add($"{card.ChannelName}：{card.VersionLabel}");
+            if (remote)
+                prefix.Add("社区插件仅支持本机执行，不支持跨电脑或远端通道。");
+            else if (installedReady)
+                prefix.Add(installedMatches
+                    ? $"已安装社区插件 {installed!.Version}"
+                    : $"已安装社区插件 {installed!.Version}（插件中心当前为 {listing.Version}，已有任务继续固定原版本）");
+            else if (installed is not null)
+                prefix.Add("已安装的社区插件文件校验失败，请按同一版本重新安装。");
+            else
+                prefix.Add("尚未安装社区插件");
+            if (lastOfficialPreviewCandidate == listing && lastOfficialPreviewMessage is not null)
+                prefix.Add(lastOfficialPreviewMessage);
+            if (execution.Summary.Length > 0) prefix.Add(execution.Summary);
+            if (execution.Reason.Length > 0) prefix.Add("运行限制：" + execution.Reason);
+            prefix.Add(listing.Details);
+            details.Text = string.Join("\n", prefix);
+            detailScroll.ChangeView(null, 0, null, true);
+
+            dialog.SecondaryButtonText = string.Empty;
+            dialog.IsSecondaryButtonEnabled = false;
+            dialog.IsPrimaryButtonEnabled = false;
+            dialog.PrimaryButtonText = "暂不可用";
+            if (remote)
+            {
+                dialog.PrimaryButtonText = "仅支持本机执行";
+                return;
+            }
+            if (!compatibility.CanInstall)
+            {
+                dialog.PrimaryButtonText = compatibility.Declared ? "不兼容当前 MAS" : "缺少兼容声明";
+                return;
+            }
+            if (managementTask is not null)
+            {
+                if (installedReady && installedMatches)
+                {
+                    dialog.PrimaryButtonText = "已安装";
+                    return;
+                }
+                dialog.PrimaryButtonText = installedReady
+                    ? $"安装 {listing.Version}（不改变已固定任务）"
+                    : $"安装社区插件 {listing.Version}";
+                dialog.IsPrimaryButtonEnabled = true;
+                return;
+            }
+            if (!installedReady)
+            {
+                dialog.PrimaryButtonText = "安装社区插件";
+                dialog.IsPrimaryButtonEnabled = true;
+                return;
+            }
+            if (!execution.CanRun)
+            {
+                dialog.PrimaryButtonText = "已安装（不可加入队列）";
+                dialog.SecondaryButtonText = installedMatches ? string.Empty : $"安装 {listing.Version}";
+                dialog.IsSecondaryButtonEnabled = !installedMatches;
+                return;
+            }
+            dialog.PrimaryButtonText = (LibraryOwner is not null ? "创建 MAS 任务" : "加入队列") + $" · {installed!.Version}";
+            dialog.IsPrimaryButtonEnabled = true;
+            dialog.SecondaryButtonText = installedMatches ? string.Empty : $"安装 {listing.Version}";
+            dialog.IsSecondaryButtonEnabled = !installedMatches;
+        }
+
         officialPreviewButton.Click += async (_, _) =>
         {
             if (!dialogOpen || remote || !IsCurrent() || installingMas || officialPreviewRunning ||
@@ -413,6 +515,11 @@ public sealed partial class TasksPage
         {
             if (pendingMasListing is not null || !IsCurrent()) return;
             var card = plugins.SelectedItem as MasPluginCard;
+            if (card is not null && IsCommunityCard(card))
+            {
+                ShowCommunityMasSelection(card, card.Candidate ?? card.Listing);
+                return;
+            }
             var listing = card?.Candidate ?? card?.Listing;
             var target = card is null ? null : ExactTarget(card);
             var canPreview = !remote && card?.Candidate is { FromUpstream: true } && target is null;
@@ -517,7 +624,8 @@ public sealed partial class TasksPage
             if (installingMas || !IsCurrent()) return;
             installingMas = true;
             dialog.IsPrimaryButtonEnabled = dialog.IsSecondaryButtonEnabled = false;
-            search.IsEnabled = plugins.IsEnabled = false;
+            search.IsEnabled = plugins.IsEnabled = localWheel.IsEnabled = false;
+            officialPreviewButton.IsEnabled = false;
             var status = new Progress<string>(message =>
             {
                 if (dialogOpen && installingMas) adaptationStatus.Text = message;
@@ -567,10 +675,118 @@ public sealed partial class TasksPage
             }
             if (!await DialogHelper.ToUiThreadAsync(window) || !dialogOpen || !IsCurrent()) return;
             installingMas = false;
-            search.IsEnabled = plugins.IsEnabled = true;
+            search.IsEnabled = plugins.IsEnabled = localWheel.IsEnabled = officialPreviewButton.IsEnabled = true;
             adaptationStatus.Text = result;
             ShowMasSelection();
         }
+
+        async Task InstallCommunityAsync(MasListing listing)
+        {
+            if (installingMas || !IsCurrent() || remote) return;
+            if (managementTask is not null && !IsMasHostTarget(managementTask)) return;
+            var installedBefore = MasCommunity.FindInstalledLatest(listing.Package);
+            installingMas = true;
+            dialog.IsPrimaryButtonEnabled = dialog.IsSecondaryButtonEnabled = false;
+            search.IsEnabled = plugins.IsEnabled = localWheel.IsEnabled = false;
+            officialPreviewButton.IsEnabled = false;
+            var status = new Progress<string>(message =>
+            {
+                if (dialogOpen && installingMas) adaptationStatus.Text = message;
+            });
+            string result;
+            MasComponents.Package? installedAfter = null;
+            try
+            {
+                installedAfter = await MasCommunity.InstallAsync(listing, network, status, catalogLifetime.Token);
+                var updated = installedBefore is { Ready: true } &&
+                    !string.Equals(installedBefore.CommunityWheelHash, installedAfter!.CommunityWheelHash,
+                        StringComparison.Ordinal);
+                result = updated
+                    ? $"已安装社区插件 {listing.Name} {installedAfter.Version}（仅本机普通权限；已有任务仍固定原版本）。"
+                    : $"已安装社区插件 {listing.Name} {installedAfter.Version}（仅本机普通权限）。";
+            }
+            catch (OperationCanceledException)
+            {
+                FailureLog.Write("mas.community.install.cancelled", level: FailureLog.Level.Info);
+                result = installedBefore is { Ready: true }
+                    ? $"已取消安装，原社区插件版本 {installedBefore.Version} 保持不变。"
+                    : "已取消安装，未写入社区插件。";
+            }
+            catch (Exception ex)
+            {
+                FailureLog.Write("mas.community.install", ex);
+                var fallback = MasCommunity.FindInstalledLatest(listing.Package);
+                result = ex is UnauthorizedAccessException
+                    ? "组件目录不可写，请以管理员身份重试。"
+                    : installedBefore is { Ready: true } && fallback is { Ready: true }
+                        ? $"安装社区插件失败，已保留原可用版本 {fallback.Version}。{ex.Message}"
+                        : $"安装社区插件失败：{ex.Message}";
+            }
+            if (!await DialogHelper.ToUiThreadAsync(window) || !dialogOpen || !IsCurrent()) return;
+            installingMas = false;
+            search.IsEnabled = plugins.IsEnabled = localWheel.IsEnabled = officialPreviewButton.IsEnabled = true;
+            adaptationStatus.Text = result;
+            ShowMasSelection();
+        }
+
+        async Task InstallLocalCommunityAsync()
+        {
+            if (installingMas || managementTask is not null || remote || !dialogOpen || !IsCurrent()) return;
+            var path = await DialogHelper.PickOpenFileAsync(("MAS 社区插件", ".whl"));
+            if (path is null || !await DialogHelper.ToUiThreadAsync(window) || !dialogOpen || !IsCurrent()) return;
+            installingMas = true;
+            dialog.IsPrimaryButtonEnabled = dialog.IsSecondaryButtonEnabled = false;
+            search.IsEnabled = plugins.IsEnabled = localWheel.IsEnabled = false;
+            officialPreviewButton.IsEnabled = false;
+            var status = new Progress<string>(message =>
+            {
+                if (dialogOpen && installingMas) adaptationStatus.Text = message;
+            });
+            string result;
+            MasComponents.Package? installed = null;
+            try
+            {
+                installed = await MasCommunity.InstallLocalAsync(path, network, status, catalogLifetime.Token);
+                result = $"已安装本地社区插件 {installed.DisplayName} {installed.Version}（仅本机普通权限）。";
+            }
+            catch (OperationCanceledException)
+            {
+                FailureLog.Write("mas.community.install-local.cancelled", level: FailureLog.Level.Info);
+                result = "已取消安装本地社区插件，未写入插件。";
+            }
+            catch (Exception ex)
+            {
+                FailureLog.Write("mas.community.install-local", ex);
+                result = $"安装本地社区插件失败：{ex.Message}";
+            }
+            if (!await DialogHelper.ToUiThreadAsync(window) || !dialogOpen || !IsCurrent()) return;
+            installingMas = false;
+            search.IsEnabled = plugins.IsEnabled = localWheel.IsEnabled = officialPreviewButton.IsEnabled = true;
+            adaptationStatus.Text = result;
+            if (installed is null) return;
+            var synthetic = MasCommunity.ListingForPackage(installed);
+            var merged = listings.Where(item =>
+                !(item.Package.Equals(synthetic.Package, StringComparison.OrdinalIgnoreCase) &&
+                  item.Version.Equals(synthetic.Version, StringComparison.OrdinalIgnoreCase))).ToList();
+            merged.Insert(0, synthetic);
+            listings = merged.ToArray();
+            search.Text = string.Empty;
+            Filter();
+            if (plugins.ItemsSource is MasPluginCard[] visible)
+            {
+                var match = visible.FirstOrDefault(item =>
+                    item.Listing.Package.Equals(synthetic.Package, StringComparison.OrdinalIgnoreCase) &&
+                    item.Listing.Version.Equals(synthetic.Version, StringComparison.OrdinalIgnoreCase));
+                if (match is not null)
+                {
+                    plugins.SelectedItem = match;
+                    plugins.ScrollIntoView(match);
+                }
+            }
+            ShowMasSelection();
+        }
+
+        localWheel.Click += async (_, _) => await InstallLocalCommunityAsync();
 
         plugins.SelectionChanged += (_, _) =>
         {
@@ -600,6 +816,31 @@ public sealed partial class TasksPage
                 await InstallMasAsync(pendingListing, pendingPackage);
                 return;
             }
+            if (IsCommunityCard(card))
+            {
+                var communityListing = card.Candidate ?? card.Listing;
+                if (remote || !MasCommunityCompat.Evaluate(communityListing).CanInstall) return;
+                if (managementTask is not null)
+                {
+                    if (!IsMasHostTarget(managementTask)) return;
+                    var existingCommunity = MasCommunity.FindInstalledLatest(communityListing.Package);
+                    if (existingCommunity is { Ready: true } &&
+                        existingCommunity.Version.Equals(communityListing.Version, StringComparison.OrdinalIgnoreCase))
+                        return;
+                    await InstallCommunityAsync(communityListing);
+                    return;
+                }
+                var installedCommunity = MasCommunity.FindInstalledLatest(communityListing.Package);
+                if (installedCommunity is not { Ready: true })
+                {
+                    await InstallCommunityAsync(communityListing);
+                    return;
+                }
+                if (!MasExecutionState(installedCommunity, remote, mainSession).CanRun) return;
+                confirmedTaskPackage = installedCommunity;
+                args.Cancel = false;
+                return;
+            }
             var installed = remote ? null : MasComponents.GetDisplayStatus(card.Listing.Package)?.Installed;
             if (managementTask is null && installed is not null &&
                 MasExecutionState(installed, remote, mainSession).CanRun)
@@ -618,7 +859,7 @@ public sealed partial class TasksPage
             if (MasComponents.GetDisplayStatus(listing.Package) is not null && installed?.Plugin.Hash != target.Plugin.Hash)
                 EnterMasConfirmation(listing, target);
         };
-        dialog.SecondaryButtonClick += (_, args) =>
+        dialog.SecondaryButtonClick += async (_, args) =>
         {
             args.Cancel = true;
             if (installingMas || !IsCurrent()) return;
@@ -627,8 +868,18 @@ public sealed partial class TasksPage
                 ExitMasConfirmation();
                 return;
             }
-            if (remote || plugins.SelectedItem is not MasPluginCard card ||
-                card.Candidate is not { } listing || ExactTarget(card) is not { } target) return;
+            if (remote || plugins.SelectedItem is not MasPluginCard card) return;
+            if (IsCommunityCard(card))
+            {
+                var communityListing = card.Candidate ?? card.Listing;
+                if (managementTask is not null || !MasCommunityCompat.Evaluate(communityListing).CanInstall) return;
+                var installedCommunity = MasCommunity.FindInstalledLatest(communityListing.Package);
+                if (installedCommunity is not { Ready: true } ||
+                    installedCommunity.Version.Equals(communityListing.Version, StringComparison.OrdinalIgnoreCase)) return;
+                await InstallCommunityAsync(communityListing);
+                return;
+            }
+            if (card.Candidate is not { } listing || ExactTarget(card) is not { } target) return;
             var existing = MasComponents.GetDisplayStatus(listing.Package)?.Installed;
             if (existing is not null && existing.Plugin.Hash != target.Plugin.Hash)
                 EnterMasConfirmation(listing, target);
@@ -741,7 +992,11 @@ public sealed partial class TasksPage
             }
             if (!IsCurrent() || result != ContentDialogResult.Primary || confirmedTaskPackage is not { } expected)
                 return;
-            var component = remote ? MasComponents.FindTarget(expected.Name) : await MasComponents.FindReadyForActionAsync(expected.Name);
+            var component = remote ? MasComponents.FindTarget(expected.Name) :
+                expected.Community
+                    ? (MasCommunity.TryFindInstalled(expected.Name, expected.CommunityWheelHash,
+                          out var pinned, out _, out _) && pinned.Ready ? pinned : null)
+                    : await MasComponents.FindReadyForActionAsync(expected.Name);
             if (!await DialogHelper.ToUiThreadAsync(window) || !IsCurrent()) return;
             if (component is null || component.Plugin.Hash != expected.Plugin.Hash || component.Version != expected.Version)
             {
@@ -767,7 +1022,8 @@ public sealed partial class TasksPage
                 }
                 if ((LibraryOwner is not null ? new TaskConfig() : VM.AddTaskRelativeToSelection(TaskKinds.Script, append: true)) is { } added)
                 {
-                    added.MasPlugin = component.Name;
+                    added.MasPlugin = component.Community ? MasCommunity.Reference(component.Name) : component.Name;
+                    added.MasCommunityHash = component.Community ? component.CommunityWheelHash : null;
                     added.Name = component.DisplayName;
                     added.ScriptPath = exe;
                     added.WaitMode = WaitModes.DirectProcess;

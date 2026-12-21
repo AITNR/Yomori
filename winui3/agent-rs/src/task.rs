@@ -228,6 +228,8 @@ pub struct TaskSpec {
     #[serde(default)]
     pub mas_plugin: Option<String>,
     #[serde(default)]
+    pub mas_community_hash: Option<String>,
+    #[serde(default)]
     pub order: i32,
     #[serde(default)]
     pub timeout_minutes: i32,
@@ -334,8 +336,10 @@ impl TaskSpec {
         self.external_log_path = self.external_log_path.trim().to_string();
         self.external_log_keywords = normalize_keywords(&self.external_log_keywords);
         self.mas_plugin = self.mas_plugin.take().map(|name| name.trim().to_string()).filter(|name| !name.is_empty());
+        self.mas_community_hash = self.mas_community_hash.take().map(|hash| hash.trim().to_string()).filter(|hash| !hash.is_empty());
         if !self.is_script() {
             self.mas_plugin = None;
+            self.mas_community_hash = None;
         }
     }
 

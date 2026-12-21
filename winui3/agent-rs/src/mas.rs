@@ -9,8 +9,10 @@ use crate::proc::{ProcessOwner, StartError};
 use crate::session::SessionOutput;
 use crate::task::TaskSpec;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
@@ -218,6 +220,522 @@ pub fn parse_launch(arguments: &str) -> Result<Launch, String> {
     Ok(launch)
 }
 
+const COMMUNITY_ROOT_NAME: &str = "MAS-Community";
+const COMMUNITY_REFERENCE_PREFIX: &str = "community:";
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const MAX_COMMUNITY_SEAL_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_COMMUNITY_FILES: usize = 20_000;
+const MAX_COMMUNITY_REGISTRY_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommunityLaunch {
+    pub pipe: String,
+    pub package: String,
+    pub module: String,
+    pub runtime_hash: String,
+    pub plugin_hash: String,
+}
+
+fn valid_community_package(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > 160 {
+        return false;
+    }
+    let edge = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    edge(bytes[0])
+        && edge(bytes[bytes.len() - 1])
+        && bytes.iter().all(|byte| edge(*byte) || *byte == b'-')
+}
+
+fn normalized_community_reference(value: &str) -> Option<String> {
+    let text = value.trim();
+    let bytes = text.as_bytes();
+    if bytes.len() < COMMUNITY_REFERENCE_PREFIX.len()
+        || !bytes[..COMMUNITY_REFERENCE_PREFIX.len()]
+            .eq_ignore_ascii_case(COMMUNITY_REFERENCE_PREFIX.as_bytes())
+    {
+        return None;
+    }
+    let raw = text[COMMUNITY_REFERENCE_PREFIX.len()..].trim();
+    if raw.is_empty()
+        || raw.encode_utf16().count() > 160
+        || raw.chars().any(|ch| ch.is_control())
+    {
+        return None;
+    }
+    let lowered = raw.to_lowercase();
+    let mut normalized = String::with_capacity(lowered.len());
+    let mut separator = false;
+    for ch in lowered.chars() {
+        if matches!(ch, '-' | '_' | '.') {
+            if !separator {
+                normalized.push('-');
+                separator = true;
+            }
+        } else {
+            normalized.push(ch);
+            separator = false;
+        }
+    }
+    if normalized.encode_utf16().count() > 160 || !valid_community_package(&normalized) {
+        return None;
+    }
+    Some(normalized)
+}
+
+fn task_references_community(task: &TaskSpec, package: &str) -> bool {
+    task.mas_plugin
+        .as_deref()
+        .and_then(normalized_community_reference)
+        .is_some_and(|value| value == package)
+}
+
+pub fn is_community_arguments(arguments: &str) -> bool {
+    split_arguments(arguments)
+        .iter()
+        .any(|token| token == "--mas-community")
+}
+
+pub fn parse_community_launch(arguments: &str) -> Result<CommunityLaunch, String> {
+    let tokens = split_arguments(arguments);
+    if tokens.len() != 16
+        || tokens[0] != "-I"
+        || tokens[1] != "-B"
+        || tokens[2] != "-X"
+        || tokens[3] != "utf8"
+        || tokens[4] != "-m"
+        || tokens[5] != "yomori_worker"
+        || tokens[7] != "--mas-community"
+        || tokens[8] != "--mas-package"
+        || tokens[10] != "--mas-module"
+        || tokens[12] != "--mas-runtime"
+        || tokens[14] != "--mas-hash"
+    {
+        return Err("MAS 社区启动参数不受支持".to_string());
+    }
+    if !valid_pipe(&tokens[6]) {
+        return Err("MAS 管道标识无效".to_string());
+    }
+    let launch = CommunityLaunch {
+        pipe: tokens[6].clone(),
+        package: tokens[9].clone(),
+        module: tokens[11].clone(),
+        runtime_hash: tokens[13].clone(),
+        plugin_hash: tokens[15].clone(),
+    };
+    if !valid_community_package(&launch.package)
+        || !valid_module(&launch.module)
+        || !valid_digest(&launch.runtime_hash)
+        || !valid_digest(&launch.plugin_hash)
+    {
+        return Err("MAS 社区组件信息无效".to_string());
+    }
+    Ok(launch)
+}
+
+fn community_root() -> PathBuf {
+    component_root()
+        .parent()
+        .map(|parent| parent.join(COMMUNITY_ROOT_NAME))
+        .unwrap_or_else(|| component_root().with_file_name(COMMUNITY_ROOT_NAME))
+}
+
+fn community_plain_metadata(path: &Path) -> Result<fs::Metadata, String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|_| format!("社区 MAS 组件路径缺失：{}", path.display()))?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(format!("社区 MAS 组件路径包含重解析点：{}", path.display()));
+    }
+    Ok(metadata)
+}
+
+fn community_directory(root: &Path, parts: &[&str]) -> Result<PathBuf, String> {
+    let root_metadata = community_plain_metadata(root)?;
+    if !root_metadata.is_dir() {
+        return Err(format!("社区 MAS 组件根目录无效：{}", root.display()));
+    }
+    let root_canonical = fs::canonicalize(root)
+        .map_err(|_| format!("解析社区 MAS 组件根目录失败：{}", root.display()))?;
+    let mut current = root_canonical.clone();
+    for part in parts {
+        if part.is_empty()
+            || *part == "."
+            || *part == ".."
+            || part.contains('/')
+            || part.contains('\\')
+            || part.contains(':')
+        {
+            return Err("社区 MAS 组件路径无效".to_string());
+        }
+        current.push(*part);
+        let metadata = community_plain_metadata(&current)?;
+        if !metadata.is_dir() {
+            return Err(format!("社区 MAS 组件目录无效：{}", current.display()));
+        }
+    }
+    let resolved = fs::canonicalize(&current)
+        .map_err(|_| format!("解析社区 MAS 组件目录失败：{}", current.display()))?;
+    if !resolved.starts_with(&root_canonical) {
+        return Err("社区 MAS 组件路径越出社区根目录".to_string());
+    }
+    Ok(resolved)
+}
+
+fn community_read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let metadata = community_plain_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(format!("社区 MAS 组件路径不是普通文件：{}", path.display()));
+    }
+    if metadata.len() > limit {
+        return Err(format!("社区 MAS 组件文件超过大小上限：{}", path.display()));
+    }
+    let file = fs::File::open(path)
+        .map_err(|_| format!("打开社区 MAS 组件文件失败：{}", path.display()))?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| format!("读取社区 MAS 组件文件失败：{}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("社区 MAS 组件文件超过大小上限：{}", path.display()));
+    }
+    Ok(bytes)
+}
+
+fn community_sha256_file(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path)
+        .map_err(|_| format!("打开社区 MAS 组件文件失败：{}", path.display()))?;
+    let mut hasher = crate::secret::Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|_| format!("读取社区 MAS 组件文件失败：{}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize_hex())
+}
+
+fn is_community_management(relative: &str) -> bool {
+    matches!(relative, ".ready" | ".files" | ".component.json")
+}
+
+fn valid_community_relative_path(relative: &str) -> bool {
+    if relative.is_empty()
+        || relative.encode_utf16().count() > 1024
+        || relative.contains('\\')
+        || relative.contains(':')
+        || relative.chars().any(|ch| ch.is_control())
+    {
+        return false;
+    }
+    for part in relative.split('/') {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.ends_with('.')
+            || part.ends_with(' ')
+        {
+            return false;
+        }
+        let stem = part
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end()
+            .to_ascii_uppercase();
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.as_bytes()[3].is_ascii_digit()
+                && stem.as_bytes()[3] != b'0');
+        if reserved {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_community_seal(bytes: &[u8], expected_tree: &str) -> Result<HashMap<String, String>, String> {
+    if bytes.is_empty() || bytes.len() as u64 > MAX_COMMUNITY_SEAL_BYTES {
+        return Err("社区 MAS 组件版本封条大小无效".to_string());
+    }
+    if crate::secret::sha256_hex(bytes) != expected_tree {
+        return Err("社区 MAS 组件版本封条摘要不匹配".to_string());
+    }
+    if bytes.last() != Some(&b'\n') {
+        return Err("社区 MAS 组件版本封条格式无效".to_string());
+    }
+    let mut entries = HashMap::new();
+    let mut previous: Option<&[u8]> = None;
+    for line in bytes[..bytes.len() - 1].split(|byte| *byte == b'\n') {
+        if line.len() < 67 || line[64] != b' ' || line[65] != b' ' {
+            return Err("社区 MAS 组件版本封条行格式无效".to_string());
+        }
+        let digest = std::str::from_utf8(&line[..64])
+            .ok()
+            .filter(|value| valid_digest(value))
+            .ok_or_else(|| "社区 MAS 组件版本封条文件摘要无效".to_string())?;
+        let path_bytes = &line[66..];
+        if let Some(previous) = previous {
+            if previous >= path_bytes {
+                return Err("社区 MAS 组件版本封条路径未排序或重复".to_string());
+            }
+        }
+        previous = Some(path_bytes);
+        let relative = std::str::from_utf8(path_bytes)
+            .map_err(|_| "社区 MAS 组件版本封条路径不是 UTF-8".to_string())?;
+        if !valid_community_relative_path(relative) || is_community_management(relative) {
+            return Err(format!("社区 MAS 组件版本封条包含无效路径：{relative}"));
+        }
+        if entries.insert(relative.to_string(), digest.to_string()).is_some() {
+            return Err("社区 MAS 组件版本封条路径重复".to_string());
+        }
+        if entries.len() > MAX_COMMUNITY_FILES {
+            return Err("社区 MAS 组件版本封条条目数量超过上限".to_string());
+        }
+    }
+    if entries.is_empty() {
+        return Err("社区 MAS 组件版本封条为空".to_string());
+    }
+    Ok(entries)
+}
+
+fn walk_community_tree(directory: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    fn visit(
+        current: &Path,
+        prefix: &str,
+        files: &mut Vec<(String, PathBuf)>,
+    ) -> Result<(), String> {
+        let entries = fs::read_dir(current)
+            .map_err(|_| format!("读取社区 MAS 组件目录失败：{}", current.display()))?;
+        let mut entries: Vec<fs::DirEntry> = entries
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| format!("枚举社区 MAS 组件目录失败：{}", current.display()))?;
+        entries.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
+        for entry in entries {
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| format!("社区 MAS 组件目录包含非 UTF-8 文件名：{}", current.display()))?;
+            let relative = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if !valid_community_relative_path(&relative) {
+                return Err(format!("社区 MAS 组件目录包含无效相对路径：{relative}"));
+            }
+            let path = entry.path();
+            let metadata = community_plain_metadata(&path)?;
+            if metadata.is_dir() {
+                visit(&path, &relative, files)?;
+            } else if metadata.is_file() {
+                if files.len() >= MAX_COMMUNITY_FILES {
+                    return Err("社区 MAS 组件文件数量超过上限".to_string());
+                }
+                files.push((relative, path));
+            } else {
+                return Err(format!("社区 MAS 组件目录包含不支持的文件类型：{relative}"));
+            }
+        }
+        Ok(())
+    }
+
+    let mut files = Vec::new();
+    visit(directory, "", &mut files)?;
+    Ok(files)
+}
+
+fn verify_community_directory(
+    directory: &Path,
+    marker: &str,
+    expected_tree: &str,
+    required_entry: Option<&str>,
+) -> Result<(), String> {
+    if !valid_digest(marker) || !valid_digest(expected_tree) {
+        return Err("社区 MAS 组件校验值无效".to_string());
+    }
+    let metadata = community_plain_metadata(directory)?;
+    if !metadata.is_dir() {
+        return Err(format!("社区 MAS 组件目录无效：{}", directory.display()));
+    }
+    let ready = community_read_bounded(&directory.join(".ready"), 128)?;
+    if ready != marker.as_bytes() {
+        return Err("社区 MAS 组件安装标记不匹配".to_string());
+    }
+    let seal_bytes = community_read_bounded(&directory.join(".files"), MAX_COMMUNITY_SEAL_BYTES)?;
+    let expected = parse_community_seal(&seal_bytes, expected_tree)?;
+    let files = walk_community_tree(directory)?;
+    let mut seen = HashSet::new();
+    for (relative, path) in files {
+        if is_community_management(&relative) {
+            continue;
+        }
+        let expected_digest = expected
+            .get(&relative)
+            .ok_or_else(|| format!("社区 MAS 组件目录包含未封存文件：{relative}"))?;
+        if !seen.insert(relative.clone()) {
+            return Err(format!("社区 MAS 组件目录包含重复文件：{relative}"));
+        }
+        if &community_sha256_file(&path)? != expected_digest {
+            return Err(format!("社区 MAS 组件文件摘要与版本封条不一致：{relative}"));
+        }
+    }
+    if seen.len() != expected.len() {
+        return Err("社区 MAS 组件文件缺失或版本封条不一致".to_string());
+    }
+    if let Some(entry) = required_entry {
+        if !valid_community_relative_path(entry) || !expected.contains_key(entry) {
+            return Err("社区 MAS 组件入口缺少版本封条记录".to_string());
+        }
+        let mut entry_path = directory.to_path_buf();
+        for part in entry.split('/') {
+            entry_path.push(part);
+        }
+        let entry_metadata = community_plain_metadata(&entry_path)?;
+        if !entry_metadata.is_file() {
+            return Err("社区 MAS 组件入口文件无效".to_string());
+        }
+    }
+    Ok(())
+}
+
+struct CommunityRecord {
+    module: String,
+    import_root: String,
+    entry: String,
+    runtime_hash: String,
+    env_id: String,
+    plugin_tree: String,
+    env_tree: String,
+}
+
+fn community_text(document: &Value, key: &str) -> Result<String, String> {
+    document
+        .get(key)
+        .and_then(Value::as_str)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("社区 MAS 插件记录缺少字段：{key}"))
+}
+
+fn load_community_record(
+    root: &Path,
+    package: &str,
+    wheel_hash: &str,
+) -> Result<CommunityRecord, String> {
+    if !valid_community_package(package) || !valid_digest(wheel_hash) {
+        return Err("社区 MAS 插件身份无效".to_string());
+    }
+    let directory = community_directory(root, &["registry", "packages", package])?;
+    let record_path = directory.join(format!("{wheel_hash}.json"));
+    let raw = community_read_bounded(&record_path, MAX_COMMUNITY_REGISTRY_BYTES)?;
+    let document: Value = serde_json::from_slice(&raw)
+        .map_err(|_| "社区 MAS 插件记录不是合法 JSON".to_string())?;
+    if !document.is_object() {
+        return Err("社区 MAS 插件记录格式无效".to_string());
+    }
+    if document.get("schema").and_then(Value::as_u64) != Some(1) {
+        return Err("社区 MAS 插件记录版本不受支持".to_string());
+    }
+    let package_value = community_text(&document, "package")?;
+    let wheel_hash_value = community_text(&document, "wheel_hash")?;
+    if package_value != package || wheel_hash_value != wheel_hash {
+        return Err("社区 MAS 插件记录与请求不符".to_string());
+    }
+    let record = CommunityRecord {
+        module: community_text(&document, "module")?,
+        import_root: community_text(&document, "import_root")?,
+        entry: community_text(&document, "entry")?,
+        runtime_hash: community_text(&document, "runtime_hash")?,
+        env_id: community_text(&document, "env_id")?,
+        plugin_tree: community_text(&document, "plugin_tree")?,
+        env_tree: community_text(&document, "env_tree")?,
+    };
+    if !valid_module(&record.module) {
+        return Err("社区 MAS 插件模块名无效".to_string());
+    }
+    let expected_entry = match record.import_root.as_str() {
+        "." => format!("{}/__init__.py", record.module),
+        "src" => format!("src/{}/__init__.py", record.module),
+        _ => return Err("社区 MAS 插件导入根无效".to_string()),
+    };
+    if record.entry != expected_entry || !valid_community_relative_path(&record.entry) {
+        return Err("社区 MAS 插件入口无效".to_string());
+    }
+    if !valid_digest(&record.runtime_hash)
+        || !valid_digest(&record.env_id)
+        || !valid_digest(&record.plugin_tree)
+        || !valid_digest(&record.env_tree)
+    {
+        return Err("社区 MAS 插件记录校验值无效".to_string());
+    }
+    Ok(record)
+}
+
+fn validate_community_launch_at(
+    root_path: &Path,
+    task: &TaskSpec,
+    file: &str,
+    launch: &CommunityLaunch,
+    working_directory: &str,
+) -> Result<(), String> {
+    if !task_references_community(task, &launch.package) {
+        return Err("MAS 插件包名与任务不符".to_string());
+    }
+    if task.mas_community_hash.as_deref().map(str::trim) != Some(launch.plugin_hash.as_str()) {
+        return Err("MAS 社区插件摘要与任务固定版本不符".to_string());
+    }
+    let runtime = crate::mas_assets::verify_trusted_runtime_for_community(&launch.runtime_hash)?;
+    let expected_python = canonical(&runtime.join("python.exe"))?;
+    let actual_python = canonical(Path::new(file))?;
+    if expected_python != actual_python {
+        return Err("MAS 解释器与运行时清单不符".to_string());
+    }
+    let working = canonical(Path::new(working_directory))?;
+    if working != runtime {
+        return Err("MAS 工作目录与运行时清单不符".to_string());
+    }
+    let root = community_directory(root_path, &[])?;
+    let record = load_community_record(&root, &launch.package, &launch.plugin_hash)?;
+    if record.module != launch.module {
+        return Err("社区 MAS 插件模块与启动参数不符".to_string());
+    }
+    if record.runtime_hash != launch.runtime_hash {
+        return Err("社区 MAS 插件运行环境与启动参数不符".to_string());
+    }
+    let plugin_directory = community_directory(
+        &root,
+        &["plugins", launch.package.as_str(), launch.plugin_hash.as_str()],
+    )?;
+    verify_community_directory(
+        &plugin_directory,
+        &launch.plugin_hash,
+        &record.plugin_tree,
+        Some(record.entry.as_str()),
+    )?;
+    let import_root = if record.import_root == "src" {
+        community_directory(&plugin_directory, &["src"])?
+    } else {
+        plugin_directory.clone()
+    };
+    let mut entry_path = plugin_directory.clone();
+    for part in record.entry.split('/') {
+        entry_path.push(part);
+    }
+    let entry_path = canonical(&entry_path)?;
+    if !entry_path.starts_with(&import_root) {
+        return Err("社区 MAS 插件入口路径无效".to_string());
+    }
+    let env_directory = community_directory(&root, &["envs", record.env_id.as_str()])?;
+    verify_community_directory(&env_directory, &record.env_id, &record.env_tree, None)?;
+    community_directory(&env_directory, &["site-packages"])?;
+    Ok(())
+}
+
 fn canonical(path: &Path) -> Result<PathBuf, String> {
     path.canonicalize().map_err(|_| "MAS 组件文件缺失".to_string())
 }
@@ -346,7 +864,17 @@ pub fn start_worker(
     } else {
         None
     };
-    let local = if remote.is_none() {
+    let community_local = if remote.is_none() && is_community_arguments(arguments) {
+        let launch = parse_community_launch(arguments).map_err(StartError::Failed)?;
+        validate_community_launch_at(&community_root(), task, file, &launch, working_directory).map_err(|message| {
+            report("mas_worker_manifest_rejected", 0);
+            StartError::Failed(format!("MAS 执行前校验失败：{message}"))
+        })?;
+        Some(launch)
+    } else {
+        None
+    };
+    let local = if remote.is_none() && community_local.is_none() {
         let launch = parse_launch(arguments).map_err(StartError::Failed)?;
         validate_launch_at(&component_root(), task, file, &launch, working_directory).map_err(|message| {
             report("mas_worker_manifest_rejected", 0);
@@ -397,14 +925,20 @@ pub fn start_worker(
     } else {
         None
     };
-    let (package, module, runtime_hash, plugin_hash) = match (&remote, &local) {
-        (Some(remote), _) => (
+    let (package, module, runtime_hash, plugin_hash) = match (&remote, &community_local, &local) {
+        (Some(remote), _, _) => (
             remote.package.as_str(),
             remote.module.as_str(),
             remote.runtime_hash.as_str(),
             remote.plugin_hash.as_str(),
         ),
-        (_, Some(local)) => (
+        (_, Some(community), _) => (
+            community.package.as_str(),
+            community.module.as_str(),
+            community.runtime_hash.as_str(),
+            community.plugin_hash.as_str(),
+        ),
+        (_, _, Some(local)) => (
             local.package.as_str(),
             local.module.as_str(),
             local.runtime_hash.as_str(),
@@ -412,11 +946,15 @@ pub fn start_worker(
         ),
         _ => return Err(StartError::Failed("MAS 启动参数无效".to_string())),
     };
-    let inherit_admin = crate::mas_assets::verify_worker_files(package, module, runtime_hash, plugin_hash)
-        .map_err(|message| {
-            report("mas_worker_manifest_rejected", 0);
-            StartError::Failed(format!("MAS 执行前校验失败：{message}"))
-        })?;
+    let inherit_admin = if community_local.is_some() {
+        false
+    } else {
+        crate::mas_assets::verify_worker_files(package, module, runtime_hash, plugin_hash)
+            .map_err(|message| {
+                report("mas_worker_manifest_rejected", 0);
+                StartError::Failed(format!("MAS 执行前校验失败：{message}"))
+            })?
+    };
     let privilege = if inherit_admin {
         crate::mas_worker::ExecutionPrivilege::InheritAdmin
     } else {

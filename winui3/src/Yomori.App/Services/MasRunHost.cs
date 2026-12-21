@@ -125,13 +125,32 @@ internal sealed class MasRunHost
     private MasRunHost(TaskConfig task, SecurityIdentifier sid, bool remote)
     {
         _remote = remote;
-        _packageName = (task.MasPlugin ?? string.Empty).Trim();
-        _package = (_remote ? MasComponents.FindTarget(_packageName) : MasComponents.Find(_packageName))
-            ?? throw new InvalidOperationException("当前版本不支持该插件");
+        var requestedPlugin = (task.MasPlugin ?? string.Empty).Trim();
+        if (MasCommunity.TryGetReferencePackage(requestedPlugin, out var communityPackage))
+        {
+            if (remote)
+                throw new InvalidOperationException("社区 MAS 插件仅支持本机执行，不支持跨机或远端通道");
+            if (string.IsNullOrWhiteSpace(task.MasCommunityHash))
+                throw new InvalidOperationException("社区 MAS 插件任务缺少固定版本摘要，请重新选择插件");
+            if (!MasCommunity.TryFindInstalled(communityPackage, task.MasCommunityHash,
+                    out var communityPackageValue, out _, out var communityError))
+                throw new InvalidOperationException("社区插件未安装或文件校验失败：" + communityError);
+            _package = communityPackageValue;
+            _packageName = communityPackageValue.Name;
+        }
+        else
+        {
+            _packageName = requestedPlugin;
+            _package = (_remote ? MasComponents.FindTarget(_packageName) : MasComponents.Find(_packageName))
+                ?? throw new InvalidOperationException("当前版本不支持该插件");
+        }
         _module = (_package.Module ?? string.Empty).Trim();
         _scriptType = (_package.ScriptType ?? string.Empty).Trim();
+        var identityValid = _package.Community
+            ? CommunityPackage(_packageName) && CommunityModule(_module) && CommunityScriptType(_scriptType)
+            : Token(_module, 64) && Token(_scriptType, 80);
         if ((!_package.SupportsExecution && !_package.SupportsMainExecution) ||
-            !Token(_module, 64) || !Token(_scriptType, 80) ||
+            !identityValid ||
             !Hex(_package.Plugin.Hash) || !Hex(_package.Runtime.Hash))
             throw new InvalidOperationException("该插件未声明可用的 MAS 独立执行能力");
         _pluginHash = _package.Plugin.Hash;
@@ -180,8 +199,11 @@ internal sealed class MasRunHost
             _scriptFile = string.Empty;
         }
 
-        _accountRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Yomori", "MAS", "accounts");
-        var scriptsRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Yomori", "MAS", "scripts");
+        var stateBase = _package.Community
+            ? MasCommunity.StateRoot
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Yomori", "MAS");
+        _accountRoot = Path.Combine(stateBase, "accounts");
+        var scriptsRoot = Path.Combine(stateBase, "scripts");
         var scriptHash = SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new[]
         {
             "script", sid.Value, _packageName, _folder.ToUpperInvariant()
@@ -191,9 +213,11 @@ internal sealed class MasRunHost
         _scriptLockPath = _scriptStatePath + ".lock";
         if (!MasRunPolicy.AllowsServicePlugins(_package.InheritAdmin, _package.ServicePlugins.Count))
             throw new InvalidOperationException("管理员档 MAS 插件不支持附加服务插件");
-        _servicePlugins = _remote
-            ? ResolveRemoteServicePlugins(_package)
-            : MasServicePlugins.Normalize(MasComponents.ServicePluginsFor(_packageName));
+        _servicePlugins = _package.Community
+            ? MasCommunity.ResolveServicePlugins(_package)
+            : _remote
+                ? ResolveRemoteServicePlugins(_package)
+                : MasServicePlugins.Normalize(MasComponents.ServicePluginsFor(_packageName));
         if (!MasRunPolicy.AllowsServicePlugins(_package.InheritAdmin, _servicePlugins.Count))
             throw new InvalidOperationException("管理员档 MAS 插件不支持附加服务插件");
 
@@ -437,6 +461,22 @@ internal sealed class MasRunHost
         value.Length > 0 && value.Length <= max &&
         char.IsAsciiLetter(value[0]) &&
         value.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '_' or '-' or '.');
+
+    // 与 Rust mas.rs valid_community_package / valid_module 及 Python Worker 的
+    // _COMMUNITY_PACKAGE / _MODULE 严格一致；官方受信插件仍使用上面的 Token 与 80 字符限制。
+    private static bool CommunityPackage(string? value) =>
+        value is { Length: > 0 and <= 160 } &&
+        (char.IsAsciiLetterLower(value[0]) || char.IsAsciiDigit(value[0])) &&
+        (char.IsAsciiLetterLower(value[^1]) || char.IsAsciiDigit(value[^1])) &&
+        value.All(ch => char.IsAsciiLetterLower(ch) || char.IsAsciiDigit(ch) || ch == '-');
+
+    private static bool CommunityModule(string? value) =>
+        value is { Length: > 0 and <= 64 } &&
+        (char.IsAsciiLetterLower(value[0]) || value[0] == '_') &&
+        value.All(ch => char.IsAsciiLetterLower(ch) || char.IsAsciiDigit(ch) || ch == '_');
+
+    private static bool CommunityScriptType(string? value) =>
+        value is { Length: > 0 and <= 80 } && value.All(ch => !char.IsControl(ch));
 
     private static bool Hex(string? value) =>
         value is { Length: 64 } && value.All(ch => ch is >= 'a' and <= 'f' or >= '0' and <= '9');
@@ -926,15 +966,26 @@ internal sealed class MasRunHost
         if (host._package.InheritAdmin)
             _ = Identity(peer, session, TokenRequirement.Elevated);
         host.ConfigureSession(sid, session, remote: false);
-        if (!Token(host._packageName, 80) || !Token(host._module, 64))
+        if (host._package.Community)
+        {
+            if (!CommunityPackage(host._packageName) || !CommunityModule(host._module) ||
+                !CommunityScriptType(host._scriptType))
+                throw new InvalidOperationException("MAS 社区插件标识无效");
+        }
+        else if (!Token(host._packageName, 80) || !Token(host._module, 64))
+        {
             throw new InvalidOperationException("MAS 组件标识无效");
+        }
         var bound = task.Clone();
         // The target agent only needs the selected component metadata; never forward the
         // controller-encrypted profile to another machine or into agent logs.
         bound.MasProfileJson = null;
         bound.ScriptPath = Path.Combine(host._package.Runtime.DirectoryPath, "python.exe");
         bound.UseArgs = true;
+        // 受信插件沿用原有 15 项参数；社区插件额外带 --mas-community，由 Rust Agent 与 Python Worker
+        // 走独立的社区本机校验分支（受信运行时不变，社区包用本机普通权限）。
         bound.Args = "-I -B -X utf8 -m yomori_worker " + host._pipeName +
+            (host._package.Community ? " --mas-community" : string.Empty) +
             " --mas-package " + host._packageName +
             " --mas-module " + host._module +
             " --mas-runtime " + host._runtimeHash +

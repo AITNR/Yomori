@@ -124,8 +124,10 @@ public sealed partial class TasksPage
         var originalProfile = task.MasProfileJson;
         var channelId = task.ChannelId;
         var remote = ScriptRunsOnRemoteHost(task);
-        var component = (!remote ? MasComponents.GetDisplayStatus(pluginName)?.Installed : null)
-            ?? MasComponents.FindTarget(pluginName);
+        var component = MasPluginResolver.IsCommunity(task)
+            ? MasPluginResolver.Resolve(task, remote)
+            : (!remote ? MasComponents.GetDisplayStatus(pluginName)?.Installed : null)
+                ?? MasComponents.FindTarget(pluginName);
         if (component is null)
         {
             await DialogHelper.ShowMessageAsync("无法更换 MAS 程序",

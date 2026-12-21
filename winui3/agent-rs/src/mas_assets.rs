@@ -1156,6 +1156,24 @@ pub fn verify_worker_files(
     )
 }
 
+pub(crate) fn verify_trusted_runtime_for_community(runtime_hash: &str) -> Result<PathBuf, String> {
+    if !valid_hash(runtime_hash) {
+        return Err("MAS 运行环境摘要无效".to_string());
+    }
+    let manifest = embedded_manifest()?;
+    let runtime = manifest.runtime.as_ref()
+        .ok_or_else(|| "嵌入的组件清单缺少运行环境".to_string())?;
+    if runtime.hash != runtime_hash {
+        return Err("MAS 运行环境摘要与构建清单不符".to_string());
+    }
+    if runtime.tree_sha256.is_none() {
+        return Err("MAS 运行环境缺少版本封条摘要".to_string());
+    }
+    let directory = checked_asset_directory(&component_root(), runtime)?;
+    verify_sealed_asset_at(&directory, runtime)?;
+    Ok(directory)
+}
+
 fn asset_ready_at(root: &Path, asset: &TrustedAsset) -> bool {
     let Ok(directory) = checked_asset_directory(root, asset) else { return false };
     verify_asset_at(&directory, asset).is_ok()

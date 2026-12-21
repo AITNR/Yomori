@@ -104,7 +104,7 @@ internal static partial class MasCatalog
                                                   !IsText(r.GetString(), 2048))) return null;
         var declared = requirements.EnumerateArray().Select(r => r.GetString()!.Trim()).ToArray();
         return origin with { Version = version, UpstreamRequirements = declared,
-            Dependencies = Text(string.Join("、", declared.Take(20)), 500) };
+            RequiresDist = declared, Dependencies = Text(string.Join("、", declared.Take(20)), 500) };
     }
 
     private static bool HasPublishedWheel(JsonElement files) => files.ValueKind == JsonValueKind.Array &&

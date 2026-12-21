@@ -837,7 +837,7 @@ public sealed partial class MainViewModel
             MasComponents.Package? package = null;
             try
             {
-                package = MasComponents.FindTarget(plugin);
+                package = MasPluginResolver.Resolve(task, remote: false) ?? MasComponents.FindTarget(plugin);
             }
             catch (Exception error)
             {

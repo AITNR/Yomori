@@ -21,11 +21,16 @@ internal sealed record MasListing(
     internal bool FromUpstream { get; init; }
     internal string UpstreamPluginId { get; init; } = string.Empty;
     internal string[] UpstreamRequirements { get; init; } = Array.Empty<string>();
+    public string[] RequiresDist { get; init; } = Array.Empty<string>();
+    public string RequiresBackend { get; init; } = string.Empty;
+    public string RequiresApi { get; init; } = string.Empty;
+    public string WheelUrl { get; init; } = string.Empty;
+    public string WheelSha256 { get; init; } = string.Empty;
 
     public override string ToString()
     {
         var component = MasComponents.FindTarget(Package);
-        var privilege = component is null ? string.Empty : "  ·  " + MasCatalog.PrivilegeLabel(component);
+        var privilege = component is null ? "  ·  社区" : "  ·  " + MasCatalog.PrivilegeLabel(component);
         return $"{Name}  ·  {Version}  ·  {Category}{privilege}\n{Package}";
     }
 
@@ -48,7 +53,14 @@ internal sealed record MasListing(
             var component = MasComponents.FindTarget(Package);
             if (component is null)
             {
-                lines.Add("当前 Yomori 尚未提供此插件的受信安装包。包未就绪不代表 AUTO-MAS 未适配。");
+                var compatibility = MasCommunityCompat.Evaluate(this);
+                lines.Add("当前 Yomori 尚未提供此插件的受信安装包；社区插件入口只按声明的 MAS 后端/SDK 兼容范围判断本机安装。");
+                lines.Add("社区插件：来自 MAS 插件中心，只在本机以普通权限安装和执行，不进入官方受信组件清单，也不逐项检测插件代码。");
+                lines.Add("兼容性：" + compatibility.Message);
+                if (compatibility.CanInstall)
+                    lines.Add("安装只核对下载、摘要（来源提供时）与解包路径安全；不承诺插件行为、依赖或安全性。");
+                else
+                    lines.Add("当前 MAS 后端/SDK 不满足插件声明，暂不提供安装入口。");
                 return string.Join("\n", lines);
             }
             if (!string.Equals(component.Version, Version, StringComparison.Ordinal))
@@ -194,6 +206,16 @@ internal static partial class MasCatalog
                 var repository = Field(entry, "repository");
                 var homepage = Field(entry, "homepage");
                 var license = Field(entry, "license");
+                var wheelUrl = Field(entry, "wheel_url");
+                var wheelHash = Field(entry, "wheel_sha256");
+                var requiresDist = ReadStringList(entry, "requires_dist", 64, 500);
+                if (requiresDist.Length == 0)
+                {
+                    var dependencyText = Field(entry, "dependencies");
+                    if (dependencyText.Length > 0 && dependencyText != "未声明")
+                        requiresDist = dependencyText.Split('、', StringSplitOptions.RemoveEmptyEntries |
+                            StringSplitOptions.TrimEntries).Take(64).ToArray();
+                }
                 items.Add(new MasListing(package, name, versionText, Text(Field(entry, "description"), 1200),
                     Text(Field(entry, "dependencies"), 500), Text(license, 80), Text(Field(entry, "author"), 80),
                     IsHttpUrl(repository) ? repository : string.Empty, IsHttpUrl(homepage) ? homepage : string.Empty,
@@ -203,6 +225,12 @@ internal static partial class MasCatalog
                         fromUpstream.ValueKind == JsonValueKind.True,
                     UpstreamPluginId = Text(Field(entry, "upstreamPluginId"), 80),
                     // The unverified presentation cache cannot authorize a fresh compatibility or update calculation.
+                    RequiresDist = requiresDist,
+                    UpstreamRequirements = requiresDist,
+                    RequiresBackend = Text(Field(entry, "requires_backend"), 200),
+                    RequiresApi = Text(Field(entry, "requires_api"), 200),
+                    WheelUrl = IsHttpUrl(wheelUrl) ? wheelUrl : string.Empty,
+                    WheelSha256 = IsSha256(wheelHash) ? wheelHash.ToLowerInvariant() : string.Empty,
                 });
                 if (items.Count >= 500) break;
             }
@@ -273,11 +301,22 @@ internal static partial class MasCatalog
                 var repository = UrlField(entry, "repository");
                 var homepage = UrlField(entry, "homepage");
                 var license = NormalizeLicense(Field(entry, "license"));
+                var wheelUrl = UrlField(entry, "wheel_url");
+                if (wheelUrl.Length == 0) wheelUrl = UrlField(entry, "download_url");
+                var wheelHash = Field(entry, "wheel_sha256");
+                if (wheelHash.Length == 0) wheelHash = Field(entry, "sha256");
+                var requiresBackend = CompatRange(entry, "requires_backend");
+                var requiresApi = CompatRange(entry, "requires_api");
                 items.TryAdd(package, new MasListing(package, name, version,
                     Text(Local("description_i18n"), 1200), dependencies.Length == 0 ? "未声明" : dependencies,
                     license, Text(Field(entry, "author"), 80), repository, homepage, Category(tags), tags)
                 {
                     FromUpstream = true, UpstreamPluginId = pluginId, UpstreamRequirements = requirements,
+                    RequiresDist = requirements,
+                    RequiresBackend = requiresBackend,
+                    RequiresApi = requiresApi,
+                    WheelUrl = wheelUrl,
+                    WheelSha256 = IsSha256(wheelHash) ? wheelHash.ToLowerInvariant() : string.Empty,
                 });
             }
             if (items.Count == 0) throw new InvalidDataException("目录中没有有效插件。");
@@ -313,6 +352,11 @@ internal static partial class MasCatalog
                     ["tags"] = entry.Tags,
                     ["fromUpstream"] = entry.FromUpstream,
                     ["upstreamPluginId"] = entry.UpstreamPluginId,
+                    ["requires_dist"] = new JsonArray(entry.RequiresDist.Select(item => (JsonNode)JsonValue.Create(item)!).ToArray()),
+                    ["requires_backend"] = entry.RequiresBackend,
+                    ["requires_api"] = entry.RequiresApi,
+                    ["wheel_url"] = entry.WheelUrl,
+                    ["wheel_sha256"] = entry.WheelSha256,
                 });
             }
             var payload = new JsonObject { ["schema"] = 2, ["entries"] = array }.ToJsonString();
@@ -513,6 +557,45 @@ internal static partial class MasCatalog
             return "脚本";
         return "工具";
     }
+
+    private static string[] ReadStringList(JsonElement node, string key, int maxItems, int maxLength)
+    {
+        if (!node.TryGetProperty(key, out var value)) return Array.Empty<string>();
+        var result = new List<string>();
+        if (value.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in value.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String) continue;
+                var text = Text(item.GetString() ?? string.Empty, maxLength);
+                if (text.Length > 0) result.Add(text);
+                if (result.Count >= maxItems) break;
+            }
+        }
+        else if (value.ValueKind == JsonValueKind.String)
+        {
+            foreach (var part in (value.GetString() ?? string.Empty).Split(','))
+            {
+                var text = Text(part, maxLength);
+                if (text.Length > 0) result.Add(text);
+                if (result.Count >= maxItems) break;
+            }
+        }
+        return result.ToArray();
+    }
+
+    private static string CompatRange(JsonElement node, string key)
+    {
+        if (!node.TryGetProperty(key, out var value)) return string.Empty;
+        if (value.ValueKind == JsonValueKind.String) return Text(value.GetString() ?? string.Empty, 200);
+        if (value.ValueKind == JsonValueKind.Array)
+            return Text(string.Join(",", value.EnumerateArray().Where(item => item.ValueKind == JsonValueKind.String)
+                .Select(item => (item.GetString() ?? string.Empty).Trim()).Where(item => item.Length > 0)), 200);
+        return string.Empty;
+    }
+
+    private static bool IsSha256(string value) =>
+        value.Length == 64 && value.All(ch => ch is >= '0' and <= '9' or >= 'a' and <= 'f' or >= 'A' and <= 'F');
 
     private static bool IsText(string? value, int max) =>
         !string.IsNullOrWhiteSpace(value) && value.Length <= max && value.All(ch => !char.IsControl(ch));

@@ -81,6 +81,7 @@ public sealed class SubtaskConfig : ObservableObject
 public sealed class TaskConfig : ObservableObject, ICloneable
 {
     private string? _masPlugin;
+    private string? _masCommunityHash;
     private string? _masProfileJson;
 
     [JsonPropertyName("mas_plugin")]
@@ -89,6 +90,15 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     {
         get => _masPlugin;
         set => SetProperty(ref _masPlugin, string.IsNullOrWhiteSpace(value) ? null : value.Trim());
+    }
+
+    // 社区插件任务固定 wheel 摘要；官方受信任务和旧任务没有该字段，继续沿用原路径。
+    [JsonPropertyName("mas_community_hash")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? MasCommunityHash
+    {
+        get => _masCommunityHash;
+        set => SetProperty(ref _masCommunityHash, string.IsNullOrWhiteSpace(value) ? null : value.Trim());
     }
 
     // DPAPI 加密后的 {script,users,user,plans} 正文；配置会被导出/备份，明文凭据不落盘。
@@ -425,7 +435,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         if (string.IsNullOrWhiteSpace(_masPlugin) || string.IsNullOrWhiteSpace(_masProfileJson)) return;
         try
         {
-            if (MasProfile.PluginSchemaResolver?.Invoke(_masPlugin!) is not { } resolved) return;
+            if (MasPluginResolver.ResolveProfileSchema(_masPlugin, _masCommunityHash) is not { } resolved) return;
             var schema = MasProfile.NormalizeSchema(resolved.ScriptType, resolved.Schema);
             var root = MasProfile.ScriptValueFromScriptPath(_scriptPath, schema);
             if (root is null) return;
@@ -1012,6 +1022,9 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         // 导入的旧配置、手写的尾随空格都在这一步收敛。
         CleanupPresetId = (CleanupPresetId ?? string.Empty).Trim();
         CleanupRev = Math.Max(0, CleanupRev);
+        _masPlugin = string.IsNullOrWhiteSpace(_masPlugin) ? null : _masPlugin.Trim();
+        _masCommunityHash = string.IsNullOrWhiteSpace(_masCommunityHash) ? null : _masCommunityHash.Trim();
+        if (_masPlugin is null || !MasCommunity.IsReference(_masPlugin)) _masCommunityHash = null;
         LauncherProcess = KeywordHelper.ToText(KeywordHelper.Normalize(LauncherProcess));
         MainProcess = KeywordHelper.ToText(KeywordHelper.Normalize(MainProcess));
         GameProcess = KeywordHelper.ToText(KeywordHelper.Normalize(GameProcess));

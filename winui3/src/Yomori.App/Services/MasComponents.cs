@@ -154,19 +154,30 @@ internal static class MasComponents
 
     private static (string ScriptType, MasEditorSchema Schema)? ResolveProfileSchema(string name)
     {
+        if (MasCommunity.TryGetReferencePackage(name, out var communityPackage))
+        {
+            var installed = MasCommunity.FindInstalledLatest(communityPackage);
+            if (installed is { Editor: { } communityEditor } && installed.ScriptType.Length > 0)
+                return (installed.ScriptType, communityEditor);
+            return null;
+        }
         if (Find(name) is not { } package) return null;
         return (package.ScriptType, package.Editor ?? MasEditorSchema.Legacy(package.ScriptType));
     }
 
     internal sealed record Asset(string Name, string Hash, long Bytes, string Entry, string TreeSha256 = "")
     {
-        internal string DirectoryPath => Path.Combine(ComponentRoot, Name, Hash);
+        internal bool Community { get; init; }
+        internal string CommunityKind { get; init; } = string.Empty;
+        internal string? DirectoryOverride { get; init; }
+        internal string DirectoryPath => DirectoryOverride ?? Path.Combine(ComponentRoot, Name, Hash);
         internal bool Ready
         {
             get
             {
                 try
                 {
+                    if (Community) return MasCommunity.VerifyCommunityAsset(this, out _);
                     VerifyComponentAsset(this, requireSeal: false, "MAS 组件", verifyLegacyLayout: false);
                     return true;
                 }
@@ -197,7 +208,15 @@ internal static class MasComponents
         internal int PolicyVersion { get; init; } = ExecutionPolicyVersion;
         internal string ExecutionPrivilege => InheritAdmin ? ExecutionPrivilegeInheritAdmin : ExecutionPrivilegeOrdinary;
         internal IReadOnlyList<ServicePlugin> ServicePlugins { get; init; } = Array.Empty<ServicePlugin>();
-        internal bool CoreReady => Runtime.Ready && Plugin.Ready;
+        internal bool Community { get; init; }
+        internal string CommunityPackageName { get; init; } = string.Empty;
+        internal string CommunityEnvId { get; init; } = string.Empty;
+        internal string CommunityWheelHash { get; init; } = string.Empty;
+        internal string CommunityImportRoot { get; init; } = ".";
+        internal string CommunityRuntimeHash { get; init; } = string.Empty;
+        internal Asset? Environment { get; init; }
+        internal bool CoreReady => Runtime.Ready && Plugin.Ready &&
+                                   (!Community || Environment is { Ready: true });
         internal bool Ready => MasComponents.IsPackageReady(this);
         internal long MissingBytes => MasComponents.MissingPackageBytes(this);
         internal bool RuntimeBundled => MasComponents.HasBundledArchiveCandidate(Runtime);
@@ -659,6 +678,15 @@ internal static class MasComponents
     internal static void VerifyExecutionFiles(Package package)
     {
         if (package is null) throw new ArgumentNullException(nameof(package));
+        if (package.Community)
+        {
+            if (package.InheritAdmin || package.RequiresElevation)
+                throw new InvalidDataException("社区插件不能使用管理员继承权限");
+            VerifyExecutionAsset(package.Runtime, requireSeal: false, "运行时", new HashSet<string>(StringComparer.Ordinal));
+            if (!MasCommunity.VerifyCommunityPackage(package, out var reason))
+                throw new InvalidDataException(reason);
+            return;
+        }
         var verified = new HashSet<string>(StringComparer.Ordinal);
         VerifyExecutionAsset(package.Runtime, package.InheritAdmin, "运行时", verified);
         VerifyExecutionAsset(package.Plugin, package.InheritAdmin, $"插件 {package.Name}", verified);
@@ -970,6 +998,11 @@ internal static class MasComponents
     }
 
     internal static string SdkVersion => Current?.Sdk ?? string.Empty;
+    internal static string BackendVersion => Current is { RuntimeTag.Length: > 0 } catalog &&
+        char.IsAsciiDigit(catalog.RuntimeTag[0]) && catalog.RuntimeTag.Any(ch => ch == '.')
+        ? catalog.RuntimeTag : SdkVersion;
+    internal static Asset? RuntimeAsset => Current?.Runtime;
+    internal static string RuntimeHash => Current?.Runtime.Hash ?? string.Empty;
 
     internal static IReadOnlyList<Package> All()
     {
@@ -1095,6 +1128,7 @@ internal static class MasComponents
     // use current files and the normal recovery, trust, and execution checks.
     private static bool IsPackageReady(Package package, DisplayProbe? probe = null)
     {
+        if (package.Community) return MasCommunity.VerifyCommunityPackage(package, out _);
         if (!ReadyForProbe(package.Runtime, probe) || !ReadyForProbe(package.Plugin, probe)) return false;
         if (package.ServicePlugins.Count == 0) return true;
         if ((probe?.Catalog ?? Current) is not { } catalog) return false;
@@ -1116,6 +1150,16 @@ internal static class MasComponents
 
     private static long MissingPackageBytes(Package package, DisplayProbe? probe = null)
     {
+        if (package.Community)
+        {
+            if (package.Ready) return 0;
+            long communityMissing = 0;
+            if (!package.Runtime.Ready && !HasBundledArchiveCandidate(package.Runtime))
+                communityMissing += package.Runtime.Bytes;
+            if (!package.Plugin.Ready) communityMissing += package.Plugin.Bytes;
+            if (package.Environment is { Ready: false } environment) communityMissing += environment.Bytes;
+            return communityMissing;
+        }
         long total = ReadyForProbe(package.Runtime, probe) || HasBundledArchiveCandidate(package.Runtime) ? 0 : package.Runtime.Bytes;
         if (!ReadyForProbe(package.Plugin, probe)) total += package.Plugin.Bytes;
         if ((probe?.Catalog ?? Current) is not { } catalog || package.ServicePlugins.Count == 0) return total;
@@ -2250,6 +2294,22 @@ internal static class MasComponents
             !TryReadOptionalHash(element, "tree_sha256", out var treeSha256))
             return null;
         return new Asset(name, hash, bytes, entry, treeSha256);
+    }
+
+    /// <summary>只安装受信私有运行时，供本机社区插件读取声明和执行任务共用；不安装或放宽受信插件。</summary>
+    internal static async Task InstallRuntimeAsync(UpdateNetworkSettings network, IProgress<string> status,
+        CancellationToken token)
+    {
+        if (Current is not { } catalog)
+            throw new InvalidDataException("当前受信组件目录不可用");
+        var runtime = catalog.Runtime;
+        if (RuntimeAsset is not { } runtimeAsset ||
+            !string.Equals(runtime.Hash, runtimeAsset.Hash, StringComparison.Ordinal) ||
+            runtime.Bytes != runtimeAsset.Bytes ||
+            !string.Equals(runtime.Entry, runtimeAsset.Entry, StringComparison.Ordinal))
+            throw new InvalidDataException("运行时与当前受信目标不一致");
+        await InstallAssetAsync(runtime, catalog.RuntimeTag, "私有 Python 和 MAS SDK", null,
+            network, status, token).ConfigureAwait(false);
     }
 
     internal static async Task InstallAsync(Package package, UpdateNetworkSettings network, IProgress<string> status, CancellationToken token)

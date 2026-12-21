@@ -117,13 +117,17 @@ public sealed partial class TasksPage
 
         var pluginName = task.MasPlugin!;
         var remote = ScriptRunsOnRemoteHost(task);
-        var component = (!remote ? MasComponents.GetDisplayStatus(pluginName)?.Installed : null)
-            ?? MasComponents.FindTarget(pluginName);
+        var component = MasPluginResolver.IsCommunity(task)
+            ? MasPluginResolver.Resolve(task, remote)
+            : (!remote ? MasComponents.GetDisplayStatus(pluginName)?.Installed : null)
+                ?? MasComponents.FindTarget(pluginName);
         if (component is null)
         {
-            ShowMasHostMessage("MAS 组件缺失",
-                $"当前 Yomori 构建未内置插件「{pluginName}」的受信组件，无法编辑账号、脚本与计划。" +
-                "请返回总览，进入「Yomori 管理」→「MAS 插件中心」查看或安装对应组件。");
+            ShowMasHostMessage(MasPluginResolver.IsCommunity(task) ? "社区 MAS 插件不可用" : "MAS 组件缺失",
+                MasPluginResolver.IsCommunity(task)
+                    ? "社区插件仅支持在本机执行；若插件已安装但仍缺失，请按同一版本在 MAS 插件中心重新安装。原任务配置和凭据保持不变。"
+                    : $"当前 Yomori 构建未内置插件「{pluginName}」的受信组件，无法编辑账号、脚本与计划。" +
+                      "请返回总览，进入「Yomori 管理」→「MAS 插件中心」查看或安装对应组件。");
             return;
         }
 
@@ -322,12 +326,15 @@ public sealed partial class TasksPage
     {
         if (task.MasPlugin is null || !task.IsScriptTask)
             return (false, "不适用", "不适用", string.Empty);
-        var pluginName = task.MasPlugin!;
         var remote = ScriptRunsOnRemoteHost(task);
-        var component = (!remote ? MasComponents.GetDisplayStatus(pluginName)?.Installed : null)
-            ?? MasComponents.FindTarget(pluginName);
+        var pluginName = task.MasPlugin!;
+        var component = MasPluginResolver.IsCommunity(task)
+            ? MasPluginResolver.Resolve(task, remote)
+            : (!remote ? MasComponents.GetDisplayStatus(pluginName)?.Installed : null)
+                ?? MasComponents.FindTarget(pluginName);
         if (component is null)
-            return (false, "组件缺失", "请在 Yomori 管理 → MAS 插件中心查看", string.Empty);
+            return (false, "组件缺失", MasPluginResolver.IsCommunity(task)
+                ? "请按同一版本在 MAS 插件中心重新安装社区插件" : "请在 Yomori 管理 → MAS 插件中心查看", string.Empty);
 
         MasEditorSchema schema;
         try

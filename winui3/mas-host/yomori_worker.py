@@ -2,10 +2,12 @@
 import asyncio
 import ctypes as ct
 from ctypes import wintypes as wt
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -29,6 +31,13 @@ from yomori_admin import (
 HOME = Path(sys.executable).resolve().parent
 _PIPE = re.compile(r'YomoriMas_[0-9a-f]{32}')
 _PACKAGE = re.compile(r'auto-mas-[a-z0-9][a-z0-9-]{0,80}')
+_COMMUNITY_PACKAGE = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,158}[a-z0-9])?')
+_COMMUNITY_ROOT_NAME = 'MAS-Community'
+_COMMUNITY_MANAGEMENT = frozenset(('.ready', '.files', '.component.json'))
+_COMMUNITY_MAX_FILES = 20000
+_COMMUNITY_MAX_SEAL_BYTES = 16 * 1024 * 1024
+_COMMUNITY_MAX_REGISTRY_BYTES = 1024 * 1024
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _MODULE = re.compile(r'[a-z_][a-z0-9_]{0,63}')
 _DIGEST = re.compile(r'[a-f0-9]{64}')
 _TERMINAL_CODES = frozenset(('ok', 'error', 'cancelled', 'fluxdown_cancel_unconfirmed'))
@@ -116,7 +125,7 @@ class _PipeWire:
 
 
 def parse_options(args):
-    options = {'limited': False, 'inherit_admin': False}
+    options = {'limited': False, 'inherit_admin': False, 'community': False}
     index = 0
     while index < len(args):
         name = args[index]
@@ -129,6 +138,11 @@ def parse_options(args):
             if options['inherit_admin']:
                 raise ValueError('duplicate worker argument')
             options['inherit_admin'] = True
+            index += 1
+        elif name == '--mas-community':
+            if options['community']:
+                raise ValueError('duplicate worker argument')
+            options['community'] = True
             index += 1
         elif name in ('--mas-package', '--mas-module', '--mas-hash', '--mas-runtime') and index + 1 < len(args):
             if name in options:
@@ -590,6 +604,450 @@ def _verify_component(request, options):
     if runtime_marker.is_file() and _DIGEST.fullmatch(home_digest) and runtime_marker.read_text('utf8').strip() != home_digest:
         raise ValueError('bad runtime marker')
     return module, plugin
+
+
+def _community_plain_stat(path):
+    try:
+        info = os.lstat(str(path))
+    except OSError as error:
+        raise ValueError('community component path missing') from error
+    if getattr(info, 'st_file_attributes', 0) & _FILE_ATTRIBUTE_REPARSE_POINT or stat.S_ISLNK(info.st_mode):
+        raise ValueError('community component path contains reparse point')
+    return info
+
+
+def _community_directory(root, parts):
+    root = Path(root)
+    info = _community_plain_stat(root)
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError('community component root missing')
+    root = root.resolve()
+    current = root
+    for part in parts:
+        if not isinstance(part, str) or not part or part in ('.', '..') or \
+                '/' in part or '\\' in part or ':' in part:
+            raise ValueError('invalid community component path')
+        current = current / part
+        info = _community_plain_stat(current)
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError('community component directory missing')
+    resolved = current.resolve()
+    if not _within(resolved, root):
+        raise ValueError('community component path escapes root')
+    return resolved
+
+
+def _community_read_bytes(path, limit):
+    info = _community_plain_stat(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('community component file invalid')
+    if info.st_size > limit:
+        raise ValueError('community component file too large')
+    with open(path, 'rb') as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError('community component file too large')
+    return data
+
+
+def _community_sha256_file(path):
+    info = _community_plain_stat(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('community component file invalid')
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _community_relative_ok(relative):
+    if not isinstance(relative, str) or not relative or \
+            len(relative.encode('utf-16-le', 'surrogatepass')) // 2 > 1024:
+        return False
+    if '\\' in relative or ':' in relative or \
+            any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in relative):
+        return False
+    try:
+        relative.encode('utf-8')
+    except UnicodeEncodeError:
+        return False
+    for part in relative.split('/'):
+        if not part or part in ('.', '..') or part.endswith('.') or part.endswith(' '):
+            return False
+        stem = part.split('.', 1)[0].rstrip(' ').upper()
+        if stem in ('CON', 'PRN', 'AUX', 'NUL'):
+            return False
+        if len(stem) == 4 and stem[:3] in ('COM', 'LPT') and stem[3] in '123456789':
+            return False
+    return True
+
+
+def _community_parse_seal(data, expected_tree):
+    if not data or len(data) > _COMMUNITY_MAX_SEAL_BYTES:
+        raise ValueError('community component seal size invalid')
+    if hashlib.sha256(data).hexdigest() != expected_tree:
+        raise ValueError('community component seal digest mismatch')
+    if not data.endswith(b'\n'):
+        raise ValueError('community component seal format invalid')
+    entries = {}
+    previous = None
+    for line in data[:-1].split(b'\n'):
+        if len(line) < 67 or line[64:66] != b'  ':
+            raise ValueError('community component seal line invalid')
+        digest_bytes = line[:64]
+        if len(digest_bytes) != 64 or any(
+                not (48 <= byte <= 57 or 97 <= byte <= 102) for byte in digest_bytes):
+            raise ValueError('community component seal file digest invalid')
+        path_bytes = line[66:]
+        if previous is not None and previous >= path_bytes:
+            raise ValueError('community component seal paths not sorted or duplicated')
+        previous = path_bytes
+        try:
+            relative = path_bytes.decode('utf-8')
+        except UnicodeDecodeError as error:
+            raise ValueError('community component seal path is not UTF-8') from error
+        if not _community_relative_ok(relative) or relative in _COMMUNITY_MANAGEMENT:
+            raise ValueError('community component seal path invalid')
+        if relative in entries:
+            raise ValueError('community component seal path duplicated')
+        entries[relative] = digest_bytes.decode('ascii')
+        if len(entries) > _COMMUNITY_MAX_FILES:
+            raise ValueError('community component seal too many entries')
+    if not entries:
+        raise ValueError('community component seal empty')
+    return entries
+
+
+def _community_walk_files(directory):
+    files = {}
+    count = 0
+
+    def visit(current, prefix):
+        nonlocal count
+        try:
+            with os.scandir(str(current)) as iterator:
+                entries = sorted(
+                    ((entry.name, entry.path) for entry in iterator),
+                    key=lambda item: item[0],
+                )
+        except OSError as error:
+            raise ValueError('community component directory unreadable') from error
+        for name, path_text in entries:
+            relative = name if not prefix else prefix + '/' + name
+            if not _community_relative_ok(relative):
+                raise ValueError('community component path invalid')
+            path = Path(path_text)
+            info = _community_plain_stat(path)
+            if stat.S_ISDIR(info.st_mode):
+                visit(path, relative)
+            elif stat.S_ISREG(info.st_mode):
+                count += 1
+                if count > _COMMUNITY_MAX_FILES:
+                    raise ValueError('community component too many files')
+                files[relative] = path
+            else:
+                raise ValueError('community component file type unsupported')
+
+    visit(Path(directory), '')
+    return files
+
+
+def _verify_community_directory(directory, marker, expected_tree, required_entry=None):
+    if not isinstance(marker, str) or not _DIGEST.fullmatch(marker):
+        raise ValueError('community component marker invalid')
+    if not isinstance(expected_tree, str) or not _DIGEST.fullmatch(expected_tree):
+        raise ValueError('community component tree digest invalid')
+    info = _community_plain_stat(directory)
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError('community component directory invalid')
+    ready = _community_read_bytes(directory / '.ready', 128)
+    if ready != marker.encode('ascii'):
+        raise ValueError('community component marker mismatch')
+    seal = _community_parse_seal(
+        _community_read_bytes(directory / '.files', _COMMUNITY_MAX_SEAL_BYTES),
+        expected_tree,
+    )
+    actual = _community_walk_files(directory)
+    seen = 0
+    for relative, path in actual.items():
+        if relative in _COMMUNITY_MANAGEMENT:
+            continue
+        expected = seal.get(relative)
+        if expected is None:
+            raise ValueError('community component unsealed file')
+        if _community_sha256_file(path) != expected:
+            raise ValueError('community component file digest mismatch')
+        seen += 1
+    if seen != len(seal):
+        raise ValueError('community component seal count mismatch')
+    if required_entry is not None:
+        if not _community_relative_ok(required_entry) or required_entry not in seal:
+            raise ValueError('community component entry not sealed')
+        entry_path = directory.joinpath(*required_entry.split('/'))
+        entry_info = _community_plain_stat(entry_path)
+        if not stat.S_ISREG(entry_info.st_mode):
+            raise ValueError('community component entry invalid')
+
+
+def _community_load_record(root, package, wheel_hash):
+    if not isinstance(package, str) or not _COMMUNITY_PACKAGE.fullmatch(package):
+        raise ValueError('community plugin package invalid')
+    if not isinstance(wheel_hash, str) or not _DIGEST.fullmatch(wheel_hash):
+        raise ValueError('community plugin hash invalid')
+    registry_dir = _community_directory(root, ('registry', 'packages', package))
+    record_path = registry_dir / (wheel_hash + '.json')
+    raw = _community_read_bytes(record_path, _COMMUNITY_MAX_REGISTRY_BYTES)
+    try:
+        document = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError) as error:
+        raise ValueError('community plugin registry invalid') from error
+    if not isinstance(document, dict):
+        raise ValueError('community plugin registry invalid')
+    if type(document.get('schema')) is not int or document['schema'] != 1:
+        raise ValueError('community plugin registry schema unsupported')
+    values = {}
+    for key in (
+            'package', 'module', 'entry', 'import_root', 'wheel_hash',
+            'runtime_hash', 'env_id', 'plugin_tree', 'env_tree'):
+        value = document.get(key)
+        if not isinstance(value, str):
+            raise ValueError('community plugin registry missing field')
+        value = value.strip()
+        if not value:
+            raise ValueError('community plugin registry missing field')
+        values[key] = value
+    if values['package'] != package or values['wheel_hash'] != wheel_hash:
+        raise ValueError('community plugin registry mismatch')
+    if not _MODULE.fullmatch(values['module']):
+        raise ValueError('community plugin module invalid')
+    import_root = values['import_root']
+    if import_root == '.':
+        expected_entry = values['module'] + '/__init__.py'
+    elif import_root == 'src':
+        expected_entry = 'src/' + values['module'] + '/__init__.py'
+    else:
+        raise ValueError('community plugin import root invalid')
+    if values['entry'] != expected_entry or not _community_relative_ok(values['entry']):
+        raise ValueError('community plugin entry invalid')
+    for key in ('runtime_hash', 'env_id', 'plugin_tree', 'env_tree'):
+        if not _DIGEST.fullmatch(values[key]):
+            raise ValueError('community plugin digest invalid')
+    record = dict(document)
+    record.update(values)
+    return record
+
+
+def _verify_community_package(root, package, wheel_hash):
+    record = _community_load_record(root, package, wheel_hash)
+    plugin_directory = _community_directory(root, ('plugins', package, wheel_hash))
+    _verify_community_directory(plugin_directory, wheel_hash, record['plugin_tree'], record['entry'])
+    if record['import_root'] == 'src':
+        plugin_root = _community_directory(plugin_directory, ('src',))
+    else:
+        plugin_root = plugin_directory
+    entry_path = plugin_directory.joinpath(*record['entry'].split('/'))
+    entry_info = _community_plain_stat(entry_path)
+    if not stat.S_ISREG(entry_info.st_mode) or not _within(entry_path.resolve(), plugin_root):
+        raise FileNotFoundError(package)
+    env_directory = _community_directory(root, ('envs', record['env_id']))
+    _verify_community_directory(env_directory, record['env_id'], record['env_tree'])
+    env_site = _community_directory(env_directory, ('site-packages',))
+    return record, plugin_root, env_site
+
+
+def _verify_community_component(request, options, *, with_environment=False):
+    if options.get('inherit_admin'):
+        raise ValueError('community plugin requires ordinary privilege')
+    if not (options.get('community') or options.get('--mas-community')):
+        raise ValueError('community worker option missing')
+    module = request.get('module')
+    if not isinstance(module, str) or not _MODULE.fullmatch(module):
+        raise ValueError('bad adapter module')
+    digest = request.pop('plugin_hash', None)
+    if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
+        raise ValueError('bad plugin version')
+    package = request.pop('plugin_package', None)
+    if package is None:
+        package = options.get('--mas-package')
+    if not isinstance(package, str) or not _COMMUNITY_PACKAGE.fullmatch(package):
+        raise ValueError('bad plugin package')
+    if options.get('--mas-package') not in (None, package) or \
+            options.get('--mas-module') not in (None, module) or \
+            options.get('--mas-hash') not in (None, digest):
+        raise ValueError('worker launch metadata mismatch')
+    home_path = Path(HOME)
+    home_info = _community_plain_stat(home_path)
+    if not stat.S_ISDIR(home_info.st_mode):
+        raise ValueError('bad trusted runtime path')
+    home = home_path.resolve()
+    if not _DIGEST.fullmatch(home.name):
+        raise ValueError('bad trusted runtime path')
+    runtime_marker = home / '.ready'
+    runtime_marker_info = _community_plain_stat(runtime_marker)
+    if not stat.S_ISREG(runtime_marker_info.st_mode):
+        raise ValueError('bad runtime marker')
+    try:
+        runtime_text = _community_read_bytes(runtime_marker, 128).decode('utf-8').strip()
+    except UnicodeDecodeError as error:
+        raise ValueError('bad runtime marker') from error
+    if runtime_text != home.name:
+        raise ValueError('bad runtime marker')
+    runtime_option = options.get('--mas-runtime')
+    if runtime_option is not None:
+        if not isinstance(runtime_option, str) or not _DIGEST.fullmatch(runtime_option) or \
+                runtime_option != home.name:
+            raise ValueError('worker launch metadata mismatch')
+    root = _community_directory(home.parent.parent.parent / _COMMUNITY_ROOT_NAME, ())
+    record, plugin_root, env_site = _verify_community_package(root, package, digest)
+    if record['module'] != module:
+        raise ValueError('community plugin module mismatch')
+    if record['runtime_hash'] != home.name:
+        raise ValueError('community plugin runtime mismatch')
+    if with_environment:
+        return module, plugin_root, env_site, record
+    return module, plugin_root
+
+
+def _community_resolve_service(root, module_name):
+    packages_dir = _community_directory(root, ('registry', 'packages'))
+    try:
+        with os.scandir(str(packages_dir)) as iterator:
+            package_entries = sorted(
+                ((entry.name, entry.path) for entry in iterator),
+                key=lambda item: item[0],
+            )
+    except OSError as error:
+        raise ValueError('community service registry unreadable') from error
+    candidates = []
+    for package_name, package_path_text in package_entries:
+        if not _COMMUNITY_PACKAGE.fullmatch(package_name):
+            continue
+        package_path = Path(package_path_text)
+        try:
+            info = _community_plain_stat(package_path)
+        except ValueError:
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        try:
+            with os.scandir(str(package_path)) as iterator:
+                version_entries = sorted(
+                    ((entry.name, entry.path) for entry in iterator),
+                    key=lambda item: item[0],
+                )
+        except OSError:
+            continue
+        for version_name, version_path_text in version_entries:
+            if not version_name.endswith('.json'):
+                continue
+            wheel_hash = version_name[:-5]
+            if not _DIGEST.fullmatch(wheel_hash):
+                continue
+            version_path = Path(version_path_text)
+            try:
+                info = _community_plain_stat(version_path)
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                record, plugin_root, _env_site = _verify_community_package(
+                    root, package_name, wheel_hash)
+            except (ValueError, OSError):
+                continue
+            if not (module_name == record['module'] or module_name.startswith(record['module'] + '.')):
+                continue
+            if not _module_exists(plugin_root, module_name):
+                continue
+            identity = (package_name, wheel_hash)
+            if identity not in candidates:
+                candidates.append(identity)
+    if not candidates:
+        raise ValueError('community service plugin missing')
+    if len(candidates) != 1:
+        raise ValueError('ambiguous community service plugin module')
+    return candidates[0]
+
+
+def _validate_community_service_plugins(request, main_module, main_record, main_digest):
+    raw = request.get('service_plugins')
+    if raw is None:
+        items = []
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        raise ValueError('invalid service plugin list')
+    if len(items) > _MAX_SERVICE_PLUGINS:
+        raise ValueError('too many service plugins')
+    home = Path(HOME).resolve()
+    root = _community_directory(home.parent.parent.parent / _COMMUNITY_ROOT_NAME, ())
+    names = set()
+    module_roots = {}
+    plan = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError('invalid service plugin entry')
+        if set(item) - _SERVICE_PLUGIN_KEYS:
+            raise ValueError('invalid service plugin field')
+        name = item.get('name')
+        if not isinstance(name, str) or not name.strip() or len(name) > 128 or \
+                not all(ord(ch) >= 32 and ord(ch) != 127 for ch in name):
+            raise ValueError('invalid service plugin name')
+        if name in names:
+            raise ValueError('duplicate service plugin name')
+        names.add(name)
+        spec = item.get('module')
+        if not isinstance(spec, str):
+            raise ValueError('invalid service plugin module')
+        match = _SERVICE_SPEC.fullmatch(spec)
+        if match is None:
+            raise ValueError('invalid service plugin module')
+        module_name = spec.partition(':')[0]
+        class_name = match.group(1)
+        if module_name == main_module:
+            raise ValueError('service plugin duplicates main plugin')
+        phase = item.get('phase', 'before')
+        if phase not in ('before', 'after'):
+            raise ValueError('invalid service plugin phase')
+        config = item.get('config')
+        if config is not None and not isinstance(config, dict):
+            raise ValueError('invalid service plugin config')
+        has_package = 'plugin_package' in item
+        has_hash = 'plugin_hash' in item
+        if has_package or has_hash:
+            if not (has_package and has_hash):
+                raise ValueError('incomplete service plugin metadata')
+            service_package = item.get('plugin_package')
+            service_hash = item.get('plugin_hash')
+        else:
+            service_package, service_hash = _community_resolve_service(root, module_name)
+        if service_package == main_record['package'] and service_hash == main_digest:
+            raise ValueError('service plugin cannot reference main plugin')
+        record, service_root, service_env_site = _verify_community_package(
+            root, service_package, service_hash)
+        if record['runtime_hash'] != main_record['runtime_hash']:
+            raise ValueError('service plugin runtime mismatch')
+        package_module = record['module']
+        if not (module_name == package_module or module_name.startswith(package_module + '.')):
+            raise ValueError('service plugin module mismatch')
+        if not _module_exists(service_root, module_name):
+            raise ValueError('service plugin module missing')
+        previous_root = module_roots.get(module_name)
+        if previous_root is not None and previous_root != service_root:
+            raise ValueError('ambiguous service plugin module')
+        module_roots[module_name] = service_root
+        plan.append({
+            'name': name,
+            'module': spec,
+            'phase': phase,
+            'config': config,
+            'module_name': module_name,
+            'class_name': class_name,
+            'root': service_root,
+            'env_site': str(service_env_site),
+        })
+    return plan
 
 
 _SCHEMA_VERSION = 1
@@ -1186,10 +1644,20 @@ async def run(wire, work, options=None, log=None):
     validate_session_envelope(request, _SessionUnsupported)
     request_digest = request.get('plugin_hash')
     declared_package = request.get('plugin_package')
-    module, plugin = _verify_component(request, options)
+    community = bool(options.get('community') or options.get('--mas-community'))
+    community_record = None
+    community_site = None
+    if community:
+        module, plugin, community_site, community_record = _verify_community_component(
+            request, options, with_environment=True)
+    else:
+        module, plugin = _verify_component(request, options)
     request_package = declared_package
     if request_package is None:
-        request_package = 'auto-mas-' + module.replace('_', '-')
+        if community:
+            request_package = community_record['package']
+        else:
+            request_package = 'auto-mas-' + module.replace('_', '-')
     admin_policy = authorize_execution(
         HOME,
         request_package,
@@ -1199,7 +1667,11 @@ async def run(wire, work, options=None, log=None):
         bool(options.get('inherit_admin', False)),
     )
     request['module'] = module
-    service_plan = _validate_service_plugins(request, module, plugin)
+    if community:
+        service_plan = _validate_community_service_plugins(
+            request, module, community_record, request_digest)
+    else:
+        service_plan = _validate_service_plugins(request, module, plugin)
     verify_service_plan(admin_policy, service_plan)
     request['service_plugins'] = [
         {
@@ -1212,10 +1684,17 @@ async def run(wire, work, options=None, log=None):
     ]
     await _sanitize_request_setting(request)
     import_roots = [str(plugin)]
+    if community_site is not None:
+        site_text = str(community_site)
+        if site_text not in import_roots:
+            import_roots.append(site_text)
     for item in service_plan:
         root = str(item['root'])
         if root not in import_roots:
             import_roots.append(root)
+        env_site = item.get('env_site')
+        if env_site and env_site not in import_roots:
+            import_roots.append(env_site)
     home_text = str(HOME)
     if home_text not in import_roots:
         import_roots.append(home_text)
@@ -1629,10 +2108,14 @@ def main():
         return 2
     if options['inherit_admin'] and options['limited']:
         return 2
+    if options['community'] and options['inherit_admin']:
+        return 2
     if not options['inherit_admin'] and not options['limited'] and ct.windll.shell32.IsUserAnAdmin():
         # Ordinary tasks always drop to the linked token. Only an executor-confirmed
         # --inherit-admin Worker may import an allowlisted plugin with existing rights.
         extra = []
+        if options['community']:
+            extra.append('--mas-community')
         for name in ('--mas-package', '--mas-module', '--mas-hash', '--mas-runtime'):
             if name in options:
                 extra.extend((name, options[name]))

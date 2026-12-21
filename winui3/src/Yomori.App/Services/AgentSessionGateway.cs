@@ -195,16 +195,19 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                 {
                     if (RdpTargets.IsLocal(CaptureHost, command.Id))
                     {
-                        RequireMasInheritAdminCapability(generation, MasComponents.Find(task.MasPlugin));
+                        var localPackage = MasPluginResolver.Resolve(task, remote: false);
+                        RequireMasInheritAdminCapability(generation, localPackage);
                         var bound = TaskConfig.BindMas!(task, _server.CurrentMasAgent(generation!), _server.CurrentWindowsSession(generation) ?? 0,
                             () => _server.IsCurrentGeneration(generation), round!.Token);
-                        RequireMasInheritAdminCapability(generation, MasComponents.Find(task.MasPlugin));
+                        RequireMasInheritAdminCapability(generation, localPackage);
                         if (ReferenceEquals(bound, task)) bound = task.Clone();
                         bound.MasProfileJson = null;
                         frame.Tasks.Add(bound);
                     }
                     else
                     {
+                        if (MasPluginResolver.IsCommunity(task))
+                            throw new InvalidOperationException("社区 MAS 插件仅支持本机执行，不能用于跨电脑或远端通道。");
                         var packageName = task.MasPlugin!;
                         var targetPackage = MasComponents.FindTarget(packageName);
                         if (targetPackage is null || !targetPackage.SupportsExecution)

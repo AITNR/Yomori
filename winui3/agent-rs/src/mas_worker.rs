@@ -582,6 +582,12 @@ pub fn start_worker_process(
     privilege: ExecutionPrivilege,
     report: &mut impl FnMut(&'static str, i32),
 ) -> Result<StartedWorker, StartError> {
+    if arguments.iter().any(|argument| argument == "--mas-community")
+        && privilege != ExecutionPrivilege::Ordinary
+    {
+        report("mas_worker_identity_rejected", 0);
+        return Err(StartError::Failed("社区 MAS 插件只能使用普通权限档".to_string()));
+    }
     let agent = current_agent_identity().map_err(|message| {
         report("mas_worker_identity_failed", 0);
         StartError::Failed(format!("无法核对代理执行身份：{message}"))
