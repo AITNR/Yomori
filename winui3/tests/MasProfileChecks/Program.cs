@@ -352,6 +352,7 @@ if (OperatingSystem.IsWindows())
     Check(secretTask.ReadMasProfileJson() == secretJson, "multi-account profile decrypts roundtrip");
 
     var previousResolver = MasProfile.PluginSchemaResolver;
+    var previousWithHashResolver = MasProfile.PluginSchemaResolverWithHash;
     try
     {
         MasProfile.PluginSchemaResolver = name => name == "auto-mas-oknte-adapter"
@@ -370,10 +371,27 @@ if (OperatingSystem.IsWindows())
             "TaskConfig sync writes both OkNte paths");
         Check(synced.Script["Script"]!["Custom"]!.GetValue<string>() == "keep",
             "TaskConfig path sync keeps unknown script fields");
+
+        var fallbackCalls = 0;
+        var legacyResolver = MasProfile.PluginSchemaResolver;
+        MasProfile.PluginSchemaResolver = name =>
+        {
+            fallbackCalls++;
+            return legacyResolver(name);
+        };
+        MasProfile.PluginSchemaResolverWithHash = (_, _) => null;
+        Check(MasProfile.ResolvePluginSchema("auto-mas-oknte-adapter", new string('a', 64)) is null &&
+              fallbackCalls == 0,
+            "pinned schema mismatch does not fall back to latest resolver");
+        MasProfile.PluginSchemaResolverWithHash = null;
+        Check(MasProfile.ResolvePluginSchema("auto-mas-oknte-adapter", new string('a', 64)) is not null &&
+              fallbackCalls == 1,
+            "legacy resolver fallback applies only when hash resolver is unbound");
     }
     finally
     {
         MasProfile.PluginSchemaResolver = previousResolver;
+        MasProfile.PluginSchemaResolverWithHash = previousWithHashResolver;
     }
 }
 var nonMas = new TaskConfig { ScriptPath = Path.Combine(Path.GetTempPath(), "missing", "BetterGI.exe") };

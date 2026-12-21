@@ -567,8 +567,9 @@ public sealed class MasProfile
 
     internal static (string ScriptType, MasEditorSchema Schema)? ResolvePluginSchema(string? plugin,
         string? communityHash) =>
-        PluginSchemaResolverWithHash?.Invoke(plugin, communityHash)
-        ?? PluginSchemaResolver?.Invoke(plugin ?? string.Empty);
+        PluginSchemaResolverWithHash is { } withHash
+            ? withHash(plugin, communityHash)
+            : PluginSchemaResolver?.Invoke(plugin ?? string.Empty);
 
     private MasProfile(string scriptType, JsonObject script, JsonObject plans, JsonObject users,
         string? selectedAccountId, JsonObject? extraRoot, MasEditorSchema? schema)
