@@ -1302,8 +1302,9 @@ internal static partial class MasCommunity
                 ? $"Worker 提前退出（退出码 {process.ExitCode}）"
                 : "Worker 未返回配置声明";
         }
-        catch (Exception)
+        catch (Exception error)
         {
+            FailureLog.Write("mas.community.worker-exit-state", error, level: FailureLog.Level.Info, coalesce: true);
             return "Worker 未返回配置声明";
         }
     }
@@ -1314,8 +1315,9 @@ internal static partial class MasCommunity
         {
             return process.HasExited;
         }
-        catch (Exception)
+        catch (Exception error)
         {
+            FailureLog.Write("mas.community.worker-exit-probe", error, level: FailureLog.Level.Info, coalesce: true);
             return false;
         }
     }
