@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -455,6 +457,12 @@ public sealed partial class TasksPage
         private readonly List<MasFieldBinding> _accountFieldBindings = new();
         private readonly List<MasFieldBinding> _planFieldBindings = new();
 
+        private readonly ObservableCollection<ComboBoxItem> _accountOptions = new();
+        private readonly ObservableCollection<ComboBoxItem> _planAccountOptions = new();
+        private readonly ObservableCollection<ComboBoxItem> _accountPlanOptions = new();
+        private (ComboBox Picker, string Uid, bool FromPlan)? _pendingAccountSwitch;
+        private bool _accountSwitchQueued;
+        private bool _accountSwitchRunning;
         private bool _updatingAccountPicker;
         private bool _updatingAccountPlanPicker;
         private bool _updatingPlanAccountPicker;
@@ -536,6 +544,7 @@ public sealed partial class TasksPage
             _accountPicker = new ComboBox
             {
                 Header = "选择账号",
+                ItemsSource = _accountOptions,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
             };
             _addAccountButton = new Button { Content = "新增账号" };
@@ -582,6 +591,7 @@ public sealed partial class TasksPage
                 _accountPlanPicker = new ComboBox
                 {
                     Header = "当前账号使用的计划表",
+                    ItemsSource = _accountPlanOptions,
                     HorizontalAlignment = HorizontalAlignment.Stretch,
                 };
                 _planEditorPicker = new ComboBox
@@ -611,6 +621,7 @@ public sealed partial class TasksPage
                 _planAccountPicker = new ComboBox
                 {
                     Header = "选择要编辑一条龙计划的账号",
+                    ItemsSource = _planAccountOptions,
                     HorizontalAlignment = HorizontalAlignment.Stretch,
                 };
                 _oneDragonBox = new TextBox
@@ -997,14 +1008,24 @@ public sealed partial class TasksPage
             _enabledToggle.Toggled += (_, _) => UpdateDeviceBindingState();
             _unbindDeviceButton.Click += OnUnbindDeviceClick;
             _accountPicker.SelectionChanged += OnAccountPickerSelectionChanged;
+            _accountPicker.DropDownClosed += (_, _) => ScheduleAccountSwitch();
             _addAccountButton.Click += OnAddAccountClick;
             _removeAccountButton.Click += OnRemoveAccountClick;
             if (_accountPlanPicker is not null)
+            {
                 _accountPlanPicker.SelectionChanged += OnAccountPlanPickerSelectionChanged;
+                _accountPlanPicker.DropDownClosed += (_, _) => ScheduleAccountSwitch();
+            }
             if (_planAccountPicker is not null)
+            {
                 _planAccountPicker.SelectionChanged += OnPlanAccountPickerSelectionChanged;
+                _planAccountPicker.DropDownClosed += (_, _) => ScheduleAccountSwitch();
+            }
             if (_planEditorPicker is not null)
+            {
                 _planEditorPicker.SelectionChanged += OnPlanEditorPickerSelectionChanged;
+                _planEditorPicker.DropDownClosed += (_, _) => ScheduleAccountSwitch();
+            }
             if (_addPlanButton is not null) _addPlanButton.Click += OnAddPlanClick;
             if (_removePlanButton is not null) _removePlanButton.Click += OnRemovePlanClick;
             if (_plansBox is not null)
@@ -1054,22 +1075,40 @@ public sealed partial class TasksPage
             _removeAccountButton.IsEnabled = Profile.AccountCount > 1;
         }
 
+        private static void SyncPickerOptions(ComboBox picker, ObservableCollection<ComboBoxItem> items,
+            IReadOnlyList<string> keys, Func<string, int, string> getLabel, string? selected)
+        {
+            // Keep native selection containers attached on a value-only refresh.
+            for (var index = items.Count - 1; index >= 0; index--)
+                if (items[index].Tag is string key && !keys.Contains(key, StringComparer.Ordinal))
+                    items.RemoveAt(index);
+            for (var index = 0; index < keys.Count; index++)
+            {
+                var key = keys[index];
+                var item = items.FirstOrDefault(candidate => string.Equals(candidate.Tag as string, key, StringComparison.Ordinal));
+                var label = getLabel(key, index);
+                if (item is null)
+                {
+                    items.Insert(index, new ComboBoxItem { Content = label, Tag = key });
+                    continue;
+                }
+                var current = items.IndexOf(item);
+                if (current != index) items.Move(current, index);
+                if (!string.Equals(item.Content as string, label, StringComparison.Ordinal))
+                    item.Content = label;
+            }
+            var next = items.FirstOrDefault(item => string.Equals(item.Tag as string, selected, StringComparison.Ordinal))
+                       ?? items.FirstOrDefault();
+            if (!ReferenceEquals(picker.SelectedItem, next)) picker.SelectedItem = next;
+        }
+
         private void RefreshAccountPicker(string? preferred = null)
         {
             _updatingAccountPicker = true;
             try
             {
-                var selected = preferred ?? Profile.SelectedAccountId;
-                var items = new List<ComboBoxItem>();
-                var ids = Profile.AccountIds;
-                for (var index = 0; index < ids.Count; index++)
-                {
-                    var uid = ids[index];
-                    items.Add(new ComboBoxItem { Content = AccountLabel(uid, index), Tag = uid });
-                }
-                _accountPicker.ItemsSource = items;
-                _accountPicker.SelectedItem = items.FirstOrDefault(item =>
-                    string.Equals(item.Tag as string, selected, StringComparison.Ordinal)) ?? items.FirstOrDefault();
+                SyncPickerOptions(_accountPicker, _accountOptions, Profile.AccountIds, AccountLabel,
+                    preferred ?? Profile.SelectedAccountId);
                 UpdateAccountButtons();
             }
             finally
@@ -1084,20 +1123,14 @@ public sealed partial class TasksPage
             _updatingAccountPlanPicker = true;
             try
             {
-                var selected = preferred ?? Profile.AccountPlanId;
-                var items = new List<ComboBoxItem>
-                {
-                    new()
-                    {
-                        Content = Profile.FixedPlanValue == "Fixed" ? "固定配置" : "不使用计划表",
-                        Tag = Profile.FixedPlanValue,
-                    },
-                };
-                foreach (var uid in Profile.PlanIds)
-                    items.Add(new ComboBoxItem { Content = Profile.PlanName(uid), Tag = uid });
-                _accountPlanPicker.ItemsSource = items;
-                _accountPlanPicker.SelectedItem = items.FirstOrDefault(item =>
-                    string.Equals(item.Tag as string, selected, StringComparison.Ordinal)) ?? items[0];
+                var keys = new[] { Profile.FixedPlanValue }
+                    .Concat(Profile.PlanIds.Where(uid => !string.Equals(uid, Profile.FixedPlanValue, StringComparison.Ordinal)))
+                    .ToArray();
+                SyncPickerOptions(_accountPlanPicker, _accountPlanOptions, keys,
+                    (uid, index) => index == 0
+                        ? (Profile.FixedPlanValue == "Fixed" ? "固定配置" : "不使用计划表")
+                        : Profile.PlanName(uid),
+                    preferred ?? Profile.AccountPlanId);
             }
             finally
             {
@@ -1111,17 +1144,8 @@ public sealed partial class TasksPage
             _updatingPlanAccountPicker = true;
             try
             {
-                var selected = preferred ?? Profile.SelectedAccountId;
-                var items = new List<ComboBoxItem>();
-                var ids = Profile.AccountIds;
-                for (var index = 0; index < ids.Count; index++)
-                {
-                    var uid = ids[index];
-                    items.Add(new ComboBoxItem { Content = AccountLabel(uid, index), Tag = uid });
-                }
-                _planAccountPicker.ItemsSource = items;
-                _planAccountPicker.SelectedItem = items.FirstOrDefault(item =>
-                    string.Equals(item.Tag as string, selected, StringComparison.Ordinal)) ?? items.FirstOrDefault();
+                SyncPickerOptions(_planAccountPicker, _planAccountOptions, Profile.AccountIds, AccountLabel,
+                    preferred ?? Profile.SelectedAccountId);
             }
             finally
             {
@@ -1580,7 +1604,8 @@ public sealed partial class TasksPage
                 return false;
             }
             if (!await PrepareForCommitAsync()) return false;
-            if (!ReferenceEquals(_owner._masDraft, this) || !_owner.IsSettingsTarget(Target) || !Matches(Target))
+            if (!ReferenceEquals(_owner._masDraft, this) || !_owner._isPageLoaded ||
+                !_owner.IsSettingsTarget(Target) || !Matches(Target))
             {
                 ShowError("当前任务、通道或页面状态已变化，不能继续修改此草稿。");
                 return false;
@@ -1605,39 +1630,138 @@ public sealed partial class TasksPage
             }
         }
 
-        private async void OnPlanAccountPickerSelectionChanged(object sender, SelectionChangedEventArgs e)
+        private void OnPlanAccountPickerSelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (_updatingPlanAccountPicker) return;
-            var uid = (_planAccountPicker?.SelectedItem as ComboBoxItem)?.Tag as string;
-            if (string.IsNullOrEmpty(uid) || string.Equals(uid, Profile.SelectedAccountId, StringComparison.Ordinal))
+            if (!_updatingPlanAccountPicker && _planAccountPicker is { } picker)
+                RequestAccountSwitch(picker, fromPlan: true);
+        }
+
+        private bool IsCurrentAccountEditor(ComboBox picker) =>
+            picker.IsLoaded && ReferenceEquals(_owner._masDraft, this) && _owner._isPageLoaded &&
+            _owner.IsSettingsTarget(Target) && Matches(Target);
+
+        private bool IsAccountSwitchPopupOpen() =>
+            _accountPicker.IsDropDownOpen || _planAccountPicker?.IsDropDownOpen == true ||
+            _accountPlanPicker?.IsDropDownOpen == true || _planEditorPicker?.IsDropDownOpen == true;
+
+        private void RequestAccountSwitch(ComboBox picker, bool fromPlan)
+        {
+            if ((picker.SelectedItem as ComboBoxItem)?.Tag is not string uid ||
+                string.IsNullOrEmpty(uid) || !IsCurrentAccountEditor(picker))
                 return;
-            var previous = Profile.SelectedAccountId;
-            if (!await TryCommitAllAsync("mas.profile.plan-account-select",
-                    "切换一条龙计划所属账号失败，请检查当前填写内容后重试。"))
+            if (!_accountSwitchRunning && _pendingAccountSwitch is null &&
+                string.Equals(uid, Profile.SelectedAccountId, StringComparison.Ordinal))
+                return;
+            _pendingAccountSwitch = (picker, uid, fromPlan);
+            ScheduleAccountSwitch();
+        }
+
+        private void ScheduleAccountSwitch()
+        {
+            if (_accountSwitchQueued || _accountSwitchRunning || _pendingAccountSwitch is not { } request)
+                return;
+            if (!IsCurrentAccountEditor(request.Picker))
             {
-                RefreshPlanAccountPicker(previous);
+                _pendingAccountSwitch = null;
                 return;
             }
-            if (!ReferenceEquals(_owner._masDraft, this)) return;
+            if (IsAccountSwitchPopupOpen()) return;
+
+            // XAML can still be committing selection/focus inside SelectionChanged/DropDownClosed.
+            _accountSwitchQueued = true;
+            if (request.Picker.DispatcherQueue?.TryEnqueue(ApplyPendingAccountSwitch) == true) return;
+            _accountSwitchQueued = false;
+            _pendingAccountSwitch = null;
+            FailureLog.Write("mas.profile.account-switch.enqueue", level: FailureLog.Level.Warning);
+        }
+
+        private void RestoreAccountSwitchSelection()
+        {
+            RefreshAccountPicker(Profile.SelectedAccountId);
+            RefreshPlanAccountPicker(Profile.SelectedAccountId);
+        }
+
+        private async void ApplyPendingAccountSwitch()
+        {
+            _accountSwitchQueued = false;
+            if (_pendingAccountSwitch is not { } request) return;
+            if (!IsCurrentAccountEditor(request.Picker))
+            {
+                _pendingAccountSwitch = null;
+                return;
+            }
+            if (IsAccountSwitchPopupOpen()) return;
+
+            _pendingAccountSwitch = null;
+            _accountSwitchRunning = true;
+            var previous = Profile.SelectedAccountId;
+            var logScope = request.FromPlan ? "mas.profile.plan-account-select" : "mas.profile.account-select";
+            var genericError = request.FromPlan
+                ? "切换一条龙计划所属账号失败，请检查当前填写内容后重试。"
+                : "切换账号失败，请检查当前填写内容后重试。";
+            var start = Stopwatch.GetTimestamp();
+            var changed = false;
             try
             {
-                if (!Profile.SelectAccount(uid))
-                    throw new InvalidDataException("所选账号不存在，请刷新后重试。");
-                RefreshAccountPicker(uid);
+                if (string.Equals(request.Uid, previous, StringComparison.Ordinal))
+                {
+                    RestoreAccountSwitchSelection();
+                    return;
+                }
+
+                var committed = await TryCommitAllAsync(logScope, genericError);
+                if (!IsCurrentAccountEditor(request.Picker) || _pendingAccountSwitch is not null ||
+                    !string.Equals(Profile.SelectedAccountId, previous, StringComparison.Ordinal))
+                    return;
+                if (IsAccountSwitchPopupOpen())
+                {
+                    _pendingAccountSwitch = request;
+                    return;
+                }
+                if (!committed)
+                {
+                    RestoreAccountSwitchSelection();
+                    return;
+                }
+
+                if (!Profile.SelectAccount(request.Uid))
+                {
+                    FailureLog.Write("mas.profile.account-switch.missing", level: FailureLog.Level.Warning);
+                    RestoreAccountSwitchSelection();
+                    ShowError("所选账号不存在，请刷新后重试。");
+                    return;
+                }
+
+                changed = true;
+                RefreshAccountPicker(request.Uid);
                 LoadCurrentAccount();
                 ClearError();
             }
-            catch (InvalidDataException error)
+            catch (Exception error)
             {
-                FailureLog.Write("mas.profile.plan-account-select", error, level: FailureLog.Level.Info);
-                RefreshPlanAccountPicker(previous);
-                ShowError(error.Message);
+                FailureLog.Write(changed ? "mas.profile.account-switch.load" : "mas.profile.account-switch.prepare",
+                    code: error.HResult, elapsedMs: (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+                if (IsCurrentAccountEditor(request.Picker) && !IsAccountSwitchPopupOpen())
+                    TryRestoreAccountSwitch(previous, changed, genericError);
+            }
+            finally
+            {
+                _accountSwitchRunning = false;
+                ScheduleAccountSwitch();
+            }
+        }
+
+        private void TryRestoreAccountSwitch(string previous, bool changed, string errorMessage)
+        {
+            try
+            {
+                if (changed && Profile.SelectAccount(previous)) LoadCurrentAccount();
+                RestoreAccountSwitchSelection();
+                ShowError(errorMessage);
             }
             catch (Exception error)
             {
-                FailureLog.Write("mas.profile.plan-account-select", error);
-                RefreshPlanAccountPicker(previous);
-                ShowError("切换一条龙计划所属账号失败，请检查当前填写内容后重试。");
+                FailureLog.Write("mas.profile.account-switch.restore", code: error.HResult);
             }
         }
 
@@ -1653,7 +1777,8 @@ public sealed partial class TasksPage
                 DefaultButton = ContentDialogButton.Close,
             };
             var result = await DialogHelper.ShowAsync(dialog);
-            if (!ReferenceEquals(_owner._masDraft, this) || !_owner.IsSettingsTarget(Target))
+            if (!ReferenceEquals(_owner._masDraft, this) || !_owner._isPageLoaded ||
+                !_owner.IsSettingsTarget(Target) || !Matches(Target))
                 return MasConflictChoice.Cancel;
             return result switch
             {
@@ -1680,39 +1805,10 @@ public sealed partial class TasksPage
             }
         }
 
-        private async void OnAccountPickerSelectionChanged(object sender, SelectionChangedEventArgs e)
+        private void OnAccountPickerSelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (_updatingAccountPicker) return;
-            var uid = (_accountPicker.SelectedItem as ComboBoxItem)?.Tag as string;
-            if (string.IsNullOrEmpty(uid) || string.Equals(uid, Profile.SelectedAccountId, StringComparison.Ordinal))
-                return;
-            var previous = Profile.SelectedAccountId;
-            if (!await TryCommitAllAsync("mas.profile.account-select", "切换账号失败，请检查当前填写内容后重试。"))
-            {
-                RefreshAccountPicker(previous);
-                return;
-            }
-            if (!ReferenceEquals(_owner._masDraft, this)) return;
-            try
-            {
-                if (!Profile.SelectAccount(uid))
-                    throw new InvalidDataException("所选账号不存在，请刷新后重试。");
-                RefreshAccountPicker(uid);
-                LoadCurrentAccount();
-                ClearError();
-            }
-            catch (InvalidDataException error)
-            {
-                FailureLog.Write("mas.profile.account-select", error, level: FailureLog.Level.Info);
-                RefreshAccountPicker(previous);
-                ShowError(error.Message);
-            }
-            catch (Exception error)
-            {
-                FailureLog.Write("mas.profile.account-select", error);
-                RefreshAccountPicker(previous);
-                ShowError("切换账号失败，请检查当前填写内容后重试。");
-            }
+            if (!_updatingAccountPicker)
+                RequestAccountSwitch(_accountPicker, fromPlan: false);
         }
 
         private async void OnAddAccountClick(object sender, RoutedEventArgs e)

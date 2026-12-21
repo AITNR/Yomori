@@ -1156,7 +1156,39 @@ def test_workspace_mode_refresh_and_claim_preview() -> None:
     require_in_order(start, "CalendarStore.IsOccupied", "remaining.Count == 0", "remaining.Select", "VM.PreviewCalendarSlot", "await Ask(", "VM.StartCalendarSlotAsync(", where="claim-aware confirmation")
 
 
+def test_mas_account_switch_waits_for_xaml_selection() -> None:
+    draft = read_text(VIEWS / "TasksPage.MasDraft.cs")
+    for handler in ("OnAccountPickerSelectionChanged", "OnPlanAccountPickerSelectionChanged"):
+        selection = method_code(draft, handler)
+        require("RequestAccountSwitch(" in selection, f"{handler} must queue the selection")
+        for unsafe in ("RefreshAccountPicker(", "LoadCurrentAccount(", "TryCommitAllAsync("):
+            require(unsafe not in selection, f"{handler} mutates the form inside SelectionChanged")
+    queue = method_code(draft, "ScheduleAccountSwitch")
+    require_in_order(queue, "IsCurrentAccountEditor(", "IsAccountSwitchPopupOpen()",
+                     "TryEnqueue(ApplyPendingAccountSwitch)", where="deferring account selection")
+    require("_accountPicker.DropDownClosed +=" in draft and "_planAccountPicker.DropDownClosed +=" in draft,
+            "both selectors must resume pending work after their popup closes")
+    apply = method_code(draft, "ApplyPendingAccountSwitch")
+    require_in_order(apply, "IsCurrentAccountEditor(", "IsAccountSwitchPopupOpen()",
+                     "await TryCommitAllAsync(", "IsCurrentAccountEditor(", "_pendingAccountSwitch is not null",
+                     "if (!committed)", "RestoreAccountSwitchSelection();",
+                     "Profile.SelectAccount(request.Uid)", "LoadCurrentAccount()",
+                     where="validate original draft before switching accounts")
+    require("SaveConfig(" not in apply and "PersistDraft(" not in apply, "selection is not a save operation")
+    for picker, source, refresh in (("_accountPicker", "_accountOptions", "RefreshAccountPicker"),
+                                   ("_planAccountPicker", "_planAccountOptions", "RefreshPlanAccountPicker"),
+                                   ("_accountPlanPicker", "_accountPlanOptions", "RefreshAccountPlanPicker")):
+        require(f"ItemsSource = {source}" in draft and f"{picker}.ItemsSource =" not in draft,
+                f"{picker} must keep a stable item source")
+        require("SyncPickerOptions(" in method_code(draft, refresh), f"{refresh} must reuse existing options")
+    sync = method_code(draft, "SyncPickerOptions")
+    require_in_order(sync, "string.Equals(candidate.Tag as string, key, StringComparison.Ordinal)",
+                     "if (item is null)", "items.Insert(", "if (current != index)", "items.Move(",
+                     "if (!ReferenceEquals(picker.SelectedItem, next))", where="keep stable option containers")
+
+
 TESTS = (
+    ("MAS account switching uses stable options and waits for selection to end", test_mas_account_switch_waits_for_xaml_selection),
     ("restored page reuses ITaskDraftPage for navigation, close and start", test_restored_orchestration_draft_guards),
     ("workspace mode refresh and occupied-channel preview", test_workspace_mode_refresh_and_claim_preview),
     ("workspace navigation, XAML handlers and draft guards", test_task_workspace_navigation_and_events),
