@@ -156,4 +156,31 @@ internal sealed class DirectGpuReadiness(
             return false;
         }
     }
+
+    internal bool TryClassifyTransientDesktopWait(string control, string? data, out bool secureDesktop)
+    {
+        secureDesktop = false;
+        if (string.IsNullOrEmpty(data)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(data);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return false;
+            if (!root.TryGetProperty("active", out var active) || active.ValueKind != JsonValueKind.True) return false;
+            if (!root.TryGetProperty("fatal", out var fatal) || fatal.ValueKind != JsonValueKind.False) return false;
+            if (!Matches("control", control) || !Matches("sharedTexture", Target)) return false;
+            if (Matches("lastError", "GPU 共享纹理写入超时")) return false;
+            if (!root.TryGetProperty("desktopState", out var state) || state.ValueKind != JsonValueKind.String) return false;
+            return DirectGpuDesktopWait.IsWaitingStateName(state.GetString(), out secureDesktop);
+
+            bool Matches(string name, string expected) => root.TryGetProperty(name, out var value) &&
+                value.ValueKind == JsonValueKind.String && value.GetString() == expected;
+        }
+        catch (Exception error) when (error is JsonException or InvalidOperationException or ArgumentException)
+        {
+            FailureLog.Write("direct-gpu.desktop-wait-status-parse", error, level: FailureLog.Level.Warning,
+                localOnly: true, coalesce: true);
+            return false;
+        }
+    }
 }

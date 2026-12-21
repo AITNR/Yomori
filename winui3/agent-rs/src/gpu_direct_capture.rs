@@ -34,18 +34,33 @@ pub const FLAG_PRODUCER_PAUSED: u32 = 1 << 4;
 pub const FLAG_GPU_FATAL_ERROR: u32 = 1 << 5;
 pub const FLAG_GPU_RECOVERING: u32 = 1 << 6;
 pub const FLAG_GPU_REBIND_REQUIRED: u32 = 1 << 7;
+pub const FLAG_GPU_DESKTOP_WAITING: u32 = 1 << 8;
+pub const FLAG_GPU_SECURE_DESKTOP: u32 = 1 << 9;
 
 const WRITE_TIMEOUT: &str = "GPU 共享纹理写入超时";
 const WAITING_FOR_REBIND: u32 = FLAG_GPU_RECOVERING | FLAG_GPU_REBIND_REQUIRED;
 
-fn publisher_flags(shared: bool, fatal: bool, recovery: u32) -> u32 {
+fn waiting_flags_for_state(state: &str) -> u32 {
+    match state {
+        "waiting_desktop" | "waiting_unlock" => FLAG_GPU_DESKTOP_WAITING | FLAG_GPU_SECURE_DESKTOP,
+        "waiting_monitor_size"
+        | "waiting_shell"
+        | "settling"
+        | "rebuilding_monitor_changed"
+        | "rebuilding_after_error"
+        | "resetting_wgc" => FLAG_GPU_DESKTOP_WAITING,
+        _ => 0,
+    }
+}
+
+fn publisher_flags(shared: bool, fatal: bool, recovery: u32, waiting: u32) -> u32 {
     if fatal {
         return FLAG_GPU_FATAL_ERROR | recovery;
     }
     if shared && recovery == 0 {
         return FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE;
     }
-    recovery
+    recovery | waiting
 }
 
 const PRODUCER_FLAG_MASK: u32 = 0x0000_FFFF;
@@ -1080,6 +1095,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
         let mut seen_wake_gen: u64 = 0;
         let mut current_tex_name = initial_tex_name;
         let mut recovery = 0;
+        let mut waiting = 0;
         let mut export: Option<crate::wgc_capture::export::Export> = None;
 
         while !stop_bg.load(Ordering::Relaxed) {
@@ -1107,9 +1123,10 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                             current_tex_name = new_name.clone();
                             if let Ok(mut tn) = tex_name_bg.lock() { *tn = new_name; }
                             recovery = FLAG_GPU_RECOVERING;
+                            waiting = 0;
                             gpu_shared_bg.store(false, Ordering::Relaxed);
                             fatal_bg.store(false, Ordering::Relaxed);
-                            ctrl.set_online(true, recovery);
+                            ctrl.set_online(true, publisher_flags(false, false, recovery, waiting));
                             close_wgc(&mut wgc, "recovery_rebind");
                             wgc_attempts = 0;
                             wgc_retry_after = Instant::now();
@@ -1129,8 +1146,10 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                                 diagnostics.failed("rebind_adapter", &format!(
                                     "previous_luid=0x{previous_luid:016X} requested_luid=0x{luid:016X}"
                                 ), "next=rebuild_wgc", false);
+                                waiting = FLAG_GPU_DESKTOP_WAITING;
                                 gpu_shared_bg.store(false, Ordering::Relaxed);
-                                ctrl.set_producer_flags(0);
+                                ctrl.set_online(true, publisher_flags(false, false, recovery, waiting));
+                                last_hb = Instant::now();
                                 close_wgc(&mut wgc, "adapter_changed");
                                 wgc_attempts = 0;
                                 wgc_retry_after = Instant::now();
@@ -1146,15 +1165,21 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                                     }
                                     match capturer.reblit_last_gpu_to_shared() {
                                         Ok(WgcCaptureStatus::FramePublished(_)) => {
+                                            waiting = 0;
                                             let _ = ctrl.publish_seq(FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE);
                                             frames_bg.fetch_add(1, Ordering::Relaxed);
                                         }
-                                        Ok(WgcCaptureStatus::NoNewFrame) => ctrl.set_producer_flags(FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE),
+                                        Ok(WgcCaptureStatus::NoNewFrame) => {
+                                            waiting = 0;
+                                            ctrl.set_producer_flags(FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE);
+                                        }
                                         Ok(WgcCaptureStatus::SharedWriteTimedOut) => {
                                             diagnostics.failed("capture_frame", WRITE_TIMEOUT, "next=rebind", false);
                                             recovery = WAITING_FOR_REBIND;
+                                            waiting = 0;
                                             gpu_shared_bg.store(false, Ordering::Relaxed);
                                             ctrl.set_online(true, recovery);
+                                            last_hb = Instant::now();
                                             if let Ok(mut e) = err_bg.lock() { *e = WRITE_TIMEOUT.to_string(); }
                                             if let Ok(mut ds) = desktop_state_bg.lock() { *ds = "rebuilding_after_error".to_string(); }
                                             close_wgc(&mut wgc, "shared_write_timeout");
@@ -1163,6 +1188,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                                             let error = format!("D3D11 GetData: 0x{hr:08X}");
                                             diagnostics.failed("capture_frame", &error, "next=fatal", true);
                                             if let Ok(mut e) = err_bg.lock() { *e = error; }
+                                            waiting = 0;
                                             gpu_shared_bg.store(false, Ordering::Relaxed);
                                             fatal_bg.store(true, Ordering::Relaxed);
                                             ctrl.set_online(true, FLAG_GPU_FATAL_ERROR);
@@ -1170,6 +1196,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                                         }
                                         Err(err) => {
                                             diagnostics.failed("reblit_cached_frame", &err, "next=capture", false);
+                                            waiting = 0;
                                             ctrl.set_producer_flags(FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE);
                                         }
                                     }
@@ -1178,6 +1205,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                                 Err(err) => {
                                     trace.record("agent_gpu_command_worker_rejected", 2);
                                     diagnostics.failed("rebind_texture", &err, "next=fatal", true);
+                                    waiting = 0;
                                     gpu_shared_bg.store(false, Ordering::Relaxed);
                                     fatal_bg.store(true, Ordering::Relaxed);
                                     ctrl.set_producer_flags(FLAG_WGC_ACTIVE | FLAG_GPU_FATAL_ERROR);
@@ -1199,9 +1227,11 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                     GpuCmd::ResetWgc => {
                         // 主动销毁绑定到旧显示拓扑（如 RDP 重连前黑屏表面）的 WgcCapturer，下一拍在交互桌面就绪后重建并重挂当前共享纹理。
                         diagnostics.failed("reset_wgc", "gpu_direct_reset_wgc", "next=rebuild_wgc", false);
+                        waiting = waiting_flags_for_state("resetting_wgc");
                         gpu_shared_bg.store(false, Ordering::Relaxed);
                         fatal_bg.store(false, Ordering::Relaxed);
-                        ctrl.set_producer_flags(recovery);
+                        ctrl.set_online(true, publisher_flags(false, false, recovery, waiting));
+                        last_hb = Instant::now();
                         close_wgc(&mut wgc, "reset_requested");
                         wgc_attempts = 0;
                         wgc_retry_after = Instant::now();
@@ -1230,8 +1260,10 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                     let cur_mon = diagnostics.primary_monitor();
                     if let Some((state, reason)) = desktop_invalidation(&desktop, lock_process, capturer.bound_monitor(), cur_mon) {
                         diagnostics.failed(state, &reason, "next=rebuild_wgc", false);
+                        waiting = waiting_flags_for_state(state);
                         gpu_shared_bg.store(false, Ordering::Relaxed);
-                        ctrl.set_producer_flags(recovery);
+                        ctrl.set_online(true, publisher_flags(false, false, recovery, waiting));
+                        last_hb = Instant::now();
                         close_wgc(&mut wgc, state);
                         wgc_attempts = 0;
                         desktop_gate.reset();
@@ -1262,8 +1294,11 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                     target_size,
                 );
                 if readiness != DesktopReadiness::Ready {
+                    let state = readiness.as_str();
+                    waiting = waiting_flags_for_state(state);
+                    ctrl.set_producer_flags(publisher_flags(false, false, recovery, waiting));
                     if let Ok(mut ds) = desktop_state_bg.lock() {
-                        *ds = readiness.as_str().to_string();
+                        *ds = state.to_string();
                     }
                     if last_hb.elapsed() >= Duration::from_millis(450) {
                         ctrl.write_heartbeat();
@@ -1288,6 +1323,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                         wgc_first_frame_pending = true;
                         match inst.attach_shared_texture(&current_tex_name) {
                             Ok(_) => {
+                                waiting = 0;
                                 gpu_shared_bg.store(true, Ordering::Relaxed);
                                 fatal_bg.store(false, Ordering::Relaxed);
                                 if let Ok(mut ds) = desktop_state_bg.lock() {
@@ -1296,11 +1332,13 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                                 if recovery == 0 {
                                     if let Ok(mut e) = err_bg.lock() { e.clear(); }
                                 }
-                                ctrl.set_online(true, publisher_flags(true, false, recovery));
+                                ctrl.set_online(true, publisher_flags(true, false, recovery, waiting));
+                                last_hb = Instant::now();
                                 last_desktop_check = Instant::now();
                                 wgc = Some(inst);
                             }
                             Err(err) => {
+                                waiting = 0;
                                 if recovery != 0 { recovery = WAITING_FOR_REBIND; }
                                 diagnostics.failed("attach_texture", &err,
                                     if recovery == 0 { "next=fatal" } else { "next=rebind" }, recovery == 0);
@@ -1327,8 +1365,12 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                         if terminal {
                             fatal_bg.store(true, Ordering::Relaxed);
                             recovery = 0;
+                            waiting = 0;
                             ctrl.set_online(true, FLAG_GPU_FATAL_ERROR);
                         } else {
+                            waiting = FLAG_GPU_DESKTOP_WAITING;
+                            ctrl.set_online(true, publisher_flags(false, false, recovery, waiting));
+                            last_hb = Instant::now();
                             wgc_retry_after = Instant::now() + compute_wgc_retry_backoff(wgc_attempts);
                             wgc_attempts += 1;
                         }
@@ -1356,7 +1398,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
             if should_pause {
                 if !is_paused_bg.swap(true, Ordering::Relaxed) {
                     let base = publisher_flags(gpu_shared_bg.load(Ordering::Relaxed),
-                        fatal_bg.load(Ordering::Relaxed), recovery);
+                        fatal_bg.load(Ordering::Relaxed), recovery, waiting);
                     ctrl.set_producer_flags(base | FLAG_PRODUCER_PAUSED);
                 }
                 paused_ticks_bg.fetch_add(1, Ordering::Relaxed);
@@ -1368,7 +1410,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                 continue;
             } else if is_paused_bg.swap(false, Ordering::Relaxed) {
                 let base = publisher_flags(gpu_shared_bg.load(Ordering::Relaxed),
-                    fatal_bg.load(Ordering::Relaxed), recovery);
+                    fatal_bg.load(Ordering::Relaxed), recovery, waiting);
                 ctrl.set_producer_flags(base);
             }
 
@@ -1395,6 +1437,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                     diagnostics.frame_pool_results(frame_pool);
                     match result {
                         Ok(WgcCaptureStatus::FramePublished(_)) => {
+                            waiting = 0;
                             let _ = ctrl.publish_seq(FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE);
                             if recovery != 0 {
                                 recovery = 0;
@@ -1424,8 +1467,10 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                         Ok(WgcCaptureStatus::SharedWriteTimedOut) => {
                             diagnostics.failed("capture_frame", WRITE_TIMEOUT, "next=rebind", false);
                             recovery = WAITING_FOR_REBIND;
+                            waiting = 0;
                             gpu_shared_bg.store(false, Ordering::Relaxed);
                             ctrl.set_online(true, recovery);
+                            last_hb = Instant::now();
                             if let Ok(mut e) = err_bg.lock() { *e = WRITE_TIMEOUT.to_string(); }
                             if let Ok(mut ds) = desktop_state_bg.lock() { *ds = "rebuilding_after_error".to_string(); }
                             close_wgc(&mut wgc, "shared_write_timeout");
@@ -1437,11 +1482,13 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                             gpu_shared_bg.store(false, Ordering::Relaxed);
                             fatal_bg.store(true, Ordering::Relaxed);
                             recovery = 0;
+                            waiting = 0;
                             ctrl.set_online(true, FLAG_GPU_FATAL_ERROR);
                             close_wgc(&mut wgc, "device_lost");
                         }
                         Err(err) => {
                             diagnostics.failed("capture_frame", &err, "next=rebuild_wgc", false);
+                            waiting = waiting_flags_for_state("rebuilding_after_error");
                             gpu_shared_bg.store(false, Ordering::Relaxed);
                             if let Ok(mut e) = err_bg.lock() {
                                 *e = err;
@@ -1449,7 +1496,8 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                             if let Ok(mut ds) = desktop_state_bg.lock() {
                                 *ds = "rebuilding_after_error".to_string();
                             }
-                            ctrl.set_producer_flags(recovery);
+                            ctrl.set_online(true, publisher_flags(false, false, recovery, waiting));
+                            last_hb = Instant::now();
                             close_wgc(&mut wgc, "capture_error");
                             wgc_attempts = 0;
                             desktop_gate.reset();
@@ -1671,11 +1719,51 @@ mod tests {
 
     #[test]
     fn timeout_recovery_keeps_gpu_inactive_until_a_new_frame() {
-        assert_eq!(publisher_flags(false, false, WAITING_FOR_REBIND), WAITING_FOR_REBIND);
-        assert_eq!(publisher_flags(true, false, FLAG_GPU_RECOVERING), FLAG_GPU_RECOVERING);
-        assert_eq!(publisher_flags(false, true, WAITING_FOR_REBIND), FLAG_GPU_FATAL_ERROR | WAITING_FOR_REBIND);
-        assert_eq!(publisher_flags(true, true, 0), FLAG_GPU_FATAL_ERROR);
-        assert_eq!(publisher_flags(true, false, 0), FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE);
+        assert_eq!(publisher_flags(false, false, WAITING_FOR_REBIND, 0), WAITING_FOR_REBIND);
+        assert_eq!(publisher_flags(true, false, FLAG_GPU_RECOVERING, 0), FLAG_GPU_RECOVERING);
+        assert_eq!(
+            publisher_flags(false, true, WAITING_FOR_REBIND, FLAG_GPU_DESKTOP_WAITING | FLAG_GPU_SECURE_DESKTOP),
+            FLAG_GPU_FATAL_ERROR | WAITING_FOR_REBIND
+        );
+        assert_eq!(
+            publisher_flags(true, true, 0, FLAG_GPU_DESKTOP_WAITING),
+            FLAG_GPU_FATAL_ERROR
+        );
+        assert_eq!(
+            publisher_flags(true, false, 0, FLAG_GPU_DESKTOP_WAITING | FLAG_GPU_SECURE_DESKTOP),
+            FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE
+        );
+    }
+
+    #[test]
+    fn desktop_waiting_flags_distinguish_secure_desktop_and_rebuild_states() {
+        assert_eq!(
+            waiting_flags_for_state("waiting_desktop"),
+            FLAG_GPU_DESKTOP_WAITING | FLAG_GPU_SECURE_DESKTOP
+        );
+        assert_eq!(
+            waiting_flags_for_state("waiting_unlock"),
+            FLAG_GPU_DESKTOP_WAITING | FLAG_GPU_SECURE_DESKTOP
+        );
+        for state in [
+            "waiting_monitor_size",
+            "waiting_shell",
+            "settling",
+            "rebuilding_monitor_changed",
+            "rebuilding_after_error",
+            "resetting_wgc",
+        ] {
+            assert_eq!(waiting_flags_for_state(state), FLAG_GPU_DESKTOP_WAITING, "{state}");
+        }
+        assert_eq!(waiting_flags_for_state("capturing"), 0);
+        assert_eq!(
+            publisher_flags(false, false, 0, FLAG_GPU_DESKTOP_WAITING | FLAG_GPU_SECURE_DESKTOP),
+            FLAG_GPU_DESKTOP_WAITING | FLAG_GPU_SECURE_DESKTOP
+        );
+        assert_eq!(
+            publisher_flags(false, false, FLAG_GPU_RECOVERING, FLAG_GPU_DESKTOP_WAITING),
+            FLAG_GPU_RECOVERING | FLAG_GPU_DESKTOP_WAITING
+        );
     }
 
     #[test]
