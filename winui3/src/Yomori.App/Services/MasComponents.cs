@@ -60,6 +60,7 @@ internal static class MasComponents
     private static int _scheduledDisplayGeneration = -1;
     private static Task _displayScan = Task.CompletedTask;
     private static IReadOnlyDictionary<string, DisplayStatus>? _displayStatuses;
+    private static DisplayRuntime? _displayRuntime;
     private static Lazy<Catalog?> _initialCatalog = new(LoadInitialCatalog, isThreadSafe: true);
 
     static MasComponents()
@@ -996,6 +997,10 @@ internal static class MasComponents
         }
     }
 
+    // Exposes only the runtime verified by the existing background probe, never a path from the market.
+    internal sealed record DisplayRuntime(string Root, string Sdk);
+    internal static DisplayRuntime? GetVerifiedDisplayRuntime() => Volatile.Read(ref _displayRuntime);
+
     private static bool ReadyForProbe(Asset asset, DisplayProbe? probe) =>
         probe is null ? asset.Ready : probe.IsReady(asset);
 
@@ -1022,6 +1027,7 @@ internal static class MasComponents
                 try
                 {
                     var results = new Dictionary<string, DisplayStatus>(StringComparer.Ordinal);
+                    DisplayRuntime? displayRuntime = null;
                     if (Current is { } catalog)
                     {
                         var probe = new DisplayProbe(catalog);
@@ -1034,9 +1040,17 @@ internal static class MasComponents
                             results.Add(target.Name, new DisplayStatus(installed, missing,
                                 !probe.IsReady(target.Runtime) && HasBundledArchiveCandidate(target.Runtime)));
                         }
+                        if (catalog.Runtime.TreeSha256.Length != 0 && probe.IsReady(catalog.Runtime))
+                            displayRuntime = new DisplayRuntime(catalog.Runtime.DirectoryPath, catalog.Sdk);
                     }
                     lock (DisplayGate)
-                        if (generation == _displayGeneration) Volatile.Write(ref _displayStatuses, results);
+                    {
+                        if (generation == _displayGeneration)
+                        {
+                            Volatile.Write(ref _displayRuntime, displayRuntime);
+                            Volatile.Write(ref _displayStatuses, results);
+                        }
+                    }
                 }
                 catch (Exception error)
                 {
@@ -1052,6 +1066,7 @@ internal static class MasComponents
         {
             _displayGeneration++;
             Volatile.Write(ref _displayStatuses, null);
+            Volatile.Write(ref _displayRuntime, null);
         }
     }
 

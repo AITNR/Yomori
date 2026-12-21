@@ -681,7 +681,7 @@ public sealed partial class TasksPage
             : $"{component.DisplayName} · {component.ScriptType} · 受信清单版本 {component.Version} · {MasCatalog.PrivilegeLabel(component)}";
         var lines = new List<string>();
         if (component is null)
-            lines.Add("当前 Yomori 构建未内置该插件的受信清单，无法安装执行；目录浏览或导入不等同于兼容。");
+            lines.Add("当前没有可用于此插件的受信安装包；这是本机安装状态，不代表 AUTO-MAS 未适配。");
         else
         {
             var state = MasExecutionState(component, remote, mainSession);

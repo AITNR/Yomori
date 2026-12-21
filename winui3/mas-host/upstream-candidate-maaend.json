@@ -1,0 +1,28 @@
+{
+  "sdk": "5.10.0b2.dev6",
+  "hostCommit": "d6f9081c65c328d40a15d566289eab0806d1d490",
+  "baseline": {
+    "tag": "build-426",
+    "sha256": "3a67242f622216585f3c4b6a78ad8b678694de35041efc96160a8cfc97746e07"
+  },
+  "candidate": {
+    "name": "auto-mas-maaend-adapter",
+    "pluginId": "maaend_adapter",
+    "version": "1.0.0b1",
+    "commit": "64f74572c443d030b5ca5cd802d9edd2539e1a54",
+    "repository": "AUTO-MAS-Project/auto-mas-plugin-script-maaend",
+    "environment": "pypi",
+    "wheel": "auto_mas_maaend_adapter-1.0.0b1-py3-none-any.whl",
+    "sha256": "05eccbe21c440accdfe0295c975274f1af7143fa55c9ec45a5a73fa6444dacb6"
+  },
+  "dependencies": [
+    {
+      "name": "auto-mas-maafw-interface",
+      "version": "0.5.0",
+      "repository": "AUTO-MAS-Project/AUTO-MAS-MaaFW",
+      "environment": "pypi-interface",
+      "wheel": "auto_mas_maafw_interface-0.5.0-py3-none-any.whl",
+      "sha256": "fe6c87fcd435114f709939da04cbb2ab5345f23e38c67bb4cd5d634e4251c270"
+    }
+  ]
+}

@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
@@ -15,6 +17,11 @@ internal sealed record MasListing(
     string Package, string Name, string Version, string Description, string Dependencies,
     string License, string Author, string Repository, string Homepage, string Category, string Tags)
 {
+    // This is discovery/display metadata from AUTO-MAS, never an installation authority.
+    internal bool FromUpstream { get; init; }
+    internal string UpstreamPluginId { get; init; } = string.Empty;
+    internal string[] UpstreamRequirements { get; init; } = Array.Empty<string>();
+
     public override string ToString()
     {
         var component = MasComponents.FindTarget(Package);
@@ -35,10 +42,13 @@ internal sealed record MasListing(
             if (source.Length > 0) lines.Add($"来源：{source}");
             lines.Add($"依赖：{Dependencies}");
             lines.Add($"包名：{Package}");
+            if (FromUpstream)
+                lines.Add(UpstreamPluginId.Length == 0 ? "已收录于 AUTO-MAS 市场"
+                    : $"已收录于 AUTO-MAS 市场 · 插件 ID：{UpstreamPluginId}");
             var component = MasComponents.FindTarget(Package);
             if (component is null)
             {
-                lines.Add("当前受信组件清单（内置及已验证的在线目录）未包含此插件的兼容版本，仅可浏览；目录浏览或导入不等同于兼容，不会安装或执行。");
+                lines.Add("当前 Yomori 尚未提供此插件的受信安装包。包未就绪不代表 AUTO-MAS 未适配。");
                 return string.Join("\n", lines);
             }
             if (!string.Equals(component.Version, Version, StringComparison.Ordinal))
@@ -98,7 +108,7 @@ internal static class MasCatalog
 
     internal static MasListing[] Bundled() => MasComponents.All().Select(package => new MasListing(
         package.Name, package.DisplayName, package.Version,
-        "当前受信组件清单（内置及已验证的在线目录）内的固定版本，可离线查看安装状态。",
+        "仅显示已提供的受信安装包；AUTO-MAS 市场版本请联网刷新。",
         package.Dependencies.Length > 0
             ? string.Join("、", package.Dependencies)
             : string.IsNullOrEmpty(MasComponents.SdkVersion) ? "由本机构建清单固定" : "auto-mas-core " + MasComponents.SdkVersion,
@@ -168,7 +178,7 @@ internal static class MasCatalog
             using var doc = JsonDocument.Parse(File.ReadAllBytes(CachePath));
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("schema", out var schema) ||
-                !schema.TryGetInt32(out var version) || version != 1 ||
+                !schema.TryGetInt32(out var version) || version is not (1 or 2) ||
                 !root.TryGetProperty("entries", out var entries) || entries.ValueKind != JsonValueKind.Array)
                 return null;
             var items = new List<MasListing>();
@@ -187,7 +197,13 @@ internal static class MasCatalog
                 items.Add(new MasListing(package, name, versionText, Text(Field(entry, "description"), 1200),
                     Text(Field(entry, "dependencies"), 500), Text(license, 80), Text(Field(entry, "author"), 80),
                     IsHttpUrl(repository) ? repository : string.Empty, IsHttpUrl(homepage) ? homepage : string.Empty,
-                    category, Text(Field(entry, "tags"), 200)));
+                    category, Text(Field(entry, "tags"), 200))
+                {
+                    FromUpstream = version == 2 && entry.TryGetProperty("fromUpstream", out var fromUpstream) &&
+                        fromUpstream.ValueKind == JsonValueKind.True,
+                    UpstreamPluginId = Text(Field(entry, "upstreamPluginId"), 80),
+                    // The unverified presentation cache cannot authorize a fresh compatibility or update calculation.
+                });
                 if (items.Count >= 500) break;
             }
             return items.Count == 0 ? null : Order(items).ToArray();
@@ -241,19 +257,28 @@ internal static class MasCatalog
                 var package = Field(entry, "package_name");
                 var version = Field(entry, "version");
                 if (!IsPackage(package) || !IsText(version, 80)) continue;
+                var pluginId = Field(entry, "plugin_name");
+                // Keep the upstream identity and individual requirements. The one-line
+                // description may be truncated for display and is never parsed as metadata.
+                if (pluginId.Length > 80 || pluginId.Any(char.IsControl)) pluginId = string.Empty;
                 var name = Text(Local("display_name_i18n"), 80);
                 if (name.Length == 0) name = package;
                 var tags = LocalTags();
-                var dependencies = entry.TryGetProperty("requires_dist", out var deps) && deps.ValueKind == JsonValueKind.Array
-                    ? Text(string.Join("、", deps.EnumerateArray().Where(d => d.ValueKind == JsonValueKind.String)
-                        .Select(d => (d.GetString() ?? string.Empty).Trim()).Where(d => d.Length > 0).Take(20)), 500)
-                    : string.Empty;
+                var requirements = entry.TryGetProperty("requires_dist", out var deps) &&
+                    deps.ValueKind == JsonValueKind.Array && deps.GetArrayLength() <= 128 &&
+                    deps.EnumerateArray().All(d => d.ValueKind == JsonValueKind.String && IsText(d.GetString(), 2048))
+                    ? deps.EnumerateArray().Select(d => d.GetString()!.Trim()).ToArray()
+                    : Array.Empty<string>();
+                var dependencies = Text(string.Join("、", requirements.Take(20)), 500);
                 var repository = UrlField(entry, "repository");
                 var homepage = UrlField(entry, "homepage");
                 var license = NormalizeLicense(Field(entry, "license"));
                 items.TryAdd(package, new MasListing(package, name, version,
                     Text(Local("description_i18n"), 1200), dependencies.Length == 0 ? "未声明" : dependencies,
-                    license, Text(Field(entry, "author"), 80), repository, homepage, Category(tags), tags));
+                    license, Text(Field(entry, "author"), 80), repository, homepage, Category(tags), tags)
+                {
+                    FromUpstream = true, UpstreamPluginId = pluginId, UpstreamRequirements = requirements,
+                });
             }
             if (items.Count == 0) throw new InvalidDataException("目录中没有有效插件。");
             return Order(items.Values).ToArray();
@@ -286,9 +311,11 @@ internal static class MasCatalog
                     ["homepage"] = entry.Homepage,
                     ["category"] = entry.Category,
                     ["tags"] = entry.Tags,
+                    ["fromUpstream"] = entry.FromUpstream,
+                    ["upstreamPluginId"] = entry.UpstreamPluginId,
                 });
             }
-            var payload = new JsonObject { ["schema"] = 1, ["entries"] = array }.ToJsonString();
+            var payload = new JsonObject { ["schema"] = 2, ["entries"] = array }.ToJsonString();
             if (Encoding.UTF8.GetByteCount(payload) > Limit) return;
             var temp = CachePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
@@ -305,6 +332,111 @@ internal static class MasCatalog
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             FailureLog.Write("mas.catalog.cache-write", error, level: FailureLog.Level.Info);
+        }
+    }
+
+    internal sealed record UpstreamDecision(bool UpdateAvailable, string SdkState, string? InstalledVersion);
+
+    /// <summary>
+    /// One bounded read-only batch per market refresh. Results are presentation only;
+    /// they never select an archive, grant permissions, or launch a task.
+    /// </summary>
+    internal static async Task<IReadOnlyDictionary<string, UpstreamDecision>> ReadUpstreamDecisionsAsync(
+        MasListing[] listings, CancellationToken cancellation)
+    {
+        var empty = new Dictionary<string, UpstreamDecision>(StringComparer.OrdinalIgnoreCase);
+        if (!listings.Any(row => row.FromUpstream && row.UpstreamPluginId.Length > 0)) return empty;
+        try
+        {
+            await MasComponents.RefreshDisplayStatusesAsync().WaitAsync(cancellation).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException error) when (cancellation.IsCancellationRequested)
+        {
+            FailureLog.Write("mas.catalog.upstream-status-cancelled", error, level: FailureLog.Level.Info);
+            return empty;
+        }
+        var runtime = MasComponents.GetVerifiedDisplayRuntime();
+        if (runtime is null) return empty;
+
+        var rows = listings.Where(row => row.FromUpstream && row.UpstreamPluginId.Length > 0)
+            .Select(row =>
+            {
+                var installed = MasComponents.GetDisplayStatus(row.Package)?.Installed;
+                return new
+                {
+                    package = row.Package,
+                    id = row.UpstreamPluginId,
+                    version = row.Version,
+                    requiresDist = row.UpstreamRequirements,
+                    installedPackage = installed?.Name,
+                    installedId = installed?.PluginId,
+                    installedVersion = installed?.Version,
+                };
+            }).ToArray();
+        var request = JsonSerializer.Serialize(new { sdk = runtime.Sdk, rows });
+        if (Encoding.UTF8.GetByteCount(request) > Limit) return empty;
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        var python = Path.Combine(runtime.Root, "python.exe");
+        var script = Path.Combine(runtime.Root, "yomori_upstream_catalog.py");
+        if (!File.Exists(script)) return empty; // Builds before this bridge report unknown.
+        var start = new ProcessStartInfo(python)
+        {
+            WorkingDirectory = runtime.Root, UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = Encoding.UTF8,
+        };
+        foreach (var argument in new[] { "-I", "-B", "-X", "utf8", script }) start.ArgumentList.Add(argument);
+
+        using var process = new Process { StartInfo = start };
+        var launched = false;
+        try
+        {
+            timeout.Token.ThrowIfCancellationRequested();
+            if (!process.Start()) return empty;
+            launched = true;
+            var output = process.StandardOutput.ReadToEndAsync(timeout.Token);
+            // Drain but never persist interpreter output which can include machine-specific paths.
+            var errors = process.StandardError.ReadToEndAsync(timeout.Token);
+            await process.StandardInput.WriteAsync(request.AsMemory(), timeout.Token).ConfigureAwait(false);
+            process.StandardInput.Close();
+            await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+            var response = await output.ConfigureAwait(false);
+            await errors.ConfigureAwait(false);
+            if (process.ExitCode != 0 || response.Length > Limit)
+            {
+                FailureLog.Write("mas.catalog.upstream-evaluate", level: FailureLog.Level.Info);
+                return empty;
+            }
+            using var document = JsonDocument.Parse(response);
+            if (document.RootElement.ValueKind != JsonValueKind.Object) return empty;
+            foreach (var row in rows)
+            {
+                if (!document.RootElement.TryGetProperty(row.package, out var value) ||
+                    value.ValueKind != JsonValueKind.Object) continue;
+                var sdk = Field(value, "sdk");
+                if (sdk is not ("match" or "mismatch" or "unknown")) continue;
+                var available = value.TryGetProperty("update", out var update) && update.ValueKind == JsonValueKind.True;
+                empty[row.package] = new UpstreamDecision(available, sdk, row.installedVersion);
+            }
+            return empty;
+        }
+        catch (Exception error) when (error is IOException or Win32Exception or InvalidOperationException or
+                                              JsonException or OperationCanceledException)
+        {
+            if (!cancellation.IsCancellationRequested)
+                FailureLog.Write("mas.catalog.upstream-evaluate", error, level: FailureLog.Level.Info);
+            return empty;
+        }
+        finally
+        {
+            if (launched && !process.HasExited)
+            {
+                try { process.Kill(); }
+                catch (Exception error) when (error is Win32Exception or InvalidOperationException)
+                { FailureLog.Write("mas.catalog.upstream-cleanup", error, level: FailureLog.Level.Info); }
+            }
         }
     }
 

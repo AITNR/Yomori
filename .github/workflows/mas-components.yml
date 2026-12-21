@@ -289,6 +289,13 @@ jobs:
       - name: 核对 SDK 与插件声明兼容性
         if: steps.probe.outputs.hit != 'true'
         run: python winui3/mas-host/tests/compatibility_check.py
+      - name: 复核上游插件市场版本与 SDK 判定
+        if: steps.probe.outputs.hit != 'true'
+        shell: pwsh
+        run: |
+          $env:PYTHONUTF8 = '1'
+          $env:PYTHONPATH = (Resolve-Path upstream/mas).Path
+          python -B winui3/mas-host/tests/upstream_catalog_check.py
       - name: 原版 Worker 握手与 BetterGI 类型校验
         if: steps.probe.outputs.hit != 'true'
         timeout-minutes: 3

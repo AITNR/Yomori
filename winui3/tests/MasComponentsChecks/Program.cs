@@ -360,6 +360,19 @@ try
           !mainOnlyListing.Details.Contains("不能加入执行队列", StringComparison.Ordinal),
         "main-session-only plugin is presented as eligible for the local queue");
 
+    var upstreamOnly = MasCatalog.Parse(Encoding.UTF8.GetBytes("""
+        {"plugins":[{"package_name":"auto-mas-maaend-adapter","plugin_name":"maaend_adapter",
+          "version":"1.0.0b1","requires_dist":["auto-mas-core==5.10.0b2.dev6","auto-mas-maafw-interface==0.5.0"]}]}
+        """)).Single();
+    Check(upstreamOnly.FromUpstream && upstreamOnly.UpstreamPluginId == "maaend_adapter" &&
+          upstreamOnly.UpstreamRequirements.SequenceEqual(new[]
+              { "auto-mas-core==5.10.0b2.dev6", "auto-mas-maafw-interface==0.5.0" }),
+        "market keeps upstream identity and complete separate dependency requirements");
+    Check(upstreamOnly.Details.Contains("已收录于 AUTO-MAS 市场", StringComparison.Ordinal) &&
+          upstreamOnly.Details.Contains("尚未提供此插件的受信安装包", StringComparison.Ordinal) &&
+          MasComponents.FindTarget(upstreamOnly.Package) is null,
+        "upstream discovery remains visible without turning market metadata into an install target");
+
     var downloadUrls = new List<string>();
     var downloads = new Dictionary<string, byte[]>
     {

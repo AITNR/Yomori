@@ -1,0 +1,62 @@
+"""Read-only market evaluation using the matching AUTO-MAS SDK's rules.
+
+Inputs are release metadata, not executable modules. This never installs packages,
+loads a plugin, uses the network or reads task/account data.
+"""
+from __future__ import annotations
+
+import json
+import sys
+
+from packaging.utils import canonicalize_name
+from packaging.version import InvalidVersion, Version
+
+from app.plugin.runtime.solver_input import (
+    SdkIdentity,
+    build_marker_environment,
+    match_sdk_requirement,
+    normalize_platform,
+    normalize_python_version,
+)
+
+_MAX_BYTES = 8 * 1024 * 1024
+
+
+def evaluate(data: dict) -> dict[str, dict[str, str | bool]]:
+    sdk = SdkIdentity(Version(data["sdk"]), "explicit")
+    markers = build_marker_environment(normalize_python_version(None), normalize_platform(None))
+    result = {}
+    for row in data["rows"]:
+        name = row["package"]
+        plugin_id = row["id"]
+        release = row["version"]
+        # Same upstream semantics as PluginMeta.compute_update_available: an
+        # installed release of the same plugin identity, strictly lower per PEP 440.
+        newer = False
+        try:
+            if (plugin_id and plugin_id == row.get("installedId") and
+                    row.get("installedVersion") and row.get("installedPackage") and
+                    canonicalize_name(name) == canonicalize_name(row["installedPackage"])):
+                newer = Version(release) > Version(row["installedVersion"])
+        except InvalidVersion:
+            pass
+        match = match_sdk_requirement(row["requiresDist"], sdk, marker_env=markers)
+        result[name] = {
+            "update": newer,
+            "sdk": ("match" if match["matchesTarget"] else "mismatch") if match["declared"] else "unknown",
+        }
+    return result
+
+
+def main() -> None:
+    payload = sys.stdin.buffer.read(_MAX_BYTES + 1)
+    if len(payload) > _MAX_BYTES:
+        raise ValueError("market metadata exceeds the byte limit")
+    data = json.loads(payload)
+    if not isinstance(data["rows"], list) or len(data["rows"]) > 500:
+        raise ValueError("invalid market row count")
+    json.dump(evaluate(data), sys.stdout, ensure_ascii=True, separators=(",", ":"))
+
+
+if __name__ == "__main__":
+    main()

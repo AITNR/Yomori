@@ -332,6 +332,7 @@ public sealed partial class TasksPage
         bool browsingMas = managementTask is not null;
         int catalogGeneration = 0;
         MasListing[]? listings = MasCatalog.Last ?? MasCatalog.Cached() ?? MasCatalog.Bundled();
+        IReadOnlyDictionary<string, MasCatalog.UpstreamDecision>? upstreamDecisions = null;
         string localSearch = "";
         var title = new TextBlock
         {
@@ -513,13 +514,23 @@ public sealed partial class TasksPage
             searchControls.Visibility = Visibility.Collapsed;
             plugins.Visibility = detailScroll.Visibility = Visibility.Collapsed;
             masConfirmPanel.Visibility = Visibility.Visible;
-            var update = !remoteSelection && status?.Installed is { } installed && installed.Plugin.Hash != package.Plugin.Hash;
+            var replace = !remoteSelection && status?.Installed is { } installed && installed.Plugin.Hash != package.Plugin.Hash;
             dialog.PrimaryButtonText = remoteSelection ? "确认来源并选择远端程序"
-                : update ? $"确认更新到 {package.Version}" : "确认安装";
+                : !replace ? "确认安装"
+                : IsMarketUpdate(listing, status?.Installed, package) ? $"确认更新到 {package.Version}"
+                : $"确认切换安装包到 {package.Version}";
             dialog.SecondaryButtonText = "返回";
             dialog.IsPrimaryButtonEnabled = true;
             dialog.IsSecondaryButtonEnabled = true;
         }
+        bool HasMarketUpdate(MasListing listing, MasComponents.Package? installed) =>
+            listing.FromUpstream && installed is not null && upstreamDecisions is not null &&
+            upstreamDecisions.TryGetValue(listing.Package, out var decision) && decision.UpdateAvailable &&
+            string.Equals(installed.Version, decision.InstalledVersion, StringComparison.Ordinal);
+
+        bool IsMarketUpdate(MasListing listing, MasComponents.Package? installed, MasComponents.Package target) =>
+            HasMarketUpdate(listing, installed) && string.Equals(listing.Version, target.Version, StringComparison.Ordinal);
+
         void ShowMasSelection(bool observeRefresh = true)
         {
             if (!browsingMas || pendingMasListing is not null) return;
@@ -537,12 +548,28 @@ public sealed partial class TasksPage
                     _ = ObserveStatusRefreshAsync(refresh);
                 }
             }
-            var updateAvailable = !remote && target != null && installedReady && installed!.Plugin.Hash != target.Plugin.Hash;
+            // Different verified bytes can be an offline repair/replacement, not a release-order decision.
+            var offeredReplacement = !remote && target != null && installedReady && installed!.Plugin.Hash != target.Plugin.Hash;
+            var replacementText = offeredReplacement && listing is not null && target is not null
+                ? IsMarketUpdate(listing, installed, target) ? $"更新到 {target.Version}" : $"切换安装包到 {target.Version}"
+                : string.Empty;
             var executionSource = remote ? target : installedReady ? installed : target;
             (bool CanRun, string Reason, string Summary) execution = executionSource is null
                 ? (false, string.Empty, string.Empty)
                 : MasExecutionState(executionSource, remote, mainSession);
             var prefix = new List<string>();
+            if (listing is { FromUpstream: true } && upstreamDecisions is not null &&
+                upstreamDecisions.TryGetValue(listing.Package, out var upstream))
+            {
+                if (HasMarketUpdate(listing, installed))
+                    prefix.Add(target is not null && string.Equals(target.Version, listing.Version, StringComparison.Ordinal)
+                        ? $"AUTO-MAS 市场有新版：{listing.Version}"
+                        : $"AUTO-MAS 市场有新版：{listing.Version}，对应安装包尚未就绪");
+                if (upstream.SdkState == "match")
+                    prefix.Add("上游声明的 SDK 版本匹配（不代表本机全部依赖已验证）");
+                else if (upstream.SdkState == "mismatch")
+                    prefix.Add("上游声明的 SDK 版本与当前运行时不匹配");
+            }
             if (remote)
             {
                 if (target != null)
@@ -554,9 +581,9 @@ public sealed partial class TasksPage
             }
             else if (target != null)
             {
-                prefix.Add(updateAvailable
-                    ? $"已安装 {installed!.Version}，可更新到 {target.Version}"
-                    : installedReady ? $"已安装 {target.Version}"
+                prefix.Add(offeredReplacement
+                    ? $"已安装 {installed!.Version}，可用安装包 {target.Version}"
+                    : installedReady ? $"已安装 {installed!.Version}"
                     : status is null ? "后台组件状态尚未确认。"
                     : status.BundledRuntimeNeeded
                         ? $"插件需下载 {status.MissingBytes / 1048576d:F1} MiB（MAS 运行时已内置）"
@@ -573,7 +600,7 @@ public sealed partial class TasksPage
             detailScroll.ChangeView(null, 0, null, true);
             if (target == null)
             {
-                dialog.PrimaryButtonText = "暂不兼容";
+                dialog.PrimaryButtonText = "安装包暂未就绪";
                 dialog.SecondaryButtonText = string.Empty;
                 dialog.IsPrimaryButtonEnabled = false;
                 dialog.IsSecondaryButtonEnabled = false;
@@ -599,9 +626,9 @@ public sealed partial class TasksPage
                     dialog.PrimaryButtonText = "安装受信版本";
                     dialog.IsPrimaryButtonEnabled = !installingMas;
                 }
-                else if (updateAvailable)
+                else if (offeredReplacement)
                 {
-                    dialog.PrimaryButtonText = $"更新到 {target.Version}";
+                    dialog.PrimaryButtonText = replacementText;
                     dialog.IsPrimaryButtonEnabled = !installingMas;
                 }
                 else
@@ -627,16 +654,16 @@ public sealed partial class TasksPage
             else if (!execution.CanRun)
             {
                 dialog.PrimaryButtonText = "已安装（不可加入队列）";
-                dialog.SecondaryButtonText = updateAvailable ? $"更新到 {target.Version}" : string.Empty;
+                dialog.SecondaryButtonText = replacementText;
                 dialog.IsPrimaryButtonEnabled = false;
-                dialog.IsSecondaryButtonEnabled = !installingMas && updateAvailable;
+                dialog.IsSecondaryButtonEnabled = !installingMas && offeredReplacement;
             }
             else
             {
                 dialog.PrimaryButtonText = LibraryOwner != null ? "创建 MAS 任务" : "选择脚本并加入队列";
-                dialog.SecondaryButtonText = updateAvailable ? $"更新到 {target.Version}" : string.Empty;
+                dialog.SecondaryButtonText = replacementText;
                 dialog.IsPrimaryButtonEnabled = !installingMas;
-                dialog.IsSecondaryButtonEnabled = !installingMas && updateAvailable;
+                dialog.IsSecondaryButtonEnabled = !installingMas && offeredReplacement;
             }
         }
 
@@ -771,6 +798,7 @@ public sealed partial class TasksPage
         async Task RefreshMasCatalogAsync()
         {
             var generation = ++catalogGeneration;
+            upstreamDecisions = null;
             var hint = managementTask is not null
                 ? remote
                     ? "跨机组件由目标代理按受信清单安装；主控端此页只查看兼容版本。"
@@ -814,13 +842,13 @@ public sealed partial class TasksPage
                 }
                 catch (OperationCanceledException) when (!catalogLifetime.IsCancellationRequested)
                 {
-                    notes.Add("插件目录刷新超时，已回退内嵌目录");
+                    notes.Add("AUTO-MAS 市场刷新超时，使用已有目录");
                     FailureLog.Write("mas.catalog.timeout", level: FailureLog.Level.Warning);
                 }
                 catch (Exception ex)
                 {
                     if (catalogLifetime.IsCancellationRequested) return;
-                    notes.Add("插件目录不可用，已回退内嵌目录");
+                    notes.Add("AUTO-MAS 市场不可用，使用已有目录");
                     FailureLog.Write("mas.catalog", ex);
                 }
             }
@@ -828,12 +856,24 @@ public sealed partial class TasksPage
             if (!await DialogHelper.ToUiThreadAsync(window) || !dialogOpen || generation != catalogGeneration
                 || !browsingMas || !_isPageLoaded) return;
             if (managementTask is not null && !IsMasHostTarget(managementTask)) return;
-            listings = loaded ?? MasCatalog.Bundled();
+            // Keep cached upstream discovery visible offline; do not calculate a fresh update verdict from it.
+            listings = loaded ?? MergeMasListings(MasCatalog.Last ?? MasCatalog.Cached() ?? Array.Empty<MasListing>(),
+                MasCatalog.Bundled());
             var suffix = notes.Count == 0 ? hint : string.Join("；", notes) + "。" + hint;
             adaptationStatus.Text = $"共 {listings.Length} 个插件 · {suffix}";
             Filter();
             SelectManagedMasListing();
             ShowMasSelection();
+
+            // The target SDK/installed snapshot for a remote agent is not the controller's.
+            if (remote || loaded is null) return;
+            var decisionToken = catalogLifetime.Token;
+            var officialListings = loaded;
+            var evaluated = await Task.Run(() => MasCatalog.ReadUpstreamDecisionsAsync(officialListings, decisionToken));
+            if (!await DialogHelper.ToUiThreadAsync(window) || !dialogOpen || generation != catalogGeneration ||
+                !browsingMas || !_isPageLoaded || catalogLifetime.IsCancellationRequested) return;
+            upstreamDecisions = evaluated;
+            ShowMasSelection(observeRefresh: false);
         }
         mas.Click += async (_, _) =>
         {

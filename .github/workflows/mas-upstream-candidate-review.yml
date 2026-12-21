@@ -1,0 +1,72 @@
+# Artifact-only review of exact official releases. This is not a trusted-catalog publisher.
+name: MAS 上游候选验收
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: '明确选择验收对象；目前仅支持 maaend-1.0.0b1（仅验收，不更改默认市场）'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    if: github.repository == 'AITNR/Yomori'
+    runs-on: windows-latest
+    timeout-minutes: 12
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS
+          ref: d6f9081c65c328d40a15d566289eab0806d1d490
+          path: upstream/mas-review
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: 从锁定宿主准备隔离验收工具
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $uvPin = Join-Path $env:RUNNER_TEMP 'mas-review-uv.txt'
+          'uv==0.12.3 --hash=sha256:aeafd6e02b9a8d8beb447040bfc57ab172bdf244208f7147b4f7bbc327135797' |
+            Set-Content -LiteralPath $uvPin -Encoding ascii
+          python -m pip install --disable-pip-version-check --no-input --only-binary=:all: --require-hashes -r $uvPin
+          if ($LASTEXITCODE -ne 0) { throw '固定解析工具安装失败' }
+          $hostDeps = Join-Path $env:RUNNER_TEMP 'mas-review-host-deps.txt'
+          uv export --project upstream/mas-review --frozen --no-dev --no-emit-project --output-file $hostDeps
+          if ($LASTEXITCODE -ne 0) { throw '上游锁定依赖导出失败' }
+          uv pip install --system --require-hashes -r $hostDeps
+          if ($LASTEXITCODE -ne 0) { throw '上游预检依赖准备失败' }
+          $venv = Join-Path $env:RUNNER_TEMP 'mas-review-attestation'
+          uv venv --python (Get-Command python).Source $venv
+          if ($LASTEXITCODE -ne 0) { throw '签名验收工具环境准备失败' }
+          uv pip install --python (Join-Path $venv 'Scripts/python.exe') 'pypi-attestations==0.0.31'
+          if ($LASTEXITCODE -ne 0) { throw '签名验收工具安装失败' }
+      - name: 认证发行物并用上游联合求解
+        shell: pwsh
+        env:
+          REVIEW_CANDIDATE: ${{ inputs.candidate }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:REVIEW_CANDIDATE -cne 'maaend-1.0.0b1') { throw '请明确输入已审核的候选标识' }
+          $uv = (Get-Command uv).Source
+          $proofTool = Join-Path $env:RUNNER_TEMP 'mas-review-attestation/Scripts/pypi-attestations.exe'
+          $target = Join-Path $env:RUNNER_TEMP 'mas-upstream-candidate-review'
+          python -B winui3/mas-host/stage_upstream_candidate.py --candidate $env:REVIEW_CANDIDATE `
+            --host upstream/mas-review --uv $uv --verifier $proofTool --output $target
+          if ($LASTEXITCODE -ne 0) { throw '候选认证或依赖联合求解失败；不产生候选工件' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mas-upstream-candidate-review
+          path: ${{ runner.temp }}/mas-upstream-candidate-review/
+          if-no-files-found: error
+          retention-days: 14
