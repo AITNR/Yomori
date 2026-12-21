@@ -22,14 +22,14 @@
                     <DropDownButton.Flyout>
                         <MenuFlyout>
                             <MenuFlyoutItem Text="任务设置" Tag="task-library" Click="OnJump"/>
-                            <MenuFlyoutItem Text="每日循环" Tag="daily-orchestration" Click="OnJump"/>
+                            <MenuFlyoutItem Text="每日循环" Tag="calendar-rule:daily" Click="OnJump"/>
                             <MenuFlyoutItem Text="每周循环" Tag="weekly-orchestration" Click="OnJump"/>
                             <MenuFlyoutItem Text="指定日期" Tag="date-orchestration" Click="OnJump"/>
                             <MenuFlyoutItem x:Name="EnvironmentMenu" Text="选择临时配置环境" Click="OnEnvironment"/>
                             <MenuFlyoutSeparator/>
                             <MenuFlyoutItem Text="旧版任务脚本编排" Tag="tasks" Click="OnJump"/>
-                            <MenuFlyoutItem Text="旧版日历" Tag="legacy-calendar" Click="OnJump"/>
                             <MenuFlyoutSeparator/>
+                            <MenuFlyoutItem Text="从旧版导入任务与日历" Click="OnImport"/>
                             <MenuFlyoutItem Text="备份任务与排期" Click="OnBackup"/>
                             <MenuFlyoutItem Text="从备份恢复" Click="OnRestoreBackup"/>
                         </MenuFlyout>

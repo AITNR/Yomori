@@ -2656,7 +2656,7 @@ public sealed partial class MainViewModel : ObservableObject
         if (CalendarStoreUnavailable)
         {
             _ = DialogHelper.ShowMessageAsync("提示",
-                "日历计划文件无法读取，已暂停自动执行。请修复后重新保存日历计划；如确需运行旧版队列，请到旧版编排页手动启动。");
+                "日历计划文件无法读取，已暂停自动执行。请修复后在「编排」重新保存日历计划；如确需运行旧版队列，请到「旧版任务」手动启动。");
             return;
         }
 

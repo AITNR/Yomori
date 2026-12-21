@@ -218,6 +218,10 @@ internal static class CalendarImport
         var hasLegacyCalendarRules = !weekSame
             || legacyWeek.Any(plan => plan.Channels.Count > 0)
             || legacyDays.Count > 0;
+        var hasLegacyData = hasLegacyCalendarRules || rows.Count > 0
+            || taskList.Any(task => task is not null && !task.IsFinishTask &&
+                (task.IsScriptTask || task.IsWaitTask))
+            || (legacyCalendar.Runs?.Count ?? 0) > 0;
         if (hasLegacyCalendarRules)
         {
             report.CalendarNotes.Add(weekSame
@@ -256,7 +260,7 @@ internal static class CalendarImport
                 CompareLegacyRules(document, weekSame, legacyDaily, legacyWeekSlots, legacyDays, report);
             }
         }
-        else if (!document.Migrated && !hadCurrentRules)
+        else if (hasLegacyData && !document.Migrated && !hadCurrentRules)
         {
             document.Migrated = true;
         }
@@ -292,7 +296,8 @@ internal static class CalendarImport
         }
 
         var unresolvedRefs = FindUnresolvedRuleReferences(document);
-        document.Migrated = unresolvedRefs.Count == 0;
+        if (document.Migrated || hasLegacyData)
+            document.Migrated = unresolvedRefs.Count == 0;
         return new CalendarImportPreview(document,
             BuildSummary(report, includeQueues, document.Migrated, unresolvedRefs));
     }
@@ -985,10 +990,14 @@ internal static class CalendarImport
                 ? "- 迁移标记：已设为已迁移；原有日历模式、修订号和绑定保持不变。"
                 : "- 迁移标记：已设为已迁移；当前已有规则保持不变，未覆盖差异见下方。");
         }
-        else
+        else if (unresolvedRefs.Count > 0)
         {
             builder.AppendLine(
                 "- 迁移标记：规则中仍有未解析的任务引用，保持未完成；请移除或重新选择占位项。");
+        }
+        else
+        {
+            builder.AppendLine("- 迁移标记：没有可导入的旧版任务或日历，未设置迁移标记。");
         }
 
         AppendDetails(builder, "差异与未覆盖项", report.RuleDiffs);

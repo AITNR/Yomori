@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
@@ -16,7 +17,7 @@ using Yomori.ViewModels;
 
 namespace Yomori.Views;
 
-public sealed partial class DailyOrchestrationPage : Page
+public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
 {
     private enum PlanScope { Date, Weekly, Daily }
     private readonly ViewMotion _boardMotion = new();
@@ -28,24 +29,29 @@ public sealed partial class DailyOrchestrationPage : Page
 
     private readonly DispatcherTimer _clock = new() { Interval = TimeSpan.FromSeconds(20) };
     private readonly ObservableCollection<PlanChannelRow> _rows = new();
-    private readonly List<DailySchedule> _undo = new();
     private readonly HashSet<string> _collapsed = new(Ids);
-    private DailyPlanDocument _document = new();
-    private DailySchedule _original = new();
-    private DailySchedule _draft = new();
+    private CalendarEditor? _editor;
+    private CalendarDocument _document = new();
+    private int _slotIndex;
     private PlanScope _scope;
     private DateOnly _day = Today;
     private DateOnly _lastToday;
     private bool _ready, _sync, _busy, _conflict;
+    private string? _pendingRoute;
     private int Weekday => DailyCalendar.Weekday(_day);
     private string WeekName => DailyCalendar.WeekNames[Weekday];
     private string Key => DailyCalendar.Key(_day);
+    private string RuleKey => _scope switch
+    {
+        PlanScope.Daily => "daily",
+        PlanScope.Weekly => "w" + Weekday.ToString(CultureInfo.InvariantCulture),
+        _ => Key,
+    };
     private bool Single => _scope == PlanScope.Date;
     private bool History => Single && _day < Today;
-    private bool Dirty => !_draft.SameAs(_original);
-    private bool Unifying => _scope == PlanScope.Daily && !_document.RepeatsDaily();
+    private bool Dirty => _editor?.IsDirty == true;
     private bool Editable => _ready && !History && !_conflict;
-    private bool CanSave => Editable && (Dirty || Unifying);
+    private bool CanSave => Editable && Dirty;
     private string Target => _scope switch
     {
         PlanScope.Daily => "每日循环",
@@ -75,11 +81,94 @@ public sealed partial class DailyOrchestrationPage : Page
         };
     }
 
+    internal const string RuleRoutePrefix = "calendar-rule:";
+    internal static string RouteForRule(string key) => RuleRoutePrefix + key;
+
+    protected override void OnNavigatedTo(NavigationEventArgs e)
+    {
+        base.OnNavigatedTo(e);
+        var route = e.Parameter as string;
+        if (string.IsNullOrWhiteSpace(route))
+        {
+            _pendingRoute = null;
+            return;
+        }
+        if (IsLoaded)
+        {
+            if (TryParseRoute(route, out var scope, out var day))
+            {
+                if (_ready) _ = SwitchTo(scope, day);
+                else { _scope = scope; _day = day; ReadCurrent(); }
+            }
+            return;
+        }
+        _pendingRoute = route;
+    }
+
+    private static bool TryParseRoute(string? route, out PlanScope scope, out DateOnly day)
+    {
+        scope = PlanScope.Date;
+        day = Today;
+        if (string.IsNullOrWhiteSpace(route)) return false;
+        if (route.StartsWith(RuleRoutePrefix, StringComparison.Ordinal))
+        {
+            var key = route[RuleRoutePrefix.Length..].Trim();
+            if (key.Equals("daily", StringComparison.OrdinalIgnoreCase))
+            {
+                scope = PlanScope.Daily;
+                return true;
+            }
+            if (key.Length == 2 && (key[0] == 'w' || key[0] == 'W') && key[1] >= '0' && key[1] <= '6')
+            {
+                scope = PlanScope.Weekly;
+                var weekday = DailyCalendar.Weekday(Today);
+                day = Today.AddDays(key[1] - '0' - weekday);
+                return true;
+            }
+            if (DateOnly.TryParseExact(key, "yyyy-MM-dd", CultureInfo.InvariantCulture,
+                    DateTimeStyles.None, out var parsed))
+            {
+                scope = PlanScope.Date;
+                day = parsed;
+                return true;
+            }
+            return false;
+        }
+        if (string.Equals(route, "date-orchestration", StringComparison.Ordinal))
+        {
+            scope = PlanScope.Date;
+            day = Today;
+            return true;
+        }
+        if (string.Equals(route, "weekly-orchestration", StringComparison.Ordinal))
+        {
+            scope = PlanScope.Weekly;
+            day = Today;
+            return true;
+        }
+        return false;
+    }
+
     private void OnLoaded(object sender, RoutedEventArgs args)
     {
         _lastToday = Today;
         _clock.Start();
+        var routeBlocked = false;
+        if (TryParseRoute(_pendingRoute, out var scope, out var day))
+        {
+            if (!Dirty)
+            {
+                _scope = scope;
+                _day = day;
+            }
+            else if (_scope != scope || _day != day)
+            {
+                routeBlocked = true;
+            }
+        }
+        _pendingRoute = null;
         ReadCurrent(keepDraft: Dirty);
+        if (routeBlocked) Inform("保留当前修改", "当前草稿尚未保存，未切换指定的日期安排。");
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs args)
@@ -97,40 +186,87 @@ public sealed partial class DailyOrchestrationPage : Page
         LayoutRoot.RowSpacing = args.NewSize.Height < 460 ? 5 : 10;
     }
 
-    private void ReadCurrent(bool keepDraft = false, PlanScope? nextScope = null, DateOnly? nextDate = null)
+    private void ReadCurrent(bool keepDraft = false, PlanScope? nextScope = null, DateOnly? nextDate = null, bool preserveSlot = false)
     {
         try
         {
-            var saved = VM.DailyPlans.Read();
-            if (!VM.EnsureDailyTaskIds())
-                throw new InvalidOperationException("无法保存脚本标识，请检查配置文件权限后重试。");
+            var editor = new CalendarEditor(VM.CalendarPlans);
+            var saved = editor.Document;
             _ready = true;
-            _conflict = keepDraft && saved.Revision != _document.Revision;
+            _conflict = keepDraft && _editor is not null && saved.Revision != _document.Revision;
             Notice.IsOpen = false;
             if (!keepDraft)
             {
                 _scope = nextScope ?? _scope;
                 _day = nextDate ?? _day;
+                _editor = editor;
                 _document = saved;
-                _original = Single ? saved.ForDisplay(_day, Today) : saved.Week[Weekday].Copy();
-                _draft = _original.Copy();
-                _undo.Clear();
+                if (!preserveSlot) _slotIndex = 0;
                 BoardScroll.ChangeView(null, 0, null, true);
             }
-            else if (!_conflict) _document = saved;
+            else if (!_conflict && _editor is null)
+            {
+                _editor = editor;
+                _document = saved;
+            }
+            ClampSlotIndex();
             Render();
             if (_conflict) Inform("编排已变化", "当前草稿已保留。核对后请重新读取。");
         }
         catch (Exception error)
         {
             FailureLog.Write("daily-plan.read", error);
+            if (keepDraft && _editor is not null && _editor.IsDirty)
+            {
+                _document = _editor.Document;
+                _conflict = true;
+                Render();
+                Inform("无法读取编排", error.Message + " 当前草稿已保留，请修复文件后重试。");
+                return;
+            }
             _ready = false;
+            _editor = null;
+            _slotIndex = 0;
             SyncInputs();
+            RenderPlanBar(new List<CalendarSlot>());
             _rows.Clear();
             UpdateFooter();
+            UpdateImportNotice();
             Inform("无法读取编排", error.Message + " 请检查文件后重新读取，原安排未被覆盖。");
         }
     }
+
+    private static List<CalendarSlot> SlotsFor(CalendarDocument document, PlanScope scope, DateOnly date)
+    {
+        var weekday = DailyCalendar.Weekday(date);
+        List<CalendarSlot>? slots;
+        if (scope == PlanScope.Daily) slots = document.Daily;
+        else if (scope == PlanScope.Weekly)
+            slots = document.Week is not null && document.Week.TryGetValue(weekday, out var weekSlots)
+                ? weekSlots : document.Daily;
+        else if (document.Days is not null && document.Days.TryGetValue(DailyCalendar.Key(date), out var daySlots))
+            slots = daySlots;
+        else if (document.Week is not null && document.Week.TryGetValue(weekday, out var fallbackWeek))
+            slots = fallbackWeek;
+        else slots = document.Daily;
+        return (slots ?? new()).Where(slot => slot is not null).ToList();
+    }
+
+    private static (int Channels, int Scripts) CountSlots(IEnumerable<CalendarSlot>? slots)
+    {
+        var list = (slots ?? new()).Where(slot => slot is not null).ToList();
+        var enabledQueues = list.SelectMany(slot => slot.Queues ?? new())
+            .Where(queue => queue is not null && queue.Enabled).ToList();
+        var channels = enabledQueues.Select(queue => TaskScopePlanner.NormalizeId(queue.ChannelId))
+            .Distinct(Ids).Count();
+        var scripts = enabledQueues.Sum(queue => (queue.Entries ?? new())
+            .Count(entry => entry is not null && entry.Enabled && !string.IsNullOrWhiteSpace(entry.TaskId)));
+        return (channels, scripts);
+    }
+
+    private static bool HasRuns(CalendarDocument document, string day) =>
+        (document.Runs ?? new()).Any(run => run is not null &&
+            string.Equals(run.Day, day, StringComparison.Ordinal));
 
     private void SyncInputs()
     {
@@ -140,6 +276,7 @@ public sealed partial class DailyOrchestrationPage : Page
             Scope.SelectedIndex = (int)_scope;
             Calendar.Date = new DateTimeOffset(_day.ToDateTime(new TimeOnly(12, 0), DateTimeKind.Local));
             BaseDay.SelectedIndex = Weekday;
+            CalendarModeSwitch.IsOn = _editor?.Document.CalendarMode == true;
         }
         finally { _sync = false; }
     }
@@ -148,16 +285,20 @@ public sealed partial class DailyOrchestrationPage : Page
     {
         CancelDrag();
         SyncInputs();
+        var slots = CurrentSlots();
+        ClampSlotIndex();
         WeekPanel.Visibility = Show(_scope != PlanScope.Daily);
         DateTools.Visibility = Show(Single);
-        BaseDay.Visibility = Show(Unifying);
-        RestoreButton.Visibility = Show(Single && Editable && _document.Days.ContainsKey(Key));
-        RefreshStrip();
+        BaseDay.Visibility = Visibility.Collapsed;
+        RestoreButton.Visibility = Show(Single && Editable && _document.Days?.ContainsKey(Key) == true);
+        RenderPlanBar(slots);
+        RefreshStrip(slots);
         BuildChannels();
         UpdateFooter();
+        UpdateImportNotice();
     }
 
-    private void RefreshStrip()
+    private void RefreshStrip(List<CalendarSlot>? selectedSlots = null)
     {
         WeekStrip.Children.Clear();
         if (_scope == PlanScope.Daily) return;
@@ -167,9 +308,9 @@ public sealed partial class DailyOrchestrationPage : Page
             var date = monday.AddDays(i);
             var selected = i == Weekday;
             var today = Single && date == Today;
-            var exception = Single && _document.Days.ContainsKey(DailyCalendar.Key(date));
-            var plan = selected ? _draft : Single ? _document.ForDisplay(date, Today) : _document.Week[i];
-            var (channels, scripts) = Count(plan);
+            var exception = Single && _document.Days?.ContainsKey(DailyCalendar.Key(date)) == true;
+            var slots = selected ? selectedSlots ?? CurrentSlots() : SlotsFor(_document, _scope, date);
+            var (channels, scripts) = CountSlots(slots);
             var name = DailyCalendar.WeekNames[i];
             var stack = new StackPanel { Spacing = 2, HorizontalAlignment = HorizontalAlignment.Center };
             stack.Children.Add(new TextBlock
@@ -201,20 +342,13 @@ public sealed partial class DailyOrchestrationPage : Page
         }
     }
 
-    private static (int Channels, int Scripts) Count(DailySchedule plan)
-    {
-        var enabled = plan.Channels.Where(c => c.Enabled).ToList();
-        return (enabled.Count, enabled.Sum(c => c.TaskIds.Count));
-    }
-
     private string DescribeSource()
     {
-        if (Unifying) return "保存后七天都按这份安排执行，保留单日设置。";
-        if (_scope == PlanScope.Daily) return "每天使用同一份安排，单独设置的日期除外。";
+        if (_scope == PlanScope.Daily) return "每天使用同一份安排，单独设置的星期和日期除外。";
         if (_scope == PlanScope.Weekly) return $"每{WeekName}重复   ·   只修改{WeekName}模板，单日设置优先";
-        if (History && _document.Runs.ContainsKey(Key)) return "历史只读   ·   当天派发快照";
-        var origin = _document.Days.ContainsKey(Key) ? "已单独设置" :
-            _document.RepeatsDaily() ? "继承每日循环" : $"继承{WeekName}模板";
+        if (History && HasRuns(_document, Key)) return "历史只读   ·   当天派发记录";
+        var origin = _document.Days?.ContainsKey(Key) == true ? "已单独设置" :
+            _document.Week?.ContainsKey(Weekday) == true ? $"继承{WeekName}模板" : "继承每日循环";
         if (History) return $"历史只读   ·   无派发记录，按当前安排显示（{origin}）";
         if (Dirty) return $"只修改{_day:M月d日}   ·   {origin}";
         return $"{WeekName}   ·   {origin}";
@@ -223,12 +357,12 @@ public sealed partial class DailyOrchestrationPage : Page
     private void UpdateFooter()
     {
         SourceLabel.Text = DescribeSource();
-        var (channels, scripts) = Count(_draft);
+        var (channels, scripts) = CountSlots(CurrentSlots());
         Counts.Text = $"已启用 {channels} 条通道   ·   {scripts} 个脚本";
-        var claimed = Single && _document.Runs.ContainsKey(Key);
+        var claimed = Single && HasRuns(_document, Key);
         SaveState.Text = !_ready ? "读取失败" : _conflict ? "安排已变化，请重新读取" :
-            History ? "历史只读" : Dirty ? "有未保存的修改" : Unifying ? "保存将统一七天模板" :
-            claimed ? "当天已派发，编辑不影响本轮" : "已保存";
+            History ? "历史只读" : Dirty ? "有未保存的修改" :
+            claimed ? "已保存   ·   当天已有派发记录" : "已保存";
         SaveLabel.Text = _scope switch
         {
             PlanScope.Daily => "保存每日循环",
@@ -236,10 +370,10 @@ public sealed partial class DailyOrchestrationPage : Page
             _ => "只保存这天",
         };
         SaveButton.IsEnabled = CanSave;
-        UndoButton.IsEnabled = Editable && _undo.Count > 0;
+        UndoButton.IsEnabled = Editable && _editor?.CanUndo == true;
         RunButton.Visibility = Show(Single && _day == Today);
-        RunButton.IsEnabled = Editable && !Dirty && !claimed;
-        ToolTipService.SetToolTip(RunButton, claimed ? "今天已经派发" : Dirty ? "请先保存今天的修改" : "查看今天可运行的通道并确认");
+        RunButton.IsEnabled = Editable && !Dirty;
+        ToolTipService.SetToolTip(RunButton, Dirty ? "请先保存今天的修改" : "查看当前选中时段可运行的通道并确认");
     }
 
     private ContentDialog Dialog(string title, object content, string primary, string close = "取消") =>
@@ -322,71 +456,112 @@ public sealed partial class DailyOrchestrationPage : Page
     private async void OnPrevious(object sender, RoutedEventArgs e) => await SwitchTo(_scope, _day.AddDays(-7));
     private async void OnNext(object sender, RoutedEventArgs e) => await SwitchTo(_scope, _day.AddDays(7));
     private async void OnToday(object sender, RoutedEventArgs e) => await SwitchTo(PlanScope.Date, Today);
+    internal void ShowToday()
+    {
+        if (!IsLoaded)
+        {
+            _pendingRoute = "date-orchestration";
+            return;
+        }
+        _ = SwitchTo(PlanScope.Date, Today);
+    }
     private async void OnRefresh(object sender, RoutedEventArgs e) => await SwitchTo(_scope, _day, refresh: true);
     private async void OnSave(object sender, RoutedEventArgs e) => await WithDialog(SaveAsync);
 
+    private static bool IsSaveConflict(Exception error) =>
+        error is InvalidOperationException &&
+        error.Message.Contains("冲突", StringComparison.Ordinal);
+
     private async Task<bool> SaveAsync()
     {
-        if (!CanSave) return false;
-        if (Unifying)
+        if (!CanSave || _editor is null) return false;
+        try
         {
-            var confirm = Dialog("统一七天的安排？", "周一至周日的模板目前不同。全部替换为当前队列后，每天将重复这份安排。已单独设置的日期和派发记录会保留。", "替换七天模板");
-            if (await DialogHelper.ShowAsync(confirm) != ContentDialogResult.Primary || !IsLoaded) return false;
+            _editor.Save();
+            VM.RefreshCalendarClock();
+            Notice.IsOpen = false;
+            ReadCurrent(preserveSlot: true);
+            return _ready && !_conflict;
         }
-        var store = VM.DailyPlans;
-        var rev = _document.Revision;
-        var ok = _scope switch
+        catch (Exception error)
         {
-            PlanScope.Daily => store.SaveEveryDay(_draft, rev),
-            PlanScope.Weekly => store.SaveWeekday(Weekday, _draft, rev),
-            _ => store.SaveDay(_day, _draft, rev, Today),
-        };
-        if (!ok)
-        {
-            if (History) Inform("日期已切换", "不能保存过去的日期。");
-            else ReportConflict();
+            FailureLog.Write("daily-plan.save", error);
+            var conflict = IsSaveConflict(error);
+            if (conflict) _conflict = true;
+            // Keep the CalendarEditor draft intact: replacing it loses every unsaved slot/wait edit.
+            _document = _editor.Document;
+            Render();
+            Inform(conflict ? "保存冲突" : "保存失败",
+                error.Message + " 当前草稿已保留，请核对后" + (conflict ? "重新读取或放弃。" : "重试或重新读取。"));
             return false;
         }
-        _original = _draft.Copy();
-        _undo.Clear();
-        _document = store.Read();
-        if (_document.Revision != rev + 1) { ReportConflict(); return false; }
-        Notice.IsOpen = false;
-        Render();
-        return _ready && !_conflict;
     }
 
     private async void OnRestore(object sender, RoutedEventArgs e) => await WithDialog(async () =>
     {
-        if (!Single || !Editable) return;
-        var source = _document.RepeatsDaily() ? "每日循环" : $"{WeekName}模板";
+        if (!Single || !Editable || _editor is null) return;
+        var source = _document.Week?.ContainsKey(Weekday) == true ? $"{WeekName}模板" : "每日循环";
         var confirm = Dialog("恢复继承？", $"移除{Target}的单独设置和当前草稿，重新跟随{source}。已派发的任务不受影响。", "恢复继承");
         if (await DialogHelper.ShowAsync(confirm) != ContentDialogResult.Primary || !IsLoaded) return;
-        if (!VM.DailyPlans.RestoreDay(_day, _document.Revision, Today)) { ReportConflict(); return; }
+        var restored = false;
+        try
+        {
+            _editor.Restore(Key);
+            restored = true;
+            _editor.Save();
+            VM.RefreshCalendarClock();
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("daily-plan.restore", error);
+            if (restored)
+            {
+                try { _editor.Undo(); }
+                catch (Exception undoError) { FailureLog.Write("daily-plan.restore-rollback", undoError); }
+            }
+            _document = _editor.Document;
+            Render();
+            Inform("恢复未完成", error.Message + " 原草稿已保留，请稍后重试或重新读取。");
+            return;
+        }
         ReadCurrent();
     });
 
     private async void OnPreview(object sender, RoutedEventArgs args) => await WithDialog(async () =>
     {
         if (!Single || _day != Today || Dirty || !Editable) return;
-        var saved = VM.DailyPlans.Read();
-        if (saved.Revision != _document.Revision) { ReportConflict(); return; }
-        if (saved.Runs.ContainsKey(Key)) { ReadCurrent(); return; }
-        var preview = VM.PreviewDailyPlan(saved.Resolve(_day));
-        var message = preview.Lines.Count == 0 ? "还没有启用通道。请先添加脚本并打开对应通道。" :
-            string.Join("\n\n", preview.Lines.Select(line => line.Describe()));
-        var ready = preview.Ready.Channels.Count;
-        var check = Dialog($"今天可运行 {ready} 条通道", new ScrollViewer
+        var saved = VM.CalendarPlans.Read();
+        if (_editor is null || saved.Revision != _editor.Document.Revision) { ReportConflict(); return; }
+        var selected = SelectedSlot();
+        if (selected is null)
+        {
+            var empty = Dialog("今天可运行 0 条通道", new ScrollViewer
+            {
+                MaxHeight = Math.Max(100, XamlRoot.Size.Height - 300),
+                Content = new TextBlock
+                {
+                    Text = "还没有安排任何时段和任务。请先添加时段、任务或导入旧版配置。",
+                    TextWrapping = TextWrapping.Wrap,
+                },
+            }, "", "返回");
+            await DialogHelper.ShowAsync(empty);
+            return;
+        }
+        var slot = saved.Resolve(_day).FirstOrDefault(candidate => candidate is not null &&
+            Ids.Equals(candidate.Id, selected.Id));
+        if (slot is null) { ReportConflict(); return; }
+        var preview = VM.PreviewCalendarSlotStart(saved, slot, _day);
+        var check = Dialog($"今天可运行 {preview.ReadyChannels} 条通道", new ScrollViewer
         {
             MaxHeight = Math.Max(100, XamlRoot.Size.Height - 300),
-            Content = new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap },
-        }, ready == 0 ? "" : "确认运行", "返回");
+            Content = new TextBlock { Text = preview.Message, TextWrapping = TextWrapping.Wrap },
+        }, preview.ReadyChannels == 0 ? "" : "确认运行", "返回");
         if (await DialogHelper.ShowAsync(check) != ContentDialogResult.Primary || !IsLoaded) return;
         IsEnabled = false;
         try
         {
-            var result = await VM.StartDailyPlanAsync(_day, saved.Revision);
-            ReadCurrent();
+            var result = await VM.StartCalendarSlotAsync(_day, slot.Id, saved.Revision);
+            ReadCurrent(preserveSlot: true);
             if (_ready) Inform("手动运行", result, InfoBarSeverity.Informational);
         }
         finally { IsEnabled = true; }

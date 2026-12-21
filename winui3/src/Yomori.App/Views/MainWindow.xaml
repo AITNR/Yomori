@@ -395,25 +395,13 @@
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
 
-                <NavigationViewItem Tag="daily-orchestration" Content="每日循环" ToolTipService.ToolTip="每天的时段、通道和任务">
+                <NavigationViewItem Tag="daily-orchestration" Content="编排" ToolTipService.ToolTip="每日循环、每周循环与指定日期">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE787;" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
 
-                <NavigationViewItem Tag="weekly-orchestration" Content="每周循环" ToolTipService.ToolTip="按星期设置独立安排">
-                    <NavigationViewItem.Icon>
-                        <FontIcon Glyph="&#xE8A1;" />
-                    </NavigationViewItem.Icon>
-                </NavigationViewItem>
-
-                <NavigationViewItem Tag="date-orchestration" Content="指定日期" ToolTipService.ToolTip="查看今日安排或指定日期">
-                    <NavigationViewItem.Icon>
-                        <FontIcon Glyph="&#xE823;" />
-                    </NavigationViewItem.Icon>
-                </NavigationViewItem>
-
-                <NavigationViewItem Tag="tasks" Content="旧版编排" ToolTipService.ToolTip="任务脚本编排（旧版）">
+                <NavigationViewItem Tag="tasks" Content="旧版任务" ToolTipService.ToolTip="旧版任务脚本队列">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE81C;" />
                     </NavigationViewItem.Icon>

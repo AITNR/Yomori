@@ -36,7 +36,7 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
     private const string LibraryTag = "task-library", DayTag = "daily-orchestration",
         WeekTag = "weekly-orchestration", DateTag = "date-orchestration";
 
-    internal static bool Supports(string tag) => tag is LibraryTag or DayTag or WeekTag or DateTag;
+    internal static bool Supports(string tag) => tag is LibraryTag;
     internal TaskConfig? Draft => _library?.Draft;
 
     public TaskWorkspacePage()

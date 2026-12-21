@@ -327,9 +327,7 @@ public sealed partial class TaskWorkspacePage
         select.SelectedIndex = 0;
         if (!Yes(await Ask("引用此任务的安排", select, "前往编排")) || select.SelectedIndex < 0) return;
         var location = items[select.SelectedIndex];
-        _slotIndex = location.Slot;
-        _retainLocation = true;
-        Jump(SetRule(location.Key));
+        Jump(DailyOrchestrationPage.RouteForRule(location.Key));
     }
 
     private async Task MoreAsync()
@@ -384,6 +382,11 @@ public sealed partial class TaskWorkspacePage
         if (_calendar.IsDirty || VM.IsRunning)
         {
             Inform("暂时无法导入", "请先保存排期并等待执行结束。");
+            return;
+        }
+        if (!VM.HasLegacyImportData())
+        {
+            Inform("没有可导入的旧版数据", "未检测到旧版任务或日历规则，未修改任何文件。");
             return;
         }
         if (!await LeaveLibraryAsync()) return;

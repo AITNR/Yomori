@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using Yomori.Models;
 using Yomori.Services;
 
@@ -32,6 +33,26 @@ public sealed partial class MainViewModel
             includeQueues,
             DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local));
         return (preview.Document, preview.Summary);
+    }
+
+    internal bool HasLegacyImportData()
+    {
+        try
+        {
+            var legacy = DailyPlans.Read();
+            static bool HasChannels(DailySchedule? schedule) =>
+                schedule?.Channels?.Any(choice => choice is not null) == true;
+            if (legacy.Week.Any(HasChannels) || (legacy.Days?.Count ?? 0) > 0 ||
+                (legacy.Runs?.Count ?? 0) > 0)
+                return true;
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("calendar.legacy-check", error, level: FailureLog.Level.Warning);
+            return true;
+        }
+        return Tasks.Any(task => task is not null && !task.IsFinishTask &&
+            (task.IsScriptTask || task.IsWaitTask));
     }
 
     internal void BackupCalendarImport()

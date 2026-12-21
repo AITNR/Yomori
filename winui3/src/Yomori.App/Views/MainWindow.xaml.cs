@@ -157,8 +157,8 @@ public sealed partial class MainWindow : Window
         VM.RequestNavigation += (_, tag) => NavigateTo(tag);
         VM.CalendarStartRequested += () =>
         {
-            if (ContentFrame.Content is Views.TaskWorkspacePage workspace && _currentTag == "date-orchestration")
-                workspace.GoToday();
+            if (ContentFrame.Content is Views.DailyOrchestrationPage page)
+                page.ShowToday();
             else NavigateTo("date-orchestration");
         };
 
@@ -491,7 +491,9 @@ public sealed partial class MainWindow : Window
         UpdateTitleBarCaptionColors(RootGrid.ActualTheme == ElementTheme.Dark);
     }
 
-    private bool IsPlanPage => Views.TaskWorkspacePage.Supports(_currentTag) || _currentTag == "legacy-calendar";
+    private bool IsPlanPage => Views.TaskWorkspacePage.Supports(_currentTag) ||
+        _currentTag is "daily-orchestration" or "weekly-orchestration" or "date-orchestration" or "legacy-calendar" ||
+        _currentTag.StartsWith(Views.DailyOrchestrationPage.RuleRoutePrefix, StringComparison.Ordinal);
 
     private void SyncHeaderRunVisibility()
     {
@@ -3166,10 +3168,20 @@ public sealed partial class MainWindow : Window
         // 切页前先把离开页面上未失焦的输入与 600ms 去抖改动完整落盘，杜绝切页返回后数据回退
         TryFlushAutoSave();
 
-        _currentTag = tag;
-        Services.TelemetryService.RecordPage(tag);
+        var calendarRuleRoute = tag.StartsWith(Views.DailyOrchestrationPage.RuleRoutePrefix, StringComparison.Ordinal);
+        var orchestrationRoute = calendarRuleRoute ||
+            tag is "daily-orchestration" or "weekly-orchestration" or "date-orchestration" or "legacy-calendar";
+        _currentTag = orchestrationRoute ? "daily-orchestration" : tag;
+        Services.TelemetryService.RecordPage(_currentTag);
         SyncWallpaperVeilAndRunBar();
         UpdateCurrentChannelButton();
+        if (calendarRuleRoute)
+        {
+            ContentFrame.Navigate(typeof(Views.DailyOrchestrationPage), tag);
+            SyncNavigationSelection(_currentTag);
+            if (animate) PlayChannelPageEntrance();
+            return;
+        }
 
         // 单条通道页：把通道 id 作为导航参数带过去
         if (tag.StartsWith(ChannelTagPrefix, StringComparison.Ordinal))
@@ -3196,13 +3208,15 @@ public sealed partial class MainWindow : Window
                 }
                 break;
             case "task-library":
-            case "daily-orchestration":
-            case "weekly-orchestration":
-            case "date-orchestration":
                 ContentFrame.Navigate(typeof(Views.TaskWorkspacePage), tag);
                 break;
+            case "daily-orchestration":
             case "legacy-calendar":
                 ContentFrame.Navigate(typeof(Views.DailyOrchestrationPage));
+                break;
+            case "weekly-orchestration":
+            case "date-orchestration":
+                ContentFrame.Navigate(typeof(Views.DailyOrchestrationPage), tag);
                 break;
             case "stats":
                 ContentFrame.Navigate(typeof(Views.StatsPage));
@@ -3356,7 +3370,10 @@ public sealed partial class MainWindow : Window
     {
         var lookupTag = tag.StartsWith(ChannelTagPrefix, StringComparison.Ordinal)
             ? MultiViewTag
-            : tag;
+            : tag.StartsWith(Views.DailyOrchestrationPage.RuleRoutePrefix, StringComparison.Ordinal) ||
+              tag is "weekly-orchestration" or "date-orchestration" or "legacy-calendar"
+                ? "daily-orchestration"
+                : tag;
 
         var target = FindNavItemByTag(NavView.MenuItems, lookupTag)
             ?? FindNavItemByTag(NavView.FooterMenuItems, lookupTag);

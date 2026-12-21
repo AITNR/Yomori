@@ -10,6 +10,9 @@ using Yomori.Services;
 
 namespace Yomori.ViewModels;
 
+internal sealed record CalendarSlotPreview(int ReadyChannels, string Message,
+    IReadOnlyDictionary<string, string> Blocked);
+
 public sealed partial class MainViewModel
 {
     private const string CalendarRunClaimed = "claimed";
@@ -36,7 +39,7 @@ public sealed partial class MainViewModel
         if (doc is null || slot is null) return "无法读取日历安排。";
 
         var lines = new List<string>();
-        if (!doc.CalendarMode) lines.Add("日历模式未启用：当前仅可查看，不能执行。");
+        if (!doc.CalendarMode) lines.Add("日历模式未启用：定时时段不会自动触发，可手动确认启动。");
         if (string.IsNullOrWhiteSpace(slot.Id)) lines.Add("时段缺少稳定 ID，无法登记派发。");
         if (slot.Time is not null && !TryCalendarTime(slot.Time, out _))
             lines.Add("时段启动时刻格式无效（应为 HH:mm）。");
@@ -54,6 +57,84 @@ public sealed partial class MainViewModel
         }
 
         return string.Join("\n", lines);
+    }
+
+    internal CalendarSlotPreview PreviewCalendarSlotDetail(CalendarDocument doc, CalendarSlot slot, string? channelId = null)
+    {
+        var blocked = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (doc is null || slot is null)
+            return new CalendarSlotPreview(0, "无法读取日历安排。", blocked);
+
+        var lines = new List<string>();
+        if (!doc.CalendarMode)
+            lines.Add("日历模式未启用：定时时段不会自动触发，可手动确认启动。");
+        if (string.IsNullOrWhiteSpace(slot.Id)) lines.Add("时段缺少稳定 ID，无法登记派发。");
+        if (slot.Time is not null && !TryCalendarTime(slot.Time, out _))
+            lines.Add("时段启动时刻格式无效（应为 HH:mm）。");
+        var plans = ResolveCalendarSlot(doc, slot, channelId, checkedTargets: null);
+        if (plans.Count == 0) lines.Add(channelId is null ? "此时段没有安排任何通道。" : $"此时段没有安排通道「{CalendarChannelLabel(channelId)}」。");
+        else lines.AddRange(FormatCalendarPlanLines(plans));
+        foreach (var plan in plans)
+            if (!plan.Ready && plan.Blocked is not null) blocked[plan.ChannelId] = plan.Blocked;
+        return new CalendarSlotPreview(plans.Count(plan => plan.Ready), string.Join("\n", lines), blocked);
+    }
+
+    internal CalendarSlotPreview PreviewCalendarSlotStart(CalendarDocument doc, CalendarSlot slot, DateOnly day)
+    {
+        var blocked = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (doc is null || slot is null)
+            return new CalendarSlotPreview(0, "无法读取日历安排。", blocked);
+
+        var lines = new List<string>();
+        if (!doc.CalendarMode)
+            lines.Add("日历模式未启用：定时时段不会自动触发，可手动确认启动。");
+        if (string.IsNullOrWhiteSpace(slot.Id)) lines.Add("时段缺少稳定 ID，无法登记派发。");
+        if (slot.Time is not null && !TryCalendarTime(slot.Time, out _))
+            lines.Add("时段启动时刻格式无效（应为 HH:mm）。");
+
+        DailyPlanDocument legacy;
+        try
+        {
+            legacy = DailyPlans.Read();
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("calendar.legacy-check", error);
+            lines.Add("未启动：旧版每日编排记录（daily_orchestration.json）损坏或无法读取，无法确认今天是否已派发。请修复旧文件后重试。");
+            return new CalendarSlotPreview(0, string.Join("\n", lines), blocked);
+        }
+        if (legacy.Runs is not null && legacy.Runs.ContainsKey(DailyCalendar.Key(day)))
+        {
+            lines.Add("未启动：今天已有旧版每日编排派发记录，禁止新旧日历重复启动。请先到「旧版任务」核对当天内容。");
+            return new CalendarSlotPreview(0, string.Join("\n", lines), blocked);
+        }
+
+        var plans = ResolveCalendarSlot(doc, slot, channelId: null, checkedTargets: null);
+        var runs = doc.Runs ?? new List<CalendarRun>();
+        var dayKey = DailyCalendar.Key(day);
+        var readyCount = 0;
+        foreach (var plan in plans)
+        {
+            if (!plan.Ready) continue;
+            if (CalendarStore.IsOccupied(runs, new CalendarRun
+                {
+                    Day = dayKey,
+                    SlotId = slot.Id,
+                    ChannelId = plan.ChannelId,
+                }))
+            {
+                plan.Blocked = "今天已派发，将跳过";
+                continue;
+            }
+            readyCount++;
+        }
+        if (plans.Count == 0)
+            lines.Add("此时段没有安排任何通道。");
+        else
+            lines.AddRange(FormatCalendarPlanLines(plans));
+        foreach (var plan in plans)
+            if (!plan.Ready && plan.Blocked is not null) blocked[plan.ChannelId] = plan.Blocked;
+        return new CalendarSlotPreview(readyCount, string.Join("\n", lines), blocked);
     }
 
     internal async Task<string> StartCalendarSlotAsync(DateOnly day, string slotId, long expectedRevision,
@@ -158,7 +239,7 @@ public sealed partial class MainViewModel
             return "未启动：旧版每日编排记录（daily_orchestration.json）损坏或无法读取，无法确认今天是否已派发。请修复旧文件后重试。";
         }
         if (legacy.Runs is not null && legacy.Runs.ContainsKey(DailyCalendar.Key(day)))
-            return "未启动：今天已有旧版每日编排派发记录，禁止新旧日历重复启动。请先到旧版编排页核对当天内容。";
+            return "未启动：今天已有旧版每日编排派发记录，禁止新旧日历重复启动。请先到「旧版任务」核对当天内容。";
 
         var plans = ResolveCalendarSlot(doc, activeSlot, channelId, checkedTargets);
         var previewLines = FormatCalendarPlanLines(plans);
@@ -305,8 +386,7 @@ public sealed partial class MainViewModel
         long expectedRevision, bool automatic, DateTimeOffset now, out CalendarSlot? slot)
     {
         slot = null;
-        if (!doc.CalendarMode)
-            return automatic ? "日历模式未启用，未自动启动。" : "日历模式未启用，不能启动日历安排。";
+        if (!doc.CalendarMode && automatic) return "日历模式未启用，未自动启动。";
         if (day != DailyCalendar.Today(now, TimeZoneInfo.Local)) return "只可启动今天的安排。";
         if (doc.Revision != expectedRevision) return "计划已经变化，请刷新后重新确认。";
 
@@ -688,6 +768,29 @@ public sealed partial class MainViewModel
             FailureLog.Write("calendar-path.rooted", error, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             return false;
         }
+    }
+
+    internal string? CalendarTaskBlockedReason(CalendarDocument doc, string taskId, string channelId, TaskConfig task)
+    {
+        if (task is null) return "配置缺失";
+        if (task.IsFinishTask) return "收尾任务不能加入排期";
+        var normalizedChannel = TaskScopePlanner.NormalizeId(channelId);
+        var checkedTask = task.Clone();
+        if (!task.IsScriptTask)
+            return doc is null ? null : ReadCalendarMasAccount(checkedTask, out _, logErrors: false);
+
+        if (doc is not null)
+        {
+            var targetKey = normalizedChannel.Length == 0
+                ? CalendarLocalTargetKey()
+                : CalendarTargetKey(normalizedChannel);
+            var bindingError = ApplyCalendarBinding(checkedTask, taskId, normalizedChannel, targetKey,
+                doc.Bindings ?? new List<CalendarBinding>());
+            if (bindingError is not null) return bindingError;
+        }
+        var script = CalendarScriptBlocked(checkedTask, normalizedChannel.Length == 0);
+        if (script is not null) return script;
+        return ReadCalendarMasAccount(checkedTask, out _, logErrors: false);
     }
 
     private static string? CalendarScriptBlocked(TaskConfig task, bool local)

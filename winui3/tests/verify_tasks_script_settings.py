@@ -904,12 +904,112 @@ def test_task_workspace_navigation_and_events() -> None:
     nav = ET.parse(VIEWS / "MainWindow.xaml").getroot()
     tags = [item.get("Tag") for item in nav.iter() if item.tag.endswith("}NavigationViewItem")]
     window = read_text(VIEWS / "MainWindow.xaml.cs")
-    for tag in ("task-library", "daily-orchestration", "weekly-orchestration", "date-orchestration", "tasks"):
+    for tag in ("task-library", "daily-orchestration", "tasks"):
         require(tags.count(tag) == 1, f"navigation item missing or duplicated: {tag}")
+    for tag in ("weekly-orchestration", "date-orchestration"):
+        require(tags.count(tag) == 0, f"calendar scope must stay in the single page, not nav: {tag}")
+    for tag in ("task-library", "daily-orchestration", "weekly-orchestration", "date-orchestration"):
         require(f'case "{tag}":' in window, f"missing page route for {tag}")
     require("ContentFrame.Navigate(typeof(Views.TaskWorkspacePage), tag)" in window,
-            "the library and calendar must share the workspace")
+            "the independent library workspace route is lost")
+    require(window.count("ContentFrame.Navigate(typeof(Views.DailyOrchestrationPage))") >= 1,
+            "the original single orchestration page route is missing")
+    require("ContentFrame.Navigate(typeof(Views.DailyOrchestrationPage), tag)" in window,
+            "calendar scope routes must target the original single page")
+    require("Views.DailyOrchestrationPage.RuleRoutePrefix" in window,
+            "task library references must route back to the restored page")
     require("ContentFrame.Navigate(typeof(Views.TasksPage))" in window, "legacy queue route lost")
+    require("internal static bool Supports(string tag) => tag is LibraryTag;" in read_text(VIEWS / "TaskWorkspacePage.xaml.cs"),
+            "only the task library may claim workspace navigation")
+    old_page = read_text(VIEWS / "DailyOrchestrationPage.xaml.cs")
+    old_channels = read_text(VIEWS / "DailyOrchestrationPage.Channels.cs")
+    old_plan = read_text(VIEWS / "DailyOrchestrationPage.Plan.cs")
+    old_xaml_text = read_text(VIEWS / "DailyOrchestrationPage.xaml")
+    old_sources = "\n".join((old_page, old_channels, old_plan))
+    for forbidden in ("VM.DailyPlans", "VM.PreviewDailyPlan", "VM.StartDailyPlanAsync", "VM.DailyScripts()"):
+        require(forbidden not in old_sources,
+                f"restored page still uses legacy data path: {forbidden}")
+    for token in ("new CalendarEditor(VM.CalendarPlans)", "VM.PreviewCalendarSlotStart(",
+                  "VM.StartCalendarSlotAsync("):
+        require(token in old_page, f"restored page must use V2 calendar path: {token}")
+    require("VM.PreviewCalendarSlotDetail(saved, slot, id)" not in old_page,
+            "manual run preview must resolve the whole slot, not isolated channels")
+    require("_document.Library" in old_channels and "CalendarTaskBlockedReason(" in old_channels,
+            "restored page must schedule tasks from the new task library")
+    for token in ("CalendarModeSwitch", "SlotStrip", "OnAddSlot", "OnEditSlot",
+                  "ImportNotice", "OnImportLegacy", "OnAddWait", "OnFinish", "OnEditEntry"):
+        require(token in old_xaml_text, f"restored page lacks V2 plan control or entry: {token}")
+    for token in ("OnCalendarModeToggled", "SetMode(active)", "WaitSeconds", "WaitTiming",
+                  "SelectedSlot(", "ApplySelectedSlot(", "ApplySlots("):
+        require(token in old_plan, f"restored page V2 plan editor missing `{token}`")
+    require("new CalendarEntry().WaitSeconds" in old_plan and "WaitSeconds = 30" in old_channels,
+            "new task and wait entries must share the V2 wait default")
+    dispatch = read_text(APP / "ViewModels/MainViewModel.CalendarDispatch.cs")
+    require("CalendarStore.IsOccupied(runs, new CalendarRun" in dispatch and
+            "legacy.Runs is not null && legacy.Runs.ContainsKey(DailyCalendar.Key(day))" in dispatch and
+            "ResolveCalendarSlot(doc, slot, channelId: null, checkedTargets: null)" in dispatch,
+            "manual run preview must apply cross-channel conflicts, legacy occupancy and slot occupancy")
+    require("if (HasRuns(saved, Key))" not in old_page,
+            "whole-day run history must not block other channels or slots")
+    require("已停用，本次执行将跳过" in old_channels and "entry.Enabled && !string.IsNullOrWhiteSpace(entry.TaskId)" in old_page,
+            "disabled entries must be explicit and excluded from active counts")
+    require('ApplyCalendarBinding(checkedTask, taskId, normalizedChannel, targetKey,' in read_text(APP / "ViewModels/MainViewModel.CalendarDispatch.cs"),
+            "task preflight must apply the target channel binding")
+    for token in ("VM.BackupCalendarImport()", "VM.CalendarPlans.SaveImport(preview.Document, current.Revision)",
+                  "HasAnyRules(current)", "配置已变化，请重新预览导入"):
+        require(token in old_plan, f"legacy import must stay guarded and backed up: {token}")
+    require("从旧版导入任务与日历" in read_text(VIEWS / "TaskWorkspacePage.xaml") and
+            'Click="OnImport"' in read_text(VIEWS / "TaskWorkspacePage.xaml"),
+            "the legacy import entry must remain visible from task settings")
+    require('tag is "weekly-orchestration" or "date-orchestration" or "legacy-calendar"' in window and
+            '? "daily-orchestration"' in window and
+            'var orchestrationRoute = calendarRuleRoute ||' in window and
+            '_currentTag = orchestrationRoute ? "daily-orchestration" : tag;' in window,
+            "weekly/date routes must normalize the sidebar selection and cached tag to the single orchestration item")
+    require("_pendingRoute = null;" in old_page and "if (IsLoaded)" in old_page and
+            "if (_ready) _ = SwitchTo(scope, day);" in old_page and
+            "else { _scope = scope; _day = day; ReadCurrent(); }" in old_page,
+            "cached orchestration page must consume or clear route parameters consistently")
+    require("!_conflict && !History && _editor is not null" in old_plan and
+            "if (History)" in old_plan and "ResetCalendarModeSwitch();" in old_plan,
+            "history-only views must keep the global calendar mode switch disabled")
+    for token in ("InvalidBeforeConnectWaitCount", "连接前等待位置受限", "IsFirstEnabledEntry(entries, n)",
+                  "连接前等待不在启用首项"):
+        require(token in old_channels, f"before-connect wait placement guard missing `{token}`")
+    for token in ("IsFirstEnabledEntry(currentEntries, targetIndex)", "连接前等待位置无效",
+                  "enabled.IsOn", "连接前等待必须启用并位于通道队列首项"):
+        require(token in old_plan, f"wait editor must reject ineffective before-connect placement: `{token}`")
+    for token in ("InvalidBeforeConnectWaitCount(proposed)", "连接前等待将会失效"):
+        require(token in old_plan, f"entry toggle must not silently invalidate before-connect waits: `{token}`")
+    require("daily-plan.restore-rollback" in old_page and "_editor.Undo();" in old_page and
+            "原草稿已保留，请稍后重试或重新读取" in old_page,
+            "restore-inheritance save failure must roll back and keep the prior draft editable")
+    import_text = read_text(APP / "Services/CalendarImport.cs")
+    for token in ("var hasLegacyData = hasLegacyCalendarRules || rows.Count > 0",
+                  "if (document.Migrated || hasLegacyData)",
+                  "没有可导入的旧版任务或日历，未设置迁移标记"):
+        require(token in import_text, f"empty legacy import must not mark migrated: `{token}`")
+    import_vm = read_text(APP / "ViewModels/MainViewModel.CalendarImport.cs")
+    require("internal bool HasLegacyImportData()" in import_vm and
+            "legacy.Week.Any(HasChannels)" in import_vm and
+            "(legacy.Days?.Count ?? 0) > 0" in import_vm and
+            "!task.IsFinishTask" in import_vm,
+            "legacy import availability must inspect real legacy calendar/tasks, not only an empty V2 document")
+    require("!HasAnyRules(_editor.Document) && VM.HasLegacyImportData()" in old_plan and
+            "未检测到旧版任务或日历规则，未修改任何文件" in old_plan,
+            "restored page must show and accept legacy import only when legacy data exists")
+    require("if (!VM.HasLegacyImportData())" in read_text(VIEWS / "TaskWorkspacePage.Library.cs"),
+            "task settings import entry must also reject empty legacy imports before preview")
+    require("Tag=\"calendar-rule:daily\"" in read_text(VIEWS / "TaskWorkspacePage.xaml"),
+            "task settings menu must open the restored daily rule")
+    old_root = ET.parse(VIEWS / "DailyOrchestrationPage.xaml").getroot()
+    for element in old_root.iter():
+        for event, handler in element.attrib.items():
+            if event.split("}")[-1] in ("Click", "Toggled", "SelectionChanged", "DateChanged", "PointerPressed",
+                                        "PointerMoved", "PointerReleased", "PointerCaptureLost", "Loaded", "Unloaded",
+                                        "PreviewKeyDown", "SizeChanged", "TextChanged"):
+                require(re.search(rf"\bvoid\s+{re.escape(handler)}\s*\(", old_sources) is not None,
+                        f"restored page XAML handler missing: {handler}")
     page = ET.parse(VIEWS / "TaskWorkspacePage.xaml").getroot()
     sources = "\n".join(read_text(p) for p in VIEWS.glob("TaskWorkspacePage*.cs"))
     for element in page.iter():
@@ -920,6 +1020,70 @@ def test_task_workspace_navigation_and_events() -> None:
                         f"workspace XAML handler missing: {handler}")
     require("Views.ITaskDraftPage" in read_text(VIEWS / "MainWindow.ScriptSettings.cs"),
             "exit and navigation guards must cover both editors")
+
+
+def test_restored_orchestration_draft_guards() -> None:
+    page = read_text(VIEWS / "DailyOrchestrationPage.xaml.cs")
+    plan = read_text(VIEWS / "DailyOrchestrationPage.Plan.cs")
+    main_window = read_text(VIEWS / "MainWindow.xaml.cs")
+    main_settings = read_text(VIEWS / "MainWindow.ScriptSettings.cs")
+    require("public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage" in page,
+            "restored orchestration page must join the shared ITaskDraftPage guards")
+    for token in ("internal bool HasScriptSettingsDraft", "internal async Task<bool> SaveScriptSettingsDraftAsync()",
+                  "internal async Task<bool> TryLeaveScriptSettingsAsync()",
+                  "bool ITaskDraftPage.HasScriptSettingsDraft",
+                  "Task<bool> ITaskDraftPage.SaveScriptSettingsDraftAsync()",
+                  "Task<bool> ITaskDraftPage.TryLeaveScriptSettingsAsync()"):
+        require(token in plan, f"restored page draft guard missing `{token}`")
+    pending = re.search(r"private\s+bool\s+HasPendingDraft\s*=>\s*(.*?);", plan, re.S)
+    require(pending is not None, "restored page pending draft property missing")
+    for token in ("_ready", "_busy", "_conflict", "_editor?.IsDirty == true"):
+        require(token in pending.group(1), f"pending draft detection missing `{token}`")
+    save_draft = method_code(plan, "SaveScriptSettingsDraftAsync")
+    require_in_order(save_draft, "if (!HasPendingDraft) return true;", "if (_conflict) return false;",
+                     "return await SaveAsync();", where="start save guard")
+    leave = method_code(plan, "TryLeaveScriptSettingsAsync")
+    require_in_order(
+        leave,
+        "DialogHelper.ShowMessageAsync(",
+        '"继续编辑", "保存", "放弃"',
+        "if (result == ContentDialogResult.Primary)",
+        "if (_conflict) return false;",
+        "return await SaveAsync();",
+        "if (result != ContentDialogResult.Secondary) return false;",
+        "_editor.Reload();",
+        "Render();",
+        "return true;",
+        where="restored page leave guard",
+    )
+    require("await DialogHelper.ShowMessageAsync(" in leave and
+            "保存失败、发生冲突或取消时会保留当前草稿" in leave,
+            "leave prompt must state that failures keep the draft")
+    require("FailureLog.Write(\"daily-plan.discard\", error);" in leave,
+            "failed discard reload must keep the draft and report the error")
+    save = method_code(page, "SaveAsync")
+    for token in ("IsSaveConflict(error)", "if (conflict) _conflict = true;",
+                  "_document = _editor.Document;", "Inform(conflict ? \"保存冲突\" : \"保存失败\""):
+        require(token in save, f"save failure must keep the draft and report `{token}`")
+    require("new CalendarEditor" not in save and "_editor = null" not in save,
+            "save failure must never replace the unsaved editor draft")
+    require("if (keepDraft && _editor is not null && _editor.IsDirty)" in method_code(page, "ReadCurrent") and
+            "当前草稿已保留，请修复文件后重试" in page,
+            "read/conflict failure during keepDraft must preserve the open draft")
+    require("tasksPage = ContentFrame?.Content as Views.ITaskDraftPage;" in main_settings and
+            "await tasksPage.TryLeaveScriptSettingsAsync()" in main_settings and
+            "await tasksPage.SaveScriptSettingsDraftAsync()" in main_settings,
+            "navigation, close and start must reuse the shared ITaskDraftPage guards")
+    require("await TryLeaveScriptSettingsBeforeCloseAsync()" in method_code(main_window, "HandleCloseRequestAsync"),
+            "window close must run draft leave guard")
+    for method, where in (("OnStartClicked", "main start"), ("OnTrayStartStop", "tray start")):
+        require("TryGetScriptSettingsDraftTasksPage(out var tasksPage)" in method_code(main_window, method) and
+                "StartAfterSavingScriptSettingsAsync(tasksPage!" in method_code(main_window, method),
+                f"{where} must save the active draft before starting")
+    require_in_order(method_code(main_window, "NavigateTo"),
+                     "if (TryGetScriptSettingsDraftTasksPage(out var tasksPage))",
+                     "NavigateToAfterScriptSettingsAsync(tasksPage!, tag, animate);",
+                     where="navigation guard")
 
 
 def test_library_owns_editor_target() -> None:
@@ -965,6 +1129,7 @@ def test_workspace_mode_refresh_and_claim_preview() -> None:
 
 
 TESTS = (
+    ("restored page reuses ITaskDraftPage for navigation, close and start", test_restored_orchestration_draft_guards),
     ("workspace mode refresh and occupied-channel preview", test_workspace_mode_refresh_and_claim_preview),
     ("workspace navigation, XAML handlers and draft guards", test_task_workspace_navigation_and_events),
     ("independent task library and migration", test_library_owns_editor_target),

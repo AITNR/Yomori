@@ -29,6 +29,7 @@
 
         <DataTemplate x:Key="ScriptLine" x:DataType="views:PlanScriptRow">
             <Grid Padding="6,4" ColumnSpacing="8" MinHeight="44" Tag="{x:Bind Row}" Background="Transparent"
+                  Opacity="{x:Bind RowOpacity}"
                   BorderThickness="0,1,0,1" BorderBrush="Transparent" PreviewKeyDown="OnRowKey">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
@@ -47,8 +48,13 @@
                 <TextBlock Grid.Column="1" Text="{x:Bind Number}" FontSize="13" FontWeight="SemiBold"
                            HorizontalAlignment="Center" VerticalAlignment="Center"
                            Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
-                <yc:ScriptProjectIcon Grid.Column="2" Width="28" Height="28" ProjectId="{x:Bind Project}"
-                                      TaskName="{x:Bind Name}" ScriptPath="{x:Bind Path}" />
+                <Grid Grid.Column="2" Width="28" Height="28">
+                    <yc:ScriptProjectIcon Visibility="{x:Bind ScriptIconVisibility}" Width="28" Height="28" ProjectId="{x:Bind Project}"
+                                          TaskName="{x:Bind Name}" ScriptPath="{x:Bind Path}" />
+                    <FontIcon Glyph="&#xE823;" Visibility="{x:Bind WaitIconVisibility}" FontSize="16"
+                              HorizontalAlignment="Center" VerticalAlignment="Center"
+                              Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                </Grid>
                 <StackPanel Grid.Column="3" VerticalAlignment="Center">
                     <TextBlock Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Name}" />
                     <TextBlock Text="{x:Bind Reason}" Visibility="{x:Bind Warning}" FontSize="12"
@@ -68,6 +74,10 @@
                     <Button Style="{StaticResource QuietAction}" Click="OnRemove" Tag="{x:Bind Row}"
                             AutomationProperties.Name="{x:Bind RemoveLabel}" ToolTipService.ToolTip="从编排移除，保留原脚本">
                         <FontIcon Glyph="&#xE711;" FontSize="11" />
+                    </Button>
+                    <Button Style="{StaticResource QuietAction}" Click="OnEditEntry" Tag="{x:Bind Row}"
+                            AutomationProperties.Name="{x:Bind EditLabel}" ToolTipService.ToolTip="编辑任务项或等待步骤">
+                        <FontIcon Glyph="&#xE70F;" FontSize="11" />
                     </Button>
                 </StackPanel>
             </Grid>
@@ -103,14 +113,32 @@
                                 </StackPanel>
                             </Grid>
                         </Button>
-                        <Button Grid.Column="1" Click="OnAdd" Tag="{x:Bind Id}" Visibility="{x:Bind AddVisibility}"
-                                IsEnabled="{x:Bind CanAdd}" CornerRadius="16" Padding="12,0" Height="32"
-                                AutomationProperties.AutomationId="{x:Bind AddId}" AutomationProperties.Name="{x:Bind AddLabel}">
-                            <StackPanel Orientation="Horizontal" Spacing="6">
-                                <FontIcon Glyph="&#xE710;" FontSize="12" />
-                                <TextBlock Text="添加脚本" FontSize="13" />
-                            </StackPanel>
-                        </Button>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4">
+                            <Button Click="OnAdd" Tag="{x:Bind Id}" Visibility="{x:Bind AddVisibility}"
+                                    IsEnabled="{x:Bind CanAdd}" CornerRadius="16" Padding="10,0" Height="32"
+                                    AutomationProperties.AutomationId="{x:Bind AddId}" AutomationProperties.Name="{x:Bind AddLabel}">
+                                <StackPanel Orientation="Horizontal" Spacing="5">
+                                    <FontIcon Glyph="&#xE710;" FontSize="12" />
+                                    <TextBlock Text="添加脚本" FontSize="12" />
+                                </StackPanel>
+                            </Button>
+                            <Button Click="OnAddWait" Tag="{x:Bind Id}" Visibility="{x:Bind WaitVisibility}"
+                                    CornerRadius="16" Padding="9,0" Height="32"
+                                    AutomationProperties.Name="{x:Bind WaitLabel}" ToolTipService.ToolTip="在此通道队列插入等待步骤">
+                                <StackPanel Orientation="Horizontal" Spacing="4">
+                                    <FontIcon Glyph="&#xE823;" FontSize="11" />
+                                    <TextBlock Text="等待" FontSize="12" />
+                                </StackPanel>
+                            </Button>
+                            <Button Click="OnFinish" Tag="{x:Bind Id}" Visibility="{x:Bind FinishVisibility}"
+                                    CornerRadius="16" Padding="9,0" Height="32"
+                                    AutomationProperties.Name="{x:Bind FinishLabel}" ToolTipService.ToolTip="设置此通道队列的收尾动作">
+                                <StackPanel Orientation="Horizontal" Spacing="4">
+                                    <FontIcon Glyph="&#xE713;" FontSize="11" />
+                                    <TextBlock Text="收尾" FontSize="12" />
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
                         <ToggleSwitch Grid.Column="2" MinWidth="0" OnContent="" OffContent="" VerticalAlignment="Center"
                                       Tag="{x:Bind Id}" IsOn="{x:Bind Enabled}" IsEnabled="{x:Bind Editable}"
                                       Toggled="OnToggled" AutomationProperties.Name="{x:Bind ToggleLabel}"
@@ -130,6 +158,7 @@
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
@@ -141,7 +170,7 @@
             </Grid.ColumnDefinitions>
             <StackPanel x:Name="TitleGroup" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                 <TextBlock Text="编排" Style="{StaticResource YomoriPageTitleStyle}" />
-                <yc:HelpTip Title="通道编排" Body="每日循环让七天共用同一安排。每周循环可单改某个星期。指定日期优先，恢复后重新跟随模板。只在手动确认预检后启动今天的安排。" />
+                <yc:HelpTip Title="通道编排" Body="每日循环让七天共用同一安排。每周循环可单改某个星期。指定日期优先，恢复后重新跟随模板。可为同一规则保存多个手动或定时时段，并在通道队列插入等待步骤。开启日历模式后，定时时段由主控按本地时间触发；关闭时仍可手动确认启动。" />
             </StackPanel>
             <controls:Segmented x:Name="Scope" Grid.Column="1" HorizontalAlignment="Left" VerticalAlignment="Center"
                                 SelectedIndex="0" SelectionChanged="OnScopeChanged" AutomationProperties.Name="编辑范围">
@@ -190,19 +219,64 @@
                     CornerRadius="16" Padding="12,0" Height="32" AutomationProperties.AutomationId="BoardRestore" />
         </Grid>
 
-        <Grid Grid.Row="3">
+        <Border Grid.Row="3" x:Name="PlanPanel" Style="{StaticResource YomoriCardStyle}" Padding="6,5" Visibility="Collapsed">
+            <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <ToggleSwitch x:Name="CalendarModeSwitch" MinWidth="0" OnContent="" OffContent=""
+                                  Toggled="OnCalendarModeToggled" AutomationProperties.Name="日历模式"
+                                  ToolTipService.ToolTip="开启后定时时段自动触发；关闭时仍可手动确认启动" />
+                    <TextBlock Text="日历模式" FontSize="12" VerticalAlignment="Center"
+                               Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                </StackPanel>
+                <ScrollViewer Grid.Column="1" HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Auto"
+                              VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled" VerticalAlignment="Center">
+                    <StackPanel x:Name="SlotStrip" Orientation="Horizontal" Spacing="4" />
+                </ScrollViewer>
+                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                    <Button x:Name="AddSlotButton" Click="OnAddSlot" Style="{StaticResource SubtleButtonStyle}"
+                            CornerRadius="16" Padding="10,0" Height="30" ToolTipService.ToolTip="添加手动或定时时段"
+                            AutomationProperties.Name="添加时段">
+                        <StackPanel Orientation="Horizontal" Spacing="4">
+                            <FontIcon Glyph="&#xE710;" FontSize="11" />
+                            <TextBlock Text="添加时段" FontSize="12" />
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="EditSlotButton" Click="OnEditSlot" Style="{StaticResource SubtleButtonStyle}"
+                            CornerRadius="16" Padding="9,0" Height="30" ToolTipService.ToolTip="编辑或删除选中时段"
+                            AutomationProperties.Name="编辑选中时段">
+                        <FontIcon Glyph="&#xE70F;" FontSize="12" />
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <Grid Grid.Row="4">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
-            <InfoBar x:Name="Notice" CornerRadius="10" IsOpen="False" IsClosable="True" Margin="0,0,0,6" />
+            <StackPanel Grid.Row="0" Spacing="6">
+                <InfoBar x:Name="ImportNotice" IsClosable="False" IsOpen="False" Severity="Informational"
+                         Title="尚未导入旧版任务与日历"
+                         Message="当前新版排期为空。可先预览旧版任务与日历的导入结果；导入前会自动备份，不会覆盖已有新版规则，也不会改写旧版文件。">
+                    <InfoBar.ActionButton>
+                        <Button Content="预览并导入旧版配置" Click="OnImportLegacy" />
+                    </InfoBar.ActionButton>
+                </InfoBar>
+                <InfoBar x:Name="Notice" CornerRadius="10" IsOpen="False" IsClosable="True" />
+            </StackPanel>
             <ScrollViewer x:Name="BoardScroll" Grid.Row="1" HorizontalScrollMode="Disabled"
                           AutomationProperties.AutomationId="BoardScroll" HorizontalScrollBarVisibility="Disabled">
                 <ItemsControl x:Name="ChannelCards" ItemTemplate="{StaticResource ChannelCard}" Padding="0,0,6,0" />
             </ScrollViewer>
         </Grid>
 
-        <Grid Grid.Row="4" ColumnSpacing="10" BorderBrush="{ThemeResource YomoriSemanticBorderBrush}"
+        <Grid Grid.Row="5" ColumnSpacing="10" BorderBrush="{ThemeResource YomoriSemanticBorderBrush}"
               BorderThickness="0,1,0,0" Padding="0,10,0,0">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />

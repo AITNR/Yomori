@@ -191,7 +191,7 @@ public sealed partial class MainViewModel
         }
 
         if (calendar.CalendarMode)
-            return "已启用新版日历模式，旧版每日编排不会自动或手动启动；请在今日安排中查看并手动执行。";
+            return "已启用新版日历模式，旧版每日编排不会自动或手动启动；请在「编排」中查看并手动执行。";
 
         var today = DailyCalendar.Key(day);
         if ((calendar.Runs ?? new List<CalendarRun>()).Any(run => run is not null &&
