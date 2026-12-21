@@ -17,6 +17,10 @@ on:
         description: 本次 MAS 组件归档标签（写入清单，并作为插件下载与在线回退的 Release 标签）
         type: string
         required: true
+      allow_reuse:
+        description: 仅主线常规 CI 可读取和产生验证记录，其他调用默认完整验证
+        type: boolean
+        default: false
       mas_measure:
         description: 启用 MAS 运行时内存验收
         type: boolean
@@ -27,125 +31,24 @@ on:
         description: 生成的组件清单标签
         value: ${{ jobs.components.outputs.tag }}
 
-permissions:
-  contents: read
+# Token permissions are capped by the caller: main CI grants actions:read, release does not.
 
 jobs:
   components:
     name: MAS 运行环境、执行器及插件验证
     runs-on: windows-latest
     timeout-minutes: 24
-    permissions:
-      contents: read
+    env:
+      REUSE_ALLOWED: ${{ inputs.allow_reuse && !inputs.mas_measure && 'true' || 'false' }}
+      CURRENT_TAG: ${{ inputs.tag }}
+      DISABLE_VALIDATION_REUSE: ${{ vars.DISABLE_VALIDATION_REUSE }}
     outputs:
-      tag: ${{ steps.runtime.outputs.tag }}
+      tag: ${{ steps.published_tag.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: AUTO-MAS-Project/AUTO-MAS
-          ref: d6f9081c65c328d40a15d566289eab0806d1d490
-          path: upstream/mas
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: AUTO-MAS-Project/AUTO-MAS-BetterGI-Adapter
-          ref: 53683fc707f85769c0d412fc15ab8b6b854683b3
-          path: upstream/bettergi
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: AUTO-MAS-Project/AUTO-MAS-MAA-Adapter
-          ref: 5ef50a4576407df22592cad7983c12b9c324d41f
-          path: upstream/maa
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: AUTO-MAS-Project/AUTO-MAS-Okww-Adapter
-          ref: 735e6331b3e1db2a0c9a2aea740aaacfd11820ba
-          path: upstream/okww
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: AUTO-MAS-Project/AUTO-MAS-Whimbox-Adapter
-          ref: 515aecf3b5b8ecb228958769bf8af5ab399d5670
-          path: upstream/whimbox
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: AUTO-MAS-Project/AUTO-MAS-ZzzOd-Adapter
-          ref: b3da3ef0420c74ebb99ec82b272421670ebf86e4
-          path: upstream/zzzod
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: AUTO-MAS-Project/AUTO-MAS-OkNte-Adapter
-          ref: 15cb5bdba34d91183e2145a08ea8fce9776a1d07
-          path: upstream/oknte
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: AUTO-MAS-Project/AUTO-MAS-SRC-Adapter
-          ref: 3ebe763343064598c8ed11653b34f855ca7568b1
-          path: upstream/src
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: AUTO-MAS-Project/AUTO-MAS-BAAH-Adapter
-          ref: 2a369074f4d620e1a788673adc6f4205a700b766
-          path: upstream/baah
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: AUTO-MAS-Project/AUTO-MAS-General-Emulator-Adapter
-          ref: 53234a935e0983b7f6ec13cfe747cd4c962c5b23
-          path: upstream/general_emulator
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: AUTO-MAS-Project/AUTO-MAS-LDPlayer-Adapter
-          ref: 01547a9027e6568e60a90ab5de1dee5707efd28d
-          path: upstream/ldplayer
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: AUTO-MAS-Project/AUTO-MAS-ModAVD-Adapter
-          ref: 3257203ae6d45c7ccde84fe9793e22117587ff3b
-          path: upstream/mod_avd
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: AUTO-MAS-Project/AUTO-MAS-MuMu-Adapter
-          ref: 78a6fa13845b62695a2ed6db247df3579c010b1b
-          path: upstream/mumu
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: AUTO-MAS-Project/AUTO-MAS-Win-Process-Adapter
-          ref: b8767724815a393c2177367011e604bb1ee828ee
-          path: upstream/win_process
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: AUTO-MAS-Project/AUTO-MAS-Running-Overview
-          ref: afaca6f2c2ac10289818eb60c43e3489693db654
-          path: upstream/running_overview
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: AUTO-MAS-Project/auto-mas-plugin-tool-obs-replay
-          ref: b7d399445f2005d10b6ecfb25da8ea616cad1cdc
-          path: upstream/obs_replay
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: AUTO-MAS-Project/auto-mas-plugin-tool-virtual-display
-          ref: 603ab17b0455e9400b83f16254ca39212e7bfd20
-          path: upstream/virtual_display
-          persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - name: 安装固定版本 uv
@@ -163,7 +66,135 @@ jobs:
             throw "uv 缓存目录不一致：$cache / $expected"
           }
           "uv cache dir：$cache"
+      - name: 核对受信成功记录（失败则全跑）
+        id: probe
+        if: env.REUSE_ALLOWED == 'true' && vars.DISABLE_VALIDATION_REUSE != 'true' && github.run_attempt == '1'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VALIDATION_HOST: ${{ runner.environment }}
+        run: python winui3/tools/ci_validation_reuse.py probe mas
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.probe.outputs.hit != 'true'
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS
+          ref: d6f9081c65c328d40a15d566289eab0806d1d490
+          path: upstream/mas
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.probe.outputs.hit != 'true'
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-BetterGI-Adapter
+          ref: 53683fc707f85769c0d412fc15ab8b6b854683b3
+          path: upstream/bettergi
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.probe.outputs.hit != 'true'
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-MAA-Adapter
+          ref: 5ef50a4576407df22592cad7983c12b9c324d41f
+          path: upstream/maa
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.probe.outputs.hit != 'true'
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-Okww-Adapter
+          ref: 735e6331b3e1db2a0c9a2aea740aaacfd11820ba
+          path: upstream/okww
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.probe.outputs.hit != 'true'
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-Whimbox-Adapter
+          ref: 515aecf3b5b8ecb228958769bf8af5ab399d5670
+          path: upstream/whimbox
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.probe.outputs.hit != 'true'
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-ZzzOd-Adapter
+          ref: b3da3ef0420c74ebb99ec82b272421670ebf86e4
+          path: upstream/zzzod
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.probe.outputs.hit != 'true'
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-OkNte-Adapter
+          ref: 15cb5bdba34d91183e2145a08ea8fce9776a1d07
+          path: upstream/oknte
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.probe.outputs.hit != 'true'
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-SRC-Adapter
+          ref: 3ebe763343064598c8ed11653b34f855ca7568b1
+          path: upstream/src
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.probe.outputs.hit != 'true'
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-BAAH-Adapter
+          ref: 2a369074f4d620e1a788673adc6f4205a700b766
+          path: upstream/baah
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.probe.outputs.hit != 'true'
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-General-Emulator-Adapter
+          ref: 53234a935e0983b7f6ec13cfe747cd4c962c5b23
+          path: upstream/general_emulator
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.probe.outputs.hit != 'true'
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-LDPlayer-Adapter
+          ref: 01547a9027e6568e60a90ab5de1dee5707efd28d
+          path: upstream/ldplayer
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.probe.outputs.hit != 'true'
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-ModAVD-Adapter
+          ref: 3257203ae6d45c7ccde84fe9793e22117587ff3b
+          path: upstream/mod_avd
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.probe.outputs.hit != 'true'
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-MuMu-Adapter
+          ref: 78a6fa13845b62695a2ed6db247df3579c010b1b
+          path: upstream/mumu
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.probe.outputs.hit != 'true'
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-Win-Process-Adapter
+          ref: b8767724815a393c2177367011e604bb1ee828ee
+          path: upstream/win_process
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.probe.outputs.hit != 'true'
+        with:
+          repository: AUTO-MAS-Project/AUTO-MAS-Running-Overview
+          ref: afaca6f2c2ac10289818eb60c43e3489693db654
+          path: upstream/running_overview
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.probe.outputs.hit != 'true'
+        with:
+          repository: AUTO-MAS-Project/auto-mas-plugin-tool-obs-replay
+          ref: b7d399445f2005d10b6ecfb25da8ea616cad1cdc
+          path: upstream/obs_replay
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.probe.outputs.hit != 'true'
+        with:
+          repository: AUTO-MAS-Project/auto-mas-plugin-tool-virtual-display
+          ref: 603ab17b0455e9400b83f16254ca39212e7bfd20
+          path: upstream/virtual_display
+          persist-credentials: false
       - name: 计算依赖缓存键
+        if: steps.probe.outputs.hit != 'true'
         id: cache_keys
         shell: pwsh
         env:
@@ -187,8 +218,9 @@ jobs:
           "cargo_toolchain=$((Get-TextHash $rust).Substring(0, 16))" >> $env:GITHUB_OUTPUT
           "uv_prefix=$((Get-TextHash ("$python`n$uv")).Substring(0, 16))" >> $env:GITHUB_OUTPUT
       - name: 还原 Cargo 依赖缓存
+        if: steps.probe.outputs.hit != 'true'
         id: cargo_cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         continue-on-error: true
         with:
           path: |
@@ -198,8 +230,9 @@ jobs:
           restore-keys: |
             cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.cargo_toolchain }}-
       - name: 还原 uv 依赖缓存
+        if: steps.probe.outputs.hit != 'true'
         id: uv_cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/uv-cache
@@ -207,34 +240,46 @@ jobs:
           restore-keys: |
             uv-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.uv_prefix }}-
       - name: 编译 MAS 单元测试
+        if: steps.probe.outputs.hit != 'true'
         shell: pwsh
         run: ./winui3/tools/Run-MasCiSuite.ps1 -Mode Build
       - name: 测试分帧与非法输入
+        if: steps.probe.outputs.hit != 'true'
         shell: pwsh
         run: ./winui3/tools/Run-MasCiSuite.ps1 -Mode Test -Filter 'mas::tests::'
       - name: 测试跨机 MAS 传输窗口与标识
+        if: steps.probe.outputs.hit != 'true'
         shell: pwsh
         run: ./winui3/tools/Run-MasCiSuite.ps1 -Mode Test -Filter 'mas_transport::tests::'
       - name: 测试 MAS 组件同步校验
+        if: steps.probe.outputs.hit != 'true'
         shell: pwsh
         run: ./winui3/tools/Run-MasCiSuite.ps1 -Mode Test -Filter 'mas_assets::tests::'
       - name: 测试 ZIP 安全解压
+        if: steps.probe.outputs.hit != 'true'
         shell: pwsh
         run: ./winui3/tools/Run-MasCiSuite.ps1 -Mode Test -Filter 'zip_safe::tests::'
       - name: 测试 MAS 下载安全校验
+        if: steps.probe.outputs.hit != 'true'
         shell: pwsh
         run: ./winui3/tools/Run-MasCiSuite.ps1 -Mode Test -Filter 'mas_downloads::tests::'
       - name: Worker 协议与组件路径校验
+        if: steps.probe.outputs.hit != 'true'
         run: python winui3/mas-host/tests/worker_protocol_check.py
       - name: Worker 日志脱敏与动态凭据校验
+        if: steps.probe.outputs.hit != 'true'
         run: python winui3/mas-host/tests/redaction_check.py
       - name: 编辑字段元数据校验
+        if: steps.probe.outputs.hit != 'true'
         run: python winui3/mas-host/tests/editor_fields_check.py
       - name: MAS 服务依赖目录校验
+        if: steps.probe.outputs.hit != 'true'
         run: python winui3/mas-host/tests/service_catalog_check.py
       - name: MAS 管理员权限策略与清单校验
+        if: steps.probe.outputs.hit != 'true'
         run: python winui3/mas-host/tests/admin_policy_check.py
       - name: 准备固定版本依赖
+        if: steps.probe.outputs.hit != 'true'
         working-directory: upstream/mas
         env:
           UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
@@ -242,8 +287,10 @@ jobs:
           uv export --frozen --no-emit-project --output-file requirements-ci.txt
           uv pip install --system -r requirements-ci.txt
       - name: 核对 SDK 与插件声明兼容性
+        if: steps.probe.outputs.hit != 'true'
         run: python winui3/mas-host/tests/compatibility_check.py
       - name: 原版 Worker 握手与 BetterGI 类型校验
+        if: steps.probe.outputs.hit != 'true'
         timeout-minutes: 3
         shell: pwsh
         run: |
@@ -258,9 +305,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'MAS 通道绑定检查失败' }
           ./winui3/tools/Run-MasCiSuite.ps1 -Mode Test -Filter 'mas::tests::' -Ignored
       - name: 上游合成任务端到端回归
+        if: steps.probe.outputs.hit != 'true'
         working-directory: upstream/mas
         run: python -m pytest -q tests/core/test_execution_session.py -k test_real_l3_replays_validation_and_derived_result
       - name: 计算 MAS 运行时缓存键
+        if: steps.probe.outputs.hit != 'true'
         id: runtime_key
         shell: pwsh
         env:
@@ -273,13 +322,15 @@ jobs:
           if ($key -notmatch '^[0-9a-f]{64}$') { throw "无效的 MAS 运行时缓存键：$key" }
           "runtime=$key" >> $env:GITHUB_OUTPUT
       - name: 还原 MAS 运行时缓存
+        if: steps.probe.outputs.hit != 'true'
         id: runtime_cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/mas-runtime-cache
           key: mas-runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.runtime_key.outputs.runtime }}
       - name: 创建私有 Python 和插件组件
+        if: steps.probe.outputs.hit != 'true'
         id: runtime
         shell: pwsh
         env:
@@ -299,6 +350,7 @@ jobs:
           if ($null -eq $manifestData.services) { throw 'MAS 组件清单缺少根 services 表' }
           "tag=$tag" >> $env:GITHUB_OUTPUT
       - name: 验证 MAS 独立环境加载
+        if: steps.probe.outputs.hit != 'true'
         shell: pwsh
         env:
           PYTHONUTF8: '1'
@@ -307,35 +359,62 @@ jobs:
           python winui3/mas-host/tests/relocated.py
           if ($LASTEXITCODE -ne 0) { throw '独立环境加载失败' }
       - name: 校验 MAS 运行时缓存逻辑
+        if: steps.probe.outputs.hit != 'true'
         env:
           UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
         run: python winui3/mas-host/tests/runtime_cache_check.py
       - name: 保存 Cargo 依赖缓存
-        if: steps.cargo_cache.outputs.cache-hit != 'true'
+        if: steps.probe.outputs.hit != 'true' && steps.cargo_cache.outputs.cache-hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
           key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.cargo_toolchain }}-${{ hashFiles('winui3/agent-rs/Cargo.lock') }}
       - name: 保存 uv 依赖缓存
-        if: steps.uv_cache.outputs.cache-hit != 'true'
+        if: steps.probe.outputs.hit != 'true' && steps.uv_cache.outputs.cache-hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/uv-cache
           key: uv-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache_keys.outputs.uv_prefix }}-${{ hashFiles('upstream/mas/uv.lock', 'upstream/mas/pyproject.toml') }}
       - name: 保存 MAS 运行时缓存
-        if: steps.runtime_cache.outputs.cache-hit != 'true'
+        if: steps.probe.outputs.hit != 'true' && steps.runtime_cache.outputs.cache-hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/mas-runtime-cache
           key: mas-runtime-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.runtime_key.outputs.runtime }}
-      - uses: actions/upload-artifact@v4
+      - name: 上传本次 MAS 组件
+        id: components_artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: mas-components
           path: mas-assets/
           compression-level: 0
+          if-no-files-found: error
+      - name: 输出当次清单标签
+        id: published_tag
+        shell: pwsh
+        run: |
+          if ((Get-Content mas-assets/mas-components.json -Raw | ConvertFrom-Json).tag -cne $env:CURRENT_TAG) { throw '本次清单标签不匹配' }
+          "tag=$env:CURRENT_TAG" >> $env:GITHUB_OUTPUT
+      - name: 记录本轮完整验证
+        id: record
+        if: success() && steps.probe.outputs.key != '' && steps.probe.outputs.hit != 'true'
+        continue-on-error: true
+        env:
+          VALIDATION_KEY: ${{ steps.probe.outputs.key }}
+          COMPONENTS_ID: ${{ steps.components_artifact.outputs.artifact-id }}
+          COMPONENTS_SHA256: ${{ steps.components_artifact.outputs.artifact-digest }}
+        run: python winui3/tools/ci_validation_reuse.py record mas
+      - name: 保存完整验证证明
+        if: steps.record.outputs.written == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: validation-v1-mas-${{ steps.probe.outputs.key }}
+          path: ${{ runner.temp }}/validation-record.json
+          retention-days: 7
           if-no-files-found: error

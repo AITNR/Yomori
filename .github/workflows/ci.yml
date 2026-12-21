@@ -45,17 +45,25 @@ jobs:
     uses: ./.github/workflows/mas-components.yml
     with:
       tag: ${{ github.event_name == 'pull_request' && format('pr-{0}-{1}', github.event.pull_request.number, github.run_number) || format('build-{0}', github.run_number) }}
+      allow_reuse: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       mas_measure: ${{ github.event_name == 'workflow_dispatch' && inputs.mas_measure || false }}
     permissions:
+      actions: read
       contents: read
 
   adaptations:
     name: 校验脚本适配
     runs-on: windows-latest
+    permissions:
+      contents: read
+      actions: read
+    env:
+      REUSE_ALLOWED: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
+      DISABLE_VALIDATION_REUSE: ${{ vars.DISABLE_VALIDATION_REUSE }}
     outputs:
       data_only: ${{ steps.changes.outputs.data_only }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -80,13 +88,37 @@ jobs:
             fi
           fi
           echo "data_only=$only_adaptations" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-python@v5
+          # Rebuild and display the real adaptation payload whenever its input directory changed.
+          # Unavailable or unresolvable bases fail closed (also true on an initial push).
+          fresh=true
+          if [[ -n "$BASE" ]] && git cat-file -e "${BASE}^{commit}" 2>/dev/null && git diff --quiet --no-renames "$BASE" HEAD -- script-adaptations/; then
+            fresh=false
+          fi
+          echo "fresh=$fresh" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: '8.0.x'
+      - name: 复用机制回归
+        run: python winui3/tests/test_ci_validation_reuse.py
+      - name: 解析当前适配测试依赖（失败则走正常验证）
+        id: resolve
+        if: env.REUSE_ALLOWED == 'true' && vars.DISABLE_VALIDATION_REUSE != 'true' && github.run_attempt == '1'
+        continue-on-error: true
+        run: dotnet restore winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj
+      - name: 核对受信成功记录（失败则全跑）
+        id: probe
+        if: steps.resolve.outcome == 'success'
+        continue-on-error: true
+        env:
+          FORCE_FRESH: ${{ steps.changes.outputs.fresh }}
+          GH_TOKEN: ${{ github.token }}
+          VALIDATION_HOST: ${{ runner.environment }}
+        run: python winui3/tools/ci_validation_reuse.py probe adaptations
       - name: 校验配置、客户端日志规则和图标
+        if: steps.probe.outputs.hit != 'true'
         shell: pwsh
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -107,6 +139,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet run --project winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj --configuration Release -- --adaptations $payload $icons | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: 记录本轮完整验证
+        id: record
+        if: success() && steps.probe.outputs.key != '' && steps.probe.outputs.hit != 'true'
+        continue-on-error: true
+        env:
+          VALIDATION_KEY: ${{ steps.probe.outputs.key }}
+        run: python winui3/tools/ci_validation_reuse.py record adaptations
+      - name: 保存完整验证证明
+        if: steps.record.outputs.written == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: validation-v1-adaptations-${{ steps.probe.outputs.key }}
+          path: ${{ runner.temp }}/validation-record.json
+          retention-days: 7
+          if-no-files-found: error
 
   calendar-v2:
     name: 校验任务库与日历 V2
@@ -135,7 +183,7 @@ jobs:
       !cancelled() && needs.adaptations.result == 'success' &&
       needs.calendar-v2.result == 'success' &&
       needs.adaptations.outputs.data_only != 'true' &&
-      (needs.mas-compatibility.result == 'success' || needs.mas-compatibility.result == 'skipped')
+      (needs.mas-compatibility.result == 'success' && needs.mas-compatibility.outputs.tag != '')
     uses: ./.github/workflows/build.yml
     with:
       mas_tag: ${{ needs.mas-compatibility.outputs.tag || '' }}

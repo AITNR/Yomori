@@ -2453,6 +2453,29 @@ def verify_manifest_file(manifest_path, assets_dir=None, expected_tag=None, poli
     print(f'Verified {count} plugins in {path}')
 
 
+def retag_verified_assets(assets, old_tag, new_tag):
+    """Consume a previously proven v2 payload; only the top-level tag is derived per run."""
+    assets = Path(assets)
+    path = assets / 'mas-components.json'
+    data = _load_json_strict(path.read_text('utf8'), 'component manifest')
+    if set(data) != {'schema', 'tag', 'sdk', 'runtime', 'services', 'plugins'} or data['tag'] != old_tag:
+        raise ValueError('Unsupported source manifest shape or tag')
+    if not isinstance(new_tag, str) or not TAG.fullmatch(new_tag):
+        raise ValueError('Invalid destination tag')
+    # Verify the actual legacy payload and current policy. Do not globally replace strings in JSON.
+    verify_manifest(data, expected_tag=old_tag)
+    expected = {'mas-components.json', 'mas-runtime.zip'} | {f'{name}.zip' for name in data['plugins']}
+    if {f.name for f in assets.iterdir()} != expected:
+        raise ValueError('Missing or extra component files')
+    if old_tag in json.dumps({k: v for k, v in data.items() if k != 'tag'}, ensure_ascii=False):
+        raise ValueError('Unsupported additional tag-dependent manifest field')
+    data['tag'] = new_tag
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
+    # Same consumer used by the cold build: checks each allowed source, ZIP content, hash,
+    # bytes, tree, privilege policy, service references, and this run's exact tag.
+    verify_manifest_file(path, assets, new_tag)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tag', default='unpublished', help='component archive tag')

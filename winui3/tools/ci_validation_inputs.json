@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "shared": [
+    ".gitattributes",
+    ".gitmodules",
+    ".github/actions/",
+    ".github/workflows/ci.yml",
+    "winui3/tools/ci_validation_",
+    "winui3/tests/test_ci_validation_reuse.py"
+  ],
+  "mas": [
+    ".github/workflows/mas-components.yml",
+    "winui3/agent-rs/",
+    "winui3/mas-host/",
+    "winui3/tools/Run-MasCiSuite.ps1",
+    "winui3/src/Yomori.App/Services/MasRunHost.cs",
+    "winui3/src/Yomori.App/Services/AgentSessionGateway.cs",
+    "winui3/src/Yomori.App/Services/ScriptRunner.cs",
+    "winui3/src/Yomori.App/Services/MasHostSchema.cs",
+    "winui3/src/Yomori.App/mas-components.json"
+  ],
+  "adaptations": [
+    "script-adaptations/",
+    "winui3/tests/RunnerMemoryChecks/",
+    "winui3/src/Yomori.App/Presets/",
+    "winui3/src/Yomori.App/Services/",
+    "winui3/src/Yomori.App/Models/",
+    "winui3/src/Yomori.App/Helpers/",
+    "winui3/tools/GuiLocatorMath.cs",
+    "winui3/tools/task_log_model_manifest.json"
+  ]
+}
