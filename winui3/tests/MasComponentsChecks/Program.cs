@@ -396,10 +396,30 @@ try
           MasComponents.All().Count == 4 &&
           MasComponents.ServicePluginsFor(MainPackage).Count == 1,
         "offline restart restores validated catalog and installed plugin");
+    var scan = MasComponents.RefreshDisplayStatusesAsync();
+    Check(ReferenceEquals(scan, MasComponents.RefreshDisplayStatusesAsync()),
+        "concurrent display requests share one background scan");
+    await scan;
+    Check(MasComponents.GetDisplayStatus(MainPackage) is { Installed.Version: "2.0.0", MissingBytes: 0 } &&
+          MasComponents.GetDisplayStatus(DependencyPackage) is { Installed.Version: "1.0.0" },
+        "display scan reports verified installed state and does not charge ready packages");
     var runtimeMarker = Path.Combine(root, "mas-runtime", RuntimeHash, ".ready");
     File.WriteAllText(runtimeMarker, new string('0', 64));
     Check(!target.Ready && target.MissingBytes == RuntimeBytes,
         "missing runtime is counted once without charging ready service dependencies");
+    Check(MasComponents.GetDisplayStatus(MainPackage)?.Installed is not null &&
+          await MasComponents.FindReadyForActionAsync(MainPackage) is null,
+        "stale display state cannot satisfy a fresh component check");
+    ThrowsContains<InvalidDataException>(() => MasComponents.VerifyExecutionFiles(target),
+        "安装标记", "execution is still gated by the current runtime files");
+    MasComponents.InvalidateDisplayStatuses();
+    Check(MasComponents.GetDisplayStatus(MainPackage) is null,
+        "invalidating display hides the previous result before refresh");
+    var refresh = MasComponents.RefreshDisplayStatusesAsync();
+    Check(!ReferenceEquals(scan, refresh), "an invalidation schedules a fresh background scan");
+    await refresh;
+    Check(MasComponents.GetDisplayStatus(MainPackage) is { Installed: null, MissingBytes: RuntimeBytes },
+        "refreshed display shows that the damaged runtime is unavailable");
     File.WriteAllText(runtimeMarker, RuntimeHash);
     var dependencyMarker = Path.Combine(dependencyTarget.Plugin.DirectoryPath, ".ready");
     File.WriteAllText(dependencyMarker, new string('0', 64));

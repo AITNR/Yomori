@@ -267,7 +267,7 @@ public sealed partial class TasksPage
     }
 
     private static string MasInstallConfirmationText(MasListing listing, MasComponents.Package package,
-        MasComponents.Package? installed, bool remote, bool mainSession, bool remoteSelection = false)
+        MasComponents.DisplayStatus? status, bool remote, bool mainSession, bool remoteSelection = false)
     {
         var state = MasExecutionState(package, remote, mainSession);
         var modes = package.SupportedModes.Length == 0
@@ -297,10 +297,12 @@ public sealed partial class TasksPage
         }
         else
         {
-            lines.Add(package.RuntimeBundled && !package.Runtime.Ready
-                ? $"MAS 后端运行时随安装包内置；本次只需下载插件 {package.MissingBytes / 1048576d:F1} MiB，已就绪组件不会重复下载。"
-                : $"本次预计下载：{package.MissingBytes / 1048576d:F1} MiB；已就绪的私有运行时或组件不会重复下载。");
-            if (installed is { Ready: true } && installed.Plugin.Hash != package.Plugin.Hash)
+            lines.Add(status is null
+                ? "实际下载量将在安装时根据当前组件状态确定。"
+                : status.BundledRuntimeNeeded
+                    ? $"MAS 后端运行时随安装包内置；预计只需下载插件 {status.MissingBytes / 1048576d:F1} MiB。"
+                    : $"预计下载：{status.MissingBytes / 1048576d:F1} MiB；已就绪的私有运行时或组件不会重复下载。");
+            if (status?.Installed is { } installed && installed.Plugin.Hash != package.Plugin.Hash)
             {
                 lines.Add($"将更新已安装的 {installed.Version}。新版本先写入独立目录并核对哈希；正在运行的任务继续使用旧版，" +
                     "安装失败或验证不通过时保留原可用版本，不覆盖正在使用的文件。");
@@ -658,7 +660,7 @@ public sealed partial class TasksPage
         }
     }
 
-    private void RefreshMasSummary(TaskConfig? task)
+    private void RefreshMasSummary(TaskConfig? task, bool refreshOnComplete = true)
     {
         if (MasSection is null) return;
         if (task is null || task.MasPlugin is null || !task.IsScriptTask)
@@ -669,9 +671,10 @@ public sealed partial class TasksPage
 
         MasSection.Visibility = Visibility.Visible;
         var remote = ScriptRunsOnRemoteHost(task);
-        var component = remote
-            ? MasComponents.FindTarget(task.MasPlugin)
-            : MasComponents.Find(task.MasPlugin) ?? MasComponents.FindTarget(task.MasPlugin);
+        var status = remote ? null : MasComponents.GetDisplayStatus(task.MasPlugin);
+        var component = status?.Installed ?? MasComponents.FindTarget(task.MasPlugin);
+        if (!remote && status is null && refreshOnComplete && component is not null)
+            _ = RefreshMasSummaryWhenReadyAsync(task);
         var mainSession = IsControllerMainMasSession(task.ChannelId);
         MasPluginTitle.Text = component is null
             ? $"MAS 任务 · {task.MasPlugin}"
@@ -682,8 +685,10 @@ public sealed partial class TasksPage
         else
         {
             var state = MasExecutionState(component, remote, mainSession);
-            if (!remote && !component.Ready)
-                lines.Add("尚未安装本版组件，请先在 MAS 插件中心安装。");
+            if (!remote && status is null)
+                lines.Add("组件状态尚未确认；执行前仍会检查。");
+            else if (!remote && status?.Installed is null)
+                lines.Add("未检测到可用组件，请通过 MAS 插件中心查看。");
             else if (!state.CanRun)
                 lines.Add(state.Reason);
             else
@@ -733,6 +738,13 @@ public sealed partial class TasksPage
         MasProfileSummary.Text = string.Join("\n", lines);
         MasProfileHint.Text = "账号、声明的配置字段与计划按插件声明编辑；全部账号、ID、凭据与计划正文整体经当前 Windows 账户的 DPAPI 加密保存在任务配置中，不写入日志。";
         MasEditButton.IsEnabled = VM.CanEdit && !VM.IsRunning;
+    }
+
+    private async Task RefreshMasSummaryWhenReadyAsync(TaskConfig task)
+    {
+        await MasComponents.RefreshDisplayStatusesAsync();
+        if (_isPageLoaded && ReferenceEquals(EditorTask, task))
+            RefreshMasSummary(task, refreshOnComplete: false);
     }
 
     private async void OnEditMasProfile(object sender, RoutedEventArgs e)

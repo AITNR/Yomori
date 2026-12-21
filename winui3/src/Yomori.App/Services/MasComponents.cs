@@ -55,6 +55,11 @@ internal static class MasComponents
         Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Yomori.Components", "MAS");
     private static string _bundledAssetRoot = Path.Combine(AppContext.BaseDirectory, MasComponentsDir);
     private static Catalog? _active;
+    private static readonly object DisplayGate = new();
+    private static int _displayGeneration;
+    private static int _scheduledDisplayGeneration = -1;
+    private static Task _displayScan = Task.CompletedTask;
+    private static IReadOnlyDictionary<string, DisplayStatus>? _displayStatuses;
     private static Lazy<Catalog?> _initialCatalog = new(LoadInitialCatalog, isThreadSafe: true);
 
     static MasComponents()
@@ -85,6 +90,7 @@ internal static class MasComponents
             if (string.IsNullOrWhiteSpace(value) || !Path.IsPathFullyQualified(value))
                 throw new ArgumentException("内置组件目录必须是绝对路径", nameof(value));
             Volatile.Write(ref _bundledAssetRoot, Path.GetFullPath(value));
+            InvalidateDisplayStatuses();
         }
     }
 
@@ -219,6 +225,7 @@ internal static class MasComponents
             Packages = packages;
         }
 
+        internal string DisplayRevision { get; set; } = string.Empty;
         internal string RuntimeTag { get; }
         internal string Sdk { get; }
         internal Asset Runtime { get; }
@@ -295,7 +302,9 @@ internal static class MasComponents
             if (manifest.Length != expectedBytes || manifest.Length > MaxManifestBytes ||
                 !HashMatches(manifest, digest))
                 throw new InvalidDataException("组件目录缓存大小或摘要不匹配。");
-            return Merge(baseline, ParseCatalog(manifest, TrustedCatalogTag, baseline, strict: true));
+            var merged = Merge(baseline, ParseCatalog(manifest, TrustedCatalogTag, baseline, strict: true));
+            merged.DisplayRevision = digest;
+            return merged;
         }
     }
 
@@ -970,14 +979,97 @@ internal static class MasComponents
     internal static Package? Find(string name) =>
         FindTarget(name) is { } target ? SelectInstalledOrTarget(target) : null;
 
+    /// <summary>最近一次后台检查的界面提示，不得用作安装或执行授权。</summary>
+    internal sealed record DisplayStatus(Package? Installed, long MissingBytes, bool BundledRuntimeNeeded);
+
+    private sealed class DisplayProbe(Catalog catalog)
+    {
+        // Per scan only: the same trusted runtime is shared by the different plug-ins.
+        private readonly Dictionary<Asset, bool> _readiness = new();
+        internal Catalog Catalog { get; } = catalog;
+
+        internal bool IsReady(Asset asset)
+        {
+            if (!_readiness.TryGetValue(asset, out var ready))
+                _readiness[asset] = ready = asset.Ready;
+            return ready;
+        }
+    }
+
+    private static bool ReadyForProbe(Asset asset, DisplayProbe? probe) =>
+        probe is null ? asset.Ready : probe.IsReady(asset);
+
+    internal static DisplayStatus? GetDisplayStatus(string name)
+    {
+        var statuses = Volatile.Read(ref _displayStatuses);
+        return statuses is not null && statuses.TryGetValue(name, out var status) ? status : null;
+    }
+
+    internal static Task RefreshDisplayStatusesAsync()
+    {
+        lock (DisplayGate)
+        {
+            var generation = _displayGeneration;
+            if (_scheduledDisplayGeneration == generation) return _displayScan;
+            _scheduledDisplayGeneration = generation;
+            var previous = _displayScan;
+            return _displayScan = Task.Run(async () =>
+            {
+                await previous.ConfigureAwait(false);
+                lock (DisplayGate)
+                    if (generation != _displayGeneration) return;
+
+                try
+                {
+                    var results = new Dictionary<string, DisplayStatus>(StringComparer.Ordinal);
+                    if (Current is { } catalog)
+                    {
+                        var probe = new DisplayProbe(catalog);
+                        foreach (var target in catalog.Packages.Values)
+                        {
+                            var installed = IsPackageReady(target, probe)
+                                ? target : FindInstalled(target, probe: probe);
+                            var missing = installed?.Plugin.Hash == target.Plugin.Hash
+                                ? 0 : MissingPackageBytes(target, probe);
+                            results.Add(target.Name, new DisplayStatus(installed, missing,
+                                !probe.IsReady(target.Runtime) && HasBundledArchiveCandidate(target.Runtime)));
+                        }
+                    }
+                    lock (DisplayGate)
+                        if (generation == _displayGeneration) Volatile.Write(ref _displayStatuses, results);
+                }
+                catch (Exception error)
+                {
+                    FailureLog.Write("mas.display-status", error, level: FailureLog.Level.Warning);
+                }
+            });
+        }
+    }
+
+    internal static void InvalidateDisplayStatuses()
+    {
+        lock (DisplayGate)
+        {
+            _displayGeneration++;
+            Volatile.Write(ref _displayStatuses, null);
+        }
+    }
+
+    // Task creation or an explicit component action can request the current, uncached result.
+    // It can still recover an interrupted install, so never run it from a UI event synchronously.
+    internal static Task<Package?> FindReadyForActionAsync(string name) => Task.Run(() =>
+        Find(name) is { Ready: true } package ? package : null);
+
     private static Package SelectInstalledOrTarget(Package target) =>
         target.Ready ? target : FindInstalled(target) ?? target;
 
-    private static bool IsPackageReady(Package package)
+    // Only the background presentation scan passes a DisplayProbe. All authoritative callers
+    // use current files and the normal recovery, trust, and execution checks.
+    private static bool IsPackageReady(Package package, DisplayProbe? probe = null)
     {
-        if (!package.CoreReady) return false;
+        if (!ReadyForProbe(package.Runtime, probe) || !ReadyForProbe(package.Plugin, probe)) return false;
         if (package.ServicePlugins.Count == 0) return true;
-        if (Current is not { } catalog) return false;
+        if ((probe?.Catalog ?? Current) is not { } catalog) return false;
         var visited = new HashSet<string>(StringComparer.Ordinal) { PackageNodeKey(package) };
         var pending = new Stack<Package>();
         pending.Push(package);
@@ -986,7 +1078,7 @@ internal static class MasComponents
             var owner = pending.Pop();
             foreach (var item in owner.ServicePlugins)
             {
-                if (!TryResolveTrustedServiceDependency(owner, item, catalog, out var dependency, out _))
+                if (!TryResolveTrustedServiceDependency(owner, item, catalog, out var dependency, out _, probe))
                     return false;
                 if (visited.Add(PackageNodeKey(dependency))) pending.Push(dependency);
             }
@@ -994,11 +1086,11 @@ internal static class MasComponents
         return true;
     }
 
-    private static long MissingPackageBytes(Package package)
+    private static long MissingPackageBytes(Package package, DisplayProbe? probe = null)
     {
-        long total = package.Runtime.Ready || HasBundledArchiveCandidate(package.Runtime) ? 0 : package.Runtime.Bytes;
-        if (!package.Plugin.Ready) total += package.Plugin.Bytes;
-        if (Current is not { } catalog || package.ServicePlugins.Count == 0) return total;
+        long total = ReadyForProbe(package.Runtime, probe) || HasBundledArchiveCandidate(package.Runtime) ? 0 : package.Runtime.Bytes;
+        if (!ReadyForProbe(package.Plugin, probe)) total += package.Plugin.Bytes;
+        if ((probe?.Catalog ?? Current) is not { } catalog || package.ServicePlugins.Count == 0) return total;
         var visited = new HashSet<string>(StringComparer.Ordinal) { PackageNodeKey(package) };
         var pending = new Stack<Package>();
         pending.Push(package);
@@ -1012,15 +1104,15 @@ internal static class MasComponents
                 if (string.Equals(item.Hash, target.Plugin.Hash, StringComparison.Ordinal))
                 {
                     if (!visited.Add(PackageNodeKey(target))) continue;
-                    if (!target.Plugin.Ready)
+                    if (!ReadyForProbe(target.Plugin, probe))
                         total += target.Plugin.Bytes;
                     pending.Push(target);
                     continue;
                 }
                 if (!visited.Add(target.Name + "\0" + item.Hash)) continue;
-                if (!TryReadInstalledPackage(target, item.Hash, out var installed, out _, requireRuntime: false))
+                if (!TryReadInstalledPackage(target, item.Hash, out var installed, out _, requireRuntime: false, probe: probe))
                     continue;
-                if (!installed.Plugin.Ready) total += installed.Plugin.Bytes;
+                if (!ReadyForProbe(installed.Plugin, probe)) total += installed.Plugin.Bytes;
                 pending.Push(installed);
             }
         }
@@ -1151,7 +1243,10 @@ internal static class MasComponents
             var remote = ParseCatalog(bytes, TrustedCatalogTag, baseline, strict: true);
             var merged = Merge(baseline, remote);
             SaveCatalogCache(bytes);
+            merged.DisplayRevision = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+            var displayChanged = !string.Equals(Current?.DisplayRevision, merged.DisplayRevision, StringComparison.Ordinal);
             Volatile.Write(ref _active, merged);
+            if (displayChanged) InvalidateDisplayStatuses();
             return merged.Packages.Count;
         }
         finally
@@ -1166,6 +1261,7 @@ internal static class MasComponents
     {
         Volatile.Write(ref _active, null);
         Volatile.Write(ref _initialCatalog, new Lazy<Catalog?>(LoadInitialCatalog, isThreadSafe: true));
+        InvalidateDisplayStatuses();
     }
 
     private static async Task<byte[]> DownloadTrustedCatalogAsync(UpdateNetworkSettings network, CancellationToken token)
@@ -1543,19 +1639,19 @@ internal static class MasComponents
         return true;
     }
 
-    private static Package? FindInstalled(Package target, bool requireReady = true)
+    private static Package? FindInstalled(Package target, bool requireReady = true, DisplayProbe? probe = null)
     {
         try
         {
-            RecoverInterruptedInstalls(target);
+            if (probe is null) RecoverInterruptedInstalls(target);
             var parent = Path.Combine(ComponentRoot, target.Name);
             if (!Directory.Exists(parent)) return null;
             foreach (var directory in Directory.EnumerateDirectories(parent)
                          .OrderByDescending(path => SafeWriteTime(Path.Combine(path, ".component.json"))))
             {
                 var hash = Path.GetFileName(directory);
-                if (TryReadInstalledPackage(target, hash, out var package, out _) &&
-                    (!requireReady || IsPackageReady(package)))
+                if (TryReadInstalledPackage(target, hash, out var package, out _, probe: probe) &&
+                    (!requireReady || IsPackageReady(package, probe)))
                     return package;
             }
         }
@@ -1789,7 +1885,7 @@ internal static class MasComponents
     }
 
     private static bool TryReadInstalledPackage(Package target, string hash, out Package package, out string reason,
-        bool requireRuntime = true)
+        bool requireRuntime = true, DisplayProbe? probe = null)
     {
         package = null!;
         reason = string.Empty;
@@ -1881,13 +1977,13 @@ internal static class MasComponents
             reason = "运行环境版本与当前构建固定的运行时不一致";
             return false;
         }
-        if (requireRuntime && !runtime.Ready)
+        if (requireRuntime && !ReadyForProbe(runtime, probe))
         {
             reason = "运行环境未安装或文件校验失败";
             return false;
         }
         if (version.Length == 0 || !IsModule(module) || module != target.Module ||
-            scriptType != target.ScriptType || entry != expectedEntry || plugin.Bytes <= 0 || !plugin.Ready)
+            scriptType != target.ScriptType || entry != expectedEntry || plugin.Bytes <= 0 || !ReadyForProbe(plugin, probe))
         {
             reason = "版本、模块、入口或文件校验与受信目录不一致";
             return false;
@@ -2546,13 +2642,13 @@ internal static class MasComponents
     }
 
     private static bool TryResolveTrustedServiceDependency(Package owner, ServicePlugin item, Catalog catalog,
-        out Package dependency, out string reason)
+        out Package dependency, out string reason, DisplayProbe? probe = null)
     {
         dependency = null!;
         reason = string.Empty;
         if (!TryGetTrustedServiceTarget(owner, item, catalog, out var target, out _, out reason))
             return false;
-        if (!TryResolveInstalledDependency(target, item.Hash, out dependency, out var detail))
+        if (!TryResolveInstalledDependency(target, item.Hash, out dependency, out var detail, probe))
         {
             reason = $"MAS 服务插件 {item.Name} 无法执行：{detail}";
             return false;
@@ -2621,7 +2717,7 @@ internal static class MasComponents
     }
 
     private static bool TryResolveInstalledDependency(Package target, string hash, out Package dependency,
-        out string reason)
+        out string reason, DisplayProbe? probe = null)
     {
         dependency = null!;
         reason = string.Empty;
@@ -2632,7 +2728,7 @@ internal static class MasComponents
         }
         if (string.Equals(hash, target.Plugin.Hash, StringComparison.Ordinal))
         {
-            if (target.CoreReady)
+            if (ReadyForProbe(target.Runtime, probe) && ReadyForProbe(target.Plugin, probe))
             {
                 dependency = target;
                 return true;
@@ -2640,7 +2736,7 @@ internal static class MasComponents
             reason = $"必需依赖 {target.Name}（{hash[..12]}）未安装或文件校验失败";
             return false;
         }
-        if (!TryReadInstalledPackage(target, hash, out dependency, out var detail))
+        if (!TryReadInstalledPackage(target, hash, out dependency, out var detail, probe: probe))
         {
             reason = $"必需依赖 {target.Name}（{hash[..12]}）{detail}";
             return false;

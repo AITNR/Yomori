@@ -43,6 +43,7 @@ public partial class App : Application
         MainWindow = new MainWindow(needsInitialization);
         // 主窗口必须先 Activate：HWND 在这里创建，下面的 UI 看门狗 / 诊断转储都依赖它。
         MainWindow.Activate();
+        _ = MasComponents.RefreshDisplayStatusesAsync();
         NotificationService.Initialize(MainWindow.DispatcherQueue);
 
         // 共用命令类的界面间接层（见 Helpers/UiBridge 的类注释）：

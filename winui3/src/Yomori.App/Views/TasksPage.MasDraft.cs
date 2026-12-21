@@ -115,9 +115,8 @@ public sealed partial class TasksPage
 
         var pluginName = task.MasPlugin!;
         var remote = ScriptRunsOnRemoteHost(task);
-        var component = remote
-            ? MasComponents.FindTarget(pluginName)
-            : MasComponents.Find(pluginName) ?? MasComponents.FindTarget(pluginName);
+        var component = (!remote ? MasComponents.GetDisplayStatus(pluginName)?.Installed : null)
+            ?? MasComponents.FindTarget(pluginName);
         if (component is null)
         {
             ShowMasHostMessage("MAS 组件缺失",
@@ -323,9 +322,8 @@ public sealed partial class TasksPage
             return (false, "不适用", "不适用", string.Empty);
         var pluginName = task.MasPlugin!;
         var remote = ScriptRunsOnRemoteHost(task);
-        var component = remote
-            ? MasComponents.FindTarget(pluginName)
-            : MasComponents.Find(pluginName) ?? MasComponents.FindTarget(pluginName);
+        var component = (!remote ? MasComponents.GetDisplayStatus(pluginName)?.Installed : null)
+            ?? MasComponents.FindTarget(pluginName);
         if (component is null)
             return (false, "组件缺失", "请在 Yomori 管理 → MAS 插件中心查看", string.Empty);
 
