@@ -1308,6 +1308,45 @@ def log_redaction_checks():
     assert log.write('after close' + chr(10)) >= 0
 
 
+async def worker_environment_checks():
+    saved_env = os.environ.pop('AUTO_MAS_LOGFLOW_WORKER', None)
+    saved_modules = {
+        name: module
+        for name, module in list(sys.modules.items())
+        if name == 'app' or name.startswith('app.')
+    }
+    for name in saved_modules:
+        sys.modules.pop(name, None)
+
+    class ProbeFinder:
+        seen = False
+
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname != 'app':
+                return None
+            self.seen = True
+            assert os.environ.get('AUTO_MAS_LOGFLOW_WORKER') == '1'
+            raise ImportError('worker environment probe')
+
+    finder = ProbeFinder()
+    sys.meta_path.insert(0, finder)
+    try:
+        try:
+            await worker.run(Wire(), Path('.'), {})
+        except ImportError:
+            pass
+        else:
+            raise AssertionError('worker environment probe did not stop the app import')
+        assert finder.seen
+    finally:
+        sys.meta_path.remove(finder)
+        sys.modules.update(saved_modules)
+        if saved_env is None:
+            os.environ.pop('AUTO_MAS_LOGFLOW_WORKER', None)
+        else:
+            os.environ['AUTO_MAS_LOGFLOW_WORKER'] = saved_env
+
+
 async def duplex_pipe_checks():
     if sys.platform != 'win32':
         return
@@ -1377,6 +1416,7 @@ async def duplex_pipe_checks():
 
 
 async def main():
+    await worker_environment_checks()
     policy_behavior_checks()
     host_policy_checks()
     log_redaction_checks()

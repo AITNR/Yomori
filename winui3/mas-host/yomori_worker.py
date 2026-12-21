@@ -1732,6 +1732,7 @@ def _bind_log_bridge(bridge, log):
 
 
 async def run(wire, work, options=None, log=None):
+    os.environ['AUTO_MAS_LOGFLOW_WORKER'] = '1'
     from app.execution_session.protocol import VERSION, encode, receive
     from app.execution_session import worker_entry as _worker_entry
     from app.execution_session.worker_entry import serve, Bridge
@@ -2210,6 +2211,7 @@ def _log_file():
 
 
 def main():
+    host_stderr = sys.stderr
     if len(sys.argv) < 2:
         return 2
     pipe = sys.argv[1]
@@ -2246,10 +2248,22 @@ def main():
                 return asyncio.run(run(wire, Path(folder), options, log=safe))
         except BaseException as error:
             # Do not let a Python traceback become the protocol stream.
+            message = f'worker failed: {type(error).__name__}\n'
             try:
-                print(f'worker failed: {type(error).__name__}', file=safe or stream or sys.stderr)
+                if safe is not None:
+                    safe.write(message)
+                    safe.flush()
+                elif stream is not None:
+                    stream.write(message.encode('utf-8'))
+                    stream.flush()
             except Exception:
                 pass
+            if host_stderr is not None:
+                try:
+                    host_stderr.write(message)
+                    host_stderr.flush()
+                except Exception:
+                    pass
             raise
         finally:
             os.chdir(HOME)
