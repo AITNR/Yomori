@@ -563,6 +563,12 @@ public sealed class MasProfile
 
     // Bound by the WinUI component manifest. Test and legacy hosts fall back to legacy layouts.
     internal static Func<string, (string ScriptType, MasEditorSchema Schema)?>? PluginSchemaResolver { get; set; }
+    internal static Func<string?, string?, (string ScriptType, MasEditorSchema Schema)?>? PluginSchemaResolverWithHash { get; set; }
+
+    internal static (string ScriptType, MasEditorSchema Schema)? ResolvePluginSchema(string? plugin,
+        string? communityHash) =>
+        PluginSchemaResolverWithHash?.Invoke(plugin, communityHash)
+        ?? PluginSchemaResolver?.Invoke(plugin ?? string.Empty);
 
     private MasProfile(string scriptType, JsonObject script, JsonObject plans, JsonObject users,
         string? selectedAccountId, JsonObject? extraRoot, MasEditorSchema? schema)

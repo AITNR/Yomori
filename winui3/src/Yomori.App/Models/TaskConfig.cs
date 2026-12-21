@@ -435,7 +435,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         if (string.IsNullOrWhiteSpace(_masPlugin) || string.IsNullOrWhiteSpace(_masProfileJson)) return;
         try
         {
-            if (MasPluginResolver.ResolveProfileSchema(_masPlugin, _masCommunityHash) is not { } resolved) return;
+            if (MasProfile.ResolvePluginSchema(_masPlugin, _masCommunityHash) is not { } resolved) return;
             var schema = MasProfile.NormalizeSchema(resolved.ScriptType, resolved.Schema);
             var root = MasProfile.ScriptValueFromScriptPath(_scriptPath, schema);
             if (root is null) return;
@@ -1024,7 +1024,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         CleanupRev = Math.Max(0, CleanupRev);
         _masPlugin = string.IsNullOrWhiteSpace(_masPlugin) ? null : _masPlugin.Trim();
         _masCommunityHash = string.IsNullOrWhiteSpace(_masCommunityHash) ? null : _masCommunityHash.Trim();
-        if (_masPlugin is null || !MasCommunity.IsReference(_masPlugin)) _masCommunityHash = null;
+        if (_masPlugin is null || !_masPlugin.StartsWith("community:", StringComparison.OrdinalIgnoreCase)) _masCommunityHash = null;
         LauncherProcess = KeywordHelper.ToText(KeywordHelper.Normalize(LauncherProcess));
         MainProcess = KeywordHelper.ToText(KeywordHelper.Normalize(MainProcess));
         GameProcess = KeywordHelper.ToText(KeywordHelper.Normalize(GameProcess));

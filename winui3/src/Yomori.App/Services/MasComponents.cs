@@ -66,6 +66,7 @@ internal static class MasComponents
     static MasComponents()
     {
         MasProfile.PluginSchemaResolver = ResolveProfileSchema;
+        MasProfile.PluginSchemaResolverWithHash = ResolveProfileSchema;
     }
 
     internal static string ComponentRoot
@@ -152,16 +153,30 @@ internal static class MasComponents
         return true;
     }
 
-    private static (string ScriptType, MasEditorSchema Schema)? ResolveProfileSchema(string name)
+    private static (string ScriptType, MasEditorSchema Schema)? ResolveProfileSchema(string name) =>
+        ResolveProfileSchema(name, null);
+
+    private static (string ScriptType, MasEditorSchema Schema)? ResolveProfileSchema(string? name,
+        string? communityHash)
     {
         if (MasCommunity.TryGetReferencePackage(name, out var communityPackage))
         {
-            var installed = MasCommunity.FindInstalledLatest(communityPackage);
+            MasComponents.Package? installed;
+            if (string.IsNullOrWhiteSpace(communityHash))
+            {
+                installed = MasCommunity.FindInstalledLatest(communityPackage);
+            }
+            else
+            {
+                installed = MasCommunity.TryFindInstalled(communityPackage, communityHash, out var resolved, out _, out _)
+                    ? resolved
+                    : null;
+            }
             if (installed is { Editor: { } communityEditor } && installed.ScriptType.Length > 0)
                 return (installed.ScriptType, communityEditor);
             return null;
         }
-        if (Find(name) is not { } package) return null;
+        if (Find(name ?? string.Empty) is not { } package) return null;
         return (package.ScriptType, package.Editor ?? MasEditorSchema.Legacy(package.ScriptType));
     }
 

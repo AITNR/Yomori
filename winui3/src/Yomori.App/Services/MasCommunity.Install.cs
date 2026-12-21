@@ -221,7 +221,8 @@ internal static partial class MasCommunity
                 WriteCommunitySeal(pluginStaging, wheelHash, $"社区插件 {package}"), token).ConfigureAwait(false);
 
             EnsurePlainDirectory(envStaging);
-            var envSite = EnsurePlainDirectory(Path.Combine(envStaging, "site-packages"));
+            var envSite = Path.Combine(envStaging, "site-packages");
+            EnsurePlainDirectory(envSite);
             using (var client = MasHostNetwork.CreateClient(network, timeout: TimeSpan.FromSeconds(60)))
             {
                 var runtimeDistributions = await Task.Run(() => ReadRuntimeDistributions(runtime.DirectoryPath), token)

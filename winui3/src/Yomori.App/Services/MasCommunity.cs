@@ -611,15 +611,15 @@ internal static partial class MasCommunity
         return package;
     }
 
-    internal static bool TryFindInstalled(string package, string? wheelHash, out MasComponents.Package package,
-        out MasCommunityRecord record, out string error)
+    internal static bool TryFindInstalled(string packageName, string? wheelHash,
+        out MasComponents.Package package, out MasCommunityRecord record, out string error)
     {
         package = null!;
         record = null!;
         error = string.Empty;
         try
         {
-            var normalized = NormalizePackageName(package);
+            var normalized = NormalizePackageName(packageName);
             if (!string.IsNullOrWhiteSpace(wheelHash))
             {
                 if (!TryLoadRecord(normalized, wheelHash.Trim(), out record, out error)) return false;

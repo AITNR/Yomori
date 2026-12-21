@@ -74,6 +74,20 @@ internal static class MasComponents
         throw new InvalidOperationException("Use a synthetic MAS manifest.");
 }
 
+internal static class MasPluginResolver
+{
+    internal static bool IsCommunity(TaskConfig task) => false;
+
+    internal static MasComponents.Package? Resolve(TaskConfig task, bool remote)
+    {
+        var name = (task.MasPlugin ?? string.Empty).Trim();
+        if (name.Length == 0) return null;
+        return remote
+            ? MasComponents.FindTarget(name)
+            : MasComponents.Find(name) ?? MasComponents.FindTarget(name);
+    }
+}
+
 internal static class MasRunHost
 {
     internal static Task RunRemoteAsync(TaskConfig task, SecurityIdentifier sid, Stream duplex, CancellationToken cancellationToken) =>

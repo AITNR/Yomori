@@ -32,24 +32,4 @@ internal static class MasPluginResolver
             : MasComponents.Find(name) ?? MasComponents.FindTarget(name);
     }
 
-    internal static (string ScriptType, MasEditorSchema Schema)? ResolveProfileSchema(TaskConfig task) =>
-        ResolveProfileSchema(task.MasPlugin, task.MasCommunityHash);
-
-    internal static (string ScriptType, MasEditorSchema Schema)? ResolveProfileSchema(string? plugin,
-        string? communityHash)
-    {
-        if (MasCommunity.TryGetReferencePackage(plugin, out var package))
-        {
-            if (string.IsNullOrWhiteSpace(communityHash) ||
-                !MasCommunity.TryFindInstalled(package, communityHash, out var resolved, out _, out _) ||
-                resolved.Editor is not { } editor || string.IsNullOrWhiteSpace(resolved.ScriptType))
-                return null;
-            return (resolved.ScriptType, editor);
-        }
-        var name = (plugin ?? string.Empty).Trim();
-        if (name.Length == 0) return null;
-        var component = MasComponents.Find(name) ?? MasComponents.FindTarget(name);
-        if (component is null) return null;
-        return (component.ScriptType, component.Editor ?? MasEditorSchema.Legacy(component.ScriptType));
-    }
 }
