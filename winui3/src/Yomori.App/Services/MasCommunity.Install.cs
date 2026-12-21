@@ -1069,20 +1069,42 @@ internal static partial class MasCommunity
                     level: FailureLog.Level.Warning, coalesce: true);
                 throw new InvalidDataException("读取插件声明失败：MAS Worker 未在时限内连接到宿主。", error);
             }
-            verify_connected_process(pipe);
-            var tokenText = Guid.NewGuid().ToString("N");
-            await WriteHostFrameAsync(pipe, new JsonObject
+            try
             {
-                ["type"] = "hello",
-                ["version"] = 1,
-                ["token"] = tokenText,
-            }, token).ConfigureAwait(false);
-            var ready = await ReadHostFrameAsync(pipe, token).ConfigureAwait(false);
-            if ((string?)ready["type"] != "ready" || (string?)ready["token"] != tokenText)
-                throw new InvalidDataException("MAS Worker 握手不匹配。");
+                verify_connected_process(pipe);
+            }
+            catch (InvalidDataException error)
+            {
+                if (!ProcessHasExited(process)) throw;
+                FailureLog.Write("mas.community.worker-identity-eof", error, level: FailureLog.Level.Warning);
+                var details = await WaitWorkerErrorAsync(process, stdout, stderr, token).ConfigureAwait(false);
+                throw new InvalidDataException("读取插件声明失败：" + details, error);
+            }
+            var tokenText = Guid.NewGuid().ToString("N");
+            using var handshake = CancellationTokenSource.CreateLinkedTokenSource(token);
+            handshake.CancelAfter(TimeSpan.FromSeconds(60));
+            try
+            {
+                await WriteHostFrameAsync(pipe, new JsonObject
+                {
+                    ["type"] = "hello",
+                    ["version"] = 1,
+                    ["token"] = tokenText,
+                }, handshake.Token).ConfigureAwait(false);
+                var ready = await ReadHostFrameAsync(pipe, handshake.Token).ConfigureAwait(false);
+                if ((string?)ready["type"] != "ready" || (string?)ready["token"] != tokenText)
+                    throw new InvalidDataException("MAS Worker 握手不匹配。");
+            }
+            catch (OperationCanceledException error) when (!token.IsCancellationRequested)
+            {
+                FailureLog.Write("mas.community.worker-handshake-timeout", error,
+                    level: FailureLog.Level.Warning, coalesce: true);
+                throw new InvalidDataException("读取插件声明失败：MAS Worker 未在时限内完成握手。", error);
+            }
             var request = new JsonObject
             {
                 ["type"] = "run",
+                ["yomori_schema_probe"] = true,
                 ["module"] = record.Module,
                 ["plugin_package"] = record.Package,
                 ["plugin_hash"] = record.WheelHash,
@@ -1104,7 +1126,6 @@ internal static partial class MasCommunity
                     ["info"] = new JsonObject
                     {
                         ["script_id"] = Guid.NewGuid().ToString(),
-                        ["script_type"] = "Community",
                         ["name"] = "声明读取",
                         ["execution_session"] = new JsonObject
                         {
@@ -1132,12 +1153,6 @@ internal static partial class MasCommunity
                 {
                     frame = await ReadHostFrameAsync(pipe, readTimeout.Token).ConfigureAwait(false);
                 }
-                catch (EndOfStreamException error)
-                {
-                    FailureLog.Write("mas.community.worker-eof", error, level: FailureLog.Level.Warning);
-                    var details = await WaitWorkerErrorAsync(process, stdout, stderr, token).ConfigureAwait(false);
-                    throw new InvalidDataException("读取插件声明失败：" + details, error);
-                }
                 catch (OperationCanceledException error) when (!token.IsCancellationRequested)
                 {
                     FailureLog.Write("mas.community.worker-schema-timeout", error,
@@ -1155,6 +1170,13 @@ internal static partial class MasCommunity
                     throw new InvalidDataException("读取插件声明失败：" + message);
                 }
             }
+        }
+        catch (Exception error) when (error is EndOfStreamException || error is IOException)
+        {
+            token.ThrowIfCancellationRequested();
+            FailureLog.Write("mas.community.worker-eof", error, level: FailureLog.Level.Warning);
+            var details = await WaitWorkerErrorAsync(process, stdout, stderr, token).ConfigureAwait(false);
+            throw new InvalidDataException("读取插件声明失败：" + details, error);
         }
         finally
         {
@@ -1262,12 +1284,39 @@ internal static partial class MasCommunity
                 .ConfigureAwait(false);
             var last = text.Replace("\r", "\n").Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                 .LastOrDefault() ?? string.Empty;
-            return last.Length > 300 ? last[..300] : last.Length > 0 ? last : "Worker 未返回配置声明";
+            if (last.Length > 300) last = last[..300];
+            return last.Length > 0 ? last : WorkerExitFallback(process);
         }
         catch (Exception error)
         {
             FailureLog.Write("mas.community.worker-error-text", error, level: FailureLog.Level.Info);
+            return WorkerExitFallback(process);
+        }
+    }
+
+    private static string WorkerExitFallback(Process process)
+    {
+        try
+        {
+            return process.HasExited
+                ? $"Worker 提前退出（退出码 {process.ExitCode}）"
+                : "Worker 未返回配置声明";
+        }
+        catch (Exception)
+        {
             return "Worker 未返回配置声明";
+        }
+    }
+
+    private static bool ProcessHasExited(Process process)
+    {
+        try
+        {
+            return process.HasExited;
+        }
+        catch (Exception)
+        {
+            return false;
         }
     }
 

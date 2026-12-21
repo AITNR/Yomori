@@ -188,6 +188,45 @@ def test_bridge_responses_register_dynamic_secrets():
     check("slotted-secret" not in output, output)
 
 
+def test_error_summary_redaction():
+    raw = io.BytesIO()
+    log = worker._SafeLog(raw, max_bytes=4096)
+    opaque_secret = "opaque" + "-error-secret"
+    password_secret = "hunter" + "2"
+    token_secret = "abc" + "123"
+    bearer_secret = "bearer" + "-value-123456"
+    prefixed_secret = "sk-" + "test-" + "1234567890"
+    hex_secret = "0" * 8 + "a" * 24
+    log.add_secret(opaque_secret)
+    detail = (
+        f"{opaque_secret} password={password_secret} token={token_secret} "
+        f"Authorization: Bearer {bearer_secret} {prefixed_secret} {hex_secret} "
+        "line2\x00\x7f\x85" + "x" * 400
+    )
+    summary = worker._error_summary(ValueError(detail), log)
+    check(summary.startswith("worker failed: ValueError: "), summary)
+    for secret in (
+        opaque_secret, password_secret, token_secret, bearer_secret,
+        prefixed_secret, hex_secret,
+    ):
+        check(secret not in summary, (secret, summary))
+    check(len(summary) <= 300, len(summary))
+    check(
+        all(ord(ch) >= 32 and not 127 <= ord(ch) <= 159 for ch in summary),
+        repr(summary),
+    )
+    check("\n" not in summary and "\r" not in summary, repr(summary))
+
+    class BrokenError(Exception):
+        def __str__(self):
+            raise RuntimeError("broken string")
+
+    check(
+        worker._error_summary(BrokenError()) == "worker failed: BrokenError",
+        worker._error_summary(BrokenError()),
+    )
+
+
 def test_host_wiring():
     host = Path(__file__).resolve().parents[2] / "src" / "Yomori.App" / "Services" / "MasRunHost.cs"
     source = host.read_text("utf8")
@@ -211,6 +250,7 @@ def main():
         test_overflow_hides_everything,
         test_redaction_before_line_truncation,
         test_bridge_responses_register_dynamic_secrets,
+        test_error_summary_redaction,
         test_host_wiring,
     )
     for test in tests:

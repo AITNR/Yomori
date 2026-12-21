@@ -4,10 +4,12 @@ import contextlib
 import ctypes as ct
 from ctypes import wintypes as wt
 import dataclasses
+import importlib
 import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -243,6 +245,104 @@ def component_failure_checks():
                     raise AssertionError(('bad component accepted', bad_request))
         finally:
             worker.HOME = old_home
+
+
+def limited_child_error_checks():
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        report = root / 'worker-error.log'
+        password_secret = 'pass' + 'word-value'
+        token_secret = 'tok' + 'en-value'
+        hex_secret = '0' * 8 + 'a' * 24
+        report.write_text(
+            'first line\n'
+            f'ValueError: password={password_secret} token={token_secret} {hex_secret}\n',
+            'utf8',
+        )
+        summary = worker._read_error_report(str(report))
+        assert summary.startswith('ValueError: '), summary
+        for secret in (password_secret, token_secret, hex_secret):
+            assert secret not in summary, (secret, summary)
+        assert 'password=***' in summary and 'token=***' in summary, summary
+        assert len(summary) <= 300, len(summary)
+
+        output = io.StringIO()
+        worker._forward_limited_child_error(str(report), 7, output)
+        assert output.getvalue().strip() == summary, output.getvalue()
+        output = io.StringIO()
+        worker._forward_limited_child_error(str(report), 0, output)
+        assert output.getvalue() == '', output.getvalue()
+        output = io.StringIO()
+        worker._forward_limited_child_error(str(root / 'missing.log'), 9, output)
+        assert output.getvalue() == 'worker failed: exit code 9\n', output.getvalue()
+
+        original_limited_child = worker.limited_child
+        try:
+            limited_password = 'limited' + '-password-value'
+            limited_token = 'limited' + '-token-value'
+
+            def fail_limited_child(pipe, extra, error_stream):
+                raise RuntimeError(
+                    f'password={limited_password} token={limited_token}')
+
+            worker.limited_child = fail_limited_child
+            output = io.StringIO()
+            assert worker._run_limited_child(
+                'YomoriMas_' + 'a' * 32, ['--mas-community'], output) == 1
+            text = output.getvalue()
+            assert text.startswith('worker failed: RuntimeError: '), text
+            assert limited_password not in text and limited_token not in text, text
+            assert 'password=***' in text and 'token=***' in text, text
+
+            worker.limited_child = lambda pipe, extra, error_stream: 0
+            output = io.StringIO()
+            assert worker._run_limited_child(
+                'YomoriMas_' + 'b' * 32, ['--mas-community'], output) == 0
+            assert output.getvalue() == '', output.getvalue()
+        finally:
+            worker.limited_child = original_limited_child
+
+        bootstrap_dir = root / 'bootstrap'
+        bootstrap_dir.mkdir()
+        bootstrap_password = 'bootstrap' + '-password-value'
+        bootstrap_token = 'bootstrap' + '-token-value'
+        stdout_secret = 'stdout' + '-password-value'
+        hex_secret = '0' * 8 + 'a' * 24
+        (bootstrap_dir / 'yomori_worker.py').write_text(
+            'import sys\n'
+            "assert sys.argv[1].startswith('YomoriMas_'), sys.argv\n"
+            "assert sys.argv[2:] == ['--limited'], sys.argv\n"
+            f"print('stdout password=' + {stdout_secret!r})\n"
+            f"sys.stderr.write('RuntimeError: token=' + {bootstrap_token!r} + ' ' + {hex_secret!r} + '\\n')\n"
+            f"raise RuntimeError('password=' + {bootstrap_password!r} + ' token=' + {bootstrap_token!r})\n",
+            'utf8',
+        )
+        bootstrap_report = root / 'bootstrap-error.log'
+        process = subprocess.run(
+            [
+                sys.executable, '-I', '-B', '-X', 'utf8', '-c',
+                worker._LIMITED_CHILD_BOOTSTRAP, str(bootstrap_report),
+                'YomoriMas_' + 'c' * 32, '--limited',
+            ],
+            cwd=bootstrap_dir,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=30,
+        )
+        assert process.returncode != 0, process.returncode
+        assert process.stdout == '' and process.stderr == '', (process.stdout, process.stderr)
+        summary = worker._read_error_report(str(bootstrap_report))
+        assert summary.startswith('RuntimeError: '), summary
+        for secret in (bootstrap_password, bootstrap_token, stdout_secret, hex_secret):
+            assert secret not in summary, (secret, summary)
+        assert 'password=***' in summary and 'token=***' in summary, summary
+        output = io.StringIO()
+        worker._forward_limited_child_error(str(bootstrap_report), process.returncode, output)
+        forwarded = output.getvalue()
+        assert forwarded.strip() == summary, (forwarded, summary)
+        assert bootstrap_password not in forwarded, forwarded
 
 
 async def terminal_and_settlement_checks():
@@ -1221,6 +1321,16 @@ def host_policy_checks():
     gateway = (root / 'winui3/src/Yomori.App/Services/AgentSessionGateway.cs').read_text('utf8')
     script_runner = (root / 'winui3/src/Yomori.App/Services/ScriptRunner.cs').read_text('utf8')
     schema = (root / 'winui3/src/Yomori.App/Services/MasHostSchema.cs').read_text('utf8')
+    community_install = (
+        root / 'winui3/src/Yomori.App/Services/MasCommunity.Install.cs'
+    ).read_text('utf8')
+    assert '["yomori_schema_probe"] = true' in community_install
+    assert '["script_type"] = "Community"' not in community_install
+    assert 'catch (Exception error) when (error is EndOfStreamException || error is IOException)' in community_install
+    assert 'mas.community.worker-eof' in community_install
+    assert 'mas.community.worker-handshake-timeout' in community_install
+    assert 'if (!ProcessHasExited(process)) throw;' in community_install
+    assert 'WorkerExitFallback(process)' in community_install
     assert 'MasHostSchema' in host and 'ValidateValue' in schema
     assert 'ValidateValue("script", group, field, value)' in host
     assert 'ValidateValue("user", group, field, value)' in host
@@ -1424,6 +1534,7 @@ async def main():
     service_plugin_checks()
     await channel_failure_checks()
     component_failure_checks()
+    limited_child_error_checks()
     await terminal_and_settlement_checks()
     await request_setting_checks()
     await execution_session_checks()
@@ -1585,9 +1696,9 @@ async def main():
                     wire.write = write
                     return wire
 
-                async def drive(wire):
+                async def drive(wire, options=None):
                     with tempfile.TemporaryDirectory() as work:
-                        return await worker.run(wire, Path(work))
+                        return await worker.run(wire, Path(work), options)
 
                 wire = wire_for(settle_ok=True)
                 assert await drive(wire) == 0
@@ -1659,6 +1770,134 @@ async def main():
                         raise AssertionError(('bad request accepted', bad_request))
                     assert len(wire.outgoing) == 1, (bad_request, wire.outgoing)
                     assert json.loads(wire.outgoing[0][4:])['type'] == 'ready'
+
+                # The community schema probe must import the plugin with the same
+                # roots/cwd as execute(), derive script_type from plugin_cls, emit
+                # host_schema, and stop before serve() runs business validation.
+                plugin_init = package / 'src' / 'probe_adapter' / '__init__.py'
+                plugin_init.write_text(
+                    'import dataclasses\n'
+                    '@dataclasses.dataclass\n'
+                    'class Decl:\n'
+                    '    expander_class: object = object\n'
+                    '    script_type: object = None\n'
+                    '    user_type: object = None\n'
+                    '    plan_type: object = None\n'
+                    '    execution_session_used_slots: object = None\n'
+                    'class Plugin:\n'
+                    "    script_type_key = 'MaaEnd'\n"
+                    '    decl = Decl()\n'
+                    'PLUGIN = Plugin\n',
+                    'utf8',
+                )
+                probe_home = root / 'MAS' / 'mas-runtime' / hash_value
+                probe_home.mkdir(parents=True)
+                community_root = root / 'MAS-Community'
+                community_root.mkdir()
+                env_site = root / 'env-site'
+                env_site.mkdir()
+                saved_verify_community = worker._verify_community_component
+                saved_describe = worker._describe_entry
+                saved_install_hooks = worker._install_host_hooks
+                saved_probe_cwd = os.getcwd()
+                saved_probe_path = list(sys.path)
+                saved_import_plugin = getattr(worker_entry, '_import_plugin_class', None)
+                had_import_plugin = hasattr(worker_entry, '_import_plugin_class')
+                sys.modules.pop('probe_adapter', None)
+                try:
+                    def verify_community(request, options, with_environment=False):
+                        request.pop('plugin_hash', None)
+                        request.pop('plugin_package', None)
+                        return (
+                            'probe_adapter',
+                            (package / 'src').resolve(),
+                            env_site.resolve(),
+                            {
+                                'package': 'auto-mas-probe-adapter',
+                                'module': 'probe_adapter',
+                                'runtime_hash': hash_value,
+                            },
+                        )
+
+                    worker._verify_community_component = verify_community
+                    worker._describe_entry = lambda cls, project_script, project_user: {
+                        'projection': {'script': {}, 'user': {}},
+                        'writeback': {},
+                        'root': None,
+                        'elevation': [],
+                        'identity': [],
+                        'secret': [],
+                    }
+                    captured_requests = []
+                    worker._install_host_hooks = (
+                        lambda plugin_cls, decl, request: captured_requests.append(request)
+                    )
+                    worker.HOME = probe_home
+
+                    def import_plugin_class(spec):
+                        module_name, _, class_name = spec.partition(':')
+                        imported = importlib.import_module(module_name)
+                        return getattr(imported, class_name or 'PLUGIN')
+
+                    worker_entry._import_plugin_class = import_plugin_class
+                    probe_wire = wire_for(request={
+                        'type': 'run',
+                        'yomori_schema_probe': True,
+                        'module': 'probe_adapter',
+                        'plugin_hash': hash_value,
+                        'plugin_package': 'auto-mas-probe-adapter',
+                        'session_kind': 'local_user',
+                        'service_plugins': [],
+                        'global_statistics': False,
+                        'setting': {},
+                        'proxy': None,
+                        'plans': {},
+                        'game': None,
+                        'config': {},
+                        'yomori_script_root': '',
+                        'tree': {
+                            'task': 'probe-task',
+                            'task_info': {'name': '声明读取', 'mode': 'AutoProxy'},
+                            'script': 'probe-script',
+                            'queued': False,
+                            'info': {
+                                'script_id': 'probe-script-id',
+                                'script_type': 'Community',
+                                'name': '声明读取',
+                                'execution_session': {
+                                    'kind': 'local_user',
+                                    'channel_id': 'local',
+                                },
+                            },
+                            'users': {},
+                        },
+                    })
+                    served_before = len(served)
+                    assert await drive(probe_wire, {'community': True}) == 0
+                    assert len(served) == served_before, 'schema probe entered serve()'
+                    assert len(probe_wire.outgoing) == 2, probe_wire.outgoing
+                    assert json.loads(probe_wire.outgoing[0][4:])['type'] == 'ready'
+                    schema_frame = json.loads(probe_wire.outgoing[1][4:])
+                    assert schema_frame['type'] == 'host_schema', schema_frame
+                    assert schema_frame['schema']['script_type'] == 'MaaEnd', schema_frame
+                    assert captured_requests, 'schema probe did not build plugin schema'
+                    assert captured_requests[-1]['tree']['info']['script_type'] == 'MaaEnd'
+                    imported_file = Path(sys.modules['probe_adapter'].__file__).resolve()
+                    imported_file.relative_to((package / 'src').resolve())
+                    assert os.getcwd() == saved_probe_cwd, os.getcwd()
+                    assert sys.path == saved_probe_path, sys.path
+                finally:
+                    worker._verify_community_component = saved_verify_community
+                    worker._describe_entry = saved_describe
+                    worker._install_host_hooks = saved_install_hooks
+                    worker.HOME = home
+                    sys.path[:] = saved_probe_path
+                    os.chdir(saved_probe_cwd)
+                    sys.modules.pop('probe_adapter', None)
+                    if had_import_plugin:
+                        worker_entry._import_plugin_class = saved_import_plugin
+                    elif hasattr(worker_entry, '_import_plugin_class'):
+                        delattr(worker_entry, '_import_plugin_class')
             finally:
                 for name, value in saved.items():
                     if value is None:

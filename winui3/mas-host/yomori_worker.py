@@ -73,6 +73,14 @@ def _valid_token(value):
     return isinstance(value, str) and 0 < len(value) <= 128 and all(32 <= ord(ch) < 127 for ch in value)
 _MAX_FRAME = 32 * 1024 * 1024
 _PIPE_CLOSED_ERRORS = frozenset((6, 109, 232, 233))
+_LIMITED_CHILD_BOOTSTRAP = (
+    "import os,runpy,sys;"
+    "p=sys.argv.pop(1);"
+    "f=open(p,'a',encoding='utf-8',errors='replace');"
+    "sys.stdout=f;sys.stderr=f;"
+    "sys.path.insert(0,os.getcwd());"
+    "runpy.run_module('yomori_worker',run_name='__main__')"
+)
 
 
 class _PipeWire:
@@ -269,7 +277,7 @@ def _ordinary_primary_token():
     raise RuntimeError('limited_child: 当前登录会话没有可用的普通权限令牌（WinError 1312）')
 
 
-def limited_child(pipe, extra):
+def limited_child(pipe, extra, error_stream=None):
     # Only an ordinary primary token of this same interactive account is allowed.
     import win32api
     import win32job
@@ -277,6 +285,8 @@ def limited_child(pipe, extra):
     import win32process
     if not ct.windll.shell32.IsUserAnAdmin():
         return None
+    if error_stream is None:
+        error_stream = sys.stderr
     token = _ordinary_primary_token()
 
     class Startup(ct.Structure):
@@ -295,13 +305,19 @@ def limited_child(pipe, extra):
     si = Startup()
     si.cb = ct.sizeof(si)
     pi = Process()
-    args = [sys.executable, '-I', '-B', '-X', 'utf8', '-m', 'yomori_worker', pipe, *extra, '--limited']
-    cmd = ct.create_unicode_buffer(subprocess.list2cmdline(args))
     job = win32job.CreateJobObject(None, '')
     info = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
     info['BasicLimitInformation']['LimitFlags'] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, info)
+    report_path = None
     try:
+        fd, report_path = tempfile.mkstemp(prefix='YomoriMas-error-', suffix='.log')
+        os.close(fd)
+        args = [
+            sys.executable, '-I', '-B', '-X', 'utf8', '-c', _LIMITED_CHILD_BOOTSTRAP,
+            report_path, pipe, *extra, '--limited',
+        ]
+        cmd = ct.create_unicode_buffer(subprocess.list2cmdline(args))
         if not adv.CreateProcessWithTokenW(wt.HANDLE(token), 0, sys.executable, cmd, 0x08000004,
                                             None, str(HOME), ct.byref(si), ct.byref(pi)):
             raise ct.WinError(ct.get_last_error())
@@ -309,7 +325,9 @@ def limited_child(pipe, extra):
             win32job.AssignProcessToJobObject(job, pi.process)
             win32process.ResumeThread(pi.thread)
             win32event.WaitForSingleObject(pi.process, win32event.INFINITE)
-            return win32process.GetExitCodeProcess(pi.process)
+            exit_code = win32process.GetExitCodeProcess(pi.process)
+            _forward_limited_child_error(report_path, exit_code, error_stream)
+            return exit_code
         except BaseException:
             win32api.TerminateProcess(pi.process, 1)
             raise
@@ -319,6 +337,11 @@ def limited_child(pipe, extra):
     finally:
         win32api.CloseHandle(token)
         job.Close()
+        if report_path is not None:
+            try:
+                Path(report_path).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 class Channel:
@@ -1759,6 +1782,9 @@ async def run(wire, work, options=None, log=None):
     request_digest = request.get('plugin_hash')
     declared_package = request.get('plugin_package')
     community = bool(options.get('community') or options.get('--mas-community'))
+    schema_probe = request.get('yomori_schema_probe') is True
+    if schema_probe and not community:
+        raise ValueError('schema probe requires community worker')
     community_record = None
     community_site = None
     if community:
@@ -1856,6 +1882,12 @@ async def run(wire, work, options=None, log=None):
                 decl = getattr(plugin_cls, 'decl', None)
                 verify_script_type(admin_policy, getattr(plugin_cls, 'script_type_key', None))
                 schema = _build_plugin_schema(plugin_cls, request, module, request_digest)
+                if schema_probe:
+                    tree = request.get('tree')
+                    info = tree.get('info') if isinstance(tree, dict) else None
+                    if not isinstance(info, dict):
+                        raise ValueError('schema probe tree info missing')
+                    info['script_type'] = schema['script_type']
                 request['config'] = _apply_script_constraints(
                     _project_section(request.get('config'), schema['projection']['script']),
                     schema, request.get('yomori_script_root'))
@@ -1868,6 +1900,22 @@ async def run(wire, work, options=None, log=None):
             return plugin_cls
         _worker_entry._import_plugin_class = import_with_host_schema
     try:
+        if schema_probe:
+            if not callable(original_import):
+                raise RuntimeError('MAS schema probe import hook unavailable')
+            saved_cwd = os.getcwd()
+            saved_path = list(sys.path)
+            try:
+                os.chdir(request['paths']['cwd'])
+                sys.path[:] = request['import_roots']
+                with install_launch_guard(admin_policy is not None):
+                    _worker_entry._import_plugin_class(module)
+            finally:
+                os.chdir(saved_cwd)
+                sys.path[:] = saved_path
+            if not schema_emitted:
+                raise RuntimeError('MAS schema probe did not emit host_schema')
+            return 0
         bridge = Bridge(channel, channel)
         if log is not None:
             bridge = _bind_log_bridge(bridge, log)
@@ -1891,6 +1939,82 @@ _unquoted_secret = re.compile(
 _bearer_secret = re.compile(r'(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}')
 _hex_token = re.compile(r'\b[0-9a-fA-F]{32}\b')
 _prefixed_secret = re.compile(r'(?i)\b(?:sk|ghp|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{12,}\b')
+
+
+def _redact_patterns(text):
+    text = _quoted_secret.sub(lambda m: m.group(1) + m.group(2) + '***' + m.group(2), text)
+    text = _bearer_secret.sub(lambda m: m.group(1) + '***', text)
+    text = _unquoted_secret.sub(lambda m: m.group(1) + '***', text)
+    text = _prefixed_secret.sub('***', text)
+    return _hex_token.sub('***', text)
+
+
+def _normalize_error_summary(text, limit=300):
+    text = ''.join(
+        ' ' if ord(ch) < 32 or 127 <= ord(ch) <= 159 or 0xD800 <= ord(ch) <= 0xDFFF else ch
+        for ch in str(text)
+    )
+    return ' '.join(text.split())[:limit]
+
+
+def _error_summary(error, log=None):
+    try:
+        detail = str(error).strip()
+    except Exception:
+        detail = ''
+    text = f'worker failed: {type(error).__name__}'
+    if detail:
+        text += ': ' + detail
+    try:
+        text = log._redact(text) if log is not None else _redact_patterns(text)
+    except Exception:
+        text = 'worker failed'
+    return _normalize_error_summary(text) or 'worker failed'
+
+
+def _write_error_summary(stream, summary):
+    if stream is None or not summary:
+        return
+    try:
+        stream.write(summary + '\n')
+        stream.flush()
+    except Exception:
+        pass
+
+
+def _read_error_report(path):
+    if not isinstance(path, str) or not path:
+        return ''
+    try:
+        with open(path, 'rb') as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - 4096))
+            data = handle.read(4096)
+    except OSError:
+        return ''
+    text = data.decode('utf-8', 'replace')
+    line = next((item.strip() for item in reversed(text.splitlines()) if item.strip()), '')
+    if not line:
+        return ''
+    return _normalize_error_summary(_redact_patterns(line)) or ''
+
+
+def _forward_limited_child_error(report_path, exit_code, stream):
+    if exit_code == 0:
+        return
+    summary = _read_error_report(report_path)
+    if not summary:
+        summary = f'worker failed: exit code {exit_code}'
+    _write_error_summary(stream, summary)
+
+
+def _run_limited_child(pipe, extra, error_stream):
+    try:
+        return limited_child(pipe, extra, error_stream)
+    except Exception as error:
+        _write_error_summary(error_stream, _error_summary(error))
+        return 1
 
 
 class _SafeBinaryLog:
@@ -2123,11 +2247,7 @@ class _SafeLog:
             self._secrets_dirty = False
         for secret in self._secrets:
             text = text.replace(secret, '***')
-        text = _quoted_secret.sub(lambda m: m.group(1) + m.group(2) + '***' + m.group(2), text)
-        text = _bearer_secret.sub(lambda m: m.group(1) + '***', text)
-        text = _unquoted_secret.sub(lambda m: m.group(1) + '***', text)
-        text = _prefixed_secret.sub('***', text)
-        return _hex_token.sub('***', text)
+        return _redact_patterns(text)
 
     def _emit(self, text):
         if self._truncated:
@@ -2234,46 +2354,41 @@ def main():
         for name in ('--mas-package', '--mas-module', '--mas-hash', '--mas-runtime'):
             if name in options:
                 extra.extend((name, options[name]))
-        return limited_child(pipe, extra)
-    with tempfile.TemporaryDirectory(prefix='YomoriMas-', ignore_cleanup_errors=True) as folder:
-        stream = None
-        safe = None
-        try:
-            stream = _log_file()
-            safe = _SafeLog(stream)
+        return _run_limited_child(pipe, extra, host_stderr)
+    log_stream = None
+    safe = None
+    try:
+        with tempfile.TemporaryDirectory(prefix='YomoriMas-', ignore_cleanup_errors=True) as folder:
+            log_stream = _log_file()
+            safe = _SafeLog(log_stream)
             sys.stdout = safe
             sys.stderr = safe
-            with open('\\\\.\\pipe\\' + pipe, 'r+b', buffering=0) as stream:
-                wire = _PipeWire(stream)
+            with open('\\\\.\\pipe\\' + pipe, 'r+b', buffering=0) as pipe_stream:
+                wire = _PipeWire(pipe_stream)
                 return asyncio.run(run(wire, Path(folder), options, log=safe))
-        except BaseException as error:
-            # Do not let a Python traceback become the protocol stream.
-            message = f'worker failed: {type(error).__name__}\n'
-            try:
-                if safe is not None:
-                    safe.write(message)
-                    safe.flush()
-                elif stream is not None:
-                    stream.write(message.encode('utf-8'))
-                    stream.flush()
-            except Exception:
-                pass
-            if host_stderr is not None:
-                try:
-                    host_stderr.write(message)
-                    host_stderr.flush()
-                except Exception:
-                    pass
-            raise
-        finally:
-            os.chdir(HOME)
-            try:
-                if safe is not None:
-                    safe.close()
-                elif stream is not None:
-                    stream.close()
-            except Exception:
-                pass
+    except BaseException as error:
+        # Keep failures on the error channel; never write text into the protocol pipe.
+        message = _error_summary(error, safe)
+        try:
+            if safe is not None:
+                safe.write(message + '\n')
+                safe.flush()
+            elif log_stream is not None:
+                log_stream.write((message + '\n').encode('utf-8'))
+                log_stream.flush()
+        except Exception:
+            pass
+        _write_error_summary(host_stderr, message)
+        return 1
+    finally:
+        os.chdir(HOME)
+        try:
+            if safe is not None:
+                safe.close()
+            elif log_stream is not None:
+                log_stream.close()
+        except Exception:
+            pass
 
 
 if __name__ == '__main__':
