@@ -1001,6 +1001,19 @@ internal static class MasComponents
     internal sealed record DisplayRuntime(string Root, string Sdk);
     internal static DisplayRuntime? GetVerifiedDisplayRuntime() => Volatile.Read(ref _displayRuntime);
 
+    internal sealed record DisplayPreviewSnapshot(DisplayRuntime Runtime, Package[] Installed);
+    internal static DisplayPreviewSnapshot? GetVerifiedPreviewSnapshot()
+    {
+        // Take a coherent read of metadata that the existing probe already verified.
+        // Never use the result as install/execute authority.
+        lock (DisplayGate)
+        {
+            if (_displayRuntime is not { } runtime || _displayStatuses is not { } statuses) return null;
+            return new DisplayPreviewSnapshot(runtime,
+                statuses.Values.Select(status => status.Installed).OfType<Package>().ToArray());
+        }
+    }
+
     private static bool ReadyForProbe(Asset asset, DisplayProbe? probe) =>
         probe is null ? asset.Ready : probe.IsReady(asset);
 

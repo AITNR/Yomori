@@ -100,7 +100,19 @@ public sealed partial class TasksPage
             MaxLines = 2, TextTrimming = TextTrimming.CharacterEllipsis,
         };
         var searchControls = new StackPanel { Spacing = 6 };
-        searchControls.Children.Add(search);
+        var officialPreviewButton = new Button
+        {
+            Content = "官方安装预检",
+            Visibility = Visibility.Collapsed,
+        };
+        AutomationProperties.SetName(officialPreviewButton, "AUTO-MAS 官方只读安装预检");
+        var searchRow = new Grid { ColumnSpacing = 8 };
+        searchRow.ColumnDefinitions.Add(new ColumnDefinition());
+        searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(officialPreviewButton, 1);
+        searchRow.Children.Add(search);
+        searchRow.Children.Add(officialPreviewButton);
+        searchControls.Children.Add(searchRow);
         searchControls.Children.Add(adaptationStatus);
         var dialogContentWidth = Math.Clamp(viewport.Width - 96, 240, 660);
         var content = new StackPanel { Spacing = 12, Width = dialogContentWidth };
@@ -172,6 +184,9 @@ public sealed partial class TasksPage
         plugins.Loaded += (_, _) => SizeColumns();
         plugins.SizeChanged += (_, _) => SizeColumns();
         bool installingMas = false;
+        bool officialPreviewRunning = false;
+        MasListing? lastOfficialPreviewCandidate = null;
+        string? lastOfficialPreviewMessage = null;
         MasListing? pendingMasListing = null;
         MasComponents.Package? pendingMasPackage = null;
         bool pendingMasRemoteConfirmation = false;
@@ -352,12 +367,57 @@ public sealed partial class TasksPage
             string.Equals(installed?.Version, decision.InstalledVersion, StringComparison.Ordinal) &&
             string.Equals(listing.Version, target.Version, StringComparison.Ordinal);
 
+        officialPreviewButton.Click += async (_, _) =>
+        {
+            if (!dialogOpen || remote || !IsCurrent() || installingMas || officialPreviewRunning ||
+                pendingMasListing is not null || plugins.SelectedItem is not MasPluginCard card ||
+                card.Candidate is not { FromUpstream: true } candidate || ExactTarget(card) is not null) return;
+            officialPreviewRunning = true;
+            officialPreviewButton.IsEnabled = false;
+            officialPreviewButton.Content = "正在预检…";
+            MasCatalog.OfficialPreflight result;
+            try
+            {
+                result = await MasCatalog.ReadOfficialPreflightAsync(candidate, catalogLifetime.Token);
+            }
+            catch (OperationCanceledException) when (catalogLifetime.IsCancellationRequested)
+            {
+                FailureLog.Write("mas.catalog.official-preflight-cancelled", level: FailureLog.Level.Info);
+                return;
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("mas.catalog.official-preflight", error, level: FailureLog.Level.Info);
+                result = new(MasCatalog.OfficialPreflightState.Rejected);
+            }
+            if (!await DialogHelper.ToUiThreadAsync(window) || !dialogOpen || !IsCurrent()) return;
+            officialPreviewRunning = false;
+            officialPreviewButton.Content = "官方安装预检";
+            if (ReferenceEquals(plugins.SelectedItem, card) && card.Candidate == candidate)
+            {
+                lastOfficialPreviewCandidate = candidate;
+                lastOfficialPreviewMessage = result.State switch
+                {
+                    MasCatalog.OfficialPreflightState.InputReady =>
+                        $"已生成 AUTO-MAS 官方求解输入（保留 {result.Retained} 个已装插件），尚未求解或安装。",
+                    MasCatalog.OfficialPreflightState.SdkMismatch => "所选版本不匹配当前 MAS SDK。",
+                    MasCatalog.OfficialPreflightState.UnknownMetadata => "缺少所选版本的上游 SDK 元数据，未生成求解输入。",
+                    MasCatalog.OfficialPreflightState.RuntimeUnavailable => "当前没有可读取的已验证运行时，未运行上游预检。",
+                    _ => "官方只读预检未通过，未改动已安装组件。",
+                };
+            }
+            ShowMasSelection();
+        };
+
         void ShowMasSelection(bool observeRefresh = true)
         {
             if (pendingMasListing is not null || !IsCurrent()) return;
             var card = plugins.SelectedItem as MasPluginCard;
             var listing = card?.Candidate ?? card?.Listing;
             var target = card is null ? null : ExactTarget(card);
+            var canPreview = !remote && card?.Candidate is { FromUpstream: true } && target is null;
+            officialPreviewButton.Visibility = canPreview ? Visibility.Visible : Visibility.Collapsed;
+            officialPreviewButton.IsEnabled = canPreview && !officialPreviewRunning && !installingMas;
             var status = !remote && listing is not null ? MasComponents.GetDisplayStatus(listing.Package) : null;
             var installed = status?.Installed;
             if (!remote && listing is not null && MasComponents.FindTarget(listing.Package) is not null &&
@@ -394,8 +454,16 @@ public sealed partial class TasksPage
             else if (!remote && card?.Candidate is { FromUpstream: true })
                 prefix.Add(target is null ? "尚未确认所选版本的 SDK 要求。"
                     : "所选版本与随应用验证的安装包一致；上游 SDK 明细暂未读取。");
-            if (card?.Candidate is not null && target is null)
+            if (card?.Candidate is { } selected && target is null)
+            {
                 prefix.Add("所选版本暂无可用的受信安装包。");
+                if (canPreview)
+                {
+                    if (selected == lastOfficialPreviewCandidate && lastOfficialPreviewMessage is not null)
+                        prefix.Add(lastOfficialPreviewMessage);
+                    prefix.Add(MasCatalog.OfficialInstallerGate);
+                }
+            }
             else if (remote && target is not null)
                 prefix.Add(MasRemoteTransport.Enabled
                     ? $"目标按受信清单验证 {target.Version}，不使用主控机安装状态。"

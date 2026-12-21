@@ -1150,6 +1150,13 @@ def test_new_task_catalog_uses_the_visible_dialog_root() -> None:
     require("target.Version, candidate.Version" in mas and "target.PluginId, candidate.UpstreamPluginId" in mas
             and "ExactTarget(card), pendingPackage" in mas,
             "same-version same-identity and confirmation guards are required")
+    official = mas.split("officialPreviewButton.Click +=", 1)[1].split("void ShowMasSelection(", 1)[0]
+    require("ReadOfficialPreflightAsync(" in official and "ReferenceEquals(plugins.SelectedItem, card)" in official
+            and "card.Candidate == candidate" in official and "remote || !IsCurrent()" in official,
+            "official preview must be explicit, local, and scoped to the same candidate")
+    require("InstallMasAsync(" not in official and "IsPrimaryButtonEnabled" not in official
+            and "FindReadyForActionAsync(" not in official,
+            "official preview must not grant installation or execution")
 
 
 

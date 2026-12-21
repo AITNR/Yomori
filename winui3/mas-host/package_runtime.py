@@ -80,7 +80,9 @@ RUNTIME_CACHE_RUNTIME_FIELDS = {
 }
 RUNTIME_BASE_PATTERNS = ('python.exe', '*.dll', 'LICENSE.txt')
 RUNTIME_LIB_IGNORED = {'site-packages', 'test', 'idlelib', 'ensurepip'}
-RUNTIME_MAS_FILES = ('LICENSE', 'pyproject.toml', 'uv.lock', 'interface.json')
+# T06 reads the pinned SDK's static identity; no additional executable content.
+RUNTIME_MAS_FILES = ('LICENSE', 'pyproject.toml', 'uv.lock', 'interface.json',
+                     'plugins/auto_mas_core/pyproject.toml')
 RUNTIME_REQUIREMENTS = 'requirements-runtime.txt'
 RUNTIME_MAS_TREES = (
     ('app', 'app'),

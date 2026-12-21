@@ -296,6 +296,9 @@ jobs:
           $env:PYTHONUTF8 = '1'
           $env:PYTHONPATH = (Resolve-Path upstream/mas).Path
           python -B winui3/mas-host/tests/upstream_catalog_check.py
+          if ($LASTEXITCODE -ne 0) { throw '上游市场回归失败' }
+          python -B winui3/mas-host/tests/official_install_preflight_check.py
+          if ($LASTEXITCODE -ne 0) { throw '官方只读预检回归失败' }
       - name: 原版 Worker 握手与 BetterGI 类型校验
         if: steps.probe.outputs.hit != 'true'
         timeout-minutes: 3

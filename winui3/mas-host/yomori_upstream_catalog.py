@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
@@ -67,6 +68,11 @@ def main() -> None:
     if len(payload) > _MAX_BYTES:
         raise ValueError("market metadata exceeds the byte limit")
     data = json.loads(payload)
+    if isinstance(data, dict) and data.get("mode") == "official_install_preflight":
+        from yomori_official_preflight import preview
+        json.dump(preview(data, Path(__file__).resolve().parent), sys.stdout,
+                  ensure_ascii=True, separators=(",", ":"))
+        return
     if not isinstance(data["rows"], list) or len(data["rows"]) > 500:
         raise ValueError("invalid market row count")
     json.dump(evaluate(data), sys.stdout, ensure_ascii=True, separators=(",", ":"))

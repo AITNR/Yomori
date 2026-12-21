@@ -80,6 +80,7 @@ def _fixture(root):
         'app/.git/config': b'git',
         'app/.venv/ignored.py': b'venv',
         'res/data.txt': b'data',
+        'plugins/auto_mas_core/pyproject.toml': '[project]\nname = "auto-mas-core"\nversion = "0.1.0"\n',
         'plugins/auto_mas_core/src/sdk.py': b'sdk',
         'plugins/auto_mas_core/src/__pycache__/ignored.pyc': b'cache',
     }.items():

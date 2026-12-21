@@ -373,6 +373,32 @@ with tempfile.TemporaryDirectory(prefix='MAS 验证 ') as scratch:
         assert archive.testzip() is None, 'mas-runtime'
         safe_extract(archive, home, 'mas-runtime')
     verify_tree_sha256(home, manifest['runtime']['tree_sha256'], 'mas-runtime')
+
+    # Exercise only the official input constructor against the real verified
+    # archive. The fixture has metadata only, with no code to import or run.
+    sdk = manifest['runtime']['sdk']
+    preview_request = {
+        'mode': 'official_install_preflight', 'sdk': sdk,
+        'candidate': {
+            'package': 'auto-mas-preflight-fixture', 'id': 'preflight_fixture',
+            'version': '1.0.0', 'requiresDist': [f'auto-mas-core=={sdk}'],
+        },
+        'installed': [
+            {'package': name, 'id': entry['plugin_id'], 'version': entry['version'],
+             'requiresDist': entry['dependencies']}
+            for name, entry in manifest['plugins'].items()
+        ],
+    }
+    preview_output = subprocess.check_output(
+        [home / 'python.exe', '-I', '-B', '-X', 'utf8', home / 'yomori_upstream_catalog.py'],
+        input=json.dumps(preview_request).encode('utf8'), cwd=home, timeout=25,
+    )
+    assert json.loads(preview_output) == {
+        'state': 'input_ready', 'package': 'auto-mas-preflight-fixture', 'id': 'preflight_fixture',
+        'version': '1.0.0', 'sdk': sdk, 'retained': len(manifest['plugins']),
+    }, preview_output
+    verify_tree_sha256(home, manifest['runtime']['tree_sha256'], 'mas-runtime after official read-only preview')
+    print('Relocated official T06 preflight passed without writing or installing', flush=True)
     policy_runtime = home / 'admin_policy.json'
     assert policy_runtime.is_file(), 'mas-runtime missing admin_policy.json'
     assert policy_runtime.read_bytes() == POLICY_PATH.read_bytes(), \
