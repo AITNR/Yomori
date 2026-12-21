@@ -1047,7 +1047,28 @@ internal static partial class MasCommunity
         {
             using var connect = CancellationTokenSource.CreateLinkedTokenSource(token);
             connect.CancelAfter(TimeSpan.FromSeconds(60));
-            await pipe.WaitForConnectionAsync(connect.Token).ConfigureAwait(false);
+            var connectTask = pipe.WaitForConnectionAsync(connect.Token);
+            var exitTask = process.WaitForExitAsync(token);
+            var completed = await Task.WhenAny(connectTask, exitTask).ConfigureAwait(false);
+            if (completed == exitTask && !pipe.IsConnected)
+            {
+                token.ThrowIfCancellationRequested();
+                connect.Cancel();
+                var details = await WaitWorkerErrorAsync(process, stdout, stderr, token).ConfigureAwait(false);
+                FailureLog.Write("mas.community.worker-connect-exited",
+                    new InvalidDataException(details), level: FailureLog.Level.Warning, coalesce: true);
+                throw new InvalidDataException("读取插件声明失败：" + details);
+            }
+            try
+            {
+                await connectTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException error) when (!token.IsCancellationRequested)
+            {
+                FailureLog.Write("mas.community.worker-connect-timeout", error,
+                    level: FailureLog.Level.Warning, coalesce: true);
+                throw new InvalidDataException("读取插件声明失败：MAS Worker 未在时限内连接到宿主。", error);
+            }
             verify_connected_process(pipe);
             var tokenText = Guid.NewGuid().ToString("N");
             await WriteHostFrameAsync(pipe, new JsonObject
@@ -1116,6 +1137,12 @@ internal static partial class MasCommunity
                     FailureLog.Write("mas.community.worker-eof", error, level: FailureLog.Level.Warning);
                     var details = await WaitWorkerErrorAsync(process, stdout, stderr, token).ConfigureAwait(false);
                     throw new InvalidDataException("读取插件声明失败：" + details, error);
+                }
+                catch (OperationCanceledException error) when (!token.IsCancellationRequested)
+                {
+                    FailureLog.Write("mas.community.worker-schema-timeout", error,
+                        level: FailureLog.Level.Warning, coalesce: true);
+                    throw new InvalidDataException("读取插件声明失败：MAS Worker 未在时限内返回配置声明。", error);
                 }
                 var type = (string?)frame["type"] ?? string.Empty;
                 if (type == "host_schema")

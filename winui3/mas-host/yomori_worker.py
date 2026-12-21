@@ -154,22 +154,130 @@ def parse_options(args):
     return options
 
 
-def limited_child(pipe, extra):
-    # Only the linked, non-elevated token of this same interactive account is allowed.
+def _process_session_id(pid):
+    kernel32 = ct.WinDLL('kernel32', use_last_error=True)
+    kernel32.ProcessIdToSessionId.argtypes = [wt.DWORD, ct.POINTER(wt.DWORD)]
+    kernel32.ProcessIdToSessionId.restype = wt.BOOL
+    session = wt.DWORD()
+    if not kernel32.ProcessIdToSessionId(pid, ct.byref(session)):
+        return 0
+    return int(session.value)
+
+
+def _ordinary_primary_token():
+    """Return a primary token of this account's ordinary desktop process.
+
+    TokenLinkedToken on an elevated split token yields an identification-level
+    impersonation token, which CreateProcessWithTokenW rejects. Use the shell
+    process of the same interactive session first, then any other ordinary
+    same-user process in that session, and duplicate it as a primary token.
+    """
     import win32api
     import win32con
     import win32security
+    import win32process
+    adv = ct.WinDLL('advapi32', use_last_error=True)
+    adv.GetTokenInformation.argtypes = [
+        wt.HANDLE, ct.c_int, ct.c_void_p, wt.DWORD, ct.POINTER(wt.DWORD)]
+    adv.GetTokenInformation.restype = wt.BOOL
+    adv.DuplicateTokenEx.argtypes = [
+        wt.HANDLE, wt.DWORD, ct.c_void_p, ct.c_int, ct.c_int, ct.POINTER(wt.HANDLE)]
+    adv.DuplicateTokenEx.restype = wt.BOOL
+    user32 = ct.WinDLL('user32', use_last_error=True)
+    user32.GetShellWindow.restype = wt.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ct.POINTER(wt.DWORD)]
+
+    def token_u32(token, information_class):
+        value = wt.DWORD()
+        returned = wt.DWORD()
+        handle = token.value if isinstance(token, ct.c_void_p) else int(token)
+        if not adv.GetTokenInformation(
+                wt.HANDLE(handle), information_class, ct.byref(value), 4, ct.byref(returned)) \
+                or returned.value != 4:
+            return None
+        return int(value.value)
+
+    def token_sid(token):
+        sid, _attributes = win32security.GetTokenInformation(token, win32security.TokenUser)
+        return win32security.ConvertSidToStringSid(sid)
+
+    current = win32security.OpenProcessToken(
+        win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+    try:
+        current_sid = token_sid(current)
+    finally:
+        win32api.CloseHandle(int(current))
+    current_session = _process_session_id(os.getpid())
+    if current_session <= 0:
+        raise RuntimeError('limited_child: 无法确认当前登录会话（WinError 1312）')
+    candidates = []
+    shell = user32.GetShellWindow()
+    if shell:
+        shell_pid = wt.DWORD()
+        if user32.GetWindowThreadProcessId(shell, ct.byref(shell_pid)) and shell_pid.value > 4:
+            candidates.append(int(shell_pid.value))
+    candidates.extend(win32process.EnumProcesses())
+    seen = set()
+    for pid in candidates:
+        if pid <= 4 or pid == os.getpid() or pid in seen:
+            continue
+        seen.add(pid)
+        if _process_session_id(pid) != current_session:
+            continue
+        process = None
+        token = None
+        duplicate = wt.HANDLE()
+        try:
+            process = win32api.OpenProcess(
+                win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            token = win32security.OpenProcessToken(
+                process, win32con.TOKEN_QUERY | win32con.TOKEN_DUPLICATE)
+            if token_sid(token) != current_sid:
+                continue
+            if token_u32(token, 20) != 0 or token_u32(token, 8) != 1:
+                continue
+            if not adv.DuplicateTokenEx(
+                    wt.HANDLE(int(token)), win32con.TOKEN_ALL_ACCESS, None,
+                    win32security.SecurityImpersonation, win32security.TokenPrimary,
+                    ct.byref(duplicate)):
+                duplicate = wt.HANDLE()
+                continue
+            if token_u32(duplicate, 20) != 0 or token_u32(duplicate, 8) != 1:
+                win32api.CloseHandle(int(duplicate.value))
+                duplicate = wt.HANDLE()
+                continue
+            result = int(duplicate.value)
+            duplicate = wt.HANDLE()
+            return result
+        except Exception:
+            if duplicate.value:
+                try:
+                    win32api.CloseHandle(int(duplicate.value))
+                except Exception:
+                    pass
+        finally:
+            if token is not None:
+                try:
+                    win32api.CloseHandle(int(token))
+                except Exception:
+                    pass
+            if process is not None:
+                try:
+                    win32api.CloseHandle(int(process))
+                except Exception:
+                    pass
+    raise RuntimeError('limited_child: 当前登录会话没有可用的普通权限令牌（WinError 1312）')
+
+
+def limited_child(pipe, extra):
+    # Only an ordinary primary token of this same interactive account is allowed.
+    import win32api
     import win32job
     import win32event
     import win32process
     if not ct.windll.shell32.IsUserAnAdmin():
         return None
-    token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
-    adv = ct.WinDLL('advapi32', use_last_error=True)
-    linked = wt.HANDLE()
-    returned = wt.DWORD()
-    if not adv.GetTokenInformation(wt.HANDLE(int(token)), 19, ct.byref(linked), ct.sizeof(linked), ct.byref(returned)):
-        raise ct.WinError(ct.get_last_error())
+    token = _ordinary_primary_token()
 
     class Startup(ct.Structure):
         _fields_ = [('cb', wt.DWORD), ('reserved', wt.LPWSTR), ('desktop', wt.LPWSTR),
@@ -179,18 +287,23 @@ def limited_child(pipe, extra):
     class Process(ct.Structure):
         _fields_ = [('process', wt.HANDLE), ('thread', wt.HANDLE), ('pid', wt.DWORD), ('tid', wt.DWORD)]
 
+    adv = ct.WinDLL('advapi32', use_last_error=True)
+    adv.CreateProcessWithTokenW.argtypes = [
+        wt.HANDLE, wt.DWORD, wt.LPCWSTR, wt.LPWSTR, wt.DWORD, ct.c_void_p, wt.LPCWSTR,
+        ct.POINTER(Startup), ct.POINTER(Process)]
+    adv.CreateProcessWithTokenW.restype = wt.BOOL
     si = Startup()
     si.cb = ct.sizeof(si)
     pi = Process()
     args = [sys.executable, '-I', '-B', '-X', 'utf8', '-m', 'yomori_worker', pipe, *extra, '--limited']
     cmd = ct.create_unicode_buffer(subprocess.list2cmdline(args))
-    job = win32job.CreateJobObject(None, None)
+    job = win32job.CreateJobObject(None, '')
     info = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
     info['BasicLimitInformation']['LimitFlags'] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, info)
     try:
-        if not adv.CreateProcessWithTokenW(linked, 0, sys.executable, cmd, 0x08000004, None,
-                                            str(HOME), ct.byref(si), ct.byref(pi)):
+        if not adv.CreateProcessWithTokenW(wt.HANDLE(token), 0, sys.executable, cmd, 0x08000004,
+                                            None, str(HOME), ct.byref(si), ct.byref(pi)):
             raise ct.WinError(ct.get_last_error())
         try:
             win32job.AssignProcessToJobObject(job, pi.process)
@@ -204,7 +317,7 @@ def limited_child(pipe, extra):
             win32api.CloseHandle(pi.thread)
             win32api.CloseHandle(pi.process)
     finally:
-        win32api.CloseHandle(linked.value)
+        win32api.CloseHandle(token)
         job.Close()
 
 
