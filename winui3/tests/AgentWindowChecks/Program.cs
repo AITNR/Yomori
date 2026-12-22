@@ -381,6 +381,67 @@ try
     Require(!uncertainRecovery.TryBegin(2_000, 41), "An uncertain rebind must not enqueue another one");
     uncertainRecovery.ReportFault("device lost", terminal: true);
     Require(uncertainRecovery.TerminalFault && uncertainRecovery.ReportedFault == "device lost", "Terminal recovery failure was lost");
+    {
+        Require(!DirectGpuDesktopWait.SupportsNativeFlags("3.2.20") && DirectGpuDesktopWait.SupportsNativeFlags("3.2.21"),
+            "Desktop-wait native flag version gate drifted");
+        Require(DirectGpuDesktopWait.KindFromFlags(0) == DirectGpuWaitKind.None &&
+            DirectGpuDesktopWait.KindFromFlags(DirectGpuDesktopWait.FlagGpuDesktopWaiting) == DirectGpuWaitKind.Rebuild &&
+            DirectGpuDesktopWait.KindFromFlags(DirectGpuDesktopWait.FlagGpuDesktopWaiting | DirectGpuDesktopWait.FlagGpuSecureDesktop) == DirectGpuWaitKind.SecureDesktop,
+            "Desktop-wait control block flag mapping drifted");
+
+        var wait = new DirectGpuDesktopWait();
+        var secureFlags = DirectGpuDesktopWait.FlagGpuDesktopWaiting | DirectGpuDesktopWait.FlagGpuSecureDesktop;
+        Require(wait.EvaluateNative(true, true, true, secureFlags, true, 1_000, 77, out var entered) == DirectGpuWaitDisposition.Wait &&
+            entered && wait.Active && wait.Kind == DirectGpuWaitKind.SecureDesktop && wait.StatusMessage.Contains("UAC"),
+            "Secure desktop wait did not enter with UAC hint");
+        Require(wait.EvaluateNative(true, true, true, secureFlags, true, 1_200, 77, out var repeated) == DirectGpuWaitDisposition.Wait &&
+            !repeated, "Repeated secure desktop ticks must not spam state transitions");
+        Require(wait.EvaluateNative(true, true, true, DirectGpuDesktopWait.FlagGpuDesktopWaiting, true, 1_500, 77, out var shifted) == DirectGpuWaitDisposition.Wait &&
+            shifted && wait.Kind == DirectGpuWaitKind.Rebuild, "Transition from secure desktop to WGC rebuild was not tracked");
+        wait.MarkProducerReady();
+        Require(wait.Active && wait.WaitingForFirstFrame && !wait.CanPresent(77), "Wait state must reject stale pre-switch sequence");
+        Require(!wait.CompleteOnPresent(2_000, 77, out _, out _) && wait.Active, "Stale frame sequence must not clear desktop wait");
+        Require(wait.CanPresent(78) && wait.CompleteOnPresent(2_350, 78, out var waitedMs, out var waitBaseline) &&
+            waitedMs == 1_350 && waitBaseline == 77 && !wait.Active, "Wait completion did not report elapsed duration and baseline");
+        Require(!wait.CompleteOnPresent(2_400, 79, out _, out _), "Inactive desktop wait completed twice");
+
+        Require(wait.EvaluateNative(true, true, true, secureFlags, true, 3_000, 80, out _) == DirectGpuWaitDisposition.Wait,
+            "Could not re-enter desktop wait");
+        Require(wait.EvaluateNative(true, false, true, secureFlags, true, 9_000, 80, out _) == DirectGpuWaitDisposition.FailOffline &&
+            !wait.Active, "Stale heartbeat during desktop wait must still fail offline");
+        Require(wait.EvaluateNative(true, true, true, 0, nativeFlagsSupported: true, 9_100, 80, out _) == DirectGpuWaitDisposition.FailOffline,
+            "New agent without desktop-wait bit must not be treated as waiting");
+        Require(wait.EvaluateNative(true, true, true, 0, nativeFlagsSupported: false, 9_100, 80, out _) == DirectGpuWaitDisposition.ProbeLegacy,
+            "Legacy agent without desktop-wait bit should probe gpu_direct_status");
+
+        wait.RecordLegacyProbeResult(10_000, isWaiting: true, secureDesktop: true);
+        Require(wait.HasValidLegacyConfirmation(12_499, out var legacyKind) && legacyKind == DirectGpuWaitKind.SecureDesktop &&
+            !wait.HasValidLegacyConfirmation(12_500, out _) && !wait.ShouldProbeLegacy(10_999) && wait.ShouldProbeLegacy(11_000),
+            "Legacy desktop-wait confirmation TTL or probe throttle drifted");
+
+        const string legacyUac = """{"active":true,"fatal":false,"control":"control","sharedTexture":"present:123:a","desktopState":"waiting_desktop","lastError":""}""";
+        Require(binding.TryClassifyTransientDesktopWait("control", legacyUac, out var isSecure) && isSecure,
+            "Legacy waiting_desktop status was not recognized as secure desktop");
+        Require(binding.TryClassifyTransientDesktopWait("control", legacyUac.Replace("waiting_desktop", "waiting_unlock"), out isSecure) && isSecure,
+            "Legacy waiting_unlock status was not recognized as secure desktop");
+        Require(binding.TryClassifyTransientDesktopWait("control", legacyUac.Replace("waiting_desktop", "rebuilding_monitor_changed"), out isSecure) && !isSecure,
+            "Legacy monitor-change rebuild was not recognized");
+        Require(binding.TryClassifyTransientDesktopWait("control", legacyUac.Replace("waiting_desktop", "rebuilding_after_error"), out isSecure) && !isSecure,
+            "Legacy transient capture rebuild was not recognized");
+        foreach (var rejectedWait in new[]
+        {
+            legacyUac.Replace("waiting_desktop", "capturing"),
+            legacyUac.Replace("\"fatal\":false", "\"fatal\":true"),
+            legacyUac.Replace("\"active\":true", "\"active\":false"),
+            legacyUac.Replace("present:123:a", "present:123:other"),
+            legacyUac.Replace("waiting_desktop", "rebuilding_after_error").Replace("\"lastError\":\"\"", "\"lastError\":\"GPU 共享纹理写入超时\""),
+            "not-json",
+        })
+        {
+            Require(!binding.TryClassifyTransientDesktopWait("control", rejectedWait, out _),
+                $"Invalid legacy desktop-wait status accepted: {rejectedWait}");
+        }
+    }
     var replacedBinding = Binding();
     Require(replacedBinding.TryBegin(800, true), "Missing connection replacement test");
     var request = new McpCallFrame { Op = "gpu_read", Width = 1920, Height = 1080, Text = "slot", Key = "binding", ProcessExe = processExe };

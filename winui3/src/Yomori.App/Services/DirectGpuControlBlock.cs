@@ -21,6 +21,8 @@ public sealed unsafe class DirectGpuControlBlock : IDisposable
     public const uint FlagGpuFatalError = 1u << 5;
     public const uint FlagGpuRecovering = 1u << 6;
     public const uint FlagGpuRebindRequired = 1u << 7;
+    public const uint FlagGpuDesktopWaiting = DirectGpuDesktopWait.FlagGpuDesktopWaiting;
+    public const uint FlagGpuSecureDesktop = DirectGpuDesktopWait.FlagGpuSecureDesktop;
 
     private const uint ProducerFlagMask = 0x0000_FFFFu;
     private const uint CtrlManaged = 1u << 16;
@@ -275,6 +277,8 @@ public sealed unsafe class DirectGpuControlBlock : IDisposable
     public bool IsGpuSharedActive => (Flags & FlagGpuSharedActive) != 0;
     public bool IsProducerPaused => (Flags & FlagProducerPaused) != 0;
     public bool HasFatalError => (Flags & FlagGpuFatalError) != 0;
+    public bool IsDesktopWaiting => (Flags & FlagGpuDesktopWaiting) != 0;
+    public bool IsSecureDesktop => (Flags & FlagGpuSecureDesktop) != 0;
 
     public void SetConsumerControl(bool previewActive, int fpsCap)
     {
