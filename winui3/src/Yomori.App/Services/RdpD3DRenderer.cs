@@ -424,6 +424,31 @@ namespace Yomori.Services
             }
         }
 
+        internal bool TryDiscardPendingDirectFrames(out string? error)
+        {
+            lock (_gate)
+            {
+                error = null;
+                var presentation = _directPresentation;
+                if (presentation is null) return true;
+                try
+                {
+                    for (int i = 0; i < 2; i++)
+                    {
+                        if (presentation.TakeReadyTexture() is null) break;
+                        presentation.RejectReadyTexture();
+                    }
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    FailureLog.Write("direct-presentation.discard-pending-frames", ex, _diagnosticChannelId);
+                    error = ex.Message;
+                    return false;
+                }
+            }
+        }
+
         internal unsafe bool TryPresentDirect(DirectBgraSpanConsumer? warmup, out string? error, RdpPreviewStallTap? stall = null)
         {
             lock (_gate)

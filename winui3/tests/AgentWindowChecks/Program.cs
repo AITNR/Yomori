@@ -404,8 +404,9 @@ try
         Require(wait.EvaluateNative(true, true, true, DirectGpuDesktopWait.FlagGpuDesktopWaiting, true, 1_500, 77, out var shifted) == DirectGpuWaitDisposition.Wait &&
             shifted && wait.Kind == DirectGpuWaitKind.Rebuild, "Transition from secure desktop to WGC rebuild was not tracked");
         wait.MarkProducerReady();
-        Require(wait.Active && wait.WaitingForFirstFrame, "Wait state cleared before the first post-UAC frame presented");
-        Require(wait.CompleteOnPresent(2_350, 78, out var waitedMs, out var waitBaseline) &&
+        Require(wait.Active && wait.WaitingForFirstFrame && !wait.CanPresent(77), "Wait state must reject stale pre-switch sequence");
+        Require(!wait.CompleteOnPresent(2_000, 77, out _, out _) && wait.Active, "Stale frame sequence must not clear desktop wait");
+        Require(wait.CanPresent(78) && wait.CompleteOnPresent(2_350, 78, out var waitedMs, out var waitBaseline) &&
             waitedMs == 1_350 && waitBaseline == 77 && !wait.Active, "Wait completion did not report elapsed duration and baseline");
         Require(!wait.CompleteOnPresent(2_400, 79, out _, out _), "Inactive desktop wait completed twice");
 

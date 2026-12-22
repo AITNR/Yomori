@@ -991,6 +991,11 @@ public sealed class DirectGpuBridge : IDisposable
             {
                 if (ObserveDesktopWaitOnUi(ctrl, flags, heartbeatFresh, nowTick))
                 {
+                    if (!renderer.TryDiscardPendingDirectFrames(out var discardError))
+                    {
+                        FailFatal(renderer, "present-failed", $"Composition Swapchain 直呈失败：{discardError}");
+                        return DirectTickOutcome.Fatal;
+                    }
                     return DirectTickOutcome.Starting;
                 }
                 FailFatal(renderer, "publisher-offline", $"副会话显存代理离线或心跳超时（online={ctrl.ProducerOnline}, gpuActive={ctrl.IsGpuSharedActive}）");
@@ -1008,6 +1013,8 @@ public sealed class DirectGpuBridge : IDisposable
         }
 
         string? desktopWaitStatus = null;
+        bool waitForFreshDesktopFrame = false;
+        var publishedSeq = ctrl.PublishedSeq;
         lock (_gate)
         {
             _legacyDesktopWaitProbe = null;
@@ -1015,10 +1022,13 @@ public sealed class DirectGpuBridge : IDisposable
             {
                 _desktopWait.MarkProducerReady();
                 desktopWaitStatus = _desktopWait.StatusMessage;
+                waitForFreshDesktopFrame = !_desktopWait.CanPresent(publishedSeq);
             }
         }
         if (desktopWaitStatus is not null)
             Volatile.Write(ref _statusMessage, desktopWaitStatus);
+        if (waitForFreshDesktopFrame)
+            return DirectTickOutcome.Starting;
 
         DirectBgraSpanConsumer? warmup = null;
         int nonBlack = -1;
@@ -1059,17 +1069,18 @@ public sealed class DirectGpuBridge : IDisposable
 
         stall?.NoteDirectPresent();
         _hasPresented = true;
+        var presentedSeq = Math.Max(publishedSeq, ctrl.PublishedSeq);
         bool desktopWaitCompleted;
         long desktopWaitMs;
         ulong desktopWaitSeq;
         lock (_gate)
         {
-            desktopWaitCompleted = _desktopWait.CompleteOnPresent(nowTick, ctrl.PublishedSeq, out desktopWaitMs, out desktopWaitSeq);
+            desktopWaitCompleted = _desktopWait.CompleteOnPresent(nowTick, presentedSeq, out desktopWaitMs, out desktopWaitSeq);
         }
         if (desktopWaitCompleted)
         {
             Volatile.Write(ref _statusMessage, "显存直传已就绪");
-            _log?.Invoke($"[direct-gpu] 远端交互桌面已恢复，显存直传重新出帧（耗时={desktopWaitMs}ms，seq={desktopWaitSeq}->{ctrl.PublishedSeq}）。");
+            _log?.Invoke($"[direct-gpu] 远端交互桌面已恢复，显存直传重新出帧（耗时={desktopWaitMs}ms，seq={desktopWaitSeq}->{presentedSeq}）。");
         }
         if (recovery is not null)
         {

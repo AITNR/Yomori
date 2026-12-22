@@ -125,9 +125,11 @@ internal sealed class DirectGpuDesktopWait
         _nextLegacyProbeAt = 0;
     }
 
+    public bool CanPresent(ulong sequence) => !Active || sequence > BaselineSequence;
+
     public bool CompleteOnPresent(long now, ulong sequence, out long elapsedMs, out ulong baselineSequence)
     {
-        if (!Active)
+        if (!Active || sequence <= BaselineSequence)
         {
             elapsedMs = 0;
             baselineSequence = 0;
@@ -135,7 +137,6 @@ internal sealed class DirectGpuDesktopWait
         }
         elapsedMs = Math.Max(0, now - StartedAt);
         baselineSequence = BaselineSequence;
-        _ = sequence;
         Reset();
         return true;
     }
