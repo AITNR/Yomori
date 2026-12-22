@@ -71,6 +71,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("RDP probes distinguish missing files from unreadable data and TCP query failure", TestRdpProbeReadFailures),
     ("TaskConfig.Clone detaches listeners and deep copies subtasks", () => { TestTaskConfigClone(); return Task.CompletedTask; }),
     ("Unconfigured catalog tasks survive reload and do not start a channel", () => { TestCatalogTaskPlanning(); return Task.CompletedTask; }),
+    ("Legacy MAS tasks fail once locally and the queue continues", TestLegacyMasRunnerCompatibility),
     ("Client modes preserve legacy routing and recognize direct_gpu", () => { TestClientModes(); return Task.CompletedTask; }),
     ("Script MCP catalog, direct transfer, import, save and undo", YomoriMcpServer.CheckAsync),
     ("MCP browse scope, summaries and stale cursors", McpBrowseChecks.Run),
@@ -1194,6 +1195,86 @@ static void TestCatalogTaskPlanning()
     task.ScriptPath = @"C:\Scripts\BetterGI.exe";
     var readyPlan = RdpChannelPlanner.Plan(tasks, new[] { channel }, rdpEnabled: true);
     Assert(readyPlan.ToLaunch.Single().Tasks.SequenceEqual(tasks), "binding the entry restores queue order and finish");
+
+    var legacyFinish = new TaskConfig
+    {
+        Name = "旧收尾",
+        Enabled = false,
+        TaskKind = TaskKinds.Finish,
+        MasPlugin = "legacy-plugin",
+        ChannelId = channel.Id,
+    };
+    var legacyFinishPlan = RdpChannelPlanner.Plan(new[] { legacyFinish }, new[] { channel }, rdpEnabled: true);
+    Assert(legacyFinishPlan.ToLaunch.Single().Tasks.SequenceEqual(new[] { legacyFinish }),
+        "unsanitized disabled finish legacy task still reaches the preflight plan");
+    Assert(RdpChannelPlanner.Plan(new[] { legacyFinish }, null, rdpEnabled: false)
+            .LocalTasks.SequenceEqual(new[] { legacyFinish }),
+        "unsanitized disabled finish legacy task still reaches local execution");
+}
+
+static async Task TestLegacyMasRunnerCompatibility()
+{
+    using var fixture = new RunnerFixture();
+    var enabledLegacy = new TaskConfig
+    {
+        Name = "旧插件脚本",
+        Enabled = true,
+        MasPlugin = "legacy-plugin",
+        MasCommunityHash = "legacy-community-hash",
+        MasProfileJson = "legacy-ciphertext",
+        ScriptPath = Path.Combine(fixture.Path, "legacy.cmd"),
+        Order = 1,
+    };
+    var disabledFinishLegacy = new TaskConfig
+    {
+        Name = "停用态收尾旧插件",
+        Enabled = false,
+        TaskKind = TaskKinds.Finish,
+        MasPlugin = "legacy-plugin-finish",
+        MasProfileJson = "legacy-ciphertext-finish",
+        Order = 2,
+    };
+    var ordinaryWait = new TaskConfig
+    {
+        Name = "普通等待",
+        Enabled = true,
+        TaskKind = TaskKinds.Wait,
+        WaitSeconds = 0,
+        Order = 3,
+    };
+    var runner = fixture.CreateRunner(new[] { enabledLegacy, disabledFinishLegacy, ordinaryWait });
+    var completed = new List<TaskCompletedInfo>();
+    var finishedCount = 0;
+    runner.TaskCompleted += (_, info) =>
+    {
+        lock (completed) completed.Add(info);
+    };
+    runner.Finished += (_, _) => Interlocked.Increment(ref finishedCount);
+
+    await runner.RunAsync().WaitAsync(TimeSpan.FromSeconds(15));
+
+    Assert(finishedCount == 1, "runner settles the batch once");
+    List<TaskCompletedInfo> snapshot;
+    lock (completed) snapshot = completed.ToList();
+    Equal(3, snapshot.Count, "runner reports each effective task once");
+    var firstLegacy = snapshot.Where(info => info.Name == enabledLegacy.Name).ToList();
+    Equal(1, firstLegacy.Count, "enabled legacy task completes once");
+    Assert(firstLegacy[0].IsAbnormal &&
+           firstLegacy[0].Status == TaskCompatibilityGuard.ReasonFor(enabledLegacy),
+        "enabled legacy task fails with the shared compatibility reason");
+    var finishLegacy = snapshot.Where(info => info.Name == disabledFinishLegacy.Name).ToList();
+    Equal(1, finishLegacy.Count, "disabled finish legacy task is not silently skipped");
+    Assert(finishLegacy[0].IsAbnormal &&
+           finishLegacy[0].Status == TaskCompatibilityGuard.ReasonFor(disabledFinishLegacy),
+        "disabled finish legacy task fails with the shared compatibility reason");
+    var wait = snapshot.Where(info => info.Name == ordinaryWait.Name).ToList();
+    Equal(1, wait.Count, "ordinary task completes once");
+    Assert(!wait[0].IsAbnormal, "ordinary task continues after legacy task failures");
+    Assert(enabledLegacy.MasPlugin == "legacy-plugin" && enabledLegacy.MasProfileJson == "legacy-ciphertext" &&
+           disabledFinishLegacy.MasPlugin == "legacy-plugin-finish" &&
+           disabledFinishLegacy.MasProfileJson == "legacy-ciphertext-finish" &&
+           !disabledFinishLegacy.Enabled && disabledFinishLegacy.TaskKind == TaskKinds.Finish,
+        "runner compatibility rejection leaves legacy task fields and enabled state untouched");
 }
 
 static async Task TestRunAsyncIsIdempotent()

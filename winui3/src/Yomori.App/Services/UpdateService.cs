@@ -919,7 +919,7 @@ public static class UpdateService
 
     /// <summary>
     /// 应用安装包只认 <c>Yomori-&lt;版本&gt;-setup.exe</c>；正式/测试 Release 还可能附带
-    /// MAS 组件 ZIP，不能用宽泛的 <c>*.zip</c> / <c>*-setup.exe</c> 规则把组件误当成应用更新包。
+    /// 其他附件，不能用宽泛的 <c>*.zip</c> / <c>*-setup.exe</c> 规则把附件误当成应用更新包。
     /// </summary>
     private static bool IsAppSetupAssetName(string name) =>
         System.Text.RegularExpressions.Regex.IsMatch(

@@ -146,19 +146,9 @@ public sealed class TaskDefinition
     {
         Id = string.IsNullOrWhiteSpace(Id) ? Guid.NewGuid().ToString("N") : Id.Trim();
         Task ??= new TaskConfig();
-        EnsureEncrypted(Task);
         LegacyId = string.IsNullOrWhiteSpace(LegacyId) ? null : LegacyId.Trim();
         if (Version < 0)
             throw new InvalidDataException("任务定义版本不能为负数；未覆盖原文件。");
-    }
-
-    private static void EnsureEncrypted(TaskConfig task)
-    {
-        var profile = task.MasProfileJson;
-        if (string.IsNullOrWhiteSpace(profile)) return;
-        var trimmed = profile.Trim();
-        if (trimmed.StartsWith('{') || trimmed.StartsWith('['))
-            task.SetMasProfileJson(trimmed);
     }
 }
 

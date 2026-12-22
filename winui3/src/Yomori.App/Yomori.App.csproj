@@ -138,10 +138,4 @@
     <None Update="Services\TaskLogGpu\LICENSE-Unicode.txt" TargetPath="LICENSE-Unicode.txt" CopyToPublishDirectory="PreserveNewest" />
     <None Update="Services\TaskLogGpu\LICENSE-Silk.NET.txt" TargetPath="LICENSE-Silk.NET.txt" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
-  <ItemGroup Condition="Exists('mas-components.json')">
-    <EmbeddedResource Include="mas-components.json" LogicalName="Yomori.MasComponents" />
-  </ItemGroup>
-  <ItemGroup>
-    <EmbeddedResource Include="..\..\mas-host\admin_policy.json" LogicalName="Yomori.MasAdminPolicy" />
-  </ItemGroup>
 </Project>

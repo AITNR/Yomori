@@ -1153,4 +1153,154 @@ var claimedAt = new DateTimeOffset(2026, 12, 28, 8, 0, 0, TimeSpan.FromHours(8))
     }
 }
 
+// 旧 MAS 兼容：只按三个兼容字段判定，原值、顺序、通道和启用状态在保存/加载/复制后保持。
+{
+    var directory = NewTempDir("legacy-mas-compat");
+    try
+    {
+        var path = Path.Combine(directory, "daily_orchestration.v2.json");
+        var store = new CalendarStore(path);
+        const string plugin = "auto-mas-legacy-adapter";
+        const string hash = "legacy-community-hash";
+        const string profile = "  opaque-DPAPI-ciphertext-旧任务  ";
+        var legacy = new TaskConfig
+        {
+            Name = "旧插件任务",
+            Enabled = false,
+            MasPlugin = plugin,
+            MasCommunityHash = hash,
+            MasProfileJson = profile,
+            ChannelId = "remote-channel",
+            Order = 4,
+            ScopeOrder = 2,
+            ScriptPath = @"C:\Tools\AUTO-MAS.exe",
+        };
+        var ordinaryAutoMas = new TaskConfig
+        {
+            Name = "普通 AUTO-MAS 脚本",
+            Enabled = true,
+            ScriptPath = @"C:\Tools\AUTO-MAS.exe",
+            ChannelId = "remote-channel",
+            Order = 5,
+        };
+
+        Check(TaskCompatibilityGuard.IsLegacyMasTask(legacy), "三个兼容字段非空时识别为旧任务");
+        Check(!TaskCompatibilityGuard.IsLegacyMasTask(ordinaryAutoMas),
+            "普通 AUTO-MAS.exe 任务不按名称或路径猜测为旧任务");
+        Check(TaskCompatibilityGuard.IsLegacyMasTask(new TaskConfig { MasCommunityHash = "h" }) &&
+              TaskCompatibilityGuard.IsLegacyMasTask(new TaskConfig { MasProfileJson = "p" }) &&
+              TaskCompatibilityGuard.IsLegacyMasTask(new TaskConfig { MasPlugin = "   " }) &&
+              !TaskCompatibilityGuard.IsLegacyMasTask(new TaskConfig { MasPlugin = "" }),
+            "旧任务判定只看三个兼容字段，空白原值仍按非空旧字段处理");
+        Check(!TaskCompatibilityGuard.ReasonFor(legacy).Contains(profile, StringComparison.Ordinal) &&
+              !TaskCompatibilityGuard.ReasonFor(legacy).Contains(plugin, StringComparison.Ordinal) &&
+              TaskCompatibilityGuard.ReasonFor(legacy).Contains("已移除的 MAS 功能", StringComparison.Ordinal),
+            "通用拒绝原因只包含任务名，不泄露兼容字段正文");
+
+        var clone = legacy.Clone();
+        clone.Sanitize(1);
+        Check(clone.MasPlugin == plugin && clone.MasCommunityHash == hash &&
+              clone.MasProfileJson == profile && clone.Order == 4 && clone.ScopeOrder == 2 &&
+              clone.ChannelId == "remote-channel" && !clone.Enabled && clone.IsLegacyMasTask,
+            "克隆与 Sanitize 逐字保留旧任务兼容字段、顺序、通道和启用状态");
+
+        var document = new CalendarDocument
+        {
+            Library =
+            {
+                new TaskDefinition { Id = "legacy-task", Task = legacy.Clone(), Version = 3 },
+                new TaskDefinition { Id = "ordinary-task", Task = ordinaryAutoMas.Clone(), Version = 1 },
+            },
+            Daily =
+            {
+                Slot("legacy-slot", "08:00",
+                    MakeQueue("remote-channel", "legacy-task", "ordinary-task")),
+            },
+        };
+        Check(store.Save(document, 0), "保存含旧任务的任务库与排期");
+        var reloaded = new CalendarStore(path).Read();
+        var savedLegacy = reloaded.Library.Single(item => item.Id == "legacy-task");
+        Check(savedLegacy.Task.MasPlugin == plugin && savedLegacy.Task.MasCommunityHash == hash &&
+              savedLegacy.Task.MasProfileJson == profile && savedLegacy.Task.Order == 4 &&
+              savedLegacy.Task.ScopeOrder == 2 && savedLegacy.Task.ChannelId == "remote-channel" &&
+              !savedLegacy.Task.Enabled && savedLegacy.Version == 3,
+            "保存并重新加载后逐字保留旧任务兼容字段、顺序、通道和启用状态");
+        Check(reloaded.Library.Select(item => item.Id).SequenceEqual(new[] { "legacy-task", "ordinary-task" }) &&
+              reloaded.Daily[0].Queues[0].Entries.Select(entry => entry.TaskId)
+                  .SequenceEqual(new[] { "legacy-task", "ordinary-task" }),
+            "旧任务在任务库与日历引用中的顺序保持原值");
+
+        Check(TaskCompatibilityGuard.FirstEnabledIssue(new[] { savedLegacy.Task, ordinaryAutoMas }) is null,
+            "停用的旧任务不阻止同批普通任务");
+        var enabledLegacy = savedLegacy.Task.Clone();
+        enabledLegacy.Enabled = true;
+        enabledLegacy.McpTaskId = "mcp-legacy";
+        var issue = TaskCompatibilityGuard.FirstEnabledIssue(new[] { ordinaryAutoMas, enabledLegacy });
+        Check(issue is { TaskId: "mcp-legacy" } &&
+              issue.Reason == TaskCompatibilityGuard.ReasonFor(enabledLegacy) &&
+              !issue.Reason.Contains(profile, StringComparison.Ordinal),
+            "批次检查返回启用的旧任务稳定 ID 和通用原因，不携带配置正文");
+
+        var disabledFinishLegacy = savedLegacy.Task.Clone();
+        disabledFinishLegacy.Enabled = false;
+        disabledFinishLegacy.TaskKind = TaskKinds.Finish;
+        disabledFinishLegacy.McpTaskId = "mcp-legacy-finish";
+        var ordinaryDisabledFinish = new TaskConfig
+        {
+            Name = "停用普通收尾",
+            Enabled = false,
+            TaskKind = TaskKinds.Finish,
+        };
+        Check(TaskCompatibilityGuard.IsEffectivelyEnabled(disabledFinishLegacy) &&
+              TaskCompatibilityGuard.IsEffectivelyEnabled(ordinaryDisabledFinish) &&
+              !TaskCompatibilityGuard.IsEffectivelyEnabled(savedLegacy.Task),
+            "未清理的停用收尾任务沿用恒启用语义，普通停用脚本保持停用");
+        var finishIssue = TaskCompatibilityGuard.FirstEnabledIssue(
+            new[] { ordinaryAutoMas, disabledFinishLegacy });
+        Check(finishIssue is { TaskId: "mcp-legacy-finish" } &&
+              finishIssue.Reason == TaskCompatibilityGuard.ReasonFor(disabledFinishLegacy) &&
+              TaskCompatibilityGuard.EnabledIssues(new[] { disabledFinishLegacy }).Count == 1 &&
+              TaskCompatibilityGuard.HasRunnableOrBlockedTask(new[] { disabledFinishLegacy }),
+            "未清理的停用收尾旧任务在批次检查中仍被识别，不会静默跳过");
+        var ordinaryDisabledScript = new TaskConfig
+        {
+            Name = "停用普通脚本",
+            Enabled = false,
+            ScriptPath = "ordinary.exe",
+        };
+        Check(!TaskCompatibilityGuard.IsEffectivelyEnabled(ordinaryDisabledScript) &&
+              TaskCompatibilityGuard.FirstEnabledIssue(new[] { ordinaryDisabledScript, ordinaryAutoMas }) is null &&
+              TaskCompatibilityGuard.HasRunnableOrBlockedTask(new[] { ordinaryAutoMas }),
+            "普通停用脚本仍保持停用且不阻断普通任务");
+
+        var session = new TaskLibrarySession(store);
+        session.Select("legacy-task");
+        Check(session.Draft is { Enabled: false } &&
+              session.Draft.MasPlugin == plugin && session.Draft.MasCommunityHash == hash &&
+              session.Draft.MasProfileJson == profile && session.Draft.IsLegacyMasTask,
+            "任务库加载旧任务时保留原启用状态和兼容字段");
+        session.Duplicate();
+        Check(session.IsNew && session.Draft is { Enabled: false } &&
+              session.Draft.MasPlugin == plugin && session.Draft.MasCommunityHash == hash &&
+              session.Draft.MasProfileJson == profile && session.Draft.Name == "旧插件任务（副本）",
+            "复制旧任务得到停用副本并保留兼容字段");
+        session.Save();
+        var duplicateId = session.SelectedId;
+        var savedDuplicate = new CalendarStore(path).Read().Library.Single(item => item.Id == duplicateId);
+        Check(!savedDuplicate.Task.Enabled && savedDuplicate.Task.MasPlugin == plugin &&
+              savedDuplicate.Task.MasCommunityHash == hash && savedDuplicate.Task.MasProfileJson == profile &&
+              new CalendarStore(path).Read().Library.Single(item => item.Id == "legacy-task").Task.MasProfileJson == profile,
+            "旧任务副本保存后仍停用且兼容字段不变，原任务不受影响");
+
+        session.Select("ordinary-task");
+        session.Duplicate();
+        Check(session.Draft is { Enabled: true } && !session.Draft.IsLegacyMasTask,
+            "复制普通任务仍按原行为启用");
+    }
+    finally
+    {
+        DeleteTempDir(directory);
+    }
+}
+
 Console.WriteLine($"全部通过：{assertions} 项回归检查");

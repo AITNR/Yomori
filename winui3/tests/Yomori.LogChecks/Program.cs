@@ -34,14 +34,12 @@ var tests = new (string Name, Action Run)[]
         () => TestAgentSessionReplacement(failureLogs.Path).GetAwaiter().GetResult()),
     ("Model-confirmed screenshot requests keep their live command and connection",
         () => TestModelLogErrorCapture().GetAwaiter().GetResult()),
-    ("Remote MAS dispatch syncs declared service plugin assets", TestRemoteMasAssets),
-    ("Remote MAS dispatch validates compatibility and rejects refreshed manifests before transfer",
-        () => TestRemoteMasDispatchManifestValidation().GetAwaiter().GetResult()),
-    ("MAS admin dispatch requires executor capability 4",
-        () => TestMasAdminExecutorCapability().GetAwaiter().GetResult()),
-    ("MAS component transport checks",
-        () => RunMasComponentTransportChecksAsync().GetAwaiter().GetResult()),
-    ("MAS settlement requires every participating account to finish", TestMasSettlement),
+    ("Legacy MAS tasks keep ordinary protocol and relative mouse",
+        TestLegacyMasProtocolCompatibility),
+    ("Legacy MAS tasks are rejected by the file bridge before dispatch",
+        TestLegacyMasFileBridgeRejection),
+    ("Legacy MAS tasks are rejected by the session gateway before dispatch",
+        () => TestLegacyMasGatewayRejection().GetAwaiter().GetResult()),
     ("Agent listener startup isolates credential and log callback faults", () => TestAgentManagerStartup(failureLogs.Path)),
     ("Agent gateway continues processing after a statistics sink failure",
         () => TestAgentGatewaySinkFailure(failureLogs.Path).GetAwaiter().GetResult()),
@@ -102,9 +100,6 @@ if (failures.Count > 0)
 }
 
 return 0;
-
-static async Task RunMasComponentTransportChecksAsync() =>
-    await MasComponentTransportChecks.RunAsync();
 
 static int WriteSyntheticLog(string[] args)
 {
@@ -1726,426 +1721,209 @@ static async Task TestModelLogErrorCapture()
     }
 }
 
-static void TestRemoteMasAssets()
+static void TestLegacyMasProtocolCompatibility()
 {
-    const string mainName = "auto-mas-main-plugin";
-    const string dependencyName = "auto-mas-service-plugin";
-    const string nestedName = "auto-mas-nested-service";
-    const string elevatedName = "auto-mas-elevated-service";
-    var runtime = new MasComponents.Asset("mas-runtime", new string('a', 64), 1024);
-    var mainAsset = new MasComponents.Asset(mainName, new string('b', 64), 2048);
-    var dependencyAsset = new MasComponents.Asset(dependencyName, new string('c', 64), 3072);
-    var elevatedAsset = new MasComponents.Asset(elevatedName, new string('d', 64), 4096);
-    var nestedAsset = new MasComponents.Asset(nestedName, new string('f', 64), 5120);
-
-    MasComponents.Package Package(string name, string module, MasComponents.Asset plugin, bool supportsExecution,
-        bool elevation, params MasComponents.ServicePlugin[] services) =>
-        new(name, module, "mas-catalog-v1", runtime, plugin, supportsExecution)
-        {
-            RequiresElevation = elevation,
-            ServicePlugins = services,
-        };
-
-    var dependency = Package(dependencyName, "service_module", dependencyAsset, false, false,
-        new MasComponents.ServicePlugin("nested", "nested_module.plugin:Plugin", "after", null,
-            nestedName, nestedAsset.Hash));
-    var elevated = Package(elevatedName, "elevated_module", elevatedAsset, false, true);
-    var nested = Package(nestedName, "nested_module", nestedAsset, false, false);
-    var main = Package(mainName, "main_module", mainAsset, true, false,
-        new MasComponents.ServicePlugin("obs", "service_module.plugin:Plugin", "after", null,
-            dependencyName, dependencyAsset.Hash),
-        new MasComponents.ServicePlugin("obs-alias", "service_module.other:Plugin", "before", null,
-            dependencyName, dependencyAsset.Hash));
-    MasComponents.SetTargetsForTests(main, dependency, nested, elevated);
+    const string legacyHello = """{"type":"hello","id":"","conditionalQueueTerminal":true,"agentVersion":"3.2.4","impl":"rust","user":"legacy-account","sessionId":2,"integrity":"synthetic-integrity","pid":12360,"lastCommandId":"","lastPhase":"","supportsPause":true,"masExecutor":4,"accountSid":"S-1-5-21-1000"}""";
+    var hello = AgentProtocol.Deserialize(legacyHello) as HelloFrame;
+    Assert(hello is { AgentVersion: "3.2.4", Impl: "rust", User: "legacy-account", Pid: 12360, SupportsPause: true, ConditionalQueueTerminal: true },
+        "old agents advertising masExecutor and accountSid still complete the hello handshake");
+    var serializedHello = AgentProtocol.Serialize(hello!);
+    Assert(serializedHello.Contains("\"type\":\"hello\"", StringComparison.Ordinal) &&
+           !serializedHello.Contains("masExecutor", StringComparison.Ordinal) &&
+           !serializedHello.Contains("accountSid", StringComparison.Ordinal),
+        "the controller no longer advertises removed MAS capabilities");
+    var rejectedUnknownHello = false;
     try
     {
-        var assets = AgentSessionGateway.ResolveRemoteAssets(main);
-        Assert(assets.Count == 4 &&
-               assets[0].PackageName == mainName && assets[0].Runtime &&
-               assets[0].Asset.Name == "mas-runtime" && assets[0].Asset.Hash == runtime.Hash &&
-               assets[1].PackageName == mainName && !assets[1].Runtime &&
-               assets[1].Asset.Hash == mainAsset.Hash &&
-               assets[2].PackageName == dependencyName && !assets[2].Runtime &&
-               assets[2].Asset.Name == dependencyName && assets[2].Asset.Hash == dependencyAsset.Hash &&
-               assets[2].Asset.Bytes == dependencyAsset.Bytes &&
-               assets[3].PackageName == nestedName && !assets[3].Runtime &&
-               assets[3].Asset.Name == nestedName && assets[3].Asset.Hash == nestedAsset.Hash &&
-               assets[3].Asset.Bytes == nestedAsset.Bytes,
-            "remote MAS syncs runtime, main plugin and each declared service dependency once");
-
-        MasComponents.SetTargetsForTests(main);
-        var missing = ThrowsInvalidOperation(() => AgentSessionGateway.ResolveRemoteAssets(main));
-        Assert(missing.Contains("必需依赖", StringComparison.Ordinal),
-            "missing remote service dependency fails before dispatch");
-
-        MasComponents.SetTargetsForTests(main, dependency);
-        var missingNested = ThrowsInvalidOperation(() => AgentSessionGateway.ResolveRemoteAssets(main));
-        Assert(missingNested.Contains(nestedName, StringComparison.Ordinal),
-            "missing transitive remote service dependency fails before dispatch");
-
-        var elevatedMain = Package(mainName, "main_module", mainAsset, true, false,
-            new MasComponents.ServicePlugin("elevated", "elevated_module.plugin:Plugin", "before", null,
-                elevatedName, elevatedAsset.Hash));
-        MasComponents.SetTargetsForTests(elevatedMain, elevated);
-        var elevation = ThrowsInvalidOperation(() => AgentSessionGateway.ResolveRemoteAssets(elevatedMain));
-        Assert(elevation.Contains("需要提权", StringComparison.Ordinal),
-            "elevated remote service dependency is rejected");
-
-        var mismatchMain = Package(mainName, "main_module", mainAsset, true, false,
-            new MasComponents.ServicePlugin("mismatch", "service_module.plugin:Plugin", "before", null,
-                dependencyName, new string('e', 64)));
-        MasComponents.SetTargetsForTests(mismatchMain, dependency);
-        var mismatch = ThrowsInvalidOperation(() => AgentSessionGateway.ResolveRemoteAssets(mismatchMain));
-        Assert(mismatch.Contains("摘要不匹配", StringComparison.Ordinal),
-            "remote service dependency version hash mismatch is rejected");
-
-        var wrongModuleMain = Package(mainName, "main_module", mainAsset, true, false,
-            new MasComponents.ServicePlugin("wrong-module", "outside_module.plugin:Plugin", "before", null,
-                dependencyName, dependencyAsset.Hash));
-        MasComponents.SetTargetsForTests(wrongModuleMain, dependency);
-        var wrongModule = ThrowsInvalidOperation(() => AgentSessionGateway.ResolveRemoteAssets(wrongModuleMain));
-        Assert(wrongModule.Contains("模块不属于", StringComparison.Ordinal),
-            "remote service dependency module ownership is enforced");
+        AgentProtocol.Deserialize(legacyHello[..^1] + ",\"unexpected\":1}");
     }
-    finally
+    catch (JsonException)
     {
-        MasComponents.SetTargetsForTests();
+        rejectedUnknownHello = true;
     }
-
-    static string ThrowsInvalidOperation(Action action)
+    Assert(rejectedUnknownHello, "hello still rejects fields other than the two legacy MAS fields");
+    var rejectedLegacyMasDeserialize = false;
+    try
     {
-        try
-        {
-            action();
-        }
-        catch (InvalidOperationException error)
-        {
-            return error.Message;
-        }
-        throw new InvalidOperationException("expected InvalidOperationException");
+        AgentProtocol.Deserialize("""{"type":"mas_data","id":"legacy-4"}""");
     }
+    catch (InvalidDataException)
+    {
+        rejectedLegacyMasDeserialize = true;
+    }
+    Assert(rejectedLegacyMasDeserialize, "the public deserialize path still rejects legacy mas_* frame types");
+
+    var relativeMouse = new RelMouseFrame { Dx = 13, Dy = -7, Wheel = 2, Down = 1, Up = 3, ReleaseAll = true };
+    var mouseLine = AgentProtocol.Serialize(relativeMouse);
+    var roundTrip = AgentProtocol.Deserialize(mouseLine) as RelMouseFrame;
+    Assert(roundTrip is { Dx: 13, Dy: -7, Wheel: 2, Down: 1, Up: 3, ReleaseAll: true },
+        "relative mouse serialization and parsing remain unchanged");
+
+    var frames = string.Join("\n",
+        """{"type":"mas_data","id":"legacy-1","executionId":"e1","seq":1,"data":"AA=="}""",
+        """{"type":"mas_component_begin","id":"legacy-2","executionId":"e1","name":"legacy-component","hash":"hash","bytes":1}""",
+        """{"type":"mas_download_begin","id":"legacy-3","executionId":"e1","transferId":"t1","accountSid":"S-1-5-21-1000","name":"legacy-component","hash":"hash","bytes":1}""",
+        mouseLine,
+        """{"type":"ping","id":"","t":77}""") + "\n";
+    using var stream = new MemoryStream(Encoding.UTF8.GetBytes(frames));
+    var reader = new AgentFrameReader(stream);
+    Assert(reader.ReadFrame() is RelMouseFrame { Dx: 13, Dy: -7, Wheel: 2, Down: 1, Up: 3, ReleaseAll: true },
+        "legacy mas_* frames are discarded without affecting the following relative mouse frame");
+    Assert(reader.ReadFrame() is PingFrame { T: 77 },
+        "ordinary frames after legacy mas_* frames are still delivered");
+    Assert(reader.ReadFrame() is null, "the reader ends cleanly after discarded legacy frames");
 }
 
-static async Task TestRemoteMasDispatchManifestValidation()
+static void TestLegacyMasFileBridgeRejection()
 {
-    const string mainName = "auto-mas-main-plugin";
-    const string dependencyName = "auto-mas-service-plugin";
-    const string nestedName = "auto-mas-nested-service";
-    var runtime = new MasComponents.Asset("mas-runtime", new string('a', 64), 1024);
-    var mainAsset = new MasComponents.Asset(mainName, new string('b', 64), 2048);
-    var dependencyAsset = new MasComponents.Asset(dependencyName, new string('c', 64), 3072);
-    var nestedAsset = new MasComponents.Asset(nestedName, new string('f', 64), 5120);
-    var refreshedAsset = new MasComponents.Asset(mainName, new string('e', 64), 6144);
+    using var temp = new TempDirectory();
+    var bridge = new RdpBridge(temp.Path);
+    const string ciphertext = "  opaque-ciphertext-旧任务  ";
+    var legacy = new TaskConfig
+    {
+        Name = "旧插件任务",
+        Enabled = true,
+        MasPlugin = "legacy-plugin",
+        MasCommunityHash = "legacy-community-hash",
+        MasProfileJson = ciphertext,
+        ScriptPath = "ordinary.exe",
+    };
+    var rejected = new RdpCommand { Id = "abc123def703", Tasks = { legacy } };
+    Assert(!bridge.WriteCommand(rejected), "the file bridge rejects an enabled legacy MAS task before writing command.json");
+    Assert(bridge.LastError == TaskCompatibilityGuard.ReasonFor(legacy),
+        "the file bridge reports the shared compatibility reason");
+    Assert(!File.Exists(bridge.CommandPath), "a rejected command does not create command.json");
+    Assert(legacy.MasPlugin == "legacy-plugin" && legacy.MasCommunityHash == "legacy-community-hash" &&
+           legacy.MasProfileJson == ciphertext,
+        "rejection leaves the original compatibility fields untouched");
 
-    MasComponents.Package Package(string name, string module, MasComponents.Asset plugin, bool supportsExecution,
-        params MasComponents.ServicePlugin[] services) =>
-        new(name, module, "mas-catalog-v1", runtime, plugin, supportsExecution)
-        {
-            ServicePlugins = services,
-        };
+    var disabledFinishLegacy = legacy.Clone();
+    disabledFinishLegacy.Enabled = false;
+    disabledFinishLegacy.TaskKind = TaskKinds.Finish;
+    Assert(!bridge.WriteCommand(new RdpCommand { Id = "abc123def703f", Tasks = { disabledFinishLegacy } }),
+        "the file bridge rejects a disabled finish legacy MAS task instead of silently dropping it");
+    Assert(bridge.LastError == TaskCompatibilityGuard.ReasonFor(disabledFinishLegacy) &&
+           !File.Exists(bridge.CommandPath),
+        "a disabled finish legacy task is rejected before writing command.json");
+    Assert(disabledFinishLegacy.MasPlugin == "legacy-plugin" && disabledFinishLegacy.MasProfileJson == ciphertext &&
+           !disabledFinishLegacy.Enabled && disabledFinishLegacy.TaskKind == TaskKinds.Finish,
+        "rejecting a disabled finish legacy task leaves its fields and enabled state untouched");
 
-    var dependency = Package(dependencyName, "service_module", dependencyAsset, false,
-        new MasComponents.ServicePlugin("nested", "nested_module.plugin:Plugin", "after", null,
-            nestedName, nestedAsset.Hash));
-    var nested = Package(nestedName, "nested_module", nestedAsset, false);
-    var main = Package(mainName, "main_module", mainAsset, true,
-        new MasComponents.ServicePlugin("obs", "service_module.plugin:Plugin", "after", null,
-            dependencyName, dependencyAsset.Hash));
-    var refreshedMain = Package(mainName, "main_module", refreshedAsset, true,
-        new MasComponents.ServicePlugin("obs", "service_module.plugin:Plugin", "after", null,
-            dependencyName, dependencyAsset.Hash));
+    var ordinaryAutoMas = new TaskConfig
+    {
+        Name = "普通 AUTO-MAS 脚本",
+        Enabled = true,
+        ScriptPath = @"C:\Tools\AUTO-MAS.exe",
+    };
+    Assert(!TaskCompatibilityGuard.IsLegacyMasTask(ordinaryAutoMas),
+        "an ordinary AUTO-MAS.exe script task is not classified as legacy");
+    Assert(bridge.WriteCommand(new RdpCommand { Id = "abc123def704", Tasks = { ordinaryAutoMas } }),
+        $"an ordinary AUTO-MAS.exe script task is still accepted by the file bridge ({bridge.LastError})");
+    Assert(bridge.TryReadCommand(out var ordinaryCommand) && ordinaryCommand is { Tasks.Count: 1 } &&
+           ordinaryCommand.Tasks[0].ScriptPath == @"C:\Tools\AUTO-MAS.exe" &&
+           ordinaryCommand.Tasks[0].MasPlugin is null &&
+           ordinaryCommand.Tasks[0].MasCommunityHash is null &&
+           ordinaryCommand.Tasks[0].MasProfileJson is null,
+        "the ordinary script command is written without legacy MAS fields");
 
-    const string account = "synthetic-agent-account";
+    var disabledLegacy = new TaskConfig
+    {
+        Name = "停用的旧插件任务",
+        Enabled = false,
+        MasPlugin = "legacy-plugin-2",
+        MasCommunityHash = "legacy-hash-2",
+        MasProfileJson = ciphertext,
+        Order = 5,
+    };
+    var ordinary = new TaskConfig { Name = "普通脚本任务", Enabled = true, ScriptPath = "ordinary.exe", Order = 6 };
+    Assert(bridge.WriteCommand(new RdpCommand { Id = "abc123def705", Tasks = { disabledLegacy, ordinary } }),
+        $"a disabled legacy task does not block ordinary dispatch ({bridge.LastError})");
+    Assert(bridge.TryReadCommand(out var mixedCommand) && mixedCommand is { Tasks.Count: 1 } &&
+           mixedCommand.Tasks[0].Name == "普通脚本任务" && mixedCommand.Tasks[0].Order == 6,
+        "the file bridge filters disabled legacy tasks and keeps the ordinary task and its order");
+    Assert(disabledLegacy.MasPlugin == "legacy-plugin-2" && disabledLegacy.MasCommunityHash == "legacy-hash-2" &&
+           disabledLegacy.MasProfileJson == ciphertext && disabledLegacy.Order == 5 && !disabledLegacy.Enabled,
+        "filtering a disabled legacy task does not mutate its original fields or order");
+
+    var clone = legacy.Clone();
+    Assert(clone.MasPlugin == legacy.MasPlugin && clone.MasCommunityHash == legacy.MasCommunityHash &&
+           clone.MasProfileJson == legacy.MasProfileJson && clone.IsLegacyMasTask,
+        "cloning a legacy task preserves all compatibility fields verbatim");
+    var roundTripped = JsonSerializer.Deserialize<TaskConfig>(JsonSerializer.Serialize(legacy));
+    Assert(roundTripped is not null && roundTripped.MasPlugin == legacy.MasPlugin &&
+           roundTripped.MasCommunityHash == legacy.MasCommunityHash &&
+           roundTripped.MasProfileJson == legacy.MasProfileJson &&
+           TaskCompatibilityGuard.IsLegacyMasTask(roundTripped),
+        "JSON round-trip preserves all compatibility fields verbatim");
+}
+
+static async Task TestLegacyMasGatewayRejection()
+{
+    const string account = "synthetic-legacy-mas-gateway";
     using var temp = new TempDirectory();
     using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(20));
     var token = budget.Token;
-    var keyPath = Path.Combine(temp.Path, "agent.key");
     var key = Convert.ToBase64String(new byte[32]);
+    var keyPath = Path.Combine(temp.Path, "agent.key");
     File.WriteAllText(keyPath, key);
     using var server = new AgentSessionServer(0, account, keyPath, _ => { });
     server.Start();
+    using var gateway = new AgentSessionGateway(server, "loopback", server.BoundPort);
     using var agent = new TcpClient();
-    var (reader, writer) = await ConnectAgentAsync(agent, server.BoundPort, account, key, 12347, token,
-        sessionId: 2, masExecutor: 3, accountSid: "S-1-5-21-1000");
-    Assert(await reader.ReadFrameAsync(token) is HelloOkFrame, "the remote MAS test agent authenticated");
-    while (server.CurrentGeneration is null) await Task.Delay(10, token);
+    var (reader, writer) = await ConnectAgentAsync(agent, server.BoundPort, account, key, 12361, token, legacyHello: true);
+    Assert(await reader.ReadFrameAsync(token) is HelloOkFrame,
+        "a legacy agent advertising MAS capability still completes the controller handshake");
+    while (!gateway.IsOnline) await Task.Delay(10, token);
 
-    var previousEnabled = MasRemoteTransport.Enabled;
-    var previousBindMas = TaskConfig.BindMas;
-    try
+    var ciphertext = "  legacy-profile-ciphertext  ";
+    var legacy = new TaskConfig
     {
-        MasRemoteTransport.Enabled = true;
-        MasComponents.ResetRemoteCompatibilityForTests();
-        MasComponents.SetTargetsForTests(main, dependency, nested);
-
-        using (var localGateway = new AgentSessionGateway(server, "loopback", server.BoundPort))
-        {
-            var bound = 0;
-            TaskConfig.BindMas = (task, _, _, _, _) =>
-            {
-                bound++;
-                return task.Clone();
-            };
-            var local = localGateway.WriteCommand(new RdpCommand
-            {
-                Id = "abc123def601",
-                Tasks = { new TaskConfig { Enabled = true, MasPlugin = mainName } },
-            });
-            var sent = await reader.ReadFrameAsync(token) as CommandFrame;
-            Assert(local && sent is { Id: "abc123def601" } && sent.Tasks.Count == 1 &&
-                   !(sent.Tasks[0].Args ?? string.Empty).Contains("--mas-remote", StringComparison.Ordinal) &&
-                   bound == 1 && MasComponents.RemoteCompatibilityCalls == 0,
-                "local MAS dispatch keeps the controller binding path and never requires remote compatibility");
-        }
-
-        MasComponents.ResetRemoteCompatibilityForTests();
-        MasComponents.SetTargetsForTests(main, dependency, nested);
-        MasComponents.RemoteCompatibilityFailure = package =>
-            string.Equals(package.Name, mainName, StringComparison.Ordinal) ? "目标组件清单不一致" : null;
-        MasComponents.TrustedAssetUrlHandler = (_, _) =>
-            throw new InvalidOperationException("incompatible manifests must fail before asset resolution");
-        var incompatibleGateway = new AgentSessionGateway(server, "remote", server.BoundPort)
-        {
-            CaptureHost = "192.0.2.10"
-        };
-        using (incompatibleGateway)
-        {
-            var rejected = incompatibleGateway.WriteCommand(new RdpCommand
-            {
-                Id = "abc123def602",
-                Tasks = { new TaskConfig { Enabled = true, MasPlugin = mainName } },
-            });
-            Assert(!rejected && incompatibleGateway.LastError.Contains("不一致", StringComparison.Ordinal),
-                "remote MAS rejects an incompatible target before preparing assets or a stream");
-            writer.Write(new PingFrame { T = 21 });
-            Assert(await reader.ReadFrameAsync(token) is PingFrame { Type: AgentMessageTypes.Pong, T: 21 },
-                "an incompatible remote command is not sent");
-        }
-
-        MasComponents.ResetRemoteCompatibilityForTests();
-        MasComponents.SetTargetsForTests(main, dependency, nested);
-        var urlCalls = 0;
-        MasComponents.TrustedAssetUrlHandler = (_, _) =>
-        {
-            urlCalls++;
-            if (urlCalls == 4)
-                MasComponents.SetTargetsForTests(refreshedMain, dependency, nested);
-            return "https://example.invalid/mas-component.zip";
-        };
-        var refreshedGateway = new AgentSessionGateway(server, "remote", server.BoundPort)
-        {
-            CaptureHost = "192.0.2.10"
-        };
-        using (refreshedGateway)
-        {
-            var rejected = refreshedGateway.WriteCommand(new RdpCommand
-            {
-                Id = "abc123def603",
-                Tasks = { new TaskConfig { Enabled = true, MasPlugin = mainName } },
-            });
-            Assert(!rejected && refreshedGateway.LastError.Contains("刷新", StringComparison.Ordinal),
-                "a manifest refresh during preparation rejects remote dispatch");
-            writer.Write(new PingFrame { T = 22 });
-            Assert(await reader.ReadFrameAsync(token) is PingFrame { Type: AgentMessageTypes.Pong, T: 22 },
-                "no asset begin or command reaches the agent after a manifest refresh");
-        }
-    }
-    finally
-    {
-        MasRemoteTransport.Enabled = previousEnabled;
-        TaskConfig.BindMas = previousBindMas;
-        MasComponents.ResetRemoteCompatibilityForTests();
-        MasComponents.SetTargetsForTests();
-    }
-}
-
-static async Task TestMasAdminExecutorCapability()
-{
-    const string adminName = "auto-mas-whimbox-adapter";
-    const string ordinaryName = "auto-mas-ordinary-adapter";
-    var runtime = new MasComponents.Asset("mas-runtime", new string('a', 64), 1024);
-    var adminAsset = new MasComponents.Asset(adminName, new string('b', 64), 2048);
-    var ordinaryAsset = new MasComponents.Asset(ordinaryName, new string('c', 64), 2048);
-    var admin = new MasComponents.Package(adminName, "whimbox_adapter", "mas-catalog-v1",
-        runtime, adminAsset, true)
-    {
-        InheritAdmin = true,
+        Name = "旧插件任务",
+        Enabled = true,
+        MasPlugin = "legacy-plugin",
+        MasCommunityHash = "legacy-hash",
+        MasProfileJson = ciphertext,
+        ScriptPath = "ordinary.exe",
     };
-    var ordinary = new MasComponents.Package(ordinaryName, "ordinary_adapter", "mas-catalog-v1",
-        runtime, ordinaryAsset, true);
+    var ordinary = new TaskConfig { Name = "普通脚本", Enabled = true, ScriptPath = "ordinary.exe" };
+    var rejected = new RdpCommand { Id = "abc123def706", Tasks = { legacy, ordinary } };
+    Assert(!gateway.WriteCommand(rejected),
+        "the session gateway rejects a batch containing an enabled legacy MAS task before dispatch");
+    Assert(gateway.LastError == TaskCompatibilityGuard.ReasonFor(legacy),
+        "the session gateway reports the shared compatibility reason");
 
-    Assert(!MasRemoteTransport.BuildRemoteArguments(adminName, admin.Module, runtime.Hash, adminAsset.Hash,
-            MasRemoteTransport.NewExecutionId()).Contains("--inherit-admin", StringComparison.Ordinal),
-        "the controller never requests inherited admin privileges in remote arguments");
+    writer.Write(new PingFrame { T = 61 });
+    Assert(await reader.ReadFrameAsync(token) is PingFrame { Type: AgentMessageTypes.Pong, T: 61 },
+        "the rejected batch is not sent and the ordinary session remains usable");
+    Assert(legacy.MasPlugin == "legacy-plugin" && legacy.MasCommunityHash == "legacy-hash" &&
+           legacy.MasProfileJson == ciphertext && legacy.Enabled,
+        "gateway rejection does not mutate the source task");
 
-    const string account = "synthetic-admin-capability-account";
-    using var temp = new TempDirectory();
-    using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-    var token = budget.Token;
-    var keyPath = Path.Combine(temp.Path, "agent.key");
-    var key = Convert.ToBase64String(new byte[32]);
-    File.WriteAllText(keyPath, key);
+    var disabledFinishLegacy = legacy.Clone();
+    disabledFinishLegacy.Enabled = false;
+    disabledFinishLegacy.TaskKind = TaskKinds.Finish;
+    Assert(!gateway.WriteCommand(new RdpCommand { Id = "abc123def706f", Tasks = { disabledFinishLegacy } }),
+        "the session gateway rejects a disabled finish legacy MAS task instead of silently dropping it");
+    Assert(gateway.LastError == TaskCompatibilityGuard.ReasonFor(disabledFinishLegacy) &&
+           disabledFinishLegacy.MasPlugin == "legacy-plugin" &&
+           disabledFinishLegacy.MasProfileJson == ciphertext && !disabledFinishLegacy.Enabled &&
+           disabledFinishLegacy.TaskKind == TaskKinds.Finish,
+        "gateway rejection reports the shared reason and leaves the disabled finish legacy task untouched");
 
-    var previousEnabled = MasRemoteTransport.Enabled;
-    var previousBindMas = TaskConfig.BindMas;
-    try
-    {
-        MasRemoteTransport.Enabled = true;
-        var nextPing = 30;
-
-        async Task RunLocalScenarioAsync(int executor, MasComponents.Package package, bool allowed, string label)
-        {
-            using var server = new AgentSessionServer(0, account, keyPath, _ => { });
-            server.Start();
-            using var agent = new TcpClient();
-            var (reader, writer) = await ConnectAgentAsync(agent, server.BoundPort, account, key, 12350, token,
-                sessionId: 2, masExecutor: executor, accountSid: "S-1-5-21-1000");
-            Assert(await reader.ReadFrameAsync(token) is HelloOkFrame, $"{label}: the local agent authenticated");
-            while (server.CurrentGeneration is null) await Task.Delay(10, token);
-
-            MasComponents.ResetRemoteCompatibilityForTests();
-            MasComponents.SetTargetsForTests(admin, ordinary);
-            var bound = 0;
-            TaskConfig.BindMas = (task, _, _, _, _) =>
-            {
-                bound++;
-                return task.Clone();
-            };
-            using var gateway = new AgentSessionGateway(server, "loopback", server.BoundPort);
-            var commandId = $"abcd{executor:D4}{nextPing:D4}";
-            var sent = gateway.WriteCommand(new RdpCommand
-            {
-                Id = commandId,
-                Tasks = { new TaskConfig { Enabled = true, MasPlugin = package.Name } },
-            });
-            if (allowed)
-            {
-                Assert(sent && bound == 1, $"{label}: local dispatch should be allowed ({gateway.LastError})");
-                var sentCommand = await reader.ReadFrameAsync(token) as CommandFrame;
-                Assert(sentCommand is { Id: var id } && id == commandId && sentCommand.Tasks.Count == 1,
-                    $"{label}: the local command reaches the agent");
-            }
-            else
-            {
-                Assert(!sent && bound == 0 &&
-                       gateway.LastError.Contains("管理员", StringComparison.Ordinal) &&
-                       gateway.LastError.Contains("更新", StringComparison.Ordinal) &&
-                       gateway.LastError.Contains("重连", StringComparison.Ordinal),
-                    $"{label}: old local agents must be rejected with update/reconnect guidance ({gateway.LastError})");
-                var ping = nextPing++;
-                writer.Write(new PingFrame { T = ping });
-                Assert(await reader.ReadFrameAsync(token) is PingFrame { Type: AgentMessageTypes.Pong, T: var pong } &&
-                       pong == ping, $"{label}: the rejected local command is not sent");
-            }
-        }
-
-        async Task RunRemoteScenarioAsync(int executor, MasComponents.Package package, bool capabilityAllowed,
-            string label)
-        {
-            using var server = new AgentSessionServer(0, account, keyPath, _ => { });
-            server.Start();
-            using var agent = new TcpClient();
-            var (reader, writer) = await ConnectAgentAsync(agent, server.BoundPort, account, key, 12351, token,
-                sessionId: 2, masExecutor: executor, accountSid: "S-1-5-21-1000");
-            Assert(await reader.ReadFrameAsync(token) is HelloOkFrame, $"{label}: the remote agent authenticated");
-            while (server.CurrentGeneration is null) await Task.Delay(10, token);
-
-            MasComponents.ResetRemoteCompatibilityForTests();
-            MasComponents.SetTargetsForTests(admin, ordinary);
-            MasComponents.TrustedAssetUrlHandler = (_, _) =>
-                throw new InvalidOperationException("capability-passed-probe");
-            using var gateway = new AgentSessionGateway(server, "remote", server.BoundPort)
-            {
-                CaptureHost = "192.0.2.10"
-            };
-            var sent = gateway.WriteCommand(new RdpCommand
-            {
-                Id = $"aead{executor:D4}{nextPing:D4}",
-                Tasks = { new TaskConfig { Enabled = true, MasPlugin = package.Name } },
-            });
-            if (capabilityAllowed)
-            {
-                Assert(!sent && gateway.LastError.Contains("capability-passed-probe", StringComparison.Ordinal) &&
-                       !gateway.LastError.Contains("版本过旧", StringComparison.Ordinal),
-                    $"{label}: capability 4 passes the admin gate and reaches asset resolution ({gateway.LastError})");
-            }
-            else
-            {
-                Assert(!sent &&
-                       gateway.LastError.Contains("管理员", StringComparison.Ordinal) &&
-                       gateway.LastError.Contains("更新", StringComparison.Ordinal) &&
-                       gateway.LastError.Contains("重连", StringComparison.Ordinal),
-                    $"{label}: old remote agents must be rejected with update/reconnect guidance ({gateway.LastError})");
-                var ping = nextPing++;
-                writer.Write(new PingFrame { T = ping });
-                Assert(await reader.ReadFrameAsync(token) is PingFrame { Type: AgentMessageTypes.Pong, T: var pong } &&
-                       pong == ping, $"{label}: the rejected remote command is not sent");
-            }
-        }
-
-        await RunLocalScenarioAsync(1, ordinary, true, "local ordinary capability 1 stays compatible");
-        await RunLocalScenarioAsync(3, admin, false, "local admin requires capability 4");
-        await RunLocalScenarioAsync(4, admin, true, "local admin capability 4 is allowed");
-        await RunRemoteScenarioAsync(3, ordinary, true, "remote ordinary capability 3 stays compatible");
-        await RunRemoteScenarioAsync(3, admin, false, "remote admin requires capability 4");
-        await RunRemoteScenarioAsync(4, admin, true, "remote admin capability 4 is allowed");
-    }
-    finally
-    {
-        MasRemoteTransport.Enabled = previousEnabled;
-        TaskConfig.BindMas = previousBindMas;
-        MasComponents.ResetRemoteCompatibilityForTests();
-        MasComponents.SetTargetsForTests();
-    }
-}
-
-static void TestMasSettlement()
-{
-    static bool Settle(
-        string code = "ok",
-        bool cancelled = false,
-        bool failed = false,
-        string script = "完成",
-        string[]? users = null,
-        string[]? history = null) =>
-        MasSettlementPolicy.CanSettle(
-            code,
-            cancelled,
-            failed,
-            script,
-            users ?? new[] { "完成" },
-            history ?? Array.Empty<string>());
-
-    Assert(Settle(users: new[] { "完成", "完成" }), "all participating accounts completed");
-    Assert(Settle(users: new[] { "完成", "跳过" }), "completed and skipped accounts can settle together");
-    Assert(Settle(users: new[] { "跳过", "跳过" }), "a completed script can settle all skipped accounts");
-    Assert(!Settle(users: new[] { "完成", "运行中" }),
-        "one completed account cannot settle another in-progress account");
-    Assert(!Settle(users: new[] { "完成", "未知" }), "unknown account states are rejected");
-    Assert(!Settle(users: new[] { "完成", "异常" }), "failed account states are rejected");
-    Assert(!Settle(users: new[] { "完成", "已取消" }), "cancelled account states are rejected");
-    Assert(!Settle(users: new[] { "完成", "" }), "missing account states are rejected");
-    Assert(!Settle(users: Array.Empty<string>()), "a task without participating accounts is rejected");
-
-    Assert(Settle(script: "跳过", users: new[] { "跳过", "完成" }),
-        "a skipped script can settle completed and skipped accounts");
-    Assert(!Settle(script: "跳过", users: new[] { "跳过", "运行中" }),
-        "a skipped script still rejects intermediate accounts");
-    Assert(!Settle(script: "运行中", users: new[] { "完成", "跳过" }), "intermediate script states are rejected");
-    Assert(!Settle(script: "未知", users: new[] { "完成", "跳过" }), "unknown script states are rejected");
-
-    Assert(Settle(history: new[] { "success", "skipped" }), "successful and skipped history records settle");
-    Assert(!Settle(history: new[] { "success", "error" }), "an error history record blocks settlement");
-    Assert(!Settle(history: new[] { "success", "pending" }), "unknown history states are rejected");
-    Assert(!Settle(code: "error"), "non-ok terminal codes are rejected");
-    Assert(!Settle(code: "cancelled"), "cancelled terminal codes are rejected");
-    Assert(!Settle(cancelled: true), "recorded cancellation blocks settlement");
-    Assert(!Settle(failed: true), "recorded failure blocks settlement");
+    var disabledLegacy = legacy.Clone();
+    disabledLegacy.Enabled = false;
+    Assert(gateway.WriteCommand(new RdpCommand { Id = "abc123def707", Tasks = { disabledLegacy, ordinary } }),
+        $"a disabled legacy task does not block ordinary dispatch through the gateway ({gateway.LastError})");
+    var sent = await reader.ReadFrameAsync(token) as CommandFrame;
+    Assert(sent is { Id: "abc123def707", Tasks.Count: 1 } &&
+           sent.Tasks[0].Name == "普通脚本" && !sent.Tasks[0].IsLegacyMasTask &&
+           disabledLegacy.MasPlugin == "legacy-plugin" && disabledLegacy.MasProfileJson == ciphertext,
+        "the gateway filters disabled legacy tasks and keeps compatibility fields on the original");
 }
 
 static async Task<(AgentFrameReader Reader, AgentFrameWriter Writer)> ConnectAgentAsync(
     TcpClient client, int port, string account, string key, int pid, CancellationToken token, bool validKey = true,
-    string agentVersion = "3.2.4", int sessionId = 0, int masExecutor = 0, string accountSid = "")
+    string agentVersion = "3.2.4", int sessionId = 0, bool legacyHello = false)
 {
     await client.ConnectAsync(IPAddress.Loopback, port, token);
     client.SendTimeout = 5_000;
@@ -2157,16 +1935,26 @@ static async Task<(AgentFrameReader Reader, AgentFrameWriter Writer)> ConnectAge
     var nonce = new byte[32];
     var mac = validKey ? AgentKeyStore.ComputeMac(key, Convert.FromBase64String(challenge.Nonce), nonce) : new byte[32];
     writer.Write(new AuthFrame { AgentNonce = Convert.ToBase64String(nonce), Mac = Convert.ToBase64String(mac) });
-    writer.Write(new HelloFrame
+    var hello = new HelloFrame
     {
         User = account,
         AgentVersion = agentVersion,
         Impl = "rust",
         Pid = pid,
         SessionId = sessionId,
-        MasExecutor = masExecutor,
-        AccountSid = accountSid,
-    });
+    };
+    if (legacyHello)
+    {
+        var serialized = AgentProtocol.Serialize(hello);
+        var raw = Encoding.UTF8.GetBytes(
+            serialized[..^1] + ",\"masExecutor\":4,\"accountSid\":\"S-1-5-21-1000\"}\n");
+        await stream.WriteAsync(raw, token);
+        await stream.FlushAsync(token);
+    }
+    else
+    {
+        writer.Write(hello);
+    }
     return (reader, writer);
 }
 

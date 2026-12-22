@@ -1,10 +1,8 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Text.Json.Serialization;
 using Yomori.Helpers;
-using Yomori.Services;
 
 namespace Yomori.Models;
 
@@ -89,19 +87,35 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     public string? MasPlugin
     {
         get => _masPlugin;
-        set => SetProperty(ref _masPlugin, string.IsNullOrWhiteSpace(value) ? null : value.Trim());
+        set
+        {
+            if (SetProperty(ref _masPlugin, value))
+            {
+                OnPropertyChanged(nameof(IsLegacyMasTask));
+                OnPropertyChanged(nameof(BadgeText));
+                OnPropertyChanged(nameof(StatusTone));
+                OnPropertyChanged(nameof(IsPendingScriptSetup));
+            }
+        }
     }
 
-    // 社区插件任务固定 wheel 摘要；官方受信任务和旧任务没有该字段，继续沿用原路径。
     [JsonPropertyName("mas_community_hash")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? MasCommunityHash
     {
         get => _masCommunityHash;
-        set => SetProperty(ref _masCommunityHash, string.IsNullOrWhiteSpace(value) ? null : value.Trim());
+        set
+        {
+            if (SetProperty(ref _masCommunityHash, value))
+            {
+                OnPropertyChanged(nameof(IsLegacyMasTask));
+                OnPropertyChanged(nameof(BadgeText));
+                OnPropertyChanged(nameof(StatusTone));
+                OnPropertyChanged(nameof(IsPendingScriptSetup));
+            }
+        }
     }
 
-    // DPAPI 加密后的 {script,users,user,plans} 正文；配置会被导出/备份，明文凭据不落盘。
     [JsonPropertyName("mas_profile_json")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? MasProfileJson
@@ -109,32 +123,18 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         get => _masProfileJson;
         set
         {
-            var text = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
-            // Older callers may assign plaintext JSON; never keep credentials unencrypted on disk.
-            if (text is not null && text.StartsWith('{'))
-                text = MasProfile.Encrypt(MasProfile.ValidateJson(text));
-            SetProperty(ref _masProfileJson, text);
+            if (SetProperty(ref _masProfileJson, value))
+            {
+                OnPropertyChanged(nameof(IsLegacyMasTask));
+                OnPropertyChanged(nameof(BadgeText));
+                OnPropertyChanged(nameof(StatusTone));
+                OnPropertyChanged(nameof(IsPendingScriptSetup));
+            }
         }
     }
 
-    /// <summary>解密 MAS 任务配置；未配置时回落旧版 yomori-mas.json，二者都没有返回 null。</summary>
-    public string? ReadMasProfileJson()
-    {
-        if (!string.IsNullOrWhiteSpace(MasProfileJson))
-        {
-            var json = MasProfile.Decrypt(MasProfileJson!);
-            return MasProfile.ValidateJson(json);
-        }
-        return MasPlugin is null ? null : MasProfile.ReadLegacyFile(ScriptPath);
-    }
-
-    /// <summary>写入明文 JSON 并以当前 Windows 账户的 DPAPI 加密保存；null 清空。</summary>
-    public void SetMasProfileJson(string? profileJson) => MasProfileJson = string.IsNullOrWhiteSpace(profileJson)
-        ? null
-        : MasProfile.Encrypt(MasProfile.ValidateJson(profileJson));
-
-    // Bound only by the WinUI controller. Test and legacy hosts fail closed.
-    internal static Func<TaskConfig, int, int, Func<bool>, System.Threading.CancellationToken, TaskConfig>? BindMas { get; set; }
+    [JsonIgnore]
+    public bool IsLegacyMasTask => TaskCompatibilityGuard.IsLegacyMasTask(this);
 
     [JsonPropertyName("mcp_task_id")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -238,7 +238,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     [JsonIgnore]
     public string StatusTone
     {
-        get => _statusTone;
+        get => IsLegacyMasTask ? "Warning" : _statusTone;
         set => SetProperty(ref _statusTone, value);
     }
 
@@ -246,7 +246,9 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     [JsonIgnore]
     public string BadgeText
     {
-        get => IsPendingScriptSetup ? "待配置" : _badgeText;
+        get => IsLegacyMasTask
+            ? TaskCompatibilityGuard.LegacyMasUnavailableLabel
+            : IsPendingScriptSetup ? "待配置" : _badgeText;
         set => SetProperty(ref _badgeText, value);
     }
 
@@ -429,30 +431,6 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         }
     }
 
-    /// <summary>脚本路径变化后，把同一路径按插件声明同步到任务加密配置的脚本根字段。</summary>
-    internal void SynchronizeMasScriptRoot()
-    {
-        if (string.IsNullOrWhiteSpace(_masPlugin) || string.IsNullOrWhiteSpace(_masProfileJson)) return;
-        try
-        {
-            if (MasProfile.ResolvePluginSchema(_masPlugin, _masCommunityHash) is not { } resolved) return;
-            var schema = MasProfile.NormalizeSchema(resolved.ScriptType, resolved.Schema);
-            var root = MasProfile.ScriptValueFromScriptPath(_scriptPath, schema);
-            if (root is null) return;
-            var profile = MasProfile.Parse(MasProfile.ValidateJson(MasProfile.Decrypt(_masProfileJson!)),
-                resolved.ScriptType, schema);
-            var before = profile.ToJson();
-            profile.SetScriptRootPath(root);
-            var after = profile.ToJson();
-            if (after != before)
-                _masProfileJson = MasProfile.Encrypt(MasProfile.ValidateJson(after));
-        }
-        catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException or PlatformNotSupportedException)
-        {
-            FailureLog.Write("mas.profile.root-sync", error, level: FailureLog.Level.Info);
-        }
-    }
-
     /// <summary>路径为空时不占行，避免列表里出现空白占位。</summary>
     [JsonIgnore]
     public bool HasScriptPath => !string.IsNullOrWhiteSpace(ScriptPath);
@@ -472,7 +450,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     }
 
     [JsonIgnore]
-    public bool IsPendingScriptSetup => IsScriptTask && ScriptProjectId is not null && !HasScriptPath;
+    public bool IsPendingScriptSetup => !IsLegacyMasTask && IsScriptTask && ScriptProjectId is not null && !HasScriptPath;
 
     [JsonPropertyName("order")]
     public int Order
@@ -1022,9 +1000,6 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         // 导入的旧配置、手写的尾随空格都在这一步收敛。
         CleanupPresetId = (CleanupPresetId ?? string.Empty).Trim();
         CleanupRev = Math.Max(0, CleanupRev);
-        _masPlugin = string.IsNullOrWhiteSpace(_masPlugin) ? null : _masPlugin.Trim();
-        _masCommunityHash = string.IsNullOrWhiteSpace(_masCommunityHash) ? null : _masCommunityHash.Trim();
-        if (_masPlugin is null || !_masPlugin.StartsWith("community:", StringComparison.OrdinalIgnoreCase)) _masCommunityHash = null;
         LauncherProcess = KeywordHelper.ToText(KeywordHelper.Normalize(LauncherProcess));
         MainProcess = KeywordHelper.ToText(KeywordHelper.Normalize(MainProcess));
         GameProcess = KeywordHelper.ToText(KeywordHelper.Normalize(GameProcess));

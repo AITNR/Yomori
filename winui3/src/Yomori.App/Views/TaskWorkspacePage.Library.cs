@@ -45,11 +45,8 @@ public sealed partial class TaskWorkspacePage
         var menu = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
         _newTaskMenu = menu;
         var native = new MenuFlyoutItem { Text = "Yomori 适配" };
-        var mas = new MenuFlyoutItem { Text = "MAS 插件中心" };
-        native.Click += (_, _) => QueueNewTask(menu, false);
-        mas.Click += (_, _) => QueueNewTask(menu, true);
+        native.Click += (_, _) => QueueNewTask(menu);
         menu.Items.Add(native);
-        menu.Items.Add(mas);
         _newTaskButton = ActionButton("新建任务", () => { ShowNewTaskMenu(); return Task.CompletedTask; },
             "\uE710", primary: true);
         _newTaskButton.Content = Row(Glyph("\uE710", 14), Label("新建任务"), Glyph("\uE70D", 10));
@@ -77,15 +74,17 @@ public sealed partial class TaskWorkspacePage
     private void RenderList()
     {
         LibraryItems.Children.Clear();
-        var name = _filter switch { "archive" => "已归档", "script" => "普通脚本", "mas" => "MAS", _ => "任务库" };
+        var name = _filter switch { "archive" => "已归档", "script" => "普通脚本", _ => "任务库" };
         var query = Search.Text.Trim();
         foreach (var item in _library.Document.Library)
         {
             var task = item.Task;
-            if (item.Archived != (_filter == "archive") || (_filter == "mas" && task.MasPlugin is null) ||
-                (_filter == "script" && task.MasPlugin != null)) continue;
-            var subtitle = task.MasPlugin ?? task.ScriptProjectId ?? "普通脚本";
-            if (!task.HasScriptPath) subtitle += " · 待补全";
+            if (item.Archived != (_filter == "archive")) continue;
+            var legacy = TaskCompatibilityGuard.IsLegacyMasTask(task);
+            if (_filter == "script" && (legacy || !task.IsScriptTask)) continue;
+            var subtitle = legacy ? TaskCompatibilityGuard.LegacyMasUnavailableLabel
+                : task.ScriptProjectId ?? "普通脚本";
+            if (!legacy && !task.HasScriptPath) subtitle += " · 待补全";
             if (!($"{task.DisplayName} {subtitle}").Contains(query, StringComparison.OrdinalIgnoreCase)) continue;
             var entry = Tile(task.DisplayName, Line(Logo(task), Stack(Label(task.DisplayName, bold: true),
                 Label(subtitle, 12, true))), async () =>
@@ -127,22 +126,24 @@ public sealed partial class TaskWorkspacePage
         IdentityCard.Visibility = Show(Draft != null);
         if (Draft is not { } task)
         {
+            ClearLegacyTaskNotice();
             Overview.Children.Add(Card(Stack(Label("先把任务配置好，再去安排执行时间", 16, bold: true),
                 Label("可以从脚本目录新建，也可以从旧版导入。", 13, true),
                 ActionButton("从旧版导入", ImportAsync, "\uE8B5"))));
             return;
         }
-        var mas = task.MasPlugin != null;
+        var legacy = TaskCompatibilityGuard.IsLegacyMasTask(task);
+        if (legacy) ShowLegacyTaskNotice();
+        else ClearLegacyTaskNotice();
         var count = References().Count();
         var refs = ActionButton(_library.IsNew ? "新任务 · 尚未保存" : $"用于 {count} 条安排",
             ShowReferencesAsync, "\uE71B", subtle: true);
         refs.Padding = new Thickness(0, 2, 3, 2);
         refs.IsEnabled = count > 0;
         var title = Label(task.DisplayName, 18, bold: true);
-        var kind = Label(mas ? "MAS 插件" : "普通脚本", 12, true);
+        var kind = Label(legacy ? TaskCompatibilityGuard.LegacyMasUnavailableLabel : "普通脚本", 12, true);
         Identity.Children.Add(Line(Logo(task, 46), Stack(Line(null, title, kind), refs),
             ActionButton("重命名", RenameAsync, "\uE70F", subtle: true, iconOnly: true)));
-        var summary = mas ? _form.LibraryMasSummary(task) : default;
         void Section(string name) => Overview.Children.Add(Label(name, 13, bold: true));
         void Group(StackPanel parent, string id, string glyph, string name, string text, string color)
         {
@@ -153,32 +154,58 @@ public sealed partial class TaskWorkspacePage
             ToolTipService.SetToolTip(tile, text);
             parent.Children.Add(tile);
         }
-        Section(mas ? "MAS 插件设置" : "脚本设置");
-        var settings = Stack();
-        Group(settings, "script", "\uE943", mas ? "脚本" : "启动与完成判断",
-            mas ? summary.Script : task.HasScriptPath ? WaitModes.Label(task.WaitMode) : "待配置脚本入口", "YomoriUiAccentBrush");
-        Group(settings, mas ? "account" : "log", mas ? "\uE77B" : "\uE8A5", mas ? "账号" : "外部日志",
-            mas ? summary.Account : task.ExternalLogEnabled ? "已启用日志采集" : "未启用日志采集", "YomoriSuccessBrush");
-        if (!mas || summary.HasPlan)
-            Group(settings, mas ? "plan" : "subtask", "\uE8FD", mas ? "插件计划" : "子任务",
-                mas ? summary.Plan : $"共 {task.Subtasks.Count} 个步骤", "YomoriUiAccentBrush");
-        Overview.Children.Add(Card(settings, 4));
-        Section("运行管理");
-        var host = Stack();
-        var timeout = task.TimeoutMinutes == 0 ? "不限时" : $"超时 {task.TimeoutMinutes} 分钟";
-        Group(host, "host", "\uE713", "Yomori 管理", $"{timeout} · 看门狗{(task.EnableWatchdog ? "已开启" : "已关闭")}", "YomoriWarningBrush");
-        Overview.Children.Add(Card(host, 4));
+        if (legacy)
+        {
+            Section("任务状态");
+            Overview.Children.Add(Card(Stack(
+                Label(TaskCompatibilityGuard.LegacyMasUnavailableLabel, bold: true),
+                Label("当前版本已移除该执行方式，任务不能运行。你仍可停用、重命名、调整顺序、归档或删除。", 12, true)), 10));
+        }
+        else
+        {
+            Section("脚本设置");
+            var settings = Stack();
+            Group(settings, "script", "\uE943", "启动与完成判断",
+                task.HasScriptPath ? WaitModes.Label(task.WaitMode) : "待配置脚本入口", "YomoriUiAccentBrush");
+            Group(settings, "log", "\uE8A5", "外部日志",
+                task.ExternalLogEnabled ? "已启用日志采集" : "未启用日志采集", "YomoriSuccessBrush");
+            Group(settings, "subtask", "\uE8FD", "子任务",
+                $"共 {task.Subtasks.Count} 个步骤", "YomoriUiAccentBrush");
+            Overview.Children.Add(Card(settings, 4));
+            Section("运行管理");
+            var host = Stack();
+            var timeout = task.TimeoutMinutes == 0 ? "不限时" : $"超时 {task.TimeoutMinutes} 分钟";
+            Group(host, "host", "\uE713", "Yomori 管理", $"{timeout} · 看门狗{(task.EnableWatchdog ? "已开启" : "已关闭")}", "YomoriWarningBrush");
+            Overview.Children.Add(Card(host, 4));
+        }
         if (Selected?.Archived == true)
             Overview.Children.Add(Label("已归档 · 所有排期都会跳过此任务", 13, true));
         LibraryFooter.Children.Add(ActionButton("更多", MoreAsync));
-        LibraryFooter.Children.Add(ActionButton("另存为", async () =>
+        var duplicate = ActionButton("另存为", async () =>
         {
             _library.Duplicate();
             ShowOverview();
             RenderList();
             await RenameAsync();
-        }, "\uE8C8"));
+        }, "\uE8C8");
+        if (legacy)
+        {
+            duplicate.IsEnabled = false;
+            ToolTipService.SetToolTip(duplicate, "旧 MAS 任务副本会保留旧字段，仍不可执行。");
+        }
+        LibraryFooter.Children.Add(duplicate);
         AddSaveButton();
+    }
+
+    internal void ShowLegacyTaskNotice() =>
+        Inform(TaskCompatibilityGuard.LegacyMasUnavailableLabel,
+            "当前版本已移除该执行方式，任务不能运行。你仍可停用、重命名、调整顺序、归档或删除。",
+            InfoBarSeverity.Warning);
+
+    private void ClearLegacyTaskNotice()
+    {
+        if (Notice.IsOpen && Notice.Title == TaskCompatibilityGuard.LegacyMasUnavailableLabel)
+            Notice.IsOpen = false;
     }
 
     private void AddSaveButton() => LibraryFooter.Children.Add(ActionButton("保存更改", async () =>
@@ -189,6 +216,11 @@ public sealed partial class TaskWorkspacePage
     private void OpenGroup(string group, string title)
     {
         if (_form.LibraryBusy || Draft is null) return;
+        if (TaskCompatibilityGuard.IsLegacyMasTask(Draft))
+        {
+            ShowLegacyTaskNotice();
+            return;
+        }
         if (!VM.CanEdit || VM.IsRunning)
         {
             Inform("当前无法编辑", "请等待任务结束后再打开设置。");
@@ -237,10 +269,11 @@ public sealed partial class TaskWorkspacePage
         Search.Text = "";
         _showList = false;
         RenderPage();
-        if (open) DispatcherQueue.TryEnqueue(() => OpenGroup("script", "启动与完成判断"));
+        if (open && !TaskCompatibilityGuard.IsLegacyMasTask(task))
+            DispatcherQueue.TryEnqueue(() => OpenGroup("script", "启动与完成判断"));
     }
 
-    private void QueueNewTask(MenuFlyout menu, bool mas)
+    private void QueueNewTask(MenuFlyout menu)
     {
         void AfterMenuClosed(object? sender, object args)
         {
@@ -249,7 +282,7 @@ public sealed partial class TaskWorkspacePage
                 DispatcherQueue.TryEnqueue(async () =>
                 {
                     if (_page == LibraryTag && ReferenceEquals(_newTaskMenu, menu))
-                        await RunAsync(() => NewTaskAsync(mas));
+                        await RunAsync(NewTaskAsync);
                 });
         }
 
@@ -263,11 +296,11 @@ public sealed partial class TaskWorkspacePage
             _newTaskMenu?.ShowAt(anchor);
     }
 
-    private async Task NewTaskAsync(bool mas)
+    private async Task NewTaskAsync()
     {
         if (!await LeaveLibraryAsync()) return;
         if (VM.IsRunning || !VM.CanEdit) { Inform("暂时无法创建", "请先等待运行结束。"); return; }
-        await _form.AddLibraryTaskAsync(mas);
+        await _form.AddLibraryTaskAsync();
     }
 
     private async void OnEnvironment(object sender, RoutedEventArgs e) => await RunAsync(ChooseEnvironmentAsync);
@@ -276,11 +309,11 @@ public sealed partial class TaskWorkspacePage
     {
         if (_page != LibraryTag || _form.LibraryBusy || _form.EditingLibraryGroup)
         {
-            Inform("请先返回任务设置总览", "临时配置环境仅用于选择目录和管理插件。");
+            Inform("请先返回任务设置总览", "临时配置环境仅用于选择目录和管理普通脚本。");
             return;
         }
         var target = ChannelPicker();
-        target.Header = "仅用于目录与组件操作，不会绑定执行通道";
+        target.Header = "仅用于目录与脚本操作，不会绑定执行通道";
         foreach (var item in target.Items.OfType<ComboBoxItem>())
             if (Equals(item.Tag, _form.LibraryEnvironment)) target.SelectedItem = item;
         if (!Yes(await Ask("选择临时配置环境", target, "使用"))) return;

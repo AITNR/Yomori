@@ -29,7 +29,7 @@
     <Compile Include="../../src/Yomori.App/Models/Enums.cs" />
     <Compile Include="../../src/Yomori.App/Models/TaskTypeModels.cs" />
     <Compile Include="../../src/Yomori.App/Models/TaskConfig.cs" />
-    <Compile Include="../../src/Yomori.App/Models/MasProfile.cs" />
+    <Compile Include="../../src/Yomori.App/Models/TaskCompatibilityGuard.cs" />
     <Compile Include="../../src/Yomori.App/Models/RdpModels.cs" />
     <Compile Include="../../src/Yomori.App/Models/RdpChannel.cs" />
     <Compile Include="../../src/Yomori.App/Services/FailureLog.cs" />

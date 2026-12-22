@@ -21,7 +21,11 @@ public sealed partial class TaskWorkspacePage
     {
         if (entry.TaskId.Length == 0) return $"{WaitTimings.Label(entry.WaitTiming)}等待 {entry.WaitSeconds} 秒";
         var item = Definition(entry.TaskId);
-        return item == null ? "任务已移除" : item.Task.DisplayName + (item.Archived ? " · 已归档" : "");
+        if (item == null) return "任务已移除";
+        var suffix = TaskCompatibilityGuard.IsLegacyMasTask(item.Task)
+            ? " · " + TaskCompatibilityGuard.LegacyMasUnavailableLabel
+            : item.Archived ? " · 已归档" : "";
+        return item.Task.DisplayName + suffix;
     }
 
     private ComboBox ChannelPicker(IEnumerable<string>? excluded = null)
@@ -89,6 +93,8 @@ public sealed partial class TaskWorkspacePage
                 if (entry.TaskId.Length == 0) await WaitAsync(c, n);
                 else if (task != null) OpenDefinition(entry.TaskId);
             });
+            if (task is not null && TaskCompatibilityGuard.IsLegacyMasTask(task))
+                ToolTipService.SetToolTip(edit, TaskCompatibilityGuard.ReasonFor(task));
             edit.Opacity = entry.Enabled && q.Enabled ? 1 : .55;
             edit.KeyDown += (_, e) =>
             {
@@ -166,6 +172,7 @@ public sealed partial class TaskWorkspacePage
     {
         var queue = Slots[_slotIndex].Queues[c];
         var candidates = _calendar.Document.Library.Where(x => !x.Archived &&
+            !TaskCompatibilityGuard.IsLegacyMasTask(x.Task) &&
             !queue.Entries.Any(e => e.TaskId == x.Id)).ToList();
         var query = new TextBox { PlaceholderText = "搜索任务名称或脚本" };
         var selected = new List<string>();
@@ -173,15 +180,16 @@ public sealed partial class TaskWorkspacePage
         foreach (var item in candidates)
         {
             var task = item.Task;
+            var subtitle = task.ScriptProjectId ?? "";
             var choice = new CheckBox
             {
-                Content = Row(Logo(task, 28), Label(task.DisplayName), Label(task.MasPlugin ?? task.ScriptProjectId ?? "", 12, true)),
+                Content = Row(Logo(task, 28), Label(task.DisplayName), Label(subtitle, 12, true)),
                 HorizontalAlignment = HorizontalAlignment.Stretch,
             };
             choice.Checked += (_, _) => selected.Add(item.Id);
             choice.Unchecked += (_, _) => selected.Remove(item.Id);
             query.TextChanged += (_, _) => choice.Visibility = Show(
-                $"{task.DisplayName} {task.MasPlugin} {task.ScriptProjectId}".Contains(query.Text.Trim(), StringComparison.OrdinalIgnoreCase));
+                $"{task.DisplayName} {subtitle}".Contains(query.Text.Trim(), StringComparison.OrdinalIgnoreCase));
             panel.Children.Add(choice);
         }
         if (candidates.Count == 0) panel.Children.Add(Label("没有可添加的任务，可前往任务设置新建。", 13, true));
@@ -228,12 +236,15 @@ public sealed partial class TaskWorkspacePage
         var queues = Slots[_slotIndex].Queues;
         var q = queues[c];
         var entry = q.Entries[n];
+        var task = Definition(entry.TaskId)?.Task;
+        var legacy = task is not null && TaskCompatibilityGuard.IsLegacyMasTask(task);
         var enabled = new ToggleSwitch { Header = "参与本次执行", IsOn = entry.Enabled };
         var dest = new ComboBox { Header = "移动到当前时段的通道", HorizontalAlignment = HorizontalAlignment.Stretch };
         foreach (var queue in queues) dest.Items.Add(ChannelName(queue.ChannelId));
         dest.SelectedIndex = c;
         var panel = Stack(enabled, Label("关闭后只跳过这一项。", 12, true), dest);
-        var result = await Ask(EntryName(entry), panel, "确定", entry.TaskId == "" ? null : "环境覆盖");
+        if (legacy) panel.Children.Add(Label(TaskCompatibilityGuard.ReasonFor(task!), 12, true));
+        var result = await Ask(EntryName(entry), panel, "确定", entry.TaskId == "" || legacy ? null : "环境覆盖");
         if (result == ContentDialogResult.Secondary) { await BindingAsync(entry.TaskId, q.ChannelId); return; }
         if (!Yes(result) || dest.SelectedIndex < 0) return;
         var target = dest.SelectedIndex;

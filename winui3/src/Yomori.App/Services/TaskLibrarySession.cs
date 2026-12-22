@@ -363,7 +363,9 @@ public sealed class TaskLibrarySession
     private static TaskConfig NormalizeForLibrary(TaskConfig source, bool resetIdentity)
     {
         var task = source.Clone();
-        task.Enabled = true;
+        var legacy = TaskCompatibilityGuard.IsLegacyMasTask(task);
+        if (resetIdentity && legacy) task.Enabled = false;
+        else if (!legacy) task.Enabled = true;
         task.ChannelId = string.Empty;
         task.ChannelDisplay = string.Empty;
         task.Order = 1;

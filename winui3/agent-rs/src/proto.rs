@@ -103,10 +103,6 @@ pub enum Frame {
         supports_pause: bool,
         #[serde(rename = "conditionalQueueTerminal", default, skip_serializing_if = "is_false")]
         conditional_queue_terminal: bool,
-        #[serde(rename = "masExecutor", default, skip_serializing_if = "is_zero_i32")]
-        mas_executor: i32,
-        #[serde(rename = "accountSid", default, skip_serializing_if = "String::is_empty")]
-        account_sid: String,
     },
     HelloOk {
         #[serde(default)]
@@ -370,167 +366,26 @@ pub enum Frame {
         #[serde(rename = "releaseAll", default, skip_serializing_if = "is_false")]
         release_all: bool,
     },
-    MasData {
+    /// 旧版 MAS 扩展帧：仅保留线级识别，解析后直接丢弃，不建立执行流、资产或下载状态。
+    #[serde(
+        rename = "mas_data",
+        alias = "mas_ack",
+        alias = "mas_ready",
+        alias = "mas_closed",
+        alias = "mas_component_begin",
+        alias = "mas_component_data",
+        alias = "mas_component_ack",
+        alias = "mas_component_abort",
+        alias = "mas_component_result",
+        alias = "mas_download_begin",
+        alias = "mas_download_data",
+        alias = "mas_download_ack",
+        alias = "mas_download_abort",
+        alias = "mas_download_result"
+    )]
+    MasExtension {
         #[serde(default)]
         id: String,
-        #[serde(rename = "executionId", default)]
-        execution_id: String,
-        #[serde(default)]
-        seq: i64,
-        #[serde(default)]
-        data: String,
-    },
-    MasAck {
-        #[serde(default)]
-        id: String,
-        #[serde(rename = "executionId", default)]
-        execution_id: String,
-        #[serde(default)]
-        seq: i64,
-    },
-    MasReady {
-        #[serde(default)]
-        id: String,
-        #[serde(rename = "executionId", default)]
-        execution_id: String,
-        #[serde(default)]
-        pid: i32,
-    },
-    MasClosed {
-        #[serde(default)]
-        id: String,
-        #[serde(rename = "executionId", default)]
-        execution_id: String,
-        #[serde(default)]
-        reason: String,
-    },
-    #[serde(rename = "mas_component_begin")]
-    MasComponentBegin {
-        #[serde(default)]
-        id: String,
-        #[serde(rename = "executionId", default)]
-        execution_id: String,
-        #[serde(default)]
-        name: String,
-        #[serde(default)]
-        hash: String,
-        #[serde(default)]
-        bytes: u64,
-    },
-    #[serde(rename = "mas_component_data")]
-    MasComponentData {
-        #[serde(default)]
-        id: String,
-        #[serde(rename = "executionId", default)]
-        execution_id: String,
-        #[serde(default)]
-        name: String,
-        #[serde(default)]
-        seq: i64,
-        #[serde(default)]
-        data: String,
-    },
-    #[serde(rename = "mas_component_ack")]
-    MasComponentAck {
-        #[serde(default)]
-        id: String,
-        #[serde(rename = "executionId", default)]
-        execution_id: String,
-        #[serde(default)]
-        name: String,
-        #[serde(default)]
-        seq: i64,
-    },
-    #[serde(rename = "mas_component_abort")]
-    MasComponentAbort {
-        #[serde(default)]
-        id: String,
-        #[serde(rename = "executionId", default)]
-        execution_id: String,
-        #[serde(default)]
-        name: String,
-        #[serde(default)]
-        reason: String,
-    },
-    #[serde(rename = "mas_component_result")]
-    MasComponentResult {
-        #[serde(default)]
-        id: String,
-        #[serde(rename = "executionId", default)]
-        execution_id: String,
-        #[serde(default)]
-        name: String,
-        #[serde(default)]
-        ok: bool,
-        #[serde(default)]
-        error: String,
-    },
-    #[serde(rename = "mas_download_begin")]
-    MasDownloadBegin {
-        #[serde(default)]
-        id: String,
-        #[serde(rename = "executionId", default)]
-        execution_id: String,
-        #[serde(rename = "transferId", default)]
-        transfer_id: String,
-        #[serde(rename = "accountSid", default)]
-        account_sid: String,
-        #[serde(default)]
-        name: String,
-        #[serde(default)]
-        hash: String,
-        #[serde(default)]
-        bytes: u64,
-    },
-    #[serde(rename = "mas_download_data")]
-    MasDownloadData {
-        #[serde(default)]
-        id: String,
-        #[serde(rename = "executionId", default)]
-        execution_id: String,
-        #[serde(rename = "transferId", default)]
-        transfer_id: String,
-        #[serde(default)]
-        seq: i64,
-        #[serde(default)]
-        data: String,
-    },
-    #[serde(rename = "mas_download_ack")]
-    MasDownloadAck {
-        #[serde(default)]
-        id: String,
-        #[serde(rename = "executionId", default)]
-        execution_id: String,
-        #[serde(rename = "transferId", default)]
-        transfer_id: String,
-        #[serde(default)]
-        seq: i64,
-    },
-    #[serde(rename = "mas_download_abort")]
-    MasDownloadAbort {
-        #[serde(default)]
-        id: String,
-        #[serde(rename = "executionId", default)]
-        execution_id: String,
-        #[serde(rename = "transferId", default)]
-        transfer_id: String,
-        #[serde(default)]
-        reason: String,
-    },
-    #[serde(rename = "mas_download_result")]
-    MasDownloadResult {
-        #[serde(default)]
-        id: String,
-        #[serde(rename = "executionId", default)]
-        execution_id: String,
-        #[serde(rename = "transferId", default)]
-        transfer_id: String,
-        #[serde(default)]
-        ok: bool,
-        #[serde(default)]
-        error: String,
-        #[serde(default)]
-        path: String,
     },
 }
 
@@ -572,20 +427,7 @@ impl Frame {
             | Frame::McpCall { id, .. }
             | Frame::McpReply { id, .. }
             | Frame::RelMouse { id, .. }
-            | Frame::MasData { id, .. }
-            | Frame::MasAck { id, .. }
-            | Frame::MasReady { id, .. }
-            | Frame::MasClosed { id, .. }
-            | Frame::MasComponentBegin { id, .. }
-            | Frame::MasComponentData { id, .. }
-            | Frame::MasComponentAck { id, .. }
-            | Frame::MasComponentAbort { id, .. }
-            | Frame::MasComponentResult { id, .. }
-            | Frame::MasDownloadBegin { id, .. }
-            | Frame::MasDownloadData { id, .. }
-            | Frame::MasDownloadAck { id, .. }
-            | Frame::MasDownloadAbort { id, .. }
-            | Frame::MasDownloadResult { id, .. } => id,
+            | Frame::MasExtension { id } => id,
         }
     }
 }
@@ -677,19 +519,10 @@ mod tests {
     }
 
     #[test]
-    fn mas_wire_contract() {
-        let data = r#"{"type":"mas_data","id":"c1","executionId":"0123456789abcdef0123456789abcdef","seq":3,"data":"AQID"}"#;
-        assert_eq!(parse_line(data).unwrap().to_line().unwrap(), data);
-        let ack = r#"{"type":"mas_ack","id":"c1","executionId":"0123456789abcdef0123456789abcdef","seq":3}"#;
-        assert_eq!(parse_line(ack).unwrap().to_line().unwrap(), ack);
-        let ready = r#"{"type":"mas_ready","id":"c1","executionId":"0123456789abcdef0123456789abcdef","pid":42}"#;
-        assert_eq!(parse_line(ready).unwrap().to_line().unwrap(), ready);
-        let closed = r#"{"type":"mas_closed","id":"c1","executionId":"0123456789abcdef0123456789abcdef","reason":"eof"}"#;
-        assert_eq!(parse_line(closed).unwrap().to_line().unwrap(), closed);
-
+    fn hello_does_not_advertise_mas_capability() {
         let hello = Frame::Hello {
             id: String::new(),
-            agent_version: "3.2.16".into(),
+            agent_version: "3.2.20".into(),
             implementation: "rust".into(),
             user: "u".into(),
             session_id: 1,
@@ -700,11 +533,35 @@ mod tests {
             last_phase: String::new(),
             supports_pause: true,
             conditional_queue_terminal: true,
-            mas_executor: 4,
-            account_sid: "S-1-5-21-1".into(),
         };
         let line = hello.to_line().unwrap();
-        assert!(line.contains(r#""masExecutor":4"#));
-        assert!(line.ends_with(r#","accountSid":"S-1-5-21-1"}"#) || line.contains(r#""accountSid":"S-1-5-21-1""#));
+        assert!(!line.contains("masExecutor"), "新代理不得通告 MAS 能力：{line}");
+        assert!(!line.contains("accountSid"), "新代理不再携带 MAS 账户绑定字段：{line}");
+    }
+
+    #[test]
+    fn legacy_mas_frames_are_recognized_for_wire_compatibility_only() {
+        let samples = [
+            r#"{"type":"mas_data","id":"c1","executionId":"exec","seq":3,"data":"AQID"}"#,
+            r#"{"type":"mas_ack","id":"c1","executionId":"exec","seq":3}"#,
+            r#"{"type":"mas_ready","id":"c1","executionId":"exec","pid":42}"#,
+            r#"{"type":"mas_closed","id":"c1","executionId":"exec","reason":"eof"}"#,
+            r#"{"type":"mas_component_begin","id":"c1","executionId":"exec","name":"pkg","hash":"h","bytes":20}"#,
+            r#"{"type":"mas_component_data","id":"c1","executionId":"exec","name":"pkg","seq":2,"data":"AQID"}"#,
+            r#"{"type":"mas_component_ack","id":"c1","executionId":"exec","name":"pkg","seq":2}"#,
+            r#"{"type":"mas_component_abort","id":"c1","executionId":"exec","name":"pkg","reason":"cancelled"}"#,
+            r#"{"type":"mas_component_result","id":"c1","executionId":"exec","name":"pkg","ok":false,"error":"bad"}"#,
+            r#"{"type":"mas_download_begin","id":"c1","executionId":"exec","transferId":"t1","accountSid":"S-1-5-21-1","name":"f.zip","hash":"h","bytes":10}"#,
+            r#"{"type":"mas_download_data","id":"c1","executionId":"exec","transferId":"t1","seq":1,"data":"AQID"}"#,
+            r#"{"type":"mas_download_ack","id":"c1","executionId":"exec","transferId":"t1","seq":1}"#,
+            r#"{"type":"mas_download_abort","id":"c1","executionId":"exec","transferId":"t1","reason":"x"}"#,
+            r#"{"type":"mas_download_result","id":"c1","executionId":"exec","transferId":"t1","ok":false,"error":"x","path":""}"#,
+        ];
+        for sample in samples {
+            match parse_line(sample).unwrap() {
+                Frame::MasExtension { id } => assert_eq!(id, "c1"),
+                other => panic!("旧 MAS 帧被识别成其他帧：{other:?}"),
+            }
+        }
     }
 }

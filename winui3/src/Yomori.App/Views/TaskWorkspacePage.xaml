@@ -59,7 +59,6 @@
                                 <MenuFlyout>
                                     <MenuFlyoutItem Text="全部任务" Tag="all" Click="OnFilter"/>
                                     <MenuFlyoutItem Text="普通脚本" Tag="script" Click="OnFilter"/>
-                                    <MenuFlyoutItem Text="MAS 插件" Tag="mas" Click="OnFilter"/>
                                     <MenuFlyoutItem Text="已归档" Tag="archive" Click="OnFilter"/>
                                 </MenuFlyout>
                             </Button.Flyout>

@@ -146,8 +146,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
     private async void OnManualSaveClicked(object sender, RoutedEventArgs e)
     {
         if (LibraryOwner is not null) { await LibraryOwner.SaveLibraryAsync(); return; }
-        var savingMas = HasMasDraft;
-        if (!await SaveScriptSettingsDraftAsync() || savingMas) return;
+        if (!await SaveScriptSettingsDraftAsync()) return;
         if (VM.SaveConfig()) return;
         SaveStatusText.Text = "保存失败";
         SaveStatusText.ClearValue(TextBlock.ForegroundProperty);
@@ -508,7 +507,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
     private void FocusTaskName()
     {
-        if (VM.SelectedTask is { IsScriptTask: true, MasPlugin: null } script)
+        if (VM.SelectedTask is { IsScriptTask: true } script && !TaskCompatibilityGuard.IsLegacyMasTask(script))
             OpenScriptSettings(script, "script");
         DispatcherQueue.TryEnqueue(() =>
         {
@@ -1078,7 +1077,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         ShowToggleNotice("停止未在 3 秒内完成。", "重试停止", () => App.MainWindow?.RetryStop());
     }
 
-    internal string? ScriptEditBlocker => HasMasDraft || _changingSettings ? "editor_dirty"
+    internal string? ScriptEditBlocker => _changingSettings ? "editor_dirty"
         : _editingSubtaskDraft is not null ? "subtask_draft"
         : _dragTask is not null || _dragSubtaskParent is not null ? "drag_active"
         : _scriptFolderTask is not null ? "folder_picker"
@@ -2891,8 +2890,6 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             ? "0 表示不限时。已保留超时动作，当前不会触发。"
             : action switch
         {
-            TimeoutActions.SkipAndContinue when EditorTask?.MasPlugin is not null =>
-                "超时后先结束 MAS 托管，再执行下一项。",
             TimeoutActions.SkipAndContinue => "不结束：超时后不杀进程，直接执行下一项。",
             TimeoutActions.StopAll => "停止全部任务：超时后结束当前项并停止本轮执行。",
             _ => "强制结束并继续：超时后结束进程并执行下一项。",
@@ -2901,7 +2898,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
     private void UpdatePathValidation(TaskConfig task, bool focusOnMissing = false)
     {
-        var missing = task.IsScriptTask && task.MasPlugin is null
+        var missing = task.IsScriptTask && !TaskCompatibilityGuard.IsLegacyMasTask(task)
                       && !string.IsNullOrWhiteSpace(task.ScriptPath)
                       && (task.ScriptProjectId is null || !ScriptRunsOnRemoteHost(task))
                       && !File.Exists(task.ScriptPath);
@@ -3104,12 +3101,6 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         if (_settingsTask is { } editing && !IsSettingsTarget(editing))
         {
             // 配置重载可能替换整个任务集合。原编辑会话不能重新绑定到同名的新任务上。
-            if (HasMasDraft)
-            {
-                MasGroupHost.IsEnabled = false;
-                ShowToggleNotice("原任务已移除或改派，不能继续写入。请返回编排并重新选择。", "知道了", null);
-                return;
-            }
             ClearSubtaskEditState();
             ResetSettingsLayout();
         }
@@ -3118,6 +3109,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         {
             var task = EditorTask;
             FormHost.DataContext = task;
+            LegacyTaskNotice.IsOpen = task is not null && TaskCompatibilityGuard.IsLegacyMasTask(task);
             RefreshScriptSummary(task);
 
             var hasSelection = task is not null;
@@ -3157,14 +3149,14 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             SelectByTag(ExternalLogEncodingBox, ExternalLogEncodings.Normalize(task.ExternalLogEncoding));
             ApplyExpanderMemory(task);
             UpdateTimeoutHint(task.TimeoutAction);
-            UpdatePathValidation(task, focusOnMissing: _settingsGroup == "script" && task.MasPlugin is null && task.ScriptProjectId is null);
+            UpdatePathValidation(task, focusOnMissing: _settingsGroup == "script" && !TaskCompatibilityGuard.IsLegacyMasTask(task) && task.ScriptProjectId is null);
             UpdateAdvancedModified(task);
 
             SyncTaskKindChrome(task);
 
             // 换任务或首次进入时刷新启动参数候选：候选依赖脚本路径，路径没变则走缓存（不重复读盘）。
             // 非脚本任务没有路径，直接跳过（否则每次切类型都白读一遍盘）。
-            if (task.IsScriptTask && task.MasPlugin is null)
+            if (task.IsScriptTask && !TaskCompatibilityGuard.IsLegacyMasTask(task))
             {
                 ReloadArgsForCurrentTask(autoFillPrimary: false);
             }
@@ -4220,7 +4212,6 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         }
 
         task.ScriptPath = path;
-        if (task.MasPlugin is not null) task.SynchronizeMasScriptRoot();
 
         if (string.IsNullOrWhiteSpace(task.Name) || task.Name.StartsWith("新任务", StringComparison.Ordinal))
         {
@@ -4275,7 +4266,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
                 }
 
                 var task = vm.SelectedTask;
-                if (task is null || !task.IsScriptTask || task.MasPlugin is not null)
+                if (task is null || !task.IsScriptTask || TaskCompatibilityGuard.IsLegacyMasTask(task))
                 {
                     task = vm.AddTaskRelativeToSelection("script");
                 }
@@ -4293,7 +4284,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
                 if (page1.SettingsOverview.Visibility != Visibility.Visible || page1.QueuePane.Visibility != Visibility.Collapsed)
                     return "FAIL: missing script settings overview";
                 page1.EnterSettingsGroup("script");
-                if (page1.BasicSection.Visibility != Visibility.Visible || page1.MasGroupHost.Visibility != Visibility.Collapsed)
+                if (page1.BasicSection.Visibility != Visibility.Visible)
                     return "FAIL: ordinary launch settings not isolated";
 
                 page1.TaskNameBox.Text = "星铁日常验证项";

@@ -1,6 +1,8 @@
 # MAS 插件宿主会话验收与测量流程
 
-本文对应已批准的 [MAS 插件宿主计划书](mas-plugin-host-plan.md) 中的测量与验收要求，配套工具为 [`winui3/tools/Measure-MasSession.ps1`](../winui3/tools/Measure-MasSession.ps1)。
+> 历史文档：MAS 插件宿主已移除，本文件仅保留历史设计记录，不再代表当前版本。
+
+本文对应已批准的 [MAS 插件宿主计划书](mas-plugin-host-plan.md) 中的测量与验收要求；配套的 `winui3/tools/Measure-MasSession.ps1` 已随 MAS 宿主移除，不再提供。
 
 ## 当前状态
 

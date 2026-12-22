@@ -15,7 +15,8 @@
                 Padding="6,2"
                 Background="{ThemeResource YomoriSurface2Brush}"
                 BorderBrush="{ThemeResource YomoriSemanticBorderBrush}"
-                BorderThickness="1">
+                BorderThickness="1"
+                ToolTipService.ToolTip="{Binding BadgeText}">
             <StackPanel Orientation="Horizontal" Spacing="4">
                 <Ellipse Width="6" Height="6" VerticalAlignment="Center"
                          Fill="{Binding StatusTone, Converter={StaticResource StatusToneToBrush}}" />

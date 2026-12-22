@@ -8,10 +8,7 @@
   <ItemGroup>
     <Compile Include="../../src/Yomori.App/Models/CalendarPlan.cs" Link="Production/Models/CalendarPlan.cs" />
     <Compile Include="../../src/Yomori.App/Models/TaskConfig.cs" Link="Production/Models/TaskConfig.cs" />
-    <Compile Include="../../src/Yomori.App/Models/MasProfile.cs" Link="Production/Models/MasProfile.cs" />
-    <Compile Include="../../src/Yomori.App/Models/MasEditorLocalization.cs" Link="Production/Models/MasEditorLocalization.cs" />
-    <Compile Include="../../src/Yomori.App/Models/MasEditorLocalizationCatalog.cs" Link="Production/Models/MasEditorLocalizationCatalog.cs" />
-    <Compile Include="../../src/Yomori.App/Services/MasHostSchema.cs" Link="Production/Services/MasHostSchema.cs" />
+    <Compile Include="../../src/Yomori.App/Models/TaskCompatibilityGuard.cs" Link="Production/Models/TaskCompatibilityGuard.cs" />
     <Compile Include="../../src/Yomori.App/Models/Enums.cs" Link="Production/Models/Enums.cs" />
     <Compile Include="../../src/Yomori.App/Models/TaskTypeModels.cs" Link="Production/Models/TaskTypeModels.cs" />
     <Compile Include="../../src/Yomori.App/Models/ExternalLogModels.cs" Link="Production/Models/ExternalLogModels.cs" />

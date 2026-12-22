@@ -20,8 +20,6 @@ public sealed partial class MainViewModel
     private const string CalendarRunDispatchFailed = "dispatch_failed";
 
     private int _calendarStartGate;
-    private readonly object _calendarMasGate = new();
-    private readonly List<CalendarMasLease> _calendarMasLeases = new();
 
     internal CalendarStore CalendarPlans { get; } = new(Path.Combine(AppPaths.BaseDir, "daily_orchestration.v2.json"));
 
@@ -244,6 +242,12 @@ public sealed partial class MainViewModel
         var plans = ResolveCalendarSlot(doc, activeSlot, channelId, checkedTargets);
         var previewLines = FormatCalendarPlanLines(plans);
         foreach (var line in previewLines) AppendLog("[日历编排] " + line);
+        foreach (var plan in plans)
+        {
+            if (plan.CompatibilityIssue is not { } issue) continue;
+            var taskId = issue.TaskId.Length == 0 ? "未分配" : issue.TaskId;
+            AppendLog($"[兼容检查] 任务 ID {taskId}，入口 calendar：{issue.Reason}");
+        }
 
         var ready = plans.Where(item => item.Ready).ToList();
         if (ready.Count == 0)
@@ -336,9 +340,6 @@ public sealed partial class MainViewModel
                 attached[plan] = current;
         }
         if (attached.Count > 0 && batchId.Length == 0) batchId = _runBatch.Id;
-        RememberCalendarMasLeases(attached.Select(pair =>
-            new CalendarMasLease(pair.Value, pair.Key.MasAccounts.ToArray())));
-
         var linkFailed = false;
         foreach (var (plan, run) in claims)
         {
@@ -482,7 +483,7 @@ public sealed partial class MainViewModel
             }
 
             PopulateCalendarQueue(plan, queue, library, duplicateIds, bindings);
-            if (plan.Tasks.Count == 0)
+            if (plan.Tasks.Count == 0 && plan.CompatibilityIssue is null)
                 plan.Blocked = plan.Skipped.Count > 0 ? "没有可执行的启用项" : "通道队列为空";
         }
 
@@ -538,8 +539,6 @@ public sealed partial class MainViewModel
     {
         var usedTargets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var usedAgents = new Dictionary<int, string>();
-        var usedMas = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var activeMas = CalendarActiveMasAccounts();
         var activeRemote = _sessions.Count(session => session.IsRemote && !session.CompletionReported);
         var remoteRemaining = Math.Max(0, RdpNativeLimits.MaxSessions - activeRemote);
 
@@ -567,29 +566,9 @@ public sealed partial class MainViewModel
                 continue;
             }
 
-            if (plan.MasAccounts.Any(activeMas.Contains))
-            {
-                plan.Blocked = "MAS 账号正在其他通道运行";
-                continue;
-            }
-
-            string? masOwner = null;
-            foreach (var key in plan.MasAccounts)
-            {
-                if (!usedMas.TryGetValue(key, out var owner)) continue;
-                masOwner = owner;
-                break;
-            }
-            if (masOwner is not null)
-            {
-                plan.Blocked = $"MAS 账号与通道「{masOwner}」冲突";
-                continue;
-            }
-
             if (plan.TargetKey.Length > 0) usedTargets[plan.TargetKey] = plan.ChannelName;
             if (!plan.Local && plan.Channel is { AgentPort: > 0 } portChannel)
                 usedAgents[portChannel.AgentPort] = plan.ChannelName;
-            foreach (var key in plan.MasAccounts) usedMas[key] = plan.ChannelName;
             if (!plan.Local) remoteRemaining--;
         }
     }
@@ -646,13 +625,21 @@ public sealed partial class MainViewModel
             }
 
             var label = string.IsNullOrWhiteSpace(configured.DisplayName) ? taskId : configured.DisplayName;
+            var task = configured.Clone();
+            if (TaskCompatibilityGuard.IsLegacyMasTask(task))
+            {
+                var issue = new TaskCompatibilityIssue(task, taskId, TaskCompatibilityGuard.ReasonFor(task));
+                plan.CompatibilityIssue = issue;
+                plan.Blocked = issue.Reason;
+                plan.Tasks.Clear();
+                plan.TaskNames.Clear();
+                return;
+            }
             if (configured.IsFinishTask)
             {
                 plan.Skipped.Add($"{label}：收尾任务不能加入排期");
                 continue;
             }
-
-            var task = configured.Clone();
             if (task.IsScriptTask)
             {
                 var bindingError = ApplyCalendarBinding(task, taskId, plan.ChannelId, plan.TargetKey, bindings);
@@ -668,14 +655,6 @@ public sealed partial class MainViewModel
                     plan.Skipped.Add($"{label}：{scriptError}");
                     continue;
                 }
-
-                var masError = ReadCalendarMasAccount(task, out var masKey);
-                if (masError is not null)
-                {
-                    plan.Skipped.Add($"{label}：{masError}");
-                    continue;
-                }
-                if (masKey is not null) plan.MasAccounts.Add(masKey);
             }
 
             task.Enabled = true;
@@ -715,21 +694,17 @@ public sealed partial class MainViewModel
         var workingDirectory = (selected.WorkingDirectory ?? string.Empty).Trim();
         var scriptPath = (selected.ScriptPath ?? string.Empty).Trim();
         var logPath = (selected.LogPath ?? string.Empty).Trim();
-        var scriptChanged = false;
         if (scriptPath.Length > 0)
         {
             task.ScriptPath = ResolveCalendarPath(workingDirectory, scriptPath);
-            scriptChanged = true;
         }
         else if (workingDirectory.Length > 0 && !string.IsNullOrWhiteSpace(task.ScriptPath) &&
                  !CalendarPathIsAbsolute(task.ScriptPath.Trim()))
         {
             task.ScriptPath = ResolveCalendarPath(workingDirectory, task.ScriptPath.Trim());
-            scriptChanged = true;
         }
 
         if (logPath.Length > 0) task.ExternalLogPath = ResolveCalendarPath(workingDirectory, logPath);
-        if (scriptChanged && task.MasPlugin is not null) task.SynchronizeMasScriptRoot();
         return null;
     }
 
@@ -773,11 +748,12 @@ public sealed partial class MainViewModel
     internal string? CalendarTaskBlockedReason(CalendarDocument doc, string taskId, string channelId, TaskConfig task)
     {
         if (task is null) return "配置缺失";
+        if (TaskCompatibilityGuard.IsLegacyMasTask(task)) return TaskCompatibilityGuard.ReasonFor(task);
         if (task.IsFinishTask) return "收尾任务不能加入排期";
         var normalizedChannel = TaskScopePlanner.NormalizeId(channelId);
         var checkedTask = task.Clone();
         if (!task.IsScriptTask)
-            return doc is null ? null : ReadCalendarMasAccount(checkedTask, out _, logErrors: false);
+            return null;
 
         if (doc is not null)
         {
@@ -789,8 +765,7 @@ public sealed partial class MainViewModel
             if (bindingError is not null) return bindingError;
         }
         var script = CalendarScriptBlocked(checkedTask, normalizedChannel.Length == 0);
-        if (script is not null) return script;
-        return ReadCalendarMasAccount(checkedTask, out _, logErrors: false);
+        return script;
     }
 
     private static string? CalendarScriptBlocked(TaskConfig task, bool local)
@@ -802,8 +777,6 @@ public sealed partial class MainViewModel
         try
         {
             var expanded = Environment.ExpandEnvironmentVariables(path);
-            if (task.MasPlugin is not null)
-                return File.Exists(expanded) || Directory.Exists(expanded) ? null : "本地入口路径不存在";
             return File.Exists(expanded) ? null : "本地入口文件不存在";
         }
         catch (Exception error) when (error is ArgumentException or IOException or
@@ -811,95 +784,6 @@ public sealed partial class MainViewModel
         {
             FailureLog.Write("calendar.local-path", error);
             return "本地入口路径无法读取";
-        }
-    }
-
-    private static string? ReadCalendarMasAccount(TaskConfig task, out string? masKey, bool logErrors = true)
-    {
-        masKey = null;
-        var plugin = (task.MasPlugin ?? string.Empty).Trim();
-        if (plugin.Length == 0) return null;
-
-        string? json;
-        try
-        {
-            json = task.ReadMasProfileJson();
-        }
-        catch (Exception error)
-        {
-            if (logErrors) FailureLog.Write("calendar.mas-profile-read", error);
-            return "MAS 配置无法读取";
-        }
-        if (string.IsNullOrWhiteSpace(json)) return "MAS 配置未完成";
-
-        try
-        {
-            MasComponents.Package? package = null;
-            try
-            {
-                package = MasPluginResolver.Resolve(task, remote: false) ?? MasComponents.FindTarget(plugin);
-            }
-            catch (Exception error)
-            {
-                if (logErrors) FailureLog.Write("calendar.mas-package", error);
-            }
-
-            var profile = MasProfile.Parse(json, package?.ScriptType ?? string.Empty, package?.Editor);
-            if (profile.AccountCount == 0 || string.IsNullOrEmpty(profile.SelectedAccountId))
-                return "MAS 账号未配置";
-            if (!profile.AccountEnabled) return "MAS 当前账号已停用";
-
-            var accountId = (profile.AccountId ?? string.Empty).Trim();
-            var accountName = (profile.AccountName ?? string.Empty).Trim();
-            var identity = accountId.Length > 0 ? "id:" + accountId
-                : accountName.Length > 0 ? "name:" + accountName
-                : "uid:" + profile.SelectedAccountId;
-            masKey = plugin.ToLowerInvariant() + "|" + identity.ToLowerInvariant();
-            return null;
-        }
-        catch (Exception error)
-        {
-            if (logErrors) FailureLog.Write("calendar.mas-profile-invalid", error);
-            return "MAS 配置无法读取";
-        }
-    }
-
-    private HashSet<string> CalendarActiveMasAccounts()
-    {
-        var active = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var leasedSessions = new HashSet<RdpChannelSession>();
-        lock (_calendarMasGate)
-        {
-            _calendarMasLeases.RemoveAll(lease => lease.Session.CompletionReported ||
-                !_sessions.Any(session => ReferenceEquals(session, lease.Session)));
-            foreach (var lease in _calendarMasLeases)
-            {
-                leasedSessions.Add(lease.Session);
-                foreach (var key in lease.Keys) active.Add(key);
-            }
-        }
-
-        foreach (var session in _sessions)
-        {
-            if (session.CompletionReported || leasedSessions.Contains(session)) continue;
-            foreach (var task in Tasks)
-            {
-                if (task is null || !task.Enabled || !task.IsScriptTask) continue;
-                if (!string.Equals(TaskScopePlanner.NormalizeId(task.ChannelId), session.ChannelId,
-                        StringComparison.OrdinalIgnoreCase)) continue;
-                if (ReadCalendarMasAccount(task, out var key, logErrors: false) is null &&
-                    key is not null)
-                    active.Add(key);
-            }
-        }
-        return active;
-    }
-
-    private void RememberCalendarMasLeases(IEnumerable<CalendarMasLease> leases)
-    {
-        lock (_calendarMasGate)
-        {
-            foreach (var lease in leases) _calendarMasLeases.Add(lease);
         }
     }
 
@@ -1005,7 +889,7 @@ public sealed partial class MainViewModel
         public List<TaskConfig> Tasks { get; } = new();
         public List<string> TaskNames { get; } = new();
         public List<string> Skipped { get; } = new();
-        public HashSet<string> MasAccounts { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public TaskCompatibilityIssue? CompatibilityIssue { get; set; }
         public string? Blocked { get; set; }
         public bool Local => ChannelId.Length == 0;
         public bool Ready => Blocked is null && Tasks.Count > 0;
@@ -1013,6 +897,4 @@ public sealed partial class MainViewModel
 
     private sealed record CalendarCheckedTarget(string ChannelId, string TargetKey,
         AgentStartGate.Target Target, bool Ready);
-
-    private sealed record CalendarMasLease(RdpChannelSession Session, IReadOnlyList<string> Keys);
 }

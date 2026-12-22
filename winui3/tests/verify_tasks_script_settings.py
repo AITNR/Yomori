@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 APP = ROOT / "winui3" / "src" / "Yomori.App"
 VIEWS = APP / "Views"
 XAML_NAME = "{http://schemas.microsoft.com/winfx/2006/xaml}Name"
-GROUP_KEYS = ("script", "account", "plan", "log", "subtask", "host")
+GROUP_KEYS = ("script", "log", "subtask", "host")
 
 
 def read_text(path: Path) -> str:
@@ -237,9 +237,7 @@ def test_xaml_keeps_orchestration_and_adds_inline_settings() -> None:
         "AccountCard",
         "PlanCard",
         "HostCard",
-        "MasGroupHost",
         "SettingsSteps",
-        "MasDetails",
         "TaskTiming",
         "OpenSettingsButton",
     }
@@ -280,17 +278,13 @@ def test_xaml_keeps_orchestration_and_adds_inline_settings() -> None:
         "quick settings must expose the detail entry",
     )
     require(
-        element_descends_from(named["MasDetails"], named["FormHost"], parents),
-        "MAS host management must remain inside the same page form",
-    )
-    require(
-        named["MasGroupHost"] in list(named["DetailContent"]),
-        "MasGroupHost must be mounted in the same TasksPage detail area",
-    )
-    require(
         named["SettingsOverview"] in list(named["DetailContent"]),
         "settings overview must use the same detail scroll area",
     )
+    xaml = read_text(VIEWS / "TasksPage.xaml")
+    for removed in ("MasGroupHost", "MasDetails", "MasPluginCardTemplate", "MAS 插件中心"):
+        require(removed not in xaml, f"TasksPage.xaml must not keep MAS-only surface `{removed}`")
+    require("LegacyTaskNotice" in named, "TasksPage.xaml must keep the generic legacy task notice")
 
     tags = {node.get("Tag") for node in root.iter()}
     require(
@@ -318,6 +312,13 @@ def test_same_page_layout_is_full_width() -> None:
         locate_method(settings, name)
 
     open_code = method_code(settings, "OpenScriptSettings")
+    require_in_order(
+        open_code,
+        "if (TaskCompatibilityGuard.IsLegacyMasTask(task))",
+        "LegacyTaskNotice.IsOpen = true;",
+        "return;",
+        where="OpenScriptSettings legacy guard",
+    )
     for token in (
         "task.IsScriptTask",
         "VM.ScopeTasks.Contains(task)",
@@ -357,12 +358,11 @@ def test_same_page_layout_is_full_width() -> None:
     )
 
 
-def test_entry_points_and_old_mas_dialog_removal() -> None:
+def test_entry_points_and_legacy_task_guards() -> None:
     settings = read_text(VIEWS / "TasksPage.ScriptSettings.cs")
-    mas = read_text(VIEWS / "TasksPage.Mas.cs")
-    draft = read_text(VIEWS / "TasksPage.MasDraft.cs")
     catalog = read_text(VIEWS / "TasksPage.ScriptCatalog.cs")
     page = read_text(VIEWS / "TasksPage.xaml.cs")
+    library_editor = read_text(VIEWS / "TasksPage.LibraryEditor.cs")
 
     on_open = method_code(settings, "OnOpenScriptSettings")
     require(
@@ -372,8 +372,10 @@ def test_entry_points_and_old_mas_dialog_removal() -> None:
 
     focus_name = method_code(page, "FocusTaskName")
     require(
+        "TaskCompatibilityGuard.IsLegacyMasTask(script)" in focus_name
+        and
         'OpenScriptSettings(script, "script")' in focus_name,
-        "manual add must open the new script directly in the script group",
+        "manual add must skip legacy tasks and open ordinary scripts in the script group",
     )
     added = catalog.find("RecordAddedTask(task)")
     opened = catalog.find('OpenScriptSettings(task, "script")')
@@ -382,14 +384,25 @@ def test_entry_points_and_old_mas_dialog_removal() -> None:
         "catalog add must open settings only after the real task is created",
     )
 
-    mas_editor = method_code(mas, "EditMasProfileAsync")
     require(
-        'OpenScriptSettings(task, "script")' in mas_editor,
-        "MAS host edit entry must switch to the inline script settings group",
-    )
-    require(
-        'PrimaryButtonText = "保存加密配置"' not in (mas + draft + settings),
+        'PrimaryButtonText = "保存加密配置"' not in settings,
         "the old MAS editor dialog must not return; inline groups own the save button",
+    )
+    for removed in (
+        VIEWS / "TasksPage.Mas.cs",
+        VIEWS / "TasksPage.MasDraft.cs",
+        VIEWS / "TasksPage.MasPluginCenter.cs",
+        VIEWS / "MasPluginCard.cs",
+    ):
+        require(not removed.exists(), f"MAS-only view source must stay removed: {removed.name}")
+
+    edit_library = method_code(library_editor, "EditLibraryGroup")
+    require_in_order(
+        edit_library,
+        "if (TaskCompatibilityGuard.IsLegacyMasTask(task))",
+        "LibraryOwner.ShowLegacyTaskNotice();",
+        "return;",
+        where="EditLibraryGroup legacy guard",
     )
 
     back = method_code(settings, "OnSettingsBack")
@@ -401,234 +414,106 @@ def test_entry_points_and_old_mas_dialog_removal() -> None:
     )
 
 
-def test_group_routes_and_mas_isolation() -> None:
+def test_settings_group_routes_and_legacy_isolation() -> None:
     settings = read_text(VIEWS / "TasksPage.ScriptSettings.cs")
-    draft = read_text(VIEWS / "TasksPage.MasDraft.cs")
-    show_signature = method_signature(draft, "ShowMasGroupAsync")
-    require(
-        re.search(
-            r"\bShowMasGroupAsync\s*\(\s*TaskConfig\s+task\s*,\s*string\s+group\s*\)",
-            show_signature,
-        ),
-        "ShowMasGroupAsync(TaskConfig, string) contract changed",
-    )
-    show_mas = method_code(draft, "ShowMasGroupAsync")
-    for token in (
-        "if (task.MasPlugin is null || !task.IsScriptTask)",
-        "if (!IsSettingsTarget(task))",
-        "if (!VM.CanEdit || VM.IsRunning)",
-        "task.ReadMasProfileJson()",
-        "await created.ShowGroupAsync(group)",
-    ):
-        require(token in show_mas, f"ShowMasGroupAsync must retain `{token}`")
-    require(
-        "SetMasProfileJson" not in show_mas,
-        "opening a MAS group must never write or replace encrypted configuration",
-    )
-    require(
-        "ReferenceEquals(_masDraft, session)" in method_code(draft, "SetMasGroupContent")
-        and "MasGroupHost.Content = content;" in method_code(draft, "SetMasGroupContent"),
-        "MAS group content must be attached only for the active draft",
-    )
-
-    normalize = draft[draft.index("NormalizeMasGroup") : draft.index("ShowMasHostMessage")]
-    require(
-        '"account" => "account"' in normalize
-        and '"plan" => "plan"' in normalize
-        and '_ => "script"' in normalize,
-        "MAS group normalization must cover script, account and plan",
-    )
 
     sync = method_code(settings, "SyncSettingsSections")
     titles = re.search(r"SettingsGroupTitle\.Text\s*=\s*_settingsGroup switch \{(.*?)\};", sync)
     require(titles is not None, "settings group title routing was not found")
     for group in GROUP_KEYS:
         require(f'"{group}"' in titles.group(1), f"group title routing lost `{group}`")
+    for removed in ('"account"', '"plan"'):
+        require(removed not in titles.group(1), f"group title routing must not keep `{removed}`")
     for token in (
         '_settingsGroup == "host"',
         '_settingsGroup == "script"',
         '_settingsGroup == "log"',
         '_settingsGroup == "subtask"',
-        '_settingsGroup is "script" or "account" or "plan"',
-        "MasGroupHost.Visibility = Show(plugin)",
-        "MasGroupHost.IsEnabled = VM.CanEdit && !VM.IsRunning",
+        "var legacy = TaskCompatibilityGuard.IsLegacyMasTask(task);",
+        "TaskTimeoutSettings.Visibility = Show(!legacy);",
+        "OpenSettingsButton.Visibility = Show(!open && !legacy);",
     ):
         require(token in sync, f"SyncSettingsSections must retain `{token}`")
+    for removed in ("MasGroupHost", "MasPlugin", "ShowMasGroupAsync"):
+        require(removed not in sync, f"SyncSettingsSections must not keep MAS branch `{removed}`")
 
     cards = method_code(settings, "OnSettingsCardClick")
     require(
         re.search(
-            r'sender == LaunchCard \? "script" : sender == HostCard \? "host"',
+            r'sender == LaunchCard \? "script" : sender == HostCard \? "host"\s*'
+            r': sender == AccountCard \? "log" : "subtask"',
             cards,
         ),
-        "overview must route launch and host cards to script/host",
-    )
-    require(
-        re.search(r'sender == AccountCard \? \(mas \? "account" : "log"\)', cards),
-        "overview must route account to MAS account or ordinary log",
-    )
-    require(
-        re.search(r': \(mas \? "plan" : "subtask"\)', cards),
-        "overview must route plan to MAS plan or ordinary subtask",
+        "overview must route launch, log, subtask and host cards to ordinary groups",
     )
 
     enter = method_code(settings, "EnterSettingsGroup")
     require_in_order(
         enter,
-        'if (task.MasPlugin is not null && group != "host" && (!VM.CanEdit || VM.IsRunning)) return;',
-        'if (task.MasPlugin is not null && group != "host")',
-        "await ShowMasGroupAsync(task, group);",
+        "if (_changingSettings || _settingsTask is not { } task || !IsSettingsTarget(task)) return;",
+        "_settingsGroup = group;",
+        "SyncSettingsSections(task);",
         where="EnterSettingsGroup",
     )
+    require("ShowMasGroupAsync" not in enter and "MasGroupHost" not in enter,
+            "EnterSettingsGroup must not retain MAS group loading")
+
+    target = method_code(settings, "IsSettingsTarget")
+    require_in_order(
+        target,
+        "if (TaskCompatibilityGuard.IsLegacyMasTask(task) || !task.IsScriptTask) return false;",
+        "LibraryOwner is not null",
+        "VM.Tasks.Contains(task) && VM.ScopeTasks.Contains(task)",
+        where="IsSettingsTarget",
+    )
+    picker = method_code(settings, "RefreshSettingsTaskPicker")
     require(
-        "if (MasGroupHost.Content is null)" in enter
-        and "_settingsGroup = null;" in enter,
-        "failed MAS group loads must return to the overview instead of a blank group",
+        "VM.ScopeTasks.Where(t => t.IsScriptTask && !TaskCompatibilityGuard.IsLegacyMasTask(t))" in picker,
+        "the settings task picker must exclude legacy MAS tasks",
     )
 
 
 def test_draft_leave_save_and_navigation_guards() -> None:
     settings = read_text(VIEWS / "TasksPage.ScriptSettings.cs")
-    draft = read_text(VIEWS / "TasksPage.MasDraft.cs")
     page = read_text(VIEWS / "TasksPage.xaml.cs")
     main_window = read_text(VIEWS / "MainWindow.xaml.cs")
     main_settings = read_text(VIEWS / "MainWindow.ScriptSettings.cs")
 
-    signature = method_signature(draft, "ConfirmMasDraftLeaveAsync")
-    require("Task<bool>" in signature, "ConfirmMasDraftLeaveAsync must be awaitable")
-
-    confirm = method_code(draft, "ConfirmMasDraftLeaveAsync")
-    require_in_order(
-        confirm,
-        "if (!session.HasPendingChanges())",
-        "new ContentDialog",
-        'PrimaryButtonText = "保存"',
-        'SecondaryButtonText = "放弃"',
-        'CloseButtonText = "继续编辑"',
-        where="ConfirmMasDraftLeaveAsync",
-    )
-    dirty_check = re.search(
-        r"if \(!session\.HasPendingChanges\(\)\) \{(.*?)\}", confirm
-    )
-    require(
-        dirty_check is not None and "ClearMasDraft(session);" in dirty_check.group(1),
-        "an unchanged MAS draft must leave without prompting",
-    )
-    primary = re.search(r"if \(result == ContentDialogResult\.Primary\) \{(.*?)\}", confirm)
-    require(primary is not None, "MAS leave dialog must handle Save")
-    require_in_order(
-        primary.group(1),
-        "SaveMasDraftInternalAsync",
-        "ClearMasDraft(session);",
-        where="ConfirmMasDraftLeaveAsync save choice",
-    )
-    secondary = re.search(r"if \(result == ContentDialogResult\.Secondary\) \{(.*?)\}", confirm)
-    require(secondary is not None, "MAS leave dialog must handle Discard")
-    require(
-        "ClearMasDraft(session);" in secondary.group(1)
-        and "Save" not in secondary.group(1),
-        "Discard must clear the draft without saving",
-    )
-    require(
-        confirm.rfind("return false;") > confirm.find("ContentDialogResult.Secondary"),
-        "Continue editing must keep the draft and cancel navigation",
-    )
-
-    can_write = re.search(
-        r"private\s+bool\s+CanWriteMasDraft\s*\([^)]*\)\s*=>\s*(.*?);",
-        draft,
-        re.S,
-    )
-    require(can_write is not None, "CanWriteMasDraft guard was not found")
-    can_write_text = collapse_ws(mask_csharp(can_write.group(1), keep_strings=True))
-    for token in (
-        "_isPageLoaded",
-        "App.MainWindow is not null",
-        "VM.CanEdit",
-        "!VM.IsRunning",
-        "ReferenceEquals(_masDraft, session)",
-        "IsSettingsTarget(session.Target)",
-        "session.Matches(session.Target)",
-    ):
-        require(token in can_write_text, f"MAS write guard lost `{token}`")
-
-    matches_decl = re.search(
-        r"\binternal\s+bool\s+Matches\s*\(TaskConfig task\)\s*=>\s*(.*?);",
-        draft,
-        re.S,
-    )
-    require(matches_decl is not None, "MAS draft identity check Matches was not found")
-    matches = collapse_ws(
-        mask_csharp(matches_decl.group(1), keep_strings=True)
-    )
-    for token in (
-        "ReferenceEquals(Target, task)",
-        "_pluginName",
-        "_scriptPath",
-        "_storedProfileJson",
-    ):
-        require(token in matches, f"MAS draft identity check lost `{token}`")
-
-    save = method_code(draft, "SaveMasDraftInternalAsync")
-    require_in_order(
-        save,
-        "await session.PrepareForCommitAsync()",
-        "targetTask.SetMasProfileJson(json);",
-        "VM.SaveConfig()",
-        where="SaveMasDraftInternalAsync",
-    )
-    rollback = re.search(
-        r"if \(LibraryOwner is not null \? !LibraryOwner\.PersistDraft\(\) : !VM\.SaveConfig\(\)\) \{(.*?)\}",
-        save,
-    )
-    require(
-        rollback is not None
-        and "targetTask.MasProfileJson = previousProfile;" in rollback.group(1),
-        "a failed disk save must restore the previous in-memory MAS value",
-    )
-    require(
-        re.search(
-            r"catch \(Exception error\) \{\s*targetTask\.MasProfileJson = previousProfile;",
-            save,
-        ),
-        "an exception while saving disk must also restore the previous MAS value",
-    )
-
     finish = method_code(settings, "FinishSettingsEditAsync")
     require_in_order(
         finish,
-        "CommitPendingFormEdits()",
+        "if (_changingSettings) return Task.FromResult(false);",
+        "if (!CommitPendingFormEdits()) return Task.FromResult(false);",
         "FlushTaskToggles();",
-        "ConfirmMasDraftLeaveAsync()",
-        "MasGroupHost.Content = null;",
         "ClearSubtaskEditState();",
+        "return Task.FromResult(true);",
         where="FinishSettingsEditAsync",
     )
+    require("MasDraft" not in finish and "MasGroupHost" not in finish,
+            "FinishSettingsEditAsync must not keep MAS draft cleanup")
 
     leave = method_code(settings, "TryLeaveScriptSettingsAsync")
     require_in_order(
         leave,
+        "if (_settingsTask is null) return true;",
         "if (!await FinishSettingsEditAsync()) return false;",
         "CloseSettingsView();",
         "FocusSettings(OpenSettingsButton, _quickScroll);",
         where="TryLeaveScriptSettingsAsync",
     )
 
-    target = re.search(
-        r"private\s+bool\s+IsSettingsTarget\s*\(TaskConfig task\)\s*=>\s*(.*?);",
-        settings,
-        re.S,
-    )
-    require(target is not None, "IsSettingsTarget guard was not found")
-    target_text = collapse_ws(mask_csharp(target.group(1), keep_strings=True))
+    target = method_code(settings, "IsSettingsTarget")
     for token in (
-        "task.IsScriptTask",
+        "TaskCompatibilityGuard.IsLegacyMasTask(task)",
+        "!task.IsScriptTask",
+        "LibraryOwner is not null",
+        "ReferenceEquals(EditorTask, task)",
         "VM.Tasks.Contains(task)",
         "VM.ScopeTasks.Contains(task)",
         "ReferenceEquals(VM.SelectedTask, task)",
         "task.ChannelId == _settingsChannel",
     ):
-        require(token in target_text, f"settings target check lost `{token}`")
+        require(token in target, f"settings target check lost `{token}`")
 
     switch_task = method_code(settings, "OnSettingsTaskChanged")
     require_in_order(
@@ -641,19 +526,21 @@ def test_draft_leave_save_and_navigation_guards() -> None:
         "target.ChannelId != _settingsChannel" in switch_task,
         "task switching must stay inside the original channel",
     )
+    require(
+        "IsSettingsTarget(current)" in switch_task and "!target.IsScriptTask" in switch_task,
+        "task switching must re-check the target and exclude legacy MAS tasks",
+    )
 
     manual_save = method_code(page, "OnManualSaveClicked")
     require_in_order(
         manual_save,
-        "var savingMas = HasMasDraft;",
-        "await SaveScriptSettingsDraftAsync()",
-        "VM.SaveConfig()",
+        "if (LibraryOwner is not null) { await LibraryOwner.SaveLibraryAsync(); return; }",
+        "if (!await SaveScriptSettingsDraftAsync()) return;",
+        "if (VM.SaveConfig()) return;",
         where="OnManualSaveClicked",
     )
-    require(
-        "if (!await SaveScriptSettingsDraftAsync() || savingMas) return;" in manual_save,
-        "a manual MAS save must not immediately save the whole task form a second time",
-    )
+    require("savingMas" not in manual_save and "HasMasDraft" not in manual_save,
+            "manual save must not retain the MAS draft special case")
 
     leave_guard = method_code(main_settings, "GuardScriptSettingsLeaveAsync")
     require(
@@ -891,11 +778,11 @@ def test_keyboard_selftest_and_existing_controls_remain() -> None:
         "page1.EnterSettingsGroup(\"script\")",
         "page1.EnterSettingsGroup(\"log\")",
         "page1.EnterSettingsGroup(\"host\")",
-        "page1.MasGroupHost.Visibility",
         "page1.LogSection.Visibility",
         "page1.TaskTiming.Visibility",
         "page1.AdvancedRoot.IsExpanded = true",
         "page1.WindowKeywordsBox.Text",
+        "TaskCompatibilityGuard.IsLegacyMasTask(task)",
     ):
         require(token in selftest, f"existing in-app UI selftest lost `{token}`")
 
@@ -1092,9 +979,13 @@ def test_library_owns_editor_target() -> None:
     catalog = read_text(VIEWS / "TasksPage.ScriptCatalog.cs")
     require("LibraryOwner is null ? VM.SelectedTask : LibraryOwner.Draft" in adapter,
             "the library must never fall through to the legacy selection")
-    mas_center = read_text(VIEWS / "TasksPage.MasPluginCenter.cs")
-    require("LibraryOwner.CreateDraft(added, false)" in mas_center and "ScriptSetup.NewScript(project" in catalog,
-            "both catalog paths must support independent creation")
+    require("internal Task AddLibraryTaskAsync() => ShowScriptCatalogAsync();" in adapter,
+            "the library new-task entry must use the ordinary script picker")
+    require('ScriptSetup.NewScript(project, "")' in catalog
+            and 'LibraryOwner.CreateDraft(project is null ? new TaskConfig { Name = "" } : ScriptSetup.NewScript(project, ""), true);' in catalog,
+            "the ordinary script catalog must support independent creation")
+    require("ShowMasPluginCenterAsync" not in adapter and "ShowMasPluginCenterAsync" not in catalog,
+            "the library must not keep a MAS plugin-center entry")
     for forbidden in ("VM.SelectedTask =", "VM.AddTaskRelativeToSelection(", "VM.SaveConfig(", "VM.Start("):
         require(forbidden not in library, f"library touched the legacy queue via {forbidden}")
     require_in_order(method_code(library, "ImportAsync"), "VM.PreviewCalendarImport(",
@@ -1106,14 +997,16 @@ def test_library_owns_editor_target() -> None:
 
 def test_new_task_catalog_uses_the_visible_dialog_root() -> None:
     workspace = read_text(VIEWS / "TaskWorkspacePage.Library.cs")
+    workspace_page = read_text(VIEWS / "TaskWorkspacePage.xaml.cs")
     adapter = read_text(VIEWS / "TasksPage.LibraryEditor.cs")
     catalog = read_text(VIEWS / "TasksPage.ScriptCatalog.cs")
     new_task = method_code(workspace, "NewTaskAsync")
     require('ActionButton("新建任务", () => { ShowNewTaskMenu();' in workspace
-            and 'Text = "Yomori 适配"' in workspace and 'Text = "MAS 插件中心"' in workspace
-            and "await _form.AddLibraryTaskAsync(mas);" in new_task
-            and "=> mas ? ShowMasPluginCenterAsync(null) : ShowScriptCatalogAsync();" in adapter,
-            "both task-library menu choices must open separate pickers without showing the editor")
+            and 'new MenuFlyoutItem { Text = "Yomori 适配" }' in workspace
+            and 'Text = "MAS 插件中心"' not in workspace
+            and "await _form.AddLibraryTaskAsync();" in new_task
+            and "internal Task AddLibraryTaskAsync() => ShowScriptCatalogAsync();" in adapter,
+            "the task-library menu must only open the ordinary script picker without showing the editor")
     require("FormSlot.Visibility = Visibility.Collapsed;" in method_code(workspace, "ShowOverview")
             and "FormSlot.Visibility" not in new_task,
             "opening the picker must not depend on showing the editor")
@@ -1131,32 +1024,16 @@ def test_new_task_catalog_uses_the_visible_dialog_root() -> None:
                      where="script picker root, dimensions and display")
     require("XamlRoot.Size" not in picker,
             "the picker must not directly read the hidden editor root")
-    mas = read_text(VIEWS / "TasksPage.MasPluginCenter.cs")
-    picker = method_code(mas, "ShowMasPluginCenterAsync")
-    require_in_order(picker,
-                     "var dialogRoot = (LibraryOwner is { } owner ? owner.XamlRoot : XamlRoot) ?? window.Content?.XamlRoot;",
-                     'Title = "MAS 插件中心",', "XamlRoot = dialogRoot,", "await DialogHelper.ShowAsync(dialog);",
-                     where="MAS picker root and display")
-    require("MasCatalog.ReadAsync" not in method_code(catalog, "ShowScriptCatalogAsync")
-            and "browsingMas" not in catalog, "the script picker must not open or refresh the MAS market")
-    require("TryEnqueue(ShowNewTaskMenu)" in read_text(VIEWS / "TaskWorkspacePage.xaml.cs"),
+    for token in ("搜索游戏、脚本或框架", "没有你的脚本？手动添加",
+                  "ScriptSetup.NewScript(project", "LibraryOwner.CreateDraft("):
+        require(token in picker, f"ordinary script picker lost `{token}`")
+    for removed in ("MasCatalog", "ShowMasPluginCenterAsync", "OnManageMasComponents",
+                    "OnChangeMasProgram", "browsingMas"):
+        require(removed not in catalog, f"script picker must not retain MAS market path `{removed}`")
+    require("TryEnqueue(ShowNewTaskMenu)" in workspace_page,
             "returning from queue creation must reopen the same task entry menu")
-    require('Template)Resources["MasPluginCardTemplate"]' in mas and
-            'Template)Resources["ScriptCatalogItemsPanel"]' in mas,
-            "MAS cards must use the shared script grid")
-    require_in_order(mas, "void SelectChannel", "MasPreviewPluginIds", "VM.SaveConfig()", "card.Preview = preview;",
-                     "void ShowMasSelection", "async Task InstallMasAsync",
-                     where="one-plugin channel preference and separate explicit installation")
-    require("target.Version, candidate.Version" in mas and "target.PluginId, candidate.UpstreamPluginId" in mas
-            and "ExactTarget(card), pendingPackage" in mas,
-            "same-version same-identity and confirmation guards are required")
-    official = mas.split("officialPreviewButton.Click +=", 1)[1].split("void ShowMasSelection(", 1)[0]
-    require("ReadOfficialPreflightAsync(" in official and "ReferenceEquals(plugins.SelectedItem, card)" in official
-            and "card.Candidate == candidate" in official and "remote || !IsCurrent()" in official,
-            "official preview must be explicit, local, and scoped to the same candidate")
-    require("InstallMasAsync(" not in official and "IsPrimaryButtonEnabled" not in official
-            and "FindReadyForActionAsync(" not in official,
-            "official preview must not grant installation or execution")
+    require('Template)Resources["ScriptCatalogItemsPanel"]' in catalog,
+            "ordinary script cards must keep the shared script grid")
 
 
 
@@ -1185,39 +1062,100 @@ def test_workspace_mode_refresh_and_claim_preview() -> None:
     require_in_order(start, "CalendarStore.IsOccupied", "remaining.Count == 0", "remaining.Select", "VM.PreviewCalendarSlot", "await Ask(", "VM.StartCalendarSlotAsync(", where="claim-aware confirmation")
 
 
-def test_mas_account_switch_waits_for_xaml_selection() -> None:
-    draft = read_text(VIEWS / "TasksPage.MasDraft.cs")
-    for handler in ("OnAccountPickerSelectionChanged", "OnPlanAccountPickerSelectionChanged"):
-        selection = method_code(draft, handler)
-        require("RequestAccountSwitch(" in selection, f"{handler} must queue the selection")
-        for unsafe in ("RefreshAccountPicker(", "LoadCurrentAccount(", "TryCommitAllAsync("):
-            require(unsafe not in selection, f"{handler} mutates the form inside SelectionChanged")
-    queue = method_code(draft, "ScheduleAccountSwitch")
-    require_in_order(queue, "IsCurrentAccountEditor(", "IsAccountSwitchPopupOpen()",
-                     "TryEnqueue(ApplyPendingAccountSwitch)", where="deferring account selection")
-    require("_accountPicker.DropDownClosed +=" in draft and "_planAccountPicker.DropDownClosed +=" in draft,
-            "both selectors must resume pending work after their popup closes")
-    apply = method_code(draft, "ApplyPendingAccountSwitch")
-    require_in_order(apply, "IsCurrentAccountEditor(", "IsAccountSwitchPopupOpen()",
-                     "await TryCommitAllAsync(", "IsCurrentAccountEditor(", "_pendingAccountSwitch is not null",
-                     "if (!committed)", "RestoreAccountSwitchSelection();",
-                     "Profile.SelectAccount(request.Uid)", "LoadCurrentAccount()",
-                     where="validate original draft before switching accounts")
-    require("SaveConfig(" not in apply and "PersistDraft(" not in apply, "selection is not a save operation")
-    for picker, source, refresh in (("_accountPicker", "_accountOptions", "RefreshAccountPicker"),
-                                   ("_planAccountPicker", "_planAccountOptions", "RefreshPlanAccountPicker"),
-                                   ("_accountPlanPicker", "_accountPlanOptions", "RefreshAccountPlanPicker")):
-        require(f"ItemsSource = {source}" in draft and f"{picker}.ItemsSource =" not in draft,
-                f"{picker} must keep a stable item source")
-        require("SyncPickerOptions(" in method_code(draft, refresh), f"{refresh} must reuse existing options")
-    sync = method_code(draft, "SyncPickerOptions")
-    require_in_order(sync, "string.Equals(candidate.Tag as string, key, StringComparison.Ordinal)",
-                     "if (item is null)", "items.Insert(", "if (current != index)", "items.Move(",
-                     "if (!ReferenceEquals(picker.SelectedItem, next))", where="keep stable option containers")
+def test_legacy_tasks_stay_visible_and_guarded() -> None:
+    guard = read_text(APP / "Models/TaskCompatibilityGuard.cs")
+    predicate = re.search(
+        r"public\s+static\s+bool\s+IsLegacyMasTask\s*\(TaskConfig\?\s+task\)\s*=>\s*(.*?);",
+        mask_csharp(guard),
+        re.S,
+    )
+    require(predicate is not None, "TaskCompatibilityGuard.IsLegacyMasTask was not found")
+    predicate_text = collapse_ws(predicate.group(1))
+    for token in ("task.MasPlugin", "task.MasCommunityHash", "task.MasProfileJson", "string.IsNullOrEmpty"):
+        require(token in predicate_text, f"legacy detection lost `{token}`")
+    for forbidden in ("Name", "ScriptPath", "Directory", "AUTO-MAS"):
+        require(forbidden not in predicate_text, f"legacy detection must not guess from `{forbidden}`")
+
+    task_config = read_text(APP / "Models/TaskConfig.cs")
+    for key in ('[JsonPropertyName("mas_plugin")]',
+                '[JsonPropertyName("mas_community_hash")]',
+                '[JsonPropertyName("mas_profile_json")]'):
+        require(key in task_config, f"TaskConfig must keep compatibility key {key}")
+    for removed in ("ReadMasProfileJson", "SetMasProfileJson", "BindMas", "SynchronizeMasScriptRoot",
+                    "ProtectedData", "ProtectedMemory"):
+        require(removed not in task_config, f"TaskConfig must not retain `{removed}`")
+
+    for folder in (APP / "Models", APP / "Services", APP / "Views"):
+        leftovers = sorted(path.name for path in folder.glob("Mas*.cs"))
+        require(not leftovers, f"MAS-only C# files remain in {folder.name}: {leftovers}")
+
+    library = read_text(VIEWS / "TaskWorkspacePage.Library.cs")
+    require("if (_filter == \"script\" && (legacy || !task.IsScriptTask)) continue;" in library,
+            "only the ordinary script filter may exclude legacy tasks from the default list")
+    require("var subtitle = legacy ? TaskCompatibilityGuard.LegacyMasUnavailableLabel" in library,
+            "the default task list must label legacy tasks as unavailable")
+    require_in_order(
+        method_code(library, "OpenGroup"),
+        "if (TaskCompatibilityGuard.IsLegacyMasTask(Draft))",
+        "ShowLegacyTaskNotice();",
+        "return;",
+        where="OpenGroup legacy guard",
+    )
+    require("duplicate.IsEnabled = false;" in library
+            and "旧 MAS 任务副本会保留旧字段，仍不可执行" in library,
+            "duplicating a legacy task must be disabled with a compatibility explanation")
+    require("if (open && !TaskCompatibilityGuard.IsLegacyMasTask(task))" in library,
+            "new drafts must not open the script editor for legacy tasks")
+
+    queues = read_text(VIEWS / "TaskWorkspacePage.Queues.cs")
+    require("TaskCompatibilityGuard.LegacyMasUnavailableLabel" in queues
+            and "TaskCompatibilityGuard.ReasonFor(task)" in queues,
+            "calendar queues must show the generic legacy unavailable reason")
+    require("!TaskCompatibilityGuard.IsLegacyMasTask(x.Task)" in queues,
+            "calendar queue task choices must exclude legacy tasks")
+    require('entry.TaskId == "" || legacy ? null : "环境覆盖"' in queues,
+            "legacy queue entries must not expose ordinary script environment overrides")
+
+    catalog = read_text(VIEWS / "TasksPage.ScriptCatalog.cs")
+    summary = method_code(catalog, "RefreshScriptSummary")
+    require_in_order(
+        summary,
+        "if (task is not null && TaskCompatibilityGuard.IsLegacyMasTask(task))",
+        "ScriptSummaryCard.Visibility = Visibility.Collapsed;",
+        "LegacyScriptPathRow.Visibility = Visibility.Collapsed;",
+        "return;",
+        where="RefreshScriptSummary legacy guard",
+    )
+
+    page = read_text(VIEWS / "TasksPage.xaml.cs")
+    require("LegacyTaskNotice.IsOpen = task is not null && TaskCompatibilityGuard.IsLegacyMasTask(task);" in page,
+            "TasksPage must show the generic legacy notice from the selected task")
+    require("task.IsScriptTask && !TaskCompatibilityGuard.IsLegacyMasTask(task)" in method_code(page, "UpdatePathValidation"),
+            "legacy tasks must not enter ordinary script path validation")
+    require("if (task.IsScriptTask && !TaskCompatibilityGuard.IsLegacyMasTask(task))" in method_code(page, "SyncForm"),
+            "legacy tasks must not load ordinary launch argument presets")
+
+    settings = read_text(VIEWS / "TasksPage.ScriptSettings.cs")
+    sync = method_code(settings, "SyncSettingsSections")
+    for token in ("TaskTimeoutSettings.Visibility = Show(!legacy);",
+                  "OpenSettingsButton.Visibility = Show(!open && !legacy);"):
+        require(token in sync, f"legacy tasks must not expose ordinary script editing via `{token}`")
+    require("!TaskCompatibilityGuard.IsLegacyMasTask(t)" in method_code(settings, "RefreshSettingsTaskPicker"),
+            "legacy tasks must not appear in the ordinary script settings picker")
+
+    xaml = read_text(VIEWS / "TasksPage.xaml")
+    require('x:Name="LegacyTaskNotice"' in xaml
+            and 'Title="当前版本无法执行（旧 MAS 任务）"' in xaml,
+            "TasksPage.xaml must keep the generic legacy task notice")
+    for removed in ("MAS 插件中心", "MasGroupHost", "MasDetails", "MasPluginCardTemplate"):
+        require(removed not in xaml, f"TasksPage.xaml must not keep MAS-only surface `{removed}`")
+    require("MAS 插件中心" not in read_text(VIEWS / "TaskWorkspacePage.Library.cs")
+            and "MAS 插件" not in read_text(VIEWS / "TaskWorkspacePage.xaml"),
+            "the task library must not keep MAS-only menus or filters")
 
 
 TESTS = (
-    ("MAS account switching uses stable options and waits for selection to end", test_mas_account_switch_waits_for_xaml_selection),
+    ("legacy MAS tasks stay visible but guarded across the UI", test_legacy_tasks_stay_visible_and_guarded),
     ("restored page reuses ITaskDraftPage for navigation, close and start", test_restored_orchestration_draft_guards),
     ("workspace mode refresh and occupied-channel preview", test_workspace_mode_refresh_and_claim_preview),
     ("workspace navigation, XAML handlers and draft guards", test_task_workspace_navigation_and_events),
@@ -1226,8 +1164,8 @@ TESTS = (
     ("calendar editing and explicit dispatch", test_calendar_editor_and_start_are_separate),
     ("TasksPage.xaml keeps orchestration and adds inline settings", test_xaml_keeps_orchestration_and_adds_inline_settings),
     ("script settings use the same page at full width", test_same_page_layout_is_full_width),
-    ("entry points use OpenScriptSettings and the old MAS dialog is gone", test_entry_points_and_old_mas_dialog_removal),
-    ("settings groups route correctly and isolate MAS tasks", test_group_routes_and_mas_isolation),
+    ("entry points use OpenScriptSettings and legacy tasks are guarded", test_entry_points_and_legacy_task_guards),
+    ("settings groups route correctly and exclude legacy tasks", test_settings_group_routes_and_legacy_isolation),
     ("draft leave, save and navigation guards stay intact", test_draft_leave_save_and_navigation_guards),
     ("settings task picker avoids SelectionChanged reentrancy", test_settings_task_picker_avoids_selection_reentrancy),
     ("keyboard isolation and existing UI selftest remain", test_keyboard_selftest_and_existing_controls_remain),

@@ -62,7 +62,9 @@ public sealed partial class MainViewModel
                 picked.Add(clone);
                 scopes.Add(TaskScopePlanner.NormalizeId(t.ChannelId));
             }
-            foreach (var finish in Tasks.Where(t => t.IsFinishTask && t.Enabled && scopes.Contains(TaskScopePlanner.NormalizeId(t.ChannelId))))
+            foreach (var finish in Tasks.Where(t => t.IsFinishTask &&
+                TaskCompatibilityGuard.IsEffectivelyEnabled(t) &&
+                scopes.Contains(TaskScopePlanner.NormalizeId(t.ChannelId))))
                 picked.Add(finish.Clone());
             source = picked;
         }
@@ -84,6 +86,14 @@ public sealed partial class MainViewModel
             return (false, string.IsNullOrWhiteSpace(channelId)
                 ? "当前没有可执行的启用任务。"
                 : $"通道「{channelId}」没有可执行的任务。", []);
+        }
+
+        var blocked = TaskCompatibilityGuard.FirstEnabledIssue(
+            plan.LocalTasks.Concat(plan.ToLaunch.SelectMany(entry => entry.Tasks)));
+        if (blocked is not null)
+        {
+            LogCompatibilityRejection("mcp-start", blocked);
+            return (false, blocked.Reason, []);
         }
 
         var launched = plan.ToLaunch.Select(p => p.Channel.Id).ToList();

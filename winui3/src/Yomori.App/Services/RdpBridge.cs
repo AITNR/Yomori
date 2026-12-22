@@ -240,10 +240,10 @@ public sealed class RdpBridge : IRdpChannelGateway
 
     public bool WriteCommand(RdpCommand command)
     {
-        if (command.Tasks.Any(task => task.Enabled && task.MasPlugin != null))
+        if (TaskCompatibilityGuard.FirstEnabledIssue(command.Tasks) is { } blocked)
         {
-            LastError = "MAS 任务需要本机实时代理连接，文件桥无法处理执行器回执。请更新代理并重新连接。";
-            FailureLog.Write("mas.file-bridge.unsupported", correlation: command.Id);
+            LastError = blocked.Reason;
+            FailureLog.Write("task-compat.file-bridge-rejected", correlation: command.Id);
             return false;
         }
         try
@@ -255,15 +255,11 @@ public sealed class RdpBridge : IRdpChannelGateway
                 Id = command.Id,
                 CreatedAt = command.CreatedAt,
                 ControllerUser = command.ControllerUser,
-                Tasks = command.Tasks.Select(task =>
-                {
-                    // File-bridge commands are written to a shared directory. Disabled MAS
-                    // tasks and ordinary tasks may still reference an encrypted profile; strip
-                    // it from the dispatch copy only, leaving the caller's object untouched.
-                    var copy = task.Clone();
-                    copy.MasProfileJson = null;
-                    return copy;
-                }).ToList(),
+                Tasks = command.Tasks
+                    .Where(task => !(task is not null && !TaskCompatibilityGuard.IsEffectivelyEnabled(task) &&
+                        TaskCompatibilityGuard.IsLegacyMasTask(task)))
+                    .Select(task => task.Clone())
+                    .ToList(),
                 ShutdownAfterDone = command.ShutdownAfterDone,
                 ShutdownDelaySeconds = command.ShutdownDelaySeconds,
                 EnableTimeoutScreenshot = command.EnableTimeoutScreenshot,

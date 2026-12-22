@@ -53,7 +53,8 @@ public sealed partial class MainViewModel
 
     internal static string? DailyTaskBlocked(TaskConfig task)
     {
-        if (!task.Enabled) return "任务已在原队列停用";
+        if (!TaskCompatibilityGuard.IsEffectivelyEnabled(task)) return "任务已在原队列停用";
+        if (TaskCompatibilityGuard.IsLegacyMasTask(task)) return TaskCompatibilityGuard.ReasonFor(task);
         if (!task.HasScriptPath) return "脚本入口未配置";
         if (TaskScopePlanner.NormalizeId(task.ChannelId).Length == 0 &&
             !File.Exists(Environment.ExpandEnvironmentVariables(task.ScriptPath.Trim())))
@@ -139,6 +140,13 @@ public sealed partial class MainViewModel
                     return;
                 }
                 var plan = MaterializeDailyPlan(resolved.Ready);
+                if (TaskCompatibilityGuard.FirstEnabledIssue(
+                    plan.LocalTasks.Concat(plan.ToLaunch.SelectMany(entry => entry.Tasks))) is { } blocked)
+                {
+                    LogCompatibilityRejection("daily-plan", blocked);
+                    result = blocked.Reason;
+                    return;
+                }
                 var claim = DailyPlans.TryClaim(day, expectedRevision, resolved.Ready, DateTimeOffset.Now, TimeZoneInfo.Local);
                 if (claim is null)
                 {

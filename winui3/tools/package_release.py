@@ -22,7 +22,7 @@
 
     # 框架依赖（体积小，需要目标机器装 .NET 8 运行时）
     python winui3/tools/package_release.py --build-dir <build 输出> \
-        --assets assets --mas-assets mas-assets --out dist --name Yomori-winui3-2.1.0-x64 ...
+        --assets assets --out dist --name Yomori-winui3-2.1.0-x64 ...
 
     # 自包含（解压即用）
     python winui3/tools/package_release.py --build-dir <build 输出> --publish-dir <publish 输出> ...
@@ -33,7 +33,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import re
 import shutil
@@ -44,11 +43,6 @@ from pathlib import Path
 
 GUI_REPLAY_FILES = ("GuiReplay.ps1", "GuiLocatorMath.cs", "GuiTemplateMatch.cs")
 TASK_LOG_MODEL_DIR = Path("assets/task-log-model")
-MAS_COMPONENTS_DIR = "mas-components"
-MAS_MANIFEST_NAME = "mas-components.json"
-MAS_RUNTIME_NAME = "mas-runtime.zip"
-MAS_TAG_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]{0,119}$")
-MAS_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _force_utf8_stdio() -> None:
@@ -267,103 +261,6 @@ def _prune_unused(app_dir: Path) -> tuple[int, int]:
 
 # ---------------------------------------------------------------- 自检
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while True:
-            chunk = stream.read(1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _load_mas_manifest(manifest_path: Path) -> dict:
-    if not manifest_path.is_file():
-        raise SystemExit(f"缺少 MAS 组件清单：{manifest_path}")
-    try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise SystemExit(f"MAS 组件清单无法读取：{manifest_path}（{type(exc).__name__}: {exc}）") from exc
-    if not isinstance(data, dict) or data.get("schema") != 2:
-        raise SystemExit(f"MAS 组件清单不是受支持的 schema 2：{manifest_path}")
-    tag = data.get("tag")
-    if not isinstance(tag, str) or not MAS_TAG_RE.fullmatch(tag):
-        raise SystemExit(f"MAS 组件清单缺少有效标签：{manifest_path}")
-    runtime = data.get("runtime")
-    if not isinstance(runtime, dict):
-        raise SystemExit(f"MAS 组件清单缺少运行时条目：{manifest_path}")
-    digest = runtime.get("sha256")
-    byte_count = runtime.get("bytes")
-    if not isinstance(digest, str) or not MAS_SHA256_RE.fullmatch(digest):
-        raise SystemExit(f"MAS 运行时摘要无效：{manifest_path}")
-    if (not isinstance(byte_count, int) or isinstance(byte_count, bool)
-            or byte_count <= 0 or byte_count > 8 * 1024 * 1024 * 1024):
-        raise SystemExit(f"MAS 运行时大小无效：{manifest_path}")
-    if runtime.get("entry") != "python.exe":
-        raise SystemExit(f"MAS 运行时入口不是 python.exe：{manifest_path}")
-    for key in ("license", "source", "sdk", "permissions"):
-        if not runtime.get(key):
-            raise SystemExit(f"MAS 运行时缺少字段 {key}：{manifest_path}")
-    return data
-
-
-def _verify_mas_runtime_archive(archive: Path, runtime: dict) -> None:
-    if not archive.is_file():
-        raise SystemExit(f"缺少 MAS 运行时归档：{archive}")
-    actual_bytes = archive.stat().st_size
-    if actual_bytes != runtime["bytes"]:
-        raise SystemExit(
-            f"MAS 运行时归档大小不匹配：{archive}（{actual_bytes} != {runtime['bytes']}）"
-        )
-    actual_digest = _sha256_file(archive)
-    if actual_digest != runtime["sha256"]:
-        raise SystemExit(
-            f"MAS 运行时归档哈希不匹配：{archive}（{actual_digest} != {runtime['sha256']}）"
-        )
-    try:
-        with zipfile.ZipFile(archive) as bundle:
-            names = [name.replace("\\", "/") for name in bundle.namelist()]
-    except (OSError, zipfile.BadZipFile) as exc:
-        raise SystemExit(f"MAS 运行时归档不是有效 ZIP：{archive}（{type(exc).__name__}: {exc}）") from exc
-    if "python.exe" not in names:
-        raise SystemExit(f"MAS 运行时归档缺少 python.exe：{archive}")
-    if not any(name.upper() == "LICENSE" or name.upper().startswith("LICENSE.")
-               for name in names if "/" not in name):
-        raise SystemExit(f"MAS 运行时归档缺少根目录许可文件：{archive}")
-
-
-def _check_mas_components(app_dir: Path, problems: list[str]) -> None:
-    mas_dir = app_dir / MAS_COMPONENTS_DIR
-    manifest_path = mas_dir / MAS_MANIFEST_NAME
-    runtime_path = mas_dir / MAS_RUNTIME_NAME
-    if not manifest_path.is_file():
-        problems.append(f"{MAS_COMPONENTS_DIR}/{MAS_MANIFEST_NAME}（内置 MAS 组件清单）")
-        return
-    if not runtime_path.is_file():
-        problems.append(f"{MAS_COMPONENTS_DIR}/{MAS_RUNTIME_NAME}（内置 MAS 私有运行时）")
-    try:
-        manifest_data = _load_mas_manifest(manifest_path)
-        if runtime_path.is_file():
-            _verify_mas_runtime_archive(runtime_path, manifest_data["runtime"])
-    except SystemExit as exc:
-        problems.append(f"内置 MAS 组件校验失败：{exc}")
-
-    bundled_plugins = sorted(path.name for path in mas_dir.glob("auto-mas-*.zip"))
-    if bundled_plugins:
-        problems.append(
-            f"{MAS_COMPONENTS_DIR}/ 不应内置插件 ZIP：" + "、".join(bundled_plugins)
-        )
-
-    embedded_manifest = Path(__file__).resolve().parents[1] / "src" / "Yomori.App" / MAS_MANIFEST_NAME
-    if not embedded_manifest.is_file():
-        problems.append(
-            f"winui3/src/Yomori.App/{MAS_MANIFEST_NAME}（主程序与代理缺少嵌入清单）"
-        )
-    elif embedded_manifest.read_bytes() != manifest_path.read_bytes():
-        problems.append("主程序嵌入的 MAS 清单与安装包内置清单不一致")
-
-
 def _verify(
     app_dir: Path,
     *,
@@ -428,7 +325,6 @@ def _verify(
     # 第三方组件与许可声明。FreeRDP / WinPR / OpenSSL 都是 Apache-2.0，§4 要求分发时
     # 随附许可证副本 —— 这个文件缺了就是不合规的包，按硬性缺失处理（与"跑不起来"同级）。
     need("THIRD-PARTY-NOTICES.txt", "第三方组件与许可声明（Apache-2.0 要求随包分发）")
-    _check_mas_components(app_dir, problems)
     from package_rdp_wrapper import verify_package as verify_rdp_wrapper_package
 
     try:
@@ -703,11 +599,6 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         help="Rust 会话代理产物目录，打包到 <app>/agent-rust",
     )
-    parser.add_argument(
-        "--mas-assets",
-        required=True,
-        help="MAS 组件工件目录；只把 mas-runtime.zip 与 mas-components.json 内置到 <app>/mas-components",
-    )
     parser.add_argument("--out", required=True, help="输出目录（会生成 <out>/app 与 <out>/<name>.zip）")
     parser.add_argument("--name", required=True, help="ZIP 文件名（不含扩展名）")
     parser.add_argument("--version", default="0.0.0", help="写进说明文件的版本号")
@@ -740,7 +631,6 @@ def main(argv: list[str] | None = None) -> int:
     publish_dir = Path(args.publish_dir).resolve() if args.publish_dir else None
     agent_rust_dir = Path(args.agent_rust_dir).resolve() if args.agent_rust_dir else None
     assets_dir = Path(args.assets).resolve()
-    mas_assets_dir = Path(args.mas_assets).resolve()
     out_dir = Path(args.out).resolve()
     app_dir = out_dir / "app"
     if not args.name or args.name in {".", ".."} or any(char in args.name for char in "/\\:"):
@@ -753,14 +643,9 @@ def main(argv: list[str] | None = None) -> int:
         else Path(__file__).resolve().parents[2] / "LICENSE"
     )
 
-    for path, label in ((build_dir, "build 输出"), (assets_dir, "assets"), (mas_assets_dir, "MAS 组件工件")):
+    for path, label in ((build_dir, "build 输出"), (assets_dir, "assets")):
         if not path.is_dir():
             raise SystemExit(f"{label}目录不存在：{path}")
-
-    mas_manifest_src = mas_assets_dir / MAS_MANIFEST_NAME
-    mas_runtime_src = mas_assets_dir / MAS_RUNTIME_NAME
-    mas_manifest = _load_mas_manifest(mas_manifest_src)
-    _verify_mas_runtime_archive(mas_runtime_src, mas_manifest["runtime"])
 
     capabilities_src = None
     if args.capabilities:
@@ -787,7 +672,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if app_dir.resolve() != app_dir:
         raise SystemExit(f"打包输出 app 目录解析到其他位置：{app_dir} → {app_dir.resolve()}")
-    for input_dir in (build_dir, publish_dir, assets_dir, agent_rust_dir, mas_assets_dir):
+    for input_dir in (build_dir, publish_dir, assets_dir, agent_rust_dir):
         if input_dir is not None and (input_dir.is_relative_to(app_dir) or app_dir.is_relative_to(input_dir)):
             raise SystemExit(f"打包输入与输出 app 目录重叠：{input_dir}，{app_dir}")
     if app_dir.exists():
@@ -856,15 +741,6 @@ def main(argv: list[str] | None = None) -> int:
         for name in GUI_REPLAY_FILES:
             shutil.copyfile(gui_sources / name, target / name)
             copied += 1
-
-    # MAS 安装包只内置运行时后端与清单，插件 ZIP 留在发布资产中按需下载。
-    mas_target = app_dir / MAS_COMPONENTS_DIR
-    if mas_target.exists():
-        shutil.rmtree(mas_target)
-    mas_target.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(mas_manifest_src, mas_target / MAS_MANIFEST_NAME)
-    shutil.copyfile(mas_runtime_src, mas_target / MAS_RUNTIME_NAME)
-    copied += 2
 
     # 收尾裁剪：AI/ML/Widgets 载荷 + 用不到的语言目录（必须在 build / publish 都铺完之后）
     pruned_files, pruned_dirs = _prune_unused(app_dir)

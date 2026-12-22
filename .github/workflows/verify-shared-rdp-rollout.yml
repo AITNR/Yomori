@@ -9,17 +9,8 @@ permissions:
   actions: read
 
 jobs:
-  mas-components:
-    uses: ./.github/workflows/mas-components.yml
-    with:
-      tag: verify-shared-rdp-${{ github.run_number }}
-    permissions:
-      contents: read
-
   package:
-    needs: mas-components
     uses: ./.github/workflows/build.yml
     with:
-      mas_tag: ${{ needs.mas-components.outputs.tag }}
       self_contained: true
       retention_days: 7

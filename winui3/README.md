@@ -241,12 +241,7 @@ cargo build --release --manifest-path winui3/agent-rs/Cargo.toml
 #    （默认 <仓库>/../_tools/vcpkg，CI 里用 --vcpkg-inst 指到 .vcpkg/installed/x64-windows）
 python winui3/tools/package_release.py --build-dir ci-build --publish-dir ci-publish \
   --agent-rust-dir winui3/agent-rs/target/release \
-  --mas-assets mas-assets \
   --assets assets --out dist --name Yomori-winui3-2.1.0-x64 --version 2.1.0
-
-# 说明：mas-assets 来自 CI 的 mas-components 工件；其中只把 mas-components.json 与
-# mas-runtime.zip 放进发布包，本地复现前还需把 mas-assets/mas-components.json 复制到
-# winui3/src/Yomori.App/mas-components.json 让主程序和代理嵌入同一份清单。
 
 # 4) 编安装程序 —— 先把编译器目录复制一份，改掉模板清单再编（Program Files 里的别动）
 cp -r "/c/Program Files (x86)/Inno Setup 6" inno-patched

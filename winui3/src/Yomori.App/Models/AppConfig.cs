@@ -259,16 +259,6 @@ public sealed class AppConfig : ObservableObject
         set => SetProperty(ref _updateChannel, value);
     }
 
-    // Only explicit preview choices are persisted. Missing, unknown, and removed
-    // identities fall back to the default market channel.
-    [JsonPropertyName("mas_preview_plugin_ids")]
-    public HashSet<string> MasPreviewPluginIds { get; set; } = new(StringComparer.Ordinal);
-
-    private static HashSet<string> NormalizeMasPreviewPluginIds(IEnumerable<string>? values) =>
-        new((values ?? Array.Empty<string>()).Where(key => !string.IsNullOrWhiteSpace(key) &&
-            key.Length <= 241 && key.Count(ch => ch == '|') == 1 && !key.Any(char.IsControl))
-            .Take(500), StringComparer.Ordinal);
-
     [JsonPropertyName("prefer_mirrorchyan_for_scripts")]
     public bool PreferMirrorChyanForScripts
     {
@@ -406,7 +396,6 @@ public sealed class AppConfig : ObservableObject
         // 不能在这里清空 —— 临时拔一次 U 盘就把用户的选择抹掉太粗暴。
         HomeBannerPath = (HomeBannerPath ?? string.Empty).Trim();
         UpdateChannel = UpdateChannels.Normalize(UpdateChannel);
-        MasPreviewPluginIds = NormalizeMasPreviewPluginIds(MasPreviewPluginIds);
         UpdateCheckMode = UpdateCheckModes.Normalize(UpdateCheckMode);
         UpdateProxyMode = UpdateProxyModes.Normalize(UpdateProxyMode);
         // 只去空白：地址合法性交给使用处判断（写错了要让用户看到"代理连不上"，
@@ -538,7 +527,6 @@ public sealed class AppConfig : ObservableObject
         McpEnabled = McpEnabled,
         McpPort = McpPort,
         UpdateChannel = UpdateChannel,
-        MasPreviewPluginIds = NormalizeMasPreviewPluginIds(MasPreviewPluginIds),
         PreferMirrorChyanForScripts = PreferMirrorChyanForScripts,
         UpdateCheckMode = UpdateCheckMode,
         UpdateProxyMode = UpdateProxyMode,

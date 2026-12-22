@@ -226,10 +226,6 @@ pub struct TaskSpec {
     #[serde(default)]
     pub script_project_id: Option<String>,
     #[serde(default)]
-    pub mas_plugin: Option<String>,
-    #[serde(default)]
-    pub mas_community_hash: Option<String>,
-    #[serde(default)]
     pub order: i32,
     #[serde(default)]
     pub timeout_minutes: i32,
@@ -289,9 +285,41 @@ pub struct TaskSpec {
 
 fn default_true() -> bool { true }
 
+/// 旧版 MAS 兼容字段：只用于识别并拒绝旧任务，不再参与执行。
+const LEGACY_MAS_FIELDS: [&str; 3] = ["mas_plugin", "mas_community_hash", "mas_profile_json"];
+
+fn legacy_mas_field_present(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        _ => true,
+    }
+}
+
+/// 按 `plan` 的有效过滤语义检查原始 `command.tasks[]`：
+/// 只有启用任务（收尾任务恒启用）带非空兼容字段时才触发拒绝；
+/// 已停用的旧任务与普通任务一样被过滤，不阻断同批普通脚本。
+/// 返回值仅为任务序号，不暴露字段正文。
+pub fn legacy_mas_task_index(values: &[Value]) -> Option<usize> {
+    values.iter().position(|value| {
+        let Some(task) = value.as_object() else { return false; };
+        let enabled = task.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+        let kind = task.get("task_kind").and_then(Value::as_str).unwrap_or("");
+        let effective = enabled || task_kind::normalize(kind) == task_kind::FINISH;
+        effective && LEGACY_MAS_FIELDS.iter().any(|field| {
+            task.get(*field).is_some_and(legacy_mas_field_present)
+        })
+    })
+}
+
 /// `command.tasks[]` → 任务表。任一条解析失败就整批拒绝：半批任务比不跑更危险
 /// （用户以为全跑了，实际只跑了一半，而且看不出来缺哪条）。
 pub fn parse_tasks(values: &[Value]) -> Result<Vec<TaskSpec>, String> {
+    if let Some(index) = legacy_mas_task_index(values) {
+        return Err(format!("第 {} 条任务来自已移除的 MAS 功能，已拒绝整批指令", index + 1));
+    }
     let mut result = Vec::with_capacity(values.len());
     for (index, value) in values.iter().enumerate() {
         let task: TaskSpec = serde_json::from_value(value.clone())
@@ -335,12 +363,6 @@ impl TaskSpec {
         self.game_process = normalize_keywords(&split_text(&self.game_process)).join("; ");
         self.external_log_path = self.external_log_path.trim().to_string();
         self.external_log_keywords = normalize_keywords(&self.external_log_keywords);
-        self.mas_plugin = self.mas_plugin.take().map(|name| name.trim().to_string()).filter(|name| !name.is_empty());
-        self.mas_community_hash = self.mas_community_hash.take().map(|hash| hash.trim().to_string()).filter(|hash| !hash.is_empty());
-        if !self.is_script() {
-            self.mas_plugin = None;
-            self.mas_community_hash = None;
-        }
     }
 
     pub fn is_finish(&self) -> bool { task_kind::normalize(&self.task_kind) == task_kind::FINISH }
@@ -479,6 +501,126 @@ mod tests {
         ];
         let error = parse_tasks(&values).expect_err("类型错误必须整批拒绝");
         assert!(error.contains("第 2 条"), "错误信息要点出是第几条：{error}");
+    }
+
+    #[test]
+    fn each_non_empty_legacy_mas_field_rejects_enabled_task_without_logging_payload() {
+        for field in LEGACY_MAS_FIELDS {
+            let text = format!(
+                r#"{{"name":"旧任务","enabled":true,"task_kind":"script","{field}":"synthetic-private-value"}}"#
+            );
+            let value: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(legacy_mas_task_index(&[value.clone()]), Some(0), "{field} 必须识别");
+            let error = parse_tasks(&[value]).expect_err("非空旧字段必须整批拒绝");
+            assert!(error.contains("第 1 条"), "{field} 错误信息应指出任务序号：{error}");
+            assert!(!error.contains("synthetic-private-value"), "{field} 错误信息不得包含正文：{error}");
+        }
+    }
+
+    #[test]
+    fn legacy_mas_guard_rejects_non_string_non_empty_values() {
+        let value = serde_json::json!({
+            "name": "旧任务", "enabled": true, "task_kind": "script",
+            "mas_profile_json": {"cipher": "synthetic"}
+        });
+        assert_eq!(legacy_mas_task_index(&[value.clone()]), Some(0));
+        assert!(parse_tasks(&[value]).is_err());
+    }
+
+    #[test]
+    fn empty_legacy_mas_fields_do_not_reject_normal_script() {
+        let value = serde_json::json!({
+            "name": "普通脚本", "enabled": true, "task_kind": "script",
+            "script_path": "run.cmd",
+            "mas_plugin": "", "mas_community_hash": null, "mas_profile_json": ""
+        });
+        assert_eq!(legacy_mas_task_index(&[value.clone()]), None);
+        assert!(parse_tasks(&[value]).is_ok());
+    }
+
+    #[test]
+    fn whitespace_only_legacy_mas_fields_remain_non_empty() {
+        for field in LEGACY_MAS_FIELDS {
+            let mut task = serde_json::Map::new();
+            task.insert("name".to_string(), serde_json::json!("旧任务"));
+            task.insert("enabled".to_string(), serde_json::json!(true));
+            task.insert("task_kind".to_string(), serde_json::json!("script"));
+            task.insert("script_path".to_string(), serde_json::json!("old.cmd"));
+            task.insert(field.to_string(), serde_json::json!("   "));
+            let value = Value::Object(task);
+            assert_eq!(legacy_mas_task_index(&[value.clone()]), Some(0), "{field} 原值不得裁剪");
+            assert!(parse_tasks(&[value]).is_err(), "{field} 空白原值也必须拒绝");
+        }
+    }
+
+    #[test]
+    fn enabled_legacy_mas_task_rejects_whole_batch() {
+        let values = vec![
+            serde_json::json!({
+                "name": "旧任务", "enabled": true, "task_kind": "script",
+                "mas_plugin": "auto-mas-bettergi-adapter", "script_path": "old.cmd"
+            }),
+            serde_json::json!({
+                "name": "普通任务", "enabled": true, "task_kind": "script", "script_path": "run.cmd"
+            }),
+        ];
+        assert_eq!(legacy_mas_task_index(&values), Some(0));
+        assert!(parse_tasks(&values).is_err(), "启用旧任务必须整批拒绝，不能只跳过旧任务");
+    }
+
+    #[test]
+    fn disabled_legacy_mas_task_does_not_block_normal_script_in_same_batch() {
+        let values = vec![
+            serde_json::json!({
+                "name": "已停用旧任务", "enabled": false, "task_kind": "script",
+                "mas_plugin": "auto-mas-bettergi-adapter", "script_path": "old.cmd"
+            }),
+            serde_json::json!({
+                "name": "普通任务", "enabled": true, "task_kind": "script", "script_path": "run.cmd"
+            }),
+        ];
+        assert_eq!(legacy_mas_task_index(&values), None);
+        let planned = plan(parse_tasks(&values).expect("停用旧任务不应阻断整批解析"));
+        let names: Vec<&str> = planned.iter().map(|task| task.name.as_str()).collect();
+        assert_eq!(names, vec!["普通任务"]);
+    }
+
+    #[test]
+    fn legacy_mas_guard_uses_compat_fields_not_script_path_or_task_name() {
+        let normal = serde_json::json!({
+            "name": "普通 AUTO-MAS 脚本", "enabled": true, "task_kind": "script",
+            "script_path": r"C:\Tools\AUTO-MAS.exe"
+        });
+        assert!(parse_tasks(&[normal]).is_ok(), "普通脚本不能按名称或路径猜测为旧任务");
+
+        let local_bound = serde_json::json!({
+            "name": "旧本机绑定任务", "enabled": true, "task_kind": "script",
+            "script_path": r"C:\Tools\AUTO-MAS.exe", "mas_plugin": "auto-mas-bettergi-adapter"
+        });
+        assert!(parse_tasks(&[local_bound]).is_err(), "旧本机绑定任务必须按兼容字段拒绝");
+    }
+
+    #[test]
+    fn finish_task_is_always_effective_and_rejects_legacy_mas_fields() {
+        let value = serde_json::json!({
+            "name": "收尾", "enabled": false, "task_kind": "finish", "mas_plugin": "x"
+        });
+        assert_eq!(legacy_mas_task_index(&[value.clone()]), Some(0));
+        assert!(parse_tasks(&[value]).is_err());
+    }
+
+    #[test]
+    fn legacy_mas_command_payload_shape_is_detected_after_frame_parse() {
+        let line = r#"{"type":"command","id":"c1","tasks":[{"name":"旧 MAS","enabled":true,"task_kind":"script","mas_plugin":"auto-mas-bettergi-adapter","mas_community_hash":"hash","mas_profile_json":"secret-ciphertext","script_path":"C:\\Tools\\run.cmd"}]}"#;
+        let tasks = match crate::proto::parse_line(line).expect("command 帧解析失败") {
+            crate::proto::Frame::Command { tasks, .. } => tasks,
+            other => panic!("不是 command 帧：{other:?}"),
+        };
+        assert_eq!(legacy_mas_task_index(&tasks), Some(0));
+        let error = parse_tasks(&tasks).expect_err("旧 MAS 命令必须整批拒绝");
+        assert!(error.contains("第 1 条"));
+        assert!(!error.contains("secret-ciphertext"));
+        assert!(!error.contains("auto-mas-bettergi-adapter"));
     }
 
     #[test]

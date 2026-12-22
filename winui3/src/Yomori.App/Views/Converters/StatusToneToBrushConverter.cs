@@ -22,6 +22,7 @@ public sealed class StatusToneToBrushConverter : IValueConverter
             "Paused" => "YomoriWarningBrush",
             "Completed" => "YomoriSuccessBrush",
             "Failed" => "YomoriDangerSemanticBrush",
+            "Warning" => "YomoriWarningBrush",
             "Timeout" => "YomoriWarningBrush",
             "Stopped" => "YomoriIdleDecorBrush",
             _ => "YomoriIdleDecorBrush", // Idle / 未知

@@ -27,23 +27,17 @@ public sealed partial class TasksPage
     internal async Task<bool> SaveScriptSettingsDraftAsync()
     {
         if (_changingSettings) return false;
-        if (!HasMasDraft)
-        {
-            FlushTaskToggles();
-            return CommitPendingFormEdits();
-        }
-        _changingSettings = true;
-        try
-        {
-            return await SaveMasDraftAsync();
-        }
-        finally { _changingSettings = false; }
+        FlushTaskToggles();
+        return CommitPendingFormEdits();
     }
 
-    private bool IsSettingsTarget(TaskConfig task) =>
-        LibraryOwner is not null ? task.IsScriptTask && ReferenceEquals(EditorTask, task) :
-        task.IsScriptTask && VM.Tasks.Contains(task) && VM.ScopeTasks.Contains(task)
-        && ReferenceEquals(VM.SelectedTask, task) && task.ChannelId == _settingsChannel;
+    private bool IsSettingsTarget(TaskConfig task)
+    {
+        if (TaskCompatibilityGuard.IsLegacyMasTask(task) || !task.IsScriptTask) return false;
+        if (LibraryOwner is not null) return ReferenceEquals(EditorTask, task);
+        return VM.Tasks.Contains(task) && VM.ScopeTasks.Contains(task)
+            && ReferenceEquals(VM.SelectedTask, task) && task.ChannelId == _settingsChannel;
+    }
 
     private void OnOpenScriptSettings(object sender, RoutedEventArgs e)
     {
@@ -53,6 +47,11 @@ public sealed partial class TasksPage
     // 手动添加和目录添加在任务创建并选中后也走这一入口。
     private void OpenScriptSettings(TaskConfig task, string? group = null)
     {
+        if (TaskCompatibilityGuard.IsLegacyMasTask(task))
+        {
+            LegacyTaskNotice.IsOpen = true;
+            return;
+        }
         if (!_isPageLoaded || _changingSettings || !task.IsScriptTask || !VM.ScopeTasks.Contains(task)
             || !ReferenceEquals(VM.SelectedTask, task) || !CommitPendingFormEdits()) return;
 
@@ -65,7 +64,6 @@ public sealed partial class TasksPage
         _settingsChannel = task.ChannelId;
         _settingsGroup = null;
         ApplySettingsLayout();
-        // 新任务先选中，随后才写入目录或 MAS 元数据。
         SyncForm();
         RefreshSettingsTaskPicker(task);
         SyncSettingsHeader(task);
@@ -86,7 +84,7 @@ public sealed partial class TasksPage
 
     private void SyncSettingsHeader(TaskConfig task)
     {
-        SettingsContext.Text = $"{(task.MasPlugin is null ? "普通脚本" : "MAS 插件")}  ·  {VM.ScopeOwnerText}  ·  第 {task.ScopeOrder} 项";
+        SettingsContext.Text = $"普通脚本  ·  {VM.ScopeOwnerText}  ·  第 {task.ScopeOrder} 项";
         SettingsIcon.ProjectId = task.ScriptProjectId;
         SettingsIcon.TaskName = task.Name;
         SettingsIcon.ScriptPath = task.ScriptPath;
@@ -104,11 +102,11 @@ public sealed partial class TasksPage
         try
         {
             SettingsTaskPicker.Items.Clear();
-            foreach (var item in VM.ScopeTasks.Where(t => t.IsScriptTask))
+            foreach (var item in VM.ScopeTasks.Where(t => t.IsScriptTask && !TaskCompatibilityGuard.IsLegacyMasTask(t)))
             {
                 var entry = new ComboBoxItem
                 {
-                    Content = $"{item.ScopeOrder:00}  {item.DisplayName} · {(item.MasPlugin is null ? "普通" : "MAS")}",
+                    Content = $"{item.ScopeOrder:00}  {item.DisplayName} · 普通",
                     Tag = item,
                 };
                 SettingsTaskPicker.Items.Add(entry);
@@ -155,26 +153,23 @@ public sealed partial class TasksPage
     {
         var open = ReferenceEquals(task, _settingsTask);
         var overview = open && _settingsGroup is null;
-        var mas = task.MasPlugin is not null;
+        var legacy = TaskCompatibilityGuard.IsLegacyMasTask(task);
         var host = open && _settingsGroup == "host";
-        var launch = open && !mas && _settingsGroup == "script";
-        var plugin = open && mas && _settingsGroup is "script" or "account" or "plan";
+        var launch = open && _settingsGroup == "script";
         static Visibility Show(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
 
         SettingsOverview.Visibility = Show(overview);
-        MasGroupHost.Visibility = Show(plugin);
-        MasGroupHost.IsEnabled = VM.CanEdit && !VM.IsRunning;
-        FormHost.Visibility = Show(!overview && !plugin && _editingSubtaskDraft is null);
+        FormHost.Visibility = Show(!overview && _editingSubtaskDraft is null);
         OwnerBar.Visibility = Show(!open && _editingSubtaskDraft is null);
-        TaskTiming.Visibility = Show(task.IsScriptTask && (!open || host));
-        TaskNameBox.Visibility = Show(task.IsWaitTask || launch || (host && mas));
-        OpenSettingsButton.Visibility = Show(!open);
+        TaskTiming.Visibility = Show(task.IsScriptTask && (legacy ? !open : (!open || host)));
+        TaskTimeoutSettings.Visibility = Show(!legacy);
+        TaskNameBox.Visibility = Show(task.IsWaitTask || launch || host || (legacy && !open));
+        OpenSettingsButton.Visibility = Show(!open && !legacy);
         BasicSection.Visibility = JudgeSection.Visibility = Show(launch);
         AdvancedRoot.Visibility = Show(host);
-        AdvancedSection.Visibility = Show(host && !mas);
-        LogSection.Visibility = Show(open && !mas && _settingsGroup == "log");
-        SettingsSteps.Visibility = Show(open && !mas && _settingsGroup == "subtask");
-        MasDetails.Visibility = Show(host && mas);
+        AdvancedSection.Visibility = Show(host);
+        LogSection.Visibility = Show(open && _settingsGroup == "log");
+        SettingsSteps.Visibility = Show(open && _settingsGroup == "subtask");
         if (!open)
         {
             DetailTitle.Text = task.IsScriptTask ? "快捷设置" : task.IsWaitTask ? "等待设置" : "收尾设置";
@@ -184,13 +179,11 @@ public sealed partial class TasksPage
         SettingsBackLabel.Text = overview ? "返回编排" : "返回总览";
         SettingsHome.Visibility = Show(!overview);
         SettingsOverviewTitle.Visibility = Show(overview);
-        SettingsSavePanel.Visibility = Show(!overview && !plugin);
+        SettingsSavePanel.Visibility = Show(!overview);
         SettingsSeparator.Visibility = SettingsGroupTitle.Visibility = Show(!overview);
         SettingsGroupTitle.Text = _settingsGroup switch
         {
-            "script" => mas ? "脚本" : "启动与完成判断",
-            "account" => "账号",
-            "plan" => "计划",
+            "script" => "启动与完成判断",
             "log" => "外部日志",
             "subtask" => "子任务",
             "host" => "Yomori 管理",
@@ -209,39 +202,26 @@ public sealed partial class TasksPage
 
     private void RefreshSettingsOverview(TaskConfig task)
     {
-        var mas = task.MasPlugin is not null;
-        var hasPlan = true;
-        var source = mas ? "MAS 插件" : "普通脚本";
+        var source = "普通脚本";
         LaunchBadge.Text = AccountBadge.Text = PlanBadge.Text = source;
         HostBadge.Text = "Yomori 管理";
-        LaunchTitle.Text = mas ? "脚本" : "启动与完成判断";
-        AccountTitle.Text = mas ? "账号" : "外部日志";
-        AccountGlyph.Glyph = mas ? "\uE77B" : "\uE8A5";
-        PlanTitle.Text = mas ? "计划" : "子任务";
-        PlanGlyph.Glyph = mas ? "\uE787" : "\uE8FD";
+        LaunchTitle.Text = "启动与完成判断";
+        AccountTitle.Text = "外部日志";
+        AccountGlyph.Glyph = "\uE8A5";
+        PlanTitle.Text = "子任务";
+        PlanGlyph.Glyph = "\uE8FD";
         HostTitle.Text = "Yomori 管理";
-        if (mas)
-        {
-            var profileSummary = GetMasCardSummary(task);
-            hasPlan = profileSummary.HasPlan;
-            LaunchSummary.Text = $"{profileSummary.Script}  ·  仅本任务内的账号共享脚本设置";
-            AccountSummary.Text = profileSummary.Account;
-            PlanSummary.Text = profileSummary.Plan;
-        }
-        else
-        {
-            LaunchSummary.Text = $"{(task.HasScriptPath ? "已配置脚本路径" : "待配置脚本路径")}  ·  {WaitModes.Label(task.WaitMode)}";
-            AccountSummary.Text = task.ExternalLogEnabled
-                ? (task.ExternalLogActive ? "已启用日志采集" : "已启用 · 待配置日志路径")
-                : "未启用 · 可设置日志路径、编码和关键词";
-            PlanSummary.Text = task.HasSubtasks
-                ? $"共 {task.Subtasks.Count} 项，已启用 {task.Subtasks.Count(step => step.Enabled)} 项"
-                : "尚无子任务 · 可添加脚本或截图操作";
-        }
-        PlanCard.Visibility = hasPlan ? Visibility.Visible : Visibility.Collapsed;
+        LaunchSummary.Text = $"{(task.HasScriptPath ? "已配置脚本路径" : "待配置脚本路径")}  ·  {WaitModes.Label(task.WaitMode)}";
+        AccountSummary.Text = task.ExternalLogEnabled
+            ? (task.ExternalLogActive ? "已启用日志采集" : "已启用 · 待配置日志路径")
+            : "未启用 · 可设置日志路径、编码和关键词";
+        PlanSummary.Text = task.HasSubtasks
+            ? $"共 {task.Subtasks.Count} 项，已启用 {task.Subtasks.Count(step => step.Enabled)} 项"
+            : "尚无子任务 · 可添加脚本或截图操作";
+        PlanCard.Visibility = Visibility.Visible;
         var timeout = task.TimeoutMinutes == 0 ? "不限时" : $"{task.TimeoutMinutes} 分钟 · {TimeoutActions.Label(task.TimeoutAction)}";
         HostSummary.Text = $"{(task.Enabled ? "已启用" : "已停用")}  ·  {timeout}";
-        LaunchCard.IsEnabled = AccountCard.IsEnabled = PlanCard.IsEnabled = !mas || (VM.CanEdit && !VM.IsRunning);
+        LaunchCard.IsEnabled = AccountCard.IsEnabled = PlanCard.IsEnabled = true;
         ArrangeSettingsCards(SettingsOverview.ActualWidth);
         foreach (var (card, title, summary) in new[]
         {
@@ -282,31 +262,19 @@ public sealed partial class TasksPage
     private void OnSettingsCardClick(object sender, RoutedEventArgs e)
     {
         if (_settingsTask is not { } task || _settingsGroup is not null) return;
-        var mas = task.MasPlugin is not null;
         EnterSettingsGroup(sender == LaunchCard ? "script" : sender == HostCard ? "host"
-            : sender == AccountCard ? (mas ? "account" : "log") : (mas ? "plan" : "subtask"));
+            : sender == AccountCard ? "log" : "subtask");
     }
 
     private async void EnterSettingsGroup(string group)
     {
         if (_changingSettings || _settingsTask is not { } task || !IsSettingsTarget(task)) return;
-        if (task.MasPlugin is not null && group != "host" && (!VM.CanEdit || VM.IsRunning)) return;
         _changingSettings = true;
         try
         {
             _settingsGroup = group;
             SyncSettingsSections(task);
-            if (task.MasPlugin is not null && group != "host")
-            {
-                await ShowMasGroupAsync(task, group);
-                if (!_isPageLoaded || !IsSettingsTarget(task) || _settingsGroup != group) return;
-                if (MasGroupHost.Content is null)
-                {
-                    _settingsGroup = null;
-                    SyncSettingsSections(task);
-                }
-            }
-            else if (group == "log") LogSection.IsExpanded = true;
+            if (group == "log") LogSection.IsExpanded = true;
             else if (group == "host") AdvancedRoot.IsExpanded = true;
             else if (group == "script") BasicSection.IsExpanded = true;
 
@@ -319,7 +287,7 @@ public sealed partial class TasksPage
             {
                 _settingsGroup = null;
                 SyncSettingsSections(task);
-                ShowToggleNotice("无法打开设置，请确认脚本配置和插件组件可用。", "知道了", null);
+                ShowToggleNotice("无法打开脚本设置，请稍后重试。", "知道了", null);
             }
         }
         finally { _changingSettings = false; }
@@ -372,18 +340,16 @@ public sealed partial class TasksPage
         });
     }
 
-    private async Task<bool> FinishSettingsEditAsync()
+    private Task<bool> FinishSettingsEditAsync()
     {
-        if (_changingSettings) return false;
+        if (_changingSettings) return Task.FromResult(false);
         _changingSettings = true;
         try
         {
-            if (!HasMasDraft && !CommitPendingFormEdits()) return false;
+            if (!CommitPendingFormEdits()) return Task.FromResult(false);
             FlushTaskToggles();
-            if (HasMasDraft && !await ConfirmMasDraftLeaveAsync()) return false;
-            MasGroupHost.Content = null;
             ClearSubtaskEditState();
-            return true;
+            return Task.FromResult(true);
         }
         finally { _changingSettings = false; }
     }
@@ -409,8 +375,7 @@ public sealed partial class TasksPage
         _settingsTask = null;
         _settingsChannel = null;
         _settingsGroup = null;
-        SettingsOverview.Visibility = MasGroupHost.Visibility = Visibility.Collapsed;
-        MasGroupHost.Content = null;
+        SettingsOverview.Visibility = Visibility.Collapsed;
         _settingsTaskPickerRefreshPending = false;
         ApplySettingsLayout();
     }

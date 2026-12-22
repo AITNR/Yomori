@@ -7,7 +7,6 @@ import argparse
 import datetime as dt
 import fnmatch
 import hashlib
-import importlib.metadata
 import json
 import os
 import platform
@@ -28,8 +27,6 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 RULES = HERE / "ci_validation_inputs.json"
-sys.path.insert(0, str(ROOT / "winui3/mas-host"))
-import package_runtime as runtime
 
 REPO = "AITNR/Yomori"
 WORKFLOW = ".github/workflows/ci.yml"
@@ -38,10 +35,8 @@ SEED_DAYS = 7
 MIB = 1 << 20
 PROJECT = Path("winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj")
 RECORD = "validation-record.json"
-JOB = {"mas": "MAS 运行环境、执行器及插件验证", "adaptations": "校验脚本适配"}
-HEAVY = {"mas": {"编译 MAS 单元测试", "核对 SDK 与插件声明兼容性", "原版 Worker 握手与 BetterGI 类型校验",
-                 "上游合成任务端到端回归", "创建私有 Python 和插件组件", "验证 MAS 独立环境加载", "校验 MAS 运行时缓存逻辑"},
-         "adaptations": {"校验配置、客户端日志规则和图标"}}
+JOB = {"adaptations": "校验脚本适配"}
+HEAVY = {"adaptations": {"校验配置、客户端日志规则和图标"}}
 
 
 def require(ok, message):
@@ -72,9 +67,6 @@ def selected(path, kind, rules):
     if any(path.startswith(rule) if rule.endswith(("/", "_")) else path == rule for rule in ruleset):
         return True
     parts = path.lower().split("/")
-    if kind == "mas":
-        return (".cargo" in parts or parts[-1] in {"cargo.toml", "cargo.lock", "rust-toolchain",
-                                                  "rust-toolchain.toml", ".python-version"})
     return (parts[-1] in {"global.json", "nuget.config", "packages.lock.json", "directory.packages.props",
                           "directory.build.rsp", "msbuild.rsp", ".editorconfig", ".globalconfig"}
             or parts[-1].endswith((".props", ".targets", ".slnx")))
@@ -148,6 +140,7 @@ def source_identity(kind, root=ROOT):
 
 
 def tool_identity(kind):
+    require(kind in JOB, "unsupported validation kind")
     e = os.environ
     for key in ("RUNNER_OS", "RUNNER_ARCH", "VALIDATION_HOST", "ImageOS", "ImageVersion"):
         require(e.get(key, "").strip(), "missing hosted image identity")
@@ -156,42 +149,23 @@ def tool_identity(kind):
     data = {k: e[k] for k in ("RUNNER_OS", "RUNNER_ARCH", "VALIDATION_HOST", "ImageOS", "ImageVersion")}
     data.update(os_version=platform.version(), python=sys.version, executable=sha(sys.executable),
                 git=command("git", "--version"))
-    if kind == "mas":
-        require(not any(e.get(k) for k in ("YOMORI_MAS_COMPONENTS_MANIFEST", "RUSTC_WRAPPER", "RUSTFLAGS",
-                                            "RUSTC_WORKSPACE_WRAPPER", "CARGO_ENCODED_RUSTFLAGS")),
-                "nonstandard MAS toolchain")
-        vswhere = Path(e["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
-        vs = json.loads(command(str(vswhere), "-latest", "-products", "*", "-requires",
-                                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-format", "json", "-utf8"))[0]
-        vc = Path(vs["installationPath"]) / "VC"
-        version = (vc / "Auxiliary/Build/Microsoft.VCToolsVersion.default.txt").read_text().strip()
-        kits = Path(e["ProgramFiles(x86)"]) / "Windows Kits/10/Lib"
-        sdks = sorted(k.name for k in kits.iterdir() if (k / "um/x64/kernel32.lib").is_file())
-        require(sdks, "no usable Windows SDK")
-        data.update(rust=command("rustc", "-vV"), cargo=command("cargo", "-vV"), uv=command("uv", "--version"),
-                    uv_binary=sha(shutil.which("uv")), vs=vs["installationVersion"], vc=version,
-                    cl=sha(vc / "Tools/MSVC" / version / "bin/Hostx64/x64/cl.exe"), sdks=sdks,
-                    pybase=[(n, sha(f)) for f, n in runtime._base_runtime_files(sys.base_prefix)],
-                    packages=sorted((d.metadata["Name"], d.version) for d in importlib.metadata.distributions()))
-    else:
-        # Resolve NuGet for THIS environment. A mutable transitive resolution cannot reuse older results.
-        assets = read_json(ROOT / PROJECT.parent / "obj/project.assets.json")
-        libs = assets["libraries"]
-        require(libs and all(v.get("type") == "package" and v.get("sha512") for v in libs.values()),
-                "incomplete NuGet content identities")
-        data.update(dotnet=command("dotnet", "--version"), runtimes=command("dotnet", "--list-runtimes"),
-                    sdks=command("dotnet", "--list-sdks"), packages=libs, targets=assets["targets"])
+    # Resolve NuGet for THIS environment. A mutable transitive resolution cannot reuse older results.
+    assets = read_json(ROOT / PROJECT.parent / "obj/project.assets.json")
+    libs = assets["libraries"]
+    require(libs and all(v.get("type") == "package" and v.get("sha512") for v in libs.values()),
+            "incomplete NuGet content identities")
+    data.update(dotnet=command("dotnet", "--version"), runtimes=command("dotnet", "--list-runtimes"),
+                sdks=command("dotnet", "--list-sdks"), packages=libs, targets=assets["targets"])
     return packed_hash(data)
 
 
 def eligible(env, kind):
+    require(kind in JOB, "unsupported validation kind")
     return (env.get("GITHUB_REPOSITORY") == REPO and env.get("GITHUB_REF") == "refs/heads/main"
             and env.get("GITHUB_EVENT_NAME") == "push" and env.get("GITHUB_RUN_ATTEMPT") == "1"
-            and env.get("GITHUB_WORKFLOW_REF") in ({f"{REPO}/{WORKFLOW}@refs/heads/main"} |
-                ({f"{REPO}/.github/workflows/mas-components.yml@refs/heads/main"} if kind == "mas" else set()))
+            and env.get("GITHUB_WORKFLOW_REF") == f"{REPO}/{WORKFLOW}@refs/heads/main"
             and env.get("REUSE_ALLOWED") == "true"
-            and env.get("DISABLE_VALIDATION_REUSE", "").strip().lower() in {"", "0", "false", "off", "no"}
-            and (kind != "mas" or env.get("CURRENT_TAG") == "build-" + env.get("GITHUB_RUN_NUMBER", "")))
+            and env.get("DISABLE_VALIDATION_REUSE", "").strip().lower() in {"", "0", "false", "off", "no"})
 
 
 def positive(value):
@@ -276,25 +250,23 @@ class Actions:
         require(h.hexdigest() == expected and size == art["size_in_bytes"], "artifact size/digest mismatch")
 
 
-def unpack(file, dest, *, receipt=False):
-    allowed = (lambda n: n == RECORD) if receipt else (lambda n: n in ("mas-runtime.zip", "mas-components.json")
-                                                or bool(re.fullmatch(r"auto-mas-[a-z0-9-]{1,71}\.zip", n)))
-    cap = MIB if receipt else 2*1024*MIB
+def unpack_receipt(file, dest):
     with zipfile.ZipFile(file) as z:
         members = z.infolist()
-        require(0 < len(members) <= (1 if receipt else 128), "bad artifact membership")
-        require(sum(i.file_size for i in members) <= cap, "artifact expands too large")
+        require(len(members) == 1, "bad artifact membership")
+        require(sum(i.file_size for i in members) <= MIB, "artifact expands too large")
         for i in members:
-            require(allowed(i.filename) and not i.is_dir() and not stat.S_ISLNK(i.external_attr >> 16),
+            require(i.filename == RECORD and not i.is_dir() and not stat.S_ISLNK(i.external_attr >> 16),
                     "unexpected artifact entry")
+        for i in members:
             with z.open(i) as src, (dest / i.filename).open("xb") as out:
                 shutil.copyfileobj(src, out, MIB)
 
 
-def restore(api, kind, key, env, work=ROOT):
+def restore(api, kind, key, env):
     name = proof_name(kind, key)
     started = time.monotonic()
-    # A reusable job may report either workflow ref; bind access to the actual caller run.
+    # Bind access to the actual caller run before trusting any seed.
     current = api.get(f"runs/{int(env['GITHUB_RUN_ID'])}")
     require(current["id"] == int(env["GITHUB_RUN_ID"]) and current["path"] == WORKFLOW
             and current["event"] == "push" and current["head_branch"] == "main" and current["run_attempt"] == 1
@@ -321,31 +293,11 @@ def restore(api, kind, key, env, work=ROOT):
                 jobs = api.get(f"runs/{run_id}/attempts/1/jobs?per_page=100")["jobs"]
                 require(validated_job(kind, jobs), "source validation did not fully run")
                 api.download(art, stage/"receipt.zip", MIB)
-                unpack(stage/"receipt.zip", stage, receipt=True)
+                unpack_receipt(stage/"receipt.zip", stage)
                 proof = read_json(stage/RECORD)
                 require(all(proof.get(k) == v for k,v in {
                     "schema":PROTOCOL,"kind":kind,"key":key,"run":run_id,"attempt":1,"sha":sha_value
                 }.items()), "proof does not match")
-                if kind == "mas":
-                    aid = proof["components_id"]
-                    require(positive(aid), "invalid component artifact ID")
-                    asset = api.get(f"artifacts/{aid}")
-                    require(asset["name"] == "mas-components" and asset["id"] == aid
-                            and same_origin(asset, run_id, sha_value, repo_id)
-                            and digest_value(asset["digest"]) == proof["components_sha256"], "wrong component artifact")
-                    download = time.monotonic()
-                    api.download(asset, stage/"components.zip", 2*1024*MIB)
-                    downloaded = time.monotonic()
-                    assets = stage/"assets"
-                    assets.mkdir()
-                    unpack(stage/"components.zip", assets)
-                    runtime.retag_verified_assets(assets, f"build-{run['run_number']}", env["CURRENT_TAG"])
-                    require(not (work/"mas-assets").exists(), "current output already exists")
-                    # Same GitHub-hosted runner volume; rename once, only after every check.
-                    # Note before atomic promotion: summary I/O failure must not strand mas-assets/.
-                    note(f"MAS payload: authenticated download {downloaded-download:.1f}s; "
-                         f"unpack, retag and consumer verification {time.monotonic()-downloaded:.1f}s.")
-                    assets.rename(work/"mas-assets")
                 return run_id
         except Exception as exc:
             print(f"Rejected validation evidence ({type(exc).__name__}); trying next candidate.")
@@ -379,7 +331,7 @@ def main():
         try:
             key = packed_hash([PROTOCOL, kind, source_identity(kind), tool_identity(kind)])
             output("key", key)
-            if kind == "adaptations" and e.get("FORCE_FRESH") != "false":
+            if e.get("FORCE_FRESH") != "false":
                 note("adaptations: full validation (changed adaptation data or unknown base).")
                 return
             run = restore(Actions(e["GH_TOKEN"]), kind, key, e)
@@ -398,9 +350,6 @@ def main():
         proof_name(kind, key)
         proof = dict(schema=PROTOCOL,kind=kind,key=key,run=int(e["GITHUB_RUN_ID"]),
                      attempt=int(e["GITHUB_RUN_ATTEMPT"]),sha=e["GITHUB_SHA"])
-        if kind == "mas":
-            proof.update(components_id=int(e["COMPONENTS_ID"]),
-                         components_sha256=digest_value("sha256:"+e["COMPONENTS_SHA256"].removeprefix("sha256:")))
         dest = Path(e["RUNNER_TEMP"])/RECORD
         dest.write_text(json.dumps(proof,sort_keys=True),encoding="utf8")
         output("written", "true")

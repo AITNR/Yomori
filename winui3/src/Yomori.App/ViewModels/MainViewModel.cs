@@ -1430,7 +1430,16 @@ public sealed partial class MainViewModel : ObservableObject
     /// <para>判据必须只看 <c>script</c> 类型：等待与收尾任务没有脚本路径，
     /// 沿用"任意一条路径非空"会把只含等待/收尾的通道判成"没有可用配置"，直接不让开始执行。</para>
     /// </summary>
-    public bool HasUsableTaskConfig() => TaskTypeResolver.HasRunnableScript(Tasks);
+    public bool HasUsableTaskConfig() => TaskCompatibilityGuard.HasRunnableOrBlockedTask(Tasks);
+
+    private void LogCompatibilityRejection(string entryPoint, TaskCompatibilityIssue issue)
+    {
+        var taskId = issue.TaskId.Length == 0 ? "未分配" : issue.TaskId;
+        AppendLog($"[兼容检查] 任务 ID {taskId}，入口 {entryPoint}：{issue.Reason}");
+    }
+
+    private static TaskCompatibilityIssue? FirstRemoteCompatibilityIssue(ExecutionPlan plan) =>
+        TaskCompatibilityGuard.FirstEnabledIssue(plan.ToLaunch.SelectMany(entry => entry.Tasks));
 
     // ---------------- 配置读写 ----------------
     //
@@ -2738,6 +2747,12 @@ public sealed partial class MainViewModel : ObservableObject
             await DialogHelper.ShowMessageAsync("提示", "此通道没有可执行的任务。");
             return;
         }
+        if (remote is not null && TaskCompatibilityGuard.FirstEnabledIssue(runTasks) is { } blocked)
+        {
+            LogCompatibilityRejection("channel-scope", blocked);
+            await DialogHelper.ShowMessageAsync("任务无法执行", blocked.Reason);
+            return;
+        }
         if (remote is not null)
         {
             var active = _sessions.Where(session => session.IsRemote && !session.CompletionReported).ToList();
@@ -2882,6 +2897,12 @@ public sealed partial class MainViewModel : ObservableObject
     private int _pendingScriptStarts;
     private async Task StartWithChannelAgentsAsync(ExecutionPlan plan)
     {
+        if (FirstRemoteCompatibilityIssue(plan) is { } blocked)
+        {
+            LogCompatibilityRejection("channel-batch", blocked);
+            _ = DialogHelper.ShowMessageAsync("任务无法执行", blocked.Reason);
+            return;
+        }
         _pendingScriptStarts++;
         try
         {
@@ -8099,6 +8120,12 @@ public sealed partial class MainViewModel : ObservableObject
         }
         var tasks = plan.LocalTasks;
 
+        if (TaskCompatibilityGuard.FirstEnabledIssue(tasks) is { } blocked)
+        {
+            LogCompatibilityRejection("connect-and-run", blocked);
+            await DialogHelper.ShowMessageAsync("任务无法执行", blocked.Reason);
+            return;
+        }
         if (!ValidateChannel(channel, tasks) || !await EnsureChannelAgentsAsync(new[] { channel })) return;
 
         Task run = Task.CompletedTask;
@@ -8243,7 +8270,7 @@ public sealed partial class MainViewModel : ObservableObject
             return false;
         }
 
-        if (!HasUsableTaskConfig())
+        if (!TaskCompatibilityGuard.HasRunnableOrBlockedTask(tasks))
         {
             _ = DialogHelper.ShowMessageAsync("提示", "还没有设置可执行的脚本配置。");
             return false;
@@ -8448,10 +8475,19 @@ public sealed partial class MainViewModel : ObservableObject
 
         // 本通道本轮的执行顺序（收尾恒在末位，与 TaskScopePlanner 同口径）
         var orderedEnabled = tasks
-            .Where(t => t is not null && t.Enabled)
+            .Where(t => t is not null && TaskCompatibilityGuard.IsEffectivelyEnabled(t))
             .OrderBy(t => TaskTypeResolver.IsFinish(t) ? 1 : 0)
             .ThenBy(t => t.Order)
             .ToList();
+
+        if (TaskCompatibilityGuard.FirstEnabledIssue(orderedEnabled) is { } blocked)
+        {
+            LogCompatibilityRejection("channel-dispatch", blocked);
+            AppendLog($"[通道：{tag}] {blocked.Reason}");
+            _ = DialogHelper.ShowMessageAsync("任务无法执行", blocked.Reason);
+            await FinishStartupOnUiAsync(session, "包含不可执行的旧任务", commandId);
+            return;
+        }
 
         // 连接前等待：只有本通道首条启用任务是「等待任务 + 连接前」时才发生。
         // 必须放在写指令之前 —— 代理一拿到指令就会开跑，只有这里才配叫"连接前"。
@@ -9455,7 +9491,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         var finishMode = SessionFinishModes.Keep;
         RunCompletionStep("dispatch.resolve-session-finish", commandId, () => finishMode = TaskTypeResolver.ResolveSessionFinish(
-            TaskScopePlanner.TasksForScope(Tasks, session.ChannelId).Where(t => t.Enabled)));
+            TaskScopePlanner.TasksForScope(Tasks, session.ChannelId).Where(TaskCompatibilityGuard.IsEffectivelyEnabled)));
         RunCompletionStep("dispatch.log-channel-completion", commandId, () =>
             AppendChannelLog(session, $"远程执行结束：{summary}（会话处理方式：{SessionFinishModes.Label(finishMode)}）。"));
         RunCompletionStep("dispatch.release-finished-surface", commandId, () => ScheduleSurfaceReleaseAfterFinish(session, finishMode, commandId));

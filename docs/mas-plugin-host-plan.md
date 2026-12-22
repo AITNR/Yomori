@@ -1,5 +1,7 @@
 # Yomori 接入 AUTO-MAS 插件中心与执行器计划
 
+> 历史文档：MAS 插件宿主已移除，本文件仅保留历史设计记录，不再代表当前版本。
+
 状态为待确认。分支 `feat/mas-plugin-host`，基线 Yomori 5da811c54258390f630f84040630e23bf9083672。上游固定为 [AUTO-MAS dev 0fa1cba](https://github.com/AUTO-MAS-Project/AUTO-MAS/tree/0fa1cbabc0df397ab80b0ad5622f52da9601f18c)，升级时重跑协议与插件兼容测试。
 
 ## 目标与约束

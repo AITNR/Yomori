@@ -3,9 +3,6 @@ using System.Net.Sockets;
 using Yomori.Services;
 
 PreviewStallChecks.Run();
-MasRemoteTransportChecks.Run().GetAwaiter().GetResult();
-MasComponentTransportChecks.Run().GetAwaiter().GetResult();
-MasRemoteDownloadChecks.Run().GetAwaiter().GetResult();
 {
     static System.Text.Json.JsonElement Fields(string extra) => System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(
         "{\"channel_id\":\"a\",\"process_exe\":\"app.exe\"," + extra + "}");
@@ -263,9 +260,7 @@ try
     server.Start();
     using var legacy = await Connect();
     var legacyGeneration = server.CurrentGeneration;
-    Require(legacyGeneration is not null && server.CurrentMasAccountSid(legacyGeneration) is null &&
-        server.DescribeRemoteMasRejection(legacyGeneration).Contains("版本过旧"),
-        "Old agent must be rejected for remote MAS execution");
+    Require(legacyGeneration is not null, "Old agent must remain connected for ordinary commands");
     var absent = server.CaptureWindowAsync(processExe, deadline.Token);
     var capabilities = legacy.Expect("window_capabilities");
     Require(capabilities.ProcessExe is null, "Capability probe must use the old wire shape");

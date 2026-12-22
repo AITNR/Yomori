@@ -69,7 +69,7 @@ public static class RdpChannelPlanner
         bool localEnabled = true)
     {
         var enabledTasks = (tasks ?? Enumerable.Empty<TaskConfig>())
-            .Where(t => t is not null && t.Enabled)
+            .Where(t => t is not null && TaskCompatibilityGuard.IsEffectivelyEnabled(t))
             .OrderBy(t => t.Order)
             .ToList();
         string ScopeId(TaskConfig task) => rdpEnabled ? TaskScopePlanner.NormalizeId(task.ChannelId) : string.Empty;

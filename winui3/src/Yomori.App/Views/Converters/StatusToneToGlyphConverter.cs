@@ -21,6 +21,7 @@ public sealed class StatusToneToGlyphConverter : IValueConverter
             "Paused" => "\uE769",
             "Completed" => "\uE73E",
             "Failed" => "\uE711",
+            "Warning" => "\uE814",
             "Timeout" => "\uE814",
             "Stopped" => "\uE71A",
             _ => "\uF138", // Idle / 未知：纯空心圆环

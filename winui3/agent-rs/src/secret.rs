@@ -199,20 +199,6 @@ impl Sha256 {
         out
     }
 
-    pub fn finalize_hex(self) -> String {
-        let digest = self.finalize();
-        let mut text = String::with_capacity(64);
-        for byte in digest {
-            text.push_str(&format!("{byte:02x}"));
-        }
-        text
-    }
-}
-
-pub fn sha256_hex(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hasher.finalize_hex()
 }
 
 fn compress(h: &mut [u32; 8], block: &[u8; 64]) {

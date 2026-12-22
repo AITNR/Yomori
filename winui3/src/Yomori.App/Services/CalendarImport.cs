@@ -858,7 +858,7 @@ internal static class CalendarImport
     private static TaskConfig CloneLibraryTask(TaskConfig source)
     {
         var copy = source.Clone();
-        copy.Enabled = true;
+        if (!TaskCompatibilityGuard.IsLegacyMasTask(copy)) copy.Enabled = true;
         copy.ChannelId = string.Empty;
         copy.ChannelDisplay = string.Empty;
         copy.Order = 1;

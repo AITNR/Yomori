@@ -23,11 +23,9 @@ public sealed partial class TasksPage
     internal bool LibraryBusy => _changingSettings || _scriptCatalogOpen || _scriptTransfer != null || _scriptFolderTask != null;
     internal bool EditingLibraryGroup => _settingsGroup != null;
     internal bool EditingStep => _editingSubtaskDraft != null;
-    internal bool PendingLibraryInput => _detailDirty || _masDraft?.HasPendingChanges() == true;
-    internal Task AddLibraryTaskAsync(bool mas) => mas ? ShowMasPluginCenterAsync(null) : ShowScriptCatalogAsync();
+    internal bool PendingLibraryInput => _detailDirty;
+    internal Task AddLibraryTaskAsync() => ShowScriptCatalogAsync();
     internal void SetLibraryActive(bool active) => _isPageLoaded = active;
-    internal (bool HasPlan, string Script, string Account, string Plan) LibraryMasSummary(TaskConfig task)
-        => GetMasCardSummary(task);
 
     internal void AttachLibrary(TaskWorkspacePage owner)
     {
@@ -52,6 +50,11 @@ public sealed partial class TasksPage
     internal void EditLibraryGroup(string group)
     {
         if (EditorTask is not { } task || LibraryOwner is null) return;
+        if (TaskCompatibilityGuard.IsLegacyMasTask(task))
+        {
+            LibraryOwner.ShowLegacyTaskNotice();
+            return;
+        }
         _settingsTask = task;
         _settingsGroup = group;
         _settingsChannel = null;
@@ -59,7 +62,7 @@ public sealed partial class TasksPage
         SyncForm();
         EnterSettingsGroup(group);
         DetailScrollViewer.ChangeView(null, 0, null, true);
-        if (group == "script" && task.MasPlugin is null && string.IsNullOrWhiteSpace(task.Name))
+        if (group == "script" && string.IsNullOrWhiteSpace(task.Name))
             DispatcherQueue.TryEnqueue(() => TaskNameBox.Focus(FocusState.Programmatic));
     }
 
@@ -91,15 +94,4 @@ public sealed partial class TasksPage
         return step;
     }
 
-    private bool ApplyEditorChange(string operation, string correlation, Action apply, Action rollback)
-    {
-        if (LibraryOwner is null) return VM.TrySaveEdit(operation, correlation, apply, rollback);
-        try { apply(); return true; }
-        catch (Exception error)
-        {
-            FailureLog.Write("task-library.editor-apply", error);
-            rollback();
-            throw;
-        }
-    }
 }

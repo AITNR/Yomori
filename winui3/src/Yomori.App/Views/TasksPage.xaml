@@ -106,33 +106,6 @@
                 </Grid>
             </Border>
         </DataTemplate>
-        <DataTemplate x:Key="MasPluginCardTemplate" x:DataType="views:MasPluginCard">
-            <Border CornerRadius="12" Padding="8,5"
-                    Background="{ThemeResource YomoriTaskCardGlassBrush}"
-                    BorderBrush="{ThemeResource YomoriGlassBorderBrush}" BorderThickness="1"
-                    AutomationProperties.Name="{x:Bind Name}">
-                <Grid ColumnSpacing="8" RowSpacing="2" VerticalAlignment="Center">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="Auto" />
-                    </Grid.RowDefinitions>
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="Auto" />
-                    </Grid.ColumnDefinitions>
-                    <FontIcon Grid.RowSpan="2" Width="36" Glyph="&#xE7B8;" FontSize="18" />
-                    <TextBlock Grid.Column="1" Text="{x:Bind Name}" VerticalAlignment="Center"
-                               FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                    <DropDownButton Grid.Column="2" Loaded="OnMasVersionButtonLoaded" Tag="{Binding}"
-                                    Content="{x:Bind VersionLabel, Mode=OneWay}" Padding="5,1" FontSize="11"
-                                    AutomationProperties.Name="{x:Bind VersionAccessibleName, Mode=OneWay}" />
-                    <TextBlock Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Text="{x:Bind Metadata}"
-                               FontSize="12" TextTrimming="CharacterEllipsis"
-                               Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
-                </Grid>
-            </Border>
-        </DataTemplate>
     </Page.Resources>
 
     <Grid x:Name="TaskLayout" Padding="22,8,22,18" ColumnSpacing="16">
@@ -316,7 +289,6 @@
                                         <ToolTip Content="启动外部程序，按完成判断等待结束" />
                                     </ToolTipService.ToolTip>
                                 </MenuFlyoutItem>
-                                <MenuFlyoutItem Text="MAS 插件中心…" Click="OnOpenMasPluginCenterClick" />
                                 <MenuFlyoutItem Text="等待时间" Click="OnAddWaitTaskClick">
                                     <ToolTipService.ToolTip>
                                         <ToolTip Content="等待指定时长后视为完成" />
@@ -756,6 +728,11 @@
 
                 <!-- 保存错误和停止提示使用 InfoBar；撤回通过 Ctrl+Z 执行。 -->
                 <StackPanel x:Name="DetailNotices" Spacing="6">
+                    <InfoBar x:Name="LegacyTaskNotice"
+                             IsOpen="False" IsClosable="False"
+                             Severity="Warning"
+                             Title="当前版本无法执行（旧 MAS 任务）"
+                             Message="当前版本已移除该执行方式，任务不能运行。你仍可停用、重命名、调整顺序、归档或删除。" />
                     <InfoBar x:Name="ToggleNoticeBar"
                              IsOpen="False" IsClosable="True"
                              Severity="Error"
@@ -872,11 +849,6 @@
                         </Grid>
                     </Button>
                 </Grid>
-                <ContentControl x:Name="MasGroupHost" Visibility="Collapsed" HorizontalContentAlignment="Stretch"
-                                Padding="18" CornerRadius="12" BorderThickness="1"
-                                Background="{ThemeResource YomoriSurface1TranslucentBrush}"
-                                BorderBrush="{ThemeResource YomoriSemanticBorderBrush}" />
-
                 <Border x:Name="OwnerBar" Padding="12,10" Style="{StaticResource YomoriCardStyle}">
                     <Grid ColumnSpacing="8">
                         <Grid.ColumnDefinitions>
@@ -964,25 +936,27 @@
                                               yc:SafeToggle.IsOn="{x:Bind VM.SelectedTask.Enabled, Mode=OneWay}"
                                               Toggled="OnTaskEnabledToggled" />
                             </Grid>
-                            <Grid ColumnSpacing="12">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
-                                <NumberBox x:Name="TimeoutBox" Grid.Column="0" Maximum="35791394"
-                                           Header="整项超时（分钟）"
-                                           Minimum="0" SpinButtonPlacementMode="Compact"
-                                           ValueChanged="OnTimeoutChanged" />
-                                <ComboBox x:Name="TimeoutActionBox" Grid.Column="1"
-                                          Header="超时处理方式"
-                                          HorizontalAlignment="Stretch"
-                                          DisplayMemberPath="Value" SelectedValuePath="Key"
-                                          SelectionChanged="OnTimeoutActionChanged" />
-                            </Grid>
+                            <StackPanel x:Name="TaskTimeoutSettings" Spacing="10">
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <NumberBox x:Name="TimeoutBox" Grid.Column="0" Maximum="35791394"
+                                               Header="整项超时（分钟）"
+                                               Minimum="0" SpinButtonPlacementMode="Compact"
+                                               ValueChanged="OnTimeoutChanged" />
+                                    <ComboBox x:Name="TimeoutActionBox" Grid.Column="1"
+                                              Header="超时处理方式"
+                                              HorizontalAlignment="Stretch"
+                                              DisplayMemberPath="Value" SelectedValuePath="Key"
+                                              SelectionChanged="OnTimeoutActionChanged" />
+                                </Grid>
 
-                            <TextBlock x:Name="TimeoutActionHint"
-                                       FontSize="12" TextWrapping="Wrap"
-                                       Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                <TextBlock x:Name="TimeoutActionHint"
+                                           FontSize="12" TextWrapping="Wrap"
+                                           Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                            </StackPanel>
                             <Button x:Name="OpenSettingsButton" Style="{StaticResource AccentButtonStyle}"
                                     HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Click="OnOpenScriptSettings">
                                 <Grid ColumnSpacing="10" Padding="2,4">
@@ -1007,31 +981,6 @@
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>
                             <Button Content="添加子任务" Click="OnAddSubtaskClick" IsEnabled="{x:Bind VM.CanEdit, Mode=OneWay}" />
-                        </StackPanel>
-
-                        <StackPanel x:Name="MasDetails" Visibility="Collapsed" Spacing="10">
-                            <TextBlock Text="托管程序" FontWeight="SemiBold" />
-                            <TextBlock Text="{Binding ScriptPath}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <Button Content="更换程序" Click="OnChangeMasProgram" IsEnabled="{x:Bind VM.CanEdit, Mode=OneWay}" />
-                                <Button Content="MAS 插件中心" Click="OnManageMasComponents" IsEnabled="{x:Bind VM.CanEdit, Mode=OneWay}" />
-                            </StackPanel>
-                            <Expander Header="插件状态与运行权限" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
-                                <Border x:Name="MasSection" Padding="12" Visibility="Collapsed"
-                                        Style="{StaticResource YomoriCardStyle}">
-                                    <StackPanel Spacing="8">
-                                        <TextBlock x:Name="MasPluginTitle" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                        <TextBlock x:Name="MasProfileSummary" FontSize="12" TextWrapping="Wrap"
-                                                   Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
-                                        <TextBlock x:Name="MasProfileHint" FontSize="12" TextWrapping="Wrap"
-                                                   Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
-                                        <StackPanel Orientation="Horizontal" Spacing="8">
-                                            <Button x:Name="MasEditButton" Content="编辑脚本设置"
-                                                    Click="OnEditMasProfile" />
-                                        </StackPanel>
-                                    </StackPanel>
-                                </Border>
-                            </Expander>
                         </StackPanel>
 
                         <!-- 基础 -->

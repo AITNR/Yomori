@@ -16,7 +16,6 @@ public partial class App : Application
     public App()
     {
         InitializeComponent();
-        Models.TaskConfig.BindMas = MasRunHost.Bind;
         UnhandledException += OnUnhandledException;
 
         // 崩溃落盘必须在构造时就装：App 的构造是 XAML 启动之后第一批跑的代码，
@@ -43,7 +42,6 @@ public partial class App : Application
         MainWindow = new MainWindow(needsInitialization);
         // 主窗口必须先 Activate：HWND 在这里创建，下面的 UI 看门狗 / 诊断转储都依赖它。
         MainWindow.Activate();
-        _ = MasComponents.RefreshDisplayStatusesAsync();
         NotificationService.Initialize(MainWindow.DispatcherQueue);
 
         // 共用命令类的界面间接层（见 Helpers/UiBridge 的类注释）：
