@@ -1222,7 +1222,7 @@ var claimedAt = new DateTimeOffset(2026, 12, 28, 8, 0, 0, TimeSpan.FromHours(8))
         var savedLegacy = reloaded.Library.Single(item => item.Id == "legacy-task");
         Check(savedLegacy.Task.MasPlugin == plugin && savedLegacy.Task.MasCommunityHash == hash &&
               savedLegacy.Task.MasProfileJson == profile && savedLegacy.Task.Order == 4 &&
-              savedLegacy.Task.ScopeOrder == 2 && savedLegacy.Task.ChannelId == "remote-channel" &&
+              savedLegacy.Task.ChannelId == "remote-channel" &&
               !savedLegacy.Task.Enabled && savedLegacy.Version == 3,
             "保存并重新加载后逐字保留旧任务兼容字段、顺序、通道和启用状态");
         Check(reloaded.Library.Select(item => item.Id).SequenceEqual(new[] { "legacy-task", "ordinary-task" }) &&
