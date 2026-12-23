@@ -455,7 +455,7 @@ mod tests {
         let input = WindowInput { action: action.into(), binding: None, frame_seq: None, lease_id: Some(id.into()) };
         let call = CallParams { id: "test".into(), op: "window_input".into(), x: 0, y: 0, end_x: 0, end_y: 0,
             width: 0, height: 0, max_width: 0, delta: 0, scancode: 0, extended: false, hold_ms: 0,
-            button: String::new(), key: String::new(), text: String::new() };
+            button: String::new(), key: String::new(), text: String::new(), exclude_cursor: false };
         state.execute(&WindowFrames::default(), &input, &call, epoch, None, false, &mut None)
     }
 

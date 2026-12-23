@@ -8,7 +8,7 @@ public sealed partial class YomoriMcpServer
 {
     private static readonly Version DesktopSnapshotAgentVersion = new(3, 2, 11);
 
-    private async Task<McpReplyFrame> CaptureDesktopSnapshotAsync(string channelId, AgentSessionServer server, int[]? crop, int maxWidth)
+    private async Task<McpReplyFrame> CaptureDesktopSnapshotAsync(string channelId, AgentSessionServer server, int[]? crop, int maxWidth, bool excludeCursor = false)
     {
         if (!Version.TryParse(server.AgentVersion, out var version) || version < DesktopSnapshotAgentVersion)
             throw new InvalidOperationException("MCP_DESKTOP_SNAPSHOT_AGENT_UPGRADE_REQUIRED");
@@ -52,7 +52,8 @@ public sealed partial class YomoriMcpServer
             await VerifyAsync().ConfigureAwait(false);
             using var slot = new DirectFrameSlot(adapter, info.Width, info.Height, initial.User, "png", crop, channelId);
             var (frame, _, _) = await server.CaptureGpuAsync(new McpCallFrame { Op = "gpu_desktop_snapshot_png",
-                Text = slot.Target, Key = adapter.ToString(CultureInfo.InvariantCulture), Width = info.Width, Height = info.Height },
+                Text = slot.Target, Key = adapter.ToString(CultureInfo.InvariantCulture), Width = info.Width, Height = info.Height,
+                ExcludeCursor = excludeCursor },
                 generation, token, epoch, validateReply: reply =>
                 {
                     FrameReplyValidation.CheckCapture(reply, info.Width, info.Height, 0, null, allowMissingBinding: false);

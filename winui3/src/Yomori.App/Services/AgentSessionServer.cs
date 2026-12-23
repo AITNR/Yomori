@@ -504,7 +504,7 @@ public sealed partial class AgentSessionServer : IDisposable
         }
     }
 
-    public bool SendStop(string id, bool emergency)
+    public bool SendStop(string id, bool emergency, bool stopScriptOnly = false)
     {
         var session = _session;
         if (session is null || !session.IsFresh)
@@ -512,7 +512,7 @@ public sealed partial class AgentSessionServer : IDisposable
             FailureLog.Write("agent-server.stop-offline", correlation: id);
             return false;
         }
-        return SendStopTo(session, id, emergency);
+        return SendStopTo(session, id, emergency, stopScriptOnly);
     }
 
     internal bool SendConditionalStop(string generation, string id)
@@ -525,15 +525,15 @@ public sealed partial class AgentSessionServer : IDisposable
         return SendStopTo(session, id, emergency: true);
     }
 
-    private bool SendStopTo(AgentSession session, string id, bool emergency)
+    private bool SendStopTo(AgentSession session, string id, bool emergency, bool stopScriptOnly = false)
     {
-        try { session.Send(new StopFrame { Id = id, Emergency = emergency }); }
+        try { session.Send(new StopFrame { Id = id, Emergency = emergency, StopScriptOnly = stopScriptOnly && !emergency }); }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException)
         {
             FailureLog.Write("agent-server.send-stop", ex, id);
             return false;
         }
-        Trace("master_stop", id, 0, emergency ? 1 : 0, 0);
+        Trace("master_stop", id, stopScriptOnly && !emergency ? 1 : 0, emergency ? 1 : 0, 0);
         return true;
     }
 

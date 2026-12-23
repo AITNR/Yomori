@@ -118,7 +118,7 @@ impl WindowFrames {
             // request must never be presented as a fresh frame.
             let after = wgc_capture::export::ticks()?;
             let deadline = Instant::now() + Duration::from_millis(2300);
-            let mut source = WindowSource::new_monitor(monitor, width, height, luid, report)?;
+            let mut source = WindowSource::new_monitor(monitor, width, height, luid, report, call.exclude_cursor)?;
             let cancelled = || !current();
             let stamp = source.next_until(after, [0,0,w as usize,h as usize], &call.text, false, None, deadline,
                 same_target, Some(&cancelled))?;
@@ -206,6 +206,17 @@ impl WindowFrames {
                 gpu.last_use = Instant::now();
                 if result.is_err() { gpu.source = None; }
                 result?
+            } else if call.exclude_cursor {
+                let (monitor, w, h) = wgc_capture::query_primary_monitor_info().monitor.ok_or("主显示器不可用")?;
+                if (w as i32, h as i32) != (width, height) { return Err("主显示器分辨率变化".into()); }
+                let after = wgc_capture::export::ticks()?;
+                let mut source = WindowSource::new_monitor(monitor, width, height, luid, report, true)?;
+                source.next(after, [0, 0, w as usize, h as usize], &call.text, persistent, timing, || {
+                    if !crate::gpu_direct_capture::interactive_desktop(|_, _| {}) {
+                        return Err("桌面已切换或取帧过期".into());
+                    }
+                    Ok(())
+                })?
             } else {
                 export_frame(call.text.clone(), width as u32, height as u32, persistent, &call.id, timing)?
             };
@@ -245,7 +256,8 @@ fn valid_desktop_snapshot_request(call: &desktop::CallParams) -> bool {
 fn desktop_snapshot_is_read_only_and_never_accepts_an_arbitrary_writer() {
     let mut request = desktop::CallParams { id: String::new(), op: "gpu_desktop_snapshot_info".into(),
         x: 0, y: 0, end_x: 0, end_y: 0, width: 0, height: 0, max_width: 0, delta: 0,
-        scancode: 0, extended: false, hold_ms: 0, button: String::new(), key: String::new(), text: String::new() };
+        scancode: 0, extended: false, hold_ms: 0, button: String::new(), key: String::new(), text: String::new(),
+        exclude_cursor: false };
     assert!(valid_desktop_snapshot_request(&request));
     request.op = "gpu_desktop_snapshot_png".into();
     request.key = "42".into();
@@ -293,7 +305,8 @@ fn standalone_rejects_missing_target_lease_and_unbound_read_before_capture() {
     ] {
         let call = desktop::CallParams { id: "probe".into(), op: op.into(), button: button.into(),
             key: String::new(), text: String::new(), x: 0, y: 0, end_x: 0, end_y: 0,
-            width: 0, height: 0, max_width: 0, delta: 0, scancode: 0, extended: false, hold_ms: 0 };
+            width: 0, height: 0, max_width: 0, delta: 0, scancode: 0, extended: false, hold_ms: 0,
+            exclude_cursor: false };
         let result = frames.gpu_frame(&call, exe, 0, leased, false, None, |_| panic!("unexpected delivery"));
         assert!(matches!(result, Frame::McpReply { ok: false, error, .. } if error.starts_with(expected)));
         assert!(frames.independent.is_none() && frames.gpu.is_none() && frames.latest_input.is_none());

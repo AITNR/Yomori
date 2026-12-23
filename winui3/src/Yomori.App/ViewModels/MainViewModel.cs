@@ -2843,17 +2843,18 @@ public sealed partial class MainViewModel : ObservableObject
         RaisePanelChanged();
     }
 
-    public void StopScope(string id)
+    public void StopScope(string id, bool stopScriptOnly = false)
     {
         var run = ActiveRunForScope(id);
         if (run is null) return;
-        RequestScopeStop(run);
+        RequestScopeStop(run, stopScriptOnly);
         RaisePanelChanged();
     }
 
-    private void RequestScopeStop(RdpChannelSession run)
+    private void RequestScopeStop(RdpChannelSession run, bool stopScriptOnly = false)
     {
         if (run.CompletionReported) return;
+        var escalateFullStop = !stopScriptOnly && run.StopPending && run.StopScriptOnly;
         if (!run.IsRemote)
         {
             if (run.StopBeforeCommand) return;
@@ -2864,11 +2865,11 @@ public sealed partial class MainViewModel : ObservableObject
         {
             run.StopBeforeCommand = true;
         }
-        else if ((!run.StopPending || run.StopGiveUp) && run.WriteStop(emergency: false, out _))
+        else if ((!run.StopPending || run.StopGiveUp || escalateFullStop) && run.WriteStop(emergency: false, out _, stopScriptOnly))
         {
-            run.MarkStopping(emergency: false, DateTimeOffset.Now);
+            run.MarkStopping(emergency: false, DateTimeOffset.Now, stopScriptOnly);
         }
-        else if (!run.StopPending || run.StopGiveUp)
+        else if (!run.StopPending || run.StopGiveUp || escalateFullStop)
         {
             AppendChannelLog(run, "停止请求发送失败，请检查通道代理连接后重试。");
             return;
@@ -3408,7 +3409,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// 队列立即停，后续任务一个都不执行；收尾范围取全部任务配置（见
     /// <c>ScriptRunner.RequestStop</c> 的说明）。</para>
     /// </summary>
-    public void Stop()
+    public void Stop(bool stopScriptOnly = false)
     {
         // 先置中止标志：还没下发指令的通道可能正卡在「连接前等待」里，
         // 它们没有任何 runner / stop.json 可通知，只能靠这个标志醒过来。
@@ -3416,7 +3417,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         // 停止时先作废尚未提交的切回请求：用户要的是「停下」，不是把桌面再抢一次。
         _controllerSessionReturn.CancelPending();
-        foreach (var run in _sessions.ToList()) RequestScopeStop(run);
+        foreach (var run in _sessions.ToList()) RequestScopeStop(run, stopScriptOnly);
         RaisePanelChanged();
     }
 
@@ -9396,7 +9397,7 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
-        if (!session.WriteStop(session.StopEmergency, out var error))
+        if (!session.WriteStop(session.StopEmergency, out var error, session.StopScriptOnly))
         {
             FailureLog.Write("dispatch.resend-stop-write-failed", correlation: session.CommandId, code: session.StopSendCount);
             AppendChannelLog(session, $"⚠ 重发停止请求失败：{error}");

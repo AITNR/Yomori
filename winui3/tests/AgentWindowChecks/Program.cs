@@ -64,8 +64,14 @@ Require(trace.Contains("Submit=1024:767/998/1018") && trace.Contains("AgentWork=
 new FrameTimings(_ => throw new IOException(), false, false, true).Report();
 var timingProbe = new McpCallFrame { Op = "gpu_read" };
 Require(!AgentProtocol.Serialize(timingProbe).Contains("frameTiming"), "Unexpected timing by default");
+Require(!AgentProtocol.Serialize(timingProbe).Contains("excludeCursor"), "Unexpected excludeCursor by default");
 timingProbe.FrameTiming = true;
-Require(AgentProtocol.Deserialize(AgentProtocol.Serialize(timingProbe)) is McpCallFrame { FrameTiming: true }, "Timing flag");
+timingProbe.ExcludeCursor = true;
+Require(AgentProtocol.Deserialize(AgentProtocol.Serialize(timingProbe)) is McpCallFrame { FrameTiming: true, ExcludeCursor: true }, "Timing and excludeCursor flags");
+var defaultStop = new StopFrame { Id = "stop-default", Emergency = false };
+Require(!AgentProtocol.Serialize(defaultStop).Contains("stopScriptOnly"), "Unexpected stopScriptOnly by default");
+var scriptOnlyStop = new StopFrame { Id = "stop-script", Emergency = false, StopScriptOnly = true };
+Require(AgentProtocol.Deserialize(AgentProtocol.Serialize(scriptOnlyStop)) is StopFrame { Id: "stop-script", Emergency: false, StopScriptOnly: true }, "StopFrame stopScriptOnly round-trip");
 var relativeCall = new McpCallFrame { Op = "move_relative", X = -320, Y = 45, Delta = 4, HoldMs = 10, Button = "" };
 Require(AgentProtocol.Deserialize(AgentProtocol.Serialize(relativeCall)) is McpCallFrame
 { Op: "move_relative", X: -320, Y: 45, Delta: 4, HoldMs: 10, Button: "" }, "Relative mouse call round-trip");

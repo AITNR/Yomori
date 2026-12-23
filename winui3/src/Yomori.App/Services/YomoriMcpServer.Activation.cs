@@ -9,8 +9,8 @@ public sealed partial class YomoriMcpServer
     {
         if (args.ValueKind != JsonValueKind.Object) return Err("缺少窗口参数");
         var action = (McpConfiguration.Text(args, "action") ?? "list").Trim().ToLowerInvariant();
-        if (action is not ("list" or "activate" or "restore"))
-            return Err($"不支持的窗口动作：{action}（可选 list / activate / restore）");
+        if (action is not ("list" or "activate" or "restore" or "close"))
+            return Err($"不支持的窗口动作：{action}（可选 list / activate / restore / close）");
 
         var channelQuery = McpConfiguration.Text(args, "channel") ?? McpConfiguration.Text(args, "channel_id");
         var exe = (McpConfiguration.Text(args, "process_exe") ?? "").Trim();
@@ -80,8 +80,14 @@ public sealed partial class YomoriMcpServer
                         frame.Gate.RequestRetirement()) RetireFrame(frame);
             }
 
-            McpCallFrame? command = action == "restore" || windowRef.Length > 0
-                ? new McpCallFrame { Op = "window_v2_action", ProcessExe = exe, Button = action == "restore" ? "restore" : "foreground", Key = windowRef }
+            McpCallFrame? command = action is "restore" or "close" || windowRef.Length > 0
+                ? new McpCallFrame
+                {
+                    Op = "window_v2_action",
+                    ProcessExe = exe,
+                    Button = action switch { "restore" => "restore", "close" => "close", _ => "foreground" },
+                    Key = windowRef,
+                }
                 : null;
 
             var reply = await server.ActivateWindowAsync(generation, epoch, session.Id, exe,

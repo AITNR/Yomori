@@ -22,7 +22,7 @@ pub(crate) fn capture_window_bgra(
     let _winrt = WinRt;
     let wake = Arc::new((Mutex::new(0), Condvar::new()));
     let expected = SizeInt32 { width, height };
-    let capture = WgcCapturer::create_target(Arc::clone(&wake), None, hwnd, Some(expected), legacy_software, report, None)?;
+    let capture = WgcCapturer::create_target(Arc::clone(&wake), None, hwnd, Some(expected), legacy_software, true, report, None)?;
     let deadline = Instant::now() + Duration::from_millis(1200);
     loop {
         let generation = *wake.0.lock().map_err(|_| "窗口帧通知不可用")?;

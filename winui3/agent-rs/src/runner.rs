@@ -94,6 +94,7 @@ pub struct StopFlag {
 #[derive(Default)]
 struct RunControl {
     stopped: bool,
+    script_only: bool,
     paused_at: Option<Instant>,
     paused_duration: Duration,
 }
@@ -108,13 +109,26 @@ impl StopFlag {
     }
 
     pub fn request(&self, emergency: bool) {
+        self.request_with(emergency, false);
+    }
+
+    pub fn request_with(&self, emergency: bool, script_only: bool) {
         if emergency {
             self.emergency.store(true, Ordering::SeqCst);
         }
         if let Ok(mut state) = self.state.lock() {
+            if !state.stopped {
+                state.script_only = script_only && !emergency;
+            } else if !script_only || emergency {
+                state.script_only = false;
+            }
             state.stopped = true;
         }
         self.signal.notify_all();
+    }
+
+    pub fn is_script_only(&self) -> bool {
+        self.state.lock().map(|state| state.stopped && state.script_only).unwrap_or(false)
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -2235,8 +2249,156 @@ impl Runner {
     }
 
     /// 停止路径的统一收尾：脚本进程 → 后代 → 监控命中的真实镜像名 → 配置登记的清理名单。
+    /// 若收到 `stopScriptOnly=true`，仅停止脚本与非游戏后代，保留已启动的游戏进程。
     fn cleanup_for_stop(&self) {
-        self.cleanup_for_tasks("停止执行");
+        if self.stop.is_script_only() {
+            self.cleanup_script_only("仅停止脚本");
+        } else {
+            self.cleanup_for_tasks("停止执行");
+        }
+    }
+
+    fn cleanup_script_only(&self, scope: &str) {
+        let tasks: Vec<TaskSpec> = self.state.lock().unwrap().tasks.clone();
+        let tracked_pids: Vec<u32> = self.state.lock().unwrap().tracked.iter().map(|item| item.pid).collect();
+        if !tracked_pids.is_empty() {
+            self.learn_script_descendants(&tracked_pids);
+        }
+
+        let (snapshot, _) = self.observe_process_snapshot();
+        let mut protected_names = collect_protected_game_names(&tasks);
+        let mut protected_pids: HashSet<u32> = HashSet::new();
+        for task in &tasks {
+            for keyword in &task.window_keywords {
+                let (win_pids, _) = monitor::window_pids_by_keyword(
+                    keyword,
+                    &mut |failure| self.record_process_failure(failure),
+                );
+                for pid in win_pids {
+                    protected_pids.insert(pid);
+                    if let Some(entry) = snapshot.iter().find(|item| item.pid == pid) {
+                        let bare = proc::bare_image_name(&entry.name).to_lowercase();
+                        if !bare.is_empty() {
+                            protected_names.insert(bare);
+                        }
+                    }
+                }
+            }
+        }
+        for item in &snapshot {
+            if protected_names.contains(&proc::bare_image_name(&item.name).to_lowercase()) {
+                protected_pids.insert(item.pid);
+            }
+        }
+
+        let subtree_has_protected = |root: u32, snap: &[SnapshotEntry]| -> bool {
+            if protected_pids.contains(&root) {
+                return true;
+            }
+            proc::descendants_of(root, snap).iter().any(|child| {
+                protected_pids.contains(&child.pid)
+                    || protected_names.contains(&proc::bare_image_name(&child.name).to_lowercase())
+            })
+        };
+
+        for pid in tracked_pids {
+            if protected_pids.contains(&pid) {
+                self.untrack(pid);
+                continue;
+            }
+            let result = if subtree_has_protected(pid, &snapshot) {
+                proc::terminate_single_pid_with(pid, &mut |failure| self.record_process_failure(failure))
+            } else {
+                self.terminate_process_tree(pid)
+            };
+            self.untrack(pid);
+            self.log(&format!("{scope}：已处理脚本进程 PID {pid}：{}", result.detail));
+        }
+
+        let leftovers: Vec<SnapshotEntry> = self.state.lock().unwrap().descendants.clone();
+        let mut killed = 0usize;
+        for item in &leftovers {
+            let bare = proc::bare_image_name(&item.name).to_lowercase();
+            if is_shared_host(&item.name) || protected_pids.contains(&item.pid) || protected_names.contains(&bare) {
+                continue;
+            }
+            let result = if subtree_has_protected(item.pid, &snapshot) {
+                proc::terminate_single_pid_with(item.pid, &mut |failure| self.record_process_failure(failure))
+            } else {
+                self.terminate_process_tree(item.pid)
+            };
+            if result.ok {
+                killed += 1;
+            } else {
+                self.log(&format!("{scope}：非游戏后代 {} 未能清干净：{}", item.display(), result.detail));
+            }
+        }
+        if !leftovers.is_empty() {
+            self.state.lock().unwrap().descendants.clear();
+        }
+        if killed > 0 {
+            self.log(&format!("{scope}：已清理脚本非游戏后代 {killed} 个。"));
+        }
+
+        let mut killed_keys: HashSet<String> = HashSet::new();
+        for task in &tasks {
+            let task_name = task.display_name();
+            let script_path = if task.script_path.trim().is_empty() {
+                None
+            } else {
+                expand_path(&task.script_path)
+            };
+            for (stage, raw_names) in build_cleanup_plan(task, script_path.as_deref()) {
+                if stage == "游戏/扩展进程" || raw_names.is_empty() {
+                    continue;
+                }
+                let mut stage_ran = false;
+                for raw in &raw_names {
+                    let key = raw.trim().to_string();
+                    if key.is_empty() || !killed_keys.insert(key.to_lowercase()) {
+                        continue;
+                    }
+                    let names: Vec<String> = process_name_candidates(&key)
+                        .into_iter()
+                        .map(|value| proc::bare_image_name(&value))
+                        .filter(|value| !value.is_empty() && !protected_names.contains(&value.to_lowercase()))
+                        .collect();
+                    if names.is_empty() {
+                        continue;
+                    }
+                    let (current_snap, _) = self.observe_process_snapshot();
+                    let mut seen = HashSet::new();
+                    for name in &names {
+                        for item in &current_snap {
+                            let bare = proc::bare_image_name(&item.name);
+                            if bare.eq_ignore_ascii_case(name)
+                                && !protected_pids.contains(&item.pid)
+                                && !protected_names.contains(&bare.to_lowercase())
+                                && seen.insert(item.pid)
+                            {
+                                let result = if subtree_has_protected(item.pid, &current_snap) {
+                                    proc::terminate_single_pid_with(
+                                        item.pid,
+                                        &mut |failure| self.record_process_failure(failure),
+                                    )
+                                } else {
+                                    self.terminate_process_tree(item.pid)
+                                };
+                                stage_ran = true;
+                                self.log(&format!(
+                                    "{scope}：任务「{task_name}」清理{stage}「{key}」（PID {}）：{}",
+                                    item.pid, result.detail
+                                ));
+                            }
+                        }
+                    }
+                }
+                if stage_ran {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+        }
+        self.log(&format!("{scope}：已完成脚本清理并保留游戏进程。"));
     }
 
     fn close_games_after_script_exit(&self, task: &TaskSpec, game_tracker: Option<&ScriptGameTracker<'_>>) {
@@ -2911,6 +3073,40 @@ fn process_names_for(task: &TaskSpec, script_path: &str) -> Vec<String> {
     names
 }
 
+fn collect_protected_game_names(tasks: &[TaskSpec]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for task in tasks {
+        for item in task::split_text(&task.game_process) {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let file_name = std::path::Path::new(trimmed)
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or(trimmed);
+            let bare = proc::bare_image_name(file_name).to_lowercase();
+            if !bare.is_empty() {
+                names.insert(bare);
+            }
+        }
+        for item in &task.window_keywords {
+            let trimmed = item.trim();
+            if trimmed.to_ascii_lowercase().ends_with(".exe") {
+                let file_name = std::path::Path::new(trimmed)
+                    .file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .unwrap_or(trimmed);
+                let bare = proc::bare_image_name(file_name).to_lowercase();
+                if !bare.is_empty() {
+                    names.insert(bare);
+                }
+            }
+        }
+    }
+    names
+}
+
 /// 清理名单，分三段（对应 C# `BuildCleanupPlan`）。顺序即清理顺序。
 fn build_cleanup_plan(task: &TaskSpec, script_path: Option<&str>) -> Vec<(&'static str, Vec<String>)> {
     let mut launcher: Vec<String> = Vec::new();
@@ -3194,6 +3390,40 @@ mod tests {
         flag.request(true);
         assert!(flag.is_stopped());
         assert!(flag.is_emergency());
+    }
+
+    #[test]
+    fn script_only_stop_tracks_mode_and_escalates_on_full_stop() {
+        let flag = StopFlag::new();
+        assert!(!flag.is_script_only());
+        flag.request_with(false, true);
+        assert!(flag.is_stopped());
+        assert!(!flag.is_emergency());
+        assert!(flag.is_script_only());
+
+        // Subsequent full or emergency stop escalates out of script-only mode.
+        flag.request_with(false, false);
+        assert!(!flag.is_script_only());
+
+        let emergency = StopFlag::new();
+        emergency.request_with(true, true);
+        assert!(emergency.is_stopped());
+        assert!(emergency.is_emergency());
+        assert!(!emergency.is_script_only());
+    }
+
+    #[test]
+    fn collect_protected_game_names_extracts_game_and_exe_window_keywords() {
+        let tasks = crate::task::parse_tasks(&[serde_json::json!({
+            "name": "OneDragon",
+            "game_process": "C:\\Games\\ZenlessZoneZero.exe; StarRail.exe",
+            "window_keywords": ["绝区零", "Client-Win64-Shipping.exe"]
+        })]).unwrap();
+        let protected = collect_protected_game_names(&tasks);
+        assert!(protected.contains("zenlesszonezero"));
+        assert!(protected.contains("starrail"));
+        assert!(protected.contains("client-win64-shipping"));
+        assert!(!protected.contains("绝区零"));
     }
 
     #[test]

@@ -386,10 +386,12 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
 
     public bool WritePause(string commandId, bool paused) => _server.SendPause(commandId, paused);
 
-    public bool WriteStop(string commandId, bool emergency)
+    public bool WriteStop(string commandId, bool emergency) => WriteStop(commandId, emergency, stopScriptOnly: false);
+
+    public bool WriteStop(string commandId, bool emergency, bool stopScriptOnly)
     {
         LastError = string.Empty;
-        if (!_server.SendStop(commandId, emergency))
+        if (!_server.SendStop(commandId, emergency, stopScriptOnly))
         {
             LastError = $"向代理 {_endpoint} 下发停止失败：会话已断开。";
             return false;

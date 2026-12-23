@@ -901,7 +901,7 @@ pub(crate) fn export_frame(name: String, width: u32, height: u32, persistent: bo
     let (log, queued, wake_failed) = {
         let guard = publisher_slot().lock().map_err(|_| "显存发布器不可用")?;
         let p = guard.as_ref().ok_or("显存发布器已关闭")?;
-        let queued = p.exports.try_send(Export { name, width, height, persistent, after: ticks()?, deadline, done,
+        let queued = p.exports.try_send(Export { name, width, height, persistent, after: ticks()?, started, deadline, done,
             request_id: request_id.to_owned(), log: Arc::clone(&p.log) });
         let wake_failed = queued.is_ok() && match p.wake.0.lock() {
             Ok(mut seq) => {
@@ -1775,7 +1775,7 @@ mod tests {
         let (done, result) = mpsc::sync_channel(1);
         let request = Export {
             name: "private-texture-name".into(), persistent: false, width: 320, height: 180,
-            after: 0, deadline: Instant::now(), done, request_id: "012345abcdef".into(),
+            after: 0, started: Instant::now(), deadline: Instant::now(), done, request_id: "012345abcdef".into(),
             log: Arc::new(AgentLog::for_test(path.clone())),
         };
         assert!(request.complete(Err("private-reply-detail".into())));

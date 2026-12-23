@@ -895,13 +895,13 @@ fn read_loop<R: std::io::Read>(
                     enable_timeout_screenshot, enable_log_error_screenshot, enable_model_log_error_screenshot,
                     pre_wait_done_for_order, include_stats_runs);
             }
-            Frame::Stop { id, emergency } => {
+            Frame::Stop { id, emergency, stop_script_only } => {
                 let flag = command_control(shared, &id);
-                shared.log.trace("agent_stop", &id, 0, if flag.is_none() { 2 } else { i64::from(emergency) }, 0);
+                shared.log.trace("agent_stop", &id, if stop_script_only { 1 } else { 0 }, if flag.is_none() { 2 } else { i64::from(emergency) }, 0);
                 match flag {
                     Some(flag) => {
-                        shared.log.line(&format!("收到停止请求（紧急={emergency}）。"));
-                        flag.request(emergency);
+                        shared.log.line(&format!("收到停止请求（紧急={emergency}，仅停脚本={stop_script_only}）。"));
+                        flag.request_with(emergency, stop_script_only);
                     }
                     None => shared.log.line("收到停止请求，但当前没有在执行的任务。"),
                 }
@@ -931,7 +931,7 @@ fn read_loop<R: std::io::Read>(
             Frame::McpCall {
                 id, op, x, y, end_x, end_y, width, height, max_width,
                 delta, scancode, extended, hold_ms, button, key, text,
-                process_exe, window_input, after_input_sequence, frame_timing, diagnostics,
+                process_exe, window_input, after_input_sequence, frame_timing, diagnostics, exclude_cursor,
             } => {
                 let normalized = op.trim().to_ascii_lowercase();
                 let requires_window = matches!(normalized.as_str(), "windows_list" | "window_v2_action" | "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "window_activate" | "gpu_window_info" | "gpu_window_read");
@@ -965,7 +965,7 @@ fn read_loop<R: std::io::Read>(
                         .then(|| (shared.window_input.lock().unwrap().epoch(), Instant::now()));
                     mcp_tx.send(McpWork { call: CallParams {
                         id, op, x, y, end_x, end_y, width, height, max_width,
-                        delta, scancode, extended, hold_ms, button, key, text,
+                        delta, scancode, extended, hold_ms, button, key, text, exclude_cursor,
                     }, process_exe, window_input, after_input_sequence, queued, diagnostics,
                         timing_start: (frame_timing || (diagnostics && normalized != "window_input")).then(Instant::now) }).map_err(|err| {
                         shared.log.trace("agent_mcp_request_queue_failed", &err.0.call.id, 0, 0, 0);

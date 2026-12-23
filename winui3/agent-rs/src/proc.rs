@@ -516,6 +516,38 @@ pub(crate) fn terminate_process_tree_with(pid: u32, report: &mut impl FnMut(Proc
     terminate_tree_from_snapshots(pid, report, snapshot_processes_with, taskkill_pid)
 }
 
+/// Terminate only the specified PID without touching child processes (used by `stopScriptOnly`
+/// when a script process has spawned a protected game child).
+pub(crate) fn terminate_single_pid_with(pid: u32, report: &mut impl FnMut(ProcessFailure)) -> TerminateResult {
+    if pid == 0 || pid == std::process::id() {
+        report(ProcessFailure { event: "agent_proc_single_invalid_pid", pid, code: 0 });
+        return TerminateResult { ok: false, detail: "PID 无效".to_string() };
+    }
+    let (snapshot, complete) = snapshot_processes_with(pid, report);
+    let Some(target) = snapshot.iter().find(|item| item.pid == pid).cloned() else {
+        if !complete {
+            return unverified_cleanup(pid, 0, report);
+        }
+        return TerminateResult { ok: true, detail: "进程已不存在".to_string() };
+    };
+    let kill_err = kill_by_pid(pid, report).err();
+    std::thread::sleep(Duration::from_millis(150));
+    let (after, after_complete) = snapshot_processes_with(pid, report);
+    let still_alive = !alive_targets(std::slice::from_ref(&target), &after).is_empty();
+    if !still_alive && after_complete {
+        let how = match kill_err {
+            None => "单进程已结束，保留子进程".to_string(),
+            Some(ref err) => format!("终止报错但复查确认已退出：{err}"),
+        };
+        return TerminateResult { ok: true, detail: format!("{}（{how}）", target.display()) };
+    }
+    let detail = match kill_err {
+        Some(err) => format!("单进程 {} 终止未确认：{err}", target.display()),
+        None => format!("单进程 {} 复查仍在运行或快照不完整", target.display()),
+    };
+    TerminateResult { ok: false, detail }
+}
+
 fn terminate_tree_from_snapshots<R: FnMut(ProcessFailure)>(pid: u32, report: &mut R,
     mut snapshot_for_pid: impl FnMut(u32, &mut R) -> (Vec<SnapshotEntry>, bool),
     run_taskkill: impl FnOnce(u32, &mut R) -> Result<(), String>) -> TerminateResult {
@@ -768,10 +800,34 @@ fn observe_process_handle(handle: isize, pid: u32) -> (ProcessStatus, Option<Pro
     }
 }
 
+fn should_hide_console_window(file: &str) -> bool {
+    let trimmed = file.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let name = Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(trimmed);
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "cmd" | "cmd.exe"
+            | "powershell" | "powershell.exe"
+            | "pwsh" | "pwsh.exe"
+            | "python" | "python.exe"
+            | "py" | "py.exe"
+            | "cscript" | "cscript.exe"
+            | "wscript" | "wscript.exe"
+    )
+}
+
 /// 启动子进程。740（requireAdministrator）自动走 runas；用户取消要能看出来。
 pub(crate) fn start_process(file: &str, arguments: &str, working_directory: &str,
     report: &mut impl FnMut(&'static str, i32)) -> Result<ProcessOwner, StartError> {
     let mut command = Command::new(file);
+    if should_hide_console_window(file) {
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     if file.eq_ignore_ascii_case("cmd.exe") && arguments.starts_with("/d /s /c ") {
         // cmd.exe parses the /c payload itself, so keep the outer quotes intact.
         command.raw_arg(arguments);
@@ -1021,5 +1077,32 @@ mod tests {
         assert!(StartError::NeedElevation("需要管理员权限".to_string())
             .to_string().contains("管理员权限"));
         assert!(StartError::Cancelled.to_string().contains("UAC"));
+    }
+
+    #[test]
+    fn should_hide_console_window_matches_console_interpreters_only() {
+        for hidden in [
+            "cmd.exe",
+            "CMD",
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "pwsh.exe",
+            r"D:\Scripts\venv\Scripts\python.exe",
+            "py.exe",
+            "cscript.exe",
+            "wscript.exe",
+        ] {
+            assert!(should_hide_console_window(hidden), "expected hidden for {hidden}");
+        }
+        for gui in [
+            "",
+            "OneDragon-Launcher.exe",
+            r"D:\Games\ZenlessZoneZero.exe",
+            "ok-ww.exe",
+            "pythonw.exe",
+            "notepad.exe",
+        ] {
+            assert!(!should_hide_console_window(gui), "expected visible for {gui}");
+        }
     }
 }

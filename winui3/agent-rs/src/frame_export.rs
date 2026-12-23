@@ -67,12 +67,15 @@ pub(crate) fn valid_slot(name: &str) -> bool {
     name.strip_prefix(r"Global\YomoriFrame_").is_some_and(|n| n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+const STATIC_DESKTOP_FALLBACK_AFTER: Duration = Duration::from_millis(250);
+
 pub(crate) struct Export {
     pub name: String,
     pub persistent: bool,
     pub width: u32,
     pub height: u32,
     pub after: i64,
+    pub started: Instant,
     pub deadline: Instant,
     pub done: std::sync::mpsc::SyncSender<Result<Candidate, String>>,
     pub request_id: String,
@@ -114,6 +117,41 @@ impl Export {
         if hr < 0 { return Err(capture.native_error("export_content_size", hr, "无法读取通道源尺寸")); }
         if actual != size { return Err("通道源尺寸变化".into()); }
         copy_to_slot(capture, texture, size, [0,0,self.width as usize,self.height as usize], &self.name, self.persistent)?;
+        Ok(Some(candidate))
+    }
+
+    // Static desktop fallback for read-only channel exports: once WGC has delivered no new
+    // frame for STATIC_DESKTOP_FALLBACK_AFTER, serve the verified last GPU desktop texture
+    // instead of timing out, while still verifying the interactive desktop boundary.
+    pub(super) fn try_cached_frame(&self, capture: &mut WgcCapturer) -> Result<Option<Candidate>, String> {
+        if self.started.elapsed() < STATIC_DESKTOP_FALLBACK_AFTER {
+            return Ok(None);
+        }
+        if Instant::now() >= self.deadline {
+            return Err("桌面已切换或取帧过期".into());
+        }
+        if !capture.has_last_gpu_frame
+            || capture.last_gpu_tex.is_null()
+            || capture.last_gpu_w != self.width
+            || capture.last_gpu_h != self.height
+        {
+            return Ok(None);
+        }
+        let mut desktop_failures = Vec::new();
+        if !crate::gpu_direct_capture::interactive_desktop(|stage, code| desktop_failures.push((stage, code))) {
+            for (stage, code) in desktop_failures {
+                crate::gpu_direct_capture::trace_desktop_probe(&self.log, &self.request_id, stage, code, 0);
+            }
+            return Err("桌面已切换或取帧过期".into());
+        }
+        let now = ticks()?;
+        if now <= self.after {
+            return Ok(None);
+        }
+        let Some(candidate) = Candidate::new(now, self.after, now)? else { return Ok(None) };
+        let size = SizeInt32 { width: self.width as i32, height: self.height as i32 };
+        let cached_tex = capture.last_gpu_tex;
+        copy_to_slot(capture, cached_tex, size, [0, 0, self.width as usize, self.height as usize], &self.name, self.persistent)?;
         Ok(Some(candidate))
     }
 }
@@ -191,12 +229,12 @@ pub(crate) struct WindowSource {
 }
 impl WindowSource {
     pub(crate) fn new(hwnd: isize, width: i32, height: i32, luid: i64, report: WgcReporter) -> Result<Self,String> {
-        Self::new_source(hwnd, width, height, luid, report, true)
+        Self::new_source(hwnd, width, height, luid, report, true, true)
     }
-    pub(crate) fn new_monitor(monitor: isize, width: i32, height: i32, luid: i64, report: WgcReporter) -> Result<Self,String> {
-        Self::new_source(monitor, width, height, luid, report, false)
+    pub(crate) fn new_monitor(monitor: isize, width: i32, height: i32, luid: i64, report: WgcReporter, exclude_cursor: bool) -> Result<Self,String> {
+        Self::new_source(monitor, width, height, luid, report, false, exclude_cursor)
     }
-    fn new_source(target: isize, width: i32, height: i32, luid: i64, report: WgcReporter, window: bool) -> Result<Self,String> {
+    fn new_source(target: isize, width: i32, height: i32, luid: i64, report: WgcReporter, window: bool, exclude_cursor: bool) -> Result<Self,String> {
         if luid == 0 { return Err("GPU 适配器标识无效".into()); }
         let hr = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
         if hr < 0 {
@@ -205,7 +243,7 @@ impl WindowSource {
         let apartment = Apartment;
         let wake = Arc::new((Mutex::new(0),Condvar::new()));
         let size = SizeInt32 { width, height };
-        let capture = WgcCapturer::create_target(Arc::clone(&wake), Some(luid), target, window.then_some(size), false, report, None)?;
+        let capture = WgcCapturer::create_target(Arc::clone(&wake), Some(luid), target, window.then_some(size), false, exclude_cursor, report, None)?;
         if capture.adapter_luid() != luid { return Err("采集显卡发生变化".into()); }
         Ok(Self { capture, wake, size, _apartment: apartment })
     }
