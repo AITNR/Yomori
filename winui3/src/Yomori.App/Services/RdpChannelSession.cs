@@ -203,6 +203,9 @@ public sealed class RdpChannelSession
     /// <summary>下发的是紧急停止（true）还是常规停止（false）。</summary>
     public bool StopEmergency { get; private set; }
 
+    /// <summary>仅停止脚本与监控、保留已启动的游戏进程。</summary>
+    public bool StopScriptOnly { get; private set; }
+
     /// <summary>最近一次下发停止请求的时刻（重发计时的起点）。</summary>
     public DateTimeOffset? StopRequestedAt { get; private set; }
 
@@ -295,6 +298,7 @@ public sealed class RdpChannelSession
     {
         StopPending = false;
         StopEmergency = false;
+        StopScriptOnly = false;
         StopRequestedAt = null;
         StopSendCount = 0;
         StopAcked = false;
@@ -710,7 +714,7 @@ public sealed class RdpChannelSession
     /// 把「停」这个意图写进本通道的 stop.json，由代理每秒检查一次。
     /// 远程任务跑在目标会话的代理进程里，本地 ScriptRunner 管不到它 —— 桥是唯一通道。
     /// </summary>
-    public bool WriteStop(bool emergency, out string error)
+    public bool WriteStop(bool emergency, out string error, bool stopScriptOnly = false)
     {
         error = string.Empty;
         var commandId = CommandId;
@@ -719,7 +723,7 @@ public sealed class RdpChannelSession
             return false;
         }
 
-        if (!_gateway.WriteStop(commandId, emergency))
+        if (!_gateway.WriteStop(commandId, emergency, stopScriptOnly && !emergency))
         {
             error = _gateway.LastError;
             return false;
@@ -732,13 +736,14 @@ public sealed class RdpChannelSession
     /// 记下一次停止请求的投递（首次由「停止执行」按钮触发，之后由重发逻辑调用）。
     /// 界面文案同步成"等待收尾"，让用户立刻看到点击有了着落。
     /// </summary>
-    public void MarkStopping(bool emergency, DateTimeOffset now)
+    public void MarkStopping(bool emergency, DateTimeOffset now, bool stopScriptOnly = false)
     {
         StopPending = true;
         StopEmergency = emergency;
+        StopScriptOnly = stopScriptOnly && !emergency;
         StopRequestedAt = now;
         StopSendCount++;
-        StatusText = emergency ? "已请求紧急停止…" : "已请求停止…";
+        StatusText = emergency ? "已请求紧急停止…" : StopScriptOnly ? "已请求仅停止脚本…" : "已请求停止…";
     }
 
     /// <summary>目标会话的代理回执了（相位 stopping / 收到停止的日志事件）。</summary>

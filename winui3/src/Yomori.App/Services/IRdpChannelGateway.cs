@@ -43,6 +43,8 @@ public interface IRdpChannelGateway
 
     bool WriteStop(string commandId, bool emergency);
 
+    bool WriteStop(string commandId, bool emergency, bool stopScriptOnly) => WriteStop(commandId, emergency);
+
     /// <summary>
     /// 这套通道会不会在收到指令后回一帧 ack。
     ///

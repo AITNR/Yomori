@@ -3,6 +3,8 @@ use serde_json::json;
 #[link(name = "user32")]
 unsafe extern "system" {
     fn ShowWindowAsync(hwnd: isize, cmd: i32) -> i32;
+    fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+    fn IsWindow(hwnd: isize) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
     fn GetAsyncKeyState(key: i32) -> i16;
 }
@@ -60,8 +62,8 @@ impl WindowFrames {
         let b = self.selection.select(exe, &c.key)?;
         let h = b.window.hwnd;
         let method = c.button.as_str();
-        let target = if method == "restore" {
-            if unsafe { IsIconic(h) } == 0 {
+        let target = if method == "restore" || method == "close" {
+            if method == "restore" && unsafe { IsIconic(h) } == 0 {
                 return Err("WINDOW_NOT_MINIMIZED".into());
             }
             b
@@ -108,7 +110,7 @@ impl WindowFrames {
         } else {
             None
         };
-        if !matches!(method, "foreground" | "restore" | "pointer") {
+        if !matches!(method, "foreground" | "restore" | "pointer" | "close") {
             return Err("INVALID_METHOD".into());
         }
         self.sources.clear();
@@ -157,6 +159,12 @@ impl WindowFrames {
                 report_window_check_result("window_restore_dispatch", 0);
                 return Err("RESTORE_DENIED".into());
             }
+        } else if method == "close" {
+            const WM_CLOSE: u32 = 0x0010;
+            if unsafe { PostMessageW(h, WM_CLOSE, 0, 0) } == 0 {
+                report_window_check_result("window_close_dispatch", 0);
+                return Err("CLOSE_DENIED".into());
+            }
         } else {
             target.verify_mode(true)?;
             if focus != h && unsafe { SetForegroundWindow(h) } == 0 {
@@ -165,6 +173,19 @@ impl WindowFrames {
             }
         }
         drop(state);
+        if method == "close" {
+            let until = Instant::now() + Duration::from_millis(500);
+            loop {
+                if !valid() || input.lock().unwrap().epoch() != next {
+                    return Err("WINDOW_CANCELLED".into());
+                }
+                let closed = unsafe { IsWindow(h) } == 0 || target.identity().is_err();
+                if closed || Instant::now() >= until {
+                    return Ok(json!({"status":"close","closed":closed,"dispatched":true,"requiresObservation":true}).to_string());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         let until = Instant::now() + Duration::from_millis(500);
         loop {
             if !valid() || input.lock().unwrap().epoch() != next || target.identity().is_err() {

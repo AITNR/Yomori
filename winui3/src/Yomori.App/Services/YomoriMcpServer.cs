@@ -42,23 +42,23 @@ public sealed partial class YomoriMcpServer : IDisposable
             readOnly: false, destructive: false, idempotent: true),
         Tool("yomori_screenshot", "自适应 GPU 显存直连截图",
             "截取目标通道整屏、xywh 局部或指定进程窗口客户区 1:1 原始像素 PNG。direct_gpu 下优先直读 GPU 显存（不经 FreeRDP），不可用时自动无缝回退到代理本地截屏。",
-            """{"type":"object","properties":{"channel":{"type":"string","description":"通道名、用户名或 ID；单通道在线时可省略"},"process_exe":{"type":"string","description":"可选目标进程文件名（如 game.exe），传入时截取该窗口客户区"},"xywh":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4,"description":"可选原图裁剪区域 [x, y, width, height]"},"max_width":{"type":"integer","minimum":64,"maximum":3840,"description":"可选最大输出宽度（省流量预览用；省略时保持 1:1 原生分辨率）"}},"additionalProperties":false}""",
+            """{"type":"object","properties":{"channel":{"type":"string","description":"通道名、用户名或 ID；单通道在线时可省略"},"process_exe":{"type":"string","description":"可选目标进程文件名（如 game.exe），传入时截取该窗口客户区"},"xywh":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4,"description":"可选原图裁剪区域 [x, y, width, height]"},"max_width":{"type":"integer","minimum":64,"maximum":3840,"description":"可选最大输出宽度（省流量预览用；省略时保持 1:1 原生分辨率）"},"exclude_cursor":{"type":"boolean","description":"可选；为 true 时不绘制鼠标光标（不影响主控预览光标）"}},"additionalProperties":false}""",
             readOnly: true, destructive: false, idempotent: true),
         Tool("yomori_frames", "统一 GPU 显存帧流订阅与高速管道",
             "面向本机 AI/视觉程序的零拷贝显存帧接口。支持拉帧订阅（open/acquire/release/close，d3d11 共享纹理或 bgra8 共享内存，可传 adapter_luid 开独立窗口流）及双槽连续显存管道（pipe_open/pipe_status/pipe_close）。大模型看单帧图请直接用 yomori_screenshot。",
-            """{"type":"object","properties":{"action":{"enum":["open","acquire","release","close","pipe_open","pipe_status","pipe_close"]},"channel_id":{"type":"string"},"scope":{"enum":["channel","window"]},"process_exe":{"type":"string"},"adapter_luid":{"type":"string","description":"可选有符号十进制显卡 LUID，用于开启独立窗口流"},"access":{"enum":["observe","control"]},"window_ref":{"type":"string"},"format":{"enum":["d3d11","bgra8"]},"for_input":{"type":"boolean"},"stream":{"type":"string"},"after_seq":{"type":"integer","minimum":0},"after_input_sequence":{"type":"integer","minimum":1},"diagnostics":{"type":"boolean"},"source_seq":{"type":"integer","minimum":1},"timeout_ms":{"type":"integer","minimum":1,"maximum":5000},"client_pid":{"type":"integer","minimum":1,"description":"pipe_open 时传入本机读者进程 PID"},"window":{"type":"object","description":"pipe_open 时传入目标窗口对象 {channel_id, process_exe, adapter_luid, window_ref}"}},"required":["action"],"additionalProperties":false}""",
+            """{"type":"object","properties":{"action":{"enum":["open","acquire","release","close","pipe_open","pipe_status","pipe_close"]},"channel_id":{"type":"string"},"scope":{"enum":["channel","window"]},"process_exe":{"type":"string"},"adapter_luid":{"type":"string","description":"可选有符号十进制显卡 LUID，用于开启独立窗口流"},"access":{"enum":["observe","control"]},"window_ref":{"type":"string"},"format":{"enum":["d3d11","bgra8"]},"for_input":{"type":"boolean"},"exclude_cursor":{"type":"boolean","description":"open 时为 true 则不绘制鼠标光标（不影响主控预览光标）"},"stream":{"type":"string"},"after_seq":{"type":"integer","minimum":0},"after_input_sequence":{"type":"integer","minimum":1},"diagnostics":{"type":"boolean"},"source_seq":{"type":"integer","minimum":1},"timeout_ms":{"type":"integer","minimum":1,"maximum":5000},"client_pid":{"type":"integer","minimum":1,"description":"pipe_open 时传入本机读者进程 PID"},"window":{"type":"object","description":"pipe_open 时传入目标窗口对象 {channel_id, process_exe, adapter_luid, window_ref}"}},"required":["action"],"additionalProperties":false}""",
             readOnly: false, destructive: false, idempotent: false),
         Tool("yomori_input", "执行无状态键鼠与文本输入",
-            "向已连接通道执行原子桌面输入：click / double_click / move / move_relative / drag / wheel / key / type。3D 锁光标视角旋转用 action=\"move_relative\" + dx/dy（可选 steps、step_delay_ms、button）；按键支持键名（Esc、Enter、F8、Ctrl+C）；文本输入用 action=\"type\" + text。",
-            """{"type":"object","properties":{"channel":{"type":"string","description":"通道名、用户名或 ID；单通道在线时可省略"},"action":{"type":"string","enum":["click","double_click","move","move_relative","drag","wheel","key","type"],"description":"输入类型"},"x":{"type":"integer","minimum":0,"description":"目标横坐标（绝对鼠标动作必填）"},"y":{"type":"integer","minimum":0,"description":"目标纵坐标（绝对鼠标动作必填）"},"dx":{"type":"integer","minimum":-20000,"maximum":20000,"description":"相对水平位移像素（move_relative 使用，正数向右、负数向左，默认 0；dx 与 dy 至少一项非零）"},"dy":{"type":"integer","minimum":-20000,"maximum":20000,"description":"相对垂直位移像素（move_relative 使用，正数向下、负数向上，默认 0；dx 与 dy 至少一项非零）"},"steps":{"type":"integer","minimum":1,"maximum":100,"description":"move_relative 分段次数（1–100）；省略时按每段 ≤100 像素自动分段"},"step_delay_ms":{"type":"integer","minimum":0,"maximum":200,"description":"move_relative 每段间隔毫秒（0–200）；省略时多段默认 10、单段默认 0"},"end_x":{"type":"integer","minimum":0,"description":"拖拽终点横坐标（drag 必填）"},"end_y":{"type":"integer","minimum":0,"description":"拖拽终点纵坐标（drag 必填）"},"delta":{"type":"integer","minimum":-24,"maximum":24,"description":"滚轮格数（正数向上滚，负数向下滚）"},"key":{"type":"string","description":"键名或组合键，如 Esc、Enter、Space、F8、Up、Ctrl+C"},"text":{"type":"string","maxLength":2000,"description":"action=\"type\" 时输入的中英文文本"},"scancode":{"type":"integer","minimum":1,"maximum":255,"description":"可选硬件扫描码兜底"},"extended":{"type":"boolean","description":"扫描码扩展键标志"},"hold_ms":{"type":"integer","minimum":0,"maximum":6000,"description":"按住或拖拽持续毫秒数"},"button":{"type":"string","enum":["left","right","middle"],"description":"鼠标按键：click/double_click/drag 默认 left；move_relative 省略时不按键，显式传入时按住移动后自动释放"}},"required":["action"],"additionalProperties":false}""",
+            "向已连接通道执行原子桌面输入：click / double_click / move / move_relative / drag / wheel / key / chord / type。3D 锁光标视角旋转用 action=\"move_relative\" + dx/dy（可选 steps、step_delay_ms、button）；按键支持键名（Esc、Enter、F8、Ctrl+C）及非修饰多键同时按住（keys=[\"W\",\"Shift\"] 或 action=\"chord\"）；文本输入用 action=\"type\" + text。",
+            """{"type":"object","properties":{"channel":{"type":"string","description":"通道名、用户名或 ID；单通道在线时可省略"},"action":{"type":"string","enum":["click","double_click","move","move_relative","drag","wheel","key","chord","type"],"description":"输入类型"},"x":{"type":"integer","minimum":0,"description":"目标横坐标（绝对鼠标动作必填）"},"y":{"type":"integer","minimum":0,"description":"目标纵坐标（绝对鼠标动作必填）"},"dx":{"type":"integer","minimum":-20000,"maximum":20000,"description":"相对水平位移像素（move_relative 使用，正数向右、负数向左，默认 0；dx 与 dy 至少一项非零）"},"dy":{"type":"integer","minimum":-20000,"maximum":20000,"description":"相对垂直位移像素（move_relative 使用，正数向下、负数向上，默认 0；dx 与 dy 至少一项非零）"},"steps":{"type":"integer","minimum":1,"maximum":100,"description":"move_relative 分段次数（1–100）；省略时按每段 ≤100 像素自动分段"},"step_delay_ms":{"type":"integer","minimum":0,"maximum":200,"description":"move_relative 每段间隔毫秒（0–200）；省略时多段默认 10、单段默认 0"},"end_x":{"type":"integer","minimum":0,"description":"拖拽终点横坐标（drag 必填）"},"end_y":{"type":"integer","minimum":0,"description":"拖拽终点纵坐标（drag 必填）"},"delta":{"type":"integer","minimum":-24,"maximum":24,"description":"滚轮格数（正数向上滚，负数向下滚）"},"key":{"type":"string","description":"键名或组合键，如 Esc、Enter、Space、F8、Up、Ctrl+C、W+Shift"},"keys":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":4,"description":"可选同时按住的键名列表（1–4 个，支持非修饰键如 [\"W\",\"Shift\"] 或 [\"W\",\"D\"]；与 key 二选一）"},"text":{"type":"string","maxLength":2000,"description":"action=\"type\" 时输入的中英文文本"},"scancode":{"type":"integer","minimum":1,"maximum":255,"description":"可选硬件扫描码兜底"},"extended":{"type":"boolean","description":"扫描码扩展键标志"},"hold_ms":{"type":"integer","minimum":0,"maximum":6000,"description":"按住或拖拽持续毫秒数"},"button":{"type":"string","enum":["left","right","middle"],"description":"鼠标按键：click/double_click/drag 默认 left；move_relative 省略时不按键，显式传入时按住移动后自动释放"}},"required":["action"],"additionalProperties":false}""",
             readOnly: false, destructive: false, idempotent: false),
-        Tool("yomori_window", "枚举或激活通道窗口",
-            "list 枚举副会话可见窗口（可选按 process_exe 筛选）；activate 置前指定进程窗口；restore 恢复最小化窗口。",
-            """{"type":"object","properties":{"action":{"enum":["list","activate","restore"],"description":"默认 list"},"channel":{"type":"string","description":"通道名、用户名或 ID；单通道在线时可省略"},"channel_id":{"type":"string"},"process_exe":{"type":"string","description":"目标进程文件名（如 game.exe），activate/restore 必填"},"window_ref":{"type":"string","description":"可选窗口引用"}},"additionalProperties":false}""",
+        Tool("yomori_window", "枚举、激活、恢复或关闭通道窗口",
+            "list 枚举副会话可见窗口（可选按 process_exe 筛选）；activate 置前指定进程窗口；restore 恢复最小化窗口；close 向目标窗口发送 WM_CLOSE 优雅关闭窗口。",
+            """{"type":"object","properties":{"action":{"enum":["list","activate","restore","close"],"description":"默认 list"},"channel":{"type":"string","description":"通道名、用户名或 ID；单通道在线时可省略"},"channel_id":{"type":"string"},"process_exe":{"type":"string","description":"目标进程文件名（如 game.exe），activate/restore/close 必填"},"window_ref":{"type":"string","description":"可选窗口引用"}},"additionalProperties":false}""",
             readOnly: false, destructive: false, idempotent: false),
         Tool("yomori_tasks", "查询或控制旧版任务队列",
-            "只操作 config.json 中的旧版任务队列，不读取或改写日历任务库 daily_orchestration.v2.json。list 查看任务；start 启动全部、指定 channel 或指定 tasks 列表；stop 停止全部或指定 channel；enable/disable 开关单个任务。",
-            """{"type":"object","properties":{"action":{"type":"string","enum":["list","start","stop","enable","disable"],"description":"默认 list 查看任务；start 启动队列；stop 停止队列；enable/disable 开关单个任务"},"channel":{"type":"string","description":"可选按通道名、用户名或 ID 筛选/指定启动或停止目标"},"task":{"type":"string","description":"enable/disable 时的任务 ID、名称或 1 基序号"},"tasks":{"type":"array","items":{"type":"string"},"description":"start 时可选仅运行这些任务（传任务 ID、名称或 1 基序号，不改动原启用开关）"},"view":{"enum":["full","summary"],"description":"默认 full；summary 只读摘要"},"limit":{"type":"integer","minimum":1,"maximum":50,"description":"summary 每页条数，默认 10"},"cursor":{"type":"string","minLength":1,"maxLength":96,"description":"仅传上页返回的 nextCursor"}},"additionalProperties":false}""",
+            "只操作 config.json 中的旧版任务队列，不读取或改写日历任务库 daily_orchestration.v2.json。list 查看任务；start 启动全部、指定 channel 或指定 tasks 列表；stop 停止全部或指定 channel（可选 stop_script_only=true 仅停止脚本并保留游戏进程）；enable/disable 开关单个任务。",
+            """{"type":"object","properties":{"action":{"type":"string","enum":["list","start","stop","enable","disable"],"description":"默认 list 查看任务；start 启动队列；stop 停止队列；enable/disable 开关单个任务"},"channel":{"type":"string","description":"可选按通道名、用户名或 ID 筛选/指定启动或停止目标"},"task":{"type":"string","description":"enable/disable 时的任务 ID、名称或 1 基序号"},"tasks":{"type":"array","items":{"type":"string"},"description":"start 时可选仅运行这些任务（传任务 ID、名称或 1 基序号，不改动原启用开关）"},"stop_script_only":{"type":"boolean","description":"stop 时为 true 仅停止脚本与监控，保留已启动的游戏进程"},"view":{"enum":["full","summary"],"description":"默认 full；summary 只读摘要"},"limit":{"type":"integer","minimum":1,"maximum":50,"description":"summary 每页条数，默认 10"},"cursor":{"type":"string","minLength":1,"maxLength":96,"description":"仅传上页返回的 nextCursor"}},"additionalProperties":false}""",
             readOnly: false, destructive: false, idempotent: false),
         Tool("yomori_stop", "紧急停止输入与队列",
             "立即中断目标通道正在执行的按住/拖拽动作并释放全部鼠标与修饰键，可选同时停止日常任务队列。",
@@ -400,7 +400,8 @@ public sealed partial class YomoriMcpServer : IDisposable
         {
             id = rt.Id, name = rt.Name, user = rt.User, state = rt.State, clientMode = rt.Mode,
             agentOnline = rt.AgentOnline, agentImpl = rt.AgentImpl, agentVersion = rt.AgentVersion,
-            agentIntegrity = rt.AgentIntegrity, mcpReady = rt.McpReady, width = rt.Width, height = rt.Height,
+            agentIntegrity = rt.AgentIntegrity, mcpReady = rt.McpReady, inputLocked = rt.InputLocked,
+            width = rt.Width, height = rt.Height,
         }).ToList();
         var queue = new
         {
@@ -468,7 +469,8 @@ public sealed partial class YomoriMcpServer : IDisposable
             return new { content = new object[] { new { type = "image", data = winReply.Data, mimeType = "image/png" }, new { type = "text", text = JsonSerializer.Serialize(winMeta, JsonWrite) } }, structuredContent = winMeta };
         }
 
-        var call = new McpCallFrame { Op = "observe", MaxWidth = args.MaxWidth is > 0 ? Math.Clamp(args.MaxWidth.Value, 64, 3840) : 0 };
+        var excludeCursor = args.ExcludeCursor == true;
+        var call = new McpCallFrame { Op = "observe", MaxWidth = args.MaxWidth is > 0 ? Math.Clamp(args.MaxWidth.Value, 64, 3840) : 0, ExcludeCursor = excludeCursor };
         if (args.Xywh is { Length: 4 } xywh) (call.X, call.Y, call.Width, call.Height) = (xywh[0], xywh[1], xywh[2], xywh[3]);
 
         McpReplyFrame? reply = null;
@@ -477,7 +479,7 @@ public sealed partial class YomoriMcpServer : IDisposable
         {
             try
             {
-                reply = await CaptureDesktopSnapshotAsync(ch.Id, server, args.Xywh, call.MaxWidth).ConfigureAwait(false);
+                reply = await CaptureDesktopSnapshotAsync(ch.Id, server, args.Xywh, call.MaxWidth, excludeCursor).ConfigureAwait(false);
                 captureSource = "direct_gpu";
             }
             catch (Exception error)
@@ -494,7 +496,7 @@ public sealed partial class YomoriMcpServer : IDisposable
                 var bridge = await FrameBridgeAsync(ch.Id, server).ConfigureAwait(false);
                 if (bridge is not null)
                 {
-                    reply = (await CapturePngAsync(ch.Id, server, bridge, null, args.Xywh, call.MaxWidth, null).ConfigureAwait(false)).Reply;
+                    reply = (await CapturePngAsync(ch.Id, server, bridge, null, args.Xywh, call.MaxWidth, null, excludeCursor: excludeCursor).ConfigureAwait(false)).Reply;
                     captureSource = "direct_gpu";
                 }
             }
@@ -559,12 +561,13 @@ public sealed partial class YomoriMcpServer : IDisposable
     {
         var action = (args.Action ?? string.Empty).Trim().ToLowerInvariant();
         if (action == "key_press") action = "key";
-        if (action is not ("click" or "double_click" or "move" or "move_relative" or "drag" or "wheel" or "key" or "type"))
+        if (action is not ("click" or "double_click" or "move" or "move_relative" or "drag" or "wheel" or "key" or "chord" or "type"))
             return Err($"不支持的输入动作：{args.Action}");
 
         var (endX, endY) = (args.EndX ?? args.ToX, args.EndY ?? args.ToY);
         int relDx = 0, relDy = 0, relSteps = 0, relStepDelayMs = 0;
         var relButton = "";
+        var effectiveKey = args.Key ?? "";
         if (action is "click" or "double_click" or "move" or "drag" or "wheel")
         {
             if (args.X is null || args.Y is null) return Err($"{action} 需要提供目标像素坐标 x 和 y");
@@ -612,8 +615,30 @@ public sealed partial class YomoriMcpServer : IDisposable
                     return Err($"move_relative 不支持的鼠标键：{args.Button}");
             }
         }
-        else if (action == "key" && string.IsNullOrWhiteSpace(args.Key) && (args.Scancode is null or <= 0 or > 255))
-            return Err("key 需要提供键名（如 Esc/Enter/F8/Ctrl+C）或 1–255 的 scancode");
+        else if (action is "key" or "chord")
+        {
+            if (args.Keys is { Length: > 0 } keyList)
+            {
+                if (!string.IsNullOrWhiteSpace(args.Key))
+                    return Err("key 与 keys 不能同时提供");
+                if (keyList.Length > 4)
+                    return Err("keys 最多支持同时按住 4 个键");
+                var normalized = new List<string>(keyList.Length);
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var raw in keyList)
+                {
+                    var item = (raw ?? string.Empty).Trim();
+                    if (item.Length == 0) return Err("keys 中不能包含空键名");
+                    if (item == "+") item = "plus";
+                    else if (item.Contains('+')) return Err($"keys 单项不能包含 '+'：{item}");
+                    if (!seen.Add(item)) return Err($"keys 中包含重复键名：{item}");
+                    normalized.Add(item);
+                }
+                effectiveKey = string.Join("+", normalized);
+            }
+            if (string.IsNullOrWhiteSpace(effectiveKey) && (action == "chord" || args.Scancode is null or <= 0 or > 255))
+                return Err($"{action} 需要提供键名/组合键（key 或 keys）或 1–255 的 scancode");
+        }
         else if (action == "type" && string.IsNullOrEmpty(args.Text))
             return Err("type 需要提供非空文本参数 text");
 
@@ -628,15 +653,16 @@ public sealed partial class YomoriMcpServer : IDisposable
         try
         {
             var isRelative = action == "move_relative";
+            var wireOp = action == "chord" ? "key" : action;
             var call = new McpCallFrame
             {
-                Op = action,
+                Op = wireOp,
                 X = isRelative ? relDx : (args.X ?? 0),
                 Y = isRelative ? relDy : (args.Y ?? 0),
                 EndX = endX ?? 0,
                 EndY = endY ?? 0,
                 Delta = isRelative ? relSteps : (args.Delta ?? 0),
-                Key = args.Key ?? "",
+                Key = effectiveKey,
                 Text = args.Text ?? "",
                 Scancode = args.Scancode ?? 0,
                 Extended = args.Extended ?? false,
@@ -691,14 +717,15 @@ public sealed partial class YomoriMcpServer : IDisposable
         }
         if (act == "stop")
         {
+            var stopScriptOnly = args.StopScriptOnly == true;
             if (filterId is not null)
             {
-                _vm.StopScope(filterId);
-                return Ok(new { stopped = true, channelId = filterId, isRunning = _vm.IsRunning });
+                _vm.StopScope(filterId, stopScriptOnly);
+                return Ok(new { stopped = true, channelId = filterId, stopScriptOnly, isRunning = _vm.IsRunning });
             }
             var wasRunning = _vm.IsRunning;
-            if (wasRunning) _vm.Stop();
-            return Ok(new { stopped = wasRunning, isRunning = _vm.IsRunning });
+            if (wasRunning) _vm.Stop(stopScriptOnly);
+            return Ok(new { stopped = wasRunning, stopScriptOnly, isRunning = _vm.IsRunning });
         }
         if (act is "enable" or "disable")
         {
@@ -817,7 +844,10 @@ public sealed partial class YomoriMcpServer : IDisposable
                 _ => RdpSessionService.IsSessionActive(c.User) ? "Connected" : "Disconnected",
             },
         };
-        return new ChannelRt(c.Id, c.DisplayName, c.User, state, mode, srv?.IsOnline == true, srv?.Implementation ?? "", srv?.AgentVersion ?? "", srv?.Integrity ?? "", srv?.SupportsMcpDesktop == true, c.DesktopWidth, c.DesktopHeight, srv, c.Name);
+        var inputLocked = ClientModes.UsesMstscax(mode)
+            ? _vm.IsMstscaxInputLocked(c.Id)
+            : _vm.IsSurfaceInputLocked(c.Id);
+        return new ChannelRt(c.Id, c.DisplayName, c.User, state, mode, srv?.IsOnline == true, srv?.Implementation ?? "", srv?.AgentVersion ?? "", srv?.Integrity ?? "", srv?.SupportsMcpDesktop == true, inputLocked, c.DesktopWidth, c.DesktopHeight, srv, c.Name);
     }
 
     private Task<T> OnUiAsync<T>(Func<T> fn)
@@ -848,7 +878,7 @@ public sealed partial class YomoriMcpServer : IDisposable
     private static object Ok(object data) => new { content = new[] { new { type = "text", text = JsonSerializer.Serialize(data, JsonWrite) } }, structuredContent = data };
     private static object Err(string message) => new { isError = true, content = new[] { new { type = "text", text = message } } };
 
-    private sealed record ChannelRt(string Id, string Name, string User, string State, string Mode, bool AgentOnline, string AgentImpl, string AgentVersion, string AgentIntegrity, bool McpReady, int Width, int Height, AgentSessionServer? Server, string ConfiguredName);
+    private sealed record ChannelRt(string Id, string Name, string User, string State, string Mode, bool AgentOnline, string AgentImpl, string AgentVersion, string AgentIntegrity, bool McpReady, bool InputLocked, int Width, int Height, AgentSessionServer? Server, string ConfiguredName);
     private sealed record ToolArgs
     {
         [JsonPropertyName("channel")] public string? Channel { get; init; }
@@ -857,6 +887,8 @@ public sealed partial class YomoriMcpServer : IDisposable
         [JsonPropertyName("diagnosticId")] public string? DiagnosticId { get; init; }
         [JsonPropertyName("task")] public string? Task { get; init; }
         [JsonPropertyName("tasks")] public string[]? Tasks { get; init; }
+        [JsonPropertyName("stop_script_only")] public bool? StopScriptOnly { get; init; }
+        [JsonPropertyName("exclude_cursor")] public bool? ExcludeCursor { get; init; }
         [JsonPropertyName("view")] public string? View { get; init; }
         [JsonPropertyName("limit")] public int? Limit { get; init; }
         [JsonPropertyName("cursor")] public string? Cursor { get; init; }
@@ -878,6 +910,7 @@ public sealed partial class YomoriMcpServer : IDisposable
         [JsonPropertyName("to_y")] public int? ToY { get; init; }
         [JsonPropertyName("delta")] public int? Delta { get; init; }
         [JsonPropertyName("key")] public string? Key { get; init; }
+        [JsonPropertyName("keys")] public string[]? Keys { get; init; }
         [JsonPropertyName("text")] public string? Text { get; init; }
         [JsonPropertyName("scancode")] public int? Scancode { get; init; }
         [JsonPropertyName("extended")] public bool? Extended { get; init; }

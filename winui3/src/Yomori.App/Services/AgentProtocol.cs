@@ -163,6 +163,9 @@ public sealed class StopFrame : AgentFrame
 {
     [JsonPropertyName("emergency")]
     public bool Emergency { get; set; }
+
+    [JsonPropertyName("stopScriptOnly")]
+    public bool StopScriptOnly { get; set; }
 }
 
 public sealed class SetPausedFrame : AgentFrame
@@ -409,6 +412,7 @@ public sealed class McpCallFrame : AgentFrame
     [JsonPropertyName("afterInputSequence")] public long? AfterInputSequence { get; set; }
     [JsonPropertyName("diagnostics")] public bool Diagnostics { get; set; }
     [JsonPropertyName("frameTiming")] public bool FrameTiming { get; set; }
+    [JsonPropertyName("excludeCursor")] public bool ExcludeCursor { get; set; }
 }
 
 public sealed class McpReplyFrame : AgentFrame
@@ -528,6 +532,7 @@ public static class AgentProtocol
                 break;
             case StopFrame f:
                 fields["emergency"] = f.Emergency;
+                if (f.StopScriptOnly) fields["stopScriptOnly"] = true;
                 break;
             case SetPausedFrame f:
                 fields["paused"] = f.Paused;
@@ -606,6 +611,7 @@ public static class AgentProtocol
                 if (f.AfterInputSequence is long sequence) fields["afterInputSequence"] = sequence;
                 if (f.Diagnostics) fields["diagnostics"] = true;
                 if (f.FrameTiming) fields["frameTiming"] = true;
+                if (f.ExcludeCursor) fields["excludeCursor"] = true;
                 break;
             case McpReplyFrame f:
                 fields["ok"] = f.Ok;

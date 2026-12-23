@@ -12,6 +12,7 @@ public sealed partial class YomoriMcpServer
     private readonly FrameCloseReceipts _frameCloseReceipts = new();
     private readonly SemaphoreSlim _frameLimit = new(8, 8);
     private System.Threading.Timer? _frameTimer;
+    private int _nextMcpConsumerId = -1000;
 
     private sealed class FrameStream : IDisposable
     {
@@ -29,6 +30,8 @@ public sealed partial class YomoriMcpServer
         public bool Control;
         public bool Independent;
         public bool V2;
+        public int McpConsumerId;
+        public bool ExcludeCursor;
         public long Last, Used = Environment.TickCount64;
         public McpReplyFrame? Outstanding;
         public long? AfterInputSequence;
@@ -43,6 +46,7 @@ public sealed partial class YomoriMcpServer
             try { Slot.Dispose(); }
             finally
             {
+                if (McpConsumerId != 0) Bridge?.RemovePreviewConsumer(McpConsumerId);
                 Limit?.Release();
                 if (Outstanding != null) Slot.Timings?.Discard();
                 Slot.Timings?.Report();
@@ -50,13 +54,13 @@ public sealed partial class YomoriMcpServer
         }
     }
 
-    private async Task<object> StartFrameAsync(string id, string? exe, string scope, string format, bool control, long? pinned, WindowFrameOpen? request = null)
+    private async Task<object> StartFrameAsync(string id, string? exe, string scope, string format, bool control, long? pinned, WindowFrameOpen? request = null, bool excludeCursor = false)
     {
         var (channel, server) = await ResolveExactChannelAsync(id).ConfigureAwait(false);
         if (channel == null || server == null) return Err("需要确切且已连接的直连通道");
         var bridge = request?.Access != null ? null : await FrameBridgeAsync(channel.Id, server, pinned.HasValue).ConfigureAwait(false);
         if (bridge == null && request?.Access == null) return Err("直连通道未就绪");
-        var opened = await OpenFrameAsync(channel.Id, server, bridge, exe, format, control, pinned: pinned, request: request).ConfigureAwait(false);
+        var opened = await OpenFrameAsync(channel.Id, server, bridge, exe, format, control, pinned: pinned, request: request, excludeCursor: excludeCursor).ConfigureAwait(false);
         lock (_lifecycleGate)
         {
             if (opened.Invalid || !_frames.TryAdd(opened.Id, opened))
@@ -171,7 +175,7 @@ public sealed partial class YomoriMcpServer
     }
 
     private async Task<FrameStream> OpenFrameAsync(string id, AgentSessionServer server, DirectGpuBridge? bridge,
-        string? exe, string format, bool control, int[]? crop = null, long? pinned = null, WindowFrameOpen? request = null)
+        string? exe, string format, bool control, int[]? crop = null, long? pinned = null, WindowFrameOpen? request = null, bool excludeCursor = false)
     {
         CancellationToken lifetime;
         lock (_lifecycleGate) lifetime = _listenerCts?.Token ?? throw new InvalidOperationException("MCP 已关闭");
@@ -179,6 +183,7 @@ public sealed partial class YomoriMcpServer
             throw new InvalidOperationException("显存订阅数量已达上限");
         DirectFrameSlot? slot = null;
         FrameTimings? timing = null;
+        var mcpConsumerId = 0;
         try
         {
             if (FrameTimings.Enabled && format != "png")
@@ -189,12 +194,18 @@ public sealed partial class YomoriMcpServer
                 throw new InvalidOperationException("目标通道不可用");
             if (pinned.HasValue && (pinned == 0 || exe == null || request?.Access == null && (control || format != "d3d11") || crop != null))
                 throw new InvalidOperationException("独立显存流仅支持只读窗口 D3D11");
+            if (bridge != null && !pinned.HasValue && request?.Access == null)
+            {
+                mcpConsumerId = Interlocked.Decrement(ref _nextMcpConsumerId);
+                bridge.UpdatePreviewConsumer(mcpConsumerId, active: true, fpsCap: 60);
+            }
             var (info, generation, epoch, luid) = await ProbeFrameAsync(server, bridge, exe, pinned, lifetime, request).ConfigureAwait(false);
             slot = new DirectFrameSlot(luid, info.Width, info.Height, channel.User, format, crop, channel.Id);
             slot.Timings = timing;
             var stream = new FrameStream { Server = server, Bridge = bridge, Generation = generation, Lifetime = lifetime,
                 Epoch = epoch, Luid = luid, Width = info.Width, Height = info.Height, Channel = channel.Id,
                 Independent = pinned.HasValue, V2 = request?.Access != null,
+                McpConsumerId = mcpConsumerId, ExcludeCursor = excludeCursor,
                 Slot = slot, Format = format, Exe = exe, Binding = info.WindowBinding, Control = control, Limit = _frameLimit };
             await ValidateAsync(stream).ConfigureAwait(false);
             return stream;
@@ -202,6 +213,7 @@ public sealed partial class YomoriMcpServer
         catch (Exception error)
         {
             FailureLog.Write("mcp-frame.open", error, id);
+            if (mcpConsumerId != 0) bridge?.RemovePreviewConsumer(mcpConsumerId);
             try { slot?.Dispose(); }
             catch (Exception cleanup) { FailureLog.Write("mcp-frame.cleanup-open-failure", cleanup, id); }
             finally
@@ -371,6 +383,7 @@ public sealed partial class YomoriMcpServer
         var (r, _, _) = await s.Server.CaptureGpuAsync(new McpCallFrame { Op = op, Text = s.Slot.Target,
             AfterInputSequence = s.AfterInputSequence,
             Diagnostics = s.Diagnostics,
+            ExcludeCursor = s.ExcludeCursor,
             Key = s.Binding ?? "", ProcessExe = s.Exe, Width = s.Width, Height = s.Height, Button = lease ?? "" },
             s.Generation, token, s.Epoch, s.Slot.Timings).ConfigureAwait(false);
         FrameReplyValidation.CheckCapture(r, s.Width, s.Height, s.Last, s.Exe == null || s.Control ? null : s.Binding,
@@ -421,10 +434,10 @@ public sealed partial class YomoriMcpServer
 
     private async Task<(McpReplyFrame Reply, string? Generation)> CapturePngAsync(string id, AgentSessionServer server,
         DirectGpuBridge? bridge, string? exe, int[]? crop, int maxWidth, string? lease, WindowFrameOpen? request = null,
-        long? afterInputSequence = null)
+        long? afterInputSequence = null, bool excludeCursor = false)
     {
         if (exe != null && (crop != null || maxWidth != 0)) throw new InvalidOperationException("窗口观察必须使用原生客户区");
-        using var s = await OpenFrameAsync(id, server, bridge, exe, "png", request?.Access == "control", crop, request?.Luid, request).ConfigureAwait(false);
+        using var s = await OpenFrameAsync(id, server, bridge, exe, "png", request?.Access == "control", crop, request?.Luid, request, excludeCursor).ConfigureAwait(false);
         s.AfterInputSequence = request?.AfterInputSequence ?? afterInputSequence;
         var (source, png) = await ReadFrameAsync(s, s.Lifetime, maxWidth, lease).ConfigureAwait(false);
         var r = await ConfirmAsync(s, source, lease).ConfigureAwait(false);
@@ -445,7 +458,7 @@ public sealed partial class YomoriMcpServer
             return await FramePipeAsync(JsonSerializer.SerializeToElement(mapped)).ConfigureAwait(false);
         }
         string[] keys = action switch {
-            "open" => ["action", "channel_id", "scope", "process_exe", "format", "for_input", "adapter_luid", "access", "window_ref"],
+            "open" => ["action", "channel_id", "scope", "process_exe", "format", "for_input", "adapter_luid", "access", "window_ref", "exclude_cursor"],
             "acquire" => ["action", "stream", "after_seq", "after_input_sequence", "timeout_ms", "diagnostics"],
             "release" => ["action", "stream", "source_seq"],
             "close" => ["action", "stream"], _ => [] };
@@ -453,6 +466,12 @@ public sealed partial class YomoriMcpServer
         if (fields.Any(k => !keys.Contains(k)) || fields.Distinct().Count() != fields.Length) return Err("帧操作参数错误");
         if (action == "open")
         {
+            var excludeCursor = false;
+            if (args.TryGetProperty("exclude_cursor", out var ecProp))
+            {
+                if (ecProp.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return Err("exclude_cursor 需为布尔值");
+                excludeCursor = ecProp.GetBoolean();
+            }
             if (args.TryGetProperty("adapter_luid", out _))
             {
                 var openObj = new Dictionary<string, object?>();
@@ -463,7 +482,7 @@ public sealed partial class YomoriMcpServer
                     openObj["access"] = "control";
                 var openJson = JsonSerializer.SerializeToElement(openObj);
                 if (!WindowFrameOpen.TryParse(openJson, out var req, "slot")) return Err("WINDOW_ARGUMENTS_INVALID");
-                return await StartFrameAsync(req.Channel, req.Exe, "window", req.Format, req.Access == "control", req.Luid, req).ConfigureAwait(false);
+                return await StartFrameAsync(req.Channel, req.Exe, "window", req.Format, req.Access == "control", req.Luid, req, excludeCursor).ConfigureAwait(false);
             }
             var id = Text("channel_id");
             var exe = Text("process_exe");
@@ -473,7 +492,7 @@ public sealed partial class YomoriMcpServer
                 || Text("access") == "control";
             if (string.IsNullOrWhiteSpace(id) || format is not ("d3d11" or "bgra8") || scope is not ("window" or "channel") ||
                 (scope == "window" ? string.IsNullOrWhiteSpace(exe) : exe != null || control)) return Err("订阅范围或格式无效");
-            return await StartFrameAsync(id, exe, scope, format, control, null).ConfigureAwait(false);
+            return await StartFrameAsync(id, exe, scope, format, control, null, excludeCursor: excludeCursor).ConfigureAwait(false);
         }
         var streamId = Text("stream") ?? "";
         if (!_frames.TryGetValue(streamId, out var s))

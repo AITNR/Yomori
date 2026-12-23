@@ -215,6 +215,8 @@ pub enum Frame {
         id: String,
         #[serde(default)]
         emergency: bool,
+        #[serde(rename = "stopScriptOnly", default, skip_serializing_if = "is_false")]
+        stop_script_only: bool,
     },
     #[serde(rename = "set_paused")]
     SetPaused {
@@ -321,6 +323,8 @@ pub enum Frame {
         frame_timing: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         diagnostics: bool,
+        #[serde(rename = "excludeCursor", default, skip_serializing_if = "std::ops::Not::not")]
+        exclude_cursor: bool,
     },
     McpReply {
         #[serde(default)]
@@ -516,6 +520,17 @@ mod tests {
             (Some("rel_mouse"), Some(-120), Some(1), Some(2), Some(true))
         );
         assert!(value.get("dx").is_none() && value.get("dy").is_none());
+
+        let stop_script = r#"{"type":"stop","id":"c5","emergency":false,"stopScriptOnly":true}"#;
+        let stop_frame = parse_line(stop_script).unwrap();
+        assert!(matches!(&stop_frame, Frame::Stop { id, emergency: false, stop_script_only: true } if id == "c5"));
+        assert_eq!(stop_frame.to_line().unwrap(), stop_script);
+        let stop_default = r#"{"type":"stop","id":"c6","emergency":false}"#;
+        assert_eq!(parse_line(stop_default).unwrap().to_line().unwrap(), stop_default);
+
+        let no_cursor = r#"{"type":"mcp_call","id":"c7","op":"gpu_desktop_snapshot_png","excludeCursor":true}"#;
+        assert!(matches!(parse_line(no_cursor).unwrap(), Frame::McpCall { exclude_cursor: true, .. }));
+        assert!(!parse_line(request).unwrap().to_line().unwrap().contains("excludeCursor"));
     }
 
     #[test]

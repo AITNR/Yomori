@@ -828,14 +828,14 @@ impl WgcCapturer {
         if hmon == 0 {
             return Err("MonitorFromPoint 未找到主显示器".to_string());
         }
-        Self::create_target(wake, preferred_luid, hmon, None, false, report, Some(lifecycle))
+        Self::create_target(wake, preferred_luid, hmon, None, false, false, report, Some(lifecycle))
     }
 
     fn create_target(wake: Arc<(Mutex<u64>, Condvar)>, preferred_luid: Option<i64>, target: isize,
-        window_size: Option<SizeInt32>, legacy_software: bool, report: WgcReporter,
+        window_size: Option<SizeInt32>, legacy_software: bool, exclude_cursor: bool, report: WgcReporter,
         lifecycle: Option<WgcLifecycleReporter>) -> Result<Self, String> {
         let mut capture = Self::uninitialized(report, lifecycle);
-        if let Err(error) = capture.initialize_target(wake, preferred_luid, target, window_size, legacy_software) {
+        if let Err(error) = capture.initialize_target(wake, preferred_luid, target, window_size, legacy_software, exclude_cursor) {
             capture.close("initialize_failed");
             return Err(error);
         }
@@ -875,7 +875,7 @@ impl WgcCapturer {
     }
 
     fn initialize_target(&mut self, wake: Arc<(Mutex<u64>, Condvar)>, preferred_luid: Option<i64>,
-        target: isize, window_size: Option<SizeInt32>, legacy_software: bool) -> Result<(), String> {
+        target: isize, window_size: Option<SizeInt32>, legacy_software: bool, exclude_cursor: bool) -> Result<(), String> {
         let report = &self.report;
         // Only legacy, unpinned window capture may use software rendering.
         let mut fl: u32 = 0;
@@ -1033,7 +1033,7 @@ impl WgcCapturer {
             if window_size.is_none() {
                 set_session_option(self.session, &IID_IGRAPHICS_CAPTURE_SESSION3, 0, "query_border_option", "set_border_option", report);
             }
-            set_session_option(self.session, &IID_IGRAPHICS_CAPTURE_SESSION2, u8::from(window_size.is_none()),
+            set_session_option(self.session, &IID_IGRAPHICS_CAPTURE_SESSION2, u8::from(window_size.is_none() && !exclude_cursor),
                 "query_cursor_option", "set_cursor_option", report);
         }
 
@@ -1291,6 +1291,16 @@ impl WgcCapturer {
             latest_frame = next_frame;
         }
         if latest_frame.is_null() {
+            if let Some(request) = export.as_ref() {
+                let result = request.try_cached_frame(self);
+                if !matches!(result, Ok(None)) {
+                    if let Some(request) = export.take() {
+                        let failed = result.is_err();
+                        let sent = request.complete(result.and_then(|stamp| stamp.ok_or_else(|| "无新帧".into())));
+                        if failed || !sent { self.destination = export::Destination::default(); }
+                    }
+                }
+            }
             return Ok(WgcCaptureStatus::NoNewFrame);
         }
 

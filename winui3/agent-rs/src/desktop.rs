@@ -145,7 +145,7 @@ pub struct CallParams {
     pub id: String, pub op: String, pub x: i32, pub y: i32, pub end_x: i32, pub end_y: i32,
     pub width: i32, pub height: i32, pub max_width: i32, pub delta: i32,
     pub scancode: i32, pub extended: bool, pub hold_ms: i32,
-    pub button: String, pub key: String, pub text: String,
+    pub button: String, pub key: String, pub text: String, pub exclude_cursor: bool,
 }
 
 pub fn execute(call: CallParams, abort: &AtomicBool, log: &Arc<AgentLog>) -> Frame {
@@ -1068,6 +1068,9 @@ mod tests {
         assert_eq!(parse_key_chord("Up", 0, false).unwrap(), vec![(0x48, true)]);
         assert_eq!(parse_key_chord("+", 0, false).unwrap(), vec![(0x0D, false)]);
         assert_eq!(parse_key_chord("Ctrl+Shift+Esc", 0, false).unwrap(), vec![(0x1D, false), (0x2A, false), (0x01, false)]);
+        assert_eq!(parse_key_chord("W+Shift", 0, false).unwrap(), vec![(0x11, false), (0x2A, false)]);
+        assert_eq!(parse_key_chord("W+D", 0, false).unwrap(), vec![(0x11, false), (0x20, false)]);
+        assert!(parse_key_chord("W+A+S+D+Space", 0, false).is_err());
         assert_eq!(parse_key_chord("", 0x42, false).unwrap(), vec![(0x42, false)]);
         assert!(parse_key_chord("UnknownKey", 0, false).is_err());
     }
@@ -1121,6 +1124,7 @@ mod tests {
             id: "t1".to_string(), op: "observe".to_string(), x: 0, y: 0, end_x: 0, end_y: 0,
             width: 128, height: 96, max_width: 64, delta: 0, scancode: 0, extended: false,
             hold_ms: 0, button: String::new(), key: String::new(), text: String::new(),
+            exclude_cursor: false,
         }, &abort, &log);
         if let Frame::McpReply { ok: true, width, height, data, .. } = reply {
             assert_eq!((width, height), (64, 48));
@@ -1135,6 +1139,7 @@ mod tests {
             id: "rel1".to_string(), op: "move_relative".to_string(), x: dx, y: dy, end_x: 0, end_y: 0,
             width: 0, height: 0, max_width: 0, delta: steps, scancode: 0, extended: false,
             hold_ms: step_delay_ms, button: button.to_string(), key: String::new(), text: String::new(),
+            exclude_cursor: false,
         }
     }
 

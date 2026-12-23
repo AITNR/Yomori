@@ -26,6 +26,12 @@
 - 备份、恢复及任务库编辑失败时，诊断日志会区分出错步骤；短暂的存储锁竞争不会逐次刷屏。
 
 ### MCP
+- 提升显存直连取帧稳定性与脚本协同能力：
+  - 本机 MCP 通过 `yomori_frames` 订阅显存帧时，主控自动登记独立消费者保持副会话 WGC 推流活跃，避免后台无可见预览时推流休眠导致取帧超时；副会话桌面完全静止时，只读通道显存导出在等待 250ms 无新帧且核验仍在交互桌面后返回已验证的最新显存帧。
+  - `yomori_tasks(action="stop")` 新增可选 `stop_script_only=true`，仅停止脚本及监控并保留已启动的游戏进程，便于登录/更新或活动接管。
+  - `yomori_window` 新增 `action="close"`（向目标窗口发送 `WM_CLOSE` 优雅关闭窗口）；`yomori_status` 通道对象新增 `inputLocked` 字段反映当前手动输入锁状态。
+  - `yomori_screenshot` 与 `yomori_frames(action="open")` 新增可选 `exclude_cursor=true`，在不影响主控预览光标的前提下捕获无光标画面；`yomori_input` 新增 `action="chord"` 与 `keys` 数组支持 1–4 键（含非修饰键如 `["W","Shift"]`、`["W","D"]`）同时按住并在 `hold_ms` 后逆序松开。
+  - 会话代理启动命令行解释器脚本（`cmd`、`powershell`、`pwsh`、`python`、`py`、`cscript`、`wscript`）时自动附加 `CREATE_NO_WINDOW`，避免后台脚本闪出黑框命令行窗口抢占游戏焦点。
 - `yomori_input` 新增 `action="move_relative"` 相对鼠标位移能力（不新增额外 MCP 工具，保持 10 工具精简接口），支持向锁光标或消费原始鼠标增量的 3D 游戏发送分段相对移动（`dx`/`dy`、`steps`、`step_delay_ms` 及可选按住键自动释放），可被 `yomori_stop` 随时中止。需更新主控并重新部署通道会话代理至 `3.2.20+` 后重连生效。
 - 大幅精简本机 MCP 权限门禁与工具列表（由 26 个收敛为 10 个核心工具），开启「本机 AI 接入（MCP）」即全面放权给用户和本机 AI：
   - 设置页移除「允许控制」「允许 AI 按通道启动任务」「AI 修改脚本设置时二次确认」以及「脚本授权」弹窗，仅保留开关、端口与复制地址；旧配置中残留字段自动兼容忽略。
