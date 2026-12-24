@@ -374,7 +374,23 @@ try
     Require(rebound.TryBegin(1_320, true), "Rebound producer should be checked again after a stale status");
     rebound.Complete(1_330, ready.Replace(":a", ":b"));
     Require(!recovery.CanPresent(rebound, 41) && recovery.CanPresent(rebound, 42), "Recovery requires a fresh frame from the confirmed binding");
+    // A previously confirmed new frame can be checked once after hidden previews resume.
+    recovery.RememberReadyBeforeHide(rebound, 41, 1_340);
+    Require(!recovery.TakeReadyBeforeHide(rebound, 42), "A frame missing at hide cannot defer the deadline");
+    recovery.RememberReadyBeforeHide(rebound, 42, 1_340);
+    Require(recovery.TakeReadyBeforeHide(rebound, 42) && !recovery.TakeReadyBeforeHide(rebound, 42),
+        "A ready hidden frame may be checked once only");
+    recovery.RememberReadyBeforeHide(rebound, 42, 13_000);
+    Require(!recovery.TakeReadyBeforeHide(rebound, 42), "Hiding after the recovery deadline cannot defer it");
+    var otherBinding = new DirectGpuReadiness(server, pinned, "present:123:c", 123, 1_010, recovering: true);
+    Require(otherBinding.TryBegin(1_010, true), "Missing replacement fixture");
+    otherBinding.Complete(1_020, ready.Replace(":a", ":c"));
+    Require(recovery.CanPresent(otherBinding, 42), "Replacement fixture did not confirm readiness");
+    recovery.RememberReadyBeforeHide(rebound, 42, 1_340);
+    Require(!recovery.TakeReadyBeforeHide(otherBinding, 42), "Hidden readiness must not transfer to a replacement binding");
+    recovery.RememberReadyBeforeHide(rebound, 42, 1_340);
     rebound.Cancel();
+    Require(!recovery.TakeReadyBeforeHide(rebound, 42), "A retired binding cannot use a deferred presentation");
     recovery.RequestRetry();
     Require(recovery.TryBegin(2_000, 42) && !recovery.CanPresent(rebound, 43), "Retired recovery binding survived a retry");
     recovery.RequestRetry();

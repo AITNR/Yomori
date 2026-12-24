@@ -53,6 +53,7 @@ public sealed class DirectGpuBridge : IDisposable
     private readonly Action<string>? _log;
     private readonly object _gate = new();
     private readonly Dictionary<int, (bool Active, int FpsCap)> _previewConsumers = new();
+    private bool _previewActive;
 
     private DirectGpuControlBlock? _ctrl;
     private string? _targetUserSid;
@@ -202,6 +203,14 @@ public sealed class DirectGpuBridge : IDisposable
                 anyActive = true;
                 if (entry.FpsCap > maxFps) maxFps = entry.FpsCap;
             }
+            if (_previewActive && !anyActive && _recovery is { } recovery)
+            {
+                var stable = ctrl is not null && HasFreshProducer(ctrl) && HasStableRecoveryFlags(ctrl.Flags) &&
+                    !_rpcInFlight && !recovery.TerminalFault;
+                recovery.RememberReadyBeforeHide(stable ? _readiness : null, ctrl?.PublishedSeq ?? 0,
+                    Environment.TickCount64);
+            }
+            _previewActive = anyActive;
         }
         if (ctrl is null) return;
         var effectiveCap = anyActive ? (maxFps > 0 ? Math.Min(maxFps, _targetFps) : _targetFps) : 0;
@@ -662,6 +671,12 @@ public sealed class DirectGpuBridge : IDisposable
         _log?.Invoke($"[direct-gpu] 已解除 RDP 图形裁剪（{reason}）。");
     }
 
+    private static bool HasStableRecoveryFlags(uint flags) =>
+        (flags & (DirectGpuControlBlock.FlagGpuSharedActive | DirectGpuControlBlock.FlagGpuFatalError |
+            DirectGpuControlBlock.FlagGpuRecovering | DirectGpuControlBlock.FlagGpuRebindRequired |
+            DirectGpuControlBlock.FlagGpuDesktopWaiting | DirectGpuControlBlock.FlagGpuSecureDesktop)) ==
+        DirectGpuControlBlock.FlagGpuSharedActive;
+
     private static bool HasFreshProducer(DirectGpuControlBlock ctrl)
     {
         var heartbeat = ctrl.HeartbeatMs;
@@ -710,11 +725,20 @@ public sealed class DirectGpuBridge : IDisposable
                 _recovery = new DirectGpuRecovery(origin, now, ctrl.PublishedSeq);
             }
             recovery = _recovery;
+            var readyBeforeHide = recovery.TakeReadyBeforeHide(_readiness, ctrl.PublishedSeq);
             if (_client.State != RdpClientState.Connected || !fresh || !recovery.Origin.IsCurrentGeneration ||
                 !ReferenceEquals(_serverProvider(), recovery.Origin.Server))
                 failure = "远程连接或副会话代理已离线或更换";
             else if (recovery.Expired(now))
+            {
+                // The preview deliberately did not consume an already-ready slot
+                // while hidden. Allow exactly one normal presentation check now;
+                // a missing/failed frame still reaches the original deadline.
+                if (readyBeforeHide && HasStableRecoveryFlags(flags) && !_rpcInFlight &&
+                    !recovery.TerminalFault && IsBoundRenderer(renderer))
+                    return null;
                 failure = recovery.Error ?? "12 秒内未收到可呈现的新帧";
+            }
             else if (!_rpcInFlight && !recovery.NeedsBind && _readiness is { } binding)
             {
                 if (fatal && rebindRequired) recovery.SetStage("代理打开新共享纹理");
