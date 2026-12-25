@@ -6,6 +6,8 @@ namespace Yomori.ViewModels;
 
 public sealed partial class MainViewModel
 {
+    internal CodexSessionCoordinator CodexSessions { get; } = new();
+
     private static CodexObservationGuard.Target SharingTarget(RdpChannel channel) =>
         new(channel.Id, RdpTargets.IsLocal(channel.Host) ? BareUserName(channel.User) : "");
 
@@ -18,7 +20,8 @@ public sealed partial class MainViewModel
     // UI thread only. Never create a new agent connection to satisfy a stale authorization.
     internal CodexTarget? CodexTargetFor(string id)
     {
-        if (string.IsNullOrWhiteSpace(id) || !IsDirectGpuMode || IsSurfacePoppedOut(id) || ActiveRunForScope(id) != null ||
+        if (string.IsNullOrWhiteSpace(id) || Environment.GetEnvironmentVariable("YOMORI_SKYDIVE_PROBE") == "1" ||
+            !IsDirectGpuMode || IsSurfacePoppedOut(id) || ActiveRunForScope(id) != null ||
             RelativeMouseController.Instance.IsActiveFor(id)) return null;
         var channels = Config.Rdp.Channels.Where(c => c != null && string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
         if (channels.Length != 1) return null;

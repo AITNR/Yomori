@@ -19,8 +19,10 @@ internal sealed record CodexTarget(string Channel, string Name, string Host, str
     }
 }
 
-internal sealed record CodexWindow(CodexTarget Target, string Exe, string Reference, string Label)
+internal sealed record CodexWindow(CodexTarget Target, string Exe, string Reference, string Label, long ListedAt)
 {
+    // Agent references last 30 s. Leave room for capability checks and the capture gate.
+    internal bool ReferenceExpired => Environment.TickCount64 - ListedAt >= 27_000;
     public override string ToString() => Label;
 }
 
@@ -32,6 +34,9 @@ internal sealed class WindowGpuCapture : IDisposable
     private readonly DirectFrameSlot _slot;
     private readonly string _binding;
     private long _last;
+    private long _lastReadStarted;
+    // The agent retires an idle v2 binding after 35 s. Never renew it by silently selecting another window.
+    internal bool Expired => _last > 0 && Environment.TickCount64 - _lastReadStarted >= 30_000;
     private int _disposed;
 
     private WindowGpuCapture(CodexWindow window, McpReplyFrame info)
@@ -52,7 +57,8 @@ internal sealed class WindowGpuCapture : IDisposable
     {
         ct.ThrowIfCancellationRequested();
         target.Verify();
-        var (reply, _, _) = await target.Server.CaptureGpuAsync(call, target.Generation, ct, target.Epoch).ConfigureAwait(false);
+        var (reply, _, _) = await target.Server.CaptureGpuAsync(call, target.Generation, ct, target.Epoch,
+            drainObservation: call.Op is "gpu_v2_info" or "gpu_v2_png").ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
         target.Verify();
         return reply;
@@ -61,6 +67,7 @@ internal sealed class WindowGpuCapture : IDisposable
     internal static async Task<List<CodexWindow>> ListAsync(CodexTarget target, CancellationToken ct)
     {
         // Metadata only. Unlike windows_list, fullscreen_inspect supplies the exe for each explicit window_ref.
+        long listedAt = Environment.TickCount64;
         var reply = await QueryAsync(target, new McpCallFrame { Op = "fullscreen_inspect" }, ct).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(reply.Data);
         var rows = new List<CodexWindow>();
@@ -74,7 +81,7 @@ internal sealed class WindowGpuCapture : IDisposable
             int w = checked(r[2].GetInt32() - r[0].GetInt32()), h = checked(r[3].GetInt32() - r[1].GetInt32());
             if (!DirectFrameLayout.SupportsSize(w, h)) continue;
             string state = item.GetProperty("foreground").GetBoolean() ? " · 前台" : "";
-            rows.Add(new(target, exe, reference, $"{rows.Count + 1}. {exe} · {w}×{h}{state}"));
+            rows.Add(new(target, exe, reference, $"{rows.Count + 1}. {exe} · {w}×{h}{state}", listedAt));
         }
         return rows;
     }
@@ -88,6 +95,7 @@ internal sealed class WindowGpuCapture : IDisposable
             var t = window.Target;
             var capability = await QueryAsync(t, new McpCallFrame { Op = "window_v2_capabilities" }, ct).ConfigureAwait(false);
             if (capability.Data != "window_v2") throw new CodexFailure("请更新通道代理并重连。");
+            if (window.ReferenceExpired) throw new CodexFailure("窗口列表已过期，请刷新后重新选窗。");
             var info = await QueryAsync(t, new McpCallFrame { Op = "gpu_v2_info", Button = "observe", ProcessExe = window.Exe,
                 Text = window.Reference, Key = t.Luid.ToString(CultureInfo.InvariantCulture) }, ct).ConfigureAwait(false);
             FrameReplyValidation.CheckProbe(info, t.Luid, true, 0, 0);
@@ -105,6 +113,8 @@ internal sealed class WindowGpuCapture : IDisposable
     internal async Task<CodexFrame> ReadAsync(CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        if (Expired) throw new CodexFailure("窗口预览已过期，请刷新窗口并重新预览。");
+        _lastReadStarted = Environment.TickCount64;
         var t = Window.Target;
         var layout = _slot.Layout;
         var reply = await QueryAsync(t, new McpCallFrame { Op = "gpu_v2_png", Key = _binding, Text = _slot.Target,

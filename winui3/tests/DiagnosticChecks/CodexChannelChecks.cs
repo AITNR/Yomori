@@ -41,6 +41,15 @@ internal static class CodexChannelChecks
     {
         Reject(() => CodexAppServerClient.VerifyConfig(JsonSerializer.SerializeToElement(Config(true))));
         SharingConflicts();
+        var firstTarget = new CodexObservationGuard.Target("one", "first");
+        var secondTarget = new CodexObservationGuard.Target("two", "second");
+        using (var first = CodexObservationGuard.TryObserve(firstTarget) ?? throw new Exception("missing first lease"))
+        {
+            Check(CodexObservationGuard.TryObserve(secondTarget) == null);
+            first.Revoke();
+            Check(CodexObservationGuard.TryObserve(secondTarget) == null); // Old GPU read still draining.
+        }
+        using (var second = CodexObservationGuard.TryObserve(secondTarget)) Check(second != null);
         Reject(() => CodexAppServerClient.LoginAddress("https://auth.openai.com.example.org/oauth/authorize"));
         Reject(() => CodexAppServerClient.LoginAddress("https://user@auth.openai.com/oauth/authorize"));
         Reject(() => CodexProposal.Pixel(-1, 800, 1600));
@@ -53,7 +62,7 @@ internal static class CodexChannelChecks
             new { observation = 1, action = "scroll", x = 1, y = 8, steps = 4, key = "none" },
             new { observation = 1, action = "click", x = 5, y = 8, steps = 0, key = "none", channel = "B" } })
             Reject(() => CodexProposal.Parse(JsonSerializer.SerializeToElement(args), 1, Frame("test")));
-        foreach (string scenario in new[] { "preview", "revoke", "duplicate", "lost", "unknown" })
+        foreach (string scenario in new[] { "preview", "revoke", "duplicate", "lost", "unknown", "restore", "cancel-login", "logout-failed", "changed", "no-vision" })
             SimulateAsync(scenario).GetAwaiter().GetResult();
     }
 
@@ -78,6 +87,41 @@ internal static class CodexChannelChecks
         async Task Send(object message) => await server.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(message) + "\n"), ct);
         async Task Reply(string method, object result) => await Send(new { id = (await Read(method)).GetProperty("id"), result });
         async Task Account() => await Reply("account/read", new { account = new { type = "chatgpt", email = "test" } });
+        if (scenario == "restore")
+        {
+            var check = client.AccountAsync(ct);
+            await Account();
+            Check(await check == "test");
+            var restored = client.LoginAsync(_ => throw new Exception("unexpected browser"), ct);
+            await Account();
+            Check(await restored == "test");
+            var logout = client.LogoutAsync(ct);
+            await Reply("account/logout", new { });
+            await Reply("account/read", new { account = (object?)null });
+            await logout;
+            return;
+        }
+        if (scenario == "cancel-login")
+        {
+            var opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var pending = client.LoginAsync(_ => opened.TrySetResult(), stop.Token);
+            await Reply("account/read", new { account = (object?)null });
+            await Reply("account/login/start", new { loginId = "cancel", type = "chatgpt", authUrl = "https://auth.openai.com/oauth/authorize" });
+            await opened.Task.WaitAsync(ct);
+            stop.Cancel();
+            await Reply("account/login/cancel", new { });
+            try { await pending; throw new Exception("login accepted after cancellation"); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+            return;
+        }
+        if (scenario == "logout-failed")
+        {
+            var logout = client.LogoutAsync(ct);
+            await Reply("account/logout", new { });
+            await Account();
+            try { await logout; throw new Exception("logout not verified"); } catch (CodexFailure) { }
+            return;
+        }
         var login = client.LoginAsync(uri => Check(uri.Host == "auth.openai.com"), ct);
         await Reply("account/read", new { account = (object?)null });
         await Send(new { method = "account/login/completed", @params = new { loginId = "first", success = true } });
@@ -87,6 +131,17 @@ internal static class CodexChannelChecks
         int captures = 0;
         var session = new CodexChannelSession(client, _ => Task.FromResult(Frame(++captures == 1 ? "AQ==" : "Ag==")), () => { }, _ => { });
         var run = session.RunAsync("test", "vision", "sample", stop.Token);
+        if (scenario is "changed" or "no-vision")
+        {
+            if (scenario == "changed") await Reply("account/read", new { account = new { type = "chatgpt", email = "other" } });
+            else
+            {
+                await Account();
+                await Reply("model/list", new { data = new[] { new { model = "text", inputModalities = new[] { "text" } } } });
+            }
+            try { await run; throw new Exception("model/account mismatch ignored"); } catch (CodexFailure) { Check(captures == 0); }
+            return;
+        }
         await Account();
         await Reply("model/list", new { data = new[] { new { model = "text", inputModalities = new[] { "text" } } }, nextCursor = "next" });
         await Reply("model/list", new { data = new[] { new { model = "vision", inputModalities = new[] { "text", "image" } } } });

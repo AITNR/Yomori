@@ -282,7 +282,6 @@ public sealed partial class RdpMultiViewPage : Page
     {
         if (!_pageAlive) return;
         _pageAlive = false;
-        _codexDialog?.Close();
         EndSwapDrag();
         RelativeMouseController.Instance.Exit(null);
         lock (_freezeCacheFailures)

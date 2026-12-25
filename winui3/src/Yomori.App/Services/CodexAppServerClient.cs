@@ -106,7 +106,8 @@ internal sealed class CodexAppServerClient : IDisposable
         var account = result.GetProperty("account");
         if (account.ValueKind == JsonValueKind.Null) return null;
         if (Text(account, "type") != "chatgpt") throw IsolationError();
-        return Text(result, "userId") ?? Text(account, "email") ?? throw IsolationError();
+        var identity = Text(result, "userId") ?? Text(account, "email");
+        return !string.IsNullOrWhiteSpace(identity) ? identity : throw IsolationError();
     }
 
     internal static Uri LoginAddress(string? url)
@@ -173,7 +174,8 @@ internal sealed class CodexAppServerClient : IDisposable
 
     internal async Task<string> OpenThreadAsync(string account, string model, object[] tools, string instructions, CancellationToken ct)
     {
-        if (await AccountAsync(ct) != account || !(await ModelsAsync(ct)).Contains(model)) throw IsolationError();
+        if (await AccountAsync(ct) != account) throw new CodexFailure("登录已失效或账号发生变化，请刷新登录状态后重新预览。");
+        if (!(await ModelsAsync(ct)).Contains(model)) throw new CodexFailure("所选视觉模型已不可用，请刷新模型列表后重新选择。");
         var response = await Rpc.RequestAsync("thread/start", new { model, modelProvider = "openai", ephemeral = true, cwd = _cwd,
             sandbox = "read-only", approvalPolicy = "never", environments = Array.Empty<object>(), allowProviderModelFallback = false,
             baseInstructions = instructions, dynamicTools = tools }, ct);
