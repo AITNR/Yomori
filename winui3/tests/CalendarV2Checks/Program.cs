@@ -361,6 +361,13 @@ var claimedAt = new DateTimeOffset(2026, 12, 28, 8, 0, 0, TimeSpan.FromHours(8))
             && noted.Revision == revision, "NoteBatch 更新批次与状态且不改变修订号");
         Expect<InvalidDataException>(() => store.NoteBatch("missing", "batch", "failed"),
             "未知占用令牌登记批次被拒绝");
+        store.NoteBatch("token-3", "failed-batch", "dispatch_failed", preserveDispatchFailure: true);
+        store.NoteBatch("token-3", "later-handoff", "dispatched", preserveDispatchFailure: true);
+        var terminal = store.Read().Runs.Single(run => run.Token == "token-3");
+        Check(terminal.Status == "dispatch_failed" && terminal.BatchId == "failed-batch",
+            "异步连接失败不得被迟到的队列交接记录覆盖");
+        Check(CalendarStore.IsOccupied(store.Read().Runs, terminal), "失败仍保留派发占用，防止重新发送");
+
 
         Check(store.Save(store.Read(), revision), "保存新的编辑版本");
         var nextRevision = store.Read().Revision;
@@ -1326,6 +1333,59 @@ var claimedAt = new DateTimeOffset(2026, 12, 28, 8, 0, 0, TimeSpan.FromHours(8))
     Check(Pick("late") is null, "大小写重复时段 ID 不可调度");
     doc.Days["2026-12-25"] = new();
     Check(Pick() is null, "显式休息日不得退回每日模板");
+}
+
+// Fake connector / gateway readiness: no command may be authorized before the
+// handshake or after cancellation. The existing claim tests cover duplicate tokens.
+{
+    Check(CalendarChannelPreparation.CanPrepare(ChannelLaunchPolicy.CalendarConnect, false) &&
+        !CalendarChannelPreparation.CanPrepare(ChannelLaunchPolicy.OnlineOnly, false) &&
+        CalendarChannelPreparation.CanPrepare(ChannelLaunchPolicy.OnlineOnly, true),
+        "仅显式顶栏策略将离线通道计入候选");
+    var online = false;
+    string? issue = null;
+    var connects = 0;
+    var waits = 0;
+    var writes = 0;
+    async Task<string?> Launch(Func<Task<string?>> start, Func<Task<bool>> wait)
+    {
+        var failure = await CalendarChannelPreparation.PrepareAsync(() => issue, () => online,
+            async () => { connects++; return await start(); },
+            async () => { waits++; Check(writes == 0, "握手之前未下发"); return await wait(); });
+        if (failure is null) writes++;
+        return failure;
+    }
+
+    Check(await Launch(() => Task.FromResult<string?>(null), () => { online = true; return Task.FromResult(true); }) is null &&
+        connects == 1 && waits == 1 && writes == 1, "离线通道仅建连一次、上线以后允许下发");
+    Check(await Launch(() => Task.FromResult<string?>("不应调用"), () => Task.FromResult(false)) is null &&
+        connects == 1 && waits == 1 && writes == 2, "在线通道复用，无额外连接");
+    online = false; issue = "已停止"; writes = 0;
+    Check(await Launch(() => Task.FromResult<string?>(null), () => Task.FromResult(true)) == "已停止" &&
+        connects == 1 && writes == 0, "取消前阻断连接");
+    issue = null;
+    Check(await Launch(() => Task.FromResult<string?>("连接失败"), () => Task.FromResult(true)) == "连接失败" &&
+        connects == 2 && waits == 1 && writes == 0, "明确连接失败不等待、不下发");
+    Check(await Launch(() => Task.FromResult<string?>(null), () => Task.FromResult(false)) is not null &&
+        connects == 3 && waits == 2 && writes == 0, "握手超时不下发");
+    Check(await Launch(() => Task.FromResult<string?>(null), () => { issue = "目标已变化"; online = true; return Task.FromResult(true); }) == "目标已变化" &&
+        writes == 0, "迟到握手时目标变化不下发");
+    issue = null; online = false;
+    Check(await Launch(() => { issue = "已停止"; return Task.FromResult<string?>(null); }, () => Task.FromResult(true)) == "已停止" &&
+        waits == 3 && writes == 0, "连接后停止不进入代理等待");
+
+    var coldOnline = false;
+    var ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var coldConnects = 0;
+    var cold = CalendarChannelPreparation.PrepareAsync(() => null, () => coldOnline,
+        () => { coldConnects++; return Task.FromResult<string?>(null); }, () => ready.Task);
+    var warm = await CalendarChannelPreparation.PrepareAsync(() => null, () => true,
+        () => throw new InvalidOperationException("在线通道不能重连"), () => throw new InvalidOperationException("在线通道不能等待"));
+    Check(warm is null && !cold.IsCompleted && coldConnects == 1, "在线 A 不等离线 B，未安排的 C 没有准备请求");
+    coldOnline = true;
+    ready.SetResult(true);
+    Check(await cold is null, "离线通道仅在上线后允许继续");
+
 }
 
 Console.WriteLine($"全部通过：{assertions} 项回归检查");

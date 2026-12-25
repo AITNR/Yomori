@@ -1,0 +1,209 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using Yomori.Models;
+using Yomori.Services;
+
+namespace Yomori.ViewModels;
+
+public sealed partial class MainViewModel
+{
+    private sealed record CalendarLaunchContext(DateOnly Day, string SlotId, long Revision,
+        string Token, AgentStartGate.Target Target, string ClientMode)
+    {
+        internal string BatchId { get; set; } = string.Empty;
+        internal bool MayHaveSent { get; set; }
+        internal bool Rejected { get; set; }
+        internal bool SendFailed { get; set; }
+    }
+
+    private readonly SemaphoreSlim _calendarConnectionGate = new(1, 1);
+    private readonly HashSet<string> _independentConnectPending = new(StringComparer.OrdinalIgnoreCase);
+
+    // Only the admitted batch owns this session. Recheck on UI thread after each asynchronous
+    // boundary, including inside any deferred FreeRDP teardown continuation.
+    private string? CalendarLaunchIssue(RdpChannelSession session, CalendarLaunchContext context, bool requireOnline = false, bool checkPlan = true)
+    {
+        if (session.StopBeforeCommand || _runAbortRequested || !_runBatch.IsPending(session) ||
+            _runBatch.Id != context.BatchId) return "已停止";
+        if (DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local) != context.Day)
+            return "日期已变化";
+        var channel = Config.Rdp.Channels.FirstOrDefault(c => string.Equals(c.Id, session.ChannelId,
+            StringComparison.OrdinalIgnoreCase));
+        if (channel is null || !RdpSettings.Enabled || !channel.Enabled || !channel.IsConfigured ||
+            !channel.CredentialSaved || GetAgentTarget(channel) != context.Target ||
+            RdpSettings.ClientMode != context.ClientMode)
+            return "通道目标或连接方式已变化";
+        if (_sessions.Any(other => !ReferenceEquals(other, session) && !other.CompletionReported &&
+            other.Channel is { } active && CalendarSameTarget(active, channel, CalendarChannelTargetKey(channel))))
+            return "目标会话已被其他任务占用";
+        if (_agentSessions.IsBusyForDailyPlan(channel)) return "代理已有任务在执行";
+        if (requireOnline && !_agentSessions.IsOnline(channel)) return "代理已经离线";
+        if (!checkPlan) return null;
+        try
+        {
+            var doc = CalendarPlans.Read();
+            if (doc.Revision != context.Revision || !doc.Runs.Any(run =>
+                run.Token == context.Token && run.Day == DailyCalendar.Key(context.Day) &&
+                run.Status is CalendarRunClaimed or CalendarRunDispatched &&
+                string.Equals(run.SlotId, context.SlotId, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(run.ChannelId, session.ChannelId, StringComparison.OrdinalIgnoreCase)))
+                return "日历计划或派发占用已变化";
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("calendar.connect-plan-recheck", error, context.Token);
+            return "日历计划无法重新读取";
+        }
+        return null;
+    }
+
+    private void NoteCalendarNotSent(CalendarLaunchContext context, RdpChannelSession session, string commandId)
+    {
+        try
+        {
+            CalendarPlans.NoteBatch(context.Token, context.BatchId, CalendarRunDispatchFailed, preserveDispatchFailure: true);
+        }
+        catch (Exception error) { FailureLog.Write("calendar.connect-record-failure", error, context.Token); }
+        var message = context.Rejected ? "代理拒收本轮指令" : context.SendFailed ? "指令下发失败，送达状态不明，不自动重发" : "本轮未发送指令";
+        AppendLog($"[今日安排][通道：{session.DisplayName}] {message}（{commandId}）；本时段保留防重记录。");
+    }
+
+    // A queue is for connection initiation only. Online channels do not wait on it, and
+    // the 45-second online wait is outside the gate. Do not repair or log off accounts.
+    private async Task<string?> BeginCalendarConnectionAsync(RdpChannelSession session, CalendarLaunchContext context,
+        string commandId)
+    {
+        var channel = session.Channel!;
+        var tag = session.DisplayName;
+        session.SetStatusText("正在连接通道…");
+        MirrorSessionIfActive(session);
+        AppendLog($"[通道：{tag}] 正在准备自动连接，指令 {commandId} 尚未发送。");
+        var elapsed = Stopwatch.StartNew();
+        var deadline = TimeSpan.FromSeconds(AgentOnlineTimeoutSeconds);
+
+        while (!await _calendarConnectionGate.WaitAsync(250))
+        {
+            if (CalendarLaunchIssue(session, context, checkPlan: false) is { } failure) return failure;
+            if (elapsed.Elapsed >= deadline) return "等待连接入口超时";
+        }
+        try
+        {
+            if (CalendarLaunchIssue(session, context) is { } failure) return failure;
+            if (_agentSessions.IsOnline(channel)) return null;
+
+            // Existing manually initiated sessions are reused. No policy write, repair dialog,
+            // UAC automation, or automatic logoff is done on this path.
+            var policy = await Task.Run(() => RdpSingleSessionPolicy.Read(commandId))
+                .WaitAsync(TimeSpan.FromSeconds(10));
+            if (CalendarLaunchIssue(session, context) is { } afterPolicy) return afterPolicy;
+            if (_agentSessions.IsOnline(channel)) return null;
+            const string policyIssue = "连接需要处理同一账户单会话策略，请手动连接确认";
+
+            if (UsesMstscaxMode)
+            {
+                if (_channelMstscax.TryGetValue(channel.Id, out var surface) &&
+                    surface.State is MstscaxSurfaceState.Connecting or MstscaxSurfaceState.Connected)
+                {
+                    if (!_mstscaxTargets.TryGetValue(channel.Id, out var target) ||
+                        !ReferenceEquals(target.Connection, surface) ||
+                        !string.Equals(target.Host, RdpTargets.Normalize(channel.Host), StringComparison.OrdinalIgnoreCase) ||
+                        !string.Equals(target.User, channel.User, StringComparison.OrdinalIgnoreCase))
+                        return "现有远程画面绑定的目标不同";
+                    AppendLog($"[通道：{tag}] 复用现有 mstscax 连接。");
+                    return null;
+                }
+                if (!policy.Proven) return policyIssue;
+                return StartMstscaxChannel(channel.Id, App.MainWindow?.NativeHandle ?? IntPtr.Zero,
+                    _mstscaxConnectWidth, _mstscaxConnectHeight, out var error) ? null : "mstscax 连接失败：" + error;
+            }
+            if (IsEmbeddedMode)
+            {
+                if (_embeds.TryGetValue(channel.Id, out var conn) && conn.Client is { } client &&
+                    client.State is RdpClientState.Connecting or RdpClientState.Connected)
+                {
+                    if (!string.Equals(conn.LastHost, RdpTargets.Normalize(channel.Host), StringComparison.OrdinalIgnoreCase) ||
+                        !string.Equals(conn.User, channel.User, StringComparison.OrdinalIgnoreCase))
+                        return "现有内嵌连接的目标不同";
+                    AppendLog($"[通道：{tag}] 复用现有内嵌连接。");
+                    return null;
+                }
+                if (!policy.Proven) return policyIssue;
+                return TryStartEmbeddedConnect(channel.Id, channel.Host, channel.User, channel.DesktopWidth,
+                    channel.DesktopHeight, out var error,
+                    () => CalendarLaunchIssue(session, context) is null) ? null : "内嵌连接失败：" + error;
+            }
+
+            var key = CalendarChannelTargetKey(channel);
+            // A manual independent-window connection may be in its background account check.
+            // It owns that attempt; do not initiate a second one while it completes.
+            if (_independentConnectPending.Contains(key))
+            {
+                AppendLog($"[通道：{tag}] 等待已发起的连接。");
+                return null;
+            }
+            while (IsRdpBusy)
+            {
+                if (CalendarLaunchIssue(session, context, checkPlan: false) is { } waitIssue) return waitIssue;
+                if (elapsed.Elapsed >= deadline) return "等待其他连接操作超时";
+                await Task.Delay(250);
+            }
+            if (CalendarLaunchIssue(session, context) is { } beforeProbe) return beforeProbe;
+            if (_agentSessions.IsOnline(channel)) return null;
+
+            bool existing = false;
+            if (RdpTargets.IsLocal(channel.Host))
+                existing = await Task.Run(() => RdpSessionService.TryGetReusableSession(channel.User, out var found) && found is not null)
+                    .WaitAsync(TimeSpan.FromSeconds(20));
+            if (CalendarLaunchIssue(session, context) is { } afterProbe) return afterProbe;
+            if (_agentSessions.IsOnline(channel)) return null;
+            if (existing || _independentConnectPending.Contains(key) || HasLiveCalendarMstsc(channel))
+            {
+                AppendLog($"[通道：{tag}] 复用已登录会话或正在连接的远程桌面。");
+                return null;
+            }
+            if (!policy.Proven) return policyIssue;
+            if (elapsed.Elapsed >= deadline || IsRdpBusy) return "等待连接入口超时";
+            NotifyUuFixRelevantAction("今日安排自动连接");
+            IsRdpBusy = true;
+            try
+            {
+                return StartChannelMstsc(channel, RdpTargets.Normalize(channel.Host), out var error)
+                    ? null : "远程桌面连接失败：" + error;
+            }
+            finally { IsRdpBusy = false; }
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("calendar.connect-initiation", error, commandId);
+            return "连接准备失败或超时";
+        }
+        finally { _calendarConnectionGate.Release(); }
+    }
+
+    private bool HasLiveCalendarMstsc(RdpChannel channel)
+    {
+        if (!_channelMstsc.TryGetValue(channel.Id, out var entry) ||
+            !string.Equals(entry.Host, RdpTargets.Normalize(channel.Host), StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(entry.User, channel.User, StringComparison.OrdinalIgnoreCase)) return false;
+        try
+        {
+            using var process = Process.GetProcessById(entry.Client.Pid);
+            return MstscClientIdentity.TryCapture(process, channel.Id) == entry.Client;
+        }
+        catch (ArgumentException error)
+        {
+            FailureLog.Write("calendar.connect-existing-mstsc-exited", error, channel.Id, level: FailureLog.Level.Warning, localOnly: true);
+            return false;
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("calendar.connect-existing-mstsc", error, channel.Id);
+            // Unknown identity is not authority to launch a duplicate.
+            return true;
+        }
+    }
+}

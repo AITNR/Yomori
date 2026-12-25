@@ -834,7 +834,7 @@ def test_task_workspace_navigation_and_events() -> None:
     dispatch = read_text(APP / "ViewModels/MainViewModel.CalendarDispatch.cs")
     require("CalendarStore.IsOccupied(runs, new CalendarRun" in dispatch and
             "legacy.Runs is not null && legacy.Runs.ContainsKey(DailyCalendar.Key(day))" in dispatch and
-            "ResolveCalendarSlot(doc, slot, channelId: null, checkedTargets: null)" in dispatch,
+            "ResolveCalendarSlot(doc, slot, channelId: null, checkedTargets: null, policy: policy, day: day)" in dispatch,
             "manual run preview must apply cross-channel conflicts, legacy occupancy and slot occupancy")
     require("if (HasRuns(saved, Key))" not in old_page,
             "whole-day run history must not block other channels or slots")
@@ -1175,6 +1175,27 @@ def test_header_calendar_start() -> None:
                      where="validate date and revision before claiming a channel")
 
 
+def test_header_auto_connect_policy() -> None:
+    vm = read_text(APP / "ViewModels/MainViewModel.CalendarDispatch.cs")
+    header = read_text(VIEWS / "MainWindow.CalendarHeader.cs")
+    core = read_text(APP / "ViewModels/MainViewModel.cs")
+    connect = read_text(APP / "ViewModels/MainViewModel.CalendarAutoConnect.cs")
+    require_in_order(method_code(header, "StartTodayFromHeaderAsync"), "ChannelLaunchPolicy.CalendarConnect",
+                     "preview.CandidateChannels", "policy: ChannelLaunchPolicy.CalendarConnect",
+                     where="explicit header only policy")
+    require_in_order(method_code(vm, "StartCalendarSlotAsync"), "if (automatic || policy !=", "ResolveCalendarSlot",
+                     "CheckCalendarTargetAsync", "CompleteCalendarStart", where="offline eligibility still preflights")
+    require_in_order(method_code(vm, "CompleteCalendarStart"), "TryClaimMany", "new CalendarLaunchContext",
+                     "StartCore(execution, policy, contexts)", "AddDailyScopes(execution, policy, contexts)",
+                     where="claim before connection, both batch paths")
+    require_in_order(method_code(core, "RunChannelCoreAsync"), "WaitAbortableAsync", "CalendarChannelPreparation.PrepareAsync",
+                     "CurrentGeneration", "CalendarLaunchIssue(session, calendar, requireOnline: true)",
+                     "WriteConditionalCommand", "ConfirmCommandAcceptedAsync", "policy != ChannelLaunchPolicy.Normal",
+                     where="wait, online, generation, command, no extra preview")
+    require("PromptLogoffAndReconnectAsync" not in connect and "EnsureChannelAgentsAsync" not in connect,
+            "manual calendar startup must not repair or log off accounts")
+
+
 def test_plan_header_and_flyout() -> None:
     window = read_text(VIEWS / "MainWindow.xaml.cs")
     guard = read_text(VIEWS / "MainWindow.ScriptSettings.cs")
@@ -1193,6 +1214,7 @@ def test_plan_header_and_flyout() -> None:
 
 TESTS = (
     ("direct header start guards drafts, revision and intent", test_header_calendar_start),
+    ("header auto-connect policy and claimed dispatch", test_header_auto_connect_policy),
     ("plan-page capsule and stale flyout controls", test_plan_header_and_flyout),
     ("legacy MAS tasks stay visible but guarded across the UI", test_legacy_tasks_stay_visible_and_guarded),
     ("restored page reuses ITaskDraftPage for navigation, close and start", test_restored_orchestration_draft_guards),

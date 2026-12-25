@@ -140,12 +140,13 @@ public sealed class CalendarStore
         return claimed;
     }
 
-    public void NoteBatch(string token, string batchId, string status)
+    public void NoteBatch(string token, string batchId, string status, bool preserveDispatchFailure = false)
     {
         using var held = AcquireLock();
         var data = Read();
         var run = data.Runs.FirstOrDefault(item => string.Equals(item.Token, token, StringComparison.Ordinal))
             ?? throw new InvalidDataException("未找到本轮的编排占用记录。");
+        if (preserveDispatchFailure && run.Status == "dispatch_failed") return;
         run.BatchId = string.IsNullOrWhiteSpace(batchId) ? null : batchId.Trim();
         run.Status = (status ?? string.Empty).Trim();
         Write(data);

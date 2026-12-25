@@ -7,6 +7,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/Yomori.App/Models/CalendarPlan.cs" Link="Production/Models/CalendarPlan.cs" />
+    <Compile Include="../../src/Yomori.App/Models/ChannelLaunchPolicy.cs" Link="Production/Models/ChannelLaunchPolicy.cs" />
     <Compile Include="../../src/Yomori.App/Models/TaskConfig.cs" Link="Production/Models/TaskConfig.cs" />
     <Compile Include="../../src/Yomori.App/Models/TaskCompatibilityGuard.cs" Link="Production/Models/TaskCompatibilityGuard.cs" />
     <Compile Include="../../src/Yomori.App/Models/Enums.cs" Link="Production/Models/Enums.cs" />
@@ -18,6 +19,7 @@
     <Compile Include="../../src/Yomori.App/Services/FailureLog.cs" Link="Production/Services/FailureLog.cs" />
     <Compile Include="../../src/Yomori.App/Services/CalendarStore.cs" Link="Production/Services/CalendarStore.cs" />
     <Compile Include="../../src/Yomori.App/Services/CalendarHeaderTarget.cs" Link="Production/Services/CalendarHeaderTarget.cs" />
+    <Compile Include="../../src/Yomori.App/Services/CalendarChannelPreparation.cs" Link="Production/Services/CalendarChannelPreparation.cs" />
     <Compile Include="../../src/Yomori.App/Services/CalendarEditor.cs" Link="Production/Services/CalendarEditor.cs" />
     <Compile Include="../../src/Yomori.App/Services/TaskLibrarySession.cs" Link="Production/Services/TaskLibrarySession.cs" />
   </ItemGroup>

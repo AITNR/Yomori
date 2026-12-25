@@ -11,7 +11,10 @@ using Yomori.Services;
 namespace Yomori.ViewModels;
 
 internal sealed record CalendarSlotPreview(int ReadyChannels, string Message,
-    IReadOnlyDictionary<string, string> Blocked);
+    IReadOnlyDictionary<string, string> Blocked, int NeedsConnectionChannels = 0)
+{
+    internal int CandidateChannels => ReadyChannels + NeedsConnectionChannels;
+}
 
 public sealed partial class MainViewModel
 {
@@ -77,7 +80,8 @@ public sealed partial class MainViewModel
         return new CalendarSlotPreview(plans.Count(plan => plan.Ready), string.Join("\n", lines), blocked);
     }
 
-    internal CalendarSlotPreview PreviewCalendarSlotStart(CalendarDocument doc, CalendarSlot slot, DateOnly day)
+    internal CalendarSlotPreview PreviewCalendarSlotStart(CalendarDocument doc, CalendarSlot slot, DateOnly day,
+        ChannelLaunchPolicy policy = ChannelLaunchPolicy.OnlineOnly)
     {
         var blocked = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (doc is null || slot is null)
@@ -107,10 +111,11 @@ public sealed partial class MainViewModel
             return new CalendarSlotPreview(0, string.Join("\n", lines), blocked);
         }
 
-        var plans = ResolveCalendarSlot(doc, slot, channelId: null, checkedTargets: null);
+        var plans = ResolveCalendarSlot(doc, slot, channelId: null, checkedTargets: null, policy: policy, day: day);
         var runs = doc.Runs ?? new List<CalendarRun>();
         var dayKey = DailyCalendar.Key(day);
         var readyCount = 0;
+        var needsConnectionCount = 0;
         foreach (var plan in plans)
         {
             if (!plan.Ready) continue;
@@ -124,7 +129,8 @@ public sealed partial class MainViewModel
                 plan.Blocked = "今天已派发，将跳过";
                 continue;
             }
-            readyCount++;
+            if (plan.NeedsConnection) needsConnectionCount++;
+            else readyCount++;
         }
         if (plans.Count == 0)
             lines.Add("此时段没有安排任何通道。");
@@ -132,11 +138,12 @@ public sealed partial class MainViewModel
             lines.AddRange(FormatCalendarPlanLines(plans));
         foreach (var plan in plans)
             if (!plan.Ready && plan.Blocked is not null) blocked[plan.ChannelId] = plan.Blocked;
-        return new CalendarSlotPreview(readyCount, string.Join("\n", lines), blocked);
+        return new CalendarSlotPreview(readyCount, string.Join("\n", lines), blocked, needsConnectionCount);
     }
 
     internal async Task<string> StartCalendarSlotAsync(DateOnly day, string slotId, long expectedRevision,
-        string? channelId = null, bool automatic = false, Func<bool>? stillCurrent = null)
+        string? channelId = null, bool automatic = false, Func<bool>? stillCurrent = null,
+        ChannelLaunchPolicy policy = ChannelLaunchPolicy.OnlineOnly)
     {
         if (Interlocked.CompareExchange(ref _calendarStartGate, 1, 0) != 0)
             return "当前正在启动一个日历时段，请稍后再试。";
@@ -144,6 +151,7 @@ public sealed partial class MainViewModel
         var tracked = false;
         try
         {
+            if (automatic || policy != ChannelLaunchPolicy.CalendarConnect) policy = ChannelLaunchPolicy.OnlineOnly;
             var normalizedSlotId = (slotId ?? string.Empty).Trim();
             if (normalizedSlotId.Length == 0) return "缺少时段 ID，无法启动。";
             if (_dailyStarting || Volatile.Read(ref _pendingScriptStarts) > 0 ||
@@ -157,16 +165,16 @@ public sealed partial class MainViewModel
                 automatic, DateTimeOffset.Now, out var slot);
             if (validation is not null) return validation;
 
-            var initial = ResolveCalendarSlot(doc, slot!, channelId, checkedTargets: null);
+            var initial = ResolveCalendarSlot(doc, slot!, channelId, checkedTargets: null, policy: policy, day: day);
             var targets = initial.Where(item => item.Ready && !item.Local && item.Channel is not null)
                 .Select(item => new CalendarCheckedTarget(item.ChannelId, item.TargetKey,
-                    GetAgentTarget(item.Channel!), Ready: false))
+                    GetAgentTarget(item.Channel!), false, item.Channel!.Clone()))
                 .GroupBy(item => item.ChannelId, StringComparer.OrdinalIgnoreCase)
                 .Select(group => group.First())
                 .ToArray();
             var checks = targets.Length == 0
                 ? Array.Empty<CalendarCheckedTarget>()
-                : await Task.WhenAll(targets.Select(CheckCalendarTargetAsync));
+                : await Task.WhenAll(targets.Select(target => CheckCalendarTargetAsync(target, policy)));
             var checkedTargets = checks.ToDictionary(item => item.ChannelId, StringComparer.OrdinalIgnoreCase);
 
             var result = "没有启动。";
@@ -178,7 +186,7 @@ public sealed partial class MainViewModel
                     return;
                 }
                 result = CompleteCalendarStart(day, normalizedSlotId, expectedRevision, channelId,
-                    automatic, checkedTargets);
+                    automatic, checkedTargets, policy);
             });
             return result;
         }
@@ -194,22 +202,32 @@ public sealed partial class MainViewModel
         }
     }
 
-    private async Task<CalendarCheckedTarget> CheckCalendarTargetAsync(CalendarCheckedTarget check)
+    private async Task<CalendarCheckedTarget> CheckCalendarTargetAsync(CalendarCheckedTarget check, ChannelLaunchPolicy policy)
     {
         try
         {
             var result = await CheckChannelAgentAsync(check.Target);
-            return check with { Ready = result.Ready };
+            if (!result.Ready)
+                return check with { Error = string.Join("；", new[] { result.DeploymentIssue, result.AutoStartIssue }.Where(issue => issue is not null)) };
+            if (policy == ChannelLaunchPolicy.CalendarConnect)
+            {
+                var readiness = await Task.Run(() => RdpSessionService.CheckReadiness(check.Channel.Host,
+                    check.Channel.User, check.Channel.CredentialSaved, check.Channel.BridgePath)).WaitAsync(TimeSpan.FromSeconds(20));
+                if (!readiness.CredentialSaved || (readiness.IsLocal && (!readiness.UserExists || !readiness.RemoteDesktopEnabled)))
+                    return check with { Error = "目标账户、凭据或远程桌面未就绪" };
+            }
+            return check with { Ready = true };
         }
         catch (Exception error)
         {
             FailureLog.Write("calendar.agent-preflight", error, check.ChannelId, code: check.Target.AgentPort);
-            return check with { Ready = false };
+            return check with { Ready = false, Error = "代理预检失败或超时" };
         }
     }
 
     private string CompleteCalendarStart(DateOnly day, string slotId, long expectedRevision,
-        string? channelId, bool automatic, IReadOnlyDictionary<string, CalendarCheckedTarget> checkedTargets)
+        string? channelId, bool automatic, IReadOnlyDictionary<string, CalendarCheckedTarget> checkedTargets,
+        ChannelLaunchPolicy policy)
     {
         if (_dailyStarting || Volatile.Read(ref _pendingScriptStarts) > 1 ||
             ScriptTransferGate.BlocksStart || (IsRunning && _runAbortRequested))
@@ -244,7 +262,7 @@ public sealed partial class MainViewModel
         if (legacy.Runs is not null && legacy.Runs.ContainsKey(DailyCalendar.Key(day)))
             return "未启动：今天已有旧版每日编排派发记录，禁止新旧日历重复启动。请先到「旧版任务」核对当天内容。";
 
-        var plans = ResolveCalendarSlot(doc, activeSlot, channelId, checkedTargets);
+        var plans = ResolveCalendarSlot(doc, activeSlot, channelId, checkedTargets, policy, day);
         var previewLines = FormatCalendarPlanLines(plans);
         foreach (var line in previewLines) AppendLog("[日历编排] " + line);
         foreach (var plan in plans)
@@ -325,8 +343,13 @@ public sealed partial class MainViewModel
         try
         {
             var execution = MaterializeCalendarPlan(claimedPlans);
-            if (!IsRunning) StartCore(execution, dailyOnlineOnly: true);
-            else AddDailyScopes(execution);
+            var contexts = policy == ChannelLaunchPolicy.CalendarConnect
+                ? claims.Where(item => !item.Plan.Local && item.Plan.Channel is not null).ToDictionary(
+                    item => item.Plan.ChannelId, item => new CalendarLaunchContext(day, activeSlot.Id, expectedRevision,
+                        item.Run.Token, GetAgentTarget(item.Plan.Channel!), RdpSettings.ClientMode), StringComparer.OrdinalIgnoreCase)
+                : null;
+            if (!IsRunning) StartCore(execution, policy, contexts);
+            else AddDailyScopes(execution, policy, contexts);
             batchId = _runBatch.Id;
         }
         catch (Exception error)
@@ -352,7 +375,7 @@ public sealed partial class MainViewModel
             try
             {
                 CalendarPlans.NoteBatch(run.Token, handedOff ? batchId : string.Empty,
-                    handedOff ? CalendarRunDispatched : CalendarRunDispatchFailed);
+                    handedOff ? CalendarRunDispatched : CalendarRunDispatchFailed, preserveDispatchFailure: policy == ChannelLaunchPolicy.CalendarConnect);
             }
             catch (Exception error)
             {
@@ -421,7 +444,8 @@ public sealed partial class MainViewModel
     }
 
     private List<CalendarQueuePlan> ResolveCalendarSlot(CalendarDocument doc, CalendarSlot slot,
-        string? channelId, IReadOnlyDictionary<string, CalendarCheckedTarget>? checkedTargets)
+        string? channelId, IReadOnlyDictionary<string, CalendarCheckedTarget>? checkedTargets,
+        ChannelLaunchPolicy policy = ChannelLaunchPolicy.OnlineOnly, DateOnly? day = null)
     {
         var filter = channelId is null ? null : TaskScopePlanner.NormalizeId(channelId);
         var queues = (slot.Queues ?? new List<CalendarQueue>())
@@ -480,13 +504,21 @@ public sealed partial class MainViewModel
 
             var blocked = local
                 ? CalendarLocalBlocked(targetKey)
-                : CalendarRemoteBlocked(channel, id, targetKey, checkedTargets);
+                : CalendarRemoteBlocked(channel, id, targetKey, checkedTargets, policy);
             if (blocked is not null)
             {
                 plan.Blocked = blocked;
                 continue;
             }
 
+            if (policy == ChannelLaunchPolicy.CalendarConnect && day is { } scheduledDay &&
+                CalendarStore.IsOccupied(doc.Runs, new CalendarRun { Day = DailyCalendar.Key(scheduledDay),
+                    SlotId = slot.Id, ChannelId = id }))
+            {
+                plan.Blocked = "今天已派发，将跳过";
+                continue;
+            }
+            plan.NeedsConnection = !local && channel is not null && !_agentSessions.IsOnline(channel);
             PopulateCalendarQueue(plan, queue, library, duplicateIds, bindings);
             if (plan.Tasks.Count == 0 && plan.CompatibilityIssue is null)
                 plan.Blocked = plan.Skipped.Count > 0 ? "没有可执行的启用项" : "通道队列为空";
@@ -507,7 +539,7 @@ public sealed partial class MainViewModel
     }
 
     private string? CalendarRemoteBlocked(RdpChannel? channel, string channelId, string targetKey,
-        IReadOnlyDictionary<string, CalendarCheckedTarget>? checkedTargets)
+        IReadOnlyDictionary<string, CalendarCheckedTarget>? checkedTargets, ChannelLaunchPolicy policy)
     {
         if (channel is null) return "通道已删除";
         if (!RdpSettings.Enabled) return "远程执行未开启";
@@ -518,13 +550,13 @@ public sealed partial class MainViewModel
         if (_sessions.Any(session => !session.CompletionReported && session.Channel is { } active &&
                 CalendarSameTarget(active, channel, targetKey)))
             return "目标会话忙碌";
-        if (!_agentSessions.IsOnline(channel)) return "会话代理离线";
+        if (!CalendarChannelPreparation.CanPrepare(policy, _agentSessions.IsOnline(channel))) return "会话代理离线";
         if (_agentSessions.IsBusyForDailyPlan(channel)) return "代理还有任务在执行";
 
         if (checkedTargets is not null)
         {
-            if (!checkedTargets.TryGetValue(channelId, out var check) || !check.Ready)
-                return "代理预检未通过";
+            if (!checkedTargets.TryGetValue(channelId, out var check)) return "代理预检未通过";
+            if (!check.Ready) return check.Error is { Length: > 0 } reason ? reason : "代理预检未通过";
             if (check.Target != GetAgentTarget(channel) ||
                 !string.Equals(check.TargetKey, targetKey, StringComparison.OrdinalIgnoreCase))
                 return "目标已变化，请重新确认";
@@ -831,7 +863,7 @@ public sealed partial class MainViewModel
         {
             if (plan.Ready)
             {
-                var status = plan.Skipped.Count > 0 ? "部分可启动" : "可启动";
+                var status = plan.NeedsConnection ? "启动时自动连接" : plan.Local ? "本地可启动" : plan.Skipped.Count > 0 ? "部分可启动" : "已在线，可启动";
                 lines.Add($"{plan.ChannelName}：{status}（{string.Join("、", plan.TaskNames)}）");
             }
             else
@@ -896,10 +928,11 @@ public sealed partial class MainViewModel
         public List<string> Skipped { get; } = new();
         public TaskCompatibilityIssue? CompatibilityIssue { get; set; }
         public string? Blocked { get; set; }
+        public bool NeedsConnection { get; set; }
         public bool Local => ChannelId.Length == 0;
         public bool Ready => Blocked is null && Tasks.Count > 0;
     }
 
     private sealed record CalendarCheckedTarget(string ChannelId, string TargetKey,
-        AgentStartGate.Target Target, bool Ready);
+        AgentStartGate.Target Target, bool Ready, RdpChannel Channel, string? Error = null);
 }

@@ -69,12 +69,12 @@ public sealed partial class MainWindow
             if (!StillCurrent()) { ReportHeaderStart("日期、时段或计划已变化，未启动。请核对后重试。"); return; }
             var target = CalendarHeaderTarget.Choose(doc, today, selection?.Slot, slot =>
             {
-                var preview = VM.PreviewCalendarSlotStart(doc, slot, today);
-                return (preview.ReadyChannels, preview.Message);
+                var preview = VM.PreviewCalendarSlotStart(doc, slot, today, ChannelLaunchPolicy.CalendarConnect);
+                return (preview.CandidateChannels, preview.Message);
             });
             if (target.Slot is null) { ReportHeaderStart(target.Message); return; }
             var result = await VM.StartCalendarSlotAsync(today, target.Slot.Id, doc.Revision,
-                channelId: null, automatic: false, stillCurrent: StillCurrent);
+                channelId: null, automatic: false, stillCurrent: StillCurrent, policy: ChannelLaunchPolicy.CalendarConnect);
             ReportHeaderStart(result);
         }
         catch (Exception error)

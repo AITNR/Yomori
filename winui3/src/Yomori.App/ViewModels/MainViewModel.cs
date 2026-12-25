@@ -3030,7 +3030,8 @@ public sealed partial class MainViewModel : ObservableObject
     }
 
     /// <summary>检查目标通道的代理之后，在 UI 线程开始执行。</summary>
-    private void StartCore(ExecutionPlan plan, bool dailyOnlineOnly = false)
+    private void StartCore(ExecutionPlan plan, ChannelLaunchPolicy policy = ChannelLaunchPolicy.Normal,
+        IReadOnlyDictionary<string, CalendarLaunchContext>? contexts = null)
     {
         // 没启动的任务必须说明原因（通道停用 / 没配账户 / 超并发上限 / 引用了不存在的通道）。
         // 静默丢掉最糟 —— 用户会以为它们在跑。
@@ -3081,7 +3082,7 @@ public sealed partial class MainViewModel : ObservableObject
                 $"本轮启动 {plan.ToLaunch.Count} 条会话通道并行执行：" +
                 string.Join("、", plan.ToLaunch.Select(p => p.Channel.DisplayName)) + "。");
 
-            _ = RunChannelsAsync(plan.ToLaunch, prevalidated: false, dailyOnlineOnly: dailyOnlineOnly);
+            _ = RunChannelsAsync(plan.ToLaunch, prevalidated: false, policy: policy, contexts: contexts);
         }
 
         RaisePanelChanged();
@@ -3233,7 +3234,8 @@ public sealed partial class MainViewModel : ObservableObject
     /// 各通道并行启动 —— 互不等待（各自去等自己的会话与代理上线），
     /// 所以慢的通道不会拖住快的通道。
     /// </summary>
-    private async Task RunChannelsAsync(IReadOnlyList<ChannelPlan> plans, bool prevalidated = false, bool dailyOnlineOnly = false)
+    private async Task RunChannelsAsync(IReadOnlyList<ChannelPlan> plans, bool prevalidated = false,
+        ChannelLaunchPolicy policy = ChannelLaunchPolicy.Normal, IReadOnlyDictionary<string, CalendarLaunchContext>? contexts = null)
     {
         var batch = _runBatch;
         var jobs = new List<Task>();
@@ -3265,7 +3267,14 @@ public sealed partial class MainViewModel : ObservableObject
                             FinishScopeStartup(session, "无法启动通道状态轮询", batch.Id);
                             continue;
                         }
-                        if (!prevalidated && !ValidateChannel(entry.Channel, entry.Tasks))
+                        CalendarLaunchContext? calendar = null;
+                        if (policy == ChannelLaunchPolicy.CalendarConnect &&
+                            (contexts is null || !contexts.TryGetValue(entry.Channel.Id, out calendar)))
+                        {
+                            FinishScopeStartup(session, "缺少日历派发占用", batch.Id);
+                            continue;
+                        }
+                        if (!prevalidated && policy != ChannelLaunchPolicy.CalendarConnect && !ValidateChannel(entry.Channel, entry.Tasks))
                         {
                             FailureLog.Write("dispatch.channel-validation-rejected", correlation: entry.Channel.Id);
                             FinishScopeStartup(session, "通道预检未通过", batch.Id);
@@ -3273,7 +3282,7 @@ public sealed partial class MainViewModel : ObservableObject
                         }
 
                         if (RdpTargets.IsLocal(entry.Channel.Host)) localChannels++;
-                        jobs.Add(RunChannelAsync(session, entry.Tasks, dailyOnlineOnly));
+                        jobs.Add(RunChannelAsync(session, entry.Tasks, policy, calendar));
                     }
                     catch (Exception error)
                     {
@@ -5370,12 +5379,14 @@ public sealed partial class MainViewModel : ObservableObject
         // 同步跑会把「连接」按钮冻住一秒。全部丢线程池，结果搬回 UI 线程再继续。
         var credentialSaved = channel?.CredentialSaved ?? RdpSettings.CredentialSaved;
         var bridgePath = channel?.BridgePath ?? RdpSettings.BridgePath;
-        _ = CheckUserThenConnectAsync(channel, host, user, isLocal, credentialSaved, bridgePath);
+        var pendingKey = channel is null ? CalendarChannelTargetKey(ChannelFromSettings()) : CalendarChannelTargetKey(channel);
+        if (!_independentConnectPending.Add(pendingKey)) return;
+        _ = CheckUserThenConnectAsync(channel, host, user, isLocal, credentialSaved, bridgePath, pendingKey);
     }
 
     private async Task CheckUserThenConnectAsync(
         RdpChannel? channel, string host, string user, bool isLocal,
-        bool credentialSaved, string? bridgePath)
+        bool credentialSaved, string? bridgePath, string pendingKey)
     {
         var exists = true;
         RdpSessionInfo? reusable = null;
@@ -5403,16 +5414,21 @@ public sealed partial class MainViewModel : ObservableObject
             AppendLog($"[远程桌面] 连接前检查失败：{ex.Message}");
         }
 
-        EnqueueUi(() =>
+        if (!EnqueueUi(() =>
         {
-            if (!exists)
+            try
             {
-                _ = DialogHelper.ShowMessageAsync("无法连接",
-                    $"本机不存在账户「{user}」。\n请先在 Windows 里创建该账户，再回到这里连接。");
-                return;
+                if (!exists)
+                {
+                    _ = DialogHelper.ShowMessageAsync("无法连接",
+                        $"本机不存在账户「{user}」。\n请先在 Windows 里创建该账户，再回到这里连接。");
+                    return;
+                }
+                ConnectSurfaceNowCore(channel, host, user, isLocal, reusable, singleActive);
             }
-            ConnectSurfaceNowCore(channel, host, user, isLocal, reusable, singleActive);
-        }, channel?.Id, "connect-surface-after-preflight");
+            finally { _independentConnectPending.Remove(pendingKey); }
+        }, channel?.Id, "connect-surface-after-preflight"))
+            _independentConnectPending.Remove(pendingKey);
     }
 
     private void ConnectSurfaceNowCore(
@@ -6897,7 +6913,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// <param name="width">期望宽度，0 = 用默认。</param>
     /// <param name="height">期望高度，0 = 用默认。</param>
     private bool TryStartEmbeddedConnect(
-        string channelId, string host, string? targetUser, int width, int height, out string message)
+        string channelId, string host, string? targetUser, int width, int height, out string message, Func<bool>? stillCurrent = null)
     {
         message = string.Empty;
         var key = channelId ?? string.Empty;
@@ -6950,9 +6966,10 @@ public sealed partial class MainViewModel : ObservableObject
                 }
                 Post(() =>
                 {
-                    if (generation == conn.ConnectGeneration && !conn.UserDisconnect && conn.Client is null)
+                    if (generation == conn.ConnectGeneration && !conn.UserDisconnect && conn.Client is null &&
+                        (stillCurrent is null || stillCurrent()))
                     {
-                        TryStartEmbeddedConnect(key, host, targetUser, width, height, out _);
+                        TryStartEmbeddedConnect(key, host, targetUser, width, height, out _, stillCurrent);
                     }
                 });
             }
@@ -8444,15 +8461,17 @@ public sealed partial class MainViewModel : ObservableObject
         return false;
     }
 
-    private async Task RunChannelAsync(RdpChannelSession session, IReadOnlyList<TaskConfig> tasks, bool dailyOnlineOnly = false)
+    private async Task RunChannelAsync(RdpChannelSession session, IReadOnlyList<TaskConfig> tasks,
+        ChannelLaunchPolicy policy = ChannelLaunchPolicy.Normal, CalendarLaunchContext? calendar = null)
     {
         // Reserve the command ID before preflight so failures before sending can be matched
         // to the same UI and protocol records as a successful dispatch.
         var commandId = Guid.NewGuid().ToString("N")[..12];
+        if (calendar is not null) calendar.BatchId = _runBatch.Id;
         try
         {
             AppendLog($"[通道：{session.DisplayName}] 批次 {_runBatch.Id} 准备执行指令 {commandId}。");
-            await RunChannelCoreAsync(session, tasks, commandId, dailyOnlineOnly);
+            await RunChannelCoreAsync(session, tasks, commandId, policy, calendar);
         }
         catch (Exception error)
         {
@@ -8462,9 +8481,15 @@ public sealed partial class MainViewModel : ObservableObject
                 AppendLog($"[通道：{session.DisplayName}] 启动指令 {commandId} 时出错（{error.GetType().Name}，0x{error.HResult:X8}）。"));
             if (!tracking) await FinishStartupOnUiAsync(session, "通道启动失败", commandId);
         }
+        finally
+        {
+            if (calendar is not null && !calendar.MayHaveSent)
+                NoteCalendarNotSent(calendar, session, commandId);
+        }
     }
 
-    private async Task RunChannelCoreAsync(RdpChannelSession session, IReadOnlyList<TaskConfig> tasks, string commandId, bool dailyOnlineOnly)
+    private async Task RunChannelCoreAsync(RdpChannelSession session, IReadOnlyList<TaskConfig> tasks, string commandId,
+        ChannelLaunchPolicy policy, CalendarLaunchContext? calendar)
     {
         var channel = session.Channel!;
         var gateway = session.Gateway;
@@ -8511,7 +8536,9 @@ public sealed partial class MainViewModel : ObservableObject
             }
 
             // 等待期间代理文件或计划任务可能已被移除，建连或下发之前重新核验。
-            if ((seconds > 0 && !await EnsureChannelAgentsAsync(new[] { channel })) || session.StopBeforeCommand)
+            if ((seconds > 0 && !(calendar is not null
+                    ? (await CheckChannelAgentAsync(calendar.Target)).Ready
+                    : await EnsureChannelAgentsAsync(new[] { channel }))) || session.StopBeforeCommand)
             {
                 if (!session.StopBeforeCommand) FailureLog.Write("dispatch.agent-preflight-failed", correlation: commandId);
                 await FinishStartupOnUiAsync(session, session.StopBeforeCommand ? "已停止" : "通道代理未就绪", commandId);
@@ -8526,9 +8553,25 @@ public sealed partial class MainViewModel : ObservableObject
         // 再等它上线；超过 AgentOnlineTimeoutSeconds 秒才判失败。
         // 顺序必须是"先连后发"：代理只认已经建立的会话，指令写早了根本送不到（WriteCommand 会直接失败）。
         var preConnected = false;
-        if (!_agentSessions.IsOnline(channel))
+        if (calendar is not null)
         {
-            if (dailyOnlineOnly)
+            var failure = await CalendarChannelPreparation.PrepareAsync(
+                () => CalendarLaunchIssue(session, calendar),
+                () => _agentSessions.IsOnline(channel),
+                () => BeginCalendarConnectionAsync(session, calendar, commandId),
+                () => WaitForAgentOnlineAsync(session, channel, tag, AgentOnlineTimeoutSeconds,
+                    () => CalendarLaunchIssue(session, calendar, checkPlan: false) is null));
+            if (failure is not null)
+            {
+                FailureLog.Write("calendar.connect-not-sent", correlation: commandId);
+                AppendLog($"[通道：{tag}] {failure}；本轮未下发指令。");
+                await FinishStartupOnUiAsync(session, session.StopBeforeCommand ? "已停止" : failure, commandId);
+                return;
+            }
+        }
+        else if (!_agentSessions.IsOnline(channel))
+        {
+            if (policy == ChannelLaunchPolicy.OnlineOnly)
             {
                 await FinishStartupOnUiAsync(session, "跳过：会话代理已离线", commandId);
                 return;
@@ -8577,6 +8620,14 @@ public sealed partial class MainViewModel : ObservableObject
         if (session.StopBeforeCommand)
         {
             await FinishStartupOnUiAsync(session, "已停止", commandId);
+            return;
+        }
+
+        var calendarGeneration = calendar is not null && gateway is AgentSessionGateway calendarGateway
+            ? calendarGateway.Server.CurrentGeneration : null;
+        if (calendar is not null && calendarGeneration is null)
+        {
+            await FinishStartupOnUiAsync(session, "未获得有效代理会话", commandId);
             return;
         }
 
@@ -8683,8 +8734,18 @@ public sealed partial class MainViewModel : ObservableObject
                 await FinishStartupOnUiAsync(session, "通道已停止", commandId);
                 return;
             }
-            if (!gateway.WriteCommand(command))
+            if (calendar is not null && CalendarLaunchIssue(session, calendar, requireOnline: true) is { } lastIssue)
             {
+                await FinishStartupOnUiAsync(session, lastIssue, commandId);
+                return;
+            }
+            if (calendar is not null) calendar.MayHaveSent = true; // exception/unknown result: do not resend
+            var sent = calendar is not null
+                ? ((AgentSessionGateway)gateway).WriteConditionalCommand(command, calendarGeneration!)
+                : gateway.WriteCommand(command);
+            if (!sent)
+            {
+                if (calendar is not null) { calendar.SendFailed = true; calendar.MayHaveSent = false; }
                 FailureLog.Write("dispatch.gateway-write-failed", correlation: commandId);
                 AppendLog($"[通道：{tag}] ✗ 指令下发失败：{gateway.LastError}");
                 _ = DialogHelper.ShowMessageAsync("下发失败",
@@ -8699,6 +8760,7 @@ public sealed partial class MainViewModel : ObservableObject
             // 等代理回 ack：被明确拒收（上一轮还没跑完）就不能把界面切到"运行中"。
             if (!await ConfirmCommandAcceptedAsync(gateway, tag, command.Id))
             {
+                if (calendar is not null) { calendar.Rejected = true; calendar.MayHaveSent = false; }
                 await FinishStartupOnUiAsync(session, "代理拒收本批指令", commandId);
                 return;
             }
@@ -8730,11 +8792,11 @@ public sealed partial class MainViewModel : ObservableObject
             MirrorSessionIfActive(session);
             return;
         }
-        if (dailyOnlineOnly)
+        if (policy != ChannelLaunchPolicy.Normal)
         {
             session.SetStatusText("指令已送达，等待任务进度…");
             MirrorSessionIfActive(session);
-            AppendChannelLog(session, "编排指令已由在线代理接收；不为编排新建画面连接。");
+            AppendChannelLog(session, "编排指令已送出，等待本轮回执或任务进度；不再新建画面连接。");
             return;
         }
 
@@ -8856,13 +8918,14 @@ public sealed partial class MainViewModel : ObservableObject
     /// TCP 迁移后不再更新，绝不能拿它当判据（会把在线的代理判成离线）。</para>
     /// </summary>
     /// <returns>true = 已连上；false = 超时或用户点了停止。</returns>
-    private async Task<bool> WaitForAgentOnlineAsync(RdpChannelSession session, RdpChannel channel, string tag, int seconds)
+    private async Task<bool> WaitForAgentOnlineAsync(RdpChannelSession session, RdpChannel channel, string tag, int seconds, Func<bool>? stillCurrent = null)
     {
         var deadline = DateTimeOffset.Now.AddSeconds(seconds);
         var nextNote = DateTimeOffset.Now.AddSeconds(15);
 
         while (DateTimeOffset.Now < deadline)
         {
+            if (stillCurrent is not null && !stillCurrent()) return false;
             if (_agentSessions.IsOnline(channel))
             {
                 return true;
@@ -8884,7 +8947,7 @@ public sealed partial class MainViewModel : ObservableObject
             await Task.Delay(500);
         }
 
-        return !session.StopBeforeCommand && _agentSessions.IsOnline(channel);
+        return !session.StopBeforeCommand && (stillCurrent is null || stillCurrent()) && _agentSessions.IsOnline(channel);
     }
 
     /// <summary>

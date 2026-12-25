@@ -154,7 +154,7 @@ public sealed partial class MainViewModel
                     return;
                 }
 
-                if (!IsRunning) StartCore(plan, dailyOnlineOnly: true);
+                if (!IsRunning) StartCore(plan, ChannelLaunchPolicy.OnlineOnly);
                 else AddDailyScopes(plan);
                 var batchId = _runBatch.Id;
                 try { DailyPlans.NoteBatch(day, claim.Token, batchId); }
@@ -239,7 +239,8 @@ public sealed partial class MainViewModel
         return new(local, remote, Array.Empty<SkippedChannelPlan>());
     }
 
-    private void AddDailyScopes(ExecutionPlan plan)
+    private void AddDailyScopes(ExecutionPlan plan, ChannelLaunchPolicy policy = ChannelLaunchPolicy.OnlineOnly,
+        IReadOnlyDictionary<string, CalendarLaunchContext>? contexts = null)
     {
         RdpChannelSession? local = null;
         if (plan.LocalTasks.Count > 0) local = RegisterDailyScope(null, plan.LocalTasks.Count);
@@ -248,7 +249,7 @@ public sealed partial class MainViewModel
             if (RegisterDailyScope(entry.Channel, entry.Tasks.Count) is not null) remote.Add(entry);
         RaiseSessionsChanged();
         if (local is not null) StartLocalRun(local, plan.LocalTasks);
-        if (remote.Count > 0) _ = RunChannelsAsync(remote, dailyOnlineOnly: true);
+        if (remote.Count > 0) _ = RunChannelsAsync(remote, policy: policy, contexts: contexts);
         RaisePanelChanged();
     }
 
