@@ -1,3 +1,5 @@
+using Yomori.Models;
+
 namespace Yomori.Services;
 
 internal static class TaskLogMiniYuanYuanOutput
