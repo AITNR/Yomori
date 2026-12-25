@@ -111,6 +111,12 @@
   <ItemGroup Condition="'$(Platform)'=='x64'">
     <None Include="..\Yomori.UuFix.Native\build\Release\uu_session_fix.dll" Link="uu_session_fix.dll" CopyToOutputDirectory="PreserveNewest" Visible="false" Condition="Exists('..\Yomori.UuFix.Native\build\Release\uu_session_fix.dll')" />
   </ItemGroup>
+  <!-- TaskLogWorker：GPU 日志模型原生 worker（仅 x64；构建见 winui3/tools/task-log-worker/CMakeLists.txt）
+       Condition 是给本地开发用的：没先构建 worker 时不要连带主控编译一起失败。
+       CI 侧由 build.yml 的「构建 GPU 日志模型原生 worker」步骤保证产物存在，并单独校验打包结果。 -->
+  <ItemGroup Condition="'$(Platform)'=='x64'">
+    <None Include="..\..\tools\task-log-worker\build\Release\Yomori.TaskLogWorker.exe" Link="Yomori.TaskLogWorker.exe" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Visible="false" Condition="Exists('..\..\tools\task-log-worker\build\Release\Yomori.TaskLogWorker.exe')" />
+  </ItemGroup>
 
   <Target Name="CopyRdpRuntimeDlls" AfterTargets="Build" Condition="'$(Platform)'=='x64'">
     <ItemGroup>

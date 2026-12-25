@@ -279,6 +279,7 @@ def _verify(
             problems.append(f"{pattern}（{note}）")
 
     need("Yomori.exe", "主程序")
+    need("Yomori.TaskLogWorker.exe", "GPU 日志模型原生 worker")
     need("Yomori.dll", "主程序集")
     need("Yomori.pri", "XAML 资源索引 —— 缺了界面打不开")
     need("Yomori.runtimeconfig.json", ".NET 运行时配置")

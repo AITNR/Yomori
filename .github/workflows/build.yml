@@ -202,6 +202,31 @@ jobs:
           if (-not (Test-Path $dll)) { throw "UuFix 没有产出 uu_session_fix.dll" }
           Get-ChildItem $dst | Select-Object Name, Length
 
+      # GPU 日志模型原生 worker（TaskLogWorker）：每次现编，产物按 csproj 期望的路径放回去。
+      # 它同样用 Exists 条件，所以后面必须单独校验它确实进了输出。
+      - name: 构建 GPU 日志模型原生 worker
+        shell: pwsh
+        run: |
+          cmake -S winui3/tools/task-log-worker -B .task-log-worker-build -A x64
+          if ($LASTEXITCODE -ne 0) { throw "配置 TaskLogWorker 失败" }
+          cmake --build .task-log-worker-build --config Release
+          if ($LASTEXITCODE -ne 0) { throw "构建 TaskLogWorker 失败" }
+
+          $exe = Get-ChildItem '.task-log-worker-build' -Recurse -File -Filter 'Yomori.TaskLogWorker.exe' |
+            Where-Object { $_.FullName -match '[\\/]Release[\\/]' } |
+            Select-Object -First 1
+          if (-not $exe) { throw "TaskLogWorker 没有产出 Release/Yomori.TaskLogWorker.exe" }
+
+          $dst = 'winui3/tools/task-log-worker/build/Release'
+          New-Item -ItemType Directory -Force $dst | Out-Null
+          Copy-Item -LiteralPath $exe.FullName -Destination $dst -Force
+          $pdb = [IO.Path]::ChangeExtension($exe.FullName, '.pdb')
+          if (Test-Path -LiteralPath $pdb) { Copy-Item -LiteralPath $pdb -Destination $dst -Force }
+
+          $out = Join-Path $dst 'Yomori.TaskLogWorker.exe'
+          if (-not (Test-Path -LiteralPath $out)) { throw "TaskLogWorker 没有产出 Yomori.TaskLogWorker.exe" }
+          Get-ChildItem $dst | Select-Object Name, Length
+
       - name: 缓存 GPU 日志模型原发布资产
         uses: actions/cache@v4
         with:
@@ -534,6 +559,18 @@ jobs:
           }
           foreach ($f in $targets) {
             if (-not (Test-Path $f)) { throw "缺少 UU 修复载荷：$f" }
+          }
+          Get-ChildItem $targets | Select-Object FullName, Length
+
+      - name: 校验 GPU 日志模型原生 worker 已进产物
+        shell: pwsh
+        run: |
+          $targets = @(Join-Path $env:GITHUB_WORKSPACE 'ci-build\Yomori.TaskLogWorker.exe')
+          if ('${{ inputs.self_contained }}' -eq 'true') {
+            $targets += Join-Path $env:GITHUB_WORKSPACE 'ci-publish\Yomori.TaskLogWorker.exe'
+          }
+          foreach ($f in $targets) {
+            if (-not (Test-Path $f)) { throw "缺少 GPU 日志模型原生 worker：$f" }
           }
           Get-ChildItem $targets | Select-Object FullName, Length
 

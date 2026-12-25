@@ -38,6 +38,7 @@ internal static class TaskLogModelChecks
         Check(TaskLogModelWire.SelectLabel([0, 0, 3, 0, 0, 0]) == 2, "The progress logit was lost.");
         Reject<InvalidDataException>(() => TaskLogModelWire.SelectLabel([0, float.NaN, 1, 2, 3, 4]), "Non-finite logits");
         CheckRequestHeader();
+        CheckNativeMiniYuanYuanWire();
         CheckJudgmentContract();
         await CheckStructuredProjection();
         await CheckProjection();
@@ -203,6 +204,74 @@ internal static class TaskLogModelChecks
             "The request ID must retain its original wire encoding.");
         using var reader = new BinaryReader(complete);
         Check(reader.ReadInt32() == 3, "Reading the request ID must leave the next field intact.");
+    }
+
+    private static void CheckNativeMiniYuanYuanWire()
+    {
+        using var request = new MemoryStream();
+        using (var writer = new BinaryWriter(request, Encoding.UTF8, leaveOpen: true))
+            TaskLogMiniYuanYuanWire.WriteRequest(writer, 42, [1, 2, 3]);
+        request.Position = 0;
+        using (var reader = new BinaryReader(request, Encoding.UTF8, leaveOpen: true))
+        {
+            Check(reader.ReadInt32() == 42, "Native worker request ID changed.");
+            Check(reader.ReadInt32() == 3, "Native worker token count changed.");
+            Check(reader.ReadInt32() == 1 && reader.ReadInt32() == 2 && reader.ReadInt32() == 3,
+                "Native worker token values changed.");
+        }
+
+        using var invalid = new MemoryStream();
+        using (var writer = new BinaryWriter(invalid, Encoding.UTF8, leaveOpen: true))
+        {
+            Reject<InvalidDataException>(() => TaskLogMiniYuanYuanWire.WriteRequest(writer, 1, Array.Empty<int>()),
+                "Native worker empty request");
+            Reject<InvalidDataException>(() => TaskLogMiniYuanYuanWire.WriteRequest(writer, 0, [1]),
+                "Native worker zero request sequence");
+            Reject<InvalidDataException>(() => TaskLogMiniYuanYuanWire.WriteRequest(writer, 1, new int[769]),
+                "Native worker oversized request");
+        }
+
+        var sequence = Enumerable.Range(0, TaskLogMiniYuanYuanWire.SequenceWidth)
+            .Select(index => index * 0.5f).ToArray();
+        var keywords = Enumerable.Range(0, 6).Select(index => index + 0.25f).ToArray();
+        using var response = new MemoryStream();
+        using (var writer = new BinaryWriter(response, Encoding.UTF8, leaveOpen: true))
+        {
+            writer.Write(7);
+            writer.Write(0);
+            foreach (var value in sequence) writer.Write(value);
+            foreach (var value in keywords) writer.Write(value);
+            writer.Flush();
+        }
+        response.Position = 0;
+        using (var reader = new BinaryReader(response, Encoding.UTF8, leaveOpen: true))
+        {
+            var logits = TaskLogMiniYuanYuanWire.ReadResponse(reader, 7, 2);
+            Check(logits.Sequence.SequenceEqual(sequence) && logits.Keywords.SequenceEqual(keywords),
+                "Native worker response logits changed.");
+        }
+
+        using var wrongId = new MemoryStream();
+        using (var writer = new BinaryWriter(wrongId, Encoding.UTF8, leaveOpen: true))
+        {
+            writer.Write(8);
+            writer.Write(0);
+        }
+        wrongId.Position = 0;
+        using (var reader = new BinaryReader(wrongId, Encoding.UTF8, leaveOpen: true))
+            Reject<InvalidDataException>(() => TaskLogMiniYuanYuanWire.ReadResponse(reader, 7, 1),
+                "Native worker mismatched sequence");
+
+        using var failed = new MemoryStream();
+        using (var writer = new BinaryWriter(failed, Encoding.UTF8, leaveOpen: true))
+        {
+            writer.Write(7);
+            writer.Write(5);
+        }
+        failed.Position = 0;
+        using (var reader = new BinaryReader(failed, Encoding.UTF8, leaveOpen: true))
+            Reject<InvalidDataException>(() => TaskLogMiniYuanYuanWire.ReadResponse(reader, 7, 1),
+                "Native worker failed status");
     }
 
     private static void CheckJudgmentContract()

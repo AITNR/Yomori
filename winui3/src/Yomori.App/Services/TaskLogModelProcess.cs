@@ -12,10 +12,15 @@ internal sealed class TaskLogModelProcess : IDisposable
     private const int StopWaitMs = 2000;
     private const int ErrorDrainWaitMs = 250;
     private const string StatusPrefix = "Yomori GPU log model: ";
+    private const string NativeMiniYuanYuanBackend = "miniyuanyuan-15f-vulkan";
+    private const string NativeWorkerFileName = "Yomori.TaskLogWorker.exe";
+    private const string NativeModelDirectoryVariable = "YOMORI_TASK_LOG_MODEL_DIR";
     private readonly Process _child;
     private readonly AnonymousPipeServerStream _requests, _responses;
     private readonly string _correlation;
     private readonly int _pid;
+    private readonly TaskLogMiniYuanYuanPrompt? _nativePrompt;
+    private readonly IDisposable? _verifiedFiles;
     private readonly object _exitGate = new();
     private readonly TaskCompletionSource _stderrEnded = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private bool _stderrReading;
@@ -25,11 +30,14 @@ internal sealed class TaskLogModelProcess : IDisposable
     private int _serial;
     private int _disposed;
 
-    private TaskLogModelProcess(Process child, int pid, AnonymousPipeServerStream requests, AnonymousPipeServerStream responses, string correlation)
+    private TaskLogModelProcess(Process child, int pid, AnonymousPipeServerStream requests, AnonymousPipeServerStream responses,
+        string correlation, TaskLogMiniYuanYuanPrompt? nativePrompt = null, IDisposable? verifiedFiles = null)
     {
         (_child, _requests, _responses) = (child, requests, responses);
         _correlation = correlation;
         _pid = pid;
+        _nativePrompt = nativePrompt;
+        _verifiedFiles = verifiedFiles;
         AppDomain.CurrentDomain.ProcessExit += OnExit;
     }
 
@@ -45,6 +53,9 @@ internal sealed class TaskLogModelProcess : IDisposable
         Process? child = null;
         int? pid = null;
         TaskLogModelProcess? worker = null;
+        IDisposable? verifiedFiles = null;
+        TaskLogMiniYuanYuanPrompt? nativePrompt = null;
+        var nativeMiniYuanYuan = manifest.Backend == NativeMiniYuanYuanBackend;
         try
         {
             stop.ThrowIfCancellationRequested();
@@ -52,20 +63,54 @@ internal sealed class TaskLogModelProcess : IDisposable
             requests = new AnonymousPipeServerStream(PipeDirection.Out, HandleInheritability.Inheritable);
             stage = "log-model.worker-create-response-pipe";
             responses = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable);
+
+            if (nativeMiniYuanYuan)
+            {
+                stage = "log-model.worker-lock-files";
+                verifiedFiles = TaskLogModelPackage.LockVerifiedFiles(manifest);
+                stage = "log-model.worker-load-prompt";
+                nativePrompt = new TaskLogMiniYuanYuanPrompt(TaskLogModelPackage.DirectoryPath);
+            }
+
+            stage = "log-model.worker-cancelled-before-start";
+            stop.ThrowIfCancellationRequested();
             stage = "log-model.worker-start";
-            var exe = Path.Combine(AppContext.BaseDirectory, "Yomori.exe");
-            var start = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true,
-                RedirectStandardError = true, RedirectStandardOutput = true };
-            start.ArgumentList.Add(TaskLogModelWire.WorkerArgument);
-            start.ArgumentList.Add(requests.GetClientHandleAsString());
-            start.ArgumentList.Add(responses.GetClientHandleAsString());
-            start.ArgumentList.Add(manifest.Sha256);
+            ProcessStartInfo start;
+            if (nativeMiniYuanYuan)
+            {
+                var exe = Path.Combine(AppContext.BaseDirectory, NativeWorkerFileName);
+                if (!File.Exists(exe))
+                {
+                    stage = "log-model.worker-native-missing";
+                    throw new InvalidOperationException("Native GPU worker is missing.");
+                }
+                start = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true,
+                    RedirectStandardError = true, RedirectStandardOutput = true };
+                start.ArgumentList.Add(requests.GetClientHandleAsString());
+                start.ArgumentList.Add(responses.GetClientHandleAsString());
+                start.Environment[NativeModelDirectoryVariable] = TaskLogModelPackage.DirectoryPath;
+                start.Environment["GGML_VK_DISABLE_ASYNC"] = "1";
+                start.Environment["GGML_VK_SUBALLOCATION_BLOCK_SIZE"] = "8388608";
+                start.Environment["GGML_VK_DISABLE_COOPMAT2"] = "1";
+            }
+            else
+            {
+                var exe = Path.Combine(AppContext.BaseDirectory, "Yomori.exe");
+                start = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true,
+                    RedirectStandardError = true, RedirectStandardOutput = true };
+                start.ArgumentList.Add(TaskLogModelWire.WorkerArgument);
+                start.ArgumentList.Add(requests.GetClientHandleAsString());
+                start.ArgumentList.Add(responses.GetClientHandleAsString());
+                start.ArgumentList.Add(manifest.Sha256);
+            }
             start.Environment[TaskLogModelWire.WorkerCorrelationVariable] = correlation;
             child = (launch is null ? Process.Start(start) : launch(start)) ??
                 throw new InvalidOperationException("Could not start GPU worker.");
             stage = "log-model.worker-register-process";
             pid = child.Id;
-            worker = new TaskLogModelProcess(child, pid.Value, requests, responses, correlation);
+            worker = new TaskLogModelProcess(child, pid.Value, requests, responses, correlation, nativePrompt, verifiedFiles);
+            verifiedFiles = null;
+            nativePrompt = null;
             FailureLog.Write("log-model.worker-started", correlation: correlation, code: pid,
                 level: FailureLog.Level.Info, elapsedMs: Elapsed(startedAt));
             stage = "log-model.worker-bind-request-pipe";
@@ -130,6 +175,7 @@ internal sealed class TaskLogModelProcess : IDisposable
                 if (child is not null) StopUnregisteredWorker(child, correlation, pid);
                 DisposeResource(requests, "log-model.worker-close-request-pipe", correlation, pid);
                 DisposeResource(responses, "log-model.worker-close-response-pipe", correlation, pid);
+                DisposeResource(verifiedFiles, "log-model.worker-release-model-files", correlation, pid);
             }
             throw;
         }
@@ -174,34 +220,52 @@ internal sealed class TaskLogModelProcess : IDisposable
         CancellationToken sessionStop, CancellationToken callerCancellation)
     {
         deadline.ThrowIfCancellationRequested();
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(input);
-        if (bytes.Length > TaskLogModelWire.MaxRequestBytes)
-        {
-            FailureLog.Write("log-model.request-too-large", correlation: _correlation, code: bytes.Length);
-            return null;
-        }
         var id = _serial = _serial == int.MaxValue ? 1 : _serial + 1;
         deadline.ThrowIfCancellationRequested();
         var startedAt = Stopwatch.GetTimestamp();
         var stage = "log-model.exchange-write";
         // Windows anonymous pipes are synchronous. WaitAsync bounds the caller; terminate
         // the worker after a broken exchange instead of reusing a desynchronized pipe.
-        var exchange = Task.Run(() =>
+        Task<TaskLogModelJudgment?> exchange;
+        if (_nativePrompt is { } prompt)
         {
-            using var output = new BinaryWriter(_requests, System.Text.Encoding.UTF8, leaveOpen: true);
-            output.Write(id); output.Write(bytes.Length); output.Write(bytes); output.Flush();
-            stage = "log-model.exchange-read-sequence";
-            using var reply = new BinaryReader(_responses, System.Text.Encoding.UTF8, leaveOpen: true);
-            var replyId = reply.ReadInt32();
-            if (replyId != id)
+            var encoded = prompt.Encode(input);
+            var text = input.Text ?? string.Empty;
+            exchange = Task.Run(() =>
             {
-                stage = "log-model.exchange-invalid-sequence";
-                FailureLog.Write("log-model.response-sequence-value", correlation: _correlation, code: replyId, observations: id);
-                throw new InvalidDataException("Invalid GPU response sequence.");
+                using var output = new BinaryWriter(_requests, System.Text.Encoding.UTF8, leaveOpen: true);
+                TaskLogMiniYuanYuanWire.WriteRequest(output, id, encoded.Tokens);
+                stage = "log-model.exchange-read-native";
+                using var reply = new BinaryReader(_responses, System.Text.Encoding.UTF8, leaveOpen: true);
+                var logits = TaskLogMiniYuanYuanWire.ReadResponse(reply, id, encoded.Tokens.Length);
+                return (TaskLogModelJudgment?)TaskLogMiniYuanYuanOutput.Decode(logits.Sequence, logits.Keywords, encoded, text);
+            });
+        }
+        else
+        {
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(input);
+            if (bytes.Length > TaskLogModelWire.MaxRequestBytes)
+            {
+                FailureLog.Write("log-model.request-too-large", correlation: _correlation, code: bytes.Length);
+                return null;
             }
-            stage = "log-model.exchange-read-label";
-            return TaskLogModelWire.ReadResponsePayload(reply, input.Text ?? string.Empty);
-        });
+            exchange = Task.Run(() =>
+            {
+                using var output = new BinaryWriter(_requests, System.Text.Encoding.UTF8, leaveOpen: true);
+                output.Write(id); output.Write(bytes.Length); output.Write(bytes); output.Flush();
+                stage = "log-model.exchange-read-sequence";
+                using var reply = new BinaryReader(_responses, System.Text.Encoding.UTF8, leaveOpen: true);
+                var replyId = reply.ReadInt32();
+                if (replyId != id)
+                {
+                    stage = "log-model.exchange-invalid-sequence";
+                    FailureLog.Write("log-model.response-sequence-value", correlation: _correlation, code: replyId, observations: id);
+                    throw new InvalidDataException("Invalid GPU response sequence.");
+                }
+                stage = "log-model.exchange-read-label";
+                return (TaskLogModelJudgment?)TaskLogModelWire.ReadResponsePayload(reply, input.Text ?? string.Empty);
+            });
+        }
         try { return await exchange.WaitAsync(deadline).ConfigureAwait(false); }
         catch (Exception ex) when (IsRuntimeFailure(ex))
         {
@@ -319,6 +383,7 @@ internal sealed class TaskLogModelProcess : IDisposable
             DisposeResource(_requests, "log-model.worker-close-request-pipe", _correlation, _pid);
             DisposeResource(_responses, "log-model.worker-close-response-pipe", _correlation, _pid);
             DisposeResource(_child, "log-model.worker-dispose-process", _correlation, _pid);
+            DisposeResource(_verifiedFiles, "log-model.worker-release-model-files", _correlation, _pid);
         }
     }
 
@@ -429,5 +494,39 @@ internal static class TaskLogModelWire
         double sum = 0;
         foreach (var value in logits) sum += Math.Exp((double)value - logits[best]);
         return 1.0 / sum >= .55 ? best : 0;
+    }
+}
+
+internal readonly record struct TaskLogMiniYuanYuanLogits(float[] Sequence, float[] Keywords);
+
+internal static class TaskLogMiniYuanYuanWire
+{
+    internal const int MaxTokens = 768;
+    internal const int SequenceWidth = 16;
+    internal const int KeywordWidth = 3;
+
+    internal static void WriteRequest(BinaryWriter writer, int id, ReadOnlySpan<int> tokens)
+    {
+        if (id <= 0) throw new InvalidDataException("Invalid GPU request sequence.");
+        if (tokens.Length is < 1 or > MaxTokens) throw new InvalidDataException("Invalid native GPU token count.");
+        writer.Write(id);
+        writer.Write(tokens.Length);
+        foreach (var token in tokens) writer.Write(token);
+        writer.Flush();
+    }
+
+    internal static TaskLogMiniYuanYuanLogits ReadResponse(BinaryReader reader, int expectedId, int tokenCount)
+    {
+        if (expectedId <= 0) throw new InvalidDataException("Invalid GPU response sequence.");
+        if (tokenCount is < 1 or > MaxTokens) throw new InvalidDataException("Invalid native GPU token count.");
+        var id = reader.ReadInt32();
+        if (id != expectedId) throw new InvalidDataException("Invalid GPU response sequence.");
+        var status = reader.ReadInt32();
+        if (status != 0) throw new InvalidDataException($"Native GPU worker evaluation failed with status {status}.");
+        var sequence = new float[SequenceWidth];
+        for (var index = 0; index < sequence.Length; index++) sequence[index] = reader.ReadSingle();
+        var keywords = new float[tokenCount * KeywordWidth];
+        for (var index = 0; index < keywords.Length; index++) keywords[index] = reader.ReadSingle();
+        return new(sequence, keywords);
     }
 }
