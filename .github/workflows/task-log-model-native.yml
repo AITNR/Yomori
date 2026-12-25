@@ -38,6 +38,22 @@ jobs:
             throw 'MiniBiCross 日志模型接口源码缺失'
           }
 
+      - name: 准备 Vulkan 开发包
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install vulkan:x64-windows --clean-after-build
+          if ($LASTEXITCODE -ne 0) { throw 'Vulkan 开发包安装失败' }
+          $include = Join-Path $env:VCPKG_INSTALLATION_ROOT 'installed/x64-windows/include'
+          $library = Join-Path $env:VCPKG_INSTALLATION_ROOT 'installed/x64-windows/lib/vulkan-1.lib'
+          if (!(Test-Path -LiteralPath (Join-Path $include 'vulkan/vulkan.h') -PathType Leaf)) {
+            throw 'Vulkan 头文件缺失'
+          }
+          if (!(Test-Path -LiteralPath $library -PathType Leaf)) {
+            throw 'Vulkan 导入库缺失'
+          }
+          "VULKAN_INCLUDE_DIR=$include" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "VULKAN_LIBRARY=$library" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: 编译 Vulkan 运行时
         shell: pwsh
         run: |
@@ -50,7 +66,9 @@ jobs:
             -DLLAMA_BUILD_TESTS=OFF `
             -DLLAMA_BUILD_EXAMPLES=OFF `
             -DLLAMA_BUILD_SERVER=OFF `
-            -DLLAMA_TOOLS_INSTALL=ON
+            -DLLAMA_TOOLS_INSTALL=ON `
+            -DVulkan_INCLUDE_DIR="$env:VULKAN_INCLUDE_DIR" `
+            -DVulkan_LIBRARY="$env:VULKAN_LIBRARY"
           if ($LASTEXITCODE -ne 0) { throw 'CMake 配置失败' }
           cmake --build llama-build --config Release --target minibicross-tasklog --parallel
           if ($LASTEXITCODE -ne 0) { throw 'MiniBiCross 日志模型接口编译失败' }
