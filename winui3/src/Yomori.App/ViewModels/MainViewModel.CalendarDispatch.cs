@@ -136,7 +136,7 @@ public sealed partial class MainViewModel
     }
 
     internal async Task<string> StartCalendarSlotAsync(DateOnly day, string slotId, long expectedRevision,
-        string? channelId = null, bool automatic = false)
+        string? channelId = null, bool automatic = false, Func<bool>? stillCurrent = null)
     {
         if (Interlocked.CompareExchange(ref _calendarStartGate, 1, 0) != 0)
             return "当前正在启动一个日历时段，请稍后再试。";
@@ -172,6 +172,11 @@ public sealed partial class MainViewModel
             var result = "没有启动。";
             await RunOnUiThreadAsync(() =>
             {
+                if (stillCurrent is not null && !stillCurrent())
+                {
+                    result = "页面、日期或草稿已变化，未派发。请核对后重试。";
+                    return;
+                }
                 result = CompleteCalendarStart(day, normalizedSlotId, expectedRevision, channelId,
                     automatic, checkedTargets);
             });

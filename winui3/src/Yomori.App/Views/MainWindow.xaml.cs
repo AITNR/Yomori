@@ -239,9 +239,12 @@ public sealed partial class MainWindow : Window
         GlassEffectSettings.LevelChanged += OnGlassLevelChanged;
         InitializeNavPane();
         RootGrid.SizeChanged += OnRootGridSizeChanged;
-        HeaderBarHost.Loaded += (_, _) => RefreshTitleBarPassthroughRegions();
+        HeaderBarHost.Loaded += (_, _) => UpdateHeaderSpace();
         HeaderCenterCapsule.SizeChanged += (_, _) => RefreshTitleBarPassthroughRegions();
-        HeaderRightCluster.SizeChanged += (_, _) => RefreshTitleBarPassthroughRegions();
+        HeaderBarHost.SizeChanged += (_, _) => UpdateHeaderSpace();
+        HeaderRightCluster.SizeChanged += (_, _) => UpdateHeaderSpace();
+        HeaderBrand.SizeChanged += (_, _) => UpdateHeaderSpace();
+        HeaderSubpageRunGroup.SizeChanged += (_, _) => UpdateHeaderSpace();
 
         // 启动时异步解码唯一一张跨窗壁纸（限宽 1366px，无多图缓存）
         _ = UpdateWindowWallpaperAsync(DispatcherQueue, (VM.Config.HomeBannerPath ?? string.Empty).Trim(), persistSelection: false);
@@ -498,14 +501,18 @@ public sealed partial class MainWindow : Window
 
     private void SyncHeaderRunVisibility()
     {
-        // 编排页的运行必须经过当天预检。普通任务的快切和开始不代表正在编辑的安排。
-        var home = string.IsNullOrEmpty(_currentTag) || string.Equals(_currentTag, "home", StringComparison.Ordinal);
+        var home = string.IsNullOrEmpty(_currentTag) || _currentTag == "home";
         var active = VM.IsRunning || VM.CanStop || VM.Config.ShutdownAfterDone;
-        HeaderCenterCapsule.Visibility = IsPlanPage && !active ? Visibility.Collapsed : Visibility.Visible;
-        HeaderSubpageRunGroup.Visibility = (!home && !IsPlanPage) || active ? Visibility.Visible : Visibility.Collapsed;
-        CurrentChannelButton.Visibility = IsPlanPage ? Visibility.Collapsed : Visibility.Visible;
-        HeaderStartLabel.Text = _currentTag == "tasks" ? "运行旧队列" : VM.CalendarModeActive ? "今日安排" : "开始";
-        StartButton.Visibility = IsPlanPage || VM.IsRunning ? Visibility.Collapsed : Visibility.Visible;
+        HeaderSubpageRunGroup.Visibility = !home || active ? Visibility.Visible : Visibility.Collapsed;
+        var label = HeaderStartCaption;
+        if (HeaderStartLabel.Text != label)
+        {
+            HeaderStartLabel.Text = label;
+            AutomationProperties.SetName(StartButton, label);
+            ToolTipService.SetToolTip(StartButton, HeaderStartsCalendar ? "直接启动今日日历任务" : label);
+        }
+        StartButton.Visibility = VM.IsRunning || VM.CanStop || _stopPending ? Visibility.Collapsed : Visibility.Visible;
+        StartButton.IsEnabled = VM.CanStart && !_headerStarting && !_stopPending;
     }
 
     private void UpdateTitleBarCaptionColors(bool dark)
@@ -1939,7 +1946,7 @@ public sealed partial class MainWindow : Window
 
     private void UpdateCurrentChannelButton()
     {
-        if (CurrentChannelButton is null)
+        if (CurrentChannelButton is null || CurrentChannelLabel is null)
         {
             return;
         }
@@ -1962,7 +1969,6 @@ public sealed partial class MainWindow : Window
             }
         }
 
-        CurrentChannelButton.Visibility = IsPlanPage ? Visibility.Collapsed : Visibility.Visible;
         var owner = (VM.ScopeOwnerText ?? string.Empty).Trim();
         string label;
         if (VM.Channels.Count == 0 && string.IsNullOrEmpty(owner))
@@ -1974,13 +1980,15 @@ public sealed partial class MainWindow : Window
             var primaryName = !string.IsNullOrEmpty(owner)
                 ? owner
                 : VM.Channels.FirstOrDefault()?.DisplayName ?? "本机通道";
-            var enabledCount = VM.Config.Tasks.Count(t => t.Enabled && !t.IsFinishTask);
-            label = enabledCount > 0 ? $"{primaryName} · {enabledCount} 项日常" : $"{primaryName} · 通道就绪";
+            var enabledCount = IsPlanPage ? 0 : VM.Config.Tasks.Count(t => t.Enabled && !t.IsFinishTask);
+            label = IsPlanPage ? primaryName : enabledCount > 0 ? $"{primaryName} · {enabledCount} 项日常" : $"{primaryName} · 通道就绪";
         }
 
-        if (!string.Equals(CurrentChannelButton.Content as string, label, StringComparison.Ordinal))
+        if (!string.Equals(CurrentChannelLabel.Text, label, StringComparison.Ordinal))
         {
-            CurrentChannelButton.Content = label;
+            CurrentChannelLabel.Text = label;
+            AutomationProperties.SetName(CurrentChannelButton, label);
+            ToolTipService.SetToolTip(CurrentChannelButton, $"{label}：切换当前通道或直达实时画面");
         }
     }
 
@@ -1999,7 +2007,8 @@ public sealed partial class MainWindow : Window
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var title = scope.TaskCount == 0 ? scope.Name : $"{scope.Name}（{scope.TaskCount} 项）";
+            var title = IsPlanPage ? scope.Name + "（进入旧版任务）"
+                : scope.TaskCount == 0 ? scope.Name : $"{scope.Name}（{scope.TaskCount} 项）";
             var select = new Button
             {
                 Content = new TextBlock { Text = title, TextTrimming = TextTrimming.CharacterEllipsis },
@@ -2076,7 +2085,9 @@ public sealed partial class MainWindow : Window
                 AutomationProperties.SetName(action, $"{label} {scope.Name}");
                 action.Tag = state.Action;
             }
-            action.IsEnabled = state.CanAct && (state.Action != ChannelRunAction.Start || scope.Enabled);
+            var hiddenStart = IsPlanPage && state.Action == ChannelRunAction.Start;
+            action.Visibility = hiddenStart ? Visibility.Collapsed : Visibility.Visible;
+            action.IsEnabled = !hiddenStart && state.CanAct && (state.Action != ChannelRunAction.Start || scope.Enabled);
             stop.Visibility = state.ShowStop ? Visibility.Visible : Visibility.Collapsed;
             stop.IsEnabled = state.CanStop;
         }
@@ -3127,6 +3138,7 @@ public sealed partial class MainWindow : Window
 
     private async Task SwitchWorkspaceAsync(Views.TaskWorkspacePage workspace, string tag)
     {
+        if (CurrentChannelFlyout?.IsOpen == true) CurrentChannelFlyout.Hide();
         _scriptSettingsTransitionActive = true;
         try
         {
@@ -3165,6 +3177,7 @@ public sealed partial class MainWindow : Window
 
     private void NavigateToCore(string tag, bool animate)
     {
+        if (CurrentChannelFlyout?.IsOpen == true) CurrentChannelFlyout.Hide();
         var returningHome = ContentFrame.Content is not null and not Views.HomePage;
         _homeEntrance.Stop();
         CancelChannelPageEntrance();
@@ -3416,6 +3429,16 @@ public sealed partial class MainWindow : Window
 
     private void OnStartClicked(object sender, RoutedEventArgs e)
     {
+        if (_headerStarting || _stopPending || _scriptSettingsTransitionActive || !VM.CanStart) return;
+        // A timer or navigation may have changed the mode since the last painted caption.
+        // Never reinterpret a visible calendar click as permission to start the legacy queue.
+        if (HeaderStartLabel.Text != HeaderStartCaption) { SyncHeaderRunVisibility(); return; }
+        if (HeaderStartsCalendar)
+        {
+            _ = StartTodayFromHeaderAsync();
+            return;
+        }
+
         if (TryGetScriptSettingsDraftTasksPage(out var tasksPage))
         {
             _ = StartAfterSavingScriptSettingsAsync(tasksPage!);

@@ -38,6 +38,10 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
 
     internal static bool Supports(string tag) => tag is LibraryTag;
     internal TaskConfig? Draft => _library?.Draft;
+    internal bool HeaderStartAvailable => IsLoaded && _ready && !_busy && !_form.LibraryBusy;
+    // An open editor is a navigation guard, not necessarily a dirty draft after saving.
+    internal bool HeaderDraftSaved => HeaderStartAvailable && !_calendar.IsDirty && !_library.IsNew &&
+        !_library.IsDirty && !_form.PendingLibraryInput;
 
     public TaskWorkspacePage()
     {

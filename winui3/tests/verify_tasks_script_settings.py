@@ -1154,7 +1154,46 @@ def test_legacy_tasks_stay_visible_and_guarded() -> None:
             "the task library must not keep MAS-only menus or filters")
 
 
+def test_header_calendar_start() -> None:
+    window = read_text(VIEWS / "MainWindow.xaml.cs")
+    header = read_text(VIEWS / "MainWindow.CalendarHeader.cs")
+    route = method_code(window, "OnStartClicked")
+    require_in_order(route, "HeaderStartLabel.Text != HeaderStartCaption", "if (HeaderStartsCalendar)",
+                     "StartTodayFromHeaderAsync();", "return;", "VM.StartLegacyTasks();", where="calendar click isolation")
+    start = method_code(header, "StartTodayFromHeaderAsync")
+    require_in_order(start, "_headerStarting = true", "HeaderSelection(today)", "GuardScriptSettingsSaveAsync",
+                     "VM.CalendarPlans.Read()", "planner.HeaderRevision == doc.Revision", "if (!StillCurrent())",
+                     "CalendarHeaderTarget.Choose", "PreviewCalendarSlotStart", "VM.StartCalendarSlotAsync",
+                     "channelId: null", "automatic: false", "stillCurrent: StillCurrent", "finally", "_headerStarting = false",
+                     where="guarded header dispatch")
+    for token in ("NavigateTo(", "ShowToday(", "VM.Start()", "ShowAsync(", "StartLegacyTasks("):
+        require(token not in start, f"header cannot fall back to navigation, dialog or legacy path: {token}")
+    vm = read_text(APP / "ViewModels/MainViewModel.CalendarDispatch.cs")
+    require_in_order(method_code(vm, "StartCalendarSlotAsync"), "Task.WhenAll", "RunOnUiThreadAsync",
+                     "!stillCurrent()", "CompleteCalendarStart", where="recheck intent after remote preflight")
+    require_in_order(method_code(vm, "CompleteCalendarStart"), "ValidateCalendarStart", "TryClaimMany",
+                     where="validate date and revision before claiming a channel")
+
+
+def test_plan_header_and_flyout() -> None:
+    window = read_text(VIEWS / "MainWindow.xaml.cs")
+    guard = read_text(VIEWS / "MainWindow.ScriptSettings.cs")
+    require("HeaderCenterCapsule.Visibility =" not in window and "CurrentChannelButton.Visibility =" not in window,
+            "navigation or periodic refresh must not hide the plan-page channel switch")
+    require("!home || active" in method_code(window, "SyncHeaderRunVisibility"),
+            "subpages retain header controls when idle")
+    require_in_order(method_code(window, "RefreshChannelFlyoutControls"), "GetChannelRunControls",
+                     "IsPlanPage && state.Action == ChannelRunAction.Start", "action.Visibility", "action.IsEnabled",
+                     where="flyout live state")
+    require_in_order(method_code(guard, "BeginCurrentChannelFlyoutAction"), "GetChannelRunControls",
+                     "ToggleScopePause", "if (IsPlanPage) return;", "RunScopeStartAsync", where="stale action click")
+    require("CurrentChannelFlyout.Hide();" in method_code(window, "NavigateToCore"),
+            "close the previous page's menu on navigation")
+
+
 TESTS = (
+    ("direct header start guards drafts, revision and intent", test_header_calendar_start),
+    ("plan-page capsule and stale flyout controls", test_plan_header_and_flyout),
     ("legacy MAS tasks stay visible but guarded across the UI", test_legacy_tasks_stay_visible_and_guarded),
     ("restored page reuses ITaskDraftPage for navigation, close and start", test_restored_orchestration_draft_guards),
     ("workspace mode refresh and occupied-channel preview", test_workspace_mode_refresh_and_claim_preview),

@@ -15,6 +15,11 @@ namespace Yomori.Views;
 
 public sealed partial class DailyOrchestrationPage
 {
+    internal bool HeaderStartAvailable => IsLoaded && _ready && !_busy && !_conflict && _editor is not null;
+    internal long HeaderRevision => _document.Revision;
+    internal (string Rule, DateOnly Day, string? Slot) HeaderSelection(DateOnly today) =>
+        (RuleKey, _day, Single && _day == today ? CurrentSlots().ElementAtOrDefault(_slotIndex)?.Id ?? "" : null);
+
     private List<CalendarSlot> CurrentSlots() => _editor?.Slots(RuleKey) ?? new List<CalendarSlot>();
 
     private void ClampSlotIndex()

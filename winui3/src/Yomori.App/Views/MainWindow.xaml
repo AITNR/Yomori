@@ -62,7 +62,7 @@
             <Grid x:Name="AppTitleBar" Background="Transparent" />
 
             <!-- 左侧：悬浮品牌徽标（不拦截拖拽） -->
-            <Border HorizontalAlignment="Left"
+            <Border x:Name="HeaderBrand" HorizontalAlignment="Left"
                     VerticalAlignment="Center"
                     Margin="12,0,0,0"
                     Padding="9,5,12,5"
@@ -95,7 +95,11 @@
                     Background="{ThemeResource YomoriGlassHudBrush}"
                     BorderBrush="{ThemeResource YomoriGlassBorderBrush}"
                     BorderThickness="1">
-                <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                <Grid ColumnSpacing="4" VerticalAlignment="Center">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
                     <!-- 通道/游戏范围快切下拉 -->
                     <DropDownButton x:Name="CurrentChannelButton"
                                     Height="28"
@@ -106,6 +110,7 @@
                                     FontSize="12.5"
                                     FontWeight="Medium"
                                     ToolTipService.ToolTip="切换当前通道或直达实时画面">
+                        <TextBlock x:Name="CurrentChannelLabel" TextTrimming="CharacterEllipsis" />
                         <DropDownButton.Flyout>
                             <Flyout x:Name="CurrentChannelFlyout"
                                     Opening="OnCurrentChannelFlyoutOpening"
@@ -119,7 +124,7 @@
                     </DropDownButton>
 
                     <!-- 子页面迷你执行胶囊（主舞台空闲时隐藏，交给左下角 Collapse 巨型主按钮） -->
-                    <StackPanel x:Name="HeaderSubpageRunGroup"
+                    <StackPanel x:Name="HeaderSubpageRunGroup" Grid.Column="1"
                                 Orientation="Horizontal"
                                 Spacing="4"
                                 Visibility="Collapsed"
@@ -132,7 +137,6 @@
                                 Padding="12,0"
                                 CornerRadius="14"
                                 Style="{StaticResource AccentButtonStyle}"
-                                IsEnabled="{x:Bind VM.CanStart, Mode=OneWay}"
                                 Click="OnStartClicked">
                             <StackPanel Orientation="Horizontal" Spacing="5">
                                 <FontIcon Glyph="&#xE768;" FontSize="10" />
@@ -200,7 +204,7 @@
                             </StackPanel>
                         </Button>
                     </StackPanel>
-                </StackPanel>
+                </Grid>
             </Border>
 
             <!-- 右侧：避开系统最小化/最大化/关闭区（预留 146px），悬浮换壁纸、实时态势、通知铃铛与显式设置入口 -->

@@ -223,6 +223,8 @@ public sealed partial class MainWindow
             return;
         }
 
+        if (IsPlanPage) return; // 动作可能已由暂停变回开始，不能意外启动旧队列。
+
         if (TryGetScriptSettingsDraftTasksPage(out var tasksPage))
         {
             _ = StartScopeAfterSavingScriptSettingsAsync(scopeId, tasksPage!);
@@ -239,7 +241,7 @@ public sealed partial class MainWindow
             return;
         }
 
-        await RunScopeStartAsync(scopeId);
+        if (!IsPlanPage && ReferenceEquals(ContentFrame.Content, tasksPage)) await RunScopeStartAsync(scopeId);
     }
 
     private async Task RunScopeStartAsync(string scopeId)

@@ -1303,4 +1303,29 @@ var claimedAt = new DateTimeOffset(2026, 12, 28, 8, 0, 0, TimeSpan.FromHours(8))
     }
 }
 
+// Header targeting is read-only. Readiness includes claim history from the dispatch preview.
+{
+    var date = new DateOnly(2026, 12, 25);
+    var eligible = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "late", "early", "manual" };
+    var doc = new CalendarDocument { Daily = new() { Slot("late", "21:00"), Slot("early", "08:00"), Slot("manual") } };
+    string? Pick(string? selection = null) => CalendarHeaderTarget.Choose(doc, date, selection,
+        s => (eligible.Contains(s.Id) ? 1 : 0, "模拟已派发或未就绪")).Slot?.Id;
+    Check(Pick("late") == "late", "今日指定日期使用选中时段而不是手动默认值");
+    Check(Pick("missing") is null && Pick("") is null, "选中时段失效不得改派其他时段");
+    Check(Pick() == "manual", "其他页面优先手动时段，不取列表第一项");
+    eligible.Remove("manual");
+    Check(Pick() is null, "手动时段无可派发通道，不能推进到定时时段");
+    doc.Daily.RemoveAt(2);
+    Check(Pick() == "early", "没有手动时段时按时钟顺序取首个就绪时段");
+    eligible.Remove("early");
+    Check(Pick() == "late" && Pick("early") is null, "默认跳过已派发时段，显式选择不跳转");
+    eligible.Clear();
+    Check(Pick() is null, "全部派发后重复点击不启动");
+    doc.Daily.Add(Slot("LATE"));
+    eligible.Add("late");
+    Check(Pick("late") is null, "大小写重复时段 ID 不可调度");
+    doc.Days["2026-12-25"] = new();
+    Check(Pick() is null, "显式休息日不得退回每日模板");
+}
+
 Console.WriteLine($"全部通过：{assertions} 项回归检查");
