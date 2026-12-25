@@ -957,17 +957,25 @@ namespace Yomori.Services
             return System.Text.Encoding.UTF8.GetString(buf, 0, len);
         }
 
+        internal event Action? InputStarting;
+
         /// <summary>注入鼠标事件（flags 取 YcnPtrFlags）。</summary>
         public bool SendMouse(uint flags, ushort x, ushort y)
-            => CheckNativeEnqueue(RdpNativeInterop.ycn_rdp_send_mouse(_session, flags, x, y), _mouseEnqueue) == 0;
+        {
+            InputStarting?.Invoke();
+            return CheckNativeEnqueue(RdpNativeInterop.ycn_rdp_send_mouse(_session, flags, x, y), _mouseEnqueue) == 0;
+        }
 
         /// <summary>注入键盘事件（VSC 扫描码；扩展键如方向键/Right Ctrl 传 extended=true）。</summary>
         public bool SendKey(bool down, bool extended, ushort scancode) => SendKeyRc(down, extended, scancode) == 0;
 
         /// <summary>注入键盘事件并返回原生返回码（诊断用）。</summary>
         public int SendKeyRc(bool down, bool extended, ushort scancode)
-            => CheckNativeEnqueue(RdpNativeInterop.ycn_rdp_send_key(_session, down ? 1 : 0, extended ? 1 : 0, scancode),
+        {
+            InputStarting?.Invoke();
+            return CheckNativeEnqueue(RdpNativeInterop.ycn_rdp_send_key(_session, down ? 1 : 0, extended ? 1 : 0, scancode),
                 down ? _keyDownEnqueue : _keyUpEnqueue);
+        }
 
         /// <summary>
         /// 把本机键盘 toggle 状态（NumLock/CapsLock/ScrollLock）同步给服务器。

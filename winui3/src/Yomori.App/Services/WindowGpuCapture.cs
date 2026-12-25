@@ -1,0 +1,145 @@
+using System.Drawing;
+using System.Globalization;
+using System.Text.Json;
+using Yomori.Models;
+
+namespace Yomori.Services;
+
+internal sealed record CodexTarget(string Channel, string Name, string Host, string User, RdpEmbeddedClient Client,
+    int NativeSession, DirectGpuBridge Bridge, long Luid, AgentSessionServer Server, string Generation, int Epoch, int WindowsSession)
+{
+    internal bool Current => Client.State == RdpClientState.Connected && Client.Session == NativeSession &&
+        ReferenceEquals(Client.DirectBridge, Bridge) && Bridge.IsGpuActive && Bridge.PreferredAdapterLuid == Luid && Luid != 0 &&
+        Server.CurrentWindowsSession(Generation) == WindowsSession && Server.CaptureEpoch(Generation) == Epoch;
+
+    internal void Verify()
+    {
+        if (!Current || RdpSessionService.FindSession(User) is not { IsActive: true } session || session.Id != WindowsSession || !Current)
+            throw new CodexFailure("通道连接、账户或显存源已变化，请重新选窗。");
+    }
+}
+
+internal sealed record CodexWindow(CodexTarget Target, string Exe, string Reference, string Label, long ListedAt)
+{
+    // Agent references last 30 s. Leave room for capability checks and the capture gate.
+    internal bool ReferenceExpired => Environment.TickCount64 - ListedAt >= 27_000;
+    public override string ToString() => Label;
+}
+
+// An observe-only GPU slot, not an MCP subscription. Lives from local preview to end of consent.
+internal sealed class WindowGpuCapture : IDisposable
+{
+    internal static readonly SemaphoreSlim Limit = new(8, 8);
+    internal readonly CodexWindow Window;
+    private readonly DirectFrameSlot _slot;
+    private readonly string _binding;
+    private long _last;
+    private long _lastReadStarted;
+    // The agent retires an idle v2 binding after 35 s. Never renew it by silently selecting another window.
+    internal bool Expired => _last > 0 && Environment.TickCount64 - _lastReadStarted >= 30_000;
+    private int _disposed;
+
+    private WindowGpuCapture(CodexWindow window, McpReplyFrame info)
+    {
+        Window = window;
+        _binding = info.WindowBinding!;
+        var t = window.Target;
+        _slot = new DirectFrameSlot(t.Luid, info.Width, info.Height, t.User, "png", null, t.Channel);
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { _slot.Dispose(); } finally { Limit.Release(); }
+    }
+
+    private static async Task<McpReplyFrame> QueryAsync(CodexTarget target, McpCallFrame call, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        target.Verify();
+        var (reply, _, _) = await target.Server.CaptureGpuAsync(call, target.Generation, ct, target.Epoch,
+            drainObservation: call.Op is "gpu_v2_info" or "gpu_v2_png").ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        target.Verify();
+        return reply;
+    }
+
+    internal static async Task<List<CodexWindow>> ListAsync(CodexTarget target, CancellationToken ct)
+    {
+        // Metadata only. Unlike windows_list, fullscreen_inspect supplies the exe for each explicit window_ref.
+        long listedAt = Environment.TickCount64;
+        var reply = await QueryAsync(target, new McpCallFrame { Op = "fullscreen_inspect" }, ct).ConfigureAwait(false);
+        using var doc = JsonDocument.Parse(reply.Data);
+        var rows = new List<CodexWindow>();
+        foreach (var item in doc.RootElement.GetProperty("windows").EnumerateArray())
+        {
+            string? exe = CodexRpc.Text(item, "process_exe"), reference = CodexRpc.Text(item, "window_ref");
+            if (exe is not { Length: >= 5 and <= 255 } || !exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+                exe.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || reference == null || !WindowActivation.Token(reference) ||
+                !item.GetProperty("visible").GetBoolean()) continue;
+            var r = item.GetProperty("client_bounds");
+            int w = checked(r[2].GetInt32() - r[0].GetInt32()), h = checked(r[3].GetInt32() - r[1].GetInt32());
+            if (!DirectFrameLayout.SupportsSize(w, h)) continue;
+            string state = item.GetProperty("foreground").GetBoolean() ? " · 前台" : "";
+            rows.Add(new(target, exe, reference, $"{rows.Count + 1}. {exe} · {w}×{h}{state}", listedAt));
+        }
+        return rows;
+    }
+
+    internal static async Task<WindowGpuCapture> OpenAsync(CodexWindow window, CancellationToken ct)
+    {
+        if (!WindowActivation.Token(window.Reference)) throw new CodexFailure("需要重新选择窗口。");
+        if (!await Limit.WaitAsync(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false)) throw new CodexFailure("显存取帧繁忙。");
+        try
+        {
+            var t = window.Target;
+            var capability = await QueryAsync(t, new McpCallFrame { Op = "window_v2_capabilities" }, ct).ConfigureAwait(false);
+            if (capability.Data != "window_v2") throw new CodexFailure("请更新通道代理并重连。");
+            if (window.ReferenceExpired) throw new CodexFailure("窗口列表已过期，请刷新后重新选窗。");
+            var info = await QueryAsync(t, new McpCallFrame { Op = "gpu_v2_info", Button = "observe", ProcessExe = window.Exe,
+                Text = window.Reference, Key = t.Luid.ToString(CultureInfo.InvariantCulture) }, ct).ConfigureAwait(false);
+            FrameReplyValidation.CheckProbe(info, t.Luid, true, 0, 0);
+            return new(window, info);
+        }
+        catch
+        {
+            Limit.Release();
+            if (!ct.IsCancellationRequested) FailureLog.Write("codex.window-slot-open", level: FailureLog.Level.Warning);
+            throw;
+        }
+    }
+
+    // The owner serializes reads and waits for cancellation to settle before disposing the slot.
+    internal async Task<CodexFrame> ReadAsync(CancellationToken ct)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        if (Expired) throw new CodexFailure("窗口预览已过期，请刷新窗口并重新预览。");
+        _lastReadStarted = Environment.TickCount64;
+        var t = Window.Target;
+        var layout = _slot.Layout;
+        var reply = await QueryAsync(t, new McpCallFrame { Op = "gpu_v2_png", Key = _binding, Text = _slot.Target,
+            ProcessExe = Window.Exe, Width = layout.Width, Height = layout.Height }, ct).ConfigureAwait(false);
+        FrameReplyValidation.CheckCapture(reply, layout.Width, layout.Height, _last, _binding, false);
+        FrameReplyValidation.CheckAge(reply, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        int maxWidth = Math.Min(1280, 1280 * layout.Width / layout.Height);
+        if (maxWidth < 1) throw new CodexFailure("窗口比例异常。");
+        var (width, height) = layout.Scaled(maxWidth);
+        string data = _slot.Deliver(reply.FrameSeq, maxWidth);
+        using (var stream = new MemoryStream(Convert.FromBase64String(data)))
+        using (var image = new Bitmap(stream))
+        using (var thumb = new Bitmap(image, 32, 32))
+        {
+            bool visible = false;
+            for (int y = 0; !visible && y < 32; y++)
+                for (int x = 0; x < 32; x++)
+                    if (thumb.GetPixel(x, y).GetBrightness() > .03f) { visible = true; break; }
+            if (!visible || image.Width != width || image.Height != height || height > 1280)
+                throw new CodexFailure("窗口画面全黑或尺寸异常，已停止。");
+        }
+        t.Verify();
+        FrameReplyValidation.CheckAge(reply, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        ct.ThrowIfCancellationRequested();
+        _last = reply.FrameSeq;
+        return new(data, width, height, layout.Width, layout.Height, reply.CapturedAtMs);
+    }
+}

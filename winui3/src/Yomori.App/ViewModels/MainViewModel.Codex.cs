@@ -1,0 +1,49 @@
+using System.Diagnostics;
+using Yomori.Models;
+using Yomori.Services;
+
+namespace Yomori.ViewModels;
+
+public sealed partial class MainViewModel
+{
+    internal CodexSessionCoordinator CodexSessions { get; } = new();
+
+    private static CodexObservationGuard.Target SharingTarget(RdpChannel channel) =>
+        new(channel.Id, RdpTargets.IsLocal(channel.Host) ? BareUserName(channel.User) : "");
+
+    private static IDisposable BeforeChannelWork(IEnumerable<RdpChannel> channels) =>
+        CodexObservationGuard.BeginWrite(channels.Select(SharingTarget).ToArray());
+
+    internal static CodexObservationGuard.Target SharingTarget(string id, string user, bool local, AgentSessionServer server) =>
+        new(id, local ? BareUserName(user) : "", local ? server.CurrentWindowsSession(server.CurrentGeneration) : null, server);
+
+    // UI thread only. Never create a new agent connection to satisfy a stale authorization.
+    internal CodexTarget? CodexTargetFor(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id) || Environment.GetEnvironmentVariable("YOMORI_SKYDIVE_PROBE") == "1" ||
+            !IsDirectGpuMode || IsSurfacePoppedOut(id) || ActiveRunForScope(id) != null ||
+            RelativeMouseController.Instance.IsActiveFor(id)) return null;
+        var channels = Config.Rdp.Channels.Where(c => c != null && string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+        if (channels.Length != 1) return null;
+        var channel = channels[0];
+        if (!channel.Enabled || !channel.IsConfigured || !RdpTargets.IsLocal(channel.Host) || _agentSessions.IsBusyForDailyPlan(channel) ||
+            GetSurfaceClient(id) is not { State: RdpClientState.Connected, Session: > 0, DirectBridge: DirectGpuBridge bridge } client ||
+            !bridge.IsGpuActive || bridge.PreferredAdapterLuid == 0 || FindExistingAgentServer(channel) is not { } server ||
+            server.CurrentGeneration is not string generation || server.CurrentWindowsSession(generation) is not int session ||
+            server.CaptureEpoch(generation) is not int epoch) return null;
+        using var host = Process.GetCurrentProcess();
+        if (session == host.SessionId) return null;
+        var key = SharingTarget(id, channel.User, true, server);
+        if (_sessions.Any(run => !run.CompletionReported && run.Channel is { } actual && key.Matches(SharingTarget(actual)))) return null;
+        foreach (var alias in Config.Rdp.Channels)
+        {
+            if (alias == null || ReferenceEquals(alias, channel) || !RdpTargets.IsLocal(alias.Host)) continue;
+            var other = FindExistingAgentServer(alias);
+            if ((key.Matches(SharingTarget(alias)) || other?.MatchesWindowSession((uint)session) == true) &&
+                (ActiveRunForScope(alias.Id) != null || _agentSessions.IsBusyForDailyPlan(alias) || IsSurfacePoppedOut(alias.Id) ||
+                 RelativeMouseController.Instance.IsActiveFor(alias.Id) || GetSurfaceClient(alias.Id) is { } otherClient && !ReferenceEquals(otherClient, client))) return null;
+        }
+        return new(id, channel.DisplayName, channel.Host, channel.User, client, client.Session, bridge, bridge.PreferredAdapterLuid,
+            server, generation, epoch, session);
+    }
+}

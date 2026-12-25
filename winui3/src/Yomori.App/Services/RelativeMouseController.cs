@@ -143,6 +143,7 @@ internal sealed class RelativeMouseController : IDisposable
             Exit(null);
         }
 
+        using var sharing = CodexObservationGuard.BeginWrite(new CodexObservationGuard.Target(channelId, "", Server: server));
         beforeEnter?.Invoke();
 
         _dispatcher = dispatcher;
