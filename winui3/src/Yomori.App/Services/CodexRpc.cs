@@ -34,7 +34,11 @@ internal sealed class CodexRpc : IDisposable
     private async Task DrainAsync(Stream stream)
     {
         try { await stream.CopyToAsync(Stream.Null, _stop.Token).ConfigureAwait(false); }
-        catch { Dispose(); }
+        catch
+        {
+            if (!_stop.IsCancellationRequested) FailureLog.Write("codex.stderr-closed", level: FailureLog.Level.Warning);
+            Dispose();
+        }
     }
 
     internal static string? Text(JsonElement obj, string key) =>
@@ -65,7 +69,10 @@ internal sealed class CodexRpc : IDisposable
                 }
             }
         }
-        catch { /* Malformed, oversized or interrupted stream: fail all pending operations. */ }
+        catch
+        {
+            if (!_stop.IsCancellationRequested) FailureLog.Write("codex.rpc-invalid-or-interrupted");
+        }
         finally { Dispose(); }
     }
 
@@ -132,7 +139,12 @@ internal sealed class CodexRpc : IDisposable
             await _output.WriteAsync(new byte[] { 10 }.AsMemory(), ct).ConfigureAwait(false);
             await _output.FlushAsync(ct).ConfigureAwait(false);
         }
-        catch { Dispose(); throw; } // A partially written JSON line is never retried.
+        catch
+        {
+            if (!ct.IsCancellationRequested) FailureLog.Write("codex.rpc-send");
+            Dispose(); // Never retry a partially written JSON line.
+            throw;
+        }
         finally { _writes.Release(); }
     }
 
@@ -142,9 +154,10 @@ internal sealed class CodexRpc : IDisposable
         _stop.Cancel();
         _events.Writer.TryComplete();
         foreach (var pending in _pending.Values) pending.TrySetCanceled();
-        try { if (_process is { HasExited: false }) _process.Kill(entireProcessTree: true); } catch { }
-        try { _output.Dispose(); } catch { }
-        try { _input.Dispose(); } catch { }
+        try { if (_process is { HasExited: false }) _process.Kill(entireProcessTree: true); }
+        catch { FailureLog.Write("codex.stop-process"); }
+        try { _output.Dispose(); } catch { FailureLog.Write("codex.close-stdin"); }
+        try { _input.Dispose(); } catch { FailureLog.Write("codex.close-stdout"); }
         _process?.Dispose();
     }
 }

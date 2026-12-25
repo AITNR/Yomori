@@ -93,7 +93,12 @@ internal sealed class WindowGpuCapture : IDisposable
             FrameReplyValidation.CheckProbe(info, t.Luid, true, 0, 0);
             return new(window, info);
         }
-        catch { Limit.Release(); throw; }
+        catch
+        {
+            Limit.Release();
+            if (!ct.IsCancellationRequested) FailureLog.Write("codex.window-slot-open", level: FailureLog.Level.Warning);
+            throw;
+        }
     }
 
     // The owner serializes reads and waits for cancellation to settle before disposing the slot.

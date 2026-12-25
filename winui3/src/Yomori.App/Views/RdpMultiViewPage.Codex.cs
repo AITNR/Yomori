@@ -28,7 +28,7 @@ public sealed partial class RdpMultiViewPage
             _codexDialog = new CodexDialog(XamlRoot, target, () => _pageAlive && cell.ChannelId == id && VM.CodexTargetFor(id) == target);
             await _codexDialog.ShowAsync();
         }
-        catch { VM.AppendLog("Codex 面板未能打开或已关闭。"); }
+        catch { FailureLog.Write("codex.dialog"); VM.AppendLog("Codex 面板未能打开或已关闭。"); }
         finally { _codexDialog = null; Interlocked.Exchange(ref _codexActive, 0); }
     }
 
@@ -131,6 +131,8 @@ public sealed partial class RdpMultiViewPage
             try { Validate(); await operation(cts.Token); cts.Token.ThrowIfCancellationRequested(); }
             catch (Exception ex)
             {
+                // Never journal RPC bodies, model output, account details or browser arguments.
+                if (!cts.IsCancellationRequested) FailureLog.Write("codex.operation", code: ex.HResult, level: FailureLog.Level.Warning);
                 Clear();
                 _status.Text = ex switch
                 {

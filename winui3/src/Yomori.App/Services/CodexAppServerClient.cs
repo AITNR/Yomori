@@ -75,6 +75,7 @@ internal sealed class CodexAppServerClient : IDisposable
         }
         catch
         {
+            if (!ct.IsCancellationRequested) FailureLog.Write("codex.start-or-config");
             if (client != null) client.Dispose(); else RemoveEmpty(cwd);
             throw;
         }
@@ -135,7 +136,12 @@ internal sealed class CodexAppServerClient : IDisposable
                 throw new CodexFailure("登录未完成，请重试。");
             }
         }
-        catch { await BestEffortAsync("account/login/cancel", new { loginId }); throw; }
+        catch
+        {
+            if (!ct.IsCancellationRequested) FailureLog.Write("codex.login-incomplete", level: FailureLog.Level.Warning);
+            await BestEffortAsync("account/login/cancel", new { loginId });
+            throw;
+        }
     }
 
     internal async Task LogoutAsync(CancellationToken ct)
@@ -185,9 +191,14 @@ internal sealed class CodexAppServerClient : IDisposable
     internal async Task BestEffortAsync(string method, object data)
     {
         using var deadline = new CancellationTokenSource(1000);
-        try { await Rpc.RequestAsync(method, data, deadline.Token); } catch { /* Dispose kills this dedicated process. */ }
+        try { await Rpc.RequestAsync(method, data, deadline.Token); }
+        catch { FailureLog.Write("codex.interrupt-unconfirmed", level: FailureLog.Level.Warning); }
     }
 
-    private static void RemoveEmpty(string cwd) { try { Directory.Delete(cwd, false); } catch { } }
+    private static void RemoveEmpty(string cwd)
+    {
+        try { if (Directory.Exists(cwd)) Directory.Delete(cwd, false); }
+        catch { FailureLog.Write("codex.remove-workdir", level: FailureLog.Level.Warning); }
+    }
     public void Dispose() { Rpc.Dispose(); RemoveEmpty(_cwd); }
 }
