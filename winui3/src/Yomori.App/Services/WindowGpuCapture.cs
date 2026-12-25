@@ -134,6 +134,31 @@ internal sealed class WindowGpuCapture : IDisposable
         return Math.Abs(p.R - (32 + 36 * step)) <= 10 && Math.Abs(p.G - 91) <= 10 && Math.Abs(p.B - 196) <= 10;
     }
 
+    internal DirectFrameSlot OpenVideoSlot()
+    {
+        var t = Window.Target;
+        t.Verify();
+        return new(t.Luid, _slot.Layout.Width, _slot.Layout.Height, t.User, "buffered-d3d11", null, t.Channel, video: true);
+    }
+
+    internal async Task<long> ReadVideoAsync(DirectFrameSlot video, Action<IntPtr, long> encode, CancellationToken ct)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        if (_last <= 0 || Expired) throw new CodexFailure("原预览已过期，请重新预览。");
+        _lastReadStarted = Environment.TickCount64;
+        var layout = _slot.Layout;
+        var reply = await QueryAsync(Window.Target, new McpCallFrame { Op = "gpu_v2_png", Key = _binding,
+            Button = "sky-video-v1", Text = video.Target, ProcessExe = Window.Exe, Width = layout.Width,
+            Height = layout.Height }, ct).ConfigureAwait(false);
+        FrameReplyValidation.CheckCapture(reply, layout.Width, layout.Height, _last, _binding, false);
+        FrameReplyValidation.CheckAge(reply, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        video.WithVideoTexture(texture => { ct.ThrowIfCancellationRequested(); encode(texture, reply.CapturedAtMs); });
+        ct.ThrowIfCancellationRequested();
+        Window.Target.Verify();
+        _last = reply.FrameSeq;
+        return reply.CapturedAtMs;
+    }
+
     // The owner serializes reads and waits for cancellation to settle before disposing the slot.
     internal async Task<CodexFrame> ReadAsync(CancellationToken ct)
     {

@@ -1,0 +1,22 @@
+[package]
+name = "yomori-skydive"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "yomori-skydive"
+path = "src/main.rs"
+
+[dependencies]
+# No opendyv-app, platform, microphone, desktop driver or credential discovery.
+opendyv-transceiver = { git = "https://github.com/OttoOps/opendyv", rev = "a196242a360f39ad1f83852f32fdfa8f34313915" }
+opendyv-protocol = { git = "https://github.com/OttoOps/opendyv", rev = "a196242a360f39ad1f83852f32fdfa8f34313915" }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
+
+[profile.release]
+strip = true
+panic = "abort"

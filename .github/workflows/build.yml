@@ -304,6 +304,25 @@ jobs:
             rdp-wrapper-build/Release/rdpwrap.dll $env:RdpWrapperPackageDir $env:GITHUB_SHA $env:GITHUB_RUN_ID
           if ($LASTEXITCODE -ne 0) { throw 'RDP Wrapper 产物检查失败' }
 
+      - name: 构建并离线验证 Skydive 专用收发器与窗口编码组件
+        shell: pwsh
+        run: |
+          cmake -S winui3/src/Yomori.SkydiveNative -B sky-native -A x64
+          if ($LASTEXITCODE) { throw 'Skydive native configure' }
+          cmake --build sky-native --config Release
+          if ($LASTEXITCODE) { throw 'Skydive native build' }
+          rustup toolchain install 1.95.0 --profile minimal --no-self-update
+          if ($LASTEXITCODE) { throw 'Skydive toolchain' }
+          $manifest = 'winui3/skydive-rs/Cargo.toml'
+          cargo +1.95.0 test --locked --release --manifest-path $manifest | Tee-Object -Variable skydiveTests
+          if ($LASTEXITCODE -or ($skydiveTests -join "`n") -notmatch 'test result: ok\. [3-9] passed') { throw 'Skydive offline protocol checks' }
+          cargo +1.95.0 build --release --locked --manifest-path $manifest
+          if ($LASTEXITCODE) { throw 'Skydive peer build' }
+          python winui3/tools/skydive_notices.py Skydive-NOTICES.txt
+          if ($LASTEXITCODE) { throw 'Skydive dependencies' }
+          "YOMORI_SKY_PEER_SHA256=$((Get-FileHash winui3/skydive-rs/target/release/yomori-skydive.exe).Hash)" >> $env:GITHUB_ENV
+          "YOMORI_SKY_NATIVE_SHA256=$((Get-FileHash sky-native/Release/YomoriSkydive.dll).Hash)" >> $env:GITHUB_ENV
+
       - name: 编译（Release / x64）
         shell: pwsh
         run: |
@@ -311,6 +330,7 @@ jobs:
           dotnet build winui3/src/Yomori.App/Yomori.App.csproj `
             -c Release -p:Platform=x64 -p:Version=${{ steps.ver.outputs.version }} -p:OutDir=$outDir
           if ($LASTEXITCODE -ne 0) { throw '主控构建失败' }
+          Copy-Item winui3/skydive-rs/target/release/yomori-skydive.exe, sky-native/Release/YomoriSkydive.dll, Skydive-NOTICES.txt -Destination $outDir -ErrorAction Stop
 
           # 外置 UI 看门狗：独立进程，抓主控端假死现场。
           # 为什么单独一个工程：主控端 manifest 是 requireAdministrator（编译期静态、
@@ -605,6 +625,14 @@ jobs:
           "zip_name=$name.zip" >> $env:GITHUB_OUTPUT
 
       # 绿色版 ZIP 之外再出一个安装版：装到 Program Files，开始菜单 + 卸载入口都有。
+      - name: 核对实时组件和许可随包交付
+        shell: pwsh
+        run: |
+          if ((Get-FileHash dist/app/yomori-skydive.exe).Hash -ne $env:YOMORI_SKY_PEER_SHA256 -or
+              (Get-FileHash dist/app/YomoriSkydive.dll).Hash -ne $env:YOMORI_SKY_NATIVE_SHA256 -or
+              (Get-FileHash dist/app/Skydive-NOTICES.txt).Hash -ne (Get-FileHash Skydive-NOTICES.txt).Hash) { throw 'Skydive payload mismatch' }
+          Write-Host "Skydive peer=$env:YOMORI_SKY_PEER_SHA256 native=$env:YOMORI_SKY_NATIVE_SHA256"
+
       # package_release.py 已经把要装的东西铺到 dist/app 了，这里直接打包它。
 
       # ⚠️ 版本要钉死，别再用 `choco install innosetup`（装到哪个版本全看包仓库心情）：

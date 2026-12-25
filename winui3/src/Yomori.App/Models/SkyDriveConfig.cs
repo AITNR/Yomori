@@ -10,17 +10,20 @@ namespace Yomori.Models;
 public sealed class SkyDriveConfig
 {
     [JsonPropertyName("default_model")] public string DefaultModel { get; set; } = "";
+    [JsonPropertyName("default_engine")] public string DefaultEngine { get; set; } = "";
     [JsonPropertyName("profiles")] public List<SkyDriveProfile> Profiles { get; set; } = new();
 
     public SkyDriveConfig Copy() => new()
     {
         DefaultModel = DefaultModel,
+        DefaultEngine = DefaultEngine,
         Profiles = Profiles.Select(p => p with { }).ToList()
     };
 
     public void Sanitize()
     {
         DefaultModel = Model(DefaultModel);
+        DefaultEngine = Model(DefaultEngine);
         Profiles ??= new();
         var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         Profiles.RemoveAll(p => p == null);
@@ -40,6 +43,7 @@ public sealed class SkyDriveConfig
                 ChannelId = p.ChannelId ?? "",
                 ProcessExe = ValidExe(p.ProcessExe) ? p.ProcessExe : "",
                 ModelOverride = Model(p.ModelOverride),
+                EngineOverride = Model(p.EngineOverride),
                 InstructionTemplate = p.InstructionTemplate is { Length: <= 1000 } ? p.InstructionTemplate : ""
             };
         }
@@ -64,6 +68,7 @@ public sealed record SkyDriveProfile
     [JsonPropertyName("channel_id")] public string ChannelId { get; init; } = "";
     [JsonPropertyName("process_exe")] public string ProcessExe { get; init; } = "";
     [JsonPropertyName("model_override")] public string ModelOverride { get; init; } = "";
+    [JsonPropertyName("engine_override")] public string EngineOverride { get; init; } = "";
     [JsonPropertyName("instruction_template")] public string InstructionTemplate { get; init; } = "";
     public string TemplateFor(string? channelId) => !string.IsNullOrWhiteSpace(channelId) &&
         string.Equals(ChannelId, channelId, StringComparison.OrdinalIgnoreCase) ? InstructionTemplate : "";

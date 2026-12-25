@@ -67,6 +67,12 @@ internal sealed class CodexSessionCoordinator
             if (Revoked) throw new CodexFailure("目标已改变或其他操作已接管，本轮停止。");
             keep = retainPreview && _slot != null;
         }
+        catch (SkydiveLive.CleanupUnconfirmed)
+        {
+            FailureLog.Write("sky.transport-unconfirmed");
+            unconfirmed = true;
+            throw new CodexFailure("无法确认收发进程已退出，已暂停共享。请重启 Yomori。");
+        }
         catch (AgentSessionServer.CaptureUnconfirmedException)
         {
             FailureLog.Write("codex.capture-unconfirmed");
@@ -151,11 +157,12 @@ internal sealed class CodexSessionCoordinator
         }
     }
 
-    internal async Task<CodexProposal?> RunAsync(CodexWindow window, string account, string model, string task,
-        Action validate, Func<CodexFrame, CancellationToken, Task> show, Action<string> status, CancellationToken stop)
+    internal async Task RunAsync(CodexWindow window, string account, SkydiveEngine engine, string task,
+        Action validate, Action<string> status, CancellationToken stop)
     {
         if (PreviewExpired) throw new CodexFailure("窗口预览已过期，请刷新窗口并重新预览。");
-        if (_grant is not { } grant || !ReferenceEquals(Preview, window) || string.IsNullOrWhiteSpace(task))
+        if (InputUncertain || Testing || _slot is not { } slot || _grant is not { } grant || !ReferenceEquals(Preview, window) ||
+            !ReferenceEquals(_bound, window) || string.IsNullOrWhiteSpace(task) || task.Length > 1000)
             throw new CodexFailure("请确认任务并重新预览所选窗口。");
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(stop, grant.Token);
         var ct = linked.Token;
@@ -164,10 +171,9 @@ internal sealed class CodexSessionCoordinator
         using var client = await CodexAppServerClient.StartAsync(ct);
         client.Rpc.SharingRevoked = grant.Token;
         Check();
-        var session = new CodexChannelSession(client, token => CaptureAsync(Check, show, token), Check,
-            message => { Check(); status(message); });
-        var proposal = await session.RunAsync(account, model, task, ct);
+        using var backend = await SkydiveBackend.OpenAsync(client, account, ct);
         Check();
-        return proposal;
+        await SkydiveLive.RunAsync(slot, backend, engine, task, Check, status, ct);
+        Check();
     }
 }

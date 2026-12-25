@@ -35,6 +35,7 @@
     <Compile Include="..\..\src\Yomori.App\Services\CodexChannelSession.cs" Link="Production\CodexChannelSession.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\SkyReceipt.cs" Link="Production\SkyReceipt.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\SkyTestRun.cs" Link="Production\SkyTestRun.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\SkydiveEngine.cs" Link="Production\SkydiveEngine.cs" />
     <Compile Include="..\..\src\Yomori.App\Helpers\FormatHelper.cs" Link="Production\FormatHelper.cs" />
   </ItemGroup>
 </Project>

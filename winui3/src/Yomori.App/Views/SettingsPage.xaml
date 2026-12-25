@@ -573,11 +573,11 @@
                                 <TextBlock x:Name="SkyAccount" TextWrapping="Wrap" IsTextSelectionEnabled="True" AutomationProperties.LiveSetting="Polite" />
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Button x:Name="SkyLogin" Content="登录 ChatGPT" />
-                                    <Button x:Name="SkyCheck" Content="刷新账号和模型" />
+                                    <Button x:Name="SkyCheck" Content="查询 Skydive 引擎" />
                                     <Button x:Name="SkyLogout" Content="注销" />
                                 </StackPanel>
-                                <ComboBox x:Name="SkyDefault" Header="Codex 普通视觉模型（仅预览，不是 Skydive 实时连接）" HorizontalAlignment="Stretch" />
-                                <TextBlock FontSize="12" Opacity="0.75" TextWrapping="Wrap" Text="登录状态由本机专用 Codex 保存。换号请先注销。切换账号不会删除窗口配置。" />
+                                <ComboBox x:Name="SkyDefault" Header="Skydive 默认引擎和速度" HorizontalAlignment="Stretch" />
+                                <TextBlock FontSize="12" Opacity="0.75" TextWrapping="Wrap" Text="登录由本机专用 Codex 保存。换号请先注销。实时连接采用第三方整理的协议，是否可用取决于服务权限与兼容性。查询引擎不会上传画面。" />
                             </StackPanel>
                         </Border>
                     </StackPanel>
@@ -608,7 +608,7 @@
                                         <TextBox x:Name="SkyName" Header="配置名称" MaxLength="64" PlaceholderText="例如：日常任务" />
                                         <ComboBox x:Name="SkyChannel" Grid.Column="1" Header="所属通道" PlaceholderText="选择本机通道" HorizontalAlignment="Stretch" />
                                         <TextBox x:Name="SkyExe" Grid.Row="1" Header="优先显示的进程（可选）" PlaceholderText="例如：game.exe" MaxLength="255" />
-                                        <ComboBox x:Name="SkyModel" Grid.Row="1" Grid.Column="1" Header="本窗口的 Codex 预览模型" HorizontalAlignment="Stretch" />
+                                        <ComboBox x:Name="SkyModel" Grid.Row="1" Grid.Column="1" Header="本窗口的引擎和速度" HorizontalAlignment="Stretch" />
                                     </Grid>
                                     <StackPanel Orientation="Horizontal" Spacing="8">
                                         <Button x:Name="SkySave" Content="保存配置" />
@@ -620,7 +620,7 @@
                         </Border>
                     </StackPanel>
                     <StackPanel Spacing="6">
-                        <TextBlock Text="所选窗口 · 本地键鼠实测或 Codex 预览" Style="{StaticResource YomoriSectionEyebrowStyle}" />
+                        <TextBlock Text="所选窗口 · 本地键鼠实测或 Skydive 实时观察" Style="{StaticResource YomoriSectionEyebrowStyle}" />
                         <Border Style="{StaticResource YomoriCardStyle}" Padding="16,12">
                             <StackPanel Spacing="10">
                                 <TextBlock x:Name="SkyReady" TextWrapping="Wrap" />
@@ -636,9 +636,6 @@
                                 </Grid>
                                 <Grid x:Name="SkyImageArea" Height="260" Visibility="Collapsed" Background="Black" CornerRadius="8">
                                     <Image x:Name="SkyImage" Stretch="Uniform" />
-                                    <Canvas IsHitTestVisible="False">
-                                        <Border x:Name="SkyMarker" Width="18" Height="18" CornerRadius="9" BorderThickness="3" BorderBrush="OrangeRed" Visibility="Collapsed" />
-                                    </Canvas>
                                 </Grid>
                                 <TextBlock x:Name="SkyResult" TextWrapping="Wrap" IsTextSelectionEnabled="True" AutomationProperties.LiveSetting="Polite" />
                                 <StackPanel x:Name="SkyTestArea" Visibility="Collapsed" Spacing="6">
@@ -650,7 +647,7 @@
                                     </ComboBox>
                                     <Button x:Name="SkyTestStart" Content="开始本轮本地键鼠实测" Style="{StaticResource AccentButtonStyle}" />
                                 </StackPanel>
-                                <TextBox x:Name="SkyTask" PlaceholderText="例如：标出菜单按钮的位置" MaxLength="1000" AcceptsReturn="True" MinHeight="64" MaxHeight="150" TextWrapping="Wrap" />
+                                <TextBox x:Name="SkyTask" PlaceholderText="例如：请描述当前菜单，不要操作" MaxLength="1000" AcceptsReturn="True" MinHeight="64" MaxHeight="150" TextWrapping="Wrap" />
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Button x:Name="SkyTemplate" Content="保存为常用指令" />
                                     <Button x:Name="SkyForget" Content="清除常用指令" />
@@ -658,8 +655,8 @@
                                 <TextBlock FontSize="12" Opacity="0.75" TextWrapping="Wrap" Text="临时输入不保存。常用指令会写入本机配置文件，请勿填写密码等敏感内容。" />
                                 <Border Style="{StaticResource YomoriRowDividerStyle}" />
                                 <TextBlock x:Name="SkyConsent" TextWrapping="Wrap" FontWeight="SemiBold" />
-                                <TextBlock TextWrapping="Wrap" FontSize="12" Text="仅本轮将任务和所选窗口的最新画面按需发给模型，不发送键鼠。请避开登录、支付等敏感画面。切换目标或离开此页会停止共享，已发送的内容无法撤回。" />
-                                <Button x:Name="SkyStart" Content="同意共享并开始 Codex 预览" Style="{StaticResource AccentButtonStyle}" />
+                                <TextBlock TextWrapping="Wrap" FontSize="12" Text="本轮通过 WebRTC 向 Skydive 发送任务和所选窗口客户区的连续视频，可能消耗额度。不开麦克风，不共享整个桌面，不执行模型键鼠。请避开登录、支付等敏感画面。切换目标或离页会停止共享，已发送的内容无法撤回。" />
+                                <Button x:Name="SkyStart" Content="同意发送连续视频并开始本轮观察" Style="{StaticResource AccentButtonStyle}" />
                             </StackPanel>
                         </Border>
                     </StackPanel>

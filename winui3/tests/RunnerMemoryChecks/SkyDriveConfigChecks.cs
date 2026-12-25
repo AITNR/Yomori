@@ -25,6 +25,9 @@ internal static class SkyDriveConfigChecks
             var third = new SkyDriveProfile { Name = "three", ChannelId = "b", InstructionTemplate = "describe" };
             sky.Profiles.AddRange(new[] { first, second, third });
             sky.DefaultModel = "vision";
+            Check(sky.DefaultEngine == "" && second.EngineOverride == "", "Legacy model must not become an engine");
+            sky.DefaultEngine = "assigned/medium";
+            sky.Profiles[1] = second = second with { EngineOverride = "assigned/low" };
             manager.Save(config);
             var restored = manager.LoadExisting();
             Check(restored.UpdateChannel == "beta" && restored.SkyDrive.Profiles.SequenceEqual(new[] { first, second, third }), "Profile or channel changed after save");
@@ -38,6 +41,7 @@ internal static class SkyDriveConfigChecks
             var copy = restored.CloneWithTasks(Array.Empty<TaskConfig>());
             copy.SkyDrive.Profiles.RemoveAt(0);
             copy.SkyDrive.DefaultModel = "changed";
+            Check(copy.SkyDrive.DefaultEngine == "assigned/medium" && copy.SkyDrive.Profiles[0].EngineOverride == "assigned/low", "Live preferences lost");
             Check(restored.SkyDrive.Profiles.Count == 3 && restored.SkyDrive.DefaultModel == "vision", "Clone shared mutable state");
             copy.SkyDrive.Profiles.Add(second with { ProcessExe = @"C:\game.exe", InstructionTemplate = new string('x', 1001) });
             copy.Sanitize();
@@ -45,9 +49,9 @@ internal static class SkyDriveConfigChecks
             Check(repaired.Id != second.Id && repaired.ProcessExe == "" && repaired.InstructionTemplate == "", "Unsafe or duplicate hints survived");
             using var doc = JsonDocument.Parse(File.ReadAllText(path));
             var section = doc.RootElement.GetProperty("skydrive");
-            Check(section.EnumerateObject().All(p => p.Name is "profiles" or "default_model"), "Unexpected account state");
+            Check(section.EnumerateObject().All(p => p.Name is "profiles" or "default_model" or "default_engine"), "Unexpected account state");
             foreach (var row in section.GetProperty("profiles").EnumerateArray())
-                Check(row.EnumerateObject().All(p => p.Name is "id" or "name" or "channel_id" or "process_exe" or "model_override" or "instruction_template"), "Unexpected live window state");
+                Check(row.EnumerateObject().All(p => p.Name is "id" or "name" or "channel_id" or "process_exe" or "model_override" or "engine_override" or "instruction_template"), "Unexpected live window state");
             using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
                 try { manager.Save(copy); throw new InvalidOperationException("Locked config replaced"); }
