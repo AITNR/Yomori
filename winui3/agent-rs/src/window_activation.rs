@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 #[link(name = "user32")]
 unsafe extern "system" {
-    fn SetForegroundWindow(hwnd: isize) -> i32;
+    pub(super) fn SetForegroundWindow(hwnd: isize) -> i32;
     fn IsWindowEnabled(hwnd: isize) -> i32;
     fn GetUserObjectInformationW(handle: isize, index: i32, data: *mut std::ffi::c_void, size: u32, needed: *mut u32) -> i32;
     fn GetThreadDesktop(thread: u32) -> isize;
@@ -63,7 +63,7 @@ pub(super) fn interactive(target: &Window, report: &mut impl FnMut(&'static str,
     }
 }
 
-fn attempt(target: &Window, original: isize, mut observe: impl FnMut() -> Result<(Window, isize), String>,
+pub(super) fn attempt(target: &Window, original: isize, mut observe: impl FnMut() -> Result<(Window, isize), String>,
            dispatch: impl FnOnce() -> Result<bool, String>) -> Result<&'static str, String> {
     let (before, focus) = observe()?;
     if &before != target || focus != original { return Err("WINDOW_CHANGED".into()); }

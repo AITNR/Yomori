@@ -73,11 +73,35 @@ public sealed partial class YomoriMcpServer
             void Retire()
             {
                 foreach (var pipe in _pipes.Values)
-                    if (pipe.Origin is { } source && source.Channel == ch.Id && source.Generation == generation && source.Epoch == epoch)
+                    if (!pipe.Continuous && pipe.Origin is { } source && source.Channel == ch.Id && source.Generation == generation && source.Epoch == epoch)
                         pipe.Stop();
                 foreach (var frame in _frames.Values)
                     if (frame.Server == server && frame.Channel == ch.Id && frame.Generation == generation && frame.Epoch == epoch &&
                         frame.Gate.RequestRetirement()) RetireFrame(frame);
+            }
+
+            bool SameRun(GroupKey k, int videoEpoch) => k.Video.CanBeCanceled && k.Server == server &&
+                k.Window.Source.Channel == ch.Id && k.Window.Source.Generation == generation && k.Window.Source.Epoch == videoEpoch;
+
+            string[] SnapshotVideos(int videoEpoch)
+            {
+                lock (_groupGate)
+                    return _groups.Where(p => SameRun(p.Key, videoEpoch) && !p.Key.Video.IsCancellationRequested &&
+                        !p.Value.Stream.VideoRevoked && string.Equals(p.Key.Window.Executable, exe, StringComparison.OrdinalIgnoreCase))
+                        .Select(p => p.Key.Window.Source.Binding).Distinct(StringComparer.Ordinal).ToArray();
+            }
+
+            void FinishVideos(int videoEpoch, IReadOnlySet<string> kept)
+            {
+                lock (_groupGate)
+                    foreach (var (key, group) in _groups)
+                        if (SameRun(key, videoEpoch) && !kept.Contains(key.Window.Source.Binding))
+                            group.Stream.VideoRevoked = true;
+                // Stop outside the group lock: cancellation may drain the last reader.
+                foreach (var pipe in _pipes.Values)
+                    if (pipe.Continuous && pipe.Origin is { } source && source.Channel == ch.Id &&
+                        source.Generation == generation && source.Epoch == videoEpoch && !kept.Contains(source.Binding))
+                        pipe.Stop();
             }
 
             McpCallFrame? command = action is "restore" or "close" || windowRef.Length > 0
@@ -91,7 +115,7 @@ public sealed partial class YomoriMcpServer
                 : null;
 
             var reply = await server.ActivateWindowAsync(generation, epoch, session.Id, exe,
-                () => !lifetime.IsCancellationRequested, Retire, lifetime, command).ConfigureAwait(false);
+                () => !lifetime.IsCancellationRequested, Retire, lifetime, command, SnapshotVideos, FinishVideos).ConfigureAwait(false);
             if (!reply.Ok) return Err(string.IsNullOrEmpty(reply.Error) ? "窗口激活失败" : reply.Error);
             return command is not null
                 ? Ok(JsonSerializer.Deserialize<JsonElement>(reply.Data))

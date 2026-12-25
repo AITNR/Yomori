@@ -81,7 +81,7 @@ impl Life {
             dpi,
         })
     }
-    fn check(&self, h: isize) -> Result<(), String> {
+    pub(super) fn check(&self, h: isize) -> Result<(), String> {
         pump();
         if !self.valid.load(Ordering::Acquire) { return Err("WINDOW_LIFETIME_CHANGED".into()); }
         let dpi = unsafe { GetDpiForWindow(h) };
@@ -106,6 +106,14 @@ impl Drop for Registry {
     }
 }
 impl Registry {
+    // Invalidate external selectors but keep the destruction hook for live video bindings.
+    pub(super) fn clear_references(&mut self) { self.refs.clear(); }
+
+    pub(super) fn watch(&mut self, hwnd: isize) -> Result<Life, String> {
+        self.prepare()?;
+        Life::new(hwnd, false)
+    }
+
     fn prepare(&mut self) -> Result<(), String> {
         if self.hook == 0 {
             self.hook = unsafe { SetWinEventHook(0x8001, 0x8001, 0, destroyed, 0, 0, 0) };
