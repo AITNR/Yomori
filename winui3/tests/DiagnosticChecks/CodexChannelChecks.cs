@@ -17,9 +17,30 @@ internal static class CodexChannelChecks
         features = CodexAppServerClient.Disabled.ToDictionary(s => s, s => unsafeShell && s == "shell_tool")
     };
     private static CodexFrame Frame(string png) => new(png, 800, 450, 1600, 900, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+    private static void SharingConflicts()
+    {
+        var a = new CodexObservationGuard.Target("a", "alice", 11, new object());
+        var b = new CodexObservationGuard.Target("b", "bob", 12, new object());
+        using var other = CodexObservationGuard.BeginWrite(b);
+        using var initial = CodexObservationGuard.TryObserve(a) ?? throw new Exception("other channel blocked observation");
+        using (CodexObservationGuard.BeginWrite(b)) Check(!initial.Token.IsCancellationRequested);
+        using var byName = CodexObservationGuard.BeginWrite(new CodexObservationGuard.Target("alias", "ALICE"));
+        Check(initial.Token.IsCancellationRequested);
+        initial.Dispose();
+        using var bySession = CodexObservationGuard.BeginWrite(b with { LocalSession = 11 });
+        byName.Dispose();
+        Check(CodexObservationGuard.TryObserve(a) == null);
+        bySession.Dispose();
+        using var current = CodexObservationGuard.TryObserve(a) ?? throw new Exception("writer was not released");
+        initial.Dispose();
+        Check(!current.Token.IsCancellationRequested && CodexObservationGuard.TryObserve(a) == null);
+        using (CodexObservationGuard.BeginWrite(b with { Server = a.Server })) Check(current.Token.IsCancellationRequested);
+    }
+
     internal static void Run()
     {
         Reject(() => CodexAppServerClient.VerifyConfig(JsonSerializer.SerializeToElement(Config(true))));
+        SharingConflicts();
         Reject(() => CodexAppServerClient.LoginAddress("https://auth.openai.com.example.org/oauth/authorize"));
         Reject(() => CodexAppServerClient.LoginAddress("https://user@auth.openai.com/oauth/authorize"));
         Reject(() => CodexProposal.Pixel(-1, 800, 1600));

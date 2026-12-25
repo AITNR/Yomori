@@ -25,7 +25,13 @@ public sealed partial class RdpMultiViewPage
                     Content = "请选择本机已连接的显存直连通道，等待代理在线、画面就绪且任务结束。请先关闭弹出窗口，勿同时启用输入验证模式。" }.ShowAsync();
                 return;
             }
-            _codexDialog = new CodexDialog(XamlRoot, target, () => _pageAlive && cell.ChannelId == id && VM.CodexTargetFor(id) == target);
+            using var grant = CodexObservationGuard.TryObserve(ViewModels.MainViewModel.SharingTarget(id, target.User, true, target.Server));
+            if (grant == null)
+            {
+                await new ContentDialog { XamlRoot = XamlRoot, Title = "通道正忙", Content = "同一目标正在准备任务或处理输入，请稍后再试。", CloseButtonText = "知道了" }.ShowAsync();
+                return;
+            }
+            _codexDialog = new CodexDialog(XamlRoot, target, grant, () => _pageAlive && cell.ChannelId == id && VM.CodexTargetFor(id) == target);
             await _codexDialog.ShowAsync();
         }
         catch { FailureLog.Write("codex.dialog"); VM.AppendLog("Codex 面板未能打开或已关闭。"); }
@@ -36,6 +42,7 @@ public sealed partial class RdpMultiViewPage
     {
         private readonly ContentDialog _dialog;
         private readonly Func<bool> _current;
+        private readonly CodexObservationGuard _grant;
         private readonly CodexTarget _target;
         private readonly Button _login = new() { Content = "登录 ChatGPT" }, _logout = new() { Content = "注销" },
             _refresh = new() { Content = "刷新窗口" }, _preview = new() { Content = "本地预览" },
@@ -53,9 +60,9 @@ public sealed partial class RdpMultiViewPage
         private WindowGpuCapture? _slot;
         private string? _account;
         private bool _closed;
-
-        internal CodexDialog(XamlRoot root, CodexTarget target, Func<bool> current)
+        internal CodexDialog(XamlRoot root, CodexTarget target, CodexObservationGuard grant, Func<bool> current)
         {
+            _grant = grant;
             _target = target;
             _current = current;
             var overlay = new Canvas { IsHitTestVisible = false, Children = { _marker } };
@@ -69,7 +76,7 @@ public sealed partial class RdpMultiViewPage
                 Content = new ScrollViewer { Content = content, MaxHeight = Math.Max(230, root.Size.Height - 220), HorizontalScrollMode = ScrollMode.Disabled } };
             _dialog.Closing += (_, _) => Revoke();
             _dialog.Opened += (_, _) => { _watch.Start(); Begin(RefreshAsync); };
-            _watch.Tick += (_, _) => { if (!_current()) Close(); };
+            _watch.Tick += (_, _) => { if (_grant.Token.IsCancellationRequested || !_current()) Close(); };
             _windows.SelectionChanged += (_, _) => { if (_busy == null) { Clear(); Update(); } };
             _models.SelectionChanged += (_, _) => Update();
             _task.TextChanged += (_, _) => Update();
@@ -92,14 +99,21 @@ public sealed partial class RdpMultiViewPage
 
         internal async Task ShowAsync()
         {
+            _target.Client.InputStarting += _grant.Revoke;
             try { await _dialog.ShowAsync(); }
-            finally { Revoke(); await _pending; Clear(); }
+            finally
+            {
+                _target.Client.InputStarting -= _grant.Revoke;
+                Revoke();
+                await _pending;
+                Clear();
+            }
         }
         private void Revoke() { _closed = true; _busy?.Cancel(); _watch.Stop(); }
         internal void Close() { if (!_closed) { Revoke(); _dialog.Hide(); } }
         private void Validate()
         {
-            if (_closed || !_current() || !_target.Current) throw new CodexFailure("目标已改变，本轮停止。");
+            if (_closed || _grant.Token.IsCancellationRequested || !_current() || !_target.Current) throw new CodexFailure("目标已改变或其他操作已接管，本轮停止。");
         }
         private void Clear(bool retainImage = false)
         {
@@ -125,7 +139,8 @@ public sealed partial class RdpMultiViewPage
         }
         private async Task ExecuteAsync(Func<CancellationToken, Task> operation)
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(_grant.Token);
+            cts.CancelAfter(TimeSpan.FromMinutes(5));
             _busy = cts;
             Update();
             try { Validate(); await operation(cts.Token); cts.Token.ThrowIfCancellationRequested(); }
@@ -214,6 +229,7 @@ public sealed partial class RdpMultiViewPage
                 _models.SelectedItem is not string model || string.IsNullOrWhiteSpace(_task.Text)) return;
             _status.Text = "正在核实模型和工具权限…";
             using var client = await CodexAppServerClient.StartAsync(ct);
+            client.Rpc.SharingRevoked = _grant.Token;
             CodexFrame? frame = null;
             var session = new CodexChannelSession(client, async token => frame = await CaptureAsync(token), Validate, message => _status.Text = message);
             var proposal = await session.RunAsync(account, model, _task.Text.Trim(), ct);

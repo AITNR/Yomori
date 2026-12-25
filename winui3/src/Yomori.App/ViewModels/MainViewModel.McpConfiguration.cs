@@ -128,6 +128,7 @@ public sealed partial class MainViewModel
 
     private async Task StartAdditionalScopeFromMcpAsync(ChannelPlan target)
     {
+        using var sharing = BeforeChannelWork([target.Channel]);
         var id = target.Channel.Id;
         var previous = _sessions.FindIndex(s => string.Equals(s.ChannelId, id, StringComparison.OrdinalIgnoreCase));
         var next = CreateRunSession(target.Channel, target.Tasks.Count);

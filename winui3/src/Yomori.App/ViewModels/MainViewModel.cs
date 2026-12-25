@@ -2768,6 +2768,7 @@ public sealed partial class MainViewModel : ObservableObject
             if (!ValidateChannel(remote.Channel, runTasks)) return;
         }
 
+        using var sharing = remote == null ? null : BeforeChannelWork([remote.Channel]);
         if (!IsRunning)
         {
             ResetSessions(plan);
@@ -2904,6 +2905,7 @@ public sealed partial class MainViewModel : ObservableObject
             _ = DialogHelper.ShowMessageAsync("任务无法执行", blocked.Reason);
             return;
         }
+        using var sharing = BeforeChannelWork(plan.ToLaunch.Select(entry => entry.Channel));
         _pendingScriptStarts++;
         try
         {
@@ -8154,6 +8156,7 @@ public sealed partial class MainViewModel : ObservableObject
             await DialogHelper.ShowMessageAsync("任务无法执行", blocked.Reason);
             return;
         }
+        using var sharing = BeforeChannelWork([channel]);
         if (!ValidateChannel(channel, tasks) || !await EnsureChannelAgentsAsync(new[] { channel })) return;
 
         Task run = Task.CompletedTask;
@@ -8474,6 +8477,7 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task RunChannelAsync(RdpChannelSession session, IReadOnlyList<TaskConfig> tasks,
         ChannelLaunchPolicy policy = ChannelLaunchPolicy.Normal, CalendarLaunchContext? calendar = null)
     {
+        using var sharing = session.Channel is { } targetChannel ? BeforeChannelWork([targetChannel]) : null;
         // Reserve the command ID before preflight so failures before sending can be matched
         // to the same UI and protocol records as a successful dispatch.
         var commandId = Guid.NewGuid().ToString("N")[..12];

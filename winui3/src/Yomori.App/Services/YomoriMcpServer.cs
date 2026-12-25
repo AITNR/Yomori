@@ -649,6 +649,7 @@ public sealed partial class YomoriMcpServer : IDisposable
         if (action == "move_relative" && !ch.Server.SupportsRelativeMouse)
             return Err($"通道「{ch.Name}」的 move_relative 需要 Rust {AgentSessionServer.MinimumRelativeMouseVersion}+ 会话代理（当前 {ch.AgentImpl} {ch.AgentVersion}），请通过 yomori_config(agent_deploy) 或设置页重新部署并重连会话代理");
 
+        using var sharing = CodexObservationGuard.BeginWrite(MainViewModel.SharingTarget(ch.Id, ch.User, RdpTargets.IsLocal(ch.Host), ch.Server));
         await _inputGate.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -847,7 +848,7 @@ public sealed partial class YomoriMcpServer : IDisposable
         var inputLocked = ClientModes.UsesMstscax(mode)
             ? _vm.IsMstscaxInputLocked(c.Id)
             : _vm.IsSurfaceInputLocked(c.Id);
-        return new ChannelRt(c.Id, c.DisplayName, c.User, state, mode, srv?.IsOnline == true, srv?.Implementation ?? "", srv?.AgentVersion ?? "", srv?.Integrity ?? "", srv?.SupportsMcpDesktop == true, inputLocked, c.DesktopWidth, c.DesktopHeight, srv, c.Name);
+        return new ChannelRt(c.Id, c.DisplayName, c.User, state, mode, srv?.IsOnline == true, srv?.Implementation ?? "", srv?.AgentVersion ?? "", srv?.Integrity ?? "", srv?.SupportsMcpDesktop == true, inputLocked, c.DesktopWidth, c.DesktopHeight, srv, c.Name, c.Host);
     }
 
     private Task<T> OnUiAsync<T>(Func<T> fn)
@@ -878,7 +879,7 @@ public sealed partial class YomoriMcpServer : IDisposable
     private static object Ok(object data) => new { content = new[] { new { type = "text", text = JsonSerializer.Serialize(data, JsonWrite) } }, structuredContent = data };
     private static object Err(string message) => new { isError = true, content = new[] { new { type = "text", text = message } } };
 
-    private sealed record ChannelRt(string Id, string Name, string User, string State, string Mode, bool AgentOnline, string AgentImpl, string AgentVersion, string AgentIntegrity, bool McpReady, bool InputLocked, int Width, int Height, AgentSessionServer? Server, string ConfiguredName);
+    private sealed record ChannelRt(string Id, string Name, string User, string State, string Mode, bool AgentOnline, string AgentImpl, string AgentVersion, string AgentIntegrity, bool McpReady, bool InputLocked, int Width, int Height, AgentSessionServer? Server, string ConfiguredName, string Host);
     private sealed record ToolArgs
     {
         [JsonPropertyName("channel")] public string? Channel { get; init; }

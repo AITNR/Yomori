@@ -17,6 +17,7 @@ internal sealed class CodexRpc : IDisposable
     private readonly CancellationTokenSource _stop = new();
     private int _serial, _toolPending, _disposed;
     private const int MaxLine = 12 * 1024 * 1024;
+    internal CancellationToken SharingRevoked { private get; set; }
 
     internal CodexRpc(Process process) : this(process.StandardOutput.BaseStream, process.StandardInput.BaseStream)
     {
@@ -115,7 +116,7 @@ internal sealed class CodexRpc : IDisposable
         if (!_pending.TryAdd(id, waiter)) throw new InvalidOperationException();
         try
         {
-            await SendAsync(new { id, method, @params = parameters }, deadline.Token).ConfigureAwait(false);
+            await SendAsync(new { id, method, @params = parameters }, deadline.Token, frame: method == "turn/start").ConfigureAwait(false);
             return await waiter.Task.WaitAsync(deadline.Token).ConfigureAwait(false);
         }
         finally { _pending.TryRemove(id, out _); }
@@ -124,7 +125,7 @@ internal sealed class CodexRpc : IDisposable
     internal Task InitializedAsync(CancellationToken ct) => SendAsync(new { method = "initialized", @params = new { } }, ct);
     internal Task ReplyAsync(JsonElement id, object result, CancellationToken ct) => SendAsync(new { id, result }, ct, true);
 
-    private async Task SendAsync(object payload, CancellationToken ct, bool tool = false)
+    private async Task SendAsync(object payload, CancellationToken ct, bool tool = false, bool frame = false)
     {
         ct.ThrowIfCancellationRequested();
         var bytes = JsonSerializer.SerializeToUtf8Bytes(payload);
@@ -134,7 +135,9 @@ internal sealed class CodexRpc : IDisposable
         {
             _stop.Token.ThrowIfCancellationRequested();
             ct.ThrowIfCancellationRequested();
+            if (frame || tool) SharingRevoked.ThrowIfCancellationRequested();
             await _output.WriteAsync(bytes.AsMemory(), ct).ConfigureAwait(false);
+            if (frame || tool) SharingRevoked.ThrowIfCancellationRequested();
             if (tool) Interlocked.Exchange(ref _toolPending, 0);
             await _output.WriteAsync(new byte[] { 10 }.AsMemory(), ct).ConfigureAwait(false);
             await _output.FlushAsync(ct).ConfigureAwait(false);
