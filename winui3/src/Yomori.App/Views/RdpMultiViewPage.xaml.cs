@@ -412,7 +412,7 @@ public sealed partial class RdpMultiViewPage : Page
             {
                 Text = option.Title,
                 FontSize = 14,
-                Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["TextFillColorPrimaryBrush"],
+                Style = (Style)Resources["LayoutPickerTitleStyle"],
                 TextWrapping = TextWrapping.NoWrap,
                 TextTrimming = TextTrimming.CharacterEllipsis,
             };
@@ -420,7 +420,7 @@ public sealed partial class RdpMultiViewPage : Page
             {
                 Text = option.Hint,
                 FontSize = 11,
-                Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["TextFillColorTertiaryBrush"],
+                Style = (Style)Resources["LayoutPickerHintStyle"],
                 TextWrapping = TextWrapping.Wrap,
             };
             var check = new FontIcon
@@ -428,7 +428,7 @@ public sealed partial class RdpMultiViewPage : Page
                 Glyph = "\uE73E",
                 FontSize = 14,
                 Visibility = Visibility.Collapsed,
-                Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["YomoriUiAccentBrush"],
+                Style = (Style)Resources["LayoutPickerCheckStyle"],
             };
             _layoutChecks[option.Mode] = check;
 
@@ -470,25 +470,15 @@ public sealed partial class RdpMultiViewPage : Page
         {
             Text = "布局与比例会记住，下次打开保持",
             FontSize = 11,
-            Foreground = (Microsoft.UI.Xaml.Media.Brush)Application.Current.Resources["TextFillColorTertiaryBrush"],
+            Style = (Style)Resources["LayoutPickerHintStyle"],
             TextWrapping = TextWrapping.Wrap,
         });
-
-        var presenterStyle = new Style(typeof(FlyoutPresenter));
-        presenterStyle.Setters.Add(new Setter(FlyoutPresenter.BackgroundProperty,
-            new SolidColorBrush(Windows.UI.Color.FromArgb(0xD9, 0x24, 0x24, 0x28))));
-        presenterStyle.Setters.Add(new Setter(FlyoutPresenter.BorderBrushProperty,
-            new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0x3A, 0x3A, 0x42))));
-        presenterStyle.Setters.Add(new Setter(FlyoutPresenter.BorderThicknessProperty, new Thickness(1)));
-        presenterStyle.Setters.Add(new Setter(FlyoutPresenter.CornerRadiusProperty, new CornerRadius(8)));
-        presenterStyle.Setters.Add(new Setter(FlyoutPresenter.MinWidthProperty, 180.0));
-        presenterStyle.Setters.Add(new Setter(FlyoutPresenter.MaxWidthProperty, 180.0));
 
         var flyout = new Flyout
         {
             Content = root,
             Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.BottomEdgeAlignedLeft,
-            FlyoutPresenterStyle = presenterStyle,
+            FlyoutPresenterStyle = (Style)Resources["LayoutPickerFlyoutPresenterStyle"],
         };
         flyout.Opening += (_, _) => RefreshLayoutPicker();
         flyout.Opened += (_, _) => PlayLayoutFlyoutFade(root);
