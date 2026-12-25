@@ -55,6 +55,7 @@
     <Compile Include="..\..\src\Yomori.App\Services\ExternalLogStore.cs;..\..\src\Yomori.App\Services\TaskLogFindings.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\TaskLogModel.cs" Link="Production\Services\TaskLogModel.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\TaskLogModelInput.cs;..\..\src\Yomori.App\Services\TaskLogModelProcess.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\TaskLogGpu\TaskLogModelJudgment.cs" Link="Production\Services\TaskLogGpu\TaskLogModelJudgment.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\FailureLog.cs" Link="Production\Services\FailureLog.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\TaskLogPanel.cs" Link="Production\Services\TaskLogPanel.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\TaskLogTokenizer.cs" Link="Production\Services\TaskLogTokenizer.cs" />
