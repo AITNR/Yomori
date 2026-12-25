@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
+using Yomori.Models;
 
 namespace Yomori.Services;
 
@@ -74,7 +75,7 @@ internal sealed unsafe class MiniYuanYuanTaskLogRuntime : ITaskLogGpuRuntime
             result = _evaluate(_handle, tokens, encoded.Tokens.Length, sequenceLogits, keyword, errorText, MaxErrorLength);
         if (result != 0)
             throw new TaskLogGpuException("log-model.miniyuanyuan-eval", result,
-                ErrorText(error, MaxErrorLength) ?? "MiniYuanYuan Vulkan evaluation failed.");
+                ErrorText(error) ?? "MiniYuanYuan Vulkan evaluation failed.");
         return new TaskLogMiniYuanYuanRaw(sequence, keywordLogits, encoded);
     }
 
@@ -95,6 +96,13 @@ internal sealed unsafe class MiniYuanYuanTaskLogRuntime : ITaskLogGpuRuntime
         var length = 0;
         while (length < capacity && error[length] != 0) length++;
         return length == 0 ? null : Encoding.UTF8.GetString(error, length);
+    }
+
+    private static string? ErrorText(byte[] error)
+    {
+        var length = Array.IndexOf(error, (byte)0);
+        if (length < 0) length = error.Length;
+        return length == 0 ? null : Encoding.UTF8.GetString(error, 0, length);
     }
 
     private static nint Load(string directory, string file)
