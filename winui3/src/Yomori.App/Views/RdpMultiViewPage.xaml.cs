@@ -1193,11 +1193,6 @@ public sealed partial class RdpMultiViewPage : Page
 
         switch (mode)
         {
-            case WindowConfig.SurfaceLayoutGrid when count == 3:
-                // 3 格等分：按 2×2 摆，空槽不画虚假格。
-                SetCellPlacement(cell, index == 2 ? 1 : 0, index == 2 ? 0 : index, index == 0 ? 2 : 1, 1);
-                break;
-
             case WindowConfig.SurfaceLayoutMain when count >= 2:
                 // 主格铺满左列，其余全部竖排进右列缩略栏（最多 3 个）。
                 // displayIds 已把主通道排在 0 位，所以 index 0 就是主格。
@@ -1213,7 +1208,7 @@ public sealed partial class RdpMultiViewPage : Page
                 break;
 
             default:
-                // 自动 / 自由 / 2 路均等：沿用原来的 1/2/3/4 分支。
+                // 自动、自由和均等网格共用排布：三路时左格跨行，另外两格都在右列。
                 switch (count)
                 {
                     case 1:
@@ -1624,7 +1619,8 @@ public sealed partial class RdpMultiViewPage : Page
 
     private void UpdateSplitterVisibility()
     {
-        var count = VM.SurfaceGridChannelIds.Count;
+        // 末页可能只有三路，分隔条必须与当前页已放置的格子一致。
+        var count = _slotCells.Count;
         var effectiveMode = (CurrentLayoutMode is WindowConfig.SurfaceLayoutLeftRight or WindowConfig.SurfaceLayoutTopBottom) && count != 2
             ? WindowConfig.SurfaceLayoutAuto
             : CurrentLayoutMode;
@@ -1634,6 +1630,11 @@ public sealed partial class RdpMultiViewPage : Page
         var showHorizontal = !_promoteAnimating
                              && ((count >= 3 && effectiveMode != WindowConfig.SurfaceLayoutMain)
                                  || (count == 2 && effectiveMode == WindowConfig.SurfaceLayoutTopBottom));
+
+        // 三路左格跨行，整个拖动区（包括线和比例提示）只放在右列。
+        var rightColumnOnly = count == 3 && effectiveMode != WindowConfig.SurfaceLayoutMain;
+        Grid.SetColumn(HorizontalSplitter, rightColumnOnly ? 2 : 0);
+        Grid.SetColumnSpan(HorizontalSplitter, rightColumnOnly ? 1 : 3);
         VerticalSplitter.Visibility = showVertical ? Visibility.Visible : Visibility.Collapsed;
         HorizontalSplitter.Visibility = showHorizontal ? Visibility.Visible : Visibility.Collapsed;
         if (!showVertical)
