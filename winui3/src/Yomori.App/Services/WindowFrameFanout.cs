@@ -92,6 +92,13 @@ internal sealed class WindowFrameFanout : IDisposable
             if (frame.Sequence <= _last)
                 throw new InvalidOperationException("Invalid window capture");
             _last = frame.Sequence;
+            // Continuous readers can join while the publisher is waiting for the
+            // only new frame on an otherwise static window. Their source-time floor
+            // below is authoritative. On-demand readers keep the original cohort.
+            lock (_gate)
+            {
+                if (_joined.Count != 0) cohort = _readers.ToArray();
+            }
             int published = 0;
             void Publish()
             {

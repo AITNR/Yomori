@@ -130,7 +130,14 @@ internal static class WindowFrameFanoutChecks
             Task<int> Send(long ticks) => fanout.TickAsync(_ => Task.FromResult(new Buffer.Frame(key.Source, ticks,
                 DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())), () => key, deadline.Token);
             Check(await Send(19) == 0 && await Send(20) == 0 && reader.Borrow(key.Source) == null);
-            Check(await Send(21) == 1 && reader.Borrow(key.Source)!.Image.Sequence == 21);
+            var arriving = new TaskCompletionSource<Buffer.Frame>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var pending = fanout.TickAsync(_ => arriving.Task, () => key, deadline.Token);
+            var justInTime = fanout.JoinReader(key, (_, _) => true, null, 20);
+            var tooLate = fanout.JoinReader(key, (_, _) => true, null, 21);
+            arriving.SetResult(new Buffer.Frame(key.Source, 21, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+            Check(await pending == 2 && reader.Borrow(key.Source)!.Image.Sequence == 21);
+            Check(justInTime.Borrow(key.Source)!.Image.Sequence == 21 && tooLate.Borrow(key.Source) == null);
+            Console.WriteLine("Continuous join during pending publication passed.");
         }
         async Task<Buffer.Frame> Capture(CancellationToken token)
         {

@@ -384,8 +384,8 @@ public sealed partial class YomoriMcpServer
             CancellationToken video;
             lock (_groupGate) video = _windowVideo?.Token ?? default;
             if (video.CanBeCanceled && (server.Implementation != "rust" ||
-                !AgentVersionInfo.IsAtLeast(server.AgentVersion ?? "", "3.2.23")))
-                throw new InvalidOperationException("请先升级窗口视频代理至 3.2.23 并重连");
+                !AgentVersionInfo.IsAtLeast(server.AgentVersion ?? "", "3.2.24")))
+                throw new InvalidOperationException("请先升级窗口视频代理至 3.2.24 并重连");
             var (info, generation, epoch, luid) = await ProbeFrameAsync(server, bridge, request.Exe, request.Luid,
                 lifetime, request, video.CanBeCanceled).ConfigureAwait(false);
             var identity = new ReadOnlyFrameBuffer.Source(channel.Id, generation, epoch, info.WindowBinding!, luid, info.Width, info.Height);

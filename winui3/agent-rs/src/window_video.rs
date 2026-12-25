@@ -12,6 +12,8 @@ use std::thread;
 mod publisher;
 
 const LIMIT: usize = 8;
+// A reservation must outlive pipe setup, the 5s handshake, 30s idle and first borrow.
+const BINDING_TTL: Duration = Duration::from_secs(45);
 type Current = Arc<dyn Fn(u64, bool) -> bool + Send + Sync>;
 
 #[derive(Clone)]
@@ -63,7 +65,7 @@ impl Sources {
         let (_, _, crop) = target.window.geometry()?;
         let (width, height) = (crop[2] as i32, crop[3] as i32);
         let mut entries = self.0.lock().map_err(|_| "WINDOW_VIDEO_CLOSED")?;
-        entries.retain(|_, (b, used, _)| b.epoch == epoch && used.elapsed() < Duration::from_secs(35));
+        entries.retain(|_, (b, used, _)| b.epoch == epoch && used.elapsed() < BINDING_TTL);
         let token = if let Some((key, (_, used, readers))) = entries
             .iter_mut()
             .find(|(_, (b, _, _))| b.luid == luid && b.observe == observe && b.target == target)
@@ -124,7 +126,7 @@ impl Sources {
         let mut entries = self.0.lock().map_err(|_| "WINDOW_VIDEO_CLOSED")?;
         let (binding, used, _) = entries.get_mut(key).ok_or("WINDOW_VIDEO_UNKNOWN")?;
         let (_, _, crop) = binding.target.window.geometry()?;
-        if used.elapsed() >= Duration::from_secs(35)
+        if used.elapsed() >= BINDING_TTL
             || !binding.target.exe.eq_ignore_ascii_case(exe)
             || (width, height) != (crop[2] as i32, crop[3] as i32)
         {
@@ -138,13 +140,13 @@ impl Sources {
 #[derive(Default)]
 struct Completion {
     finished: bool,
-    receipt: Option<(mpsc::Sender<Frame>, String)>,
+    receipts: Vec<(mpsc::Sender<Frame>, String)>,
 }
 
 impl Completion {
     fn finish(&mut self) {
         self.finished = true;
-        if let Some((tx, id)) = self.receipt.take() {
+        for (tx, id) in self.receipts.drain(..) {
             let _ = tx.send(desktop::reply_data(id, "stopped".into()));
         }
     }
@@ -153,14 +155,21 @@ impl Completion {
 struct Worker {
     completion: Arc<Mutex<Completion>>,
     binding: String,
-    requests: mpsc::SyncSender<String>,
+    requests: Option<mpsc::SyncSender<String>>,
     cancelled: Arc<AtomicBool>,
     handle: thread::JoinHandle<()>,
 }
 
+impl Worker {
+    fn cancel(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.requests.take(); // wake the legacy receiver without losing the completion record
+    }
+}
+
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.cancel();
     }
 }
 
@@ -182,7 +191,10 @@ impl Workers {
     }
 
     pub(crate) fn cancel_all(&mut self) {
-        self.active.clear();
+        // A following gpu_video_stop must still find workers draining after an abort.
+        for worker in self.active.values_mut() {
+            worker.cancel();
+        }
         if let Ok(mut bindings) = self.sources.0.lock() {
             bindings.clear();
         }
@@ -201,10 +213,14 @@ impl Workers {
         if self.active.get(slot).is_some_and(|w| w.binding != key) {
             return Err("WINDOW_VIDEO_CHANGED".into());
         }
-        if let Some(worker) = self.active.remove(slot) {
+        if let Some(worker) = self.active.get_mut(slot) {
+            worker.cancel();
             let mut done = worker.completion.lock().map_err(|_| "WINDOW_VIDEO_CLOSED")?;
             if !done.finished {
-                done.receipt = Some((replies.clone(), id.to_string()));
+                if done.receipts.len() >= LIMIT {
+                    return Err("WINDOW_VIDEO_BUSY".into());
+                }
+                done.receipts.push((replies.clone(), id.to_string()));
                 return Ok(());
             }
         }
@@ -260,6 +276,8 @@ impl Workers {
         }
         worker
             .requests
+            .as_ref()
+            .ok_or("WINDOW_VIDEO_CLOSED")?
             .try_send(id.to_string())
             .map_err(|_| "WINDOW_VIDEO_BUSY".to_string())
     }
@@ -285,7 +303,7 @@ fn spawn(
     Ok(Worker {
         completion,
         binding,
-        requests,
+        requests: Some(requests),
         cancelled,
         handle,
     })
@@ -425,7 +443,7 @@ mod tests {
                 .0
                 .lock()
                 .unwrap()
-                .insert(token.clone(), (b, Instant::now(), 2));
+                .insert(token.clone(), (b, Instant::now() - Duration::from_secs(36), 2));
             sources.release(&token).unwrap();
             assert!(sources.resolve(&token, "test.exe", 100, 60).is_ok());
             sources.release(&token).unwrap();
@@ -452,6 +470,29 @@ mod tests {
     }
 
     #[test]
+    fn abort_and_duplicate_stops_still_wait_for_cleanup() {
+        let mut workers = Workers::new(Arc::new(Sources::default()), Arc::new(|_, _| true));
+        let slot = r"Global\YomoriFrame_00112233445566778899aabbccddeeff";
+        let (release, resume) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let worker = spawn("test".into(), move |requests, stop| {
+            assert!(requests.recv().is_err());
+            assert!(stop.load(Ordering::Acquire));
+            resume.recv().unwrap();
+        })
+        .unwrap();
+        workers.active.insert(slot.into(), worker);
+        workers.cancel_all();
+        workers.stop("test", slot, "first", &tx).unwrap();
+        workers.stop("test", slot, "retry", &tx).unwrap();
+        assert!(rx.try_recv().is_err());
+        release.send(()).unwrap();
+        for expected in ["first", "retry"] {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().id(), expected);
+        }
+    }
+
+    #[test]
     fn busy_worker_can_be_revoked_without_draining_queue() {
         let (start, blocked) = mpsc::channel();
         let (release, resume) = mpsc::channel();
@@ -462,11 +503,12 @@ mod tests {
             done.send(stop.load(Ordering::Acquire)).unwrap();
         })
         .unwrap();
-        worker.requests.try_send("first".into()).unwrap();
+        let requests = worker.requests.as_ref().unwrap();
+        requests.try_send("first".into()).unwrap();
         assert_eq!(blocked.recv_timeout(Duration::from_secs(2)).unwrap(), "first");
-        worker.requests.try_send("waiting".into()).unwrap();
+        requests.try_send("waiting".into()).unwrap();
         assert!(matches!(
-            worker.requests.try_send("overflow".into()),
+            requests.try_send("overflow".into()),
             Err(mpsc::TrySendError::Full(_))
         ));
         drop(worker);
