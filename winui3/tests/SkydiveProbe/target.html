@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Yomori · 输入验证靶页</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:28px;background:#0e1b29;color:#ecf6ff;font:18px/1.5 system-ui,sans-serif;max-width:1100px}
+header,footer,.row{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+strong{font-size:26px;color:#60e7c3;letter-spacing:.08em}h1{font-size:22px}h2{font-size:18px;color:#a7c5df;margin:0 0 14px}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(330px,100%),1fr));gap:16px;margin:14px 0}
+section,footer{padding:18px;border:1px solid #30475f;border-radius:16px;background:#15283c}
+button{background:#274663;color:white;border:1px solid #4a6f91;border-radius:9px;padding:9px 18px;font:inherit;cursor:pointer}
+button:hover,button:focus-visible{outline:2px solid #60e7c3}button:disabled{opacity:.4;cursor:default}button:active,#open{background:#60e7c3;color:#0e1b29}
+#list{height:146px;overflow:auto;margin:12px 0;overscroll-behavior:contain}#list button{display:block;width:100%;text-align:left;margin-bottom:6px}
+#track{position:relative;touch-action:none;background:#0e1b29;border-radius:10px;margin:18px 0;height:54px;user-select:none}
+#track:before{content:'终点';position:absolute;right:0;width:24%;text-align:center;line-height:54px;background:#225951;border-radius:10px}
+#handle{position:absolute;top:0;left:0;width:72px;height:54px;cursor:grab;padding:0}
+#lamp{display:inline-block;width:32px;height:32px;background:#ffb568;border-radius:5px}#lamp.on{background:#60e7c3}
+small{color:#a7c5df}output{color:#60e7c3}#lost{color:#ffb568}p{margin:12px 0}#counters{font-variant-numeric:tabular-nums}
+</style>
+<header><h1>YOMORI　/　输入验证</h1><strong id="mark"></strong><button id="sentinel">边界计数 · 0</button></header>
+<main>
+<section><h2>01　打开菜单 → 滚动 → 选择 08 → 返回</h2>
+<button id="open">打开菜单</button><div id="list" hidden></div>
+<button id="back" disabled>返回</button><p><output id="step" aria-live="polite">等待打开</output></p></section>
+<section><h2>02　拖动、长按和组合键</h2>
+<div id="track"><button id="handle">拖动</button></div><output id="drag">向右拖到终点再松开</output>
+<p>按住方向键，再试 Shift + ↑</p><p id="keys">方向键按下 0 · 重复 0 · 组合 0</p>
+<div class="row"><span id="held">按住：键 0 / 鼠标 0</span><span id="lamp"></span></div></section>
+</main>
+<footer><div><div id="counters"></div><div id="lost"></div></div><button id="reset">重新开始</button></footer>
+<p><small>仅供隔离环境测试。色块随按下、抬起和滚轮变色。仅统计本页事件；刷新会更换标识。请勿输入任何敏感信息。</small></p>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const mark=String(crypto.getRandomValues(new Uint32Array(1))[0]%1000000).padStart(6,'0');
+$('mark').textContent='靶标 '+mark;document.title+=' '+mark;
+let clicks=0,ups=0,wheels=0,presses=0,repeats=0,chords=0,boundary=0,scrollSeen=false,selected=false;
+const keys=new Set(), buttons=new Set();
+function show(){
+  $('counters').textContent=`鼠标按下 ${clicks} · 抬起 ${ups} · 滚轮 ${wheels}`;
+  $('keys').textContent=`方向键按下 ${presses} · 重复 ${repeats} · 组合 ${chords}`;
+  $('held').textContent=`按住：键 ${keys.size} / 鼠标 ${buttons.size}`;
+}
+function pulse(){ $('lamp').classList.toggle('on');show(); }
+$('sentinel').onclick=()=>{$('sentinel').textContent='边界计数 · '+(++boundary)};
+$('reset').onclick=()=>location.reload();
+$('open').onclick=()=>{
+  $('list').hidden=false;$('list').scrollTop=0;scrollSeen=selected=false;
+  $('back').disabled=true;$('step').textContent='滚动至 08';
+};
+$('list').onscroll=()=>{ if($('list').scrollTop>0)scrollSeen=true; };
+for(let n=1;n<=10;n++){
+  const item=document.createElement('button');item.textContent='项目 '+String(n).padStart(2,'0');
+  item.onclick=()=>{selected=n===8&&scrollSeen;$('back').disabled=!selected;
+    $('step').textContent=selected?'已选择 08，请返回':'请滚动后选择 08';};
+  $('list').append(item);
+}
+$('back').onclick=()=>{if(selected){$('list').hidden=true;$('back').disabled=true;$('step').textContent='流程完成';}};
+window.addEventListener('mousedown',e=>{clicks++;buttons.add(e.button);pulse()});
+window.addEventListener('mouseup',e=>{ups++;buttons.delete(e.button);pulse()});
+window.addEventListener('wheel',()=>{wheels++;pulse()},{passive:true});
+window.addEventListener('contextmenu',e=>e.preventDefault());
+window.addEventListener('keydown',e=>{
+  keys.add(e.code);
+  if(e.key.startsWith('Arrow')){e.preventDefault();if(e.repeat) repeats++;else presses++;if(e.shiftKey&&e.key==='ArrowUp'&&!e.repeat)chords++;}
+  pulse();
+});
+window.addEventListener('keyup',e=>{keys.delete(e.code);pulse()});
+window.addEventListener('blur',()=>{if(keys.size||buttons.size)$('lost').textContent='按住时失焦：释放未证实，请核对后重测';});
+const handle=$('handle'), track=$('track');let drag=null;
+handle.onpointerdown=e=>{if(e.button!==0)return;drag={id:e.pointerId,time:performance.now()};handle.setPointerCapture(e.pointerId);$('drag').textContent='拖动中…';};
+handle.onpointermove=e=>{if(drag?.id===e.pointerId)handle.style.left=Math.max(0,Math.min(track.clientWidth-handle.offsetWidth,e.clientX-track.getBoundingClientRect().left-handle.offsetWidth/2))+'px';};
+handle.onpointerup=e=>{if(drag?.id!==e.pointerId)return;const ok=e.clientX>=track.getBoundingClientRect().left+.76*track.clientWidth && e.clientX<=track.getBoundingClientRect().right && e.clientY>=track.getBoundingClientRect().top && e.clientY<=track.getBoundingClientRect().bottom;
+  $('drag').textContent=(ok?'到达终点':'已松开，未到终点')+' · '+Math.round(performance.now()-drag.time)+' ms';drag=null;handle.style.left='0';};
+handle.onlostpointercapture=()=>{if(drag){$('drag').textContent='拖动中断';drag=null;handle.style.left='0';}};
+show();
+</script>
+</html>

@@ -427,6 +427,23 @@ namespace Yomori.Services
         }
         [DllImport(Lib, CallingConvention = CC)] internal static extern int ycn_rdp_send_mouse(int session, uint flags, ushort x, ushort y);
         [DllImport(Lib, CallingConvention = CC)] internal static extern int ycn_rdp_send_key(int session, int down, int extended, ushort scancode);
+        [DllImport(Lib, CallingConvention = CC)] internal static extern int ycn_rdp_probe_mouse_v1(int session, uint flags, ushort x, ushort y, long id);
+        [DllImport(Lib, CallingConvention = CC)] internal static extern int ycn_rdp_probe_key_v1(int session, int down, int extended, ushort scancode, long id);
+        [DllImport(Lib, CallingConvention = CC)] internal static extern int ycn_rdp_probe_read_v1(int session, long cancelThrough, out long id, out long qpc);
+
+        internal static bool HasInputProbe()
+        {
+            if (!NativeLibrary.TryLoad(Lib, typeof(RdpNativeInterop).Assembly,
+                    DllImportSearchPath.AssemblyDirectory | DllImportSearchPath.SafeDirectories, out var handle)) return false;
+            try
+            {
+                return NativeLibrary.TryGetExport(handle, nameof(ycn_rdp_probe_read_v1), out _) &&
+                       NativeLibrary.TryGetExport(handle, nameof(ycn_rdp_probe_mouse_v1), out _) &&
+                       NativeLibrary.TryGetExport(handle, nameof(ycn_rdp_probe_key_v1), out _);
+            }
+            finally { NativeLibrary.Free(handle); }
+        }
+
         [DllImport(Lib, CallingConvention = CC)] internal static extern int ycn_rdp_send_keyboard_sync(int session, uint flags);
         [DllImport(Lib, CallingConvention = CC)] internal static extern int ycn_rdp_set_muted(int session, int muted);
         [DllImport(Lib, CallingConvention = CC)] internal static extern int ycn_rdp_get_muted(int session);
