@@ -139,6 +139,7 @@ public sealed partial class RdpMultiViewPage : Page
             // 同通道页：把画面诊断日志接进运行日志，否则多画面下看不出渲染路径
             cell.View.DiagnosticLog = App.ViewModel.AppendLog;
             cell.ShowFullScreenButton = true;
+            cell.EnableResponsiveToolbar();
             _embeddedFullScreens.Add(cell, new RdpFullScreenCoordinator(cell.View, VM.AppendLog, listenForHostToggle: false));
             cell.PopOutRequested += OnCellPopOut;
             cell.FullScreenRequested += OnCellFullScreen;
@@ -844,6 +845,7 @@ public sealed partial class RdpMultiViewPage : Page
         _lastLayoutSignature = signature;
         if (layoutChanged)
         {
+            foreach (var cell in _cells) cell.CloseToolbarMenu();
             RefreshLayoutPicker();
         }
 

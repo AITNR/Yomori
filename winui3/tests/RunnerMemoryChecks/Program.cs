@@ -68,6 +68,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("External log cleanup reports partial results and retries orphaned analysis", TestExternalLogCleanupFailures),
     ("Windows always start fully inside the display work area", TestWindowPlacement),
     ("Multi-view drag targets and visible slot swaps", SurfaceSwapChecks.Run),
+    ("Multi-view responsive toolbar placements and widths", SurfaceToolbarLayoutChecks.Run),
     ("First-run failures retain key RDP evidence and the actual failed step", TestWizardFailureReport),
     ("RDP probes distinguish missing files from unreadable data and TCP query failure", TestRdpProbeReadFailures),
     ("TaskConfig.Clone detaches listeners and deep copies subtasks", () => { TestTaskConfigClone(); return Task.CompletedTask; }),

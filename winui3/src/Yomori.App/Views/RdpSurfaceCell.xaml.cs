@@ -60,75 +60,24 @@ public sealed partial class RdpSurfaceCell : UserControl
 
             _isPromoteTarget = value;
 
-            // 顶条上的「设为主画面」按钮：纯 XAML 区，mstscax 的原生宿主盖不到这里，
-            // 所以它是连接画面后唯一可靠的切主入口。
-            PromoteButton.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
-
-            // 缩略格同时切紧凑顶条 —— 右栏只有窗口宽度的 ~28%（约 300px），
-            // 四颗 34px 按钮 + 间距就吃掉 154px，再塞「主画面」按钮标题会被挤成 0 宽。
-            // 收掉的两颗都是缩略格里本来就点不动的：「弹出窗口」在多画面里被禁用、
-            // 「锁定」在这里没有意义（输入已被布局强制锁住）。
-            ApplyCompactChrome(value);
-
+            ApplyToolbarLayout();
             UpdatePromoteHitLayer();
         }
     }
 
-    /// <summary>
-    /// 紧凑顶条（缩略格）：收起「弹出窗口」和「锁定」。
-    ///
-    /// <para>右栏只有 ~250px，四颗 34px 按钮 + 间距就吃掉 154px，再加「主画面」按钮
-    /// 标题会被挤成 0 宽。收掉的两颗在缩略格里都不成立：弹出窗口这点宽度弹出去没意义，
-    /// 锁定则被布局强制锁盖住了（点了看不到任何变化）。</para>
-    ///
-    /// <para><b>静音和断开必须留</b>：缩略格也可能在出声、也可能是要单独断掉的那一路，
-    /// 逼用户先切主再操作没道理。</para>
-    /// </summary>
-    private void ApplyCompactChrome(bool compact)
-    {
-        _compactChrome = compact;
-        var chrome = compact ? Visibility.Collapsed : Visibility.Visible;
-        PopOutButton.Visibility = chrome;
-        RelativeMouseButton.Visibility = chrome;
-        LockButton.Visibility = ShowFullScreenButton ? Visibility.Visible : chrome;
-
-        // 紧凑态会改变状态文字的写法（缩略格只留连接状态，丢掉了「· 代理离线」）。
-        // 重排时 SetLayoutInputLocked 先跑、IsPromoteTarget 后跑，不在这里补一笔，
-        // 顶条就会带着上一拍的长文案停到下一次 1Hz 刷新。
-        if (_stateTextBase.Length > 0)
-        {
-            StateText.Text = ComposeStateText(_stateTextBase);
-        }
-    }
-
-    /// <summary>本格是否处于紧凑顶条（缩略格）。</summary>
-    private bool _compactChrome;
-
-    /// <summary>
-    /// 顶条状态文字：缩略格只用前半段（连接状态），丢掉「· 代理在线/离线」。
-    ///
-    /// <para><b>不再追加「仅主画面可操作」</b>：用户明确说这串字不要了。缩略格点不动
-    /// 已经由「主画面」按钮本身 + 无障碍名称表达，多一句话只会把标题挤掉。</para>
-    ///
-    /// <para>缩略格仍要截掉后缀：右栏约 280px，标题、「主画面」、静音、断开摆完只剩 ~70px，
-    /// 「未连接 · 代理离线」放不下，留着会把前半段（真正要看的状态）也一起裁掉。</para>
-    /// </summary>
     private string ComposeStateText(string baseText)
     {
         _stateTextBase = baseText;
-
-        if (!_compactChrome)
+        var text = RelativeMouseController.Instance.IsActiveFor(_channelId)
+            ? $"{baseText} · 相对鼠标(F9退)"
+            : baseText;
+        if (_toolbarMenu != null)
         {
-            return RelativeMouseController.Instance.IsActiveFor(_channelId)
-                ? $"{baseText} · 相对鼠标(F9退)"
-                : baseText;
+            SetTipIfChanged(ref _titleTip, TitleArea, $"{TitleText.Text} · {text}");
         }
-
-        var sep = baseText.IndexOf(" · ", StringComparison.Ordinal);
-        return sep > 0 ? baseText[..sep] : baseText;
+        return text;
     }
 
-    /// <summary>上一次算状态文字用的基础文案（紧凑态切换时要重算）。</summary>
     private string _stateTextBase = string.Empty;
 
     /// <summary>
@@ -294,6 +243,7 @@ public sealed partial class RdpSurfaceCell : UserControl
         FullScreenButton.TabIndex = start + 5;
         DisconnectButton.TabIndex = start + 6;
         SwapGripHost.TabIndex = start + 7;
+        MoreButton.TabIndex = start + 8;
     }
 
     private void UpdateSwapGrip()
@@ -399,10 +349,7 @@ public sealed partial class RdpSurfaceCell : UserControl
     public MstscaxCaptureView CaptureView => MstscaxCaptureSurface;
 
     /// <summary>
-    /// 切换画面后端：mstscax 用原生锚点，FreeRDP 用 <see cref="RdpView"/>。
-    ///
-    /// <para>mstscax 模式隐藏静音按钮 —— 那是进程级音频会话，做不到按通道静音，
-    /// 摆在那儿只会误导。</para>
+    /// 切换画面后端。两种承载都支持按通道静音。
     /// </summary>
     public void SetMstscaxMode(bool on) => SetMstscaxMode(on, capture: false);
 
@@ -643,8 +590,6 @@ public sealed partial class RdpSurfaceCell : UserControl
         }
 
         // 锁按钮保持可用：锁定是「本机输入闸门」的本地偏好，不是操作远端。
-        // （缩略格的紧凑顶条会把它整体收起 —— 那里输入本来就被布局强制锁住了，
-        //   留着这颗只会挤掉标题。）
         LockButton.IsEnabled = connected;
         DisconnectButton.IsEnabled = connected;
         MuteButton.IsEnabled = connected;
@@ -654,8 +599,6 @@ public sealed partial class RdpSurfaceCell : UserControl
         ApplyMuteChrome(VM.IsSurfaceMuted(_channelId));
         FullScreenButton.IsEnabled = connected && (IsMstscaxCaptureMode || allowNativeFullScreen);
         PopOutButton.IsEnabled = connected && IsMstscaxCaptureMode;
-        PopOutButton.Visibility = IsMstscaxCaptureMode || !_compactChrome
-            ? Visibility.Visible : Visibility.Collapsed;
 
         ApplyLockChrome(locked);
         ApplyRelativeMouseChrome(connected);
@@ -728,11 +671,16 @@ public sealed partial class RdpSurfaceCell : UserControl
     /// <summary>占位里的「连接到这条通道」被点击。</summary>
     public event EventHandler<string>? ConnectRequested;
 
-    /// <summary>本格是否在画面工具栏显示「全屏」按钮。</summary>
+    // 是否提供全屏入口与该入口是否被移入「更多」是两个独立状态。
+    private bool _showFullScreenButton = true;
     public bool ShowFullScreenButton
     {
-        get => FullScreenButton.Visibility == Visibility.Visible;
-        set => FullScreenButton.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
+        get => _showFullScreenButton;
+        set
+        {
+            _showFullScreenButton = value;
+            ApplyToolbarLayout();
+        }
     }
 
     internal void EnableExternalFullScreen(bool enabled) => FullScreenButton.IsEnabled = enabled;
@@ -743,6 +691,7 @@ public sealed partial class RdpSurfaceCell : UserControl
         // 图标 = 这条路的当前状态：没全屏显示放大箭头，全屏中显示缩小箭头。
         FullScreenIconEnter.Visibility = active ? Visibility.Collapsed : Visibility.Visible;
         FullScreenIconExit.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
+        if (_fullScreenMenuItem is not null) _fullScreenMenuItem.Text = FullScreenMenuText;
 
         SetTipIfChanged(ref _fullScreenTip, FullScreenButton, active
             ? "退出全屏：回到页面里的这一格（F11 亦可退出）"
@@ -822,6 +771,7 @@ public sealed partial class RdpSurfaceCell : UserControl
         var next = channelId ?? string.Empty;
         if (!string.Equals(_channelId, next, StringComparison.OrdinalIgnoreCase))
         {
+            CloseToolbarMenu();
             RelativeMouseController.Instance.ExitIfChannel(_channelId, null);
         }
         _channelId = next;

@@ -13,6 +13,8 @@
     <Compile Include="Program.cs" />
     <Compile Include="SurfaceSwapChecks.cs" />
     <Compile Include="../../src/Yomori.App/Models/SurfaceSwap.cs" Link="Production/Models/SurfaceSwap.cs" />
+    <Compile Include="SurfaceToolbarLayoutChecks.cs" />
+    <Compile Include="../../src/Yomori.App/Models/SurfaceToolbarLayout.cs" Link="Production/Models/SurfaceToolbarLayout.cs" />
     <Compile Include="../../src/Yomori.App/Services/ScriptTaskIdentity.cs" />
     <Compile Include="TaskLogModelChecks.cs" />
     <Compile Include="OneDragonInstallationChecks.cs" />

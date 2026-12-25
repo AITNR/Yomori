@@ -159,14 +159,7 @@
                                TextTrimming="CharacterEllipsis"
                                VerticalAlignment="Center" />
 
-                    <!-- 设为主画面（只在主画面布局的缩略画面上显示）。
-                         这是 mstscax 形态下**唯一**可靠的切主入口：画面是原生 HWND，
-                         铺在画面区的透明命中层收不到鼠标，点击全被原生窗口吃掉，
-                         只有顶条这块纯 XAML 区点得到。
-                         放在标题区而不是右侧按钮排：缩略格很窄，右侧已经有 5 个按钮，
-                         再塞一个会把整排顶出去；标题能压缩，这里放得下。
-                         图标 U+E718 = 图钉（已肉眼核对），不用 E740 —— 那个是「放大箭头」，
-                         同一排的全屏按钮已在用，重复会让人以为两者是一回事。 -->
+                    <!-- 原生宿主占用画面区，顶栏或其「更多」菜单必须保留换主入口。 -->
                     <Button x:Name="PromoteButton"
                             Grid.Column="2"
                             Click="OnPromoteButtonClicked"
@@ -177,7 +170,7 @@
                             AutomationProperties.Name="设为主画面">
                         <StackPanel Orientation="Horizontal" Spacing="4">
                             <FontIcon Glyph="&#xE718;" FontSize="12" />
-                            <TextBlock Text="主画面" FontSize="12" VerticalAlignment="Center" />
+                            <TextBlock x:Name="PromoteLabel" Text="主画面" FontSize="12" VerticalAlignment="Center" />
                         </StackPanel>
                     </Button>
                     <TextBlock x:Name="StateText"
@@ -190,10 +183,8 @@
                                TextTrimming="CharacterEllipsis" />
                 </Grid>
 
-                <!-- 按钮顺序：**弹出窗口 → 静音 → 锁定 → 全屏 → 断开**。
-                     弹出窗口放最左：它是「换种看法看这一路」，不是操作画面本身，
-                     挨着右边的控制按钮会让人误以为会改变画面状态。断开沉在最右（破坏性操作）。 -->
-                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                <!-- 标题可缩，操作区按内容占位。多画面模式下只折叠次要操作。 -->
+                <StackPanel x:Name="ActionStrip" Grid.Column="1" Orientation="Horizontal" Spacing="6">
                     <!-- 弹出窗口：方框 + 箭头朝外（E8A7），单态 -->
                     <Button x:Name="PopOutButton"
                             Click="OnPopOutClicked"
@@ -312,6 +303,11 @@
                                       HorizontalAlignment="Center"
                                       VerticalAlignment="Center" />
                         </Grid>
+                    </Button>
+                    <Button x:Name="MoreButton" Width="28" Height="32" Padding="0"
+                            Visibility="Collapsed" AutomationProperties.Name="更多画面操作"
+                            ToolTipService.ToolTip="更多画面操作">
+                        <FontIcon Glyph="&#xE712;" FontSize="16" />
                     </Button>
                 </StackPanel>
             </Grid>
