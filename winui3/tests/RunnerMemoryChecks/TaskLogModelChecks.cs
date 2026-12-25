@@ -493,6 +493,16 @@ internal static class TaskLogModelChecks
         var unconfirmed = await fallback.Prepare(new() { Text = readout, ModelOnly = true }, "体力");
         Check(unconfirmed.Text.Length == 0 && unconfirmed.ArchiveText == readout,
             "A model-only input must not override the existing panel when scoring is unavailable.");
+
+        var stackCalls = 0;
+        var stackPanel = new TaskLogPanel(_ => { stackCalls++; return Task.FromResult<int?>(2); });
+        var frame = await stackPanel.Prepare(new()
+        {
+            Text = "at BetterGenshinImpact.GameTask.AutoTrackPath.TpTask.TpOnce(Double tpX) in D:\\a\\TpTask.cs:line 420",
+        }, "体力");
+        var exception = await stackPanel.Prepare(new() { Text = "System.InvalidOperationException: 传送失败" }, "体力");
+        Check(frame.Text.Length == 0 && stackCalls == 1 && exception.Text == "传送失败",
+            "Stack frames must be filtered and exception type names stripped before classification.");
     }
 
     private static void CheckZipRules(string root)

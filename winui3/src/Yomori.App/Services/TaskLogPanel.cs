@@ -10,6 +10,8 @@ internal sealed class TaskLogPanel
 {
     private static readonly Regex Markup = new(@"\[/?color(?::[^\]\r\n]*)?\]|<[^>\r\n]{1,300}>", RegexOptions.IgnoreCase);
     private static readonly Regex Technical = new(@"Traceback|\b(?:OCR|ONNX)\b|\.(?:cpp|hpp|dll|exe)\b|截图|截屏|窗口句柄|堆栈|点按元素战技|匹配到战斗脚本|正在检查画面|^Fetching:", RegexOptions.IgnoreCase);
+    private static readonly Regex StackFrame = new(@"^\s*at\s+[\w.<>+`]+\(|^--- End of (?:inner exception )?stack trace", RegexOptions.CultureInvariant);
+    private static readonly Regex ExceptionLine = new(@"^(?:(?:[A-Za-z_]\w*[.+])+)?(?:[A-Za-z_]\w*)?(?:Exception|Error)(?:\s*[:：]\s*(?<message>.*))?$", RegexOptions.CultureInvariant);
     private static readonly Regex Address = new(@"(?:https?|wss?)://\S+|[A-Za-z]:[\\/]\S+|(?:\d{1,3}\.){3}\d{1,3}", RegexOptions.IgnoreCase);
     private static readonly Regex Secret = new(@"密码|账号|用户名|口令|令牌|凭据|\b(?:password|token|secret|cookie|authorization)\b", RegexOptions.IgnoreCase);
     private static readonly Regex Human = new(@"[\p{IsCJKUnifiedIdeographs}]|[A-Za-z]{2,}\s+[A-Za-z]{2,}");
@@ -123,8 +125,11 @@ internal sealed class TaskLogPanel
         var text = Markup.Replace(isOk ? ok.Groups["message"].Value : line.Text, string.Empty)
             .Trim(' ', '\t', '▶', '▸', '✔', '■', '⚠', '✗', '✘').Trim();
         if (!line.Compact) text = LevelPrefix.Replace(TimePrefix.Replace(text, string.Empty), string.Empty);
+        if (ExceptionLine.Match(text) is { Success: true } exception)
+            text = exception.Groups["message"].Success ? exception.Groups["message"].Value.Trim() : string.Empty;
         ObserveDocumentMode(text);
-        if (text.Length == 0 || text.StartsWith("关键字命中：", StringComparison.Ordinal) || Technical.IsMatch(text) || Secret.IsMatch(text) || BareInput.IsMatch(text))
+        if (text.Length == 0 || text.StartsWith("关键字命中：", StringComparison.Ordinal) || Technical.IsMatch(text) ||
+            StackFrame.IsMatch(text) || Secret.IsMatch(text) || BareInput.IsMatch(text))
             return Task.FromResult(line.KeywordHit ? WithAnalysis(line, line.Text) : Create(line, archive, string.Empty, line.Kind));
 
         if (line.Kind == ExternalLogKind.TaskStart)
