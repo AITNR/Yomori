@@ -110,6 +110,50 @@ internal static class WindowFrameFanoutChecks
         await b.DisposeAsync();
         Check(released == 2 && locked == 3);
         Console.WriteLine("Shared producer and reader retirement checks passed.");
+        await CheckContinuous(key);
         Console.WriteLine("Window fanout checks passed.");
+    }
+
+    private static async Task CheckContinuous(WindowFrameFanout.Key key)
+    {
+        using var deadline = new CancellationTokenSource(5000);
+        using var video = new CancellationTokenSource();
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var count = 0;
+        Task<Buffer.Frame> Capture(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            var seq = Interlocked.Increment(ref count);
+            if (seq == 1) throw new WindowFrameFanout.NoNewFrameException();
+            return Task.FromResult(new Buffer.Frame(key.Source, seq,
+                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+        }
+        await using var producer = new WindowFrameProducer(key, TimeProvider.System, deadline.Token,
+            () => key, Capture, publish => publish(), video.Token, () => 30,
+            () => { stopped.TrySetResult(); return Task.CompletedTask; });
+        Task Release() => Task.CompletedTask;
+        await using var reserved = new ReadOnlyFramePump(producer, (_, _) => { }, _ => { }, Release);
+        int attempts = 0;
+        bool TryCopy(int index, bool reclaim)
+        {
+            if (++attempts == 1) return false;
+            if (attempts == 2) Check(!reclaim);
+            return true;
+        }
+        await using var active = new ReadOnlyFramePump(producer, TryCopy, _ => { }, Release, "video");
+        Check(count == 0);
+        var first = await active.BorrowAsync(deadline.Token);
+        Check(first.Image.Sequence >= 3 && active.Dropped >= 1);
+        active.Return(first);
+        await active.DisposeAsync();
+        await stopped.Task.WaitAsync(deadline.Token);
+        Check(!reserved.Completion.IsCompleted);
+        var second = await reserved.BorrowAsync(deadline.Token);
+        Check(second.Image.Sequence > first.Image.Sequence);
+        reserved.Return(second);
+        video.Cancel();
+        await reserved.Completion.WaitAsync(deadline.Token);
+        Check(producer.CaptureFailure == null);
+        Console.WriteLine("Continuous window demand, busy slot and cancellation checks passed.");
     }
 }

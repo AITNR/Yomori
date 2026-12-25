@@ -121,6 +121,9 @@ public sealed partial class YomoriMcpServer
                 }
             }
             catch (Exception cleanup) { FailureLog.Write("frame-pipe.cleanup-open", cleanup, diagnosticId, pid); }
+            lock (_groupGate)
+                if (stage == "open-source" && _windowVideo != null)
+                    return Err($"连续视频流未能打开。请检查窗口并更新代理后重连，或关闭连续视频流后重新开流。诊断编号 {diagnosticId}");
             return Err($"窗口流初始化失败，未切换来源。诊断编号 {diagnosticId}");
         }
     }

@@ -15,7 +15,7 @@ use crate::secret;
 use crate::shot;
 use crate::stats::StatsRecorder;
 use crate::task;
-use crate::window_capture::WindowFrames;
+use crate::window_capture::{video, WindowFrames};
 use crate::window_input::{self, InputState};
 use crate::wts;
 use std::cell::{Cell, OnceCell};
@@ -359,8 +359,10 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
     let mcp_abort = Arc::new(AtomicBool::new(false));
     let (mcp_tx, mcp_rx) = mpsc::channel::<McpWork>();
     let mcp_closed = Arc::new(AtomicBool::new(false));
+    let video_sources = Arc::new(video::Sources::default());
     let mcp_worker = thread::Builder::new().name("session-desktop".into()).spawn({
         let tx_mcp = tx.clone();
+        let probes = Arc::clone(&video_sources);
         let abort_mcp = Arc::clone(&mcp_abort);
         let closed = Arc::clone(&mcp_closed);
         let owner = Arc::clone(shared);
@@ -426,6 +428,14 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                 let mut reply = match call.op.as_str() {
                     "queue_capabilities" => desktop::reply_data(call.id, "queue_recovery_v1".into()),
                     "queue_inspect" | "queue_guard" => queue_evidence(&owner, &call),
+                    "gpu_video_info" => {
+                        let (epoch, leased) = {
+                            let state = owner.window_input.lock().unwrap();
+                            (state.epoch(), state.blocks_legacy())
+                        };
+                        probes.probe(&mut windows, &call, process_exe.as_deref().unwrap_or_default(), epoch, leased)
+                            .unwrap_or_else(|e| desktop::fail_reply(&call.id, e))
+                    }
                     "window_v2_capabilities" => desktop::reply_data(call.id,"window_v2".into()),
                     "fullscreen_capabilities" => desktop::reply_data(call.id, "fullscreen_v1".into()),
                     "fullscreen_inspect" | "fullscreen_bind" => {
@@ -640,7 +650,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
     }).map_err(|e| format!("启动桌面操作线程失败：kind={:?} os={:?}", e.kind(), e.raw_os_error()))?;
 
     let result = shared.output.attach(&tx, &shared.last_status).and_then(|_| read_loop(
-        &mut reader, &tx, &mcp_tx, &mcp_abort, shared, config, Duration::from_secs(seconds),
+        &mut reader, &tx, &mcp_tx, &mcp_abort, shared, config, Duration::from_secs(seconds), video_sources,
     ));
     let reason = match result {
         Ok(reason) => reason,
@@ -836,7 +846,14 @@ fn read_loop<R: std::io::Read>(
     shared: &Arc<Shared>,
     config: &SessionConfig,
     heartbeat: Duration,
+    video_sources: Arc<video::Sources>,
 ) -> Result<String, String> {
+    let owner = Arc::clone(shared);
+    let mut videos = video::Workers::new(video_sources.clone(), Arc::new(move |epoch, observe| {
+        if owner.recovery.lock().unwrap().as_ref().is_some_and(|(_, until)| *until > Instant::now()) { return false; }
+        let input = owner.window_input.lock().unwrap();
+        input.epoch() == epoch && (observe || !input.blocks_legacy())
+    }));
     let mut last_beat = Instant::now();
     let mut rel_buttons = RelativeButtonGuard { held: 0, shared };
     let mut mas_extension_logged = false;
@@ -934,10 +951,13 @@ fn read_loop<R: std::io::Read>(
                 process_exe, window_input, after_input_sequence, frame_timing, diagnostics, exclude_cursor,
             } => {
                 let normalized = op.trim().to_ascii_lowercase();
-                let requires_window = matches!(normalized.as_str(), "windows_list" | "window_v2_action" | "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "window_activate" | "gpu_window_info" | "gpu_window_read");
+                let video = matches!(normalized.as_str(), "gpu_video_info" | "gpu_video_read" | "gpu_video_stop" | "gpu_video_release");
+                let requires_window = video || matches!(normalized.as_str(), "windows_list" | "window_v2_action" | "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "window_activate" | "gpu_window_info" | "gpu_window_read");
                 let invalid = if process_exe.is_some() && !requires_window && !matches!(normalized.as_str(), "observe_window" | "gpu_info" | "gpu_read" | "gpu_control" | "gpu_png") { 1 }
                     else if process_exe.is_none() && requires_window { 2 }
                     else if window_input.is_some() && normalized != "window_input" { 3 }
+                    else if video && (op != normalized || after_input_sequence.is_some() || exclude_cursor || frame_timing
+                        || diagnostics || (op != "gpu_video_info" && !button.is_empty())) { 5 }
                     else if diagnostics && !matches!(normalized.as_str(), "gpu_control" | "gpu_v2_read") &&
                         !(normalized == "window_input" && window_input.as_ref().is_some_and(|i| matches!(i.action.as_str(), "click" | "move"))) { 4 }
                     else { 0 };
@@ -947,6 +967,7 @@ fn read_loop<R: std::io::Read>(
                 } else if matches!(normalized.as_str(), "abort" | "release_all" | "window_input_stop") {
                     if normalized != "window_input_stop" { mcp_abort.store(true, Ordering::Release); }
                     let released = shared.window_input.lock().unwrap().stop();
+                    videos.cancel_all();
                     let mut reply = if normalized != "window_input_stop" {
                         rel_buttons.held = 0;
                         let result = desktop::release_all(&id, &shared.log);
@@ -960,6 +981,20 @@ fn read_loop<R: std::io::Read>(
                         reply = desktop::fail_reply(&id, error);
                     }
                     send_mcp_reply(tx, reply, &shared.log, "回复窗口输入停止")?;
+                } else if op == "gpu_video_release" {
+                    let reply = match video_sources.release(&key) {
+                        Ok(()) => desktop::reply_data(id, "released".into()),
+                        Err(e) => desktop::fail_reply(&id, e),
+                    };
+                    send_mcp_reply(tx, reply, &shared.log, "释放只读窗口绑定")?;
+                } else if op == "gpu_video_stop" {
+                    if let Err(e) = videos.stop(&key, &text, &id, tx) {
+                        send_mcp_reply(tx, desktop::fail_reply(&id, e), &shared.log, "停止只读窗口视频")?;
+                    }
+                } else if op == "gpu_video_read" {
+                    if let Err(e) = videos.read(&id, &key, &text, process_exe.as_deref().unwrap_or_default(), (width, height), tx) {
+                        send_mcp_reply(tx, desktop::fail_reply(&id, e), &shared.log, "回复只读窗口视频")?;
+                    }
                 } else {
                     let queued = matches!(normalized.as_str(), "window_input" | "window_activate" | "window_v2_action")
                         .then(|| (shared.window_input.lock().unwrap().epoch(), Instant::now()));

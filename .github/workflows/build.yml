@@ -406,6 +406,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw '窗口 MCP 主控回归失败' }
           cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::tests
           if ($LASTEXITCODE -ne 0) { throw '窗口绑定代理回归失败' }
+          cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::video::tests | Tee-Object -Variable videoTests
+          if ($LASTEXITCODE -ne 0 -or -not ($videoTests -match 'test result: ok\. [1-9][0-9]* passed')) { throw '只读窗口连续视频回归失败或未执行' }
           cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib desktop::tests::releasing_input_reports_failure_and_still_attempts_every_release
           if ($LASTEXITCODE -ne 0) { throw '全局释放回归失败' }
           cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::gpu::pending_frame_keeps_source_until_confirmation_deadline

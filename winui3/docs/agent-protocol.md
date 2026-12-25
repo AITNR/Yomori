@@ -1,5 +1,14 @@
 # Yomori 主控端与会话代理通讯协议 v1
 
+## 连续只读窗口视频（代理 3.2.22）
+
+仅用于连续模式及其关闭清理，沿用 `mcp_call` / `mcp_reply` 的 ID 关联和本机 `window_pipe_v1`，不改变旧操作。以下操作均须指定 `processExe`，不接受 `windowInput`、`afterInputSequence`、诊断或输入租约。开流探测失败不自动降级。
+
+- `gpu_video_info`：`key` 是硬件 LUID，`button` 为 `foreground`（唯一前台且无窗口租约）或 `observe`（按 v2 选择，`text` 可传 `window_ref`）。在桌面线程解析并核验，返回只读 `windowBinding`、客户区尺寸及 `data` 中的 LUID；不启动 WGC。绑定限当前连接及停止代次，最多 8 个，空闲 35 秒失效。
+- `gpu_video_read`：`key` 为只读绑定，`text` 为主控分组独占的命名写槽，`width/height` 与探测一致。首次请求在独立线程创建本窗口的 WGC 采集器，后续每次请求返回一张更晚的真实源帧。`frameSeq` 与 `data` 为 WGC 的 100 ns 源时间，`capturedAtMs` 按帧龄换算；不生成待确认控制帧。约 1.2 秒无新帧时只返回 `data=window_video_idle`，不写槽、不生成票据，读者原有借还超时不变。每组一个在途请求，代理非阻塞有界投递，单个读者的输出互斥忙时跳过该读者。
+- `gpu_video_stop`：传相同绑定及写槽，停止对应采集，不排入桌面或视频读取队列。`data=stopped` 表示该槽已无活动采集或采集线程已释放所持资源，不表示驱动已回收物理显存。急停或断线取消相关工作；停止请求丢失时工作线程空闲约 3 秒退出。不得记录写槽、绑定、票据或图像内容。
+- `gpu_video_release`：每个成功的探测对应一次按绑定 `key` 归还，包括开流后尚未借帧就退出的情况。最后一个读者退出即删除绑定，不影响同窗口的其他读者。
+
 ## 窗口扩展 v2（本地试装）
 
 `window_v2_capabilities` 必须在同连接返回 `window_v2`。`windows_list` 传 `processExe`，结果在 `data` 中编码 JSON。`window_v2_action` 用 `button` 指明 foreground、restore、pick 或 pointer，`key` 传选择引用，点击用 `text` 传凭证，`x/y` 为客户区像素。仅 pick 签发预览，不能申请租约。
