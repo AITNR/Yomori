@@ -2768,6 +2768,7 @@ public sealed partial class MainViewModel : ObservableObject
             if (!ValidateChannel(remote.Channel, runTasks)) return;
         }
 
+        using var sharing = remote == null ? null : BeforeChannelWork([remote.Channel]);
         if (!IsRunning)
         {
             ResetSessions(plan);
@@ -2904,6 +2905,7 @@ public sealed partial class MainViewModel : ObservableObject
             _ = DialogHelper.ShowMessageAsync("任务无法执行", blocked.Reason);
             return;
         }
+        using var sharing = BeforeChannelWork(plan.ToLaunch.Select(entry => entry.Channel));
         _pendingScriptStarts++;
         try
         {
@@ -5963,6 +5965,16 @@ public sealed partial class MainViewModel : ObservableObject
         return channel is null ? null : FindExistingAgentServer(channel);
     }
 
+    // Read-only preflight for the experimental pop-out; never create or restart a gateway here.
+    internal (string Host, string User, string Generation)? InputProbeTarget(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id) || !IsSurfacePoppedOut(id) || !CanActivateWindow(id)) return null;
+        var channel = Config.Rdp.Channels.FirstOrDefault(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase));
+        if (channel is null || channel.InputLocked || _agentSessions.IsBusyForDailyPlan(channel)) return null;
+        var generation = _agentSessions.TryGetServer(channel)?.CurrentGeneration;
+        return generation is null ? null : (channel.Host, channel.User, generation);
+    }
+
     /// <summary>供本机 MCP 无弹窗发起指定通道连接（不弹阻塞对话框，兼容全部四种远程连接方式）。</summary>
     public async Task<(bool Started, string Error)> ConnectChannelFromMcpAsync(string channelId)
     {
@@ -8144,6 +8156,7 @@ public sealed partial class MainViewModel : ObservableObject
             await DialogHelper.ShowMessageAsync("任务无法执行", blocked.Reason);
             return;
         }
+        using var sharing = BeforeChannelWork([channel]);
         if (!ValidateChannel(channel, tasks) || !await EnsureChannelAgentsAsync(new[] { channel })) return;
 
         Task run = Task.CompletedTask;
@@ -8464,6 +8477,7 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task RunChannelAsync(RdpChannelSession session, IReadOnlyList<TaskConfig> tasks,
         ChannelLaunchPolicy policy = ChannelLaunchPolicy.Normal, CalendarLaunchContext? calendar = null)
     {
+        using var sharing = session.Channel is { } targetChannel ? BeforeChannelWork([targetChannel]) : null;
         // Reserve the command ID before preflight so failures before sending can be matched
         // to the same UI and protocol records as a successful dispatch.
         var commandId = Guid.NewGuid().ToString("N")[..12];

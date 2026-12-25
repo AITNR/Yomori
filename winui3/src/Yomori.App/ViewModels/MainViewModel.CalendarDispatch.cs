@@ -172,6 +172,7 @@ public sealed partial class MainViewModel
                 .GroupBy(item => item.ChannelId, StringComparer.OrdinalIgnoreCase)
                 .Select(group => group.First())
                 .ToArray();
+            using var sharing = BeforeChannelWork(targets.Select(target => target.Channel));
             var checks = targets.Length == 0
                 ? Array.Empty<CalendarCheckedTarget>()
                 : await Task.WhenAll(targets.Select(target => CheckCalendarTargetAsync(target, policy)));
