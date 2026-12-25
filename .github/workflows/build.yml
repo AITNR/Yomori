@@ -393,11 +393,14 @@ jobs:
         run: |
           dotnet run --project winui3/tests/WindowInputProbe/WindowInputProbe.csproj -c Release -- --self-test
           if ($LASTEXITCODE -ne 0) { throw '受控窗口绘制对照失败' }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: window-input-probe
-          path: winui3/tests/WindowInputProbe/bin/Release/net8.0-windows/
-          if-no-files-found: error
+          dotnet publish winui3/tests/WindowInputProbe/WindowInputProbe.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o sky-target
+          if ($LASTEXITCODE -ne 0) { throw '输入实测窗口打包失败' }
+          $sha = (Get-FileHash sky-target/WindowInputProbe.exe -Algorithm SHA256).Hash
+          "YOMORI_SKY_TARGET_SHA256=$sha" >> $env:GITHUB_ENV
+          $probe = Join-Path $env:ProgramFiles 'Yomori-SkyProbe'
+          New-Item -ItemType Directory -Path $probe -ErrorAction Stop | Out-Null
+          Copy-Item sky-target/WindowInputProbe.exe $probe -ErrorAction Stop
+          Write-Host "WindowInputProbe.exe SHA256=$sha"
 
       - name: 验证窗口 MCP 与 Rust 代理协议
         shell: pwsh
@@ -406,6 +409,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw '窗口 MCP 主控回归失败' }
           cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::tests
           if ($LASTEXITCODE -ne 0) { throw '窗口绑定代理回归失败' }
+          cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::gpu::sky_probe:: -- --include-ignored | Tee-Object -Variable skyTests
+          if ($LASTEXITCODE -ne 0 -or -not ($skyTests -match 'test result: ok\. 2 passed')) { throw 'SkyDrive 观察绑定或配套回执检查失败或未执行' }
           cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib desktop::tests::releasing_input_reports_failure_and_still_attempts_every_release
           if ($LASTEXITCODE -ne 0) { throw '全局释放回归失败' }
           cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::gpu::pending_frame_keeps_source_until_confirmation_deadline
@@ -839,5 +844,13 @@ jobs:
           path: |
             dist/*.zip
             dist/*.exe
+          retention-days: ${{ inputs.retention_days }}
+          if-no-files-found: error
+
+      - name: 归档同次构建的输入实测窗口
+        uses: actions/upload-artifact@v4
+        with:
+          name: window-input-probe
+          path: sky-target/WindowInputProbe.exe
           retention-days: ${{ inputs.retention_days }}
           if-no-files-found: error

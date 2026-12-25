@@ -19,6 +19,7 @@
 #include "ycn_dirty_pending.h"
 #include "ycn_dirty_stats.h"
 #include "ycn_teardown_policy.h"
+#include "ycn_probe_order.h"
 
 /* WIN32_LEAN_AND_MEAN 必须定义：否则 windows.h 引入 shellapi.h，其 NIIF_* 宏
  * 会与 freerdp rail.h 的 NIIF 枚举冲突（C2059）。spike 已踩过 */
@@ -108,6 +109,7 @@ typedef struct
 	uint32_t flags;
 	uint16_t x;
 	uint16_t y;
+	int64_t probe_id;
 } YcnMouseReq;
 
 typedef struct
@@ -115,9 +117,12 @@ typedef struct
 	int down;
 	int extended;
 	uint16_t scancode;
+	int64_t probe_id;
 } YcnKeyReq;
 
 #define YCN_INPUT_QUEUE_CAP 64
+#define YCN_PROBE_CAP 256
+typedef struct { int64_t id, qpc; } YcnProbeResult;
 
 /* Values 0–4 are the existing input and disconnect diagnostics. */
 enum
@@ -237,6 +242,9 @@ typedef struct
 	YcnKeyReq key_q[YCN_INPUT_QUEUE_CAP];
 	int key_head;
 	int key_tail;
+	YcnProbeResult probe_results[YCN_PROBE_CAP];
+	unsigned probe_count;
+	int64_t probe_cancel_through;
 	/* 待同步的键盘 toggle 状态（KBD_SYNC_* 位掩码）。
 	 * ⚠️ 小键盘 0-9 与 Insert/Home/PgUp/End/PgDn/方向键在 Set1 里**共用扫描码**
 	 *   （如 Numpad1 与 End 都是 0x4F），唯一区别就是 extended 位 + 服务器侧 NumLock。
@@ -492,6 +500,35 @@ static uint64_t ycn_qpc_now(void)
 	LARGE_INTEGER t;
 	QueryPerformanceCounter(&t);
 	return (uint64_t)t.QuadPart;
+}
+
+/* Called under g_lock. Overflow leaves an unmatched sample in the bounded UI ledger. */
+static void probe_result_locked(YcnSession* s, int64_t id, int64_t qpc)
+{
+	if (s->probe_count < YCN_PROBE_CAP)
+	{
+		YcnProbeResult* item = &s->probe_results[s->probe_count++];
+		item->id = id;
+		item->qpc = qpc;
+	}
+}
+
+static int probe_cancelled(YcnSession* s, int64_t id)
+{
+	int cancelled;
+	EnterCriticalSection(&g_lock);
+	cancelled = id <= s->probe_cancel_through;
+	if (cancelled) probe_result_locked(s, id, -2);
+	LeaveCriticalSection(&g_lock);
+	return cancelled;
+}
+
+static void probe_sent(YcnSession* s, int64_t id, BOOL sent)
+{
+	int64_t stamp = sent ? (int64_t)ycn_qpc_now() : 0;
+	EnterCriticalSection(&g_lock);
+	probe_result_locked(s, id, stamp);
+	LeaveCriticalSection(&g_lock);
 }
 
 static double ycn_ticks_to_ms(uint64_t ticks)
@@ -4122,13 +4159,15 @@ static DWORD WINAPI event_loop(LPVOID arg)
 				int output_mode = YCN_RDP_OUTPUT_FULL;
 				int refresh_flags = 0;
 				EnterCriticalSection(&g_lock);
-				if (s->mouse_head != s->mouse_tail)
+				if (s->mouse_head != s->mouse_tail &&
+				    (s->key_head == s->key_tail || !ycn_probe_key_first(s->mouse_q[s->mouse_tail].probe_id,
+				                                                        s->key_q[s->key_tail].probe_id)))
 				{
 					m = s->mouse_q[s->mouse_tail];
 					s->mouse_tail = (s->mouse_tail + 1) % YCN_INPUT_QUEUE_CAP;
 					have_m = 1;
 				}
-				if (s->key_head != s->key_tail)
+				if (s->key_head != s->key_tail && (!have_m || !m.probe_id || !s->key_q[s->key_tail].probe_id))
 				{
 					k = s->key_q[s->key_tail];
 					s->key_tail = (s->key_tail + 1) % YCN_INPUT_QUEUE_CAP;
@@ -4300,17 +4339,21 @@ static DWORD WINAPI event_loop(LPVOID arg)
 					BOOL sent = freerdp_input_send_synchronize_event(instance->context->input, sync_flags);
 					observe_send(s, instance->context, 0, sent ? 1 : 0, send_failures);
 				}
-				if (have_m)
+				/* A stop must not discard an already queued button/key up. */
+				if (have_m && (!m.probe_id || !ycn_probe_mouse_cancellable(m.flags) ||
+				               !probe_cancelled(s, m.probe_id)))
 				{
 					BOOL sent = freerdp_input_send_mouse_event(instance->context->input, m.flags, m.x, m.y);
+					if (m.probe_id) probe_sent(s, m.probe_id, sent);
 					observe_send(s, instance->context, 1, sent ? 1 : 0, send_failures);
 				}
-				if (have_k)
+				if (have_k && (!k.probe_id || !k.down || !probe_cancelled(s, k.probe_id)))
 				{
 					UINT32 rdp_scancode = MAKE_RDP_SCANCODE(k.scancode, k.extended ? TRUE : FALSE);
 					const unsigned kind = k.down ? 2 : 3;
 					BOOL sent = freerdp_input_send_keyboard_event_ex(instance->context->input,
 					                                               k.down ? TRUE : FALSE, TRUE, rdp_scancode);
+					if (k.probe_id) probe_sent(s, k.probe_id, sent);
 					observe_send(s, instance->context, kind, sent ? 1 : 0, send_failures);
 				}
 				if (!have_m && !have_k && !have_sync && !have_suppress && !refresh_flags)
@@ -4817,6 +4860,8 @@ static int ycn_connect_impl(const ycn_rdp_params* params, const ycn_rdp_callback
 	s->mouse_tail = 0;
 	s->key_head = 0;
 	s->key_tail = 0;
+	s->probe_count = 0;
+	s->probe_cancel_through = 0;
 	s->sync_flags = 0;
 	s->pending_sync = 0;
 	s->pending_suppress = -1;
@@ -5366,7 +5411,36 @@ static int wake_input_locked(YcnSession* s)
 	return error ? (int)HRESULT_FROM_WIN32(error) : YCN_ERR_INPUT_WAKE_UNAVAILABLE;
 }
 
+YCN_API int ycn_rdp_probe_read_v1(int session, int64_t cancel_through, int64_t* id, int64_t* qpc)
+{
+	int rc = 0;
+	YcnSession* s;
+	if (!id || !qpc || cancel_through < 0) return YCN_ERR_INVALID_ARG;
+	*id = *qpc = 0;
+	EnterCriticalSection(&g_lock);
+	s = find_session(session);
+	if (!s) rc = YCN_ERR_SESSION_NOT_FOUND;
+	else
+	{
+		if (cancel_through > s->probe_cancel_through) s->probe_cancel_through = cancel_through;
+		if (s->probe_count)
+		{
+			const YcnProbeResult* sample = &s->probe_results[--s->probe_count];
+			*id = sample->id;
+			*qpc = sample->qpc;
+			rc = 1;
+		}
+	}
+	LeaveCriticalSection(&g_lock);
+	return rc;
+}
+
 YCN_API int ycn_rdp_send_mouse(int session, uint32_t flags, uint16_t x, uint16_t y)
+{
+	return ycn_rdp_probe_mouse_v1(session, flags, x, y, 0);
+}
+
+YCN_API int ycn_rdp_probe_mouse_v1(int session, uint32_t flags, uint16_t x, uint16_t y, int64_t id)
 {
 	YcnSession* s;
 	int rc;
@@ -5394,12 +5468,14 @@ YCN_API int ycn_rdp_send_mouse(int session, uint32_t flags, uint16_t x, uint16_t
 		}
 		if (s->mouse_head != s->mouse_tail)
 		{
-			int tail = s->mouse_tail;
+			int tail = ycn_probe_mouse_candidate(s->mouse_head, s->mouse_tail, YCN_INPUT_QUEUE_CAP, id);
 			uint32_t tailFlags = s->mouse_q[tail].flags;
 			/* 仅当新旧 flags 完全相同且是移动类（含 MOVE 位、非按下）时覆盖队尾。
 			 * 拖拽 MOVE(0x1800) 也合并（RDP 语义允许丢中间点）；滚轮/按下/释放不动 */
-			if (tailFlags == flags && (flags & 0x0800u) != 0 && (flags & 0x8000u) == 0)
+			if (ycn_probe_merge(flags, tailFlags, id, s->mouse_q[tail].probe_id))
 			{
+				if (id) probe_result_locked(s, s->mouse_q[tail].probe_id, -1);
+				s->mouse_q[tail].probe_id = id;
 				s->mouse_q[tail].x = x;
 				s->mouse_q[tail].y = y;
 				LeaveCriticalSection(&g_lock);
@@ -5415,6 +5491,7 @@ YCN_API int ycn_rdp_send_mouse(int session, uint32_t flags, uint16_t x, uint16_t
 		s->mouse_q[s->mouse_head].flags = flags;
 		s->mouse_q[s->mouse_head].x = x;
 		s->mouse_q[s->mouse_head].y = y;
+		s->mouse_q[s->mouse_head].probe_id = id;
 		s->mouse_head = next;
 		rc = YCN_OK;
 	}
@@ -5423,6 +5500,11 @@ YCN_API int ycn_rdp_send_mouse(int session, uint32_t flags, uint16_t x, uint16_t
 }
 
 YCN_API int ycn_rdp_send_key(int session, int down, int extended, uint16_t scancode)
+{
+	return ycn_rdp_probe_key_v1(session, down, extended, scancode, 0);
+}
+
+YCN_API int ycn_rdp_probe_key_v1(int session, int down, int extended, uint16_t scancode, int64_t id)
 {
 	YcnSession* s;
 	int rc;
@@ -5455,6 +5537,7 @@ YCN_API int ycn_rdp_send_key(int session, int down, int extended, uint16_t scanc
 		s->key_q[s->key_head].down = down;
 		s->key_q[s->key_head].extended = extended;
 		s->key_q[s->key_head].scancode = scancode;
+		s->key_q[s->key_head].probe_id = id;
 		s->key_head = next;
 		rc = YCN_OK;
 	}

@@ -28,6 +28,13 @@
     <Compile Include="..\..\src\Yomori.App\Services\LowLevelKeyboardHook.cs" Link="Production\LowLevelKeyboardHook.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\InitWizardState.cs" Link="Production\InitWizardState.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\RdpInputMapper.cs" Link="Production\RdpInputMapper.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\RdpInputProbe.cs" Link="Production\RdpInputProbe.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\CodexObservationGuard.cs" Link="Production\CodexObservationGuard.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\CodexRpc.cs" Link="Production\CodexRpc.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\CodexAppServerClient.cs" Link="Production\CodexAppServerClient.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\CodexChannelSession.cs" Link="Production\CodexChannelSession.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\SkyReceipt.cs" Link="Production\SkyReceipt.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\SkyTestRun.cs" Link="Production\SkyTestRun.cs" />
     <Compile Include="..\..\src\Yomori.App\Helpers\FormatHelper.cs" Link="Production\FormatHelper.cs" />
   </ItemGroup>
 </Project>

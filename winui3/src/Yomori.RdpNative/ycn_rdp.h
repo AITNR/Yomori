@@ -317,6 +317,13 @@ YCN_API int ycn_rdp_send_mouse(int session, uint32_t flags, uint16_t x, uint16_t
 /* 键盘注入。scancode 为 RDP 扫描码（VSC），extended 为扩展键位 */
 YCN_API int ycn_rdp_send_key(int session, int down, int extended, uint16_t scancode);
 
+/* Optional window probe. Positive per-process sequence numbers, no input payload in results.
+ * read: 1 = sample (QPC > 0, failure 0, merged -1, cancelled -2), 0 = empty, <0 = error.
+ * cancel_through suppresses unsent probe operations up to that id, never releases. */
+YCN_API int ycn_rdp_probe_mouse_v1(int session, uint32_t flags, uint16_t x, uint16_t y, int64_t id);
+YCN_API int ycn_rdp_probe_key_v1(int session, int down, int extended, uint16_t scancode, int64_t id);
+YCN_API int ycn_rdp_probe_read_v1(int session, int64_t cancel_through, int64_t* id, int64_t* qpc);
+
 /* ---- 键盘 toggle 同步位（KBD_SYNC_*，TS_SYNCHRONIZE；与 FreeRDP input.h 同值） ----
  * ⚠️ 每位只在对应锁**开启**时置 1 —— 这是状态快照，不是「按一下」的动作。
  * 0x01 ScrollLock / 0x02 NumLock / 0x04 CapsLock / 0x08 KanaLock */
