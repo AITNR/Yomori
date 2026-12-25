@@ -49,16 +49,13 @@ public sealed partial class RdpView
         var target = vm.InputProbeTarget(channelId);
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         var duration = Stopwatch.StartNew();
-        var probe = new RdpInputProbe(session, EnqueueProbePacket);
+        bool timed = RdpNativeInterop.HasInputProbe();
+        var probe = new RdpInputProbe(session, timed ? EnqueueProbePacket : EnqueueSharedPacket, timed);
         bool active = false, started = false, reported = false;
         uint? dragId = null;
         string reason = "";
         status.Text = $"{label} · 只读 · 仅限隔离测试，不限制 Skydive 的桌面权限";
-        if (!RdpNativeInterop.HasInputProbe())
-        {
-            action.IsEnabled = false;
-            status.Text = "缺少验证接口，请使用同一构建的完整测试包。";
-        }
+        if (!timed) status.Text += " · 仅测入队，已入队操作不可撤回";
 
         bool Current() => active && probe.Matches(client.Session) && client.State == RdpClientState.Connected &&
             ReferenceEquals(client, _client) && ReferenceEquals(client, vm.GetSurfaceClient(channelId)) &&
@@ -68,6 +65,7 @@ public sealed partial class RdpView
 
         bool Drain(long cancelThrough = 0)
         {
+            if (!timed) return true;
             for (int i = 0; i < 256; i++)
             {
                 int result = RdpNativeInterop.ycn_rdp_probe_read_v1(session, cancelThrough, out long id, out long qpc);
@@ -143,6 +141,7 @@ public sealed partial class RdpView
             duration.Restart();
             action.Content = "停止转发";
             status.Text = $"{label} · 验证中（最长 5 分钟）· 未隔离桌面，失焦即停止";
+            if (!timed) status.Text += " · 仅测入队";
             timer.Start();
         };
         owner.Activated += (_, e) =>
@@ -222,6 +221,12 @@ public sealed partial class RdpView
             if (kind != Kind.Move) Pulse();
         }
     }
+
+    // Shared ABI 1: pass the captured session, never resolve the mutable client again.
+    private static bool EnqueueSharedPacket(int session, RdpInputProbe.Packet packet, long _) =>
+        packet.Type == Kind.Key
+            ? RdpNativeInterop.ycn_rdp_send_key(session, (int)packet.Flags, packet.Y, packet.X) == 0
+            : RdpNativeInterop.ycn_rdp_send_mouse(session, packet.Flags, packet.X, packet.Y) == 0;
 
     private static bool EnqueueProbePacket(int session, RdpInputProbe.Packet packet, long id) =>
         packet.Type == Kind.Key

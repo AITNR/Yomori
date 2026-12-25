@@ -3,7 +3,7 @@ using System.Diagnostics;
 namespace Yomori.Models;
 
 // One UI-thread experiment, one immutable native session. No claim about external input identity.
-internal sealed class RdpInputProbe(int session, Func<int, RdpInputProbe.Packet, long, bool> enqueue)
+internal sealed class RdpInputProbe(int session, Func<int, RdpInputProbe.Packet, long, bool> enqueue, bool timed = true)
 {
     internal enum Kind { Move, Button, Wheel, Key }
     internal readonly record struct Packet(Kind Type, uint Flags, ushort X, ushort Y)
@@ -23,7 +23,8 @@ internal sealed class RdpInputProbe(int session, Func<int, RdpInputProbe.Packet,
     internal int Pending => _pending.Count;
     internal bool Stopped { get; private set; }
     internal int CleanupFailures { get; private set; }
-    internal bool Uncertain => _failed != 0 || CleanupFailures != 0 || Pending != 0;
+    private bool _unverifiedRelease;
+    internal bool Uncertain => _unverifiedRelease || _failed != 0 || CleanupFailures != 0 || Pending != 0;
     internal bool Matches(int current) => !Stopped && session > 0 && session == current;
 
     internal static bool TryMap(double x, double y, double width, double height, double rw, double rh,
@@ -71,7 +72,9 @@ internal sealed class RdpInputProbe(int session, Func<int, RdpInputProbe.Packet,
         if (!cleanup && Pending >= 46) { _overflow++; return false; }
         long id = LastId = Interlocked.Increment(ref _nextId);
         if (!enqueue(session, packet, id)) { _failed++; return false; }
-        _pending.Add(id, (packet.Type, start, Stopwatch.GetTimestamp(), cleanup));
+        long queued = Stopwatch.GetTimestamp();
+        if (timed) _pending.Add(id, (packet.Type, start, queued, cleanup));
+        else if (!cleanup) Record(packet.Type, start, queued, 0);
         return true;
     }
 
@@ -83,18 +86,24 @@ internal sealed class RdpInputProbe(int session, Func<int, RdpInputProbe.Packet,
         if (qpc == -2) { _cancelled++; return true; }
         if (qpc <= 0 || qpc < sample.Start) { _failed++; return false; }
         if (sample.Cleanup) return true;
-        if (!_samples.TryGetValue(sample.Type, out var list)) _samples.Add(sample.Type, list = new());
-        if (list.Count >= 16384) { _overflow++; return true; }
-        list.Add((Stopwatch.GetElapsedTime(sample.Start, sample.Queued).TotalMilliseconds,
-                  Stopwatch.GetElapsedTime(sample.Start, qpc).TotalMilliseconds));
+        Record(sample.Type, sample.Start, sample.Queued, qpc);
         return true;
+    }
+
+    private void Record(Kind type, long start, long queued, long sent)
+    {
+        if (!_samples.TryGetValue(type, out var list)) _samples.Add(type, list = new());
+        if (list.Count >= 16384) { _overflow++; return; }
+        list.Add((Stopwatch.GetElapsedTime(start, queued).TotalMilliseconds,
+                  sent > 0 ? Stopwatch.GetElapsedTime(start, sent).TotalMilliseconds : double.NaN));
     }
 
     internal void Stop(Action<long> cancel)
     {
         if (Stopped) return;
         Stopped = true;
-        cancel(LastId);
+        if (timed) cancel(LastId);
+        else _unverifiedRelease = Button != 0 || _keys.Count != 0;
         // Track release results too; never replay a release whose delivery is unknown.
         if (Button != 0 && !Send(new(Kind.Button, Button, _x, _y), Stopwatch.GetTimestamp(), true)) CleanupFailures++;
         Button = 0;
@@ -114,7 +123,10 @@ internal sealed class RdpInputProbe(int session, Func<int, RdpInputProbe.Packet,
     internal string Report()
     {
         var rows = _samples.Select(pair => $"{pair.Key} n={pair.Value.Count} " +
-            $"入队={Percentiles(pair.Value.Select(x => x.QueueMs))} 转发={Percentiles(pair.Value.Select(x => x.SendMs))}");
+            $"入队={Percentiles(pair.Value.Select(x => x.QueueMs))}" +
+            (timed ? $" 转发={Percentiles(pair.Value.Select(x => x.SendMs))}" : ""));
+        if (!timed) return $"P50/P95 ms（仅入队，原生发送、合并和释放无回执） {string.Join("；", rows)}；" +
+            $"入队失败={_failed} 超限={_overflow} 清理入队失败={CleanupFailures}";
         return $"P50/P95 ms（非远端回执） {string.Join("；", rows)}；合并={_merged} 取消={_cancelled} " +
             $"失败={_failed} 未知={Pending} 超限={_overflow} 清理入队失败={CleanupFailures}";
     }

@@ -66,5 +66,12 @@ internal static class InputProbeChecks
         Check(!stalled.Key(true, false, 1, start), "reserve release slots");
         stalled.Stop(_ => { });
         Check(stalled.Pending == 63 && stalled.CleanupFailures == 0, "release all even when consumer stalls");
+
+        int count = 0;
+        var shared = new Probe(34, (session, _, _) => { count++; return session == 34; }, timed: false);
+        for (int i = 0; i < 100; i++) Check(shared.Key(true, true, 72, start), "shared ABI repeat");
+        shared.Stop(_ => throw new InvalidOperationException("shared bridge does not support cancellation"));
+        Check(count == 101 && shared.Pending == 0 && shared.Uncertain, "shared cleanup cannot confirm release");
+        Check(shared.Report().Contains("仅入队") && !shared.Report().Contains("转发="), "never invent send times");
     }
 }

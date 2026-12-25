@@ -586,6 +586,15 @@ def decode_offline(lib: ctypes.CDLL, freerdp: ctypes.CDLL, h264_path: Path,
 
 
 def check_input_probe(lib):
+    extensions = [hasattr(lib, f"ycn_rdp_probe_{name}_v1") for name in ("mouse", "key", "read")]
+    if not any(extensions):
+        # Pinned shared ABI 1 exposes enqueue only. Exercise the actual fallback exports.
+        mouse, key = lib.ycn_rdp_send_mouse, lib.ycn_rdp_send_key
+        _configure(mouse, ctypes.c_int, ctypes.c_int, ctypes.c_uint32, ctypes.c_uint16, ctypes.c_uint16)
+        _configure(key, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint16)
+        assert mouse(-1, 0x0800, 10, 20) == -4 and key(-1, 0, 1, 0x48) == -4
+        return {"mode": "enqueue_only", "missing_session_rejected": True}
+    assert all(extensions), "incomplete input probe ABI"
     mouse, key, read = lib.ycn_rdp_probe_mouse_v1, lib.ycn_rdp_probe_key_v1, lib.ycn_rdp_probe_read_v1
     i, u16, i64 = ctypes.c_int, ctypes.c_uint16, ctypes.c_int64
     _configure(mouse, i, i, ctypes.c_uint32, u16, u16, i64)
