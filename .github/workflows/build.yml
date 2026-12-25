@@ -408,6 +408,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw '窗口绑定代理回归失败' }
           cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::video::tests | Tee-Object -Variable videoTests
           if ($LASTEXITCODE -ne 0 -or -not ($videoTests -match 'test result: ok\. [1-9][0-9]* passed')) { throw '只读窗口连续视频回归失败或未执行' }
+          cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::video::publisher::tests | Tee-Object -Variable publisherTests
+          if ($LASTEXITCODE -ne 0 -or -not ($publisherTests -match 'test result: ok\. [1-9][0-9]* passed')) { throw '窗口视频发布器回归失败或未执行' }
           cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib desktop::tests::releasing_input_reports_failure_and_still_attempts_every_release
           if ($LASTEXITCODE -ne 0) { throw '全局释放回归失败' }
           cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::gpu::pending_frame_keeps_source_until_confirmation_deadline
@@ -479,6 +481,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "C++ 取帧读者回归编译失败，退出码 $LASTEXITCODE" }
           & $exe
           if ($LASTEXITCODE -ne 0) { throw "C++ 取帧读者回归失败，退出码 $LASTEXITCODE" }
+          $reader = Join-Path $env:RUNNER_TEMP 'window_video_reader.exe'
+          & cl.exe /nologo /std:c++17 /EHsc /W4 /O2 /MT "/Fo$scratch\window_video_reader.obj" "/Fe$reader" winui3/tests/window_video_reader.cpp /link dxgi.lib d3d11.lib
+          if ($LASTEXITCODE -ne 0) { throw '窗口视频像素读者编译失败' }
+          & $reader --self-test
+          if ($LASTEXITCODE -ne 0) { throw '窗口视频像素标记回归失败' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: window-video-reader
+          path: ${{ runner.temp }}/window_video_reader.exe
+          if-no-files-found: error
 
       - name: 验证 Rust 外部日志、进程状态、桌面操作和统计诊断
         shell: pwsh

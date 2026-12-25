@@ -726,19 +726,18 @@ public sealed partial class AgentSessionServer : IDisposable
         if (_session is { } session) Interlocked.Increment(ref session.WindowInputStopEpoch);
     }
 
-    // Only the camera-like read path may bypass WindowCaptureGate. The agent never
-    // sees a lease, control operation or input fence through this entry point.
-    internal async Task<McpReplyFrame> ReadWindowVideoAsync(string generation, int epoch, string exe,
-        string binding, string slot, int width, int height, CancellationToken cancellation)
+    // Only the verified read-only publisher bypasses WindowCaptureGate. No per-frame RPC.
+    internal async Task StartWindowVideoAsync(string generation, int epoch, string exe,
+        string binding, string first, string second, int width, int height, CancellationToken cancellation)
     {
         bool Current() => CaptureEpoch(generation) == epoch;
         if (!Current()) throw new InvalidOperationException("视频源已停止");
-        var call = new McpCallFrame { Op = "gpu_video_read", ProcessExe = exe, Key = binding, Text = slot,
+        var call = new McpCallFrame { Op = "gpu_video_start_v1", ProcessExe = exe, Key = binding, Text = first + "|" + second,
             Width = width, Height = height };
         var reply = await CallMcpAsync(generation, call, TimeSpan.FromSeconds(4), cancellation, Current).ConfigureAwait(false);
         cancellation.ThrowIfCancellationRequested();
-        if (!Current() || !reply.Ok) throw new InvalidOperationException("只读视频源失效或取帧失败");
-        return reply;
+        if (!Current() || !reply.Ok || reply.Data != "window_publisher_v1" || reply.WindowBinding != null || reply.FrameSeq != 0)
+            throw new InvalidOperationException("窗口视频发布未就绪，请更新代理并重连");
     }
 
     internal async Task StopWindowVideoAsync(string generation, string exe, string binding, string slot)

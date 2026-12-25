@@ -42,7 +42,7 @@ public sealed partial class YomoriMcpServer
             if (!_pipes.TryGetValue(stream, out var live))
                 return _pipeReceipts.Confirms(operation, stream) ? Ok(new { stream, closed = true }) :
                     Reject("frame-pipe.unknown-stream", "只读管道不存在");
-            if (operation == "status") return Ok(new { stream, connected = live.Connected, confirmed = live.Returned, dropped = live.Dropped });
+            if (operation == "status") return Ok(new { stream, connected = live.Connected, confirmed = live.Returned, dropped = live.Dropped, video = live.VideoStatus });
             try
             {
                 live.Stop();

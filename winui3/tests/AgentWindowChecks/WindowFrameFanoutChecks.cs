@@ -120,16 +120,28 @@ internal static class WindowFrameFanoutChecks
         using var video = new CancellationTokenSource();
         var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var count = 0;
-        Task<Buffer.Frame> Capture(CancellationToken token)
+        Check(VideoLayout.Magic == 0x31564d59 && VideoLayout.Bytes == 192 && VideoLayout.Version == 1 &&
+            VideoLayout.Slot(0) * 8 == 128 && VideoLayout.Slot(1) * 8 == 160 && VideoLayout.Published == 11 && VideoLayout.End == 13);
+        Check(VideoLayout.Latest(0, 0, 0) == -1 && VideoLayout.Latest(2, 1, 1) == 0 &&
+            VideoLayout.Latest(3, 4, 2) == 1 && VideoLayout.Latest(4, 0, 4) == -1);
+        using (var fanout = new WindowFrameFanout(key, TimeProvider.System))
         {
-            token.ThrowIfCancellationRequested();
-            var seq = Interlocked.Increment(ref count);
-            if (seq == 1) return Task.FromResult(Buffer.Frame.Idle(key.Source));
-            return Task.FromResult(new Buffer.Frame(key.Source, seq,
-                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+            var reader = fanout.JoinReader(key, (_, _) => true, null, 20);
+            Task<int> Send(long ticks) => fanout.TickAsync(_ => Task.FromResult(new Buffer.Frame(key.Source, ticks,
+                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())), () => key, deadline.Token);
+            Check(await Send(19) == 0 && await Send(20) == 0 && reader.Borrow(key.Source) == null);
+            Check(await Send(21) == 1 && reader.Borrow(key.Source)!.Image.Sequence == 21);
+        }
+        async Task<Buffer.Frame> Capture(CancellationToken token)
+        {
+            await Task.Delay(8, token);
+            if (Interlocked.Increment(ref count) == 1) return Buffer.Frame.Idle(key.Source);
+            long ticks = (long)((Int128)System.Diagnostics.Stopwatch.GetTimestamp() * 10_000_000 /
+                System.Diagnostics.Stopwatch.Frequency);
+            return new Buffer.Frame(key.Source, ticks, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         }
         await using var producer = new WindowFrameProducer(key, TimeProvider.System, deadline.Token,
-            () => key, Capture, publish => publish(), video.Token, () => 30,
+            () => key, Capture, publish => publish(), video.Token, new VideoCounters(() => 30),
             () => { stopped.TrySetResult(); return Task.CompletedTask; });
         Task Release() => Task.CompletedTask;
         await using var reserved = new ReadOnlyFramePump(producer, (_, _) => { }, _ => { }, Release);
@@ -143,7 +155,7 @@ internal static class WindowFrameFanoutChecks
         await using var active = new ReadOnlyFramePump(producer, TryCopy, _ => { }, Release, "video");
         Check(count == 0);
         var first = await active.BorrowAsync(deadline.Token);
-        Check(first.Image.Sequence >= 3 && active.Dropped >= 1);
+        Check(count >= 3 && active.Dropped >= 1 && active.VideoStatus != null);
         active.Return(first);
         await active.DisposeAsync();
         await stopped.Task.WaitAsync(deadline.Token);

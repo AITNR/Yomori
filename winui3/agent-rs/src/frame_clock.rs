@@ -36,6 +36,8 @@ impl Stamp {
 }
 
 impl Candidate {
+    pub(super) fn source(&self) -> i64 { self.source }
+
     pub(super) fn source_to_dequeue_us(&self) -> Option<u64> {
         u64::try_from(self.observed - self.source).ok().map(|ticks| ticks / 10)
     }

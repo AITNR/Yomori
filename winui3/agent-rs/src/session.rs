@@ -951,7 +951,7 @@ fn read_loop<R: std::io::Read>(
                 process_exe, window_input, after_input_sequence, frame_timing, diagnostics, exclude_cursor,
             } => {
                 let normalized = op.trim().to_ascii_lowercase();
-                let video = matches!(normalized.as_str(), "gpu_video_info" | "gpu_video_read" | "gpu_video_stop" | "gpu_video_release");
+                let video = matches!(normalized.as_str(), "gpu_video_info" | "gpu_video_read" | "gpu_video_stop" | "gpu_video_release" | "gpu_video_start_v1");
                 let requires_window = video || matches!(normalized.as_str(), "windows_list" | "window_v2_action" | "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "window_activate" | "gpu_window_info" | "gpu_window_read");
                 let invalid = if process_exe.is_some() && !requires_window && !matches!(normalized.as_str(), "observe_window" | "gpu_info" | "gpu_read" | "gpu_control" | "gpu_png") { 1 }
                     else if process_exe.is_none() && requires_window { 2 }
@@ -990,6 +990,10 @@ fn read_loop<R: std::io::Read>(
                 } else if op == "gpu_video_stop" {
                     if let Err(e) = videos.stop(&key, &text, &id, tx) {
                         send_mcp_reply(tx, desktop::fail_reply(&id, e), &shared.log, "停止只读窗口视频")?;
+                    }
+                } else if op == "gpu_video_start_v1" {
+                    if let Err(e) = videos.start(&id, &key, &text, process_exe.as_deref().unwrap_or_default(), (width, height), tx) {
+                        send_mcp_reply(tx, desktop::fail_reply(&id, e), &shared.log, "启动窗口发布")?;
                     }
                 } else if op == "gpu_video_read" {
                     if let Err(e) = videos.read(&id, &key, &text, process_exe.as_deref().unwrap_or_default(), (width, height), tx) {

@@ -11,6 +11,7 @@ internal sealed class WindowFrameFanout : IDisposable
     private readonly Key _key;
     private readonly TimeProvider _time;
     private readonly Dictionary<Buffer, (Func<int, bool, bool> Copy, string? DiagnosticId)> _readers = new();
+    private readonly Dictionary<Buffer, long> _joined = new();
     private bool _closed, _capturing;
     private long _last;
 
@@ -27,7 +28,7 @@ internal sealed class WindowFrameFanout : IDisposable
     internal Buffer Join(Key verified, Action<int, bool> copy, string? diagnosticId = null) =>
         JoinReader(verified, (index, reclaim) => { copy(index, reclaim); return true; }, diagnosticId);
 
-    internal Buffer JoinReader(Key verified, Func<int, bool, bool> copy, string? diagnosticId)
+    internal Buffer JoinReader(Key verified, Func<int, bool, bool> copy, string? diagnosticId, long after = 0)
     {
         ArgumentNullException.ThrowIfNull(copy);
         lock (_gate)
@@ -36,6 +37,7 @@ internal sealed class WindowFrameFanout : IDisposable
                 throw new InvalidOperationException("Window group unavailable");
             var reader = new Buffer(verified.Source, _time);
             _readers.Add(reader, (copy, diagnosticId));
+            if (after > 0) _joined.Add(reader, after);
             return reader;
         }
     }
@@ -45,6 +47,7 @@ internal sealed class WindowFrameFanout : IDisposable
     {
         lock (_gate)
         {
+            _joined.Remove(reader);
             if (_readers.Remove(reader)) reader.Close();
             else if (reader.Reason == null) throw new InvalidOperationException("Unknown reader");
             return reader.Drained;
@@ -95,6 +98,11 @@ internal sealed class WindowFrameFanout : IDisposable
                 foreach (var (reader, output) in cohort)
                 {
                     Verify();
+                    lock (_gate)
+                    {
+                        if (_joined.TryGetValue(reader, out var floor) && frame.Sequence <= floor) continue;
+                        _joined.Remove(reader);
+                    }
                     bool copyFailed = false;
                     try
                     {
@@ -137,6 +145,7 @@ internal sealed class WindowFrameFanout : IDisposable
             _closed = true;
             foreach (var reader in _readers.Keys) reader.Close();
             _readers.Clear();
+            _joined.Clear();
         }
     }
 }

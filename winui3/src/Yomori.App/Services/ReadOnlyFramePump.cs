@@ -3,6 +3,24 @@ using Buffer = Yomori.Services.ReadOnlyFrameBuffer;
 
 namespace Yomori.Services;
 
+internal sealed class VideoCounters(Func<int> fps)
+{
+    private long _published, _received, _busy, _ticks;
+    internal void Observe(long published, long busy)
+    {
+        Interlocked.Exchange(ref _published, published);
+        Interlocked.Exchange(ref _busy, busy);
+    }
+    internal void Received(long ticks)
+    {
+        Interlocked.Exchange(ref _ticks, ticks);
+        Interlocked.Increment(ref _received);
+    }
+    internal object Snapshot() => new { mode = "window_publisher_v1", targetFps = fps(),
+        published = Interlocked.Read(ref _published), received = Interlocked.Read(ref _received),
+        busy = Interlocked.Read(ref _busy), sourceTicks = Interlocked.Read(ref _ticks) };
+}
+
 // One serial producer per verified source. Reserved pipes join only on first demand.
 internal sealed class WindowFrameProducer : IAsyncDisposable
 {
@@ -16,8 +34,9 @@ internal sealed class WindowFrameProducer : IAsyncDisposable
 
     internal WindowFrameProducer(WindowFrameFanout.Key key, TimeProvider time, CancellationToken lifetime,
         Func<WindowFrameFanout.Key> current, Func<CancellationToken, Task<Buffer.Frame>> capture, Action<Action> withInput,
-        CancellationToken video = default, Func<int>? fps = null, Func<Task>? stopVideo = null)
+        CancellationToken video = default, VideoCounters? counters = null, Func<Task>? stopVideo = null)
     {
+        Counters = counters;
         _key = key;
         _current = current;
         _fanout = new(key, time);
@@ -31,7 +50,7 @@ internal sealed class WindowFrameProducer : IAsyncDisposable
                 while (true)
                 {
                     await _wake.WaitAsync(token).ConfigureAwait(false);
-                    if (fps == null)
+                    if (counters == null)
                     {
                         while (await _fanout.TickAsync(capture, current, token, withInput).ConfigureAwait(false) != 0)
                             token.ThrowIfCancellationRequested();
@@ -42,13 +61,9 @@ internal sealed class WindowFrameProducer : IAsyncDisposable
                     {
                         while (_fanout.HasReaders)
                         {
-                            var started = time.GetTimestamp();
+                            // The publisher event is the only frame clock.
                             await _fanout.TickAsync(capture, current, token, withInput).ConfigureAwait(false);
-                            // All outputs may have been busy. Only loss of demand ends a run.
-                            if (!_fanout.HasReaders) break;
-                            var remaining = TimeSpan.FromSeconds(1d / fps()) - time.GetElapsedTime(started);
-                            if (remaining > TimeSpan.Zero)
-                                await Task.Delay(TimeSpan.FromMilliseconds(Math.Ceiling(remaining.TotalMilliseconds)), time, token).ConfigureAwait(false);
+                            token.ThrowIfCancellationRequested();
                         }
                     }
                     finally
@@ -79,6 +94,7 @@ internal sealed class WindowFrameProducer : IAsyncDisposable
         });
     }
 
+    internal VideoCounters? Counters { get; }
     internal Task Completion => _worker;
     internal string Channel => _key.Source.Channel;
     internal Exception? CaptureFailure => Volatile.Read(ref _failure);
@@ -90,7 +106,9 @@ internal sealed class WindowFrameProducer : IAsyncDisposable
 
     internal Buffer Start(Func<int, bool, bool> copy, string? diagnosticId)
     {
-        var reader = _fanout.JoinReader(_current(), copy, diagnosticId);
+        var floor = Counters == null ? 0 : (long)((Int128)System.Diagnostics.Stopwatch.GetTimestamp() * 10_000_000 /
+            System.Diagnostics.Stopwatch.Frequency);
+        var reader = _fanout.JoinReader(_current(), copy, diagnosticId, floor);
         _wake.Release();
         return reader;
     }
@@ -191,6 +209,7 @@ internal sealed class ReadOnlyFramePump : IAsyncDisposable
         }
     }
 
+    internal object? VideoStatus => _source.Counters?.Snapshot();
     internal long Dropped => _buffer?.Dropped ?? 0;
     internal Buffer.Failure? ReaderFailure => Volatile.Read(ref _buffer)?.Reason;
     internal Exception? CaptureFailure => _source.CaptureFailure;

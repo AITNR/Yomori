@@ -475,23 +475,26 @@ try
     var hold = server.CallMcpAsync(pinned, new McpCallFrame { Op = "key_press", HoldMs = 3000 },
         TimeSpan.FromSeconds(5), deadline.Token);
     var holdCall = legacy.Expect("key_press");
-    Task<McpReplyFrame> ReadVideo() => server.ReadWindowVideoAsync(pinned, epoch, processExe,
-        "observe-only", "video-slot", 1920, 1080, deadline.Token);
-    var duringHold = ReadVideo();
-    var videoCall = legacy.Expect("gpu_video_read");
-    Require(videoCall is { Key: "observe-only", Text: "video-slot", ProcessExe: processExe, Button: "",
-        WindowInput: null, AfterInputSequence: null, Diagnostics: false }, "Video received control fields");
-    legacy.Reply(videoCall, true, "video");
-    Require((await duringHold).Data == "video" && !hold.IsCompleted && !pending.IsCompleted,
-        "Video queued behind the hold or the normal capture gate");
+    Task StartVideo() => server.StartWindowVideoAsync(pinned, epoch, processExe,
+        "observe-only", "video-slot", "other-slot", 1920, 1080, deadline.Token);
+    var duringHold = StartVideo();
+    var videoCall = legacy.Expect("gpu_video_start_v1");
+    Require(videoCall is { Key: "observe-only", Text: "video-slot|other-slot", ProcessExe: processExe, Button: "",
+        Width: 1920, Height: 1080, WindowInput: null, AfterInputSequence: null, Diagnostics: false }, "Video received control fields");
+    legacy.Reply(videoCall, true, "window_publisher_v1");
+    await duringHold;
+    Require(!hold.IsCompleted && !pending.IsCompleted, "Video queued behind the hold or the normal capture gate");
     legacy.Reply(holdCall, true, "released");
     Require((await hold).Ok, "Video interrupted input");
-    var lateVideo = ReadVideo();
-    var lateCall = legacy.Expect("gpu_video_read");
+    var wrongVersion = StartVideo();
+    legacy.Reply(legacy.Expect("gpu_video_start_v1"), true, "video");
+    await ExpectRejection(wrongVersion);
+    var lateVideo = StartVideo();
+    var lateCall = legacy.Expect("gpu_video_start_v1");
     server.RevokeCaptures();
-    legacy.Reply(lateCall, true, "late");
+    legacy.Reply(lateCall, true, "window_publisher_v1");
     await ExpectRejection(lateVideo);
-    await ExpectRejection(ReadVideo());
+    await ExpectRejection(StartVideo());
     var stopVideo = server.StopWindowVideoAsync(pinned, processExe, "observe-only", "video-slot");
     legacy.Reply(legacy.Expect("gpu_video_stop"), true, "stopped");
     await stopVideo;

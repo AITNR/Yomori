@@ -8,6 +8,9 @@ use std::sync::{
 };
 use std::thread;
 
+#[path = "window_publisher.rs"]
+mod publisher;
+
 const LIMIT: usize = 8;
 type Current = Arc<dyn Fn(u64, bool) -> bool + Send + Sync>;
 
@@ -305,6 +308,32 @@ impl Capture {
         id: &str,
         live: &dyn Fn() -> bool,
     ) -> Result<Frame, String> {
+        let (seq, time) = self.capture(binding, name, live, None)?;
+        let (_, _, crop) = binding.target.window.geometry()?;
+        let (width, height) = (crop[2] as i32, crop[3] as i32);
+        Ok(Frame::McpReply {
+            id: id.into(),
+            ok: true,
+            error: String::new(),
+            width,
+            height,
+            source_width: width,
+            source_height: height,
+            frame_seq: seq,
+            captured_at_ms: time,
+            frame_timing_us: None,
+            data: seq.to_string(),
+            window_binding: Some(token.into()),
+        })
+    }
+
+    fn capture(
+        &mut self,
+        binding: &Binding,
+        name: &str,
+        live: &dyn Fn() -> bool,
+        publisher_slot: Option<usize>,
+    ) -> Result<(i64, i64), String> {
         let _dpi = PhysicalPixels::enter()?;
         if !live() {
             return Err("WINDOW_VIDEO_REVOKED".into());
@@ -338,8 +367,12 @@ impl Capture {
                 now.verify()
             }
         };
-        // Do not deliver a frame from before this capture round to a newly joined reader.
-        let after = ticks()?.max(self.last);
+        // The push path consumes WGC time between publications, not between RPCs.
+        let after = if publisher_slot.is_some() {
+            self.last
+        } else {
+            ticks()?.max(self.last)
+        };
         if self.source.is_none() {
             self.source = Some(WindowSource::new(
                 hwnd,
@@ -350,6 +383,7 @@ impl Capture {
             )?);
         }
         let source = self.source.as_mut().ok_or("WINDOW_VIDEO_CLOSED")?;
+        source.select_publication_slot(publisher_slot);
         let stamp = source.next_until(
             after,
             crop,
@@ -362,21 +396,7 @@ impl Capture {
         )?;
         let (seq, time) = stamp.for_delivery(|_| live())?;
         self.last = seq;
-        let (width, height) = (crop[2] as i32, crop[3] as i32);
-        Ok(Frame::McpReply {
-            id: id.into(),
-            ok: true,
-            error: String::new(),
-            width,
-            height,
-            source_width: width,
-            source_height: height,
-            frame_seq: seq,
-            captured_at_ms: time,
-            frame_timing_us: None,
-            data: seq.to_string(),
-            window_binding: Some(token.into()),
-        })
+        Ok((seq, time))
     }
 }
 
