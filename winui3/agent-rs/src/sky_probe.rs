@@ -23,8 +23,8 @@ fn probe_location() -> Option<std::path::PathBuf> {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GetNamedPipeServerProcessId(pipe: isize, pid: *mut u32) -> i32;
-    fn PeekNamedPipe(pipe: isize, buffer: *mut u8, len: u32, read: *mut u32, available: *mut u32, left: *mut u32) -> i32;
+    fn GetNamedPipeServerProcessId(pipe: std::os::windows::io::RawHandle, pid: *mut u32) -> i32;
+    fn PeekNamedPipe(pipe: std::os::windows::io::RawHandle, buffer: *mut std::ffi::c_void, len: u32, read: *mut u32, available: *mut u32, left: *mut u32) -> i32;
 }
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -58,32 +58,37 @@ fn verified_executable(pid: u32) -> Option<std::fs::File> {
     (actual == expected).then_some(file)
 }
 
-fn snapshot(pid: u32) -> Option<serde_json::Value> {
+fn snapshot(pid: u32) -> Result<serde_json::Value, &'static str> {
     let start = Instant::now();
     let name = format!(r"\\.\pipe\Yomori.SkyProbe.{pid}");
     // SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS: the target cannot impersonate the elevated agent.
     let mut pipe = loop {
         match std::fs::OpenOptions::new().read(true).security_qos_flags(0x100000).open(&name) {
             Ok(f) => break f,
-            Err(e) if matches!(e.raw_os_error(), Some(2 | 231)) && start.elapsed() < Duration::from_millis(180) =>
+            Err(e) if matches!(e.raw_os_error(), Some(2 | 231 | 232 | 233)) && start.elapsed() < Duration::from_millis(250) =>
                 std::thread::sleep(Duration::from_millis(3)),
-            _ => return None,
+            Err(e) => {
+                #[cfg(test)] eprintln!("pipe open: {:?}", e.raw_os_error());
+                let _ = e;
+                return Err("SKY_PIPE_OPEN");
+            }
         }
     };
-    let handle = pipe.as_raw_handle() as isize;
+    let handle = pipe.as_raw_handle();
     let mut owner = 0;
-    if unsafe { GetNamedPipeServerProcessId(handle, &mut owner) } == 0 || owner != pid { return None; }
-    while start.elapsed() < Duration::from_millis(250) {
+    if unsafe { GetNamedPipeServerProcessId(handle, &mut owner) } == 0 || owner != pid { return Err("SKY_PIPE_PID"); }
+    while start.elapsed() < Duration::from_millis(350) {
         let mut available = 0;
-        if unsafe { PeekNamedPipe(handle, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut available, std::ptr::null_mut()) } == 0 || available > 1024 { return None; }
+        if unsafe { PeekNamedPipe(handle, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut available, std::ptr::null_mut()) } == 0 { return Err("SKY_PIPE_PEEK"); }
+        if available > 1024 { return Err("SKY_PIPE_SIZE"); }
         if available != 0 {
             let mut bytes = vec![0; available as usize];
-            pipe.read_exact(&mut bytes).ok()?;
-            return serde_json::from_slice(&bytes).ok();
+            pipe.read_exact(&mut bytes).map_err(|_| "SKY_PIPE_READ")?;
+            return serde_json::from_slice(&bytes).map_err(|_| "SKY_PIPE_JSON");
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    None
+    Err("SKY_PIPE_TIMEOUT")
 }
 
 fn valid_frame(stamp: Option<(i64, u64, Instant)>, epoch: u64, sequence: &str) -> bool {
@@ -108,7 +113,7 @@ impl WindowFrames {
             return Err("SKY_BOUNDS".into());
         }
         let _file = verified_executable(w.pid).ok_or("SKY_BINARY")?;
-        let state = snapshot(w.pid).ok_or("SKY_RECEIPT")?;
+        let state = snapshot(w.pid)?;
         let (sw, sh, dpi) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1), GetDpiForWindow(w.hwnd)) };
         if state["Window"].as_i64() != Some(w.hwnd as i64) || dpi == 0
             || unsafe { GetSystemMetrics(80) != 1 || GetSystemMetrics(76) != 0 || GetSystemMetrics(77) != 0 }
@@ -144,21 +149,31 @@ fn paired_probe_hash_and_pipe() {
     let exe = probe_location().expect("staged probe");
     let mut child = std::process::Command::new(exe).arg("--sky").spawn().expect("launch probe");
     let pid = child.id();
-    let result = (|| -> Option<()> {
-        let _verified = verified_executable(pid)?;
+    let result = (|| -> Result<(), &'static str> {
+        let _verified = verified_executable(pid).ok_or("SKY_BINARY")?;
         let until = Instant::now() + Duration::from_secs(12);
-        // Abandon one connection without reading. The next two reads must still work.
         let name = format!(r"\\.\pipe\Yomori.SkyProbe.{pid}");
+        let first = loop {
+            match snapshot(pid) {
+                Ok(data) => break data,
+                Err("SKY_PIPE_OPEN") if Instant::now() < until && child.try_wait().ok() == Some(None) => continue,
+                Err(stage) => return Err(stage),
+            }
+        };
+        eprintln!("paired probe initial receipt ok");
+        // Abandon the next receipt without reading, then verify a fresh connection.
         loop {
             if std::fs::OpenOptions::new().read(true).security_qos_flags(0x100000).open(&name).is_ok() { break; }
-            if Instant::now() >= until || child.try_wait().ok()?.is_some() { return None; }
+            if Instant::now() >= until || child.try_wait().ok() != Some(None) { return Err("SKY_ABANDON_OPEN"); }
             std::thread::sleep(Duration::from_millis(25));
         }
-        let first = snapshot(pid)?;
         let second = snapshot(pid)?;
-        (first["Run"].as_str()?.len() == 32 && first["Run"] == second["Run"]
-            && first["Window"].as_i64()? != 0 && first["Window"] == second["Window"]
-            && second["Held"] == 0 && second["Events"] == 0 && second["Invalid"] == false).then_some(())
+        if first["Run"].as_str().map(str::len) != Some(32) || first["Run"] != second["Run"]
+            || first["Window"].as_i64().unwrap_or_default() == 0 || first["Window"] != second["Window"]
+            || second["Held"] != 0 || second["Events"] != 0 || second["Invalid"] != false {
+            return Err("SKY_STATE");
+        }
+        Ok(())
     })();
     let _ = child.kill();
     let _ = child.wait();

@@ -62,8 +62,15 @@ internal sealed class SkyTarget : Form
 
     private async Task ServeAsync()
     {
+        byte[] Snapshot()
+        {
+            var s = _state;
+            return JsonSerializer.SerializeToUtf8Bytes(new { Run = _run, Window = Handle.ToInt64(), Focus = _focus,
+                s.Step, s.Events, s.Held, s.X, s.Y, s.Invalid, Painted = _painted });
+        }
         try
         {
+            _ = Snapshot(); // Warm up serialization before announcing a short-lived receipt endpoint.
             while (!_end.IsCancellationRequested)
             {
                 try
@@ -71,21 +78,24 @@ internal sealed class SkyTarget : Form
                     using var pipe = new NamedPipeServerStream($"Yomori.SkyProbe.{Environment.ProcessId}", PipeDirection.Out,
                         1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                     await pipe.WaitForConnectionAsync(_end.Token);
-                    var s = _state;
-                    var data = JsonSerializer.SerializeToUtf8Bytes(new { Run = _run, Window = Handle.ToInt64(), Focus = _focus,
-                        s.Step, s.Events, s.Held, s.X, s.Y, s.Invalid, Painted = _painted });
+                    var data = Snapshot();
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_end.Token);
                     timeout.CancelAfter(500);
                     await pipe.WriteAsync(data, timeout.Token);
                     // Give the local reader a bounded read window without an uncancellable FlushFileBuffers.
-                    await Task.Delay(100, _end.Token);
+                    await Task.Delay(50, _end.Token);
                 }
                 catch (OperationCanceledException) when (!_end.IsCancellationRequested) { }
                 catch (IOException) { await Task.Delay(20, _end.Token); }
             }
         }
         catch (OperationCanceledException) when (_end.IsCancellationRequested) { }
-        catch (Exception) { _failed = true; Invalidate(); }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"SkyTarget pipe stopped: {ex.GetType().Name} ({ex.HResult:X8})");
+            _failed = true;
+            Invalidate();
+        }
     }
 
     protected override bool IsInputKey(Keys keyData) =>
