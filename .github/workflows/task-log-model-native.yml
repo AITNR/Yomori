@@ -78,10 +78,10 @@ jobs:
         run: |
           $out = 'task-log-model-native'
           New-Item -ItemType Directory -Force -Path $out | Out-Null
-          $shim = Get-ChildItem -LiteralPath llama-build -Recurse -Filter minibicross_tasklog.dll |
+          $shim = Get-ChildItem -LiteralPath llama-build -Recurse -Filter minibicross-tasklog.dll |
             Where-Object { $_.FullName -match '\\Release\\' } |
             Select-Object -First 1
-          if (!$shim) { throw '没有找到 minibicross_tasklog.dll' }
+          if (!$shim) { throw '没有找到 minibicross-tasklog.dll' }
           Copy-Item -LiteralPath $shim.FullName -Destination "$out/minibicross-tasklog.dll"
           foreach ($name in 'llama.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'ggml-vulkan.dll') {
             $path = Join-Path $shim.DirectoryName $name
