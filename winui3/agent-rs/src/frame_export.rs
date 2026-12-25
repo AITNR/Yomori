@@ -222,6 +222,8 @@ fn copy_checked(capture: &WgcCapturer, source: *mut c_void, expected: SizeInt32,
 struct Apartment;
 impl Drop for Apartment { fn drop(&mut self) { unsafe { RoUninitialize() }; } }
 pub(crate) struct WindowSource {
+    alternate: Destination,
+    selected: Option<usize>,
     capture: WgcCapturer,
     wake: Arc<(Mutex<u64>, Condvar)>,
     size: SizeInt32,
@@ -245,26 +247,48 @@ impl WindowSource {
         let size = SizeInt32 { width, height };
         let capture = WgcCapturer::create_target(Arc::clone(&wake), Some(luid), target, window.then_some(size), false, exclude_cursor, report, None)?;
         if capture.adapter_luid() != luid { return Err("采集显卡发生变化".into()); }
-        Ok(Self { capture, wake, size, _apartment: apartment })
+        Ok(Self { alternate: Destination::default(), selected: None, capture, wake, size, _apartment: apartment })
     }
     pub(crate) fn luid(&self) -> i64 { self.capture.adapter_luid() }
+    // Each publication slot keeps its own cached D3D writer on the owning thread.
+    pub(crate) fn select_publication_slot(&mut self, index: Option<usize>) {
+        if self.selected.unwrap_or(0) != index.unwrap_or(0) {
+            std::mem::swap(&mut self.capture.destination, &mut self.alternate);
+        }
+        self.selected = index;
+    }
+
+    fn pop_frame(&self) -> Result<Option<Frame>, String> {
+        let mut raw = std::ptr::null_mut();
+        unsafe {
+            let pool = self.capture.frame_pool;
+            let next: unsafe extern "system" fn(*mut c_void,*mut *mut c_void) -> i32 = std::mem::transmute(*com_vtbl(pool).add(7));
+            let hr = next(pool, &mut raw);
+            if hr < 0 { return Err(self.capture.native_error("export_next_frame", hr, "无法读取 GPU 帧")); }
+        }
+        Ok((!raw.is_null()).then(|| Frame(raw, Arc::clone(&self.capture.report))))
+    }
+
     fn wait_candidate(&self, after: i64, deadline: Instant, cancelled: Option<&dyn Fn() -> bool>) -> Result<(Frame, Candidate), String> {
         wait_fresh(deadline, cancelled, |wait| {
             let generation = *self.wake.0.lock().map_err(|_| "帧通知失败")?;
-            let mut raw = std::ptr::null_mut();
-            unsafe {
-                let pool = self.capture.frame_pool;
-                let next: unsafe extern "system" fn(*mut c_void,*mut *mut c_void) -> i32 = std::mem::transmute(*com_vtbl(pool).add(7));
-                let hr = next(pool, &mut raw);
-                if hr < 0 { return Err(self.capture.native_error("export_next_frame", hr, "无法读取 GPU 帧")); }
-            }
-            if raw.is_null() {
+            let Some(frame) = self.pop_frame()? else {
                 let lock = self.wake.0.lock().map_err(|_| "帧通知失败")?;
                 let _wait = self.wake.1.wait_timeout_while(lock,wait,|v| *v == generation).map_err(|_| "帧通知失败")?;
                 return Ok(None);
+            };
+            let mut latest = source_time(&self.capture, frame.0, after)?.map(|candidate| (frame, candidate));
+            // The pool has two surfaces. Drain at most one other candidate, never starve delivery.
+            if self.selected.is_some() {
+                if let Some(newer) = self.pop_frame()? {
+                    if let Some(candidate) = source_time(&self.capture, newer.0, after)? {
+                        if latest.as_ref().is_none_or(|(_, c)| c.source() < candidate.source()) {
+                            latest = Some((newer, candidate));
+                        }
+                    }
+                }
             }
-            let frame = Frame(raw, Arc::clone(&self.capture.report));
-            Ok(source_time(&self.capture, frame.0, after)?.map(|candidate| (frame, candidate)))
+            Ok(latest)
         })
     }
 
@@ -317,16 +341,18 @@ impl WindowSource {
 
 // Native waiting is behind a narrow callback so we can exercise empty and delayed
 // frame pools, cancellation and timeouts without creating any Windows UI surface.
+pub(crate) const NO_NEW_FRAME: &str = "未等到新的 GPU 帧";
+
 fn wait_fresh<T>(deadline: Instant, cancelled: Option<&dyn Fn() -> bool>,
     mut next: impl FnMut(Duration) -> Result<Option<T>, String>) -> Result<T, String> {
     loop {
         if cancelled.is_some_and(|test| test()) { return Err("MCP_DESKTOP_SESSION_CHANGED".into()); }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() { return Err("未等到新的 GPU 帧".into()); }
+        if remaining.is_zero() { return Err(NO_NEW_FRAME.into()); }
         let wait = if cancelled.is_some() { remaining.min(Duration::from_millis(50)) } else { remaining };
         if let Some(frame) = next(wait)? {
             if cancelled.is_some_and(|test| test()) { return Err("MCP_DESKTOP_SESSION_CHANGED".into()); }
-            if Instant::now() >= deadline { return Err("未等到新的 GPU 帧".into()); }
+            if Instant::now() >= deadline { return Err(NO_NEW_FRAME.into()); }
             return Ok(frame);
         }
     }

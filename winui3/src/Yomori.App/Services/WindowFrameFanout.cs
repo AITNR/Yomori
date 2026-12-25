@@ -10,7 +10,8 @@ internal sealed class WindowFrameFanout : IDisposable
     private readonly object _gate = new();
     private readonly Key _key;
     private readonly TimeProvider _time;
-    private readonly Dictionary<Buffer, (Action<int, bool> Copy, string? DiagnosticId)> _readers = new();
+    private readonly Dictionary<Buffer, (Func<int, bool, bool> Copy, string? DiagnosticId)> _readers = new();
+    private readonly Dictionary<Buffer, long> _joined = new();
     private bool _closed, _capturing;
     private long _last;
 
@@ -22,7 +23,12 @@ internal sealed class WindowFrameFanout : IDisposable
         _time = time;
     }
 
-    internal Buffer Join(Key verified, Action<int, bool> copy, string? diagnosticId = null)
+    internal bool HasReaders { get { lock (_gate) return !_closed && _readers.Count != 0; } }
+
+    internal Buffer Join(Key verified, Action<int, bool> copy, string? diagnosticId = null) =>
+        JoinReader(verified, (index, reclaim) => { copy(index, reclaim); return true; }, diagnosticId);
+
+    internal Buffer JoinReader(Key verified, Func<int, bool, bool> copy, string? diagnosticId, long after = 0)
     {
         ArgumentNullException.ThrowIfNull(copy);
         lock (_gate)
@@ -31,6 +37,7 @@ internal sealed class WindowFrameFanout : IDisposable
                 throw new InvalidOperationException("Window group unavailable");
             var reader = new Buffer(verified.Source, _time);
             _readers.Add(reader, (copy, diagnosticId));
+            if (after > 0) _joined.Add(reader, after);
             return reader;
         }
     }
@@ -40,6 +47,7 @@ internal sealed class WindowFrameFanout : IDisposable
     {
         lock (_gate)
         {
+            _joined.Remove(reader);
             if (_readers.Remove(reader)) reader.Close();
             else if (reader.Reason == null) throw new InvalidOperationException("Unknown reader");
             return reader.Drained;
@@ -49,7 +57,7 @@ internal sealed class WindowFrameFanout : IDisposable
     internal async Task<int> TickAsync(Func<CancellationToken, Task<Buffer.Frame>> capture,
         Func<Key> current, CancellationToken token, Action<Action>? withInput = null)
     {
-        KeyValuePair<Buffer, (Action<int, bool> Copy, string? DiagnosticId)>[] cohort;
+        KeyValuePair<Buffer, (Func<int, bool, bool> Copy, string? DiagnosticId)>[] cohort;
         lock (_gate)
         {
             token.ThrowIfCancellationRequested();
@@ -72,7 +80,16 @@ internal sealed class WindowFrameFanout : IDisposable
         {
             Verify();
             var frame = await capture(token).ConfigureAwait(false);
-            if (frame.Origin != Verify() || frame.Sequence <= _last)
+            var source = Verify();
+            if (frame.Origin != source) throw new InvalidOperationException("Invalid window source");
+            if (frame.IsIdle)
+            {
+                // No write occurred, so never acquire the group's input mutex here.
+                foreach (var (reader, _) in cohort)
+                    if (!reader.Check(source)) _ = LeaveAsync(reader);
+                return 0;
+            }
+            if (frame.Sequence <= _last)
                 throw new InvalidOperationException("Invalid window capture");
             _last = frame.Sequence;
             int published = 0;
@@ -81,12 +98,17 @@ internal sealed class WindowFrameFanout : IDisposable
                 foreach (var (reader, output) in cohort)
                 {
                     Verify();
+                    lock (_gate)
+                    {
+                        if (_joined.TryGetValue(reader, out var floor) && frame.Sequence <= floor) continue;
+                        _joined.Remove(reader);
+                    }
                     bool copyFailed = false;
                     try
                     {
                         if (reader.Publish(frame, (index, reclaim) =>
                         {
-                            try { output.Copy(index, reclaim); }
+                            try { if (!output.Copy(index, reclaim)) return null; }
                             catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException)
                             {
                                 FailureLog.Write("frame-pipe.copy-to-reader", e, output.DiagnosticId ?? _key.Source.Channel, index);
@@ -123,6 +145,7 @@ internal sealed class WindowFrameFanout : IDisposable
             _closed = true;
             foreach (var reader in _readers.Keys) reader.Close();
             _readers.Clear();
+            _joined.Clear();
         }
     }
 }

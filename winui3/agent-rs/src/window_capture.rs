@@ -423,6 +423,8 @@ fn validate_exe(exe: &str) -> bool {
 
 #[path = "window_gpu.rs"]
 mod gpu;
+#[path = "window_video.rs"]
+pub(crate) mod video;
 #[path = "window_activation.rs"]
 mod activation;
 
