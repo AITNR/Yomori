@@ -410,6 +410,10 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or -not ($videoTests -match 'test result: ok\. [1-9][0-9]* passed')) { throw '只读窗口连续视频回归失败或未执行' }
           cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::video::publisher::tests | Tee-Object -Variable publisherTests
           if ($LASTEXITCODE -ne 0 -or -not ($publisherTests -match 'test result: ok\. [1-9][0-9]* passed')) { throw '窗口视频发布器回归失败或未执行' }
+          foreach ($filter in @('window_capture::video::foreground::tests', 'window_capture::activation::tests', 'window_capture::selection::destruction_retires_even_reused_handles', 'window_input::tests::foreground_retires_fences_but_stop_and_disconnect_also_revoke_video')) {
+            cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib $filter | Tee-Object -Variable focusTests
+            if ($LASTEXITCODE -ne 0 -or -not ($focusTests -match 'test result: ok\. [1-9][0-9]* passed')) { throw "窗口激活保流回归失败或未执行：$filter" }
+          }
           cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib desktop::tests::releasing_input_reports_failure_and_still_attempts_every_release
           if ($LASTEXITCODE -ne 0) { throw '全局释放回归失败' }
           cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::gpu::pending_frame_keeps_source_until_confirmation_deadline

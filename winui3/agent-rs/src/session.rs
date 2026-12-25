@@ -405,7 +405,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                 windows.sync_window_epoch(owner.window_input.lock().unwrap().epoch());
                 let request_started = Instant::now();
                 let window_operation = matches!(call.op.as_str(), "windows_list" | "window_v2_action"
-                    | "window_activate" | "window_activate_capabilities" | "observe_window" | "window_input");
+                    | "window_video_activate_v1" | "window_activate" | "window_activate_capabilities" | "observe_window" | "window_input");
                 let gpu_operation = matches!(call.op.as_str(), "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "gpu_v2_confirm"
                     | "gpu_window_info" | "gpu_window_read" | "gpu_info" | "gpu_read" | "gpu_control" | "gpu_png" | "gpu_confirm"
                     | "gpu_desktop_snapshot_info" | "gpu_desktop_snapshot_png");
@@ -431,7 +431,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                     "gpu_video_info" => {
                         let (epoch, leased) = {
                             let state = owner.window_input.lock().unwrap();
-                            (state.epoch(), state.blocks_legacy())
+                            (state.video_epoch(), state.blocks_legacy())
                         };
                         probes.probe(&mut windows, &call, process_exe.as_deref().unwrap_or_default(), epoch, leased)
                             .unwrap_or_else(|e| desktop::fail_reply(&call.id, e))
@@ -487,6 +487,16 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         if state.blocks_legacy() || owner.busy.load(Ordering::SeqCst) {
                             desktop::fail_reply(&call.id, "WINDOW_BUSY")
                         } else { desktop::reply_data(call.id, "window_activate_v1".into()) }
+                    }
+                    "window_video_activate_v1" => {
+                        observed_epoch = None;
+                        let result = windows.activate_video(&call, process_exe.as_deref().unwrap_or_default(),
+                            queued, &owner.window_input, &probes, || closed.load(Ordering::Acquire)
+                                || abort_mcp.load(Ordering::Acquire) || owner.busy.load(Ordering::SeqCst));
+                        match result {
+                            Ok(data) => desktop::reply_data(call.id, data),
+                            Err(error) => desktop::fail_reply(&call.id, error),
+                        }
                     }
                     "window_activate" => {
                         let mut reported = std::collections::BTreeSet::new();
@@ -852,7 +862,7 @@ fn read_loop<R: std::io::Read>(
     let mut videos = video::Workers::new(video_sources.clone(), Arc::new(move |epoch, observe| {
         if owner.recovery.lock().unwrap().as_ref().is_some_and(|(_, until)| *until > Instant::now()) { return false; }
         let input = owner.window_input.lock().unwrap();
-        input.epoch() == epoch && (observe || !input.blocks_legacy())
+        input.video_epoch() == epoch && (observe || !input.blocks_legacy())
     }));
     let mut last_beat = Instant::now();
     let mut rel_buttons = RelativeButtonGuard { held: 0, shared };
@@ -952,10 +962,12 @@ fn read_loop<R: std::io::Read>(
             } => {
                 let normalized = op.trim().to_ascii_lowercase();
                 let video = matches!(normalized.as_str(), "gpu_video_info" | "gpu_video_read" | "gpu_video_stop" | "gpu_video_release" | "gpu_video_start_v1");
-                let requires_window = video || matches!(normalized.as_str(), "windows_list" | "window_v2_action" | "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "window_activate" | "gpu_window_info" | "gpu_window_read");
+                let requires_window = video || normalized == "window_video_activate_v1" || matches!(normalized.as_str(), "windows_list" | "window_v2_action" | "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "window_activate" | "gpu_window_info" | "gpu_window_read");
                 let invalid = if process_exe.is_some() && !requires_window && !matches!(normalized.as_str(), "observe_window" | "gpu_info" | "gpu_read" | "gpu_control" | "gpu_png") { 1 }
                     else if process_exe.is_none() && requires_window { 2 }
                     else if window_input.is_some() && normalized != "window_input" { 3 }
+                    else if normalized == "window_video_activate_v1" && (op != normalized || after_input_sequence.is_some()
+                        || exclude_cursor || frame_timing || diagnostics || !button.is_empty()) { 5 }
                     else if video && (op != normalized || after_input_sequence.is_some() || exclude_cursor || frame_timing
                         || diagnostics || (op != "gpu_video_info" && !button.is_empty())) { 5 }
                     else if diagnostics && !matches!(normalized.as_str(), "gpu_control" | "gpu_v2_read") &&
@@ -1000,7 +1012,7 @@ fn read_loop<R: std::io::Read>(
                         send_mcp_reply(tx, desktop::fail_reply(&id, e), &shared.log, "回复只读窗口视频")?;
                     }
                 } else {
-                    let queued = matches!(normalized.as_str(), "window_input" | "window_activate" | "window_v2_action")
+                    let queued = matches!(normalized.as_str(), "window_input" | "window_activate" | "window_v2_action" | "window_video_activate_v1")
                         .then(|| (shared.window_input.lock().unwrap().epoch(), Instant::now()));
                     mcp_tx.send(McpWork { call: CallParams {
                         id, op, x, y, end_x, end_y, width, height, max_width,

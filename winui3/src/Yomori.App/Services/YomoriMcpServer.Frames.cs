@@ -37,7 +37,10 @@ public sealed partial class YomoriMcpServer
         public long? AfterInputSequence;
         public bool Diagnostics;
         private int _disposed;
-        public bool Invalid => Lifetime.IsCancellationRequested || Server.CaptureEpoch(Generation) != Epoch ||
+        public bool Continuous;
+        public volatile bool VideoRevoked;
+        public bool Invalid => Lifetime.IsCancellationRequested || VideoRevoked ||
+            (Continuous ? Server.VideoEpoch(Generation) : Server.CaptureEpoch(Generation)) != Epoch ||
             (!V2 && (Bridge == null || (Independent ? !Bridge.WindowSessionActive : !Bridge.IsGpuActive || Bridge.PreferredAdapterLuid != Luid)));
         public bool Expired => Invalid || Environment.TickCount64 - Used >= (Outstanding == null ? 30000 : 5000);
         public void Dispose()
@@ -264,7 +267,7 @@ public sealed partial class YomoriMcpServer
         {
             if (FrameTimings.Enabled) slot.Timings = new FrameTimings(_log, true, false, false, identity.Channel);
             var s = new FrameStream { Server = key.Server, Bridge = key.Bridge, Generation = identity.Generation,
-                Lifetime = key.Listener, Epoch = identity.Epoch, Luid = identity.AdapterLuid, Width = identity.Width,
+                Lifetime = key.Listener, Continuous = key.Video.CanBeCanceled, Epoch = identity.Epoch, Luid = identity.AdapterLuid, Width = identity.Width,
                 Height = identity.Height, Channel = identity.Channel, Independent = true, Slot = slot, Format = "d3d11",
                 V2 = key.V2,
                 Exe = key.Window.Executable, Binding = identity.Binding, Control = false, Limit = null };
@@ -383,18 +386,25 @@ public sealed partial class YomoriMcpServer
             var sid = DirectGpuControlBlock.TryResolveUserSid(user, channel.Id) ?? throw new InvalidOperationException("无法核验窗口账户");
             CancellationToken video;
             lock (_groupGate) video = _windowVideo?.Token ?? default;
-            if (video.CanBeCanceled && (server.Implementation != "rust" ||
-                !AgentVersionInfo.IsAtLeast(server.AgentVersion ?? "", "3.2.24")))
-                throw new InvalidOperationException("请先升级窗口视频代理至 3.2.24 并重连");
+            if (video.CanBeCanceled && !server.SupportsVideoActivation)
+                throw new InvalidOperationException("请先升级窗口视频代理至 3.2.25 并重连");
+            var openingGeneration = video.CanBeCanceled ? server.CurrentGeneration : null;
+            var openingEpoch = openingGeneration == null ? null : server.CaptureEpoch(openingGeneration);
             var (info, generation, epoch, luid) = await ProbeFrameAsync(server, bridge, request.Exe, request.Luid,
                 lifetime, request, video.CanBeCanceled).ConfigureAwait(false);
             var identity = new ReadOnlyFrameBuffer.Source(channel.Id, generation, epoch, info.WindowBinding!, luid, info.Width, info.Height);
             key = new(server, bridge, lifetime, new(identity, sid, request.Exe), request.Access != null, video);
             if ((key.V2 ? !await WindowConnectedAsync(channel.Id, server).ConfigureAwait(false) : !ReferenceEquals(await FrameBridgeAsync(channel.Id, server, true).ConfigureAwait(false), bridge)) ||
-                channel.User != user || server.CaptureEpoch(generation) != epoch) throw new InvalidOperationException("窗口连接已换代");
+                channel.User != user || (video.CanBeCanceled ? server.VideoEpoch(generation) : server.CaptureEpoch(generation)) != epoch)
+                throw new InvalidOperationException("窗口连接已换代");
             lock (_groupGate)
             {
                 lifetime.ThrowIfCancellationRequested();
+                // Activation advances the input epoch before taking its group snapshot.
+                // A probe must either be in that snapshot or fail and release its binding.
+                if (video.CanBeCanceled && (generation != openingGeneration || openingEpoch == null ||
+                    server.CaptureEpoch(generation) != openingEpoch || server.VideoEpoch(generation) != epoch))
+                    throw new InvalidOperationException("开流时窗口状态已变化，请重新开流");
                 if (video != (_windowVideo?.Token ?? default)) throw new InvalidOperationException("视频设置已更改，请重新开流");
                 if (!_groups.TryGetValue(key, out group)) _groups.Add(key, group = CreateGroup(key, channel, user, diagnosticId));
                 group.Readers++;

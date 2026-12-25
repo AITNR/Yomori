@@ -10,6 +10,8 @@ use std::thread;
 
 #[path = "window_publisher.rs"]
 mod publisher;
+#[path = "window_video_activation.rs"]
+mod foreground;
 
 const LIMIT: usize = 8;
 // A reservation must outlive pipe setup, the 5s handshake, 30s idle and first borrow.
@@ -19,6 +21,7 @@ type Current = Arc<dyn Fn(u64, bool) -> bool + Send + Sync>;
 #[derive(Clone)]
 struct Binding {
     target: BoundWindow,
+    revoked: Arc<AtomicBool>,
     luid: i64,
     epoch: u64,
     observe: bool,
@@ -82,6 +85,7 @@ impl Sources {
                 key.clone(),
                 (
                     Binding {
+                        revoked: Arc::new(AtomicBool::new(false)),
                         target,
                         luid,
                         epoch,
@@ -252,7 +256,8 @@ impl Workers {
             let name = slot.to_string();
             let token = key.to_string();
             let worker = spawn(token.clone(), move |rx, cancelled| {
-                let live = || !cancelled.load(Ordering::Acquire) && current(binding.epoch, binding.observe);
+                let live = || !cancelled.load(Ordering::Acquire) && !binding.revoked.load(Ordering::Acquire)
+                    && current(binding.epoch, binding.observe);
                 let mut capture = Capture::default();
                 while let Ok(id) = rx.recv_timeout(Duration::from_secs(3)) {
                     let result = capture.read(&binding, &token, &name, &id, &live);
@@ -433,6 +438,7 @@ mod tests {
                 life: None,
             };
             let b = Binding {
+                revoked: Arc::new(AtomicBool::new(false)),
                 target,
                 luid: 1,
                 epoch: 0,

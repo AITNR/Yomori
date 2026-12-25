@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Text.Json;
 using Yomori.Services;
 
 PreviewStallChecks.Run();
@@ -760,6 +761,68 @@ try
         "Relative mouse stream frame changed in flight");
     Require(server.SendRelativeMouse(0, 0, releaseAll: true), "Agent 3.2.20+ rejected releaseAll frame");
     Require(fourth.Read() is RelMouseFrame { ReleaseAll: true }, "Relative mouse releaseAll frame changed in flight");
+    Require(!server.SupportsVideoActivation, "Old agent cannot promise video retention");
+    using var videoPeer = await Connect(agentVersion: "3.2.25");
+    var videoGeneration = server.CurrentGeneration!;
+    Require(server.SupportsVideoActivation, "Missing video activation version gate");
+    var candidates = new[] { new string('a', 32), new string('b', 32) };
+    var selector = new string('c', 32);
+    IReadOnlySet<string>? preserved = null;
+    int retireCount = 0;
+    Task<McpReplyFrame> ActivateVideo(McpCallFrame? command = null)
+    {
+        preserved = null;
+        return server.ActivateWindowAsync(videoGeneration, server.CaptureEpoch(videoGeneration)!.Value,
+            73, processExe, () => true, () => retireCount++, deadline.Token, command,
+            _ => candidates, (_, kept) => preserved = kept);
+    }
+    McpCallFrame ExpectVideoActivation(bool explicitRef)
+    {
+        videoPeer.Reply(videoPeer.Expect(explicitRef ? "window_v2_capabilities" : "window_activate_capabilities"),
+            true, explicitRef ? "window_v2" : "window_activate_v1");
+        var call = videoPeer.Expect("window_video_activate_v1");
+        Require(call.ProcessExe == processExe && call.Key == (explicitRef ? selector : "") &&
+            call.Text == string.Join(",", candidates) && call.AfterInputSequence == null && call.WindowInput == null,
+            "Activation must use the scoped video binding snapshot without input fields");
+        return call;
+    }
+    var controlBefore = server.CaptureEpoch(videoGeneration);
+    var videoBefore = server.VideoEpoch(videoGeneration);
+    var already = ActivateVideo();
+    videoPeer.Reply(ExpectVideoActivation(false), true, "already_foreground:1");
+    Require((await already).Data == "already_foreground" && preserved!.SetEquals(candidates.Take(1)) &&
+        server.CaptureEpoch(videoGeneration) != controlBefore && server.VideoEpoch(videoGeneration) == videoBefore &&
+        retireCount == 1, "No-op focus must retire control but keep only verified video");
+    var selected = ActivateVideo(new McpCallFrame { Op = "window_v2_action", Button = "foreground", Key = selector, ProcessExe = processExe });
+    videoPeer.Reply(ExpectVideoActivation(true), true, "activated:2");
+    var selectedResult = await selected;
+    Require(selectedResult.Ok && JsonSerializer.Deserialize<JsonElement>(selectedResult.Data).GetProperty("dispatched").GetBoolean() &&
+        preserved!.SetEquals(candidates.Skip(1)) && !selectedResult.Data.Contains(candidates[1]) &&
+        server.VideoEpoch(videoGeneration) == videoBefore, "Explicit foreground lost the observe binding or leaked its token");
+    // A reservation without a running publisher must still start using its original video epoch.
+    var delayedStart = server.StartWindowVideoAsync(videoGeneration, videoBefore!.Value, processExe, candidates[1],
+        "slot-a", "slot-b", 1920, 1080, deadline.Token);
+    videoPeer.Reply(videoPeer.Expect("gpu_video_start_v1"), true, "window_publisher_v1");
+    await delayedStart;
+    var invalidMask = ActivateVideo();
+    videoPeer.Reply(ExpectVideoActivation(false), true, "activated:4");
+    Require((await invalidMask).DeliveryUncertain && preserved!.Count == 0 && server.VideoEpoch(videoGeneration) != videoBefore,
+        "Invalid receipt must not preserve a stream");
+    var closeTarget = ActivateVideo(new McpCallFrame { Op = "window_v2_action", Button = "close", Key = selector, ProcessExe = processExe });
+    videoPeer.Reply(videoPeer.Expect("window_v2_capabilities"), true, "window_v2");
+    videoPeer.Reply(videoPeer.Expect("window_v2_action"), true, "{}");
+    Require((await closeTarget).Ok && preserved!.Count == 0, "Close must not keep a video");
+    var racing = ActivateVideo();
+    var racingWire = ExpectVideoActivation(false);
+    server.RevokeCaptures();
+    var stoppedEpoch = server.VideoEpoch(videoGeneration);
+    videoPeer.Reply(racingWire, true, "already_foreground:3");
+    Require(!(await racing).Ok && preserved!.Count == 0 && server.VideoEpoch(videoGeneration) == stoppedEpoch,
+        "Late foreground receipt restored a stopped stream");
+    var uncertainFocus = ActivateVideo();
+    ExpectVideoActivation(false); // deliberately no reply: no replay and no retention
+    Require(!(await uncertainFocus).Ok && preserved!.Count == 0, "Timeout preserved video");
+    Console.WriteLine("Window video foreground retention checks passed.");
     Console.WriteLine("Window MCP session checks passed.");
 
     async Task<FakeAgent> Connect(AgentSessionServer? target = null, string agentVersion = "3.2.5")

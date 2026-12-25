@@ -226,7 +226,8 @@ impl Workers {
                     return;
                 }
             };
-            let live = || !cancelled.load(Acquire) && current(binding.epoch, binding.observe);
+            let live = || !cancelled.load(Acquire) && !binding.revoked.load(Acquire)
+                && current(binding.epoch, binding.observe);
             if !live() {
                 let _ = tx.send(desktop::fail_reply(&id, "WINDOW_VIDEO_REVOKED"));
                 return;

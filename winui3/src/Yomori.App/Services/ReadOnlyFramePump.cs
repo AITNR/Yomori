@@ -209,6 +209,7 @@ internal sealed class ReadOnlyFramePump : IAsyncDisposable
         }
     }
 
+    internal bool Continuous => _source.Counters != null;
     internal object? VideoStatus => _source.Counters?.Snapshot();
     internal long Dropped => _buffer?.Dropped ?? 0;
     internal Buffer.Failure? ReaderFailure => Volatile.Read(ref _buffer)?.Reason;

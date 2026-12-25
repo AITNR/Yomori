@@ -106,6 +106,9 @@ impl Drop for Registry {
     }
 }
 impl Registry {
+    // Invalidate external selectors but keep the destruction hook for live video bindings.
+    pub(super) fn clear_references(&mut self) { self.refs.clear(); }
+
     pub(super) fn watch(&mut self, hwnd: isize) -> Result<Life, String> {
         self.prepare()?;
         Life::new(hwnd, false)
