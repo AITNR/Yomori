@@ -20,6 +20,21 @@ internal sealed class DirectGpuRecovery(DirectGpuReadiness origin, long started,
     public string? ReportedFault { get; private set; }
     public bool TerminalFault { get; private set; }
 
+    private DirectGpuReadiness? _readyBeforeHide;
+
+    // Only defer an already-confirmed new frame, not an unfinished rebind.
+    public void RememberReadyBeforeHide(DirectGpuReadiness? binding, ulong sequence, long now)
+        => _readyBeforeHide = !Expired(now) && CanPresent(binding, sequence) ? binding : null;
+
+    // A restore may check the same binding once. A failed presentation is not
+    // allowed to extend the recovery deadline on subsequent ticks.
+    public bool TakeReadyBeforeHide(DirectGpuReadiness? binding, ulong sequence)
+    {
+        var saved = _readyBeforeHide;
+        _readyBeforeHide = null;
+        return saved is not null && ReferenceEquals(saved, binding) && CanPresent(binding, sequence);
+    }
+
     public bool Expired(long now) => now - Started >= TimeoutMs;
     public bool CanRetry => !ReplyUncertain && Attempts < MaxAttempts;
 
