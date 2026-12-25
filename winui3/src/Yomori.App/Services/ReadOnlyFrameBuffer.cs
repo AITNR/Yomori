@@ -6,7 +6,12 @@ internal sealed class ReadOnlyFrameBuffer
 {
     internal sealed record Source(string Channel, string Generation, int Epoch, string Binding,
         long AdapterLuid, int Width, int Height);
-    internal sealed record Frame(Source Origin, long Sequence, long CapturedAtMs);
+    internal sealed record Frame(Source Origin, long Sequence, long CapturedAtMs)
+    {
+        // A successful wait with no WGC update is not a publishable frame.
+        internal bool IsIdle { get; private init; }
+        internal static Frame Idle(Source source) => new(source, 0, 0) { IsIdle = true };
+    }
     internal sealed record Ticket(int Index, long Version, Frame Image);
     internal enum Failure { Closed, SourceChanged, Sequence, Time, Idle, BorrowTimeout, Transfer }
     private readonly object _gate = new();

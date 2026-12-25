@@ -6,7 +6,6 @@ namespace Yomori.Services;
 // the global reservations and keeps the captured input alive until TickAsync exits.
 internal sealed class WindowFrameFanout : IDisposable
 {
-    internal sealed class NoNewFrameException : Exception { }
     internal sealed record Key(Buffer.Source Source, string UserSid, string Executable);
     private readonly object _gate = new();
     private readonly Key _key;
@@ -77,17 +76,17 @@ internal sealed class WindowFrameFanout : IDisposable
         try
         {
             Verify();
-            Buffer.Frame frame;
-            try { frame = await capture(token).ConfigureAwait(false); }
-            catch (NoNewFrameException)
+            var frame = await capture(token).ConfigureAwait(false);
+            var source = Verify();
+            if (frame.Origin != source) throw new InvalidOperationException("Invalid window source");
+            if (frame.IsIdle)
             {
                 // No write occurred, so never acquire the group's input mutex here.
-                var source = Verify();
                 foreach (var (reader, _) in cohort)
                     if (!reader.Check(source)) _ = LeaveAsync(reader);
                 return 0;
             }
-            if (frame.Origin != Verify() || frame.Sequence <= _last)
+            if (frame.Sequence <= _last)
                 throw new InvalidOperationException("Invalid window capture");
             _last = frame.Sequence;
             int published = 0;

@@ -278,7 +278,7 @@ public sealed partial class YomoriMcpServer
                     r = await s.Server.ReadWindowVideoAsync(s.Generation, s.Epoch, s.Exe!, s.Binding!, slot.Target,
                         s.Width, s.Height, token).ConfigureAwait(false);
                     if (r is { Data: "window_video_idle", FrameSeq: 0, WindowBinding: null, Width: 0, Height: 0 })
-                        throw new WindowFrameFanout.NoNewFrameException();
+                        return ReadOnlyFrameBuffer.Frame.Idle(Current().Source);
                     FrameReplyValidation.CheckCapture(r, s.Width, s.Height, s.Last, s.Binding, false);
                     CheckAge(r);
                 }
@@ -348,7 +348,11 @@ public sealed partial class YomoriMcpServer
         finally
         {
             try { await ReleaseVideoBindingAsync(key).ConfigureAwait(false); }
-            catch (Exception error) { Record("mcp-frame.release-video-binding", error); }
+            catch (Exception error)
+            {
+                failure ??= error;
+                FailureLog.Write("mcp-frame.release-video-binding", error, diagnosticId);
+            }
             try { _frameLimit.Release(); }
             catch (Exception error) {
                 if (FailureLog.HandledRouteTraceEnabled)

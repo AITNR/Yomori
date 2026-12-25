@@ -56,7 +56,12 @@ internal sealed class WindowFrameProducer : IAsyncDisposable
                         if (stopVideo != null)
                         {
                             try { await stopVideo().ConfigureAwait(false); }
-                            catch (Exception error) { _stopFailure = error; throw; }
+                            catch (Exception error)
+                            {
+                                _stopFailure = error;
+                                FailureLog.Write("frame-pipe.video-stop", error, Channel);
+                                throw;
+                            }
                         }
                     }
                 }

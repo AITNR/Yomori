@@ -124,7 +124,7 @@ internal static class WindowFrameFanoutChecks
         {
             token.ThrowIfCancellationRequested();
             var seq = Interlocked.Increment(ref count);
-            if (seq == 1) throw new WindowFrameFanout.NoNewFrameException();
+            if (seq == 1) return Task.FromResult(Buffer.Frame.Idle(key.Source));
             return Task.FromResult(new Buffer.Frame(key.Source, seq,
                 DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
         }
