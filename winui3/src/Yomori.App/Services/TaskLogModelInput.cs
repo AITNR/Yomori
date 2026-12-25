@@ -2,7 +2,12 @@ using System.Text.RegularExpressions;
 
 namespace Yomori.Services;
 
-internal sealed record TaskLogModelInput(string Task, string Text, string[] Context, bool Focus = true);
+internal sealed record TaskLogModelInput(
+    string Task,
+    string Text,
+    string[] Context,
+    bool Focus = true,
+    string DocMode = "");
 
 internal static class TaskLogModelInputView
 {

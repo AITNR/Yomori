@@ -6,7 +6,7 @@ namespace Yomori.Services;
 internal interface ITaskLogGpuRuntime : IDisposable
 {
     string Device { get; }
-    float[] Evaluate(TaskLogModelInput input);
+    TaskLogModelJudgment Evaluate(TaskLogModelInput input);
 }
 
 internal sealed class TaskLogGpuException(string operation, int result, string message) : InvalidOperationException(message)
@@ -47,11 +47,12 @@ internal static class TaskLogModelWorker
             {
                 "minimind3-q4_0" => new MiniMindTaskLogRuntime(TaskLogModelPackage.DirectoryPath),
                 "vulkan-int8" => new VulkanInt8TaskLogRuntime(TaskLogModelPackage.DirectoryPath),
+                "miniyuanyuan-15f-vulkan" => new MiniYuanYuanTaskLogRuntime(TaskLogModelPackage.DirectoryPath),
                 _ => throw new InvalidDataException("Unsupported backend."),
             };
             stage = "log-model.worker-smoke";
             // Exercise the full input-to-GPU path before advertising readiness.
-            _ = TaskLogModelWire.SelectLabel(runtime.Evaluate(new("", "窗口句柄无效，截图重试", [])));
+            _ = runtime.Evaluate(new("", "窗口句柄无效，截图重试", []));
             stage = "log-model.worker-write-ready";
             output.Write(TaskLogModelWire.Ready); output.Flush();
             WriteStatus(Console.Error, $"Yomori GPU log model: ready {manifest.Backend} on {runtime.Device}", correlation);
@@ -93,9 +94,9 @@ internal static class TaskLogModelWorker
                     return 4;
                 }
                 stage = "log-model.worker-evaluate";
-                var label = TaskLogModelWire.SelectLabel(runtime.Evaluate(row));
+                var judgment = runtime.Evaluate(row);
                 stage = "log-model.worker-write-response";
-                output.Write(id); output.Write(label); output.Flush();
+                TaskLogModelWire.WriteResponse(output, id, judgment);
             }
         }
         catch (Exception ex)

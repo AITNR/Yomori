@@ -230,7 +230,10 @@ internal sealed unsafe class VulkanInt8TaskLogRuntime : ITaskLogGpuRuntime
         }
     }
 
-    public float[] Evaluate(TaskLogModelInput input) => ScorePacked(TaskLogInt8Features.Encode(input));
+    public TaskLogModelJudgment Evaluate(TaskLogModelInput input) =>
+        TaskLogModelJudgment.FromLabel(TaskLogModelWire.SelectLabel(EvaluateLogits(input)));
+
+    internal float[] EvaluateLogits(TaskLogModelInput input) => ScorePacked(TaskLogInt8Features.Encode(input));
 
     internal float[] ScorePacked(ReadOnlySpan<uint> ids)
     {

@@ -105,7 +105,7 @@ internal static class TaskLogArchiveReplay
         bool? ready = null;
         var panel = new TaskLogPanel(async input =>
         {
-            if (skipInference) return 0;
+            if (skipInference) return TaskLogModelJudgment.FromLabel(0);
             if (!TaskLogModel.ErrorsEnabled) return null;
             // Submit at most one history row at a time to the shared GPU queue.
             ready ??= await session.CheckReadyAsync(cancellation).ConfigureAwait(false);

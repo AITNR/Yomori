@@ -48,6 +48,12 @@ internal static class TaskLogModelPackage
 
     private sealed record Catalog([property: JsonPropertyName("packages")] Manifest[] Packages);
     private sealed record InstalledSnapshot(long CheckedAt, Manifest? Value);
+    private static readonly IReadOnlyDictionary<string, string[]> RequiredRuntime = new Dictionary<string, string[]>(StringComparer.Ordinal)
+    {
+        ["minimind3-q4_0"] = ["model-q4_0.gguf", "llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu-x64.dll", "ggml-vulkan.dll", "tokenizer.json", "libomp.dll"],
+        ["vulkan-int8"] = ["classifier-int8.bin", "classifier.spv"],
+        ["miniyuanyuan-15f-vulkan"] = ["model.gguf", "miniyuanyuan-vocab.bin", "minibicross-tasklog.dll", "llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu.dll", "ggml-vulkan.dll"],
+    };
 
     private static Manifest[] ReadManifest()
     {
@@ -185,7 +191,7 @@ internal static class TaskLogModelPackage
     {
         using var file = new FileStream(archivePath, FileMode.Open, FileAccess.Read, FileShare.Read);
         var manifest = file.Length <= MaxBytes ? Find(Convert.ToHexString(SHA256.HashData(file))) : null;
-        if (manifest is null) throw new InvalidDataException("模型包不完整或不受支持。请选择已发布的 MiniMind3 Q4_0 或 Vulkan INT8 ZIP（不再支持 V33）。");
+        if (manifest is null) throw new InvalidDataException("模型包不完整或不受支持。请选择已发布的 MiniMind3 Q4_0、Vulkan INT8 或 MiniYuanYuan 15f ZIP（不再支持 V33）。");
         file.Position = 0;
         using var archive = new ZipArchive(file, ZipArchiveMode.Read);
         ExtractEntries(archive, destination, manifest);
@@ -195,6 +201,14 @@ internal static class TaskLogModelPackage
     internal static void ExtractEntries(ZipArchive archive, string destination, Manifest manifest)
     {
         var names = new HashSet<string>(StringComparer.Ordinal);
+        if (manifest.Extract.Values.Distinct(StringComparer.Ordinal).Count() != manifest.Extract.Count)
+            throw new InvalidDataException("模型包组件目标名称重复。");
+        if (RequiredRuntime.TryGetValue(manifest.Backend, out var required))
+        {
+            var extracted = manifest.Extract.Values.ToHashSet(StringComparer.Ordinal);
+            if (required.Any(name => !extracted.Contains(name)))
+                throw new InvalidDataException("模型包缺少必需的运行时文件。");
+        }
         var bytes = 0L;
         if (archive.Entries.Count != manifest.Files.Count)
             throw new InvalidDataException("模型包的文件清单或解包大小无效。");

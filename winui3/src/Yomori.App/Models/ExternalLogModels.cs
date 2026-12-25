@@ -1,6 +1,7 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
+using Yomori.Services;
 
 namespace Yomori.Models;
 
@@ -85,6 +86,8 @@ public sealed class ExternalLogLine
     internal string AnalysisModelIdentity { get; set; } = string.Empty;
     internal long AnalysisModelGeneration { get; set; }
     internal bool ModelOnly { get; init; }
+    // Offsets are relative to the TaskLogModelInput.Text supplied to the model.
+    internal TaskLogBoundaryResult? ModelBoundary { get; init; }
     internal string ErrorCaptureId { get; set; } = string.Empty;
     internal bool CanCaptureError { get; set; }
     internal LogDisplay? DisplayOverride { get; set; }

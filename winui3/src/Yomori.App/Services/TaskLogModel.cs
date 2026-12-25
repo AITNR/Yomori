@@ -166,11 +166,11 @@ internal static class TaskLogModel
             }
         }
 
-        public Task<int?> ClassifyAsync(string name, string text, string[] history, CancellationToken cancellation = default) =>
+        public Task<TaskLogModelJudgment?> ClassifyAsync(string name, string text, string[] history, CancellationToken cancellation = default) =>
             ClassifyAsync(new TaskLogModelInput(name, text, history), cancellation);
 
         /// <summary>Null means runtime miss; 0 is deliberately classified as background.</summary>
-        public async Task<int?> ClassifyAsync(TaskLogModelInput input, CancellationToken cancellation = default)
+        public async Task<TaskLogModelJudgment?> ClassifyAsync(TaskLogModelInput input, CancellationToken cancellation = default)
         {
             if (_stop.IsCancellationRequested || cancellation.IsCancellationRequested) return null;
             var queued = Interlocked.Increment(ref _queued);
@@ -234,6 +234,9 @@ internal static class TaskLogModel
                 if (Interlocked.Decrement(ref _queued) == 0 && _stop.IsCancellationRequested) ReportMissTotals();
             }
         }
+
+        public async Task<int?> ClassifyLabelAsync(TaskLogModelInput input, CancellationToken cancellation = default) =>
+            (await ClassifyAsync(input, cancellation).ConfigureAwait(false))?.Label;
 
         private void ReportMiss(string operation, ref int total, Exception? error = null)
         {

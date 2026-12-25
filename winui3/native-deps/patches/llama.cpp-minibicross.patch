@@ -1,0 +1,719 @@
+diff --git a/include/llama.h b/include/llama.h
+index ad6da2f..3237cd8 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -79,6 +79,7 @@ extern "C" {
+         LLAMA_VOCAB_TYPE_PLAMO2 = 6, // PLaMo-2 tokenizer based on Aho-Corasick with dynamic programming
+         LLAMA_VOCAB_TYPE_TEST   = 7, // Dummy tokenizer for testing: rolling hash of fixed-size chunks -> tokens, tokens -> hex
+         LLAMA_VOCAB_TYPE_PLAMO3 = 8, // PLaMo-3 tokenizer with pre-segmentation and dynamic programming
++        LLAMA_VOCAB_TYPE_MINIBICROSS = 9, // deterministic longest-match tokenizer used by MiniYuanYuan
+     };
+ 
+     enum llama_rope_type {
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index c880ac9..a4bf2dd 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -199,6 +199,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+     { LLM_ARCH_INKLING2,         "inkling2"         },
+     { LLM_ARCH_INKLING2_LOOP,    "inkling2_loop"    },
+     { LLM_ARCH_DOMYN_EDGE,       "domynedge"        },
++    { LLM_ARCH_MINIBICROSS,      "minibicross"      },
+     { LLM_ARCH_UNKNOWN,          "(unknown)"        },
+ };
+ 
+@@ -237,6 +238,14 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_CONTEXT_LENGTH,                    "%s.context_length"                    },
+     { LLM_KV_EMBEDDING_LENGTH,                  "%s.embedding_length"                  },
+     { LLM_KV_EMBEDDING_LENGTH_OUT,              "%s.embedding_length_out"              },
++    { LLM_KV_FFN_SHARE_GROUP,                   "%s.ffn_share_group"                   },
++    { LLM_KV_MOE_GROUP_INDICES,                 "%s.moe_group_indices"                 },
++    { LLM_KV_HEAD_NORM_EPSILON,                 "%s.head_norm_epsilon"                 },
++    { LLM_KV_HEAD_FLAT_CLASS_COUNT,             "%s.head.flat.class_count"             },
++    { LLM_KV_HEAD_SCOPE_CLASS_COUNT,            "%s.head.scope.class_count"            },
++    { LLM_KV_HEAD_PHASE_CLASS_COUNT,            "%s.head.phase.class_count"            },
++    { LLM_KV_HEAD_OUTCOME_CLASS_COUNT,          "%s.head.outcome.class_count"          },
++    { LLM_KV_HEAD_KEYWORD_CLASS_COUNT,          "%s.head.keyword.class_count"          },
+     { LLM_KV_EMBEDDING_LENGTH_PER_LAYER,        "%s.embedding_length_per_layer_input"  },
+     { LLM_KV_FEATURES_LENGTH,                   "%s.features_length"                   },
+     { LLM_KV_BLOCK_COUNT,                       "%s.block_count"                       },
+@@ -990,6 +999,24 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_ATTN_V_GATE,                            "blk.%d.attn_v_gate" },
+     { LLM_TENSOR_ATTN_V_EXPS,                            "blk.%d.attn_v_exps" },
+     { LLM_TENSOR_OUTPUT_LEXICAL,                         "output" },
++    { LLM_TENSOR_MT_HEAD_NORM,                            "mt_head.norm" },
++    { LLM_TENSOR_MT_HEAD_FLAT,                            "mt_head.flat" },
++    { LLM_TENSOR_MT_HEAD_SCOPE,                           "mt_head.scope" },
++    { LLM_TENSOR_MT_HEAD_PHASE,                           "mt_head.phase" },
++    { LLM_TENSOR_MT_HEAD_OUTCOME,                         "mt_head.outcome" },
++    { LLM_TENSOR_MT_HEAD_KEYWORD,                         "mt_head.keyword" },
++    { LLM_TENSOR_FFN_GROUP_BICROSS_Q,                     "ffn_group.%d.bicross_q" },
++    { LLM_TENSOR_FFN_GROUP_BICROSS_GATE,                  "ffn_group.%d.bicross_gate" },
++    { LLM_TENSOR_FFN_GROUP_BICROSS_UP,                    "ffn_group.%d.bicross_up" },
++    { LLM_TENSOR_FFN_GROUP_BICROSS_DOWN,                  "ffn_group.%d.bicross_down" },
++    { LLM_TENSOR_FFN_GROUP_SHARED_BICROSS_Q,              "ffn_group.%d.shared.bicross_q" },
++    { LLM_TENSOR_FFN_GROUP_SHARED_BICROSS_GATE,           "ffn_group.%d.shared.bicross_gate" },
++    { LLM_TENSOR_FFN_GROUP_SHARED_BICROSS_UP,             "ffn_group.%d.shared.bicross_up" },
++    { LLM_TENSOR_FFN_GROUP_SHARED_BICROSS_DOWN,           "ffn_group.%d.shared.bicross_down" },
++    { LLM_TENSOR_FFN_GROUP_EXPERT_BICROSS_Q,              "ffn_group.%d.expert.bicross_q" },
++    { LLM_TENSOR_FFN_GROUP_EXPERT_BICROSS_GATE,           "ffn_group.%d.expert.bicross_gate" },
++    { LLM_TENSOR_FFN_GROUP_EXPERT_BICROSS_UP,             "ffn_group.%d.expert.bicross_up" },
++    { LLM_TENSOR_FFN_GROUP_EXPERT_BICROSS_DOWN,           "ffn_group.%d.expert.bicross_down" },
+ };
+ 
+ // declare information about the model weight tensors:
+@@ -1444,6 +1471,24 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_ATTN_V_GATE,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_ATTN_V_EXPS,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
+     {LLM_TENSOR_OUTPUT_LEXICAL,             {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_GET_ROWS}},
++    {LLM_TENSOR_MT_HEAD_NORM,               {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
++    {LLM_TENSOR_MT_HEAD_FLAT,               {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_MT_HEAD_SCOPE,              {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_MT_HEAD_PHASE,              {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_MT_HEAD_OUTCOME,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_MT_HEAD_KEYWORD,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_FFN_GROUP_BICROSS_Q,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_FFN_GROUP_BICROSS_GATE,     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_FFN_GROUP_BICROSS_UP,       {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_FFN_GROUP_BICROSS_DOWN,     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_FFN_GROUP_SHARED_BICROSS_Q, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_FFN_GROUP_SHARED_BICROSS_GATE, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_FFN_GROUP_SHARED_BICROSS_UP, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_FFN_GROUP_SHARED_BICROSS_DOWN, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_FFN_GROUP_EXPERT_BICROSS_Q,  {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
++    {LLM_TENSOR_FFN_GROUP_EXPERT_BICROSS_GATE, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
++    {LLM_TENSOR_FFN_GROUP_EXPERT_BICROSS_UP, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
++    {LLM_TENSOR_FFN_GROUP_EXPERT_BICROSS_DOWN, {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT_ID}},
+ };
+ 
+ LLM_KV::LLM_KV(llm_arch arch, const char * suffix) : arch(arch), suffix(suffix) {}
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index d49d969..cf38fd1 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -203,6 +203,7 @@ enum llm_arch {
+     LLM_ARCH_INKLING2,
+     LLM_ARCH_INKLING2_LOOP,
+     LLM_ARCH_DOMYN_EDGE,
++    LLM_ARCH_MINIBICROSS,
+     LLM_ARCH_UNKNOWN,
+ };
+ 
+@@ -556,6 +557,15 @@ enum llm_kv {
+     LLM_KV_DENSE_2_FEAT_OUT,
+     LLM_KV_DENSE_3_FEAT_IN,
+     LLM_KV_DENSE_3_FEAT_OUT,
++
++    LLM_KV_FFN_SHARE_GROUP,
++    LLM_KV_MOE_GROUP_INDICES,
++    LLM_KV_HEAD_NORM_EPSILON,
++    LLM_KV_HEAD_FLAT_CLASS_COUNT,
++    LLM_KV_HEAD_SCOPE_CLASS_COUNT,
++    LLM_KV_HEAD_PHASE_CLASS_COUNT,
++    LLM_KV_HEAD_OUTCOME_CLASS_COUNT,
++    LLM_KV_HEAD_KEYWORD_CLASS_COUNT,
+ };
+ 
+ enum llm_tensor {
+@@ -993,6 +1003,24 @@ enum llm_tensor {
+     LLM_TENSOR_ATTN_V_GATE,
+     LLM_TENSOR_ATTN_V_EXPS,
+     LLM_TENSOR_OUTPUT_LEXICAL, // Clef: Maps to the same tensor as LLM_TENSOR_OUTPUT but uses GET_ROWS operation
++    LLM_TENSOR_MT_HEAD_NORM,
++    LLM_TENSOR_MT_HEAD_FLAT,
++    LLM_TENSOR_MT_HEAD_SCOPE,
++    LLM_TENSOR_MT_HEAD_PHASE,
++    LLM_TENSOR_MT_HEAD_OUTCOME,
++    LLM_TENSOR_MT_HEAD_KEYWORD,
++    LLM_TENSOR_FFN_GROUP_BICROSS_Q,
++    LLM_TENSOR_FFN_GROUP_BICROSS_GATE,
++    LLM_TENSOR_FFN_GROUP_BICROSS_UP,
++    LLM_TENSOR_FFN_GROUP_BICROSS_DOWN,
++    LLM_TENSOR_FFN_GROUP_SHARED_BICROSS_Q,
++    LLM_TENSOR_FFN_GROUP_SHARED_BICROSS_GATE,
++    LLM_TENSOR_FFN_GROUP_SHARED_BICROSS_UP,
++    LLM_TENSOR_FFN_GROUP_SHARED_BICROSS_DOWN,
++    LLM_TENSOR_FFN_GROUP_EXPERT_BICROSS_Q,
++    LLM_TENSOR_FFN_GROUP_EXPERT_BICROSS_GATE,
++    LLM_TENSOR_FFN_GROUP_EXPERT_BICROSS_UP,
++    LLM_TENSOR_FFN_GROUP_EXPERT_BICROSS_DOWN,
+ };
+ 
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 9fad613..4955ca7 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -419,6 +419,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+             return new llama_model_bienenelfe1(params);
+         case LLM_ARCH_DOMYN_EDGE:
+             return new llama_model_domyn_edge(params);
++        case LLM_ARCH_MINIBICROSS:
++            return new llama_model_minibicross(params);
+         default:
+             throw std::runtime_error(std::string("unsupported model architecture: '") + llm_arch_name(arch) + "'");
+     }
+@@ -3624,6 +3626,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+         case LLM_ARCH_KOLIBRI1:
+         case LLM_ARCH_DOMYN_EDGE:
+         case LLM_ARCH_COHERE_ASR_V2:
++        case LLM_ARCH_MINIBICROSS:
+             return LLAMA_ROPE_TYPE_NEOX;
+ 
+         case LLM_ARCH_DFLASH:
+diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
+index ce1d2df..4530b07 100644
+--- a/src/llama-vocab.cpp
++++ b/src/llama-vocab.cpp
+@@ -2745,6 +2745,23 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+             special_sep_id  = LLAMA_TOKEN_NULL;
+             special_pad_id  = LLAMA_TOKEN_NULL;
+             special_mask_id = LLAMA_TOKEN_NULL;
++        } else if (tokenizer_model == "minibicross") {
++            type = LLAMA_VOCAB_TYPE_MINIBICROSS;
++
++            // MiniYuanYuan uses explicit structural tokens.  The token IDs below are
++            // overridden by tokenizer.ggml.*_token_id from the GGUF metadata.
++            special_bos_id  = 2;
++            special_eos_id  = 3;
++            special_unk_id  = 1;
++            special_sep_id  = 4;
++            special_pad_id  = 0;
++            special_mask_id = 8;
++
++            add_bos = false;
++            add_eos = false;
++            add_sep = false;
++            escape_whitespaces = false;
++            clean_spaces = false;
+         } else if (tokenizer_model == "plamo2" || tokenizer_model == "plamo3") {
+             type = tokenizer_model == "plamo2" ? LLAMA_VOCAB_TYPE_PLAMO2 : LLAMA_VOCAB_TYPE_PLAMO3;
+ 
+@@ -3667,6 +3684,11 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+         if (pre_type == LLAMA_VOCAB_PRE_TYPE_SOPRANO) {
+             special_eog_ids.insert(special_eos_id);
+         }
++        if (type == LLAMA_VOCAB_TYPE_MINIBICROSS && special_sep_id != LLAMA_TOKEN_NULL) {
++            // MiniYuanYuan ends assistant turns with <sep> as well as <eos>.
++            // Marking both lets standard llama.cpp clients stop on either token.
++            special_eog_ids.insert(special_sep_id);
++        }
+ 
+         // sanity checks
+         if (special_eos_id != LLAMA_TOKEN_NULL && special_eog_ids.count(special_eos_id) == 0) {
+@@ -3885,6 +3907,7 @@ std::string llama_vocab::impl::type_name() const{
+         case LLAMA_VOCAB_TYPE_PLAMO2: return "PLaMo2";
+         case LLAMA_VOCAB_TYPE_PLAMO3: return "PLaMo3";
+         case LLAMA_VOCAB_TYPE_TEST:   return "TEST";
++        case LLAMA_VOCAB_TYPE_MINIBICROSS: return "MiniBiCross";
+         default:                      return "unknown";
+     }
+ }
+@@ -3979,6 +4002,10 @@ void llama_vocab::impl::init_tokenizer(enum llama_vocab_type type) {
+         case LLAMA_VOCAB_TYPE_TEST:
+             tokenizer = std::make_unique<llm_tokenizer>();
+             break;
++        case LLAMA_VOCAB_TYPE_MINIBICROSS:
++            // MiniBiCross inputs are tokenized directly in impl::tokenize().
++            tokenizer = std::make_unique<llm_tokenizer>();
++            break;
+         default:
+             GGML_ABORT("unsupported vocab type");
+     }
+@@ -4410,6 +4437,97 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
+                     }
+                 }
+             } break;
++        case LLAMA_VOCAB_TYPE_MINIBICROSS:
++            {
++                // Deterministic longest-match tokenizer.  This is not a BPE or SPM
++                // vocabulary: whitespace is mapped to explicit tokens and the input is
++                // segmented into the longest token that fits at each codepoint.
++                const auto space_it   = token_to_id.find("<space>");
++                const auto newline_it = token_to_id.find("<newline>");
++                const auto unk_it     = token_to_id.find("<unk>");
++                if (unk_it == token_to_id.end()) {
++                    throw std::runtime_error("minibicross vocab is missing <unk>");
++                }
++
++                auto is_special_token = [&](llama_token id) {
++                    return id >= 0 && static_cast<size_t>(id) < id_to_token.size() &&
++                        (id_to_token[id].attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN)) != 0;
++                };
++                auto is_boundary = [](unsigned char c) {
++                    // Start of a UTF-8 codepoint (single-byte ASCII or lead byte).
++                    return c < 0x80 || c >= 0xc0;
++                };
++
++                const unsigned char * raw = reinterpret_cast<const unsigned char *>(raw_text.data());
++                size_t pos = 0;
++                while (pos < raw_text.size()) {
++                    if (space_it != token_to_id.end() && (raw[pos] == ' ' || raw[pos] == '\t')) {
++                        output.push_back(space_it->second);
++                        ++pos;
++                        continue;
++                    }
++                    if (newline_it != token_to_id.end() && raw[pos] == '\n') {
++                        output.push_back(newline_it->second);
++                        ++pos;
++                        continue;
++                    }
++
++                    // First match structural/special tokens (longest first).  They are
++                    // only parsed as specials when parse_special is enabled, matching
++                    // the llama.cpp API contract.
++                    llama_token matched_id = LLAMA_TOKEN_NULL;
++                    size_t matched_len = 0;
++                    if (parse_special && raw[pos] == '<') {
++                        for (const auto & kv_pair : token_to_id) {
++                            const std::string & token = kv_pair.first;
++                            if (token.empty() || token.size() <= matched_len ||
++                                    token.size() > raw_text.size() - pos ||
++                                    !is_special_token(kv_pair.second)) {
++                                continue;
++                            }
++                            if (raw_text.compare(pos, token.size(), token) == 0) {
++                                matched_id = kv_pair.second;
++                                matched_len = token.size();
++                            }
++                        }
++                    }
++                    if (matched_id != LLAMA_TOKEN_NULL) {
++                        output.push_back(matched_id);
++                        pos += matched_len;
++                        continue;
++                    }
++
++                    // Longest non-special match, ending on a UTF-8 codepoint boundary.
++                    const size_t max_end = std::min(raw_text.size(),
++                        pos + static_cast<size_t>(std::max(1, max_token_len)));
++                    std::vector<size_t> ends;
++                    for (size_t end = pos + 1; end <= max_end; ++end) {
++                        if (end == raw_text.size() || is_boundary(raw[end])) {
++                            ends.push_back(end);
++                        }
++                    }
++                    for (auto it = ends.rbegin(); it != ends.rend(); ++it) {
++                        const std::string candidate = raw_text.substr(pos, *it - pos);
++                        const auto found = token_to_id.find(candidate);
++                        if (found != token_to_id.end() && !is_special_token(found->second)) {
++                            matched_id = found->second;
++                            matched_len = *it - pos;
++                            break;
++                        }
++                    }
++                    if (matched_id != LLAMA_TOKEN_NULL) {
++                        output.push_back(matched_id);
++                        pos += matched_len;
++                    } else {
++                        output.push_back(unk_it->second);
++                        size_t next = pos + 1;
++                        while (next < raw_text.size() && !is_boundary(raw[next])) {
++                            ++next;
++                        }
++                        pos = std::min(next, raw_text.size());
++                    }
++                }
++            } break;
+         case LLAMA_VOCAB_TYPE_NONE:
+             GGML_ABORT("fatal error");
+     }
+@@ -4516,6 +4634,9 @@ int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t
+                 std::string result = format("%x", token);
+                 return _try_copy(result.data(), result.size());
+             }
++            case LLAMA_VOCAB_TYPE_MINIBICROSS: {
++                return _try_copy(token_text.data(), token_text.size());
++            }
+             case LLAMA_VOCAB_TYPE_PLAMO2:
+             case LLAMA_VOCAB_TYPE_PLAMO3: {
+                 // PLaMo uses similar token handling as BPE/SPM
+@@ -4798,6 +4919,7 @@ llama_token llama_vocab::byte_to_token(uint8_t ch) const {
+             return pimpl->token_to_id.at(hex_str);
+         }
+         case LLAMA_VOCAB_TYPE_TEST:
++        case LLAMA_VOCAB_TYPE_MINIBICROSS:
+             // TEST tokens have no byte-level mapping
+             return LLAMA_TOKEN_NULL;
+         default:
+diff --git a/src/models/minibicross.cpp b/src/models/minibicross.cpp
+new file mode 100644
+index 0000000..4ab3846
+--- /dev/null
++++ b/src/models/minibicross.cpp
+@@ -0,0 +1,297 @@
++#include "models.h"
++
++#include <algorithm>
++#include <array>
++
++namespace {
++
++ggml_tensor * build_bicross_dense(
++        ggml_context * ctx0,
++        int64_t n_embd,
++        ggml_tensor * cur,
++        ggml_tensor * wq,
++        ggml_tensor * wgate,
++        ggml_tensor * wup,
++        ggml_tensor * wdown) {
++    const int64_t n_tokens = cur->ne[1];
++
++    ggml_tensor * q = ggml_mul_mat(ctx0, wq, cur);
++    ggml_tensor * q1 = ggml_view_2d(ctx0, q, n_embd, n_tokens, q->nb[1], 0);
++    ggml_tensor * q2 = ggml_view_2d(ctx0, q, n_embd, n_tokens, q->nb[1], n_embd * q->nb[0]);
++
++    ggml_tensor * a = ggml_gelu_erf(ctx0, ggml_mul(ctx0, q1, cur));
++    ggml_tensor * c = ggml_silu(ctx0, ggml_mul(ctx0, q2, cur));
++
++    ggml_tensor * h = ggml_concat(ctx0, a, c, 0);
++
++    ggml_tensor * gate = ggml_mul_mat(ctx0, wgate, h);
++    ggml_tensor * up   = ggml_mul_mat(ctx0, wup, cur);
++
++    return ggml_mul_mat(ctx0, wdown, ggml_mul(ctx0, gate, up));
++}
++
++ggml_tensor * build_bicross_experts(
++        ggml_context * ctx0,
++        int64_t n_embd,
++        int64_t n_tokens,
++        ggml_tensor * cur,
++        ggml_tensor * ids,
++        ggml_tensor * weights,
++        ggml_tensor * wq,
++        ggml_tensor * wgate,
++        ggml_tensor * wup,
++        ggml_tensor * wdown) {
++    const int64_t n_expert_used = ids->ne[0];
++
++    ggml_tensor * x3 = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
++
++    ggml_tensor * q = ggml_mul_mat_id(ctx0, wq, x3, ids);
++    ggml_tensor * q1 = ggml_view_3d(ctx0, q, n_embd, n_expert_used, n_tokens, q->nb[1], q->nb[2], 0);
++    ggml_tensor * q2 = ggml_view_3d(ctx0, q, n_embd, n_expert_used, n_tokens, q->nb[1], q->nb[2],
++            n_embd * q->nb[0]);
++
++    ggml_tensor * a = ggml_gelu_erf(ctx0, ggml_mul(ctx0, q1, x3));
++    ggml_tensor * c = ggml_silu(ctx0, ggml_mul(ctx0, q2, x3));
++
++    ggml_tensor * h = ggml_concat(ctx0, a, c, 0);
++
++    ggml_tensor * gate = ggml_mul_mat_id(ctx0, wgate, h, ids);
++    ggml_tensor * up   = ggml_mul_mat_id(ctx0, wup, x3, ids);
++
++    ggml_tensor * out = ggml_mul_mat_id(ctx0, wdown, ggml_mul(ctx0, gate, up), ids);
++    out = ggml_mul(ctx0, out, weights);
++
++    ggml_tensor * e0 = ggml_view_2d(ctx0, out, n_embd, n_tokens, out->nb[2], 0);
++    ggml_tensor * e1 = ggml_view_2d(ctx0, out, n_embd, n_tokens, out->nb[2], out->nb[1]);
++
++    return ggml_add(ctx0, e0, e1);
++}
++
++} // namespace
++
++void llama_model_minibicross::load_arch_hparams(llama_model_loader & ml) {
++    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
++    ml.get_key(LLM_KV_FFN_SHARE_GROUP, ffn_share_group);
++    ml.get_arr(LLM_KV_MOE_GROUP_INDICES, moe_group_indices);
++    ml.get_key(LLM_KV_HEAD_NORM_EPSILON, head_norm_epsilon);
++
++    ml.get_key(LLM_KV_HEAD_FLAT_CLASS_COUNT, mt_heads[0].class_count);
++    ml.get_key(LLM_KV_HEAD_SCOPE_CLASS_COUNT, mt_heads[1].class_count);
++    ml.get_key(LLM_KV_HEAD_PHASE_CLASS_COUNT, mt_heads[2].class_count);
++    ml.get_key(LLM_KV_HEAD_OUTCOME_CLASS_COUNT, mt_heads[3].class_count);
++    ml.get_key(LLM_KV_HEAD_KEYWORD_CLASS_COUNT, mt_heads[4].class_count);
++
++    ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
++
++    class_count = 0;
++    for (const auto & head : mt_heads) {
++        class_count += head.class_count;
++    }
++
++    if (ffn_share_group != 2 || hparams.n_layer() != 12 ||
++            hparams.n_embd != 384 || hparams.n_ff() != 1152 ||
++            hparams.n_expert != 6 || hparams.n_expert_used() != 2 ||
++            hparams.n_head() != 12 || hparams.n_head_kv() != 2 ||
++            hparams.n_embd_head_k() != 32 || hparams.n_embd_head_v() != 32 ||
++            hparams.n_ff_exp() != 384) {
++        throw std::runtime_error("minibicross: unsupported model dimensions");
++    }
++
++    if (hparams.n_embd_out_impl != 19 || class_count != 19) {
++        throw std::runtime_error(format("minibicross: invalid embedding_length_out=%u or head class_count=%u", hparams.n_embd_out_impl, class_count));
++    }
++
++    if (moe_group_indices != std::vector<uint32_t>{3, 4}) {
++        throw std::runtime_error("minibicross: expected moe_group_indices = [3, 4]");
++    }
++
++    if (mt_heads[0].class_count != 6 || mt_heads[1].class_count != 3 || mt_heads[2].class_count != 3 ||
++            mt_heads[3].class_count != 4 || mt_heads[4].class_count != 3) {
++        throw std::runtime_error("minibicross: expected head class counts [6, 3, 3, 4, 3]");
++    }
++
++    hparams.n_embd_out_impl = 19;
++}
++
++void llama_model_minibicross::load_arch_tensors(llama_model_loader & ml) {
++    LLAMA_LOAD_LOCALS;
++
++    const int64_t n_groups = hparams.n_layer() / (int64_t) ffn_share_group;
++    const int64_t n_ff_exp = hparams.n_ff_exp();
++
++    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
++    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
++
++    for (int i = 0; i < n_layer; ++i) {
++        auto & layer = layers[i];
++
++        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
++        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q, "weight", i), {n_embd, n_head * n_embd_head_k}, 0);
++        layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K, "weight", i), {n_embd, n_head_kv * n_embd_head_k}, 0);
++        layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V, "weight", i), {n_embd, n_head_kv * n_embd_head_v}, 0);
++        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_head * n_embd_head_v, n_embd}, 0);
++        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, 0);
++        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k}, 0);
++        layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
++
++        if (std::find(moe_group_indices.begin(), moe_group_indices.end(), (uint32_t)(i / ffn_share_group)) != moe_group_indices.end()) {
++            layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", i), {n_embd, n_expert}, 0);
++            layer.ffn_gate_inp_b = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "bias", i), {n_expert}, 0);
++        }
++    }
++
++    for (int g = 0; g < n_groups; ++g) {
++        auto & group = ffn_groups[g];
++        const bool is_moe = std::find(moe_group_indices.begin(), moe_group_indices.end(), (uint32_t)g) != moe_group_indices.end();
++
++        if (is_moe) {
++            group.shared_q = create_tensor(tn(LLM_TENSOR_FFN_GROUP_SHARED_BICROSS_Q, "weight", g), {n_embd, 2 * n_ff_exp}, 0);
++            group.shared_gate = create_tensor(tn(LLM_TENSOR_FFN_GROUP_SHARED_BICROSS_GATE, "weight", g), {2 * n_ff_exp, n_ff}, 0);
++            group.shared_up = create_tensor(tn(LLM_TENSOR_FFN_GROUP_SHARED_BICROSS_UP, "weight", g), {n_embd, n_ff}, 0);
++            group.shared_down = create_tensor(tn(LLM_TENSOR_FFN_GROUP_SHARED_BICROSS_DOWN, "weight", g), {n_ff, n_embd}, 0);
++            group.expert_q = create_tensor(tn(LLM_TENSOR_FFN_GROUP_EXPERT_BICROSS_Q, "weight", g), {n_embd, 2 * n_ff_exp, n_expert}, 0);
++            group.expert_gate = create_tensor(tn(LLM_TENSOR_FFN_GROUP_EXPERT_BICROSS_GATE, "weight", g), {2 * n_ff_exp, n_ff_exp, n_expert}, 0);
++            group.expert_up = create_tensor(tn(LLM_TENSOR_FFN_GROUP_EXPERT_BICROSS_UP, "weight", g), {n_embd, n_ff_exp, n_expert}, 0);
++            group.expert_down = create_tensor(tn(LLM_TENSOR_FFN_GROUP_EXPERT_BICROSS_DOWN, "weight", g), {n_ff_exp, n_embd, n_expert}, 0);
++        } else {
++            group.bicross_q = create_tensor(tn(LLM_TENSOR_FFN_GROUP_BICROSS_Q, "weight", g), {n_embd, 2 * n_ff_exp}, 0);
++            group.bicross_gate = create_tensor(tn(LLM_TENSOR_FFN_GROUP_BICROSS_GATE, "weight", g), {2 * n_ff_exp, n_ff}, 0);
++            group.bicross_up = create_tensor(tn(LLM_TENSOR_FFN_GROUP_BICROSS_UP, "weight", g), {n_embd, n_ff}, 0);
++            group.bicross_down = create_tensor(tn(LLM_TENSOR_FFN_GROUP_BICROSS_DOWN, "weight", g), {n_ff, n_embd}, 0);
++        }
++    }
++
++    head_norm_weight = create_tensor(tn(LLM_TENSOR_MT_HEAD_NORM, "weight"), {n_embd}, 0);
++    head_norm_bias = create_tensor(tn(LLM_TENSOR_MT_HEAD_NORM, "bias"), {n_embd}, 0);
++
++    static constexpr llm_tensor head_types[n_mt_head] = {
++        LLM_TENSOR_MT_HEAD_FLAT,
++        LLM_TENSOR_MT_HEAD_SCOPE,
++        LLM_TENSOR_MT_HEAD_PHASE,
++        LLM_TENSOR_MT_HEAD_OUTCOME,
++        LLM_TENSOR_MT_HEAD_KEYWORD,
++    };
++    for (int h = 0; h < n_mt_head; ++h) {
++        auto & head = mt_heads[h];
++        head.weight = create_tensor(tn(head_types[h], "weight"), {n_embd, head.class_count}, 0);
++        head.bias = create_tensor(tn(head_types[h], "bias"), {head.class_count}, 0);
++    }
++}
++
++std::unique_ptr<llm_graph_context> llama_model_minibicross::build_arch_graph(const llm_graph_params & params) const {
++    return std::make_unique<graph>(params);
++}
++
++llama_model_minibicross::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
++    const auto & mm = static_cast<const llama_model_minibicross &>(model);
++
++    const int64_t n_embd_head = hparams.n_embd_head_v();
++    const int64_t n_embd = hparams.n_embd;
++
++    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
++    GGML_ASSERT(n_embd_head == n_rot);
++
++    ggml_tensor * cur = build_inp_embd(mm.tok_embd);
++    ggml_tensor * inp_pos = build_inp_pos();
++    llm_graph_input_attn_kv * inp_attn = build_attn_inp_kv();
++    // embeddings mode (classification eval) returns the 19-dim multi-task heads
++    // for every token; logits mode (chat generation) returns vocabulary logits
++    // for the requested output tokens by reusing the tied token embedding.
++    ggml_tensor * inp_out_ids = cparams.embeddings ? nullptr : build_inp_out_ids();
++
++    for (int il = 0; il < n_layer; ++il) {
++        const auto & layer = mm.layers[il];
++        const int g = il / (int) mm.ffn_share_group;
++        const auto & group = mm.ffn_groups[g];
++        const bool is_moe = std::find(mm.moe_group_indices.begin(), mm.moe_group_indices.end(),
++                (uint32_t) g) != mm.moe_group_indices.end();
++
++        res->t_layer_inp[il] = cur;
++
++        ggml_tensor * inpSA = cur;
++
++        cur = build_norm(inpSA, layer.attn_norm, NULL, LLM_NORM_RMS, il);
++        cb(cur, "attn_norm", il);
++
++        {
++            auto [Qcur, Kcur, Vcur] = build_qkv(layer, cur, n_embd_head, n_head, n_head_kv, il);
++
++            Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
++            Qcur = build_rope(Qcur, inp_pos, il);
++
++            Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
++            Kcur = build_rope(Kcur, inp_pos, il);
++
++            cur = build_attn(inp_attn, layer.wo, NULL,
++                    Qcur, Kcur, Vcur, NULL, NULL, NULL,
++                    1.0f / sqrtf(float(n_embd_head)), il);
++        }
++
++        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
++        cb(ffn_inp, "ffn_inp", il);
++
++        cur = build_norm(ffn_inp, layer.ffn_norm, NULL, LLM_NORM_RMS, il);
++        cb(cur, "ffn_norm", il);
++
++        if (is_moe) {
++            ggml_tensor * shared_out = build_bicross_dense(ctx0, n_embd, cur,
++                    group.shared_q, group.shared_gate, group.shared_up, group.shared_down);
++
++            ggml_tensor * logits = build_lora_mm(layer.ffn_gate_inp, cur);
++            ggml_tensor * scores = ggml_sigmoid(ctx0, logits);
++            ggml_tensor * selection = ggml_add(ctx0, scores, layer.ffn_gate_inp_b);
++            ggml_tensor * ids = ggml_argsort_top_k(ctx0, selection, n_expert_used);
++
++            ggml_tensor * scores3 = ggml_reshape_3d(ctx0, scores, 1, n_expert, n_tokens);
++            ggml_tensor * raw = ggml_get_rows(ctx0, scores3, ids);
++            ggml_tensor * w2d = ggml_reshape_2d(ctx0, raw, n_expert_used, n_tokens);
++            ggml_tensor * wsum = ggml_sum_rows(ctx0, w2d);
++            ggml_tensor * denom = ggml_scale_bias(ctx0, wsum, 1.0f, 1e-6f);
++            ggml_tensor * wnormalized = ggml_div(ctx0, w2d, denom);
++            ggml_tensor * weights = ggml_reshape_3d(ctx0, wnormalized, 1, n_expert_used, n_tokens);
++
++            ggml_tensor * routed = build_bicross_experts(ctx0, n_embd, n_tokens, cur, ids, weights,
++                    group.expert_q, group.expert_gate, group.expert_up, group.expert_down);
++
++            cur = ggml_add(ctx0, shared_out, routed);
++        } else {
++            cur = build_bicross_dense(ctx0, n_embd, cur,
++                    group.bicross_q, group.bicross_gate, group.bicross_up, group.bicross_down);
++        }
++        cb(cur, "ffn_out", il);
++
++        cur = ggml_add(ctx0, cur, ffn_inp);
++        cb(cur, "l_out", il);
++    }
++
++    if (inp_out_ids) {
++        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
++        cb(cur, "result_out_ids", -1);
++    }
++
++    cur = build_norm(cur, mm.output_norm, NULL, LLM_NORM_RMS, -1);
++    cb(cur, "result_norm", -1);
++
++    if (!cparams.embeddings) {
++        // LMMoE.lm_head is tied to embed_tokens (tie_word_embeddings=True)
++        cur = ggml_mul_mat(ctx0, mm.tok_embd, cur);
++        cb(cur, "result_output", -1);
++        res->t_logits = cur;
++        return;
++    }
++
++    cur = ggml_norm(ctx0, cur, mm.head_norm_epsilon);
++    cur = ggml_mul(ctx0, cur, mm.head_norm_weight);
++    cur = ggml_add(ctx0, cur, mm.head_norm_bias);
++    cb(cur, "result_head_norm", -1);
++
++    ggml_tensor * out = nullptr;
++    for (int h = 0; h < (int) mm.n_mt_head; ++h) {
++        ggml_tensor * hcur = ggml_mul_mat(ctx0, mm.mt_heads[h].weight, cur);
++        hcur = ggml_add(ctx0, hcur, mm.mt_heads[h].bias);
++        out = out ? ggml_concat(ctx0, out, hcur, 0) : hcur;
++    }
++
++    cb(out, "result_output", -1);
++    res->t_embd = out;
++}
+diff --git a/src/models/models.h b/src/models/models.h
+index 8a27c7a..7f46d5a 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3811,3 +3811,51 @@ struct llama_model_domyn_edge : public llama_model_base {
+ 
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
++
++struct llama_model_minibicross : public llama_model_base {
++    llama_model_minibicross(const struct llama_model_params & params) : llama_model_base(params) {}
++    void load_arch_hparams(llama_model_loader & ml) override;
++    void load_arch_tensors(llama_model_loader & ml) override;
++
++    struct ffn_group {
++        struct ggml_tensor * bicross_q = nullptr;
++        struct ggml_tensor * bicross_gate = nullptr;
++        struct ggml_tensor * bicross_up = nullptr;
++        struct ggml_tensor * bicross_down = nullptr;
++
++        struct ggml_tensor * shared_q = nullptr;
++        struct ggml_tensor * shared_gate = nullptr;
++        struct ggml_tensor * shared_up = nullptr;
++        struct ggml_tensor * shared_down = nullptr;
++
++        struct ggml_tensor * expert_q = nullptr;
++        struct ggml_tensor * expert_gate = nullptr;
++        struct ggml_tensor * expert_up = nullptr;
++        struct ggml_tensor * expert_down = nullptr;
++    };
++
++    struct mt_head {
++        struct ggml_tensor * weight = nullptr;
++        struct ggml_tensor * bias = nullptr;
++        uint32_t class_count = 0;
++    };
++
++    static constexpr uint32_t n_ffn_group = 6;
++    static constexpr uint32_t n_mt_head = 5;
++
++    uint32_t ffn_share_group = 0;
++    uint32_t class_count = 0;
++    float head_norm_epsilon = 0.0f;
++
++    std::vector<uint32_t> moe_group_indices;
++    std::array<ffn_group, n_ffn_group> ffn_groups;
++    std::array<mt_head, n_mt_head> mt_heads;
++    struct ggml_tensor * head_norm_weight = nullptr;
++    struct ggml_tensor * head_norm_bias = nullptr;
++
++    struct graph : public llm_graph_context {
++        graph(const llm_graph_params & params);
++    };
++
++    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
++};
+diff --git a/src/models/moshi.cpp b/src/models/moshi.cpp
+index 9a729b7..504f20c 100644
+--- a/src/models/moshi.cpp
++++ b/src/models/moshi.cpp
+@@ -1,4 +1,5 @@
+ #include "models.h"
++#include "llama-kv-cache.h"
+ 
+ // backbone of the Moshi family (e.g. Hibiki): one position per audio frame, the input rows (text + audio codes)
+ // are built by mtmd, the head predicts the next text token. Every layer attends to the same sliding window, see create_memory().
+diff --git a/tools/CMakeLists.txt b/tools/CMakeLists.txt
+index 34b4c5e..f4c6d5e 100644
+--- a/tools/CMakeLists.txt
++++ b/tools/CMakeLists.txt
+@@ -22,6 +22,7 @@ else()
+         add_subdirectory(server)
+     endif()
+     add_subdirectory(tokenize)
++    add_subdirectory(minibicross-tasklog)
+     add_subdirectory(tts)
+     add_subdirectory(mtmd)
+     if (GGML_RPC)

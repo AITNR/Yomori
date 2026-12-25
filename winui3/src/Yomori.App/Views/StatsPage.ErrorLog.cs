@@ -206,7 +206,7 @@ public sealed partial class StatsPage
         {
             ready ??= await session.CheckReadyAsync(cancellation).ConfigureAwait(false);
             if (ready != true) return null;
-            var label = await session.ClassifyAsync(input, cancellation).ConfigureAwait(false);
+            var label = await session.ClassifyLabelAsync(input, cancellation).ConfigureAwait(false);
             if (label is null) completed = false;
             return label;
         });

@@ -120,6 +120,8 @@
     <EmbeddedResource Include="..\..\src\Yomori.App\Services\TaskLogGpu\casefold-15.1.txt" LogicalName="Yomori.TaskLogCasefold15.1" />
     <EmbeddedResource Include="task-log-model-golden.json" LogicalName="Yomori.TaskLogModelGolden.json" />
     <EmbeddedResource Include="task-log-model-gpu-reference.json" LogicalName="Yomori.TaskLogModelGpuReference.json" />
+    <EmbeddedResource Include="task-log-model-miniyuanyuan.json" LogicalName="Yomori.TaskLogMiniYuanYuan.json" />
+    <EmbeddedResource Include="miniyuanyuan-vocab.bin" LogicalName="Yomori.TaskLogMiniYuanYuanVocab" />
     <Compile Include="..\..\src\Yomori.App\Services\TaskLogModelPackage.cs" />
   </ItemGroup>
 </Project>

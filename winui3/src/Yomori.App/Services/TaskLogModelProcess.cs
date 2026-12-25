@@ -169,7 +169,7 @@ internal sealed class TaskLogModelProcess : IDisposable
                 level: FailureLog.Level.Warning, observations: (int)Math.Min(unrecognized, int.MaxValue));
     }
 
-    internal async Task<int?> ScoreAsync(TaskLogModelInput input, CancellationToken deadline,
+    internal async Task<TaskLogModelJudgment?> ScoreAsync(TaskLogModelInput input, CancellationToken deadline,
         CancellationToken sessionStop, CancellationToken callerCancellation)
     {
         deadline.ThrowIfCancellationRequested();
@@ -199,11 +199,7 @@ internal sealed class TaskLogModelProcess : IDisposable
                 throw new InvalidDataException("Invalid GPU response sequence.");
             }
             stage = "log-model.exchange-read-label";
-            var label = reply.ReadInt32();
-            if (label is >= 0 and <= 5) return label;
-            stage = "log-model.exchange-invalid-label";
-            FailureLog.Write("log-model.response-label-value", correlation: _correlation, code: label, observations: id);
-            throw new InvalidDataException("Invalid GPU response label.");
+            return TaskLogModelWire.ReadResponsePayload(reply, input.Text ?? string.Empty);
         });
         try { return await exchange.WaitAsync(deadline).ConfigureAwait(false); }
         catch (Exception ex) when (IsRuntimeFailure(ex))
@@ -341,6 +337,73 @@ internal static class TaskLogModelWire
     internal const string WorkerCorrelationVariable = "YOMORI_TASK_LOG_WORKER_CORRELATION";
     internal const int Ready = 0x594f4d47;
     internal const int MaxRequestBytes = 64 * 1024;
+    internal const int MaxKeywords = 16;
+
+    internal static void WriteResponse(BinaryWriter writer, int id, TaskLogModelJudgment judgment)
+    {
+        if (judgment.Label is < 0 or > 5) throw new InvalidDataException("Invalid GPU response label.");
+        var boundary = judgment.Boundary;
+        var structured = boundary is not null;
+        if (structured && (!boundary!.IsStructurallyValid || boundary.Keywords.Count > MaxKeywords))
+            throw new InvalidDataException("GPU response boundary is invalid.");
+        writer.Write(id);
+        writer.Write(judgment.Label);
+        writer.Write((byte)(structured ? 1 : 0));
+        writer.Write(structured ? (byte)boundary!.Scope : (byte)0);
+        writer.Write(structured ? (byte)boundary!.Phase : (byte)0);
+        writer.Write(structured ? (byte)boundary!.Outcome : (byte)0);
+        writer.Write(structured ? boundary!.Keywords.Count : 0);
+        if (structured)
+            foreach (var keyword in boundary!.Keywords)
+            {
+                writer.Write(keyword.Start);
+                writer.Write(keyword.Length);
+            }
+        writer.Flush();
+    }
+
+    internal static TaskLogModelJudgment ReadResponse(BinaryReader reader, int expectedId, string text)
+    {
+        var id = reader.ReadInt32();
+        if (id != expectedId) throw new InvalidDataException("Invalid GPU response sequence.");
+        return ReadResponsePayload(reader, text);
+    }
+
+    internal static TaskLogModelJudgment ReadResponsePayload(BinaryReader reader, string text)
+    {
+        var label = reader.ReadInt32();
+        if (label is < 0 or > 5) throw new InvalidDataException("Invalid GPU response label.");
+        var flags = reader.ReadByte();
+        var scope = reader.ReadByte();
+        var phase = reader.ReadByte();
+        var outcome = reader.ReadByte();
+        var count = reader.ReadInt32();
+        if (flags is not (0 or 1) || scope > 2 || phase > 2 || outcome > 3 || count is < 0 or > MaxKeywords)
+            throw new InvalidDataException("Invalid GPU response boundary.");
+        if (flags == 0 && (scope != 0 || phase != 0 || outcome != 0 || count != 0))
+            throw new InvalidDataException("Invalid GPU response boundary.");
+        if (flags == 1 && (scope == 0 || phase == 0 || count == 0))
+            throw new InvalidDataException("Invalid GPU response boundary.");
+        if (flags == 1 && (scope > 2 || phase > 2 || (phase == 1 && outcome != 0) ||
+            (phase == 2 && outcome is not (1 or 2 or 3))))
+            throw new InvalidDataException("Invalid GPU response boundary.");
+        var keywords = new List<TaskLogModelKeyword>(count);
+        for (var index = 0; index < count; index++)
+        {
+            var start = reader.ReadInt32();
+            var length = reader.ReadInt32();
+            if (start < 0 || length <= 0 || start > text.Length - length)
+                throw new InvalidDataException("Invalid GPU response keyword span.");
+            if (string.IsNullOrWhiteSpace(text.Substring(start, length)))
+                throw new InvalidDataException("Invalid GPU response keyword span.");
+            keywords.Add(new(start, length));
+        }
+        var boundary = flags == 1
+            ? new TaskLogBoundaryResult((TaskLogBoundaryScope)scope, (TaskLogBoundaryPhase)phase,
+                (TaskLogBoundaryOutcome)outcome, keywords)
+            : null;
+        return new TaskLogModelJudgment(label, boundary);
+    }
 
     internal static bool TryReadRequestId(Stream stream, out int id)
     {

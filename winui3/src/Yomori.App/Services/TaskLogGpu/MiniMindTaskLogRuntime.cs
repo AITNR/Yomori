@@ -114,7 +114,10 @@ internal sealed unsafe class MiniMindTaskLogRuntime : ITaskLogGpuRuntime
             *(int*)state = 1;
     }
 
-    public float[] Evaluate(TaskLogModelInput input)
+    public TaskLogModelJudgment Evaluate(TaskLogModelInput input) =>
+        TaskLogModelJudgment.FromLabel(TaskLogModelWire.SelectLabel(EvaluateLogits(input)));
+
+    internal float[] EvaluateLogits(TaskLogModelInput input)
     {
         var tokens = _prompt.Encode(input);
         _clear(_memory, 0);
