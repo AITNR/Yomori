@@ -726,6 +726,40 @@ public sealed partial class AgentSessionServer : IDisposable
         if (_session is { } session) Interlocked.Increment(ref session.WindowInputStopEpoch);
     }
 
+    // Only the verified read-only publisher bypasses WindowCaptureGate. No per-frame RPC.
+    internal async Task StartWindowVideoAsync(string generation, int epoch, string exe,
+        string binding, string first, string second, int width, int height, CancellationToken cancellation)
+    {
+        bool Current() => CaptureEpoch(generation) == epoch;
+        if (!Current()) throw new InvalidOperationException("视频源已停止");
+        var call = new McpCallFrame { Op = "gpu_video_start_v1", ProcessExe = exe, Key = binding, Text = first + "|" + second,
+            Width = width, Height = height };
+        var reply = await CallMcpAsync(generation, call, TimeSpan.FromSeconds(4), cancellation, Current).ConfigureAwait(false);
+        cancellation.ThrowIfCancellationRequested();
+        if (!Current() || !reply.Ok || reply.Data != "window_publisher_v1" || reply.WindowBinding != null || reply.FrameSeq != 0)
+            throw new InvalidOperationException("窗口视频发布未就绪，请更新代理并重连");
+    }
+
+    internal async Task StopWindowVideoAsync(string generation, string exe, string binding, string slot)
+    {
+        if (!IsCurrentGeneration(generation)) return;
+        var call = new McpCallFrame { Op = "gpu_video_stop", ProcessExe = exe, Key = binding, Text = slot };
+        var reply = await CallMcpAsync(generation, call, TimeSpan.FromSeconds(1), CancellationToken.None,
+            () => IsCurrentGeneration(generation)).ConfigureAwait(false);
+        if (!reply.Ok || reply.Data != "stopped")
+            throw new InvalidOperationException("无法确认只读视频采集已停止");
+    }
+
+    internal async Task ReleaseWindowVideoAsync(string generation, string exe, string binding)
+    {
+        if (!IsCurrentGeneration(generation)) return;
+        var call = new McpCallFrame { Op = "gpu_video_release", ProcessExe = exe, Key = binding };
+        var reply = await CallMcpAsync(generation, call, TimeSpan.FromSeconds(1), CancellationToken.None,
+            () => IsCurrentGeneration(generation)).ConfigureAwait(false);
+        if (!reply.Ok || reply.Data != "released")
+            throw new InvalidOperationException("无法确认只读视频绑定已释放");
+    }
+
     // gpu_info is the capability probe and size negotiation. Never retry via an
     // older screenshot opcode, even when the peer does not recognize this one.
     internal async Task<(McpReplyFrame Reply, string Generation, int Epoch)> CaptureGpuAsync(

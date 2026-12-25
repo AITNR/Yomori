@@ -280,7 +280,7 @@ fn desktop_snapshot_reply(call: &desktop::CallParams, width: i32, height: i32, f
 
 #[path = "window_gpu_v2.rs"]
 mod v2;
-fn parse_adapter(value: &str) -> Result<i64, String> {
+pub(super) fn parse_adapter(value: &str) -> Result<i64, String> {
     value.parse::<i64>().ok().filter(|v| *v != 0 && v.to_string() == value)
         .ok_or_else(|| "需要明确指定硬件适配器 LUID".into())
 }

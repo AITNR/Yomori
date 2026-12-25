@@ -34,6 +34,7 @@ internal sealed class LocalFramePipe
     internal Task Completion => _done.Task;
     internal bool Connected => Volatile.Read(ref _connected) != 0;
     internal long Returned => Interlocked.Read(ref _returned);
+    internal object? VideoStatus => _pump.VideoStatus;
     internal long Dropped => _pump.Dropped;
     internal string Result { get; private set; } = "pending";
 
