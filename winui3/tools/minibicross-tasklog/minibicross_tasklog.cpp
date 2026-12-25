@@ -78,7 +78,7 @@ std::unique_ptr<State> create_state(
     auto state = std::make_unique<State>();
     ggml_backend_dev_t requested = ggml_backend_dev_by_name(device_name);
     if (requested == nullptr) throw std::runtime_error("requested Vulkan device is unavailable");
-    const ggml_backend_dev_type type = ggml_backend_dev_type(requested);
+    const enum ggml_backend_dev_type type = ggml_backend_dev_type(requested);
     const char * description = ggml_backend_dev_description(requested);
     const char * backend = ggml_backend_dev_name(requested);
     if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU &&
