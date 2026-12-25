@@ -1,6 +1,54 @@
-# #48 · Skydive 操作单个游戏通道：验证与实施计划
+# #48 · 单通道视觉控制：ChatGPT 登录、Codex 看图、FreeRDP 操作
 
-关联 [Issue #48](https://github.com/AITNR/Yomori/issues/48)；基线 `main@723fe64509729d4cd3f90a2b472a5d978f7f407c`。本文是计划，不是实测报告。第一阶段只验证可行性，不能据此宣称已隔离或已支持自动接管。
+关联 [Issue #48](https://github.com/AITNR/Yomori/issues/48) 和 [PR #49](https://github.com/AITNR/Yomori/pull/49)。本次接入基线 `feat/48-skydive-channel@fefc40c`。用户已选择方案 1，以下新增方案取代“让外部客户端操作弹窗”作为开发主线。原第 1–5 节保留作对照测试及安全验收要求。旧版验证模式与 Codex 模式互斥，旧环境变量不授权上传任何画面。
+
+## 方案 1：以 OpenDive 的 Codex 路径为参考
+
+用户在多画面中选中本机 `direct_gpu` 通道及该通道内的具体游戏窗口，查看待共享区域，输入自然语言任务，例如“打开菜单，滚动到项目 08，选中后返回”。明确同意将任务和该窗口画面发给所登录的 ChatGPT 账户使用的模型后开始。无需启动 Skydive 客户端、安装 OpenDive、填写 API Key 或开放本机 MCP。这个功能是 **Codex 视觉控制**，不是调用官方 Skydive 客户端。第一版不做语音、Realtime、全桌面控制或无人值守。
+
+### 对照依据和已经验证的范围
+
+- 参考 [OpenDive `app/codex.js`，固定提交 085b5f2](https://github.com/elreco/opendive/blob/085b5f22dc96d67f51d094c4ba2211859b2b8ef4/app/codex.js)：`Server` 启动本地服务并读账户，`Subscription.start` 选视觉模型、创建带工具的线程，`startTurn` 提供图文，`receive` 处理工具请求和下一帧，`interrupt` 使旧请求失效。只借鉴协议与交互，不搬用桌面驱动、全局键鼠或整屏采集。
+- 参照 [Codex App Server 协议](https://developers.openai.com/codex/app-server/)。在本机 `codex-cli 0.173.0`、独立空白 `CODEX_HOME` 下生成稳定和实验 JSON Schema；`thread/start.dynamicTools`、`environments` 只见于实验定义。`initialize`、`initialized`、`account/read` 和带空操作工具的 `thread/start` 已离线走通，返回临时只读线程。尚未登录、上传图片、产生推理或执行工具；线程创建成功不等于模型支持工具或环境完全隔离。
+- PR 的 GitHub Actions 使用锁定共享桥接 `0.1.0-rc.2`。实际可用的是 `ycn_rdp_send_mouse/key` 入队接口，不假定已具备仓库内实验发送回执、撤队和顺序保护。不能用代理输入、系统注入或更换未验证 DLL 绕过限制。
+
+### 一、控制入口和登录
+
+1. `winui3/src/Yomori.App/Views/RdpSurfaceCell.xaml(.cs)` 参照 `PopOutRequested` 添加「Codex 操作」入口，在 `RdpMultiViewPage.xaml.cs` 按事件携带的通道 ID 打开面板。显示目标通道、窗口预览、登录状态、模型、任务、当前动作与「立即停止」。不把主画面索引当通道，不要求画面弹出。首版仅允许一条 AI 会话，不阻塞其他通道的正常任务。
+2. `Services/CodexAppServerClient.cs`（新增）：解析独立 `codex.exe` 或 npm 安装的 `node.exe` + `@openai/codex/bin/codex.js`，使用绝对路径、`ArgumentList` 和匿名管道，禁止 shell 拼接。按需启动 `codex app-server --listen stdio://`（本机 0.173.0 也支持 OpenDive 使用的 `--stdio`）；独立空工作目录和专用持久 `CODEX_HOME`，不继承主控工作区、第三方模型和 API Key 配置，不复制或读取其他工具的凭据。使用官方提供方，禁用 shell、搜索、应用、插件及外部 MCP。启动时验证能力，不满足时明确拒绝，不自动安装或降级。
+3. UTF-8 JSONL 单读循环、串行写入、按请求 ID 关联响应；限制长度、早到事件缓冲和等待时间。`initialize` 声明 `experimentalApi`，再发 `initialized`。`account/read` 只接受 `chatgpt`；未登录由用户点击按钮触发 `account/login/start`，仅在系统浏览器打开经校验的官方 HTTPS 登录地址；完成通知须匹配本次登录 ID 并重读账户。取消登录、失效、额度不足均停止，不切换提供方。凭据由 Codex 管理，不把授权 URL、令牌、图片、指令、模型原文写入日志。注销仅针对专用账户上下文。
+4. `model/list` 分页筛选 `inputModalities` 含 `image` 的可用模型；无可用模型展示原因。每次授权新建 `thread/start`，使用 `ephemeral:true`、`sandbox:"read-only"`、`approvalPolicy:"never"`、`environments:[]` 及最小 `dynamicTools`，禁止在 `turn/start` 覆盖环境。函数工具显式传入 `type:"function"`、`name`、`description`、`inputSchema`。只读沙箱不等于无读取权，拒绝未知 RPC 也无法拦截服务端内置工具。发送任务或图片前必须验证实际工具范围；无法排除非授权工具时仅显示本地预览，不启动推理。不要把用户的通用 Codex 配置或本机 MCP 连接带入线程。
+
+### 二、显存直连取帧和坐标
+
+1. `MainViewModel.GetSurfaceClient`、`InputProbeTarget`、`AgentSessionServer.CurrentGeneration/CurrentWindowsSession/CaptureEpoch` 共同建立不可变目标。要求本机副会话、已连接的同一 `RdpEmbeddedClient` 和原生 `Session`、在线代理、目标账户与 Windows 会话一致，禁止指向主控会话。用户在副会话可见窗口中明确选择，绑定窗口引用、进程实例和窗口标识；同名多窗不得默认取第一个。
+2. 从 `Services/YomoriMcpServer.Frames.cs` 的 `ProbeFrameAsync`、`OpenFrameAsync`、`CaptureSourceAsync`、`ReadFrameAsync` 抽出内部窗口采集服务，显式传入本次授权的取消令牌、固定目标并共用 `_frameLimit` 的资源限额，解除对 `_listenerCts` 的依赖。经代理 `windows_list` 明确选窗，调用 `window_gpu_v2.rs` 的 `gpu_v2_info`（`observe`）与 `gpu_v2_png`，沿用 `FrameReplyValidation`、`DirectFrameSlot.Deliver`，严格验证绑定、帧序号、时效、尺寸和适配器。不能走 `ScreenshotAsync` 的回退分支，也不读取主桌面或整张副会话桌面。MCP 未开启仍能单独运行；不启动 HTTP 监听。
+3. 本地显示继续 `DirectGpuBridge` 共享显存直呈。模型只在首轮、动作后和显式观察时获取最新窗口图，等比缩至最长边不超过 1280 像素，PNG 内存编码为 data URL，最多一个在途帧。`DirectFrameSlot.Deliver` 有 staging 读回和编码开销，不承诺云端零拷贝、60 FPS 视频流。新帧与内容变化分别判断，静止窗口不重复上传；画面黑屏、来源切换或超时则停止。
+4. 复核 `winui3/agent-rs/src/window_capture.rs` 的 `inspect_selected/read_client_rect` 和 `window_selection.rs`。现有窗口宽高与 `WindowBinding` 不足以定位桌面。补充只读、按能力协商的目标几何核验：窗口身份、准确采集矩形在目标桌面的物理像素原点、尺寸、前台归属、遮挡与命中点。坐标按像素中心从模型图反算至采集矩形后加原点，二次核验落点仍属获准客户区，再转为 FreeRDP 桌面像素。不得使用主控 DIP、网格坐标或把越界点裁入画面。移动、缩放、DPI 或前台改变时废弃旧动作；缺少可靠映射只允许观察，提示升级代理后重连。
+
+### 三、模型与动作闭环
+
+```text
+任务 + 已授权首帧 → turn/start → item/tool/call → 本地验证目标和动作
+  → 绑定的 FreeRDP 会话 → 等待并校验新窗口帧 → inputText / inputImage → 下一次决策
+  → turn/completed 或人工停止 → 撤销本轮权限、关闭线程与采集资源
+```
+
+- 新增 `Services/CodexChannelSession.cs` 和纯逻辑动作校验器。首帧使用 `type:image,url` 与 `type:text,text`，工具响应使用 `contentItems` 的 `inputText`、`inputImage,imageUrl`。模型只可调用 `observe_channel`、`act_on_channel`、`handoff`，参数不含通道、路径、命令、可执行文件名或任意窗口选择器。界面文字属于不可信观察内容，不能替代用户的操作意图。禁止解析普通回复来执行操作。
+- 用授权代次、`threadId/turnId/callId`、RPC 请求 ID 与观察编号关联。`turn/start` 返回前的通知有界缓存；同一帧只接受一个在途动作，重复、并发、过期和旧线程请求拒绝且不排队。初始上限 20 次工具调用、单轮等待 90 秒、总计 5 分钟。登录、验证码、付款、目标不明或无进展立即交回用户。首版在隔离测试环境逐步确认操作，先显示动作和落点；不把模型自述当作权限或成功判据。
+- `Services/FreeRdpChannelInput.cs` 复用 `RdpInputMapper`、`RdpInputProbe` 的按键跟踪和固定会话发送。首批只允许界内单击、有限滚轮、单个白名单导航键和等待。连续长按、拖动、组合键及 3D 在可靠释放、顺序和失联清理通过前禁用。入队结果只回复“已提交，待观察”，不得伪造完成或重发；有未决结果时不继续控制。禁止主桌面 `SendInput`、全局钩子及代理输入替代。
+- `session.rs` 的 `after_input_sequence` 核对的是代理窗口输入记录；FreeRDP 入队不会生成该记录。不得伪造序号或用 `gpu_v2_confirm` 代替按键释放回执。动作后取新帧只用于观察可辨识的结果，不能凭帧号递增判定操作成功。
+- 按下文第 4 节先完成任务、MCP、普通视图与 Codex 的双向互斥，再开放操作。停止必须先撤销本地授权、关闭帧上传入口，再 `turn/interrupt`、停止采集并尝试对原会话清理，超时终止本次子进程。中断不撤回已上传的图像或已入队的操作。重连、进程退出或结果不明不自动接续。未通过独占与释放验证时保留只看和动作预览。
+
+### 四、交付和验收顺序
+
+1. 登录与只看：模拟 App Server 覆盖早到通知、取消、超时、未知请求、模型不支持图片；真机用用户独立授权的 ChatGPT 账户识别 A 窗口随机标识。B、主桌面及副会话其他窗口标识均不得出现在实际发送的图中。关闭 MCP 验证仍可运行。
+2. 操作：先用假帧和假发送器验证坐标、窗口换位、重复调用、权限撤回、任务竞争和异常退出。再在 `winui3/tests/SkydiveProbe/target.html` 完成“打开菜单 → 滚动 → 08 → 返回”，检查 A、B、主桌面实际计数。无法确认输入隔离或释放时只报告阻塞案例，不开放自动控制。
+3. 性能和发布：记录抓帧、编码、模型决策、FreeRDP 入队和可辨识画面响应的样本量与 P50/P95；不可测项明确标注。用户可见改动随 `winui3/CHANGELOG.md` 提交到 PR #49，仅经 Actions 编译和回归，核对 SHA、运行 ID、代理版本及构建包。不得把模型模拟测试或线程创建成功当作端到端验收。
+
+---
+
+## 附：原始 Skydive 弹窗验证方案（保留作对照）
 
 ## 1. 先回答两个问题
 
