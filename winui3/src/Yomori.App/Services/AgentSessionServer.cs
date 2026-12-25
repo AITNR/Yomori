@@ -774,7 +774,8 @@ public sealed partial class AgentSessionServer : IDisposable
                 // gate and reply registration until the read settles. Never deliver a revoked frame.
                 if (drainObservation)
                 {
-                    if (!(call.Op == "gpu_v2_png" || (call.Op == "gpu_v2_info" && call.Button == "observe")))
+                    if (!(call.Op == "gpu_v2_png" || (call.Op == "gpu_v2_info" && call.Button == "observe") ||
+                        (call.Op == "sky_window_check_v1" && call.Button == "probe" && call.ProcessExe?.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase) == true)))
                         throw new InvalidOperationException("仅允许等待只读窗口采集回包。");
                     cancellation.ThrowIfCancellationRequested();
                     reply = await CallMcpAsync(session, call, TimeSpan.FromSeconds(6), CancellationToken.None,

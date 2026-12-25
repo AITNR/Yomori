@@ -89,6 +89,17 @@ public sealed partial class SettingsPage
         SkyPreview.Click += (_, _) => BeginSky(SkyAction.Preview);
         SkyTask.TextChanged += (_, _) => { if (!_skySync && _skyActive) UpdateSky(); };
         SkyStart.Click += (_, _) => BeginSky(SkyAction.Run);
+        SkyTestEnabled.Toggled += (_, _) =>
+        {
+            if (!_skyActive) return;
+            if (SkyTestEnabled.IsOn && (!SkyIdle || !SkySession.CanTest || VM.IsSurfaceInputLocked(SkySelectedChannel?.Id)))
+            {
+                SkyTestEnabled.IsOn = false;
+                SkyResult.Text = "请解除本通道手动输入锁，并重新预览同次构建的专用测试窗口。";
+            }
+            UpdateSky();
+        };
+        SkyTestStart.Click += (_, _) => { if (SkyTestEnabled.IsOn && SkyTestStart.IsEnabled) BeginSky(SkyAction.Test); };
         SkyStop.Click += (_, _) => StopSky("已停止。请重新预览后再开始。");
         SkyCancelChange.Click += (_, _) => HideSkyChange();
         SkyConfirmChange.Click += (_, _) =>

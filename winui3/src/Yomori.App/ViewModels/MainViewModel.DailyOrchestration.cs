@@ -114,7 +114,9 @@ public sealed partial class MainViewModel
             var targets = Config.Rdp.Channels.Where(c => targetIds.Contains(c.Id))
                 .Select(c => (c.Id, Target: GetAgentTarget(c))).ToArray();
             using var sharing = BeforeChannelWork(Config.Rdp.Channels.Where(c => targetIds.Contains(c.Id)));
-            var checkedTargets = (await Task.WhenAll(targets.Select(ProbeAsync)))
+            foreach (var target in targets.Where(t => !sharing.Allows(t.Id)))
+                AppendLog($"[每日编排] 跳过 {target.Id}：{CodexObservationGuard.BusyReason}");
+            var checkedTargets = (await Task.WhenAll(targets.Where(t => sharing.Allows(t.Id)).Select(ProbeAsync)))
                 .ToDictionary(x => x.Id, x => (x.Target, x.Ready), StringComparer.OrdinalIgnoreCase);
             var result = "没有启动。";
             await RunOnUiThreadAsync(() =>

@@ -939,6 +939,7 @@ public sealed partial class MainWindow : Window
         {
             SyncOcclusionGate();
         }
+        else if (VM.CodexSessions.Testing) _ = VM.CodexSessions.StopAsync();
     }
 
     private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)

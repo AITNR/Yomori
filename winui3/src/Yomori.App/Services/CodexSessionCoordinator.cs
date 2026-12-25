@@ -12,6 +12,11 @@ internal sealed class CodexSessionCoordinator
     private WindowGpuCapture? _slot;
     private CodexWindow? _bound;
     private bool _cleanupFailed;
+    private FreeRdpChannelInput? _input;
+    internal bool Testing { get; private set; }
+    internal bool InputUncertain { get; private set; } = !FreeRdpChannelInput.CheckRecovery();
+    internal bool CanTest => _input != null && !InputUncertain && !PreviewExpired && !Revoked;
+    internal string? TestHint { get; private set; }
 
     internal CodexWindow? Preview => _slot?.Window;
     internal bool PreviewExpired => _slot?.Expired == true;
@@ -31,6 +36,8 @@ internal sealed class CodexSessionCoordinator
     private void Release()
     {
         if (_grant is not { } grant || _cleanupFailed) return;
+        _input = null;
+        TestHint = null;
         grant.Revoke();
         if (_bound != null) _bound.Target.Client.InputStarting -= grant.Revoke;
         try { _slot?.Dispose(); }
@@ -90,7 +97,23 @@ internal sealed class CodexSessionCoordinator
         var ct = linked.Token;
         validate();
         _slot = await Task.Run(() => WindowGpuCapture.OpenAsync(window, ct), ct);
-        await CaptureAsync(validate, show, ct);
+        var preview = await CaptureAsync(validate, show, ct);
+        if (!_slot.IsTestWindow) return;
+        TestHint = @"仅预览。请从 %ProgramFiles%\Yomori-SkyProbe 启动同次构建的新测试窗口，保持在副会话前台，确认代理已更新。";
+        InputUncertain = !FreeRdpChannelInput.CheckRecovery();
+        if (InputUncertain) { TestHint = FreeRdpChannelInput.UncertainMessage; return; }
+        CodexObservationGuard.RecoveryVerified();
+        try
+        {
+            var evidence = await Task.Run(() => _slot.CheckProbeAsync(ct), ct);
+            validate();
+            _input = new FreeRdpChannelInput(_slot, grant, preview, evidence);
+            TestHint = "已核验专用窗口，可开始本地实测。测试完成后请重开测试窗口再试。";
+        }
+        catch (Exception ex) when (ex is not (OperationCanceledException or AgentSessionServer.CaptureUnconfirmedException))
+        {
+            FailureLog.Write("sky.probe-unavailable", code: ex.HResult, level: FailureLog.Level.Warning);
+        }
     }
 
     private async Task<CodexFrame> CaptureAsync(Action validate, Func<CodexFrame, CancellationToken, Task> show, CancellationToken ct)
@@ -108,6 +131,24 @@ internal sealed class CodexSessionCoordinator
         await show(frame, ct);
         Check();
         return frame;
+    }
+
+    internal async Task TestAsync(CodexWindow window, bool single, Action validate,
+        Func<CodexFrame, CancellationToken, Task> show, Action<string> status, CancellationToken stop)
+    {
+        validate();
+        if (!CanTest || _input is not { } input || !ReferenceEquals(window, Preview) || _grant is not { } grant || !grant.TryControl())
+            throw new CodexFailure("实测窗口或授权已失效，请重新预览。");
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(stop, grant.Token);
+        linked.CancelAfter(TimeSpan.FromSeconds(90));
+        Testing = true;
+        try { await input.RunAsync(single, validate, show, status, linked.Token); }
+        finally
+        {
+            Testing = false;
+            InputUncertain = FreeRdpChannelInput.HasPending;
+            if (InputUncertain) grant.HoldUnconfirmed();
+        }
     }
 
     internal async Task<CodexProposal?> RunAsync(CodexWindow window, string account, string model, string task,

@@ -26,6 +26,7 @@ var checks = new (string Name, Action Run)[]
 {
     ("Single-channel input probe: mapping, stop, timing and failed enqueue", InputProbeChecks.Run),
     ("Codex channel: isolated RPC, vision, preview and revocation", CodexChannelChecks.Run),
+    ("SkyDrive: local input evidence and cancellation", () => SkyTestChecks.RunAsync().GetAwaiter().GetResult()),
     ("Local ZIP, PID correlation and privacy", DiagnosticChecks.Bundle),
     ("Command stages correlate across controller and agent", DiagnosticChecks.CommandTrace),
     ("Handled failures reach the journal and safe support timeline", DiagnosticChecks.HandledFailures),

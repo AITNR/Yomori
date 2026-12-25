@@ -8,7 +8,7 @@ namespace Yomori.Views;
 
 public sealed partial class SettingsPage
 {
-    private enum SkyAction { None, Check, Login, Logout, List, Preview, Run }
+    private enum SkyAction { None, Check, Login, Logout, List, Preview, Run, Test }
     private SkyAction _skyAction;
     private CodexWindow? _skyWindow;
     private CodexTarget? _skyListedTarget;
@@ -58,6 +58,8 @@ public sealed partial class SettingsPage
 
     private void ResetSkyVisuals(bool clearList)
     {
+        SkyTestEnabled.IsOn = false;
+        SkyTestSteps.SelectedIndex = 0;
         _skyProposal = null;
         SkyMarker.Visibility = SkyImageArea.Visibility = Visibility.Collapsed;
         SkyImage.Source = null;
@@ -92,14 +94,19 @@ public sealed partial class SettingsPage
         if (!_skyActive || epoch != _skyEpoch) return;
         _skyStopping = false;
         _skyAction = SkyAction.None;
-        SkyResult.Text = reason;
-        if (!SkySession.Blocked) after?.Invoke();
+        SkyResult.Text = SkySession.InputUncertain ? FreeRdpChannelInput.UncertainMessage : reason;
+        if (!SkySession.Blocked && !SkySession.InputUncertain) after?.Invoke();
         UpdateSky();
     }
 
     private void WatchSkyTarget()
     {
         if (!_skyActive || _skyStopping || SkySession.Blocked) return;
+        if (_skyAction == SkyAction.Test && VM.IsSurfaceInputLocked(SkySelectedChannel?.Id))
+        {
+            StopSky("通道输入已锁定，本轮实测停止。");
+            return;
+        }
         var current = SkyTarget;
         if (SkySession.Revoked || (_skyListedTarget != null && _skyListedTarget != current))
         {
@@ -147,10 +154,15 @@ public sealed partial class SettingsPage
         SkyRefresh.IsEnabled = idle && target != null;
         SkyWindows.IsEnabled = canSwitch && target != null && _skyListedTarget == target;
         SkyPreview.IsEnabled = idle && ready && _skyWindow?.ReferenceExpired == false;
-        SkyTask.IsEnabled = idle;
+        bool testWindow = ready && _skyWindow!.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase);
+        SkyTestArea.Visibility = testWindow ? Visibility.Visible : Visibility.Collapsed;
+        SkyTestEnabled.IsEnabled = idle && preview && SkySession.CanTest;
+        SkyTestSteps.IsEnabled = SkyTestEnabled.IsEnabled && SkyTestEnabled.IsOn;
+        SkyTestStart.IsEnabled = SkyTestSteps.IsEnabled && SkyTestSteps.SelectedIndex is 0 or 1;
+        SkyTask.IsEnabled = idle && !SkyTestEnabled.IsOn;
         SkyTemplate.IsEnabled = idle && hasTask;
         SkyForget.IsEnabled = idle && SkyCurrentTemplate.Length > 0;
-        SkyStart.IsEnabled = idle && preview && _skyAccount != null && model != null && hasTask;
+        SkyStart.IsEnabled = idle && preview && !SkyTestEnabled.IsOn && _skyAccount != null && model != null && hasTask;
         SkyReady.Text = SkySelectedChannel == null ? "先选择本机通道。未连接时也能编辑配置。" :
             target == null ? "请在多画面连接此本机显存直连通道，等待代理和画面就绪、任务结束，并关闭弹出窗口和输入验证模式。" :
             !preview && _skyWindow?.ReferenceExpired == true ? "窗口列表已过期，请刷新并重新选择窗口。" :
@@ -163,7 +175,8 @@ public sealed partial class SettingsPage
         SkyStop.Visibility = pending && !SkySession.Blocked ? Visibility.Visible : Visibility.Collapsed;
         SkyStop.IsEnabled = !_skyStopping;
         var label = _skyWindow == null ? "" : $"{_skyWindow.Target.Name} · {_skyWindow.Label}";
-        SkyLiveText.Text = SkySession.Blocked ? "无法确认预览资源已释放，已暂停 SkyDrive。请重启 Yomori。" :
+        SkyLiveText.Text = SkySession.InputUncertain && !_skyStopping ? FreeRdpChannelInput.UncertainMessage :
+            SkySession.Blocked ? "无法确认预览资源已释放，已暂停 SkyDrive。请重启 Yomori。" :
             _skyStopping ? "正在停止，请稍候…" : _skyAction switch
             {
                 SkyAction.Check => "正在检查账号和模型…",
@@ -172,6 +185,7 @@ public sealed partial class SettingsPage
                 SkyAction.List => "正在读取窗口列表，不上传画面…",
                 SkyAction.Preview => "正在读取本地画面 · " + label,
                 SkyAction.Run => "本轮共享 · " + label,
+                SkyAction.Test => "自动键鼠实测 · " + label,
                 _ => preview ? "仅本地预览 · " + label : "窗口配置"
             };
     }
@@ -179,7 +193,7 @@ public sealed partial class SettingsPage
     private async void BeginSky(SkyAction action)
     {
         if (!SkyIdle || _skyChange != null) return;
-        if (action != SkyAction.Run) ClearSkyPreview(clearList: action is SkyAction.List or SkyAction.Logout);
+        if (action is not (SkyAction.Run or SkyAction.Test)) ClearSkyPreview(clearList: action is SkyAction.List or SkyAction.Logout);
         if (SkySession.Blocked) { UpdateSky(); return; }
         int epoch = ++_skyEpoch;
         _skyAction = action;
@@ -221,9 +235,23 @@ public sealed partial class SettingsPage
                 {
                     await SkySession.PreviewAsync(window, Validate, ShowSkyFrameAsync, ct);
                     Validate();
-                    SkyResult.Text = "本地预览，尚未共享。请确认目标、账号和任务。";
+                    SkyResult.Text = SkySession.TestHint ?? "本地预览，尚未共享。请确认目标、账号和任务。";
                     return;
                 }
+                if (action == SkyAction.Test)
+                {
+                    void CheckInput()
+                    {
+                        Validate();
+                        if (!SkyTestEnabled.IsOn || VM.IsSurfaceInputLocked(target.Channel)) throw SkyReceipt.Invalid();
+                    }
+                    CheckInput();
+                    if (SkyTestSteps.SelectedIndex is not (0 or 1)) throw SkyReceipt.Invalid();
+                    await SkySession.TestAsync(window, SkyTestSteps.SelectedIndex == 0, CheckInput, ShowSkyFrameAsync,
+                        text => { if (_skyActive && epoch == _skyEpoch) SkyResult.Text = text; }, ct);
+                    return;
+                }
+                if (SkyTestEnabled.IsOn) throw new CodexFailure("键鼠实测不能使用 Codex 模型。");
                 if (_skyAccount == null || SkyEffectiveModel is not string model) throw new CodexFailure("请先检查账号和模型。");
                 SkyResult.Text = "正在核对账号、模型和工具权限…";
                 var proposal = await SkySession.RunAsync(window, _skyAccount, model, SkyTask.Text.Trim(), Validate,
@@ -246,11 +274,16 @@ public sealed partial class SettingsPage
             };
             if (action is SkyAction.Login or SkyAction.Check or SkyAction.Logout)
                 SkyAccount.Text = (action == SkyAction.Logout ? "未能确认注销。" : _skyAccount == null ? "账号状态待核实。" : "模型列表读取失败。") + error;
-            else SkyResult.Text = error;
+            else SkyResult.Text = SkySession.InputUncertain ? FreeRdpChannelInput.UncertainMessage : error;
         }
         finally
         {
-            if (_skyActive && epoch == _skyEpoch) { _skyAction = SkyAction.None; UpdateSky(); }
+            if (_skyActive && epoch == _skyEpoch)
+            {
+                _skyAction = SkyAction.None;
+                if (action == SkyAction.Test) { SkyTestEnabled.IsOn = false; SkyTestSteps.SelectedIndex = 0; }
+                UpdateSky();
+            }
         }
     }
 

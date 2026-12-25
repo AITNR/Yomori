@@ -11,8 +11,16 @@ public sealed partial class MainViewModel
     private static CodexObservationGuard.Target SharingTarget(RdpChannel channel) =>
         new(channel.Id, RdpTargets.IsLocal(channel.Host) ? BareUserName(channel.User) : "");
 
-    private static IDisposable BeforeChannelWork(IEnumerable<RdpChannel> channels) =>
+    private static CodexObservationGuard.Writer BeforeChannelWork(IEnumerable<RdpChannel> channels) =>
         CodexObservationGuard.BeginWrite(channels.Select(SharingTarget).ToArray());
+
+    private static ExecutionPlan AllowedChannels(ExecutionPlan plan, CodexObservationGuard.Writer sharing) =>
+        !sharing.Blocked ? plan : plan with
+        {
+            ToLaunch = plan.ToLaunch.Where(p => sharing.Allows(p.Channel.Id)).ToArray(),
+            Skipped = plan.Skipped.Concat(plan.ToLaunch.Where(p => !sharing.Allows(p.Channel.Id))
+                .Select(p => new SkippedChannelPlan(p.Channel, CodexObservationGuard.BusyReason, p.Tasks))).ToArray()
+        };
 
     internal static CodexObservationGuard.Target SharingTarget(string id, string user, bool local, AgentSessionServer server) =>
         new(id, local ? BareUserName(user) : "", local ? server.CurrentWindowsSession(server.CurrentGeneration) : null, server);

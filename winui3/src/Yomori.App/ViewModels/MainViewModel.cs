@@ -2769,6 +2769,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         using var sharing = remote == null ? null : BeforeChannelWork([remote.Channel]);
+        if (sharing?.Blocked == true) { await DialogHelper.ShowMessageAsync("无法开始", CodexObservationGuard.BusyReason); return; }
         if (!IsRunning)
         {
             ResetSessions(plan);
@@ -2906,6 +2907,12 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
         using var sharing = BeforeChannelWork(plan.ToLaunch.Select(entry => entry.Channel));
+        plan = AllowedChannels(plan, sharing);
+        if (sharing.Blocked && plan.ToLaunch.Count == 0 && plan.LocalTasks.Count == 0)
+        {
+            AppendLog(CodexObservationGuard.BusyReason);
+            return;
+        }
         _pendingScriptStarts++;
         try
         {
@@ -6634,6 +6641,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         conn.InputLocked = locked;
+        if (locked && CodexSessions.Testing && CodexSessions.Preview?.Target.Channel == key) _ = CodexSessions.StopAsync();
         PersistSurfaceToggle(key, channel => channel.InputLocked = locked);
         AppendSurfaceLog(key, locked
             ? "已锁定画面输入：鼠标穿透与键盘映射都停用，点「已锁定」可解锁。"
@@ -8157,6 +8165,7 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
         using var sharing = BeforeChannelWork([channel]);
+        if (sharing.Blocked) { await DialogHelper.ShowMessageAsync("无法开始", CodexObservationGuard.BusyReason); return; }
         if (!ValidateChannel(channel, tasks) || !await EnsureChannelAgentsAsync(new[] { channel })) return;
 
         Task run = Task.CompletedTask;
@@ -8484,6 +8493,11 @@ public sealed partial class MainViewModel : ObservableObject
         if (calendar is not null) calendar.BatchId = _runBatch.Id;
         try
         {
+            if (sharing?.Blocked == true)
+            {
+                await FinishStartupOnUiAsync(session, CodexObservationGuard.BusyReason, commandId);
+                return;
+            }
             AppendLog($"[通道：{session.DisplayName}] 批次 {_runBatch.Id} 准备执行指令 {commandId}。");
             await RunChannelCoreAsync(session, tasks, commandId, policy, calendar);
         }
@@ -8751,6 +8765,11 @@ public sealed partial class MainViewModel : ObservableObject
             if (calendar is not null && CalendarLaunchIssue(session, calendar, requireOnline: true) is { } lastIssue)
             {
                 await FinishStartupOnUiAsync(session, lastIssue, commandId);
+                return;
+            }
+            if (CodexObservationGuard.InControl(SharingTarget(channel)))
+            {
+                await FinishStartupOnUiAsync(session, CodexObservationGuard.BusyReason, commandId);
                 return;
             }
             if (calendar is not null) calendar.MayHaveSent = true; // exception/unknown result: do not resend

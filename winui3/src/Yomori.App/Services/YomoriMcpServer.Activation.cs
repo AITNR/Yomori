@@ -60,6 +60,7 @@ public sealed partial class YomoriMcpServer
         }
 
         using var sharing = CodexObservationGuard.BeginWrite(ViewModels.MainViewModel.SharingTarget(ch.Id, ch.User, Models.RdpTargets.IsLocal(ch.Host), server));
+        if (sharing.Blocked) return Err(CodexObservationGuard.BusyReason);
         if (!await _inputGate.WaitAsync(TimeSpan.FromSeconds(5), lifetime).ConfigureAwait(false))
             return Err("当前通道输入繁忙，请稍后重试");
         try

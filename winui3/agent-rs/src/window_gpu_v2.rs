@@ -47,6 +47,7 @@ impl WindowFrames {
                         token: secret::base64_encode(&secret::random_bytes(24)),
                         source: None,
                         pending: None,
+                        sky_frame: None,
                         last_use: began,
                     });
                     self.sources.len() - 1
@@ -59,6 +60,7 @@ impl WindowFrames {
             };
         let report = self.capture_report();
         let g = &mut self.sources[index];
+        g.sky_frame = None;
         g.last_use = began;
         let luid = g.pinned.ok_or("WINDOW_ADAPTER_UNKNOWN")?;
         let (w, h, crop) = g.target.window.geometry()?;
@@ -123,6 +125,8 @@ impl WindowFrames {
                     luid,
                 });
                 binding = None;
+            } else if png && exe.eq_ignore_ascii_case("WindowInputProbe.exe") {
+                g.sky_frame = Some((ticks, epoch, began));
             }
             (ticks, time, ticks.to_string())
         };

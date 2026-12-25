@@ -58,7 +58,7 @@ internal sealed class WindowGpuCapture : IDisposable
         ct.ThrowIfCancellationRequested();
         target.Verify();
         var (reply, _, _) = await target.Server.CaptureGpuAsync(call, target.Generation, ct, target.Epoch,
-            drainObservation: call.Op is "gpu_v2_info" or "gpu_v2_png").ConfigureAwait(false);
+            drainObservation: call.Op is "gpu_v2_info" or "gpu_v2_png" or "sky_window_check_v1").ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
         target.Verify();
         return reply;
@@ -107,6 +107,31 @@ internal sealed class WindowGpuCapture : IDisposable
             if (!ct.IsCancellationRequested) FailureLog.Write("codex.window-slot-open", level: FailureLog.Level.Warning);
             throw;
         }
+    }
+
+    internal bool IsTestWindow => Window.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase);
+
+    internal async Task<SkyReceipt> CheckProbeAsync(CancellationToken ct)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        if (!IsTestWindow || _last <= 0 || Expired) throw new CodexFailure("仅可对同一构建的专用测试窗口实测，请重新预览。");
+        var layout = _slot.Layout;
+        var sequence = _last.ToString(CultureInfo.InvariantCulture);
+        var started = Environment.TickCount64;
+        var reply = await QueryAsync(Window.Target, new McpCallFrame { Op = "sky_window_check_v1", Button = "probe",
+            Key = _binding, Text = sequence, ProcessExe = Window.Exe, Width = layout.Width, Height = layout.Height,
+            X = layout.Width / 2, Y = layout.Height / 2 }, ct).ConfigureAwait(false);
+        if (_last.ToString(CultureInfo.InvariantCulture) != sequence || Environment.TickCount64 - started >= 750)
+            throw new CodexFailure("目标核验已过期。");
+        return SkyReceipt.Parse(reply.Data, sequence, started);
+    }
+
+    internal static bool MatchesProbe(CodexFrame frame, int step)
+    {
+        using var stream = new MemoryStream(Convert.FromBase64String(frame.Png));
+        using var image = new Bitmap(stream);
+        var p = image.GetPixel(image.Width * 29 / 32, image.Height * 5 / 32);
+        return Math.Abs(p.R - (32 + 36 * step)) <= 10 && Math.Abs(p.G - 91) <= 10 && Math.Abs(p.B - 196) <= 10;
     }
 
     // The owner serializes reads and waits for cancellation to settle before disposing the slot.

@@ -367,7 +367,11 @@ namespace Yomori.Services
         {
             Connected = OnNativeConnected,
             FrameReady = OnNativeFrameReady,
-            DesktopResize = (_, session, w, h) => NotifyCallbacks(DesktopResized, (session, w, h), "rdp-native.callback-desktop-resize", session),
+            DesktopResize = (_, session, w, h) =>
+            {
+                lock (_gate) if (session == _session) _skyDesktop = new(session, w, h);
+                NotifyCallbacks(DesktopResized, (session, w, h), "rdp-native.callback-desktop-resize", session);
+            },
             Disconnected = OnNativeDisconnected,
             Error = OnNativeError,
         };
@@ -378,6 +382,7 @@ namespace Yomori.Services
             lock (_gate)
             {
                 _session = session;
+                _skyDesktop = new(session, width, height);
                 _state = RdpClientStateMachine.Transition(_state, RdpClientEvent.NativeConnected);
                 connection = _completion;
             }
@@ -416,6 +421,7 @@ namespace Yomori.Services
                 {
                     _state = RdpClientStateMachine.Transition(_state, RdpClientEvent.NativeDisconnected);
                     _session = 0;
+                    _skyDesktop = null;
                     SetFrameBuffer(Array.Empty<byte>());
                 }
                 RdpNativeInterop.ObserveTeardown(session, DiagnosticChannelId);
@@ -958,12 +964,48 @@ namespace Yomori.Services
         }
 
         internal event Action? InputStarting;
+        internal sealed record SkyDesktop(int Session, uint Width, uint Height);
+        private SkyDesktop? _skyDesktop;
+        private object? _skyOwner;
+        internal SkyDesktop? ProbeDesktop { get { lock (_gate) return _skyDesktop; } }
+
+        internal bool BeginProbe(object owner, SkyDesktop desktop)
+        {
+            lock (_gate)
+            {
+                if (_skyOwner != null || !ReferenceEquals(desktop, _skyDesktop) || _disconnectRequested ||
+                    _session != desktop.Session || _state != RdpClientState.Connected) return false;
+                _skyOwner = owner;
+                return true;
+            }
+        }
+
+        internal void EndProbe(object owner)
+        {
+            lock (_gate) if (ReferenceEquals(_skyOwner, owner)) _skyOwner = null;
+        }
+
+        internal bool SubmitProbe(object owner, SkyDesktop desktop, CancellationToken stop, Func<int, bool> enqueue)
+        {
+            lock (_gate)
+            {
+                if (!ReferenceEquals(_skyOwner, owner) || owner == null || !ReferenceEquals(desktop, _skyDesktop) ||
+                    _state != RdpClientState.Connected || _session != desktop.Session || _disconnectRequested || stop.IsCancellationRequested)
+                    return false;
+                return enqueue(desktop.Session);
+            }
+        }
 
         /// <summary>注入鼠标事件（flags 取 YcnPtrFlags）。</summary>
         public bool SendMouse(uint flags, ushort x, ushort y)
         {
             InputStarting?.Invoke();
-            return CheckNativeEnqueue(RdpNativeInterop.ycn_rdp_send_mouse(_session, flags, x, y), _mouseEnqueue) == 0;
+            lock (_gate)
+            {
+                // Never swallow a release from a preceding manual gesture.
+                if (_skyOwner != null && flags is not (0x1000 or 0x2000 or 0x4000)) return false;
+                return CheckNativeEnqueue(RdpNativeInterop.ycn_rdp_send_mouse(_session, flags, x, y), _mouseEnqueue) == 0;
+            }
         }
 
         /// <summary>注入键盘事件（VSC 扫描码；扩展键如方向键/Right Ctrl 传 extended=true）。</summary>
@@ -973,8 +1015,12 @@ namespace Yomori.Services
         public int SendKeyRc(bool down, bool extended, ushort scancode)
         {
             InputStarting?.Invoke();
-            return CheckNativeEnqueue(RdpNativeInterop.ycn_rdp_send_key(_session, down ? 1 : 0, extended ? 1 : 0, scancode),
-                down ? _keyDownEnqueue : _keyUpEnqueue);
+            lock (_gate)
+            {
+                if (_skyOwner != null && down) return -8;
+                return CheckNativeEnqueue(RdpNativeInterop.ycn_rdp_send_key(_session, down ? 1 : 0, extended ? 1 : 0, scancode),
+                    down ? _keyDownEnqueue : _keyUpEnqueue);
+            }
         }
 
         /// <summary>
@@ -992,7 +1038,13 @@ namespace Yomori.Services
 
         /// <summary>按给定锁状态同步（测试/重连复用；未连接时返回 false）。</summary>
         public bool SyncKeyboardState(KeyboardToggleState state)
-            => _session > 0 && CheckNativeEnqueue(RdpNativeInterop.ycn_rdp_send_keyboard_sync(_session, state.ToWireFlags()), _syncEnqueue) == 0;
+        {
+            lock (_gate)
+            {
+                if (_skyOwner != null) { InputStarting?.Invoke(); return false; }
+                return _session > 0 && CheckNativeEnqueue(RdpNativeInterop.ycn_rdp_send_keyboard_sync(_session, state.ToWireFlags()), _syncEnqueue) == 0;
+            }
+        }
 
         private int CheckNativeEnqueue(int code, FailureLog.RepeatedStatus diagnostics)
         {

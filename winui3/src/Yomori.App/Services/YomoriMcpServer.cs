@@ -650,6 +650,7 @@ public sealed partial class YomoriMcpServer : IDisposable
             return Err($"通道「{ch.Name}」的 move_relative 需要 Rust {AgentSessionServer.MinimumRelativeMouseVersion}+ 会话代理（当前 {ch.AgentImpl} {ch.AgentVersion}），请通过 yomori_config(agent_deploy) 或设置页重新部署并重连会话代理");
 
         using var sharing = CodexObservationGuard.BeginWrite(MainViewModel.SharingTarget(ch.Id, ch.User, RdpTargets.IsLocal(ch.Host), ch.Server));
+        if (sharing.Blocked) return Err(CodexObservationGuard.BusyReason);
         await _inputGate.WaitAsync().ConfigureAwait(false);
         try
         {
