@@ -24,6 +24,7 @@ if (args is ["--marker-child", var markerDirectory])
 
 var checks = new (string Name, Action Run)[]
 {
+    ("Single-channel input probe: mapping, stop, timing and failed enqueue", InputProbeChecks.Run),
     ("Local ZIP, PID correlation and privacy", DiagnosticChecks.Bundle),
     ("Command stages correlate across controller and agent", DiagnosticChecks.CommandTrace),
     ("Handled failures reach the journal and safe support timeline", DiagnosticChecks.HandledFailures),
