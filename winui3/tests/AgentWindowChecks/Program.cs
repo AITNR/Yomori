@@ -292,6 +292,33 @@ try
     legacyTiming.Report();
     Require(traceLines.Last().Contains("CaptureRpc=1:") && !traceLines.Last().Contains("AgentWork="), "Legacy reply");
     await CheckGpuReplies(server, legacy, pinned, epoch, windowJournal, deadline.Token);
+    using (var stopObservation = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token))
+    {
+        var observing = server.CaptureGpuAsync(new McpCallFrame { Op = "gpu_v2_png", ProcessExe = processExe },
+            pinned, stopObservation.Token, epoch, drainObservation: true);
+        var observation = legacy.Expect("gpu_v2_png");
+        stopObservation.Cancel();
+        Require(!observing.IsCompleted, "Cancelled observation must still drain the pending GPU reply");
+        legacy.Reply(observation, true, "discard");
+        try { await observing; throw new Exception("Revoked observation returned a frame"); }
+        catch (OperationCanceledException) when (!deadline.IsCancellationRequested) { }
+    }
+    await ExpectRejection(server.CaptureGpuAsync(new McpCallFrame { Op = "sky_window_check_v1", Button = "probe", ProcessExe = "game.exe" },
+        pinned, deadline.Token, epoch, drainObservation: true));
+    using (var stopCheck = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token))
+    {
+        var pendingCheck = server.CaptureGpuAsync(new McpCallFrame { Op = "sky_window_check_v1", ProcessExe = "WindowInputProbe.exe",
+            Key = "observation", Text = "121", Button = "probe", X = 320, Y = 180, Width = 640, Height = 360 },
+            pinned, stopCheck.Token, epoch, drainObservation: true);
+        var readOnly = legacy.Expect("sky_window_check_v1");
+        Require(readOnly.Key == "observation" && readOnly.Text == "121" && readOnly.WindowInput == null &&
+            readOnly.AfterInputSequence == null && readOnly.X == 320 && readOnly.Y == 180, "Wrong SkyDrive observation request");
+        stopCheck.Cancel();
+        Require(!pendingCheck.IsCompleted, "Cancelled check released the gate before its reply");
+        legacy.Reply(readOnly, true, "discard");
+        try { await pendingCheck; throw new Exception("Revoked check returned input evidence"); }
+        catch (OperationCanceledException) when (!deadline.IsCancellationRequested) { }
+    }
     const string ready = """{"active":true,"gpuShared":true,"adapterLuid":123,"sharedTexture":"present:123:a","fatal":false}""";
     const string settling = """{"active":true,"gpuShared":false,"adapterLuid":0,"sharedTexture":"present:123:a","fatal":false,"desktopState":"settling"}""";
     DirectGpuReadiness Binding() => new(server, pinned, "present:123:a", 123, 0);
