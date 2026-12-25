@@ -47,8 +47,9 @@ internal sealed unsafe class MiniYuanYuanTaskLogRuntime : ITaskLogGpuRuntime
             if (_deviceInfo(_handle, info, MaxDeviceLength) > 0 && ErrorText(info, MaxDeviceLength) is { } device)
                 Device = device;
         }
-        catch
+        catch (Exception ex)
         {
+            FailureLog.Write("log-model.miniyuanyuan-start", ex);
             Dispose();
             throw;
         }

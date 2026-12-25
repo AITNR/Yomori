@@ -455,7 +455,7 @@ internal static class TaskLogModelChecks
         finally
         {
             // The pinned llama.cpp DLL loader retains DLL mappings until process exit.
-            if (backend is "vulkan-int8" or "miniyuanyuan-15f-vulkan") Directory.Delete(root, recursive: true);
+            if (backend == "vulkan-int8") Directory.Delete(root, recursive: true);
             else Console.WriteLine($"After this smoke process exits, remove its temporary directory: {root}");
         }
     }
