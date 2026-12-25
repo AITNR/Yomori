@@ -11,6 +11,26 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:views="using:Yomori.Views">
 
+    <Page.Resources>
+        <Style x:Key="LayoutPickerFlyoutPresenterStyle" TargetType="FlyoutPresenter">
+            <Setter Property="Background" Value="{ThemeResource YomoriSurface2Brush}" />
+            <Setter Property="BorderBrush" Value="{ThemeResource YomoriSemanticBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="MinWidth" Value="180" />
+            <Setter Property="MaxWidth" Value="180" />
+        </Style>
+        <Style x:Key="LayoutPickerTitleStyle" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+        </Style>
+        <Style x:Key="LayoutPickerHintStyle" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{ThemeResource TextFillColorTertiaryBrush}" />
+        </Style>
+        <Style x:Key="LayoutPickerCheckStyle" TargetType="FontIcon">
+            <Setter Property="Foreground" Value="{ThemeResource YomoriUiAccentBrush}" />
+        </Style>
+    </Page.Resources>
+
     <Grid Padding="16,12" RowSpacing="10">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
