@@ -43,7 +43,9 @@ internal static class TaskLogModelPackage
         [property: JsonPropertyName("extract")] Dictionary<string, string> Extract)
     {
         public string DisplayName => $"{Name} · {Version}";
-        public string Identity => $"{Backend}-{Sha256}-input1";
+        // Bump when the text handed to the model changes so cached findings and
+        // model-formatted history excerpts are regenerated.
+        public string Identity => $"{Backend}-{Sha256}-input2";
     }
 
     private sealed record Catalog([property: JsonPropertyName("packages")] Manifest[] Packages);
