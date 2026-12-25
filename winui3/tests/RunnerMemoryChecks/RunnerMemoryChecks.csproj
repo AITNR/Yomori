@@ -11,6 +11,8 @@
 
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="SurfaceSwapChecks.cs" />
+    <Compile Include="../../src/Yomori.App/Models/SurfaceSwap.cs" Link="Production/Models/SurfaceSwap.cs" />
     <Compile Include="../../src/Yomori.App/Services/ScriptTaskIdentity.cs" />
     <Compile Include="TaskLogModelChecks.cs" />
     <Compile Include="OneDragonInstallationChecks.cs" />

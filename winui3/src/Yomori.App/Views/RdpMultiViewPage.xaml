@@ -171,10 +171,11 @@
                         </Grid>
                     </views:SplitterThumb>
 
-                    <!-- 槽位交换插入线（拖动中由代码定位）。 -->
-                    <Border x:Name="SwapInsertLine" Width="2" Height="2"
-                            Background="#7CC4FF" IsHitTestVisible="False"
-                            Visibility="Collapsed" />
+                    <!-- 与接收格共用行列和跨度，不参与鼠标命中。 -->
+                    <Border x:Name="SwapTargetOutline" Canvas.ZIndex="2"
+                            BorderBrush="{ThemeResource YomoriUiAccentBrush}"
+                            BorderThickness="3" CornerRadius="8"
+                            IsHitTestVisible="False" Visibility="Collapsed" />
                 </Grid>
 
                 <!-- 一路通道都没有时的空态 -->

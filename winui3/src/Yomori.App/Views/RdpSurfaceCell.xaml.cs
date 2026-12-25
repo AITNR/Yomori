@@ -333,11 +333,9 @@ public sealed partial class RdpSurfaceCell : UserControl
 
     private void OnTitleAreaPointerExited(object sender, PointerRoutedEventArgs e)
     {
-        if (!_swapDragging)
-        {
-            _swapHover = false;
-            UpdateSwapGrip();
-        }
+        // 拖动期间由 _swapDragging 保持把手可见，松手后按真实悬停状态恢复。
+        _swapHover = false;
+        UpdateSwapGrip();
     }
 
     private void OnSwapGripGotFocus(object sender, RoutedEventArgs e)

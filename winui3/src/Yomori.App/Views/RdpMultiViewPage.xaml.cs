@@ -92,17 +92,6 @@ public sealed partial class RdpMultiViewPage : Page
     private double _splitterLastRatio;
     private bool _splitterBlocked;
 
-    // M3：槽位交换拖动与窄窗降级。
-    private bool _swapDragging;
-    private bool _swapFrozen;
-    private int _swapFrom = -1;
-    private int _swapTo = -1;
-    private uint _swapPointerId;
-    private double _swapStartX;
-    private double _swapStartY;
-    private FrameworkElement? _swapDragElement;
-    private TranslateTransform? _swapTransform;
-
     /// <summary>
     /// 每格上一次同步给宿主的屏幕矩形（物理像素）。
     /// <see cref="OnLayoutUpdatedForHosts"/> 每帧都会来一次，靠它把「没变化」的帧短路掉。
@@ -186,6 +175,7 @@ public sealed partial class RdpMultiViewPage : Page
         }
         SurfaceLayout.SizeChanged += (_, _) =>
         {
+            EndSwapDrag();
             ApplyNarrowLayoutPolicy();
             ApplyRatios();
         };
@@ -290,6 +280,7 @@ public sealed partial class RdpMultiViewPage : Page
     {
         if (!_pageAlive) return;
         _pageAlive = false;
+        EndSwapDrag();
         RelativeMouseController.Instance.Exit(null);
         lock (_freezeCacheFailures)
         {
@@ -591,6 +582,7 @@ public sealed partial class RdpMultiViewPage : Page
         // 上一轮 FLIP 还没播完就又重排（连点布局 / 连按 Ctrl+方向键）：
         // 先把旧动画停掉并复位变换，否则旧 board 的 Completed 会在新一轮中途
         // 把 RenderTransform 清空，新动画当场定在半路。
+        EndSwapDrag();
         CancelPromoteAnimation();
 
         var freeze = VM.IsMstscaxMode && _cells.Any(c => c.Visibility == Visibility.Visible && c.IsMstscaxMode);
@@ -838,15 +830,16 @@ public sealed partial class RdpMultiViewPage : Page
         var pageCount = Math.Max(1, (ids.Count + GridPageSize - 1) / GridPageSize);
         _gridPage = Math.Clamp(_gridPage, 0, pageCount - 1);
 
-        var pageIds = ApplySlotOrder(ids.Skip(_gridPage * GridPageSize).Take(GridPageSize).ToList());
-
-        // 「主画面 + 小画面」：主通道排到显示顺序首位，其余保持原槽位顺序。
-        // 只改显示用的数组，不回写 SurfaceSlotOrder —— 别的模式不该被这次换主影响。
-        var displayIds = BuildDisplayOrder(pageIds);
+        // 单击换主只调整显示顺序，显式交换时才写入槽位配置。
+        var displayIds = CurrentPageOrder().Display(ids.Skip(_gridPage * GridPageSize).Take(GridPageSize));
 
         // M1：布局签名去重 —— 1Hz 定时器每秒都来，但模式和槽位没变就不再重排格子。
         // 显示顺序进签名：换主必须重排，否则签名不变会被短路掉。
         var signature = $"{CurrentLayoutMode}|{_gridPage}|{string.Join(",", displayIds)}";
+        if (_swap is { } drag && (drag.Signature != signature || !SwapSlotsAvailable(drag)))
+        {
+            EndSwapDrag();
+        }
         var layoutChanged = !string.Equals(signature, _lastLayoutSignature, StringComparison.Ordinal);
         _lastLayoutSignature = signature;
         if (layoutChanged)
@@ -1075,79 +1068,6 @@ public sealed partial class RdpMultiViewPage : Page
         }
     }
 
-    /// <summary>M1：按配置里的槽位顺序排当前页通道；没记录的通道按原顺序排在后面。</summary>
-    private static List<string> ApplySlotOrder(List<string> ids)
-    {
-        var order = VM.Config.Window.SurfaceSlotOrder;
-        if (order.Count == 0)
-        {
-            return ids;
-        }
-
-        var rank = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        for (var i = 0; i < order.Count; i++)
-        {
-            rank.TryAdd(order[i], i);
-        }
-
-        return ids.OrderBy(id => rank.TryGetValue(id, out var index) ? index : int.MaxValue).ToList();
-    }
-
-    /// <summary>
-    /// 算出本页实际显示顺序。
-    /// <para>「主画面 + 小画面」模式把配置指定的主通道提到首位（格位 0 即主格），
-    /// 其余保持槽位顺序；其他模式原样返回。<b>不要回写</b> <see cref="WindowConfig.SurfaceSlotOrder"/>
-    /// —— 那是跨模式共用的排序，为换主去改它会让自动/均等模式的排列跟着变。</para>
-    /// </summary>
-    private List<string> BuildDisplayOrder(List<string> pageIds)
-    {
-        if (pageIds.Count < 2 || CurrentLayoutMode != WindowConfig.SurfaceLayoutMain)
-        {
-            return pageIds;
-        }
-
-        var mainIndex = IndexOfMainChannel(pageIds);
-        if (mainIndex <= 0)
-        {
-            return pageIds;
-        }
-
-        var result = new List<string>(pageIds);
-        var mainId = result[mainIndex];
-        result.RemoveAt(mainIndex);
-        result.Insert(0, mainId);
-        return result;
-    }
-
-    /// <summary>
-    /// 找到当前页里应当占据大画面的通道下标。
-    /// <para>配置里的 <see cref="WindowConfig.SurfaceMainChannel"/> 不在本页时回落到 0
-    /// （即第 0 路），保证任何时候都有主画面。</para>
-    /// </summary>
-    private static int IndexOfMainChannel(List<string> pageIds)
-    {
-        if (pageIds.Count == 0)
-        {
-            return -1;
-        }
-
-        var configured = VM.Config.Window.SurfaceMainChannel;
-        if (string.IsNullOrWhiteSpace(configured))
-        {
-            return 0;
-        }
-
-        for (var i = 0; i < pageIds.Count; i++)
-        {
-            if (string.Equals(pageIds[i], configured, StringComparison.OrdinalIgnoreCase))
-            {
-                return i;
-            }
-        }
-
-        return 0;
-    }
-
     /// <summary>把第 index 格按当前模式放进 2×2 网格（1 / 2 / 3 格时自动跨行列）。</summary>
     /// <summary>逻辑 0/1 行列映射到物理 0/2（中间的 1 行/列是 12px 分隔条让位）。</summary>
     private static void SetCellPlacement(RdpSurfaceCell cell, int row, int column, int rowSpan, int columnSpan)
@@ -1244,197 +1164,6 @@ public sealed partial class RdpMultiViewPage : Page
             "YomoriMultiViewLayout");
     }
 
-    // ---------------- M3：槽位交换 ----------------
-
-    private void OnSwapGripPressed(object? sender, PointerRoutedEventArgs e)
-    {
-        if (sender is not RdpSurfaceCell cell)
-        {
-            return;
-        }
-
-        var from = _slotOf.TryGetValue(cell, out var slot) ? slot : -1;
-        if (from < 0)
-        {
-            return;
-        }
-
-        if (string.IsNullOrEmpty(cell.ChannelId) || VM.IsSurfacePoppedOut(cell.ChannelId))
-        {
-            return;
-        }
-
-        _swapFrom = from;
-        _swapTo = -1;
-        _swapPointerId = e.Pointer.PointerId;
-        var point = e.GetCurrentPoint(SurfaceLayout).Position;
-        _swapStartX = point.X;
-        _swapStartY = point.Y;
-        cell.SwapGrip.CapturePointer(e.Pointer);
-        e.Handled = true;
-    }
-
-    private void OnSwapGripMoved(object? sender, PointerRoutedEventArgs e)
-    {
-        if (_swapFrom < 0 || e.Pointer.PointerId != _swapPointerId || sender is not RdpSurfaceCell cell)
-        {
-            return;
-        }
-
-        var point = e.GetCurrentPoint(SurfaceLayout).Position;
-        var deltaX = point.X - _swapStartX;
-        var deltaY = point.Y - _swapStartY;
-        if (!_swapDragging && Math.Abs(deltaX) < 4 && Math.Abs(deltaY) < 4)
-        {
-            return;
-        }
-
-        if (!_swapDragging)
-        {
-            _swapDragging = true;
-            _swapTransform = new TranslateTransform();
-            cell.RenderTransform = _swapTransform;
-            cell.Opacity = 0.6;
-            cell.SetSwapGripDragging(true);
-            cell.SetSwapPlaceholder(true);
-            if (VM.IsMstscaxMode)
-            {
-                _swapFrozen = true;
-                FreezeWithCache();
-            }
-        }
-
-        _swapTransform!.X = deltaX;
-        _swapTransform.Y = deltaY;
-        _swapTo = FindSwapTarget(point);
-        foreach (var target in _cells)
-        {
-            target.SetSwapCursor(_swapTo < 0);
-        }
-        ShowSwapInsertLine(_swapTo, point);
-        e.Handled = true;
-    }
-
-    private int FindSwapTarget(Windows.Foundation.Point point)
-    {
-        for (var slot = 0; slot < _slotCells.Count; slot++)
-        {
-            var cell = _slotCells[slot];
-            if (slot == _swapFrom || cell.Visibility != Visibility.Visible || string.IsNullOrEmpty(cell.ChannelId)
-                || VM.IsSurfacePoppedOut(cell.ChannelId))
-            {
-                continue;
-            }
-
-            var origin = cell.TransformToVisual(SurfaceLayout).TransformPoint(new Windows.Foundation.Point(0, 0));
-            if (point.X >= origin.X && point.X <= origin.X + cell.ActualWidth
-                && point.Y >= origin.Y && point.Y <= origin.Y + cell.ActualHeight)
-            {
-                return slot;
-            }
-        }
-
-        return -1;
-    }
-
-    private void ShowSwapInsertLine(int targetIndex, Windows.Foundation.Point point)
-    {
-        if (targetIndex < 0 || targetIndex >= _slotCells.Count)
-        {
-            SwapInsertLine.Visibility = Visibility.Collapsed;
-            return;
-        }
-
-        var cell = _slotCells[targetIndex];
-        var origin = cell.TransformToVisual(SurfaceLayout).TransformPoint(new Windows.Foundation.Point(0, 0));
-        var centerX = origin.X + cell.ActualWidth / 2;
-        var centerY = origin.Y + cell.ActualHeight / 2;
-        SwapInsertLine.Visibility = Visibility.Visible;
-        if (Math.Abs(point.X - centerX) > Math.Abs(point.Y - centerY))
-        {
-            SwapInsertLine.Width = 2;
-            SwapInsertLine.Height = Math.Max(24, cell.ActualHeight - 8);
-            SwapInsertLine.Margin = new Thickness(point.X < centerX ? origin.X - 1 : origin.X + cell.ActualWidth - 1, origin.Y + 4, 0, 0);
-        }
-        else
-        {
-            SwapInsertLine.Width = Math.Max(24, cell.ActualWidth - 8);
-            SwapInsertLine.Height = 2;
-            SwapInsertLine.Margin = new Thickness(origin.X + 4, point.Y < centerY ? origin.Y - 1 : origin.Y + cell.ActualHeight - 1, 0, 0);
-        }
-    }
-
-    private void OnSwapGripReleased(object? sender, PointerRoutedEventArgs e)
-        => EndSwapDrag(commit: true);
-
-    private void OnSwapGripCanceled(object? sender, PointerRoutedEventArgs e)
-        => EndSwapDrag(commit: true);
-
-    private void EndSwapDrag(bool commit)
-    {
-        if (_swapFrom < 0)
-        {
-            return;
-        }
-
-        var from = _swapFrom;
-        var to = _swapTo;
-        _swapFrom = -1;
-        _swapTo = -1;
-        _swapPointerId = 0;
-        SwapInsertLine.Visibility = Visibility.Collapsed;
-
-        if (_swapDragging && from >= 0 && from < _slotCells.Count)
-        {
-            var cell = _slotCells[from];
-            cell.RenderTransform = null;
-            cell.Opacity = 1;
-            cell.SetSwapGripDragging(false);
-            cell.SetSwapPlaceholder(false);
-            _swapTransform = null;
-        }
-        foreach (var target in _cells)
-        {
-            target.SetSwapCursor(false);
-        }
-
-        if (_swapFrozen)
-        {
-            _swapFrozen = false;
-            UnfreezeHosts();
-        }
-
-        _swapDragging = false;
-        if (commit && to >= 0 && to != from)
-        {
-            SwapSlots(from, to, announce: true);
-        }
-    }
-
-    private void SwapSlots(int from, int to, bool announce)
-    {
-        var ordered = ApplySlotOrder(VM.SurfaceGridChannelIds.ToList());
-        var start = _gridPage * GridPageSize;
-        var i = start + from;
-        var j = start + to;
-        if (i < 0 || j < 0 || i >= ordered.Count || j >= ordered.Count)
-        {
-            return;
-        }
-
-        (ordered[i], ordered[j]) = (ordered[j], ordered[i]);
-        VM.Config.Window.SurfaceSlotOrder = ordered;
-        SaveSurfaceLayoutPreference("surface-layout.save-slot-order");
-
-        _lastLayoutSignature = string.Empty;
-        // 交换也走 FLIP：两格互换本身就是位移，动画比淡入更能说明「换到哪了」。
-        RelayoutWithFlip();
-        if (announce)
-        {
-            AnnounceLayout($"已与画面 {to + 1} 交换");
-        }
-    }
-
     private void OnCellKeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (sender is not RdpSurfaceCell cell
@@ -1464,7 +1193,7 @@ public sealed partial class RdpMultiViewPage : Page
             return;
         }
 
-        SwapSlots(from, to, announce: true);
+        SwapSlots(from, to);
         e.Handled = true;
     }
 
@@ -1680,7 +1409,7 @@ public sealed partial class RdpMultiViewPage : Page
 
     private void OnSplitterPointerPressed(object sender, PointerRoutedEventArgs e)
     {
-        if (sender is not SplitterThumb thumb || thumb.Visibility != Visibility.Visible)
+        if (_swap != null || sender is not SplitterThumb thumb || thumb.Visibility != Visibility.Visible)
         {
             return;
         }

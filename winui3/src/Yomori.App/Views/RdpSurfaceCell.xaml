@@ -126,6 +126,7 @@
                             PointerPressed="OnSwapGripPointerPressed"
                             PointerMoved="OnSwapGripPointerMoved"
                             PointerReleased="OnSwapGripPointerReleased"
+                            PointerCanceled="OnSwapGripPointerCanceled"
                             PointerCaptureLost="OnSwapGripPointerCanceled"
                             GotFocus="OnSwapGripGotFocus"
                             LostFocus="OnSwapGripLostFocus"
