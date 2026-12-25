@@ -20,7 +20,6 @@ namespace Yomori.Views;
 public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
 {
     private enum PlanScope { Date, Weekly, Daily }
-    private readonly ViewMotion _boardMotion = new();
 
     private static MainViewModel VM => App.ViewModel;
     private static readonly StringComparer Ids = StringComparer.OrdinalIgnoreCase;
@@ -97,7 +96,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
         {
             if (TryParseRoute(route, out var scope, out var day))
             {
-                if (_ready) _ = SwitchTo(scope, day);
+                if (_ready) _ = SwitchTo(scope, day, animate: false);
                 else { _scope = scope; _day = day; ReadCurrent(); }
             }
             return;
@@ -153,6 +152,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
     {
         _lastToday = Today;
         _clock.Start();
+        SubscribeMotionPreferences();
         var routeBlocked = false;
         if (TryParseRoute(_pendingRoute, out var scope, out var day))
         {
@@ -174,12 +174,14 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
     private void OnUnloaded(object sender, RoutedEventArgs args)
     {
         _clock.Stop();
-        _boardMotion.Stop();
+        UnsubscribeMotionPreferences();
+        ResetBoardMotion();
         CancelDrag();
     }
 
     private void OnLayoutChanged(object sender, SizeChangedEventArgs args)
     {
+        CancelDrag();
         var compact = args.NewSize.Width < 600;
         LayoutRoot.Padding = compact ? new Thickness(10, 6, 10, 10) : new Thickness(22, 8, 22, 16);
         TitleGroup.Visibility = Show(!compact);
@@ -188,6 +190,8 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
 
     private void ReadCurrent(bool keepDraft = false, PlanScope? nextScope = null, DateOnly? nextDate = null, bool preserveSlot = false)
     {
+        ResetBoardMotion();
+        CancelDrag();
         try
         {
             var editor = new CalendarEditor(VM.CalendarPlans);
@@ -283,6 +287,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
 
     private void Render()
     {
+        ResetBoardMotion();
         CancelDrag();
         SyncInputs();
         var slots = CurrentSlots();
@@ -412,7 +417,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
         finally { _busy = false; }
     }
 
-    private Task SwitchTo(PlanScope scope, DateOnly date, bool refresh = false)
+    private Task SwitchTo(PlanScope scope, DateOnly date, bool refresh = false, bool animate = true)
     {
         if (!refresh && _scope == scope && _day == date) return Task.CompletedTask;
         if (_busy || Dirty) SyncInputs();
@@ -426,8 +431,13 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
                 if (result == ContentDialogResult.None || !IsLoaded) return;
                 if (result == ContentDialogResult.Primary && !await SaveAsync()) return;
             }
+            if (!IsLoaded) return;
+            var previous = MotionSelection();
+            var focused = CaptureSelectorFocus();
             ReadCurrent(nextScope: scope, nextDate: date);
-            if (_ready && !refresh) _boardMotion.Show(ChannelCards);
+            RestoreSelectorFocus(focused);
+            if (_ready && !_conflict && !refresh && animate && previous != MotionSelection())
+                PlayBoardMotion();
         });
     }
 
@@ -573,7 +583,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
     private async void OnShortcut(object sender, KeyRoutedEventArgs args)
     {
         if (_busy) return;
-        if (args.Key == VirtualKey.Escape && _grip != null) { CancelDrag(); args.Handled = true; return; }
+        if (args.Key == VirtualKey.Escape && _drag != null) { CancelDrag(); args.Handled = true; return; }
         if (!Pressed(VirtualKey.Control)) return;
         if (args.Key == VirtualKey.S)
         {

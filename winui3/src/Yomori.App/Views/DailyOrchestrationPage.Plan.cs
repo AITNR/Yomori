@@ -128,12 +128,15 @@ public sealed partial class DailyOrchestrationPage
 
     private void OnSelectSlot(object sender, RoutedEventArgs e)
     {
-        if (_editor is null || sender is not Button { Tag: int index }) return;
+        if (_editor is null || _busy || sender is not Button { Tag: int index }) return;
         var slots = CurrentSlots();
-        if (index < 0 || index >= slots.Count) return;
+        if (index < 0 || index >= slots.Count || index == _slotIndex) return;
+        var previous = MotionSelection();
+        var focused = CaptureSelectorFocus();
         _slotIndex = index;
-        CancelDrag();
         Render();
+        RestoreSelectorFocus(focused);
+        if (_ready && !_conflict && previous != MotionSelection()) PlayBoardMotion();
     }
 
     private async void OnAddSlot(object sender, RoutedEventArgs e) =>

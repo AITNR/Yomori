@@ -812,7 +812,7 @@ def test_task_workspace_navigation_and_events() -> None:
     old_channels = read_text(VIEWS / "DailyOrchestrationPage.Channels.cs")
     old_plan = read_text(VIEWS / "DailyOrchestrationPage.Plan.cs")
     old_xaml_text = read_text(VIEWS / "DailyOrchestrationPage.xaml")
-    old_sources = "\n".join((old_page, old_channels, old_plan))
+    old_sources = "\n".join((old_page, old_channels, old_plan, read_text(VIEWS / "DailyOrchestrationPage.Motion.cs")))
     for forbidden in ("VM.DailyPlans", "VM.PreviewDailyPlan", "VM.StartDailyPlanAsync", "VM.DailyScripts()"):
         require(forbidden not in old_sources,
                 f"restored page still uses legacy data path: {forbidden}")
@@ -854,7 +854,7 @@ def test_task_workspace_navigation_and_events() -> None:
             '_currentTag = orchestrationRoute ? "daily-orchestration" : tag;' in window,
             "weekly/date routes must normalize the sidebar selection and cached tag to the single orchestration item")
     require("_pendingRoute = null;" in old_page and "if (IsLoaded)" in old_page and
-            "if (_ready) _ = SwitchTo(scope, day);" in old_page and
+            "if (_ready) _ = SwitchTo(scope, day, animate: false);" in old_page and
             "else { _scope = scope; _day = day; ReadCurrent(); }" in old_page,
             "cached orchestration page must consume or clear route parameters consistently")
     require("!_conflict && !History && _editor is not null" in old_plan and
@@ -893,8 +893,8 @@ def test_task_workspace_navigation_and_events() -> None:
     for element in old_root.iter():
         for event, handler in element.attrib.items():
             if event.split("}")[-1] in ("Click", "Toggled", "SelectionChanged", "DateChanged", "PointerPressed",
-                                        "PointerMoved", "PointerReleased", "PointerCaptureLost", "Loaded", "Unloaded",
-                                        "PreviewKeyDown", "SizeChanged", "TextChanged"):
+                                        "PointerMoved", "PointerReleased", "PointerCaptureLost", "PointerCanceled", "Loaded", "Unloaded",
+                                        "PreviewKeyDown", "SizeChanged", "ViewChanged", "TextChanged"):
                 require(re.search(rf"\bvoid\s+{re.escape(handler)}\s*\(", old_sources) is not None,
                         f"restored page XAML handler missing: {handler}")
     page = ET.parse(VIEWS / "TaskWorkspacePage.xaml").getroot()
@@ -1212,7 +1212,48 @@ def test_plan_header_and_flyout() -> None:
             "close the previous page's menu on navigation")
 
 
+def test_calendar_motion_matches_legacy_and_keeps_drag_transactional() -> None:
+    main = read_text(VIEWS / "MainWindow.xaml.cs")
+    page = read_text(VIEWS / "DailyOrchestrationPage.xaml.cs")
+    channels = read_text(VIEWS / "DailyOrchestrationPage.Channels.cs")
+    plan = read_text(VIEWS / "DailyOrchestrationPage.Plan.cs")
+    motion = read_text(VIEWS / "DailyOrchestrationPage.Motion.cs")
+    require("typeof(Views.DailyOrchestrationPage)" in method_code(main, "NavigateToCore"),
+            "animate the visible calendar route")
+    require_in_order(method_code(page, "SwitchTo"), "ReadCurrent(nextScope:", "previous != MotionSelection()",
+                     "PlayBoardMotion()", where="play after committed user selection")
+    require("!refresh && animate" in method_code(page, "SwitchTo"), "refresh and deep link do not replay")
+    require_in_order(method_code(plan, "OnSelectSlot"), "index == _slotIndex", "Render()",
+                     "previous != MotionSelection()", "PlayBoardMotion()", where="only a different committed slot animates")
+    require("PlayBoardMotion" not in method_code(page, "Render") and
+            "PlayBoardMotion" not in method_code(page, "ReadCurrent"), "background render never animates")
+    require_in_order(method_code(channels, "OnExpand"), "row.SetExpanded", "AnimateChannelBody",
+                     where="fold only its existing channel body")
+    require("RefreshChannel" not in method_code(channels, "OnExpand"), "fold cannot replace the retiring row")
+    for token in ("DetailDuration = 180", "ShiftDuration = 120", "DragThreshold = 4",
+                  "EaseOut", "ViewMotion.IsEnabled()", "ReferenceEquals(current.Run, completed)",
+                  "AnimationsEnabledChanged -=", "PointerCaptures", "Canvas.SetZIndex"):
+        require(token in motion, f"missing calendar motion contract: {token}")
+    require("CommitDragMove" not in method_code(motion, "OnGripMoved") and
+            "Edit(" not in method_code(motion, "UpdateDragVisual"), "pointer movement cannot edit the draft")
+    require_in_order(method_code(motion, "OnGripReleased"), "session.Selection == MotionSelection()",
+                     "LiveRow", "CancelDrag()", "CommitDragMove", where="validate and clear before one commit")
+    require_in_order(method_code(channels, "CommitDragMove"), "InvalidBeforeConnectWaitCount(proposed)",
+                     "Inform(", "Edit(", where="invalid inherited move never materializes a rule")
+    require_in_order(method_code(motion, "CancelDrag"), "_drag = null", "row.Shift?.Stop()", "row.Translate.Y = 0",
+                     "ReleasePointerCaptures()", where="cancel restores visual before release")
+    root = ET.parse(VIEWS / "DailyOrchestrationPage.xaml").getroot()
+    named = {el.attrib[XAML_NAME]: el for el in root.iter() if XAML_NAME in el.attrib}
+    for name in ("BoardMotionHost", "DragRowSlot", "DragRowVisual", "DragDropLine", "QueueBodyHost", "QueueRows"):
+        require(name in named, f"missing dedicated visual layer {name}")
+    require("Mode=OneWay" in named["QueueRows"].attrib["IsEnabled"] and
+            "Mode=OneWay" in named["QueueBodyHost"].attrib["IsHitTestVisible"],
+            "collapsing body immediately ceases keyboard and pointer access")
+    require(named["DragDropLine"].attrib["IsHitTestVisible"] == "False", "drop hint must not capture input")
+
+
 TESTS = (
+    ("calendar motion parity and transactional drag", test_calendar_motion_matches_legacy_and_keeps_drag_transactional),
     ("direct header start guards drafts, revision and intent", test_header_calendar_start),
     ("header auto-connect policy and claimed dispatch", test_header_auto_connect_policy),
     ("plan-page capsule and stale flyout controls", test_plan_header_and_flyout),

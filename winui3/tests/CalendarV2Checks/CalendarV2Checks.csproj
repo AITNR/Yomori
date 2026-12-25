@@ -14,6 +14,7 @@
     <Compile Include="../../src/Yomori.App/Models/TaskTypeModels.cs" Link="Production/Models/TaskTypeModels.cs" />
     <Compile Include="../../src/Yomori.App/Models/ExternalLogModels.cs" Link="Production/Models/ExternalLogModels.cs" />
     <Compile Include="../../src/Yomori.App/Models/ExternalLogGrammar.cs" Link="Production/Models/ExternalLogGrammar.cs" />
+    <Compile Include="../../src/Yomori.App/Helpers/CalendarDragGeometry.cs" Link="Production/Helpers/CalendarDragGeometry.cs" />
     <Compile Include="../../src/Yomori.App/Helpers/ObservableObject.cs" Link="Production/Helpers/ObservableObject.cs" />
     <Compile Include="../../src/Yomori.App/Helpers/KeywordHelper.cs" Link="Production/Helpers/KeywordHelper.cs" />
     <Compile Include="../../src/Yomori.App/Services/FailureLog.cs" Link="Production/Services/FailureLog.cs" />

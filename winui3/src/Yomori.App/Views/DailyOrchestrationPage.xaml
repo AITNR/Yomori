@@ -28,63 +28,69 @@
         </Style>
 
         <DataTemplate x:Key="ScriptLine" x:DataType="views:PlanScriptRow">
-            <Grid Padding="6,4" ColumnSpacing="8" MinHeight="44" Tag="{x:Bind Row}" Background="Transparent"
-                  Opacity="{x:Bind RowOpacity}"
-                  BorderThickness="0,1,0,1" BorderBrush="Transparent" PreviewKeyDown="OnRowKey">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="28" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <Border Width="28" Background="Transparent" CornerRadius="6"
-                        Visibility="{x:Bind Actions}" Tag="{x:Bind Row}"
-                        ToolTipService.ToolTip="拖动调整顺序，或用 Alt + ↑ / ↓"
-                        PointerPressed="OnGripPressed" PointerMoved="OnGripMoved"
-                        PointerReleased="OnGripReleased" PointerCaptureLost="OnGripLost">
-                    <FontIcon Glyph="&#xE700;" FontSize="12" Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
-                </Border>
-                <TextBlock Grid.Column="1" Text="{x:Bind Number}" FontSize="13" FontWeight="SemiBold"
-                           HorizontalAlignment="Center" VerticalAlignment="Center"
-                           Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
-                <Grid Grid.Column="2" Width="28" Height="28">
-                    <yc:ScriptProjectIcon Visibility="{x:Bind ScriptIconVisibility}" Width="28" Height="28" ProjectId="{x:Bind Project}"
-                                          TaskName="{x:Bind Name}" ScriptPath="{x:Bind Path}" />
-                    <FontIcon Glyph="&#xE823;" Visibility="{x:Bind WaitIconVisibility}" FontSize="16"
-                              HorizontalAlignment="Center" VerticalAlignment="Center"
-                              Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+            <Grid x:Name="DragRowSlot" MinHeight="44" Tag="{x:Bind Row}" Background="Transparent" PreviewKeyDown="OnRowKey">
+                <Grid x:Name="DragRowVisual">
+                    <Grid.RenderTransform><TranslateTransform /></Grid.RenderTransform>
+                    <Grid Padding="6,4" ColumnSpacing="8" MinHeight="44" Background="Transparent"
+                          Opacity="{x:Bind RowOpacity}" BorderThickness="0,1,0,1" BorderBrush="Transparent">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="28" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Border Width="28" Background="Transparent" CornerRadius="6"
+                                Visibility="{x:Bind Actions}" Tag="{x:Bind Row}"
+                                ToolTipService.ToolTip="拖动调整顺序，或用 Alt + ↑ / ↓"
+                                PointerPressed="OnGripPressed" PointerMoved="OnGripMoved"
+                                PointerReleased="OnGripReleased" PointerCaptureLost="OnGripLost" PointerCanceled="OnGripLost">
+                            <FontIcon Glyph="&#xE700;" FontSize="12" Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
+                        </Border>
+                        <TextBlock Grid.Column="1" Text="{x:Bind Number}" FontSize="13" FontWeight="SemiBold"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center"
+                                   Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                        <Grid Grid.Column="2" Width="28" Height="28">
+                            <yc:ScriptProjectIcon Visibility="{x:Bind ScriptIconVisibility}" Width="28" Height="28" ProjectId="{x:Bind Project}"
+                                                  TaskName="{x:Bind Name}" ScriptPath="{x:Bind Path}" />
+                            <FontIcon Glyph="&#xE823;" Visibility="{x:Bind WaitIconVisibility}" FontSize="16"
+                                      HorizontalAlignment="Center" VerticalAlignment="Center"
+                                      Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                        </Grid>
+                        <StackPanel Grid.Column="3" VerticalAlignment="Center">
+                            <TextBlock Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Name}" />
+                            <TextBlock Text="{x:Bind Reason}" Visibility="{x:Bind Warning}" FontSize="12"
+                                       Foreground="{ThemeResource YomoriTextSecondaryBrush}" TextWrapping="Wrap" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="4" Orientation="Horizontal" Visibility="{x:Bind Actions}">
+                            <Button Style="{StaticResource QuietAction}" Click="OnMoveUp" Loaded="OnUpLoaded" Tag="{x:Bind Row}"
+                                    AutomationProperties.Name="{x:Bind UpLabel}" AutomationProperties.AutomationId="{x:Bind UpId}"
+                                    ToolTipService.ToolTip="上移 (Alt + ↑)" IsEnabled="{x:Bind CanMoveUp}">
+                                <FontIcon Glyph="&#xE74A;" FontSize="12" />
+                            </Button>
+                            <Button Style="{StaticResource QuietAction}" Click="OnMoveDown" Tag="{x:Bind Row}"
+                                    AutomationProperties.Name="{x:Bind DownLabel}" ToolTipService.ToolTip="下移 (Alt + ↓)"
+                                    IsEnabled="{x:Bind CanMoveDown}">
+                                <FontIcon Glyph="&#xE74B;" FontSize="12" />
+                            </Button>
+                            <Button Style="{StaticResource QuietAction}" Click="OnRemove" Tag="{x:Bind Row}"
+                                    AutomationProperties.Name="{x:Bind RemoveLabel}" ToolTipService.ToolTip="从编排移除，保留原脚本">
+                                <FontIcon Glyph="&#xE711;" FontSize="11" />
+                            </Button>
+                            <Button Style="{StaticResource QuietAction}" Click="OnEditEntry" Tag="{x:Bind Row}"
+                                    AutomationProperties.Name="{x:Bind EditLabel}" ToolTipService.ToolTip="编辑任务项或等待步骤">
+                                <FontIcon Glyph="&#xE70F;" FontSize="11" />
+                            </Button>
+                        </StackPanel>
+                    </Grid>
                 </Grid>
-                <StackPanel Grid.Column="3" VerticalAlignment="Center">
-                    <TextBlock Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Name}" />
-                    <TextBlock Text="{x:Bind Reason}" Visibility="{x:Bind Warning}" FontSize="12"
-                               Foreground="{ThemeResource YomoriTextSecondaryBrush}" TextWrapping="Wrap" />
-                </StackPanel>
-                <StackPanel Grid.Column="4" Orientation="Horizontal" Visibility="{x:Bind Actions}">
-                    <Button Style="{StaticResource QuietAction}" Click="OnMoveUp" Loaded="OnUpLoaded" Tag="{x:Bind Row}"
-                            AutomationProperties.Name="{x:Bind UpLabel}" AutomationProperties.AutomationId="{x:Bind UpId}"
-                            ToolTipService.ToolTip="上移 (Alt + ↑)" IsEnabled="{x:Bind CanMoveUp}">
-                        <FontIcon Glyph="&#xE74A;" FontSize="12" />
-                    </Button>
-                    <Button Style="{StaticResource QuietAction}" Click="OnMoveDown" Tag="{x:Bind Row}"
-                            AutomationProperties.Name="{x:Bind DownLabel}" ToolTipService.ToolTip="下移 (Alt + ↓)"
-                            IsEnabled="{x:Bind CanMoveDown}">
-                        <FontIcon Glyph="&#xE74B;" FontSize="12" />
-                    </Button>
-                    <Button Style="{StaticResource QuietAction}" Click="OnRemove" Tag="{x:Bind Row}"
-                            AutomationProperties.Name="{x:Bind RemoveLabel}" ToolTipService.ToolTip="从编排移除，保留原脚本">
-                        <FontIcon Glyph="&#xE711;" FontSize="11" />
-                    </Button>
-                    <Button Style="{StaticResource QuietAction}" Click="OnEditEntry" Tag="{x:Bind Row}"
-                            AutomationProperties.Name="{x:Bind EditLabel}" ToolTipService.ToolTip="编辑任务项或等待步骤">
-                        <FontIcon Glyph="&#xE70F;" FontSize="11" />
-                    </Button>
-                </StackPanel>
+                <Border x:Name="DragDropLine" Height="2" Background="{ThemeResource YomoriUiAccentBrush}"
+                        Visibility="Collapsed" IsHitTestVisible="False" />
             </Grid>
         </DataTemplate>
 
         <DataTemplate x:Key="ChannelCard" x:DataType="views:PlanChannelRow">
-            <Border Style="{StaticResource YomoriCardStyle}" Padding="10,8,14,8" Margin="0,0,0,10">
+            <Border x:Name="ChannelCardRoot" Tag="{x:Bind Row}" Style="{StaticResource YomoriCardStyle}" Padding="10,8,14,8" Margin="0,0,0,10">
                 <StackPanel>
                     <Grid ColumnSpacing="10">
                         <Grid.ColumnDefinitions>
@@ -94,22 +100,22 @@
                         </Grid.ColumnDefinitions>
                         <Button Click="OnExpand" Tag="{x:Bind Id}" Style="{StaticResource SubtleButtonStyle}"
                                 HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" CornerRadius="10"
-                                Padding="6,5" AutomationProperties.Name="{x:Bind ExpandLabel}">
+                                Padding="6,5" AutomationProperties.Name="{x:Bind ExpandLabel, Mode=OneWay}">
                             <Grid ColumnSpacing="12">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="14" />
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
-                                <FontIcon Glyph="{x:Bind Chevron}" FontSize="11" Opacity="0.72" />
+                                <FontIcon Glyph="{x:Bind Chevron, Mode=OneWay}" FontSize="11" Opacity="0.72" />
                                 <Border Grid.Column="1" Style="{StaticResource YomoriIconSquircleStyle}">
                                     <FontIcon Glyph="{x:Bind Icon}" FontSize="18" Foreground="{ThemeResource YomoriUiAccentBrush}" />
                                 </Border>
                                 <StackPanel Grid.Column="2" VerticalAlignment="Center" Spacing="2">
                                     <TextBlock Text="{x:Bind Name}" Style="{StaticResource YomoriGroupTitleStyle}"
                                                TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Name}" />
-                                    <TextBlock Text="{x:Bind Summary}" TextTrimming="CharacterEllipsis"
-                                               ToolTipService.ToolTip="{x:Bind Summary}" Style="{StaticResource YomoriCaptionStyle}" />
+                                    <TextBlock Text="{x:Bind Summary, Mode=OneWay}" TextTrimming="CharacterEllipsis"
+                                               ToolTipService.ToolTip="{x:Bind Summary, Mode=OneWay}" Style="{StaticResource YomoriCaptionStyle}" />
                                 </StackPanel>
                             </Grid>
                         </Button>
@@ -144,9 +150,17 @@
                                       Toggled="OnToggled" AutomationProperties.Name="{x:Bind ToggleLabel}"
                                       ToolTipService.ToolTip="是否在这份安排中运行此通道" />
                     </Grid>
-                    <StackPanel Visibility="{x:Bind QueueVisibility}" Margin="0,4,0,0">
+                    <StackPanel x:Name="QueueBodyHost" Tag="{x:Bind Row}" Visibility="{x:Bind QueueVisibility}"
+                                Margin="0,4,0,0" IsHitTestVisible="{x:Bind Expanded, Mode=OneWay}"
+                                Loaded="OnQueueBodyLoaded" Unloaded="OnQueueBodyUnloaded">
+                        <StackPanel.RenderTransform><TranslateTransform /></StackPanel.RenderTransform>
                         <Border Style="{StaticResource YomoriRowDividerStyle}" Margin="6,0" />
-                        <ItemsControl ItemsSource="{x:Bind Scripts}" ItemTemplate="{StaticResource ScriptLine}" />
+                        <ItemsControl x:Name="QueueRows" IsEnabled="{x:Bind Expanded, Mode=OneWay}"
+                                      ItemsSource="{x:Bind Scripts}" ItemTemplate="{StaticResource ScriptLine}">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate><StackPanel /></ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                        </ItemsControl>
                     </StackPanel>
                 </StackPanel>
             </Border>
@@ -270,9 +284,12 @@
                 </InfoBar>
                 <InfoBar x:Name="Notice" CornerRadius="10" IsOpen="False" IsClosable="True" />
             </StackPanel>
-            <ScrollViewer x:Name="BoardScroll" Grid.Row="1" HorizontalScrollMode="Disabled"
+            <ScrollViewer x:Name="BoardScroll" Grid.Row="1" HorizontalScrollMode="Disabled" ViewChanged="OnBoardViewChanged"
                           AutomationProperties.AutomationId="BoardScroll" HorizontalScrollBarVisibility="Disabled">
-                <ItemsControl x:Name="ChannelCards" ItemTemplate="{StaticResource ChannelCard}" Padding="0,0,6,0" />
+                <Grid x:Name="BoardMotionHost">
+                    <Grid.RenderTransform><TranslateTransform /></Grid.RenderTransform>
+                    <ItemsControl x:Name="ChannelCards" ItemTemplate="{StaticResource ChannelCard}" Padding="0,0,6,0" />
+                </Grid>
             </ScrollViewer>
         </Grid>
 

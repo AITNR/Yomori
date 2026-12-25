@@ -1,3 +1,4 @@
+using Yomori.Helpers;
 using Yomori.Models;
 using Yomori.Services;
 
@@ -1386,6 +1387,30 @@ var claimedAt = new DateTimeOffset(2026, 12, 28, 8, 0, 0, TimeSpan.FromHours(8))
     ready.SetResult(true);
     Check(await cold is null, "离线通道仅在上线后允许继续");
 
+}
+
+// Unequal-height queue rows, including identical scripts/waits: drag semantics use entry positions, not names.
+{
+    var rows = new[] { new CalendarDragGeometry.Slot(0, 44), new CalendarDragGeometry.Slot(44, 80),
+        new CalendarDragGeometry.Slot(124, 52), new CalendarDragGeometry.Slot(176, 44) };
+    Check(CalendarDragGeometry.Destination(rows, 2, 10) == 0, "拖动到队列首项");
+    Check(CalendarDragGeometry.Destination(rows, 0, 219) == 3, "向后移动到末项，原索引扣除一位");
+    Check(CalendarDragGeometry.Destination(rows, 1, 60) == 1, "拖回原位不提交");
+    Check(CalendarDragGeometry.Destination(rows, 2, 83) == 1 &&
+        CalendarDragGeometry.Destination(rows, 2, 84) == 2, "不等高行按原始中点选择目标");
+    Check(CalendarDragGeometry.Destination(rows, 1, -1) == -1 &&
+        CalendarDragGeometry.Destination(rows, 1, 221) == -1, "越过队列边界取消落点");
+    Check(CalendarDragGeometry.Destination(rows, 1, double.NaN) == -1 &&
+        CalendarDragGeometry.Destination(rows, -1, 2) == -1 &&
+        CalendarDragGeometry.Destination(rows.Take(1).ToArray(), 0, 2) == -1, "非法坐标、身份和单行不产生落点");
+    Check(CalendarDragGeometry.Offset(rows, 1, 3, 2) == -80 &&
+        CalendarDragGeometry.Offset(rows, 1, 3, 3) == -80 &&
+        CalendarDragGeometry.Offset(rows, 1, 3, 0) == 0, "向后让位使用被拖行实际占位");
+    Check(CalendarDragGeometry.Offset(rows, 2, 0, 1) == 52 &&
+        CalendarDragGeometry.Offset(rows, 2, 0, 0) == 52 &&
+        CalendarDragGeometry.Offset(rows, 2, 0, 2) == 0, "向前让位方向与范围");
+    Check(CalendarDragGeometry.Offset(rows, 2, 2, 0) == 0 &&
+        CalendarDragGeometry.Offset(rows, 2, -1, 0) == 0, "回原位和越界恢复位移");
 }
 
 Console.WriteLine($"全部通过：{assertions} 项回归检查");

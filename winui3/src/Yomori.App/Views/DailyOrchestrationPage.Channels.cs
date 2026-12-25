@@ -34,10 +34,41 @@ public sealed record PlanScriptRow(string Channel, string Id, int EntryIndex, in
     public double RowOpacity => Disabled ? 0.55 : 1.0;
 }
 
-public sealed record PlanChannelRow(string Id, string Name, string Summary, bool Enabled, bool Editable,
-    bool CanAdd, bool Expanded, Visibility AddVisibility, List<PlanScriptRow> Scripts, bool CanConfigure = false,
-    bool HasQueue = false)
+public sealed class PlanChannelRow : ObservableObject
 {
+    public PlanChannelRow(string id, string name, string expandedSummary, string collapsedSummary, bool enabled,
+        bool editable, bool canAdd, bool expanded, Visibility addVisibility, List<PlanScriptRow> scripts,
+        bool canConfigure, bool hasQueue)
+    {
+        Id = id; Name = name; _expandedSummary = expandedSummary; _collapsedSummary = collapsedSummary;
+        Enabled = enabled; Editable = editable; CanAdd = canAdd; Expanded = expanded; AddVisibility = addVisibility;
+        Scripts = scripts; CanConfigure = canConfigure; HasQueue = hasQueue;
+    }
+
+    private readonly string _expandedSummary, _collapsedSummary;
+    public string Id { get; }
+    public string Name { get; }
+    public string Summary => Expanded ? _expandedSummary : _collapsedSummary;
+    public bool Enabled { get; }
+    public bool Editable { get; }
+    public bool CanAdd { get; }
+    public bool Expanded { get; private set; }
+    public Visibility AddVisibility { get; }
+    public List<PlanScriptRow> Scripts { get; }
+    public bool CanConfigure { get; }
+    public bool HasQueue { get; }
+    public object Row => this;
+
+    internal void SetExpanded(bool expanded)
+    {
+        if (Expanded == expanded) return;
+        Expanded = expanded;
+        OnPropertyChanged(nameof(Expanded));
+        OnPropertyChanged(nameof(Summary));
+        OnPropertyChanged(nameof(Chevron));
+        OnPropertyChanged(nameof(ExpandLabel));
+    }
+
     public string AddId => "BoardAdd-" + (Id.Length == 0 ? "local" : Id);
     public string Icon => Id.Length == 0 ? "\uE770" : "\uE968";
     public string Chevron => Scripts.Count == 0 ? "" : Expanded ? "\uE70D" : "\uE76C";
@@ -221,21 +252,27 @@ public sealed partial class DailyOrchestrationPage
         var activeRows = scripts.Count(row => !row.Disabled);
         var suspendedRows = scripts.Count - activeRows;
         var rowCount = suspendedRows > 0 ? $"{activeRows} 项 · {suspendedRows} 停用" : $"{activeRows} 项";
-        var summary = !known ? "此通道已删除，无法运行" :
-            scripts.Count == 0 ? History ? "未安排脚本" : available > 0 ? $"{available} 个脚本可添加" : "请先在「任务设置」中添加脚本" :
-            expanded ? rowCount : string.Join(" → ", scripts.Select(s => s.Name)) +
-                (suspendedRows > 0 ? $"（{suspendedRows} 停用）" : string.Empty);
-        if (enabled && !History && known)
+        string Summary(bool isExpanded)
         {
-            if (scripts.Count == 0) summary += "   ·   没有脚本时将跳过";
-            else if (blocked != null) summary = blocked + "   ·   " + summary;
+            var summary = !known ? "此通道已删除，无法运行" :
+                scripts.Count == 0 ? History ? "未安排脚本" : available > 0 ? $"{available} 个脚本可添加" : "请先在「任务设置」中添加脚本" :
+                isExpanded ? rowCount : string.Join(" → ", scripts.Select(s => s.Name)) +
+                    (suspendedRows > 0 ? $"（{suspendedRows} 停用）" : string.Empty);
+            if (enabled && !History && known)
+            {
+                if (scripts.Count == 0) summary += "   ·   没有脚本时将跳过";
+                else if (blocked != null) summary = blocked + "   ·   " + summary;
+            }
+            return summary;
         }
-        return new PlanChannelRow(id, name ?? "已移除通道", summary, enabled, Editable && (known || enabled),
-            available > 0, expanded, Show(known && Editable), scripts, known && Editable, queue is not null);
+        return new PlanChannelRow(id, name ?? "已移除通道", Summary(true), Summary(false),
+            enabled, Editable && (known || enabled), available > 0, expanded, Show(known && Editable),
+            scripts, known && Editable, queue is not null);
     }
 
     private void RefreshChannel(string id)
     {
+        CancelDrag();
         // 只重建改变的行，保留其他通道的滚动位置和键盘焦点。
         var slot = SelectedSlot();
         var checks = History || slot is null ? null : VM.PreviewCalendarSlotDetail(_document, slot);
@@ -244,7 +281,10 @@ public sealed partial class DailyOrchestrationPage
             var old = _rows[i];
             var next = ChannelRow(old.Id, slot, checks);
             if (Ids.Equals(old.Id, id) || old.Summary != next.Summary || old.Scripts.Count != next.Scripts.Count)
+            {
+                FinishChannelMotion(old);
                 _rows[i] = next;
+            }
         }
     }
 
@@ -304,9 +344,14 @@ public sealed partial class DailyOrchestrationPage
 
     private void OnExpand(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: string id } || FindQueue(SelectedSlot(), id)?.Entries.Count is not > 0) return;
+        if (sender is not Button { Tag: string id } button ||
+            FindQueue(SelectedSlot(), id)?.Entries.Count is not > 0 ||
+            _rows.FirstOrDefault(row => Ids.Equals(row.Id, id)) is not { } row) return;
+        CancelDrag();
         if (!_collapsed.Add(id)) _collapsed.Remove(id);
-        RefreshChannel(id);
+        if (_collapsed.Contains(id)) MoveFocusBeforeCollapse(button);
+        row.SetExpanded(!_collapsed.Contains(id));
+        AnimateChannelBody(button, row);
     }
 
     private void OnToggled(object sender, RoutedEventArgs e)
@@ -489,40 +534,8 @@ public sealed partial class DailyOrchestrationPage
 
     private void Move(FrameworkElement element, int offset)
     {
-        if (element.Tag is not PlanScriptRow row || !Editable) return;
-        var destination = row.EntryIndex + offset;
-        var rejected = false;
-        var changed = Edit(row.Channel, queue =>
-        {
-            var entries = queue.Entries;
-            if (row.EntryIndex < 0 || row.EntryIndex >= entries.Count ||
-                destination < 0 || destination >= entries.Count) return false;
-            var proposed = entries.ToList();
-            var entry = proposed[row.EntryIndex];
-            if (!EntryMatches(entry, row)) return false;
-            proposed.RemoveAt(row.EntryIndex);
-            proposed.Insert(destination, entry);
-            if (InvalidBeforeConnectWaitCount(proposed) > InvalidBeforeConnectWaitCount(entries))
-            {
-                rejected = true;
-                return false;
-            }
-            entries.Clear();
-            entries.AddRange(proposed);
-            _focus = (row.Channel, destination);
-            return true;
-        }, createQueue: false);
-        if (rejected)
-        {
-            Inform("连接前等待位置受限", "连接前等待只能位于启用队列的首项；请先将它改为连接后，再调整位置。");
-            return;
-        }
-        if (!changed) return;
-        Notice.IsOpen = false;
-        RefreshChannel(row.Channel);
-        RefreshStrip();
-        UpdateFooter();
-        UpdateImportNotice();
+        if (element.Tag is not PlanScriptRow row || !Editable || _busy) return;
+        CommitDragMove(row, row.EntryIndex + offset);
     }
 
     private void OnUpLoaded(object sender, RoutedEventArgs e)
@@ -536,102 +549,40 @@ public sealed partial class DailyOrchestrationPage
             down.Focus(FocusState.Keyboard);
     }
 
-    // 提权窗口内使用指针捕获。拖动时只画落点，松手时才提交同一通道内的完整排列。
-    private Border? _grip;
-    private uint _pointer;
-    private Grid? _drop;
-    private Brush? _previousBorder;
-    private Thickness _previousThickness;
-
-    private void OnGripPressed(object sender, PointerRoutedEventArgs e)
+    // 仅在拖放完成且目标已复核后，由动效层调用；所有排期约束留在原编辑事务。
+    private void CommitDragMove(PlanScriptRow from, int destination)
     {
-        if (!Editable || _busy || _grip != null || sender is not Border { Tag: PlanScriptRow row } grip ||
-            row.Total < 2 || !e.GetCurrentPoint(grip).Properties.IsLeftButtonPressed || !grip.CapturePointer(e.Pointer)) return;
-        _pointer = e.Pointer.PointerId;
-        _grip = grip;
-        grip.Opacity = 0.5;
-        e.Handled = true;
-    }
+        if (!Editable || _busy || from.EntryIndex < 0 || destination == from.EntryIndex ||
+            !_rows.Any(channel => Ids.Equals(channel.Id, from.Channel) && LiveRow(channel, from))) return;
+        var existing = FindQueue(SelectedSlot(), from.Channel)?.Entries;
+        if (existing is null || from.EntryIndex >= existing.Count || destination < 0 ||
+            destination >= existing.Count || !EntryMatches(existing[from.EntryIndex], from)) return;
 
-    private void OnGripMoved(object sender, PointerRoutedEventArgs e)
-    {
-        if (!ReferenceEquals(sender, _grip) || e.Pointer.PointerId != _pointer || _grip?.Tag is not PlanScriptRow row) return;
-        var point = e.GetCurrentPoint(null).Position;
-        var target = VisualTreeHelper.FindElementsInHostCoordinates(point, ChannelCards)
-            .OfType<Grid>().FirstOrDefault(g => g.Tag is PlanScriptRow to && Ids.Equals(to.Channel, row.Channel) &&
-                to.EntryIndex != row.EntryIndex);
-        if (_drop == target) return;
-        ClearDrop();
-        if (target?.Tag is not PlanScriptRow other) return;
-        _drop = target;
-        _previousBorder = target.BorderBrush;
-        _previousThickness = target.BorderThickness;
-        target.BorderBrush = (Brush)Application.Current.Resources["YomoriUiAccentBrush"];
-        target.BorderThickness = other.EntryIndex < row.EntryIndex ? new Thickness(0, 2, 0, 0) : new Thickness(0, 0, 0, 2);
-    }
-
-    private void OnGripReleased(object sender, PointerRoutedEventArgs e)
-    {
-        if (!ReferenceEquals(sender, _grip) || e.Pointer.PointerId != _pointer) return;
-        OnGripMoved(sender, e);
-        var from = _grip?.Tag as PlanScriptRow;
-        var to = _drop?.Tag as PlanScriptRow;
-        CancelDrag();
-        if (from == null || to == null || !Ids.Equals(from.Channel, to.Channel)) return;
-        var rejected = false;
-        var changed = Edit(from.Channel, queue =>
-        {
-            var entries = queue.Entries;
-            if (from.EntryIndex < 0 || from.EntryIndex >= entries.Count ||
-                to.EntryIndex < 0 || to.EntryIndex >= entries.Count) return false;
-            var proposed = entries.ToList();
-            var entry = proposed[from.EntryIndex];
-            if (!EntryMatches(entry, from)) return false;
-            proposed.RemoveAt(from.EntryIndex);
-            proposed.Insert(Math.Clamp(to.EntryIndex, 0, proposed.Count), entry);
-            if (InvalidBeforeConnectWaitCount(proposed) > InvalidBeforeConnectWaitCount(entries))
-            {
-                rejected = true;
-                return false;
-            }
-            entries.Clear();
-            entries.AddRange(proposed);
-            _focus = (from.Channel, to.EntryIndex);
-            return true;
-        }, createQueue: false);
-        if (rejected)
+        // Validate before Edit: even a no-op edit would materialize an inherited rule.
+        // Rejected moves must leave the original rule and undo history untouched.
+        var proposed = existing.ToList();
+        var entry = proposed[from.EntryIndex];
+        proposed.RemoveAt(from.EntryIndex);
+        proposed.Insert(destination, entry);
+        if (InvalidBeforeConnectWaitCount(proposed) > InvalidBeforeConnectWaitCount(existing))
         {
             Inform("连接前等待位置受限", "连接前等待只能位于启用队列的首项；请先将它改为连接后，再调整位置。");
             return;
         }
+        var changed = Edit(from.Channel, queue =>
+        {
+            var entries = queue.Entries;
+            var moving = entries[from.EntryIndex];
+            entries.RemoveAt(from.EntryIndex);
+            entries.Insert(destination, moving);
+            _focus = (from.Channel, destination);
+            return true;
+        }, createQueue: false);
         if (!changed) return;
         Notice.IsOpen = false;
         RefreshChannel(from.Channel);
         RefreshStrip();
         UpdateFooter();
         UpdateImportNotice();
-    }
-
-    private void ClearDrop()
-    {
-        if (_drop == null) return;
-        _drop.BorderBrush = _previousBorder;
-        _drop.BorderThickness = _previousThickness;
-        _drop = null;
-    }
-
-    private void OnGripLost(object sender, PointerRoutedEventArgs e)
-    {
-        if (ReferenceEquals(sender, _grip) && e.Pointer.PointerId == _pointer) CancelDrag();
-    }
-
-    private void CancelDrag()
-    {
-        ClearDrop();
-        var grip = _grip;
-        _grip = null;
-        if (grip == null) return;
-        grip.Opacity = 1;
-        grip.ReleasePointerCaptures();
     }
 }
