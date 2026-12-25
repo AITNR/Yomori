@@ -5,7 +5,7 @@ on:
   push:
     paths:
       - .github/workflows/task-log-model-native.yml
-      - winui3/native-deps/patches/llama.cpp-minibicross.patch
+      - winui3/native-deps/llama.cpp-minibicross.patch
       - winui3/tools/minibicross-tasklog/**
 
 permissions:
@@ -31,8 +31,8 @@ jobs:
       - name: 应用 MiniBiCross 补丁并加入日志模型接口
         shell: pwsh
         run: |
-          git -C llama.cpp apply --check "$env:GITHUB_WORKSPACE/winui3/native-deps/patches/llama.cpp-minibicross.patch"
-          git -C llama.cpp apply "$env:GITHUB_WORKSPACE/winui3/native-deps/patches/llama.cpp-minibicross.patch"
+          git -C llama.cpp apply --check "$env:GITHUB_WORKSPACE/winui3/native-deps/llama.cpp-minibicross.patch"
+          git -C llama.cpp apply "$env:GITHUB_WORKSPACE/winui3/native-deps/llama.cpp-minibicross.patch"
           Copy-Item -Recurse -LiteralPath winui3/tools/minibicross-tasklog -Destination llama.cpp/tools/minibicross-tasklog
           if (!(Test-Path llama.cpp/tools/minibicross-tasklog/minibicross_tasklog.cpp)) {
             throw 'MiniBiCross 日志模型接口源码缺失'
