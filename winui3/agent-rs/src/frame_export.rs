@@ -317,16 +317,18 @@ impl WindowSource {
 
 // Native waiting is behind a narrow callback so we can exercise empty and delayed
 // frame pools, cancellation and timeouts without creating any Windows UI surface.
+pub(crate) const NO_NEW_FRAME: &str = "未等到新的 GPU 帧";
+
 fn wait_fresh<T>(deadline: Instant, cancelled: Option<&dyn Fn() -> bool>,
     mut next: impl FnMut(Duration) -> Result<Option<T>, String>) -> Result<T, String> {
     loop {
         if cancelled.is_some_and(|test| test()) { return Err("MCP_DESKTOP_SESSION_CHANGED".into()); }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() { return Err("未等到新的 GPU 帧".into()); }
+        if remaining.is_zero() { return Err(NO_NEW_FRAME.into()); }
         let wait = if cancelled.is_some() { remaining.min(Duration::from_millis(50)) } else { remaining };
         if let Some(frame) = next(wait)? {
             if cancelled.is_some_and(|test| test()) { return Err("MCP_DESKTOP_SESSION_CHANGED".into()); }
-            if Instant::now() >= deadline { return Err("未等到新的 GPU 帧".into()); }
+            if Instant::now() >= deadline { return Err(NO_NEW_FRAME.into()); }
             return Ok(frame);
         }
     }

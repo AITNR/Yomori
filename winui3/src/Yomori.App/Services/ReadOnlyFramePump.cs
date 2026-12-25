@@ -12,15 +12,16 @@ internal sealed class WindowFrameProducer : IAsyncDisposable
     private readonly CancellationTokenSource _stop;
     private readonly SemaphoreSlim _wake = new(0);
     private readonly Task _worker;
-    private Exception? _failure;
+    private Exception? _failure, _stopFailure;
 
     internal WindowFrameProducer(WindowFrameFanout.Key key, TimeProvider time, CancellationToken lifetime,
-        Func<WindowFrameFanout.Key> current, Func<CancellationToken, Task<Buffer.Frame>> capture, Action<Action> withInput)
+        Func<WindowFrameFanout.Key> current, Func<CancellationToken, Task<Buffer.Frame>> capture, Action<Action> withInput,
+        CancellationToken video = default, Func<int>? fps = null, Func<Task>? stopVideo = null)
     {
         _key = key;
         _current = current;
         _fanout = new(key, time);
-        _stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+        _stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime, video);
         var token = _stop.Token;
         _worker = Task.Run(async () =>
         {
@@ -30,8 +31,39 @@ internal sealed class WindowFrameProducer : IAsyncDisposable
                 while (true)
                 {
                     await _wake.WaitAsync(token).ConfigureAwait(false);
-                    while (await _fanout.TickAsync(capture, current, token, withInput).ConfigureAwait(false) != 0)
-                        token.ThrowIfCancellationRequested();
+                    if (fps == null)
+                    {
+                        while (await _fanout.TickAsync(capture, current, token, withInput).ConfigureAwait(false) != 0)
+                            token.ThrowIfCancellationRequested();
+                        continue;
+                    }
+                    if (!_fanout.HasReaders) continue;
+                    try
+                    {
+                        while (_fanout.HasReaders)
+                        {
+                            var started = time.GetTimestamp();
+                            await _fanout.TickAsync(capture, current, token, withInput).ConfigureAwait(false);
+                            // All outputs may have been busy. Only loss of demand ends a run.
+                            if (!_fanout.HasReaders) break;
+                            var remaining = TimeSpan.FromSeconds(1d / fps()) - time.GetElapsedTime(started);
+                            if (remaining > TimeSpan.Zero)
+                                await Task.Delay(TimeSpan.FromMilliseconds(Math.Ceiling(remaining.TotalMilliseconds)), time, token).ConfigureAwait(false);
+                        }
+                    }
+                    finally
+                    {
+                        if (stopVideo != null)
+                        {
+                            try { await stopVideo().ConfigureAwait(false); }
+                            catch (Exception error)
+                            {
+                                _stopFailure = error;
+                                FailureLog.Write("frame-pipe.video-stop", error, Channel);
+                                throw;
+                            }
+                        }
+                    }
                 }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) {
@@ -53,9 +85,12 @@ internal sealed class WindowFrameProducer : IAsyncDisposable
     internal Buffer.Source Current() => !_worker.IsCompleted && _current() == _key ? _key.Source :
         throw new InvalidOperationException("只读窗口源已失效", CaptureFailure);
 
-    internal Buffer Start(Action<int, bool> copy, string? diagnosticId)
+    internal Buffer Start(Action<int, bool> copy, string? diagnosticId) =>
+        Start((index, reclaim) => { copy(index, reclaim); return true; }, diagnosticId);
+
+    internal Buffer Start(Func<int, bool, bool> copy, string? diagnosticId)
     {
-        var reader = _fanout.Join(_current(), copy, diagnosticId);
+        var reader = _fanout.JoinReader(_current(), copy, diagnosticId);
         _wake.Release();
         return reader;
     }
@@ -95,6 +130,7 @@ internal sealed class WindowFrameProducer : IAsyncDisposable
                 FailureLog.Write("catch-route.delegated.read-only-frame-pump.dispose-async.8d7667a9", handledRoute: true);
             Record("frame-pipe.dispose-capture-wake", error);
         }
+        failure ??= _stopFailure;
         if (failure is not null) ExceptionDispatchInfo.Throw(failure);
     }
 }
@@ -103,7 +139,7 @@ internal sealed class WindowFrameProducer : IAsyncDisposable
 internal sealed class ReadOnlyFramePump : IAsyncDisposable
 {
     private readonly WindowFrameProducer _source;
-    private readonly Action<int, bool> _copy;
+    private readonly Func<int, bool, bool> _copy;
     private readonly Action<int> _returned;
     private readonly string _diagnosticId;
     private readonly object _gate = new();
@@ -113,6 +149,10 @@ internal sealed class ReadOnlyFramePump : IAsyncDisposable
 
     internal ReadOnlyFramePump(WindowFrameProducer source, Action<int, bool> copy, Action<int> returned, Func<Task> release,
         string? diagnosticId = null)
+        : this(source, (index, reclaim) => { copy(index, reclaim); return true; }, returned, release, diagnosticId) { }
+
+    internal ReadOnlyFramePump(WindowFrameProducer source, Func<int, bool, bool> copy, Action<int> returned,
+        Func<Task> release, string? diagnosticId)
     {
         _source = source;
         _copy = copy;

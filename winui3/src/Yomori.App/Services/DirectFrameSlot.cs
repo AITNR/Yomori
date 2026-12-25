@@ -153,7 +153,7 @@ internal sealed class DirectFrameSlot : IDisposable
 
     internal FrameTimings? Timings { get; set; }
 
-    private unsafe void Transfer(string stage, IDXGIKeyedMutex mutex, ulong from, ulong to, Action action, uint timeout = 250)
+    private unsafe bool Transfer(string stage, IDXGIKeyedMutex mutex, ulong from, ulong to, Action action, uint timeout = 250)
     {
         var obj = mutex.NativePointer;
         var table = *(IntPtr**)obj;
@@ -164,6 +164,7 @@ internal sealed class DirectFrameSlot : IDisposable
         int acquired;
         using (new FrameTimings.Span(_buffered ? null : Timings, FrameTimings.Stage.Mutex))
             acquired = acquire(obj, from, timeout);
+        if (timeout == 0 && acquired == 258) return false; // WAIT_TIMEOUT, no ownership transfer
         if (acquired != 0)
         {
             FailureLog.Write(stage + ".acquire", correlation: _channel, code: acquired);
@@ -185,6 +186,7 @@ internal sealed class DirectFrameSlot : IDisposable
                 if (completed) throw new COMException("无法归还显存槽", released);
             }
         }
+        return true;
     }
 
     private int _publishingThread;
@@ -242,14 +244,14 @@ internal sealed class DirectFrameSlot : IDisposable
         }
 
         internal string Resource(int index) => _names[index];
-        internal void Copy(int index, bool reclaim)
+        internal bool Copy(int index, bool reclaim, bool video)
         {
             if (_owner._publishingThread != Environment.CurrentManagedThreadId) throw new InvalidOperationException();
-            _owner.Transfer("frame-slot.copy-to-pair", _mutexes[index], reclaim ? 1UL : 0UL, 1, () =>
+            return _owner.Transfer("frame-slot.copy-to-pair", _mutexes[index], reclaim ? 1UL : 0UL, 1, () =>
             {
                 _owner._context.CopyResource(_textures[index], _owner._input);
                 _owner._context.Flush();
-            }, 5);
+            }, video ? 0u : 5u);
         }
 
         internal void Returned(int index) => _owner.Transfer("frame-slot.return-pair", _mutexes[index], 0, 0, static () => { });

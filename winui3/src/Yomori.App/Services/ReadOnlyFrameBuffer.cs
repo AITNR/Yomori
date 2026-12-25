@@ -6,7 +6,12 @@ internal sealed class ReadOnlyFrameBuffer
 {
     internal sealed record Source(string Channel, string Generation, int Epoch, string Binding,
         long AdapterLuid, int Width, int Height);
-    internal sealed record Frame(Source Origin, long Sequence, long CapturedAtMs);
+    internal sealed record Frame(Source Origin, long Sequence, long CapturedAtMs)
+    {
+        // A successful wait with no WGC update is not a publishable frame.
+        internal bool IsIdle { get; private init; }
+        internal static Frame Idle(Source source) => new(source, 0, 0) { IsIdle = true };
+    }
     internal sealed record Ticket(int Index, long Version, Frame Image);
     internal enum Failure { Closed, SourceChanged, Sequence, Time, Idle, BorrowTimeout, Transfer }
     private readonly object _gate = new();
@@ -75,7 +80,7 @@ internal sealed class ReadOnlyFrameBuffer
 
     // copy must return only after submission, mutex release and source revalidation.
     // reclaim=true means an unread slot still has its reader key, not its writer key.
-    internal bool Publish(Frame frame, Func<int, bool, Source> copy)
+    internal bool Publish(Frame frame, Func<int, bool, Source?> copy)
     {
         Ticket write;
         bool reclaim;
@@ -94,7 +99,7 @@ internal sealed class ReadOnlyFrameBuffer
             if (_ready?.Index == index) { _ready = null; _dropped++; }
             _writing = write = new Ticket(index, ++_version, frame);
         }
-        Source after;
+        Source? after;
         try { after = copy(write.Index, reclaim); }
         catch
         {
@@ -107,6 +112,8 @@ internal sealed class ReadOnlyFrameBuffer
         {
             _writing = null;
             DrainIfIdle();
+            // Failed zero-wait acquire: the slot never changed mutex owner or key.
+            if (after == null) { _dropped++; return false; }
             if (!Live(after) || !Fresh(frame)) return false;
             _readerKey[write.Index] = true;
             if (_ready != null) _dropped++;

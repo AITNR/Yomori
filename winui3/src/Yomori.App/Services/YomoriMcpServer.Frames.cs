@@ -142,7 +142,7 @@ public sealed partial class YomoriMcpServer
     }
 
     private async Task<(McpReplyFrame Info, string Generation, int Epoch, long Luid)> ProbeFrameAsync(
-        AgentSessionServer server, DirectGpuBridge? bridge, string? exe, long? pinned, CancellationToken lifetime, WindowFrameOpen? request)
+        AgentSessionServer server, DirectGpuBridge? bridge, string? exe, long? pinned, CancellationToken lifetime, WindowFrameOpen? request, bool video = false)
     {
         var v2 = request?.Access != null;
         var expected = v2 ? server.CurrentGeneration ?? throw new InvalidOperationException("WINDOW_SESSION_CHANGED") : null;
@@ -164,8 +164,8 @@ public sealed partial class YomoriMcpServer
                 }).ConfigureAwait(false);
             expectedEpoch = stopEpoch;
         }
-        var probe = new McpCallFrame { Op = v2 ? "gpu_v2_info" : pinned.HasValue ? "gpu_window_info" : "gpu_info", ProcessExe = exe,
-            Button = request?.Access ?? "", Text = request?.Reference ?? "",
+        var probe = new McpCallFrame { Op = video ? "gpu_video_info" : v2 ? "gpu_v2_info" : pinned.HasValue ? "gpu_window_info" : "gpu_info", ProcessExe = exe,
+            Button = request?.Access ?? (video ? "foreground" : ""), Text = request?.Reference ?? "",
             Key = pinned?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "" };
         long luid = 0;
         var (info, generation, epoch) = await server.CaptureGpuAsync(probe, expected, lifetime, expectedEpoch,
@@ -227,7 +227,7 @@ public sealed partial class YomoriMcpServer
     }
 
     private sealed record GroupKey(AgentSessionServer Server, DirectGpuBridge? Bridge, CancellationToken Listener,
-        WindowFrameFanout.Key Window, bool V2);
+        WindowFrameFanout.Key Window, bool V2, CancellationToken Video);
     private sealed class CaptureGroup(FrameStream stream, WindowFrameProducer producer)
     {
         internal readonly FrameStream Stream = stream;
@@ -236,6 +236,24 @@ public sealed partial class YomoriMcpServer
     }
     private readonly object _groupGate = new();
     private readonly Dictionary<GroupKey, CaptureGroup> _groups = new();
+
+    private CancellationTokenSource? _windowVideo;
+    private volatile int _windowVideoFps;
+
+    internal void ApplyWindowVideo(bool enabled, int fps)
+    {
+        CancellationTokenSource? retired;
+        lock (_groupGate)
+        {
+            _windowVideoFps = Math.Clamp(fps, 1, 60);
+            if (enabled == (_windowVideo != null)) return;
+            retired = _windowVideo;
+            _windowVideo = enabled ? new CancellationTokenSource() : null;
+        }
+        if (retired == null) return;
+        try { retired.Cancel(); }
+        finally { retired.Dispose(); }
+    }
 
     private CaptureGroup CreateGroup(GroupKey key, string user, string diagnosticId)
     {
@@ -249,15 +267,29 @@ public sealed partial class YomoriMcpServer
                 Height = identity.Height, Channel = identity.Channel, Independent = true, Slot = slot, Format = "d3d11",
                 V2 = key.V2,
                 Exe = key.Window.Executable, Binding = identity.Binding, Control = false, Limit = null };
-            WindowFrameFanout.Key Current() => s.Invalid ? throw new InvalidOperationException("窗口连接已换代") : key.Window;
+            WindowFrameFanout.Key Current() => s.Invalid || key.Video.IsCancellationRequested
+                ? throw new InvalidOperationException("窗口连接已换代") : key.Window;
             async Task<ReadOnlyFrameBuffer.Frame> Capture(CancellationToken token)
             {
-                var r = await CaptureSourceAsync(s, token, null).ConfigureAwait(false);
+                McpReplyFrame r;
+                if (key.Video.CanBeCanceled)
+                {
+                    await ValidateAsync(s).ConfigureAwait(false);
+                    r = await s.Server.ReadWindowVideoAsync(s.Generation, s.Epoch, s.Exe!, s.Binding!, slot.Target,
+                        s.Width, s.Height, token).ConfigureAwait(false);
+                    if (r is { Data: "window_video_idle", FrameSeq: 0, WindowBinding: null, Width: 0, Height: 0 })
+                        return ReadOnlyFrameBuffer.Frame.Idle(Current().Source);
+                    FrameReplyValidation.CheckCapture(r, s.Width, s.Height, s.Last, s.Binding, false);
+                    CheckAge(r);
+                }
+                else r = await CaptureSourceAsync(s, token, null).ConfigureAwait(false);
                 await ValidateAsync(s).ConfigureAwait(false);
                 s.Last = r.FrameSeq;
                 return new(Current().Source, r.FrameSeq, r.CapturedAtMs);
             }
-            return new(s, new WindowFrameProducer(key.Window, TimeProvider.System, s.Lifetime, Current, Capture, slot.WithInput));
+            return new(s, new WindowFrameProducer(key.Window, TimeProvider.System, s.Lifetime, Current, Capture,
+                slot.WithInput, key.Video, key.Video.CanBeCanceled ? () => _windowVideoFps : null,
+                () => s.Server.StopWindowVideoAsync(s.Generation, s.Exe!, s.Binding!, slot.Target)));
         }
         catch
         {
@@ -315,6 +347,12 @@ public sealed partial class YomoriMcpServer
         }
         finally
         {
+            try { await ReleaseVideoBindingAsync(key).ConfigureAwait(false); }
+            catch (Exception error)
+            {
+                failure ??= error;
+                FailureLog.Write("mcp-frame.release-video-binding", error, diagnosticId);
+            }
             try { _frameLimit.Release(); }
             catch (Exception error) {
                 if (FailureLog.HandledRouteTraceEnabled)
@@ -324,6 +362,10 @@ public sealed partial class YomoriMcpServer
         }
         if (failure is not null) ExceptionDispatchInfo.Throw(failure);
     }
+
+    private static Task ReleaseVideoBindingAsync(GroupKey key) => key.Video.CanBeCanceled
+        ? key.Server.ReleaseWindowVideoAsync(key.Window.Source.Generation, key.Window.Executable, key.Window.Source.Binding)
+        : Task.CompletedTask;
 
     private async Task<(ReadOnlyFramePump Pump, string First, string Second)> OpenBufferedWindowAsync(WindowFrameOpen request,
         string diagnosticId)
@@ -343,14 +385,18 @@ public sealed partial class YomoriMcpServer
         {
             var user = channel.User;
             var sid = DirectGpuControlBlock.TryResolveUserSid(user, channel.Id) ?? throw new InvalidOperationException("无法核验窗口账户");
-            var (info, generation, epoch, luid) = await ProbeFrameAsync(server, bridge, request.Exe, request.Luid, lifetime, request).ConfigureAwait(false);
+            CancellationToken video;
+            lock (_groupGate) video = _windowVideo?.Token ?? default;
+            var (info, generation, epoch, luid) = await ProbeFrameAsync(server, bridge, request.Exe, request.Luid,
+                lifetime, request, video.CanBeCanceled).ConfigureAwait(false);
             var identity = new ReadOnlyFrameBuffer.Source(channel.Id, generation, epoch, info.WindowBinding!, luid, info.Width, info.Height);
-            key = new(server, bridge, lifetime, new(identity, sid, request.Exe), request.Access != null);
+            key = new(server, bridge, lifetime, new(identity, sid, request.Exe), request.Access != null, video);
             if ((key.V2 ? !await WindowConnectedAsync(channel.Id, server).ConfigureAwait(false) : !ReferenceEquals(await FrameBridgeAsync(channel.Id, server, true).ConfigureAwait(false), bridge)) ||
                 channel.User != user || server.CaptureEpoch(generation) != epoch) throw new InvalidOperationException("窗口连接已换代");
             lock (_groupGate)
             {
                 lifetime.ThrowIfCancellationRequested();
+                if (video != (_windowVideo?.Token ?? default)) throw new InvalidOperationException("视频设置已更改，请重新开流");
                 if (!_groups.TryGetValue(key, out group)) _groups.Add(key, group = CreateGroup(key, user, diagnosticId));
                 group.Readers++;
             }
@@ -358,7 +404,8 @@ public sealed partial class YomoriMcpServer
             pair = group.Stream.Slot.CreatePair();
             var first = pair.Resource(0);
             var second = pair.Resource(1);
-            var pump = new ReadOnlyFramePump(group.Producer, pair.Copy, pair.Returned,
+            bool Copy(int index, bool reclaim) => pair.Copy(index, reclaim, video.CanBeCanceled);
+            var pump = new ReadOnlyFramePump(group.Producer, Copy, pair.Returned,
                 () => ReleaseReaderAsync(key, group, pair, diagnosticId), diagnosticId);
             return (pump, first, second);
         }
@@ -367,7 +414,11 @@ public sealed partial class YomoriMcpServer
             FailureLog.Write("mcp-frame.open-buffered", error, diagnosticId);
             try
             {
-                if (group == null) _frameLimit.Release();
+                if (group == null)
+                {
+                    try { if (key != null) await ReleaseVideoBindingAsync(key).ConfigureAwait(false); }
+                    finally { _frameLimit.Release(); }
+                }
                 else await ReleaseReaderAsync(key!, group, pair, diagnosticId).ConfigureAwait(false);
             }
             catch (Exception cleanup) { FailureLog.Write("mcp-frame.cleanup-open-buffered", cleanup, diagnosticId); }
