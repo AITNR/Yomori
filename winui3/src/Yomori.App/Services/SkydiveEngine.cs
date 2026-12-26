@@ -26,14 +26,14 @@ internal sealed class SkydiveBackend : IDisposable
     internal const string Signal = "https://chatgpt.com/realtime/sd";
     private readonly HttpClient _http;
     private readonly string _workspace;
-    private static CodexFailure InvalidAuth() => new("专用登录的授权格式不兼容，未查询引擎。", CodexIssue.AuthFormat);
+    private static CodexFailure InvalidAuth() => new("专用登录的授权格式不兼容，未建立连接。", CodexIssue.AuthFormat);
     private static CodexFailure Shape() => new("Skydive 响应结构不兼容，无法核实引擎。", CodexIssue.ResponseShape);
     private static CodexFailure Signaling() => new("实时会话或视频协商不匹配，已停止。", CodexIssue.Signaling);
 
     internal static string RequireAuthorization(JsonElement auth)
     {
         if (Text(auth, "authMethod") != "chatgpt")
-            throw new CodexFailure("当前登录方式不支持查询 Skydive 引擎。", CodexIssue.AuthMethod);
+            throw new CodexFailure("当前登录方式不支持 Skydive 实时连接。", CodexIssue.AuthMethod);
         if (Text(auth, "authToken") is not { Length: > 0 } token)
             throw new CodexFailure("未取得专用登录授权，请重新登录。", CodexIssue.AuthMissing);
         return token;
@@ -75,7 +75,7 @@ internal sealed class SkydiveBackend : IDisposable
                 throw new CodexFailure("授权有效期不足或无法确认，请重新登录。", CodexIssue.AuthExpiry);
             if (string.IsNullOrWhiteSpace(account) || (account != Text(claims, "chatgpt_user_id") && account != Text(claims, "user_id") &&
                 !(root.TryGetProperty("https://api.openai.com/profile", out var profile) && account == Text(profile, "email"))))
-                throw new CodexFailure("无法确认账号与专用授权属于同一用户，未查询引擎。", CodexIssue.Identity);
+                throw new CodexFailure("无法确认账号与专用授权属于同一用户，未建立连接。", CodexIssue.Identity);
             return workspace;
         }
     }
@@ -84,7 +84,7 @@ internal sealed class SkydiveBackend : IDisposable
     {
         _workspace = ValidateIdentity(token, account);
         if (expectedWorkspace != null && expectedWorkspace != _workspace)
-            throw new CodexFailure("专用授权与当前登录工作区不匹配，未查询引擎。", CodexIssue.Workspace);
+            throw new CodexFailure("专用授权与当前登录工作区不匹配，未建立连接。", CodexIssue.Workspace);
         _http = new(transport ?? new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false,
             ConnectTimeout = TimeSpan.FromSeconds(10), MaxResponseHeadersLength = 32 }) { Timeout = Timeout.InfiniteTimeSpan };
         _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -108,14 +108,23 @@ internal sealed class SkydiveBackend : IDisposable
             using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
             headers = true;
             token.ThrowIfCancellationRequested();
-            if (!response.IsSuccessStatusCode) throw ((int)response.StatusCode switch
+            if (!response.IsSuccessStatusCode)
             {
-                401 => new CodexFailure("Skydive 登录已失效，请重新登录。", CodexIssue.Unauthorized),
-                403 => new CodexFailure("Skydive 拒绝访问，请核实账号和工作区权限。", CodexIssue.Forbidden),
-                429 => new CodexFailure("Skydive 额度或速率受限，本轮已停止。", CodexIssue.RateLimited),
-                >= 300 and < 400 => new CodexFailure("Skydive 返回重定向，已停止且未跟随。", CodexIssue.Redirect),
-                _ => new CodexFailure("Skydive 返回非预期 HTTP 状态，已停止。", CodexIssue.HttpFailure)
-            });
+                int status = (int)response.StatusCode;
+                // Neither the reason phrase nor the response body is safe to log or display.
+                FailureLog.Write("sky.signal-http", code: status, level: FailureLog.Level.Warning);
+                var (issue, hint) = status switch
+                {
+                    401 => (CodexIssue.Unauthorized, "登录已失效，请重新登录。"),
+                    403 => (CodexIssue.Forbidden, "访问被拒绝，请核实账号和工作区权限。"),
+                    429 => (CodexIssue.RateLimited, "额度或速率受限，本轮已停止。"),
+                    >= 300 and < 400 => (CodexIssue.Redirect, "收到重定向，未跟随。"),
+                    400 or 422 => (CodexIssue.HttpFailure, "连接请求未被接受，请核对实时模型和协商参数。"),
+                    >= 500 and < 600 => (CodexIssue.HttpFailure, "实时服务或上游网关出错，本轮已停止。"),
+                    _ => (CodexIssue.HttpFailure, "实时连接请求未被接受，本轮已停止。")
+                };
+                throw new CodexFailure($"Skydive 信令 HTTP {status}：{hint}", issue);
+            }
             const int limit = 262144;
             if (response.Content.Headers.ContentLength > limit) throw new InvalidDataException();
             using var stream = await response.Content.ReadAsStreamAsync(token);
@@ -156,7 +165,7 @@ internal sealed class SkydiveBackend : IDisposable
 
     internal async Task<byte[]> ExchangeAsync(SkydiveEngine engine, string sdp, string? task, CancellationToken ct, Action? authorize = null)
     {
-        if (engine.Workspace != _workspace) throw new CodexFailure("登录工作区已改变，请重新查询引擎。", CodexIssue.Workspace);
+        if (engine.Workspace != _workspace) throw new CodexFailure("登录工作区已改变，请重新核对账号。", CodexIssue.Workspace);
         if (!VideoOnly(sdp)) throw Signaling();
         SkydiveEngine.Validate(engine.Model, engine.Effort);
         if (task != null && (string.IsNullOrWhiteSpace(task) || task.Length > 1000 || authorize == null)) throw Signaling();

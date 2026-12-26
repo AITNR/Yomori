@@ -123,13 +123,16 @@ internal static class SkydiveChecks
         await Reject(() => backend.ExchangeAsync(engine, Sdp, Sentinel, default), CodexIssue.Signaling);
         Require(mock.Posts == 0);
         foreach (var (status, issue) in new[] { (301, CodexIssue.Redirect), (401, CodexIssue.Unauthorized),
-            (403, CodexIssue.Forbidden), (429, CodexIssue.RateLimited), (500, CodexIssue.HttpFailure) })
+            (403, CodexIssue.Forbidden), (429, CodexIssue.RateLimited), (400, CodexIssue.HttpFailure),
+            (422, CodexIssue.HttpFailure), (404, CodexIssue.HttpFailure), (503, CodexIssue.HttpFailure) })
         {
             mock.Status = (HttpStatusCode)status;
             int before = mock.Posts;
-            await Reject(Call, issue);
-            Require(mock.Posts == before + 1);
+            mock.Respond = () => new HttpResponseMessage(mock.Status) { ReasonPhrase = Sentinel, Content = new StringContent(Sentinel) };
+            var failure = await Reject(Call, issue);
+            Require(mock.Posts == before + 1 && failure.Message.Contains($"HTTP {status}："));
         }
+        Console.WriteLine("PASS Skydive HTTP status: numeric only, no response text, no retry");
         mock.Status = HttpStatusCode.OK;
         mock.Respond = () => throw new HttpRequestException(Sentinel);
         await Reject(Call, CodexIssue.NoResponse);
