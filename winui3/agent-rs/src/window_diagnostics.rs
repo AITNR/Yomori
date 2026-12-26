@@ -22,6 +22,15 @@ unsafe extern "system" {
 }
 
 impl BoundWindow {
+    // A transient capture by the selected window may only postpone an acknowledgement.
+    pub(super) fn sky_capture_pending(&self) -> Option<bool> {
+        let mut info = GuiThreadInfo { size: std::mem::size_of::<GuiThreadInfo>() as u32, ..Default::default() };
+        if unsafe { GetGUIThreadInfo(self.window.tid, &mut info) } == 0 || info.active != self.window.hwnd
+            || info.focus != self.window.hwnd || info.menu != 0 || info.moving != 0 || (info.flags & 0x1e) != 0
+            || (info.capture != 0 && info.capture != self.window.hwnd) { return None; }
+        Some(info.capture != 0)
+    }
+
     fn diagnostic_snapshot(&self) -> Option<(bool, Option<bool>, Option<&'static str>)> {
         let _dpi = PhysicalPixels::enter().ok()?;
         let old = &self.window;
