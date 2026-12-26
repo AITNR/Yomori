@@ -58,6 +58,19 @@ internal static class PreviewStallChecks
         for (var ms = 60_000; ms <= 120_000; ms += 5_000)
             Require(interrupted.Observe(Frame(start + ms)) == (ms == 120_000), "missing frame resets time");
 
+        foreach (var gap in new[]{8000,8001})
+        {
+            var d = new PreviewStallDetector();
+            for (var ms=0;ms<=55_000;ms+=5000) Require(!d.Observe(Frame(start+ms)), "gap setup");
+            Require(d.Observe(Frame(start+55_000+gap))==(gap==8000), "inclusive 8000ms continuity boundary");
+        }
+        var drift=new PreviewStallDetector();
+        for (var ms=0;ms<=120_000;ms+=5_000)
+            Require(!drift.Observe(Frame(start+ms,value:(byte)(40+ms/5000))),"slow drift is compared to the original baseline");
+        var changedAt55=new PreviewStallDetector();
+        for (var ms=0;ms<=115_000;ms+=5_000)
+            Require(changedAt55.Observe(Frame(start+ms,value:(byte)(ms<55_000?40:200)))==(ms==115_000),"scene change at 55 seconds resets accumulated time");
+
         var changedSource = new PreviewStallDetector();
         for (var ms = 0; ms <= 55_000; ms += 5_000)
             Require(!changedSource.Observe(Frame(start + ms)), "no early alert before resize");

@@ -589,8 +589,16 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     public int? PreviewStallSeconds
     {
         get => _previewStallSeconds;
-        set { if (SetProperty(ref _previewStallSeconds, value)) OnPropertyChanged(nameof(PreviewStallSecondsInput)); }
+        set
+        {
+            if (!SetProperty(ref _previewStallSeconds,value)) return;
+            OnPropertyChanged(nameof(PreviewStallSecondsInput));
+            OnPropertyChanged(nameof(PreviewStallThresholdHint));
+        }
     }
+    [JsonIgnore] public string PreviewStallThresholdHint => PreviewStallSeconds is < 60 or > 3600
+        ? "时间无效，本次只提醒。请输入 60–3600 的整数，再保存。"
+        : "正常等待时间较长的脚本，请将阈值设得比正常等待更长。";
     [JsonIgnore] public double PreviewStallSecondsInput
     {
         get => PreviewStallSeconds ?? 60;

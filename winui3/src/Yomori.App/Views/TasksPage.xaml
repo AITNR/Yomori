@@ -1249,6 +1249,7 @@
                                 <StackPanel Spacing="8">
                                     <NumberBox Header="连续变化很小的时间（60–3600 秒）" IsEnabled="{Binding CanEditStallOptions}" SmallChange="1"
                                                Value="{Binding PreviewStallSecondsInput, Mode=TwoWay}" SpinButtonPlacementMode="Compact" />
+                                    <TextBlock Text="{Binding PreviewStallThresholdHint}" Opacity="0.7" TextWrapping="Wrap" />
                                     <ToggleSwitch Header="卡死时强制停止当前任务并继续下一项" IsEnabled="{Binding CanEditStallOptions}"
                                                   IsOn="{Binding PreviewStallForceStop, Mode=TwoWay}" OnContent="开启" OffContent="仅提醒" />
                                 </StackPanel>

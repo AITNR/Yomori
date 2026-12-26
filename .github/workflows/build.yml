@@ -534,6 +534,12 @@ jobs:
           }
           Write-Host 'Rust 代理子系统 = 2（窗口，不会弹控制台）'
 
+          # Real agent in an isolated temporary identity. Script 3 must acquire script 2's
+          # exclusive file lock: a pending receipt by itself cannot pass this smoke test.
+          python -X utf8 winui3/tests/conditional_queue_wire_smoke.py $exe (Join-Path $env:RUNNER_TEMP 'yomori-stall-evidence.json') --stall
+          if ($LASTEXITCODE -ne 0) { throw '隔离账户三项脚本自动续跑验收失败' }
+          Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'yomori-stall-evidence.json') -Raw
+
       - name: 确认各组件的调试符号齐全
         shell: pwsh
         run: |

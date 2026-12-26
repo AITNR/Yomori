@@ -233,7 +233,11 @@ impl StallJob {
                 return Err("进程关系快照不完整".into());
             }
             let mut protected_ids = windows.clone();
-            for entry in &snapshot {
+            // A system task host can be an ancestor of the *agent* itself. Only
+            // descendants rooted inside this item inherit its exclusion, never
+            // classify a full logon session from a global shared-host ancestor.
+            let item_members: HashSet<u32> = ids.iter().copied().collect();
+            for entry in snapshot.iter().filter(|p| item_members.contains(&p.pid)) {
                 if protected.contains(&bare_image_name(&entry.name).to_lowercase())
                     || shared(&entry.name)
                     || windows.contains(&entry.pid)
@@ -292,7 +296,7 @@ impl StallJob {
                     .find(|p| p.pid == pid)
                     .is_some_and(|p| self.roots.lock().unwrap().contains_key(&p.parent_pid));
                 if !(root || known_engine && direct && related) {
-                    return Err(format!("PID {pid} 角色不明确，保留进程"));
+                    return Err(format!("PID {pid} ({name}) 角色不明确，保留进程"));
                 }
                 if !same_user(raw(&h))
                     || crate::wts::query_process_session_id(pid).ok() != Some(session)
@@ -389,7 +393,12 @@ mod tests {
         };
         assert_eq!(a.enqueue(request.clone(), Instant::now()), "pending");
         assert!(a.claim(Duration::from_secs(60)));
-        let cleanup = job.cleanup(&HashSet::new(), &HashSet::new(), Path::new(""), |_| false);
+        let cleanup = job.cleanup(
+            &HashSet::new(),
+            &HashSet::new(),
+            Path::new(""),
+            crate::runner::is_shared_host,
+        );
         let stopped = script.try_wait().unwrap().is_some() && subtask.try_wait().unwrap().is_some();
         let untouched = control.try_wait().unwrap().is_none();
         // Only this test's own children may be touched when cleaning up a failed assertion.
@@ -410,7 +419,12 @@ mod tests {
         cmd.raw_arg("/d /c pause").stdin(Stdio::piped());
         let mut child = job.spawn(&mut cmd, CREATE_NO_WINDOW).unwrap();
         let protected = HashSet::from(["cmd".to_string()]);
-        let result = job.cleanup(&protected, &HashSet::new(), Path::new(""), |_| false);
+        let result = job.cleanup(
+            &protected,
+            &HashSet::new(),
+            Path::new(""),
+            crate::runner::is_shared_host,
+        );
         let alive = child.try_wait().unwrap().is_none();
         let _ = child.kill();
         let _ = child.wait();

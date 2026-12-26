@@ -43,7 +43,7 @@ impl Attempt {
             index,
             total,
             seconds,
-            id: token(),
+            id: if seconds == 0 { String::new() } else { token() },
             ..Default::default()
         }
     }

@@ -157,6 +157,19 @@ public sealed partial class MainViewModel
         var now = PreviewStallDetector.NowMs();
         var auto = task.Auto && run.Generation is not null && status.SourceGeneration == run.Generation &&
             session.Gateway is AgentSessionGateway active && active.Server.CurrentGeneration == run.Generation;
+        if (!auto && run.Request.Length > 0)
+        {
+            // An uncertain delivery may only be reconciled after reconnect. Never grant this
+            // old command fresh authority or generate another reminder for the same request.
+            if (run.RequestState is "unknown" or "pending" && !run.Querying && now >= run.RetryQueryAt &&
+                status.SourceGeneration is { } current && session.Gateway is AgentSessionGateway fresh &&
+                fresh.Server.CurrentGeneration==current)
+            {
+                run.RetryQueryAt=now+5000;
+                _ = ReadStallTargetAsync(session,run,task,current);
+            }
+            return;
+        }
         if (auto && (run.Attempt.Length == 0 || run.RequestState is "unknown" or "pending") &&
             now >= run.RetryQueryAt && !run.Querying)
         {
@@ -213,13 +226,14 @@ public sealed partial class MainViewModel
     private static string Value(JsonElement root, string key) =>
         root.TryGetProperty(key, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() ?? "" : "";
 
-    private async Task ReadStallTargetAsync(RdpChannelSession session, PreviewStallRun run, PreviewStallTask task)
+    private async Task ReadStallTargetAsync(RdpChannelSession session, PreviewStallRun run, PreviewStallTask task, string? reconcileGeneration=null)
     {
-        if (run.Generation is not { } gen || session.Gateway is not AgentSessionGateway gateway) return;
+        if ((reconcileGeneration ?? run.Generation) is not { } gen || session.Gateway is not AgentSessionGateway gateway) return;
         run.Querying = true;
         int index = run.ActiveIndex, epoch = run.Epoch;
         try
         {
+            if (reconcileGeneration is not null && !await gateway.Server.ProbeTaskStallAsync(gen)) return;
             var reply = await gateway.Server.CallMcpAsync(gen, new McpCallFrame { Op = "task_stall_target", Key = run.CommandId,
                 Text = index.ToString(System.Globalization.CultureInfo.InvariantCulture) }, TimeSpan.FromSeconds(3), run.Lifetime.Token);
             await RunOnUiThreadAsync(() =>
@@ -234,7 +248,7 @@ public sealed partial class MainViewModel
                 {
                     if (run.Attempt != attempt) return;
                     if (Value(v,"requestId") == run.Request) run.RequestState = state is "pending" or "accepted" ? state : "unknown";
-                    else if (state == "ready" && PreviewStallDetector.NowMs()-run.WrittenAt > 3500)
+                    else if (reconcileGeneration is null && state == "ready" && PreviewStallDetector.NowMs()-run.WrittenAt > 3500)
                     { run.Request = run.RequestState = ""; run.Interrupt(); run.Detector = new(task.Seconds); }
                     return;
                 }

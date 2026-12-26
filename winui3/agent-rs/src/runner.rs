@@ -613,6 +613,9 @@ impl Runner {
             w.as_ref().is_none_or(|w|w.is_finished())) { *blocked=None; }
         blocked.is_some()
     }
+    pub(crate) fn stall_disconnect(&self,generation:&str) {
+        if self.config.stall_generation==generation {self.stall_invalidate(&self.config.command_id);}
+    }
     pub(crate) fn stall_invalidate(&self,cmd:&str){
         if self.config.command_id==cmd {if let Ok(mut a)=self.stall.lock(){a.invalidate();}}
     }
@@ -2962,7 +2965,7 @@ fn machine_name() -> String {
 }
 
 /// 公共宿主：它们随宿主进程一起退出，逐个 `taskkill` 每个要白等约 2 秒。
-fn is_shared_host(image_name: &str) -> bool {
+pub(crate) fn is_shared_host(image_name: &str) -> bool {
     const HOSTS: &[&str] = &[
         "conhost", "msedgewebview2", "werfault", "runtimebroker",
         "dllhost", "taskhostw", "sihost", "ctfmon",

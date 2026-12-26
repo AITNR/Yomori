@@ -859,7 +859,15 @@ fn read_loop<R: std::io::Read>(
     heartbeat: Duration,
     video_sources: Arc<video::Sources>,
 ) -> Result<String, String> {
+    struct RevokeUnclaimedOnDisconnect<'a>(&'a Shared,String);
+    impl Drop for RevokeUnclaimedOnDisconnect<'_> {
+        fn drop(&mut self) {
+            let active=self.0.runner.lock().ok().and_then(|r|r.as_ref().and_then(std::sync::Weak::upgrade));
+            if let Some(r)=active {r.stall_disconnect(&self.1);}
+        }
+    }
     let stall_generation = crate::stall::token();
+    let _revoke_unclaimed=RevokeUnclaimedOnDisconnect(shared,stall_generation.clone());
     let owner = Arc::clone(shared);
     let mut videos = video::Workers::new(video_sources.clone(), Arc::new(move |epoch, observe| {
         if owner.recovery.lock().unwrap().as_ref().is_some_and(|(_, until)| *until > Instant::now()) { return false; }
