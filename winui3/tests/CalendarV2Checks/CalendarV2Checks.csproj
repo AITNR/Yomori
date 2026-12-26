@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../src/Yomori.App/Models/CalendarEntryRules.cs" Link="Production/Models/CalendarEntryRules.cs" />
     <Compile Include="../../src/Yomori.App/Models/CalendarPlan.cs" Link="Production/Models/CalendarPlan.cs" />
     <Compile Include="../../src/Yomori.App/Models/ChannelLaunchPolicy.cs" Link="Production/Models/ChannelLaunchPolicy.cs" />
     <Compile Include="../../src/Yomori.App/Models/TaskConfig.cs" Link="Production/Models/TaskConfig.cs" />

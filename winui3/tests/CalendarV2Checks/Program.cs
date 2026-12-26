@@ -113,6 +113,54 @@ var nextMonday = monday.AddDays(7);
 var laterMonday = monday.AddDays(14);
 var claimedAt = new DateTimeOffset(2026, 12, 28, 8, 0, 0, TimeSpan.FromHours(8));
 
+// 行开关使用真实 V2 编辑事务：拒绝/过期不能落下一份空的日期覆盖。
+{
+    var dir = NewTempDir("row-toggle");
+    try
+    {
+        var store = new CalendarStore(Path.Combine(dir, "calendar.json"));
+        var editor = new CalendarEditor(store);
+        var queue = MakeQueue("zdh", "off-script");
+        queue.Entries[0].Enabled = false;
+        queue.Entries.Add(new CalendarEntry { WaitSeconds = 20, WaitTiming = WaitTimings.BeforeConnect });
+        queue.Entries.Add(new CalendarEntry { WaitSeconds = 30, WaitTiming = WaitTimings.AfterConnect });
+        editor.Edit("daily", slots => slots.Add(Slot("slot", null, queue)));
+        editor.Save();
+        var key = "2026-12-26";
+        var entries = editor.Slots(key)[0].Queues[0].Entries;
+        Check(CalendarEntryRules.CanSetEnabled(entries, 1, false), "停用连接前等待不受位置限制");
+        Check(!CalendarEntryRules.CanSetEnabled(entries, 0, true), "开启前面的脚本不能顶掉连接前等待");
+        Check(!editor.TryEdit(key, slots => false) && editor.IsInherited(key) && !editor.CanUndo,
+            "过期或拒绝的编辑不生成日期覆盖和撤销步骤");
+        editor.TryEdit(key, slots => { slots[0].Queues[0].Entries[1].Enabled = false; return true; });
+        Check(editor.Slots(key)[0].Queues[0].Entries[1].WaitSeconds == 20 &&
+              editor.Slots("daily")[0].Queues[0].Entries[1].Enabled, "当天停用保留等待参数，不改每日规则");
+        Check(editor.Undo() == key && editor.IsInherited(key), "撤销行开关恢复原继承关系");
+        editor.Edit("w5", slots => slots[0].Queues[0].Entries[1].Enabled = false);
+        editor.Edit(key, slots => slots[0].Queues[0].Entries[0].Enabled = true);
+        editor.Save();
+        var loaded = new CalendarEditor(store);
+        Check(!loaded.Slots("w5")[0].Queues[0].Entries[0].Enabled &&
+              !loaded.Slots(key)[0].Queues[0].Entries[1].Enabled &&
+              loaded.Slots(key)[0].Queues[0].Entries[0].Enabled, "显式关闭与日期、星期覆盖落盘后相互独立");
+        var copied = loaded.Document.Copy();
+        Check(copied.Resolve(new DateOnly(2026,12,26))[0].Queues[0].Entries[1].WaitTiming == WaitTimings.BeforeConnect,
+            "停用的连接前等待深拷贝后保留类型");
+        var changed = loaded.Slots(key)[0].Queues[0].Entries;
+        Check(!CalendarEntryRules.CanSetEnabled(changed, 1, true), "等待前已有启用项不能重新开启");
+        changed[0].Enabled = false;
+        Check(CalendarEntryRules.CanSetEnabled(changed, 1, true), "相邻等待前的首个启用位置允许恢复");
+        foreach (var seconds in new[] {0, 3601})
+        {
+            changed[1].WaitSeconds = seconds;
+            Check(!CalendarEntryRules.CanSetEnabled(changed, 1, true), $"拒绝连接前等待越界秒数 {seconds}");
+        }
+        Check(System.Text.Json.JsonSerializer.Deserialize<CalendarQueue>("{}")!.Enabled &&
+              System.Text.Json.JsonSerializer.Deserialize<CalendarEntry>("{}")!.Enabled, "旧数据缺少开关默认启用");
+    }
+    finally { DeleteTempDir(dir); }
+}
+
 // 模型解析：指定日期 → 星期 → 每日，显式空列表表示休息。
 {
     var document = new CalendarDocument

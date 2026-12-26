@@ -63,10 +63,17 @@ public sealed class CalendarEditor
     public void Edit(string key, Action<List<CalendarSlot>> change)
     {
         ArgumentNullException.ThrowIfNull(change);
+        TryEdit(key, slots => { change(slots); return true; });
+    }
+
+    // False discards the working copy *before* normalizing or materializing an inherited rule.
+    public bool TryEdit(string key, Func<List<CalendarSlot>, bool> change)
+    {
+        ArgumentNullException.ThrowIfNull(change);
         var rule = ParseKey(key);
-        var before = _document.Copy();
         var working = Slots(rule.Key);
-        change(working);
+        if (!change(working)) return false;
+        var before = _document.Copy();
         var normalized = NormalizeSlots(working, rule.Key);
         if (rule.Kind == RuleKind.Daily)
         {
@@ -82,7 +89,9 @@ public sealed class CalendarEditor
             _document.Days ??= new Dictionary<string, List<CalendarSlot>>();
             _document.Days[rule.DateKey!] = normalized;
         }
-        if (!SameDraft(before, _document)) RecordUndo(rule.Key, before);
+        if (SameDraft(before, _document)) return false;
+        RecordUndo(rule.Key, before);
+        return true;
     }
 
     public void Restore(string key)

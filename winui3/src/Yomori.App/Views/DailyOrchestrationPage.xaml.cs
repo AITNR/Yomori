@@ -19,7 +19,11 @@ namespace Yomori.Views;
 
 public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
 {
-    private enum PlanScope { Date, Weekly, Daily }
+    internal enum PlanScope { Date, Weekly, Daily }
+    internal PlanScope? HeaderScope => _ready ? _scope : null;
+    internal bool CanSwitchFromHeader => IsLoaded && _ready && !_busy;
+    internal Task SwitchScopeFromHeaderAsync(PlanScope scope) =>
+        CanSwitchFromHeader ? SwitchTo(scope, _day) : Task.CompletedTask;
 
     private static MainViewModel VM => App.ViewModel;
     private static readonly StringComparer Ids = StringComparer.OrdinalIgnoreCase;
@@ -256,7 +260,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
         return (slots ?? new()).Where(slot => slot is not null).ToList();
     }
 
-    private static (int Channels, int Scripts) CountSlots(IEnumerable<CalendarSlot>? slots)
+    private static (int Channels, int Scripts, int Waits) CountSlots(IEnumerable<CalendarSlot>? slots)
     {
         var list = (slots ?? Array.Empty<CalendarSlot>()).Where(slot => slot is not null).ToList();
         var enabledQueues = list.SelectMany(slot => slot.Queues ?? new())
@@ -265,7 +269,9 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
             .Distinct(Ids).Count();
         var scripts = enabledQueues.Sum(queue => (queue.Entries ?? new())
             .Count(entry => entry is not null && entry.Enabled && !string.IsNullOrWhiteSpace(entry.TaskId)));
-        return (channels, scripts);
+        var waits = enabledQueues.Sum(queue => (queue.Entries ?? new())
+            .Count(entry => entry is not null && entry.Enabled && string.IsNullOrWhiteSpace(entry.TaskId)));
+        return (channels, scripts, waits);
     }
 
     private static bool HasRuns(CalendarDocument document, string day) =>
@@ -315,7 +321,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
             var today = Single && date == Today;
             var exception = Single && _document.Days?.ContainsKey(DailyCalendar.Key(date)) == true;
             var slots = selected ? selectedSlots ?? CurrentSlots() : SlotsFor(_document, _scope, date);
-            var (channels, scripts) = CountSlots(slots);
+            var (channels, scripts, waits) = CountSlots(slots);
             var name = DailyCalendar.WeekNames[i];
             var stack = new StackPanel { Spacing = 2, HorizontalAlignment = HorizontalAlignment.Center };
             stack.Children.Add(new TextBlock
@@ -326,7 +332,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
             stack.Children.Add(new TextBlock
             {
                 Text = Single ? date.ToString("M/d", System.Globalization.CultureInfo.InvariantCulture) :
-                    scripts == 0 ? "空" : $"{scripts} 项",
+                    scripts == 0 ? (waits > 0 ? "仅等待" : "空") : $"{scripts} 项",
                 FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, FontSize = Single ? 16 : 14,
                 HorizontalAlignment = HorizontalAlignment.Center,
             });
@@ -361,8 +367,9 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
 
     private void UpdateFooter()
     {
+        if (IsLoaded) App.MainWindow?.RefreshPlannerHeader(this);
         SourceLabel.Text = DescribeSource();
-        var (channels, scripts) = CountSlots(CurrentSlots());
+        var (channels, scripts, _) = CountSlots(CurrentSlots());
         Counts.Text = $"已启用 {channels} 条通道   ·   {scripts} 个脚本";
         var claimed = Single && HasRuns(_document, Key);
         SaveState.Text = !_ready ? "读取失败" : _conflict ? "安排已变化，请重新读取" :
