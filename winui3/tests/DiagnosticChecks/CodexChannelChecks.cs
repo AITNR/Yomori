@@ -62,7 +62,10 @@ internal static class CodexChannelChecks
             new { observation = 1, action = "scroll", x = 1, y = 8, steps = 4, key = "none" },
             new { observation = 1, action = "click", x = 5, y = 8, steps = 0, key = "none", channel = "B" } })
             Reject(() => CodexProposal.Parse(JsonSerializer.SerializeToElement(args), 1, Frame("test")));
-        foreach (string scenario in new[] { "preview", "revoke", "duplicate", "lost", "unknown", "restore", "cancel-login", "logout-failed", "changed", "no-vision" })
+        foreach (string scenario in new[] { "preview", "revoke", "duplicate", "lost", "unknown", "restore", "cancel-login", "logout-failed",
+            "changed", "no-vision", "missing", "catalog-change", "thread-change", "frame-change", "observe-change", "stale", "refused",
+            "rerouted", "native-auth-change", "catalog-loop", "answer", "logout-changed", "workspace-change", "missing-workspace",
+            "cancel-start", "cancel-start-event" })
             SimulateAsync(scenario).GetAwaiter().GetResult();
     }
 
@@ -86,16 +89,35 @@ internal static class CodexChannelChecks
         }
         async Task Send(object message) => await server.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(message) + "\n"), ct);
         async Task Reply(string method, object result) => await Send(new { id = (await Read(method)).GetProperty("id"), result });
-        async Task Account() => await Reply("account/read", new { account = new { type = "chatgpt", email = "test" } });
+        var expected = new CodexAccount("test", "one");
+        object Owner(string workspace = "one") => new { account = new { type = "chatgpt", email = "test" },
+            workspaceRouting = new { chatgptAccountId = workspace } };
+        async Task Account() => await Reply("account/read", Owner());
+        async Task Changed() => await Reply("account/read", new { account = new { type = "chatgpt", email = "other" } });
+        async Task Fails(Task task, CodexIssue issue)
+        {
+            try { await task; throw new InvalidOperationException("Unexpected success: " + scenario); }
+            catch (CodexFailure ex) { Check(ex.Issue == issue && !ex.Message.Contains("sensitive-sentinel")); }
+        }
+        if (scenario == "native-auth-change")
+        {
+            var opening = SkydiveBackend.OpenAsync(client, expected, ct);
+            await Account();
+            await Reply("getAuthStatus", new { authMethod = "chatgpt", authToken = "sensitive-sentinel" });
+            await Changed();
+            await Fails(opening, CodexIssue.AccountChanged);
+            return;
+        }
         if (scenario == "restore")
         {
             var check = client.AccountAsync(ct);
             await Account();
-            Check(await check == "test");
+            Check(await check == expected);
             var restored = client.LoginAsync(_ => throw new Exception("unexpected browser"), ct);
             await Account();
-            Check(await restored == "test");
-            var logout = client.LogoutAsync(ct);
+            Check(await restored == expected);
+            var logout = client.LogoutAsync(expected, ct);
+            await Account();
             await Reply("account/logout", new { });
             await Reply("account/read", new { account = (object?)null });
             await logout;
@@ -114,9 +136,22 @@ internal static class CodexChannelChecks
             catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
             return;
         }
+        if (scenario == "missing-workspace")
+        {
+            await Fails(client.ReadCatalogAsync(new CodexAccount("test", null), ct), CodexIssue.Workspace);
+            return;
+        }
+        if (scenario == "logout-changed")
+        {
+            var logout = client.LogoutAsync(expected, ct);
+            await Changed();
+            await Fails(logout, CodexIssue.AccountChanged);
+            return;
+        }
         if (scenario == "logout-failed")
         {
-            var logout = client.LogoutAsync(ct);
+            var logout = client.LogoutAsync(expected, ct);
+            await Account();
             await Reply("account/logout", new { });
             await Account();
             try { await logout; throw new Exception("logout not verified"); } catch (CodexFailure) { }
@@ -127,24 +162,55 @@ internal static class CodexChannelChecks
         await Send(new { method = "account/login/completed", @params = new { loginId = "first", success = true } });
         await Reply("account/login/start", new { loginId = "first", type = "chatgpt", authUrl = "https://auth.openai.com/oauth/authorize" });
         await Account();
-        Check(await login == "test");
+        Check(await login == expected);
         int captures = 0;
-        var session = new CodexChannelSession(client, _ => Task.FromResult(Frame(++captures == 1 ? "AQ==" : "Ag==")), () => { }, _ => { });
-        var run = session.RunAsync("test", "vision", "sample", stop.Token);
-        if (scenario is "changed" or "no-vision")
+        string last = "";
+        var session = new CodexChannelSession(client, _ =>
         {
-            if (scenario == "changed") await Reply("account/read", new { account = new { type = "chatgpt", email = "other" } });
-            else
-            {
-                await Account();
-                await Reply("model/list", new { data = new[] { new { model = "text", inputModalities = new[] { "text" } } } });
-            }
-            try { await run; throw new Exception("model/account mismatch ignored"); } catch (CodexFailure) { Check(captures == 0); }
+            var frame = Frame(++captures == 1 ? "AQ==" : "Ag==");
+            return Task.FromResult(scenario == "stale" ? frame with { CapturedAt = 1 } : frame);
+        }, () => { }, text => last = text);
+        var run = session.RunAsync(expected, "vision", "sample", stop.Token);
+        if (scenario == "changed")
+        {
+            await Changed();
+            await Fails(run, CodexIssue.AccountChanged);
+            Check(captures == 0);
             return;
         }
         await Account();
+        if (scenario == "catalog-loop")
+        {
+            for (int i = 0; i < 16; i++) await Reply("model/list", new { data = Array.Empty<object>(), nextCursor = "loop" });
+            await Fails(run, CodexIssue.Catalog);
+            Check(captures == 0);
+            return;
+        }
+        if (scenario is "no-vision" or "missing")
+        {
+            await Reply("model/list", new { data = new[] { new { model = "different", inputModalities = new[] { scenario == "missing" ? "image" : "text" } } } });
+            await Account();
+            await Fails(run, CodexIssue.ModelUnavailable);
+            Check(captures == 0);
+            return;
+        }
         await Reply("model/list", new { data = new[] { new { model = "text", inputModalities = new[] { "text" } } }, nextCursor = "next" });
         await Reply("model/list", new { data = new[] { new { model = "vision", inputModalities = new[] { "text", "image" } } } });
+        if (scenario == "workspace-change")
+        {
+            await Reply("account/read", Owner("two"));
+            await Fails(run, CodexIssue.Workspace);
+            Check(captures == 0);
+            return;
+        }
+        if (scenario == "catalog-change")
+        {
+            await Changed();
+            await Fails(run, CodexIssue.AccountChanged);
+            Check(captures == 0);
+            return;
+        }
+        await Account();
         var open = await Read("thread/start");
         var options = open.GetProperty("params");
         Check(options.GetProperty("dynamicTools").GetArrayLength() == 3 && options.GetProperty("environments").GetArrayLength() == 0);
@@ -153,8 +219,59 @@ internal static class CodexChannelChecks
             runtimeWorkspaceRoots = Array.Empty<string>(), thread = new { id = "t", ephemeral = true, cliVersion = CodexAppServerClient.Version, environments = Array.Empty<string>() } } });
         await Reply("config/read", new { config = Config() });
         await Reply("mcpServerStatus/list", new { data = Array.Empty<string>() });
+        if (scenario is "thread-change" or "frame-change")
+        {
+            if (scenario == "frame-change") await Account();
+            await Changed();
+            await Fails(run, CodexIssue.AccountChanged);
+            Check(captures == (scenario == "frame-change" ? 1 : 0));
+            return;
+        }
+        await Account();
+        await Account();
+        if (scenario == "stale")
+        {
+            try { await run; throw new InvalidOperationException("Stale frame accepted"); }
+            catch (CodexFailure) { Check(captures == 1); }
+            return;
+        }
         var turn = await Read("turn/start");
         Check(CodexRpc.Text(turn.GetProperty("params").GetProperty("input")[1], "url") == "data:image/png;base64,AQ==");
+        if (scenario is "cancel-start" or "cancel-start-event")
+        {
+            stop.Cancel();
+            if (scenario == "cancel-start") await Send(new { id = turn.GetProperty("id"), result = new { turn = new { id = "v" } } });
+            else await Send(new { method = "turn/started", @params = new { threadId = "t", turn = new { id = "v" } } });
+            var interrupt = await Read("turn/interrupt");
+            Check(CodexRpc.Text(interrupt.GetProperty("params"), "threadId") == "t" && CodexRpc.Text(interrupt.GetProperty("params"), "turnId") == "v");
+            await Send(new { id = interrupt.GetProperty("id"), result = new { } });
+            try { await run; throw new Exception("turn resumed after stop"); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { Check(captures == 1); }
+            return;
+        }
+        if (scenario == "refused")
+        {
+            await Send(new { id = turn.GetProperty("id"), error = new { message = "sensitive-sentinel" } });
+            await Fails(run, CodexIssue.RequestRefused);
+            return;
+        }
+        if (scenario is "answer" or "rerouted")
+        {
+            if (scenario == "answer")
+            {
+                await Send(new { method = "item/completed", @params = new { threadId = "t", turnId = "v", item = new { type = "agentMessage", text = "result" } } });
+                await Send(new { method = "turn/completed", @params = new { threadId = "t", turn = new { id = "v", status = "completed" } } });
+            }
+            else await Send(new { method = "model/rerouted", @params = new { threadId = "t", turnId = "v" } });
+            await Send(new { id = turn.GetProperty("id"), result = new { turn = new { id = "v" } } });
+            if (scenario == "answer") Check(await run == null && last.Contains("result") && last.Contains("未执行键鼠"));
+            else
+            {
+                await Reply("turn/interrupt", new { });
+                await Fails(run, CodexIssue.Interrupted);
+            }
+            return;
+        }
         if (scenario == "lost")
         {
             server.Dispose();
@@ -171,7 +288,16 @@ internal static class CodexChannelChecks
             if (scenario == "revoke") stop.Cancel();
             else
             {
-                await Send(new { id = account.GetProperty("id"), result = new { account = new { type = "chatgpt", email = "test" } } });
+                await Send(new { id = account.GetProperty("id"), result = Owner() });
+                if (scenario == "observe-change")
+                {
+                    await Changed();
+                    await Reply("turn/interrupt", new { }); // No image tool response after the identity change.
+                    await Fails(run, CodexIssue.AccountChanged);
+                    Check(captures == 2);
+                    return;
+                }
+                await Account();
                 var image = (await Read(null)).GetProperty("result").GetProperty("contentItems")[1];
                 Check(CodexRpc.Text(image, "imageUrl") == "data:image/png;base64,Ag==");
                 await Tool(101, scenario == "duplicate" ? "one" : "two", "act_on_channel",

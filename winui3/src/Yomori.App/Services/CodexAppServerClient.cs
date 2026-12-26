@@ -5,6 +5,16 @@ using static Yomori.Services.CodexRpc;
 
 namespace Yomori.Services;
 
+// Only for equality checks across app-server processes. Never serialize or log this binding.
+internal sealed record CodexAccount(string Identity, string? Workspace)
+{
+    public override string ToString() => "ChatGPT";
+    internal void RequireWorkspace()
+    {
+        if (Workspace == null) throw new CodexFailure("尚未确认登录工作区，请稍后重新查询。未共享画面。", CodexIssue.Workspace);
+    }
+}
+
 // One dedicated local process per operation. No cmd.exe, inherited API credentials or shared Codex home.
 internal sealed class CodexAppServerClient : IDisposable
 {
@@ -81,7 +91,7 @@ internal sealed class CodexAppServerClient : IDisposable
         }
     }
 
-    private static CodexFailure IsolationError() => new("无法核实 Codex 工具或账户隔离，已停止。请检查专用配置和 CLI 版本。");
+    private static CodexFailure IsolationError() => new("无法核实 Codex 工具或账户隔离，已停止。请检查专用配置和 CLI 版本。", CodexIssue.Isolation);
     internal static void VerifyConfig(JsonElement config)
     {
         bool Set(string key) => config.TryGetProperty(key, out var v) && v.ValueKind != JsonValueKind.Null &&
@@ -100,14 +110,22 @@ internal sealed class CodexAppServerClient : IDisposable
         if (servers.GetProperty("data").GetArrayLength() != 0 || Text(servers, "nextCursor") != null) throw IsolationError();
     }
 
-    internal async Task<string?> AccountAsync(CancellationToken ct)
+    internal async Task<CodexAccount?> AccountAsync(CancellationToken ct)
     {
         var result = await Rpc.RequestAsync("account/read", new { refreshToken = false }, ct);
         var account = result.GetProperty("account");
         if (account.ValueKind == JsonValueKind.Null) return null;
         if (Text(account, "type") != "chatgpt") throw IsolationError();
         var identity = Text(result, "userId") ?? Text(account, "email");
-        return !string.IsNullOrWhiteSpace(identity) ? identity : throw IsolationError();
+        if (string.IsNullOrWhiteSpace(identity)) throw IsolationError();
+        string? workspace = null;
+        if (result.TryGetProperty("workspaceRouting", out var routing) && routing.ValueKind != JsonValueKind.Null)
+        {
+            workspace = Text(routing, "chatgptAccountId");
+            if (workspace is not { Length: > 0 and <= 128 } || !workspace.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+                throw new CodexFailure("无法核实登录工作区，请重新查询。", CodexIssue.Workspace);
+        }
+        return new CodexAccount(identity, workspace);
     }
 
     internal static Uri LoginAddress(string? url)
@@ -117,7 +135,7 @@ internal sealed class CodexAppServerClient : IDisposable
         return uri;
     }
 
-    internal async Task<string> LoginAsync(Action<Uri> openBrowser, CancellationToken ct)
+    internal async Task<CodexAccount> LoginAsync(Action<Uri> openBrowser, CancellationToken ct)
     {
         if (await AccountAsync(ct) is { } current) return current;
         var result = await Rpc.RequestAsync("account/login/start", new { type = "chatgpt" }, ct);
@@ -145,10 +163,29 @@ internal sealed class CodexAppServerClient : IDisposable
         }
     }
 
-    internal async Task LogoutAsync(CancellationToken ct)
+    internal async Task LogoutAsync(CodexAccount expected, CancellationToken ct)
     {
+        await RequireAccountAsync(expected, ct);
         await Rpc.RequestAsync("account/logout", new { }, ct);
         if (await AccountAsync(ct) != null) throw new CodexFailure("未能确认注销，请重试。");
+    }
+
+    internal async Task RequireAccountAsync(CodexAccount expected, CancellationToken ct)
+    {
+        var actual = await AccountAsync(ct);
+        if (actual == null || actual.Identity != expected.Identity)
+            throw new CodexFailure("登录已失效或账号发生变化，请核对专用登录后重新查询和预览。", CodexIssue.AccountChanged);
+        if (actual.Workspace != expected.Workspace)
+            throw new CodexFailure("登录工作区发生变化，已停止。请重新查询和预览。", CodexIssue.Workspace);
+    }
+
+    // The caller just read the account. Do not publish a catalog fetched across an account change.
+    internal async Task<string[]> ReadCatalogAsync(CodexAccount account, CancellationToken ct)
+    {
+        account.RequireWorkspace();
+        var models = await ModelsAsync(ct);
+        await RequireAccountAsync(account, ct);
+        return models;
     }
 
     internal async Task<string[]> ModelsAsync(CancellationToken ct)
@@ -162,20 +199,22 @@ internal sealed class CodexAppServerClient : IDisposable
             {
                 if (row.TryGetProperty("hidden", out var hidden) && hidden.GetBoolean() ||
                     !row.TryGetProperty("inputModalities", out var modes) || !modes.EnumerateArray().Any(m => m.GetString() == "image") ||
-                    Text(row, "model") is not { Length: > 0 and <= 128 } id || models.Contains(id)) continue;
+                    Text(row, "model") is not { Length: > 0 and <= 128 } id || id.Any(char.IsControl) ||
+                    id.Trim() != id || models.Contains(id)) continue;
                 if (row.TryGetProperty("isDefault", out var primary) && primary.GetBoolean()) models.Insert(0, id);
                 else models.Add(id);
             }
             cursor = Text(response, "nextCursor");
             if (string.IsNullOrEmpty(cursor)) return models.ToArray();
         }
-        throw new CodexFailure("模型列表分页异常。");
+        throw new CodexFailure("模型列表分页异常。", CodexIssue.Catalog);
     }
 
-    internal async Task<string> OpenThreadAsync(string account, string model, object[] tools, string instructions, CancellationToken ct)
+    internal async Task<string> OpenThreadAsync(CodexAccount account, string model, object[] tools, string instructions, CancellationToken ct)
     {
-        if (await AccountAsync(ct) != account) throw new CodexFailure("登录已失效或账号发生变化，请刷新登录状态后重新预览。");
-        if (!(await ModelsAsync(ct)).Contains(model)) throw new CodexFailure("所选视觉模型已不可用，请刷新模型列表后重新选择。");
+        await RequireAccountAsync(account, ct);
+        if (!(await ReadCatalogAsync(account, ct)).Contains(model))
+            throw new CodexFailure("所选视觉模型已不可用，请刷新账号和模型后重新选择。", CodexIssue.ModelUnavailable);
         var response = await Rpc.RequestAsync("thread/start", new { model, modelProvider = "openai", ephemeral = true, cwd = _cwd,
             sandbox = "read-only", approvalPolicy = "never", environments = Array.Empty<object>(), allowProviderModelFallback = false,
             baseInstructions = instructions, dynamicTools = tools }, ct);

@@ -5,7 +5,25 @@ using System.Threading.Channels;
 
 namespace Yomori.Services;
 
-internal sealed class CodexFailure(string message) : Exception(message) { }
+// Stable numeric diagnostics. Never include RPC payloads or server error text in the log.
+internal enum CodexIssue
+{
+    Account = 101, AccountChanged = 102, Isolation = 103, Logout = 104,
+    Catalog = 201, ModelUnavailable = 202, NoVision = 203,
+    RequestRefused = 301, Protocol = 302, Interrupted = 303, Timeout = 304, Cancelled = 305,
+    Target = 401, Cleanup = 402, LocalTest = 403,
+    AuthMethod = 501, AuthMissing = 502, AuthFormat = 503, AuthExpiry = 504, Workspace = 505, Identity = 506,
+    Sending = 510, NoResponse = 511, NetworkTimeout = 512, QueryCancelled = 513,
+    Unauthorized = 521, Forbidden = 522, RateLimited = 523, Redirect = 524, HttpFailure = 525,
+    ResponseBody = 530, ResponseShape = 531, ExplicitDenial = 532, NoAssignment = 533,
+    SignalTarget = 534, EngineModel = 535, EngineEffort = 536, EnginesReady = 540,
+    EngineChanged = 541, Signaling = 542
+}
+
+internal sealed class CodexFailure(string message, CodexIssue? issue = null) : Exception(message)
+{
+    internal CodexIssue? Issue { get; } = issue;
+}
 
 internal sealed class CodexRpc : IDisposable
 {
@@ -18,6 +36,8 @@ internal sealed class CodexRpc : IDisposable
     private int _serial, _toolPending, _disposed;
     private const int MaxLine = 12 * 1024 * 1024;
     internal CancellationToken SharingRevoked { private get; set; }
+    // Each RPC process hosts at most one ephemeral thread and one authorized turn.
+    private readonly TaskCompletionSource<JsonElement> _turnStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     internal CodexRpc(Process process) : this(process.StandardOutput.BaseStream, process.StandardInput.BaseStream)
     {
@@ -87,13 +107,18 @@ internal sealed class CodexRpc : IDisposable
             if (!_pending.TryRemove(number, out var waiter)) return; // Late reply after cancellation.
             if (message.TryGetProperty("result", out var result) && !message.TryGetProperty("error", out _))
                 waiter.TrySetResult(result.Clone());
-            else waiter.TrySetException(new CodexFailure("Codex 拒绝了请求，请检查登录、额度和版本。"));
+            else waiter.TrySetException(new CodexFailure("Codex 拒绝了请求，请检查登录、额度和版本。", CodexIssue.RequestRefused));
             return;
         }
         // No approvals or other server requests. Never queue simultaneous tool calls.
         if (hasId && (method != "item/tool/call" || id.ValueKind is not (JsonValueKind.Number or JsonValueKind.String) ||
             Interlocked.Exchange(ref _toolPending, 1) != 0)) throw new InvalidDataException();
         if (!hasId && method == "item/tool/call") throw new InvalidDataException();
+        if (method == "turn/started")
+        {
+            _turnStarted.TrySetResult(message.GetProperty("params").Clone());
+            return;
+        }
         if (method is "item/started" or "item/completed")
         {
             var kind = Text(message.GetProperty("params").GetProperty("item"), "type");
@@ -107,7 +132,7 @@ internal sealed class CodexRpc : IDisposable
 
     internal ValueTask<JsonElement> NextAsync(CancellationToken ct) => _events.Reader.ReadAsync(ct);
 
-    internal async Task<JsonElement> RequestAsync(string method, object parameters, CancellationToken ct)
+    internal async Task<JsonElement> RequestAsync(string method, object parameters, CancellationToken ct, string? startingThread = null)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, _stop.Token);
         deadline.CancelAfter(TimeSpan.FromSeconds(20));
@@ -119,7 +144,29 @@ internal sealed class CodexRpc : IDisposable
             await SendAsync(new { id, method, @params = parameters }, deadline.Token, frame: method == "turn/start").ConfigureAwait(false);
             return await waiter.Task.WaitAsync(deadline.Token).ConfigureAwait(false);
         }
+        catch (OperationCanceledException) when (method == "turn/start" && startingThread != null && !_stop.IsCancellationRequested)
+        {
+            // The request may have arrived. Drain only its ID, never resume the turn or send another image.
+            FailureLog.Write("codex.start-cancelled", code: (int)CodexIssue.Cancelled, level: FailureLog.Level.Info);
+            await InterruptStartingAsync(startingThread, waiter.Task).ConfigureAwait(false);
+            throw;
+        }
         finally { _pending.TryRemove(id, out _); }
+    }
+
+    private async Task InterruptStartingAsync(string threadId, Task<JsonElement> reply)
+    {
+        using var cleanup = new CancellationTokenSource(1500);
+        try
+        {
+            var first = await Task.WhenAny(reply, _turnStarted.Task).WaitAsync(cleanup.Token).ConfigureAwait(false);
+            var result = await first.ConfigureAwait(false);
+            if (first == _turnStarted.Task && Text(result, "threadId") != threadId) throw new InvalidDataException();
+            if (Text(result.GetProperty("turn"), "id") is not { Length: > 0 and <= 256 } turnId || turnId.Any(char.IsControl))
+                throw new InvalidDataException();
+            await RequestAsync("turn/interrupt", new { threadId, turnId }, cleanup.Token).ConfigureAwait(false);
+        }
+        catch { FailureLog.Write("codex.interrupt-unconfirmed", level: FailureLog.Level.Warning); }
     }
 
     internal Task InitializedAsync(CancellationToken ct) => SendAsync(new { method = "initialized", @params = new { } }, ct);

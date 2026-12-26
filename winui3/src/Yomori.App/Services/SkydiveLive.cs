@@ -38,7 +38,7 @@ internal static class SkydiveLive
     }
 
     internal static async Task RunAsync(WindowGpuCapture capture, SkydiveBackend backend, SkydiveEngine engine,
-        string task, Action check, Action<string> status, CancellationToken ct)
+        string task, Action check, Func<CancellationToken, Task> requireAccount, Action<string> status, CancellationToken ct)
     {
         check();
         using var native = await Task.Run(() => Verified("YomoriSkydive.dll", "SkydiveNativeHash"), ct);
@@ -121,6 +121,8 @@ internal static class SkydiveLive
                             throw new CodexFailure("未取得有效画面或同显卡 H.264 硬件编码不可用。已停止，不回退到截图。");
                     }
                     long stamp = await Task.Run(() => capture.ReadVideoAsync(slot, EncodeTexture, token), token);
+                    // Local account/read only; do not write the task or a frame after the binding changes.
+                    await requireAccount(token);
                     check();
                     if (stamp <= previous || DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - stamp is < 0 or >= 1500 ||
                         Environment.TickCount64 - started >= 2000) throw new CodexFailure("视频帧过期或时间倒退，已停止。");

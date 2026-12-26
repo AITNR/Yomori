@@ -69,15 +69,15 @@ internal sealed class CodexSessionCoordinator
         }
         catch (SkydiveLive.CleanupUnconfirmed)
         {
-            FailureLog.Write("sky.transport-unconfirmed");
+            FailureLog.Write("sky.transport-unconfirmed", code: (int)CodexIssue.Cleanup);
             unconfirmed = true;
-            throw new CodexFailure("无法确认收发进程已退出，已暂停共享。请重启 Yomori。");
+            throw new CodexFailure("无法确认收发进程已退出，已暂停共享。请重启 Yomori。", CodexIssue.Cleanup);
         }
         catch (AgentSessionServer.CaptureUnconfirmedException)
         {
             FailureLog.Write("codex.capture-unconfirmed");
             unconfirmed = true;
-            throw new CodexFailure("无法确认上一次取帧已结束，已停止共享。");
+            throw new CodexFailure("无法确认上一次取帧已结束，已停止共享。", CodexIssue.Cleanup);
         }
         finally
         {
@@ -157,11 +157,14 @@ internal sealed class CodexSessionCoordinator
         }
     }
 
-    internal async Task RunAsync(CodexWindow window, string account, SkydiveEngine engine, string task,
-        Action validate, Action<string> status, CancellationToken stop)
+    internal async Task<CodexProposal?> RunAsync(CodexWindow window, CodexAccount account, SkydiveEngine? engine, string? model, string task,
+        Action validate, Func<CodexFrame, CancellationToken, Task> show, Action<string> status, CancellationToken stop)
     {
+        if ((engine == null) == (model == null) || model is { Length: 0 })
+            throw new CodexFailure("必须明确选择一种可用的连接模式。", CodexIssue.Protocol);
+        account.RequireWorkspace();
         if (PreviewExpired) throw new CodexFailure("窗口预览已过期，请刷新窗口并重新预览。");
-        if (InputUncertain || Testing || _slot is not { } slot || _grant is not { } grant || !ReferenceEquals(Preview, window) ||
+        if (InputUncertain || Testing || _slot == null || _grant is not { } grant || !ReferenceEquals(Preview, window) ||
             !ReferenceEquals(_bound, window) || string.IsNullOrWhiteSpace(task) || task.Length > 1000)
             throw new CodexFailure("请确认任务并重新预览所选窗口。");
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(stop, grant.Token);
@@ -171,9 +174,19 @@ internal sealed class CodexSessionCoordinator
         using var client = await CodexAppServerClient.StartAsync(ct);
         client.Rpc.SharingRevoked = grant.Token;
         Check();
-        using var backend = await SkydiveBackend.OpenAsync(client, account, ct);
+        if (engine != null)
+        {
+            using var backend = await SkydiveBackend.OpenAsync(client, account, ct);
+            Check();
+            await SkydiveLive.RunAsync(_slot, backend, engine, task, Check, token => client.RequireAccountAsync(account, token),
+                message => { Check(); status(message); }, ct);
+            Check();
+            return null;
+        }
+        var session = new CodexChannelSession(client, token => CaptureAsync(Check, show, token), Check,
+            message => { Check(); status(message); });
+        var proposal = await session.RunAsync(account, model!, task, ct);
         Check();
-        await SkydiveLive.RunAsync(slot, backend, engine, task, Check, status, ct);
-        Check();
+        return proposal;
     }
 }

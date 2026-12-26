@@ -54,9 +54,12 @@ public sealed class SkyDriveConfig
         value.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && value.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 &&
         value.IndexOfAny(new[] { '\\', '/', ':' }) < 0;
 
-    public string? ResolveModel(string modelOverride, IReadOnlyList<string> available)
+    public string? ResolveModel(string modelOverride, IReadOnlyList<string> available) => Resolve(modelOverride, DefaultModel, available);
+    public string? ResolveEngine(string engineOverride, IReadOnlyList<string> available) => Resolve(engineOverride, DefaultEngine, available);
+
+    private static string? Resolve(string selected, string fallback, IReadOnlyList<string> available)
     {
-        string id = modelOverride.Length == 0 ? DefaultModel : modelOverride;
+        string id = selected.Length == 0 ? fallback : selected;
         return id.Length == 0 ? available.FirstOrDefault() : available.Contains(id) ? id : null;
     }
 }

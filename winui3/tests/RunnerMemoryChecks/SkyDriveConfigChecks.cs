@@ -38,6 +38,18 @@ internal static class SkyDriveConfigChecks
                   restored.SkyDrive.ResolveModel(second.ModelOverride, models) == "other" &&
                   restored.SkyDrive.ResolveModel("missing", models) == null &&
                   restored.SkyDrive.ResolveModel("", new[] { "other" }) == null, "Unexpected model substitution");
+            string[] engines = ["assigned/low", "assigned/medium"];
+            Check(restored.SkyDrive.ResolveEngine("", engines) == "assigned/medium" &&
+                  restored.SkyDrive.ResolveEngine(second.EngineOverride, engines) == "assigned/low" &&
+                  restored.SkyDrive.ResolveEngine(second.ModelOverride, engines) == null &&
+                  restored.SkyDrive.ResolveEngine("", ["assigned/low"]) == null &&
+                  restored.SkyDrive.ResolveModel(second.EngineOverride, models) == null, "Unexpected engine substitution");
+            var edit = restored.SkyDrive.Copy();
+            edit.DefaultEngine = "";
+            edit.Profiles[1] = edit.Profiles[1] with { EngineOverride = "" };
+            Check(edit.ResolveEngine("", engines) == engines[0] && edit.DefaultModel == "vision" &&
+                  edit.Profiles[1].ModelOverride == "other" && restored.SkyDrive.Profiles[1].EngineOverride == "assigned/low",
+                  "Engine edit changed subscription preferences or original profile");
             var copy = restored.CloneWithTasks(Array.Empty<TaskConfig>());
             copy.SkyDrive.Profiles.RemoveAt(0);
             copy.SkyDrive.DefaultModel = "changed";
@@ -58,7 +70,9 @@ internal static class SkyDriveConfigChecks
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
             }
-            Check(manager.LoadExisting().SkyDrive.Profiles.SequenceEqual(sky.Profiles), "Failed save changed previous file");
+            var afterFailure = manager.LoadExisting().SkyDrive;
+            Check(afterFailure.Profiles.SequenceEqual(sky.Profiles) && afterFailure.DefaultEngine == sky.DefaultEngine &&
+                  afterFailure.DefaultModel == sky.DefaultModel, "Failed save changed previous file");
         }
         finally { root.Delete(recursive: true); }
         return Task.CompletedTask;

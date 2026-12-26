@@ -1,6 +1,6 @@
 # #48 · Skydive 专用实时连接（替换普通 Codex 推理）
 
-状态：已确认实施。与[已确认的自动键鼠](skydrive-automatic-input-plan.md)分开交付。设置页名称沿用 SkyDrive，服务名为 Skydive。不得让 Codex 普通模型代替 Skydive 控制窗口。
+状态：**历史记录，仅描述 dev.485，不再作为后续实施依据。** 后续只参考 `elreco/opendive`，见[连接路线与能力核对](skydive-engine-diagnostics-plan.md)。下文保留旧版来源、交付和验收边界，不表示旧引擎查询已修复。[本地自动键鼠](skydrive-automatic-input-plan.md)独立于在线模式。
 
 ## 原因与参考
 

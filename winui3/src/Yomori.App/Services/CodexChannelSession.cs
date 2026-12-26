@@ -23,7 +23,7 @@ internal sealed record CodexProposal(string Label, int? X = null, int? Y = null)
         if (point < 0 || point >= image || image is < 1 or > 1280 || client is < 1 or > 8192) throw Invalid();
         return (int)((2L * point + 1) * client / (2L * image));
     }
-    internal static CodexFailure Invalid() => new("动作无效、重复或已过期，本轮已停止。未发送键鼠操作。");
+    internal static CodexFailure Invalid() => new("动作无效、重复或已过期，本轮已停止。未发送键鼠操作。", CodexIssue.Protocol);
     internal static void Fields(JsonElement args, params string[] expected)
     {
         if (args.ValueKind != JsonValueKind.Object) throw Invalid();
@@ -74,13 +74,15 @@ internal sealed class CodexChannelSession(CodexAppServerClient client, Func<Canc
             Spec("handoff", "Stop and return the task to the user.", new { })];
     }
 
-    internal async Task<CodexProposal?> RunAsync(string account, string model, string task, CancellationToken stop)
+    internal async Task<CodexProposal?> RunAsync(CodexAccount account, string model, string task, CancellationToken stop)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
         deadline.CancelAfter(TimeSpan.FromSeconds(90));
         var ct = deadline.Token;
         var rpc = client.Rpc;
         string threadId = await client.OpenThreadAsync(account, model, Tools(), Instructions, ct);
+        await client.RequireAccountAsync(account, ct);
+        Check();
         var frame = await capture(ct);
         int number = 1, unchanged = 0;
         var calls = new HashSet<string>();
@@ -90,11 +92,12 @@ internal sealed class CodexChannelSession(CodexAppServerClient client, Func<Canc
             ct.ThrowIfCancellationRequested();
             validate();
         }
+        await client.RequireAccountAsync(account, ct);
         Check();
         frame.RequireFresh();
-        status("已授权，正在发送所选窗口的首帧…");
+        status("已授权，正在发送任务和第一张窗口图片…");
         var started = await rpc.RequestAsync("turn/start", new { threadId, input = new object[] {
-            new { type = "text", text = frame.Describe(number) + "\n" + task }, new { type = "image", url = frame.Url } } }, ct);
+            new { type = "text", text = frame.Describe(number) + "\n" + task }, new { type = "image", url = frame.Url } } }, ct, startingThread: threadId);
         var turnId = Text(started.GetProperty("turn"), "id");
         if (string.IsNullOrEmpty(turnId)) throw CodexProposal.Invalid();
         bool completed = false;
@@ -107,14 +110,14 @@ internal sealed class CodexChannelSession(CodexAppServerClient client, Func<Canc
                 Check();
                 var method = Text(evt, "method");
                 var p = evt.GetProperty("params");
-                if (method is "error" or "model/rerouted") throw new CodexFailure("模型调用失败或模型发生切换，已停止。");
+                if (method is "error" or "model/rerouted") throw new CodexFailure("模型调用失败或模型发生切换，已停止。", CodexIssue.Interrupted);
                 if (Text(p, "threadId") != threadId) throw CodexProposal.Invalid();
                 if (method == "turn/completed")
                 {
                     var turn = p.GetProperty("turn");
-                    if (Text(turn, "id") != turnId || Text(turn, "status") != "completed") throw new CodexFailure("本轮未完成，请检查账户和额度。");
+                    if (Text(turn, "id") != turnId || Text(turn, "status") != "completed") throw new CodexFailure("本轮未完成，请检查账号和额度。", CodexIssue.Interrupted);
                     completed = true;
-                    status(answer ?? "本轮结束，未收到文字回复。");
+                    status(answer == null ? "本轮结束，未收到文字回复。" : "模型回复（未执行键鼠）：" + answer);
                     return null;
                 }
                 if (Text(p, "turnId") != turnId) throw CodexProposal.Invalid();
@@ -136,6 +139,7 @@ internal sealed class CodexChannelSession(CodexAppServerClient client, Func<Canc
                         status("已交还给你，本轮停止。" + answer);
                         return null;
                     case "act_on_channel":
+                        frame.RequireFresh();
                         var proposal = CodexProposal.Parse(args, number, frame);
                         Check();
                         status("仅预览，未发送输入：" + proposal.Label);
@@ -144,13 +148,15 @@ internal sealed class CodexChannelSession(CodexAppServerClient client, Func<Canc
                         CodexProposal.Fields(args);
                         await Task.Delay(400, ct);
                         Check();
-                        if (await client.AccountAsync(ct) != account) throw new CodexFailure("账户已变化，停止共享。");
+                        await client.RequireAccountAsync(account, ct);
                         var next = await capture(ct);
+                        await client.RequireAccountAsync(account, ct);
                         Check();
                         next.RequireFresh();
                         bool same = frame.Png == next.Png;
                         if (same && ++unchanged >= 2) throw new CodexFailure("画面连续未变化，已停止共享。");
-                        if (!same) { unchanged = 0; frame = next; number++; }
+                        if (!same) { unchanged = 0; number++; }
+                        frame = next;
                         var items = new List<object> { new { type = "inputText", text = same ? "Unchanged. " + frame.Describe(number) : frame.Describe(number) } };
                         if (!same) items.Add(new { type = "inputImage", imageUrl = frame.Url });
                         status($"正在观察第 {number} 张画面…");
