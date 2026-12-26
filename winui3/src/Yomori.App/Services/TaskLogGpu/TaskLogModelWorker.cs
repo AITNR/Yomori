@@ -48,6 +48,7 @@ internal static class TaskLogModelWorker
                 "minimind3-q4_0" => new MiniMindTaskLogRuntime(TaskLogModelPackage.DirectoryPath),
                 "vulkan-int8" => new VulkanInt8TaskLogRuntime(TaskLogModelPackage.DirectoryPath),
                 "miniyuanyuan-15f-vulkan" => new MiniYuanYuanTaskLogRuntime(TaskLogModelPackage.DirectoryPath),
+                "miniyuanyuan-16e-vulkan" => new MiniYuanYuanTaskLogRuntime(TaskLogModelPackage.DirectoryPath),
                 _ => throw new InvalidDataException("Unsupported backend."),
             };
             stage = "log-model.worker-smoke";

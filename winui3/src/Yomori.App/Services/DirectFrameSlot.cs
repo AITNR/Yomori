@@ -25,6 +25,8 @@ internal sealed class DirectFrameSlot : IDisposable
     private readonly SafeFileHandle _inputHandle;
     private readonly SafeFileHandle? _outputHandle;
     private readonly bool _buffered;
+    private readonly Texture2DDescription _description;
+    private ID3D11Texture2D? _publishingTexture;
     private readonly string _channel;
     private readonly IntPtr _pixels;
     private readonly int _width, _height;
@@ -38,10 +40,11 @@ internal sealed class DirectFrameSlot : IDisposable
     internal DirectFrameSlot(long luid, int width, int height, string user, string format, int[]? crop, string channel, bool video = false)
     {
         _channel = channel;
-        bool buffered = format == "buffered-d3d11";
+        bool publisher = format == "publisher-d3d11";
+        bool buffered = publisher || format == "buffered-d3d11";
         Layout = DirectFrameLayout.Create(width, height, buffered ? "d3d11" : format, crop);
         _buffered = buffered;
-        if (buffered) Layout = Layout with { Budget = checked(4L * width * height) };
+        if (buffered) Layout = Layout with { Budget = publisher ? 0 : checked(4L * width * height) };
         (_width, _height) = (Layout.Width, Layout.Height);
         if (width != _width || height != _height)
             _sourceBox = new Vortice.Mathematics.Box(Layout.X, Layout.Y, 0, Layout.X + _width, Layout.Y + _height, 1);
@@ -61,6 +64,15 @@ internal sealed class DirectFrameSlot : IDisposable
                 Usage = ResourceUsage.Default, BindFlags = BindFlags.ShaderResource,
                 MiscFlags = ResourceOptionFlags.SharedNTHandle | ResourceOptionFlags.SharedKeyedMutex,
             };
+            _description = desc;
+            if (publisher)
+            {
+                // The publishing run owns its inputs. Reservation alone has no input textures.
+                _output = _input = null!;
+                _writer = null!;
+                _inputHandle = null!;
+                return;
+            }
             stage = "frame-slot.create-input-texture";
             _input = _device.CreateTexture2D(desc);
             stage = "frame-slot.query-input-mutex";
@@ -154,7 +166,7 @@ internal sealed class DirectFrameSlot : IDisposable
 
     internal FrameTimings? Timings { get; set; }
 
-    private unsafe void Transfer(string stage, IDXGIKeyedMutex mutex, ulong from, ulong to, Action action, uint timeout = 250)
+    private unsafe bool Transfer(string stage, IDXGIKeyedMutex mutex, ulong from, ulong to, Action action, uint timeout = 250)
     {
         var obj = mutex.NativePointer;
         var table = *(IntPtr**)obj;
@@ -165,6 +177,7 @@ internal sealed class DirectFrameSlot : IDisposable
         int acquired;
         using (new FrameTimings.Span(_buffered ? null : Timings, FrameTimings.Stage.Mutex))
             acquired = acquire(obj, from, timeout);
+        if (timeout == 0 && acquired == 258) return false; // WAIT_TIMEOUT, no ownership transfer
         if (acquired != 0)
         {
             FailureLog.Write(stage + ".acquire", correlation: _channel, code: acquired);
@@ -186,6 +199,7 @@ internal sealed class DirectFrameSlot : IDisposable
                 if (completed) throw new COMException("无法归还显存槽", released);
             }
         }
+        return true;
     }
 
     private int _publishingThread;
@@ -210,12 +224,14 @@ internal sealed class DirectFrameSlot : IDisposable
         private readonly SafeFileHandle[] _handles = new SafeFileHandle[2];
         private readonly string[] _names = new string[2];
         private long _bytes;
+        private readonly bool _inputs;
 
-        internal BufferedPair(DirectFrameSlot owner)
+        internal BufferedPair(DirectFrameSlot owner, string? producerSid = null)
         {
             if (!owner._buffered) throw new InvalidOperationException();
             _owner = owner;
-            _bytes = checked(2 * owner.Layout.Budget);
+            _inputs = producerSid != null;
+            _bytes = checked(8L * owner._width * owner._height);
             var total = Interlocked.Add(ref _reserved, _bytes);
             var stage = "frame-slot.reserve-reader-pair";
             try
@@ -225,13 +241,13 @@ internal sealed class DirectFrameSlot : IDisposable
                 using var me = WindowsIdentity.GetCurrent();
                 for (int i = 0; i < 2; i++)
                 {
-                    _names[i] = @"Local\YomoriRead_" + Guid.NewGuid().ToString("N");
+                    _names[i] = (_inputs ? @"Global\YomoriFrame_" : @"Local\YomoriRead_") + Guid.NewGuid().ToString("N");
                     stage = "frame-slot.create-pair-texture";
-                    _textures[i] = owner._device.CreateTexture2D(owner._input.Description);
+                    _textures[i] = owner._device.CreateTexture2D(owner._description);
                     stage = "frame-slot.query-pair-mutex";
                     _mutexes[i] = _textures[i].QueryInterface<IDXGIKeyedMutex>();
                     stage = "frame-slot.share-pair-texture";
-                    _handles[i] = owner.Share(_textures[i], _names[i], me.User?.Value, true);
+                    _handles[i] = owner.Share(_textures[i], _names[i], producerSid ?? me.User?.Value, !_inputs);
                 }
             }
             catch (Exception error)
@@ -243,14 +259,25 @@ internal sealed class DirectFrameSlot : IDisposable
         }
 
         internal string Resource(int index) => _names[index];
-        internal void Copy(int index, bool reclaim)
+        internal void Consume(int index, Action publish)
         {
-            if (_owner._publishingThread != Environment.CurrentManagedThreadId) throw new InvalidOperationException();
-            _owner.Transfer("frame-slot.copy-to-pair", _mutexes[index], reclaim ? 1UL : 0UL, 1, () =>
+            if (!_inputs) throw new InvalidOperationException();
+            _owner.Transfer("frame-slot.consume-video", _mutexes[index], 1, 0, () =>
             {
-                _owner._context.CopyResource(_textures[index], _owner._input);
+                _owner._publishingThread = Environment.CurrentManagedThreadId;
+                _owner._publishingTexture = _textures[index];
+                try { publish(); }
+                finally { _owner._publishingTexture = null; _owner._publishingThread = 0; }
+            });
+        }
+        internal bool Copy(int index, bool reclaim, bool video)
+        {
+            if (_inputs || _owner._publishingThread != Environment.CurrentManagedThreadId) throw new InvalidOperationException();
+            return _owner.Transfer("frame-slot.copy-to-pair", _mutexes[index], reclaim ? 1UL : 0UL, 1, () =>
+            {
+                _owner._context.CopyResource(_textures[index], _owner._publishingTexture ?? _owner._input);
                 _owner._context.Flush();
-            }, 5);
+            }, video ? 0u : 5u);
         }
 
         internal void Returned(int index) => _owner.Transfer("frame-slot.return-pair", _mutexes[index], 0, 0, static () => { });

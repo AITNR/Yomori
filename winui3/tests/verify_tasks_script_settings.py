@@ -824,7 +824,7 @@ def test_task_workspace_navigation_and_events() -> None:
     require("_document.Library" in old_channels and "CalendarTaskBlockedReason(" in old_channels,
             "restored page must schedule tasks from the new task library")
     for token in ("CalendarModeSwitch", "SlotStrip", "OnAddSlot", "OnEditSlot",
-                  "ImportNotice", "OnImportLegacy", "OnAddWait", "OnFinish", "OnEditEntry"):
+                  "ImportNotice", "OnImportLegacy", "OnAddWait", "OnFinish", "OnEntryNameClick", "OnEntryEnabledToggled"):
         require(token in old_xaml_text, f"restored page lacks V2 plan control or entry: {token}")
     for token in ("OnCalendarModeToggled", "SetMode(active)", "WaitSeconds", "WaitTiming",
                   "SelectedSlot(", "ApplySelectedSlot(", "ApplySlots("):
@@ -864,10 +864,8 @@ def test_task_workspace_navigation_and_events() -> None:
                   "连接前等待不在启用首项"):
         require(token in old_channels, f"before-connect wait placement guard missing `{token}`")
     for token in ("IsFirstEnabledEntry(currentEntries, targetIndex)", "连接前等待位置无效",
-                  "enabled.IsOn", "连接前等待必须启用并位于通道队列首项"):
-        require(token in old_plan, f"wait editor must reject ineffective before-connect placement: `{token}`")
-    for token in ("InvalidBeforeConnectWaitCount(proposed)", "连接前等待将会失效"):
-        require(token in old_plan, f"entry toggle must not silently invalidate before-connect waits: `{token}`")
+                  "if (waitEnabled && waitTiming == WaitTimings.BeforeConnect)", "existing?.Enabled ?? true"):
+        require(token in old_plan, f"wait editor must preserve disabled entries and guard re-enabling: {token}")
     require("daily-plan.restore-rollback" in old_page and "_editor.Undo();" in old_page and
             "原草稿已保留，请稍后重试或重新读取" in old_page,
             "restore-inheritance save failure must roll back and keep the prior draft editable")
@@ -933,7 +931,7 @@ def test_restored_orchestration_draft_guards() -> None:
     require_in_order(
         leave,
         "DialogHelper.ShowMessageAsync(",
-        '"继续编辑", "保存", "放弃"',
+        '"继续编辑", CanSave ? "保存" : null, "放弃"',
         "if (result == ContentDialogResult.Primary)",
         "if (_conflict) return false;",
         "return await SaveAsync();",
@@ -1196,6 +1194,38 @@ def test_header_auto_connect_policy() -> None:
             "manual calendar startup must not repair or log off accounts")
 
 
+def test_calendar_entry_switches_and_scope_menu() -> None:
+    board = read_text(VIEWS / "DailyOrchestrationPage.xaml.cs")
+    channels = read_text(VIEWS / "DailyOrchestrationPage.Channels.cs")
+    plan = read_text(VIEWS / "DailyOrchestrationPage.Plan.cs")
+    xml = read_text(VIEWS / "DailyOrchestrationPage.xaml")
+    row = xml.split('x:Key="ScriptLine"', 1)[1].split("</DataTemplate>", 1)[0]
+    for token in ('Toggled="OnEntryEnabledToggled"', 'Click="OnEntryNameClick"', 'Click="OnRemove"',
+                  'PointerPressed="OnGripPressed"', 'IsOn="{x:Bind EntryEnabled, Mode=OneWay}"',
+                  'AutomationProperties.AutomationId="{x:Bind ToggleId}"'):
+        require(token in row, f"missing independent row control: {token}")
+    require(not any(t in row for t in ("OnMoveUp", "OnMoveDown", "OnEditEntry")), "removed buttons stay removed")
+    require_in_order(method_code(channels, "OnEntryEnabledToggled"), "!Editable || _busy", "IsCurrentEntry",
+                     "CanSetEnabled", "Edit(", "EntryMatches", "entry.Enabled = next", "RenderPlanBar",
+                     where="validate before editing the current row")
+    require("BindingAsync(row.Id, row.Channel)" in plan and "EditWaitAsync(row.Channel" in plan,
+            "name targets wait settings or channel environment")
+    require("仅等待" in board and "全部停用，本时段跳过" in channels, "separate configured and enabled counts")
+    window = read_text(VIEWS / "MainWindow.xaml.cs")
+    opening = method_code(window, "OnCurrentChannelFlyoutOpening")
+    require_in_order(opening, "VM.ChannelScopes.Where", "enabledScopeIds = scopes.Select", "PlanScope.Date",
+                     '"date-orchestration"', "PlanScope.Weekly", '"weekly-orchestration"', "PlanScope.Daily",
+                     'RouteForRule("daily")', "foreach (var scope in scopes)", "EnumerateChannelMenuEntries()",
+                     where="three independent modes before channel and screen groups")
+    menu = method_code(window, "AddCalendarScopeChoice")
+    require_in_order(menu, "CurrentChannelFlyout.Hide()", "ReferenceEquals", "_headerStarting",
+                     "SwitchScopeFromHeaderAsync(scope)", "NavigateTo(route)", where="switch actual current page")
+    require("BeginSwitchCurrentChannelScope" not in menu and "StartToday" not in menu and "SwitchTo(scope, _day)" in board,
+            "selection changes neither task scope, calendar mode nor current dispatch")
+    require("if (IsLoaded) App.MainWindow?.RefreshPlannerHeader(this);" in board and
+            "ReferenceEquals(ContentFrame?.Content, page)" in window, "synchronize title only from displayed planner")
+
+
 def test_plan_header_and_flyout() -> None:
     window = read_text(VIEWS / "MainWindow.xaml.cs")
     guard = read_text(VIEWS / "MainWindow.ScriptSettings.cs")
@@ -1253,6 +1283,7 @@ def test_calendar_motion_matches_legacy_and_keeps_drag_transactional() -> None:
 
 
 TESTS = (
+    ("calendar row switches and scope menu", test_calendar_entry_switches_and_scope_menu),
     ("calendar motion parity and transactional drag", test_calendar_motion_matches_legacy_and_keeps_drag_transactional),
     ("direct header start guards drafts, revision and intent", test_header_calendar_start),
     ("header auto-connect policy and claimed dispatch", test_header_auto_connect_policy),

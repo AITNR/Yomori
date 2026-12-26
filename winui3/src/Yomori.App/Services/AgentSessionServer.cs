@@ -721,9 +721,49 @@ public sealed partial class AgentSessionServer : IDisposable
         _session is { IsFresh: true } session && session.Generation == generation
             ? Volatile.Read(ref session.WindowInputStopEpoch) : null;
 
+    internal int? VideoEpoch(string generation) =>
+        _session is { IsFresh: true } session && session.Generation == generation
+            ? Volatile.Read(ref session.WindowVideoStopEpoch) : null;
+
     internal void RevokeCaptures()
     {
-        if (_session is { } session) Interlocked.Increment(ref session.WindowInputStopEpoch);
+        if (_session is not { } session) return;
+        Interlocked.Increment(ref session.WindowVideoStopEpoch);
+        Interlocked.Increment(ref session.WindowInputStopEpoch);
+    }
+
+    // Only the verified read-only publisher bypasses WindowCaptureGate. No per-frame RPC.
+    internal async Task StartWindowVideoAsync(string generation, int epoch, string exe,
+        string binding, string first, string second, int width, int height, CancellationToken cancellation)
+    {
+        bool Current() => VideoEpoch(generation) == epoch;
+        if (!Current()) throw new InvalidOperationException("视频源已停止");
+        var call = new McpCallFrame { Op = "gpu_video_start_v1", ProcessExe = exe, Key = binding, Text = first + "|" + second,
+            Width = width, Height = height };
+        var reply = await CallMcpAsync(generation, call, TimeSpan.FromSeconds(4), cancellation, Current).ConfigureAwait(false);
+        cancellation.ThrowIfCancellationRequested();
+        if (!Current() || !reply.Ok || reply.Data != "window_publisher_v1" || reply.WindowBinding != null || reply.FrameSeq != 0)
+            throw new InvalidOperationException("窗口视频发布未就绪，请更新代理并重连");
+    }
+
+    internal async Task StopWindowVideoAsync(string generation, string exe, string binding, string slot)
+    {
+        if (!IsCurrentGeneration(generation)) return;
+        var call = new McpCallFrame { Op = "gpu_video_stop", ProcessExe = exe, Key = binding, Text = slot };
+        var reply = await CallMcpAsync(generation, call, TimeSpan.FromSeconds(1), CancellationToken.None,
+            () => IsCurrentGeneration(generation)).ConfigureAwait(false);
+        if (!reply.Ok || reply.Data != "stopped")
+            throw new InvalidOperationException("无法确认只读视频采集已停止");
+    }
+
+    internal async Task ReleaseWindowVideoAsync(string generation, string exe, string binding)
+    {
+        if (!IsCurrentGeneration(generation)) return;
+        var call = new McpCallFrame { Op = "gpu_video_release", ProcessExe = exe, Key = binding };
+        var reply = await CallMcpAsync(generation, call, TimeSpan.FromSeconds(1), CancellationToken.None,
+            () => IsCurrentGeneration(generation)).ConfigureAwait(false);
+        if (!reply.Ok || reply.Data != "released")
+            throw new InvalidOperationException("无法确认只读视频绑定已释放");
     }
 
     internal sealed class CaptureUnconfirmedException : InvalidOperationException { }
@@ -814,7 +854,10 @@ public sealed partial class AgentSessionServer : IDisposable
                 throw Reject("agent-server.gpu-validation-retired", "取帧已取消或代理已换代");
             if (confirm) session.V2Binding = call.Op == "gpu_v2_confirm" ? reply.WindowBinding : null;
             if (call.Op == "gpu_v2_info") session.V2Available = true;
-            return (reply, session.Generation, epoch);
+            // The probe is serialized with activation. Its control epoch guards the
+            // RPC above; only a continuous source lives in the video epoch domain.
+            return (reply, session.Generation, call.Op == "gpu_video_info"
+                ? Volatile.Read(ref session.WindowVideoStopEpoch) : epoch);
         }
         finally { session.WindowCaptureGate.Release(); }
 
@@ -868,6 +911,7 @@ public sealed partial class AgentSessionServer : IDisposable
         var stop = call.Op == "window_input_stop";
         if (stop)
         {
+            Interlocked.Increment(ref session.WindowVideoStopEpoch);
             Interlocked.Increment(ref session.WindowInputStopEpoch);
             session.LastRelease = null;
             session.LastMove = null;
@@ -1160,6 +1204,7 @@ public sealed partial class AgentSessionServer : IDisposable
         public volatile string? V2Binding;
         public volatile bool ActivationInFlight;
         public int WindowInputStopEpoch;
+        public int WindowVideoStopEpoch;
         public AgentFrameReader Reader { get; }
         public ConcurrentDictionary<string, TaskCompletionSource<McpReplyFrame>> PendingMcp { get; } = new(StringComparer.Ordinal);
         public string Version { get; }

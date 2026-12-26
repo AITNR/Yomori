@@ -11,23 +11,23 @@ using Windows.System;
 using Yomori.Helpers;
 using Yomori.Models;
 using Yomori.ViewModels;
+using Yomori.Services;
+using static Yomori.Models.CalendarEntryRules;
 using Yomori.Views.Controls;
 
 namespace Yomori.Views;
 
 public sealed record PlanScriptRow(string Channel, string Id, int EntryIndex, int Total, string Name, string? Project,
-    string? Path, string Reason, Visibility Actions, bool IsWait = false, bool Disabled = false)
+    string? Path, string Reason, Visibility Actions, string Rule, string Slot, bool EntryEnabled, bool CanToggle,
+    string ChannelName, bool CanEditName, int WaitSeconds, string WaitTiming, bool IsWait = false, bool Disabled = false)
 {
     public object Row => this;
     public override string ToString() => Name;
     public string Number => (EntryIndex + 1).ToString("00");
-    public bool CanMoveUp => EntryIndex > 0;
-    public bool CanMoveDown => EntryIndex + 1 < Total;
-    public string UpId => "BoardUp-" + (Channel.Length == 0 ? "local" : Channel) + "-" + EntryIndex + "-" + Id;
-    public string UpLabel => "上移 " + Name;
-    public string DownLabel => "下移 " + Name;
+    public string ToggleId => $"BoardEntry-{Rule}-{Slot}-{(Channel.Length == 0 ? "local" : Channel)}-{EntryIndex}";
+    public string ToggleLabel => $"{ChannelName}第 {EntryIndex + 1} 项 {Name}，参与本时段执行";
     public string RemoveLabel => (IsWait ? "移除等待 " : "移除 ") + Name;
-    public string EditLabel => (IsWait ? "编辑等待 " : "编辑 ") + Name;
+    public string EditLabel => IsWait ? $"修改{Name}的时长和时机" : $"设置{Name}在此通道的环境覆盖（影响其他日期）";
     public Visibility Warning => Reason.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
     public Visibility ScriptIconVisibility => IsWait ? Visibility.Collapsed : Visibility.Visible;
     public Visibility WaitIconVisibility => IsWait ? Visibility.Visible : Visibility.Collapsed;
@@ -87,7 +87,8 @@ public sealed partial class DailyOrchestrationPage
     private Dictionary<string, TaskConfig> _scripts = new(Ids);
     private Dictionary<string, TaskDefinition> _definitions = new(Ids);
     private readonly Dictionary<string, string> _channels = new(Ids);
-    private (string Channel, int Index)? _focus;
+    private (string Channel, int Index, string Control)? _focus;
+    private bool _restoringEntryToggle;
 
     private string ChannelName(string id)
     {
@@ -141,7 +142,7 @@ public sealed partial class DailyOrchestrationPage
             return "脚本已移除或配置缺失";
         if (definition.Archived) return "脚本已归档";
         var reasons = new List<string>();
-        if (!queueEnabled) reasons.Add("通道队列已停用");
+        if (!queueEnabled) reasons.Add("通道已关闭，保留各项设置");
         if (!entry.Enabled) reasons.Add("已停用，本次执行将跳过");
         if (!History)
         {
@@ -153,41 +154,15 @@ public sealed partial class DailyOrchestrationPage
 
     private static bool EntryMatches(CalendarEntry entry, PlanScriptRow row) =>
         row.IsWait
-            ? string.IsNullOrWhiteSpace(entry.TaskId)
+            ? string.IsNullOrWhiteSpace(entry.TaskId) && entry.WaitSeconds == row.WaitSeconds &&
+              string.Equals(entry.WaitTiming, row.WaitTiming, StringComparison.Ordinal)
             : Ids.Equals((entry.TaskId ?? string.Empty).Trim(), row.Id);
 
-    private static bool IsBeforeConnectWait(CalendarEntry entry) =>
-        string.IsNullOrWhiteSpace(entry.TaskId) && WaitTimings.IsBeforeConnect(entry.WaitTiming);
-
-    private static bool IsFirstEnabledEntry(IReadOnlyList<CalendarEntry> entries, int index)
-    {
-        if (index < 0 || index > entries.Count) return false;
-        for (var i = 0; i < entries.Count; i++)
-        {
-            if (i == index) return true;
-            var entry = entries[i];
-            if (entry is not null && entry.Enabled) return false;
-        }
-        return index == entries.Count;
-    }
-
-    private static int InvalidBeforeConnectWaitCount(IEnumerable<CalendarEntry> entries)
-    {
-        var invalid = 0;
-        var firstEnabledSeen = false;
-        foreach (var entry in entries)
-        {
-            if (entry is null || !entry.Enabled) continue;
-            if (!firstEnabledSeen)
-            {
-                firstEnabledSeen = true;
-                if (IsBeforeConnectWait(entry) && Math.Clamp(entry.WaitSeconds, 0, 3600) <= 0) invalid++;
-                continue;
-            }
-            if (IsBeforeConnectWait(entry)) invalid++;
-        }
-        return invalid;
-    }
+    private bool IsCurrentEntry(PlanScriptRow row) =>
+        RuleKey == row.Rule && SelectedSlot() is { } slot && slot.Id == row.Slot &&
+        _rows.Any(channel => Ids.Equals(channel.Id, row.Channel) && LiveRow(channel, row)) &&
+        FindQueue(slot, row.Channel)?.Entries?.ElementAtOrDefault(row.EntryIndex) is { } entry &&
+        EntryMatches(entry, row) && entry.Enabled == row.EntryEnabled;
 
     private void BuildChannels()
     {
@@ -224,7 +199,7 @@ public sealed partial class DailyOrchestrationPage
                 var seconds = Math.Clamp(entry.WaitSeconds, 0, 3600);
                 var timing = WaitTimings.Label(entry.WaitTiming);
                 var waitName = $"等待 {seconds} 秒";
-                var reason = timing + (enabled ? string.Empty : "；通道队列已停用") +
+                var reason = timing + (enabled ? string.Empty : "；通道已关闭，保留各项设置") +
                     (entry.Enabled ? string.Empty : "；已停用，本次执行将跳过");
                 if (enabled && entry.Enabled && WaitTimings.IsBeforeConnect(entry.WaitTiming))
                 {
@@ -233,7 +208,8 @@ public sealed partial class DailyOrchestrationPage
                         reason += "；连接前等待不在启用首项，本次会按队列内等待";
                 }
                 scripts.Add(new PlanScriptRow(id, "wait:" + n.ToString(CultureInfo.InvariantCulture), n, entries.Count,
-                    waitName, null, null, reason, Show(Editable), IsWait: true, Disabled: disabled));
+                    waitName, null, null, reason, Show(Editable), RuleKey, slot!.Id, entry.Enabled,
+                    Editable && known, ChannelName(id), Editable && known, entry.WaitSeconds, entry.WaitTiming, IsWait: true, Disabled: disabled));
                 continue;
             }
             var taskId = entry.TaskId.Trim();
@@ -242,8 +218,9 @@ public sealed partial class DailyOrchestrationPage
             var scriptName = definition is not null ? DisplayName(definition) : "已移除的脚本";
             var itemReason = TaskReason(taskId, entry, id, task, enabled) ?? string.Empty;
             scripts.Add(new PlanScriptRow(id, taskId, n, entries.Count, scriptName,
-                task?.ScriptProjectId, task?.ScriptPath, itemReason, Show(Editable),
-                IsWait: false, Disabled: disabled));
+                task?.ScriptProjectId, task?.ScriptPath, itemReason, Show(Editable), RuleKey, slot!.Id, entry.Enabled,
+                Editable && known, ChannelName(id), Editable && known && task is not null,
+                entry.WaitSeconds, entry.WaitTiming, IsWait: false, Disabled: disabled));
         }
 
         var available = CandidateDefinitions(id).Count;
@@ -260,7 +237,8 @@ public sealed partial class DailyOrchestrationPage
                     (suspendedRows > 0 ? $"（{suspendedRows} 停用）" : string.Empty);
             if (enabled && !History && known)
             {
-                if (scripts.Count == 0) summary += "   ·   没有脚本时将跳过";
+                if (scripts.Count > 0 && activeRows == 0) summary = "全部停用，本时段跳过 · " + summary;
+                else if (scripts.Count == 0) summary += "   ·   没有脚本时将跳过";
                 else if (blocked != null) summary = blocked + "   ·   " + summary;
             }
             return summary;
@@ -292,26 +270,16 @@ public sealed partial class DailyOrchestrationPage
     {
         if (!Editable || _editor is null) return false;
         CancelDrag();
-        var changed = false;
-        var createdQueue = false;
-        ApplySelectedSlot(slot =>
+        return ApplySelectedSlot(slot =>
         {
             var queue = FindQueue(slot, id);
-            if (queue is null)
-            {
-                if (!createQueue) return;
-                queue = new CalendarQueue
-                {
-                    ChannelId = id,
-                    Enabled = true,
-                    Finish = SessionFinishModes.Keep,
-                };
-                slot.Queues.Add(queue);
-                createdQueue = true;
-            }
-            changed = change(queue) || createdQueue;
-        }, createIfMissing: createQueue, render: false);
-        return changed;
+            if (queue is not null) return change(queue);
+            if (!createQueue) return false;
+            queue = new CalendarQueue { ChannelId = id, Enabled = true, Finish = SessionFinishModes.Keep };
+            slot.Queues.Add(queue);
+            change(queue);
+            return true;
+        }, createIfMissing: createQueue);
     }
 
     private void Undo()
@@ -378,6 +346,61 @@ public sealed partial class DailyOrchestrationPage
         }
         Notice.IsOpen = false;
         RefreshChannel(id);
+        RenderPlanBar(CurrentSlots());
+        RefreshStrip();
+        UpdateFooter();
+        UpdateImportNotice();
+    }
+
+    private void OnEntryEnabledToggled(object sender, RoutedEventArgs e)
+    {
+        if (_restoringEntryToggle || sender is not ToggleSwitch { IsLoaded: true, Tag: PlanScriptRow row } toggle)
+            return;
+        var next = toggle.IsOn;
+        if (next == row.EntryEnabled) return; // initial binding/recycling
+        void Restore()
+        {
+            _restoringEntryToggle = true;
+            try
+            {
+                // A stale/recycled visual may still be finishing its event after the card was replaced.
+                // Never infer the live item from an index shared by two adjacent waits.
+                var bound = toggle.Tag as PlanScriptRow;
+                toggle.IsOn = bound?.EntryEnabled ?? false;
+            }
+            finally { _restoringEntryToggle = false; }
+        }
+        if (!Editable || _busy || !row.CanToggle || !IsCurrentEntry(row)) { Restore(); return; }
+        var entries = FindQueue(SelectedSlot(), row.Channel)!.Entries;
+        if (!CanSetEnabled(entries, row.EntryIndex, next))
+        {
+            Restore();
+            Inform("连接前等待无效", "连接前等待必须是首个启用项，时长为 1～3600 秒。请把它拖到最前面，或点等待名称改为连接后。");
+            return;
+        }
+        try
+        {
+            var changed = Edit(row.Channel, queue =>
+            {
+                if (!IsCurrentEntry(row) || queue.Entries.ElementAtOrDefault(row.EntryIndex) is not { } entry ||
+                    !EntryMatches(entry, row) || entry.Enabled != row.EntryEnabled ||
+                    !CanSetEnabled(queue.Entries, row.EntryIndex, next)) return false;
+                entry.Enabled = next;
+                return true;
+            }, createQueue: false);
+            if (!changed) { Restore(); return; }
+        }
+        catch (Exception error)
+        {
+            Restore();
+            FailureLog.Write("daily-plan.entry-toggle", error);
+            Inform("未能修改任务开关", error.Message);
+            return;
+        }
+        if (toggle.FocusState != FocusState.Unfocused) _focus = (row.Channel, row.EntryIndex, "toggle");
+        Notice.IsOpen = false;
+        RefreshChannel(row.Channel);
+        RenderPlanBar(CurrentSlots());
         RefreshStrip();
         UpdateFooter();
         UpdateImportNotice();
@@ -497,6 +520,7 @@ public sealed partial class DailyOrchestrationPage
             }
             Notice.IsOpen = false;
             RefreshChannel(id);
+            RenderPlanBar(CurrentSlots());
             RefreshStrip();
             UpdateFooter();
             UpdateImportNotice();
@@ -505,7 +529,7 @@ public sealed partial class DailyOrchestrationPage
 
     private void OnRemove(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: PlanScriptRow row }) return;
+        if (_busy || !Editable || sender is not Button { Tag: PlanScriptRow row } || !IsCurrentEntry(row)) return;
         var changed = Edit(row.Channel, queue =>
         {
             if (row.EntryIndex < 0 || row.EntryIndex >= queue.Entries.Count) return false;
@@ -517,13 +541,11 @@ public sealed partial class DailyOrchestrationPage
         if (!changed) return;
         Notice.IsOpen = false;
         RefreshChannel(row.Channel);
+        RenderPlanBar(CurrentSlots());
         RefreshStrip();
         UpdateFooter();
         UpdateImportNotice();
     }
-
-    private void OnMoveUp(object sender, RoutedEventArgs e) => Move((FrameworkElement)sender, -1);
-    private void OnMoveDown(object sender, RoutedEventArgs e) => Move((FrameworkElement)sender, 1);
 
     private void OnRowKey(object sender, KeyRoutedEventArgs e)
     {
@@ -535,22 +557,23 @@ public sealed partial class DailyOrchestrationPage
     private void Move(FrameworkElement element, int offset)
     {
         if (element.Tag is not PlanScriptRow row || !Editable || _busy) return;
-        CommitDragMove(row, row.EntryIndex + offset);
+        var focused = FocusManager.GetFocusedElement(XamlRoot);
+        var kind = focused is ToggleSwitch ? "toggle" : focused is Button { Name: "RemoveEntryButton" } ? "remove" : "name";
+        CommitDragMove(row, row.EntryIndex + offset, kind);
     }
 
-    private void OnUpLoaded(object sender, RoutedEventArgs e)
+    private void OnEntryControlLoaded(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: PlanScriptRow row } up ||
-            _focus is not { } focus || !Ids.Equals(row.Channel, focus.Channel) ||
-            row.EntryIndex != focus.Index) return;
+        if (sender is not Control { Tag: PlanScriptRow row, IsEnabled: true } control ||
+            _focus is not { } focus || !Ids.Equals(row.Channel, focus.Channel) || row.EntryIndex != focus.Index ||
+            (control is ToggleSwitch ? "toggle" : control.Name == "RemoveEntryButton" ? "remove" : "name") != focus.Control)
+            return;
         _focus = null;
-        if (up.IsEnabled) up.Focus(FocusState.Keyboard);
-        else if (up.Parent is StackPanel actions && actions.Children.Count > 1 && actions.Children[1] is Button down)
-            down.Focus(FocusState.Keyboard);
+        control.Focus(FocusState.Keyboard);
     }
 
     // 仅在拖放完成且目标已复核后，由动效层调用；所有排期约束留在原编辑事务。
-    private void CommitDragMove(PlanScriptRow from, int destination)
+    private void CommitDragMove(PlanScriptRow from, int destination, string focusControl = "toggle")
     {
         if (!Editable || _busy || from.EntryIndex < 0 || destination == from.EntryIndex ||
             !_rows.Any(channel => Ids.Equals(channel.Id, from.Channel) && LiveRow(channel, from))) return;
@@ -575,7 +598,7 @@ public sealed partial class DailyOrchestrationPage
             var moving = entries[from.EntryIndex];
             entries.RemoveAt(from.EntryIndex);
             entries.Insert(destination, moving);
-            _focus = (from.Channel, destination);
+            _focus = (from.Channel, destination, focusControl);
             return true;
         }, createQueue: false);
         if (!changed) return;

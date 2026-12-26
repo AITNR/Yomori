@@ -42,6 +42,8 @@ public sealed class AppConfig : ObservableObject
     private bool _useTaskLogModel;
     private bool _useTaskLogModelForErrors;
     private bool _mcpEnabled;
+    private bool _mcpWindowVideoEnabled;
+    private int _mcpWindowVideoFps = 30;
     private int _mcpPort = 23100;
     private int _externalLogKeepFiles = ExternalLogDefaults.KeepFiles;
     private int _eventLineLimit = ExternalLogDefaults.EventLineLimit;
@@ -169,6 +171,20 @@ public sealed class AppConfig : ObservableObject
     {
         get => _showEmbeddedRdpFps;
         set => SetProperty(ref _showEmbeddedRdpFps, value);
+    }
+
+    [JsonPropertyName("mcp_window_video_enabled")]
+    public bool McpWindowVideoEnabled
+    {
+        get => _mcpWindowVideoEnabled;
+        set => SetProperty(ref _mcpWindowVideoEnabled, value);
+    }
+
+    [JsonPropertyName("mcp_window_video_fps")]
+    public int McpWindowVideoFps
+    {
+        get => _mcpWindowVideoFps;
+        set => SetProperty(ref _mcpWindowVideoFps, Math.Clamp(value, 1, 60));
     }
 
     [JsonPropertyName("mcp_enabled")]
@@ -530,6 +546,8 @@ public sealed class AppConfig : ObservableObject
         DeveloperMode = DeveloperMode,
         ShowEmbeddedRdpFps = ShowEmbeddedRdpFps,
         McpEnabled = McpEnabled,
+        McpWindowVideoEnabled = McpWindowVideoEnabled,
+        McpWindowVideoFps = McpWindowVideoFps,
         McpPort = McpPort,
         UpdateChannel = UpdateChannel,
         PreferMirrorChyanForScripts = PreferMirrorChyanForScripts,

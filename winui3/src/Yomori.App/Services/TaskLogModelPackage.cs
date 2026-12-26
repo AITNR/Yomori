@@ -55,6 +55,7 @@ internal static class TaskLogModelPackage
         ["minimind3-q4_0"] = ["model-q4_0.gguf", "llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu-x64.dll", "ggml-vulkan.dll", "tokenizer.json", "libomp.dll"],
         ["vulkan-int8"] = ["classifier-int8.bin", "classifier.spv"],
         ["miniyuanyuan-15f-vulkan"] = ["model.gguf", "miniyuanyuan-vocab.bin", "minibicross-tasklog.dll", "llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu.dll", "ggml-vulkan.dll"],
+        ["miniyuanyuan-16e-vulkan"] = ["model.gguf", "miniyuanyuan-vocab.bin", "minibicross-tasklog.dll", "llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu.dll", "ggml-vulkan.dll"],
     };
 
     private static Manifest[] ReadManifest()
@@ -193,7 +194,7 @@ internal static class TaskLogModelPackage
     {
         using var file = new FileStream(archivePath, FileMode.Open, FileAccess.Read, FileShare.Read);
         var manifest = file.Length <= MaxBytes ? Find(Convert.ToHexString(SHA256.HashData(file))) : null;
-        if (manifest is null) throw new InvalidDataException("模型包不完整或不受支持。请选择已发布的 MiniMind3 Q4_0、Vulkan INT8 或 MiniYuanYuan 15f ZIP（不再支持 V33）。");
+        if (manifest is null) throw new InvalidDataException("模型包不完整或不受支持。请选择已发布的 MiniMind3 Q4_0、Vulkan INT8、MiniYuanYuan 15f 或 16e Q8 ZIP（不再支持 V33）。");
         file.Position = 0;
         using var archive = new ZipArchive(file, ZipArchiveMode.Read);
         ExtractEntries(archive, destination, manifest);

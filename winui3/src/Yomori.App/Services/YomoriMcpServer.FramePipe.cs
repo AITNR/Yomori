@@ -42,7 +42,7 @@ public sealed partial class YomoriMcpServer
             if (!_pipes.TryGetValue(stream, out var live))
                 return _pipeReceipts.Confirms(operation, stream) ? Ok(new { stream, closed = true }) :
                     Reject("frame-pipe.unknown-stream", "只读管道不存在");
-            if (operation == "status") return Ok(new { stream, connected = live.Connected, confirmed = live.Returned, dropped = live.Dropped });
+            if (operation == "status") return Ok(new { stream, connected = live.Connected, confirmed = live.Returned, dropped = live.Dropped, video = live.VideoStatus });
             try
             {
                 live.Stop();
@@ -121,6 +121,9 @@ public sealed partial class YomoriMcpServer
                 }
             }
             catch (Exception cleanup) { FailureLog.Write("frame-pipe.cleanup-open", cleanup, diagnosticId, pid); }
+            lock (_groupGate)
+                if (stage == "open-source" && _windowVideo != null)
+                    return Err($"连续视频流未能打开。请检查窗口并更新代理后重连，或关闭连续视频流后重新开流。诊断编号 {diagnosticId}");
             return Err($"窗口流初始化失败，未切换来源。诊断编号 {diagnosticId}");
         }
     }

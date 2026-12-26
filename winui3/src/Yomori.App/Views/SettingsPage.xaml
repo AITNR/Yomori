@@ -1136,6 +1136,22 @@
                                                   Toggled="OnMcpEnabledToggled" />
                                 </StackPanel>
                             </Grid>
+                            <Border Style="{StaticResource YomoriRowDividerStyle}" />
+                            <Grid Style="{StaticResource YomoriSettingRowStyle}" ColumnSpacing="12">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                <StackPanel VerticalAlignment="Center" Spacing="4">
+                                    <TextBlock Text="指定窗口连续视频流" Style="{StaticResource YomoriBodyStyle}" />
+                                    <TextBlock Text="本机 MCP 客户端首次取帧后，长按和拖动期间也能持续查看窗口。订阅时会增加 GPU 和显存占用。切换后请重新开流。"
+                                               TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
+                                </StackPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                    <TextBlock Text="帧率上限" VerticalAlignment="Center" />
+                                    <NumberBox x:Name="WindowVideoFpsBox" AutomationProperties.Name="连续视频帧率上限（FPS）" Width="92"
+                                               Minimum="1" Maximum="60" SpinButtonPlacementMode="Compact" ValueChanged="OnWindowVideoFpsChanged" />
+                                    <ToggleSwitch x:Name="WindowVideoSwitch" AutomationProperties.Name="指定窗口连续视频流" MinWidth="0"
+                                                  OnContent="" OffContent="" Toggled="OnWindowVideoToggled" />
+                                </StackPanel>
+                            </Grid>
                             <Border x:Name="McpSettingDivider" Style="{StaticResource YomoriRowDividerStyle}" />
 
                             <Grid Style="{StaticResource YomoriSettingRowStyle}">

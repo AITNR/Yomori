@@ -7,6 +7,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Yomori.Helpers;
+using static Yomori.Models.CalendarEntryRules;
 using Yomori.Models;
 using Yomori.Services;
 using Yomori.ViewModels;
@@ -45,23 +46,22 @@ public sealed partial class DailyOrchestrationPage
         if (render) Render();
     }
 
-    private void ApplySelectedSlot(Action<CalendarSlot> change, bool createIfMissing, bool render = true)
+    private bool ApplySelectedSlot(Func<CalendarSlot, bool> change, bool createIfMissing)
     {
-        if (_editor is null || !Editable) return;
-        _editor.Edit(RuleKey, list =>
+        if (_editor is null || !Editable) return false;
+        var changed = _editor.TryEdit(RuleKey, list =>
         {
             if (list.Count == 0)
             {
-                if (!createIfMissing) return;
+                if (!createIfMissing) return false;
                 list.Add(new CalendarSlot { Id = Guid.NewGuid().ToString("N"), Time = null });
-                _slotIndex = 0;
             }
-            _slotIndex = Math.Clamp(_slotIndex, 0, list.Count - 1);
-            change(list[_slotIndex]);
+            return change(list[Math.Clamp(_slotIndex, 0, list.Count - 1)]);
         });
+        if (!changed) return false;
         _document = _editor.Document;
         ClampSlotIndex();
-        if (render) Render();
+        return true;
     }
 
     private void RenderPlanBar(List<CalendarSlot> slots)
@@ -301,19 +301,16 @@ public sealed partial class DailyOrchestrationPage
         await WithDialog(() => EditWaitAsync(id, channel, -1));
     }
 
-    private async void OnEditEntry(object sender, RoutedEventArgs e)
+    private async void OnEntryNameClick(object sender, RoutedEventArgs e)
     {
-        if (!Editable || sender is not Button { Tag: PlanScriptRow row }) return;
-        if (row.IsWait)
-        {
-            var name = _channels.TryGetValue(row.Channel, out var channel) ? channel : "已移除通道";
-            await WithDialog(() => EditWaitAsync(row.Channel, name, row.EntryIndex));
-            return;
-        }
-        await WithDialog(() => EditEntryAsync(row));
+        if (!Editable || _busy || sender is not Button { Tag: PlanScriptRow row } ||
+            !row.CanEditName || !IsCurrentEntry(row)) return;
+        await WithDialog(() => row.IsWait
+            ? EditWaitAsync(row.Channel, row.ChannelName, row.EntryIndex, row)
+            : BindingAsync(row.Id, row.Channel));
     }
 
-    private async Task EditWaitAsync(string channelId, string channelName, int entryIndex)
+    private async Task EditWaitAsync(string channelId, string channelName, int entryIndex, PlanScriptRow? original = null)
     {
         if (!Editable || _editor is null) return;
         var adding = entryIndex < 0;
@@ -337,14 +334,13 @@ public sealed partial class DailyOrchestrationPage
         timing.Items.Add("连接前");
         timing.Items.Add("连接后");
         timing.SelectedIndex = existing?.WaitTiming == WaitTimings.BeforeConnect ? 0 : 1;
-        var enabled = new ToggleSwitch { Header = "参与本次执行", IsOn = existing?.Enabled ?? true };
+        var ruleKey = RuleKey;
         var body = new StackPanel { Spacing = 10 };
         body.Children.Add(new TextBlock
         {
             Text = adding ? $"{Target} · {channelName}" : $"{Target} · {channelName} · 第 {entryIndex + 1} 项",
             TextWrapping = TextWrapping.Wrap,
         });
-        body.Children.Add(enabled);
         body.Children.Add(timing);
         body.Children.Add(seconds);
         body.Children.Add(new TextBlock
@@ -363,16 +359,17 @@ public sealed partial class DailyOrchestrationPage
         }
         var waitSeconds = (int)Math.Clamp(Math.Round(seconds.Value), 0, 3600);
         var waitTiming = timing.SelectedIndex == 0 ? WaitTimings.BeforeConnect : WaitTimings.AfterConnect;
-        var waitEnabled = enabled.IsOn;
+        if (RuleKey != ruleKey || SelectedSlot()?.Id != slot?.Id ||
+            original is not null && !IsCurrentEntry(original))
+        {
+            Inform("等待步骤已变化", "请重新选择要编辑的等待。");
+            return;
+        }
+        var waitEnabled = existing?.Enabled ?? true;
         var currentQueue = FindQueue(SelectedSlot(), channelId);
         var currentEntries = (currentQueue?.Entries ?? new()).Where(entry => entry is not null).ToList();
-        if (waitTiming == WaitTimings.BeforeConnect)
+        if (waitEnabled && waitTiming == WaitTimings.BeforeConnect)
         {
-            if (!waitEnabled)
-            {
-                Inform("连接前等待无效", "连接前等待必须启用并位于通道队列首项；请改为连接后等待，或先启用该项。");
-                return;
-            }
             if (waitSeconds <= 0)
             {
                 Inform("连接前等待无效", "请把等待秒数设为大于 0，或改为连接后等待。");
@@ -425,78 +422,11 @@ public sealed partial class DailyOrchestrationPage
             if (entryIndex < 0 || entryIndex >= queue.Entries.Count ||
                 !string.IsNullOrWhiteSpace(queue.Entries[entryIndex].TaskId))
                 throw new InvalidOperationException("等待步骤已变化，请重新读取。");
-            queue.Entries[entryIndex].Enabled = waitEnabled;
+            if (original is null || !EntryMatches(queue.Entries[entryIndex], original) ||
+                queue.Entries[entryIndex].Enabled != original.EntryEnabled)
+                throw new InvalidOperationException("等待已被修改，请重新选择。");
             queue.Entries[entryIndex].WaitSeconds = waitSeconds;
             queue.Entries[entryIndex].WaitTiming = waitTiming;
-            changed = true;
-        }, render: false);
-        if (changed) Notice.IsOpen = false;
-        Render();
-    }
-
-    private async Task EditEntryAsync(PlanScriptRow row)
-    {
-        if (!Editable || _editor is null) return;
-        var slot = SelectedSlot();
-        var queue = slot?.Queues?.FirstOrDefault(item => item is not null &&
-            Ids.Equals(TaskScopePlanner.NormalizeId(item.ChannelId), row.Channel));
-        var entry = queue?.Entries is { } entries && row.EntryIndex >= 0 && row.EntryIndex < entries.Count
-            ? entries[row.EntryIndex] : null;
-        if (entry is null || !Ids.Equals((entry.TaskId ?? string.Empty).Trim(), row.Id))
-        {
-            Inform("任务项已变化", "请重新读取后再编辑。");
-            return;
-        }
-        var enabled = new ToggleSwitch { Header = "参与本次执行", IsOn = entry.Enabled };
-        var body = new StackPanel { Spacing = 10 };
-        body.Children.Add(new TextBlock { Text = row.Name, TextWrapping = TextWrapping.Wrap, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
-        body.Children.Add(enabled);
-        body.Children.Add(new TextBlock
-        {
-            Text = "关闭后本次执行会跳过这一项，任务库内容不受影响。",
-            FontSize = 12,
-            TextWrapping = TextWrapping.Wrap,
-            Opacity = 0.75,
-        });
-        var dialog = Dialog("编辑任务项", body, "确定");
-        dialog.SecondaryButtonText = "环境覆盖";
-        var result = await DialogHelper.ShowAsync(dialog);
-        if (!IsLoaded || !Editable) return;
-        if (result == ContentDialogResult.Secondary)
-        {
-            await BindingAsync(row.Id, row.Channel);
-            return;
-        }
-        if (result != ContentDialogResult.Primary) return;
-        var slotId = slot?.Id;
-        var nextEnabled = enabled.IsOn;
-        var latestEntries = FindQueue(SelectedSlot(), row.Channel)?.Entries;
-        if (latestEntries is not null && nextEnabled)
-        {
-            var proposed = latestEntries.Where(entry => entry is not null).Select(entry => entry.Copy()).ToList();
-            if (row.EntryIndex >= 0 && row.EntryIndex < proposed.Count)
-            {
-                proposed[row.EntryIndex].Enabled = true;
-                if (InvalidBeforeConnectWaitCount(proposed) > InvalidBeforeConnectWaitCount(latestEntries))
-                {
-                    Inform("连接前等待将会失效", "启用此任务会使后面的连接前等待不再是启用首项；请先调整等待步骤或改为连接后。");
-                    return;
-                }
-            }
-        }
-        var changed = false;
-        ApplySlots(list =>
-        {
-            var target = list.FirstOrDefault(item => Ids.Equals(item.Id, slotId));
-            var targetQueue = target?.Queues.FirstOrDefault(item => item is not null &&
-                Ids.Equals(TaskScopePlanner.NormalizeId(item.ChannelId), row.Channel));
-            if (targetQueue?.Entries is not { } entries || row.EntryIndex < 0 || row.EntryIndex >= entries.Count)
-                throw new InvalidOperationException("任务项已变化，请重新读取。");
-            var current = entries[row.EntryIndex];
-            if (!Ids.Equals((current.TaskId ?? string.Empty).Trim(), row.Id))
-                throw new InvalidOperationException("任务项已变化，请重新读取。");
-            if (current.Enabled == nextEnabled) return;
-            current.Enabled = nextEnabled;
             changed = true;
         }, render: false);
         if (changed) Notice.IsOpen = false;
@@ -708,7 +638,7 @@ public sealed partial class DailyOrchestrationPage
         var result = await DialogHelper.ShowMessageAsync(
             "保存排期修改？",
             "当前编排有尚未保存的修改。保存失败、发生冲突或取消时会保留当前草稿。",
-            "继续编辑", "保存", "放弃");
+            "继续编辑", CanSave ? "保存" : null, "放弃");
         if (_busy || _editor is null) return false;
         if (result == ContentDialogResult.Primary)
         {

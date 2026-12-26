@@ -99,6 +99,7 @@ public sealed partial class YomoriMcpServer : IDisposable
         _envDisabled = EnvFlag("YOMORI_MCP_DISABLE");
         _envEnabled = !_envDisabled && EnvFlag("YOMORI_MCP_ENABLE");
         _envPort = int.TryParse(Environment.GetEnvironmentVariable("YOMORI_MCP_PORT"), out var p) && p is >= 1024 and <= 65535 ? p : null;
+        ApplyWindowVideo(vm.Config.McpWindowVideoEnabled, vm.Config.McpWindowVideoFps);
         _enabled = !_envDisabled && (_envEnabled || vm.Config.McpEnabled);
         _port = _envPort ?? Math.Clamp(vm.Config.McpPort, 1024, 65535);
     }
@@ -158,6 +159,7 @@ public sealed partial class YomoriMcpServer : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         lock (_lifecycleGate) { StopListenerUnsafe(); }
+        ApplyWindowVideo(false, _windowVideoFps);
         _inputGate.Dispose();
     }
 

@@ -1134,7 +1134,7 @@ public sealed partial class SettingsPage : Page
             TaskLogModelErrorToggle.IsEnabled = TaskLogModelToggle.IsEnabled && TaskLogModelToggle.IsOn;
             ImportTaskLogModelButton.IsEnabled = !_importingTaskLogModel;
             TaskLogModelStatus.Text = status ?? (model is not null ? $"已导入 {model.DisplayName}"
-                : "请选择 MiniMind3 Q4_0、Vulkan INT8 或 MiniYuanYuan 15f 的发布 ZIP。新版不再使用 V33。");
+                : "请选择 MiniMind3 Q4_0、Vulkan INT8、MiniYuanYuan 15f 或 16e Q8 的发布 ZIP。新版不再使用 V33。");
         }
         finally { _syncingTaskLogModel = false; }
     }
@@ -3618,6 +3618,34 @@ public sealed partial class SettingsPage : Page
         McpEnabledSwitch.IsOn = App.McpServer?.IsEnabled ?? VM.Config.McpEnabled;
         McpPortBox.IsEnabled = !mcpLocked;
         McpEnabledSwitch.IsEnabled = !mcpLocked;
+        WindowVideoSwitch.IsOn = VM.Config.McpWindowVideoEnabled;
+        WindowVideoFpsBox.Value = VM.Config.McpWindowVideoFps;
+        WindowVideoFpsBox.IsEnabled = VM.Config.McpWindowVideoEnabled;
+    }
+
+    private void OnWindowVideoToggled(object sender, RoutedEventArgs e)
+    {
+        if (_syncing || _unloaded || sender is not ToggleSwitch toggle || toggle.IsOn == VM.Config.McpWindowVideoEnabled) return;
+        if (TrySaveToggle(toggle, "settings.window-video", VM.Config.McpWindowVideoEnabled,
+            value => VM.Config.McpWindowVideoEnabled = value))
+            App.McpServer?.ApplyWindowVideo(toggle.IsOn, VM.Config.McpWindowVideoFps);
+        SyncMcpControls();
+    }
+
+    private void OnWindowVideoFpsChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+    {
+        if (_syncing || _unloaded || !IsLoaded) return;
+        var current = VM.Config.McpWindowVideoFps;
+        var fps = double.IsFinite(args.NewValue) ? (int)Math.Round(Math.Clamp(args.NewValue, 1, 60)) : current;
+        if (current != fps)
+        {
+            var correlation = Guid.NewGuid().ToString("N")[..12];
+            if (VM.TrySaveEdit("settings.window-video-fps", correlation, () => VM.Config.McpWindowVideoFps = fps,
+                () => VM.Config.McpWindowVideoFps = current))
+                App.McpServer?.ApplyWindowVideo(VM.Config.McpWindowVideoEnabled, fps);
+            else ShowSaveStatus(false, correlation);
+        }
+        SyncMcpControls();
     }
 
     private void OnMcpEnabledToggled(object sender, RoutedEventArgs e)

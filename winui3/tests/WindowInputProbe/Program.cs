@@ -33,12 +33,19 @@ internal sealed class Probe : Form
                     if (probe._marker != (expected ? 1 : 0)) return 1;
                 }
             }
-            Console.WriteLine("Window input probe: three paint scenarios passed (no desktop input)");
+            using var motion = new Probe("motion");
+            using var image = new Bitmap(1920, 1080);
+            motion.DrawToBitmap(image, new Rectangle(0, 0, 1920, 1080));
+            int code = 0;
+            for (var bit = 0; bit < 20; bit++)
+                if (image.GetPixel(70 + bit * 12, 70).R > 128) code |= 1 << bit;
+            if (motion._paint == 0 || code != (0xA0000 | (motion._paint & 65535))) return 1;
+            Console.WriteLine("Window input probe: three paint scenarios and motion marker passed (no desktop input)");
             return 0;
         }
-        if (args.Length != 1 || args[0] is not ("immediate" or "delayed" or "unchanged"))
+        if (args.Length != 1 || args[0] is not ("immediate" or "delayed" or "unchanged" or "motion"))
         {
-            Console.Error.WriteLine("WindowInputProbe.exe immediate|delayed|unchanged");
+            Console.Error.WriteLine("WindowInputProbe.exe immediate|delayed|unchanged|motion");
             return 2;
         }
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
@@ -51,7 +58,16 @@ internal sealed class Probe : Form
     {
         _mode = mode;
         Text = $"Yomori input probe: {mode} {_run}";
-        ClientSize = new Size(640, 360);
+        if (mode == "motion")
+        {
+            AutoScaleMode = AutoScaleMode.None;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            Location = Point.Empty;
+            ClientSize = new Size(1920, 1080);
+            _refresh.Interval = 8;
+        }
+        else ClientSize = new Size(640, 360);
         DoubleBuffered = true;
         _refresh.Tick += (_, _) => Invalidate();
         Shown += (_, _) => _refresh.Start();
@@ -83,7 +99,9 @@ internal sealed class Probe : Form
         {
             0x200 => "move", 0x201 => "left_down", 0x202 => "left_up", 0x204 => "right_down",
             0x205 => "right_up", 0x207 => "middle_down", 0x208 => "middle_up", 0x215 => "capture_changed",
-            7 => "focus", 8 => "blur", _ => null,
+            7 => "focus", 8 => "blur",
+            0x100 or 0x104 when _mode == "motion" => "key_down",
+            0x101 or 0x105 when _mode == "motion" => "key_up", _ => null,
         };
         if (name != null)
         {
@@ -106,6 +124,13 @@ internal sealed class Probe : Form
         e.Graphics.DrawRectangle(Pens.White, 120, 80, 80, 80);
         // A separate counter lets the reader identify paints even with a stable response marker.
         e.Graphics.DrawString($"paint {_paint}", Font, Brushes.White, 20, 200);
+        if (_mode == "motion")
+        {
+            int code = 0xA0000 | (_paint & 65535);
+            for (var bit = 0; bit < 20; bit++)
+                e.Graphics.FillRectangle((code & (1 << bit)) != 0 ? Brushes.White : Brushes.Black, 64 + bit * 12, 64, 12, 12);
+            e.Graphics.FillRectangle(Brushes.Orange, (_paint * 7) % 1856, 400, 64, 64);
+        }
         Record("paint");
     }
 }

@@ -283,7 +283,7 @@ fn desktop_snapshot_reply(call: &desktop::CallParams, width: i32, height: i32, f
 mod v2;
 #[path = "sky_probe.rs"]
 mod sky_probe;
-fn parse_adapter(value: &str) -> Result<i64, String> {
+pub(super) fn parse_adapter(value: &str) -> Result<i64, String> {
     value.parse::<i64>().ok().filter(|v| *v != 0 && v.to_string() == value)
         .ok_or_else(|| "需要明确指定硬件适配器 LUID".into())
 }

@@ -107,6 +107,42 @@
         "LICENSE-MiniYuanYuan.txt": "LICENSE-MiniYuanYuan.txt",
         "NOTICE.txt": "NOTICE.txt"
       }
+    },
+    {
+      "version": "2026-12-26",
+      "name": "MiniYuanYuan 16e Q8 Vulkan",
+      "backend": "miniyuanyuan-16e-vulkan",
+      "sha256": "edbd9fe70dfafa9e3611f799867f7a9ec12e3fedfd6261a298fb517c793e62bf",
+      "files": {
+        "LICENSE-MiniYuanYuan.txt": "f2e62e3408eaa536f685a9d3dbafbe25e9e3cd5d9693d3350106b1c4783e77f7",
+        "LICENSE-Yomori.txt": "230184f60bae2feaf244f10a8bac053c8ff33a183bcc365b4d8b876d2b7f4809",
+        "LICENSE-llama.cpp.txt": "bcd8ec749126d45cb06737d0690295d73df4b6e7e194205bcf91190368f27285",
+        "NOTICE.txt": "01987419c7aefd22e283b662ac48e53ad5611b7e1cdc950443896e2a2d3ed6bd",
+        "README.md": "2194c949fb0b1583887f92c00ab16e5a500db30e18cd89712a2565510972a158",
+        "manifest.json": "255faa94fa6a5ef64a6cfae98bdc1187333fc39872af53d495bb42a37e6578a7",
+        "miniyuanyuan-vocab.bin": "9120402f578d8fd0cfa5587a40b90abce86c9da7ad2deef894ce7696dd13402f",
+        "model.gguf": "fd2c06d00fd52006867d15d3d1b50ac17e132d6e2220c9ac39ae1dc226045197",
+        "runtime/ggml-base.dll": "1a00fe9fcacae8f2c3986c0b6568626a40384177023a9ff341b9632717e635a9",
+        "runtime/ggml-cpu.dll": "27793ab2d0a7c55d5c17ba274b9aafd54643ed4d862c386329060d6e38e604ce",
+        "runtime/ggml-vulkan.dll": "132edd9cb5655b36a0243d9bf5a733a9a8231ac97d4abb15d5b1c686a3a94454",
+        "runtime/ggml.dll": "f1e0f233c770b8abf8ce62741f934cd3354ad24068bed8e8b39dbd5c22df803a",
+        "runtime/llama.dll": "bdab73cec8d3a1a1fb4abd62de385a98a0762cebf345f57829a3b60fabd15733",
+        "runtime/minibicross-tasklog.dll": "9c8a4d7b36558e43b2b8aac5ed6474eb01eabefb81536d7bb934efbb26aa82a1"
+      },
+      "extract": {
+        "model.gguf": "model.gguf",
+        "miniyuanyuan-vocab.bin": "miniyuanyuan-vocab.bin",
+        "runtime/minibicross-tasklog.dll": "minibicross-tasklog.dll",
+        "runtime/llama.dll": "llama.dll",
+        "runtime/ggml.dll": "ggml.dll",
+        "runtime/ggml-base.dll": "ggml-base.dll",
+        "runtime/ggml-cpu.dll": "ggml-cpu.dll",
+        "runtime/ggml-vulkan.dll": "ggml-vulkan.dll",
+        "LICENSE-Yomori.txt": "LICENSE-Yomori.txt",
+        "LICENSE-llama.cpp.txt": "LICENSE-llama.cpp.txt",
+        "LICENSE-MiniYuanYuan.txt": "LICENSE-MiniYuanYuan.txt",
+        "NOTICE.txt": "NOTICE.txt"
+      }
     }
   ]
 }

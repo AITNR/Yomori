@@ -31,8 +31,8 @@
             <Grid x:Name="DragRowSlot" MinHeight="44" Tag="{x:Bind Row}" Background="Transparent" PreviewKeyDown="OnRowKey">
                 <Grid x:Name="DragRowVisual">
                     <Grid.RenderTransform><TranslateTransform /></Grid.RenderTransform>
-                    <Grid Padding="6,4" ColumnSpacing="8" MinHeight="44" Background="Transparent"
-                          Opacity="{x:Bind RowOpacity}" BorderThickness="0,1,0,1" BorderBrush="Transparent">
+                    <Grid Padding="6,4,0,4" ColumnSpacing="8" MinHeight="44" Background="Transparent"
+                          BorderThickness="0,1,0,1" BorderBrush="Transparent">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="28" />
@@ -50,37 +50,34 @@
                         <TextBlock Grid.Column="1" Text="{x:Bind Number}" FontSize="13" FontWeight="SemiBold"
                                    HorizontalAlignment="Center" VerticalAlignment="Center"
                                    Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
-                        <Grid Grid.Column="2" Width="28" Height="28">
+                        <Grid Grid.Column="2" Width="28" Height="28" Opacity="{x:Bind RowOpacity}">
                             <yc:ScriptProjectIcon Visibility="{x:Bind ScriptIconVisibility}" Width="28" Height="28" ProjectId="{x:Bind Project}"
                                                   TaskName="{x:Bind Name}" ScriptPath="{x:Bind Path}" />
                             <FontIcon Glyph="&#xE823;" Visibility="{x:Bind WaitIconVisibility}" FontSize="16"
                                       HorizontalAlignment="Center" VerticalAlignment="Center"
                                       Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                         </Grid>
-                        <StackPanel Grid.Column="3" VerticalAlignment="Center">
-                            <TextBlock Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Name}" />
+                        <StackPanel Grid.Column="3" VerticalAlignment="Center" Opacity="{x:Bind RowOpacity}">
+                            <Button x:Name="EntryNameButton" Style="{StaticResource SubtleButtonStyle}" Padding="0" MinWidth="0"
+                                    HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                                    Click="OnEntryNameClick" Loaded="OnEntryControlLoaded" Tag="{x:Bind Row}" IsEnabled="{x:Bind CanEditName}"
+                                    AutomationProperties.Name="{x:Bind EditLabel}" ToolTipService.ToolTip="{x:Bind EditLabel}">
+                                <TextBlock Text="{x:Bind Name}" TextTrimming="CharacterEllipsis" />
+                            </Button>
                             <TextBlock Text="{x:Bind Reason}" Visibility="{x:Bind Warning}" FontSize="12"
                                        Foreground="{ThemeResource YomoriTextSecondaryBrush}" TextWrapping="Wrap" />
                         </StackPanel>
-                        <StackPanel Grid.Column="4" Orientation="Horizontal" Visibility="{x:Bind Actions}">
-                            <Button Style="{StaticResource QuietAction}" Click="OnMoveUp" Loaded="OnUpLoaded" Tag="{x:Bind Row}"
-                                    AutomationProperties.Name="{x:Bind UpLabel}" AutomationProperties.AutomationId="{x:Bind UpId}"
-                                    ToolTipService.ToolTip="上移 (Alt + ↑)" IsEnabled="{x:Bind CanMoveUp}">
-                                <FontIcon Glyph="&#xE74A;" FontSize="12" />
-                            </Button>
-                            <Button Style="{StaticResource QuietAction}" Click="OnMoveDown" Tag="{x:Bind Row}"
-                                    AutomationProperties.Name="{x:Bind DownLabel}" ToolTipService.ToolTip="下移 (Alt + ↓)"
-                                    IsEnabled="{x:Bind CanMoveDown}">
-                                <FontIcon Glyph="&#xE74B;" FontSize="12" />
-                            </Button>
-                            <Button Style="{StaticResource QuietAction}" Click="OnRemove" Tag="{x:Bind Row}"
+                        <StackPanel Grid.Column="4" Orientation="Horizontal" Spacing="4">
+                            <Button x:Name="RemoveEntryButton" Style="{StaticResource QuietAction}" Click="OnRemove" Loaded="OnEntryControlLoaded"
+                                    Visibility="{x:Bind Actions}" Tag="{x:Bind Row}"
                                     AutomationProperties.Name="{x:Bind RemoveLabel}" ToolTipService.ToolTip="从编排移除，保留原脚本">
                                 <FontIcon Glyph="&#xE711;" FontSize="11" />
                             </Button>
-                            <Button Style="{StaticResource QuietAction}" Click="OnEditEntry" Tag="{x:Bind Row}"
-                                    AutomationProperties.Name="{x:Bind EditLabel}" ToolTipService.ToolTip="编辑任务项或等待步骤">
-                                <FontIcon Glyph="&#xE70F;" FontSize="11" />
-                            </Button>
+                            <ToggleSwitch MinWidth="0" OnContent="" OffContent="" VerticalAlignment="Center"
+                                          Tag="{x:Bind Row}" IsOn="{x:Bind EntryEnabled, Mode=OneWay}" IsEnabled="{x:Bind CanToggle}"
+                                          Toggled="OnEntryEnabledToggled" Loaded="OnEntryControlLoaded"
+                                          AutomationProperties.Name="{x:Bind ToggleLabel}" AutomationProperties.AutomationId="{x:Bind ToggleId}"
+                                          ToolTipService.ToolTip="{x:Bind ToggleLabel}" />
                         </StackPanel>
                     </Grid>
                 </Grid>
