@@ -12,10 +12,10 @@ internal sealed class Probe : Form
     [STAThread]
     public static int Main(string[] args)
     {
-        if (args is ["--sky"] or [])
+        if (args is ["--sky"] or ["--drive"] or [])
         {
             Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
-            using var target = new SkyTarget();
+            using var target = new SkyTarget(challenge: args is ["--drive"]);
             Application.Run(target);
             return 0;
         }

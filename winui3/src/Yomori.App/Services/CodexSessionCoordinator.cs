@@ -16,7 +16,8 @@ internal sealed class CodexSessionCoordinator
     private FreeRdpChannelInput? _input;
     internal bool Testing { get; private set; }
     internal bool InputUncertain { get; private set; } = !FreeRdpChannelInput.CheckRecovery();
-    internal bool CanTest => _input != null && !InputUncertain && !PreviewExpired && !Revoked;
+    internal bool HeaderOwns { get; set; }
+    internal bool CanTest => _input is { Challenge: false } && !InputUncertain && !PreviewExpired && !Revoked;
     internal string? TestHint { get; private set; }
 
     internal CodexWindow? Preview => _video?.Window ?? _slot?.Window;
@@ -143,7 +144,8 @@ internal sealed class CodexSessionCoordinator
             var evidence = await Task.Run(() => _slot.CheckProbeAsync(ct), ct);
             validate();
             _input = new FreeRdpChannelInput(_slot, grant, preview, evidence);
-            TestHint = "已核验专用窗口，可开始本地实测。测试完成后请重开测试窗口再试。";
+            TestHint = _input.Challenge ? "随机测试窗已核验，请从顶部 Skydive 进入 Drive。" :
+                "已核验专用窗口，可开始本地实测。测试完成后请重开测试窗口再试。";
         }
         catch (Exception ex) when (ex is not (OperationCanceledException or AgentSessionServer.CaptureUnconfirmedException))
         {
@@ -166,6 +168,63 @@ internal sealed class CodexSessionCoordinator
         await show(frame, ct);
         Check();
         return frame;
+    }
+
+    internal bool CanDrive => HeaderOwns && _input != null && !Continuous && !InputUncertain && !PreviewExpired && !Revoked && !Blocked;
+
+    internal async Task DriveAsync(CodexWindow window, CodexAccount account, string model, string task, Action validate,
+        Func<CodexFrame, CancellationToken, Task> show, Action<string> status, CancellationToken stop)
+    {
+        account.RequireWorkspace();
+        validate();
+        if (!HeaderOwns || !CanDrive || Testing || _slot?.IsTestWindow != true || _input is not { } input ||
+            !ReferenceEquals(window, Preview) || !ReferenceEquals(window, _bound) ||
+            string.IsNullOrWhiteSpace(task) || task.Length > 1000 || !CodexAppServerClient.InteractiveModelId(model) ||
+            _grant is not { } grant || !grant.TryControl())
+            throw new CodexFailure("需要预览并授权同一配套测试窗口。", CodexIssue.Target);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(stop, grant.Token);
+        linked.CancelAfter(TimeSpan.FromSeconds(90));
+        var ct = linked.Token;
+        void Check()
+        {
+            ct.ThrowIfCancellationRequested();
+            grant.Token.ThrowIfCancellationRequested();
+            validate();
+            if (!window.Target.Current || !ReferenceEquals(window, Preview)) throw SkyReceipt.Invalid();
+        }
+        async Task<CodexFrame> Observe(CancellationToken token)
+        {
+            var frame = await CaptureAsync(Check, show, token);
+            await input.VerifyDriveFrameAsync(frame, token);
+            Check();
+            return frame;
+        }
+        async Task<int> Execute(SkyStep action, CodexFrame observation, CancellationToken token)
+        {
+            Check();
+            await input.RunAsync(false, Check, show, status, token, action, observation);
+            Check();
+            return input.Confirmed;
+        }
+        Testing = true;
+        try
+        {
+            Check();
+            using var client = await CodexAppServerClient.StartAsync(ct);
+            client.Rpc.SharingRevoked = grant.Token;
+            var target = window.Target;
+            client.Rpc.CommitObservation = write => target.Server.CommitObservation(target.Generation, target.Epoch, write);
+            Check();
+            var session = new CodexChannelSession(client, Observe, Check, status, drive: Execute);
+            await session.RunAsync(account, model, task, ct);
+            Check();
+        }
+        finally
+        {
+            Testing = false;
+            InputUncertain = FreeRdpChannelInput.HasPending;
+            if (InputUncertain) grant.HoldUnconfirmed();
+        }
     }
 
     internal async Task TestAsync(CodexWindow window, bool single, Action validate,

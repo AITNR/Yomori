@@ -86,9 +86,22 @@ internal sealed class FreeRdpChannelInput
         _run = new(initial, _cx, _cy);
     }
 
-    internal async Task RunAsync(bool single, Action validate, Func<CodexFrame, CancellationToken, Task> show,
-        Action<string> status, CancellationToken stop)
+    internal int Confirmed => _run.Confirmed;
+    internal bool Challenge => _initial.State.Pattern != null;
+
+    internal async Task VerifyDriveFrameAsync(CodexFrame frame, CancellationToken ct)
     {
+        frame.RequireFresh();
+        var receipt = await Task.Run(() => _slot.CheckProbeAsync(ct), ct);
+        receipt.SameTarget(_initial);
+        if (!ReferenceEquals(_target.Client.ProbeDesktop, _desktop) || !receipt.Complete(Confirmed, _cx, _cy) ||
+            !WindowGpuCapture.MatchesProbe(frame, Confirmed)) throw SkyReceipt.Invalid();
+    }
+
+    internal async Task RunAsync(bool single, Action validate, Func<CodexFrame, CancellationToken, Task> show,
+        Action<string> status, CancellationToken stop, SkyStep? requested = null, CodexFrame? observation = null)
+    {
+        if (requested.HasValue != (observation != null)) throw SkyReceipt.Invalid();
         var client = _target.Client;
         void Verify()
         {
@@ -103,7 +116,7 @@ internal sealed class FreeRdpChannelInput
             if (!_run.Pending)
             {
                 Verify();
-                if (index > 0) await Task.Delay(600, token);
+                if (index > 0 && !requested.HasValue) await Task.Delay(600, token);
                 Verify();
             }
             while (true)
@@ -116,7 +129,7 @@ internal sealed class FreeRdpChannelInput
                 if (!ReferenceEquals(client.ProbeDesktop, _desktop)) throw SkyReceipt.Invalid();
                 if (receipt.Complete(index, _cx, _cy) && WindowGpuCapture.MatchesProbe(frame, index))
                 {
-                    if (!stop.IsCancellationRequested && !_grant.Token.IsCancellationRequested && _run.Pending)
+                    if (!requested.HasValue && !stop.IsCancellationRequested && !_grant.Token.IsCancellationRequested && _run.Pending)
                         await show(frame, stop);
                     return receipt;
                 }
@@ -126,6 +139,7 @@ internal sealed class FreeRdpChannelInput
         void Submit(SkyStep step, SkyReceipt r, bool move)
         {
             Verify();
+            observation?.RequireFresh();
             if (!move && step != SkyStep.Right && !r.AtPoint) throw SkyReceipt.Invalid();
             var key = RdpInputMapper.MapKey(0, true, 0x27);
             bool attempted = false;
@@ -133,6 +147,7 @@ internal sealed class FreeRdpChannelInput
             try
             {
                 Verify();
+                observation?.RequireFresh();
                 bool accepted = client.SubmitProbe(this, _desktop, stop, session =>
                 {
                     if (Environment.TickCount64 - r.Started >= 500 || _grant.Token.IsCancellationRequested) return false;
@@ -147,7 +162,12 @@ internal sealed class FreeRdpChannelInput
         }
         Verify();
         if (HasPending || !client.BeginProbe(this, _desktop)) throw SkyReceipt.Invalid();
-        try { await _run.RunAsync(single, Inspect, Submit, () => File.Delete(Marker), status, stop); }
+        try
+        {
+            if (requested is SkyStep action)
+                await _run.DriveOnceAsync(action, Inspect, Submit, () => File.Delete(Marker), status, stop);
+            else await _run.RunAsync(single, Inspect, Submit, () => File.Delete(Marker), status, stop);
+        }
         finally { client.EndProbe(this); }
     }
 }

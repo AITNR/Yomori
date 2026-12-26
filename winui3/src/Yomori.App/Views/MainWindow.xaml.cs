@@ -226,6 +226,7 @@ public sealed partial class MainWindow : Window
             root.KeyDown += OnRootKeyDown;
         }
 
+        InitializeDriveHeader();
         NavigateTo("home");
 
         // 子菜单与顶栏中央通道胶囊先按当前配置铺一遍
@@ -497,10 +498,12 @@ public sealed partial class MainWindow : Window
 
     private void SyncHeaderRunVisibility()
     {
-        HeaderSubpageRunGroup.Visibility = Visibility.Visible;
+        if (_headerDrive && (VM.IsRunning || VM.CanStop || _stopPending)) SetDriveHeader(false);
+        HeaderSubpageRunGroup.Visibility = _headerDrive ? Visibility.Collapsed : Visibility.Visible;
+        HeaderDriveGroup.Visibility = _headerDrive ? Visibility.Visible : Visibility.Collapsed;
         if (HeaderStartLabel.Text != HeaderStartCaption) HeaderStartLabel.Text = HeaderStartCaption;
         StartButton.Visibility = VM.IsRunning || VM.CanStop || _stopPending ? Visibility.Collapsed : Visibility.Visible;
-        StartButton.IsEnabled = VM.CanStart && !LegacyStartBlocked;
+        StartButton.IsEnabled = !_headerDrive && !VM.CodexSessions.HeaderOwns && VM.CanStart && !LegacyStartBlocked;
         if (ContentFrame?.Content is Views.TasksPage page) page.RefreshLegacyStartControls();
     }
 
@@ -928,6 +931,7 @@ public sealed partial class MainWindow : Window
         {
             SyncOcclusionGate();
         }
+        else if (VM.CodexSessions.HeaderOwns) CancelHeaderDrive("主控已失焦，已撤销本轮授权。");
         else if (VM.CodexSessions.Testing) _ = VM.CodexSessions.StopAsync();
     }
 
@@ -1457,6 +1461,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        CancelHeaderDrive("正在退出。");
         _exiting = true;
         var correlation = diagnosticCorrelation ?? Guid.NewGuid().ToString("N")[..12];
         Services.TelemetryService.FinalizeSession();
@@ -1947,12 +1952,12 @@ public sealed partial class MainWindow : Window
     private void UpdateCurrentChannelButton()
     {
         if (CurrentChannelButton is null || CurrentChannelLabel is null) return;
-        var title = PlanScopeLabel(_headerExecutionScope);
+        var title = _headerDrive ? "Skydive" : PlanScopeLabel(_headerExecutionScope);
         if (CurrentChannelLabel.Text != title)
         {
             CurrentChannelLabel.Text = title;
-            AutomationProperties.SetName(CurrentChannelButton, title + "：选择今日安排的执行模式");
-            ToolTipService.SetToolTip(StartButton, $"按「{title}」启动今日日历任务");
+            AutomationProperties.SetName(CurrentChannelButton, title + "：选择日历来源或 Skydive");
+            if (!_headerDrive) ToolTipService.SetToolTip(StartButton, $"按「{title}」启动今日日历任务");
         }
     }
 
@@ -1972,6 +1977,7 @@ public sealed partial class MainWindow : Window
         AddCalendarScopeChoice(CalendarExecutionScope.Date);
         AddCalendarScopeChoice(CalendarExecutionScope.Weekly);
         AddCalendarScopeChoice(CalendarExecutionScope.Daily);
+        AddSkydiveChoice();
         _planRunGroup = new StackPanel { Spacing = 4, Visibility = Visibility.Collapsed };
         _planRunGroup.Children.Add(CreateChannelFlyoutSeparator());
         CurrentChannelFlyoutPanel.Children.Add(_planRunGroup);
@@ -2094,7 +2100,7 @@ public sealed partial class MainWindow : Window
     {
         var origin = ContentFrame.Content;
         var title = PlanScopeLabel(scope);
-        var selected = _headerExecutionScope == scope;
+        var selected = !_headerDrive && _headerExecutionScope == scope;
         var generation = _channelFlyoutGeneration;
         var option = new Button
         {
@@ -2111,6 +2117,11 @@ public sealed partial class MainWindow : Window
             if (!ReferenceEquals(origin, ContentFrame.Content) || generation != _channelFlyoutGeneration ||
                 origin is not FrameworkElement { IsLoaded: true } ||
                 _headerStarting || _legacyPageStarting || _scriptSettingsTransitionActive || _exiting) return;
+            if (_headerDrive)
+            {
+                SetDriveHeader(false);
+                SyncHeaderRunVisibility();
+            }
             if (_headerExecutionScope == scope) return;
             _headerExecutionScope = scope;
             UpdateCurrentChannelButton();
@@ -3137,6 +3148,7 @@ public sealed partial class MainWindow : Window
 
     private async Task SwitchWorkspaceAsync(Views.TaskWorkspacePage workspace, string tag)
     {
+        CancelHeaderDrive("页面切换，已停止 Drive。");
         if (CurrentChannelFlyout?.IsOpen == true) CurrentChannelFlyout.Hide();
         _scriptSettingsTransitionActive = true;
         try
@@ -3176,6 +3188,7 @@ public sealed partial class MainWindow : Window
 
     private void NavigateToCore(string tag, bool animate)
     {
+        CancelHeaderDrive("页面切换，已停止 Drive。");
         if (CurrentChannelFlyout?.IsOpen == true) CurrentChannelFlyout.Hide();
         var returningHome = ContentFrame.Content is not null and not Views.HomePage;
         _homeEntrance.Stop();
@@ -3431,6 +3444,7 @@ public sealed partial class MainWindow : Window
 
     private void OnStartClicked(object sender, RoutedEventArgs e)
     {
+        if (_headerDrive || VM.CodexSessions.HeaderOwns) return;
         if (_headerStarting || _legacyPageStarting || _stopPending || _scriptSettingsTransitionActive || _exiting || !VM.CanStart) return;
         if (HeaderStartLabel.Text != HeaderStartCaption) { SyncHeaderRunVisibility(); return; }
         _ = StartTodayFromHeaderAsync();
@@ -3476,6 +3490,13 @@ public sealed partial class MainWindow : Window
     {
         if (e.Key != Windows.System.VirtualKey.F8)
         {
+            return;
+        }
+
+        if (VM.CodexSessions.HeaderOwns)
+        {
+            CancelHeaderDrive("已手动停止 Drive。");
+            e.Handled = true;
             return;
         }
 

@@ -47,6 +47,24 @@ internal static class SkyTestChecks
         }
         Check(!(Receipt(0) with { Pending = true }).Complete(0, 320, 180));
         Check(!(Receipt(2) with { Pending = true }).Complete(2, 320, 180));
+        SkyReceipt Challenge(int index)
+        {
+            var receipt = Receipt(index);
+            return receipt with { State = receipt.State with { Pattern = "CWCRC", Events = new[] { 0, 2, 3, 5, 7, 9 }[index] } };
+        }
+        var drive = new SkyTestRun(Challenge(0), 320, 180);
+        int actual = 0, receipts = 0;
+        Task Step(SkyStep requested) => drive.DriveOnceAsync(requested, (index, _) => Task.FromResult(Challenge(index)),
+            (_, _, move) => { Check(!move); actual++; }, () => receipts++, _ => { }, default);
+        await Step(SkyStep.Open);
+        Check(actual == 1 && receipts == 1 && drive.Confirmed == 1 && !drive.Pending);
+        await Step(SkyStep.ScrollDown);
+        Check(actual == 2 && receipts == 2 && drive.Confirmed == 2);
+        try { await Step(SkyStep.Right); throw new Exception("Wrong model step dispatched"); }
+        catch (CodexFailure) { Check(actual == 2 && !drive.Pending); }
+        try { await Step(SkyStep.Open); throw new Exception("Failed session resumed"); }
+        catch (CodexFailure) { Check(actual == 2); }
+        Console.WriteLine("PASS Skydive Drive: one call per transition, randomized target, mismatch stops without replay");
         foreach (var scenario in new[] { "ok", "one", "stale", "wrong-window", "held", "duplicate", "miss", "cancel", "rejected", "moved", "lost" })
         {
             using var stop = new CancellationTokenSource();

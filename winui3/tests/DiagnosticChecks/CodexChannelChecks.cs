@@ -41,6 +41,15 @@ internal static class CodexChannelChecks
     {
         Reject(() => CodexAppServerClient.VerifyConfig(JsonSerializer.SerializeToElement(Config(true))));
         SharingConflicts();
+        var click = JsonSerializer.SerializeToElement(new { observation = 1, action = "click", x = 400, y = 225, key = "none", steps = 0 });
+        Check(CodexChannelSession.ParseDriveStep(click, 1, Frame("A")) == SkyStep.Open);
+        Reject(() => CodexChannelSession.ParseDriveStep(click, 2, Frame("A")));
+        Reject(() => CodexChannelSession.ParseDriveStep(click, 1, Frame("A") with { CapturedAt = 1 }));
+        foreach (var forbidden in new object[] {
+            new { observation = 1, action = "key", x = 0, y = 0, key = "Enter", steps = 0 },
+            new { observation = 1, action = "click", x = 1, y = 1, key = "none", steps = 0 },
+            new { observation = 1, action = "scroll", x = 400, y = 225, key = "none", steps = -2 } })
+            Reject(() => CodexChannelSession.ParseDriveStep(JsonSerializer.SerializeToElement(forbidden), 1, Frame("A")));
         Check(CodexAppServerClient.InteractiveModelId("vision.v2:preview"));
         foreach (var invalid in new[] { "", "vision-batch", "model:Batch", "other/BATCH", "bad id", "bad\n", new string('a', 129) })
             Check(!CodexAppServerClient.InteractiveModelId(invalid));
@@ -68,7 +77,8 @@ internal static class CodexChannelChecks
         foreach (string scenario in new[] { "preview", "revoke", "duplicate", "lost", "unknown", "restore", "cancel-login", "logout-failed",
             "changed", "no-vision", "missing", "catalog-change", "thread-change", "frame-change", "observe-change", "stale", "refused",
             "rerouted", "native-auth-change", "catalog-loop", "answer", "logout-changed", "workspace-change", "missing-workspace",
-            "cancel-start", "cancel-start-event", "multi-image", "unchanged", "resized" })
+            "cancel-start", "cancel-start-event", "multi-image", "unchanged", "resized",
+            "drive-ok", "drive-stale", "drive-unconfirmed", "drive-change", "observe-deny-drive" })
             SimulateAsync(scenario).GetAwaiter().GetResult();
         Console.WriteLine("PASS OpenDive subscription: model filter, extra images, unchanged handoff and resize rejection");
     }
@@ -170,12 +180,21 @@ internal static class CodexChannelChecks
         int captures = 0;
         string last = "";
         var submitted = new List<int>();
+        bool driving = scenario.StartsWith("drive-", StringComparison.Ordinal);
+        var steps = new List<SkyStep>();
+        Task<int> Execute(SkyStep step, CodexFrame frame, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            Check(driving && frame.Png == (steps.Count == 0 ? "AQ==" : "Ag=="));
+            steps.Add(step);
+            return Task.FromResult(scenario == "drive-unconfirmed" ? 0 : steps.Count);
+        }
         var session = new CodexChannelSession(client, _ =>
         {
             var frame = Frame(++captures == 1 || scenario == "unchanged" ? "AQ==" : captures == 2 ? "Ag==" : "Aw==");
             if (scenario == "resized" && captures == 2) frame = frame with { ClientWidth = 1200 };
             return Task.FromResult(scenario == "stale" ? frame with { CapturedAt = 1 } : frame);
-        }, () => { }, text => last = text, submitted.Add);
+        }, () => { }, text => last = text, submitted.Add, driving ? Execute : null);
         var run = session.RunAsync(expected, "vision", "sample", stop.Token);
         if (scenario == "changed")
         {
@@ -220,6 +239,7 @@ internal static class CodexChannelChecks
         var open = await Read("thread/start");
         var options = open.GetProperty("params");
         Check(options.GetProperty("dynamicTools").GetArrayLength() == 3 && options.GetProperty("environments").GetArrayLength() == 0);
+        Check(CodexRpc.Text(options.GetProperty("dynamicTools")[1], "name") == (driving ? "drive_step" : "act_on_channel"));
         await Send(new { id = open.GetProperty("id"), result = new { modelProvider = "openai", model = "vision", approvalPolicy = "never",
             sandbox = new { type = "readOnly", networkAccess = false }, cwd = "test-cwd", instructionSources = Array.Empty<string>(),
             runtimeWorkspaceRoots = Array.Empty<string>(), thread = new { id = "t", ephemeral = true, cliVersion = CodexAppServerClient.Version, environments = Array.Empty<string>() } } });
@@ -286,6 +306,46 @@ internal static class CodexChannelChecks
         }
         Task Tool(int id, string callId, string tool, object arguments) => Send(new { id, method = "item/tool/call",
             @params = new { threadId = "t", turnId = "v", callId, tool, arguments } });
+        if (driving || scenario == "observe-deny-drive")
+        {
+            await Send(new { id = turn.GetProperty("id"), result = new { turn = new { id = "v" } } });
+            await Tool(201, "first", "drive_step", new { observation = 1, action = "key", x = 0, y = 0, key = "Right", steps = 0 });
+            if (scenario is "observe-deny-drive" or "drive-change")
+            {
+                if (driving) await Changed();
+                await Reply("turn/interrupt", new { });
+                await Fails(run, driving ? CodexIssue.AccountChanged : CodexIssue.Protocol);
+                Check(steps.Count == 0 && captures == 1);
+                return;
+            }
+            await Account();
+            if (scenario == "drive-unconfirmed")
+            {
+                await Reply("turn/interrupt", new { });
+                await Fails(run, CodexIssue.Protocol);
+                Check(steps.Count == 1 && captures == 1);
+                return;
+            }
+            await Account();
+            var firstReply = await Read(null);
+            Check(firstReply.GetProperty("id").GetInt32() == 201 && firstReply.GetProperty("result").GetProperty("contentItems")[1].GetProperty("imageUrl").GetString() == "data:image/png;base64,Ag==");
+            await Tool(202, "second", "drive_step", new { observation = scenario == "drive-stale" ? 1 : 2, action = "click", x = 400, y = 225, key = "none", steps = 0 });
+            if (scenario == "drive-stale")
+            {
+                await Reply("turn/interrupt", new { });
+                await Fails(run, CodexIssue.Protocol);
+                Check(steps.Count == 1 && captures == 2);
+                return;
+            }
+            await Account();
+            await Account();
+            var secondReply = await Read(null);
+            Check(secondReply.GetProperty("id").GetInt32() == 202 && secondReply.GetProperty("result").GetProperty("contentItems")[1].GetProperty("imageUrl").GetString() == "data:image/png;base64,Aw==");
+            await Send(new { method = "turn/completed", @params = new { threadId = "t", turn = new { id = "v", status = "completed" } } });
+            Check(await run == null && submitted.SequenceEqual(new[] { 1, 2, 3 }) && last.Contains("确认 2 步") &&
+                steps.SequenceEqual(new[] { SkyStep.Right, SkyStep.Open }));
+            return;
+        }
         if (scenario is "unchanged" or "resized" or "multi-image")
         {
             await Send(new { id = turn.GetProperty("id"), result = new { turn = new { id = "v" } } });

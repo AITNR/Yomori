@@ -76,14 +76,14 @@ public sealed partial class SettingsPage
 
     private void ClearSkyPreview(bool clearList = false)
     {
-        if (SkySession.Busy) return;
+        if (SkySession.Busy || SkySession.HeaderOwns) return;
         if (SkySession.Preview != null) StopSky("已停止本地采集，请重新预览。");
         ResetSkyVisuals(clearList);
     }
 
     private async void StopSky(string reason, Action? after = null)
     {
-        if (!_skyActive || _skyStopping) return;
+        if (!_skyActive || _skyStopping || SkySession.HeaderOwns) return;
         _skyStopping = true;
         int epoch = ++_skyEpoch;
         var stopping = SkySession.StopAsync();
@@ -107,6 +107,7 @@ public sealed partial class SettingsPage
     private void WatchSkyTarget()
     {
         if (!_skyActive || _skyStopping || SkySession.Blocked || SkySession.Releasing) return;
+        if (SkySession.HeaderOwns) { UpdateSky(); return; }
         if (_skyAction == SkyAction.Test && VM.IsSurfaceInputLocked(SkySelectedChannel?.Id))
         {
             StopSky("通道输入已锁定，本轮实测停止。");
@@ -145,7 +146,7 @@ public sealed partial class SettingsPage
         var selection = SkyEffectiveEngine?.ToString() ?? SkyEffectiveModel;
         SkyMode.IsEnabled = canSwitch;
         bool ready = target != null && target == _skyWindow?.Target;
-        bool preview = ready && ReferenceEquals(_skyWindow, SkySession.Preview) && !SkySession.Revoked && !SkySession.PreviewExpired;
+        bool preview = !SkySession.HeaderOwns && ready && ReferenceEquals(_skyWindow, SkySession.Preview) && !SkySession.Revoked && !SkySession.PreviewExpired;
         bool hasTask = !string.IsNullOrWhiteSpace(SkyTask.Text);
         SkyLogin.IsEnabled = idle && _skyAccount == null;
         SkyLogout.IsEnabled = canSwitch && _skyAccount != null;
@@ -182,7 +183,7 @@ public sealed partial class SettingsPage
             _skyAccount.Workspace == null ? "[SKY-505] 未确认工作区，请重新查询。不能共享画面。" :
             selection == null ? (_skyNative ? "[SKY-541] 已保存的引擎不可用，请重新选择。" : "[SKY-202] 已保存的模型不可用，请重新选择。") :
             $"{MaskSkyAccount(_skyAccount)} · {selection} · " + (ready ? $"{target!.Name} / {_skyWindow!.Label}" : "尚未选窗");
-        bool pending = _skyAction != SkyAction.None || _skyStopping || SkySession.Preview != null;
+        bool pending = !SkySession.HeaderOwns && (_skyAction != SkyAction.None || _skyStopping || SkySession.Preview != null);
         SkyLiveBar.Visibility = pending || _skyChange != null || SkySession.Blocked ? Visibility.Visible : Visibility.Collapsed;
         SkyStop.Visibility = pending && !SkySession.Blocked ? Visibility.Visible : Visibility.Collapsed;
         SkyStop.IsEnabled = !_skyStopping;

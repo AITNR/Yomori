@@ -20,7 +20,13 @@ public sealed partial class MainWindow
         if (width <= 0) return;
         var right = HeaderRightCluster.ActualWidth + HeaderRightCluster.Margin.Right + 6;
         var left = HeaderBrand.ActualWidth + HeaderBrand.Margin.Left + 6;
-        var commands = HeaderSubpageRunGroup.Visibility == Visibility.Visible ? HeaderSubpageRunGroup.ActualWidth : 0;
+        if (_headerDrive)
+        {
+            var room = Math.Clamp(width - left - right - 120, 145, 438);
+            HeaderDriveGroup.Width = room;
+            DriveTargetLabel.Visibility = room < 260 ? Visibility.Collapsed : Visibility.Visible;
+        }
+        var commands = _headerDrive ? HeaderDriveGroup.Width : HeaderSubpageRunGroup.ActualWidth;
         left = Math.Max(left, Math.Min(right, width - right - commands - 200));
         var margin = new Thickness(left, 0, right, 0);
         if (!HeaderCenterCapsule.Margin.Equals(margin)) HeaderCenterCapsule.Margin = margin;

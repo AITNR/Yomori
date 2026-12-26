@@ -7,25 +7,28 @@ internal sealed class SkyTarget : Form
     private readonly string _run = Guid.NewGuid().ToString("N");
     private readonly System.Windows.Forms.Timer _refresh = new() { Interval = 80 };
     private readonly CancellationTokenSource _end = new();
-    private readonly Sequence _state = new();
+    private readonly Sequence _state;
     private int _painted = -1, _focus;
     private bool _failed;
 
     private sealed class Sequence
     {
+        internal string? Pattern;
         internal int Step, Events, Held, X, Y;
         internal bool Invalid;
         internal void Receive(int code, int x, int y, Size size)
         {
             Events++;
             if (Invalid) return;
-            if (Step == 0 && code == 1 && Held == 0) { Held = 1; return; }
-            if (Step == 0 && code == 2 && Held == 1) { Held = 0; Step++; return; }
-            if (Step is >= 1 and <= 4 && Math.Abs(x - size.Width / 2) < size.Width / 4 &&
+            if (Step >= 5) { Invalid = true; return; }
+            var action = (Pattern ?? "RCWCC")[Step];
+            if (action == 'R' && code == 1 && Held == 0) { Held = 1; return; }
+            if (action == 'R' && code == 2 && Held == 1) { Held = 0; Step++; return; }
+            if (action != 'R' && Math.Abs(x - size.Width / 2) < size.Width / 4 &&
                 Math.Abs(y - size.Height / 2) < size.Height / 8)
             {
-                if (Step == 2 && code == 5 && Held == 0) { X = x; Y = y; Step++; return; }
-                if (Step != 2 && code == 3 && Held == 0) { Held = 2; X = x; Y = y; return; }
+                if (action == 'W' && code == 5 && Held == 0) { X = x; Y = y; Step++; return; }
+                if (action == 'C' && code == 3 && Held == 0) { Held = 2; X = x; Y = y; return; }
                 if (code == 4 && Held == 2 && x == X && y == Y) { Held = 0; Step++; return; }
             }
             Invalid = true;
@@ -44,11 +47,21 @@ internal sealed class SkyTarget : Form
         if (!s.Invalid || s.Step != 0) throw new InvalidOperationException();
         s = new(); Send(1); Send(2); s.Receive(3, 1, 1, new(640, 360));
         if (!s.Invalid) throw new InvalidOperationException();
+        s = new() { Pattern = "CWCRC" };
+        foreach (var msg in new[] { 3, 4, 5, 3, 4, 1, 2, 3, 4 }) Send(msg);
+        if (s.Step != 5 || s.Events != 9 || s.Held != 0 || s.Invalid) throw new InvalidOperationException();
         Console.WriteLine("PASS SkyTarget: released pairs, wheel, repeat and miss");
     }
 
-    internal SkyTarget()
+    internal SkyTarget(bool challenge = false)
     {
+        _state = new();
+        if (challenge)
+        {
+            var actions = "CCCRW".ToCharArray();
+            Random.Shared.Shuffle(actions);
+            _state.Pattern = new string(actions);
+        }
         Text = "Yomori · Skydive 输入实测 " + _run[..6];
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -66,7 +79,7 @@ internal sealed class SkyTarget : Form
         {
             var s = _state;
             return JsonSerializer.SerializeToUtf8Bytes(new { Run = _run, Window = Handle.ToInt64(), Focus = _focus,
-                s.Step, s.Events, s.Held, s.X, s.Y, s.Invalid, Painted = _painted });
+                s.Step, s.Events, s.Held, s.X, s.Y, s.Invalid, s.Pattern, Painted = _painted });
         }
         try
         {
@@ -128,6 +141,8 @@ internal sealed class SkyTarget : Form
         var s = _state;
         var r = ClientRectangle;
         string[] labels = ["按一次 →", "打开菜单", "向下滚动一格", "选择项目 08", "返回", "流程完成"];
+        if (s.Pattern != null && s.Step < 5)
+            labels[s.Step] = s.Pattern[s.Step] switch { 'R' => "按一次 →", 'W' => "向下滚动一格", _ => "单击中央按钮" };
         var error = s.Invalid || _failed;
         var g = e.Graphics;
         g.Clear(Color.FromArgb(14, 27, 41));

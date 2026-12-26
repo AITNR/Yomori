@@ -18,6 +18,7 @@ internal sealed record SkyProbeState
     public required int X { get; init; }
     public required int Y { get; init; }
     public required bool Invalid { get; init; }
+    public string? Pattern { get; init; }
     public required int Painted { get; init; }
 }
 
@@ -42,6 +43,7 @@ internal sealed record SkyReceipt
         var r = JsonSerializer.Deserialize<SkyReceipt>(data) ?? throw Invalid();
         if (r.State is not { } s || r.Seq != sequence || !Guid.TryParseExact(s.Run, "N", out _) || s.Window == 0 || s.Focus <= 0 ||
             s.Invalid || s.Step is < 0 or > 5 || s.Held is < 0 or > 2 || s.Events is < 0 or > 9 || s.Painted < 0 || s.Painted > s.Step ||
+            (s.Pattern is { } p && (p.Length != 5 || p.Count(c => c == 'R') != 1 || p.Count(c => c == 'W') != 1 || p.Count(c => c == 'C') != 3)) ||
             r.Dpi is < 48 or > 960 || r.Width is <= 0 or > 65535 || r.Height is <= 0 or > 65535 ||
             r.X < 0 || r.Y < 0 || r.X >= r.Width || r.Y >= r.Height) throw Invalid();
         return r with { Started = started };
@@ -49,16 +51,32 @@ internal sealed record SkyReceipt
 
     internal void SameTarget(SkyReceipt baseline)
     {
-        if (State.Run != baseline.State.Run || State.Window != baseline.State.Window || State.Focus != baseline.State.Focus ||
+        if (State.Run != baseline.State.Run || State.Window != baseline.State.Window || State.Focus != baseline.State.Focus || State.Pattern != baseline.State.Pattern ||
             (Width, Height, Dpi, X, Y) != (baseline.Width, baseline.Height, baseline.Dpi, baseline.X, baseline.Y)) throw Invalid();
+    }
+
+    // A challenge can change the order, but never the allowed target, buttons or keys.
+    internal SkyStep ExpectedStep(int index)
+    {
+        if (index is < 0 or >= 5) throw Invalid();
+        if (State.Pattern == null) return (SkyStep)index;
+        return State.Pattern[index] switch { 'R' => SkyStep.Right, 'W' => SkyStep.ScrollDown, 'C' => SkyStep.Open, _ => throw Invalid() };
     }
 
     internal bool Complete(int expected, int cx, int cy)
     {
-        int events = expected switch { 0 => 0, 1 => 2, 2 => 4, 3 => 5, 4 => 7, 5 => 9, _ => throw Invalid() };
+        if (expected is < 0 or > 5) throw Invalid();
+        int events = 0;
+        bool pointer = false;
+        for (int i = 0; i < expected; i++)
+        {
+            var step = ExpectedStep(i);
+            events += step == SkyStep.ScrollDown ? 1 : 2;
+            pointer |= step != SkyStep.Right;
+        }
         if (State.Step > expected || State.Step < expected - 1 || State.Events > events) throw Invalid();
         if (Pending || State.Step != expected || State.Painted != expected) return false;
-        if (State.Events != events || State.Held != 0 || expected >= 2 && (State.X != cx || State.Y != cy)) throw Invalid();
+        if (State.Events != events || State.Held != 0 || pointer && (State.X != cx || State.Y != cy)) throw Invalid();
         return true;
     }
 }

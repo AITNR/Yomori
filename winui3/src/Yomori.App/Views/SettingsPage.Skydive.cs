@@ -30,7 +30,7 @@ public sealed partial class SettingsPage
     private readonly DispatcherTimer _skyTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private CodexSessionCoordinator SkySession => VM.CodexSessions;
     private SkydiveConfig SkyConfig => VM.Config.Skydive;
-    private bool SkyIdle => _skyActive && !_skyStopping && !SkySession.Busy && !SkySession.Blocked;
+    private bool SkyIdle => _skyActive && !_skyStopping && !SkySession.Busy && !SkySession.HeaderOwns && !SkySession.Blocked;
     private RdpChannel? SkySelectedChannel => SkyChannel.SelectedItem as RdpChannel;
     private string SkyOverride => (SkyModel.SelectedItem as SkyChoice)?.Id ?? "";
     private string SkyDefaultId => _skyNative ? SkyConfig.DefaultEngine : SkyConfig.DefaultModel;
@@ -202,7 +202,7 @@ public sealed partial class SettingsPage
         _skyActive = false;
         ++_skyEpoch;
         _skyTimer.Stop();
-        _ = SkySession.StopAsync();
+        if (!SkySession.HeaderOwns) _ = SkySession.StopAsync();
         _skyAccount = null;
         _skyModels = [];
         _skyEngines = [];
@@ -343,7 +343,7 @@ public sealed partial class SettingsPage
         UpdateSky();
     }
 
-    private static string MaskSkyAccount(CodexAccount account)
+    internal static string MaskSkyAccount(CodexAccount account)
     {
         var id = account.Identity;
         return id.Length < 5 ? "***" : $"{id[0]}***{id[^2..]}";
