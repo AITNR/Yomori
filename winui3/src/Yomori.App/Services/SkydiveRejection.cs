@@ -15,11 +15,36 @@ internal enum SkyField
 }
 internal enum SkyReason { Unknown = 0, Missing = 1, Unsupported = 2, Invalid = 3, Access = 4, Unavailable = 5 }
 
-internal readonly record struct SkydiveRejection(SkyField Field, SkyReason Reason)
+// Keep parse state separate from the public field/reason code. Never use hints to select a
+// different account, URL, model or transport. Bitsets contain only predefined categories.
+internal enum SkyErrorForm { Classified, Empty, TooLarge, Incomplete, Unreadable, Duplicate, Unexpected,
+    Unrecognized, UnknownParameter, ConflictingFields, ConflictingReasons, NoDetail, Deadline }
+
+internal readonly record struct SkydiveRejection(SkyField Field, SkyReason Reason,
+    SkyErrorForm Form = SkyErrorForm.Classified, int Parameters = 0, int Mentions = 0, int Reasons = 0, int Features = 0)
 {
     internal int Code => (int)Field * 10 + (int)Reason;
     internal string Hint()
     {
+        if (Form != SkyErrorForm.Classified)
+        {
+            string detail = Form switch
+            {
+                SkyErrorForm.Empty => "未提供错误正文",
+                SkyErrorForm.TooLarge => "错误正文超过诊断上限",
+                SkyErrorForm.Incomplete => "错误正文不完整",
+                SkyErrorForm.Unreadable => "无法解析错误正文",
+                SkyErrorForm.Duplicate => "错误字段重复",
+                SkyErrorForm.Unexpected => "未识别的错误结构",
+                SkyErrorForm.UnknownParameter => "服务指出了未识别的参数",
+                SkyErrorForm.ConflictingFields => "响应涉及多个参数，无法确定单一字段",
+                SkyErrorForm.ConflictingReasons => "服务给出了不同的拒绝原因",
+                SkyErrorForm.NoDetail => "响应中没有错误详情",
+                SkyErrorForm.Deadline => "读取错误详情超时",
+                _ => "服务未指明可识别的拒绝原因"
+            };
+            return $"{detail}（分类 {(int)Form:D2}，诊断 000）。";
+        }
         string field = Field switch
         {
             SkyField.Model => "实时模型", SkyField.Effort => "推理强度", SkyField.Input => "初始输入",
@@ -46,7 +71,8 @@ internal readonly record struct SkydiveRejection(SkyField Field, SkyReason Reaso
     {
         const int limit = 16 * 1024;
         caller.ThrowIfCancellationRequested();
-        if (content.Headers.ContentLength is > limit or 0) return default;
+        if (content.Headers.ContentLength is > limit) return new(default, default, SkyErrorForm.TooLarge);
+        if (content.Headers.ContentLength is 0) return new(default, default, SkyErrorForm.Empty);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(request, caller);
         budget.CancelAfter(TimeSpan.FromMilliseconds(1500));
         var token = budget.Token;
@@ -62,7 +88,9 @@ internal readonly record struct SkydiveRejection(SkyField Field, SkyReason Reaso
                 length += n;
             }
             token.ThrowIfCancellationRequested();
-            if (length is 0 or > limit || content.Headers.ContentLength is long known && known != length) return default;
+            if (length > limit) return new(default, default, SkyErrorForm.TooLarge);
+            if (content.Headers.ContentLength is long known && known != length) return new(default, default, SkyErrorForm.Incomplete);
+            if (length == 0) return new(default, default, SkyErrorForm.Empty);
             using var doc = JsonDocument.Parse(bytes.AsMemory(0, length), new() { MaxDepth = 8 });
             return Classify(doc.RootElement);
         }
@@ -71,7 +99,7 @@ internal readonly record struct SkydiveRejection(SkyField Field, SkyReason Reaso
         {
             caller.ThrowIfCancellationRequested();
             FailureLog.Write("sky.signal-detail-unavailable", code: 0, level: FailureLog.Level.Info, localOnly: true);
-            return default;
+            return new(default, default, ex is OperationCanceledException ? SkyErrorForm.Deadline : SkyErrorForm.Unreadable);
         }
         finally { Array.Clear(bytes); }
     }
@@ -94,7 +122,9 @@ internal readonly record struct SkydiveRejection(SkyField Field, SkyReason Reaso
         "keyboard" or "keyboard.keys" or "computer.keyboard" or "computer.keyboard.keys" or "session.computer.keyboard" or "session.computer.keyboard.keys" => SkyField.Keyboard,
         "inspect" or "computer.inspect" or "session.computer.inspect" => SkyField.Inspect,
         "drawing" or "computer.drawing" or "session.computer.drawing" or "session.computer.drawing.supported" => SkyField.Drawing,
-        "timing" or "computer.timing" or "session.computer.timing" or "sleep_mode" or "client_monotonic" or "client_action_freshness" => SkyField.Timing,
+        "timing" or "computer.timing" or "session.computer.timing" or "sleep_mode" or "client_monotonic" or "client_action_freshness" or
+            "session.computer.timing.client_monotonic" or "session.computer.timing.client_action_freshness" or
+            "session.computer.timing.sleep_mode" => SkyField.Timing,
         "command_extensions" or "computer.command_extensions" or "session.computer.command_extensions" => SkyField.Extensions,
         "previews" or "computer.previews" or "session.computer.previews" or "label_text" => SkyField.Previews,
         "frame_telemetry" or "session.frame_telemetry" => SkyField.Telemetry,
@@ -115,24 +145,73 @@ internal readonly record struct SkydiveRejection(SkyField Field, SkyReason Reaso
 
     private static SkydiveRejection Classify(JsonElement root)
     {
-        if (root.ValueKind != JsonValueKind.Object || !Unique(root)) return default;
+        if (!Unique(root)) return new(default, default, SkyErrorForm.Duplicate);
+        if (root.ValueKind is not (JsonValueKind.Object or JsonValueKind.Array or JsonValueKind.String))
+            return new(default, default, SkyErrorForm.Unexpected);
         SkyField field = default;
         SkyReason reason = default;
-        bool conflict = false;
-        void AddField(SkyField value)
+        int parameters = 0, mentions = 0, reasons = 0, features = 0;
+        bool unknownParameter = false, conflict = false, multipleReasons = false, described = false;
+        void AddField(SkyField value, bool structured = false)
         {
-            if (value == SkyField.Unknown) return;
-            if (field != SkyField.Unknown && field != value) conflict = true;
+            if (value == SkyField.Unknown) { unknownParameter |= structured; return; }
+            if (structured) parameters |= 1 << (int)value;
+            else mentions |= 1 << (int)value;
+            if (field != SkyField.Unknown && field != value)
+            {
+                // An SDP error can describe a more specific media constraint. A generic
+                // path and its child are not two independent contradictory parameters.
+                static bool Media(SkyField f) => f is SkyField.Audio or SkyField.Video or SkyField.Codec or
+                    SkyField.Ice or SkyField.Fingerprint or SkyField.MediaDirection or SkyField.DataChannel;
+                if (value == SkyField.Sdp && Media(field)) return;
+                if (field != SkyField.Sdp || !Media(value)) conflict = true;
+            }
             field = value;
         }
         void AddReason(SkyReason value)
         {
-            if (reason != SkyReason.Unknown && reason != value) conflict = true;
+            reasons |= 1 << (int)value;
+            if (reason != SkyReason.Unknown && reason != value) multipleReasons = true;
             reason = value;
         }
         void Describe(string text, bool code)
         {
+            if (string.IsNullOrWhiteSpace(text)) return;
+            described = true;
             string s = text.ToLowerInvariant().Trim();
+            string normalized = s.Replace('_', ' ').Replace('-', ' ');
+            bool ContainsAny(params string[] terms) => terms.Any(t => normalized.Contains(t, StringComparison.Ordinal));
+            // Fixed, non-exclusive hints for opaque errors. These are never diagnoses by themselves.
+            if (ContainsAny("skydive")) features |= 1;
+            if (ContainsAny("realtime", "real time", "webrtc")) features |= 2;
+            if (ContainsAny("header", "user agent", "originator")) features |= 4;
+            if (ContainsAny("client", "desktop", "device", "application")) features |= 8;
+            if (ContainsAny("version", "outdated", "update", "upgrade")) features |= 16;
+            if (ContainsAny("auth", "identity", "token", "credential")) features |= 32;
+            if (ContainsAny("eligib", "entitl", "access", "permission", "allowlist", "not enabled", "forbidden")) features |= 64;
+            if (ContainsAny("quota", "limit", "subscription", "plan", "usage")) features |= 128;
+            if (ContainsAny("region", "country", "territory", "location")) features |= 256;
+            if (ContainsAny("model", "sd fast", "reasoning")) features |= 512;
+            if (ContainsAny("computer", "keyboard", "drawing", "inspect", "timing", "command", "preview")) features |= 1024;
+            if (ContainsAny("input", "prompt", "message", "content")) features |= 2048;
+            if (ContainsAny("sdp", "offer", "answer", "media section", "m line")) features |= 4096;
+            if (ContainsAny("audio", "microphone", "opus")) features |= 8192;
+            if (ContainsAny("video", "codec", "h264", "h.264", "rtp")) features |= 16384;
+            if (ContainsAny("candidate", "fingerprint", "ice ", "dtls", "sctp", "bundle")) features |= 32768;
+            if (ContainsAny("channel", "dcid", "transport")) features |= 65536;
+            if (ContainsAny("session", "conversation")) features |= 131072;
+            if (ContainsAny("json", "body", "payload", "schema", "field", "parameter")) features |= 262144;
+            if (ContainsAny("internal", "temporary", "retry", "try again", "server error")) features |= 524288;
+            if (ContainsAny("beta", "experiment", "feature", "rollout")) features |= 1048576;
+            if (ContainsAny("request", "bad request")) features |= 2097152;
+            if (ContainsAny("workspace", "organization", "account")) features |= 4194304;
+            if (ContainsAny("capacity", "overload", "busy", "concurrent")) features |= 8388608;
+            if (ContainsAny("connection", "handshake", "connectivity")) features |= 16777216;
+            if (ContainsAny("policy", "safety", "restricted", "blocked")) features |= 33554432;
+            if (ContainsAny("failed", "failure", "cannot", "unable", "could not")) features |= 67108864;
+            if (ContainsAny("malformed", "bad format", "parse", "decode", "deserializ")) features |= 134217728;
+            if (ContainsAny("missing", "required", "must", "need", "empty")) features |= 268435456;
+            if (ContainsAny("invalid", "unsupported", "unexpected", "not supported", "unknown")) features |= 536870912;
             if (s is "invalid_request_error" or "invalid_request" or "bad_request" or "validation_error") return;
             string words = s.Replace('_', ' ');
             bool Has(params string[] keys) => keys.Any(k => words.Contains(k, StringComparison.Ordinal));
@@ -169,39 +248,40 @@ internal readonly record struct SkydiveRejection(SkyField Field, SkyReason Reaso
         void Inspect(JsonElement item)
         {
             if (item.ValueKind == JsonValueKind.String) { Describe(item.GetString()!, false); return; }
-            if (item.ValueKind != JsonValueKind.Object) { conflict = true; return; }
+            if (item.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var row in item.EnumerateArray()) Inspect(row);
+                return;
+            }
+            if (item.ValueKind != JsonValueKind.Object) return;
             foreach (var property in item.EnumerateObject())
             {
                 var value = property.Value;
                 if (value.ValueKind == JsonValueKind.Null) continue;
+                if (property.Name is "detail" or "error" or "errors") { Inspect(value); continue; }
                 if (property.Name == "loc" && value.ValueKind == JsonValueKind.Array)
                 {
                     var parts = value.EnumerateArray().Where(x => x.ValueKind != JsonValueKind.Number).Select(x => x.GetString()).ToList();
                     if (parts.FirstOrDefault() == "body") parts.RemoveAt(0);
                     var path = Parameter(string.Join(".", parts));
-                    if (path == SkyField.Unknown) conflict = true;
-                    AddField(path);
+                    AddField(path, structured: true);
                 }
                 else if (property.Name is "param" or "parameter" or "field")
                 {
                     string param = value.GetString() ?? "";
                     if (param.Length == 0) continue;
                     var path = Parameter(param);
-                    if (path == SkyField.Unknown) conflict = true;
-                    AddField(path);
+                    AddField(path, structured: true);
                 }
-                else if ((property.Name is "code" or "type" or "message" or "msg" or "error_description") && value.ValueKind == JsonValueKind.String)
+                else if ((property.Name is "code" or "type" or "message" or "msg" or "error_description" or "reason" or "description") && value.ValueKind == JsonValueKind.String)
                     Describe(value.GetString()!, property.Name is "code" or "type");
             }
         }
         Inspect(root);
-        foreach (string key in new[] { "error", "detail", "errors" })
-        {
-            if (!root.TryGetProperty(key, out var detail) || detail.ValueKind == JsonValueKind.Null) continue;
-            if (detail.ValueKind == JsonValueKind.Array)
-                foreach (var row in detail.EnumerateArray()) Inspect(row);
-            else Inspect(detail);
-        }
-        return conflict ? default : new(field, reason);
+        var form = unknownParameter ? SkyErrorForm.UnknownParameter : conflict ? SkyErrorForm.ConflictingFields :
+            multipleReasons ? SkyErrorForm.ConflictingReasons : field != default || reason != default ? SkyErrorForm.Classified :
+            described ? SkyErrorForm.Unrecognized : SkyErrorForm.NoDetail;
+        return form == SkyErrorForm.Classified ? new(field, reason, form, parameters, mentions, reasons, features) :
+            new(default, default, form, parameters, mentions, reasons, features);
     }
 }

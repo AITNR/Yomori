@@ -63,6 +63,34 @@ internal static class SkydiveChecks
         }
     }
 
+    private static async Task RejectionEvidence()
+    {
+        static async Task<SkydiveRejection> Check(string body, SkyErrorForm form, int code = 0)
+        {
+            using var content = new StringContent(body);
+            var result = await SkydiveRejection.ReadAsync(content, default, default);
+            Require(result.Form == form && result.Code == code && !result.Hint().Contains(Sentinel));
+            return result;
+        }
+        await Check("", SkyErrorForm.Empty);
+        await Check(new string('x', 16385), SkyErrorForm.TooLarge);
+        await Check("<html>private-sentinel</html>", SkyErrorForm.Unreadable);
+        await Check("""{"error":{"message":"invalid sdp","Message":"private-sentinel"}}""", SkyErrorForm.Duplicate);
+        await Check("""{"private":{"message":"invalid sdp"}}""", SkyErrorForm.NoDetail);
+        await Check("""{"error":{"param":"private-sentinel"}}""", SkyErrorForm.UnknownParameter);
+        var ambiguous = await Check("""{"error":{"param":"session.model","message":"invalid transport.sdp"}}""", SkyErrorForm.ConflictingFields);
+        Require(ambiguous.Parameters == 1 << (int)SkyField.Model && ambiguous.Mentions == 1 << (int)SkyField.Sdp);
+        var combined = await Check("""{"error":{"code":"model_not_found","message":"The model sd-fast does not exist or you do not have access to it."}}""", SkyErrorForm.ConflictingReasons);
+        Require(combined.Reasons == ((1 << (int)SkyReason.Access) | (1 << (int)SkyReason.Unavailable)));
+        var unknown = await Check("""{"error":{"message":"private-sentinel","code":"bad_request"}}""", SkyErrorForm.Unrecognized);
+        Require(unknown.Features == (1 << 21));
+        await Check("""{"error":{"param":"transport.sdp","message":"SDP offer missing audio track"}}""", SkyErrorForm.Classified, 171);
+        await Check("""{"error":{"message":"SDP offer missing audio track","param":"transport.sdp"}}""", SkyErrorForm.Classified, 171);
+        await Check("""{"detail":{"error":{"message":"Unsupported parameter: session.computer.timing"}}}""", SkyErrorForm.Classified, 92);
+        await Check("""{"error":{"code":"invalid_value","param":"session.computer.timing.client_monotonic"}}""", SkyErrorForm.Classified, 93);
+        Console.WriteLine("PASS Skydive rejection evidence: distinct empty, opaque, duplicate, nested, SDP child and conflicting clues");
+    }
+
     private static async Task Rejections(Fake mock, SkydiveBackend backend, SkydiveEngine engine)
     {
         var cases = new (string Body, int Detail)[]
@@ -110,6 +138,7 @@ internal static class SkydiveChecks
             try { await Call(cancel.Token); throw new InvalidOperationException("cancel ignored"); }
             catch (OperationCanceledException) when (cancel.IsCancellationRequested) { Require(mock.Posts == calls + 1); }
             Require(observed.Contains("sky.signal-http") && observed.All(name => !name.Contains(Sentinel)));
+            Require(!observed.Any(name => name.StartsWith("sky.signal-") && name != "sky.signal-http"));
         }
         finally { FailureLog.FailureObserver = saved; mock.Respond = null; mock.Status = HttpStatusCode.OK; }
         Console.WriteLine("PASS Skydive 400/422: bounded diagnostics, parameter conflicts, redaction, timeout, cancellation and single POST");
@@ -195,6 +224,7 @@ internal static class SkydiveChecks
             Require(mock.Posts == before + 1 && failure.Message.Contains($"HTTP {status}："));
         }
         Console.WriteLine("PASS Skydive HTTP status: numeric only, no response text, no retry");
+        await RejectionEvidence();
         await Rejections(mock, backend, engine);
         mock.Status = HttpStatusCode.OK;
         mock.Respond = () => throw new HttpRequestException(Sentinel);

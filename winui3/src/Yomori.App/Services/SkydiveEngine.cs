@@ -128,6 +128,15 @@ internal sealed class SkydiveBackend : IDisposable
                     var detail = await SkydiveRejection.ReadAsync(response.Content, token, ct);
                     ct.ThrowIfCancellationRequested();
                     FailureLog.Write("sky.signal-detail", code: detail.Code, level: FailureLog.Level.Warning, localOnly: true);
+                    if (detail.Code == 0)
+                    {
+                        void Local(string name, int value) => FailureLog.Write(name, code: value, level: FailureLog.Level.Info, localOnly: true);
+                        Local("sky.signal-form", (int)detail.Form);
+                        Local("sky.signal-parameters", detail.Parameters);
+                        Local("sky.signal-mentions", detail.Mentions);
+                        Local("sky.signal-reasons", detail.Reasons);
+                        Local("sky.signal-features", detail.Features);
+                    }
                     hint = detail.Hint();
                 }
                 throw new CodexFailure($"Skydive 信令 HTTP {status}：{hint}", issue);
