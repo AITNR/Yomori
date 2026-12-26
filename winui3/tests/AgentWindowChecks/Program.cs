@@ -258,7 +258,8 @@ const string processExe = "sample.exe";
 var keyPath = Path.GetTempFileName();
 var windowJournal = Directory.CreateTempSubdirectory("yomori-window-check-").FullName;
 var key = AgentKeyStore.DeriveKey("fixture-password", user);
-using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+// Includes a full six-second timeout followed by a late video binding receipt.
+using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(35));
 FailureLog.Configure(windowJournal, windowJournal);
 try
 {
@@ -303,6 +304,33 @@ try
         legacy.Reply(observation, true, "discard");
         try { await observing; throw new Exception("Revoked observation returned a frame"); }
         catch (OperationCanceledException) when (!deadline.IsCancellationRequested) { }
+    }
+    using (var cancelVideoProbe = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token))
+    {
+        int reservations = 0;
+        string? reserved = null;
+        var probeCall = new McpCallFrame { Op = "gpu_video_info", Button = "observe", ProcessExe = processExe,
+            Text = new string('a', 32), Key = "123" };
+        var openingVideo = server.CaptureGpuAsync(probeCall, pinned, cancelVideoProbe.Token, epoch,
+            validateReply: reply => { reservations++; reserved = reply.WindowBinding; }, drainObservation: true);
+        var videoProbe = legacy.Expect("gpu_video_info");
+        Require(videoProbe.Button == "observe" && videoProbe.Text == probeCall.Text && videoProbe.WindowInput == null,
+            "Subscription requested an input binding");
+        cancelVideoProbe.Cancel();
+        Require(!openingVideo.IsCompleted, "Released a pending video reservation early");
+        legacy.Reply(videoProbe, true, "123", binding: new string('b', 32));
+        try { await openingVideo; throw new Exception("Cancelled video probe published its binding"); }
+        catch (OperationCanceledException) when (!deadline.IsCancellationRequested) { }
+        Require(reservations == 1 && reserved == new string('b', 32), "Lost or duplicated video reservation");
+        var releasing = server.ReleaseWindowVideoAsync(pinned, processExe, reserved!);
+        var releaseCall = legacy.Expect("gpu_video_release");
+        Require(releaseCall.Key == reserved, "Released another video binding");
+        legacy.Reply(releaseCall, true, "released");
+        await releasing;
+        await ExpectRejection(server.CaptureGpuAsync(new McpCallFrame { Op = "gpu_video_info", Button = "control", Text = probeCall.Text },
+            pinned, deadline.Token, epoch, validateReply: _ => reservations++, drainObservation: true));
+        Require(reservations == 1, "Invalid video request reached the observer");
+        Console.WriteLine("PASS Skydive: late observe-only video reservation drained and released");
     }
     await ExpectRejection(server.CaptureGpuAsync(new McpCallFrame { Op = "sky_window_check_v1", Button = "probe", ProcessExe = "game.exe" },
         pinned, deadline.Token, epoch, drainObservation: true));
@@ -519,7 +547,14 @@ try
     await ExpectRejection(wrongVersion);
     var lateVideo = StartVideo();
     var lateCall = legacy.Expect("gpu_video_start_v1");
+    int committedImages = 0;
+    ValueTask CommitSample() { committedImages++; return ValueTask.CompletedTask; }
+    await server.CommitObservation(pinned, epoch, CommitSample);
     server.RevokeCaptures();
+    try { await server.CommitObservation(pinned, epoch, CommitSample); throw new Exception("Stale image committed"); }
+    catch (InvalidOperationException) { Require(committedImages == 1, "Revoked epoch reached the writer"); }
+    await ExpectRejection(server.ReleaseWindowVideoAsync("wrong-generation", processExe, "observe-only", requireReceipt: true));
+    await ExpectRejection(server.StopWindowVideoAsync("wrong-generation", processExe, "observe-only", "video-slot", requireReceipt: true));
     legacy.Reply(lateCall, true, "window_publisher_v1");
     await ExpectRejection(lateVideo);
     await ExpectRejection(StartVideo());
@@ -792,6 +827,7 @@ try
     using var videoPeer = await Connect(agentVersion: "3.2.25");
     var videoGeneration = server.CurrentGeneration!;
     Require(server.SupportsVideoActivation, "Missing video activation version gate");
+    await SubscriptionVideoChecks.Run(server, videoPeer, videoGeneration, deadline.Token);
     var candidates = new[] { new string('a', 32), new string('b', 32) };
     var selector = new string('c', 32);
     IReadOnlySet<string>? preserved = null;

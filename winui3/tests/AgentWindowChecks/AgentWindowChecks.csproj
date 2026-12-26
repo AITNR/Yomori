@@ -25,6 +25,9 @@
     <Compile Include="..\..\src\Yomori.App\Services\ReadOnlyFrameBuffer.cs" Link="Production\ReadOnlyFrameBuffer.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\WindowFrameFanout.cs" Link="Production\WindowFrameFanout.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\WindowVideoLayout.cs" Link="Production\WindowVideoLayout.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\SubscriptionVideo.cs" Link="Production\SubscriptionVideo.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\WindowVideoRun.cs" Link="Production\WindowVideoRun.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\CodexObservationGuard.cs" Link="Production\CodexObservationGuard.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\WindowFrameOpen.cs" Link="Production\WindowFrameOpen.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\LocalMcpAccess.cs" Link="Production\LocalMcpAccess.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentKeyStore.cs" Link="Production\AgentKeyStore.cs" />

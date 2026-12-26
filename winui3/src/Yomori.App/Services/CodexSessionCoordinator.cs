@@ -10,6 +10,7 @@ internal sealed class CodexSessionCoordinator
     private TaskCompletionSource? _settled;
     private CodexObservationGuard? _grant;
     private WindowGpuCapture? _slot;
+    private SubscriptionVideo? _video;
     private CodexWindow? _bound;
     private bool _cleanupFailed;
     private FreeRdpChannelInput? _input;
@@ -18,36 +19,57 @@ internal sealed class CodexSessionCoordinator
     internal bool CanTest => _input != null && !InputUncertain && !PreviewExpired && !Revoked;
     internal string? TestHint { get; private set; }
 
-    internal CodexWindow? Preview => _slot?.Window;
-    internal bool PreviewExpired => _slot?.Expired == true;
-    internal bool Busy => _operation != null;
+    internal CodexWindow? Preview => _video?.Window ?? _slot?.Window;
+    internal bool Continuous => _video != null;
+    internal bool PreviewExpired => _video?.Expired ?? (_slot?.Expired == true);
+    internal bool Busy => _settled != null;
     internal bool Blocked => _cleanupFailed;
-    internal bool Revoked => _grant?.Token.IsCancellationRequested == true;
+    internal bool Releasing { get; private set; }
+    internal bool Revoked => _grant?.Token.IsCancellationRequested == true || _video?.Invalid == true;
     internal Task Settled => _settled?.Task ?? Task.CompletedTask;
 
     internal Task StopAsync()
     {
         _grant?.Revoke();
-        if (_operation != null) _operation.Cancel();
-        else Release();
-        return Settled;
+        if (Busy)
+        {
+            var pending = Settled;
+            _operation?.Cancel();
+            return pending;
+        }
+        if (_grant == null || Blocked) return Task.CompletedTask;
+        var settled = _settled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        return ClosePreviewAsync(settled);
     }
 
-    private void Release()
+    private async Task ClosePreviewAsync(TaskCompletionSource settled)
+    {
+        try { await ReleaseAsync(); }
+        finally { _settled = null; settled.TrySetResult(); }
+    }
+
+    private async Task ReleaseAsync()
     {
         if (_grant is not { } grant || _cleanupFailed) return;
+        Releasing = true;
         _input = null;
         TestHint = null;
         grant.Revoke();
         if (_bound != null) _bound.Target.Client.InputStarting -= grant.Revoke;
-        try { _slot?.Dispose(); }
+        try
+        {
+            if (_video != null) await _video.DisposeAsync();
+            _slot?.Dispose();
+        }
         catch
         {
             FailureLog.Write("codex.preview-release");
             _cleanupFailed = true;
             return; // Do not hand a second target a lease after uncertain cleanup.
         }
+        finally { Releasing = false; }
         _slot = null;
+        _video = null;
         _bound = null;
         _grant = null;
         grant.Dispose();
@@ -65,7 +87,7 @@ internal sealed class CodexSessionCoordinator
             await work(operation.Token);
             operation.Token.ThrowIfCancellationRequested();
             if (Revoked) throw new CodexFailure("目标已改变或其他操作已接管，本轮停止。");
-            keep = retainPreview && _slot != null;
+            keep = retainPreview && Preview != null;
         }
         catch (SkydiveLive.CleanupUnconfirmed)
         {
@@ -81,7 +103,7 @@ internal sealed class CodexSessionCoordinator
         }
         finally
         {
-            if (!keep) Release();
+            if (!keep) await ReleaseAsync();
             _cleanupFailed |= unconfirmed;
             _operation = null;
             _settled = null;
@@ -89,7 +111,8 @@ internal sealed class CodexSessionCoordinator
         }
     }
 
-    internal async Task PreviewAsync(CodexWindow window, Action validate, Func<CodexFrame, CancellationToken, Task> show, CancellationToken stop)
+    internal async Task PreviewAsync(CodexWindow window, Action validate, Func<CodexFrame, CancellationToken, Task> show,
+        CancellationToken stop, int continuousFps = 0)
     {
         validate();
         if (_grant != null) throw new CodexFailure("请先停止上一个窗口的预览。");
@@ -102,6 +125,12 @@ internal sealed class CodexSessionCoordinator
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(stop, grant.Token);
         var ct = linked.Token;
         validate();
+        if (continuousFps != 0)
+        {
+            _video = await Task.Run(() => SubscriptionVideo.OpenAsync(window, continuousFps, grant, ct), ct);
+            await CaptureAsync(validate, show, ct);
+            return;
+        }
         _slot = await Task.Run(() => WindowGpuCapture.OpenAsync(window, ct), ct);
         var preview = await CaptureAsync(validate, show, ct);
         if (!_slot.IsTestWindow) return;
@@ -131,8 +160,8 @@ internal sealed class CodexSessionCoordinator
             validate();
         }
         Check();
-        var slot = _slot ?? throw new CodexFailure("请重新预览。");
-        var frame = await Task.Run(() => slot.ReadAsync(ct), ct);
+        var frame = _video is { } video ? await video.ReadAsync(ct) :
+            _slot is { } slot ? await Task.Run(() => slot.ReadAsync(ct), ct) : throw new CodexFailure("请重新预览。");
         Check();
         await show(frame, ct);
         Check();
@@ -158,24 +187,34 @@ internal sealed class CodexSessionCoordinator
     }
 
     internal async Task<CodexProposal?> RunAsync(CodexWindow window, CodexAccount account, SkydiveEngine? engine, string? model, string task,
-        Action validate, Func<CodexFrame, CancellationToken, Task> show, Action<string> status, CancellationToken stop)
+        Action validate, Func<CodexFrame, CancellationToken, Task> show, Action<string> status, CancellationToken stop,
+        Action<int>? submitted = null)
     {
         if ((engine == null) == (model == null) || model is { Length: 0 })
             throw new CodexFailure("必须明确选择一种可用的连接模式。", CodexIssue.Protocol);
         account.RequireWorkspace();
         if (PreviewExpired) throw new CodexFailure("窗口预览已过期，请刷新窗口并重新预览。");
-        if (InputUncertain || Testing || _slot == null || _grant is not { } grant || !ReferenceEquals(Preview, window) ||
+        if (InputUncertain || Testing || Preview == null || _grant is not { } grant || !ReferenceEquals(Preview, window) ||
             !ReferenceEquals(_bound, window) || string.IsNullOrWhiteSpace(task) || task.Length > 1000)
             throw new CodexFailure("请确认任务并重新预览所选窗口。");
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(stop, grant.Token);
         var ct = linked.Token;
-        void Check() { ct.ThrowIfCancellationRequested(); grant.Token.ThrowIfCancellationRequested(); validate(); }
+        void Check()
+        {
+            ct.ThrowIfCancellationRequested();
+            grant.Token.ThrowIfCancellationRequested();
+            if (Revoked) throw new CodexFailure("窗口视频源已失效，请重新选窗。", CodexIssue.Target);
+            validate();
+        }
         Check();
         using var client = await CodexAppServerClient.StartAsync(ct);
         client.Rpc.SharingRevoked = grant.Token;
+        var target = window.Target;
+        client.Rpc.CommitObservation = write => target.Server.CommitObservation(target.Generation, target.Epoch, write);
         Check();
         if (engine != null)
         {
+            if (_slot == null || Continuous) throw new CodexFailure("需要重新预览原生视频窗口。", CodexIssue.Target);
             using var backend = await SkydiveBackend.OpenAsync(client, account, ct);
             Check();
             await SkydiveLive.RunAsync(_slot, backend, engine, task, Check, token => client.RequireAccountAsync(account, token),
@@ -184,7 +223,7 @@ internal sealed class CodexSessionCoordinator
             return null;
         }
         var session = new CodexChannelSession(client, token => CaptureAsync(Check, show, token), Check,
-            message => { Check(); status(message); });
+            message => { Check(); status(message); }, submitted);
         var proposal = await session.RunAsync(account, model!, task, ct);
         Check();
         return proposal;

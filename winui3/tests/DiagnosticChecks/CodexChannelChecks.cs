@@ -41,6 +41,9 @@ internal static class CodexChannelChecks
     {
         Reject(() => CodexAppServerClient.VerifyConfig(JsonSerializer.SerializeToElement(Config(true))));
         SharingConflicts();
+        Check(CodexAppServerClient.InteractiveModelId("vision.v2:preview"));
+        foreach (var invalid in new[] { "", "vision-batch", "model:Batch", "other/BATCH", "bad id", "bad\n", new string('a', 129) })
+            Check(!CodexAppServerClient.InteractiveModelId(invalid));
         var firstTarget = new CodexObservationGuard.Target("one", "first");
         var secondTarget = new CodexObservationGuard.Target("two", "second");
         using (var first = CodexObservationGuard.TryObserve(firstTarget) ?? throw new Exception("missing first lease"))
@@ -65,8 +68,9 @@ internal static class CodexChannelChecks
         foreach (string scenario in new[] { "preview", "revoke", "duplicate", "lost", "unknown", "restore", "cancel-login", "logout-failed",
             "changed", "no-vision", "missing", "catalog-change", "thread-change", "frame-change", "observe-change", "stale", "refused",
             "rerouted", "native-auth-change", "catalog-loop", "answer", "logout-changed", "workspace-change", "missing-workspace",
-            "cancel-start", "cancel-start-event" })
+            "cancel-start", "cancel-start-event", "multi-image", "unchanged", "resized" })
             SimulateAsync(scenario).GetAwaiter().GetResult();
+        Console.WriteLine("PASS OpenDive subscription: model filter, extra images, unchanged handoff and resize rejection");
     }
 
     private static async Task SimulateAsync(string scenario)
@@ -165,11 +169,13 @@ internal static class CodexChannelChecks
         Check(await login == expected);
         int captures = 0;
         string last = "";
+        var submitted = new List<int>();
         var session = new CodexChannelSession(client, _ =>
         {
-            var frame = Frame(++captures == 1 ? "AQ==" : "Ag==");
+            var frame = Frame(++captures == 1 || scenario == "unchanged" ? "AQ==" : captures == 2 ? "Ag==" : "Aw==");
+            if (scenario == "resized" && captures == 2) frame = frame with { ClientWidth = 1200 };
             return Task.FromResult(scenario == "stale" ? frame with { CapturedAt = 1 } : frame);
-        }, () => { }, text => last = text);
+        }, () => { }, text => last = text, submitted.Add);
         var run = session.RunAsync(expected, "vision", "sample", stop.Token);
         if (scenario == "changed")
         {
@@ -280,6 +286,36 @@ internal static class CodexChannelChecks
         }
         Task Tool(int id, string callId, string tool, object arguments) => Send(new { id, method = "item/tool/call",
             @params = new { threadId = "t", turnId = "v", callId, tool, arguments } });
+        if (scenario is "unchanged" or "resized" or "multi-image")
+        {
+            await Send(new { id = turn.GetProperty("id"), result = new { turn = new { id = "v" } } });
+            await Send(new { method = "item/completed", @params = new { threadId = "t", turnId = "v",
+                item = new { type = "agentMessage", text = "old-message" } } });
+            for (int i = 0; i < 2; i++)
+            {
+                await Tool(120 + i, "observe" + i, "observe_channel", new { });
+                await Account();
+                await Account();
+                if (scenario == "resized" || (scenario == "unchanged" && i == 1))
+                {
+                    await Reply("turn/interrupt", new { });
+                    if (scenario == "resized") await Fails(run, CodexIssue.Protocol);
+                    else Check(await run == null && last.Contains("交还") && !last.Contains("old-message"));
+                    Check(submitted.SequenceEqual(new[] { 1 }) && captures == i + 2);
+                    return;
+                }
+                var items = (await Read(null)).GetProperty("result").GetProperty("contentItems");
+                if (scenario == "unchanged") Check(items.GetArrayLength() == 1 && !items.GetRawText().Contains("inputImage"));
+                else Check(items.GetArrayLength() == 2 && CodexRpc.Text(items[1], "imageUrl") ==
+                    "data:image/png;base64," + (i == 0 ? "Ag==" : "Aw=="));
+            }
+            await Send(new { method = "item/completed", @params = new { threadId = "t", turnId = "v",
+                item = new { type = "agentMessage", phase = "commentary", text = "not-final" } } });
+            await Send(new { method = "turn/completed", @params = new { threadId = "t", turn = new { id = "v", status = "completed" } } });
+            Check(await run == null && captures == 3 && submitted.SequenceEqual(new[] { 1, 2, 3 }) &&
+                !last.Contains("not-final") && !last.Contains("old-message") && last.Contains("未收到文字回复"));
+            return;
+        }
         await Tool(100, "one", scenario == "unknown" ? "shell" : "observe_channel", new { });
         await Send(new { id = turn.GetProperty("id"), result = new { turn = new { id = "v" } } });
         if (scenario != "unknown")

@@ -200,6 +200,9 @@ internal sealed class CodexRpc : IDisposable
     internal Task InitializedAsync(CancellationToken ct) => SendAsync(new { method = "initialized", @params = new { } }, ct);
     internal Task ReplyAsync(JsonElement id, object result, CancellationToken ct) => SendAsync(new { id, result }, ct, true);
 
+    // Check capture ownership before the payload and again at the JSONL commit boundary.
+    internal Func<Func<ValueTask>, ValueTask>? CommitObservation { private get; set; }
+
     private async Task SendAsync(object payload, CancellationToken ct, bool tool = false, bool frame = false)
     {
         ct.ThrowIfCancellationRequested();
@@ -211,10 +214,19 @@ internal sealed class CodexRpc : IDisposable
             _stop.Token.ThrowIfCancellationRequested();
             ct.ThrowIfCancellationRequested();
             if (frame || tool) SharingRevoked.ThrowIfCancellationRequested();
-            await _output.WriteAsync(bytes.AsMemory(), ct).ConfigureAwait(false);
-            if (frame || tool) SharingRevoked.ThrowIfCancellationRequested();
-            if (tool) Interlocked.Exchange(ref _toolPending, 0);
-            await _output.WriteAsync(new byte[] { 10 }.AsMemory(), ct).ConfigureAwait(false);
+            var fence = frame || tool ? CommitObservation : null;
+            ValueTask WriteBody() => _output.WriteAsync(bytes.AsMemory(), ct);
+            if (fence != null) await fence(WriteBody).ConfigureAwait(false);
+            else await WriteBody().ConfigureAwait(false);
+            ValueTask CompleteLine()
+            {
+                ct.ThrowIfCancellationRequested();
+                if (frame || tool) SharingRevoked.ThrowIfCancellationRequested();
+                if (tool) Interlocked.Exchange(ref _toolPending, 0);
+                return _output.WriteAsync(new byte[] { 10 }.AsMemory(), ct);
+            }
+            if (fence != null) await fence(CompleteLine).ConfigureAwait(false);
+            else await CompleteLine().ConfigureAwait(false);
             await _output.FlushAsync(ct).ConfigureAwait(false);
         }
         catch

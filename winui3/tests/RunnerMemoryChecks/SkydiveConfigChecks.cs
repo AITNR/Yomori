@@ -28,12 +28,22 @@ internal static class SkydiveConfigChecks
                 "Only the canonical section may be saved");
             foreach (var sky in new[] { loaded.Skydive, imported.Skydive, manager.LoadExisting().Skydive })
             {
+                Check(sky.PreferredMode == SkydiveConfig.Subscription, "Legacy engine hints must not force native mode");
                 Check(sky.DefaultEngine == (useLegacy ? "old/low" : "new/low"), "Section precedence depends on order");
                 Check(sky.Profiles.Count == (useLegacy ? 2 : 0), "Profile sections were combined or lost");
                 if (useLegacy) Check(sky.DefaultModel == "vision" && sky.Profiles[0].TemplateFor("a") == "menu" &&
                     sky.Profiles[0].EngineOverride == "x/high" && sky.Profiles[0].ModelOverride == "other" &&
                     sky.Profiles[1].ChannelId == "b", "Legacy profile changed");
             }
+        }
+        foreach (var (raw, expected) in new[] { ("native", SkydiveConfig.Native), ("subscription", SkydiveConfig.Subscription), ("unknown", "") })
+        {
+            var json = JsonSerializer.Serialize(new { skydive = new { preferred_mode = raw } });
+            File.WriteAllText(path, json);
+            var imported = JsonSerializer.Deserialize<AppConfig>(json)!;
+            imported.Sanitize();
+            Check(imported.Skydive.PreferredMode == expected && manager.LoadExisting().Skydive.PreferredMode == expected,
+                "Invalid or explicit mode silently changed");
         }
         foreach (var invalid in new[] { "{\"skydrive\":true}", "{\"skydive\":[]}" })
         {
@@ -55,6 +65,9 @@ internal static class SkydiveConfigChecks
             var config = manager.LoadExisting();
             var sky = config.Skydive;
             Check(sky.DefaultModel == "" && sky.Profiles.Count == 0, "Legacy settings should start empty");
+            Check(new SkydiveConfig().PreferredMode == SkydiveConfig.Subscription && sky.PreferredMode == SkydiveConfig.Subscription,
+                "Fresh and missing sections must default to subscription");
+            sky.PreferredMode = SkydiveConfig.Native;
             var first = new SkydiveProfile { Name = "one", ChannelId = "a", ProcessExe = "game.exe", InstructionTemplate = "menu" };
             var second = new SkydiveProfile { Name = "two", ChannelId = "a", ProcessExe = "game.exe", ModelOverride = "other" };
             var third = new SkydiveProfile { Name = "three", ChannelId = "b", InstructionTemplate = "describe" };
@@ -86,6 +99,8 @@ internal static class SkydiveConfigChecks
                   edit.Profiles[1].ModelOverride == "other" && restored.Skydive.Profiles[1].EngineOverride == "assigned/low",
                   "Engine edit changed subscription preferences or original profile");
             var copy = restored.CloneWithTasks(Array.Empty<TaskConfig>());
+            Check(copy.Skydive.PreferredMode == SkydiveConfig.Native, "Saved native mode lost during clone");
+            copy.Skydive.PreferredMode = SkydiveConfig.Subscription;
             copy.Skydive.Profiles.RemoveAt(0);
             copy.Skydive.DefaultModel = "changed";
             Check(copy.Skydive.DefaultEngine == "assigned/medium" && copy.Skydive.Profiles[0].EngineOverride == "assigned/low", "Live preferences lost");
@@ -96,7 +111,7 @@ internal static class SkydiveConfigChecks
             Check(repaired.Id != second.Id && repaired.ProcessExe == "" && repaired.InstructionTemplate == "", "Unsafe or duplicate hints survived");
             using var doc = JsonDocument.Parse(File.ReadAllText(path));
             var section = doc.RootElement.GetProperty("skydive");
-            Check(section.EnumerateObject().All(p => p.Name is "profiles" or "default_model" or "default_engine"), "Unexpected account state");
+            Check(section.EnumerateObject().All(p => p.Name is "profiles" or "default_model" or "default_engine" or "preferred_mode"), "Unexpected account state");
             foreach (var row in section.GetProperty("profiles").EnumerateArray())
                 Check(row.EnumerateObject().All(p => p.Name is "id" or "name" or "channel_id" or "process_exe" or "model_override" or "engine_override" or "instruction_template"), "Unexpected live window state");
             using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
@@ -106,6 +121,7 @@ internal static class SkydiveConfigChecks
                 catch (UnauthorizedAccessException) { }
             }
             var afterFailure = manager.LoadExisting().Skydive;
+            Check(afterFailure.PreferredMode == SkydiveConfig.Native, "Failed save changed connection mode");
             Check(afterFailure.Profiles.SequenceEqual(sky.Profiles) && afterFailure.DefaultEngine == sky.DefaultEngine &&
                   afterFailure.DefaultModel == sky.DefaultModel, "Failed save changed previous file");
         }

@@ -188,6 +188,13 @@ internal sealed class CodexAppServerClient : IDisposable
         return models;
     }
 
+    // Interactive subscription turns cannot use batch-only catalog entries.
+    internal static bool InteractiveModelId(string id) => id.Length is > 0 and <= 128 &&
+        id.All(c => char.IsAsciiLetterOrDigit(c) || c is '~' or '.' or '_' or ':' or '/' or '-') &&
+        !id.EndsWith("-batch", StringComparison.OrdinalIgnoreCase) &&
+        !id.EndsWith(":batch", StringComparison.OrdinalIgnoreCase) &&
+        !id.EndsWith("/batch", StringComparison.OrdinalIgnoreCase);
+
     internal async Task<string[]> ModelsAsync(CancellationToken ct)
     {
         string? cursor = null;
@@ -199,8 +206,7 @@ internal sealed class CodexAppServerClient : IDisposable
             {
                 if (row.TryGetProperty("hidden", out var hidden) && hidden.GetBoolean() ||
                     !row.TryGetProperty("inputModalities", out var modes) || !modes.EnumerateArray().Any(m => m.GetString() == "image") ||
-                    Text(row, "model") is not { Length: > 0 and <= 128 } id || id.Any(char.IsControl) ||
-                    id.Trim() != id || models.Contains(id)) continue;
+                    Text(row, "model") is not string id || !InteractiveModelId(id) || models.Contains(id)) continue;
                 if (row.TryGetProperty("isDefault", out var primary) && primary.GetBoolean()) models.Insert(0, id);
                 else models.Add(id);
             }

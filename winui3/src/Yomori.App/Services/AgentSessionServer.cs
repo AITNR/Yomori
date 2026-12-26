@@ -727,9 +727,22 @@ public sealed partial class AgentSessionServer : IDisposable
 
     internal void RevokeCaptures()
     {
-        if (_session is not { } session) return;
-        Interlocked.Increment(ref session.WindowVideoStopEpoch);
-        Interlocked.Increment(ref session.WindowInputStopEpoch);
+        lock (_gate)
+        {
+            if (_session is not { } session) return;
+            Interlocked.Increment(ref session.WindowVideoStopEpoch);
+            Interlocked.Increment(ref session.WindowInputStopEpoch);
+        }
+    }
+
+    // Only initiate the JSONL delimiter under the generation gate; never await I/O here.
+    internal ValueTask CommitObservation(string generation, int epoch, Func<ValueTask> beginWrite)
+    {
+        lock (_gate)
+        {
+            if (CaptureEpoch(generation) != epoch) throw new InvalidOperationException("窗口取帧已撤销");
+            return beginWrite();
+        }
     }
 
     // Only the verified read-only publisher bypasses WindowCaptureGate. No per-frame RPC.
@@ -746,9 +759,9 @@ public sealed partial class AgentSessionServer : IDisposable
             throw new InvalidOperationException("窗口视频发布未就绪，请更新代理并重连");
     }
 
-    internal async Task StopWindowVideoAsync(string generation, string exe, string binding, string slot)
+    internal async Task StopWindowVideoAsync(string generation, string exe, string binding, string slot, bool requireReceipt = false)
     {
-        if (!IsCurrentGeneration(generation)) return;
+        if (!requireReceipt && !IsCurrentGeneration(generation)) return;
         var call = new McpCallFrame { Op = "gpu_video_stop", ProcessExe = exe, Key = binding, Text = slot };
         var reply = await CallMcpAsync(generation, call, TimeSpan.FromSeconds(1), CancellationToken.None,
             () => IsCurrentGeneration(generation)).ConfigureAwait(false);
@@ -756,9 +769,9 @@ public sealed partial class AgentSessionServer : IDisposable
             throw new InvalidOperationException("无法确认只读视频采集已停止");
     }
 
-    internal async Task ReleaseWindowVideoAsync(string generation, string exe, string binding)
+    internal async Task ReleaseWindowVideoAsync(string generation, string exe, string binding, bool requireReceipt = false)
     {
-        if (!IsCurrentGeneration(generation)) return;
+        if (!requireReceipt && !IsCurrentGeneration(generation)) return;
         var call = new McpCallFrame { Op = "gpu_video_release", ProcessExe = exe, Key = binding };
         var reply = await CallMcpAsync(generation, call, TimeSpan.FromSeconds(1), CancellationToken.None,
             () => IsCurrentGeneration(generation)).ConfigureAwait(false);
@@ -815,12 +828,21 @@ public sealed partial class AgentSessionServer : IDisposable
                 if (drainObservation)
                 {
                     if (!(call.Op == "gpu_v2_png" || (call.Op == "gpu_v2_info" && call.Button == "observe") ||
+                        (call.Op == "gpu_video_info" && call.Button == "observe" && call.Text.Length == 32 &&
+                         !string.IsNullOrEmpty(call.ProcessExe) && call.WindowInput == null && call.AfterInputSequence == null && validateReply != null) ||
                         (call.Op == "sky_window_check_v1" && call.Button == "probe" && call.ProcessExe?.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase) == true)))
                         throw new InvalidOperationException("仅允许等待只读窗口采集回包。");
                     cancellation.ThrowIfCancellationRequested();
                     reply = await CallMcpAsync(session, call, TimeSpan.FromSeconds(6), CancellationToken.None,
-                        () => !cancellation.IsCancellationRequested && Valid()).ConfigureAwait(false);
+                        () => !cancellation.IsCancellationRequested && Valid(), releaseLateProbe: call.Op == "gpu_video_info").ConfigureAwait(false);
                     if (reply.DeliveryUncertain) throw new CaptureUnconfirmedException();
+                    if (call.Op == "gpu_video_info" && reply.Ok)
+                    {
+                        // Each successful probe owns one reservation. Hand off only its
+                        // binding for cleanup, even if cancellation won the race.
+                        validateReply!(reply);
+                        validateReply = null;
+                    }
                     cancellation.ThrowIfCancellationRequested();
                 }
                 else reply = await CallMcpAsync(session, call, TimeSpan.FromSeconds(4), cancellation, Valid).ConfigureAwait(false);
@@ -911,8 +933,11 @@ public sealed partial class AgentSessionServer : IDisposable
         var stop = call.Op == "window_input_stop";
         if (stop)
         {
-            Interlocked.Increment(ref session.WindowVideoStopEpoch);
-            Interlocked.Increment(ref session.WindowInputStopEpoch);
+            lock (_gate)
+            {
+                Interlocked.Increment(ref session.WindowVideoStopEpoch);
+                Interlocked.Increment(ref session.WindowInputStopEpoch);
+            }
             session.LastRelease = null;
             session.LastMove = null;
             if (!session.WindowInputNegotiated && !session.ActivationInFlight && !session.V2Available)
@@ -1047,7 +1072,7 @@ public sealed partial class AgentSessionServer : IDisposable
     private bool IsCurrent(AgentSession session) => ReferenceEquals(_session, session) && session.IsFresh;
 
     private async Task<McpReplyFrame> CallMcpAsync(AgentSession session, McpCallFrame call, TimeSpan timeout,
-        CancellationToken cancellation, Func<bool>? canSend = null)
+        CancellationToken cancellation, Func<bool>? canSend = null, bool releaseLateProbe = false)
     {
         if (string.IsNullOrEmpty(call.Id)) call.Id = Guid.NewGuid().ToString("N")[..12];
         var sent = false;
@@ -1063,6 +1088,7 @@ public sealed partial class AgentSessionServer : IDisposable
             return new McpReplyFrame { Id = call.Id, Ok = false, Error = $"{_slug} 会话代理需为默认 Rust 3.1.0+（当前 {session.Implementation} {session.Version}），请在设置页重新部署代理" };
         }
         var tcs = new TaskCompletionSource<McpReplyFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool drainLate = false;
         bool current;
         bool registered;
         lock (_gate)
@@ -1103,6 +1129,7 @@ public sealed partial class AgentSessionServer : IDisposable
         catch (OperationCanceledException)
         {
             FailureLog.Write("agent-server.request-timeout", correlation: call.Id);
+            drainLate = releaseLateProbe && sent;
             return new McpReplyFrame { Id = call.Id, Error = $"代理调用超时：{call.Op}", DeliveryUncertain = true };
         }
         catch (SessionRetiredException)
@@ -1113,15 +1140,34 @@ public sealed partial class AgentSessionServer : IDisposable
         catch (Exception ex)
         {
             FailureLog.Write("agent-server.request", ex, call.Id);
+            drainLate = releaseLateProbe && sent;
             return new McpReplyFrame { Id = call.Id, Ok = false, Error = $"代理请求失败（诊断编号 {call.Id}）", DeliveryUncertain = true };
         }
-        finally { session.PendingMcp.TryRemove(KeyValuePair.Create(call.Id, tcs)); }
+        finally
+        {
+            // An uncertain probe blocks the coordinator. Keep its one waiter until
+            // the reply or session retirement, for cleanup only, never to resume capture.
+            if (drainLate) _ = ReleaseLateProbeAsync(session.Generation, call.ProcessExe!, tcs.Task);
+            else session.PendingMcp.TryRemove(KeyValuePair.Create(call.Id, tcs));
+        }
 
         McpReplyFrame Cancelled()
         {
             FailureLog.Write("agent-server.request-cancelled", correlation: call.Id, level: FailureLog.Level.Info);
             return new McpReplyFrame { Id = call.Id, Ok = false, Error = "代理请求已取消", DeliveryUncertain = sent };
         }
+    }
+
+    private async Task ReleaseLateProbeAsync(string generation, string exe, Task<McpReplyFrame> pending)
+    {
+        try
+        {
+            var reply = await pending.ConfigureAwait(false);
+            if (!reply.Ok || reply.WindowBinding is not { Length: 32 } binding ||
+                !binding.All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '/')) return;
+            await ReleaseWindowVideoAsync(generation, exe, binding, requireReceipt: true).ConfigureAwait(false);
+        }
+        catch { FailureLog.Write("agent-server.late-video-release", level: FailureLog.Level.Warning); }
     }
 
     public void Dispose()

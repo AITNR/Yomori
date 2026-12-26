@@ -6,19 +6,16 @@ namespace Yomori.Services;
 
 public sealed partial class YomoriMcpServer
 {
-    // One run owns a fresh pair, mapping and event. Only the producer task accesses
-    // these objects. Status readers see managed counters, never the mapped view.
+    // MCP owns domain validation and fan-out. The same two-slot reader also serves
+    // a local subscription without requiring a listener or exporting a client pipe.
     private sealed class WindowPublisher(YomoriMcpServer host, GroupKey key, FrameStream stream,
         RdpChannel channel, string user, VideoCounters counters)
     {
-        private DirectFrameSlot.BufferedPair? _pair;
-        private WindowVideoControlBlock? _control;
+        private WindowVideoRun? _run;
         private RdpEmbeddedClient? _surface;
         private RdpConfig? _rdp;
-        private int _revoked, _selected = -1;
+        private int _revoked;
         private long _nextValidation;
-        private bool _started;
-        private int Fps => host._windowVideoFps;
         private Buffer.Source Source => key.Window.Source;
 
         internal bool Invalid => Volatile.Read(ref _revoked) != 0 ||
@@ -62,69 +59,27 @@ public sealed partial class YomoriMcpServer
             _nextValidation = Environment.TickCount64 + 1000;
         }
 
-        private async Task BeginAsync(CancellationToken token)
-        {
-            await ValidateDomainAsync(token).ConfigureAwait(false);
-            _pair = new DirectFrameSlot.BufferedPair(stream.Slot, key.Window.UserSid);
-            _control = new WindowVideoControlBlock(_pair.Resource(0), key.Window.UserSid, Source, Fps);
-            _started = true; // even an unconfirmed start must be stopped by its unique name
-            await stream.Server.StartWindowVideoAsync(Source.Generation, Source.Epoch, key.Window.Executable,
-                Source.Binding, _pair.Resource(0), _pair.Resource(1), Source.Width, Source.Height, token).ConfigureAwait(false);
-        }
-
-        private static async Task WaitAsync(WaitHandle signal, CancellationToken token)
-        {
-            var wake = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var registered = ThreadPool.RegisterWaitForSingleObject(signal, static (state, _) =>
-                ((TaskCompletionSource)state!).TrySetResult(), wake, 250, true);
-            try { await wake.Task.WaitAsync(token).ConfigureAwait(false); }
-            finally { registered.Unregister(null); }
-        }
-
         internal async Task<Buffer.Frame> NextAsync(CancellationToken token)
         {
-            if (_control == null) await BeginAsync(token).ConfigureAwait(false);
-            var control = _control!;
-            if (Environment.TickCount64 >= _nextValidation) await ValidateDomainAsync(token).ConfigureAwait(false);
-            control.Check(Fps);
-            if (control.Published == _seen) await WaitAsync(control.Signal, token).ConfigureAwait(false);
-            token.ThrowIfCancellationRequested();
-            control.Check(Fps);
-            if (Invalid || stream.Invalid || key.Video.IsCancellationRequested) throw new InvalidOperationException("窗口视频已撤销");
-            counters.Observe(control.Published, control.Busy);
-            var next = control.TakeLatest(i => _pair!.Consume(i, static () => { }));
-            if (next is not { } frame) return Buffer.Frame.Idle(Source);
-            _selected = frame.Index;
-            _seen = control.Consumed;
-            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            if (frame.Ticks <= stream.Last || frame.Utc <= 0 || frame.Utc > now || now - frame.Utc >= 5000)
-                throw new InvalidOperationException("无效的窗口视频源时间");
-            stream.Last = frame.Ticks;
-            return new Buffer.Frame(Source, frame.Ticks, frame.Utc);
-        }
-        private long _seen;
-
-        internal void Publish(Action publish)
-        {
-            int index = _selected;
-            _pair!.Consume(index, () =>
+            if (_run == null || Environment.TickCount64 >= _nextValidation) await ValidateDomainAsync(token).ConfigureAwait(false);
+            _run ??= new WindowVideoRun(stream.Server, Source, key.Window.Executable, stream.Slot, key.Window.UserSid,
+                () => host._windowVideoFps, () => Invalid || stream.Invalid || key.Video.IsCancellationRequested, counters);
+            var frame = await _run.NextAsync(token).ConfigureAwait(false);
+            if (!frame.IsIdle)
             {
-                _control!.Check(Fps);
-                if (Invalid || stream.Invalid || key.Video.IsCancellationRequested) throw new InvalidOperationException("窗口视频已撤销");
-                publish();
-            });
-            _control!.Release(index);
-            counters.Received(stream.Last);
-            _selected = -1;
+                if (frame.Sequence <= stream.Last) throw new InvalidOperationException("窗口视频源时间倒退");
+                stream.Last = frame.Sequence;
+            }
+            return frame;
         }
+
+        internal void Publish(Action publish) => _run!.Publish(publish);
 
         internal async Task StopAsync()
         {
             try
             {
-                _control?.Stop();
-                if (_started) await stream.Server.StopWindowVideoAsync(Source.Generation, key.Window.Executable,
-                    Source.Binding, _pair!.Resource(0)).ConfigureAwait(false);
+                if (_run != null) await _run.StopAsync().ConfigureAwait(false);
             }
             finally
             {
@@ -136,12 +91,7 @@ public sealed partial class YomoriMcpServer
                 }
                 _surface = null;
                 _rdp = null;
-                _started = false;
-                _seen = 0;
-                _control?.Dispose();
-                _control = null;
-                _pair?.Dispose();
-                _pair = null;
+                _run = null;
             }
         }
     }

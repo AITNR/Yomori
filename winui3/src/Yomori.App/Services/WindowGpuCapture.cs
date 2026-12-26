@@ -171,10 +171,20 @@ internal sealed class WindowGpuCapture : IDisposable
             ProcessExe = Window.Exe, Width = layout.Width, Height = layout.Height }, ct).ConfigureAwait(false);
         FrameReplyValidation.CheckCapture(reply, layout.Width, layout.Height, _last, _binding, false);
         FrameReplyValidation.CheckAge(reply, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var frame = CheckedImage(layout, width => _slot.Deliver(reply.FrameSeq, width), reply.CapturedAtMs);
+        t.Verify();
+        FrameReplyValidation.CheckAge(reply, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        ct.ThrowIfCancellationRequested();
+        _last = reply.FrameSeq;
+        return frame;
+    }
+
+    internal static CodexFrame CheckedImage(DirectFrameLayout layout, Func<int, string> encode, long capturedAt)
+    {
         int maxWidth = Math.Min(1280, 1280 * layout.Width / layout.Height);
         if (maxWidth < 1) throw new CodexFailure("窗口比例异常。");
         var (width, height) = layout.Scaled(maxWidth);
-        string data = _slot.Deliver(reply.FrameSeq, maxWidth);
+        string data = encode(maxWidth);
         using (var stream = new MemoryStream(Convert.FromBase64String(data)))
         using (var image = new Bitmap(stream))
         using (var thumb = new Bitmap(image, 32, 32))
@@ -186,10 +196,6 @@ internal sealed class WindowGpuCapture : IDisposable
             if (!visible || image.Width != width || image.Height != height || height > 1280)
                 throw new CodexFailure("窗口画面全黑或尺寸异常，已停止。");
         }
-        t.Verify();
-        FrameReplyValidation.CheckAge(reply, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-        ct.ThrowIfCancellationRequested();
-        _last = reply.FrameSeq;
-        return new(data, width, height, layout.Width, layout.Height, reply.CapturedAtMs);
+        return new(data, width, height, layout.Width, layout.Height, capturedAt);
     }
 }

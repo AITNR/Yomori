@@ -64,6 +64,8 @@ public sealed partial class SettingsPage
         SkyMarker.Visibility = SkyImageArea.Visibility = Visibility.Collapsed;
         SkyImage.Source = null;
         SkyResult.Text = "";
+        SkyFrameStatus.Visibility = Visibility.Collapsed;
+        SkyFrameStatus.Text = "";
         if (!clearList) return;
         if (_skyActive && _skyWindow != null)
             SkySync(() => SkyTask.Text = SkyCurrentTemplate);
@@ -74,9 +76,8 @@ public sealed partial class SettingsPage
 
     private void ClearSkyPreview(bool clearList = false)
     {
-        // Only used while idle: StopAsync releases a retained preview synchronously.
         if (SkySession.Busy) return;
-        _ = SkySession.StopAsync();
+        if (SkySession.Preview != null) StopSky("已停止本地采集，请重新预览。");
         ResetSkyVisuals(clearList);
     }
 
@@ -93,6 +94,7 @@ public sealed partial class SettingsPage
         }
         HideSkyChange();
         ResetSkyVisuals(clearList: false);
+        SkySync(() => SkyContinuous.IsOn = false);
         await stopping;
         if (!_skyActive || epoch != _skyEpoch) return;
         _skyStopping = false;
@@ -104,7 +106,7 @@ public sealed partial class SettingsPage
 
     private void WatchSkyTarget()
     {
-        if (!_skyActive || _skyStopping || SkySession.Blocked) return;
+        if (!_skyActive || _skyStopping || SkySession.Blocked || SkySession.Releasing) return;
         if (_skyAction == SkyAction.Test && VM.IsSurfaceInputLocked(SkySelectedChannel?.Id))
         {
             StopSky("通道输入已锁定，本轮实测停止。");
@@ -147,27 +149,31 @@ public sealed partial class SettingsPage
         bool hasTask = !string.IsNullOrWhiteSpace(SkyTask.Text);
         SkyLogin.IsEnabled = idle && _skyAccount == null;
         SkyLogout.IsEnabled = canSwitch && _skyAccount != null;
-        SkyCheck.IsEnabled = idle;
+        SkyCheck.IsEnabled = idle && SkyModeValid;
+        SkyContinuous.IsEnabled = idle && SkyModeValid && !_skyNative;
         SkyDefault.IsEnabled = idle && SkyHasCatalog;
         SkyProfiles.IsEnabled = canSwitch && SkyConfig.Profiles.Count > 0;
         SkyNew.IsEnabled = canSwitch;
         SkyDelete.IsEnabled = idle && _skyProfile != null;
-        SkyName.IsEnabled = SkyChannel.IsEnabled = SkyExe.IsEnabled = SkySave.IsEnabled = idle;
+        SkyName.IsEnabled = SkyChannel.IsEnabled = SkyExe.IsEnabled = idle;
+        SkySave.IsEnabled = idle && SkyModeValid;
         SkyModel.IsEnabled = idle && (SkyHasCatalog || SkyOverride.Length > 0);
         SkyUseExe.IsEnabled = idle && ready;
         SkyRefresh.IsEnabled = idle && target != null;
         SkyWindows.IsEnabled = canSwitch && target != null && _skyListedTarget == target;
-        SkyPreview.IsEnabled = idle && ready && _skyWindow?.ReferenceExpired == false;
-        bool testWindow = ready && _skyWindow!.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase);
+        SkyPreview.IsEnabled = idle && SkyModeValid && ready && !preview && _skyWindow?.ReferenceExpired == false;
+        bool testWindow = !SkyLocalVideo && ready && _skyWindow!.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase);
         SkyTestArea.Visibility = testWindow ? Visibility.Visible : Visibility.Collapsed;
         SkyTestEnabled.IsEnabled = idle && preview && SkySession.CanTest;
         SkyTestSteps.IsEnabled = SkyTestEnabled.IsEnabled && SkyTestEnabled.IsOn;
         SkyTestStart.IsEnabled = SkyTestSteps.IsEnabled && SkyTestSteps.SelectedIndex is 0 or 1;
         SkyTask.IsEnabled = idle && !SkyTestEnabled.IsOn;
-        SkyTemplate.IsEnabled = idle && hasTask;
-        SkyForget.IsEnabled = idle && SkyCurrentTemplate.Length > 0;
-        SkyStart.IsEnabled = idle && preview && !SkyTestEnabled.IsOn && !SkySession.InputUncertain && _skyAccount?.Workspace != null && selection != null && hasTask;
-        SkyReady.Text = SkySelectedChannel == null ? "先选择本机通道。未连接时也能编辑配置。" :
+        SkyTemplate.IsEnabled = idle && SkyModeValid && hasTask;
+        SkyForget.IsEnabled = idle && SkyModeValid && SkyCurrentTemplate.Length > 0;
+        SkyStart.IsEnabled = idle && SkyModeValid && preview && SkySession.Continuous == SkyLocalVideo &&
+            !SkyTestEnabled.IsOn && !SkySession.InputUncertain && _skyAccount?.Workspace != null && selection != null && hasTask;
+        SkyReady.Text = !SkyModeValid ? "已保存的连接模式无效，请重新选择。" :
+            SkySelectedChannel == null ? "先选择本机通道。未连接时也能编辑配置。" :
             target == null ? "请在多画面连接此本机显存直连通道，等待代理和画面就绪、任务结束，并关闭弹出窗口和输入验证模式。" :
             !preview && _skyWindow?.ReferenceExpired == true ? "窗口列表已过期，请刷新并重新选择窗口。" :
             $"{target.Name} · {target.User}　请选择实际游戏窗口，同名窗口请逐个预览。";
@@ -193,17 +199,24 @@ public sealed partial class SettingsPage
                 SkyAction.Preview => "正在读取本地画面 · " + label,
                 SkyAction.Run => (_skyNative ? "本轮连续共享窗口视频 · " : "本轮按需共享窗口图片 · ") + label,
                 SkyAction.Test => "自动键鼠实测 · " + label,
-                _ => preview ? "仅本地预览 · " + label : "窗口配置"
+                _ => preview ? (SkySession.Continuous ? "仅本地连续采集 · " : "仅本地预览 · ") + label : "窗口配置"
             };
     }
 
     private async void BeginSky(SkyAction action)
     {
         if (!SkyIdle || _skyChange != null) return;
+        if (!SkyModeValid && action is SkyAction.Check or SkyAction.Preview or SkyAction.Run) return;
+        if (action is not (SkyAction.Run or SkyAction.Test) && SkySession.Preview != null)
+        {
+            StopSky("", () => BeginSky(action));
+            return;
+        }
         if (action is not (SkyAction.Run or SkyAction.Test)) ClearSkyPreview(clearList: action is SkyAction.List or SkyAction.Logout);
         if (SkySession.Blocked) { UpdateSky(); return; }
         int epoch = ++_skyEpoch;
         bool native = _skyNative;
+        bool continuous = SkyLocalVideo;
         _skyAction = action;
         try
         {
@@ -235,15 +248,18 @@ public sealed partial class SettingsPage
                 void Validate()
                 {
                     ct.ThrowIfCancellationRequested();
-                    if (!_skyActive || epoch != _skyEpoch || native != _skyNative || !ReferenceEquals(window, _skyWindow) || target != window.Target ||
+                    if (!_skyActive || epoch != _skyEpoch || native != _skyNative || continuous != SkyLocalVideo || !ReferenceEquals(window, _skyWindow) || target != window.Target ||
                         !target.Current || SkyTarget != target || SkySession.Revoked) throw new CodexFailure("窗口或通道已变化，请重新选窗。");
                 }
                 Validate();
                 if (action == SkyAction.Preview)
                 {
-                    await SkySession.PreviewAsync(window, Validate, ShowSkyFrameAsync, ct);
+                    await SkySession.PreviewAsync(window, Validate, ShowSkyFrameAsync, ct,
+                        continuous ? Math.Clamp(VM.Config.McpWindowVideoFps, 1, 60) : 0);
                     Validate();
-                    SkyResult.Text = SkySession.TestHint ?? "本地预览，尚未共享。请确认目标、账号和任务。";
+                    SkyResult.Text = SkySession.TestHint ?? (continuous
+                        ? "正在本地连续采集。此处只显示取样图片，尚未上传。请确认窗口与任务。"
+                        : "本地预览，尚未共享。请确认目标、账号和任务。");
                     return;
                 }
                 if (action == SkyAction.Test)
@@ -264,9 +280,17 @@ public sealed partial class SettingsPage
                 var model = SkyEffectiveModel;
                 if (_skyAccount == null || (native ? engine == null : model == null))
                     throw new CodexFailure($"请先{SkyQueryLabel}。", native ? CodexIssue.EngineChanged : CodexIssue.ModelUnavailable);
+                if (continuous != SkySession.Continuous) throw new CodexFailure("取帧方式变化，请重新预览。");
+                void Submitted(int count)
+                {
+                    Validate();
+                    SkyFrameStatus.Visibility = Visibility.Visible;
+                    SkyFrameStatus.Text = $"本轮已提交 {count} 张窗口图片 · 未执行键鼠";
+                }
+                if (!native) Submitted(0);
                 SkyResult.Text = native ? "正在核对账号、引擎和窗口…" : "正在核对账号、模型和窗口…";
                 var proposal = await SkySession.RunAsync(window, _skyAccount, engine, model, SkyTask.Text.Trim(), Validate,
-                    ShowSkyFrameAsync, message => SkyResult.Text = message, ct);
+                    ShowSkyFrameAsync, message => SkyResult.Text = message, ct, Submitted);
                 Validate();
                 _skyProposal = proposal;
                 PositionSkyMarker();
@@ -290,6 +314,7 @@ public sealed partial class SettingsPage
             FailureLog.Write("codex.settings-operation", code: (int)issue, level: FailureLog.Level.Warning);
             if (ex is CodexFailure failure) failure.LogAssignmentShape();
             ResetSkyVisuals(clearList: false);
+            if (continuous) SkySync(() => SkyContinuous.IsOn = false);
             var error = $"[SKY-{(int)issue}] " + (ex switch
             {
                 CodexFailure known => known.Message,
@@ -319,6 +344,7 @@ public sealed partial class SettingsPage
             if (_skyActive && epoch == _skyEpoch)
             {
                 _skyAction = SkyAction.None;
+                if (action == SkyAction.Run) SkySync(() => SkyContinuous.IsOn = false);
                 if (action == SkyAction.Test) { SkyTestEnabled.IsOn = false; SkyTestSteps.SelectedIndex = 0; }
                 UpdateSky();
             }

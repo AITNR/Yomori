@@ -9,12 +9,17 @@ namespace Yomori.Models;
 // Preferences only. No account, live window, frame, conversation or consent can be restored from JSON.
 public sealed class SkydiveConfig
 {
+    public const string Subscription = "subscription";
+    public const string Native = "native";
+    // Absence is a legacy default; an unknown explicit choice must be reselected.
+    [JsonPropertyName("preferred_mode")] public string PreferredMode { get; set; } = Subscription;
     [JsonPropertyName("default_model")] public string DefaultModel { get; set; } = "";
     [JsonPropertyName("default_engine")] public string DefaultEngine { get; set; } = "";
     [JsonPropertyName("profiles")] public List<SkydiveProfile> Profiles { get; set; } = new();
 
     public SkydiveConfig Copy() => new()
     {
+        PreferredMode = PreferredMode,
         DefaultModel = DefaultModel,
         DefaultEngine = DefaultEngine,
         Profiles = Profiles.Select(p => p with { }).ToList()
@@ -22,6 +27,7 @@ public sealed class SkydiveConfig
 
     public void Sanitize()
     {
+        if (PreferredMode is not (Subscription or Native)) PreferredMode = "";
         DefaultModel = Model(DefaultModel);
         DefaultEngine = Model(DefaultEngine);
         Profiles ??= new();

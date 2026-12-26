@@ -41,7 +41,7 @@ internal sealed class DirectFrameSlot : IDisposable
     {
         _channel = channel;
         bool publisher = format == "publisher-d3d11";
-        bool buffered = publisher || format == "buffered-d3d11";
+        bool buffered = publisher || format is "buffered-d3d11" or "publisher-png";
         Layout = DirectFrameLayout.Create(width, height, buffered ? "d3d11" : format, crop);
         _buffered = buffered;
         if (buffered) Layout = Layout with { Budget = publisher ? 0 : checked(4L * width * height) };
@@ -65,12 +65,21 @@ internal sealed class DirectFrameSlot : IDisposable
                 MiscFlags = ResourceOptionFlags.SharedNTHandle | ResourceOptionFlags.SharedKeyedMutex,
             };
             _description = desc;
-            if (publisher)
+            if (publisher || format == "publisher-png")
             {
                 // The publishing run owns its inputs. Reservation alone has no input textures.
                 _output = _input = null!;
                 _writer = null!;
                 _inputHandle = null!;
+                if (!publisher)
+                {
+                    stage = "frame-slot.create-video-staging";
+                    desc.MiscFlags = 0;
+                    desc.BindFlags = 0;
+                    desc.Usage = ResourceUsage.Staging;
+                    desc.CPUAccessFlags = CpuAccessFlags.Read;
+                    _output = _device.CreateTexture2D(desc);
+                }
                 return;
             }
             stage = "frame-slot.create-input-texture";
@@ -327,6 +336,26 @@ internal sealed class DirectFrameSlot : IDisposable
             return string.Empty;
         }
         Transfer("frame-slot.copy-input", _writer, 1, 0, Copy);
+        return ReadStaging(sourceSeq, maxWidth);
+    }
+
+    // The publisher's keyed mutex protects only the GPU copy. Map and encode after release.
+    internal void StagePublishedImage()
+    {
+        if (!_buffered || _input != null || _output == null || _publishingTexture == null ||
+            _publishingThread != Environment.CurrentManagedThreadId) throw new InvalidOperationException();
+        _context.CopyResource(_output, _publishingTexture);
+        _context.Flush();
+    }
+
+    internal string EncodePublishedImage(int maxWidth)
+    {
+        if (!_buffered || _input != null || _output == null || _publishingTexture != null) throw new InvalidOperationException();
+        return ReadStaging(0, maxWidth);
+    }
+
+    private unsafe string ReadStaging(long sourceSeq, int maxWidth)
+    {
         Vortice.Direct3D11.MappedSubresource mapped;
         try
         {
@@ -400,7 +429,7 @@ internal sealed class DirectFrameSlot : IDisposable
         DisposeResource(_inputHandle, "frame-slot.close-input-handle", ref first);
         DisposeResource(_reader, "frame-slot.dispose-output-mutex", ref first);
         DisposeResource(_writer, "frame-slot.dispose-input-mutex", ref first);
-        if (!_buffered) DisposeResource(_output, "frame-slot.dispose-output-texture", ref first);
+        if (!ReferenceEquals(_output, _input)) DisposeResource(_output, "frame-slot.dispose-output-texture", ref first);
         DisposeResource(_input, "frame-slot.dispose-input-texture", ref first);
         DisposeResource(_context, "frame-slot.dispose-context", ref first);
         DisposeResource(_device, "frame-slot.dispose-device", ref first);

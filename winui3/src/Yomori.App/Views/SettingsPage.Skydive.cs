@@ -19,7 +19,10 @@ public sealed partial class SettingsPage
     private CodexAccount? _skyAccount;
     private string[] _skyModels = [];
     private SkydiveEngine[] _skyEngines = [];
-    private bool _skyNative = true;
+    private string _skyMode = SkydiveConfig.Subscription;
+    private bool _skyNative => _skyMode == SkydiveConfig.Native;
+    private bool SkyModeValid => _skyNative || _skyMode == SkydiveConfig.Subscription;
+    private bool SkyLocalVideo => _skyMode == SkydiveConfig.Subscription && SkyContinuous.IsOn;
     private RdpChannel[] _skyChannels = [];
     private SkydiveProfile? _skyProfile;
     private bool _skySync, _skyActive, _skyStopping;
@@ -32,7 +35,7 @@ public sealed partial class SettingsPage
     private string SkyOverride => (SkyModel.SelectedItem as SkyChoice)?.Id ?? "";
     private string SkyDefaultId => _skyNative ? SkyConfig.DefaultEngine : SkyConfig.DefaultModel;
     private string SavedSkyOverride => (_skyNative ? _skyProfile?.EngineOverride : _skyProfile?.ModelOverride) ?? "";
-    private string SkyQueryLabel => _skyNative ? "查询 Skydive 引擎" : "刷新账号和视觉模型";
+    private string SkyQueryLabel => !SkyModeValid ? "选择连接模式" : _skyNative ? "查询 Skydive 引擎" : "刷新账号和视觉模型";
     private bool SkyHasCatalog => _skyNative ? _skyEngines.Length > 0 : _skyModels.Length > 0;
     private string? SkyEffectiveModel => _skyNative ? null : SkyConfig.ResolveModel(SkyOverride, _skyModels);
     private SkydiveEngine? SkyEffectiveEngine
@@ -68,11 +71,33 @@ public sealed partial class SettingsPage
         SkyChannel.DisplayMemberPath = nameof(RdpChannel.DisplayName);
         SkyMode.SelectionChanged += (_, _) =>
         {
-            if (_skySync || !_skyActive || SkyMode.SelectedIndex is not (0 or 1)) return;
-            bool native = SkyMode.SelectedIndex == 0;
-            if (native == _skyNative) return;
-            SkySync(() => SkyMode.SelectedIndex = _skyNative ? 0 : 1);
-            RequestSkySwitch(native ? "Skydive 实时观察" : "订阅图片问答", () => SelectSkyMode(native));
+            if (_skySync || !_skyActive || SkyMode.SelectedItem == null) return;
+            var mode = SkyMode.SelectedItem == SkyNativeMode ? SkydiveConfig.Native : SkydiveConfig.Subscription;
+            if (mode == _skyMode) return;
+            SyncSkyMode();
+            RequestSkySwitch(mode == SkydiveConfig.Native ? "原生 Skydive 实时观察" : "ChatGPT 订阅图片观察", () =>
+            {
+                var next = SkyConfig.Copy();
+                next.PreferredMode = mode;
+                if (SaveSkyConfig(next)) SelectSkyMode(mode);
+                else SyncSkyMode();
+            });
+        };
+        SkyContinuous.Toggled += (_, _) =>
+        {
+            if (_skySync || !_skyActive) return;
+            if (SkySession.Preview != null || !SkyIdle)
+            {
+                bool requested = SkyContinuous.IsOn;
+                StopSky("已停止本地采集，请重新选窗。", () =>
+                {
+                    ResetSkyVisuals(clearList: true);
+                    SkySync(() => SkyContinuous.IsOn = requested);
+                });
+                return;
+            }
+            ResetSkyVisuals(clearList: true);
+            UpdateSky();
         };
         SkyImageArea.SizeChanged += (_, _) => PositionSkyMarker();
         SkyLogin.Click += (_, _) => SkyAccountAction(SkyAction.Login);
@@ -159,7 +184,7 @@ public sealed partial class SettingsPage
         await SkySession.Settled;
         if (!_skyActive || epoch != _skyEpoch) return;
         _skyChannels = VM.Config.Rdp.Channels.Where(c => c != null && RdpTargets.IsLocal(c.Host)).ToArray();
-        SelectSkyMode(true);
+        SelectSkyMode(SkyConfig.PreferredMode);
         SkySync(() => SkyChannel.ItemsSource = _skyChannels);
         _skyStopping = false;
         var hint = _skyHint;
@@ -212,10 +237,16 @@ public sealed partial class SettingsPage
         UpdateSky();
     }
 
-    private void SelectSkyMode(bool native)
+    private void SyncSkyMode() => SkySync(() => SkyMode.SelectedItem = !SkyModeValid ? null :
+        _skyNative ? SkyNativeMode : SkySubscriptionMode);
+
+    private void SelectSkyMode(string mode)
     {
-        _skyNative = native;
-        SkySync(() => SkyMode.SelectedIndex = native ? 0 : 1);
+        _skyMode = mode;
+        bool native = _skyNative;
+        SyncSkyMode();
+        SkySync(() => SkyContinuous.IsOn = false);
+        SkyContinuousArea.Visibility = mode == SkydiveConfig.Subscription ? Visibility.Visible : Visibility.Collapsed;
         ResetSkyVisuals(clearList: true);
         SkyTask.Text = SkyEditStatus.Text = "";
         ClearSkyCatalog(SavedSkyOverride);
@@ -223,10 +254,10 @@ public sealed partial class SettingsPage
         SkyDefault.Header = native ? "默认 Skydive 引擎" : "默认视觉模型 · ChatGPT 订阅（Codex）";
         SkyModel.Header = native ? "本窗口的 Skydive 引擎" : "本窗口的视觉模型";
         SkyAccount.Text = _skyAccount == null ? "请登录 ChatGPT。" : $"已登录 · {MaskSkyAccount(_skyAccount)}，请点击「{SkyQueryLabel}」。";
-        SkyWindowHeading.Text = native ? "所选窗口 · 实时观察" : "所选窗口 · 图片问答与动作预览";
+        SkyWindowHeading.Text = native ? "所选窗口 · 实时观察" : "所选窗口 · 图片观察与动作建议";
         SkySharingNotice.Text = (native
             ? "本轮向 Skydive 发送任务并连续共享所选窗口客户区视频，最长 5 分钟。收到操作请求即停止并交还给你。"
-            : "本轮向 Codex 发送任务与所选窗口客户区的最新图片，模型可按需请求新图。仅预览建议，不传连续视频。") +
+            : "本轮通过 ChatGPT 订阅发送任务和指定窗口的客户区图片。模型可在 90 秒内按需观察变化；不传连续视频。") +
             "可能消耗订阅额度。不使用麦克风，不执行模型键鼠。请避开敏感画面。切换或离页即停止，已发送的内容无法撤回。";
         SkyStart.Content = native ? "同意发送本轮任务并连续共享窗口视频" : "同意发送本轮任务和窗口图片";
         UpdateSky();
@@ -281,7 +312,7 @@ public sealed partial class SettingsPage
 
     private void SaveSkyProfile(string? template = null)
     {
-        if (!SkyIdle) return;
+        if (!SkyIdle || !SkyModeValid) return;
         var name = SkyName.Text.Trim();
         var exe = SkyExe.Text.Trim();
         if (SkySelectedChannel is not { } channel) { SkyEditStatus.Text = "请先选择所属通道。"; return; }
@@ -327,6 +358,7 @@ public sealed partial class SettingsPage
 
     private async Task ReadSkyAccountAsync(SkyAction action, CancellationToken ct)
     {
+        if (action == SkyAction.Check && !SkyModeValid) throw new CodexFailure("请先选择连接模式。");
         var previous = _skyAccount;
         var selected = SkyOverride;
         // Quarantine an account-bound draft until the same identity is confirmed, even if cancelled.
