@@ -20,7 +20,9 @@ namespace Yomori.Views
             View = new RdpView();
             View.DiagnosticLog = App.ViewModel.AppendLog;
             View.AttachClient(client);
-            Content = View;
+            Content = Environment.GetEnvironmentVariable("YOMORI_SKYDIVE_PROBE") == "1"
+                ? View.InstallInputProbe(this, client, channelId)
+                : View;
             Title = $"Yomori · {App.ViewModel.ChannelDisplayName(channelId)}";
 
             // 默认给一个能看清整屏又不铺满的尺寸；用户可自由缩放 / 并排

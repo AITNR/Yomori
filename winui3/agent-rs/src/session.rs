@@ -466,6 +466,22 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         };
                         match result {Ok(data)=>desktop::reply_data(call.id,data),Err(e)=>desktop::fail_reply(&call.id,e)}
                     }
+                    "sky_window_check_v1" => {
+                        let current = || {
+                            let state = owner.window_input.lock().unwrap();
+                            !closed.load(Ordering::Acquire) && !abort_mcp.load(Ordering::Acquire)
+                                && !owner.busy.load(Ordering::SeqCst) && !state.blocks_legacy()
+                                && !owner.legacy_uncertain.load(Ordering::Acquire)
+                                && queued.is_some_and(|(e, at)| e == state.epoch() && at.elapsed() < Duration::from_millis(750))
+                        };
+                        let result = if current() {
+                            windows.sky_check(&call, process_exe.as_deref().unwrap_or_default(), queued.unwrap().0)
+                        } else { Err("SKY_BUSY".into()) };
+                        match result {
+                            Ok(data) if current() => desktop::reply_data(call.id, data),
+                            _ => desktop::fail_reply(&call.id, "SKY_TARGET_NOT_VERIFIED"),
+                        }
+                    }
                     "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "gpu_v2_confirm" => {
                         let (epoch,leased,owns)={let s=owner.window_input.lock().unwrap();(s.epoch(),s.blocks_legacy(),s.owns_lease(&call.button))};
                         windows.sync_window_epoch(epoch);
@@ -962,7 +978,7 @@ fn read_loop<R: std::io::Read>(
             } => {
                 let normalized = op.trim().to_ascii_lowercase();
                 let video = matches!(normalized.as_str(), "gpu_video_info" | "gpu_video_read" | "gpu_video_stop" | "gpu_video_release" | "gpu_video_start_v1");
-                let requires_window = video || normalized == "window_video_activate_v1" || matches!(normalized.as_str(), "windows_list" | "window_v2_action" | "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "window_activate" | "gpu_window_info" | "gpu_window_read");
+                let requires_window = video || normalized == "window_video_activate_v1" || matches!(normalized.as_str(), "windows_list" | "window_v2_action" | "sky_window_check_v1" | "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "window_activate" | "gpu_window_info" | "gpu_window_read");
                 let invalid = if process_exe.is_some() && !requires_window && !matches!(normalized.as_str(), "observe_window" | "gpu_info" | "gpu_read" | "gpu_control" | "gpu_png") { 1 }
                     else if process_exe.is_none() && requires_window { 2 }
                     else if window_input.is_some() && normalized != "window_input" { 3 }
@@ -1012,7 +1028,7 @@ fn read_loop<R: std::io::Read>(
                         send_mcp_reply(tx, desktop::fail_reply(&id, e), &shared.log, "回复只读窗口视频")?;
                     }
                 } else {
-                    let queued = matches!(normalized.as_str(), "window_input" | "window_activate" | "window_v2_action" | "window_video_activate_v1")
+                    let queued = matches!(normalized.as_str(), "window_input" | "window_activate" | "window_v2_action" | "sky_window_check_v1" | "window_video_activate_v1")
                         .then(|| (shared.window_input.lock().unwrap().epoch(), Instant::now()));
                     mcp_tx.send(McpWork { call: CallParams {
                         id, op, x, y, end_x, end_y, width, height, max_width,

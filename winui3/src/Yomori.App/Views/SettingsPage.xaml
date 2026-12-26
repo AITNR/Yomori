@@ -11,13 +11,17 @@
       保留全部原有 x:Name、事件处理器名与 x:Bind 表达式，剔除所有冗余描述文字与开关旁文字。
     -->
     <Grid Padding="22,8,22,18" ColumnSpacing="20" Background="Transparent">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="184" />
             <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
 
         <!-- ================= 左列：极简分类导航 ================= -->
-        <Border Grid.Column="0"
+        <Border Grid.Column="0" Grid.RowSpan="2"
                 Padding="8,12"
                 Background="{ThemeResource YomoriSurface1TranslucentBrush}"
                 BorderBrush="{ThemeResource YomoriSemanticBorderBrush}"
@@ -53,6 +57,12 @@
                     <StackPanel Orientation="Horizontal" Spacing="10">
                         <FontIcon Glyph="&#xE703;" FontSize="14" Opacity="0.8" />
                         <TextBlock Text="连接" FontSize="13.5" VerticalAlignment="Center" />
+                    </StackPanel>
+                </ListViewItem>
+                <ListViewItem Tag="skydive">
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <FontIcon Glyph="&#xE7F4;" FontSize="14" Opacity="0.8" />
+                        <TextBlock Text="Skydive" FontSize="13.5" VerticalAlignment="Center" />
                     </StackPanel>
                 </ListViewItem>
                 <ListViewItem Tag="notifications">
@@ -95,7 +105,26 @@
         </Border>
 
         <!-- ================= 右列：极简分组卡片 ================= -->
-        <ScrollViewer x:Name="SettingsScroll" Grid.Column="1" IsTabStop="True"
+        <Border x:Name="SkyLiveBar" Grid.Column="1" Visibility="Collapsed" Margin="2,0,10,8" Padding="12,8" Style="{StaticResource YomoriCardStyle}">
+            <StackPanel Spacing="6">
+                <Grid ColumnSpacing="10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="SkyLiveText" VerticalAlignment="Center" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+                    <Button x:Name="SkyStop" Grid.Column="1" Content="立即停止" />
+                </Grid>
+                <StackPanel x:Name="SkyChangeBox" Visibility="Collapsed" Spacing="6">
+                    <TextBlock x:Name="SkyChangeText" TextWrapping="Wrap" />
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Button x:Name="SkyConfirmChange" />
+                        <Button x:Name="SkyCancelChange" Content="取消" />
+                    </StackPanel>
+                </StackPanel>
+            </StackPanel>
+        </Border>
+        <ScrollViewer x:Name="SettingsScroll" Grid.Row="1" Grid.Column="1" IsTabStop="True"
                       Padding="2,0,10,16"
                       HorizontalScrollBarVisibility="Disabled"
                       HorizontalScrollMode="Disabled"
@@ -531,6 +560,110 @@
                                                   IsOn="{x:Bind VM.RdpSettings.ChannelPasswordNeverExpires, Mode=OneWay}"
                                                   Toggled="OnChannelPasswordPolicyToggled" />
                                 </Grid>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </StackPanel>
+
+                <StackPanel x:Name="Section_skydive" Tag="skydive" MaxWidth="740" Spacing="16" Visibility="Collapsed">
+                    <StackPanel Spacing="6">
+                        <TextBlock Text="ChatGPT 账号 · 所有窗口共用" Style="{StaticResource YomoriSectionEyebrowStyle}" />
+                        <Border Style="{StaticResource YomoriCardStyle}" Padding="16,12">
+                            <StackPanel Spacing="10">
+                                <ComboBox x:Name="SkyMode" Header="连接模式" SelectedIndex="0" HorizontalAlignment="Stretch">
+                                    <ComboBoxItem Content="Skydive 实时观察（实验）" />
+                                    <ComboBoxItem Content="OpenDive 兼容 · ChatGPT 订阅图片问答" />
+                                </ComboBox>
+                                <TextBlock x:Name="SkyAccount" TextWrapping="Wrap" IsTextSelectionEnabled="True" AutomationProperties.LiveSetting="Polite" />
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button x:Name="SkyLogin" Content="登录 ChatGPT" />
+                                    <Button x:Name="SkyCheck" Content="查询 Skydive 引擎" />
+                                    <Button x:Name="SkyLogout" Content="注销" />
+                                </StackPanel>
+                                <ComboBox x:Name="SkyDefault" Header="默认 Skydive 引擎" HorizontalAlignment="Stretch" />
+                                <TextBlock FontSize="12" Opacity="0.75" TextWrapping="Wrap" Text="登录保存在本机 Yomori 专用 Codex 目录。无需额外 API Key，换号请先注销。查询只核对账号与所选模式，不共享画面或任务。失败时不会切换模式。" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                    <StackPanel Spacing="6">
+                        <TextBlock Text="窗口配置" Style="{StaticResource YomoriSectionEyebrowStyle}" />
+                        <Border Style="{StaticResource YomoriCardStyle}" Padding="16,12">
+                            <StackPanel Spacing="10">
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <ComboBox x:Name="SkyProfiles" HorizontalAlignment="Stretch" PlaceholderText="新配置 · 尚未保存" AutomationProperties.Name="已保存的窗口配置" />
+                                    <Button x:Name="SkyNew" Grid.Column="1" Content="新建" />
+                                    <Button x:Name="SkyDelete" Grid.Column="2" Content="删除" />
+                                </Grid>
+                                <StackPanel Spacing="10">
+                                    <Grid ColumnSpacing="12" RowSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
+                                        <TextBox x:Name="SkyName" Header="配置名称" MaxLength="64" PlaceholderText="例如：日常任务" />
+                                        <ComboBox x:Name="SkyChannel" Grid.Column="1" Header="所属通道" PlaceholderText="选择本机通道" HorizontalAlignment="Stretch" />
+                                        <TextBox x:Name="SkyExe" Grid.Row="1" Header="优先显示的进程（可选）" PlaceholderText="例如：game.exe" MaxLength="255" />
+                                        <ComboBox x:Name="SkyModel" Grid.Row="1" Grid.Column="1" Header="本窗口的 Skydive 引擎" HorizontalAlignment="Stretch" />
+                                    </Grid>
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button x:Name="SkySave" Content="保存配置" />
+                                        <Button x:Name="SkyUseExe" Content="填入所选窗口进程" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="SkyEditStatus" TextWrapping="Wrap" FontSize="12" AutomationProperties.LiveSetting="Polite" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                    <StackPanel Spacing="6">
+                        <TextBlock x:Name="SkyWindowHeading" Text="所选窗口 · 实时观察" Style="{StaticResource YomoriSectionEyebrowStyle}" />
+                        <Border Style="{StaticResource YomoriCardStyle}" Padding="16,12">
+                            <StackPanel Spacing="10">
+                                <TextBlock x:Name="SkyReady" TextWrapping="Wrap" />
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <ComboBox x:Name="SkyWindows" PlaceholderText="选择实际窗口" HorizontalAlignment="Stretch" AutomationProperties.Name="实际游戏窗口" />
+                                    <Button x:Name="SkyRefresh" Grid.Column="1" Content="刷新窗口" />
+                                    <Button x:Name="SkyPreview" Grid.Column="2" Content="本地预览" />
+                                </Grid>
+                                <Grid x:Name="SkyImageArea" Height="260" Visibility="Collapsed" Background="Black" CornerRadius="8">
+                                    <Image x:Name="SkyImage" Stretch="Uniform" />
+                                    <Canvas IsHitTestVisible="False">
+                                        <Border x:Name="SkyMarker" Width="18" Height="18" CornerRadius="9" BorderThickness="3" BorderBrush="OrangeRed" Visibility="Collapsed" />
+                                    </Canvas>
+                                </Grid>
+                                <TextBlock x:Name="SkyResult" TextWrapping="Wrap" IsTextSelectionEnabled="True" AutomationProperties.LiveSetting="Polite" />
+                                <StackPanel x:Name="SkyTestArea" Visibility="Collapsed" Spacing="6">
+                                    <ToggleSwitch x:Name="SkyTestEnabled" Header="本轮允许自动键鼠（仅专用测试窗口）" />
+                                    <TextBlock Text="本地固定流程，不调用模型、不上传画面，不执行下方文字指令。真实输入由 FreeRDP 发往副会话，已入队的动作无法撤回。请使用独立测试会话并保持窗口在前台。" FontSize="12" TextWrapping="Wrap" />
+                                    <ComboBox x:Name="SkyTestSteps" SelectedIndex="0" HorizontalAlignment="Stretch" Header="测试范围">
+                                        <ComboBoxItem Content="仅按一次向右键" />
+                                        <ComboBoxItem Content="完整 5 步：向右、打开菜单、向下滚动、选择 08、返回" />
+                                    </ComboBox>
+                                    <Button x:Name="SkyTestStart" Content="开始本轮本地键鼠实测" Style="{StaticResource AccentButtonStyle}" />
+                                </StackPanel>
+                                <TextBox x:Name="SkyTask" PlaceholderText="例如：指出打开地图的按钮在哪里" MaxLength="1000" AcceptsReturn="True" MinHeight="64" MaxHeight="150" TextWrapping="Wrap" />
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button x:Name="SkyTemplate" Content="保存为常用指令" />
+                                    <Button x:Name="SkyForget" Content="清除常用指令" />
+                                </StackPanel>
+                                <TextBlock FontSize="12" Opacity="0.75" TextWrapping="Wrap" Text="临时输入不保存。常用指令会写入本机配置文件，请勿填写密码等敏感内容。" />
+                                <Border Style="{StaticResource YomoriRowDividerStyle}" />
+                                <TextBlock x:Name="SkyConsent" TextWrapping="Wrap" FontWeight="SemiBold" />
+                                <TextBlock x:Name="SkySharingNotice" TextWrapping="Wrap" FontSize="12" />
+                                <Button x:Name="SkyStart" IsEnabled="False" Style="{StaticResource AccentButtonStyle}" />
                             </StackPanel>
                         </Border>
                     </StackPanel>

@@ -766,11 +766,13 @@ public sealed partial class AgentSessionServer : IDisposable
             throw new InvalidOperationException("无法确认只读视频绑定已释放");
     }
 
+    internal sealed class CaptureUnconfirmedException : InvalidOperationException { }
+
     // gpu_info is the capability probe and size negotiation. Never retry via an
     // older screenshot opcode, even when the peer does not recognize this one.
     internal async Task<(McpReplyFrame Reply, string Generation, int Epoch)> CaptureGpuAsync(
         McpCallFrame call, string? expectedGeneration, CancellationToken cancellation, int? expectedEpoch = null,
-        FrameTimings? timings = null, Action<McpReplyFrame>? validateReply = null)
+        FrameTimings? timings = null, Action<McpReplyFrame>? validateReply = null, bool drainObservation = false)
     {
         if (string.IsNullOrEmpty(call.Id)) call.Id = Guid.NewGuid().ToString("N")[..12];
         if (_session is not { IsFresh: true, SupportsMcpDesktop: true } session ||
@@ -807,7 +809,22 @@ public sealed partial class AgentSessionServer : IDisposable
             McpReplyFrame reply;
             var rpcStart = call.Diagnostics ? Stopwatch.GetTimestamp() : 0;
             using (new FrameTimings.Span(timings, confirm ? FrameTimings.Stage.ConfirmRpc : FrameTimings.Stage.CaptureRpc))
-                reply = await CallMcpAsync(session, call, TimeSpan.FromSeconds(4), cancellation, Valid).ConfigureAwait(false);
+            {
+                // Skydive may revoke a read mid-flight. Cancel before the write, but keep the capture
+                // gate and reply registration until the read settles. Never deliver a revoked frame.
+                if (drainObservation)
+                {
+                    if (!(call.Op == "gpu_v2_png" || (call.Op == "gpu_v2_info" && call.Button == "observe") ||
+                        (call.Op == "sky_window_check_v1" && call.Button == "probe" && call.ProcessExe?.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase) == true)))
+                        throw new InvalidOperationException("仅允许等待只读窗口采集回包。");
+                    cancellation.ThrowIfCancellationRequested();
+                    reply = await CallMcpAsync(session, call, TimeSpan.FromSeconds(6), CancellationToken.None,
+                        () => !cancellation.IsCancellationRequested && Valid()).ConfigureAwait(false);
+                    if (reply.DeliveryUncertain) throw new CaptureUnconfirmedException();
+                    cancellation.ThrowIfCancellationRequested();
+                }
+                else reply = await CallMcpAsync(session, call, TimeSpan.FromSeconds(4), cancellation, Valid).ConfigureAwait(false);
+            }
             var rpcUs = call.Diagnostics ? Stopwatch.GetElapsedTime(rpcStart).Ticks / 10 : 0;
             timings?.Agent(reply.FrameTimingUs, confirm);
             if (!Valid()) throw Reject(IsCurrent(session) ? "agent-server.gpu-reply-revoked" : "agent-server.gpu-reply-replaced",

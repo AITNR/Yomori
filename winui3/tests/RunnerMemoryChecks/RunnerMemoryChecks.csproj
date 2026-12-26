@@ -11,6 +11,7 @@
 
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="SkydiveConfigChecks.cs" />
     <Compile Include="SurfaceSwapChecks.cs" />
     <Compile Include="../../src/Yomori.App/Models/SurfaceSwap.cs" Link="Production/Models/SurfaceSwap.cs" />
     <Compile Include="SurfaceToolbarLayoutChecks.cs" />
@@ -87,6 +88,7 @@
     <Compile Include="..\..\src\Yomori.App\Models\WindowConfig.cs" Link="Production\Models\WindowConfig.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\ExportOptions.cs" Link="Production\Models\ExportOptions.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\AppConfig.cs;..\..\src\Yomori.App\Models\WindowBackdrops.cs;..\..\src\Yomori.App\Models\TaskScopePlanner.cs;..\..\src\Yomori.App\Models\ChannelScope.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\SkydiveConfig.cs" Link="Production\Models\SkydiveConfig.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ConfigManager.cs" Link="Production\Services\ConfigManager.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ConfigAutoSaver.cs" Link="Production\Services\ConfigAutoSaver.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\WindowPlacement.cs" Link="Production\Services\WindowPlacement.cs" />
