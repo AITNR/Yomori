@@ -141,13 +141,14 @@ internal sealed class SkydiveBackend : IDisposable
     internal async Task<SkydiveEngine[]> DiscoverAsync(CancellationToken ct, Action? sending = null)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, Primary);
-        var engines = Parse(await SendAsync(request, ct, sending), _workspace);
+        var engines = Parse(await SendAsync(request, ct, sending), _workspace, ct);
         ct.ThrowIfCancellationRequested();
         return engines;
     }
 
-    internal static SkydiveEngine[] Parse(JsonElement root, string workspace)
+    internal static SkydiveEngine[] Parse(JsonElement root, string workspace, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         if (root.ValueKind != JsonValueKind.Object) throw Shape();
         root.TryGetProperty("engine", out var e);
         var rows = e.ValueKind == JsonValueKind.Object ? new[] { root, e } : new[] { root };
@@ -159,6 +160,7 @@ internal sealed class SkydiveBackend : IDisposable
             var keys = new HashSet<string>(StringComparer.Ordinal);
             foreach (var field in row.EnumerateObject())
             {
+                ct.ThrowIfCancellationRequested();
                 if (!keys.Add(field.Name)) throw Shape();
                 switch (field.Name)
                 {
@@ -168,7 +170,7 @@ internal sealed class SkydiveBackend : IDisposable
                     case "error" when field.Value.ValueKind != JsonValueKind.Null: throw Shape();
                     case "url" or "signaling_url":
                         if (field.Value.ValueKind != JsonValueKind.String) throw Shape();
-                        if (field.Value.GetString() is not (Signal or "https+skydive-v1://chatgpt.com/realtime/sd"))
+                        if (!IsSupportedSignal(field.Value))
                             throw new CodexFailure("分配的实时连接地址不受支持，未连接。", CodexIssue.SignalTarget);
                         assigned = true;
                         break;
@@ -197,65 +199,89 @@ internal sealed class SkydiveBackend : IDisposable
         if (e.ValueKind is not (JsonValueKind.Object or JsonValueKind.Undefined)) throw Shape();
         if (!assigned)
         {
-            var shape = ClassifyMissingAssignment(root);
+            var (shape, evidence) = ClassifyMissingAssignment(root, ct);
             string detail = shape switch
             {
                 AssignmentShape.Empty => "服务返回了空对象。",
-                AssignmentShape.NestedAddressKey => "其他层级有同名地址字段，无法确认它是引擎地址。",
+                AssignmentShape.NestedAddressKey => "其他层级的地址字段未匹配已知引擎地址。",
+                AssignmentShape.NestedKnownTarget => "其他层级出现已知地址，但无法确认它是本次引擎分配。",
+                AssignmentShape.MultipleCandidates => "其他层级有多个地址字段，无法核实引擎分配。",
+                AssignmentShape.NonStringKey => "其他层级的同名字段不是地址字符串。",
                 AssignmentShape.OptionsOnly => "识别到模型或速度信息，但缺少引擎地址。",
-                AssignmentShape.EngineObject => "找到了引擎对象，但缺少引擎地址。",
+                AssignmentShape.EngineObject => evidence.HasFlag(AssignmentEvidence.EngineHasFields)
+                    ? "找到了引擎对象，但缺少引擎地址。" : "引擎对象为空。",
                 AssignmentShape.OtherContainer => "响应包含未识别的对象或列表。",
-                AssignmentShape.OtherFields => "响应中未识别到引擎分配信息。",
-                _ => "响应结构超过诊断上限，未能检查完整。"
+                _ => "响应中未识别到引擎分配信息。"
             };
+            ct.ThrowIfCancellationRequested();
             throw new CodexFailure($"子码 {(int)shape:D2}：{detail}未连接，不能据此判断订阅权限。", CodexIssue.NoAssignment)
-                { MissingAssignment = shape };
+                { MissingAssignment = shape, Evidence = evidence };
         }
         return efforts.Count == 0 ? [new(workspace, model, null)] : efforts.Select(x => new SkydiveEngine(workspace, model, x)).ToArray();
     }
 
-    // Diagnostic only, after normal validation failed to find an assignment. Root is level 1.
-    // Inspect names and kinds, never the values of potential addresses or unknown fields.
-    private static AssignmentShape ClassifyMissingAssignment(JsonElement root)
-    {
-        const int maxItems = 256;
-        int remaining = maxItems;
-        bool options = false, engine = false, container = false;
+    private static bool IsSupportedSignal(JsonElement value) =>
+        value.ValueEquals(Signal) || value.ValueEquals("https+skydive-v1://chatgpt.com/realtime/sd");
 
-        AssignmentShape? Visit(JsonElement node, int depth, bool directEngine = false)
+    // Diagnostic only. The HTTP reader bounds bytes and depth. Inspect all siblings
+    // before classifying; even an exact nested match is never an assignment.
+    private static (AssignmentShape Shape, AssignmentEvidence Evidence) ClassifyMissingAssignment(
+        JsonElement root, CancellationToken ct)
+    {
+        var flags = AssignmentEvidence.None;
+        int items = 0;
+
+        void Visit(JsonElement node, int depth, bool directEngine = false)
         {
-            if (node.ValueKind is not (JsonValueKind.Object or JsonValueKind.Array)) return null;
-            if (depth > 6) return AssignmentShape.LimitReached;
-            if (depth > 1) container = true;
+            ct.ThrowIfCancellationRequested();
+            if (node.ValueKind is not (JsonValueKind.Object or JsonValueKind.Array)) return;
+            if (depth > 6) flags |= AssignmentEvidence.BeyondSixLevels;
+            if (depth > 1 && !directEngine) flags |= AssignmentEvidence.OtherContainer;
             if (node.ValueKind == JsonValueKind.Array)
             {
                 foreach (var item in node.EnumerateArray())
                 {
-                    if (remaining-- == 0) return AssignmentShape.LimitReached;
-                    if (Visit(item, depth + 1) is { } found) return found;
+                    items++;
+                    Visit(item, depth + 1);
                 }
-                return null;
+                return;
             }
-
             foreach (var field in node.EnumerateObject())
             {
-                if (remaining-- == 0) return AssignmentShape.LimitReached;
+                items++;
+                if (directEngine) flags |= AssignmentEvidence.EngineHasFields;
+                bool isEngine = depth == 1 && field.NameEquals("engine");
+                if (isEngine) flags |= AssignmentEvidence.Engine;
                 if (depth == 1 || directEngine)
-                    options |= field.NameEquals("model") || field.NameEquals("default_model") || field.NameEquals("reasoning_efforts");
+                {
+                    if (field.NameEquals("model") || field.NameEquals("default_model") || field.NameEquals("reasoning_efforts"))
+                        flags |= AssignmentEvidence.Options;
+                }
                 else if (field.NameEquals("url") || field.NameEquals("signaling_url"))
-                    return AssignmentShape.NestedAddressKey;
-                bool isEngine = depth == 1 && field.NameEquals("engine") && field.Value.ValueKind == JsonValueKind.Object;
-                engine |= isEngine;
-                if (Visit(field.Value, depth + 1, isEngine) is { } found) return found;
+                {
+                    if (field.Value.ValueKind != JsonValueKind.String) flags |= AssignmentEvidence.NonString;
+                    else
+                    {
+                        if (flags.HasFlag(AssignmentEvidence.NestedString)) flags |= AssignmentEvidence.MultipleStrings;
+                        flags |= AssignmentEvidence.NestedString;
+                        if (IsSupportedSignal(field.Value)) flags |= AssignmentEvidence.KnownTarget;
+                    }
+                }
+                Visit(field.Value, depth + 1, isEngine);
             }
-            return null;
         }
 
-        if (Visit(root, 1) is { } result) return result;
-        if (remaining == maxItems) return AssignmentShape.Empty;
-        if (options) return AssignmentShape.OptionsOnly;
-        if (engine) return AssignmentShape.EngineObject;
-        return container ? AssignmentShape.OtherContainer : AssignmentShape.OtherFields;
+        Visit(root, 1);
+        if (items > 256) flags |= AssignmentEvidence.Over256Items;
+        var shape = items == 0 ? AssignmentShape.Empty :
+            flags.HasFlag(AssignmentEvidence.MultipleStrings) ? AssignmentShape.MultipleCandidates :
+            flags.HasFlag(AssignmentEvidence.KnownTarget) ? AssignmentShape.NestedKnownTarget :
+            flags.HasFlag(AssignmentEvidence.NestedString) ? AssignmentShape.NestedAddressKey :
+            flags.HasFlag(AssignmentEvidence.Options) ? AssignmentShape.OptionsOnly :
+            flags.HasFlag(AssignmentEvidence.Engine) ? AssignmentShape.EngineObject :
+            flags.HasFlag(AssignmentEvidence.NonString) ? AssignmentShape.NonStringKey :
+            flags.HasFlag(AssignmentEvidence.OtherContainer) ? AssignmentShape.OtherContainer : AssignmentShape.OtherFields;
+        return (shape, flags);
     }
 
     private static bool VideoOnly(string sdp)

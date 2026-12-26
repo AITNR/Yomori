@@ -63,7 +63,7 @@ internal static class SkydiveChecks
         {
             ("{}", 1),
             ("""{"private-sentinel":[{"signaling_url":"https://private-sentinel.invalid"}]}""", 2),
-            ("""{"engine":{"model":"private-sentinel","help":{"url":false}}}""", 2),
+            ("""{"engine":{"model":"private-sentinel","help":{"url":false}}}""", 3),
             (Wrapped(5), 2), // URL key at level six
             ("""{"model":"private-sentinel"}""", 3),
             ("""{"engine":{"default_model":"private-sentinel"}}""", 3),
@@ -72,8 +72,12 @@ internal static class SkydiveChecks
             ("""{"other":{"model":"private-sentinel"}}""", 5),
             (WithItems(255), 5), // one property and 255 elements
             ("""{"allowed":true,"private-sentinel":"private-sentinel"}""", 6),
-            (WithItems(256), 7),
-            (Wrapped(6), 7)
+            (WithItems(256), 5),
+            (Wrapped(6), 2), (Wrapped(23), 2),
+            ("""{"engine":{}}""", 4),
+            ("""{"other":{"url":false}}""", 10),
+            ("""{"other":{"allowed":true,"url":"https://chatgpt.com/realtime/sd"}}""", 8),
+            ("""{"other":[{"url":"private-sentinel"},{"url":"https://chatgpt.com/realtime/sd"}]}""", 9)
         };
         var before = FailureLog.FailureObserver;
         var events = new List<(string Name, int? Code)>();
@@ -89,7 +93,39 @@ internal static class SkydiveChecks
                 Require(mock.Gets == gets + 1 && mock.Posts == 0);
                 Require(failure.MissingAssignment == (AssignmentShape)code && failure.Message.StartsWith($"子码 {code:D2}："));
                 failure.LogAssignmentShape();
-                Require(events.Count == 1 && events[0].Name == "sky.assignment-shape" && events[0].Code == code);
+                Require(events.Count == 2 && events[0].Name == "sky.assignment-shape" && events[0].Code == code &&
+                    events[1].Name == "sky.assignment-evidence" && events[1].Code == (int)failure.Evidence);
+                Require(failure.Evidence.HasFlag(AssignmentEvidence.Over256Items) == (json == WithItems(256)));
+                Require(failure.Evidence.HasFlag(AssignmentEvidence.BeyondSixLevels) == (json == Wrapped(6) || json == Wrapped(23)));
+                Require(!failure.Message.Contains("chatgpt.com"));
+            }
+            var hint = new { signaling_url = SkydiveBackend.Signal };
+            var wide = new int[257];
+            var deep = JsonSerializer.Deserialize<JsonElement>("[[[[[[]]]]]]");
+            foreach (var (padding, expected) in new (object, AssignmentEvidence)[] {
+                (wide, AssignmentEvidence.Over256Items), (deep, AssignmentEvidence.BeyondSixLevels),
+                (new { wide, deep }, AssignmentEvidence.Over256Items | AssignmentEvidence.BeyondSixLevels) })
+            {
+                int gets = mock.Gets;
+                mock.Discovery = JsonSerializer.Serialize(new { padding, hint });
+                var first = await Reject(() => backend.DiscoverAsync(CancellationToken.None), CodexIssue.NoAssignment);
+                mock.Discovery = JsonSerializer.Serialize(new { hint, padding });
+                var last = await Reject(() => backend.DiscoverAsync(CancellationToken.None), CodexIssue.NoAssignment);
+                Require(first.MissingAssignment == AssignmentShape.NestedKnownTarget && first.Message == last.Message &&
+                    first.Evidence == last.Evidence && first.Evidence == (expected | AssignmentEvidence.OtherContainer |
+                        AssignmentEvidence.NestedString | AssignmentEvidence.KnownTarget));
+                Require(mock.Gets == gets + 2 && mock.Posts == 0);
+                mock.Discovery = JsonSerializer.Serialize(new { padding, engine = new { } });
+                var empty = await Reject(() => backend.DiscoverAsync(CancellationToken.None), CodexIssue.NoAssignment);
+                Require(empty.MissingAssignment == AssignmentShape.EngineObject && !empty.Evidence.HasFlag(AssignmentEvidence.EngineHasFields));
+                mock.Discovery = JsonSerializer.Serialize(new { engine = new { model = Sentinel }, padding });
+                var model = await Reject(() => backend.DiscoverAsync(CancellationToken.None), CodexIssue.NoAssignment);
+                Require(model.MissingAssignment == AssignmentShape.OptionsOnly && model.Evidence.HasFlag(AssignmentEvidence.EngineHasFields));
+                mock.Discovery = JsonSerializer.Serialize(new { padding, url = SkydiveBackend.Signal });
+                Require((await backend.DiscoverAsync(CancellationToken.None)).Length == 1 && mock.Posts == 0);
+                mock.Discovery = JsonSerializer.Serialize(new { padding, hint, allowed = false });
+                await Reject(() => backend.DiscoverAsync(CancellationToken.None), CodexIssue.ExplicitDenial);
+                Require(mock.Gets == gets + 6 && mock.Posts == 0);
             }
             mock.Discovery = """{"other":{"url":"private-sentinel"},"entitled":false}""";
             events.Clear();
@@ -98,7 +134,10 @@ internal static class SkydiveChecks
             Require(events.Count == 0 && mock.Posts == 0);
         }
         finally { FailureLog.FailureObserver = before; mock.Discovery = Assignment; }
-        Console.WriteLine("PASS SKY-533: seven redacted subcodes, bounded nesting and single GET");
+        mock.Discovery = Wrapped(24);
+        await Reject(() => backend.DiscoverAsync(CancellationToken.None), CodexIssue.ResponseBody);
+        mock.Discovery = Assignment;
+        Console.WriteLine("PASS SKY-533: order-independent classification, depth/width flags, redaction and no nested allocation");
     }
 
     internal static async Task RunAsync()
@@ -168,7 +207,7 @@ internal static class SkydiveChecks
         mock.Discovery = """{"other":{"url":"https://chatgpt.com/realtime/sd"}}""";
         int rechecks = mock.Gets;
         var missing = await Reject(() => backend.ExchangeAsync(engines[0], Sdp, ct), CodexIssue.NoAssignment);
-        Require(missing.MissingAssignment == AssignmentShape.NestedAddressKey && mock.Gets == rechecks + 1 && mock.Posts == 0);
+        Require(missing.MissingAssignment == AssignmentShape.NestedKnownTarget && mock.Gets == rechecks + 1 && mock.Posts == 0);
         mock.Discovery = Assignment;
         await Reject(() => backend.ExchangeAsync(engines[0], Sdp + "m=audio 9\r\n", ct));
         mock.Discovery = Assignment.Replace("assigned", "changed");

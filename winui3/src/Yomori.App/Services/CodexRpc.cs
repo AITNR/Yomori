@@ -24,18 +24,32 @@ internal enum CodexIssue
 internal enum AssignmentShape
 {
     Empty = 1, NestedAddressKey = 2, OptionsOnly = 3, EngineObject = 4,
-    OtherContainer = 5, OtherFields = 6, LimitReached = 7
+    OtherContainer = 5, OtherFields = 6, // 07 reserved for the old truncated scan.
+    NestedKnownTarget = 8, MultipleCandidates = 9, NonStringKey = 10
+}
+
+// Presence only: never retain property names, paths, values or exact response sizes.
+[Flags]
+internal enum AssignmentEvidence
+{
+    None = 0, Options = 1, Engine = 2, EngineHasFields = 4, NestedString = 8,
+    KnownTarget = 16, MultipleStrings = 32, NonString = 64,
+    BeyondSixLevels = 128, Over256Items = 256, OtherContainer = 512
 }
 
 internal sealed class CodexFailure(string message, CodexIssue? issue = null) : Exception(message)
 {
     internal CodexIssue? Issue { get; } = issue;
     internal AssignmentShape? MissingAssignment { get; init; }
+    internal AssignmentEvidence Evidence { get; init; }
 
     internal void LogAssignmentShape()
     {
         if (Issue == CodexIssue.NoAssignment && MissingAssignment is { } shape)
+        {
             FailureLog.Write("sky.assignment-shape", code: (int)shape, level: FailureLog.Level.Warning);
+            FailureLog.Write("sky.assignment-evidence", code: (int)Evidence, level: FailureLog.Level.Warning);
+        }
     }
 }
 
