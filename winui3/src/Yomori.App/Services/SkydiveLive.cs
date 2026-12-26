@@ -62,8 +62,12 @@ internal static class SkydiveLive
             var encode = Export<Encode>("sky_encode");
             var release = Export<Release>("sky_release");
             check();
-            if (launch(peer.Name, send.ClientSafePipeHandle, read.ClientSafePipeHandle, out var j, out var p) != 0)
-                throw new CodexFailure("无法启动隔离的 Skydive 收发器，不会以管理员模式重试。");
+            int launchResult = launch(peer.Name, send.ClientSafePipeHandle, read.ClientSafePipeHandle, out var j, out var p);
+            if (launchResult != 0)
+            {
+                FailureLog.Write("sky.peer-launch", code: launchResult, level: FailureLog.Level.Warning);
+                throw new CodexFailure($"无法启动隔离的 Skydive 收发器（0x{launchResult:X8}）。未发送任务或画面。", CodexIssue.Signaling);
+            }
             using var job = new SafeFileHandle(j, true);
             using var process = new SafeProcessHandle(p, true);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);

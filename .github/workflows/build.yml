@@ -254,6 +254,8 @@ jobs:
           if ($LASTEXITCODE -or ($skydiveTests -join "`n") -notmatch 'test result: ok\. [3-9] passed') { throw 'Skydive offline protocol checks' }
           cargo +1.95.0 build --release --locked --manifest-path $manifest
           if ($LASTEXITCODE) { throw 'Skydive peer build' }
+          python winui3/tests/skydive_sandbox_smoke.py sky-native/Release/YomoriSkydive.dll winui3/skydive-rs/target/release/yomori-skydive.exe
+          if ($LASTEXITCODE) { throw 'Skydive AppContainer offer smoke failed' }
           python winui3/tools/skydive_notices.py Skydive-NOTICES.txt
           if ($LASTEXITCODE) { throw 'Skydive dependencies' }
           "YOMORI_SKY_PEER_SHA256=$((Get-FileHash winui3/skydive-rs/target/release/yomori-skydive.exe).Hash)" >> $env:GITHUB_ENV

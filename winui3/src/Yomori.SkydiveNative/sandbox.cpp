@@ -58,7 +58,15 @@ extern "C" __declspec(dllexport) HRESULT sky_launch(const wchar_t* exe, HANDLE i
     wchar_t system[MAX_PATH]{}, windows[MAX_PATH]{};
     auto n = GetSystemDirectoryW(system, MAX_PATH), w = GetSystemWindowsDirectoryW(windows, MAX_PATH);
     if (!n || n >= MAX_PATH || !w || w >= MAX_PATH) return E_FAIL;
-    std::wstring env = std::wstring(L"SystemRoot=") + windows + L'\0';
+    // Windows needs LOCALAPPDATA while constructing the AppContainer's redirected profile.
+    // Never inherit the parent's full environment (tokens, proxies, user PATH, etc.).
+    const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", nullptr, 0);
+    if (length < 2 || length > 32767) return HRESULT_FROM_WIN32(ERROR_ENVVAR_NOT_FOUND);
+    std::vector<wchar_t> local(length);
+    if (GetEnvironmentVariableW(L"LOCALAPPDATA", local.data(), length) != length - 1)
+        return HRESULT_FROM_WIN32(ERROR_ENVVAR_NOT_FOUND);
+    std::wstring env = std::wstring(L"LOCALAPPDATA=") + local.data() + L'\0';
+    env += std::wstring(L"SystemRoot=") + windows + L'\0';
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(exe, nullptr, nullptr, nullptr, TRUE,
         EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
