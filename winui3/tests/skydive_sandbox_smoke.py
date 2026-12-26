@@ -44,8 +44,14 @@ def check(native, peer):
             if header[:1] != b"O" or not 1 <= length <= 131072:
                 return
             offer = read_exact(parent_read, length).lower()
-            valid.append(all(key in offer for key in (b"m=video", b"a=sendonly", b"h264/90000", b"m=application"))
-                         and b"m=audio" not in offer)
+            sections = offer.replace(b"\r\n", b"\n").split(b"\nm=")[1:]
+            audio = [section.splitlines() for section in sections if section.startswith(b"audio ")]
+            video = [section.splitlines() for section in sections if section.startswith(b"video ")]
+            valid.append(len(sections) == 3 and len(audio) == len(video) == 1
+                         and audio[0].count(b"a=inactive") == 1
+                         and not any(line.startswith((b"a=send", b"a=recv", b"a=msid:", b"a=ssrc")) for line in audio[0])
+                         and b"a=sendonly" in video[0] and b"h264/90000" in offer
+                         and b"opus/48000/2" in offer and b"m=application" in offer)
         except (OSError, EOFError):
             return
 
@@ -69,7 +75,7 @@ def check(native, peer):
         os.close(parent_read)
         if not exited:
             raise RuntimeError("sandbox peer still running")
-    print("PASS Skydive AppContainer: H264 send-only, data channel, no audio, job cleanup")
+    print("PASS Skydive AppContainer: H264 send-only, data channel, inactive audio without source, job cleanup")
 
 
 if __name__ == "__main__":

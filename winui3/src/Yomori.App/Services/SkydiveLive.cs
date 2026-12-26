@@ -119,7 +119,7 @@ internal static class SkydiveLive
                     token.ThrowIfCancellationRequested();
                     return (kind, data);
                 }, token);
-                status("正在生成无音轨的 WebRTC 连接请求…");
+                status("正在生成 WebRTC 请求，音频收发已停用…");
                 deadline.CancelAfter(TimeSpan.FromSeconds(14));
                 var offer = await Receive();
                 if (offer.Kind != 'O') throw new CodexFailure("实时组件未提供有效的视频协商信息。");
@@ -133,6 +133,7 @@ internal static class SkydiveLive
                     "每步等新画面和新码。禁止其他输入。达成用户要求或不确定时用 task.finish 停止。";
                 status(drive == null ? "测试实时连接，不发送任务或画面…" : "正在提交本轮文字任务并协商实时视频…");
                 var answer = await backend.ExchangeAsync(engine, new UTF8Encoding(false, true).GetString(offer.Body), task, token, check);
+                status("实时信令应答已核验，正在等待数据通道…");
                 deadline.CancelAfter(TimeSpan.FromSeconds(25));
                 await requireAccount(token);
                 await Send('A', answer);

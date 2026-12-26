@@ -13,7 +13,7 @@ use webrtc::{
     api::{
         APIBuilder,
         interceptor_registry::register_default_interceptors,
-        media_engine::{MIME_TYPE_H264, MediaEngine},
+        media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS, MediaEngine},
         setting_engine::SettingEngine,
     },
     data_channel::{RTCDataChannel, data_channel_init::RTCDataChannelInit},
@@ -70,6 +70,29 @@ struct Peer {
     opened: oneshot::Receiver<()>,
     closed: watch::Receiver<bool>,
 }
+// Require an explicit, unambiguous inactive audio section on both sides of the exchange.
+fn inactive_audio(sdp: &str) -> bool {
+    let mut audio = false;
+    let mut seen = false;
+    let mut inactive = false;
+    for line in sdp.lines().map(str::trim) {
+        if let Some(media) = line.strip_prefix("m=") {
+            audio = media.split_ascii_whitespace().next() == Some("audio");
+            if audio && seen {
+                return false;
+            }
+            seen |= audio;
+        } else if audio {
+            match line {
+                "a=inactive" if !inactive => inactive = true,
+                "a=inactive" | "a=sendrecv" | "a=sendonly" | "a=recvonly" => return false,
+                _ if line.starts_with("a=ssrc") || line.starts_with("a=msid:") => return false,
+                _ => (),
+            }
+        }
+    }
+    seen && inactive
+}
 async fn offer(local: bool) -> Result<(Peer, String)> {
     let mut media = MediaEngine::default();
     let cap = RTCRtpCodecCapability {
@@ -87,6 +110,23 @@ async fn offer(local: bool) -> Result<(Peer, String)> {
                 ..Default::default()
             },
             RTPCodecType::Video,
+        )
+        .map_err(|_| ())?;
+    // SDP compatibility only: no audio source, attached track, capture API or audio pipe packet.
+    media
+        .register_codec(
+            RTCRtpCodecParameters {
+                capability: RTCRtpCodecCapability {
+                    mime_type: MIME_TYPE_OPUS.into(),
+                    clock_rate: 48000,
+                    channels: 2,
+                    sdp_fmtp_line: "minptime=10;useinbandfec=1".into(),
+                    ..Default::default()
+                },
+                payload_type: 111,
+                ..Default::default()
+            },
+            RTPCodecType::Audio,
         )
         .map_err(|_| ())?;
     let registry = register_default_interceptors(Registry::new(), &mut media).map_err(|_| ())?;
@@ -121,6 +161,26 @@ async fn offer(local: bool) -> Result<(Peer, String)> {
         .map_err(|_| ())?;
     let sender = trans.sender().await;
     tokio::spawn(async move { while sender.read_rtcp().await.is_ok() {} });
+    // webrtc 0.14 has no inactive constructor. Recvonly creates a sender without a
+    // track. Disable it in both directions before creating any description or channel.
+    let audio = pc
+        .add_transceiver_from_kind(
+            RTPCodecType::Audio,
+            Some(RTCRtpTransceiverInit {
+                direction: RTCRtpTransceiverDirection::Recvonly,
+                send_encodings: vec![],
+            }),
+        )
+        .await
+        .map_err(|_| ())?;
+    audio
+        .set_direction(RTCRtpTransceiverDirection::Inactive)
+        .await;
+    if audio.direction() != RTCRtpTransceiverDirection::Inactive
+        || audio.sender().await.track().await.is_some()
+    {
+        return Err(());
+    }
     let dc = pc
         .create_data_channel(
             "oai-events",
@@ -169,7 +229,7 @@ async fn offer(local: bool) -> Result<(Peer, String)> {
         .map_err(|_| ())?;
     let _ = timeout(SECOND * 8, gathered.recv()).await.map_err(|_| ())?;
     let sdp = pc.local_description().await.ok_or(())?.sdp;
-    if sdp.contains("m=audio")
+    if !inactive_audio(&sdp)
         || !sdp.contains("m=video")
         || !sdp.contains("m=application")
         || !sdp.contains("a=sendonly")
@@ -225,8 +285,11 @@ async fn run(mut rx: mpsc::Receiver<Packet>) -> Result<()> {
         return Err(());
     };
     let answer: Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
-    let desc = RTCSessionDescription::answer(answer["sdp"].as_str().ok_or(())?.to_owned())
-        .map_err(|_| ())?;
+    let remote = answer["sdp"]
+        .as_str()
+        .filter(|s| inactive_audio(s))
+        .ok_or(())?;
+    let desc = RTCSessionDescription::answer(remote.to_owned()).map_err(|_| ())?;
     peer.pc.set_remote_description(desc).await.map_err(|_| ())?;
     timeout(SECOND * 20, &mut peer.opened)
         .await
@@ -292,7 +355,8 @@ mod tests {
         let (peer, s) = offer(true).await.unwrap();
         assert!(
             s.to_lowercase().contains("h264/90000")
-                && !s.contains("m=audio")
+                && inactive_audio(&s)
+                && s.to_lowercase().contains("opus/48000/2")
                 && s.contains("a=sendonly")
         );
         peer.pc.close().await.unwrap();
@@ -318,8 +382,17 @@ mod tests {
             server.set_local_description(server.create_answer(None).await.unwrap()).await.unwrap();
             let _=gathered.recv().await;
             let answer=server.local_description().await.unwrap();
-            assert!(!answer.sdp.contains("m=audio") && answer.sdp.contains("a=recvonly"));
+            assert!(inactive_audio(&answer.sdp) && answer.sdp.contains("a=recvonly"));
             client.pc.set_remote_description(answer).await.unwrap();
+            let mut count = 0;
+            for trans in client.pc.get_transceivers().await {
+                if trans.kind() == RTPCodecType::Audio {
+                    count+=1;
+                    assert_eq!(trans.current_direction(),RTCRtpTransceiverDirection::Inactive);
+                    assert!(trans.sender().await.track().await.is_none());
+                }
+            }
+            assert_eq!(count,1);
             (&mut client.opened).await.unwrap();up.await.unwrap();
             let command=r#"{"type":"computer.commands","batch_seq":1,"updates":[{"op":"ready","command_id":"one","command":{"type":"stop"}}]}"#;
             dc.send_text(command).await.unwrap();
@@ -345,6 +418,25 @@ mod tests {
             forward(br#"{"type":"computer.commands","session_id":"abc"}"#, &a),
             Ok(true)
         );
+    }
+    #[test]
+    fn audio_placeholder_cannot_send_or_receive() {
+        let valid = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=inactive\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=sendonly\r\n";
+        assert!(inactive_audio(valid));
+        for line in [
+            "",
+            "a=sendrecv",
+            "a=recvonly",
+            "a=sendonly",
+            "a=inactive\r\na=sendonly",
+            "a=inactive\r\na=ssrc:1",
+            "a=inactive\r\na=msid:a b",
+            "a=inactive\r\na=inactive",
+        ] {
+            assert!(!inactive_audio(&valid.replace("a=inactive", line)));
+        }
+        assert!(!inactive_audio(&valid.repeat(2)));
+        assert!(read_packet(&mut &b"M\x01\0\0\0a"[..]).is_err());
     }
     #[test]
     fn bounded_input() {

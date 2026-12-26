@@ -4,7 +4,10 @@ using Yomori.Services;
 
 internal static class SkydiveChecks
 {
-    private const string Sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+    private const string Audio = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=inactive\r\n";
+    private const string Sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\na=sendonly\r\n" +
+        Audio + "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+    private static readonly string Accepted = Sdp.Replace("a=sendonly", "a=recvonly");
     private static void Require(bool valid) { if (!valid) throw new InvalidOperationException("Invalid Skydive contract"); }
     private const string Sentinel = "private-sentinel";
     private static string Token(string workspace = "workspace", int minutes = 60)
@@ -18,7 +21,7 @@ internal static class SkydiveChecks
         public int Posts;
         public HttpStatusCode Status = HttpStatusCode.OK;
         public string? Raw;
-        public string Answer = Sdp, Model = "sd-fast";
+        public string Answer = Accepted, Model = "sd-fast";
         public bool WithTask;
         public Func<HttpResponseMessage>? Respond;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken token)
@@ -34,6 +37,7 @@ internal static class SkydiveChecks
             if (WithTask) Require(input[0].GetProperty("content")[0].GetProperty("text").GetString() == Sentinel);
             else Require(!body.Contains(Sentinel));
             var transport = doc.RootElement.GetProperty("transport");
+            Require(transport.GetProperty("sdp").GetString() == Sdp);
             Require(session.GetProperty("type").GetString() == "skydive" && session.GetProperty("model").GetString() == "sd-fast" &&
                 session.GetProperty("computer").GetProperty("reasoning_effort").GetString() == "low" && session.GetProperty("frame_telemetry").GetBoolean() &&
                 transport.GetProperty("dcid").GetInt32() == 0 && transport.GetProperty("instant_connect").GetBoolean() && !body.Contains("fake."));
@@ -204,6 +208,17 @@ internal static class SkydiveChecks
         await Reject(() => Task.FromResult(new SkydiveBackend(Token(""), "user", mock)), CodexIssue.Workspace);
         await Reject(() => Task.FromResult(new SkydiveBackend(Token(), "user", mock, "other")), CodexIssue.Workspace);
         await Reject(() => Task.FromResult(new SkydiveBackend(Token(), Sentinel, mock)), CodexIssue.Identity);
+        Require(SkydiveBackend.VideoOnly(Sdp, false) && SkydiveBackend.VideoOnly(Accepted, true));
+        foreach (var section in new[] { "", Audio + Audio, Audio.Replace("a=inactive", "a=sendrecv"),
+            Audio.Replace("a=inactive", "a=recvonly"), Audio.Replace("a=inactive", "a=sendonly"),
+            Audio.Replace("a=inactive", ""), Audio + "a=ssrc:123\r\n", Audio + "a=msid:stream voice\r\n",
+            Audio + "a=sendrecv\r\n", Audio.Replace("opus/48000/2", "H264/90000"), Audio.Replace("111 opus", "110 opus") })
+        {
+            Require(!SkydiveBackend.VideoOnly(Sdp.Replace(Audio, section), false));
+            Require(!SkydiveBackend.VideoOnly(Accepted.Replace(Audio, section), true));
+        }
+        Require(!SkydiveBackend.VideoOnly(Sdp, true) && !SkydiveBackend.VideoOnly(Accepted, false));
+        Console.WriteLine("PASS Skydive SDP: inactive Opus only, no audio source, reject live or ambiguous directions");
         Commands();
         var engine = new SkydiveEngine("workspace", "sd-fast", "low");
         Task<byte[]> Call() => backend.ExchangeAsync(engine, Sdp, null, default);
@@ -240,9 +255,12 @@ internal static class SkydiveChecks
             await Reject(Call, issue);
         }
         mock.Raw = null;
-        mock.Answer = Sdp + "m=audio 9\r\n";
+        mock.Answer = Accepted.Replace("a=inactive", "a=sendrecv");
+        var unsafeAnswer = await Reject(Call, CodexIssue.Signaling);
+        Require(unsafeAnswer.Message.Contains("未应用应答"));
+        mock.Answer = Accepted + "m=audio 9\r\n";
         await Reject(Call, CodexIssue.Signaling);
-        mock.Answer = Sdp;
+        mock.Answer = Accepted;
         mock.Model = "sd-other";
         await Reject(Call, CodexIssue.Signaling);
         mock.Model = engine.Model;
