@@ -585,6 +585,31 @@ def decode_offline(lib: ctypes.CDLL, freerdp: ctypes.CDLL, h264_path: Path,
         free_context(context)
 
 
+def check_input_probe(lib):
+    extensions = [hasattr(lib, f"ycn_rdp_probe_{name}_v1") for name in ("mouse", "key", "read")]
+    if not any(extensions):
+        # Pinned shared ABI 1 exposes enqueue only. Exercise the actual fallback exports.
+        mouse, key = lib.ycn_rdp_send_mouse, lib.ycn_rdp_send_key
+        _configure(mouse, ctypes.c_int, ctypes.c_int, ctypes.c_uint32, ctypes.c_uint16, ctypes.c_uint16)
+        _configure(key, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint16)
+        assert mouse(-1, 0x0800, 10, 20) == -4 and key(-1, 0, 1, 0x48) == -4
+        return {"mode": "enqueue_only", "missing_session_rejected": True}
+    assert all(extensions), "incomplete input probe ABI"
+    mouse, key, read = lib.ycn_rdp_probe_mouse_v1, lib.ycn_rdp_probe_key_v1, lib.ycn_rdp_probe_read_v1
+    i, u16, i64 = ctypes.c_int, ctypes.c_uint16, ctypes.c_int64
+    _configure(mouse, i, i, ctypes.c_uint32, u16, u16, i64)
+    _configure(key, i, i, i, i, u16, i64)
+    _configure(read, i, i, i64, ctypes.POINTER(i64), ctypes.POINTER(i64))
+    event, stamp = i64(123), i64(456)
+    assert read(-1, 0, None, ctypes.byref(stamp)) == -1
+    assert read(-1, -1, ctypes.byref(event), ctypes.byref(stamp)) == -1
+    assert read(-1, 0, ctypes.byref(event), ctypes.byref(stamp)) == -4
+    assert event.value == stamp.value == 0
+    assert mouse(-1, 0x0800, 10, 20, 1) == -4
+    assert key(-1, 0, 1, 0x48, 2) == -4
+    return {"missing_session_rejected": True}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dll", type=Path, help="path to ycn_rdp.dll")
@@ -612,6 +637,7 @@ def main() -> int:
     result["disconnect_diagnostics"] = check_disconnect_diagnostics(lib)
     result["teardown_diagnostics"] = check_teardown_diagnostics(lib, loopback=args.selftest != "graphics")
     result["connect_error_isolation"] = check_connect_error_isolation(lib)
+    result["input_probe"] = check_input_probe(lib)
     if args.selftest == "graphics":
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0

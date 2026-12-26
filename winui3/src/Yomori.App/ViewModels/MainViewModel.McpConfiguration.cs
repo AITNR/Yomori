@@ -96,6 +96,12 @@ public sealed partial class MainViewModel
             return (false, blocked.Reason, []);
         }
 
+        // Keep the reservation through the synchronous prefix of the selected async start.
+        using var admission = BeforeChannelWork(plan.ToLaunch.Select(p => p.Channel));
+        plan = AllowedChannels(plan, admission);
+        if (admission.Blocked && plan.ToLaunch.Count == 0 && plan.LocalTasks.Count == 0)
+            return (false, CodexObservationGuard.BusyReason, []);
+        var notice = admission.Blocked ? "已跳过正在实测的通道。" : "";
         var launched = plan.ToLaunch.Select(p => p.Channel.Id).ToList();
         if (plan.LocalTasks.Count > 0) launched.Add("local");
 
@@ -103,13 +109,13 @@ public sealed partial class MainViewModel
         {
             if (IsRunning) return (false, "任务队列已在运行中。", launched.ToArray());
             _ = StartWithChannelAgentsAsync(plan);
-            return (true, "已启动日常任务队列。", launched.ToArray());
+            return (true, "已受理日常任务队列。" + notice, launched.ToArray());
         }
 
         if (!IsRunning)
         {
             _ = StartWithChannelAgentsAsync(plan);
-            return (true, "已启动指定任务。", launched.ToArray());
+            return (true, "已受理指定任务。" + notice, launched.ToArray());
         }
 
         if (plan.ToLaunch.Count == 1 && plan.LocalTasks.Count == 0)
@@ -120,7 +126,7 @@ public sealed partial class MainViewModel
             if (_runAbortRequested)
                 return (false, "当前队列正在停止，请稍后再试。", []);
             _ = StartAdditionalScopeFromMcpAsync(target);
-            return (true, $"已为通道「{target.Channel.DisplayName}」追加启动任务。", [target.Channel.Id]);
+            return (true, $"已受理通道「{target.Channel.DisplayName}」的追加任务。" + notice, [target.Channel.Id]);
         }
 
         return (false, "任务队列已在运行中，请先停止或按单个空闲通道启动。", []);
@@ -128,6 +134,8 @@ public sealed partial class MainViewModel
 
     private async Task StartAdditionalScopeFromMcpAsync(ChannelPlan target)
     {
+        using var sharing = BeforeChannelWork([target.Channel]);
+        if (sharing.Blocked) { AppendLog(CodexObservationGuard.BusyReason); return; }
         var id = target.Channel.Id;
         var previous = _sessions.FindIndex(s => string.Equals(s.ChannelId, id, StringComparison.OrdinalIgnoreCase));
         var next = CreateRunSession(target.Channel, target.Tasks.Count);
