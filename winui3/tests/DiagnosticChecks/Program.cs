@@ -24,6 +24,10 @@ if (args is ["--marker-child", var markerDirectory])
 
 var checks = new (string Name, Action Run)[]
 {
+    ("Single-channel input probe: mapping, stop, timing and failed enqueue", InputProbeChecks.Run),
+    ("Codex channel: isolated login, workspace, logout and revocation", CodexChannelChecks.Run),
+    ("Skydive: local input evidence and cancellation", () => SkyTestChecks.RunAsync().GetAwaiter().GetResult()),
+    ("Skydive: direct video-only signaling, cancellation and command receipts", () => SkydiveChecks.RunAsync().GetAwaiter().GetResult()),
     ("Local ZIP, PID correlation and privacy", DiagnosticChecks.Bundle),
     ("Command stages correlate across controller and agent", DiagnosticChecks.CommandTrace),
     ("Handled failures reach the journal and safe support timeline", DiagnosticChecks.HandledFailures),

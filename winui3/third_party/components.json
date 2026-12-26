@@ -8,6 +8,18 @@
 
   "native": [
     {
+      "key": "opendive",
+      "name": "MARYCOMPLEX/OpenDive",
+      "version": "a5ab2084ee5e2ef029bcac5bb662a683be9431a6",
+      "license": "MIT",
+      "licenseFile": "opendive/LICENSE",
+      "copyright": "Copyright (c) 2026 MARYCOMPLEX",
+      "files": ["Yomori.dll", "yomori-skydive.exe"],
+      "purpose": "参考并适配实时信令与命令协议。使用独立 WebRTC 收发器和指定窗口输入核验。",
+      "homepage": "https://github.com/MARYCOMPLEX/OpenDive",
+      "mustContain": ["MIT License", "MARYCOMPLEX"]
+    },
+    {
       "key": "rdpwrap",
       "name": "RDP Wrapper Library",
       "version": "a5c64a4",

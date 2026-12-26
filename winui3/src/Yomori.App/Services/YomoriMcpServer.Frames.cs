@@ -10,7 +10,7 @@ public sealed partial class YomoriMcpServer
 {
     private readonly ConcurrentDictionary<string, FrameStream> _frames = new();
     private readonly FrameCloseReceipts _frameCloseReceipts = new();
-    private readonly SemaphoreSlim _frameLimit = new(8, 8);
+    private readonly SemaphoreSlim _frameLimit = WindowGpuCapture.Limit;
     private System.Threading.Timer? _frameTimer;
     private int _nextMcpConsumerId = -1000;
 

@@ -2768,6 +2768,8 @@ public sealed partial class MainViewModel : ObservableObject
             if (!ValidateChannel(remote.Channel, runTasks)) return;
         }
 
+        using var sharing = remote == null ? null : BeforeChannelWork([remote.Channel]);
+        if (sharing?.Blocked == true) { await DialogHelper.ShowMessageAsync("无法开始", CodexObservationGuard.BusyReason); return; }
         if (!IsRunning)
         {
             ResetSessions(plan);
@@ -2902,6 +2904,13 @@ public sealed partial class MainViewModel : ObservableObject
         {
             LogCompatibilityRejection("channel-batch", blocked);
             _ = DialogHelper.ShowMessageAsync("任务无法执行", blocked.Reason);
+            return;
+        }
+        using var sharing = BeforeChannelWork(plan.ToLaunch.Select(entry => entry.Channel));
+        plan = AllowedChannels(plan, sharing);
+        if (sharing.Blocked && plan.ToLaunch.Count == 0 && plan.LocalTasks.Count == 0)
+        {
+            AppendLog(CodexObservationGuard.BusyReason);
             return;
         }
         _pendingScriptStarts++;
@@ -5963,6 +5972,16 @@ public sealed partial class MainViewModel : ObservableObject
         return channel is null ? null : FindExistingAgentServer(channel);
     }
 
+    // Read-only preflight for the experimental pop-out; never create or restart a gateway here.
+    internal (string Host, string User, string Generation)? InputProbeTarget(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id) || !IsSurfacePoppedOut(id) || !CanActivateWindow(id)) return null;
+        var channel = Config.Rdp.Channels.FirstOrDefault(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase));
+        if (channel is null || channel.InputLocked || _agentSessions.IsBusyForDailyPlan(channel)) return null;
+        var generation = _agentSessions.TryGetServer(channel)?.CurrentGeneration;
+        return generation is null ? null : (channel.Host, channel.User, generation);
+    }
+
     /// <summary>供本机 MCP 无弹窗发起指定通道连接（不弹阻塞对话框，兼容全部四种远程连接方式）。</summary>
     public async Task<(bool Started, string Error)> ConnectChannelFromMcpAsync(string channelId)
     {
@@ -6622,6 +6641,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         conn.InputLocked = locked;
+        if (locked && CodexSessions.Testing && CodexSessions.Preview?.Target.Channel == key) _ = CodexSessions.StopAsync();
         PersistSurfaceToggle(key, channel => channel.InputLocked = locked);
         AppendSurfaceLog(key, locked
             ? "已锁定画面输入：鼠标穿透与键盘映射都停用，点「已锁定」可解锁。"
@@ -8144,6 +8164,8 @@ public sealed partial class MainViewModel : ObservableObject
             await DialogHelper.ShowMessageAsync("任务无法执行", blocked.Reason);
             return;
         }
+        using var sharing = BeforeChannelWork([channel]);
+        if (sharing.Blocked) { await DialogHelper.ShowMessageAsync("无法开始", CodexObservationGuard.BusyReason); return; }
         if (!ValidateChannel(channel, tasks) || !await EnsureChannelAgentsAsync(new[] { channel })) return;
 
         Task run = Task.CompletedTask;
@@ -8464,12 +8486,18 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task RunChannelAsync(RdpChannelSession session, IReadOnlyList<TaskConfig> tasks,
         ChannelLaunchPolicy policy = ChannelLaunchPolicy.Normal, CalendarLaunchContext? calendar = null)
     {
+        using var sharing = session.Channel is { } targetChannel ? BeforeChannelWork([targetChannel]) : null;
         // Reserve the command ID before preflight so failures before sending can be matched
         // to the same UI and protocol records as a successful dispatch.
         var commandId = Guid.NewGuid().ToString("N")[..12];
         if (calendar is not null) calendar.BatchId = _runBatch.Id;
         try
         {
+            if (sharing?.Blocked == true)
+            {
+                await FinishStartupOnUiAsync(session, CodexObservationGuard.BusyReason, commandId);
+                return;
+            }
             AppendLog($"[通道：{session.DisplayName}] 批次 {_runBatch.Id} 准备执行指令 {commandId}。");
             await RunChannelCoreAsync(session, tasks, commandId, policy, calendar);
         }
@@ -8764,6 +8792,11 @@ public sealed partial class MainViewModel : ObservableObject
             if (calendar is not null && CalendarLaunchIssue(session, calendar, requireOnline: true) is { } lastIssue)
             {
                 await FinishStartupOnUiAsync(session, lastIssue, commandId);
+                return;
+            }
+            if (CodexObservationGuard.InControl(SharingTarget(channel)))
+            {
+                await FinishStartupOnUiAsync(session, CodexObservationGuard.BusyReason, commandId);
                 return;
             }
             if (calendar is not null) calendar.MayHaveSent = true; // exception/unknown result: do not resend

@@ -83,6 +83,8 @@ function Get-NativeCacheKey {
     (Join-Path $RepoRoot 'winui3\src\Yomori.RdpNative\verify_runtime_dlls.cmake'),
     (Join-Path $RepoRoot 'winui3\src\Yomori.RdpNative\ycn_rdp.c'),
     (Join-Path $RepoRoot 'winui3\src\Yomori.RdpNative\ycn_rdp.h'),
+    (Join-Path $RepoRoot 'winui3\src\Yomori.RdpNative\ycn_probe_order.h'),
+    (Join-Path $RepoRoot 'winui3\tests\ycn_probe_order_tests.c'),
     (Join-Path $RepoRoot 'winui3\src\Yomori.RdpNative\ycn_avc444_gpu.cpp'),
     (Join-Path $RepoRoot 'winui3\src\Yomori.RdpNative\ycn_avc444_gpu.h'),
     (Join-Path $RepoRoot 'winui3\src\Yomori.RdpNative\avc444.hlsl'),

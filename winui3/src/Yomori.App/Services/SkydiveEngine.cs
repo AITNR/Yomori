@@ -1,0 +1,200 @@
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Text.Json;
+using static Yomori.Services.CodexRpc;
+
+namespace Yomori.Services;
+
+// Wire reference: MARYCOMPLEX/OpenDive a5ab2084, src/net/signaling.rs (MIT).
+// One fixed authenticated origin, video only. No catalog, account rotation or HTTP fallback.
+internal sealed record SkydiveEngine(string Workspace, string Model, string Effort)
+{
+    internal static void Validate(string model, string effort)
+    {
+        if (model is not { Length: >= 4 and <= 64 } || !model.StartsWith("sd-", StringComparison.Ordinal) ||
+            !model.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.'))
+            throw new CodexFailure("请在设置中填写 Skydive 模型，例如 sd-fast。", CodexIssue.EngineModel);
+        if (effort is not ("low" or "medium" or "high"))
+            throw new CodexFailure("请选择低、中或高推理强度。", CodexIssue.EngineEffort);
+    }
+    public override string ToString() => $"{Model} · {Effort}";
+}
+
+internal sealed class SkydiveBackend : IDisposable
+{
+    internal const string Signal = "https://chatgpt.com/realtime/sd";
+    private readonly HttpClient _http;
+    private readonly string _workspace;
+    private static CodexFailure InvalidAuth() => new("专用登录的授权格式不兼容，未查询引擎。", CodexIssue.AuthFormat);
+    private static CodexFailure Shape() => new("Skydive 响应结构不兼容，无法核实引擎。", CodexIssue.ResponseShape);
+    private static CodexFailure Signaling() => new("实时会话或视频协商不匹配，已停止。", CodexIssue.Signaling);
+
+    internal static string RequireAuthorization(JsonElement auth)
+    {
+        if (Text(auth, "authMethod") != "chatgpt")
+            throw new CodexFailure("当前登录方式不支持查询 Skydive 引擎。", CodexIssue.AuthMethod);
+        if (Text(auth, "authToken") is not { Length: > 0 } token)
+            throw new CodexFailure("未取得专用登录授权，请重新登录。", CodexIssue.AuthMissing);
+        return token;
+    }
+
+    internal static async Task<SkydiveBackend> OpenAsync(CodexAppServerClient client, CodexAccount account, CancellationToken ct)
+    {
+        account.RequireWorkspace();
+        await client.RequireAccountAsync(account, ct);
+        var auth = await client.Rpc.RequestAsync("getAuthStatus", new { includeToken = true, refreshToken = false }, ct);
+        await client.RequireAccountAsync(account, ct);
+        ct.ThrowIfCancellationRequested();
+        return new(RequireAuthorization(auth), account.Identity, expectedWorkspace: account.Workspace);
+    }
+
+    // Claims are used only for routing and account consistency. The service verifies entitlement.
+    private static string ValidateIdentity(string token, string account)
+    {
+        if (token.Length is < 16 or > 32768 || token.Split('.') is not [_, var payload, _] ||
+            !token.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.')) throw InvalidAuth();
+        var encoded = payload.Replace('-', '+').Replace('_', '/');
+        JsonDocument doc;
+        try { doc = JsonDocument.Parse(Convert.FromBase64String(encoded.PadRight((encoded.Length + 3) / 4 * 4, '='))); }
+        catch (Exception ex) when (ex is FormatException or JsonException)
+        {
+            FailureLog.Write("sky.auth-format", code: (int)CodexIssue.AuthFormat);
+            throw InvalidAuth();
+        }
+        using (doc)
+        {
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) throw InvalidAuth();
+            if (!root.TryGetProperty("https://api.openai.com/auth", out var claims) ||
+                Text(claims, "chatgpt_account_id") is not { Length: > 0 and <= 128 } workspace ||
+                !workspace.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+                throw new CodexFailure("无法核实登录工作区，请检查专用登录。", CodexIssue.Workspace);
+            if (!root.TryGetProperty("exp", out var exp) || exp.ValueKind != JsonValueKind.Number ||
+                !exp.TryGetInt64(out var expiry) || expiry <= DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 60)
+                throw new CodexFailure("授权有效期不足或无法确认，请重新登录。", CodexIssue.AuthExpiry);
+            if (string.IsNullOrWhiteSpace(account) || (account != Text(claims, "chatgpt_user_id") && account != Text(claims, "user_id") &&
+                !(root.TryGetProperty("https://api.openai.com/profile", out var profile) && account == Text(profile, "email"))))
+                throw new CodexFailure("无法确认账号与专用授权属于同一用户，未查询引擎。", CodexIssue.Identity);
+            return workspace;
+        }
+    }
+
+    internal SkydiveBackend(string token, string account, HttpMessageHandler? transport = null, string? expectedWorkspace = null)
+    {
+        _workspace = ValidateIdentity(token, account);
+        if (expectedWorkspace != null && expectedWorkspace != _workspace)
+            throw new CodexFailure("专用授权与当前登录工作区不匹配，未查询引擎。", CodexIssue.Workspace);
+        _http = new(transport ?? new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false,
+            ConnectTimeout = TimeSpan.FromSeconds(10), MaxResponseHeadersLength = 32 }) { Timeout = Timeout.InfiniteTimeSpan };
+        _http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        _http.DefaultRequestHeaders.Add("ChatGPT-Account-Id", _workspace);
+        _http.DefaultRequestHeaders.UserAgent.ParseAdd("Yomori/1.0 (Windows) SkydiveEvents/1");
+        _http.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+    }
+
+    // A send attempt does not prove delivery. Keep the deadline active through the bounded body read.
+    private async Task<JsonElement> SendAsync(HttpRequestMessage request, CancellationToken ct, Action? sending = null)
+    {
+        ct.ThrowIfCancellationRequested();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(20));
+        var token = deadline.Token;
+        bool headers = false;
+        try
+        {
+            sending?.Invoke();
+            token.ThrowIfCancellationRequested();
+            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+            headers = true;
+            token.ThrowIfCancellationRequested();
+            if (!response.IsSuccessStatusCode) throw ((int)response.StatusCode switch
+            {
+                401 => new CodexFailure("Skydive 登录已失效，请重新登录。", CodexIssue.Unauthorized),
+                403 => new CodexFailure("Skydive 拒绝访问，请核实账号和工作区权限。", CodexIssue.Forbidden),
+                429 => new CodexFailure("Skydive 额度或速率受限，本轮已停止。", CodexIssue.RateLimited),
+                >= 300 and < 400 => new CodexFailure("Skydive 返回重定向，已停止且未跟随。", CodexIssue.Redirect),
+                _ => new CodexFailure("Skydive 返回非预期 HTTP 状态，已停止。", CodexIssue.HttpFailure)
+            });
+            const int limit = 262144;
+            if (response.Content.Headers.ContentLength > limit) throw new InvalidDataException();
+            using var stream = await response.Content.ReadAsStreamAsync(token);
+            var bytes = new byte[limit + 1];
+            int size = 0, read;
+            while ((read = await stream.ReadAsync(bytes.AsMemory(size), token)) != 0)
+            {
+                size += read;
+                if (size > limit) throw new InvalidDataException();
+            }
+            using var doc = JsonDocument.Parse(bytes.AsMemory(0, size), new() { MaxDepth = 24 });
+            token.ThrowIfCancellationRequested();
+            return doc.RootElement.Clone();
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            FailureLog.Write("sky.request-timeout", code: (int)CodexIssue.NetworkTimeout);
+            throw new CodexFailure(headers ? "读取 Skydive 响应超时。" : "等待 Skydive 响应超时。", CodexIssue.NetworkTimeout);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or JsonException)
+        {
+            ct.ThrowIfCancellationRequested();
+            var issue = headers ? CodexIssue.ResponseBody : CodexIssue.NoResponse;
+            FailureLog.Write("sky.request-failed", code: (int)issue);
+            throw new CodexFailure(headers ? "Skydive 响应不完整、过大或不是有效 JSON。" : "未收到 Skydive 响应，请检查网络连接。", issue);
+        }
+    }
+
+    private static bool VideoOnly(string sdp)
+    {
+        if (sdp.Length is < 10 or > 131072 || !sdp.StartsWith("v=0\r\n", StringComparison.Ordinal) || sdp.Contains('\0')) return false;
+        var lines = sdp.Split('\n').Select(x => x.Trim()).ToArray();
+        var media = lines.Where(x => x.StartsWith("m=", StringComparison.OrdinalIgnoreCase)).ToArray();
+        return media.Length == 2 && media.Any(x => x.StartsWith("m=video ") && !x.StartsWith("m=video 0 ")) &&
+            media.Any(x => x.StartsWith("m=application ") && !x.StartsWith("m=application 0 ")) &&
+            lines.Any(x => x.StartsWith("a=rtpmap:") && x.EndsWith(" H264/90000", StringComparison.OrdinalIgnoreCase));
+    }
+
+    internal async Task<byte[]> ExchangeAsync(SkydiveEngine engine, string sdp, string? task, CancellationToken ct, Action? authorize = null)
+    {
+        if (engine.Workspace != _workspace) throw new CodexFailure("登录工作区已改变，请重新查询引擎。", CodexIssue.Workspace);
+        if (!VideoOnly(sdp)) throw Signaling();
+        SkydiveEngine.Validate(engine.Model, engine.Effort);
+        if (task != null && (string.IsNullOrWhiteSpace(task) || task.Length > 1000 || authorize == null)) throw Signaling();
+        object[] input = task == null ? [] : [new { type = "message", role = "user",
+            content = new[] { new { type = "input_text", text = task } } }];
+        var session = new { type = "skydive", model = engine.Model, frame_telemetry = true, input,
+            computer = new { platform = "windows", reasoning_effort = engine.Effort,
+                keyboard = new { keys = new[] { "right" } }, previews = new[] { "label_text" } } };
+        using var request = new HttpRequestMessage(HttpMethod.Post, Signal);
+        request.Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(new { session, transport = new { type = "webrtc", dcid = 0, sdp, instant_connect = true } },
+            new JsonSerializerOptions { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull }));
+        request.Content.Headers.ContentType = new("application/json");
+        var answer = await SendAsync(request, ct, authorize);
+        static void ObjectCheck(JsonElement obj)
+        {
+            if (obj.ValueKind != JsonValueKind.Object) throw Shape();
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var field in obj.EnumerateObject())
+            {
+                if (!names.Add(field.Name)) throw Shape();
+                if ((field.Name is "allowed" or "enabled" or "entitled") && field.Value.ValueKind != JsonValueKind.True ||
+                    field.Name == "error" && field.Value.ValueKind != JsonValueKind.Null)
+                    throw new CodexFailure("服务未接受本次实时会话。", CodexIssue.ExplicitDenial);
+            }
+        }
+        ObjectCheck(answer);
+        if (answer.ValueKind != JsonValueKind.Object || !answer.TryGetProperty("transport", out var transport) ||
+            transport.ValueKind != JsonValueKind.Object || !answer.TryGetProperty("session", out var accepted) ||
+            Text(accepted, "id") is not { Length: > 0 and <= 256 } id || id.Any(char.IsControl) ||
+            (accepted.TryGetProperty("type", out _) && Text(accepted, "type") != "skydive") ||
+            (accepted.TryGetProperty("model", out _) && Text(accepted, "model") != engine.Model) ||
+            (transport.TryGetProperty("dcid", out var dcid) && (dcid.ValueKind != JsonValueKind.Number || !dcid.TryGetInt32(out var channel) || channel != 0)) ||
+            (transport.TryGetProperty("type", out _) && Text(transport, "type") is not ("answer" or "webrtc")) || Text(transport, "sdp") is not string body || !VideoOnly(body)) throw Signaling();
+        ObjectCheck(accepted);
+        ObjectCheck(transport);
+        ct.ThrowIfCancellationRequested();
+        return JsonSerializer.SerializeToUtf8Bytes(new { id, sdp = body, model = engine.Model });
+    }
+
+    public void Dispose() => _http.Dispose();
+}
