@@ -420,8 +420,8 @@ public sealed partial class TaskWorkspacePage
         panel.Children.Add(Label(NextTime(doc), 13, true));
         if (ran.Length > 0) panel.Children.Add(new TextBlock
         {
-            Text = $"今天已登记 {ran.Length} 次派发。新增时段可能再次执行相同任务，请核对后再保存。",
-            TextWrapping = TextWrapping.Wrap, Foreground = UiBrush("YomoriWarningBrush"),
+            Text = $"今天已登记 {ran.Length} 次派发，再次启动会按保存后的安排执行；历史记录仍可查看。",
+            TextWrapping = TextWrapping.Wrap,
         });
         void Compare(string name, List<CalendarSlot>? before, List<CalendarSlot>? after)
         {
@@ -461,24 +461,23 @@ public sealed partial class TaskWorkspacePage
             return;
         }
         var slot = Slots[_slotIndex];
-        var channels = slot.Queues.Where(q => q.Enabled &&
-                (channel == null || string.Equals(q.ChannelId, channel, StringComparison.OrdinalIgnoreCase)))
-            .Select(q => q.ChannelId).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        var occupied = channels.Where(id => Yomori.Services.CalendarStore.IsOccupied(current.Runs,
-            new CalendarRun { Day = Key, SlotId = slot.Id, ChannelId = id })).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var remaining = channels.Where(id => !occupied.Contains(id)).ToList();
-        if (remaining.Count == 0)
+        var preview = VM.PreviewCalendarSlotStart(current, slot, _date, channelId: channel);
+        if (preview.ReadyChannels == 0)
         {
-            _calendar.Reload();
-            RenderPage();
-            Inform("尚未启动", occupied.Count == 0 ? "此时段没有启用的通道。" : "所选通道均已有派发记录，未重复启动。");
+            Inform("尚未启动", preview.Message);
             return;
         }
-        var preview = string.Join("\n\n", remaining.Select(id => VM.PreviewCalendarSlot(current, slot, id)));
-        if (occupied.Count != 0)
-            preview += "\n\n已派发，将跳过：" + string.Join("、", channels.Where(occupied.Contains).Select(ChannelName));
-        if (!Yes(await Ask($"启动今天的{slot.Time ?? "手动时段"} · {string.Join("、", remaining.Select(ChannelName))}",
-            new TextBlock { Text = preview, TextWrapping = TextWrapping.Wrap }, "确认启动"))) return;
+        var runnable = slot.Queues
+            .Where(q => q.Enabled && (channel == null ||
+                string.Equals(TaskScopePlanner.NormalizeId(q.ChannelId), TaskScopePlanner.NormalizeId(channel),
+                    StringComparison.OrdinalIgnoreCase)))
+            .Select(q => TaskScopePlanner.NormalizeId(q.ChannelId))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(id => !preview.Blocked.ContainsKey(id))
+            .Select(ChannelName)
+            .ToList();
+        if (!Yes(await Ask($"启动今天的{slot.Time ?? "手动时段"} · {string.Join("、", runnable)}",
+            new TextBlock { Text = preview.Message, TextWrapping = TextWrapping.Wrap }, "确认启动"))) return;
         var message = await VM.StartCalendarSlotAsync(_date, slot.Id, revision, channel);
         _calendar.Reload();
         RenderPage();

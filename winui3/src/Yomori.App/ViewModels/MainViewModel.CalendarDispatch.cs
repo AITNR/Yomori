@@ -81,11 +81,13 @@ public sealed partial class MainViewModel
     }
 
     internal CalendarSlotPreview PreviewCalendarSlotStart(CalendarDocument doc, CalendarSlot slot, DateOnly day,
-        ChannelLaunchPolicy policy = ChannelLaunchPolicy.OnlineOnly)
+        ChannelLaunchPolicy policy = ChannelLaunchPolicy.OnlineOnly, string? channelId = null)
     {
         var blocked = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (doc is null || slot is null)
             return new CalendarSlotPreview(0, "无法读取日历安排。", blocked);
+        if (day != DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local))
+            return new CalendarSlotPreview(0, "只可启动今天的安排。", blocked);
 
         var lines = new List<string>();
         if (!doc.CalendarMode)
@@ -94,46 +96,19 @@ public sealed partial class MainViewModel
         if (slot.Time is not null && !TryCalendarTime(slot.Time, out _))
             lines.Add("时段启动时刻格式无效（应为 HH:mm）。");
 
-        DailyPlanDocument legacy;
-        try
-        {
-            legacy = DailyPlans.Read();
-        }
-        catch (Exception error)
-        {
-            FailureLog.Write("calendar.legacy-check", error);
-            lines.Add("未启动：旧版每日编排记录（daily_orchestration.json）损坏或无法读取，无法确认今天是否已派发。请修复旧文件后重试。");
-            return new CalendarSlotPreview(0, string.Join("\n", lines), blocked);
-        }
-        if (legacy.Runs is not null && legacy.Runs.ContainsKey(DailyCalendar.Key(day)))
-        {
-            lines.Add("未启动：今天已有旧版每日编排派发记录，禁止新旧日历重复启动。请先到「旧版任务」核对当天内容。");
-            return new CalendarSlotPreview(0, string.Join("\n", lines), blocked);
-        }
-
-        var plans = ResolveCalendarSlot(doc, slot, channelId: null, checkedTargets: null, policy: policy, day: day);
-        var runs = doc.Runs ?? new List<CalendarRun>();
-        var dayKey = DailyCalendar.Key(day);
+        var plans = ResolveCalendarSlot(doc, slot, channelId, checkedTargets: null, policy: policy);
         var readyCount = 0;
         var needsConnectionCount = 0;
         foreach (var plan in plans)
         {
             if (!plan.Ready) continue;
-            if (CalendarStore.IsOccupied(runs, new CalendarRun
-                {
-                    Day = dayKey,
-                    SlotId = slot.Id,
-                    ChannelId = plan.ChannelId,
-                }))
-            {
-                plan.Blocked = "今天已派发，将跳过";
-                continue;
-            }
             if (plan.NeedsConnection) needsConnectionCount++;
             else readyCount++;
         }
         if (plans.Count == 0)
-            lines.Add("此时段没有安排任何通道。");
+            lines.Add(channelId is null
+                ? "此时段没有安排任何通道。"
+                : $"此时段没有安排通道「{CalendarChannelLabel(channelId)}」。");
         else
             lines.AddRange(FormatCalendarPlanLines(plans));
         foreach (var plan in plans)
@@ -170,7 +145,7 @@ public sealed partial class MainViewModel
                 automatic, DateTimeOffset.Now, executionScope, out var slot);
             if (validation is not null) return validation;
 
-            var initial = ResolveCalendarSlot(doc, slot!, channelId, checkedTargets: null, policy: policy, day: day);
+            var initial = ResolveCalendarSlot(doc, slot!, channelId, checkedTargets: null, policy: policy);
             var targets = initial.Where(item => item.Ready && !item.Local && item.Channel is not null)
                 .Select(item => new CalendarCheckedTarget(item.ChannelId, item.TargetKey,
                     GetAgentTarget(item.Channel!), false, item.Channel!.Clone()))
@@ -257,20 +232,23 @@ public sealed partial class MainViewModel
         if (validation is not null) return validation;
         var activeSlot = slot!;
 
-        DailyPlanDocument legacy;
-        try
+        if (automatic)
         {
-            legacy = DailyPlans.Read();
+            DailyPlanDocument legacy;
+            try
+            {
+                legacy = DailyPlans.Read();
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("calendar.legacy-check", error);
+                return "未启动：旧版每日编排记录（daily_orchestration.json）损坏或无法读取，无法确认今天是否已派发。请修复旧文件后重试。";
+            }
+            if (legacy.Runs is not null && legacy.Runs.ContainsKey(DailyCalendar.Key(day)))
+                return "未启动：今天已有旧版每日编排派发记录，禁止新旧日历重复启动。请先到「旧版任务」核对当天内容。";
         }
-        catch (Exception error)
-        {
-            FailureLog.Write("calendar.legacy-check", error);
-            return "未启动：旧版每日编排记录（daily_orchestration.json）损坏或无法读取，无法确认今天是否已派发。请修复旧文件后重试。";
-        }
-        if (legacy.Runs is not null && legacy.Runs.ContainsKey(DailyCalendar.Key(day)))
-            return "未启动：今天已有旧版每日编排派发记录，禁止新旧日历重复启动。请先到「旧版任务」核对当天内容。";
 
-        var plans = ResolveCalendarSlot(doc, activeSlot, channelId, checkedTargets, policy, day);
+        var plans = ResolveCalendarSlot(doc, activeSlot, channelId, checkedTargets, policy);
         var previewLines = FormatCalendarPlanLines(plans);
         var sourceLabel = executionScope switch
         {
@@ -318,7 +296,8 @@ public sealed partial class MainViewModel
         List<CalendarRun> accepted;
         try
         {
-            accepted = CalendarPlans.TryClaimMany(candidates.Select(item => item.Run).ToList(), expectedRevision);
+            accepted = CalendarPlans.TryClaimMany(candidates.Select(item => item.Run).ToList(), expectedRevision,
+                allowHistoricalRepeat: !automatic);
         }
         catch (Exception error)
         {
@@ -344,7 +323,9 @@ public sealed partial class MainViewModel
 
         if (claims.Count == 0)
         {
-            return "未启动：这些通道已有派发记录，或计划已经变化。";
+            return automatic
+                ? "未启动：这些通道已有派发记录，或计划已经变化。"
+                : "未启动：计划已经变化，或同一请求包含重复通道。请刷新后重试。";
         }
 
         var claimedPlans = claims.Select(item => item.Plan).ToList();
@@ -413,7 +394,9 @@ public sealed partial class MainViewModel
                       "这些项不会自动重试，请核对运行态势后人工处理。");
         }
         if (occupied.Count > 0)
-            notes.Add($"未登记：{string.Join("、", occupied)} 已有派发记录或计划已变化。");
+            notes.Add(automatic
+                ? $"未登记：{string.Join("、", occupied)} 已有派发记录或计划已变化。"
+                : $"未登记：{string.Join("、", occupied)} 与同一请求重复或计划已变化。");
         var blocked = plans.Where(item => !item.Ready && item.Blocked is not null)
             .Select(item => $"{item.ChannelName}（{item.Blocked}）").ToList();
         if (blocked.Count > 0) notes.Add("未启动：" + string.Join("；", blocked) + "。");
@@ -460,7 +443,7 @@ public sealed partial class MainViewModel
 
     private List<CalendarQueuePlan> ResolveCalendarSlot(CalendarDocument doc, CalendarSlot slot,
         string? channelId, IReadOnlyDictionary<string, CalendarCheckedTarget>? checkedTargets,
-        ChannelLaunchPolicy policy = ChannelLaunchPolicy.OnlineOnly, DateOnly? day = null)
+        ChannelLaunchPolicy policy = ChannelLaunchPolicy.OnlineOnly)
     {
         var filter = channelId is null ? null : TaskScopePlanner.NormalizeId(channelId);
         var queues = (slot.Queues ?? new List<CalendarQueue>())
@@ -526,13 +509,6 @@ public sealed partial class MainViewModel
                 continue;
             }
 
-            if (policy == ChannelLaunchPolicy.CalendarConnect && day is { } scheduledDay &&
-                CalendarStore.IsOccupied(doc.Runs, new CalendarRun { Day = DailyCalendar.Key(scheduledDay),
-                    SlotId = slot.Id, ChannelId = id }))
-            {
-                plan.Blocked = "今天已派发，将跳过";
-                continue;
-            }
             plan.NeedsConnection = !local && channel is not null && !_agentSessions.IsOnline(channel);
             PopulateCalendarQueue(plan, queue, library, duplicateIds, bindings);
             if (plan.Tasks.Count == 0 && plan.CompatibilityIssue is null)

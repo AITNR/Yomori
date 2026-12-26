@@ -104,7 +104,8 @@ public sealed class CalendarStore
         return TryClaimMany(new[] { run }, expectedRevision).Count == 1;
     }
 
-    public List<CalendarRun> TryClaimMany(IReadOnlyList<CalendarRun> runs, long expectedRevision)
+    public List<CalendarRun> TryClaimMany(IReadOnlyList<CalendarRun> runs, long expectedRevision,
+        bool allowHistoricalRepeat = false)
     {
         if (runs is null) throw new ArgumentNullException(nameof(runs));
         if (runs.Count == 0) return new List<CalendarRun>();
@@ -128,9 +129,21 @@ public sealed class CalendarStore
         if (data.Revision != expectedRevision) return new List<CalendarRun>();
 
         var claimed = new List<CalendarRun>();
+        var claimedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var claimedTokens = new HashSet<string>(data.Runs.Select(run => run.Token), StringComparer.Ordinal);
         foreach (var (request, candidate) in pending)
         {
-            if (IsOccupied(data.Runs, candidate)) continue;
+            if (allowHistoricalRepeat)
+            {
+                var key = Key(candidate);
+                if (claimedKeys.Contains(key) || claimedTokens.Contains(candidate.Token)) continue;
+                claimedKeys.Add(key);
+                claimedTokens.Add(candidate.Token);
+            }
+            else if (IsOccupied(data.Runs, candidate))
+            {
+                continue;
+            }
             data.Runs.Add(candidate);
             request.Token = candidate.Token;
             claimed.Add(request);
