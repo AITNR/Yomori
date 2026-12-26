@@ -53,6 +53,68 @@ internal static class SkydiveChecks
         throw new InvalidOperationException("Expected refusal");
     }
 
+    private sealed class SlowError(CancellationTokenSource? caller = null) : MemoryStream(new byte[] { 1 })
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
+        {
+            caller?.Cancel();
+            await Task.Delay(Timeout.Infinite, token);
+            return 0;
+        }
+    }
+
+    private static async Task Rejections(Fake mock, SkydiveBackend backend, SkydiveEngine engine)
+    {
+        var cases = new (string Body, int Detail)[]
+        {
+            ("""{"error":{"type":"invalid_request_error","code":"missing_required_parameter","param":"session.computer.timing","message":"private-sentinel"}}""", 91),
+            ("""{"error":{"code":"model_not_found","message":"The model sd-fast does not exist"}}""", 15),
+            ("""{"error_description":"Unsupported parameter: 'session.computer.reasoning_effort'"}""", 22),
+            ("""{"error":{"message":"Invalid SDP offer: private-sentinel"}}""", 143),
+            ("""{"error":{"message":"SDP offer missing audio track"}}""", 171),
+            ("""{"detail":[{"loc":["body","session","input",0],"msg":"Field required","type":"missing","input":"private-sentinel"}]}""", 31),
+            ("""{"error":{"code":"invalid_value","param":"transport.dcid","message":"private-sentinel"}}""", 153),
+            ("""{"error":{"message":"Access denied"}}""", 4),
+            ("""{"error":{"code":"unsupported_parameter","param":"session.computer.keyboard.keys"}}""", 62),
+            ("""{"error":{"code":"invalid_value","param":"private-sentinel"}}""", 0),
+            ("""{"error":{"param":"session.model","message":"Invalid transport.sdp"}}""", 0),
+            ("""{"error":{"param":"session.model","param":"session.input"}}""", 0),
+            ("""{"error":{"param":"session.model","code":"missing","message":"Invalid value"}}""", 0),
+            ("""{"unexpected":{"param":"session.model"},"error":{"message":"private-sentinel"}}""", 0),
+            ("""{"error":{"message":"invalid sdp"},"ignored":[[[[[[[[[0]]]]]]]]]}""", 0),
+            ("""{"error":{"message":"invalid sdp"}}""" + new string(' ', 16384), 0),
+            ("{\"error\":{\"message\":\"invalid sdp", 0), ("<html>private-sentinel invalid model</html>", 0), ("", 0)
+        };
+        Task<byte[]> Call(CancellationToken ct = default) => backend.ExchangeAsync(engine, Sdp, null, ct);
+        var saved = FailureLog.FailureObserver;
+        var observed = new List<string>();
+        try
+        {
+            FailureLog.FailureObserver = (operation, _, _) => observed.Add(operation);
+            foreach (var (body, detail) in cases)
+            {
+                mock.Status = detail % 2 == 0 ? HttpStatusCode.BadRequest : HttpStatusCode.UnprocessableEntity;
+                mock.Respond = () => new HttpResponseMessage(mock.Status) { Content = new StringContent(body), ReasonPhrase = Sentinel };
+                int before = mock.Posts;
+                var failure = await Reject(() => Call(), CodexIssue.HttpFailure);
+                Require(mock.Posts == before + 1 && failure.Message.Contains($"HTTP {(int)mock.Status}：") &&
+                    failure.Message.Contains($"诊断 {detail:D3}）") && !failure.Message.Contains("private-"));
+            }
+            mock.Status = HttpStatusCode.BadRequest;
+            mock.Respond = () => new HttpResponseMessage(mock.Status) { Content = new StreamContent(new SlowError()) };
+            var timeout = await Reject(() => Call(), CodexIssue.HttpFailure);
+            Require(timeout.Message.Contains("HTTP 400：") && timeout.Message.Contains("诊断 000）"));
+            using var cancel = new CancellationTokenSource();
+            mock.Respond = () => new HttpResponseMessage(mock.Status) { Content = new StreamContent(new SlowError(cancel)) };
+            int calls = mock.Posts;
+            try { await Call(cancel.Token); throw new InvalidOperationException("cancel ignored"); }
+            catch (OperationCanceledException) when (cancel.IsCancellationRequested) { Require(mock.Posts == calls + 1); }
+            Require(observed.Contains("sky.signal-http") && observed.All(name => !name.Contains(Sentinel)));
+        }
+        finally { FailureLog.FailureObserver = saved; mock.Respond = null; mock.Status = HttpStatusCode.OK; }
+        Console.WriteLine("PASS Skydive 400/422: bounded diagnostics, parameter conflicts, redaction, timeout, cancellation and single POST");
+    }
+
     private static void Commands()
     {
         static void Deny(Action test)
@@ -133,6 +195,7 @@ internal static class SkydiveChecks
             Require(mock.Posts == before + 1 && failure.Message.Contains($"HTTP {status}："));
         }
         Console.WriteLine("PASS Skydive HTTP status: numeric only, no response text, no retry");
+        await Rejections(mock, backend, engine);
         mock.Status = HttpStatusCode.OK;
         mock.Respond = () => throw new HttpRequestException(Sentinel);
         await Reject(Call, CodexIssue.NoResponse);

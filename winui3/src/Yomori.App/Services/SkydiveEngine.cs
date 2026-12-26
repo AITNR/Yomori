@@ -123,6 +123,13 @@ internal sealed class SkydiveBackend : IDisposable
                     >= 500 and < 600 => (CodexIssue.HttpFailure, "实时服务或上游网关出错，本轮已停止。"),
                     _ => (CodexIssue.HttpFailure, "实时连接请求未被接受，本轮已停止。")
                 };
+                if (status is 400 or 422)
+                {
+                    var detail = await SkydiveRejection.ReadAsync(response.Content, token, ct);
+                    ct.ThrowIfCancellationRequested();
+                    FailureLog.Write("sky.signal-detail", code: detail.Code, level: FailureLog.Level.Warning, localOnly: true);
+                    hint = detail.Hint();
+                }
                 throw new CodexFailure($"Skydive 信令 HTTP {status}：{hint}", issue);
             }
             const int limit = 262144;
