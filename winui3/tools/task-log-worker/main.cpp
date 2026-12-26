@@ -21,7 +21,7 @@ constexpr wchar_t kDllName[] = L"minibicross-tasklog.dll";
 constexpr wchar_t kModelName[] = L"model.gguf";
 constexpr const char * kDeviceName = "Vulkan0";
 constexpr char kStatusPrefix[] = "Yomori GPU log model: ";
-constexpr char kBackendName[] = "miniyuanyuan-15f-vulkan";
+constexpr char kBackendName[] = "miniyuanyuan-vulkan";
 constexpr int32_t kGpuLayers = 99;
 
 using CreateFn = void * (*)(const char *, const char *, int32_t, char *, int32_t);

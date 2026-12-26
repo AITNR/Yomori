@@ -12,7 +12,6 @@ internal sealed class TaskLogModelProcess : IDisposable
     private const int StopWaitMs = 2000;
     private const int ErrorDrainWaitMs = 250;
     private const string StatusPrefix = "Yomori GPU log model: ";
-    private const string NativeMiniYuanYuanBackend = "miniyuanyuan-15f-vulkan";
     private const string NativeWorkerFileName = "Yomori.TaskLogWorker.exe";
     private const string NativeModelDirectoryVariable = "YOMORI_TASK_LOG_MODEL_DIR";
     private readonly Process _child;
@@ -55,7 +54,7 @@ internal sealed class TaskLogModelProcess : IDisposable
         TaskLogModelProcess? worker = null;
         IDisposable? verifiedFiles = null;
         TaskLogMiniYuanYuanPrompt? nativePrompt = null;
-        var nativeMiniYuanYuan = manifest.Backend == NativeMiniYuanYuanBackend;
+        var nativeMiniYuanYuan = IsNativeMiniYuanYuanBackend(manifest.Backend);
         try
         {
             stop.ThrowIfCancellationRequested();
@@ -180,6 +179,9 @@ internal sealed class TaskLogModelProcess : IDisposable
             throw;
         }
     }
+
+    private static bool IsNativeMiniYuanYuanBackend(string backend) =>
+        backend is "miniyuanyuan-15f-vulkan" or "miniyuanyuan-16e-vulkan";
 
     private static void StopUnregisteredWorker(Process child, string correlation, int? pid)
     {

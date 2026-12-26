@@ -468,36 +468,45 @@ internal static class TaskLogModelChecks
     // Opt-in on real GPU hardware; generic Windows cloud runners do not run this entry point.
     internal static void RunGpuParity(string assets, string backend)
     {
-        if (backend is not ("minimind3-q4_0" or "vulkan-int8" or "miniyuanyuan-15f-vulkan"))
+        if (backend is not ("minimind3-q4_0" or "vulkan-int8" or "miniyuanyuan-15f-vulkan" or "miniyuanyuan-16e-vulkan"))
             throw new ArgumentException("Unsupported backend.", nameof(backend));
         var root = Directory.CreateTempSubdirectory("Yomori-model-gpu-checks-").FullName;
         try
         {
-            var archive = Path.Combine(assets, backend == "miniyuanyuan-15f-vulkan"
-                ? "yomori-miniyuanyuan-15f-vulkan-20261225.zip"
-                : $"yomori-{backend}-preview-20261213.zip");
+            var archive = Path.Combine(assets, backend switch
+            {
+                "miniyuanyuan-15f-vulkan" => "yomori-miniyuanyuan-15f-vulkan-20261225.zip",
+                "miniyuanyuan-16e-vulkan" => "yomori-miniyuanyuan-16e-vulkan-20261226.zip",
+                _ => $"yomori-{backend}-preview-20261213.zip",
+            });
             Check(TaskLogModelPackage.ExtractVerified(archive, root).Backend == backend, "Wrong model archive.");
-            if (backend == "miniyuanyuan-15f-vulkan")
+            if (backend is "miniyuanyuan-15f-vulkan" or "miniyuanyuan-16e-vulkan")
             {
                 var cases = ReadFixture<MiniYuanYuanCase[]>("Yomori.TaskLogMiniYuanYuan.json");
                 using var mini = new MiniYuanYuanTaskLogRuntime(root);
                 var maxMini = 0f;
+                var quantized = backend == "miniyuanyuan-16e-vulkan";
                 foreach (var item in cases)
                 {
                     var raw = mini.EvaluateRaw(item.Input);
                     Check(raw.Prompt.Tokens.SequenceEqual(item.Tokens), $"MiniYuanYuan native tokenizer changed: {item.Name}");
                     Check(raw.Sequence.Length == item.Sequence.Length && raw.Keywords.Length == item.KeywordLogits.Length,
                         $"MiniYuanYuan native output shape changed: {item.Name}");
-                    maxMini = Math.Max(maxMini, raw.Sequence.Zip(item.Sequence, (a, b) => Math.Abs(a - b)).Max());
-                    maxMini = Math.Max(maxMini, raw.Keywords.Zip(item.KeywordLogits, (a, b) => Math.Abs(a - b)).Max());
+                    if (!quantized)
+                    {
+                        maxMini = Math.Max(maxMini, raw.Sequence.Zip(item.Sequence, (a, b) => Math.Abs(a - b)).Max());
+                        maxMini = Math.Max(maxMini, raw.Keywords.Zip(item.KeywordLogits, (a, b) => Math.Abs(a - b)).Max());
+                    }
                     var actual = TaskLogMiniYuanYuanOutput.Decode(raw.Sequence, raw.Keywords, raw.Prompt, item.Input.Text ?? string.Empty);
                     var actualBoundary = actual.VerifiedBoundary(item.Input.Text ?? string.Empty);
                     var expectedBoundary = item.Scope != 0 || item.Phase != 0 || item.Outcome != 0 || item.Keywords.Length > 0;
                     Check(actual.Label == item.Label && (actualBoundary is not null) == expectedBoundary,
                         $"MiniYuanYuan native decision changed: {item.Name}");
                 }
-                Check(maxMini < .02f, $"MiniYuanYuan Vulkan logits differ (max delta {maxMini}).");
-                Console.WriteLine($"PASS {backend}, {mini.Device}, {cases.Length} fixtures, max delta {maxMini}");
+                if (!quantized)
+                    Check(maxMini < .02f, $"MiniYuanYuan Vulkan logits differ (max delta {maxMini}).");
+                Console.WriteLine($"PASS {backend}, {mini.Device}, {cases.Length} fixtures" +
+                    (quantized ? " (quantized decision parity)" : $", max delta {maxMini}"));
                 return;
             }
             var fixtures = ReadFixture<Golden[]>("Yomori.TaskLogModelGolden.json");
@@ -637,6 +646,17 @@ internal static class TaskLogModelChecks
                 foreach (var row in cases)
                     Check(prompt.Encode(row.Input).SequenceEqual(row.Mini), $"MiniMind3 prompt changed: {row.Name}");
             }
+        }
+        var q8 = Path.Combine(packages, "yomori-miniyuanyuan-16e-vulkan-20261226.zip");
+        if (File.Exists(q8))
+        {
+            var stage = Path.Combine(root, "staged-q8");
+            var manifest = TaskLogModelPackage.ExtractVerified(q8, stage);
+            Check(manifest.Backend == "miniyuanyuan-16e-vulkan" &&
+                File.Exists(Path.Combine(stage, "model.gguf")) &&
+                File.Exists(Path.Combine(stage, "miniyuanyuan-vocab.bin")) &&
+                File.Exists(Path.Combine(stage, "minibicross-tasklog.dll")),
+                "Incorrect MiniYuanYuan 16e Q8 package.");
         }
         var identity = TaskLogModelPackage.ReadInstalled(target)?.Identity;
         Reject<IOException>(() => TaskLogModelPackage.ReplaceDirectory(target, Path.Combine(root, "missing-stage"),

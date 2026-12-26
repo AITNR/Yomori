@@ -1128,7 +1128,7 @@ public sealed partial class SettingsPage : Page
             TaskLogModelErrorToggle.IsEnabled = TaskLogModelToggle.IsEnabled && TaskLogModelToggle.IsOn;
             ImportTaskLogModelButton.IsEnabled = !_importingTaskLogModel;
             TaskLogModelStatus.Text = status ?? (model is not null ? $"已导入 {model.DisplayName}"
-                : "请选择 MiniMind3 Q4_0、Vulkan INT8 或 MiniYuanYuan 15f 的发布 ZIP。新版不再使用 V33。");
+                : "请选择 MiniMind3 Q4_0、Vulkan INT8、MiniYuanYuan 15f 或 16e Q8 的发布 ZIP。新版不再使用 V33。");
         }
         finally { _syncingTaskLogModel = false; }
     }
