@@ -5,6 +5,7 @@ For a cross-session run, start the reader with --writer-sid <SID>, then run
 its printed --write command in the target session. Use a copy of this script in
 a directory readable by both users. The probe prints each process session ID
 and selects the reader's DXGI adapter by LUID even if adapter order differs.
+Use --baseline-reader to compare the previous BGRA-only reader on the same GPU.
 """
 import argparse
 import ctypes as ct
@@ -28,6 +29,8 @@ ACCESS = 0x80000001  # DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE
 SHARED_NT = 0x802  # SHARED_NTHANDLE | SHARED
 RTV = 0x28  # RENDER_TARGET | SHADER_RESOURCE
 BGRA8 = 87
+BGRA_SUPPORT = 0x20
+PREVENT_INTERNAL_THREADING_OPTIMIZATIONS = 0x08
 FACTORY = "770AAE78-F26F-4DBA-A829-253C83D1B387"
 DEVICE1 = "A04BFB29-08EF-43D6-A49C-A9BDBDCBE686"
 DXGI_DEVICE = "54EC77FA-1377-44E6-8C32-88FD5F44C84C"
@@ -95,7 +98,7 @@ def query(stack, obj, iid):
     return output(stack, f"QueryInterface({iid})", obj, 0, [PTR], guid(iid))
 
 
-def device(stack, adapter_index, adapter_luid=None):
+def device(stack, adapter_index, adapter_luid=None, *, flags=BGRA_SUPPORT):
     factory, device_ptr, context = PTR(), PTR(), PTR()
     create_factory = api("dxgi", "CreateDXGIFactory1", HRESULT, PTR, OUT)
     check("CreateDXGIFactory1", create_factory(guid(FACTORY), ct.byref(factory)))
@@ -128,9 +131,15 @@ def device(stack, adapter_index, adapter_luid=None):
     print(f"Session {session.value}: {desc.description}, LUID 0x{desc.luid:X}", flush=True)
     create_device = api("d3d11", "D3D11CreateDevice", HRESULT, PTR, UINT, PTR, UINT,
                         PTR, UINT, UINT, OUT, PTR, OUT)
-    check("D3D11CreateDevice", create_device(adapter, 0, None, 0x29, None, 0, 7,
+    check("D3D11CreateDevice", create_device(adapter, 0, None, flags, None, 0, 7,
                                              ct.byref(device_ptr), None, ct.byref(context)))
-    return adopt(stack, device_ptr), adopt(stack, context), desc.luid
+    adopt(stack, device_ptr)
+    adopt(stack, context)
+    actual = com(device_ptr, 38, UINT, [])  # ID3D11Device::GetCreationFlags
+    print(f"D3D11 flags: requested=0x{flags:02X}, actual=0x{actual:02X}", flush=True)
+    if actual != flags:
+        raise RuntimeError("Unexpected D3D11 device creation flags")
+    return device_ptr, context, desc.luid
 
 
 def named_event(stack, name, security=None, create=False):
@@ -188,12 +197,15 @@ def write(adapter, name, luid):
             print(f"Writer published frame {frame}", flush=True)
 
 
-def reader(adapter, writer_sid, writer_timeout):
+def reader(adapter, writer_sid, writer_timeout, baseline_reader=False):
     close = api("kernel32", "CloseHandle", wt.BOOL, PTR)
     wait = api("kernel32", "WaitForSingleObject", UINT, PTR, UINT)
     name = f"{'Global' if writer_sid else 'Local'}\\YomoriGpuProbe_{uuid.uuid4().hex}"
     with ExitStack() as stack:
-        dev, _, luid = device(stack, adapter)
+        flags = BGRA_SUPPORT
+        if not baseline_reader:
+            flags |= PREVENT_INTERNAL_THREADING_OPTIMIZATIONS
+        dev, _, luid = device(stack, adapter, flags=flags)
         factory = PTR()
         create_factory = api("dcomp", "CreatePresentationFactory", HRESULT, PTR, PTR, OUT)
         check("CreatePresentationFactory", create_factory(dev, guid(PRESENTATION_FACTORY), ct.byref(factory)))
@@ -322,6 +334,8 @@ def reader(adapter, writer_sid, writer_timeout):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adapter", type=int, default=0, help="DXGI adapter index on this session")
+    parser.add_argument("--baseline-reader", action="store_true",
+                        help="Use the original 0x20 reader flags instead of 0x28; writer always uses 0x20")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--write", metavar="NAME")
     mode.add_argument("--writer-sid", metavar="SID")
@@ -329,6 +343,8 @@ if __name__ == "__main__":
     parser.add_argument("--writer-timeout", type=int, default=90, help="Seconds to start the cross-session writer")
     args = parser.parse_args()
     if args.write:
+        if args.baseline_reader:
+            parser.error("--baseline-reader only applies to the reader")
         write(args.adapter, args.write, args.luid)
     else:
-        reader(args.adapter, args.writer_sid, args.writer_timeout)
+        reader(args.adapter, args.writer_sid, args.writer_timeout, args.baseline_reader)

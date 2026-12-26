@@ -176,6 +176,8 @@ namespace Yomori.Services
         public bool Initialized { get; private set; }
         public long AdapterLuid => _adapterLuid;
         public string AdapterName => _adapterName;
+        internal DeviceCreationFlags RequestedDeviceFlags { get; private set; }
+        internal DeviceCreationFlags ActualDeviceFlags { get; private set; }
         public uint RemoteWidth => _remoteWidth;
         public uint RemoteHeight => _remoteHeight;
         public bool HasSharedTexture => _sharedTexture is not null && _sharedMutex is not null;
@@ -224,6 +226,11 @@ namespace Yomori.Services
             try
             {
                 ID3D11Device? device = null;
+                // Composition Swapchain requires disabling driver-internal threading optimizations.
+                // This is not Singlethreaded: keep D3D11's own thread-safety guarantees.
+                var flags = DeviceCreationFlags.BgraSupport;
+                if (directOnly) flags |= DeviceCreationFlags.PreventInternalThreadingOptimizations;
+                RequestedDeviceFlags = flags;
                 if (preferredAdapterLuid is long wantedLuid && wantedLuid != 0)
                 {
                     stage = "create-adapter-factory";
@@ -253,7 +260,7 @@ namespace Yomori.Services
                                 var rcMatch = D3D11.D3D11CreateDevice(
                                     cand,
                                     DriverType.Unknown,
-                                    DeviceCreationFlags.BgraSupport,
+                                    flags,
                                     new[] { FeatureLevel.Level_11_0, FeatureLevel.Level_10_1 },
                                     out device);
                                 if (rcMatch.Failure || device is null)
@@ -278,7 +285,7 @@ namespace Yomori.Services
                     var rc = D3D11.D3D11CreateDevice(
                         null,
                         DriverType.Hardware,
-                        DeviceCreationFlags.BgraSupport,
+                        flags,
                         new[] { FeatureLevel.Level_11_0, FeatureLevel.Level_10_1 },
                         out device);
                     if (rc.Failure || device is null)
@@ -307,6 +314,7 @@ namespace Yomori.Services
                 if (directOnly)
                 {
                     // TryPresentDirect binds the composition surface after a verified first frame.
+                    ActualDeviceFlags = device.CreationFlags;
                     if (!Initialized) System.Threading.Interlocked.Increment(ref _liveRenderers);
                     Initialized = true;
                     return true;
