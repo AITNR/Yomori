@@ -1162,11 +1162,13 @@ def test_header_calendar_start() -> None:
     for token in ("VM.Start()", "StartLegacyTasks", "StartScopeAsync", "CalendarModeActive", "_currentTag"):
         require(token not in route, f"all pages' header start is calendar-only: {token}")
     start = method_code(header, "StartTodayFromHeaderAsync")
-    require_in_order(start, "_headerStarting = true", "HeaderSelection(today)", "GuardScriptSettingsSaveAsync",
+    require_in_order(start, "_headerStarting = true", "var executionScope = _headerExecutionScope", "HeaderSelection(today)",
+                     "_headerExecutionScope == executionScope", "GuardScriptSettingsSaveAsync",
                      "VM.CalendarPlans.Read()", "planner.HeaderRevision == doc.Revision", "if (!StillCurrent())",
-                     "CalendarHeaderTarget.Choose", "PreviewCalendarSlotStart", "VM.StartCalendarSlotAsync",
-                     "channelId: null", "automatic: false", "stillCurrent: StillCurrent", "finally", "_headerStarting = false",
-                     where="guarded header dispatch")
+                     "executionScope == CalendarExecutionScope.Date ? selection?.Slot : null",
+                     "CalendarHeaderTarget.Choose", "PreviewCalendarSlotStart", "executionScope: executionScope",
+                     "VM.StartCalendarSlotAsync", "channelId: null", "automatic: false", "stillCurrent: StillCurrent",
+                     "executionScope: executionScope", "finally", "_headerStarting = false", where="guarded header dispatch")
     for token in ("NavigateTo(", "ShowToday(", "VM.Start()", "ShowAsync(", "StartLegacyTasks("):
         require(token not in start, f"header cannot fall back to navigation, dialog or legacy path: {token}")
     vm = read_text(APP / "ViewModels/MainViewModel.CalendarDispatch.cs")
@@ -1174,6 +1176,23 @@ def test_header_calendar_start() -> None:
                      "!stillCurrent()", "CompleteCalendarStart", where="recheck intent after remote preflight")
     require_in_order(method_code(vm, "CompleteCalendarStart"), "ValidateCalendarStart", "TryClaimMany",
                      where="validate date and revision before claiming a channel")
+    choose = method_code(read_text(APP / "Services/CalendarHeaderTarget.cs"), "Choose")
+    validate = method_code(vm, "ValidateCalendarStart")
+    require("doc.ResolveForExecution(today, executionScope)" in choose and
+            "doc.ResolveForExecution(day, executionScope)" in validate and "doc.Resolve(day)" not in validate,
+            "preview and actual dispatch resolve the identical execution source")
+    begin = method_code(vm, "StartCalendarSlotAsync")
+    complete = method_code(vm, "CompleteCalendarStart")
+    require_in_order(begin, "if (automatic || policy != ChannelLaunchPolicy.CalendarConnect)", "executionScope = CalendarExecutionScope.Date",
+                     "ValidateCalendarStart", "executionScope, out var slot", "CompleteCalendarStart",
+                     "checkedTargets, policy, executionScope", where="captured source through both validations")
+    require("executionScope, out var slot" in complete and "RdpSettings.ClientMode, executionScope" in complete,
+            "final plan resolution and auto-connect context retain actual source")
+    for source in ("Views/DailyOrchestrationPage.xaml.cs", "Views/TaskWorkspacePage.Calendar.cs",
+                   "ViewModels/MainViewModel.CalendarClock.cs"):
+        text = read_text(APP / source)
+        require("StartCalendarSlotAsync(" in text and "executionScope:" not in text and "_headerExecutionScope" not in text,
+                f"{source} must keep original effective-date dispatch")
 
 
 def test_header_auto_connect_policy() -> None:
@@ -1216,22 +1235,23 @@ def test_calendar_entry_switches_and_scope_menu() -> None:
     require("仅等待" in board and "全部停用，本时段跳过" in channels, "separate configured and enabled counts")
     window = read_text(VIEWS / "MainWindow.xaml.cs")
     opening = method_code(window, "OnCurrentChannelFlyoutOpening")
-    require_in_order(opening, "VM.ChannelScopes.Where", "enabledScopeIds = scopes.Select", "PlanScope.Date",
-                     '"date-orchestration"', "PlanScope.Weekly", '"weekly-orchestration"', "PlanScope.Daily",
-                     'RouteForRule("daily")', "foreach (var scope in scopes)", "EnumerateChannelMenuEntries()",
+    require_in_order(opening, "VM.ChannelScopes.Where", "enabledScopeIds = scopes.Select",
+                     "AddCalendarScopeChoice(CalendarExecutionScope.Date)", "AddCalendarScopeChoice(CalendarExecutionScope.Weekly)",
+                     "AddCalendarScopeChoice(CalendarExecutionScope.Daily)", "foreach (var scope in scopes)", "EnumerateChannelMenuEntries()",
                      where="three independent modes before channel and screen groups")
     menu = method_code(window, "AddCalendarScopeChoice")
     require_in_order(menu, "CurrentChannelFlyout.Hide()", "ReferenceEquals", "_headerStarting",
-                     "SwitchScopeFromHeaderAsync(scope)", "NavigateTo(route)", where="switch actual current page")
-    require("BeginSwitchCurrentChannelScope" not in menu and "StartToday" not in menu and "SwitchTo(scope, _day)" in board,
-            "selection changes neither task scope, calendar mode nor current dispatch")
-    require_in_order(method_code(board, "Render"), "BuildChannels()", "UpdateFooter()", "UpdateImportNotice()",
-                     "if (IsLoaded) App.MainWindow?.RefreshPlannerHeader(this);",
-                     where="synchronize title after page rendered successfully")
-    require("ReferenceEquals(ContentFrame?.Content, page)" in window, "only the displayed planner can update the title")
+                     "if (_headerExecutionScope == scope) return;", "_headerExecutionScope = scope;", "UpdateCurrentChannelButton()",
+                     where="only update the manual execution source")
+    for token in ("NavigateTo", "SwitchScopeFromHeaderAsync", "SwitchTo(", "StartToday", "GuardScriptSettings",
+                  "VM.SelectedScope", "SetMode(", "SaveAsync"):
+        require(token not in menu, f"selecting execution source must not change the page or start/save anything: {token}")
+    require("_headerExecutionScope" not in board and "RefreshPlannerHeader" not in board and "SwitchScopeFromHeaderAsync" not in board,
+            "editor view and manual execution source must remain independent")
     require("generation != _channelFlyoutGeneration" in menu and "origin is not FrameworkElement { IsLoaded: true }" in menu and
             "_scriptSettingsTransitionActive" in menu and "_legacyPageStarting" in menu,
             "reject stale, unloaded or concurrent menu callbacks")
+
 
 
 def test_plan_header_and_flyout() -> None:
@@ -1244,12 +1264,12 @@ def test_plan_header_and_flyout() -> None:
     require("IsPlanPage" not in window and "IsPlanPage" not in guard,
             "global header must not depend on the current type of page")
     label = method_code(window, "UpdateCurrentChannelButton")
-    require("PlanScopeLabel(_recentPlanScope)" in label and "VM.SelectedScope" not in label and
+    require("PlanScopeLabel(_headerExecutionScope)" in label and "VM.SelectedScope" not in label and
             "ScopeOwnerText" not in label and "CalendarModeActive" not in label,
             "one session-local calendar scope, no channel-count text or scope-selection side effects")
-    require_in_order(method_code(window, "RefreshPlannerHeader"), "ReferenceEquals(ContentFrame?.Content, page)",
-                     "page.HeaderScope is { } scope", "_recentPlanScope = scope", "UpdateCurrentChannelButton",
-                     where="only a loaded current board updates the remembered mode")
+    require("private CalendarExecutionScope _headerExecutionScope = CalendarExecutionScope.Date;" in window and
+            len(re.findall(r"_headerExecutionScope\s*=(?!=)", window)) == 2 and "RefreshPlannerHeader" not in window,
+            "default manual source is Date and only the selection callback changes it")
     opening = method_code(window, "OnCurrentChannelFlyoutOpening")
     require("var plan" not in opening and "BeginSwitchCurrentChannelScope" not in opening and
             "scope.TaskCount" not in opening and "state" not in opening,
@@ -1262,8 +1282,8 @@ def test_plan_header_and_flyout() -> None:
                      where="stale action click")
     require("StartScopeAsync" not in method_code(guard, "BeginCurrentChannelFlyoutAction"), "flyout never starts old queue")
     menu = method_code(window, "AddCalendarScopeChoice")
-    require("_recentPlanScope == scope" in menu and "HeaderStartAvailable: false" in menu and
-            "else NavigateTo(route);" in menu, "any other page may navigate to the chosen planner mode")
+    require("_headerExecutionScope == scope" in menu and "_headerExecutionScope = scope;" in menu and
+            "NavigateTo" not in menu, "all pages may choose the manual execution source without navigation")
     legacy = read_text(VIEWS / "TasksPage.LegacyRun.cs")
     legacy_xml = read_text(VIEWS / "TasksPage.xaml")
     require('x:Name="LegacyRunPanel" Visibility="Collapsed"' in legacy_xml and

@@ -7,6 +7,9 @@ using System.Linq;
 
 namespace Yomori.Models;
 
+// The manual header's source is independent of current editor scope and saved automatic rules.
+public enum CalendarExecutionScope { Date, Weekly, Daily }
+
 public sealed class CalendarDocument
 {
     private const int CurrentSchemaVersion = 2;
@@ -31,6 +34,15 @@ public sealed class CalendarDocument
             return CopySlots(byWeek);
         return CopySlots(Daily);
     }
+
+    public List<CalendarSlot> ResolveForExecution(DateOnly day, CalendarExecutionScope scope) => scope switch
+    {
+        CalendarExecutionScope.Date => Resolve(day),
+        CalendarExecutionScope.Weekly => Week is not null && Week.TryGetValue(Weekday(day), out var week)
+            ? CopySlots(week) : CopySlots(Daily),
+        CalendarExecutionScope.Daily => CopySlots(Daily),
+        _ => throw new ArgumentOutOfRangeException(nameof(scope)),
+    };
 
     public CalendarDocument Copy() => new()
     {

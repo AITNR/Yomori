@@ -143,7 +143,8 @@ public sealed partial class MainViewModel
 
     internal async Task<string> StartCalendarSlotAsync(DateOnly day, string slotId, long expectedRevision,
         string? channelId = null, bool automatic = false, Func<bool>? stillCurrent = null,
-        ChannelLaunchPolicy policy = ChannelLaunchPolicy.OnlineOnly)
+        ChannelLaunchPolicy policy = ChannelLaunchPolicy.OnlineOnly,
+        CalendarExecutionScope executionScope = CalendarExecutionScope.Date)
     {
         if (Interlocked.CompareExchange(ref _calendarStartGate, 1, 0) != 0)
             return "当前正在启动一个日历时段，请稍后再试。";
@@ -151,7 +152,11 @@ public sealed partial class MainViewModel
         var tracked = false;
         try
         {
-            if (automatic || policy != ChannelLaunchPolicy.CalendarConnect) policy = ChannelLaunchPolicy.OnlineOnly;
+            if (automatic || policy != ChannelLaunchPolicy.CalendarConnect)
+            {
+                policy = ChannelLaunchPolicy.OnlineOnly;
+                executionScope = CalendarExecutionScope.Date;
+            }
             var normalizedSlotId = (slotId ?? string.Empty).Trim();
             if (normalizedSlotId.Length == 0) return "缺少时段 ID，无法启动。";
             if (_dailyStarting || Volatile.Read(ref _pendingScriptStarts) > 0 ||
@@ -162,7 +167,7 @@ public sealed partial class MainViewModel
 
             var doc = CalendarPlans.Read();
             var validation = ValidateCalendarStart(doc, day, normalizedSlotId, expectedRevision,
-                automatic, DateTimeOffset.Now, out var slot);
+                automatic, DateTimeOffset.Now, executionScope, out var slot);
             if (validation is not null) return validation;
 
             var initial = ResolveCalendarSlot(doc, slot!, channelId, checkedTargets: null, policy: policy, day: day);
@@ -186,7 +191,7 @@ public sealed partial class MainViewModel
                     return;
                 }
                 result = CompleteCalendarStart(day, normalizedSlotId, expectedRevision, channelId,
-                    automatic, checkedTargets, policy);
+                    automatic, checkedTargets, policy, executionScope);
             });
             return result;
         }
@@ -227,7 +232,7 @@ public sealed partial class MainViewModel
 
     private string CompleteCalendarStart(DateOnly day, string slotId, long expectedRevision,
         string? channelId, bool automatic, IReadOnlyDictionary<string, CalendarCheckedTarget> checkedTargets,
-        ChannelLaunchPolicy policy)
+        ChannelLaunchPolicy policy, CalendarExecutionScope executionScope)
     {
         if (_dailyStarting || Volatile.Read(ref _pendingScriptStarts) > 1 ||
             ScriptTransferGate.BlocksStart || (IsRunning && _runAbortRequested))
@@ -245,7 +250,7 @@ public sealed partial class MainViewModel
         }
 
         var validation = ValidateCalendarStart(doc, day, slotId, expectedRevision, automatic,
-            DateTimeOffset.Now, out var slot);
+            DateTimeOffset.Now, executionScope, out var slot);
         if (validation is not null) return validation;
         var activeSlot = slot!;
 
@@ -264,6 +269,13 @@ public sealed partial class MainViewModel
 
         var plans = ResolveCalendarSlot(doc, activeSlot, channelId, checkedTargets, policy, day);
         var previewLines = FormatCalendarPlanLines(plans);
+        var sourceLabel = executionScope switch
+        {
+            CalendarExecutionScope.Weekly => "每周循环",
+            CalendarExecutionScope.Daily => "每日循环",
+            _ => "指定日期（实际生效规则）",
+        };
+        AppendLog($"[日历编排] 执行来源：{sourceLabel}，时段：{activeSlot.Id}");
         foreach (var line in previewLines) AppendLog("[日历编排] " + line);
         foreach (var plan in plans)
         {
@@ -346,7 +358,7 @@ public sealed partial class MainViewModel
             var contexts = policy == ChannelLaunchPolicy.CalendarConnect
                 ? claims.Where(item => !item.Plan.Local && item.Plan.Channel is not null).ToDictionary(
                     item => item.Plan.ChannelId, item => new CalendarLaunchContext(day, activeSlot.Id, expectedRevision,
-                        item.Run.Token, GetAgentTarget(item.Plan.Channel!), RdpSettings.ClientMode), StringComparer.OrdinalIgnoreCase)
+                        item.Run.Token, GetAgentTarget(item.Plan.Channel!), RdpSettings.ClientMode, executionScope), StringComparer.OrdinalIgnoreCase)
                 : null;
             if (!IsRunning) StartCore(execution, policy, contexts);
             else AddDailyScopes(execution, policy, contexts);
@@ -412,14 +424,14 @@ public sealed partial class MainViewModel
     }
 
     private static string? ValidateCalendarStart(CalendarDocument doc, DateOnly day, string slotId,
-        long expectedRevision, bool automatic, DateTimeOffset now, out CalendarSlot? slot)
+        long expectedRevision, bool automatic, DateTimeOffset now, CalendarExecutionScope executionScope, out CalendarSlot? slot)
     {
         slot = null;
         if (!doc.CalendarMode && automatic) return "日历模式未启用，未自动启动。";
         if (day != DailyCalendar.Today(now, TimeZoneInfo.Local)) return "只可启动今天的安排。";
         if (doc.Revision != expectedRevision) return "计划已经变化，请刷新后重新确认。";
 
-        var slots = doc.Resolve(day) ?? new List<CalendarSlot>();
+        var slots = doc.ResolveForExecution(day, executionScope);
         var matches = slots.Where(candidate => candidate is not null &&
             string.Equals((candidate.Id ?? string.Empty).Trim(), slotId, StringComparison.OrdinalIgnoreCase)).ToList();
         if (matches.Count == 0) return "此时段已变化或不存在，请刷新后重试。";

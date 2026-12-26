@@ -100,7 +100,7 @@
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <!-- 全页面统一编排模式选择与实时画面入口 -->
+                    <!-- 全页面统一的执行来源选择与实时画面入口 -->
                     <DropDownButton x:Name="CurrentChannelButton"
                                     Height="28"
                                     Padding="10,0,8,0"
@@ -109,8 +109,8 @@
                                     BorderThickness="0"
                                     FontSize="12.5"
                                     FontWeight="Medium"
-                                    ToolTipService.ToolTip="选择指定日期、每周循环、每日循环，或查看实时画面"
-                                    AutomationProperties.Name="指定日期：切换编排视图">
+                                    ToolTipService.ToolTip="选择今日安排的执行模式（不切换页面），或查看实时画面"
+                                    AutomationProperties.Name="指定日期：选择今日安排的执行模式">
                         <TextBlock x:Name="CurrentChannelLabel" Text="指定日期" TextTrimming="CharacterEllipsis" />
                         <DropDownButton.Flyout>
                             <Flyout x:Name="CurrentChannelFlyout"
@@ -139,7 +139,7 @@
                                 CornerRadius="14"
                                 Style="{StaticResource AccentButtonStyle}"
                                 Click="OnStartClicked" AutomationProperties.Name="今日安排"
-                                ToolTipService.ToolTip="直接启动今日日历任务">
+                                ToolTipService.ToolTip="按「指定日期」启动今日日历任务">
                             <StackPanel Orientation="Horizontal" Spacing="5">
                                 <FontIcon Glyph="&#xE768;" FontSize="10" />
                                 <TextBlock x:Name="HeaderStartLabel" Text="今日安排" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />

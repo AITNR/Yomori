@@ -12,7 +12,7 @@ namespace Yomori.ViewModels;
 public sealed partial class MainViewModel
 {
     private sealed record CalendarLaunchContext(DateOnly Day, string SlotId, long Revision,
-        string Token, AgentStartGate.Target Target, string ClientMode)
+        string Token, AgentStartGate.Target Target, string ClientMode, CalendarExecutionScope ExecutionScope)
     {
         internal string BatchId { get; set; } = string.Empty;
         internal bool MayHaveSent { get; set; }
@@ -69,7 +69,13 @@ public sealed partial class MainViewModel
         }
         catch (Exception error) { FailureLog.Write("calendar.connect-record-failure", error, context.Token); }
         var message = context.Rejected ? "代理拒收本轮指令" : context.SendFailed ? "指令下发失败，送达状态不明，不自动重发" : "本轮未发送指令";
-        AppendLog($"[今日安排][通道：{session.DisplayName}] {message}（{commandId}）；本时段保留防重记录。");
+        var mode = context.ExecutionScope switch
+        {
+            CalendarExecutionScope.Weekly => "每周循环",
+            CalendarExecutionScope.Daily => "每日循环",
+            _ => "指定日期",
+        };
+        AppendLog($"[今日安排][{mode}][通道：{session.DisplayName}] {message}（{commandId}）；本时段保留防重记录。");
     }
 
     // A queue is for connection initiation only. Online channels do not wait on it, and

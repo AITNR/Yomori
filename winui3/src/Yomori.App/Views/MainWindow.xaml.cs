@@ -1933,32 +1933,25 @@ public sealed partial class MainWindow : Window
         UpdateCurrentChannelButton();
     }
 
-    private Views.DailyOrchestrationPage.PlanScope _recentPlanScope = Views.DailyOrchestrationPage.PlanScope.Date;
+    // Manual execution source only; viewing or editing another calendar rule must never change it.
+    private CalendarExecutionScope _headerExecutionScope = CalendarExecutionScope.Date;
 
-    internal void RefreshPlannerHeader(Views.DailyOrchestrationPage page)
+    private static string PlanScopeLabel(CalendarExecutionScope scope) => scope switch
     {
-        if (ReferenceEquals(ContentFrame?.Content, page) && page.IsLoaded && page.HeaderScope is { } scope)
-        {
-            _recentPlanScope = scope;
-            UpdateCurrentChannelButton();
-        }
-    }
-
-    private static string PlanScopeLabel(Views.DailyOrchestrationPage.PlanScope scope) => scope switch
-    {
-        Views.DailyOrchestrationPage.PlanScope.Date => "指定日期",
-        Views.DailyOrchestrationPage.PlanScope.Weekly => "每周循环",
+        CalendarExecutionScope.Date => "指定日期",
+        CalendarExecutionScope.Weekly => "每周循环",
         _ => "每日循环",
     };
 
     private void UpdateCurrentChannelButton()
     {
         if (CurrentChannelButton is null || CurrentChannelLabel is null) return;
-        var title = PlanScopeLabel(_recentPlanScope);
+        var title = PlanScopeLabel(_headerExecutionScope);
         if (CurrentChannelLabel.Text != title)
         {
             CurrentChannelLabel.Text = title;
-            AutomationProperties.SetName(CurrentChannelButton, title + "：切换编排视图");
+            AutomationProperties.SetName(CurrentChannelButton, title + "：选择今日安排的执行模式");
+            ToolTipService.SetToolTip(StartButton, $"按「{title}」启动今日日历任务");
         }
     }
 
@@ -1975,9 +1968,9 @@ public sealed partial class MainWindow : Window
 
         var scopes = VM.ChannelScopes.Where(scope => scope.Enabled && scope.CanAddTask).ToList();
         var enabledScopeIds = scopes.Select(scope => scope.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        AddCalendarScopeChoice(Views.DailyOrchestrationPage.PlanScope.Date, "date-orchestration");
-        AddCalendarScopeChoice(Views.DailyOrchestrationPage.PlanScope.Weekly, "weekly-orchestration");
-        AddCalendarScopeChoice(Views.DailyOrchestrationPage.PlanScope.Daily, Views.DailyOrchestrationPage.RouteForRule("daily"));
+        AddCalendarScopeChoice(CalendarExecutionScope.Date);
+        AddCalendarScopeChoice(CalendarExecutionScope.Weekly);
+        AddCalendarScopeChoice(CalendarExecutionScope.Daily);
         _planRunGroup = new StackPanel { Spacing = 4, Visibility = Visibility.Collapsed };
         _planRunGroup.Children.Add(CreateChannelFlyoutSeparator());
         CurrentChannelFlyoutPanel.Children.Add(_planRunGroup);
@@ -2096,12 +2089,11 @@ public sealed partial class MainWindow : Window
         button.Content = content;
     }
 
-    private void AddCalendarScopeChoice(Views.DailyOrchestrationPage.PlanScope scope, string route)
+    private void AddCalendarScopeChoice(CalendarExecutionScope scope)
     {
         var origin = ContentFrame.Content;
-        var board = origin as Views.DailyOrchestrationPage;
         var title = PlanScopeLabel(scope);
-        var selected = _recentPlanScope == scope;
+        var selected = _headerExecutionScope == scope;
         var generation = _channelFlyoutGeneration;
         var option = new Button
         {
@@ -2112,15 +2104,15 @@ public sealed partial class MainWindow : Window
             BorderThickness = new Thickness(0),
         };
         AutomationProperties.SetName(option, title + (selected ? "，已选择" : ""));
-        option.Click += async (_, _) =>
+        option.Click += (_, _) =>
         {
             CurrentChannelFlyout.Hide();
             if (!ReferenceEquals(origin, ContentFrame.Content) || generation != _channelFlyoutGeneration ||
                 origin is not FrameworkElement { IsLoaded: true } ||
                 _headerStarting || _legacyPageStarting || _scriptSettingsTransitionActive || _exiting) return;
-            if (origin is Views.TaskWorkspacePage { HeaderStartAvailable: false }) return;
-            if (board is not null) await board.SwitchScopeFromHeaderAsync(scope);
-            else NavigateTo(route);
+            if (_headerExecutionScope == scope) return;
+            _headerExecutionScope = scope;
+            UpdateCurrentChannelButton();
         };
         CurrentChannelFlyoutPanel.Children.Add(option);
     }
