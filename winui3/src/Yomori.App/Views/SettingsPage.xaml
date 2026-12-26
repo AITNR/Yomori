@@ -10,7 +10,7 @@
       极简分组设置页（Minimal Gallery / Linear 风格 + HelpTip 渐进式问号说明）：
       保留全部原有 x:Name、事件处理器名与 x:Bind 表达式，剔除所有冗余描述文字与开关旁文字。
     -->
-    <Grid Padding="22,8,22,18" ColumnSpacing="20">
+    <Grid Padding="22,8,22,18" ColumnSpacing="20" Background="Transparent">
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="184" />
             <ColumnDefinition Width="*" />
@@ -95,7 +95,7 @@
         </Border>
 
         <!-- ================= 右列：极简分组卡片 ================= -->
-        <ScrollViewer x:Name="SettingsScroll" Grid.Column="1"
+        <ScrollViewer x:Name="SettingsScroll" Grid.Column="1" IsTabStop="True"
                       Padding="2,0,10,16"
                       HorizontalScrollBarVisibility="Disabled"
                       HorizontalScrollMode="Disabled"
@@ -131,7 +131,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="启动后自动运行旧版队列" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="启动后自动运行" Body="启用日历模式时暂停此设置，保留原有选择。切回旧版启动方式后重新生效。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="启动后自动运行" Body="启用日历模式时暂停此设置，保留原有选择。切回旧版启动方式后重新生效。" />
                                     </StackPanel>
                                     <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
                                                   x:Name="LegacyAutoStartSwitch" IsEnabled="{x:Bind LegacyAutoStartAvailable}" IsOn="{x:Bind VM.Config.AutoStartTasks, Mode=TwoWay}" />
@@ -156,15 +156,11 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="完成后自动关机" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="自动关机倒计时" Body="全部通道与本机任务执行完毕后弹出倒计时（默认 60 秒），期间可随时取消。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="自动关机倒计时" Body="全部通道与本机任务完成后开始倒计时，期间可取消。范围 0–86400 秒，默认 60 秒。点入后可直接输入或用滚轮微调，按 Esc 取消修改。" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
-                                        <NumberBox x:Name="ShutdownDelayBox"
-                                                   Minimum="0" Maximum="86400"
-                                                   Width="104"
-                                                   ToolTipService.ToolTip="倒计时秒数"
-                                                   SpinButtonPlacementMode="Compact"
-                                                   ValueChanged="OnShutdownDelayChanged" />
+                                        <TextBox x:Name="ShutdownDelayBox" AutomationProperties.Name="自动关机倒计时（秒）" Width="104" InputScope="Number" TextAlignment="Center" />
+                                        <TextBlock Text="秒" VerticalAlignment="Center" />
                                         <ToggleSwitch OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
                                                       IsOn="{x:Bind VM.Config.ShutdownAfterDone, Mode=TwoWay}" />
                                     </StackPanel>
@@ -189,7 +185,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="任务超时保存截图" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="超时现场留存" Body="当脚本超出最大运行时间被强行终止前后，自动保存桌面截图以便复盘卡死位置。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="超时现场留存" Body="当脚本超出最大运行时间被强行终止前后，自动保存桌面截图以便复盘卡死位置。" />
                                     </StackPanel>
                                     <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
                                                   IsOn="{x:Bind VM.Config.EnableTimeoutScreenshot, Mode=TwoWay}" />
@@ -203,7 +199,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="日志报错时截图" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="日志报错时截图" Body="按任务启动时选定的异常识别规则截图。开启模型辅助识别后，由模型确认实时异常时触发。同一组连续报错只拍一次。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="日志报错时截图" Body="按任务启动时选定的异常识别规则截图。开启模型辅助识别后，由模型确认实时异常时触发。同一组连续报错只拍一次。" />
                                     </StackPanel>
                                     <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
                                                   IsOn="{x:Bind VM.Config.EnableLogErrorScreenshot, Mode=TwoWay}" />
@@ -217,7 +213,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="连接后自动回收多余内存" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="工作集内存整理" Body="连接成功后 18 秒整理一次应用的常驻物理内存，不中断任务，也不清空显存。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="工作集内存整理" Body="连接成功后 18 秒整理一次应用的常驻物理内存，不中断任务，也不清空显存。" />
                                     </StackPanel>
                                     <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
                                                   AutomationProperties.Name="连接后自动回收多余内存"
@@ -232,7 +228,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="关闭窗口时" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="系统托盘驻留" Body="选「最小化到系统托盘」后，双击右下角托盘里的 Yomori 图标即可恢复主窗口。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="系统托盘驻留" Body="选「最小化到系统托盘」后，双击右下角托盘里的 Yomori 图标即可恢复主窗口。" />
                                     </StackPanel>
                                     <ComboBox x:Name="CloseActionBox" Grid.Column="1"
                                               Width="180"
@@ -277,7 +273,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="卡片毛玻璃效果" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="亚克力磨砂浓度调节" Body="调节任务编排卡片、通道卡片与浮层的亚克力高斯模糊通透度：0% 关闭模糊切换纯实色（零 GPU 开销），72% 推荐通透磨砂，100% 极致透底。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="亚克力磨砂浓度调节" Body="调节任务编排卡片、通道卡片与浮层的亚克力高斯模糊通透度：0% 关闭模糊切换纯实色（零 GPU 开销），72% 推荐通透磨砂，100% 极致透底。" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <Button Content="关闭" Tag="0" Height="28" Padding="9,0" FontSize="11.5" Click="OnCardGlassPresetClick" />
@@ -302,7 +298,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="无壁纸回退材质" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="云母与亚克力系统底板" Body="当未启用全屏背景壁纸时生效：云母（Mica）提取桌面壁纸色调；亚克力（Acrylic）对窗口后方桌面实时模糊；纯色完全不透明。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="云母与亚克力系统底板" Body="当未启用全屏背景壁纸时生效：云母（Mica）提取桌面壁纸色调；亚克力（Acrylic）对窗口后方桌面实时模糊；纯色完全不透明。" />
                                     </StackPanel>
                                     <ComboBox x:Name="BackdropBox" Grid.Column="1"
                                               Width="220"
@@ -320,7 +316,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="底板遮罩浓度" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="背景不透明度" Body="0% 完全透出底层云母或亚克力模糊材质；100% 完全遮盖，观感等同纯色。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="背景不透明度" Body="0% 完全透出底层云母或亚克力模糊材质；100% 完全遮盖，观感等同纯色。" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                                         <Slider x:Name="BackdropOpacitySlider"
@@ -348,7 +344,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="跨窗背景壁纸" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="单图限宽低内存壁纸引擎" Body="壁纸按 1366px 物理限宽单实例解码（仅占约 4MB 内存），支持随机轮换图库图片或固定指定单张本地图片。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="单图限宽低内存壁纸引擎" Body="壁纸按 1366px 物理限宽单实例解码（仅占约 4MB 内存），支持随机轮换图库图片或固定指定单张本地图片。" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <Button Content="换一张" Click="OnSettingsShuffleWallpaper" />
@@ -376,7 +372,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="客户端模式" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="连接客户端差异" Body="「内嵌显存直传（DXGI 共享显存）」与「内嵌到 Yomori 窗口（FreeRDP）」均支持下方视频解码与画面渲染设置（显存直传需 D3D11 硬件渲染）；「内嵌远程桌面控件（mstscax）」使用系统内置控件；改动下次连接生效。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="连接客户端差异" Body="「内嵌显存直传（DXGI 共享显存）」与「内嵌到 Yomori 窗口（FreeRDP）」均支持下方视频解码与画面渲染设置（显存直传需 D3D11 硬件渲染）；「内嵌远程桌面控件（mstscax）」使用系统内置控件；改动下次连接生效。" />
                                     </StackPanel>
                                     <ComboBox x:Name="ClientModeCombo" Grid.Column="1"
                                               Width="230"
@@ -402,10 +398,14 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="连接超时（秒）" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                    <NumberBox Grid.Column="1" Minimum="15" Maximum="600" Width="120"
-                                               SpinButtonPlacementMode="Compact"
-                                               Value="{x:Bind VM.RdpSettings.ConnectTimeoutSeconds, Mode=TwoWay}" />
+                                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                        <TextBlock Text="连接超时" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
+                                        <yc:HelpTip ShowOnHover="True" Title="连接超时" Body="等待目标会话建立的时间，范围 15–600 秒。点入后可直接输入，或用滚轮、↑ ↓ 微调。" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                                        <TextBox x:Name="ConnectTimeoutBox" AutomationProperties.Name="连接超时（秒）" Width="96" InputScope="Number" TextAlignment="Center" />
+                                        <TextBlock Text="秒" VerticalAlignment="Center" />
+                                    </StackPanel>
                                 </Grid>
                             </StackPanel>
                         </Border>
@@ -423,7 +423,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="视频解码" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="硬件与软件解码" Body="自动优先尝试硬件解码；若虚拟显卡环境不稳定可固定为软件解码（下次连接生效）。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="硬件与软件解码" Body="自动优先尝试硬件解码；若虚拟显卡环境不稳定可固定为软件解码（下次连接生效）。" />
                                     </StackPanel>
                                     <ComboBox x:Name="DecodeBackendCombo" Grid.Column="1" Width="200"
                                               DisplayMemberPath="Value" SelectedValuePath="Key"
@@ -438,7 +438,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="画面渲染" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="渲染后端" Body="遇特定显卡驱动导致窗口假死时，切换为软件渲染即可解决（下次连接生效）。注意：「内嵌显存直传」依赖 D3D11 硬件加速，设为软件渲染时会直接报错，不会静默回退底层 RDP 画面。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="渲染后端" Body="遇特定显卡驱动导致窗口假死时，切换为软件渲染即可解决（下次连接生效）。注意：「内嵌显存直传」依赖 D3D11 硬件加速，设为软件渲染时会直接报错，不会静默回退底层 RDP 画面。" />
                                     </StackPanel>
                                     <ComboBox x:Name="RenderBackendCombo" Grid.Column="1" Width="200"
                                               DisplayMemberPath="Value" SelectedValuePath="Key"
@@ -453,7 +453,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="GFX 图形管线" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="H.264 图形管线" Body="H.264 视频流必需管线，建议保持开启；重连后生效。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="H.264 图形管线" Body="H.264 视频流必需管线，建议保持开启；重连后生效。" />
                                     </StackPanel>
                                     <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
                                                   IsOn="{x:Bind VM.RdpSettings.GfxEnabled, Mode=TwoWay}" />
@@ -467,7 +467,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="AVC444 低色度加速" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="跳过辅助色度流" Body="跳过辅助色度合成降低约 5% 解码开销，彩色细边略微柔和；关闭即完整 4:4:4。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="跳过辅助色度流" Body="跳过辅助色度合成降低约 5% 解码开销，彩色细边略微柔和；关闭即完整 4:4:4。" />
                                     </StackPanel>
                                     <ToggleSwitch x:Name="Avc444LowChromaSwitch" Grid.Column="1"
                                                   OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
@@ -489,7 +489,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="连上本机通道后切回主桌面" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="自动归还物理控制台" Body="本机内嵌通道建立后自动把显示器切回主控所在会话，目标会话留在后台继续运行。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="自动归还物理控制台" Body="本机内嵌通道建立后自动把显示器切回主控所在会话，目标会话留在后台继续运行。" />
                                     </StackPanel>
                                     <ToggleSwitch x:Name="AutoReturnSwitch" Grid.Column="1"
                                                   OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
@@ -505,7 +505,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="UU 远控会话修正" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="UU 远程投屏修正" Body="防止 UU 远程误切到后台副账户桌面。连接 18 秒后自动生效，仅作用于当前进程生命周期。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="UU 远程投屏修正" Body="防止 UU 远程误切到后台副账户桌面。连接 18 秒后自动生效，仅作用于当前进程生命周期。" />
                                     </StackPanel>
                                     <ToggleSwitch x:Name="UuFixSwitch" Grid.Column="1"
                                                   OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
@@ -524,7 +524,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="通道密码永不过期" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="账户密码策略" Body="自动为已添加进 Yomori 的本机通道账户启用「密码永不过期」，避免几十天后凭据突然失效。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="账户密码策略" Body="自动为已添加进 Yomori 的本机通道账户启用「密码永不过期」，避免几十天后凭据突然失效。" />
                                     </StackPanel>
                                     <ToggleSwitch x:Name="ChannelPasswordPolicySwitch" Grid.Column="1"
                                                   OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
@@ -540,7 +540,7 @@
                 <StackPanel x:Name="Section_notifications" Tag="notifications" Spacing="6" Width="740" Visibility="Collapsed">
                     <StackPanel Orientation="Horizontal" Spacing="8">
                         <TextBlock Text="主控桌面提醒" Style="{StaticResource YomoriSectionEyebrowStyle}" />
-                        <yc:HelpTip Title="通知投递范围" Body="所有通知仅在本机主控桌面弹出，后台远程副会话内绝不弹窗干扰游戏画面。" />
+                        <yc:HelpTip ShowOnHover="True" Title="通知投递范围" Body="所有通知仅在本机主控桌面弹出，后台远程副会话内绝不弹窗干扰游戏画面。" />
                     </StackPanel>
                     <Border Padding="0" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel>
@@ -584,7 +584,7 @@
                     <StackPanel Spacing="6">
                         <StackPanel Orientation="Horizontal" Spacing="8">
                             <TextBlock Text="通道代理预检" Style="{StaticResource YomoriSectionEyebrowStyle}" />
-                            <yc:HelpTip Title="会话代理作用" Body="代理部署至系统公共启动目录后，目标账户登录时自动静默接管脚本执行并回传心跳与退出码。" />
+                            <yc:HelpTip ShowOnHover="True" Title="会话代理作用" Body="代理部署至系统公共启动目录后，目标账户登录时自动静默接管脚本执行并回传心跳与退出码。" />
                         </StackPanel>
 
                         <Border Style="{StaticResource YomoriCardStyle}">
@@ -634,7 +634,7 @@
                     <StackPanel Spacing="6">
                         <StackPanel Orientation="Horizontal" Spacing="8">
                             <TextBlock Text="多用户并发远程桌面（RDP）" Style="{StaticResource YomoriSectionEyebrowStyle}" />
-                            <yc:HelpTip Title="RDP Wrapper 并发说明"
+                            <yc:HelpTip ShowOnHover="True" Title="RDP Wrapper 并发说明"
                                         Body="基于 sebaxakerhtc/rdpwrap（Apache-2.0），支持本机多账户同时保持桌面会话。程序不捆绑载荷、不修改 termsrv.dll；还原注册表可一键回滚改动项。" />
                         </StackPanel>
 
@@ -757,7 +757,10 @@
                         <Grid ColumnSpacing="12">
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                             <StackPanel Spacing="3" VerticalAlignment="Center">
-                                <TextBlock x:Name="ScriptAdaptationVersionText" Style="{StaticResource YomoriBodyStyle}" />
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <TextBlock x:Name="ScriptAdaptationVersionText" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
+                                    <yc:HelpTip ShowOnHover="True" Title="脚本适配更新" Body="启动参数、日志建议和脚本目录可以独立于程序更新。" />
+                                </StackPanel>
                                 <TextBlock x:Name="ScriptAdaptationStatusText" FontSize="12" TextWrapping="Wrap"
                                            Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                             </StackPanel>
@@ -772,7 +775,7 @@
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                 <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                     <TextBlock Text="更新渠道" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                    <yc:HelpTip Title="正式版与测试版" Body="正式版跟踪稳定发布；测试版跟踪每次提交构建的滚动预发布。" />
+                                    <yc:HelpTip ShowOnHover="True" Title="正式版与测试版" Body="正式版跟踪稳定发布；测试版跟踪每次提交构建的滚动预发布。" />
                                 </StackPanel>
                                 <ComboBox x:Name="UpdateChannelBox" Grid.Column="1" Width="190"
                                           ItemsSource="{x:Bind VM.UpdateChannelItems, Mode=OneWay}"
@@ -795,7 +798,7 @@
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                 <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                     <TextBlock Text="网络代理" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                    <yc:HelpTip Title="网络代理" Body="程序更新优先使用 Mirror 酱，脚本下载可在任务页单独选择。这里的代理只影响 Yomori 访问上游，不改变浏览器或其他程序的网络设置。" />
+                                    <yc:HelpTip ShowOnHover="True" Title="网络代理" Body="程序更新优先使用 Mirror 酱，脚本下载可在任务页单独选择。这里的代理只影响 Yomori 访问上游，不改变浏览器或其他程序的网络设置。" />
                                 </StackPanel>
                                 <ComboBox x:Name="UpdateProxyModeBox" Grid.Column="1" Width="190"
                                           ItemsSource="{x:Bind VM.UpdateProxyModeItems, Mode=OneWay}"
@@ -808,7 +811,7 @@
                     <StackPanel x:Name="CustomProxyPanel" Spacing="4" Visibility="Collapsed">
                         <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                             <TextBlock Text="自定义代理地址" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                            <yc:HelpTip Title="自定义代理地址" Body="留空表示直连。需要认证时可填写 http://user:pass@127.0.0.1:7890。密码保存在 Windows 凭据管理器中，不写入配置文件。下次查看时只显示用户名。" />
+                            <yc:HelpTip ShowOnHover="True" Title="自定义代理地址" Body="留空表示直连。需要认证时可填写 http://user:pass@127.0.0.1:7890。密码保存在 Windows 凭据管理器中，不写入配置文件。下次查看时只显示用户名。" />
                         </StackPanel>
                         <TextBox x:Name="UpdateProxyUrlBox" AutomationProperties.Name="自定义代理地址" PlaceholderText="http://127.0.0.1:7890"
                                  LostFocus="OnUpdateProxyUrlLostFocus" />
@@ -818,7 +821,10 @@
 
                     <Border Style="{StaticResource YomoriCardStyle}">
                         <StackPanel Spacing="8">
-                            <TextBlock Text="Mirror 酱" Style="{StaticResource YomoriBodyStyle}" FontWeight="SemiBold" />
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBlock Text="Mirror 酱" Style="{StaticResource YomoriBodyStyle}" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                <yc:HelpTip ShowOnHover="True" Title="Mirror 酱 CDK" Body="查询版本不需要 CDK。填写后，程序安装包和勾选「通过 Mirror 酱」的脚本优先从镜像下载；未填写或镜像不可用时从上游下载。" />
+                            </StackPanel>
                             <StackPanel Orientation="Horizontal" Spacing="8">
                                 <PasswordBox x:Name="MirrorChyanCdkBox" Width="220" PlaceholderText="输入 CDK"
                                              PasswordRevealMode="Hidden" AutomationProperties.Name="Mirror 酱 CDK" />
@@ -842,7 +848,7 @@
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="配置备份" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="导入覆盖范围" Body="此处只导入或导出旧版队列，开机自启与自动关机等本机偏好保持不变。任务库与日历请在任务设置标题旁的下拉菜单中备份或恢复。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="导入覆盖范围" Body="此处只导入或导出旧版队列，开机自启与自动关机等本机偏好保持不变。任务库与日历请在任务设置标题旁的下拉菜单中备份或恢复。" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
                                         <Button Content="导出" Click="OnExport" />
@@ -880,7 +886,7 @@
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                     <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="GPU 日志模型" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="GPU 日志模型" Body="用显卡整理任务面板和历史异常日志，需要支持 Vulkan 的显卡。导入新模型会替换当前模型。预览模型可能漏报或误报。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="GPU 日志模型" Body="用显卡整理任务面板和历史异常日志，需要支持 Vulkan 的显卡。导入新模型会替换当前模型。预览模型可能漏报或误报。请选择 MiniMind3 Q4_0、Vulkan INT8、MiniYuanYuan 15f 或 16e Q8 的发布 ZIP，不再支持 V33。" />
                                     </StackPanel>
                                     <ToggleSwitch x:Name="TaskLogModelToggle" Grid.Column="1" AutomationProperties.Name="GPU 日志模型"
                                                   OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center" IsEnabled="False"
@@ -891,7 +897,7 @@
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                     <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="模型辅助识别异常" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="模型辅助识别异常" Body="在耗时统计中标出模型确认的异常。同时开启「日志报错时截图」后，从下一轮任务起，模型确认异常后才会截图。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="模型辅助识别异常" Body="在耗时统计中标出模型确认的异常。同时开启「日志报错时截图」后，从下一轮任务起，模型确认异常后才会截图。" />
                                     </StackPanel>
                                     <ToggleSwitch x:Name="TaskLogModelErrorToggle" Grid.Column="1" AutomationProperties.Name="模型辅助识别异常"
                                                   OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center" IsEnabled="False"
@@ -902,12 +908,14 @@
                                 <Grid Style="{StaticResource YomoriSettingRowStyle}">
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                     <StackPanel Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
-                                        <TextBlock Text="上报使用统计和原始脚本日志" Style="{StaticResource YomoriBodyStyle}" />
-                                    <TextBlock Text="{x:Bind VM.Config.TelemetryScriptLogStatus, Mode=OneWay}"
+                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <TextBlock Text="上报使用统计和原始脚本日志" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
+                                            <yc:HelpTip ShowOnHover="True" Title="上报内容" Body="每天首次启动时上报，两类数据通过安装标识关联，可随时关闭。&#xA;使用统计：Windows 和 Yomori 版本、CPU、内存、物理显卡、屏幕、系统盘容量、使用时长、页面访问和远程桌面连接次数，以及崩溃和失败操作统计。&#xA;原始日志：发送已添加脚本前一天匹配到的原始日志文件。" />
+                                        </StackPanel>
+                                        <TextBlock Text="{x:Bind VM.Config.TelemetryScriptLogStatus, Mode=OneWay}"
                                                    FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                        <ContentControl Template="{StaticResource YomoriTelemetryDetailsTemplate}" IsTabStop="False" VerticalAlignment="Center" />
                                         <ToggleSwitch AutomationProperties.Name="上报使用统计和原始脚本日志"
                                                       OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
                                                       IsOn="{x:Bind VM.Config.TelemetryUploadEnabled, Mode=OneWay}"
@@ -920,11 +928,11 @@
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="外部日志保留份数" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="脚本外部日志归档" Body="每通道每天归档一份 INFO+ 日志，超出保留天数的旧文件会在启动时或点清理时移除。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="脚本外部日志归档" Body="每通道每天归档一份 INFO+ 日志，保留 1–365 份。点入后可直接输入或用滚轮微调。超出的旧文件在启动时或点击「清理」时移除。" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
-                                        <NumberBox x:Name="ExternalLogKeepBox" Minimum="1" Maximum="365" Width="110"
-                                                   SpinButtonPlacementMode="Compact" ValueChanged="OnExternalLogKeepChanged" />
+                                        <TextBox x:Name="ExternalLogKeepBox" AutomationProperties.Name="外部日志保留份数" Width="96" InputScope="Number" TextAlignment="Center" />
+                                        <TextBlock Text="份" VerticalAlignment="Center" />
                                         <Button Content="占用" Click="OnExternalLogUsage" />
                                         <Button Content="清理" Click="OnExternalLogPrune" />
                                         <Button Content="目录" Click="OnOpenExternalLogFolder" />
@@ -936,7 +944,7 @@
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="本次运行启用故障转储" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="无响应与崩溃转储" Body="窗口持续无响应约 90 秒或致命异常时保存本地小型转储（含内存片段，仅存本机不上传）。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="无响应与崩溃转储" Body="窗口持续无响应约 90 秒或致命异常时保存本地小型转储（含内存片段，仅存本机不上传）。保存在 %LOCALAPPDATA%\Yomori\Diagnostics\HangDumps，关闭后不会删除已有转储。" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                                         <Button x:Name="ExportDiagnosticButton" Content="导出诊断包" Click="OnExportDiagnostic" />
@@ -968,7 +976,7 @@
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                 <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                     <TextBlock Text="开发者诊断模式" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                    <yc:HelpTip Title="底层日志开关" Body="开启后在日志页显示 [embed]、[memory] 诊断行；关闭仅隐藏界面行，磁盘文件始终完整保留。" />
+                                    <yc:HelpTip ShowOnHover="True" Title="底层日志开关" Body="开启后在日志页显示 [embed]、[memory] 诊断行；关闭仅隐藏界面行，磁盘文件始终完整保留。" />
                                 </StackPanel>
                                 <ToggleSwitch x:Name="DeveloperModeSwitch" Grid.Column="1" OnContent="" OffContent="" MinWidth="0"
                                               IsOn="{x:Bind VM.Config.DeveloperMode, Mode=OneWay}"
@@ -980,7 +988,7 @@
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                 <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                     <TextBlock Text="显示内嵌 RDP 帧率" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                    <yc:HelpTip Title="显示内嵌 RDP 帧率" Body="在内嵌画面左上角显示每秒呈现的新帧数。支持 FreeRDP、显存直传和 mstscax 纹理画面。" />
+                                    <yc:HelpTip ShowOnHover="True" Title="显示内嵌 RDP 帧率" Body="在内嵌画面左上角显示每秒呈现的新帧数。支持 FreeRDP、显存直传和 mstscax 纹理画面。" />
                                 </StackPanel>
                                 <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
                                               AutomationProperties.Name="显示内嵌 RDP 帧率"
@@ -993,12 +1001,12 @@
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                 <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                     <TextBlock Text="本机 AI 接入（MCP）" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                    <yc:HelpTip Title="本机 AI 接入（MCP）" Body="开启后，本机 AI 客户端可直接查看画面（含显存直连）、发送键鼠输入、管理脚本、修改配置并运行任务。默认免令牌直连本机回环；如需额外校验，请设置环境变量 YOMORI_MCP_TOKEN 并重启 Yomori。" />
+                                    <yc:HelpTip ShowOnHover="True" Title="本机 AI 接入（MCP）" Body="开启后，本机 AI 客户端可直接查看画面（含显存直连）、发送键鼠输入、管理脚本、修改配置并运行任务。默认免令牌直连本机回环；如需额外校验，请设置环境变量 YOMORI_MCP_TOKEN 并重启 Yomori。端口范围 1024–65535，点入后可直接输入或用滚轮微调。" />
                                 </StackPanel>
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                                     <Button x:Name="McpCopyEndpointButton" Content="复制地址" Click="OnCopyMcpEndpoint" />
-                                    <NumberBox x:Name="McpPortBox" AutomationProperties.Name="MCP 端口" Minimum="1024" Maximum="65535" Width="112"
-                                               SpinButtonPlacementMode="Compact" ValueChanged="OnMcpPortChanged" />
+                                    <TextBlock Text="端口" VerticalAlignment="Center" />
+                                    <TextBox x:Name="McpPortBox" AutomationProperties.Name="MCP 端口" Width="104" InputScope="Number" TextAlignment="Center" />
                                     <ToggleSwitch x:Name="McpEnabledSwitch" AutomationProperties.Name="本机 AI 接入（MCP）" OnContent="" OffContent="" MinWidth="0"
                                                   Toggled="OnMcpEnabledToggled" />
                                 </StackPanel>
@@ -1006,15 +1014,14 @@
                             <Border Style="{StaticResource YomoriRowDividerStyle}" />
                             <Grid Style="{StaticResource YomoriSettingRowStyle}" ColumnSpacing="12">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                <StackPanel VerticalAlignment="Center" Spacing="4">
-                                    <TextBlock Text="指定窗口连续视频流" Style="{StaticResource YomoriBodyStyle}" />
-                                    <TextBlock Text="本机 MCP 客户端首次取帧后，长按和拖动期间也能持续查看窗口。订阅时会增加 GPU 和显存占用。切换后请重新开流。"
-                                               TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}" />
+                                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <TextBlock Text="指定窗口连续视频流" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
+                                    <yc:HelpTip ShowOnHover="True" Title="指定窗口连续视频流" Body="本机 MCP 客户端首次取帧后，长按和拖动期间也能持续查看窗口。订阅会增加 GPU 和显存占用，切换后请重新开流。帧率上限为 1–60 FPS，点入后可直接输入或用滚轮微调。" />
                                 </StackPanel>
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                                     <TextBlock Text="帧率上限" VerticalAlignment="Center" />
-                                    <NumberBox x:Name="WindowVideoFpsBox" AutomationProperties.Name="连续视频帧率上限（FPS）" Width="92"
-                                               Minimum="1" Maximum="60" SpinButtonPlacementMode="Compact" ValueChanged="OnWindowVideoFpsChanged" />
+                                    <TextBox x:Name="WindowVideoFpsBox" AutomationProperties.Name="连续视频帧率上限（FPS）" Width="88" InputScope="Number" TextAlignment="Center" />
+                                    <TextBlock Text="FPS" VerticalAlignment="Center" />
                                     <ToggleSwitch x:Name="WindowVideoSwitch" AutomationProperties.Name="指定窗口连续视频流" MinWidth="0"
                                                   OnContent="" OffContent="" Toggled="OnWindowVideoToggled" />
                                 </StackPanel>
@@ -1025,7 +1032,7 @@
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                 <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                     <TextBlock Text="GitHub 访问令牌" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                    <yc:HelpTip Title="API 限流配额" Body="将 GitHub 接口配额从 60 次/小时提升至 5000 次/小时，仅存 Windows 凭据管理器。" />
+                                    <yc:HelpTip ShowOnHover="True" Title="API 限流配额" Body="将 GitHub 接口配额从 60 次/小时提升至 5000 次/小时，仅存 Windows 凭据管理器。" />
                                 </StackPanel>
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
                                     <PasswordBox x:Name="GitHubTokenBox" Width="210" PlaceholderText="ghp_…" PasswordRevealMode="Hidden" />
@@ -1047,9 +1054,9 @@
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
-                                <StackPanel Grid.Column="0" Spacing="4">
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8">
                                     <TextBlock Text="Yomori" FontSize="20" FontWeight="Bold" />
-                                    <TextBlock Text="多会话任务编排工作台 · GPL-3.0 开源发布" FontSize="12.5" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                    <yc:HelpTip ShowOnHover="True" Title="关于 Yomori" Body="多会话任务编排工作台，按 GPL-3.0 许可开源发布。" />
                                 </StackPanel>
                                 <Button Grid.Column="1" Content="重看引导向导" CornerRadius="16" VerticalAlignment="Center" Click="OnRestartOnboarding" />
                             </Grid>
