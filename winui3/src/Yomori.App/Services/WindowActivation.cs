@@ -49,8 +49,31 @@ internal readonly record struct WindowActivation(string Channel, string Exe, Mcp
 
 public sealed partial class AgentSessionServer
 {
+    internal bool SupportsVideoActivation => Implementation == "rust" &&
+        Yomori.Models.AgentVersionInfo.IsAtLeast(AgentVersion, "3.2.25");
+
+    // This is an internal receipt, not a window/input binding. Forward only the
+    // public activation status; no internal video identifiers leave the controller.
+    internal static bool TryVideoReceipt(McpReplyFrame reply, string[] bindings, bool v2, out HashSet<string> kept)
+    {
+        kept = new(StringComparer.Ordinal);
+        if (!reply.Ok || reply.DeliveryUncertain || reply.WindowBinding != null || reply.FrameSeq != 0 ||
+            bindings.Length is < 1 or > 8 || reply.Data is not { Length: <= 32 } data) return false;
+        int colon = data.IndexOf(':');
+        if (colon < 0 || data[..colon] is not ("activated" or "already_foreground") ||
+            !byte.TryParse(data.AsSpan(colon + 1), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out var mask) || mask >= 1 << bindings.Length) return false;
+        for (var i = 0; i < bindings.Length; i++)
+            if ((mask & (1 << i)) != 0) kept.Add(bindings[i]);
+        var status = data[..colon];
+        reply.Data = v2 ? JsonSerializer.Serialize(new { status = "foreground", foreground = true,
+            restored = false, dispatched = status == "activated", released = false, requiresObservation = true }) : status;
+        return true;
+    }
+
     internal async Task<McpReplyFrame> ActivateWindowAsync(string generation, int epoch, uint windowsSession,
-        string exe, Func<bool> allowed, Action retire, CancellationToken lifetime, McpCallFrame? command = null)
+        string exe, Func<bool> allowed, Action retire, CancellationToken lifetime, McpCallFrame? command = null,
+        Func<int, string[]>? snapshotVideos = null, Action<int, IReadOnlySet<string>>? finishVideos = null)
     {
         static McpReplyFrame Reject(string reason) => new() { Error = reason };
         if (_session is not { IsFresh: true, SupportsMcpDesktop: true } s || s.Generation != generation ||
@@ -79,7 +102,43 @@ public sealed partial class AgentSessionServer
                 if (Interlocked.CompareExchange(ref s.WindowInputStopEpoch, next, epoch) != epoch)
                     return Reject("WINDOW_CANCELLED");
                 epoch = next;
+                var videoEpoch = Volatile.Read(ref s.WindowVideoStopEpoch);
+                s.LastMove = s.LastRelease = null;
+                s.V2Binding = null;
                 retire();
+                if (!Valid()) return Reject("WINDOW_CANCELLED");
+                bool foreground = command == null || command is { Op: "window_v2_action", Button: "foreground" };
+                var bindings = foreground && SupportsVideoActivation && finishVideos != null
+                    ? snapshotVideos?.Invoke(videoEpoch) ?? Array.Empty<string>() : Array.Empty<string>();
+                if (bindings.Length is > 0 and <= 8 && bindings.All(WindowActivation.Token))
+                {
+                    HashSet<string>? kept = null;
+                    try
+                    {
+                        var activate = new McpCallFrame { Op = "window_video_activate_v1", ProcessExe = exe,
+                            Key = command?.Key ?? "", Text = string.Join(",", bindings) };
+                        var result = await CallMcpAsync(s, activate, TimeSpan.FromSeconds(3), lifetime, Valid).ConfigureAwait(false);
+                        if (!Valid() || result.DeliveryUncertain || VideoEpoch(generation) != videoEpoch)
+                            return new McpReplyFrame { Error = "WINDOW_ACTIVATION_UNCERTAIN", DeliveryUncertain = true };
+                        if (!result.Ok) return result;
+                        if (!TryVideoReceipt(result, bindings, command != null, out var verified))
+                            return new McpReplyFrame { Error = "WINDOW_ACTIVATION_UNCERTAIN", DeliveryUncertain = true };
+                        kept = verified;
+                        return result;
+                    }
+                    finally
+                    {
+                        // An abort always wins; never assign an old epoch back on a late response.
+                        if (kept == null || !Valid())
+                        {
+                            Interlocked.CompareExchange(ref s.WindowVideoStopEpoch, unchecked(videoEpoch + 1), videoEpoch);
+                            kept = new(StringComparer.Ordinal);
+                        }
+                        finishVideos!(videoEpoch, kept);
+                    }
+                }
+                Interlocked.CompareExchange(ref s.WindowVideoStopEpoch, unchecked(videoEpoch + 1), videoEpoch);
+                finishVideos?.Invoke(videoEpoch, new HashSet<string>(StringComparer.Ordinal));
                 if (!Valid()) return Reject("WINDOW_CANCELLED");
                 var reply = await CallMcpAsync(s, command ?? new McpCallFrame { Op = "window_activate", ProcessExe = exe },
                     TimeSpan.FromSeconds(3), lifetime, Valid).ConfigureAwait(false);

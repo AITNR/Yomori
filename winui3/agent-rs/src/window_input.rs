@@ -141,6 +141,7 @@ pub(crate) struct InputState {
     pub(crate) release_gpu: Option<String>,
     last_move: Option<(i64, i64, String)>,
     epoch: u64,
+    video_epoch: u64,
     last_closed: Option<String>,
     log: Option<Arc<AgentLog>>,
 }
@@ -170,6 +171,15 @@ impl InputState {
         Ok(())
     }
     pub(crate) fn epoch(&self) -> u64 { self.epoch }
+    pub(crate) fn video_epoch(&self) -> u64 { self.video_epoch }
+
+    // Only the verified foreground path may retire control evidence without
+    // cancelling a video source. Never transfer a lease or pending click.
+    pub(crate) fn retire_for_foreground(&mut self) -> Result<(), String> {
+        if !self.recovery_clear() { return Err("WINDOW_BUSY".into()); }
+        self.retire_control();
+        Ok(())
+    }
     pub(crate) fn blocks_legacy(&self) -> bool { self.lease.is_some() }
     pub(crate) fn recovery_clear(&self) -> bool { self.lease.is_none() && self.click.is_none() }
     pub(crate) fn owns_lease(&self, id: &str) -> bool {
@@ -196,11 +206,16 @@ impl InputState {
         self.stop_at(Instant::now(), send)
     }
 
-    fn stop_at(&mut self, now: Instant, send: impl FnMut(Held, bool) -> Result<(), InputSendFailure>) -> Result<(), String> {
+    fn retire_control(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.last_release = None;
         self.release_gpu = None;
         self.last_move = None;
+    }
+
+    fn stop_at(&mut self, now: Instant, send: impl FnMut(Held, bool) -> Result<(), InputSendFailure>) -> Result<(), String> {
+        self.video_epoch = self.video_epoch.wrapping_add(1);
+        self.retire_control();
         let interrupted = self.click.take();
         if let Some(lease) = &mut self.lease {
             lease.releasing = true;
@@ -389,6 +404,25 @@ mod tests {
             }),
             ..InputState::default()
         }
+    }
+
+    #[test]
+    fn foreground_retires_fences_but_stop_and_disconnect_also_revoke_video() {
+        let mut active = holding(Instant::now() + LEASE_TERM);
+        assert!(active.retire_for_foreground().is_err());
+        assert!(active.blocks_legacy());
+        assert_eq!((active.epoch(), active.video_epoch()), (0, 0));
+        let mut state = InputState::default();
+        state.last_release = Some((1, 101));
+        state.release_gpu = Some("gpu".into());
+        state.last_move = Some((2, 202, "gpu".into()));
+        state.retire_for_foreground().unwrap();
+        assert_eq!((state.epoch(), state.video_epoch()), (1, 0));
+        assert!(state.last_release.is_none() && state.release_gpu.is_none() && state.last_move.is_none());
+        state.stop_with(|_, _| panic!()).unwrap();
+        assert_eq!((state.epoch(), state.video_epoch()), (2, 1));
+        state.disconnect_with(|_, _| panic!()).unwrap();
+        assert_eq!((state.epoch(), state.video_epoch()), (3, 2));
     }
 
     #[test]

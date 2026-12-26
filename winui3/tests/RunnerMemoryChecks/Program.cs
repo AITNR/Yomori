@@ -1532,17 +1532,27 @@ static Task TestInstallMcp()
     Assert(manager.TryInstallMcpDefaults(), "fresh consent");
     var config = new ConfigManager(path).Load();
     Assert(config.McpEnabled && config.McpPort == 23100, "deferred startup");
+    Assert(!config.McpWindowVideoEnabled && config.McpWindowVideoFps == 30, "video opt-in defaults");
+    var oldPath = Path.Combine(fixture.Path, "legacy-video.json");
+    File.WriteAllText(oldPath, """{"mcp_enabled":true}""");
+    var upgraded = new ConfigManager(oldPath).Load();
+    Assert(upgraded.McpEnabled && !upgraded.McpWindowVideoEnabled && upgraded.McpWindowVideoFps == 30,
+        "upgrade should not enable background capture");
     Assert(!config.AutoStartTasks && config.Tasks.Count == 0 && config.Rdp.Channels.Count == 0
         && config.Window.ChannelEventsWidth == 311, "preserve clean defaults");
     foreach (var enabled in new[] { true, false })
     {
         config.McpEnabled = enabled;
         config.McpPort = 23456;
+        config.McpWindowVideoEnabled = enabled;
+        config.McpWindowVideoFps = enabled ? 90 : -1;
         manager.Save(config);
         var before = File.ReadAllBytes(path);
         Assert(!manager.TryInstallMcpDefaults() && before.SequenceEqual(File.ReadAllBytes(path)), "no upgrade rewrite");
         var loaded = manager.Load();
         Assert(loaded.McpEnabled == enabled && loaded.McpPort == 23456, "restart");
+        var clone = loaded.CloneWithTasks(loaded.Tasks);
+        Assert(clone.McpWindowVideoEnabled == enabled && clone.McpWindowVideoFps == (enabled ? 60 : 1), "video save and clone");
     }
     File.WriteAllText(path, "{");
     Assert(!manager.TryInstallMcpDefaults() && File.ReadAllText(path) == "{", "leave corruption untouched");
