@@ -519,7 +519,7 @@ public sealed partial class AgentSessionServer : IDisposable
         return (session.SupportsTaskStall = reply.Ok && reply.Data == "task_stall_v1" && IsCurrent(session)).Value;
     }
 
-    internal async Task<string> RequestTaskStallAsync(string generation, TaskStallFailFrame frame, CancellationToken cancellation)
+    internal async Task<string> RequestTaskStallAsync(string generation, TaskStallFailFrame frame, CancellationToken cancellation, Func<bool>? stillValid = null)
     {
         if (_session is not { IsFresh: true, SupportsTaskStall: true } s || s.Generation != generation) return "not_sent";
         var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -527,7 +527,7 @@ public sealed partial class AgentSessionServer : IDisposable
         try
         {
             if (!IsCurrent(s) || cancellation.IsCancellationRequested) return "not_sent";
-            if (!await s.SendAsync(frame, () => IsCurrent(s) && !cancellation.IsCancellationRequested,
+            if (!await s.SendAsync(frame, () => IsCurrent(s) && !cancellation.IsCancellationRequested && (stillValid?.Invoke() ?? true),
                 cancellation).ConfigureAwait(false)) return "not_sent";
             return await tcs.Task.WaitAsync(TimeSpan.FromSeconds(3), cancellation).ConfigureAwait(false);
         }

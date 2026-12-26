@@ -4,6 +4,20 @@ using Yomori.Services;
 
 var assertions = 0;
 
+{
+    static TaskConfig ReadGuard(string json) => System.Text.Json.JsonSerializer.Deserialize<TaskConfig>(json)!;
+    var old = ReadGuard("{}"); Check(!old.PreviewStallEnabled && !old.PreviewStallForceStop && old.PreviewStallSecondsInput==60,"旧配置默认关闭");
+    var reminder=ReadGuard("""{"preview_stall_enabled":true}""");
+    Check(reminder.PreviewStallEnabled && !reminder.PreviewStallForceStop, "仅提醒不自动升级为强停");
+    var guarded=ReadGuard("""{"preview_stall_enabled":true,"preview_stall_force_stop":true,"preview_stall_seconds":180}""");
+    Check(ReadGuard(System.Text.Json.JsonSerializer.Serialize(guarded.Clone())).PreviewStallSeconds==180 && guarded.PreviewStallForceStop,"存档及克隆保留强停设置");
+    foreach (var bad in new[] {"-1","59","3601","1.5","\"oops\"","{}","[120]","999999999999"}) {
+        var parsed=ReadGuard("{\"preview_stall_seconds\":"+bad+"}");
+        Check(parsed.PreviewStallSeconds is < 60 or > 3600,"非法阈值保留无效状态："+bad);
+    }
+}
+
+
 void Check(bool condition, string name)
 {
     if (!condition) throw new InvalidOperationException(name);

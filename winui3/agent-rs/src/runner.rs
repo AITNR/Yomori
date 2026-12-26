@@ -544,6 +544,7 @@ pub struct Runner {
     config: RunnerConfig,
     stall: Mutex<crate::stall::Attempt>,
     retained: Mutex<Vec<Option<Arc<proc::StallJob>>>>,
+    blocked: Mutex<Option<(Option<Arc<proc::StallJob>>,Option<std::thread::JoinHandle<()>>)>>,
     tx: Arc<SessionOutput>,
     log: Arc<AgentLog>,
     stop: Arc<StopFlag>,
@@ -577,7 +578,7 @@ impl Runner {
         status_cache: Arc<Mutex<Option<Frame>>>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            config, stall:Default::default(), retained:Default::default(),
+            config, stall:Default::default(), retained:Default::default(),blocked:Default::default(),
             tx,
             log,
             stop,
@@ -603,6 +604,14 @@ impl Runner {
         if control.stopped||control.paused_at.is_some(){return None;}
         if generation!=self.config.stall_generation && attempt.is_some(){return None;}
         self.stall.lock().ok()?.query(cmd,index,attempt.as_deref(),true)
+    }
+    // Only an unresolved item is kept between commands. This is a read-only recheck:
+    // never kill anything in response to a new command.
+    pub(crate) fn has_stall_barrier(&self)->bool {
+        let Ok(mut blocked)=self.blocked.lock() else{return true};
+        if blocked.as_ref().is_some_and(|(j,w)|j.as_ref().is_some_and(|j|j.empty()) &&
+            w.as_ref().is_none_or(|w|w.is_finished())) { *blocked=None; }
+        blocked.is_some()
     }
     pub(crate) fn stall_invalidate(&self,cmd:&str){
         if self.config.command_id==cmd {if let Ok(mut a)=self.stall.lock(){a.invalidate();}}
@@ -1326,8 +1335,10 @@ impl Runner {
                 job.cleanup(&collect_protected_game_names(&all),&windows,&dir,is_shared_host));
             if let Some(w)=worker.take() {
                 while !w.is_finished() && Instant::now()<deadline {std::thread::sleep(Duration::from_millis(30));}
-                if !w.is_finished() || w.join().is_err() {result=Err("未确认本项子任务工作线程退出".into());}
+                if !w.is_finished() {worker=Some(w);result=Err("未确认本项子任务工作线程退出".into());}
+                else if w.join().is_err(){result=Err("子任务工作线程异常".into());}
             }
+            if !job.as_ref().is_some_and(|j|j.complete()){result=Err("本项存在未确认归属的进程".into());}
             let elapsed=self.state.lock().unwrap().status.elapsed_seconds;
             let name=task.display_name();
             let status=if result.is_ok(){"任务失败：画面卡死，已停止当前脚本"}else{"任务失败：画面卡死，未确认脚本退出"};
@@ -1337,7 +1348,10 @@ impl Runner {
             self.mark_task_error(status);
             self.stats.add_stall(&self.config.command_id,&name,elapsed as i64,status,&task.wait_mode,index,evidence.observed,seconds,evidence.stable);
             self.raise_task_completed(&name,index,total,elapsed,status,true);
-            if result.is_err(){return RunOutcome::CleanupUnconfirmed;}
+            if result.is_err(){
+                *self.blocked.lock().unwrap()=Some((job.clone(),worker.take()));
+                return RunOutcome::CleanupUnconfirmed;
+            }
             if let Some(job)=job.as_ref(){for pid in job.roots(){self.untrack(pid);}}
             return if self.stop.is_stopped(){RunOutcome::StopRequested}else{RunOutcome::Continue};
         }

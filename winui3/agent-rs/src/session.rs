@@ -122,6 +122,7 @@ struct Shared {
     last_command: Mutex<(String, String)>,
     stop: Mutex<Option<(String, Arc<StopFlag>)>>,
     runner: Mutex<Option<std::sync::Weak<Runner>>>,
+    stalled: Mutex<Option<Arc<Runner>>>,
     busy: AtomicBool,
     /// 统计跨轮累计，所以要活到进程退出，不能每轮新建。
     stats: Arc<StatsRecorder>,
@@ -209,7 +210,7 @@ pub fn run(config: SessionConfig, log: AgentLog) -> ! {
         log: Arc::clone(&log),
         last_command: Mutex::new((String::new(), String::new())),
         stop: Mutex::new(None),
-        runner: Mutex::new(None),
+        runner: Mutex::new(None), stalled: Mutex::new(None),
         busy: AtomicBool::new(false),
         last_status: Arc::new(Mutex::new(None)),
         output: Arc::new(SessionOutput::default()),
@@ -1109,6 +1110,14 @@ fn start_command(
 ) {
     let began = std::time::Instant::now();
     shared.log.trace("agent_receive", &id, 0, tasks.len() as i64, 0);
+    let blocked=shared.stalled.lock().map_or(true,|mut slot|{
+        if slot.as_ref().is_some_and(|r|r.has_stall_barrier()){true} else{*slot=None;false}
+    });
+    if blocked {
+        shared.log.line("前一任务未确认退出：请先检查并关闭残留脚本。此通道拒绝新任务，不影响其他通道。");
+        if let Err(error)=send_frame(tx,Frame::Ack{id,ok:false},"发送残留脚本拒绝回执"){shared.log.diagnostic(&error);}
+        return;
+    }
     if shared.busy.swap(true, Ordering::SeqCst) {
         shared.log.trace("agent_reject", &id, 0, 1, began.elapsed().as_millis() as u64);
         // 同一时刻只跑一轮：主控有开跑闸门，正常不会撞上。
@@ -1185,6 +1194,9 @@ fn start_command(
             return;
         }
         let summary = runner.run(specs);
+        if runner.has_stall_barrier(){
+            if let Ok(mut blocked)=shared_for_task.stalled.lock(){*blocked=Some(runner.clone());}
+        }
 
         let phase = match (summary.stopped, summary.had_error) {
             (true, _) => "stopped",

@@ -850,7 +850,7 @@ pub(crate) fn start_scoped_process(file:&str,arguments:&str,working_directory:&s
     match spawned {
         Ok(child) => Ok(ProcessOwner::Child(child)),
         Err(error) if is_elevation_required(&error) => {
-            if let Some(job)=job {job.invalidate();}
+            if job.is_some_and(|j|!j.prepare_broker()){return Err(StartError::Failed("本项已停止，不启动提权子任务".into()));}
             report("script_start_requires_elevation", ERROR_ELEVATION_REQUIRED);
             start_elevated(file, arguments, working_directory, report)
         }

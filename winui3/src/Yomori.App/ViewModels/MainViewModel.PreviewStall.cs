@@ -43,7 +43,7 @@ public sealed partial class MainViewModel
         {
             if (Source is MstscaxCaptureSession mstsc) mstsc.CancelStallSample(this);
             if (Source is RdpEmbeddedClient embedded) embedded.CancelStallSample(this);
-            Epoch++;
+            Interlocked.Increment(ref Epoch);
             PendingSinceMs = null;
             Detector.Interrupt();
         }
@@ -243,8 +243,15 @@ public sealed partial class MainViewModel
                     if (run.Attempt != attempt) { run.Interrupt(); run.Detector = new(task.Seconds); }
                     run.Attempt = attempt; run.Downgrade = "";
                 }
-                else if (state == "not_eligible" && run.Downgrade.Length == 0)
-                { run.Downgrade = state; AppendChannelLog(session, "任务卡死检测：本项没有可安全确认的独占脚本，仅提醒。"); }
+                else if (state == "not_eligible")
+                {
+                    run.Attempt = "";
+                    if (run.Downgrade.Length == 0)
+                    {
+                        run.Interrupt(); run.Detector=new(task.Seconds); run.Downgrade = state;
+                        AppendChannelLog(session, "任务卡死检测：可能有其他脚本仍在操作，或无法确认本项进程归属。本项暂时仅提醒。");
+                    }
+                }
             });
         }
         catch (Exception error) { FailureLog.Write("preview-stall.target-query", error,run.CommandId); }
@@ -288,7 +295,9 @@ public sealed partial class MainViewModel
                 run.Request = request; run.RequestState = "unknown"; run.WrittenAt = PreviewStallDetector.NowMs();
                 AppendChannelLog(session,$"第 {index} 项画面连续 {observed/1000} 秒变化很小（阈值 {task.Seconds} 秒，稳定块 {stable}/16），正在请求停止当前脚本。");
                 pending = gateway.Server.RequestTaskStallAsync(gen,new TaskStallFailFrame { Id=run.CommandId, RequestId=request,
-                    Index=index, AttemptId=attempt, Ticket=ticket, ObservedMs=observed, StableTiles=stable },run.Lifetime.Token);
+                    Index=index, AttemptId=attempt, Ticket=ticket, ObservedMs=observed, StableTiles=stable },run.Lifetime.Token,
+                    () => Volatile.Read(ref run.Epoch)==epoch &&
+                        PreviewStallDetector.NowMs()-sample.SourceMs is >=0 and <=PreviewStallDetector.MaxSourceLagMs);
             });
             var result = pending is null ? "not_sent" : await pending;
             await RunOnUiThreadAsync(() =>

@@ -318,7 +318,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
                 OnPropertyChanged(nameof(HasKindTag));
                 OnPropertyChanged(nameof(RowSummary));
                 OnPropertyChanged(nameof(IsScriptTask));
-                { OnPropertyChanged(nameof(CanConfigurePreviewStall)); OnPropertyChanged(nameof(CanEditStall)); }
+                { OnPropertyChanged(nameof(CanConfigurePreviewStall)); OnPropertyChanged(nameof(CanEditStall)); OnPropertyChanged(nameof(CanEditStallOptions)); }
                 OnPropertyChanged(nameof(BadgeText));
                 OnPropertyChanged(nameof(IsWaitTask));
                 OnPropertyChanged(nameof(IsFinishTask));
@@ -495,7 +495,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         set
         {
             if (SetProperty(ref _waitMode, WaitModes.Normalize(value)))
-                { OnPropertyChanged(nameof(CanConfigurePreviewStall)); OnPropertyChanged(nameof(CanEditStall)); }
+                { OnPropertyChanged(nameof(CanConfigurePreviewStall)); OnPropertyChanged(nameof(CanEditStall)); OnPropertyChanged(nameof(CanEditStallOptions)); }
         }
     }
 
@@ -535,7 +535,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         set
         {
             if (SetProperty(ref _channelId, (value ?? string.Empty).Trim()))
-                { OnPropertyChanged(nameof(CanConfigurePreviewStall)); OnPropertyChanged(nameof(CanEditStall)); }
+                { OnPropertyChanged(nameof(CanConfigurePreviewStall)); OnPropertyChanged(nameof(CanEditStall)); OnPropertyChanged(nameof(CanEditStallOptions)); }
         }
     }
 
@@ -576,7 +576,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     public bool PreviewStallEnabled
     {
         get => _previewStallEnabled;
-        set => SetProperty(ref _previewStallEnabled, value);
+        set { if (SetProperty(ref _previewStallEnabled,value)) OnPropertyChanged(nameof(CanEditStallOptions)); }
     }
 
     private bool _previewStallForceStop;
@@ -598,6 +598,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
             value >= int.MinValue && value <= int.MaxValue ? (int)value : -1;
     }
     [JsonIgnore] public bool StallLibraryEditor { get; set; }
+    [JsonIgnore] public bool CanEditStallOptions => CanEditStall && PreviewStallEnabled;
     [JsonIgnore] public bool CanEditStall => CanConfigurePreviewStall || (StallLibraryEditor && IsScriptTask && WaitMode != WaitModes.FireAndContinue);
     [JsonIgnore]
     public bool CanConfigurePreviewStall => IsScriptTask && ChannelId.Length > 0 && WaitMode != WaitModes.FireAndContinue;

@@ -1258,7 +1258,6 @@ public sealed class RdpConfig : ObservableObject, ICloneable
 }
 
 /// <summary>主控端下发给目标会话 Agent 的执行指令。</summary>
-public sealed record TaskStallGuard([property: JsonPropertyName("index")] int Index, [property: JsonPropertyName("seconds")] int Seconds);
 public sealed class RdpCommand
 {
     [JsonIgnore] public List<TaskStallGuard>? StallGuards { get; set; }

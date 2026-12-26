@@ -131,6 +131,14 @@ impl StallJob {
     pub(crate) fn complete(&self) -> bool {
         !self.incomplete.load(Ordering::SeqCst)
     }
+    pub(crate) fn prepare_broker(&self) -> bool {
+        let _launch = self.launching.lock().unwrap();
+        if self.sealed.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.invalidate();
+        true
+    }
     pub(crate) fn seal(&self) {
         self.sealed.store(true, Ordering::SeqCst);
     }
@@ -344,23 +352,56 @@ mod tests {
     use super::*;
     #[test]
     fn job_cleanup_only_stops_its_own_child() {
+        use crate::stall::{Attempt, Request};
+        let run_short = || {
+            Command::new("cmd.exe")
+                .raw_arg("/d /c exit 0")
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(run_short(), "first queue entry");
         let job = StallJob::new().unwrap();
         let mut cmd = Command::new("cmd.exe");
         cmd.raw_arg("/d /c pause").stdin(Stdio::piped());
-        let mut ours = job.spawn(&mut cmd, CREATE_NO_WINDOW).unwrap();
-        let mut other = Command::new("cmd.exe")
+        let mut script = job.spawn(&mut cmd, CREATE_NO_WINDOW).unwrap();
+        let mut subtask = job.spawn(&mut cmd, CREATE_NO_WINDOW).unwrap();
+        let mut control = Command::new("cmd.exe")
             .raw_arg("/d /c pause")
             .stdin(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .unwrap();
-        let result = job.cleanup(&HashSet::new(), &HashSet::new(), Path::new(""), |_| false);
-        let untouched = other.try_wait().unwrap().is_none();
-        let _ = other.kill();
-        let _ = other.wait();
-        assert!(result.is_ok(), "{result:?}");
-        assert!(untouched);
-        assert!(ours.try_wait().unwrap().is_some());
+        let mut a = Attempt::begin(2, 3, 60);
+        a.ready = true;
+        a.eligible = true;
+        let id = a.id.clone();
+        let data = a.query("three", 2, Some(&id), true).unwrap();
+        let ticket: serde_json::Value = serde_json::from_str(&data).unwrap();
+        let request = Request {
+            id: "1".repeat(32),
+            attempt: id,
+            ticket: ticket["ticket"].as_str().unwrap().into(),
+            index: 2,
+            observed: 60000,
+            stable: 12,
+        };
+        assert_eq!(a.enqueue(request.clone(), Instant::now()), "pending");
+        assert!(a.claim(Duration::from_secs(60)));
+        let cleanup = job.cleanup(&HashSet::new(), &HashSet::new(), Path::new(""), |_| false);
+        let stopped = script.try_wait().unwrap().is_some() && subtask.try_wait().unwrap().is_some();
+        let untouched = control.try_wait().unwrap().is_none();
+        // Only this test's own children may be touched when cleaning up a failed assertion.
+        for c in [&mut script, &mut subtask, &mut control] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        assert!(cleanup.is_ok(), "{cleanup:?}");
+        assert!(stopped && untouched);
+        assert_eq!(a.enqueue(request, Instant::now()), "accepted");
+        assert!(!a.claim(Duration::from_secs(120)));
+        assert!(run_short(), "third entry may start after verification");
     }
     #[test]
     fn protected_root_is_preserved_and_no_new_work_starts() {

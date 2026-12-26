@@ -1246,10 +1246,10 @@
                                               IsEnabled="{Binding CanEditStall}"
                                               IsOn="{Binding PreviewStallEnabled, Mode=TwoWay}"
                                               OnContent="开启" OffContent="关闭" />
-                                <StackPanel Spacing="8" IsEnabled="{Binding PreviewStallEnabled}">
-                                    <NumberBox Header="连续变化很小的时间（60–3600 秒）" SmallChange="1"
+                                <StackPanel Spacing="8">
+                                    <NumberBox Header="连续变化很小的时间（60–3600 秒）" IsEnabled="{Binding CanEditStallOptions}" SmallChange="1"
                                                Value="{Binding PreviewStallSecondsInput, Mode=TwoWay}" SpinButtonPlacementMode="Compact" />
-                                    <ToggleSwitch Header="卡死时强制停止当前任务并继续下一项" IsEnabled="{Binding CanEditStall}"
+                                    <ToggleSwitch Header="卡死时强制停止当前任务并继续下一项" IsEnabled="{Binding CanEditStallOptions}"
                                                   IsOn="{Binding PreviewStallForceStop, Mode=TwoWay}" OnContent="开启" OffContent="仅提醒" />
                                 </StackPanel>
                                 <TextBlock Text="需要持续更新的通道预览。每 5 秒取样；请让游戏占据大部分画面，并将时长设得比正常等待更长。暂停、断线或无新帧不计时。自动处理只关当前脚本，确认退出才继续；代理太旧或画面归属不明时只提醒。时长有效范围 60–3600 秒，无效时只提醒。任务库中的设置跟随脚本应用到实际远程通道。"
