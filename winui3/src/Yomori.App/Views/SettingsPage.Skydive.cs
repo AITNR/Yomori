@@ -8,19 +8,25 @@ namespace Yomori.Views;
 
 public sealed partial class SettingsPage
 {
-    internal const string SkyDriveRoute = "settings:skydrive:";
+    internal const string SkydiveRoute = "settings:skydive:";
+    private const string LegacySkydiveRoute = "settings:skydrive:";
+
+    internal static string? SkydiveChannelFromRoute(string tag) =>
+        tag.StartsWith(SkydiveRoute, StringComparison.Ordinal) ? tag[SkydiveRoute.Length..] :
+        tag.StartsWith(LegacySkydiveRoute, StringComparison.Ordinal) ? tag[LegacySkydiveRoute.Length..] : null;
+
     private string? _skyHint;
     private CodexAccount? _skyAccount;
     private string[] _skyModels = [];
     private SkydiveEngine[] _skyEngines = [];
     private bool _skyNative = true;
     private RdpChannel[] _skyChannels = [];
-    private SkyDriveProfile? _skyProfile;
+    private SkydiveProfile? _skyProfile;
     private bool _skySync, _skyActive, _skyStopping;
     private int _skyEpoch;
     private readonly DispatcherTimer _skyTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private CodexSessionCoordinator SkySession => VM.CodexSessions;
-    private SkyDriveConfig SkyConfig => VM.Config.SkyDrive;
+    private SkydiveConfig SkyConfig => VM.Config.Skydive;
     private bool SkyIdle => _skyActive && !_skyStopping && !SkySession.Busy && !SkySession.Blocked;
     private RdpChannel? SkySelectedChannel => SkyChannel.SelectedItem as RdpChannel;
     private string SkyOverride => (SkyModel.SelectedItem as SkyChoice)?.Id ?? "";
@@ -48,16 +54,16 @@ public sealed partial class SettingsPage
         base.OnNavigatedTo(e);
         if (e.Parameter is not string { Length: > 0 } channel) return;
         _skyHint = channel;
-        ShowSection("skydrive", animate: false);
+        ShowSection("skydive", animate: false);
     }
 
     protected override void OnNavigatedFrom(NavigationEventArgs e)
     {
-        LeaveSkyDrive();
+        LeaveSkydive();
         base.OnNavigatedFrom(e);
     }
 
-    private void InitializeSkyDrive()
+    private void InitializeSkydive()
     {
         SkyChannel.DisplayMemberPath = nameof(RdpChannel.DisplayName);
         SkyMode.SelectionChanged += (_, _) =>
@@ -75,7 +81,7 @@ public sealed partial class SettingsPage
         SkyDefault.SelectionChanged += (_, _) => ChangeSkyDefault();
         SkyProfiles.SelectionChanged += (_, _) =>
         {
-            if (_skySync || !_skyActive || SkyProfiles.SelectedItem is not SkyDriveProfile next || next.Id == _skyProfile?.Id) return;
+            if (_skySync || !_skyActive || SkyProfiles.SelectedItem is not SkydiveProfile next || next.Id == _skyProfile?.Id) return;
             SkySync(() => SkyProfiles.SelectedItem = _skyProfile);
             RequestSkySwitch(next.Name, () => LoadSkyProfile(next));
         };
@@ -143,7 +149,7 @@ public sealed partial class SettingsPage
         try { set(); } finally { _skySync = previous; }
     }
 
-    private async void EnterSkyDrive()
+    private async void EnterSkydive()
     {
         if (_skyActive || _unloaded) return;
         _skyActive = true;
@@ -165,7 +171,7 @@ public sealed partial class SettingsPage
         SkyAccountAction(SkyAction.Restore);
     }
 
-    private void LeaveSkyDrive()
+    private void LeaveSkydive()
     {
         if (!_skyActive) return;
         _skyActive = false;
@@ -186,7 +192,7 @@ public sealed partial class SettingsPage
 
     private static bool SameSkyChannel(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
-    private void LoadSkyProfile(SkyDriveProfile? profile, string? hint = null)
+    private void LoadSkyProfile(SkydiveProfile? profile, string? hint = null)
     {
         ClearSkyPreview(clearList: true);
         _skyProfile = profile;
@@ -262,12 +268,12 @@ public sealed partial class SettingsPage
         UpdateSky();
     }
 
-    private bool SaveSkyConfig(SkyDriveConfig next)
+    private bool SaveSkyConfig(SkydiveConfig next)
     {
         var previous = SkyConfig;
         var id = Guid.NewGuid().ToString("N")[..12];
-        bool saved = VM.TrySaveEdit("settings.skydrive", id, () => VM.Config.SkyDrive = next,
-            () => VM.Config.SkyDrive = previous, syncStartup: false);
+        bool saved = VM.TrySaveEdit("settings.skydive", id, () => VM.Config.Skydive = next,
+            () => VM.Config.Skydive = previous, syncStartup: false);
         ShowSaveStatus(saved, id);
         if (!saved) SkyEditStatus.Text = "保存失败，原配置已恢复。请重试。";
         return saved;
@@ -281,8 +287,8 @@ public sealed partial class SettingsPage
         if (SkySelectedChannel is not { } channel) { SkyEditStatus.Text = "请先选择所属通道。"; return; }
         if (name.Length == 0 || SkyConfig.Profiles.Any(p => p.Id != _skyProfile?.Id && string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase)))
         { SkyEditStatus.Text = "请填写未使用的配置名称。"; return; }
-        if (exe.Length != 0 && !SkyDriveConfig.ValidExe(exe)) { SkyEditStatus.Text = "请填写进程名（如 game.exe），不要填写路径。"; return; }
-        var profile = (_skyProfile ?? new SkyDriveProfile()) with
+        if (exe.Length != 0 && !SkydiveConfig.ValidExe(exe)) { SkyEditStatus.Text = "请填写进程名（如 game.exe），不要填写路径。"; return; }
+        var profile = (_skyProfile ?? new SkydiveProfile()) with
         {
             Name = name, ChannelId = channel.Id, ProcessExe = exe,
             ModelOverride = _skyNative ? _skyProfile?.ModelOverride ?? "" : SkyOverride,

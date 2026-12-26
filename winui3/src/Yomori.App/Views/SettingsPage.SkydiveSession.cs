@@ -182,7 +182,7 @@ public sealed partial class SettingsPage
         SkyStop.IsEnabled = !_skyStopping;
         var label = _skyWindow == null ? "" : $"{_skyWindow.Target.Name} · {_skyWindow.Label}";
         SkyLiveText.Text = SkySession.InputUncertain && !_skyStopping ? FreeRdpChannelInput.UncertainMessage :
-            SkySession.Blocked ? "无法确认采集或收发资源已释放，已暂停 SkyDrive。请重启 Yomori。" :
+            SkySession.Blocked ? "无法确认采集或收发资源已释放，已暂停 Skydive。请重启 Yomori。" :
             _skyStopping ? "正在停止，请稍候…" : _skyAction switch
             {
                 SkyAction.Restore => "正在恢复登录状态…",

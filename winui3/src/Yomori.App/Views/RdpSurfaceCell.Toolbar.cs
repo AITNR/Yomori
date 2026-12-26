@@ -96,7 +96,7 @@ public sealed partial class RdpSurfaceCell
         var version = ++_menuVersion;
         Add(layout.Promote, "设为主画面", PromoteButton, OnPromoteButtonClicked);
         Add(layout.PopOut, "弹出为独立窗口", PopOutButton, OnPopOutClicked);
-        Add(SurfaceActionPlacement.More, "在 SkyDrive 中打开", MoreButton,
+        Add(SurfaceActionPlacement.More, "在 Skydive 中打开", MoreButton,
             (_, _) => CodexRequested?.Invoke(this, channel));
         _fullScreenMenuItem = Add(layout.FullScreen, FullScreenMenuText, FullScreenButton, OnFullScreenClicked);
         Add(layout.Disconnect, "断开连接", DisconnectButton, OnDisconnectClicked);

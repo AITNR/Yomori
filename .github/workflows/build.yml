@@ -430,7 +430,7 @@ jobs:
           cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::tests
           if ($LASTEXITCODE -ne 0) { throw '窗口绑定代理回归失败' }
           cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::gpu::sky_probe:: -- --include-ignored | Tee-Object -Variable skyTests
-          if ($LASTEXITCODE -ne 0 -or -not ($skyTests -match 'test result: ok\. 2 passed')) { throw 'SkyDrive 观察绑定或配套回执检查失败或未执行' }
+          if ($LASTEXITCODE -ne 0 -or -not ($skyTests -match 'test result: ok\. 2 passed')) { throw 'Skydive 观察绑定或配套回执检查失败或未执行' }
           cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::video::tests | Tee-Object -Variable videoTests
           if ($LASTEXITCODE -ne 0 -or -not ($videoTests -match 'test result: ok\. [1-9][0-9]* passed')) { throw '只读窗口连续视频回归失败或未执行' }
           cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::video::publisher::tests | Tee-Object -Variable publisherTests

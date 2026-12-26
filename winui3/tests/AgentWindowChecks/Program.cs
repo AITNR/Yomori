@@ -313,7 +313,7 @@ try
             pinned, stopCheck.Token, epoch, drainObservation: true);
         var readOnly = legacy.Expect("sky_window_check_v1");
         Require(readOnly.Key == "observation" && readOnly.Text == "121" && readOnly.WindowInput == null &&
-            readOnly.AfterInputSequence == null && readOnly.X == 320 && readOnly.Y == 180, "Wrong SkyDrive observation request");
+            readOnly.AfterInputSequence == null && readOnly.X == 320 && readOnly.Y == 180, "Wrong Skydive observation request");
         stopCheck.Cancel();
         Require(!pendingCheck.IsCompleted, "Cancelled check released the gate before its reply");
         legacy.Reply(readOnly, true, "discard");

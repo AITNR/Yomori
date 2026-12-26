@@ -59,10 +59,10 @@
                         <TextBlock Text="连接" FontSize="13.5" VerticalAlignment="Center" />
                     </StackPanel>
                 </ListViewItem>
-                <ListViewItem Tag="skydrive">
+                <ListViewItem Tag="skydive">
                     <StackPanel Orientation="Horizontal" Spacing="10">
                         <FontIcon Glyph="&#xE7F4;" FontSize="14" Opacity="0.8" />
-                        <TextBlock Text="SkyDrive" FontSize="13.5" VerticalAlignment="Center" />
+                        <TextBlock Text="Skydive" FontSize="13.5" VerticalAlignment="Center" />
                     </StackPanel>
                 </ListViewItem>
                 <ListViewItem Tag="notifications">
@@ -565,7 +565,7 @@
                     </StackPanel>
                 </StackPanel>
 
-                <StackPanel x:Name="Section_skydrive" Tag="skydrive" MaxWidth="740" Spacing="16" Visibility="Collapsed">
+                <StackPanel x:Name="Section_skydive" Tag="skydive" MaxWidth="740" Spacing="16" Visibility="Collapsed">
                     <StackPanel Spacing="6">
                         <TextBlock Text="ChatGPT 账号 · 所有窗口共用" Style="{StaticResource YomoriSectionEyebrowStyle}" />
                         <Border Style="{StaticResource YomoriCardStyle}" Padding="16,12">

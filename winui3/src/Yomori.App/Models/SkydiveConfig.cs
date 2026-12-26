@@ -7,13 +7,13 @@ using System.Text.Json.Serialization;
 namespace Yomori.Models;
 
 // Preferences only. No account, live window, frame, conversation or consent can be restored from JSON.
-public sealed class SkyDriveConfig
+public sealed class SkydiveConfig
 {
     [JsonPropertyName("default_model")] public string DefaultModel { get; set; } = "";
     [JsonPropertyName("default_engine")] public string DefaultEngine { get; set; } = "";
-    [JsonPropertyName("profiles")] public List<SkyDriveProfile> Profiles { get; set; } = new();
+    [JsonPropertyName("profiles")] public List<SkydiveProfile> Profiles { get; set; } = new();
 
-    public SkyDriveConfig Copy() => new()
+    public SkydiveConfig Copy() => new()
     {
         DefaultModel = DefaultModel,
         DefaultEngine = DefaultEngine,
@@ -64,7 +64,7 @@ public sealed class SkyDriveConfig
     }
 }
 
-public sealed record SkyDriveProfile
+public sealed record SkydiveProfile
 {
     [JsonPropertyName("id")] public string Id { get; init; } = Guid.NewGuid().ToString("N");
     [JsonPropertyName("name")] public string Name { get; init; } = "";

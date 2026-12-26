@@ -3,7 +3,7 @@ using Yomori.Services;
 
 internal static class SkyTestChecks
 {
-    private static void Check(bool ok) { if (!ok) throw new InvalidOperationException("SkyDrive receipt validation failed"); }
+    private static void Check(bool ok) { if (!ok) throw new InvalidOperationException("Skydive receipt validation failed"); }
     internal static async Task RunAsync()
     {
         int seq = 0;
@@ -89,6 +89,6 @@ internal static class SkyTestChecks
             try { await runner.RunAsync(true, Inspect, Submit, () => { }, _ => { }, default); throw new Exception("Replay allowed"); }
             catch (CodexFailure) { }
         }
-        Console.WriteLine("PASS SkyDrive local: verified events, fresh frames, single-use, stop and uncertain input");
+        Console.WriteLine("PASS Skydive local: verified events, fresh frames, single-use, stop and uncertain input");
     }
 }

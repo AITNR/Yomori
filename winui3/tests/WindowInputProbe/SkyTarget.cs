@@ -49,7 +49,7 @@ internal sealed class SkyTarget : Form
 
     internal SkyTarget()
     {
-        Text = "Yomori · SkyDrive 输入实测 " + _run[..6];
+        Text = "Yomori · Skydive 输入实测 " + _run[..6];
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
@@ -136,7 +136,7 @@ internal sealed class SkyTarget : Form
         var box = new Rectangle(r.Width / 4, r.Height * 3 / 8, r.Width / 2, r.Height / 4);
         g.FillRectangle(error ? Brushes.Salmon : Brushes.Turquoise, box);
         g.DrawString(error ? "异常，请关闭后重开" : labels[s.Step], font, Brushes.Black, box, center);
-        g.DrawString($"SkyDrive  /  {_run[..6]}    步骤 {s.Step}/5", font, Brushes.White, 20, 20);
+        g.DrawString($"Skydive  /  {_run[..6]}    步骤 {s.Step}/5", font, Brushes.White, 20, 20);
         g.DrawString($"事件 {s.Events}    按住 {s.Held}    仅用于隔离副会话", font, Brushes.White, 20, r.Height - 60);
         // A stable state swatch, separate from the animation and from pointer hit testing.
         using var swatch = new SolidBrush(Color.FromArgb(32 + 36 * s.Step, 91, 196));

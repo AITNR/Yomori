@@ -1,6 +1,6 @@
 # #48 · dev.492 引擎查询 SKY-533：区分缺少分配和未识别结构
 
-状态：已确认。基线为 PR #49 的 `1df8b32`，Actions #492，测试合并提交 `0854298`。延续[双模式与诊断计划](skydive-engine-diagnostics-plan.md)，不改变服务接入方式。
+状态：历史诊断记录。07 及截断逻辑已由[完整分类方案](skydive-discovery-and-naming-plan.md)取代。基线为 PR #49 的 `1df8b32`，Actions #492，测试合并提交 `0854298`。延续[双模式与诊断计划](skydive-engine-diagnostics-plan.md)，不改变服务接入方式。
 
 ## 现场证据
 
@@ -11,7 +11,7 @@
 ## 变更范围与数据流
 
 1. `winui3/src/Yomori.App/Services/SkydiveEngine.cs`：仅在 `SkydiveBackend.Parse` 原本将抛出 `NoAssignment` 的分支，调用纯函数 `ClassifyMissingAssignment(root)`。不改变正常成功、拒绝、错误、冲突、目标及账号校验，不改变 `DiscoverAsync` 和 `ExchangeAsync` 的请求次数或地址。
-2. 保留 `CodexIssue.NoAssignment = 533`。在 `Services/CodexRpc.cs` 的 `CodexFailure` 增加可选的有限枚举分类，不携带 JSON 或原始字段。建议按下列顺序只返回一个固定子码。`Views/SettingsPage.SkyDriveSession.cs::BeginSky` 在原短码后显示固定中文说明和子码；日志保留原固定事件及数字 533，可另记一次固定事件 `sky.assignment-shape` 与子码数字，禁止写入响应片段、未知键名、字段值、原始异常、凭据或身份信息。
+2. 保留 `CodexIssue.NoAssignment = 533`。在 `Services/CodexRpc.cs` 的 `CodexFailure` 增加可选的有限枚举分类，不携带 JSON 或原始字段。建议按下列顺序只返回一个固定子码。`Views/SettingsPage.SkydiveSession.cs::BeginSky` 在原短码后显示固定中文说明和子码；日志保留原固定事件及数字 533，可另记一次固定事件 `sky.assignment-shape` 与子码数字，禁止写入响应片段、未知键名、字段值、原始异常、凭据或身份信息。
 
 | 子码 | 满足的首个条件 | 能得出的结论 |
 | --- | --- | --- |
@@ -24,7 +24,7 @@
 | 07 | 检查达到预算上限 | 结构未查完，结论未知 |
 
 3. 子码 02 的检查仅比较两个固定键名，不读取或尝试其中的地址，不按任意路径提取引擎。沿用 256 KiB 和 JSON 深度 24 的上限，额外限制诊断最多访问 256 个属性或数组元素、最多 6 层；预算不足且尚未命中 02 时优先返回 07，不隐瞒截断。所有分类均仍失败，禁止创建候选引擎、填默认地址、试探其他端点、模仿官方客户端或绕过权限。不能证明兼容时停在诊断阶段。
-4. `Views/SettingsPage.SkyDrive.cs::ReadSkyAccountAsync` 仍只在用户主动查询时调用一次。保留取消、切换、迟到结果保护；不启动媒体、不上传图片、不发起图文回合、不自动切换模式。与 #51 连续窗口视频、代理、键鼠和配置无关，不改这些模块。
+4. `Views/SettingsPage.Skydive.cs::ReadSkyAccountAsync` 仍只在用户主动查询时调用一次。保留取消、切换、迟到结果保护；不启动媒体、不上传图片、不发起图文回合、不自动切换模式。与 #51 连续窗口视频、代理、键鼠和配置无关，不改这些模块。
 
 ## 验证与验收
 

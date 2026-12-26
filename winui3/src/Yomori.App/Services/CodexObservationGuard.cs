@@ -35,7 +35,7 @@ internal sealed class CodexObservationGuard : IDisposable
     private readonly Target _target;
     private readonly CancellationTokenSource _revoked = new();
     private bool _controlling;
-    internal const string BusyReason = "目标正在进行 SkyDrive 键鼠实测或等待输入回执，请停止并核实后重试。";
+    internal const string BusyReason = "目标正在进行 Skydive 键鼠实测或等待输入回执，请停止并核实后重试。";
     internal bool TryControl()
     {
         lock (Gate)

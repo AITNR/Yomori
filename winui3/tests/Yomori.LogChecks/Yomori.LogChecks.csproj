@@ -25,7 +25,7 @@
 
     <Compile Include="..\..\src\Yomori.App\Models\AgentVersionInfo.cs" Link="Production\Models\AgentVersionInfo.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\AppConfig.cs;..\..\src\Yomori.App\Models\WindowConfig.cs;..\..\src\Yomori.App\Models\WindowBackdrops.cs;..\..\src\Yomori.App\Models\ExportOptions.cs;..\..\src\Yomori.App\Models\TaskScopePlanner.cs;..\..\src\Yomori.App\Models\ChannelScope.cs" />
-    <Compile Include="..\..\src\Yomori.App\Models\SkyDriveConfig.cs" Link="Production\Models\SkyDriveConfig.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\SkydiveConfig.cs" Link="Production\Models\SkydiveConfig.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\Enums.cs" Link="Production\Models\Enums.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\TaskConfig.cs" Link="Production\Models\TaskConfig.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\TaskCompatibilityGuard.cs" Link="Production\Models\TaskCompatibilityGuard.cs" />

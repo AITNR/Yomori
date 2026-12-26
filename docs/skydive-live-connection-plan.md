@@ -1,6 +1,6 @@
 # #48 · Skydive 专用实时连接（替换普通 Codex 推理）
 
-状态：**历史记录，仅描述 dev.485，不再作为后续实施依据。** 后续只参考 `elreco/opendive`，见[连接路线与能力核对](skydive-engine-diagnostics-plan.md)。下文保留旧版来源、交付和验收边界，不表示旧引擎查询已修复。[本地自动键鼠](skydrive-automatic-input-plan.md)独立于在线模式。
+状态：**历史记录，仅描述 dev.485，不再作为后续实施依据。** 后续只参考 `elreco/opendive`，见[连接路线与能力核对](skydive-engine-diagnostics-plan.md)。下文保留旧版来源、交付和验收边界，不表示旧引擎查询已修复。[本地自动键鼠](skydive-automatic-input-plan.md)独立于在线模式。
 
 ## 原因与参考
 
@@ -11,8 +11,8 @@
 
 ## 接入与数据流
 
-1. `SettingsPage.SkyDrive.cs::ReadSkyAccountAsync` 仅保留专用账户登录、刷新、注销。新增 `SkydiveEngine`，参考 `crates/opendyv-auth/src/backend.rs::BackendClient` 的引擎发现及地址校验。使用本应用专用登录的受支持授权接口；不扫描用户通用凭据、不把令牌放入配置、参数或日志。只连接允许的官方 HTTPS 主机，禁止重定向、自定义地址和账户混用。需要额外授权、无权限、额度不足、服务拒绝、协议变更均明确停下，绝不伪造权限或降级。
-2. `SettingsPage.xaml`、`SettingsPage.SkyDriveSession.cs::BeginSky/UpdateSky` 改为显示实际引擎、速度和可用性，而非普通 `model/list`。仅显示服务实际允许的选项。旧模型字段保留但不传给新服务；保存的任务、通道、窗口偏好不丢失。切换账号、目标或授权后重新发现。无通道也能查账号；查账号不代表同意传画面。
+1. `SettingsPage.Skydive.cs::ReadSkyAccountAsync` 仅保留专用账户登录、刷新、注销。新增 `SkydiveEngine`，参考 `crates/opendyv-auth/src/backend.rs::BackendClient` 的引擎发现及地址校验。使用本应用专用登录的受支持授权接口；不扫描用户通用凭据、不把令牌放入配置、参数或日志。只连接允许的官方 HTTPS 主机，禁止重定向、自定义地址和账户混用。需要额外授权、无权限、额度不足、服务拒绝、协议变更均明确停下，绝不伪造权限或降级。
+2. `SettingsPage.xaml`、`SettingsPage.SkydiveSession.cs::BeginSky/UpdateSky` 改为显示实际引擎、速度和可用性，而非普通 `model/list`。仅显示服务实际允许的选项。旧模型字段保留但不传给新服务；保存的任务、通道、窗口偏好不丢失。切换账号、目标或授权后重新发现。无通道也能查账号；查账号不代表同意传画面。
 3. 建议独立、低权限 Rust 收发进程，固定 `opendyv-transceiver/src/session.rs`、`peer.rs` 和 `opendyv-protocol/src/{events,commands}.rs`，CI 生成依赖锁和校验清单。主控用私有管道传本轮短期授权和所选窗口的帧，不向进程提供原生输入句柄。`CodexSessionCoordinator` 提取共享的窗口生命周期；新会话不启动 `OpenThreadAsync`。按真实 Windows 能力协商 Skydive WebRTC，会话类型、SDP 应答、已协商有序数据通道和 `session.created` ID 均吻合才显示在线。协商若需要音轨只允许静音占位，不访问麦克风；不兼容即失败。
 4. `WindowGpuCapture` / `DirectFrameSlot` 复用现有严格窗口 WGC 源，增加按用途隔离的 GPU 视频编码输入，对同一适配器上的已裁客户区纹理做等比例 H.264 编码，验证时间戳、源代次和内容。首轮授权说明由按需截图变为连续视频，确认前媒体发送数必须为 0。队列有界，积压丢旧帧；窗口丢失、黑帧、几何改变、编码不可用均停流，不能回退到主控屏幕、通道桌面或静态截图冒充实时流。视频帧号、采样时间、原图尺寸、编码尺寸和布局只在本轮关联。
 5. 解析 `computer.commands` 批次与完整 `ready` 动作。只认当前会话、单调批号、未消费命令、可匹配的新鲜视频帧和显式授权；拒绝半条指令、过期动作、并行输入、外部工具及超出白名单的操作。安全检查未允许、确认请求、停止或切换时禁止提交。映射到 `FreeRdpChannelInput` 的同一受限动作与回执路径，不由收发进程直接控制桌面。若动作与画面无法可靠关联只看不动。服务收到指令不等于目标收到按键。

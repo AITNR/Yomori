@@ -810,7 +810,7 @@ public sealed partial class AgentSessionServer : IDisposable
             var rpcStart = call.Diagnostics ? Stopwatch.GetTimestamp() : 0;
             using (new FrameTimings.Span(timings, confirm ? FrameTimings.Stage.ConfirmRpc : FrameTimings.Stage.CaptureRpc))
             {
-                // SkyDrive may revoke a read mid-flight. Cancel before the write, but keep the capture
+                // Skydive may revoke a read mid-flight. Cancel before the write, but keep the capture
                 // gate and reply registration until the read settles. Never deliver a revoked frame.
                 if (drainObservation)
                 {
