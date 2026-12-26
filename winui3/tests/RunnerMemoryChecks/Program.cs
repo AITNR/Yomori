@@ -29,6 +29,7 @@ if (args is ["--task-log-gpu-parity", var assetDirectory, var backend])
 
 var tests = new (string Name, Func<Task> Run)[]
 {
+    ("Skydive: legacy config, independent window preferences and model selection", SkydiveConfigChecks.Run),
     ("Missing scripts are skipped, not completed", () =>
     {
         var ev = new RdpTaskEvent { Kind = RdpEventKinds.TaskDone, TaskName = "fixture", IsAbnormal = true,

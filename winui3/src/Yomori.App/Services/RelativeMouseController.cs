@@ -143,6 +143,15 @@ internal sealed class RelativeMouseController : IDisposable
             Exit(null);
         }
 
+        var channel = vm.Config.Rdp.Channels.FirstOrDefault(c => c != null && string.Equals(c.Id, channelId, StringComparison.OrdinalIgnoreCase));
+        if (channel == null) return false;
+        using var sharing = CodexObservationGuard.BeginManual(ViewModels.MainViewModel.SharingTarget(
+            channelId, channel.User, Models.RdpTargets.IsLocal(channel.Host), server));
+        if (sharing.Blocked)
+        {
+            vm.AppendLog($"[通道：{displayName}] {CodexObservationGuard.BusyReason}");
+            return false;
+        }
         beforeEnter?.Invoke();
 
         _dispatcher = dispatcher;

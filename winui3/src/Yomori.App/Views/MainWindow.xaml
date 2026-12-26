@@ -109,7 +109,7 @@
                                     BorderThickness="0"
                                     FontSize="12.5"
                                     FontWeight="Medium"
-                                    ToolTipService.ToolTip="选择今日安排的执行模式（不切换页面），或查看实时画面"
+                                    ToolTipService.ToolTip="切换今日安排或 Skydive，或查看实时画面"
                                     AutomationProperties.Name="指定日期：选择今日安排的执行模式">
                         <TextBlock x:Name="CurrentChannelLabel" Text="指定日期" TextTrimming="CharacterEllipsis" />
                         <DropDownButton.Flyout>
@@ -206,6 +206,44 @@
                             </StackPanel>
                         </Button>
                     </StackPanel>
+
+                    <!-- Same title-bar capsule, mutually exclusive with calendar commands. -->
+                    <Grid x:Name="HeaderDriveGroup" Grid.Column="1" Visibility="Collapsed" ColumnSpacing="5" Height="28">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <!-- Drive stop is shown in place of Start only during an operation. -->
+                        <Button x:Name="DriveTargetButton" Grid.ColumnSpan="2" HorizontalAlignment="Stretch" Height="28" MinWidth="34" Padding="8,0" CornerRadius="14"
+                                ToolTipService.ToolTip="选择目标、预览与查看回执" AutomationProperties.Name="Skydive 目标与回执">
+                            <StackPanel Orientation="Horizontal" Spacing="4">
+                                <FontIcon Glyph="&#xE7F4;" FontSize="12" Foreground="{ThemeResource YomoriUiAccentBrush}" />
+                                <TextBlock x:Name="DriveTargetLabel" Text="选窗口" FontSize="12" MaxWidth="132" TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                            <Button.Flyout>
+                                <Flyout x:Name="DriveTargetFlyout" Placement="Bottom">
+                                    <ScrollViewer MaxHeight="540" VerticalScrollBarVisibility="Auto">
+                                        <StackPanel Width="340" Spacing="8" Margin="2,0,8,0">
+                                            <TextBlock Text="选择副会话窗口" FontSize="16" FontWeight="SemiBold" />
+                                            <TextBlock x:Name="DriveStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+                                            <Button x:Name="DriveRefresh" Content="刷新窗口" HorizontalAlignment="Stretch" />
+                                            <StackPanel x:Name="DriveChoices" Spacing="5" />
+                                            <Image x:Name="DriveImage" MaxHeight="160" Stretch="Uniform" />
+                                            <TextBlock x:Name="DriveConsent" Visibility="Collapsed" FontSize="12" TextWrapping="Wrap" />
+                                            <Button x:Name="DriveArm" Visibility="Collapsed" Content="确认本轮目标和权限" HorizontalAlignment="Stretch" />
+                                            <Button x:Name="DriveDisarm" Visibility="Collapsed" Content="撤销并重新选窗" HorizontalAlignment="Stretch" />
+                                        </StackPanel>
+                                    </ScrollViewer>
+                                </Flyout>
+                            </Button.Flyout>
+                        </Button>
+                        <TextBlock x:Name="DriveProgress" Grid.Column="1" VerticalAlignment="Center" FontSize="12" TextTrimming="CharacterEllipsis" Visibility="Collapsed" />
+                        <Button x:Name="DriveStart" Grid.Column="2" Content="开始" Height="28" Padding="11,0" CornerRadius="14" FontSize="12"
+                                Style="{StaticResource AccentButtonStyle}" AutomationProperties.Name="开始 Skydive" />
+                        <Button x:Name="DriveStop" Grid.Column="2" Content="停止" Height="28" Padding="11,0" CornerRadius="14" FontSize="12"
+                                Visibility="Collapsed" Style="{StaticResource YomoriDangerOutlineButtonStyle}" AutomationProperties.Name="停止 Skydive" />
+                    </Grid>
                 </Grid>
             </Border>
 
