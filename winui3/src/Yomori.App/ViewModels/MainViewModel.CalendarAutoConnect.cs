@@ -75,7 +75,7 @@ public sealed partial class MainViewModel
             CalendarExecutionScope.Daily => "每日循环",
             _ => "指定日期",
         };
-        AppendLog($"[今日安排][{mode}][通道：{session.DisplayName}] {message}（{commandId}）；本时段保留防重记录。");
+        AppendLog($"[今日安排][{mode}][通道：{session.DisplayName}] {message}（{commandId}）。");
     }
 
     // A queue is for connection initiation only. Online channels do not wait on it, and

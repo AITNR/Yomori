@@ -742,6 +742,113 @@ var claimedAt = new DateTimeOffset(2026, 12, 28, 8, 0, 0, TimeSpan.FromHours(8))
     }
 }
 
+// 手动重发：旧派发与通配历史只影响自动占用，手动批次仍按令牌独立登记和回写。
+{
+    var directory = NewTempDir("manual-rerun");
+    try
+    {
+        var path = Path.Combine(directory, "daily_orchestration.v2.json");
+        var store = new CalendarStore(path);
+        Check(store.Save(new CalendarDocument
+        {
+            Daily = { Slot("slot-a", "08:00", MakeQueue("Remote", "task-a")) },
+        }, 0), "初始化手动重发测试日历");
+        var revision = store.Read().Revision;
+        Check(store.TryClaim(Run("2026-12-28", "slot-a", "Remote", "old-run", claimedAt, "dispatch_failed"), revision),
+            "准备已有失败的普通历史派发记录");
+
+        Check(store.TryClaimMany(new[]
+        {
+            Run("2026-12-28", "slot-a", "Remote", "auto-blocked", claimedAt),
+        }, revision).Count == 0, "已有失败历史派发时自动批量 Claim 仍被拒绝");
+
+        var manualRun = Run("2026-12-28", "slot-a", "Remote", "manual-rerun", claimedAt);
+        var manualClaimed = store.TryClaimMany(new[] { manualRun }, revision, allowHistoricalRepeat: true);
+        var afterManual = store.Read();
+        Check(manualClaimed.Count == 1 && manualRun.Token == "manual-rerun"
+            && afterManual.Runs.Count(run => run.Day == "2026-12-28" && run.SlotId == "slot-a"
+                && run.ChannelId == "Remote") == 2,
+            "已有失败历史派发时手动重发以新令牌追加登记");
+        Check(afterManual.Runs.Any(run => run.Token == "old-run" && run.Status == "dispatch_failed")
+            && afterManual.Runs.Any(run => run.Token == "manual-rerun" && run.Status == "claimed"),
+            "手动重发保留旧记录并独立保存新记录");
+
+        var beforeTokenReuse = File.ReadAllText(path);
+        var reusedOldToken = Run("2026-12-28", "slot-b", "Local", "old-run", claimedAt);
+        var reusedDifferentRequest = store.TryClaimMany(
+            new[] { reusedOldToken }, revision, allowHistoricalRepeat: true);
+        var retriedSameRequest = store.TryClaimMany(
+            new[] { manualRun }, revision, allowHistoricalRepeat: true);
+        Check(reusedDifferentRequest.Count == 0 && retriedSameRequest.Count == 0
+            && File.ReadAllText(path) == beforeTokenReuse
+            && store.Read().Runs.Count(run => run.Token is "old-run" or "manual-rerun") == 2,
+            "手动重发复用已登记令牌时不同请求和同一请求重试均不追加记录");
+
+        store.NoteBatch("manual-rerun", "manual-batch", "dispatched");
+        store.NoteBatch("old-run", "old-batch", "dispatched");
+        var writtenBack = store.Read();
+        Check(writtenBack.Runs.Single(run => run.Token == "manual-rerun") is { BatchId: "manual-batch", Status: "dispatched" }
+            && writtenBack.Runs.Single(run => run.Token == "old-run") is { BatchId: "old-batch", Status: "dispatched" },
+            "新旧派发按各自令牌独立回写批次与状态");
+
+        var batchFirst = Run("2026-12-28", "slot-a", "Remote", "manual-batch-first", claimedAt);
+        var batchDuplicate = Run("2026-12-28", "SLOT-A", "remote", "manual-batch-duplicate", claimedAt);
+        var batchOtherChannel = Run("2026-12-28", "slot-a", "Local", "manual-batch-local", claimedAt);
+        var batchClaimed = store.TryClaimMany(
+            new[] { batchFirst, batchDuplicate, batchOtherChannel }, revision, allowHistoricalRepeat: true);
+        var afterBatch = store.Read();
+        Check(batchClaimed.Count == 2
+            && batchClaimed.Any(run => run.Token == "manual-batch-first")
+            && batchClaimed.Any(run => run.Token == "manual-batch-local")
+            && batchDuplicate.Token == "manual-batch-duplicate",
+            "手动批次内同一时段与通道只登记一次，其他通道仍可登记");
+        Check(afterBatch.Runs.Count(run => run.Day == "2026-12-28" && run.SlotId == "slot-a"
+                && run.ChannelId.Equals("Remote", StringComparison.OrdinalIgnoreCase)) == 3
+            && afterBatch.Runs.All(run => run.Token != "manual-batch-duplicate")
+            && afterBatch.Runs.Any(run => run.Token == "manual-batch-local"),
+            "手动批内重复项不落盘且不阻断其他通道");
+
+        Check(store.Save(afterBatch, revision), "推进修订号用于手动重发冲突检查");
+        var staleText = File.ReadAllText(path);
+        var staleRun = Run("2026-12-28", "slot-a", "Remote", "stale-manual", claimedAt);
+        var staleClaimed = store.TryClaimMany(new[] { staleRun }, revision, allowHistoricalRepeat: true);
+        Check(staleClaimed.Count == 0 && staleRun.Token == "stale-manual"
+            && File.ReadAllText(path) == staleText
+            && new CalendarStore(path).Read().Runs.All(run => run.Token != "stale-manual"),
+            "过期修订号的手动重发不写入任何记录");
+
+        var wildcardPath = Path.Combine(directory, "wildcard.json");
+        var wildcardStore = new CalendarStore(wildcardPath);
+        Check(wildcardStore.Save(new CalendarDocument
+        {
+            Daily = { Slot("slot-b", "09:00", MakeQueue("Remote", "task-a")) },
+        }, 0), "初始化旧通配记录测试日历");
+        var import = wildcardStore.Read();
+        import.Runs.Add(Run("2026-12-29", "*", "*", "legacy-wildcard", claimedAt, "legacy"));
+        Check(wildcardStore.SaveImport(import, import.Revision), "准备旧版通配历史记录");
+        var wildcardRevision = wildcardStore.Read().Revision;
+
+        Check(wildcardStore.TryClaimMany(new[]
+        {
+            Run("2026-12-29", "slot-b", "remote", "auto-blocked-by-wildcard", claimedAt),
+        }, wildcardRevision).Count == 0, "已有旧版通配记录时自动批量 Claim 仍被拒绝");
+
+        var wildcardManualRun = Run("2026-12-29", "slot-b", "remote", "manual-after-wildcard", claimedAt);
+        var wildcardManual = wildcardStore.TryClaimMany(
+            new[] { wildcardManualRun }, wildcardRevision, allowHistoricalRepeat: true);
+        var afterWildcardManual = wildcardStore.Read();
+        Check(wildcardManual.Count == 1 && wildcardManual[0].Token == "manual-after-wildcard"
+            && afterWildcardManual.Runs.Any(run => run.Token == "legacy-wildcard" && run.SlotId == "*")
+            && afterWildcardManual.Runs.Any(run => run.Token == "manual-after-wildcard"
+                && run.SlotId == "slot-b" && run.ChannelId == "remote"),
+            "旧版通配记录允许手动重发并保留历史");
+    }
+    finally
+    {
+        DeleteTempDir(directory);
+    }
+}
+
 // 迁移导入保存：普通 Save 不变，SaveImport 只合入双*历史并同步内存 Runs。
 {
     var directory = NewTempDir("save-import");

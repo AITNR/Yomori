@@ -832,10 +832,16 @@ def test_task_workspace_navigation_and_events() -> None:
     require("new CalendarEntry().WaitSeconds" in old_plan and "WaitSeconds = 30" in old_channels,
             "new task and wait entries must share the V2 wait default")
     dispatch = read_text(APP / "ViewModels/MainViewModel.CalendarDispatch.cs")
-    require("CalendarStore.IsOccupied(runs, new CalendarRun" in dispatch and
+    require("CalendarStore.IsOccupied(runs, new CalendarRun" not in dispatch and
+            "if (automatic)" in dispatch and
             "legacy.Runs is not null && legacy.Runs.ContainsKey(DailyCalendar.Key(day))" in dispatch and
-            "ResolveCalendarSlot(doc, slot, channelId: null, checkedTargets: null, policy: policy, day: day)" in dispatch,
-            "manual run preview must apply cross-channel conflicts, legacy occupancy and slot occupancy")
+            "ResolveCalendarSlot(doc, slot, channelId, checkedTargets: null, policy: policy)" in dispatch,
+            "manual preview must not filter dispatch history; automatic dispatch keeps legacy occupancy checks")
+    resolve_signature = method_signature(dispatch, "ResolveCalendarSlot")
+    require("DateOnly" not in resolve_signature and "day" not in resolve_signature,
+            "private ResolveCalendarSlot must not retain an unused day parameter")
+    require(re.search(r"\bDateOnly\s+day\b", method_signature(dispatch, "PreviewCalendarSlotStart")),
+            "PreviewCalendarSlotStart must keep its day parameter")
     require("if (HasRuns(saved, Key))" not in old_page,
             "whole-day run history must not block other channels or slots")
     require("已停用，本次执行将跳过" in old_channels and "entry.Enabled && !string.IsNullOrWhiteSpace(entry.TaskId)" in old_page,
@@ -1044,21 +1050,29 @@ def test_calendar_editor_and_start_are_separate() -> None:
     require("StartCalendarSlotAsync(" not in save, "saving must never dispatch tasks")
     start = method_code(calendar, "StartAsync")
     require_in_order(start, "!IsToday", "!_calendar.Document.CalendarMode", "_calendar.IsDirty",
-                     "current.Revision != revision", "VM.PreviewCalendarSlot(", "await Ask(", "VM.StartCalendarSlotAsync(",
+                     "current.Revision != revision", "VM.PreviewCalendarSlotStart(", "channelId: channel",
+                     "await Ask(", "VM.StartCalendarSlotAsync(",
                      where="explicit calendar start")
+    require("CalendarStore.IsOccupied" not in start and "已派发，将跳过" not in start
+            and "已有派发记录" not in start,
+            "task workspace start must not filter channels by historical dispatch occupancy")
     require("VM.ScopeTasks" not in queues and "VM.SelectedScope" not in queues,
             "calendar task choices must be independent of the legacy queue")
     for token in ("_calendar.Document.Library", "VM.CalendarTargetKey(", "AcceptDrop(", "WaitAsync(", "FinishAsync("):
         require(token in queues, f"calendar queue controls lost {token}")
 
 
-def test_workspace_mode_refresh_and_claim_preview() -> None:
+def test_workspace_mode_refresh_and_manual_rerun_preview() -> None:
     window = method_code(read_text(VIEWS / "MainWindow.xaml.cs"), "SwitchWorkspaceAsync")
     require_in_order(window, "workspace.SwitchPageAsync", "_currentTag = tag", "SyncWallpaperVeilAndRunBar()", "UpdateCurrentChannelButton()", where="workspace navigation")
     home = method_code(read_text(VIEWS / "HomePage.xaml.cs"), "RefreshTaskListsAndCta")
     require_in_order(home, "ShowCalendarTasks()", "return;", "HeroStartLabel.Text", "DrawerTasksLabel.Text", "ToolTipService.SetToolTip", where="legacy home restoration")
     start = method_code(read_text(VIEWS / "TaskWorkspacePage.Calendar.cs"), "StartAsync")
-    require_in_order(start, "CalendarStore.IsOccupied", "remaining.Count == 0", "remaining.Select", "VM.PreviewCalendarSlot", "await Ask(", "VM.StartCalendarSlotAsync(", where="claim-aware confirmation")
+    require_in_order(start, "VM.PreviewCalendarSlotStart(", "channelId: channel", "preview.ReadyChannels == 0",
+                     "await Ask(", "VM.StartCalendarSlotAsync(", where="manual rerun confirmation")
+    require("CalendarStore.IsOccupied" not in start and "remaining" not in start
+            and "已有派发记录" not in start and "已派发，将跳过" not in start,
+            "task workspace must not skip already-dispatched channels")
 
 
 def test_legacy_tasks_stay_visible_and_guarded() -> None:
@@ -1176,13 +1190,30 @@ def test_header_calendar_start() -> None:
                      "!stillCurrent()", "CompleteCalendarStart", where="recheck intent after remote preflight")
     require_in_order(method_code(vm, "CompleteCalendarStart"), "ValidateCalendarStart", "TryClaimMany",
                      where="validate date and revision before claiming a channel")
+    complete = method_code(vm, "CompleteCalendarStart")
+    preview = method_code(vm, "PreviewCalendarSlotStart")
+    resolve = method_code(vm, "ResolveCalendarSlot")
+    require("CalendarStore.IsOccupied" not in preview and "DailyPlans.Read" not in preview
+            and "legacy.Runs" not in preview and "今天已派发，将跳过" not in preview,
+            "manual preview must not filter historical dispatch occupancy")
+    require("CalendarStore.IsOccupied" not in resolve and "今天已派发，将跳过" not in resolve,
+            "shared slot resolution must not filter historical dispatch occupancy")
+    require_in_order(complete, "if (automatic)", "DailyPlanDocument legacy", "TryClaimMany",
+                     "allowHistoricalRepeat: !automatic",
+                     where="only automatic dispatch keeps legacy history and occupancy checks")
+    board = read_text(VIEWS / "DailyOrchestrationPage.xaml.cs")
+    require("CalendarStore.IsOccupied" not in board
+            and "PreviewCalendarSlotStart(saved, slot, _day)" in board
+            and "StartCalendarSlotAsync(_day, slot.Id, saved.Revision)" in board,
+            "orchestration page manual rerun must preview and dispatch without history filtering")
+    require_in_order(start, "PreviewCalendarSlotStart", "StartCalendarSlotAsync", "automatic: false",
+                     where="header manual rerun uses the same entry point")
     choose = method_code(read_text(APP / "Services/CalendarHeaderTarget.cs"), "Choose")
     validate = method_code(vm, "ValidateCalendarStart")
     require("doc.ResolveForExecution(today, executionScope)" in choose and
             "doc.ResolveForExecution(day, executionScope)" in validate and "doc.Resolve(day)" not in validate,
             "preview and actual dispatch resolve the identical execution source")
     begin = method_code(vm, "StartCalendarSlotAsync")
-    complete = method_code(vm, "CompleteCalendarStart")
     require_in_order(begin, "if (automatic || policy != ChannelLaunchPolicy.CalendarConnect)", "executionScope = CalendarExecutionScope.Date",
                      "ValidateCalendarStart", "executionScope, out var slot", "CompleteCalendarStart",
                      "checkedTargets, policy, executionScope", where="captured source through both validations")
@@ -1361,7 +1392,7 @@ TESTS = (
     ("global calendar capsule and legacy page isolation", test_plan_header_and_flyout),
     ("legacy MAS tasks stay visible but guarded across the UI", test_legacy_tasks_stay_visible_and_guarded),
     ("restored page reuses ITaskDraftPage for navigation, close and start", test_restored_orchestration_draft_guards),
-    ("workspace mode refresh and occupied-channel preview", test_workspace_mode_refresh_and_claim_preview),
+    ("workspace mode refresh and manual rerun preview", test_workspace_mode_refresh_and_manual_rerun_preview),
     ("workspace navigation, XAML handlers and draft guards", test_task_workspace_navigation_and_events),
     ("independent task library and migration", test_library_owns_editor_target),
     ("new task opens the script picker on the visible host", test_new_task_catalog_uses_the_visible_dialog_root),
