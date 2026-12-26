@@ -288,6 +288,7 @@ public sealed partial class SettingsPage
                 _ => CodexIssue.Target
             };
             FailureLog.Write("codex.settings-operation", code: (int)issue, level: FailureLog.Level.Warning);
+            if (ex is CodexFailure failure) failure.LogAssignmentShape();
             ResetSkyVisuals(clearList: false);
             var error = $"[SKY-{(int)issue}] " + (ex switch
             {

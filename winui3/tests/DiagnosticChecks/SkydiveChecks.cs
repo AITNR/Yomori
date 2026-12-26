@@ -42,16 +42,65 @@ internal static class SkydiveChecks
             return new(Status) { Content = new StringContent(JsonSerializer.Serialize(answer)) };
         }
     }
-    private static async Task Reject(Func<Task> operation, CodexIssue? expected = null)
+    private static async Task<CodexFailure> Reject(Func<Task> operation, CodexIssue? expected = null)
     {
         try { await operation(); }
         catch (CodexFailure failure)
         {
             Require((expected == null || expected == failure.Issue) && !failure.ToString().Contains(Sentinel));
-            return;
+            Require((failure.Issue == CodexIssue.NoAssignment) == failure.MissingAssignment.HasValue);
+            return failure;
         }
         throw new InvalidOperationException("Expected refusal");
     }
+
+    private static async Task CheckMissingAssignments(SkydiveBackend backend, Fake mock)
+    {
+        static string Wrapped(int count) => string.Concat(Enumerable.Repeat("{\"other\":", count)) +
+            "{\"url\":\"private-sentinel\"}" + new string('}', count);
+        static string WithItems(int count) => JsonSerializer.Serialize(new { items = new int[count] });
+        var cases = new (string Json, int Code)[]
+        {
+            ("{}", 1),
+            ("""{"private-sentinel":[{"signaling_url":"https://private-sentinel.invalid"}]}""", 2),
+            ("""{"engine":{"model":"private-sentinel","help":{"url":false}}}""", 2),
+            (Wrapped(5), 2), // URL key at level six
+            ("""{"model":"private-sentinel"}""", 3),
+            ("""{"engine":{"default_model":"private-sentinel"}}""", 3),
+            ("""{"reasoning_efforts":["low"]}""", 3),
+            ("""{"engine":{"private-sentinel":[]}}""", 4),
+            ("""{"other":{"model":"private-sentinel"}}""", 5),
+            (WithItems(255), 5), // one property and 255 elements
+            ("""{"allowed":true,"private-sentinel":"private-sentinel"}""", 6),
+            (WithItems(256), 7),
+            (Wrapped(6), 7)
+        };
+        var before = FailureLog.FailureObserver;
+        var events = new List<(string Name, int? Code)>();
+        try
+        {
+            FailureLog.FailureObserver = (name, _, code) => events.Add((name, code));
+            foreach (var (json, code) in cases)
+            {
+                mock.Discovery = json;
+                int gets = mock.Gets;
+                events.Clear();
+                var failure = await Reject(() => backend.DiscoverAsync(CancellationToken.None), CodexIssue.NoAssignment);
+                Require(mock.Gets == gets + 1 && mock.Posts == 0);
+                Require(failure.MissingAssignment == (AssignmentShape)code && failure.Message.StartsWith($"子码 {code:D2}："));
+                failure.LogAssignmentShape();
+                Require(events.Count == 1 && events[0].Name == "sky.assignment-shape" && events[0].Code == code);
+            }
+            mock.Discovery = """{"other":{"url":"private-sentinel"},"entitled":false}""";
+            events.Clear();
+            var denied = await Reject(() => backend.DiscoverAsync(CancellationToken.None), CodexIssue.ExplicitDenial);
+            denied.LogAssignmentShape();
+            Require(events.Count == 0 && mock.Posts == 0);
+        }
+        finally { FailureLog.FailureObserver = before; mock.Discovery = Assignment; }
+        Console.WriteLine("PASS SKY-533: seven redacted subcodes, bounded nesting and single GET");
+    }
+
     internal static async Task RunAsync()
     {
         var mock = new Fake();
@@ -91,9 +140,10 @@ internal static class SkydiveChecks
             Require(events.Any(x => x.Code == 530) && events.All(x => !x.Name.Contains(Sentinel)));
         }
         finally { FailureLog.FailureObserver = observer; }
+        await CheckMissingAssignments(backend, mock);
         foreach (var (bad, issue) in new[] {
-            (new string('x', 262145), CodexIssue.ResponseBody), ("{}", CodexIssue.NoAssignment),
-            ("{\"model\":\"assigned\"}", CodexIssue.NoAssignment), ("{\"url\":false}", CodexIssue.ResponseShape),
+            (new string('x', 262145), CodexIssue.ResponseBody), ("{\"url\":false}", CodexIssue.ResponseShape),
+            ("{\"reasoning_efforts\":[]}", CodexIssue.EngineEffort),
             ("{\"error\":\"private-sentinel\"}", CodexIssue.ResponseShape), ("{\"a\":1,\"a\":2}", CodexIssue.ResponseShape),
             ("{\"engine\":null,\"allowed\":false}", CodexIssue.ExplicitDenial),
             (Assignment.Replace("chatgpt.com", "chatgpt.com.example"), CodexIssue.SignalTarget),
@@ -115,6 +165,11 @@ internal static class SkydiveChecks
         Require(attempts == 1 && mock.Gets == initial + 1);
         Require(engines.Length == 2 && engines[0].Preference == "assigned/low" && mock.Posts == 0);
         await Reject(() => backend.ExchangeAsync(engines[0] with { Workspace = "changed" }, Sdp, ct));
+        mock.Discovery = """{"other":{"url":"https://chatgpt.com/realtime/sd"}}""";
+        int rechecks = mock.Gets;
+        var missing = await Reject(() => backend.ExchangeAsync(engines[0], Sdp, ct), CodexIssue.NoAssignment);
+        Require(missing.MissingAssignment == AssignmentShape.NestedAddressKey && mock.Gets == rechecks + 1 && mock.Posts == 0);
+        mock.Discovery = Assignment;
         await Reject(() => backend.ExchangeAsync(engines[0], Sdp + "m=audio 9\r\n", ct));
         mock.Discovery = Assignment.Replace("assigned", "changed");
         await Reject(() => backend.ExchangeAsync(engines[0], Sdp, ct));

@@ -195,8 +195,67 @@ internal sealed class SkydiveBackend : IDisposable
             }
         }
         if (e.ValueKind is not (JsonValueKind.Object or JsonValueKind.Undefined)) throw Shape();
-        if (!assigned) throw new CodexFailure("响应中没有可核实的引擎分配，不能据此判断订阅权限。", CodexIssue.NoAssignment);
+        if (!assigned)
+        {
+            var shape = ClassifyMissingAssignment(root);
+            string detail = shape switch
+            {
+                AssignmentShape.Empty => "服务返回了空对象。",
+                AssignmentShape.NestedAddressKey => "其他层级有同名地址字段，无法确认它是引擎地址。",
+                AssignmentShape.OptionsOnly => "识别到模型或速度信息，但缺少引擎地址。",
+                AssignmentShape.EngineObject => "找到了引擎对象，但缺少引擎地址。",
+                AssignmentShape.OtherContainer => "响应包含未识别的对象或列表。",
+                AssignmentShape.OtherFields => "响应中未识别到引擎分配信息。",
+                _ => "响应结构超过诊断上限，未能检查完整。"
+            };
+            throw new CodexFailure($"子码 {(int)shape:D2}：{detail}未连接，不能据此判断订阅权限。", CodexIssue.NoAssignment)
+                { MissingAssignment = shape };
+        }
         return efforts.Count == 0 ? [new(workspace, model, null)] : efforts.Select(x => new SkydiveEngine(workspace, model, x)).ToArray();
+    }
+
+    // Diagnostic only, after normal validation failed to find an assignment. Root is level 1.
+    // Inspect names and kinds, never the values of potential addresses or unknown fields.
+    private static AssignmentShape ClassifyMissingAssignment(JsonElement root)
+    {
+        const int maxItems = 256;
+        int remaining = maxItems;
+        bool options = false, engine = false, container = false;
+
+        AssignmentShape? Visit(JsonElement node, int depth, bool directEngine = false)
+        {
+            if (node.ValueKind is not (JsonValueKind.Object or JsonValueKind.Array)) return null;
+            if (depth > 6) return AssignmentShape.LimitReached;
+            if (depth > 1) container = true;
+            if (node.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in node.EnumerateArray())
+                {
+                    if (remaining-- == 0) return AssignmentShape.LimitReached;
+                    if (Visit(item, depth + 1) is { } found) return found;
+                }
+                return null;
+            }
+
+            foreach (var field in node.EnumerateObject())
+            {
+                if (remaining-- == 0) return AssignmentShape.LimitReached;
+                if (depth == 1 || directEngine)
+                    options |= field.NameEquals("model") || field.NameEquals("default_model") || field.NameEquals("reasoning_efforts");
+                else if (field.NameEquals("url") || field.NameEquals("signaling_url"))
+                    return AssignmentShape.NestedAddressKey;
+                bool isEngine = depth == 1 && field.NameEquals("engine") && field.Value.ValueKind == JsonValueKind.Object;
+                engine |= isEngine;
+                if (Visit(field.Value, depth + 1, isEngine) is { } found) return found;
+            }
+            return null;
+        }
+
+        if (Visit(root, 1) is { } result) return result;
+        if (remaining == maxItems) return AssignmentShape.Empty;
+        if (options) return AssignmentShape.OptionsOnly;
+        if (engine) return AssignmentShape.EngineObject;
+        return container ? AssignmentShape.OtherContainer : AssignmentShape.OtherFields;
     }
 
     private static bool VideoOnly(string sdp)

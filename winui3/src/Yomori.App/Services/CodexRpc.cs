@@ -20,9 +20,23 @@ internal enum CodexIssue
     EngineChanged = 541, Signaling = 542
 }
 
+// Fixed subcodes for SKY-533 only. Never attach the discovery response to an exception.
+internal enum AssignmentShape
+{
+    Empty = 1, NestedAddressKey = 2, OptionsOnly = 3, EngineObject = 4,
+    OtherContainer = 5, OtherFields = 6, LimitReached = 7
+}
+
 internal sealed class CodexFailure(string message, CodexIssue? issue = null) : Exception(message)
 {
     internal CodexIssue? Issue { get; } = issue;
+    internal AssignmentShape? MissingAssignment { get; init; }
+
+    internal void LogAssignmentShape()
+    {
+        if (Issue == CodexIssue.NoAssignment && MissingAssignment is { } shape)
+            FailureLog.Write("sky.assignment-shape", code: (int)shape, level: FailureLog.Level.Warning);
+    }
 }
 
 internal sealed class CodexRpc : IDisposable
