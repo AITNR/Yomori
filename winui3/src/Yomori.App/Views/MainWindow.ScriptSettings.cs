@@ -140,8 +140,7 @@ public sealed partial class MainWindow
 
         try
         {
-            if (!updateTrayState && tasksPage is Views.TasksPage) VM.StartLegacyTasks();
-            else VM.Start();
+            VM.Start();
         }
         catch (Exception error)
         {
@@ -158,105 +157,67 @@ public sealed partial class MainWindow
         }
     }
 
-    private void BeginSwitchCurrentChannelScope(string scopeId)
+    private void BeginCurrentChannelFlyoutAction(string scopeId, ChannelRunAction expected)
     {
-        var target = VM.ChannelScopes.FirstOrDefault(scope => scope.Enabled && scope.CanAddTask &&
-            string.Equals(scope.Id, scopeId, StringComparison.OrdinalIgnoreCase));
-        if (target is null)
-        {
-            return;
-        }
-
-        if (!TryGetScriptSettingsDraftTasksPage(out var tasksPage))
-        {
-            CompleteCurrentChannelScopeSwitch(target);
-            return;
-        }
-
-        CurrentChannelFlyout.Hide();
-        _ = SwitchCurrentChannelScopeAfterScriptSettingsAsync(scopeId, tasksPage!);
-    }
-
-    private async Task SwitchCurrentChannelScopeAfterScriptSettingsAsync(string scopeId, Views.ITaskDraftPage tasksPage)
-    {
-        if (!await GuardScriptSettingsLeaveAsync(tasksPage))
-        {
-            return;
-        }
-
-        var target = VM.ChannelScopes.FirstOrDefault(scope => scope.Enabled && scope.CanAddTask &&
-            string.Equals(scope.Id, scopeId, StringComparison.OrdinalIgnoreCase));
-        if (target is null)
-        {
-            return;
-        }
-
-        try
-        {
-            CompleteCurrentChannelScopeSwitch(target);
-        }
-        catch (Exception error)
-        {
-            FailureLog.Write("window.switch-scope-after-script-settings", error);
-        }
-    }
-
-    private void CompleteCurrentChannelScopeSwitch(ChannelScope target)
-    {
-        if (ContentFrame.Content is Views.TasksPage)
-        {
-            TryFlushAutoSave();
-        }
-
-        CurrentChannelFlyout.Hide();
-        VM.SelectedScope = target;
-        NavigateTo("tasks");
-        UpdateCurrentChannelButton();
-    }
-
-    private void BeginCurrentChannelFlyoutAction(string scopeId)
-    {
-        if (VM.GetChannelRunControls(scopeId).Action != ChannelRunAction.Start)
-        {
+        var state = VM.GetChannelRunControls(scopeId);
+        if (state.Action == ChannelRunAction.Start) return;
+        if (state.Action == expected && state.CanAct &&
+            state.Action is ChannelRunAction.Pause or ChannelRunAction.Resume)
             VM.ToggleScopePause(scopeId);
-            RefreshChannelFlyoutControls();
-            return;
-        }
-
-        if (IsPlanPage) return; // 动作可能已由暂停变回开始，不能意外启动旧队列。
-
-        if (TryGetScriptSettingsDraftTasksPage(out var tasksPage))
-        {
-            _ = StartScopeAfterSavingScriptSettingsAsync(scopeId, tasksPage!);
-            return;
-        }
-
-        _ = RunScopeStartAsync(scopeId);
+        RefreshChannelFlyoutControls();
     }
 
-    private async Task StartScopeAfterSavingScriptSettingsAsync(string scopeId, Views.ITaskDraftPage tasksPage)
-    {
-        if (!await GuardScriptSettingsSaveAsync(tasksPage))
-        {
-            return;
-        }
+    private bool _legacyPageStarting;
 
-        if (!IsPlanPage && ReferenceEquals(ContentFrame.Content, tasksPage)) await RunScopeStartAsync(scopeId);
+    internal bool LegacyStartBlocked => _headerStarting || _legacyPageStarting || _stopPending ||
+        _scriptSettingsTransitionActive || _exiting;
+
+    internal bool IsIndependentLegacyPage(Views.TasksPage page) =>
+        _currentTag == "tasks" && ReferenceEquals(ContentFrame?.Content, page) && page.LibraryOwner is null;
+
+    // The legacy queue's initial channel choice belongs to that page, not the global calendar header.
+    internal void EnsureInitialLegacyScopeSelection(Views.TasksPage page)
+    {
+        if (_didInitialRemoteScopeSelect || !IsIndependentLegacyPage(page)) return;
+        _didInitialRemoteScopeSelect = true;
+        if (VM.SelectedScope is { Id.Length: > 0 } || VM.Channels.Count == 0 || VM.ChannelScopes.Count <= 1) return;
+        if (VM.Config.Tasks.Any(t => !t.IsFinishTask && string.IsNullOrEmpty(t.ChannelId))) return;
+        if (VM.ChannelScopes.FirstOrDefault(s => !string.IsNullOrEmpty(s.Id) && s.Enabled && s.CanAddTask) is { } firstRemote)
+            VM.SelectedScope = firstRemote;
     }
 
-    private async Task RunScopeStartAsync(string scopeId)
+    // Only the explicit controls inside the independent legacy page can call this.
+    internal async Task StartLegacyFromTasksPageAsync(Views.TasksPage page, string? scopeId)
     {
+        var selectionVersion = page.LegacyScopeSelectionVersion;
+        bool SamePage() => ReferenceEquals(ContentFrame.Content, page) && IsIndependentLegacyPage(page) &&
+            page.HeaderStartAvailable && !_headerStarting && !_stopPending && !_scriptSettingsTransitionActive && !_exiting;
+        bool TargetReady() => scopeId is null ? VM.CanStart :
+            selectionVersion == page.LegacyScopeSelectionVersion && VM.SelectedScope is { Enabled: true, CanAddTask: true } current &&
+            string.Equals(current.Id, scopeId, StringComparison.OrdinalIgnoreCase) &&
+            VM.ChannelScopes.Contains(current) &&
+            VM.GetChannelRunControls(scopeId) is { Action: ChannelRunAction.Start, CanAct: true };
+
+        if (_legacyPageStarting || !SamePage() || !TargetReady()) return;
+        _legacyPageStarting = true;
         try
         {
-            await VM.StartScopeAsync(scopeId);
+            SyncHeaderRunVisibility();
+            if (!await GuardScriptSettingsSaveAsync(page) || !SamePage() || !TargetReady() ||
+                !page.HeaderDraftSaved || !VM.SaveConfig()) return;
+            if (!SamePage() || !TargetReady()) return;
+            if (scopeId is null) VM.StartLegacyTasks();
+            else await VM.StartScopeAsync(scopeId);
         }
         catch (Exception error)
         {
-            FailureLog.Write("window.start-scope-from-flyout", error);
+            FailureLog.Write("window.start-legacy-from-page", error);
         }
         finally
         {
-            RefreshChannelFlyoutControls();
+            _legacyPageStarting = false;
+            SyncHeaderRunVisibility();
         }
     }
+
 }

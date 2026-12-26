@@ -19,11 +19,7 @@ namespace Yomori.Views;
 
 public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
 {
-    internal enum PlanScope { Date, Weekly, Daily }
-    internal PlanScope? HeaderScope => _ready ? _scope : null;
-    internal bool CanSwitchFromHeader => IsLoaded && _ready && !_busy;
-    internal Task SwitchScopeFromHeaderAsync(PlanScope scope) =>
-        CanSwitchFromHeader ? SwitchTo(scope, _day) : Task.CompletedTask;
+    private enum PlanScope { Date, Weekly, Daily }
 
     private static MainViewModel VM => App.ViewModel;
     private static readonly StringComparer Ids = StringComparer.OrdinalIgnoreCase;
@@ -367,7 +363,6 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
 
     private void UpdateFooter()
     {
-        if (IsLoaded) App.MainWindow?.RefreshPlannerHeader(this);
         SourceLabel.Text = DescribeSource();
         var (channels, scripts, _) = CountSlots(CurrentSlots());
         Counts.Text = $"已启用 {channels} 条通道   ·   {scripts} 个脚本";

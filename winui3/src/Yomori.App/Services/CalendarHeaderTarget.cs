@@ -10,10 +10,11 @@ namespace Yomori.Services;
 internal static class CalendarHeaderTarget
 {
     internal static (CalendarSlot? Slot, string Message) Choose(CalendarDocument doc, DateOnly today,
-        string? selectedId, Func<CalendarSlot, (int Ready, string Message)> preview)
+        string? selectedId, Func<CalendarSlot, (int Ready, string Message)> preview,
+        CalendarExecutionScope executionScope = CalendarExecutionScope.Date)
     {
-        var slots = doc.Resolve(today);
-        if (slots.Count == 0) return (null, "今天没有安排时段，未启动。");
+        var slots = doc.ResolveForExecution(today, executionScope);
+        if (slots.Count == 0) return (null, "所选编排没有安排时段，未启动。");
         var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (slots.Any(s => string.IsNullOrWhiteSpace(s.Id) || !ids.Add(s.Id.Trim())))
             return (null, "今天的时段 ID 缺失或重复，请先修正编排。");
@@ -39,6 +40,6 @@ internal static class CalendarHeaderTarget
             if (result.Ready > 0) return (slot, result.Message);
             firstReason ??= result.Message;
         }
-        return (null, "此安排没有可启动的通道。可在今天的编排中选择其他时段。\n" + firstReason);
+        return (null, "所选编排没有可启动的通道。请在对应编排中核对时段与通道。\n" + firstReason);
     }
 }

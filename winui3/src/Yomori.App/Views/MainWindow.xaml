@@ -100,7 +100,7 @@
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <!-- 通道/游戏范围快切下拉 -->
+                    <!-- 全页面统一的执行来源选择与实时画面入口 -->
                     <DropDownButton x:Name="CurrentChannelButton"
                                     Height="28"
                                     Padding="10,0,8,0"
@@ -109,8 +109,9 @@
                                     BorderThickness="0"
                                     FontSize="12.5"
                                     FontWeight="Medium"
-                                    ToolTipService.ToolTip="切换当前通道或直达实时画面">
-                        <TextBlock x:Name="CurrentChannelLabel" TextTrimming="CharacterEllipsis" />
+                                    ToolTipService.ToolTip="选择今日安排的执行模式（不切换页面），或查看实时画面"
+                                    AutomationProperties.Name="指定日期：选择今日安排的执行模式">
+                        <TextBlock x:Name="CurrentChannelLabel" Text="指定日期" TextTrimming="CharacterEllipsis" />
                         <DropDownButton.Flyout>
                             <Flyout x:Name="CurrentChannelFlyout"
                                     Opening="OnCurrentChannelFlyoutOpening"
@@ -123,11 +124,11 @@
                         </DropDownButton.Flyout>
                     </DropDownButton>
 
-                    <!-- 子页面迷你执行胶囊（主舞台空闲时隐藏，交给左下角 Collapse 巨型主按钮） -->
+                    <!-- 所有页面使用同一套今日安排与运行控制，首页正文独立保留 -->
                     <StackPanel x:Name="HeaderSubpageRunGroup" Grid.Column="1"
                                 Orientation="Horizontal"
                                 Spacing="4"
-                                Visibility="Collapsed"
+                                Visibility="Visible"
                                 VerticalAlignment="Center">
                         <Border Width="1" Height="14" Background="{ThemeResource YomoriSubtleDividerBrush}" VerticalAlignment="Center" />
 
@@ -137,10 +138,11 @@
                                 Padding="12,0"
                                 CornerRadius="14"
                                 Style="{StaticResource AccentButtonStyle}"
-                                Click="OnStartClicked">
+                                Click="OnStartClicked" AutomationProperties.Name="今日安排"
+                                ToolTipService.ToolTip="按「指定日期」启动今日日历任务">
                             <StackPanel Orientation="Horizontal" Spacing="5">
                                 <FontIcon Glyph="&#xE768;" FontSize="10" />
-                                <TextBlock x:Name="HeaderStartLabel" Text="开始" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                <TextBlock x:Name="HeaderStartLabel" Text="今日安排" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" />
                             </StackPanel>
                         </Button>
 

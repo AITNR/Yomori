@@ -26,8 +26,8 @@ public sealed partial class TasksPage
 
     internal async Task<bool> SaveScriptSettingsDraftAsync()
     {
-        if (_changingSettings) return false;
-        FlushTaskToggles();
+        if (LibraryBusy) return false;
+        if (!FlushScopeToggles() || !FlushTaskToggles()) return false;
         return CommitPendingFormEdits();
     }
 

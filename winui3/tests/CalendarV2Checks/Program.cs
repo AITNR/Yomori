@@ -1384,6 +1384,49 @@ var claimedAt = new DateTimeOffset(2026, 12, 28, 8, 0, 0, TimeSpan.FromHours(8))
     Check(Pick() is null, "显式休息日不得退回每日模板");
 }
 
+// Manual header execution sources are independent of the currently edited page.
+{
+    var day = new DateOnly(2026, 12, 26); // Saturday: w5
+    var doc = new CalendarDocument
+    {
+        Daily = new() { Slot("same-id", null, MakeQueue("zdh", "daily-task")) },
+        Week = new() { [5] = new() { Slot("same-id", null, MakeQueue("zdh", "week-task")) } },
+        Days = new() { ["2026-12-26"] = new() { Slot("same-id", null, MakeQueue("zdh", "date-task")) } },
+    };
+    CalendarSlot? Pick(CalendarExecutionScope scope, string? selection = null,
+        Func<CalendarSlot, (int Ready, string Message)>? preview = null) =>
+        CalendarHeaderTarget.Choose(doc, day, selection, preview ?? (_ => (1, "")), executionScope: scope).Slot;
+    static string? TaskAt(CalendarSlot? slot) => slot?.Queues[0].Entries[0].TaskId;
+
+    Check(TaskAt(Pick(CalendarExecutionScope.Date)) == "date-task", "指定日期使用当天有效规则");
+    Check(TaskAt(Pick(CalendarExecutionScope.Weekly)) == "week-task", "每周手动执行忽略指定日期覆盖");
+    Check(TaskAt(Pick(CalendarExecutionScope.Daily)) == "daily-task", "每日手动执行忽略指定日期和星期覆盖");
+    Check(TaskAt(doc.Resolve(day).Single()) == "date-task", "原自动与页面解析优先级不变");
+    foreach (var scope in new[] { CalendarExecutionScope.Date, CalendarExecutionScope.Weekly, CalendarExecutionScope.Daily })
+    {
+        var chosen = Pick(scope)!;
+        Check(TaskAt(chosen) == TaskAt(doc.ResolveForExecution(day, scope).Single()), $"模式 {scope} 的最终时段解析与预检一致");
+        chosen.Queues[0].Entries[0].Enabled = false;
+        Check(doc.ResolveForExecution(day, scope).Single().Queues[0].Entries[0].Enabled, $"模式 {scope} 解析不修改规则");
+    }
+    var claim = new CalendarRun { Day = "2026-12-26", SlotId = "same-id", ChannelId = "zdh" };
+    Check(Pick(CalendarExecutionScope.Daily, preview: s =>
+        (CalendarStore.IsOccupied(new[] { claim }, new CalendarRun { Day = claim.Day, SlotId = s.Id, ChannelId = "zdh" }) ? 0 : 1, "已派发")) is null,
+        "同一稳定时段与通道已派发时换执行来源也不能重发");
+    doc.Days["2026-12-26"].Clear();
+    Check(Pick(CalendarExecutionScope.Date) is null && TaskAt(Pick(CalendarExecutionScope.Weekly)) == "week-task",
+        "指定日期明确休息不继承；显式星期来源仍可使用");
+    doc.Week[5].Clear();
+    Check(Pick(CalendarExecutionScope.Weekly) is null && TaskAt(Pick(CalendarExecutionScope.Daily)) == "daily-task",
+        "星期明确休息不继承；每日来源独立");
+    doc.Week.Remove(5);
+    Check(TaskAt(Pick(CalendarExecutionScope.Weekly)) == "daily-task", "缺星期设置才继承每日");
+    doc.Days.Remove("2026-12-26");
+    Check(TaskAt(Pick(CalendarExecutionScope.Date)) == "daily-task", "缺日期设置仍按原日期继承链");
+    Check(Pick(CalendarExecutionScope.Weekly, "wrong-slot") is null, "选中来源未找到时段不回退其他来源");
+    Expect<ArgumentOutOfRangeException>(() => doc.ResolveForExecution(day, (CalendarExecutionScope)999), "未知执行来源拒绝解析");
+}
+
 // Fake connector / gateway readiness: no command may be authorized before the
 // handshake or after cancellation. The existing claim tests cover duplicate tokens.
 {
