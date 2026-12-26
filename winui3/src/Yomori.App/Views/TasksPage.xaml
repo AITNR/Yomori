@@ -1238,15 +1238,22 @@
                             </StackPanel>
                         </Expander>
 
-                        <Expander Header="预览画面卡关提醒（试用）"
+                        <Expander Header="任务卡死检测"
                                   HorizontalAlignment="Stretch"
                                   HorizontalContentAlignment="Stretch">
                             <StackPanel Spacing="8">
                                 <ToggleSwitch Header="在脚本运行中监测通道预览"
-                                              IsEnabled="{Binding CanConfigurePreviewStall}"
+                                              IsEnabled="{Binding CanEditStall}"
                                               IsOn="{Binding PreviewStallEnabled, Mode=TwoWay}"
                                               OnContent="开启" OffContent="关闭" />
-                                <TextBlock Text="支持主控中已打开并持续出帧的 mstscax 纹理、FreeRDP 内嵌与显存直传预览。每 5 秒观察一次，连续 60 秒变化很小才提醒。请让游戏占据该通道的大部分画面。预览不更新、关闭或任务暂停时不计时。不会打开预览、按键或重启。"
+                                <StackPanel Spacing="8">
+                                    <NumberBox Header="连续变化很小的时间（60–3600 秒）" IsEnabled="{Binding CanEditStallOptions}" SmallChange="1"
+                                               Value="{Binding PreviewStallSecondsInput, Mode=TwoWay}" SpinButtonPlacementMode="Compact" />
+                                    <TextBlock Text="{Binding PreviewStallThresholdHint}" Opacity="0.7" TextWrapping="Wrap" />
+                                    <ToggleSwitch Header="卡死时强制停止当前任务并继续下一项" IsEnabled="{Binding CanEditStallOptions}"
+                                                  IsOn="{Binding PreviewStallForceStop, Mode=TwoWay}" OnContent="开启" OffContent="仅提醒" />
+                                </StackPanel>
+                                <TextBlock Text="需要持续更新的通道预览。每 5 秒取样；请让游戏占据大部分画面，并将时长设得比正常等待更长。暂停、断线或无新帧不计时。自动处理只关当前脚本，确认退出才继续；代理太旧或画面归属不明时只提醒。时长有效范围 60–3600 秒，无效时只提醒。任务库中的设置跟随脚本应用到实际远程通道。"
                                            Opacity="0.7" TextWrapping="Wrap" />
                             </StackPanel>
                         </Expander>

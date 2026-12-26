@@ -30,6 +30,26 @@ internal static class PreviewStallChecks
         for (var ms = 0; ms <= 70_000; ms += 5_000)
             Require(still.Observe(Frame(start + ms)) == (ms == 60_000), "sixty seconds, once only");
 
+        var longer = new PreviewStallDetector(180);
+        for (var ms=0; ms <= 185_000; ms+=5_000)
+            Require(longer.Observe(Frame(start+ms)) == (ms == 180_000), "configured 180s threshold");
+        var boundary = Frame(start);
+        for (int y=0;y<16;y++) for (int x=0;x<16;x++) boundary.Luma[y*64+x]+=4;
+        Require(PreviewStallDetector.CountStable(Frame(start).Luma, boundary.Luma)==16, "inclusive 1024");
+        boundary.Luma[0]++;
+        Require(PreviewStallDetector.CountStable(Frame(start).Luma, boundary.Luma)==15, "1025 is unstable");
+        foreach (var moving in new[] {4,5})
+        {
+            var d = new PreviewStallDetector();
+            for (var ms=0;ms<=60_000;ms+=5_000)
+            {
+                var sample = Frame(start+ms);
+                if (ms!=0) for (var i=0;i<moving;i++)
+                    for (var y=0;y<16;y++) for (var x=0;x<16;x++)
+                        sample.Luma[(i/4*16+y)*64+i%4*16+x]=180;
+                Require(d.Observe(sample) == (moving==4 && ms==60_000), "four vs five moving tiles");
+            }
+        }
         var interrupted = new PreviewStallDetector();
         for (var ms = 0; ms < 60_000; ms += 5_000)
             Require(!interrupted.Observe(Frame(start + ms)), "no early alert");
@@ -37,6 +57,19 @@ internal static class PreviewStallChecks
         interrupted.Interrupt();
         for (var ms = 60_000; ms <= 120_000; ms += 5_000)
             Require(interrupted.Observe(Frame(start + ms)) == (ms == 120_000), "missing frame resets time");
+
+        foreach (var gap in new[]{8000,8001})
+        {
+            var d = new PreviewStallDetector();
+            for (var ms=0;ms<=55_000;ms+=5000) Require(!d.Observe(Frame(start+ms)), "gap setup");
+            Require(d.Observe(Frame(start+55_000+gap))==(gap==8000), "inclusive 8000ms continuity boundary");
+        }
+        var drift=new PreviewStallDetector();
+        for (var ms=0;ms<=120_000;ms+=5_000)
+            Require(!drift.Observe(Frame(start+ms,value:(byte)(40+ms/5000))),"slow drift is compared to the original baseline");
+        var changedAt55=new PreviewStallDetector();
+        for (var ms=0;ms<=115_000;ms+=5_000)
+            Require(changedAt55.Observe(Frame(start+ms,value:(byte)(ms<55_000?40:200)))==(ms==115_000),"scene change at 55 seconds resets accumulated time");
 
         var changedSource = new PreviewStallDetector();
         for (var ms = 0; ms <= 55_000; ms += 5_000)

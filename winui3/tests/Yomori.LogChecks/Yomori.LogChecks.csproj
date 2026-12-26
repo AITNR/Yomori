@@ -37,6 +37,7 @@
     <Compile Include="..\..\src\Yomori.App\Models\LogLabelMap.cs" Link="Production\Models\LogLabelMap.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\ExternalLogProjector.cs" Link="Production\Models\ExternalLogProjector.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\RdpModels.cs" Link="Production\Models\RdpModels.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\TaskStallGuard.cs" Link="Production\Models\TaskStallGuard.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\RdpChannel.cs" Link="Production\Models\RdpChannel.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\RdpChannelPaths.cs" Link="Production\Models\RdpChannelPaths.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LaunchPreset.cs;..\..\src\Yomori.App\Models\LaunchPresetResolver.cs;..\..\src\Yomori.App\Models\LauncherProfile.cs" />

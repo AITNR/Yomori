@@ -22,6 +22,7 @@
     <Compile Include="..\..\src\Yomori.App\Models\TaskCompatibilityGuard.cs" Link="Production\Models\TaskCompatibilityGuard.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\TaskTypeModels.cs" Link="Production\Models\TaskTypeModels.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\RdpModels.cs" Link="Production\Models\RdpModels.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\TaskStallGuard.cs" Link="Production\Models\TaskStallGuard.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\RdpChannel.cs" Link="Production\Models\RdpChannel.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\RdpClientStateMachine.cs" Link="Production\Models\RdpClientStateMachine.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\KeyboardToggleState.cs" Link="Production\Models\KeyboardToggleState.cs" />

@@ -47,6 +47,24 @@ var tests = new (string Name, Func<Task> Run)[]
     }),
     ("RunAsync concurrent callers share one task", TestRunAsyncIsIdempotent),
     ("Agent frame reads honor cancellation and preserve buffered frames", TestAgentFrameReadCancellation),
+    ("Unconfirmed stall keeps the channel open without contaminating the next command", () =>
+    {
+        var session=new RdpChannelSession(new RdpChannel(),new PollFailureGateway());
+        var now=DateTimeOffset.UtcNow;
+        const string id="123450000001";
+        session.Begin(id,3,now);
+        var ev=new RdpTaskEvent{Seq=1,Kind=RdpEventKinds.TaskDone,Index=2,Total=3,IsAbnormal=true,
+            TaskName="same-name",ElapsedSeconds=61,Message="任务失败：画面卡死，未确认脚本退出（01:01）"};
+        var st=new RdpStatus{CommandId=id,Phase="error",Progress=2,Total=3,UpdatedAt=now.ToString("O"),Events=[ev]};
+        session.Tick(st,now,30);session.Tick(st,now,30);
+        Assert(ev.Result.Code=="preview_stall_cleanup_unconfirmed" && session.PreserveStallSession && session.StallReasons.Count==1,
+            "A failed cleanup preserves the real session and records a single failure at index 2.");
+        ev.Kind=RdpEventKinds.Log;
+        Assert(ev.Result.Code!="preview_stall_cleanup_unconfirmed","Do not classify free log lines.");
+        session.Begin("123450000002",1,now);
+        Assert(!session.PreserveStallSession && session.StallReasons.Count==0,"A new command starts clean.");
+        return Task.CompletedTask;
+    }),
     ("Channel status survives a failed live-log drain and cleanup", TestChannelPollFailure),
     ("Run batch records failed startup and finishes once despite broken UI observers", TestRunBatchCompletion),
     ("Legacy concurrent-group tasks finish sequentially", TestLegacyConcurrentGroupSequential),

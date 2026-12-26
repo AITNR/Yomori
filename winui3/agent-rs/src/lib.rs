@@ -17,6 +17,7 @@ pub mod session;
 pub mod shot;
 pub mod single_instance;
 pub mod stats;
+pub mod stall;
 pub mod task;
 pub mod text;
 pub mod time;

@@ -340,6 +340,11 @@ public sealed partial class AgentSessionServer : IDisposable
                         case McpReplyFrame reply:
                             replied = session.PendingMcp.TryRemove(reply.Id, out var waiter) && waiter.TrySetResult(reply);
                             break;
+                        case TaskStallReplyFrame answer:
+                            if (session.StallReplies.TryGetValue(answer.RequestId, out var pending) &&
+                                pending.Frame.Id == answer.Id && pending.Frame.AttemptId == answer.AttemptId && pending.Frame.Index == answer.Index)
+                                pending.Reply.TrySetResult(answer.Result);
+                            break;
                         case AckFrame ack:
                             session.LastAck = ack;
                             break;
@@ -360,7 +365,7 @@ public sealed partial class AgentSessionServer : IDisposable
 
             switch (frame)
             {
-                case StatusFrame or LogFrame or StatsFrame or ShotFrame:
+                case StatusFrame or LogFrame or StatsFrame or ShotFrame or TaskStallReplyFrame:
                     break;
                 case McpReplyFrame mcpReply:
                     if (!replied) FailureLog.Write("agent-server.request-reply-unmatched", correlation: mcpReply.Id,
@@ -496,12 +501,38 @@ public sealed partial class AgentSessionServer : IDisposable
 
     private void CompleteRequests(AgentSession session)
     {
+        foreach (var pending in session.StallReplies.Values) pending.Reply.TrySetResult("unknown");
         foreach (var (id, _) in session.PendingMcp)
         {
             if (!session.PendingMcp.TryRemove(id, out var waiter)) continue;
             FailureLog.Write("agent-server.request-disconnected", correlation: id, code: session.Pid);
             waiter.TrySetResult(new McpReplyFrame { Id = id, Ok = false, Error = "会话代理连接已断开" });
         }
+    }
+
+    internal async Task<bool> ProbeTaskStallAsync(string generation)
+    {
+        if (_session is not { IsFresh: true } session || session.Generation != generation) return false;
+        if (session.SupportsTaskStall is { } known) return known;
+        var reply = await CallMcpAsync(generation, new McpCallFrame { Op = "task_stall_capabilities" },
+            TimeSpan.FromSeconds(3), CancellationToken.None).ConfigureAwait(false);
+        return (session.SupportsTaskStall = reply.Ok && reply.Data == "task_stall_v1" && IsCurrent(session)).Value;
+    }
+
+    internal async Task<string> RequestTaskStallAsync(string generation, TaskStallFailFrame frame, CancellationToken cancellation, Func<bool>? stillValid = null)
+    {
+        if (_session is not { IsFresh: true, SupportsTaskStall: true } s || s.Generation != generation) return "not_sent";
+        var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!s.StallReplies.TryAdd(frame.RequestId, (frame, tcs))) return "unknown";
+        try
+        {
+            if (!IsCurrent(s) || cancellation.IsCancellationRequested) return "not_sent";
+            if (!await s.SendAsync(frame, () => IsCurrent(s) && !cancellation.IsCancellationRequested && (stillValid?.Invoke() ?? true),
+                cancellation).ConfigureAwait(false)) return "not_sent";
+            return await tcs.Task.WaitAsync(TimeSpan.FromSeconds(3), cancellation).ConfigureAwait(false);
+        }
+        catch (Exception ex) { FailureLog.Write("agent-server.stall-delivery-uncertain", ex, frame.Id); return "unknown"; }
+        finally { s.StallReplies.TryRemove(frame.RequestId, out _); }
     }
 
     public bool SendStop(string id, bool emergency, bool stopScriptOnly = false)
@@ -1252,6 +1283,8 @@ public sealed partial class AgentSessionServer : IDisposable
         public int WindowInputStopEpoch;
         public int WindowVideoStopEpoch;
         public AgentFrameReader Reader { get; }
+        public bool? SupportsTaskStall;
+        public ConcurrentDictionary<string, (TaskStallFailFrame Frame, TaskCompletionSource<string> Reply)> StallReplies { get; } = new();
         public ConcurrentDictionary<string, TaskCompletionSource<McpReplyFrame>> PendingMcp { get; } = new(StringComparer.Ordinal);
         public string Version { get; }
         public string Implementation { get; }

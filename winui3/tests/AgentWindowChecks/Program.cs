@@ -269,6 +269,10 @@ try
     using var legacy = await Connect();
     var legacyGeneration = server.CurrentGeneration;
     Require(legacyGeneration is not null, "Old agent must remain connected for ordinary commands");
+    var oldProbe=server.ProbeTaskStallAsync(legacyGeneration!);
+    legacy.Reply(legacy.Expect("task_stall_capabilities"),false,"","unknown op");
+    Require(!await oldProbe && !await server.ProbeTaskStallAsync(legacyGeneration!),"Unsupported agents are reminder-only");
+    Require(!AgentProtocol.Serialize(new CommandFrame()).Contains("stallGuards"),"Legacy wire command gained a guard");
     var absent = server.CaptureWindowAsync(processExe, deadline.Token);
     var capabilities = legacy.Expect("window_capabilities");
     Require(capabilities.ProcessExe is null, "Capability probe must use the old wire shape");
@@ -579,6 +583,18 @@ try
     Require((await desktop).Data == "desktop", "Legacy desktop calls must still work");
 
     using var first = await Connect();
+    var stallGen=server.CurrentGeneration!;
+    var modernProbe=server.ProbeTaskStallAsync(stallGen);
+    first.Reply(first.Expect("task_stall_capabilities"),true,"task_stall_v1");
+    Require(await modernProbe,"Fresh session must probe independently");
+    var stallFrame=new TaskStallFailFrame { Id="stall-test", Index=2, RequestId=Guid.NewGuid().ToString("N"),
+        AttemptId="second-item",Ticket="single-use",ObservedMs=60000,StableTiles=13 };
+    Require(await server.RequestTaskStallAsync(legacyGeneration!,stallFrame,deadline.Token)=="not_sent","Stale generation may not write");
+    var stallPending=server.RequestTaskStallAsync(stallGen,stallFrame,deadline.Token);
+    Require(first.Read() is TaskStallFailFrame { Index:2,StableTiles:13,ObservedMs:60000 },"Expected scoped fail frame");
+    first.Write(new TaskStallReplyFrame{ Id=stallFrame.Id,Index=1,AttemptId=stallFrame.AttemptId,RequestId=stallFrame.RequestId,Result="accepted"});
+    first.Write(new TaskStallReplyFrame{ Id=stallFrame.Id,Index=2,AttemptId=stallFrame.AttemptId,RequestId=stallFrame.RequestId,Result="pending"});
+    Require(await stallPending=="pending","Mismatched item reply must not settle the request");
     var originalGeneration = server.CurrentGeneration ?? throw new InvalidOperationException("Missing authenticated session");
     first.Write(new StatusFrame { Id = "round6-check", Phase = "stopped", TerminalOutcome = "cancelled",
         SourceGeneration = "client-cannot-assert-generation" });

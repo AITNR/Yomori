@@ -17,6 +17,14 @@ internal sealed class PreviewStallDetector
     internal const int Side = Grid * Tile;
     private const int MaxGapMs = 8_000;
 
+    private readonly int _durationMs;
+    internal long ObservedMs { get; private set; }
+    internal int StableTiles { get; private set; }
+    internal PreviewStallDetector(int seconds = 60)
+    {
+        if (seconds is < 60 or > 3600) throw new ArgumentOutOfRangeException(nameof(seconds));
+        _durationMs = seconds * 1000;
+    }
     private PreviewStallSample? _baseline;
     private PreviewStallSample? _alerted;
     private long _lastMs;
@@ -76,18 +84,18 @@ internal sealed class PreviewStallDetector
             return false;
         }
 
-        if (_alerted is { } alerted && (!SamePictureSource(alerted, next) || !MostlyStatic(alerted.Luma, next.Luma)))
+        if (_alerted is { } alerted && (!SamePictureSource(alerted, next) || CountStable(alerted.Luma, next.Luma) < 12))
             _alerted = null;
 
         var continuous = _lastMs != 0 && next.SourceMs - _lastMs <= MaxGapMs;
         _lastMs = next.SourceMs;
         if (!continuous || _baseline is not { } baseline ||
-            !SamePictureSource(baseline, next) || !MostlyStatic(baseline.Luma, next.Luma))
+            !SamePictureSource(baseline, next) || (StableTiles = CountStable(baseline.Luma, next.Luma)) < 12)
         {
             _baseline = next;
             return false;
         }
-        if (_alerted is not null || next.SourceMs - baseline.SourceMs < DurationMs) return false;
+        if (_alerted is not null || (ObservedMs = next.SourceMs - baseline.SourceMs) < _durationMs) return false;
         _alerted = next;
         return true;
     }
@@ -97,7 +105,7 @@ internal sealed class PreviewStallDetector
     private static bool SamePictureSource(PreviewStallSample a, PreviewStallSample b) =>
         a.Revision == b.Revision && a.Width == b.Width && a.Height == b.Height;
 
-    private static bool MostlyStatic(byte[] a, byte[] b)
+    internal static int CountStable(byte[] a, byte[] b)
     {
         var stableTiles = 0;
         for (var gy = 0; gy < Grid; gy++)
@@ -112,6 +120,6 @@ internal sealed class PreviewStallDetector
             }
             if (difference <= 4 * Tile * Tile) stableTiles++;
         }
-        return stableTiles >= 12;
+        return stableTiles;
     }
 }

@@ -154,6 +154,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             NotifyOnTaskDone = false,
             NotifyOnAllDone = false,
             IncludeStatsRuns = true,
+            StallGuards = command.StallGuards,
         };
         foreach (var task in command.Tasks)
         {

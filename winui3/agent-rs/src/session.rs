@@ -122,6 +122,7 @@ struct Shared {
     last_command: Mutex<(String, String)>,
     stop: Mutex<Option<(String, Arc<StopFlag>)>>,
     runner: Mutex<Option<std::sync::Weak<Runner>>>,
+    stalled: Mutex<Option<Arc<Runner>>>,
     busy: AtomicBool,
     /// 统计跨轮累计，所以要活到进程退出，不能每轮新建。
     stats: Arc<StatsRecorder>,
@@ -209,7 +210,7 @@ pub fn run(config: SessionConfig, log: AgentLog) -> ! {
         log: Arc::clone(&log),
         last_command: Mutex::new((String::new(), String::new())),
         stop: Mutex::new(None),
-        runner: Mutex::new(None),
+        runner: Mutex::new(None), stalled: Mutex::new(None),
         busy: AtomicBool::new(false),
         last_status: Arc::new(Mutex::new(None)),
         output: Arc::new(SessionOutput::default()),
@@ -874,6 +875,15 @@ fn read_loop<R: std::io::Read>(
     heartbeat: Duration,
     video_sources: Arc<video::Sources>,
 ) -> Result<String, String> {
+    struct RevokeUnclaimedOnDisconnect<'a>(&'a Shared,String);
+    impl Drop for RevokeUnclaimedOnDisconnect<'_> {
+        fn drop(&mut self) {
+            let active=self.0.runner.lock().ok().and_then(|r|r.as_ref().and_then(std::sync::Weak::upgrade));
+            if let Some(r)=active {r.stall_disconnect(&self.1);}
+        }
+    }
+    let stall_generation = crate::stall::token();
+    let _revoke_unclaimed=RevokeUnclaimedOnDisconnect(shared,stall_generation.clone());
     let owner = Arc::clone(shared);
     let mut videos = video::Workers::new(video_sources.clone(), Arc::new(move |epoch, observe| {
         if owner.recovery.lock().unwrap().as_ref().is_some_and(|(_, until)| *until > Instant::now()) { return false; }
@@ -911,7 +921,7 @@ fn read_loop<R: std::io::Read>(
             }
             Frame::Command { id, tasks, shutdown_after_done, shutdown_delay_seconds,
                 enable_timeout_screenshot, enable_log_error_screenshot, enable_model_log_error_screenshot,
-                pre_wait_done_for_order, include_stats_runs, .. } => {
+                pre_wait_done_for_order, include_stats_runs, stall_guards, .. } => {
                 if let Some(index) = task::legacy_mas_task_index(&tasks) {
                     shared.log.trace("agent_mas_command_rejected", &id, index as i32 + 1, 0, 0);
                     shared.log.line("收到旧版 MAS 任务指令：当前版本已移除该执行方式，已拒绝整批任务，不启动任何脚本。");
@@ -936,7 +946,13 @@ fn read_loop<R: std::io::Read>(
                 start_command(shared, tx, config, id, tasks,
                     shutdown_after_done, shutdown_delay_seconds,
                     enable_timeout_screenshot, enable_log_error_screenshot, enable_model_log_error_screenshot,
-                    pre_wait_done_for_order, include_stats_runs);
+                    pre_wait_done_for_order, include_stats_runs, stall_guards, stall_generation.clone());
+            }
+            Frame::TaskStallFail {id,request_id,index,attempt_id,ticket,observed_ms,stable_tiles} => {
+                let runner=shared.runner.lock().ok().and_then(|r|r.as_ref().and_then(std::sync::Weak::upgrade));
+                let result=runner.map_or("already_finished",|r|r.stall_enqueue(&id,&stall_generation,crate::stall::Request{
+                    id:request_id.clone(),attempt:attempt_id.clone(),index,ticket,observed:observed_ms,stable:stable_tiles}));
+                send_frame(tx,Frame::TaskStallReply{id,request_id,index,attempt_id,result:result.into()},"发送卡死请求回执")?;
             }
             Frame::Stop { id, emergency, stop_script_only } => {
                 let flag = command_control(shared, &id);
@@ -952,6 +968,9 @@ fn read_loop<R: std::io::Read>(
             Frame::SetPaused { id, paused } => {
                 if let Some(flag) = command_control(shared, &id) {
                     flag.set_paused(paused);
+                    if paused {if let Some(r)=shared.runner.lock().ok().and_then(|s|s.as_ref().and_then(std::sync::Weak::upgrade)){
+                        r.stall_invalidate(&id);
+                    }}
                 } else {
                     shared.log.trace("agent_control_unavailable", &id, 0, 2, 0);
                 }
@@ -976,6 +995,14 @@ fn read_loop<R: std::io::Read>(
                 delta, scancode, extended, hold_ms, button, key, text,
                 process_exe, window_input, after_input_sequence, frame_timing, diagnostics, exclude_cursor,
             } => {
+                if matches!(op.as_str(),"task_stall_capabilities"|"task_stall_target"|"task_stall_confirm"){
+                    let data=if op=="task_stall_capabilities" {Some("task_stall_v1".into())} else {
+                        let runner=shared.runner.lock().ok().and_then(|r|r.as_ref().and_then(std::sync::Weak::upgrade));
+                        runner.and_then(|r|r.stall_query(&key,&stall_generation,&op,&text))
+                    };
+                    let reply=match data{Some(v)=>desktop::reply_data(id,v),None=>desktop::fail_reply(&id,"STALL_TARGET_UNAVAILABLE")};
+                    send_mcp_reply(tx,reply,&shared.log,"发送当前任务卡死检测状态")?;continue;
+                }
                 let normalized = op.trim().to_ascii_lowercase();
                 let video = matches!(normalized.as_str(), "gpu_video_info" | "gpu_video_read" | "gpu_video_stop" | "gpu_video_release" | "gpu_video_start_v1");
                 let requires_window = video || normalized == "window_video_activate_v1" || matches!(normalized.as_str(), "windows_list" | "window_v2_action" | "sky_window_check_v1" | "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "window_activate" | "gpu_window_info" | "gpu_window_read");
@@ -1102,9 +1129,19 @@ fn start_command(
     enable_model_log_error_screenshot: bool,
     pre_wait_done_for_order: i32,
     include_stats_runs: bool,
+    stall_guards:Vec<crate::stall::Guard>,
+    stall_generation:String,
 ) {
     let began = std::time::Instant::now();
     shared.log.trace("agent_receive", &id, 0, tasks.len() as i64, 0);
+    let blocked=shared.stalled.lock().map_or(true,|mut slot|{
+        if slot.as_ref().is_some_and(|r|r.has_stall_barrier()){true} else{*slot=None;false}
+    });
+    if blocked {
+        shared.log.line("前一任务未确认退出：请先检查并关闭残留脚本；若仍无法核验，请在确认清理后重启本通道代理。此通道拒绝新任务，不影响其他通道。");
+        if let Err(error)=send_frame(tx,Frame::Ack{id,ok:false},"发送残留脚本拒绝回执"){shared.log.diagnostic(&error);}
+        return;
+    }
     if shared.busy.swap(true, Ordering::SeqCst) {
         shared.log.trace("agent_reject", &id, 0, 1, began.elapsed().as_millis() as u64);
         // 同一时刻只跑一轮：主控有开跑闸门，正常不会撞上。
@@ -1150,7 +1187,7 @@ fn start_command(
             enable_log_error_screenshot,
             enable_model_log_error_screenshot,
             pre_wait_done_for_order,
-            include_stats_runs,
+            include_stats_runs, stall_guards, stall_generation,
         },
         Arc::clone(&shared.output),
         Arc::clone(&shared.log),
@@ -1181,6 +1218,9 @@ fn start_command(
             return;
         }
         let summary = runner.run(specs);
+        if runner.has_stall_barrier(){
+            if let Ok(mut blocked)=shared_for_task.stalled.lock(){*blocked=Some(runner.clone());}
+        }
 
         let phase = match (summary.stopped, summary.had_error) {
             (true, _) => "stopped",

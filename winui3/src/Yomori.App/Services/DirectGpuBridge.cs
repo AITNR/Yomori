@@ -1115,7 +1115,9 @@ public sealed class DirectGpuBridge : IDisposable
         {
             _warmupVerified = true;
             Volatile.Write(ref _statusMessage, "显存直传已就绪");
-            _log?.Invoke($"[direct-gpu] Composition Swapchain 直呈已启用（非黑采样={nonBlack}/16，主控无 BackBuffer CopyResource）。");
+            _log?.Invoke($"[direct-gpu] Composition Swapchain 直呈已启用（非黑采样={nonBlack}/16，主控无 BackBuffer CopyResource，" +
+                $"纹理代际={_gpuSharedGeneration}，d3d_flags_requested=0x{(uint)renderer.RequestedDeviceFlags:X2}，" +
+                $"d3d_flags_actual=0x{(uint)renderer.ActualDeviceFlags:X2}）。");
         }
         presented = true;
         if (!Volatile.Read(ref _suppressed) && EffectiveSuppressAllowed && _client.SetSuppressOutput(true))

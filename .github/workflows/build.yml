@@ -435,7 +435,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or -not ($videoTests -match 'test result: ok\. [1-9][0-9]* passed')) { throw '只读窗口连续视频回归失败或未执行' }
           cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::video::publisher::tests | Tee-Object -Variable publisherTests
           if ($LASTEXITCODE -ne 0 -or -not ($publisherTests -match 'test result: ok\. [1-9][0-9]* passed')) { throw '窗口视频发布器回归失败或未执行' }
-          foreach ($filter in @('window_capture::video::foreground::tests', 'window_capture::activation::tests', 'window_capture::selection::destruction_retires_even_reused_handles', 'window_input::tests::foreground_retires_fences_but_stop_and_disconnect_also_revoke_video')) {
+          foreach ($filter in @('stall::tests', 'proc::stall_job::tests', 'window_capture::video::foreground::tests', 'window_capture::activation::tests', 'window_capture::selection::destruction_retires_even_reused_handles', 'window_input::tests::foreground_retires_fences_but_stop_and_disconnect_also_revoke_video')) {
             cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib $filter | Tee-Object -Variable focusTests
             if ($LASTEXITCODE -ne 0 -or -not ($focusTests -match 'test result: ok\. [1-9][0-9]* passed')) { throw "窗口激活保流回归失败或未执行：$filter" }
           }
@@ -558,6 +558,12 @@ jobs:
             throw ("Rust 代理子系统 = $subsystem（期望 2 窗口子系统）—— 目标账户桌面会挂一个黑色终端")
           }
           Write-Host 'Rust 代理子系统 = 2（窗口，不会弹控制台）'
+
+          # Real agent in an isolated temporary identity. Script 3 must acquire script 2's
+          # exclusive file lock: a pending receipt by itself cannot pass this smoke test.
+          python -X utf8 winui3/tests/conditional_queue_wire_smoke.py $exe (Join-Path $env:RUNNER_TEMP 'yomori-stall-evidence.json') --stall
+          if ($LASTEXITCODE -ne 0) { throw '隔离账户三项脚本自动续跑验收失败' }
+          Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'yomori-stall-evidence.json') -Raw
 
       - name: 确认各组件的调试符号齐全
         shell: pwsh

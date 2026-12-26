@@ -1,6 +1,7 @@
 """Run the compiled Rust process on ephemeral loopback with a new synthetic identity.
 
-Only fixed wait tasks. Never uses production keys, accounts, ports, game scripts or input.
+Fixed waits by default. --stall uses only temporary self-authored scripts on a disposable Windows runner.
+Never uses production keys, accounts, ports, game scripts or desktop input.
 This is Rust wire evidence, not WinUI or three-component acceptance.
 """
 import argparse
@@ -15,11 +16,12 @@ import socket
 import subprocess
 import tempfile
 import threading
+import sys
 import time
 from pathlib import Path
 
 
-def run(exe):
+def run(exe, stall=False):
     evidence = {"test_scope": "rust_binary_loopback_tcp_current_windows_session",
                 "agent_sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
                 "cases": []}
@@ -32,6 +34,7 @@ def run(exe):
         keyfile.write_bytes(base64.b64encode(key))
         env = {**os.environ, "PROGRAMDATA": str(root), "USERNAME": identity}
         env.pop("YOMORI_AGENT_INTEGRITY", None)
+        env["AUTO_DAILY_PYTHON"] = sys.executable
         server.bind(("127.0.0.1", 0))
         server.listen(1)
         server.settimeout(8)
@@ -106,6 +109,12 @@ def run(exe):
                         assert any(e["Kind"] == "finished" for e in frame["events"])
                         evidence["cases"].append({"case": outcome, "phase": phase, "finished_on_same_frame": True})
 
+                    if stall:
+                        # A script pins a byte-range lock until exit. The third checks that exact resource,
+                        # not a name or PID. No process lookup, credential reuse, screenshots or user input.
+                        stall_round(root, send, until, ack, evidence)
+                        return evidence
+
                     command("0f0000000001", 8)
                     assert ack("0f0000000001") is True
                     command("0f0000000002", 1)
@@ -153,12 +162,63 @@ def run(exe):
     return evidence
 
 
+def stall_round(root, send, until, ack, evidence):
+    cmd = "0f0000000051"
+    def mcp(op, key="", text=""):
+        rid = secrets.token_hex(8)
+        send(type="mcp_call", id=rid, op=op, key=key, text=text)
+        return until(lambda f: f["type"]=="mcp_reply" and f.get("id")==rid)
+    assert mcp("task_stall_capabilities")["data"] == "task_stall_v1"
+    lock = root / "owned.lock"
+    lock.write_bytes(b"x")
+    def script(name, source, order):
+        path = root / (name+".py")
+        path.write_text(source,encoding="utf8")
+        return dict(task_kind="script",enabled=True,order=order,name=name,
+                    script_path=str(path),wait_mode="direct_process",timeout_minutes=3)
+    lock_code = "import msvcrt,time,pathlib\nf=open("+repr(str(lock))+",'r+b')\nmsvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)\n"
+    def mark(name):
+        return "pathlib.Path("+repr(str(root/name))+").write_text('ok')\n"
+    tasks=[script("first","import pathlib,time\n"+mark("one.ok")+"time.sleep(3)",1),
+           script("second",lock_code+mark("two.ready")+"time.sleep(125)",2),
+           script("third",lock_code+mark("three.verified")+"time.sleep(3)",3)]
+    send(type="command",id=cmd,tasks=tasks,stallGuards=[dict(index=2,seconds=60)],
+         includeStatsRuns=True,shutdownAfterDone=False,enableTimeoutScreenshot=False,
+         enableLogErrorScreenshot=False,notifyOnTaskDone=False,notifyOnAllDone=False)
+    assert ack(cmd)
+    until(lambda f:f["type"]=="status" and f.get("id")==cmd and f.get("progress")==2
+          and f.get("elapsedSeconds",0)>=61,timeout=93)
+    assert (root/"one.ok").exists() and (root/"two.ready").exists() and not (root/"three.verified").exists()
+    target=mcp("task_stall_target",cmd,"2")
+    state=json.loads(target["data"]); assert state["state"]=="ready" and state["index"]==2
+    attempt=state["attemptId"]
+    reply=mcp("task_stall_confirm",cmd,json.dumps(dict(index=2,attemptId=attempt)))
+    ticket=json.loads(reply["data"])["ticket"]
+    rid=secrets.token_hex(16)
+    send(type="task_stall_fail",id=cmd,index=2,attemptId=attempt,requestId=rid,ticket=ticket,
+         observedMs=61000,stableTiles=13)
+    receipt=until(lambda f:f["type"]=="task_stall_reply" and f["requestId"]==rid)
+    assert receipt["result"]=="pending" and receipt["index"]==2
+    final=until(lambda f:f["type"]=="status" and f.get("id")==cmd and f.get("phase") in ("done","error","stopped"),timeout=25)
+    results=[e for e in final["events"] if e["Kind"]=="task_done"]
+    assert final["phase"]=="error" and [(e["Index"],e["IsAbnormal"]) for e in results]==[(1,False),(2,True),(3,False)],results
+    assert "任务失败：画面卡死，已停止当前脚本" in results[1]["Message"]
+    assert (root/"three.verified").exists()
+    stats=until(lambda f:f["type"]=="stats" and f.get("id")==cmd)
+    failures=[r for r in stats["runs"] if r.get("TaskIndex")==2]
+    assert len(failures)==1 and failures[0]["StallStableTiles"]==13 and failures[0]["StallThresholdSeconds"]==60
+    evidence["cases"].append({"case":"isolated_three_script_stall","results":["success","stall_failure","success"],
+                              "third_verified_second_released_lock":True,"synthetic_visual_evidence":True})
+    print("PASS actual agent: three isolated scripts, one stall failure, next script verifies exclusive lock released")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("agent", type=Path)
     parser.add_argument("evidence", type=Path)
+    parser.add_argument("--stall",action="store_true")
     args = parser.parse_args()
-    result = run(args.agent.resolve(strict=True))
+    result = run(args.agent.resolve(strict=True),args.stall)
     with args.evidence.open("x", encoding="utf8") as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
         f.write("\n")

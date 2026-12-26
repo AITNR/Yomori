@@ -79,6 +79,7 @@ struct RawRecord {
     elapsed_seconds: i64,
     status: String,
     wait_mode: String,
+    stall: Option<(i32,u64,u64,u8)>,
 }
 
 pub struct StatsRecorder {
@@ -103,8 +104,15 @@ impl StatsRecorder {
     /// 记一次任务耗时。`status` 是收尾文案（"正常结束，退出码：0" / "超时处理" 等），
     /// `wait_mode` 只对脚本任务有意义（等待任务传空串，与 C# 一致）。
     pub fn add(&self, command: &str, name: &str, elapsed_seconds: i64, status: &str, wait_mode: &str) {
+        self.add_record(command,name,elapsed_seconds,status,wait_mode,None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_stall(&self,command:&str,name:&str,elapsed:i64,status:&str,wait:&str,index:i32,observed:u64,seconds:u64,tiles:u8){
+        self.add_record(command,name,elapsed,status,wait,Some((index,observed,seconds,tiles)))
+    }
+    fn add_record(&self,command:&str,name:&str,elapsed_seconds:i64,status:&str,wait_mode:&str,stall:Option<(i32,u64,u64,u8)>){
         match self.records.lock() {
-            Ok(mut list) => list.push(RawRecord {
+            Ok(mut list) => list.push(RawRecord { stall,
                 name: name.trim().to_string(),
                 time: time::now_date_time(),
                 elapsed_seconds: elapsed_seconds.max(0),
@@ -142,13 +150,17 @@ impl StatsRecorder {
                 self.log.trace("agent_stats_round_overflow", command, (index + 1) as i32, 0, 0);
                 complete = false;
             }
-            runs.push(serde_json::json!({
+            let mut run=serde_json::json!({
                 "TaskName": key,
                 "Time": record.time,
                 "ElapsedSeconds": record.elapsed_seconds,
                 "Status": record.status,
                 "WaitMode": record.wait_mode,
-            }));
+            });
+            if let Some((i,ms,s,tiles))=record.stall{
+                run["TaskIndex"]=i.into();run["StallObservedMs"]=ms.into();run["StallThresholdSeconds"]=s.into();run["StallStableTiles"]=tiles.into();
+            }
+            runs.push(run);
         }
 
         let history = if complete {

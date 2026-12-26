@@ -151,6 +151,8 @@ public sealed class RdpChannelSession
     public string LiveLogStatusText { get; private set; } = "等待本轮日志。";
 
     /// <summary>当前下发指令的 Id —— 用于校验桥里的 status.json 是不是本指令写的。</summary>
+    internal List<string> StallReasons { get; } = new();
+    internal bool PreserveStallSession { get; private set; }
     public string? CommandId { get; private set; }
 
     /// <summary>下发当前指令的时刻 —— 启动宽限期从这里起算。</summary>
@@ -242,6 +244,8 @@ public sealed class RdpChannelSession
     {
         _invalidChannelEvents.End();
         CommandId = commandId;
+        StallReasons.Clear();
+        PreserveStallSession=false;
         CaptureModelErrors = captureModelErrors;
         IssuedAt = now;
         Total = total;
@@ -623,6 +627,9 @@ public sealed class RdpChannelSession
             LastCandidates = new List<RdpCandidateProcess>(status.CandidateProcesses);
         }
 
+        // The final typed state is also retained on reconnect if the early task_done window was missed.
+        if (status.Phase=="error" && status.CommandId==CommandId &&
+            status.StatusText=="画面卡死，未确认脚本退出；后续任务未启动，请先检查残留脚本。") PreserveStallSession=true;
         var invalidEvents = status.Events is null ? 1 : 0;
         foreach (var ev in status.Events ?? [])
         {
@@ -645,6 +652,11 @@ public sealed class RdpChannelSession
             }
 
             tick.NewEvents.Add(ev);
+            if (ev.Kind==RdpEventKinds.TaskDone && ev.Result.Code is "preview_stall" or "preview_stall_cleanup_unconfirmed")
+            {
+                PreserveStallSession |= ev.Result.Code=="preview_stall_cleanup_unconfirmed";
+                if (!StallReasons.Contains(ev.Headline)) StallReasons.Add(ev.Headline);
+            }
 
             // 只【记录】、不在这里收尾 —— 收尾统一由调用方在循环外做一次，
             // 否则中途停轮询后同一次调用还会继续走到后面的判定，容易重复触发。

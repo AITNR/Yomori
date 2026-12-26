@@ -1,6 +1,7 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using Yomori.Helpers;
 
@@ -317,7 +318,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
                 OnPropertyChanged(nameof(HasKindTag));
                 OnPropertyChanged(nameof(RowSummary));
                 OnPropertyChanged(nameof(IsScriptTask));
-                OnPropertyChanged(nameof(CanConfigurePreviewStall));
+                { OnPropertyChanged(nameof(CanConfigurePreviewStall)); OnPropertyChanged(nameof(CanEditStall)); OnPropertyChanged(nameof(CanEditStallOptions)); }
                 OnPropertyChanged(nameof(BadgeText));
                 OnPropertyChanged(nameof(IsWaitTask));
                 OnPropertyChanged(nameof(IsFinishTask));
@@ -494,7 +495,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         set
         {
             if (SetProperty(ref _waitMode, WaitModes.Normalize(value)))
-                OnPropertyChanged(nameof(CanConfigurePreviewStall));
+                { OnPropertyChanged(nameof(CanConfigurePreviewStall)); OnPropertyChanged(nameof(CanEditStall)); OnPropertyChanged(nameof(CanEditStallOptions)); }
         }
     }
 
@@ -534,7 +535,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         set
         {
             if (SetProperty(ref _channelId, (value ?? string.Empty).Trim()))
-                OnPropertyChanged(nameof(CanConfigurePreviewStall));
+                { OnPropertyChanged(nameof(CanConfigurePreviewStall)); OnPropertyChanged(nameof(CanEditStall)); OnPropertyChanged(nameof(CanEditStallOptions)); }
         }
     }
 
@@ -575,9 +576,38 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     public bool PreviewStallEnabled
     {
         get => _previewStallEnabled;
-        set => SetProperty(ref _previewStallEnabled, value);
+        set { if (SetProperty(ref _previewStallEnabled,value)) OnPropertyChanged(nameof(CanEditStallOptions)); }
     }
 
+    private bool _previewStallForceStop;
+    private int? _previewStallSeconds;
+    [JsonPropertyName("preview_stall_force_stop"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool PreviewStallForceStop { get => _previewStallForceStop; set => SetProperty(ref _previewStallForceStop, value); }
+    // Preserve invalid values rather than silently shortening a destructive timer.
+    [JsonConverter(typeof(StallSecondsConverter))]
+    [JsonPropertyName("preview_stall_seconds"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? PreviewStallSeconds
+    {
+        get => _previewStallSeconds;
+        set
+        {
+            if (!SetProperty(ref _previewStallSeconds,value)) return;
+            OnPropertyChanged(nameof(PreviewStallSecondsInput));
+            OnPropertyChanged(nameof(PreviewStallThresholdHint));
+        }
+    }
+    [JsonIgnore] public string PreviewStallThresholdHint => PreviewStallSeconds is < 60 or > 3600
+        ? "时间无效，本次只提醒。请输入 60–3600 的整数，再保存。"
+        : "正常等待时间较长的脚本，请将阈值设得比正常等待更长。";
+    [JsonIgnore] public double PreviewStallSecondsInput
+    {
+        get => PreviewStallSeconds ?? 60;
+        set => PreviewStallSeconds = double.IsFinite(value) && value == Math.Truncate(value) &&
+            value >= int.MinValue && value <= int.MaxValue ? (int)value : -1;
+    }
+    [JsonIgnore] public bool StallLibraryEditor { get; set; }
+    [JsonIgnore] public bool CanEditStallOptions => CanEditStall && PreviewStallEnabled;
+    [JsonIgnore] public bool CanEditStall => CanConfigurePreviewStall || (StallLibraryEditor && IsScriptTask && WaitMode != WaitModes.FireAndContinue);
     [JsonIgnore]
     public bool CanConfigurePreviewStall => IsScriptTask && ChannelId.Length > 0 && WaitMode != WaitModes.FireAndContinue;
 
@@ -1034,4 +1064,21 @@ public sealed class TaskConfig : ObservableObject, ICloneable
         WaitSeconds = 30,
         WaitTiming = WaitTimings.AfterConnect,
     };
+}
+
+// A malformed legacy/plugin value disables destructive behavior without dropping the whole task.
+public sealed class StallSecondsConverter : JsonConverter<int?>
+{
+    public override int? Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Null) return null;
+        if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out var seconds)) return seconds;
+        reader.Skip();
+        return -1;
+    }
+    public override void Write(Utf8JsonWriter writer, int? value, JsonSerializerOptions options)
+    {
+        if (value.HasValue) writer.WriteNumberValue(value.Value);
+        else writer.WriteNullValue();
+    }
 }
