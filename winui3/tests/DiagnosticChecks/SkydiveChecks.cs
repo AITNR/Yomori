@@ -1,0 +1,277 @@
+using System.Net;
+using System.Text.Json;
+using Yomori.Services;
+
+internal static class SkydiveChecks
+{
+    private const string Audio = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=inactive\r\n";
+    private const string Sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\na=sendonly\r\n" +
+        Audio + "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+    private static readonly string Accepted = Sdp.Replace("a=sendonly", "a=recvonly");
+    private static void Require(bool valid) { if (!valid) throw new InvalidOperationException("Invalid Skydive contract"); }
+    private const string Sentinel = "private-sentinel";
+    private static string Token(string workspace = "workspace", int minutes = 60)
+    {
+        var claims = new Dictionary<string, object> { ["exp"] = DateTimeOffset.UtcNow.AddMinutes(minutes).ToUnixTimeSeconds(),
+            ["https://api.openai.com/auth"] = new { chatgpt_account_id = workspace, chatgpt_user_id = "user" } };
+        return "fake." + Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(claims)).TrimEnd('=').Replace('+', '-').Replace('/', '_') + ".test";
+    }
+    private sealed class Fake : HttpMessageHandler
+    {
+        public int Posts;
+        public HttpStatusCode Status = HttpStatusCode.OK;
+        public string? Raw;
+        public string Answer = Accepted, Model = "sd-fast";
+        public bool WithTask;
+        public Func<HttpResponseMessage>? Respond;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken token)
+        {
+            Require(req.Headers.Authorization?.Scheme == "Bearer" && req.Headers.GetValues("ChatGPT-Account-Id").Single() == "workspace");
+            Require(req.Method == HttpMethod.Post && req.RequestUri!.AbsoluteUri == "https://chatgpt.com/realtime/sd");
+            ++Posts;
+            var body = await req.Content!.ReadAsStringAsync(token);
+            using var doc = JsonDocument.Parse(body);
+            var session = doc.RootElement.GetProperty("session");
+            var input = session.GetProperty("input");
+            Require(input.GetArrayLength() == (WithTask ? 1 : 0));
+            if (WithTask) Require(input[0].GetProperty("content")[0].GetProperty("text").GetString() == Sentinel);
+            else Require(!body.Contains(Sentinel));
+            var transport = doc.RootElement.GetProperty("transport");
+            Require(transport.GetProperty("sdp").GetString() == Sdp);
+            Require(session.GetProperty("type").GetString() == "skydive" && session.GetProperty("model").GetString() == "sd-fast" &&
+                session.GetProperty("computer").GetProperty("reasoning_effort").GetString() == "low" && session.GetProperty("frame_telemetry").GetBoolean() &&
+                transport.GetProperty("dcid").GetInt32() == 0 && transport.GetProperty("instant_connect").GetBoolean() && !body.Contains("fake."));
+            if (Respond != null) return Respond();
+            var answer = new { session = new { id = "one", type = "skydive", model = Model }, transport = new { type = "answer", sdp = Answer } };
+            return new(Status) { Content = new StringContent(Raw ?? JsonSerializer.Serialize(answer)) };
+        }
+    }
+    private static async Task<CodexFailure> Reject(Func<Task> operation, CodexIssue? expected = null)
+    {
+        try { await operation(); }
+        catch (CodexFailure failure)
+        {
+            Require((expected == null || expected == failure.Issue) && !failure.ToString().Contains(Sentinel));
+            return failure;
+        }
+        throw new InvalidOperationException("Expected refusal");
+    }
+
+    private sealed class SlowError(CancellationTokenSource? caller = null) : MemoryStream(new byte[] { 1 })
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
+        {
+            caller?.Cancel();
+            await Task.Delay(Timeout.Infinite, token);
+            return 0;
+        }
+    }
+
+    private static async Task RejectionEvidence()
+    {
+        static async Task<SkydiveRejection> Check(string body, SkyErrorForm form, int code = 0)
+        {
+            using var content = new StringContent(body);
+            var result = await SkydiveRejection.ReadAsync(content, default, default);
+            Require(result.Form == form && result.Code == code && !result.Hint().Contains(Sentinel));
+            return result;
+        }
+        await Check("", SkyErrorForm.Empty);
+        await Check(new string('x', 16385), SkyErrorForm.TooLarge);
+        await Check("<html>private-sentinel</html>", SkyErrorForm.Unreadable);
+        await Check("""{"error":{"message":"invalid sdp","Message":"private-sentinel"}}""", SkyErrorForm.Duplicate);
+        await Check("""{"private":{"message":"invalid sdp"}}""", SkyErrorForm.NoDetail);
+        await Check("""{"error":{"param":"private-sentinel"}}""", SkyErrorForm.UnknownParameter);
+        var ambiguous = await Check("""{"error":{"param":"session.model","message":"invalid transport.sdp"}}""", SkyErrorForm.ConflictingFields);
+        Require(ambiguous.Parameters == 1 << (int)SkyField.Model && ambiguous.Mentions == 1 << (int)SkyField.Sdp);
+        var combined = await Check("""{"error":{"code":"model_not_found","message":"The model sd-fast does not exist or you do not have access to it."}}""", SkyErrorForm.ConflictingReasons);
+        Require(combined.Reasons == ((1 << (int)SkyReason.Access) | (1 << (int)SkyReason.Unavailable)));
+        var unknown = await Check("""{"error":{"message":"private-sentinel","code":"bad_request"}}""", SkyErrorForm.Unrecognized);
+        Require(unknown.Features == (1 << 21));
+        await Check("""{"error":{"param":"transport.sdp","message":"SDP offer missing audio track"}}""", SkyErrorForm.Classified, 171);
+        await Check("""{"error":{"message":"SDP offer missing audio track","param":"transport.sdp"}}""", SkyErrorForm.Classified, 171);
+        await Check("""{"detail":{"error":{"message":"Unsupported parameter: session.computer.timing"}}}""", SkyErrorForm.Classified, 92);
+        await Check("""{"error":{"code":"invalid_value","param":"session.computer.timing.client_monotonic"}}""", SkyErrorForm.Classified, 93);
+        Console.WriteLine("PASS Skydive rejection evidence: distinct empty, opaque, duplicate, nested, SDP child and conflicting clues");
+    }
+
+    private static async Task Rejections(Fake mock, SkydiveBackend backend, SkydiveEngine engine)
+    {
+        var cases = new (string Body, int Detail)[]
+        {
+            ("""{"error":{"type":"invalid_request_error","code":"missing_required_parameter","param":"session.computer.timing","message":"private-sentinel"}}""", 91),
+            ("""{"error":{"code":"model_not_found","message":"The model sd-fast does not exist"}}""", 15),
+            ("""{"error_description":"Unsupported parameter: 'session.computer.reasoning_effort'"}""", 22),
+            ("""{"error":{"message":"Invalid SDP offer: private-sentinel"}}""", 143),
+            ("""{"error":{"message":"SDP offer missing audio track"}}""", 171),
+            ("""{"detail":[{"loc":["body","session","input",0],"msg":"Field required","type":"missing","input":"private-sentinel"}]}""", 31),
+            ("""{"error":{"code":"invalid_value","param":"transport.dcid","message":"private-sentinel"}}""", 153),
+            ("""{"error":{"message":"Access denied"}}""", 4),
+            ("""{"error":{"code":"unsupported_parameter","param":"session.computer.keyboard.keys"}}""", 62),
+            ("""{"error":{"code":"invalid_value","param":"private-sentinel"}}""", 0),
+            ("""{"error":{"param":"session.model","message":"Invalid transport.sdp"}}""", 0),
+            ("""{"error":{"param":"session.model","param":"session.input"}}""", 0),
+            ("""{"error":{"param":"session.model","code":"missing","message":"Invalid value"}}""", 0),
+            ("""{"unexpected":{"param":"session.model"},"error":{"message":"private-sentinel"}}""", 0),
+            ("""{"error":{"message":"invalid sdp"},"ignored":[[[[[[[[[0]]]]]]]]]}""", 0),
+            ("""{"error":{"message":"invalid sdp"}}""" + new string(' ', 16384), 0),
+            ("{\"error\":{\"message\":\"invalid sdp", 0), ("<html>private-sentinel invalid model</html>", 0), ("", 0)
+        };
+        Task<byte[]> Call(CancellationToken ct = default) => backend.ExchangeAsync(engine, Sdp, null, ct);
+        var saved = FailureLog.FailureObserver;
+        var observed = new List<string>();
+        try
+        {
+            FailureLog.FailureObserver = (operation, _, _) => observed.Add(operation);
+            foreach (var (body, detail) in cases)
+            {
+                mock.Status = detail % 2 == 0 ? HttpStatusCode.BadRequest : HttpStatusCode.UnprocessableEntity;
+                mock.Respond = () => new HttpResponseMessage(mock.Status) { Content = new StringContent(body), ReasonPhrase = Sentinel };
+                int before = mock.Posts;
+                var failure = await Reject(() => Call(), CodexIssue.HttpFailure);
+                Require(mock.Posts == before + 1 && failure.Message.Contains($"HTTP {(int)mock.Status}：") &&
+                    failure.Message.Contains($"诊断 {detail:D3}）") && !failure.Message.Contains("private-"));
+            }
+            mock.Status = HttpStatusCode.BadRequest;
+            mock.Respond = () => new HttpResponseMessage(mock.Status) { Content = new StreamContent(new SlowError()) };
+            var timeout = await Reject(() => Call(), CodexIssue.HttpFailure);
+            Require(timeout.Message.Contains("HTTP 400：") && timeout.Message.Contains("诊断 000）"));
+            using var cancel = new CancellationTokenSource();
+            mock.Respond = () => new HttpResponseMessage(mock.Status) { Content = new StreamContent(new SlowError(cancel)) };
+            int calls = mock.Posts;
+            try { await Call(cancel.Token); throw new InvalidOperationException("cancel ignored"); }
+            catch (OperationCanceledException) when (cancel.IsCancellationRequested) { Require(mock.Posts == calls + 1); }
+            Require(observed.Contains("sky.signal-http") && observed.All(name => !name.Contains(Sentinel)));
+            Require(!observed.Any(name => name.StartsWith("sky.signal-") && name != "sky.signal-http"));
+        }
+        finally { FailureLog.FailureObserver = saved; mock.Respond = null; mock.Status = HttpStatusCode.OK; }
+        Console.WriteLine("PASS Skydive 400/422: bounded diagnostics, parameter conflicts, redaction, timeout, cancellation and single POST");
+    }
+
+    private static void Commands()
+    {
+        static void Deny(Action test)
+        {
+            try { test(); } catch (CodexFailure) { return; }
+            throw new InvalidOperationException("Unsafe command accepted");
+        }
+        static byte[] Batch(int batch, params object[] updates) => JsonSerializer.SerializeToUtf8Bytes(new { type = "computer.commands", batch_seq = batch, updates });
+        static object Ready(string id, object command) => new { op = "ready", command_id = id, command };
+        var stream = new SkydiveCommands();
+        Require(stream.Ingest(Batch(1, new { op = "begin", command_id = "p", command = new { type = "label", text = "123" } })).Count == 0);
+        var rows = stream.Ingest(Batch(2, new { op = "delta", command_id = "p", field = "text", append = "456" },
+            new { op = "ready", command_id = "p" }, Ready("c", new { type = "computer.click", x = new { absolute = 320 }, y = 180 })));
+        Require(rows.Count == 2 && stream.Authorize(rows[0], "123456", 640, 360) == null);
+        Require(stream.Authorize(rows[1], "123456", 640, 360) == SkyStep.Open);
+        Deny(() => stream.Authorize(rows[1], "123456", 640, 360));
+        Deny(() => stream.Ingest(Batch(3, Ready("c", new { type = "stop" }))));
+        Deny(() => stream.Ingest(Batch(2, Ready("new", new { type = "stop" }))));
+        Deny(() => stream.Ingest(Batch(4, new { op = "cancelled", command_id = "unknown" })));
+        Deny(() => stream.Ingest(Batch(5, new { op = "ready", id = "legacy", command = new { type = "stop" } })));
+        Deny(() => stream.Authorize(rows[0], "654321", 640, 360));
+        Deny(() => stream.Authorize(rows[0] with { Received = Environment.TickCount64 - 5001 }, "123456", 640, 360));
+        foreach (var bad in new object[] { new { type = "click", x = 1, y = 2 }, new { type = "click", x = 320, y = 180, count = 2 },
+            new { type = "press", key = "right", modifiers = new[] { "ctrl" } }, new { type = "scroll", x = 320, y = 180, dy = 120 },
+            new { type = "text", text = Sentinel }, new { type = "press", key = "enter" } })
+        {
+            var run = new SkydiveCommands();
+            Require(run.Authorize(rows[0], "123456", 640, 360) == null);
+            Deny(() => run.Authorize(run.Ingest(Batch(1, Ready("x", bad))).Single(), "123456", 640, 360));
+        }
+        foreach (var ok in new (object Cmd, SkyStep Step)[] { (new { type = "press", key = "right" }, SkyStep.Right),
+            (new { type = "scroll", x = 320, y = 180, dy = -1 }, SkyStep.ScrollDown) })
+        {
+            var run = new SkydiveCommands();
+            Require(run.Authorize(rows[0], "123456", 640, 360) == null);
+            Require(run.Authorize(run.Ingest(Batch(1, Ready("x", ok.Cmd))).Single(), "123456", 640, 360) == ok.Step);
+        }
+        foreach (var ok in new[] { true, false })
+        {
+            using var doc = JsonDocument.Parse(SkydiveCommands.Receipt(rows[1], ok));
+            var item = doc.RootElement.GetProperty("results")[0];
+            Require(doc.RootElement.GetProperty("type").GetString() == "computer.command.results" && item.GetProperty("command_id").GetString() == "c");
+            Require(item.GetProperty("status").GetString() == (ok ? "succeeded" : "failed") && item.TryGetProperty("timestamp", out _) == ok);
+        }
+        Console.WriteLine("PASS Skydive command stream, cancellation, one-use proof, bounded actions and receipts");
+    }
+
+    internal static async Task RunAsync()
+    {
+        var mock = new Fake();
+        using var backend = new SkydiveBackend(Token(), "user", mock);
+        await Reject(() => Task.FromResult(SkydiveBackend.RequireAuthorization(JsonSerializer.SerializeToElement(
+            new { authMethod = "other", authToken = Sentinel }))), CodexIssue.AuthMethod);
+        await Reject(() => Task.FromResult(SkydiveBackend.RequireAuthorization(JsonSerializer.SerializeToElement(
+            new { authMethod = "chatgpt" }))), CodexIssue.AuthMissing);
+        await Reject(() => Task.FromResult(new SkydiveBackend(Sentinel, "user", mock)), CodexIssue.AuthFormat);
+        await Reject(() => Task.FromResult(new SkydiveBackend(Token(minutes: -1), "user", mock)), CodexIssue.AuthExpiry);
+        await Reject(() => Task.FromResult(new SkydiveBackend(Token(""), "user", mock)), CodexIssue.Workspace);
+        await Reject(() => Task.FromResult(new SkydiveBackend(Token(), "user", mock, "other")), CodexIssue.Workspace);
+        await Reject(() => Task.FromResult(new SkydiveBackend(Token(), Sentinel, mock)), CodexIssue.Identity);
+        Require(SkydiveBackend.VideoOnly(Sdp, false) && SkydiveBackend.VideoOnly(Accepted, true));
+        foreach (var section in new[] { "", Audio + Audio, Audio.Replace("a=inactive", "a=sendrecv"),
+            Audio.Replace("a=inactive", "a=recvonly"), Audio.Replace("a=inactive", "a=sendonly"),
+            Audio.Replace("a=inactive", ""), Audio + "a=ssrc:123\r\n", Audio + "a=msid:stream voice\r\n",
+            Audio + "a=sendrecv\r\n", Audio.Replace("opus/48000/2", "H264/90000"), Audio.Replace("111 opus", "110 opus") })
+        {
+            Require(!SkydiveBackend.VideoOnly(Sdp.Replace(Audio, section), false));
+            Require(!SkydiveBackend.VideoOnly(Accepted.Replace(Audio, section), true));
+        }
+        Require(!SkydiveBackend.VideoOnly(Sdp, true) && !SkydiveBackend.VideoOnly(Accepted, false));
+        Console.WriteLine("PASS Skydive SDP: inactive Opus only, no audio source, reject live or ambiguous directions");
+        Commands();
+        var engine = new SkydiveEngine("workspace", "sd-fast", "low");
+        Task<byte[]> Call() => backend.ExchangeAsync(engine, Sdp, null, default);
+        await Reject(() => backend.ExchangeAsync(engine with { Workspace = "other" }, Sdp, null, default), CodexIssue.Workspace);
+        await Reject(() => backend.ExchangeAsync(engine with { Model = "vision" }, Sdp, null, default), CodexIssue.EngineModel);
+        await Reject(() => backend.ExchangeAsync(engine with { Effort = "invalid" }, Sdp, null, default), CodexIssue.EngineEffort);
+        await Reject(() => backend.ExchangeAsync(engine, Sdp + "m=audio 9\r\n", null, default), CodexIssue.Signaling);
+        await Reject(() => backend.ExchangeAsync(engine, Sdp, Sentinel, default), CodexIssue.Signaling);
+        Require(mock.Posts == 0);
+        foreach (var (status, issue) in new[] { (301, CodexIssue.Redirect), (401, CodexIssue.Unauthorized),
+            (403, CodexIssue.Forbidden), (429, CodexIssue.RateLimited), (400, CodexIssue.HttpFailure),
+            (422, CodexIssue.HttpFailure), (404, CodexIssue.HttpFailure), (503, CodexIssue.HttpFailure) })
+        {
+            mock.Status = (HttpStatusCode)status;
+            int before = mock.Posts;
+            mock.Respond = () => new HttpResponseMessage(mock.Status) { ReasonPhrase = Sentinel, Content = new StringContent(Sentinel) };
+            var failure = await Reject(Call, issue);
+            Require(mock.Posts == before + 1 && failure.Message.Contains($"HTTP {status}："));
+        }
+        Console.WriteLine("PASS Skydive HTTP status: numeric only, no response text, no retry");
+        await RejectionEvidence();
+        await Rejections(mock, backend, engine);
+        mock.Status = HttpStatusCode.OK;
+        mock.Respond = () => throw new HttpRequestException(Sentinel);
+        await Reject(Call, CodexIssue.NoResponse);
+        mock.Respond = () => throw new OperationCanceledException(Sentinel);
+        await Reject(Call, CodexIssue.NetworkTimeout);
+        mock.Respond = null;
+        foreach (var (bad, issue) in new[] { ("{" + Sentinel, CodexIssue.ResponseBody), (new string('x',262145), CodexIssue.ResponseBody),
+            ("""{"allowed":false}""", CodexIssue.ExplicitDenial), ("""{"x":1,"x":1}""", CodexIssue.ResponseShape),
+            ("""{"session":{},"transport":{"sdp":"x"}}""", CodexIssue.Signaling) })
+        {
+            mock.Raw = bad;
+            await Reject(Call, issue);
+        }
+        mock.Raw = null;
+        mock.Answer = Accepted.Replace("a=inactive", "a=sendrecv");
+        var unsafeAnswer = await Reject(Call, CodexIssue.Signaling);
+        Require(unsafeAnswer.Message.Contains("未应用应答"));
+        mock.Answer = Accepted + "m=audio 9\r\n";
+        await Reject(Call, CodexIssue.Signaling);
+        mock.Answer = Accepted;
+        mock.Model = "sd-other";
+        await Reject(Call, CodexIssue.Signaling);
+        mock.Model = engine.Model;
+        using var result = JsonDocument.Parse(await Call());
+        Require(result.RootElement.GetProperty("id").GetString() == "one" && result.RootElement.GetProperty("model").GetString() == engine.Model);
+        mock.WithTask = true;
+        int requests = mock.Posts, permits = 0;
+        await backend.ExchangeAsync(engine, Sdp, Sentinel, default, () => permits++);
+        Require(permits == 1 && mock.Posts == requests + 1);
+        using var stop = new CancellationTokenSource();
+        try { await backend.ExchangeAsync(engine, Sdp, Sentinel, stop.Token, stop.Cancel); throw new InvalidOperationException(); }
+        catch (OperationCanceledException) { Require(mock.Posts == requests + 1); }
+    }
+}

@@ -1,0 +1,2 @@
+MARYCOMPLEX/OpenDive @ a5ab2084ee5e2ef029bcac5bb662a683be9431a6
+Adapted signaling and command formats from src/net/signaling.rs and src/input/protocol.rs. Yomori uses an independent WebRTC peer, video-only capture, a dedicated account and supervised challenge-only input. No upstream desktop capture, local injection or account pool.
