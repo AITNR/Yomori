@@ -928,6 +928,7 @@ public sealed partial class MainWindow : Window
         {
             SyncOcclusionGate();
         }
+        else if (VM.CodexSessions.Testing) _ = VM.CodexSessions.StopAsync();
     }
 
     private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
@@ -3182,6 +3183,9 @@ public sealed partial class MainWindow : Window
         // 切页前先把离开页面上未失焦的输入与 600ms 去抖改动完整落盘，杜绝切页返回后数据回退
         TryFlushAutoSave();
 
+        string? skydiveChannel = Views.SettingsPage.SkydiveChannelFromRoute(tag);
+        if (skydiveChannel != null) tag = "settings";
+
         var calendarRuleRoute = tag.StartsWith(Views.DailyOrchestrationPage.RuleRoutePrefix, StringComparison.Ordinal);
         var orchestrationRoute = calendarRuleRoute ||
             tag is "daily-orchestration" or "weekly-orchestration" or "date-orchestration" or "legacy-calendar";
@@ -3245,7 +3249,7 @@ public sealed partial class MainWindow : Window
                 ContentFrame.Navigate(typeof(Views.ChannelsPage));
                 break;
             case "settings":
-                ContentFrame.Navigate(typeof(Views.SettingsPage));
+                ContentFrame.Navigate(typeof(Views.SettingsPage), skydiveChannel);
                 break;
             default:
                 _currentTag = "home";
