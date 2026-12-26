@@ -18,7 +18,7 @@ def read_exact(fd, length):
     return bytes(data)
 
 
-def check(native, peer):
+def check(native, peer, voice):
     kernel = c.WinDLL("kernel32", use_last_error=True)
     kernel.CloseHandle.argtypes = [w.HANDLE]
     kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
@@ -48,8 +48,9 @@ def check(native, peer):
             audio = [section.splitlines() for section in sections if section.startswith(b"audio ")]
             video = [section.splitlines() for section in sections if section.startswith(b"video ")]
             valid.append(len(sections) == 3 and len(audio) == len(video) == 1
-                         and audio[0].count(b"a=inactive") == 1
-                         and not any(line.startswith((b"a=send", b"a=recv", b"a=msid:", b"a=ssrc")) for line in audio[0])
+                         and [line for line in audio[0] if line in (b"a=inactive", b"a=sendonly", b"a=recvonly", b"a=sendrecv")]
+                         == [b"a=sendonly" if voice else b"a=inactive"]
+                         and any(line.startswith(b"a=ssrc:") for line in audio[0]) == voice
                          and b"a=sendonly" in video[0] and b"h264/90000" in offer
                          and b"opus/48000/2" in offer and b"m=application" in offer)
         except (OSError, EOFError):
@@ -59,6 +60,8 @@ def check(native, peer):
     try:
         if hr or not job.value or not process.value:
             raise RuntimeError(f"sky_launch HRESULT 0x{hr & 0xffffffff:08x}")
+        # Closed by default, voice mode only exercises negotiation. Never opens a device.
+        os.write(parent_write, b"P\x01\0\0\0" + bytes([int(voice)]))
         reader.start()
         reader.join(15)
         if valid != [True]:
@@ -75,8 +78,9 @@ def check(native, peer):
         os.close(parent_read)
         if not exited:
             raise RuntimeError("sandbox peer still running")
-    print("PASS Skydive AppContainer: H264 send-only, data channel, inactive audio without source, job cleanup")
+    print("PASS Skydive AppContainer: H264, data channel, no device, job cleanup; audio=" + ("sendonly" if voice else "inactive"))
 
 
 if __name__ == "__main__":
-    check(*(Path(x).resolve(strict=True) for x in sys.argv[1:]))
+    for voice in (False, True):
+        check(*(Path(x).resolve(strict=True) for x in sys.argv[1:]), voice=voice)

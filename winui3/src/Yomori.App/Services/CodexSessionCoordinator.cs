@@ -162,14 +162,14 @@ internal sealed class CodexSessionCoordinator
 
     internal bool CanDrive => HeaderOwns && _input is { Challenge: true } && !InputUncertain && !PreviewExpired && !Revoked && !Blocked;
 
-    internal async Task DriveAsync(CodexWindow window, CodexAccount account, SkydiveEngine engine, string task, Action validate,
+    internal async Task DriveAsync(CodexWindow window, CodexAccount account, SkydiveEngine engine, string task, SkyRunControl control, Action validate,
         Func<CodexFrame, CancellationToken, Task> show, Action<string> status, CancellationToken stop)
     {
         account.RequireWorkspace();
         validate();
         if (!HeaderOwns || !CanDrive || Testing || _slot?.IsTestWindow != true || _input is not { } input ||
             !ReferenceEquals(window, Preview) || !ReferenceEquals(window, _bound) ||
-            string.IsNullOrWhiteSpace(task) || task.Length > 800 || account.Workspace != engine.Workspace ||
+            (string.IsNullOrWhiteSpace(task) && !control.VoiceAllowed) || task.Length > 800 || account.Workspace != engine.Workspace ||
             _grant is not { } grant || !grant.TryControl())
             throw new CodexFailure("需要预览并授权同一配套测试窗口。", CodexIssue.Target);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(stop, grant.Token);
@@ -200,15 +200,39 @@ internal sealed class CodexSessionCoordinator
         {
             Check();
             using var client = await CodexAppServerClient.StartAsync(ct);
-            using var backend = await SkydiveBackend.OpenAsync(client, account, ct);
-            Check();
-            var drive = new SkydiveLive.Drive(_slot, input, task, Observe, Execute);
-            await SkydiveLive.RunAsync(drive, backend, engine, Check, token => client.RequireAccountAsync(account, token),
-                message => { Check(); status(message); }, ct);
-            Check();
+            var drive = new SkydiveLive.Drive(_slot, input, task, control, Observe, Execute);
+            while (true)
+            {
+                Check();
+                using var segment = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                control.Attach(segment);
+                try
+                {
+                    using var backend = await SkydiveBackend.OpenAsync(client, account, segment.Token);
+                    Check();
+                    await SkydiveLive.RunAsync(drive, backend, engine, Check, token => client.RequireAccountAsync(account, token),
+                        message => { Check(); status(message); }, segment.Token);
+                    Check();
+                    return;
+                }
+                catch (OperationCanceledException) when (control.Paused && !ct.IsCancellationRequested)
+                {
+                    FailureLog.Write("sky.paused", code: 0, level: FailureLog.Level.Info, localOnly: true);
+                    if (FreeRdpChannelInput.HasPending || !input.Resumable || input.Confirmed >= 5) throw SkyReceipt.Invalid();
+                    Check();
+                    status("已暂停 · 15 秒内可继续，继续时不会自动开麦");
+                    await control.WaitForResumeAsync(ct);
+                    Check();
+                    if (PreviewExpired) throw SkyReceipt.Invalid();
+                    await client.RequireAccountAsync(account, ct);
+                    await Observe(ct);
+                    status("正在重新核对连接，麦克风已关闭…");
+                }
+            }
         }
         finally
         {
+            control.Disconnect();
             Testing = false;
             InputUncertain = FreeRdpChannelInput.HasPending;
             if (InputUncertain) grant.HoldUnconfirmed();

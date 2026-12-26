@@ -585,6 +585,10 @@
                                         <ComboBoxItem Content="低" Tag="low"/><ComboBoxItem Content="中" Tag="medium"/><ComboBoxItem Content="高" Tag="high"/>
                                     </ComboBox>
                                 </Grid>
+                                <ToggleSwitch x:Name="SkyVoiceEnabled" Header="允许在 Skydive 运行中使用麦克风" />
+                                <TextBlock Text="默认关闭。打开后可在运行中开关麦克风；关闭时仍可在开始前点亮图标，仅为本轮启用。授权并开始后，点亮麦克风才会实时发送声音，单次最长 15 秒。不会保存录音；已发送的声音无法撤回。连接测试不开麦。" TextWrapping="Wrap" FontSize="12" />
+                                <ComboBox x:Name="SkyMicrophone" Header="主控麦克风" PlaceholderText="请选择录音设备" HorizontalAlignment="Stretch" Visibility="Collapsed" />
+                                <TextBlock x:Name="SkyVoiceStatus" TextWrapping="Wrap" FontSize="12" AutomationProperties.LiveSetting="Polite" />
                                 <Button x:Name="SkySaveEngine" Content="保存连接设置" />
                                 <TextBlock x:Name="SkyEngineStatus" FontSize="12" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
                             </StackPanel>
@@ -619,7 +623,7 @@
                                         <TextBox x:Name="SkyExe" Grid.Row="1" Grid.ColumnSpan="2" Header="限定进程（可选）" PlaceholderText="WindowInputProbe.exe" MaxLength="255" />
                                     </Grid>
                                     <TextBox x:Name="SkyTask" Header="文字指令" PlaceholderText="例如：只完成测试窗中央提示的第一步，然后停止。" MaxLength="1000" AcceptsReturn="True" MinHeight="64" MaxHeight="150" TextWrapping="Wrap" />
-                                    <TextBlock Text="保存后指令写入本机，请勿填写敏感信息。悬浮岛只使用已保存并启用的配置。每次仍需手动选窗、预览并授权。" TextWrapping="Wrap" FontSize="12" />
+                                    <TextBlock Text="保存后指令写入本机，请勿填写敏感信息。可在悬浮岛直接输入临时指令或使用语音。每次仍需手动选窗、预览并授权。" TextWrapping="Wrap" FontSize="12" />
                                     <StackPanel Orientation="Horizontal" Spacing="8">
                                         <Button x:Name="SkySave" Content="保存并用于悬浮岛" Style="{StaticResource AccentButtonStyle}" />
                                         <Button x:Name="SkyUseExe" Content="填入所选窗口进程" />

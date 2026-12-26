@@ -17,6 +17,12 @@ public sealed partial class MainWindow
     private CodexWindow? _driveTarget;
     private SkydiveConfig? _driveConfig;
     private string? _driveResult;
+    private bool _driveMicRequested, _driveOpeningDevice, _drivePlayRequested;
+    private SkydiveMicrophone.Endpoint? _driveDevice;
+    private SkyRunControl? _driveControl;
+    private string? _driveMicError;
+    private string _driveText = "";
+    private bool HasDriveTask => !string.IsNullOrWhiteSpace(DriveCommand.Text) || (_driveMicRequested && _driveDevice != null);
     private readonly DispatcherTimer _driveWatch = new() { Interval = TimeSpan.FromMilliseconds(350) };
     private CodexSessionCoordinator DriveSession => VM.CodexSessions;
     private bool DriveConflict => _exiting || _headerStarting || _legacyPageStarting || _stopPending ||
@@ -54,13 +60,16 @@ public sealed partial class MainWindow
         if (enabled)
         {
             _driveWatch.Start();
-            DriveMessage("先选窗口。任务与连接参数在「设置 → Skydive」中配置。");
+            DriveCommand.Text = VM.Config.Skydive.DriveProfile?.InstructionTemplate ?? "";
+            DriveMessage("选择窗口并核对本地预览。文字只用于本轮，麦克风默认关闭。");
         }
         else
         {
             _driveWatch.Stop();
             CancelHeaderDrive("已退出 Drive。");
             _driveResult = null;
+            _driveMicRequested = _drivePlayRequested = false;
+            DriveCommand.Text = "";
         }
         UpdateCurrentChannelButton();
         UpdateHeaderSpace();
@@ -69,24 +78,73 @@ public sealed partial class MainWindow
 
     private void InitializeDriveHeader()
     {
+        DriveCommand.TextChanged += (_, _) =>
+        {
+            if (!_headerDrive || _driveBusy) return;
+            _driveArmed = false;
+            RefreshDriveHeader();
+        };
+        DriveMic.Click += async (_, _) =>
+        {
+            if (!_headerDrive || _driveStopping || _driveOpeningDevice || DriveConflict) return;
+            if (_driveControl is { Connected: true, VoiceAllowed: true } control)
+            {
+                if (control.Voice.Enabled) control.Voice.Mute();
+                else if (_driveTarget is { } target && DriveCurrent(target) && !DriveSession.Revoked) control.Voice.Enable();
+            }
+            else if (!_driveBusy)
+            {
+                _driveMicRequested = !_driveMicRequested;
+                _driveArmed = false;
+                if (DriveReady())
+                {
+                    await PrepareDriveDeviceAsync();
+                    if (DriveReady()) DriveTargetFlyout.ShowAt(DriveTargetButton);
+                }
+            }
+            RefreshDriveHeader();
+        };
         DriveTargetFlyout.Opened += async (_, _) =>
         {
             RefreshDriveHeader();
             if (!DriveSession.HeaderOwns && !_driveBusy) await HeaderDriveActionAsync(null, false);
         };
-        DriveTargetFlyout.Closed += (_, _) => RefreshDriveHeader();
+        DriveTargetFlyout.Closed += (_, _) => { _drivePlayRequested = false; RefreshDriveHeader(); };
         DriveRefresh.Click += async (_, _) => await HeaderDriveActionAsync(null, false);
         DriveDisarm.Click += (_, _) => CancelHeaderDrive("已撤销本轮，请重新选窗。");
-        DriveArm.Click += (_, _) =>
+        DriveArm.Click += async (_, _) =>
         {
-            if (!DriveReady()) return;
+            if (!DriveReady() || _driveOpeningDevice) return;
+            if (!HasDriveTask || (_driveMicRequested && _driveDevice == null))
+            {
+                DriveTargetFlyout.Hide();
+                _drivePlayRequested = false;
+                DriveCommand.Focus(FocusState.Programmatic);
+                return;
+            }
             _driveArmed = true;
+            bool start = _drivePlayRequested;
+            _drivePlayRequested = false;
             DriveTargetFlyout.Hide();
             RefreshDriveHeader();
+            if (start) await HeaderDriveActionAsync(_driveTarget, true);
         };
         DriveStart.Click += async (_, _) =>
         {
-            if (!_driveArmed || !DriveReady()) { DriveTargetFlyout.ShowAt(DriveTargetButton); return; }
+            if (_driveControl is { } control)
+            {
+                if (control.CanResume) control.Resume();
+                else if (control.Connected) control.Pause();
+                RefreshDriveHeader();
+                return;
+            }
+            if (_driveBusy || _driveStopping || _driveOpeningDevice || DriveConflict) return;
+            if (!_driveArmed || !DriveReady())
+            {
+                _drivePlayRequested = true;
+                DriveTargetFlyout.ShowAt(DriveTargetButton);
+                return;
+            }
             DriveTargetFlyout.Hide();
             await HeaderDriveActionAsync(_driveTarget, true);
         };
@@ -106,14 +164,60 @@ public sealed partial class MainWindow
 
     private void DriveMessage(string text)
     {
+        _driveText = text;
         DriveProgress.Text = DriveStatus.Text = text;
         ToolTipService.SetToolTip(DriveProgress, text);
+    }
+
+    private async Task PrepareDriveDeviceAsync()
+    {
+        var config = _driveConfig;
+        var generation = _driveGeneration;
+        _driveDevice = null;
+        _driveMicError = null;
+        if (config == null || !(_driveMicRequested || config.VoiceEnabled)) return;
+        _driveOpeningDevice = true;
+        RefreshDriveHeader();
+        try
+        {
+            var devices = await SkydiveMicrophone.ListAsync();
+            if (generation != _driveGeneration || !ReferenceEquals(config, _driveConfig)) return;
+            _driveDevice = config.MicrophoneId.Length > 0 ? devices.FirstOrDefault(x => x.Id == config.MicrophoneId) :
+                devices.FirstOrDefault(x => x.Preferred) ?? (devices.Length == 1 ? devices[0] : null);
+            if (_driveDevice == null) _driveMicError = "没有可确认的麦克风。请在设置 → Skydive 选择设备，或关闭麦克风使用文字。";
+        }
+        catch (Exception)
+        {
+            FailureLog.Write("sky.mic-enumeration", code: 1, localOnly: true, level: FailureLog.Level.Warning);
+            if (generation == _driveGeneration) _driveMicError = "无法读取麦克风，请检查录音设备和隐私权限。";
+        }
+        finally
+        {
+            if (generation == _driveGeneration) { _driveOpeningDevice = false; RefreshDriveHeader(); }
+        }
+    }
+
+    private void UpdateDriveConsent()
+    {
+        if (_driveAccount == null || _driveConfig == null) return;
+        string voice = _driveMicError ?? (_driveDevice == null ? "本轮不启用语音。" :
+            $"主控麦克风：{_driveDevice.Name}。" + (_driveMicRequested ? "连接就绪后开麦并实时上传声音。" : "允许本轮使用语音，仅在点击开麦后上传声音。") +
+            "单次最多 15 秒，可随时关麦。");
+        string task = string.IsNullOrWhiteSpace(DriveCommand.Text) ? (_driveMicRequested ? "仅语音" : "请先输入文字或点麦克风") : DriveCommand.Text.Trim();
+        DriveConsent.Text = $"{Views.SettingsPage.MaskSkyAccount(_driveAccount)} · {_driveConfig.RealtimeModel} / {_driveConfig.ReasoningEffort}\n任务：{task}\n{voice}\n" +
+            "开始后发送本轮指令和所选窗口视频，可能消耗额度。仅测试窗右方向键、中央单击或下滚一格，最多 5 步、90 秒。暂停将断开连接，继续时重发任务并核对当前进度。已提交内容无法撤回。";
+        DriveArm.Content = !HasDriveTask || _driveMicRequested && _driveDevice == null ? "返回输入指令" :
+            _drivePlayRequested ? "确认本轮权限并开始" : "确认本轮目标和权限";
+        DriveArm.IsEnabled = !_driveOpeningDevice;
     }
 
     private void ResetDriveSelection()
     {
         _driveArmed = false;
         _driveAccount = null;
+        _driveDevice = null;
+        _driveOpeningDevice = false;
+        _driveMicError = null;
         _driveTarget = null;
         _driveConfig = null;
         DriveImage.Source = null;
@@ -141,15 +245,36 @@ public sealed partial class MainWindow
         DriveChoices.IsHitTestVisible = selecting;
         // Keep the Flyout anchor loaded while enumerating or previewing. Hiding it can
         // dismiss the window picker before the user sees the local preview.
-        bool running = waiting && !DriveTargetFlyout.IsOpen;
-        DriveTargetButton.IsEnabled = !_driveStopping;
-        DriveTargetButton.Visibility = running ? Visibility.Collapsed : Visibility.Visible;
-        DriveProgress.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
-        DriveStart.Visibility = waiting ? Visibility.Collapsed : Visibility.Visible;
-        DriveStart.IsEnabled = _driveArmed && DriveReady();
-        DriveStop.Visibility = waiting ? Visibility.Visible : Visibility.Collapsed;
+        var control = _driveControl;
+        bool running = control != null;
+        bool paused = control?.Paused == true;
+        bool live = control?.Connected == true;
+        bool recording = live && control!.Voice.Enabled;
+        bool armedMic = !running && _driveMicRequested;
+        DriveTargetButton.IsEnabled = !waiting || DriveTargetFlyout.IsOpen;
+        DriveTargetButton.Visibility = running || waiting && !DriveTargetFlyout.IsOpen ? Visibility.Collapsed : Visibility.Visible;
+        DriveStop.Visibility = DriveTargetButton.Visibility == Visibility.Collapsed ? Visibility.Visible : Visibility.Collapsed;
         DriveStop.IsEnabled = !_driveStopping;
+        DriveCommand.Visibility = waiting ? Visibility.Collapsed : Visibility.Visible;
+        DriveProgress.Visibility = waiting ? Visibility.Visible : Visibility.Collapsed;
+        DriveProgress.Text = recording ? $"开麦 {control!.Voice.Remaining}s · 音量 {control.Voice.Level}% · {_driveText}" : _driveText;
+        DriveCommand.PlaceholderText = armedMic ? "开始后开麦 · 文字可选" : "输入本轮指令";
+        DriveMic.IsEnabled = !_driveStopping && !_driveOpeningDevice && (!waiting || live && control!.VoiceAllowed);
+        DriveMicIcon.Glyph = recording || armedMic ? "\uE720" : "\uEC54";
+        DriveMicIcon.Foreground = new SolidColorBrush(recording ? Microsoft.UI.Colors.OrangeRed :
+            armedMic ? Microsoft.UI.Colors.DodgerBlue : Microsoft.UI.Colors.Gray);
+        string microphone = recording ? "关闭麦克风 · 声音正在实时发送" : armedMic ? "取消本轮自动开麦 · 当前未采集" :
+            running && control?.VoiceAllowed != true ? "本轮未授权语音，下次开始前请先点麦克风" : live ? "打开麦克风并实时发送声音" : "本轮使用实时语音，确认并开始后开麦";
+        AutomationProperties.SetName(DriveMic, microphone);
+        ToolTipService.SetToolTip(DriveMic, microphone);
+        DrivePlayIcon.Glyph = running && !paused ? "\uE769" : "\uE768";
+        string play = paused ? "继续 Skydive · 不会自动开麦" : running ? "暂停 Skydive" : "开始 Skydive";
+        AutomationProperties.SetName(DriveStart, play);
+        ToolTipService.SetToolTip(DriveStart, play);
+        DriveStart.IsEnabled = !_driveStopping && !_driveOpeningDevice && !DriveConflict &&
+            (running ? live || control!.CanResume : !waiting && !DriveSession.Blocked);
         DriveArm.Visibility = DriveConsent.Visibility = DriveReady() ? Visibility.Visible : Visibility.Collapsed;
+        if (DriveReady() && DriveTargetFlyout.IsOpen) UpdateDriveConsent();
         DriveDisarm.Visibility = DriveSession.HeaderOwns && !waiting ? Visibility.Visible : Visibility.Collapsed;
         if (DriveSession.Blocked) DriveStatus.Text = "上次清理未确认，请重启 Yomori。";
         else if (!DriveSession.HeaderOwns && (DriveSession.Busy || DriveSession.Preview != null))
@@ -160,6 +285,9 @@ public sealed partial class MainWindow
     {
         if (_driveStopping || (!_headerDrive && !DriveSession.HeaderOwns && _driveAccount == null)) return;
         ++_driveGeneration;
+        _driveControl?.Disconnect();
+        _driveControl = null;
+        _driveMicRequested = _drivePlayRequested = false;
         _driveStopping = true;
         _driveArmed = false;
         if (DriveTargetFlyout.IsOpen) DriveTargetFlyout.Hide();
@@ -184,7 +312,7 @@ public sealed partial class MainWindow
     {
         if (!w.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase)) return "不支持自动输入";
         if (locked) return "请在多画面解除此通道的输入锁";
-        if (profile == null || string.IsNullOrWhiteSpace(profile.InstructionTemplate)) return "请先在设置 → Skydive 保存任务";
+        if (profile == null) return null; // An explicitly selected probe can use a one-off instruction.
         if (profile.ChannelId != w.Target.Channel || profile.ProcessExe.Length > 0 &&
             !w.Exe.Equals(profile.ProcessExe, StringComparison.OrdinalIgnoreCase)) return "与当前任务的通道或进程不符";
         return null;
@@ -238,7 +366,9 @@ public sealed partial class MainWindow
     private async Task HeaderDriveActionAsync(CodexWindow? window, bool run)
     {
         if (!_headerDrive || _driveStopping || _driveBusy || DriveConflict || DriveSession.Busy || DriveSession.Blocked) return;
-        if (run ? !_driveArmed || !DriveReady() : DriveSession.HeaderOwns || DriveSession.Preview != null) return;
+        if (run ? !_driveArmed || !DriveReady() || !HasDriveTask || _driveOpeningDevice || (_driveMicRequested && _driveDevice == null)
+                : DriveSession.HeaderOwns || DriveSession.Preview != null) return;
+        string instruction = DriveCommand.Text.Trim();
         var page = ContentFrame.Content;
         int generation = ++_driveGeneration;
         var config = VM.Config.Skydive;
@@ -267,6 +397,22 @@ public sealed partial class MainWindow
             token.ThrowIfCancellationRequested();
             Validate();
             DriveImage.Source = bitmap;
+        }
+        if (run)
+        {
+            var control = _driveControl = new SkyRunControl(_driveDevice?.Id);
+            bool openOnFirstFrame = _driveMicRequested;
+            _driveMicRequested = false;
+            control.Changed = () =>
+            {
+                if (!Current() || !ReferenceEquals(_driveControl, control)) return;
+                if (openOnFirstFrame && control.Connected && control.VoiceAllowed)
+                {
+                    openOnFirstFrame = false;
+                    if (window != null && DriveCurrent(window) && !DriveSession.Revoked) control.Voice.Enable();
+                }
+                RefreshDriveHeader();
+            };
         }
         _driveBusy = DriveSession.HeaderOwns = true;
         _driveArmed = false;
@@ -302,14 +448,16 @@ public sealed partial class MainWindow
                     _driveAccount = account;
                     DriveTargetLabel.Text = window.Target.Name;
                     Report($"仅本地预览 · {window.Target.Name} · {window.Label}");
-                    DriveConsent.Text = $"{Views.SettingsPage.MaskSkyAccount(account)} · {config.RealtimeModel} / {config.ReasoningEffort}\n任务：{profile!.InstructionTemplate}\n" +
-                        "确认后还需点开始。届时将提交文字及该窗口实时视频，可能消耗额度。仅在选定隔离会话执行右方向键、中央单击或下滚一格，最多 5 步、90 秒。已入队动作不能撤回。";
+                    await PrepareDriveDeviceAsync();
+                    ct.ThrowIfCancellationRequested();
+                    Validate();
+                    UpdateDriveConsent();
                     return;
                 }
                 var owner = _driveAccount ?? throw SkyReceipt.Invalid();
                 Report("正在建立实时连接…");
                 await DriveSession.DriveAsync(window, owner, new SkydiveEngine(owner.Workspace!, config.RealtimeModel, config.ReasoningEffort),
-                    profile!.InstructionTemplate, Validate, Show, Report, ct);
+                    instruction, _driveControl ?? throw SkyReceipt.Invalid(), Validate, Show, Report, ct);
                 Validate();
                 _driveResult = DriveStatus.Text;
             }, retainPreview: !run && window != null);
@@ -321,7 +469,9 @@ public sealed partial class MainWindow
             if (Current())
             {
                 _driveResult = DriveSession.InputUncertain ? FreeRdpChannelInput.UncertainMessage :
-                    $"[SKY-{(int)issue}] " + (error is CodexFailure known ? known.Message : "操作中止，请检查账号、窗口和连接。");
+                    $"[SKY-{(int)issue}] " + (error is CodexFailure known ? known.Message :
+                        _driveControl?.VoiceFailure == true ? "麦克风不可用或权限被拒绝，请检查录音设备。" :
+                        error is TimeoutException ? "暂停或等待已超时，请重新预览。" : "操作中止，请检查账号、窗口和连接。");
                 Report(_driveResult);
             }
         }
@@ -329,6 +479,13 @@ public sealed partial class MainWindow
         {
             if (generation == _driveGeneration)
             {
+                if (run)
+                {
+                    _driveControl?.Disconnect();
+                    _driveControl = null;
+                    _driveMicRequested = false;
+                    DriveCommand.Text = "";
+                }
                 _driveBusy = false;
                 if (DriveSession.Preview == null || !DriveSession.CanDrive)
                 {

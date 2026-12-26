@@ -11,6 +11,8 @@ public sealed class SkydiveConfig
 {
     public const string Subscription = "subscription";
     public const string Native = "native";
+    [JsonPropertyName("voice_enabled")] public bool VoiceEnabled { get; set; }
+    [JsonPropertyName("microphone_id")] public string MicrophoneId { get; set; } = "";
     [JsonPropertyName("realtime_model")] public string RealtimeModel { get; set; } = "sd-fast";
     [JsonPropertyName("reasoning_effort")] public string ReasoningEffort { get; set; } = "low";
     [JsonPropertyName("drive_profile_id")] public string DriveProfileId { get; set; } = "";
@@ -23,6 +25,7 @@ public sealed class SkydiveConfig
 
     public SkydiveConfig Copy() => new()
     {
+        VoiceEnabled = VoiceEnabled, MicrophoneId = MicrophoneId,
         RealtimeModel = RealtimeModel, ReasoningEffort = ReasoningEffort, DriveProfileId = DriveProfileId,
         PreferredMode = PreferredMode,
         DefaultModel = DefaultModel,
@@ -33,6 +36,11 @@ public sealed class SkydiveConfig
     public void Sanitize()
     {
         if (PreferredMode is not (Subscription or Native)) PreferredMode = "";
+        if (MicrophoneId is not { Length: <= 512 } || MicrophoneId.Any(char.IsControl))
+        {
+            MicrophoneId = "";
+            VoiceEnabled = false;
+        }
         RealtimeModel = Model(RealtimeModel);
         if (ReasoningEffort is not ("low" or "medium" or "high")) ReasoningEffort = "";
         Profiles ??= new();

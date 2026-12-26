@@ -1297,9 +1297,14 @@ def test_plan_header_and_flyout() -> None:
     drive = read_text(VIEWS / "MainWindow.SkydiveHeader.cs")
     header_xml = read_text(VIEWS / "MainWindow.xaml")
     settings_xml = read_text(VIEWS / "SettingsPage.xaml")
-    require(all(x not in header_xml for x in ('x:Name="DriveCommand"', 'x:Name="DriveChannel"', 'x:Name="DriveModel"')) and
+    require_in_order(header_xml, 'x:Name="DriveTargetButton"', 'x:Name="DriveCommand"', 'x:Name="DriveMic"', 'x:Name="DriveStart"',
+                     where="one compact target, text, microphone, play/pause row")
+    require('control.Pause()' in drive and 'control.Resume()' in drive and 'control.Voice.Mute()' in drive and
+            'x:Name="SkyVoiceEnabled"' in settings_xml and 'x:Name="SkyMicrophone"' in settings_xml,
+            "real microphone and pause controls must stay wired")
+    require(all(x not in header_xml for x in ('x:Name="DriveChannel"', 'x:Name="DriveModel"')) and
             'x:Name="DriveChoices"' in header_xml and 'x:Name="SkyRealtimeModel"' in settings_xml and 'x:Name="SkyTask"' in settings_xml,
-            "window picker stays flat, settings own prompt and model")
+            "window picker stays flat, settings own templates and model")
     require("ReadCatalogAsync" not in drive and "DriveRestriction(" in drive and "DriveSession.CanDrive" in drive,
             "picker must not require a model catalog and must reject unpaired input")
     choose_drive = method_code(drive, "AddSkydiveChoice")

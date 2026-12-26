@@ -242,6 +242,9 @@ jobs:
 
       - name: 构建并离线验证 Skydive 专用收发器与窗口编码组件
         shell: pwsh
+        env:
+          CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+          OPUS_STATIC: '1'
         run: |
           cmake -S winui3/src/Yomori.SkydiveNative -B sky-native -A x64
           if ($LASTEXITCODE) { throw 'Skydive native configure' }
@@ -251,7 +254,9 @@ jobs:
           if ($LASTEXITCODE) { throw 'Skydive toolchain' }
           $manifest = 'winui3/skydive-rs/Cargo.toml'
           cargo +1.95.0 test --locked --release --manifest-path $manifest | Tee-Object -Variable skydiveTests
-          if ($LASTEXITCODE -or ($skydiveTests -join "`n") -notmatch 'test result: ok\. [3-9] passed') { throw 'Skydive offline protocol checks' }
+          if ($LASTEXITCODE -or ($skydiveTests -join "`n") -notmatch 'test result: ok\. [1-9][0-9]* passed' -or
+              -not ($skydiveTests -match 'voice_opus_rtp_loopback_without_device ... ok') -or
+              -not ($skydiveTests -match 'mute_stale_and_epoch_fences ... ok')) { throw 'Skydive offline protocol checks' }
           cargo +1.95.0 build --release --locked --manifest-path $manifest
           if ($LASTEXITCODE) { throw 'Skydive peer build' }
           python winui3/tests/skydive_sandbox_smoke.py sky-native/Release/YomoriSkydive.dll winui3/skydive-rs/target/release/yomori-skydive.exe

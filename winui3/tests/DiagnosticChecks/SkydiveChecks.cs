@@ -7,6 +7,7 @@ internal static class SkydiveChecks
     private const string Audio = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=inactive\r\n";
     private const string Sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\na=sendonly\r\n" +
         Audio + "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+    private static readonly string VoiceOffer = Sdp.Replace("a=inactive", "a=sendonly\r\na=msid:window voice\r\na=ssrc:123 cname:voice");
     private static readonly string Accepted = Sdp.Replace("a=sendonly", "a=recvonly");
     private static void Require(bool valid) { if (!valid) throw new InvalidOperationException("Invalid Skydive contract"); }
     private const string Sentinel = "private-sentinel";
@@ -22,7 +23,7 @@ internal static class SkydiveChecks
         public HttpStatusCode Status = HttpStatusCode.OK;
         public string? Raw;
         public string Answer = Accepted, Model = "sd-fast";
-        public bool WithTask;
+        public bool WithTask, WithVoice;
         public Func<HttpResponseMessage>? Respond;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken token)
         {
@@ -37,7 +38,7 @@ internal static class SkydiveChecks
             if (WithTask) Require(input[0].GetProperty("content")[0].GetProperty("text").GetString() == Sentinel);
             else Require(!body.Contains(Sentinel));
             var transport = doc.RootElement.GetProperty("transport");
-            Require(transport.GetProperty("sdp").GetString() == Sdp);
+            Require(transport.GetProperty("sdp").GetString() == (WithVoice ? VoiceOffer : Sdp));
             Require(session.GetProperty("type").GetString() == "skydive" && session.GetProperty("model").GetString() == "sd-fast" &&
                 session.GetProperty("computer").GetProperty("reasoning_effort").GetString() == "low" && session.GetProperty("frame_telemetry").GetBoolean() &&
                 transport.GetProperty("dcid").GetInt32() == 0 && transport.GetProperty("instant_connect").GetBoolean() && !body.Contains("fake."));
@@ -195,6 +196,96 @@ internal static class SkydiveChecks
         Console.WriteLine("PASS Skydive command stream, cancellation, one-use proof, bounded actions and receipts");
     }
 
+    private static async Task VoiceChecks()
+    {
+        var answer = Accepted.Replace("a=inactive", "a=recvonly");
+        Require(SkydiveBackend.ValidMedia(VoiceOffer, false, true) && SkydiveBackend.ValidMedia(answer, true, true));
+        Require(!SkydiveBackend.ValidMedia(VoiceOffer, false) && !SkydiveBackend.ValidMedia(answer, true));
+        Require(!SkydiveBackend.ValidMedia(Sdp, false, true) && !SkydiveBackend.ValidMedia(Accepted, true, true));
+        Require(!SkydiveBackend.ValidMedia(answer.Replace("a=recvonly", "a=sendrecv"), true, true));
+        Require(!SkydiveBackend.ValidMedia(answer.Replace("m=audio 9", "m=audio 0"), true, true));
+        var handler = new Fake { WithVoice = true, WithTask = true, Answer = answer };
+        var engine = new SkydiveEngine("workspace", "sd-fast", "low");
+        using var backend = new SkydiveBackend(Token(), "user", handler);
+        await Reject(() => backend.ExchangeAsync(engine, VoiceOffer, null, default, () => { }, true), CodexIssue.Signaling);
+        await Reject(() => backend.ExchangeAsync(engine, VoiceOffer, Sentinel, default, () => { }), CodexIssue.Signaling);
+        Require(handler.Posts == 0);
+        await backend.ExchangeAsync(engine, VoiceOffer, Sentinel, default, () => { }, true);
+        Require(handler.Posts == 1);
+        Console.WriteLine("PASS Skydive voice SDP: explicit send-only, no remote audio, no microphone during connection check");
+
+        using var segment = new CancellationTokenSource();
+        var control = new SkyRunControl("test");
+        control.Attach(segment);
+        long testClock = 0;
+        var clocked = new SkyVoiceGate(() => testClock);
+        clocked.SetReady();
+        long old = clocked.Enable();
+        testClock = 15000;
+        Require(clocked.Enable() > old && !clocked.Current(old));
+        var gate = control.Voice;
+        byte Flag(byte[] packet)
+        {
+            byte result = 255;
+            gate.Commit(packet, value => result = value);
+            return result;
+        }
+        Require(gate.Enable() == 0 && !gate.Enabled);
+        control.Ready();
+        long first = gate.Enable();
+        Require(first > 0 && gate.Enabled && gate.Enable() == 0);
+        var samples = System.Runtime.InteropServices.Marshal.AllocHGlobal(1920);
+        try
+        {
+            var synthetic = new byte[1920];
+            Array.Fill(synthetic, (byte)40);
+            System.Runtime.InteropServices.Marshal.Copy(synthetic, 0, samples, synthetic.Length);
+            Require(!gate.Push(first, samples, 1));
+            for (int i = 0; i < 8; i++) Require(gate.Push(first, samples, 960));
+            var frame = gate.Take()!;
+            Require(frame.Length == 1945 && BitConverter.ToInt64(frame, 8) == 5 && gate.Level > 0 && Flag(frame) == 1);
+            gate.Mute();
+            Require(Flag(frame) == 0 && gate.Take() == null && !gate.Push(first, samples, 960));
+            long next = gate.Enable();
+            Require(next > first && gate.Push(next, samples, 960) && Flag(frame) == 0);
+            var late = gate.Take()!;
+            Array.Clear(late, 16, 8);
+            Require(Flag(late) == 0);
+            control.Pause();
+            Require(segment.IsCancellationRequested && !gate.Enabled && !control.Connected && control.Paused && gate.Enable() == 0);
+            var resume = control.WaitForResumeAsync(default);
+            Require(control.CanResume && !resume.IsCompleted);
+            control.Resume();
+            await resume;
+            using var second = new CancellationTokenSource();
+            control.Attach(second);
+            control.Ready();
+            Require(!gate.Enabled && !gate.Push(next, samples, 960) && !gate.NonSilentAudioSent);
+            var resumed = gate.Enable();
+            Array.Clear(synthetic);
+            System.Runtime.InteropServices.Marshal.Copy(synthetic, 0, samples, synthetic.Length);
+            for (int i = 0; i < 10; i++)
+            {
+                Require(gate.Push(resumed, samples, 960));
+                gate.MarkSent(gate.Take()!);
+            }
+            Require(!gate.NonSilentAudioSent);
+            for (int i = 0; i < 1920; i += 4) synthetic[i + 1] = 12;
+            System.Runtime.InteropServices.Marshal.Copy(synthetic, 0, samples, synthetic.Length);
+            for (int i = 0; i < 6; i++)
+            {
+                Require(gate.Push(resumed, samples, 960));
+                gate.MarkSent(gate.Take()!);
+                Require(gate.NonSilentAudioSent == (i == 5));
+            }
+            Require(!gate.AfterVoice(0) && gate.AfterVoice(Environment.TickCount64 + 1));
+            control.Disconnect();
+            Require(gate.Enable() == 0);
+        }
+        finally { System.Runtime.InteropServices.Marshal.FreeHGlobal(samples); }
+        Console.WriteLine("PASS Skydive voice gate: bounded PCM, mute, stale frames, pause, resume muted, disconnect");
+    }
+
     internal static async Task RunAsync()
     {
         var mock = new Fake();
@@ -208,17 +299,18 @@ internal static class SkydiveChecks
         await Reject(() => Task.FromResult(new SkydiveBackend(Token(""), "user", mock)), CodexIssue.Workspace);
         await Reject(() => Task.FromResult(new SkydiveBackend(Token(), "user", mock, "other")), CodexIssue.Workspace);
         await Reject(() => Task.FromResult(new SkydiveBackend(Token(), Sentinel, mock)), CodexIssue.Identity);
-        Require(SkydiveBackend.VideoOnly(Sdp, false) && SkydiveBackend.VideoOnly(Accepted, true));
+        Require(SkydiveBackend.ValidMedia(Sdp, false) && SkydiveBackend.ValidMedia(Accepted, true));
         foreach (var section in new[] { "", Audio + Audio, Audio.Replace("a=inactive", "a=sendrecv"),
             Audio.Replace("a=inactive", "a=recvonly"), Audio.Replace("a=inactive", "a=sendonly"),
             Audio.Replace("a=inactive", ""), Audio + "a=ssrc:123\r\n", Audio + "a=msid:stream voice\r\n",
             Audio + "a=sendrecv\r\n", Audio.Replace("opus/48000/2", "H264/90000"), Audio.Replace("111 opus", "110 opus") })
         {
-            Require(!SkydiveBackend.VideoOnly(Sdp.Replace(Audio, section), false));
-            Require(!SkydiveBackend.VideoOnly(Accepted.Replace(Audio, section), true));
+            Require(!SkydiveBackend.ValidMedia(Sdp.Replace(Audio, section), false));
+            Require(!SkydiveBackend.ValidMedia(Accepted.Replace(Audio, section), true));
         }
-        Require(!SkydiveBackend.VideoOnly(Sdp, true) && !SkydiveBackend.VideoOnly(Accepted, false));
+        Require(!SkydiveBackend.ValidMedia(Sdp, true) && !SkydiveBackend.ValidMedia(Accepted, false));
         Console.WriteLine("PASS Skydive SDP: inactive Opus only, no audio source, reject live or ambiguous directions");
+        await VoiceChecks();
         Commands();
         var engine = new SkydiveEngine("workspace", "sd-fast", "low");
         Task<byte[]> Call() => backend.ExchangeAsync(engine, Sdp, null, default);

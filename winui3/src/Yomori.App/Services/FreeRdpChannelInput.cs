@@ -87,6 +87,7 @@ internal sealed class FreeRdpChannelInput
     }
 
     internal int Confirmed => _run.Confirmed;
+    internal bool Resumable => _run.Resumable;
     internal bool Challenge => _initial.State.Pattern != null;
 
     internal async Task<string> VerifyDriveFrameAsync(CodexFrame frame, CancellationToken ct)

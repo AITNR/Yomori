@@ -45,6 +45,30 @@ public sealed partial class SettingsPage
     private void InitializeSkydive()
     {
         SkyChannel.DisplayMemberPath = nameof(RdpChannel.DisplayName);
+        SkyVoiceEnabled.Toggled += async (_, _) =>
+        {
+            if (_skySync || !_skyActive) return;
+            var next = SkyConfig.Copy();
+            next.VoiceEnabled = SkyVoiceEnabled.IsOn;
+            if (!SkyIdle || SkySession.Preview != null || !SaveSkyConfig(next))
+            {
+                SkySync(() => SkyVoiceEnabled.IsOn = SkyConfig.VoiceEnabled);
+                return;
+            }
+            await RefreshVoiceDevicesAsync();
+        };
+        SkyMicrophone.SelectionChanged += (_, _) =>
+        {
+            if (_skySync || !SkyIdle || !SkyConfig.VoiceEnabled || SkyMicrophone.SelectedItem is not SkydiveMicrophone.Endpoint device) return;
+            var next = SkyConfig.Copy();
+            next.MicrophoneId = device.Id;
+            if (!SaveSkyConfig(next))
+            {
+                SkySync(() => SkyMicrophone.SelectedItem = (SkyMicrophone.ItemsSource as SkydiveMicrophone.Endpoint[])?.FirstOrDefault(x => x.Id == SkyConfig.MicrophoneId));
+                return;
+            }
+            SkyVoiceStatus.Text = "已记住设备。当前没有采集声音。";
+        };
         SkySaveEngine.Click += (_, _) =>
         {
             if (!SkyIdle || SkySession.Preview != null) return;
@@ -118,6 +142,30 @@ public sealed partial class SettingsPage
         _skyTimer.Tick += (_, _) => WatchSkyTarget();
     }
 
+    private int _voiceDeviceList;
+    private async Task RefreshVoiceDevicesAsync()
+    {
+        int request = ++_voiceDeviceList;
+        SkyMicrophone.Visibility = SkyConfig.VoiceEnabled ? Visibility.Visible : Visibility.Collapsed;
+        SkySync(() => SkyMicrophone.ItemsSource = null);
+        SkyVoiceStatus.Text = SkyConfig.VoiceEnabled ? "正在列出主控录音设备…" : "文字模式。可在开始前点麦克风，仅为本轮启用。";
+        if (!SkyConfig.VoiceEnabled) return;
+        try
+        {
+            var items = await SkydiveMicrophone.ListAsync();
+            if (!_skyActive || request != _voiceDeviceList || !SkyConfig.VoiceEnabled) return;
+            var chosen = items.FirstOrDefault(x => x.Id == SkyConfig.MicrophoneId);
+            SkySync(() => { SkyMicrophone.ItemsSource = items; SkyMicrophone.SelectedItem = chosen; });
+            SkyVoiceStatus.Text = items.Length == 0 ? "没有可用的主控麦克风。" : chosen != null ? "只有本轮授权并点亮麦克风才会发送声音。" :
+                SkyConfig.MicrophoneId.Length == 0 ? "未指定设备时，启动前会显示本轮使用的通讯默认麦克风。" : "上次设备不可用，请重新选择。";
+        }
+        catch (Exception)
+        {
+            FailureLog.Write("sky.mic-list", code: 1, level: FailureLog.Level.Warning, localOnly: true);
+            if (_skyActive && request == _voiceDeviceList) SkyVoiceStatus.Text = "无法读取麦克风列表，请检查系统权限和同版本组件。";
+        }
+    }
+
     private void SkySync(Action set)
     {
         var previous = _skySync;
@@ -135,6 +183,8 @@ public sealed partial class SettingsPage
         await SkySession.Settled;
         if (!_skyActive || epoch != _skyEpoch) return;
         _skyChannels = VM.Config.Rdp.Channels.Where(c => c != null && RdpTargets.IsLocal(c.Host)).ToArray();
+        SkySync(() => SkyVoiceEnabled.IsOn = SkyConfig.VoiceEnabled);
+        _ = RefreshVoiceDevicesAsync();
         SkyRealtimeModel.Text = SkyConfig.RealtimeModel;
         SkyEffort.SelectedItem = SkyEffort.Items.OfType<ComboBoxItem>().FirstOrDefault(item => item.Tag as string == SkyConfig.ReasoningEffort);
         SkyEngineStatus.Text = "顶部启动使用已保存的模型和推理强度。";
@@ -153,6 +203,7 @@ public sealed partial class SettingsPage
     {
         if (!_skyActive) return;
         _skyActive = false;
+        ++_voiceDeviceList;
         ++_skyEpoch;
         _skyTimer.Stop();
         if (!SkySession.HeaderOwns) _ = SkySession.StopAsync();

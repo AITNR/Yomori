@@ -34,6 +34,7 @@
     <Compile Include="..\..\src\Yomori.App\Services\CodexAppServerClient.cs" Link="Production\CodexAppServerClient.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\CodexFrame.cs" Link="Production\CodexFrame.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\SkydiveCommands.cs" Link="Production\SkydiveCommands.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\SkydiveVoice.cs" Link="Production\SkydiveVoice.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\SkyReceipt.cs" Link="Production\SkyReceipt.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\SkyTestRun.cs" Link="Production\SkyTestRun.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\SkydiveEngine.cs" Link="Production\SkydiveEngine.cs" />

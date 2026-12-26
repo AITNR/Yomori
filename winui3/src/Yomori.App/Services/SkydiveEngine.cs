@@ -35,7 +35,7 @@ internal sealed class SkydiveBackend : IDisposable
         {
             2 => "服务应答缺少可核实的会话或传输信息。",
             3 => "服务应答的会话、模型或数据通道不匹配。",
-            4 => "服务应答未确认视频方向或音频禁用状态，未应用应答。",
+            4 => "服务应答未确认本轮授权的音视频方向，未应用应答。",
             _ => "本地连接请求不符合实时协商要求，未发送。"
         };
         return new CodexFailure(reason, CodexIssue.Signaling);
@@ -180,9 +180,8 @@ internal sealed class SkydiveBackend : IDisposable
         }
     }
 
-    // No audio track is negotiated. An explicit inactive Opus section is required for
-    // signaling compatibility; directions are scoped to the media section, not the SDP.
-    internal static bool VideoOnly(string sdp, bool answer)
+    // Directions are per media section. Never accept remote audio or a voice upgrade.
+    internal static bool ValidMedia(string sdp, bool answer, bool voice = false)
     {
         if (sdp.Length is < 10 or > 131072 || !sdp.StartsWith("v=0\r\n", StringComparison.Ordinal) || sdp.Contains('\0')) return false;
         var sections = sdp.Replace("\r\n", "\n").Split("\nm=", StringSplitOptions.None);
@@ -196,15 +195,16 @@ internal sealed class SkydiveBackend : IDisposable
             if (lines.Length == 0 || lines.Any(l => l.StartsWith("m=", StringComparison.OrdinalIgnoreCase))) return false;
             var media = lines[0].Split(' ', StringSplitOptions.RemoveEmptyEntries);
             if (media.Length < 4 || !seen.Add(media[0]) || !ushort.TryParse(media[1], out var port) ||
-                (port == 0 && !(answer && media[0] == "audio"))) return false;
+                (port == 0 && !(!voice && answer && media[0] == "audio"))) return false;
             var directions = lines.Where(Direction).ToArray();
             bool HasCodec(string codec) => lines.Any(l => l.StartsWith("a=rtpmap:", StringComparison.Ordinal) &&
                 l.EndsWith(" " + codec, StringComparison.OrdinalIgnoreCase) && media.Skip(3).Contains(l[9..l.IndexOf(' ')]));
             switch (media[0])
             {
                 case "audio":
-                    if (directions.Length != 1 || directions[0] != "a=inactive" ||
-                        lines.Any(l => l.StartsWith("a=msid:", StringComparison.OrdinalIgnoreCase) || l.StartsWith("a=ssrc", StringComparison.OrdinalIgnoreCase)) ||
+                    string expected = !voice ? "a=inactive" : answer ? "a=recvonly" : "a=sendonly";
+                    if (directions.Length != 1 || directions[0] != expected ||
+                        ((!voice || answer) && lines.Any(l => l.StartsWith("a=msid:", StringComparison.OrdinalIgnoreCase) || l.StartsWith("a=ssrc", StringComparison.OrdinalIgnoreCase))) ||
                         (port != 0 && !HasCodec("opus/48000/2"))) return false;
                     break;
                 case "video":
@@ -219,10 +219,10 @@ internal sealed class SkydiveBackend : IDisposable
         return seen.Count == 3;
     }
 
-    internal async Task<byte[]> ExchangeAsync(SkydiveEngine engine, string sdp, string? task, CancellationToken ct, Action? authorize = null)
+    internal async Task<byte[]> ExchangeAsync(SkydiveEngine engine, string sdp, string? task, CancellationToken ct, Action? authorize = null, bool voice = false)
     {
         if (engine.Workspace != _workspace) throw new CodexFailure("登录工作区已改变，请重新核对账号。", CodexIssue.Workspace);
-        if (!VideoOnly(sdp, answer: false)) throw Signaling();
+        if ((voice && task == null) || !ValidMedia(sdp, answer: false, voice: voice)) throw Signaling();
         SkydiveEngine.Validate(engine.Model, engine.Effort);
         if (task != null && (string.IsNullOrWhiteSpace(task) || task.Length > 1000 || authorize == null)) throw Signaling();
         object[] input = task == null ? [] : [new { type = "message", role = "user",
@@ -256,7 +256,7 @@ internal sealed class SkydiveBackend : IDisposable
             (accepted.TryGetProperty("model", out _) && Text(accepted, "model") != engine.Model) ||
             (transport.TryGetProperty("dcid", out var dcid) && (dcid.ValueKind != JsonValueKind.Number || !dcid.TryGetInt32(out var channel) || channel != 0)) ||
             (transport.TryGetProperty("type", out _) && Text(transport, "type") is not ("answer" or "webrtc"))) throw Signaling(3);
-        if (!VideoOnly(body, answer: true)) throw Signaling(4);
+        if (!ValidMedia(body, answer: true, voice: voice)) throw Signaling(4);
         ObjectCheck(accepted);
         ObjectCheck(transport);
         ct.ThrowIfCancellationRequested();

@@ -7,6 +7,7 @@ internal sealed class SkyTestRun(SkyReceipt initial, int cx, int cy)
     private SkyReceipt _previous = initial;
     internal int Confirmed { get; private set; }
     internal bool Pending { get; private set; }
+    internal bool Resumable => !_failed && !_inFlight && !Pending;
 
     internal async Task RunAsync(bool single, Func<int, CancellationToken, Task<SkyReceipt>> inspect,
         Action<SkyStep, SkyReceipt, bool> submit, Action settled, Action<string> status, CancellationToken stop)

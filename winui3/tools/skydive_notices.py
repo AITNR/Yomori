@@ -17,6 +17,8 @@ def main():
     packages = data['packages']
     if [p['version'] for p in packages if p['name'] == 'webrtc'] != ['0.14.0']:
         raise SystemExit('Unexpected WebRTC dependency')
+    if {p['name']: p['version'] for p in packages if p['name'] in ('opus', 'audiopus_sys')} != {'opus': '0.3.1', 'audiopus_sys': '0.2.2'}:
+        raise SystemExit('Unexpected Opus codec dependency')
     if {'enigo', 'xcap', 'cpal', 'screenshots', 'rdev'} & {p['name'] for p in packages}:
         raise SystemExit('Unexpected capture, audio or input library')
     text = [(UPSTREAM / 'NOTICE').read_text('utf-8'),
@@ -31,6 +33,8 @@ def main():
         path = Path(pkg['manifest_path']).parent
         text.append(f"{name} {pkg['version']} | {pkg['license'] or 'see license file'} | {source}")
         files = [p for p in path.iterdir() if p.is_file() and p.name.upper().startswith(('LICENSE', 'COPYING', 'NOTICE', 'COPYRIGHT', 'LICENCE'))]
+        if name == 'audiopus_sys':
+            files.extend([path / 'opus/COPYING', path / 'opus/LICENSE_PLEASE_READ.txt'])
         if pkg.get('license_file'):
             files.append(path / pkg['license_file'])
         if not files and not pkg['license']:

@@ -68,6 +68,9 @@ internal static class SkydiveConfigChecks
             Check(new SkydiveConfig().PreferredMode == SkydiveConfig.Subscription && sky.PreferredMode == SkydiveConfig.Subscription,
                 "Fresh and missing sections must default to subscription");
             Check(sky.RealtimeModel == "sd-fast" && sky.ReasoningEffort == "low" && sky.DriveProfile == null, "Unexpected live defaults");
+            Check(!sky.VoiceEnabled && !new SkydiveConfig().VoiceEnabled && sky.MicrophoneId.Length == 0, "Voice must default off");
+            sky.VoiceEnabled = true;
+            sky.MicrophoneId = "mic-test";
             sky.ReasoningEffort = "medium";
             sky.PreferredMode = SkydiveConfig.Native;
             var first = new SkydiveProfile { Name = "one", ChannelId = "a", ProcessExe = "game.exe", InstructionTemplate = "menu" };
@@ -82,6 +85,11 @@ internal static class SkydiveConfigChecks
             manager.Save(config);
             var restored = manager.LoadExisting();
             Check(restored.Skydive.DriveProfile == first && restored.Skydive.RealtimeModel == "sd-fast" && restored.Skydive.ReasoningEffort == "medium", "Realtime profile was not preserved");
+            Check(restored.Skydive.VoiceEnabled && restored.Skydive.MicrophoneId == "mic-test", "Explicit microphone preference lost");
+            var badDevice = restored.Skydive.Copy();
+            badDevice.MicrophoneId = "bad\n";
+            badDevice.Sanitize();
+            Check(!badDevice.VoiceEnabled && badDevice.MicrophoneId == "" && restored.Skydive.VoiceEnabled, "Bad device inherited consent");
             var duplicate = restored.Skydive.Copy();
             duplicate.Profiles.Add(first);
             duplicate.Sanitize();
@@ -108,7 +116,7 @@ internal static class SkydiveConfigChecks
             Check(repaired.Id != second.Id && repaired.ProcessExe == "" && repaired.InstructionTemplate == "", "Unsafe or duplicate hints survived");
             using var doc = JsonDocument.Parse(File.ReadAllText(path));
             var section = doc.RootElement.GetProperty("skydive");
-            Check(section.EnumerateObject().All(p => p.Name is "profiles" or "default_model" or "default_engine" or "preferred_mode" or "drive_profile_id" or "realtime_model" or "reasoning_effort"), "Unexpected account state");
+            Check(section.EnumerateObject().All(p => p.Name is "profiles" or "default_model" or "default_engine" or "preferred_mode" or "drive_profile_id" or "realtime_model" or "reasoning_effort" or "voice_enabled" or "microphone_id"), "Unexpected account state");
             foreach (var row in section.GetProperty("profiles").EnumerateArray())
                 Check(row.EnumerateObject().All(p => p.Name is "id" or "name" or "channel_id" or "process_exe" or "model_override" or "engine_override" or "instruction_template"), "Unexpected live window state");
             using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))

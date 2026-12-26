@@ -20,7 +20,7 @@ internal static class SkydiveLive
     [DllImport("kernel32.dll")]
     private static extern uint WaitForSingleObject(SafeProcessHandle process, uint timeout);
 
-    private static FileStream Verified(string name, string key)
+    internal static FileStream Verified(string name, string key)
     {
         var file = File.Open(Path.Combine(AppContext.BaseDirectory, name), FileMode.Open, FileAccess.Read, FileShare.Read);
         try
@@ -40,7 +40,7 @@ internal static class SkydiveLive
 
     // The probe-only binding is required for every video session. A connection check never
     // acquires a capture slot, sends a prompt or grants control.
-    internal sealed record Drive(WindowGpuCapture Capture, FreeRdpChannelInput Input, string TaskText,
+    internal sealed record Drive(WindowGpuCapture Capture, FreeRdpChannelInput Input, string TaskText, SkyRunControl Control,
         Func<CancellationToken, Task<(CodexFrame Frame, string Proof)>> Observe,
         Func<SkyStep, CodexFrame, CancellationToken, Task> Execute);
 
@@ -72,39 +72,50 @@ internal static class SkydiveLive
             using var process = new SafeProcessHandle(p, true);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
             using var kill = deadline.Token.Register(job.Dispose);
-            Task? pump = null;
+            Task? pump = null, audioPump = null;
+            bool voice = drive?.Control.VoiceAllowed == true;
+            using var writer = new SemaphoreSlim(1, 1);
+            var voiceReceipts = Channel.CreateBounded<char>(1);
             try
             {
                 send.DisposeLocalCopyOfClientHandle();
                 read.DisposeLocalCopyOfClientHandle();
                 var token = deadline.Token;
                 // Anonymous pipes are synchronous. Closing the job breaks a blocked read/write on revocation.
-                async Task Send(char kind, ReadOnlyMemory<byte> data)
+                async Task<bool> Send(char kind, ReadOnlyMemory<byte> data, byte[]? pcm = null)
                 {
-                    check();
-                    await Task.Run(() =>
+                    await writer.WaitAsync(token);
+                    try
                     {
-                        token.ThrowIfCancellationRequested();
-                        var header = new byte[5];
-                        header[0] = checked((byte)kind);
-                        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(1), data.Length);
-                        send.Write(header);
-                        token.ThrowIfCancellationRequested();
-                        if (drive == null || kind == 'A') send.Write(data.Span);
-                        else
+                        check();
+                        if (pcm != null && (!voice || !drive!.Control.Voice.CanQueue(pcm))) return false;
+                        await Task.Run(() =>
                         {
-                            // The small trailing commit byte is the point a complete pipe packet
-                            // becomes readable. Do not hold the agent gate during a large write.
-                            send.Write(data.Span[..^1]);
-                            var target = drive.Capture.Window.Target;
-                            target.Server.CommitObservation(target.Generation, target.Epoch, () =>
+                            token.ThrowIfCancellationRequested();
+                            var header = new byte[5];
+                            header[0] = checked((byte)kind);
+                            BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(1), data.Length);
+                            send.Write(header);
+                            token.ThrowIfCancellationRequested();
+                            if (drive == null || kind is 'A' or 'P') send.Write(data.Span);
+                            else
                             {
-                                token.ThrowIfCancellationRequested();
-                                send.WriteByte(data.Span[^1]);
-                                return ValueTask.CompletedTask;
-                            }).GetAwaiter().GetResult();
-                        }
-                    }, token);
+                                // The peer cannot process an incomplete packet. A muted PCM frame
+                                // commits with a zero tombstone and is discarded before encoding.
+                                send.Write(data.Span[..^1]);
+                                var target = drive.Capture.Window.Target;
+                                target.Server.CommitObservation(target.Generation, target.Epoch, () =>
+                                {
+                                    token.ThrowIfCancellationRequested();
+                                    if (pcm == null) send.WriteByte(data.Span[^1]);
+                                    else drive.Control.Voice.Commit(pcm, send.WriteByte);
+                                    return ValueTask.CompletedTask;
+                                }).GetAwaiter().GetResult();
+                            }
+                        }, token);
+                        return true;
+                    }
+                    finally { writer.Release(); }
                 }
                 Task<(char Kind, byte[] Body)> Receive() => Task.Run(() =>
                 {
@@ -113,14 +124,15 @@ internal static class SkydiveLive
                     var kind = (char)header[0];
                     int n = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(1));
                     if (kind switch { 'O' => n is < 1 or > 131072, 'D' => n is < 1 or > 65536,
-                        'R' or 'B' or 'F' => n != 0, _ => true }) throw new InvalidDataException();
+                        'R' or 'B' or 'F' or 'm' or 'x' => n != 0, _ => true }) throw new InvalidDataException();
                     var data = new byte[n];
                     read.ReadExactly(data);
                     token.ThrowIfCancellationRequested();
                     return (kind, data);
                 }, token);
-                status("正在生成 WebRTC 请求，音频收发已停用…");
+                status(voice ? "正在协商语音通道，尚未开麦…" : "正在生成 WebRTC 请求，音频收发已停用…");
                 deadline.CancelAfter(TimeSpan.FromSeconds(14));
+                await Send('P', new byte[] { voice ? (byte)1 : (byte)0 });
                 var offer = await Receive();
                 if (offer.Kind != 'O') throw new CodexFailure("实时组件未提供有效的视频协商信息。");
                 check();
@@ -128,11 +140,13 @@ internal static class SkydiveLive
                 if (drive != null) await drive.Observe(token);
                 await requireAccount(token);
                 check();
-                string? task = drive == null ? null : drive.TaskText + "\n仅操作当前隔离测试窗。每一步先读取画面上方的六位画面码，" +
+                string? task = drive == null ? null : (drive.TaskText.Length == 0 ? "等待用户的语音指令，未听到明确任务前不得操作。" : drive.TaskText) + "\n仅操作当前隔离测试窗。每一步先读取画面上方的六位画面码，" +
                     "用 label 命令的 text 只报告这六位数字；再发一个动作：press right、中央单击或中央下滚一格（dy=-1）。" +
                     "每步等新画面和新码。禁止其他输入。达成用户要求或不确定时用 task.finish 停止。";
+                if (drive != null && drive.Input.Confirmed > 0)
+                    task += $"\n本轮已经核实 {drive.Input.Confirmed} 步。以现在的画面为准，不重做已完成的步骤；目标已达成就结束。";
                 status(drive == null ? "测试实时连接，不发送任务或画面…" : "正在提交本轮文字任务并协商实时视频…");
-                var answer = await backend.ExchangeAsync(engine, new UTF8Encoding(false, true).GetString(offer.Body), task, token, check);
+                var answer = await backend.ExchangeAsync(engine, new UTF8Encoding(false, true).GetString(offer.Body), task, token, check, voice);
                 status("实时信令应答已核验，正在等待数据通道…");
                 deadline.CancelAfter(TimeSpan.FromSeconds(25));
                 await requireAccount(token);
@@ -165,6 +179,10 @@ internal static class SkydiveLive
                                 foreach (var cmd in commands.Ingest(message.Body))
                                     if (!ready.Writer.TryWrite(cmd)) throw SkydiveCommands.Invalid();
                             }
+                            else if (message.Kind is 'm' or 'x')
+                            {
+                                if (!voice || !voiceReceipts.Writer.TryWrite(message.Kind)) throw SkydiveCommands.Invalid();
+                            }
                             else if (message.Kind is not ('F' or 'B') || !receipts.Writer.TryWrite(message.Kind))
                                 throw SkydiveCommands.Invalid();
                         }
@@ -179,6 +197,17 @@ internal static class SkydiveLive
                         }
                     }
                 });
+                long lastVideo = 0;
+                async Task SendAudio(byte[] pcm)
+                {
+                    // Revalidate on the UI thread. Do not continue talking if video verification stalls.
+                    if (Environment.TickCount64 - lastVideo > 350) return;
+                    await requireAccount(token);
+                    check();
+                    if (Environment.TickCount64 - lastVideo > 350 || !await Send('M', pcm, pcm)) return;
+                    char receipt = await voiceReceipts.Reader.ReadAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(1), token);
+                    if (receipt == 'm') drive.Control.Voice.MarkSent(pcm);
+                }
                 async Task Commit(char kind, byte[] payload, char expected)
                 {
                     await requireAccount(token);
@@ -218,6 +247,16 @@ internal static class SkydiveLive
 
                         await Commit('V', frame, 'F');
                         previous = stamp;
+                        lastVideo = Environment.TickCount64;
+                        if (count == 0)
+                        {
+                            drive.Control.Ready();
+                            if (voice)
+                            {
+                                var captureMic = Export<SkydiveMicrophone.Capture>("sky_capture_mic");
+                                audioPump = SkydiveMicrophone.RunAsync(drive.Control, captureMic, SendAudio, status, deadline);
+                            }
+                        }
                         if (++count == 1 || count % 10 == 0)
                             status($"实时视频 {width}×{height} · 写入 {count} 帧 · 已核实 {drive.Input.Confirmed} 步");
                         while (ready.Reader.TryRead(out var command))
@@ -243,6 +282,8 @@ internal static class SkydiveLive
                                     await requireAccount(token);
                                     check();
                                     command.Fresh();
+                                    if (drive.TaskText.Length == 0 && !drive.Control.Voice.AfterVoice(command.Received))
+                                        throw new CodexFailure("尚未确认持续的非静音输入，未执行模型操作。", CodexIssue.Target);
                                     int before = drive.Input.Confirmed;
                                     if (before >= 5) throw SkydiveCommands.Invalid();
                                     await drive.Execute(step.Value, observation, token);
@@ -277,12 +318,17 @@ internal static class SkydiveLive
             }
             finally
             {
+                drive?.Control.Disconnect();
                 deadline.Cancel();
                 job.Dispose();
                 var exited = await Task.Run(() => WaitForSingleObject(process, 2500) == 0);
                 if (encoder != IntPtr.Zero) await Task.Run(() => release(encoder));
-                if (!exited) throw new CleanupUnconfirmed();
-                if (pump != null) await pump;
+                try
+                {
+                    if (audioPump != null) await audioPump;
+                    if (pump != null && exited) await pump;
+                }
+                finally { if (!exited) throw new CleanupUnconfirmed(); }
             }
         }
         finally { NativeLibrary.Free(lib); }
