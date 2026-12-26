@@ -100,7 +100,7 @@ public sealed partial class StatsPage
                     var findings = analyze ? BuildAnalysisEvents(snapshot, runs, shots, cancellation)
                         : sources.SelectMany(source => RuntimeStatsScreenshots.LegacyPoints(shots[source.Channel], runs, source.Channel, day)
                             .Select(point => new TimelineEvent(source.Label, point.Task, point.Run, point.Error))).ToArray();
-                    return (snapshot, findings);
+                    return (snapshot, AppendStallFindings(findings,runs,day));
                 }, cancellation);
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested) {
@@ -115,7 +115,9 @@ public sealed partial class StatsPage
                 else
                 {
                     _findingsReadFailure.Report(error);
-                    SetAnalysisStatus("无法读取异常记录。");
+                    SetAnalysisStatus("无法读取外部日志，显示已保存的卡死记录。");
+                    _findings = AppendStallFindings(Array.Empty<TimelineEvent>(), runs, day);
+                    if (_panPointer is null) RenderTimeline(animateChange:false);
                 }
                 return;
             }
@@ -208,6 +210,21 @@ public sealed partial class StatsPage
         for (var index = 0; index < shots.Count; index++)
             if (!shots[index].Raw && modelIds.Contains(shots[index].Id)) shots[index] = shots[index] with { Model = true };
         return shots;
+    }
+
+    private static TimelineEvent[] AppendStallFindings(TimelineEvent[] findings,IReadOnlyList<RuntimeStatsRun> runs, DateTime day)
+    {
+        var result = findings.ToList();
+        foreach (var run in runs.Where(r => r.CompletedAt.Date == day.Date && r.Record.TaskIndex>0 &&
+            r.Record.Status is "任务失败：画面卡死，已停止当前脚本" or "任务失败：画面卡死，未确认脚本退出"))
+        {
+            string id=$"stall:{run.Channel}:{run.ArchiveId}:{run.Record.TaskIndex}";
+            var label=$"第 {run.Record.TaskIndex} 项「{run.TaskName}」{run.Status}。画面连续 {run.Record.StallObservedMs/1000} 秒变化很小，阈值 {run.Record.StallThresholdSeconds} 秒，稳定 {run.Record.StallStableTiles}/16 块。"+
+                (run.Status.Contains("未确认",StringComparison.Ordinal) ? "后续任务未启动，请检查该通道的残留脚本。":"如属于正常等待，请调长检测时间或关闭自动处理。");
+            if (!result.Any(e=>e.Error.AnalysisId==id)) result.Add(new TimelineEvent(run.Source,run.TaskName,run,
+                new RuntimeStatsError(run.CompletedAt,label,null){ AnalysisId=id,Channel=run.Channel }));
+        }
+        return result.ToArray();
     }
 
     private static TimelineEvent[] BuildAnalysisEvents(TaskLogArchiveReplay.Archive[] archives,

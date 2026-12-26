@@ -464,3 +464,14 @@ YomoriAgent_<账户名>_<通道 id>
 在同一认证连接代次用 `mcp_call` 的 `queue_capabilities` 探测 `queue_recovery_v1`。`queue_inspect` 的 `text` 是原命令号，未绑定为空。桌面串行工作线程在先前输入退出后采样，返回 `session / command / idle / released / epoch / phase / sample / guarded`。`phase` 仅在最近结束的命令号相符时返回；`sample` 是 `[存在关联进程, [[PID, 父PID, 映像名], ...]]`，不完整返回 null。进程数据只供主控本地核查，不透传外部 MCP。
 
 本地确认后 `queue_guard` 携带随机 `key` 再采样，短时阻止新指令和桌面请求。主控复核证据与行版本后原子写入，最后用相同 `key` 发送 `queue_release`；保护最多 10 秒，释放的是核查保护而非按键或租约。失败保持未决。`task_done` 沿用严格旧帧：主控仅按异常标记、固定状态及对应耗时后缀映射脱敏原因，不解析自由日志。
+
+### 任务画面卡死（Rust 3.2.26，可选扩展）
+
+在当前已认证 TCP 会话代次中先以 `mcp_call.op=task_stall_capabilities` 探测精确值 `task_stall_v1`。未知版本不发送新字段/新帧。主控仅在同一代次的 command 附带 `"stallGuards":[{"index":2,"seconds":180}]`，序号是已启用及排序后的队列，从 1 起，不按名称定位。主控设置不进入普通任务 JSON。
+
+`task_stall_target` 查询指令 ID 和序号对应的当前尝试及状态；`task_stall_confirm` 带回相同尝试，返回有效期三秒的单次票据。确认后重新检查预览帧、连接、用户、任务、暂停及代次。传输只接受当前任务的证据，不提供 PID/进程名或通用停止入口：
+```json
+{"type":"task_stall_fail","id":"command","requestId":"0123456789abcdef0123456789abcdef","index":2,"attemptId":"opaque","ticket":"opaque","observedMs":180000,"stableTiles":13}
+{"type":"task_stall_reply","id":"command","requestId":"0123456789abcdef0123456789abcdef","index":2,"attemptId":"opaque","result":"pending"}
+```
+`pending` 不是退出确认；代理执行线程在自然完成/停止等检查之后独立核验并裁决。写出后回执丢失仅查询、不盲重发；最终结果只取该序号的 `task_done`。只提醒的旧主控/旧代理继续使用原有协议。

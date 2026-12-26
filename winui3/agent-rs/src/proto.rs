@@ -118,7 +118,18 @@ pub enum Frame {
         #[serde(default)]
         reason: String,
     },
+    TaskStallFail {
+        id:String, #[serde(rename="requestId")] request_id:String, index:i32,
+        #[serde(rename="attemptId")] attempt_id:String, ticket:String,
+        #[serde(rename="observedMs")] observed_ms:u64, #[serde(rename="stableTiles")] stable_tiles:u8,
+    },
+    TaskStallReply {
+        id:String, #[serde(rename="requestId")] request_id:String, index:i32,
+        #[serde(rename="attemptId")] attempt_id:String, result:String,
+    },
     Command {
+        #[serde(rename="stallGuards", default, skip_serializing_if="Vec::is_empty")]
+        stall_guards: Vec<crate::stall::Guard>,
         #[serde(default)]
         id: String,
         #[serde(rename = "createdAt", default)]
@@ -416,6 +427,7 @@ impl Frame {
             | Frame::Hello { id, .. }
             | Frame::HelloOk { id, .. }
             | Frame::HelloReject { id, .. }
+            | Frame::TaskStallFail { id, .. } | Frame::TaskStallReply { id, .. }
             | Frame::Command { id, .. }
             | Frame::Ack { id, .. }
             | Frame::Status { id, .. }

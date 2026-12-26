@@ -8500,7 +8500,15 @@ public sealed partial class MainViewModel : ObservableObject
         var isLocal = RdpTargets.IsLocal(host);
 
         // 本通道本轮的执行顺序（收尾恒在末位，与 TaskScopePlanner 同口径）
-        var orderedEnabled = tasks
+        List<TaskConfig> snapshot;
+        try { snapshot = tasks.Where(t => t is not null).Select(t => t.Clone()).ToList(); }
+        catch (Exception error)
+        {
+            FailureLog.Write("dispatch.freeze-task-configuration", error, commandId);
+            await FinishStartupOnUiAsync(session, "任务配置快照失败，未启动", commandId);
+            return;
+        }
+        var orderedEnabled = snapshot
             .Where(t => t is not null && TaskCompatibilityGuard.IsEffectivelyEnabled(t))
             .OrderBy(t => TaskTypeResolver.IsFinish(t) ? 1 : 0)
             .ThenBy(t => t.Order)
@@ -8641,14 +8649,32 @@ public sealed partial class MainViewModel : ObservableObject
             return;
         }
 
+        // Snapshot once before the asynchronous capability probe: controller evidence and agent guards
+        // must describe exactly the same immutable queue, including repeated scripts.
+        foreach (var t in orderedEnabled.Where(t => t.PreviewStallEnabled && t.PreviewStallForceStop &&
+            t.PreviewStallSeconds is < 60 or > 3600))
+            AppendLog($"[通道：{tag}]「{t.DisplayName}」的卡死阈值无效。本次仅提醒，请将时间设为 60–3600 秒。");
+        var stallTasks = FreezeStallTasks(orderedEnabled);
+        var guards = stallTasks.Select((t, i) => (t, i)).Where(p => p.t.Auto)
+            .Select(p => new TaskStallGuard(p.i + 1, p.t.Seconds)).ToList();
+        string? stallGeneration = null;
+        if (guards.Count > 0)
+        {
+            if (gateway is AgentSessionGateway sg && sg.Server.CurrentGeneration is { } g &&
+                (calendarGeneration is null || calendarGeneration == g) && await sg.Server.ProbeTaskStallAsync(g))
+                stallGeneration = g;
+            else { guards.Clear(); AppendLog($"[通道：{tag}] 任务卡死检测本次仅提醒，请更新通道代理并重新连接。"); }
+        }
         List<TaskConfig> commandTasks;
         try
         {
-            commandTasks = tasks.Select(t => t.Clone()).ToList();
+            commandTasks = snapshot;
             // Preview observation is controller-only. Do not put the feature into the wire config.
             foreach (var task in commandTasks)
             {
                 task.PreviewStallEnabled = false;
+                task.PreviewStallForceStop = false;
+                task.PreviewStallSeconds = null;
                 task.DailyPlanId = null;
             }
         }
@@ -8712,6 +8738,7 @@ public sealed partial class MainViewModel : ObservableObject
         {
             Id = commandId,
             Tasks = commandTasks,
+            StallGuards = guards.Count > 0 ? guards : null,
             ShutdownAfterDone = Config.ShutdownAfterDone,
             ShutdownDelaySeconds = Config.ShutdownDelaySeconds,
             EnableTimeoutScreenshot = Config.EnableTimeoutScreenshot,
@@ -8740,8 +8767,9 @@ public sealed partial class MainViewModel : ObservableObject
                 return;
             }
             if (calendar is not null) calendar.MayHaveSent = true; // exception/unknown result: do not resend
-            var sent = calendar is not null
-                ? ((AgentSessionGateway)gateway).WriteConditionalCommand(command, calendarGeneration!)
+            if (session.StopBeforeCommand) { await FinishStartupOnUiAsync(session, "已停止", command.Id); return; }
+            var sent = (calendarGeneration ?? stallGeneration) is { } dispatchGeneration
+                ? ((AgentSessionGateway)gateway).WriteConditionalCommand(command, dispatchGeneration)
                 : gateway.WriteCommand(command);
             if (!sent)
             {
@@ -8772,7 +8800,7 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 if (!_runBatch.IsPending(session)) return;
                 session.Begin(command.Id, tasks.Count, DateTimeOffset.Now, command.EnableModelLogErrorScreenshot);
-                TrackStallPreview(session, command.Id, orderedEnabled);
+                TrackStallPreview(session, command.Id, stallTasks, stallGeneration);
                 trackingCommand = true;
             }, commandId, "track-dispatched-command");
         }
@@ -9367,6 +9395,8 @@ public sealed partial class MainViewModel : ObservableObject
                         title = $"任务已跳过（{ev.Index}/{ev.Total}）";
                         body = ev.Headline;
                     }
+                    else if (ev.Result.Code is "preview_stall" or "preview_stall_cleanup_unconfirmed")
+                        body = $"{ev.Headline}（耗时 {ev.ElapsedSeconds} 秒）";
                     if (!NotificationService.Show(title, body, session.CommandId, ev.Index))
                     {
                         FailureLog.Write("dispatch.task-notification-rejected", correlation: session.CommandId, code: ev.Index);
@@ -9578,7 +9608,7 @@ public sealed partial class MainViewModel : ObservableObject
             ? session.Events
             : status?.Events ?? new List<RdpTaskEvent>();
 
-        var reasons = new List<string>();
+        var reasons = session.StallReasons.Take(RunSummary.MaxReasons).ToList();
         string? finished = null;
 
         foreach (var ev in source)
@@ -9601,7 +9631,7 @@ public sealed partial class MainViewModel : ObservableObject
 
             var name = string.IsNullOrWhiteSpace(ev.TaskName) ? "（未知任务）" : ev.TaskName.Trim();
             var detail = string.IsNullOrWhiteSpace(ev.Message) ? "异常结束" : ev.Message.Trim();
-            var line = $"任务「{name}」{detail}";
+            var line = ev.Result.Code is "preview_stall" or "preview_stall_cleanup_unconfirmed" ? ev.Headline : $"任务「{name}」{detail}";
 
             if (!reasons.Contains(line) && reasons.Count < RunSummary.MaxReasons)
             {

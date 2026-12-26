@@ -151,6 +151,7 @@ public sealed class RdpChannelSession
     public string LiveLogStatusText { get; private set; } = "等待本轮日志。";
 
     /// <summary>当前下发指令的 Id —— 用于校验桥里的 status.json 是不是本指令写的。</summary>
+    internal List<string> StallReasons { get; } = new();
     public string? CommandId { get; private set; }
 
     /// <summary>下发当前指令的时刻 —— 启动宽限期从这里起算。</summary>
@@ -242,6 +243,7 @@ public sealed class RdpChannelSession
     {
         _invalidChannelEvents.End();
         CommandId = commandId;
+        StallReasons.Clear();
         CaptureModelErrors = captureModelErrors;
         IssuedAt = now;
         Total = total;
@@ -645,6 +647,8 @@ public sealed class RdpChannelSession
             }
 
             tick.NewEvents.Add(ev);
+            if (ev.Kind==RdpEventKinds.TaskDone && ev.Result.Code is "preview_stall" or "preview_stall_cleanup_unconfirmed")
+                if (!StallReasons.Contains(ev.Headline)) StallReasons.Add(ev.Headline);
 
             // 只【记录】、不在这里收尾 —— 收尾统一由调用方在循环外做一次，
             // 否则中途停轮询后同一次调用还会继续走到后面的判定，容易重复触发。

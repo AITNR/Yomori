@@ -166,6 +166,13 @@ impl StopFlag {
             .map(|state| state.stopped).unwrap_or(true)
     }
 
+    fn wait_for_subtask(&self,cancel:&AtomicBool)->bool{
+        let Ok(mut s)=self.state.lock() else{return true};
+        while s.paused_at.is_some() && !s.stopped && !cancel.load(Ordering::Acquire){
+            let Ok((next,_))=self.signal.wait_timeout(s,Duration::from_millis(100)) else{return true};s=next;
+        }
+        s.stopped||cancel.load(Ordering::Acquire)
+    }
     pub fn is_emergency(&self) -> bool { self.emergency.load(Ordering::SeqCst) }
 
     /// 等 `timeout` 或停止请求。返回 true = 已停止。
@@ -189,6 +196,8 @@ pub struct RunnerConfig {
     pub enable_model_log_error_screenshot: bool,
     pub pre_wait_done_for_order: i32,
     pub include_stats_runs: bool,
+    pub stall_guards:Vec<crate::stall::Guard>,
+    pub stall_generation:String,
 }
 
 impl RunnerConfig {
@@ -202,6 +211,8 @@ pub enum RunOutcome {
     Continue,
     StopRequested,
     StopAll,
+    StallClaimed,
+    CleanupUnconfirmed,
 }
 
 pub struct RunSummary {
@@ -531,6 +542,8 @@ impl TailReadFailures {
 
 pub struct Runner {
     config: RunnerConfig,
+    stall: Mutex<crate::stall::Attempt>,
+    retained: Mutex<Vec<Option<Arc<proc::StallJob>>>>,
     tx: Arc<SessionOutput>,
     log: Arc<AgentLog>,
     stop: Arc<StopFlag>,
@@ -564,7 +577,7 @@ impl Runner {
         status_cache: Arc<Mutex<Option<Frame>>>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            config,
+            config, stall:Default::default(), retained:Default::default(),
             tx,
             log,
             stop,
@@ -580,6 +593,31 @@ impl Runner {
         })
     }
 
+    pub(crate) fn stall_query(&self,cmd:&str,generation:&str,op:&str,text:&str)->Option<String>{
+        if self.config.command_id!=cmd{return None;}
+        let (index,attempt)=if op=="task_stall_confirm"{
+            let v:serde_json::Value=serde_json::from_str(text).ok()?;
+            (i32::try_from(v.get("index")?.as_i64()?).ok()?,Some(v.get("attemptId")?.as_str()?.to_owned()))
+        }else{(text.parse().ok()?,None)};
+        let control=self.stop.state.lock().ok()?;
+        if control.stopped||control.paused_at.is_some(){return None;}
+        if generation!=self.config.stall_generation && attempt.is_some(){return None;}
+        self.stall.lock().ok()?.query(cmd,index,attempt.as_deref(),true)
+    }
+    pub(crate) fn stall_invalidate(&self,cmd:&str){
+        if self.config.command_id==cmd {if let Ok(mut a)=self.stall.lock(){a.invalidate();}}
+    }
+    pub(crate) fn stall_enqueue(&self,cmd:&str,generation:&str,r:crate::stall::Request)->&'static str{
+        if self.config.command_id!=cmd||self.config.stall_generation!=generation{return "stale";}
+        let Ok(ctl)=self.stop.state.lock() else{return "not_eligible"};
+        if ctl.stopped{return "already_finished";} if ctl.paused_at.is_some(){return "paused";}
+        let Ok(mut attempt)=self.stall.lock() else{return "not_eligible"};
+        attempt.enqueue(r,Instant::now())
+    }
+    fn stall_claim(&self,elapsed:Duration)->bool{
+        let Ok(ctl)=self.stop.state.lock() else{return false};
+        !ctl.stopped && ctl.paused_at.is_none() && self.stall.lock().is_ok_and(|mut a|a.claim(elapsed))
+    }
     pub fn stop_flag(&self) -> Arc<StopFlag> { Arc::clone(&self.stop) }
 
     // ---------------- 外部日志抽水（实时日志） ----------------
@@ -1158,6 +1196,10 @@ impl Runner {
             let token = self.start_log_tail(task);
             let outcome = self.run_one_task(task, index as i32 + 1, total, token);
             self.stop_log_tail(token);
+            if outcome==RunOutcome::CleanupUnconfirmed {
+                self.state.lock().unwrap().session_finish=finish_mode::KEEP;
+                return self.finish(false,"画面卡死，未确认脚本退出；后续任务未启动，请先检查残留脚本。");
+            }
             index += 1;
 
             if outcome != RunOutcome::Continue {
@@ -1233,35 +1275,82 @@ impl Runner {
 
     // ---------------- 单任务 ----------------
 
-    fn run_one_task(&self, task: &TaskSpec, index: i32, total: i32, log_token: Option<u64>) -> RunOutcome {
+    fn run_one_task(self: &Arc<Self>, task: &TaskSpec, index: i32, total: i32, log_token: Option<u64>) -> RunOutcome {
         // 「本次运行新出现了哪些进程」的基准必须在起进程**之前**拍。
         let (snapshot, baseline_complete) = self.observe_process_snapshot();
         let before: HashSet<u32> = snapshot.iter().map(|item| item.pid).collect();
-        let cancel = AtomicBool::new(false);
+        let seconds=crate::stall::threshold(&self.config.stall_guards,index,task.is_script() &&
+            wait_mode::normalize(&task.wait_mode)!=wait_mode::FIRE_AND_CONTINUE);
+        // If a prior item may leave an input producer, keep its job as identity evidence until empty.
+        let may_remain=task.is_script() && (wait_mode::normalize(&task.wait_mode)==wait_mode::FIRE_AND_CONTINUE ||
+            timeout_action::normalize(&task.timeout_action)==timeout_action::SKIP_AND_CONTINUE);
+        let job=(seconds.is_some() || may_remain && !self.config.stall_guards.is_empty())
+            .then(||proc::StallJob::new().map(Arc::new).map_err(|e|self.log(&format!("无法建立本项进程归属，仅提醒：{e}"))).ok()).flatten();
+        *self.stall.lock().unwrap()=crate::stall::Attempt::begin(index,total,seconds.unwrap_or(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut leave_running=false;
         let close_games = task.uses_script_exit_cleanup();
         let mut game_tracker = (close_games && task.game_process.trim().is_empty())
             .then(|| ScriptGameTracker::new(self, &before, baseline_complete, &task.process_keywords));
         let mut script_exited = false;
-        let outcome = std::thread::scope(|scope| {
-            let mut worker = None;
-            let outcome = self.run_one_task_core(task, index, total, log_token, &mut || {
-                if task.subtasks.iter().any(|step| step.enabled) {
-                    let start = self.stop.active_time();
-                    let cancel = &cancel;
-                    worker = Some(scope.spawn(move || self.run_subtasks(task, index, start, cancel)));
-                }
-            }, game_tracker.as_mut(), &mut script_exited);
-            self.set_log_shot_process(log_token, None);
-            if outcome != RunOutcome::Continue { cancel.store(true, Ordering::Release); }
-            if let Some(worker) = worker {
-                if worker.join().is_err() {
-                    self.log.trace("agent_subtask_panic", &self.config.command_id, index, 1, 0);
-                }
-            } else if !task.is_finish() && task.subtasks.iter().any(|step| step.enabled) && !self.stop.is_stopped() {
-                self.log(&format!("[子任务] {} 未启动，已跳过子任务。", task.display_name()));
+        let enter_lock=Arc::new(Mutex::new(()));
+        let mut worker=None;
+        let outcome=self.run_one_task_core(task,index,total,log_token,&mut || {
+            if task.subtasks.iter().any(|step|step.enabled) {
+                let start=self.stop.active_time();
+                let (runner,item,flag,owner)=(self.clone(),task.clone(),cancel.clone(),job.clone());
+                worker=Some(std::thread::spawn(move ||runner.run_subtasks(&item,index,start,&flag,owner.as_deref())));
             }
-            outcome
-        });
+        },game_tracker.as_mut(),&mut script_exited,job.as_deref(),&cancel,&enter_lock,&mut leave_running);
+        if outcome!=RunOutcome::StallClaimed {
+            self.stall.lock().unwrap().ready=false;self.stall_invalidate(&self.config.command_id);
+        }
+        self.set_log_shot_process(log_token,None);
+        if outcome!=RunOutcome::Continue {
+            let _enter=enter_lock.lock().unwrap();
+            cancel.store(true,Ordering::Release);self.stop.signal.notify_all();
+        }
+        if outcome==RunOutcome::StallClaimed {
+            let (evidence,seconds)={let a=self.stall.lock().unwrap();(a.request.clone(),a.seconds)};
+            let evidence=evidence.expect("claimed stall has evidence");
+            let all=self.state.lock().unwrap().tasks.clone();
+            let mut windows=HashSet::new(); let mut complete=true;
+            for task in &all {for key in &task.window_keywords {
+                let (hits,ok)=monitor::window_pids_by_keyword(key,&mut |f|self.record_process_failure(f));
+                complete &= ok;windows.extend(hits);
+            }}
+            let dir=expand_path(&task.script_path).and_then(|s|PathBuf::from(s).parent().map(|p|p.to_owned())).unwrap_or_default();
+            if let Some(j)=&job {j.seal();}
+            let deadline=Instant::now()+Duration::from_secs(10);
+            let mut result=job.as_ref().filter(|_|complete).ok_or_else(||"进程或游戏窗口归属不完整".to_string()).and_then(|job|
+                job.cleanup(&collect_protected_game_names(&all),&windows,&dir,is_shared_host));
+            if let Some(w)=worker.take() {
+                while !w.is_finished() && Instant::now()<deadline {std::thread::sleep(Duration::from_millis(30));}
+                if !w.is_finished() || w.join().is_err() {result=Err("未确认本项子任务工作线程退出".into());}
+            }
+            let elapsed=self.state.lock().unwrap().status.elapsed_seconds;
+            let name=task.display_name();
+            let status=if result.is_ok(){"任务失败：画面卡死，已停止当前脚本"}else{"任务失败：画面卡死，未确认脚本退出"};
+            self.log(&format!("第 {index} 项 {name}：{status}；观察 {}ms，阈值 {seconds}s，稳定 {}/16；实例 {}，请求 {}，核验 {:?}",
+                evidence.observed,evidence.stable,evidence.attempt,evidence.id,result));
+            self.log(&session_marker(&name,"END"));
+            self.mark_task_error(status);
+            self.stats.add_stall(&self.config.command_id,&name,elapsed as i64,status,&task.wait_mode,index,evidence.observed,seconds,evidence.stable);
+            self.raise_task_completed(&name,index,total,elapsed,status,true);
+            if result.is_err(){return RunOutcome::CleanupUnconfirmed;}
+            if let Some(job)=job.as_ref(){for pid in job.roots(){self.untrack(pid);}}
+            return if self.stop.is_stopped(){RunOutcome::StopRequested}else{RunOutcome::Continue};
+        }
+        if let Some(w)=worker {
+            if w.join().is_err() {self.log.trace("agent_subtask_panic",&self.config.command_id,index,1,0);}
+        }
+        if seconds.is_some() {
+            let _enter=enter_lock.lock().unwrap();
+            cancel.store(true,Ordering::Release); self.stop.signal.notify_all();
+        }
+        if leave_running && !self.config.stall_guards.is_empty(){
+            self.retained.lock().unwrap().push(job);
+        }
         self.record_candidates(task, &before);
         if script_exited && close_games && !self.stop.is_stopped() {
             self.close_games_after_script_exit(task, game_tracker.as_ref());
@@ -1269,7 +1358,7 @@ impl Runner {
         if self.stop.is_stopped() { RunOutcome::StopRequested } else { outcome }
     }
 
-    fn run_subtasks(&self, task: &TaskSpec, task_index: i32, start: Instant, cancel: &AtomicBool) {
+    fn run_subtasks(&self, task: &TaskSpec, task_index: i32, start: Instant, cancel: &AtomicBool, job:Option<&proc::StallJob>) {
         let mut steps: Vec<_> = task.subtasks.iter().filter(|step| step.enabled).collect();
         steps.sort_by_key(|step| step.delay_seconds);
         let cancelled = || self.stop.is_stopped() || cancel.load(Ordering::Acquire);
@@ -1283,7 +1372,7 @@ impl Runner {
         for step in steps {
             let offset = Duration::from_secs(step.delay_seconds.clamp(0, 3600) as u64);
             loop {
-                if self.stop.wait_while_paused() { return; }
+                if self.stop.wait_for_subtask(cancel) { return; }
                 let elapsed = self.stop.elapsed(start);
                 if elapsed >= offset { break; }
                 let left = offset - elapsed;
@@ -1301,10 +1390,11 @@ impl Runner {
                 let startup = Instant::now();
                 let mut report = |stage, code| self.log.trace(stage, &self.config.command_id, task_index,
                     i64::from(code), startup.elapsed().as_millis() as u64);
-                let (mut child, _replay_errors) = start_subtask(step, &self.log, replay_id.as_deref(), &mut report)?;
+                if cancelled(){return Err("已取消".into());}
+                let (mut child, _replay_errors) = start_subtask(step, &self.log, replay_id.as_deref(), job, &mut report)?;
                 let launched = self.stop.active_time();
                 loop {
-                    self.stop.wait_while_paused();
+                    self.stop.wait_for_subtask(cancel);
                     if cancelled() || self.stop.elapsed(launched) >= Duration::from_secs(120) {
                         let cancelled = cancelled();
                         if !cancelled {
@@ -1312,6 +1402,8 @@ impl Runner {
                                 self.log.trace("agent_gui_replay_timeout", id, child.pid() as i32, 120_000, 120_000);
                             }
                         }
+                        // A stall is settled once by the owning runner. Do not use the old blind subtree kill here.
+                        if cancelled && cancel.load(Ordering::Acquire) && self.stall.lock().unwrap().consumed {return Err("已取消".into());}
                         let status = self.observe_subtask(&mut child, &mut poll_error);
                         if !matches!(status, ProcessStatus::Exited(_)) && !child.terminate_tree_with(&mut |failure|
                             self.record_process_failure(failure)).ok {
@@ -1366,7 +1458,8 @@ impl Runner {
 
     fn run_one_task_core(&self, task: &TaskSpec, index: i32, total: i32, log_token: Option<u64>,
                          started: &mut dyn FnMut(), mut game_tracker: Option<&mut ScriptGameTracker<'_>>,
-                         script_exited: &mut bool) -> RunOutcome {
+                         script_exited: &mut bool,job:Option<&proc::StallJob>,cancel:&Arc<AtomicBool>,
+                         enter_lock:&Arc<Mutex<()>>,leave_running:&mut bool) -> RunOutcome {
         if task.is_wait() {
             started();
             return self.run_wait_task(task, index, total);
@@ -1489,10 +1582,11 @@ impl Runner {
             i64::from(code), startup.elapsed().as_millis() as u64);
         let elevation = launch_ok_ap.then(|| crate::integrity::probe_with_log(&self.log, &self.config.command_id, index));
         let start = if launch_ok_ap && elevation.flatten() != Some(true) {
+            if let Some(job)=job{job.invalidate();} // shell-brokered elevation cannot be proven contained before first instruction
             report("script_start_runas_selected", 0);
             proc::start_elevated(&file_name, &arguments, &working_directory, &mut report)
         } else {
-            proc::start_process(&file_name, &arguments, &working_directory, &mut report)
+            proc::start_scoped_process(&file_name, &arguments, &working_directory, job, &mut report)
         };
         let owner = match start {
             Ok(owner) => owner,
@@ -1597,6 +1691,7 @@ impl Runner {
 
         if fire_and_continue {
             self.set_log_shot_process(log_token, None);
+            *leave_running=true;
             self.log(&format!("任务「{name}」已按“启动后不等待”处理，继续后续任务。"));
             self.untrack(pid);
             self.stats.add(&self.config.command_id, &name, 0, "启动后不等待", &task.wait_mode);
@@ -1605,7 +1700,7 @@ impl Runner {
         }
 
         if task.confirm_enter_delay_seconds > 0 {
-            self.schedule_press_enter(task.confirm_enter_delay_seconds, &name);
+            self.schedule_press_enter(task.confirm_enter_delay_seconds, &name,Arc::clone(cancel),Arc::clone(enter_lock));
         }
 
         let mut last_emit_second = -1;
@@ -1748,6 +1843,18 @@ impl Runner {
                 }
             }
 
+            if job.is_some() || !self.config.stall_guards.is_empty(){
+                let eligible=confirmation==LaunchConfirmation::Confirmed && matches!(status,ProcessStatus::Running) &&
+                    job.is_some_and(|j|j.contains(pid)) && {
+                        let mut prior=self.retained.lock().unwrap(); prior.retain(|p|!p.as_ref().is_some_and(|j|j.empty())); prior.is_empty()
+                    };
+                {let mut a=self.stall.lock().unwrap();a.ready=true;a.eligible=a.seconds>0 && eligible;}
+                if self.stall_claim(elapsed) {
+                    cancel.store(true,Ordering::Release);
+                    self.raise_elapsed(now as i32); self.raise_status("画面卡死，正在核实脚本退出");
+                    return RunOutcome::StallClaimed;
+                }
+            }
             let elapsed = now as i32;
             if elapsed != last_emit_second {
                 last_emit_second = elapsed;
@@ -1771,6 +1878,8 @@ impl Runner {
                     }
                 }
 
+                self.stall.lock().unwrap().ready=false;
+                *leave_running=timeout_action::normalize(&task.timeout_action)==timeout_action::SKIP_AND_CONTINUE;
                 let outcome = self.handle_timeout(task, pid, &name);
 
                 if self.config.enable_timeout_screenshot {
@@ -2807,7 +2916,7 @@ impl Runner {
     ///
     /// 用可取消等待代替 sleep：用户点停止时这条定时任务不该还赖在原处，
     /// 更不该在停止之后往别人的窗口里送一个回车。
-    fn schedule_press_enter(&self, delay_seconds: i32, task_name: &str) {
+    fn schedule_press_enter(&self, delay_seconds: i32, task_name: &str, cancel:Arc<AtomicBool>, gate:Arc<Mutex<()>>) {
         let stop = Arc::clone(&self.stop);
         let log = Arc::clone(&self.log);
         let task_name = task_name.to_string();
@@ -2815,11 +2924,13 @@ impl Runner {
         let worker = std::thread::Builder::new().name("task-delayed-enter".into()).spawn(move || {
             let deadline = stop.active_time() + Duration::from_secs(delay_seconds.max(0) as u64);
             loop {
-                if stop.wait_while_paused() { return; }
+                if stop.wait_for_subtask(&cancel) { return; }
                 let left = deadline.saturating_duration_since(stop.active_time());
                 if left.is_zero() { break; }
                 if stop.wait(left.min(Duration::from_millis(POLL_MILLIS))) { return; }
             }
+            let _gate=gate.lock().unwrap();
+            if cancel.load(Ordering::Acquire)||stop.is_stopped(){return;}
             press_enter();
             log.line(&format!("任务「{task_name}」已按配置在 {delay_seconds} 秒后发送一次回车。"));
         });
@@ -2928,7 +3039,7 @@ fn expand_path(text: &str) -> Option<String> {
 ///
 /// `.bat` / `.cmd` 必须经 `cmd /d /s /c`，`.py` 走 `python`：直接 CreateProcess 一个
 /// 批处理会以 ERROR_BAD_EXE_FORMAT 失败，而错误信息完全看不出是"该用 cmd 起"。
-fn start_subtask(step: &task::SubtaskSpec, log: &Arc<AgentLog>, replay_id: Option<&str>,
+fn start_subtask(step: &task::SubtaskSpec, log: &Arc<AgentLog>, replay_id: Option<&str>,job:Option<&proc::StallJob>,
     report: &mut impl FnMut(&'static str, i32))
     -> Result<(ProcessOwner, Option<crate::gui_replay::ErrorCapture>), String> {
     if step.kind == "script" {
@@ -2946,7 +3057,7 @@ fn start_subtask(step: &task::SubtaskSpec, log: &Arc<AgentLog>, replay_id: Optio
         }
         let (file, args) = build_command(&path, !step.args.is_empty(), &step.args)?;
         let dir = std::path::Path::new(&path).parent().and_then(|p| p.to_str()).unwrap_or("");
-        return proc::start_process(&file, &args, dir, report).map(|owner| (owner, None)).map_err(|e| e.to_string());
+        return proc::start_scoped_process(&file, &args, dir, job,report).map(|owner| (owner, None)).map_err(|e| e.to_string());
     }
     if !matches!(step.locator.as_str(), "annotated" | "template" | "uia") {
         return Err("不支持的子任务类型或定位方式".to_string());
@@ -2966,11 +3077,12 @@ fn start_subtask(step: &task::SubtaskSpec, log: &Arc<AgentLog>, replay_id: Optio
     // 只有账户在 HKCU 里被改成 RemoteSigned 才跑得动脚本。通道里的目标账户通常没有这条
     // 覆盖 → powershell 直接拒绝执行 `-File GuiReplay.ps1`，子任务只剩「退出码 1」，
     // 而脚本**一行都没运行**（连日志都写不出来）。2026-12-02 现场就是这么翻车的。
-    let mut child = std::process::Command::new(powershell)
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-File"])
+    let mut command=std::process::Command::new(powershell);
+    command.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-OutputFormat", "Text", "-File"])
         .arg(script).args(["-Mode", &step.locator, "-InputFile", &profile])
         .env("YOMORI_GUI_REPLAY_ID", id)
-        .current_dir(dir).creation_flags(0x08000000).stderr(std::process::Stdio::piped()).spawn()
+        .current_dir(dir).creation_flags(0x08000000).stderr(std::process::Stdio::piped());
+    let mut child=if let Some(job)=job{job.spawn(&mut command,0x08000000)}else{command.spawn()}
         .map_err(|error| {
             log.trace("agent_gui_replay_start_failed", id, 0, i64::from(error.raw_os_error().unwrap_or(-1)), 0);
             error.to_string()

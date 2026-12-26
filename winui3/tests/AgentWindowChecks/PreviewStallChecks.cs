@@ -30,6 +30,26 @@ internal static class PreviewStallChecks
         for (var ms = 0; ms <= 70_000; ms += 5_000)
             Require(still.Observe(Frame(start + ms)) == (ms == 60_000), "sixty seconds, once only");
 
+        var longer = new PreviewStallDetector(180);
+        for (var ms=0; ms <= 185_000; ms+=5_000)
+            Require(longer.Observe(Frame(start+ms)) == (ms == 180_000), "configured 180s threshold");
+        var boundary = Frame(start);
+        for (int y=0;y<16;y++) for (int x=0;x<16;x++) boundary.Luma[y*64+x]+=4;
+        Require(PreviewStallDetector.CountStable(Frame(start).Luma, boundary.Luma)==16, "inclusive 1024");
+        boundary.Luma[0]++;
+        Require(PreviewStallDetector.CountStable(Frame(start).Luma, boundary.Luma)==15, "1025 is unstable");
+        foreach (var moving in new[] {4,5})
+        {
+            var d = new PreviewStallDetector();
+            for (var ms=0;ms<=60_000;ms+=5_000)
+            {
+                var sample = Frame(start+ms);
+                if (ms!=0) for (var i=0;i<moving;i++)
+                    for (var y=0;y<16;y++) for (var x=0;x<16;x++)
+                        sample.Luma[(i/4*16+y)*64+i%4*16+x]=180;
+                Require(d.Observe(sample) == (moving==4 && ms==60_000), "four vs five moving tiles");
+            }
+        }
         var interrupted = new PreviewStallDetector();
         for (var ms = 0; ms < 60_000; ms += 5_000)
             Require(!interrupted.Observe(Frame(start + ms)), "no early alert");

@@ -55,6 +55,7 @@ public sealed partial class TasksPage
             LibraryOwner.ShowLegacyTaskNotice();
             return;
         }
+        task.StallLibraryEditor = true;
         _settingsTask = task;
         _settingsGroup = group;
         _settingsChannel = null;

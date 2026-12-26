@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using Yomori.Models;
 using Yomori.Services;
 
@@ -8,12 +11,25 @@ namespace Yomori.ViewModels;
 
 public sealed partial class MainViewModel
 {
-    private sealed record PreviewStallTask(string DisplayName, bool Enabled);
+    private sealed record PreviewStallTask(string DisplayName, bool Enabled, bool Auto, int Seconds);
+    private static PreviewStallTask[] FreezeStallTasks(IReadOnlyList<TaskConfig> queue) => queue.Select(t =>
+    {
+        var enabled = t.PreviewStallEnabled && t.CanConfigurePreviewStall;
+        var seconds = t.PreviewStallSeconds ?? 60;
+        var valid = seconds is >= 60 and <= 3600;
+        return new PreviewStallTask(t.DisplayName, enabled, enabled && t.PreviewStallForceStop && valid, valid ? seconds : 60);
+    }).ToArray();
 
-    private sealed class PreviewStallRun(string commandId, PreviewStallTask[] tasks)
+    private sealed class PreviewStallRun(string commandId, PreviewStallTask[] tasks, string? generation)
     {
         internal string CommandId { get; } = commandId;
         internal PreviewStallTask[] Tasks { get; } = tasks;
+        internal readonly string? Generation = generation;
+        internal readonly CancellationTokenSource Lifetime = new();
+        internal string Attempt = "", Request = "", RequestState = "", Downgrade = "";
+        internal long RetryQueryAt, WrittenAt;
+        internal bool Querying;
+        internal int Epoch;
         internal int ActiveIndex;
         internal long NextRequestMs;
         internal long? PendingSinceMs;
@@ -27,6 +43,7 @@ public sealed partial class MainViewModel
         {
             if (Source is MstscaxCaptureSession mstsc) mstsc.CancelStallSample(this);
             if (Source is RdpEmbeddedClient embedded) embedded.CancelStallSample(this);
+            Epoch++;
             PendingSinceMs = null;
             Detector.Interrupt();
         }
@@ -35,6 +52,8 @@ public sealed partial class MainViewModel
         {
             Interrupt();
             Source = null;
+            Attempt = Request = RequestState = Downgrade = "";
+            RetryQueryAt = WrittenAt = 0;
             ActiveIndex = 0;
             NextRequestMs = 0;
             Available = null;
@@ -45,17 +64,20 @@ public sealed partial class MainViewModel
     // Accessed on the same main UI dispatcher as the real preview.
     private readonly Dictionary<RdpChannelSession, PreviewStallRun> _previewStalls = new();
 
-    private void TrackStallPreview(RdpChannelSession session, string commandId, IReadOnlyList<TaskConfig> orderedEnabled)
+    private void TrackStallPreview(RdpChannelSession session, string commandId, PreviewStallTask[] tasks, string? generation)
     {
         EndStallPreview(session);
-        var tasks = orderedEnabled.Select(task => new PreviewStallTask(task.DisplayName,
-            task.PreviewStallEnabled && task.CanConfigurePreviewStall)).ToArray();
-        if (tasks.Any(task => task.Enabled)) _previewStalls[session] = new(commandId, tasks);
+        if (tasks.Any(t => t.Enabled)) _previewStalls[session] = new(commandId, tasks, generation);
     }
 
     private void EndStallPreview(RdpChannelSession session)
     {
-        if (_previewStalls.Remove(session, out var run)) run.Interrupt();
+        if (_previewStalls.Remove(session, out var run))
+        {
+            run.Interrupt();
+            run.Lifetime.Cancel();
+            run.Lifetime.Dispose();
+        }
     }
 
     private void InterruptStallPreview(RdpChannelSession session)
@@ -97,6 +119,7 @@ public sealed partial class MainViewModel
         {
             run.ClearTask();
             run.ActiveIndex = index;
+            run.Detector = new(task.Seconds);
         }
 
         // Only continue through a fresh status for a script that actually started.
@@ -128,10 +151,20 @@ public sealed partial class MainViewModel
             run.ConnectionStartedAt = target.ConnectStartedAt;
             run.Revision = revision;
             run.NextRequestMs = 0;
-            run.Detector = new();
+            run.Detector = new(task.Seconds);
         }
 
         var now = PreviewStallDetector.NowMs();
+        var auto = task.Auto && run.Generation is not null && status.SourceGeneration == run.Generation &&
+            session.Gateway is AgentSessionGateway active && active.Server.CurrentGeneration == run.Generation;
+        if (auto && (run.Attempt.Length == 0 || run.RequestState is "unknown" or "pending") &&
+            now >= run.RetryQueryAt && !run.Querying)
+        {
+            run.RetryQueryAt = now + 3000;
+            _ = ReadStallTargetAsync(session, run, task);
+        }
+        // Before binding, observation is allowed solely for an explicit reminder-only response.
+        if (auto && (run.Request.Length > 0 || (run.Attempt.Length == 0 && run.Downgrade.Length == 0))) return;
         if (run.PendingSinceMs is { } started)
         {
             var fresh = source is MstscaxCaptureSession capture ? capture.TakeStallSample(run, now) :
@@ -148,10 +181,15 @@ public sealed partial class MainViewModel
                     run.Available = true;
                     if (run.Detector.Observe(sample))
                     {
-                        var message = $"任务「{task.DisplayName}」的通道预览连续 60 秒变化很小，疑似卡关。";
-                        AppendChannelLog(session, message);
-                        if (!NotificationService.Show($"Yomori：{session.DisplayName} 疑似卡关", message, run.CommandId, index))
-                            WarnNotificationOnce();
+                        if (auto && run.Attempt.Length > 0)
+                            _ = ConfirmStallAsync(session, run, task, sample, status.AgentUser);
+                        else
+                        {
+                            var message = $"任务「{task.DisplayName}」的通道预览连续 {task.Seconds} 秒变化很小，疑似卡死。";
+                            AppendChannelLog(session, message);
+                            if (!NotificationService.Show($"Yomori：{session.DisplayName} 疑似卡死", message, run.CommandId, index))
+                                WarnNotificationOnce();
+                        }
                     }
                 }
             }
@@ -167,6 +205,108 @@ public sealed partial class MainViewModel
             if (requested) run.PendingSinceMs = now;
             else MarkStallPreviewUnavailable(session, run);
         }
+    }
+
+    private bool SameStallRun(RdpChannelSession session, PreviewStallRun run, int index) =>
+        _previewStalls.TryGetValue(session, out var current) && ReferenceEquals(current, run) &&
+        run.ActiveIndex == index && session.CommandId == run.CommandId && _runBatch.IsPending(session);
+    private static string Value(JsonElement root, string key) =>
+        root.TryGetProperty(key, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() ?? "" : "";
+
+    private async Task ReadStallTargetAsync(RdpChannelSession session, PreviewStallRun run, PreviewStallTask task)
+    {
+        if (run.Generation is not { } gen || session.Gateway is not AgentSessionGateway gateway) return;
+        run.Querying = true;
+        int index = run.ActiveIndex, epoch = run.Epoch;
+        try
+        {
+            var reply = await gateway.Server.CallMcpAsync(gen, new McpCallFrame { Op = "task_stall_target", Key = run.CommandId,
+                Text = index.ToString(System.Globalization.CultureInfo.InvariantCulture) }, TimeSpan.FromSeconds(3), run.Lifetime.Token);
+            await RunOnUiThreadAsync(() =>
+            {
+                if (!SameStallRun(session, run, index) || run.Epoch != epoch || gateway.Server.CurrentGeneration != gen || !reply.Ok) return;
+                using var doc = JsonDocument.Parse(reply.Data);
+                var v = doc.RootElement;
+                if (Value(v,"id") != run.CommandId || v.GetProperty("index").GetInt32() != index ||
+                    v.GetProperty("total").GetInt32() != run.Tasks.Length) return;
+                var state = Value(v,"state"); var attempt = Value(v,"attemptId");
+                if (run.Request.Length > 0)
+                {
+                    if (run.Attempt != attempt) return;
+                    if (Value(v,"requestId") == run.Request) run.RequestState = state is "pending" or "accepted" ? state : "unknown";
+                    else if (state == "ready" && PreviewStallDetector.NowMs()-run.WrittenAt > 3500)
+                    { run.Request = run.RequestState = ""; run.Interrupt(); run.Detector = new(task.Seconds); }
+                    return;
+                }
+                if (state == "ready" && attempt.Length > 0)
+                {
+                    if (run.Attempt != attempt) { run.Interrupt(); run.Detector = new(task.Seconds); }
+                    run.Attempt = attempt; run.Downgrade = "";
+                }
+                else if (state == "not_eligible" && run.Downgrade.Length == 0)
+                { run.Downgrade = state; AppendChannelLog(session, "任务卡死检测：本项没有可安全确认的独占脚本，仅提醒。"); }
+            });
+        }
+        catch (Exception error) { FailureLog.Write("preview-stall.target-query", error,run.CommandId); }
+        finally { await RunOnUiThreadAsync(() => run.Querying = false); }
+    }
+
+    private async Task ConfirmStallAsync(RdpChannelSession session, PreviewStallRun run, PreviewStallTask task,
+        PreviewStallSample sample, string agentUser)
+    {
+        if (run.Querying || run.Request.Length > 0 || run.Generation is not { } gen ||
+            session.Gateway is not AgentSessionGateway gateway) return;
+        int index = run.ActiveIndex, epoch = run.Epoch;
+        var attempt = run.Attempt; var observed = run.Detector.ObservedMs; var stable = run.Detector.StableTiles;
+        var request = Guid.NewGuid().ToString("N");
+        run.Querying = true;
+        try
+        {
+            var reply = await gateway.Server.CallMcpAsync(gen, new McpCallFrame { Op = "task_stall_confirm", Key = run.CommandId,
+                Text = JsonSerializer.Serialize(new { index, attemptId = attempt }) }, TimeSpan.FromSeconds(3), run.Lifetime.Token);
+            Task<string>? pending = null;
+            await RunOnUiThreadAsync(() =>
+            {
+                if (!SameStallRun(session, run, index) || run.Epoch != epoch || !reply.Ok || session.StopRequested ||
+                    session.PausedByController || session.IsStale || run.Attempt != attempt || gateway.Server.CurrentGeneration != gen ||
+                    gateway.TryReadStatus() is not { IsRunning: true } current ||
+                    current.CommandId != run.CommandId || current.SourceGeneration != gen || current.Progress != index ||
+                    current.Total != run.Tasks.Length || current.AgentUser != agentUser || current.CurrentTask != task.DisplayName ||
+                    !DateTimeOffset.TryParse(current.UpdatedAt,out var updated) || (DateTimeOffset.Now-updated).Duration() > TimeSpan.FromSeconds(5) ||
+                    current.Events?.Any(e => e.Index == index && e.Kind == RdpEventKinds.TaskDone) == true ||
+                    GetConnectedSurfaceTarget(session.ChannelId) is not { } target ||
+                    !string.Equals(target.Host,RdpTargets.Normalize(session.TargetHost),StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(target.User,session.TargetUser.Trim(),StringComparison.OrdinalIgnoreCase) ||
+                    target.ConnectStartedAt != run.ConnectionStartedAt ||
+                    !ReferenceEquals(GetBoundStallPreview(session.ChannelId,target.Connection),run.Source) ||
+                    (run.Source is MstscaxCaptureSession m ? m.StallPreviewRevision : ((RdpEmbeddedClient)run.Source!).StallPreviewRevision) != sample.Revision ||
+                    PreviewStallDetector.NowMs()-sample.SourceMs is < 0 or > PreviewStallDetector.MaxSourceLagMs) return;
+                using var doc = JsonDocument.Parse(reply.Data);
+                var v = doc.RootElement; var ticket = Value(v,"ticket");
+                if (ticket.Length == 0 || Value(v,"attemptId") != attempt || Value(v,"id") != run.CommandId ||
+                    v.GetProperty("index").GetInt32()!=index || v.GetProperty("total").GetInt32()!=run.Tasks.Length) return;
+                run.Request = request; run.RequestState = "unknown"; run.WrittenAt = PreviewStallDetector.NowMs();
+                AppendChannelLog(session,$"第 {index} 项画面连续 {observed/1000} 秒变化很小（阈值 {task.Seconds} 秒，稳定块 {stable}/16），正在请求停止当前脚本。");
+                pending = gateway.Server.RequestTaskStallAsync(gen,new TaskStallFailFrame { Id=run.CommandId, RequestId=request,
+                    Index=index, AttemptId=attempt, Ticket=ticket, ObservedMs=observed, StableTiles=stable },run.Lifetime.Token);
+            });
+            var result = pending is null ? "not_sent" : await pending;
+            await RunOnUiThreadAsync(() =>
+            {
+                if (!SameStallRun(session,run,index) || run.Attempt!=attempt) return;
+                if (result is "pending" or "accepted") { run.RequestState=result; return; }
+                if (result == "unknown") { AppendChannelLog(session,"正在核实停止结果，不重复发送。"); return; }
+                run.Attempt = run.Request = run.RequestState = run.Downgrade = "";
+                run.Interrupt(); run.Detector = new(task.Seconds);
+            });
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("preview-stall.confirm", error,run.CommandId);
+            await RunOnUiThreadAsync(() =>
+            { if (SameStallRun(session,run,index) && run.Request.Length==0) { run.Interrupt(); run.Attempt="";run.Detector=new(task.Seconds); } });
+        }
+        finally { await RunOnUiThreadAsync(() => run.Querying = false); }
     }
 
     private object? GetBoundStallPreview(string channelId, object connection)

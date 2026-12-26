@@ -1258,8 +1258,10 @@ public sealed class RdpConfig : ObservableObject, ICloneable
 }
 
 /// <summary>主控端下发给目标会话 Agent 的执行指令。</summary>
+public sealed record TaskStallGuard([property: JsonPropertyName("index")] int Index, [property: JsonPropertyName("seconds")] int Seconds);
 public sealed class RdpCommand
 {
+    [JsonIgnore] public List<TaskStallGuard>? StallGuards { get; set; }
     public string Id { get; set; } = Guid.NewGuid().ToString("N")[..12];
     public string CreatedAt { get; set; } = DateTimeOffset.Now.ToString("o");
     public string ControllerUser { get; set; } = Environment.UserName;
@@ -1393,6 +1395,8 @@ public sealed class RdpTaskEvent
             if (text.EndsWith(suffix, StringComparison.Ordinal)) text = text[..^suffix.Length];
             return text switch
             {
+                "任务失败：画面卡死，已停止当前脚本" when Kind == RdpEventKinds.TaskDone => ("abnormal", "preview_stall", text),
+                "任务失败：画面卡死，未确认脚本退出" when Kind == RdpEventKinds.TaskDone => ("abnormal", "preview_stall_cleanup_unconfirmed", text+"；后续未启动"),
                 "脚本不存在，已跳过" => ("skipped", "script_not_found", text),
                 "脚本路径为空，已跳过" => ("skipped", "script_path_empty", text),
                 "脚本路径非法，已跳过" => ("skipped", "script_path_invalid", text),
@@ -1409,6 +1413,8 @@ public sealed class RdpTaskEvent
     public string Headline => Kind switch
     {
         RdpEventKinds.TaskDone when Result is { Stage: "skipped", Reason: { } why } => $"已跳过：{TaskName}（{why[..^4]}）",
+        RdpEventKinds.TaskDone when Result.Code is "preview_stall" or "preview_stall_cleanup_unconfirmed" =>
+            $"第 {Index} 项「{TaskName}」{Result.Reason}",
         RdpEventKinds.TaskDone when IsAbnormal => $"异常结束：{TaskName}",
         RdpEventKinds.TaskDone => $"已完成：{TaskName}",
         RdpEventKinds.TaskStarted => $"开始：{TaskName}",

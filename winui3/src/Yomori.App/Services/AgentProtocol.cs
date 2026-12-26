@@ -116,6 +116,7 @@ public sealed class HelloRejectFrame : AgentFrame
 
 public sealed class CommandFrame : AgentFrame
 {
+    [JsonPropertyName("stallGuards")] public List<TaskStallGuard>? StallGuards { get; set; }
     [JsonPropertyName("createdAt")]
     public string CreatedAt { get; set; } = "";
 
@@ -159,6 +160,22 @@ public sealed class AckFrame : AgentFrame
     public bool Ok { get; set; }
 }
 
+public abstract class TaskStallFrame : AgentFrame
+{
+    [JsonPropertyName("requestId")] public string RequestId { get; set; } = "";
+    [JsonPropertyName("index")] public int Index { get; set; }
+    [JsonPropertyName("attemptId")] public string AttemptId { get; set; } = "";
+}
+public sealed class TaskStallFailFrame : TaskStallFrame
+{
+    [JsonPropertyName("ticket")] public string Ticket { get; set; } = "";
+    [JsonPropertyName("observedMs")] public long ObservedMs { get; set; }
+    [JsonPropertyName("stableTiles")] public int StableTiles { get; set; }
+}
+public sealed class TaskStallReplyFrame : TaskStallFrame
+{
+    [JsonPropertyName("result")] public string Result { get; set; } = "";
+}
 public sealed class StopFrame : AgentFrame
 {
     [JsonPropertyName("emergency")]
@@ -526,9 +543,18 @@ public static class AgentProtocol
                 fields["notifyOnTaskDone"] = f.NotifyOnTaskDone;
                 fields["notifyOnAllDone"] = f.NotifyOnAllDone;
                 if (f.IncludeStatsRuns) fields["includeStatsRuns"] = true;
+                if (f.StallGuards is { Count: > 0 }) fields["stallGuards"] = f.StallGuards;
                 break;
             case AckFrame f:
                 fields["ok"] = f.Ok;
+                break;
+            case TaskStallFrame f:
+                fields["requestId"] = f.RequestId; fields["index"] = f.Index; fields["attemptId"] = f.AttemptId;
+                if (f is TaskStallFailFrame request)
+                {
+                    fields["ticket"] = request.Ticket; fields["observedMs"] = request.ObservedMs; fields["stableTiles"] = request.StableTiles;
+                }
+                else if (f is TaskStallReplyFrame reply) fields["result"] = reply.Result;
                 break;
             case StopFrame f:
                 fields["emergency"] = f.Emergency;
@@ -652,6 +678,8 @@ public static class AgentProtocol
         AckFrame => AgentMessageTypes.Ack,
         StatusFrame => AgentMessageTypes.Status,
         LogFrame => AgentMessageTypes.Log,
+        TaskStallFailFrame => "task_stall_fail",
+        TaskStallReplyFrame => "task_stall_reply",
         StopFrame => AgentMessageTypes.Stop,
         SetPausedFrame => AgentMessageTypes.SetPaused,
         CaptureLogErrorFrame => "capture_log_error",
@@ -714,6 +742,8 @@ public static class AgentProtocol
             AgentMessageTypes.Ack => JsonSerializer.Deserialize<AckFrame>(line, ReadOptions)!,
             AgentMessageTypes.Status => JsonSerializer.Deserialize<StatusFrame>(line, ReadOptions)!,
             AgentMessageTypes.Log => JsonSerializer.Deserialize<LogFrame>(line, ReadOptions)!,
+            "task_stall_fail" => JsonSerializer.Deserialize<TaskStallFailFrame>(line, ReadOptions)!,
+            "task_stall_reply" => JsonSerializer.Deserialize<TaskStallReplyFrame>(line, ReadOptions)!,
             AgentMessageTypes.Stop => JsonSerializer.Deserialize<StopFrame>(line, ReadOptions)!,
             AgentMessageTypes.SetPaused => JsonSerializer.Deserialize<SetPausedFrame>(line, ReadOptions)!,
             "capture_log_error" => JsonSerializer.Deserialize<CaptureLogErrorFrame>(line, ReadOptions)!,

@@ -14,6 +14,9 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path="proc_stall.rs"]
+mod stall_job;
+pub(crate) use stall_job::StallJob;
 const TH32CS_SNAPPROCESS: u32 = 0x00000002;
 const INVALID_HANDLE: isize = -1;
 const PROCESS_TERMINATE: u32 = 0x0001;
@@ -824,6 +827,10 @@ fn should_hide_console_window(file: &str) -> bool {
 /// 启动子进程。740（requireAdministrator）自动走 runas；用户取消要能看出来。
 pub(crate) fn start_process(file: &str, arguments: &str, working_directory: &str,
     report: &mut impl FnMut(&'static str, i32)) -> Result<ProcessOwner, StartError> {
+    start_scoped_process(file,arguments,working_directory,None,report)
+}
+pub(crate) fn start_scoped_process(file:&str,arguments:&str,working_directory:&str,job:Option<&StallJob>,
+    report:&mut impl FnMut(&'static str,i32))->Result<ProcessOwner,StartError>{
     let mut command = Command::new(file);
     if should_hide_console_window(file) {
         command.creation_flags(CREATE_NO_WINDOW);
@@ -838,9 +845,12 @@ pub(crate) fn start_process(file: &str, arguments: &str, working_directory: &str
         command.current_dir(Path::new(working_directory));
     }
 
-    match command.spawn() {
+    let spawned=if let Some(job)=job { job.spawn(&mut command,if should_hide_console_window(file){CREATE_NO_WINDOW}else{0}) }
+        else { command.spawn() };
+    match spawned {
         Ok(child) => Ok(ProcessOwner::Child(child)),
         Err(error) if is_elevation_required(&error) => {
+            if let Some(job)=job {job.invalidate();}
             report("script_start_requires_elevation", ERROR_ELEVATION_REQUIRED);
             start_elevated(file, arguments, working_directory, report)
         }
