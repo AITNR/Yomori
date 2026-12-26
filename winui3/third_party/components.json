@@ -8,6 +8,18 @@
 
   "native": [
     {
+      "key": "opendyv",
+      "name": "opendyv",
+      "version": "0.45.0 (a196242a360f39ad1f83852f32fdfa8f34313915)",
+      "license": "Apache License 2.0",
+      "licenseFile": "opendyv/LICENSE",
+      "copyright": "Copyright 2026 Paul Otto",
+      "files": ["yomori-skydive.exe"],
+      "purpose": "Skydive 协议与 WebRTC 收发。Yomori 改写账号和信令流程，不使用上游桌面控制客户端。",
+      "homepage": "https://github.com/OttoOps/opendyv",
+      "mustContain": ["Apache License", "Version 2.0"]
+    },
+    {
       "key": "rdpwrap",
       "name": "RDP Wrapper Library",
       "version": "a5c64a4",
