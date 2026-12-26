@@ -495,24 +495,13 @@ public sealed partial class MainWindow : Window
         UpdateTitleBarCaptionColors(RootGrid.ActualTheme == ElementTheme.Dark);
     }
 
-    private bool IsPlanPage => Views.TaskWorkspacePage.Supports(_currentTag) ||
-        _currentTag is "daily-orchestration" or "weekly-orchestration" or "date-orchestration" or "legacy-calendar" ||
-        _currentTag.StartsWith(Views.DailyOrchestrationPage.RuleRoutePrefix, StringComparison.Ordinal);
-
     private void SyncHeaderRunVisibility()
     {
-        var home = string.IsNullOrEmpty(_currentTag) || _currentTag == "home";
-        var active = VM.IsRunning || VM.CanStop || VM.Config.ShutdownAfterDone;
-        HeaderSubpageRunGroup.Visibility = !home || active ? Visibility.Visible : Visibility.Collapsed;
-        var label = HeaderStartCaption;
-        if (HeaderStartLabel.Text != label)
-        {
-            HeaderStartLabel.Text = label;
-            AutomationProperties.SetName(StartButton, label);
-            ToolTipService.SetToolTip(StartButton, HeaderStartsCalendar ? "直接启动今日日历任务" : label);
-        }
+        HeaderSubpageRunGroup.Visibility = Visibility.Visible;
+        if (HeaderStartLabel.Text != HeaderStartCaption) HeaderStartLabel.Text = HeaderStartCaption;
         StartButton.Visibility = VM.IsRunning || VM.CanStop || _stopPending ? Visibility.Collapsed : Visibility.Visible;
-        StartButton.IsEnabled = VM.CanStart && !_headerStarting && !_stopPending;
+        StartButton.IsEnabled = VM.CanStart && !LegacyStartBlocked;
+        if (ContentFrame?.Content is Views.TasksPage page) page.RefreshLegacyStartControls();
     }
 
     private void UpdateTitleBarCaptionColors(bool dark)
@@ -1944,11 +1933,15 @@ public sealed partial class MainWindow : Window
         UpdateCurrentChannelButton();
     }
 
-    private bool _channelLabelWasPlan;
+    private Views.DailyOrchestrationPage.PlanScope _recentPlanScope = Views.DailyOrchestrationPage.PlanScope.Date;
 
     internal void RefreshPlannerHeader(Views.DailyOrchestrationPage page)
     {
-        if (ReferenceEquals(ContentFrame?.Content, page)) UpdateCurrentChannelButton();
+        if (ReferenceEquals(ContentFrame?.Content, page) && page.IsLoaded && page.HeaderScope is { } scope)
+        {
+            _recentPlanScope = scope;
+            UpdateCurrentChannelButton();
+        }
     }
 
     private static string PlanScopeLabel(Views.DailyOrchestrationPage.PlanScope scope) => scope switch
@@ -1960,90 +1953,35 @@ public sealed partial class MainWindow : Window
 
     private void UpdateCurrentChannelButton()
     {
-        if (CurrentChannelButton is null || CurrentChannelLabel is null)
+        if (CurrentChannelButton is null || CurrentChannelLabel is null) return;
+        var title = PlanScopeLabel(_recentPlanScope);
+        if (CurrentChannelLabel.Text != title)
         {
-            return;
-        }
-
-        if (IsPlanPage)
-        {
-            var scope = _currentTag == "daily-orchestration" &&
-                ContentFrame?.Content is Views.DailyOrchestrationPage page ? page.HeaderScope : null;
-            var title = scope is { } selected ? PlanScopeLabel(selected) : "编排";
-            if (CurrentChannelLabel.Text != title || !_channelLabelWasPlan)
-            {
-                CurrentChannelLabel.Text = title;
-                AutomationProperties.SetName(CurrentChannelButton, title + "：切换编排视图");
-                ToolTipService.SetToolTip(CurrentChannelButton, "选择指定日期、每周循环、每日循环，或查看实时画面");
-            }
-            _channelLabelWasPlan = true;
-            return;
-        }
-
-        // 首次启动时若默认停在无脚本的「本地执行」，自动对齐到首条已启用后台通道，顶栏胶囊与任务页立即直指主力通道
-        if (!_didInitialRemoteScopeSelect && VM.Channels.Count > 0 && VM.ChannelScopes.Count > 1)
-        {
-            _didInitialRemoteScopeSelect = true;
-            if (!TryGetScriptSettingsDraftTasksPage(out _))
-            {
-                var localScriptCount = VM.Config.Tasks.Count(t => !t.IsFinishTask && string.IsNullOrEmpty(t.ChannelId));
-                if (localScriptCount == 0)
-                {
-                    var firstRemote = VM.ChannelScopes.FirstOrDefault(s => !string.IsNullOrEmpty(s.Id) && s.CanAddTask);
-                    if (firstRemote is not null)
-                    {
-                        VM.SelectedScope = firstRemote;
-                    }
-                }
-            }
-        }
-
-        var owner = (VM.ScopeOwnerText ?? string.Empty).Trim();
-        string label;
-        if (VM.Channels.Count == 0 && string.IsNullOrEmpty(owner))
-        {
-            label = "新建后台通道";
-        }
-        else
-        {
-            var primaryName = !string.IsNullOrEmpty(owner)
-                ? owner
-                : VM.Channels.FirstOrDefault()?.DisplayName ?? "本机通道";
-            var enabledCount = VM.Config.Tasks.Count(t => t.Enabled && !t.IsFinishTask);
-            label = enabledCount > 0 ? $"{primaryName} · {enabledCount} 项日常" : $"{primaryName} · 通道就绪";
-        }
-
-        if (_channelLabelWasPlan || !string.Equals(CurrentChannelLabel.Text, label, StringComparison.Ordinal))
-        {
-            _channelLabelWasPlan = false;
-            CurrentChannelLabel.Text = label;
-            AutomationProperties.SetName(CurrentChannelButton, label);
-            ToolTipService.SetToolTip(CurrentChannelButton, $"{label}：切换当前通道或直达实时画面");
+            CurrentChannelLabel.Text = title;
+            AutomationProperties.SetName(CurrentChannelButton, title + "：切换编排视图");
         }
     }
 
     private StackPanel? _planRunGroup;
     private readonly List<(ChannelScope Scope, Grid Row, Button Action, Button Stop)> _channelFlyoutControls = new();
     private DispatcherQueueTimer? _channelFlyoutTimer;
+    private long _channelFlyoutGeneration;
 
     private void OnCurrentChannelFlyoutOpening(object? sender, object e)
     {
         CurrentChannelFlyoutPanel.Children.Clear();
         _channelFlyoutControls.Clear();
+        _channelFlyoutGeneration++;
 
         var scopes = VM.ChannelScopes.Where(scope => scope.Enabled && scope.CanAddTask).ToList();
         var enabledScopeIds = scopes.Select(scope => scope.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var plan = IsPlanPage;
-        _planRunGroup = null;
-        if (plan)
-        {
-            AddCalendarScopeChoice(Views.DailyOrchestrationPage.PlanScope.Date, "date-orchestration");
-            AddCalendarScopeChoice(Views.DailyOrchestrationPage.PlanScope.Weekly, "weekly-orchestration");
-            AddCalendarScopeChoice(Views.DailyOrchestrationPage.PlanScope.Daily, Views.DailyOrchestrationPage.RouteForRule("daily"));
-            _planRunGroup = new StackPanel { Spacing = 4, Visibility = Visibility.Collapsed };
-            _planRunGroup.Children.Add(CreateChannelFlyoutSeparator());
-            CurrentChannelFlyoutPanel.Children.Add(_planRunGroup);
-        }
+        AddCalendarScopeChoice(Views.DailyOrchestrationPage.PlanScope.Date, "date-orchestration");
+        AddCalendarScopeChoice(Views.DailyOrchestrationPage.PlanScope.Weekly, "weekly-orchestration");
+        AddCalendarScopeChoice(Views.DailyOrchestrationPage.PlanScope.Daily, Views.DailyOrchestrationPage.RouteForRule("daily"));
+        _planRunGroup = new StackPanel { Spacing = 4, Visibility = Visibility.Collapsed };
+        _planRunGroup.Children.Add(CreateChannelFlyoutSeparator());
+        CurrentChannelFlyoutPanel.Children.Add(_planRunGroup);
+        var generation = _channelFlyoutGeneration;
         foreach (var scope in scopes)
         {
             var row = new Grid { ColumnSpacing = 6 };
@@ -2051,29 +1989,15 @@ public sealed partial class MainWindow : Window
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            if (plan)
-            {
-                row.Children.Add(new TextBlock { Text = scope.Name, VerticalAlignment = VerticalAlignment.Center,
-                    Margin = new Thickness(8, 0, 2, 0), TextTrimming = TextTrimming.CharacterEllipsis });
-            }
-            else
-            {
-                var title = scope.TaskCount == 0 ? scope.Name : $"{scope.Name}（{scope.TaskCount} 项）";
-                var select = new Button
-                {
-                    Content = new TextBlock { Text = title, TextTrimming = TextTrimming.CharacterEllipsis },
-                    HorizontalAlignment = HorizontalAlignment.Stretch,
-                    HorizontalContentAlignment = HorizontalAlignment.Left,
-                    Background = new SolidColorBrush(Colors.Transparent),
-                    BorderThickness = new Thickness(0),
-                };
-                ToolTipService.SetToolTip(select, title);
-                select.Click += (_, _) => BeginSwitchCurrentChannelScope(scope.Id);
-                row.Children.Add(select);
-            }
+            row.Children.Add(new TextBlock { Text = scope.Name, VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(8, 0, 2, 0), TextTrimming = TextTrimming.CharacterEllipsis });
 
             var action = new Button { MinWidth = 68 };
-            action.Click += (_, _) => BeginCurrentChannelFlyoutAction(scope.Id);
+            action.Click += (_, _) =>
+            {
+                if (generation == _channelFlyoutGeneration && action.Tag is ChannelRunAction expected)
+                    BeginCurrentChannelFlyoutAction(scope.Id, expected);
+            };
             Grid.SetColumn(action, 1);
             row.Children.Add(action);
 
@@ -2082,18 +2006,18 @@ public sealed partial class MainWindow : Window
             AutomationProperties.SetName(stop, $"停止 {scope.Name}");
             stop.Click += (_, _) =>
             {
-                VM.StopScope(scope.Id);
+                if (generation == _channelFlyoutGeneration && VM.GetChannelRunControls(scope.Id).CanStop) VM.StopScope(scope.Id);
                 RefreshChannelFlyoutControls();
             };
             Grid.SetColumn(stop, 2);
             row.Children.Add(stop);
 
             _channelFlyoutControls.Add((scope, row, action, stop));
-            (_planRunGroup ?? CurrentChannelFlyoutPanel).Children.Add(row);
+            _planRunGroup.Children.Add(row);
         }
 
         var entries = EnumerateChannelMenuEntries().Where(entry => enabledScopeIds.Contains(entry.Id)).ToList();
-        if (plan || scopes.Count > 0) AddChannelFlyoutSeparator();
+        AddChannelFlyoutSeparator();
         foreach (var (id, name, _) in entries)
         {
             AddChannelFlyoutLink($"查看「{name}」实时画面", "\uE7F4", ChannelTagPrefix + id);
@@ -2120,11 +2044,11 @@ public sealed partial class MainWindow : Window
         foreach (var (scope, row, action, stop) in _channelFlyoutControls)
         {
             var state = VM.GetChannelRunControls(scope.Id);
-            if (!Equals(action.Tag, state.Action))
+            var hiddenStart = state.Action == ChannelRunAction.Start;
+            if (!Equals(action.Tag, state.Action) && !hiddenStart)
             {
                 var (toolbarButton, label, glyph) = state.Action switch
                 {
-                    ChannelRunAction.Start => (StartButton, "开始", "\uE768"),
                     ChannelRunAction.Pause => (PauseButton, "暂停", "\uE769"),
                     ChannelRunAction.Resume => (ResumeButton, "继续", "\uE768"),
                     ChannelRunAction.Starting => (PauseButton, "启动中", "\uE768"),
@@ -2135,9 +2059,8 @@ public sealed partial class MainWindow : Window
                 AutomationProperties.SetName(action, $"{label} {scope.Name}");
                 action.Tag = state.Action;
             }
-            var hiddenStart = IsPlanPage && state.Action == ChannelRunAction.Start;
             action.Visibility = hiddenStart ? Visibility.Collapsed : Visibility.Visible;
-            action.IsEnabled = !hiddenStart && state.CanAct && (state.Action != ChannelRunAction.Start || scope.Enabled);
+            action.IsEnabled = !hiddenStart && state.CanAct && (state.Action is ChannelRunAction.Pause or ChannelRunAction.Resume);
             stop.Visibility = state.ShowStop ? Visibility.Visible : Visibility.Collapsed;
             stop.IsEnabled = state.CanStop;
             var show = !hiddenStart || state.ShowStop;
@@ -2178,7 +2101,8 @@ public sealed partial class MainWindow : Window
         var origin = ContentFrame.Content;
         var board = origin as Views.DailyOrchestrationPage;
         var title = PlanScopeLabel(scope);
-        var selected = board?.HeaderScope == scope;
+        var selected = _recentPlanScope == scope;
+        var generation = _channelFlyoutGeneration;
         var option = new Button
         {
             Content = (selected ? "✓　" : "　　") + title,
@@ -2191,10 +2115,12 @@ public sealed partial class MainWindow : Window
         option.Click += async (_, _) =>
         {
             CurrentChannelFlyout.Hide();
-            if (!ReferenceEquals(origin, ContentFrame.Content) || !IsPlanPage ||
-                _headerStarting || _scriptSettingsTransitionActive || _exiting) return;
+            if (!ReferenceEquals(origin, ContentFrame.Content) || generation != _channelFlyoutGeneration ||
+                origin is not FrameworkElement { IsLoaded: true } ||
+                _headerStarting || _legacyPageStarting || _scriptSettingsTransitionActive || _exiting) return;
+            if (origin is Views.TaskWorkspacePage { HeaderStartAvailable: false }) return;
             if (board is not null) await board.SwitchScopeFromHeaderAsync(scope);
-            else if (origin is Views.TaskWorkspacePage { HeaderStartAvailable: true }) NavigateTo(route);
+            else NavigateTo(route);
         };
         CurrentChannelFlyoutPanel.Children.Add(option);
     }
@@ -3509,24 +3435,9 @@ public sealed partial class MainWindow : Window
 
     private void OnStartClicked(object sender, RoutedEventArgs e)
     {
-        if (_headerStarting || _stopPending || _scriptSettingsTransitionActive || !VM.CanStart) return;
-        // A timer or navigation may have changed the mode since the last painted caption.
-        // Never reinterpret a visible calendar click as permission to start the legacy queue.
+        if (_headerStarting || _legacyPageStarting || _stopPending || _scriptSettingsTransitionActive || _exiting || !VM.CanStart) return;
         if (HeaderStartLabel.Text != HeaderStartCaption) { SyncHeaderRunVisibility(); return; }
-        if (HeaderStartsCalendar)
-        {
-            _ = StartTodayFromHeaderAsync();
-            return;
-        }
-
-        if (TryGetScriptSettingsDraftTasksPage(out var tasksPage))
-        {
-            _ = StartAfterSavingScriptSettingsAsync(tasksPage!);
-            return;
-        }
-
-        if (ContentFrame.Content is Views.TasksPage) VM.StartLegacyTasks();
-        else VM.Start();
+        _ = StartTodayFromHeaderAsync();
     }
 
     private void OnPauseClicked(object sender, RoutedEventArgs e) => VM.Pause();

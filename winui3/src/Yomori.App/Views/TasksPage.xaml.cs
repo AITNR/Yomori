@@ -88,6 +88,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             // 确保 x:Bind 的 ScopeList.ItemsSource / TaskList.ItemsSource 已绑定完成再对齐选中项，
             // 杜绝构造期 ItemsSource 为 null 导致切页返回后通道与任务选中态被重置。
             Bindings.Update();
+            App.MainWindow?.EnsureInitialLegacyScopeSelection(this);
             if (VM.SelectedScope is null && VM.ChannelScopes.Count > 0)
             {
                 VM.SelectedScope = VM.ChannelScopes[0];
@@ -102,6 +103,8 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             SyncForm();
             SyncRunFocus();
             _isPageLoaded = true;
+            ObserveLegacyScopeSelection();
+            RefreshLegacyStartControls();
             VM.ScriptEditor = this;
             foreach (var undo in VM.PendingScriptUndo) RecordUndo("script-setup", _ => undo());
             VM.PendingScriptUndo.Clear();
@@ -279,6 +282,8 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
                 break;
 
             case nameof(MainViewModel.SelectedScope):
+                ObserveLegacyScopeSelection();
+                RefreshLegacyStartControls();
                 SyncScopeSelection();
                 SyncTaskSelection();
                 SyncForm();
@@ -335,6 +340,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
     public void SetNarrowLayout(bool narrow)
     {
         _narrowTasks = narrow;
+        CompactLegacyScopePicker.Visibility = narrow ? Visibility.Visible : Visibility.Collapsed;
         if (_settingsTask is not null)
         {
             ChannelColumn.MinWidth = QueueColumn.MinWidth = DetailColumn.MinWidth = 0;
@@ -407,7 +413,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         }
 
         _scopeToggleFlushQueued = true;
-        if (!DispatcherQueue.TryEnqueue(FlushScopeToggles))
+        if (!DispatcherQueue.TryEnqueue(() => FlushScopeToggles()))
         {
             FailToggleDispatch(_pendingScopeToggles, "scope-toggle", scope => scope.Enabled);
             _scopeToggleFlushQueued = false;
@@ -420,16 +426,17 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
     private bool _scopeToggleFlushQueued;
 
     /// <summary>把攒下的开关改动一次性写回配置。必须在 UI 线程、且已脱离控件事件栈。</summary>
-    private void FlushScopeToggles()
+    private bool FlushScopeToggles()
     {
         _scopeToggleFlushQueued = false;
         if (_pendingScopeToggles.Count == 0)
         {
-            return;
+            return true;
         }
 
         var batch = _pendingScopeToggles.ToArray();
         _pendingScopeToggles.Clear();
+        var saved = true;
 
         foreach (var (scope, (enabled, control)) in batch)
         {
@@ -444,7 +451,9 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             }
             RestoreToggle(control, scope, scope.Enabled, correlation);
             ShowEditFailure("通道开关操作未完成", correlation);
+            saved = false;
         }
+        return saved;
     }
 
     /// <summary>去「会话通道」父项下的「通道管理…」子项（增删通道、填凭据）。</summary>
@@ -1243,19 +1252,19 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         }
 
         _taskToggleFlushQueued = true;
-        if (!DispatcherQueue.TryEnqueue(FlushTaskToggles))
+        if (!DispatcherQueue.TryEnqueue(() => FlushTaskToggles()))
         {
             FailToggleDispatch(_pendingTaskToggles, "task-toggle", task => task.Enabled);
             _taskToggleFlushQueued = false;
         }
     }
 
-    private void FlushTaskToggles()
+    private bool FlushTaskToggles()
     {
         _taskToggleFlushQueued = false;
         if (_pendingTaskToggles.Count == 0)
         {
-            return;
+            return true;
         }
 
         var batch = _pendingTaskToggles.ToArray();
@@ -1275,6 +1284,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
                 catch (Exception error) { FailureLog.Write("task-edit.task-toggle-clear-pending", error, correlation); }
             }
         }
+        return saved;
     }
 
     private bool ApplyTaskToggles(IReadOnlyList<(TaskConfig Task, bool Enabled, bool Previous)> changes, string correlation)

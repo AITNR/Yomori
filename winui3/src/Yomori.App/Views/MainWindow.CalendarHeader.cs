@@ -10,9 +10,7 @@ namespace Yomori;
 public sealed partial class MainWindow
 {
     private bool _headerStarting;
-    private bool HeaderStartsCalendar => _currentTag != "tasks" && (IsPlanPage || VM.CalendarModeActive);
-
-    private string HeaderStartCaption => _currentTag == "tasks" ? "运行旧队列" : HeaderStartsCalendar ? "今日安排" : "开始";
+    private const string HeaderStartCaption = "今日安排";
 
     private void UpdateHeaderSpace()
     {
@@ -39,7 +37,7 @@ public sealed partial class MainWindow
 
     private async Task StartTodayFromHeaderAsync()
     {
-        if (_headerStarting) return;
+        if (LegacyStartBlocked || !VM.CanStart) return;
         _headerStarting = true;
         try
         {
@@ -49,22 +47,30 @@ public sealed partial class MainWindow
             var tag = _currentTag;
             var planner = page as DailyOrchestrationPage;
             var workspace = page as TaskWorkspacePage;
+            var legacy = page as TasksPage;
             var selection = planner?.HeaderSelection(today);
-            bool SameContext() => !_exiting && !_stopPending && !_scriptSettingsTransitionActive &&
-                HeaderStartsCalendar && tag == _currentTag && ReferenceEquals(page, ContentFrame.Content) &&
+            bool SameContext() => !_exiting && !_stopPending && !_scriptSettingsTransitionActive && !_legacyPageStarting &&
+                tag == _currentTag && ReferenceEquals(page, ContentFrame.Content) &&
+                page is FrameworkElement { IsLoaded: true } &&
+                (legacy is null || IsIndependentLegacyPage(legacy) && legacy.HeaderStartAvailable) &&
                 today == DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local) &&
                 (workspace is null || workspace.HeaderStartAvailable) &&
                 (planner is null || (planner.HeaderStartAvailable && selection == planner.HeaderSelection(today)));
 
             if (!SameContext()) { ReportHeaderStart("页面尚未就绪或已变化，未启动。"); return; }
-            if (TryGetScriptSettingsDraftTasksPage(out var draft) && !await GuardScriptSettingsSaveAsync(draft!))
+            var draft = TryGetScriptSettingsDraftTasksPage(out var pendingDraft) ? pendingDraft : null;
+            // The legacy editor can have uncommitted quick-form edits even when its settings overlay is closed.
+            draft = legacy ?? draft;
+            if (draft is not null && (!await GuardScriptSettingsSaveAsync(draft) ||
+                legacy is not null && (!legacy.HeaderDraftSaved || !VM.SaveConfig())))
             {
                 ReportHeaderStart("草稿尚未保存，未启动。请先处理页面上的提示。");
                 return;
             }
             var doc = VM.CalendarPlans.Read();
             bool StillCurrent() => SameContext() &&
-                (workspace is not null ? workspace.HeaderDraftSaved : !TryGetScriptSettingsDraftTasksPage(out _)) &&
+                (legacy is not null ? legacy.HeaderDraftSaved :
+                    workspace is not null ? workspace.HeaderDraftSaved : !TryGetScriptSettingsDraftTasksPage(out _)) &&
                 (planner is null || planner.HeaderRevision == doc.Revision);
             if (!StillCurrent()) { ReportHeaderStart("日期、时段或计划已变化，未启动。请核对后重试。"); return; }
             var target = CalendarHeaderTarget.Choose(doc, today, selection?.Slot, slot =>

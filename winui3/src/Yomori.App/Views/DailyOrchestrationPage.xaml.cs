@@ -307,6 +307,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
         BuildChannels();
         UpdateFooter();
         UpdateImportNotice();
+        if (IsLoaded) App.MainWindow?.RefreshPlannerHeader(this);
     }
 
     private void RefreshStrip(List<CalendarSlot>? selectedSlots = null)
@@ -367,7 +368,6 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
 
     private void UpdateFooter()
     {
-        if (IsLoaded) App.MainWindow?.RefreshPlannerHeader(this);
         SourceLabel.Text = DescribeSource();
         var (channels, scripts, _) = CountSlots(CurrentSlots());
         Counts.Text = $"已启用 {channels} 条通道   ·   {scripts} 个脚本";

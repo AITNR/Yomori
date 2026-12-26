@@ -269,6 +269,29 @@
                                   ToolTipService.ToolTip="运行中自动滚动到当前执行项" />
                 </Grid>
 
+                <StackPanel x:Name="LegacyRunPanel" Visibility="Collapsed" Spacing="6">
+                    <DropDownButton x:Name="CompactLegacyScopePicker" Visibility="Collapsed"
+                                    HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                                    AutomationProperties.Name="选择旧版任务通道" ToolTipService.ToolTip="在窄窗口切换旧版任务的通道">
+                        <TextBlock Text="{x:Bind VM.ScopeOwnerText, Mode=OneWay}" TextTrimming="CharacterEllipsis" />
+                        <DropDownButton.Flyout>
+                            <MenuFlyout Opening="OnLegacyScopePickerOpening" />
+                        </DropDownButton.Flyout>
+                    </DropDownButton>
+                    <Grid ColumnSpacing="6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Button x:Name="LegacyStartAllButton" Content="运行旧队列" Click="OnLegacyStartAllClicked"
+                                HorizontalAlignment="Stretch" IsEnabled="False" Style="{StaticResource AccentButtonStyle}"
+                                ToolTipService.ToolTip="运行所有已启用的旧版任务，不使用日历安排" />
+                        <Button Grid.Column="1" x:Name="LegacyStartScopeButton" Content="运行此通道" Click="OnLegacyStartScopeClicked"
+                                HorizontalAlignment="Stretch" IsEnabled="False"
+                                ToolTipService.ToolTip="只启动当前选中的旧版任务通道" />
+                    </Grid>
+                </StackPanel>
+
                 <StackPanel Orientation="Horizontal" Spacing="6">
                     <DropDownButton x:Name="AddTaskButton"
                                     TabIndex="31"
