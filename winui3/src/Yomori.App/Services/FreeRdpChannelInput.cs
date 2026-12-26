@@ -89,13 +89,20 @@ internal sealed class FreeRdpChannelInput
     internal int Confirmed => _run.Confirmed;
     internal bool Challenge => _initial.State.Pattern != null;
 
-    internal async Task VerifyDriveFrameAsync(CodexFrame frame, CancellationToken ct)
+    internal async Task<string> VerifyDriveFrameAsync(CodexFrame frame, CancellationToken ct)
     {
         frame.RequireFresh();
+        if (!WindowGpuCapture.MatchesProbe(frame, Confirmed)) throw SkyReceipt.Invalid();
+        return await VerifyLiveTargetAsync(ct);
+    }
+
+    internal async Task<string> VerifyLiveTargetAsync(CancellationToken ct)
+    {
         var receipt = await Task.Run(() => _slot.CheckProbeAsync(ct), ct);
         receipt.SameTarget(_initial);
         if (!ReferenceEquals(_target.Client.ProbeDesktop, _desktop) || !receipt.Complete(Confirmed, _cx, _cy) ||
-            !WindowGpuCapture.MatchesProbe(frame, Confirmed)) throw SkyReceipt.Invalid();
+            receipt.State.Proof is not { Length: 6 } code) throw SkyReceipt.Invalid();
+        return code;
     }
 
     internal async Task RunAsync(bool single, Action validate, Func<CodexFrame, CancellationToken, Task> show,

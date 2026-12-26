@@ -11,10 +11,12 @@ namespace Yomori;
 
 public sealed partial class MainWindow
 {
-    private bool _headerDrive, _driveArmed, _driveBusy, _driveStopping, _driveSync;
+    private bool _headerDrive, _driveArmed, _driveBusy, _driveStopping;
     private int _driveGeneration;
     private CodexAccount? _driveAccount;
     private CodexWindow? _driveTarget;
+    private SkydiveConfig? _driveConfig;
+    private string? _driveResult;
     private readonly DispatcherTimer _driveWatch = new() { Interval = TimeSpan.FromMilliseconds(350) };
     private CodexSessionCoordinator DriveSession => VM.CodexSessions;
     private bool DriveConflict => _exiting || _headerStarting || _legacyPageStarting || _stopPending ||
@@ -52,13 +54,13 @@ public sealed partial class MainWindow
         if (enabled)
         {
             _driveWatch.Start();
-            DriveMessage("请选定通道，刷新并预览配套测试窗口。尚未共享。");
+            DriveMessage("先选窗口。任务与连接参数在「设置 → Skydive」中配置。");
         }
         else
         {
             _driveWatch.Stop();
             CancelHeaderDrive("已退出 Drive。");
-            DriveCommand.Text = "";
+            _driveResult = null;
         }
         UpdateCurrentChannelButton();
         UpdateHeaderSpace();
@@ -67,63 +69,35 @@ public sealed partial class MainWindow
 
     private void InitializeDriveHeader()
     {
-        DriveChannel.DisplayMemberPath = nameof(RdpChannel.DisplayName);
-        DriveWindow.DisplayMemberPath = nameof(CodexWindow.Label);
-        DriveTargetFlyout.Opening += (_, _) =>
+        DriveTargetFlyout.Opened += async (_, _) =>
         {
-            if (!_headerDrive || DriveSession.HeaderOwns || _driveStopping) return;
-            var current = DriveChannel.SelectedItem as RdpChannel;
-            var connected = VM.Config.Rdp.Channels.Where(c => VM.CodexTargetFor(c.Id) != null).ToArray();
-            _driveSync = true;
-            try
-            {
-                DriveChannel.ItemsSource = connected;
-                DriveChannel.SelectedItem = connected.FirstOrDefault(c => ReferenceEquals(current, c));
-            }
-            finally { _driveSync = false; }
-            if (DriveChannel.SelectedItem == null)
-            {
-                ResetDriveSelection();
-                DriveMessage(connected.Length == 0 ? "请先在多画面连接空闲的本机显存直连通道。" : "请选择要操作的副会话。");
-            }
             RefreshDriveHeader();
+            if (!DriveSession.HeaderOwns && !_driveBusy) await HeaderDriveActionAsync(null, false);
         };
-        DriveChannel.SelectionChanged += (_, _) =>
-        {
-            if (_driveSync) return;
-            if (DriveSession.HeaderOwns) { CancelHeaderDrive("目标已变化，请重新预览。"); return; }
-            ResetDriveSelection();
-            DriveMessage("请刷新账号、视觉模型和窗口。");
-            RefreshDriveHeader();
-        };
-        DriveWindow.SelectionChanged += (_, _) => RefreshDriveHeader();
-        DriveModel.SelectionChanged += (_, _) => RefreshDriveHeader();
-        DriveRefresh.Click += async (_, _) => await HeaderDriveActionAsync(DrivePhase.List);
-        DrivePreview.Click += async (_, _) => await HeaderDriveActionAsync(DrivePhase.Preview);
+        DriveTargetFlyout.Closed += (_, _) => RefreshDriveHeader();
+        DriveRefresh.Click += async (_, _) => await HeaderDriveActionAsync(null, false);
+        DriveDisarm.Click += (_, _) => CancelHeaderDrive("已撤销本轮，请重新选窗。");
         DriveArm.Click += (_, _) =>
         {
             if (!DriveReady()) return;
             _driveArmed = true;
             DriveTargetFlyout.Hide();
-            DriveMessage("目标已确认，点击开始才共享本轮文字和图片。");
             RefreshDriveHeader();
-            DispatcherQueue.TryEnqueue(() => { if (_driveArmed) DriveCommand.Focus(FocusState.Programmatic); });
         };
-        DriveCommand.TextChanged += (_, _) => RefreshDriveHeader();
         DriveStart.Click += async (_, _) =>
         {
-            if (!_driveArmed) { DriveTargetFlyout.ShowAt(DriveTargetButton); return; }
-            if (DriveReady() && !string.IsNullOrWhiteSpace(DriveCommand.Text)) await HeaderDriveActionAsync(DrivePhase.Run);
+            if (!_driveArmed || !DriveReady()) { DriveTargetFlyout.ShowAt(DriveTargetButton); return; }
+            DriveTargetFlyout.Hide();
+            await HeaderDriveActionAsync(_driveTarget, true);
         };
-        DriveStop.Click += (_, _) => CancelHeaderDrive("已停止 Drive，请重新预览。");
-        DriveDisarm.Click += (_, _) => CancelHeaderDrive("已撤销预览和授权。");
+        DriveStop.Click += (_, _) => CancelHeaderDrive("已请求停止，不会重放未确认操作。");
         _driveWatch.Tick += (_, _) =>
         {
             if (!_headerDrive || _driveStopping || DriveSession.Releasing) return;
             if (DriveSession.HeaderOwns && (DriveConflict || DriveSession.Revoked ||
                 (!_driveBusy && DriveSession.PreviewExpired) || (_driveTarget is { } w && !DriveCurrent(w))))
             {
-                CancelHeaderDrive("目标已失效、输入被锁定或预览过期，请重新选窗。");
+                CancelHeaderDrive("窗口、配置、输入锁或预览状态变化，请重新选窗。");
                 return;
             }
             RefreshDriveHeader();
@@ -141,44 +115,45 @@ public sealed partial class MainWindow
         _driveArmed = false;
         _driveAccount = null;
         _driveTarget = null;
+        _driveConfig = null;
         DriveImage.Source = null;
-        DriveModel.ItemsSource = null;
-        DriveWindow.ItemsSource = null;
-        DriveTargetLabel.Text = "选窗口";
-        DriveCommand.PlaceholderText = "输入操作指令…";
+        DriveConsent.Text = "";
+        DriveChoices.Children.Clear();
+        DriveTargetLabel.Text = _driveResult == null ? "选窗口" : "查看结果";
     }
 
-    private bool DriveCurrent(CodexWindow window) => _headerDrive && !DriveConflict &&
-        DriveChannel.SelectedItem is RdpChannel channel && channel.Id == window.Target.Channel &&
-        ReferenceEquals(DriveWindow.SelectedItem, window) && !VM.IsSurfaceInputLocked(channel.Id) &&
-        VM.CodexTargetFor(channel.Id) == window.Target;
+    private bool DriveCurrent(CodexWindow window) => _headerDrive && !DriveConflict && ReferenceEquals(_driveTarget, window) &&
+        ReferenceEquals(_driveConfig, VM.Config.Skydive) && !VM.IsSurfaceInputLocked(window.Target.Channel) &&
+        window.Target.Current && VM.CodexTargetFor(window.Target.Channel) == window.Target;
 
     private bool DriveReady() => !_driveBusy && !_driveStopping && DriveSession.HeaderOwns && !DriveSession.Busy &&
-        _driveAccount?.Workspace != null && DriveModel.SelectedItem is string && _driveTarget is { } window &&
-        ReferenceEquals(DriveSession.Preview, window) && DriveSession.CanDrive && DriveCurrent(window);
+        _driveAccount?.Workspace != null && _driveTarget is { } window && ReferenceEquals(DriveSession.Preview, window) &&
+        DriveSession.CanDrive && DriveCurrent(window);
 
     private void RefreshDriveHeader()
     {
         if (!_headerDrive) return;
-        bool selecting = !DriveSession.HeaderOwns && !DriveSession.Busy && DriveSession.Preview == null &&
-            !DriveSession.Blocked && !_driveBusy && !_driveStopping && !DriveConflict;
         bool waiting = _driveBusy || _driveStopping;
-        DriveChannel.IsEnabled = selecting;
-        DriveRefresh.IsEnabled = selecting && DriveChannel.SelectedItem != null;
-        DriveWindow.IsEnabled = DriveModel.IsEnabled = selecting && _driveAccount != null;
-        DrivePreview.IsEnabled = selecting && DriveModel.SelectedItem is string && DriveWindow.SelectedItem is CodexWindow;
-        DriveArm.IsEnabled = DriveReady();
-        DriveCommand.Visibility = waiting ? Visibility.Collapsed : Visibility.Visible;
-        DriveProgress.Visibility = waiting ? Visibility.Visible : Visibility.Collapsed;
+        bool selecting = !waiting && !DriveSession.HeaderOwns && !DriveSession.Busy && DriveSession.Preview == null &&
+            !DriveSession.Blocked && !DriveConflict;
+        DriveRefresh.Visibility = DriveChoices.Visibility = DriveSession.HeaderOwns && _driveTarget != null ? Visibility.Collapsed : Visibility.Visible;
+        DriveRefresh.IsEnabled = selecting;
+        DriveChoices.IsHitTestVisible = selecting;
+        // Keep the Flyout anchor loaded while enumerating or previewing. Hiding it can
+        // dismiss the window picker before the user sees the local preview.
+        bool running = waiting && !DriveTargetFlyout.IsOpen;
         DriveTargetButton.IsEnabled = !_driveStopping;
-        DriveDisarm.Visibility = DriveSession.HeaderOwns ? Visibility.Visible : Visibility.Collapsed;
+        DriveTargetButton.Visibility = running ? Visibility.Collapsed : Visibility.Visible;
+        DriveProgress.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
         DriveStart.Visibility = waiting ? Visibility.Collapsed : Visibility.Visible;
-        DriveStart.IsEnabled = !_driveArmed || (DriveReady() && !string.IsNullOrWhiteSpace(DriveCommand.Text));
+        DriveStart.IsEnabled = _driveArmed && DriveReady();
         DriveStop.Visibility = waiting ? Visibility.Visible : Visibility.Collapsed;
         DriveStop.IsEnabled = !_driveStopping;
-        if (DriveSession.Blocked) DriveStatus.Text = "采集清理未确认，需重启 Yomori。";
+        DriveArm.Visibility = DriveConsent.Visibility = DriveReady() ? Visibility.Visible : Visibility.Collapsed;
+        DriveDisarm.Visibility = DriveSession.HeaderOwns && !waiting ? Visibility.Visible : Visibility.Collapsed;
+        if (DriveSession.Blocked) DriveStatus.Text = "上次清理未确认，请重启 Yomori。";
         else if (!DriveSession.HeaderOwns && (DriveSession.Busy || DriveSession.Preview != null))
-            DriveStatus.Text = "请先停止设置页的 Skydive 预览或任务。";
+            DriveStatus.Text = "请先停止设置页的预览或连接测试。";
     }
 
     private async void CancelHeaderDrive(string reason)
@@ -195,10 +170,9 @@ public sealed partial class MainWindow
             await DriveSession.StopAsync();
             DriveSession.HeaderOwns = false;
         }
+        _driveResult = _headerDrive ? DriveSession.InputUncertain ? FreeRdpChannelInput.UncertainMessage : reason : null;
         ResetDriveSelection();
-        DriveCommand.Text = "";
         _driveStopping = _driveBusy = false;
-        DriveMessage(DriveSession.InputUncertain ? FreeRdpChannelInput.UncertainMessage : reason);
         if (!_exiting)
         {
             if (_headerDrive) RefreshDriveHeader();
@@ -206,26 +180,75 @@ public sealed partial class MainWindow
         }
     }
 
-    private enum DrivePhase { List, Preview, Run }
-
-    private async Task HeaderDriveActionAsync(DrivePhase phase)
+    private static string? DriveRestriction(CodexWindow w, SkydiveProfile? profile, bool locked)
     {
-        if (!_headerDrive || _driveStopping || _driveBusy || DriveConflict || DriveSession.Busy || DriveSession.Blocked ||
-            DriveChannel.SelectedItem is not RdpChannel channel) return;
-        bool run = phase == DrivePhase.Run;
+        if (!w.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase)) return "不支持自动输入";
+        if (locked) return "请在多画面解除此通道的输入锁";
+        if (profile == null || string.IsNullOrWhiteSpace(profile.InstructionTemplate)) return "请先在设置 → Skydive 保存任务";
+        if (profile.ChannelId != w.Target.Channel || profile.ProcessExe.Length > 0 &&
+            !w.Exe.Equals(profile.ProcessExe, StringComparison.OrdinalIgnoreCase)) return "与当前任务的通道或进程不符";
+        return null;
+    }
+
+    private async Task ListDriveWindowsAsync(int generation, CancellationToken ct)
+    {
+        ResetDriveSelection();
+        DriveMessage("正在读取窗口列表，不采集画面…");
+        var profile = VM.Config.Skydive.DriveProfile;
+        int channels = 0, supported = 0, enabled = 0;
+        foreach (var channel in VM.Config.Rdp.Channels.ToArray())
+        {
+            ct.ThrowIfCancellationRequested();
+            if (VM.CodexTargetFor(channel.Id) is not { } target) continue;
+            ++channels;
+            DriveChoices.Children.Add(new TextBlock { Text = channel.DisplayName, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+            List<CodexWindow> windows;
+            try { windows = await Task.Run(() => WindowGpuCapture.ListAsync(target, ct), ct); }
+            catch (Exception ex) when (ex is not (OperationCanceledException or AgentSessionServer.CaptureUnconfirmedException))
+            {
+                FailureLog.Write("sky.window-list", code: (int)CodexIssue.Target, level: FailureLog.Level.Warning);
+                ct.ThrowIfCancellationRequested();
+                DriveChoices.Children.Add(new TextBlock { Text = "窗口列表不可用，请检查此通道代理。" });
+                continue;
+            }
+            ct.ThrowIfCancellationRequested();
+            if (generation != _driveGeneration || VM.CodexTargetFor(channel.Id) != target) throw SkyReceipt.Invalid();
+            if (windows.Count == 0) DriveChoices.Children.Add(new TextBlock { Text = "没有可见窗口。" });
+            foreach (var w in windows.OrderByDescending(w => w.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase)))
+            {
+                var reason = DriveRestriction(w, profile, VM.IsSurfaceInputLocked(channel.Id));
+                if (w.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase)) ++supported;
+                if (reason == null) ++enabled;
+                var button = new Button { HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left,
+                    IsEnabled = reason == null, Content = new TextBlock { TextWrapping = TextWrapping.Wrap,
+                        Text = w.Label + (reason == null ? " · 本地预览" : "\n" + reason) } };
+                button.Click += async (_, _) =>
+                {
+                    if (generation == _driveGeneration && DriveTargetFlyout.IsOpen) await HeaderDriveActionAsync(w, false);
+                };
+                DriveChoices.Children.Add(button);
+            }
+        }
+        var prompt = channels == 0 ? "没有就绪的本机显存直连通道，请检查连接、代理和任务。" :
+            supported == 0 ? "未发现测试窗。请在隔离副会话运行 WindowInputProbe.exe --drive 后刷新。" :
+            enabled == 0 ? "没有可操作的窗口，请查看下方原因。" : "选择一个测试窗口进行本地预览。";
+        DriveMessage((_driveResult == null ? "" : _driveResult + "\n") + prompt);
+    }
+
+    private async Task HeaderDriveActionAsync(CodexWindow? window, bool run)
+    {
+        if (!_headerDrive || _driveStopping || _driveBusy || DriveConflict || DriveSession.Busy || DriveSession.Blocked) return;
         if (run ? !_driveArmed || !DriveReady() : DriveSession.HeaderOwns || DriveSession.Preview != null) return;
-        var window = DriveWindow.SelectedItem as CodexWindow;
-        var model = DriveModel.SelectedItem as string;
-        var account = _driveAccount;
-        var task = DriveCommand.Text.Trim();
         var page = ContentFrame.Content;
         int generation = ++_driveGeneration;
+        var config = VM.Config.Skydive;
+        var profile = config.DriveProfile;
         bool Current() => generation == _driveGeneration && _headerDrive && !_driveStopping && !_exiting &&
-            ReferenceEquals(ContentFrame.Content, page) && ReferenceEquals(DriveChannel.SelectedItem, channel);
+            ReferenceEquals(ContentFrame.Content, page);
         void Validate()
         {
             if (!Current() || window == null || !DriveCurrent(window) || !DriveSession.HeaderOwns ||
-                DriveModel.SelectedItem as string != model || _driveAccount != account) throw SkyReceipt.Invalid();
+                !ReferenceEquals(config, _driveConfig) || !ReferenceEquals(profile, config.DriveProfile)) throw SkyReceipt.Invalid();
         }
         void Report(string message) { if (Current()) DriveMessage(message); }
         async Task Show(CodexFrame frame, CancellationToken token)
@@ -247,57 +270,60 @@ public sealed partial class MainWindow
         }
         _driveBusy = DriveSession.HeaderOwns = true;
         _driveArmed = false;
+        if (window != null)
+        {
+            _driveResult = null;
+            _driveConfig = config;
+            _driveTarget = window;
+            DriveChoices.Children.Clear();
+        }
         RefreshDriveHeader();
         try
         {
             await DriveSession.ExecuteAsync(async ct =>
             {
-                if (phase == DrivePhase.List)
-                {
-                    ResetDriveSelection();
-                    Report("正在核对订阅和窗口，不上传画面…");
-                    var target = VM.CodexTargetFor(channel.Id) ?? throw new CodexFailure("通道未就绪，请重新连接。");
-                    using var client = await CodexAppServerClient.StartAsync(ct);
-                    var owner = await client.AccountAsync(ct) ?? throw new CodexFailure("请在设置 → Skydive 登录 ChatGPT。");
-                    var models = await client.ReadCatalogAsync(owner, ct);
-                    var windows = await Task.Run(() => WindowGpuCapture.ListAsync(target, ct), ct);
-                    ct.ThrowIfCancellationRequested();
-                    if (!Current() || VM.CodexTargetFor(channel.Id) != target) throw SkyReceipt.Invalid();
-                    var probes = windows.Where(w => w.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase)).ToArray();
-                    _driveAccount = owner;
-                    DriveModel.ItemsSource = models;
-                    DriveModel.SelectedItem = VM.Config.Skydive.ResolveModel("", models);
-                    DriveWindow.ItemsSource = probes;
-                    DriveWindow.SelectedIndex = -1;
-                    Report(models.Length == 0 ? "没有可用视觉模型。" : probes.Length == 0 ? "未找到配套测试窗，请在副会话启动 WindowInputProbe.exe --drive。" :
-                        $"已登录 {Views.SettingsPage.MaskSkyAccount(owner)} · 请选择实际窗口并预览。");
-                    return;
-                }
-                if (account == null || model == null || window == null) throw SkyReceipt.Invalid();
-                if (VM.IsSurfaceInputLocked(channel.Id)) throw new CodexFailure("请先在多画面解除所选通道的输入锁，再重新预览。", CodexIssue.Target);
+                if (window == null) { await ListDriveWindowsAsync(generation, ct); return; }
                 Validate();
-                if (phase == DrivePhase.Preview)
+                if (DriveRestriction(window, profile, VM.IsSurfaceInputLocked(window.Target.Channel)) is string reason)
+                    throw new CodexFailure(reason, CodexIssue.Target);
+                SkydiveEngine.Validate(config.RealtimeModel, config.ReasoningEffort);
+                if (!run)
                 {
-                    if (window.ReferenceExpired) throw new CodexFailure("窗口引用过期，请刷新。");
-                    _driveTarget = window;
-                    Report("核验目标窗口和焦点…");
+                    if (window.ReferenceExpired) throw new CodexFailure("窗口列表已过期，请刷新。", CodexIssue.Target);
+                    Report("正在核对专用登录与窗口，尚未共享…");
+                    using var client = await CodexAppServerClient.StartAsync(ct);
+                    var account = await client.AccountAsync(ct) ?? throw new CodexFailure("请先在设置 → Skydive 登录。", CodexIssue.Account);
+                    account.RequireWorkspace();
+                    Validate();
                     await DriveSession.PreviewAsync(window, Validate, Show, ct);
                     Validate();
-                    if (!DriveSession.CanDrive) throw new CodexFailure(DriveSession.TestHint ?? "无法核验配套窗口。");
-                    DriveTargetLabel.Text = channel.DisplayName;
-                    Report($"{Views.SettingsPage.MaskSkyAccount(account)} · {window.Label} · 请确认本轮操作。仅本地预览。");
+                    if (!DriveSession.CanDrive) throw new CodexFailure(DriveSession.InputUncertain ? FreeRdpChannelInput.UncertainMessage :
+                        "请在隔离副会话用 --drive 启动同构建测试窗，保持前台、无遮挡且步骤为 0。", CodexIssue.Target);
+                    _driveAccount = account;
+                    DriveTargetLabel.Text = window.Target.Name;
+                    Report($"仅本地预览 · {window.Target.Name} · {window.Label}");
+                    DriveConsent.Text = $"{Views.SettingsPage.MaskSkyAccount(account)} · {config.RealtimeModel} / {config.ReasoningEffort}\n任务：{profile!.InstructionTemplate}\n" +
+                        "确认后还需点开始。届时将提交文字及该窗口实时视频，可能消耗额度。仅在选定隔离会话执行右方向键、中央单击或下滚一格，最多 5 步、90 秒。已入队动作不能撤回。";
                     return;
                 }
-                Report("正在核对订阅和目标…");
-                await DriveSession.DriveAsync(window, account, model, task, Validate, Show, Report, ct);
-            }, retainPreview: phase == DrivePhase.Preview);
+                var owner = _driveAccount ?? throw SkyReceipt.Invalid();
+                Report("正在建立实时连接…");
+                await DriveSession.DriveAsync(window, owner, new SkydiveEngine(owner.Workspace!, config.RealtimeModel, config.ReasoningEffort),
+                    profile!.InstructionTemplate, Validate, Show, Report, ct);
+                Validate();
+                _driveResult = DriveStatus.Text;
+            }, retainPreview: !run && window != null);
         }
         catch (Exception error)
         {
-            var issue = (error as CodexFailure)?.Issue ?? CodexIssue.LocalTest;
+            var issue = (error as CodexFailure)?.Issue ?? (error is OperationCanceledException ? CodexIssue.Cancelled : CodexIssue.LocalTest);
             FailureLog.Write("sky.header-drive", code: (int)issue, level: FailureLog.Level.Warning);
-            Report(DriveSession.InputUncertain ? FreeRdpChannelInput.UncertainMessage :
-                $"[SKY-{(int)issue}] " + (error is CodexFailure known ? known.Message : "操作中止，请检查账号、窗口和连接。"));
+            if (Current())
+            {
+                _driveResult = DriveSession.InputUncertain ? FreeRdpChannelInput.UncertainMessage :
+                    $"[SKY-{(int)issue}] " + (error is CodexFailure known ? known.Message : "操作中止，请检查账号、窗口和连接。");
+                Report(_driveResult);
+            }
         }
         finally
         {
@@ -307,14 +333,7 @@ public sealed partial class MainWindow
                 if (DriveSession.Preview == null || !DriveSession.CanDrive)
                 {
                     DriveSession.HeaderOwns = false;
-                    _driveTarget = null;
-                    DriveImage.Source = null;
-                    if (run)
-                    {
-                        DriveCommand.Text = "";
-                        DriveTargetLabel.Text = "查看结果";
-                        DriveCommand.PlaceholderText = "本轮已结束 · 点击左侧查看结果";
-                    }
+                    if (window != null) ResetDriveSelection();
                 }
                 RefreshDriveHeader();
             }

@@ -67,37 +67,34 @@ internal static class SkydiveConfigChecks
             Check(sky.DefaultModel == "" && sky.Profiles.Count == 0, "Legacy settings should start empty");
             Check(new SkydiveConfig().PreferredMode == SkydiveConfig.Subscription && sky.PreferredMode == SkydiveConfig.Subscription,
                 "Fresh and missing sections must default to subscription");
+            Check(sky.RealtimeModel == "sd-fast" && sky.ReasoningEffort == "low" && sky.DriveProfile == null, "Unexpected live defaults");
+            sky.ReasoningEffort = "medium";
             sky.PreferredMode = SkydiveConfig.Native;
             var first = new SkydiveProfile { Name = "one", ChannelId = "a", ProcessExe = "game.exe", InstructionTemplate = "menu" };
             var second = new SkydiveProfile { Name = "two", ChannelId = "a", ProcessExe = "game.exe", ModelOverride = "other" };
             var third = new SkydiveProfile { Name = "three", ChannelId = "b", InstructionTemplate = "describe" };
             sky.Profiles.AddRange(new[] { first, second, third });
+            sky.DriveProfileId = first.Id;
             sky.DefaultModel = "vision";
             Check(sky.DefaultEngine == "" && second.EngineOverride == "", "Legacy model must not become an engine");
             sky.DefaultEngine = "assigned/medium";
             sky.Profiles[1] = second = second with { EngineOverride = "assigned/low" };
             manager.Save(config);
             var restored = manager.LoadExisting();
+            Check(restored.Skydive.DriveProfile == first && restored.Skydive.RealtimeModel == "sd-fast" && restored.Skydive.ReasoningEffort == "medium", "Realtime profile was not preserved");
+            var duplicate = restored.Skydive.Copy();
+            duplicate.Profiles.Add(first);
+            duplicate.Sanitize();
+            Check(duplicate.DriveProfile == null && restored.Skydive.DriveProfile == first, "Ambiguous active profile was selected");
             Check(restored.UpdateChannel == "beta" && restored.Skydive.Profiles.SequenceEqual(new[] { first, second, third }), "Profile or channel changed after save");
             Check(first.TemplateFor("A") == "menu" && first.TemplateFor("b") == "" && first.TemplateFor(null) == "",
                 "An old instruction must not follow a channel change");
-            string[] models = ["other", "vision"];
-            Check(restored.Skydive.ResolveModel(first.ModelOverride, models) == "vision" &&
-                  restored.Skydive.ResolveModel(second.ModelOverride, models) == "other" &&
-                  restored.Skydive.ResolveModel("missing", models) == null &&
-                  restored.Skydive.ResolveModel("", new[] { "other" }) == null, "Unexpected model substitution");
-            string[] engines = ["assigned/low", "assigned/medium"];
-            Check(restored.Skydive.ResolveEngine("", engines) == "assigned/medium" &&
-                  restored.Skydive.ResolveEngine(second.EngineOverride, engines) == "assigned/low" &&
-                  restored.Skydive.ResolveEngine(second.ModelOverride, engines) == null &&
-                  restored.Skydive.ResolveEngine("", ["assigned/low"]) == null &&
-                  restored.Skydive.ResolveModel(second.EngineOverride, models) == null, "Unexpected engine substitution");
             var edit = restored.Skydive.Copy();
-            edit.DefaultEngine = "";
+            edit.RealtimeModel = "sd-test";
             edit.Profiles[1] = edit.Profiles[1] with { EngineOverride = "" };
-            Check(edit.ResolveEngine("", engines) == engines[0] && edit.DefaultModel == "vision" &&
-                  edit.Profiles[1].ModelOverride == "other" && restored.Skydive.Profiles[1].EngineOverride == "assigned/low",
-                  "Engine edit changed subscription preferences or original profile");
+            Check(edit.DefaultModel == "vision" && edit.Profiles[1].ModelOverride == "other" &&
+                  restored.Skydive.Profiles[1].EngineOverride == "assigned/low" && restored.Skydive.RealtimeModel == "sd-fast",
+                  "Changing realtime settings altered legacy preferences or the original profile");
             var copy = restored.CloneWithTasks(Array.Empty<TaskConfig>());
             Check(copy.Skydive.PreferredMode == SkydiveConfig.Native, "Saved native mode lost during clone");
             copy.Skydive.PreferredMode = SkydiveConfig.Subscription;
@@ -111,7 +108,7 @@ internal static class SkydiveConfigChecks
             Check(repaired.Id != second.Id && repaired.ProcessExe == "" && repaired.InstructionTemplate == "", "Unsafe or duplicate hints survived");
             using var doc = JsonDocument.Parse(File.ReadAllText(path));
             var section = doc.RootElement.GetProperty("skydive");
-            Check(section.EnumerateObject().All(p => p.Name is "profiles" or "default_model" or "default_engine" or "preferred_mode"), "Unexpected account state");
+            Check(section.EnumerateObject().All(p => p.Name is "profiles" or "default_model" or "default_engine" or "preferred_mode" or "drive_profile_id" or "realtime_model" or "reasoning_effort"), "Unexpected account state");
             foreach (var row in section.GetProperty("profiles").EnumerateArray())
                 Check(row.EnumerateObject().All(p => p.Name is "id" or "name" or "channel_id" or "process_exe" or "model_override" or "engine_override" or "instruction_template"), "Unexpected live window state");
             using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))

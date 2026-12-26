@@ -843,7 +843,7 @@ try
     using var videoPeer = await Connect(agentVersion: "3.2.25");
     var videoGeneration = server.CurrentGeneration!;
     Require(server.SupportsVideoActivation, "Missing video activation version gate");
-    await SubscriptionVideoChecks.Run(server, videoPeer, videoGeneration, deadline.Token);
+    await WindowVideoRunChecks.Run(server, videoPeer, videoGeneration, deadline.Token);
     var candidates = new[] { new string('a', 32), new string('b', 32) };
     var selector = new string('c', 32);
     IReadOnlySet<string>? preserved = null;

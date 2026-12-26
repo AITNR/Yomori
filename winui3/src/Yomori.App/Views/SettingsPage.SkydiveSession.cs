@@ -8,13 +8,11 @@ namespace Yomori.Views;
 
 public sealed partial class SettingsPage
 {
-    private enum SkyAction { None, Restore, Check, Login, Logout, List, Preview, Run, Test }
+    private enum SkyAction { None, Restore, Check, Login, Logout, List, Preview, Test }
     private SkyAction _skyAction;
     private CodexWindow? _skyWindow;
     private CodexTarget? _skyListedTarget;
     private Action? _skyChange;
-    private CodexProposal? _skyProposal;
-    private int _skyWidth, _skyHeight;
     private CodexTarget? SkyTarget => SkySelectedChannel is { } channel ? VM.CodexTargetFor(channel.Id) : null;
 
     private void ConfirmSkyChange(string message, string accept, Action change)
@@ -36,7 +34,7 @@ public sealed partial class SettingsPage
     private void RequestSkySwitch(string name, Action change)
     {
         if (_skyChange != null || _skyStopping) return;
-        if (_skyAction == SkyAction.Run || SkySession.Preview != null)
+        if (SkySession.Preview != null)
             ConfirmSkyChange($"停止「{_skyWindow?.Target.Name} · {_skyWindow?.Exe}」并切换到「{name}」？新窗口需要重新预览。", "停止并切换", change);
         else if (SkyIdle) change();
     }
@@ -60,12 +58,9 @@ public sealed partial class SettingsPage
     {
         SkyTestEnabled.IsOn = false;
         SkyTestSteps.SelectedIndex = 0;
-        _skyProposal = null;
-        SkyMarker.Visibility = SkyImageArea.Visibility = Visibility.Collapsed;
+        SkyImageArea.Visibility = Visibility.Collapsed;
         SkyImage.Source = null;
         SkyResult.Text = "";
-        SkyFrameStatus.Visibility = Visibility.Collapsed;
-        SkyFrameStatus.Text = "";
         if (!clearList) return;
         if (_skyActive && _skyWindow != null)
             SkySync(() => SkyTask.Text = SkyCurrentTemplate);
@@ -89,12 +84,10 @@ public sealed partial class SettingsPage
         var stopping = SkySession.StopAsync();
         if (_skyAction is SkyAction.Restore or SkyAction.Login or SkyAction.Check or SkyAction.Logout)
         {
-            var code = _skyNative && _skyAction == SkyAction.Check ? CodexIssue.QueryCancelled : CodexIssue.Cancelled;
-            SkyAccount.Text = $"[SKY-{(int)code}] 操作已取消，请重新{SkyQueryLabel}。";
+            SkyAccount.Text = "操作已停止。请重新检查登录状态。";
         }
         HideSkyChange();
         ResetSkyVisuals(clearList: false);
-        SkySync(() => SkyContinuous.IsOn = false);
         await stopping;
         if (!_skyActive || epoch != _skyEpoch) return;
         _skyStopping = false;
@@ -116,7 +109,7 @@ public sealed partial class SettingsPage
         var current = SkyTarget;
         if (SkySession.Revoked || (_skyListedTarget != null && _skyListedTarget != current))
         {
-            bool involved = _skyAction is SkyAction.Preview or SkyAction.Run || SkySession.Preview != null;
+            bool involved = _skyAction is SkyAction.Preview || SkySession.Preview != null;
             if (involved) StopSky("目标已变化或其他操作接管，请刷新窗口。", () => ResetStaleSkyList());
             else ResetStaleSkyList();
             return;
@@ -141,48 +134,35 @@ public sealed partial class SettingsPage
     {
         if (!_skyActive) return;
         bool idle = SkyIdle && _skyChange == null;
-        bool canSwitch = idle || (_skyAction == SkyAction.Run && !_skyStopping && _skyChange == null);
         var target = SkyTarget;
-        var selection = SkyEffectiveEngine?.ToString() ?? SkyEffectiveModel;
-        SkyMode.IsEnabled = canSwitch;
+        bool edit = idle && SkySession.Preview == null;
         bool ready = target != null && target == _skyWindow?.Target;
         bool preview = !SkySession.HeaderOwns && ready && ReferenceEquals(_skyWindow, SkySession.Preview) && !SkySession.Revoked && !SkySession.PreviewExpired;
-        bool hasTask = !string.IsNullOrWhiteSpace(SkyTask.Text);
-        SkyLogin.IsEnabled = idle && _skyAccount == null;
-        SkyLogout.IsEnabled = canSwitch && _skyAccount != null;
-        SkyCheck.IsEnabled = idle && SkyModeValid;
-        SkyContinuous.IsEnabled = idle && SkyModeValid && !_skyNative;
-        SkyDefault.IsEnabled = idle && SkyHasCatalog;
-        SkyProfiles.IsEnabled = canSwitch && SkyConfig.Profiles.Count > 0;
-        SkyNew.IsEnabled = canSwitch;
+        SkyLogin.IsEnabled = edit && _skyAccount == null;
+        SkyLogout.IsEnabled = idle && _skyAccount != null;
+        SkyCheck.IsEnabled = edit;
+        SkySaveEngine.IsEnabled = SkyRealtimeModel.IsEnabled = SkyEffort.IsEnabled = edit;
+        SkyProfiles.IsEnabled = idle && SkyConfig.Profiles.Count > 0;
+        SkyNew.IsEnabled = idle;
         SkyDelete.IsEnabled = idle && _skyProfile != null;
-        SkyName.IsEnabled = SkyChannel.IsEnabled = SkyExe.IsEnabled = idle;
-        SkySave.IsEnabled = idle && SkyModeValid;
-        SkyModel.IsEnabled = idle && (SkyHasCatalog || SkyOverride.Length > 0);
+        SkyName.IsEnabled = SkyChannel.IsEnabled = SkyExe.IsEnabled = edit;
+        SkySave.IsEnabled = edit;
         SkyUseExe.IsEnabled = idle && ready;
         SkyRefresh.IsEnabled = idle && target != null;
-        SkyWindows.IsEnabled = canSwitch && target != null && _skyListedTarget == target;
-        SkyPreview.IsEnabled = idle && SkyModeValid && ready && !preview && _skyWindow?.ReferenceExpired == false;
-        bool testWindow = !SkyLocalVideo && ready && _skyWindow!.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase);
+        SkyWindows.IsEnabled = idle && target != null && _skyListedTarget == target;
+        SkyPreview.IsEnabled = idle && ready && !preview && _skyWindow?.ReferenceExpired == false;
+        bool testWindow = ready && _skyWindow!.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase);
         SkyTestArea.Visibility = testWindow ? Visibility.Visible : Visibility.Collapsed;
         SkyTestEnabled.IsEnabled = idle && preview && SkySession.CanTest;
         SkyTestSteps.IsEnabled = SkyTestEnabled.IsEnabled && SkyTestEnabled.IsOn;
         SkyTestStart.IsEnabled = SkyTestSteps.IsEnabled && SkyTestSteps.SelectedIndex is 0 or 1;
-        SkyTask.IsEnabled = idle && !SkyTestEnabled.IsOn;
-        SkyTemplate.IsEnabled = idle && SkyModeValid && hasTask;
-        SkyForget.IsEnabled = idle && SkyModeValid && SkyCurrentTemplate.Length > 0;
-        SkyStart.IsEnabled = idle && SkyModeValid && preview && SkySession.Continuous == SkyLocalVideo &&
-            !SkyTestEnabled.IsOn && !SkySession.InputUncertain && _skyAccount?.Workspace != null && selection != null && hasTask;
-        SkyReady.Text = !SkyModeValid ? "已保存的连接模式无效，请重新选择。" :
+        SkyTask.IsEnabled = edit;
+        SkyForget.IsEnabled = edit && SkyCurrentTemplate.Length > 0;
+        SkyReady.Text = SkySession.HeaderOwns ? "请先停止顶部 Skydive。" :
             SkySelectedChannel == null ? "先选择本机通道。未连接时也能编辑配置。" :
             target == null ? "请在多画面连接此本机显存直连通道，等待代理和画面就绪、任务结束，并关闭弹出窗口和输入验证模式。" :
             !preview && _skyWindow?.ReferenceExpired == true ? "窗口列表已过期，请刷新并重新选择窗口。" :
-            $"{target.Name} · {target.User}　请选择实际游戏窗口，同名窗口请逐个预览。";
-        SkyConsent.Text = _skyAccount == null ? "请先登录并刷新账号状态。" :
-            !SkyHasCatalog ? $"请先{SkyQueryLabel}。" :
-            _skyAccount.Workspace == null ? "[SKY-505] 未确认工作区，请重新查询。不能共享画面。" :
-            selection == null ? (_skyNative ? "[SKY-541] 已保存的引擎不可用，请重新选择。" : "[SKY-202] 已保存的模型不可用，请重新选择。") :
-            $"{MaskSkyAccount(_skyAccount)} · {selection} · " + (ready ? $"{target!.Name} / {_skyWindow!.Label}" : "尚未选窗");
+            $"{target.Name} · {target.User}　请选择实际窗口，同名窗口请逐个预览。";
         bool pending = !SkySession.HeaderOwns && (_skyAction != SkyAction.None || _skyStopping || SkySession.Preview != null);
         SkyLiveBar.Visibility = pending || _skyChange != null || SkySession.Blocked ? Visibility.Visible : Visibility.Collapsed;
         SkyStop.Visibility = pending && !SkySession.Blocked ? Visibility.Visible : Visibility.Collapsed;
@@ -193,31 +173,27 @@ public sealed partial class SettingsPage
             _skyStopping ? "正在停止，请稍候…" : _skyAction switch
             {
                 SkyAction.Restore => "正在恢复登录状态…",
-                SkyAction.Check => $"正在{SkyQueryLabel}，不共享画面…",
+                SkyAction.Check => $"正在测试实时连接，不共享画面…",
                 SkyAction.Login => "等待 ChatGPT 登录…",
                 SkyAction.Logout => "正在注销…",
                 SkyAction.List => "正在读取窗口列表，不上传画面…",
                 SkyAction.Preview => "正在读取本地画面 · " + label,
-                SkyAction.Run => (_skyNative ? "本轮连续共享窗口视频 · " : "本轮按需共享窗口图片 · ") + label,
                 SkyAction.Test => "自动键鼠实测 · " + label,
-                _ => preview ? (SkySession.Continuous ? "仅本地连续采集 · " : "仅本地预览 · ") + label : "窗口配置"
+                _ => preview ? "仅本地预览 · " + label : "窗口配置"
             };
     }
 
     private async void BeginSky(SkyAction action)
     {
         if (!SkyIdle || _skyChange != null) return;
-        if (!SkyModeValid && action is SkyAction.Check or SkyAction.Preview or SkyAction.Run) return;
-        if (action is not (SkyAction.Run or SkyAction.Test) && SkySession.Preview != null)
+        if (action != SkyAction.Test && SkySession.Preview != null)
         {
             StopSky("", () => BeginSky(action));
             return;
         }
-        if (action is not (SkyAction.Run or SkyAction.Test)) ClearSkyPreview(clearList: action is SkyAction.List or SkyAction.Logout);
+        if (action != SkyAction.Test) ClearSkyPreview(clearList: action is SkyAction.List or SkyAction.Logout);
         if (SkySession.Blocked) { UpdateSky(); return; }
         int epoch = ++_skyEpoch;
-        bool native = _skyNative;
-        bool continuous = SkyLocalVideo;
         _skyAction = action;
         try
         {
@@ -249,18 +225,15 @@ public sealed partial class SettingsPage
                 void Validate()
                 {
                     ct.ThrowIfCancellationRequested();
-                    if (!_skyActive || epoch != _skyEpoch || native != _skyNative || continuous != SkyLocalVideo || !ReferenceEquals(window, _skyWindow) || target != window.Target ||
+                    if (!_skyActive || epoch != _skyEpoch || !ReferenceEquals(window, _skyWindow) || target != window.Target ||
                         !target.Current || SkyTarget != target || SkySession.Revoked) throw new CodexFailure("窗口或通道已变化，请重新选窗。");
                 }
                 Validate();
                 if (action == SkyAction.Preview)
                 {
-                    await SkySession.PreviewAsync(window, Validate, ShowSkyFrameAsync, ct,
-                        continuous ? Math.Clamp(VM.Config.McpWindowVideoFps, 1, 60) : 0);
+                    await SkySession.PreviewAsync(window, Validate, ShowSkyFrameAsync, ct);
                     Validate();
-                    SkyResult.Text = SkySession.TestHint ?? (continuous
-                        ? "正在本地连续采集。此处只显示取样图片，尚未上传。请确认窗口与任务。"
-                        : "本地预览，尚未共享。请确认目标、账号和任务。");
+                    SkyResult.Text = SkySession.TestHint ?? "仅本地预览，未上传。";
                     return;
                 }
                 if (action == SkyAction.Test)
@@ -276,25 +249,7 @@ public sealed partial class SettingsPage
                         text => { if (_skyActive && epoch == _skyEpoch) SkyResult.Text = text; }, ct);
                     return;
                 }
-                if (action != SkyAction.Run || SkyTestEnabled.IsOn || SkySession.InputUncertain) throw new CodexFailure("请先结束并核实本地实测。");
-                var engine = SkyEffectiveEngine;
-                var model = SkyEffectiveModel;
-                if (_skyAccount == null || (native ? engine == null : model == null))
-                    throw new CodexFailure($"请先{SkyQueryLabel}。", native ? CodexIssue.EngineChanged : CodexIssue.ModelUnavailable);
-                if (continuous != SkySession.Continuous) throw new CodexFailure("取帧方式变化，请重新预览。");
-                void Submitted(int count)
-                {
-                    Validate();
-                    SkyFrameStatus.Visibility = Visibility.Visible;
-                    SkyFrameStatus.Text = $"本轮已提交 {count} 张窗口图片 · 未执行键鼠";
-                }
-                if (!native) Submitted(0);
-                SkyResult.Text = native ? "正在核对账号、引擎和窗口…" : "正在核对账号、模型和窗口…";
-                var proposal = await SkySession.RunAsync(window, _skyAccount, engine, model, SkyTask.Text.Trim(), Validate,
-                    ShowSkyFrameAsync, message => SkyResult.Text = message, ct, Submitted);
-                Validate();
-                _skyProposal = proposal;
-                PositionSkyMarker();
+                throw SkyReceipt.Invalid();
             }, retainPreview: action == SkyAction.Preview);
         }
         catch (Exception ex)
@@ -307,15 +262,12 @@ public sealed partial class SettingsPage
                 OperationCanceledException or TimeoutException => CodexIssue.Timeout,
                 _ when action == SkyAction.Logout => CodexIssue.Logout,
                 _ when action is SkyAction.Restore or SkyAction.Login or SkyAction.Check =>
-                    _skyAccount == null ? CodexIssue.Account : CodexIssue.Catalog,
+                    _skyAccount == null ? CodexIssue.Account : CodexIssue.Signaling,
                 _ when action == SkyAction.Test => CodexIssue.LocalTest,
-                _ when action == SkyAction.Run && ex is not CodexFailure => CodexIssue.Protocol,
                 _ => CodexIssue.Target
             };
             FailureLog.Write("codex.settings-operation", code: (int)issue, level: FailureLog.Level.Warning);
-            if (ex is CodexFailure failure) failure.LogAssignmentShape();
             ResetSkyVisuals(clearList: false);
-            if (continuous) SkySync(() => SkyContinuous.IsOn = false);
             var error = $"[SKY-{(int)issue}] " + (ex switch
             {
                 CodexFailure known => known.Message,
@@ -323,29 +275,15 @@ public sealed partial class SettingsPage
                 _ => "操作未完成，请核对 Codex、通道和显存直连状态。"
             });
             bool resetAccount = issue is CodexIssue.AccountChanged or CodexIssue.Isolation or CodexIssue.Identity or CodexIssue.Unauthorized or CodexIssue.Workspace;
-            if (resetAccount || issue is CodexIssue.ModelUnavailable or CodexIssue.Interrupted ||
-                (native && action == SkyAction.Run && (int)issue >= 500))
-            {
-                if (resetAccount)
-                {
-                    _skyAccount = null;
-                    SkyTask.Text = "";
-                }
-                ClearSkyCatalog(SkyOverride);
-                SkyAccount.Text = error;
-            }
-            else if (action is SkyAction.Restore or SkyAction.Login or SkyAction.Check or SkyAction.Logout)
-                SkyAccount.Text = (action == SkyAction.Logout ? "未能确认注销。" : _skyAccount == null ? "账号状态待核实。" :
-                    native ? "引擎查询失败。" : "模型列表读取失败。") + error;
-            if (action is SkyAction.Run or SkyAction.List or SkyAction.Preview or SkyAction.Test)
-                SkyResult.Text = SkySession.InputUncertain ? FreeRdpChannelInput.UncertainMessage : error;
+            if (resetAccount) _skyAccount = null;
+            if (action is SkyAction.Restore or SkyAction.Check or SkyAction.Login or SkyAction.Logout) SkyAccount.Text = error;
+            else SkyResult.Text = SkySession.InputUncertain ? FreeRdpChannelInput.UncertainMessage : error;
         }
         finally
         {
             if (_skyActive && epoch == _skyEpoch)
             {
                 _skyAction = SkyAction.None;
-                if (action == SkyAction.Run) SkySync(() => SkyContinuous.IsOn = false);
                 if (action == SkyAction.Test) { SkyTestEnabled.IsOn = false; SkyTestSteps.SelectedIndex = 0; }
                 UpdateSky();
             }
@@ -366,19 +304,7 @@ public sealed partial class SettingsPage
         await bitmap.SetSourceAsync(stream);
         ct.ThrowIfCancellationRequested();
         if (!_skyActive || SkySession.Revoked || SkyTarget != _skyWindow?.Target) throw new CodexFailure("窗口已变化，请重新预览。");
-        _skyWidth = frame.Width;
-        _skyHeight = frame.Height;
         SkyImage.Source = bitmap;
         SkyImageArea.Visibility = Visibility.Visible;
-    }
-
-    private void PositionSkyMarker()
-    {
-        if (_skyProposal is not { X: int x, Y: int y } || _skyWidth == 0 || _skyHeight == 0) return;
-        double w = SkyImageArea.ActualWidth, h = SkyImageArea.ActualHeight;
-        double scale = Math.Min(w / _skyWidth, h / _skyHeight);
-        Canvas.SetLeft(SkyMarker, (w - _skyWidth * scale) / 2 + (x + .5) * scale - SkyMarker.Width / 2);
-        Canvas.SetTop(SkyMarker, (h - _skyHeight * scale) / 2 + (y + .5) * scale - SkyMarker.Height / 2);
-        SkyMarker.Visibility = Visibility.Visible;
     }
 }

@@ -17,12 +17,6 @@ public sealed partial class SettingsPage
 
     private string? _skyHint;
     private CodexAccount? _skyAccount;
-    private string[] _skyModels = [];
-    private SkydiveEngine[] _skyEngines = [];
-    private string _skyMode = SkydiveConfig.Subscription;
-    private bool _skyNative => _skyMode == SkydiveConfig.Native;
-    private bool SkyModeValid => _skyNative || _skyMode == SkydiveConfig.Subscription;
-    private bool SkyLocalVideo => _skyMode == SkydiveConfig.Subscription && SkyContinuous.IsOn;
     private RdpChannel[] _skyChannels = [];
     private SkydiveProfile? _skyProfile;
     private bool _skySync, _skyActive, _skyStopping;
@@ -32,25 +26,7 @@ public sealed partial class SettingsPage
     private SkydiveConfig SkyConfig => VM.Config.Skydive;
     private bool SkyIdle => _skyActive && !_skyStopping && !SkySession.Busy && !SkySession.HeaderOwns && !SkySession.Blocked;
     private RdpChannel? SkySelectedChannel => SkyChannel.SelectedItem as RdpChannel;
-    private string SkyOverride => (SkyModel.SelectedItem as SkyChoice)?.Id ?? "";
-    private string SkyDefaultId => _skyNative ? SkyConfig.DefaultEngine : SkyConfig.DefaultModel;
-    private string SavedSkyOverride => (_skyNative ? _skyProfile?.EngineOverride : _skyProfile?.ModelOverride) ?? "";
-    private string SkyQueryLabel => !SkyModeValid ? "选择连接模式" : _skyNative ? "查询 Skydive 引擎" : "刷新账号和视觉模型";
-    private bool SkyHasCatalog => _skyNative ? _skyEngines.Length > 0 : _skyModels.Length > 0;
-    private string? SkyEffectiveModel => _skyNative ? null : SkyConfig.ResolveModel(SkyOverride, _skyModels);
-    private SkydiveEngine? SkyEffectiveEngine
-    {
-        get
-        {
-            if (!_skyNative || _skyEngines.Length == 0) return null;
-            string? id = SkyConfig.ResolveEngine(SkyOverride, _skyEngines.Select(e => e.Preference).ToArray());
-            return _skyEngines.FirstOrDefault(e => e.Preference == id);
-        }
-    }
-    private sealed record SkyChoice(string Id, string Label)
-    {
-        public override string ToString() => Label;
-    }
+    private string SkyEffortId => (SkyEffort.SelectedItem as ComboBoxItem)?.Tag as string ?? "";
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
     {
@@ -69,41 +45,24 @@ public sealed partial class SettingsPage
     private void InitializeSkydive()
     {
         SkyChannel.DisplayMemberPath = nameof(RdpChannel.DisplayName);
-        SkyMode.SelectionChanged += (_, _) =>
+        SkySaveEngine.Click += (_, _) =>
         {
-            if (_skySync || !_skyActive || SkyMode.SelectedItem == null) return;
-            var mode = SkyMode.SelectedItem == SkyNativeMode ? SkydiveConfig.Native : SkydiveConfig.Subscription;
-            if (mode == _skyMode) return;
-            SyncSkyMode();
-            RequestSkySwitch(mode == SkydiveConfig.Native ? "原生 Skydive 实时观察" : "ChatGPT 订阅图片观察", () =>
+            if (!SkyIdle || SkySession.Preview != null) return;
+            var next = SkyConfig.Copy();
+            next.RealtimeModel = SkyRealtimeModel.Text.Trim();
+            next.ReasoningEffort = SkyEffortId;
+            try { SkydiveEngine.Validate(next.RealtimeModel, next.ReasoningEffort); }
+            catch (CodexFailure ex)
             {
-                var next = SkyConfig.Copy();
-                next.PreferredMode = mode;
-                if (SaveSkyConfig(next)) SelectSkyMode(mode);
-                else SyncSkyMode();
-            });
-        };
-        SkyContinuous.Toggled += (_, _) =>
-        {
-            if (_skySync || !_skyActive) return;
-            if (SkySession.Preview != null || !SkyIdle)
-            {
-                bool requested = SkyContinuous.IsOn;
-                StopSky("已停止本地采集，请重新选窗。", () =>
-                {
-                    ResetSkyVisuals(clearList: true);
-                    SkySync(() => SkyContinuous.IsOn = requested);
-                });
+                FailureLog.Write("sky.settings-invalid", code: (int)CodexIssue.EngineModel, level: FailureLog.Level.Warning);
+                SkyEngineStatus.Text = ex.Message;
                 return;
             }
-            ResetSkyVisuals(clearList: true);
-            UpdateSky();
+            SkyEngineStatus.Text = SaveSkyConfig(next) ? "连接设置已保存。" : "保存失败，仍使用原设置。";
         };
-        SkyImageArea.SizeChanged += (_, _) => PositionSkyMarker();
         SkyLogin.Click += (_, _) => SkyAccountAction(SkyAction.Login);
         SkyLogout.Click += (_, _) => SkyAccountAction(SkyAction.Logout);
         SkyCheck.Click += (_, _) => SkyAccountAction(SkyAction.Check);
-        SkyDefault.SelectionChanged += (_, _) => ChangeSkyDefault();
         SkyProfiles.SelectionChanged += (_, _) =>
         {
             if (_skySync || !_skyActive || SkyProfiles.SelectedItem is not SkydiveProfile next || next.Id == _skyProfile?.Id) return;
@@ -118,6 +77,7 @@ public sealed partial class SettingsPage
             {
                 var next = SkyConfig.Copy();
                 next.Profiles.RemoveAll(p => p.Id == profile.Id);
+                if (next.DriveProfileId == profile.Id) next.DriveProfileId = "";
                 if (SaveSkyConfig(next)) LoadSkyProfile(null, profile.ChannelId);
             });
         };
@@ -129,22 +89,13 @@ public sealed partial class SettingsPage
             SkyEditStatus.Text = "请核对目标通道，保存配置后可重复使用。";
             UpdateSky();
         };
-        SkyModel.SelectionChanged += (_, _) =>
-        {
-            if (_skySync || !SkyIdle) return;
-            ClearSkyPreview();
-            SkyEditStatus.Text = "仅覆盖本窗口的选择。点击「保存配置」记住偏好。";
-            UpdateSky();
-        };
-        SkySave.Click += (_, _) => SaveSkyProfile();
+        SkySave.Click += (_, _) => SaveSkyProfile(SkyTask.Text.Trim());
         SkyUseExe.Click += (_, _) => { if (_skyWindow != null) SkyExe.Text = _skyWindow.Exe; };
-        SkyTemplate.Click += (_, _) => SaveSkyProfile(SkyTask.Text.Trim());
         SkyForget.Click += (_, _) => SaveSkyProfile("");
         SkyRefresh.Click += (_, _) => BeginSky(SkyAction.List);
         SkyWindows.SelectionChanged += (_, _) => SelectSkyWindow();
         SkyPreview.Click += (_, _) => BeginSky(SkyAction.Preview);
         SkyTask.TextChanged += (_, _) => { if (!_skySync && _skyActive) UpdateSky(); };
-        SkyStart.Click += (_, _) => BeginSky(SkyAction.Run);
         SkyTestEnabled.Toggled += (_, _) =>
         {
             if (!_skyActive) return;
@@ -184,14 +135,16 @@ public sealed partial class SettingsPage
         await SkySession.Settled;
         if (!_skyActive || epoch != _skyEpoch) return;
         _skyChannels = VM.Config.Rdp.Channels.Where(c => c != null && RdpTargets.IsLocal(c.Host)).ToArray();
-        SelectSkyMode(SkyConfig.PreferredMode);
+        SkyRealtimeModel.Text = SkyConfig.RealtimeModel;
+        SkyEffort.SelectedItem = SkyEffort.Items.OfType<ComboBoxItem>().FirstOrDefault(item => item.Tag as string == SkyConfig.ReasoningEffort);
+        SkyEngineStatus.Text = "顶部启动使用已保存的模型和推理强度。";
         SkySync(() => SkyChannel.ItemsSource = _skyChannels);
         _skyStopping = false;
         var hint = _skyHint;
         _skyHint = null;
         var matches = SkyConfig.Profiles.Where(p => hint == null || SameSkyChannel(p.ChannelId, hint)).ToArray();
-        LoadSkyProfile(matches.Length == 1 ? matches[0] : null, hint);
-        if (matches.Length > 1) SkyEditStatus.Text = "有多份窗口配置，请从上方列表选择，或填写新配置。";
+        LoadSkyProfile(matches.FirstOrDefault(p => p.Id == SkyConfig.DriveProfileId) ?? (matches.Length == 1 ? matches[0] : null), hint);
+        if (matches.Length > 1 && _skyProfile == null) SkyEditStatus.Text = "有多份窗口配置，请从上方列表选择，或填写新配置。";
         _skyTimer.Start();
         SkyAccountAction(SkyAction.Restore);
     }
@@ -204,12 +157,10 @@ public sealed partial class SettingsPage
         _skyTimer.Stop();
         if (!SkySession.HeaderOwns) _ = SkySession.StopAsync();
         _skyAccount = null;
-        _skyModels = [];
-        _skyEngines = [];
         _skyAction = SkyAction.None;
         HideSkyChange();
         SkyLiveBar.Visibility = Visibility.Collapsed;
-        SkyTask.Text = SkyAccount.Text = SkyConsent.Text = "";
+        SkyTask.Text = SkyAccount.Text = "";
         ResetSkyVisuals(clearList: true);
     }
 
@@ -230,72 +181,9 @@ public sealed partial class SettingsPage
             string channel = profile?.ChannelId ?? hint ?? "";
             SkyChannel.SelectedItem = _skyChannels.FirstOrDefault(c => SameSkyChannel(c.Id, channel));
             SkyTask.Text = SkyCurrentTemplate;
-            BindSkyChoices(SavedSkyOverride);
         });
         SkyEditStatus.Text = profile != null && SkySelectedChannel == null ? "原通道已不存在或不是本机通道，请重新选择。" :
-            "配置只记住偏好，不会自动选择或共享游戏窗口。";
-        UpdateSky();
-    }
-
-    private void SyncSkyMode() => SkySync(() => SkyMode.SelectedItem = !SkyModeValid ? null :
-        _skyNative ? SkyNativeMode : SkySubscriptionMode);
-
-    private void SelectSkyMode(string mode)
-    {
-        _skyMode = mode;
-        bool native = _skyNative;
-        SyncSkyMode();
-        SkySync(() => SkyContinuous.IsOn = false);
-        SkyContinuousArea.Visibility = mode == SkydiveConfig.Subscription ? Visibility.Visible : Visibility.Collapsed;
-        ResetSkyVisuals(clearList: true);
-        SkyTask.Text = SkyEditStatus.Text = "";
-        ClearSkyCatalog(SavedSkyOverride);
-        SkyCheck.Content = SkyQueryLabel;
-        SkyDefault.Header = native ? "默认 Skydive 引擎" : "默认视觉模型 · ChatGPT 订阅（Codex）";
-        SkyModel.Header = native ? "本窗口的 Skydive 引擎" : "本窗口的视觉模型";
-        SkyAccount.Text = _skyAccount == null ? "请登录 ChatGPT。" : $"已登录 · {MaskSkyAccount(_skyAccount)}，请点击「{SkyQueryLabel}」。";
-        SkyWindowHeading.Text = native ? "所选窗口 · 实时观察" : "所选窗口 · 图片观察与动作建议";
-        SkySharingNotice.Text = (native
-            ? "本轮向 Skydive 发送任务并连续共享所选窗口客户区视频，最长 5 分钟。收到操作请求即停止并交还给你。"
-            : "本轮通过 ChatGPT 订阅发送任务和指定窗口的客户区图片。模型可在 90 秒内按需观察变化；不传连续视频。") +
-            "可能消耗订阅额度。不使用麦克风，不执行模型键鼠。请避开敏感画面。切换或离页即停止，已发送的内容无法撤回。";
-        SkyStart.Content = native ? "同意发送本轮任务并连续共享窗口视频" : "同意发送本轮任务和窗口图片";
-        UpdateSky();
-    }
-
-    private void ClearSkyCatalog(string selected)
-    {
-        _skyModels = [];
-        _skyEngines = [];
-        BindSkyChoices(selected);
-    }
-
-    private void BindSkyChoices(string selected)
-    {
-        var available = _skyNative ? _skyEngines.Select(e => new SkyChoice(e.Preference, e.ToString())).ToArray()
-            : _skyModels.Select(m => new SkyChoice(m, m)).ToArray();
-        void Bind(ComboBox box, string first, string id)
-        {
-            var choices = new List<SkyChoice> { new("", first) };
-            choices.AddRange(available);
-            if (id.Length > 0 && !choices.Any(c => c.Id == id)) choices.Add(new(id, $"{id} · 待核实或不可用"));
-            box.ItemsSource = choices;
-            box.SelectedIndex = choices.FindIndex(item => item.Id == id);
-        }
-        SkySync(() =>
-        {
-            Bind(SkyDefault, available.Length == 0 ? $"请先{SkyQueryLabel}" : $"自动 · {available[0].Label}", SkyDefaultId);
-            Bind(SkyModel, "跟随默认", selected);
-        });
-    }
-
-    private void ChangeSkyDefault()
-    {
-        if (_skySync || !SkyIdle || SkyDefault.SelectedItem is not SkyChoice choice || choice.Id == SkyDefaultId) return;
-        ClearSkyPreview();
-        var next = SkyConfig.Copy();
-        if (_skyNative) next.DefaultEngine = choice.Id; else next.DefaultModel = choice.Id;
-        if (!SaveSkyConfig(next)) BindSkyChoices(SkyOverride);
+            profile != null && profile.Id == SkyConfig.DriveProfileId ? "悬浮岛正在使用此配置。" : "选择配置后，点击保存才会用于悬浮岛。";
         UpdateSky();
     }
 
@@ -310,9 +198,10 @@ public sealed partial class SettingsPage
         return saved;
     }
 
-    private void SaveSkyProfile(string? template = null)
+    private void SaveSkyProfile(string template)
     {
-        if (!SkyIdle || !SkyModeValid) return;
+        if (!SkyIdle || SkySession.Preview != null) return;
+        if (template.Length > 800) { SkyEditStatus.Text = "实时任务最多 800 字，请缩短指令。"; return; }
         var name = SkyName.Text.Trim();
         var exe = SkyExe.Text.Trim();
         if (SkySelectedChannel is not { } channel) { SkyEditStatus.Text = "请先选择所属通道。"; return; }
@@ -322,11 +211,11 @@ public sealed partial class SettingsPage
         var profile = (_skyProfile ?? new SkydiveProfile()) with
         {
             Name = name, ChannelId = channel.Id, ProcessExe = exe,
-            ModelOverride = _skyNative ? _skyProfile?.ModelOverride ?? "" : SkyOverride,
-            EngineOverride = _skyNative ? SkyOverride : _skyProfile?.EngineOverride ?? "",
-            InstructionTemplate = template ?? SkyCurrentTemplate
+            InstructionTemplate = template
         };
         var next = SkyConfig.Copy();
+        if (template.Length > 0) next.DriveProfileId = profile.Id;
+        else if (next.DriveProfileId == profile.Id) next.DriveProfileId = "";
         int index = next.Profiles.FindIndex(p => p.Id == profile.Id);
         if (index < 0) next.Profiles.Add(profile); else next.Profiles[index] = profile;
         if (!SaveSkyConfig(next)) return;
@@ -339,7 +228,7 @@ public sealed partial class SettingsPage
             SkyExe.Text = exe;
             if (template == "") SkyTask.Text = "";
         });
-        SkyEditStatus.Text = template switch { null => "已保存配置，未改动常用指令。", "" => "已清除常用指令。", _ => "已保存配置和常用指令。" };
+        SkyEditStatus.Text = template.Length > 0 ? "已保存，顶部 Skydive 将使用此任务。" : "此配置没有指令，不会用于启动。";
         UpdateSky();
     }
 
@@ -351,21 +240,16 @@ public sealed partial class SettingsPage
 
     private void SkyAccountAction(SkyAction action)
     {
-        if (action == SkyAction.Logout && (_skyAction == SkyAction.Run || SkySession.Preview != null))
+        if (action == SkyAction.Logout && SkySession.Preview != null)
             ConfirmSkyChange("停止当前窗口并注销所有窗口共用的账号？", "停止并注销", () => BeginSky(action));
         else BeginSky(action);
     }
 
     private async Task ReadSkyAccountAsync(SkyAction action, CancellationToken ct)
     {
-        if (action == SkyAction.Check && !SkyModeValid) throw new CodexFailure("请先选择连接模式。");
         var previous = _skyAccount;
-        var selected = SkyOverride;
-        // Quarantine an account-bound draft until the same identity is confirmed, even if cancelled.
-        var draft = previous != null && action == SkyAction.Check ? SkyTask.Text : null;
-        if (action == SkyAction.Logout || previous != null) SkyTask.Text = "";
+        if (action == SkyAction.Logout) SkyTask.Text = "";
         _skyAccount = null;
-        ClearSkyCatalog(selected);
         SkyAccount.Text = action switch
         {
             SkyAction.Login => "正在登录，请在浏览器中完成授权。",
@@ -396,34 +280,19 @@ public sealed partial class SettingsPage
         if (previous != null && previous.Workspace != account.Workspace)
             throw new CodexFailure("登录工作区已变化，请重新核对专用登录。", CodexIssue.Workspace);
         _skyAccount = account;
-        var label = $"已登录 ChatGPT · {MaskSkyAccount(account)}";
-        SkyAccount.Text = $"{label} · 请点击「{SkyQueryLabel}」。尚未共享画面。";
+        SkyAccount.Text = $"已登录 ChatGPT · {MaskSkyAccount(account)}";
         if (action != SkyAction.Check) return;
-        if (_skyNative)
+        account.RequireWorkspace();
+        var engine = new SkydiveEngine(account.Workspace!, SkyRealtimeModel.Text.Trim(), SkyEffortId);
+        SkydiveEngine.Validate(engine.Model, engine.Effort);
+        void Check()
         {
-            SkyAccount.Text = label + " · 正在本地核对授权和工作区…";
-            using var backend = await SkydiveBackend.OpenAsync(client, account, ct);
-            var engines = await backend.DiscoverAsync(ct, () =>
-            {
-                ct.ThrowIfCancellationRequested();
-                SkyAccount.Text = $"[SKY-{(int)CodexIssue.Sending}] 正在尝试查询引擎，尚未收到响应。";
-            });
-            await client.RequireAccountAsync(account, ct);
             ct.ThrowIfCancellationRequested();
-            _skyEngines = engines;
-            BindSkyChoices(selected);
-            if (draft != null) SkyTask.Text = draft;
-            SkyAccount.Text = $"{label} · [SKY-{(int)CodexIssue.EnginesReady}] 已取得引擎列表，未建立实时会话。";
-            return;
+            if (!_skyActive || _skyAccount != account || SkySession.HeaderOwns || _skyAction != SkyAction.Check ||
+                engine.Model != SkyRealtimeModel.Text.Trim() || engine.Effort != SkyEffortId) throw SkyReceipt.Invalid();
         }
-        SkyAccount.Text = label + " · 正在读取视觉模型…";
-        var models = await client.ReadCatalogAsync(account, ct);
-        ct.ThrowIfCancellationRequested();
-        if (draft != null && previous == account) SkyTask.Text = draft;
-        _skyModels = models;
-        BindSkyChoices(selected);
-        SkyAccount.Text = models.Length == 0
-            ? $"{label} · [SKY-{(int)CodexIssue.NoVision}] 没有可用的视觉模型，请检查订阅权限。"
-            : $"{label} · {models.Length} 个视觉模型。尚未共享画面。";
+        using var backend = await SkydiveBackend.OpenAsync(client, account, ct);
+        await SkydiveLive.RunAsync(null, backend, engine, Check, token => client.RequireAccountAsync(account, token),
+            text => { Check(); SkyAccount.Text = text; }, ct);
     }
 }

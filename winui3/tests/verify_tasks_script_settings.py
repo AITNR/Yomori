@@ -1295,6 +1295,13 @@ def test_plan_header_and_flyout() -> None:
             "HeaderDriveGroup.Visibility = _headerDrive ? Visibility.Visible : Visibility.Collapsed;" in visible,
             "one title capsule must switch between Drive and calendar, never both")
     drive = read_text(VIEWS / "MainWindow.SkydiveHeader.cs")
+    header_xml = read_text(VIEWS / "MainWindow.xaml")
+    settings_xml = read_text(VIEWS / "SettingsPage.xaml")
+    require(all(x not in header_xml for x in ('x:Name="DriveCommand"', 'x:Name="DriveChannel"', 'x:Name="DriveModel"')) and
+            'x:Name="DriveChoices"' in header_xml and 'x:Name="SkyRealtimeModel"' in settings_xml and 'x:Name="SkyTask"' in settings_xml,
+            "window picker stays flat, settings own prompt and model")
+    require("ReadCatalogAsync" not in drive and "DriveRestriction(" in drive and "DriveSession.CanDrive" in drive,
+            "picker must not require a model catalog and must reject unpaired input")
     choose_drive = method_code(drive, "AddSkydiveChoice")
     require_in_order(choose_drive, "CurrentChannelFlyout.Hide()", "generation != _channelFlyoutGeneration",
                      "SetDriveHeader(true)", where="Skydive switches in place")

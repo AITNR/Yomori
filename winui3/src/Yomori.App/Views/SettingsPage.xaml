@@ -570,23 +570,28 @@
                         <TextBlock Text="ChatGPT 账号 · 所有窗口共用" Style="{StaticResource YomoriSectionEyebrowStyle}" />
                         <Border Style="{StaticResource YomoriCardStyle}" Padding="16,12">
                             <StackPanel Spacing="10">
-                                <ComboBox x:Name="SkyMode" Header="连接模式" PlaceholderText="请选择连接模式" HorizontalAlignment="Stretch">
-                                    <ComboBoxItem x:Name="SkySubscriptionMode" Content="ChatGPT 订阅 · 指定窗口图片观察（OpenDive 兼容）" />
-                                    <ComboBoxItem x:Name="SkyNativeMode" Content="原生 Skydive 实时观察（实验）" />
-                                </ComboBox>
+                                <TextBlock Text="Skydive 实时连接" FontSize="16" FontWeight="SemiBold" />
+                                <TextBlock Text="使用 Yomori 专用 ChatGPT 登录。测试只建立 WebRTC 连接，不发送任务、画面或音频，可能占用订阅额度。" TextWrapping="Wrap" FontSize="12" />
                                 <TextBlock x:Name="SkyAccount" TextWrapping="Wrap" IsTextSelectionEnabled="True" AutomationProperties.LiveSetting="Polite" />
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Button x:Name="SkyLogin" Content="登录 ChatGPT" />
-                                    <Button x:Name="SkyCheck" Content="刷新账号和视觉模型" />
+                                    <Button x:Name="SkyCheck" Content="测试实时连接" />
                                     <Button x:Name="SkyLogout" Content="注销" />
                                 </StackPanel>
-                                <ComboBox x:Name="SkyDefault" Header="默认视觉模型 · ChatGPT 订阅（Codex）" HorizontalAlignment="Stretch" />
-                                <TextBlock FontSize="12" Opacity="0.75" TextWrapping="Wrap" Text="登录保存在本机 Yomori 专用 Codex 目录。无需额外 API Key，换号请先注销。查询只核对账号与所选模式，不共享画面或任务。失败时不会切换模式。" />
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                    <TextBox x:Name="SkyRealtimeModel" Header="实时模型" PlaceholderText="sd-fast" MaxLength="64" />
+                                    <ComboBox x:Name="SkyEffort" Header="推理强度" Grid.Column="1" HorizontalAlignment="Stretch">
+                                        <ComboBoxItem Content="低" Tag="low"/><ComboBoxItem Content="中" Tag="medium"/><ComboBoxItem Content="高" Tag="high"/>
+                                    </ComboBox>
+                                </Grid>
+                                <Button x:Name="SkySaveEngine" Content="保存连接设置" />
+                                <TextBlock x:Name="SkyEngineStatus" FontSize="12" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
                             </StackPanel>
                         </Border>
                     </StackPanel>
                     <StackPanel Spacing="6">
-                        <TextBlock Text="窗口配置" Style="{StaticResource YomoriSectionEyebrowStyle}" />
+                        <TextBlock Text="悬浮岛 · 任务与窗口" Style="{StaticResource YomoriSectionEyebrowStyle}" />
                         <Border Style="{StaticResource YomoriCardStyle}" Padding="16,12">
                             <StackPanel Spacing="10">
                                 <Grid ColumnSpacing="8">
@@ -611,12 +616,14 @@
                                         </Grid.RowDefinitions>
                                         <TextBox x:Name="SkyName" Header="配置名称" MaxLength="64" PlaceholderText="例如：日常任务" />
                                         <ComboBox x:Name="SkyChannel" Grid.Column="1" Header="所属通道" PlaceholderText="选择本机通道" HorizontalAlignment="Stretch" />
-                                        <TextBox x:Name="SkyExe" Grid.Row="1" Header="优先显示的进程（可选）" PlaceholderText="例如：game.exe" MaxLength="255" />
-                                        <ComboBox x:Name="SkyModel" Grid.Row="1" Grid.Column="1" Header="本窗口的视觉模型" HorizontalAlignment="Stretch" />
+                                        <TextBox x:Name="SkyExe" Grid.Row="1" Grid.ColumnSpan="2" Header="限定进程（可选）" PlaceholderText="WindowInputProbe.exe" MaxLength="255" />
                                     </Grid>
+                                    <TextBox x:Name="SkyTask" Header="文字指令" PlaceholderText="例如：只完成测试窗中央提示的第一步，然后停止。" MaxLength="1000" AcceptsReturn="True" MinHeight="64" MaxHeight="150" TextWrapping="Wrap" />
+                                    <TextBlock Text="保存后指令写入本机，请勿填写敏感信息。悬浮岛只使用已保存并启用的配置。每次仍需手动选窗、预览并授权。" TextWrapping="Wrap" FontSize="12" />
                                     <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <Button x:Name="SkySave" Content="保存配置" />
+                                        <Button x:Name="SkySave" Content="保存并用于悬浮岛" Style="{StaticResource AccentButtonStyle}" />
                                         <Button x:Name="SkyUseExe" Content="填入所选窗口进程" />
+                                        <Button x:Name="SkyForget" Content="清除常用指令" />
                                     </StackPanel>
                                     <TextBlock x:Name="SkyEditStatus" TextWrapping="Wrap" FontSize="12" AutomationProperties.LiveSetting="Polite" />
                                 </StackPanel>
@@ -624,13 +631,10 @@
                         </Border>
                     </StackPanel>
                     <StackPanel Spacing="6">
-                        <TextBlock x:Name="SkyWindowHeading" Text="所选窗口 · 图片观察与动作建议" Style="{StaticResource YomoriSectionEyebrowStyle}" />
+                        <TextBlock x:Name="SkyWindowHeading" Text="本地预览与固定键鼠自检" Style="{StaticResource YomoriSectionEyebrowStyle}" />
                         <Border Style="{StaticResource YomoriCardStyle}" Padding="16,12">
                             <StackPanel Spacing="10">
-                                <StackPanel x:Name="SkyContinuousArea" Spacing="4">
-                                    <ToggleSwitch x:Name="SkyContinuous" Header="本轮本地连续观察" />
-                                    <TextBlock Text="点击预览后持续采集所选窗口，占用额外显存。仅在你同意后按需发送图片，不上传视频。更改此项须重新选窗。" TextWrapping="Wrap" FontSize="12" Opacity="0.75" />
-                                </StackPanel>
+                                <TextBlock Text="此处不连接模型。实时控制请在隔离副会话启动 WindowInputProbe.exe --drive，再从顶部 Skydive 选窗。普通应用仅可本地预览。" TextWrapping="Wrap" />
                                 <TextBlock x:Name="SkyReady" TextWrapping="Wrap" />
                                 <Grid ColumnSpacing="8">
                                     <Grid.ColumnDefinitions>
@@ -644,31 +648,17 @@
                                 </Grid>
                                 <Grid x:Name="SkyImageArea" Height="260" Visibility="Collapsed" Background="Black" CornerRadius="8">
                                     <Image x:Name="SkyImage" Stretch="Uniform" />
-                                    <Canvas IsHitTestVisible="False">
-                                        <Border x:Name="SkyMarker" Width="18" Height="18" CornerRadius="9" BorderThickness="3" BorderBrush="OrangeRed" Visibility="Collapsed" />
-                                    </Canvas>
                                 </Grid>
-                                <TextBlock x:Name="SkyFrameStatus" FontSize="12" TextWrapping="Wrap" Visibility="Collapsed" />
                                 <TextBlock x:Name="SkyResult" TextWrapping="Wrap" IsTextSelectionEnabled="True" AutomationProperties.LiveSetting="Polite" />
                                 <StackPanel x:Name="SkyTestArea" Visibility="Collapsed" Spacing="6">
                                     <ToggleSwitch x:Name="SkyTestEnabled" Header="本轮允许自动键鼠（仅专用测试窗口）" />
-                                    <TextBlock Text="本地固定流程，不调用模型、不上传画面，不执行下方文字指令。真实输入由 FreeRDP 发往副会话，已入队的动作无法撤回。请使用独立测试会话并保持窗口在前台。" FontSize="12" TextWrapping="Wrap" />
+                                    <TextBlock Text="本地固定流程，不调用模型、不上传画面，不执行已保存的文字指令。真实输入由 FreeRDP 发往副会话，已入队的动作无法撤回。请使用独立测试会话并保持窗口在前台。" FontSize="12" TextWrapping="Wrap" />
                                     <ComboBox x:Name="SkyTestSteps" SelectedIndex="0" HorizontalAlignment="Stretch" Header="测试范围">
                                         <ComboBoxItem Content="仅按一次向右键" />
                                         <ComboBoxItem Content="完整 5 步：向右、打开菜单、向下滚动、选择 08、返回" />
                                     </ComboBox>
                                     <Button x:Name="SkyTestStart" Content="开始本轮本地键鼠实测" Style="{StaticResource AccentButtonStyle}" />
                                 </StackPanel>
-                                <TextBox x:Name="SkyTask" PlaceholderText="例如：指出打开地图的按钮在哪里" MaxLength="1000" AcceptsReturn="True" MinHeight="64" MaxHeight="150" TextWrapping="Wrap" />
-                                <StackPanel Orientation="Horizontal" Spacing="8">
-                                    <Button x:Name="SkyTemplate" Content="保存为常用指令" />
-                                    <Button x:Name="SkyForget" Content="清除常用指令" />
-                                </StackPanel>
-                                <TextBlock FontSize="12" Opacity="0.75" TextWrapping="Wrap" Text="临时输入不保存。常用指令会写入本机配置文件，请勿填写密码等敏感内容。" />
-                                <Border Style="{StaticResource YomoriRowDividerStyle}" />
-                                <TextBlock x:Name="SkyConsent" TextWrapping="Wrap" FontWeight="SemiBold" />
-                                <TextBlock x:Name="SkySharingNotice" TextWrapping="Wrap" FontSize="12" />
-                                <Button x:Name="SkyStart" IsEnabled="False" Style="{StaticResource AccentButtonStyle}" />
                             </StackPanel>
                         </Border>
                     </StackPanel>

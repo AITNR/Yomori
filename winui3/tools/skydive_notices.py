@@ -6,8 +6,8 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-PIN = 'a196242a360f39ad1f83852f32fdfa8f34313915'
-UPSTREAM = ROOT / 'third_party/opendyv'
+PIN = 'a5ab2084ee5e2ef029bcac5bb662a683be9431a6'
+UPSTREAM = ROOT / 'third_party/opendive'
 
 
 def main():
@@ -15,23 +15,18 @@ def main():
         'cargo', '+1.95.0', 'metadata', '--format-version=1', '--locked', '--filter-platform',
         'x86_64-pc-windows-msvc', '--manifest-path', str(ROOT / 'skydive-rs/Cargo.toml')]))
     packages = data['packages']
-    modules = {p['name'] for p in packages if p['name'].startswith('opendyv-')}
-    if modules != {'opendyv-transceiver', 'opendyv-protocol', 'opendyv-auth'}:
-        raise SystemExit('Unexpected opendyv dependency set')
+    if [p['version'] for p in packages if p['name'] == 'webrtc'] != ['0.14.0']:
+        raise SystemExit('Unexpected WebRTC dependency')
     if {'enigo', 'xcap', 'cpal', 'screenshots', 'rdev'} & {p['name'] for p in packages}:
         raise SystemExit('Unexpected capture, audio or input library')
     text = [(UPSTREAM / 'NOTICE').read_text('utf-8'),
-            'Yomori: Windows-only adaptation of discovery and signaling. Unmodified protocol and transport libraries.',
-            'https://github.com/OttoOps/opendyv/tree/' + PIN, (UPSTREAM / 'LICENSE').read_text('utf-8'),
+            'https://github.com/MARYCOMPLEX/OpenDive/tree/' + PIN, (UPSTREAM / 'LICENSE').read_text('utf-8'),
             'Cargo.lock SHA-256: ' + hashlib.sha256((ROOT / 'skydive-rs/Cargo.lock').read_bytes()).hexdigest()]
     for pkg in sorted(packages, key=lambda p: (p['name'], p['version'])):
         name, source = pkg['name'], pkg['source'] or ''
         if name == 'yomori-skydive':
             continue
-        if name in modules:
-            if source != f'git+https://github.com/OttoOps/opendyv?rev={PIN}#{PIN}':
-                raise SystemExit('Unpinned opendyv source')
-        elif source != 'registry+https://github.com/rust-lang/crates.io-index':
+        if source != 'registry+https://github.com/rust-lang/crates.io-index':
             raise SystemExit('Unexpected dependency source: ' + name)
         path = Path(pkg['manifest_path']).parent
         text.append(f"{name} {pkg['version']} | {pkg['license'] or 'see license file'} | {source}")
@@ -43,7 +38,7 @@ def main():
         for item in sorted(set(files)):
             text.append(item.read_text('utf-8', errors='replace'))
     Path(sys.argv[1]).write_text('\n\n'.join(text), 'utf-8')
-    print(f'Skydive: {len(packages)-1} dependency records, pinned transport and protocol, no desktop client')
+    print(f'Skydive: {len(packages)-1} dependency records, locked transport and MIT protocol reference, no desktop client')
 
 
 if __name__ == '__main__':

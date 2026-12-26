@@ -8,6 +8,7 @@ internal sealed class SkyTarget : Form
     private readonly System.Windows.Forms.Timer _refresh = new() { Interval = 80 };
     private readonly CancellationTokenSource _end = new();
     private readonly Sequence _state;
+    private readonly string[] _proofs = new string[6];
     private int _painted = -1, _focus;
     private bool _failed;
 
@@ -61,6 +62,14 @@ internal sealed class SkyTarget : Form
             var actions = "CCCRW".ToCharArray();
             Random.Shared.Shuffle(actions);
             _state.Pattern = new string(actions);
+            var unique = new HashSet<string>();
+            for (int i = 0; i < _proofs.Length; i++)
+            {
+                string code;
+                do { code = System.Security.Cryptography.RandomNumberGenerator.GetInt32(100000, 1000000).ToString(System.Globalization.CultureInfo.InvariantCulture); }
+                while (!unique.Add(code));
+                _proofs[i] = code;
+            }
         }
         Text = "Yomori · Skydive 输入实测 " + _run[..6];
         StartPosition = FormStartPosition.CenterScreen;
@@ -79,7 +88,7 @@ internal sealed class SkyTarget : Form
         {
             var s = _state;
             return JsonSerializer.SerializeToUtf8Bytes(new { Run = _run, Window = Handle.ToInt64(), Focus = _focus,
-                s.Step, s.Events, s.Held, s.X, s.Y, s.Invalid, s.Pattern, Painted = _painted });
+                s.Step, s.Events, s.Held, s.X, s.Y, s.Invalid, s.Pattern, Proof = s.Pattern == null ? null : _proofs[s.Step], Painted = _painted });
         }
         try
         {
@@ -149,6 +158,8 @@ internal sealed class SkyTarget : Form
         using var font = new Font("Microsoft YaHei UI", 14f);
         using var center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
         var box = new Rectangle(r.Width / 4, r.Height * 3 / 8, r.Width / 2, r.Height / 4);
+        if (s.Pattern != null && !error && s.Step < 5)
+            g.DrawString("画面码 " + _proofs[s.Step], font, Brushes.White, new Rectangle(0, r.Height / 5, r.Width, r.Height / 7), center);
         g.FillRectangle(error ? Brushes.Salmon : Brushes.Turquoise, box);
         g.DrawString(error ? "异常，请关闭后重开" : labels[s.Step], font, Brushes.Black, box, center);
         g.DrawString($"Skydive  /  {_run[..6]}    步骤 {s.Step}/5", font, Brushes.White, 20, 20);

@@ -11,7 +11,11 @@ public sealed class SkydiveConfig
 {
     public const string Subscription = "subscription";
     public const string Native = "native";
-    // Absence is a legacy default; an unknown explicit choice must be reselected.
+    [JsonPropertyName("realtime_model")] public string RealtimeModel { get; set; } = "sd-fast";
+    [JsonPropertyName("reasoning_effort")] public string ReasoningEffort { get; set; } = "low";
+    [JsonPropertyName("drive_profile_id")] public string DriveProfileId { get; set; } = "";
+    [JsonIgnore] public SkydiveProfile? DriveProfile => Profiles.FirstOrDefault(p => p.Id == DriveProfileId && !string.IsNullOrEmpty(DriveProfileId));
+    // Kept only for round-trip compatibility with pre-realtime versions. Never used for routing.
     [JsonPropertyName("preferred_mode")] public string PreferredMode { get; set; } = Subscription;
     [JsonPropertyName("default_model")] public string DefaultModel { get; set; } = "";
     [JsonPropertyName("default_engine")] public string DefaultEngine { get; set; } = "";
@@ -19,6 +23,7 @@ public sealed class SkydiveConfig
 
     public SkydiveConfig Copy() => new()
     {
+        RealtimeModel = RealtimeModel, ReasoningEffort = ReasoningEffort, DriveProfileId = DriveProfileId,
         PreferredMode = PreferredMode,
         DefaultModel = DefaultModel,
         DefaultEngine = DefaultEngine,
@@ -28,9 +33,13 @@ public sealed class SkydiveConfig
     public void Sanitize()
     {
         if (PreferredMode is not (Subscription or Native)) PreferredMode = "";
+        RealtimeModel = Model(RealtimeModel);
+        if (ReasoningEffort is not ("low" or "medium" or "high")) ReasoningEffort = "";
+        Profiles ??= new();
+        if (!Guid.TryParseExact(DriveProfileId, "N", out _) || Profiles.Count(p => p != null && p.Id == DriveProfileId) != 1)
+            DriveProfileId = "";
         DefaultModel = Model(DefaultModel);
         DefaultEngine = Model(DefaultEngine);
-        Profiles ??= new();
         var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         Profiles.RemoveAll(p => p == null);
         for (int i = 0; i < Profiles.Count; i++)
@@ -60,14 +69,6 @@ public sealed class SkydiveConfig
         value.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && value.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 &&
         value.IndexOfAny(new[] { '\\', '/', ':' }) < 0;
 
-    public string? ResolveModel(string modelOverride, IReadOnlyList<string> available) => Resolve(modelOverride, DefaultModel, available);
-    public string? ResolveEngine(string engineOverride, IReadOnlyList<string> available) => Resolve(engineOverride, DefaultEngine, available);
-
-    private static string? Resolve(string selected, string fallback, IReadOnlyList<string> available)
-    {
-        string id = selected.Length == 0 ? fallback : selected;
-        return id.Length == 0 ? available.FirstOrDefault() : available.Contains(id) ? id : null;
-    }
 }
 
 public sealed record SkydiveProfile

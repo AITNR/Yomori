@@ -18,6 +18,7 @@ internal sealed record SkyProbeState
     public required int X { get; init; }
     public required int Y { get; init; }
     public required bool Invalid { get; init; }
+    public string? Proof { get; init; }
     public string? Pattern { get; init; }
     public required int Painted { get; init; }
 }
@@ -43,6 +44,7 @@ internal sealed record SkyReceipt
         var r = JsonSerializer.Deserialize<SkyReceipt>(data) ?? throw Invalid();
         if (r.State is not { } s || r.Seq != sequence || !Guid.TryParseExact(s.Run, "N", out _) || s.Window == 0 || s.Focus <= 0 ||
             s.Invalid || s.Step is < 0 or > 5 || s.Held is < 0 or > 2 || s.Events is < 0 or > 9 || s.Painted < 0 || s.Painted > s.Step ||
+            (s.Pattern == null ? s.Proof != null : s.Proof is not { Length: 6 } || !s.Proof.All(char.IsAsciiDigit)) ||
             (s.Pattern is { } p && (p.Length != 5 || p.Count(c => c == 'R') != 1 || p.Count(c => c == 'W') != 1 || p.Count(c => c == 'C') != 3)) ||
             r.Dpi is < 48 or > 960 || r.Width is <= 0 or > 65535 || r.Height is <= 0 or > 65535 ||
             r.X < 0 || r.Y < 0 || r.X >= r.Width || r.Y >= r.Height) throw Invalid();

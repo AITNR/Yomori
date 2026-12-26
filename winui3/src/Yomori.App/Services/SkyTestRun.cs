@@ -55,6 +55,8 @@ internal sealed class SkyTestRun(SkyReceipt initial, int cx, int cy)
             receipt.SameTarget(initial);
             if (!long.TryParse(receipt.Seq, out long seq) || !long.TryParse(_previous.Seq, out long last) || seq <= last ||
                 !receipt.Complete(expected, cx, cy)) throw SkyReceipt.Invalid();
+            if (_drive && initial.State.Proof != null &&
+                ((receipt.State.Step == _previous.State.Step) != (receipt.State.Proof == _previous.State.Proof))) throw SkyReceipt.Invalid();
             _previous = receipt;
             return receipt;
         }

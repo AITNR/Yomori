@@ -19,7 +19,7 @@ internal sealed record CodexAccount(string Identity, string? Workspace)
 internal sealed class CodexAppServerClient : IDisposable
 {
     internal const string Version = "0.173.0";
-    // Recheck the outbound tool list against a loopback provider before adding another CLI build.
+    // Login only. A change of CLI still requires verifying the dedicated configuration.
     private const string WindowsX64 = "CA2AD541683B3743E62BC3FB8B4D226BB4B88B555314E902A9851B45DD5FCAF7";
     internal static readonly string[] Disabled = ("apps shell_tool shell_snapshot plugins browser_use browser_use_external computer_use " +
         "hooks image_generation multi_agent multi_agent_v2 unified_exec view_image skill_search goals tool_suggest code_mode " +
@@ -177,62 +177,6 @@ internal sealed class CodexAppServerClient : IDisposable
             throw new CodexFailure("登录已失效或账号发生变化，请核对专用登录后重新查询和预览。", CodexIssue.AccountChanged);
         if (actual.Workspace != expected.Workspace)
             throw new CodexFailure("登录工作区发生变化，已停止。请重新查询和预览。", CodexIssue.Workspace);
-    }
-
-    // The caller just read the account. Do not publish a catalog fetched across an account change.
-    internal async Task<string[]> ReadCatalogAsync(CodexAccount account, CancellationToken ct)
-    {
-        account.RequireWorkspace();
-        var models = await ModelsAsync(ct);
-        await RequireAccountAsync(account, ct);
-        return models;
-    }
-
-    // Interactive subscription turns cannot use batch-only catalog entries.
-    internal static bool InteractiveModelId(string id) => id.Length is > 0 and <= 128 &&
-        id.All(c => char.IsAsciiLetterOrDigit(c) || c is '~' or '.' or '_' or ':' or '/' or '-') &&
-        !id.EndsWith("-batch", StringComparison.OrdinalIgnoreCase) &&
-        !id.EndsWith(":batch", StringComparison.OrdinalIgnoreCase) &&
-        !id.EndsWith("/batch", StringComparison.OrdinalIgnoreCase);
-
-    internal async Task<string[]> ModelsAsync(CancellationToken ct)
-    {
-        string? cursor = null;
-        var models = new List<string>();
-        for (int page = 0; page < 16; page++)
-        {
-            var response = await Rpc.RequestAsync("model/list", new { cursor, limit = 100, includeHidden = false }, ct);
-            foreach (var row in response.GetProperty("data").EnumerateArray())
-            {
-                if (row.TryGetProperty("hidden", out var hidden) && hidden.GetBoolean() ||
-                    !row.TryGetProperty("inputModalities", out var modes) || !modes.EnumerateArray().Any(m => m.GetString() == "image") ||
-                    Text(row, "model") is not string id || !InteractiveModelId(id) || models.Contains(id)) continue;
-                if (row.TryGetProperty("isDefault", out var primary) && primary.GetBoolean()) models.Insert(0, id);
-                else models.Add(id);
-            }
-            cursor = Text(response, "nextCursor");
-            if (string.IsNullOrEmpty(cursor)) return models.ToArray();
-        }
-        throw new CodexFailure("模型列表分页异常。", CodexIssue.Catalog);
-    }
-
-    internal async Task<string> OpenThreadAsync(CodexAccount account, string model, object[] tools, string instructions, CancellationToken ct)
-    {
-        await RequireAccountAsync(account, ct);
-        if (!(await ReadCatalogAsync(account, ct)).Contains(model))
-            throw new CodexFailure("所选视觉模型已不可用，请刷新账号和模型后重新选择。", CodexIssue.ModelUnavailable);
-        var response = await Rpc.RequestAsync("thread/start", new { model, modelProvider = "openai", ephemeral = true, cwd = _cwd,
-            sandbox = "read-only", approvalPolicy = "never", environments = Array.Empty<object>(), allowProviderModelFallback = false,
-            baseInstructions = instructions, dynamicTools = tools }, ct);
-        var thread = response.GetProperty("thread");
-        var sandbox = response.GetProperty("sandbox");
-        if (Text(response, "modelProvider") != "openai" || Text(response, "model") != model || Text(thread, "cliVersion") != Version ||
-            Text(response, "approvalPolicy") != "never" || Text(sandbox, "type") != "readOnly" || sandbox.GetProperty("networkAccess").GetBoolean() ||
-            !string.Equals(Text(response, "cwd"), _cwd, StringComparison.OrdinalIgnoreCase) || !thread.GetProperty("ephemeral").GetBoolean() ||
-            thread.GetProperty("environments").GetArrayLength() != 0 || response.GetProperty("instructionSources").GetArrayLength() != 0 ||
-            response.GetProperty("runtimeWorkspaceRoots").GetArrayLength() != 0 || Text(thread, "id") is not { Length: > 0 } id) throw IsolationError();
-        await VerifyAsync(ct);
-        return id;
     }
 
     internal async Task BestEffortAsync(string method, object data)

@@ -11,9 +11,9 @@ name = "yomori-skydive"
 path = "src/main.rs"
 
 [dependencies]
-# No opendyv-app, platform, microphone, desktop driver or credential discovery.
-opendyv-transceiver = { git = "https://github.com/OttoOps/opendyv", rev = "a196242a360f39ad1f83852f32fdfa8f34313915" }
-opendyv-protocol = { git = "https://github.com/OttoOps/opendyv", rev = "a196242a360f39ad1f83852f32fdfa8f34313915" }
+# Media transport only. The parent owns authorization, capture, focus and input.
+webrtc = "=0.14.0"
+bytes = "1"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }
 
