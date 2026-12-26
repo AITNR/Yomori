@@ -134,6 +134,7 @@ public sealed partial class SettingsPage : Page
             return;
         }
 
+        if (key != _currentSection) EndNumberEdit();
         // 连点分类时先收掉上一次动画，不能让两个 Storyboard 同时压着同一批属性。
         CancelSectionAnimation();
 
@@ -344,13 +345,13 @@ public sealed partial class SettingsPage : Page
                 {
                     HangDumpToggle.IsOn = DiagnosticWatchdog.IsEnabled;
                     if (DiagnosticWatchdog.IsEnabled)
-                        HangDumpStatus.Text = (DiagnosticWatchdog.DefaultEnabled ? "测试版默认启用。" : "已启用。")
-                            + "保存位置：%LOCALAPPDATA%\\Yomori\\Diagnostics\\HangDumps";
+                        HangDumpStatus.Text = DiagnosticWatchdog.DefaultEnabled ? "测试版默认启用转储。" : "已启用转储。";
                 }
                 finally { _syncingHangDump = false; }
             });
         };
 
+        InitializeNumberFields();
         Loaded += OnPageLoaded;
         InitializeSkyDrive();
 
@@ -376,7 +377,6 @@ public sealed partial class SettingsPage : Page
         _syncing = true;
         try
         {
-            ShutdownDelayBox.Value = VM.Config.ShutdownDelaySeconds;
             CardGlassSlider.Value = GlassEffectSettings.Level;
             CardGlassValueText.Text = GlassEffectSettings.FormatBadge(GlassEffectSettings.Level);
             SyncMcpControlsUnsafe();
@@ -525,11 +525,14 @@ public sealed partial class SettingsPage : Page
     private void OnSettingsOpenWallpaperFolder(object sender, RoutedEventArgs e) =>
         App.MainWindow?.OpenWallpaperFolder();
 
-    private void ShowSaveStatus(bool saved = true, string? correlation = null)
+    private void ShowSaveStatus(bool saved = true, string? correlation = null) =>
+        ShowSettingsStatus(saved ? $"已保存 {DateTime.Now:HH:mm}" :
+            correlation is null ? "保存失败" : $"保存失败 · 诊断编号 {correlation}");
+
+    private void ShowSettingsStatus(string message)
     {
         _saveStatusTimer?.Stop();
-        SaveStatusText.Text = saved ? $"已保存 {DateTime.Now:HH:mm}" :
-            correlation is null ? "保存失败" : $"保存失败 · 诊断编号 {correlation}";
+        SaveStatusText.Text = message;
         SaveStatusText.Visibility = Visibility.Visible;
         _saveStatusTimer = DispatcherQueue.CreateTimer();
         _saveStatusTimer.Interval = TimeSpan.FromSeconds(2);
@@ -559,16 +562,6 @@ public sealed partial class SettingsPage : Page
         try { toggle.IsOn = current; }
         catch (Exception error) { FailureLog.Write("settings.restore-toggle", error, correlation); }
         finally { _syncing = wasSyncing; }
-    }
-
-    private void OnShutdownDelayChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
-    {
-        if (_syncing)
-        {
-            return;
-        }
-
-        VM.Config.ShutdownDelaySeconds = (int)Math.Round(double.IsNaN(args.NewValue) ? 60 : args.NewValue);
     }
 
     /// <summary>
@@ -1061,7 +1054,7 @@ public sealed partial class SettingsPage : Page
         var queue = DispatcherQueue;
         var requested = toggle.IsOn;
         toggle.IsEnabled = false;
-        var status = requested ? "已启用。保存位置：%LOCALAPPDATA%\\Yomori\\Diagnostics\\HangDumps" : "已关闭；已有转储不会删除。";
+        var status = requested ? "已启用转储。" : "已关闭转储。";
         try
         {
             var hwnd = App.MainWindow is { } window ? WindowHelper.GetHwnd(window) : IntPtr.Zero;
@@ -1134,7 +1127,7 @@ public sealed partial class SettingsPage : Page
             TaskLogModelErrorToggle.IsEnabled = TaskLogModelToggle.IsEnabled && TaskLogModelToggle.IsOn;
             ImportTaskLogModelButton.IsEnabled = !_importingTaskLogModel;
             TaskLogModelStatus.Text = status ?? (model is not null ? $"已导入 {model.DisplayName}"
-                : "请选择 MiniMind3 Q4_0、Vulkan INT8、MiniYuanYuan 15f 或 16e Q8 的发布 ZIP。新版不再使用 V33。");
+                : "未导入 GPU 日志模型");
         }
         finally { _syncingTaskLogModel = false; }
     }
@@ -1192,15 +1185,7 @@ public sealed partial class SettingsPage : Page
     /// </summary>
     private void RefreshExternalLogSection()
     {
-        _syncing = true;
-        try
-        {
-            ExternalLogKeepBox.Value = VM.Config.ExternalLogKeepFiles;
-        }
-        finally
-        {
-            _syncing = false;
-        }
+        SyncNumberFields();
 
         // 占用统计要遍历两处日志目录（本机 + 目标账户会话），同步扫会拖住切页。
         // 丢线程池，结果用 RunOnUi 搬回界面线程；序号防连改时旧结果盖新结果。
@@ -1242,14 +1227,8 @@ public sealed partial class SettingsPage : Page
     }
 
     /// <summary>改「最多保留」—— 只落盘，清理交给启动流程或手动按钮。</summary>
-    private void OnExternalLogKeepChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+    private void SaveExternalLogKeep(int value)
     {
-        if (_syncing)
-        {
-            return;
-        }
-
-        var value = (int)Math.Round(double.IsNaN(args.NewValue) ? ExternalLogDefaults.KeepFiles : args.NewValue);
         VM.Config.ExternalLogKeepFiles = value;
         if (!VM.SaveConfig()) ShowSaveStatus(false);
         RefreshExternalLogSection();
@@ -1416,9 +1395,7 @@ public sealed partial class SettingsPage : Page
     {
         var configured = !string.IsNullOrEmpty(MirrorChyanUpdate.ReadCdk());
         ClearMirrorChyanCdkButton.IsEnabled = configured;
-        MirrorChyanCdkState.Text = message ?? (configured
-            ? "已保存 CDK。程序安装包以及勾选「通过 Mirror 酱」的脚本优先从镜像下载，不可用时回退上游。"
-            : "CDK 选填。无需 CDK 即可查询 Mirror 酱版本；未填写时通过上游下载。");
+        MirrorChyanCdkState.Text = message ?? (configured ? "已保存 CDK" : "未配置 CDK");
     }
 
     private void OnSaveMirrorChyanCdk(object sender, RoutedEventArgs e)
@@ -1620,7 +1597,7 @@ public sealed partial class SettingsPage : Page
         }
 
         return address.HasUser
-            ? $"当前认证：用户 {address.User}（密码存于 Windows 凭据管理器）。"
+            ? $"当前认证：用户 {address.User}"
             : string.Empty;
     }
 
@@ -1731,7 +1708,9 @@ public sealed partial class SettingsPage : Page
         CheckScriptAdaptationButton.IsEnabled = configured && !_checkingScriptAdaptation;
         ScriptAdaptationStatusText.Text = _checkingScriptAdaptation ? "正在检查…"
             : ScriptAdaptationUpdates.LastResult is { Length: > 0 } result ? result
-            : configured ? "启动参数、日志建议和脚本目录可以独立更新。" : "当前构建使用内置脚本适配。";
+            : configured ? string.Empty : "当前构建使用内置脚本适配。";
+        ScriptAdaptationStatusText.Visibility = string.IsNullOrEmpty(ScriptAdaptationStatusText.Text)
+            ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private async void OnCheckScriptAdaptation(object sender, RoutedEventArgs e)
@@ -3614,13 +3593,12 @@ public sealed partial class SettingsPage : Page
     private void SyncMcpControlsUnsafe()
     {
         var mcpLocked = App.McpServer?.IsEnvOverridden == true;
-        McpPortBox.Value = VM.Config.McpPort;
         McpEnabledSwitch.IsOn = App.McpServer?.IsEnabled ?? VM.Config.McpEnabled;
         McpPortBox.IsEnabled = !mcpLocked;
         McpEnabledSwitch.IsEnabled = !mcpLocked;
         WindowVideoSwitch.IsOn = VM.Config.McpWindowVideoEnabled;
-        WindowVideoFpsBox.Value = VM.Config.McpWindowVideoFps;
         WindowVideoFpsBox.IsEnabled = VM.Config.McpWindowVideoEnabled;
+        SyncNumberFields();
     }
 
     private void OnWindowVideoToggled(object sender, RoutedEventArgs e)
@@ -3632,11 +3610,9 @@ public sealed partial class SettingsPage : Page
         SyncMcpControls();
     }
 
-    private void OnWindowVideoFpsChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+    private void SaveWindowVideoFps(int fps)
     {
-        if (_syncing || _unloaded || !IsLoaded) return;
         var current = VM.Config.McpWindowVideoFps;
-        var fps = double.IsFinite(args.NewValue) ? (int)Math.Round(Math.Clamp(args.NewValue, 1, 60)) : current;
         if (current != fps)
         {
             var correlation = Guid.NewGuid().ToString("N")[..12];
@@ -3657,10 +3633,8 @@ public sealed partial class SettingsPage : Page
         App.McpServer?.ApplyConfig(VM.Config.McpEnabled, VM.Config.McpPort);
     }
 
-    private void OnMcpPortChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+    private void SaveMcpPort(int port)
     {
-        if (_syncing || _unloaded || double.IsNaN(args.NewValue)) return;
-        var port = Math.Clamp((int)Math.Round(args.NewValue), 1024, 65535);
         if (VM.Config.McpPort == port) return;
         VM.Config.McpPort = port;
         VM.FlushAutoSave();

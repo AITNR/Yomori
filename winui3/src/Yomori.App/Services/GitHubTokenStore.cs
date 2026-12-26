@@ -119,8 +119,8 @@ internal sealed class GitHubTokenStore(
         var (status, token) = ReadState(correlation);
         return status switch
         {
-            CredentialReadStatus.Found => $"已配置（{GitHubTokenFormat.Mask(token)}）。GitHub 接口配额提升到每小时 5000 次。",
-            CredentialReadStatus.Missing => "未配置令牌：GitHub 接口每小时只有 60 次，连点几次可能被限流。",
+            CredentialReadStatus.Found => $"已配置（{GitHubTokenFormat.Mask(token)}）",
+            CredentialReadStatus.Missing => "未配置令牌",
             _ => $"无法读取 Windows 凭据管理器中的 GitHub 令牌。诊断编号 {correlation}。",
         };
     }
