@@ -1268,7 +1268,7 @@ def test_calendar_entry_switches_and_scope_menu() -> None:
     opening = method_code(window, "OnCurrentChannelFlyoutOpening")
     require_in_order(opening, "VM.ChannelScopes.Where", "enabledScopeIds = scopes.Select",
                      "AddCalendarScopeChoice(CalendarExecutionScope.Date)", "AddCalendarScopeChoice(CalendarExecutionScope.Weekly)",
-                     "AddCalendarScopeChoice(CalendarExecutionScope.Daily)", "foreach (var scope in scopes)", "EnumerateChannelMenuEntries()",
+                     "AddCalendarScopeChoice(CalendarExecutionScope.Daily)", "AddSkydiveChoice();", "foreach (var scope in scopes)", "EnumerateChannelMenuEntries()",
                      where="three independent modes before channel and screen groups")
     menu = method_code(window, "AddCalendarScopeChoice")
     require_in_order(menu, "CurrentChannelFlyout.Hide()", "ReferenceEquals", "_headerStarting",
@@ -1290,8 +1290,29 @@ def test_plan_header_and_flyout() -> None:
     guard = read_text(VIEWS / "MainWindow.ScriptSettings.cs")
     require("HeaderCenterCapsule.Visibility =" not in window and "CurrentChannelButton.Visibility =" not in window,
             "navigation or periodic refresh must not hide the plan-page channel switch")
-    require("HeaderSubpageRunGroup.Visibility = Visibility.Visible;" in method_code(window, "SyncHeaderRunVisibility"),
-            "home and all subpages retain calendar header controls when idle")
+    visible = method_code(window, "SyncHeaderRunVisibility")
+    require("HeaderSubpageRunGroup.Visibility = _headerDrive ? Visibility.Collapsed : Visibility.Visible;" in visible and
+            "HeaderDriveGroup.Visibility = _headerDrive ? Visibility.Visible : Visibility.Collapsed;" in visible,
+            "one title capsule must switch between Drive and calendar, never both")
+    drive = read_text(VIEWS / "MainWindow.SkydiveHeader.cs")
+    header_xml = read_text(VIEWS / "MainWindow.xaml")
+    settings_xml = read_text(VIEWS / "SettingsPage.xaml")
+    require(all(x not in header_xml for x in ('x:Name="DriveCommand"', 'x:Name="DriveChannel"', 'x:Name="DriveModel"')) and
+            'x:Name="DriveChoices"' in header_xml and 'x:Name="SkyRealtimeModel"' in settings_xml and 'x:Name="SkyTask"' in settings_xml,
+            "window picker stays flat, settings own prompt and model")
+    require("ReadCatalogAsync" not in drive and "DriveRestriction(" in drive and "DriveSession.CanDrive" in drive,
+            "picker must not require a model catalog and must reject unpaired input")
+    choose_drive = method_code(drive, "AddSkydiveChoice")
+    require_in_order(choose_drive, "CurrentChannelFlyout.Hide()", "generation != _channelFlyoutGeneration",
+                     "SetDriveHeader(true)", where="Skydive switches in place")
+    require(not any(s in drive for s in ("NavigateTo(", "StartTodayFromHeaderAsync", "VM.Start(", "_headerExecutionScope =")),
+            "Drive must not navigate, start a plan or change the calendar scope")
+    require_in_order(method_code(window, "AddCalendarScopeChoice"), "SetDriveHeader(false)",
+                     "if (_headerExecutionScope == scope) return;", where="same calendar choice must exit Drive")
+    require_in_order(method_code(window, "OnStartClicked"), "if (_headerDrive || VM.CodexSessions.HeaderOwns) return;",
+                     "StartTodayFromHeaderAsync();", where="stale calendar click blocked in Drive")
+    require("DriveSession.DriveAsync(" in drive and "DriveSession.PreviewAsync(" in drive and
+            "DriveSession.StopAsync()" in drive and "!VM.IsSurfaceInputLocked" in drive, "Drive consent and stop checks")
     require("IsPlanPage" not in window and "IsPlanPage" not in guard,
             "global header must not depend on the current type of page")
     label = method_code(window, "UpdateCurrentChannelButton")

@@ -345,6 +345,25 @@ public sealed class AppConfig : ObservableObject
     [JsonPropertyName("rdp")]
     public RdpConfig Rdp { get; set; } = new();
 
+    private SkydiveConfig? _skydive;
+
+    [JsonPropertyName("skydive")]
+    public SkydiveConfig Skydive
+    {
+        get => _skydive ??= new();
+        set { if (value is not null) _skydive = value; }
+    }
+
+    // Old files and direct imports use this spelling. A non-null canonical section
+    // wins in either field order. Never write the alias back to disk.
+    [JsonPropertyName("skydrive")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SkydiveConfig? LegacySkydive
+    {
+        get => null;
+        set => _skydive ??= value;
+    }
+
     /// <summary>
     /// 主窗口位置/尺寸，用于"记住上次窗口大小"。整段缺失时按默认尺寸启动。
     /// </summary>
@@ -386,6 +405,7 @@ public sealed class AppConfig : ObservableObject
     {
         Rdp ??= new RdpConfig();
         Rdp.Sanitize();
+        Skydive.Sanitize();
 
         Window ??= new WindowConfig();
         Window.Sanitize();
@@ -554,6 +574,7 @@ public sealed class AppConfig : ObservableObject
         UseTaskLogModelForErrors = UseTaskLogModelForErrors,
         EventLineLimit = EventLineLimit,
         Rdp = (RdpConfig)Rdp.Clone(),
+        Skydive = Skydive.Copy(),
         Window = (WindowConfig)Window.Clone(),
         HomeBannerPath = HomeBannerPath,
     };

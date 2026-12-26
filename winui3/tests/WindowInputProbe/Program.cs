@@ -12,8 +12,16 @@ internal sealed class Probe : Form
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args is ["--sky"] or ["--drive"] or [])
+        {
+            Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+            using var target = new SkyTarget(challenge: args is ["--drive"]);
+            Application.Run(target);
+            return 0;
+        }
         if (args is ["--self-test"])
         {
+            SkyTarget.CheckSequence();
             foreach (var mode in new[] { "immediate", "delayed", "unchanged" })
             {
                 using var probe = new Probe(mode);
