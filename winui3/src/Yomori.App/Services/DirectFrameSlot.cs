@@ -37,11 +37,11 @@ internal sealed class DirectFrameSlot : IDisposable
     internal string Target { get; } = @"Global\YomoriFrame_" + Guid.NewGuid().ToString("N");
     internal string Resource { get; } = @"Local\YomoriRead_" + Guid.NewGuid().ToString("N");
 
-    internal DirectFrameSlot(long luid, int width, int height, string user, string format, int[]? crop, string channel)
+    internal DirectFrameSlot(long luid, int width, int height, string user, string format, int[]? crop, string channel, bool video = false)
     {
         _channel = channel;
         bool publisher = format == "publisher-d3d11";
-        bool buffered = publisher || format == "buffered-d3d11";
+        bool buffered = publisher || format is "buffered-d3d11" or "publisher-png";
         Layout = DirectFrameLayout.Create(width, height, buffered ? "d3d11" : format, crop);
         _buffered = buffered;
         if (buffered) Layout = Layout with { Budget = publisher ? 0 : checked(4L * width * height) };
@@ -55,7 +55,7 @@ internal sealed class DirectFrameSlot : IDisposable
         {
             if (total > 256L * 1024 * 1024) throw new InvalidOperationException("显存取帧缓冲区预算已满");
             stage = "frame-slot.create-device";
-            _device = CreateDevice(luid);
+            _device = CreateDevice(luid, video);
             _context = _device.ImmediateContext;
             var desc = new Texture2DDescription
             {
@@ -65,12 +65,21 @@ internal sealed class DirectFrameSlot : IDisposable
                 MiscFlags = ResourceOptionFlags.SharedNTHandle | ResourceOptionFlags.SharedKeyedMutex,
             };
             _description = desc;
-            if (publisher)
+            if (publisher || format == "publisher-png")
             {
                 // The publishing run owns its inputs. Reservation alone has no input textures.
                 _output = _input = null!;
                 _writer = null!;
                 _inputHandle = null!;
+                if (!publisher)
+                {
+                    stage = "frame-slot.create-video-staging";
+                    desc.MiscFlags = 0;
+                    desc.BindFlags = 0;
+                    desc.Usage = ResourceUsage.Staging;
+                    desc.CPUAccessFlags = CpuAccessFlags.Read;
+                    _output = _device.CreateTexture2D(desc);
+                }
                 return;
             }
             stage = "frame-slot.create-input-texture";
@@ -132,7 +141,7 @@ internal sealed class DirectFrameSlot : IDisposable
         }
     }
 
-    private ID3D11Device CreateDevice(long luid)
+    private ID3D11Device CreateDevice(long luid, bool video)
     {
         using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
         for (uint i = 0; ; i++)
@@ -144,7 +153,8 @@ internal sealed class DirectFrameSlot : IDisposable
             var adapter = candidateLease.Description1;
             if ((((long)adapter.Luid.HighPart << 32) | (uint)adapter.Luid.LowPart) != luid ||
                 ((uint)adapter.Flags & 2) != 0) continue;
-            var hr = D3D11.D3D11CreateDevice(candidateLease, DriverType.Unknown, DeviceCreationFlags.BgraSupport,
+            var flags = DeviceCreationFlags.BgraSupport | (video ? (DeviceCreationFlags)0x800 : 0); // D3D11_CREATE_DEVICE_VIDEO_SUPPORT
+            var hr = D3D11.D3D11CreateDevice(candidateLease, DriverType.Unknown, flags,
                 new[] { FeatureLevel.Level_11_0, FeatureLevel.Level_10_1 }, out ID3D11Device? device);
             if (hr.Success && device != null) return device;
             Exception? cleanup = null;
@@ -308,6 +318,8 @@ internal sealed class DirectFrameSlot : IDisposable
         if (_reader != null) Transfer("frame-slot.return-output", _reader, 0, 0, static () => { });
     }
 
+    internal void WithVideoTexture(Action<IntPtr> consume) => WithInput(() => consume(_input.NativePointer));
+
     internal unsafe string Deliver(long sourceSeq, int maxWidth)
     {
         if (_buffered) throw new InvalidOperationException();
@@ -324,6 +336,26 @@ internal sealed class DirectFrameSlot : IDisposable
             return string.Empty;
         }
         Transfer("frame-slot.copy-input", _writer, 1, 0, Copy);
+        return ReadStaging(sourceSeq, maxWidth);
+    }
+
+    // The publisher's keyed mutex protects only the GPU copy. Map and encode after release.
+    internal void StagePublishedImage()
+    {
+        if (!_buffered || _input != null || _output == null || _publishingTexture == null ||
+            _publishingThread != Environment.CurrentManagedThreadId) throw new InvalidOperationException();
+        _context.CopyResource(_output, _publishingTexture);
+        _context.Flush();
+    }
+
+    internal string EncodePublishedImage(int maxWidth)
+    {
+        if (!_buffered || _input != null || _output == null || _publishingTexture != null) throw new InvalidOperationException();
+        return ReadStaging(0, maxWidth);
+    }
+
+    private unsafe string ReadStaging(long sourceSeq, int maxWidth)
+    {
         Vortice.Direct3D11.MappedSubresource mapped;
         try
         {
@@ -397,7 +429,7 @@ internal sealed class DirectFrameSlot : IDisposable
         DisposeResource(_inputHandle, "frame-slot.close-input-handle", ref first);
         DisposeResource(_reader, "frame-slot.dispose-output-mutex", ref first);
         DisposeResource(_writer, "frame-slot.dispose-input-mutex", ref first);
-        if (!_buffered) DisposeResource(_output, "frame-slot.dispose-output-texture", ref first);
+        if (!ReferenceEquals(_output, _input)) DisposeResource(_output, "frame-slot.dispose-output-texture", ref first);
         DisposeResource(_input, "frame-slot.dispose-input-texture", ref first);
         DisposeResource(_context, "frame-slot.dispose-context", ref first);
         DisposeResource(_device, "frame-slot.dispose-device", ref first);

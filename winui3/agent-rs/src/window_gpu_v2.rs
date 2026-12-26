@@ -47,6 +47,7 @@ impl WindowFrames {
                         token: secret::base64_encode(&secret::random_bytes(24)),
                         source: None,
                         pending: None,
+                        sky_frame: None,
                         last_use: began,
                     });
                     self.sources.len() - 1
@@ -59,6 +60,7 @@ impl WindowFrames {
             };
         let report = self.capture_report();
         let g = &mut self.sources[index];
+        g.sky_frame = None;
         g.last_use = began;
         let luid = g.pinned.ok_or("WINDOW_ADAPTER_UNKNOWN")?;
         let (w, h, crop) = g.target.window.geometry()?;
@@ -68,13 +70,18 @@ impl WindowFrames {
             (0, desktop::now_ms(), luid.to_string())
         } else {
             let png = c.op == "gpu_v2_png";
+            // This opcode copies a cropped WGC texture; PNG is a controller-side choice.
+            let video = png && g.observe && c.button == "sky-video-v1";
+            if video && leased {
+                return Err("WINDOW_LEASE_CHANGED".into());
+            }
             let owner = if png { "" } else { c.text.as_str() };
             if self.input_fence.is_some() && (g.observe || !leased) {
                 return Err("WINDOW_INPUT_FENCE_INVALID".into());
             }
             if (width, height) != (c.width, c.height)
                 || !valid_slot(&c.text)
-                || (!c.button.is_empty() && (!png || !owns || g.observe))
+                || (!video && !c.button.is_empty() && (!png || !owns || g.observe))
             {
                 return Err("WINDOW_REQUEST_INVALID".into());
             }
@@ -90,7 +97,7 @@ impl WindowFrames {
                 return Err("WINDOW_LEASE_CHANGED".into());
             }
             let now = g.target.refreshed(g.observe)?;
-            if now != g.target && (!g.observe || now.window.geometry()? != (w, h, crop)) {
+            if now != g.target && (video || !g.observe || now.window.geometry()? != (w, h, crop)) {
                 return Err("WINDOW_LAYOUT_CHANGED".into());
             }
             g.target = now;
@@ -123,6 +130,8 @@ impl WindowFrames {
                     luid,
                 });
                 binding = None;
+            } else if png && !video && exe.eq_ignore_ascii_case("WindowInputProbe.exe") {
+                g.sky_frame = Some((ticks, epoch, began));
             }
             (ticks, time, ticks.to_string())
         };

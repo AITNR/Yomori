@@ -240,11 +240,38 @@ jobs:
             rdp-wrapper-build/Release/rdpwrap.dll $env:RdpWrapperPackageDir $env:GITHUB_SHA $env:GITHUB_RUN_ID
           if ($LASTEXITCODE -ne 0) { throw 'RDP Wrapper 产物检查失败' }
 
+      - name: 构建并离线验证 Skydive 专用收发器与窗口编码组件
+        shell: pwsh
+        run: |
+          cmake -S winui3/src/Yomori.SkydiveNative -B sky-native -A x64
+          if ($LASTEXITCODE) { throw 'Skydive native configure' }
+          cmake --build sky-native --config Release
+          if ($LASTEXITCODE) { throw 'Skydive native build' }
+          rustup toolchain install 1.95.0 --profile minimal --no-self-update
+          if ($LASTEXITCODE) { throw 'Skydive toolchain' }
+          $manifest = 'winui3/skydive-rs/Cargo.toml'
+          cargo +1.95.0 test --locked --release --manifest-path $manifest | Tee-Object -Variable skydiveTests
+          if ($LASTEXITCODE -or ($skydiveTests -join "`n") -notmatch 'test result: ok\. [3-9] passed') { throw 'Skydive offline protocol checks' }
+          cargo +1.95.0 build --release --locked --manifest-path $manifest
+          if ($LASTEXITCODE) { throw 'Skydive peer build' }
+          python winui3/tools/skydive_notices.py Skydive-NOTICES.txt
+          if ($LASTEXITCODE) { throw 'Skydive dependencies' }
+          "YOMORI_SKY_PEER_SHA256=$((Get-FileHash winui3/skydive-rs/target/release/yomori-skydive.exe).Hash)" >> $env:GITHUB_ENV
+          "YOMORI_SKY_NATIVE_SHA256=$((Get-FileHash sky-native/Release/YomoriSkydive.dll).Hash)" >> $env:GITHUB_ENV
+
       - name: 验证受控窗口绘制对照（不发送输入）
         shell: pwsh
         run: |
           dotnet run --project winui3/tests/WindowInputProbe/WindowInputProbe.csproj -c Release -- --self-test
           if ($LASTEXITCODE -ne 0) { throw '受控窗口绘制对照失败' }
+          dotnet publish winui3/tests/WindowInputProbe/WindowInputProbe.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o sky-target
+          if ($LASTEXITCODE -ne 0) { throw '输入实测窗口打包失败' }
+          $sha = (Get-FileHash sky-target/WindowInputProbe.exe -Algorithm SHA256).Hash
+          "YOMORI_SKY_TARGET_SHA256=$sha" >> $env:GITHUB_ENV
+          $probe = Join-Path $env:ProgramFiles 'Yomori-SkyProbe'
+          New-Item -ItemType Directory -Path $probe -ErrorAction Stop | Out-Null
+          Copy-Item sky-target/WindowInputProbe.exe $probe -ErrorAction Stop
+          Write-Host "WindowInputProbe.exe SHA256=$sha"
 
       # 共用当前运行器和依赖缓存，各自写入不同的输出目录。任一路失败均不得出包。
       - name: 并行构建主控、会话代理和独立回归
@@ -256,6 +283,13 @@ jobs:
         run: |
           python winui3/tools/ci_parallel.py
           if ($LASTEXITCODE -ne 0) { throw '构建或回归失败，停止打包' }
+
+      - name: 核验配套测试窗并放入 Skydive 组件
+        shell: pwsh
+        run: |
+          cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::gpu::sky_probe:: -- --include-ignored | Tee-Object -Variable skyTests
+          if ($LASTEXITCODE -ne 0 -or -not ($skyTests -match 'test result: ok\. 2 passed')) { throw 'Skydive 观察绑定或配套回执检查失败或未执行' }
+          Copy-Item winui3/skydive-rs/target/release/yomori-skydive.exe, sky-native/Release/YomoriSkydive.dll, Skydive-NOTICES.txt -Destination ci-build -ErrorAction Stop
 
       - name: 验证 RDP Wrapper 首次部署目录权限
         shell: pwsh
@@ -320,12 +354,6 @@ jobs:
         with:
           name: task-log-model-gpu-checks
           path: winui3/tests/RunnerMemoryChecks/bin/Release/net8.0-windows/
-          if-no-files-found: error
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: window-input-probe
-          path: winui3/tests/WindowInputProbe/bin/Release/net8.0-windows/
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
@@ -451,6 +479,14 @@ jobs:
           "zip_name=$name.zip" >> $env:GITHUB_OUTPUT
 
       # 绿色版 ZIP 之外再出一个安装版：装到 Program Files，开始菜单 + 卸载入口都有。
+      - name: 核对实时组件和许可随包交付
+        shell: pwsh
+        run: |
+          if ((Get-FileHash dist/app/yomori-skydive.exe).Hash -ne $env:YOMORI_SKY_PEER_SHA256 -or
+              (Get-FileHash dist/app/YomoriSkydive.dll).Hash -ne $env:YOMORI_SKY_NATIVE_SHA256 -or
+              (Get-FileHash dist/app/Skydive-NOTICES.txt).Hash -ne (Get-FileHash Skydive-NOTICES.txt).Hash) { throw 'Skydive payload mismatch' }
+          Write-Host "Skydive peer=$env:YOMORI_SKY_PEER_SHA256 native=$env:YOMORI_SKY_NATIVE_SHA256"
+
       # package_release.py 已经把要装的东西铺到 dist/app 了，这里直接打包它。
 
       # ⚠️ 版本要钉死，别再用 `choco install innosetup`（装到哪个版本全看包仓库心情）：
@@ -690,5 +726,13 @@ jobs:
           path: |
             dist/*.zip
             dist/*.exe
+          retention-days: ${{ inputs.retention_days }}
+          if-no-files-found: error
+
+      - name: 归档同次构建的输入实测窗口
+        uses: actions/upload-artifact@v4
+        with:
+          name: window-input-probe
+          path: sky-target/WindowInputProbe.exe
           retention-days: ${{ inputs.retention_days }}
           if-no-files-found: error
