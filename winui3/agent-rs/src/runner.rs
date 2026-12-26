@@ -1296,8 +1296,13 @@ impl Runner {
         // If a prior item may leave an input producer, keep its job as identity evidence until empty.
         let may_remain=task.is_script() && (wait_mode::normalize(&task.wait_mode)==wait_mode::FIRE_AND_CONTINUE ||
             timeout_action::normalize(&task.timeout_action)==timeout_action::SKIP_AND_CONTINUE);
-        let job=(seconds.is_some() || may_remain && !self.config.stall_guards.is_empty())
-            .then(||proc::StallJob::new().map(Arc::new).map_err(|e|self.log(&format!("无法建立本项进程归属，仅提醒：{e}"))).ok()).flatten();
+        let job=if seconds.is_some() {
+            proc::StallJob::strict().map(Arc::new)
+                .map_err(|e|self.log(&format!("无法建立本项自动强停 Job，未启用卡死强停：{e}"))).ok()
+        } else if may_remain && !self.config.stall_guards.is_empty() {
+            proc::StallJob::best_effort().map(Arc::new)
+                .map_err(|e|self.log(&format!("无法建立本项进程归属，仅提醒：{e}"))).ok()
+        } else { None };
         *self.stall.lock().unwrap()=crate::stall::Attempt::begin(index,total,seconds.unwrap_or(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let mut leave_running=false;
@@ -1325,18 +1330,11 @@ impl Runner {
         if outcome==RunOutcome::StallClaimed {
             let (evidence,seconds)={let a=self.stall.lock().unwrap();(a.request.clone(),a.seconds)};
             let evidence=evidence.expect("claimed stall has evidence");
-            let all=self.state.lock().unwrap().tasks.clone();
-            let mut windows=HashSet::new(); let mut complete=true;
-            for task in &all {for key in &task.window_keywords {
-                let (hits,ok)=monitor::window_pids_by_keyword(key,&mut |f|self.record_process_failure(f));
-                complete &= ok;windows.extend(hits);
-            }}
-            let dir=expand_path(&task.script_path).and_then(|s|PathBuf::from(s).parent().map(|p|p.to_owned())).unwrap_or_default();
             if let Some(j)=&job {j.seal();}
             let cleanup_began=Instant::now();
             let deadline=cleanup_began+Duration::from_secs(10);
-            let mut result=job.as_ref().filter(|_|complete).ok_or_else(||"进程或游戏窗口归属不完整".to_string()).and_then(|job|
-                job.cleanup(&collect_protected_game_names(&all),&windows,&dir,is_shared_host));
+            let mut result=job.as_ref().ok_or_else(||"本项未建立进程记录".to_string())
+                .and_then(|job|job.cleanup());
             if let Some(w)=worker.take() {
                 while !w.is_finished() && Instant::now()<deadline {std::thread::sleep(Duration::from_millis(30));}
                 if !w.is_finished() {worker=Some(w);result=Err("未确认本项子任务工作线程退出".into());}

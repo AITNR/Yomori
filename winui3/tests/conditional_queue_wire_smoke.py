@@ -179,8 +179,11 @@ def stall_round(root, send, until, ack, evidence):
     lock_code = "import msvcrt,time,pathlib\nf=open("+repr(str(lock))+",'r+b')\nmsvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)\n"
     def mark(name):
         return "pathlib.Path("+repr(str(root/name))+").write_text('ok')\n"
+    child_lock = lock_code+mark("two.ready")+"time.sleep(125)"
+    second_code = ("import subprocess,sys,time\nsubprocess.Popen([sys.executable,'-c',"
+                   +repr(child_lock)+"])\ntime.sleep(125)")
     tasks=[script("first","import pathlib,time\n"+mark("one.ok")+"time.sleep(3)",1),
-           script("second",lock_code+mark("two.ready")+"time.sleep(125)",2),
+           script("second",second_code,2),
            script("third",lock_code+mark("three.verified")+"time.sleep(3)",3)]
     send(type="command",id=cmd,tasks=tasks,stallGuards=[dict(index=2,seconds=60)],
          includeStatsRuns=True,shutdownAfterDone=False,enableTimeoutScreenshot=False,
@@ -208,7 +211,7 @@ def stall_round(root, send, until, ack, evidence):
     failures=[r for r in stats["runs"] if r.get("TaskIndex")==2]
     assert len(failures)==1 and failures[0]["StallStableTiles"]==13 and failures[0]["StallThresholdSeconds"]==60
     evidence["cases"].append({"case":"isolated_three_script_stall","results":["success","stall_failure","success"],
-                              "third_verified_second_released_lock":True,"synthetic_visual_evidence":True})
+                              "third_verified_second_child_released_lock":True,"synthetic_visual_evidence":True})
     print("PASS actual agent: three isolated scripts, one stall failure, next script verifies exclusive lock released")
 
 
