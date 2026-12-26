@@ -25,6 +25,33 @@ public sealed partial class MainViewModel
     internal static CodexObservationGuard.Target SharingTarget(string id, string user, bool local, AgentSessionServer server) =>
         new(id, local ? BareUserName(user) : "", local ? server.CurrentWindowsSession(server.CurrentGeneration) : null, server);
 
+    private void RefreshControlLocks() => ChannelControlCoordinator.ReplaceLocks(
+        Config.Rdp.Channels.Where(c => c != null && c.AllInputLocked).Select(SharingTarget));
+
+    internal bool AllInputLocked(string? id) => SurfaceChannelPreference(id) is { } channel &&
+        ChannelControlCoordinator.Locked(SharingTarget(channel));
+
+    internal bool SetControlLock(RdpChannel channel, bool locked)
+    {
+        if (!Config.Rdp.Channels.Contains(channel)) return false;
+        bool previous = channel.AllInputLocked;
+        if (previous == locked) return true;
+        if (locked)
+        {
+            // Revoke before touching the disk. A failed save never revives revoked authority.
+            ChannelControlCoordinator.ReplaceLocks(Config.Rdp.Channels.Where(c => c.AllInputLocked || c == channel).Select(SharingTarget));
+            foreach (var alias in Config.Rdp.Channels.Where(c => SharingTarget(channel).Matches(SharingTarget(c))))
+                RelativeMouseController.Instance.ExitIfChannel(alias.Id);
+        }
+        var saved = TrySaveEdit("channel.control-lock", Guid.NewGuid().ToString("N"),
+            () => channel.AllInputLocked = locked, () => channel.AllInputLocked = previous, syncStartup: false);
+        RefreshControlLocks();
+        foreach (var id in _channelMstscax.Keys)
+            if (ApplyMstscaxInputGate(id) == null && AllInputLocked(id)) CloseMstscaxChannel(id);
+        SurfaceRefreshRequested?.Invoke();
+        return saved;
+    }
+
     // UI thread only. Never create a new agent connection to satisfy a stale authorization.
     internal CodexTarget? CodexTargetFor(string id)
     {
@@ -34,7 +61,7 @@ public sealed partial class MainViewModel
         var channels = Config.Rdp.Channels.Where(c => c != null && string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
         if (channels.Length != 1) return null;
         var channel = channels[0];
-        if (!channel.Enabled || !channel.IsConfigured || !RdpTargets.IsLocal(channel.Host) || _agentSessions.IsBusyForDailyPlan(channel) ||
+        if (channel.AllInputLocked || !channel.Enabled || !channel.IsConfigured || !RdpTargets.IsLocal(channel.Host) || _agentSessions.IsBusyForDailyPlan(channel) ||
             GetSurfaceClient(id) is not { State: RdpClientState.Connected, Session: > 0, DirectBridge: DirectGpuBridge bridge } client ||
             !bridge.IsGpuActive || bridge.PreferredAdapterLuid == 0 || FindExistingAgentServer(channel) is not { } server ||
             server.CurrentGeneration is not string generation || server.CurrentWindowsSession(generation) is not int session ||
@@ -42,6 +69,7 @@ public sealed partial class MainViewModel
         using var host = Process.GetCurrentProcess();
         if (session == host.SessionId) return null;
         var key = SharingTarget(id, channel.User, true, server);
+        if (ChannelControlCoordinator.Locked(key)) return null;
         if (_sessions.Any(run => !run.CompletionReported && run.Channel is { } actual && key.Matches(SharingTarget(actual)))) return null;
         foreach (var alias in Config.Rdp.Channels)
         {

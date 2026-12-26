@@ -22,6 +22,17 @@ unsafe extern "system" {
 }
 
 impl BoundWindow {
+    pub(crate) fn sky_focus_safe(&self) -> bool { self.sky_captured().is_ok() }
+
+    pub(crate) fn sky_captured(&self) -> Result<bool, String> {
+        let mut info = GuiThreadInfo { size: std::mem::size_of::<GuiThreadInfo>() as u32, ..Default::default() };
+        let belongs = |h| h != 0 && unsafe { GetAncestor(h, 2) } == self.window.hwnd;
+        if unsafe { GetGUIThreadInfo(self.window.tid, &mut info) } == 0 || info.active != self.window.hwnd
+            || !belongs(info.focus) || info.menu != 0 || info.moving != 0 || (info.flags & 0x1e) != 0
+            || (info.capture != 0 && !belongs(info.capture)) { return Err("SKY_FOCUS".into()); }
+        Ok(info.capture != 0)
+    }
+
     // A transient capture by the selected window may only postpone an acknowledgement.
     pub(super) fn sky_capture_pending(&self) -> Option<bool> {
         let mut info = GuiThreadInfo { size: std::mem::size_of::<GuiThreadInfo>() as u32, ..Default::default() };

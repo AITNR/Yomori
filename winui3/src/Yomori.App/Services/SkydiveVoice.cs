@@ -17,6 +17,24 @@ internal sealed class SkyRunControl(string? deviceId)
     internal SkyVoiceGate Voice { get; } = new();
     internal Action? Changed { get; set; }
 
+    // Single UI-thread producer/consumer. No cross-segment queue and no retransmit.
+    private (string Id, string Text)? _queued;
+    internal Action<string, string>? InstructionStatus { get; set; }
+    internal Action<int>? StepReleased { get; set; }
+    internal bool Enqueue(string id, string text)
+    {
+        if (!Connected || Paused || VoiceAllowed || _queued != null || InstructionStatus == null ||
+            !Guid.TryParseExact(id, "N", out _) || string.IsNullOrWhiteSpace(text) || text.Length > 256 || text.Any(char.IsControl)) return false;
+        _queued = (id, text);
+        return true;
+    }
+    internal (string Id, string Text)? TakeInstruction()
+    {
+        var item = _queued;
+        _queued = null;
+        return item;
+    }
+
     internal void Pause()
     {
         if (Paused || !Connected) return;
@@ -42,6 +60,7 @@ internal sealed class SkyRunControl(string? deviceId)
     internal void Disconnect()
     {
         Connected = false;
+        if (TakeInstruction() is { } item) InstructionStatus?.Invoke(item.Id, "discarded");
         Voice.Disconnect();
     }
     internal async Task WaitForResumeAsync(CancellationToken token)

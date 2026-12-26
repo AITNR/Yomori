@@ -125,6 +125,13 @@ internal sealed class CodexSessionCoordinator
         validate();
         _slot = await Task.Run(() => WindowGpuCapture.OpenAsync(window, ct), ct);
         var preview = await CaptureAsync(validate, show, ct);
+        if (window.Controlled)
+        {
+            InputUncertain = !FreeRdpChannelInput.CheckRecovery();
+            if (InputUncertain) TestHint = FreeRdpChannelInput.UncertainMessage;
+            else CodexObservationGuard.RecoveryVerified();
+            return;
+        }
         if (!_slot.IsTestWindow) return;
         TestHint = @"仅预览。请从 %ProgramFiles%\Yomori-SkyProbe 启动同次构建的新测试窗口，保持在副会话前台，确认代理已更新。";
         InputUncertain = !FreeRdpChannelInput.CheckRecovery();
@@ -160,18 +167,20 @@ internal sealed class CodexSessionCoordinator
         return frame;
     }
 
-    internal bool CanDrive => HeaderOwns && _input is { Challenge: true } && !InputUncertain && !PreviewExpired && !Revoked && !Blocked;
+    internal bool CanDrive => (_input is { Challenge: true } || Preview?.Controlled == true) && !InputUncertain && !PreviewExpired && !Revoked && !Blocked;
 
     internal async Task DriveAsync(CodexWindow window, CodexAccount account, SkydiveEngine engine, string task, SkyRunControl control, Action validate,
-        Func<CodexFrame, CancellationToken, Task> show, Action<string> status, CancellationToken stop)
+        Func<CodexFrame, CancellationToken, Task> show, Action<string> status, CancellationToken stop, InputPolicy? policy = null)
     {
         account.RequireWorkspace();
         validate();
-        if (!HeaderOwns || !CanDrive || Testing || _slot?.IsTestWindow != true || _input is not { } input ||
+        var input = _input;
+        if (!CanDrive || Testing || _slot == null ||
+            (window.Controlled ? policy?.Valid != true || input != null : !_slot.IsTestWindow || input == null) ||
             !ReferenceEquals(window, Preview) || !ReferenceEquals(window, _bound) ||
             (string.IsNullOrWhiteSpace(task) && !control.VoiceAllowed) || task.Length > 800 || account.Workspace != engine.Workspace ||
             _grant is not { } grant || !grant.TryControl())
-            throw new CodexFailure("需要预览并授权同一配套测试窗口。", CodexIssue.Target);
+            throw new CodexFailure("需要预览并授权同一控制目标。", CodexIssue.Target);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(stop, grant.Token);
         linked.CancelAfter(TimeSpan.FromSeconds(90));
         var ct = linked.Token;
@@ -185,13 +194,14 @@ internal sealed class CodexSessionCoordinator
         async Task<(CodexFrame, string)> Observe(CancellationToken token)
         {
             var frame = await CaptureAsync(Check, show, token);
-            var proof = await input.VerifyDriveFrameAsync(frame, token);
+            var proof = input == null ? "" : await input.VerifyDriveFrameAsync(frame, token);
             Check();
             return (frame, proof);
         }
         async Task Execute(SkyStep action, CodexFrame observation, CancellationToken token)
         {
             Check();
+            if (input == null) throw SkyReceipt.Invalid();
             await input.RunAsync(false, Check, show, status, token, action, observation);
             Check();
         }
@@ -200,7 +210,8 @@ internal sealed class CodexSessionCoordinator
         {
             Check();
             using var client = await CodexAppServerClient.StartAsync(ct);
-            var drive = new SkydiveLive.Drive(_slot, input, task, control, Observe, Execute);
+            var bound = window.Controlled ? new BoundControlExecutor(_slot, policy!, Check) : null;
+            var drive = new SkydiveLive.Drive(_slot, input, task, control, Observe, Execute, bound);
             while (true)
             {
                 Check();
@@ -218,12 +229,13 @@ internal sealed class CodexSessionCoordinator
                 catch (OperationCanceledException) when (control.Paused && !ct.IsCancellationRequested)
                 {
                     FailureLog.Write("sky.paused", code: 0, level: FailureLog.Level.Info, localOnly: true);
-                    if (FreeRdpChannelInput.HasPending || !input.Resumable || input.Confirmed >= 5) throw SkyReceipt.Invalid();
+                    if (FreeRdpChannelInput.HasPending || !(bound?.Resumable ?? input!.Resumable) || drive.Confirmed >= 5) throw SkyReceipt.Invalid();
                     Check();
                     status("已暂停 · 15 秒内可继续，继续时不会自动开麦");
                     await control.WaitForResumeAsync(ct);
                     Check();
                     if (PreviewExpired) throw SkyReceipt.Invalid();
+                    bound?.Reset();
                     await client.RequireAccountAsync(account, ct);
                     await Observe(ct);
                     status("正在重新核对连接，麦克风已关闭…");

@@ -43,6 +43,7 @@ fn read_packet(input: &mut impl Read) -> Result<Packet> {
         b'M' => voice::PACKET_SIZE,
         b'A' => 262144,
         b'K' => 16384,
+        b'I' => 4096,
         b'V' => 2_097_152,
         _ => return Err(()),
     };
@@ -324,6 +325,18 @@ fn forward(bytes: &[u8], answer: &Value) -> Result<bool> {
         _ => Err(()),
     }
 }
+fn checked_append(data: Vec<u8>) -> Result<String> {
+    let text = String::from_utf8(data).map_err(|_| ())?;
+    let v: Value = serde_json::from_str(&text).map_err(|_| ())?;
+    let id = v["event_id"].as_str().and_then(|s| s.strip_prefix("evt_")).ok_or(())?;
+    let message = v["text"].as_str().ok_or(())?;
+    if v.as_object().is_none_or(|o| o.len() != 4) || v["type"] != "input.text.append" || v["source"] != "typed"
+        || id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit())
+        || message.trim().is_empty() || message.chars().count() > 256 || message.chars().any(char::is_control) {
+        return Err(());
+    }
+    Ok(v.to_string())
+}
 async fn run(mut rx: mpsc::Receiver<Packet>) -> Result<()> {
     let voice = match timeout(SECOND * 8, rx.recv()).await.map_err(|_| ())? {
         Some((b'P', mode)) if mode.as_slice() == [0] => false,
@@ -376,6 +389,11 @@ async fn run(mut rx: mpsc::Receiver<Packet>) -> Result<()> {
             timeout(Duration::from_millis(300),track.write_sample(&s)).await.map_err(|_|())?.map_err(|_|())?;
             reply(b'm',&[])?;
            } else {reply(b'x',&[])?;}
+          }
+          (b'I',data) if previous.is_some() && !voice=>{
+           let msg=checked_append(data)?;
+           timeout(SECOND,peer.dc.send_text(msg)).await.map_err(|_|())?.map_err(|_|())?;
+           reply(b'i',&[])?;
           }
           (b'K',data) if previous.is_some()=>{
            let msg=String::from_utf8(data).map_err(|_|())?;
@@ -463,6 +481,11 @@ mod tests {
             let result=r#"{"type":"computer.command.results","results":[{"command_id":"one","status":"succeeded"}]}"#;
             client.dc.send_text(result).await.unwrap();
             assert_eq!(received.recv().await.unwrap().as_ref(),result.as_bytes());
+            let typed=serde_json::json!({"type":"input.text.append","event_id":"evt_1234567890abcdef1234567890abcdef","source":"typed","text":"correction"});
+            let append=checked_append(typed.to_string().into_bytes()).unwrap();
+            client.dc.send_text(append).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&received.recv().await.unwrap()).unwrap(),typed);
+            assert!(checked_append(result.as_bytes().to_vec()).is_err());
             client.pc.close().await.unwrap();server.close().await.unwrap();
         }).await.unwrap();
     }

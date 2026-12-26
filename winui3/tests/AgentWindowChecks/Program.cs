@@ -181,6 +181,10 @@ foreach (var invalidHost in new[] { "", "localhost", "localhost:1", "localhost.i
     Require(!LocalMcpAccess.Accept(local, peer, 23100, invalidHost, null), "Invalid Host accepted");
 var anonymous = new LocalMcpAccess(null);
 var protectedAccess = new LocalMcpAccess("fixture");
+Require(!anonymous.AuthorizesSkydive(null, null, false) && !protectedAccess.AuthorizesSkydive(null, null, false)
+    && !protectedAccess.AuthorizesSkydive("Bearer fixture", null, true)
+    && protectedAccess.AuthorizesSkydive("Bearer fixture", null, false)
+    && protectedAccess.AuthorizesSkydive(null, "fixture", false), "Skydive header gate");
 Require(anonymous.FrameAccess == "loopback" && anonymous.Authorized(null), "Local frames required a token");
 Require(protectedAccess.FrameAccess == "bearer" && !protectedAccess.Authorized(null) &&
     !protectedAccess.Authorized("Bearer wrong") && protectedAccess.Authorized("Bearer fixture") &&

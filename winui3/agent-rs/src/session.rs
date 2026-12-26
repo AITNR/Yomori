@@ -495,6 +495,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         }
                     }
                     "window_capabilities" => WindowFrames::capability(call.id),
+                    "window_input_capabilities" if call.text == "sky_control_v1" => desktop::reply_data(call.id, "sky_control_v1".into()),
                     "window_input_capabilities" if call.text == "window_input_extensions_v1" => desktop::reply_data(call.id,
                         serde_json::json!({"version":1,"input_diagnostics":true,"move_frame_sync":true,"frame_diagnostics":true}).to_string()),
                     "window_input_capabilities" => desktop::reply_data(call.id,
@@ -595,6 +596,19 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                     "observe_window" => {
                         observed_epoch = Some(owner.window_input.lock().unwrap().epoch());
                         windows.observe(call.id, process_exe.as_deref())
+                    }
+                    "window_input" if window_input.as_ref().is_some_and(|input| input.action == "sky_step") => {
+                        let result = match (window_input, queued) {
+                            (Some(input), Some((epoch, received))) => window_input::sky_action::run(&owner.window_input, &windows,
+                                &input, &call, epoch, observed_epoch, received, || closed.load(Ordering::Acquire)
+                                || abort_mcp.load(Ordering::Acquire) || owner.busy.load(Ordering::SeqCst)),
+                            _ => Err("SKY_EXPIRED".into()),
+                        };
+                        observed_epoch = None; // One attempt per confirmed frame, including failed dispatches.
+                        match result {
+                            Ok(data) => desktop::reply_data(call.id, data),
+                            Err(error) => desktop::fail_reply(&call.id, error),
+                        }
                     }
                     "window_input" => {
                         let mut state = owner.window_input.lock().unwrap();

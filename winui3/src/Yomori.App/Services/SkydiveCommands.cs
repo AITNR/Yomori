@@ -5,7 +5,7 @@ namespace Yomori.Services;
 
 // MARYCOMPLEX/OpenDive src/input/protocol.rs, adapted for a single, passive challenge.
 // Stream order is a fence, not evidence that an input was delivered.
-internal sealed class SkydiveCommands
+internal sealed partial class SkydiveCommands
 {
     internal sealed record Ready(string Id, JsonObject Body, long Received)
     {

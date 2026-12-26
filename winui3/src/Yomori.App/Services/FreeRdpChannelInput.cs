@@ -4,7 +4,7 @@ using Yomori.Models;
 
 namespace Yomori.Services;
 
-// The only input-bearing path. It cannot be constructed from a model response.
+// Paired test windows only. It cannot be constructed from a model response.
 internal sealed class FreeRdpChannelInput
 {
     private readonly WindowGpuCapture _slot;
@@ -16,7 +16,7 @@ internal sealed class FreeRdpChannelInput
     private readonly SkyTestRun _run;
     private static readonly string Marker = Path.Combine(AppPaths.BaseDir, ".sky-test-pending");
     internal static bool HasPending => File.Exists(Marker);
-    internal const string UncertainMessage = "上次实测的输入结果未确认。请人工检查并注销原测试副会话，再重新选窗预览；仅断开或重连无效。";
+    internal const string UncertainMessage = "上次输入结果未确认。请人工检查并注销原副会话，再重新选窗预览；仅断开或重连无效。";
 
     // Non-reusable recovery marker; never stores a credential, grant, window handle or command.
     private static string Tag(string nonce, long session) => Convert.ToHexString(SHA256.HashData(
@@ -54,7 +54,9 @@ internal sealed class FreeRdpChannelInput
         }
     }
 
-    private void Reserve()
+    private void Reserve() => Reserve(_target.WindowsSession);
+    internal static void CompleteMarker() => File.Delete(Marker);
+    internal static void Reserve(int windowsSession)
     {
         var nonce = Guid.NewGuid().ToString("N");
         var temporary = Marker + "." + nonce;
@@ -62,7 +64,7 @@ internal sealed class FreeRdpChannelInput
         {
             using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                file.Write(Encoding.ASCII.GetBytes(nonce + Tag(nonce, _target.WindowsSession)));
+                file.Write(Encoding.ASCII.GetBytes(nonce + Tag(nonce, windowsSession)));
                 file.Flush(flushToDisk: true);
             }
             File.Move(temporary, Marker);

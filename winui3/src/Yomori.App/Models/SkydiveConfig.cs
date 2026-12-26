@@ -11,6 +11,8 @@ public sealed class SkydiveConfig
 {
     public const string Subscription = "subscription";
     public const string Native = "native";
+    [JsonPropertyName("control_enabled")] public bool ControlEnabled { get; set; }
+    [JsonPropertyName("external_enabled")] public bool ExternalEnabled { get; set; }
     [JsonPropertyName("voice_enabled")] public bool VoiceEnabled { get; set; }
     [JsonPropertyName("microphone_id")] public string MicrophoneId { get; set; } = "";
     [JsonPropertyName("realtime_model")] public string RealtimeModel { get; set; } = "sd-fast";
@@ -25,6 +27,7 @@ public sealed class SkydiveConfig
 
     public SkydiveConfig Copy() => new()
     {
+        ControlEnabled = ControlEnabled, ExternalEnabled = ExternalEnabled,
         VoiceEnabled = VoiceEnabled, MicrophoneId = MicrophoneId,
         RealtimeModel = RealtimeModel, ReasoningEffort = ReasoningEffort, DriveProfileId = DriveProfileId,
         PreferredMode = PreferredMode,
@@ -65,6 +68,8 @@ public sealed class SkydiveConfig
                 Name = name is { Length: > 0 and <= 64 } ? name : $"窗口 {i + 1}",
                 ChannelId = p.ChannelId ?? "",
                 ProcessExe = ValidExe(p.ProcessExe) ? p.ProcessExe : "",
+                Strategy = p.Strategy is "absolute" or "relative" ? p.Strategy : "auto",
+                Horizontal = Math.Clamp(p.Horizontal, 10, 200), Vertical = Math.Clamp(p.Vertical, 10, 200),
                 ModelOverride = Model(p.ModelOverride),
                 EngineOverride = Model(p.EngineOverride),
                 InstructionTemplate = p.InstructionTemplate is { Length: <= 1000 } ? p.InstructionTemplate : ""
@@ -85,6 +90,10 @@ public sealed record SkydiveProfile
     [JsonPropertyName("name")] public string Name { get; init; } = "";
     [JsonPropertyName("channel_id")] public string ChannelId { get; init; } = "";
     [JsonPropertyName("process_exe")] public string ProcessExe { get; init; } = "";
+    [JsonPropertyName("input_strategy")] public string Strategy { get; init; } = "auto";
+    [JsonPropertyName("horizontal_percent")] public int Horizontal { get; init; } = 100;
+    [JsonPropertyName("vertical_percent")] public int Vertical { get; init; } = 100;
+    [JsonPropertyName("invert_vertical")] public bool Invert { get; init; }
     [JsonPropertyName("model_override")] public string ModelOverride { get; init; } = "";
     [JsonPropertyName("engine_override")] public string EngineOverride { get; init; } = "";
     [JsonPropertyName("instruction_template")] public string InstructionTemplate { get; init; } = "";

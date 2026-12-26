@@ -8,6 +8,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <memory>
+#include <vector>
 
 namespace {
 using Microsoft::WRL::ComPtr;
@@ -118,7 +119,7 @@ struct Encoder {
         check(mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0));
         check(mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0));
     }
-    void verify_visible() {
+    void verify_visible(BYTE* luma) {
         // Only 16x16 sparse pixels for black-frame rejection. No CPU-side image feeds the encoder.
         D3D11_TEXTURE2D_DESC d{}; input->GetDesc(&d);
         for (UINT y = 0; y < 16; ++y) for (UINT x = 0; x < 16; ++x) {
@@ -132,9 +133,33 @@ struct Encoder {
         for (UINT y = 0; y < 16; ++y) for (UINT x = 0; x < 16; ++x) {
             auto pixel = static_cast<BYTE*>(m.pData) + y * m.RowPitch + 4 * x;
             visible |= pixel[0] > 12 || pixel[1] > 12 || pixel[2] > 12;
+            luma[16*y+x] = BYTE((pixel[0] + 2*pixel[1] + pixel[2])/4);
         }
         context->Unmap(probe.Get(), 0);
         require(visible);
+    }
+    // Draw only into the encoder-owned copy, never the shared slot or the target application.
+    void challenge(UINT code) {
+        if (!code) return;
+        require(code >= 100000 && code <= 999999 && width >= 160);
+        static const BYTE digits[10][7] = {
+            {14,17,17,17,17,17,14}, {4,12,4,4,4,4,14}, {14,17,1,2,4,8,31}, {30,1,1,14,1,1,30},
+            {2,6,10,18,31,2,2}, {31,16,16,30,1,1,30}, {14,16,16,30,17,17,14}, {31,1,2,4,8,8,8},
+            {14,17,17,14,17,17,14}, {14,17,17,15,1,1,14}
+        };
+        D3D11_TEXTURE2D_DESC d{};
+        input->GetDesc(&d);
+        const UINT unit = (4 * d.Width) / width;
+        const UINT w = 38 * unit, h = 9 * unit;
+        require(unit >= 3 && unit <= 64 && w <= d.Width && h <= d.Height);
+        std::vector<UINT> ink(w*h, 0xff101010u);
+        for (UINT i=0; i<6; ++i, code/=10) {
+            for (UINT y=0; y<7*unit; ++y) for (UINT x=0; x<5*unit; ++x)
+                if (digits[code%10][y/unit] & (16u >> (x/unit)))
+                    ink[(y+unit)*w + (31-6*i)*unit+x] = 0xffffffffu;
+        }
+        D3D11_BOX region{0,0,0,w,h,1};
+        context->UpdateSubresource(input.Get(), 0, &region, ink.data(), w*4, 0);
     }
     void wait(bool forOutput) {
         auto until = GetTickCount64() + 750;
@@ -152,11 +177,12 @@ struct Encoder {
         }
         throw E_ABORT;
     }
-    DWORD encode(ID3D11Texture2D* texture, LONGLONG stamp, BYTE* dst, DWORD capacity) {
+    DWORD encode(ID3D11Texture2D* texture, LONGLONG stamp, BYTE* dst, DWORD capacity, UINT code, BYTE* luma) {
         require(stamp > previous);
         if (!origin) origin = stamp;
         context->CopyResource(input.Get(), texture);
-        verify_visible();
+        verify_visible(luma);
+        challenge(code);
         D3D11_TEXTURE2D_DESC d{};
         d.Width = width; d.Height = height; d.Format = DXGI_FORMAT_NV12;
         d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
@@ -215,14 +241,14 @@ struct Encoder {
 };
 }
 
-extern "C" __declspec(dllexport) HRESULT sky_encode(Encoder** state, ID3D11Texture2D* texture, LONGLONG stamp,
-    BYTE* dst, DWORD capacity, DWORD* size, UINT* width, UINT* height) noexcept try {
+extern "C" __declspec(dllexport) HRESULT sky_encode_v2(Encoder** state, ID3D11Texture2D* texture, LONGLONG stamp,
+    BYTE* dst, DWORD capacity, DWORD* size, UINT* width, UINT* height, UINT code, BYTE* luma) noexcept try {
     if (!*state) {
         auto encoder = std::make_unique<Encoder>();
         encoder->init(texture);
         *state = encoder.release();
     }
-    *size = (*state)->encode(texture, stamp, dst, capacity);
+    *size = (*state)->encode(texture, stamp, dst, capacity, code, luma);
     *width = (*state)->width; *height = (*state)->height;
     return S_OK;
 } catch (HRESULT hr) { return hr; } catch (...) { return E_FAIL; }

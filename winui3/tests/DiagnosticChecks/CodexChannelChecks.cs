@@ -37,10 +37,39 @@ internal static class CodexChannelChecks
         using (CodexObservationGuard.BeginWrite(b with { Server = a.Server })) Check(current.Token.IsCancellationRequested);
     }
 
+    private static void Ownership()
+    {
+        var a = new CodexObservationGuard.Target("a", "alice", 31, new object());
+        var alias = new CodexObservationGuard.Target("b", "ALICE", 31, new object());
+        var c = new CodexObservationGuard.Target("c", "carol", 32);
+        using (var duplicates = CodexObservationGuard.BeginWrite(a, alias, c))
+            Check(duplicates.Allows("a") && !duplicates.Allows("b") && duplicates.Allows("c"));
+        using (var mcp = CodexObservationGuard.BeginMcp(a))
+        {
+            using var competing = CodexObservationGuard.BeginMcp(alias);
+            using var batch = CodexObservationGuard.BeginWrite(alias, c);
+            using var manual = CodexObservationGuard.BeginManual(a);
+            Check(!mcp.Blocked && competing.Blocked && manual.Blocked && mcp.Token.IsCancellationRequested);
+            Check(!batch.Allows("b") && batch.Allows("c"));
+        }
+        using var grant = CodexObservationGuard.TryObserve(a) ?? throw new Exception("admission leaked");
+        Check(grant.TryControl());
+        ChannelControlCoordinator.ReplaceLocks([alias]);
+        Check(grant.Token.IsCancellationRequested && ChannelControlCoordinator.Locked(a));
+        grant.Dispose();
+        using (var manual = CodexObservationGuard.BeginManual(a)) Check(manual.Blocked);
+        Check(CodexObservationGuard.TryObserve(a) == null);
+        ChannelControlCoordinator.ReplaceLocks([]);
+        using var relative = CodexObservationGuard.BeginRelative(alias);
+        using var busy = CodexObservationGuard.BeginMcp(a);
+        Check(!relative.Blocked && busy.Blocked && !ChannelControlCoordinator.Locked(a));
+    }
+
     internal static void Run()
     {
         Reject(() => CodexAppServerClient.VerifyConfig(JsonSerializer.SerializeToElement(Config(true))));
         SharingConflicts();
+        Ownership();
         var firstTarget = new CodexObservationGuard.Target("one", "first");
         var secondTarget = new CodexObservationGuard.Target("two", "second");
         using (var first = CodexObservationGuard.TryObserve(firstTarget) ?? throw new Exception("missing first lease"))

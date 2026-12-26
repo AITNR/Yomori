@@ -19,15 +19,18 @@ internal sealed record CodexTarget(string Channel, string Name, string Host, str
     }
 }
 
-internal sealed record CodexWindow(CodexTarget Target, string Exe, string Reference, string Label, long ListedAt)
+internal enum SkyScope { Preview, Window, SessionDesktop }
+
+internal sealed record CodexWindow(CodexTarget Target, string Exe, string Reference, string Label, long ListedAt, SkyScope Scope = SkyScope.Preview, bool Foreground = false)
 {
+    internal bool Controlled => Scope != SkyScope.Preview;
     // Agent references last 30 s. Leave room for capability checks and the capture gate.
     internal bool ReferenceExpired => Environment.TickCount64 - ListedAt >= 27_000;
     public override string ToString() => Label;
 }
 
-// An observe-only GPU slot, not an MCP subscription. Lives from local preview to end of consent.
-internal sealed class WindowGpuCapture : IDisposable
+// A private, explicitly scoped GPU slot, not an MCP subscription. Lives from local preview to end of consent.
+internal sealed partial class WindowGpuCapture : IDisposable
 {
     internal static readonly SemaphoreSlim Limit = new(8, 8);
     internal readonly CodexWindow Window;
@@ -81,7 +84,7 @@ internal sealed class WindowGpuCapture : IDisposable
             int w = checked(r[2].GetInt32() - r[0].GetInt32()), h = checked(r[3].GetInt32() - r[1].GetInt32());
             if (!DirectFrameLayout.SupportsSize(w, h)) continue;
             string state = item.GetProperty("foreground").GetBoolean() ? " · 前台" : "";
-            rows.Add(new(target, exe, reference, $"{rows.Count + 1}. {exe} · {w}×{h}{state}", listedAt));
+            rows.Add(new(target, exe, reference, $"{rows.Count + 1}. {exe} · {w}×{h}{state}", listedAt, Foreground: state.Length != 0));
         }
         return rows;
     }
@@ -96,7 +99,19 @@ internal sealed class WindowGpuCapture : IDisposable
             var capability = await QueryAsync(t, new McpCallFrame { Op = "window_v2_capabilities" }, ct).ConfigureAwait(false);
             if (capability.Data != "window_v2") throw new CodexFailure("请更新通道代理并重连。");
             if (window.ReferenceExpired) throw new CodexFailure("窗口列表已过期，请刷新后重新选窗。");
-            var info = await QueryAsync(t, new McpCallFrame { Op = "gpu_v2_info", Button = "observe", ProcessExe = window.Exe,
+            if (window.Controlled)
+            {
+                if (!window.Foreground || window.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase))
+                    throw SkyReceipt.Invalid();
+                var caps = await QueryAsync(t, new McpCallFrame { Op = "window_input_capabilities", Text = "sky_control_v1" }, ct).ConfigureAwait(false);
+                if (caps.Data != "sky_control_v1") throw new CodexFailure("通道代理不支持安全控制，请更新代理并重新连接。");
+            }
+            string access = window.Scope switch
+            {
+                SkyScope.Preview => "observe", SkyScope.Window => "sky-window-v1", SkyScope.SessionDesktop => "sky-desktop-v1",
+                _ => throw SkyReceipt.Invalid()
+            };
+            var info = await QueryAsync(t, new McpCallFrame { Op = "gpu_v2_info", Button = access, ProcessExe = window.Exe,
                 Text = window.Reference, Key = t.Luid.ToString(CultureInfo.InvariantCulture) }, ct).ConfigureAwait(false);
             FrameReplyValidation.CheckProbe(info, t.Luid, true, 0, 0);
             return new(window, info);
@@ -148,10 +163,11 @@ internal sealed class WindowGpuCapture : IDisposable
         _lastReadStarted = Environment.TickCount64;
         var layout = _slot.Layout;
         var reply = await QueryAsync(Window.Target, new McpCallFrame { Op = "gpu_v2_png", Key = _binding,
-            Button = "sky-video-v1", Text = video.Target, ProcessExe = Window.Exe, Width = layout.Width,
+            Button = Window.Controlled ? "" : "sky-video-v1", Text = video.Target, ProcessExe = Window.Exe, Width = layout.Width,
             Height = layout.Height }, ct).ConfigureAwait(false);
-        FrameReplyValidation.CheckCapture(reply, layout.Width, layout.Height, _last, _binding, false);
+        FrameReplyValidation.CheckCapture(reply, layout.Width, layout.Height, _last, Window.Controlled ? null : _binding, false);
         FrameReplyValidation.CheckAge(reply, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        if (Window.Controlled) await ConfirmAsync(reply, video.Target, null, null, ct).ConfigureAwait(false);
         video.WithVideoTexture(texture => { ct.ThrowIfCancellationRequested(); encode(texture, reply.CapturedAtMs); });
         ct.ThrowIfCancellationRequested();
         Window.Target.Verify();
@@ -160,7 +176,7 @@ internal sealed class WindowGpuCapture : IDisposable
     }
 
     // The owner serializes reads and waits for cancellation to settle before disposing the slot.
-    internal async Task<CodexFrame> ReadAsync(CancellationToken ct)
+    internal async Task<CodexFrame> ReadAsync(CancellationToken ct, string? lease = null, long? after = null)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         if (Expired) throw new CodexFailure("窗口预览已过期，请刷新窗口并重新预览。");
@@ -168,9 +184,11 @@ internal sealed class WindowGpuCapture : IDisposable
         var t = Window.Target;
         var layout = _slot.Layout;
         var reply = await QueryAsync(t, new McpCallFrame { Op = "gpu_v2_png", Key = _binding, Text = _slot.Target,
+            Button = lease ?? "", AfterInputSequence = after,
             ProcessExe = Window.Exe, Width = layout.Width, Height = layout.Height }, ct).ConfigureAwait(false);
-        FrameReplyValidation.CheckCapture(reply, layout.Width, layout.Height, _last, _binding, false);
+        FrameReplyValidation.CheckCapture(reply, layout.Width, layout.Height, _last, Window.Controlled ? null : _binding, false);
         FrameReplyValidation.CheckAge(reply, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        if (Window.Controlled) await ConfirmAsync(reply, _slot.Target, lease, after, ct).ConfigureAwait(false);
         var frame = CheckedImage(layout, width => _slot.Deliver(reply.FrameSeq, width), reply.CapturedAtMs);
         t.Verify();
         FrameReplyValidation.CheckAge(reply, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());

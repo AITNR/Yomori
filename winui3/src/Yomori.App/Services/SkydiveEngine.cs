@@ -219,17 +219,17 @@ internal sealed class SkydiveBackend : IDisposable
         return seen.Count == 3;
     }
 
-    internal async Task<byte[]> ExchangeAsync(SkydiveEngine engine, string sdp, string? task, CancellationToken ct, Action? authorize = null, bool voice = false)
+    internal async Task<byte[]> ExchangeAsync(SkydiveEngine engine, string sdp, string? task, CancellationToken ct, Action? authorize = null, bool voice = false, bool supervised = false)
     {
         if (engine.Workspace != _workspace) throw new CodexFailure("登录工作区已改变，请重新核对账号。", CodexIssue.Workspace);
         if ((voice && task == null) || !ValidMedia(sdp, answer: false, voice: voice)) throw Signaling();
         SkydiveEngine.Validate(engine.Model, engine.Effort);
-        if (task != null && (string.IsNullOrWhiteSpace(task) || task.Length > 1000 || authorize == null)) throw Signaling();
+        if (task != null && (string.IsNullOrWhiteSpace(task) || task.Length > (supervised ? 1500 : 1000) || authorize == null)) throw Signaling();
         object[] input = task == null ? [] : [new { type = "message", role = "user",
             content = new[] { new { type = "input_text", text = task } } }];
         var session = new { type = "skydive", model = engine.Model, frame_telemetry = true, input,
             computer = new { platform = "windows", reasoning_effort = engine.Effort,
-                keyboard = new { keys = new[] { "right" } }, previews = new[] { "label_text" } } };
+                keyboard = new { keys = supervised ? SkydiveCommands.AllowedKeys : new[] { "right" } }, previews = new[] { "label_text" } } };
         using var request = new HttpRequestMessage(HttpMethod.Post, Signal);
         request.Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(new { session, transport = new { type = "webrtc", dcid = 0, sdp, instant_connect = true } },
             new JsonSerializerOptions { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull }));

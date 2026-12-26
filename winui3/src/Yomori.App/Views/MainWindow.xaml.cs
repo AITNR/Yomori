@@ -3493,7 +3493,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (VM.CodexSessions.HeaderOwns)
+        if (VM.CodexSessions.HeaderOwns || _external != null)
         {
             CancelHeaderDrive("已手动停止 Drive。");
             e.Handled = true;

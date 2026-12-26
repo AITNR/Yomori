@@ -45,6 +45,22 @@ public sealed partial class SettingsPage
     private void InitializeSkydive()
     {
         SkyChannel.DisplayMemberPath = nameof(RdpChannel.DisplayName);
+        void SaveControl(bool external)
+        {
+            if (_skySync) return;
+            var next = SkyConfig.Copy();
+            if (external) next.ExternalEnabled = next.ControlEnabled && SkyExternalEnabled.IsOn;
+            else
+            {
+                next.ControlEnabled = SkyControlEnabled.IsOn;
+                if (!next.ControlEnabled) next.ExternalEnabled = false;
+            }
+            if (SkyIdle && SkySession.Preview == null) SaveSkyConfig(next);
+            SkySync(() => { SkyControlEnabled.IsOn = SkyConfig.ControlEnabled; SkyExternalEnabled.IsOn = SkyConfig.ExternalEnabled; });
+            UpdateSky();
+        }
+        SkyControlEnabled.Toggled += (_, _) => SaveControl(false);
+        SkyExternalEnabled.Toggled += (_, _) => SaveControl(true);
         SkyVoiceEnabled.Toggled += async (_, _) =>
         {
             if (_skySync || !_skyActive) return;
@@ -183,6 +199,7 @@ public sealed partial class SettingsPage
         await SkySession.Settled;
         if (!_skyActive || epoch != _skyEpoch) return;
         _skyChannels = VM.Config.Rdp.Channels.Where(c => c != null && RdpTargets.IsLocal(c.Host)).ToArray();
+        SkySync(() => { SkyControlEnabled.IsOn = SkyConfig.ControlEnabled; SkyExternalEnabled.IsOn = SkyConfig.ExternalEnabled; });
         SkySync(() => SkyVoiceEnabled.IsOn = SkyConfig.VoiceEnabled);
         _ = RefreshVoiceDevicesAsync();
         SkyRealtimeModel.Text = SkyConfig.RealtimeModel;
@@ -229,6 +246,10 @@ public sealed partial class SettingsPage
             SkyProfiles.SelectedItem = profile;
             SkyName.Text = profile?.Name ?? "";
             SkyExe.Text = profile?.ProcessExe ?? "";
+            SkyStrategy.SelectedItem = SkyStrategy.Items.OfType<ComboBoxItem>().FirstOrDefault(i => i.Tag as string == (profile?.Strategy ?? "auto"));
+            SkyHorizontal.Value = profile?.Horizontal ?? 100;
+            SkyVertical.Value = profile?.Vertical ?? 100;
+            SkyInvert.IsOn = profile?.Invert == true;
             string channel = profile?.ChannelId ?? hint ?? "";
             SkyChannel.SelectedItem = _skyChannels.FirstOrDefault(c => SameSkyChannel(c.Id, channel));
             SkyTask.Text = SkyCurrentTemplate;
@@ -259,9 +280,15 @@ public sealed partial class SettingsPage
         if (name.Length == 0 || SkyConfig.Profiles.Any(p => p.Id != _skyProfile?.Id && string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase)))
         { SkyEditStatus.Text = "请填写未使用的配置名称。"; return; }
         if (exe.Length != 0 && !SkydiveConfig.ValidExe(exe)) { SkyEditStatus.Text = "请填写进程名（如 game.exe），不要填写路径。"; return; }
+        if (SkyHorizontal.Value is not (>= 10 and <= 200) || SkyVertical.Value is not (>= 10 and <= 200))
+        { SkyEditStatus.Text = "灵敏度范围为 10% 至 200%。"; return; }
+        if (exe.Length == 0 && (SkyHorizontal.Value != 100 || SkyVertical.Value != 100 || SkyInvert.IsOn))
+        { SkyEditStatus.Text = "请为视角灵敏度指定应用进程。"; return; }
         var profile = (_skyProfile ?? new SkydiveProfile()) with
         {
             Name = name, ChannelId = channel.Id, ProcessExe = exe,
+            Strategy = (SkyStrategy.SelectedItem as ComboBoxItem)?.Tag as string ?? "auto",
+            Horizontal = (int)SkyHorizontal.Value, Vertical = (int)SkyVertical.Value, Invert = SkyInvert.IsOn,
             InstructionTemplate = template
         };
         var next = SkyConfig.Copy();

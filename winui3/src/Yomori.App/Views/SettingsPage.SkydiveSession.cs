@@ -142,6 +142,9 @@ public sealed partial class SettingsPage
         SkyLogout.IsEnabled = idle && _skyAccount != null;
         SkyCheck.IsEnabled = edit;
         SkySaveEngine.IsEnabled = SkyRealtimeModel.IsEnabled = SkyEffort.IsEnabled = edit;
+        SkyControlEnabled.IsEnabled = edit;
+        SkyExternalEnabled.IsEnabled = edit && SkyConfig.ControlEnabled;
+        SkyStrategy.IsEnabled = SkyHorizontal.IsEnabled = SkyVertical.IsEnabled = SkyInvert.IsEnabled = edit;
         SkyVoiceEnabled.IsEnabled = SkyMicrophone.IsEnabled = edit;
         SkyProfiles.IsEnabled = idle && SkyConfig.Profiles.Count > 0;
         SkyNew.IsEnabled = idle;

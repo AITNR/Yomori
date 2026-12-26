@@ -420,6 +420,8 @@ namespace Yomori.Services
                 lock (_gate)
                 {
                     _state = RdpClientStateMachine.Transition(_state, RdpClientEvent.NativeDisconnected);
+                    _gestureHeld.Clear();
+                    FinishManual(0, false, false);
                     _session = 0;
                     _skyDesktop = null;
                     SetFrameBuffer(Array.Empty<byte>());
@@ -963,6 +965,30 @@ namespace Yomori.Services
             return System.Text.Encoding.UTF8.GetString(buf, 0, len);
         }
 
+        internal CodexObservationGuard.Target? InputTarget { get; set; }
+        private CodexObservationGuard.Writer? _manualGesture;
+        private readonly HashSet<int> _gestureHeld = new();
+
+        private bool AdmitManual(bool release)
+        {
+            if (release || InputTarget is not { } target) return true;
+            _manualGesture ??= CodexObservationGuard.BeginManual(target);
+            if (!_manualGesture.Blocked && !_manualGesture.Token.IsCancellationRequested) return true;
+            FinishManual(0, false, false);
+            return false;
+        }
+
+        private void FinishManual(int key, bool down, bool accepted)
+        {
+            if (key != 0 && accepted)
+            {
+                if (down) _gestureHeld.Add(key); else _gestureHeld.Remove(key);
+            }
+            if (_gestureHeld.Count != 0) return;
+            _manualGesture?.Dispose();
+            _manualGesture = null;
+        }
+
         internal event Action? InputStarting;
         internal sealed record SkyDesktop(int Session, uint Width, uint Height);
         private SkyDesktop? _skyDesktop;
@@ -1004,7 +1030,11 @@ namespace Yomori.Services
             {
                 // Never swallow a release from a preceding manual gesture.
                 if (_skyOwner != null && flags is not (0x1000 or 0x2000 or 0x4000)) return false;
-                return CheckNativeEnqueue(RdpNativeInterop.ycn_rdp_send_mouse(_session, flags, x, y), _mouseEnqueue) == 0;
+                bool release = flags is 0x1000 or 0x2000 or 0x4000;
+                if (!AdmitManual(release)) return false;
+                bool ok = CheckNativeEnqueue(RdpNativeInterop.ycn_rdp_send_mouse(_session, flags, x, y), _mouseEnqueue) == 0;
+                FinishManual(-((int)flags & 0x7000), !release, ok);
+                return ok;
             }
         }
 
@@ -1018,8 +1048,11 @@ namespace Yomori.Services
             lock (_gate)
             {
                 if (_skyOwner != null && down) return -8;
-                return CheckNativeEnqueue(RdpNativeInterop.ycn_rdp_send_key(_session, down ? 1 : 0, extended ? 1 : 0, scancode),
+                if (!AdmitManual(!down)) return -8;
+                int rc = CheckNativeEnqueue(RdpNativeInterop.ycn_rdp_send_key(_session, down ? 1 : 0, extended ? 1 : 0, scancode),
                     down ? _keyDownEnqueue : _keyUpEnqueue);
+                FinishManual(scancode + (extended ? 65536 : 0), down, rc == 0);
+                return rc;
             }
         }
 
@@ -1041,6 +1074,7 @@ namespace Yomori.Services
         {
             lock (_gate)
             {
+                if (InputTarget is { } target && CodexObservationGuard.InControl(target)) return false;
                 if (_skyOwner != null) { InputStarting?.Invoke(); return false; }
                 return _session > 0 && CheckNativeEnqueue(RdpNativeInterop.ycn_rdp_send_keyboard_sync(_session, state.ToWireFlags()), _syncEnqueue) == 0;
             }

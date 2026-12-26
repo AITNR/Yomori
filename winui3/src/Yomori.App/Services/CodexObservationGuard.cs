@@ -1,6 +1,29 @@
 namespace Yomori.Services;
 
-// Preview yields to writers. Only a promoted, supervised test excludes competing writes.
+// Lock state and ownership share one gate: no gap between checking an alias and registering a writer.
+internal static class ChannelControlCoordinator
+{
+    internal enum Owner { Dispatch, Mcp, Manual, Relative }
+    internal static readonly object Gate = new();
+    private static CodexObservationGuard.Target[] _locked = [];
+
+    internal static void ReplaceLocks(IEnumerable<CodexObservationGuard.Target> targets)
+    {
+        var snapshot = targets.ToArray();
+        lock (Gate)
+        {
+            _locked = snapshot;
+            CodexObservationGuard.RevokeLocked();
+        }
+    }
+
+    internal static bool Locked(CodexObservationGuard.Target target)
+    {
+        lock (Gate) return _locked.Any(target.Matches);
+    }
+}
+
+// A revoked grant retains ownership until all in-flight work has drained.
 internal sealed class CodexObservationGuard : IDisposable
 {
     internal readonly record struct Target(string Id, string LocalAccount, int? LocalSession = null, object? Server = null)
@@ -12,7 +35,7 @@ internal sealed class CodexObservationGuard : IDisposable
             (LocalAccount.Length != 0 && string.Equals(LocalAccount, other.LocalAccount, StringComparison.OrdinalIgnoreCase));
     }
 
-    private static readonly object Gate = new();
+    private static object Gate => ChannelControlCoordinator.Gate;
     private static readonly HashSet<Writer> Writers = new();
     private static CodexObservationGuard? _reading;
     private static Target? _unconfirmed;
@@ -35,12 +58,12 @@ internal sealed class CodexObservationGuard : IDisposable
     private readonly Target _target;
     private readonly CancellationTokenSource _revoked = new();
     private bool _controlling;
-    internal const string BusyReason = "目标正在进行 Skydive 键鼠实测或等待输入回执，请停止并核实后重试。";
+    internal const string BusyReason = "本通道禁止全部控制输入、已有控制者或正在等待释放回执。请先核实通道状态。";
     internal bool TryControl()
     {
         lock (Gate)
         {
-            if (_unknownLocal || _unconfirmed != null || !ReferenceEquals(this, _reading) || Token.IsCancellationRequested || _controlling ||
+            if (ChannelControlCoordinator.Locked(_target) || _unknownLocal || _unconfirmed != null || !ReferenceEquals(this, _reading) || Token.IsCancellationRequested || _controlling ||
                 Writers.Any(w => w.Targets.Any(_target.Matches))) return false;
             return _controlling = true;
         }
@@ -48,7 +71,7 @@ internal sealed class CodexObservationGuard : IDisposable
 
     internal static bool InControl(Target target)
     {
-        lock (Gate) return PendingMatches(target) || _reading is { _controlling: true } r && r._target.Matches(target);
+        lock (Gate) return ChannelControlCoordinator.Locked(target) || PendingMatches(target) || _reading is { _controlling: true } r && r._target.Matches(target);
     }
     private CodexObservationGuard(Target target) => _target = target;
     internal CancellationToken Token => _revoked.Token;
@@ -58,37 +81,72 @@ internal sealed class CodexObservationGuard : IDisposable
     {
         lock (Gate)
         {
-            if (_reading != null || Writers.Any(w => w.Targets.Any(target.Matches))) return null;
+            if (ChannelControlCoordinator.Locked(target) || _reading != null || Writers.Any(w => w.Targets.Any(target.Matches))) return null;
             return _reading = new(target);
         }
     }
 
-    internal sealed class Writer(Target[] targets, HashSet<string> denied) : IDisposable
+    internal static void RevokeLocked()
+    {
+        lock (Gate)
+        {
+            if (_reading is { } reader && ChannelControlCoordinator.Locked(reader._target)) reader.Revoke();
+            foreach (var writer in Writers)
+                if (writer.Targets.Any(ChannelControlCoordinator.Locked)) writer.Revoke();
+        }
+    }
+
+    internal sealed class Writer(Target[] targets, HashSet<string> denied, ChannelControlCoordinator.Owner owner) : IDisposable
     {
         internal readonly Target[] Targets = targets;
+        internal readonly ChannelControlCoordinator.Owner Owner = owner;
+        private readonly CancellationTokenSource _stop = new();
+        internal CancellationToken Token => _stop.Token;
+        internal void Revoke() => _ = _stop.CancelAsync();
         internal bool Blocked => denied.Count != 0;
-        internal bool Allows(string id) => !denied.Contains(id);
+        internal bool Allows(string id) => !denied.Contains(id) && Targets.Any(t =>
+            string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase) && !ChannelControlCoordinator.Locked(t));
         public void Dispose() { lock (Gate) Writers.Remove(this); }
     }
 
-    internal static Writer BeginWrite(params Target[] targets) => Register(false, targets);
-    internal static Writer BeginManual(Target target) => Register(true, [target]);
+    internal static Writer BeginWrite(params Target[] targets) => Register(ChannelControlCoordinator.Owner.Dispatch, targets);
+    internal static Writer BeginMcp(Target target) => Register(ChannelControlCoordinator.Owner.Mcp, [target]);
+    internal static Writer BeginRelative(Target target) => Register(ChannelControlCoordinator.Owner.Relative, [target]);
+    internal static Writer BeginManual(Target target) => Register(ChannelControlCoordinator.Owner.Manual, [target]);
 
-    private static Writer Register(bool manual, Target[] targets)
+    private static Writer Register(ChannelControlCoordinator.Owner owner, Target[] targets)
     {
         lock (Gate)
         {
             var denied = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var t in targets.Where(PendingMatches)) denied.Add(t.Id);
+            var manual = owner is ChannelControlCoordinator.Owner.Manual or ChannelControlCoordinator.Owner.Relative;
+            var admittedTargets = new List<Target>();
+            foreach (var t in targets)
+            {
+                if (ChannelControlCoordinator.Locked(t) || PendingMatches(t) || admittedTargets.Any(t.Matches))
+                { denied.Add(t.Id); continue; }
+                foreach (var writer in Writers)
+                {
+                    // Planning and dispatch re-enter for the same channel, not a second alias.
+                    if (!writer.Targets.Any(t.Matches)) continue;
+                    if (owner == writer.Owner && (owner is ChannelControlCoordinator.Owner.Dispatch or ChannelControlCoordinator.Owner.Manual) &&
+                        writer.Targets.Any(other => string.Equals(other.Id, t.Id, StringComparison.OrdinalIgnoreCase))) continue;
+                    if (owner == ChannelControlCoordinator.Owner.Manual && writer.Owner == ChannelControlCoordinator.Owner.Relative &&
+                        writer.Targets.Any(other => other.Id == t.Id)) continue; // keyboard while F9 owns the mouse
+                    if (manual && writer.Owner == ChannelControlCoordinator.Owner.Mcp) writer.Revoke();
+                    denied.Add(t.Id);
+                }
+                if (!denied.Contains(t.Id)) admittedTargets.Add(t);
+            }
             if (_reading is { } reader && targets.Any(reader._target.Matches))
             {
                 if (reader._controlling)
                     foreach (var t in targets.Where(reader._target.Matches)) denied.Add(t.Id);
                 if (!reader._controlling || manual) reader.Revoke();
             }
-            var writer = new Writer(targets.Where(t => !denied.Contains(t.Id)).ToArray(), denied);
-            Writers.Add(writer);
-            return writer;
+            var admitted = new Writer(targets.Where(t => !denied.Contains(t.Id)).ToArray(), denied, owner);
+            Writers.Add(admitted);
+            return admitted;
         }
     }
 

@@ -858,7 +858,7 @@ public sealed partial class AgentSessionServer : IDisposable
                 // gate and reply registration until the read settles. Never deliver a revoked frame.
                 if (drainObservation)
                 {
-                    if (!(call.Op == "gpu_v2_png" || (call.Op == "gpu_v2_info" && call.Button == "observe") ||
+                    if (!(call.Op == "gpu_v2_png" || (call.Op == "gpu_v2_info" && call.Button is "observe" or "sky-window-v1" or "sky-desktop-v1") ||
                         (call.Op == "gpu_video_info" && call.Button == "observe" && call.Text.Length == 32 &&
                          !string.IsNullOrEmpty(call.ProcessExe) && call.WindowInput == null && call.AfterInputSequence == null && validateReply != null) ||
                         (call.Op == "sky_window_check_v1" && call.Button == "probe" && call.ProcessExe?.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase) == true)))
@@ -1042,6 +1042,21 @@ public sealed partial class AgentSessionServer : IDisposable
                         return Reject("agent-server.move-receipt-invalid", "移动回执不完整，不能关联后续帧；不要重放", uncertain: true);
                 }
             }
+            if (action == "sky_step" && reply.Ok && StillCurrent())
+            {
+                var fields = InputDetails(reply.Data);
+                JsonElement Get(string key) => fields != null && fields.TryGetValue(key, out var v) ? v : default;
+                long Read(string key) => Get(key) is { ValueKind: JsonValueKind.Number } n && n.TryGetInt64(out var v) ? v : -1;
+                var sequence = Read("input_sequence");
+                var ticks = Read("released_at_100ns");
+                if (sequence <= session.LastInputSequence || ticks <= 0 || Read("held") != 0 ||
+                    Get("clock").ValueKind != JsonValueKind.String || Get("clock").GetString() != "qpc_100ns" ||
+                    Get("dispatched").ValueKind != JsonValueKind.True || call.WindowInput?.Binding != session.V2Binding)
+                    return Reject("agent-server.sky-receipt-invalid", "输入回执不完整，不可重放。", uncertain: true);
+                session.LastInputSequence = sequence;
+                session.LastRelease = new(sequence, ticks, call.WindowInput?.LeaseId, call.WindowInput?.Binding, epoch);
+                session.LastMove = null;
+            }
             var missingLease = call.WindowInput?.Action == "acquire" && reply.Ok && string.IsNullOrWhiteSpace(reply.Data);
             var release = action == "click" && reply.Ok ? ValidateClick(call, reply.Data, epoch) : null;
             var missingClick = action == "click" && reply.Ok && (release == null || release.Sequence <= session.LastInputSequence);
@@ -1051,7 +1066,7 @@ public sealed partial class AgentSessionServer : IDisposable
                 session.LastRelease = release;
                 session.LastMove = null;
             }
-            if (reply.Ok && action is "close" or "acquire") session.LastMove = session.LastRelease = null;
+            if (reply.Ok && action is "close" or "acquire" or "sky_end") session.LastMove = session.LastRelease = null;
             if (action == "click" && reply.Error is "WINDOW_RELEASE_UNCERTAIN" or "WINDOW_CLICK_UNCERTAIN" or "WINDOW_CLICK_INTERRUPTED")
             {
                 session.LastRelease = null;

@@ -1307,6 +1307,12 @@ def test_plan_header_and_flyout() -> None:
             "window picker stays flat, settings own templates and model")
     require("ReadCatalogAsync" not in drive and "DriveRestriction(" in drive and "DriveSession.CanDrive" in drive,
             "picker must not require a model catalog and must reject unpaired input")
+    require('SkyScope.SessionDesktop' in drive and 'window.Controlled' in drive and 'ExternalCurrent' in drive
+            and 'SkyControlEnabled' in settings_xml and 'SkyExternalEnabled' in settings_xml
+            and 'new SkyRunControl(external == null ? _driveDevice?.Id : null)' in drive,
+            "supervised desktop must be opt-in; Agent cannot inherit the microphone")
+    require('_pausedLocally = true; control.Pause()' in drive and '_pausedLocally = false; control.Resume()' in drive,
+            "local pause must not authorize an external resume")
     choose_drive = method_code(drive, "AddSkydiveChoice")
     require_in_order(choose_drive, "CurrentChannelFlyout.Hide()", "generation != _channelFlyoutGeneration",
                      "SetDriveHeader(true)", where="Skydive switches in place")

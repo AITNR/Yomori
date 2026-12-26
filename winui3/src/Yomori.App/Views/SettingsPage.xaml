@@ -585,6 +585,10 @@
                                         <ComboBoxItem Content="低" Tag="low"/><ComboBoxItem Content="中" Tag="medium"/><ComboBoxItem Content="高" Tag="high"/>
                                     </ComboBox>
                                 </Grid>
+                                <ToggleSwitch x:Name="SkyControlEnabled" Header="允许选择普通窗口或整个副会话桌面" />
+                                <TextBlock Text="默认关闭。仅本机单独副会话；整屏可能包含通知。每轮在顶部预览并确认后才发送画面和操作，只控制所选前台应用。F8 急停。" TextWrapping="Wrap" FontSize="12" />
+                                <ToggleSwitch x:Name="SkyExternalEnabled" Header="允许外部 Agent 通过 MCP 请求 Skydive" />
+                                <TextBlock Text="需先启用普通目标、本机 MCP 并配置请求头令牌。外部任务仍需本机确认，不开放麦克风。" TextWrapping="Wrap" FontSize="12" />
                                 <ToggleSwitch x:Name="SkyVoiceEnabled" Header="允许在 Skydive 运行中使用麦克风" />
                                 <TextBlock Text="默认关闭。打开后可在运行中开关麦克风；关闭时仍可在开始前点亮图标，仅为本轮启用。授权并开始后，点亮麦克风才会实时发送声音，单次最长 15 秒。不会保存录音；已发送的声音无法撤回。连接测试不开麦。" TextWrapping="Wrap" FontSize="12" />
                                 <ComboBox x:Name="SkyMicrophone" Header="主控麦克风" PlaceholderText="请选择录音设备" HorizontalAlignment="Stretch" Visibility="Collapsed" />
@@ -622,6 +626,18 @@
                                         <ComboBox x:Name="SkyChannel" Grid.Column="1" Header="所属通道" PlaceholderText="选择本机通道" HorizontalAlignment="Stretch" />
                                         <TextBox x:Name="SkyExe" Grid.Row="1" Grid.ColumnSpan="2" Header="限定进程（可选）" PlaceholderText="WindowInputProbe.exe" MaxLength="255" />
                                     </Grid>
+                                    <ComboBox x:Name="SkyStrategy" Header="输入策略" HorizontalAlignment="Stretch">
+                                        <ComboBoxItem Content="自动混合：菜单与视角" Tag="auto" />
+                                        <ComboBoxItem Content="仅绝对位置" Tag="absolute" />
+                                        <ComboBoxItem Content="仅相对视角" Tag="relative" />
+                                    </ComboBox>
+                                    <Grid ColumnSpacing="12">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                        <NumberBox x:Name="SkyHorizontal" Header="水平灵敏度 (%)" Minimum="10" Maximum="200" Value="100" />
+                                        <NumberBox x:Name="SkyVertical" Grid.Column="1" Header="垂直灵敏度 (%)" Minimum="10" Maximum="200" Value="100" />
+                                    </Grid>
+                                    <ToggleSwitch x:Name="SkyInvert" Header="反转垂直视角" />
+                                    <TextBlock Text="只影响指定进程的相对位移。不能确认视角时停止，不会把点击变成转向。" TextWrapping="Wrap" FontSize="12" />
                                     <TextBox x:Name="SkyTask" Header="文字指令" PlaceholderText="例如：只完成测试窗中央提示的第一步，然后停止。" MaxLength="1000" AcceptsReturn="True" MinHeight="64" MaxHeight="150" TextWrapping="Wrap" />
                                     <TextBlock Text="保存后指令写入本机，请勿填写敏感信息。可在悬浮岛直接输入临时指令或使用语音。每次仍需手动选窗、预览并授权。" TextWrapping="Wrap" FontSize="12" />
                                     <StackPanel Orientation="Horizontal" Spacing="8">
@@ -638,7 +654,7 @@
                         <TextBlock x:Name="SkyWindowHeading" Text="本地预览与固定键鼠自检" Style="{StaticResource YomoriSectionEyebrowStyle}" />
                         <Border Style="{StaticResource YomoriCardStyle}" Padding="16,12">
                             <StackPanel Spacing="10">
-                                <TextBlock Text="此处不连接模型。实时控制请在隔离副会话启动 WindowInputProbe.exe --drive，再从顶部 Skydive 选窗。普通应用仅可本地预览。" TextWrapping="Wrap" />
+                                <TextBlock Text="此处只做本地预览与测试窗自检。实时控制请从顶部 Skydive 选择目标；专用测试需启动同构建 WindowInputProbe.exe --drive。" TextWrapping="Wrap" />
                                 <TextBlock x:Name="SkyReady" TextWrapping="Wrap" />
                                 <Grid ColumnSpacing="8">
                                     <Grid.ColumnDefinitions>

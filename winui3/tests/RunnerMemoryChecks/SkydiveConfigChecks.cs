@@ -11,6 +11,11 @@ internal static class SkydiveConfigChecks
 
     private static void CheckLegacyKeys(ConfigManager manager, string path)
     {
+        var locked = JsonSerializer.Deserialize<RdpChannel>("""{"input_locked":true}""")!;
+        Check(locked.InputLocked && !locked.AllInputLocked, "Manual lock promoted to all-input lock");
+        locked.AllInputLocked = true;
+        locked.InputLocked = false;
+        Check(JsonSerializer.Deserialize<RdpChannel>(JsonSerializer.Serialize(locked.Clone())) is { AllInputLocked: true, InputLocked: false }, "Independent lock lost");
         string legacy = """{"skydrive":{"default_engine":"old/low","default_model":"vision","profiles":[{"name":"one","channel_id":"a","instruction_template":"menu","engine_override":"x/high","model_override":"other"},{"name":"two","channel_id":"b"}]}}"""[1..^1];
         string current = """{"skydive":{"default_engine":"new/low"}}"""[1..^1];
         foreach (var (fields, useLegacy) in new[] {
@@ -28,6 +33,8 @@ internal static class SkydiveConfigChecks
                 "Only the canonical section may be saved");
             foreach (var sky in new[] { loaded.Skydive, imported.Skydive, manager.LoadExisting().Skydive })
             {
+                Check(!sky.ControlEnabled && !sky.ExternalEnabled && !sky.Copy().ExternalEnabled, "Legacy configuration enabled AI control");
+                Check(sky.Profiles.All(p => p.Strategy == "auto" && p.Horizontal == 100 && p.Vertical == 100 && !p.Invert), "Legacy sensitivity");
                 Check(sky.PreferredMode == SkydiveConfig.Subscription, "Legacy engine hints must not force native mode");
                 Check(sky.DefaultEngine == (useLegacy ? "old/low" : "new/low"), "Section precedence depends on order");
                 Check(sky.Profiles.Count == (useLegacy ? 2 : 0), "Profile sections were combined or lost");

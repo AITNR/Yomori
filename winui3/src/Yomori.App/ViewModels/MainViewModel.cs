@@ -186,6 +186,7 @@ public sealed partial class MainViewModel : ObservableObject
         MstscaxVisibilityGate.Resumed += ResumeAllMstscaxHosts;
 
         Config = _configManager.LoadForStartup(initializationCompleted);
+        RefreshControlLocks();
         try
         {
             if (!ScriptTaskIdentity.Migrate(Config.Tasks, [], null,
@@ -1859,6 +1860,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// </summary>
     private void HookRdpForAutoSave()
     {
+        RefreshControlLocks();
         if (!_autoSaveEnabled)
         {
             return;
@@ -1912,7 +1914,12 @@ public sealed partial class MainViewModel : ObservableObject
         ScheduleAutoSave();
     }
 
-    private void OnNestedConfigChangedForAutoSave(object? sender, PropertyChangedEventArgs e) => ScheduleAutoSave();
+    private void OnNestedConfigChangedForAutoSave(object? sender, PropertyChangedEventArgs e)
+    {
+        if (sender is RdpChannel && e.PropertyName is nameof(RdpChannel.Host) or nameof(RdpChannel.User) or nameof(RdpChannel.Id))
+            RefreshControlLocks();
+        ScheduleAutoSave();
+    }
 
     /// <summary>设置页直接绑到 <see cref="AppConfig"/> 的那些字段（关机 / 退出 / 自启 / 主题 / 更新…）。</summary>
     private void OnConfigChangedForAutoSave(object? sender, PropertyChangedEventArgs e) => ScheduleAutoSave();
@@ -5977,7 +5984,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         if (string.IsNullOrWhiteSpace(id) || !IsSurfacePoppedOut(id) || !CanActivateWindow(id)) return null;
         var channel = Config.Rdp.Channels.FirstOrDefault(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase));
-        if (channel is null || channel.InputLocked || _agentSessions.IsBusyForDailyPlan(channel)) return null;
+        if (channel is null || AllInputLocked(channel.Id) || channel.InputLocked || _agentSessions.IsBusyForDailyPlan(channel)) return null;
         var generation = _agentSessions.TryGetServer(channel)?.CurrentGeneration;
         return generation is null ? null : (channel.Host, channel.User, generation);
     }
@@ -6127,7 +6134,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// </summary>
     /// <summary>这条通道的 mstscax 画面是否已锁定本机输入。</summary>
     public bool IsMstscaxInputLocked(string? channelId)
-        => SurfaceChannelPreference(channelId)?.InputLocked == true
+        => AllInputLocked(channelId) || SurfaceChannelPreference(channelId)?.InputLocked == true
            || (_channelMstscax.TryGetValue(channelId ?? string.Empty, out var surface)
                && !surface.InputEnabled
                && !IsMstscaxLayoutLocked(channelId));
@@ -6183,7 +6190,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         var manual = manualLocked ?? SurfaceChannelPreference(key)?.InputLocked == true;
-        var locked = !_mstscaxFullScreenInput.ContainsKey(key) && (manual || IsMstscaxLayoutLocked(key));
+        var locked = AllInputLocked(key) || (!_mstscaxFullScreenInput.ContainsKey(key) && (manual || IsMstscaxLayoutLocked(key)));
         return surface.SetInputEnabled(!locked, AppendLog) ? locked : null;
     }
 
@@ -6244,6 +6251,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// </summary>
     public bool? SetMstscaxInputLocked(string? channelId, bool locked)
     {
+        if (AllInputLocked(channelId)) return true;
         var key = channelId ?? string.Empty;
         if (!_channelMstscax.TryGetValue(key, out var surface) || surface.HostHwnd == IntPtr.Zero)
         {
@@ -6620,7 +6628,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// 没有内嵌连接时恒为 false —— 没画面就没得锁。
     /// </summary>
     public bool IsSurfaceInputLocked(string? channelId)
-        => (_embeds.TryGetValue(channelId ?? string.Empty, out var conn) && conn.InputLocked)
+        => AllInputLocked(channelId) || (_embeds.TryGetValue(channelId ?? string.Empty, out var conn) && conn.InputLocked)
            || SurfaceChannelPreference(channelId)?.InputLocked == true;
 
     /// <summary>这条通道的内嵌画面是否被本机静音（远端仍在出声，只是本机不放）。</summary>
@@ -6634,6 +6642,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// </summary>
     public bool SetSurfaceInputLocked(string? channelId, bool locked)
     {
+        if (AllInputLocked(channelId)) return true;
         var key = channelId ?? string.Empty;
         if (!_embeds.TryGetValue(key, out var conn) || conn.Client is null)
         {
@@ -7012,6 +7021,7 @@ public sealed partial class MainViewModel : ObservableObject
         // 引用存在 conn 上，释放时用同一批委托实例解绑。
         var connectAt = Stopwatch.GetTimestamp();
         var client = new RdpEmbeddedClient { DiagnosticChannelId = key };
+        client.InputTarget = new CodexObservationGuard.Target(key, RdpTargets.IsLocal(normalized) ? BareUserName(conn.User) : "");
         var useDirectGpu = RdpTargets.IsLocal(normalized)
             && (IsDirectGpuMode || Array.Exists(Environment.GetCommandLineArgs(), a =>
                 string.Equals(a, "--enable-direct-gpu", StringComparison.OrdinalIgnoreCase)));
@@ -8799,6 +8809,15 @@ public sealed partial class MainViewModel : ObservableObject
                 await FinishStartupOnUiAsync(session, CodexObservationGuard.BusyReason, commandId);
                 return;
             }
+            // Keep the script's writer beyond the preflight stack until RunBatch settles this channel.
+            var owner = BeforeChannelWork([channel]);
+            if (owner.Blocked || session.CompletionReported || session.InputOwner != null)
+            {
+                owner.Dispose();
+                await FinishStartupOnUiAsync(session, CodexObservationGuard.BusyReason, commandId);
+                return;
+            }
+            session.InputOwner = owner;
             if (calendar is not null) calendar.MayHaveSent = true; // exception/unknown result: do not resend
             if (session.StopBeforeCommand) { await FinishStartupOnUiAsync(session, "已停止", command.Id); return; }
             var sent = (calendarGeneration ?? stallGeneration) is { } dispatchGeneration

@@ -149,6 +149,70 @@ internal static class SkydiveChecks
         Console.WriteLine("PASS Skydive 400/422: bounded diagnostics, parameter conflicts, redaction, timeout, cancellation and single POST");
     }
 
+    private static void AgentLifecycle()
+    {
+        string client = Guid.NewGuid().ToString("N"), id = Guid.NewGuid().ToString("N"), target = Guid.NewGuid().ToString("N");
+        var start = JsonSerializer.SerializeToElement(new { action = "start", channel = "a", target, scope = "window", strategy = "auto", request = id, text = Sentinel });
+        Require(SkyAgentRequest.Parse(start, client) is { Action: "start" } && SkyAgentRequest.Parse(start, null) == null);
+        Require(SkyAgentRequest.Parse(JsonSerializer.SerializeToElement(new { action = "targets", voice = true }), client) == null);
+        Require(SkyAgentRequest.Parse(JsonSerializer.SerializeToElement(new { action = "resume", operation = id, target }), client) == null);
+        using var duplicate = JsonDocument.Parse("""{"action":"status","action":"targets"}""");
+        Require(SkyAgentRequest.Parse(duplicate.RootElement, client) == null);
+        var progress = new SkyAgentProgress(client, id, 1);
+        Require(progress.Replay(client, id) && !progress.Replay(target, id) && !progress.BelongsTo(target, progress.Id));
+        Require(progress.BelongsTo(client, progress.Id) && progress.Fresh(15000) && !progress.Touch(15001));
+        var control = new SkyRunControl(null) { InstructionStatus = progress.Instruction };
+        using var source = new CancellationTokenSource();
+        control.Attach(source);
+        Require(!progress.Queue(control, target, Sentinel));
+        control.Ready(); progress.Update("running");
+        Require(progress.Queue(control, target, Sentinel) && !progress.Queue(control, target, Sentinel));
+        control.Pause(); progress.Update("paused");
+        Require(control.TakeInstruction() == null && !progress.Queue(control, id, Sentinel));
+        progress.Finish("cancelled", 15002);
+        string snapshot = JsonSerializer.Serialize(progress.Snapshot());
+        progress.Finish("ended_unverified", 15003); progress.Update("running", 2);
+        Require(progress.Terminal && snapshot == JsonSerializer.Serialize(progress.Snapshot()) && !snapshot.Contains(Sentinel));
+    }
+
+    private static void Hybrid()
+    {
+        var policy = new InputPolicy("auto", 150, 80, true);
+        byte[] pattern = Enumerable.Range(0, 256).Select(i => (byte)((i * 137 + i * i) % 251)).ToArray();
+        byte[] shifted = [.. pattern.Skip(1), (byte)0];
+        Require(CameraFeedback.Consistent(pattern, shifted, 60, 0));
+        Require(!CameraFeedback.Consistent(pattern, shifted, -60, 0) && !CameraFeedback.Consistent(pattern, pattern, 60, 0));
+        byte[] vertical = [.. pattern.Skip(16), .. new byte[16]];
+        Require(CameraFeedback.Consistent(pattern, vertical, 0, 40) && !CameraFeedback.Consistent(pattern, vertical, 0, -40));
+        var pinned = new InputModeResolver(new("absolute"));
+        pinned.Sample(10, "relative"); pinned.Sample(11, "relative"); Require(!pinned.Stable);
+        pinned.Sample(12, "absolute"); pinned.Sample(13, "absolute"); Require(pinned.Stable);
+        pinned.Reset(); Require(!pinned.Stable);
+        var mode = new InputModeResolver(policy);
+        var commands = new SkydiveCommands();
+        ControlAction? Read(string body) => commands.Interpret(new("id", System.Text.Json.Nodes.JsonNode.Parse(body)!.AsObject(),
+            Environment.TickCount64), "123456", mode, policy, 10, 1280, 720, 1920, 1080);
+        void Deny(string body)
+        {
+            try { Read(body); } catch (CodexFailure) { return; }
+            throw new InvalidOperationException("Unverified input");
+        }
+        const string menu = """{"type":"label","text":"123456 menu"}""";
+        const string camera = """{"type":"label","text":"123456 camera"}""";
+        const string click = """{"type":"click","x":640,"y":360}""";
+        mode.Sample(1, "absolute"); Deny(menu);
+        mode.Sample(2, "absolute"); Deny(camera); Read(menu);
+        Require(Read(click) is { Kind: "click", X: 960, Y: 540 }); Deny(click);
+        Read(menu); Deny("""{"type":"press","key":"alt+tab"}""");
+        Read(menu); var epoch = mode.Epoch;
+        mode.Sample(3, "relative"); Require(!mode.Stable && epoch != mode.Epoch);
+        mode.Sample(4, "relative"); Deny(click); Read(camera); Deny(click);
+        Read(camera); Require(Read("""{"type":"move_relative","dx":20,"dy":10}""") is { X: 30, Y: -8 });
+        mode.Sample(5, "unknown"); Deny(camera);
+        mode.Sample(6, "absolute"); Require(!mode.Stable);
+        mode.Sample(7, "absolute"); Read(menu); Deny("""{"type":"click","x":1280,"y":0}""");
+    }
+
     private static void Commands()
     {
         static void Deny(Action test)
@@ -312,6 +376,8 @@ internal static class SkydiveChecks
         Console.WriteLine("PASS Skydive SDP: inactive Opus only, no audio source, reject live or ambiguous directions");
         await VoiceChecks();
         Commands();
+        Hybrid();
+        AgentLifecycle();
         var engine = new SkydiveEngine("workspace", "sd-fast", "low");
         Task<byte[]> Call() => backend.ExchangeAsync(engine, Sdp, null, default);
         await Reject(() => backend.ExchangeAsync(engine with { Workspace = "other" }, Sdp, null, default), CodexIssue.Workspace);
