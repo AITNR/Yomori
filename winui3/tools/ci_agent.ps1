@@ -1,0 +1,67 @@
+# Keep all agent Cargo invocations ordered; never race tests and release in the same target directory.
+$ErrorActionPreference = 'Stop'
+$manifest = 'winui3/agent-rs/Cargo.toml'
+
+function Test-AgentSuite([string]$Filter, [switch]$Exact, [int]$Expected = 0) {
+    $options = @()
+    if ($Exact) { $options = @('--', '--exact') }
+    Write-Host "cargo test: $Filter"
+    $output = $null
+    cargo test --locked --manifest-path $manifest --lib $Filter @options | Tee-Object -Variable output | Out-Host
+    $result = if ($Expected -gt 0) { "test result: ok\. $Expected passed;" } else { 'test result: ok\. [1-9][0-9]* passed' }
+    if ($LASTEXITCODE -ne 0 -or -not ($output -match $result)) {
+        throw "Rust 会话代理测试失败或未命中预期用例：$Filter"
+    }
+    return $output
+}
+
+foreach ($filter in @(
+    'stall::tests', 'proc::stall_job::tests',
+    'window_capture::tests', 'window_capture::video::tests', 'window_capture::video::publisher::tests',
+    'window_capture::video::foreground::tests', 'window_capture::activation::tests',
+    'window_capture::selection::destruction_retires_even_reused_handles',
+    'window_input::tests::foreground_retires_fences_but_stop_and_disconnect_also_revoke_video',
+    'desktop::tests::releasing_input_reports_failure_and_still_attempts_every_release',
+    'window_capture::gpu::pending_frame_keeps_source_until_confirmation_deadline',
+    'wgc_capture::export::clock::tests', 'wgc_capture::export::slot::tests', 'window_input::tests',
+    'proto::tests::window_mcp_wire_contract', 'gpu_direct_capture::tests::', 'wgc_capture::tests::',
+    'log::tests::', 'logtail::tests::', 'winfs::tests::', 'proc::tests::', 'integrity::tests::',
+    'stats::tests::', 'monitor::tests::', 'wts::tests::', 'desktop::tests::', 'gui_replay::tests::',
+    'shot::tests::', 'session::tests::', 'runner::tests::log_pump_', 'runner::tests::process_poll_'
+)) {
+    Test-AgentSuite $filter | Out-Null
+}
+Test-AgentSuite 'wgc_capture::export::measured_span_preserves_result_and_reports_failure_cost' -Expected 1 | Out-Null
+foreach ($case in @('recovery::stale_pid_and_child_are_both_vetoes', 'runner::missing_entry_is_not_access_denied_or_a_successful_task')) {
+    Test-AgentSuite $case -Exact -Expected 1 | Out-Null
+}
+
+$compatSuites = @{
+    'proto::tests::' = @(
+        'hello_does_not_advertise_mas_capability',
+        'legacy_mas_frames_are_recognized_for_wire_compatibility_only'
+    )
+    'task::tests::' = @(
+        'each_non_empty_legacy_mas_field_rejects_enabled_task_without_logging_payload',
+        'legacy_mas_guard_rejects_non_string_non_empty_values',
+        'empty_legacy_mas_fields_do_not_reject_normal_script',
+        'whitespace_only_legacy_mas_fields_remain_non_empty',
+        'enabled_legacy_mas_task_rejects_whole_batch',
+        'disabled_legacy_mas_task_does_not_block_normal_script_in_same_batch',
+        'legacy_mas_guard_uses_compat_fields_not_script_path_or_task_name',
+        'finish_task_is_always_effective_and_rejects_legacy_mas_fields',
+        'legacy_mas_command_payload_shape_is_detected_after_frame_parse'
+    )
+}
+foreach ($suite in $compatSuites.Keys) {
+    $output = Test-AgentSuite $suite
+    foreach ($name in $compatSuites[$suite]) {
+        if (-not ($output -match [regex]::Escape("${suite}${name} ... ok"))) {
+            throw "Rust 兼容握手/旧任务拒绝回归未命中用例：${suite}${name}"
+        }
+    }
+}
+
+Write-Host '构建 Rust 会话代理'
+cargo build --locked --release --manifest-path $manifest
+if ($LASTEXITCODE -ne 0) { throw 'Rust 代理构建失败' }

@@ -36,6 +36,12 @@ def main() -> int:
     package_release = read("winui3/tools/package_release.py")
     ast.parse(package_release, "winui3/tools/package_release.py")
     build = read(".github/workflows/build.yml")
+    parallel = read("winui3/tools/ci_parallel.py")
+    ast.parse(parallel, "winui3/tools/ci_parallel.py")
+    host = read("winui3/tools/ci_host.ps1")
+    agent = read("winui3/tools/ci_agent.ps1")
+    checks = read("winui3/tools/ci_checks.ps1")
+    build_scripts = "\n".join((build, parallel, host, agent, checks))
     ci = read(".github/workflows/ci.yml")
     release = read(".github/workflows/release.yml")
     shared_rdp = read(".github/workflows/verify-shared-rdp-rollout.yml")
@@ -66,17 +72,19 @@ def main() -> int:
         "MasRedactionChecks", "mas::tests::", "mas_transport::tests::", "mas_assets::tests::",
         "zip_safe::tests::", "mas_timeout_never_leaves_worker_running",
     ):
-        check(token not in build, f"build.yml 不含 MAS 残留 {token}")
+        check(token not in build_scripts, f"构建流程不含 MAS 残留 {token}")
     for token in (
         "python winui3/tests/verify_packaging.py", "--build-dir", "--assets",
         "--agent-rust-dir", "--deploy-agent", "--expect-admin",
         "stage_shared_rdp.ps1 -VerifyDir", "app-package", "actions/upload-artifact",
-        "package_rdp_wrapper.py", "cargo test --manifest-path winui3/agent-rs/Cargo.toml",
+        "package_rdp_wrapper.py", "python winui3/tools/ci_parallel.py", "python winui3/tests/test_ci_parallel.py",
     ):
         check(token in build, f"build.yml 保留普通构建约定 {token}")
-    check("--mas-assets" not in build and "mas-assets" not in build,
+    check("--mas-assets" not in build_scripts and "mas-assets" not in build_scripts,
           "build.yml 不再向打包脚本传入 MAS 资产")
     for token in (
+        "winui3/agent-rs/Cargo.toml", "cargo test --locked --manifest-path $manifest --lib",
+        "cargo build --locked --release --manifest-path $manifest",
         "task::tests::", "proto::tests::",
         "hello_does_not_advertise_mas_capability",
         "legacy_mas_frames_are_recognized_for_wire_compatibility_only",
@@ -84,7 +92,14 @@ def main() -> int:
         "legacy_mas_command_payload_shape_is_detected_after_frame_parse",
         "test result: ok\\. [1-9][0-9]* passed",
     ):
-        check(token in build, f"build.yml 接入 Rust 兼容握手/旧任务拒绝回归 {token}")
+        check(token in agent, f"代理构建脚本保留编译和协议校验 {token}")
+    for token in ("Yomori.App.csproj", "Yomori.Watchdog.csproj", "--dump-self-test", "dotnet publish",
+                  "--self-contained true", "YOMORI_SELF_CONTAINED", "YOMORI_BUILD_VERSION", "ci-build", "ci-publish"):
+        check(token in host, f"主控构建脚本保留 {token}")
+    for token in ("DailyOrchestrationChecks", "RunnerMemoryChecks", "DiagnosticChecks", "HomeBannerPickerChecks",
+                  "Yomori.LogChecks", "DecodeChecks", "ProcessHelperChecks", "NotificationChecks", "AgentWindowChecks",
+                  "YOMORI_TASK_LOG_PACKAGE_TEST_DIR", "window_pipe_checks.cpp", "window_video_reader.cpp", "--self-test"):
+        check(token in checks, f"并行回归保留 {token}")
 
     for token in (
         "mas-compatibility", "mas-components", "mas-assets", "mas_tag", "mas-host",

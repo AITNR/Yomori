@@ -115,6 +115,8 @@ jobs:
         run: |
           python winui3/tests/verify_packaging.py
           if ($LASTEXITCODE -ne 0) { throw 'CI 与打包静态回归失败' }
+          python winui3/tests/test_ci_parallel.py
+          if ($LASTEXITCODE -ne 0) { throw '并行构建门禁回归失败' }
 
       - name: 计算版本号
         id: ver
@@ -149,12 +151,6 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
-
-      - name: 验证每日与每周编排（无真实脚本）
-        shell: pwsh
-        run: |
-          dotnet run --project winui3/tests/DailyOrchestrationChecks/DailyOrchestrationChecks.csproj --configuration Release
-          if ($LASTEXITCODE -ne 0) { throw '每日与每周编排回归未通过' }
 
       - name: 检查 WinUI 日志路径覆盖
         shell: pwsh
@@ -233,66 +229,6 @@ jobs:
           path: ${{ runner.temp }}/task-log-model-preview-20261213
           key: task-log-preview-assets-${{ hashFiles('winui3/tools/task_log_model_manifest.json') }}
 
-      - name: 验证子任务调度、标注识别与两种 GPU 日志模型包
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $env:YOMORI_TASK_LOG_PACKAGE_TEST_DIR = Join-Path $env:RUNNER_TEMP 'task-log-model-preview-20261213'
-          New-Item -ItemType Directory -Force -Path $env:YOMORI_TASK_LOG_PACKAGE_TEST_DIR | Out-Null
-          $release = 'https://github.com/AITNR/Yomori/releases/download/task-log-model-preview-20261213'
-          foreach ($name in 'yomori-minimind3-q4_0-preview-20261213.zip', 'yomori-vulkan-int8-preview-20261213.zip') {
-            $path = Join-Path $env:YOMORI_TASK_LOG_PACKAGE_TEST_DIR $name
-            if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
-              Invoke-WebRequest -Uri "$release/$name" -OutFile "$path.download" -MaximumRetryCount 2
-              Move-Item -LiteralPath "$path.download" -Destination $path
-            }
-          }
-          dotnet run --project winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj --configuration Release
-          if ($LASTEXITCODE -ne 0) { throw '子任务、标注或 GPU 日志模型回归失败' }
-
-      - name: 归档真机 GPU 日志模型校验工具
-        uses: actions/upload-artifact@v4
-        with:
-          name: task-log-model-gpu-checks
-          path: winui3/tests/RunnerMemoryChecks/bin/Release/net8.0-windows/
-          if-no-files-found: error
-
-      - name: 本地诊断包专项回归
-        shell: pwsh
-        run: |
-          dotnet run --project winui3/tests/DiagnosticChecks/DiagnosticChecks.csproj --configuration Release
-          if ($LASTEXITCODE -ne 0) { throw '本地诊断包专项回归失败' }
-
-      - name: 壁纸图库读取和故障恢复回归
-        shell: pwsh
-        run: |
-          dotnet run --project winui3/tests/HomeBannerPickerChecks/HomeBannerPickerChecks.csproj --configuration Release
-          if ($LASTEXITCODE -ne 0) { throw '壁纸图库回归失败' }
-
-      - name: 验证文件桥和外部日志
-        shell: pwsh
-        run: |
-          dotnet run --project winui3/tests/Yomori.LogChecks/Yomori.LogChecks.csproj --configuration Release
-          if ($LASTEXITCODE -ne 0) { throw '文件桥或外部日志回归失败' }
-
-      - name: 验证内嵌 RDP 编解码和输入诊断
-        shell: pwsh
-        run: |
-          dotnet run --project winui3/tests/DecodeChecks/DecodeChecks.csproj --configuration Release
-          if ($LASTEXITCODE -ne 0) { throw '内嵌 RDP 编解码或输入诊断回归失败' }
-
-      - name: 验证进程控制和代理登录自启诊断
-        shell: pwsh
-        run: |
-          dotnet run --project winui3/tests/ProcessHelperChecks/ProcessHelperChecks.csproj --configuration Release
-          if ($LASTEXITCODE -ne 0) { throw '进程控制或登录自启诊断回归失败' }
-
-      - name: 验证通知历史与更新日志
-        shell: pwsh
-        run: |
-          dotnet run --project winui3/tests/NotificationChecks/NotificationChecks.csproj --configuration Release
-          if ($LASTEXITCODE -ne 0) { throw '通知专项回归失败' }
-
       - name: 从源码构建随包 RDP Wrapper
         shell: pwsh
         run: |
@@ -304,22 +240,22 @@ jobs:
             rdp-wrapper-build/Release/rdpwrap.dll $env:RdpWrapperPackageDir $env:GITHUB_SHA $env:GITHUB_RUN_ID
           if ($LASTEXITCODE -ne 0) { throw 'RDP Wrapper 产物检查失败' }
 
-      - name: 编译（Release / x64）
+      - name: 验证受控窗口绘制对照（不发送输入）
         shell: pwsh
         run: |
-          $outDir = (Join-Path $env:GITHUB_WORKSPACE 'ci-build').Replace('\', '/') + '/'
-          dotnet build winui3/src/Yomori.App/Yomori.App.csproj `
-            -c Release -p:Platform=x64 -p:Version=${{ steps.ver.outputs.version }} -p:OutDir=$outDir
-          if ($LASTEXITCODE -ne 0) { throw '主控构建失败' }
+          dotnet run --project winui3/tests/WindowInputProbe/WindowInputProbe.csproj -c Release -- --self-test
+          if ($LASTEXITCODE -ne 0) { throw '受控窗口绘制对照失败' }
 
-          # 外置 UI 看门狗：独立进程，抓主控端假死现场。
-          # 为什么单独一个工程：主控端 manifest 是 requireAdministrator（编译期静态、
-          # 没法按参数豁免），共用同一个 exe 会让看门狗每次启动都弹 UAC。
-          dotnet build winui3/src/Yomori.Watchdog/Yomori.Watchdog.csproj `
-            -c Release -p:Platform=x64 -p:Version=${{ steps.ver.outputs.version }} -p:OutDir=$outDir
-          if ($LASTEXITCODE -ne 0) { throw '外置看门狗构建失败' }
-          & (Join-Path $outDir 'Yomori.Watchdog.exe') --dump-self-test
-          if ($LASTEXITCODE -ne 0) { throw '小型转储现场自测失败' }
+      # 共用当前运行器和依赖缓存，各自写入不同的输出目录。任一路失败均不得出包。
+      - name: 并行构建主控、会话代理和独立回归
+        id: parallel_build
+        shell: pwsh
+        env:
+          YOMORI_BUILD_VERSION: ${{ steps.ver.outputs.version }}
+          YOMORI_SELF_CONTAINED: ${{ toJSON(inputs.self_contained) }}
+        run: |
+          python winui3/tools/ci_parallel.py
+          if ($LASTEXITCODE -ne 0) { throw '构建或回归失败，停止打包' }
 
       - name: 验证 RDP Wrapper 首次部署目录权限
         shell: pwsh
@@ -379,137 +315,28 @@ jobs:
             }
           }
 
-      - name: 发布（自包含，带 .NET 运行时）
-        if: inputs.self_contained
-        shell: pwsh
-        run: |
-          $pub = Join-Path $env:GITHUB_WORKSPACE 'ci-publish'
-          dotnet publish winui3/src/Yomori.App/Yomori.App.csproj `
-            -c Release -p:Platform=x64 -p:Version=${{ steps.ver.outputs.version }} `
-            -r win-x64 --self-contained true -o $pub
+      - name: 归档真机 GPU 日志模型校验工具
+        uses: actions/upload-artifact@v4
+        with:
+          name: task-log-model-gpu-checks
+          path: winui3/tests/RunnerMemoryChecks/bin/Release/net8.0-windows/
+          if-no-files-found: error
 
-      - name: 验证受控窗口绘制对照（不发送输入）
-        shell: pwsh
-        run: |
-          dotnet run --project winui3/tests/WindowInputProbe/WindowInputProbe.csproj -c Release -- --self-test
-          if ($LASTEXITCODE -ne 0) { throw '受控窗口绘制对照失败' }
       - uses: actions/upload-artifact@v4
         with:
           name: window-input-probe
           path: winui3/tests/WindowInputProbe/bin/Release/net8.0-windows/
           if-no-files-found: error
 
-      - name: 验证窗口 MCP 与 Rust 代理协议
-        shell: pwsh
-        run: |
-          dotnet run --project winui3/tests/AgentWindowChecks/AgentWindowChecks.csproj --configuration Release
-          if ($LASTEXITCODE -ne 0) { throw '窗口 MCP 主控回归失败' }
-          cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::tests
-          if ($LASTEXITCODE -ne 0) { throw '窗口绑定代理回归失败' }
-          cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::video::tests | Tee-Object -Variable videoTests
-          if ($LASTEXITCODE -ne 0 -or -not ($videoTests -match 'test result: ok\. [1-9][0-9]* passed')) { throw '只读窗口连续视频回归失败或未执行' }
-          cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::video::publisher::tests | Tee-Object -Variable publisherTests
-          if ($LASTEXITCODE -ne 0 -or -not ($publisherTests -match 'test result: ok\. [1-9][0-9]* passed')) { throw '窗口视频发布器回归失败或未执行' }
-          foreach ($filter in @('stall::tests', 'proc::stall_job::tests', 'window_capture::video::foreground::tests', 'window_capture::activation::tests', 'window_capture::selection::destruction_retires_even_reused_handles', 'window_input::tests::foreground_retires_fences_but_stop_and_disconnect_also_revoke_video')) {
-            cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib $filter | Tee-Object -Variable focusTests
-            if ($LASTEXITCODE -ne 0 -or -not ($focusTests -match 'test result: ok\. [1-9][0-9]* passed')) { throw "窗口激活保流回归失败或未执行：$filter" }
-          }
-          cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib desktop::tests::releasing_input_reports_failure_and_still_attempts_every_release
-          if ($LASTEXITCODE -ne 0) { throw '全局释放回归失败' }
-          cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::gpu::pending_frame_keeps_source_until_confirmation_deadline
-          if ($LASTEXITCODE -ne 0) { throw '控制帧确认期限回归失败' }
-          cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib wgc_capture::export::clock::tests | Tee-Object -Variable clockTests
-          if ($LASTEXITCODE -ne 0 -or -not ($clockTests -match 'test result: ok\. [1-9][0-9]* passed')) { throw 'WGC 源时间回归失败或未执行' }
-          cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib wgc_capture::export::measured_span_preserves_result_and_reports_failure_cost | Tee-Object -Variable timingTests
-          if ($LASTEXITCODE -ne 0 -or -not ($timingTests -match 'test result: ok\. 1 passed')) { throw '显存帧计时回归失败或未执行' }
-          cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib wgc_capture::export::slot::tests | Tee-Object -Variable slotTests
-          if ($LASTEXITCODE -ne 0 -or -not ($slotTests -match 'test result: ok\. [1-9][0-9]* passed')) { throw '显存导出槽回归失败或未执行' }
-          cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib window_input::tests
-          if ($LASTEXITCODE -ne 0) { throw '窗口输入租约回归失败' }
-          foreach ($case in @('recovery::stale_pid_and_child_are_both_vetoes', 'runner::missing_entry_is_not_access_denied_or_a_successful_task')) {
-            cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib $case -- --exact | Tee-Object -Variable queueTests
-            if ($LASTEXITCODE -ne 0 -or -not ($queueTests -match 'test result: ok\. 1 passed')) { throw "条件队列回归失败或未执行：$case" }
-          }
-          cargo test --manifest-path winui3/agent-rs/Cargo.toml --lib proto::tests::window_mcp_wire_contract
-          if ($LASTEXITCODE -ne 0) { throw '窗口 MCP 协议回归失败' }
-          $compatSuites = @{
-            'proto::tests::' = @(
-              'hello_does_not_advertise_mas_capability',
-              'legacy_mas_frames_are_recognized_for_wire_compatibility_only'
-            )
-            'task::tests::' = @(
-              'each_non_empty_legacy_mas_field_rejects_enabled_task_without_logging_payload',
-              'legacy_mas_guard_rejects_non_string_non_empty_values',
-              'empty_legacy_mas_fields_do_not_reject_normal_script',
-              'whitespace_only_legacy_mas_fields_remain_non_empty',
-              'enabled_legacy_mas_task_rejects_whole_batch',
-              'disabled_legacy_mas_task_does_not_block_normal_script_in_same_batch',
-              'legacy_mas_guard_uses_compat_fields_not_script_path_or_task_name',
-              'finish_task_is_always_effective_and_rejects_legacy_mas_fields',
-              'legacy_mas_command_payload_shape_is_detected_after_frame_parse'
-            )
-          }
-          foreach ($suite in $compatSuites.Keys) {
-            $output = $null
-            cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib $suite | Tee-Object -Variable output
-            if ($LASTEXITCODE -ne 0 -or -not ($output -match 'test result: ok\. [1-9][0-9]* passed')) {
-              throw "Rust 兼容握手/旧任务拒绝回归失败或未执行：$suite"
-            }
-            foreach ($name in $compatSuites[$suite]) {
-              if (-not ($output -match [regex]::Escape("${suite}${name} ... ok"))) {
-                throw "Rust 兼容握手/旧任务拒绝回归未命中用例：${suite}${name}"
-              }
-            }
-          }
-
-      - name: 验证 Rust 显存直传诊断
-        shell: pwsh
-        run: |
-          foreach ($suite in @('gpu_direct_capture::tests::', 'wgc_capture::tests::')) {
-            cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib $suite
-            if ($LASTEXITCODE -ne 0) { throw "Rust 显存直传诊断测试失败：$suite" }
-          }
-
-      - name: 验证 C++ 取帧读者诊断
-        shell: pwsh
-        run: |
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-          $vsRoot = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if ($LASTEXITCODE -ne 0 -or -not $vsRoot) { throw '未找到 Visual C++ 工具链' }
-          & (Join-Path $vsRoot 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
-          $scratch = Join-Path $env:RUNNER_TEMP ('window-pipe-check-' + [Guid]::NewGuid().ToString('N'))
-          New-Item -ItemType Directory -Path $scratch | Out-Null
-          $obj = Join-Path $scratch 'window_pipe_checks.obj'
-          $exe = Join-Path $scratch 'window_pipe_checks.exe'
-          & cl.exe /nologo /std:c++17 /EHsc /W4 "/Fo$obj" "/Fe$exe" winui3/tests/window_pipe_checks.cpp /link dxgi.lib d3d11.lib
-          if ($LASTEXITCODE -ne 0) { throw "C++ 取帧读者回归编译失败，退出码 $LASTEXITCODE" }
-          & $exe
-          if ($LASTEXITCODE -ne 0) { throw "C++ 取帧读者回归失败，退出码 $LASTEXITCODE" }
-          $reader = Join-Path $env:RUNNER_TEMP 'window_video_reader.exe'
-          & cl.exe /nologo /std:c++17 /EHsc /W4 /O2 /MT "/Fo$scratch\window_video_reader.obj" "/Fe$reader" winui3/tests/window_video_reader.cpp /link dxgi.lib d3d11.lib
-          if ($LASTEXITCODE -ne 0) { throw '窗口视频像素读者编译失败' }
-          & $reader --self-test
-          if ($LASTEXITCODE -ne 0) { throw '窗口视频像素标记回归失败' }
       - uses: actions/upload-artifact@v4
         with:
           name: window-video-reader
           path: ${{ runner.temp }}/window_video_reader.exe
           if-no-files-found: error
 
-      - name: 验证 Rust 外部日志、进程状态、桌面操作和统计诊断
+      - name: 校验 Rust 会话代理体积和窗口子系统
         shell: pwsh
         run: |
-          foreach ($suite in @('log::tests::', 'logtail::tests::', 'winfs::tests::', 'proc::tests::', 'integrity::tests::', 'stats::tests::', 'monitor::tests::', 'wts::tests::', 'desktop::tests::', 'gui_replay::tests::', 'shot::tests::', 'session::tests::', 'runner::tests::log_pump_', 'runner::tests::process_poll_')) {
-            cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib $suite
-            if ($LASTEXITCODE -ne 0) { throw "Rust 会话代理测试失败：$suite" }
-          }
-
-      - name: 构建 Rust 会话代理
-        shell: pwsh
-        run: |
-          cargo build --release --manifest-path winui3/agent-rs/Cargo.toml
-          if ($LASTEXITCODE -ne 0) { throw 'Rust 代理构建失败' }
-
           # 产物名是 yomori-agent.exe（Cargo 不允许 crate 名带点号），
           # 打包时会被重命名为 Yomori.Agent.exe —— 与部署侧常量同名。
           $exe = 'winui3/agent-rs/target/release/yomori-agent.exe'
