@@ -309,8 +309,10 @@ internal static class SkydiveLive
                                         status($"第 {executor.Confirmed} 步已投递、释放并取得新帧，应用效果待核对。");
                                     }
                                 }
-                                catch (CodexFailure)
+                                catch (CodexFailure error)
                                 {
+                                    FailureLog.Write("sky.bound-command-denied", code: (int)error.Issue,
+                                        level: FailureLog.Level.Warning, localOnly: true);
                                     if (!token.IsCancellationRequested && !FreeRdpChannelInput.HasPending)
                                         await Commit('K', SkydiveCommands.Receipt(command, false), 'B');
                                     throw;
