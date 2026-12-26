@@ -307,7 +307,7 @@ public sealed partial class MainViewModel
                 if (ticket.Length == 0 || Value(v,"attemptId") != attempt || Value(v,"id") != run.CommandId ||
                     v.GetProperty("index").GetInt32()!=index || v.GetProperty("total").GetInt32()!=run.Tasks.Length) return;
                 run.Request = request; run.RequestState = "unknown"; run.WrittenAt = PreviewStallDetector.NowMs();
-                AppendChannelLog(session,$"第 {index} 项画面连续 {observed/1000} 秒变化很小（阈值 {task.Seconds} 秒，稳定块 {stable}/16），正在请求停止当前脚本。");
+                AppendChannelLog(session,$"第 {index} 项画面连续 {observed/1000} 秒变化很小（阈值 {task.Seconds} 秒，稳定块 {stable}/16），正在请求停止当前脚本。指令 {run.CommandId}，实例 {attempt}，请求 {request}。");
                 pending = gateway.Server.RequestTaskStallAsync(gen,new TaskStallFailFrame { Id=run.CommandId, RequestId=request,
                     Index=index, AttemptId=attempt, Ticket=ticket, ObservedMs=observed, StableTiles=stable },run.Lifetime.Token,
                     () => Volatile.Read(ref run.Epoch)==epoch &&
@@ -317,7 +317,12 @@ public sealed partial class MainViewModel
             await RunOnUiThreadAsync(() =>
             {
                 if (!SameStallRun(session,run,index) || run.Attempt!=attempt) return;
-                if (result is "pending" or "accepted") { run.RequestState=result; return; }
+                if (result is "pending" or "accepted")
+                {
+                    run.RequestState=result;
+                    AppendChannelLog(session,$"卡死处理请求 {request} 回执 {result}（{PreviewStallDetector.NowMs()-run.WrittenAt} 毫秒），退出结果以任务结束事件为准。");
+                    return;
+                }
                 if (result == "unknown") { AppendChannelLog(session,"正在核实停止结果，不重复发送。"); return; }
                 run.Attempt = run.Request = run.RequestState = run.Downgrade = "";
                 run.Interrupt(); run.Detector = new(task.Seconds);

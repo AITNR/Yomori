@@ -1122,7 +1122,7 @@ fn start_command(
         if slot.as_ref().is_some_and(|r|r.has_stall_barrier()){true} else{*slot=None;false}
     });
     if blocked {
-        shared.log.line("前一任务未确认退出：请先检查并关闭残留脚本。此通道拒绝新任务，不影响其他通道。");
+        shared.log.line("前一任务未确认退出：请先检查并关闭残留脚本；若仍无法核验，请在确认清理后重启本通道代理。此通道拒绝新任务，不影响其他通道。");
         if let Err(error)=send_frame(tx,Frame::Ack{id,ok:false},"发送残留脚本拒绝回执"){shared.log.diagnostic(&error);}
         return;
     }

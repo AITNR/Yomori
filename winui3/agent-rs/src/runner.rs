@@ -1333,7 +1333,8 @@ impl Runner {
             }}
             let dir=expand_path(&task.script_path).and_then(|s|PathBuf::from(s).parent().map(|p|p.to_owned())).unwrap_or_default();
             if let Some(j)=&job {j.seal();}
-            let deadline=Instant::now()+Duration::from_secs(10);
+            let cleanup_began=Instant::now();
+            let deadline=cleanup_began+Duration::from_secs(10);
             let mut result=job.as_ref().filter(|_|complete).ok_or_else(||"进程或游戏窗口归属不完整".to_string()).and_then(|job|
                 job.cleanup(&collect_protected_game_names(&all),&windows,&dir,is_shared_host));
             if let Some(w)=worker.take() {
@@ -1345,8 +1346,8 @@ impl Runner {
             let elapsed=self.state.lock().unwrap().status.elapsed_seconds;
             let name=task.display_name();
             let status=if result.is_ok(){"任务失败：画面卡死，已停止当前脚本"}else{"任务失败：画面卡死，未确认脚本退出"};
-            self.log(&format!("第 {index} 项 {name}：{status}；观察 {}ms，阈值 {seconds}s，稳定 {}/16；实例 {}，请求 {}，核验 {:?}",
-                evidence.observed,evidence.stable,evidence.attempt,evidence.id,result));
+            self.log(&format!("第 {index} 项 {name}：{status}；观察 {}ms，阈值 {seconds}s，稳定 {}/16；实例 {}，请求 {}，清理核验 {}ms：{:?}",
+                evidence.observed,evidence.stable,evidence.attempt,evidence.id,cleanup_began.elapsed().as_millis(),result));
             self.log(&session_marker(&name,"END"));
             self.mark_task_error(status);
             self.stats.add_stall(&self.config.command_id,&name,elapsed as i64,status,&task.wait_mode,index,evidence.observed,seconds,evidence.stable);

@@ -9584,8 +9584,9 @@ public sealed partial class MainViewModel : ObservableObject
         });
 
         var finishMode = SessionFinishModes.Keep;
-        RunCompletionStep("dispatch.resolve-session-finish", commandId, () => finishMode = TaskTypeResolver.ResolveSessionFinish(
-            TaskScopePlanner.TasksForScope(Tasks, session.ChannelId).Where(TaskCompatibilityGuard.IsEffectivelyEnabled)));
+        if (!session.PreserveStallSession)
+            RunCompletionStep("dispatch.resolve-session-finish", commandId, () => finishMode = TaskTypeResolver.ResolveSessionFinish(
+                TaskScopePlanner.TasksForScope(Tasks, session.ChannelId).Where(TaskCompatibilityGuard.IsEffectivelyEnabled)));
         RunCompletionStep("dispatch.log-channel-completion", commandId, () =>
             AppendChannelLog(session, $"远程执行结束：{summary}（会话处理方式：{SessionFinishModes.Label(finishMode)}）。"));
         RunCompletionStep("dispatch.release-finished-surface", commandId, () => ScheduleSurfaceReleaseAfterFinish(session, finishMode, commandId));
