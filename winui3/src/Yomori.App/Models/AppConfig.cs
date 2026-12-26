@@ -345,6 +345,9 @@ public sealed class AppConfig : ObservableObject
     [JsonPropertyName("rdp")]
     public RdpConfig Rdp { get; set; } = new();
 
+    [JsonPropertyName("skydrive")]
+    public SkyDriveConfig SkyDrive { get; set; } = new();
+
     /// <summary>
     /// 主窗口位置/尺寸，用于"记住上次窗口大小"。整段缺失时按默认尺寸启动。
     /// </summary>
@@ -386,6 +389,8 @@ public sealed class AppConfig : ObservableObject
     {
         Rdp ??= new RdpConfig();
         Rdp.Sanitize();
+        SkyDrive ??= new SkyDriveConfig();
+        SkyDrive.Sanitize();
 
         Window ??= new WindowConfig();
         Window.Sanitize();
@@ -554,6 +559,7 @@ public sealed class AppConfig : ObservableObject
         UseTaskLogModelForErrors = UseTaskLogModelForErrors,
         EventLineLimit = EventLineLimit,
         Rdp = (RdpConfig)Rdp.Clone(),
+        SkyDrive = SkyDrive.Copy(),
         Window = (WindowConfig)Window.Clone(),
         HomeBannerPath = HomeBannerPath,
     };
