@@ -12,6 +12,7 @@ public sealed partial class RdpSurfaceCell
     private MenuFlyoutItem? _fullScreenMenuItem;
     private string? _titleTip;
     private int _menuVersion;
+    internal event EventHandler<string>? CodexRequested;
 
     // 单通道页也使用此控件，但不启用多画面排布。
     internal void EnableResponsiveToolbar()
@@ -72,7 +73,7 @@ public sealed partial class RdpSurfaceCell
         PopOutButton.Visibility = Inline(layout.PopOut);
         FullScreenButton.Visibility = Inline(layout.FullScreen);
         DisconnectButton.Visibility = Inline(layout.Disconnect);
-        MoreButton.Visibility = layout.Wide ? Visibility.Collapsed : Visibility.Visible;
+        MoreButton.Visibility = Visibility.Visible;
 
         static Visibility Inline(SurfaceActionPlacement placement) =>
             placement == SurfaceActionPlacement.Inline ? Visibility.Visible : Visibility.Collapsed;
@@ -95,6 +96,8 @@ public sealed partial class RdpSurfaceCell
         var version = ++_menuVersion;
         Add(layout.Promote, "设为主画面", PromoteButton, OnPromoteButtonClicked);
         Add(layout.PopOut, "弹出为独立窗口", PopOutButton, OnPopOutClicked);
+        Add(SurfaceActionPlacement.More, "在 Skydive 中打开", MoreButton,
+            (_, _) => CodexRequested?.Invoke(this, channel));
         _fullScreenMenuItem = Add(layout.FullScreen, FullScreenMenuText, FullScreenButton, OnFullScreenClicked);
         Add(layout.Disconnect, "断开连接", DisconnectButton, OnDisconnectClicked);
 

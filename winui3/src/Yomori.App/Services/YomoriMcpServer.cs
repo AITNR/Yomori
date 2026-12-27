@@ -300,7 +300,7 @@ public sealed partial class YomoriMcpServer : IDisposable
             {
                 "initialize" => BuildInitializeResult(req),
                 "ping" => new { },
-                "tools/list" => new { tools = ToolDefinitions },
+                "tools/list" => new { tools = await DiscoverSkyToolsAsync(http).ConfigureAwait(false) },
                 "resources/list" => new { resources = Array.Empty<object>() },
                 "resources/templates/list" => new { resourceTemplates = Array.Empty<object>() },
                 "prompts/list" => new { prompts = Array.Empty<object>() },
@@ -346,6 +346,8 @@ public sealed partial class YomoriMcpServer : IDisposable
             http.Headers["X-Yomori-Mcp-Token"] ?? http.QueryString["token"]))
             return Err("本机已配置 YOMORI_MCP_TOKEN，请发送有效的 Authorization: Bearer 令牌");
 
+        if (tool == "yomori_skydive")
+            return hasArgs ? await SkyAgentAsync(a, http).ConfigureAwait(false) : Err("SKY_ARGUMENTS");
         if (tool is "yomori_frames" or "yomori_window_frames_open" or "yomori_frame_stream")
         {
             if (!hasArgs) return Err("缺少帧操作参数");
@@ -651,6 +653,9 @@ public sealed partial class YomoriMcpServer : IDisposable
         if (action == "move_relative" && !ch.Server.SupportsRelativeMouse)
             return Err($"通道「{ch.Name}」的 move_relative 需要 Rust {AgentSessionServer.MinimumRelativeMouseVersion}+ 会话代理（当前 {ch.AgentImpl} {ch.AgentVersion}），请通过 yomori_config(agent_deploy) 或设置页重新部署并重连会话代理");
 
+        if (ch.Server.CurrentGeneration is not string generation) return Err("通道代理连接已变化。");
+        using var sharing = CodexObservationGuard.BeginMcp(MainViewModel.SharingTarget(ch.Id, ch.User, RdpTargets.IsLocal(ch.Host), ch.Server));
+        if (sharing.Blocked) return Err(CodexObservationGuard.BusyReason);
         await _inputGate.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -674,7 +679,9 @@ public sealed partial class YomoriMcpServer : IDisposable
             var timeoutMs = isRelative
                 ? Math.Clamp((relSteps - 1) * relStepDelayMs, 0, 6000) + 5000
                 : Math.Clamp(call.HoldMs, 0, 6000) + (action == "type" ? Math.Min(15_000, call.Text.Length * 15 + 5000) : 5000);
-            var reply = await ch.Server.CallMcpAsync(call, TimeSpan.FromMilliseconds(timeoutMs), CancellationToken.None).ConfigureAwait(false);
+            if (sharing.Token.IsCancellationRequested) return Err(CodexObservationGuard.BusyReason);
+            var reply = await ch.Server.CallMcpAsync(generation, call, TimeSpan.FromMilliseconds(timeoutMs), CancellationToken.None,
+                () => !sharing.Token.IsCancellationRequested).ConfigureAwait(false);
             if (!reply.Ok) return Err(string.IsNullOrEmpty(reply.Error) ? $"输入失败：{action}" : reply.Error);
             return isRelative
                 ? Ok(new { channelId = ch.Id, channelName = ch.Name, action, dispatched = true, dx = relDx, dy = relDy, steps = relSteps, stepDelayMs = relStepDelayMs, button = string.IsNullOrEmpty(relButton) ? (string?)null : relButton, desktopSize = new[] { reply.SourceWidth, reply.SourceHeight }, executedAtMs = reply.CapturedAtMs })
@@ -849,7 +856,7 @@ public sealed partial class YomoriMcpServer : IDisposable
         var inputLocked = ClientModes.UsesMstscax(mode)
             ? _vm.IsMstscaxInputLocked(c.Id)
             : _vm.IsSurfaceInputLocked(c.Id);
-        return new ChannelRt(c.Id, c.DisplayName, c.User, state, mode, srv?.IsOnline == true, srv?.Implementation ?? "", srv?.AgentVersion ?? "", srv?.Integrity ?? "", srv?.SupportsMcpDesktop == true, inputLocked, c.DesktopWidth, c.DesktopHeight, srv, c.Name);
+        return new ChannelRt(c.Id, c.DisplayName, c.User, state, mode, srv?.IsOnline == true, srv?.Implementation ?? "", srv?.AgentVersion ?? "", srv?.Integrity ?? "", srv?.SupportsMcpDesktop == true, inputLocked, c.DesktopWidth, c.DesktopHeight, srv, c.Name, c.Host);
     }
 
     private Task<T> OnUiAsync<T>(Func<T> fn)
@@ -880,7 +887,7 @@ public sealed partial class YomoriMcpServer : IDisposable
     private static object Ok(object data) => new { content = new[] { new { type = "text", text = JsonSerializer.Serialize(data, JsonWrite) } }, structuredContent = data };
     private static object Err(string message) => new { isError = true, content = new[] { new { type = "text", text = message } } };
 
-    private sealed record ChannelRt(string Id, string Name, string User, string State, string Mode, bool AgentOnline, string AgentImpl, string AgentVersion, string AgentIntegrity, bool McpReady, bool InputLocked, int Width, int Height, AgentSessionServer? Server, string ConfiguredName);
+    private sealed record ChannelRt(string Id, string Name, string User, string State, string Mode, bool AgentOnline, string AgentImpl, string AgentVersion, string AgentIntegrity, bool McpReady, bool InputLocked, int Width, int Height, AgentSessionServer? Server, string ConfiguredName, string Host);
     private sealed record ToolArgs
     {
         [JsonPropertyName("channel")] public string? Channel { get; init; }
