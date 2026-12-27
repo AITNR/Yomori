@@ -575,9 +575,12 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                                 }
                                 Ok(job)=>{
                                     drop(state);
+                                    let supervised = job.supervised();
                                     let shared=Arc::clone(&owner);let dead=Arc::clone(&closed);let replies=tx_mcp.clone();let id=call.id.clone();
                                     if thread::Builder::new().name("unified-input".into()).spawn(move ||{
+                                        if supervised { shared.log.trace("agent_sky_job",&id,1,0,request_started.elapsed().as_millis() as u64); }
                                         let result=job.run(&shared.window_input,||dead.load(Ordering::Acquire)||shared.busy.load(Ordering::SeqCst));
+                                        if supervised { shared.log.trace("agent_sky_job",&id,2,if result.is_ok(){1}else{0},request_started.elapsed().as_millis() as u64); }
                                         let reply=match result{Ok(data)=>desktop::reply_data(id,data),Err(_)=>{
                                             shared.log.trace("agent_input_reject",&id,3,11,request_started.elapsed().as_millis() as u64);
                                             desktop::fail_reply(&id,"INPUT_INTERRUPTED")

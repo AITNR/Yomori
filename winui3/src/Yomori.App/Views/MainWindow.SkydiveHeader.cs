@@ -294,7 +294,7 @@ public sealed partial class MainWindow
         DriveProgress.Text = _driveStopping ? "停止中" : paused ? "已暂停" : control?.WaitingForFrame == true ? "等待新帧" : control?.PreparingMic == true ? "开麦核验中" : recording ? $"开麦 {control!.Voice.Remaining}s" :
             control?.ClosingRound == true ? "收尾中" : control?.Sending == true ? "发送中" :
             Environment.TickCount64 < _notSentUntil ? "未发送" : live && Environment.TickCount64 < _sentNoticeUntil ? "已发送" :
-            live ? control!.LiveHint is { } hint ? (hint.StartsWith("AI · ", StringComparison.Ordinal) ? "共享 · AI 提示" : "共享 · 受限") : control.StaticSharing ? "静态共享" : _driveHint ?? (target?.Monitor == true ? "整屏共享" : "共享中") : running ? "连接中" : waiting ? "核验中" :
+            live ? control!.LiveHint is { } hint ? (hint.StartsWith("AI · ", StringComparison.Ordinal) ? "共享 · AI 提示" : "共享 · 受限") : control.Progress ?? (control.StaticSharing ? "静态共享" : _driveHint ?? (target?.Monitor == true ? "整屏共享" : "共享中")) : running ? "连接中" : waiting ? "核验中" :
             _external != null ? "Agent 请求" : _driveHint ?? (error ? _driveResult!.Split(']')[0].TrimStart('[') : "未就绪");
         ToolTipService.SetToolTip(DriveProgress, control?.WaitingForFrame == true ? "等待画面更新，已暂停操作并关闭麦克风。" : control?.LiveHint is { } note ? note : recording ? $"开麦 · 音量 {control!.Voice.Level}% · {_driveText}" : _driveResult ?? _driveText);
         DriveCommand.PlaceholderText = paused ? "暂停中，草稿保留" : live ? "输入问题或指令，回车发送" :
@@ -478,6 +478,10 @@ public sealed partial class MainWindow
                 {
                     _driveSendId = null;
                     _sentNoticeUntil = 0;
+                    control.QueuedDraftCurrent = () => Current() && ReferenceEquals(control, _driveControl) &&
+                        _sentVersion == _draftVersion && !_composingDrive;
+                    control.InitialDraftCurrent = () => Current() && ReferenceEquals(control, _driveControl) &&
+                        initialDraft == _draftVersion && !_composingDrive && DriveCommand.Text.Trim() == instruction;
                     control.InstructionStatus = (id, state) =>
                     {
                         if (!Current() || !ReferenceEquals(_driveControl, control)) return;
@@ -504,16 +508,10 @@ public sealed partial class MainWindow
                     control.InstructionStatus = external.Instruction;
                     control.StepReleased = steps => external.Update("running", steps);
                 }
-                bool initialAccepted = false;
                 control.Changed = () =>
                 {
                     if (!Current() || !ReferenceEquals(_driveControl, control)) return;
                     external?.Update(control.Paused ? "paused" : control.Connected ? "running" : "connecting");
-                    if (control.Connected && !initialAccepted)
-                    {
-                        initialAccepted = true;
-                        if (console && instruction.Length > 0 && _draftVersion == initialDraft && !_composingDrive) DriveCommand.Text = "";
-                    }
                     RefreshDriveHeader();
                 };
                 Report("正在建立实时连接…");

@@ -46,6 +46,9 @@ type FnDestroy = unsafe extern "C" fn(*mut c_void);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RtcStats {
+    pub generation: u32,
+    pub sampled_at: u64,
+    pub reset: bool,
     pub bytes_sent: u64,
     pub frames_sent: u64,
     pub rtt_ms: f64,
@@ -64,6 +67,7 @@ pub struct RtcShared {
     pub pc_connected: AtomicBool,
     pub closed: AtomicBool,
     pub stats: Mutex<RtcStats>,
+    stats_pending: AtomicBool,
     tx: Mutex<Option<mpsc::Sender<RtcEvent>>>,
 }
 
@@ -75,6 +79,7 @@ impl RtcShared {
             pc_connected: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             stats: Mutex::new(RtcStats::default()),
+            stats_pending: AtomicBool::new(false),
             tx: Mutex::new(Some(tx)),
         }
     }
@@ -139,11 +144,19 @@ unsafe extern "C" fn on_cb5(ctx: *mut c_void, connected: bool) {
 }
 
 unsafe extern "C" fn on_stats(ctx: *mut c_void, ptr: *const u8) {
-    if ctx.is_null() || ptr.is_null() {
+    if ctx.is_null() {
         return;
     }
     let shared = &*(ctx as *const RtcShared);
-    let b = std::slice::from_raw_parts(ptr, 0x90);
+    if !shared.stats_pending.load(Ordering::Acquire) {
+        return;
+    }
+    if ptr.is_null() || shared.closed.load(Ordering::Acquire) {
+        shared.stats_pending.store(false, Ordering::Release);
+        return;
+    }
+    // Only the first 11 words of the pinned v4 layout are needed.
+    let b = std::slice::from_raw_parts(ptr, 11 * 8);
     let u64_at = |idx: usize| -> u64 {
         let off = idx * 8;
         u64::from_le_bytes(b[off..off + 8].try_into().unwrap_or([0; 8]))
@@ -152,12 +165,46 @@ unsafe extern "C" fn on_stats(ctx: *mut c_void, ptr: *const u8) {
         let off = idx * 8;
         f64::from_le_bytes(b[off..off + 8].try_into().unwrap_or([0; 8]))
     };
-    if let Ok(mut out) = shared.stats.lock() {
+    if let Ok(mut out) = shared.stats.try_lock() {
+        if out.generation != 0
+            && (u64_at(1) < out.bytes_sent
+                || u64_at(5) < out.frames_sent
+                || u64_at(10) < out.packets_sent)
+        {
+            out.reset = true;
+        }
+        out.sampled_at = super::wire::tick();
+        out.generation = out.generation.saturating_add(1);
         out.bytes_sent = u64_at(1);
         out.frames_sent = u64_at(5);
         out.rtt_ms = f64_at(3);
         out.packets_sent = u64_at(10);
     }
+    shared.stats_pending.store(false, Ordering::Release);
+}
+
+#[test]
+fn asynchronous_stats_distinguish_missing_zero_reset_and_late() {
+    let (tx, _) = mpsc::channel(1);
+    let state = RtcShared::new(tx);
+    let ctx = &state as *const _ as *mut c_void;
+    let mut words = [0u64; 18];
+    assert_eq!(state.stats.lock().unwrap().generation, 0);
+    for n in [0u64, 42, 1] {
+        state.stats_pending.store(true, Ordering::Release);
+        words[1] = n * 1024;
+        words[5] = n;
+        words[10] = 2 * n;
+        unsafe { on_stats(ctx, words.as_ptr().cast()) };
+        assert_eq!(state.stats.lock().unwrap().frames_sent, n);
+        assert!(!state.stats_pending.load(Ordering::Acquire));
+    }
+    state.closed.store(true, Ordering::Release);
+    state.stats_pending.store(true, Ordering::Release);
+    unsafe { on_stats(ctx, words.as_ptr().cast()) };
+    let last = state.stats.lock().unwrap();
+    assert_eq!(last.generation, 3);
+    assert!(last.reset);
 }
 
 pub struct RtcPeer {
@@ -332,7 +379,11 @@ impl RtcPeer {
     /// Triggers an asynchronous WebRTC statistics snapshot (delivered on the RTC thread into `RtcShared::stats`).
     pub fn request_stats(&self) {
         let _g = self.call_lock.lock().unwrap();
-        if self.handle.is_null() || self.ctx_raw.is_null() {
+        if self.handle.is_null()
+            || self.ctx_raw.is_null()
+            || self.shared.closed.load(Ordering::Acquire)
+            || self.shared.stats_pending.swap(true, Ordering::AcqRel)
+        {
             return;
         }
         unsafe {
@@ -347,6 +398,7 @@ impl RtcPeer {
 
 impl Drop for RtcPeer {
     fn drop(&mut self) {
+        self.shared.closed.store(true, Ordering::Release);
         if let Ok(mut g) = self.shared.tx.lock() {
             g.take();
         }

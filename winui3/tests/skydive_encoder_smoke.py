@@ -111,6 +111,12 @@ def run(stack, args):
     encode.restype = HRESULT
     dll.sky_release.argtypes = [PTR]
     dll.sky_release.restype = None
+    request = dll.sky_request_keyframe_v1
+    request.argtypes = [PTR]
+    request.restype = HRESULT
+    if request(None) & 0xffffffff != 0x80070057:
+        raise RuntimeError('invalid keyframe request accepted')
+    print('PASS Skydive keyframe request ABI')
     state = PTR()
     data, luma = (ct.c_ubyte * CAPACITY)(), (ct.c_ubyte * 256)()
 
@@ -136,6 +142,8 @@ def run(stack, args):
             for index in range(3):
                 stamp = 1000000 + (generation * 3 + index) * 100
                 with frame(index) as (texture, gray):
+                    if index == 2:
+                        force_hr = request(state) & 0xffffffff
                     hr, stage, n, w, h = call(texture, stamp)
                     if (args.allow_missing_hardware and args.luid is None and generation == index == 0
                             and stage == 6 and hr == 0xC00D5212 and not state.value):
@@ -146,8 +154,10 @@ def run(stack, args):
                     if (w, h) != (1280, 720) or not 5 <= n <= CAPACITY or set(luma) != {gray}:
                         raise RuntimeError('wrong dimensions, output length or stale keyed texture')
                     units = {b[0] & 31 for b in re.split(rb'\x00\x00\x00?\x01', bytes(data[:n]))[1:] if b}
-                    if not units.intersection({1, 5}) or index == 0 and 5 not in units:
+                    if not units.intersection({1, 5}) or index == 0 and not {5, 7, 8}.issubset(units):
                         raise RuntimeError('missing Annex-B slice or first IDR')
+                    if index == 2:
+                        print(f'keyframe request=0x{force_hr:08X} observed IDR={5 in units}')
                     print(f'encoder={generation + 1} frame={index + 1} {w}x{h} bytes={n} IDR={5 in units}')
                     if index == 2 and call(texture, stamp) != invalid:
                         raise RuntimeError('duplicate timestamp accepted')

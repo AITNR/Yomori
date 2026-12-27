@@ -24,6 +24,13 @@ internal sealed partial class SkydiveCommands
     }
     [DllImport("kernel32.dll")]
     private static extern ulong GetTickCount64();
+    internal static long SubmissionTime(ulong sent, ulong? boot = null, long? host = null)
+    {
+        long now = host ?? Environment.TickCount64;
+        ulong tick = boot ?? GetTickCount64();
+        if (sent == 0 || sent > tick || tick - sent > 5000 || now < (long)(tick - sent)) throw Invalid();
+        return now - (long)(tick - sent);
+    }
     private long _batch = -1, _group;
     internal long HighestBatch => Interlocked.Read(ref _batch);
     private readonly HashSet<string> _used = new(StringComparer.Ordinal);

@@ -290,7 +290,9 @@ internal sealed class CodexSessionCoordinator
                     await control.WaitForResumeAsync(ct);
                     Check();
                     if (PreviewExpired) throw SkyReceipt.Invalid();
-                    if (control.LocalConsole) { bound!.EndRound(); drive = drive with { TaskText = "" }; } else bound?.Reset();
+                    if (control.LocalConsole) bound!.EndRound(); else bound?.Reset();
+                    // A new peer must never replay a previously submitted task, including external delegation.
+                    if (bound != null) drive = drive with { TaskText = "" };
                     await client.RequireAccountAsync(account, ct);
                     await Observe(ct);
                     status("正在重新核对连接，麦克风已关闭…");

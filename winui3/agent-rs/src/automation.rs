@@ -684,6 +684,7 @@ fn apply(o: &mut Owner, t: &BoundWindow, e: &Event, edit: Option<isize>) -> Resu
     Ok(())
 }
 impl Job {
+    pub(crate) fn supervised(&self) -> bool { self.sky }
     pub(crate) fn run(
         self,
         state: &Mutex<InputState>,

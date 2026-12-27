@@ -345,6 +345,78 @@ internal static class SkydiveChecks
         Console.WriteLine("PASS Skydive grouped pipeline: notes, ordered input, skipped suffix, next group, once-only results");
     }
 
+    private static void FlowChecks()
+    {
+        long clock = 1250;
+        var round = new SkyConsoleRound(() => clock);
+        round.Start();
+        long at = SkydiveCommands.SubmissionTime(1100, 1200, 1250);
+        round.Published(true, at);
+        Require(!round.Allows(at) && round.Allows(at + 1) && at + 1 < clock);
+        var keyframes = new SkyKeyframes();
+        keyframes.Observed('F', 0);
+        var version = keyframes.Version;
+        keyframes.Observed('f', version);
+        Require(keyframes.Pending);
+        keyframes.Request(); keyframes.Observed('J', version);
+        Require(keyframes.Pending);
+        keyframes.Observed('J', keyframes.Version);
+        Require(!keyframes.Pending);
+        var flow = new SkyFlow();
+        static byte[] Packet(params int[] words) => words.SelectMany(x => BitConverter.GetBytes(x)).ToArray();
+        // This is the same fixed-width fixture as the Rust receiver test.
+        var frame = Packet(1,1,6,1,5,2,0,0,0,0,0,0,0,1,1,1,2,0,0,1);
+        Require(flow.Latest == null && !flow.Accept(frame[..^1]) && flow.Accept(frame));
+        Require(flow.Latest![5] == 2 && flow.Latest[13] == 1 && flow.Latest[17] == 0);
+        Require(!flow.Accept(frame));
+        Require(!flow.Accept(Packet(1,2,6,2,0,0,0,0,1,1,0,0,1,1,1,1,2,0,0,1)));
+        Require(flow.Accept(Packet(1,2,14,2,0,0,0,0,1,1,0,0,1,1,1,1,2,0,0,1)));
+        Require(!flow.Accept(Packet(1,3,14,3,0,3,4,2,1,1,0,0,1,1,1,1,2,0,1,1)));
+        var absent = new SkyFlow();
+        Require(!absent.Accept(Packet(1,1,6,0,0,1,0,0,1,1,0,0,0,0,0,0,0,0,0,0)));
+        Require(absent.Accept(Packet(1,1,6,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0)));
+        Require(absent.Accept(Packet(1,2,6,1,0,0,0,0,2,1,0,0,1,0,0,0,0,0,0,0)));
+        Require(absent.Latest![3] == 1 && absent.Latest[5] == 0);
+        foreach (bool edit in new[] { true, false })
+        {
+            bool current = true;
+            var states = new List<string>();
+            using var segment = new CancellationTokenSource();
+            var control = new SkyRunControl(null) { LocalConsole = true, InitialDraftCurrent = () => current,
+                InstructionStatus = (_, state) => states.Add(state) };
+            control.Attach(segment); control.FrameReady(); control.Ready();
+            Require(control.QueueInitial(Sentinel) && !control.QueueInitial(Sentinel));
+            var item = control.TakeInstruction()!.Value;
+            current = !edit;
+            Require(control.MayWrite(item.Id) == !edit && !control.MayWrite("other"));
+            if (edit) control.Unsent(item.Id); else control.Sent(item.Id);
+            Require(states.SequenceEqual(new[] { "queued", edit ? "discarded" : "sent" }));
+            control.QueuedDraftCurrent = () => false;
+            Require(control.SubmitLocal("manual"));
+            var manual = control.TakeInstruction()!.Value;
+            Require(!control.MayWrite(manual.Id));
+            control.Unsent(manual.Id);
+            Require(states[^1] == "discarded");
+            Require(!control.QueueInitial(Sentinel) && !control.MayWrite(item.Id));
+            control.ShowProgress("waiting"); control.Pause();
+            Require(control.Progress == null && control.TakeInstruction() == null && !control.QueueInitial(Sentinel));
+        }
+        var external = new SkyRunControl(null) { LocalConsole = false, InitialDraftCurrent = () => true };
+        Require(!external.QueueInitial(Sentinel));
+        var receiver = new SkydiveCommands();
+        for (int i = 1; i <= 2; i++)
+        {
+            var packet = JsonSerializer.SerializeToUtf8Bytes(new { v = 1, group = i, seq = i, items = new[] {
+                new { id = "test-" + i, at = 99, cmd = new { type = i == 1 ? "click" : "key" } } } });
+            var group = receiver.ReadGroup(packet, 100, 1000);
+            Require(!group.RetiredBy(0) && group.Actions().Length == 1);
+            Require(!SkySampleGate.Evidence(true, i + 1, i) && SkySampleGate.Evidence(false, i + 1, i));
+            group.Succeed(1000, 1691011200000L);
+            Require(group.Complete && group.TakeReceipt().Length > 0);
+        }
+        Console.WriteLine("PASS Skydive live flow: missing vs zero, reset, one typed route, edit, pause and split groups");
+    }
+
     private static void EncodingChecks()
     {
         SkydiveEncoding.Check(0, 0, 100, 100, 1280, 720);
@@ -691,6 +763,7 @@ internal static class SkydiveChecks
         FramePolicyChecks();
         await StaticDesktopAsync();
         PendingRecoveryChecks();
+        FlowChecks();
         EncodingChecks();
         await ConsoleChecks();
         await VoiceChecks();

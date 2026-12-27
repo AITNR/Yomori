@@ -300,4 +300,16 @@ extern "C" __declspec(dllexport) HRESULT sky_encode_v2(Encoder** state, ID3D11Te
     UINT stage{};
     return sky_encode_v3(state, texture, stamp, dst, capacity, size, width, height, code, luma, &stage);
 }
+// Called serially by the owner immediately before the next real sample. Success
+// means the codec accepted the request, not that the resulting access unit is IDR.
+extern "C" __declspec(dllexport) HRESULT sky_request_keyframe_v1(Encoder* encoder) noexcept {
+    if (!encoder || !encoder->mft) return E_INVALIDARG;
+    ComPtr<ICodecAPI> codec;
+    HRESULT hr = encoder->mft.As(&codec);
+    if (FAILED(hr)) return hr;
+    VARIANT value{};
+    value.vt = VT_UI4;
+    value.ulVal = 1;
+    return codec->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &value);
+}
 extern "C" __declspec(dllexport) void sky_release(Encoder* encoder) { delete encoder; }

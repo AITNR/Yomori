@@ -39,3 +39,41 @@ pub fn split_sps_pps_and_slice(au: &[u8]) -> (Vec<u8>, Vec<u8>, bool) {
     }
     (hdr, body, is_idr)
 }
+
+// Never reuse image slices. Parameter sets may only be reused within this fixed-size
+// encoder stream for an IDR which omitted both, never across sessions or partial updates.
+#[derive(Default)]
+pub struct VideoConfig(Vec<u8>);
+impl VideoConfig {
+    pub fn validate(&mut self, header: &[u8], idr: bool) -> Option<&[u8]> {
+        if !idr {
+            return Some(&[]);
+        }
+        if !header.is_empty() {
+            if header.len() > 65536 {
+                return None;
+            }
+            let has = |kind| {
+                header
+                    .windows(5)
+                    .any(|w| w[..3] == [0, 0, 1] && w[3] & 31 == kind)
+            };
+            if !has(7) || !has(8) {
+                return None;
+            }
+            self.0 = header.to_vec();
+        }
+        (!self.0.is_empty()).then_some(self.0.as_slice())
+    }
+}
+#[test]
+fn decoder_config_requires_both_sets_and_never_replays_slices() {
+    let mut c = VideoConfig::default();
+    assert!(c.validate(&[], true).is_none());
+    assert!(c.validate(&[0, 0, 1, 103, 1], true).is_none());
+    let sets = [0, 0, 0, 1, 103, 1, 0, 0, 1, 104, 2];
+    assert_eq!(c.validate(&sets, true), Some(sets.as_slice()));
+    assert_eq!(c.validate(&[], true), Some(sets.as_slice()));
+    assert_eq!(c.validate(&[], false), Some(&[][..]));
+    assert!(c.validate(&[0, 0, 1, 104, 2], true).is_none());
+}

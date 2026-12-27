@@ -64,7 +64,7 @@
 2. `start` 必填 `channel`、`target`、`scope`、`strategy`（`auto`、`absolute` 或 `relative`）、`text`（单行，最多 800 字）和随机 `request`（同客户端标识格式）。返回 `operation` 和 `pending_local_preview`。同一客户端在保留期内复用 `request` 只返回原操作，不替换内容。用户核对顶栏的外部来源、任务和目标后，点击开始才授权。选窗列表不承担授权。不能自动授权或开麦。
 3. `progress` 或 `result` 带 `operation` 查询，建议每 5 秒一次。15 秒未联系、原连接失效、监听器关闭或超时即撤销。只有本轮有效的进度、结果查询或获准的运行操作才刷新联系时间；`status`、重复启动和被拒绝的请求不续期。监听器重启后须重新列出目标并请求本机确认，旧 HTTP 请求、目标引用与操作摘要均不可转移至新监听器。操作总时限 120 秒，实时段共用 90 秒、60 次实际动作预算。`cursor` 单调递增；`steps` 表示已取得后续帧的投递计数，不代表任务成功。终态仅保留脱敏摘要约两分钟，`ended_unverified` 需人工核对。
 4. `instruct` 带 `operation`、新 `request` 和最多 256 字单行 `text`，只用于本轮修正。最多 8 条、一次一条；`queued` / `sending` / `sent` 分别表示排队、传输中、已写入数据通道。`discarded` / `unknown` 不重发；没有可校验的服务确认时 `serviceConfirmed` 和 `effectVerified` 保持 false。不得用修正扩大范围。
-5. `pause`、`resume`、`stop`、`handoff` 均带 `operation`。暂停断开实时连接，15 秒内仅同一授权可继续；本机手动暂停后只允许本人手动继续。未发送修正不重放。`stopping` 仍在收尾，等待终态；`uncertain` 不应继续下发。F8 或悬浮岛停止始终优先。
+5. `pause`、`resume`、`stop`、`handoff` 均带 `operation`。暂停断开实时连接，15 秒内仅同一授权可继续；本机手动暂停后只允许本人手动继续。恢复后只待命，原任务和未发送修正不重放；需要操作时请重新提交 `instruct`。`stopping` 仍在收尾，等待终态；`uncertain` 不应继续下发。F8 或悬浮岛停止始终优先。
 
 Skydive 普通目标需要配套 `unified_input_v1` 代理。多击按实际次数计入 60 次预算，不按一次服务消息计算。模型注记只在主控顶栏短暂显示，`progress`、`result` 不回传原文。受限动作不执行，普通拒绝不等于整段连接已结束。此扩展不增加外部 MCP 请求字段，不允许直接提交代理手势、目标代填或借用本机控制权。
 

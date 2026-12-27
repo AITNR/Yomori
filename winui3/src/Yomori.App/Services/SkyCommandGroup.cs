@@ -6,9 +6,10 @@ namespace Yomori.Services;
 
 // Only deterministic, pre-dispatch refusals are recoverable. No catch-all around a lease.
 internal enum SkyDeny { Unsupported = 1, Shape, Policy, Cursor, Mode, Position, Budget, Stale, Superseded, Hold, Ambiguous, Voice }
-internal sealed class SkyRefusal(SkyDeny reason) : Exception("Supervised request denied")
+internal sealed class SkyRefusal(SkyDeny reason, int detail = 0) : Exception("Supervised request denied")
 {
     internal SkyDeny Reason => reason;
+    internal int Detail => detail;
 }
 
 internal sealed class SkyCommandGroup(long group, long seq, List<Ready> commands)
@@ -22,6 +23,7 @@ internal sealed class SkyCommandGroup(long group, long seq, List<Ready> commands
     internal long? Scene { get; set; }
     internal Ready Next => commands[_results.Count];
     internal bool Due(long now) => !Complete && now >= _until;
+    internal bool RetiredBy(long highWater) => seq <= highWater;
     internal bool Superseded(long since, long highWater) => !Complete && (seq <= highWater || Next.Received <= since);
 
     internal static int Category(string kind) => kind switch

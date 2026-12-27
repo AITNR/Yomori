@@ -17,6 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
+#[path = "flow.rs"]
+mod flow;
+use flow::Flow;
 type Check<T> = std::result::Result<T, u8>;
 
 fn failure(v: &Value) -> u8 {
@@ -133,7 +136,11 @@ fn message(event: Option<RtcEvent>) -> Check<(Value, u64)> {
     };
     Ok((super::wire::unique(text.as_bytes()).ok_or(21u8)?, at))
 }
-async fn wait_created(rx: &mut mpsc::Receiver<RtcEvent>, answer: &Value) -> Check<()> {
+async fn wait_created(
+    rx: &mut mpsc::Receiver<RtcEvent>,
+    answer: &Value,
+    flow: &mut Flow,
+) -> Check<()> {
     let until = tokio::time::Instant::now() + SECOND * 8;
     loop {
         let (msg, _) = message(
@@ -141,6 +148,7 @@ async fn wait_created(rx: &mut mpsc::Receiver<RtcEvent>, answer: &Value) -> Chec
                 .await
                 .map_err(|_| 28u8)?,
         )?;
+        flow.observe(&msg);
         match classify(&msg, answer)? {
             Event::Created => return Ok(()),
             Event::Commands => return Err(27),
@@ -368,7 +376,12 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>) -> Check<()> {
     }
     rtc.set_answer_sdp(answer["sdp"].as_str().ok_or(6u8)?)
         .map_err(|_| 7u8)?;
-    wait_created(&mut events, &answer).await?;
+    let metrics = cfg["metrics"] == true;
+    let mut flow = Flow {
+        bootstrap: !prompt.trim().is_empty(),
+        ..Default::default()
+    };
+    wait_created(&mut events, &answer, &mut flow).await?;
     if rtc.shared().closed.load(Ordering::Acquire) {
         return Err(12);
     }
@@ -380,27 +393,55 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>) -> Check<()> {
     let mut pcm = voice::VoicePackets::default();
     let mut size = None;
     let mut previous = 0;
-    let mut inspect = false;
+    let mut inspect = flow.inspect > 0;
+    let mut sets = video::VideoConfig::default();
+    let mut stats_tick = tokio::time::interval(SECOND * 2);
+    stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let snapshot = |flow: &mut Flow| {
+        if metrics {
+            let data = flow.packet(
+                rtc.stats(),
+                rtc.shared().dc_open.load(Ordering::Acquire),
+                rtc.shared().pc_connected.load(Ordering::Acquire),
+                super::wire::tick(),
+            );
+            emit(b'T', &data)?;
+        }
+        Ok::<(), u8>(())
+    };
     let mut expires = tokio::time::Instant::now() + SECOND * 30;
     loop {
         if rtc.shared().closed.load(Ordering::Acquire) {
             return Err(12);
         }
         tokio::select! {
+            _=stats_tick.tick(), if metrics => {
+                snapshot(&mut flow)?;
+                rtc.request_stats();
+            }
             _=tokio::time::sleep_until(expires)=>return Err(19),
             event=events.recv()=>{
                 let (msg,at)=message(event)?;
-                match live(&msg,&answer)? {
+                flow.observe(&msg);
+                let event = match live(&msg,&answer) {
+                    Ok(event) => event,
+                    Err(code) => { snapshot(&mut flow)?; return Err(code); }
+                };
+                match event {
                     Event::TypedRefusal=>emit(b'N',&[])?,
                     Event::Notice=>{}, Event::Inspect=>inspect=true, Event::Created=>return Err(30),
-                    Event::Commands=>if let Some(batch)=stream.ingest(&msg,at)?{emit(b'D',&batch)?;},
+                    Event::Commands=>if let Some(batch)=stream.ingest(&msg,at)?{
+                        flow.ready=flow.ready.saturating_add(1);
+                        emit(b'D',&batch)?;
+                        if flow.ready==1 {snapshot(&mut flow)?;}
+                    },
                 }
             }
             packet=rx.recv()=>{
                 expires=tokio::time::Instant::now()+SECOND*30;
                 if rtc.shared().closed.load(Ordering::Acquire) { return Err(12); }
                 match packet.ok_or(14u8)? {
-                    (b'Q',_)=>{drop(rtc);emit(b'q',&[])?;return Ok(());},
+                    (b'Q',_)=>{snapshot(&mut flow)?;drop(rtc);emit(b'q',&[])?;return Ok(());},
                     (b'V',data) if data.len()>16=>{
                         let stamp=i64::from_le_bytes(data[..8].try_into().unwrap());
                         let w=i32::from_le_bytes(data[8..12].try_into().unwrap());
@@ -410,9 +451,14 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>) -> Check<()> {
                         if size!=Some((w,h)){return Err(15);}
                         let (hdr,body,idr)=video::split_sps_pps_and_slice(&data[16..]);
                         if body.is_empty() || (previous==0 && !idr){return Err(15);}
-                        rtc.push_video(&hdr,&body,w,h,idr);previous=stamp;
-                        let force=rtc.take_keyframe_request() || inspect;inspect=false;
-                        emit(if force {b'F'}else{b'f'},&[])?;
+                        let header=sets.validate(&hdr,idr).ok_or(55u8)?;
+                        let requested=rtc.take_keyframe_request() || inspect;
+                        inspect=false;
+                        if requested {flow.requests=flow.requests.saturating_add(1);}
+                        rtc.push_video(header,&body,w,h,idr);previous=stamp;
+                        flow.pushed=flow.pushed.saturating_add(1);
+                        if idr {flow.idrs=flow.idrs.saturating_add(1);}
+                        emit(if idr {b'J'} else if requested {b'F'} else {b'f'},&[])?;
                     }
                     (b'M',mut data) if voice && previous>0=>{
                         let packet=pcm.packet(&mut data,voice::now_ms().map_err(|_|16u8)?);data.fill(0);
@@ -422,8 +468,14 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>) -> Check<()> {
                         }
                         emit(if sent {b'm'}else{b'x'},&[])?;
                     }
-                    (b'I',data)=>{if !rtc.send_json(&append(&data)?){return Err(17);}emit(b'i',&[])?;}
-                    (b'K',data)=>{if !rtc.send_json(&stream.complete(&data)?){return Err(18);}emit(b'B',&[])?;}
+                    (b'I',data)=>{
+                        if !rtc.send_json(&append(&data)?){return Err(17);}
+                        let submitted=super::wire::tick();
+                        flow.appended=flow.appended.saturating_add(1);
+                        emit(b'i',&submitted.to_le_bytes())?;
+                        if flow.appended==1 {snapshot(&mut flow)?;}
+                    }
+                    (b'K',data)=>{if !rtc.send_json(&stream.complete(&data)?){return Err(18);}flow.results=flow.results.saturating_add(1);emit(b'B',&[])?;if flow.results==1 {snapshot(&mut flow)?;}}
                     _=>return Err(14),
                 }
             }
@@ -646,7 +698,11 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert!(wait_created(&mut rx, &answer).await.is_ok());
+        assert!(
+            wait_created(&mut rx, &answer, &mut Flow::default())
+                .await
+                .is_ok()
+        );
         for (msg, code) in [
             (
                 json!({"type":"error","error":{"param":"session.computer.keyboard.keys"}}),

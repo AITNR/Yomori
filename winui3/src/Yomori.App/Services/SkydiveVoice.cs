@@ -39,10 +39,11 @@ internal sealed class SkyConsoleRound(Func<long> clock)
         _published = long.MaxValue;
         HasText = false;
     }
-    internal void Published(bool text)
+    internal void Published(bool text, long? submitted = null)
     {
         if (!Active || Expired) throw new InvalidOperationException("指令已过期。");
-        _published = clock();
+        _published = submitted ?? clock();
+        if (_published > clock()) throw new InvalidOperationException("指令提交时间异常。");
         HasText |= text;
     }
     internal bool Allows(long received) => Active && !Expired && received > _published;
@@ -62,12 +63,42 @@ internal sealed class SkyRunControl(string? deviceId)
     internal bool StaticSharing { get; private set; }
     internal bool PreparingMic { get; private set; }
     private long _micRequested, _previousVideo;
+    private long _boostUntil;
+    private bool _initialConsidered;
+    private string? _initialId;
+    internal Func<bool>? InitialDraftCurrent { get; set; }
+    internal Func<bool>? QueuedDraftCurrent { get; set; }
+    internal string? Progress { get; private set; }
+    internal void ShowProgress(string? step)
+    {
+        if (Progress == step) return;
+        Progress = step;
+        Changed?.Invoke();
+    }
+    internal void BoostFrames() => _boostUntil = Environment.TickCount64 + 2500;
+    internal bool QueueInitial(string text)
+    {
+        if (_initialConsidered || !LocalConsole || !MediaReady || !Connected || string.IsNullOrWhiteSpace(text)) return false;
+        _initialConsidered = true;
+        if (InitialDraftCurrent?.Invoke() != true || !SubmitLocal(text)) return false;
+        _initialId = _queued?.Id;
+        return true;
+    }
+    internal bool MayWrite(string id) => _sending == id && Connected && MediaReady && !Paused && !WaitingForFrame && !ClosingRound &&
+        (!LocalConsole || QueuedDraftCurrent?.Invoke() != false) &&
+        (id != _initialId || InitialDraftCurrent?.Invoke() == true);
+    internal void Unsent(string id)
+    {
+        if (_sending != id) return;
+        _sending = null;
+        InstructionStatus?.Invoke(id, "discarded");
+    }
     private bool _needFrame;
     internal bool WantFastFrame()
     {
         bool request = _needFrame;
         _needFrame = false;
-        return request || PreparingMic || Voice.Enabled;
+        return request || Environment.TickCount64 < _boostUntil || PreparingMic || Voice.Enabled;
     }
     internal void ToggleMic(long now)
     {
@@ -162,6 +193,7 @@ internal sealed class SkyRunControl(string? deviceId)
     {
         if (_sending != id) return;
         _sending = null;
+        BoostFrames();
         InstructionStatus?.Invoke(id, "sent");
     }
     internal string DeviceId => deviceId ?? throw new InvalidOperationException();
@@ -224,6 +256,8 @@ internal sealed class SkyRunControl(string? deviceId)
     internal void Disconnect()
     {
         Connected = false;
+        Progress = null;
+        _boostUntil = 0;
         _hint = null;
         PreparingMic = StaticSharing = _needFrame = false;
         _previousVideo = 0;

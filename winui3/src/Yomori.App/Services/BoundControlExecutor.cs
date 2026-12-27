@@ -34,6 +34,22 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     internal readonly byte[] Luma = new byte[256];
     private byte[] _publishedLuma = [];
     internal int Confirmed { get; private set; }
+    private int _writes;
+    internal int Writes => Volatile.Read(ref _writes);
+    internal int Reports { get; private set; }
+    internal int Dispatched { get; private set; }
+    internal int ReleasedReports { get; private set; }
+    private AgentWriteProgress TrackWrite(SkySampleGate.Lease turn) => new(() =>
+    {
+        Interlocked.Increment(ref _writes);
+        turn.Dispose();
+    });
+    private void Record(InputReport report)
+    {
+        Reports++;
+        Dispatched += report.Dispatched;
+        if (report.Held == 0) ReleasedReports++;
+    }
     internal bool Resumable => !_uncertain && !_reserved && _held == 0 && Confirmed < Limit;
     internal string Strategy => policy.Strategy;
     internal void Reset() { _mode.Reset(); _sentAt = _since = _floor = _ticks = 0; _binding = null; }
@@ -47,6 +63,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         var t = slot.Window.Target;
         _session = new(t.Server, t.Generation, t.Epoch, slot.Window.Scope == SkyScope.SessionDesktop ? "sky-desktop" : "sky", slot.ControlSource, ct);
         if (!await _session.OpenAsync()) throw new CodexFailure("请更新配套代理并重新连接，或等待当前控制者释放。", CodexIssue.Target);
+        _writes = Reports = Dispatched = ReleasedReports = 0;
     }
     internal async Task CloseAsync()
     {
@@ -123,8 +140,9 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
             check();
             _uncertain = true;
             var result = await _session!.ExecuteAsync("[{\"type\":\"release\"}]", 1, _binding!, _width, _height,
-                slot.ClientWidth, slot.ClientHeight, _mode.Mode == "relative", 0, progress: new AgentWriteProgress(turn.Dispose));
+                slot.ClientWidth, slot.ClientHeight, _mode.Mode == "relative", 0, progress: TrackWrite(turn));
             if (result.Report is not { Held: 0, Statuses: ["succeeded"] } released) throw InputFailure(CodexIssue.InputRelease);
+            Record(released);
             _held = 0; _floor = released.Ticks; _uncertain = false;
         }
         finally { _releasing = false; }
@@ -137,16 +155,17 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         var originalMode = _epoch;
         using var turn = await _sampling.DispatchAsync(ct, () => CanSample && _sentAt != 0 &&
             Environment.TickCount64 - _sentAt is >= 950 and < 1500);
-        if (originalBinding != _binding || originalMode != _epoch) throw new SkyRefusal(SkyDeny.Superseded);
+        if (originalBinding != _binding || originalMode != _epoch)
+            throw new SkyRefusal(SkyDeny.Superseded, originalBinding != _binding ? 7 : _binding == "monitor-only" ? 8 : 9);
         remainingMs -= (int)Math.Clamp(Environment.TickCount64 - queued, 0L, 90_000L);
         ct.ThrowIfCancellationRequested();
         check();
         var items = group.Actions();
         var oldest = items.Min(i => i.Received);
-        if (items.Any(i => !authorized(i.Received))) throw new SkyRefusal(SkyDeny.Superseded);
+        if (items.Any(i => !authorized(i.Received))) throw new SkyRefusal(SkyDeny.Superseded, 10);
         if (Environment.TickCount64 - oldest is < 0 or >= 5000) throw new SkyRefusal(SkyDeny.Stale);
         if (!_mode.Stable || _sentAt == 0 || Environment.TickCount64 - _sentAt >= 1500 || oldest < _since ||
-            _binding is null or "monitor-only" || group.Scene.HasValue && group.Scene != _epoch) throw new SkyRefusal(SkyDeny.Mode);
+            _binding is null or "monitor-only" || group.Scene.HasValue && group.Scene != _epoch) throw new SkyRefusal(SkyDeny.Mode, _binding == "monitor-only" ? 8 : 11);
         group.Scene ??= _epoch;
         var actions = new JsonArray();
         int cost = 0, dx = 0, dy = 0;
@@ -175,7 +194,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         var binding = _binding;
         var before = _publishedLuma;
         _uncertain = true;
-        var progress = new AgentWriteProgress(turn.Dispose);
+        var progress = TrackWrite(turn);
         var session = _session!;
         var result = await session.ExecuteAsync(actions.ToJsonString(), items.Length, binding, _width, _height,
             slot.ClientWidth, slot.ClientHeight, _mode.Mode == "relative", Limit - Confirmed, remainingMs, progress);
@@ -199,6 +218,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
             throw InputFailure(result.Error == "INPUT_RETIRED" ? CodexIssue.InputRetired : CodexIssue.InputUnconfirmed);
         }
         ct.ThrowIfCancellationRequested(); check();
+        Record(report);
         if (report.Statuses.Any(s => s != "succeeded") || report.Dispatched != cost || binding != _binding) throw InputFailure(CodexIssue.InputUnconfirmed);
         _held = report.Held; _floor = report.Ticks; _uncertain = false;
         await EvidenceAsync(ct);
