@@ -186,6 +186,7 @@ public sealed partial class MainViewModel : ObservableObject
         MstscaxVisibilityGate.Resumed += ResumeAllMstscaxHosts;
 
         Config = _configManager.LoadForStartup(initializationCompleted);
+        RefreshControlLocks();
         try
         {
             if (!ScriptTaskIdentity.Migrate(Config.Tasks, [], null,
@@ -1859,6 +1860,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// </summary>
     private void HookRdpForAutoSave()
     {
+        RefreshControlLocks();
         if (!_autoSaveEnabled)
         {
             return;
@@ -1912,7 +1914,12 @@ public sealed partial class MainViewModel : ObservableObject
         ScheduleAutoSave();
     }
 
-    private void OnNestedConfigChangedForAutoSave(object? sender, PropertyChangedEventArgs e) => ScheduleAutoSave();
+    private void OnNestedConfigChangedForAutoSave(object? sender, PropertyChangedEventArgs e)
+    {
+        if (sender is RdpChannel && e.PropertyName is nameof(RdpChannel.Host) or nameof(RdpChannel.User) or nameof(RdpChannel.Id))
+            RefreshControlLocks();
+        ScheduleAutoSave();
+    }
 
     /// <summary>设置页直接绑到 <see cref="AppConfig"/> 的那些字段（关机 / 退出 / 自启 / 主题 / 更新…）。</summary>
     private void OnConfigChangedForAutoSave(object? sender, PropertyChangedEventArgs e) => ScheduleAutoSave();
@@ -2768,6 +2775,8 @@ public sealed partial class MainViewModel : ObservableObject
             if (!ValidateChannel(remote.Channel, runTasks)) return;
         }
 
+        using var sharing = remote == null ? null : BeforeChannelWork([remote.Channel]);
+        if (sharing?.Blocked == true) { await DialogHelper.ShowMessageAsync("无法开始", CodexObservationGuard.BusyReason); return; }
         if (!IsRunning)
         {
             ResetSessions(plan);
@@ -2902,6 +2911,13 @@ public sealed partial class MainViewModel : ObservableObject
         {
             LogCompatibilityRejection("channel-batch", blocked);
             _ = DialogHelper.ShowMessageAsync("任务无法执行", blocked.Reason);
+            return;
+        }
+        using var sharing = BeforeChannelWork(plan.ToLaunch.Select(entry => entry.Channel));
+        plan = AllowedChannels(plan, sharing);
+        if (sharing.Blocked && plan.ToLaunch.Count == 0 && plan.LocalTasks.Count == 0)
+        {
+            AppendLog(CodexObservationGuard.BusyReason);
             return;
         }
         _pendingScriptStarts++;
@@ -5963,6 +5979,16 @@ public sealed partial class MainViewModel : ObservableObject
         return channel is null ? null : FindExistingAgentServer(channel);
     }
 
+    // Read-only preflight for the experimental pop-out; never create or restart a gateway here.
+    internal (string Host, string User, string Generation)? InputProbeTarget(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id) || !IsSurfacePoppedOut(id) || !CanActivateWindow(id)) return null;
+        var channel = Config.Rdp.Channels.FirstOrDefault(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase));
+        if (channel is null || AllInputLocked(channel.Id) || channel.InputLocked || _agentSessions.IsBusyForDailyPlan(channel)) return null;
+        var generation = _agentSessions.TryGetServer(channel)?.CurrentGeneration;
+        return generation is null ? null : (channel.Host, channel.User, generation);
+    }
+
     /// <summary>供本机 MCP 无弹窗发起指定通道连接（不弹阻塞对话框，兼容全部四种远程连接方式）。</summary>
     public async Task<(bool Started, string Error)> ConnectChannelFromMcpAsync(string channelId)
     {
@@ -6108,7 +6134,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// </summary>
     /// <summary>这条通道的 mstscax 画面是否已锁定本机输入。</summary>
     public bool IsMstscaxInputLocked(string? channelId)
-        => SurfaceChannelPreference(channelId)?.InputLocked == true
+        => AllInputLocked(channelId) || SurfaceChannelPreference(channelId)?.InputLocked == true
            || (_channelMstscax.TryGetValue(channelId ?? string.Empty, out var surface)
                && !surface.InputEnabled
                && !IsMstscaxLayoutLocked(channelId));
@@ -6164,7 +6190,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         var manual = manualLocked ?? SurfaceChannelPreference(key)?.InputLocked == true;
-        var locked = !_mstscaxFullScreenInput.ContainsKey(key) && (manual || IsMstscaxLayoutLocked(key));
+        var locked = AllInputLocked(key) || (!_mstscaxFullScreenInput.ContainsKey(key) && (manual || IsMstscaxLayoutLocked(key)));
         return surface.SetInputEnabled(!locked, AppendLog) ? locked : null;
     }
 
@@ -6225,6 +6251,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// </summary>
     public bool? SetMstscaxInputLocked(string? channelId, bool locked)
     {
+        if (AllInputLocked(channelId)) return true;
         var key = channelId ?? string.Empty;
         if (!_channelMstscax.TryGetValue(key, out var surface) || surface.HostHwnd == IntPtr.Zero)
         {
@@ -6601,7 +6628,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// 没有内嵌连接时恒为 false —— 没画面就没得锁。
     /// </summary>
     public bool IsSurfaceInputLocked(string? channelId)
-        => (_embeds.TryGetValue(channelId ?? string.Empty, out var conn) && conn.InputLocked)
+        => AllInputLocked(channelId) || (_embeds.TryGetValue(channelId ?? string.Empty, out var conn) && conn.InputLocked)
            || SurfaceChannelPreference(channelId)?.InputLocked == true;
 
     /// <summary>这条通道的内嵌画面是否被本机静音（远端仍在出声，只是本机不放）。</summary>
@@ -6615,6 +6642,7 @@ public sealed partial class MainViewModel : ObservableObject
     /// </summary>
     public bool SetSurfaceInputLocked(string? channelId, bool locked)
     {
+        if (AllInputLocked(channelId)) return true;
         var key = channelId ?? string.Empty;
         if (!_embeds.TryGetValue(key, out var conn) || conn.Client is null)
         {
@@ -6622,6 +6650,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         conn.InputLocked = locked;
+        if (locked && CodexSessions.Testing && CodexSessions.Preview?.Target.Channel == key) _ = CodexSessions.StopAsync();
         PersistSurfaceToggle(key, channel => channel.InputLocked = locked);
         AppendSurfaceLog(key, locked
             ? "已锁定画面输入：鼠标穿透与键盘映射都停用，点「已锁定」可解锁。"
@@ -6992,6 +7021,7 @@ public sealed partial class MainViewModel : ObservableObject
         // 引用存在 conn 上，释放时用同一批委托实例解绑。
         var connectAt = Stopwatch.GetTimestamp();
         var client = new RdpEmbeddedClient { DiagnosticChannelId = key };
+        client.InputTarget = new CodexObservationGuard.Target(key, RdpTargets.IsLocal(normalized) ? BareUserName(conn.User) : "");
         var useDirectGpu = RdpTargets.IsLocal(normalized)
             && (IsDirectGpuMode || Array.Exists(Environment.GetCommandLineArgs(), a =>
                 string.Equals(a, "--enable-direct-gpu", StringComparison.OrdinalIgnoreCase)));
@@ -8144,6 +8174,8 @@ public sealed partial class MainViewModel : ObservableObject
             await DialogHelper.ShowMessageAsync("任务无法执行", blocked.Reason);
             return;
         }
+        using var sharing = BeforeChannelWork([channel]);
+        if (sharing.Blocked) { await DialogHelper.ShowMessageAsync("无法开始", CodexObservationGuard.BusyReason); return; }
         if (!ValidateChannel(channel, tasks) || !await EnsureChannelAgentsAsync(new[] { channel })) return;
 
         Task run = Task.CompletedTask;
@@ -8464,12 +8496,18 @@ public sealed partial class MainViewModel : ObservableObject
     private async Task RunChannelAsync(RdpChannelSession session, IReadOnlyList<TaskConfig> tasks,
         ChannelLaunchPolicy policy = ChannelLaunchPolicy.Normal, CalendarLaunchContext? calendar = null)
     {
+        using var sharing = session.Channel is { } targetChannel ? BeforeChannelWork([targetChannel]) : null;
         // Reserve the command ID before preflight so failures before sending can be matched
         // to the same UI and protocol records as a successful dispatch.
         var commandId = Guid.NewGuid().ToString("N")[..12];
         if (calendar is not null) calendar.BatchId = _runBatch.Id;
         try
         {
+            if (sharing?.Blocked == true)
+            {
+                await FinishStartupOnUiAsync(session, CodexObservationGuard.BusyReason, commandId);
+                return;
+            }
             AppendLog($"[通道：{session.DisplayName}] 批次 {_runBatch.Id} 准备执行指令 {commandId}。");
             await RunChannelCoreAsync(session, tasks, commandId, policy, calendar);
         }
@@ -8766,6 +8804,20 @@ public sealed partial class MainViewModel : ObservableObject
                 await FinishStartupOnUiAsync(session, lastIssue, commandId);
                 return;
             }
+            if (CodexObservationGuard.InControl(SharingTarget(channel)))
+            {
+                await FinishStartupOnUiAsync(session, CodexObservationGuard.BusyReason, commandId);
+                return;
+            }
+            // Keep the script's writer beyond the preflight stack until RunBatch settles this channel.
+            var owner = BeforeChannelWork([channel]);
+            if (owner.Blocked || session.CompletionReported || session.InputOwner != null)
+            {
+                owner.Dispose();
+                await FinishStartupOnUiAsync(session, CodexObservationGuard.BusyReason, commandId);
+                return;
+            }
+            session.InputOwner = owner;
             if (calendar is not null) calendar.MayHaveSent = true; // exception/unknown result: do not resend
             if (session.StopBeforeCommand) { await FinishStartupOnUiAsync(session, "已停止", command.Id); return; }
             var sent = (calendarGeneration ?? stallGeneration) is { } dispatchGeneration
