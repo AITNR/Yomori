@@ -10,6 +10,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\Yomori.Core\Yomori.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Compile Include="Program.cs" />
     <Compile Include="SurfaceSwapChecks.cs" />
     <Compile Include="../../src/Yomori.App/Models/SurfaceSwap.cs" Link="Production/Models/SurfaceSwap.cs" />
@@ -45,6 +49,12 @@
     <Compile Include="..\..\src\Yomori.App\Services\YomoriMcpServer.Scripts.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\YomoriMcpServer.Import.cs" />
     <Compile Include="ScriptAdaptationChecks.cs" />
+    <Compile Include="TaskEditingChecks.cs" />
+    <Compile Include="TaskMoveChecks.cs" />
+    <Compile Include="DispatchObservationChecks.cs" />
+    <Compile Include="..\..\src\Yomori.App\Application\Configuration\ConfigSaveCoordinator.cs" Link="Production\Application\Configuration\ConfigSaveCoordinator.cs" />
+    <Compile Include="..\..\src\Yomori.App\Application\Editing\ApplyTaskToggles.cs" Link="Production\Application\Editing\ApplyTaskToggles.cs" />
+    <Compile Include="..\..\src\Yomori.App\Application\Editing\TaskMoves.cs" Link="Production\Application\Editing\TaskMoves.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LaunchPreset.cs" Link="Production\Models\LaunchPreset.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LaunchPresetResolver.cs" Link="Production\Models\LaunchPresetResolver.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LauncherProfile.cs" Link="Production\Models\LauncherProfile.cs" />
@@ -102,6 +112,7 @@
     <Compile Include="..\..\src\Yomori.App\Services\ExternalLogTail.cs" Link="Production\Services\ExternalLogTail.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ExternalLogStore.cs;..\..\src\Yomori.App\Services\TaskLogFindings.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\ExternalLogGrammar.cs;..\..\src\Yomori.App\Models\*LogAdapter.cs;..\..\src\Yomori.App\Models\ExternalLogProjector.cs;..\..\src\Yomori.App\Models\LogLabelMap.cs" />
+    <Compile Include="..\..\src\Yomori.App\Modules\ScriptAdapters\Contracts\*.cs;..\..\src\Yomori.App\Modules\ScriptAdapters\BuiltInCatalog.cs;..\..\src\Yomori.App\Modules\ScriptAdapters\BuiltIns\**\*AdapterDescriptor.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\TaskTypeModels.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ExternalLogPipeline.cs;..\..\src\Yomori.App\Services\LogLabelStore.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\TaskLogModel.cs;..\..\src\Yomori.App\Services\TaskLogPanel.cs;..\..\src\Yomori.App\Services\TaskLogTokenizer.cs" />

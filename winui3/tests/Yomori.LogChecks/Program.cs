@@ -5,6 +5,8 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using Yomori.Models;
+using Yomori.Modules.ScriptAdapters;
+using Yomori.Modules.ScriptAdapters.Contracts;
 using Yomori.Services;
 
 Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
@@ -26,6 +28,14 @@ if (args.Length > 0 && string.Equals(args[0], "--replay", StringComparison.Ordin
 
 using var failureLogs = new TempDirectory();
 FailureLog.Configure(failureLogs.Path, Path.Combine(failureLogs.Path, "emergency"));
+// One failed load for all differential tests. Keep the real default catalog untouched.
+var catalogCause = new InvalidOperationException("password=catalog-private-credential");
+var catalogAttempts = 0;
+var failedCatalog = ExternalLogAdapterRegistry.CreateCatalogSource(() =>
+{
+    Interlocked.Increment(ref catalogAttempts);
+    throw new TypeInitializationException("catalog-private-type", catalogCause);
+});
 var tests = new (string Name, Action Run)[]
 {
     ("Agent payload identity checks current files and logs an unreadable payload", () => TestAgentPayloadIdentity(failureLogs.Path)),
@@ -60,6 +70,22 @@ var tests = new (string Name, Action Run)[]
     ("RdpBridge reports polling failures, recovery and malformed rows", TestRdpBridgeFailureLogs),
     ("RdpChannelSession isolation and bounded collections", TestRdpChannelSession),
     ("ExternalLogFilter normalization and classification", TestExternalLogFilter),
+    ("Catalog initialization failure preserves both registry paths and logs once without private data",
+        () => TestCatalogInitializationFailure(failureLogs.Path, failedCatalog)),
+    ("External log adapter selection preserves legacy family precedence", () => TestExternalLogSelection(failedCatalog)),
+    ("BetterGI catalog reports matching rules and creates independent adapters", TestBetterGICatalog),
+    ("March7th, MaaEnd and MAA_bbb catalogs preserve explicit routing and factories", TestRemainingAdapterCatalog),
+    ("Catalog freezes input and orders rules across descriptors", TestAdapterCatalogOrder),
+    ("Catalog validation rejects conflicting or incomplete descriptors", TestAdapterConflicts),
+    ("Extension manifests enforce host compatibility, capabilities and built-in IDs", ExtensionManifestChecks.CheckContract),
+    ("Extension resources reject unsafe paths and reparse points", ExtensionManifestChecks.CheckPaths),
+    ("Extension package validation preserves the last confirmed snapshot", ExtensionManifestChecks.CheckUpdates),
+    ("Test-only descriptor and projection, tick and reset failure recovery", TestFixtureAdapter),
+    ("External log content probe respects line 32, binding and raw view", () => TestExternalLogProbe(failedCatalog)),
+    ("All adapter streams match legacy projections across ticks and resets", () => TestAdapterReplay(failedCatalog)),
+    ("BetterGI projects matching panel, node and archive events", TestBetterGIProjection),
+    ("BetterGI clock boundaries, explicit reset and stream isolation", TestBetterGILifecycle),
+    ("Local tail and agent projection retain their distinct entry hints", TestAdapterEntryPoints),
     ("External log screenshot timing and incremental boundary", TestExternalLogErrorScreenshot),
     ("ExternalLogTail incremental, rotation, partial lines and encoding", TestExternalLogTail),
     ("ExternalLogTail large backlog drains in order across polls", TestExternalLogTailLargeBacklog),
@@ -100,6 +126,93 @@ if (failures.Count > 0)
 }
 
 return 0;
+
+// Fixed results from 6d5a2f8e. A family's path used to win even over the next family's preset.
+static void TestExternalLogSelection(Lazy<BuiltInCatalog?> failed)
+{
+    void Check(string? expected, ExternalLogAdapterHint? hint)
+    {
+        var current = ExternalLogAdapterRegistry.Select(hint);
+        var legacy = ExternalLogAdapterRegistry.Select(hint, failed);
+        var label = $"{hint?.PresetId}/{hint?.EntryName}/{hint?.LogPath}/{hint?.LogPattern}";
+        Same($"{label} legacy", expected, legacy?.Id);
+        Same($"{label} catalog", expected, current?.Id);
+        Same($"{label} parser", legacy?.GetType(), current?.GetType());
+    }
+
+    const string marchPath = @"D:\March7thAssistant_v2.7\logs\today.log";
+    const string bgiPath = "D:/BetterGI_1.2/log/renamed.log";
+    Check(null, null);
+    Check(null, new());
+    Check(null, new() { PresetId = null!, EntryName = null!, LogPath = null!, LogPattern = null! });
+    Check(null, new() { PresetId = "  ", EntryName = "  ", LogPath = "  ", LogPattern = "  " });
+    Check("m7a", new() { PresetId = " M7A :main" });
+    Check("m7a", new() { EntryName = "D:/bin/March7th Launcher.exe" });
+    Check("m7a", new() { EntryName = "march7th assistant.EXE" });
+    Check("m7a", new() { LogPath = marchPath });
+    Check("m7a", new() { LogPath = marchPath, LogPattern = " 20??-??-??.LOG " });
+    Check(null, new() { LogPath = marchPath, LogPattern = "*.log" });
+    Check(null, new() { PresetId = "m7a2:main", EntryName = "March7th.exe", LogPattern = "20??-??-??.log" });
+
+    Check("bgi", new() { PresetId = " BGI :oneDragon:more " });
+    Check("bgi", new() { PresetId = "bgi" });
+    Check("bgi", new() { EntryName = @" D:\bin\bEtTeRgI.EXE " });
+    Check("bgi", new() { EntryName = "D:/bin/ BetterGI.exe" });
+    Check("bgi", new() { LogPath = bgiPath });
+    Check("bgi", new() { LogPath = "logs/BETTER-GENSHIN-IMPACT20260202.log" });
+    Check("bgi", new() { LogPattern = "custom-Better-Genshin-Impact*.log" });
+    Check(null, new() { PresetId = "bgi2:start", EntryName = "BetterGI.exe.bak", LogPath = "Better-GI/log", LogPattern = "BetterGI*.log" });
+    Check(null, new() { PresetId = "other:bgi", EntryName = "BetterGI/Launcher.exe" });
+
+    Check("maaend", new() { PresetId = " MaaEnd :autostart" });
+    Check("maaend", new() { EntryName = "bin/MAAEND.exe" });
+    Check("maaend", new() { LogPath = "MaaEnd-2/debug/maafw.log" });
+    Check(null, new() { PresetId = "maaend2", EntryName = "MaaEnd-beta.exe", LogPath = "debug/maafw.log" });
+    Check("maabbb", new() { PresetId = " MaaBBB :direct" });
+    Check("maabbb", new() { EntryName = "MAB.exe" });
+    Check("maabbb", new() { EntryName = "bin/Maa_bbb.exe" });
+    Check("maabbb", new() { LogPath = "MAA_bbb_v1/debug/gui.log" });
+    Check(null, new() { PresetId = "maabbb2", EntryName = "MFW.exe", LogPath = "debug/gui.log" });
+    Check("maaend", new() { PresetId = "maabbb:direct", LogPath = "debug/MAAFW.log", LogPattern = "gui.log" });
+    Check("maaend", new() { EntryName = "mab.exe", LogPattern = "maa.log" });
+    Check("maabbb", new() { EntryName = "mab.exe", LogPattern = "gui.log;maafw.log" });
+    Check("maabbb", new() { LogPath = "Maa_bbb/debug", LogPattern = "MAA.LOG; GUI.log" });
+    Check("maaend", new() { LogPath = @"D:\Maa_bbb\debug\Maa.log", LogPattern = "gui.log;maafw.log" });
+    Check("maaend", new() { PresetId = "maabbb", LogPath = "debug/gui.log", LogPattern = "maafw.log" });
+    Check("maabbb", new() { PresetId = "maabbb", LogPath = "debug/maafw.log.bak" });
+    Check(null, new() { EntryName = "MFW.exe", LogPath = "debug/maafw.log", LogPattern = "maa.log" });
+
+    Check("m7a", new() { PresetId = "bgi:start", LogPath = marchPath });
+    Check("m7a", new() { PresetId = "m7a:main", LogPath = bgiPath });
+    Check("m7a", new() { EntryName = "BetterGI.exe", LogPath = marchPath });
+    Check("m7a", new() { EntryName = "March7th Launcher.exe", LogPattern = "better-genshin-impact*.log" });
+    Check("bgi", new() { PresetId = "bgi:start", LogPath = marchPath, LogPattern = "*.log" });
+    Check("bgi", new() { PresetId = "bgi:start", EntryName = "BetterGI.exe", LogPath = bgiPath });
+    Check("bgi", new() { PresetId = "maaend:autostart", EntryName = "Maa_bbb.exe", LogPath = bgiPath });
+    Check("bgi", new() { PresetId = "maabbb:direct", EntryName = "BetterGI.exe", LogPath = "MaaEnd/maa.log" });
+    Check("maaend", new() { PresetId = "maabbb:direct", LogPath = "MaaEnd/gui.log" });
+    Check("maaend", new() { PresetId = "maaend", EntryName = "Maa_bbb.exe", LogPattern = "gui.log" });
+    Check("maaend", new() { PresetId = "maabbb", EntryName = "MaaEnd.exe", LogPattern = "gui.log" });
+    Check("bgi", new() { PresetId = "maabbb", LogPath = "BetterGI/maafw.log" });
+    Check("m7a", new() { PresetId = "maaend", EntryName = "mab.exe", LogPath = marchPath });
+
+    // Cross each real preset, entry and directory with both log filenames, including absent hints.
+    string[] ids = ["m7a", "bgi", "maaend", "maabbb", ""];
+    string[] entries = ["March7th Assistant.exe", "BetterGI.exe", "MaaEnd.exe", "mab.exe", ""];
+    string[] folders = ["March7thAssistant_v2", "BetterGI", "MaaEnd", "Maa_bbb", "unknown"];
+    for (var preset = 0; preset < ids.Length; preset++)
+    for (var entry = 0; entry < entries.Length; entry++)
+    for (var folder = 0; folder < folders.Length; folder++)
+    foreach (var file in new[] { "gui.log", "maafw.log" })
+    {
+        var winner = ids[Math.Min(preset, Math.Min(entry, folder))];
+        if (winner == "maabbb" && file == "maafw.log") winner = "maaend";
+        Check(winner.Length == 0 ? null : winner, new()
+        {
+            PresetId = ids[preset], EntryName = entries[entry], LogPath = $"{folders[folder]}/debug/{file}",
+        });
+    }
+}
 
 static int WriteSyntheticLog(string[] args)
 {
@@ -853,6 +966,633 @@ const string ShellWarnLine =
 
 /// <summary>三月七那种"本来就是人话"的日志：一条都不许投影掉。</summary>
 const string March7thLine = "[13:04:50] 当前界面：手机菜单";
+
+// The archive fixture has a Yomori timestamp in front of the actual Serilog header.
+static string BetterGIHeader(string level = "INF") =>
+    ForeignLine["[13:12:47] ".Length..].Replace("[INF]", $"[{level}]", StringComparison.Ordinal);
+
+static List<ExternalLogLine> ProjectLine(ExternalLogPipeline pipeline, string raw)
+{
+    var result = new List<ExternalLogLine>();
+    pipeline.Append(ExternalLogFilter.Parse(raw, null), raw, null, result);
+    return result;
+}
+
+// Check the catalog directly too. A registry fallback must not hide a broken descriptor.
+static void TestBetterGICatalog()
+{
+    var catalog = BuiltInCatalog.Default;
+    void Check(MatchInput input, string rule, int order)
+    {
+        Assert(catalog.Select(input, out var match), $"catalog did not select {rule}");
+        Same("selection reason", new Selection("bgi", rule, order), match);
+        Assert(catalog.Create(match, out var first) && first is BetterGILogAdapter, $"factory for {rule}");
+        Assert(catalog.Create(match, out var second) && second is BetterGILogAdapter &&
+            !ReferenceEquals(first, second), "factory must not cache parser state");
+    }
+
+    Check(new(" BGI :oneDragon", "BetterGI.exe", "BetterGI/log", []), "preset", 0);
+    Check(new(null, @"D:\bin\BETTERGI.exe ", "BetterGI/log", []), "entry", 1);
+    Check(new(null, null, "BetterGI_v1/log", []), "log-path", 2);
+    Check(new(null, null, "log", ["better-genshin-impact*.log"]), "log-path", 2);
+    Assert(!catalog.Select(new(null, null, null, []), out _), "empty catalog hints");
+    Assert(!catalog.Select(new("bgi2", "BetterGI.exe.bak", "log", ["BetterGI*.log"]), out _),
+        "near matches must not select BetterGI");
+    var header = BetterGIHeader();
+    Assert(catalog.Probe([header, "读取失败", header], out var probe), "valid BGI content");
+    Same("content selection", new Selection("bgi", "content-probe", int.MaxValue), probe);
+    Assert(catalog.Create(probe, out var adapter) && adapter is BetterGILogAdapter, "factory after BGI probe");
+    Assert(!catalog.Probe([header, "---", header], out _), "missing BGI body");
+    Assert(!catalog.Probe([header, TaskStartLine, header], out _), "MaaFW marker excludes BGI");
+    Assert(!catalog.Probe([header, "2026-11-05 21:32:05,502 | INFO | 当前界面", header], out _),
+        "March7th standard line excludes BGI");
+}
+
+static void TestRemainingAdapterCatalog()
+{
+    var catalog = BuiltInCatalog.Default;
+    Same("built-in descriptor count", 4, catalog.Descriptions.Count);
+    Assert(catalog.Descriptions.Select(item => item.AdapterId).SequenceEqual(new[] { "m7a", "bgi", "maaend", "maabbb" }),
+        "built-in descriptor order");
+
+    void Check(MatchInput input, Selection expected, Type adapterType)
+    {
+        Assert(catalog.Select(input, out var selected), $"catalog did not select {expected.AdapterId}/{expected.RuleId}");
+        Same("selection reason", expected, selected);
+        Assert(catalog.Create(selected, out var first) && first?.GetType() == adapterType,
+            $"factory for {expected.AdapterId}/{expected.RuleId}");
+        Assert(catalog.Create(selected, out var second) && second?.GetType() == adapterType &&
+            !ReferenceEquals(first, second), $"factory isolation for {expected.AdapterId}/{expected.RuleId}");
+    }
+
+    Check(new("m7a:main", null, null, []), new("m7a", "preset", -30), typeof(March7thLogAdapter));
+    Check(new(null, "bin/March7th Assistant.exe", null, []), new("m7a", "entry", -29), typeof(March7thLogAdapter));
+    Check(new(null, null, "March7thAssistant_v2/logs", ["20??-??-??.log"]),
+        new("m7a", "log-path", -28), typeof(March7thLogAdapter));
+
+    Check(new("maaend:auto-on-launch", null, null, []), new("maaend", "preset", 100), typeof(MaaEndLogAdapter));
+    Check(new(null, "MaaEnd.exe", null, []), new("maaend", "entry", 101), typeof(MaaEndLogAdapter));
+    Check(new(null, null, "MaaEnd/debug", []), new("maaend", "log-path", 102), typeof(MaaEndLogAdapter));
+
+    Check(new("maabbb:direct", null, null, ["maafw.log"]),
+        new("maaend", "maabbb-preset-kernel", 200), typeof(MaaEndLogAdapter));
+    Check(new(null, "mab.exe", null, ["maa.log"]),
+        new("maaend", "maabbb-entry-kernel", 201), typeof(MaaEndLogAdapter));
+    Check(new(null, null, "Maa_bbb/debug/MAAFW.log", ["gui.log;maafw.log"]),
+        new("maaend", "maabbb-log-path-kernel", 202), typeof(MaaEndLogAdapter));
+    Check(new(null, "Maa_bbb.exe", null, ["maafw.log;gui.log"]),
+        new("maabbb", "entry", 211), typeof(MaaBbbLogAdapter));
+    Check(new(null, null, "MAA_bbb_v1/debug/gui.log", ["gui.log;maafw.log"]),
+        new("maabbb", "log-path", 212), typeof(MaaBbbLogAdapter));
+    Check(new("maabbb:direct", null, null, ["gui.log"]),
+        new("maabbb", "preset", 210), typeof(MaaBbbLogAdapter));
+
+    var marchLine = "2026-11-05 21:32:05,502 | INFO | 当前界面：手机菜单";
+    var marchFrame = "+----------------------+";
+    Assert(catalog.Probe([marchLine, marchFrame], out var marchProbe), "March7th content probe");
+    Same("March7th probe selection", new Selection("m7a", "content-probe", int.MaxValue), marchProbe);
+    Assert(catalog.Create(marchProbe, out var marchAdapter) && marchAdapter is March7thLogAdapter,
+        "March7th probe factory");
+    Assert(!catalog.Probe([TaskStartLine, TaskDoneLine], out _),
+        "MaaFW and MAA_bbb families remain explicit-only");
+}
+
+void TestCatalogInitializationFailure(string logDirectory, Lazy<BuiltInCatalog?> failed)
+{
+    var production = BuiltInCatalog.Default;
+    var hint = new ExternalLogAdapterHint { PresetId = "bgi:catalog-private-account", LogPath = @"D:\catalog-private-path\today.log" };
+    var header = BetterGIHeader();
+    string[] lines = [header, "catalog-private-raw-line", header];
+    Parallel.For(0, 64, i =>
+    {
+        var adapter = i % 2 == 0 ? ExternalLogAdapterRegistry.Select(hint, failed)
+            : ExternalLogAdapterRegistry.DetectByContent(lines, failed);
+        Assert(adapter is BetterGILogAdapter, "both paths must retain BetterGI after initialization failure");
+    });
+    Same("fallback entry before later family", "bgi",
+        ExternalLogAdapterRegistry.Select(new() { PresetId = "maaend", EntryName = "BetterGI.exe" }, failed)?.Id);
+    Same("fallback path", "bgi", ExternalLogAdapterRegistry.Select(new() { LogPath = "BetterGI/log" }, failed)?.Id);
+    Same("fallback to MaaEnd", "maaend", ExternalLogAdapterRegistry.Select(new() { PresetId = "maaend" }, failed)?.Id);
+    Same("fallback to MAA_bbb", "maabbb", ExternalLogAdapterRegistry.Select(new() { EntryName = "mab.exe" }, failed)?.Id);
+    Same("unknown hints remain unbound", null, ExternalLogAdapterRegistry.Select(new(), failed));
+    Same("missing body remains unbound", null, ExternalLogAdapterRegistry.DetectByContent([header, "---", header], failed));
+    Same("March7th probe survives catalog failure", "m7a", ExternalLogAdapterRegistry.DetectByContent(
+        ["2026-11-05 21:32:05,502 | INFO | 当前界面", "+-----------+"], failed)?.Id);
+    Assert(failed.IsValueCreated && failed.Value is null, "failed catalog must stay unavailable");
+    Equal(1, catalogAttempts, "all calls must share one initialization attempt");
+
+    var healthy = ExternalLogAdapterRegistry.CreateCatalogSource(() => new BuiltInCatalog([FixtureLogAdapter.Description]));
+    Assert(ExternalLogAdapterRegistry.Select(hint, healthy) is null &&
+        ExternalLogAdapterRegistry.DetectByContent(lines, healthy) is null, "a healthy catalog miss must not run legacy rules");
+    Assert(ExternalLogAdapterRegistry.DetectByContent([TaskStartLine, "fixture-line"], healthy) is FixtureLogAdapter,
+        "a healthy probe owns its foreign-line policy and must see the unfiltered input");
+    Assert(ReferenceEquals(production, BuiltInCatalog.Default) && ExternalLogAdapterRegistry.Select(hint) is BetterGILogAdapter &&
+        ExternalLogAdapterRegistry.DetectByContent(lines) is BetterGILogAdapter, "production catalog remains independent");
+
+    var journal = ReadFailureJournal(logDirectory);
+    var warning = journal.Single(line => line.Contains("[failure-v1] external-log-adapter.catalog-init ", StringComparison.Ordinal));
+    Assert(warning.EndsWith(FormattableString.Invariant($" - {catalogCause.HResult} warning"), StringComparison.Ordinal),
+        "record only the numeric root cause without an exception or correlation");
+    Assert(journal.All(line => !line.Contains("catalog-private-", StringComparison.Ordinal)),
+        "omit raw lines, paths, accounts, exception text and credentials from the entire journal");
+}
+
+static void TestAdapterCatalogOrder()
+{
+    var fixture = FixtureLogAdapter.Description;
+    var bgi = BuiltInCatalog.Default.Descriptions.Single(item => item.AdapterId == "bgi");
+    // Interleave BGI (20) between two fixture rules registered backwards (30, 10).
+    // Sorting only the descriptors, or sorting each one's rules separately, cannot satisfy both winners.
+    var rules = new List<MatchRule>
+    {
+        new("fixture-path", 30, input => input.LogPath == "fixture.log"),
+        fixture.Rules.Single() with { LegacyOrder = 10 },
+    };
+    var entry = bgi.Rules.Single(rule => rule.RuleId == "entry") with { LegacyOrder = 20 };
+    var source = new List<AdapterDescriptor> { fixture with { Rules = rules }, bgi with { Rules = [entry] } };
+    var catalog = new BuiltInCatalog(source);
+    source.Clear();
+    rules.Clear();
+    Same("snapshot retains both descriptors", 2, catalog.Descriptions.Count);
+    var frozen = catalog.Descriptions.Single(item => item.AdapterId == fixture.AdapterId);
+    Same("snapshot retains both fixture rules", 2, frozen.Rules.Count);
+    CheckReadOnly(catalog.Descriptions, fixture);
+    CheckReadOnly(frozen.Rules, entry);
+
+    var hints = new MatchInput(null, "BetterGI.exe", "fixture.log", []);
+    CheckWinner(hints, new Selection("bgi", "entry", 20));
+    CheckWinner(hints with { PresetId = fixture.AdapterId }, new Selection(fixture.AdapterId, "fixture-preset", 10));
+    CheckWinner(hints with { Entry = null }, new Selection(fixture.AdapterId, "fixture-path", 30));
+
+    void CheckWinner(MatchInput input, Selection expected)
+    {
+        Assert(catalog.Select(input, out var selected), $"missing match for {expected.RuleId}");
+        Same("global rule order", expected, selected);
+    }
+
+    static void CheckReadOnly<T>(IReadOnlyList<T> items, T replacement)
+    {
+        if (items is not IList<T> list) return;
+        try { list[0] = replacement; }
+        catch (NotSupportedException) { return; }
+        throw new InvalidOperationException($"Published {typeof(T).Name} collection is writable");
+    }
+}
+
+static void TestAdapterConflicts()
+{
+    var bgi = BuiltInCatalog.Default.Descriptions.Single(item => item.AdapterId == "bgi");
+    var fixture = FixtureLogAdapter.Description;
+    var rule = fixture.Rules.Single();
+
+    void Reject(string label, AdapterDescriptor candidate)
+    {
+        try { _ = new BuiltInCatalog([bgi, candidate]); }
+        catch (InvalidOperationException) { return; }
+        throw new InvalidOperationException($"Catalog accepted {label}");
+    }
+
+    Reject("blank ID", fixture with { AdapterId = " " });
+    Reject("duplicate ID", fixture with { AdapterId = bgi.AdapterId });
+    Reject("duplicate order", fixture with { Rules = [rule with { LegacyOrder = bgi.Rules[0].LegacyOrder }] });
+    Reject("duplicate order within descriptor", fixture with { Rules = [rule, rule with { RuleId = "other" }] });
+    Reject("missing factory", fixture with { Create = null! });
+    Reject("missing rules", fixture with { Rules = null! });
+    Reject("no rules", fixture with { Rules = [] });
+    Reject("null rule", fixture with { Rules = [null!] });
+    Reject("blank rule ID", fixture with { Rules = [rule with { RuleId = "" }] });
+    Reject("missing predicate", fixture with { Rules = [rule with { Accept = null! }] });
+    Reject("reserved content probe ID", fixture with { Rules = [rule with { RuleId = "content-probe" }] });
+    Reject("reserved content probe order", fixture with { Rules = [rule with { LegacyOrder = int.MaxValue }] });
+}
+
+static void TestFixtureAdapter()
+{
+    var descriptor = FixtureLogAdapter.Description;
+    var hints = new MatchInput(descriptor.AdapterId, null, null, []);
+    var production = BuiltInCatalog.Default;
+    var created = 0;
+    AdapterDescriptor Counted(AdapterDescriptor item) => item with
+    {
+        Create = () => { created++; return item.Create(); },
+    };
+    var catalog = new BuiltInCatalog([.. production.Descriptions.Select(Counted), Counted(descriptor)]);
+    Assert(catalog.Select(hints, out var selected), "isolated catalog matches fixture hints");
+    Same("fixture selection", new Selection(descriptor.AdapterId, "fixture-preset", FixtureLogAdapter.Order), selected);
+    Assert(!catalog.Probe(["unrelated"], out _), "fixture probe rejects unrelated content");
+    Assert(catalog.Probe(["fixture-line"], out var probed), "isolated catalog detects fixture content");
+    Same("fixture content selection", new Selection(descriptor.AdapterId, "content-probe", int.MaxValue), probed);
+    Assert(catalog.Select(new("bgi:start", null, null, []), out var other) && other.AdapterId == "bgi",
+        "obtain a valid rule belonging to another descriptor");
+    var explicitOnly = new BuiltInCatalog([Counted(descriptor with { Probe = null })]);
+    Assert(explicitOnly.Select(hints, out var sameRule) && sameRule == selected,
+        "the catalog without a probe still recognizes the same explicit rule");
+    Same("registration, selection and probing never create parsers", 0, created);
+
+    void Reject(BuiltInCatalog target, Selection invalid, string reason)
+    {
+        var accepted = target.Create(invalid, out var result);
+        Same(reason, (false, true, 0), (accepted, result is null, created));
+    }
+
+    Reject(catalog, selected with { RuleId = "unknown-rule" }, "unknown rule ID");
+    Reject(catalog, selected with { Order = selected.Order + 1 }, "incorrect explicit order");
+    Reject(catalog, other with { AdapterId = selected.AdapterId }, "rule and order belong to another descriptor");
+    Reject(catalog, probed with { Order = selected.Order }, "incorrect content probe order");
+    Reject(explicitOnly, probed, "descriptor has no content probe");
+
+    void RejectFactory(string reason, Func<IExternalLogAdapter> factory)
+    {
+        var calls = 0;
+        var invalid = new BuiltInCatalog([descriptor with { Create = () => { calls++; return factory(); } }]);
+        foreach (var selection in new[] { selected, probed })
+        {
+            var before = calls;
+            var accepted = invalid.Create(selection, out var result);
+            Same($"{reason} after {selection.RuleId}", (false, true, 1), (accepted, result is null, calls - before));
+        }
+    }
+
+    RejectFactory("null factory result", () => null!);
+    RejectFactory("wrong adapter ID", () => new BetterGILogAdapter());
+
+    Assert(catalog.Create(selected, out var adapter) && adapter is FixtureLogAdapter, "fixture factory after selection");
+    Assert(catalog.Create(probed, out var detected) && detected is FixtureLogAdapter, "fixture factory after probe");
+    Assert(created == 2 && !ReferenceEquals(adapter, detected), "each stream starts with an independent fixture");
+    var contentPipeline = new ExternalLogPipeline(ExternalLogViews.Panel, null, detected);
+    var projected = ProjectLine(contentPipeline, "fixture-line").Single();
+    Same("probed adapter projects and preserves the original", ("fixture:fixture-line", "fixture-line", true),
+        (projected.Text, projected.ArchiveText, projected.Compact));
+
+    var pipeline = new ExternalLogPipeline(ExternalLogViews.Panel, null, adapter);
+    var original = ExternalLogFilter.Parse("fault", ["fault"]);
+    var rows = new List<ExternalLogLine>();
+    pipeline.Append(original, "fault", ["fault"], rows);
+    Assert(ReferenceEquals(original, rows.Single()) && rows[0].KeywordHit, "projection failure preserves original row");
+    Same("projection resumes on the next row", "fixture:ok", ProjectLine(pipeline, "ok").Single().Text);
+    Same("tick retains rows produced before an exception", "queued", pipeline.Tick().Single().Text);
+    Same("tick recovers without duplicating rows", 0, pipeline.Tick().Count);
+    pipeline.Reset();
+    Same("adapter that throws on reset is detached", null, pipeline.Adapter);
+    foreach (var raw in new[] { BetterGIHeader(), "读取失败", BetterGIHeader() }) ProjectLine(pipeline, raw);
+    Same("probe resumes after failed reset", "bgi", pipeline.Adapter?.Id);
+    Same("other stream still works after failure", "fixture:ok", ProjectLine(contentPipeline, "ok").Single().Text);
+
+    Assert(production.Descriptions.All(item => item.AdapterId != descriptor.AdapterId), "fixture leaked into default catalog");
+    Assert(!production.Select(hints, out _) && !production.Probe(["fixture-line"], out _) &&
+        !production.Create(selected, out var foreign) && foreign is null, "production cannot use isolated registration");
+    Same("fixture hints absent from registry", null, ExternalLogAdapterRegistry.Select(new() { PresetId = descriptor.AdapterId }));
+    Same("fixture content absent from registry", null, ExternalLogAdapterRegistry.DetectByContent(["fixture-line"]));
+}
+
+static void TestExternalLogProbe(Lazy<BuiltInCatalog?> failed)
+{
+    Same("the probe budget is part of the compatibility contract", 32, ExternalLogPipeline.AdapterProbeLimit);
+    const string standard = "2026-11-05 21:32:05,502 | INFO | 当前界面：手机菜单";
+    const string frame = "+-----------+";
+    const string body = "配置组任务执行: 1/4";
+    const string separator = "----------";
+    var header = BetterGIHeader();
+    string[] bgi = [header, body, header];
+    string[] march = [standard, frame];
+    string? Detect(params string[] lines)
+    {
+        var current = ExternalLogAdapterRegistry.DetectByContent(lines);
+        var legacy = ExternalLogAdapterRegistry.DetectByContent(lines, failed);
+        Same($"probe at {lines.Length} lines", legacy?.GetType(), current?.GetType());
+        return current?.Id;
+    }
+
+    Same("no content", null, Detect());
+    Same("no lines", null, ExternalLogAdapterRegistry.DetectByContent(null!, failed));
+    Same("standard line alone is insufficient", null, Detect(standard));
+    Same("title alone is insufficient", null, Detect("| 开始 |"));
+    Same("a title can precede the standard line", "m7a", Detect("| 开始 |", standard));
+    Same("a completion rule also qualifies", "m7a", Detect(standard, "--- 完成 ---"));
+    Same("partial frame is not a frame", null, Detect(standard, "+---"));
+    Same("one header is insufficient", null, Detect(header, body));
+    Same("separator is not a body", null, Detect(header, separator, header));
+    Same("archive timestamps are not Serilog headers", null, Detect(ForeignLine, body, ForeignLine));
+    Same("skip null lines", "bgi", Detect(null!, header, body, header));
+    Same("standard line excludes BGI", null, Detect(standard, header, body, header));
+    Same("standard and frame still select March7th", "m7a", Detect(standard, frame, header, body, header));
+    Same("MaaFW marker excludes BGI", null, Detect(TaskStartLine, header, body, header));
+    Same("late foreign marker excludes BGI", null, Detect(header, body, header, "][TRC][Px"));
+    Same("late foreign marker excludes March7th", null, Detect(standard, frame, "][DBG][Px"));
+    Same("MaaFW marker excludes March7th", null, Detect(standard, frame, NodeLine));
+    Same("MaaFW has no content adapter", null, Detect(TaskStartLine, FocusLine, TaskDoneLine));
+    const string gui = "[2026-11-06 07:46:51,123][INFO][logoutput_widget.py][L1234][_append_log] | [INFO] 开始加载资源……";
+    Same("MFW GUI has no content adapter", null, Detect(gui, gui, ShellWarnLine));
+
+    foreach (var (id, sample, other) in new[] { ("bgi", bgi, march), ("m7a", march, bgi) })
+    {
+        // Neither family can bind on just one line. Start at 1/32/33, then also place
+        // the last required marker at 32/33. Padding cannot satisfy the BGI body rule.
+        foreach (var last in new[] { sample.Length, 31 + sample.Length, 32 + sample.Length, 32, 33 }.Distinct())
+        {
+            var pipeline = new ExternalLogPipeline(ExternalLogViews.Panel, false, null);
+            var input = Enumerable.Repeat(separator, last - sample.Length).Concat(sample).ToArray();
+            Same($"{id} whole sample is detectable even at {last}", id, Detect(input));
+            var history = new List<ExternalLogLine>();
+            for (var index = 0; index < input.Length; index++)
+            {
+                var raw = input[index];
+                pipeline.Append(ExternalLogFilter.Parse(raw, null), raw, null, history);
+                var bound = index + 1 == last && last <= 32;
+                if (index < 32)
+                    Same($"{id} prefix {index + 1} of {last}", bound ? id : null, Detect(input[..(index + 1)]));
+                Same($"{id} marker at {last}, line {index + 1}", bound ? id : null, pipeline.Adapter?.Id);
+            }
+            // Both the matching Serilog header and the matching box rule are hidden.
+            var emitted = last <= 32 ? last - 1 : last;
+            Assert(history.Select(line => line.Text).SequenceEqual(input.Take(emitted)),
+                $"{id} at {last}: no retroactive rewrite or loss of pre-probe rows");
+            var selected = pipeline.Adapter;
+            foreach (var raw in other) ProjectLine(pipeline, raw);
+            Assert(ReferenceEquals(selected, pipeline.Adapter), $"{id} at {last}: binding or exhaustion is final");
+
+            pipeline.Reset();
+            Same("reset drops the content binding", null, pipeline.Adapter);
+            foreach (var raw in other) ProjectLine(pipeline, raw);
+            Same("reset renews the probe budget", id == "bgi" ? "m7a" : "bgi", pipeline.Adapter?.Id);
+        }
+
+        var explicitAdapter = ExternalLogAdapterRegistry.Select(new() { PresetId = id });
+        var configured = new ExternalLogPipeline(ExternalLogViews.Panel, false, explicitAdapter);
+        foreach (var raw in other) ProjectLine(configured, raw);
+        Assert(ReferenceEquals(explicitAdapter, configured.Adapter), "content cannot replace an explicit selection");
+
+        foreach (var adapter in new[] { null, explicitAdapter })
+        {
+            var rawView = new ExternalLogPipeline(ExternalLogViews.Raw, false, adapter);
+            foreach (var raw in sample)
+            {
+                var row = ProjectLine(rawView, raw).Single();
+                Same("raw view keeps text", raw, row.Text);
+                Same("raw view keeps archive", raw, row.ArchiveText);
+                Assert(!row.Compact && ReferenceEquals(adapter, rawView.Adapter), "raw view bypasses probing and projection");
+            }
+        }
+    }
+}
+
+// The MaaFW samples above are archive rows. The dedicated parser receives the original file lines.
+static string KernelInput(string archive) => archive["[13:17:13] ".Length..];
+
+static string GuiInput(string body) =>
+    "[2026-11-06 07:46:51,123][INFO][logoutput_widget.py][L1234][_append_log] | " + body;
+
+static void TestAdapterReplay(Lazy<BuiltInCatalog?> failed)
+{
+    const string info = "2026-11-05 21:32:05,502 | INFO | ";
+    Check(new() { PresetId = "m7a:main" }, "m7a", [info + "当前界面：手机菜单"],
+        ["| 开始运行 |", info + "任务列表："], ExternalLogKind.Notice,
+        ["2026-11-05 21:32:05,503 | ERROR | 读取失败", "--- 完成 ---"]);
+    Check(new() { PresetId = "bgi:start" }, "bgi", [BetterGIHeader(), "奖励已领取"],
+        [BetterGIHeader("ERR")], ExternalLogKind.Plain,
+        [BetterGIHeader(), "配置组任务执行: 1/4", BetterGIHeader("ERR"), "读取失败", BetterGIHeader(), "→ \"任务结束\""]);
+    Check(new() { PresetId = "maabbb:direct", LogPattern = "gui.log;maafw.log" }, "maabbb",
+        [GuiInput("[INFO] 设备连接成功")], [GuiInput("[INFO] 执行任务: 登录")], ExternalLogKind.Heartbeat,
+        [GuiInput("[ERROR] 读取失败"), GuiInput("[INFO] 所有任务都已完成")]);
+    foreach (var preset in new[] { "maaend", "maabbb" })
+        Check(new() { PresetId = preset, LogPath = "debug/maafw.log" }, "maaend",
+            [KernelInput(TaskStartLine)], [KernelInput(FocusLine)], ExternalLogKind.Heartbeat,
+            [KernelInput(InternalWarnLine), KernelInput(TaskDoneLine)]);
+
+    void Check(ExternalLogAdapterHint hint, string id, string[] repeated, string[] pending,
+        ExternalLogKind tickKind, string[] finish)
+    {
+        var current = ExternalLogAdapterRegistry.Select(hint) ?? throw new InvalidOperationException(id);
+        var legacy = ExternalLogAdapterRegistry.Select(hint, failed) ?? throw new InvalidOperationException(id);
+        var peer = ExternalLogAdapterRegistry.Select(hint) ?? throw new InvalidOperationException(id);
+        Same("replay parser IDs", (id, id, id), (current.Id, legacy.Id, peer.Id));
+        Assert(!ReferenceEquals(current, legacy) && !ReferenceEquals(current, peer), $"{id} shares state");
+
+        // Compare every public projection field, including metadata-only drops, archive text and null ticks.
+        ExternalLogProjection? Compare(long at, string? raw = null)
+        {
+            ExternalLogProjection? Step(IExternalLogAdapter parser) =>
+                raw is null ? parser.Tick(at) : parser.Project(raw, at);
+            var expected = Step(legacy);
+            var actual = Step(current);
+            Same($"{id} at {at}", JsonSerializer.Serialize(expected), JsonSerializer.Serialize(actual));
+            return actual;
+        }
+
+        ExternalLogProjection? Repeat(long at, bool other = false)
+        {
+            ExternalLogProjection? last = null;
+            foreach (var raw in repeated)
+            {
+                last = other ? peer.Project(raw, at) : Compare(at, raw);
+                at++;
+            }
+            return last;
+        }
+
+        var first = Repeat(100);
+        Assert(first is { Emit: true, Compact: true } && first.NodeText == repeated[^1], $"{id} first projection");
+        Same($"{id} peer starts independently", JsonSerializer.Serialize(first), JsonSerializer.Serialize(Repeat(100, true)));
+        Assert(Repeat(200) is { Emit: false }, $"{id} duplicate was not suppressed");
+        current.Reset();
+        legacy.Reset();
+        Assert(Repeat(300, true) is { Emit: false }, $"{id} reset leaked to the other stream");
+        Assert(Compare(310, "unrelated") is { UseRaw: true }, $"{id} must pass unknown input");
+        Same($"{id} reset restores first projection", JsonSerializer.Serialize(first), JsonSerializer.Serialize(Repeat(400)));
+
+        long now = 500;
+        foreach (var raw in pending) Compare(now++, raw);
+        Same($"{id} pending output", tickKind, Compare(61_000)?.Kind);
+        Same($"{id} flushes once", null, Compare(61_001));
+        now = 62_000;
+        ExternalLogProjection? last = null;
+        foreach (var raw in finish) last = Compare(now++, raw);
+        Same($"{id} final event", ExternalLogKind.TaskDone, last?.Kind);
+        current.Reset();
+        legacy.Reset();
+        Same($"{id} no stale events", null, Compare(400_000));
+    }
+}
+
+static IExternalLogAdapter SelectBetterGI() =>
+    ExternalLogAdapterRegistry.Select(new() { PresetId = "bgi:oneDragon" })
+    ?? throw new InvalidOperationException("BetterGI selection failed");
+
+static void TestBetterGIProjection()
+{
+    var events = new[]
+    {
+        ("INF", "→ \"任务启动！\"", "▶ 任务启动", ExternalLogKind.TaskStart, ExternalLogLevel.Info),
+        ("INF", "配置组任务执行: 1/4", "▸ 配置组任务执行 1/4", ExternalLogKind.Node, ExternalLogLevel.Info),
+        ("WRN", "重试中", "⚠ 重试中", ExternalLogKind.Warn, ExternalLogLevel.Warn),
+        ("ERR", "读取失败", "✗ 读取失败", ExternalLogKind.TaskFail, ExternalLogLevel.Error),
+        ("INF", "→ \"任务结束\"", "✔ 任务结束", ExternalLogKind.TaskDone, ExternalLogLevel.Info),
+    };
+    foreach (var view in new[] { ExternalLogViews.Panel, ExternalLogViews.Node })
+    {
+        var pipeline = new ExternalLogPipeline(view, null, SelectBetterGI());
+        var unknown = ProjectLine(pipeline, March7thLine).Single();
+        Same("orphan line passes through", (March7thLine, false), (unknown.Text, unknown.Compact));
+        foreach (var (tag, body, panel, kind, level) in events)
+        {
+            Same($"{tag} metadata stays hidden", 0, ProjectLine(pipeline, BetterGIHeader(tag)).Count);
+            var row = ProjectLine(pipeline, body).Single();
+            Same($"{view} {tag} display", view == ExternalLogViews.Node ? body : panel, row.Text);
+            Same($"{view} {tag} raw and archive", (body, body, body), (row.Raw, row.NodeText, row.ArchiveText));
+            Same($"{view} {tag} metadata", (kind, level, "13:12:46", true, false),
+                (row.Kind, row.Level, row.SourceTime, row.Compact, row.KeywordHit));
+            Same("dedicated parser does not update MaaFW counters", ("", 0, 0),
+                (pipeline.Projector.CurrentTaskLabel, pipeline.Projector.NodeCount, pipeline.Projector.FailedTasks));
+        }
+        Same("no pending output", 0, pipeline.Tick().Count);
+    }
+}
+
+static void TestBetterGILifecycle()
+{
+    const string notice = "奖励已领取";
+    var header = BetterGIHeader();
+    var error = BetterGIHeader("ERR");
+    var adapter = SelectBetterGI();
+    Assert(adapter.Project(error, 100).MetaOnly, "error header waits for body");
+    Same("header remains pending at 1999 ms", null, adapter.Tick(2099));
+    var expired = adapter.Tick(2100) ?? throw new InvalidOperationException("pending header lost");
+    Same("unpaired header at 2000 ms", (error, error, ExternalLogKind.Plain, "13:12:46"),
+        (expired.PanelText, expired.NodeText, expired.Kind, expired.SourceTime));
+    Same("expired header level", ExternalLogLevel.Error, expired.Level);
+    Same("header flushed only once", null, adapter.Tick(2101));
+
+    adapter.Project(header, 3000);
+    Same("first notice", "  " + notice, adapter.Project(notice, 3001).PanelText);
+    adapter.Project(header, 5000);
+    Assert(!adapter.Project(notice, 5001).Emit, "duplicate at 2000 ms is suppressed");
+    adapter.Project(header, 5002);
+    Same("notice after window", "  " + notice, adapter.Project(notice, 5003).PanelText);
+    adapter.Reset();
+    adapter.Project(header, 5004);
+    Same("reset clears duplicate history", "  " + notice, adapter.Project(notice, 5005).PanelText);
+    adapter.Project(error, 5100);
+    Same("error before continuation", "✗ 读取失败", adapter.Project("读取失败", 5101).PanelText);
+    const string continuation = "   at Example.Read()";
+    var trace = adapter.Project(continuation, 5102);
+    Same("continuation is archive only", ("", continuation), (trace.PanelText, trace.NodeText));
+    Same("continuation pending", null, adapter.Tick(7101));
+    var summary = adapter.Tick(7102) ?? throw new InvalidOperationException("missing continuation summary");
+    Same("continuation summary", ("⋯ 后续 1 行（原文见归档）", ExternalLogKind.Heartbeat),
+        (summary.PanelText, summary.Kind));
+    Same("summary is not repeated", null, adapter.Tick(7103));
+
+    var a = new ExternalLogPipeline(ExternalLogViews.Panel, null, SelectBetterGI());
+    var b = new ExternalLogPipeline(ExternalLogViews.Panel, null, SelectBetterGI());
+    Assert(!ReferenceEquals(a.Adapter, b.Adapter), "separate streams need separate adapters");
+    ProjectLine(a, header);
+    ProjectLine(b, error);
+    Same("A has its own level", ExternalLogLevel.Info, ProjectLine(a, notice).Single().Level);
+    ProjectLine(a, error);
+    var bound = a.Adapter;
+    a.Reset();
+    Assert(ReferenceEquals(bound, a.Adapter), "explicit binding survives reset");
+    Same("A discards its pending header", notice, ProjectLine(a, notice).Single().Text);
+    Same("B preserves pending error across A reset", "✗ " + notice, ProjectLine(b, notice).Single().Text);
+}
+
+static void TestAdapterEntryPoints()
+{
+    using var temp = new TempDirectory();
+    const string progress = "配置组任务执行: 1/4";
+    const string failure = "读取失败";
+    const string march = "2026-11-05 21:32:05,502 | INFO | 当前界面：手机菜单";
+    var gui = GuiInput("[INFO] 执行任务: 登录");
+    var kernel = KernelInput(TaskStartLine);
+    foreach (var view in new[] { ExternalLogViews.Panel, ExternalLogViews.Node })
+    {
+        Check(view, "March7th Launcher.exe", "m7a:main", [march],
+            [("  当前界面：手机菜单", march, ExternalLogKind.Notice)]);
+        Check(view, "BetterGI.exe", "bgi:start", [BetterGIHeader(), progress, BetterGIHeader("ERR"), failure],
+            [("▸ 配置组任务执行 1/4", progress, ExternalLogKind.Node), ("✗ 读取失败", failure, ExternalLogKind.TaskFail)]);
+        Check(view, "MaaEnd.exe", "maaend:direct", [kernel],
+            [("▶ 任务开始：VisitFriendsMain", kernel, ExternalLogKind.TaskStart)]);
+        Check(view, "mab.exe", "maabbb:direct", [gui], [("▸ 执行任务：登录", gui, ExternalLogKind.Node)]);
+    }
+
+    void Check(string view, string entry, string preset, string[] input,
+        (string Panel, string Archive, ExternalLogKind Kind)[] expected)
+    {
+        var path = Path.Combine(temp.Path, "trace.log");
+        File.WriteAllLines(path, input, new UTF8Encoding(false));
+        var task = new TaskConfig
+        {
+            Name = "fixture", ScriptPath = Path.Combine(temp.Path, entry),
+            ExternalLogEnabled = true, ExternalLogPath = path, ExternalLogPattern = "*.log",
+            ExternalLogEncoding = ExternalLogEncodings.Utf8, ExternalLogFollowTail = false,
+            ExternalLogRecursive = false, ExternalLogView = view,
+        };
+        Assert(task.ExternalLogActive, "fixture must pass the local log collection gate");
+        // Mirror ScriptRunner.StartExternalLogTail. AgentLogProjector.ConfigureTasks
+        // deliberately omits the executable even though the task has a ScriptPath.
+        var hint = new ExternalLogAdapterHint
+        {
+            PresetId = task.LaunchPresetId, EntryName = Path.GetFileName(task.ScriptPath),
+            LogPath = task.ExternalLogPath, LogPattern = task.ExternalLogPattern,
+        };
+        using var tail = new ExternalLogTail(task.ExternalLogPath, task.ExternalLogPattern,
+            task.ExternalLogEncoding, task.ExternalLogFollowTail, temp.Path,
+            task.ExternalLogRecursive, task.ExternalLogView, hint);
+        var local = tail.Drain(task.ExternalLogKeywords);
+        var node = view == ExternalLogViews.Node;
+        Same($"{entry} local entry selects immediately", expected.Length, local.Count);
+        for (var i = 0; i < expected.Length; i++)
+        {
+            var (panel, archive, kind) = expected[i];
+            Same($"{entry} local {view} row {i}", (node ? archive : panel, archive, kind, true),
+                (local[i].Text, local[i].ArchiveText, local[i].Kind, local[i].Compact));
+        }
+
+        // A temporary directory can itself contain a family name. Agent frames need only a neutral log hint.
+        task.ExternalLogPath = @"C:\fixtures\trace.log";
+        var agent = new AgentLogProjector(baseDirectory: temp.Path);
+        LogFrame[] Replay()
+        {
+            agent.ConfigureTasks([task], captureModelErrors: false, correlation: "adapter-fixture");
+            return input.SelectMany((raw, index) => agent.Project(new LogFrame
+            {
+                TaskName = task.DisplayName, Id = "fixture-command", Seq = index + 1,
+                Message = raw, Time = "01:02:03", CaptureTail = 42,
+            })).ToArray();
+        }
+
+        var remote = Replay();
+        if (entry == "BetterGI.exe")
+        {
+            Same("remote without preset has two pre-probe rows", 3, remote.Length);
+            Same("remote retains initial text", (input[0], progress, local[1].Text),
+                (remote[0].Message, remote[1].Message, remote[2].Message));
+            Same("remote switches only after probe", (false, false, true),
+                (remote[0].Compact, remote[1].Compact, remote[2].Compact));
+            Same("remote preserves source sequence", (1L, 2L, 4L), (remote[0].Seq, remote[1].Seq, remote[2].Seq));
+            Same("remote error", (failure, "TaskFail", "error", true, "13:12:46"),
+                (remote[2].ArchiveMessage, remote[2].Kind, remote[2].Level, remote[2].IsAbnormal, remote[2].Time));
+        }
+        else
+        {
+            var row = remote.Single();
+            Assert(!row.Compact, $"{entry} remote must not select by executable alone");
+            // The generic MaaFW projector still emits a task start, without dedicated formatting.
+            if (entry == "MaaEnd.exe") Same("generic kernel event", "TaskStart", row.Kind);
+            else Same($"{entry} remote keeps original", input[0], row.Message);
+        }
+        Assert(remote.All(row => row.Id == "fixture-command" && row.TaskName == task.DisplayName &&
+            row.CaptureTail == 0 && row.AnalysisErrors.Count == 0), "projection retains routing without new capture events");
+
+        task.LaunchPresetId = preset;
+        remote = Replay();
+        Same($"{entry} remote explicit preset selects immediately", local.Count, remote.Length);
+        for (var i = 0; i < local.Count; i++)
+            Same($"{entry} remote {view} row {i}", (local[i].Text, local[i].ArchiveText, local[i].Kind.ToString(), true),
+                (remote[i].Message, remote[i].ArchiveMessage, remote[i].Kind, remote[i].Compact));
+        agent.EndDiagnostics();
+    }
+}
 
 /// <summary>断言辅助（参数顺序：说明在前）。本地函数套一层，避免和上面的 Equal 混淆。</summary>
 static void Same(string message, object? expected, object? actual)
@@ -2081,6 +2821,42 @@ static void TestFrameTimingReportFailure(string logDirectory)
     Equal(1, journal.Count(row => row.Contains("mcp-frame.timing-report-failed ") && row.Contains($" {channel} ")),
         "the callback failure is recorded once with its channel");
     Assert(journal.All(row => !row.Contains(privateText)), "exception messages are omitted from the journal");
+}
+
+sealed class FixtureLogAdapter : IExternalLogAdapter
+{
+    private const string FixtureId = "test-only-adapter";
+    public const int Order = 1000;
+    public static AdapterDescriptor Description { get; } = new(FixtureId,
+        [new MatchRule("fixture-preset", Order, input => input.PresetId == FixtureId)],
+        () => new FixtureLogAdapter(), lines => lines.Contains("fixture-line"));
+
+    private bool _faulted;
+    private int _ticks;
+    public string Id => FixtureId;
+
+    public ExternalLogProjection Project(string rawLine, long nowMs)
+    {
+        if (rawLine == "fault")
+        {
+            _faulted = true;
+            throw new InvalidDataException("fixture projection failure");
+        }
+        return ExternalLogProjection.CompactLine("fixture:" + rawLine, rawLine, ExternalLogKind.Notice, "");
+    }
+
+    public ExternalLogProjection? Tick(long nowMs) => _ticks++ switch
+    {
+        0 => ExternalLogProjection.CompactLine("queued", "queued", ExternalLogKind.Heartbeat, ""),
+        1 => throw new InvalidDataException("fixture tick failure"),
+        _ => null,
+    };
+
+    public void Reset()
+    {
+        if (_faulted) throw new InvalidDataException("fixture reset failure");
+        _ticks = 0;
+    }
 }
 
 sealed class TempDirectory : IDisposable

@@ -4,8 +4,11 @@ using System.Net.Sockets;
 using System.Reflection;
 using System.Text.Json;
 using System.Text;
+using Yomori.Domain.Runs;
 using Yomori.Models;
 using Yomori.Services;
+using Yomori.UseCases.Configuration;
+using Yomori.UseCases.Editing;
 
 if (args.Length is 2 or 3 && args[0] == "--adaptations")
 {
@@ -66,6 +69,14 @@ var tests = new (string Name, Func<Task> Run)[]
     }),
     ("Channel status survives a failed live-log drain and cleanup", TestChannelPollFailure),
     ("Run batch records failed startup and finishes once despite broken UI observers", TestRunBatchCompletion),
+    ("Dispatch rules and edit results come from one independent core assembly", TestCoreAssemblyBoundary),
+    ("Dispatch attempt facts preserve delivery evidence and terminal idempotence", TestDispatchAttemptFactMatrix),
+    ("Channel completion flags and stop precedence match the original polling rules", TestDispatchCompletion),
+    ("Dispatch observations stay isolated from live batch settlement", () =>
+    {
+        DispatchObservationChecks.Run();
+        return Task.CompletedTask;
+    }),
     ("Legacy concurrent-group tasks finish sequentially", TestLegacyConcurrentGroupSequential),
     ("TaskCompleted event exceptions do not hang and release workers", TestTaskCompletedExceptionReleasesSlots),
     ("Delayed Enter is cancellable without a dedicated sleeper", TestDelayedEnterCancellation),
@@ -111,6 +122,16 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Batch launch preserves spaced arguments and identifies its detached worker", TestBatchLaunchRelay),
     ("Process waits distinguish unavailable handles from a real exit code", TestProcessWaitEvidence),
     ("Script adaptation signing, schema, snapshot and display-only rules", ScriptAdaptationChecks.Run),
+    ("Task editing and config save coordination preserves apply, rollback and rejection order", () =>
+    {
+        TaskEditingChecks.Run();
+        return Task.CompletedTask;
+    }),
+    ("Moving tasks preserves ordering and undo across channels", () =>
+    {
+        TaskMoveChecks.Run();
+        return Task.CompletedTask;
+    }),
     ("OneDragon binds and updates the installed launcher family and runs source checkouts", OneDragonInstallationChecks.Run),
     ("GPU log panel preserves order, archive and explicit early end", TestTaskLogPanel),
     ("Projection and failed asynchronous analysis preserve archives and diagnostic evidence", TestLogProjectionFailures),
@@ -465,6 +486,22 @@ static Task TestChannelPollFailure()
     return Task.CompletedTask;
 }
 
+static Task TestCoreAssemblyBoundary()
+{
+    var core = typeof(DispatchAttempt).Assembly;
+    Assert(core.GetName().Name == "Yomori.Core" && core != Assembly.GetExecutingAssembly(),
+        "Dispatch rules must be consumed through the core project reference.");
+    Assert(typeof(DispatchAttemptState).Assembly == core && typeof(DispatchCompletion).Assembly == core &&
+        typeof(ConfigEditResult).Assembly == core &&
+        typeof(TaskToggleApplyResult).Assembly == core && typeof(ConfigEditFailureStage).Assembly == core &&
+        typeof(TaskToggleFailureReason).Assembly == core,
+        "The runner must not compile its own copy of the dispatch state or edit results.");
+    Assert(typeof(RunBatch).Assembly != core && typeof(TaskToggleChange).Assembly != core &&
+        typeof(ConfigSaveCoordinator).Assembly != core && typeof(ApplyTaskToggles).Assembly != core,
+        "Live sessions, mutable tasks and persistence belong to the host.");
+    return Task.CompletedTask;
+}
+
 static Task TestRunBatchCompletion()
 {
     const string commandId = "e2a0b3ef741c";
@@ -482,18 +519,94 @@ static Task TestRunBatchCompletion()
     {
         Assert(batch.Register(remote) && batch.Register(failedStartup) && batch.Register(local) && !batch.Register(remote),
             "Each registered session counts once.");
+        Assert(remote.InstanceId.Length == 32 && retired.InstanceId.Length == 32 &&
+            remote.InstanceId != retired.InstanceId,
+            "Separate session objects have separate instance identities even for one channel.");
         var failed = new RunPartResult("启动失败组", true, true, "任务配置准备失败", ["任务配置准备失败"]);
         Assert(batch.TryComplete(failedStartup, failed) && !batch.TryComplete(failedStartup, failed),
             "A failure without a dispatched command still settles its own slot once.");
         Assert(!batch.TryComplete(retired, failed) && batch.PendingCount == 2 && !batch.TryFinalize(),
             "A previous session with the same channel ID cannot consume a live slot.");
 
+        var queued = batch.DescribeAttempt(remote);
+        Assert(queued.Delivery == DispatchDeliveryEvidence.Registered &&
+            queued.Execution == DispatchExecutionResult.NotStarted && !queued.Settled,
+            "A registered RunBatch session remains undelivered until a command is tracked.");
+
         remote.Events.CollectionChanged += (_, _) => throw new IOException(sensitive);
         remote.ExternalLogs.CollectionChanged += (_, _) => throw new IOException(sensitive);
         var now = DateTimeOffset.Now;
         remote.Begin(commandId, 1, now);
         Assert(remote.CommandId == commandId && remote.Events.Count == 0 && remote.ExternalLogs.Count == 0,
-            "An observer exception while clearing the panel cannot break tracking of an accepted command.");
+            "An observer exception while clearing the panel cannot break command tracking.");
+
+        var tracked = batch.DescribeAttempt(remote);
+        Assert(tracked.Identity.BatchId == batch.Id && tracked.Identity.ChannelId == remote.ChannelId &&
+            tracked.Identity.SessionId == remote.InstanceId && tracked.Identity.CommandId == commandId &&
+            tracked.Delivery == DispatchDeliveryEvidence.Unknown &&
+            tracked.Execution == DispatchExecutionResult.NotStarted && !tracked.Settled,
+            "Tracking a command without an ACK cannot prove delivery.");
+
+        var observedProgress = batch.Observe(remote,
+            new DispatchAttemptFact(DispatchFactKind.Progress, tracked.Identity, EventSequence: 1));
+        Assert(!observedProgress.Ignored && observedProgress.State.Execution == DispatchExecutionResult.Running &&
+            observedProgress.State.Delivery == DispatchDeliveryEvidence.Unknown &&
+            batch.ObservedAttempt(remote)?.Execution == DispatchExecutionResult.Running,
+            "RunBatch records a production progress observation without changing the session itself.");
+
+        var progress = DispatchAttempt.Decide(tracked,
+            new DispatchAttemptFact(DispatchFactKind.Progress, tracked.Identity, EventSequence: 1));
+        Assert(!progress.Ignored && progress.State.HasExecutionEvidence &&
+            progress.State.Execution == DispatchExecutionResult.Running &&
+            progress.Actions.SequenceEqual([DispatchNextAction.AwaitCompletion]),
+            "Progress creates execution evidence without requiring an ACK to be replayed.");
+        Assert(!tracked.HasExecutionEvidence && tracked.Execution == DispatchExecutionResult.NotStarted &&
+            !tracked.Settled && tracked == batch.DescribeAttempt(remote),
+            "Observing progress leaves both the previous snapshot and the live session unchanged.");
+
+        var stale = DispatchAttempt.Decide(progress.State,
+            new DispatchAttemptFact(DispatchFactKind.Completed,
+                tracked.Identity with { CommandId = "old-command" }, EventSequence: 2,
+                Result: DispatchExecutionResult.Succeeded));
+        Assert(stale.IgnoreReason == DispatchIgnoreReason.StaleCommand &&
+            ReferenceEquals(stale.State, progress.State) && stale.Actions.Count == 0,
+            "An old command callback is ignored without changing the current attempt.");
+
+        var replaced = DispatchAttempt.Decide(progress.State,
+            new DispatchAttemptFact(DispatchFactKind.Completed,
+                tracked.Identity with { SessionId = retired.InstanceId }, EventSequence: 2,
+                Result: DispatchExecutionResult.Succeeded));
+        Assert(replaced.IgnoreReason == DispatchIgnoreReason.ReplacedSession &&
+            ReferenceEquals(replaced.State, progress.State) && replaced.Actions.Count == 0,
+            "A callback from a replaced session has no action or state effect.");
+
+        var unowned = DispatchAttempt.Decide(progress.State,
+            new DispatchAttemptFact(DispatchFactKind.TaskEvent, null, EventSequence: 2));
+        Assert(unowned.IgnoreReason == DispatchIgnoreReason.UnownedEvent &&
+            ReferenceEquals(unowned.State, progress.State) && unowned.Actions.Count == 0,
+            "An event without ownership cannot settle a live attempt.");
+
+        var terminalDecision = DispatchAttempt.Decide(progress.State,
+            new DispatchAttemptFact(DispatchFactKind.Completed, tracked.Identity, EventSequence: 2,
+                Result: DispatchExecutionResult.Succeeded));
+        Assert(!terminalDecision.Ignored && terminalDecision.State.Settled &&
+            terminalDecision.State.Execution == DispatchExecutionResult.Succeeded &&
+            terminalDecision.Actions.SequenceEqual([DispatchNextAction.Settle]),
+            "A matching completion becomes a single settlement candidate.");
+
+        var duplicateTerminal = DispatchAttempt.Decide(terminalDecision.State,
+            new DispatchAttemptFact(DispatchFactKind.Completed, tracked.Identity, EventSequence: 3,
+                Result: DispatchExecutionResult.Failed));
+        Assert(duplicateTerminal.IgnoreReason == DispatchIgnoreReason.DuplicateTerminal &&
+            ReferenceEquals(duplicateTerminal.State, terminalDecision.State) && duplicateTerminal.Actions.Count == 0,
+            "A repeated terminal fact cannot overwrite the first terminal result.");
+
+        var rejectedAfterProgress = DispatchAttempt.Decide(progress.State,
+            new DispatchAttemptFact(DispatchFactKind.Rejected, tracked.Identity, EventSequence: 2));
+        Assert(rejectedAfterProgress.IgnoreReason == DispatchIgnoreReason.ConflictingExecutionEvidence &&
+            ReferenceEquals(rejectedAfterProgress.State, progress.State),
+            "A late rejection cannot erase already observed execution evidence.");
+
         var terminal = remote.Tick(new RdpStatus
         {
             CommandId = commandId,
@@ -506,6 +619,9 @@ static Task TestRunBatchCompletion()
         var succeeded = new RunPartResult("远程执行", true, false, "代理确认完成");
         Assert(batch.TryComplete(remote, succeeded) && !batch.TryComplete(remote, succeeded) && gateway.ReleaseCalls == 1 && !remote.HasCommand,
             "One terminal result removes the command and runs cleanup once even when cleanup throws.");
+        var settled = batch.DescribeAttempt(remote);
+        Assert(settled.Settled && settled.Execution == DispatchExecutionResult.Unknown,
+            "The RunBatch completion gate is reflected as a settled attempt without inventing a result.");
 
         Assert(batch.TryComplete(local, new RunPartResult("本地执行", false, false, "已手动停止", Stopped: true)),
             "A stopped local run consumes its own slot.");
@@ -522,6 +638,272 @@ static Task TestRunBatchCompletion()
         Assert(journal.All(line => !line.Contains(sensitive, StringComparison.Ordinal)), "Failure messages remain out of structured logs.");
     }
     finally { FailureLog.Configure(null); }
+    return Task.CompletedTask;
+}
+
+static Task TestDispatchCompletion()
+{
+    string?[] phases = [null, "", "idle", "running", "stopping", "done", "stopped", "error",
+        "DONE", "Stopped", "ERROR", " stopped ", "error ", "unknown"];
+    bool[] flags = [false, true];
+    foreach (var phase in phases)
+    foreach (var awaiting in flags)
+    foreach (var finished in flags)
+    foreach (var abnormal in flags)
+    foreach (var stopRequested in flags)
+    {
+        var tick = new RdpChannelTick
+        {
+            Status = phase is null ? null : new RdpStatus { Phase = phase },
+            AwaitingAgent = awaiting,
+            SawFinished = finished,
+            FinishedAbnormal = abnormal,
+        };
+        var expectedSignal = !awaiting && (finished || phase is "done" or "stopped" or "error");
+        var expectedAbnormal = !awaiting && (abnormal || phase == "error");
+        var inputs = $"phase={phase ?? "<null>"}, awaiting={awaiting}, finished={finished}, abnormal={abnormal}, stop={stopRequested}";
+        Assert(DispatchCompletion.CompletionSignaled(awaiting, finished, phase) == expectedSignal &&
+            tick.CompletionSignaled == expectedSignal, $"Completion signal changed for {inputs}.");
+        Assert(DispatchCompletion.Abnormal(awaiting, abnormal, phase) == expectedAbnormal &&
+            tick.Abnormal == expectedAbnormal, $"Abnormal flag changed for {inputs}.");
+
+        var stopped = stopRequested || phase == "stopped";
+        var failed = expectedAbnormal && !stopped;
+        var result = DispatchCompletion.Classify(stopRequested, phase, tick.Abnormal);
+        Assert((result == DispatchExecutionResult.Stopped) == stopped &&
+            (result == DispatchExecutionResult.Failed) == failed &&
+            (result == DispatchExecutionResult.Succeeded) == (!stopped && !failed),
+            $"Channel result changed for {inputs}.");
+    }
+    return Task.CompletedTask;
+}
+
+static Task TestDispatchAttemptFactMatrix()
+{
+    var identity = new DispatchAttemptIdentity("batch-1", "channel-1", "session-1", "command-1");
+
+    var snapshot = new RunBatchAttemptSnapshot(identity.BatchId, identity.ChannelId, identity.SessionId,
+        identity.CommandId, "stopping", StopRequested: true, CompletionReported: false);
+    var stopping = DispatchAttemptAdapter.FromRunBatch(snapshot);
+    Assert(stopping.Delivery == DispatchDeliveryEvidence.Unknown && stopping.HasExecutionEvidence &&
+        stopping.Execution == DispatchExecutionResult.Running && !stopping.Settled && !stopping.StopAcknowledged,
+        "A stopping phase is progress. The snapshot contains neither command nor stop acknowledgements.");
+    var reported = DispatchAttemptAdapter.FromRunBatch(snapshot with { Phase = "idle", CompletionReported = true });
+    Assert(reported.Settled && reported.Delivery == DispatchDeliveryEvidence.Unknown &&
+        reported.Execution == DispatchExecutionResult.Unknown && !reported.HasExecutionEvidence,
+        "A host completion flag alone proves neither execution nor command acceptance.");
+
+    var registered = DispatchAttempt.Decide(null,
+        new DispatchAttemptFact(DispatchFactKind.Registered, identity));
+    Assert(!registered.Ignored && registered.State.Delivery == DispatchDeliveryEvidence.Registered &&
+        registered.State.Execution == DispatchExecutionResult.NotStarted && !registered.State.Settled &&
+        registered.Actions.SequenceEqual([DispatchNextAction.Observe]),
+        "Registration only records queue ownership and does not claim delivery.");
+
+    var unbound = identity with { CommandId = " " };
+    var queued = DispatchAttempt.Decide(null, new DispatchAttemptFact(DispatchFactKind.Registered, unbound));
+    foreach (var kind in new[] { DispatchFactKind.Acknowledged, DispatchFactKind.Rejected,
+        DispatchFactKind.TaskEvent, DispatchFactKind.Progress, DispatchFactKind.StopAcknowledged,
+        DispatchFactKind.Completed, DispatchFactKind.StopObserved })
+    {
+        var missing = DispatchAttempt.Decide(queued.State, new DispatchAttemptFact(kind, unbound, 1));
+        Assert(missing.IgnoreReason == DispatchIgnoreReason.UnownedEvent && missing.Actions.Count == 0 &&
+            ReferenceEquals(missing.State, queued.State), $"{kind} needs a nonblank command ID.");
+    }
+    var stopBeforeWrite = DispatchAttempt.Decide(queued.State, new DispatchAttemptFact(DispatchFactKind.StopRequested, unbound));
+    Assert(stopBeforeWrite.State.StopRequested && !stopBeforeWrite.State.StopAcknowledged && !stopBeforeWrite.State.Settled,
+        "The controller can request a stop before the command is bound.");
+
+    var preparationFailed = DispatchAttempt.Decide(null,
+        new DispatchAttemptFact(DispatchFactKind.PreparationFailed, identity, FailureStage: "preflight"));
+    Assert(preparationFailed.State.Delivery == DispatchDeliveryEvidence.None &&
+        preparationFailed.State.Execution == DispatchExecutionResult.Failed &&
+        preparationFailed.State.Settled && preparationFailed.State.FailureStage == "preflight" &&
+        preparationFailed.Actions.SequenceEqual([DispatchNextAction.Settle]),
+        "A failure before writing is settled as not sent.");
+
+    var writeStarted = DispatchAttempt.Decide(registered.State,
+        new DispatchAttemptFact(DispatchFactKind.WriteStarted, identity));
+    var repeatedStart = DispatchAttempt.Decide(writeStarted.State,
+        new DispatchAttemptFact(DispatchFactKind.WriteStarted, identity));
+    Assert(repeatedStart.IgnoreReason == DispatchIgnoreReason.DuplicateEvent &&
+        ReferenceEquals(repeatedStart.State, writeStarted.State) && repeatedStart.Actions.Count == 0,
+        "A duplicate write start cannot schedule another action.");
+    var uncertainWrite = DispatchAttempt.Decide(writeStarted.State,
+        new DispatchAttemptFact(DispatchFactKind.WriteFailed, identity, MayHaveBeenWritten: true,
+            FailureStage: "bridge-write"));
+    Assert(writeStarted.State.Delivery == DispatchDeliveryEvidence.MayHaveBeenWritten &&
+        uncertainWrite.State.Delivery == DispatchDeliveryEvidence.Unknown &&
+        !uncertainWrite.State.Settled &&
+        uncertainWrite.Actions.SequenceEqual([DispatchNextAction.ObserveTimeout]),
+        "A write failure after the possible-write boundary remains delivery-unknown and is not resent.");
+
+    var registeredTimeout = DispatchAttempt.Decide(registered.State,
+        new DispatchAttemptFact(DispatchFactKind.TimedOut, identity, FailureStage: "pre-write-timeout"));
+    Assert(registeredTimeout.State.Delivery == DispatchDeliveryEvidence.Registered &&
+        registeredTimeout.State.Execution == DispatchExecutionResult.NotStarted &&
+        !registeredTimeout.State.Settled,
+        "A timeout before the possible-write boundary does not imply that a command was sent.");
+
+    var latePreparation = DispatchAttempt.Decide(uncertainWrite.State,
+        new DispatchAttemptFact(DispatchFactKind.PreparationFailed, identity, FailureStage: "late-preflight"));
+    Assert(latePreparation.IgnoreReason == DispatchIgnoreReason.ConflictingDeliveryEvidence &&
+        ReferenceEquals(latePreparation.State, uncertainWrite.State) && latePreparation.Actions.Count == 0,
+        "A late preparation failure cannot rewrite an uncertain delivery.");
+
+    var repeatedWriteFailure = DispatchAttempt.Decide(uncertainWrite.State,
+        new DispatchAttemptFact(DispatchFactKind.WriteFailed, identity, FailureStage: "repeated-write"));
+    Assert(repeatedWriteFailure.State.Delivery == DispatchDeliveryEvidence.Unknown &&
+        !repeatedWriteFailure.State.Settled &&
+        repeatedWriteFailure.Actions.SequenceEqual([DispatchNextAction.ObserveTimeout]),
+        "A repeated write failure keeps an already unknown delivery unresolved.");
+
+    var acknowledged = DispatchAttempt.Decide(registered.State,
+        new DispatchAttemptFact(DispatchFactKind.Acknowledged, identity));
+    Assert(acknowledged.State.Delivery == DispatchDeliveryEvidence.Accepted &&
+        acknowledged.State.Execution == DispatchExecutionResult.NotStarted &&
+        acknowledged.Actions.SequenceEqual([DispatchNextAction.AwaitProgress]),
+        "A matching positive ACK proves receipt but not execution.");
+
+    var lateWriteFailure = DispatchAttempt.Decide(acknowledged.State,
+        new DispatchAttemptFact(DispatchFactKind.WriteFailed, identity, FailureStage: "late-write"));
+    Assert(lateWriteFailure.IgnoreReason == DispatchIgnoreReason.ConflictingDeliveryEvidence &&
+        ReferenceEquals(lateWriteFailure.State, acknowledged.State),
+        "A late write failure cannot downgrade an acknowledged delivery.");
+
+    var rejected = DispatchAttempt.Decide(registered.State,
+        new DispatchAttemptFact(DispatchFactKind.Rejected, identity, FailureStage: "busy"));
+    Assert(rejected.State.Delivery == DispatchDeliveryEvidence.Rejected &&
+        rejected.State.Execution == DispatchExecutionResult.Failed && rejected.State.Settled,
+        "A matching negative ACK settles a not-started attempt.");
+
+    var progress = DispatchAttempt.Decide(acknowledged.State,
+        new DispatchAttemptFact(DispatchFactKind.Progress, identity, EventSequence: 7));
+    Assert(progress.State.HasExecutionEvidence && progress.State.Execution == DispatchExecutionResult.Running &&
+        progress.State.Delivery == DispatchDeliveryEvidence.Accepted && progress.State.LastEventSequence == 7 &&
+        !progress.State.Settled, "Progress preserves the positive ACK and records the event cursor.");
+
+    var noAck = DispatchAttempt.Decide(writeStarted.State,
+        new DispatchAttemptFact(DispatchFactKind.Progress, identity, EventSequence: 7));
+    Assert(noAck.State.HasExecutionEvidence && noAck.State.Execution == DispatchExecutionResult.Running &&
+        noAck.State.Delivery == DispatchDeliveryEvidence.Unknown && !noAck.State.Settled,
+        "Progress without a positive ACK never claims acknowledged delivery.");
+    var lateAck = DispatchAttempt.Decide(noAck.State, new DispatchAttemptFact(DispatchFactKind.Acknowledged, identity));
+    Assert(lateAck.State == progress.State && lateAck.Actions.SequenceEqual([DispatchNextAction.AwaitCompletion]),
+        "An ACK arriving after progress preserves the running state and event cursor.");
+
+    foreach (var state in new[] { acknowledged.State, progress.State, noAck.State })
+    foreach (var kind in new[] { DispatchFactKind.WriteStarted, DispatchFactKind.WriteFailed,
+        DispatchFactKind.TimedOut, DispatchFactKind.Rejected, DispatchFactKind.PreparationFailed })
+    {
+        var late = DispatchAttempt.Decide(state, new DispatchAttemptFact(kind, identity, EventSequence: 8,
+            Result: DispatchExecutionResult.Failed, MayHaveBeenWritten: true, FailureStage: "stale"));
+        Assert(late.Ignored && ReferenceEquals(late.State, state) && late.Actions.Count == 0,
+            $"Late {kind} cannot erase {state.Delivery}/{state.Execution} or consume the next sequence.");
+    }
+
+    foreach (var result in Enum.GetValues<DispatchExecutionResult>())
+    {
+        var task = new DispatchAttemptFact(DispatchFactKind.TaskEvent, identity, EventSequence: 8,
+            Result: result, FailureStage: "task-only");
+        var taskDone = DispatchAttempt.Decide(noAck.State, task);
+        Assert(!taskDone.Ignored && !taskDone.State.Settled && taskDone.State.Execution == DispatchExecutionResult.Running &&
+            taskDone.State.LastEventSequence == 8 && taskDone.State.Delivery == DispatchDeliveryEvidence.Unknown &&
+            taskDone.State.FailureStage is null && taskDone.Actions.SequenceEqual([DispatchNextAction.AwaitCompletion]),
+            $"A task result of {result} neither settles the channel nor supplies an ACK.");
+        var duplicate = DispatchAttempt.Decide(taskDone.State, task);
+        Assert(duplicate.IgnoreReason == DispatchIgnoreReason.DuplicateEvent &&
+            ReferenceEquals(duplicate.State, taskDone.State) && duplicate.Actions.Count == 0,
+            "A duplicate task event cannot advance the cursor or request another action.");
+        var completed = DispatchAttempt.Decide(taskDone.State,
+            new DispatchAttemptFact(DispatchFactKind.Completed, identity, EventSequence: 8,
+                Result: DispatchExecutionResult.Succeeded));
+        Assert(completed.State.Settled && completed.State.Execution == DispatchExecutionResult.Succeeded &&
+            completed.Actions.SequenceEqual([DispatchNextAction.Settle]),
+            "The completion snapshot may refer to the last consumed event in the same poll.");
+    }
+
+    var unknownCompletion = DispatchAttempt.Decide(progress.State,
+        new DispatchAttemptFact(DispatchFactKind.Completed, identity, EventSequence: 8));
+    Assert(unknownCompletion.State.Settled && unknownCompletion.State.Execution == DispatchExecutionResult.Unknown &&
+        unknownCompletion.Actions.SequenceEqual([DispatchNextAction.Settle]),
+        "A terminal snapshot with insufficient result evidence settles as unknown, never as success.");
+
+    var oldSequence = DispatchAttempt.Decide(progress.State,
+        new DispatchAttemptFact(DispatchFactKind.Progress, identity, EventSequence: 7));
+    Assert(oldSequence.IgnoreReason == DispatchIgnoreReason.DuplicateEvent &&
+        ReferenceEquals(oldSequence.State, progress.State) && oldSequence.Actions.Count == 0,
+        "An already-consumed sequence has no side effect.");
+
+    foreach (var kind in new[] { DispatchFactKind.Progress, DispatchFactKind.TaskEvent,
+        DispatchFactKind.Completed, DispatchFactKind.StopObserved })
+    {
+        var lateSequence = DispatchAttempt.Decide(progress.State, new DispatchAttemptFact(kind, identity, EventSequence: 6));
+        Assert(lateSequence.IgnoreReason == DispatchIgnoreReason.OutOfOrderEvent &&
+            ReferenceEquals(lateSequence.State, progress.State) && lateSequence.Actions.Count == 0,
+            $"An older {kind} cannot move the attempt backwards or settle it.");
+    }
+
+    var foreignBatch = DispatchAttempt.Decide(progress.State,
+        new DispatchAttemptFact(DispatchFactKind.Completed,
+            identity with { BatchId = "batch-2" }, EventSequence: 8,
+            Result: DispatchExecutionResult.Succeeded));
+    var foreignChannel = DispatchAttempt.Decide(progress.State,
+        new DispatchAttemptFact(DispatchFactKind.Completed,
+            identity with { ChannelId = "channel-2" }, EventSequence: 8,
+            Result: DispatchExecutionResult.Succeeded));
+    Assert(foreignBatch.IgnoreReason == DispatchIgnoreReason.UnownedEvent &&
+        foreignChannel.IgnoreReason == DispatchIgnoreReason.UnownedEvent &&
+        ReferenceEquals(foreignBatch.State, progress.State) &&
+        ReferenceEquals(foreignChannel.State, progress.State),
+        "A fact from another batch or channel cannot settle this attempt.");
+
+    var timeout = DispatchAttempt.Decide(uncertainWrite.State,
+        new DispatchAttemptFact(DispatchFactKind.TimedOut, identity, Result: DispatchExecutionResult.Failed,
+            FailureStage: "ack-timeout"));
+    Assert(timeout.State.Delivery == DispatchDeliveryEvidence.Unknown &&
+        timeout.State.Execution == DispatchExecutionResult.Unknown && !timeout.State.Settled &&
+        timeout.Actions.SequenceEqual([DispatchNextAction.ObserveTimeout]),
+        "A timeout without a terminal execution fact remains observable and unresolved.");
+    var staleStart = DispatchAttempt.Decide(timeout.State, new DispatchAttemptFact(DispatchFactKind.WriteStarted, identity));
+    Assert(staleStart.Ignored && ReferenceEquals(staleStart.State, timeout.State) && staleStart.Actions.Count == 0,
+        "A late write start cannot reset an unresolved timeout.");
+
+    var stopRequested = DispatchAttempt.Decide(progress.State,
+        new DispatchAttemptFact(DispatchFactKind.StopRequested, identity, EventSequence: 9));
+    foreach (var kind in new[] { DispatchFactKind.StopAcknowledged, DispatchFactKind.StopObserved })
+    {
+        var stale = DispatchAttempt.Decide(stopRequested.State, new DispatchAttemptFact(kind,
+            identity with { CommandId = "previous" }, EventSequence: 10));
+        var retired = DispatchAttempt.Decide(stopRequested.State, new DispatchAttemptFact(kind,
+            identity with { SessionId = "previous" }, EventSequence: 10));
+        Assert(stale.IgnoreReason == DispatchIgnoreReason.StaleCommand && retired.IgnoreReason == DispatchIgnoreReason.ReplacedSession &&
+            ReferenceEquals(stale.State, stopRequested.State) && ReferenceEquals(retired.State, stopRequested.State) &&
+            stale.Actions.Count == 0 && retired.Actions.Count == 0, $"Only the pending command's session can supply {kind}.");
+    }
+    var stopAck = DispatchAttempt.Decide(stopRequested.State,
+        new DispatchAttemptFact(DispatchFactKind.StopAcknowledged, identity));
+    Assert(stopRequested.State.StopRequested && !stopRequested.State.StopAcknowledged && !stopRequested.State.Settled &&
+        stopAck.State.StopAcknowledged && stopAck.State.StopRequested && !stopAck.State.Settled &&
+        stopAck.State.Execution == DispatchExecutionResult.Running && stopAck.State.LastEventSequence == 9 &&
+        stopAck.Actions.SequenceEqual([DispatchNextAction.AwaitCompletion]),
+        "A stop ACK confirms the request while execution and settlement are still pending.");
+    var stopOnly = DispatchAttempt.Decide(registered.State, new DispatchAttemptFact(DispatchFactKind.StopAcknowledged, identity));
+    Assert(stopOnly.State.StopAcknowledged && !stopOnly.State.HasExecutionEvidence && !stopOnly.State.Settled &&
+        stopOnly.State.Delivery == registered.State.Delivery, "A stop ACK cannot stand in for the dispatch ACK or progress.");
+    var stopped = DispatchAttempt.Decide(stopAck.State,
+        new DispatchAttemptFact(DispatchFactKind.StopObserved, identity, EventSequence: 10));
+    Assert(stopped.State.StopRequested && stopped.State.StopAcknowledged &&
+        stopped.State.Execution == DispatchExecutionResult.Stopped && stopped.State.Settled &&
+        stopped.Actions.SequenceEqual([DispatchNextAction.Settle]), "Only the observed stop settles this command.");
+    foreach (var kind in Enum.GetValues<DispatchFactKind>())
+    {
+        var afterStop = DispatchAttempt.Decide(stopped.State, new DispatchAttemptFact(kind, identity, EventSequence: 11));
+        Assert(afterStop.IgnoreReason == DispatchIgnoreReason.DuplicateTerminal &&
+            ReferenceEquals(afterStop.State, stopped.State) && afterStop.Actions.Count == 0,
+            $"Late {kind} cannot replace the stopped result.");
+    }
+
     return Task.CompletedTask;
 }
 

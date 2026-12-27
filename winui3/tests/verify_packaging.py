@@ -35,6 +35,8 @@ def absent(relative: str, name: str) -> None:
 def main() -> int:
     package_release = read("winui3/tools/package_release.py")
     ast.parse(package_release, "winui3/tools/package_release.py")
+    modular_package = read("winui3/tests/test_modular_package.py")
+    ast.parse(modular_package, "winui3/tests/test_modular_package.py")
     build = read(".github/workflows/build.yml")
     parallel = read("winui3/tools/ci_parallel.py")
     ast.parse(parallel, "winui3/tools/ci_parallel.py")
@@ -61,9 +63,19 @@ def main() -> int:
     for token in (
         "--build-dir", "--publish-dir", "--assets", "--agent-rust-dir", "--out", "--name",
         "--capabilities", "--vcpkg-inst", "THIRD-PARTY-NOTICES.txt", "LICENSE.txt",
-        "verify_rdp_wrapper_package", "_verify_native_runtime", "agent-rust/Yomori.Agent.exe",
+        "verify_rdp_wrapper_package", "_verify_native_runtime", "_deps_project_depends_on",
+        "agent-rust/Yomori.Agent.exe",
     ):
         check(token in package_release, f"package_release.py 保留 {token}")
+    for token in (
+        "_deps_active_target", "_deps_project_runtime_names", "runtimeTarget",
+        "Yomori.Core/1.0.0", "TARGET_ARM64", "resources/en/Yomori.Core.dll",
+        "runtimes/win-x64/native/Yomori.Core.dll", "test_rejects_core_without_main_project_dependency",
+        "test_rejects_damaged_deps_manifest",
+    ):
+        check(token in modular_package, f"模块化打包离线回归覆盖 {token}")
+    check("文件为空，核心程序集未实际生成" in package_release,
+          "打包自检拒绝空 Yomori.Core.dll")
 
     for token in (
         "mas_tag", "mas-assets", "mas-components", "mas-runtime", "MAS_", "package_runtime",

@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
+using Yomori.Domain.Runs;
 using Yomori.Helpers;
 using Yomori.Models;
 
@@ -49,10 +50,11 @@ public sealed class RdpChannelTick
     /// 若直接采信它的相位，新指令会在下发瞬间被判"已完成"（收尾、停轮询、刷统计全被误触发）。</para>
     /// </summary>
     public bool CompletionSignaled =>
-        !AwaitingAgent && (SawFinished || Status?.Phase is "done" or "stopped" or "error");
+        DispatchCompletion.CompletionSignaled(AwaitingAgent, SawFinished, Status?.Phase);
 
     /// <summary>本次是否异常收尾（同样只在归属匹配时才作数）。</summary>
-    public bool Abnormal => !AwaitingAgent && (FinishedAbnormal || Status?.Phase == "error");
+    public bool Abnormal =>
+        DispatchCompletion.Abnormal(AwaitingAgent, FinishedAbnormal, Status?.Phase);
 
 }
 
@@ -107,6 +109,9 @@ public sealed class RdpChannelSession
     }
 
     // ---------------- 身份 ----------------
+
+    /// <summary>本次会话对象的实例身份。同一通道被替换后必须生成新的值。</summary>
+    internal string InstanceId { get; } = Guid.NewGuid().ToString("N");
 
     public RdpChannel? Channel { get; }
 

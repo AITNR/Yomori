@@ -1,6 +1,8 @@
 // -*- coding: utf-8 -*-
 using System.Threading;
 using Microsoft.UI.Xaml;
+using ConfigSaveCoordinator = Yomori.UseCases.Configuration.ConfigSaveCoordinator;
+using ApplyTaskToggles = Yomori.UseCases.Editing.ApplyTaskToggles;
 using Yomori.Services;
 
 namespace Yomori;
@@ -39,6 +41,9 @@ public partial class App : Application
         var wizardState = new InitWizardState(System.IO.Path.Combine(AppPaths.BaseDir, "init-wizard.json"));
         var needsInitialization = wizardState.IsPending();
         ViewModel = new ViewModels.MainViewModel(initializationCompleted: !needsInitialization);
+        var configSaveCoordinator = new ConfigSaveCoordinator(ViewModel);
+        var taskToggleApplier = new ApplyTaskToggles(ViewModel, configSaveCoordinator);
+        ViewModel.AttachApplicationEditors(configSaveCoordinator, taskToggleApplier);
         MainWindow = new MainWindow(needsInitialization);
         // 主窗口必须先 Activate：HWND 在这里创建，下面的 UI 看门狗 / 诊断转储都依赖它。
         MainWindow.Activate();

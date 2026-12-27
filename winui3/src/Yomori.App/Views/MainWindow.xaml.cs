@@ -1530,9 +1530,14 @@ public sealed partial class MainWindow : Window
             {
                 leavingChannels.CommitAndFlushBeforeLeaving();
             }
-
-            VM.FlushAutoSave();
         }
+        catch (Exception error)
+        {
+            FailureLog.Write("config.commit-page-on-window-transition", error);
+        }
+
+        // 页面草稿提交失败时，仍要保存已进入视图模型的改动。
+        try { VM.FlushAutoSave(); }
         catch (Exception error)
         {
             FailureLog.Write("config.flush-on-window-transition", error);

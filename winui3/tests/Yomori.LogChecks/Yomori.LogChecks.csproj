@@ -11,9 +11,15 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\Yomori.Core\Yomori.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Compile Include="Program.cs" />
     <Compile Include="PerformanceRegressionChecks.cs" />
     <Compile Include="WorkingSetTrimChecks.cs" />
+    <Compile Include="ExtensionManifestChecks.cs" />
+    <Compile Include="..\..\src\Yomori.App\Modules\Extensions\*.cs" />
     <Compile Include="WorkingSetTrimDispatchStubs.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\WorkingSetTrimScheduler.cs;..\..\src\Yomori.App\Services\WorkingSetTrimmer.cs" />
     <Compile Include="AgentTestStubs.cs" />
@@ -30,6 +36,7 @@
     <Compile Include="..\..\src\Yomori.App\Models\TaskCompatibilityGuard.cs" Link="Production\Models\TaskCompatibilityGuard.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\TaskTypeModels.cs" Link="Production\Models\TaskTypeModels.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\*LogAdapter.cs" />
+    <Compile Include="..\..\src\Yomori.App\Modules\ScriptAdapters\Contracts\*.cs;..\..\src\Yomori.App\Modules\ScriptAdapters\BuiltInCatalog.cs;..\..\src\Yomori.App\Modules\ScriptAdapters\BuiltIns\**\*AdapterDescriptor.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\ExternalLogModels.cs" Link="Production\Models\ExternalLogModels.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LogDisplayRule.cs" Link="Production\Models\LogDisplayRule.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\ExternalLogGrammar.cs" Link="Production\Models\ExternalLogGrammar.cs" />
