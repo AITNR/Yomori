@@ -42,4 +42,6 @@
 4. `instruct` 带 `operation`、新 `request` 和最多 256 字单行 `text`，只用于本轮修正。最多 8 条、一次一条；`queued` / `sending` / `sent` 分别表示排队、传输中、已写入数据通道。`discarded` / `unknown` 不重发；没有可校验的服务确认时 `serviceConfirmed` 和 `effectVerified` 保持 false。不得用修正扩大范围。
 5. `pause`、`resume`、`stop`、`handoff` 均带 `operation`。暂停断开实时连接，15 秒内仅同一授权可继续；本机手动暂停后只允许本人手动继续。未发送修正不重放。`stopping` 仍在收尾，等待终态；`uncertain` 不应继续下发。F8 或悬浮岛停止始终优先。
 
+Skydive 普通目标需要配套 `sky_control_v3` 代理。多击按实际次数计入 5 步，不按一次服务消息计算。模型注记只在主控顶栏短暂显示，`progress`、`result` 不回传原文。受限动作不执行，普通拒绝不等于整段连接已结束。此扩展不增加外部 MCP 请求字段，不允许直接提交代理手势、目标代填或跨批保持。
+
 离线合约检查见 `DiagnosticChecks`；`RunnerMemoryChecks` 还通过临时 HTTP 回环地址检查工具发现、请求头、跨客户端拒绝、模拟授权、追加、暂停、交还与监听器撤销。该测试替换界面和目标枚举，不接触真实账号、录音或输入。已有获授权的本机测试环境可运行 `python winui3/tests/WindowInputProbe/check_http.py --expect token --skydive`，只检查工具发现、缺客户端标识拒绝和状态，不开始任务。

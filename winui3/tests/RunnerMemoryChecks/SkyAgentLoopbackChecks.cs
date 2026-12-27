@@ -200,10 +200,14 @@ namespace Yomori.Services
             Check(Denied(await Send(Op("stop"), other)) && Denied(await Send(Op("resume"))) && window.LastContact == contact, "rejected call refreshed lifetime");
             using var segment = new CancellationTokenSource();
             var control = window.ConfirmLocally(segment);
+            control.Hint("private-live-note");
+            Check(control.LiveHint?.Contains("private-live-note") == true && !(await Send(Op("progress"))).GetRawText().Contains("private-live-note"),
+                "AI note leaked through agent progress");
             var correction = new { action = "instruct", operation, request = Guid.NewGuid().ToString("N"), text = sentinel };
             Check(!control.VoiceAllowed && (await Send(correction)).GetProperty("instruction").GetString() == "queued" && Denied(await Send(correction)), "correction replay");
             Check(Phase(await Send(Op("pause"))) == "paused" && segment.IsCancellationRequested && control.TakeInstruction() == null, "pause cleanup");
             var resume = control.WaitForResumeAsync(ct);
+            Check(control.LiveHint == null, "pause retained a private note");
             await Send(Op("resume"));
             await resume.WaitAsync(ct);
             using var next = new CancellationTokenSource();

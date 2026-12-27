@@ -196,6 +196,21 @@ impl WindowFrames {
                 .any(|g| g.scope.is_some() && self.input_gpu.as_ref() == Some(&g.token))
     }
 
+    // Return only geometry in the same coordinate system as the confirmed GPU source.
+    // A cursor outside the foreground client is never a default click target.
+    pub(crate) fn sky_pointer(&self, target: &BoundWindow) -> Result<String, String> {
+        let (mode, x, y) = self.sky_scene(target, false, false)?;
+        let r = target.window.client;
+        let cursor = target.pointer_position().and_then(|[a, b]| {
+            if mode == "absolute" && target.click_position(a, b).ok()? == Some([a, b]) {
+                Some([a.checked_add(x)?, b.checked_add(y)?])
+            } else {
+                None
+            }
+        });
+        Ok(serde_json::json!({"mode":mode,"cursor":cursor,"client":[x,y,x+r.right-r.left,y+r.bottom-r.top]}).to_string())
+    }
+
     pub(crate) fn sky_scene(
         &self,
         target: &BoundWindow,

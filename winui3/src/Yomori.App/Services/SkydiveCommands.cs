@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 
 namespace Yomori.Services;
@@ -7,7 +8,7 @@ namespace Yomori.Services;
 // Stream order is a fence, not evidence that an input was delivered.
 internal sealed partial class SkydiveCommands
 {
-    internal sealed record Ready(string Id, JsonObject Body, long Received)
+    internal sealed record Ready(string Id, JsonObject Body, long Received, int Span = 1)
     {
         internal string Kind => Body["type"]?.GetValue<string>() switch
         {
@@ -21,14 +22,10 @@ internal sealed partial class SkydiveCommands
         }
         public override string ToString() => "Skydive command";
     }
-    private readonly Func<long> _clock;
-    internal SkydiveCommands() : this(() => Environment.TickCount64) { }
-    internal SkydiveCommands(Func<long> clock) => _clock = clock;
-    private long _batch = -1;
-    private int _updates;
-    // Per-connection replay retention stays bounded, even across many local instructions.
-    private const int MaxCommandIds = 4096;
-    private readonly Dictionary<string, (JsonObject Body, long Started)> _drafts = new(StringComparer.Ordinal);
+    [DllImport("kernel32.dll")]
+    private static extern ulong GetTickCount64();
+    private long _batch = -1, _group;
+    internal long HighestBatch => Interlocked.Read(ref _batch);
     private readonly HashSet<string> _used = new(StringComparer.Ordinal);
     private string? _proof;
     private long _proofAt;
@@ -46,60 +43,35 @@ internal sealed partial class SkydiveCommands
         }
     }
 
-    // Called by the single pipe reader. A cancelled or malformed batch invalidates the whole run,
-    // including items already queued on the UI thread.
-    internal List<Ready> Ingest(byte[] utf8)
+    // The RTC worker owns the only accumulator. Validate its versioned, ordered envelope
+    // and translate the callback boot clock to the host clock without resetting queue age.
+    internal SkyCommandGroup ReadGroup(byte[] bytes, ulong? boot = null, long? host = null)
     {
-        if (utf8.Length is 0 or > 65536) throw Invalid();
-        using var doc = JsonDocument.Parse(utf8, new() { MaxDepth = 12 });
+        if (bytes.Length is 0 or > 65536) throw Invalid();
+        using var doc = JsonDocument.Parse(bytes, new() { MaxDepth = 16 });
         var root = doc.RootElement;
         Unique(root);
-        if (CodexRpc.Text(root, "type") != "computer.commands" || !root.GetProperty("batch_seq").TryGetInt64(out var seq) ||
-            seq < 0 || seq < _batch || root.GetProperty("updates") is not { ValueKind: JsonValueKind.Array } updates ||
-            updates.GetArrayLength() is < 1 or > 64) throw Invalid();
-        // A single batch can span several transport messages. A repeated number may
-        // only advance an open command, never reopen a completed batch or add a new id.
-        bool continuing = seq == _batch;
-        long received = _clock();
-        _batch = seq;
-        var ready = new List<Ready>();
-        foreach (var change in updates.EnumerateArray())
+        long group = root.GetProperty("group").GetInt64(), seq = root.GetProperty("seq").GetInt64();
+        if (root.GetProperty("v").GetInt32() != 1 || group != _group + 1 || seq < 0 || seq < _batch ||
+            root.GetProperty("items") is not { ValueKind: JsonValueKind.Array } items || items.GetArrayLength() is < 1 or > 64)
+            throw Invalid();
+        long now = host ?? Environment.TickCount64;
+        ulong tick = boot ?? GetTickCount64();
+        var list = new List<Ready>();
+        foreach (var item in items.EnumerateArray())
         {
-            if (++_updates > 65536 || CodexRpc.Text(change, "command_id") is not { Length: > 0 and <= 128 } id ||
-                !id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.') || _used.Contains(id)) throw Invalid();
-            bool open = _drafts.TryGetValue(id, out var draft);
-            if ((continuing && !open) || (open && received - draft.Started is < 0 or >= 5000)) throw Invalid();
-            JsonObject? body = change.TryGetProperty("command", out var payload) ? JsonNode.Parse(payload.GetRawText())?.AsObject() : null;
-            switch (CodexRpc.Text(change, "op"))
-            {
-                case "begin":
-                    if (_drafts.Count >= 16 || !_drafts.TryAdd(id, (body ?? new JsonObject(), received))) throw Invalid();
-                    break;
-                case "delta":
-                    if (body != null || !open ||
-                        CodexRpc.Text(change, "field") is not ("text" or "title") ||
-                        CodexRpc.Text(change, "append") is not string suffix) throw Invalid();
-                    var field = change.GetProperty("field").GetString()!;
-                    var text = (draft.Body[field]?.GetValue<string>() ?? "") + suffix;
-                    if (text.Length > 256) throw Invalid();
-                    draft.Body[field] = text;
-                    break;
-                case "ready":
-                    if (open && body != null && draft.Body.Any(field => !JsonNode.DeepEquals(field.Value, body[field.Key])))
-                        throw Invalid(); // A final payload cannot silently change the streamed action.
-                    _drafts.Remove(id);
-                    if (_used.Count >= MaxCommandIds || !_used.Add(id)) throw Invalid();
-                    ready.Add(new(id, body ?? draft.Body ?? throw Invalid(), open ? draft.Started : received));
-                    break;
-                case "cancelled": throw new CodexFailure("服务已撤回操作，已停止本轮。", CodexIssue.Cancelled);
-                default: throw Invalid();
-            }
+            if (CodexRpc.Text(item, "id") is not { Length: > 0 and <= 128 } id ||
+                !id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.') || _used.Count >= 4096 || !_used.Add(id)) throw Invalid();
+            ulong at = item.GetProperty("at").GetUInt64();
+            if (at > tick || tick - at > (ulong)long.MaxValue) throw Invalid();
+            var body = JsonNode.Parse(item.GetProperty("cmd").GetRawText())?.AsObject() ?? throw Invalid();
+            var ready = new Ready(id, body, checked(now - (long)(tick - at)));
+            if (ready.Kind is "stop" or "hangup") throw new CodexFailure("已撤回本轮输入。", CodexIssue.Cancelled);
+            list.Add(ready);
         }
-        // Stop preempts the whole batch before the pump publishes even its first action.
-        // task.finish / done are normal ordered completions, not emergency stops.
-        if (ready.Any(command => command.Kind is "stop" or "hangup"))
-            throw new CodexFailure("服务已请求立即停止，本轮输入已撤销。", CodexIssue.Cancelled);
-        return ready;
+        _group = group;
+        Interlocked.Exchange(ref _batch, seq);
+        return new(group, seq, list);
     }
 
     private static void Only(JsonObject obj, params string[] allowed)
@@ -166,12 +138,4 @@ internal sealed partial class SkydiveCommands
         int ms = (command.Body["ms"] ?? command.Body["duration_ms"])?.GetValue<int>() ?? (confirm ? 0 : 300);
         return Math.Clamp(ms, confirm ? 0 : 20, 4000);
     }
-
-    internal static byte[] Receipt(Ready command, bool succeeded, object? output = null) => JsonSerializer.SerializeToUtf8Bytes(new
-    {
-        type = "computer.command.results", event_id = "evt_" + Guid.NewGuid().ToString("N"),
-        results = new object[] { succeeded ? output != null ? (object)new { command_id = command.Id, status = "succeeded", output } : (object)new { command_id = command.Id, status = "succeeded",
-            timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 2208988800000L } :
-            new { command_id = command.Id, status = "failed", code = "not_authorized" } }
-    });
 }

@@ -3,9 +3,10 @@ using System.Text.Json.Nodes;
 namespace Yomori.Services;
 
 internal sealed record ControlAction(string Kind, string Mode, long Epoch, long Frame, long Received,
-    int X = 0, int Y = 0, int EndX = 0, int EndY = 0, int Delta = 0, int Hold = 50, string Key = "")
+    int X = 0, int Y = 0, int EndX = 0, int EndY = 0, int Delta = 0, int Hold = 50, string Key = "", SkyGesture? Gesture = null)
 {
     public override string ToString() => "Bound control action";
+    internal int Cost => Gesture?.Count ?? 1;
 }
 
 internal sealed record ControlReceipt(long Sequence, long ReleasedAt, long After, bool EffectVerified = false);
@@ -33,140 +34,137 @@ internal static class CameraFeedback
     }
 }
 
+internal sealed record SkyGesture(string Button, int Count, bool Shift, int WheelX, int[]? Cursor, int[][]? Path);
+
+internal sealed record SkyPointer(string Mode, int Left, int Top, int Right, int Bottom, int[]? Cursor)
+{
+    internal bool Contains(int x, int y) => x >= Left && x < Right && y >= Top && y < Bottom;
+    internal static SkyPointer Read(string data, int width, int height)
+    {
+        if (data.Length > 512 || JsonNode.Parse(data) is not JsonObject obj ||
+            obj["mode"]?.GetValue<string>() is not ("absolute" or "relative" or "unknown") ||
+            obj["client"] is not JsonArray { Count: 4 } bounds) throw SkydiveCommands.Invalid();
+        var b = bounds.Select(v => v!.GetValue<int>()).ToArray();
+        if (b[0] < 0 || b[1] < 0 || b[2] > width || b[3] > height || b[2] <= b[0] || b[3] <= b[1]) throw SkydiveCommands.Invalid();
+        int[]? cursor = obj["cursor"]?.AsArray().Select(v => v!.GetValue<int>()).ToArray();
+        var scene = new SkyPointer(obj["mode"]!.GetValue<string>(), b[0], b[1], b[2], b[3], cursor);
+        if (cursor != null && (cursor.Length != 2 || scene.Mode != "absolute" || !scene.Contains(cursor[0], cursor[1]))) throw SkydiveCommands.Invalid();
+        return scene;
+    }
+}
+
+// Only normalized IPC commands reach this mapper. Remote wire aliases are handled in Rust.
 internal sealed partial class SkydiveCommands
 {
-    internal static readonly string[] AllowedKeys = ["up", "down", "left", "right", "space", "escape", "tab", "backspace", "shift",
+    internal static readonly string[] AllowedKeys = ["up", "down", "left", "right", "space", "escape", "tab", "backspace",
         .. "abcdefghijklmnopqrstuvwxyz0123456789".Select(c => c.ToString())];
-    private static int Integer(JsonNode? value) => value is JsonValue node && node.TryGetValue<int>(out var n) ? n : throw Invalid();
-    private static string Name(JsonNode? value) => value is JsonValue node && node.TryGetValue<string>(out var text) &&
-        text is { Length: > 0 and <= 32 } && text.All(char.IsAscii) ? text.ToLowerInvariant() : throw Invalid();
-
-    // Different wire shapes converge on exactly the same restricted, self-releasing key.
-    // Never merge overlapping key descriptions or discard an unknown modifier.
-    private static string BoundKey(JsonObject c, string kind)
+    private static int Integer(JsonNode? v) => v is JsonValue j && j.TryGetValue<int>(out int n) ? n : throw new SkyRefusal(SkyDeny.Shape);
+    internal static ControlAction Project(Ready cmd, InputModeResolver resolver, InputPolicy policy, long frame,
+        int width, int height, int clientWidth, int clientHeight, SkyPointer? pointer, int remaining)
     {
-        string key;
+        if (!resolver.Stable || !policy.Valid || pointer == null || resolver.Mode != pointer.Mode || frame <= 0)
+            throw new SkyRefusal(SkyDeny.Mode);
+        if (width is < 64 or > 1280 || height is < 64 or > 1280 || clientWidth < 1 || clientHeight < 1) throw Invalid();
+        var c = cmd.Body;
+        string mode = resolver.Mode;
+        int Hold()
+        {
+            if (c["ms"] == null) throw new SkyRefusal(SkyDeny.Hold);
+            int ms = Integer(c["ms"]);
+            return ms is >= 1 and <= 300 ? ms : throw new SkyRefusal(SkyDeny.Hold);
+        }
+        ControlAction Action(string kind) => new(kind, mode, resolver.Epoch, frame, cmd.Received);
+        if (remaining < 1) throw new SkyRefusal(SkyDeny.Budget);
+        if (cmd.Kind is "key" or "hold")
+        {
+            if (c["keys"] is not JsonArray keys || keys.Count is < 1 or > 2 || keys.Count == 2 && keys[0]?.GetValue<string>() != "shift")
+                throw new SkyRefusal(SkyDeny.Policy);
+            string key = keys[keys.Count - 1]!.GetValue<string>();
+            if (!AllowedKeys.Contains(key)) throw new SkyRefusal(SkyDeny.Policy);
+            return Action("key") with { Key = keys.Count == 2 ? "shift+" + key : key, Hold = Hold() };
+        }
+        if (cmd.Kind == "release") throw new SkyRefusal(SkyDeny.Hold);
+        if (cmd.Kind == "move_relative")
+        {
+            if (mode != "relative") throw new SkyRefusal(SkyDeny.Mode);
+            int Scale(int delta, int gain)
+            {
+                if (delta is < -240 or > 240) throw new SkyRefusal(SkyDeny.Position);
+                return Math.Clamp((int)Math.Round(delta * gain / 100d), -240, 240);
+            }
+            int x = Scale(Integer(c["dx"]), policy.Horizontal), y = Scale(Integer(c["dy"]), policy.Vertical);
+            if ((x | y) == 0) throw new SkyRefusal(SkyDeny.Position);
+            return Action("relative") with { X = x, Y = policy.Invert ? -y : y };
+        }
+        if (mode != "absolute") throw new SkyRefusal(SkyDeny.Mode);
+        // Preserve the exact physical position for omitted axes. A relative pixel in the
+        // video is a scaled pointer offset, never a raw camera increment.
+        bool needsCursor = false;
+        int Axis(JsonNode? v, int axis, int[]? basis)
+        {
+            int pixels = axis == 0 ? clientWidth : clientHeight, video = axis == 0 ? width : height;
+            if (v == null || v is JsonObject)
+            {
+                if (basis == null) { needsCursor = true; basis = pointer.Cursor ?? throw new SkyRefusal(SkyDeny.Cursor); }
+                if (v == null) return basis[axis];
+                if (v is not JsonObject { Count: 1 } obj) throw new SkyRefusal(SkyDeny.Shape);
+                int delta = Integer(obj["relative"]);
+                if (delta < -video || delta > video) throw new SkyRefusal(SkyDeny.Position);
+                return basis[axis] + (int)Math.Round(delta * (double)pixels / video, MidpointRounding.AwayFromZero);
+            }
+            int value = Integer(v);
+            if (value < 0 || value >= video) throw new SkyRefusal(SkyDeny.Position);
+            return (int)((value + .5) * pixels / video);
+        }
+        int[] Point(JsonObject point, int[]? basis = null)
+        {
+            int x = Axis(point["x"], 0, basis), y = Axis(point["y"], 1, basis);
+            if (!pointer.Contains(x, y)) throw new SkyRefusal(SkyDeny.Position);
+            return [x, y];
+        }
+        string button = c["button"]?.GetValue<string>() ?? "left";
+        if (button is not ("left" or "right" or "middle")) throw new SkyRefusal(SkyDeny.Policy);
+        int count = 1, wheelX = 0, wheelY = 0, hold = 50;
         bool shift = false;
-        if (c["keys"] is JsonArray keys)
+        int[][]? path = null;
+        int[] start;
+        string kind;
+        switch (cmd.Kind)
         {
-            if (keys.Count is < 1 or > 2 || c.ContainsKey("key") || c.ContainsKey("character") || c.ContainsKey("modifiers")) throw Invalid();
-            if (keys.Count == 2)
-            {
-                if (Name(keys[0]) != "shift") throw Invalid();
-                shift = true;
-            }
-            key = Name(keys[keys.Count - 1]);
-        }
-        else
-        {
-            if (kind is "hotkey" or "keys" || c.ContainsKey("keys") || c.ContainsKey("key") == c.ContainsKey("character")) throw Invalid();
-            key = Name(c["key"] ?? c["character"]);
-            if (c.ContainsKey("modifiers"))
-            {
-                if (c["modifiers"] is not JsonArray mods || mods.Count > 1 || mods.Count == 1 && Name(mods[0]) != "shift") throw Invalid();
-                shift = mods.Count == 1;
-            }
-            else if (key.StartsWith("shift+", StringComparison.Ordinal)) { key = key[6..]; shift = true; }
-        }
-        if (key == "shift" || !AllowedKeys.Contains(key)) throw Invalid();
-        return shift ? "shift+" + key : key;
-    }
-
-    internal ControlAction InterpretNative(Ready command, InputModeResolver resolver, InputPolicy policy,
-        long frame, int width, int height, int clientWidth, int clientHeight)
-    {
-        command.Fresh();
-        if (!resolver.Stable || frame <= 0 || !policy.Valid || width is < 64 or > 1280 || height is < 64 or > 1280 ||
-            clientWidth < 1 || clientHeight < 1) throw Invalid();
-        var c = command.Body;
-        var mode = resolver.Mode;
-        int Hold(bool required = false)
-        {
-            int supplied = (c.ContainsKey("hold_ms") ? 1 : 0) + (c.ContainsKey("duration_ms") ? 1 : 0) + (c.ContainsKey("ms") ? 1 : 0);
-            if (supplied == 0 && !required) return 50;
-            if (supplied != 1) throw Invalid();
-            int ms = Integer(c["hold_ms"] ?? c["duration_ms"] ?? c["ms"]);
-            return ms is >= 1 and <= 300 ? ms : throw Invalid();
-        }
-        int Scale(int value, int gain)
-        {
-            if (value is < -240 or > 240) throw Invalid();
-            return Math.Clamp((int)Math.Round(value * gain / 100d), -240, 240);
-        }
-        (int X, int Y) Point(JsonNode? a, JsonNode? b)
-        {
-            int Absolute(JsonNode? value)
-            {
-                if (value is JsonObject obj) { Only(obj, "absolute"); value = obj["absolute"]; }
-                return Integer(value);
-            }
-            int x = Absolute(a), y = Absolute(b);
-            if (x < 0 || x >= width || y < 0 || y >= height) throw Invalid();
-            return ((int)((x + .5) * clientWidth / width), (int)((y + .5) * clientHeight / height));
-        }
-        (int X, int Y) Endpoint(JsonNode? item)
-        {
-            if (item is not JsonObject obj) throw Invalid();
-            Only(obj, "x", "y");
-            return Point(obj["x"], obj["y"]);
-        }
-        ControlAction Action(string kind) => new(kind, mode, resolver.Epoch, frame, command.Received);
-        if (command.Kind is "press" or "key" or "keys" or "hotkey" or "hold")
-        {
-            Only(c, "type", "key", "character", "keys", "modifiers", "hold_ms", "ms", "duration_ms");
-            return Action("key") with { Key = BoundKey(c, command.Kind), Hold = Hold(command.Kind == "hold") };
-        }
-        if (mode == "relative")
-        {
-            if (command.Kind != "move_relative") throw Invalid();
-            Only(c, "type", "dx", "dy");
-            int dx = Scale(Integer(c["dx"]), policy.Horizontal);
-            int dy = Scale(Integer(c["dy"]), policy.Vertical);
-            if ((dx | dy) == 0) throw Invalid();
-            return Action("relative") with { X = dx, Y = policy.Invert ? -dy : dy };
-        }
-        if (c.ContainsKey("button") && Name(c["button"]) != "left") throw Invalid();
-        if (command.Kind == "drag")
-        {
-            (int X, int Y) start, end;
-            if (c.ContainsKey("points"))
-            {
-                Only(c, "type", "points", "button", "hold_ms");
-                if (c["points"] is not JsonArray { Count: 2 } path) throw Invalid();
-                start = Endpoint(path[0]); end = Endpoint(path[1]);
-            }
-            else if (c.ContainsKey("from") || c.ContainsKey("to"))
-            {
-                Only(c, "type", "from", "to", "button", "hold_ms");
-                start = Endpoint(c["from"]); end = Endpoint(c["to"]);
-            }
-            else
-            {
-                Only(c, "type", "x", "y", "end_x", "end_y", "button", "hold_ms");
-                start = Point(c["x"], c["y"]); end = Point(c["end_x"], c["end_y"]);
-            }
-            if (start == end) throw Invalid();
-            return Action("drag") with { X = start.X, Y = start.Y, EndX = end.X, EndY = end.Y, Hold = Hold() };
-        }
-        var (x, y) = Point(c["x"], c["y"]);
-        switch (command.Kind)
-        {
+            case "drag":
+                if (c["points"] is not JsonArray points || points.Count is < 2 or > 12) throw new SkyRefusal(SkyDeny.Hold);
+                path = new int[points.Count][];
+                for (int i = 0; i < path.Length; ++i)
+                {
+                    if (points[i] is not JsonObject point || point.Count == 0 && i != 0) throw new SkyRefusal(SkyDeny.Shape);
+                    path[i] = Point(point, i == 0 ? null : path[i - 1]);
+                }
+                start = path[0];
+                if (path.All(p => p.SequenceEqual(start))) throw new SkyRefusal(SkyDeny.Position);
+                hold = Hold(); kind = "drag"; break;
             case "move":
-                Only(c, "type", "x", "y");
-                return Action("move") with { X = x, Y = y };
-            case "click":
-                Only(c, "type", "x", "y", "button", "count", "hold_ms", "modifiers");
-                if (c.ContainsKey("count") && Integer(c["count"]) != 1 ||
-                    c.ContainsKey("modifiers") && c["modifiers"] is not JsonArray { Count: 0 }) throw Invalid();
-                return Action("click") with { X = x, Y = y, Hold = Hold() };
+                if (c["x"] == null && c["y"] == null) throw new SkyRefusal(SkyDeny.Shape);
+                start = Point(c); kind = "move"; break;
+            case "button_hold": case "click":
+                if (cmd.Kind == "click")
+                {
+                    count = Integer(c["count"]);
+                    if (count is < 1 or > 5 || count > remaining) throw new SkyRefusal(SkyDeny.Budget);
+                    if (c["modifiers"] is not JsonArray mods || mods.Count > 1 || mods.Count == 1 && mods[0]?.GetValue<string>() != "shift")
+                        throw new SkyRefusal(SkyDeny.Policy);
+                    shift = mods.Count == 1;
+                }
+                hold = Hold();
+                if (count * hold + (count - 1) * 45 > 500) throw new SkyRefusal(SkyDeny.Budget);
+                start = Point(c); kind = "click"; break;
             case "scroll":
-                Only(c, "type", "x", "y", "dx", "dy", "delta_x", "delta_y", "scroll_x", "scroll_y");
-                string prefix = c.ContainsKey("dy") ? "d" : c.ContainsKey("delta_y") ? "delta_" : "scroll_";
-                if (c.Any(p => p.Key is not ("type" or "x" or "y") && p.Key != prefix + "x" && p.Key != prefix + "y")) throw Invalid();
-                int dy = Integer(c[prefix + "y"]);
-                if (c.ContainsKey(prefix + "x") && Integer(c[prefix + "x"]) != 0 || dy is not (-120 or -1 or 1 or 120)) throw Invalid();
-                return Action("wheel") with { X = x, Y = y, Delta = Math.Sign(dy) };
-            default: throw Invalid();
+                wheelX = Integer(c["dx"]); wheelY = Integer(c["dy"]);
+                if ((wheelX | wheelY) == 0 || wheelX is < -2880 or > 2880 || wheelY is < -2880 or > 2880)
+                    throw new SkyRefusal(SkyDeny.Position);
+                start = Point(c); kind = "wheel"; break;
+            default: throw new SkyRefusal(SkyDeny.Unsupported);
         }
+        return Action(kind) with { X = start[0], Y = start[1], EndX = path?[^1][0] ?? 0, EndY = path?[^1][1] ?? 0,
+            Delta = wheelY, Hold = hold, Gesture = new(button, count, shift, wheelX, needsCursor ? pointer.Cursor : null, path) };
     }
 }

@@ -54,7 +54,7 @@ pub struct RtcStats {
 
 #[derive(Debug)]
 pub enum RtcEvent {
-    DataMessage(String),
+    DataMessage(String, u64),
     DataChannelClosed,
 }
 
@@ -114,12 +114,13 @@ unsafe extern "C" fn on_cb3(ctx: *mut c_void, ptr: *const u8, len: usize) {
         shared.emit(RtcEvent::DataChannelClosed);
         return;
     }
+    let received = super::wire::tick();
     let slice = std::slice::from_raw_parts(ptr, len);
     let Ok(text) = String::from_utf8(slice.to_vec()) else {
         shared.emit(RtcEvent::DataChannelClosed);
         return;
     };
-    shared.emit(RtcEvent::DataMessage(text));
+    shared.emit(RtcEvent::DataMessage(text, received));
 }
 
 unsafe extern "C" fn on_cb4(_ctx: *mut c_void) {}

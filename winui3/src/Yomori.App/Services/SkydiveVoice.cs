@@ -57,6 +57,16 @@ internal sealed class SkyRunControl(string? deviceId)
     internal bool LineInput { get; init; }
     internal bool LocalConsole { get; init; }
     internal bool MediaReady { get; set; }
+    private long _hintUntil;
+    private string? _hint;
+    internal string? LiveHint => Connected && Environment.TickCount64 < _hintUntil ? _hint : null;
+    internal void Hint(string text, bool ai = true)
+    {
+        if (!Connected) return;
+        _hint = text.Length == 0 ? null : (ai ? "AI · " : "") + text;
+        _hintUntil = Environment.TickCount64 + 12000;
+        Changed?.Invoke();
+    }
     internal bool HasInstruction => _queued != null;
     internal bool Sending => _queued != null || _sending != null;
     internal bool Sharing { get; set; }
@@ -147,6 +157,7 @@ internal sealed class SkyRunControl(string? deviceId)
     internal void Disconnect()
     {
         Connected = false;
+        _hint = null;
         ClosingRound = MediaReady = Sharing = false;
         DiscardQueued();
         if (_sending is { } id) InstructionStatus?.Invoke(id, "unknown");

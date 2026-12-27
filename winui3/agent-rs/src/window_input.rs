@@ -292,7 +292,7 @@ impl InputState {
         if self.lease.as_ref().is_some_and(|l| l.sky_source != input.control_source) { return Err("SKY_SOURCE".into()); }
         if input.control_source.is_some() || input.action.starts_with("sky_") || frames.supervised_source() {
             if input.control_source.is_none() || input.control_source != frames.input_gpu || !frames.supervised_source()
-                || !matches!(input.action.as_str(), "sky_scene" | "acquire" | "sky_step" | "sky_end") {
+                || !matches!(input.action.as_str(), "sky_scene" | "acquire" | "sky_step" | "sky_end" | "sky_drop_empty") {
                 return Err("SKY_SOURCE".into());
             }
         }
@@ -323,11 +323,25 @@ impl InputState {
             return Ok(String::new());
         }
         if self.epoch != epoch { return Err("输入请求已被停止或租约已失效".to_string()); }
+        if input.sky_gesture.is_some() { return Err("SKY_GESTURE_SCOPE".into()); }
         let action = input.action.as_str();
         if action == "sky_scene" {
             if self.lease.is_some() { return Err("SKY_BUSY".into()); }
             let target = self.checked_target(frames, input, epoch, observed_epoch, busy)?;
+            if call.text == "sky_control_v3" { return frames.sky_pointer(target); }
             return Ok(frames.sky_scene(target, false, false)?.0.into());
+        }
+        // A steering correction can supersede a gesture during acquire. A sky_step
+        // attempt consumes observed_epoch in the serial worker, even on failure.
+        if action == "sky_drop_empty" {
+            let target = self.checked_target(frames, input, epoch, observed_epoch, busy)?;
+            frames.sky_scene(target, false, false)?;
+            if self.click.is_some() || self.last_release.is_some() || self.release_gpu.is_some()
+                || !input.lease_id.as_deref().is_some_and(|id| self.owns_lease(id))
+                || !self.lease.as_ref().is_some_and(|l| l.held.0.is_empty() && l.sky_source.is_some()
+                    && !l.releasing && l.origin_request == call.key) { return Err("SKY_LEASE".into()); }
+            self.last_closed = self.lease.take().map(|l| l.id);
+            return Ok("unused".into());
         }
         // A successful step may relinquish its empty lease without retiring the supervised GPU source.
         // Epoch-changing stop is mandatory on any interruption; it cannot be used to resume this source.
@@ -467,7 +481,7 @@ mod tests {
         state.release_gpu = Some("gpu".into());
         let mut frames = WindowFrames::default();
         frames.input_gpu = state.release_gpu.clone();
-        let input = WindowInput { action: "sky_end".into(), binding: Some("binding".into()),
+        let input = WindowInput { sky_gesture: None, action: "sky_end".into(), binding: Some("binding".into()),
             control_source: Some("gpu".into()), frame_seq: Some(55), lease_id: Some("lease".into()) };
         assert!(!state.sky_confirmed(&frames, &input));
         for (lease, frame, release, ticks, ok) in [
@@ -577,7 +591,7 @@ mod tests {
     }
 
     fn request(state: &mut InputState, action: &str, id: &str, epoch: u64) -> Result<String, String> {
-        let input = WindowInput { control_source: None, action: action.into(), binding: None, frame_seq: None, lease_id: Some(id.into()) };
+        let input = WindowInput { sky_gesture: None, control_source: None, action: action.into(), binding: None, frame_seq: None, lease_id: Some(id.into()) };
         let call = CallParams { id: "test".into(), op: "window_input".into(), x: 0, y: 0, end_x: 0, end_y: 0,
             width: 0, height: 0, max_width: 0, delta: 0, scancode: 0, extended: false, hold_ms: 0,
             button: String::new(), key: String::new(), text: String::new(), exclude_cursor: false };

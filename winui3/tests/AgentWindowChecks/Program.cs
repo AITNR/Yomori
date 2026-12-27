@@ -5,6 +5,17 @@ using Yomori.Services;
 
 PreviewStallChecks.Run();
 {
+    var routed = new McpCallFrame { Op = "window_input", Button = "drag", WindowInput = new WindowInputFrame {
+        Action = "sky_step", ControlSource = "source", Binding = "bound", FrameSeq = 3, LeaseId = "lease",
+        SkyGesture = new SkyGestureFrame { Button = "right", Cursor = [30, 40], Path = [[30, 40], [50, 60], [70, 80]] } } };
+    var packet = AgentProtocol.Serialize(routed);
+    Require(AgentProtocol.Deserialize(packet) is McpCallFrame { WindowInput.SkyGesture: { Button: "right", Count: 1, Cursor: [30, 40], Path.Length: 3 } },
+        "Supervised gesture did not round-trip");
+    routed.WindowInput = new WindowInputFrame { Action = "move" };
+    Require(!AgentProtocol.Serialize(routed).Contains("skyGesture"), "Legacy input gained supervised fields");
+}
+
+{
     static System.Text.Json.JsonElement Fields(string extra) => System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(
         "{\"channel_id\":\"a\",\"process_exe\":\"app.exe\"," + extra + "}");
     var observer = Fields("\"adapter_luid\":\"1\",\"access\":\"observe\"");

@@ -6,6 +6,7 @@ internal sealed partial class WindowGpuCapture
     internal long FrameSequence => _confirmed?.FrameSeq ?? 0;
     internal bool ForegroundChanged { get; private set; }
     internal string CursorMode { get; private set; } = "unknown";
+    internal SkyPointer? Pointer { get; private set; }
     internal int ClientWidth => _slot.Layout.Width;
     internal int ClientHeight => _slot.Layout.Height;
 
@@ -40,8 +41,15 @@ internal sealed partial class WindowGpuCapture
         ForegroundChanged = _confirmed != null && _confirmed.WindowBinding != reply.WindowBinding;
         if (!FrameReplyValidation.SupervisedFrame(_confirmed, reply, Window.Monitor, lease != null)) throw SkyReceipt.Invalid();
         _confirmed = reply;
-        if (lease == null) CursorMode = reply.WindowBinding == "monitor-only" ? "unknown" :
-            (await ControlAsync("sky_scene", null, null, ct).ConfigureAwait(false)).Data;
+        Pointer = null;
+        if (lease == null)
+        {
+            CursorMode = "unknown";
+            if (reply.WindowBinding == "monitor-only") return;
+            var scene = await ControlAsync("sky_scene", null, null, ct).ConfigureAwait(false);
+            Pointer = SkyPointer.Read(scene.Data, ClientWidth, ClientHeight);
+            CursorMode = Pointer.Mode;
+        }
     }
 
     internal Task<bool> AbortAsync(string origin, string? lease) => Window.Target.Server.AbortSupervisedAsync(
@@ -55,11 +63,13 @@ internal sealed partial class WindowGpuCapture
         if (!Window.Controlled || _confirmed is not { } source || source.WindowBinding == "monitor-only" || string.IsNullOrEmpty(source.WindowBinding))
             throw SkyReceipt.Invalid();
         FrameReplyValidation.CheckAge(source, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-        var call = new McpCallFrame { Id = acquireId ?? "", Op = "window_input", WindowInput = new WindowInputFrame { Action = kind,
-            ControlSource = _binding, Binding = source.WindowBinding, FrameSeq = source.FrameSeq, LeaseId = lease },
+        var call = new McpCallFrame { Id = kind == "acquire" ? acquireId ?? "" : "", Op = "window_input", WindowInput = new WindowInputFrame { Action = kind,
+            ControlSource = _binding, Binding = source.WindowBinding, FrameSeq = source.FrameSeq, LeaseId = lease,
+            SkyGesture = action?.Gesture is { } g ? new SkyGestureFrame { Button = g.Button, Count = g.Count, Shift = g.Shift,
+                WheelX = g.WheelX, Cursor = g.Cursor, Path = g.Path } : null },
             X = action?.X ?? 0, Y = action?.Y ?? 0, EndX = action?.EndX ?? 0, EndY = action?.EndY ?? 0,
             Delta = action?.Delta ?? 0, HoldMs = action?.Hold ?? 0, Button = action?.Kind ?? "",
-            Key = action?.Key ?? "", Text = action?.Mode ?? "" };
+            Key = kind == "sky_drop_empty" ? acquireId ?? "" : action?.Key ?? "", Text = kind == "sky_scene" ? "sky_control_v3" : action?.Mode ?? "" };
         var reply = await t.Server.WindowInputAsync(t.Generation, call, ct, () =>
             !ct.IsCancellationRequested && t.Current && ReferenceEquals(source, _confirmed) &&
             (action == null || (source.FrameSeq == action.Frame && Environment.TickCount64 - action.Received is >= 0 and < 3000)))

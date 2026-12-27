@@ -275,9 +275,9 @@ public sealed partial class MainWindow
         DriveProgress.Text = _driveStopping ? "停止中" : paused ? "已暂停" : recording ? $"开麦 {control!.Voice.Remaining}s" :
             control?.ClosingRound == true ? "收尾中" : control?.Sending == true ? "发送中" :
             Environment.TickCount64 < _notSentUntil ? "未发送" : live && Environment.TickCount64 < _sentNoticeUntil ? "已发送" :
-            live ? _driveHint ?? (target?.Monitor == true ? "整屏共享" : "共享中") : running ? "连接中" : waiting ? "核验中" :
+            live ? control!.LiveHint is { } hint ? (hint.StartsWith("AI · ", StringComparison.Ordinal) ? "共享 · AI 提示" : "共享 · 受限") : _driveHint ?? (target?.Monitor == true ? "整屏共享" : "共享中") : running ? "连接中" : waiting ? "核验中" :
             _external != null ? "Agent 请求" : _driveHint ?? (error ? _driveResult!.Split(']')[0].TrimStart('[') : "未就绪");
-        ToolTipService.SetToolTip(DriveProgress, recording ? $"开麦 · 音量 {control!.Voice.Level}% · {_driveText}" : _driveResult ?? _driveText);
+        ToolTipService.SetToolTip(DriveProgress, control?.LiveHint is { } note ? note : recording ? $"开麦 · 音量 {control!.Voice.Level}% · {_driveText}" : _driveResult ?? _driveText);
         DriveCommand.PlaceholderText = paused ? "暂停中，草稿保留" : live ? "输入问题或指令，回车发送" :
             waiting ? "正在连接，可编辑草稿" : target == null ? "请连接副会话" : "开始即共享并控制";
         DriveMic.IsEnabled = _external == null && live && control!.ClosingRound == false;

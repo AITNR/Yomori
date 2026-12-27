@@ -11,7 +11,7 @@ use super::{
 use crate::{Packet, SECOND, reply, timeout, voice};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::Path,
     sync::atomic::Ordering,
     time::{Duration, Instant},
@@ -104,16 +104,16 @@ fn classify(v: &Value, answer: &Value) -> Check<Event> {
         _ => Err(26),
     }
 }
-fn message(event: Option<RtcEvent>) -> Check<Value> {
-    let Some(RtcEvent::DataMessage(text)) = event else {
+fn message(event: Option<RtcEvent>) -> Check<(Value, u64)> {
+    let Some(RtcEvent::DataMessage(text, at)) = event else {
         return Err(12);
     };
-    serde_json::from_str(&text).map_err(|_| 21)
+    Ok((super::wire::unique(text.as_bytes()).ok_or(21u8)?, at))
 }
 async fn wait_created(rx: &mut mpsc::Receiver<RtcEvent>, answer: &Value) -> Check<()> {
     let until = tokio::time::Instant::now() + SECOND * 8;
     loop {
-        let msg = message(
+        let (msg, _) = message(
             tokio::time::timeout_at(until, rx.recv())
                 .await
                 .map_err(|_| 28u8)?,
@@ -148,12 +148,25 @@ fn append(data: &[u8]) -> Check<String> {
 #[derive(Default)]
 struct Stream {
     acc: CommandAccumulator,
-    open: HashMap<String, (Instant, usize)>,
+    open: HashMap<String, (u64, usize)>,
     used: HashSet<String>,
     seq: Option<u64>,
+    group: u64,
+    pending: VecDeque<executor::Pending>,
+    probe: bool,
 }
 impl Stream {
-    fn ingest(&mut self, msg: &Value) -> Check<Option<Vec<u8>>> {
+    fn ingest(&mut self, msg: &Value, at: u64) -> Check<Option<Vec<u8>>> {
+        // Retire stale partial commands before testing the live draft limit. Keep their
+        // IDs spent; a late ready must not become a newly authorized standalone action.
+        self.open.retain(|id, (start, _)| {
+            if at.saturating_sub(*start) < 5000 {
+                return true;
+            }
+            self.acc.discard(id);
+            self.used.insert(id.clone());
+            false
+        });
         let updates = msg["updates"]
             .as_array()
             .filter(|u| !u.is_empty() && u.len() <= 64)
@@ -166,69 +179,131 @@ impl Stream {
             return Err(31);
         }
         self.seq = Some(seq);
+        let mut entries = Vec::new();
+        let mut items = Vec::new();
         for u in updates {
             let id = u["command_id"]
                 .as_str()
-                .filter(|s| !s.is_empty() && s.len() <= 128)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 128
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                })
                 .ok_or(31u8)?;
+            let op = u["op"].as_str().ok_or(31u8)?;
+            if op == "cancelled" && !self.open.contains_key(id) {
+                return Err(50);
+            }
             if self.used.contains(id) || self.used.len() >= 4096 {
                 return Err(31);
             }
-            match u["op"].as_str() {
-                Some("cancelled") => return Err(50),
-                Some("begin") => {
-                    if self.open.len() >= 16
-                        || self.open.insert(id.into(), (Instant::now(), 0)).is_some()
+            let mut update = u.clone();
+            let mut started = at;
+            match op {
+                "cancelled" => {
+                    self.open.remove(id);
+                    self.used.insert(id.to_owned());
+                }
+                "begin" => {
+                    if u.get("command").is_none() {
+                        update["command"] = json!({});
+                    }
+                    if !update["command"].is_object()
+                        || self.open.len() >= 16
+                        || self.open.insert(id.into(), (at, 0)).is_some()
                     {
                         return Err(31);
                     }
                 }
-                Some("delta") => {
+                "delta" => {
                     let (start, n) = self.open.get_mut(id).ok_or(31u8)?;
+                    let field = u["field"]
+                        .as_str()
+                        .filter(|k| matches!(*k, "text" | "title" | "message"))
+                        .ok_or(31u8)?;
+                    if self
+                        .acc
+                        .draft(id)
+                        .and_then(|d| d.get(field))
+                        .is_some_and(|v| !v.is_string())
+                        || u.get("command").is_some()
+                    {
+                        return Err(31);
+                    }
                     *n += u["append"].as_str().ok_or(31u8)?.len();
-                    if *n > 8192 || start.elapsed() >= SECOND * 5 {
+                    if *n > 8192 || at.saturating_sub(*start) >= 5000 {
                         return Err(31);
                     }
                 }
-                Some("ready") => {
-                    if self
-                        .open
-                        .remove(id)
-                        .is_some_and(|(start, _)| start.elapsed() >= SECOND * 5)
-                    {
-                        return Err(31);
+                "ready" => {
+                    if let Some((start, _)) = self.open.remove(id) {
+                        started = start;
+                        if let Some(final_body) = u.get("command") {
+                            let draft =
+                                self.acc.draft(id).and_then(Value::as_object).ok_or(31u8)?;
+                            if draft.iter().any(|(k, v)| final_body.get(k) != Some(v)) {
+                                return Err(31);
+                            }
+                        }
                     }
                     self.used.insert(id.into());
                 }
                 _ => return Err(31),
             }
-        }
-        // Retain begin/delta on the internal pipe so the host fences the *first*
-        // fragment against a new instruction or foreground, not just the final ready.
-        let mut ready = self.acc.ingest(msg).into_iter();
-        let mut items = Vec::with_capacity(updates.len());
-        for update in updates {
-            if update["op"] != "ready" {
-                items.push(update.clone());
+            // One accumulator, one ordered group per incoming event, even for interleaved drafts.
+            let mut ready = self
+                .acc
+                .ingest(&json!({"batch_seq":seq,"updates":[update]}));
+            if op != "ready" {
                 continue;
             }
-            let c = ready.next().ok_or(31u8)?;
-            if update["command_id"] != c.command_id || c.batch_seq != seq as i64 {
+            let c = ready.pop().ok_or(31u8)?;
+            if c.batch_seq != seq as i64 || c.command_id != id {
                 return Err(31);
             }
-            let k = c.command["type"].as_str().ok_or(31u8)?;
-            if matches!(k.strip_prefix("computer.").unwrap_or(k), "stop" | "hangup") {
+            let k = executor::kind(&c.command)
+                .filter(|k| !k.is_empty() && k.len() <= 64)
+                .ok_or(31u8)?;
+            if matches!(k, "stop" | "hangup") {
                 return Err(50);
             }
-            items.push(json!({"op":"ready","command_id":c.command_id,"command":c.command}));
+            let body = if self.probe {
+                c.command.clone()
+            } else {
+                executor::normalize(&c.command, k)
+            };
+            items.push(json!({"id":id,"at":started,"cmd":body}));
+            entries.push((id.to_owned(), k.to_owned()));
         }
-        let data = json!({"type":"computer.commands","batch_seq":seq,"updates":items})
+        if items.is_empty() {
+            return Ok(None);
+        }
+        if self.pending.len() >= 16 {
+            return Err(31);
+        }
+        self.group += 1;
+        let data = json!({"v":1,"group":self.group,"seq":seq,"items":items})
             .to_string()
             .into_bytes();
         if data.len() > 65536 {
             return Err(31);
         }
+        self.pending.push_back(executor::Pending {
+            group: self.group,
+            seq,
+            entries,
+        });
         Ok(Some(data))
+    }
+    fn complete(&mut self, data: &[u8]) -> Check<String> {
+        let output = self
+            .pending
+            .front()
+            .and_then(|p| p.complete(data))
+            .ok_or(18u8)?;
+        self.pending.pop_front();
+        Ok(output)
     }
 }
 
@@ -275,7 +350,10 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>) -> Check<()> {
         return Err(12);
     }
     emit(b'R', &[])?;
-    let mut stream = Stream::default();
+    let mut stream = Stream {
+        probe: cfg["probe"].as_bool().unwrap_or(false),
+        ..Stream::default()
+    };
     let mut pcm = voice::VoicePackets::default();
     let mut size = None;
     let mut previous = 0;
@@ -288,10 +366,10 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>) -> Check<()> {
         tokio::select! {
             _=tokio::time::sleep_until(expires)=>return Err(19),
             event=events.recv()=>{
-                let msg=message(event)?;
+                let (msg,at)=message(event)?;
                 match classify(&msg,&answer)? {
                     Event::Notice=>{}, Event::Inspect=>inspect=true, Event::Created=>return Err(30),
-                    Event::Commands=>if let Some(batch)=stream.ingest(&msg)?{emit(b'D',&batch)?;},
+                    Event::Commands=>if let Some(batch)=stream.ingest(&msg,at)?{emit(b'D',&batch)?;},
                 }
             }
             packet=rx.recv()=>{
@@ -321,7 +399,7 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>) -> Check<()> {
                         emit(if sent {b'm'}else{b'x'},&[])?;
                     }
                     (b'I',data)=>{if !rtc.send_json(&append(&data)?){return Err(17);}emit(b'i',&[])?;}
-                    (b'K',data)=>{if !rtc.send_json(&executor::complete(&data).ok_or(18u8)?){return Err(18);}emit(b'B',&[])?;}
+                    (b'K',data)=>{if !rtc.send_json(&stream.complete(&data)?){return Err(18);}emit(b'B',&[])?;}
                     _=>return Err(14),
                 }
             }
@@ -364,24 +442,161 @@ mod tests {
             ),
             ("ready", json!({"op":"ready","command_id":"m"})),
         ] {
-            let bytes = s
-                .ingest(&json!({"batch_seq":7,"updates":[u]}))
-                .unwrap()
+            let data = s
+                .ingest(
+                    &json!({"batch_seq":7,"updates":[u]}),
+                    if op == "begin" { 12 } else { 100 },
+                )
                 .unwrap();
-            let packet: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(packet["batch_seq"], 7);
-            assert_eq!(packet["updates"][0]["op"], op);
             if op == "ready" {
-                assert_eq!(packet["updates"][0]["command"]["text"], "one");
+                let packet: Value = serde_json::from_slice(&data.unwrap()).unwrap();
+                assert_eq!(packet["seq"], 7);
+                assert_eq!(packet["items"][0]["at"], 12);
+                assert_eq!(
+                    packet["items"][0]["cmd"],
+                    json!({"type":"note","note":"one"})
+                );
+            } else {
+                assert!(data.is_none());
             }
         }
         let old = json!({"batch_seq":6,"updates":[{"op":"ready","command_id":"x","command":{"type":"click"}}]});
-        assert_eq!(s.ingest(&old), Err(31));
+        assert_eq!(s.ingest(&old, 110), Err(31));
         let cancelled = json!({"batch_seq":8,"updates":[{"op":"cancelled","command_id":"c"}]});
-        assert_eq!(s.ingest(&cancelled), Err(50));
+        assert_eq!(s.ingest(&cancelled, 110), Err(50));
         let stop = json!({"batch_seq":9,"updates":[{"op":"ready","command_id":"a","command":{"type":"click"}},
             {"op":"ready","command_id":"b","command":{"type":"computer.hangup"}}]});
-        assert_eq!(s.ingest(&stop), Err(50));
+        assert_eq!(s.ingest(&stop, 110), Err(50));
+    }
+
+    #[test]
+    fn command_group_contract_and_ordered_results() {
+        let cases: Value =
+            serde_json::from_str(include_str!("../../../tests/skydive_pipeline.json")).unwrap();
+        let mut worker = Stream::default();
+        for case in cases.as_array().unwrap() {
+            let packet = worker.ingest(&case["event"], 100).unwrap().unwrap();
+            assert_eq!(super::super::wire::unique(&packet).unwrap(), case["packet"]);
+            let mut wrong = case["reply"].clone();
+            wrong["results"].as_array_mut().unwrap().reverse();
+            assert_eq!(worker.complete(wrong.to_string().as_bytes()), Err(18));
+            let mut wrong = case["reply"].clone();
+            wrong["group"] = json!(0);
+            assert_eq!(worker.complete(wrong.to_string().as_bytes()), Err(18));
+            let bytes = case["reply"].to_string();
+            let out = worker.complete(bytes.as_bytes()).unwrap();
+            assert_eq!(worker.complete(bytes.as_bytes()), Err(18));
+            let ack: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(ack["type"], "computer.command.results");
+            for (i, r) in case["reply"]["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+            {
+                let item = &ack["results"][i];
+                assert_eq!(item["status"], r["s"]);
+                assert_eq!(item["command_id"], r["id"]);
+                assert_eq!(item.get("timestamp").is_some(), r["s"] == "succeeded");
+                assert_eq!(item.get("code").is_some(), r["s"] == "failed");
+            }
+            if case["reply"]["group"] == 3 {
+                assert_eq!(ack["results"][0]["output"], json!({"review":"elapsed"}));
+                assert_eq!(ack["results"][1]["output"], json!({"canvases":[]}));
+            }
+        }
+        assert!(super::super::wire::unique(br#"{"a":[{"x":1,"\u0078":2}]}"#).is_none());
+        let mut s = Stream::default();
+        let begin = json!({"batch_seq":1,"updates":[{"op":"begin","command_id":"d","command":{"type":"label"}}]});
+        assert!(s.ingest(&begin, 1).unwrap().is_none());
+        let cancel = json!({"batch_seq":1,"updates":[{"op":"cancelled","command_id":"d"}]});
+        assert!(s.ingest(&cancel, 2).unwrap().is_none());
+        assert_eq!(s.ingest(&begin, 3), Err(31));
+        let mut s = Stream::default();
+        s.ingest(&begin, 1).unwrap();
+        assert_eq!(s.ingest(&json!({"batch_seq":1,"updates":[{"op":"ready","command_id":"d","command":{"type":"click"}}]}),2),Err(31));
+    }
+    #[test]
+    fn expired_drafts_free_capacity_without_rearming_old_ids() {
+        let mut s = Stream::default();
+        for n in 0..16 {
+            let begin = json!({"batch_seq":n,"updates":[{"op":"begin","command_id":format!("d{n}"),"command":{"type":"move"}}]});
+            assert!(s.ingest(&begin, 1).unwrap().is_none());
+        }
+        let next = json!({"batch_seq":16,"updates":[{"op":"begin","command_id":"next","command":{"type":"inspect"}}]});
+        assert!(s.ingest(&next, 5001).unwrap().is_none());
+        assert_eq!(s.open.len(), 1);
+        assert!(s.acc.draft("d0").is_none());
+        assert_eq!(s.ingest(&json!({"batch_seq":17,"updates":[{"op":"ready","command_id":"d0","command":{"type":"move","x":1,"y":2}}]}),5002),Err(31));
+    }
+
+    #[test]
+    fn upstream_command_families() {
+        let norm = |v: Value| executor::normalize(&v, executor::kind(&v).unwrap());
+        for k in [
+            "ink", "label", "box", "rect", "line", "platter", "circle", "arc", "polyline", "fill",
+            "canvas",
+        ] {
+            assert_eq!(
+                norm(json!({"type":k,"title":"ok"})),
+                json!({"type":"note","note":"ok"})
+            );
+        }
+        for (k, b, n) in [
+            ("click", "left", 1),
+            ("double_click", "left", 2),
+            ("middle_click", "middle", 1),
+            ("right_click", "right", 1),
+        ] {
+            let x = norm(json!({"type":k}));
+            assert_eq!(x["button"], b);
+            assert_eq!(x["count"], n);
+            assert!(x.get("x").is_none());
+        }
+        for k in ["key", "press", "keys", "hotkey", "hold"] {
+            assert_eq!(
+                norm(json!({"type":k,"keys":["Shift","ArrowUp"],"ms":100}))["keys"],
+                json!(["shift", "up"])
+            );
+        }
+        assert_eq!(
+            norm(json!({"type":"move","x":{"relative":-1.5}}))["x"],
+            json!({"relative":-2})
+        );
+        assert_eq!(
+            norm(json!({"type":"scroll","delta_x":120,"delta_y":-120}))["dx"],
+            120
+        );
+        assert_eq!(
+            norm(json!({"type":"drag","from":"1, 2.5","to":{"x":3,"y":4}}))["points"][0],
+            json!({"x":1,"y":3})
+        );
+        assert_eq!(
+            norm(json!({"type":"hold","button":"left"}))["type"],
+            "button_hold"
+        );
+        assert_eq!(norm(json!({"type":"release"}))["type"], "release");
+        assert_eq!(norm(json!({"type":"sleep","ms":9999}))["ms"], 4000);
+        for v in [
+            json!({"type":"move","x":{"absolute":1,"relative":2}}),
+            json!({"type":"click","x":4}),
+            json!({"type":"key","keys":["w"],"key":"a"}),
+            json!({"type":"scroll","dy":1,"delta_y":-1}),
+            json!({"type":"click","count":6}),
+            json!({"type":"drag","points":["a,b","2,3"]}),
+        ] {
+            assert_eq!(norm(v)["type"], "malformed");
+        }
+        let mut probe = Stream {
+            probe: true,
+            ..Default::default()
+        };
+        let msg = json!({"batch_seq":1,"updates":[{"op":"ready","command_id":"p","command":{"type":"label","text":"123456"}}]});
+        let bytes = probe.ingest(&msg, 1).unwrap().unwrap();
+        assert_eq!(
+            super::super::wire::unique(&bytes).unwrap()["items"][0]["cmd"],
+            msg["updates"][0]["command"]
+        );
     }
 
     #[tokio::test]
@@ -392,7 +607,7 @@ mod tests {
             json!({"type":"computer.inspect.started"}),
             json!({"type":"session.created","session":{"id":"test"}}),
         ] {
-            tx.send(RtcEvent::DataMessage(event.to_string()))
+            tx.send(RtcEvent::DataMessage(event.to_string(), 1))
                 .await
                 .unwrap();
         }
@@ -442,12 +657,12 @@ mod tests {
         }
         let mut stream = Stream::default();
         let move_event = json!({"batch_seq":1,"updates":[{"op":"ready","command_id":"a","command":{"type":"computer.move","x":21,"y":30}}]});
-        assert!(stream.ingest(&move_event).unwrap().is_some());
-        assert!(stream.ingest(&move_event).is_err());
+        assert!(stream.ingest(&move_event, 110).unwrap().is_some());
+        assert!(stream.ingest(&move_event, 110).is_err());
         let (hdr, body, idr) =
             video::split_sps_pps_and_slice(&[0, 0, 0, 1, 103, 1, 0, 0, 1, 104, 2, 0, 0, 1, 101, 3]);
         assert!(idr && !hdr.is_empty() && !body.is_empty());
-        let result=executor::complete(br#"{"type":"computer.command.results","results":[{"command_id":"a","status":"succeeded","output":{"review":"elapsed"}}]}"#).unwrap();
-        assert!(result.contains("elapsed"));
+        let result=stream.complete(br#"{"v":1,"group":1,"seq":1,"results":[{"id":"a","s":"succeeded","t":3900000000000}]}"#).unwrap();
+        assert!(result.contains("computer.command.results"));
     }
 }

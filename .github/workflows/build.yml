@@ -258,6 +258,8 @@ jobs:
           if ($LASTEXITCODE -or ($skydiveTests -join "`n") -notmatch 'test result: ok\. [1-9][0-9]* passed' -or
               -not ($skydiveTests -match 'first_fragment_and_batch_stop_survive_native_aggregation ... ok') -or
               -not ($skydiveTests -match 'disconnect_fences_video_even_without_data_messages ... ok') -or
+              -not ($skydiveTests -match 'command_group_contract_and_ordered_results ... ok') -or
+              -not ($skydiveTests -match 'upstream_command_families ... ok') -or
               -not ($skydiveTests -match 'native_session_and_steering ... ok') -or
               -not ($skydiveTests -match 'upstream_bootstrap_contract ... ok') -or
               -not ($skydiveTests -match 'mute_stale_and_epoch_fences ... ok')) { throw 'Skydive offline protocol checks' }

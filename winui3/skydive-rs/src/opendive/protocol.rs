@@ -74,6 +74,14 @@ pub struct CommandAccumulator {
 }
 
 impl CommandAccumulator {
+    pub fn discard(&mut self, id: &str) {
+        self.drafts.remove(id);
+    }
+
+    pub fn draft(&self, id: &str) -> Option<&Value> {
+        self.drafts.get(id)
+    }
+
     pub fn ingest(&mut self, msg: &Value) -> Vec<ReadyCommand> {
         let batch_seq = msg.get("batch_seq").and_then(|v| v.as_i64()).unwrap_or(0);
         let mut out = Vec::new();

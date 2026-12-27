@@ -7,6 +7,7 @@ mod opendive {
     pub mod session;
     pub mod signaling;
     pub mod video;
+    pub mod wire;
 }
 use std::{
     io::{self, Read, Write},
@@ -25,7 +26,7 @@ fn read_packet(input: &mut impl Read) -> Result<Packet> {
         b'Q' => 1,
         b'M' => voice::PACKET_SIZE,
         b'A' => 262144,
-        b'K' => 16384,
+        b'K' => 65536,
         b'I' => 16384,
         b'V' => 2_097_152,
         _ => return Err(()),

@@ -1021,7 +1021,7 @@ pub(crate) fn send_button(button: WindowButton, up: bool) -> Result<(), InputSen
     submit_native_inputs(&[mouse_in(0, 0, 0, if up { up_flag } else { down_flag })])
 }
 
-pub(crate) enum WindowPointer { Move, Down(WindowButton), Wheel(i32) }
+pub(crate) enum WindowPointer { Move, Down(WindowButton), Wheel(i32), SkyWheel(i32, bool) }
 
 pub(crate) fn window_relative(dx: i32, dy: i32) -> Result<(), String> {
     if dx.unsigned_abs().max(dy.unsigned_abs()) > 24 { return Err("SKY_DELTA".into()); }
@@ -1038,6 +1038,12 @@ pub(crate) fn window_pointer(x: i32, y: i32, action: WindowPointer) -> Result<()
         WindowPointer::Down(button) => {
             let (down, _) = button.flags();
             send_window_inputs(&[mouse_in(nx, ny, 0, MOUSE_MOVE | MOUSE_ABS_DESK | down)])
+        }
+        // Supervised v3 uses native wheel units. Do not multiply by WHEEL_DELTA again.
+        WindowPointer::SkyWheel(raw, horizontal) => {
+            if raw == 0 || raw.unsigned_abs() > 2880 { return Err("SKY_WHEEL".into()); }
+            let flag = if horizontal { 0x1000 } else { MOUSE_WHEEL }; // MOUSEEVENTF_HWHEEL
+            send_window_inputs(&[mouse_in(nx, ny, raw as u32, MOUSE_MOVE | MOUSE_ABS_DESK | flag)])
         }
         WindowPointer::Wheel(delta) if (-24..=24).contains(&delta) && delta != 0 =>
             send_window_inputs(&[mouse_in(nx, ny, (delta * 120) as u32, MOUSE_MOVE | MOUSE_ABS_DESK | MOUSE_WHEEL)]),

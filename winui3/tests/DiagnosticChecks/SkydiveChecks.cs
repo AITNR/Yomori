@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Yomori.Services;
 
 internal static class SkydiveChecks
@@ -225,50 +226,43 @@ internal static class SkydiveChecks
         pinned.Sample(12, "absolute"); pinned.Sample(13, "absolute"); Require(pinned.Stable);
         pinned.Reset(); Require(!pinned.Stable);
         var mode = new InputModeResolver(policy);
-        var commands = new SkydiveCommands();
-        ControlAction? Read(string body) => commands.InterpretNative(new("id", System.Text.Json.Nodes.JsonNode.Parse(body)!.AsObject(),
-            Environment.TickCount64), mode, policy, 10, 1280, 720, 1920, 1080);
-        void Deny(string body)
+        var scene = SkyPointer.Read("""{"mode":"absolute","client":[0,0,1920,1080],"cursor":[101,201]}""", 1920, 1080);
+        ControlAction Read(string body, int remaining = 5) => SkydiveCommands.Project(new("id", JsonNode.Parse(body)!.AsObject(),
+            Environment.TickCount64), mode, policy, 10, 1280, 720, 1920, 1080, scene, remaining);
+        void Deny(string body, int remaining = 5)
         {
-            try { Read(body); } catch (CodexFailure) { return; }
+            try { Read(body, remaining); } catch (SkyRefusal) { return; }
             throw new InvalidOperationException("Unverified input");
         }
-        const string menu = """{"type":"label","text":"123456 menu"}""";
-        const string camera = """{"type":"label","text":"123456 camera"}""";
-        const string click = """{"type":"click","x":640,"y":360}""";
-        mode.Sample(1, "absolute"); Deny(menu);
-        mode.Sample(2, "absolute"); Deny(camera);
-        Require(Read(click) is { Kind: "click", X: 960, Y: 540 });
-        Deny("""{"type":"press","key":"alt+tab"}""");
+        const string click = """{"type":"click","count":1,"button":"left","modifiers":[],"ms":35,"x":640,"y":360}""";
+        mode.Sample(1, "absolute"); Deny(click);
+        mode.Sample(2, "absolute"); Require(Read(click) is { Kind: "click", X: 960, Y: 540 });
+        const string current = """{"type":"click","count":2,"button":"right","modifiers":[],"ms":35}""";
+        Require(Read(current) is { X:101, Y:201, Cost:2, Gesture.Button:"right" });
+        Deny(current, 1);
+        Require(Read("""{"type":"move","x":{"relative":-4}}""") is { X: 95, Y: 201 });
+        Require(Read("""{"type":"scroll","dx":120,"dy":-60}""") is { Delta:-60, Gesture.WheelX:120 });
+        Require(Read("""{"type":"drag","points":[{"x":200,"y":100},{"x":400,"y":300},{"x":500,"y":200}],"ms":80}""") is
+            { Kind:"drag", X:300, Y:150, EndX:750, EndY:300, Gesture.Path.Length:3 });
+        scene = scene with { Cursor = null, Left = 50 };
+        Deny(current); Deny("""{"type":"move","x":{"relative":-1}}""");
+        Deny("""{"type":"move","x":0,"y":100}"""); Deny("""{"type":"move","x":1280,"y":100}""");
+        Require(Read("""{"type":"move","x":1279,"y":719}""") is { X:1919,Y:1079 });
         var epoch = mode.Epoch;
         mode.Sample(3, "relative"); Require(!mode.Stable && epoch != mode.Epoch);
-        mode.Sample(4, "relative"); Deny(click);
-        Require(Read("""{"type":"move_relative","dx":20,"dy":10}""") is { X: 30, Y: -8 });
-        mode.Sample(5, "unknown"); Deny(camera);
+        mode.Sample(4, "relative"); scene = scene with { Mode = "relative" }; Deny(click);
+        Require(Read("""{"type":"move_relative","dx":20,"dy":10}""") is { X:30, Y:-8 });
+        Deny("""{"type":"move_relative","dx":241,"dy":0}""");
+        mode.Sample(5, "unknown"); Deny(click);
         mode.Sample(6, "absolute"); Require(!mode.Stable);
-        mode.Sample(7, "absolute"); Deny("""{"type":"click","x":1280,"y":0}""");
-        Require(Read("""{"type":"computer.hotkey","keys":["Shift","w"]}""") is { Key: "shift+w", Hold: 50 });
-        Require(Read("""{"type":"press","character":"A","modifiers":["shift"]}""") is { Key: "shift+a" });
-        Require(Read("""{"type":"computer.hold","key":"up","duration_ms":300}""") is { Key: "up", Hold: 300 });
-        Require(Read("""{"type":"hold","keys":["s"],"ms":20}""") is { Key: "s", Hold: 20 });
-        Require(Read("""{"type":"drag","from":{"x":200,"y":100},"to":{"x":{"absolute":400},"y":300}}""") is
-            { Kind: "drag", X: 300, Y: 150, EndX: 600, EndY: 450 });
-        Require(Read("""{"type":"computer.drag","points":[{"x":200,"y":100},{"x":400,"y":300}]}""") is
-            { Kind: "drag", X: 300, Y: 150, EndX: 600, EndY: 450 });
-        Require(Read("""{"type":"scroll","x":200,"y":120,"delta_x":0,"delta_y":-120}""") is { Kind: "wheel", Delta: -1 });
-        Require(Read("""{"type":"click","x":320,"y":240,"modifiers":[]}""") is { Kind: "click" });
-        foreach (string bad in new[] {
-            """{"type":"hold","key":"w"}""", """{"type":"hold","key":"w","ms":301}""",
-            """{"type":"hold","key":"w","ms":1,"duration_ms":2}""", """{"type":"key","key":"w","keys":["a"]}""",
-            """{"type":"press","key":"tab","modifiers":["alt"]}""", """{"type":"hotkey","keys":["ctrl","v"]}""",
-            """{"type":"key","key":"shift+shift+w"}""", """{"type":"press","keys":["shift","ctrl","s"]}""",
-            """{"type":"drag","button":"left"}""", """{"type":"drag","from":{"x":200,"y":100}}""",
-            """{"type":"drag","points":[{"x":200,"y":100},{"x":400,"y":300},{"x":500,"y":200}]}""",
-            """{"type":"drag","from":{"x":{"relative":200},"y":100},"to":{"x":400,"y":300}}""",
-            """{"type":"click","x":320,"y":240,"modifiers":["shift"]}""", """{"type":"scroll","x":200,"y":100,"dy":1,"scroll_y":-1}""" })
-        { Deny(bad); }
-        mode.Reset(); mode.Sample(8, "absolute"); mode.Sample(9, "absolute");
-        Require(Read(click) is { Kind: "click" });
+        mode.Sample(7, "absolute"); scene = scene with { Mode = "absolute" };
+        Require(Read("""{"type":"key","keys":["shift","w"],"ms":50}""") is { Key:"shift+w", Hold:50 });
+        Require(Read("""{"type":"hold","keys":["up"],"ms":300}""") is { Key:"up", Hold:300 });
+        foreach (var bad in new[] { """{"type":"hold","keys":["w"]}""", """{"type":"hold","keys":["w"],"ms":301}""",
+            """{"type":"key","keys":["ctrl","v"],"ms":50}""", """{"type":"key","keys":["shift","shift"],"ms":20}""",
+            """{"type":"key","keys":["enter"],"ms":10}""", """{"type":"key","keys":["alt","tab"],"ms":10}""",
+            """{"type":"release"}""", """{"type":"drag","points":[]}""", """{"type":"move","x":0,"y":10}""" }) Deny(bad);
+        mode.Reset(); mode.Sample(8, "absolute"); mode.Sample(9, "absolute"); Require(Read(click).Kind == "click");
     }
 
     private static void Commands()
@@ -278,59 +272,45 @@ internal static class SkydiveChecks
             try { test(); } catch (CodexFailure) { return; }
             throw new InvalidOperationException("Unsafe command accepted");
         }
-        static byte[] Batch(int batch, params object[] updates) => JsonSerializer.SerializeToUtf8Bytes(new { type = "computer.commands", batch_seq = batch, updates });
-        static object Ready(string id, object command) => new { op = "ready", command_id = id, command };
-        long now = Environment.TickCount64;
-        foreach (var stopKind in new[] { "stop", "computer.stop", "hangup", "computer.hangup" })
+        static SkydiveCommands.Ready Cmd(string id, object cmd) => new(id, JsonSerializer.SerializeToNode(cmd)!.AsObject(), Environment.TickCount64);
+        static byte[] Group(long group, long seq, params object[] items) => JsonSerializer.SerializeToUtf8Bytes(new { v = 1, group, seq, items });
+        static object Item(string id, string type) => new { id, at = 50, cmd = new { type } };
+        foreach (var stop in new[] { "stop", "computer.stop", "hangup", "computer.hangup" })
         {
-            var commands = new SkydiveCommands();
-            var queued = new List<SkydiveCommands.Ready>();
             try
             {
-                queued.AddRange(commands.Ingest(Batch(1, Ready("drag", new { type = "drag", x = 400, y = 200, end_x = 500, end_y = 300 }),
-                    Ready("end", new { type = stopKind }))));
+                new SkydiveCommands().ReadGroup(Group(1, 5, Item("a", "click"), Item("b", stop)), 100, 1000);
                 throw new InvalidOperationException("Stop was queued behind input");
             }
-            catch (CodexFailure cancelledByService) when (cancelledByService.Issue == CodexIssue.Cancelled) { Require(queued.Count == 0); }
+            catch (CodexFailure e) when (e.Issue == CodexIssue.Cancelled) { Require(e.Issue == CodexIssue.Cancelled); }
         }
-        Require(new SkydiveCommands().Ingest(Batch(1, Ready("finish", new { type = "task.finish" }))).Single().Kind == "task.finish");
-        var wait = new SkydiveCommands().Ingest(Batch(1, Ready("pause", new { type = "wait", timestamp = 2208988800800L }))).Single();
+        var receiver = new SkydiveCommands();
+        var first = receiver.ReadGroup(Group(1, 5, Item("a", "inspect")), 100, 1000);
+        Require(first.Next.Received == 950);
+        Deny(() => receiver.ReadGroup(Group(2, 5, Item("a", "click")), 100, 1000));
+        Deny(() => receiver.ReadGroup(Group(2, 4, Item("b", "click")), 100, 1000));
+        Deny(() => receiver.ReadGroup(Group(3, 6, Item("c", "click")), 100, 1000));
+        Deny(() => receiver.ReadGroup(Group(2, 6, Item("d", "click")), 49, 1000));
+        var wait = Cmd("w", new { type = "wait", timestamp = 2208988800800L });
         Require(SkydiveCommands.WaitMillis(wait, 500) == 300 && SkydiveCommands.WaitMillis(wait, 1000) == 20);
-        var confirm = new SkydiveCommands().Ingest(Batch(1, Ready("check", new { type = "confirm" }))).Single();
-        Require(SkydiveCommands.WaitMillis(confirm, 0) == 0);
-        var split = new SkydiveCommands(() => now);
-        var begin = new { op = "begin", command_id = "label", command = new { type = "computer.label" } };
-        var append = new { op = "delta", command_id = "label", field = "text", append = "123456" };
-        var done = new { op = "ready", command_id = "label" };
-        Require(split.Ingest(Batch(7, begin)).Count == 0);
-        now += 20;
-        Require(split.Ingest(Batch(7, append)).Count == 0);
-        var full = split.Ingest(Batch(7, done)).Single();
-        Require(full.Kind == "label" && full.Body["text"]!.GetValue<string>() == "123456" && full.Received == now - 20);
-        Deny(() => split.Ingest(Batch(7, done)));
-        Deny(() => split.Ingest(Batch(7, Ready("other", new { type = "click" }))));
-        Deny(() => split.Ingest(Batch(6, Ready("old", new { type = "click" }))));
-        var stale = new SkydiveCommands(() => now);
-        stale.Ingest(Batch(8, begin));
-        now += 5000;
-        Deny(() => stale.Ingest(Batch(8, done)));
-        var conflict = new SkydiveCommands();
-        conflict.Ingest(Batch(9, begin));
-        Deny(() => conflict.Ingest(Batch(9, Ready("label", new { type = "click", x = 320, y = 180 }))));
-        var cancelled = new SkydiveCommands();
-        cancelled.Ingest(Batch(10, begin));
-        Deny(() => cancelled.Ingest(Batch(10, new { op = "cancelled", command_id = "label" })));
+        var timer = new SkyCommandGroup(1, 1, [wait]);
+        Require(timer.HandleNotice(1, 500, _ => { }, () => { }) && !timer.Complete);
+        Require(timer.Superseded(wait.Received, -1) && timer.Superseded(0, 1) && !timer.Superseded(0, 0));
+        Require(!timer.Due(101) && !timer.Due(201) && timer.Due(301));
+        Require(timer.HandleNotice(301, 800, _ => { }, () => { }) && timer.Complete);
+        var drag = new SkyCommandGroup(2, 2, [Cmd("d", new { type = "drag", points = Array.Empty<int>(), button = "left", ms = 80 }),
+            Cmd("m", new { type = "move", x = 12, y = 13 }) with { Received = 1 }, Cmd("r", new { type = "release", button = "left" })]);
+        Require(drag.Gesture() is { Span: 3, Received: 1 }); drag.Succeed(1, 500, 3); Require(drag.Complete);
+        var interrupted = new SkyCommandGroup(3, 3, [Cmd("1", new { type = "move" }), Cmd("2", new { type = "click" })]);
+        interrupted.Deny(SkyDeny.Superseded);
+        using var ack = JsonDocument.Parse(interrupted.TakeReceipt());
+        Require(ack.RootElement.GetProperty("results")[0].GetProperty("s").GetString() == "interrupted" &&
+            ack.RootElement.GetProperty("results")[1].GetProperty("s").GetString() == "skipped");
         var stream = new SkydiveCommands();
-        Require(stream.Ingest(Batch(1, new { op = "begin", command_id = "p", command = new { type = "label", text = "123" } })).Count == 0);
-        var rows = stream.Ingest(Batch(2, new { op = "delta", command_id = "p", field = "text", append = "456" },
-            new { op = "ready", command_id = "p" }, Ready("c", new { type = "computer.click", x = new { absolute = 320 }, y = 180 })));
-        Require(rows.Count == 2 && stream.Authorize(rows[0], "123456", 640, 360) == null);
+        var rows = new[] { Cmd("p", new { type = "label", text = "123456" }), Cmd("c", new { type = "computer.click", x = new { absolute = 320 }, y = 180 }) };
+        Require(stream.Authorize(rows[0], "123456", 640, 360) == null);
         Require(stream.Authorize(rows[1], "123456", 640, 360) == SkyStep.Open);
         Deny(() => stream.Authorize(rows[1], "123456", 640, 360));
-        Deny(() => stream.Ingest(Batch(3, Ready("c", new { type = "stop" }))));
-        Deny(() => stream.Ingest(Batch(2, Ready("new", new { type = "stop" }))));
-        Deny(() => stream.Ingest(Batch(4, new { op = "cancelled", command_id = "unknown" })));
-        Deny(() => stream.Ingest(Batch(5, new { op = "ready", id = "legacy", command = new { type = "stop" } })));
         Deny(() => stream.Authorize(rows[0], "654321", 640, 360));
         Deny(() => stream.Authorize(rows[0] with { Received = Environment.TickCount64 - 5001 }, "123456", 640, 360));
         foreach (var bad in new object[] { new { type = "click", x = 1, y = 2 }, new { type = "click", x = 320, y = 180, count = 2 },
@@ -339,23 +319,55 @@ internal static class SkydiveChecks
         {
             var run = new SkydiveCommands();
             Require(run.Authorize(rows[0], "123456", 640, 360) == null);
-            Deny(() => run.Authorize(run.Ingest(Batch(1, Ready("x", bad))).Single(), "123456", 640, 360));
+            Deny(() => run.Authorize(Cmd("x", bad), "123456", 640, 360));
         }
         foreach (var ok in new (object Cmd, SkyStep Step)[] { (new { type = "press", key = "right" }, SkyStep.Right),
             (new { type = "scroll", x = 320, y = 180, dy = -1 }, SkyStep.ScrollDown) })
         {
             var run = new SkydiveCommands();
             Require(run.Authorize(rows[0], "123456", 640, 360) == null);
-            Require(run.Authorize(run.Ingest(Batch(1, Ready("x", ok.Cmd))).Single(), "123456", 640, 360) == ok.Step);
-        }
-        foreach (var ok in new[] { true, false })
-        {
-            using var doc = JsonDocument.Parse(SkydiveCommands.Receipt(rows[1], ok));
-            var item = doc.RootElement.GetProperty("results")[0];
-            Require(doc.RootElement.GetProperty("type").GetString() == "computer.command.results" && item.GetProperty("command_id").GetString() == "c");
-            Require(item.GetProperty("status").GetString() == (ok ? "succeeded" : "failed") && item.TryGetProperty("timestamp", out _) == ok);
+            Require(run.Authorize(Cmd("x", ok.Cmd), "123456", 640, 360) == ok.Step);
         }
         Console.WriteLine("PASS Skydive command stream, cancellation, one-use proof, bounded actions and receipts");
+    }
+
+    // The exact packets and acknowledgements are checked by the Rust test on both sides of this host replay.
+    private static void Pipeline()
+    {
+        using var fixture = typeof(SkydiveChecks).Assembly.GetManifestResourceStream("skydive_pipeline.json")!;
+        using var cases = JsonDocument.Parse(fixture);
+        var receiver = new SkydiveCommands();
+        var policy = new InputPolicy("auto");
+        var resolver = new InputModeResolver(policy);
+        resolver.Sample(1, "absolute"); resolver.Sample(2, "absolute");
+        var pointer = new SkyPointer("absolute", 0, 0, 1920, 1080, null);
+        var sent = new List<string>(); var notes = new List<string>();
+        long now = 1000;
+        foreach (var row in cases.RootElement.EnumerateArray())
+        {
+            var batch = receiver.ReadGroup(JsonSerializer.SerializeToUtf8Bytes(row.GetProperty("packet")), 100, now);
+            for (int step = 0; !batch.Complete && step < 20; step++, now += 60)
+            {
+                const long unix = 1691011200000L;
+                if (!batch.Due(now)) continue;
+                try
+                {
+                    if (batch.HandleNotice(now, unix, notes.Add, () => { })) continue;
+                    if (batch.Next.Kind != "task.finish")
+                    {
+                        var action = SkydiveCommands.Project(batch.Gesture(), resolver, policy, 3 + step, 1280, 720, 1920, 1080, pointer, 5);
+                        sent.Add(action.Kind); // No device or session. The next group must not replay skipped work.
+                    }
+                    batch.Succeed(now, unix);
+                }
+                catch (SkyRefusal refused) { batch.Deny(refused.Reason); }
+            }
+            Require(batch.Complete && JsonNode.DeepEquals(JsonNode.Parse(batch.TakeReceipt()), JsonNode.Parse(row.GetProperty("reply").GetRawText())));
+            try { batch.TakeReceipt(); throw new InvalidOperationException("Repeated group receipt"); }
+            catch (CodexFailure e) when (e.Issue == CodexIssue.Protocol) { Require(batch.Complete); }
+        }
+        Require(sent.SequenceEqual(new[] { "move", "click" }) && notes.SequenceEqual(new[] { "note", "review", "" }));
+        Console.WriteLine("PASS Skydive grouped pipeline: notes, ordered input, skipped suffix, next group, once-only results");
     }
 
     private static void EncodingChecks()
@@ -567,6 +579,7 @@ internal static class SkydiveChecks
         await ConsoleChecks();
         await VoiceChecks();
         Commands();
+        Pipeline();
         Hybrid();
         AgentLifecycle();
         InputSelection();

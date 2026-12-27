@@ -112,8 +112,8 @@ internal sealed partial class WindowGpuCapture : IDisposable
             {
                 if (!window.Foreground || window.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase))
                     throw SkyReceipt.Invalid();
-                var caps = await QueryAsync(t, new McpCallFrame { Op = "window_input_capabilities", Text = "sky_control_v2" }, ct).ConfigureAwait(false);
-                if (caps.Data != "sky_control_v2") throw new CodexFailure("通道代理不支持安全控制，请更新代理并重新连接。");
+                var caps = await QueryAsync(t, new McpCallFrame { Op = "window_input_capabilities", Text = "sky_control_v3" }, ct).ConfigureAwait(false);
+                if (caps.Data != "sky_control_v3") throw new CodexFailure("通道代理不支持安全控制，请更新代理并重新连接。");
             }
             string access = window.Scope switch
             {
