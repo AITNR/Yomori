@@ -71,13 +71,18 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
             slot.FrameSequence != action.Frame || _code == 0 || Environment.TickCount64 - _issuedAt >= 4500) throw SkydiveCommands.Invalid();
         _code = 0;
         var target = slot.Window.Target;
+        string origin = Guid.NewGuid().ToString("N")[..12];
+        string? lease = null;
+        bool attempted = false;
+        FreeRdpChannelInput.Reserve(target.WindowsSession);
         _pending = true;
         try
         {
-            var lease = (await slot.ControlAsync("acquire", null, null, ct)).Data;
+            lease = (await slot.ControlAsync("acquire", null, null, ct, origin)).Data;
             if (string.IsNullOrWhiteSpace(lease)) throw SkyReceipt.Invalid();
             check();
-            FreeRdpChannelInput.Reserve(target.WindowsSession);
+            ct.ThrowIfCancellationRequested();
+            attempted = true;
             var reply = await slot.ControlAsync("sky_step", lease, action, ct);
             using var data = JsonDocument.Parse(reply.Data);
             var sequence = data.RootElement.GetProperty("input_sequence").GetInt64();
@@ -96,8 +101,11 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         {
             if (_pending)
             {
-                // Stop only this generation. Never fall back to the unbound desktop endpoint.
-                await target.Server.WindowInputAsync(target.Generation, new McpCallFrame { Op = "window_input_stop" }, CancellationToken.None);
+                // A release acknowledgement alone cannot establish the outcome of an attempted step.
+                bool released = await slot.AbortAsync(origin, lease);
+                if (released && !attempted) FreeRdpChannelInput.CompleteMarker();
+                if (!released) FailureLog.Write("sky.release-unconfirmed", code: (int)CodexIssue.Cleanup,
+                    level: FailureLog.Level.Warning, localOnly: true);
             }
         }
     }

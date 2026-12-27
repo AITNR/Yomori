@@ -55,13 +55,15 @@ pub(crate) fn run(
             if cancelled()
                 || !guard.owns_lease(lease_id)
                 || guard.click.is_some()
+                || guard.last_release.is_some()
                 || received.elapsed() >= Duration::from_millis(900)
             {
                 return Err("SKY_STOP".into());
             }
             let target = guard.checked_target(frames, input, epoch, observed, false)?;
-            let (mode, x, y) = frames.sky_scene(target, dragging)?;
             let lease = guard.lease.as_mut().ok_or("SKY_LEASE")?;
+            let own_shift = lease.held.0.contains(&Held::Key(0x2a, false));
+            let (mode, x, y) = frames.sky_scene(target, dragging, own_shift)?;
             if mode != call.text
                 || cancelled()
                 || lease.expires <= Instant::now() + Duration::from_millis(400)
@@ -163,7 +165,7 @@ pub(crate) fn run(
     }
     lease.target.verify()?;
     if call.button == "drag" {
-        let (_, x, y) = frames.sky_scene(&lease.target, false)?;
+        let (_, x, y) = frames.sky_scene(&lease.target, false, false)?;
         let end = [call.end_x - x, call.end_y - y];
         if lease.target.click_position(end[0], end[1])? != Some(end) {
             return Err("SKY_POSITION".into());

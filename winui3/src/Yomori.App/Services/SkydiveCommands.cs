@@ -93,6 +93,10 @@ internal sealed partial class SkydiveCommands
                 default: throw Invalid();
             }
         }
+        // Stop preempts the whole batch before the pump publishes even its first action.
+        // task.finish / done are normal ordered completions, not emergency stops.
+        if (ready.Any(command => command.Kind is "stop" or "hangup"))
+            throw new CodexFailure("服务已请求立即停止，本轮输入已撤销。", CodexIssue.Cancelled);
         return ready;
     }
 

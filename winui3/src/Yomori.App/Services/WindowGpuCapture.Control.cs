@@ -19,7 +19,10 @@ internal sealed partial class WindowGpuCapture
         if (lease == null) CursorMode = (await ControlAsync("sky_scene", null, null, ct).ConfigureAwait(false)).Data;
     }
 
-    internal async Task<McpReplyFrame> ControlAsync(string kind, string? lease, ControlAction? action, CancellationToken ct)
+    internal Task<bool> AbortAsync(string origin, string? lease) => Window.Target.Server.AbortSupervisedAsync(
+        Window.Target.Generation, Window.Target.Epoch, origin, _binding, lease);
+
+    internal async Task<McpReplyFrame> ControlAsync(string kind, string? lease, ControlAction? action, CancellationToken ct, string? acquireId = null)
     {
         var t = Window.Target;
         t.Verify();
@@ -27,7 +30,7 @@ internal sealed partial class WindowGpuCapture
         if (!Window.Controlled || _confirmed is not { } source || string.IsNullOrEmpty(source.WindowBinding))
             throw SkyReceipt.Invalid();
         FrameReplyValidation.CheckAge(source, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-        var call = new McpCallFrame { Op = "window_input", WindowInput = new WindowInputFrame { Action = kind,
+        var call = new McpCallFrame { Id = acquireId ?? "", Op = "window_input", WindowInput = new WindowInputFrame { Action = kind,
             ControlSource = _binding, Binding = source.WindowBinding, FrameSeq = source.FrameSeq, LeaseId = lease },
             X = action?.X ?? 0, Y = action?.Y ?? 0, EndX = action?.EndX ?? 0, EndY = action?.EndY ?? 0,
             Delta = action?.Delta ?? 0, HoldMs = action?.Hold ?? 0, Button = action?.Kind ?? "",

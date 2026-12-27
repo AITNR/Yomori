@@ -62,6 +62,7 @@ impl WindowFrames {
                 else { self.gpu.as_mut() }.ok_or("窗口已失效")?;
             let pending = gpu.pending.as_ref().ok_or("没有待确认的窗口帧")?;
             if pending.name != call.text || pending.ticks.to_string() != call.key || pending.epoch != epoch
+                || (gpu.scope.is_some() && leased && pending.fence.is_none())
                 || pending.fence != self.input_fence || pending.fence.is_some_and(|(_, floor)| pending.ticks <= floor)
                 || (pending.fence.is_some() && self.input_gpu.as_ref() != Some(&gpu.token))
                 || (leased && pending.owner != self.input_source) || pending.began.elapsed() >= Duration::from_secs(5)
@@ -76,6 +77,9 @@ impl WindowFrames {
             if let Some(scope) = gpu.scope { scope.verify(&target)?; }
             let (width, height) = gpu.scope.and_then(|s| s.monitor).map_or((crop[2] as i32, crop[3] as i32), |(_, w, h)| (w as i32, h as i32));
             let (token, seq) = self.record_bound(&target);
+            self.sky_confirmation = pending.fence.map(|release| SkyConfirmation {
+                lease: pending.lease, frame: seq, release, ticks: pending.ticks,
+            });
             self.latest_input = Some((target, pending.began));
             self.input_source = pending.owner;
             self.input_gpu = Some(input_gpu);

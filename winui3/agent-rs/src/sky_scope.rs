@@ -122,6 +122,25 @@ fn classify(visible: bool, confined: bool, centered: bool, captured: bool) -> &'
     }
 }
 
+fn modifiers_safe(own_shift: bool, down: impl Fn(i32) -> bool) -> bool {
+    // VK_SHIFT and VK_LSHIFT must agree with the tracked left Shift in this lease.
+    // The right Shift and all control/system modifiers are never part of an action.
+    down(0x10) == own_shift
+        && down(0xa0) == own_shift
+        && ![0xa1, 0x11, 0x12, 0x5b, 0x5c].iter().any(|&key| down(key))
+}
+
+#[test]
+fn external_shift_never_modifies_a_supervised_action() {
+    let left = |key| matches!(key, 0x10 | 0xa0);
+    assert!(modifiers_safe(false, |_| false));
+    assert!(!modifiers_safe(false, left));
+    assert!(modifiers_safe(true, left));
+    assert!(!modifiers_safe(true, |_| false));
+    assert!(!modifiers_safe(true, |k| left(k) || k == 0xa1));
+    assert!(!modifiers_safe(false, |k| k == 0xa1));
+}
+
 impl WindowFrames {
     pub(crate) fn supervised_source(&self) -> bool {
         self.sources
@@ -133,6 +152,7 @@ impl WindowFrames {
         &self,
         target: &BoundWindow,
         dragging: bool,
+        own_shift: bool,
     ) -> Result<(&'static str, i32, i32), String> {
         let _pixels = PhysicalPixels::enter()?;
         let source = self
@@ -152,9 +172,7 @@ impl WindowFrames {
         if unsafe { GetCursorInfo(&mut info) } == 0
             || unsafe { GetClipCursor(&mut clip) } == 0
             || info.flags > 1
-            || [0x11, 0x12, 0x5b, 0x5c]
-                .iter()
-                .any(|&vk| unsafe { GetAsyncKeyState(vk) } < 0)
+            || !modifiers_safe(own_shift, |vk| unsafe { GetAsyncKeyState(vk) } < 0)
         {
             return Err("SKY_CURSOR_UNSAFE".into());
         }

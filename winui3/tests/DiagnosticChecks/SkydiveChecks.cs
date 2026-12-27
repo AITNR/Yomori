@@ -251,6 +251,19 @@ internal static class SkydiveChecks
         static byte[] Batch(int batch, params object[] updates) => JsonSerializer.SerializeToUtf8Bytes(new { type = "computer.commands", batch_seq = batch, updates });
         static object Ready(string id, object command) => new { op = "ready", command_id = id, command };
         long now = Environment.TickCount64;
+        foreach (var stopKind in new[] { "stop", "computer.stop", "hangup", "computer.hangup" })
+        {
+            var commands = new SkydiveCommands();
+            var queued = new List<SkydiveCommands.Ready>();
+            try
+            {
+                queued.AddRange(commands.Ingest(Batch(1, Ready("drag", new { type = "drag", x = 400, y = 200, end_x = 500, end_y = 300 }),
+                    Ready("end", new { type = stopKind }))));
+                throw new InvalidOperationException("Stop was queued behind input");
+            }
+            catch (CodexFailure cancelledByService) when (cancelledByService.Issue == CodexIssue.Cancelled) { Require(queued.Count == 0); }
+        }
+        Require(new SkydiveCommands().Ingest(Batch(1, Ready("finish", new { type = "task.finish" }))).Single().Kind == "task.finish");
         var split = new SkydiveCommands(() => now);
         var begin = new { op = "begin", command_id = "label", command = new { type = "computer.label" } };
         var append = new { op = "delta", command_id = "label", field = "text", append = "123456" };

@@ -476,11 +476,13 @@ YomoriAgent_<账户名>_<通道 id>
 ```
 `pending` 不是退出确认；代理执行线程在自然完成/停止等检查之后独立核验并裁决。写出后回执丢失仅查询、不盲重发；最终结果只取该序号的 `task_done`。只提醒的旧主控/旧代理继续使用原有协议。
 
-## Skydive 监督输入扩展 `sky_control_v1`
+## Skydive 监督输入扩展 `sky_control_v2`
 
-在同一连接用 `window_input_capabilities` 指定 `text=sky_control_v1`，必须原样返回能力名。`gpu_v2_info` 使用 `sky-window-v1` 或 `sky-desktop-v1` 与显式窗口引用，和只读观察、配套窗、普通控制流分开。`gpu_v2_png` 在这里表示复制 GPU 纹理，`gpu_v2_confirm` 才发放最新帧的窗口绑定。`windowInput.controlSource` 仅监督请求附带，必须匹配原 GPU 源；`binding`、`frameSeq`、`leaseId` 各自独立。旧客户端省略此字段。
+在同一连接用 `window_input_capabilities` 指定 `text=sky_control_v2`，必须原样返回能力名。`gpu_v2_info` 使用 `sky-window-v1` 或 `sky-desktop-v1` 与显式窗口引用，和只读观察、配套窗、普通控制流分开。`gpu_v2_png` 在这里表示复制 GPU 纹理，`gpu_v2_confirm` 才发放最新帧的窗口绑定。`windowInput.controlSource` 仅监督请求附带，必须匹配原 GPU 源；`binding`、`frameSeq`、`leaseId` 各自独立。旧客户端省略此字段。
 
-`sky_scene` 返回 `absolute`、`relative` 或 `unknown`，不派发。单步依次 `acquire` → `sky_step` → 带租约和 `afterInputSequence` 取帧、确认 → `sky_end`。`button` 为 move/click/wheel/key/drag/relative，`text` 为已确认模式。只支持左键、单格滚动、白名单按键或 Shift 组合，按住 1–300 ms；相对每轴最多 240，分段上限 24。代理分段复核并本地释放。`sky_end` 只归还已清空且具有释放证据的租约，不作通用续租。中止使用同连接 `window_input_stop`，过期、失焦、断线和未确认回执不重放。
+`sky_scene` 返回 `absolute`、`relative` 或 `unknown`，不派发。单步依次 `acquire` → `sky_step` → 带租约和 `afterInputSequence` 取帧、确认 → `sky_end`。`button` 为 move/click/wheel/key/drag/relative，`text` 为已确认模式。只支持左键、单格滚动、白名单按键或 Shift 组合，按住 1–300 ms；相对每轴最多 240，分段上限 24。代理分段复核并本地释放。`sky_end` 只归还已清空且具有释放证据的租约，不作通用续租。监督输入异常清理使用 `sky_abort_v2`，不调用连接级 `window_input_stop`。主控在原连接代次和停止代次下发送原申请 ID（`key`）、显存来源（`text`）及已取得的租约 ID（`button`）。有租约时代理直接核对并释放；若申请回包丢失，清理与申请走同一串行队列，不能越过申请。只接受 `released` 回执，旧请求不得关闭替代租约或独立视频。已尝试的动作仍需后续帧证明，单有清理回执不会解除未决保护。
+
+监督租约内的采集与确认必须同时携带正确的 `afterInputSequence`；`sky_end` 还须核对确认帧、来源、租约、释放序号、释放时间及严格晚于释放的采集时间。按住外部 Shift 时停止，只有租约自己跟踪的左 Shift 可参与组合。接收端在发布该批首个动作前处理 `stop` / `hangup`，立即取消本段；`task.finish` / `done` 正常顺序结算。旧代理缺少新能力时更新并重连，不降级。
 
 释放回包须 `dispatched=true`、`held=0`、单调 `input_sequence`、`clock=qpc_100ns` 和正 `released_at_100ns`。后续同来源帧必须严格晚于释放。不确定时保留 `.sky-test-pending`；人工检查并注销原副会话后重新预览，不手工删标记。独立配套窗仍使用原 FreeRDP 实测及窗口事件验证，不自动切换路径。
 

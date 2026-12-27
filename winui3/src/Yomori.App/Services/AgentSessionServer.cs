@@ -955,6 +955,15 @@ public sealed partial class AgentSessionServer : IDisposable
         return new(seq, ticks, call.WindowInput?.LeaseId, call.WindowInput?.Binding, epoch);
     }
 
+    internal async Task<bool> AbortSupervisedAsync(string generation, int epoch, string origin, string source, string? lease)
+    {
+        if (CaptureEpoch(generation) != epoch || string.IsNullOrEmpty(origin) || string.IsNullOrEmpty(source)) return false;
+        var reply = await CallMcpAsync(generation, new McpCallFrame { Op = "sky_abort_v2", Key = origin, Text = source,
+            Button = lease ?? "" }, TimeSpan.FromSeconds(3), CancellationToken.None,
+            () => CaptureEpoch(generation) == epoch).ConfigureAwait(false);
+        return reply.Ok && !reply.DeliveryUncertain && reply.Data == "released" && CaptureEpoch(generation) == epoch;
+    }
+
     internal async Task<McpReplyFrame> WindowInputAsync(string generation, McpCallFrame call, CancellationToken cancellation,
         Func<bool>? dispatchAllowed = null)
     {
@@ -1078,6 +1087,10 @@ public sealed partial class AgentSessionServer : IDisposable
                 return StillCurrent() || !reply.Ok ? reply : Reject("agent-server.window-input-stopped-in-flight",
                     "动作与停止并发；请确认停止回执并重新观察", uncertain: true);
 
+            // The supervised owner performs a single scoped cleanup in its finally block.
+            // Never turn an uncertain observation/acquisition into a connection-wide stop.
+            if (call.WindowInput?.ControlSource != null)
+                return Reject("agent-server.sky-input-uncertain", "监督输入回执未确认，不可重放。", call.Id, uncertain: true);
             session.LastRelease = null;
             session.LastMove = null;
             if (missingLease) FailureLog.Write("agent-server.window-input-missing-lease", correlation: call.Id, level: FailureLog.Level.Warning);

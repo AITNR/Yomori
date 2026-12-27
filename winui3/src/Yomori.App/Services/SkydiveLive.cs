@@ -198,9 +198,9 @@ internal static class SkydiveLive
                     {
                         if (!token.IsCancellationRequested)
                         {
-                            FailureLog.Write("sky.receive-stop", code: (int)CodexIssue.Protocol, level: FailureLog.Level.Warning);
                             interrupted = error as CodexFailure ?? new CodexFailure("实时数据通道中断或消息不兼容。", CodexIssue.Protocol);
-                            deadline.Cancel();
+                            deadline.Cancel(); // immediately fence queued actions and cancel any in-flight lease
+                            FailureLog.Write("sky.receive-stop", code: (int)(interrupted.Issue ?? CodexIssue.Protocol), level: FailureLog.Level.Warning);
                         }
                     }
                 });
@@ -290,7 +290,7 @@ internal static class SkydiveLive
                             check();
                             token.ThrowIfCancellationRequested();
                             command.Fresh();
-                            bool finish = command.Kind is "task.finish" or "stop" or "hangup" or "done";
+                            bool finish = command.Kind is "task.finish" or "done";
                             if (!finish && drive.Bound is { } executor)
                             {
                                 try
@@ -311,7 +311,7 @@ internal static class SkydiveLive
                                 }
                                 catch (CodexFailure error)
                                 {
-                                    FailureLog.Write("sky.bound-command-denied", code: (int)error.Issue,
+                                    FailureLog.Write("sky.bound-command-denied", code: (int)(error.Issue ?? CodexIssue.Interrupted),
                                         level: FailureLog.Level.Warning, localOnly: true);
                                     if (!token.IsCancellationRequested && !FreeRdpChannelInput.HasPending)
                                         await Commit('K', SkydiveCommands.Receipt(command, false), 'B');

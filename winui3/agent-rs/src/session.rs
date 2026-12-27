@@ -427,6 +427,15 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                 let timed_frame = diagnostics && matches!(call.op.as_str(), "gpu_control" | "gpu_v2_read");
                 let mut timing = timing_start.map(|_| crate::wgc_capture::export::CaptureTimes::default());
                 let mut reply = match call.op.as_str() {
+                    // A lost acquire reply has no lease id. Process cleanup after the queued
+                    // acquire on this same worker; do not let it overtake the request.
+                    "sky_abort_v2" if call.button.is_empty() => {
+                        let result = owner.window_input.lock().unwrap().abort_sky(&call.key, &call.text, "");
+                        match result {
+                            Ok(()) => desktop::reply_data(call.id, "released".into()),
+                            Err(error) => desktop::fail_reply(&call.id, error),
+                        }
+                    }
                     "queue_capabilities" => desktop::reply_data(call.id, "queue_recovery_v1".into()),
                     "queue_inspect" | "queue_guard" => queue_evidence(&owner, &call),
                     "gpu_video_info" => {
@@ -495,7 +504,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         }
                     }
                     "window_capabilities" => WindowFrames::capability(call.id),
-                    "window_input_capabilities" if call.text == "sky_control_v1" => desktop::reply_data(call.id, "sky_control_v1".into()),
+                    "window_input_capabilities" if call.text == "sky_control_v2" => desktop::reply_data(call.id, "sky_control_v2".into()),
                     "window_input_capabilities" if call.text == "window_input_extensions_v1" => desktop::reply_data(call.id,
                         serde_json::json!({"version":1,"input_diagnostics":true,"move_frame_sync":true,"frame_diagnostics":true}).to_string()),
                     "window_input_capabilities" => desktop::reply_data(call.id,
@@ -1033,6 +1042,14 @@ fn read_loop<R: std::io::Read>(
                 if invalid != 0 {
                     shared.log.trace("agent_mcp_invalid_parameters", &id, 0, invalid, 0);
                     send_mcp_reply(tx, desktop::fail_reply(&id, "窗口参数与操作不匹配"), &shared.log, "回复窗口参数校验")?;
+                } else if op == "sky_abort_v2" && !button.is_empty() {
+                    // An issued lease may currently be dragging. Do not queue behind its worker.
+                    let result = shared.window_input.lock().unwrap().abort_sky(&key, &text, &button);
+                    let reply = match result {
+                        Ok(()) => desktop::reply_data(id, "released".into()),
+                        Err(error) => desktop::fail_reply(&id, error),
+                    };
+                    send_mcp_reply(tx, reply, &shared.log, "确认监督输入释放")?;
                 } else if matches!(normalized.as_str(), "abort" | "release_all" | "window_input_stop") {
                     if normalized != "window_input_stop" { mcp_abort.store(true, Ordering::Release); }
                     let released = shared.window_input.lock().unwrap().stop();

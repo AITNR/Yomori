@@ -793,6 +793,26 @@ try
     // A stopped connection's pending monitor frame never gets attributed to a
     // healthy neighboring channel. These use the actual authenticated TCP dispatcher.
     var snapEpoch = server.CaptureEpoch(generation2!)!.Value;
+    var beforeSkyVideo = server.VideoEpoch(generation2!);
+    var missingSky = server.WindowInputAsync(generation2!, new McpCallFrame { Id = "0123456789ab", Op = "window_input",
+        WindowInput = new WindowInputFrame { Action = "acquire", ControlSource = "source-A", Binding = "second-binding", FrameSeq = 2 } }, deadline.Token);
+    var skyRequest = second.Expect("window_input");
+    Require(skyRequest.WindowInput?.ControlSource == "source-A", "Supervised source lost");
+    second.Reply(skyRequest, true, "");
+    Require(await missingSky is { Ok: false, DeliveryUncertain: true }, "Incomplete acquisition succeeded");
+    foreach (string? claimed in new string?[] { null, "lease-A" })
+    {
+        var cleanup = server.AbortSupervisedAsync(generation2!, snapEpoch, skyRequest.Id, "source-A", claimed);
+        var skyAbort = second.Expect("sky_abort_v2");
+        Require(skyAbort.Key == skyRequest.Id && skyAbort.Text == "source-A" && skyAbort.Button == (claimed ?? ""), "Cleanup was not scoped");
+        second.Reply(skyAbort, true, claimed == null ? "wrong" : "released");
+        Require(await cleanup == (claimed != null), "Release receipt not validated");
+    }
+    Require(server.CaptureEpoch(generation2!) == snapEpoch && server.VideoEpoch(generation2!) == beforeSkyVideo,
+        "Supervised cleanup retired a shared stream");
+    Require(!await server.AbortSupervisedAsync(generation2!, snapEpoch - 1, skyRequest.Id, "source-A", "lease-A"),
+        "Old cleanup reached a new control epoch");
+    Console.WriteLine("PASS Skydive: scoped lease abort, missing receipt and epoch isolation");
     var otherSnapEpoch = otherServer.CaptureEpoch(otherGeneration!)!.Value;
     McpCallFrame Snapshot() => new() { Op = "gpu_desktop_snapshot_png", Text = "fixture-private-slot", Key = "123", Width = 320, Height = 180 };
     var firstSnapshot = server.CaptureGpuAsync(Snapshot(), generation2, deadline.Token, snapEpoch);

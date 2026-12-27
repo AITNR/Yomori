@@ -5,6 +5,7 @@ impl WindowFrames {
             self.selection = Default::default();
             self.pick = None;
             self.sources.clear();
+            self.sky_confirmation = None;
             self.epoch = epoch;
         }
     }
@@ -91,6 +92,9 @@ impl WindowFrames {
             (0, desktop::now_ms(), luid.to_string())
         } else {
             let png = c.op == "gpu_v2_png";
+            if g.scope.is_some() && leased && self.input_fence.is_none() {
+                return Err("SKY_MISSING_RELEASE_FENCE".into());
+            }
             // This opcode copies a cropped WGC texture; PNG is a controller-side choice.
             let video = png && g.observe && c.button == "sky-video-v1";
             if video && leased {
