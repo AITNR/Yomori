@@ -250,6 +250,7 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
 
         if (GetForegroundWindow() != window.Handle) return false;
 
+        if (virtualKey == 0x77 && isDown && Yomori.Services.CodexObservationGuard.StopAutomation()) return true;
         // F11（0x7A）：退出全屏。down 触发一次，up 只拦不放
         if (virtualKey == 0x7A)
         {

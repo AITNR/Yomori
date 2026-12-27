@@ -222,7 +222,9 @@ fn copy_checked(capture: &WgcCapturer, source: *mut c_void, expected: SizeInt32,
 struct Apartment;
 impl Drop for Apartment { fn drop(&mut self) { unsafe { RoUninitialize() }; } }
 pub(crate) struct WindowSource {
+    stale: std::cell::Cell<bool>,
     alternate: Destination,
+    latest: bool,
     selected: Option<usize>,
     capture: WgcCapturer,
     wake: Arc<(Mutex<u64>, Condvar)>,
@@ -247,10 +249,11 @@ impl WindowSource {
         let size = SizeInt32 { width, height };
         let capture = WgcCapturer::create_target(Arc::clone(&wake), Some(luid), target, window.then_some(size), false, exclude_cursor, report, None)?;
         if capture.adapter_luid() != luid { return Err("采集显卡发生变化".into()); }
-        Ok(Self { alternate: Destination::default(), selected: None, capture, wake, size, _apartment: apartment })
+        Ok(Self { stale: std::cell::Cell::new(false), alternate: Destination::default(), latest: false, selected: None, capture, wake, size, _apartment: apartment })
     }
     pub(crate) fn luid(&self) -> i64 { self.capture.adapter_luid() }
     // Each publication slot keeps its own cached D3D writer on the owning thread.
+    pub(crate) fn prefer_latest(&mut self) { self.latest = true; }
     pub(crate) fn select_publication_slot(&mut self, index: Option<usize>) {
         if self.selected.unwrap_or(0) != index.unwrap_or(0) {
             std::mem::swap(&mut self.capture.destination, &mut self.alternate);
@@ -269,7 +272,10 @@ impl WindowSource {
         Ok((!raw.is_null()).then(|| Frame(raw, Arc::clone(&self.capture.report))))
     }
 
+    pub(crate) fn stale_seen(&self) -> bool { self.stale.get() }
+
     fn wait_candidate(&self, after: i64, deadline: Instant, cancelled: Option<&dyn Fn() -> bool>) -> Result<(Frame, Candidate), String> {
+        self.stale.set(false);
         wait_fresh(deadline, cancelled, |wait| {
             let generation = *self.wake.0.lock().map_err(|_| "帧通知失败")?;
             let Some(frame) = self.pop_frame()? else {
@@ -278,8 +284,9 @@ impl WindowSource {
                 return Ok(None);
             };
             let mut latest = source_time(&self.capture, frame.0, after)?.map(|candidate| (frame, candidate));
+            if latest.is_none() { self.stale.set(true); }
             // The pool has two surfaces. Drain at most one other candidate, never starve delivery.
-            if self.selected.is_some() {
+            if self.latest || self.selected.is_some() {
                 if let Some(newer) = self.pop_frame()? {
                     if let Some(candidate) = source_time(&self.capture, newer.0, after)? {
                         if latest.as_ref().is_none_or(|(_, c)| c.source() < candidate.source()) {
@@ -298,10 +305,17 @@ impl WindowSource {
         self.next_until(after, crop, name, persistent, timing, Instant::now() + Duration::from_millis(1200), verify, None)
     }
     pub(crate) fn next_until(&mut self, after: i64, crop: [usize;4], name: &str, persistent: bool,
-                       mut timing: Option<&mut CaptureTimes>, deadline: Instant,
+                       timing: Option<&mut CaptureTimes>, deadline: Instant,
+                       verify: impl Fn() -> Result<(),String>, cancelled: Option<&dyn Fn() -> bool>) -> Result<Stamp,String> {
+        self.next_with_budget(after, crop, name, persistent, timing, deadline, deadline, verify, cancelled)
+    }
+    // A short poll limits only the wait for a candidate. Once dequeued, use the
+    // remaining delivery budget for the clock, identity checks and texture copy.
+    pub(crate) fn next_with_budget(&mut self, after: i64, crop: [usize;4], name: &str, persistent: bool,
+                       mut timing: Option<&mut CaptureTimes>, poll: Instant, deadline: Instant,
                        verify: impl Fn() -> Result<(),String>, cancelled: Option<&dyn Fn() -> bool>) -> Result<Stamp,String> {
         let (frame, candidate) = measured(timing.as_deref_mut().map(|t| &mut t.wait), ||
-            self.wait_candidate(after, deadline, cancelled))?;
+            self.wait_candidate(after, poll.min(deadline), cancelled))?;
         if let Some(t) = timing.as_deref_mut() { t.source_to_dequeue_us = candidate.source_to_dequeue_us(); }
         let stamp = measured(timing.as_deref_mut().map(|t| &mut t.clock), || candidate.finish(deadline))?;
         {
@@ -328,6 +342,7 @@ impl WindowSource {
                     return Err(self.capture.native_error("export_get_texture", hr, "缺少窗口纹理"));
                 }
                 let texture = Com(tex);
+                if cancelled.is_some_and(|test| test()) { return Err("MCP_DESKTOP_SESSION_CHANGED".into()); }
                 if Instant::now() >= deadline { return Err("窗口 GPU 帧复制前已超时".into()); }
                 measured(timing.as_deref_mut().map(|t| &mut t.export), ||
                     copy_to_slot(&mut self.capture,texture.0,size,crop,name,persistent))?;

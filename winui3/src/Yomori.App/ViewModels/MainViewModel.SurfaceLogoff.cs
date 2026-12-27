@@ -88,6 +88,7 @@ public sealed partial class MainViewModel
                     else if (target.Connection is MstscClientIdentity identity &&
                         _channelMstsc.TryGetValue(id, out var external) && external.Client == identity)
                         _channelMstsc.Remove(id);
+                    if (RdpTargets.IsLocal(target.Host)) await CodexSessions.RecheckAfterLogoffAsync();
                 }
                 catch (Exception ex)
                 {

@@ -19,9 +19,44 @@ struct GuiThreadInfo {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetGUIThreadInfo(thread: u32, info: *mut GuiThreadInfo) -> i32;
+    fn GetWindowLongW(hwnd:isize, index:i32)->i32;
+    fn GetClassNameW(hwnd:isize, buffer:*mut u16, size:i32)->i32;
 }
 
 impl BoundWindow {
+    // Text is restricted to a standard non-password edit control in this verified target.
+    pub(crate) fn safe_edit(&self) -> Option<isize> {
+        let mut info = GuiThreadInfo { size: std::mem::size_of::<GuiThreadInfo>() as u32, ..Default::default() };
+        let mut name=[0u16;64];
+        unsafe {
+            if GetGUIThreadInfo(self.window.tid,&mut info)==0 || info.focus==0 || GetAncestor(info.focus,2)!=self.window.hwnd
+                || window_owner(info.focus).ok()?.0!=self.window.pid { return None; }
+            let len=GetClassNameW(info.focus,name.as_mut_ptr(),64);
+            let style=GetWindowLongW(info.focus,-16);
+            if len!=4 || !String::from_utf16_lossy(&name[..4]).eq_ignore_ascii_case("edit") || style==0 || style & 0x820 != 0 {return None;}
+        }
+        Some(info.focus)
+    }
+    pub(crate) fn sky_focus_safe(&self) -> bool { self.sky_captured().is_ok() }
+
+    pub(crate) fn sky_captured(&self) -> Result<bool, String> {
+        let mut info = GuiThreadInfo { size: std::mem::size_of::<GuiThreadInfo>() as u32, ..Default::default() };
+        let belongs = |h| h != 0 && unsafe { GetAncestor(h, 2) } == self.window.hwnd;
+        if unsafe { GetGUIThreadInfo(self.window.tid, &mut info) } == 0 || info.active != self.window.hwnd
+            || !belongs(info.focus) || info.menu != 0 || info.moving != 0 || (info.flags & 0x1e) != 0
+            || (info.capture != 0 && !belongs(info.capture)) { return Err("SKY_FOCUS".into()); }
+        Ok(info.capture != 0)
+    }
+
+    // A transient capture by the selected window may only postpone an acknowledgement.
+    pub(super) fn sky_capture_pending(&self) -> Option<bool> {
+        let mut info = GuiThreadInfo { size: std::mem::size_of::<GuiThreadInfo>() as u32, ..Default::default() };
+        if unsafe { GetGUIThreadInfo(self.window.tid, &mut info) } == 0 || info.active != self.window.hwnd
+            || info.focus != self.window.hwnd || info.menu != 0 || info.moving != 0 || (info.flags & 0x1e) != 0
+            || (info.capture != 0 && info.capture != self.window.hwnd) { return None; }
+        Some(info.capture != 0)
+    }
+
     fn diagnostic_snapshot(&self) -> Option<(bool, Option<bool>, Option<&'static str>)> {
         let _dpi = PhysicalPixels::enter().ok()?;
         let old = &self.window;

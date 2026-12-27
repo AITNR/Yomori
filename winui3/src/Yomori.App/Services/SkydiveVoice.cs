@@ -1,0 +1,366 @@
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
+
+namespace Yomori.Services;
+
+// These flags are metadata, never permission to record. A line input is always opt-in.
+internal sealed record SkyAudioInput(string Id, string Name, int Flags)
+{
+    internal bool Communications => (Flags & 1) != 0;
+    internal bool SystemDefault => (Flags & 2) != 0;
+    internal bool Line => (Flags & 4) != 0;
+    public override string ToString() => Name + (Line ? " · 声卡线路输入" : "") +
+        (SystemDefault ? " · 系统默认" : "") + (Communications ? " · 通讯默认" : "");
+
+    internal static SkyAudioInput? Select(SkyAudioInput[] devices, string remembered)
+    {
+        var matches = devices.Where(d => remembered.Length != 0 ? d.Id == remembered : d.Communications).Take(2).ToArray();
+        return matches.Length == 1 && (remembered.Length != 0 || !matches[0].Line) ? matches[0] : null;
+    }
+
+    internal static bool Requested(bool external, bool open, bool prepared, bool preference) =>
+        !external && (open || prepared && preference);
+}
+
+// A local connection can remain idle. Only an explicit send or microphone gesture
+// starts an execution budget. A correction can never extend an active budget.
+internal sealed class SkyConsoleRound(Func<long> clock)
+{
+    private long _started, _published;
+    internal bool Active { get; private set; }
+    internal bool Expired => Active && clock() - _started >= 90_000;
+    internal int RemainingMs => Active ? (int)Math.Clamp(90_000 - (clock() - _started), 0L, 90_000L) : 0;
+    internal bool HasText { get; private set; }
+    internal void Start()
+    {
+        if (Active) return;
+        Active = true;
+        _started = clock();
+        _published = long.MaxValue;
+        HasText = false;
+    }
+    internal void Published(bool text)
+    {
+        if (!Active || Expired) throw new InvalidOperationException("指令已过期。");
+        _published = clock();
+        HasText |= text;
+    }
+    internal bool Allows(long received) => Active && !Expired && received > _published;
+    internal void End() { Active = HasText = false; _published = long.MaxValue; }
+}
+
+// One control per explicitly authorized run. Each resume creates a new peer, never reuses queued actions.
+internal sealed class SkyRunControl(string? deviceId)
+{
+    private CancellationTokenSource? _connection;
+    private TaskCompletionSource? _resume;
+    internal bool VoiceAllowed => !string.IsNullOrWhiteSpace(deviceId);
+    internal bool LineInput { get; init; }
+    internal bool LocalConsole { get; init; }
+    internal bool MediaReady { get; set; }
+    internal bool WaitingForFrame { get; private set; }
+    internal bool StaticSharing { get; private set; }
+    internal bool PreparingMic { get; private set; }
+    private long _micRequested, _previousVideo;
+    private bool _needFrame;
+    internal bool WantFastFrame()
+    {
+        bool request = _needFrame;
+        _needFrame = false;
+        return request || PreparingMic || Voice.Enabled;
+    }
+    internal void ToggleMic(long now)
+    {
+        if (PreparingMic || Voice.Enabled) { PreparingMic = false; Voice.Mute(); return; }
+        if (!Connected || !VoiceAllowed || !MediaReady || ClosingRound || WaitingForFrame || Paused) return;
+        _micRequested = now;
+        PreparingMic = true;
+    }
+    internal void CheckMic(long now)
+    {
+        if (PreparingMic && now - _micRequested >= 2400 || Voice.Enabled && now - _previousVideo > 350)
+        {
+            PreparingMic = false;
+            Voice.EndRound();
+            Hint("画面刷新不足，麦克风已关闭。请使用文字或待画面恢复后再开麦。", false);
+        }
+    }
+    internal void PublishedVideo(bool sampled, long now)
+    {
+        CheckMic(now);
+        bool changed = StaticSharing != sampled;
+        StaticSharing = sampled;
+        bool prepared = PreparingMic && _previousVideo > _micRequested && now - _previousVideo is >= 0 and <= 350;
+        _previousVideo = now;
+        FrameReady();
+        if (prepared && PreparingMic && Connected && !ClosingRound && !Paused)
+        {
+            PreparingMic = false;
+            Voice.Enable();
+            changed = true;
+        }
+        if (changed) Changed?.Invoke();
+    }
+    internal void WaitForFrame()
+    {
+        if (WaitingForFrame) return;
+        WaitingForFrame = true;
+        PreparingMic = StaticSharing = _needFrame = false;
+        MediaReady = false;
+        Voice.EndRound();
+        Voice.Disconnect();
+        DiscardQueued();
+        Changed?.Invoke();
+    }
+    internal void FrameReady()
+    {
+        bool resume = WaitingForFrame;
+        WaitingForFrame = false;
+        MediaReady = Sharing = true;
+        if (!resume) return;
+        if (Connected && VoiceAllowed) Voice.SetReady();
+        Changed?.Invoke();
+    }
+    private long _hintUntil;
+    private string? _hint;
+    internal string? LiveHint => Connected && Environment.TickCount64 < _hintUntil ? _hint : null;
+    internal void Hint(string text, bool ai = true)
+    {
+        if (!Connected) return;
+        _hint = text.Length == 0 ? null : (ai ? "AI · " : "") + text;
+        _hintUntil = Environment.TickCount64 + 12000;
+        Changed?.Invoke();
+    }
+    internal bool HasInstruction => _queued != null;
+    internal bool Sending => _queued != null || _sending != null;
+    internal bool Sharing { get; set; }
+    internal bool ClosingRound { get; private set; }
+    internal void BeginClosing()
+    {
+        ClosingRound = true;
+        PreparingMic = false;
+        DiscardQueued();
+        Changed?.Invoke();
+    }
+    internal void Idle()
+    {
+        ClosingRound = false;
+        Changed?.Invoke();
+    }
+    private string? _sending;
+    internal bool SubmitLocal(string text)
+    {
+        if (!LocalConsole || !Connected || WaitingForFrame || Paused || ClosingRound || Sending || string.IsNullOrWhiteSpace(text) ||
+            text.Length > 800 || text.Any(char.IsControl) || InstructionStatus == null) return false;
+        var id = Guid.NewGuid().ToString("N");
+        _needFrame = true;
+        _queued = (id, text);
+        InstructionStatus(id, "queued");
+        return true;
+    }
+    internal void Sent(string id)
+    {
+        if (_sending != id) return;
+        _sending = null;
+        InstructionStatus?.Invoke(id, "sent");
+    }
+    internal string DeviceId => deviceId ?? throw new InvalidOperationException();
+    internal bool Paused => _resume != null;
+    internal bool CanResume { get; private set; }
+    internal bool Connected { get; private set; }
+    internal bool VoiceFailure { get; set; }
+    internal SkyVoiceGate Voice { get; } = new();
+    internal Action? Changed { get; set; }
+
+    // Single UI-thread producer/consumer. No cross-segment queue and no retransmit.
+    private (string Id, string Text)? _queued;
+    internal Action<string, string>? InstructionStatus { get; set; }
+    internal Action<int>? StepReleased { get; set; }
+    internal bool Enqueue(string id, string text)
+    {
+        if (LocalConsole || !Connected || WaitingForFrame || Paused || VoiceAllowed || _queued != null || InstructionStatus == null ||
+            !Guid.TryParseExact(id, "N", out _) || string.IsNullOrWhiteSpace(text) || text.Length > 256 || text.Any(char.IsControl)) return false;
+        _needFrame = true;
+        _queued = (id, text);
+        return true;
+    }
+    internal (string Id, string Text)? TakeInstruction()
+    {
+        var item = _queued;
+        _queued = null;
+        if (item.HasValue) _sending = item.Value.Id;
+        return item;
+    }
+
+    internal void DiscardQueued()
+    {
+        var item = _queued;
+        _queued = null;
+        if (item.HasValue) InstructionStatus?.Invoke(item.Value.Id, "discarded");
+    }
+
+    internal void Pause()
+    {
+        if (Paused || !Connected) return;
+        _resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Disconnect();
+        _connection?.Cancel();
+        Changed?.Invoke();
+    }
+    internal void Resume()
+    {
+        if (!CanResume || _resume == null) return;
+        CanResume = false;
+        _resume.TrySetResult();
+    }
+    internal void Attach(CancellationTokenSource connection) => _connection = connection;
+    internal void Ready()
+    {
+        if (Paused || _connection?.IsCancellationRequested != false) throw new OperationCanceledException();
+        Connected = true;
+        if (VoiceAllowed) Voice.SetReady();
+        Changed?.Invoke();
+    }
+    internal void Disconnect()
+    {
+        Connected = false;
+        _hint = null;
+        PreparingMic = StaticSharing = _needFrame = false;
+        _previousVideo = 0;
+        WaitingForFrame = ClosingRound = MediaReady = Sharing = false;
+        DiscardQueued();
+        if (_sending is { } id) InstructionStatus?.Invoke(id, "unknown");
+        _sending = null;
+        Voice.Disconnect();
+    }
+    internal async Task WaitForResumeAsync(CancellationToken token)
+    {
+        _connection = null;
+        CanResume = true;
+        Changed?.Invoke();
+        try { await _resume!.Task.WaitAsync(TimeSpan.FromSeconds(15), token); }
+        finally { CanResume = false; _resume = null; }
+    }
+}
+
+// No persisted consent. Session and toggle generations fence delayed callbacks and in-flight writes.
+internal sealed class SkyVoiceGate(Func<long>? clock = null)
+{
+    private long Now => clock?.Invoke() ?? Environment.TickCount64;
+    private readonly object _sync = new();
+    private readonly Queue<byte[]> _frames = new();
+    private long _epoch, _sequence, _until;
+    private bool _ready, _enabled;
+    private int _level, _activeFrames;
+    private long _previousActive;
+    internal const int Samples = 960, Size = 24 + Samples * 2 + 1;
+    internal bool Enabled
+    {
+        get
+        {
+            lock (_sync)
+            {
+                if (_enabled && Now >= _until) Mute();
+                return _enabled;
+            }
+        }
+    }
+    internal int Level { get { lock (_sync) return _level; } }
+    internal int Remaining { get { lock (_sync) return (int)Math.Max(0, (_until - Now + 999) / 1000); } }
+    private long _audibleSince = long.MaxValue;
+    internal bool NonSilentAudioSent => _audibleSince != long.MaxValue;
+    internal bool AfterVoice(long received) => NonSilentAudioSent && received > _audibleSince;
+    internal void MarkSent(byte[] frame)
+    {
+        lock (_sync)
+        {
+            if (!Valid(frame) || NonSilentAudioSent) return;
+            // Never let silence or an isolated pop satisfy the voice-only input prerequisite.
+            // Energy is not proof of intent: the confirmed window, visual code and action guards still apply.
+            long energy = 0, sum = 0;
+            for (int i = 24; i < Size - 1; i += 2)
+            {
+                int x = BinaryPrimitives.ReadInt16LittleEndian(frame.AsSpan(i));
+                sum += x;
+                energy += (long)x * x;
+            }
+            if (energy - sum * sum / Samples < 100L * 100 * Samples) { _activeFrames = 0; return; }
+            var stamp = BinaryPrimitives.ReadInt64LittleEndian(frame.AsSpan(16));
+            if (stamp - _previousActive is < 0 or > 100) _activeFrames = 0;
+            _previousActive = stamp;
+            if (++_activeFrames >= 6) _audibleSince = Environment.TickCount64;
+        }
+    }
+    internal void EndRound()
+    {
+        lock (_sync) { Mute(); _audibleSince = long.MaxValue; _activeFrames = 0; }
+    }
+    internal void SetReady() { lock (_sync) { _audibleSince = long.MaxValue; _ready = true; } }
+    internal long Enable()
+    {
+        lock (_sync)
+        {
+            if (!_ready || Enabled) return 0;
+            _enabled = true;
+            _until = Now + 15000;
+            _activeFrames = 0;
+            _sequence = 0;
+            return ++_epoch;
+        }
+    }
+    internal void Mute()
+    {
+        lock (_sync)
+        {
+            _enabled = false;
+            _level = 0;
+            _until = 0;
+            ++_epoch;
+            while (_frames.TryDequeue(out var frame)) Array.Clear(frame);
+        }
+    }
+    internal void Disconnect() { lock (_sync) { _ready = false; Mute(); } }
+    internal long ActiveEpoch { get { lock (_sync) return Enabled ? _epoch : 0; } }
+    internal bool Current(long epoch) { lock (_sync) return epoch > 0 && epoch == _epoch && Enabled; }
+    internal bool Push(long epoch, IntPtr samples, uint count)
+    {
+        lock (_sync)
+        {
+            if (!Current(epoch)) return false;
+            if (count == 0) return samples == IntPtr.Zero;
+            if (count != Samples || samples == IntPtr.Zero) return false;
+            var frame = new byte[Size];
+            BinaryPrimitives.WriteInt64LittleEndian(frame, epoch);
+            BinaryPrimitives.WriteInt64LittleEndian(frame.AsSpan(8), ++_sequence);
+            BinaryPrimitives.WriteInt64LittleEndian(frame.AsSpan(16), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            Marshal.Copy(samples, frame, 24, Samples * 2);
+            int peak = 0;
+            for (int i = 24; i < Size - 1; i += 2)
+                peak = Math.Max(peak, Math.Abs((int)BinaryPrimitives.ReadInt16LittleEndian(frame.AsSpan(i))));
+            _level = Math.Min(100, peak * 100 / 32768);
+            if (_frames.Count == 4) Array.Clear(_frames.Dequeue());
+            _frames.Enqueue(frame);
+            return true;
+        }
+    }
+    internal byte[]? Take()
+    {
+        lock (_sync)
+        {
+            while (_frames.TryDequeue(out var frame))
+            {
+                if (Valid(frame)) return frame;
+                Array.Clear(frame);
+            }
+            return null;
+        }
+    }
+    private bool Valid(byte[] frame) => frame.Length == Size && Current(BinaryPrimitives.ReadInt64LittleEndian(frame)) &&
+        DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - BinaryPrimitives.ReadInt64LittleEndian(frame.AsSpan(16)) is >= 0 and <= 150;
+    internal bool CanQueue(byte[] frame) { lock (_sync) return Valid(frame); }
+    // Serialize the final byte with mute/revoke; the large body is never written under this lock.
+    internal void Commit(byte[] frame, Action<byte> write)
+    {
+        lock (_sync) write(Valid(frame) ? (byte)1 : (byte)0);
+    }
+}
