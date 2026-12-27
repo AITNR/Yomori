@@ -72,6 +72,28 @@ internal sealed partial class SkydiveCommands
         return shift ? "shift+" + key : key;
     }
 
+    // A finish cannot be correlated by arrival time. Consume only the explicit
+    // proof for this scene, independently of the one-use action permission.
+    private string? _finishProof;
+    internal bool AcceptFinishLabel(Ready command, string proof, long epoch)
+    {
+        if (command.Kind != "label" || command.Body["text"]?.GetValue<string>() != proof + " done") return false;
+        Only(command.Body, "type", "text", "x", "y");
+        command.Fresh();
+        _proof = null;
+        _finishProof = proof;
+        _modeEpoch = epoch;
+        _proofAt = command.Received;
+        return true;
+    }
+    internal bool ConsumeFinish(Ready command, string proof, long epoch)
+    {
+        var armed = _finishProof;
+        _finishProof = null;
+        return command.Kind is "task.finish" or "done" && armed == proof && epoch == _modeEpoch &&
+            command.Received >= _proofAt && Environment.TickCount64 - _proofAt is >= 0 and < 3000;
+    }
+
     private long _modeEpoch;
     internal ControlAction? Interpret(Ready command, string proof, InputModeResolver resolver, InputPolicy policy,
         long frame, int width, int height, int clientWidth, int clientHeight)
@@ -81,6 +103,7 @@ internal sealed partial class SkydiveCommands
             width is < 160 or > 1280 || height is < 64 or > 1280 || clientWidth < 1 || clientHeight < 1) throw Invalid();
         var c = command.Body;
         var mode = resolver.Mode;
+        _finishProof = null;
         if (command.Kind == "label")
         {
             Only(c, "type", "text", "x", "y");

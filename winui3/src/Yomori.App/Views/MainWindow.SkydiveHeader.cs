@@ -40,9 +40,10 @@ public sealed partial class MainWindow
     private int _draftVersion, _sentVersion;
     private string? _driveSendId;
     private long _sentNoticeUntil;
+    private long _notSentUntil;
     private string? _driveHint;
     private bool CanSendDrive => _headerDrive && !_driveStopping && !_composingDrive && !DriveConflict &&
-        _driveControl is { LocalConsole: true, Connected: true, Paused: false, Sending: false } &&
+        _driveControl is { LocalConsole: true, Connected: true, Paused: false, Sending: false, ClosingRound: false } &&
         _external == null && !DriveSession.Revoked && !string.IsNullOrWhiteSpace(DriveCommand.Text);
 
     private void SendDriveText()
@@ -150,7 +151,7 @@ public sealed partial class MainWindow
             if (_driveControl is { Connected: true, VoiceAllowed: true } control)
             {
                 if (control.Voice.Enabled) control.Voice.Mute();
-                else if (_driveTarget is { } target && DriveCurrent(target) && !DriveSession.Revoked) control.Voice.Enable();
+                else if (!control.ClosingRound && _driveTarget is { } target && DriveCurrent(target) && !DriveSession.Revoked) control.Voice.Enable();
             }
             else if (!_driveBusy)
             {
@@ -355,15 +356,16 @@ public sealed partial class MainWindow
         DriveSend.Visibility = _external == null && (!running || local) ? Visibility.Visible : Visibility.Collapsed;
         DriveSend.IsEnabled = CanSendDrive;
         bool error = _driveResult?.StartsWith("[SKY-", StringComparison.Ordinal) == true;
-        DriveProgress.Visibility = waiting || error || _driveHint != null ? Visibility.Visible : Visibility.Collapsed;
+        DriveProgress.Visibility = waiting || error || _driveHint != null || Environment.TickCount64 < _notSentUntil ? Visibility.Visible : Visibility.Collapsed;
         DriveProgress.Text = _driveStopping ? "停止中" : paused ? "已暂停" : recording ? $"开麦 {control!.Voice.Remaining}s" :
-            control?.Sending == true ? "发送中" : live && Environment.TickCount64 < _sentNoticeUntil ? "已发送" :
+            control?.ClosingRound == true ? "收尾中" : control?.Sending == true ? "发送中" :
+            Environment.TickCount64 < _notSentUntil ? "未发送" : live && Environment.TickCount64 < _sentNoticeUntil ? "已发送" :
             live ? (local && !control!.Sharing ? "已连接" : "共享中") : running ? "连接中" : waiting ? "核验中" :
             _driveHint ?? (error ? _driveResult!.Split(']')[0].TrimStart('[') : "");
         ToolTipService.SetToolTip(DriveProgress, recording ? $"开麦 · 音量 {control!.Voice.Level}% · {_driveText}" : _driveText);
         DriveCommand.PlaceholderText = armedMic ? "开始后开麦 · 文字可选" : paused ? "暂停中，草稿保留" :
             local && live ? "输入指令，回车发送" : running ? "可先输入草稿" : LocalDrive ? "点击开启，连接后发送" : "选择目标并开启";
-        DriveMic.IsEnabled = _external == null && !_driveStopping && !_driveOpeningDevice && (!waiting || live && control!.VoiceAllowed);
+        DriveMic.IsEnabled = control?.ClosingRound != true && _external == null && !_driveStopping && !_driveOpeningDevice && (!waiting || live && control!.VoiceAllowed);
         DriveMicIcon.Glyph = recording || armedMic ? "\uE720" : "\uEC54";
         DriveMicIcon.Foreground = new SolidColorBrush(recording ? Microsoft.UI.Colors.OrangeRed :
             armedMic ? Microsoft.UI.Colors.DodgerBlue : Microsoft.UI.Colors.Gray);
@@ -541,13 +543,18 @@ public sealed partial class MainWindow
                 control.InstructionStatus = (id, state) =>
                 {
                     if (!Current() || !ReferenceEquals(_driveControl, control)) return;
-                    if (state == "queued") { _driveSendId = id; _sentVersion = _draftVersion; }
+                    if (state == "queued") { _driveSendId = id; _sentVersion = _draftVersion; _notSentUntil = 0; }
                     if (_driveSendId != id) return;
                     if (state == "sent")
                     {
                         if (_draftVersion == _sentVersion && !_composingDrive) DriveCommand.Text = "";
                         _sentNoticeUntil = Environment.TickCount64 + 1800;
                         DriveMessage("已写入实时通道，等待服务处理。");
+                    }
+                    if (state is "discarded" or "unknown")
+                    {
+                        _notSentUntil = state == "discarded" ? Environment.TickCount64 + 3000 : 0;
+                        DriveMessage(state == "discarded" ? "未发送，已保留草稿。" : "发送结果未确认，不会自动重发。");
                     }
                     if (state is "sent" or "unknown" or "discarded") _driveSendId = null;
                     RefreshDriveHeader();

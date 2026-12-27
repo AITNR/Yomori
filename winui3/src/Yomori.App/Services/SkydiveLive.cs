@@ -192,6 +192,7 @@ internal static class SkydiveLive
                     "\n仅操作当前隔离测试窗。每一步先读取画面上方的六位画面码，" +
                     "用 label 命令的 text 只报告这六位数字；再发一个动作：press right、中央单击或中央下滚一格（dy=-1）。" +
                     "每步等新画面和新码。禁止其他输入。达成用户要求或不确定时用 task.finish 停止。");
+                if (console) rules += " 正常完成时先用 label.text 报告当前六位码、空格和 done，再发 task.finish。紧急情况直接 stop。";
                 string? task = drive == null || console ? null :
                     (drive.TaskText.Length == 0 ? "等待用户的语音指令，未听到明确任务前不得操作。" : drive.TaskText) + rules;
                 if (task != null && drive != null && drive.Confirmed > 0)
@@ -299,20 +300,22 @@ internal static class SkydiveLive
                     int count = 0;
                     long nextIdle = 0;
                     bool firstMessage = true;
+                    bool preparing = false;
                     if (console) drive.Control.Ready();
                     void EndRound()
                     {
-                        drive.Control.MediaReady = drive.Control.Sharing = false;
-                        drive.Control.DiscardQueued();
+                        if (!drive.Control.ClosingRound) drive.Control.BeginClosing();
+                        drive.Control.MediaReady = false;
                         drive.Control.Voice.EndRound();
                         drive.Bound!.EndRound();
                         commands.ClearProof();
                         round.End();
                         nextIdle = 0;
                         firstMessage = true;
+                        preparing = false;
                         if (encoder != IntPtr.Zero) { release(encoder); encoder = IntPtr.Zero; }
                         status("已连接 · 本轮结束，等待下一条指令");
-                        drive.Control.Changed?.Invoke();
+                        drive.Control.Idle();
                     }
                     while (true)
                     {
@@ -341,6 +344,16 @@ internal static class SkydiveLive
                                 status("正在核验首帧…");
                             }
                         }
+                        // Rotate before capturing, not after publishing the frame the service must read.
+                        bool publish = drive.Bound != null && (drive.Control.HasInstruction ||
+                            (console && firstMessage && drive.Control.Voice.Enabled));
+                        if (publish && !preparing)
+                        {
+                            preparing = true;
+                            drive.Bound!.RotateProof();
+                            commands.ClearProof();
+                        }
+                        if (console && firstMessage && !publish) { EndRound(); continue; }
                         long started = Environment.TickCount64;
                         int size = 0, width = 0, height = 0;
                         void EncodeTexture(IntPtr texture, long stamp)
@@ -371,7 +384,7 @@ internal static class SkydiveLive
                         previous = stamp;
                         lastVideo = Environment.TickCount64;
                         if (firstVideoAt == long.MaxValue) firstVideoAt = lastVideo;
-                        drive.Control.MediaReady = true;
+                        if (!console) drive.Control.MediaReady = true;
                         if (count == 0)
                         {
                             phase = 5;
@@ -385,13 +398,17 @@ internal static class SkydiveLive
                         if (++count == 1 || count % 10 == 0)
                             status($"实时视频 {width}×{height} · 写入 {count} 帧 · 已收到 {drive.Confirmed} 步回执");
                         if (console && round.Expired) { EndRound(); continue; }
-                        if (drive.Bound is { } bound)
+                        if (publish && drive.Bound is { } bound)
                         {
+                            if (!bound.HasScene)
+                            {
+                                int remaining = 100 - (int)(Environment.TickCount64 - started);
+                                if (remaining > 0) await Task.Delay(remaining, token);
+                                continue;
+                            }
                             var instruction = drive.Control.TakeInstruction();
                             if (instruction.HasValue || (console && firstMessage && drive.Control.Voice.Enabled))
                             {
-                                bound.Reset();
-                                commands.ClearProof();
                                 string id = instruction?.Id ?? Guid.NewGuid().ToString("N");
                                 string text = instruction?.Text ?? "等待用户说话，未听到明确任务前不得操作。";
                                 if (console && firstMessage) text += rules;
@@ -402,8 +419,14 @@ internal static class SkydiveLive
                                 });
                                 await Commit('I', payload, 'i');
                                 if (instruction.HasValue) drive.Control.Sent(id);
-                                if (console) round.Published(instruction.HasValue);
+                                if (console)
+                                {
+                                    if (round.Expired) { EndRound(); continue; }
+                                    round.Published(instruction.HasValue);
+                                    drive.Control.MediaReady = true;
+                                }
                                 firstMessage = false;
+                                preparing = false;
                             }
                         }
                         while (ready.Reader.TryRead(out var command))
@@ -415,6 +438,21 @@ internal static class SkydiveLive
                             if (command.Received < firstVideoAt) continue;
                             command.Fresh();
                             bool finish = command.Kind is "task.finish" or "done";
+                            if (console && drive.Bound is { } scene)
+                            {
+                                if (drive.Control.HasInstruction || !scene.CurrentScene(command) || scene.RetiredLabel(command) ||
+                                    finish && !scene.Finish(commands, command))
+                                {
+                                    await Commit('K', SkydiveCommands.Receipt(command, false), 'B');
+                                    continue;
+                                }
+                                if (scene.FinishLabel(commands, command))
+                                {
+                                    await Commit('K', SkydiveCommands.Receipt(command, true), 'B');
+                                    continue;
+                                }
+                                if (finish) drive.Control.BeginClosing();
+                            }
                             if (!finish && drive.Bound is { } executor)
                             {
                                 try
@@ -432,6 +470,7 @@ internal static class SkydiveLive
                                         check();
                                         if (receipt.After <= action.Frame || receipt.ReleasedAt <= 0) throw SkyReceipt.Invalid();
                                         drive.Control.StepReleased?.Invoke(executor.Confirmed);
+                                        if (console && executor.Confirmed == 5) drive.Control.BeginClosing();
                                         status($"第 {executor.Confirmed} 步已投递、释放并取得新帧，应用效果待核对。");
                                     }
                                 }

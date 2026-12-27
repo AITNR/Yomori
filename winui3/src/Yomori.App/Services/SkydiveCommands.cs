@@ -102,7 +102,7 @@ internal sealed partial class SkydiveCommands
         return ready;
     }
 
-    internal void ClearProof() { _proof = null; _proofAt = 0; }
+    internal void ClearProof() { _proof = _finishProof = null; _proofAt = 0; }
 
     private static void Only(JsonObject obj, params string[] allowed)
     {

@@ -21,6 +21,20 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     internal string Strategy => policy.Strategy;
     internal void Reset() { _mode.Reset(); _code = 0; _transitionAt = 0; }
 
+    internal bool HasScene => _mode.Stable && _code != 0 && _sentAt != 0 && Environment.TickCount64 - _issuedAt < 4500;
+    internal void RotateProof() { _code = 0; _sentAt = 0; }
+    internal bool CurrentScene(SkydiveCommands.Ready command) => HasScene && command.Received >= _sentAt;
+    internal bool FinishLabel(SkydiveCommands commands, SkydiveCommands.Ready command) => CurrentScene(command) &&
+        commands.AcceptFinishLabel(command, _code.ToString(CultureInfo.InvariantCulture), _mode.Epoch);
+    internal bool Finish(SkydiveCommands commands, SkydiveCommands.Ready command) => CurrentScene(command) &&
+        commands.ConsumeFinish(command, _code.ToString(CultureInfo.InvariantCulture), _mode.Epoch);
+    internal bool RetiredLabel(SkydiveCommands.Ready command)
+    {
+        if (command.Kind != "label" || command.Body["text"]?.GetValue<string>() is not { Length: >= 6 } value) return false;
+        return int.TryParse(value.AsSpan(0, 6), NumberStyles.None, CultureInfo.InvariantCulture, out int id) &&
+            id != _code && _issued.Contains(id);
+    }
+
     internal void EndRound()
     {
         if (_pending || _turn != null || FreeRdpChannelInput.HasPending) throw SkyReceipt.Invalid();

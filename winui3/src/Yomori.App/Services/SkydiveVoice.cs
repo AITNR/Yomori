@@ -60,10 +60,22 @@ internal sealed class SkyRunControl(string? deviceId)
     internal bool HasInstruction => _queued != null;
     internal bool Sending => _queued != null || _sending != null;
     internal bool Sharing { get; set; }
+    internal bool ClosingRound { get; private set; }
+    internal void BeginClosing()
+    {
+        ClosingRound = true;
+        DiscardQueued();
+        Changed?.Invoke();
+    }
+    internal void Idle()
+    {
+        ClosingRound = MediaReady = Sharing = false;
+        Changed?.Invoke();
+    }
     private string? _sending;
     internal bool SubmitLocal(string text)
     {
-        if (!LocalConsole || !Connected || Paused || Sending || string.IsNullOrWhiteSpace(text) ||
+        if (!LocalConsole || !Connected || Paused || ClosingRound || Sending || string.IsNullOrWhiteSpace(text) ||
             text.Length > 800 || text.Any(char.IsControl) || InstructionStatus == null) return false;
         var id = Guid.NewGuid().ToString("N");
         _queued = (id, text);
@@ -135,7 +147,7 @@ internal sealed class SkyRunControl(string? deviceId)
     internal void Disconnect()
     {
         Connected = false;
-        MediaReady = Sharing = false;
+        ClosingRound = MediaReady = Sharing = false;
         DiscardQueued();
         if (_sending is { } id) InstructionStatus?.Invoke(id, "unknown");
         _sending = null;

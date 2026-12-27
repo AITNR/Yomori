@@ -369,6 +369,17 @@ internal static class SkydiveChecks
         round.Start(); round.Published(false);
         Require(!round.HasText && !round.Allows(previous) && round.Allows(++now));
         round.End();
+        var commands = new SkydiveCommands();
+        SkydiveCommands.Ready Finish(string proof) => new("label", new System.Text.Json.Nodes.JsonObject
+            { ["type"] = "label", ["text"] = proof + " done" }, Environment.TickCount64);
+        SkydiveCommands.Ready Done() => new("end", new System.Text.Json.Nodes.JsonObject { ["type"] = "task.finish" }, Environment.TickCount64);
+        Require(!commands.ConsumeFinish(Done(), "123456", 1));
+        Require(commands.AcceptFinishLabel(Finish("123456"), "123456", 1));
+        commands.ClearProof();
+        Require(!commands.ConsumeFinish(Done(), "123456", 1));
+        Require(!commands.AcceptFinishLabel(Finish("123456"), "654321", 2));
+        Require(commands.AcceptFinishLabel(Finish("654321"), "654321", 2));
+        Require(commands.ConsumeFinish(Done(), "654321", 2) && !commands.ConsumeFinish(Done(), "654321", 2));
         foreach (bool voice in new[] { false, true })
         {
             var handler = new Fake { WithVoice = voice, Answer = voice ? Accepted.Replace("a=inactive", "a=recvonly") : Accepted };
@@ -399,8 +410,10 @@ internal static class SkydiveChecks
                 control.Sent(item.Id); Require(!control.Sending && phases[^1] == "sent");
             }
             Require(control.SubmitLocal("cancel-at-round-end"));
-            control.DiscardQueued();
-            Require(control.TakeInstruction() == null && phases[^1] == "discarded");
+            control.BeginClosing();
+            Require(!control.SubmitLocal("too-late") && control.TakeInstruction() == null && phases[^1] == "discarded");
+            control.Idle();
+            Require(!control.ClosingRound && !control.MediaReady && !control.Sharing);
             Require(control.SubmitLocal("pending"));
             var pending = control.TakeInstruction()!.Value;
             control.Pause(); control.Sent(pending.Id);
