@@ -6,7 +6,7 @@ unsafe extern "system" {
     fn IsWindowEnabled(hwnd: isize) -> i32;
 }
 
-fn basename(pid: u32) -> Option<String> {
+pub(super) fn basename(pid: u32) -> Option<String> {
     let raw = unsafe { OpenProcess(0x1000, 0, pid) };
     if raw == 0 { return None; }
     let process = WindowProcess(raw);

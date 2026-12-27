@@ -14,6 +14,10 @@ pub(crate) const CAPABILITY: &str = "window_input_v1";
 pub(crate) const V2: &str = "window_input_v2";
 #[path = "window_click.rs"]
 mod click;
+#[path = "sky_action.rs"]
+pub(crate) mod sky_action;
+#[path = "automation.rs"]
+pub(crate) mod automation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Held {
@@ -94,6 +98,7 @@ struct Lease {
     held: HeldInputs,
     detached: bool,
     origin_request: String,
+    sky_source: Option<String>,
     release_failures: BTreeMap<u32, ReleaseFailure>,
 }
 
@@ -134,6 +139,7 @@ impl Lease {
 
 #[derive(Default)]
 pub(crate) struct InputState {
+    automation: Option<automation::Owner>,
     lease: Option<Lease>,
     click: Option<click::Pending>,
     sequence: i64,
@@ -163,7 +169,7 @@ impl InputState {
             let now = Instant::now();
             let mut lease = Lease { id: secret::base64_encode(&secret::random_bytes(24)), binding: String::new(),
                 target, expires: now, releasing: true, held, detached: true,
-                origin_request: request.to_owned(), release_failures: BTreeMap::new() };
+                origin_request: request.to_owned(), sky_source: None, release_failures: BTreeMap::new() };
             lease.report_release_failures(self.log.as_deref(), &failures, now);
             self.lease = Some(lease);
             return Err("POINTER_DISPATCHED_RELEASE_PENDING".into());
@@ -180,10 +186,37 @@ impl InputState {
         self.retire_control();
         Ok(())
     }
-    pub(crate) fn blocks_legacy(&self) -> bool { self.lease.is_some() }
-    pub(crate) fn recovery_clear(&self) -> bool { self.lease.is_none() && self.click.is_none() }
+    pub(crate) fn blocks_legacy(&self) -> bool { self.lease.is_some() || self.automation.is_some() }
+    pub(crate) fn capture_leased(&self) -> bool { self.lease.is_some() }
+    pub(crate) fn recovery_clear(&self) -> bool { !self.blocks_legacy() && self.click.is_none() }
     pub(crate) fn owns_lease(&self, id: &str) -> bool {
         self.lease.as_ref().is_some_and(|l| !l.releasing && l.id == id && l.expires > Instant::now())
+    }
+
+    // A failed supervised action must never stop an unrelated lease or video publisher.
+    // Acquisition without a reply uses the same origin id on the serialized worker.
+    pub(crate) fn abort_sky(&mut self, origin: &str, source: &str, id: &str) -> Result<(), String> {
+        let Some(lease) = self.lease.as_mut() else { return Ok(()); };
+        if origin.is_empty() || source.is_empty() || lease.origin_request != origin
+            || lease.sky_source.as_deref() != Some(source) || (!id.is_empty() && lease.id != id) {
+            return Err("SKY_LEASE_CHANGED".into());
+        }
+        lease.releasing = true;
+        let failures = lease.held.clear(Held::dispatch);
+        if !failures.is_empty() {
+            lease.report_release_failures(self.log.as_deref(), &failures, Instant::now());
+            return Err(RELEASE_PENDING.into());
+        }
+        self.last_closed = self.lease.take().map(|l| l.id);
+        self.retire_control();
+        Ok(())
+    }
+
+    fn sky_confirmed(&self, frames: &WindowFrames, input: &WindowInput) -> bool {
+        let Some(proof) = frames.sky_confirmation.as_ref() else { return false; };
+        self.last_release == Some(proof.release) && proof.ticks > proof.release.1
+            && input.frame_seq == Some(proof.frame) && input.lease_id.as_deref() == Some(proof.lease.as_str())
+            && self.release_gpu.is_some() && self.release_gpu == frames.input_gpu
     }
 
     pub(crate) fn stop(&mut self) -> Result<(), String> {
@@ -214,6 +247,7 @@ impl InputState {
     }
 
     fn stop_at(&mut self, now: Instant, send: impl FnMut(Held, bool) -> Result<(), InputSendFailure>) -> Result<(), String> {
+        self.stop_automation(None)?;
         self.video_epoch = self.video_epoch.wrapping_add(1);
         self.retire_control();
         let interrupted = self.click.take();
@@ -234,6 +268,7 @@ impl InputState {
     }
 
     pub(crate) fn tick(&mut self) -> Result<(), String> {
+        self.watch_automation()?;
         self.tick_with(Instant::now(), BoundWindow::verify, Held::dispatch)
     }
 
@@ -260,6 +295,13 @@ impl InputState {
         if self.epoch != epoch || observed_epoch != Some(epoch) { return Err("请在上次停止或租约到期后重新观察窗口".to_string()); }
         let binding = input.binding.as_deref();
         let target = frames.for_input(binding, input.frame_seq)?;
+        if self.lease.as_ref().is_some_and(|l| l.sky_source != input.control_source) { return Err("SKY_SOURCE".into()); }
+        if input.control_source.is_some() || input.action.starts_with("sky_") || frames.supervised_source() {
+            if input.control_source.is_none() || input.control_source != frames.input_gpu || !frames.supervised_source()
+                || !matches!(input.action.as_str(), "sky_scene" | "acquire" | "sky_step" | "sky_end" | "sky_drop_empty") {
+                return Err("SKY_SOURCE".into());
+            }
+        }
         if self.lease.as_ref().is_some_and(|lease| &lease.target != target || binding != Some(lease.binding.as_str())) || target.verify().is_err() {
             self.stop()?;
             return Err("绑定的窗口已改变，请重新观察".to_string());
@@ -287,7 +329,42 @@ impl InputState {
             return Ok(String::new());
         }
         if self.epoch != epoch { return Err("输入请求已被停止或租约已失效".to_string()); }
+        if input.sky_gesture.is_some() { return Err("SKY_GESTURE_SCOPE".into()); }
         let action = input.action.as_str();
+        if action == "sky_scene" {
+            if self.lease.is_some() { return Err("SKY_BUSY".into()); }
+            let target = self.checked_target(frames, input, epoch, observed_epoch, busy)?;
+            if matches!(call.text.as_str(), "sky_control_v3" | "unified_input_v1") {
+                let (drag,shift) = self.automation_modifiers(target, input.control_source.as_deref())?;
+                return frames.sky_pointer(target,drag,shift);
+            }
+            return Ok(frames.sky_scene(target, false, false)?.0.into());
+        }
+        if self.automation.is_some() { return Err("INPUT_BUSY".into()); }
+        // A steering correction can supersede a gesture during acquire. A sky_step
+        // attempt consumes observed_epoch in the serial worker, even on failure.
+        if action == "sky_drop_empty" {
+            let target = self.checked_target(frames, input, epoch, observed_epoch, busy)?;
+            frames.sky_scene(target, false, false)?;
+            if self.click.is_some() || self.last_release.is_some() || self.release_gpu.is_some()
+                || !input.lease_id.as_deref().is_some_and(|id| self.owns_lease(id))
+                || !self.lease.as_ref().is_some_and(|l| l.held.0.is_empty() && l.sky_source.is_some()
+                    && !l.releasing && l.origin_request == call.key) { return Err("SKY_LEASE".into()); }
+            self.last_closed = self.lease.take().map(|l| l.id);
+            return Ok("unused".into());
+        }
+        // A successful step may relinquish its empty lease without retiring the supervised GPU source.
+        // Epoch-changing stop is mandatory on any interruption; it cannot be used to resume this source.
+        if action == "sky_end" {
+            let target = self.checked_target(frames, input, epoch, observed_epoch, busy)?;
+            frames.sky_scene(target, false, false)?;
+            if self.click.is_some() || !input.lease_id.as_deref().is_some_and(|id| self.owns_lease(id))
+                || !self.lease.as_ref().is_some_and(|l| l.held.0.is_empty()) || !self.sky_confirmed(frames, input) { return Err("SKY_LEASE".into()); }
+            self.last_closed = self.lease.take().map(|l| l.id);
+            self.last_release = None;
+            self.release_gpu = None;
+            return Ok("released".into());
+        }
         if !matches!(action, "acquire" | "renew" | "close" | "key_down" | "key_up" | "mouse_down" | "mouse_up" | "move" | "wheel") {
             return Err("未知窗口输入动作".to_string());
         }
@@ -324,7 +401,7 @@ impl InputState {
             self.last_closed = None;
             self.lease = Some(Lease { id: id.clone(), binding: binding.unwrap().to_owned(), target: target.clone(),
                 expires: Instant::now() + LEASE_TERM, releasing: false, held: HeldInputs::default(), detached: false,
-                origin_request: call.id.clone(), release_failures: BTreeMap::new() });
+                origin_request: call.id.clone(), sky_source: input.control_source.clone(), release_failures: BTreeMap::new() });
             return Ok(id);
         }
         let lease = self.lease.as_mut().unwrap();
@@ -400,10 +477,48 @@ mod tests {
             lease: Some(Lease {
                 id: "lease".into(), binding: "binding".into(), target: BoundWindow::fixture(),
                 expires, releasing: false, held: HeldInputs(vec![Held::Key(0x11, false)]), detached: false,
-                origin_request: REQUEST.to_owned(), release_failures: BTreeMap::new(),
+                origin_request: REQUEST.to_owned(), sky_source: None, release_failures: BTreeMap::new(),
             }),
             ..InputState::default()
         }
+    }
+
+    #[test]
+    fn sky_end_requires_exact_lease_sequence_and_strictly_later_frame() {
+        use crate::window_capture::SkyConfirmation;
+        let mut state = holding(Instant::now() + LEASE_TERM);
+        state.last_release = Some((42, 700));
+        state.release_gpu = Some("gpu".into());
+        let mut frames = WindowFrames::default();
+        frames.input_gpu = state.release_gpu.clone();
+        let input = WindowInput { sky_gesture: None, action: "sky_end".into(), binding: Some("binding".into()),
+            control_source: Some("gpu".into()), frame_seq: Some(55), lease_id: Some("lease".into()) };
+        assert!(!state.sky_confirmed(&frames, &input));
+        for (lease, frame, release, ticks, ok) in [
+            ("lease", 55, (42, 700), 699, false), ("lease", 55, (42, 700), 700, false),
+            ("other", 55, (42, 700), 701, false), ("lease", 54, (42, 700), 701, false),
+            ("lease", 55, (41, 700), 701, false), ("lease", 55, (42, 700), 701, true),
+        ] {
+            frames.sky_confirmation = Some(SkyConfirmation { lease: lease.into(), frame, release, ticks });
+            assert_eq!(state.sky_confirmed(&frames, &input), ok);
+        }
+        frames.input_gpu = Some("other".into());
+        assert!(!state.sky_confirmed(&frames, &input));
+    }
+
+    #[test]
+    fn late_sky_abort_preserves_replacement_lease_and_video() {
+        let mut state = holding(Instant::now() + LEASE_TERM);
+        state.lease.as_mut().unwrap().sky_source = Some("gpu".into());
+        for (origin, source, id) in [("old", "gpu", ""), (REQUEST, "wrong", "lease"), (REQUEST, "gpu", "wrong")] {
+            assert!(state.abort_sky(origin, source, id).is_err());
+            assert!(state.owns_lease("lease"));
+            assert_eq!((state.epoch(), state.video_epoch()), (0, 0));
+        }
+        state.lease.as_mut().unwrap().held.0.clear();
+        state.abort_sky(REQUEST, "gpu", "lease").unwrap();
+        assert!(state.recovery_clear());
+        assert_eq!((state.epoch(), state.video_epoch()), (1, 0));
     }
 
     #[test]
@@ -486,7 +601,7 @@ mod tests {
     }
 
     fn request(state: &mut InputState, action: &str, id: &str, epoch: u64) -> Result<String, String> {
-        let input = WindowInput { action: action.into(), binding: None, frame_seq: None, lease_id: Some(id.into()) };
+        let input = WindowInput { sky_gesture: None, control_source: None, action: action.into(), binding: None, frame_seq: None, lease_id: Some(id.into()) };
         let call = CallParams { id: "test".into(), op: "window_input".into(), x: 0, y: 0, end_x: 0, end_y: 0,
             width: 0, height: 0, max_width: 0, delta: 0, scancode: 0, extended: false, hold_ms: 0,
             button: String::new(), key: String::new(), text: String::new(), exclude_cursor: false };
