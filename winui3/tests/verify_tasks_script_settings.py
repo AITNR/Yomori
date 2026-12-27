@@ -1268,7 +1268,7 @@ def test_calendar_entry_switches_and_scope_menu() -> None:
     opening = method_code(window, "OnCurrentChannelFlyoutOpening")
     require_in_order(opening, "VM.ChannelScopes.Where", "enabledScopeIds = scopes.Select",
                      "AddCalendarScopeChoice(CalendarExecutionScope.Date)", "AddCalendarScopeChoice(CalendarExecutionScope.Weekly)",
-                     "AddCalendarScopeChoice(CalendarExecutionScope.Daily)", "foreach (var scope in scopes)", "EnumerateChannelMenuEntries()",
+                     "AddCalendarScopeChoice(CalendarExecutionScope.Daily)", "AddSkydiveChoice();", "foreach (var scope in scopes)", "EnumerateChannelMenuEntries()",
                      where="three independent modes before channel and screen groups")
     menu = method_code(window, "AddCalendarScopeChoice")
     require_in_order(menu, "CurrentChannelFlyout.Hide()", "ReferenceEquals", "_headerStarting",
@@ -1290,8 +1290,78 @@ def test_plan_header_and_flyout() -> None:
     guard = read_text(VIEWS / "MainWindow.ScriptSettings.cs")
     require("HeaderCenterCapsule.Visibility =" not in window and "CurrentChannelButton.Visibility =" not in window,
             "navigation or periodic refresh must not hide the plan-page channel switch")
-    require("HeaderSubpageRunGroup.Visibility = Visibility.Visible;" in method_code(window, "SyncHeaderRunVisibility"),
-            "home and all subpages retain calendar header controls when idle")
+    visible = method_code(window, "SyncHeaderRunVisibility")
+    require("HeaderSubpageRunGroup.Visibility = _headerDrive ? Visibility.Collapsed : Visibility.Visible;" in visible and
+            "HeaderDriveGroup.Visibility = _headerDrive ? Visibility.Visible : Visibility.Collapsed;" in visible,
+            "one title capsule must switch between Drive and calendar, never both")
+    drive = read_text(VIEWS / "MainWindow.SkydiveHeader.cs")
+    header_xml = read_text(VIEWS / "MainWindow.xaml")
+    settings_xml = read_text(VIEWS / "SettingsPage.xaml")
+    require_in_order(header_xml, 'x:Name="DriveTargetButton"', 'x:Name="DriveCommand"', 'x:Name="DriveSend"', 'x:Name="DriveMic"', 'x:Name="DriveStart"',
+                     where="one compact target, text, microphone, play/pause row")
+    voice = read_text(APP / 'Services' / 'SkydiveVoice.cs')
+    live = read_text(APP / 'Services' / 'SkydiveLive.cs')
+    require('drive == null || console || string.IsNullOrWhiteSpace(drive.TaskText)' in live and
+            'drive.Control.QueueInitial(drive.TaskText)' in live and 'control.InitialDraftCurrent =' in drive and
+            'initialAccepted' not in drive and 'control.Progress' in drive, 'ordinary draft is not part of the bootstrap or cleared on connect')
+    require_in_order(live, "await Commit('V', frame, 'F', requestVersion:", 'drive.Control.Ready()', 'drive.Control.QueueInitial(drive.TaskText)',
+                     'drive.Control.TakeInstruction()', 'drive.Control.MayWrite(instruction.Id)', "await Commit('I', payload, 'i', instruction.Id)",
+                     'drive.Control.Sent(instruction.Id)', where='publish a verified frame, then send a local draft exactly once')
+    require('control.Pause()' in drive and 'control.Resume()' in drive and 'control.ToggleMic(' in drive and
+            'Voice.Mute()' in method_code(voice, 'ToggleMic') and 'Voice.Enable()' in method_code(voice, 'PublishedVideo') and
+            'PreparingMic' in drive and 'Voice.Enable()' not in drive and
+            'x:Name="SkyVoiceEnabled"' in settings_xml and 'x:Name="SkyMicrophone"' in settings_xml,
+            "real microphone and pause controls must stay wired")
+    require(all(x not in header_xml for x in ('x:Name="DriveChannel"', 'x:Name="DriveModel"')) and
+            'x:Name="DriveChoices"' in header_xml and 'x:Name="SkyRealtimeModel"' in settings_xml and 'x:Name="SkyTask"' in settings_xml,
+            "window picker stays flat, settings own templates and model")
+    require("ReadCatalogAsync" not in drive and "DriveRestriction(" in drive and "DriveSession.CanDrive" in drive,
+            "picker must not require a model catalog and must reject unpaired input")
+    require('CodexWindow.Desktop(t)' in drive and 'SurfaceMainChannel' in drive and 'DriveSession.CanDrive' in drive
+            and 'SkyControlEnabled' in settings_xml and 'SkyExternalEnabled' in settings_xml
+            and 'if (_external != null || !config.VoiceEnabled) return null' in drive
+            and 'new SkyRunControl(selected?.Id)' in drive and 'SkyRefreshInputs' in settings_xml
+            and 'devices.Length == 1' not in drive, 'default desktop, explicit microphone and no external microphone')
+    require_in_order(drive, 'OrderByDescending', 'SurfaceMainChannel', 'VM.CodexTargetFor(c.Id)',
+                     'MonitorAvailableAsync(t,', 'if (!Eligible()', 'VM.CodexTargetFor(c.Id) != t', 'CodexWindow.Desktop(t)',
+                     where='default requires a read-only single-monitor check and the original generation')
+    require('!ReferenceEquals(window, Chosen)' in drive and 'DriveScopeLabel' in header_xml and
+            'VM.CodexTargetFor(window.Target.Channel) != window.Target' in drive and 'DriveTargetFlyout.Hide();' in drive,
+            'retain exact clicked target, visible desktop/window scope and close on selection')
+    picker = header_xml.split('x:Name="DriveTargetFlyout"', 1)[1].split('</Flyout>', 1)[0]
+    require('DriveChoices' in picker and not any(x in picker for x in ('<Button ', '<ToggleSwitch', '<Image', 'DriveConsent', 'DriveArm'))
+            and 'DriveTargetFlyout.ShowAt' not in drive and '_driveArmed' not in drive and 'await StartDriveAsync(selected)' in drive,
+            'picker is selection only, Start is the single authorization gesture')
+    require('_pausedLocally = true; control.Pause()' in drive and '_pausedLocally = false; control.Resume()' in drive,
+            "local pause must not authorize an external resume")
+    require('DriveCommand.TextCompositionStarted' in drive and 'DriveCommand.TextCompositionEnded' in drive and
+            'DriveCommand.KeyDown' in drive and 'e.KeyStatus.WasKeyDown' in drive and
+            'DriveSend.Click += (_, _) => SendDriveText()' in drive and 'control.SubmitLocal(' in drive and
+            '_draftVersion == _sentVersion' in drive and 'string instruction = DriveCommand.Text.Trim()' in drive and
+            'ReferenceEquals(window, Chosen)' in drive,
+            "local console must support IME-safe explicit send, draft retention and empty launch")
+    require('DriveCommand.Visibility = waiting ? Visibility.Collapsed' not in drive and
+            'DriveProgress" Grid.Column="1"' in header_xml and 'DriveCommand" Grid.Column="2"' in header_xml and
+            'DriveSend" Grid.Column="3"' in header_xml and 'VerticalContentAlignment="Center"' in header_xml,
+            "status must not replace the live draft or overlap the send button")
+    choose_drive = method_code(drive, "AddSkydiveChoice")
+    require_in_order(choose_drive, "CurrentChannelFlyout.Hide()", "generation != _channelFlyoutGeneration",
+                     "SetDriveHeader(true)", where="Skydive switches in place")
+    require(not any(s in drive for s in ("NavigateTo(", "StartTodayFromHeaderAsync", "VM.Start(", "_headerExecutionScope =")),
+            "Drive must not navigate, start a plan or change the calendar scope")
+    require_in_order(method_code(window, "AddCalendarScopeChoice"), "SetDriveHeader(false)",
+                     "if (_headerExecutionScope == scope) return;", where="same calendar choice must exit Drive")
+    require_in_order(method_code(window, "OnStartClicked"), "if (_headerDrive || VM.CodexSessions.HeaderOwns) return;",
+                     "StartTodayFromHeaderAsync();", where="stale calendar click blocked in Drive")
+    require("DriveSession.DriveAsync(" in drive and "DriveSession.PreviewAsync(" in drive and
+            "DriveSession.StopAsync(cause)" in drive and "!SkyStopTrace.Blocked(window.Controlled," in drive and
+            "VM.AllInputLocked(window.Target.Channel)" in drive and "_driveManualLocked" not in drive,
+            "Drive: manual preference is not the total control lock")
+    surface = method_code(read_text(APP / 'ViewModels' / 'MainViewModel.cs'), 'SetSurfaceInputLocked')
+    require_in_order(surface, 'AllInputLocked(channelId)', 'SkyStopTrace.StopForManualLock(', 'preview.Controlled',
+                     'preview.Target.Channel == key', 'CodexSessions.StopAsync(SkyStopReason.ProbeLock)',
+                     where='Stop only the matching dedicated probe, never ordinary sharing')
+    require(surface.count('CodexSessions.StopAsync(') == 1, 'duplicate surface cancellation')
     require("IsPlanPage" not in window and "IsPlanPage" not in guard,
             "global header must not depend on the current type of page")
     label = method_code(window, "UpdateCurrentChannelButton")
