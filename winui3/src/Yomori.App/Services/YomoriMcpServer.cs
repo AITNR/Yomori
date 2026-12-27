@@ -206,11 +206,11 @@ public sealed partial class YomoriMcpServer : IDisposable
                 if (!ct.IsCancellationRequested) FailureLog.Write("mcp-server.accept-request", error);
                 break;
             }
-            _ = Task.Run(() => HandleHttpAsync(ctx));
+            _ = Task.Run(() => HandleHttpAsync(ctx, ct));
         }
     }
 
-    private async Task HandleHttpAsync(HttpListenerContext ctx)
+    private async Task HandleHttpAsync(HttpListenerContext ctx, CancellationToken acceptedBy)
     {
         try
         {
@@ -250,7 +250,7 @@ public sealed partial class YomoriMcpServer : IDisposable
                 var replies = new List<object>();
                 foreach (var item in root.EnumerateArray())
                 {
-                    var single = await ProcessRpcObjectAsync(item, ctx.Request).ConfigureAwait(false);
+                    var single = await ProcessRpcObjectAsync(item, ctx.Request, acceptedBy).ConfigureAwait(false);
                     if (single is not null) replies.Add(single);
                 }
                 if (replies.Count == 0) { ctx.Response.StatusCode = 202; return; }
@@ -263,7 +263,7 @@ public sealed partial class YomoriMcpServer : IDisposable
                 return;
             }
 
-            var reply = await ProcessRpcObjectAsync(root, ctx.Request).ConfigureAwait(false);
+            var reply = await ProcessRpcObjectAsync(root, ctx.Request, acceptedBy).ConfigureAwait(false);
             if (reply is null) { ctx.Response.StatusCode = 202; return; }
             await WriteJsonAsync(ctx, 200, reply).ConfigureAwait(false);
         }
@@ -286,7 +286,7 @@ public sealed partial class YomoriMcpServer : IDisposable
         }
     }
 
-    private async Task<object?> ProcessRpcObjectAsync(JsonElement req, HttpListenerRequest http)
+    private async Task<object?> ProcessRpcObjectAsync(JsonElement req, HttpListenerRequest http, CancellationToken acceptedBy)
     {
         var hasId = req.TryGetProperty("id", out var idProp) && idProp.ValueKind is not JsonValueKind.Undefined;
         var reqId = hasId ? (JsonElement?)idProp.Clone() : null;
@@ -300,11 +300,11 @@ public sealed partial class YomoriMcpServer : IDisposable
             {
                 "initialize" => BuildInitializeResult(req),
                 "ping" => new { },
-                "tools/list" => new { tools = await DiscoverSkyToolsAsync(http).ConfigureAwait(false) },
+                "tools/list" => new { tools = await DiscoverSkyToolsAsync(http, acceptedBy).ConfigureAwait(false) },
                 "resources/list" => new { resources = Array.Empty<object>() },
                 "resources/templates/list" => new { resourceTemplates = Array.Empty<object>() },
                 "prompts/list" => new { prompts = Array.Empty<object>() },
-                "tools/call" => await DispatchToolAsync(req, http).ConfigureAwait(false),
+                "tools/call" => await DispatchToolAsync(req, http, acceptedBy).ConfigureAwait(false),
                 _ => throw new McpRpcException(-32601, $"未知方法：{method}"),
             };
             return new { jsonrpc = "2.0", id = reqId, result };
@@ -336,7 +336,7 @@ public sealed partial class YomoriMcpServer : IDisposable
         };
     }
 
-    private async Task<object> DispatchToolAsync(JsonElement root, HttpListenerRequest http)
+    private async Task<object> DispatchToolAsync(JsonElement root, HttpListenerRequest http, CancellationToken acceptedBy)
     {
         if (!root.TryGetProperty("params", out var p) || p.ValueKind != JsonValueKind.Object) throw new McpRpcException(-32602, "缺少 params");
         var tool = p.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
@@ -347,7 +347,7 @@ public sealed partial class YomoriMcpServer : IDisposable
             return Err("本机已配置 YOMORI_MCP_TOKEN，请发送有效的 Authorization: Bearer 令牌");
 
         if (tool == "yomori_skydive")
-            return hasArgs ? await SkyAgentAsync(a, http).ConfigureAwait(false) : Err("SKY_ARGUMENTS");
+            return hasArgs ? await SkyAgentAsync(a, http, acceptedBy).ConfigureAwait(false) : Err("SKY_ARGUMENTS");
         if (tool is "yomori_frames" or "yomori_window_frames_open" or "yomori_frame_stream")
         {
             if (!hasArgs) return Err("缺少帧操作参数");

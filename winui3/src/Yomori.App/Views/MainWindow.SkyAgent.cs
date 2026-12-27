@@ -84,7 +84,7 @@ public sealed partial class MainWindow
         }
         if (request.Action == "start")
         {
-            var existing = _skyHistory.FirstOrDefault(x => x.Replay(request.Caller, request.Request));
+            var existing = _skyHistory.FirstOrDefault(x => x.Current(lifetime) && x.Replay(request.Caller, request.Request));
             if (existing != null) return existing.Snapshot();
             if (!AgentIdle || _skyHistory.Count >= 64 || _driveMicRequested || DriveTargetFlyout.IsOpen ||
                 _headerDrive && !string.IsNullOrEmpty(DriveCommand.Text) || !_skyChoices.TryGetValue(request.Target, out var item) ||
@@ -95,7 +95,7 @@ public sealed partial class MainWindow
             _skyChoices.Clear();
             _pausedLocally = false;
             if (!_headerDrive) { SetDriveHeader(true); SyncHeaderRunVisibility(); }
-            _external = new(request.Caller, request.Request, now);
+            _external = new(request.Caller, request.Request, now, lifetime);
             _skyHistory.Add(_external);
             _externalChoice = item;
             var accepted = _external;
@@ -113,7 +113,7 @@ public sealed partial class MainWindow
             RefreshDriveHeader();
             return _external.Snapshot();
         }
-        var run = _skyHistory.FirstOrDefault(x => x.BelongsTo(request.Caller, request.Operation));
+        var run = _skyHistory.FirstOrDefault(x => x.Current(lifetime) && x.BelongsTo(request.Caller, request.Operation));
         if (run == null) return null;
         if (run.Terminal) return request.Action is "progress" or "result" or "stop" or "handoff" ? run.Snapshot() : null;
         if (!ReferenceEquals(run, _external) || _externalChoice?.Listener != lifetime) return null;
@@ -123,7 +123,7 @@ public sealed partial class MainWindow
             CancelHeaderDrive("外部 Agent 已请求停止或交还，未确认操作不重放。");
             return run.Snapshot();
         }
-        if (!ExternalCurrent || !run.Touch(now)) return null;
+        if (!ExternalCurrent || _driveStopping && request.Action is not ("progress" or "result")) return null;
         switch (request.Action)
         {
             case "progress" or "result": break;
@@ -132,6 +132,8 @@ public sealed partial class MainWindow
             case "instruct" when _driveControl is { Connected: true } control && run.Queue(control, request.Request, request.Text): break;
             default: return null;
         }
-        return run.Snapshot();
+        // Rejected requests are not heartbeats. In particular a rejected resume must
+        // not let a caller keep a locally paused or unconfirmed run alive.
+        return run.Touch(now) ? run.Snapshot() : null;
     }
 }

@@ -12,6 +12,11 @@
   <ItemGroup>
     <Compile Include="Program.cs" />
     <Compile Include="SkydiveConfigChecks.cs" />
+    <Compile Include="SkyAgentLoopbackChecks.cs" />
+    <Compile Include="../../src/Yomori.App/Services/SkyAgentRequest.cs" />
+    <Compile Include="../../src/Yomori.App/Services/SkydiveVoice.cs" />
+    <Compile Include="../../src/Yomori.App/Services/YomoriMcpServer.Skydive.cs" />
+    <Compile Include="../../src/Yomori.App/Views/MainWindow.SkyAgent.cs" />
     <Compile Include="SurfaceSwapChecks.cs" />
     <Compile Include="../../src/Yomori.App/Models/SurfaceSwap.cs" Link="Production/Models/SurfaceSwap.cs" />
     <Compile Include="SurfaceToolbarLayoutChecks.cs" />

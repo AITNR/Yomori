@@ -158,7 +158,10 @@ internal static class SkydiveChecks
         Require(SkyAgentRequest.Parse(JsonSerializer.SerializeToElement(new { action = "resume", operation = id, target }), client) == null);
         using var duplicate = JsonDocument.Parse("""{"action":"status","action":"targets"}""");
         Require(SkyAgentRequest.Parse(duplicate.RootElement, client) == null);
-        var progress = new SkyAgentProgress(client, id, 1);
+        using var listener = new CancellationTokenSource();
+        using var replacement = new CancellationTokenSource();
+        var progress = new SkyAgentProgress(client, id, 1, listener.Token);
+        Require(progress.Current(listener.Token) && !progress.Current(replacement.Token));
         Require(progress.Replay(client, id) && !progress.Replay(target, id) && !progress.BelongsTo(target, progress.Id));
         Require(progress.BelongsTo(client, progress.Id) && progress.Fresh(15000) && !progress.Touch(15001));
         var control = new SkyRunControl(null) { InstructionStatus = progress.Instruction };
@@ -173,6 +176,9 @@ internal static class SkydiveChecks
         string snapshot = JsonSerializer.Serialize(progress.Snapshot());
         progress.Finish("ended_unverified", 15003); progress.Update("running", 2);
         Require(progress.Terminal && snapshot == JsonSerializer.Serialize(progress.Snapshot()) && !snapshot.Contains(Sentinel));
+        var retiring = new SkyAgentProgress(client, id, 10, listener.Token);
+        listener.Cancel();
+        Require(!retiring.Fresh(11) && !retiring.Touch(11) && !progress.Current(listener.Token));
     }
 
     private static void Hybrid()

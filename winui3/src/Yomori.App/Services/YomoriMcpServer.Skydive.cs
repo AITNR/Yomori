@@ -13,21 +13,31 @@ public sealed partial class YomoriMcpServer
     private bool SkyHeader(HttpListenerRequest http) => _access.AuthorizesSkydive(http.Headers["Authorization"],
         http.Headers["X-Yomori-Mcp-Token"], !string.IsNullOrEmpty(http.Url?.Query));
 
-    private Task<object[]> DiscoverSkyToolsAsync(HttpListenerRequest http) => !SkyHeader(http) ? Task.FromResult(ToolDefinitions) :
-        OnUiAsync<object[]>(() => _vm.Config.Skydive is { ControlEnabled: true, ExternalEnabled: true }
-            ? [.. ToolDefinitions, SkydiveTool] : ToolDefinitions);
-
-    private async Task<object> SkyAgentAsync(JsonElement args, HttpListenerRequest http)
+    // Only the listener that accepted this HTTP connection can authorize it. A request
+    // queued behind another batch item must not adopt a replacement listener's token.
+    private bool SkyListenerCurrent(CancellationToken acceptedBy)
     {
-        if (!SkyHeader(http) || SkyAgentRequest.Parse(args, http.Headers["X-Yomori-Skydive-Client"]) is not { } request)
+        lock (_lifecycleGate) return acceptedBy.CanBeCanceled && !acceptedBy.IsCancellationRequested &&
+            _listenerCts?.Token == acceptedBy;
+    }
+
+    private Task<object[]> DiscoverSkyToolsAsync(HttpListenerRequest http, CancellationToken acceptedBy) =>
+        !SkyHeader(http) ? Task.FromResult(ToolDefinitions) : OnUiAsync<object[]>(() =>
+            SkyListenerCurrent(acceptedBy) && _vm.Config.Skydive is { ControlEnabled: true, ExternalEnabled: true }
+                ? [.. ToolDefinitions, SkydiveTool] : ToolDefinitions);
+
+    private async Task<object> SkyAgentAsync(JsonElement args, HttpListenerRequest http, CancellationToken acceptedBy)
+    {
+        if (!SkyHeader(http) || !SkyListenerCurrent(acceptedBy) ||
+            SkyAgentRequest.Parse(args, http.Headers["X-Yomori-Skydive-Client"]) is not { } request)
             return Err("SKY_ACCESS_OR_ARGUMENTS");
-        CancellationToken lifetime;
-        lock (_lifecycleGate) lifetime = _listenerCts?.Token ?? new CancellationToken(true);
         try
         {
-            var result = await OnUiAsync(() => App.MainWindow?.SkyAgentAsync(request, lifetime) ?? Task.FromResult<object?>(null))
+            var result = await OnUiAsync(() => SkyListenerCurrent(acceptedBy) &&
+                _vm.Config.Skydive is { ControlEnabled: true, ExternalEnabled: true } && App.MainWindow is { } window
+                    ? window.SkyAgentAsync(request, acceptedBy) : Task.FromResult<object?>(null))
                 .Unwrap().ConfigureAwait(false);
-            return result == null ? Err("SKY_UNAVAILABLE_OR_EXPIRED") : Ok(result);
+            return result == null || !SkyListenerCurrent(acceptedBy) ? Err("SKY_UNAVAILABLE_OR_EXPIRED") : Ok(result);
         }
         catch (Exception)
         {

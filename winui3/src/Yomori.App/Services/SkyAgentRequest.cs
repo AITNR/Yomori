@@ -31,9 +31,10 @@ internal sealed record SkyAgentRequest(string Action, string Caller, string Oper
     }
 }
 
-internal sealed class SkyAgentProgress(string caller, string request, long started)
+internal sealed class SkyAgentProgress(string caller, string request, long started, CancellationToken listener)
 {
     internal string Id { get; } = Guid.NewGuid().ToString("N");
+    internal bool Current(CancellationToken lifetime) => listener == lifetime && !listener.IsCancellationRequested;
     internal bool BelongsTo(string owner, string id) => caller == owner && Id == id;
     internal bool Replay(string owner, string key) => caller == owner && request == key;
     internal long LastContact { get; private set; } = started;
@@ -45,7 +46,7 @@ internal sealed class SkyAgentProgress(string caller, string request, long start
     private string _instruction = "none";
     private string _instructionId = "";
     private readonly HashSet<string> _used = new(StringComparer.Ordinal);
-    internal bool Fresh(long now) => !Terminal && now - LastContact is >= 0 and < 15000 && now - started is >= 0 and < 120000;
+    internal bool Fresh(long now) => !Terminal && !listener.IsCancellationRequested && now - LastContact is >= 0 and < 15000 && now - started is >= 0 and < 120000;
     internal bool Touch(long now)
     {
         if (!Fresh(now)) return false;

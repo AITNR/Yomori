@@ -38,8 +38,8 @@
 
 1. `{"action":"status"}` 查看是否忙碌。`{"action":"targets"}` 仅列出就绪通道的前台候选，返回 `channel`、短期 `target`、`scope`（`window` 或 `desktop`）和剩余毫秒。列表不采集画面；最终资格以本机预览核验为准。
 2. `start` 必填 `channel`、`target`、`scope`、`strategy`（`auto`、`absolute` 或 `relative`）、`text`（单行，最多 800 字）和随机 `request`（同客户端标识格式）。返回 `operation` 和 `pending_local_preview`。同一客户端在保留期内复用 `request` 只返回原操作，不替换内容。用户点开悬浮岛目标查看本地预览，确认任务和范围并开始。不能自动授权或开麦。
-3. `progress` 或 `result` 带 `operation` 查询，建议每 5 秒一次。15 秒未联系、原连接失效、监听器关闭或超时即撤销。操作总时限 120 秒，实时段共用 90 秒、5 步预算。`cursor` 单调递增；`steps` 表示已取得释放和后续帧回执的步数，不代表任务成功。终态仅保留脱敏摘要约两分钟，`ended_unverified` 需人工核对。
+3. `progress` 或 `result` 带 `operation` 查询，建议每 5 秒一次。15 秒未联系、原连接失效、监听器关闭或超时即撤销。只有本轮有效的进度、结果查询或获准的运行操作才刷新联系时间；`status`、重复启动和被拒绝的请求不续期。监听器重启后须重新列出目标并请求本机确认，旧 HTTP 请求、目标引用与操作摘要均不可转移至新监听器。操作总时限 120 秒，实时段共用 90 秒、5 步预算。`cursor` 单调递增；`steps` 表示已取得释放和后续帧回执的步数，不代表任务成功。终态仅保留脱敏摘要约两分钟，`ended_unverified` 需人工核对。
 4. `instruct` 带 `operation`、新 `request` 和最多 256 字单行 `text`，只用于本轮修正。最多 8 条、一次一条；`queued` / `sending` / `sent` 分别表示排队、传输中、已写入数据通道。`discarded` / `unknown` 不重发；没有可校验的服务确认时 `serviceConfirmed` 和 `effectVerified` 保持 false。不得用修正扩大范围。
 5. `pause`、`resume`、`stop`、`handoff` 均带 `operation`。暂停断开实时连接，15 秒内仅同一授权可继续；本机手动暂停后只允许本人手动继续。未发送修正不重放。`stopping` 仍在收尾，等待终态；`uncertain` 不应继续下发。F8 或悬浮岛停止始终优先。
 
-离线合约检查见 `DiagnosticChecks`。已有获授权的本机测试环境可运行 `python winui3/tests/WindowInputProbe/check_http.py --expect token --skydive`，只检查工具发现、缺客户端标识拒绝和状态，不开始任务。
+离线合约检查见 `DiagnosticChecks`；`RunnerMemoryChecks` 还通过临时 HTTP 回环地址检查工具发现、请求头、跨客户端拒绝、模拟授权、追加、暂停、交还与监听器撤销。该测试替换界面和目标枚举，不接触真实账号、录音或输入。已有获授权的本机测试环境可运行 `python winui3/tests/WindowInputProbe/check_http.py --expect token --skydive`，只检查工具发现、缺客户端标识拒绝和状态，不开始任务。
