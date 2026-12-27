@@ -14,6 +14,8 @@ pub(crate) const CAPABILITY: &str = "window_input_v1";
 pub(crate) const V2: &str = "window_input_v2";
 #[path = "window_click.rs"]
 mod click;
+#[path = "sky_action.rs"]
+pub(crate) mod sky_action;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Held {
@@ -260,6 +262,12 @@ impl InputState {
         if self.epoch != epoch || observed_epoch != Some(epoch) { return Err("请在上次停止或租约到期后重新观察窗口".to_string()); }
         let binding = input.binding.as_deref();
         let target = frames.for_input(binding, input.frame_seq)?;
+        if input.control_source.is_some() || input.action.starts_with("sky_") || frames.supervised_source() {
+            if input.control_source.is_none() || input.control_source != frames.input_gpu || !frames.supervised_source()
+                || !matches!(input.action.as_str(), "sky_scene" | "acquire" | "sky_step" | "sky_end") {
+                return Err("SKY_SOURCE".into());
+            }
+        }
         if self.lease.as_ref().is_some_and(|lease| &lease.target != target || binding != Some(lease.binding.as_str())) || target.verify().is_err() {
             self.stop()?;
             return Err("绑定的窗口已改变，请重新观察".to_string());
@@ -288,6 +296,24 @@ impl InputState {
         }
         if self.epoch != epoch { return Err("输入请求已被停止或租约已失效".to_string()); }
         let action = input.action.as_str();
+        if action == "sky_scene" {
+            if self.lease.is_some() { return Err("SKY_BUSY".into()); }
+            let target = self.checked_target(frames, input, epoch, observed_epoch, busy)?;
+            return Ok(frames.sky_scene(target, false)?.0.into());
+        }
+        // A successful step may relinquish its empty lease without retiring the supervised GPU source.
+        // Epoch-changing stop is mandatory on any interruption; it cannot be used to resume this source.
+        if action == "sky_end" {
+            let target = self.checked_target(frames, input, epoch, observed_epoch, busy)?;
+            frames.sky_scene(target, false)?;
+            if self.click.is_some() || !input.lease_id.as_deref().is_some_and(|id| self.owns_lease(id))
+                || !self.lease.as_ref().is_some_and(|l| l.held.0.is_empty()) || self.last_release.is_none()
+                || self.release_gpu != frames.input_gpu { return Err("SKY_LEASE".into()); }
+            self.last_closed = self.lease.take().map(|l| l.id);
+            self.last_release = None;
+            self.release_gpu = None;
+            return Ok("released".into());
+        }
         if !matches!(action, "acquire" | "renew" | "close" | "key_down" | "key_up" | "mouse_down" | "mouse_up" | "move" | "wheel") {
             return Err("未知窗口输入动作".to_string());
         }
@@ -486,7 +512,7 @@ mod tests {
     }
 
     fn request(state: &mut InputState, action: &str, id: &str, epoch: u64) -> Result<String, String> {
-        let input = WindowInput { action: action.into(), binding: None, frame_seq: None, lease_id: Some(id.into()) };
+        let input = WindowInput { control_source: None, action: action.into(), binding: None, frame_seq: None, lease_id: Some(id.into()) };
         let call = CallParams { id: "test".into(), op: "window_input".into(), x: 0, y: 0, end_x: 0, end_y: 0,
             width: 0, height: 0, max_width: 0, delta: 0, scancode: 0, extended: false, hold_ms: 0,
             button: String::new(), key: String::new(), text: String::new(), exclude_cursor: false };

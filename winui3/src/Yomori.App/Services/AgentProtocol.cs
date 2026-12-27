@@ -401,6 +401,8 @@ public sealed class ByeFrame : AgentFrame
 
 public sealed class WindowInputFrame
 {
+    [JsonPropertyName("controlSource"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ControlSource { get; init; }
     [JsonPropertyName("action")] public string Action { get; init; } = "";
     [JsonPropertyName("binding")] public string? Binding { get; init; }
     [JsonPropertyName("frameSeq")] public long? FrameSeq { get; init; }
