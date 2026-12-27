@@ -378,7 +378,7 @@ impl Owner {
         self.scope.starts_with("sky")
     }
     fn desktop(&self) -> bool {
-        matches!(self.scope.as_str(), "desktop" | "sky-desktop")
+        matches!(self.scope.as_str(), "desktop" | "sky-desktop" | "sky-desktop-r1")
     }
     fn shift(&self) -> bool {
         self.held.0.contains(&Held::Key(0x2a, false))
@@ -438,7 +438,7 @@ impl InputState {
             || self.click.is_some()
             || key.len() != 32
             || !key.bytes().all(|b| b.is_ascii_hexdigit())
-            || !matches!(button, "window" | "desktop" | "sky" | "sky-desktop")
+            || !matches!(button, "window" | "desktop" | "sky" | "sky-desktop" | "sky-r1" | "sky-desktop-r1")
             || (button == "desktop") != text.is_empty()
             || text.len() > 128
         {
@@ -507,6 +507,42 @@ impl InputState {
         }
         Ok((o.dragging(), o.shift()))
     }
+    // Called under the input mutex on the capture worker. Only a new, unstarted
+    // serial without outstanding buttons may receive a zero-delivery proof.
+    pub(crate) fn zero_candidate(&self, key: &str, serial: i32) -> bool {
+        self.automation.as_ref().is_some_and(|o| {
+            matches!(o.scope.as_str(), "sky-r1" | "sky-desktop-r1") && o.id == key
+                && o.serial.checked_add(1) == Some(serial) && !o.running && o.held.0.is_empty()
+                && o.held_since.is_none() && !o.expired(Instant::now())
+        })
+    }
+    pub(crate) fn consume_expired(&mut self, key: &str, serial: i32) -> bool {
+        if !self.zero_candidate(key, serial) { return false; }
+        if let Some(o) = self.automation.as_mut() {
+            o.serial = serial;
+            return true;
+        }
+        false
+    }
+    pub(crate) fn rejected_before_job(&self, key: &str, serial: i32, error: &str) -> Option<i64> {
+        let o = self.automation.as_ref()?;
+        if !matches!(o.scope.as_str(), "sky-r1" | "sky-desktop-r1") || o.id != key || o.serial != serial
+            || o.running || !o.held.0.is_empty() || o.held_since.is_some() || o.expired(Instant::now()) {
+            return None;
+        }
+        Some(match error {
+            "INPUT_STALE_FRAME" => 1,
+            "INPUT_SOURCE" => 2,
+            "INPUT_MODE" => 3,
+            "INPUT_CURSOR" => 4,
+            "INPUT_POSITION" | "INPUT_RELATIVE" => 5,
+            "INPUT_DURATION" => 6,
+            "INPUT_POLICY" | "INPUT_KEYS" | "INPUT_RELEASE_REQUIRED" | "INPUT_DUPLICATE_DOWN"
+            | "INPUT_WHEEL" | "INPUT_SHAPE" | "INPUT_PATH" | "INPUT_COUNT" => 7,
+            "INPUT_RETIRED" | "INPUT_SCHEMA_CHANGED" => return None,
+            _ => 8, // target, foreground or other preflight fault: stop, never retry
+        })
+    }
     pub(crate) fn prepare_automation(
         &mut self,
         frames: &mut WindowFrames,
@@ -524,6 +560,18 @@ impl InputState {
         if o.target.as_ref().is_some_and(|t| t != &target) && (!o.held.0.is_empty() || !o.desktop())
         {
             return Err("INPUT_TARGET".into());
+        }
+        // A release-all is tied to the same verified target and owner. It cannot
+        // create a down event, move the pointer, or acquire another user's keys.
+        if o.sky() && !o.held.0.is_empty() && c.text == r#"[{"type":"release"}]"#
+            && (1..=16000).contains(&c.hold_ms) && o.target.as_ref() == Some(&target) {
+            target.verify()?;
+            if !target.sky_focus_safe() { return Err("INPUT_TARGET".into()); }
+            let events = o.held.0.iter().copied().rev().map(Event::Up).collect();
+            let plan = Plan { rows: vec![Row { events, cost: 0 }], cursor: None, edit: None };
+            o.running = true;
+            return Ok(Job { id: o.id.clone(), serial: o.serial, plan, target, sky: true,
+                relative: false, budget: Duration::from_millis(c.hold_ms as u64) });
         }
         let (mode, x, y, w, h) =
             WindowFrames::automation_geometry(&target, o.desktop(), o.dragging(), o.modifiers())?;
@@ -810,6 +858,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(trace(&quick).1, 20); // independent of a 100 ms video interval
+    }
+    #[test]
+    fn queued_expiry_consumes_only_the_current_unstarted_serial() {
+        let key = "d".repeat(32);
+        let mut state = InputState::default();
+        state.open_automation(&key, "sky-r1", "source").unwrap();
+        assert!(!state.consume_expired("another", 1));
+        assert!(state.consume_expired(&key, 1));
+        assert!(!state.consume_expired(&key, 1));
+        assert!(state.zero_candidate(&key, 2));
+        state.automation.as_mut().unwrap().running = true;
+        assert!(!state.consume_expired(&key, 2));
+    }
+    #[test]
+    fn zero_delivery_requires_new_serial_same_owner_and_no_held_state() {
+        let mut state = InputState::default();
+        let key = "c".repeat(32);
+        state.open_automation(&key, "sky-desktop-r1", "source").unwrap();
+        assert!(state.automation.as_ref().unwrap().desktop());
+        assert!(state.zero_candidate(&key, 1));
+        assert!(!state.zero_candidate("wrong", 1) && !state.zero_candidate(&key, 2));
+        assert_eq!(state.rejected_before_job(&key, 1, "INPUT_SOURCE"), None);
+        state.automation.as_mut().unwrap().serial = 1;
+        assert!(!state.zero_candidate(&key, 1));
+        assert_eq!(state.rejected_before_job(&key, 1, "INPUT_SOURCE"), Some(2));
+        assert_eq!(state.rejected_before_job(&key, 1, "INPUT_STALE_FRAME"), Some(1));
+        assert_eq!(state.rejected_before_job(&key, 1, "INPUT_TARGET"), Some(8));
+        state.automation.as_mut().unwrap().running = true;
+        assert_eq!(state.rejected_before_job(&key, 1, "INPUT_SOURCE"), None);
+        state.automation.as_mut().unwrap().running = false;
+        state.automation.as_mut().unwrap().held_since = Some(Instant::now());
+        assert!(!state.zero_candidate(&key, 2));
+        assert_eq!(state.rejected_before_job(&key, 1, "INPUT_SOURCE"), None);
+        state.stop_automation(Some(&key)).unwrap();
+        state.open_automation(&key, "desktop", "").unwrap();
+        assert!(!state.zero_candidate(&key, 1));
     }
     #[test]
     fn preflight_and_owner_fences() {

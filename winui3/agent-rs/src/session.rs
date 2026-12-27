@@ -545,24 +545,43 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         }
                     }
                     "window_capabilities" => WindowFrames::capability(call.id),
+                    "window_input_capabilities" if call.text == "sky-receipt-v1" => desktop::reply_data(call.id, "sky-receipt-v1".into()),
                     "window_input_capabilities" if call.text == "sky-sample-v1" => desktop::reply_data(call.id, "sky-sample-v1".into()),
                     "window_input_capabilities" if call.text == "sky-frame-v1" => desktop::reply_data(call.id, "sky-frame-v1".into()),
                     "window_input_capabilities" if call.text == "unified_input_v1" => desktop::reply_data(call.id, "unified_input_v1".into()),
                     "input_batch_v1" => {
                         let mut state=owner.window_input.lock().unwrap();
-                        if !queued.is_some_and(|(epoch,at)| epoch==state.epoch() && at.elapsed()<Duration::from_secs(2))
-                            || closed.load(Ordering::Acquire) || owner.busy.load(Ordering::SeqCst) || owner.legacy_uncertain.load(Ordering::Acquire){
-                            desktop::fail_reply(&call.id,"INPUT_RETIRED")
+                        let eligible=state.zero_candidate(&call.key,call.delta);
+                        let expired=queued.is_some_and(|(_,at)| at.elapsed()>=Duration::from_secs(2));
+                        let current=queued.is_some_and(|(epoch,_)| epoch==state.epoch()) && !closed.load(Ordering::Acquire)
+                            && !owner.busy.load(Ordering::SeqCst) && !owner.legacy_uncertain.load(Ordering::Acquire);
+                        if !current || expired {
+                            let age=queued.map_or(0,|(_,at)|at.elapsed().as_millis() as u64);
+                            owner.log.trace("agent_input_reject",&call.id,1,if expired {9}else{10},age);
+                            if current && expired && state.consume_expired(&call.key,call.delta) {
+                                desktop::reply_data(call.id,format!("sky_zero_v1:{}:9",call.delta))
+                            } else { desktop::fail_reply(&call.id,"INPUT_RETIRED") }
                         } else {
                             match state.prepare_automation(&mut windows,&call){
-                                Err(e)=>desktop::fail_reply(&call.id,match e.as_str(){
-                                    "INPUT_POLICY"|"INPUT_KEYS"|"INPUT_POSITION"|"INPUT_CURSOR"|"INPUT_RELEASE_REQUIRED"|"INPUT_DURATION"|"INPUT_DUPLICATE_DOWN"|"INPUT_RELATIVE"|"INPUT_WHEEL"|"INPUT_SHAPE"|"INPUT_PATH"|"INPUT_MODE"|"INPUT_RETIRED"|"INPUT_SCHEMA_CHANGED"=>e.as_str(), _=>"INPUT_TARGET"}),
+                                Err(e)=>{
+                                    let code=if eligible {state.rejected_before_job(&call.key,call.delta,&e)} else {None};
+                                    owner.log.trace("agent_input_reject",&call.id,2,code.unwrap_or(10),request_started.elapsed().as_millis() as u64);
+                                    if let Some(reason)=code {
+                                        desktop::reply_data(call.id,format!("sky_zero_v1:{}:{}",call.delta,reason))
+                                    } else {
+                                        desktop::fail_reply(&call.id,match e.as_str(){
+                                            "INPUT_POLICY"|"INPUT_KEYS"|"INPUT_POSITION"|"INPUT_CURSOR"|"INPUT_RELEASE_REQUIRED"|"INPUT_DURATION"|"INPUT_DUPLICATE_DOWN"|"INPUT_RELATIVE"|"INPUT_WHEEL"|"INPUT_SHAPE"|"INPUT_PATH"|"INPUT_MODE"|"INPUT_RETIRED"|"INPUT_SCHEMA_CHANGED"=>e.as_str(), _=>"INPUT_TARGET"})
+                                    }
+                                }
                                 Ok(job)=>{
                                     drop(state);
                                     let shared=Arc::clone(&owner);let dead=Arc::clone(&closed);let replies=tx_mcp.clone();let id=call.id.clone();
                                     if thread::Builder::new().name("unified-input".into()).spawn(move ||{
                                         let result=job.run(&shared.window_input,||dead.load(Ordering::Acquire)||shared.busy.load(Ordering::SeqCst));
-                                        let reply=match result{Ok(data)=>desktop::reply_data(id,data),Err(_)=>desktop::fail_reply(&id,"INPUT_INTERRUPTED")};
+                                        let reply=match result{Ok(data)=>desktop::reply_data(id,data),Err(_)=>{
+                                            shared.log.trace("agent_input_reject",&id,3,11,request_started.elapsed().as_millis() as u64);
+                                            desktop::fail_reply(&id,"INPUT_INTERRUPTED")
+                                        }};
                                         let _=replies.send(reply);
                                     }).is_err(){let _=owner.window_input.lock().unwrap().stop_automation(Some(&call.key));desktop::fail_reply(&call.id,"INPUT_WORKER")}
                                     else{continue;}

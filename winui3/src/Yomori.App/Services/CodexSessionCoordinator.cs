@@ -27,6 +27,27 @@ internal sealed class CodexSessionCoordinator
     internal bool Revoked => _grant?.Token.IsCancellationRequested == true;
     internal Task Settled => _settled?.Task ?? Task.CompletedTask;
 
+    // UI-thread coordination: no late worker may clear a newly reserved marker.
+    internal bool RefreshRecovery()
+    {
+        // A retired capture or peer may still require an application restart.
+        // Its quarantine is separate from the logged-off session's input marker.
+        if (Busy || Testing || Releasing || _grant != null && !(_cleanupFailed && Revoked)) return false;
+        InputUncertain = !FreeRdpChannelInput.CheckRecovery();
+        if (!InputUncertain)
+        {
+            CodexObservationGuard.RecoveryVerified();
+            if (TestHint == FreeRdpChannelInput.UncertainMessage) TestHint = null;
+        }
+        return !InputUncertain && !Blocked;
+    }
+    internal async Task RecheckAfterLogoffAsync()
+    {
+        if (!InputUncertain && !FreeRdpChannelInput.HasPending) return;
+        if (Busy) await Settled;
+        RefreshRecovery();
+    }
+
     internal SkyStopTrace StopTrace { get; private set; } = new();
     internal Task StopAsync(SkyStopReason reason = SkyStopReason.User)
     {

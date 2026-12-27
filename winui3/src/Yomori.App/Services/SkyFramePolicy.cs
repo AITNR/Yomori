@@ -47,24 +47,3 @@ internal sealed class SkyFramePolicy(long started)
         _ => "副会话画面来源已失效或无法核验，请检查窗口、显示器和代理连接。"
     }, issue);
 }
-
-// Only adaptive reads take the sampling lease. A dispatch owns the other side until
-// its evidence has arrived. The primary video loop must never wait behind input.
-internal sealed class SkySampleGate
-{
-    private readonly SemaphoreSlim _gate = new(1, 1);
-    private sealed class Lease(SemaphoreSlim gate) : IDisposable
-    {
-        private int _closed;
-        public void Dispose() { if (Interlocked.Exchange(ref _closed, 1) == 0) gate.Release(); }
-    }
-    internal IDisposable? TrySample(bool safe) => safe && _gate.Wait(0) ? new Lease(_gate) : null;
-    internal async Task<IDisposable> DispatchAsync(CancellationToken token)
-    {
-        await _gate.WaitAsync(token);
-        return new Lease(_gate);
-    }
-    internal static bool Evidence(bool sampled, long ticks, long floor) => !sampled && ticks > floor;
-    internal static bool Released(bool reserved, bool uncertain, int held, long floor) =>
-        reserved && !uncertain && held == 0 && floor > 0;
-}

@@ -739,9 +739,9 @@ public sealed partial class AgentSessionServer : IDisposable
         generation is not null && _session is { IsFresh: true } session && session.Generation == generation;
 
     internal Task<McpReplyFrame> CallMcpAsync(string generation, McpCallFrame call, TimeSpan timeout,
-        CancellationToken cancellation, Func<bool>? canSend = null) =>
+        CancellationToken cancellation, Func<bool>? canSend = null, AgentWriteProgress? progress = null) =>
         _session is { IsFresh: true } session && session.Generation == generation
-            ? CallMcpAsync(session, call, timeout, cancellation, canSend)
+            ? CallMcpAsync(session, call, timeout, cancellation, canSend, progress: progress)
             : Task.FromResult(new McpReplyFrame { Id = call.Id, Error = "会话代理连接已变更" });
 
     internal bool MatchesWindowSession(uint id) => _session is { IsFresh: true } s && s.WindowsSession == id;
@@ -1167,7 +1167,7 @@ public sealed partial class AgentSessionServer : IDisposable
     private bool IsCurrent(AgentSession session) => ReferenceEquals(_session, session) && session.IsFresh;
 
     private async Task<McpReplyFrame> CallMcpAsync(AgentSession session, McpCallFrame call, TimeSpan timeout,
-        CancellationToken cancellation, Func<bool>? canSend = null, bool releaseLateProbe = false)
+        CancellationToken cancellation, Func<bool>? canSend = null, bool releaseLateProbe = false, AgentWriteProgress? progress = null)
     {
         if (string.IsNullOrEmpty(call.Id)) call.Id = Guid.NewGuid().ToString("N")[..12];
         var sent = false;
@@ -1208,7 +1208,7 @@ public sealed partial class AgentSessionServer : IDisposable
             cts.CancelAfter(timeout);
             sent = true;
             if (canSend is null) session.Send(call, cts.Token);
-            else if (!await session.SendAsync(call, () => IsCurrent(session) && canSend(), cts.Token).ConfigureAwait(false))
+            else if (!await session.SendAsync(call, () => IsCurrent(session) && canSend(), cts.Token, progress).ConfigureAwait(false))
             {
                 FailureLog.Write("agent-server.request-cancelled-before-send", correlation: call.Id, code: session.Pid,
                     level: FailureLog.Level.Info);
@@ -1381,8 +1381,8 @@ public sealed partial class AgentSessionServer : IDisposable
             });
         }
 
-        public Task<bool> SendAsync(AgentFrame frame, Func<bool> canSend, CancellationToken cancellation) =>
-            _writer.WriteAsync(frame, () => !IsRetired && canSend(), Abort, cancellation);
+        public Task<bool> SendAsync(AgentFrame frame, Func<bool> canSend, CancellationToken cancellation, AgentWriteProgress? progress = null) =>
+            _writer.WriteAsync(frame, () => !IsRetired && canSend(), Abort, cancellation, progress);
 
         private void Abort()
         {

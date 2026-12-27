@@ -411,27 +411,58 @@ internal static class SkydiveChecks
         control.PublishedVideo(true, 66000);
         Require(control.StaticSharing && !control.Voice.Enabled && !control.HasInstruction);
         var gate = new SkySampleGate();
-        Require(gate.TrySample(false) == null);
-        using var read = gate.TrySample(true) ?? throw new Exception("sampling denied");
+        using var read = await gate.ReadAsync(segment.Token);
         var request = gate.DispatchAsync(segment.Token);
-        Require(!request.IsCompleted && gate.TrySample(true) == null);
+        var following = gate.ReadAsync(segment.Token);
+        Require(!request.IsCompleted && !following.IsCompleted);
         read.Dispose();
         using (await request.WaitAsync(TimeSpan.FromSeconds(2)))
         {
-            Require(gate.TrySample(true) == null);
+            Require(!following.IsCompleted);
             Require(!SkySampleGate.Evidence(true, 9, 8) && !SkySampleGate.Evidence(false, 8, 8));
             Require(SkySampleGate.Evidence(false, 9, 8));
             Require(SkySampleGate.Released(true, false, 0, 8));
             Require(!SkySampleGate.Released(true, false, 1, 8) && !SkySampleGate.Released(true, true, 0, 8));
             Require(!SkySampleGate.Released(true, false, 0, 0) && !SkySampleGate.Released(false, false, 0, 8));
         }
-        using var held = gate.TrySample(true) ?? throw new Exception("sampling gate leaked");
+        (await following.WaitAsync(TimeSpan.FromSeconds(2))).Dispose();
+        var refresh = gate.DispatchAsync(segment.Token, () => true);
+        using (var priority = await gate.ReadAsync(segment.Token).WaitAsync(TimeSpan.FromSeconds(2)))
+            Require(priority.Urgent && !refresh.IsCompleted);
+        using var nextTurn = await refresh.WaitAsync(TimeSpan.FromSeconds(2));
+        var waiting = gate.ReadAsync(segment.Token);
+        Require(!waiting.IsCompleted);
+        nextTurn.Dispose();
+        using var held = await waiting.WaitAsync(TimeSpan.FromSeconds(2));
+        Require(!held.Urgent);
         var stopped = gate.DispatchAsync(segment.Token);
         control.Pause();
         try { using var unexpected = await stopped; throw new Exception("dispatch survived cancellation"); }
         catch (OperationCanceledException) when (segment.IsCancellationRequested) { }
         Require(!control.Connected && !control.StaticSharing);
         Console.WriteLine("PASS Skydive static desktop: 60s, live text, voice freshness, gate, evidence and cancellation");
+    }
+
+    private static void PendingRecoveryChecks()
+    {
+        string old = SkyPendingMarker.Create(2), replacement = SkyPendingMarker.Create(5);
+        Require(SkyPendingMarker.Matches(old, 2) && !SkyPendingMarker.Matches(old, 5));
+        Require(!SkyPendingMarker.CanRecover(old, true, [1, 2, 5])); // disconnected is still present
+        Require(!SkyPendingMarker.CanRecover(old, false, [1, 5]));
+        Require(!SkyPendingMarker.CanRecover(old, true, []));
+        Require(!SkyPendingMarker.CanRecover(old[..95], true, [1, 5]));
+        Require(SkyPendingMarker.CanRecover(old, true, [1, 5]));
+        var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".fixture");
+        try
+        {
+            File.WriteAllText(path, replacement);
+            Require(!SkyPendingMarker.Retire(path, old) && File.ReadAllText(path) == replacement);
+            using (var busy = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+                Require(!SkyPendingMarker.Retire(path, replacement));
+            Require(SkyPendingMarker.Retire(path, replacement) && !File.Exists(path));
+        }
+        finally { File.Delete(path); }
+        Console.WriteLine("PASS Skydive pending recovery: original gone, disconnected, incomplete WTS, exclusive matching file");
     }
 
     private static void FramePolicyChecks()
@@ -659,6 +690,7 @@ internal static class SkydiveChecks
         Console.WriteLine("PASS Skydive native SDP envelope: official bidirectional layout, no duplicate or missing section");
         FramePolicyChecks();
         await StaticDesktopAsync();
+        PendingRecoveryChecks();
         EncodingChecks();
         await ConsoleChecks();
         await VoiceChecks();

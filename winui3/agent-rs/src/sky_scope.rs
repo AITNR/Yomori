@@ -300,6 +300,44 @@ impl WindowFrames {
                 .selection
                 .current_foreground()?
                 .ok_or("INPUT_FOREGROUND")?,
+            "sky"
+                if self
+                    .last
+                    .as_ref()
+                    .is_some_and(|(_, token)| token == binding)
+                    && (self.input_gpu.is_none()
+                        || self.input_gpu.as_deref() == Some(reference))
+                    && self
+                        .latest_input
+                        .as_ref()
+                        .is_none_or(|(_, at)| at.elapsed() >= Duration::from_secs(5)) =>
+            {
+                // Idle invalidates credentials. Verify identity only to distinguish a
+                // recoverable miss; never issue a new binding or run this request.
+                if let Some(m) = self
+                    .monitor_stream
+                    .as_ref()
+                    .filter(|m| m.token == reference)
+                {
+                    let hwnd = unsafe { GetForegroundWindow() };
+                    let current = self.selection.current_foreground()?;
+                    if current.is_none() {
+                        return Err("INPUT_TARGET".into());
+                    }
+                    m.verify_idle(&current, hwnd)?;
+                } else {
+                    let g = self
+                        .sources
+                        .iter()
+                        .find(|g| g.token == reference && !g.observe && g.pending.is_none())
+                        .ok_or("INPUT_SOURCE")?;
+                    g.scope.ok_or("INPUT_SOURCE")?.verify(&g.target)?;
+                    if !g.live.same_generation() {
+                        return Err("INPUT_TARGET".into());
+                    }
+                }
+                return Err("INPUT_STALE_FRAME".into());
+            }
             "sky" if self.supervised_source() && self.input_gpu.as_deref() == Some(reference) => {
                 self.for_input(Some(binding), Some(self.sequence))?.clone()
             }

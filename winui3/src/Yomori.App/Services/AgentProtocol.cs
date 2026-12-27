@@ -880,6 +880,19 @@ internal sealed class AgentFrameReadException(string reason, int byteCount, Exce
     public int ByteCount { get; } = byteCount;
 }
 
+// One request only. Started without Flushed is always delivery-uncertain.
+internal sealed class AgentWriteProgress(Action flushed)
+{
+    private int _state;
+    internal bool Started => Volatile.Read(ref _state) != 0;
+    internal bool Flushed => Volatile.Read(ref _state) == 2;
+    internal void Begin() => Volatile.Write(ref _state, 1);
+    internal void Commit()
+    {
+        if (Interlocked.CompareExchange(ref _state, 2, 1) == 1) flushed();
+    }
+}
+
 /// <summary>写端独占。多线程交叉写会把两行 JSON 拼成一行废帧。</summary>
 public sealed class AgentFrameWriter
 {
@@ -903,7 +916,7 @@ public sealed class AgentFrameWriter
         finally { _gate.Release(); }
     }
 
-    internal async Task<bool> WriteAsync(AgentFrame frame, Func<bool> canSend, Action abort, CancellationToken cancellation)
+    internal async Task<bool> WriteAsync(AgentFrame frame, Func<bool> canSend, Action abort, CancellationToken cancellation, AgentWriteProgress? progress = null)
     {
         var bytes = Encoding.UTF8.GetBytes(AgentProtocol.Serialize(frame) + "\n");
         await _gate.WaitAsync(cancellation).ConfigureAwait(false);
@@ -913,8 +926,10 @@ public sealed class AgentFrameWriter
             if (!canSend()) return false;
             try
             {
+                progress?.Begin();
                 await _stream.WriteAsync(bytes.AsMemory(), cancellation).ConfigureAwait(false);
                 await _stream.FlushAsync(cancellation).ConfigureAwait(false);
+                progress?.Commit();
                 return true;
             }
             catch

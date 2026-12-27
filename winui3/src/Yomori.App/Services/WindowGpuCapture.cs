@@ -154,6 +154,9 @@ internal sealed partial class WindowGpuCapture : IDisposable
                     throw SkyReceipt.Invalid();
                 var caps = await QueryAsync(t, new McpCallFrame { Op = "window_input_capabilities", Text = UnifiedInputSession.Capability }, ct).ConfigureAwait(false);
                 if (caps.Data != UnifiedInputSession.Capability) throw new CodexFailure("通道代理不支持安全控制，请更新代理并重新连接。");
+                var receipts = await QueryAsync(t, new McpCallFrame { Op = "window_input_capabilities", Text = UnifiedInputSession.ReceiptCapability }, ct).ConfigureAwait(false);
+                if (receipts.Data != UnifiedInputSession.ReceiptCapability || receipts.FrameSeq != 0 || receipts.WindowBinding != null)
+                    throw new CodexFailure("请更新配套代理并重新连接，以核验操作是否已投递。", CodexIssue.InputRetired);
                 var frames = await QueryAsync(t, new McpCallFrame { Op = "window_input_capabilities", Text = SkyFramePolicy.Sample }, ct).ConfigureAwait(false);
                 if (frames.Data != SkyFramePolicy.Sample || frames.FrameSeq != 0 || frames.WindowBinding != null)
                     throw new CodexFailure("请更新配套通道代理并重新连接，以支持静态画面采集。", CodexIssue.CaptureSource);

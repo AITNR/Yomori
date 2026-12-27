@@ -9,13 +9,27 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     internal const int Limit = 60;
     private readonly InputModeResolver _mode = new(policy);
     private readonly SkySampleGate _sampling = new();
-    internal IDisposable? TrySample() => _sampling.TrySample(_session?.Current == true && !_reserved && !_uncertain &&
-        _held == 0 && !FreeRdpChannelInput.HasPending);
+    internal Task<SkySampleGate.Lease> ReadAsync(CancellationToken token) => _sampling.ReadAsync(token);
+    internal bool CanSample => _session?.Current == true && !_reserved && !_uncertain && _held == 0 && !FreeRdpChannelInput.HasPending;
     private UnifiedInputSession? _session;
     private long _sentAt, _since, _epoch, _ticks, _floor;
     private string? _binding;
     private int _width, _height, _held;
-    private bool _reserved, _uncertain;
+    private string? _marker;
+    private bool _reserved => _marker != null;
+    private bool _uncertain, _releasing;
+    private CodexFailure InputFailure(CodexIssue issue)
+    {
+        FailureLog.Write("sky.input-failure", correlation: _session?.LastRequest, code: (int)issue, localOnly: true, level: FailureLog.Level.Warning);
+        return new CodexFailure(issue switch
+        {
+            CodexIssue.InputTarget => "本组未投递，原画面绑定或前台目标已失效。请重新选择目标。",
+            CodexIssue.InputRetired => "输入授权已失效，已停止共享，不重放本组。",
+            CodexIssue.InputRelease => "未确认松开全部按键，请人工核对原副会话。",
+            CodexIssue.InputNotSent => "输入请求未写出，已停止共享。",
+            _ => "操作投递或执行结果不明，已停止，不会自动重发。"
+        }, issue);
+    }
     private TaskCompletionSource _published = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal readonly byte[] Luma = new byte[256];
     private byte[] _publishedLuma = [];
@@ -25,7 +39,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     internal void Reset() { _mode.Reset(); _sentAt = _since = _floor = _ticks = 0; _binding = null; }
     internal void EndRound()
     {
-        if (_reserved || _uncertain || _held != 0) throw SkyReceipt.Invalid();
+        if (_reserved || _uncertain || _held != 0) throw InputFailure(CodexIssue.InputUnconfirmed);
         Reset(); Confirmed = 0;
     }
     internal async Task OpenAsync(CancellationToken ct)
@@ -38,21 +52,24 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     {
         if (_session == null) return;
         var session = _session; _session = null;
-        if (!await session.EndAsync()) { _uncertain = true; throw SkyReceipt.Invalid(); }
+        if (!await session.EndAsync()) { _uncertain = true; throw InputFailure(CodexIssue.InputRelease); }
         // End has no release QPC. A frame after key-down cannot prove this final release.
         if (SkySampleGate.Released(_reserved, _uncertain, _held, _floor) && _ticks > _floor) Complete();
         _held = 0;
     }
     private void Complete()
     {
-        if (_reserved) FreeRdpChannelInput.CompleteMarker();
-        _reserved = false;
+        if (_marker != null && !FreeRdpChannelInput.CompleteMarker(_marker)) throw InputFailure(CodexIssue.InputUnconfirmed);
+        _marker = null;
     }
     internal void NoFrame()
     {
         // Never reset _floor/_ticks, complete the marker or wake an evidence waiter on idle.
         _mode.Reset();
         _sentAt = _since = 0;
+        // A release in flight still needs its own acknowledged QPC. Neither this
+        // empty poll nor a preceding down-frame can settle or cancel that proof.
+        if (_releasing) return;
         // A fully released dispatch has its own three-second evidence timer. A single
         // empty poll must not end it. The reservation prevents sampling or reopening.
         if (SkySampleGate.Released(_reserved, _uncertain, _held, _floor)) return;
@@ -98,17 +115,29 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     internal async Task ReleaseAsync(CancellationToken ct)
     {
         if (_held == 0) return;
-        _uncertain = true;
-        var result = await _session!.ExecuteAsync("[{\"type\":\"release\"}]", 1, _binding!, _width, _height,
-            slot.ClientWidth, slot.ClientHeight, _mode.Mode == "relative", 0);
-        if (result.Report is not { Held: 0, Statuses: ["succeeded"] } released) throw SkyReceipt.Invalid();
-        _held = 0; _floor = released.Ticks; _uncertain = false;
+        _releasing = true;
+        try
+        {
+            using var turn = await _sampling.DispatchAsync(ct);
+            ct.ThrowIfCancellationRequested();
+            check();
+            _uncertain = true;
+            var result = await _session!.ExecuteAsync("[{\"type\":\"release\"}]", 1, _binding!, _width, _height,
+                slot.ClientWidth, slot.ClientHeight, _mode.Mode == "relative", 0, progress: new AgentWriteProgress(turn.Dispose));
+            if (result.Report is not { Held: 0, Statuses: ["succeeded"] } released) throw InputFailure(CodexIssue.InputRelease);
+            _held = 0; _floor = released.Ticks; _uncertain = false;
+        }
+        finally { _releasing = false; }
         await EvidenceAsync(ct);
     }
     internal async Task<int> DispatchAsync(SkyCommandGroup group, Func<long,bool> authorized, int remainingMs, CancellationToken ct)
     {
         long queued = Environment.TickCount64;
-        using var turn = await _sampling.DispatchAsync(ct);
+        var originalBinding = _binding;
+        var originalMode = _epoch;
+        using var turn = await _sampling.DispatchAsync(ct, () => CanSample && _sentAt != 0 &&
+            Environment.TickCount64 - _sentAt is >= 950 and < 1500);
+        if (originalBinding != _binding || originalMode != _epoch) throw new SkyRefusal(SkyDeny.Superseded);
         remainingMs -= (int)Math.Clamp(Environment.TickCount64 - queued, 0L, 90_000L);
         ct.ThrowIfCancellationRequested();
         check();
@@ -141,22 +170,36 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         }
         if (remainingMs <= 0 || cost > Limit - Confirmed) throw new SkyRefusal(SkyDeny.Budget);
         check(); ct.ThrowIfCancellationRequested();
-        if (!_reserved) { FreeRdpChannelInput.Reserve(slot.Window.Target.WindowsSession); _reserved = true; }
+        bool newMarker = !_reserved;
+        _marker ??= FreeRdpChannelInput.Reserve(slot.Window.Target.WindowsSession);
         var binding = _binding;
         var before = _publishedLuma;
         _uncertain = true;
-        var result = await _session!.ExecuteAsync(actions.ToJsonString(), items.Length, binding, _width, _height,
-            slot.ClientWidth, slot.ClientHeight, _mode.Mode == "relative", Limit - Confirmed, remainingMs);
-        ct.ThrowIfCancellationRequested(); check();
+        var progress = new AgentWriteProgress(turn.Dispose);
+        var session = _session!;
+        var result = await session.ExecuteAsync(actions.ToJsonString(), items.Length, binding, _width, _height,
+            slot.ClientWidth, slot.ClientHeight, _mode.Mode == "relative", Limit - Confirmed, remainingMs, progress);
         if (result.Report is not { } report)
         {
-            if (result.Error is "INPUT_UNKNOWN" or "INPUT_RETIRED" or "INPUT_TARGET") throw SkyReceipt.Invalid();
-            _uncertain = false;
-            if (_held == 0) Complete();
-            throw new SkyRefusal(result.Error switch { "INPUT_MODE" => SkyDeny.Mode, "INPUT_CURSOR" => SkyDeny.Cursor,
-                "INPUT_POSITION" or "INPUT_RELATIVE" => SkyDeny.Position, "INPUT_DURATION" => SkyDeny.Hold, _ => SkyDeny.Policy });
+            int refusal = session.ZeroReason;
+            bool notWritten = !progress.Started;
+            if (newMarker && _held == 0 && (notWritten || refusal > 0 && session.Current))
+            {
+                _uncertain = false;
+                Complete();
+                ct.ThrowIfCancellationRequested();
+                check();
+                if (notWritten) throw InputFailure(CodexIssue.InputNotSent);
+                if (refusal is 2 or 8) throw InputFailure(CodexIssue.InputTarget);
+                if (refusal is 1 or 9) NoFrame();
+                throw new SkyRefusal(refusal switch { 1 or 9 => SkyDeny.Stale, 3 => SkyDeny.Mode, 4 => SkyDeny.Cursor,
+                    5 => SkyDeny.Position, 6 => SkyDeny.Hold, _ => SkyDeny.Policy });
+            }
+            ct.ThrowIfCancellationRequested();
+            throw InputFailure(result.Error == "INPUT_RETIRED" ? CodexIssue.InputRetired : CodexIssue.InputUnconfirmed);
         }
-        if (report.Statuses.Any(s => s != "succeeded") || report.Dispatched != cost || binding != _binding) throw SkyReceipt.Invalid();
+        ct.ThrowIfCancellationRequested(); check();
+        if (report.Statuses.Any(s => s != "succeeded") || report.Dispatched != cost || binding != _binding) throw InputFailure(CodexIssue.InputUnconfirmed);
         _held = report.Held; _floor = report.Ticks; _uncertain = false;
         await EvidenceAsync(ct);
         if ((dx | dy) != 0 && !CameraFeedback.Consistent(before, _publishedLuma, dx, dy))

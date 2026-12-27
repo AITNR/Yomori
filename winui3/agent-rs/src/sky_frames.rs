@@ -49,6 +49,9 @@ impl LiveFrames {
         self.idle = false;
         self.reopened = false;
     }
+    pub(super) fn same_generation(&self) -> bool {
+        self.confirmed_generation == Some(selection::foreground_generation())
+    }
     pub(super) fn sampled(&self) -> bool {
         self.sample.is_some()
     }

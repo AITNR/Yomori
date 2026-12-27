@@ -278,6 +278,17 @@ public sealed partial class MainWindow
         ToolTipService.SetToolTip(DriveCommand, _external == null ? null : "外部 Agent · " + target?.Label + " · " + _externalText);
         DriveSend.Visibility = _external == null && (!running || control!.LocalConsole) ? Visibility.Visible : Visibility.Collapsed;
         DriveSend.IsEnabled = CanSendDrive;
+        if (!waiting && !DriveSession.InputUncertain && _driveResult?.Contains(FreeRdpChannelInput.UncertainMessage, StringComparison.Ordinal) == true)
+        {
+            _driveHint = _driveResult = null;
+            _driveText = "已核实原副会话注销，请重新选择目标。";
+        }
+        if (!waiting && DriveSession.Blocked)
+        {
+            _driveHint = "请重启 Yomori";
+            _driveResult = "上一次采集或收发器清理未确认，请重启 Yomori。" +
+                (DriveSession.InputUncertain ? FreeRdpChannelInput.UncertainMessage : "");
+        }
         bool error = _driveResult?.StartsWith("[SKY-", StringComparison.Ordinal) == true;
         DriveProgress.Visibility = waiting || error || _driveHint != null || _external != null || target == null || Environment.TickCount64 < _notSentUntil ? Visibility.Visible : Visibility.Collapsed;
         DriveProgress.Text = _driveStopping ? "停止中" : paused ? "已暂停" : control?.WaitingForFrame == true ? "等待新帧" : control?.PreparingMic == true ? "开麦核验中" : recording ? $"开麦 {control!.Voice.Remaining}s" :
@@ -413,6 +424,14 @@ public sealed partial class MainWindow
             DriveMessage("目标已变化或引用过期，请重新选择。未切换其他通道。");
             return;
         }
+        if (!DriveSession.RefreshRecovery())
+        {
+            _driveHint = "需核对上次输入";
+            _driveResult = FreeRdpChannelInput.UncertainMessage;
+            DriveMessage(_driveResult);
+            FinishExternal("failed");
+            return;
+        }
         int generation = ++_driveGeneration;
         int initialDraft = _draftVersion;
         var page = ContentFrame.Content;
@@ -510,11 +529,12 @@ public sealed partial class MainWindow
             FailureLog.Write("sky.header-drive", correlation: DriveSession.StopTrace.Id, code: (int)issue, level: FailureLog.Level.Warning);
             if (Current())
             {
-                _driveResult = DriveSession.InputUncertain ? FreeRdpChannelInput.UncertainMessage :
-                    $"[SKY-{(int)issue}] " + (issue is CodexIssue.Cancelled or CodexIssue.Target && DriveSession.StopTrace.Message is { } message ? message :
+                _driveResult = $"[SKY-{(int)issue}] " + (issue is CodexIssue.Cancelled or CodexIssue.Target && DriveSession.StopTrace.Message is { } message ? message :
                         error is CodexFailure known ? known.Message :
                         _driveControl?.VoiceFailure == true ? "麦克风不可用或权限被拒绝，请检查录音设备。" :
                         error is TimeoutException ? "暂停或等待已超时，请重新开始。" : "操作中止，请检查账号、窗口和连接。");
+                if (DriveSession.InputUncertain && !_driveResult.Contains(FreeRdpChannelInput.UncertainMessage, StringComparison.Ordinal))
+                    _driveResult += " " + FreeRdpChannelInput.UncertainMessage;
                 Report(_driveResult);
             }
         }

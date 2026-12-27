@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using System.Text;
 using Yomori.Models;
 
@@ -18,58 +17,73 @@ internal sealed class FreeRdpChannelInput
     internal static bool HasPending => File.Exists(Marker);
     internal const string UncertainMessage = "上次输入结果未确认。请人工检查并注销原副会话，再重新选窗预览；仅断开或重连无效。";
 
-    // Non-reusable recovery marker; never stores a credential, grant, window handle or command.
-    private static string Tag(string nonce, long session) => Convert.ToHexString(SHA256.HashData(
-        Encoding.UTF8.GetBytes(nonce + ":" + session.ToString(System.Globalization.CultureInfo.InvariantCulture))));
-
+    private static readonly object MarkerGate = new();
     internal static bool CheckRecovery()
     {
-        if (!HasPending) return true;
-        CodexObservationGuard.Target? pending = null;
-        try
+        lock (MarkerGate)
         {
-            if (new FileInfo(Marker).Length != 96) return false;
-            string data = File.ReadAllText(Marker);
-            if (data.Length != 96 || !data.All(char.IsAsciiHexDigit)) return false;
-            var sessions = RdpSessionService.EnumerateSessions(out var complete);
-            var original = sessions.FirstOrDefault(s => Tag(data[..32], s.Id) == data[32..]);
-            if (original != null)
+            if (!HasPending) return true;
+            CodexObservationGuard.Target? pending = null;
+            try
             {
-                if (original.Id is > 0 and <= int.MaxValue && !string.IsNullOrWhiteSpace(original.UserName))
-                    pending = new("", original.UserName, (int)original.Id);
+                if (new FileInfo(Marker).Length != 96) return false;
+                var data = File.ReadAllText(Marker);
+                if (!SkyPendingMarker.Valid(data)) return false;
+                var sessions = RdpSessionService.EnumerateSessions(out var complete);
+                var original = sessions.FirstOrDefault(s => SkyPendingMarker.Matches(data, s.Id));
+                if (original != null)
+                {
+                    if (original.Id is > 0 and <= int.MaxValue && !string.IsNullOrWhiteSpace(original.UserName))
+                        pending = new("", original.UserName, (int)original.Id);
+                    return false;
+                }
+                if (!SkyPendingMarker.CanRecover(data, complete, sessions.Select(s => s.Id).ToArray())) return false;
+                bool retired = SkyPendingMarker.Retire(Marker, data) && !HasPending;
+                FailureLog.Write("sky.pending-recovery", code: retired ? 1 : 0, localOnly: true,
+                    level: retired ? FailureLog.Level.Info : FailureLog.Level.Warning);
+                return retired;
+            }
+            catch (Exception ex)
+            {
+                FailureLog.Write("sky.pending-check", code: ex.HResult, level: FailureLog.Level.Warning);
                 return false;
             }
-            if (!complete || sessions.Count == 0) return false;
-            File.Delete(Marker);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            FailureLog.Write("sky.pending-check", code: ex.HResult, level: FailureLog.Level.Warning);
-            return false;
-        }
-        finally
-        {
-            if (HasPending) CodexObservationGuard.RestoreUnconfirmed(pending);
+            finally
+            {
+                if (HasPending) CodexObservationGuard.RestoreUnconfirmed(pending);
+            }
         }
     }
 
-    private void Reserve() => Reserve(_target.WindowsSession);
-    internal static void CompleteMarker() => File.Delete(Marker);
-    internal static void Reserve(int windowsSession)
+    private string? _probeMarker;
+    private void Reserve() => _probeMarker = Reserve(_target.WindowsSession);
+    private void FinishProbe()
     {
-        var nonce = Guid.NewGuid().ToString("N");
-        var temporary = Marker + "." + nonce;
-        try
+        if (_probeMarker == null || !CompleteMarker(_probeMarker)) throw SkyReceipt.Invalid();
+        _probeMarker = null;
+    }
+    internal static bool CompleteMarker(string expected)
+    {
+        lock (MarkerGate) return SkyPendingMarker.Retire(Marker, expected) && !HasPending;
+    }
+    internal static string Reserve(int windowsSession)
+    {
+        lock (MarkerGate)
         {
-            using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            string data = SkyPendingMarker.Create(windowsSession);
+            var temporary = Marker + "." + data[..32];
+            try
             {
-                file.Write(Encoding.ASCII.GetBytes(nonce + Tag(nonce, windowsSession)));
-                file.Flush(flushToDisk: true);
+                using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    file.Write(Encoding.ASCII.GetBytes(data));
+                    file.Flush(flushToDisk: true);
+                }
+                File.Move(temporary, Marker);
+                return data;
             }
-            File.Move(temporary, Marker);
+            finally { if (File.Exists(temporary)) File.Delete(temporary); }
         }
-        finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
 
     internal FreeRdpChannelInput(WindowGpuCapture slot, CodexObservationGuard grant, CodexFrame frame, SkyReceipt initial)
@@ -168,15 +182,15 @@ internal sealed class FreeRdpChannelInput
                 });
                 if (!accepted) throw SkyReceipt.Invalid();
             }
-            finally { if (!attempted) File.Delete(Marker); }
+            finally { if (!attempted) FinishProbe(); }
         }
         Verify();
         if (HasPending || !client.BeginProbe(this, _desktop)) throw SkyReceipt.Invalid();
         try
         {
             if (requested is SkyStep action)
-                await _run.DriveOnceAsync(action, Inspect, Submit, () => File.Delete(Marker), status, stop);
-            else await _run.RunAsync(single, Inspect, Submit, () => File.Delete(Marker), status, stop);
+                await _run.DriveOnceAsync(action, Inspect, Submit, FinishProbe, status, stop);
+            else await _run.RunAsync(single, Inspect, Submit, FinishProbe, status, stop);
         }
         finally { client.EndProbe(this); }
     }

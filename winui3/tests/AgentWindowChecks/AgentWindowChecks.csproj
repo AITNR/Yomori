@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="..\..\src\Yomori.App\Services\SkySampleGate.cs" Link="Production\SkySampleGate.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentProtocol.cs" Link="Production\AgentProtocol.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\TaskStallGuard.cs" Link="Production\TaskStallGuard.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentSessionServer.cs" Link="Production\AgentSessionServer.cs" />

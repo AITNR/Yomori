@@ -480,9 +480,15 @@ YomoriAgent_<账户名>_<通道 id>
 
 新主控仅在 `window_input_capabilities` 原样回显 `unified_input_v1` 后使用新执行器。直连 MCP 和 Skydive 普通目标共享 `winui3/shared/input_commands.rs` 的规范化动作以及副会话内的计划与派发。公开 MCP 参数见 [window-mcp.md](window-mcp.md)，不向调用方暴露控制令牌。
 
-- `input_open_v1` 以主控随机生成的控制者标识 `key`、来源和范围 `button`（window/desktop/sky/sky-desktop）、短期窗口引用或私有 GPU 来源 `text` 绑定当前代理。直接桌面请求没有窗口引用，执行前仍须核实单屏和合格前台。`input_pulse_v1` 每秒续期，5 秒无有效续期、断线、目标失效、超过保持时限或收到 `input_end_v1` 都释放自有输入。停止和续期不进入普通取帧队列。旧控制者不能结束新控制会话。结束回执丢失时只允许 `input_idle_v1` 在原连接复核无持有状态；不重放动作。F9 鼠标尚未松开时不接受自动化申请。
+- `input_open_v1` 以主控随机生成的控制者标识 `key`、来源和范围 `button`（window/desktop；监督输入为 sky-r1/sky-desktop-r1，旧主控为 sky/sky-desktop）、短期窗口引用或私有 GPU 来源 `text` 绑定当前代理。直接桌面请求没有窗口引用，执行前仍须核实单屏和合格前台。`input_pulse_v1` 每秒续期，5 秒无有效续期、断线、目标失效、超过保持时限或收到 `input_end_v1` 都释放自有输入。停止和续期不进入普通取帧队列。旧控制者不能结束新控制会话。结束回执丢失时只允许 `input_idle_v1` 在原连接复核无持有状态；不重放动作。F9 鼠标尚未松开时不接受自动化申请。
 - `input_batch_v1` 的 `delta` 为从 1 开始的组序号，`text` 为有序命令数组。Skydive 另带已发布的 `button` 窗口绑定、视频宽高、原图宽高 `endX/endY`、模式及剩余预算。按组预检后在独立工作线程投递；同一时刻只接受一组。只有已授权的 Skydive 控制者可跨组持键，最长 6 秒，MCP 要求组内配平。`release` 只作用于本控制者，按反序清理。按住超时不靠下一次模型消息触发。
 - 回执含 `serial/statuses/dispatched/held/ticks/first_us/elapsed_us`。`ticks` 单位为 QPC 100ns，后续视频必须是同源、严格更晚的帧；持键期间不冒充最终释放。每轮普通 Skydive 60 次实际动作、90 秒。专用挑战窗仍为原五步，保持独立测试边界。普通 MCP 指令结果不等于目标应用已采纳。
+
+### Skydive 派发与预检拒绝 `sky-receipt-v1`
+
+新主控在预检时要求 `window_input_capabilities` 原样回显 `sky-receipt-v1`，缺失即提示更新、重连；只在显式 r1 授权下解析零投递回执。输入准备期间，普通读与临时复采都等待，完整输入请求刷新到同一连接后即可开始常驻读，不必等动作完成。写出不代表执行；中途断线、半写、超过预算不重放。
+
+`sky_zero_v1:<serial>:<reason>` 只能由当前所有者的下一批在代理预检拒绝且没有在途作业或遗留按键时返回。外层 `ok=true` 表示收到了结构化结果，绝不表示操作成功。按请求 ID、连接代次、序号和单个原因数字核对；1 是同目标画面过期，2 是来源失效，3–7 为模式、光标、位置、时长、策略，8 为前台或其他目标校验失败，9 为同一有效控制者的未执行批次排队超时（消耗该序号）。只有证明未写出或有效零投递回执，才能清理此批新建的标记；来源或目标失效仍要停止。`agent_input_reject` 另用 9/10/11 区分排队超时、授权或未分类拒绝、运行中断。`sky.input-preflight`、`sky.input-failure` 只记关联编号及数值。SKY-551 至 555 依次为目标失效、授权失效、投递未确认、释放未确认、未写出。
 
 ## 旧主控监督输入扩展 `sky_control_v3`（仅内部兼容）
 

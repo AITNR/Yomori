@@ -4,6 +4,72 @@ using Yomori.Services;
 internal static class UnifiedInputChecks
 {
     private static void Require(bool condition) { if (!condition) throw new InvalidOperationException("Unified input contract"); }
+    private sealed class InterruptedWrite : MemoryStream
+    {
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken token = default)
+        {
+            Write(buffer.Span[..1]);
+            return ValueTask.FromException(new IOException("partial fixture"));
+        }
+    }
+    private static async Task DispatchOrderAsync(AgentSessionServer server, FakeAgent agent, string generation, int epoch, CancellationToken ct)
+    {
+        var gate = new SkySampleGate();
+        using var failedStream = new InterruptedWrite();
+        var writer = new AgentFrameWriter(failedStream);
+        bool aborted = false;
+        var partial = new AgentWriteProgress(() => throw new Exception("partial write signalled success"));
+        var dummy = new McpCallFrame { Op = "input_batch_v1", Id = "000000000001" };
+        Require(!await writer.WriteAsync(dummy, () => false, () => aborted = true, ct, partial));
+        Require(!partial.Started && !aborted);
+        try { await writer.WriteAsync(dummy, () => true, () => aborted = true, ct, partial); throw new Exception("partial write accepted"); }
+        catch (IOException) { Require(aborted && partial.Started && !partial.Flushed); }
+
+        var sky = new UnifiedInputSession(server, generation, epoch, "sky-desktop", "fixture", ct);
+        var opening = sky.OpenAsync();
+        var cap = agent.Expect("window_input_capabilities");
+        agent.Reply(cap, true, cap.Text);
+        var open = agent.Expect("input_open_v1");
+        Require(open.Button == "sky-desktop-r1");
+        agent.Reply(open, true, "unified_input_v1");
+        Require(await opening);
+        for (int i = 0; i < 5; i++) (await gate.ReadAsync(ct)).Dispose();
+        using var sixth = await gate.ReadAsync(ct);
+        var dispatch = gate.DispatchAsync(ct);
+        var evidenceRead = gate.ReadAsync(ct);
+        sixth.Dispose();
+        using var turn = await dispatch.WaitAsync(TimeSpan.FromSeconds(2), ct);
+        Require(!evidenceRead.IsCompleted);
+        var progress = new AgentWriteProgress(turn.Dispose);
+        var pending = sky.ExecuteAsync("[]", 1, "fixture", progress: progress);
+        var input = agent.Expect("input_batch_v1");
+        Require(input.Delta == 1 && input.Key == open.Key);
+        using (await evidenceRead.WaitAsync(TimeSpan.FromSeconds(2), ct))
+        {
+            Require(progress.Flushed && !pending.IsCompleted);
+            var video = server.CaptureGpuAsync(new McpCallFrame { Op = "gpu_v2_png", Key = "fixture", Text = "slot",
+                ProcessExe = "fixture.exe", Button = "sky-frame-v1", X = 2 }, generation, ct, epoch, drainObservation: true);
+            var read = agent.Expect("gpu_v2_png");
+            agent.Reply(input, true, "sky_zero_v1:1:1");
+            agent.Reply(read, true, "sky_frame_idle_v1");
+            Require((await video).Reply.Data == "sky_frame_idle_v1");
+        }
+        Require((await pending).Error == "INPUT_NOT_DISPATCHED" && sky.ZeroReason == 1);
+        using var next = await gate.DispatchAsync(ct);
+        var invalid = sky.ExecuteAsync("[]", 1, "fixture", progress: new AgentWriteProgress(next.Dispose));
+        var second = agent.Expect("input_batch_v1");
+        Require(second.Delta == 2);
+        agent.Reply(second, true, "sky_zero_v1:1:1");
+        Require((await invalid).Error == "INPUT_UNKNOWN" && sky.ZeroReason == 0);
+        Require(UnifiedInputSession.ParseZero(new McpReplyFrame { Id = input.Id, Ok = true, Data = "sky_zero_v1:1:9" }, input.Id, 1) == 9);
+        Require(UnifiedInputSession.ParseZero(new McpReplyFrame { Id = input.Id, Ok = true, Data = "sky_zero_v1:1:10" }, input.Id, 1) == 0);
+        var bad = new McpReplyFrame { Id = input.Id, Ok = true, Data = "sky_zero_v1:1:1", DeliveryUncertain = true };
+        Require(UnifiedInputSession.ParseZero(bad, input.Id, 1) == 0);
+        var ending = sky.EndAsync();
+        agent.Reply(agent.Expect("input_end_v1"), true, "released");
+        Require(await ending);
+        Console.WriteLine("PASS Skydive dispatch TCP: sixth sample, flush before read, no receipt deadlock, partial write and serial fence");
+    }
     internal static async Task RunAsync(AgentSessionServer server, FakeAgent agent, string generation, int epoch, CancellationToken ct)
     {
         using var schema = JsonDocument.Parse(McpInputBatch.Schema());
@@ -52,5 +118,6 @@ internal static class UnifiedInputChecks
         var verified = UnifiedInputSession.VerifyIdleAsync(server, generation, epoch);
         agent.Reply(agent.Expect("input_idle_v1"), true, "idle"); Require(await verified);
         Console.WriteLine("PASS unified input: canonical array, duplicate fences, ordered TCP batch and release");
+        await DispatchOrderAsync(server, agent, generation, epoch, ct);
     }
 }

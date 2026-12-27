@@ -17,7 +17,8 @@ internal enum CodexIssue
     ResponseBody = 530, ResponseShape = 531, ExplicitDenial = 532,
     EngineModel = 535, EngineEffort = 536, Signaling = 542, VideoEncoding = 543,
     PreviewFrame = 544, BeforeSignal = 545, FirstVideo = 546, VideoIdle = 547,
-    CaptureSource = 548, CaptureCopy = 549, InputEvidence = 550
+    CaptureSource = 548, CaptureCopy = 549, InputEvidence = 550,
+    InputTarget = 551, InputRetired = 552, InputUnconfirmed = 553, InputRelease = 554, InputNotSent = 555
 }
 
 internal sealed class CodexFailure(string message, CodexIssue? issue = null) : Exception(message)

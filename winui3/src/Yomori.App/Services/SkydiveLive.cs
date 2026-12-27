@@ -375,7 +375,6 @@ internal static class SkydiveLive
                             encoder = IntPtr.Zero;
                             requestKeyframe = false;
                         }
-                        long started = Environment.TickCount64;
                         int size = 0;
                         void EncodeTexture(IntPtr texture, long stamp)
                         {
@@ -383,9 +382,14 @@ internal static class SkydiveLive
                             SkydiveEncoding.Check(hr, encodeStage, size, buffer.Length, width, height);
                         }
                         var stage = count == 0 ? CodexIssue.FirstVideo : CodexIssue.VideoIdle;
-                        using var sample = drive.Bound?.TrySample();
-                        bool adaptive = sample != null && !reopen;
-                        bool urgent = adaptive && (count < 2 || drive.Control.WantFastFrame());
+                        using var sample = drive.Bound == null ? null : await drive.Bound.ReadAsync(token);
+                        token.ThrowIfCancellationRequested();
+                        check();
+                        long started = Environment.TickCount64;
+                        bool safe = drive.Bound?.CanSample == true;
+                        if (!safe) reopen = false;
+                        bool adaptive = safe && !reopen;
+                        bool urgent = adaptive && (sample!.Urgent || count < 2 || drive.Control.WantFastFrame());
                         var received = await Task.Run(() => capture.ReadVideoAsync(slot, EncodeTexture, reopen, stage, token, adaptive, urgent), token);
                         token.ThrowIfCancellationRequested();
                         check();
@@ -393,12 +397,12 @@ internal static class SkydiveLive
                         if (received is not long stamp)
                         {
                             if (drive.Bound == null) throw SkyReceipt.Invalid();
+                            reopen = frames.OnIdle(Environment.TickCount64, safe && drive.Bound.CanSample);
                             drive.Control.WaitForFrame();
                             drive.Bound.NoFrame();
                             RetireEarlierCommands();
-                            if (frames.IdleCount == 0) await requireAccount(token);
+                            if (frames.IdleCount == 1) await requireAccount(token);
                             check();
-                            reopen = frames.OnIdle(Environment.TickCount64, sample != null);
                             if (count == 0 && !reopen) throw SkyFramePolicy.Failure(CodexIssue.FirstVideo);
                             if (frames.IdleCount == 1) status("等待画面更新，操作已暂停，麦克风已关闭。");
                             // This acknowledgement proves only that the original capture worker is alive.
@@ -444,7 +448,6 @@ internal static class SkydiveLive
                         sample?.Dispose(); // let a queued dispatch revalidate before the next read
                         long delay = 100 - (Environment.TickCount64 - started);
                         if (delay > 0) await Task.Delay((int)delay, token);
-                        else if (sample != null) await Task.Yield();
                     }
                     async Task VideoLoop()
                     {
