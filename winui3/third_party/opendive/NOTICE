@@ -1,0 +1,8 @@
+MARYCOMPLEX/OpenDive @ a5ab2084ee5e2ef029bcac5bb662a683be9431a6
+Copyright (c) 2026 MARYCOMPLEX. MIT; see LICENSE.
+Ported src/net/rtc.rs, src/net/signaling.rs (bootstrap), src/input/protocol.rs,
+src/media/capture.rs (H.264 splitting) and adapted src/core/session.rs and
+src/input/executor.rs (bounded IPC, host credentials and verified remote input).
+No upstream account pool, recording or direct controller desktop injection.
+SkydiveRTC.dll is an external dependency of the installed Codex desktop app;
+it is not covered by this notice and is not included in this distribution.
