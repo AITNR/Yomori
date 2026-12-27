@@ -91,6 +91,7 @@ public sealed class RdpChannelSession
     private readonly int _externalLogLineLimit = MaxExternalLogLines;
     private bool _staleReported;
     private bool _awaitingLogged;
+    internal System.IDisposable? InputOwner { get; set; }
     private bool _completionReported;
     private DateTimeOffset? _statusGapSince;
     private readonly FailureLog.RepeatedStatus _invalidChannelEvents = new("dispatch.invalid-channel-events");
@@ -477,6 +478,8 @@ public sealed class RdpChannelSession
     {
         if (_completionReported) return;
         _completionReported = true;
+        InputOwner?.Dispose();
+        InputOwner = null;
         var commandId = CommandId;
         CommandId = null;
         ResetStopTracking();

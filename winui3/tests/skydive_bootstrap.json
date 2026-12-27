@@ -1,0 +1,79 @@
+{
+  "session": {
+    "type": "skydive",
+    "model": "sd-fast",
+    "frame_telemetry": true,
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "private-sentinel"
+          }
+        ]
+      }
+    ],
+    "computer": {
+      "platform": "windows",
+      "inspect": true,
+      "reasoning_effort": "low",
+      "command_extensions": [
+        "confirm",
+        "annotations.clear"
+      ],
+      "previews": [
+        "label_text"
+      ],
+      "keyboard": {
+        "keys": [
+          "alt",
+          "backspace",
+          "ctrl",
+          "delete",
+          "down",
+          "end",
+          "enter",
+          "escape",
+          "home",
+          "left",
+          "pagedown",
+          "pageup",
+          "right",
+          "shift",
+          "space",
+          "tab",
+          "up",
+          "win"
+        ]
+      },
+      "drawing": {
+        "supported": [
+          "canvas",
+          "ink",
+          "box",
+          "fill",
+          "rect",
+          "line",
+          "platter",
+          "circle",
+          "arc",
+          "polyline",
+          "label"
+        ]
+      },
+      "timing": {
+        "sleep_mode": "elapsed_credit",
+        "client_monotonic": true,
+        "client_action_freshness": true
+      }
+    }
+  },
+  "transport": {
+    "type": "webrtc",
+    "dcid": 0,
+    "sdp": "offer",
+    "instant_connect": true
+  }
+}
