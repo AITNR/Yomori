@@ -89,6 +89,8 @@
   <ItemGroup>
     <EmbeddedResource Include="Presets\launch_presets.json"
                       LogicalName="Yomori.Presets.launch_presets.json" />
+    <AssemblyMetadata Include="SkydivePeerHash" Value="$(YOMORI_SKY_PEER_SHA256)" />
+    <AssemblyMetadata Include="SkydiveNativeHash" Value="$(YOMORI_SKY_NATIVE_SHA256)" />
     <AssemblyMetadata Include="YomoriAdaptationPublicKey" Value="$(YomoriAdaptationPublicKey)"
                       Condition="'$(YomoriAdaptationPublicKey)' != ''" />
   </ItemGroup>

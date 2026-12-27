@@ -627,7 +627,7 @@ fn round_div_i64(numerator: i64, denominator: i64) -> i32 {
     }
 }
 
-fn distribute_relative_steps(dx: i32, dy: i32, steps: usize) -> Vec<(i32, i32)> {
+pub(crate) fn distribute_relative_steps(dx: i32, dy: i32, steps: usize) -> Vec<(i32, i32)> {
     let total = steps.max(1);
     let den = total as i64;
     let mut result = Vec::with_capacity(total);
@@ -1022,6 +1022,11 @@ pub(crate) fn send_button(button: WindowButton, up: bool) -> Result<(), InputSen
 }
 
 pub(crate) enum WindowPointer { Move, Down(WindowButton), Wheel(i32) }
+
+pub(crate) fn window_relative(dx: i32, dy: i32) -> Result<(), String> {
+    if dx.unsigned_abs().max(dy.unsigned_abs()) > 24 { return Err("SKY_DELTA".into()); }
+    send_window_inputs(&[mouse_in(dx, dy, 0, MOUSE_MOVE)])
+}
 
 pub(crate) fn window_pointer(x: i32, y: i32, action: WindowPointer) -> Result<(), String> {
     let (left, top, width, height) = get_bounds()?;

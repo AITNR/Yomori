@@ -3,7 +3,11 @@ use super::*;
 use crate::gpu_direct_capture::{active_adapter, export_frame};
 use crate::wgc_capture::export::{valid_slot, WindowSource};
 
+#[path = "sky_scope.rs"]
+mod sky_scope;
+
 pub(super) struct GpuWindow {
+    scope: Option<sky_scope::Scope>,
     target: BoundWindow,
     token: String,
     pinned: Option<i64>,
@@ -11,6 +15,7 @@ pub(super) struct GpuWindow {
     last_use: Instant,
     pending: Option<Pending>,
     observe: bool,
+    sky_frame: Option<(i64, u64, Instant)>,
 }
 
 struct Pending {
@@ -57,6 +62,7 @@ impl WindowFrames {
                 else { self.gpu.as_mut() }.ok_or("窗口已失效")?;
             let pending = gpu.pending.as_ref().ok_or("没有待确认的窗口帧")?;
             if pending.name != call.text || pending.ticks.to_string() != call.key || pending.epoch != epoch
+                || (gpu.scope.is_some() && leased && pending.fence.is_none())
                 || pending.fence != self.input_fence || pending.fence.is_some_and(|(_, floor)| pending.ticks <= floor)
                 || (pending.fence.is_some() && self.input_gpu.as_ref() != Some(&gpu.token))
                 || (leased && pending.owner != self.input_source) || pending.began.elapsed() >= Duration::from_secs(5)
@@ -68,8 +74,12 @@ impl WindowFrames {
             let pending = gpu.pending.take().ok_or("窗口帧已确认")?;
             target.verify()?;
             let (_, _, crop) = target.window.geometry()?;
-            let (width, height) = (crop[2] as i32, crop[3] as i32);
+            if let Some(scope) = gpu.scope { scope.verify(&target)?; }
+            let (width, height) = gpu.scope.and_then(|s| s.monitor).map_or((crop[2] as i32, crop[3] as i32), |(_, w, h)| (w as i32, h as i32));
             let (token, seq) = self.record_bound(&target);
+            self.sky_confirmation = pending.fence.map(|release| SkyConfirmation {
+                lease: pending.lease, frame: seq, release, ticks: pending.ticks,
+            });
             self.latest_input = Some((target, pending.began));
             self.input_source = pending.owner;
             self.input_gpu = Some(input_gpu);
@@ -171,8 +181,8 @@ impl WindowFrames {
                     if independent && state.as_ref().is_some_and(|g| g.last_use.elapsed() < Duration::from_secs(3)) {
                         return Err("独立采集器正在使用其他窗口或显卡".into());
                     }
-                    *state = Some(GpuWindow { target, pinned, token: secret::base64_encode(&secret::random_bytes(24)),
-                        source: None, last_use: began, pending: None, observe: false });
+                    *state = Some(GpuWindow { scope: None, target, pinned, token: secret::base64_encode(&secret::random_bytes(24)),
+                        source: None, last_use: began, pending: None, observe: false, sky_frame: None });
                 }
                 binding = state.as_ref().map(|g| g.token.clone());
                 (crop[2] as i32, crop[3] as i32)
@@ -280,6 +290,8 @@ fn desktop_snapshot_reply(call: &desktop::CallParams, width: i32, height: i32, f
 
 #[path = "window_gpu_v2.rs"]
 mod v2;
+#[path = "sky_probe.rs"]
+mod sky_probe;
 pub(super) fn parse_adapter(value: &str) -> Result<i64, String> {
     value.parse::<i64>().ok().filter(|v| *v != 0 && v.to_string() == value)
         .ok_or_else(|| "需要明确指定硬件适配器 LUID".into())
