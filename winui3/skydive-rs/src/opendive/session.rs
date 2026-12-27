@@ -712,6 +712,22 @@ mod tests {
         );
     }
     #[test]
+    fn label_only_preview_preserves_ink_drawing_and_extensions() {
+        for prompt in ["", "test"] {
+            let request = signaling::build_bootstrap_payload(prompt, "offer", "sd-fast", "low");
+            let computer = &request["session"]["computer"];
+            assert_eq!(computer["previews"], json!(["label_text"]));
+            assert_eq!(
+                computer["command_extensions"],
+                json!(["confirm", "annotations.clear"])
+            );
+            let drawing = computer["drawing"]["supported"].as_array().unwrap();
+            assert_eq!(drawing.len(), 11);
+            assert!(drawing.iter().any(|entry| entry == "ink"));
+        }
+    }
+
+    #[test]
     fn upstream_bootstrap_contract() {
         let mut fixture: Value =
             serde_json::from_str(include_str!("../../../tests/skydive_bootstrap.json")).unwrap();

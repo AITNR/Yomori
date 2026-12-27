@@ -28,7 +28,7 @@ pub fn build_bootstrap_payload(
                 "inspect": true,
                 "reasoning_effort": reasoning,
                 "command_extensions": ["confirm", "annotations.clear"],
-                "previews": ["label_text", "ink"],
+                "previews": ["label_text"],
                 "keyboard": {
                     "keys": [
                         "alt", "backspace", "ctrl", "delete", "down", "end",
