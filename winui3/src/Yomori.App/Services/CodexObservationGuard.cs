@@ -38,6 +38,23 @@ internal sealed class CodexObservationGuard : IDisposable
     private static object Gate => ChannelControlCoordinator.Gate;
     private static readonly HashSet<Writer> Writers = new();
     private static CodexObservationGuard? _reading;
+    private static readonly HashSet<Target> Quarantined = new();
+    internal static void Quarantine(Target target) { lock (Gate) Quarantined.Add(target); }
+    internal static bool NeedsIdleProof(Target target) { lock (Gate) return Quarantined.Contains(target); }
+    internal static void VerifiedIdle(Target target) { lock (Gate) Quarantined.Remove(target); }
+    internal static bool StopAutomation(Target? target = null)
+    {
+        lock (Gate)
+        {
+            bool found = false;
+            foreach (var writer in Writers)
+                if (writer.Owner == ChannelControlCoordinator.Owner.Mcp && writer.Targets.Length > 0 &&
+                    (target == null || writer.Targets.Any(target.Value.Matches))) { writer.Revoke(); found = true; }
+            if (_reading is { _controlling: true } reader && (target == null || reader._target.Matches(target.Value)))
+            { reader.Revoke(); found = true; }
+            return found;
+        }
+    }
     private static Target? _unconfirmed;
     private static bool _unknownLocal;
     internal static void RestoreUnconfirmed(Target? pending)
@@ -48,7 +65,7 @@ internal sealed class CodexObservationGuard : IDisposable
             _unknownLocal = pending == null;
         }
     }
-    private static bool PendingMatches(Target target) => _unconfirmed?.Matches(target) == true ||
+    private static bool PendingMatches(Target target) => Quarantined.Any(target.Matches) || _unconfirmed?.Matches(target) == true ||
         _unknownLocal && (target.LocalAccount.Length != 0 || target.LocalSession > 0);
     internal void HoldUnconfirmed()
     {
@@ -63,7 +80,7 @@ internal sealed class CodexObservationGuard : IDisposable
     {
         lock (Gate)
         {
-            if (ChannelControlCoordinator.Locked(_target) || _unknownLocal || _unconfirmed != null || !ReferenceEquals(this, _reading) || Token.IsCancellationRequested || _controlling ||
+            if (ChannelControlCoordinator.Locked(_target) || Quarantined.Any(_target.Matches) || _unknownLocal || _unconfirmed != null || !ReferenceEquals(this, _reading) || Token.IsCancellationRequested || _controlling ||
                 Writers.Any(w => w.Targets.Any(_target.Matches))) return false;
             return _controlling = true;
         }
@@ -71,7 +88,8 @@ internal sealed class CodexObservationGuard : IDisposable
 
     internal static bool InControl(Target target)
     {
-        lock (Gate) return ChannelControlCoordinator.Locked(target) || PendingMatches(target) || _reading is { _controlling: true } r && r._target.Matches(target);
+        lock (Gate) return ChannelControlCoordinator.Locked(target) || PendingMatches(target) ||
+            Writers.Any(w => w.Owner == ChannelControlCoordinator.Owner.Mcp && w.Targets.Any(target.Matches)) || _reading is { _controlling: true } r && r._target.Matches(target);
     }
     private CodexObservationGuard(Target target) => _target = target;
     internal CancellationToken Token => _revoked.Token;
@@ -136,7 +154,6 @@ internal sealed class CodexObservationGuard : IDisposable
                         writer.Targets.Any(other => string.Equals(other.Id, t.Id, StringComparison.OrdinalIgnoreCase))) continue;
                     if (owner == ChannelControlCoordinator.Owner.Manual && writer.Owner == ChannelControlCoordinator.Owner.Relative &&
                         writer.Targets.Any(other => other.Id == t.Id)) continue; // keyboard while F9 owns the mouse
-                    if (manual && writer.Owner == ChannelControlCoordinator.Owner.Mcp) writer.Revoke();
                     denied.Add(t.Id);
                 }
                 if (!denied.Contains(t.Id)) admittedTargets.Add(t);
@@ -145,7 +162,7 @@ internal sealed class CodexObservationGuard : IDisposable
             {
                 if (reader._controlling)
                     foreach (var t in targets.Where(reader._target.Matches)) denied.Add(t.Id);
-                if (!reader._controlling || manual) reader.Revoke();
+                if (!reader._controlling) reader.Revoke();
             }
             var admitted = new Writer(targets.Where(t => !denied.Contains(t.Id)).ToArray(), denied, owner);
             Writers.Add(admitted);

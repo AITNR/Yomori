@@ -227,42 +227,14 @@ internal static class SkydiveChecks
         pinned.Reset(); Require(!pinned.Stable);
         var mode = new InputModeResolver(policy);
         var scene = SkyPointer.Read("""{"mode":"absolute","client":[0,0,1920,1080],"cursor":[101,201]}""", 1920, 1080);
-        ControlAction Read(string body, int remaining = 5) => SkydiveCommands.Project(new("id", JsonNode.Parse(body)!.AsObject(),
-            Environment.TickCount64), mode, policy, 10, 1280, 720, 1920, 1080, scene, remaining);
-        void Deny(string body, int remaining = 5)
-        {
-            try { Read(body, remaining); } catch (SkyRefusal) { return; }
-            throw new InvalidOperationException("Unverified input");
-        }
-        const string click = """{"type":"click","count":1,"button":"left","modifiers":[],"ms":35,"x":640,"y":360}""";
-        mode.Sample(1, "absolute"); Deny(click);
-        mode.Sample(2, "absolute"); Require(Read(click) is { Kind: "click", X: 960, Y: 540 });
-        const string current = """{"type":"click","count":2,"button":"right","modifiers":[],"ms":35}""";
-        Require(Read(current) is { X:101, Y:201, Cost:2, Gesture.Button:"right" });
-        Deny(current, 1);
-        Require(Read("""{"type":"move","x":{"relative":-4}}""") is { X: 95, Y: 201 });
-        Require(Read("""{"type":"scroll","dx":120,"dy":-60}""") is { Delta:-60, Gesture.WheelX:120 });
-        Require(Read("""{"type":"drag","points":[{"x":200,"y":100},{"x":400,"y":300},{"x":500,"y":200}],"ms":80}""") is
-            { Kind:"drag", X:300, Y:150, EndX:750, EndY:300, Gesture.Path.Length:3 });
-        scene = scene with { Cursor = null, Left = 50 };
-        Deny(current); Deny("""{"type":"move","x":{"relative":-1}}""");
-        Deny("""{"type":"move","x":0,"y":100}"""); Deny("""{"type":"move","x":1280,"y":100}""");
-        Require(Read("""{"type":"move","x":1279,"y":719}""") is { X:1919,Y:1079 });
-        var epoch = mode.Epoch;
-        mode.Sample(3, "relative"); Require(!mode.Stable && epoch != mode.Epoch);
-        mode.Sample(4, "relative"); scene = scene with { Mode = "relative" }; Deny(click);
-        Require(Read("""{"type":"move_relative","dx":20,"dy":10}""") is { X:30, Y:-8 });
-        Deny("""{"type":"move_relative","dx":241,"dy":0}""");
-        mode.Sample(5, "unknown"); Deny(click);
-        mode.Sample(6, "absolute"); Require(!mode.Stable);
-        mode.Sample(7, "absolute"); scene = scene with { Mode = "absolute" };
-        Require(Read("""{"type":"key","keys":["shift","w"],"ms":50}""") is { Key:"shift+w", Hold:50 });
-        Require(Read("""{"type":"hold","keys":["up"],"ms":300}""") is { Key:"up", Hold:300 });
-        foreach (var bad in new[] { """{"type":"hold","keys":["w"]}""", """{"type":"hold","keys":["w"],"ms":301}""",
-            """{"type":"key","keys":["ctrl","v"],"ms":50}""", """{"type":"key","keys":["shift","shift"],"ms":20}""",
-            """{"type":"key","keys":["enter"],"ms":10}""", """{"type":"key","keys":["alt","tab"],"ms":10}""",
-            """{"type":"release"}""", """{"type":"drag","points":[]}""", """{"type":"move","x":0,"y":10}""" }) Deny(bad);
-        mode.Reset(); mode.Sample(8, "absolute"); mode.Sample(9, "absolute"); Require(Read(click).Kind == "click");
+        Require(scene.Contains(0,0) && scene.Contains(1919,1079) && !scene.Contains(1920,1080));
+        mode.Sample(1,"absolute"); Require(!mode.Stable);
+        mode.Sample(2,"absolute"); Require(mode.Stable);
+        var epoch=mode.Epoch;
+        mode.Sample(3,"relative"); Require(!mode.Stable && mode.Epoch != epoch);
+        mode.Sample(4,"relative"); Require(mode.Stable);
+        mode.Sample(5,"unknown"); Require(!mode.Stable);
+        mode.Reset(); mode.Sample(6,"absolute"); mode.Sample(7,"absolute"); Require(mode.Stable);
     }
 
     private static void Commands()
@@ -300,7 +272,7 @@ internal static class SkydiveChecks
         Require(timer.HandleNotice(301, 800, _ => { }, () => { }) && timer.Complete);
         var drag = new SkyCommandGroup(2, 2, [Cmd("d", new { type = "drag", points = Array.Empty<int>(), button = "left", ms = 80 }),
             Cmd("m", new { type = "move", x = 12, y = 13 }) with { Received = 1 }, Cmd("r", new { type = "release", button = "left" })]);
-        Require(drag.Gesture() is { Span: 3, Received: 1 }); drag.Succeed(1, 500, 3); Require(drag.Complete);
+        Require(drag.Actions().Length == 3 && drag.Actions().Min(x => x.Received) == 1); drag.Succeed(1, 500, 3); Require(drag.Complete);
         var interrupted = new SkyCommandGroup(3, 3, [Cmd("1", new { type = "move" }), Cmd("2", new { type = "click" })]);
         interrupted.Deny(SkyDeny.Superseded);
         using var ack = JsonDocument.Parse(interrupted.TakeReceipt());
@@ -355,8 +327,11 @@ internal static class SkydiveChecks
                     if (batch.HandleNotice(now, unix, notes.Add, () => { })) continue;
                     if (batch.Next.Kind != "task.finish")
                     {
-                        var action = SkydiveCommands.Project(batch.Gesture(), resolver, policy, 3 + step, 1280, 720, 1920, 1080, pointer, 5);
-                        sent.Add(action.Kind); // No device or session. The next group must not replay skipped work.
+                        var actions = batch.Actions();
+                        Require(actions.Length > 0 && resolver.Stable && pointer.Contains(0, 0));
+                        sent.AddRange(actions.Select(x => x.Kind));
+                        batch.Succeed(now, unix, actions.Length);
+                        continue;
                     }
                     batch.Succeed(now, unix);
                 }
@@ -404,7 +379,7 @@ internal static class SkydiveChecks
             Require(!round.Active && !round.Expired && !round.Allows(now));
         }
         round.Start();
-        Require(!round.Allows(now));
+        Require(!round.Allows(now) && round.RemainingMs == 90000);
         round.Published(true);
         Require(!round.Allows(now) && round.Allows(++now));
         long previous = now;
@@ -413,7 +388,7 @@ internal static class SkydiveChecks
         round.Published(true);
         Require(!round.Allows(previous) && round.Allows(++now));
         now += 1000;
-        Require(round.Expired && !round.Allows(now));
+        Require(round.Expired && !round.Allows(now) && round.RemainingMs == 0);
         round.End(); now += 300001;
         Require(!round.Active && !round.HasText && !round.Expired);
         round.Start(); round.Published(false);

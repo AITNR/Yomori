@@ -8,7 +8,7 @@ namespace Yomori.Services;
 // Stream order is a fence, not evidence that an input was delivered.
 internal sealed partial class SkydiveCommands
 {
-    internal sealed record Ready(string Id, JsonObject Body, long Received, int Span = 1)
+    internal sealed record Ready(string Id, JsonObject Body, long Received)
     {
         internal string Kind => Body["type"]?.GetValue<string>() switch
         {

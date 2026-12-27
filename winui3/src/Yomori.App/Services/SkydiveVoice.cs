@@ -29,6 +29,7 @@ internal sealed class SkyConsoleRound(Func<long> clock)
     private long _started, _published;
     internal bool Active { get; private set; }
     internal bool Expired => Active && clock() - _started >= 90_000;
+    internal int RemainingMs => Active ? (int)Math.Clamp(90_000 - (clock() - _started), 0L, 90_000L) : 0;
     internal bool HasText { get; private set; }
     internal void Start()
     {

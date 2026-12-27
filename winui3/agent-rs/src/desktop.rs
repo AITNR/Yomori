@@ -1023,6 +1023,13 @@ pub(crate) fn send_button(button: WindowButton, up: bool) -> Result<(), InputSen
 
 pub(crate) enum WindowPointer { Move, Down(WindowButton), Wheel(i32), SkyWheel(i32, bool) }
 
+pub(crate) fn window_character(ch: char) -> Result<(),String> {
+    if ch.is_control() {return Err("INPUT_TEXT".into());}
+    let mut units=[0u16;2];let mut inputs=Vec::with_capacity(4);
+    for &unit in ch.encode_utf16(&mut units).iter(){inputs.push(unicode_in(unit,false));inputs.push(unicode_in(unit,true));}
+    send_window_inputs(&inputs)
+}
+
 pub(crate) fn window_relative(dx: i32, dy: i32) -> Result<(), String> {
     if dx.unsigned_abs().max(dy.unsigned_abs()) > 24 { return Err("SKY_DELTA".into()); }
     send_window_inputs(&[mouse_in(dx, dy, 0, MOUSE_MOVE)])

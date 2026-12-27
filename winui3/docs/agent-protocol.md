@@ -476,9 +476,17 @@ YomoriAgent_<账户名>_<通道 id>
 ```
 `pending` 不是退出确认；代理执行线程在自然完成/停止等检查之后独立核验并裁决。写出后回执丢失仅查询、不盲重发；最终结果只取该序号的 `task_done`。只提醒的旧主控/旧代理继续使用原有协议。
 
-## Skydive 监督输入扩展 `sky_control_v3`
+## 自动化输入 `unified_input_v1`
 
-在同一连接用 `window_input_capabilities` 指定 `text=sky_control_v3`，必须原样返回能力名。旧主控查询 v2 时仍按原格式回复；新主控不将 v3 动作降级为 v2。`gpu_v2_info` 使用 `sky-window-v1` 或 `sky-desktop-v1` 与显式窗口引用，和只读观察、配套窗、普通控制流分开。`gpu_v2_png` 在这里表示复制 GPU 纹理，`gpu_v2_confirm` 才发放最新帧的窗口绑定。`windowInput.controlSource` 仅监督请求附带，必须匹配原 GPU 源；`binding`、`frameSeq`、`leaseId` 各自独立。旧客户端省略此字段。
+新主控仅在 `window_input_capabilities` 原样回显 `unified_input_v1` 后使用新执行器。直连 MCP 和 Skydive 普通目标共享 `winui3/shared/input_commands.rs` 的规范化动作以及副会话内的计划与派发。公开 MCP 参数见 [window-mcp.md](window-mcp.md)，不向调用方暴露控制令牌。
+
+- `input_open_v1` 以主控随机生成的控制者标识 `key`、来源和范围 `button`（window/desktop/sky/sky-desktop）、短期窗口引用或私有 GPU 来源 `text` 绑定当前代理。直接桌面请求没有窗口引用，执行前仍须核实单屏和合格前台。`input_pulse_v1` 每秒续期，5 秒无有效续期、断线、目标失效、超过保持时限或收到 `input_end_v1` 都释放自有输入。停止和续期不进入普通取帧队列。旧控制者不能结束新控制会话。结束回执丢失时只允许 `input_idle_v1` 在原连接复核无持有状态；不重放动作。F9 鼠标尚未松开时不接受自动化申请。
+- `input_batch_v1` 的 `delta` 为从 1 开始的组序号，`text` 为有序命令数组。Skydive 另带已发布的 `button` 窗口绑定、视频宽高、原图宽高 `endX/endY`、模式及剩余预算。按组预检后在独立工作线程投递；同一时刻只接受一组。只有已授权的 Skydive 控制者可跨组持键，最长 6 秒，MCP 要求组内配平。`release` 只作用于本控制者，按反序清理。按住超时不靠下一次模型消息触发。
+- 回执含 `serial/statuses/dispatched/held/ticks/first_us/elapsed_us`。`ticks` 单位为 QPC 100ns，后续视频必须是同源、严格更晚的帧；持键期间不冒充最终释放。每轮普通 Skydive 60 次实际动作、90 秒。专用挑战窗仍为原五步，保持独立测试边界。普通 MCP 指令结果不等于目标应用已采纳。
+
+## 旧主控监督输入扩展 `sky_control_v3`（仅内部兼容）
+
+在同一连接用 `window_input_capabilities` 指定 `text=sky_control_v3`，必须原样返回能力名。旧主控查询 v2 时仍按原格式回复；该版本主控不将 v3 动作降级为 v2。`gpu_v2_info` 使用 `sky-window-v1` 或 `sky-desktop-v1` 与显式窗口引用，和只读观察、配套窗、普通控制流分开。`gpu_v2_png` 在这里表示复制 GPU 纹理，`gpu_v2_confirm` 才发放最新帧的窗口绑定。`windowInput.controlSource` 仅监督请求附带，必须匹配原 GPU 源；`binding`、`frameSeq`、`leaseId` 各自独立。旧客户端省略此字段。
 
 `sky_scene` 的 `text=sky_control_v3` 返回 `{mode,client,cursor}`，不派发。模式为 `absolute`、`relative` 或 `unknown`。客户区四边界相对于已确认的图像源，右、下为开区间；光标只有在绝对模式且命中该客户区时才返回物理像素位置，其他情况为 null。v2 仍只返回模式。单步依次 `acquire` → `sky_step` → 带租约和 `afterInputSequence` 取帧、确认 → `sky_end`。`button` 为 move/click/wheel/key/drag/relative，`text` 为已确认模式。v3 指针动作在 `windowInput.skyGesture` 指定 `button`（left/right/middle）、`count`（1–5，逐击计预算）、`shift`、`wheelX`、`cursor` 和 `path`。仅在需要真实光标时携带 `cursor`，代理派发前再次核对。拖拽 2–12 个点含起止，逐段复查；横纵滚轮分别使用 `wheelX`、`delta` 原始单位（每轴绝对值至多 2880，不再乘 120），不影响 v2 的整格语义。可用白名单按键或 Shift 组合，按住 1–300 ms；相对每轴最多 240，分段上限 24。代理分段复核并本地释放。`sky_end` 只归还已清空且具有释放证据的租约，不作通用续租。监督输入异常清理使用 `sky_abort_v2`，不调用连接级 `window_input_stop`。主控在原连接代次和停止代次下发送原申请 ID（`key`）、显存来源（`text`）及已取得的租约 ID（`button`）。有租约时代理直接核对并释放；若申请回包丢失，清理与申请走同一串行队列，不能越过申请。只接受 `released` 回执，旧请求不得关闭替代租约或独立视频。已尝试的动作仍需后续帧证明，单有清理回执不会解除未决保护。
 

@@ -230,7 +230,7 @@ internal sealed class CodexSessionCoordinator
                 catch (OperationCanceledException) when (control.Paused && !ct.IsCancellationRequested)
                 {
                     FailureLog.Write("sky.paused", code: 0, level: FailureLog.Level.Info, localOnly: true);
-                    if (FreeRdpChannelInput.HasPending || !(bound?.Resumable ?? input!.Resumable) || drive.Confirmed >= 5) throw SkyReceipt.Invalid();
+                    if (FreeRdpChannelInput.HasPending || !(bound?.Resumable ?? input!.Resumable) || input != null && drive.Confirmed >= 5) throw SkyReceipt.Invalid();
                     Check();
                     status(control.LocalConsole ? "已暂停 · 15 秒内可恢复待命，不重发指令" : "已暂停 · 15 秒内可继续，继续时不会自动开麦");
                     await control.WaitForResumeAsync(ct);

@@ -38,6 +38,9 @@ internal sealed partial class WindowGpuCapture : IDisposable
     internal readonly CodexWindow Window;
     private readonly DirectFrameSlot _slot;
     private readonly string _binding;
+    internal string ControlSource => _binding;
+    internal string? ConfirmedBinding => _confirmed?.WindowBinding;
+    internal long VideoTicks => _last;
     private long _last;
     private long _lastReadStarted;
     // The agent retires an idle v2 binding after 35 s. Never renew it by silently selecting another window.
@@ -112,8 +115,8 @@ internal sealed partial class WindowGpuCapture : IDisposable
             {
                 if (!window.Foreground || window.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase))
                     throw SkyReceipt.Invalid();
-                var caps = await QueryAsync(t, new McpCallFrame { Op = "window_input_capabilities", Text = "sky_control_v3" }, ct).ConfigureAwait(false);
-                if (caps.Data != "sky_control_v3") throw new CodexFailure("通道代理不支持安全控制，请更新代理并重新连接。");
+                var caps = await QueryAsync(t, new McpCallFrame { Op = "window_input_capabilities", Text = UnifiedInputSession.Capability }, ct).ConfigureAwait(false);
+                if (caps.Data != UnifiedInputSession.Capability) throw new CodexFailure("通道代理不支持安全控制，请更新代理并重新连接。");
             }
             string access = window.Scope switch
             {

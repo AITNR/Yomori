@@ -49,9 +49,18 @@ internal static class CodexChannelChecks
             using var competing = CodexObservationGuard.BeginMcp(alias);
             using var batch = CodexObservationGuard.BeginWrite(alias, c);
             using var manual = CodexObservationGuard.BeginManual(a);
-            Check(!mcp.Blocked && competing.Blocked && manual.Blocked && mcp.Token.IsCancellationRequested);
+            Check(!mcp.Blocked && competing.Blocked && manual.Blocked && !mcp.Token.IsCancellationRequested);
+            Check(CodexObservationGuard.InControl(alias) && !CodexObservationGuard.InControl(c));
+            Check(CodexObservationGuard.StopAutomation(alias) && mcp.Token.IsCancellationRequested);
+            Check(CodexObservationGuard.InControl(a)); // remains reserved until cleanup
             Check(!batch.Allows("b") && batch.Allows("c"));
         }
+        CodexObservationGuard.Quarantine(a);
+        Check(CodexObservationGuard.NeedsIdleProof(a) && CodexObservationGuard.InControl(alias));
+        CodexObservationGuard.VerifiedIdle(c);
+        Check(CodexObservationGuard.InControl(alias));
+        CodexObservationGuard.VerifiedIdle(a);
+        Check(!CodexObservationGuard.InControl(alias));
         using var grant = CodexObservationGuard.TryObserve(a) ?? throw new Exception("admission leaked");
         Check(grant.TryControl());
         ChannelControlCoordinator.ReplaceLocks([alias]);

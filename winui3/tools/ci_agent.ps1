@@ -23,6 +23,7 @@ foreach ($filter in @(
     'window_input::tests::foreground_retires_fences_but_stop_and_disconnect_also_revoke_video',
     'desktop::tests::releasing_input_reports_failure_and_still_attempts_every_release',
     'window_capture::gpu::pending_frame_keeps_source_until_confirmation_deadline',
+    'input_commands::contract::', 'window_input::automation::tests::',
     'window_capture::gpu::sky_scope::', 'window_capture::gpu::sky_monitor::', 'window_input::sky_action::',
     'wgc_capture::export::clock::tests', 'wgc_capture::export::slot::tests', 'window_input::tests',
     'proto::tests::window_mcp_wire_contract', 'gpu_direct_capture::tests::', 'wgc_capture::tests::',

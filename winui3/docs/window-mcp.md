@@ -19,12 +19,36 @@
 - **双槽高速连续管道**：`action` 为 `pipe_open` / `pipe_status` / `pipe_close`，直接建立本机命名管道连续双槽流（配合 `winui3/tools/frame-sdk/window_pipe.hpp` 使用，零 HTTP 往返）。
 - 为保持向后兼容，`tools/call` 仍兼容旧工具名 `yomori_window_frames_open` 与 `yomori_frame_stream`。
 
-## 3. 无状态键鼠输入与窗口操作（`yomori_input`、`yomori_window`、`yomori_stop`）
+## 3. 唯一键鼠入口 `yomori_input`
 
-- **`yomori_input`**：直接执行 `click`、`double_click`、`move`、`move_relative`、`drag`、`wheel`、`key`、`type`，绝对坐标与 `yomori_screenshot` 1:1 一致；并发调用自动短排队，不再秒拒 `WINDOW_BUSY`；无需租约、无需 `confirm_input`、无需像素摘要绑定。
-  - `action="move_relative"` 用于 3D 锁光标视角旋转等相对鼠标移动场景，传入 `dx` / `dy`（`[-20000, 20000]`，至少一项非零），可选 `steps`（`1–100`，默认按每段 ≤100 像素自动分段）、`step_delay_ms`（`0–200`，多段默认 `10` ms、单段默认 `0` ms，总间隔 ≤6000 ms）和 `button`（默认不按键，显式传入 `left`/`right`/`middle` 时按住移动并在结束、异常或 `yomori_stop` 中止时自动释放）；需通道部署 Rust `3.2.20+` 会话代理并重连。
-- **`yomori_window`**：`action` 支持 `list`（枚举通道可见窗口，可按 `process_exe` 筛选）、`activate`（置前窗口）、`restore`（恢复最小化窗口）。
-- **`yomori_stop`**：一键中断全部按住/拖拽动作并释放全部键鼠，可选同时停止任务队列。
+这是不兼容更新。更新主控和代理、重新连接通道，再让客户端刷新 `tools/list`。旧的顶层 `action` 不再执行，也没有 `input_v2` 或 `action: execute` 入口。单步和连续操作均使用以下四个字段。`yomori_input` 不用 Skydive 登录，不开麦、不启动云端；只有明确要委派自然语言任务时才使用可选的 `yomori_skydive`。
+
+1. 从 `yomori_status` 读取通道 `id`，填入 `channel_id`。不会按名称猜测或自动选择唯一在线通道。
+2. 用 `yomori_window` 的 `list` 取当前连接的短期 `window_ref`，传 `target: {"scope":"window","window_ref":"…"}`。窗口坐标是客户区物理像素。整屏必须显式传 `target: {"scope":"desktop"}`，坐标相对单屏副会话桌面；实际输入仍限合格前台客户区。缩放或裁剪截图要先按返回的原尺寸、裁剪起点和比例反算。引用过期、遮挡、目标失效时不改投其他窗口。窗口管理仍由 `yomori_window` 完成。
+3. 每次新操作生成随机的 32 位小写十六进制 `request_id`。同一主控进程、监听器、客户端、连接代次、请求内容和 ID 只执行一次。可用固定随机 `X-Yomori-Input-Client` 请求头隔离本机调用方；不作为认证凭据。请求冲突、超时或结果未确认时不要改 ID 重发。主控退出后不保留去重表，不能跨进程重放。
+
+以下仅为参数示例，请替换通道、窗口和请求 ID。只在独立无敏感内容的副会话验收。
+
+```json
+{"channel_id":"example","target":{"scope":"desktop"},"request_id":"15aab416a26f493c85237204c92ff635","commands":[{"type":"hold","keys":["w","d"]},{"type":"wait","ms":500},{"type":"release"}]}
+```
+
+```json
+{"channel_id":"example","target":{"scope":"window","window_ref":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"request_id":"06def2f20d544d4a87de8631c015f2d9","commands":[{"type":"click","x":500,"y":300,"button":"left","count":2}]}
+```
+
+| type | 参数与迁移 |
+|---|---|
+| `move` | `x,y` 均必填。每轴为非负整数或 `{"relative":整数}`，相对量以核实的光标或组内已知位置为基准。 |
+| `move_relative` | `dx,dy` 为 3D 原始增量，至少一个非零，不是光标坐标；不再接受手动分段和延迟参数。 |
+| `click` | `button` 为 left/right/middle，`count` 为 1–5；双击用 2。省略成对的 `x,y` 表示当前已核实位置。 |
+| `scroll` | 原始 `dy` 必填，`dx` 可选，范围 ±2880。旧纵向一格为 120，正方向向上或向右；可指定 `x,y`。 |
+| `drag` | `points` 为 2–12 个 `{x,y}`，可选 `button,ms`。不再使用 `end_x/end_y`。 |
+| `press/hold/release` | `press` 和 `hold` 均用 `keys` 数组，1–4 个键，支持同时按下；`ms` 为毫秒。无时长 `hold` 必须在本组 `release`，可指定 `keys` 或释放本组全部持键。旧 `key/chord` 改为 `press`，无扫描码后门。 |
+| `wait` | `ms` 为正整数，可被停止中断。 |
+| `text` | `text` 为单行非空文本，最长 2000 个 UTF-16 单元。只在可核验、可写、非密码的标准编辑控件输入，不用剪贴板。 |
+
+每组 1–64 项，计划时长最多 15 秒，按住和拖拽最长 6 秒，超限、格式不符或目标不能核实时预检拒绝。普通误触不能抢走控制权。F8 或 `yomori_stop` 紧急停止，不能撤销已投递的操作。回执 `results` 按原序列出逐项状态，`dispatched` 为完成的操作计数；`released` 仅表示已归还自有输入，`frameConfirmed` 和 `effectVerified` 不因投递成功而置真。
 
 ## 4. 本机访问底线
 
@@ -38,10 +62,10 @@
 
 1. `{"action":"status"}` 查看是否忙碌。`{"action":"targets"}` 仅列出就绪通道的前台候选，返回 `channel`、短期 `target`、`scope`（`window` 或 `desktop`）和剩余毫秒。列表不采集画面；最终资格以本机预览核验为准。
 2. `start` 必填 `channel`、`target`、`scope`、`strategy`（`auto`、`absolute` 或 `relative`）、`text`（单行，最多 800 字）和随机 `request`（同客户端标识格式）。返回 `operation` 和 `pending_local_preview`。同一客户端在保留期内复用 `request` 只返回原操作，不替换内容。用户核对顶栏的外部来源、任务和目标后，点击开始才授权。选窗列表不承担授权。不能自动授权或开麦。
-3. `progress` 或 `result` 带 `operation` 查询，建议每 5 秒一次。15 秒未联系、原连接失效、监听器关闭或超时即撤销。只有本轮有效的进度、结果查询或获准的运行操作才刷新联系时间；`status`、重复启动和被拒绝的请求不续期。监听器重启后须重新列出目标并请求本机确认，旧 HTTP 请求、目标引用与操作摘要均不可转移至新监听器。操作总时限 120 秒，实时段共用 90 秒、5 步预算。`cursor` 单调递增；`steps` 表示已取得释放和后续帧回执的步数，不代表任务成功。终态仅保留脱敏摘要约两分钟，`ended_unverified` 需人工核对。
+3. `progress` 或 `result` 带 `operation` 查询，建议每 5 秒一次。15 秒未联系、原连接失效、监听器关闭或超时即撤销。只有本轮有效的进度、结果查询或获准的运行操作才刷新联系时间；`status`、重复启动和被拒绝的请求不续期。监听器重启后须重新列出目标并请求本机确认，旧 HTTP 请求、目标引用与操作摘要均不可转移至新监听器。操作总时限 120 秒，实时段共用 90 秒、60 次实际动作预算。`cursor` 单调递增；`steps` 表示已取得后续帧的投递计数，不代表任务成功。终态仅保留脱敏摘要约两分钟，`ended_unverified` 需人工核对。
 4. `instruct` 带 `operation`、新 `request` 和最多 256 字单行 `text`，只用于本轮修正。最多 8 条、一次一条；`queued` / `sending` / `sent` 分别表示排队、传输中、已写入数据通道。`discarded` / `unknown` 不重发；没有可校验的服务确认时 `serviceConfirmed` 和 `effectVerified` 保持 false。不得用修正扩大范围。
 5. `pause`、`resume`、`stop`、`handoff` 均带 `operation`。暂停断开实时连接，15 秒内仅同一授权可继续；本机手动暂停后只允许本人手动继续。未发送修正不重放。`stopping` 仍在收尾，等待终态；`uncertain` 不应继续下发。F8 或悬浮岛停止始终优先。
 
-Skydive 普通目标需要配套 `sky_control_v3` 代理。多击按实际次数计入 5 步，不按一次服务消息计算。模型注记只在主控顶栏短暂显示，`progress`、`result` 不回传原文。受限动作不执行，普通拒绝不等于整段连接已结束。此扩展不增加外部 MCP 请求字段，不允许直接提交代理手势、目标代填或跨批保持。
+Skydive 普通目标需要配套 `unified_input_v1` 代理。多击按实际次数计入 60 次预算，不按一次服务消息计算。模型注记只在主控顶栏短暂显示，`progress`、`result` 不回传原文。受限动作不执行，普通拒绝不等于整段连接已结束。此扩展不增加外部 MCP 请求字段，不允许直接提交代理手势、目标代填或借用本机控制权。
 
 离线合约检查见 `DiagnosticChecks`；`RunnerMemoryChecks` 还通过临时 HTTP 回环地址检查工具发现、请求头、跨客户端拒绝、模拟授权、追加、暂停、交还与监听器撤销。该测试替换界面和目标枚举，不接触真实账号、录音或输入。已有获授权的本机测试环境可运行 `python winui3/tests/WindowInputProbe/check_http.py --expect token --skydive`，只检查工具发现、缺客户端标识拒绝和状态，不开始任务。

@@ -1025,12 +1025,14 @@ namespace Yomori.Services
         /// <summary>注入鼠标事件（flags 取 YcnPtrFlags）。</summary>
         public bool SendMouse(uint flags, ushort x, ushort y)
         {
-            InputStarting?.Invoke();
             lock (_gate)
             {
                 // Never swallow a release from a preceding manual gesture.
                 if (_skyOwner != null && flags is not (0x1000 or 0x2000 or 0x4000)) return false;
                 bool release = flags is 0x1000 or 0x2000 or 0x4000;
+                if (InputTarget is { } target && CodexObservationGuard.InControl(target) &&
+                    !(release && _gestureHeld.Contains(-((int)flags & 0x7000)))) return false;
+                InputStarting?.Invoke();
                 if (!AdmitManual(release)) return false;
                 bool ok = CheckNativeEnqueue(RdpNativeInterop.ycn_rdp_send_mouse(_session, flags, x, y), _mouseEnqueue) == 0;
                 FinishManual(-((int)flags & 0x7000), !release, ok);
@@ -1044,9 +1046,11 @@ namespace Yomori.Services
         /// <summary>注入键盘事件并返回原生返回码（诊断用）。</summary>
         public int SendKeyRc(bool down, bool extended, ushort scancode)
         {
-            InputStarting?.Invoke();
             lock (_gate)
             {
+                if (InputTarget is { } target && CodexObservationGuard.InControl(target) &&
+                    (down || !_gestureHeld.Contains(scancode + (extended ? 65536 : 0)))) return -8;
+                InputStarting?.Invoke();
                 if (_skyOwner != null && down) return -8;
                 if (!AdmitManual(!down)) return -8;
                 int rc = CheckNativeEnqueue(RdpNativeInterop.ycn_rdp_send_key(_session, down ? 1 : 0, extended ? 1 : 0, scancode),

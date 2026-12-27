@@ -495,7 +495,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         }
                     }
                     "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "gpu_v2_confirm" => {
-                        let (epoch,leased,owns)={let s=owner.window_input.lock().unwrap();(s.epoch(),s.blocks_legacy(),s.owns_lease(&call.button))};
+                        let (epoch,leased,owns)={let s=owner.window_input.lock().unwrap();(s.epoch(),s.capture_leased(),s.owns_lease(&call.button))};
                         windows.sync_window_epoch(epoch);
                         if call.op=="gpu_v2_confirm" {
                             let r=windows.confirm_gpu(&call,epoch,leased,owns);
@@ -506,6 +506,29 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         }
                     }
                     "window_capabilities" => WindowFrames::capability(call.id),
+                    "window_input_capabilities" if call.text == "unified_input_v1" => desktop::reply_data(call.id, "unified_input_v1".into()),
+                    "input_batch_v1" => {
+                        let mut state=owner.window_input.lock().unwrap();
+                        if !queued.is_some_and(|(epoch,at)| epoch==state.epoch() && at.elapsed()<Duration::from_secs(2))
+                            || closed.load(Ordering::Acquire) || owner.busy.load(Ordering::SeqCst) || owner.legacy_uncertain.load(Ordering::Acquire){
+                            desktop::fail_reply(&call.id,"INPUT_RETIRED")
+                        } else {
+                            match state.prepare_automation(&mut windows,&call){
+                                Err(e)=>desktop::fail_reply(&call.id,match e.as_str(){
+                                    "INPUT_POLICY"|"INPUT_KEYS"|"INPUT_POSITION"|"INPUT_CURSOR"|"INPUT_RELEASE_REQUIRED"|"INPUT_DURATION"|"INPUT_DUPLICATE_DOWN"|"INPUT_RELATIVE"|"INPUT_WHEEL"|"INPUT_SHAPE"|"INPUT_PATH"|"INPUT_MODE"|"INPUT_RETIRED"|"INPUT_SCHEMA_CHANGED"=>e.as_str(), _=>"INPUT_TARGET"}),
+                                Ok(job)=>{
+                                    drop(state);
+                                    let shared=Arc::clone(&owner);let dead=Arc::clone(&closed);let replies=tx_mcp.clone();let id=call.id.clone();
+                                    if thread::Builder::new().name("unified-input".into()).spawn(move ||{
+                                        let result=job.run(&shared.window_input,||dead.load(Ordering::Acquire)||shared.busy.load(Ordering::SeqCst));
+                                        let reply=match result{Ok(data)=>desktop::reply_data(id,data),Err(_)=>desktop::fail_reply(&id,"INPUT_INTERRUPTED")};
+                                        let _=replies.send(reply);
+                                    }).is_err(){let _=owner.window_input.lock().unwrap().stop_automation(Some(&call.key));desktop::fail_reply(&call.id,"INPUT_WORKER")}
+                                    else{continue;}
+                                }
+                            }
+                        }
+                    }
                     "window_input_capabilities" if call.text == "sky_monitor_v1" => {
                         let available = !owner.busy.load(Ordering::SeqCst) && !owner.legacy_uncertain.load(Ordering::Acquire)
                             && !owner.window_input.lock().unwrap().blocks_legacy() && WindowFrames::single_monitor_ready();
@@ -964,6 +987,7 @@ fn read_loop<R: std::io::Read>(
                     send_frame(tx, Frame::Ack { id, ok: false }, "结案核查期间拒绝启动")?;
                     continue;
                 }
+                if input.automation_busy() {send_frame(tx,Frame::Ack{id,ok:false},"INPUT_BUSY")?;continue;}
                 if input.blocks_legacy() {
                     if let Err(error) = input.stop() {
                         shared.log.line(&error);
@@ -1050,6 +1074,25 @@ fn read_loop<R: std::io::Read>(
                 if invalid != 0 {
                     shared.log.trace("agent_mcp_invalid_parameters", &id, 0, invalid, 0);
                     send_mcp_reply(tx, desktop::fail_reply(&id, "窗口参数与操作不匹配"), &shared.log, "回复窗口参数校验")?;
+                } else if op=="input_idle_v1" {
+                    let idle = rel_buttons.held==0 && !shared.legacy_uncertain.load(Ordering::Acquire)
+                        && shared.window_input.lock().unwrap().recovery_clear();
+                    send_mcp_reply(tx, desktop::reply_data(id, if idle {"idle"} else {"busy"}.into()), &shared.log, "input idle")?;
+                } else if op=="input_open_v1" {
+                    // Ordered with end/pulse on this connection: a late open cannot overtake a stop.
+                    let mut state=shared.window_input.lock().unwrap();
+                    let ok=rel_buttons.held==0 && !shared.busy.load(Ordering::SeqCst) && !shared.legacy_uncertain.load(Ordering::Acquire)
+                        && !shared.recovery.lock().unwrap().as_ref().is_some_and(|(_,until)|*until>Instant::now())
+                        && state.open_automation(&key,&button,&text).is_ok();
+                    drop(state);
+                    let reply=if ok{desktop::reply_data(id,"unified_input_v1".into())}else{desktop::fail_reply(&id,"INPUT_BUSY")};
+                    send_mcp_reply(tx,reply,&shared.log,"unified input open")?;
+                } else if matches!(op.as_str(),"input_pulse_v1"|"input_end_v1") {
+                    let mut state=shared.window_input.lock().unwrap();
+                    let result=if op=="input_end_v1"{state.stop_automation(Some(&key))}else{state.pulse_automation(&key)};
+                    drop(state);
+                    let reply=match result{Ok(())=>desktop::reply_data(id,if op=="input_end_v1"{"released"}else{"renewed"}.into()),Err(_)=>desktop::fail_reply(&id,"INPUT_RETIRED")};
+                    send_mcp_reply(tx,reply,&shared.log,"unified input control")?;
                 } else if op == "sky_abort_v2" && !button.is_empty() {
                     // An issued lease may currently be dragging. Do not queue behind its worker.
                     let result = shared.window_input.lock().unwrap().abort_sky(&key, &text, &button);
@@ -1094,7 +1137,7 @@ fn read_loop<R: std::io::Read>(
                         send_mcp_reply(tx, desktop::fail_reply(&id, e), &shared.log, "回复只读窗口视频")?;
                     }
                 } else {
-                    let queued = matches!(normalized.as_str(), "window_input" | "window_activate" | "window_v2_action" | "sky_window_check_v1" | "sky_idle_v1" | "window_video_activate_v1")
+                    let queued = matches!(normalized.as_str(), "input_batch_v1" | "window_input" | "window_activate" | "window_v2_action" | "sky_window_check_v1" | "sky_idle_v1" | "window_video_activate_v1")
                         .then(|| (shared.window_input.lock().unwrap().epoch(), Instant::now()));
                     mcp_tx.send(McpWork { call: CallParams {
                         id, op, x, y, end_x, end_y, width, height, max_width,
@@ -1108,8 +1151,12 @@ fn read_loop<R: std::io::Read>(
             }
             Frame::RelMouse { dx, dy, wheel, down, up, release_all, .. } => {
                 if shared.window_input.lock().unwrap().blocks_legacy() {
-                    if release_all {
-                        rel_buttons.held = 0;
+                    // Never forget a release from the preceding F9 gesture. Only lift
+                    // buttons the relative stream itself still owns.
+                    let lift = if release_all { rel_buttons.held } else { up & rel_buttons.held };
+                    if lift != 0 {
+                        if desktop::inject_relative_stream(0,0,0,lift,0,false,&shared.log).is_ok() { rel_buttons.held &= !lift; }
+                        else { shared.legacy_uncertain.store(true,Ordering::SeqCst); }
                     }
                     continue;
                 }

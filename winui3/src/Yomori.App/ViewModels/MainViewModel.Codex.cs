@@ -28,6 +28,18 @@ public sealed partial class MainViewModel
     private void RefreshControlLocks() => ChannelControlCoordinator.ReplaceLocks(
         Config.Rdp.Channels.Where(c => c != null && c.AllInputLocked).Select(SharingTarget));
 
+    internal bool AutomationBlocksManual(string? id) => SurfaceChannelPreference(id) is { } channel &&
+        CodexObservationGuard.InControl(SharingTarget(channel));
+
+    internal bool RefreshAutomationGates()
+    {
+        var safe = true;
+        foreach (var id in _channelMstscax.Keys.ToArray())
+            if (ApplyMstscaxInputGate(id) == null && AutomationBlocksManual(id)) safe = false;
+        SurfaceRefreshRequested?.Invoke();
+        return safe;
+    }
+
     internal bool AllInputLocked(string? id) => SurfaceChannelPreference(id) is { } channel &&
         ChannelControlCoordinator.Locked(SharingTarget(channel));
 

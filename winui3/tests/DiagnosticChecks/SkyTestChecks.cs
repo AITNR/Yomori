@@ -16,7 +16,8 @@ internal static class SkyTestChecks
             using var mixed = CodexObservationGuard.BeginWrite(alias, new CodexObservationGuard.Target("b", "other"));
             Check(mixed.Blocked && !mixed.Allows("alias") && mixed.Allows("b") && !grant.Token.IsCancellationRequested);
             using var manual = CodexObservationGuard.BeginManual(target);
-            Check(manual.Blocked && grant.Token.IsCancellationRequested && CodexObservationGuard.InControl(alias));
+            Check(manual.Blocked && !grant.Token.IsCancellationRequested && CodexObservationGuard.InControl(alias));
+            Check(CodexObservationGuard.StopAutomation(alias) && grant.Token.IsCancellationRequested);
             grant.HoldUnconfirmed();
         }
         using (var competing = CodexObservationGuard.BeginWrite(alias)) Check(competing.Blocked);

@@ -1,4 +1,6 @@
 //! One restricted worker per authorized session. No credentials or device APIs.
+#[path = "../../shared/input_commands.rs"]
+mod input_commands;
 mod voice;
 mod opendive {
     pub mod executor;

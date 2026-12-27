@@ -1,130 +1,135 @@
-using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace Yomori.Services;
 
-internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy policy, Action check) : IControlExecutor
+// One owner per live segment. Only a published frame strictly newer than the agent's
+// QPC fence is evidence. Never request a second PNG for a supervised gesture.
+internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy policy, Action check)
 {
+    internal const int Limit = 60;
     private readonly InputModeResolver _mode = new(policy);
-    private readonly HashSet<string> _seen = new(StringComparer.Ordinal);
-    private long _sentAt;
-    private long _sceneSince;
-    private long _sceneEpoch;
-    private bool _pending;
-    private byte[]? _before;
-    private ControlAction? _turn;
+    private UnifiedInputSession? _session;
+    private long _sentAt, _since, _epoch, _ticks, _floor;
+    private string? _binding;
+    private int _width, _height, _held;
+    private bool _reserved, _uncertain;
+    private TaskCompletionSource _published = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal readonly byte[] Luma = new byte[256];
+    private byte[] _publishedLuma = [];
     internal int Confirmed { get; private set; }
-    internal bool AwaitingMotion => _turn != null;
-    internal bool Resumable => !_pending && _turn == null && Confirmed < 5;
+    internal bool Resumable => !_uncertain && !_reserved && _held == 0 && Confirmed < Limit;
     internal string Strategy => policy.Strategy;
-    internal void Reset() { _mode.Reset(); _sentAt = _sceneSince = 0; }
-    internal bool HasScene => _mode.Stable && _sentAt != 0 && Environment.TickCount64 - _sentAt is >= 0 and < 1500;
-    private long _lastDispatch;
-    private long _lastGroup;
-
+    internal void Reset() { _mode.Reset(); _sentAt = _since = _floor = _ticks = 0; _binding = null; }
     internal void EndRound()
     {
-        if (_pending || _turn != null || FreeRdpChannelInput.HasPending) throw SkyReceipt.Invalid();
-        Reset();
-        Confirmed = 0;
+        if (_reserved || _uncertain || _held != 0) throw SkyReceipt.Invalid();
+        Reset(); Confirmed = 0;
     }
-
-    // Keep the frame, mode and target local. No challenge is painted on ordinary video.
-    internal void Sent()
+    internal async Task OpenAsync(CancellationToken ct)
     {
+        var t = slot.Window.Target;
+        _session = new(t.Server, t.Generation, t.Epoch, slot.Window.Scope == SkyScope.SessionDesktop ? "sky-desktop" : "sky", slot.ControlSource, ct);
+        if (!await _session.OpenAsync()) throw new CodexFailure("请更新配套代理并重新连接，或等待当前控制者释放。", CodexIssue.Target);
+    }
+    internal async Task CloseAsync()
+    {
+        if (_session == null) return;
+        var session = _session; _session = null;
+        if (!await session.EndAsync()) { _uncertain = true; throw SkyReceipt.Invalid(); }
+        // End acknowledged release of all owned buttons. Only settle a previously
+        // acknowledged action with its own later frame, never an in-flight dispatch.
+        _held = 0;
+        if (_reserved && !_uncertain && _floor > 0 && _ticks > _floor) Complete();
+    }
+    private void Complete()
+    {
+        if (_reserved) FreeRdpChannelInput.CompleteMarker();
+        _reserved = false;
+    }
+    internal void Sent(int width, int height)
+    {
+        if (_session?.Current != true) throw new CodexFailure("输入会话已失效或按住超时，已停止。", CodexIssue.Target);
         if (slot.ForegroundChanged)
         {
+            if (_reserved || _held != 0) throw new CodexFailure("操作期间前台已变化，请核对原目标。", CodexIssue.Target);
             Reset();
-            // Never compare an in-flight camera turn against another window's pixels.
-            if (_turn != null) throw new CodexFailure("前台已切换，无法核对原窗口的视角变化，已停止。", CodexIssue.Target);
         }
         _mode.Sample(slot.FrameSequence, slot.CursorMode);
         _sentAt = Environment.TickCount64;
-        if (!_mode.Stable || _sceneEpoch != _mode.Epoch || _sceneSince == 0)
-        {
-            _sceneSince = _sentAt;
-            _sceneEpoch = _mode.Epoch;
-        }
-        if (_turn is { } turn && _before is { } before)
-        {
-            // A coarse motion sanity check, not a claim of achieved aim or application consumption.
-            if (!CameraFeedback.Consistent(before, Luma, turn.X, turn.Y))
-                throw new CodexFailure("无法确认视角变化方向，已停止，请人工核对。");
-            _turn = null;
-            _before = null;
-        }
+        if (!_mode.Stable || _epoch != _mode.Epoch || _since == 0) { _since = _sentAt; _epoch = _mode.Epoch; }
+        _binding = slot.ConfirmedBinding; _ticks = slot.VideoTicks; _publishedLuma = Luma.ToArray();
+        _width = width; _height = height;
+        var pulse = _published;
+        _published = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        pulse.TrySetResult();
     }
-
-    internal ControlAction Parse(SkyCommandGroup batch, SkydiveCommands.Ready command, int width, int height)
+    private async Task EvidenceAsync(CancellationToken ct)
     {
-        if (!_seen.Add(command.Id) || _pending || AwaitingMotion) throw SkydiveCommands.Invalid();
-        if (!HasScene || command.Received < _sceneSince || batch.Scene.HasValue && batch.Scene != _sceneEpoch)
-            throw new SkyRefusal(SkyDeny.Mode);
-        if (batch.Number != _lastGroup && command.Received <= _lastDispatch) throw new SkyRefusal(SkyDeny.Stale);
-        batch.Scene ??= _sceneEpoch;
-        _lastGroup = batch.Number;
-        return SkydiveCommands.Project(command, _mode, policy, slot.FrameSequence, width, height,
-            slot.ClientWidth, slot.ClientHeight, slot.Pointer, 5 - Confirmed);
+        while (_ticks <= _floor) await _published.Task.WaitAsync(TimeSpan.FromSeconds(3), ct);
+        if (_held == 0) Complete();
     }
-
-    public Task<ControlReceipt> ExecuteAsync(ControlAction action, CancellationToken ct) =>
-        ExecuteCheckedAsync(action, static () => true, ct);
-
-    internal async Task<ControlReceipt> ExecuteCheckedAsync(ControlAction action, Func<bool> authorized, CancellationToken ct)
+    internal async Task ReleaseAsync(CancellationToken ct)
     {
-        check();
-        ct.ThrowIfCancellationRequested();
-        if (!Resumable || !HasScene || action.Mode != _mode.Mode || action.Epoch != _mode.Epoch ||
-            slot.FrameSequence != action.Frame || action.Received < _sceneSince) throw SkydiveCommands.Invalid();
-        if (Environment.TickCount64 - action.Received is < 0 or >= 3000) throw new SkyRefusal(SkyDeny.Stale);
-        if (action.Cost is < 1 or > 5 || action.Cost > 5 - Confirmed) throw new SkyRefusal(SkyDeny.Budget);
-        _sentAt = 0;
-        var target = slot.Window.Target;
-        string origin = Guid.NewGuid().ToString("N")[..12];
-        string? lease = null;
-        bool attempted = false;
-        FreeRdpChannelInput.Reserve(target.WindowsSession);
-        _pending = true;
-        try
+        if (_held == 0) return;
+        _uncertain = true;
+        var result = await _session!.ExecuteAsync("[{\"type\":\"release\"}]", 1, _binding!, _width, _height,
+            slot.ClientWidth, slot.ClientHeight, _mode.Mode == "relative", 0);
+        if (result.Report is not { Held: 0, Statuses: ["succeeded"] } released) throw SkyReceipt.Invalid();
+        _held = 0; _floor = released.Ticks; _uncertain = false;
+        await EvidenceAsync(ct);
+    }
+    internal async Task<int> DispatchAsync(SkyCommandGroup group, Func<long,bool> authorized, int remainingMs, CancellationToken ct)
+    {
+        var items = group.Actions();
+        var oldest = items.Min(i => i.Received);
+        if (items.Any(i => !authorized(i.Received))) throw new SkyRefusal(SkyDeny.Superseded);
+        if (Environment.TickCount64 - oldest is < 0 or >= 5000) throw new SkyRefusal(SkyDeny.Stale);
+        if (!_mode.Stable || _sentAt == 0 || Environment.TickCount64 - _sentAt >= 1500 || oldest < _since ||
+            _binding is null or "monitor-only" || group.Scene.HasValue && group.Scene != _epoch) throw new SkyRefusal(SkyDeny.Mode);
+        group.Scene ??= _epoch;
+        var actions = new JsonArray();
+        int cost = 0, dx = 0, dy = 0;
+        foreach (var item in items)
         {
-            lease = (await slot.ControlAsync("acquire", null, null, ct, origin)).Data;
-            if (string.IsNullOrWhiteSpace(lease)) throw SkyReceipt.Invalid();
-            check();
-            ct.ThrowIfCancellationRequested();
-            bool superseded = !authorized();
-            if (superseded || Environment.TickCount64 - action.Received is < 0 or >= 3000)
+            var body = item.Body.DeepClone().AsObject();
+            if (item.Kind == "move_relative")
             {
-                if ((await slot.ControlAsync("sky_drop_empty", lease, null, ct, origin)).Data != "unused") throw SkyReceipt.Invalid();
-                FreeRdpChannelInput.CompleteMarker();
-                _pending = false;
-                throw new SkyRefusal(superseded ? SkyDeny.Superseded : SkyDeny.Stale);
+                if (_mode.Mode != "relative") throw new SkyRefusal(SkyDeny.Mode);
+                int Scale(string key, int gain)
+                {
+                    int n = body[key]!.GetValue<int>();
+                    if (n is < -240 or > 240) throw new SkyRefusal(SkyDeny.Position);
+                    return Math.Clamp((int)Math.Round(n * gain / 100d), -240, 240);
+                }
+                dx = Scale("dx", policy.Horizontal); dy = Scale("dy", policy.Vertical) * (policy.Invert ? -1 : 1);
+                body["dx"] = dx; body["dy"] = dy;
             }
-            attempted = true;
-            var reply = await slot.ControlAsync("sky_step", lease, action, ct);
-            using var data = JsonDocument.Parse(reply.Data);
-            var sequence = data.RootElement.GetProperty("input_sequence").GetInt64();
-            var released = data.RootElement.GetProperty("released_at_100ns").GetInt64();
-            check();
-            await Task.Run(() => slot.ReadAsync(ct, lease, sequence), ct);
-            if (slot.FrameSequence <= action.Frame || (await slot.ControlAsync("sky_end", lease, null, ct)).Data != "released")
-                throw SkyReceipt.Invalid();
-            FreeRdpChannelInput.CompleteMarker();
-            _pending = false;
-            _lastDispatch = Environment.TickCount64;
-            Confirmed += action.Cost;
-            if (action.Kind == "relative") { _before = Luma.ToArray(); _turn = action; }
-            return new(sequence, released, slot.FrameSequence);
+            cost += item.Kind == "release" ? 0 : item.Kind == "click" ? body["count"]!.GetValue<int>() : 1;
+            actions.Add(body);
         }
-        finally
+        if (remainingMs <= 0 || cost > Limit - Confirmed) throw new SkyRefusal(SkyDeny.Budget);
+        check(); ct.ThrowIfCancellationRequested();
+        if (!_reserved) { FreeRdpChannelInput.Reserve(slot.Window.Target.WindowsSession); _reserved = true; }
+        var binding = _binding;
+        var before = _publishedLuma;
+        _uncertain = true;
+        var result = await _session!.ExecuteAsync(actions.ToJsonString(), items.Length, binding, _width, _height,
+            slot.ClientWidth, slot.ClientHeight, _mode.Mode == "relative", Limit - Confirmed, remainingMs);
+        ct.ThrowIfCancellationRequested(); check();
+        if (result.Report is not { } report)
         {
-            if (_pending)
-            {
-                // A release acknowledgement alone cannot establish the outcome of an attempted step.
-                bool released = await slot.AbortAsync(origin, lease);
-                if (released && !attempted) { FreeRdpChannelInput.CompleteMarker(); _pending = false; }
-                if (!released) FailureLog.Write("sky.release-unconfirmed", code: (int)CodexIssue.Cleanup,
-                    level: FailureLog.Level.Warning, localOnly: true);
-            }
+            if (result.Error is "INPUT_UNKNOWN" or "INPUT_RETIRED" or "INPUT_TARGET") throw SkyReceipt.Invalid();
+            _uncertain = false;
+            if (_held == 0) Complete();
+            throw new SkyRefusal(result.Error switch { "INPUT_MODE" => SkyDeny.Mode, "INPUT_CURSOR" => SkyDeny.Cursor,
+                "INPUT_POSITION" or "INPUT_RELATIVE" => SkyDeny.Position, "INPUT_DURATION" => SkyDeny.Hold, _ => SkyDeny.Policy });
         }
+        if (report.Statuses.Any(s => s != "succeeded") || report.Dispatched != cost || binding != _binding) throw SkyReceipt.Invalid();
+        _held = report.Held; _floor = report.Ticks; _uncertain = false;
+        await EvidenceAsync(ct);
+        if ((dx | dy) != 0 && !CameraFeedback.Consistent(before, _publishedLuma, dx, dy))
+            throw new CodexFailure("无法确认视角变化方向，已停止，请人工核对。", CodexIssue.Target);
+        Confirmed += cost;
+        return items.Length;
     }
 }

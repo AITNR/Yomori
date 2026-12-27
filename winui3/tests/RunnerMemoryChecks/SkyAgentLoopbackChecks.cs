@@ -105,8 +105,9 @@ namespace Yomori.Services
 
     public sealed partial class YomoriMcpServer
     {
-        // The ten unrelated tools are inert placeholders. No general MCP endpoint is opened.
-        private static readonly object[] ToolDefinitions = Enumerable.Range(0, 10).Select(i => (object)new { name = "base" + i }).ToArray();
+        // Nine inert placeholders and the production input schema. No desktop gateway here.
+        private static readonly object[] ToolDefinitions = Enumerable.Range(0, 9).Select(i => (object)new { name = "base" + i })
+            .Append(new { name = "yomori_input", inputSchema = JsonSerializer.Deserialize<JsonElement>(McpInputBatch.Schema()) }).ToArray();
         private static object Tool(string name, string title, string description, string schema, bool readOnly, bool destructive, bool idempotent, bool openWorld) =>
             new { name, inputSchema = JsonSerializer.Deserialize<JsonElement>(schema) };
 
@@ -145,8 +146,9 @@ namespace Yomori.Services
             using var obsolete = new CancellationTokenSource();
             var current = _listenerCts.Token;
             const string sentinel = "private-task";
+            var ledger = new InputRequests(); int dispatches = 0;
             async Task<JsonElement> Send(object? args = null, string? owner = null, bool token = true, bool query = false,
-                CancellationToken? accepted = null, bool omitClient = false)
+                CancellationToken? accepted = null, bool omitClient = false, bool direct = false)
             {
                 using var message = new HttpRequestMessage(HttpMethod.Post, endpoint + (query ? "?token=forbidden" : ""));
                 if (token) message.Headers.Authorization = new("Bearer", credential);
@@ -161,7 +163,14 @@ namespace Yomori.Services
                     Check(LocalMcpAccess.Accept(request.LocalEndPoint, request.RemoteEndPoint, port,
                         request.Headers["Host"], request.Headers["Origin"]), "loopback rejected");
                     using var doc = await JsonDocument.ParseAsync(request.InputStream, cancellationToken: ct);
-                    object result = args == null
+                    object result;
+                    if (direct)
+                    {
+                        var batch = McpInputBatch.Parse(doc.RootElement);
+                        result = batch == null ? Err(McpInputBatch.Migration) : await ledger.OnceAsync(batch, owner ?? caller,
+                            accepted ?? current, "fixture", 1, () => Task.FromResult(Ok(new { dispatch = Interlocked.Increment(ref dispatches) })), Err);
+                    }
+                    else result = args == null
                         ? new { tools = await DiscoverSkyToolsAsync(request, accepted ?? current) }
                         : await SkyAgentAsync(doc.RootElement, request, accepted ?? current);
                     var bytes = JsonSerializer.SerializeToUtf8Bytes(result);
@@ -177,6 +186,20 @@ namespace Yomori.Services
             static bool Denied(JsonElement r) => r.TryGetProperty("isError", out var v) && v.GetBoolean();
             static string Phase(JsonElement r) => r.GetProperty("phase").GetString()!;
             static int Count(JsonElement r) => r.GetProperty("tools").GetArrayLength();
+            var schema = (await Send()).GetProperty("tools").EnumerateArray().Single(x => x.GetProperty("name").GetString() == "yomori_input").GetProperty("inputSchema");
+            Check(schema.GetProperty("required").GetArrayLength() == 4 && !schema.GetProperty("properties").TryGetProperty("action", out _), "duplicate input API");
+            var directId = Guid.NewGuid().ToString("N");
+            var single = new { channel_id = "fixture", target = new { scope = "desktop" }, request_id = directId,
+                commands = new[] { new { type = "click", x = 2, y = 4 } } };
+            Check(Denied(await Send(new { channel = "fixture", action = "click", x = 2, y = 4 }, direct: true)) && dispatches == 0, "legacy request dispatched");
+            Check((await Send(single, direct: true)).GetProperty("dispatch").GetInt32() == 1, "single array");
+            Check((await Send(single, direct: true)).GetProperty("dispatch").GetInt32() == 1 && Denied(await Send(single, other, direct: true)), "duplicate owner");
+            var group = new { channel_id = "fixture", target = new { scope = "window", window_ref = new string('a',32) },
+                request_id = Guid.NewGuid().ToString("N"), commands = new object[] { new { type = "hold", keys = new[] { "w", "d" } },
+                    new { type = "wait", ms = 500 }, new { type = "release" } } };
+            Check((await Send(group, direct: true)).GetProperty("dispatch").GetInt32() == 2 && dispatches == 2, "ordered command array");
+            Check(Denied(await Send(single, accepted: obsolete.Token, direct: true)), "request crossed listener");
+            Console.WriteLine("PASS unified input HTTP loopback: one schema, single and grouped arrays, no legacy or duplicate dispatch");
             var status = new { action = "status" };
             Check(Count(await Send()) == 10 && Denied(await Send(status)), "initial opt-in");
             _vm.Config.Skydive.ControlEnabled = _vm.Config.Skydive.ExternalEnabled = _vm.Config.Skydive.VoiceEnabled = true;

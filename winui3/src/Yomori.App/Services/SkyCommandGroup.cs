@@ -83,29 +83,19 @@ internal sealed class SkyCommandGroup(long group, long seq, List<Ready> commands
         return true;
     }
 
-    // A stateful mouse drag may only be expressed as one atomic, bounded lease.
-    // Never hold across batches or apply an unpaired release to a user's input.
-    internal Ready Gesture()
+    // Preserve a contiguous operation run as one agent submission. Notices and service
+    // outcomes remain on the host; they must never turn into synthetic key events.
+    internal Ready[] Actions()
     {
-        var first = Next;
-        if (first.Kind != "drag" || first.Body["points"] is not JsonArray { Count: 0 }) return first;
-        long oldest = first.Received;
-        var points = new JsonArray(new JsonObject());
-        for (int i = _results.Count + 1; i < commands.Count && points.Count <= 12; ++i)
+        var items = new List<Ready>();
+        foreach (var item in commands.Skip(_results.Count))
         {
-            var item = commands[i];
-            oldest = Math.Min(oldest, item.Received);
-            if (item.Kind == "release" && item.Body["keys"] == null && points.Count >= 2 &&
-                (item.Body["button"] == null || JsonNode.DeepEquals(item.Body["button"], first.Body["button"])))
-            {
-                var body = first.Body.DeepClone().AsObject();
-                body["points"] = points;
-                return first with { Body = body, Span = i - _results.Count + 1, Received = oldest };
-            }
-            if (item.Kind != "move" || item.Body["x"] == null || item.Body["y"] == null) break;
-            points.Add(new JsonObject { ["x"] = item.Body["x"]!.DeepClone(), ["y"] = item.Body["y"]!.DeepClone() });
+            if (Category(item.Kind) is < 1 or > 5) break;
+            items.Add(item);
+            if (item.Kind == "move_relative") break;
         }
-        throw new SkyRefusal(SkyDeny.Hold);
+        if (items.Count == 0) throw new SkyRefusal(SkyDeny.Unsupported);
+        return items.ToArray();
     }
     internal byte[] TakeReceipt()
     {

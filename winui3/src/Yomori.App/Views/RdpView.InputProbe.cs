@@ -171,6 +171,7 @@ public sealed partial class RdpView
         {
             long start = Stopwatch.GetTimestamp();
             e.Handled = true;
+            if (down && (ulong)e.Key == 0x77 && Yomori.Services.CodexObservationGuard.StopAutomation()) return;
             if (!Ready() || (ulong)e.Key is 0x78 or 0x7A) return;
             var (code, extended) = RdpInputMapper.MapKey((ushort)e.KeyStatus.ScanCode, e.KeyStatus.IsExtendedKey, (ulong)e.Key);
             if (code == 0) return;

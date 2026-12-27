@@ -3493,12 +3493,15 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        bool automationStopped = CodexObservationGuard.StopAutomation();
         if (VM.CodexSessions.HeaderOwns || _external != null)
         {
             CancelHeaderDrive("已手动停止 Drive。");
             e.Handled = true;
             return;
         }
+
+        if (automationStopped) { e.Handled = true; return; }
 
         // 输入控件里 F8 不拦、不停止。
         if (IsTextEntry(FocusManager.GetFocusedElement() as DependencyObject) || !VM.CanStop)

@@ -43,6 +43,9 @@ def main():
     names = {t['name'] for t in listed}
     if names != EXPECTED_TOOLS:
         raise RuntimeError(f'Unexpected tool set: {sorted(names)} != {sorted(EXPECTED_TOOLS)}')
+    inputs = [t for t in listed if t['name'] == 'yomori_input']
+    if len(inputs) != 1 or set(inputs[0]['inputSchema']['properties']) != {'channel_id', 'target', 'request_id', 'commands'}:
+        raise RuntimeError('Expected a single canonical input array interface')
     reply = rpc(args.port, 'tools/call', dict(name='yomori_status', arguments={}))['result']
     if args.expect == 'token':
         if not reply.get('isError') or '令牌' not in reply['content'][0]['text']:
@@ -62,7 +65,7 @@ def main():
             raise RuntimeError('Missing client nonce accepted')
         headers['X-Yomori-Skydive-Client'] = uuid.uuid4().hex
         status = rpc(args.port, 'tools/call', command, headers)['result']['structuredContent']
-        if status['voice'] or status['maxSteps'] != 5 or status['fps'] != 10:
+        if status['voice'] or status['maxSteps'] != 60 or status['fps'] != 10:
             raise RuntimeError('Incorrect Skydive limits')
         print('Authenticated Skydive status passed; no media or actions requested')
     print('Streamlined 10-tool MCP loopback check passed:', args.expect)

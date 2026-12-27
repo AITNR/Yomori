@@ -114,6 +114,13 @@ impl Registry {
         Life::new(hwnd, false)
     }
 
+    pub(super) fn referenced(&mut self, key: &str) -> Result<BoundWindow,String> {
+        self.prepare()?;
+        let b = &self.refs.get(key).ok_or("INPUT_REF_EXPIRED")?.1;
+        b.identity()?;
+        b.refreshed(false)
+    }
+
     pub(super) fn current_foreground(&mut self) -> Result<Option<BoundWindow>, String> {
         self.prepare()?;
         let hwnd = unsafe { GetForegroundWindow() };

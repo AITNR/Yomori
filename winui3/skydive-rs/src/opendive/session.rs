@@ -53,6 +53,7 @@ enum Event {
     Notice,
     Commands,
     Inspect,
+    TypedRefusal,
 }
 fn classify(v: &Value, answer: &Value) -> Check<Event> {
     let id = answer["id"]
@@ -102,6 +103,28 @@ fn classify(v: &Value, answer: &Value) -> Check<Event> {
         | "computer.label.updated"
         | "rate_limits.updated" => Ok(Event::Notice),
         _ => Err(26),
+    }
+}
+// Only a scoped, explicitly recoverable typed-input rejection is nonfatal. Never
+// infer recovery from free text or suppress identity, safety or transport failures.
+fn live(v: &Value, answer: &Value) -> Check<Event> {
+    match classify(v, answer) {
+        Err(45)
+            if v["type"] == "error"
+                && v["error"]["recoverable"] == true
+                && v["error"]["param"] == "input.text"
+                && v["error"]["code"] == "invalid_value"
+                && v["error"]["type"] == "invalid_request_error" =>
+        {
+            Ok(Event::TypedRefusal)
+        }
+        Err(24) => Err(match v["type"].as_str() {
+            Some("error") => 51,
+            Some("session.error") => 52,
+            Some("computer.commands") => 53,
+            _ => 54,
+        }),
+        other => other,
     }
 }
 fn message(event: Option<RtcEvent>) -> Check<(Value, u64)> {
@@ -367,7 +390,8 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>) -> Check<()> {
             _=tokio::time::sleep_until(expires)=>return Err(19),
             event=events.recv()=>{
                 let (msg,at)=message(event)?;
-                match classify(&msg,&answer)? {
+                match live(&msg,&answer)? {
+                    Event::TypedRefusal=>emit(b'N',&[])?,
                     Event::Notice=>{}, Event::Inspect=>inspect=true, Event::Created=>return Err(30),
                     Event::Commands=>if let Some(batch)=stream.ingest(&msg,at)?{emit(b'D',&batch)?;},
                 }
@@ -410,6 +434,17 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>) -> Check<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_scoped_recoverable_text_error_is_nonfatal() {
+        let a = json!({"id":"s"});
+        let mut v = json!({"type":"error","error":{"recoverable":true,"type":"invalid_request_error","code":"invalid_value","param":"input.text"}});
+        assert_eq!(classify(&v, &a), Err(45));
+        assert_eq!(live(&v, &a), Ok(Event::TypedRefusal));
+        v["session_id"] = json!("other");
+        assert_eq!(live(&v, &a), Err(22));
+        assert_eq!(live(&json!({"type":"error"}), &a), Err(51));
+        assert_eq!(live(&json!({"type":"session.error"}), &a), Err(52));
+    }
     #[test]
     fn upstream_bootstrap_contract() {
         let request = signaling::build_bootstrap_payload("", "offer", "sd-fast", "low");

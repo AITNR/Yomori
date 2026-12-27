@@ -19,9 +19,24 @@ struct GuiThreadInfo {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetGUIThreadInfo(thread: u32, info: *mut GuiThreadInfo) -> i32;
+    fn GetWindowLongW(hwnd:isize, index:i32)->i32;
+    fn GetClassNameW(hwnd:isize, buffer:*mut u16, size:i32)->i32;
 }
 
 impl BoundWindow {
+    // Text is restricted to a standard non-password edit control in this verified target.
+    pub(crate) fn safe_edit(&self) -> Option<isize> {
+        let mut info = GuiThreadInfo { size: std::mem::size_of::<GuiThreadInfo>() as u32, ..Default::default() };
+        let mut name=[0u16;64];
+        unsafe {
+            if GetGUIThreadInfo(self.window.tid,&mut info)==0 || info.focus==0 || GetAncestor(info.focus,2)!=self.window.hwnd
+                || window_owner(info.focus).ok()?.0!=self.window.pid { return None; }
+            let len=GetClassNameW(info.focus,name.as_mut_ptr(),64);
+            let style=GetWindowLongW(info.focus,-16);
+            if len!=4 || !String::from_utf16_lossy(&name[..4]).eq_ignore_ascii_case("edit") || style==0 || style & 0x820 != 0 {return None;}
+        }
+        Some(info.focus)
+    }
     pub(crate) fn sky_focus_safe(&self) -> bool { self.sky_captured().is_ok() }
 
     pub(crate) fn sky_captured(&self) -> Result<bool, String> {

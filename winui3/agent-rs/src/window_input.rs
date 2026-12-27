@@ -16,6 +16,8 @@ pub(crate) const V2: &str = "window_input_v2";
 mod click;
 #[path = "sky_action.rs"]
 pub(crate) mod sky_action;
+#[path = "automation.rs"]
+pub(crate) mod automation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Held {
@@ -137,6 +139,7 @@ impl Lease {
 
 #[derive(Default)]
 pub(crate) struct InputState {
+    automation: Option<automation::Owner>,
     lease: Option<Lease>,
     click: Option<click::Pending>,
     sequence: i64,
@@ -183,8 +186,9 @@ impl InputState {
         self.retire_control();
         Ok(())
     }
-    pub(crate) fn blocks_legacy(&self) -> bool { self.lease.is_some() }
-    pub(crate) fn recovery_clear(&self) -> bool { self.lease.is_none() && self.click.is_none() }
+    pub(crate) fn blocks_legacy(&self) -> bool { self.lease.is_some() || self.automation.is_some() }
+    pub(crate) fn capture_leased(&self) -> bool { self.lease.is_some() }
+    pub(crate) fn recovery_clear(&self) -> bool { !self.blocks_legacy() && self.click.is_none() }
     pub(crate) fn owns_lease(&self, id: &str) -> bool {
         self.lease.as_ref().is_some_and(|l| !l.releasing && l.id == id && l.expires > Instant::now())
     }
@@ -243,6 +247,7 @@ impl InputState {
     }
 
     fn stop_at(&mut self, now: Instant, send: impl FnMut(Held, bool) -> Result<(), InputSendFailure>) -> Result<(), String> {
+        self.stop_automation(None)?;
         self.video_epoch = self.video_epoch.wrapping_add(1);
         self.retire_control();
         let interrupted = self.click.take();
@@ -263,6 +268,7 @@ impl InputState {
     }
 
     pub(crate) fn tick(&mut self) -> Result<(), String> {
+        self.watch_automation()?;
         self.tick_with(Instant::now(), BoundWindow::verify, Held::dispatch)
     }
 
@@ -328,9 +334,13 @@ impl InputState {
         if action == "sky_scene" {
             if self.lease.is_some() { return Err("SKY_BUSY".into()); }
             let target = self.checked_target(frames, input, epoch, observed_epoch, busy)?;
-            if call.text == "sky_control_v3" { return frames.sky_pointer(target); }
+            if matches!(call.text.as_str(), "sky_control_v3" | "unified_input_v1") {
+                let (drag,shift) = self.automation_modifiers(target, input.control_source.as_deref())?;
+                return frames.sky_pointer(target,drag,shift);
+            }
             return Ok(frames.sky_scene(target, false, false)?.0.into());
         }
+        if self.automation.is_some() { return Err("INPUT_BUSY".into()); }
         // A steering correction can supersede a gesture during acquire. A sky_step
         // attempt consumes observed_epoch in the serial worker, even on failure.
         if action == "sky_drop_empty" {

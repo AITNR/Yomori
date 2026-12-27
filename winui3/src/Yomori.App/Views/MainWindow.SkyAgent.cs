@@ -50,7 +50,7 @@ public sealed partial class MainWindow
         if (!ExternalAllowed || lifetime.IsCancellationRequested) return null;
         var now = Environment.TickCount64;
         ExpireAgentData();
-        if (request.Action == "status") return new { busy = !AgentIdle, available = AgentIdle, voice = false, fps = 10, maxSteps = 5 };
+        if (request.Action == "status") return new { busy = !AgentIdle, available = AgentIdle, voice = false, fps = 10, maxSteps = 60 };
         if (request.Action == "targets")
         {
             if (!AgentIdle || _listingSky || _skyChoices.Count >= 96) return null;

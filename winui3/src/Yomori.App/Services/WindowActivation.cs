@@ -4,7 +4,7 @@ namespace Yomori.Services;
 
 internal readonly record struct WindowActivation(string Channel, string Exe, McpCallFrame? Command = null)
 {
-    internal static bool Token(string value) => value.Length == 32 && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '/');
+    internal static bool Token(string value) => McpInputBatch.WindowToken(value);
     internal static bool TryParse(JsonElement args, out WindowActivation request, string mode = "activate")
     {
         request = default;

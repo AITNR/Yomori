@@ -130,6 +130,30 @@ fn modifiers_safe(own_shift: bool, down: impl Fn(i32) -> bool) -> bool {
         && ![0xa1, 0x11, 0x12, 0x5b, 0x5c].iter().any(|&key| down(key))
 }
 
+fn owned_modifiers(shift: bool, ctrl: bool, alt: bool, down: impl Fn(i32) -> bool) -> bool {
+    modifiers_safe(shift, |key| !matches!(key, 0x11 | 0x12) && down(key))
+        && down(0x11) == ctrl
+        && down(0xa2) == ctrl
+        && !down(0xa3)
+        && down(0x12) == alt
+        && down(0xa4) == alt
+        && !down(0xa5)
+}
+#[test]
+fn modifiers_must_match_the_current_owner() {
+    for (ctrl, alt) in [(true, false), (false, true), (false, false), (true, true)] {
+        let down = |k| match k {
+            0x11 | 0xa2 => ctrl,
+            0x12 | 0xa4 => alt,
+            _ => false,
+        };
+        assert!(owned_modifiers(false, ctrl, alt, down));
+        assert!(!owned_modifiers(false, !ctrl, alt, down));
+        assert!(!owned_modifiers(false, ctrl, alt, |k| down(k) || k == 0xa3));
+        assert!(!owned_modifiers(false, ctrl, alt, |k| down(k) || k == 0xa5));
+    }
+}
+
 #[test]
 fn external_shift_never_modifies_a_supervised_action() {
     let left = |key| matches!(key, 0x10 | 0xa0);
@@ -198,8 +222,13 @@ impl WindowFrames {
 
     // Return only geometry in the same coordinate system as the confirmed GPU source.
     // A cursor outside the foreground client is never a default click target.
-    pub(crate) fn sky_pointer(&self, target: &BoundWindow) -> Result<String, String> {
-        let (mode, x, y) = self.sky_scene(target, false, false)?;
+    pub(crate) fn sky_pointer(
+        &self,
+        target: &BoundWindow,
+        dragging: bool,
+        own_shift: bool,
+    ) -> Result<String, String> {
+        let (mode, x, y) = self.sky_scene(target, dragging, own_shift)?;
         let r = target.window.client;
         let cursor = target.pointer_position().and_then(|[a, b]| {
             if mode == "absolute" && target.click_position(a, b).ok()? == Some([a, b]) {
@@ -237,6 +266,57 @@ impl WindowFrames {
             scope.verify(target)?;
             scope
         };
+        Self::check_mode(target, scope, dragging, own_shift, false, false)
+    }
+
+    pub(crate) fn automation_target(
+        &mut self,
+        source: &str,
+        reference: &str,
+        binding: &str,
+    ) -> Result<BoundWindow, String> {
+        let _dpi = PhysicalPixels::enter()?;
+        let target = match source {
+            "window" if !reference.is_empty() => self.selection.referenced(reference)?,
+            "desktop" if reference.is_empty() => self
+                .selection
+                .current_foreground()?
+                .ok_or("INPUT_FOREGROUND")?,
+            "sky" if self.supervised_source() && self.input_gpu.as_deref() == Some(reference) => {
+                self.for_input(Some(binding), Some(self.sequence))?.clone()
+            }
+            _ => return Err("INPUT_SOURCE".into()),
+        };
+        Ok(target)
+    }
+    pub(crate) fn automation_geometry(
+        target: &BoundWindow,
+        desktop: bool,
+        dragging: bool,
+        modifiers: (bool, bool, bool),
+    ) -> Result<(&'static str, i32, i32, i32, i32), String> {
+        let _dpi = PhysicalPixels::enter()?;
+        let scope = Scope::open(target, desktop)?;
+        let (mode, x, y) = Self::check_mode(
+            target,
+            scope,
+            dragging,
+            modifiers.0,
+            modifiers.1,
+            modifiers.2,
+        )?;
+        let r = target.window.client;
+        Ok((mode, x, y, r.right - r.left, r.bottom - r.top))
+    }
+    fn check_mode(
+        target: &BoundWindow,
+        scope: Scope,
+        dragging: bool,
+        own_shift: bool,
+        own_ctrl: bool,
+        own_alt: bool,
+    ) -> Result<(&'static str, i32, i32), String> {
+        let _dpi = PhysicalPixels::enter()?;
         let mut info = CursorInfo {
             size: std::mem::size_of::<CursorInfo>() as u32,
             ..Default::default()
@@ -245,7 +325,9 @@ impl WindowFrames {
         if unsafe { GetCursorInfo(&mut info) } == 0
             || unsafe { GetClipCursor(&mut clip) } == 0
             || info.flags > 1
-            || !modifiers_safe(own_shift, |vk| unsafe { GetAsyncKeyState(vk) } < 0)
+            || !owned_modifiers(own_shift, own_ctrl, own_alt, |vk| {
+                (unsafe { GetAsyncKeyState(vk) }) < 0
+            })
         {
             return Err("SKY_CURSOR_UNSAFE".into());
         }

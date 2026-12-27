@@ -312,6 +312,7 @@ try
     var (_, pinned, epoch) = await probe;
     legacyTiming.Report();
     Require(traceLines.Last().Contains("CaptureRpc=1:") && !traceLines.Last().Contains("AgentWork="), "Legacy reply");
+    await UnifiedInputChecks.RunAsync(server, legacy, pinned, epoch, deadline.Token);
     await CheckGpuReplies(server, legacy, pinned, epoch, windowJournal, deadline.Token);
     using (var stopObservation = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token))
     {

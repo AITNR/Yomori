@@ -5984,7 +5984,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         if (string.IsNullOrWhiteSpace(id) || !IsSurfacePoppedOut(id) || !CanActivateWindow(id)) return null;
         var channel = Config.Rdp.Channels.FirstOrDefault(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase));
-        if (channel is null || AllInputLocked(channel.Id) || channel.InputLocked || _agentSessions.IsBusyForDailyPlan(channel)) return null;
+        if (channel is null || AutomationBlocksManual(channel.Id) || channel.InputLocked || _agentSessions.IsBusyForDailyPlan(channel)) return null;
         var generation = _agentSessions.TryGetServer(channel)?.CurrentGeneration;
         return generation is null ? null : (channel.Host, channel.User, generation);
     }
@@ -6190,7 +6190,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         var manual = manualLocked ?? SurfaceChannelPreference(key)?.InputLocked == true;
-        var locked = AllInputLocked(key) || (!_mstscaxFullScreenInput.ContainsKey(key) && (manual || IsMstscaxLayoutLocked(key)));
+        var locked = AutomationBlocksManual(key) || (!_mstscaxFullScreenInput.ContainsKey(key) && (manual || IsMstscaxLayoutLocked(key)));
         return surface.SetInputEnabled(!locked, AppendLog) ? locked : null;
     }
 

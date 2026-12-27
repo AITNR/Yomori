@@ -5,7 +5,8 @@ src/media/capture.rs (H.264 splitting) and adapted src/core/session.rs and
 src/input/executor.rs and named aliases from src/input/keymap.rs. Native command
 families and ordered outcomes use bounded, versioned IPC. The controller owns
 credentials and authorizes gestures; the session agent checks foreground, cursor,
-leases and release evidence. No unbounded holds or arbitrary target text.
+leases and release evidence. Shared input_commands.rs adapts the same command
+normalization for the session agent and the RTC worker. No unbounded holds or arbitrary target text.
 No upstream account pool, recording or direct controller desktop injection.
 SkydiveRTC.dll is an external dependency of the installed Codex desktop app;
 it is not covered by this notice and is not included in this distribution.
