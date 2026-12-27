@@ -43,7 +43,8 @@ fn read_packet(input: &mut impl Read) -> Result<Packet> {
         b'M' => voice::PACKET_SIZE,
         b'A' => 262144,
         b'K' => 16384,
-        b'I' => 4096,
+        b'I' => 16384,
+        b'H' => 1,
         b'V' => 2_097_152,
         _ => return Err(()),
     };
@@ -302,31 +303,47 @@ async fn offer(local: bool, voice: bool) -> Result<(Peer, String)> {
         sdp,
     ))
 }
-fn forward(bytes: &[u8], answer: &Value) -> Result<bool> {
-    let v: Value = serde_json::from_slice(bytes).map_err(|_| ())?;
-    let id = answer["id"].as_str().filter(|s| !s.is_empty()).ok_or(())?;
-    if v.get("session_id").is_some_and(|x| x.as_str() != Some(id)) {
-        return Err(());
-    }
-    match v["type"].as_str() {
-        Some("session.created")
-            if v["session"]["id"].as_str() == Some(id)
-                && v["session"].get("type").is_none_or(|x| x == "skydive")
-                && v["session"]
-                    .get("model")
-                    .is_none_or(|x| x == &answer["model"]) =>
-        {
-            Ok(false)
+#[derive(Debug, PartialEq, Eq)]
+enum Event { Created, Notice, Commands }
+
+// Only known non-action notifications may be ignored. All error paths return a
+// fixed class, never the event type, model response, SDP or an identifier.
+fn classify(bytes: &[u8], answer: &Value) -> std::result::Result<Event, u8> {
+    let v: Value = serde_json::from_slice(bytes).map_err(|_| 21u8)?;
+    let id = answer["id"].as_str().filter(|s| !s.is_empty()).ok_or(22u8)?;
+    if v.get("session_id").is_some_and(|x| x.as_str() != Some(id)) { return Err(22); }
+    if v.get("error").is_some_and(|e| !e.is_null()) { return Err(24); }
+    let kind = v["type"].as_str().ok_or(21u8)?;
+    match kind {
+        "session.created" | "session.updated" => {
+            let session = &v["session"];
+            if !session.is_object() || session.get("id").is_some_and(|x| x.as_str() != Some(id))
+                || (kind == "session.created" && session["id"].as_str() != Some(id)) { return Err(22); }
+            if session.get("type").is_some_and(|x| x != "skydive")
+                || session.get("model").is_some_and(|x| x != &answer["model"]) { return Err(23); }
+            Ok(if kind == "session.created" { Event::Created } else { Event::Notice })
         }
-        Some("computer.commands") => Ok(true),
-        Some(
-            "telemetry.frame"
-            | "input.accepted"
-            | "computer.label.updated"
-            | "session.updated"
-            | "rate_limits.updated",
-        ) => Ok(false),
-        _ => Err(()),
+        "computer.commands" => Ok(Event::Commands),
+        "computer.inspect.started" | "computer.inspect.completed" | "telemetry.frame" |
+        "input.accepted" | "computer.label.updated" | "rate_limits.updated" => Ok(Event::Notice),
+        "error" | "session.error" => Err(24),
+        k if k.starts_with("computer.safety.") || k.starts_with("safety.") => Err(25),
+        _ => Err(26),
+    }
+}
+
+async fn wait_created(peer: &mut Peer, answer: &Value) -> std::result::Result<(), u8> {
+    let until = tokio::time::Instant::now() + SECOND * 8;
+    loop {
+        tokio::select! { biased;
+            _ = peer.closed.changed() => return Err(12),
+            _ = tokio::time::sleep_until(until) => return Err(28),
+            event = peer.events.recv() => match classify(&event.ok_or(29u8)?, answer)? {
+                Event::Created => return Ok(()),
+                Event::Notice => continue,
+                Event::Commands => return Err(27),
+            }
+        }
     }
 }
 fn checked_append(data: Vec<u8>) -> Result<String> {
@@ -336,7 +353,7 @@ fn checked_append(data: Vec<u8>) -> Result<String> {
     let message = v["text"].as_str().ok_or(())?;
     if v.as_object().is_none_or(|o| o.len() != 4) || v["type"] != "input.text.append" || v["source"] != "typed"
         || id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit())
-        || message.trim().is_empty() || message.chars().count() > 256 || message.chars().any(char::is_control) {
+        || message.trim().is_empty() || message.encode_utf16().count() > 1500 || message.chars().any(|ch| ch.is_control() && ch != '\n') {
         return Err(());
     }
     Ok(v.to_string())
@@ -367,7 +384,7 @@ async fn run(mut rx: mpsc::Receiver<Packet>, stage: &mut u8) -> Result<()> {
     *stage = 6;
     let desc = RTCSessionDescription::answer(remote.to_owned()).map_err(|_| ())?;
     *stage = 7;
-    peer.pc.set_remote_description(desc).await.map_err(|_| ())?;
+    timeout(SECOND * 6, peer.pc.set_remote_description(desc)).await.map_err(|_| ())?.map_err(|_| ())?;
     *stage = 8;
     // Let transient network negotiation finish within the controller's outer budget.
     tokio::select! {
@@ -377,19 +394,31 @@ async fn run(mut rx: mpsc::Receiver<Packet>, stage: &mut u8) -> Result<()> {
         _ = tokio::time::sleep(SECOND * 30) => return Err(()),
     }
     if *peer.closed.borrow() { *stage = 9; return Err(()); }
+    if let Err(code) = wait_created(&mut peer, &answer).await {
+        *stage = code;
+        return Err(());
+    }
     *stage = 11;
     reply(b'R', &[])?;
     let mut previous = None;
     let mut encoder = voice::VoiceEncoder::default();
+    let mut expires = tokio::time::Instant::now() + SECOND * 30;
     loop {
         tokio::select! {biased;
          _=peer.closed.changed()=>{*stage=12;return Err(())},
+         _=tokio::time::sleep_until(expires)=>{*stage=19;return Err(())}
          event=peer.events.recv()=>{
-          *stage=13;
+          *stage=29;
           let msg=event.ok_or(())?;
-          if forward(&msg,&answer)?{if previous.is_none(){return Err(());}reply(b'D',&msg)?;}
+          match classify(&msg,&answer) {
+           Ok(Event::Notice)=>{},
+           Ok(Event::Created)=>{*stage=30;return Err(())},
+           Ok(Event::Commands)=>{*stage=31;reply(b'D',&msg)?;},
+           Err(code)=>{*stage=code;return Err(())},
+          }
          }
-         packet=rx.recv()=>{*stage=14;match packet.ok_or(())?{
+         packet=rx.recv()=>{*stage=14;expires=tokio::time::Instant::now()+SECOND*30;match packet.ok_or(())?{
+          (b'H',data) if data.as_slice()==[0]=>{previous=None;reply(b'h',&[])?;}
           (b'V',data) if data.len()>=13 && matches!(&data[8..],[0,0,1,..]|[0,0,0,1,..])=>{
            *stage=15;
            let stamp=u64::from_le_bytes(data[..8].try_into().unwrap());
@@ -409,7 +438,7 @@ async fn run(mut rx: mpsc::Receiver<Packet>, stage: &mut u8) -> Result<()> {
             reply(b'm',&[])?;
            } else {reply(b'x',&[])?;}
           }
-          (b'I',data) if previous.is_some() && !voice=>{
+          (b'I',data) if previous.is_some()=>{
            *stage=17;
            let msg=checked_append(data)?;
            timeout(SECOND,peer.dc.send_text(msg)).await.map_err(|_|())?.map_err(|_|())?;
@@ -425,7 +454,6 @@ async fn run(mut rx: mpsc::Receiver<Packet>, stage: &mut u8) -> Result<()> {
           }
           _=>return Err(())
          }}
-         _=tokio::time::sleep(SECOND*30)=>{*stage=19;return Err(())}
         }
     }
 }
@@ -443,11 +471,10 @@ async fn main() {
         std::process::exit(2);
     });
     let mut stage = 1;
-    let code = match timeout(SECOND * 125, run(rx, &mut stage)).await {
-        Ok(Ok(())) => return,
-        Ok(Err(())) => stage,
-        Err(_) => 20,
-    };
+    // Lifetime is bounded by the owning job and active IPC watchdog. An idle
+    // console renews only via local H packets, never via unsolicited remote traffic.
+    if run(rx, &mut stage).await.is_ok() { return; }
+    let code = stage;
     let _ = reply(b'E', &[code]);
     std::process::exit(1);
 }
@@ -499,11 +526,14 @@ mod tests {
             }
             assert_eq!(count,1);
             (&mut client.opened).await.unwrap();up.await.unwrap();
+            dc.send_text(r#"{"type":"computer.inspect.started"}"#).await.unwrap();
+            dc.send_text(r#"{"type":"session.created","session":{"id":"loopback"}}"#).await.unwrap();
+            wait_created(&mut client,&serde_json::json!({"id":"loopback"})).await.unwrap();
             let command=r#"{"type":"computer.commands","batch_seq":1,"updates":[{"op":"ready","command_id":"one","command":{"type":"stop"}}]}"#;
             dc.send_text(command).await.unwrap();
             let msg=client.events.recv().await.unwrap();
             assert_eq!(msg.as_ref(),command.as_bytes());
-            assert!(forward(&msg,&serde_json::json!({"id":"loopback"})).unwrap());
+            assert_eq!(classify(&msg,&serde_json::json!({"id":"loopback"})),Ok(Event::Commands));
             let result=r#"{"type":"computer.command.results","results":[{"command_id":"one","status":"succeeded"}]}"#;
             client.dc.send_text(result).await.unwrap();
             assert_eq!(received.recv().await.unwrap().as_ref(),result.as_bytes());
@@ -511,6 +541,9 @@ mod tests {
             let append=checked_append(typed.to_string().into_bytes()).unwrap();
             client.dc.send_text(append).await.unwrap();
             assert_eq!(serde_json::from_slice::<Value>(&received.recv().await.unwrap()).unwrap(),typed);
+            let another=serde_json::json!({"type":"input.text.append","event_id":"evt_2234567890abcdef1234567890abcdef","source":"typed","text":"第二条"});
+            client.dc.send_text(checked_append(another.to_string().into_bytes()).unwrap()).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&received.recv().await.unwrap()).unwrap(),another);
             assert!(checked_append(result.as_bytes().to_vec()).is_err());
             client.pc.close().await.unwrap();server.close().await.unwrap();
         }).await.unwrap();
@@ -518,16 +551,14 @@ mod tests {
     #[test]
     fn session_binding() {
         let a = serde_json::json!({"id":"abc","model":"sd-fast"});
-        assert_eq!(
-            forward(br#"{"type":"session.created","session":{"id":"abc"}}"#, &a),
-            Ok(false)
-        );
-        assert!(forward(br#"{"type":"session.created","session":{"id":"b"}}"#, &a).is_err());
-        assert!(forward(br#"{"type":"computer.safety.started"}"#, &a).is_err());
-        assert_eq!(
-            forward(br#"{"type":"computer.commands","session_id":"abc"}"#, &a),
-            Ok(true)
-        );
+        assert_eq!(classify(br#"{"type":"session.created","session":{"id":"abc"}}"#, &a), Ok(Event::Created));
+        assert_eq!(classify(br#"{"type":"computer.inspect.started"}"#, &a), Ok(Event::Notice));
+        assert_eq!(classify(br#"{"type":"session.created","session":{"id":"b"}}"#, &a), Err(22));
+        assert_eq!(classify(br#"{"type":"session.updated","session":{"model":"other"}}"#, &a), Err(23));
+        assert_eq!(classify(br#"{"type":"computer.safety.started"}"#, &a), Err(25));
+        assert_eq!(classify(br#"{"type":"error"}"#, &a), Err(24));
+        assert_eq!(classify(br#"{"type":"unknown"}"#, &a), Err(26));
+        assert_eq!(classify(br#"{"type":"computer.commands","session_id":"abc"}"#, &a), Ok(Event::Commands));
     }
     #[test]
     fn audio_placeholder_cannot_send_or_receive() {

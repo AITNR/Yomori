@@ -22,9 +22,10 @@ public sealed partial class MainWindow
         var left = HeaderBrand.ActualWidth + HeaderBrand.Margin.Left + 6;
         if (_headerDrive)
         {
-            var room = Math.Clamp(width - left - right - 116, 188, 510);
+            var room = Math.Clamp(width - left - right - 116, 206, 560);
             HeaderDriveGroup.Width = room;
-            DriveTargetLabel.Visibility = room < 350 ? Visibility.Collapsed : Visibility.Visible;
+            DriveProgress.MaxWidth = room < 275 ? 24 : room < 370 ? 48 : 74;
+            DriveTargetLabel.Visibility = room < 390 ? Visibility.Collapsed : Visibility.Visible;
         }
         var commands = _headerDrive ? HeaderDriveGroup.Width : HeaderSubpageRunGroup.ActualWidth;
         left = Math.Max(left, Math.Min(right, width - right - commands - 200));

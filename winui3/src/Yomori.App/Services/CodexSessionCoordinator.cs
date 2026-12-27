@@ -73,10 +73,11 @@ internal sealed class CodexSessionCoordinator
         return Task.CompletedTask;
     }
 
-    internal async Task ExecuteAsync(Func<CancellationToken, Task> work, bool retainPreview = false)
+    internal async Task ExecuteAsync(Func<CancellationToken, Task> work, bool retainPreview = false, bool console = false)
     {
         if (Busy || _cleanupFailed) throw new CodexFailure("上一项操作尚未清理完成。");
-        using var operation = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+        using var operation = new CancellationTokenSource();
+        if (!console) operation.CancelAfter(TimeSpan.FromMinutes(5));
         _operation = operation;
         var settled = _settled = new(TaskCreationOptions.RunContinuationsAsynchronously);
         bool keep = false, unconfirmed = false;
@@ -178,11 +179,11 @@ internal sealed class CodexSessionCoordinator
         if (!CanDrive || Testing || _slot == null ||
             (window.Controlled ? policy?.Valid != true || input != null : !_slot.IsTestWindow || input == null) ||
             !ReferenceEquals(window, Preview) || !ReferenceEquals(window, _bound) ||
-            (string.IsNullOrWhiteSpace(task) && !control.VoiceAllowed) || task.Length > 800 || account.Workspace != engine.Workspace ||
+            (control.LocalConsole ? !window.Controlled || task.Length != 0 : string.IsNullOrWhiteSpace(task) && !control.VoiceAllowed) || task.Length > 800 || account.Workspace != engine.Workspace ||
             _grant is not { } grant || !grant.TryControl())
             throw new CodexFailure("需要预览并授权同一控制目标。", CodexIssue.Target);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(stop, grant.Token);
-        linked.CancelAfter(TimeSpan.FromSeconds(90));
+        if (!control.LocalConsole) linked.CancelAfter(TimeSpan.FromSeconds(90));
         var ct = linked.Token;
         void Check()
         {
@@ -231,11 +232,11 @@ internal sealed class CodexSessionCoordinator
                     FailureLog.Write("sky.paused", code: 0, level: FailureLog.Level.Info, localOnly: true);
                     if (FreeRdpChannelInput.HasPending || !(bound?.Resumable ?? input!.Resumable) || drive.Confirmed >= 5) throw SkyReceipt.Invalid();
                     Check();
-                    status("已暂停 · 15 秒内可继续，继续时不会自动开麦");
+                    status(control.LocalConsole ? "已暂停 · 15 秒内可恢复待命，不重发指令" : "已暂停 · 15 秒内可继续，继续时不会自动开麦");
                     await control.WaitForResumeAsync(ct);
                     Check();
                     if (PreviewExpired) throw SkyReceipt.Invalid();
-                    bound?.Reset();
+                    if (control.LocalConsole) bound!.EndRound(); else bound?.Reset();
                     await client.RequireAccountAsync(account, ct);
                     await Observe(ct);
                     status("正在重新核对连接，麦克风已关闭…");

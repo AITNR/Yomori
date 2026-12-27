@@ -22,6 +22,32 @@ internal sealed record SkyAudioInput(string Id, string Name, int Flags)
         !external && (open || prepared && preference);
 }
 
+// A local connection can remain idle. Only an explicit send or microphone gesture
+// starts an execution budget. A correction can never extend an active budget.
+internal sealed class SkyConsoleRound(Func<long> clock)
+{
+    private long _started, _published;
+    internal bool Active { get; private set; }
+    internal bool Expired => Active && clock() - _started >= 90_000;
+    internal bool HasText { get; private set; }
+    internal void Start()
+    {
+        if (Active) return;
+        Active = true;
+        _started = clock();
+        _published = long.MaxValue;
+        HasText = false;
+    }
+    internal void Published(bool text)
+    {
+        if (!Active || Expired) throw new InvalidOperationException("指令已过期。");
+        _published = clock();
+        HasText |= text;
+    }
+    internal bool Allows(long received) => Active && !Expired && received > _published;
+    internal void End() { Active = HasText = false; _published = long.MaxValue; }
+}
+
 // One control per explicitly authorized run. Each resume creates a new peer, never reuses queued actions.
 internal sealed class SkyRunControl(string? deviceId)
 {
@@ -29,6 +55,27 @@ internal sealed class SkyRunControl(string? deviceId)
     private TaskCompletionSource? _resume;
     internal bool VoiceAllowed => !string.IsNullOrWhiteSpace(deviceId);
     internal bool LineInput { get; init; }
+    internal bool LocalConsole { get; init; }
+    internal bool MediaReady { get; set; }
+    internal bool HasInstruction => _queued != null;
+    internal bool Sending => _queued != null || _sending != null;
+    internal bool Sharing { get; set; }
+    private string? _sending;
+    internal bool SubmitLocal(string text)
+    {
+        if (!LocalConsole || !Connected || Paused || Sending || string.IsNullOrWhiteSpace(text) ||
+            text.Length > 800 || text.Any(char.IsControl) || InstructionStatus == null) return false;
+        var id = Guid.NewGuid().ToString("N");
+        _queued = (id, text);
+        InstructionStatus(id, "queued");
+        return true;
+    }
+    internal void Sent(string id)
+    {
+        if (_sending != id) return;
+        _sending = null;
+        InstructionStatus?.Invoke(id, "sent");
+    }
     internal string DeviceId => deviceId ?? throw new InvalidOperationException();
     internal bool Paused => _resume != null;
     internal bool CanResume { get; private set; }
@@ -43,7 +90,7 @@ internal sealed class SkyRunControl(string? deviceId)
     internal Action<int>? StepReleased { get; set; }
     internal bool Enqueue(string id, string text)
     {
-        if (!Connected || Paused || VoiceAllowed || _queued != null || InstructionStatus == null ||
+        if (LocalConsole || !Connected || Paused || VoiceAllowed || _queued != null || InstructionStatus == null ||
             !Guid.TryParseExact(id, "N", out _) || string.IsNullOrWhiteSpace(text) || text.Length > 256 || text.Any(char.IsControl)) return false;
         _queued = (id, text);
         return true;
@@ -52,7 +99,15 @@ internal sealed class SkyRunControl(string? deviceId)
     {
         var item = _queued;
         _queued = null;
+        if (item.HasValue) _sending = item.Value.Id;
         return item;
+    }
+
+    internal void DiscardQueued()
+    {
+        var item = _queued;
+        _queued = null;
+        if (item.HasValue) InstructionStatus?.Invoke(item.Value.Id, "discarded");
     }
 
     internal void Pause()
@@ -80,7 +135,10 @@ internal sealed class SkyRunControl(string? deviceId)
     internal void Disconnect()
     {
         Connected = false;
-        if (TakeInstruction() is { } item) InstructionStatus?.Invoke(item.Id, "discarded");
+        MediaReady = Sharing = false;
+        DiscardQueued();
+        if (_sending is { } id) InstructionStatus?.Invoke(id, "unknown");
+        _sending = null;
         Voice.Disconnect();
     }
     internal async Task WaitForResumeAsync(CancellationToken token)
@@ -140,6 +198,10 @@ internal sealed class SkyVoiceGate(Func<long>? clock = null)
             _previousActive = stamp;
             if (++_activeFrames >= 6) _audibleSince = Environment.TickCount64;
         }
+    }
+    internal void EndRound()
+    {
+        lock (_sync) { Mute(); _audibleSince = long.MaxValue; _activeFrames = 0; }
     }
     internal void SetReady() { lock (_sync) { _audibleSince = long.MaxValue; _ready = true; } }
     internal long Enable()

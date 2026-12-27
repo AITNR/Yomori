@@ -142,6 +142,40 @@ fn external_shift_never_modifies_a_supervised_action() {
 }
 
 impl WindowFrames {
+    // Renew only an existing, precisely scoped lifetime. Discard all capture and
+    // input evidence while idle; only a new WGC frame can arm the next action.
+    pub(crate) fn sky_idle(
+        &mut self,
+        c: &desktop::CallParams,
+        exe: &str,
+        epoch: u64,
+    ) -> Result<String, String> {
+        if epoch != self.epoch || self.input_fence.is_some() {
+            return Err("SKY_STALE".into());
+        }
+        let g = self
+            .sources
+            .iter_mut()
+            .find(|g| {
+                !g.observe
+                    && g.token == c.key
+                    && g.target.exe.eq_ignore_ascii_case(exe)
+                    && g.last_use.elapsed() < Duration::from_secs(35)
+            })
+            .ok_or("SKY_SOURCE")?;
+        g.scope.ok_or("SKY_SCOPE")?.verify(&g.target)?;
+        g.source = None;
+        g.pending = None;
+        g.last_use = Instant::now();
+        if self.input_gpu.as_ref() == Some(&g.token) {
+            self.latest_input = None;
+            self.sky_confirmation = None;
+            self.input_gpu = None;
+            self.last = None;
+        }
+        Ok("idle".into())
+    }
+
     pub(crate) fn supervised_source(&self) -> bool {
         self.sources
             .iter()

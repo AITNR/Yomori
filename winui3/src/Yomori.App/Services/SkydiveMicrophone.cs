@@ -57,7 +57,7 @@ internal static class SkydiveMicrophone
                     }
                     if (gate.ActiveEpoch == 0) { gate.Mute(); control.Changed?.Invoke(); }
                 }
-                if (worker == null && gate.ActiveEpoch is > 0)
+                if (worker == null && control.MediaReady && gate.ActiveEpoch is > 0)
                 {
                     epoch = gate.ActiveEpoch;
                     long generation = epoch;

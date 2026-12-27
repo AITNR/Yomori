@@ -8,6 +8,29 @@ internal sealed partial class WindowGpuCapture
     internal int ClientWidth => _slot.Layout.Width;
     internal int ClientHeight => _slot.Layout.Height;
 
+    internal async Task VerifyIdleAsync(CancellationToken ct)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        if (!Window.Controlled || Expired || _last <= 0) throw SkyReceipt.Invalid();
+        long began = Environment.TickCount64;
+        McpReplyFrame reply;
+        try
+        {
+            reply = await QueryAsync(Window.Target, new McpCallFrame { Op = "sky_idle_v1", Key = _binding,
+                ProcessExe = Window.Exe }, ct).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex) when (ex is not AgentSessionServer.CaptureUnconfirmedException)
+        {
+            FailureLog.Write("sky.idle-target", code: ex.HResult, localOnly: true, level: FailureLog.Level.Warning);
+            throw new CodexFailure("目标已变化或代理不支持待命，请确认前台窗口并更新、重连配套代理。", CodexIssue.Target);
+        }
+        if (reply.Data != "idle" || reply.WindowBinding != null || reply.FrameSeq != 0)
+            throw new CodexFailure("无法保持原窗口，请更新配套代理并重新选择目标。", CodexIssue.Target);
+        _confirmed = null;
+        CursorMode = "unknown";
+        _lastReadStarted = began;
+    }
+
     private async Task ConfirmAsync(McpReplyFrame source, string slot, string? lease, long? after, CancellationToken ct)
     {
         var reply = await QueryAsync(Window.Target, new McpCallFrame { Op = "gpu_v2_confirm", Text = slot,

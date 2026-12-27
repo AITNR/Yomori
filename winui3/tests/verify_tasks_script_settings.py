@@ -1297,7 +1297,7 @@ def test_plan_header_and_flyout() -> None:
     drive = read_text(VIEWS / "MainWindow.SkydiveHeader.cs")
     header_xml = read_text(VIEWS / "MainWindow.xaml")
     settings_xml = read_text(VIEWS / "SettingsPage.xaml")
-    require_in_order(header_xml, 'x:Name="DriveTargetButton"', 'x:Name="DriveCommand"', 'x:Name="DriveMic"', 'x:Name="DriveStart"',
+    require_in_order(header_xml, 'x:Name="DriveTargetButton"', 'x:Name="DriveCommand"', 'x:Name="DriveSend"', 'x:Name="DriveMic"', 'x:Name="DriveStart"',
                      where="one compact target, text, microphone, play/pause row")
     require('control.Pause()' in drive and 'control.Resume()' in drive and 'control.Voice.Mute()' in drive and
             'x:Name="SkyVoiceEnabled"' in settings_xml and 'x:Name="SkyMicrophone"' in settings_xml,
@@ -1316,6 +1316,16 @@ def test_plan_header_and_flyout() -> None:
             "supervised desktop must be opt-in; Agent cannot inherit the microphone")
     require('_pausedLocally = true; control.Pause()' in drive and '_pausedLocally = false; control.Resume()' in drive,
             "local pause must not authorize an external resume")
+    require('DriveCommand.TextCompositionStarted' in drive and 'DriveCommand.TextCompositionEnded' in drive and
+            'DriveCommand.KeyDown' in drive and 'e.KeyStatus.WasKeyDown' in drive and
+            'DriveSend.Click += (_, _) => SendDriveText()' in drive and 'control.SubmitLocal(' in drive and
+            '_draftVersion == _sentVersion' in drive and 'string instruction = console ? ""' in drive and
+            'if (!_driveBusy && !LocalDrive) _driveArmed = false' in drive,
+            "local console must support IME-safe explicit send, draft retention and empty launch")
+    require('DriveCommand.Visibility = waiting ? Visibility.Collapsed' not in drive and
+            'DriveProgress" Grid.Column="1"' in header_xml and 'DriveCommand" Grid.Column="2"' in header_xml and
+            'DriveSend" Grid.Column="3"' in header_xml and 'VerticalContentAlignment="Center"' in header_xml,
+            "status must not replace the live draft or overlap the send button")
     choose_drive = method_code(drive, "AddSkydiveChoice")
     require_in_order(choose_drive, "CurrentChannelFlyout.Hide()", "generation != _channelFlyoutGeneration",
                      "SetDriveHeader(true)", where="Skydive switches in place")

@@ -344,6 +344,77 @@ internal static class SkydiveChecks
         Console.WriteLine("PASS Skydive command stream, cancellation, one-use proof, bounded actions and receipts");
     }
 
+    private static async Task ConsoleChecks()
+    {
+        long now = 0;
+        var round = new SkyConsoleRound(() => now);
+        foreach (var idle in new[] { 30001, 90001, 125001, 300001 })
+        {
+            now = idle;
+            Require(!round.Active && !round.Expired && !round.Allows(now));
+        }
+        round.Start();
+        Require(!round.Allows(now));
+        round.Published(true);
+        Require(!round.Allows(now) && round.Allows(++now));
+        long previous = now;
+        now += 89000;
+        round.Start(); // a correction does not reset the 90 second budget
+        round.Published(true);
+        Require(!round.Allows(previous) && round.Allows(++now));
+        now += 1000;
+        Require(round.Expired && !round.Allows(now));
+        round.End(); now += 300001;
+        Require(!round.Active && !round.HasText && !round.Expired);
+        round.Start(); round.Published(false);
+        Require(!round.HasText && !round.Allows(previous) && round.Allows(++now));
+        round.End();
+        foreach (bool voice in new[] { false, true })
+        {
+            var handler = new Fake { WithVoice = voice, Answer = voice ? Accepted.Replace("a=inactive", "a=recvonly") : Accepted };
+            using var backend = new SkydiveBackend(Token(), "user", handler);
+            var engine = new SkydiveEngine("workspace", "sd-fast", "low");
+            string offer = voice ? VoiceOffer : Sdp;
+            await Reject(() => backend.ExchangeAsync(engine, offer, Sentinel, default, () => { }, voice, true, true), CodexIssue.Signaling);
+            await Reject(() => backend.ExchangeAsync(engine, offer, null, default, null, voice, true, true), CodexIssue.Signaling);
+            await backend.ExchangeAsync(engine, offer, null, default, () => { }, voice, true, true);
+            Require(handler.Posts == 1);
+            using var segment = new CancellationTokenSource();
+            var phases = new List<string>();
+            var control = new SkyRunControl(voice ? "synthetic" : null) { LocalConsole = true,
+                InstructionStatus = (_, state) => phases.Add(state) };
+            control.Attach(segment);
+            Require(!control.SubmitLocal("early"));
+            control.Ready();
+            Require(!control.MediaReady && !control.Sharing && !control.Voice.Enabled);
+            Require(!control.SubmitLocal(" ") && !control.SubmitLocal(new string('a', 801)) && !control.SubmitLocal("a\nb"));
+            Require(!control.Enqueue(Guid.NewGuid().ToString("N"), "foreign"));
+            var ids = new HashSet<string>();
+            foreach (string text in new[] { "第一条", "第二条", new string('中', 800) })
+            {
+                Require(control.SubmitLocal(text) && !control.SubmitLocal(text) && control.HasInstruction);
+                var item = control.TakeInstruction()!.Value;
+                Require(item.Text == text && ids.Add(item.Id) && !control.SubmitLocal("duplicate"));
+                control.Sent("stale"); Require(control.Sending);
+                control.Sent(item.Id); Require(!control.Sending && phases[^1] == "sent");
+            }
+            Require(control.SubmitLocal("cancel-at-round-end"));
+            control.DiscardQueued();
+            Require(control.TakeInstruction() == null && phases[^1] == "discarded");
+            Require(control.SubmitLocal("pending"));
+            var pending = control.TakeInstruction()!.Value;
+            control.Pause(); control.Sent(pending.Id);
+            Require(phases[^1] == "unknown" && !control.SubmitLocal("while paused") && !control.Sending);
+            var resume = control.WaitForResumeAsync(default);
+            control.Resume(); await resume;
+            using var next = new CancellationTokenSource();
+            control.Attach(next); control.Ready();
+            Require(!control.Voice.Enabled && control.TakeInstruction() == null && control.SubmitLocal("new"));
+            control.Disconnect(); Require(!control.Sending && !control.SubmitLocal("closed"));
+        }
+        Console.WriteLine("PASS Skydive local console: empty launch, idle deadlines, repeated text, no replay, voice isolation");
+    }
+
     private static async Task VoiceChecks()
     {
         var answer = Accepted.Replace("a=inactive", "a=recvonly");
@@ -470,6 +541,7 @@ internal static class SkydiveChecks
         }
         Require(!SkydiveBackend.ValidMedia(Sdp, true) && !SkydiveBackend.ValidMedia(Accepted, false));
         Console.WriteLine("PASS Skydive SDP: inactive Opus only, no audio source, reject live or ambiguous directions");
+        await ConsoleChecks();
         await VoiceChecks();
         Commands();
         Hybrid();

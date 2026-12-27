@@ -21,6 +21,13 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     internal string Strategy => policy.Strategy;
     internal void Reset() { _mode.Reset(); _code = 0; _transitionAt = 0; }
 
+    internal void EndRound()
+    {
+        if (_pending || _turn != null || FreeRdpChannelInput.HasPending) throw SkyReceipt.Invalid();
+        Reset();
+        Confirmed = 0;
+    }
+
     // Invoked inside the serialized capture/encode operation, before committing this particular texture.
     internal int Stamp()
     {

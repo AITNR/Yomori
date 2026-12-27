@@ -26,6 +26,8 @@ internal sealed partial class SkydiveCommands
     internal SkydiveCommands(Func<long> clock) => _clock = clock;
     private long _batch = -1;
     private int _updates;
+    // Per-connection replay retention stays bounded, even across many local instructions.
+    private const int MaxCommandIds = 4096;
     private readonly Dictionary<string, (JsonObject Body, long Started)> _drafts = new(StringComparer.Ordinal);
     private readonly HashSet<string> _used = new(StringComparer.Ordinal);
     private string? _proof;
@@ -63,7 +65,7 @@ internal sealed partial class SkydiveCommands
         var ready = new List<Ready>();
         foreach (var change in updates.EnumerateArray())
         {
-            if (++_updates > 512 || CodexRpc.Text(change, "command_id") is not { Length: > 0 and <= 128 } id ||
+            if (++_updates > 65536 || CodexRpc.Text(change, "command_id") is not { Length: > 0 and <= 128 } id ||
                 !id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.') || _used.Contains(id)) throw Invalid();
             bool open = _drafts.TryGetValue(id, out var draft);
             if ((continuing && !open) || (open && received - draft.Started is < 0 or >= 5000)) throw Invalid();
@@ -86,7 +88,7 @@ internal sealed partial class SkydiveCommands
                     if (open && body != null && draft.Body.Any(field => !JsonNode.DeepEquals(field.Value, body[field.Key])))
                         throw Invalid(); // A final payload cannot silently change the streamed action.
                     _drafts.Remove(id);
-                    if (_used.Count >= 20 || !_used.Add(id)) throw Invalid();
+                    if (_used.Count >= MaxCommandIds || !_used.Add(id)) throw Invalid();
                     ready.Add(new(id, body ?? draft.Body ?? throw Invalid(), open ? draft.Started : received));
                     break;
                 case "cancelled": throw new CodexFailure("服务已撤回操作，已停止本轮。", CodexIssue.Cancelled);
@@ -99,6 +101,8 @@ internal sealed partial class SkydiveCommands
             throw new CodexFailure("服务已请求立即停止，本轮输入已撤销。", CodexIssue.Cancelled);
         return ready;
     }
+
+    internal void ClearProof() { _proof = null; _proofAt = 0; }
 
     private static void Only(JsonObject obj, params string[] allowed)
     {

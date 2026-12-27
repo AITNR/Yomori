@@ -252,10 +252,10 @@ internal sealed class SkydiveBackend : IDisposable
         return new CodexFailure($"实时应答 {reason}：{detail}。{hint}", CodexIssue.Signaling);
     }
 
-    internal async Task<byte[]> ExchangeAsync(SkydiveEngine engine, string sdp, string? task, CancellationToken ct, Action? authorize = null, bool voice = false, bool supervised = false)
+    internal async Task<byte[]> ExchangeAsync(SkydiveEngine engine, string sdp, string? task, CancellationToken ct, Action? authorize = null, bool voice = false, bool supervised = false, bool console = false)
     {
         if (engine.Workspace != _workspace) throw new CodexFailure("登录工作区已改变，请重新核对账号。", CodexIssue.Workspace);
-        if ((voice && task == null) || !ValidMedia(sdp, answer: false, voice: voice)) throw Signaling();
+        if ((console && (!supervised || task != null || authorize == null)) || (voice && task == null && !console) || !ValidMedia(sdp, answer: false, voice: voice)) throw Signaling();
         SkydiveEngine.Validate(engine.Model, engine.Effort);
         if (task != null && (string.IsNullOrWhiteSpace(task) || task.Length > (supervised ? 1500 : 1000) || authorize == null)) throw Signaling();
         object[] input = task == null ? [] : [new { type = "message", role = "user",
