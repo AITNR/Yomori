@@ -65,11 +65,46 @@ internal static class CodexChannelChecks
         Check(!relative.Blocked && busy.Blocked && !ChannelControlCoordinator.Locked(a));
     }
 
+    private static void ManualInputDuringDispatch()
+    {
+        var channel = new CodexObservationGuard.Target("running", "alice", 31);
+        var accountAlias = new CodexObservationGuard.Target("account-alias", "ALICE");
+        var sessionAlias = new CodexObservationGuard.Target("session-alias", "", 31);
+        using var dispatch = CodexObservationGuard.BeginWrite(channel);
+        Check(dispatch.Allows(channel.Id));
+
+        using (var manual = CodexObservationGuard.BeginManual(channel with { Id = "RUNNING" }))
+            Check(!manual.Blocked);
+        using (var relative = CodexObservationGuard.BeginRelative(channel))
+        using (var keyboard = CodexObservationGuard.BeginManual(channel))
+            Check(!relative.Blocked && !keyboard.Blocked);
+
+        using (var manual = CodexObservationGuard.BeginManual(accountAlias)) Check(manual.Blocked);
+        using (var relative = CodexObservationGuard.BeginRelative(sessionAlias)) Check(relative.Blocked);
+        using (var mcp = CodexObservationGuard.BeginMcp(channel)) Check(mcp.Blocked);
+        using (var observer = CodexObservationGuard.TryObserve(channel)) Check(observer is null);
+
+        ChannelControlCoordinator.ReplaceLocks([channel]);
+        try
+        {
+            using var manual = CodexObservationGuard.BeginManual(channel);
+            using var relative = CodexObservationGuard.BeginRelative(channel);
+            Check(manual.Blocked && relative.Blocked);
+        }
+        finally
+        {
+            ChannelControlCoordinator.ReplaceLocks([]);
+        }
+        using var unlocked = CodexObservationGuard.BeginManual(channel);
+        Check(!unlocked.Blocked);
+    }
+
     internal static void Run()
     {
         Reject(() => CodexAppServerClient.VerifyConfig(JsonSerializer.SerializeToElement(Config(true))));
         SharingConflicts();
         Ownership();
+        ManualInputDuringDispatch();
         var firstTarget = new CodexObservationGuard.Target("one", "first");
         var secondTarget = new CodexObservationGuard.Target("two", "second");
         using (var first = CodexObservationGuard.TryObserve(firstTarget) ?? throw new Exception("missing first lease"))

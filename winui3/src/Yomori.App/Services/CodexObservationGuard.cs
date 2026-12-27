@@ -131,6 +131,9 @@ internal sealed class CodexObservationGuard : IDisposable
                     if (!writer.Targets.Any(t.Matches)) continue;
                     if (owner == writer.Owner && (owner is ChannelControlCoordinator.Owner.Dispatch or ChannelControlCoordinator.Owner.Manual) &&
                         writer.Targets.Any(other => string.Equals(other.Id, t.Id, StringComparison.OrdinalIgnoreCase))) continue;
+                    // The user can operate an unlocked view while its script is running.
+                    if (manual && writer.Owner == ChannelControlCoordinator.Owner.Dispatch &&
+                        writer.Targets.Any(other => string.Equals(other.Id, t.Id, StringComparison.OrdinalIgnoreCase))) continue;
                     if (owner == ChannelControlCoordinator.Owner.Manual && writer.Owner == ChannelControlCoordinator.Owner.Relative &&
                         writer.Targets.Any(other => other.Id == t.Id)) continue; // keyboard while F9 owns the mouse
                     if (manual && writer.Owner == ChannelControlCoordinator.Owner.Mcp) writer.Revoke();
