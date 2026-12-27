@@ -399,8 +399,22 @@ public sealed class ByeFrame : AgentFrame
     public string Reason { get; set; } = "";
 }
 
+public sealed class SkyGestureFrame
+{
+    [JsonPropertyName("button")] public string Button { get; init; } = "left";
+    [JsonPropertyName("count")] public int Count { get; init; } = 1;
+    [JsonPropertyName("shift")] public bool Shift { get; init; }
+    [JsonPropertyName("wheelX")] public int WheelX { get; init; }
+    [JsonPropertyName("cursor")] public int[]? Cursor { get; init; }
+    [JsonPropertyName("path")] public int[][]? Path { get; init; }
+}
+
 public sealed class WindowInputFrame
 {
+    [JsonPropertyName("skyGesture"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SkyGestureFrame? SkyGesture { get; init; }
+    [JsonPropertyName("controlSource"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ControlSource { get; init; }
     [JsonPropertyName("action")] public string Action { get; init; } = "";
     [JsonPropertyName("binding")] public string? Binding { get; init; }
     [JsonPropertyName("frameSeq")] public long? FrameSeq { get; init; }
@@ -446,6 +460,7 @@ public sealed class McpReplyFrame : AgentFrame
     [JsonPropertyName("windowBinding")] public string? WindowBinding { get; set; }
     [JsonPropertyName("frameTimingUs")] public long?[]? FrameTimingUs { get; set; }
     [JsonIgnore] internal InputExtensions Extensions { get; init; } = InputExtensions.None;
+    [JsonIgnore] internal bool SkySampled { get; set; }
     [JsonIgnore] internal Dictionary<string, long?>? FrameDiagnostics { get; set; }
     [JsonIgnore] internal bool DeliveryUncertain { get; init; }
     [JsonIgnore] internal bool? CleanupConfirmed { get; init; }

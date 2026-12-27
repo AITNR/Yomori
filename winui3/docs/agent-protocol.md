@@ -475,3 +475,55 @@ YomoriAgent_<账户名>_<通道 id>
 {"type":"task_stall_reply","id":"command","requestId":"0123456789abcdef0123456789abcdef","index":2,"attemptId":"opaque","result":"pending"}
 ```
 `pending` 不是退出确认；代理执行线程在自然完成/停止等检查之后独立核验并裁决。写出后回执丢失仅查询、不盲重发；最终结果只取该序号的 `task_done`。只提醒的旧主控/旧代理继续使用原有协议。
+
+## 自动化输入 `unified_input_v1`
+
+新主控仅在 `window_input_capabilities` 原样回显 `unified_input_v1` 后使用新执行器。直连 MCP 和 Skydive 普通目标共享 `winui3/shared/input_commands.rs` 的规范化动作以及副会话内的计划与派发。公开 MCP 参数见 [window-mcp.md](window-mcp.md)，不向调用方暴露控制令牌。
+
+- `input_open_v1` 以主控随机生成的控制者标识 `key`、来源和范围 `button`（window/desktop/sky/sky-desktop）、短期窗口引用或私有 GPU 来源 `text` 绑定当前代理。直接桌面请求没有窗口引用，执行前仍须核实单屏和合格前台。`input_pulse_v1` 每秒续期，5 秒无有效续期、断线、目标失效、超过保持时限或收到 `input_end_v1` 都释放自有输入。停止和续期不进入普通取帧队列。旧控制者不能结束新控制会话。结束回执丢失时只允许 `input_idle_v1` 在原连接复核无持有状态；不重放动作。F9 鼠标尚未松开时不接受自动化申请。
+- `input_batch_v1` 的 `delta` 为从 1 开始的组序号，`text` 为有序命令数组。Skydive 另带已发布的 `button` 窗口绑定、视频宽高、原图宽高 `endX/endY`、模式及剩余预算。按组预检后在独立工作线程投递；同一时刻只接受一组。只有已授权的 Skydive 控制者可跨组持键，最长 6 秒，MCP 要求组内配平。`release` 只作用于本控制者，按反序清理。按住超时不靠下一次模型消息触发。
+- 回执含 `serial/statuses/dispatched/held/ticks/first_us/elapsed_us`。`ticks` 单位为 QPC 100ns，后续视频必须是同源、严格更晚的帧；持键期间不冒充最终释放。每轮普通 Skydive 60 次实际动作、90 秒。专用挑战窗仍为原五步，保持独立测试边界。普通 MCP 指令结果不等于目标应用已采纳。
+
+## 旧主控监督输入扩展 `sky_control_v3`（仅内部兼容）
+
+在同一连接用 `window_input_capabilities` 指定 `text=sky_control_v3`，必须原样返回能力名。旧主控查询 v2 时仍按原格式回复；该版本主控不将 v3 动作降级为 v2。`gpu_v2_info` 使用 `sky-window-v1` 或 `sky-desktop-v1` 与显式窗口引用，和只读观察、配套窗、普通控制流分开。`gpu_v2_png` 在这里表示复制 GPU 纹理，`gpu_v2_confirm` 才发放最新帧的窗口绑定。`windowInput.controlSource` 仅监督请求附带，必须匹配原 GPU 源；`binding`、`frameSeq`、`leaseId` 各自独立。旧客户端省略此字段。
+
+`sky_scene` 的 `text=sky_control_v3` 返回 `{mode,client,cursor}`，不派发。模式为 `absolute`、`relative` 或 `unknown`。客户区四边界相对于已确认的图像源，右、下为开区间；光标只有在绝对模式且命中该客户区时才返回物理像素位置，其他情况为 null。v2 仍只返回模式。单步依次 `acquire` → `sky_step` → 带租约和 `afterInputSequence` 取帧、确认 → `sky_end`。`button` 为 move/click/wheel/key/drag/relative，`text` 为已确认模式。v3 指针动作在 `windowInput.skyGesture` 指定 `button`（left/right/middle）、`count`（1–5，逐击计预算）、`shift`、`wheelX`、`cursor` 和 `path`。仅在需要真实光标时携带 `cursor`，代理派发前再次核对。拖拽 2–12 个点含起止，逐段复查；横纵滚轮分别使用 `wheelX`、`delta` 原始单位（每轴绝对值至多 2880，不再乘 120），不影响 v2 的整格语义。可用白名单按键或 Shift 组合，按住 1–300 ms；相对每轴最多 240，分段上限 24。代理分段复核并本地释放。`sky_end` 只归还已清空且具有释放证据的租约，不作通用续租。监督输入异常清理使用 `sky_abort_v2`，不调用连接级 `window_input_stop`。主控在原连接代次和停止代次下发送原申请 ID（`key`）、显存来源（`text`）及已取得的租约 ID（`button`）。有租约时代理直接核对并释放；若申请回包丢失，清理与申请走同一串行队列，不能越过申请。只接受 `released` 回执，旧请求不得关闭替代租约或独立视频。已尝试的动作仍需后续帧证明，单有清理回执不会解除未决保护。
+
+仅当新文字在申请租约期间取代旧指令，或申请后动作已过期且未尝试派发时，`sky_drop_empty` 可按原申请 ID、来源、窗口绑定、观察代次和租约归还空租约。代理须核对未持键、无释放记录、观察仍有效并回复 `unused`。尝试过 `sky_step` 后不得使用此路径替代释放和后续帧回执。
+
+监督租约内的采集与确认必须同时携带正确的 `afterInputSequence`；`sky_end` 还须核对确认帧、来源、租约、释放序号、释放时间及严格晚于释放的采集时间。按住外部 Shift 时停止，只有租约自己跟踪的左 Shift 可参与组合。接收端在发布该批首个动作前处理 `stop` / `hangup`，立即取消本段；`task.finish` / `done` 正常顺序结算。旧代理缺少新能力时更新并重连，不降级。
+
+释放回包须 `dispatched=true`、`held=0`、单调 `input_sequence`、`clock=qpc_100ns` 和正 `released_at_100ns`。后续同来源帧必须严格晚于释放。不确定时保留 `.sky-test-pending`；人工检查并注销原副会话后重新预览，不手工删标记。独立配套窗仍使用原 FreeRDP 实测及窗口事件验证，不自动切换路径。
+
+### OpenDive 实时会话与整屏来源
+
+选择整屏前，`window_input_capabilities` 带 `text=sky_monitor_v1`，仅在副会话处于交互桌面、单屏映射明确且无任务或输入冲突时原样返回。此查询不打开 WGC、不生成凭据、不连接云端。点击开始后再次校验同一目标和连接代次。
+
+`gpu_v2_info` 的 `sky-monitor-v1` 模式使用专用 `Yomori.SessionDesktop` 标识，不需要应用窗口引用。只在可交互的单屏副会话中创建 WGC 显示器来源，绑定显卡、显示器和尺寸。每张帧在采集与确认时核验前台对象；桌面壳层或无前台只提供观察画面，`monitor-only` 不能作为输入凭据。换前台后丢弃旧输入证据、复核新场景；租约中换前台则阻断。窗口模式与外部 Agent 的固定目标范围不因整屏入口扩大。
+
+实时进程移植 `MARYCOMPLEX/OpenDive` 固定版本的 RTC 封装、启动请求、命令聚合和结果构造，使用系统注册的 x64 Codex 桌面版内的 `SkydiveRTC.dll`。`P/O` 提交配置并返回上游启动请求；认证由主控独立处理，`A/R` 应用应答并等待匹配的 `session.created`。`I/i` 追加文字，`V/f` 发送带宽高的 H.264 帧，`F` 表示请求新关键帧，`M/m/x` 携带已授权的 960 样本 PCM 和写入/丢弃状态。测试模式不发送媒体，`Q/q` 销毁 RTC。只返回数字错误分类。
+
+普通命令不需要 `label` 画面码；配套测试窗保留独立挑战。按 `command_id` 匹配结果，等待和 inspect 不产生键鼠，`confirm` 是协议节奏回执而非替用户确认操作。窗口前台、租约、边界、动作时效和释放验证保留；投递不代表应用采纳。开始即共享，单轮收尾不停止本机实时传输；未收到有效文字或已授权语音证据时不派发控制。暂停停传，恢复保持静音，不自动重发。
+
+### Skydive 取帧空闲与静态复采 `sky-sample-v1`
+
+普通监督目标在原连接用 `window_input_capabilities` 查询 `sky-sample-v1`，必须原样返回，旧代理需更新并重连。`gpu_v2_png` 的 `button=sky-frame-v1` 读取原来源，`sky-reopen-v1` 只在已收到空闲且无输入未决时重建该来源的 WGC 对象。常驻源帧确认时 `button` 为空。`sky_idle_v1` 携带 `button=sky-frame-v1` 只复核目标、前台与连接，不销毁采集源，不发放输入许可。专用测试窗和其他 MCP 客户端不使用此分支。`x=1` 为预检，`x=2` 为已建立控制会话的实时读取，后者持续核对控制会话来源。`sky_close_v1` 在同一串行工作线程按来源令牌回收该源，不清除其他订阅。
+
+普通实时段允许 `gpu_v2_png` 使用 `button=sky-sample-v1,x=2`，`y=0` 常规、`y=1` 首帧或交互加速。先读常驻源，未写槽才可从同目标临时 WGC 源取得真帧。只有临时帧返回 `data=sky_sample_v1:<frameSeq>`；主控核对请求与字段后以纯数字 `key`、原槽 `text`、`button=sky-sample-v1` 确认。代理核对所有权、临时源、适配器、前台代次，确认后释放临时源。临时帧不能结算动作。两路均空闲时，发现过旧候选返回 `sky_frame_stale_v1`，按无写入空闲处理，不能作为真帧。
+
+只有等待候选帧超时且未写入纹理、再次核实同一目标后才可返回 `ok=true,data=sky_frame_idle_v1`。尺寸与序号为 0，无绑定、无输入屏障。此状态不消费显存槽、不推进时钟、不允许输入。复制前后、时钟、确认、源失效或连接换代不可改判空闲。`agent_sky_capture` 按请求标识记录普通/重建及数字原因；主控 `sky.frame-idle`、`sky.frame-reopened`、`sky.frame-source`、`sky.frame-confirm` 仅使用关联编号、阶段和耗时。
+
+`agent_sky_capture` 操作 1/2/3 为常驻、重建、允许复采；结果 1/8/9 为无候选、候选过旧、读取已撤销。`sky.frame-count` 的 code/count/elapsed_ms 为常驻帧数、临时帧数、最近写入距今毫秒，`sky.frame-misses` 为无帧次数。`sky.stop-origin` 只记录首因，1–15 顺序为本人停止、急停/接管、探针人工锁、通道总锁、失焦、切页、目标、外部撤销、服务撤回、超时、人工输入、应用退出、未归类、连接、配置。与顶栏事件共用本轮随机编号。
+
+诊断：544 预检，545 信令前复核，546 视频首帧，547 运行中持续无帧，548 来源，549 复制或确认，550 动作后新帧证据。543 仍专指编码错误。超时不重发任务或信令。
+
+### OpenDive 指令批次和状态
+
+RTC 回调记录本机单调时间。Rust 仅一次聚合 `begin/delta/ready/cancelled`，按每次收到的就绪列表发送 `D`：`{v:1,group,seq,items:[{id,at,cmd}]}`。`group` 是该连接从 1 开始的递增序号，`seq` 是可续传的原 `batch_seq`，`at` 是首片的 Windows 启动毫秒数，不能用最终 ready 覆盖。未就绪草稿可撤回；执行中撤销或停止优先终止。普通目标收到规范化语义，专用测试窗只走原始挑战校验。每组不超过 64 条，D、K 各限 64 KiB，至多 16 组未决，按序执行。动作等待不持有输入租约。
+
+新文字、下一轮语音和正常收尾记录已收到的批号上界与单调时刻，旧等待立即结算为中断，组合拖拽按所有组成项中最早的时间验证。超过 5 秒的草稿释放容量，但原 ID 不可复用。上游不保证独立 ready 带用户轮次标识；以全新 ID、更高批号在新轮抵达且无来源的命令无法仅凭到达时间证明其生成轮次。必须隔离任务时停止并重新开始，不将接收时间当作模型见帧证明。
+
+主控每组只写一次 `K`：`{v:1,group,seq,results:[{id,s,t}]}`。`s` 是 succeeded、failed、interrupted 或 skipped；`t` 为每项成功时的 NTP 毫秒，未成功填 0。Rust 核对同组、顺序、数量和身份，按上游输出 `computer.command.results`，仅成功附时间戳，`confirm` 返回 `review: elapsed`，`canvas.list` 返回空列表。`B` 仅证明结果交给 RTC。未知普通命令 skipped；参数错误、明确受限或被修正打断后，剩余项 skipped。未确认释放、会话换代、完整性异常、敏感焦点、急停不能作为可恢复跳过处理。
+
+本机 `sky.command-refused` 数值为类别 × 100 + 原因，类别 0–11 依次为未知、移动、点击、滚动、拖拽、键钮、目标文字、注记、等待、检查、完成、无效参数。原因 1–12 依次为不支持、格式、授权、光标、模式、落点、预算、时效、被新指令替代、保持边界、冲突、语音。只记录数字，不记录原始命令、文字或位置。

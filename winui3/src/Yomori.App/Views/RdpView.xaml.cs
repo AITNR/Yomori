@@ -1859,6 +1859,7 @@ namespace Yomori.Views
 
         private void OnKeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
         {
+            if ((ulong)e.Key == 0x77 && Yomori.Services.CodexObservationGuard.StopAutomation()) { e.Handled = true; return; }
             // F11：全屏切换
             if ((ulong)e.Key == 0x7A)
             {

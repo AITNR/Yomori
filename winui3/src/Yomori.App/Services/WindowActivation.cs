@@ -4,7 +4,7 @@ namespace Yomori.Services;
 
 internal readonly record struct WindowActivation(string Channel, string Exe, McpCallFrame? Command = null)
 {
-    internal static bool Token(string value) => value.Length == 32 && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '/');
+    internal static bool Token(string value) => McpInputBatch.WindowToken(value);
     internal static bool TryParse(JsonElement args, out WindowActivation request, string mode = "activate")
     {
         request = default;
@@ -99,8 +99,9 @@ public sealed partial class AgentSessionServer
                     return Valid() ? output : Reject("WINDOW_CANCELLED");
                 }
                 int next = unchecked(epoch + 1);
-                if (Interlocked.CompareExchange(ref s.WindowInputStopEpoch, next, epoch) != epoch)
-                    return Reject("WINDOW_CANCELLED");
+                bool advanced;
+                lock (_gate) advanced = Interlocked.CompareExchange(ref s.WindowInputStopEpoch, next, epoch) == epoch;
+                if (!advanced) return Reject("WINDOW_CANCELLED");
                 epoch = next;
                 var videoEpoch = Volatile.Read(ref s.WindowVideoStopEpoch);
                 s.LastMove = s.LastRelease = null;
