@@ -58,6 +58,26 @@ internal sealed class SkyRunControl(string? deviceId)
     internal bool LineInput { get; init; }
     internal bool LocalConsole { get; init; }
     internal bool MediaReady { get; set; }
+    internal bool WaitingForFrame { get; private set; }
+    internal void WaitForFrame()
+    {
+        if (WaitingForFrame) return;
+        WaitingForFrame = true;
+        MediaReady = false;
+        Voice.EndRound();
+        Voice.Disconnect();
+        DiscardQueued();
+        Changed?.Invoke();
+    }
+    internal void FrameReady()
+    {
+        bool resume = WaitingForFrame;
+        WaitingForFrame = false;
+        MediaReady = Sharing = true;
+        if (!resume) return;
+        if (Connected && VoiceAllowed) Voice.SetReady();
+        Changed?.Invoke();
+    }
     private long _hintUntil;
     private string? _hint;
     internal string? LiveHint => Connected && Environment.TickCount64 < _hintUntil ? _hint : null;
@@ -86,7 +106,7 @@ internal sealed class SkyRunControl(string? deviceId)
     private string? _sending;
     internal bool SubmitLocal(string text)
     {
-        if (!LocalConsole || !Connected || Paused || ClosingRound || Sending || string.IsNullOrWhiteSpace(text) ||
+        if (!LocalConsole || !Connected || WaitingForFrame || Paused || ClosingRound || Sending || string.IsNullOrWhiteSpace(text) ||
             text.Length > 800 || text.Any(char.IsControl) || InstructionStatus == null) return false;
         var id = Guid.NewGuid().ToString("N");
         _queued = (id, text);
@@ -113,7 +133,7 @@ internal sealed class SkyRunControl(string? deviceId)
     internal Action<int>? StepReleased { get; set; }
     internal bool Enqueue(string id, string text)
     {
-        if (LocalConsole || !Connected || Paused || VoiceAllowed || _queued != null || InstructionStatus == null ||
+        if (LocalConsole || !Connected || WaitingForFrame || Paused || VoiceAllowed || _queued != null || InstructionStatus == null ||
             !Guid.TryParseExact(id, "N", out _) || string.IsNullOrWhiteSpace(text) || text.Length > 256 || text.Any(char.IsControl)) return false;
         _queued = (id, text);
         return true;
@@ -159,7 +179,7 @@ internal sealed class SkyRunControl(string? deviceId)
     {
         Connected = false;
         _hint = null;
-        ClosingRound = MediaReady = Sharing = false;
+        WaitingForFrame = ClosingRound = MediaReady = Sharing = false;
         DiscardQueued();
         if (_sending is { } id) InstructionStatus?.Invoke(id, "unknown");
         _sending = null;

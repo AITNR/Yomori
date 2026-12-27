@@ -18,7 +18,7 @@ impl WindowFrames {
         leased: bool,
         owns: bool,
         timing: Option<&mut wgc_capture::export::CaptureTimes>,
-        current: impl FnOnce(i64) -> bool,
+        current: impl Fn(i64) -> bool,
     ) -> Result<Frame, String> {
         let _dpi = PhysicalPixels::enter()?;
         let began = Instant::now();
@@ -56,6 +56,7 @@ impl WindowFrames {
                     return Err("WINDOW_SOURCE_LIMIT".into());
                 }
                 self.sources.push(GpuWindow {
+                    live: Default::default(),
                     scope,
                     target,
                     observe,
@@ -76,6 +77,18 @@ impl WindowFrames {
         };
         let report = self.capture_report();
         let g = &mut self.sources[index];
+        let live = sky_frames::requested(c);
+        if live
+            && (g.scope.is_none() || leased || self.input_fence.is_some() || g.pending.is_some())
+        {
+            return Err("SKY_SOURCE".into());
+        }
+        if info && g.scope.is_some() {
+            g.live = Default::default();
+            g.source = None;
+            g.pending = None;
+            g.token = secret::base64_encode(&secret::random_bytes(24));
+        }
         g.sky_frame = None;
         g.last_use = began;
         let luid = g.pinned.ok_or("WINDOW_ADAPTER_UNKNOWN")?;
@@ -110,7 +123,7 @@ impl WindowFrames {
             }
             if (width, height) != (c.width, c.height)
                 || !valid_slot(&c.text)
-                || (!video && !c.button.is_empty() && (!png || !owns || g.observe))
+                || (!live && !video && !c.button.is_empty() && (!png || !owns || g.observe))
             {
                 return Err("WINDOW_REQUEST_INVALID".into());
             }
@@ -131,27 +144,44 @@ impl WindowFrames {
             }
             g.target = now;
             g.pending = None;
-            let after = wgc_capture::export::ticks()?.max(self.input_fence.map_or(0, |(_, t)| t));
-            if g.source.is_none() {
-                g.source = Some(match monitor {
-                    Some((handle, _, _)) => {
-                        WindowSource::new_monitor(handle, w, h, luid, report, false)?
-                    }
-                    None => WindowSource::new(g.target.window.hwnd, w, h, luid, report)?,
-                })
-            }
-            let source = g.source.as_mut().ok_or("WINDOW_SOURCE_CHANGED")?;
-            let stamp = source.next(after, crop, &c.text, !png, timing, || {
-                if let Some(scope) = g.scope {
-                    scope.verify(&g.target)
-                } else {
-                    g.target.verify_mode(g.observe)
+            let hwnd = g.target.window.hwnd;
+            let create = || match monitor {
+                Some((handle, _, _)) => {
+                    WindowSource::new_monitor(handle, w, h, luid, report, false)
                 }
-            });
-            if stamp.is_err() {
-                g.source = None;
-            }
-            let (ticks, time) = stamp?.for_delivery(current)?;
+                None => WindowSource::new(hwnd, w, h, luid, report),
+            };
+            let target = &g.target;
+            let scope = g.scope;
+            let observe = g.observe;
+            let verify = || match scope {
+                Some(s) => s.verify(target),
+                None => target.verify_mode(observe),
+            };
+            let (ticks, time) = if live {
+                let Some(frame) =
+                    g.live
+                        .read(&mut g.source, c, crop, false, create, verify, current)?
+                else {
+                    return Ok(self.idle_reply(c));
+                };
+                frame
+            } else {
+                let after =
+                    wgc_capture::export::ticks()?.max(self.input_fence.map_or(0, |(_, t)| t));
+                if g.source.is_none() {
+                    g.source = Some(create()?);
+                }
+                let stamp = g
+                    .source
+                    .as_mut()
+                    .ok_or("WINDOW_SOURCE_CHANGED")?
+                    .next(after, crop, &c.text, !png, timing, verify);
+                if stamp.is_err() {
+                    g.source = None;
+                }
+                stamp?.for_delivery(current)?
+            };
             if began.elapsed() >= Duration::from_secs(5) {
                 return Err("WINDOW_FRAME_EXPIRED".into());
             }
@@ -159,7 +189,11 @@ impl WindowFrames {
                 g.pending = Some(Pending {
                     fence: self.input_fence,
                     name: c.text.clone(),
-                    lease: c.button.clone(),
+                    lease: if live {
+                        String::new()
+                    } else {
+                        c.button.clone()
+                    },
                     owner: owner.into(),
                     epoch,
                     began,

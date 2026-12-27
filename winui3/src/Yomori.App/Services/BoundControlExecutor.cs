@@ -46,6 +46,14 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         if (_reserved) FreeRdpChannelInput.CompleteMarker();
         _reserved = false;
     }
+    internal void NoFrame()
+    {
+        // Never reset _floor/_ticks, complete the marker or wake an evidence waiter on idle.
+        _mode.Reset();
+        _sentAt = _since = 0;
+        if (_reserved || _uncertain || _held != 0 || FreeRdpChannelInput.HasPending)
+            throw SkyFramePolicy.Failure(CodexIssue.InputEvidence);
+    }
     internal void Sent(int width, int height)
     {
         if (_session?.Current != true) throw new CodexFailure("输入会话已失效或按住超时，已停止。", CodexIssue.Target);
@@ -65,7 +73,18 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     }
     private async Task EvidenceAsync(CancellationToken ct)
     {
-        while (_ticks <= _floor) await _published.Task.WaitAsync(TimeSpan.FromSeconds(3), ct);
+        try
+        {
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(TimeSpan.FromSeconds(3));
+            while (_ticks <= _floor) await _published.Task.WaitAsync(limit.Token);
+            ct.ThrowIfCancellationRequested();
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            FailureLog.Write("sky.frame-evidence", code: (int)CodexIssue.InputEvidence, localOnly: true, level: FailureLog.Level.Warning);
+            throw SkyFramePolicy.Failure(CodexIssue.InputEvidence);
+        }
         if (_held == 0) Complete();
     }
     internal async Task ReleaseAsync(CancellationToken ct)

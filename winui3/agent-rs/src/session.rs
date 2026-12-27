@@ -380,6 +380,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
             let mut identity_samples = Vec::<u64>::new();
             loop {
                 let work = mcp_rx.recv_timeout(Duration::from_secs(1));
+                windows.sync_window_epoch(owner.window_input.lock().unwrap().epoch());
                 windows.expire_capture();
                 let McpWork { call, process_exe, window_input, after_input_sequence, queued, timing_start, diagnostics } = match work {
                     Ok(work) => work,
@@ -476,6 +477,10 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         };
                         match result {Ok(data)=>desktop::reply_data(call.id,data),Err(e)=>desktop::fail_reply(&call.id,e)}
                     }
+                    "sky_close_v1" => {
+                        windows.close_sky_capture(&call.key);
+                        desktop::reply_data(call.id,"closed".into())
+                    }
                     "sky_window_check_v1" | "sky_idle_v1" => {
                         let current = || {
                             let state = owner.window_input.lock().unwrap();
@@ -501,11 +506,34 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                             let r=windows.confirm_gpu(&call,epoch,leased,owns);
                             if matches!(&r,Frame::McpReply{ok:true,..}){observed_epoch=Some(epoch)} r
                         }else{
-                            windows.gpu_v2(&call,process_exe.as_deref().unwrap_or_default(),epoch,leased,owns,timing.as_mut(),|_| !closed.load(Ordering::Acquire)&&!abort_mcp.load(Ordering::Acquire)&&owner.window_input.lock().unwrap().epoch()==epoch)
-                                .unwrap_or_else(|e|desktop::fail_reply(&call.id,e))
+                            let live = call.op=="gpu_v2_png" && matches!(call.button.as_str(),"sky-frame-v1"|"sky-reopen-v1");
+                            let reopen=live && call.button=="sky-reopen-v1";
+                            let valid=|_:i64| {
+                                let state=owner.window_input.lock().unwrap();
+                                !closed.load(Ordering::Acquire) && !abort_mcp.load(Ordering::Acquire) && state.epoch()==epoch
+                                    && (!live || call.x!=2 || state.streaming_source(&call.key))
+                                    && (!reopen || state.can_reopen_capture())
+                            };
+                            let result=windows.gpu_v2(&call,process_exe.as_deref().unwrap_or_default(),epoch,leased,owns,timing.as_mut(),valid);
+                            if live {
+                                let code=match &result{
+                                    Ok(Frame::McpReply{data,..}) if data=="sky_frame_idle_v1"=>1,
+                                    Ok(_)=>0,
+                                    Err(e) if e.contains("复制前")=>2,
+                                    Err(e) if e.contains("交付前")=>3,
+                                    Err(e) if e.contains("时钟") || e.contains("源时间") || e.contains("时间复核")=>4,
+                                    Err(e) if e.contains("显存槽") || e.contains("纹理") || e.contains("互斥锁")=>5,
+                                    Err(e) if e.contains("FOREGROUND") || e.contains("LAYOUT") || e.contains("MONITOR")=>6,
+                                    Err(_)=>7,
+                                };
+                                if code!=0 || reopen {owner.log.trace("agent_sky_capture",&call.id,if reopen{2}else{1},code,request_started.elapsed().as_millis() as u64);}
+                                if matches!(code,2|3|5){desktop::fail_reply(&call.id,"SKY_COPY_FAILED")}
+                                else {result.unwrap_or_else(|_|desktop::fail_reply(&call.id,"SKY_SOURCE_FAILED"))}
+                            }else{result.unwrap_or_else(|e|desktop::fail_reply(&call.id,e))}
                         }
                     }
                     "window_capabilities" => WindowFrames::capability(call.id),
+                    "window_input_capabilities" if call.text == "sky-frame-v1" => desktop::reply_data(call.id, "sky-frame-v1".into()),
                     "window_input_capabilities" if call.text == "unified_input_v1" => desktop::reply_data(call.id, "unified_input_v1".into()),
                     "input_batch_v1" => {
                         let mut state=owner.window_input.lock().unwrap();
@@ -616,7 +644,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         if let Frame::McpReply { ok: false, error, .. } = &reply {
                             if last_failure.is_none_or(|last| last.elapsed() >= Duration::from_secs(10)) {
                                 let reason = cancelled_by.unwrap_or_else(|| {
-                                    if error == "未等到新的窗口 GPU 帧" { "no-new-frame" }
+                                    if error == crate::wgc_capture::export::NO_NEW_FRAME { "no-new-frame" }
                                     else if error.starts_with("WGC 取帧剩余时间不足") { "clock-budget" }
                                     else if error.contains("超时") { "timeout" }
                                     else if error.contains("过期") { "expired" }
@@ -713,7 +741,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                 if window_operation && matches!(&reply, Frame::McpReply { ok: false, .. }) {
                     owner.log.trace("agent_window_request_rejected", reply.id(), 0, 0, request_started.elapsed().as_millis() as u64);
                 }
-                if gpu_operation && matches!(&reply, Frame::McpReply { ok: false, error, .. } if error != "未等到新的窗口 GPU 帧") {
+                if gpu_operation && matches!(&reply, Frame::McpReply { ok: false, error, .. } if error != crate::wgc_capture::export::NO_NEW_FRAME) {
                     owner.log.trace("agent_gpu_request_rejected", reply.id(), 0, 0, request_started.elapsed().as_millis() as u64);
                 }
                 if let Err(error) = send_mcp_reply(&tx_mcp, reply, &owner.log, "发送桌面操作回执") {

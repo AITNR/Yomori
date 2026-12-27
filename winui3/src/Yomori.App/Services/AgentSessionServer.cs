@@ -812,6 +812,11 @@ public sealed partial class AgentSessionServer : IDisposable
 
     internal sealed class CaptureUnconfirmedException : InvalidOperationException { }
 
+    internal sealed class SkyCaptureException(bool copy) : InvalidOperationException("Skydive capture failed")
+    {
+        internal bool Copy { get; } = copy;
+    }
+
     // gpu_info is the capability probe and size negotiation. Never retry via an
     // older screenshot opcode, even when the peer does not recognize this one.
     internal async Task<(McpReplyFrame Reply, string Generation, int Epoch)> CaptureGpuAsync(
@@ -882,6 +887,18 @@ public sealed partial class AgentSessionServer : IDisposable
             timings?.Agent(reply.FrameTimingUs, confirm);
             if (!Valid()) throw Reject(IsCurrent(session) ? "agent-server.gpu-reply-revoked" : "agent-server.gpu-reply-replaced",
                 "取帧已取消或代理已换代");
+            bool skyRead = drainObservation && call.Op == "gpu_v2_png" && (call.Button is "sky-frame-v1" or "sky-reopen-v1") &&
+                call.WindowInput == null && call.AfterInputSequence == null && !call.Diagnostics && !string.IsNullOrEmpty(call.ProcessExe);
+            if (reply.Data == "sky_frame_idle_v1")
+            {
+                if (!skyRead || !reply.Ok || reply.Error.Length != 0 || reply.DeliveryUncertain || reply.Id != call.Id ||
+                    reply.WindowBinding != null || reply.FrameSeq != 0 || reply.Width != 0 || reply.Height != 0 ||
+                    reply.SourceWidth != 0 || reply.SourceHeight != 0 || validateReply != null)
+                    throw Reject("agent-server.sky-idle-invalid", "无效的采集空闲回执");
+                session.V2Binding = null;
+                return (reply, session.Generation, epoch);
+            }
+            if (skyRead && !reply.Ok) throw new SkyCaptureException(reply.Error == "SKY_COPY_FAILED");
             if (!reply.Ok) throw new InvalidOperationException($"显存取帧失败，请核对代理版本和窗口：{reply.Error}");
             if (call.Diagnostics)
             {

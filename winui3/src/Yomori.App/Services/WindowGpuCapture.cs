@@ -43,6 +43,31 @@ internal sealed partial class WindowGpuCapture : IDisposable
     internal long VideoTicks => _last;
     private long _last;
     private long _lastReadStarted;
+    private long _verifiedAt;
+    internal bool FreshPreview => SkyFramePolicy.Fresh(_verifiedAt, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+    private async Task<McpReplyFrame> ReadSourceAsync(string slot, bool reopen, CodexIssue phase, CancellationToken ct)
+    {
+        var call = new McpCallFrame { Op = "gpu_v2_png", Key = _binding, Text = slot, ProcessExe = Window.Exe,
+            Width = ClientWidth, Height = ClientHeight, X = phase is CodexIssue.FirstVideo or CodexIssue.VideoIdle ? 2 : 1,
+            Button = reopen ? SkyFramePolicy.Reopen : SkyFramePolicy.Capability };
+        long began = Environment.TickCount64;
+        try
+        {
+            var reply = await QueryAsync(Window.Target, call, ct).ConfigureAwait(false);
+            if (reply.Data == SkyFramePolicy.Idle || reopen)
+                FailureLog.Write(reply.Data == SkyFramePolicy.Idle ? "sky.frame-idle" : "sky.frame-reopened", correlation: call.Id,
+                    code: (int)phase, elapsedMs: Environment.TickCount64 - began, localOnly: true, level: FailureLog.Level.Info);
+            return reply;
+        }
+        catch (Exception error) when (error is not (OperationCanceledException or AgentSessionServer.CaptureUnconfirmedException))
+        {
+            var issue = error is AgentSessionServer.SkyCaptureException { Copy: true } ? CodexIssue.CaptureCopy : CodexIssue.CaptureSource;
+            FailureLog.Write("sky.frame-source", correlation: call.Id, code: (int)phase, elapsedMs: Environment.TickCount64 - began,
+                localOnly: true, level: FailureLog.Level.Warning);
+            throw SkyFramePolicy.Failure(issue);
+        }
+    }
+
     // The agent retires an idle v2 binding after 35 s. Never renew it by silently selecting another window.
     internal bool Expired => _last > 0 && Environment.TickCount64 - _lastReadStarted >= 30_000;
     private int _disposed;
@@ -53,6 +78,17 @@ internal sealed partial class WindowGpuCapture : IDisposable
         _binding = info.WindowBinding!;
         var t = window.Target;
         _slot = new DirectFrameSlot(t.Luid, info.Width, info.Height, t.User, "png", null, t.Channel);
+    }
+
+    internal async Task CloseSourceAsync()
+    {
+        if (!Window.Controlled) return;
+        var t = Window.Target;
+        if (!t.Server.IsCurrentGeneration(t.Generation)) return; // old worker owns teardown on disconnect
+        var response = await t.Server.CallMcpAsync(t.Generation, new McpCallFrame { Op = "sky_close_v1", Key = _binding },
+            TimeSpan.FromSeconds(4), CancellationToken.None, () => t.Server.IsCurrentGeneration(t.Generation)).ConfigureAwait(false);
+        if ((!response.Ok || response.DeliveryUncertain || response.Data != "closed") && t.Server.IsCurrentGeneration(t.Generation))
+            throw new AgentSessionServer.CaptureUnconfirmedException();
     }
 
     public void Dispose()
@@ -117,6 +153,9 @@ internal sealed partial class WindowGpuCapture : IDisposable
                     throw SkyReceipt.Invalid();
                 var caps = await QueryAsync(t, new McpCallFrame { Op = "window_input_capabilities", Text = UnifiedInputSession.Capability }, ct).ConfigureAwait(false);
                 if (caps.Data != UnifiedInputSession.Capability) throw new CodexFailure("通道代理不支持安全控制，请更新代理并重新连接。");
+                var frames = await QueryAsync(t, new McpCallFrame { Op = "window_input_capabilities", Text = SkyFramePolicy.Capability }, ct).ConfigureAwait(false);
+                if (frames.Data != SkyFramePolicy.Capability || frames.FrameSeq != 0 || frames.WindowBinding != null)
+                    throw new CodexFailure("请更新配套通道代理并重新连接，以支持静态画面采集。", CodexIssue.CaptureSource);
             }
             string access = window.Scope switch
             {
@@ -128,10 +167,12 @@ internal sealed partial class WindowGpuCapture : IDisposable
             FrameReplyValidation.CheckProbe(info, t.Luid, true, 0, 0);
             return new(window, info);
         }
-        catch
+        catch (Exception error)
         {
             Limit.Release();
             if (!ct.IsCancellationRequested) FailureLog.Write("codex.window-slot-open", level: FailureLog.Level.Warning);
+            if (window.Controlled && error is not (OperationCanceledException or AgentSessionServer.CaptureUnconfirmedException or CodexFailure { Issue: not null }))
+                throw SkyFramePolicy.Failure(CodexIssue.CaptureSource);
             throw;
         }
     }
@@ -168,15 +209,17 @@ internal sealed partial class WindowGpuCapture : IDisposable
         return new(t.Luid, _slot.Layout.Width, _slot.Layout.Height, t.User, "buffered-d3d11", null, t.Channel, video: true);
     }
 
-    internal async Task<long> ReadVideoAsync(DirectFrameSlot video, Action<IntPtr, long> encode, CancellationToken ct)
+    internal async Task<long?> ReadVideoAsync(DirectFrameSlot video, Action<IntPtr, long> encode, bool reopen, CodexIssue phase, CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         if (_last <= 0 || Expired) throw new CodexFailure("原预览已过期，请重新预览。");
         _lastReadStarted = Environment.TickCount64;
         var layout = _slot.Layout;
-        var reply = await QueryAsync(Window.Target, new McpCallFrame { Op = "gpu_v2_png", Key = _binding,
-            Button = Window.Controlled ? "" : "sky-video-v1", Text = video.Target, ProcessExe = Window.Exe, Width = layout.Width,
-            Height = layout.Height }, ct).ConfigureAwait(false);
+        var reply = Window.Controlled ? await ReadSourceAsync(video.Target, reopen, phase, ct).ConfigureAwait(false) :
+            await QueryAsync(Window.Target, new McpCallFrame { Op = "gpu_v2_png", Key = _binding,
+                Button = "sky-video-v1", Text = video.Target, ProcessExe = Window.Exe, Width = layout.Width,
+                Height = layout.Height }, ct).ConfigureAwait(false);
+        if (Window.Controlled && reply.Data == SkyFramePolicy.Idle) return null;
         FrameReplyValidation.CheckCapture(reply, layout.Width, layout.Height, _last, Window.Controlled ? null : _binding, false);
         FrameReplyValidation.CheckAge(reply, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         if (Window.Controlled) await ConfirmAsync(reply, video.Target, null, null, ct).ConfigureAwait(false);
@@ -195,7 +238,24 @@ internal sealed partial class WindowGpuCapture : IDisposable
         _lastReadStarted = Environment.TickCount64;
         var t = Window.Target;
         var layout = _slot.Layout;
-        var reply = await QueryAsync(t, new McpCallFrame { Op = "gpu_v2_png", Key = _binding, Text = _slot.Target,
+        McpReplyFrame reply;
+        if (Window.Controlled && lease == null && after == null)
+        {
+            var policy = new SkyFramePolicy(_lastReadStarted);
+            var phase = _last == 0 ? CodexIssue.PreviewFrame : CodexIssue.BeforeSignal;
+            bool reopen = false;
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                reply = await ReadSourceAsync(_slot.Target, reopen, phase, ct).ConfigureAwait(false);
+                long now = Environment.TickCount64;
+                if (policy.Expired(now)) throw SkyFramePolicy.Failure(phase);
+                if (reply.Data != SkyFramePolicy.Idle) break;
+                reopen = policy.OnIdle(now, !FreeRdpChannelInput.HasPending);
+                if (!reopen) throw SkyFramePolicy.Failure(phase);
+            }
+        }
+        else reply = await QueryAsync(t, new McpCallFrame { Op = "gpu_v2_png", Key = _binding, Text = _slot.Target,
             Button = lease ?? "", AfterInputSequence = after,
             ProcessExe = Window.Exe, Width = layout.Width, Height = layout.Height }, ct).ConfigureAwait(false);
         FrameReplyValidation.CheckCapture(reply, layout.Width, layout.Height, _last, Window.Controlled ? null : _binding, false);
@@ -206,6 +266,7 @@ internal sealed partial class WindowGpuCapture : IDisposable
         FrameReplyValidation.CheckAge(reply, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         ct.ThrowIfCancellationRequested();
         _last = reply.FrameSeq;
+        _verifiedAt = reply.CapturedAtMs;
         return frame;
     }
 

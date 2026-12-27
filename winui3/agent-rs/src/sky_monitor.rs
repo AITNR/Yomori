@@ -7,6 +7,10 @@ unsafe extern "system" {
 }
 
 pub(crate) struct SkyMonitor {
+    live: sky_frames::LiveFrames,
+    foreground: Option<(Option<BoundWindow>, isize)>,
+    confirmed_generation: u64,
+    pending_generation: u64,
     pub(super) token: String,
     pub(super) last: Instant,
     display: (isize, u32, u32),
@@ -44,6 +48,25 @@ impl SkyMonitor {
             return Err("SKY_MONITOR_CHANGED".into());
         }
         Ok(())
+    }
+    pub(super) fn verify_idle(
+        &self,
+        target: &Option<BoundWindow>,
+        hwnd: isize,
+    ) -> Result<(), String> {
+        self.verify()?;
+        if self.confirmed_generation != selection::foreground_generation() {
+            return Err("SKY_FOREGROUND_CHANGED".into());
+        }
+        if self.pending.is_some()
+            || !self
+                .foreground
+                .as_ref()
+                .is_some_and(|(old, h)| old == target && *h == hwnd)
+        {
+            return Err("SKY_FOREGROUND_CHANGED".into());
+        }
+        verify_foreground(target, hwnd)
     }
     pub(super) fn has_pending(&self, c: &desktop::CallParams) -> bool {
         self.pending
@@ -86,7 +109,7 @@ impl WindowFrames {
         epoch: u64,
         leased: bool,
         owns: bool,
-        current: impl FnOnce(i64) -> bool,
+        current: impl Fn(i64) -> bool,
     ) -> Result<Frame, String> {
         let began = Instant::now();
         let d = display()?;
@@ -100,6 +123,10 @@ impl WindowFrames {
             wgc_capture::verify_hardware_adapter(luid)?;
             let token = secret::base64_encode(&secret::random_bytes(24));
             self.monitor_stream = Some(SkyMonitor {
+                live: Default::default(),
+                foreground: None,
+                confirmed_generation: 0,
+                pending_generation: 0,
                 token: token.clone(),
                 last: began,
                 display: d,
@@ -128,6 +155,10 @@ impl WindowFrames {
             .as_mut()
             .filter(|m| m.token == c.key && m.display == d)
             .ok_or("SKY_MONITOR_CHANGED")?;
+        let live = sky_frames::requested(c);
+        if live && (leased || self.input_fence.is_some() || m.pending.is_some()) {
+            return Err("SKY_SOURCE".into());
+        }
         if c.op != "gpu_v2_png"
             || !valid_slot(&c.text)
             || (width, height) != (c.width, c.height)
@@ -135,43 +166,72 @@ impl WindowFrames {
                 && (!owns
                     || self.input_fence.is_none()
                     || self.input_gpu.as_ref() != Some(&m.token)))
-            || (!leased && (!c.button.is_empty() || self.input_fence.is_some()))
+            || (!leased && ((!live && !c.button.is_empty()) || self.input_fence.is_some()))
         {
             return Err("SKY_SOURCE".into());
         }
         m.pending = None;
+        let generation = self.selection.track_foreground()?;
         let hwnd = unsafe { GetForegroundWindow() };
         let target = self.selection.current_foreground()?;
         verify_foreground(&target, hwnd)?;
         if leased && self.latest_input.as_ref().map(|(b, _)| b) != target.as_ref() {
             return Err("SKY_LEASE_CHANGED".into());
         }
-        if m.source.is_none() {
-            m.source = Some(WindowSource::new_monitor(
-                handle, width, height, m.luid, report, false,
-            )?);
+        let changed = generation != m.confirmed_generation
+            || m.foreground
+                .as_ref()
+                .is_some_and(|(old, h)| old != &target || *h != hwnd);
+        if changed && c.button == "sky-reopen-v1" {
+            return Err("SKY_FOREGROUND_CHANGED".into());
         }
-        let after = wgc_capture::export::ticks()?.max(self.input_fence.map_or(0, |(_, t)| t));
-        let stamp = m.source.as_mut().ok_or("SKY_SOURCE")?.next(
-            after,
-            [0, 0, w as usize, h as usize],
-            &c.text,
-            false,
-            None,
-            || {
-                if display()? != d {
-                    return Err("SKY_MONITOR_CHANGED".into());
-                }
-                verify_foreground(&target, hwnd)
-            },
-        )?;
-        let (ticks, time) = stamp.for_delivery(current)?;
+        let luid = m.luid;
+        let create = || WindowSource::new_monitor(handle, width, height, luid, report, false);
+        let verify = || {
+            if display()? != d {
+                return Err("SKY_MONITOR_CHANGED".into());
+            }
+            verify_foreground(&target, hwnd)?;
+            if selection::foreground_generation() != generation {
+                return Err("SKY_FOREGROUND_CHANGED".into());
+            }
+            Ok(())
+        };
+        let crop = [0, 0, w as usize, h as usize];
         m.last = began;
+        let (ticks, time) = if live {
+            let Some(frame) =
+                m.live
+                    .read(&mut m.source, c, crop, changed, create, verify, current)?
+            else {
+                if m.foreground.is_none() {
+                    m.foreground = Some((target.clone(), hwnd));
+                    m.confirmed_generation = generation;
+                }
+                return Ok(self.idle_reply(c));
+            };
+            frame
+        } else {
+            let after = wgc_capture::export::ticks()?.max(self.input_fence.map_or(0, |(_, t)| t));
+            if m.source.is_none() {
+                m.source = Some(create()?);
+            }
+            m.source
+                .as_mut()
+                .ok_or("SKY_SOURCE")?
+                .next(after, crop, &c.text, false, None, verify)?
+                .for_delivery(current)?
+        };
+        m.pending_generation = generation;
         m.pending = Some((
             Pending {
                 fence: self.input_fence,
                 name: c.text.clone(),
-                lease: c.button.clone(),
+                lease: if live {
+                    String::new()
+                } else {
+                    c.button.clone()
+                },
                 owner: String::new(),
                 epoch,
                 began,
@@ -226,6 +286,19 @@ impl WindowFrames {
         verify_foreground(&target, hwnd)?;
         let (_, w, h) = m.display;
         let (width, height) = (w as i32, h as i32);
+        if m.pending_generation != selection::foreground_generation() {
+            return Err("SKY_FOREGROUND_CHANGED".into());
+        }
+        if m.pending_generation != m.confirmed_generation
+            || m.foreground
+                .as_ref()
+                .is_some_and(|(old, h)| old != &target || *h != hwnd)
+        {
+            self.last = None;
+        }
+        m.foreground = Some((target.clone(), hwnd));
+        m.confirmed_generation = m.pending_generation;
+        m.live.confirmed(p.ticks);
         let source = m.token.clone();
         let (token, seq) = self.observe_monitor(target, p.began);
         self.sky_confirmation = p.fence.map(|release| SkyConfirmation {

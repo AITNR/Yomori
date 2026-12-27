@@ -419,6 +419,12 @@ pub(crate) struct Job {
     budget: Duration,
 }
 impl InputState {
+    pub(crate) fn streaming_source(&self,key:&str)->bool {
+        self.automation.as_ref().is_some_and(|o|o.sky() && o.reference==key && !o.expired(Instant::now()))
+    }
+    pub(crate) fn can_reopen_capture(&self)->bool {
+        self.lease.is_none() && self.click.is_none() && self.automation.as_ref().is_none_or(|o|o.sky() && !o.running && o.held.0.is_empty() && !o.expired(Instant::now()))
+    }
     pub(crate) fn automation_busy(&self) -> bool {
         self.automation.is_some()
     }

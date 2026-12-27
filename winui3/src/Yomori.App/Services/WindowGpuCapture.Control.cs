@@ -18,28 +18,38 @@ internal sealed partial class WindowGpuCapture
         McpReplyFrame reply;
         try
         {
-            reply = await QueryAsync(Window.Target, new McpCallFrame { Op = "sky_idle_v1", Key = _binding,
+            reply = await QueryAsync(Window.Target, new McpCallFrame { Op = "sky_idle_v1", Key = _binding, Button = SkyFramePolicy.Capability,
                 ProcessExe = Window.Exe }, ct).ConfigureAwait(false);
         }
         catch (InvalidOperationException ex) when (ex is not AgentSessionServer.CaptureUnconfirmedException)
         {
             FailureLog.Write("sky.idle-target", code: ex.HResult, localOnly: true, level: FailureLog.Level.Warning);
-            throw new CodexFailure("目标已变化或代理不支持待命，请确认前台窗口并更新、重连配套代理。", CodexIssue.Target);
+            throw SkyFramePolicy.Failure(CodexIssue.BeforeSignal);
         }
         if (reply.Data != "idle" || reply.WindowBinding != null || reply.FrameSeq != 0)
-            throw new CodexFailure("无法保持原窗口，请更新配套代理并重新选择目标。", CodexIssue.Target);
-        _confirmed = null;
+            throw SkyFramePolicy.Failure(CodexIssue.BeforeSignal);
+        // Retain the previous binding for comparison only. Only ConfirmAsync grants a frame.
         CursorMode = "unknown";
         _lastReadStarted = began;
     }
 
     private async Task ConfirmAsync(McpReplyFrame source, string slot, string? lease, long? after, CancellationToken ct)
     {
-        var reply = await QueryAsync(Window.Target, new McpCallFrame { Op = "gpu_v2_confirm", Text = slot,
-            Key = source.Data, Button = lease ?? "", AfterInputSequence = after }, ct).ConfigureAwait(false);
-        FrameReplyValidation.CheckConfirmation(reply, source, ClientWidth, ClientHeight);
-        ForegroundChanged = _confirmed != null && _confirmed.WindowBinding != reply.WindowBinding;
-        if (!FrameReplyValidation.SupervisedFrame(_confirmed, reply, Window.Monitor, lease != null)) throw SkyReceipt.Invalid();
+        var call = new McpCallFrame { Op = "gpu_v2_confirm", Text = slot,
+            Key = source.Data, Button = lease ?? "", AfterInputSequence = after };
+        McpReplyFrame reply;
+        try
+        {
+            reply = await QueryAsync(Window.Target, call, ct).ConfigureAwait(false);
+            FrameReplyValidation.CheckConfirmation(reply, source, ClientWidth, ClientHeight);
+            ForegroundChanged = _confirmed != null && _confirmed.WindowBinding != reply.WindowBinding;
+            if (!FrameReplyValidation.SupervisedFrame(_confirmed, reply, Window.Monitor, lease != null)) throw SkyReceipt.Invalid();
+        }
+        catch (Exception error) when (error is not (OperationCanceledException or AgentSessionServer.CaptureUnconfirmedException))
+        {
+            FailureLog.Write("sky.frame-confirm", correlation: call.Id, code: (int)CodexIssue.CaptureCopy, localOnly: true, level: FailureLog.Level.Warning);
+            throw SkyFramePolicy.Failure(CodexIssue.CaptureCopy);
+        }
         _confirmed = reply;
         Pointer = null;
         if (lease == null)

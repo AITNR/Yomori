@@ -166,8 +166,7 @@ fn external_shift_never_modifies_a_supervised_action() {
 }
 
 impl WindowFrames {
-    // Renew only an existing, precisely scoped lifetime. Discard all capture and
-    // input evidence while idle; only a new WGC frame can arm the next action.
+    // Pre-signal checks retain the WGC source, never mint a new input credential.
     pub(crate) fn sky_idle(
         &mut self,
         c: &desktop::CallParams,
@@ -177,13 +176,25 @@ impl WindowFrames {
         if epoch != self.epoch || self.input_fence.is_some() {
             return Err("SKY_STALE".into());
         }
+        let _dpi = PhysicalPixels::enter()?;
+        let recheck = c.button == "sky-frame-v1";
         if exe == "Yomori.SessionDesktop" {
+            let hwnd = unsafe { GetForegroundWindow() };
+            let target = if recheck {
+                self.selection.current_foreground()?
+            } else {
+                None
+            };
             let m = self
                 .monitor_stream
                 .as_mut()
                 .filter(|m| m.token == c.key)
                 .ok_or("SKY_SOURCE")?;
-            m.verify()?;
+            if recheck {
+                m.verify_idle(&target, hwnd)?;
+            } else {
+                m.verify()?;
+            }
             m.last = Instant::now();
             return Ok("idle".into());
         }
@@ -198,6 +209,13 @@ impl WindowFrames {
             })
             .ok_or("SKY_SOURCE")?;
         g.scope.ok_or("SKY_SCOPE")?.verify(&g.target)?;
+        if recheck {
+            if g.pending.is_some() || g.source.as_ref().map(WindowSource::luid) != g.pinned {
+                return Err("SKY_SOURCE".into());
+            }
+            g.last_use = Instant::now();
+            return Ok("idle".into());
+        }
         g.source = None;
         g.pending = None;
         g.last_use = Instant::now();

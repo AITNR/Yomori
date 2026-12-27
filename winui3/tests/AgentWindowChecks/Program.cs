@@ -1003,6 +1003,33 @@ static async Task CheckGpuReplies(AgentSessionServer server, FakeAgent agent, st
     await third;
     Require(server.IndependentInput(generation, "verified-replacement"), "Rejected confirmation blocked a later valid request");
 
+    // The real TCP server must accept an empty no-write response only for a scoped live read.
+    Task<(McpReplyFrame Reply, string Generation, int Epoch)> ReadLive(string mode) => server.CaptureGpuAsync(
+        new McpCallFrame { Op = "gpu_v2_png", Key = "synthetic", Text = "slot", ProcessExe = "fixture.exe", Button = mode,
+            Width = width, Height = height }, generation, token, epoch, drainObservation: true);
+    var idle = ReadLive("sky-frame-v1");
+    agent.Reply(agent.Expect("gpu_v2_png"), true, "sky_frame_idle_v1");
+    var still = (await idle).Reply;
+    Require(still.FrameSeq == 0 && still.WindowBinding == null && !server.IndependentInput(generation, "verified-replacement"),
+        "Idle retained or minted a control binding");
+    foreach (var mode in new[] { "", "sky-frame-v1", "sky-reopen-v1" })
+    {
+        var bad = ReadLive(mode);
+        agent.Reply(agent.Expect("gpu_v2_png"), new McpReplyFrame { Ok = true, Data = "sky_frame_idle_v1",
+            FrameSeq = mode == "sky-frame-v1" ? 1 : 0, WindowBinding = mode == "sky-reopen-v1" ? "invalid" : null });
+        await ExpectFailureAsync(bad);
+    }
+    var copy = ReadLive("sky-reopen-v1");
+    agent.Reply(agent.Expect("gpu_v2_png"), false, "", "SKY_COPY_FAILED");
+    try { await copy; throw new Exception("Copy failure became idle"); }
+    catch (AgentSessionServer.SkyCaptureException e) { Require(e.Copy, "Missing copy failure stage"); }
+    var fresh = ReadLive("sky-frame-v1");
+    agent.Reply(agent.Expect("gpu_v2_png"), new McpReplyFrame { Ok = true, Data = "18", FrameSeq = 18,
+        Width = width, Height = height, SourceWidth = width, SourceHeight = height, CapturedAtMs = now + 1 });
+    FrameReplyValidation.CheckCapture((await fresh).Reply, width, height, 17, null, false);
+    Require(!server.IndependentInput(generation, "verified-replacement"), "Unconfirmed fresh frame granted input");
+    Console.WriteLine("PASS Skydive idle TCP: no binding, invalid idle rejected, copy failure, fresh frame after idle");
+
     var prior = new McpReplyFrame { FrameSeq = 18, WindowBinding = "previous" };
     Require(FrameReplyValidation.SupervisedFrame(prior, reply, true, false) &&
         !FrameReplyValidation.SupervisedFrame(prior, reply, false, false) &&

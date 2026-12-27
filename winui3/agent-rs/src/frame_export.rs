@@ -223,6 +223,7 @@ struct Apartment;
 impl Drop for Apartment { fn drop(&mut self) { unsafe { RoUninitialize() }; } }
 pub(crate) struct WindowSource {
     alternate: Destination,
+    latest: bool,
     selected: Option<usize>,
     capture: WgcCapturer,
     wake: Arc<(Mutex<u64>, Condvar)>,
@@ -247,10 +248,11 @@ impl WindowSource {
         let size = SizeInt32 { width, height };
         let capture = WgcCapturer::create_target(Arc::clone(&wake), Some(luid), target, window.then_some(size), false, exclude_cursor, report, None)?;
         if capture.adapter_luid() != luid { return Err("采集显卡发生变化".into()); }
-        Ok(Self { alternate: Destination::default(), selected: None, capture, wake, size, _apartment: apartment })
+        Ok(Self { alternate: Destination::default(), latest: false, selected: None, capture, wake, size, _apartment: apartment })
     }
     pub(crate) fn luid(&self) -> i64 { self.capture.adapter_luid() }
     // Each publication slot keeps its own cached D3D writer on the owning thread.
+    pub(crate) fn prefer_latest(&mut self) { self.latest = true; }
     pub(crate) fn select_publication_slot(&mut self, index: Option<usize>) {
         if self.selected.unwrap_or(0) != index.unwrap_or(0) {
             std::mem::swap(&mut self.capture.destination, &mut self.alternate);
@@ -279,7 +281,7 @@ impl WindowSource {
             };
             let mut latest = source_time(&self.capture, frame.0, after)?.map(|candidate| (frame, candidate));
             // The pool has two surfaces. Drain at most one other candidate, never starve delivery.
-            if self.selected.is_some() {
+            if self.latest || self.selected.is_some() {
                 if let Some(newer) = self.pop_frame()? {
                     if let Some(candidate) = source_time(&self.capture, newer.0, after)? {
                         if latest.as_ref().is_none_or(|(_, c)| c.source() < candidate.source()) {

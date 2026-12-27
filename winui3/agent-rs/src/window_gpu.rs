@@ -6,11 +6,15 @@ use crate::wgc_capture::export::{valid_slot, WindowSource};
 #[path = "sky_scope.rs"]
 mod sky_scope;
 
+#[path = "sky_frames.rs"]
+mod sky_frames;
+
 #[path = "sky_monitor.rs"]
 mod sky_monitor;
 pub(super) use sky_monitor::SkyMonitor;
 
 pub(super) struct GpuWindow {
+    live: sky_frames::LiveFrames,
     scope: Option<sky_scope::Scope>,
     target: BoundWindow,
     token: String,
@@ -52,7 +56,7 @@ impl WindowFrames {
         if self.monitor_stream.as_ref().is_some_and(|m| m.last.elapsed() >= Duration::from_secs(35)) { self.monitor_stream = None; }
         self.sources.retain_mut(|g| {
             // Confirmation needs the same WGC device until the pending frame expires.
-            if source_expired(g.last_use.elapsed(), g.pending.as_ref().map(|p| p.began.elapsed())) { g.source = None; }
+            if g.scope.is_none() && source_expired(g.last_use.elapsed(), g.pending.as_ref().map(|p| p.began.elapsed())) { g.source = None; }
             g.last_use.elapsed() < Duration::from_secs(35)
         });
         for gpu in [&mut self.gpu, &mut self.independent].into_iter().flatten() {
@@ -84,6 +88,7 @@ impl WindowFrames {
             let (_, _, crop) = target.window.geometry()?;
             if let Some(scope) = gpu.scope { scope.verify(&target)?; }
             let (width, height) = gpu.scope.and_then(|s| s.monitor).map_or((crop[2] as i32, crop[3] as i32), |(_, w, h)| (w as i32, h as i32));
+            if gpu.scope.is_some() { gpu.live.confirmed(pending.ticks); }
             let (token, seq) = self.record_bound(&target);
             self.sky_confirmation = pending.fence.map(|release| SkyConfirmation {
                 lease: pending.lease, frame: seq, release, ticks: pending.ticks,
@@ -189,7 +194,7 @@ impl WindowFrames {
                     if independent && state.as_ref().is_some_and(|g| g.last_use.elapsed() < Duration::from_secs(3)) {
                         return Err("独立采集器正在使用其他窗口或显卡".into());
                     }
-                    *state = Some(GpuWindow { scope: None, target, pinned, token: secret::base64_encode(&secret::random_bytes(24)),
+                    *state = Some(GpuWindow { live: Default::default(), scope: None, target, pinned, token: secret::base64_encode(&secret::random_bytes(24)),
                         source: None, last_use: began, pending: None, observe: false, sky_frame: None });
                 }
                 binding = state.as_ref().map(|g| g.token.clone());

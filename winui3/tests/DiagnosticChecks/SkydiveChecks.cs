@@ -369,6 +369,48 @@ internal static class SkydiveChecks
         Console.WriteLine("PASS Skydive encoding diagnostics: stage, HRESULT, dimensions and bounds");
     }
 
+    private static void FramePolicyChecks()
+    {
+        Require(SkyFramePolicy.Fresh(100, 5099) && !SkyFramePolicy.Fresh(100, 5100));
+        Require(!SkyFramePolicy.Fresh(0, 1) && !SkyFramePolicy.Fresh(101, 100));
+        var cold = new SkyFramePolicy(100);
+        Require(cold.OnIdle(1300, true) && !cold.OnIdle(2500, true));
+        Require(!cold.Expired(4099) && cold.Expired(4100));
+        var stalled = new SkyFramePolicy(0);
+        Require(!stalled.OnIdle(1200, false)); // pending input never permits recreation
+        var live = new SkyFramePolicy(100);
+        live.Published(150);
+        Require(!live.OnIdle(1350, true) && !live.OnIdle(2550, true));
+        Require(live.OnIdle(4950, true) && !live.OnIdle(6150, true));
+        Require(live.IdleCount == 4 && !live.Expired(15149) && live.Expired(15150));
+        var recover = new SkyFramePolicy(0);
+        recover.Published(100);
+        Require(recover.OnIdle(4100, true));
+        recover.Published(4300);
+        Require(!recover.OnIdle(8600, true)); // one isolated frame is not a new rebuild budget
+        recover.Published(8800); // an independent low-rate update after another idle response
+        Require(recover.IdleCount == 0 && !recover.Expired(9000) && recover.OnIdle(13000, true));
+        using var segment = new CancellationTokenSource();
+        var phases = new List<string>();
+        var control = new SkyRunControl("fake") { LocalConsole = true, InstructionStatus = (_,state) => phases.Add(state) };
+        control.Attach(segment); control.FrameReady(); control.Ready();
+        long mic = control.Voice.Enable();
+        Require(mic > 0 && control.SubmitLocal("unsent"));
+        control.WaitForFrame(); control.WaitForFrame();
+        Require(control.Connected && control.WaitingForFrame && !control.MediaReady && !control.Voice.Enabled &&
+            !control.Voice.Current(mic) && control.Voice.Enable() == 0 && !control.SubmitLocal("stale") &&
+            control.TakeInstruction() == null && phases.SequenceEqual(new[] { "queued", "discarded" }));
+        control.FrameReady();
+        Require(!control.WaitingForFrame && control.MediaReady && !control.Voice.Enabled && control.TakeInstruction() == null);
+        Require(control.Voice.Enable() > mic && control.SubmitLocal("new"));
+        control.WaitForFrame(); control.Pause();
+        Require(segment.IsCancellationRequested && !control.WaitingForFrame && !control.MediaReady && !control.Connected);
+        foreach (var issue in new[] { CodexIssue.PreviewFrame, CodexIssue.BeforeSignal, CodexIssue.FirstVideo,
+            CodexIssue.VideoIdle, CodexIssue.CaptureSource, CodexIssue.CaptureCopy, CodexIssue.InputEvidence })
+            Require(SkyFramePolicy.Failure(issue).Issue == issue && issue != CodexIssue.LocalTest);
+        Console.WriteLine("PASS Skydive WGC policy: preflight age, bounded restart, idle, mute, no replay and stop");
+    }
+
     private static async Task ConsoleChecks()
     {
         long now = 0;
@@ -550,6 +592,7 @@ internal static class SkydiveChecks
         Require(!SkydiveBackend.NativeSdp(Sdp.Replace(Audio, "")) && !SkydiveBackend.NativeSdp(Sdp.Replace(Audio, Audio + Audio)));
         Require(!SkydiveBackend.NativeSdp(Sdp + "\0") && !SkydiveBackend.NativeSdp(Sdp + "m=video 9\r\n"));
         Console.WriteLine("PASS Skydive native SDP envelope: official bidirectional layout, no duplicate or missing section");
+        FramePolicyChecks();
         EncodingChecks();
         await ConsoleChecks();
         await VoiceChecks();

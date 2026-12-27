@@ -47,9 +47,9 @@ internal sealed class CodexSessionCoordinator
         finally { _settled = null; settled.TrySetResult(); }
     }
 
-    private Task ReleaseAsync()
+    private async Task ReleaseAsync()
     {
-        if (_grant is not { } grant || _cleanupFailed) return Task.CompletedTask;
+        if (_grant is not { } grant || _cleanupFailed) return;
         Releasing = true;
         _input = null;
         TestHint = null;
@@ -57,20 +57,20 @@ internal sealed class CodexSessionCoordinator
         if (_bound != null) _bound.Target.Client.InputStarting -= grant.Revoke;
         try
         {
+            if (_slot != null) await _slot.CloseSourceAsync();
             _slot?.Dispose();
         }
         catch
         {
             FailureLog.Write("codex.preview-release");
             _cleanupFailed = true;
-            return Task.CompletedTask; // Do not hand a second target a lease after uncertain cleanup.
+            return; // Do not hand a second target a lease after uncertain cleanup.
         }
         finally { Releasing = false; }
         _slot = null;
         _bound = null;
         _grant = null;
         grant.Dispose();
-        return Task.CompletedTask;
     }
 
     internal async Task ExecuteAsync(Func<CancellationToken, Task> work, bool retainPreview = false, bool console = false)
@@ -161,7 +161,16 @@ internal sealed class CodexSessionCoordinator
             validate();
         }
         Check();
-        var frame = _slot is { } slot ? await Task.Run(() => slot.ReadAsync(ct), ct) : throw new CodexFailure("请重新预览。");
+        if (_slot is not { } slot) throw new CodexFailure("请重新预览。");
+        CodexFrame frame;
+        try { frame = await Task.Run(() => slot.ReadAsync(ct), ct); }
+        catch (Exception error) when (slot.Window.Controlled && error is not (OperationCanceledException or
+            AgentSessionServer.CaptureUnconfirmedException or CodexFailure { Issue: not null }))
+        {
+            var issue = slot.VideoTicks == 0 ? CodexIssue.PreviewFrame : CodexIssue.BeforeSignal;
+            FailureLog.Write("sky.frame-preview", code: (int)issue, localOnly: true, level: FailureLog.Level.Warning);
+            throw SkyFramePolicy.Failure(issue);
+        }
         Check();
         await show(frame, ct);
         Check();

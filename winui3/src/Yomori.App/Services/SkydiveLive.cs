@@ -198,13 +198,31 @@ internal static class SkydiveLive
                 check();
                 phase = 2;
                 deadline.CancelAfter(TimeSpan.FromSeconds(34));
-                if (drive != null) await drive.Observe(token);
+                if (drive?.Bound != null)
+                {
+                    // Only refresh stale pixels. A fresh preview still needs an identity check.
+                    await drive.Capture.VerifyIdleAsync(token);
+                    if (!drive.Capture.FreshPreview)
+                    {
+                        var original = drive.Capture.ConfirmedBinding;
+                        await drive.Observe(token);
+                        if (drive.Capture.ForegroundChanged || drive.Capture.ConfirmedBinding != original)
+                            throw SkyFramePolicy.Failure(CodexIssue.BeforeSignal);
+                        await drive.Capture.VerifyIdleAsync(token);
+                    }
+                }
+                else if (drive != null) await drive.Observe(token); // paired challenge never reuses a proof
                 await requireAccount(token);
                 check();
                 status(drive == null ? "测试实时连接，不发送任务或画面…" : "正在创建实时会话…");
                 async Task Handshake()
                 {
-                    var answer = await backend.ExchangeNativeAsync(engine, offer.Body, task, token, check);
+                    void CheckBeforeSend()
+                    {
+                        check();
+                        if (drive?.Bound != null && !drive.Capture.FreshPreview) throw SkyFramePolicy.Failure(CodexIssue.BeforeSignal);
+                    }
+                    var answer = await backend.ExchangeNativeAsync(engine, offer.Body, task, token, CheckBeforeSend);
                     status("实时信令应答已核验，正在等待服务创建会话…");
                     phase = 3;
                     await requireAccount(token);
@@ -215,7 +233,7 @@ internal static class SkydiveLive
                 var handshake = Handshake();
                 try
                 {
-                    while (console && !handshake.IsCompleted)
+                    while (drive?.Bound != null && !handshake.IsCompleted)
                     {
                         if (await Task.WhenAny(handshake, Task.Delay(5000, token)) == handshake) break;
                         token.ThrowIfCancellationRequested();
@@ -225,8 +243,12 @@ internal static class SkydiveLive
                 }
                 finally
                 {
-                    if (!handshake.IsCompleted && console) deadline.Cancel();
-                    await handshake;
+                    if (!handshake.IsCompleted && drive?.Bound != null)
+                    {
+                        deadline.Cancel();
+                        await handshake.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    }
+                    else await handshake;
                 }
                 check();
                 await requireAccount(token);
@@ -342,6 +364,8 @@ internal static class SkydiveLive
                     int count = 0;
                     int width = 0, height = 0;
                     int refusals = 0, lastReason = -1;
+                    var frames = new SkyFramePolicy(Environment.TickCount64);
+                    bool reopen = false;
                     async Task VideoFrame()
                     {
                         if (requestKeyframe && encoder != IntPtr.Zero)
@@ -354,15 +378,36 @@ internal static class SkydiveLive
                         int size = 0;
                         void EncodeTexture(IntPtr texture, long stamp)
                         {
-                            int hr = encode(ref encoder, texture, stamp, buffer, buffer.Length, out size, out width, out height, 0, luma, out int stage);
-                            SkydiveEncoding.Check(hr, stage, size, buffer.Length, width, height);
+                            int hr = encode(ref encoder, texture, stamp, buffer, buffer.Length, out size, out width, out height, 0, luma, out int encodeStage);
+                            SkydiveEncoding.Check(hr, encodeStage, size, buffer.Length, width, height);
                         }
-                        long stamp = await Task.Run(() => capture.ReadVideoAsync(slot, EncodeTexture, token), token);
+                        var stage = count == 0 ? CodexIssue.FirstVideo : CodexIssue.VideoIdle;
+                        var received = await Task.Run(() => capture.ReadVideoAsync(slot, EncodeTexture, reopen, stage, token), token);
+                        token.ThrowIfCancellationRequested();
+                        check();
+                        if (drive.Bound != null && frames.Expired(Environment.TickCount64)) throw SkyFramePolicy.Failure(stage);
+                        if (received is not long stamp)
+                        {
+                            if (drive.Bound == null) throw SkyReceipt.Invalid();
+                            drive.Control.WaitForFrame();
+                            drive.Bound.NoFrame();
+                            RetireEarlierCommands();
+                            if (frames.IdleCount == 0) await requireAccount(token);
+                            check();
+                            reopen = frames.OnIdle(Environment.TickCount64, true);
+                            if (count == 0 && !reopen) throw SkyFramePolicy.Failure(CodexIssue.FirstVideo);
+                            if (frames.IdleCount == 1) status("等待画面更新，操作已暂停，麦克风已关闭。");
+                            // This acknowledgement proves only that the original capture worker is alive.
+                            // It does not renew lastVideo, publish a frame, advance a round or wake input.
+                            deadline.CancelAfter(TimeSpan.FromSeconds(5));
+                            return;
+                        }
+                        reopen = false;
                         // Validate the paired probe snapshot before committing each live frame.
                         if (drive.Input != null) await drive.Input.VerifyLiveTargetAsync(token);
                         check();
                         if (stamp <= previous || DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - stamp is < 0 or >= 1500 ||
-                            Environment.TickCount64 - started >= 2000) throw new CodexFailure("视频帧过期或时间倒退，已停止。");
+                            Environment.TickCount64 - started >= 2000) throw SkyFramePolicy.Failure(CodexIssue.CaptureCopy);
                         deadline.CancelAfter(TimeSpan.FromSeconds(5));
                         var frame = new byte[16 + size];
                         BinaryPrimitives.WriteInt64LittleEndian(frame, stamp);
@@ -371,11 +416,15 @@ internal static class SkydiveLive
                         Buffer.BlockCopy(buffer, 0, frame, 16, size);
 
                         await Commit('V', frame, 'F');
+                        if (drive.Control.WaitingForFrame) RetireEarlierCommands();
                         drive.Bound?.Sent(width, height);
                         previous = stamp;
                         lastVideo = Environment.TickCount64;
                         if (firstVideoAt == long.MaxValue) firstVideoAt = lastVideo;
-                        drive.Control.MediaReady = drive.Control.Sharing = true;
+                        frames.Published(lastVideo);
+                        bool restored = drive.Control.WaitingForFrame;
+                        drive.Control.FrameReady();
+                        if (restored) status("已恢复实时画面，麦克风保持关闭。");
                         if (count == 0)
                         {
                             phase = 5;
@@ -404,7 +453,7 @@ internal static class SkydiveLive
                         catch (Exception error) when (!token.IsCancellationRequested)
                         {
                             FailureLog.Write("sky.video-pump", code: error.HResult, localOnly: true, level: FailureLog.Level.Warning);
-                            interrupted ??= error as CodexFailure ?? new CodexFailure("共享画面中断，请检查目标和连接。", CodexIssue.Target);
+                            interrupted ??= error is CodexFailure { Issue: not null } known ? known : SkyFramePolicy.Failure(CodexIssue.CaptureCopy);
                             deadline.Cancel();
                             throw;
                         }
@@ -412,6 +461,8 @@ internal static class SkydiveLive
                     if (drive.Bound != null)
                     {
                         await drive.Bound.OpenAsync(token);
+                        frames = new SkyFramePolicy(Environment.TickCount64);
+                        deadline.CancelAfter(TimeSpan.FromSeconds(5));
                         videoPump = VideoLoop();
                     }
                     if (console && task != null) { round.Start(); round.Published(true); }
@@ -456,7 +507,7 @@ internal static class SkydiveLive
                         }
                         if (console && !round.Active && drive.Control.Voice.Enabled) { RetireEarlierCommands(); round.Start(); round.Published(false); }
                         if (drive.Bound == null) await VideoFrame();
-                        else if (!drive.Control.Connected) { await Task.Delay(10, token); continue; }
+                        else if (!drive.Control.Connected || drive.Control.WaitingForFrame) { await Task.Delay(20, token); continue; }
                         if (console && round.Expired) { await EndRound(); continue; }
                         // Command scheduling is independent of video. Only the paired probe shares its frame reader.
                         if (pending == null && ready.Reader.TryRead(out var next)) pending = next;
@@ -470,7 +521,7 @@ internal static class SkydiveLive
                             bool finish = command.Kind is "task.finish" or "done";
                             static long UnixNow() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                             bool Authorized(long received) => received >= firstVideoAt && received > lastInstruction &&
-                                !drive.Control.HasInstruction && (!console || round.Allows(received));
+                                drive.Control.MediaReady && !drive.Control.WaitingForFrame && !drive.Control.HasInstruction && (!console || round.Allows(received));
                             if (drive.Bound is { } executor)
                             {
                                 try
@@ -631,7 +682,12 @@ internal static class SkydiveLive
                         if (audioPump != null) await audioPump;
                         if (pump != null && exited) await pump;
                     }
-                    finally { if (!exited) throw new CleanupUnconfirmed(); }
+                    finally
+                    {
+                        if (!exited) throw new CleanupUnconfirmed();
+                        if (videoPump?.Exception?.GetBaseException() is AgentSessionServer.CaptureUnconfirmedException pendingCapture)
+                            throw pendingCapture;
+                    }
                 }
             }
         }

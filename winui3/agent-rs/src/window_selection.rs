@@ -32,6 +32,22 @@ unsafe extern "system" {
     fn GetDpiForWindow(hwnd: isize) -> u32;
 }
 thread_local! { static LIVE: RefCell<HashMap<isize,Weak<AtomicBool>>> = RefCell::default(); }
+// EVENT_SYSTEM_FOREGROUND is delivered on the serial capture worker. An A -> B -> A
+// switch invalidates queued monitor pixels even when the final HWND is unchanged.
+thread_local! { static FOREGROUND: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+extern "system" fn switched(_:isize,_:u32,_:isize,_:i32,_:i32,_:u32,_:u32) {
+    FOREGROUND.with(|n| n.set(n.get().wrapping_add(1)));
+}
+pub(super) fn foreground_generation() -> u64 {
+    pump();
+    FOREGROUND.with(|n| n.get())
+}
+#[test]
+fn foreground_round_trip_invalidates_queued_pixels() {
+    let start=FOREGROUND.with(|n|n.get());
+    switched(0,3,2,0,0,0,0);switched(0,3,1,0,0,0,0);
+    assert_ne!(FOREGROUND.with(|n|n.get()),start);
+}
 extern "system" fn destroyed(_: isize, _: u32, h: isize, obj: i32, child: i32, _: u32, _: u32) {
     if obj == 0 && child == 0 {
         LIVE.with(|map| {
@@ -95,17 +111,29 @@ impl Life {
 }
 #[derive(Default)]
 pub(super) struct Registry {
+    foreground_hook: isize,
     hook: isize,
     refs: HashMap<String, (Instant, BoundWindow)>,
 }
 impl Drop for Registry {
     fn drop(&mut self) {
+        if self.foreground_hook != 0 && unsafe { UnhookWinEvent(self.foreground_hook) } == 0 {
+            report_window_check_result("window_remove_event_hook", 0);
+        }
         if self.hook != 0 && unsafe { UnhookWinEvent(self.hook) } == 0 {
             report_window_check_result("window_remove_event_hook", 0);
         }
     }
 }
 impl Registry {
+    pub(super) fn track_foreground(&mut self) -> Result<u64,String> {
+        if self.foreground_hook == 0 {
+            self.foreground_hook = unsafe {SetWinEventHook(3,3,0,switched,0,0,0)};
+            if self.foreground_hook == 0 {return Err("SKY_FOREGROUND_TRACKING".into());}
+        }
+        Ok(foreground_generation())
+    }
+
     // Invalidate external selectors but keep the destruction hook for live video bindings.
     pub(super) fn clear_references(&mut self) { self.refs.clear(); }
 
