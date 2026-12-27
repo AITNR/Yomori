@@ -69,7 +69,7 @@ internal sealed class SkyRunControl(string? deviceId)
     }
     internal void Idle()
     {
-        ClosingRound = MediaReady = Sharing = false;
+        ClosingRound = false;
         Changed?.Invoke();
     }
     private string? _sending;

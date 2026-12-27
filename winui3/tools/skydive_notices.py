@@ -15,10 +15,8 @@ def main():
         'cargo', '+1.95.0', 'metadata', '--format-version=1', '--locked', '--filter-platform',
         'x86_64-pc-windows-msvc', '--manifest-path', str(ROOT / 'skydive-rs/Cargo.toml')]))
     packages = data['packages']
-    if [p['version'] for p in packages if p['name'] == 'webrtc'] != ['0.14.0']:
-        raise SystemExit('Unexpected WebRTC dependency')
-    if {p['name']: p['version'] for p in packages if p['name'] in ('opus', 'audiopus_sys')} != {'opus': '0.3.1', 'audiopus_sys': '0.2.2'}:
-        raise SystemExit('Unexpected Opus codec dependency')
+    if {'webrtc', 'opus', 'audiopus_sys'} & {p['name'] for p in packages}:
+        raise SystemExit('Independent WebRTC or Opus transport must not reappear')
     if {'enigo', 'xcap', 'cpal', 'screenshots', 'rdev'} & {p['name'] for p in packages}:
         raise SystemExit('Unexpected capture, audio or input library')
     text = [(UPSTREAM / 'NOTICE').read_text('utf-8'),
@@ -33,8 +31,6 @@ def main():
         path = Path(pkg['manifest_path']).parent
         text.append(f"{name} {pkg['version']} | {pkg['license'] or 'see license file'} | {source}")
         files = [p for p in path.iterdir() if p.is_file() and p.name.upper().startswith(('LICENSE', 'COPYING', 'NOTICE', 'COPYRIGHT', 'LICENCE'))]
-        if name == 'audiopus_sys':
-            files.extend([path / 'opus/COPYING', path / 'opus/LICENSE_PLEASE_READ.txt'])
         if pkg.get('license_file'):
             files.append(path / pkg['license_file'])
         if not files and not pkg['license']:
@@ -42,7 +38,7 @@ def main():
         for item in sorted(set(files)):
             text.append(item.read_text('utf-8', errors='replace'))
     Path(sys.argv[1]).write_text('\n\n'.join(text), 'utf-8')
-    print(f'Skydive: {len(packages)-1} dependency records, locked transport and MIT protocol reference, no desktop client')
+    print(f'Skydive: {len(packages)-1} dependency records, OpenDive MIT transport adapter; external runtime not redistributed')
 
 
 if __name__ == '__main__':

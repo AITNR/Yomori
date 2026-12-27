@@ -1,5 +1,3 @@
-using System.Globalization;
-using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace Yomori.Services;
@@ -8,9 +6,9 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
 {
     private readonly InputModeResolver _mode = new(policy);
     private readonly HashSet<string> _seen = new(StringComparer.Ordinal);
-    private readonly HashSet<int> _issued = [];
-    private int _code;
-    private long _issuedAt, _sentAt, _transitionAt;
+    private long _sentAt;
+    private long _sceneSince;
+    private long _sceneEpoch;
     private bool _pending;
     private byte[]? _before;
     private ControlAction? _turn;
@@ -19,21 +17,9 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     internal bool AwaitingMotion => _turn != null;
     internal bool Resumable => !_pending && _turn == null && Confirmed < 5;
     internal string Strategy => policy.Strategy;
-    internal void Reset() { _mode.Reset(); _code = 0; _transitionAt = 0; }
-
-    internal bool HasScene => _mode.Stable && _code != 0 && _sentAt != 0 && Environment.TickCount64 - _issuedAt < 4500;
-    internal void RotateProof() { _code = 0; _sentAt = 0; }
-    internal bool CurrentScene(SkydiveCommands.Ready command) => HasScene && command.Received >= _sentAt;
-    internal bool FinishLabel(SkydiveCommands commands, SkydiveCommands.Ready command) => CurrentScene(command) &&
-        commands.AcceptFinishLabel(command, _code.ToString(CultureInfo.InvariantCulture), _mode.Epoch);
-    internal bool Finish(SkydiveCommands commands, SkydiveCommands.Ready command) => CurrentScene(command) &&
-        commands.ConsumeFinish(command, _code.ToString(CultureInfo.InvariantCulture), _mode.Epoch);
-    internal bool RetiredLabel(SkydiveCommands.Ready command)
-    {
-        if (command.Kind != "label" || command.Body["text"]?.GetValue<string>() is not { Length: >= 6 } value) return false;
-        return int.TryParse(value.AsSpan(0, 6), NumberStyles.None, CultureInfo.InvariantCulture, out int id) &&
-            id != _code && _issued.Contains(id);
-    }
+    internal void Reset() { _mode.Reset(); _sentAt = _sceneSince = 0; }
+    internal bool HasScene => _mode.Stable && _sentAt != 0 && Environment.TickCount64 - _sentAt is >= 0 and < 1500;
+    internal bool CurrentScene(SkydiveCommands.Ready command) => HasScene && command.Received >= _sceneSince;
 
     internal void EndRound()
     {
@@ -42,30 +28,22 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         Confirmed = 0;
     }
 
-    // Invoked inside the serialized capture/encode operation, before committing this particular texture.
-    internal int Stamp()
-    {
-        long now = Environment.TickCount64;
-        _mode.Sample(slot.FrameSequence, slot.CursorMode);
-        if (!_mode.Stable)
-        {
-            if (_transitionAt == 0) _transitionAt = now;
-            if (now - _transitionAt >= 1800) throw new CodexFailure("无法确认菜单或视角模式，请人工接管。");
-            return _code = 0;
-        }
-        _transitionAt = 0;
-        if (_code == 0 || now - _issuedAt >= 4500)
-        {
-            do { _code = RandomNumberGenerator.GetInt32(100000, 1000000); } while (!_issued.Add(_code));
-            _issuedAt = now;
-            _sentAt = 0;
-        }
-        return _code;
-    }
-
+    // Keep the frame, mode and target local. No challenge is painted on ordinary video.
     internal void Sent()
     {
-        if (_code != 0 && _sentAt == 0) _sentAt = Environment.TickCount64;
+        if (slot.ForegroundChanged)
+        {
+            Reset();
+            // Never compare an in-flight camera turn against another window's pixels.
+            if (_turn != null) throw new CodexFailure("前台已切换，无法核对原窗口的视角变化，已停止。", CodexIssue.Target);
+        }
+        _mode.Sample(slot.FrameSequence, slot.CursorMode);
+        _sentAt = Environment.TickCount64;
+        if (!_mode.Stable || _sceneEpoch != _mode.Epoch || _sceneSince == 0)
+        {
+            _sceneSince = _sentAt;
+            _sceneEpoch = _mode.Epoch;
+        }
         if (_turn is { } turn && _before is { } before)
         {
             // A coarse motion sanity check, not a claim of achieved aim or application consumption.
@@ -78,19 +56,17 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
 
     internal ControlAction? Parse(SkydiveCommands commands, SkydiveCommands.Ready command, int width, int height)
     {
-        if (_code == 0 || _sentAt == 0 || command.Received < _sentAt || Environment.TickCount64 - _issuedAt >= 4500 ||
-            !_seen.Add(command.Id) || !Resumable) throw SkydiveCommands.Invalid();
-        return commands.Interpret(command, _code.ToString(CultureInfo.InvariantCulture), _mode, policy,
-            slot.FrameSequence, width, height, slot.ClientWidth, slot.ClientHeight);
+        if (!CurrentScene(command) || !_seen.Add(command.Id) || !Resumable) throw SkydiveCommands.Invalid();
+        return commands.InterpretNative(command, _mode, policy, slot.FrameSequence, width, height, slot.ClientWidth, slot.ClientHeight);
     }
 
     public async Task<ControlReceipt> ExecuteAsync(ControlAction action, CancellationToken ct)
     {
         check();
         ct.ThrowIfCancellationRequested();
-        if (!Resumable || !_mode.Stable || action.Mode != _mode.Mode || action.Epoch != _mode.Epoch ||
-            slot.FrameSequence != action.Frame || _code == 0 || Environment.TickCount64 - _issuedAt >= 4500) throw SkydiveCommands.Invalid();
-        _code = 0;
+        if (!Resumable || !HasScene || action.Mode != _mode.Mode || action.Epoch != _mode.Epoch ||
+            slot.FrameSequence != action.Frame || action.Received < _sceneSince) throw SkydiveCommands.Invalid();
+        _sentAt = _sceneSince = 0;
         var target = slot.Window.Target;
         string origin = Guid.NewGuid().ToString("N")[..12];
         string? lease = null;

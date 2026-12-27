@@ -991,6 +991,21 @@ static async Task CheckGpuReplies(AgentSessionServer server, FakeAgent agent, st
     await third;
     Require(server.IndependentInput(generation, "verified-replacement"), "Rejected confirmation blocked a later valid request");
 
+    var prior = new McpReplyFrame { FrameSeq = 18, WindowBinding = "previous" };
+    Require(FrameReplyValidation.SupervisedFrame(prior, reply, true, false) &&
+        !FrameReplyValidation.SupervisedFrame(prior, reply, false, false) &&
+        !FrameReplyValidation.SupervisedFrame(prior, reply, true, true) &&
+        !FrameReplyValidation.SupervisedFrame(reply, reply, true, false), "Foreground or frame fence lost");
+    reply.WindowBinding = "monitor-only";
+    Require(FrameReplyValidation.SupervisedFrame(prior, reply, true, false) &&
+        !FrameReplyValidation.SupervisedFrame(prior, reply, true, true) &&
+        !FrameReplyValidation.SupervisedFrame(null, reply, false, false), "Observation elevated to control");
+    var observation = Confirm();
+    agent.Reply(agent.Expect("gpu_v2_confirm"), reply);
+    await observation;
+    Require(!server.IndependentInput(generation, "monitor-only") && !server.IndependentInput(generation, "verified-replacement"),
+        "Observation retained an input credential");
+
     FrameReplyValidation.CheckCapture(source, width, height, 16, "expected-binding", allowMissingBinding: true);
     source.Data = "private-capture-source";
     source.SourceWidth++;

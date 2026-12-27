@@ -45,7 +45,7 @@ namespace Yomori
         private readonly TestViewModel VM;
         private readonly Surface DriveCommand = new(), DriveTargetFlyout = new(), DriveTargetLabel = new(),
             DriveSession = new(), DispatcherQueue = new();
-        private bool _headerDrive, _driveMicRequested, _drivePlayRequested, _driveArmed;
+        private bool _headerDrive;
         private bool _driveBusy => false;
         private bool _driveStopping => false;
         private bool _exiting => false;
@@ -66,7 +66,7 @@ namespace Yomori
         }
         private static IEnumerable<CodexWindow> DriveTargets(List<CodexWindow> rows, bool enabled) => rows;
         private static string? DriveRestriction(CodexWindow w, SkydiveProfile? profile, bool locked) => null;
-        internal bool Pending => _external != null && _driveControl == null && !_driveArmed && !_drivePlayRequested && DriveCommand.IsReadOnly;
+        internal bool Pending => _external != null && _driveControl == null && DriveCommand.IsReadOnly;
         internal long LastContact => _external?.LastContact ?? -1;
         internal bool Released => _external == null && _driveControl == null && DriveCommand.Text.Length == 0;
         internal SkyRunControl ConfirmLocally(CancellationTokenSource segment)

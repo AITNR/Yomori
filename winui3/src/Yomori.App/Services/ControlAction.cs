@@ -72,52 +72,14 @@ internal sealed partial class SkydiveCommands
         return shift ? "shift+" + key : key;
     }
 
-    // A finish cannot be correlated by arrival time. Consume only the explicit
-    // proof for this scene, independently of the one-use action permission.
-    private string? _finishProof;
-    internal bool AcceptFinishLabel(Ready command, string proof, long epoch)
-    {
-        if (command.Kind != "label" || command.Body["text"]?.GetValue<string>() != proof + " done") return false;
-        Only(command.Body, "type", "text", "x", "y");
-        command.Fresh();
-        _proof = null;
-        _finishProof = proof;
-        _modeEpoch = epoch;
-        _proofAt = command.Received;
-        return true;
-    }
-    internal bool ConsumeFinish(Ready command, string proof, long epoch)
-    {
-        var armed = _finishProof;
-        _finishProof = null;
-        return command.Kind is "task.finish" or "done" && armed == proof && epoch == _modeEpoch &&
-            command.Received >= _proofAt && Environment.TickCount64 - _proofAt is >= 0 and < 3000;
-    }
-
-    private long _modeEpoch;
-    internal ControlAction? Interpret(Ready command, string proof, InputModeResolver resolver, InputPolicy policy,
+    internal ControlAction InterpretNative(Ready command, InputModeResolver resolver, InputPolicy policy,
         long frame, int width, int height, int clientWidth, int clientHeight)
     {
         command.Fresh();
-        if (!resolver.Stable || frame <= 0 || proof.Length != 6 || !proof.All(char.IsAsciiDigit) || !policy.Valid ||
-            width is < 160 or > 1280 || height is < 64 or > 1280 || clientWidth < 1 || clientHeight < 1) throw Invalid();
+        if (!resolver.Stable || frame <= 0 || !policy.Valid || width is < 64 or > 1280 || height is < 64 or > 1280 ||
+            clientWidth < 1 || clientHeight < 1) throw Invalid();
         var c = command.Body;
         var mode = resolver.Mode;
-        _finishProof = null;
-        if (command.Kind == "label")
-        {
-            Only(c, "type", "text", "x", "y");
-            string expected = proof + (mode == "absolute" ? " menu" : " camera");
-            // A freshly issued challenge replaces an unused proof after a scene change or correction.
-            if ((_proof == proof && _modeEpoch == resolver.Epoch) || c["text"]?.GetValue<string>() != expected) throw Invalid();
-            _proof = proof;
-            _proofAt = command.Received;
-            _modeEpoch = resolver.Epoch;
-            return null;
-        }
-        var armed = _proof;
-        _proof = null;
-        if (armed != proof || _modeEpoch != resolver.Epoch || command.Received < _proofAt || Environment.TickCount64 - _proofAt is < 0 or >= 3000) throw Invalid();
         int Hold(bool required = false)
         {
             int supplied = (c.ContainsKey("hold_ms") ? 1 : 0) + (c.ContainsKey("duration_ms") ? 1 : 0) + (c.ContainsKey("ms") ? 1 : 0);
@@ -139,7 +101,7 @@ internal sealed partial class SkydiveCommands
                 return Integer(value);
             }
             int x = Absolute(a), y = Absolute(b);
-            if (x < 0 || x >= width || y < 0 || y >= height || (x < 160 && y < 48)) throw Invalid();
+            if (x < 0 || x >= width || y < 0 || y >= height) throw Invalid();
             return ((int)((x + .5) * clientWidth / width), (int)((y + .5) * clientHeight / height));
         }
         (int X, int Y) Endpoint(JsonNode? item)

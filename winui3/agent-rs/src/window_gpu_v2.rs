@@ -5,6 +5,7 @@ impl WindowFrames {
             self.selection = Default::default();
             self.pick = None;
             self.sources.clear();
+            self.monitor_stream = None;
             self.sky_confirmation = None;
             self.epoch = epoch;
         }
@@ -22,6 +23,9 @@ impl WindowFrames {
         let _dpi = PhysicalPixels::enter()?;
         let began = Instant::now();
         let info = c.op == "gpu_v2_info";
+        if exe == "Yomori.SessionDesktop" && (c.button == "sky-monitor-v1" || !info) {
+            return self.monitor_frame(c, epoch, leased, owns, current);
+        }
         let index = if info {
             let observe = match c.button.as_str() {
                 "observe" => true,

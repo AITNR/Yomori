@@ -179,94 +179,39 @@ internal sealed class SkydiveBackend : IDisposable
         }
     }
 
-    // Keep diagnostics numeric. Never include SDP, addresses, payloads or peer messages.
-    internal enum MediaIssue { None, Syntax, Sections, SessionDirection, Port, AudioDirection, AudioSource,
-        Opus, VideoDirection, H264, DataChannel, AudioDisabled }
-
-    internal static bool ValidMedia(string sdp, bool answer, bool voice = false) =>
-        InspectMedia(sdp, answer, voice) == MediaIssue.None;
-
-    internal static MediaIssue InspectMedia(string sdp, bool answer, bool voice)
+    // Native RTC owns SDP negotiation. Check the envelope and expected user input
+    // before posting the upstream bytes, not a rewritten, host-generated offer.
+    internal static bool NativeSdp(string? sdp)
     {
-        if (sdp.Length is < 10 or > 131072 || !sdp.StartsWith("v=0\r\n", StringComparison.Ordinal) || sdp.Contains('\0'))
-            return MediaIssue.Syntax;
-        var sections = sdp.Replace("\r\n", "\n").Split("\nm=", StringSplitOptions.None);
-        if (sections.Length != 4 || sections.Any(section => section.Contains('\r'))) return MediaIssue.Sections;
-        static bool Direction(string line) => line is "a=inactive" or "a=sendrecv" or "a=recvonly" or "a=sendonly";
-        if (sections[0].Split('\n').Any(line => Direction(line.Trim()))) return MediaIssue.SessionDirection;
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (string section in sections.Skip(1))
-        {
-            var lines = section.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-            if (lines.Length == 0 || lines.Any(l => l.StartsWith("m=", StringComparison.OrdinalIgnoreCase))) return MediaIssue.Syntax;
-            var media = lines[0].Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            if (media.Length < 4 || !seen.Add(media[0])) return MediaIssue.Sections;
-            if (!media[1].All(char.IsAsciiDigit) || !ushort.TryParse(media[1], out var port)) return MediaIssue.Port;
-            if (port == 0 && !(answer && !voice && media[0] == "audio"))
-                return media[0] == "audio" ? MediaIssue.AudioDisabled : MediaIssue.Port;
-            var directions = lines.Where(Direction).ToArray();
-            bool HasCodec(string codec) => lines.Any(l => l.StartsWith("a=rtpmap:", StringComparison.Ordinal) &&
-                l[9..].Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries) is [var pt, var format] &&
-                pt.All(char.IsAsciiDigit) && media.Skip(3).Contains(pt) && format.Equals(codec, StringComparison.OrdinalIgnoreCase));
-            switch (media[0])
-            {
-                case "audio":
-                    string expected = !voice ? "a=inactive" : answer ? "a=recvonly" : "a=sendonly";
-                    if (directions.Length != 1 || directions[0] != expected) return MediaIssue.AudioDirection;
-                    if ((!voice || answer) && lines.Any(l => l.StartsWith("a=msid:", StringComparison.OrdinalIgnoreCase) ||
-                        l.StartsWith("a=ssrc", StringComparison.OrdinalIgnoreCase))) return MediaIssue.AudioSource;
-                    if (port != 0 && !HasCodec("opus/48000/2")) return MediaIssue.Opus;
-                    break;
-                case "video":
-                    if (directions.Length != 1 || directions[0] != (answer ? "a=recvonly" : "a=sendonly")) return MediaIssue.VideoDirection;
-                    if (!HasCodec("H264/90000")) return MediaIssue.H264;
-                    break;
-                case "application":
-                    if (!media.Skip(3).Contains("webrtc-datachannel")) return MediaIssue.DataChannel;
-                    break;
-                default: return MediaIssue.Sections;
-            }
-        }
-        return seen.Count == 3 ? MediaIssue.None : MediaIssue.Sections;
+        if (sdp is not { Length: >= 10 and <= 131072 } || !sdp.StartsWith("v=0", StringComparison.Ordinal) || sdp.Contains('\0')) return false;
+        var lines = sdp.Replace("\r\n", "\n").Split('\n', StringSplitOptions.TrimEntries);
+        var sections = lines.Where(l => l.StartsWith("m=", StringComparison.Ordinal)).ToArray();
+        return lines[0] == "v=0" && sections.Length == 3 && new[] { "audio", "video", "application" }.All(kind =>
+            sections.Count(l => l.StartsWith("m=" + kind + " ", StringComparison.Ordinal)) == 1);
     }
 
-    private static CodexFailure InvalidAnswer(MediaIssue issue, bool voice)
-    {
-        int reason = (voice ? 420 : 400) + (int)issue;
-        FailureLog.Write("sky.signal-validation", code: reason, level: FailureLog.Level.Warning, localOnly: true);
-        string detail = issue switch
-        {
-            MediaIssue.AudioDirection => "音频方向与本轮授权不符",
-            MediaIssue.AudioSource => "应答包含不允许的音频源",
-            MediaIssue.AudioDisabled => "服务未接受语音轨道",
-            MediaIssue.Opus => "未协商到匹配的 Opus 音频格式",
-            MediaIssue.VideoDirection => "视频方向不匹配",
-            MediaIssue.H264 => "未协商到匹配的 H.264 视频格式",
-            MediaIssue.DataChannel => "缺少 WebRTC 数据通道",
-            MediaIssue.Port => "媒体端口不可用",
-            MediaIssue.SessionDirection => "存在不明确的会话级媒体方向",
-            _ => "媒体描述不完整或包含重复区段"
-        };
-        string hint = voice && issue is MediaIssue.AudioDirection or MediaIssue.AudioSource or MediaIssue.AudioDisabled or MediaIssue.Opus
-            ? "可关闭本轮语音，重新预览后用文字启动。" : "未应用应答，请保留诊断码。";
-        return new CodexFailure($"实时应答 {reason}：{detail}。{hint}", CodexIssue.Signaling);
-    }
-
-    internal async Task<byte[]> ExchangeAsync(SkydiveEngine engine, string sdp, string? task, CancellationToken ct, Action? authorize = null, bool voice = false, bool supervised = false, bool console = false)
+    internal async Task<byte[]> ExchangeNativeAsync(SkydiveEngine engine, byte[] bootstrap, string? task,
+        CancellationToken ct, Action? authorize = null)
     {
         if (engine.Workspace != _workspace) throw new CodexFailure("登录工作区已改变，请重新核对账号。", CodexIssue.Workspace);
-        if ((console && (!supervised || task != null || authorize == null)) || (voice && task == null && !console) || !ValidMedia(sdp, answer: false, voice: voice)) throw Signaling();
         SkydiveEngine.Validate(engine.Model, engine.Effort);
-        if (task != null && (string.IsNullOrWhiteSpace(task) || task.Length > (supervised ? 1500 : 1000) || authorize == null)) throw Signaling();
-        object[] input = task == null ? [] : [new { type = "message", role = "user",
-            content = new[] { new { type = "input_text", text = task } } }];
-        var session = new { type = "skydive", model = engine.Model, frame_telemetry = true, input,
-            computer = new { platform = "windows", reasoning_effort = engine.Effort,
-                keyboard = new { keys = supervised ? SkydiveCommands.AllowedKeys : new[] { "right" } }, previews = new[] { "label_text" } } };
+        if (bootstrap.Length is 0 or > 262144 || task != null && (string.IsNullOrWhiteSpace(task) || task.Length > 1500 || authorize == null))
+            throw Signaling();
+        using var doc = JsonDocument.Parse(bootstrap, new() { MaxDepth = 12 });
+        var payload = doc.RootElement;
+        var session = payload.GetProperty("session");
+        var wire = payload.GetProperty("transport");
+        var input = session.GetProperty("input");
+        var computer = session.GetProperty("computer");
+        if (session.GetProperty("frame_telemetry").ValueKind != JsonValueKind.True || Text(session, "type") != "skydive" || Text(session, "model") != engine.Model || Text(computer, "reasoning_effort") != engine.Effort ||
+            Text(computer, "platform") != "windows" || Text(wire, "type") != "webrtc" || wire.GetProperty("dcid").GetInt32() != 0 ||
+            !wire.GetProperty("instant_connect").GetBoolean() || !NativeSdp(Text(wire, "sdp")) ||
+            input.GetArrayLength() != (task == null ? 0 : 1) || task != null && (Text(input[0], "type") != "message" || Text(input[0], "role") != "user" ||
+            input[0].GetProperty("content").GetArrayLength() != 1 || Text(input[0].GetProperty("content")[0], "type") != "input_text" ||
+            Text(input[0].GetProperty("content")[0], "text") != task)) throw Signaling();
         using var request = new HttpRequestMessage(HttpMethod.Post, Signal);
-        request.Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(new { session, transport = new { type = "webrtc", dcid = 0, sdp, instant_connect = true } },
-            new JsonSerializerOptions { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull }));
-        request.Content.Headers.ContentType = new("application/json");
+        request.Content = new ByteArrayContent(bootstrap);
+        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         var answer = await SendAsync(request, ct, authorize);
         static void ObjectCheck(JsonElement obj)
         {
@@ -289,8 +234,7 @@ internal sealed class SkydiveBackend : IDisposable
             (accepted.TryGetProperty("model", out _) && Text(accepted, "model") != engine.Model) ||
             (transport.TryGetProperty("dcid", out var dcid) && (dcid.ValueKind != JsonValueKind.Number || !dcid.TryGetInt32(out var channel) || channel != 0)) ||
             (transport.TryGetProperty("type", out _) && Text(transport, "type") is not ("answer" or "webrtc"))) throw Signaling(3);
-        var mediaIssue = InspectMedia(body, answer: true, voice);
-        if (mediaIssue != MediaIssue.None) throw InvalidAnswer(mediaIssue, voice);
+        if (!NativeSdp(body)) throw Signaling(2);
         ObjectCheck(accepted);
         ObjectCheck(transport);
         ct.ThrowIfCancellationRequested();

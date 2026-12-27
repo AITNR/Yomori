@@ -153,6 +153,16 @@ impl WindowFrames {
         if epoch != self.epoch || self.input_fence.is_some() {
             return Err("SKY_STALE".into());
         }
+        if exe == "Yomori.SessionDesktop" {
+            let m = self
+                .monitor_stream
+                .as_mut()
+                .filter(|m| m.token == c.key)
+                .ok_or("SKY_SOURCE")?;
+            m.verify()?;
+            m.last = Instant::now();
+            return Ok("idle".into());
+        }
         let g = self
             .sources
             .iter_mut()
@@ -177,9 +187,13 @@ impl WindowFrames {
     }
 
     pub(crate) fn supervised_source(&self) -> bool {
-        self.sources
-            .iter()
-            .any(|g| g.scope.is_some() && self.input_gpu.as_ref() == Some(&g.token))
+        self.monitor_stream
+            .as_ref()
+            .is_some_and(|m| self.input_gpu.as_ref() == Some(&m.token))
+            || self
+                .sources
+                .iter()
+                .any(|g| g.scope.is_some() && self.input_gpu.as_ref() == Some(&g.token))
     }
 
     pub(crate) fn sky_scene(
@@ -189,15 +203,25 @@ impl WindowFrames {
         own_shift: bool,
     ) -> Result<(&'static str, i32, i32), String> {
         let _pixels = PhysicalPixels::enter()?;
-        let source = self
-            .sources
-            .iter()
-            .find(|g| {
-                self.input_gpu.as_ref() == Some(&g.token) && &g.target == target && !g.observe
-            })
-            .ok_or("SKY_SOURCE")?;
-        let scope = source.scope.ok_or("SKY_SCOPE")?;
-        scope.verify(target)?;
+        let scope = if let Some(m) = self
+            .monitor_stream
+            .as_ref()
+            .filter(|m| self.input_gpu.as_ref() == Some(&m.token))
+        {
+            m.verify()?;
+            Scope::open(target, true)?
+        } else {
+            let source = self
+                .sources
+                .iter()
+                .find(|g| {
+                    self.input_gpu.as_ref() == Some(&g.token) && &g.target == target && !g.observe
+                })
+                .ok_or("SKY_SOURCE")?;
+            let scope = source.scope.ok_or("SKY_SCOPE")?;
+            scope.verify(target)?;
+            scope
+        };
         let mut info = CursorInfo {
             size: std::mem::size_of::<CursorInfo>() as u32,
             ..Default::default()

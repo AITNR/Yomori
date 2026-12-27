@@ -1,7 +1,6 @@
 //! 20 ms mono PCM from the one authorized UI session. No device, files or credentials here.
 use crate::Result;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use webrtc::media::Sample;
+use std::time::{SystemTime, UNIX_EPOCH};
 const SAMPLES: usize = 960;
 pub const PACKET_SIZE: usize = 24 + SAMPLES * 2 + 1;
 pub fn now_ms() -> Result<u64> {
@@ -12,13 +11,12 @@ pub fn now_ms() -> Result<u64> {
 }
 
 #[derive(Default)]
-pub struct VoiceEncoder {
+pub struct VoicePackets {
     epoch: u64,
     seq: u64,
-    codec: Option<opus::Encoder>,
 }
-impl VoiceEncoder {
-    pub fn packet(&mut self, data: &mut [u8], now: u64) -> Result<Option<Sample>> {
+impl VoicePackets {
+    pub fn packet(&mut self, data: &mut [u8], now: u64) -> Result<Option<[i16; SAMPLES]>> {
         if data.len() != PACKET_SIZE {
             return Err(());
         }
@@ -37,18 +35,11 @@ impl VoiceEncoder {
             return Err(());
         }
         if epoch != self.epoch {
-            self.codec = None;
             self.epoch = epoch;
         }
         self.seq = seq;
         if now.checked_sub(stamp).is_none_or(|age| age > 200) {
             return Ok(None);
-        }
-        if self.codec.is_none() {
-            self.codec = Some(
-                opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Voip)
-                    .map_err(|_| ())?,
-            );
         }
         let mut pcm = [0i16; SAMPLES];
         for (dst, pair) in pcm
@@ -57,15 +48,7 @@ impl VoiceEncoder {
         {
             *dst = i16::from_le_bytes([pair[0], pair[1]]);
         }
-        let mut encoded = vec![0u8; 1275];
-        let len = self.codec.as_mut().ok_or(())?.encode(&pcm, &mut encoded);
-        pcm.fill(0);
-        encoded.truncate(len.map_err(|_| ())?);
-        Ok(Some(Sample {
-            data: encoded.into(),
-            duration: Duration::from_millis(20),
-            ..Default::default()
-        }))
+        Ok(Some(pcm))
     }
 }
 #[cfg(test)]
@@ -83,7 +66,7 @@ pub fn fixture(epoch: u64, seq: u64, time: u64) -> Vec<u8> {
 #[cfg(test)]
 #[test]
 fn mute_stale_and_epoch_fences() {
-    let mut e = VoiceEncoder::default();
+    let mut e = VoicePackets::default();
     assert!(e.packet(&mut fixture(1, 1, 100), 100).unwrap().is_some());
     assert!(e.packet(&mut fixture(1, 1, 100), 100).is_err());
     let mut muted = fixture(1, 2, 110);

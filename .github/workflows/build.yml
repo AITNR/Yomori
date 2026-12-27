@@ -244,7 +244,6 @@ jobs:
         shell: pwsh
         env:
           CMAKE_POLICY_VERSION_MINIMUM: '3.5'
-          OPUS_STATIC: '1'
         run: |
           cmake -S winui3/src/Yomori.SkydiveNative -B sky-native -A x64
           if ($LASTEXITCODE) { throw 'Skydive native configure' }
@@ -255,12 +254,15 @@ jobs:
           $manifest = 'winui3/skydive-rs/Cargo.toml'
           cargo +1.95.0 test --locked --release --manifest-path $manifest | Tee-Object -Variable skydiveTests
           if ($LASTEXITCODE -or ($skydiveTests -join "`n") -notmatch 'test result: ok\. [1-9][0-9]* passed' -or
-              -not ($skydiveTests -match 'voice_opus_rtp_loopback_without_device ... ok') -or
+              -not ($skydiveTests -match 'first_fragment_and_batch_stop_survive_native_aggregation ... ok') -or
+              -not ($skydiveTests -match 'disconnect_fences_video_even_without_data_messages ... ok') -or
+              -not ($skydiveTests -match 'native_session_and_steering ... ok') -or
+              -not ($skydiveTests -match 'upstream_bootstrap_contract ... ok') -or
               -not ($skydiveTests -match 'mute_stale_and_epoch_fences ... ok')) { throw 'Skydive offline protocol checks' }
           cargo +1.95.0 build --release --locked --manifest-path $manifest
           if ($LASTEXITCODE) { throw 'Skydive peer build' }
           python winui3/tests/skydive_sandbox_smoke.py sky-native/Release/YomoriSkydive.dll winui3/skydive-rs/target/release/yomori-skydive.exe
-          if ($LASTEXITCODE) { throw 'Skydive AppContainer offer smoke failed' }
+          if ($LASTEXITCODE) { throw 'Skydive AppContainer runtime gate failed' }
           python winui3/tools/skydive_notices.py Skydive-NOTICES.txt
           if ($LASTEXITCODE) { throw 'Skydive dependencies' }
           "YOMORI_SKY_PEER_SHA256=$((Get-FileHash winui3/skydive-rs/target/release/yomori-skydive.exe).Hash)" >> $env:GITHUB_ENV

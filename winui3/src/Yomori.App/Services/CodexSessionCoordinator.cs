@@ -179,7 +179,7 @@ internal sealed class CodexSessionCoordinator
         if (!CanDrive || Testing || _slot == null ||
             (window.Controlled ? policy?.Valid != true || input != null : !_slot.IsTestWindow || input == null) ||
             !ReferenceEquals(window, Preview) || !ReferenceEquals(window, _bound) ||
-            (control.LocalConsole ? !window.Controlled || task.Length != 0 : string.IsNullOrWhiteSpace(task) && !control.VoiceAllowed) || task.Length > 800 || account.Workspace != engine.Workspace ||
+            (control.LocalConsole ? !window.Controlled : string.IsNullOrWhiteSpace(task) && !control.VoiceAllowed) || task.Length > 800 || account.Workspace != engine.Workspace ||
             _grant is not { } grant || !grant.TryControl())
             throw new CodexFailure("需要预览并授权同一控制目标。", CodexIssue.Target);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(stop, grant.Token);
@@ -236,7 +236,7 @@ internal sealed class CodexSessionCoordinator
                     await control.WaitForResumeAsync(ct);
                     Check();
                     if (PreviewExpired) throw SkyReceipt.Invalid();
-                    if (control.LocalConsole) bound!.EndRound(); else bound?.Reset();
+                    if (control.LocalConsole) { bound!.EndRound(); drive = drive with { TaskText = "" }; } else bound?.Reset();
                     await client.RequireAccountAsync(account, ct);
                     await Observe(ct);
                     status("正在重新核对连接，麦克风已关闭…");

@@ -506,6 +506,11 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         }
                     }
                     "window_capabilities" => WindowFrames::capability(call.id),
+                    "window_input_capabilities" if call.text == "sky_monitor_v1" => {
+                        let available = !owner.busy.load(Ordering::SeqCst) && !owner.legacy_uncertain.load(Ordering::Acquire)
+                            && !owner.window_input.lock().unwrap().blocks_legacy() && WindowFrames::single_monitor_ready();
+                        desktop::reply_data(call.id, if available { "sky_monitor_v1" } else { "unavailable" }.into())
+                    }
                     "window_input_capabilities" if call.text == "sky_control_v2" => desktop::reply_data(call.id, "sky_control_v2".into()),
                     "window_input_capabilities" if call.text == "window_input_extensions_v1" => desktop::reply_data(call.id,
                         serde_json::json!({"version":1,"input_diagnostics":true,"move_frame_sync":true,"frame_diagnostics":true}).to_string()),

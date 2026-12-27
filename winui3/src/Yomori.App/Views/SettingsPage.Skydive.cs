@@ -169,7 +169,7 @@ public sealed partial class SettingsPage
         int request = ++_voiceDeviceList;
         SkyRefreshInputs.Visibility = SkyMicrophone.Visibility = SkyConfig.VoiceEnabled ? Visibility.Visible : Visibility.Collapsed;
         SkySync(() => SkyMicrophone.ItemsSource = null);
-        SkyVoiceStatus.Text = SkyConfig.VoiceEnabled ? "正在列出主控录音设备…" : "文字模式。可在开始前点麦克风，仅为本轮启用。";
+        SkyVoiceStatus.Text = SkyConfig.VoiceEnabled ? "正在列出主控录音设备…" : "语音已关闭，开启后可在连接中点麦克风。";
         if (!SkyConfig.VoiceEnabled) return;
         try
         {

@@ -15,7 +15,7 @@
       "licenseFile": "opendive/LICENSE",
       "copyright": "Copyright (c) 2026 MARYCOMPLEX",
       "files": ["Yomori.dll", "yomori-skydive.exe"],
-      "purpose": "参考并适配实时信令与命令协议。使用独立 WebRTC 收发器和指定窗口输入核验。",
+      "purpose": "移植 RTC 封装、信令、媒体分包、命令聚合和回执；使用本机 Codex 桌面版运行库，不随包分发该 DLL。",
       "homepage": "https://github.com/MARYCOMPLEX/OpenDive",
       "mustContain": ["MIT License", "MARYCOMPLEX"]
     },

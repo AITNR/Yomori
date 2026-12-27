@@ -24,6 +24,8 @@ internal enum SkyScope { Preview, Window, SessionDesktop }
 internal sealed record CodexWindow(CodexTarget Target, string Exe, string Reference, string Label, long ListedAt, SkyScope Scope = SkyScope.Preview, bool Foreground = false)
 {
     internal bool Controlled => Scope != SkyScope.Preview;
+    internal bool Monitor => Scope == SkyScope.SessionDesktop && Exe == "Yomori.SessionDesktop" && Reference.Length == 0;
+    internal static CodexWindow Desktop(CodexTarget target) => new(target, "Yomori.SessionDesktop", "", "整个副会话桌面", Environment.TickCount64, SkyScope.SessionDesktop, true);
     // Agent references last 30 s. Leave room for capability checks and the capture gate.
     internal bool ReferenceExpired => Environment.TickCount64 - ListedAt >= 27_000;
     public override string ToString() => Label;
@@ -67,6 +69,13 @@ internal sealed partial class WindowGpuCapture : IDisposable
         return reply;
     }
 
+    // A metadata query only. No WGC source, frame, input binding or cloud session is opened.
+    internal static async Task<bool> MonitorAvailableAsync(CodexTarget target, CancellationToken ct)
+    {
+        var reply = await QueryAsync(target, new McpCallFrame { Op = "window_input_capabilities", Text = "sky_monitor_v1" }, ct).ConfigureAwait(false);
+        return reply.Data == "sky_monitor_v1" && reply.FrameSeq == 0 && reply.WindowBinding == null;
+    }
+
     internal static async Task<List<CodexWindow>> ListAsync(CodexTarget target, CancellationToken ct)
     {
         // Metadata only. Unlike windows_list, fullscreen_inspect supplies the exe for each explicit window_ref.
@@ -91,14 +100,14 @@ internal sealed partial class WindowGpuCapture : IDisposable
 
     internal static async Task<WindowGpuCapture> OpenAsync(CodexWindow window, CancellationToken ct)
     {
-        if (!WindowActivation.Token(window.Reference)) throw new CodexFailure("需要重新选择窗口。");
+        if (!window.Monitor && !WindowActivation.Token(window.Reference)) throw new CodexFailure("需要重新选择窗口。");
         if (!await Limit.WaitAsync(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false)) throw new CodexFailure("显存取帧繁忙。");
         try
         {
             var t = window.Target;
             var capability = await QueryAsync(t, new McpCallFrame { Op = "window_v2_capabilities" }, ct).ConfigureAwait(false);
             if (capability.Data != "window_v2") throw new CodexFailure("请更新通道代理并重连。");
-            if (window.ReferenceExpired) throw new CodexFailure("窗口列表已过期，请刷新后重新选窗。");
+            if (!window.Monitor && window.ReferenceExpired) throw new CodexFailure("窗口列表已过期，请刷新后重新选窗。");
             if (window.Controlled)
             {
                 if (!window.Foreground || window.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase))
@@ -108,7 +117,7 @@ internal sealed partial class WindowGpuCapture : IDisposable
             }
             string access = window.Scope switch
             {
-                SkyScope.Preview => "observe", SkyScope.Window => "sky-window-v1", SkyScope.SessionDesktop => "sky-desktop-v1",
+                SkyScope.Preview => "observe", SkyScope.Window => "sky-window-v1", SkyScope.SessionDesktop => window.Monitor ? "sky-monitor-v1" : "sky-desktop-v1",
                 _ => throw SkyReceipt.Invalid()
             };
             var info = await QueryAsync(t, new McpCallFrame { Op = "gpu_v2_info", Button = access, ProcessExe = window.Exe,

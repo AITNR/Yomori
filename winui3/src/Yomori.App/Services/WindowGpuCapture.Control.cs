@@ -4,6 +4,7 @@ internal sealed partial class WindowGpuCapture
 {
     private McpReplyFrame? _confirmed;
     internal long FrameSequence => _confirmed?.FrameSeq ?? 0;
+    internal bool ForegroundChanged { get; private set; }
     internal string CursorMode { get; private set; } = "unknown";
     internal int ClientWidth => _slot.Layout.Width;
     internal int ClientHeight => _slot.Layout.Height;
@@ -36,10 +37,11 @@ internal sealed partial class WindowGpuCapture
         var reply = await QueryAsync(Window.Target, new McpCallFrame { Op = "gpu_v2_confirm", Text = slot,
             Key = source.Data, Button = lease ?? "", AfterInputSequence = after }, ct).ConfigureAwait(false);
         FrameReplyValidation.CheckConfirmation(reply, source, ClientWidth, ClientHeight);
-        if (reply.FrameSeq <= FrameSequence || _confirmed != null && _confirmed.WindowBinding != reply.WindowBinding)
-            throw SkyReceipt.Invalid();
+        ForegroundChanged = _confirmed != null && _confirmed.WindowBinding != reply.WindowBinding;
+        if (!FrameReplyValidation.SupervisedFrame(_confirmed, reply, Window.Monitor, lease != null)) throw SkyReceipt.Invalid();
         _confirmed = reply;
-        if (lease == null) CursorMode = (await ControlAsync("sky_scene", null, null, ct).ConfigureAwait(false)).Data;
+        if (lease == null) CursorMode = reply.WindowBinding == "monitor-only" ? "unknown" :
+            (await ControlAsync("sky_scene", null, null, ct).ConfigureAwait(false)).Data;
     }
 
     internal Task<bool> AbortAsync(string origin, string? lease) => Window.Target.Server.AbortSupervisedAsync(
@@ -50,7 +52,7 @@ internal sealed partial class WindowGpuCapture
         var t = Window.Target;
         t.Verify();
         ct.ThrowIfCancellationRequested();
-        if (!Window.Controlled || _confirmed is not { } source || string.IsNullOrEmpty(source.WindowBinding))
+        if (!Window.Controlled || _confirmed is not { } source || source.WindowBinding == "monitor-only" || string.IsNullOrEmpty(source.WindowBinding))
             throw SkyReceipt.Invalid();
         FrameReplyValidation.CheckAge(source, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         var call = new McpCallFrame { Id = acquireId ?? "", Op = "window_input", WindowInput = new WindowInputFrame { Action = kind,

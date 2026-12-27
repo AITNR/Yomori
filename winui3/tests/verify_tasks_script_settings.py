@@ -1307,20 +1307,28 @@ def test_plan_header_and_flyout() -> None:
             "window picker stays flat, settings own templates and model")
     require("ReadCatalogAsync" not in drive and "DriveRestriction(" in drive and "DriveSession.CanDrive" in drive,
             "picker must not require a model catalog and must reject unpaired input")
-    require('SkyScope.SessionDesktop' in drive and 'window.Controlled' in drive and 'ExternalCurrent' in drive
+    require('CodexWindow.Desktop(t)' in drive and 'SurfaceMainChannel' in drive and 'DriveSession.CanDrive' in drive
             and 'SkyControlEnabled' in settings_xml and 'SkyExternalEnabled' in settings_xml
-            and 'SkyAudioInput.Requested(_external != null, _driveMicRequested' in drive
-            and 'var selected = WantsDriveVoice ? _driveDevice : null;' in drive
+            and 'if (_external != null || !config.VoiceEnabled) return null' in drive
             and 'new SkyRunControl(selected?.Id)' in drive and 'SkyRefreshInputs' in settings_xml
-            and 'DrivePrepareVoice' in header_xml and 'devices.Length == 1' not in drive,
-            "supervised desktop must be opt-in; Agent cannot inherit the microphone")
+            and 'devices.Length == 1' not in drive, 'default desktop, explicit microphone and no external microphone')
+    require_in_order(drive, 'OrderByDescending', 'SurfaceMainChannel', 'VM.CodexTargetFor(c.Id)',
+                     'MonitorAvailableAsync(t,', 'if (!Eligible()', 'VM.CodexTargetFor(c.Id) != t', 'CodexWindow.Desktop(t)',
+                     where='default requires a read-only single-monitor check and the original generation')
+    require('!ReferenceEquals(window, Chosen)' in drive and 'DriveScopeLabel' in header_xml and
+            'VM.CodexTargetFor(window.Target.Channel) != window.Target' in drive and 'DriveTargetFlyout.Hide();' in drive,
+            'retain exact clicked target, visible desktop/window scope and close on selection')
+    picker = header_xml.split('x:Name="DriveTargetFlyout"', 1)[1].split('</Flyout>', 1)[0]
+    require('DriveChoices' in picker and not any(x in picker for x in ('<Button ', '<ToggleSwitch', '<Image', 'DriveConsent', 'DriveArm'))
+            and 'DriveTargetFlyout.ShowAt' not in drive and '_driveArmed' not in drive and 'await StartDriveAsync(selected)' in drive,
+            'picker is selection only, Start is the single authorization gesture')
     require('_pausedLocally = true; control.Pause()' in drive and '_pausedLocally = false; control.Resume()' in drive,
             "local pause must not authorize an external resume")
     require('DriveCommand.TextCompositionStarted' in drive and 'DriveCommand.TextCompositionEnded' in drive and
             'DriveCommand.KeyDown' in drive and 'e.KeyStatus.WasKeyDown' in drive and
             'DriveSend.Click += (_, _) => SendDriveText()' in drive and 'control.SubmitLocal(' in drive and
-            '_draftVersion == _sentVersion' in drive and 'string instruction = console ? ""' in drive and
-            'if (!_driveBusy && !LocalDrive) _driveArmed = false' in drive,
+            '_draftVersion == _sentVersion' in drive and 'string instruction = DriveCommand.Text.Trim()' in drive and
+            'ReferenceEquals(window, Chosen)' in drive,
             "local console must support IME-safe explicit send, draft retention and empty launch")
     require('DriveCommand.Visibility = waiting ? Visibility.Collapsed' not in drive and
             'DriveProgress" Grid.Column="1"' in header_xml and 'DriveCommand" Grid.Column="2"' in header_xml and

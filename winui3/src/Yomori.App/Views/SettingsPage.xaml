@@ -571,7 +571,7 @@
                         <Border Style="{StaticResource YomoriCardStyle}" Padding="16,12">
                             <StackPanel Spacing="10">
                                 <TextBlock Text="Skydive 实时连接" FontSize="16" FontWeight="SemiBold" />
-                                <TextBlock Text="使用 Yomori 专用 ChatGPT 登录。测试只建立 WebRTC 连接，不发送任务、画面或音频，可能占用订阅额度。" TextWrapping="Wrap" FontSize="12" />
+                                <TextBlock Text="需要已安装的 x64 Codex 桌面版实时组件，账号使用 Yomori 专用登录。测试只建立实时会话，不发送任务、画面或音频，可能占用订阅额度。" TextWrapping="Wrap" FontSize="12" />
                                 <TextBlock x:Name="SkyAccount" TextWrapping="Wrap" IsTextSelectionEnabled="True" AutomationProperties.LiveSetting="Polite" />
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Button x:Name="SkyLogin" Content="登录 ChatGPT" />
@@ -586,11 +586,11 @@
                                     </ComboBox>
                                 </Grid>
                                 <ToggleSwitch x:Name="SkyControlEnabled" Header="允许选择普通窗口或整个副会话桌面" />
-                                <TextBlock Text="默认关闭。仅本机单独副会话；整屏可能包含通知。每轮在顶部预览并确认后才发送画面和操作，只控制所选前台应用。F8 急停。" TextWrapping="Wrap" FontSize="12" />
+                                <TextBlock Text="默认关闭。仅本机单独副会话；整屏可能包含通知。顶栏默认选择可用通道整屏，点开始即授权共享画面和受限操作。F8 急停。" TextWrapping="Wrap" FontSize="12" />
                                 <ToggleSwitch x:Name="SkyExternalEnabled" Header="允许外部 Agent 通过 MCP 请求 Skydive" />
                                 <TextBlock Text="需先启用普通目标、本机 MCP 并配置请求头令牌。外部任务仍需本机确认，不开放麦克风。" TextWrapping="Wrap" FontSize="12" />
                                 <ToggleSwitch x:Name="SkyVoiceEnabled" Header="允许在 Skydive 运行中使用麦克风" />
-                                <TextBlock Text="默认关闭。打开后可选择录音设备，并在本轮预览勾选准备语音。只输入文字不会自动协商语音。关闭时仍可在开始前点亮麦克风，仅为本轮启用。授权并开始后，点亮麦克风才会实时发送声音，单次最长 15 秒。不会保存录音；已发送的声音无法撤回。连接测试不开麦。" TextWrapping="Wrap" FontSize="12" />
+                                <TextBlock Text="默认关闭。打开后可选择录音设备。开始连接后默认静音，可直接点麦克风说话，再点关闭，单次最长 15 秒。未选择可用设备仍可发文字。不会保存录音；已发送的声音无法撤回。连接测试不开麦。" TextWrapping="Wrap" FontSize="12" />
                                 <ComboBox x:Name="SkyMicrophone" Header="主控麦克风或声卡输入" PlaceholderText="请选择录音设备" HorizontalAlignment="Stretch" Visibility="Collapsed" />
                                 <Button x:Name="SkyRefreshInputs" Content="刷新录音设备" Visibility="Collapsed" />
                                 <TextBlock x:Name="SkyVoiceStatus" TextWrapping="Wrap" FontSize="12" AutomationProperties.LiveSetting="Polite" />
@@ -640,7 +640,7 @@
                                     <ToggleSwitch x:Name="SkyInvert" Header="反转垂直视角" />
                                     <TextBlock Text="只影响指定进程的相对位移。不能确认视角时停止，不会把点击变成转向。" TextWrapping="Wrap" FontSize="12" />
                                     <TextBox x:Name="SkyTask" Header="文字指令" PlaceholderText="例如：只完成测试窗中央提示的第一步，然后停止。" MaxLength="1000" AcceptsReturn="True" MinHeight="64" MaxHeight="150" TextWrapping="Wrap" />
-                                    <TextBlock Text="保存后指令写入本机，请勿填写敏感信息。可在悬浮岛直接输入临时指令或使用语音。每次仍需手动选窗、预览并授权。" TextWrapping="Wrap" FontSize="12" />
+                                    <TextBlock Text="保存后指令写入本机，请勿填写敏感信息。可在悬浮岛直接输入临时指令或使用语音。开始时以顶栏显示的目标和文字为准。" TextWrapping="Wrap" FontSize="12" />
                                     <StackPanel Orientation="Horizontal" Spacing="8">
                                         <Button x:Name="SkySave" Content="保存并用于悬浮岛" Style="{StaticResource AccentButtonStyle}" />
                                         <Button x:Name="SkyUseExe" Content="填入所选窗口进程" />

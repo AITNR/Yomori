@@ -6,6 +6,10 @@ use crate::wgc_capture::export::{valid_slot, WindowSource};
 #[path = "sky_scope.rs"]
 mod sky_scope;
 
+#[path = "sky_monitor.rs"]
+mod sky_monitor;
+pub(super) use sky_monitor::SkyMonitor;
+
 pub(super) struct GpuWindow {
     scope: Option<sky_scope::Scope>,
     target: BoundWindow,
@@ -45,6 +49,7 @@ fn pending_frame_keeps_source_until_confirmation_deadline() {
 impl WindowFrames {
     pub(crate) fn expire_capture(&mut self) {
         selection::pump();
+        if self.monitor_stream.as_ref().is_some_and(|m| m.last.elapsed() >= Duration::from_secs(35)) { self.monitor_stream = None; }
         self.sources.retain_mut(|g| {
             // Confirmation needs the same WGC device until the pending frame expires.
             if source_expired(g.last_use.elapsed(), g.pending.as_ref().map(|p| p.began.elapsed())) { g.source = None; }
@@ -58,6 +63,9 @@ impl WindowFrames {
     pub(crate) fn confirm_gpu(&mut self, call: &desktop::CallParams, epoch: u64, leased: bool, owns: bool) -> Frame {
         let result = (|| -> Result<Frame, String> {
             let v2 = call.op == "gpu_v2_confirm";
+            if v2 && self.monitor_stream.as_ref().is_some_and(|m|m.has_pending(call)) {
+                return self.confirm_monitor(call, epoch, leased, owns);
+            }
             let gpu = if v2 { self.sources.iter_mut().find(|g| !g.observe && g.pending.as_ref().is_some_and(|p| p.name == call.text && p.ticks.to_string() == call.key)) }
                 else { self.gpu.as_mut() }.ok_or("窗口已失效")?;
             let pending = gpu.pending.as_ref().ok_or("没有待确认的窗口帧")?;

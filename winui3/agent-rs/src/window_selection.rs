@@ -114,6 +114,20 @@ impl Registry {
         Life::new(hwnd, false)
     }
 
+    pub(super) fn current_foreground(&mut self) -> Result<Option<BoundWindow>, String> {
+        self.prepare()?;
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd == 0 { return Ok(None); }
+        let (pid, _) = window_owner(hwnd).map_err(|_| "SKY_FOREGROUND")?;
+        let exe = fullscreen::basename(pid).ok_or("SKY_FOREGROUND")?;
+        if exe.eq_ignore_ascii_case("explorer.exe") { return Ok(None); }
+        let life = Life::new(hwnd, true)?;
+        let window = inspect_selected(&exe, Some(hwnd), Some(hwnd))?;
+        let bound = BoundWindow { window, exe: exe.to_ascii_lowercase(), life: Some(life) };
+        bound.identity()?;
+        Ok(Some(bound))
+    }
+
     fn prepare(&mut self) -> Result<(), String> {
         if self.hook == 0 {
             self.hook = unsafe { SetWinEventHook(0x8001, 0x8001, 0, destroyed, 0, 0, 0) };

@@ -1,4 +1,5 @@
 """Windows CI: start the packaged peer through the production sandbox. No signaling or frames."""
+import json
 import ctypes as c
 from ctypes import wintypes as w
 import msvcrt
@@ -18,7 +19,7 @@ def read_exact(fd, length):
     return bytes(data)
 
 
-def check(native, peer, voice):
+def check(native, peer, voice, runtime=None):
     kernel = c.WinDLL("kernel32", use_last_error=True)
     kernel.CloseHandle.argtypes = [w.HANDLE]
     kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
@@ -36,59 +37,50 @@ def check(native, peer, voice):
         os.close(incoming)
         os.close(outgoing)
     valid = []
-
-    failure = []
-
     def receive():
         try:
             header = read_exact(parent_read, 5)
-            length = int.from_bytes(header[1:], "little")
-            if header[:1] != b"O" or not 1 <= length <= 131072:
+            length = int.from_bytes(header[1:], 'little')
+            if header[:1] == b'E' and length == 1:
+                valid.append(('error', read_exact(parent_read, 1)[0]))
                 return
-            offer = read_exact(parent_read, length).lower()
-            sections = offer.replace(b"\r\n", b"\n").split(b"\nm=")[1:]
-            audio = [section.splitlines() for section in sections if section.startswith(b"audio ")]
-            video = [section.splitlines() for section in sections if section.startswith(b"video ")]
-            valid.append(len(sections) == 3 and len(audio) == len(video) == 1
-                         and [line for line in audio[0] if line in (b"a=inactive", b"a=sendonly", b"a=recvonly", b"a=sendrecv")]
-                         == [b"a=sendonly" if voice else b"a=inactive"]
-                         and any(line.startswith(b"a=ssrc:") for line in audio[0]) == voice
-                         and b"a=sendonly" in video[0] and b"h264/90000" in offer
-                         and b"opus/48000/2" in offer and b"m=application" in offer)
-            # Local malformed answer only. Exercise the failure IPC without signaling,
-            # accepting media or sending anything to a server.
-            os.write(parent_write, b"A\x02\0\0\0{}")
-            failure.append(read_exact(parent_read, 6))
-        except (OSError, EOFError):
+            if header[:1] != b'O' or not 1 <= length <= 262144: return
+            request = json.loads(read_exact(parent_read, length))
+            sdp = request['transport']['sdp'].lower()
+            computer = request['session']['computer']
+            if not (request['session']['input'] == [] and computer['inspect'] and computer['command_extensions'] == ['confirm']
+                    and 'm=application' in sdp and 'h264/90000' in sdp and 'opus/48000/2' in sdp): return
+            # No service, devices or remote description: EOF runs the native peer destructor.
+            valid.append(('offer', 0))
+        except (OSError, EOFError, KeyError, ValueError):
             return
-
     reader = Thread(target=receive, daemon=True)
     try:
-        if hr or not job.value or not process.value:
-            raise RuntimeError(f"sky_launch HRESULT 0x{hr & 0xffffffff:08x}")
-        # Closed by default, voice mode only exercises negotiation. Never opens a device.
-        os.write(parent_write, b"P\x01\0\0\0" + bytes([int(voice)]))
+        if hr or not job.value or not process.value: raise RuntimeError(f'sky_launch HRESULT 0x{hr & 0xffffffff:08x}')
+        config = json.dumps(dict(runtime=runtime or 'untrusted.dll', voice=voice, model='sd-fast', effort='low')).encode()
+        os.write(parent_write, b'P'+len(config).to_bytes(4, 'little')+config)
         reader.start()
         reader.join(15)
-        if valid != [True]:
-            raise RuntimeError("missing or invalid sandbox video offer")
-        if failure != [b"E\x01\0\0\0\x05"]:
-            raise RuntimeError("missing bounded media rejection status")
+        expected = [('offer',0)] if runtime else [('error',32)]
+        if valid != expected: raise RuntimeError(f'unexpected RTC bootstrap classification: {valid}')
+        os.close(parent_write)
+        parent_write = None
+        if kernel.WaitForSingleObject(process, 4000) != 0: raise RuntimeError('RTC worker did not settle after EOF')
     finally:
         if job.value:
             kernel.CloseHandle(job)
         exited = not process.value or kernel.WaitForSingleObject(process, 3500) == 0
         if process.value:
             kernel.CloseHandle(process)
-        os.close(parent_write)
+        if parent_write is not None: os.close(parent_write)
         if reader.is_alive():
             reader.join(2)
         os.close(parent_read)
         if not exited:
             raise RuntimeError("sandbox peer still running")
-    print("PASS Skydive AppContainer: H264, data channel, no device, bounded answer rejection, job cleanup; audio=" + ("sendonly" if voice else "inactive"))
-
+    print('PASS Skydive AppContainer:', 'native RTC offer' if runtime else 'untrusted runtime rejected', 'no device, cleanup, voice option', voice)
 
 if __name__ == "__main__":
     for voice in (False, True):
-        check(*(Path(x).resolve(strict=True) for x in sys.argv[1:]), voice=voice)
+        check(*(Path(x).resolve(strict=True) for x in sys.argv[1:3]), voice=voice,
+              runtime=str(Path(sys.argv[3]).resolve(strict=True)) if len(sys.argv)==4 else None)

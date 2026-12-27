@@ -102,8 +102,6 @@ internal sealed partial class SkydiveCommands
         return ready;
     }
 
-    internal void ClearProof() { _proof = _finishProof = null; _proofAt = 0; }
-
     private static void Only(JsonObject obj, params string[] allowed)
     {
         if (obj.Any(p => p.Value == null || !allowed.Contains(p.Key, StringComparer.Ordinal))) throw Invalid();
@@ -157,10 +155,22 @@ internal sealed partial class SkydiveCommands
             default: throw Invalid();
         }
     }
-    internal static byte[] Receipt(Ready command, bool succeeded) => JsonSerializer.SerializeToUtf8Bytes(new
+    internal static int WaitMillis(Ready command, long unixMs)
+    {
+        bool confirm = command.Kind == "confirm";
+        if (command.Kind == "wait" && command.Body["timestamp"] is JsonValue value && value.TryGetValue<long>(out long until))
+        {
+            long now = unixMs + 2208988800000L;
+            return until <= now ? 20 : (int)Math.Clamp(until - now, 20L, 4000L);
+        }
+        int ms = (command.Body["ms"] ?? command.Body["duration_ms"])?.GetValue<int>() ?? (confirm ? 0 : 300);
+        return Math.Clamp(ms, confirm ? 0 : 20, 4000);
+    }
+
+    internal static byte[] Receipt(Ready command, bool succeeded, object? output = null) => JsonSerializer.SerializeToUtf8Bytes(new
     {
         type = "computer.command.results", event_id = "evt_" + Guid.NewGuid().ToString("N"),
-        results = new object[] { succeeded ? (object)new { command_id = command.Id, status = "succeeded",
+        results = new object[] { succeeded ? output != null ? (object)new { command_id = command.Id, status = "succeeded", output } : (object)new { command_id = command.Id, status = "succeeded",
             timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 2208988800000L } :
             new { command_id = command.Id, status = "failed", code = "not_authorized" } }
     });

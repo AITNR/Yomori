@@ -86,7 +86,7 @@ public sealed partial class MainWindow
         {
             var existing = _skyHistory.FirstOrDefault(x => x.Current(lifetime) && x.Replay(request.Caller, request.Request));
             if (existing != null) return existing.Snapshot();
-            if (!AgentIdle || _skyHistory.Count >= 64 || _driveMicRequested || DriveTargetFlyout.IsOpen ||
+            if (!AgentIdle || _skyHistory.Count >= 64 || DriveTargetFlyout.IsOpen ||
                 _headerDrive && !string.IsNullOrEmpty(DriveCommand.Text) || !_skyChoices.TryGetValue(request.Target, out var item) ||
                 item.Caller != request.Caller || item.Listener != lifetime || !ReferenceEquals(item.Config, VM.Config.Skydive)) return null;
             var w = item.Window;
@@ -105,11 +105,10 @@ public sealed partial class MainWindow
             }));
             _externalStrategy = request.Strategy;
             _externalText = request.Text;
-            _driveMicRequested = _drivePlayRequested = _driveArmed = false;
             DriveCommand.IsReadOnly = true;
             DriveCommand.Text = request.Text;
             DriveTargetLabel.Text = "Agent 待确认";
-            DriveMessage("外部 Agent 请求 · 点开目标进行本地预览，F8 拒绝。尚未发送任务或视频。");
+            DriveMessage("外部 Agent 请求 · 请核对目标和文字，点击开始授权，F8 拒绝。尚未发送任务或视频。");
             RefreshDriveHeader();
             return _external.Snapshot();
         }

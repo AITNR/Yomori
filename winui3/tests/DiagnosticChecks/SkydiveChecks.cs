@@ -47,6 +47,16 @@ internal static class SkydiveChecks
             return new(Status) { Content = new StringContent(Raw ?? JsonSerializer.Serialize(answer)) };
         }
     }
+    private static Task<byte[]> ExchangeFixture(SkydiveBackend backend, SkydiveEngine engine, string sdp, string? task,
+        CancellationToken ct, Action? authorize = null)
+    {
+        object[] input = task == null ? [] : [new { type = "message", role = "user", content = new[] { new { type = "input_text", text = task } } }];
+        var data = JsonSerializer.SerializeToUtf8Bytes(new { session = new { type = "skydive", model = engine.Model,
+            frame_telemetry = true, input, computer = new { platform = "windows", reasoning_effort = engine.Effort } },
+            transport = new { type = "webrtc", dcid = 0, instant_connect = true, sdp } });
+        return backend.ExchangeNativeAsync(engine, data, task, ct, authorize);
+    }
+
     private static async Task<CodexFailure> Reject(Func<Task> operation, CodexIssue? expected = null)
     {
         try { await operation(); }
@@ -118,7 +128,7 @@ internal static class SkydiveChecks
             ("""{"error":{"message":"invalid sdp"}}""" + new string(' ', 16384), 0),
             ("{\"error\":{\"message\":\"invalid sdp", 0), ("<html>private-sentinel invalid model</html>", 0), ("", 0)
         };
-        Task<byte[]> Call(CancellationToken ct = default) => backend.ExchangeAsync(engine, Sdp, null, ct);
+        Task<byte[]> Call(CancellationToken ct = default) => ExchangeFixture(backend, engine, Sdp, null, ct);
         var saved = FailureLog.FailureObserver;
         var observed = new List<string>();
         try
@@ -216,8 +226,8 @@ internal static class SkydiveChecks
         pinned.Reset(); Require(!pinned.Stable);
         var mode = new InputModeResolver(policy);
         var commands = new SkydiveCommands();
-        ControlAction? Read(string body) => commands.Interpret(new("id", System.Text.Json.Nodes.JsonNode.Parse(body)!.AsObject(),
-            Environment.TickCount64), "123456", mode, policy, 10, 1280, 720, 1920, 1080);
+        ControlAction? Read(string body) => commands.InterpretNative(new("id", System.Text.Json.Nodes.JsonNode.Parse(body)!.AsObject(),
+            Environment.TickCount64), mode, policy, 10, 1280, 720, 1920, 1080);
         void Deny(string body)
         {
             try { Read(body); } catch (CodexFailure) { return; }
@@ -227,26 +237,26 @@ internal static class SkydiveChecks
         const string camera = """{"type":"label","text":"123456 camera"}""";
         const string click = """{"type":"click","x":640,"y":360}""";
         mode.Sample(1, "absolute"); Deny(menu);
-        mode.Sample(2, "absolute"); Deny(camera); Read(menu);
-        Require(Read(click) is { Kind: "click", X: 960, Y: 540 }); Deny(click);
-        Read(menu); Deny("""{"type":"press","key":"alt+tab"}""");
-        Read(menu); var epoch = mode.Epoch;
+        mode.Sample(2, "absolute"); Deny(camera);
+        Require(Read(click) is { Kind: "click", X: 960, Y: 540 });
+        Deny("""{"type":"press","key":"alt+tab"}""");
+        var epoch = mode.Epoch;
         mode.Sample(3, "relative"); Require(!mode.Stable && epoch != mode.Epoch);
-        mode.Sample(4, "relative"); Deny(click); Read(camera); Deny(click);
-        Read(camera); Require(Read("""{"type":"move_relative","dx":20,"dy":10}""") is { X: 30, Y: -8 });
+        mode.Sample(4, "relative"); Deny(click);
+        Require(Read("""{"type":"move_relative","dx":20,"dy":10}""") is { X: 30, Y: -8 });
         mode.Sample(5, "unknown"); Deny(camera);
         mode.Sample(6, "absolute"); Require(!mode.Stable);
-        mode.Sample(7, "absolute"); Read(menu); Deny("""{"type":"click","x":1280,"y":0}""");
-        Read(menu); Require(Read("""{"type":"computer.hotkey","keys":["Shift","w"]}""") is { Key: "shift+w", Hold: 50 });
-        Read(menu); Require(Read("""{"type":"press","character":"A","modifiers":["shift"]}""") is { Key: "shift+a" });
-        Read(menu); Require(Read("""{"type":"computer.hold","key":"up","duration_ms":300}""") is { Key: "up", Hold: 300 });
-        Read(menu); Require(Read("""{"type":"hold","keys":["s"],"ms":20}""") is { Key: "s", Hold: 20 });
-        Read(menu); Require(Read("""{"type":"drag","from":{"x":200,"y":100},"to":{"x":{"absolute":400},"y":300}}""") is
+        mode.Sample(7, "absolute"); Deny("""{"type":"click","x":1280,"y":0}""");
+        Require(Read("""{"type":"computer.hotkey","keys":["Shift","w"]}""") is { Key: "shift+w", Hold: 50 });
+        Require(Read("""{"type":"press","character":"A","modifiers":["shift"]}""") is { Key: "shift+a" });
+        Require(Read("""{"type":"computer.hold","key":"up","duration_ms":300}""") is { Key: "up", Hold: 300 });
+        Require(Read("""{"type":"hold","keys":["s"],"ms":20}""") is { Key: "s", Hold: 20 });
+        Require(Read("""{"type":"drag","from":{"x":200,"y":100},"to":{"x":{"absolute":400},"y":300}}""") is
             { Kind: "drag", X: 300, Y: 150, EndX: 600, EndY: 450 });
-        Read(menu); Require(Read("""{"type":"computer.drag","points":[{"x":200,"y":100},{"x":400,"y":300}]}""") is
+        Require(Read("""{"type":"computer.drag","points":[{"x":200,"y":100},{"x":400,"y":300}]}""") is
             { Kind: "drag", X: 300, Y: 150, EndX: 600, EndY: 450 });
-        Read(menu); Require(Read("""{"type":"scroll","x":200,"y":120,"delta_x":0,"delta_y":-120}""") is { Kind: "wheel", Delta: -1 });
-        Read(menu); Require(Read("""{"type":"click","x":320,"y":240,"modifiers":[]}""") is { Kind: "click" });
+        Require(Read("""{"type":"scroll","x":200,"y":120,"delta_x":0,"delta_y":-120}""") is { Kind: "wheel", Delta: -1 });
+        Require(Read("""{"type":"click","x":320,"y":240,"modifiers":[]}""") is { Kind: "click" });
         foreach (string bad in new[] {
             """{"type":"hold","key":"w"}""", """{"type":"hold","key":"w","ms":301}""",
             """{"type":"hold","key":"w","ms":1,"duration_ms":2}""", """{"type":"key","key":"w","keys":["a"]}""",
@@ -256,8 +266,8 @@ internal static class SkydiveChecks
             """{"type":"drag","points":[{"x":200,"y":100},{"x":400,"y":300},{"x":500,"y":200}]}""",
             """{"type":"drag","from":{"x":{"relative":200},"y":100},"to":{"x":400,"y":300}}""",
             """{"type":"click","x":320,"y":240,"modifiers":["shift"]}""", """{"type":"scroll","x":200,"y":100,"dy":1,"scroll_y":-1}""" })
-        { Read(menu); Deny(bad); Deny(click); }
-        Read(menu); mode.Reset(); mode.Sample(8, "absolute"); mode.Sample(9, "absolute"); Read(menu);
+        { Deny(bad); }
+        mode.Reset(); mode.Sample(8, "absolute"); mode.Sample(9, "absolute");
         Require(Read(click) is { Kind: "click" });
     }
 
@@ -284,6 +294,10 @@ internal static class SkydiveChecks
             catch (CodexFailure cancelledByService) when (cancelledByService.Issue == CodexIssue.Cancelled) { Require(queued.Count == 0); }
         }
         Require(new SkydiveCommands().Ingest(Batch(1, Ready("finish", new { type = "task.finish" }))).Single().Kind == "task.finish");
+        var wait = new SkydiveCommands().Ingest(Batch(1, Ready("pause", new { type = "wait", timestamp = 2208988800800L }))).Single();
+        Require(SkydiveCommands.WaitMillis(wait, 500) == 300 && SkydiveCommands.WaitMillis(wait, 1000) == 20);
+        var confirm = new SkydiveCommands().Ingest(Batch(1, Ready("check", new { type = "confirm" }))).Single();
+        Require(SkydiveCommands.WaitMillis(confirm, 0) == 0);
         var split = new SkydiveCommands(() => now);
         var begin = new { op = "begin", command_id = "label", command = new { type = "computer.label" } };
         var append = new { op = "delta", command_id = "label", field = "text", append = "123456" };
@@ -369,27 +383,17 @@ internal static class SkydiveChecks
         round.Start(); round.Published(false);
         Require(!round.HasText && !round.Allows(previous) && round.Allows(++now));
         round.End();
-        var commands = new SkydiveCommands();
-        SkydiveCommands.Ready Finish(string proof) => new("label", new System.Text.Json.Nodes.JsonObject
-            { ["type"] = "label", ["text"] = proof + " done" }, Environment.TickCount64);
-        SkydiveCommands.Ready Done() => new("end", new System.Text.Json.Nodes.JsonObject { ["type"] = "task.finish" }, Environment.TickCount64);
-        Require(!commands.ConsumeFinish(Done(), "123456", 1));
-        Require(commands.AcceptFinishLabel(Finish("123456"), "123456", 1));
-        commands.ClearProof();
-        Require(!commands.ConsumeFinish(Done(), "123456", 1));
-        Require(!commands.AcceptFinishLabel(Finish("123456"), "654321", 2));
-        Require(commands.AcceptFinishLabel(Finish("654321"), "654321", 2));
-        Require(commands.ConsumeFinish(Done(), "654321", 2) && !commands.ConsumeFinish(Done(), "654321", 2));
         foreach (bool voice in new[] { false, true })
         {
             var handler = new Fake { WithVoice = voice, Answer = voice ? Accepted.Replace("a=inactive", "a=recvonly") : Accepted };
             using var backend = new SkydiveBackend(Token(), "user", handler);
             var engine = new SkydiveEngine("workspace", "sd-fast", "low");
             string offer = voice ? VoiceOffer : Sdp;
-            await Reject(() => backend.ExchangeAsync(engine, offer, Sentinel, default, () => { }, voice, true, true), CodexIssue.Signaling);
-            await Reject(() => backend.ExchangeAsync(engine, offer, null, default, null, voice, true, true), CodexIssue.Signaling);
-            await backend.ExchangeAsync(engine, offer, null, default, () => { }, voice, true, true);
-            Require(handler.Posts == 1);
+            await Reject(() => ExchangeFixture(backend, engine, offer, Sentinel, default), CodexIssue.Signaling);
+            await ExchangeFixture(backend, engine, offer, null, default, () => { });
+            handler.WithTask = true;
+            await ExchangeFixture(backend, engine, offer, Sentinel, default, () => { });
+            Require(handler.Posts == 2);
             using var segment = new CancellationTokenSource();
             var phases = new List<string>();
             var control = new SkyRunControl(voice ? "synthetic" : null) { LocalConsole = true,
@@ -410,13 +414,15 @@ internal static class SkydiveChecks
                 control.Sent(item.Id); Require(!control.Sending && phases[^1] == "sent");
             }
             Require(control.SubmitLocal("cancel-at-round-end"));
+            control.Sharing = control.MediaReady = true;
             control.BeginClosing();
             Require(!control.SubmitLocal("too-late") && control.TakeInstruction() == null && phases[^1] == "discarded");
             control.Idle();
-            Require(!control.ClosingRound && !control.MediaReady && !control.Sharing);
+            Require(!control.ClosingRound && control.MediaReady && control.Sharing);
             Require(control.SubmitLocal("pending"));
             var pending = control.TakeInstruction()!.Value;
             control.Pause(); control.Sent(pending.Id);
+            Require(!control.MediaReady && !control.Sharing);
             Require(phases[^1] == "unknown" && !control.SubmitLocal("while paused") && !control.Sending);
             var resume = control.WaitForResumeAsync(default);
             control.Resume(); await resume;
@@ -431,20 +437,17 @@ internal static class SkydiveChecks
     private static async Task VoiceChecks()
     {
         var answer = Accepted.Replace("a=inactive", "a=recvonly");
-        Require(SkydiveBackend.ValidMedia(VoiceOffer, false, true) && SkydiveBackend.ValidMedia(answer, true, true));
-        Require(!SkydiveBackend.ValidMedia(VoiceOffer, false) && !SkydiveBackend.ValidMedia(answer, true));
-        Require(!SkydiveBackend.ValidMedia(Sdp, false, true) && !SkydiveBackend.ValidMedia(Accepted, true, true));
-        Require(!SkydiveBackend.ValidMedia(answer.Replace("a=recvonly", "a=sendrecv"), true, true));
-        Require(!SkydiveBackend.ValidMedia(answer.Replace("m=audio 9", "m=audio 0"), true, true));
+        Require(SkydiveBackend.NativeSdp(VoiceOffer) && SkydiveBackend.NativeSdp(answer));
         var handler = new Fake { WithVoice = true, WithTask = true, Answer = answer };
         var engine = new SkydiveEngine("workspace", "sd-fast", "low");
         using var backend = new SkydiveBackend(Token(), "user", handler);
-        await Reject(() => backend.ExchangeAsync(engine, VoiceOffer, null, default, () => { }, true), CodexIssue.Signaling);
-        await Reject(() => backend.ExchangeAsync(engine, VoiceOffer, Sentinel, default, () => { }), CodexIssue.Signaling);
+        await Reject(() => ExchangeFixture(backend, engine, VoiceOffer, Sentinel, default), CodexIssue.Signaling);
         Require(handler.Posts == 0);
-        await backend.ExchangeAsync(engine, VoiceOffer, Sentinel, default, () => { }, true);
-        Require(handler.Posts == 1);
-        Console.WriteLine("PASS Skydive voice SDP: explicit send-only, no remote audio, no microphone during connection check");
+        await ExchangeFixture(backend, engine, VoiceOffer, Sentinel, default, () => { });
+        handler.WithTask = false;
+        await ExchangeFixture(backend, engine, VoiceOffer, null, default);
+        Require(handler.Posts == 2);
+        Console.WriteLine("PASS Skydive voice authorization is separate from the native RTC offer");
 
         using var segment = new CancellationTokenSource();
         var control = new SkyRunControl("test");
@@ -531,29 +534,11 @@ internal static class SkydiveChecks
         await Reject(() => Task.FromResult(new SkydiveBackend(Token(""), "user", mock)), CodexIssue.Workspace);
         await Reject(() => Task.FromResult(new SkydiveBackend(Token(), "user", mock, "other")), CodexIssue.Workspace);
         await Reject(() => Task.FromResult(new SkydiveBackend(Token(), Sentinel, mock)), CodexIssue.Identity);
-        Require(SkydiveBackend.ValidMedia(Sdp, false) && SkydiveBackend.ValidMedia(Accepted, true));
-        Require(SkydiveBackend.ValidMedia(Accepted.Replace("111 opus", "111  OPUS"), true));
-        Require(SkydiveBackend.ValidMedia(Accepted.Replace("m=audio 9", "m=audio 0"), true));
-        Require(!SkydiveBackend.ValidMedia(Sdp.Replace("m=audio 9", "m=audio 0"), false));
-        foreach (var (sample, expected) in new[] {
-            (Accepted.Replace("a=inactive", "a=recvonly"), SkydiveBackend.MediaIssue.AudioDirection),
-            (Accepted.Replace("a=inactive", "a=inactive\r\na=SSRC:1"), SkydiveBackend.MediaIssue.AudioSource),
-            (Accepted.Replace("111 opus", "110 opus"), SkydiveBackend.MediaIssue.Opus),
-            (Accepted.Replace("H264/90000", "VP8/90000"), SkydiveBackend.MediaIssue.H264),
-            (Accepted.Replace("webrtc-datachannel", "unknown"), SkydiveBackend.MediaIssue.DataChannel),
-            (Accepted.Replace("a=recvonly", "a=sendrecv"), SkydiveBackend.MediaIssue.VideoDirection),
-            (Accepted.Replace(Audio, Audio + Audio), SkydiveBackend.MediaIssue.Sections) })
-            Require(SkydiveBackend.InspectMedia(sample, true, false) == expected);
-        foreach (var section in new[] { "", Audio + Audio, Audio.Replace("a=inactive", "a=sendrecv"),
-            Audio.Replace("a=inactive", "a=recvonly"), Audio.Replace("a=inactive", "a=sendonly"),
-            Audio.Replace("a=inactive", ""), Audio + "a=ssrc:123\r\n", Audio + "a=msid:stream voice\r\n",
-            Audio + "a=sendrecv\r\n", Audio.Replace("opus/48000/2", "H264/90000"), Audio.Replace("111 opus", "110 opus") })
-        {
-            Require(!SkydiveBackend.ValidMedia(Sdp.Replace(Audio, section), false));
-            Require(!SkydiveBackend.ValidMedia(Accepted.Replace(Audio, section), true));
-        }
-        Require(!SkydiveBackend.ValidMedia(Sdp, true) && !SkydiveBackend.ValidMedia(Accepted, false));
-        Console.WriteLine("PASS Skydive SDP: inactive Opus only, no audio source, reject live or ambiguous directions");
+        Require(SkydiveBackend.NativeSdp(Sdp) && SkydiveBackend.NativeSdp(Accepted));
+        Require(SkydiveBackend.NativeSdp(Sdp.Replace("a=inactive", "a=sendrecv").Replace("a=sendonly", "a=sendrecv")));
+        Require(!SkydiveBackend.NativeSdp(Sdp.Replace(Audio, "")) && !SkydiveBackend.NativeSdp(Sdp.Replace(Audio, Audio + Audio)));
+        Require(!SkydiveBackend.NativeSdp(Sdp + "\0") && !SkydiveBackend.NativeSdp(Sdp + "m=video 9\r\n"));
+        Console.WriteLine("PASS Skydive native SDP envelope: official bidirectional layout, no duplicate or missing section");
         await ConsoleChecks();
         await VoiceChecks();
         Commands();
@@ -561,12 +546,12 @@ internal static class SkydiveChecks
         AgentLifecycle();
         InputSelection();
         var engine = new SkydiveEngine("workspace", "sd-fast", "low");
-        Task<byte[]> Call() => backend.ExchangeAsync(engine, Sdp, null, default);
-        await Reject(() => backend.ExchangeAsync(engine with { Workspace = "other" }, Sdp, null, default), CodexIssue.Workspace);
-        await Reject(() => backend.ExchangeAsync(engine with { Model = "vision" }, Sdp, null, default), CodexIssue.EngineModel);
-        await Reject(() => backend.ExchangeAsync(engine with { Effort = "invalid" }, Sdp, null, default), CodexIssue.EngineEffort);
-        await Reject(() => backend.ExchangeAsync(engine, Sdp + "m=audio 9\r\n", null, default), CodexIssue.Signaling);
-        await Reject(() => backend.ExchangeAsync(engine, Sdp, Sentinel, default), CodexIssue.Signaling);
+        Task<byte[]> Call() => ExchangeFixture(backend, engine, Sdp, null, default);
+        await Reject(() => ExchangeFixture(backend, engine with { Workspace = "other" }, Sdp, null, default), CodexIssue.Workspace);
+        await Reject(() => ExchangeFixture(backend, engine with { Model = "vision" }, Sdp, null, default), CodexIssue.EngineModel);
+        await Reject(() => ExchangeFixture(backend, engine with { Effort = "invalid" }, Sdp, null, default), CodexIssue.EngineEffort);
+        await Reject(() => ExchangeFixture(backend, engine, Sdp + "m=audio 9\r\n", null, default), CodexIssue.Signaling);
+        await Reject(() => ExchangeFixture(backend, engine, Sdp, Sentinel, default), CodexIssue.Signaling);
         Require(mock.Posts == 0);
         foreach (var (status, issue) in new[] { (301, CodexIssue.Redirect), (401, CodexIssue.Unauthorized),
             (403, CodexIssue.Forbidden), (429, CodexIssue.RateLimited), (400, CodexIssue.HttpFailure),
@@ -596,8 +581,7 @@ internal static class SkydiveChecks
         }
         mock.Raw = null;
         mock.Answer = Accepted.Replace("a=inactive", "a=sendrecv");
-        var unsafeAnswer = await Reject(Call, CodexIssue.Signaling);
-        Require(unsafeAnswer.Message.Contains("未应用应答"));
+        await Call();
         mock.Answer = Accepted + "m=audio 9\r\n";
         await Reject(Call, CodexIssue.Signaling);
         mock.Answer = Accepted;
@@ -608,10 +592,10 @@ internal static class SkydiveChecks
         Require(result.RootElement.GetProperty("id").GetString() == "one" && result.RootElement.GetProperty("model").GetString() == engine.Model);
         mock.WithTask = true;
         int requests = mock.Posts, permits = 0;
-        await backend.ExchangeAsync(engine, Sdp, Sentinel, default, () => permits++);
+        await ExchangeFixture(backend, engine, Sdp, Sentinel, default, () => permits++);
         Require(permits == 1 && mock.Posts == requests + 1);
         using var stop = new CancellationTokenSource();
-        try { await backend.ExchangeAsync(engine, Sdp, Sentinel, stop.Token, stop.Cancel); throw new InvalidOperationException(); }
+        try { await ExchangeFixture(backend, engine, Sdp, Sentinel, stop.Token, stop.Cancel); throw new InvalidOperationException(); }
         catch (OperationCanceledException) { Require(mock.Posts == requests + 1); }
     }
 }
