@@ -475,3 +475,23 @@ YomoriAgent_<账户名>_<通道 id>
 {"type":"task_stall_reply","id":"command","requestId":"0123456789abcdef0123456789abcdef","index":2,"attemptId":"opaque","result":"pending"}
 ```
 `pending` 不是退出确认；代理执行线程在自然完成/停止等检查之后独立核验并裁决。写出后回执丢失仅查询、不盲重发；最终结果只取该序号的 `task_done`。只提醒的旧主控/旧代理继续使用原有协议。
+
+## Skydive 监督输入扩展 `sky_control_v2`
+
+在同一连接用 `window_input_capabilities` 指定 `text=sky_control_v2`，必须原样返回能力名。`gpu_v2_info` 使用 `sky-window-v1` 或 `sky-desktop-v1` 与显式窗口引用，和只读观察、配套窗、普通控制流分开。`gpu_v2_png` 在这里表示复制 GPU 纹理，`gpu_v2_confirm` 才发放最新帧的窗口绑定。`windowInput.controlSource` 仅监督请求附带，必须匹配原 GPU 源；`binding`、`frameSeq`、`leaseId` 各自独立。旧客户端省略此字段。
+
+`sky_scene` 返回 `absolute`、`relative` 或 `unknown`，不派发。单步依次 `acquire` → `sky_step` → 带租约和 `afterInputSequence` 取帧、确认 → `sky_end`。`button` 为 move/click/wheel/key/drag/relative，`text` 为已确认模式。只支持左键、单格滚动、白名单按键或 Shift 组合，按住 1–300 ms；相对每轴最多 240，分段上限 24。代理分段复核并本地释放。`sky_end` 只归还已清空且具有释放证据的租约，不作通用续租。监督输入异常清理使用 `sky_abort_v2`，不调用连接级 `window_input_stop`。主控在原连接代次和停止代次下发送原申请 ID（`key`）、显存来源（`text`）及已取得的租约 ID（`button`）。有租约时代理直接核对并释放；若申请回包丢失，清理与申请走同一串行队列，不能越过申请。只接受 `released` 回执，旧请求不得关闭替代租约或独立视频。已尝试的动作仍需后续帧证明，单有清理回执不会解除未决保护。
+
+监督租约内的采集与确认必须同时携带正确的 `afterInputSequence`；`sky_end` 还须核对确认帧、来源、租约、释放序号、释放时间及严格晚于释放的采集时间。按住外部 Shift 时停止，只有租约自己跟踪的左 Shift 可参与组合。接收端在发布该批首个动作前处理 `stop` / `hangup`，立即取消本段；`task.finish` / `done` 正常顺序结算。旧代理缺少新能力时更新并重连，不降级。
+
+释放回包须 `dispatched=true`、`held=0`、单调 `input_sequence`、`clock=qpc_100ns` 和正 `released_at_100ns`。后续同来源帧必须严格晚于释放。不确定时保留 `.sky-test-pending`；人工检查并注销原副会话后重新预览，不手工删标记。独立配套窗仍使用原 FreeRDP 实测及窗口事件验证，不自动切换路径。
+
+### OpenDive 实时会话与整屏来源
+
+选择整屏前，`window_input_capabilities` 带 `text=sky_monitor_v1`，仅在副会话处于交互桌面、单屏映射明确且无任务或输入冲突时原样返回。此查询不打开 WGC、不生成凭据、不连接云端。点击开始后再次校验同一目标和连接代次。
+
+`gpu_v2_info` 的 `sky-monitor-v1` 模式使用专用 `Yomori.SessionDesktop` 标识，不需要应用窗口引用。只在可交互的单屏副会话中创建 WGC 显示器来源，绑定显卡、显示器和尺寸。每张帧在采集与确认时核验前台对象；桌面壳层或无前台只提供观察画面，`monitor-only` 不能作为输入凭据。换前台后丢弃旧输入证据、复核新场景；租约中换前台则阻断。窗口模式与外部 Agent 的固定目标范围不因整屏入口扩大。
+
+实时进程移植 `MARYCOMPLEX/OpenDive` 固定版本的 RTC 封装、启动请求、命令聚合和结果构造，使用系统注册的 x64 Codex 桌面版内的 `SkydiveRTC.dll`。`P/O` 提交配置并返回上游启动请求；认证由主控独立处理，`A/R` 应用应答并等待匹配的 `session.created`。`I/i` 追加文字，`V/f` 发送带宽高的 H.264 帧，`F` 表示请求新关键帧，`M/m/x` 携带已授权的 960 样本 PCM 和写入/丢弃状态。测试模式不发送媒体，`Q/q` 销毁 RTC。只返回数字错误分类。
+
+普通命令不需要 `label` 画面码；配套测试窗保留独立挑战。按 `command_id` 匹配结果，等待和 inspect 不产生键鼠，`confirm` 是协议节奏回执而非替用户确认操作。窗口前台、租约、边界、动作时效和释放验证保留；投递不代表应用采纳。开始即共享，单轮收尾不停止本机实时传输；未收到有效文字或已授权语音证据时不派发控制。暂停停传，恢复保持静音，不自动重发。
