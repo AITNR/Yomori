@@ -932,6 +932,7 @@ public sealed partial class RdpSurfaceCell : UserControl
         }
 
         // 让画面控件自己切（它会顺手把可能卡住的键/鼠标按钮释放掉）
+        if (VM.AllInputLocked(_channelId)) return;
         SurfaceView.IsInputLocked = !SurfaceView.IsInputLocked;
         VM.SetSurfaceInputLocked(_channelId, SurfaceView.IsInputLocked);
     }

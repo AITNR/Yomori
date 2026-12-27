@@ -180,6 +180,7 @@ internal sealed class MstscaxFullScreenCoordinator : IDisposable
     private bool Intercept(ulong virtualKey, ushort scanCode, bool extended, bool isDown)
     {
         if (!IsFullScreen || _overlay is not { } overlay || GetForegroundWindow() != overlay.Hwnd) return false;
+        if (virtualKey == 0x77 && isDown && Yomori.Services.CodexObservationGuard.StopAutomation()) return true;
         if (virtualKey == VkF11)
         {
             if (isDown) QueueExit();

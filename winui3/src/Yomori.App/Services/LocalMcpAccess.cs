@@ -25,6 +25,9 @@ internal sealed class LocalMcpAccess
         return name.Equals("localhost", StringComparison.OrdinalIgnoreCase) || name.SequenceEqual("127.0.0.1") || name.SequenceEqual("[::1]");
     }
 
+    internal bool AuthorizesSkydive(string? authorization, string? header, bool hasQuery) =>
+        TokenRequired && !hasQuery && Authorized(authorization, header);
+
     internal bool Authorized(string? authorization, string? legacyToken = null)
     {
         if (!TokenRequired) return true;
