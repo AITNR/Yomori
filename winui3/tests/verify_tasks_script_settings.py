@@ -1309,7 +1309,10 @@ def test_plan_header_and_flyout() -> None:
             "picker must not require a model catalog and must reject unpaired input")
     require('SkyScope.SessionDesktop' in drive and 'window.Controlled' in drive and 'ExternalCurrent' in drive
             and 'SkyControlEnabled' in settings_xml and 'SkyExternalEnabled' in settings_xml
-            and 'new SkyRunControl(external == null ? _driveDevice?.Id : null)' in drive,
+            and 'SkyAudioInput.Requested(_external != null, _driveMicRequested' in drive
+            and 'var selected = WantsDriveVoice ? _driveDevice : null;' in drive
+            and 'new SkyRunControl(selected?.Id)' in drive and 'SkyRefreshInputs' in settings_xml
+            and 'DrivePrepareVoice' in header_xml and 'devices.Length == 1' not in drive,
             "supervised desktop must be opt-in; Agent cannot inherit the microphone")
     require('_pausedLocally = true; control.Pause()' in drive and '_pausedLocally = false; control.Resume()' in drive,
             "local pause must not authorize an external resume")

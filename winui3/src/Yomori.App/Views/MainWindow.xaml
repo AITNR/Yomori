@@ -230,6 +230,10 @@
                                             <Button x:Name="DriveRefresh" Content="刷新窗口" HorizontalAlignment="Stretch" />
                                             <StackPanel x:Name="DriveChoices" Spacing="5" />
                                             <Image x:Name="DriveImage" MaxHeight="160" Stretch="Uniform" />
+                                            <StackPanel x:Name="DriveVoiceOptions" Visibility="Collapsed" Spacing="3">
+                                                <ToggleSwitch x:Name="DrivePrepareVoice" Header="本轮准备语音" />
+                                                <TextBlock Text="关闭时仅使用文字。打开后可在运行中点麦克风说话；开始前点亮麦克风会在首帧后开麦。" TextWrapping="Wrap" FontSize="12" />
+                                            </StackPanel>
                                             <TextBlock x:Name="DriveConsent" Visibility="Collapsed" FontSize="12" TextWrapping="Wrap" />
                                             <Button x:Name="DriveArm" Visibility="Collapsed" Content="确认本轮目标和权限" HorizontalAlignment="Stretch" />
                                             <Button x:Name="DriveDisarm" Visibility="Collapsed" Content="撤销并重新选窗" HorizontalAlignment="Stretch" />

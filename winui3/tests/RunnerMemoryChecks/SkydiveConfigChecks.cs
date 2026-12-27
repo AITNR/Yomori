@@ -98,6 +98,11 @@ internal static class SkydiveConfigChecks
             Check(restored.Skydive.DriveProfile == first && restored.Skydive.RealtimeModel == "sd-fast" && restored.Skydive.ReasoningEffort == "medium", "Realtime profile was not preserved");
             Check(restored.Skydive.VoiceEnabled && restored.Skydive.MicrophoneId == "mic-test", "Explicit microphone preference lost");
             Check(restored.Skydive.Copy() is { ControlEnabled: true, ExternalEnabled: true }, "Explicit control preferences lost");
+            var unplugged = restored.Skydive.Copy();
+            unplugged.MicrophoneId = "line-interface-fixture";
+            unplugged.Sanitize();
+            Check(unplugged.MicrophoneId == "line-interface-fixture" && restored.Skydive.MicrophoneId == "mic-test",
+                "A disconnected endpoint must retain its explicit preference without changing other profiles");
             var badDevice = restored.Skydive.Copy();
             badDevice.MicrophoneId = "bad\n";
             badDevice.Sanitize();

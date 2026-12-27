@@ -21,7 +21,16 @@ public sealed partial class MainWindow
     private SkydiveConfig? _driveConfig;
     private string? _driveResult;
     private bool _driveMicRequested, _driveOpeningDevice, _drivePlayRequested;
-    private SkydiveMicrophone.Endpoint? _driveDevice;
+    private SkyAudioInput? _driveDevice;
+    private bool _syncVoiceOption;
+    private bool WantsDriveVoice => SkyAudioInput.Requested(_external != null, _driveMicRequested,
+        DrivePrepareVoice.IsOn, _driveConfig?.VoiceEnabled == true);
+    private void SyncPrepareVoice(bool enabled)
+    {
+        _syncVoiceOption = true;
+        try { DrivePrepareVoice.IsOn = enabled; }
+        finally { _syncVoiceOption = false; }
+    }
     private SkyRunControl? _driveControl;
     private string? _driveMicError;
     private string _driveText = "";
@@ -88,6 +97,14 @@ public sealed partial class MainWindow
             _driveArmed = false;
             RefreshDriveHeader();
         };
+        DrivePrepareVoice.Toggled += async (_, _) =>
+        {
+            if (_syncVoiceOption || !DriveReady() || _external != null || _driveConfig?.VoiceEnabled != true) return;
+            _driveArmed = false;
+            if (!DrivePrepareVoice.IsOn) _driveMicRequested = false;
+            await PrepareDriveDeviceAsync();
+            RefreshDriveHeader();
+        };
         DriveMic.Click += async (_, _) =>
         {
             if (_external != null) return;
@@ -100,6 +117,7 @@ public sealed partial class MainWindow
             else if (!_driveBusy)
             {
                 _driveMicRequested = !_driveMicRequested;
+                SyncPrepareVoice(_driveMicRequested && _driveConfig?.VoiceEnabled == true);
                 _driveArmed = false;
                 if (DriveReady())
                 {
@@ -121,7 +139,7 @@ public sealed partial class MainWindow
         DriveArm.Click += async (_, _) =>
         {
             if (!DriveReady() || _driveOpeningDevice) return;
-            if (!HasDriveTask || (_driveMicRequested && _driveDevice == null))
+            if (!HasDriveTask || (WantsDriveVoice && _driveDevice == null))
             {
                 DriveTargetFlyout.Hide();
                 _drivePlayRequested = false;
@@ -186,16 +204,15 @@ public sealed partial class MainWindow
         var generation = _driveGeneration;
         _driveDevice = null;
         _driveMicError = null;
-        if (_external != null || config == null || !(_driveMicRequested || config.VoiceEnabled)) return;
+        if (config == null || !WantsDriveVoice) return;
         _driveOpeningDevice = true;
         RefreshDriveHeader();
         try
         {
             var devices = await SkydiveMicrophone.ListAsync();
             if (generation != _driveGeneration || !ReferenceEquals(config, _driveConfig)) return;
-            _driveDevice = config.MicrophoneId.Length > 0 ? devices.FirstOrDefault(x => x.Id == config.MicrophoneId) :
-                devices.FirstOrDefault(x => x.Preferred) ?? (devices.Length == 1 ? devices[0] : null);
-            if (_driveDevice == null) _driveMicError = "没有可确认的麦克风。请在设置 → Skydive 选择设备，或关闭麦克风使用文字。";
+            _driveDevice = SkyAudioInput.Select(devices, config.MicrophoneId);
+            if (_driveDevice == null) _driveMicError = "请在设置 → Skydive 手动选择可用录音设备，或关闭本轮语音改用文字。";
         }
         catch (Exception)
         {
@@ -211,8 +228,8 @@ public sealed partial class MainWindow
     private void UpdateDriveConsent()
     {
         if (_driveAccount == null || _driveConfig == null) return;
-        string voice = _driveMicError ?? (_driveDevice == null ? "本轮不启用语音。" :
-            $"主控麦克风：{_driveDevice.Name}。" + (_driveMicRequested ? "连接就绪后开麦并实时上传声音。" : "允许本轮使用语音，仅在点击开麦后上传声音。") +
+        string voice = _driveMicError ?? (_driveDevice == null ? "本轮仅使用文字，不启用语音。" :
+            $"主控录音输入：{_driveDevice}。" + (_driveDevice.Line ? "请确认声卡未混入其他声音。" : "") + (_driveMicRequested ? "连接就绪后开麦并实时上传声音。" : "允许本轮使用语音，仅在点击开麦后上传声音。") +
             "单次最多 15 秒，可随时关麦。");
         string task = string.IsNullOrWhiteSpace(DriveCommand.Text) ? (_driveMicRequested ? "仅语音" : "请先输入文字或点麦克风") : DriveCommand.Text.Trim();
         string scope = _driveTarget?.Scope switch
@@ -227,8 +244,9 @@ public sealed partial class MainWindow
             (_external != null ? "外部 Agent 请求。本轮允许追加文字修正、暂停、恢复和停止；不允许语音。\n" : "") +
             (_driveManualLocked ? "人工输入已锁，但本轮确认后允许 AI 操作。\n" : "") +
             $"开始后发送本轮指令和{scope}的视频，可能消耗额度。{actions}最多 5 步、90 秒。暂停断开连接，继续时重发任务。已提交内容无法撤回。F8 急停。";
-        DriveArm.Content = !HasDriveTask || _driveMicRequested && _driveDevice == null ? "返回输入指令" :
+        DriveArm.Content = !HasDriveTask || WantsDriveVoice && _driveDevice == null ? "返回输入指令" :
             _drivePlayRequested ? "确认本轮权限并开始" : "确认本轮目标和权限";
+        DrivePrepareVoice.IsEnabled = !_driveOpeningDevice;
         DriveArm.IsEnabled = !_driveOpeningDevice;
     }
 
@@ -236,6 +254,7 @@ public sealed partial class MainWindow
     {
         _driveArmed = false;
         _driveAccount = null;
+        SyncPrepareVoice(false);
         _driveDevice = null;
         _driveOpeningDevice = false;
         _driveMicError = null;
@@ -295,6 +314,8 @@ public sealed partial class MainWindow
         ToolTipService.SetToolTip(DriveStart, play);
         DriveStart.IsEnabled = !_driveStopping && !_driveOpeningDevice && !DriveConflict &&
             (running ? live || control!.CanResume : !waiting && !DriveSession.Blocked);
+        DriveVoiceOptions.Visibility = DriveReady() && _external == null && _driveConfig?.VoiceEnabled == true
+            ? Visibility.Visible : Visibility.Collapsed;
         DriveArm.Visibility = DriveConsent.Visibility = DriveReady() ? Visibility.Visible : Visibility.Collapsed;
         if (DriveReady() && DriveTargetFlyout.IsOpen) UpdateDriveConsent();
         DriveDisarm.Visibility = DriveSession.HeaderOwns && !waiting ? Visibility.Visible : Visibility.Collapsed;
@@ -401,7 +422,7 @@ public sealed partial class MainWindow
     private async Task HeaderDriveActionAsync(CodexWindow? window, bool run)
     {
         if (!_headerDrive || _driveStopping || _driveBusy || DriveConflict || DriveSession.Busy || DriveSession.Blocked) return;
-        if (run ? !_driveArmed || !DriveReady() || !HasDriveTask || _driveOpeningDevice || (_driveMicRequested && _driveDevice == null)
+        if (run ? !_driveArmed || !DriveReady() || !HasDriveTask || _driveOpeningDevice || (WantsDriveVoice && _driveDevice == null)
                 : DriveSession.HeaderOwns || DriveSession.Preview != null) return;
         var external = _external;
         if (external != null && (!ExternalCurrent || !ReferenceEquals(_externalChoice?.Window, window) ||
@@ -439,7 +460,8 @@ public sealed partial class MainWindow
         }
         if (run)
         {
-            var control = _driveControl = new SkyRunControl(external == null ? _driveDevice?.Id : null);
+            var selected = WantsDriveVoice ? _driveDevice : null;
+            var control = _driveControl = new SkyRunControl(selected?.Id) { LineInput = selected?.Line == true };
             if (external != null)
             {
                 external.Update("connecting");
@@ -447,6 +469,7 @@ public sealed partial class MainWindow
                 control.StepReleased = steps => external.Update("running", steps);
             }
             bool openOnFirstFrame = _driveMicRequested;
+            SyncPrepareVoice(false);
             _driveMicRequested = false;
             control.Changed = () =>
             {
@@ -467,6 +490,7 @@ public sealed partial class MainWindow
             _driveResult = null;
             _driveConfig = config;
             if (!run) _driveManualLocked = VM.IsSurfaceInputLocked(window.Target.Channel);
+            if (!run) SyncPrepareVoice(_driveMicRequested && config.VoiceEnabled && external == null);
             _driveTarget = window;
             DriveChoices.Children.Clear();
         }

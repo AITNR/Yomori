@@ -3,12 +3,32 @@ using System.Runtime.InteropServices;
 
 namespace Yomori.Services;
 
+// These flags are metadata, never permission to record. A line input is always opt-in.
+internal sealed record SkyAudioInput(string Id, string Name, int Flags)
+{
+    internal bool Communications => (Flags & 1) != 0;
+    internal bool SystemDefault => (Flags & 2) != 0;
+    internal bool Line => (Flags & 4) != 0;
+    public override string ToString() => Name + (Line ? " · 声卡线路输入" : "") +
+        (SystemDefault ? " · 系统默认" : "") + (Communications ? " · 通讯默认" : "");
+
+    internal static SkyAudioInput? Select(SkyAudioInput[] devices, string remembered)
+    {
+        var matches = devices.Where(d => remembered.Length != 0 ? d.Id == remembered : d.Communications).Take(2).ToArray();
+        return matches.Length == 1 && (remembered.Length != 0 || !matches[0].Line) ? matches[0] : null;
+    }
+
+    internal static bool Requested(bool external, bool open, bool prepared, bool preference) =>
+        !external && (open || prepared && preference);
+}
+
 // One control per explicitly authorized run. Each resume creates a new peer, never reuses queued actions.
 internal sealed class SkyRunControl(string? deviceId)
 {
     private CancellationTokenSource? _connection;
     private TaskCompletionSource? _resume;
     internal bool VoiceAllowed => !string.IsNullOrWhiteSpace(deviceId);
+    internal bool LineInput { get; init; }
     internal string DeviceId => deviceId ?? throw new InvalidOperationException();
     internal bool Paused => _resume != null;
     internal bool CanResume { get; private set; }

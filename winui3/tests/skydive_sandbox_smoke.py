@@ -37,6 +37,8 @@ def check(native, peer, voice):
         os.close(outgoing)
     valid = []
 
+    failure = []
+
     def receive():
         try:
             header = read_exact(parent_read, 5)
@@ -53,6 +55,10 @@ def check(native, peer, voice):
                          and any(line.startswith(b"a=ssrc:") for line in audio[0]) == voice
                          and b"a=sendonly" in video[0] and b"h264/90000" in offer
                          and b"opus/48000/2" in offer and b"m=application" in offer)
+            # Local malformed answer only. Exercise the failure IPC without signaling,
+            # accepting media or sending anything to a server.
+            os.write(parent_write, b"A\x02\0\0\0{}")
+            failure.append(read_exact(parent_read, 6))
         except (OSError, EOFError):
             return
 
@@ -66,6 +72,8 @@ def check(native, peer, voice):
         reader.join(15)
         if valid != [True]:
             raise RuntimeError("missing or invalid sandbox video offer")
+        if failure != [b"E\x01\0\0\0\x05"]:
+            raise RuntimeError("missing bounded media rejection status")
     finally:
         if job.value:
             kernel.CloseHandle(job)
@@ -78,7 +86,7 @@ def check(native, peer, voice):
         os.close(parent_read)
         if not exited:
             raise RuntimeError("sandbox peer still running")
-    print("PASS Skydive AppContainer: H264, data channel, no device, job cleanup; audio=" + ("sendonly" if voice else "inactive"))
+    print("PASS Skydive AppContainer: H264, data channel, no device, bounded answer rejection, job cleanup; audio=" + ("sendonly" if voice else "inactive"))
 
 
 if __name__ == "__main__":

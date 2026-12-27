@@ -19,6 +19,30 @@ internal static class SkydiveLive
     private delegate void Release(IntPtr state);
     [DllImport("kernel32.dll")]
     private static extern uint WaitForSingleObject(SafeProcessHandle process, uint timeout);
+    [DllImport("kernel32.dll")]
+    private static extern bool GetExitCodeProcess(SafeProcessHandle process, out uint exitCode);
+
+    private static CodexFailure PeerFailure(int code)
+    {
+        FailureLog.Write("sky.peer-stage", code: code, localOnly: true, level: FailureLog.Level.Warning);
+        string reason = code switch
+        {
+            1 or 2 => "未能生成本机 WebRTC 请求，请检查实时组件和可用网络。",
+            3 => "收发器未及时收到主控的实时应答。",
+            4 or 5 or 6 => "收发器无法核验或解析服务应答，未连接。",
+            7 => "收发器未能应用远端媒体描述，未打开数据通道。",
+            8 => "等待 WebRTC 数据通道 30 秒超时。请检查当前网络是否允许实时连接。",
+            9 or 10 => "WebRTC 连接在数据通道就绪前关闭。请检查网络或稍后重试。",
+            11 or 12 => "实时数据通道已关闭，已停止本轮。",
+            13 => "实时服务事件不兼容或顺序异常，已停止本轮。",
+            15 => "发送实时视频帧失败，已停止本轮。",
+            16 => "发送语音失败，已停止本轮。可重新预览并使用文字。",
+            17 or 18 => "追加指令或操作回执未确认，已停止且不重发。",
+            19 or 20 => "实时会话等待超时，已停止本轮。",
+            _ => "实时组件通信异常，已停止本轮。"
+        };
+        return new CodexFailure($"收发阶段 {code:D2}：{reason}", CodexIssue.Signaling);
+    }
 
     internal static FileStream Verified(string name, string key)
     {
@@ -76,6 +100,8 @@ internal static class SkydiveLive
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
             using var kill = deadline.Token.Register(job.Dispose);
             Task? pump = null, audioPump = null;
+            int phase = 1;
+            CodexFailure? interrupted = null;
             bool voice = drive?.Control.VoiceAllowed == true;
             using var writer = new SemaphoreSlim(1, 1);
             var voiceReceipts = Channel.CreateBounded<char>(1);
@@ -126,11 +152,12 @@ internal static class SkydiveLive
                     read.ReadExactly(header);
                     var kind = (char)header[0];
                     int n = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(1));
-                    if (kind switch { 'O' => n is < 1 or > 131072, 'D' => n is < 1 or > 65536,
+                    if (kind switch { 'O' => n is < 1 or > 131072, 'D' => n is < 1 or > 65536, 'E' => n != 1,
                         'R' or 'B' or 'F' or 'i' or 'm' or 'x' => n != 0, _ => true }) throw new InvalidDataException();
                     var data = new byte[n];
                     read.ReadExactly(data);
                     token.ThrowIfCancellationRequested();
+                    if (kind == 'E') throw PeerFailure(data[0] is >= 1 and <= 20 ? data[0] : 0);
                     return (kind, data);
                 }, token);
                 status(voice ? "正在协商语音通道，尚未开麦…" : "正在生成 WebRTC 请求，音频收发已停用…");
@@ -139,6 +166,7 @@ internal static class SkydiveLive
                 var offer = await Receive();
                 if (offer.Kind != 'O') throw new CodexFailure("实时组件未提供有效的视频协商信息。");
                 check();
+                phase = 2;
                 deadline.CancelAfter(TimeSpan.FromSeconds(34));
                 if (drive != null) await drive.Observe(token);
                 await requireAccount(token);
@@ -155,13 +183,15 @@ internal static class SkydiveLive
                 status(drive == null ? "测试实时连接，不发送任务或画面…" : "正在提交本轮文字任务并协商实时视频…");
                 var answer = await backend.ExchangeAsync(engine, new UTF8Encoding(false, true).GetString(offer.Body), task, token, check, voice, drive?.Bound != null);
                 status("实时信令应答已核验，正在等待数据通道…");
-                deadline.CancelAfter(TimeSpan.FromSeconds(25));
+                phase = 3;
                 await requireAccount(token);
                 await Send('A', answer);
+                deadline.CancelAfter(TimeSpan.FromSeconds(36));
                 if ((await Receive()).Kind != 'R') throw new CodexFailure("实时会话不匹配，已停止。", CodexIssue.Signaling);
                 check();
                 await requireAccount(token);
                 check();
+                phase = 4;
                 if (drive == null || slot == null)
                 {
                     status("实时信令与 WebRTC 数据通道已接通。未发送指令、画面或键鼠。");
@@ -172,7 +202,6 @@ internal static class SkydiveLive
                 var commands = new SkydiveCommands();
                 var receipts = Channel.CreateBounded<char>(1);
                 var ready = Channel.CreateBounded<SkydiveCommands.Ready>(20);
-                CodexFailure? interrupted = null;
                 // Read cancellation even while the UI is checking focus or waiting for local evidence.
                 pump = Task.Run(async () =>
                 {
@@ -264,10 +293,11 @@ internal static class SkydiveLive
                         lastVideo = Environment.TickCount64;
                         if (count == 0)
                         {
+                            phase = 5;
                             drive.Control.Ready();
                             if (voice)
                             {
-                                var captureMic = Export<SkydiveMicrophone.Capture>("sky_capture_mic");
+                                var captureMic = Export<SkydiveMicrophone.Capture>("sky_capture_mic_v2");
                                 audioPump = SkydiveMicrophone.RunAsync(drive.Control, captureMic, SendAudio, status, deadline);
                             }
                         }
@@ -364,11 +394,22 @@ internal static class SkydiveLive
                     throw interrupted;
                 }
             }
-            catch (IOException ex)
+            catch (Exception ex) when (ex is IOException or OperationCanceledException)
             {
-                FailureLog.Write("sky.transport-pipe", code: ex.HResult);
                 ct.ThrowIfCancellationRequested();
-                throw new CodexFailure("Skydive 收发中断或协议不兼容，本轮已停止。请重新预览。");
+                if (interrupted != null) throw interrupted;
+                string step = phase switch { 1 => "本机请求", 2 => "实时信令", 3 => "数据通道", 4 => "首帧", _ => "运行中" };
+                if (deadline.IsCancellationRequested)
+                {
+                    FailureLog.Write("sky.transport-deadline", code: phase, localOnly: true, level: FailureLog.Level.Warning);
+                    if (drive?.Control.VoiceFailure == true) throw new CodexFailure("录音输入不可用，请检查设备或关闭本轮语音。", CodexIssue.Interrupted);
+                    throw new CodexFailure($"{step}阶段超时，已停止本轮。", CodexIssue.Timeout);
+                }
+                bool gone = WaitForSingleObject(process, 0) == 0;
+                int detail = phase * 100 + (ex is EndOfStreamException ? 10 : 0) +
+                    (gone ? GetExitCodeProcess(process, out var exit) && exit is 1 or 2 ? (int)exit : 3 : 0);
+                FailureLog.Write("sky.transport-pipe", code: detail, localOnly: true, level: FailureLog.Level.Warning);
+                throw new CodexFailure($"{step}阶段{(gone ? "收发器提前退出" : "管道提前关闭")}（{detail}），未自动重试。", CodexIssue.Signaling);
             }
             finally
             {

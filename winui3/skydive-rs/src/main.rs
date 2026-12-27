@@ -87,35 +87,39 @@ fn audio_direction(sdp: &str, voice: bool, answer: bool) -> bool {
     let mut audio = false;
     let mut seen = false;
     let mut directed = false;
+    let mut rejected = false;
     let mut opus = false;
+    let mut payloads: Vec<&str> = Vec::new();
     for line in sdp.lines().map(str::trim) {
         if let Some(media) = line.strip_prefix("m=") {
             let mut tokens = media.split_ascii_whitespace();
             audio = tokens.next() == Some("audio");
-            if audio && (seen || (voice && tokens.next() == Some("0"))) {
-                return false;
+            if audio {
+                let Some(port) = tokens.next().and_then(|s| s.parse::<u16>().ok()) else { return false; };
+                rejected = port == 0;
+                if seen || (rejected && (!answer || voice)) { return false; }
+                seen = true;
+                payloads = tokens.skip(1).collect();
+                if payloads.is_empty() { return false; }
             }
-            seen |= audio;
         } else if audio {
-            if matches!(
-                line,
-                "a=inactive" | "a=sendrecv" | "a=sendonly" | "a=recvonly"
-            ) {
-                if directed || line != expected {
-                    return false;
-                }
+            if matches!(line, "a=inactive" | "a=sendrecv" | "a=sendonly" | "a=recvonly") {
+                if directed || line != expected { return false; }
                 directed = true;
             }
-            if (!voice || answer) && (line.starts_with("a=ssrc") || line.starts_with("a=msid:")) {
-                return false;
+            if !voice || answer {
+                let key = line.split(':').next().unwrap_or_default().to_ascii_lowercase();
+                if key.starts_with("a=ssrc") || key == "a=msid" { return false; }
             }
-            if line.starts_with("a=rtpmap:") && line.to_ascii_lowercase().ends_with(" opus/48000/2")
-            {
-                opus = true;
+            if let Some(mapping) = line.strip_prefix("a=rtpmap:") {
+                let mut parts = mapping.split_ascii_whitespace();
+                if let (Some(pt), Some(codec), None) = (parts.next(), parts.next(), parts.next()) {
+                    opus |= pt.bytes().all(|b| b.is_ascii_digit()) && payloads.contains(&pt) && codec.eq_ignore_ascii_case("opus/48000/2");
+                }
             }
         }
     }
-    seen && directed && (!voice || opus)
+    seen && directed && (rejected || opus)
 }
 async fn offer(local: bool, voice: bool) -> Result<(Peer, String)> {
     let mut media = MediaEngine::default();
@@ -337,43 +341,57 @@ fn checked_append(data: Vec<u8>) -> Result<String> {
     }
     Ok(v.to_string())
 }
-async fn run(mut rx: mpsc::Receiver<Packet>) -> Result<()> {
+// Only numeric stages cross the sandbox boundary on failure. Never return the
+// remote description, ICE addresses, decoded data messages or library errors.
+async fn run(mut rx: mpsc::Receiver<Packet>, stage: &mut u8) -> Result<()> {
+    *stage = 1;
     let voice = match timeout(SECOND * 8, rx.recv()).await.map_err(|_| ())? {
         Some((b'P', mode)) if mode.as_slice() == [0] => false,
         Some((b'P', mode)) if mode.as_slice() == [1] => true,
         _ => return Err(()),
     };
+    *stage = 2;
     let (mut peer, sdp) = offer(false, voice).await?;
     reply(b'O', sdp.as_bytes())?;
+    *stage = 3;
     let Some((b'A', bytes)) = timeout(SECOND * 45, rx.recv()).await.map_err(|_| ())? else {
         return Err(());
     };
+    *stage = 4;
     let answer: Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
+    *stage = 5;
     let remote = answer["sdp"]
         .as_str()
         .filter(|s| audio_direction(s, voice, true))
         .ok_or(())?;
+    *stage = 6;
     let desc = RTCSessionDescription::answer(remote.to_owned()).map_err(|_| ())?;
+    *stage = 7;
     peer.pc.set_remote_description(desc).await.map_err(|_| ())?;
-    timeout(SECOND * 20, &mut peer.opened)
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?;
-    if *peer.closed.borrow() {
-        return Err(());
+    *stage = 8;
+    // Let transient network negotiation finish within the controller's outer budget.
+    tokio::select! {
+        biased;
+        _ = peer.closed.changed() => { *stage = 9; return Err(()); }
+        opened = &mut peer.opened => { if opened.is_err() { *stage = 10; return Err(()); } }
+        _ = tokio::time::sleep(SECOND * 30) => return Err(()),
     }
+    if *peer.closed.borrow() { *stage = 9; return Err(()); }
+    *stage = 11;
     reply(b'R', &[])?;
     let mut previous = None;
     let mut encoder = voice::VoiceEncoder::default();
     loop {
         tokio::select! {biased;
-         _=peer.closed.changed()=>return Err(()),
+         _=peer.closed.changed()=>{*stage=12;return Err(())},
          event=peer.events.recv()=>{
+          *stage=13;
           let msg=event.ok_or(())?;
           if forward(&msg,&answer)?{if previous.is_none(){return Err(());}reply(b'D',&msg)?;}
          }
-         packet=rx.recv()=>{match packet.ok_or(())?{
+         packet=rx.recv()=>{*stage=14;match packet.ok_or(())?{
           (b'V',data) if data.len()>=13 && matches!(&data[8..],[0,0,1,..]|[0,0,0,1,..])=>{
+           *stage=15;
            let stamp=u64::from_le_bytes(data[..8].try_into().unwrap());
            let elapsed=stamp.checked_sub(previous.unwrap_or(stamp.saturating_sub(100))).ok_or(())?;
            if !(1..=25000).contains(&elapsed){return Err(());}
@@ -382,6 +400,7 @@ async fn run(mut rx: mpsc::Receiver<Packet>) -> Result<()> {
            previous=Some(stamp);reply(b'F',&[])?;
           }
           (b'M',mut data) if previous.is_some() && voice=>{
+           *stage=16;
            let sample=encoder.packet(&mut data,voice::now_ms()?);
            data.fill(0);
            if let Some(s)=sample? {
@@ -391,11 +410,13 @@ async fn run(mut rx: mpsc::Receiver<Packet>) -> Result<()> {
            } else {reply(b'x',&[])?;}
           }
           (b'I',data) if previous.is_some() && !voice=>{
+           *stage=17;
            let msg=checked_append(data)?;
            timeout(SECOND,peer.dc.send_text(msg)).await.map_err(|_|())?.map_err(|_|())?;
            reply(b'i',&[])?;
           }
           (b'K',data) if previous.is_some()=>{
+           *stage=18;
            let msg=String::from_utf8(data).map_err(|_|())?;
            let v:Value=serde_json::from_str(&msg).map_err(|_|())?;
            if v["type"]!="computer.command.results" {return Err(());}
@@ -404,7 +425,7 @@ async fn run(mut rx: mpsc::Receiver<Packet>) -> Result<()> {
           }
           _=>return Err(())
          }}
-         _=tokio::time::sleep(SECOND*30)=>return Err(())
+         _=tokio::time::sleep(SECOND*30)=>{*stage=19;return Err(())}
         }
     }
 }
@@ -421,9 +442,14 @@ async fn main() {
         }
         std::process::exit(2);
     });
-    if !matches!(timeout(SECOND * 125, run(rx)).await, Ok(Ok(()))) {
-        std::process::exit(1);
-    }
+    let mut stage = 1;
+    let code = match timeout(SECOND * 125, run(rx, &mut stage)).await {
+        Ok(Ok(())) => return,
+        Ok(Err(())) => stage,
+        Err(_) => 20,
+    };
+    let _ = reply(b'E', &[code]);
+    std::process::exit(1);
 }
 
 #[cfg(test)]
@@ -505,8 +531,13 @@ mod tests {
     }
     #[test]
     fn audio_placeholder_cannot_send_or_receive() {
-        let valid = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=inactive\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=sendonly\r\n";
+        let valid = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=inactive\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=sendonly\r\n";
         assert!(audio_direction(valid, false, false));
+        assert!(audio_direction(&valid.replace("111 opus", "111  OPUS"), false, true));
+        assert!(!audio_direction(&valid.replace("111 opus", "110 opus"), false, true));
+        assert!(!audio_direction(&valid.replace("a=inactive", "a=inactive\r\na=SSRC:1"), false, true));
+        assert!(audio_direction(&valid.replace("audio 9", "audio 0"), false, true));
+        assert!(!audio_direction(&valid.replace("audio 9", "audio 0"), false, false));
         for line in [
             "",
             "a=sendrecv",

@@ -4,32 +4,28 @@ namespace Yomori.Services;
 
 internal static class SkydiveMicrophone
 {
-    internal sealed record Endpoint(string Id, string Name, bool Preferred)
-    {
-        public override string ToString() => Preferred ? Name + " · 通讯默认" : Name;
-    }
     [UnmanagedFunctionPointer(CallingConvention.Winapi, CharSet = CharSet.Unicode)]
-    private delegate int ListItem([MarshalAs(UnmanagedType.LPWStr)] string id, [MarshalAs(UnmanagedType.LPWStr)] string name, int preferred);
+    private delegate int ListItem([MarshalAs(UnmanagedType.LPWStr)] string id, [MarshalAs(UnmanagedType.LPWStr)] string name, int flags);
     private delegate int ListDevices(ListItem item);
     internal delegate int Consume(IntPtr pcm, uint count);
-    internal delegate int Capture([MarshalAs(UnmanagedType.LPWStr)] string id, Consume callback);
+    internal delegate int Capture([MarshalAs(UnmanagedType.LPWStr)] string id, Consume callback, int allowLine);
 
-    internal static Task<Endpoint[]> ListAsync() => Task.Run(() =>
+    internal static Task<SkyAudioInput[]> ListAsync() => Task.Run(() =>
     {
         using var native = SkydiveLive.Verified("YomoriSkydive.dll", "SkydiveNativeHash");
         var lib = NativeLibrary.Load(native.Name, typeof(SkydiveMicrophone).Assembly, DllImportSearchPath.System32);
         try
         {
             var list = Marshal.GetDelegateForFunctionPointer<ListDevices>(NativeLibrary.GetExport(lib, "sky_microphones"));
-            var devices = new List<Endpoint>();
-            int result = list((id, name, preferred) =>
+            var devices = new List<SkyAudioInput>();
+            int result = list((id, name, flags) =>
             {
-                if (id.Length is > 0 and <= 512 && !id.Any(char.IsControl) && name.Length is > 0 and <= 256)
-                    devices.Add(new(id, name, preferred != 0));
+                if (flags is >= 0 and <= 7 && id.Length is > 0 and <= 512 && !id.Any(char.IsControl) && name.Length is > 0 and <= 256)
+                    devices.Add(new(id, name, flags));
                 return 1;
             });
             if (result < 0) throw new CodexFailure("无法枚举主控麦克风，请检查设备及 Windows 隐私设置。");
-            return devices.OrderByDescending(x => x.Preferred).ToArray();
+            return devices.OrderByDescending(x => x.SystemDefault).ThenByDescending(x => x.Communications).ToArray();
         }
         finally { NativeLibrary.Free(lib); }
     });
@@ -66,7 +62,7 @@ internal static class SkydiveMicrophone
                     epoch = gate.ActiveEpoch;
                     long generation = epoch;
                     worker = Task.Factory.StartNew(() => capture(control.DeviceId,
-                        (ptr, n) => !token.IsCancellationRequested && gate.Push(generation, ptr, n) ? 1 : 0),
+                        (ptr, n) => !token.IsCancellationRequested && gate.Push(generation, ptr, n) ? 1 : 0, control.LineInput ? 1 : 0),
                         CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
                 }
                 if (gate.Take() is { } frame)

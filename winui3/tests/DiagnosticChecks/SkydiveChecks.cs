@@ -149,6 +149,26 @@ internal static class SkydiveChecks
         Console.WriteLine("PASS Skydive 400/422: bounded diagnostics, parameter conflicts, redaction, timeout, cancellation and single POST");
     }
 
+    private static void InputSelection()
+    {
+        var usb = new SkyAudioInput("usb", "Interface", 7);
+        var virtualMic = new SkyAudioInput("virtual", "Other", 0);
+        var mic = new SkyAudioInput("mic", "Mic", 1);
+        Require(usb.SystemDefault && usb.Communications && usb.Line);
+        Require(SkyAudioInput.Select([usb, virtualMic], "") == null);
+        Require(SkyAudioInput.Select([virtualMic], "") == null);
+        Require(SkyAudioInput.Select([usb, virtualMic], "usb") == usb);
+        Require(SkyAudioInput.Select([mic], "usb") == null && SkyAudioInput.Select([mic], "") == mic);
+        Require(SkyAudioInput.Select([mic, mic], "mic") == null);
+        foreach (bool preference in new[] { true, false })
+        {
+            Require(!SkyAudioInput.Requested(false, false, false, preference));
+            Require(SkyAudioInput.Requested(false, false, true, preference) == preference);
+            Require(SkyAudioInput.Requested(false, true, false, preference));
+            Require(!SkyAudioInput.Requested(true, true, true, preference));
+        }
+    }
+
     private static void AgentLifecycle()
     {
         string client = Guid.NewGuid().ToString("N"), id = Guid.NewGuid().ToString("N"), target = Guid.NewGuid().ToString("N");
@@ -428,6 +448,18 @@ internal static class SkydiveChecks
         await Reject(() => Task.FromResult(new SkydiveBackend(Token(), "user", mock, "other")), CodexIssue.Workspace);
         await Reject(() => Task.FromResult(new SkydiveBackend(Token(), Sentinel, mock)), CodexIssue.Identity);
         Require(SkydiveBackend.ValidMedia(Sdp, false) && SkydiveBackend.ValidMedia(Accepted, true));
+        Require(SkydiveBackend.ValidMedia(Accepted.Replace("111 opus", "111  OPUS"), true));
+        Require(SkydiveBackend.ValidMedia(Accepted.Replace("m=audio 9", "m=audio 0"), true));
+        Require(!SkydiveBackend.ValidMedia(Sdp.Replace("m=audio 9", "m=audio 0"), false));
+        foreach (var (sample, expected) in new[] {
+            (Accepted.Replace("a=inactive", "a=recvonly"), SkydiveBackend.MediaIssue.AudioDirection),
+            (Accepted.Replace("a=inactive", "a=inactive\r\na=SSRC:1"), SkydiveBackend.MediaIssue.AudioSource),
+            (Accepted.Replace("111 opus", "110 opus"), SkydiveBackend.MediaIssue.Opus),
+            (Accepted.Replace("H264/90000", "VP8/90000"), SkydiveBackend.MediaIssue.H264),
+            (Accepted.Replace("webrtc-datachannel", "unknown"), SkydiveBackend.MediaIssue.DataChannel),
+            (Accepted.Replace("a=recvonly", "a=sendrecv"), SkydiveBackend.MediaIssue.VideoDirection),
+            (Accepted.Replace(Audio, Audio + Audio), SkydiveBackend.MediaIssue.Sections) })
+            Require(SkydiveBackend.InspectMedia(sample, true, false) == expected);
         foreach (var section in new[] { "", Audio + Audio, Audio.Replace("a=inactive", "a=sendrecv"),
             Audio.Replace("a=inactive", "a=recvonly"), Audio.Replace("a=inactive", "a=sendonly"),
             Audio.Replace("a=inactive", ""), Audio + "a=ssrc:123\r\n", Audio + "a=msid:stream voice\r\n",
@@ -442,6 +474,7 @@ internal static class SkydiveChecks
         Commands();
         Hybrid();
         AgentLifecycle();
+        InputSelection();
         var engine = new SkydiveEngine("workspace", "sd-fast", "low");
         Task<byte[]> Call() => backend.ExchangeAsync(engine, Sdp, null, default);
         await Reject(() => backend.ExchangeAsync(engine with { Workspace = "other" }, Sdp, null, default), CodexIssue.Workspace);

@@ -73,17 +73,22 @@ public sealed partial class SettingsPage
             }
             await RefreshVoiceDevicesAsync();
         };
+        SkyRefreshInputs.Click += async (_, _) =>
+        {
+            if (SkyIdle && SkySession.Preview == null) await RefreshVoiceDevicesAsync();
+        };
         SkyMicrophone.SelectionChanged += (_, _) =>
         {
-            if (_skySync || !SkyIdle || !SkyConfig.VoiceEnabled || SkyMicrophone.SelectedItem is not SkydiveMicrophone.Endpoint device) return;
+            if (_skySync || !SkyIdle || !SkyConfig.VoiceEnabled || SkyMicrophone.SelectedItem is not SkyAudioInput device) return;
             var next = SkyConfig.Copy();
             next.MicrophoneId = device.Id;
             if (!SaveSkyConfig(next))
             {
-                SkySync(() => SkyMicrophone.SelectedItem = (SkyMicrophone.ItemsSource as SkydiveMicrophone.Endpoint[])?.FirstOrDefault(x => x.Id == SkyConfig.MicrophoneId));
+                SkySync(() => SkyMicrophone.SelectedItem = (SkyMicrophone.ItemsSource as SkyAudioInput[])?.FirstOrDefault(x => x.Id == SkyConfig.MicrophoneId));
                 return;
             }
-            SkyVoiceStatus.Text = "已记住设备。当前没有采集声音。";
+            SkyVoiceStatus.Text = device.Line ? "已选择声卡线路输入，可能包含硬件混音。请确认接线与声卡路由。当前未采集。" :
+                "已记住设备。当前没有采集声音。";
         };
         SkySaveEngine.Click += (_, _) =>
         {
@@ -162,7 +167,7 @@ public sealed partial class SettingsPage
     private async Task RefreshVoiceDevicesAsync()
     {
         int request = ++_voiceDeviceList;
-        SkyMicrophone.Visibility = SkyConfig.VoiceEnabled ? Visibility.Visible : Visibility.Collapsed;
+        SkyRefreshInputs.Visibility = SkyMicrophone.Visibility = SkyConfig.VoiceEnabled ? Visibility.Visible : Visibility.Collapsed;
         SkySync(() => SkyMicrophone.ItemsSource = null);
         SkyVoiceStatus.Text = SkyConfig.VoiceEnabled ? "正在列出主控录音设备…" : "文字模式。可在开始前点麦克风，仅为本轮启用。";
         if (!SkyConfig.VoiceEnabled) return;
@@ -172,8 +177,12 @@ public sealed partial class SettingsPage
             if (!_skyActive || request != _voiceDeviceList || !SkyConfig.VoiceEnabled) return;
             var chosen = items.FirstOrDefault(x => x.Id == SkyConfig.MicrophoneId);
             SkySync(() => { SkyMicrophone.ItemsSource = items; SkyMicrophone.SelectedItem = chosen; });
-            SkyVoiceStatus.Text = items.Length == 0 ? "没有可用的主控麦克风。" : chosen != null ? "只有本轮授权并点亮麦克风才会发送声音。" :
-                SkyConfig.MicrophoneId.Length == 0 ? "未指定设备时，启动前会显示本轮使用的通讯默认麦克风。" : "上次设备不可用，请重新选择。";
+            SkyVoiceStatus.Text = items.Length == 0 ? "没有可用的录音输入，请检查设备后刷新。文字模式仍可使用。" :
+                chosen?.Line == true ? "已选择声卡线路输入，可能包含硬件混音。请确认接线和声卡路由。" :
+                chosen != null ? "只有本轮授权并点亮麦克风才会发送声音。" :
+                SkyConfig.MicrophoneId.Length != 0 ? "上次设备不可用，请重新选择。不会自动改用其他设备。" :
+                items.Any(x => x.Line && (x.SystemDefault || x.Communications)) ? "默认设备包含声卡线路输入，可能含硬件混音。请在上方手动选择。" :
+                "请选择录音设备。未指定时只会尝试通讯默认麦克风。";
         }
         catch (Exception)
         {
