@@ -83,7 +83,7 @@ internal sealed class CodexSessionCoordinator
         if (!console) operation.CancelAfter(TimeSpan.FromMinutes(5));
         _operation = operation;
         var settled = _settled = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        bool keep = false, unconfirmed = false;
+        bool keep = false, unconfirmed = false, reported = false;
         try
         {
             await work(operation.Token);
@@ -91,15 +91,18 @@ internal sealed class CodexSessionCoordinator
             if (Revoked) throw new CodexFailure("目标已改变或其他操作已接管，本轮停止。");
             keep = retainPreview && Preview != null;
         }
-        catch (OperationCanceledException)
+        catch (Exception error) when (error is OperationCanceledException or CodexFailure
+            { Issue: CodexIssue.Cancelled or CodexIssue.Timeout or CodexIssue.FirstVideo or CodexIssue.VideoIdle or CodexIssue.InputEvidence })
         {
-            StopTrace.Mark(SkyStopReason.Unknown);
-            throw;
-        }
-        catch (CodexFailure error) when (error.Issue is CodexIssue.Cancelled or CodexIssue.Timeout or
-            CodexIssue.FirstVideo or CodexIssue.VideoIdle or CodexIssue.InputEvidence)
-        {
-            StopTrace.Mark(error.Issue == CodexIssue.Cancelled ? SkyStopReason.Service : SkyStopReason.Timeout);
+            StopTrace.Mark(error switch
+            {
+                OperationCanceledException => SkyStopReason.Unknown,
+                CodexFailure { Issue: CodexIssue.Cancelled } => SkyStopReason.Service,
+                _ => SkyStopReason.Timeout
+            });
+            FailureLog.Write("sky.stop-origin", correlation: StopTrace.Id, code: (int)StopTrace.Reason,
+                level: FailureLog.Level.Info, localOnly: true);
+            reported = true;
             throw;
         }
         catch (SkydiveLive.CleanupUnconfirmed)
@@ -116,7 +119,7 @@ internal sealed class CodexSessionCoordinator
         }
         finally
         {
-            if (StopTrace.Reason != SkyStopReason.None)
+            if (!reported && StopTrace.Reason != SkyStopReason.None)
                 FailureLog.Write("sky.stop-origin", correlation: StopTrace.Id, code: (int)StopTrace.Reason,
                     level: FailureLog.Level.Info, localOnly: true);
             if (!keep) await ReleaseAsync();
