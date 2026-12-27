@@ -153,13 +153,15 @@ fn paired_probe_hash_and_pipe() {
         let _verified = verified_executable(pid).ok_or("SKY_BINARY")?;
         let until = Instant::now() + Duration::from_secs(12);
         let name = format!(r"\\.\pipe\Yomori.SkyProbe.{pid}");
-        let first = loop {
+        // The single-instance server may still be retiring an abandoned client. Only
+        // retry an unopened endpoint, under the same child/deadline as initial startup.
+        let read_when_ready = |process: &mut std::process::Child| loop {
             match snapshot(pid) {
-                Ok(data) => break data,
-                Err("SKY_PIPE_OPEN") if Instant::now() < until && child.try_wait().ok() == Some(None) => continue,
-                Err(stage) => return Err(stage),
+                Err("SKY_PIPE_OPEN") if Instant::now() < until && process.try_wait().ok() == Some(None) => continue,
+                result => break result,
             }
         };
+        let first = read_when_ready(&mut child)?;
         eprintln!("paired probe initial receipt ok");
         // Abandon the next receipt without reading, then verify a fresh connection.
         loop {
@@ -167,7 +169,7 @@ fn paired_probe_hash_and_pipe() {
             if Instant::now() >= until || child.try_wait().ok() != Some(None) { return Err("SKY_ABANDON_OPEN"); }
             std::thread::sleep(Duration::from_millis(25));
         }
-        let second = snapshot(pid)?;
+        let second = read_when_ready(&mut child)?;
         if first["Run"].as_str().map(str::len) != Some(32) || first["Run"] != second["Run"]
             || first["Window"].as_i64().unwrap_or_default() == 0 || first["Window"] != second["Window"]
             || second["Held"] != 0 || second["Events"] != 0 || second["Invalid"] != false {
