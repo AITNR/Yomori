@@ -1,0 +1,703 @@
+// Adapted from MARYCOMPLEX/OpenDive @ a5ab2084ee5e2ef029bcac5bb662a683be9431a6 (MIT)
+// Copyright (c) 2026 MARYCOMPLEX. See third_party/opendive/{LICENSE,NOTICE}.
+//! src/core/session.rs: gather, exchange via the credential-owning host, wait
+//! for session.created, then multiplex RTC messages, typed steering and media.
+use super::{
+    executor,
+    protocol::CommandAccumulator,
+    rtc::{RtcEvent, RtcPeer},
+    signaling, video,
+};
+use crate::{Packet, SECOND, reply, timeout, voice};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::Path,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc;
+type Check<T> = std::result::Result<T, u8>;
+
+fn failure(v: &Value) -> u8 {
+    let e = &v["error"];
+    let param = e["param"].as_str().unwrap_or_default();
+    if param.contains("keyboard") {
+        return 41;
+    }
+    if param.contains("computer") {
+        return 42;
+    }
+    if param.contains("model") {
+        return 43;
+    }
+    if param.contains("transport") || param.contains("sdp") {
+        return 44;
+    }
+    match e["code"]
+        .as_str()
+        .or(e["type"].as_str())
+        .unwrap_or_default()
+    {
+        "invalid_request_error" | "invalid_value" | "invalid_type" | "unknown_parameter" => 45,
+        "permission_denied" | "forbidden" | "access_denied" | "model_not_found" => 46,
+        "rate_limit_exceeded" | "insufficient_quota" | "usage_limit_reached" => 47,
+        "authentication_error" | "invalid_api_key" | "invalid_token" => 48,
+        "server_error" | "internal_error" => 49,
+        _ => 24,
+    }
+}
+#[derive(PartialEq, Debug)]
+enum Event {
+    Created,
+    Notice,
+    Commands,
+    Inspect,
+    TypedRefusal,
+}
+fn classify(v: &Value, answer: &Value) -> Check<Event> {
+    let id = answer["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or(22u8)?;
+    if v.get("session_id").is_some_and(|x| x.as_str() != Some(id)) {
+        return Err(22);
+    }
+    let kind = v["type"].as_str().ok_or(21u8)?;
+    match kind {
+        "error" | "session.error" => Err(failure(v)),
+        k if k.starts_with("computer.safety.") || k.starts_with("safety.") => Err(25),
+        "session.created" | "session.updated" => {
+            let session = &v["session"];
+            if !session.is_object() || session.get("id").is_some_and(|x| x.as_str() != Some(id)) {
+                return Err(22);
+            }
+            if session.get("type").is_some_and(|x| x != "skydive")
+                || session.get("model").is_some_and(|x| x != &answer["model"])
+            {
+                return Err(23);
+            }
+            if session.get("error").is_some_and(|e| !e.is_null()) {
+                return Err(failure(session));
+            }
+            if v.get("error").is_some_and(|e| !e.is_null()) {
+                return Err(failure(v));
+            }
+            Ok(if kind == "session.created" {
+                Event::Created
+            } else {
+                Event::Notice
+            })
+        }
+        "computer.commands" => {
+            if v.get("error").is_some_and(|x| !x.is_null()) {
+                Err(failure(v))
+            } else {
+                Ok(Event::Commands)
+            }
+        }
+        "computer.inspect.started" => Ok(Event::Inspect),
+        "computer.inspect.completed"
+        | "telemetry.frame"
+        | "input.accepted"
+        | "computer.label.updated"
+        | "rate_limits.updated" => Ok(Event::Notice),
+        _ => Err(26),
+    }
+}
+// Only a scoped, explicitly recoverable typed-input rejection is nonfatal. Never
+// infer recovery from free text or suppress identity, safety or transport failures.
+fn live(v: &Value, answer: &Value) -> Check<Event> {
+    match classify(v, answer) {
+        Err(45)
+            if v["type"] == "error"
+                && v["error"]["recoverable"] == true
+                && v["error"]["param"] == "input.text"
+                && v["error"]["code"] == "invalid_value"
+                && v["error"]["type"] == "invalid_request_error" =>
+        {
+            Ok(Event::TypedRefusal)
+        }
+        Err(24) => Err(match v["type"].as_str() {
+            Some("error") => 51,
+            Some("session.error") => 52,
+            Some("computer.commands") => 53,
+            _ => 54,
+        }),
+        other => other,
+    }
+}
+fn message(event: Option<RtcEvent>) -> Check<(Value, u64)> {
+    let Some(RtcEvent::DataMessage(text, at)) = event else {
+        return Err(12);
+    };
+    Ok((super::wire::unique(text.as_bytes()).ok_or(21u8)?, at))
+}
+async fn wait_created(rx: &mut mpsc::Receiver<RtcEvent>, answer: &Value) -> Check<()> {
+    let until = tokio::time::Instant::now() + SECOND * 8;
+    loop {
+        let (msg, _) = message(
+            tokio::time::timeout_at(until, rx.recv())
+                .await
+                .map_err(|_| 28u8)?,
+        )?;
+        match classify(&msg, answer)? {
+            Event::Created => return Ok(()),
+            Event::Commands => return Err(27),
+            _ => continue,
+        }
+    }
+}
+fn append(data: &[u8]) -> Check<String> {
+    let v: Value = serde_json::from_slice(data).map_err(|_| 17u8)?;
+    let id = v["event_id"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("evt_"))
+        .ok_or(17u8)?;
+    let text = v["text"].as_str().ok_or(17u8)?.trim();
+    if v["type"] != "input.text.append"
+        || v["source"] != "typed"
+        || id.len() != 32
+        || !id.bytes().all(|b| b.is_ascii_hexdigit())
+        || text.is_empty()
+        || text.encode_utf16().count() > 800
+        || text.chars().any(char::is_control)
+    {
+        return Err(17);
+    }
+    Ok(json!({"type":"input.text.append","event_id":format!("evt_{}",&id[..12]),"source":"typed","text":text}).to_string())
+}
+
+#[derive(Default)]
+struct Stream {
+    acc: CommandAccumulator,
+    open: HashMap<String, (u64, usize)>,
+    used: HashSet<String>,
+    seq: Option<u64>,
+    group: u64,
+    pending: VecDeque<executor::Pending>,
+    probe: bool,
+}
+impl Stream {
+    fn ingest(&mut self, msg: &Value, at: u64) -> Check<Option<Vec<u8>>> {
+        // Retire stale partial commands before testing the live draft limit. Keep their
+        // IDs spent; a late ready must not become a newly authorized standalone action.
+        self.open.retain(|id, (start, _)| {
+            if at.saturating_sub(*start) < 5000 {
+                return true;
+            }
+            self.acc.discard(id);
+            self.used.insert(id.clone());
+            false
+        });
+        let updates = msg["updates"]
+            .as_array()
+            .filter(|u| !u.is_empty() && u.len() <= 64)
+            .ok_or(31u8)?;
+        let seq = msg["batch_seq"]
+            .as_u64()
+            .filter(|n| *n <= i64::MAX as u64)
+            .ok_or(31u8)?;
+        if self.seq.is_some_and(|last| last > seq) {
+            return Err(31);
+        }
+        self.seq = Some(seq);
+        let mut entries = Vec::new();
+        let mut items = Vec::new();
+        for u in updates {
+            let id = u["command_id"]
+                .as_str()
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 128
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                })
+                .ok_or(31u8)?;
+            let op = u["op"].as_str().ok_or(31u8)?;
+            if op == "cancelled" && !self.open.contains_key(id) {
+                return Err(50);
+            }
+            if self.used.contains(id) || self.used.len() >= 4096 {
+                return Err(31);
+            }
+            let mut update = u.clone();
+            let mut started = at;
+            match op {
+                "cancelled" => {
+                    self.open.remove(id);
+                    self.used.insert(id.to_owned());
+                }
+                "begin" => {
+                    if u.get("command").is_none() {
+                        update["command"] = json!({});
+                    }
+                    if !update["command"].is_object()
+                        || self.open.len() >= 16
+                        || self.open.insert(id.into(), (at, 0)).is_some()
+                    {
+                        return Err(31);
+                    }
+                }
+                "delta" => {
+                    let (start, n) = self.open.get_mut(id).ok_or(31u8)?;
+                    let field = u["field"]
+                        .as_str()
+                        .filter(|k| matches!(*k, "text" | "title" | "message"))
+                        .ok_or(31u8)?;
+                    if self
+                        .acc
+                        .draft(id)
+                        .and_then(|d| d.get(field))
+                        .is_some_and(|v| !v.is_string())
+                        || u.get("command").is_some()
+                    {
+                        return Err(31);
+                    }
+                    *n += u["append"].as_str().ok_or(31u8)?.len();
+                    if *n > 8192 || at.saturating_sub(*start) >= 5000 {
+                        return Err(31);
+                    }
+                }
+                "ready" => {
+                    if let Some((start, _)) = self.open.remove(id) {
+                        started = start;
+                        if let Some(final_body) = u.get("command") {
+                            let draft =
+                                self.acc.draft(id).and_then(Value::as_object).ok_or(31u8)?;
+                            if draft.iter().any(|(k, v)| final_body.get(k) != Some(v)) {
+                                return Err(31);
+                            }
+                        }
+                    }
+                    self.used.insert(id.into());
+                }
+                _ => return Err(31),
+            }
+            // One accumulator, one ordered group per incoming event, even for interleaved drafts.
+            let mut ready = self
+                .acc
+                .ingest(&json!({"batch_seq":seq,"updates":[update]}));
+            if op != "ready" {
+                continue;
+            }
+            let c = ready.pop().ok_or(31u8)?;
+            if c.batch_seq != seq as i64 || c.command_id != id {
+                return Err(31);
+            }
+            let k = executor::kind(&c.command)
+                .filter(|k| !k.is_empty() && k.len() <= 64)
+                .ok_or(31u8)?;
+            if matches!(k, "stop" | "hangup") {
+                return Err(50);
+            }
+            let body = if self.probe {
+                c.command.clone()
+            } else {
+                executor::normalize(&c.command, k)
+            };
+            items.push(json!({"id":id,"at":started,"cmd":body}));
+            entries.push((id.to_owned(), k.to_owned()));
+        }
+        if items.is_empty() {
+            return Ok(None);
+        }
+        if self.pending.len() >= 16 {
+            return Err(31);
+        }
+        self.group += 1;
+        let data = json!({"v":1,"group":self.group,"seq":seq,"items":items})
+            .to_string()
+            .into_bytes();
+        if data.len() > 65536 {
+            return Err(31);
+        }
+        self.pending.push_back(executor::Pending {
+            group: self.group,
+            seq,
+            entries,
+        });
+        Ok(Some(data))
+    }
+    fn complete(&mut self, data: &[u8]) -> Check<String> {
+        let output = self
+            .pending
+            .front()
+            .and_then(|p| p.complete(data))
+            .ok_or(18u8)?;
+        self.pending.pop_front();
+        Ok(output)
+    }
+}
+
+fn emit(kind: u8, data: &[u8]) -> Check<()> {
+    reply(kind, data).map_err(|_| 31)
+}
+pub async fn run(mut rx: mpsc::Receiver<Packet>) -> Check<()> {
+    let Some((b'P', config)) = timeout(SECOND * 8, rx.recv()).await.map_err(|_| 1u8)? else {
+        return Err(1);
+    };
+    let cfg: Value = serde_json::from_slice(&config).map_err(|_| 1u8)?;
+    let path = Path::new(cfg["runtime"].as_str().ok_or(32u8)?);
+    let voice = cfg["voice"].as_bool().ok_or(1u8)?;
+    let model = cfg["model"].as_str().ok_or(1u8)?;
+    let effort = cfg["effort"].as_str().ok_or(1u8)?;
+    let prompt = cfg["task"].as_str().unwrap_or_default();
+    let (rtc, mut events) = RtcPeer::new(path).map_err(|e| match e.as_str() {
+        "path" | "package" => 32,
+        "load" => 33,
+        "export" => 34,
+        _ => 35u8,
+    })?;
+    let _ = rtc.offer_sdp();
+    let gather = Instant::now();
+    while !rtc.shared().gather_done.load(Ordering::SeqCst)
+        && gather.elapsed() < Duration::from_millis(1500)
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let sdp = rtc.offer_sdp().map_err(|_| 2u8)?;
+    let bootstrap = signaling::build_bootstrap_payload(prompt, &sdp, model, effort);
+    emit(b'O', bootstrap.to_string().as_bytes())?;
+    let Some((b'A', data)) = timeout(SECOND * 45, rx.recv()).await.map_err(|_| 3u8)? else {
+        return Err(3);
+    };
+    let answer: Value = serde_json::from_slice(&data).map_err(|_| 4u8)?;
+    if answer["model"] != model || answer["id"].as_str().is_none_or(str::is_empty) {
+        return Err(22);
+    }
+    rtc.set_answer_sdp(answer["sdp"].as_str().ok_or(6u8)?)
+        .map_err(|_| 7u8)?;
+    wait_created(&mut events, &answer).await?;
+    if rtc.shared().closed.load(Ordering::Acquire) {
+        return Err(12);
+    }
+    emit(b'R', &[])?;
+    let mut stream = Stream {
+        probe: cfg["probe"].as_bool().unwrap_or(false),
+        ..Stream::default()
+    };
+    let mut pcm = voice::VoicePackets::default();
+    let mut size = None;
+    let mut previous = 0;
+    let mut inspect = false;
+    let mut expires = tokio::time::Instant::now() + SECOND * 30;
+    loop {
+        if rtc.shared().closed.load(Ordering::Acquire) {
+            return Err(12);
+        }
+        tokio::select! {
+            _=tokio::time::sleep_until(expires)=>return Err(19),
+            event=events.recv()=>{
+                let (msg,at)=message(event)?;
+                match live(&msg,&answer)? {
+                    Event::TypedRefusal=>emit(b'N',&[])?,
+                    Event::Notice=>{}, Event::Inspect=>inspect=true, Event::Created=>return Err(30),
+                    Event::Commands=>if let Some(batch)=stream.ingest(&msg,at)?{emit(b'D',&batch)?;},
+                }
+            }
+            packet=rx.recv()=>{
+                expires=tokio::time::Instant::now()+SECOND*30;
+                if rtc.shared().closed.load(Ordering::Acquire) { return Err(12); }
+                match packet.ok_or(14u8)? {
+                    (b'Q',_)=>{drop(rtc);emit(b'q',&[])?;return Ok(());},
+                    (b'V',data) if data.len()>16=>{
+                        let stamp=i64::from_le_bytes(data[..8].try_into().unwrap());
+                        let w=i32::from_le_bytes(data[8..12].try_into().unwrap());
+                        let h=i32::from_le_bytes(data[12..16].try_into().unwrap());
+                        if stamp<=previous || !(64..=1280).contains(&w) || !(64..=1280).contains(&h){return Err(15);}
+                        if size.is_none(){if !rtc.configure_video(w,h){return Err(15);}size=Some((w,h));}
+                        if size!=Some((w,h)){return Err(15);}
+                        let (hdr,body,idr)=video::split_sps_pps_and_slice(&data[16..]);
+                        if body.is_empty() || (previous==0 && !idr){return Err(15);}
+                        rtc.push_video(&hdr,&body,w,h,idr);previous=stamp;
+                        let force=rtc.take_keyframe_request() || inspect;inspect=false;
+                        emit(if force {b'F'}else{b'f'},&[])?;
+                    }
+                    (b'M',mut data) if voice && previous>0=>{
+                        let packet=pcm.packet(&mut data,voice::now_ms().map_err(|_|16u8)?);data.fill(0);
+                        let mut sent=false;
+                        if let Some(mut samples)=packet.map_err(|_|16u8)? {
+                            sent=rtc.audio_ready() && rtc.push_audio_pcm16_48k_mono(&samples);samples.fill(0);
+                        }
+                        emit(if sent {b'm'}else{b'x'},&[])?;
+                    }
+                    (b'I',data)=>{if !rtc.send_json(&append(&data)?){return Err(17);}emit(b'i',&[])?;}
+                    (b'K',data)=>{if !rtc.send_json(&stream.complete(&data)?){return Err(18);}emit(b'B',&[])?;}
+                    _=>return Err(14),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_scoped_recoverable_text_error_is_nonfatal() {
+        let a = json!({"id":"s"});
+        let mut v = json!({"type":"error","error":{"recoverable":true,"type":"invalid_request_error","code":"invalid_value","param":"input.text"}});
+        assert_eq!(classify(&v, &a), Err(45));
+        assert_eq!(live(&v, &a), Ok(Event::TypedRefusal));
+        v["session_id"] = json!("other");
+        assert_eq!(live(&v, &a), Err(22));
+        assert_eq!(live(&json!({"type":"error"}), &a), Err(51));
+        assert_eq!(live(&json!({"type":"session.error"}), &a), Err(52));
+    }
+    #[test]
+    fn upstream_bootstrap_contract() {
+        let request = signaling::build_bootstrap_payload("", "offer", "sd-fast", "low");
+        assert_eq!(request["session"]["input"], json!([]));
+        assert_eq!(
+            request["session"]["computer"],
+            json!({"platform":"windows","inspect":true,"reasoning_effort":"low","command_extensions":["confirm"],"previews":["label_text"],"keyboard":{"keys":["alt","backspace","ctrl","delete","down","end","enter","escape","home","left","pagedown","pageup","right","shift","space","tab","up","win"]},"drawing":{"supported":["canvas","ink"]},"timing":{"sleep_mode":"elapsed_credit","client_monotonic":true,"client_action_freshness":true}})
+        );
+        assert_eq!(
+            request["transport"],
+            json!({"type":"webrtc","dcid":0,"sdp":"offer","instant_connect":true})
+        );
+        assert_eq!(
+            signaling::build_bootstrap_payload("test", "offer", "sd-fast", "low")["session"]["input"]
+                [0]["content"][0]["text"],
+            "test"
+        );
+    }
+    #[test]
+    fn first_fragment_and_batch_stop_survive_native_aggregation() {
+        let mut s = Stream::default();
+        for (op, u) in [
+            (
+                "begin",
+                json!({"op":"begin","command_id":"m","command":{"type":"label"}}),
+            ),
+            (
+                "delta",
+                json!({"op":"delta","command_id":"m","field":"text","append":"one"}),
+            ),
+            ("ready", json!({"op":"ready","command_id":"m"})),
+        ] {
+            let data = s
+                .ingest(
+                    &json!({"batch_seq":7,"updates":[u]}),
+                    if op == "begin" { 12 } else { 100 },
+                )
+                .unwrap();
+            if op == "ready" {
+                let packet: Value = serde_json::from_slice(&data.unwrap()).unwrap();
+                assert_eq!(packet["seq"], 7);
+                assert_eq!(packet["items"][0]["at"], 12);
+                assert_eq!(
+                    packet["items"][0]["cmd"],
+                    json!({"type":"note","note":"one"})
+                );
+            } else {
+                assert!(data.is_none());
+            }
+        }
+        let old = json!({"batch_seq":6,"updates":[{"op":"ready","command_id":"x","command":{"type":"click"}}]});
+        assert_eq!(s.ingest(&old, 110), Err(31));
+        let cancelled = json!({"batch_seq":8,"updates":[{"op":"cancelled","command_id":"c"}]});
+        assert_eq!(s.ingest(&cancelled, 110), Err(50));
+        let stop = json!({"batch_seq":9,"updates":[{"op":"ready","command_id":"a","command":{"type":"click"}},
+            {"op":"ready","command_id":"b","command":{"type":"computer.hangup"}}]});
+        assert_eq!(s.ingest(&stop, 110), Err(50));
+    }
+
+    #[test]
+    fn command_group_contract_and_ordered_results() {
+        let cases: Value =
+            serde_json::from_str(include_str!("../../../tests/skydive_pipeline.json")).unwrap();
+        let mut worker = Stream::default();
+        for case in cases.as_array().unwrap() {
+            let packet = worker.ingest(&case["event"], 100).unwrap().unwrap();
+            assert_eq!(super::super::wire::unique(&packet).unwrap(), case["packet"]);
+            let mut wrong = case["reply"].clone();
+            wrong["results"].as_array_mut().unwrap().reverse();
+            assert_eq!(worker.complete(wrong.to_string().as_bytes()), Err(18));
+            let mut wrong = case["reply"].clone();
+            wrong["group"] = json!(0);
+            assert_eq!(worker.complete(wrong.to_string().as_bytes()), Err(18));
+            let bytes = case["reply"].to_string();
+            let out = worker.complete(bytes.as_bytes()).unwrap();
+            assert_eq!(worker.complete(bytes.as_bytes()), Err(18));
+            let ack: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(ack["type"], "computer.command.results");
+            for (i, r) in case["reply"]["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+            {
+                let item = &ack["results"][i];
+                assert_eq!(item["status"], r["s"]);
+                assert_eq!(item["command_id"], r["id"]);
+                assert_eq!(item.get("timestamp").is_some(), r["s"] == "succeeded");
+                assert_eq!(item.get("code").is_some(), r["s"] == "failed");
+            }
+            if case["reply"]["group"] == 3 {
+                assert_eq!(ack["results"][0]["output"], json!({"review":"elapsed"}));
+                assert_eq!(ack["results"][1]["output"], json!({"canvases":[]}));
+            }
+        }
+        assert!(super::super::wire::unique(br#"{"a":[{"x":1,"\u0078":2}]}"#).is_none());
+        let mut s = Stream::default();
+        let begin = json!({"batch_seq":1,"updates":[{"op":"begin","command_id":"d","command":{"type":"label"}}]});
+        assert!(s.ingest(&begin, 1).unwrap().is_none());
+        let cancel = json!({"batch_seq":1,"updates":[{"op":"cancelled","command_id":"d"}]});
+        assert!(s.ingest(&cancel, 2).unwrap().is_none());
+        assert_eq!(s.ingest(&begin, 3), Err(31));
+        let mut s = Stream::default();
+        s.ingest(&begin, 1).unwrap();
+        assert_eq!(s.ingest(&json!({"batch_seq":1,"updates":[{"op":"ready","command_id":"d","command":{"type":"click"}}]}),2),Err(31));
+    }
+    #[test]
+    fn expired_drafts_free_capacity_without_rearming_old_ids() {
+        let mut s = Stream::default();
+        for n in 0..16 {
+            let begin = json!({"batch_seq":n,"updates":[{"op":"begin","command_id":format!("d{n}"),"command":{"type":"move"}}]});
+            assert!(s.ingest(&begin, 1).unwrap().is_none());
+        }
+        let next = json!({"batch_seq":16,"updates":[{"op":"begin","command_id":"next","command":{"type":"inspect"}}]});
+        assert!(s.ingest(&next, 5001).unwrap().is_none());
+        assert_eq!(s.open.len(), 1);
+        assert!(s.acc.draft("d0").is_none());
+        assert_eq!(s.ingest(&json!({"batch_seq":17,"updates":[{"op":"ready","command_id":"d0","command":{"type":"move","x":1,"y":2}}]}),5002),Err(31));
+    }
+
+    #[test]
+    fn upstream_command_families() {
+        let norm = |v: Value| executor::normalize(&v, executor::kind(&v).unwrap());
+        for k in [
+            "ink", "label", "box", "rect", "line", "platter", "circle", "arc", "polyline", "fill",
+            "canvas",
+        ] {
+            assert_eq!(
+                norm(json!({"type":k,"title":"ok"})),
+                json!({"type":"note","note":"ok"})
+            );
+        }
+        for (k, b, n) in [
+            ("click", "left", 1),
+            ("double_click", "left", 2),
+            ("middle_click", "middle", 1),
+            ("right_click", "right", 1),
+        ] {
+            let x = norm(json!({"type":k}));
+            assert_eq!(x["button"], b);
+            assert_eq!(x["count"], n);
+            assert!(x.get("x").is_none());
+        }
+        for k in ["key", "press", "keys", "hotkey", "hold"] {
+            assert_eq!(
+                norm(json!({"type":k,"keys":["Shift","ArrowUp"],"ms":100}))["keys"],
+                json!(["shift", "up"])
+            );
+        }
+        assert_eq!(
+            norm(json!({"type":"move","x":{"relative":-1.5}}))["x"],
+            json!({"relative":-2})
+        );
+        assert_eq!(
+            norm(json!({"type":"scroll","delta_x":120,"delta_y":-120}))["dx"],
+            120
+        );
+        assert_eq!(
+            norm(json!({"type":"drag","from":"1, 2.5","to":{"x":3,"y":4}}))["points"][0],
+            json!({"x":1,"y":3})
+        );
+        assert_eq!(
+            norm(json!({"type":"hold","button":"left"}))["type"],
+            "button_hold"
+        );
+        assert_eq!(norm(json!({"type":"release"}))["type"], "release");
+        assert_eq!(norm(json!({"type":"sleep","ms":9999}))["ms"], 4000);
+        for v in [
+            json!({"type":"move","x":{"absolute":1,"relative":2}}),
+            json!({"type":"click","x":4}),
+            json!({"type":"key","keys":["w"],"key":"a"}),
+            json!({"type":"scroll","dy":1,"delta_y":-1}),
+            json!({"type":"click","count":6}),
+            json!({"type":"drag","points":["a,b","2,3"]}),
+        ] {
+            assert_eq!(norm(v)["type"], "malformed");
+        }
+        let mut probe = Stream {
+            probe: true,
+            ..Default::default()
+        };
+        let msg = json!({"batch_seq":1,"updates":[{"op":"ready","command_id":"p","command":{"type":"label","text":"123456"}}]});
+        let bytes = probe.ingest(&msg, 1).unwrap().unwrap();
+        assert_eq!(
+            super::super::wire::unique(&bytes).unwrap()["items"][0]["cmd"],
+            msg["updates"][0]["command"]
+        );
+    }
+
+    #[tokio::test]
+    async fn native_session_and_steering() {
+        let answer = json!({"id":"test","model":"sd-fast"});
+        let (tx, mut rx) = mpsc::channel(4);
+        for event in [
+            json!({"type":"computer.inspect.started"}),
+            json!({"type":"session.created","session":{"id":"test"}}),
+        ] {
+            tx.send(RtcEvent::DataMessage(event.to_string(), 1))
+                .await
+                .unwrap();
+        }
+        assert!(wait_created(&mut rx, &answer).await.is_ok());
+        for (msg, code) in [
+            (
+                json!({"type":"error","error":{"param":"session.computer.keyboard.keys"}}),
+                41,
+            ),
+            (
+                json!({"type":"error","error":{"code":"insufficient_quota"}}),
+                47,
+            ),
+            (
+                json!({"type":"session.created","session":{"id":"other"}}),
+                22,
+            ),
+            (json!({"type":"computer.safety.started"}), 25),
+        ] {
+            assert_eq!(classify(&msg, &answer), Err(code));
+        }
+        assert_eq!(
+            classify(&json!({"type":"telemetry.frame","error":7}), &answer),
+            Ok(Event::Notice)
+        );
+        assert_eq!(
+            classify(&json!({"type":"session.error","error":{}}), &answer),
+            Err(24)
+        );
+        assert_eq!(
+            classify(
+                &json!({"type":"session.updated","session":{"model":"other"}}),
+                &answer
+            ),
+            Err(23)
+        );
+        assert_eq!(
+            classify(&json!({"type":"computer.unknown"}), &answer),
+            Err(26)
+        );
+        for text in ["first", "second"] {
+            let raw = json!({"type":"input.text.append","text":text,"event_id":"evt_1234567890abcdef1234567890abcdef","source":"typed"});
+            let out: Value =
+                serde_json::from_str(&append(raw.to_string().as_bytes()).unwrap()).unwrap();
+            assert_eq!(out["text"], text);
+            assert_eq!(out["event_id"], "evt_1234567890ab");
+        }
+        let mut stream = Stream::default();
+        let move_event = json!({"batch_seq":1,"updates":[{"op":"ready","command_id":"a","command":{"type":"computer.move","x":21,"y":30}}]});
+        assert!(stream.ingest(&move_event, 110).unwrap().is_some());
+        assert!(stream.ingest(&move_event, 110).is_err());
+        let (hdr, body, idr) =
+            video::split_sps_pps_and_slice(&[0, 0, 0, 1, 103, 1, 0, 0, 1, 104, 2, 0, 0, 1, 101, 3]);
+        assert!(idr && !hdr.is_empty() && !body.is_empty());
+        let result=stream.complete(br#"{"v":1,"group":1,"seq":1,"results":[{"id":"a","s":"succeeded","t":3900000000000}]}"#).unwrap();
+        assert!(result.contains("computer.command.results"));
+    }
+}

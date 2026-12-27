@@ -134,6 +134,13 @@
 
                 <!-- 编辑表单（保持 x:Name="ChannelEditorCard"） -->
                 <StackPanel x:Name="ChannelEditorCard" Spacing="16">
+                    <Border Style="{StaticResource YomoriCardStyle}" Padding="16,12">
+                        <StackPanel Spacing="4">
+                            <ToggleSwitch Header="禁止本通道全部控制输入" IsOn="{x:Bind VM.SelectedChannel.AllInputLocked, Mode=OneWay}"
+                                          IsEnabled="{x:Bind VM.HasSelectedChannel, Mode=OneWay}" Toggled="OnControlLockChanged" />
+                            <TextBlock Text="阻止画面键鼠、F9、MCP、Skydive 和新任务派发；同一副会话的其他通道也会受限。停止、释放与断开仍可用。不会终止已启动的独立脚本。" TextWrapping="Wrap" FontSize="12" />
+                        </StackPanel>
+                    </Border>
 
                     <!-- 分组 1：目标与分辨率 -->
                     <StackPanel Spacing="6">
