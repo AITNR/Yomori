@@ -1,5 +1,6 @@
 """Exercise the shipped H.264 DLL with synthetic, keyed BGRA frames only. No desktop or RTC."""
 import argparse
+import subprocess
 import ctypes as ct
 import re
 import uuid
@@ -102,7 +103,34 @@ def shared_frames(stack, adapter, reader):
     return frame
 
 
+def decode_recovery(ffmpeg, packets):
+    # Match the Annex-B subsets submitted to RTC; never read a real desktop.
+    stream = []
+    sets = b''
+    for packet in packets:
+        starts = list(re.finditer(rb'\x00\x00\x00?\x01', packet))
+        units = [(packet[m.end()] & 31, packet[m.start():starts[i+1].start() if i+1 < len(starts) else len(packet)])
+                 for i, m in enumerate(starts)]
+        header = b''.join(data for kind, data in units if kind in (7, 8))
+        if header:
+            sets = header
+        body = b''.join(data for kind, data in units if kind in (1, 5))
+        stream.append((sets if any(kind == 5 for kind, _ in units) else b'') + body)
+    def decode(start):
+        result = subprocess.run([str(ffmpeg), '-v', 'error', '-f', 'h264', '-i', 'pipe:0', '-vf', 'scale=16:16',
+                                 '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1'], input=b''.join(stream[start:]),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=True)
+        return result.stdout
+    full = decode(0)
+    late = decode(1)
+    if len(full) != 12 * 256 or len(late) < 8 * 256 or not full.endswith(late):
+        raise RuntimeError('decoder failed to recover at the next independent frame')
+    print(f'PASS Skydive midstream recovery: full={len(full)//256} late={len(late)//256} bytes={sum(map(len,stream))}')
+
+
 def run(stack, args):
+    if args.recovery_decoder and (not args.recovery_decoder.is_absolute() or not args.recovery_decoder.is_file()):
+        raise RuntimeError('explicit local decoder required')
     dll = ct.WinDLL(str(args.dll.resolve(strict=True)), winmode=0x900)
     common = [OUT, PTR, ct.c_int64, PTR, UINT, ct.POINTER(UINT), ct.POINTER(UINT), ct.POINTER(UINT), UINT, PTR]
     dll.sky_encode_v2.argtypes = common
@@ -139,10 +167,12 @@ def run(stack, args):
     frame = shared_frames(stack, *selected)
     for generation in range(2):
         try:
-            for index in range(3):
-                stamp = 1000000 + (generation * 3 + index) * 100
+            packets = []
+            for index in range(12 if args.recovery_decoder else 3):
+                stamp = 1000000 + (generation * 12 + index) * 125
+                force = (index > 0 and index % 4 == 0) if args.recovery_decoder else index == 2
                 with frame(index) as (texture, gray):
-                    if index == 2:
+                    if force:
                         force_hr = request(state) & 0xffffffff
                     hr, stage, n, w, h = call(texture, stamp)
                     if (args.allow_missing_hardware and args.luid is None and generation == index == 0
@@ -153,24 +183,28 @@ def run(stack, args):
                         raise RuntimeError(f'encode failed: stage={stage} HRESULT=0x{hr:08X}')
                     if (w, h) != (1280, 720) or not 5 <= n <= CAPACITY or set(luma) != {gray}:
                         raise RuntimeError('wrong dimensions, output length or stale keyed texture')
+                    packets.append(bytes(data[:n]))
                     units = {b[0] & 31 for b in re.split(rb'\x00\x00\x00?\x01', bytes(data[:n]))[1:] if b}
                     if not units.intersection({1, 5}) or index == 0 and not {5, 7, 8}.issubset(units):
                         raise RuntimeError('missing Annex-B slice or first IDR')
-                    if index == 2:
+                    if force:
                         print(f'keyframe request=0x{force_hr:08X} observed IDR={5 in units}')
                     print(f'encoder={generation + 1} frame={index + 1} {w}x{h} bytes={n} IDR={5 in units}')
                     if index == 2 and call(texture, stamp) != invalid:
                         raise RuntimeError('duplicate timestamp accepted')
+            if args.recovery_decoder:
+                decode_recovery(args.recovery_decoder, packets)
         finally:
             if state.value:
                 dll.sky_release(state)
                 state.value = None
-    print('PASS Skydive hardware H.264: keyed SRV 0x08, two devices, 2 x 3 frames, IDR, stale rejection, rebuild')
+    print('PASS Skydive hardware H.264: keyed SRV 0x08, two devices, IDR, stale rejection, rebuild')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('dll', type=Path)
+    parser.add_argument('--recovery-decoder', type=Path, help='absolute local ffmpeg path for optional synthetic mid-stream decoding')
     parser.add_argument('--luid', type=lambda v: int(v, 0))
     parser.add_argument('--allow-missing-hardware', action='store_true')
     with ExitStack() as stack:

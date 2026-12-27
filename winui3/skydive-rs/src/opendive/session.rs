@@ -1,4 +1,4 @@
-// Adapted from MARYCOMPLEX/OpenDive @ a5ab2084ee5e2ef029bcac5bb662a683be9431a6 (MIT)
+// Adapted from MARYCOMPLEX/OpenDive @ ce92d3455ad58a07003ce7226f57e3b81c0dd61d (MIT)
 // Copyright (c) 2026 MARYCOMPLEX. See third_party/opendive/{LICENSE,NOTICE}.
 //! src/core/session.rs: gather, exchange via the credential-owning host, wait
 //! for session.created, then multiplex RTC messages, typed steering and media.
@@ -57,6 +57,7 @@ enum Event {
     Commands,
     Inspect,
     TypedRefusal,
+    Finished,
 }
 fn classify(v: &Value, answer: &Value) -> Check<Event> {
     let id = answer["id"]
@@ -99,6 +100,10 @@ fn classify(v: &Value, answer: &Value) -> Check<Event> {
                 Ok(Event::Commands)
             }
         }
+        "session.closed" => Err(29),
+        "computer.task.incomplete" => Err(56),
+        "computer.task.finished" if v["error"].is_null() => Ok(Event::Finished),
+        "computer.speech.progress" if v["error"].is_null() => Ok(Event::Notice),
         "computer.inspect.started" => Ok(Event::Inspect),
         "computer.inspect.completed"
         | "telemetry.frame"
@@ -141,7 +146,7 @@ async fn wait_created(
     answer: &Value,
     flow: &mut Flow,
 ) -> Check<()> {
-    let until = tokio::time::Instant::now() + SECOND * 8;
+    let until = tokio::time::Instant::now() + SECOND * 12;
     loop {
         let (msg, _) = message(
             tokio::time::timeout_at(until, rx.recv())
@@ -151,7 +156,7 @@ async fn wait_created(
         flow.observe(&msg);
         match classify(&msg, answer)? {
             Event::Created => return Ok(()),
-            Event::Commands => return Err(27),
+            Event::Commands | Event::Finished => return Err(27),
             _ => continue,
         }
     }
@@ -185,6 +190,8 @@ struct Stream {
     group: u64,
     pending: VecDeque<executor::Pending>,
     probe: bool,
+    previews: HashSet<String>,
+    expired_drafts: HashSet<String>,
 }
 impl Stream {
     fn ingest(&mut self, msg: &Value, at: u64) -> Check<Option<Vec<u8>>> {
@@ -194,13 +201,22 @@ impl Stream {
             if at.saturating_sub(*start) < 5000 {
                 return true;
             }
+            self.previews.remove(id);
+            self.expired_drafts.insert(id.clone());
             self.acc.discard(id);
             self.used.insert(id.clone());
             false
         });
+        let replace = msg
+            .get("replace_queued")
+            .map_or(Some(false), Value::as_bool)
+            .ok_or(31u8)?;
+        if self.probe && replace {
+            return Err(50);
+        }
         let updates = msg["updates"]
             .as_array()
-            .filter(|u| !u.is_empty() && u.len() <= 64)
+            .filter(|u| (!u.is_empty() || replace) && u.len() <= 64)
             .ok_or(31u8)?;
         let seq = msg["batch_seq"]
             .as_u64()
@@ -223,7 +239,17 @@ impl Stream {
                 })
                 .ok_or(31u8)?;
             let op = u["op"].as_str().ok_or(31u8)?;
-            if op == "cancelled" && !self.open.contains_key(id) {
+            if self.probe
+                && (op == "cancel" || u.get("preview").is_some() || u.get("command_type").is_some())
+            {
+                return Err(31);
+            }
+            // A delayed cancel for an expired preview never cancels a running job.
+            // Keep its ID spent so a late ready cannot resurrect it.
+            if matches!(op, "cancelled" | "cancel") && self.expired_drafts.contains(id) {
+                continue;
+            }
+            if matches!(op, "cancelled" | "cancel") && !self.open.contains_key(id) {
                 return Err(50);
             }
             if self.used.contains(id) || self.used.len() >= 4096 {
@@ -232,37 +258,60 @@ impl Stream {
             let mut update = u.clone();
             let mut started = at;
             match op {
-                "cancelled" => {
+                "cancelled" | "cancel" => {
+                    self.previews.remove(id);
                     self.open.remove(id);
                     self.used.insert(id.to_owned());
                 }
                 "begin" => {
                     if u.get("command").is_none() {
-                        update["command"] = json!({});
+                        update["command"] = if let Some(preview) = u.get("preview") {
+                            self.previews.insert(id.into());
+                            preview.clone()
+                        } else if let Some(kind) = u.get("command_type") {
+                            json!({"type":kind.as_str().ok_or(31u8)?})
+                        } else {
+                            json!({})
+                        };
                     }
-                    if !update["command"].is_object()
+                    if let Some(ty) = u.get("command_type") {
+                        if !ty.is_string() || update["command"].get("type").is_some_and(|t| t != ty)
+                        {
+                            return Err(31);
+                        }
+                        update["command"]["type"] = ty.clone();
+                    }
+                    let bytes = update["command"].to_string().len();
+                    if bytes > 8192
+                        || !update["command"].is_object()
                         || self.open.len() >= 16
-                        || self.open.insert(id.into(), (at, 0)).is_some()
+                        || self.open.insert(id.into(), (at, bytes)).is_some()
                     {
                         return Err(31);
                     }
                 }
                 "delta" => {
                     let (start, n) = self.open.get_mut(id).ok_or(31u8)?;
-                    let field = u["field"]
-                        .as_str()
-                        .filter(|k| matches!(*k, "text" | "title" | "message"))
-                        .ok_or(31u8)?;
-                    if self
-                        .acc
-                        .draft(id)
-                        .and_then(|d| d.get(field))
-                        .is_some_and(|v| !v.is_string())
-                        || u.get("command").is_some()
-                    {
+                    let field = u["field"].as_str().ok_or(31u8)?;
+                    let draft = self.acc.draft(id).ok_or(31u8)?;
+                    let old = draft.get(field);
+                    let append = &u["append"];
+                    let text = matches!(field, "text" | "title" | "message")
+                        && append.is_string()
+                        && old.is_none_or(Value::is_string);
+                    let list = !self.probe
+                        && matches!(
+                            field,
+                            "points" | "path" | "strokes" | "lines" | "keys" | "modifiers"
+                        )
+                        && append
+                            .as_array()
+                            .is_some_and(|a| !a.is_empty() && a.len() <= 128)
+                        && old.is_none_or(Value::is_array);
+                    if !(text || list) || u.get("command").is_some() {
                         return Err(31);
                     }
-                    *n += u["append"].as_str().ok_or(31u8)?.len();
+                    *n += append.to_string().len();
                     if *n > 8192 || at.saturating_sub(*start) >= 5000 {
                         return Err(31);
                     }
@@ -270,10 +319,15 @@ impl Stream {
                 "ready" => {
                     if let Some((start, _)) = self.open.remove(id) {
                         started = start;
+                        let preview = self.previews.remove(id);
                         if let Some(final_body) = u.get("command") {
                             let draft =
                                 self.acc.draft(id).and_then(Value::as_object).ok_or(31u8)?;
-                            if draft.iter().any(|(k, v)| final_body.get(k) != Some(v)) {
+                            // A preview is not an authorization. Only a final ready body can
+                            // replace it, and cannot turn a displayed type into a different action.
+                            if draft.iter().any(|(k, v)| {
+                                (!preview || k == "type") && final_body.get(k) != Some(v)
+                            }) {
                                 return Err(31);
                             }
                         }
@@ -429,11 +483,22 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>) -> Check<()> {
                 };
                 match event {
                     Event::TypedRefusal=>emit(b'N',&[])?,
-                    Event::Notice=>{}, Event::Inspect=>inspect=true, Event::Created=>return Err(30),
-                    Event::Commands=>if let Some(batch)=stream.ingest(&msg,at)?{
-                        flow.ready=flow.ready.saturating_add(1);
-                        emit(b'D',&batch)?;
-                        if flow.ready==1 {snapshot(&mut flow)?;}
+                    Event::Notice=>{
+                        if (msg["type"]=="input.accepted" && flow.accepted==1) || (msg["type"]=="telemetry.frame" && flow.telemetry==1) {snapshot(&mut flow)?;}
+                    }, Event::Inspect=>inspect=true, Event::Created=>return Err(30),
+                    Event::Finished=>{
+                        if stream.probe {return Err(57);}
+                        if metrics {emit(b'Z',&at.to_le_bytes())?;}
+                    },
+                    Event::Commands=>{
+                        let through = stream.group;
+                        let batch = stream.ingest(&msg,at)?;
+                        if metrics && msg["replace_queued"] == true {emit(b'X', &through.to_le_bytes())?;}
+                        if let Some(batch) = batch {
+                            flow.ready=flow.ready.saturating_add(1);
+                            emit(b'D',&batch)?;
+                            if flow.ready==1 {snapshot(&mut flow)?;}
+                        }
                     },
                 }
             }
@@ -498,12 +563,78 @@ mod tests {
         assert_eq!(live(&json!({"type":"session.error"}), &a), Err(52));
     }
     #[test]
+    fn official_preview_deltas_cancel_and_replace_are_bounded() {
+        let mut s = Stream::default();
+        let event = |u: Value| json!({"batch_seq":1,"updates":[u]});
+        assert!(
+            s.ingest(
+                &event(json!({"op":"begin","command_id":"k","command_type":"computer.key"})),
+                1
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            s.ingest(
+                &event(json!({"op":"delta","command_id":"k","field":"keys","append":["7"]})),
+                2
+            )
+            .unwrap()
+            .is_none()
+        );
+        let ready = s
+            .ingest(&event(json!({"op":"ready","command_id":"k"})), 3)
+            .unwrap()
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(&ready).unwrap();
+        assert_eq!(parsed["items"][0]["at"], 1);
+        assert_eq!(parsed["items"][0]["cmd"]["keys"], json!(["7"]));
+        assert!(
+            s.ingest(
+                &event(json!({"op":"begin","command_id":"b","preview":{"type":"ink","text":"a"}})),
+                4
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            s.ingest(&event(json!({"op":"cancel","command_id":"b"})), 5)
+                .unwrap()
+                .is_none()
+        );
+        assert!(s.acc.draft("b").is_none());
+        assert!(
+            s.ingest(
+                &json!({"batch_seq":2,"replace_queued":true,"updates":[]}),
+                6
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(s.group, 1);
+        assert_eq!(
+            s.ingest(&json!({"batch_seq":3,"replace_queued":1,"updates":[]}), 7),
+            Err(31)
+        );
+        assert_eq!(
+            classify(&json!({"type":"session.closed"}), &json!({"id":"x"})),
+            Err(29)
+        );
+        assert_eq!(
+            classify(
+                &json!({"type":"computer.task.incomplete"}),
+                &json!({"id":"x"})
+            ),
+            Err(56)
+        );
+    }
+    #[test]
     fn upstream_bootstrap_contract() {
         let request = signaling::build_bootstrap_payload("", "offer", "sd-fast", "low");
         assert_eq!(request["session"]["input"], json!([]));
         assert_eq!(
             request["session"]["computer"],
-            json!({"platform":"windows","inspect":true,"reasoning_effort":"low","command_extensions":["confirm"],"previews":["label_text"],"keyboard":{"keys":["alt","backspace","ctrl","delete","down","end","enter","escape","home","left","pagedown","pageup","right","shift","space","tab","up","win"]},"drawing":{"supported":["canvas","ink"]},"timing":{"sleep_mode":"elapsed_credit","client_monotonic":true,"client_action_freshness":true}})
+            json!({"platform":"windows","inspect":true,"reasoning_effort":"low","command_extensions":["confirm","annotations.clear"],"previews":["label_text","ink"],"keyboard":{"keys":["alt","backspace","ctrl","delete","down","end","enter","escape","home","left","pagedown","pageup","right","shift","space","tab","up","win"]},"drawing":{"supported":["canvas","ink","box","fill","rect","line","platter","circle","arc","polyline","label"]},"timing":{"sleep_mode":"elapsed_credit","client_monotonic":true,"client_action_freshness":true}})
         );
         assert_eq!(
             request["transport"],
@@ -602,6 +733,22 @@ mod tests {
         let mut s = Stream::default();
         s.ingest(&begin, 1).unwrap();
         assert_eq!(s.ingest(&json!({"batch_seq":1,"updates":[{"op":"ready","command_id":"d","command":{"type":"click"}}]}),2),Err(31));
+    }
+    #[test]
+    fn expired_inspect_cancel_does_not_stop_or_rearm() {
+        let mut s = Stream::default();
+        let msg = |op: &str| json!({"batch_seq":1,"updates":[{"op":op,"command_id":"old","command":{"type":"inspect"}}]});
+        assert!(s.ingest(&msg("begin"), 1).unwrap().is_none());
+        assert!(s.ingest(&msg("cancelled"), 5001).unwrap().is_none());
+        assert!(s.ingest(&msg("cancel"), 5002).unwrap().is_none());
+        assert_eq!(s.ingest(&msg("ready"), 5003), Err(31));
+        assert_eq!(
+            classify(
+                &json!({"type":"computer.task.finished"}),
+                &json!({"id":"ok"})
+            ),
+            Ok(Event::Finished)
+        );
     }
     #[test]
     fn expired_drafts_free_capacity_without_rearming_old_ids() {

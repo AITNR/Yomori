@@ -14,7 +14,7 @@ impl SamplePacer {
         let period = Duration::from_millis(if self.missed {
             1100
         } else if urgent {
-            185
+            125
         } else {
             950
         });
@@ -22,7 +22,7 @@ impl SamplePacer {
             .map_or(Duration::ZERO, |t| {
                 period.saturating_sub(now.saturating_duration_since(t))
             })
-            .max(Duration::from_millis(if urgent { 65 } else { 160 }))
+            .max(Duration::from_millis(if urgent { 8 } else { 160 }))
     }
     fn begin(&mut self, now: Instant) {
         self.last = Some(now);
@@ -168,7 +168,7 @@ impl LiveFrames {
             check()?;
             self.pacer.begin(Instant::now());
             let floor = self.floor(ticks()?, true, after);
-            let mut one = create()?;
+            let mut one = src.fresh_sample()?;
             if one.luid() != src.luid() {
                 return Err("SKY_MONITOR_ADAPTER".into());
             }
@@ -292,11 +292,12 @@ mod tests {
         assert_eq!(live.pacer.wait(t, true), Duration::from_millis(1100));
         live.pacer.missed = false;
         assert_eq!(live.pacer.wait(t, false), Duration::from_millis(950));
-        assert_eq!(live.pacer.wait(t, true), Duration::from_millis(185));
+        assert_eq!(live.pacer.wait(t, true), Duration::from_millis(125));
         assert_eq!(
             live.pacer.wait(t + Duration::from_secs(2), true),
-            Duration::from_millis(65)
+            Duration::from_millis(8)
         );
+        assert_eq!(live.pacer.wait(t + Duration::from_millis(100), true), Duration::from_millis(25));
         live.confirmed(300);
         assert_eq!(live.floor(400, true, 350), 400);
         assert_eq!(live.floor(400, true, 500), 500);

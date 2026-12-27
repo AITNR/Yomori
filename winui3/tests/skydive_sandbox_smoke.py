@@ -48,7 +48,9 @@ def check(native, peer, voice, runtime=None):
             request = json.loads(read_exact(parent_read, length))
             sdp = request['transport']['sdp'].lower()
             computer = request['session']['computer']
-            if not (request['session']['input'] == [] and computer['inspect'] and computer['command_extensions'] == ['confirm']
+            if not (request['session']['input'] == [] and computer['inspect'] and computer['command_extensions'] == ['confirm', 'annotations.clear']
+                    and computer['previews'] == ['label_text', 'ink']
+                    and computer['drawing']['supported'] == ['canvas','ink','box','fill','rect','line','platter','circle','arc','polyline','label']
                     and 'm=application' in sdp and 'h264/90000' in sdp and 'opus/48000/2' in sdp): return
             # No service, devices or remote description: EOF runs the native peer destructor.
             valid.append(('offer', 0))

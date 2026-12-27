@@ -65,7 +65,7 @@ internal sealed class SkyRunControl(string? deviceId)
     private long _micRequested, _previousVideo;
     private long _boostUntil;
     private bool _initialConsidered;
-    private string? _initialId;
+    internal Action? InitialSubmitted { get; set; }
     internal Func<bool>? InitialDraftCurrent { get; set; }
     internal Func<bool>? QueuedDraftCurrent { get; set; }
     internal string? Progress { get; private set; }
@@ -76,17 +76,17 @@ internal sealed class SkyRunControl(string? deviceId)
         Changed?.Invoke();
     }
     internal void BoostFrames() => _boostUntil = Environment.TickCount64 + 2500;
-    internal bool QueueInitial(string text)
+    // The first local message belongs exclusively to the bootstrap. Never enqueue it
+    // as typed input, including after reconnecting a paused session.
+    internal bool BeginInitial(string text)
     {
-        if (_initialConsidered || !LocalConsole || !MediaReady || !Connected || string.IsNullOrWhiteSpace(text)) return false;
+        if (!LocalConsole || _initialConsidered || text.Length is 0 or > 800 || text.Any(char.IsControl) ||
+            string.IsNullOrWhiteSpace(text) || InitialDraftCurrent?.Invoke() != true) return false;
         _initialConsidered = true;
-        if (InitialDraftCurrent?.Invoke() != true || !SubmitLocal(text)) return false;
-        _initialId = _queued?.Id;
         return true;
     }
     internal bool MayWrite(string id) => _sending == id && Connected && MediaReady && !Paused && !WaitingForFrame && !ClosingRound &&
-        (!LocalConsole || QueuedDraftCurrent?.Invoke() != false) &&
-        (id != _initialId || InitialDraftCurrent?.Invoke() == true);
+        (!LocalConsole || QueuedDraftCurrent?.Invoke() != false);
     internal void Unsent(string id)
     {
         if (_sending != id) return;

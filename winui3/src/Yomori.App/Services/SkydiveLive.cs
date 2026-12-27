@@ -60,11 +60,13 @@ internal static class SkydiveLive
             47 => "服务报告额度或速率限制。", 48 => "服务未接受当前专用登录。",
             49 => "实时服务报告内部错误。", 50 => "服务撤回了操作或请求停止。",
             51 => "运行中收到未分类的服务错误，已停止。", 52 => "实时会话报告错误，已停止。",
+            57 => "服务已结束专用测试，未确认的步骤不计为成功。",
+            56 => "服务报告任务未完成，已停止，不会重放操作。",
             55 => "关键帧缺少解码所需参数，未继续发送。",
             53 => "服务返回的动作组包含错误，未执行该组。", 54 => "服务更新会话时报告错误。",
             _ => "实时组件通信异常，已停止本轮。"
         };
-        return new CodexFailure($"收发阶段 {code:D2}：{reason}", code == 50 ? CodexIssue.Cancelled : CodexIssue.Signaling);
+        return new CodexFailure($"收发阶段 {code:D2}：{reason}", code == 50 ? CodexIssue.Cancelled : code is 56 or 57 ? CodexIssue.Interrupted : CodexIssue.Signaling);
     }
 
     internal static FileStream Verified(string name, string key)
@@ -130,6 +132,7 @@ internal static class SkydiveLive
             bool voice = drive?.Control.VoiceAllowed == true;
             bool console = drive?.Control.LocalConsole == true;
             bool metrics = drive?.Bound != null;
+            long firstAcceptance = -1, firstCommand = -1, firstTelemetry = -1;
             var flow = new SkyFlow();
             int receivedGroups = 0, deliveredGroups = 0, rejectedGroups = 0;
             int textWrites = 0, batchesCompleted = 0, stepsConfirmed = 0;
@@ -186,16 +189,17 @@ internal static class SkydiveLive
                     int n = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(1));
                     if (kind switch { 'O' => n is < 1 or > 262144, 'D' => n is < 1 or > 65536, 'E' => n != 1,
                         'T' => !metrics || n != SkyFlow.Bytes,
-                        'i' => !metrics || n != 8,
+                        'i' or 'X' or 'Z' => !metrics || n != 8,
                         'R' or 'B' or 'F' or 'f' or 'J' or 'm' or 'x' or 'q' or 'N' => n != 0, _ => true }) throw new InvalidDataException();
                     var data = new byte[n];
                     read.ReadExactly(data);
                     token.ThrowIfCancellationRequested();
-                    if (kind == 'E') throw PeerFailure(data[0] is >= 1 and <= 55 ? data[0] : 0);
+                    if (kind == 'E') throw PeerFailure(data[0] is >= 1 and <= 57 ? data[0] : 0);
                     return (kind, data);
                 }, token);
-                // Local drafts use only the typed route after a real video receipt.
-                string? task = drive == null || console || string.IsNullOrWhiteSpace(drive.TaskText) ? null : drive.TaskText;
+                string? task = drive == null || string.IsNullOrWhiteSpace(drive.TaskText) ? null : drive.TaskText;
+                if (console && task != null && !drive!.Control.BeginInitial(task))
+                    throw new CodexFailure("草稿已变化或内容无效，未提交任务。请核对后重新开始。", CodexIssue.RequestRefused);
                 if (drive?.Input != null)
                     task = (task ?? "等待用户语音指令。") + "\n仅限配套测试窗。每步先用 label 的 text 返回当前六位画面码，再按提示执行一次右键盘方向键、中央左击或下滚一格，等新画面。";
                 status("正在生成实时连接请求…");
@@ -231,6 +235,8 @@ internal static class SkydiveLive
                     void CheckBeforeSend()
                     {
                         check();
+                        if (console && task != null && drive!.Control.InitialDraftCurrent?.Invoke() != true)
+                            throw new CodexFailure("连接前草稿已变化，未提交旧任务。", CodexIssue.RequestRefused);
                         if (drive?.Bound != null && !drive.Capture.FreshPreview) throw SkyFramePolicy.Failure(CodexIssue.BeforeSignal);
                     }
                     var answer = await backend.ExchangeNativeAsync(engine, offer.Body, task, token, CheckBeforeSend);
@@ -241,6 +247,7 @@ internal static class SkydiveLive
                     deadline.CancelAfter(TimeSpan.FromSeconds(48));
                     if ((await Receive()).Kind != 'R') throw new CodexFailure("实时会话不匹配，已停止。", CodexIssue.Signaling);
                 }
+                long bootstrapAt = Environment.TickCount64;
                 var handshake = Handshake();
                 try
                 {
@@ -275,6 +282,12 @@ internal static class SkydiveLive
                 var capture = drive.Capture;
                 status("会话已创建，正在核验首帧…");
                 var round = new SkyConsoleRound(() => Environment.TickCount64);
+                if (console && task != null)
+                {
+                    drive.Control.InitialSubmitted?.Invoke();
+                    round.Start();
+                    round.Published(true, bootstrapAt);
+                }
                 var commands = new SkydiveCommands();
                 var receipts = Channel.CreateBounded<char>(1);
                 var videoReceipts = Channel.CreateBounded<char>(1);
@@ -283,6 +296,10 @@ internal static class SkydiveLive
                 int closing = 0;
                 int textRefused = 0;
                 long submittedAt = 0, submittedHighWater = -1;
+                long replacedThrough = 0, finishedAt = 0;
+                int acceptanceFloor = 0;
+                long segmentStart = Environment.TickCount64;
+                bool Replaced(SkyCommandGroup group) => group.Number <= Volatile.Read(ref replacedThrough);
                 bool externalText = !console && !string.IsNullOrWhiteSpace(drive.TaskText);
                 async Task FinishPeer()
                 {
@@ -310,6 +327,24 @@ internal static class SkydiveLive
                             if (message.Kind == 'T')
                             {
                                 if (!flow.Accept(message.Body)) throw SkydiveCommands.Invalid();
+                                var totals = flow.Latest!;
+                                long sinceStart = Environment.TickCount64 - segmentStart;
+                                if (totals[13] > 0) Interlocked.CompareExchange(ref firstAcceptance, sinceStart, -1);
+                                if (totals[14] > 0) Interlocked.CompareExchange(ref firstTelemetry, sinceStart, -1);
+                                if (totals[15] > 0) Interlocked.CompareExchange(ref firstCommand, sinceStart, -1);
+                                continue;
+                            }
+                            if (message.Kind == 'X')
+                            {
+                                long through = BinaryPrimitives.ReadInt64LittleEndian(message.Body);
+                                if (through != Volatile.Read(ref receivedGroups) || through < Volatile.Read(ref replacedThrough))
+                                    throw SkydiveCommands.Invalid();
+                                Volatile.Write(ref replacedThrough, through);
+                                continue;
+                            }
+                            if (message.Kind == 'Z')
+                            {
+                                Interlocked.Exchange(ref finishedAt, SkydiveCommands.SubmissionTime(BinaryPrimitives.ReadUInt64LittleEndian(message.Body)));
                                 continue;
                             }
                             if (message.Kind == 'D')
@@ -354,7 +389,7 @@ internal static class SkydiveLive
                 });
                 long lastVideo = 0;
                 long firstVideoAt = long.MaxValue;
-                long lastInstruction = 0;
+                long lastInstruction = task == null ? 0 : bootstrapAt;
                 long retiredBatch = -1;
                 void RetireEarlierCommands()
                 {
@@ -372,7 +407,8 @@ internal static class SkydiveLive
                     if (receipt == 'm') drive.Control.Voice.MarkSent(pcm);
                 }
                 var keyframes = new SkyKeyframes();
-                long lastForce = -1000;
+                long firstCapture = 0, lastCapture = 0, lastPush = 0;
+                int maxInterval = 0, activeFrames = 0;
                 int forceAttempts = 0, forceFailures = 0;
                 async Task<bool> Commit(char kind, byte[] payload, char expected, string? instructionId = null, long requestVersion = 0)
                 {
@@ -381,7 +417,7 @@ internal static class SkydiveLive
                     token.ThrowIfCancellationRequested();
                     if (!await Send(kind, payload, instructionId: instructionId)) return false;
                     char ack = await (kind == 'V' ? videoReceipts : receipts).Reader.ReadAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(3), token);
-                    if (kind == 'V' && ack is 'f' or 'F' or 'J') keyframes.Observed(ack, requestVersion);
+                    if (kind == 'V' && ack is 'f' or 'F' or 'J') keyframes.Observed(ack, requestVersion, Environment.TickCount64);
                     else if (ack != expected) throw SkydiveCommands.Invalid();
                     check();
                     if (kind == 'K') deliveredGroups++;
@@ -416,13 +452,14 @@ internal static class SkydiveLive
                         bool safe = drive.Bound?.CanSample == true;
                         if (!safe) reopen = false;
                         bool adaptive = safe && !reopen;
-                        requestNow = keyframes.Pending && started - lastForce >= 500;
+                        bool active = drive.Bound != null && (console ? round.Active && !round.Expired : externalText);
+                        requestNow = keyframes.Due(started, active);
                         long requestVersion = keyframes.Version;
-                        bool urgent = adaptive && (requestNow || sample!.Urgent || count < 2 || drive.Control.WantFastFrame());
+                        bool urgent = adaptive && (active || keyframes.Pending || sample!.Urgent || count < 2 || drive.Control.WantFastFrame());
                         var received = await Task.Run(() => capture.ReadVideoAsync(slot, EncodeTexture, reopen, stage, token, adaptive, urgent), token);
                         if (forceResult.HasValue)
                         {
-                            lastForce = Environment.TickCount64;
+                            keyframes.Attempted(started);
                             forceAttempts++;
                             if (forceResult.Value != 0 && ++forceFailures == 1)
                                 FailureLog.Write("sky.keyframe-unavailable", correlation: drive.StopTrace.Id, code: forceResult.Value,
@@ -467,6 +504,11 @@ internal static class SkydiveLive
                         lastVideo = Environment.TickCount64;
                         if (firstVideoAt == long.MaxValue) firstVideoAt = lastVideo;
                         frames.Published(lastVideo, capture.Sampled);
+                        if (firstCapture == 0) firstCapture = stamp;
+                        if (lastCapture != 0) maxInterval = Math.Max(maxInterval, (int)Math.Min(int.MaxValue, stamp - lastCapture));
+                        lastCapture = stamp;
+                        lastPush = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                        if (active) activeFrames++;
                         bool restored = drive.Control.WaitingForFrame;
                         drive.Control.PublishedVideo(capture.Sampled, lastVideo);
                         if (restored) status("已恢复实时画面，麦克风保持关闭。");
@@ -474,8 +516,11 @@ internal static class SkydiveLive
                         {
                             phase = 5;
                             drive.Control.Ready();
-                            if (console && !string.IsNullOrWhiteSpace(drive.TaskText) && !drive.Control.QueueInitial(drive.TaskText))
-                                drive.Control.Hint("草稿或授权已变化，未发送初始指令。", false);
+                            if (task != null && drive.Bound != null)
+                            {
+                                drive.Control.BoostFrames();
+                                drive.Control.ShowProgress("等待回应");
+                            }
                             if (voice)
                             {
                                 var captureMic = Export<SkydiveMicrophone.Capture>("sky_capture_mic_v2");
@@ -485,7 +530,7 @@ internal static class SkydiveLive
                         if (++count == 1 || count % 10 == 0)
                             status($"实时视频 {width}×{height} · 写入 {count} 帧 · 已收到 {drive.Confirmed} 步回执");
                         sample?.Dispose(); // let a queued dispatch revalidate before the next read
-                        long delay = 100 - (Environment.TickCount64 - started);
+                        long delay = (drive.Bound == null ? 100 : 125) - (Environment.TickCount64 - started);
                         if (delay > 0) await Task.Delay((int)delay, token);
                     }
                     async Task VideoLoop()
@@ -509,6 +554,14 @@ internal static class SkydiveLive
                         }
                         finally
                         {
+                            FailureLog.Write("sky.first-video", correlation: drive.StopTrace.Id, code: count > 0 ? 1 : 0,
+                                elapsedMs: count > 0 ? firstVideoAt - segmentStart : null, localOnly: true, level: FailureLog.Level.Info);
+                            FailureLog.Write("sky.idr-gap", correlation: drive.StopTrace.Id, code: keyframes.Actual,
+                                elapsedMs: keyframes.MaxGapMs, localOnly: true, level: FailureLog.Level.Info);
+                            FailureLog.Write("sky.video-size", correlation: drive.StopTrace.Id, code: width,
+                                observations: height, localOnly: true, level: FailureLog.Level.Info);
+                            FailureLog.Write("sky.video-pace", correlation: drive.StopTrace.Id, code: activeFrames,
+                                observations: maxInterval, elapsedMs: lastCapture - firstCapture, localOnly: true, level: FailureLog.Level.Info);
                             FailureLog.Write("sky.keyframe-requests", correlation: drive.StopTrace.Id, code: forceAttempts,
                                 observations: forceFailures, localOnly: true, level: FailureLog.Level.Info);
                             FailureLog.Write("sky.frame-count", correlation: drive.StopTrace.Id, code: frames.Continuous,
@@ -523,6 +576,32 @@ internal static class SkydiveLive
                         frames = new SkyFramePolicy(Environment.TickCount64);
                         deadline.CancelAfter(TimeSpan.FromSeconds(5));
                         videoPump = VideoLoop();
+                    }
+                    async Task InspectAsync(SkyCommandGroup group)
+                    {
+                        var start = Environment.TickCount64;
+                        var watch = new SkyInspect(start, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), count);
+                        var binding = capture.ConfirmedBinding;
+                        keyframes.Request();
+                        drive.Control.BoostFrames();
+                        while (true)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            check();
+                            if (Replaced(group) || drive.Control.HasInstruction || drive.Control.WaitingForFrame ||
+                                group.Superseded(lastInstruction, retiredBatch) || Volatile.Read(ref finishedAt) > lastInstruction ||
+                                capture.ConfirmedBinding != binding) throw new SkyRefusal(SkyDeny.Superseded, 12);
+                            long now = Environment.TickCount64;
+                            long utc = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                            if (watch.Fresh(now, count, lastCapture, lastPush) && SkyInspect.ValidReceipt(utc, lastCapture, lastPush))
+                            {
+                                group.Inspected(now, utc, count, lastCapture,
+                                    lastPush, width, height, (int)(now - start));
+                                return;
+                            }
+                            if (watch.Expired(now)) throw new SkyRefusal(SkyDeny.Stale, 13);
+                            await Task.Delay(15, token);
+                        }
                     }
                     async Task EndRound()
                     {
@@ -542,11 +621,19 @@ internal static class SkydiveLive
                         check();
                         if (drive.Bound == null) deadline.CancelAfter(TimeSpan.FromSeconds(5));
                         if (console && round.Expired) await EndRound();
+                        if (drive.Control.Progress == "等待回应" && flow.Accepted > acceptanceFloor && flow.AppendCount == textWrites)
+                            drive.Control.ShowProgress("有采纳·待操作");
                         if (Interlocked.Exchange(ref textRefused, 0) != 0)
                         {
                             if (!console) throw PeerFailure(45);
                             await EndRound();
                             drive.Control.Hint("服务未接受文字，请检查后重新输入。", false);
+                        }
+                        long terminal = Interlocked.Exchange(ref finishedAt, 0);
+                        if (terminal > lastInstruction && drive.Bound != null)
+                        {
+                            if (console && round.Active) await EndRound();
+                            else if (!console) { await FinishPeer(); return; }
                         }
                         if (drive.Bound != null && drive.Control.TakeInstruction() is { } instruction)
                         {
@@ -563,6 +650,7 @@ internal static class SkydiveLive
                             {
                                 type = "input.text.append", event_id = "evt_" + instruction.Id, source = "typed", text = instruction.Text
                             });
+                            acceptanceFloor = flow.Accepted;
                             if (!await Commit('I', payload, 'i', instruction.Id))
                             {
                                 drive.Control.Unsent(instruction.Id);
@@ -598,6 +686,14 @@ internal static class SkydiveLive
                         if (console && round.Expired) { await EndRound(); continue; }
                         // Command scheduling is independent of video. Only the paired probe shares its frame reader.
                         if (pending == null && ready.Reader.TryRead(out var next)) pending = next;
+                        if (pending is { } replaced && Replaced(replaced))
+                        {
+                            if (drive.Bound != null) await drive.Bound.ReleaseAsync(token);
+                            replaced.ReplaceQueued();
+                            await Commit('K', replaced.TakeReceipt(), 'B');
+                            pending = null;
+                            continue;
+                        }
                         // Wake a superseded wait immediately: never age fresh input behind a cancelled timer.
                         if (pending is { } batch && (batch.Due(Environment.TickCount64) || batch.Superseded(lastInstruction, retiredBatch)))
                         {
@@ -607,7 +703,7 @@ internal static class SkydiveLive
                             var command = batch.Next;
                             bool finish = command.Kind is "task.finish" or "done";
                             static long UnixNow() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                            bool Authorized(long received) => received >= firstVideoAt && received > lastInstruction &&
+                            bool Authorized(long received) => !Replaced(batch) && Volatile.Read(ref finishedAt) <= lastInstruction && received >= firstVideoAt && received > lastInstruction &&
                                 drive.Control.MediaReady && !drive.Control.WaitingForFrame && !drive.Control.HasInstruction && (console ? round.Allows(received) : externalText);
                             if (drive.Bound is { } executor)
                             {
@@ -615,7 +711,11 @@ internal static class SkydiveLive
                                 {
                                     if (batch.Superseded(lastInstruction, retiredBatch) || drive.Control.HasInstruction)
                                         throw new SkyRefusal(SkyDeny.Superseded, drive.Control.HasInstruction ? 1 : batch.RetiredBy(retiredBatch) ? 2 : 3);
-                                    if (!batch.HandleNotice(Environment.TickCount64, UnixNow(), text => drive.Control.Hint(text),
+                                    if (command.Kind == "inspect")
+                                    {
+                                        await InspectAsync(batch);
+                                    }
+                                    else if (!batch.HandleNotice(Environment.TickCount64, UnixNow(), text => drive.Control.Hint(text),
                                         keyframes.Request))
                                     {
                                         if (!Authorized(command.Received)) throw new SkyRefusal(SkyDeny.Superseded,
@@ -656,7 +756,8 @@ internal static class SkydiveLive
                                     FailureLog.Write("sky.command-policy", code: (int)refusal.Reason, level: FailureLog.Level.Info, localOnly: true);
                                     if (refusal.Detail != 0) FailureLog.Write("sky.command-fence", correlation: drive.StopTrace.Id,
                                         code: refusal.Detail, level: FailureLog.Level.Info, localOnly: true);
-                                    batch.Deny(refusal.Reason);
+                                    if (Replaced(batch)) batch.ReplaceQueued();
+                                    else batch.Deny(refusal.Reason);
                                     rejectedGroups++;
                                     drive.Control.Hint(refusal.Reason switch
                                     {
@@ -769,6 +870,14 @@ internal static class SkydiveLive
                         FailureLog.Write("sky.host-actions", correlation: drive.StopTrace.Id, code: executor.Dispatched,
                             observations: executor.ReleasedReports, localOnly: true, level: FailureLog.Level.Info);
                     }
+                    void First(string name, long elapsed)
+                    {
+                        if (elapsed >= 0) FailureLog.Write(name, correlation: drive.StopTrace.Id, elapsedMs: elapsed,
+                            localOnly: true, level: FailureLog.Level.Info);
+                    }
+                    First("sky.first-accepted", Interlocked.Read(ref firstAcceptance));
+                    First("sky.first-telemetry", Interlocked.Read(ref firstTelemetry));
+                    First("sky.first-commands", Interlocked.Read(ref firstCommand));
                     flow.Report(drive.StopTrace.Id);
                     FailureLog.Write("sky.host-groups", correlation: drive.StopTrace.Id, code: Volatile.Read(ref receivedGroups),
                         observations: deliveredGroups, level: FailureLog.Level.Info, localOnly: true);

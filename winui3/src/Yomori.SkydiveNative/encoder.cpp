@@ -70,7 +70,7 @@ struct Encoder {
         check(t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
         check(t->SetGUID(MF_MT_SUBTYPE, compressed ? MFVideoFormat_H264 : MFVideoFormat_NV12));
         check(MFSetAttributeSize(t.Get(), MF_MT_FRAME_SIZE, width, height));
-        check(MFSetAttributeRatio(t.Get(), MF_MT_FRAME_RATE, 10, 1));
+        check(MFSetAttributeRatio(t.Get(), MF_MT_FRAME_RATE, 8, 1));
         check(MFSetAttributeRatio(t.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1));
         check(t->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive));
         if (compressed) {
@@ -100,7 +100,7 @@ struct Encoder {
         config.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
         config.InputWidth = d.Width; config.InputHeight = d.Height;
         config.OutputWidth = width; config.OutputHeight = height;
-        config.InputFrameRate = config.OutputFrameRate = {10, 1};
+        config.InputFrameRate = config.OutputFrameRate = {8, 1};
         config.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
         check(video->CreateVideoProcessorEnumerator(&config, &formats));
         check(video->CreateVideoProcessor(formats.Get(), 0, &processor));
@@ -239,7 +239,7 @@ struct Encoder {
         check(MFCreateSample(&sample)); check(sample->AddBuffer(surface.Get()));
         auto time = (stamp - origin) * 10000;
         check(sample->SetSampleTime(time));
-        check(sample->SetSampleDuration(previous ? (stamp - previous) * 10000 : 1000000));
+        check(sample->SetSampleDuration(previous ? (stamp - previous) * 10000 : 1250000));
         previous = stamp;
         wait(false);
         check(mft->ProcessInput(0, sample.Get(), 0));

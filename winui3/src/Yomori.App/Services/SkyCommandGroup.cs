@@ -38,12 +38,22 @@ internal sealed class SkyCommandGroup(long group, long seq, List<Ready> commands
         _results.Add(new { id = Next.Id, s = state, t = state == "succeeded" ? unixMs + 2208988800000L : 0L });
     }
     private void SkipRest() { while (!Complete) Add("skipped", 0); }
+    internal void ReplaceQueued() => SkipRest();
     internal void Deny(SkyDeny reason)
     {
         int category = Category(Next.Kind);
         FailureLog.Write("sky.command-refused", code: category * 100 + (int)reason, localOnly: true, level: FailureLog.Level.Warning);
         if (reason == SkyDeny.Unsupported) Add("skipped", 0);
         else { Add(reason == SkyDeny.Superseded ? "interrupted" : "failed", 0); SkipRest(); }
+    }
+    internal void Inspected(long now, long unixMs, long sequence, long captureMs, long pushMs, int width, int height, int waited)
+    {
+        if (Next.Kind != "inspect" || sequence <= 0 || !SkyInspect.ValidReceipt(unixMs, captureMs, pushMs) ||
+            width is < 64 or > 1280 || height is < 64 or > 1280 || waited is < 0 or > 2000) throw SkydiveCommands.Invalid();
+        _results.Add(new { id = Next.Id, s = "succeeded", t = unixMs + 2208988800000L,
+            frame = new long[] { sequence, captureMs + 2208988800000L, pushMs + 2208988800000L, width, height, waited } });
+        _waiting = false;
+        _until = now + 55;
     }
     internal void Succeed(long now, long unixMs, int span = 1, bool end = false)
     {

@@ -1,4 +1,4 @@
-// MARYCOMPLEX/OpenDive @ a5ab2084ee5e2ef029bcac5bb662a683be9431a6 (MIT)
+// MARYCOMPLEX/OpenDive @ ce92d3455ad58a07003ce7226f57e3b81c0dd61d (MIT)
 // Copyright (c) 2026 MARYCOMPLEX. See third_party/opendive/{LICENSE,NOTICE}.
 //! Skydive `computer.commands` streaming protocol accumulator & NTP result builder.
 
@@ -100,30 +100,36 @@ impl CommandAccumulator {
             };
             match op {
                 "begin" => {
-                    if let Some(cmd) = u.get("command") {
+                    if let Some(cmd) = u.get("command").or_else(|| u.get("preview")) {
                         self.drafts.insert(cid, cmd.clone());
+                    } else if let Some(kind) = u.get("command_type").and_then(Value::as_str) {
+                        self.drafts.insert(cid, json!({"type":kind}));
                     }
                 }
                 "delta" => {
                     if let Some(draft) = self.drafts.get_mut(&cid) {
-                        if let (Some(field), Some(append)) = (
-                            u.get("field").and_then(|v| v.as_str()),
-                            u.get("append").and_then(|v| v.as_str()),
+                        if let (Some(field), Some(append), Some(obj)) = (
+                            u.get("field").and_then(Value::as_str),
+                            u.get("append"),
+                            draft.as_object_mut(),
                         ) {
-                            if let Some(obj) = draft.as_object_mut() {
-                                let entry = obj
-                                    .entry(field.to_string())
-                                    .or_insert_with(|| Value::String(String::new()));
-                                if let Some(s) = entry.as_str() {
-                                    let mut merged = s.to_string();
-                                    merged.push_str(append);
-                                    *entry = Value::String(merged);
+                            if let Some(s) = append.as_str() {
+                                if let Value::String(text) =
+                                    obj.entry(field).or_insert_with(|| json!(""))
+                                {
+                                    text.push_str(s);
+                                }
+                            } else if let Some(items) = append.as_array() {
+                                if let Value::Array(dest) =
+                                    obj.entry(field).or_insert_with(|| json!([]))
+                                {
+                                    dest.extend(items.iter().cloned());
                                 }
                             }
                         }
                     }
                 }
-                "cancelled" => {
+                "cancelled" | "cancel" => {
                     self.drafts.remove(&cid);
                 }
                 "ready" => {

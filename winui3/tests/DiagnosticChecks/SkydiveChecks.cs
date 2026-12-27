@@ -384,25 +384,44 @@ internal static class SkydiveChecks
             using var segment = new CancellationTokenSource();
             var control = new SkyRunControl(null) { LocalConsole = true, InitialDraftCurrent = () => current,
                 InstructionStatus = (_, state) => states.Add(state) };
-            control.Attach(segment); control.FrameReady(); control.Ready();
-            Require(control.QueueInitial(Sentinel) && !control.QueueInitial(Sentinel));
-            var item = control.TakeInstruction()!.Value;
+            control.Attach(segment);
             current = !edit;
+            Require(control.BeginInitial(Sentinel) == !edit && !control.BeginInitial(Sentinel));
+            Require(control.TakeInstruction() == null && states.Count == 0);
+            control.FrameReady(); control.Ready();
+            Require(!control.Sending && control.TakeInstruction() == null);
+            control.QueuedDraftCurrent = () => current;
+            Require(control.SubmitLocal("manual"));
+            var item = control.TakeInstruction()!.Value;
             Require(control.MayWrite(item.Id) == !edit && !control.MayWrite("other"));
             if (edit) control.Unsent(item.Id); else control.Sent(item.Id);
             Require(states.SequenceEqual(new[] { "queued", edit ? "discarded" : "sent" }));
-            control.QueuedDraftCurrent = () => false;
-            Require(control.SubmitLocal("manual"));
-            var manual = control.TakeInstruction()!.Value;
-            Require(!control.MayWrite(manual.Id));
-            control.Unsent(manual.Id);
-            Require(states[^1] == "discarded");
-            Require(!control.QueueInitial(Sentinel) && !control.MayWrite(item.Id));
+            Require(!control.MayWrite(item.Id));
             control.ShowProgress("waiting"); control.Pause();
-            Require(control.Progress == null && control.TakeInstruction() == null && !control.QueueInitial(Sentinel));
+            Require(control.Progress == null && control.TakeInstruction() == null && !control.BeginInitial(Sentinel));
         }
         var external = new SkyRunControl(null) { LocalConsole = false, InitialDraftCurrent = () => true };
-        Require(!external.QueueInitial(Sentinel));
+        Require(!external.BeginInitial(Sentinel));
+        var schedule = new SkyKeyframes();
+        schedule.Observed('J', 0, 100);
+        Require(!schedule.Due(599, true) && schedule.Due(600, true) && !schedule.Due(600, false));
+        schedule.Attempted(600); schedule.Observed('f', 0, 625);
+        Require(!schedule.Due(1099, true) && schedule.Due(1100, true));
+        schedule.Observed('J', 0, 1125);
+        Require(schedule.Actual == 2 && schedule.MaxGapMs == 1025);
+        var inspect = new SkyInspect(10, 1000, 5);
+        Require(SkyInspect.ValidReceipt(3588, 1088, 1115) && !SkyInspect.ValidReceipt(3589, 1088, 1115));
+        Require(!SkyInspect.ValidReceipt(1100, 1088, 1115) && !SkyInspect.ValidReceipt(1100, 1088, 1087));
+        Require(!inspect.Fresh(130, 5, 1110, 1120) && !inspect.Fresh(130, 6, 1087, 1120));
+        Require(inspect.Fresh(130, 6, 1088, 1120) && !inspect.Fresh(1511, 7, 1100, 1300) && inspect.Expired(1511));
+        var command = new SkydiveCommands.Ready("one", new JsonObject { ["type"] = "inspect" }, 99);
+        var skipped = new SkyCommandGroup(1, 4, [command, new("two", new JsonObject { ["type"] = "key" }, 99)]);
+        skipped.Inspected(130, 1120, 6, 1088, 1115, 1280, 720, 120);
+        skipped.ReplaceQueued();
+        using var receipt = JsonDocument.Parse(skipped.TakeReceipt());
+        var rows = receipt.RootElement.GetProperty("results");
+        Require(rows[0].GetProperty("frame")[0].GetInt64() == 6 && rows[1].GetProperty("s").GetString() == "skipped");
+        Console.WriteLine("PASS OpenDive official flow: bootstrap, typed correction, bounded GOP, inspect and queue replacement");
         var receiver = new SkydiveCommands();
         for (int i = 1; i <= 2; i++)
         {
@@ -414,7 +433,7 @@ internal static class SkydiveChecks
             group.Succeed(1000, 1691011200000L);
             Require(group.Complete && group.TakeReceipt().Length > 0);
         }
-        Console.WriteLine("PASS Skydive live flow: missing vs zero, reset, one typed route, edit, pause and split groups");
+        Console.WriteLine("PASS Skydive live flow: missing vs zero, reset, single bootstrap, edit, pause and split groups");
     }
 
     private static void EncodingChecks()

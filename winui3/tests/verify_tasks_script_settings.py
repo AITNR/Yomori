@@ -1301,12 +1301,14 @@ def test_plan_header_and_flyout() -> None:
                      where="one compact target, text, microphone, play/pause row")
     voice = read_text(APP / 'Services' / 'SkydiveVoice.cs')
     live = read_text(APP / 'Services' / 'SkydiveLive.cs')
-    require('drive == null || console || string.IsNullOrWhiteSpace(drive.TaskText)' in live and
-            'drive.Control.QueueInitial(drive.TaskText)' in live and 'control.InitialDraftCurrent =' in drive and
-            'initialAccepted' not in drive and 'control.Progress' in drive, 'ordinary draft is not part of the bootstrap or cleared on connect')
-    require_in_order(live, "await Commit('V', frame, 'F', requestVersion:", 'drive.Control.Ready()', 'drive.Control.QueueInitial(drive.TaskText)',
+    require('control.InitialDraftCurrent =' in drive and 'control.InitialSubmitted =' in drive and
+            'QueueInitial(' not in live and 'control.Progress' in drive, 'initial text must not be resent as typed input')
+    require_in_order(live, 'string.IsNullOrWhiteSpace(drive.TaskText) ? null : drive.TaskText',
+                     'drive!.Control.BeginInitial(task)', "await Send('P'", 'drive!.Control.InitialDraftCurrent?.Invoke()',
+                     'backend.ExchangeNativeAsync(engine, offer.Body, task, token, CheckBeforeSend)',
+                     'drive.Control.InitialSubmitted?.Invoke()', 'drive.Control.Ready()',
                      'drive.Control.TakeInstruction()', 'drive.Control.MayWrite(instruction.Id)', "await Commit('I', payload, 'i', instruction.Id)",
-                     'drive.Control.Sent(instruction.Id)', where='publish a verified frame, then send a local draft exactly once')
+                     'drive.Control.Sent(instruction.Id)', where='bootstrap once, recheck draft and use typed input only for steering')
     require('control.Pause()' in drive and 'control.Resume()' in drive and 'control.ToggleMic(' in drive and
             'Voice.Mute()' in method_code(voice, 'ToggleMic') and 'Voice.Enable()' in method_code(voice, 'PublishedVideo') and
             'PreparingMic' in drive and 'Voice.Enable()' not in drive and

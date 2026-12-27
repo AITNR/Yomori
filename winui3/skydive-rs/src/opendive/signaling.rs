@@ -1,4 +1,4 @@
-// MARYCOMPLEX/OpenDive @ a5ab2084ee5e2ef029bcac5bb662a683be9431a6 (MIT)
+// MARYCOMPLEX/OpenDive @ ce92d3455ad58a07003ce7226f57e3b81c0dd61d (MIT)
 // Copyright (c) 2026 MARYCOMPLEX. See third_party/opendive/{LICENSE,NOTICE}.
 use serde_json::{Value, json};
 pub fn build_bootstrap_payload(
@@ -27,8 +27,8 @@ pub fn build_bootstrap_payload(
                 "platform": "windows",
                 "inspect": true,
                 "reasoning_effort": reasoning,
-                "command_extensions": ["confirm"],
-                "previews": ["label_text"],
+                "command_extensions": ["confirm", "annotations.clear"],
+                "previews": ["label_text", "ink"],
                 "keyboard": {
                     "keys": [
                         "alt", "backspace", "ctrl", "delete", "down", "end",
@@ -36,7 +36,12 @@ pub fn build_bootstrap_payload(
                         "right", "shift", "space", "tab", "up", "win"
                     ]
                 },
-                "drawing": { "supported": ["canvas", "ink"] },
+                "drawing": {
+                    "supported": [
+                        "canvas", "ink", "box", "fill", "rect", "line",
+                        "platter", "circle", "arc", "polyline", "label"
+                    ]
+                },
                 "timing": {
                     "sleep_mode": "elapsed_credit",
                     "client_monotonic": true,

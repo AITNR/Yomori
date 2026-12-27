@@ -482,6 +482,10 @@ public sealed partial class MainWindow
                         _sentVersion == _draftVersion && !_composingDrive;
                     control.InitialDraftCurrent = () => Current() && ReferenceEquals(control, _driveControl) &&
                         initialDraft == _draftVersion && !_composingDrive && DriveCommand.Text.Trim() == instruction;
+                    control.InitialSubmitted = () =>
+                    {
+                        if (control.InitialDraftCurrent?.Invoke() == true) DriveCommand.Text = "";
+                    };
                     control.InstructionStatus = (id, state) =>
                     {
                         if (!Current() || !ReferenceEquals(_driveControl, control)) return;

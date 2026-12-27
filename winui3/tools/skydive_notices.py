@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-PIN = 'a5ab2084ee5e2ef029bcac5bb662a683be9431a6'
+PIN = 'ce92d3455ad58a07003ce7226f57e3b81c0dd61d'
 UPSTREAM = ROOT / 'third_party/opendive'
 
 

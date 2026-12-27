@@ -222,6 +222,7 @@ fn copy_checked(capture: &WgcCapturer, source: *mut c_void, expected: SizeInt32,
 struct Apartment;
 impl Drop for Apartment { fn drop(&mut self) { unsafe { RoUninitialize() }; } }
 pub(crate) struct WindowSource {
+    exclude_cursor: bool,
     stale: std::cell::Cell<bool>,
     alternate: Destination,
     latest: bool,
@@ -249,7 +250,16 @@ impl WindowSource {
         let size = SizeInt32 { width, height };
         let capture = WgcCapturer::create_target(Arc::clone(&wake), Some(luid), target, window.then_some(size), false, exclude_cursor, report, None)?;
         if capture.adapter_luid() != luid { return Err("采集显卡发生变化".into()); }
-        Ok(Self { stale: std::cell::Cell::new(false), alternate: Destination::default(), latest: false, selected: None, capture, wake, size, _apartment: apartment })
+        Ok(Self { exclude_cursor, stale: std::cell::Cell::new(false), alternate: Destination::default(), latest: false, selected: None, capture, wake, size, _apartment: apartment })
+    }
+    pub(crate) fn fresh_sample(&self) -> Result<Self, String> {
+        let hr = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        if hr < 0 { return Err(native_failure(&self.capture.report, "export_initialize_winrt", hr, "无法初始化窗口 GPU 采集")); }
+        let apartment = Apartment;
+        let wake = Arc::new((Mutex::new(0), Condvar::new()));
+        let capture = self.capture.sample_instance(wake.clone(), self.exclude_cursor)?;
+        Ok(Self { exclude_cursor: self.exclude_cursor, stale: std::cell::Cell::new(false), alternate: Destination::default(),
+            latest: true, selected: None, capture, wake, size: self.size, _apartment: apartment })
     }
     pub(crate) fn luid(&self) -> i64 { self.capture.adapter_luid() }
     // Each publication slot keeps its own cached D3D writer on the owning thread.
