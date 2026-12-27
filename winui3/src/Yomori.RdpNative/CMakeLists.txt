@@ -133,6 +133,11 @@ target_include_directories(ycn_teardown_policy_tests PRIVATE "${CMAKE_CURRENT_SO
 add_custom_command(TARGET ycn_teardown_policy_tests POST_BUILD
   COMMAND "$<TARGET_FILE:ycn_teardown_policy_tests>")
 
+add_executable(ycn_probe_order_tests "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/ycn_probe_order_tests.c")
+target_include_directories(ycn_probe_order_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+add_custom_command(TARGET ycn_probe_order_tests POST_BUILD
+  COMMAND "$<TARGET_FILE:ycn_probe_order_tests>")
+
 # Pure tests for the read-only dirty-rectangle aggregator.  They do not link
 # FreeRDP and do not exercise the render or frame-copy behaviour.
 option(YCN_BUILD_DIRTY_DIAG_TESTS "Build pure dirty-rectangle diagnostic tests" ON)
