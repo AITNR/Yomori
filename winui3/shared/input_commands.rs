@@ -162,7 +162,7 @@ fn parse(c: &Value, k: &str) -> Option<Value> {
         "annotations.clear" | "canvas.list" | "inspect" | "confirm.cancel" | "task.finish"
         | "done" => json!({"type":k}),
         "wait" | "sleep" | "confirm" => {
-            let mut cmd = json!({"type":k});
+            let mut cmd = json!({"type":if k == "sleep" { "wait" } else { k }});
             if k == "wait" && c.get("timestamp").is_some() {
                 cmd["timestamp"] = json!(c["timestamp"].as_i64()?);
             } else {
