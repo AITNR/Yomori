@@ -1299,7 +1299,10 @@ def test_plan_header_and_flyout() -> None:
     settings_xml = read_text(VIEWS / "SettingsPage.xaml")
     require_in_order(header_xml, 'x:Name="DriveTargetButton"', 'x:Name="DriveCommand"', 'x:Name="DriveSend"', 'x:Name="DriveMic"', 'x:Name="DriveStart"',
                      where="one compact target, text, microphone, play/pause row")
-    require('control.Pause()' in drive and 'control.Resume()' in drive and 'control.Voice.Mute()' in drive and
+    voice = read_text(APP / 'Services' / 'SkydiveVoice.cs')
+    require('control.Pause()' in drive and 'control.Resume()' in drive and 'control.ToggleMic(' in drive and
+            'Voice.Mute()' in method_code(voice, 'ToggleMic') and 'Voice.Enable()' in method_code(voice, 'PublishedVideo') and
+            'PreparingMic' in drive and 'Voice.Enable()' not in drive and
             'x:Name="SkyVoiceEnabled"' in settings_xml and 'x:Name="SkyMicrophone"' in settings_xml,
             "real microphone and pause controls must stay wired")
     require(all(x not in header_xml for x in ('x:Name="DriveChannel"', 'x:Name="DriveModel"')) and
@@ -1344,7 +1347,14 @@ def test_plan_header_and_flyout() -> None:
     require_in_order(method_code(window, "OnStartClicked"), "if (_headerDrive || VM.CodexSessions.HeaderOwns) return;",
                      "StartTodayFromHeaderAsync();", where="stale calendar click blocked in Drive")
     require("DriveSession.DriveAsync(" in drive and "DriveSession.PreviewAsync(" in drive and
-            "DriveSession.StopAsync()" in drive and "!VM.IsSurfaceInputLocked" in drive, "Drive consent and stop checks")
+            "DriveSession.StopAsync(cause)" in drive and "!SkyStopTrace.Blocked(window.Controlled," in drive and
+            "VM.AllInputLocked(window.Target.Channel)" in drive and "_driveManualLocked" not in drive,
+            "Drive: manual preference is not the total control lock")
+    surface = method_code(read_text(APP / 'ViewModels' / 'MainViewModel.cs'), 'SetSurfaceInputLocked')
+    require_in_order(surface, 'AllInputLocked(channelId)', 'SkyStopTrace.StopForManualLock(', 'preview.Controlled',
+                     'preview.Target.Channel == key', 'CodexSessions.StopAsync(SkyStopReason.ProbeLock)',
+                     where='Stop only the matching dedicated probe, never ordinary sharing')
+    require(surface.count('CodexSessions.StopAsync(') == 1, 'duplicate surface cancellation')
     require("IsPlanPage" not in window and "IsPlanPage" not in guard,
             "global header must not depend on the current type of page")
     label = method_code(window, "UpdateCurrentChannelButton")

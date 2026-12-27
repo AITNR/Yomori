@@ -45,11 +45,12 @@ internal sealed partial class WindowGpuCapture : IDisposable
     private long _lastReadStarted;
     private long _verifiedAt;
     internal bool FreshPreview => SkyFramePolicy.Fresh(_verifiedAt, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-    private async Task<McpReplyFrame> ReadSourceAsync(string slot, bool reopen, CodexIssue phase, CancellationToken ct)
+    private async Task<McpReplyFrame> ReadSourceAsync(string slot, bool reopen, CodexIssue phase, CancellationToken ct, bool adaptive = false, bool urgent = false)
     {
         var call = new McpCallFrame { Op = "gpu_v2_png", Key = _binding, Text = slot, ProcessExe = Window.Exe,
             Width = ClientWidth, Height = ClientHeight, X = phase is CodexIssue.FirstVideo or CodexIssue.VideoIdle ? 2 : 1,
-            Button = reopen ? SkyFramePolicy.Reopen : SkyFramePolicy.Capability };
+            Y = adaptive && urgent ? 1 : 0,
+            Button = reopen ? SkyFramePolicy.Reopen : adaptive ? SkyFramePolicy.Sample : SkyFramePolicy.Capability };
         long began = Environment.TickCount64;
         try
         {
@@ -153,8 +154,8 @@ internal sealed partial class WindowGpuCapture : IDisposable
                     throw SkyReceipt.Invalid();
                 var caps = await QueryAsync(t, new McpCallFrame { Op = "window_input_capabilities", Text = UnifiedInputSession.Capability }, ct).ConfigureAwait(false);
                 if (caps.Data != UnifiedInputSession.Capability) throw new CodexFailure("通道代理不支持安全控制，请更新代理并重新连接。");
-                var frames = await QueryAsync(t, new McpCallFrame { Op = "window_input_capabilities", Text = SkyFramePolicy.Capability }, ct).ConfigureAwait(false);
-                if (frames.Data != SkyFramePolicy.Capability || frames.FrameSeq != 0 || frames.WindowBinding != null)
+                var frames = await QueryAsync(t, new McpCallFrame { Op = "window_input_capabilities", Text = SkyFramePolicy.Sample }, ct).ConfigureAwait(false);
+                if (frames.Data != SkyFramePolicy.Sample || frames.FrameSeq != 0 || frames.WindowBinding != null)
                     throw new CodexFailure("请更新配套通道代理并重新连接，以支持静态画面采集。", CodexIssue.CaptureSource);
             }
             string access = window.Scope switch
@@ -209,16 +210,20 @@ internal sealed partial class WindowGpuCapture : IDisposable
         return new(t.Luid, _slot.Layout.Width, _slot.Layout.Height, t.User, "buffered-d3d11", null, t.Channel, video: true);
     }
 
-    internal async Task<long?> ReadVideoAsync(DirectFrameSlot video, Action<IntPtr, long> encode, bool reopen, CodexIssue phase, CancellationToken ct)
+    internal bool Sampled { get; private set; }
+    internal async Task<long?> ReadVideoAsync(DirectFrameSlot video, Action<IntPtr, long> encode, bool reopen, CodexIssue phase,
+        CancellationToken ct, bool adaptive, bool urgent)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         if (_last <= 0 || Expired) throw new CodexFailure("原预览已过期，请重新预览。");
         _lastReadStarted = Environment.TickCount64;
         var layout = _slot.Layout;
-        var reply = Window.Controlled ? await ReadSourceAsync(video.Target, reopen, phase, ct).ConfigureAwait(false) :
+        var reply = Window.Controlled ? await ReadSourceAsync(video.Target, reopen, phase, ct, adaptive, urgent).ConfigureAwait(false) :
             await QueryAsync(Window.Target, new McpCallFrame { Op = "gpu_v2_png", Key = _binding,
                 Button = "sky-video-v1", Text = video.Target, ProcessExe = Window.Exe, Width = layout.Width,
                 Height = layout.Height }, ct).ConfigureAwait(false);
+        Sampled = reply.SkySampled;
+        if (Sampled && (!adaptive || reopen || !Window.Controlled)) throw SkyFramePolicy.Failure(CodexIssue.CaptureCopy);
         if (Window.Controlled && reply.Data == SkyFramePolicy.Idle) return null;
         FrameReplyValidation.CheckCapture(reply, layout.Width, layout.Height, _last, Window.Controlled ? null : _binding, false);
         FrameReplyValidation.CheckAge(reply, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());

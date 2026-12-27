@@ -369,6 +369,71 @@ internal static class SkydiveChecks
         Console.WriteLine("PASS Skydive encoding diagnostics: stage, HRESULT, dimensions and bounds");
     }
 
+    private static async Task StaticDesktopAsync()
+    {
+        var frames = new SkyFramePolicy(0);
+        var mode = new InputModeResolver(new InputPolicy("auto"));
+        var control = new SkyRunControl("fixture") { LocalConsole = true, InstructionStatus = (_, _) => { } };
+        using var segment = new CancellationTokenSource();
+        control.Attach(segment);
+        for (int n = 0; n <= 64; ++n)
+        {
+            long now = 200 + n * 950;
+            Require(!frames.Expired(now));
+            frames.Published(now, true);
+            control.PublishedVideo(true, now);
+            if (n == 0) control.Ready();
+            mode.Sample(n + 1, "absolute");
+            Require(mode.Stable == (n > 0));
+            Require(control.Connected && control.MediaReady && control.StaticSharing && !control.WaitingForFrame);
+        }
+        Require(frames.Samples == 65 && frames.Continuous == 0 && frames.Misses == 0);
+        Require(control.SubmitLocal("fixture") && control.WantFastFrame());
+        var typed = control.TakeInstruction() ?? throw new Exception("static text lost");
+        control.Sent(typed.Id);
+        Require(control.TakeInstruction() == null);
+        foreach (var age in new[] { 6593, 8896, 14999 }) Require(!frames.Expired(61000 + age));
+        Require(frames.Expired(76000));
+        control.ToggleMic(61001);
+        control.PublishedVideo(true, 61200);
+        Require(!control.Voice.Enabled && control.PreparingMic);
+        control.PublishedVideo(true, 61400);
+        Require(control.Voice.Enabled && !control.PreparingMic);
+        control.CheckMic(61751);
+        Require(!control.Voice.Enabled);
+        control.PublishedVideo(false, 62000);
+        Require(!control.StaticSharing && !control.Voice.Enabled);
+        control.ToggleMic(62001);
+        control.CheckMic(64401);
+        Require(!control.PreparingMic && !control.Voice.Enabled);
+        control.WaitForFrame();
+        Require(!control.SubmitLocal("stale"));
+        control.PublishedVideo(true, 66000);
+        Require(control.StaticSharing && !control.Voice.Enabled && !control.HasInstruction);
+        var gate = new SkySampleGate();
+        Require(gate.TrySample(false) == null);
+        using var read = gate.TrySample(true) ?? throw new Exception("sampling denied");
+        var request = gate.DispatchAsync(segment.Token);
+        Require(!request.IsCompleted && gate.TrySample(true) == null);
+        read.Dispose();
+        using (await request.WaitAsync(TimeSpan.FromSeconds(2)))
+        {
+            Require(gate.TrySample(true) == null);
+            Require(!SkySampleGate.Evidence(true, 9, 8) && !SkySampleGate.Evidence(false, 8, 8));
+            Require(SkySampleGate.Evidence(false, 9, 8));
+            Require(SkySampleGate.Released(true, false, 0, 8));
+            Require(!SkySampleGate.Released(true, false, 1, 8) && !SkySampleGate.Released(true, true, 0, 8));
+            Require(!SkySampleGate.Released(true, false, 0, 0) && !SkySampleGate.Released(false, false, 0, 8));
+        }
+        using var held = gate.TrySample(true) ?? throw new Exception("sampling gate leaked");
+        var stopped = gate.DispatchAsync(segment.Token);
+        control.Pause();
+        try { using var unexpected = await stopped; throw new Exception("dispatch survived cancellation"); }
+        catch (OperationCanceledException) when (segment.IsCancellationRequested) { }
+        Require(!control.Connected && !control.StaticSharing);
+        Console.WriteLine("PASS Skydive static desktop: 60s, live text, voice freshness, gate, evidence and cancellation");
+    }
+
     private static void FramePolicyChecks()
     {
         Require(SkyFramePolicy.Fresh(100, 5099) && !SkyFramePolicy.Fresh(100, 5100));
@@ -593,6 +658,7 @@ internal static class SkydiveChecks
         Require(!SkydiveBackend.NativeSdp(Sdp + "\0") && !SkydiveBackend.NativeSdp(Sdp + "m=video 9\r\n"));
         Console.WriteLine("PASS Skydive native SDP envelope: official bidirectional layout, no duplicate or missing section");
         FramePolicyChecks();
+        await StaticDesktopAsync();
         EncodingChecks();
         await ConsoleChecks();
         await VoiceChecks();

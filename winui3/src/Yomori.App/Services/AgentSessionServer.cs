@@ -887,8 +887,27 @@ public sealed partial class AgentSessionServer : IDisposable
             timings?.Agent(reply.FrameTimingUs, confirm);
             if (!Valid()) throw Reject(IsCurrent(session) ? "agent-server.gpu-reply-revoked" : "agent-server.gpu-reply-replaced",
                 "取帧已取消或代理已换代");
-            bool skyRead = drainObservation && call.Op == "gpu_v2_png" && (call.Button is "sky-frame-v1" or "sky-reopen-v1") &&
+            bool adaptive = call.Button == "sky-sample-v1" && call.X == 2 && call.Y is 0 or 1;
+            bool skyRead = drainObservation && call.Op == "gpu_v2_png" && (adaptive || call.Button is "sky-frame-v1" or "sky-reopen-v1") &&
                 call.WindowInput == null && call.AfterInputSequence == null && !call.Diagnostics && !string.IsNullOrEmpty(call.ProcessExe);
+            // Strip the private provenance tag only on the exact negotiated video request.
+            if (reply.Data == "sky_frame_stale_v1" || reply.Data?.StartsWith("sky_sample_v1:", StringComparison.Ordinal) == true)
+            {
+                if (!skyRead || !adaptive || !reply.Ok || reply.Error.Length != 0 || reply.Id != call.Id || reply.DeliveryUncertain ||
+                    reply.WindowBinding != null || validateReply != null || reply.FrameTimingUs != null)
+                    throw Reject("agent-server.sky-sample-invalid", "复采回执与请求不符");
+                if (reply.Data == "sky_frame_stale_v1") reply.Data = "sky_frame_idle_v1";
+                else
+                {
+                    var ticks = reply.FrameSeq.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    if (reply.FrameSeq <= 0 || reply.Data != "sky_sample_v1:" + ticks || reply.CapturedAtMs <= 0 ||
+                        reply.Width != call.Width || reply.Height != call.Height || reply.Width <= 0 || reply.Height <= 0 ||
+                        reply.SourceWidth != reply.Width || reply.SourceHeight != reply.Height)
+                        throw Reject("agent-server.sky-sample-invalid", "复采帧尺寸或序号无效");
+                    reply.Data = ticks;
+                    reply.SkySampled = true;
+                }
+            }
             if (reply.Data == "sky_frame_idle_v1")
             {
                 if (!skyRead || !reply.Ok || reply.Error.Length != 0 || reply.DeliveryUncertain || reply.Id != call.Id ||

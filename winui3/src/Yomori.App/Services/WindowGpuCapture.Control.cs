@@ -36,7 +36,7 @@ internal sealed partial class WindowGpuCapture
     private async Task ConfirmAsync(McpReplyFrame source, string slot, string? lease, long? after, CancellationToken ct)
     {
         var call = new McpCallFrame { Op = "gpu_v2_confirm", Text = slot,
-            Key = source.Data, Button = lease ?? "", AfterInputSequence = after };
+            Key = source.Data, Button = source.SkySampled ? SkyFramePolicy.Sample : lease ?? "", AfterInputSequence = after };
         McpReplyFrame reply;
         try
         {

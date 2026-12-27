@@ -1,5 +1,35 @@
 namespace Yomori.Services;
 
+internal enum SkyStopReason
+{
+    None = 0, User = 1, Emergency = 2, ProbeLock = 3, TotalLock = 4, Focus = 5,
+    Navigation = 6, Target = 7, External = 8, Service = 9, Timeout = 10,
+    ManualInput = 11, Exit = 12, Unknown = 13, Connection = 14, Configuration = 15
+}
+
+// No logging or UI callbacks under the ownership lock. Report the first cause at unwind.
+internal sealed class SkyStopTrace
+{
+    private int _reason;
+    internal string Id { get; } = Guid.NewGuid().ToString("N")[..12];
+    internal SkyStopReason Reason => (SkyStopReason)Volatile.Read(ref _reason);
+    internal void Mark(SkyStopReason reason) => Interlocked.CompareExchange(ref _reason, (int)reason, 0);
+    internal static bool Blocked(bool controlled, bool manualLock, bool totalLock) => totalLock || (!controlled && manualLock);
+    internal static bool StopForManualLock(bool locked, bool testing, bool controlled, bool sameChannel) =>
+        testing && sameChannel && Blocked(controlled, locked, false);
+    internal string? Message => Reason switch
+    {
+        SkyStopReason.TotalLock => "通道已禁止全部控制输入，已停止共享。",
+        SkyStopReason.ProbeLock => "画面输入已锁定，专用测试已停止。",
+        SkyStopReason.Emergency => "已紧急停止或交还控制。",
+        SkyStopReason.ManualInput => "目标开始接收人工输入，已停止共享。",
+        SkyStopReason.External => "外部授权已撤销，已停止共享。",
+        SkyStopReason.Connection => "原通道连接或显存源已变化，已停止共享。",
+        SkyStopReason.Configuration => "本轮配置已变化，已停止共享。",
+        _ => null
+    };
+}
+
 // Lock state and ownership share one gate: no gap between checking an alias and registering a writer.
 internal static class ChannelControlCoordinator
 {
@@ -51,7 +81,7 @@ internal sealed class CodexObservationGuard : IDisposable
                 if (writer.Owner == ChannelControlCoordinator.Owner.Mcp && writer.Targets.Length > 0 &&
                     (target == null || writer.Targets.Any(target.Value.Matches))) { writer.Revoke(); found = true; }
             if (_reading is { _controlling: true } reader && (target == null || reader._target.Matches(target.Value)))
-            { reader.Revoke(); found = true; }
+            { reader.Cancel(target == null ? SkyStopReason.Emergency : SkyStopReason.External); found = true; }
             return found;
         }
     }
@@ -91,16 +121,19 @@ internal sealed class CodexObservationGuard : IDisposable
         lock (Gate) return ChannelControlCoordinator.Locked(target) || PendingMatches(target) ||
             Writers.Any(w => w.Owner == ChannelControlCoordinator.Owner.Mcp && w.Targets.Any(target.Matches)) || _reading is { _controlling: true } r && r._target.Matches(target);
     }
-    private CodexObservationGuard(Target target) => _target = target;
+    private readonly SkyStopTrace? _trace;
+    private CodexObservationGuard(Target target, SkyStopTrace? trace) => (_target, _trace) = (target, trace);
+    internal void ManualInput() => Cancel(SkyStopReason.ManualInput);
+    private void Cancel(SkyStopReason reason) { _trace?.Mark(reason); Revoke(); }
     internal CancellationToken Token => _revoked.Token;
     internal void Revoke() => _ = _revoked.CancelAsync(); // Marks cancellation synchronously; callbacks run outside the caller.
 
-    internal static CodexObservationGuard? TryObserve(Target target)
+    internal static CodexObservationGuard? TryObserve(Target target, SkyStopTrace? trace = null)
     {
         lock (Gate)
         {
             if (ChannelControlCoordinator.Locked(target) || _reading != null || Writers.Any(w => w.Targets.Any(target.Matches))) return null;
-            return _reading = new(target);
+            return _reading = new(target, trace);
         }
     }
 
@@ -108,7 +141,7 @@ internal sealed class CodexObservationGuard : IDisposable
     {
         lock (Gate)
         {
-            if (_reading is { } reader && ChannelControlCoordinator.Locked(reader._target)) reader.Revoke();
+            if (_reading is { } reader && ChannelControlCoordinator.Locked(reader._target)) reader.Cancel(SkyStopReason.TotalLock);
             foreach (var writer in Writers)
                 if (writer.Targets.Any(ChannelControlCoordinator.Locked)) writer.Revoke();
         }
@@ -162,7 +195,7 @@ internal sealed class CodexObservationGuard : IDisposable
             {
                 if (reader._controlling)
                     foreach (var t in targets.Where(reader._target.Matches)) denied.Add(t.Id);
-                if (!reader._controlling) reader.Revoke();
+                if (!reader._controlling) reader.Cancel(SkyStopReason.Target);
             }
             var admitted = new Writer(targets.Where(t => !denied.Contains(t.Id)).ToArray(), denied, owner);
             Writers.Add(admitted);

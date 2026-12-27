@@ -42,6 +42,7 @@ internal static class SkydiveMicrophone
         {
             while (!token.IsCancellationRequested)
             {
+                control.CheckMic(Environment.TickCount64);
                 if (worker?.IsCompleted == true)
                 {
                     int hr = await worker;

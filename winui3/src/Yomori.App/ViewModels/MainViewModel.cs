@@ -6650,7 +6650,9 @@ public sealed partial class MainViewModel : ObservableObject
         }
 
         conn.InputLocked = locked;
-        if (locked && CodexSessions.Testing && CodexSessions.Preview?.Target.Channel == key) _ = CodexSessions.StopAsync();
+        // Ordinary Skydive owns its input independently of the manual surface preference.
+        if (CodexSessions.Preview is { } preview && SkyStopTrace.StopForManualLock(locked, CodexSessions.Testing,
+            preview.Controlled, preview.Target.Channel == key)) _ = CodexSessions.StopAsync(SkyStopReason.ProbeLock);
         PersistSurfaceToggle(key, channel => channel.InputLocked = locked);
         AppendSurfaceLog(key, locked
             ? "已锁定画面输入：鼠标穿透与键盘映射都停用，点「已锁定」可解锁。"

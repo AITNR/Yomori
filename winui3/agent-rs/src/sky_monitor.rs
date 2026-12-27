@@ -68,6 +68,12 @@ impl SkyMonitor {
         }
         verify_foreground(target, hwnd)
     }
+    pub(super) fn sampled(&self) -> bool {
+        self.live.sampled()
+    }
+    pub(super) fn stale(&self) -> bool {
+        self.live.stale()
+    }
     pub(super) fn has_pending(&self, c: &desktop::CallParams) -> bool {
         self.pending
             .as_ref()
@@ -186,7 +192,8 @@ impl WindowFrames {
             return Err("SKY_FOREGROUND_CHANGED".into());
         }
         let luid = m.luid;
-        let create = || WindowSource::new_monitor(handle, width, height, luid, report, false);
+        let create =
+            || WindowSource::new_monitor(handle, width, height, luid, report.clone(), false);
         let verify = || {
             if display()? != d {
                 return Err("SKY_MONITOR_CHANGED".into());
@@ -252,7 +259,7 @@ impl WindowFrames {
             source_height: height,
             frame_seq: ticks,
             captured_at_ms: time,
-            data: ticks.to_string(),
+            data: m.live.data(ticks),
             window_binding: None,
             frame_timing_us: None,
         })
@@ -271,7 +278,8 @@ impl WindowFrames {
         if p.epoch != epoch
             || p.fence != self.input_fence
             || p.fence.is_some_and(|(_, t)| p.ticks <= t)
-            || p.lease != c.button
+            || !m.live.valid_pending(p.luid, &c.button)
+            || (!m.live.sampled() && p.lease != c.button)
             || p.began.elapsed() >= Duration::from_secs(5)
             || m.source.as_ref().map(WindowSource::luid) != Some(p.luid)
             || (leased

@@ -27,8 +27,10 @@ internal sealed class CodexSessionCoordinator
     internal bool Revoked => _grant?.Token.IsCancellationRequested == true;
     internal Task Settled => _settled?.Task ?? Task.CompletedTask;
 
-    internal Task StopAsync()
+    internal SkyStopTrace StopTrace { get; private set; } = new();
+    internal Task StopAsync(SkyStopReason reason = SkyStopReason.User)
     {
+        if (Busy || _grant != null) StopTrace.Mark(reason);
         _grant?.Revoke();
         if (Busy)
         {
@@ -54,7 +56,7 @@ internal sealed class CodexSessionCoordinator
         _input = null;
         TestHint = null;
         grant.Revoke();
-        if (_bound != null) _bound.Target.Client.InputStarting -= grant.Revoke;
+        if (_bound != null) _bound.Target.Client.InputStarting -= grant.ManualInput;
         try
         {
             if (_slot != null) await _slot.CloseSourceAsync();
@@ -76,6 +78,7 @@ internal sealed class CodexSessionCoordinator
     internal async Task ExecuteAsync(Func<CancellationToken, Task> work, bool retainPreview = false, bool console = false)
     {
         if (Busy || _cleanupFailed) throw new CodexFailure("上一项操作尚未清理完成。");
+        if (_grant == null) StopTrace = new();
         using var operation = new CancellationTokenSource();
         if (!console) operation.CancelAfter(TimeSpan.FromMinutes(5));
         _operation = operation;
@@ -87,6 +90,17 @@ internal sealed class CodexSessionCoordinator
             operation.Token.ThrowIfCancellationRequested();
             if (Revoked) throw new CodexFailure("目标已改变或其他操作已接管，本轮停止。");
             keep = retainPreview && Preview != null;
+        }
+        catch (OperationCanceledException)
+        {
+            StopTrace.Mark(SkyStopReason.Unknown);
+            throw;
+        }
+        catch (CodexFailure error) when (error.Issue is CodexIssue.Cancelled or CodexIssue.Timeout or
+            CodexIssue.FirstVideo or CodexIssue.VideoIdle or CodexIssue.InputEvidence)
+        {
+            StopTrace.Mark(error.Issue == CodexIssue.Cancelled ? SkyStopReason.Service : SkyStopReason.Timeout);
+            throw;
         }
         catch (SkydiveLive.CleanupUnconfirmed)
         {
@@ -102,6 +116,9 @@ internal sealed class CodexSessionCoordinator
         }
         finally
         {
+            if (StopTrace.Reason != SkyStopReason.None)
+                FailureLog.Write("sky.stop-origin", correlation: StopTrace.Id, code: (int)StopTrace.Reason,
+                    level: FailureLog.Level.Info, localOnly: true);
             if (!keep) await ReleaseAsync();
             _cleanupFailed |= unconfirmed;
             _operation = null;
@@ -116,11 +133,11 @@ internal sealed class CodexSessionCoordinator
         validate();
         if (_grant != null) throw new CodexFailure("请先停止上一个窗口的预览。");
         var target = window.Target;
-        var grant = CodexObservationGuard.TryObserve(MainViewModel.SharingTarget(target.Channel, target.User, true, target.Server))
+        var grant = CodexObservationGuard.TryObserve(MainViewModel.SharingTarget(target.Channel, target.User, true, target.Server), StopTrace)
             ?? throw new CodexFailure("通道正忙，请等待任务或输入结束。");
         _grant = grant;
         _bound = window;
-        target.Client.InputStarting += grant.Revoke;
+        target.Client.InputStarting += grant.ManualInput;
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(stop, grant.Token);
         var ct = linked.Token;
         validate();
@@ -193,6 +210,10 @@ internal sealed class CodexSessionCoordinator
             throw new CodexFailure("需要预览并授权同一控制目标。", CodexIssue.Target);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(stop, grant.Token);
         if (!control.LocalConsole) linked.CancelAfter(TimeSpan.FromSeconds(90));
+        using var limitRegistration = linked.Token.Register(() =>
+        {
+            if (!stop.IsCancellationRequested && !grant.Token.IsCancellationRequested) StopTrace.Mark(SkyStopReason.Timeout);
+        });
         var ct = linked.Token;
         void Check()
         {
@@ -221,7 +242,7 @@ internal sealed class CodexSessionCoordinator
             Check();
             using var client = await CodexAppServerClient.StartAsync(ct);
             var bound = window.Controlled ? new BoundControlExecutor(_slot, policy!, Check) : null;
-            var drive = new SkydiveLive.Drive(_slot, input, task, control, Observe, Execute, bound);
+            var drive = new SkydiveLive.Drive(_slot, input, task, control, Observe, Execute, bound, StopTrace);
             while (true)
             {
                 Check();

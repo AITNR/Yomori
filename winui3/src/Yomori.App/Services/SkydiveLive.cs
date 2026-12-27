@@ -87,7 +87,7 @@ internal static class SkydiveLive
     // acquires a capture slot, sends a prompt or grants control.
     internal sealed record Drive(WindowGpuCapture Capture, FreeRdpChannelInput? Input, string TaskText, SkyRunControl Control,
         Func<CancellationToken, Task<(CodexFrame Frame, string Proof)>> Observe,
-        Func<SkyStep, CodexFrame, CancellationToken, Task> Execute, BoundControlExecutor? Bound)
+        Func<SkyStep, CodexFrame, CancellationToken, Task> Execute, BoundControlExecutor? Bound, SkyStopTrace StopTrace)
     {
         internal int Confirmed => Bound?.Confirmed ?? Input!.Confirmed;
     }
@@ -320,6 +320,7 @@ internal static class SkydiveLive
                         if (!token.IsCancellationRequested)
                         {
                             interrupted = error as CodexFailure ?? new CodexFailure("实时数据通道中断或消息不兼容。", CodexIssue.Protocol);
+                            if (interrupted.Issue == CodexIssue.Cancelled) drive.StopTrace.Mark(SkyStopReason.Service);
                             deadline.Cancel(); // immediately fence queued actions and cancel any in-flight lease
                             FailureLog.Write("sky.receive-stop", code: (int)(interrupted.Issue ?? CodexIssue.Protocol), level: FailureLog.Level.Warning);
                         }
@@ -382,7 +383,10 @@ internal static class SkydiveLive
                             SkydiveEncoding.Check(hr, encodeStage, size, buffer.Length, width, height);
                         }
                         var stage = count == 0 ? CodexIssue.FirstVideo : CodexIssue.VideoIdle;
-                        var received = await Task.Run(() => capture.ReadVideoAsync(slot, EncodeTexture, reopen, stage, token), token);
+                        using var sample = drive.Bound?.TrySample();
+                        bool adaptive = sample != null && !reopen;
+                        bool urgent = adaptive && (count < 2 || drive.Control.WantFastFrame());
+                        var received = await Task.Run(() => capture.ReadVideoAsync(slot, EncodeTexture, reopen, stage, token, adaptive, urgent), token);
                         token.ThrowIfCancellationRequested();
                         check();
                         if (drive.Bound != null && frames.Expired(Environment.TickCount64)) throw SkyFramePolicy.Failure(stage);
@@ -394,7 +398,7 @@ internal static class SkydiveLive
                             RetireEarlierCommands();
                             if (frames.IdleCount == 0) await requireAccount(token);
                             check();
-                            reopen = frames.OnIdle(Environment.TickCount64, true);
+                            reopen = frames.OnIdle(Environment.TickCount64, sample != null);
                             if (count == 0 && !reopen) throw SkyFramePolicy.Failure(CodexIssue.FirstVideo);
                             if (frames.IdleCount == 1) status("等待画面更新，操作已暂停，麦克风已关闭。");
                             // This acknowledgement proves only that the original capture worker is alive.
@@ -421,9 +425,9 @@ internal static class SkydiveLive
                         previous = stamp;
                         lastVideo = Environment.TickCount64;
                         if (firstVideoAt == long.MaxValue) firstVideoAt = lastVideo;
-                        frames.Published(lastVideo);
+                        frames.Published(lastVideo, capture.Sampled);
                         bool restored = drive.Control.WaitingForFrame;
-                        drive.Control.FrameReady();
+                        drive.Control.PublishedVideo(capture.Sampled, lastVideo);
                         if (restored) status("已恢复实时画面，麦克风保持关闭。");
                         if (count == 0)
                         {
@@ -437,8 +441,10 @@ internal static class SkydiveLive
                         }
                         if (++count == 1 || count % 10 == 0)
                             status($"实时视频 {width}×{height} · 写入 {count} 帧 · 已收到 {drive.Confirmed} 步回执");
+                        sample?.Dispose(); // let a queued dispatch revalidate before the next read
                         long delay = 100 - (Environment.TickCount64 - started);
                         if (delay > 0) await Task.Delay((int)delay, token);
+                        else if (sample != null) await Task.Yield();
                     }
                     async Task VideoLoop()
                     {
@@ -453,9 +459,18 @@ internal static class SkydiveLive
                         catch (Exception error) when (!token.IsCancellationRequested)
                         {
                             FailureLog.Write("sky.video-pump", code: error.HResult, localOnly: true, level: FailureLog.Level.Warning);
+                            if (error is CodexFailure { Issue: CodexIssue.FirstVideo or CodexIssue.VideoIdle or CodexIssue.InputEvidence })
+                                drive.StopTrace.Mark(SkyStopReason.Timeout);
                             interrupted ??= error is CodexFailure { Issue: not null } known ? known : SkyFramePolicy.Failure(CodexIssue.CaptureCopy);
                             deadline.Cancel();
                             throw;
+                        }
+                        finally
+                        {
+                            FailureLog.Write("sky.frame-count", correlation: drive.StopTrace.Id, code: frames.Continuous,
+                                observations: frames.Samples, elapsedMs: frames.Age(Environment.TickCount64), localOnly: true, level: FailureLog.Level.Info);
+                            FailureLog.Write("sky.frame-misses", correlation: drive.StopTrace.Id, code: frames.Misses,
+                                localOnly: true, level: FailureLog.Level.Info);
                         }
                     }
                     if (drive.Bound != null)
@@ -507,7 +522,20 @@ internal static class SkydiveLive
                         }
                         if (console && !round.Active && drive.Control.Voice.Enabled) { RetireEarlierCommands(); round.Start(); round.Published(false); }
                         if (drive.Bound == null) await VideoFrame();
-                        else if (!drive.Control.Connected || drive.Control.WaitingForFrame) { await Task.Delay(20, token); continue; }
+                        else if (!drive.Control.Connected) { await Task.Delay(20, token); continue; }
+                        else if (drive.Control.WaitingForFrame)
+                        {
+                            // Drain in order. Never resurrect waits or input issued against an unavailable scene.
+                            if (pending == null && ready.Reader.TryRead(out var stale)) pending = stale;
+                            if (pending != null)
+                            {
+                                pending.Deny(SkyDeny.Superseded);
+                                await Commit('K', pending.TakeReceipt(), 'B');
+                                pending = null;
+                            }
+                            else await Task.Delay(20, token);
+                            continue;
+                        }
                         if (console && round.Expired) { await EndRound(); continue; }
                         // Command scheduling is independent of video. Only the paired probe shares its frame reader.
                         if (pending == null && ready.Reader.TryRead(out var next)) pending = next;
@@ -652,6 +680,7 @@ internal static class SkydiveLive
                 string step = phase switch { 1 => "本机请求", 2 => "实时信令", 3 => "数据通道", 4 => "首帧", _ => "运行中" };
                 if (deadline.IsCancellationRequested)
                 {
+                    if (drive?.Control.VoiceFailure != true) drive?.StopTrace.Mark(SkyStopReason.Timeout);
                     FailureLog.Write("sky.transport-deadline", code: phase, localOnly: true, level: FailureLog.Level.Warning);
                     if (drive?.Control.VoiceFailure == true) throw new CodexFailure("录音输入不可用，请检查设备或关闭本轮语音。", CodexIssue.Interrupted);
                     throw new CodexFailure($"{step}阶段超时，已停止本轮。", CodexIssue.Timeout);

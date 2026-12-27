@@ -13,7 +13,7 @@ public sealed partial class MainWindow
     private int _driveGeneration, _pickerGeneration;
     private CodexWindow? _driveTarget, _selection;
     private SkydiveConfig? _driveConfig;
-    private bool _driveManualLocked, _explicitTarget;
+    private bool _explicitTarget;
     private string? _driveResult;
     private string _driveText = "";
     private SkyRunControl? _driveControl;
@@ -169,8 +169,9 @@ public sealed partial class MainWindow
             if (_external != null || _driveStopping || DriveConflict) return;
             if (_driveControl is { Connected: true, VoiceAllowed: true } control)
             {
-                if (control.Voice.Enabled) control.Voice.Mute();
-                else if (!control.ClosingRound && _driveTarget is { } target && DriveCurrent(target) && !DriveSession.Revoked) control.Voice.Enable();
+                if (control.Voice.Enabled || control.PreparingMic ||
+                    _driveTarget is { } target && DriveCurrent(target) && !DriveSession.Revoked)
+                    control.ToggleMic(Environment.TickCount64);
             }
             else
             {
@@ -200,13 +201,13 @@ public sealed partial class MainWindow
             if (!_headerDrive || _driveStopping || DriveSession.Releasing) return;
             if (_external != null && (!ExternalCurrent || DriveConflict))
             {
-                CancelHeaderDrive("外部请求已过期、调用方失联或授权已撤销。");
+                CancelHeaderDrive("外部请求已过期、调用方失联或授权已撤销。", SkyStopReason.External);
                 return;
             }
             if (DriveSession.HeaderOwns && (DriveConflict || DriveSession.Revoked ||
                 (!_driveBusy && DriveSession.PreviewExpired) || (_driveTarget is { } w && !DriveCurrent(w))))
             {
-                CancelHeaderDrive("窗口、配置、输入锁或连接状态变化，请重新选择目标。");
+                CancelHeaderDrive("窗口、配置、输入锁或连接状态变化，请重新选择目标。", DriveInvalidReason());
                 return;
             }
             SelectDefault();
@@ -240,8 +241,15 @@ public sealed partial class MainWindow
         DriveChoices.Children.Clear();
     }
 
+    private SkyStopReason DriveInvalidReason() => _driveTarget is not { } w ? SkyStopReason.Target :
+        VM.AllInputLocked(w.Target.Channel) ? SkyStopReason.TotalLock :
+        !w.Controlled && VM.IsSurfaceInputLocked(w.Target.Channel) ? SkyStopReason.ProbeLock :
+        !ReferenceEquals(_driveConfig, VM.Config.Skydive) || w.Controlled && !VM.Config.Skydive.ControlEnabled ? SkyStopReason.Configuration :
+        !w.Target.Current ? SkyStopReason.Connection : SkyStopReason.Target;
+
     private bool DriveCurrent(CodexWindow window) => _headerDrive && ExternalCurrent && !DriveConflict && ReferenceEquals(_driveTarget, window) &&
-        ReferenceEquals(_driveConfig, VM.Config.Skydive) && (!VM.IsSurfaceInputLocked(window.Target.Channel) ? !_driveManualLocked : window.Controlled && _driveManualLocked) &&
+        ReferenceEquals(_driveConfig, VM.Config.Skydive) && !SkyStopTrace.Blocked(window.Controlled,
+            VM.IsSurfaceInputLocked(window.Target.Channel), VM.AllInputLocked(window.Target.Channel)) &&
         (!window.Controlled || VM.Config.Skydive.ControlEnabled) &&
         window.Target.Current && VM.CodexTargetFor(window.Target.Channel) == window.Target;
 
@@ -272,10 +280,10 @@ public sealed partial class MainWindow
         DriveSend.IsEnabled = CanSendDrive;
         bool error = _driveResult?.StartsWith("[SKY-", StringComparison.Ordinal) == true;
         DriveProgress.Visibility = waiting || error || _driveHint != null || _external != null || target == null || Environment.TickCount64 < _notSentUntil ? Visibility.Visible : Visibility.Collapsed;
-        DriveProgress.Text = _driveStopping ? "停止中" : paused ? "已暂停" : control?.WaitingForFrame == true ? "等待新帧" : recording ? $"开麦 {control!.Voice.Remaining}s" :
+        DriveProgress.Text = _driveStopping ? "停止中" : paused ? "已暂停" : control?.WaitingForFrame == true ? "等待新帧" : control?.PreparingMic == true ? "开麦核验中" : recording ? $"开麦 {control!.Voice.Remaining}s" :
             control?.ClosingRound == true ? "收尾中" : control?.Sending == true ? "发送中" :
             Environment.TickCount64 < _notSentUntil ? "未发送" : live && Environment.TickCount64 < _sentNoticeUntil ? "已发送" :
-            live ? control!.LiveHint is { } hint ? (hint.StartsWith("AI · ", StringComparison.Ordinal) ? "共享 · AI 提示" : "共享 · 受限") : _driveHint ?? (target?.Monitor == true ? "整屏共享" : "共享中") : running ? "连接中" : waiting ? "核验中" :
+            live ? control!.LiveHint is { } hint ? (hint.StartsWith("AI · ", StringComparison.Ordinal) ? "共享 · AI 提示" : "共享 · 受限") : control.StaticSharing ? "静态共享" : _driveHint ?? (target?.Monitor == true ? "整屏共享" : "共享中") : running ? "连接中" : waiting ? "核验中" :
             _external != null ? "Agent 请求" : _driveHint ?? (error ? _driveResult!.Split(']')[0].TrimStart('[') : "未就绪");
         ToolTipService.SetToolTip(DriveProgress, control?.WaitingForFrame == true ? "等待画面更新，已暂停操作并关闭麦克风。" : control?.LiveHint is { } note ? note : recording ? $"开麦 · 音量 {control!.Voice.Level}% · {_driveText}" : _driveResult ?? _driveText);
         DriveCommand.PlaceholderText = paused ? "暂停中，草稿保留" : live ? "输入问题或指令，回车发送" :
@@ -283,7 +291,7 @@ public sealed partial class MainWindow
         DriveMic.IsEnabled = _external == null && live && control!.MediaReady && !control.ClosingRound;
         DriveMicIcon.Glyph = recording ? "\uE720" : "\uEC54";
         DriveMicIcon.Foreground = new SolidColorBrush(recording ? Microsoft.UI.Colors.OrangeRed : Microsoft.UI.Colors.Gray);
-        string mic = recording ? "关闭麦克风" : live && control!.VoiceAllowed ? "开麦并实时发送，最多 15 秒" : "请先开启并在设置中选好麦克风";
+        string mic = control?.PreparingMic == true ? "取消开麦" : recording ? "关闭麦克风" : live && control!.VoiceAllowed ? "开麦并实时发送，最多 15 秒" : "请先开启并在设置中选好麦克风";
         AutomationProperties.SetName(DriveMic, mic);
         ToolTipService.SetToolTip(DriveMic, mic);
         DrivePlayIcon.Glyph = running && !paused ? "\uE769" : "\uE768";
@@ -294,7 +302,7 @@ public sealed partial class MainWindow
             (running ? live || control!.CanResume : !waiting && !DriveSession.Blocked && target != null && !DriveSession.Busy);
     }
 
-    private async void CancelHeaderDrive(string reason)
+    private async void CancelHeaderDrive(string reason, SkyStopReason cause = SkyStopReason.User)
     {
         if (_driveStopping || (!_headerDrive && !DriveSession.HeaderOwns && _external == null)) return;
         _external?.Update("stopping");
@@ -307,7 +315,8 @@ public sealed partial class MainWindow
         {
             DriveMessage("正在停止并核对输入…");
             RefreshDriveHeader();
-            await DriveSession.StopAsync();
+            await DriveSession.StopAsync(cause);
+            reason = DriveSession.StopTrace.Message ?? reason;
             DriveSession.HeaderOwns = false;
         }
         FinishExternal(_externalStop);
@@ -325,7 +334,7 @@ public sealed partial class MainWindow
     {
         if (w.Controlled && !w.Foreground) return "请先将目标切到副会话前台";
         if (!w.Controlled && !w.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase)) return "请在设置中允许普通目标";
-        if (!w.Controlled && locked) return "专用探针要求解除人工输入锁";
+        if (SkyStopTrace.Blocked(w.Controlled, locked, false)) return "专用探针要求解除人工输入锁";
         return null;
     }
 
@@ -396,7 +405,7 @@ public sealed partial class MainWindow
         var config = VM.Config.Skydive;
         bool console = external == null && window.Controlled;
         string instruction = DriveCommand.Text.Trim();
-        if (external != null && (!ExternalCurrent || DriveCommand.Text != _externalText)) { CancelHeaderDrive("外部授权已变化。"); return; }
+        if (external != null && (!ExternalCurrent || DriveCommand.Text != _externalText)) { CancelHeaderDrive("外部授权已变化。", SkyStopReason.External); return; }
         if (VM.CodexTargetFor(window.Target.Channel) != window.Target || window.Controlled && !config.ControlEnabled ||
             !window.Monitor && window.ReferenceExpired)
         {
@@ -410,14 +419,17 @@ public sealed partial class MainWindow
         _driveBusy = DriveSession.HeaderOwns = true;
         _driveTarget = window;
         _driveConfig = config;
-        _driveManualLocked = VM.IsSurfaceInputLocked(window.Target.Channel);
         _driveHint = _driveResult = null;
         DriveTargetFlyout.Hide();
         bool succeeded = false;
         bool Current() => generation == _driveGeneration && _headerDrive && !_driveStopping && !_exiting && ReferenceEquals(ContentFrame.Content, page);
         void Validate()
         {
-            if (!Current() || !DriveCurrent(window) || !DriveSession.HeaderOwns || !ReferenceEquals(external, _external)) throw SkyReceipt.Invalid();
+            if (!Current() || !DriveCurrent(window) || !DriveSession.HeaderOwns || !ReferenceEquals(external, _external))
+            {
+                DriveSession.StopTrace.Mark(DriveInvalidReason());
+                throw new CodexFailure("窗口、配置或原连接已变化，已停止共享。", CodexIssue.Target);
+            }
         }
         void Report(string message) { if (Current()) DriveMessage(message); }
         Task Show(CodexFrame frame, CancellationToken token) { token.ThrowIfCancellationRequested(); Validate(); return Task.CompletedTask; }
@@ -427,7 +439,7 @@ public sealed partial class MainWindow
             await DriveSession.ExecuteAsync(async ct =>
             {
                 Validate();
-                if (DriveRestriction(window, null, _driveManualLocked) is string reason) throw new CodexFailure(reason, CodexIssue.Target);
+                if (DriveRestriction(window, null, VM.IsSurfaceInputLocked(window.Target.Channel)) is string reason) throw new CodexFailure(reason, CodexIssue.Target);
                 SkydiveEngine.Validate(config.RealtimeModel, config.ReasoningEffort);
                 CodexAccount owner;
                 using (var client = await CodexAppServerClient.StartAsync(ct))
@@ -495,11 +507,12 @@ public sealed partial class MainWindow
         catch (Exception error)
         {
             var issue = (error as CodexFailure)?.Issue ?? (error is OperationCanceledException ? CodexIssue.Cancelled : CodexIssue.LocalTest);
-            FailureLog.Write("sky.header-drive", code: (int)issue, level: FailureLog.Level.Warning);
+            FailureLog.Write("sky.header-drive", correlation: DriveSession.StopTrace.Id, code: (int)issue, level: FailureLog.Level.Warning);
             if (Current())
             {
                 _driveResult = DriveSession.InputUncertain ? FreeRdpChannelInput.UncertainMessage :
-                    $"[SKY-{(int)issue}] " + (error is CodexFailure known ? known.Message :
+                    $"[SKY-{(int)issue}] " + (issue is CodexIssue.Cancelled or CodexIssue.Target && DriveSession.StopTrace.Message is { } message ? message :
+                        error is CodexFailure known ? known.Message :
                         _driveControl?.VoiceFailure == true ? "麦克风不可用或权限被拒绝，请检查录音设备。" :
                         error is TimeoutException ? "暂停或等待已超时，请重新开始。" : "操作中止，请检查账号、窗口和连接。");
                 Report(_driveResult);

@@ -61,10 +61,32 @@ internal static class CodexChannelChecks
         Check(CodexObservationGuard.InControl(alias));
         CodexObservationGuard.VerifiedIdle(a);
         Check(!CodexObservationGuard.InControl(alias));
-        using var grant = CodexObservationGuard.TryObserve(a) ?? throw new Exception("admission leaked");
+        foreach (bool locked in new[] { true, false, true })
+        {
+            Check(!SkyStopTrace.Blocked(true, locked, false));
+            Check(SkyStopTrace.Blocked(true, locked, true));
+            Check(!SkyStopTrace.StopForManualLock(locked, true, true, true));
+            Check(!SkyStopTrace.StopForManualLock(locked, true, false, false));
+            Check(SkyStopTrace.StopForManualLock(locked, true, false, true) == locked);
+        }
+        var emergency = new SkyStopTrace();
+        using (var active = CodexObservationGuard.TryObserve(a, emergency) ?? throw new Exception("busy"))
+        {
+            Check(active.TryControl());
+            using var blocked = CodexObservationGuard.BeginManual(alias);
+            Check(blocked.Blocked && !active.Token.IsCancellationRequested);
+            Check(CodexObservationGuard.StopAutomation() && active.Token.IsCancellationRequested);
+            active.ManualInput();
+            Check(emergency.Reason == SkyStopReason.Emergency);
+        }
+        var origin = new SkyStopTrace();
+        using var grant = CodexObservationGuard.TryObserve(a, origin) ?? throw new Exception("admission leaked");
         Check(grant.TryControl());
         ChannelControlCoordinator.ReplaceLocks([alias]);
         Check(grant.Token.IsCancellationRequested && ChannelControlCoordinator.Locked(a));
+        origin.Mark(SkyStopReason.Unknown);
+        Check(origin.Reason == SkyStopReason.TotalLock && origin.Id != emergency.Id);
+        Console.WriteLine("PASS Skydive lock separation: manual, probe, exclusive, emergency, alias and first cause");
         grant.Dispose();
         using (var manual = CodexObservationGuard.BeginManual(a)) Check(manual.Blocked);
         Check(CodexObservationGuard.TryObserve(a) == null);

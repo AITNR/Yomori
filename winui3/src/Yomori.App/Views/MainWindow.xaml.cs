@@ -931,8 +931,8 @@ public sealed partial class MainWindow : Window
         {
             SyncOcclusionGate();
         }
-        else if (VM.CodexSessions.HeaderOwns) CancelHeaderDrive("主控已失焦，已撤销本轮授权。");
-        else if (VM.CodexSessions.Testing) _ = VM.CodexSessions.StopAsync();
+        else if (VM.CodexSessions.HeaderOwns) CancelHeaderDrive("主控已失焦，已撤销本轮授权。", SkyStopReason.Focus);
+        else if (VM.CodexSessions.Testing) _ = VM.CodexSessions.StopAsync(SkyStopReason.Focus);
     }
 
     private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
@@ -1461,7 +1461,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        CancelHeaderDrive("正在退出。");
+        CancelHeaderDrive("正在退出。", SkyStopReason.Exit);
         _exiting = true;
         var correlation = diagnosticCorrelation ?? Guid.NewGuid().ToString("N")[..12];
         Services.TelemetryService.FinalizeSession();
@@ -3148,7 +3148,7 @@ public sealed partial class MainWindow : Window
 
     private async Task SwitchWorkspaceAsync(Views.TaskWorkspacePage workspace, string tag)
     {
-        CancelHeaderDrive("页面切换，已停止 Drive。");
+        CancelHeaderDrive("页面切换，已停止 Drive。", SkyStopReason.Navigation);
         if (CurrentChannelFlyout?.IsOpen == true) CurrentChannelFlyout.Hide();
         _scriptSettingsTransitionActive = true;
         try
@@ -3188,7 +3188,7 @@ public sealed partial class MainWindow : Window
 
     private void NavigateToCore(string tag, bool animate)
     {
-        CancelHeaderDrive("页面切换，已停止 Drive。");
+        CancelHeaderDrive("页面切换，已停止 Drive。", SkyStopReason.Navigation);
         if (CurrentChannelFlyout?.IsOpen == true) CurrentChannelFlyout.Hide();
         var returningHome = ContentFrame.Content is not null and not Views.HomePage;
         _homeEntrance.Stop();
@@ -3496,7 +3496,7 @@ public sealed partial class MainWindow : Window
         bool automationStopped = CodexObservationGuard.StopAutomation();
         if (VM.CodexSessions.HeaderOwns || _external != null)
         {
-            CancelHeaderDrive("已手动停止 Drive。");
+            CancelHeaderDrive("已手动停止 Drive。", SkyStopReason.Emergency);
             e.Handled = true;
             return;
         }

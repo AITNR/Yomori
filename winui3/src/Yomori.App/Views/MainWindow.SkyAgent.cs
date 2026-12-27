@@ -101,7 +101,7 @@ public sealed partial class MainWindow
             var accepted = _external;
             _skyShutdown = lifetime.Register(() => DispatcherQueue.TryEnqueue(() =>
             {
-                if (ReferenceEquals(_external, accepted)) CancelHeaderDrive("MCP 连接已关闭，本轮已撤销。");
+                if (ReferenceEquals(_external, accepted)) CancelHeaderDrive("MCP 连接已关闭，本轮已撤销。", SkyStopReason.External);
             }));
             _externalStrategy = request.Strategy;
             _externalText = request.Text;
@@ -119,7 +119,7 @@ public sealed partial class MainWindow
         if (request.Action is "stop" or "handoff")
         {
             if (!_driveStopping) _externalStop = request.Action == "handoff" ? "handed_off" : "cancelled";
-            CancelHeaderDrive("外部 Agent 已请求停止或交还，未确认操作不重放。");
+            CancelHeaderDrive("外部 Agent 已请求停止或交还，未确认操作不重放。", SkyStopReason.External);
             return run.Snapshot();
         }
         if (!ExternalCurrent || _driveStopping && request.Action is not ("progress" or "result")) return null;

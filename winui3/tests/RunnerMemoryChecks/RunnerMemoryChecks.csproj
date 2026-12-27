@@ -14,6 +14,7 @@
     <Compile Include="SkydiveConfigChecks.cs" />
     <Compile Include="SkyAgentLoopbackChecks.cs" />
     <Compile Include="../../src/Yomori.App/Services/McpInputBatch.cs" />
+    <Compile Include="../../src/Yomori.App/Services/CodexObservationGuard.cs" />
     <Compile Include="../../src/Yomori.App/Services/SkyAgentRequest.cs" />
     <Compile Include="../../src/Yomori.App/Services/SkydiveVoice.cs" />
     <Compile Include="../../src/Yomori.App/Services/YomoriMcpServer.Skydive.cs" />

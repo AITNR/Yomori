@@ -1004,8 +1004,8 @@ static async Task CheckGpuReplies(AgentSessionServer server, FakeAgent agent, st
     Require(server.IndependentInput(generation, "verified-replacement"), "Rejected confirmation blocked a later valid request");
 
     // The real TCP server must accept an empty no-write response only for a scoped live read.
-    Task<(McpReplyFrame Reply, string Generation, int Epoch)> ReadLive(string mode) => server.CaptureGpuAsync(
-        new McpCallFrame { Op = "gpu_v2_png", Key = "synthetic", Text = "slot", ProcessExe = "fixture.exe", Button = mode,
+    Task<(McpReplyFrame Reply, string Generation, int Epoch)> ReadLive(string mode, int phase = 0) => server.CaptureGpuAsync(
+        new McpCallFrame { Op = "gpu_v2_png", Key = "synthetic", Text = "slot", ProcessExe = "fixture.exe", Button = mode, X = phase,
             Width = width, Height = height }, generation, token, epoch, drainObservation: true);
     var idle = ReadLive("sky-frame-v1");
     agent.Reply(agent.Expect("gpu_v2_png"), true, "sky_frame_idle_v1");
@@ -1029,6 +1029,24 @@ static async Task CheckGpuReplies(AgentSessionServer server, FakeAgent agent, st
     FrameReplyValidation.CheckCapture((await fresh).Reply, width, height, 17, null, false);
     Require(!server.IndependentInput(generation, "verified-replacement"), "Unconfirmed fresh frame granted input");
     Console.WriteLine("PASS Skydive idle TCP: no binding, invalid idle rejected, copy failure, fresh frame after idle");
+    McpReplyFrame SampleReply(string data) => new() { Ok = true, Data = data, FrameSeq = 19, Width = width, Height = height,
+        SourceWidth = width, SourceHeight = height, CapturedAtMs = now + 2 };
+    foreach (var badSample in new[] { ("sky-frame-v1", 2, "sky_sample_v1:19"), ("sky-sample-v1", 1, "sky_sample_v1:19"),
+        ("sky-sample-v1", 2, "sky_sample_v1:20"), ("sky-sample-v1", 2, "sky_frame_stale_v1") })
+    {
+        var rejected = ReadLive(badSample.Item1, badSample.Item2);
+        agent.Reply(agent.Expect("gpu_v2_png"), SampleReply(badSample.Item3));
+        await ExpectFailureAsync(rejected);
+    }
+    var quietRead = ReadLive("sky-sample-v1", 2);
+    agent.Reply(agent.Expect("gpu_v2_png"), true, "sky_frame_stale_v1");
+    Require((await quietRead).Reply.Data == "sky_frame_idle_v1", "Stale candidates must not mint a frame");
+    var adaptiveRead = ReadLive("sky-sample-v1", 2);
+    agent.Reply(agent.Expect("gpu_v2_png"), SampleReply("sky_sample_v1:19"));
+    var sampledFrame = (await adaptiveRead).Reply;
+    FrameReplyValidation.CheckCapture(sampledFrame, width, height, 18, null, false);
+    Require(sampledFrame.SkySampled && sampledFrame.Data == "19" && sampledFrame.WindowBinding == null, "Sample provenance lost");
+    Console.WriteLine("PASS Skydive adaptive TCP: negotiated provenance, no stale or cross-phase confirmation");
 
     var prior = new McpReplyFrame { FrameSeq = 18, WindowBinding = "previous" };
     Require(FrameReplyValidation.SupervisedFrame(prior, reply, true, false) &&

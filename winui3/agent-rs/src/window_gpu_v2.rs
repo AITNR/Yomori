@@ -83,6 +83,9 @@ impl WindowFrames {
         {
             return Err("SKY_SOURCE".into());
         }
+        if live {
+            self.selection.track_foreground()?;
+        }
         if info && g.scope.is_some() {
             g.live = Default::default();
             g.source = None;
@@ -147,9 +150,9 @@ impl WindowFrames {
             let hwnd = g.target.window.hwnd;
             let create = || match monitor {
                 Some((handle, _, _)) => {
-                    WindowSource::new_monitor(handle, w, h, luid, report, false)
+                    WindowSource::new_monitor(handle, w, h, luid, report.clone(), false)
                 }
-                None => WindowSource::new(hwnd, w, h, luid, report),
+                None => WindowSource::new(hwnd, w, h, luid, report.clone()),
             };
             let target = &g.target;
             let scope = g.scope;
@@ -205,7 +208,7 @@ impl WindowFrames {
             } else if png && !video && exe.eq_ignore_ascii_case("WindowInputProbe.exe") {
                 g.sky_frame = Some((ticks, epoch, began));
             }
-            (ticks, time, ticks.to_string())
+            (ticks, time, g.live.data(ticks))
         };
         Ok(Frame::McpReply {
             id: c.id.clone(),

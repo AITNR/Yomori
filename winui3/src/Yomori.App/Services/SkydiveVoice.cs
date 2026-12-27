@@ -59,10 +59,53 @@ internal sealed class SkyRunControl(string? deviceId)
     internal bool LocalConsole { get; init; }
     internal bool MediaReady { get; set; }
     internal bool WaitingForFrame { get; private set; }
+    internal bool StaticSharing { get; private set; }
+    internal bool PreparingMic { get; private set; }
+    private long _micRequested, _previousVideo;
+    private bool _needFrame;
+    internal bool WantFastFrame()
+    {
+        bool request = _needFrame;
+        _needFrame = false;
+        return request || PreparingMic || Voice.Enabled;
+    }
+    internal void ToggleMic(long now)
+    {
+        if (PreparingMic || Voice.Enabled) { PreparingMic = false; Voice.Mute(); return; }
+        if (!Connected || !VoiceAllowed || !MediaReady || ClosingRound || WaitingForFrame || Paused) return;
+        _micRequested = now;
+        PreparingMic = true;
+    }
+    internal void CheckMic(long now)
+    {
+        if (PreparingMic && now - _micRequested >= 2400 || Voice.Enabled && now - _previousVideo > 350)
+        {
+            PreparingMic = false;
+            Voice.EndRound();
+            Hint("画面刷新不足，麦克风已关闭。请使用文字或待画面恢复后再开麦。", false);
+        }
+    }
+    internal void PublishedVideo(bool sampled, long now)
+    {
+        CheckMic(now);
+        bool changed = StaticSharing != sampled;
+        StaticSharing = sampled;
+        bool prepared = PreparingMic && _previousVideo > _micRequested && now - _previousVideo is >= 0 and <= 350;
+        _previousVideo = now;
+        FrameReady();
+        if (prepared && PreparingMic && Connected && !ClosingRound && !Paused)
+        {
+            PreparingMic = false;
+            Voice.Enable();
+            changed = true;
+        }
+        if (changed) Changed?.Invoke();
+    }
     internal void WaitForFrame()
     {
         if (WaitingForFrame) return;
         WaitingForFrame = true;
+        PreparingMic = StaticSharing = _needFrame = false;
         MediaReady = false;
         Voice.EndRound();
         Voice.Disconnect();
@@ -95,6 +138,7 @@ internal sealed class SkyRunControl(string? deviceId)
     internal void BeginClosing()
     {
         ClosingRound = true;
+        PreparingMic = false;
         DiscardQueued();
         Changed?.Invoke();
     }
@@ -109,6 +153,7 @@ internal sealed class SkyRunControl(string? deviceId)
         if (!LocalConsole || !Connected || WaitingForFrame || Paused || ClosingRound || Sending || string.IsNullOrWhiteSpace(text) ||
             text.Length > 800 || text.Any(char.IsControl) || InstructionStatus == null) return false;
         var id = Guid.NewGuid().ToString("N");
+        _needFrame = true;
         _queued = (id, text);
         InstructionStatus(id, "queued");
         return true;
@@ -135,6 +180,7 @@ internal sealed class SkyRunControl(string? deviceId)
     {
         if (LocalConsole || !Connected || WaitingForFrame || Paused || VoiceAllowed || _queued != null || InstructionStatus == null ||
             !Guid.TryParseExact(id, "N", out _) || string.IsNullOrWhiteSpace(text) || text.Length > 256 || text.Any(char.IsControl)) return false;
+        _needFrame = true;
         _queued = (id, text);
         return true;
     }
@@ -179,6 +225,8 @@ internal sealed class SkyRunControl(string? deviceId)
     {
         Connected = false;
         _hint = null;
+        PreparingMic = StaticSharing = _needFrame = false;
+        _previousVideo = 0;
         WaitingForFrame = ClosingRound = MediaReady = Sharing = false;
         DiscardQueued();
         if (_sending is { } id) InstructionStatus?.Invoke(id, "unknown");

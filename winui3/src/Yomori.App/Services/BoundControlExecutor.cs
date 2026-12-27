@@ -8,6 +8,9 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
 {
     internal const int Limit = 60;
     private readonly InputModeResolver _mode = new(policy);
+    private readonly SkySampleGate _sampling = new();
+    internal IDisposable? TrySample() => _sampling.TrySample(_session?.Current == true && !_reserved && !_uncertain &&
+        _held == 0 && !FreeRdpChannelInput.HasPending);
     private UnifiedInputSession? _session;
     private long _sentAt, _since, _epoch, _ticks, _floor;
     private string? _binding;
@@ -36,10 +39,9 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         if (_session == null) return;
         var session = _session; _session = null;
         if (!await session.EndAsync()) { _uncertain = true; throw SkyReceipt.Invalid(); }
-        // End acknowledged release of all owned buttons. Only settle a previously
-        // acknowledged action with its own later frame, never an in-flight dispatch.
+        // End has no release QPC. A frame after key-down cannot prove this final release.
+        if (SkySampleGate.Released(_reserved, _uncertain, _held, _floor) && _ticks > _floor) Complete();
         _held = 0;
-        if (_reserved && !_uncertain && _floor > 0 && _ticks > _floor) Complete();
     }
     private void Complete()
     {
@@ -51,13 +53,16 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         // Never reset _floor/_ticks, complete the marker or wake an evidence waiter on idle.
         _mode.Reset();
         _sentAt = _since = 0;
+        // A fully released dispatch has its own three-second evidence timer. A single
+        // empty poll must not end it. The reservation prevents sampling or reopening.
+        if (SkySampleGate.Released(_reserved, _uncertain, _held, _floor)) return;
         if (_reserved || _uncertain || _held != 0 || FreeRdpChannelInput.HasPending)
             throw SkyFramePolicy.Failure(CodexIssue.InputEvidence);
     }
     internal void Sent(int width, int height)
     {
         if (_session?.Current != true) throw new CodexFailure("输入会话已失效或按住超时，已停止。", CodexIssue.Target);
-        if (slot.ForegroundChanged)
+        if (slot.ForegroundChanged || _sentAt != 0 && Environment.TickCount64 - _sentAt >= 1500 && !_reserved && _held == 0)
         {
             if (_reserved || _held != 0) throw new CodexFailure("操作期间前台已变化，请核对原目标。", CodexIssue.Target);
             Reset();
@@ -65,8 +70,11 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         _mode.Sample(slot.FrameSequence, slot.CursorMode);
         _sentAt = Environment.TickCount64;
         if (!_mode.Stable || _epoch != _mode.Epoch || _since == 0) { _since = _sentAt; _epoch = _mode.Epoch; }
-        _binding = slot.ConfirmedBinding; _ticks = slot.VideoTicks; _publishedLuma = Luma.ToArray();
+        _binding = slot.ConfirmedBinding;
+        _publishedLuma = Luma.ToArray();
         _width = width; _height = height;
+        if (!SkySampleGate.Evidence(slot.Sampled, slot.VideoTicks, _floor)) return;
+        _ticks = slot.VideoTicks;
         var pulse = _published;
         _published = new(TaskCreationOptions.RunContinuationsAsynchronously);
         pulse.TrySetResult();
@@ -99,6 +107,11 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     }
     internal async Task<int> DispatchAsync(SkyCommandGroup group, Func<long,bool> authorized, int remainingMs, CancellationToken ct)
     {
+        long queued = Environment.TickCount64;
+        using var turn = await _sampling.DispatchAsync(ct);
+        remainingMs -= (int)Math.Clamp(Environment.TickCount64 - queued, 0L, 90_000L);
+        ct.ThrowIfCancellationRequested();
+        check();
         var items = group.Actions();
         var oldest = items.Min(i => i.Received);
         if (items.Any(i => !authorized(i.Received))) throw new SkyRefusal(SkyDeny.Superseded);

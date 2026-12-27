@@ -460,6 +460,7 @@ public sealed class McpReplyFrame : AgentFrame
     [JsonPropertyName("windowBinding")] public string? WindowBinding { get; set; }
     [JsonPropertyName("frameTimingUs")] public long?[]? FrameTimingUs { get; set; }
     [JsonIgnore] internal InputExtensions Extensions { get; init; } = InputExtensions.None;
+    [JsonIgnore] internal bool SkySampled { get; set; }
     [JsonIgnore] internal Dictionary<string, long?>? FrameDiagnostics { get; set; }
     [JsonIgnore] internal bool DeliveryUncertain { get; init; }
     [JsonIgnore] internal bool? CleanupConfirmed { get; init; }

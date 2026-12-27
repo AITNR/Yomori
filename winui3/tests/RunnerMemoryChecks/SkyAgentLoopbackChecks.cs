@@ -57,8 +57,9 @@ namespace Yomori
         private void SyncHeaderRunVisibility() { }
         private void RefreshDriveHeader() { }
         private void DriveMessage(string message) { }
-        private void CancelHeaderDrive(string reason)
+        private void CancelHeaderDrive(string reason, SkyStopReason cause)
         {
+            if (cause != SkyStopReason.External) throw new InvalidOperationException("External cancellation lost its source");
             _driveControl?.Disconnect();
             _driveControl = null;
             _driveTarget = null;
