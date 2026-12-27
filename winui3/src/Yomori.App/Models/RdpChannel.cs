@@ -33,6 +33,7 @@ public sealed class RdpChannel : ObservableObject, ICloneable
     private bool _enabled = true;
     private bool _localMuted;
     private bool _inputLocked;
+    private bool _allInputLocked;
 
     /// <summary>生成一个通道 id（8 位十六进制，够用且不啰嗦）。</summary>
     public static string NewId() => Guid.NewGuid().ToString("N")[..8];
@@ -192,6 +193,13 @@ public sealed class RdpChannel : ObservableObject, ICloneable
     {
         get => _inputLocked;
         set => SetProperty(ref _inputLocked, value);
+    }
+
+    [JsonPropertyName("all_input_locked")]
+    public bool AllInputLocked
+    {
+        get => _allInputLocked;
+        set => SetProperty(ref _allInputLocked, value);
     }
 
     /// <summary>停用后该通道的任务不会被下发（开始执行时归入"未启动"并给出原因）。</summary>

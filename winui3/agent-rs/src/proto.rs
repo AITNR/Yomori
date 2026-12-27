@@ -55,6 +55,8 @@ fn is_false(value: &bool) -> bool { !*value }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WindowInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_source: Option<String>,
     pub action: String,
     pub binding: Option<String>,
     pub frame_seq: Option<i64>,

@@ -1,0 +1,239 @@
+//! A dedicated GPU source for a single supervised foreground lifetime. A desktop
+//! source changes the image coordinates, never the application allowed to receive input.
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Scope {
+    pub(super) monitor: Option<(isize, u32, u32)>,
+    dpi: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct CursorInfo {
+    size: u32,
+    flags: u32,
+    cursor: isize,
+    position: Point,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetDpiForWindow(hwnd: isize) -> u32;
+    fn GetCursorInfo(info: *mut CursorInfo) -> i32;
+    fn GetClipCursor(rect: *mut Rect) -> i32;
+    fn GetSystemMetrics(index: i32) -> i32;
+    fn GetAsyncKeyState(key: i32) -> i16;
+    fn GetWindow(hwnd: isize, cmd: u32) -> isize;
+}
+
+fn allowed(exe: &str) -> bool {
+    !matches!(
+        exe.to_ascii_lowercase().as_str(),
+        "windowinputprobe.exe"
+            | "yomori.exe"
+            | "yomori.agent.exe"
+            | "consent.exe"
+            | "credentialuibroker.exe"
+            | "logonui.exe"
+            | "lockapp.exe"
+            | "winlogon.exe"
+            | "explorer.exe"
+            | "taskmgr.exe"
+            | "regedit.exe"
+            | "systemsettings.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "windowsterminal.exe"
+            | "conhost.exe"
+            | "mstsc.exe"
+            | "runas.exe"
+            | "keepass.exe"
+            | "keepassxc.exe"
+            | "1password.exe"
+            | "bitwarden.exe"
+    )
+}
+
+impl Scope {
+    pub(super) fn open(target: &BoundWindow, desktop: bool) -> Result<Self, String> {
+        let _pixels = PhysicalPixels::enter()?;
+        target.verify()?;
+        let hwnd = target.window.hwnd;
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        if dpi == 0
+            || !allowed(&target.exe)
+            || target.life.is_none()
+            || unsafe { GetWindow(hwnd, 4) } != 0
+            || !crate::gpu_direct_capture::interactive_desktop(|_, _| {})
+            || !target.sky_focus_safe()
+        {
+            return Err("SKY_FOREGROUND_UNSAFE".into());
+        }
+        let r = target.window.client;
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        for (x, y) in [
+            (0, 0),
+            (w - 1, 0),
+            (0, h - 1),
+            (w - 1, h - 1),
+            (w / 2, h / 2),
+        ] {
+            target.click_position(x, y)?;
+        }
+        let monitor = if desktop {
+            let (handle, width, height) = wgc_capture::query_primary_monitor_info()
+                .monitor
+                .ok_or("SKY_MONITOR")?;
+            let metric = |i| unsafe { GetSystemMetrics(i) };
+            if metric(80) != 1
+                || metric(76) != 0
+                || metric(77) != 0
+                || metric(78) != width as i32
+                || metric(79) != height as i32
+                || r.left < 0
+                || r.top < 0
+                || r.right > metric(78)
+                || r.bottom > metric(79)
+            {
+                return Err("SKY_MONITOR".into());
+            }
+            Some((handle, width, height))
+        } else {
+            None
+        };
+        Ok(Self { monitor, dpi })
+    }
+
+    pub(super) fn verify(self, target: &BoundWindow) -> Result<(), String> {
+        if Self::open(target, self.monitor.is_some())? != self {
+            return Err("SKY_LAYOUT_CHANGED".into());
+        }
+        Ok(())
+    }
+}
+
+fn classify(visible: bool, confined: bool, centered: bool, captured: bool) -> &'static str {
+    match (visible, confined, centered, captured) {
+        (true, _, _, false) => "absolute",
+        (false, true, true, _) | (false, _, true, true) => "relative",
+        _ => "unknown",
+    }
+}
+
+fn modifiers_safe(own_shift: bool, down: impl Fn(i32) -> bool) -> bool {
+    // VK_SHIFT and VK_LSHIFT must agree with the tracked left Shift in this lease.
+    // The right Shift and all control/system modifiers are never part of an action.
+    down(0x10) == own_shift
+        && down(0xa0) == own_shift
+        && ![0xa1, 0x11, 0x12, 0x5b, 0x5c].iter().any(|&key| down(key))
+}
+
+#[test]
+fn external_shift_never_modifies_a_supervised_action() {
+    let left = |key| matches!(key, 0x10 | 0xa0);
+    assert!(modifiers_safe(false, |_| false));
+    assert!(!modifiers_safe(false, left));
+    assert!(modifiers_safe(true, left));
+    assert!(!modifiers_safe(true, |_| false));
+    assert!(!modifiers_safe(true, |k| left(k) || k == 0xa1));
+    assert!(!modifiers_safe(false, |k| k == 0xa1));
+}
+
+impl WindowFrames {
+    // Renew only an existing, precisely scoped lifetime. Discard all capture and
+    // input evidence while idle; only a new WGC frame can arm the next action.
+    pub(crate) fn sky_idle(
+        &mut self,
+        c: &desktop::CallParams,
+        exe: &str,
+        epoch: u64,
+    ) -> Result<String, String> {
+        if epoch != self.epoch || self.input_fence.is_some() {
+            return Err("SKY_STALE".into());
+        }
+        let g = self
+            .sources
+            .iter_mut()
+            .find(|g| {
+                !g.observe
+                    && g.token == c.key
+                    && g.target.exe.eq_ignore_ascii_case(exe)
+                    && g.last_use.elapsed() < Duration::from_secs(35)
+            })
+            .ok_or("SKY_SOURCE")?;
+        g.scope.ok_or("SKY_SCOPE")?.verify(&g.target)?;
+        g.source = None;
+        g.pending = None;
+        g.last_use = Instant::now();
+        if self.input_gpu.as_ref() == Some(&g.token) {
+            self.latest_input = None;
+            self.sky_confirmation = None;
+            self.input_gpu = None;
+            self.last = None;
+        }
+        Ok("idle".into())
+    }
+
+    pub(crate) fn supervised_source(&self) -> bool {
+        self.sources
+            .iter()
+            .any(|g| g.scope.is_some() && self.input_gpu.as_ref() == Some(&g.token))
+    }
+
+    pub(crate) fn sky_scene(
+        &self,
+        target: &BoundWindow,
+        dragging: bool,
+        own_shift: bool,
+    ) -> Result<(&'static str, i32, i32), String> {
+        let _pixels = PhysicalPixels::enter()?;
+        let source = self
+            .sources
+            .iter()
+            .find(|g| {
+                self.input_gpu.as_ref() == Some(&g.token) && &g.target == target && !g.observe
+            })
+            .ok_or("SKY_SOURCE")?;
+        let scope = source.scope.ok_or("SKY_SCOPE")?;
+        scope.verify(target)?;
+        let mut info = CursorInfo {
+            size: std::mem::size_of::<CursorInfo>() as u32,
+            ..Default::default()
+        };
+        let mut clip = Rect::default();
+        if unsafe { GetCursorInfo(&mut info) } == 0
+            || unsafe { GetClipCursor(&mut clip) } == 0
+            || info.flags > 1
+            || !modifiers_safe(own_shift, |vk| unsafe { GetAsyncKeyState(vk) } < 0)
+        {
+            return Err("SKY_CURSOR_UNSAFE".into());
+        }
+        let r = target.window.client;
+        let confined = clip.left >= r.left
+            && clip.top >= r.top
+            && clip.right <= r.right
+            && clip.bottom <= r.bottom;
+        let centered = (info.position.x - (r.left + r.right) / 2).abs() <= 4
+            && (info.position.y - (r.top + r.bottom) / 2).abs() <= 4;
+        let captured = target.sky_captured()?;
+        let mode = classify(info.flags == 1, confined, centered, captured && !dragging);
+        let (x, y) = if scope.monitor.is_some() {
+            (r.left, r.top)
+        } else {
+            (0, 0)
+        };
+        Ok((mode, x, y))
+    }
+}
+
+#[test]
+fn hidden_alone_never_selects_camera() {
+    assert_eq!(classify(false, false, true, false), "unknown");
+    assert_eq!(classify(false, true, false, false), "unknown");
+    assert_eq!(classify(true, false, false, true), "unknown");
+    assert_eq!(classify(false, true, true, false), "relative");
+    assert_eq!(classify(true, false, false, false), "absolute");
+    assert!(!allowed("CONSent.exe") && !allowed("WindowInputProbe.exe") && allowed("notepad.exe"));
+}

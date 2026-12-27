@@ -427,6 +427,15 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                 let timed_frame = diagnostics && matches!(call.op.as_str(), "gpu_control" | "gpu_v2_read");
                 let mut timing = timing_start.map(|_| crate::wgc_capture::export::CaptureTimes::default());
                 let mut reply = match call.op.as_str() {
+                    // A lost acquire reply has no lease id. Process cleanup after the queued
+                    // acquire on this same worker; do not let it overtake the request.
+                    "sky_abort_v2" if call.button.is_empty() => {
+                        let result = owner.window_input.lock().unwrap().abort_sky(&call.key, &call.text, "");
+                        match result {
+                            Ok(()) => desktop::reply_data(call.id, "released".into()),
+                            Err(error) => desktop::fail_reply(&call.id, error),
+                        }
+                    }
                     "queue_capabilities" => desktop::reply_data(call.id, "queue_recovery_v1".into()),
                     "queue_inspect" | "queue_guard" => queue_evidence(&owner, &call),
                     "gpu_video_info" => {
@@ -467,6 +476,24 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         };
                         match result {Ok(data)=>desktop::reply_data(call.id,data),Err(e)=>desktop::fail_reply(&call.id,e)}
                     }
+                    "sky_window_check_v1" | "sky_idle_v1" => {
+                        let current = || {
+                            let state = owner.window_input.lock().unwrap();
+                            !closed.load(Ordering::Acquire) && !abort_mcp.load(Ordering::Acquire)
+                                && !owner.busy.load(Ordering::SeqCst) && !state.blocks_legacy()
+                                && !owner.legacy_uncertain.load(Ordering::Acquire)
+                                && queued.is_some_and(|(e, at)| e == state.epoch() && at.elapsed() < Duration::from_millis(750))
+                        };
+                        let result = if current() {
+                            let exe = process_exe.as_deref().unwrap_or_default();
+                            if call.op == "sky_idle_v1" { windows.sky_idle(&call, exe, queued.unwrap().0) }
+                            else { windows.sky_check(&call, exe, queued.unwrap().0) }
+                        } else { Err("SKY_BUSY".into()) };
+                        match result {
+                            Ok(data) if current() => desktop::reply_data(call.id, data),
+                            _ => desktop::fail_reply(&call.id, "SKY_TARGET_NOT_VERIFIED"),
+                        }
+                    }
                     "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "gpu_v2_confirm" => {
                         let (epoch,leased,owns)={let s=owner.window_input.lock().unwrap();(s.epoch(),s.blocks_legacy(),s.owns_lease(&call.button))};
                         windows.sync_window_epoch(epoch);
@@ -479,6 +506,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         }
                     }
                     "window_capabilities" => WindowFrames::capability(call.id),
+                    "window_input_capabilities" if call.text == "sky_control_v2" => desktop::reply_data(call.id, "sky_control_v2".into()),
                     "window_input_capabilities" if call.text == "window_input_extensions_v1" => desktop::reply_data(call.id,
                         serde_json::json!({"version":1,"input_diagnostics":true,"move_frame_sync":true,"frame_diagnostics":true}).to_string()),
                     "window_input_capabilities" => desktop::reply_data(call.id,
@@ -579,6 +607,19 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                     "observe_window" => {
                         observed_epoch = Some(owner.window_input.lock().unwrap().epoch());
                         windows.observe(call.id, process_exe.as_deref())
+                    }
+                    "window_input" if window_input.as_ref().is_some_and(|input| input.action == "sky_step") => {
+                        let result = match (window_input, queued) {
+                            (Some(input), Some((epoch, received))) => window_input::sky_action::run(&owner.window_input, &windows,
+                                &input, &call, epoch, observed_epoch, received, || closed.load(Ordering::Acquire)
+                                || abort_mcp.load(Ordering::Acquire) || owner.busy.load(Ordering::SeqCst)),
+                            _ => Err("SKY_EXPIRED".into()),
+                        };
+                        observed_epoch = None; // One attempt per confirmed frame, including failed dispatches.
+                        match result {
+                            Ok(data) => desktop::reply_data(call.id, data),
+                            Err(error) => desktop::fail_reply(&call.id, error),
+                        }
                     }
                     "window_input" => {
                         let mut state = owner.window_input.lock().unwrap();
@@ -989,7 +1030,7 @@ fn read_loop<R: std::io::Read>(
                 }
                 let normalized = op.trim().to_ascii_lowercase();
                 let video = matches!(normalized.as_str(), "gpu_video_info" | "gpu_video_read" | "gpu_video_stop" | "gpu_video_release" | "gpu_video_start_v1");
-                let requires_window = video || normalized == "window_video_activate_v1" || matches!(normalized.as_str(), "windows_list" | "window_v2_action" | "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "window_activate" | "gpu_window_info" | "gpu_window_read");
+                let requires_window = video || normalized == "window_video_activate_v1" || matches!(normalized.as_str(), "windows_list" | "window_v2_action" | "sky_window_check_v1" | "sky_idle_v1" | "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "window_activate" | "gpu_window_info" | "gpu_window_read");
                 let invalid = if process_exe.is_some() && !requires_window && !matches!(normalized.as_str(), "observe_window" | "gpu_info" | "gpu_read" | "gpu_control" | "gpu_png") { 1 }
                     else if process_exe.is_none() && requires_window { 2 }
                     else if window_input.is_some() && normalized != "window_input" { 3 }
@@ -1003,6 +1044,14 @@ fn read_loop<R: std::io::Read>(
                 if invalid != 0 {
                     shared.log.trace("agent_mcp_invalid_parameters", &id, 0, invalid, 0);
                     send_mcp_reply(tx, desktop::fail_reply(&id, "窗口参数与操作不匹配"), &shared.log, "回复窗口参数校验")?;
+                } else if op == "sky_abort_v2" && !button.is_empty() {
+                    // An issued lease may currently be dragging. Do not queue behind its worker.
+                    let result = shared.window_input.lock().unwrap().abort_sky(&key, &text, &button);
+                    let reply = match result {
+                        Ok(()) => desktop::reply_data(id, "released".into()),
+                        Err(error) => desktop::fail_reply(&id, error),
+                    };
+                    send_mcp_reply(tx, reply, &shared.log, "确认监督输入释放")?;
                 } else if matches!(normalized.as_str(), "abort" | "release_all" | "window_input_stop") {
                     if normalized != "window_input_stop" { mcp_abort.store(true, Ordering::Release); }
                     let released = shared.window_input.lock().unwrap().stop();
@@ -1039,7 +1088,7 @@ fn read_loop<R: std::io::Read>(
                         send_mcp_reply(tx, desktop::fail_reply(&id, e), &shared.log, "回复只读窗口视频")?;
                     }
                 } else {
-                    let queued = matches!(normalized.as_str(), "window_input" | "window_activate" | "window_v2_action" | "window_video_activate_v1")
+                    let queued = matches!(normalized.as_str(), "window_input" | "window_activate" | "window_v2_action" | "sky_window_check_v1" | "sky_idle_v1" | "window_video_activate_v1")
                         .then(|| (shared.window_input.lock().unwrap().epoch(), Instant::now()));
                     mcp_tx.send(McpWork { call: CallParams {
                         id, op, x, y, end_x, end_y, width, height, max_width,

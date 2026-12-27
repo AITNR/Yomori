@@ -475,3 +475,23 @@ YomoriAgent_<账户名>_<通道 id>
 {"type":"task_stall_reply","id":"command","requestId":"0123456789abcdef0123456789abcdef","index":2,"attemptId":"opaque","result":"pending"}
 ```
 `pending` 不是退出确认；代理执行线程在自然完成/停止等检查之后独立核验并裁决。写出后回执丢失仅查询、不盲重发；最终结果只取该序号的 `task_done`。只提醒的旧主控/旧代理继续使用原有协议。
+
+## Skydive 监督输入扩展 `sky_control_v2`
+
+在同一连接用 `window_input_capabilities` 指定 `text=sky_control_v2`，必须原样返回能力名。`gpu_v2_info` 使用 `sky-window-v1` 或 `sky-desktop-v1` 与显式窗口引用，和只读观察、配套窗、普通控制流分开。`gpu_v2_png` 在这里表示复制 GPU 纹理，`gpu_v2_confirm` 才发放最新帧的窗口绑定。`windowInput.controlSource` 仅监督请求附带，必须匹配原 GPU 源；`binding`、`frameSeq`、`leaseId` 各自独立。旧客户端省略此字段。
+
+`sky_scene` 返回 `absolute`、`relative` 或 `unknown`，不派发。单步依次 `acquire` → `sky_step` → 带租约和 `afterInputSequence` 取帧、确认 → `sky_end`。`button` 为 move/click/wheel/key/drag/relative，`text` 为已确认模式。只支持左键、单格滚动、白名单按键或 Shift 组合，按住 1–300 ms；相对每轴最多 240，分段上限 24。代理分段复核并本地释放。`sky_end` 只归还已清空且具有释放证据的租约，不作通用续租。监督输入异常清理使用 `sky_abort_v2`，不调用连接级 `window_input_stop`。主控在原连接代次和停止代次下发送原申请 ID（`key`）、显存来源（`text`）及已取得的租约 ID（`button`）。有租约时代理直接核对并释放；若申请回包丢失，清理与申请走同一串行队列，不能越过申请。只接受 `released` 回执，旧请求不得关闭替代租约或独立视频。已尝试的动作仍需后续帧证明，单有清理回执不会解除未决保护。
+
+监督租约内的采集与确认必须同时携带正确的 `afterInputSequence`；`sky_end` 还须核对确认帧、来源、租约、释放序号、释放时间及严格晚于释放的采集时间。按住外部 Shift 时停止，只有租约自己跟踪的左 Shift 可参与组合。接收端在发布该批首个动作前处理 `stop` / `hangup`，立即取消本段；`task.finish` / `done` 正常顺序结算。旧代理缺少新能力时更新并重连，不降级。
+
+释放回包须 `dispatched=true`、`held=0`、单调 `input_sequence`、`clock=qpc_100ns` 和正 `released_at_100ns`。后续同来源帧必须严格晚于释放。不确定时保留 `.sky-test-pending`；人工检查并注销原副会话后重新预览，不手工删标记。独立配套窗仍使用原 FreeRDP 实测及窗口事件验证，不自动切换路径。
+
+实时通道允许同一 `batch_seq` 分包推进已有 `command_id` 的 `begin → delta → ready`，不允许批号回退、同号另开指令、重用已完成 ID 或替换草稿中已有字段。时效从首片计算。普通目标将 `key`、`character`、`keys` 和 `modifiers` 的单一明确表示归一化为原有单键或 Shift 加单键；`hold` 必须有唯一时长字段，范围 1–300 ms。`drag` 只接受明确的绝对起终点（`from/to`、两个 `points` 或原有四坐标）。拒绝隐式当前位置、无限等待 `release`、多段路径及冲突字段。`move` 的相对坐标不解释为设备位移，测试窗原有动作限制不变。
+
+### 本机实时待命
+
+普通目标需要同构建代理。`sky_idle_v1` 只核对现有 GPU 来源、窗口寿命、前台、尺寸、会话及状态，丢弃旧取帧和输入证据，不采集或发布画面，不重新选择窗口。连接与待命期间定期复核；绑定无效必须重新选择。下一轮只接受新控制帧。
+
+专用收发器在数据通道建立且收到匹配的 `session.created` 后才回 `R`。检查通知不进入键鼠队列；异常、未知控制和安全消息仍阻断。`H/h` 是本机管道的待命心跳，不发送网络事件；`I/i` 表示一次文字提交及数据通道写入回执，不是模型已执行。普通本机连接不把草稿带入握手，空闲不消耗 90 秒预算。每轮以明确发送或开麦开始，中途修正不续期。结束后清除旧画面码与未发送修正；暂停后恢复到待命，不重发。远端断开时不自动重连。外部 Agent 和配套探针维持原有单次预算。
+
+本机文字在分配新画面码后才发送。服务正常结束前须单独用 `label` 回报当前六位码加 ` done`，再给出 `task.finish` 或 `done`；完成证明只用一次，不能作为键鼠授权。迟到的旧码和没有对应证明的结束请求不结算新一轮。`stop`、`hangup` 和撤回始终优先，不要求完成证明。收尾期间停止接收新指令，尚未写入的文字保留为草稿，须本人重新发送。

@@ -1,0 +1,68 @@
+namespace Yomori.Services;
+
+internal sealed partial class WindowGpuCapture
+{
+    private McpReplyFrame? _confirmed;
+    internal long FrameSequence => _confirmed?.FrameSeq ?? 0;
+    internal string CursorMode { get; private set; } = "unknown";
+    internal int ClientWidth => _slot.Layout.Width;
+    internal int ClientHeight => _slot.Layout.Height;
+
+    internal async Task VerifyIdleAsync(CancellationToken ct)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        if (!Window.Controlled || Expired || _last <= 0) throw SkyReceipt.Invalid();
+        long began = Environment.TickCount64;
+        McpReplyFrame reply;
+        try
+        {
+            reply = await QueryAsync(Window.Target, new McpCallFrame { Op = "sky_idle_v1", Key = _binding,
+                ProcessExe = Window.Exe }, ct).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException ex) when (ex is not AgentSessionServer.CaptureUnconfirmedException)
+        {
+            FailureLog.Write("sky.idle-target", code: ex.HResult, localOnly: true, level: FailureLog.Level.Warning);
+            throw new CodexFailure("目标已变化或代理不支持待命，请确认前台窗口并更新、重连配套代理。", CodexIssue.Target);
+        }
+        if (reply.Data != "idle" || reply.WindowBinding != null || reply.FrameSeq != 0)
+            throw new CodexFailure("无法保持原窗口，请更新配套代理并重新选择目标。", CodexIssue.Target);
+        _confirmed = null;
+        CursorMode = "unknown";
+        _lastReadStarted = began;
+    }
+
+    private async Task ConfirmAsync(McpReplyFrame source, string slot, string? lease, long? after, CancellationToken ct)
+    {
+        var reply = await QueryAsync(Window.Target, new McpCallFrame { Op = "gpu_v2_confirm", Text = slot,
+            Key = source.Data, Button = lease ?? "", AfterInputSequence = after }, ct).ConfigureAwait(false);
+        FrameReplyValidation.CheckConfirmation(reply, source, ClientWidth, ClientHeight);
+        if (reply.FrameSeq <= FrameSequence || _confirmed != null && _confirmed.WindowBinding != reply.WindowBinding)
+            throw SkyReceipt.Invalid();
+        _confirmed = reply;
+        if (lease == null) CursorMode = (await ControlAsync("sky_scene", null, null, ct).ConfigureAwait(false)).Data;
+    }
+
+    internal Task<bool> AbortAsync(string origin, string? lease) => Window.Target.Server.AbortSupervisedAsync(
+        Window.Target.Generation, Window.Target.Epoch, origin, _binding, lease);
+
+    internal async Task<McpReplyFrame> ControlAsync(string kind, string? lease, ControlAction? action, CancellationToken ct, string? acquireId = null)
+    {
+        var t = Window.Target;
+        t.Verify();
+        ct.ThrowIfCancellationRequested();
+        if (!Window.Controlled || _confirmed is not { } source || string.IsNullOrEmpty(source.WindowBinding))
+            throw SkyReceipt.Invalid();
+        FrameReplyValidation.CheckAge(source, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var call = new McpCallFrame { Id = acquireId ?? "", Op = "window_input", WindowInput = new WindowInputFrame { Action = kind,
+            ControlSource = _binding, Binding = source.WindowBinding, FrameSeq = source.FrameSeq, LeaseId = lease },
+            X = action?.X ?? 0, Y = action?.Y ?? 0, EndX = action?.EndX ?? 0, EndY = action?.EndY ?? 0,
+            Delta = action?.Delta ?? 0, HoldMs = action?.Hold ?? 0, Button = action?.Kind ?? "",
+            Key = action?.Key ?? "", Text = action?.Mode ?? "" };
+        var reply = await t.Server.WindowInputAsync(t.Generation, call, ct, () =>
+            !ct.IsCancellationRequested && t.Current && ReferenceEquals(source, _confirmed) &&
+            (action == null || (source.FrameSeq == action.Frame && Environment.TickCount64 - action.Received is >= 0 and < 3000)))
+            .ConfigureAwait(false);
+        if (!reply.Ok || reply.DeliveryUncertain || !t.Current) throw new CodexFailure("代理未确认本步操作，已停止，不会重试。", CodexIssue.Interrupted);
+        return reply;
+    }
+}
