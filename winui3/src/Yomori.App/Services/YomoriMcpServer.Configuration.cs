@@ -233,6 +233,7 @@ public sealed partial class YomoriMcpServer
 
     private object EditPublicChannel(RdpChannel channel, string? revision, JsonElement patch)
     {
+        if (channel.AllInputLocked) return Err("CHANNEL_CONTROL_LOCKED");
         var before = McpConfiguration.Channel.Capture(channel);
         if (revision is not null && revision != McpConfiguration.Digest(before)) return Err("MCP_CONFIG_STALE");
         var after = McpConfiguration.PatchChannel(before, patch, creating: false);
@@ -244,6 +245,7 @@ public sealed partial class YomoriMcpServer
 
     private object RemovePublicChannel(RdpChannel channel, string? revision)
     {
+        if (channel.AllInputLocked) return Err("CHANNEL_CONTROL_LOCKED");
         var before = McpConfiguration.Channel.Capture(channel);
         if (revision is not null && revision != McpConfiguration.Digest(before)) return Err("MCP_CONFIG_STALE");
         var list = _vm.Config.Rdp.Channels;

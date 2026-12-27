@@ -54,6 +54,16 @@ internal static class FrameReplyValidation
         Check(reply, mismatch, "mcp-frame.invalid-capture-reply", "显存帧序号、目标或尺寸无效");
     }
 
+    // Monitor-only proves delivery, never an input binding. A new foreground can be
+    // accepted only by an idle desktop source; a lease stays bound through release.
+    internal static bool SupervisedFrame(McpReplyFrame? previous, McpReplyFrame next, bool monitor, bool leased)
+    {
+        if (next.FrameSeq <= (previous?.FrameSeq ?? 0) || string.IsNullOrEmpty(next.WindowBinding)) return false;
+        if (next.WindowBinding == "monitor-only" && (!monitor || leased)) return false;
+        if (leased && previous == null) return false;
+        return previous == null || previous.WindowBinding == next.WindowBinding || monitor && !leased;
+    }
+
     internal static void CheckConfirmation(McpReplyFrame reply, McpReplyFrame source, int width, int height)
     {
         var mismatch = CheckDimensions(reply, width, height);

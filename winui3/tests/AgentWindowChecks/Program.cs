@@ -5,6 +5,17 @@ using Yomori.Services;
 
 PreviewStallChecks.Run();
 {
+    var routed = new McpCallFrame { Op = "window_input", Button = "drag", WindowInput = new WindowInputFrame {
+        Action = "sky_step", ControlSource = "source", Binding = "bound", FrameSeq = 3, LeaseId = "lease",
+        SkyGesture = new SkyGestureFrame { Button = "right", Cursor = [30, 40], Path = [[30, 40], [50, 60], [70, 80]] } } };
+    var packet = AgentProtocol.Serialize(routed);
+    Require(AgentProtocol.Deserialize(packet) is McpCallFrame { WindowInput.SkyGesture: { Button: "right", Count: 1, Cursor: [30, 40], Path.Length: 3 } },
+        "Supervised gesture did not round-trip");
+    routed.WindowInput = new WindowInputFrame { Action = "move" };
+    Require(!AgentProtocol.Serialize(routed).Contains("skyGesture"), "Legacy input gained supervised fields");
+}
+
+{
     static System.Text.Json.JsonElement Fields(string extra) => System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(
         "{\"channel_id\":\"a\",\"process_exe\":\"app.exe\"," + extra + "}");
     var observer = Fields("\"adapter_luid\":\"1\",\"access\":\"observe\"");
@@ -181,6 +192,10 @@ foreach (var invalidHost in new[] { "", "localhost", "localhost:1", "localhost.i
     Require(!LocalMcpAccess.Accept(local, peer, 23100, invalidHost, null), "Invalid Host accepted");
 var anonymous = new LocalMcpAccess(null);
 var protectedAccess = new LocalMcpAccess("fixture");
+Require(!anonymous.AuthorizesSkydive(null, null, false) && !protectedAccess.AuthorizesSkydive(null, null, false)
+    && !protectedAccess.AuthorizesSkydive("Bearer fixture", null, true)
+    && protectedAccess.AuthorizesSkydive("Bearer fixture", null, false)
+    && protectedAccess.AuthorizesSkydive(null, "fixture", false), "Skydive header gate");
 Require(anonymous.FrameAccess == "loopback" && anonymous.Authorized(null), "Local frames required a token");
 Require(protectedAccess.FrameAccess == "bearer" && !protectedAccess.Authorized(null) &&
     !protectedAccess.Authorized("Bearer wrong") && protectedAccess.Authorized("Bearer fixture") &&
@@ -258,7 +273,8 @@ const string processExe = "sample.exe";
 var keyPath = Path.GetTempFileName();
 var windowJournal = Directory.CreateTempSubdirectory("yomori-window-check-").FullName;
 var key = AgentKeyStore.DeriveKey("fixture-password", user);
-using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+// Includes a full six-second timeout followed by a late video binding receipt.
+using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(35));
 FailureLog.Configure(windowJournal, windowJournal);
 try
 {
@@ -297,6 +313,60 @@ try
     legacyTiming.Report();
     Require(traceLines.Last().Contains("CaptureRpc=1:") && !traceLines.Last().Contains("AgentWork="), "Legacy reply");
     await CheckGpuReplies(server, legacy, pinned, epoch, windowJournal, deadline.Token);
+    using (var stopObservation = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token))
+    {
+        var observing = server.CaptureGpuAsync(new McpCallFrame { Op = "gpu_v2_png", ProcessExe = processExe },
+            pinned, stopObservation.Token, epoch, drainObservation: true);
+        var observation = legacy.Expect("gpu_v2_png");
+        stopObservation.Cancel();
+        Require(!observing.IsCompleted, "Cancelled observation must still drain the pending GPU reply");
+        legacy.Reply(observation, true, "discard");
+        try { await observing; throw new Exception("Revoked observation returned a frame"); }
+        catch (OperationCanceledException) when (!deadline.IsCancellationRequested) { }
+    }
+    using (var cancelVideoProbe = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token))
+    {
+        int reservations = 0;
+        string? reserved = null;
+        var probeCall = new McpCallFrame { Op = "gpu_video_info", Button = "observe", ProcessExe = processExe,
+            Text = new string('a', 32), Key = "123" };
+        var openingVideo = server.CaptureGpuAsync(probeCall, pinned, cancelVideoProbe.Token, epoch,
+            validateReply: reply => { reservations++; reserved = reply.WindowBinding; }, drainObservation: true);
+        var videoProbe = legacy.Expect("gpu_video_info");
+        Require(videoProbe.Button == "observe" && videoProbe.Text == probeCall.Text && videoProbe.WindowInput == null,
+            "Subscription requested an input binding");
+        cancelVideoProbe.Cancel();
+        Require(!openingVideo.IsCompleted, "Released a pending video reservation early");
+        legacy.Reply(videoProbe, true, "123", binding: new string('b', 32));
+        try { await openingVideo; throw new Exception("Cancelled video probe published its binding"); }
+        catch (OperationCanceledException) when (!deadline.IsCancellationRequested) { }
+        Require(reservations == 1 && reserved == new string('b', 32), "Lost or duplicated video reservation");
+        var releasing = server.ReleaseWindowVideoAsync(pinned, processExe, reserved!);
+        var releaseCall = legacy.Expect("gpu_video_release");
+        Require(releaseCall.Key == reserved, "Released another video binding");
+        legacy.Reply(releaseCall, true, "released");
+        await releasing;
+        await ExpectRejection(server.CaptureGpuAsync(new McpCallFrame { Op = "gpu_video_info", Button = "control", Text = probeCall.Text },
+            pinned, deadline.Token, epoch, validateReply: _ => reservations++, drainObservation: true));
+        Require(reservations == 1, "Invalid video request reached the observer");
+        Console.WriteLine("PASS Skydive: late observe-only video reservation drained and released");
+    }
+    await ExpectRejection(server.CaptureGpuAsync(new McpCallFrame { Op = "sky_window_check_v1", Button = "probe", ProcessExe = "game.exe" },
+        pinned, deadline.Token, epoch, drainObservation: true));
+    using (var stopCheck = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token))
+    {
+        var pendingCheck = server.CaptureGpuAsync(new McpCallFrame { Op = "sky_window_check_v1", ProcessExe = "WindowInputProbe.exe",
+            Key = "observation", Text = "121", Button = "probe", X = 320, Y = 180, Width = 640, Height = 360 },
+            pinned, stopCheck.Token, epoch, drainObservation: true);
+        var readOnly = legacy.Expect("sky_window_check_v1");
+        Require(readOnly.Key == "observation" && readOnly.Text == "121" && readOnly.WindowInput == null &&
+            readOnly.AfterInputSequence == null && readOnly.X == 320 && readOnly.Y == 180, "Wrong Skydive observation request");
+        stopCheck.Cancel();
+        Require(!pendingCheck.IsCompleted, "Cancelled check released the gate before its reply");
+        legacy.Reply(readOnly, true, "discard");
+        try { await pendingCheck; throw new Exception("Revoked check returned input evidence"); }
+        catch (OperationCanceledException) when (!deadline.IsCancellationRequested) { }
+    }
     const string ready = """{"active":true,"gpuShared":true,"adapterLuid":123,"sharedTexture":"present:123:a","fatal":false}""";
     const string settling = """{"active":true,"gpuShared":false,"adapterLuid":0,"sharedTexture":"present:123:a","fatal":false,"desktopState":"settling"}""";
     DirectGpuReadiness Binding() => new(server, pinned, "present:123:a", 123, 0);
@@ -496,7 +566,14 @@ try
     await ExpectRejection(wrongVersion);
     var lateVideo = StartVideo();
     var lateCall = legacy.Expect("gpu_video_start_v1");
+    int committedImages = 0;
+    ValueTask CommitSample() { committedImages++; return ValueTask.CompletedTask; }
+    await server.CommitObservation(pinned, epoch, CommitSample);
     server.RevokeCaptures();
+    try { await server.CommitObservation(pinned, epoch, CommitSample); throw new Exception("Stale image committed"); }
+    catch (InvalidOperationException) { Require(committedImages == 1, "Revoked epoch reached the writer"); }
+    await ExpectRejection(server.ReleaseWindowVideoAsync("wrong-generation", processExe, "observe-only", requireReceipt: true));
+    await ExpectRejection(server.StopWindowVideoAsync("wrong-generation", processExe, "observe-only", "video-slot", requireReceipt: true));
     legacy.Reply(lateCall, true, "window_publisher_v1");
     await ExpectRejection(lateVideo);
     await ExpectRejection(StartVideo());
@@ -727,6 +804,26 @@ try
     // A stopped connection's pending monitor frame never gets attributed to a
     // healthy neighboring channel. These use the actual authenticated TCP dispatcher.
     var snapEpoch = server.CaptureEpoch(generation2!)!.Value;
+    var beforeSkyVideo = server.VideoEpoch(generation2!);
+    var missingSky = server.WindowInputAsync(generation2!, new McpCallFrame { Id = "0123456789ab", Op = "window_input",
+        WindowInput = new WindowInputFrame { Action = "acquire", ControlSource = "source-A", Binding = "second-binding", FrameSeq = 2 } }, deadline.Token);
+    var skyRequest = second.Expect("window_input");
+    Require(skyRequest.WindowInput?.ControlSource == "source-A", "Supervised source lost");
+    second.Reply(skyRequest, true, "");
+    Require(await missingSky is { Ok: false, DeliveryUncertain: true }, "Incomplete acquisition succeeded");
+    foreach (string? claimed in new string?[] { null, "lease-A" })
+    {
+        var cleanup = server.AbortSupervisedAsync(generation2!, snapEpoch, skyRequest.Id, "source-A", claimed);
+        var skyAbort = second.Expect("sky_abort_v2");
+        Require(skyAbort.Key == skyRequest.Id && skyAbort.Text == "source-A" && skyAbort.Button == (claimed ?? ""), "Cleanup was not scoped");
+        second.Reply(skyAbort, true, claimed == null ? "wrong" : "released");
+        Require(await cleanup == (claimed != null), "Release receipt not validated");
+    }
+    Require(server.CaptureEpoch(generation2!) == snapEpoch && server.VideoEpoch(generation2!) == beforeSkyVideo,
+        "Supervised cleanup retired a shared stream");
+    Require(!await server.AbortSupervisedAsync(generation2!, snapEpoch - 1, skyRequest.Id, "source-A", "lease-A"),
+        "Old cleanup reached a new control epoch");
+    Console.WriteLine("PASS Skydive: scoped lease abort, missing receipt and epoch isolation");
     var otherSnapEpoch = otherServer.CaptureEpoch(otherGeneration!)!.Value;
     McpCallFrame Snapshot() => new() { Op = "gpu_desktop_snapshot_png", Text = "fixture-private-slot", Key = "123", Width = 320, Height = 180 };
     var firstSnapshot = server.CaptureGpuAsync(Snapshot(), generation2, deadline.Token, snapEpoch);
@@ -781,6 +878,7 @@ try
     using var videoPeer = await Connect(agentVersion: "3.2.25");
     var videoGeneration = server.CurrentGeneration!;
     Require(server.SupportsVideoActivation, "Missing video activation version gate");
+    await WindowVideoRunChecks.Run(server, videoPeer, videoGeneration, deadline.Token);
     var candidates = new[] { new string('a', 32), new string('b', 32) };
     var selector = new string('c', 32);
     IReadOnlySet<string>? preserved = null;
@@ -903,6 +1001,21 @@ static async Task CheckGpuReplies(AgentSessionServer server, FakeAgent agent, st
     agent.Reply(agent.Expect("gpu_v2_confirm"), reply);
     await third;
     Require(server.IndependentInput(generation, "verified-replacement"), "Rejected confirmation blocked a later valid request");
+
+    var prior = new McpReplyFrame { FrameSeq = 18, WindowBinding = "previous" };
+    Require(FrameReplyValidation.SupervisedFrame(prior, reply, true, false) &&
+        !FrameReplyValidation.SupervisedFrame(prior, reply, false, false) &&
+        !FrameReplyValidation.SupervisedFrame(prior, reply, true, true) &&
+        !FrameReplyValidation.SupervisedFrame(reply, reply, true, false), "Foreground or frame fence lost");
+    reply.WindowBinding = "monitor-only";
+    Require(FrameReplyValidation.SupervisedFrame(prior, reply, true, false) &&
+        !FrameReplyValidation.SupervisedFrame(prior, reply, true, true) &&
+        !FrameReplyValidation.SupervisedFrame(null, reply, false, false), "Observation elevated to control");
+    var observation = Confirm();
+    agent.Reply(agent.Expect("gpu_v2_confirm"), reply);
+    await observation;
+    Require(!server.IndependentInput(generation, "monitor-only") && !server.IndependentInput(generation, "verified-replacement"),
+        "Observation retained an input credential");
 
     FrameReplyValidation.CheckCapture(source, width, height, 16, "expected-binding", allowMissingBinding: true);
     source.Data = "private-capture-source";
