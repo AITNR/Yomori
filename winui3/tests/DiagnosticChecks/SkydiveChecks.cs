@@ -358,6 +358,30 @@ internal static class SkydiveChecks
         Console.WriteLine("PASS Skydive command stream, cancellation, one-use proof, bounded actions and receipts");
     }
 
+    private static void EncodingChecks()
+    {
+        SkydiveEncoding.Check(0, 0, 100, 100, 1280, 720);
+        const int invalid = unchecked((int)0x80070057);
+        foreach (var (hr, stage, size, width, height, expected) in new[]
+        {
+            (invalid, 5, 0, 0, 0, "输入视图"), (invalid, 6, 0, 0, 0, "硬件编码器"),
+            (invalid, 999, 0, 0, 0, "阶段 00"), (0, 0, 4, 1280, 720, "阶段 13"),
+            (0, 0, 101, 1280, 720, "阶段 13"), (0, 0, 99, 1279, 720, "阶段 13"),
+            (0, 0, 99, 1280, 0, "阶段 13"), (0, 5, 99, 1280, 720, "阶段 13")
+        })
+        {
+            try { SkydiveEncoding.Check(hr, stage, size, 100, width, height); }
+            catch (CodexFailure e) when (e.Issue == CodexIssue.VideoEncoding)
+            {
+                Require(e.Message.Contains(expected) && e.Message.Contains("0x80070057") == (hr != 0));
+                continue;
+            }
+            throw new InvalidOperationException("Invalid encoded frame accepted");
+        }
+        Require((int)CodexIssue.VideoEncoding == 543 && (int)CodexIssue.Forbidden == 522 && (int)CodexIssue.LocalTest == 403);
+        Console.WriteLine("PASS Skydive encoding diagnostics: stage, HRESULT, dimensions and bounds");
+    }
+
     private static async Task ConsoleChecks()
     {
         long now = 0;
@@ -539,6 +563,7 @@ internal static class SkydiveChecks
         Require(!SkydiveBackend.NativeSdp(Sdp.Replace(Audio, "")) && !SkydiveBackend.NativeSdp(Sdp.Replace(Audio, Audio + Audio)));
         Require(!SkydiveBackend.NativeSdp(Sdp + "\0") && !SkydiveBackend.NativeSdp(Sdp + "m=video 9\r\n"));
         Console.WriteLine("PASS Skydive native SDP envelope: official bidirectional layout, no duplicate or missing section");
+        EncodingChecks();
         await ConsoleChecks();
         await VoiceChecks();
         Commands();

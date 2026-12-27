@@ -14,6 +14,25 @@ namespace {
 using Microsoft::WRL::ComPtr;
 void check(HRESULT hr) { if (FAILED(hr)) throw hr; }
 void require(bool valid) { if (!valid) throw E_FAIL; }
+// Stable numeric stages returned by sky_encode_v3. Keep in sync with SkydiveEncoding.
+enum EncodeStage : UINT {
+    Arguments = 1, Device = 2, Processor = 3, PrivateTexture = 4, InputView = 5,
+    EncoderDiscovery = 6, EncoderSetup = 7, Visibility = 8, Conversion = 9,
+    EncoderInput = 10, EncoderOutput = 11, Bitstream = 12
+};
+
+// A keyed, shader-readable source is a copy source, not the video processor's input view.
+// Deliberately omit its SRV binding, sharing flags and CPU access from this private texture.
+constexpr D3D11_TEXTURE2D_DESC private_input(const D3D11_TEXTURE2D_DESC& src) noexcept {
+    return {src.Width, src.Height, 1, 1, src.Format, {1, 0}, D3D11_USAGE_DEFAULT, 0, 0, 0};
+}
+constexpr auto checked_input = private_input({1920, 1080, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0},
+    D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0,
+    D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX});
+static_assert(checked_input.BindFlags == 0 && checked_input.MiscFlags == 0 && checked_input.CPUAccessFlags == 0 &&
+    checked_input.Usage == D3D11_USAGE_DEFAULT && checked_input.Width == 1920 && checked_input.Height == 1080 &&
+    checked_input.Format == DXGI_FORMAT_B8G8R8A8_UNORM && checked_input.SampleDesc.Count == 1);
+
 struct Activations {
     IMFActivate** items = nullptr;
     UINT32 count = 0;
@@ -59,7 +78,7 @@ struct Encoder {
         }
         return t;
     }
-    void init(ID3D11Texture2D* texture) {
+    void init(ID3D11Texture2D* texture, UINT& stage) {
         texture->GetDevice(&device);
         device->GetImmediateContext(&context);
         ComPtr<ID3D11Multithread> sync;
@@ -68,11 +87,14 @@ struct Encoder {
         check(device.As(&video)); check(context.As(&blit));
         D3D11_TEXTURE2D_DESC d{};
         texture->GetDesc(&d);
-        require(d.Format == DXGI_FORMAT_B8G8R8A8_UNORM && d.Width >= 64 && d.Height >= 64);
+        stage = Arguments;
+        if (d.Format != DXGI_FORMAT_B8G8R8A8_UNORM || d.Width < 64 || d.Height < 64 || d.ArraySize != 1 ||
+            d.MipLevels != 1 || d.SampleDesc.Count != 1 || d.SampleDesc.Quality != 0) throw E_INVALIDARG;
         const double scale = std::min(1., 1280. / std::max(d.Width, d.Height));
         width = UINT(d.Width * scale + 1) & ~1u;
         height = UINT(d.Height * scale + 1) & ~1u;
         require(width >= 64 && height >= 64);
+        stage = Processor;
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC config{};
         config.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
         config.InputWidth = d.Width; config.InputHeight = d.Height;
@@ -83,13 +105,19 @@ struct Encoder {
         check(video->CreateVideoProcessor(formats.Get(), 0, &processor));
         blit->VideoProcessorSetStreamFrameFormat(processor.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
         blit->VideoProcessorSetStreamAutoProcessingMode(processor.Get(), 0, FALSE);
-        d.MiscFlags = 0;
-        check(device->CreateTexture2D(&d, nullptr, &input));
+        stage = PrivateTexture;
+        auto local = private_input(d);
+        check(device->CreateTexture2D(&local, nullptr, &input));
+        stage = InputView;
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC view{};
         view.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
         check(video->CreateVideoProcessorInputView(input.Get(), formats.Get(), &view, &source));
-        d.Width = d.Height = 16; d.Usage = D3D11_USAGE_STAGING; d.BindFlags = 0; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        check(device->CreateTexture2D(&d, nullptr, &probe));
+        stage = PrivateTexture;
+        local.Width = local.Height = 16;
+        local.Usage = D3D11_USAGE_STAGING;
+        local.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        check(device->CreateTexture2D(&local, nullptr, &probe));
+        stage = EncoderDiscovery;
         ComPtr<IDXGIDevice> dxgi;
         ComPtr<IDXGIAdapter> adapter;
         DXGI_ADAPTER_DESC desc{};
@@ -101,7 +129,8 @@ struct Encoder {
         Activations list;
         check(MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
             &in, &out, filter.Get(), &list.items, &list.count));
-        require(list.count > 0);
+        if (!list.count) throw MF_E_TOPO_CODEC_NOT_FOUND;
+        stage = EncoderSetup;
         activation = list.items[0];
         check(activation->ActivateObject(IID_PPV_ARGS(&mft)));
         ComPtr<IMFAttributes> attrs;
@@ -177,12 +206,15 @@ struct Encoder {
         }
         throw E_ABORT;
     }
-    DWORD encode(ID3D11Texture2D* texture, LONGLONG stamp, BYTE* dst, DWORD capacity, UINT code, BYTE* luma) {
-        require(stamp > previous);
+    DWORD encode(ID3D11Texture2D* texture, LONGLONG stamp, BYTE* dst, DWORD capacity, UINT code, BYTE* luma, UINT& stage) {
+        stage = Arguments;
+        if (stamp <= previous) throw E_INVALIDARG;
         if (!origin) origin = stamp;
+        stage = Visibility;
         context->CopyResource(input.Get(), texture);
         verify_visible(luma);
         challenge(code);
+        stage = Conversion;
         D3D11_TEXTURE2D_DESC d{};
         d.Width = width; d.Height = height; d.Format = DXGI_FORMAT_NV12;
         d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
@@ -198,6 +230,7 @@ struct Encoder {
         check(blit->VideoProcessorBlt(processor.Get(), target.Get(), 0, 1, &stream));
         context->Flush();
         check(device->GetDeviceRemovedReason());
+        stage = EncoderInput;
         ComPtr<IMFMediaBuffer> surface;
         check(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), nv12.Get(), 0, FALSE, &surface));
         check(surface->SetCurrentLength(width * height * 3 / 2));
@@ -209,6 +242,7 @@ struct Encoder {
         previous = stamp;
         wait(false);
         check(mft->ProcessInput(0, sample.Get(), 0));
+        stage = EncoderOutput;
         wait(true);
         MFT_OUTPUT_STREAM_INFO info{};
         check(mft->GetOutputStreamInfo(0, &info));
@@ -227,6 +261,7 @@ struct Encoder {
         ComPtr<IMFSample> result;
         if (!supplied) result.Attach(output.pSample); else result = supplied;
         check(hr); require(result && !output.dwStatus && !status);
+        stage = Bitstream;
         LONGLONG actual{};
         check(result->GetSampleTime(&actual)); require(actual == time);
         ComPtr<IMFMediaBuffer> buffer;
@@ -241,15 +276,28 @@ struct Encoder {
 };
 }
 
-extern "C" __declspec(dllexport) HRESULT sky_encode_v2(Encoder** state, ID3D11Texture2D* texture, LONGLONG stamp,
-    BYTE* dst, DWORD capacity, DWORD* size, UINT* width, UINT* height, UINT code, BYTE* luma) noexcept try {
+extern "C" __declspec(dllexport) HRESULT sky_encode_v3(Encoder** state, ID3D11Texture2D* texture, LONGLONG stamp,
+    BYTE* dst, DWORD capacity, DWORD* size, UINT* width, UINT* height, UINT code, BYTE* luma, UINT* stage) noexcept try {
+    if (!stage) return E_POINTER;
+    *stage = Arguments;
+    if (!size || !width || !height) return E_POINTER;
+    *size = *width = *height = 0;
+    if (!state || !texture || !dst || !luma || capacity < 5 || stamp <= 0) return E_INVALIDARG;
     if (!*state) {
+        *stage = Device;
         auto encoder = std::make_unique<Encoder>();
-        encoder->init(texture);
+        encoder->init(texture, *stage);
         *state = encoder.release();
     }
-    *size = (*state)->encode(texture, stamp, dst, capacity, code, luma);
+    *size = (*state)->encode(texture, stamp, dst, capacity, code, luma, *stage);
     *width = (*state)->width; *height = (*state)->height;
+    *stage = 0;
     return S_OK;
 } catch (HRESULT hr) { return hr; } catch (...) { return E_FAIL; }
+
+extern "C" __declspec(dllexport) HRESULT sky_encode_v2(Encoder** state, ID3D11Texture2D* texture, LONGLONG stamp,
+    BYTE* dst, DWORD capacity, DWORD* size, UINT* width, UINT* height, UINT code, BYTE* luma) noexcept {
+    UINT stage{};
+    return sky_encode_v3(state, texture, stamp, dst, capacity, size, width, height, code, luma, &stage);
+}
 extern "C" __declspec(dllexport) void sky_release(Encoder* encoder) { delete encoder; }

@@ -249,6 +249,8 @@ jobs:
           if ($LASTEXITCODE) { throw 'Skydive native configure' }
           cmake --build sky-native --config Release
           if ($LASTEXITCODE) { throw 'Skydive native build' }
+          python -B winui3/tests/skydive_encoder_smoke.py sky-native/Release/YomoriSkydive.dll --allow-missing-hardware
+          if ($LASTEXITCODE) { throw 'Skydive native encoding regression' }
           rustup toolchain install 1.95.0 --profile minimal --no-self-update
           if ($LASTEXITCODE) { throw 'Skydive toolchain' }
           $manifest = 'winui3/skydive-rs/Cargo.toml'

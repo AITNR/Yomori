@@ -15,7 +15,7 @@ internal static class SkydiveLive
     private delegate int Launch([MarshalAs(UnmanagedType.LPWStr)] string exe, SafePipeHandle input, SafePipeHandle output,
         out IntPtr job, out IntPtr process);
     private delegate int Encode(ref IntPtr state, IntPtr texture, long timestamp, [Out] byte[] data, int capacity,
-        out int size, out int width, out int height, int proof, [Out] byte[] luma);
+        out int size, out int width, out int height, int proof, [Out] byte[] luma, out int stage);
     private delegate void Release(IntPtr state);
     [DllImport("kernel32.dll")]
     private static extern uint WaitForSingleObject(SafeProcessHandle process, uint timeout);
@@ -106,7 +106,7 @@ internal static class SkydiveLive
         try
         {
             var launch = Export<Launch>("sky_launch");
-            var encode = Export<Encode>("sky_encode_v2");
+            var encode = Export<Encode>("sky_encode_v3");
             var release = Export<Release>("sky_release");
             check();
             int launchResult = launch(peer.Name, send.ClientSafePipeHandle, read.ClientSafePipeHandle, out var j, out var p);
@@ -358,9 +358,8 @@ internal static class SkydiveLive
                         int size = 0, width = 0, height = 0;
                         void EncodeTexture(IntPtr texture, long stamp)
                         {
-                            if (encode(ref encoder, texture, stamp, buffer, buffer.Length, out size, out width, out height, 0, luma) != 0 ||
-                                size < 5 || size > buffer.Length || width is < 64 or > 1280 || height is < 64 or > 1280)
-                                throw new CodexFailure("未取得有效画面或同显卡 H.264 硬件编码不可用。已停止，不回退到截图。");
+                            int hr = encode(ref encoder, texture, stamp, buffer, buffer.Length, out size, out width, out height, 0, luma, out int stage);
+                            SkydiveEncoding.Check(hr, stage, size, buffer.Length, width, height);
                         }
                         long stamp = await Task.Run(() => capture.ReadVideoAsync(slot, EncodeTexture, token), token);
                         // Validate the paired probe snapshot before committing each live frame.

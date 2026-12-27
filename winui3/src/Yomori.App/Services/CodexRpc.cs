@@ -15,7 +15,7 @@ internal enum CodexIssue
     Sending = 510, NoResponse = 511, NetworkTimeout = 512, QueryCancelled = 513,
     Unauthorized = 521, Forbidden = 522, RateLimited = 523, Redirect = 524, HttpFailure = 525,
     ResponseBody = 530, ResponseShape = 531, ExplicitDenial = 532,
-    EngineModel = 535, EngineEffort = 536, Signaling = 542
+    EngineModel = 535, EngineEffort = 536, Signaling = 542, VideoEncoding = 543
 }
 
 internal sealed class CodexFailure(string message, CodexIssue? issue = null) : Exception(message)
