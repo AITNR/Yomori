@@ -899,12 +899,12 @@ public sealed partial class AgentSessionServer : IDisposable
                 if (reply.Data == "sky_frame_stale_v1") reply.Data = "sky_frame_idle_v1";
                 else
                 {
-                    var ticks = reply.FrameSeq.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                    if (reply.FrameSeq <= 0 || reply.Data != "sky_sample_v1:" + ticks || reply.CapturedAtMs <= 0 ||
+                    var sampleTicks = reply.FrameSeq.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    if (reply.FrameSeq <= 0 || reply.Data != "sky_sample_v1:" + sampleTicks || reply.CapturedAtMs <= 0 ||
                         reply.Width != call.Width || reply.Height != call.Height || reply.Width <= 0 || reply.Height <= 0 ||
                         reply.SourceWidth != reply.Width || reply.SourceHeight != reply.Height)
                         throw Reject("agent-server.sky-sample-invalid", "复采帧尺寸或序号无效");
-                    reply.Data = ticks;
+                    reply.Data = sampleTicks;
                     reply.SkySampled = true;
                 }
             }
