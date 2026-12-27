@@ -21,7 +21,7 @@ class InitialData(ct.Structure):
     _fields_ = [('data', PTR), ('pitch', UINT), ('depth', UINT)]
 
 
-def find_adapter(stack, luid):
+def find_reader(stack, luid):
     factory = PTR()
     create = api('dxgi', 'CreateDXGIFactory1', HRESULT, PTR, OUT)
     check('factory', create(guid(FACTORY), ct.byref(factory)))
@@ -35,18 +35,26 @@ def find_adapter(stack, luid):
         adopt(stack, adapter)
         desc = AdapterDesc()
         check('GetDesc1', com(adapter, 10, HRESULT, [PTR], ct.byref(desc)))
-        if not desc.flags & 2 and (luid is None or desc.luid == luid):
-            return adapter
+        if desc.flags & 2 or (luid is not None and desc.luid != luid):
+            continue
+        # Some virtual adapters are not flagged SOFTWARE but reject VIDEO_SUPPORT.
+        # Probe all candidates. Never hide errors on an explicitly selected adapter.
+        pair = make_device(stack, adapter, True, probe=luid is None)
+        if pair is not None:
+            return adapter, pair[0]
     return None
 
 
-def make_device(stack, adapter, video):
+def make_device(stack, adapter, video, *, probe=False):
     device, context = PTR(), PTR()
     create = api('d3d11', 'D3D11CreateDevice', HRESULT, PTR, UINT, PTR, UINT, PTR, UINT, UINT, OUT, PTR, OUT)
     levels = (UINT * 2)(0xb000, 0xa100)
     flags = BGRA_SUPPORT | (0x800 if video else 0)
-    check('D3D11CreateDevice', create(adapter, 0, None, flags, levels, 2, 7,
-                                      ct.byref(device), None, ct.byref(context)))
+    hr = create(adapter, 0, None, flags, levels, 2, 7, ct.byref(device), None, ct.byref(context))
+    if probe and (hr & 0xffffffff) == 0x887A0004:  # DXGI_ERROR_UNSUPPORTED
+        print('D3D11 video device unsupported on candidate adapter (0x887A0004)')
+        return None
+    check('D3D11CreateDevice', hr)
     return adopt(stack, device), adopt(stack, context)
 
 
@@ -61,8 +69,7 @@ def locked(mutex, key):
         check('ReleaseSync', com(mutex, 9, HRESULT, [ct.c_uint64], 1 - key))
 
 
-def shared_frames(stack, adapter):
-    reader, _ = make_device(stack, adapter, True)
+def shared_frames(stack, adapter, reader):
     writer, context = make_device(stack, adapter, False)
     # Match DirectFrameSlot: SRV only, SHARED_NTHANDLE | SHARED_KEYEDMUTEX.
     desc = TextureDesc(W, H, 1, 1, BGRA8, 1, 0, 0, 0x08, 0, 0x900)
@@ -117,13 +124,13 @@ def run(stack, args):
     if call(None, 1) != invalid or state.value:
         raise RuntimeError('invalid input was not rejected before initialization')
     print('PASS Skydive encoder exports and invalid-input stage')
-    adapter = find_adapter(stack, args.luid)
-    if not adapter:
+    selected = find_reader(stack, args.luid)
+    if selected is None:
         if args.allow_missing_hardware and args.luid is None:
-            print('SKIP hardware encode: no non-software DXGI adapter')
+            print('SKIP hardware encode: no supported D3D11 hardware video device')
             return
         raise RuntimeError('required hardware adapter unavailable')
-    frame = shared_frames(stack, adapter)
+    frame = shared_frames(stack, *selected)
     for generation in range(2):
         try:
             for index in range(3):
