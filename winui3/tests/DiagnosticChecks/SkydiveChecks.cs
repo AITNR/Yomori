@@ -21,6 +21,7 @@ internal static class SkydiveChecks
     private sealed class Fake : HttpMessageHandler
     {
         public int Posts;
+        public byte[]? LastBody;
         public HttpStatusCode Status = HttpStatusCode.OK;
         public string? Raw;
         public string Answer = Accepted, Model = "sd-fast";
@@ -31,7 +32,11 @@ internal static class SkydiveChecks
             Require(req.Headers.Authorization?.Scheme == "Bearer" && req.Headers.GetValues("ChatGPT-Account-Id").Single() == "workspace");
             Require(req.Method == HttpMethod.Post && req.RequestUri!.AbsoluteUri == "https://chatgpt.com/realtime/sd");
             ++Posts;
-            var body = await req.Content!.ReadAsStringAsync(token);
+            Require(req.Version == HttpVersion.Version20 && req.VersionPolicy == HttpVersionPolicy.RequestVersionOrLower);
+            Require(req.Content!.Headers.ContentType?.ToString() == "application/json" &&
+                req.Headers.UserAgent.ToString() == "Yomori/1.0 (Windows) SkydiveEvents/1");
+            LastBody = await req.Content.ReadAsByteArrayAsync(token);
+            var body = System.Text.Encoding.UTF8.GetString(LastBody);
             using var doc = JsonDocument.Parse(body);
             var session = doc.RootElement.GetProperty("session");
             var input = session.GetProperty("input");
@@ -51,10 +56,15 @@ internal static class SkydiveChecks
     private static Task<byte[]> ExchangeFixture(SkydiveBackend backend, SkydiveEngine engine, string sdp, string? task,
         CancellationToken ct, Action? authorize = null)
     {
-        object[] input = task == null ? [] : [new { type = "message", role = "user", content = new[] { new { type = "input_text", text = task } } }];
-        var data = JsonSerializer.SerializeToUtf8Bytes(new { session = new { type = "skydive", model = engine.Model,
-            frame_telemetry = true, input, computer = new { platform = "windows", reasoning_effort = engine.Effort } },
-            transport = new { type = "webrtc", dcid = 0, instant_connect = true, sdp } });
+        using var stream = typeof(SkydiveChecks).Assembly.GetManifestResourceStream("skydive_bootstrap.json")!;
+        var fixture = JsonNode.Parse(stream)!;
+        var session = fixture["session"]!;
+        session["model"] = engine.Model;
+        session["computer"]!["reasoning_effort"] = engine.Effort;
+        if (task == null) session["input"] = new JsonArray();
+        else session["input"]![0]!["content"]![0]!["text"] = task;
+        fixture["transport"]!["sdp"] = sdp;
+        var data = JsonSerializer.SerializeToUtf8Bytes(fixture);
         return backend.ExchangeNativeAsync(engine, data, task, ct, authorize);
     }
 
@@ -763,6 +773,15 @@ internal static class SkydiveChecks
 
     internal static async Task RunAsync()
     {
+        var rejection = SkyPeerRejection.Read([42, 1, 4, 2, 3]);
+        Require(rejection.Hint().Contains("创建会话时") && rejection.Hint().Contains("命令扩展第 2 项") &&
+            rejection.Hint().Contains("值无效") && SkyPeerRejection.Read([42, 14, 0, 0, 0]).Hint() == "会话运行中");
+        foreach (byte[] invalid in new byte[][] { [42], [42, 8, 0, 0, 0], [42, 1, 4, 3, 0], [42, 1, 15, 0, 0], [22, 1, 0, 0, 0] })
+        {
+            try { SkyPeerRejection.Read(invalid); }
+            catch (InvalidDataException) { continue; }
+            throw new InvalidOperationException("Unbounded rejection detail");
+        }
         var mock = new Fake();
         using var backend = new SkydiveBackend(Token(), "user", mock);
         await Reject(() => Task.FromResult(SkydiveBackend.RequireAuthorization(JsonSerializer.SerializeToElement(
@@ -840,8 +859,18 @@ internal static class SkydiveChecks
         int requests = mock.Posts, permits = 0;
         await ExchangeFixture(backend, engine, Sdp, Sentinel, default, () => permits++);
         Require(permits == 1 && mock.Posts == requests + 1);
+        using (var fixture = typeof(SkydiveChecks).Assembly.GetManifestResourceStream("skydive_bootstrap.json")!)
+        {
+            var request = JsonNode.Parse(fixture)!;
+            request["transport"]!["sdp"] = Sdp;
+            var bytes = System.Text.Encoding.UTF8.GetBytes(request.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+            await backend.ExchangeNativeAsync(engine, bytes, Sentinel, default, () => permits++);
+            Require(permits == 2 && mock.Posts == requests + 2 && bytes.SequenceEqual(mock.LastBody!));
+            requests = mock.Posts;
+        }
+        Console.WriteLine("PASS OpenDive official POST: h2 negotiation, unchanged full body, bounded rejection detail");
         using var stop = new CancellationTokenSource();
         try { await ExchangeFixture(backend, engine, Sdp, Sentinel, stop.Token, stop.Cancel); throw new InvalidOperationException(); }
-        catch (OperationCanceledException) { Require(mock.Posts == requests + 1); }
+        catch (OperationCanceledException) { Require(mock.Posts == requests); }
     }
 }

@@ -65,8 +65,13 @@ async fn main() {
             }
         }
     });
-    if let Err(code) = opendive::session::run(rx).await {
-        let _ = reply(b'E', &[code]);
+    let mut rejection = None;
+    if let Err(code) = opendive::session::run(rx, &mut rejection).await {
+        if let Some([source, field, item, reason]) = rejection {
+            let _ = reply(b'E', &[code, source, field, item, reason]);
+        } else {
+            let _ = reply(b'E', &[code]);
+        }
         std::process::exit(1);
     }
 }

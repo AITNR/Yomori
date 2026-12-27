@@ -19,7 +19,7 @@ def read_exact(fd, length):
     return bytes(data)
 
 
-def check(native, peer, voice, runtime=None):
+def check(native, peer, voice, runtime=None, task=None):
     kernel = c.WinDLL("kernel32", use_last_error=True)
     kernel.CloseHandle.argtypes = [w.HANDLE]
     kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
@@ -47,11 +47,14 @@ def check(native, peer, voice, runtime=None):
             if header[:1] != b'O' or not 1 <= length <= 262144: return
             request = json.loads(read_exact(parent_read, length))
             sdp = request['transport']['sdp'].lower()
-            computer = request['session']['computer']
-            if not (request['session']['input'] == [] and computer['inspect'] and computer['command_extensions'] == ['confirm', 'annotations.clear']
-                    and computer['previews'] == ['label_text', 'ink']
-                    and computer['drawing']['supported'] == ['canvas','ink','box','fill','rect','line','platter','circle','arc','polyline','label']
-                    and 'm=application' in sdp and 'h264/90000' in sdp and 'opus/48000/2' in sdp): return
+            expected = json.loads(Path(__file__).with_name('skydive_bootstrap.json').read_bytes())
+            expected['transport']['sdp'] = request['transport']['sdp']
+            if task is None:
+                expected['session']['input'] = []
+            else:
+                expected['session']['input'][0]['content'][0]['text'] = task
+            if (json.dumps(request, sort_keys=True) != json.dumps(expected, sort_keys=True)
+                    or not all(x in sdp for x in ('m=application', 'h264/90000', 'opus/48000/2'))): return
             # No service, devices or remote description: EOF runs the native peer destructor.
             valid.append(('offer', 0))
         except (OSError, EOFError, KeyError, ValueError):
@@ -59,7 +62,9 @@ def check(native, peer, voice, runtime=None):
     reader = Thread(target=receive, daemon=True)
     try:
         if hr or not job.value or not process.value: raise RuntimeError(f'sky_launch HRESULT 0x{hr & 0xffffffff:08x}')
-        config = json.dumps(dict(runtime=runtime or 'untrusted.dll', voice=voice, model='sd-fast', effort='low')).encode()
+        config = json.dumps(dict(runtime=runtime or 'untrusted.dll', voice=voice, model='sd-fast', effort='low',
+                                 task=task, metrics=task is not None, probe=False,
+                                 source=[1920, 1080] if task is not None else None)).encode()
         os.write(parent_write, b'P'+len(config).to_bytes(4, 'little')+config)
         reader.start()
         reader.join(15)
@@ -80,9 +85,11 @@ def check(native, peer, voice, runtime=None):
         os.close(parent_read)
         if not exited:
             raise RuntimeError("sandbox peer still running")
-    print('PASS Skydive AppContainer:', 'native RTC offer' if runtime else 'untrusted runtime rejected', 'no device, cleanup, voice option', voice)
+    print('PASS Skydive AppContainer:', 'native RTC offer' if runtime else 'untrusted runtime rejected', 'no device, cleanup, voice option', voice, 'initial task', task is not None)
 
 if __name__ == "__main__":
+    native, peer = (Path(x).resolve(strict=True) for x in sys.argv[1:3])
+    runtime = str(Path(sys.argv[3]).resolve(strict=True)) if len(sys.argv) == 4 else None
     for voice in (False, True):
-        check(*(Path(x).resolve(strict=True) for x in sys.argv[1:3]), voice=voice,
-              runtime=str(Path(sys.argv[3]).resolve(strict=True)) if len(sys.argv)==4 else None)
+        for task in (None, '测试 "7" / ☁'):
+            check(native, peer, voice, runtime, task)

@@ -1,5 +1,38 @@
 // MARYCOMPLEX/OpenDive @ a5ab2084ee5e2ef029bcac5bb662a683be9431a6 (MIT)
 // Copyright (c) 2026 MARYCOMPLEX. See third_party/opendive/{LICENSE,NOTICE}.
+// Mirror encoder.cpp's fixed texture sizing before OpenDive configures the DLL.
+// The actual encoded dimensions must still match before every push.
+pub fn output_size(source: &serde_json::Value) -> Option<(i32, i32)> {
+    let [w, h] = source.as_array()?.as_slice() else {
+        return None;
+    };
+    let (w, h) = (w.as_u64()?, h.as_u64()?);
+    if w.min(h) < 64 || w.max(h) > 16384 {
+        return None;
+    }
+    let scale = (1280.0 / w.max(h) as f64).min(1.0);
+    let even = |n: u64| ((n as f64 * scale + 1.0) as i32) & !1;
+    let (w, h) = (even(w), even(h));
+    (w.min(h) >= 64).then_some((w, h))
+}
+
+#[test]
+fn official_video_size_precedes_first_frame() {
+    use serde_json::json;
+    assert_eq!(output_size(&json!([1920, 1080])), Some((1280, 720)));
+    assert_eq!(output_size(&json!([1080, 1920])), Some((720, 1280)));
+    assert_eq!(output_size(&json!([799, 601])), Some((800, 602)));
+    for bad in [
+        json!([63, 100]),
+        json!([64, 4096]),
+        json!([1280]),
+        json!([1280, 720, 1]),
+        json!([-1, 720]),
+    ] {
+        assert_eq!(output_size(&bad), None);
+    }
+}
+
 pub fn split_sps_pps_and_slice(au: &[u8]) -> (Vec<u8>, Vec<u8>, bool) {
     let mut pos_list = Vec::new();
     let mut i = 0;

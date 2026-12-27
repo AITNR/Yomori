@@ -33,6 +33,7 @@
     <Compile Include="..\..\src\Yomori.App\Services\CodexRpc.cs" Link="Production\CodexRpc.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\CodexAppServerClient.cs" Link="Production\CodexAppServerClient.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\CodexFrame.cs" Link="Production\CodexFrame.cs" />
+    <EmbeddedResource Include="..\skydive_bootstrap.json" LogicalName="skydive_bootstrap.json" />
     <EmbeddedResource Include="..\skydive_pipeline.json" LogicalName="skydive_pipeline.json" />
     <Compile Include="..\..\src\Yomori.App\Services\SkyPendingMarker.cs" Link="Production\SkyPendingMarker.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\SkySampleGate.cs" Link="Production\SkySampleGate.cs" />

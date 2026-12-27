@@ -518,6 +518,9 @@ YomoriAgent_<账户名>_<通道 id>
 
 实时进程移植 `MARYCOMPLEX/OpenDive` 固定版本的 RTC 封装、启动请求、命令聚合和结果构造，使用系统注册的 x64 Codex 桌面版内的 `SkydiveRTC.dll`。`P/O` 提交配置并返回上游启动请求；认证由主控独立处理，`A/R` 应用应答并等待匹配的 `session.created`。`I/i` 追加文字，`V/f` 发送带宽高的 H.264 帧，`F` 表示请求新关键帧，`M/m/x` 携带已授权的 960 样本 PCM 和写入/丢弃状态。测试模式不发送媒体，`Q/q` 销毁 RTC。只返回数字错误分类。
 
+- 对照 `MARYCOMPLEX/OpenDive@ce92d345` 官方 DLL 分支。固定信令 POST 优先协商 HTTP/2，仍可协商 1.1；`sky.signal-version` 为收到的响应版本（20、11、未知 0），不是请求成功标志。保留 Yomori 标识、专用登录及一次提交。`skydive_bootstrap.json` 是该提交 `src/net/signaling.rs::build_bootstrap_payload` 的合成测试样本（MIT，见 `third_party/opendive`），不作为运行时配置。P 的 `source` 只在本地传递原视频槽宽高；按编码器等比缩至长边最多 1280、取最近偶数。收到匹配的 `session.created` 后、返回 R 前配置视频一次；实际 V 帧尺寸不符不发送。纯连接检查不配置视频。
+- E 通常为一个阶段字节。服务拒绝可传五字节 `[阶段, 来源, 字段, 项号, 原因]`。本地 `sky.peer-rejection` 的 code 为来源 × 100 + 原因，count 为字段 × 100 + 项号。来源 1/2 为 `error`/`session.error`，3/4 为 created/updated 的嵌套错误，5/6 为二者的顶层错误，7 为命令组错误；已创建后加 10。字段 1–14 依次为 computer、platform、inspect、command_extensions、previews、keyboard、keyboard.keys、drawing、drawing.supported、timing、sleep_mode、client_monotonic、client_action_freshness、reasoning_effort。项号按固定数组从 1 起算，0 表示未定位。原因 1–10 为未知参数、不支持、无效值、无效类型、缺少参数、无效请求、权限、限额、认证、服务内部错误。字段或原因 0 表示未知，不推测原文。旧阶段号保留，拒绝不重发。
+
 普通命令不需要 `label` 画面码；配套测试窗保留独立挑战。按 `command_id` 匹配结果，等待和 inspect 不产生键鼠，`confirm` 是协议节奏回执而非替用户确认操作。窗口前台、租约、边界、动作时效和释放验证保留；投递不代表应用采纳。开始即共享，单轮收尾不停止本机实时传输；未收到有效文字或已授权语音证据时不派发控制。暂停停传，恢复保持静音，不自动重发。
 
 ### Skydive 取帧空闲与静态复采 `sky-sample-v1`

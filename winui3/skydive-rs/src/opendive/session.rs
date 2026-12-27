@@ -141,10 +141,76 @@ fn message(event: Option<RtcEvent>) -> Check<(Value, u64)> {
     };
     Ok((super::wire::unique(text.as_bytes()).ok_or(21u8)?, at))
 }
+// An event classification is local evidence only. No raw parameter, message, ID or
+// arbitrary array index crosses the process boundary. Source +10 means after created.
+fn rejection_detail(v: &Value, stage: u8, running: bool) -> Option<[u8; 4]> {
+    if !matches!(stage, 24 | 41..=49 | 51..=54) {
+        return None;
+    }
+    let nested = !v["session"]["error"].is_null();
+    let (source, e) = match v["type"].as_str()? {
+        "error" => (1, &v["error"]),
+        "session.error" => (2, &v["error"]),
+        "session.created" if nested => (3, &v["session"]["error"]),
+        "session.updated" if nested => (4, &v["session"]["error"]),
+        "session.created" => (5, &v["error"]),
+        "session.updated" => (6, &v["error"]),
+        "computer.commands" => (7, &v["error"]),
+        _ => return None,
+    };
+    let reason = match e["code"].as_str().or(e["type"].as_str()) {
+        Some("unknown_parameter") => 1,
+        Some("unsupported_parameter") => 2,
+        Some("invalid_value") => 3,
+        Some("invalid_type") => 4,
+        Some("missing_required_parameter") => 5,
+        Some("invalid_request_error") => 6,
+        Some("permission_denied" | "forbidden" | "access_denied" | "model_not_found") => 7,
+        Some("rate_limit_exceeded" | "insufficient_quota" | "usage_limit_reached") => 8,
+        Some("authentication_error" | "invalid_api_key" | "invalid_token") => 9,
+        Some("server_error" | "internal_error") => 10,
+        _ => 0,
+    };
+    let param = e["param"].as_str().unwrap_or_default();
+    let path = param.strip_prefix("session.").unwrap_or(param);
+    let (field, item) = computer_field(path);
+    Some([source + if running { 10 } else { 0 }, field, item, reason])
+}
+
+fn computer_field(path: &str) -> (u8, u8) {
+    let (name, index) = path
+        .split_once('[')
+        .map_or((path, None), |(name, rest)| (name, Some(rest)));
+    let (field, count) = match name {
+        "computer" => (1, 0),
+        "computer.platform" => (2, 0),
+        "computer.inspect" => (3, 0),
+        "computer.command_extensions" => (4, 2),
+        "computer.previews" => (5, 2),
+        "computer.keyboard" => (6, 0),
+        "computer.keyboard.keys" => (7, 18),
+        "computer.drawing" => (8, 0),
+        "computer.drawing.supported" => (9, 11),
+        "computer.timing" => (10, 0),
+        "computer.timing.sleep_mode" => (11, 0),
+        "computer.timing.client_monotonic" => (12, 0),
+        "computer.timing.client_action_freshness" => (13, 0),
+        "computer.reasoning_effort" => (14, 0),
+        _ => return (0, 0),
+    };
+    match index {
+        None => (field, 0),
+        Some(value) => (0..count)
+            .find(|n| value == format!("{n}]"))
+            .map_or((0, 0), |n| (field, n + 1)),
+    }
+}
+
 async fn wait_created(
     rx: &mut mpsc::Receiver<RtcEvent>,
     answer: &Value,
     flow: &mut Flow,
+    rejection: &mut Option<[u8; 4]>,
 ) -> Check<()> {
     let until = tokio::time::Instant::now() + SECOND * 12;
     loop {
@@ -154,7 +220,9 @@ async fn wait_created(
                 .map_err(|_| 28u8)?,
         )?;
         flow.observe(&msg);
-        match classify(&msg, answer)? {
+        match classify(&msg, answer).inspect_err(|&stage| {
+            *rejection = rejection_detail(&msg, stage, false);
+        })? {
             Event::Created => return Ok(()),
             Event::Commands | Event::Finished => return Err(27),
             _ => continue,
@@ -395,7 +463,7 @@ impl Stream {
 fn emit(kind: u8, data: &[u8]) -> Check<()> {
     reply(kind, data).map_err(|_| 31)
 }
-pub async fn run(mut rx: mpsc::Receiver<Packet>) -> Check<()> {
+pub async fn run(mut rx: mpsc::Receiver<Packet>, rejection: &mut Option<[u8; 4]>) -> Check<()> {
     let Some((b'P', config)) = timeout(SECOND * 8, rx.recv()).await.map_err(|_| 1u8)? else {
         return Err(1);
     };
@@ -405,6 +473,14 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>) -> Check<()> {
     let model = cfg["model"].as_str().ok_or(1u8)?;
     let effort = cfg["effort"].as_str().ok_or(1u8)?;
     let prompt = cfg["task"].as_str().unwrap_or_default();
+    let size = if cfg["source"].is_null() {
+        if cfg["metrics"] == true || cfg["probe"] == true || !prompt.is_empty() {
+            return Err(15);
+        }
+        None // connection check: no video configuration or media
+    } else {
+        Some(video::output_size(&cfg["source"]).ok_or(15u8)?)
+    };
     let (rtc, mut events) = RtcPeer::new(path).map_err(|e| match e.as_str() {
         "path" | "package" => 32,
         "load" => 33,
@@ -435,9 +511,14 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>) -> Check<()> {
         bootstrap: !prompt.trim().is_empty(),
         ..Default::default()
     };
-    wait_created(&mut events, &answer, &mut flow).await?;
+    wait_created(&mut events, &answer, &mut flow, rejection).await?;
     if rtc.shared().closed.load(Ordering::Acquire) {
         return Err(12);
+    }
+    if let Some((w, h)) = size
+        && !rtc.configure_video(w, h)
+    {
+        return Err(15);
     }
     emit(b'R', &[])?;
     let mut stream = Stream {
@@ -445,7 +526,6 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>) -> Check<()> {
         ..Stream::default()
     };
     let mut pcm = voice::VoicePackets::default();
-    let mut size = None;
     let mut previous = 0;
     let mut inspect = flow.inspect > 0;
     let mut sets = video::VideoConfig::default();
@@ -479,7 +559,11 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>) -> Check<()> {
                 flow.observe(&msg);
                 let event = match live(&msg,&answer) {
                     Ok(event) => event,
-                    Err(code) => { snapshot(&mut flow)?; return Err(code); }
+                    Err(code) => {
+                        snapshot(&mut flow)?;
+                        *rejection = rejection_detail(&msg, code, true);
+                        return Err(code);
+                    }
                 };
                 match event {
                     Event::TypedRefusal=>emit(b'N',&[])?,
@@ -512,7 +596,6 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>) -> Check<()> {
                         let w=i32::from_le_bytes(data[8..12].try_into().unwrap());
                         let h=i32::from_le_bytes(data[12..16].try_into().unwrap());
                         if stamp<=previous || !(64..=1280).contains(&w) || !(64..=1280).contains(&h){return Err(15);}
-                        if size.is_none(){if !rtc.configure_video(w,h){return Err(15);}size=Some((w,h));}
                         if size!=Some((w,h)){return Err(15);}
                         let (hdr,body,idr)=video::split_sps_pps_and_slice(&data[16..]);
                         if body.is_empty() || (previous==0 && !idr){return Err(15);}
@@ -630,21 +713,61 @@ mod tests {
     }
     #[test]
     fn upstream_bootstrap_contract() {
-        let request = signaling::build_bootstrap_payload("", "offer", "sd-fast", "low");
-        assert_eq!(request["session"]["input"], json!([]));
+        let mut fixture: Value =
+            serde_json::from_str(include_str!("../../../tests/skydive_bootstrap.json")).unwrap();
         assert_eq!(
-            request["session"]["computer"],
-            json!({"platform":"windows","inspect":true,"reasoning_effort":"low","command_extensions":["confirm","annotations.clear"],"previews":["label_text","ink"],"keyboard":{"keys":["alt","backspace","ctrl","delete","down","end","enter","escape","home","left","pagedown","pageup","right","shift","space","tab","up","win"]},"drawing":{"supported":["canvas","ink","box","fill","rect","line","platter","circle","arc","polyline","label"]},"timing":{"sleep_mode":"elapsed_credit","client_monotonic":true,"client_action_freshness":true}})
+            signaling::build_bootstrap_payload("private-sentinel", "offer", "sd-fast", "low"),
+            fixture
         );
+        fixture["session"]["input"] = json!([]);
+        for blank in ["", "  "] {
+            assert_eq!(
+                signaling::build_bootstrap_payload(blank, "offer", "sd-fast", "low"),
+                fixture
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn official_rejection_before_created_stops_without_replay() {
+        let answer = json!({"id":"s","model":"sd-fast"});
+        let error = json!({"param":"session.computer.command_extensions[1]", "code":"invalid_value", "message":"private-sentinel"});
+        let msg = json!({"type":"error", "error":error});
+        let (tx, mut rx) = mpsc::channel(2);
+        for event in [
+            msg.clone(),
+            json!({"type":"session.created", "session":{"id":"s"}}),
+        ] {
+            tx.send(RtcEvent::DataMessage(event.to_string(), 1))
+                .await
+                .unwrap();
+        }
+        let mut detail = None;
         assert_eq!(
-            request["transport"],
-            json!({"type":"webrtc","dcid":0,"sdp":"offer","instant_connect":true})
+            wait_created(&mut rx, &answer, &mut Flow::default(), &mut detail).await,
+            Err(42)
         );
-        assert_eq!(
-            signaling::build_bootstrap_payload("test", "offer", "sd-fast", "low")["session"]["input"]
-                [0]["content"][0]["text"],
-            "test"
-        );
+        assert_eq!(detail, Some([1, 4, 2, 3]));
+        assert_eq!(rx.len(), 1);
+        assert_eq!(rejection_detail(&msg, 42, true), Some([11, 4, 2, 3]));
+        let nested = json!({"type":"session.updated", "session":{"id":"s", "error":error}});
+        assert_eq!(classify(&nested, &answer), Err(42));
+        assert_eq!(rejection_detail(&nested, 42, false), Some([4, 4, 2, 3]));
+        assert_eq!(rejection_detail(&nested, 22, false), None);
+        assert_eq!(computer_field("computer.drawing.supported[10]"), (9, 11));
+        assert_eq!(computer_field("computer.previews[1]"), (5, 2));
+        assert_eq!(computer_field("computer.keyboard.keys[17]"), (7, 18));
+        for path in [
+            "computer.previews[2]",
+            "computer.previews[00]",
+            "computer.inspect[0]",
+            "notcomputer",
+            "computer.private-sentinel",
+        ] {
+            assert_eq!(computer_field(path), (0, 0));
+        }
+        let unknown = json!({"type":"error", "error":{"code":"secret", "param":"private.computer", "message":"computer.previews[1]"}});
+        assert_eq!(rejection_detail(&unknown, 42, false), Some([1, 0, 0, 0]));
     }
     #[test]
     fn first_fragment_and_batch_stop_survive_native_aggregation() {
@@ -846,7 +969,7 @@ mod tests {
                 .unwrap();
         }
         assert!(
-            wait_created(&mut rx, &answer, &mut Flow::default())
+            wait_created(&mut rx, &answer, &mut Flow::default(), &mut None)
                 .await
                 .is_ok()
         );

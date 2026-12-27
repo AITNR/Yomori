@@ -6,7 +6,7 @@ using static Yomori.Services.CodexRpc;
 
 namespace Yomori.Services;
 
-// Wire reference: MARYCOMPLEX/OpenDive a5ab2084, src/net/signaling.rs (MIT).
+// Wire reference: MARYCOMPLEX/OpenDive ce92d345, src/net/signaling.rs (MIT).
 // One fixed authenticated origin, explicitly scoped media. No catalog, account rotation or HTTP fallback.
 internal sealed record SkydiveEngine(string Workspace, string Model, string Effort)
 {
@@ -118,6 +118,8 @@ internal sealed class SkydiveBackend : IDisposable
             using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
             headers = true;
             token.ThrowIfCancellationRequested();
+            FailureLog.Write("sky.signal-version", code: response.Version == HttpVersion.Version20 ? 20 :
+                response.Version == HttpVersion.Version11 ? 11 : 0, localOnly: true, level: FailureLog.Level.Info);
             if (!response.IsSuccessStatusCode)
             {
                 int status = (int)response.StatusCode;
@@ -209,7 +211,12 @@ internal sealed class SkydiveBackend : IDisposable
             input.GetArrayLength() != (task == null ? 0 : 1) || task != null && (Text(input[0], "type") != "message" || Text(input[0], "role") != "user" ||
             input[0].GetProperty("content").GetArrayLength() != 1 || Text(input[0].GetProperty("content")[0], "type") != "input_text" ||
             Text(input[0].GetProperty("content")[0], "text") != task)) throw Signaling();
-        using var request = new HttpRequestMessage(HttpMethod.Post, Signal);
+        // OpenDive's first route permits h2 via ALPN. Negotiate on this single POST;
+        // never implement a second request on a different route after a refusal.
+        using var request = new HttpRequestMessage(HttpMethod.Post, Signal)
+        {
+            Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionOrLower
+        };
         request.Content = new ByteArrayContent(bootstrap);
         request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         var answer = await SendAsync(request, ct, authorize);
@@ -242,4 +249,35 @@ internal sealed class SkydiveBackend : IDisposable
     }
 
     public void Dispose() => _http.Dispose();
+}
+
+// Private E payload: an existing stage plus an optional finite description, never service text.
+internal readonly record struct SkyPeerRejection(int Source, int Field, int Item, int Reason)
+{
+    internal static SkyPeerRejection Read(byte[] bytes)
+    {
+        if (bytes.Length != 5 || bytes[0] is not (24 or >= 41 and <= 49 or >= 51 and <= 54) ||
+            bytes[1] is not (>= 1 and <= 7 or >= 11 and <= 17) || bytes[2] > 14 || bytes[4] > 10)
+            throw new InvalidDataException();
+        int limit = bytes[2] switch { 4 or 5 => 2, 7 => 18, 9 => 11, _ => 0 };
+        if (bytes[3] > limit) throw new InvalidDataException();
+        return new(bytes[1], bytes[2], bytes[3], bytes[4]);
+    }
+
+    internal string Hint()
+    {
+        string field = Field switch
+        {
+            1 => "控制配置", 2 => "平台", 3 => "画面检查", 4 => "命令扩展", 5 => "预览类型",
+            6 => "键盘", 7 => "按键列表", 8 => "绘图", 9 => "绘图类型", 10 => "时序",
+            11 => "等待模式", 12 => "单调时钟", 13 => "动作时效", 14 => "推理强度", _ => ""
+        };
+        string item = Item == 0 ? "" : $"第 {Item} 项";
+        string issue = Reason switch
+        {
+            1 => "未知参数", 2 => "不支持的参数", 3 => "值无效", 4 => "类型无效", 5 => "缺少参数",
+            6 => "请求无效", 7 => "访问受限", 8 => "额度或频率受限", 9 => "授权无效", 10 => "服务内部错误", _ => ""
+        };
+        return string.Join(" · ", new[] { Source < 10 ? "创建会话时" : "会话运行中", field + item, issue }.Where(x => x.Length != 0));
+    }
 }

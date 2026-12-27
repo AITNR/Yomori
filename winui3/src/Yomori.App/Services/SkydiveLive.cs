@@ -23,7 +23,7 @@ internal static class SkydiveLive
     [DllImport("kernel32.dll")]
     private static extern bool GetExitCodeProcess(SafeProcessHandle process, out uint exitCode);
 
-    private static CodexFailure PeerFailure(int code)
+    private static CodexFailure PeerFailure(int code, SkyPeerRejection? detail = null)
     {
         FailureLog.Write("sky.peer-stage", code: code, localOnly: true, level: FailureLog.Level.Warning);
         string reason = code switch
@@ -66,6 +66,7 @@ internal static class SkydiveLive
             53 => "服务返回的动作组包含错误，未执行该组。", 54 => "服务更新会话时报告错误。",
             _ => "实时组件通信异常，已停止本轮。"
         };
+        if (detail is { } rejection) reason += $"（{rejection.Hint()}）";
         return new CodexFailure($"收发阶段 {code:D2}：{reason}", code == 50 ? CodexIssue.Cancelled : code is 56 or 57 ? CodexIssue.Interrupted : CodexIssue.Signaling);
     }
 
@@ -187,13 +188,20 @@ internal static class SkydiveLive
                     read.ReadExactly(header);
                     var kind = (char)header[0];
                     int n = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(1));
-                    if (kind switch { 'O' => n is < 1 or > 262144, 'D' => n is < 1 or > 65536, 'E' => n != 1,
+                    if (kind switch { 'O' => n is < 1 or > 262144, 'D' => n is < 1 or > 65536, 'E' => n is not (1 or 5),
                         'T' => !metrics || n != SkyFlow.Bytes,
                         'i' or 'X' or 'Z' => !metrics || n != 8,
                         'R' or 'B' or 'F' or 'f' or 'J' or 'm' or 'x' or 'q' or 'N' => n != 0, _ => true }) throw new InvalidDataException();
                     var data = new byte[n];
                     read.ReadExactly(data);
                     token.ThrowIfCancellationRequested();
+                    if (kind == 'E' && n == 5)
+                    {
+                        var rejection = SkyPeerRejection.Read(data);
+                        FailureLog.Write("sky.peer-rejection", correlation: drive?.StopTrace.Id, code: rejection.Source * 100 + rejection.Reason,
+                            observations: rejection.Field * 100 + rejection.Item, localOnly: true, level: FailureLog.Level.Warning);
+                        throw PeerFailure(data[0], rejection);
+                    }
                     if (kind == 'E') throw PeerFailure(data[0] is >= 1 and <= 57 ? data[0] : 0);
                     return (kind, data);
                 }, token);
@@ -206,7 +214,8 @@ internal static class SkydiveLive
                 deadline.CancelAfter(TimeSpan.FromSeconds(14));
                 await Send('P', System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new
                 {
-                    runtime = runtime.Name, voice, task, metrics, probe = drive?.Input != null, model = engine.Model, effort = engine.Effort
+                    runtime = runtime.Name, voice, task, metrics, probe = drive?.Input != null, model = engine.Model, effort = engine.Effort,
+                    source = slot == null ? null : new[] { slot.Layout.Width, slot.Layout.Height }
                 }));
                 var offer = await Receive();
                 if (offer.Kind != 'O') throw PeerFailure(2);
