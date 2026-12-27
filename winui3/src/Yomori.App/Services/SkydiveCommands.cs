@@ -3,7 +3,7 @@ using System.Text.Json.Nodes;
 
 namespace Yomori.Services;
 
-// MARYCOMPLEX/OpenDive src/input/protocol.rs, adapted for a single, passive challenge.
+// MARYCOMPLEX/OpenDive src/input/protocol.rs, adapted for bounded, single-use visual challenges.
 // Stream order is a fence, not evidence that an input was delivered.
 internal sealed partial class SkydiveCommands
 {
@@ -21,9 +21,12 @@ internal sealed partial class SkydiveCommands
         }
         public override string ToString() => "Skydive command";
     }
+    private readonly Func<long> _clock;
+    internal SkydiveCommands() : this(() => Environment.TickCount64) { }
+    internal SkydiveCommands(Func<long> clock) => _clock = clock;
     private long _batch = -1;
     private int _updates;
-    private readonly Dictionary<string, JsonObject> _drafts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (JsonObject Body, long Started)> _drafts = new(StringComparer.Ordinal);
     private readonly HashSet<string> _used = new(StringComparer.Ordinal);
     private string? _proof;
     private long _proofAt;
@@ -50,33 +53,41 @@ internal sealed partial class SkydiveCommands
         var root = doc.RootElement;
         Unique(root);
         if (CodexRpc.Text(root, "type") != "computer.commands" || !root.GetProperty("batch_seq").TryGetInt64(out var seq) ||
-            seq <= _batch || root.GetProperty("updates") is not { ValueKind: JsonValueKind.Array } updates ||
+            seq < 0 || seq < _batch || root.GetProperty("updates") is not { ValueKind: JsonValueKind.Array } updates ||
             updates.GetArrayLength() is < 1 or > 64) throw Invalid();
+        // A single batch can span several transport messages. A repeated number may
+        // only advance an open command, never reopen a completed batch or add a new id.
+        bool continuing = seq == _batch;
+        long received = _clock();
         _batch = seq;
         var ready = new List<Ready>();
         foreach (var change in updates.EnumerateArray())
         {
             if (++_updates > 512 || CodexRpc.Text(change, "command_id") is not { Length: > 0 and <= 128 } id ||
                 !id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.') || _used.Contains(id)) throw Invalid();
+            bool open = _drafts.TryGetValue(id, out var draft);
+            if ((continuing && !open) || (open && received - draft.Started is < 0 or >= 5000)) throw Invalid();
             JsonObject? body = change.TryGetProperty("command", out var payload) ? JsonNode.Parse(payload.GetRawText())?.AsObject() : null;
             switch (CodexRpc.Text(change, "op"))
             {
                 case "begin":
-                    if (_drafts.Count >= 16 || !_drafts.TryAdd(id, body ?? new JsonObject())) throw Invalid();
+                    if (_drafts.Count >= 16 || !_drafts.TryAdd(id, (body ?? new JsonObject(), received))) throw Invalid();
                     break;
                 case "delta":
-                    if (body != null || !_drafts.TryGetValue(id, out var draft) ||
+                    if (body != null || !open ||
                         CodexRpc.Text(change, "field") is not ("text" or "title") ||
                         CodexRpc.Text(change, "append") is not string suffix) throw Invalid();
                     var field = change.GetProperty("field").GetString()!;
-                    var text = (draft[field]?.GetValue<string>() ?? "") + suffix;
+                    var text = (draft.Body[field]?.GetValue<string>() ?? "") + suffix;
                     if (text.Length > 256) throw Invalid();
-                    draft[field] = text;
+                    draft.Body[field] = text;
                     break;
                 case "ready":
-                    _drafts.Remove(id, out var pending);
+                    if (open && body != null && draft.Body.Any(field => !JsonNode.DeepEquals(field.Value, body[field.Key])))
+                        throw Invalid(); // A final payload cannot silently change the streamed action.
+                    _drafts.Remove(id);
                     if (_used.Count >= 20 || !_used.Add(id)) throw Invalid();
-                    ready.Add(new(id, body ?? pending ?? throw Invalid(), Environment.TickCount64));
+                    ready.Add(new(id, body ?? draft.Body ?? throw Invalid(), open ? draft.Started : received));
                     break;
                 case "cancelled": throw new CodexFailure("服务已撤回操作，已停止本轮。", CodexIssue.Cancelled);
                 default: throw Invalid();

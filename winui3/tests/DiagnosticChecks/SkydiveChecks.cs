@@ -211,6 +211,28 @@ internal static class SkydiveChecks
         mode.Sample(5, "unknown"); Deny(camera);
         mode.Sample(6, "absolute"); Require(!mode.Stable);
         mode.Sample(7, "absolute"); Read(menu); Deny("""{"type":"click","x":1280,"y":0}""");
+        Read(menu); Require(Read("""{"type":"computer.hotkey","keys":["Shift","w"]}""") is { Key: "shift+w", Hold: 50 });
+        Read(menu); Require(Read("""{"type":"press","character":"A","modifiers":["shift"]}""") is { Key: "shift+a" });
+        Read(menu); Require(Read("""{"type":"computer.hold","key":"up","duration_ms":300}""") is { Key: "up", Hold: 300 });
+        Read(menu); Require(Read("""{"type":"hold","keys":["s"],"ms":20}""") is { Key: "s", Hold: 20 });
+        Read(menu); Require(Read("""{"type":"drag","from":{"x":200,"y":100},"to":{"x":{"absolute":400},"y":300}}""") is
+            { Kind: "drag", X: 300, Y: 150, EndX: 600, EndY: 450 });
+        Read(menu); Require(Read("""{"type":"computer.drag","points":[{"x":200,"y":100},{"x":400,"y":300}]}""") is
+            { Kind: "drag", X: 300, Y: 150, EndX: 600, EndY: 450 });
+        Read(menu); Require(Read("""{"type":"scroll","x":200,"y":120,"delta_x":0,"delta_y":-120}""") is { Kind: "wheel", Delta: -1 });
+        Read(menu); Require(Read("""{"type":"click","x":320,"y":240,"modifiers":[]}""") is { Kind: "click" });
+        foreach (string bad in new[] {
+            """{"type":"hold","key":"w"}""", """{"type":"hold","key":"w","ms":301}""",
+            """{"type":"hold","key":"w","ms":1,"duration_ms":2}""", """{"type":"key","key":"w","keys":["a"]}""",
+            """{"type":"press","key":"tab","modifiers":["alt"]}""", """{"type":"hotkey","keys":["ctrl","v"]}""",
+            """{"type":"key","key":"shift+shift+w"}""", """{"type":"press","keys":["shift","ctrl","s"]}""",
+            """{"type":"drag","button":"left"}""", """{"type":"drag","from":{"x":200,"y":100}}""",
+            """{"type":"drag","points":[{"x":200,"y":100},{"x":400,"y":300},{"x":500,"y":200}]}""",
+            """{"type":"drag","from":{"x":{"relative":200},"y":100},"to":{"x":400,"y":300}}""",
+            """{"type":"click","x":320,"y":240,"modifiers":["shift"]}""", """{"type":"scroll","x":200,"y":100,"dy":1,"scroll_y":-1}""" })
+        { Read(menu); Deny(bad); Deny(click); }
+        Read(menu); mode.Reset(); mode.Sample(8, "absolute"); mode.Sample(9, "absolute"); Read(menu);
+        Require(Read(click) is { Kind: "click" });
     }
 
     private static void Commands()
@@ -222,6 +244,29 @@ internal static class SkydiveChecks
         }
         static byte[] Batch(int batch, params object[] updates) => JsonSerializer.SerializeToUtf8Bytes(new { type = "computer.commands", batch_seq = batch, updates });
         static object Ready(string id, object command) => new { op = "ready", command_id = id, command };
+        long now = Environment.TickCount64;
+        var split = new SkydiveCommands(() => now);
+        var begin = new { op = "begin", command_id = "label", command = new { type = "computer.label" } };
+        var append = new { op = "delta", command_id = "label", field = "text", append = "123456" };
+        var done = new { op = "ready", command_id = "label" };
+        Require(split.Ingest(Batch(7, begin)).Count == 0);
+        now += 20;
+        Require(split.Ingest(Batch(7, append)).Count == 0);
+        var full = split.Ingest(Batch(7, done)).Single();
+        Require(full.Kind == "label" && full.Body["text"]!.GetValue<string>() == "123456" && full.Received == now - 20);
+        Deny(() => split.Ingest(Batch(7, done)));
+        Deny(() => split.Ingest(Batch(7, Ready("other", new { type = "click" }))));
+        Deny(() => split.Ingest(Batch(6, Ready("old", new { type = "click" }))));
+        var stale = new SkydiveCommands(() => now);
+        stale.Ingest(Batch(8, begin));
+        now += 5000;
+        Deny(() => stale.Ingest(Batch(8, done)));
+        var conflict = new SkydiveCommands();
+        conflict.Ingest(Batch(9, begin));
+        Deny(() => conflict.Ingest(Batch(9, Ready("label", new { type = "click", x = 320, y = 180 }))));
+        var cancelled = new SkydiveCommands();
+        cancelled.Ingest(Batch(10, begin));
+        Deny(() => cancelled.Ingest(Batch(10, new { op = "cancelled", command_id = "label" })));
         var stream = new SkydiveCommands();
         Require(stream.Ingest(Batch(1, new { op = "begin", command_id = "p", command = new { type = "label", text = "123" } })).Count == 0);
         var rows = stream.Ingest(Batch(2, new { op = "delta", command_id = "p", field = "text", append = "456" },

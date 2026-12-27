@@ -483,3 +483,5 @@ YomoriAgent_<账户名>_<通道 id>
 `sky_scene` 返回 `absolute`、`relative` 或 `unknown`，不派发。单步依次 `acquire` → `sky_step` → 带租约和 `afterInputSequence` 取帧、确认 → `sky_end`。`button` 为 move/click/wheel/key/drag/relative，`text` 为已确认模式。只支持左键、单格滚动、白名单按键或 Shift 组合，按住 1–300 ms；相对每轴最多 240，分段上限 24。代理分段复核并本地释放。`sky_end` 只归还已清空且具有释放证据的租约，不作通用续租。中止使用同连接 `window_input_stop`，过期、失焦、断线和未确认回执不重放。
 
 释放回包须 `dispatched=true`、`held=0`、单调 `input_sequence`、`clock=qpc_100ns` 和正 `released_at_100ns`。后续同来源帧必须严格晚于释放。不确定时保留 `.sky-test-pending`；人工检查并注销原副会话后重新预览，不手工删标记。独立配套窗仍使用原 FreeRDP 实测及窗口事件验证，不自动切换路径。
+
+实时通道允许同一 `batch_seq` 分包推进已有 `command_id` 的 `begin → delta → ready`，不允许批号回退、同号另开指令、重用已完成 ID 或替换草稿中已有字段。时效从首片计算。普通目标将 `key`、`character`、`keys` 和 `modifiers` 的单一明确表示归一化为原有单键或 Shift 加单键；`hold` 必须有唯一时长字段，范围 1–300 ms。`drag` 只接受明确的绝对起终点（`from/to`、两个 `points` 或原有四坐标）。拒绝隐式当前位置、无限等待 `release`、多段路径及冲突字段。`move` 的相对坐标不解释为设备位移，测试窗原有动作限制不变。

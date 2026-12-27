@@ -37,6 +37,41 @@ internal sealed partial class SkydiveCommands
 {
     internal static readonly string[] AllowedKeys = ["up", "down", "left", "right", "space", "escape", "tab", "backspace", "shift",
         .. "abcdefghijklmnopqrstuvwxyz0123456789".Select(c => c.ToString())];
+    private static int Integer(JsonNode? value) => value is JsonValue node && node.TryGetValue<int>(out var n) ? n : throw Invalid();
+    private static string Name(JsonNode? value) => value is JsonValue node && node.TryGetValue<string>(out var text) &&
+        text is { Length: > 0 and <= 32 } && text.All(char.IsAscii) ? text.ToLowerInvariant() : throw Invalid();
+
+    // Different wire shapes converge on exactly the same restricted, self-releasing key.
+    // Never merge overlapping key descriptions or discard an unknown modifier.
+    private static string BoundKey(JsonObject c, string kind)
+    {
+        string key;
+        bool shift = false;
+        if (c["keys"] is JsonArray keys)
+        {
+            if (keys.Count is < 1 or > 2 || c.ContainsKey("key") || c.ContainsKey("character") || c.ContainsKey("modifiers")) throw Invalid();
+            if (keys.Count == 2)
+            {
+                if (Name(keys[0]) != "shift") throw Invalid();
+                shift = true;
+            }
+            key = Name(keys[keys.Count - 1]);
+        }
+        else
+        {
+            if (kind is "hotkey" or "keys" || c.ContainsKey("keys") || c.ContainsKey("key") == c.ContainsKey("character")) throw Invalid();
+            key = Name(c["key"] ?? c["character"]);
+            if (c.ContainsKey("modifiers"))
+            {
+                if (c["modifiers"] is not JsonArray mods || mods.Count > 1 || mods.Count == 1 && Name(mods[0]) != "shift") throw Invalid();
+                shift = mods.Count == 1;
+            }
+            else if (key.StartsWith("shift+", StringComparison.Ordinal)) { key = key[6..]; shift = true; }
+        }
+        if (key == "shift" || !AllowedKeys.Contains(key)) throw Invalid();
+        return shift ? "shift+" + key : key;
+    }
+
     private long _modeEpoch;
     internal ControlAction? Interpret(Ready command, string proof, InputModeResolver resolver, InputPolicy policy,
         long frame, int width, int height, int clientWidth, int clientHeight)
@@ -50,7 +85,8 @@ internal sealed partial class SkydiveCommands
         {
             Only(c, "type", "text", "x", "y");
             string expected = proof + (mode == "absolute" ? " menu" : " camera");
-            if (_proof != null || c["text"]?.GetValue<string>() != expected) throw Invalid();
+            // A freshly issued challenge replaces an unused proof after a scene change or correction.
+            if ((_proof == proof && _modeEpoch == resolver.Epoch) || c["text"]?.GetValue<string>() != expected) throw Invalid();
             _proof = proof;
             _proofAt = command.Received;
             _modeEpoch = resolver.Epoch;
@@ -59,9 +95,12 @@ internal sealed partial class SkydiveCommands
         var armed = _proof;
         _proof = null;
         if (armed != proof || _modeEpoch != resolver.Epoch || command.Received < _proofAt || Environment.TickCount64 - _proofAt is < 0 or >= 3000) throw Invalid();
-        int Hold()
+        int Hold(bool required = false)
         {
-            int ms = c["hold_ms"]?.GetValue<int>() ?? 50;
+            int supplied = (c.ContainsKey("hold_ms") ? 1 : 0) + (c.ContainsKey("duration_ms") ? 1 : 0) + (c.ContainsKey("ms") ? 1 : 0);
+            if (supplied == 0 && !required) return 50;
+            if (supplied != 1) throw Invalid();
+            int ms = Integer(c["hold_ms"] ?? c["duration_ms"] ?? c["ms"]);
             return ms is >= 1 and <= 300 ? ms : throw Invalid();
         }
         int Scale(int value, int gain)
@@ -69,50 +108,79 @@ internal sealed partial class SkydiveCommands
             if (value is < -240 or > 240) throw Invalid();
             return Math.Clamp((int)Math.Round(value * gain / 100d), -240, 240);
         }
-        (int X, int Y) Point(string a, string b)
+        (int X, int Y) Point(JsonNode? a, JsonNode? b)
         {
-            int x = Pixel(c[a]), y = Pixel(c[b]);
+            int Absolute(JsonNode? value)
+            {
+                if (value is JsonObject obj) { Only(obj, "absolute"); value = obj["absolute"]; }
+                return Integer(value);
+            }
+            int x = Absolute(a), y = Absolute(b);
             if (x < 0 || x >= width || y < 0 || y >= height || (x < 160 && y < 48)) throw Invalid();
             return ((int)((x + .5) * clientWidth / width), (int)((y + .5) * clientHeight / height));
         }
-        ControlAction Action(string kind) => new(kind, mode, resolver.Epoch, frame, command.Received);
-        if (command.Kind is "press" or "key")
+        (int X, int Y) Endpoint(JsonNode? item)
         {
-            Only(c, "type", "key", "hold_ms");
-            var key = c["key"]?.GetValue<string>().ToLowerInvariant() ?? throw Invalid();
-            var single = key.StartsWith("shift+", StringComparison.Ordinal) ? key[6..] : key;
-            if (single == "shift" || !AllowedKeys.Contains(single)) throw Invalid();
-            return Action("key") with { Key = key, Hold = Hold() };
+            if (item is not JsonObject obj) throw Invalid();
+            Only(obj, "x", "y");
+            return Point(obj["x"], obj["y"]);
+        }
+        ControlAction Action(string kind) => new(kind, mode, resolver.Epoch, frame, command.Received);
+        if (command.Kind is "press" or "key" or "keys" or "hotkey" or "hold")
+        {
+            Only(c, "type", "key", "character", "keys", "modifiers", "hold_ms", "ms", "duration_ms");
+            return Action("key") with { Key = BoundKey(c, command.Kind), Hold = Hold(command.Kind == "hold") };
         }
         if (mode == "relative")
         {
             if (command.Kind != "move_relative") throw Invalid();
             Only(c, "type", "dx", "dy");
-            int dx = Scale(c["dx"]?.GetValue<int>() ?? throw Invalid(), policy.Horizontal);
-            int dy = Scale(c["dy"]?.GetValue<int>() ?? throw Invalid(), policy.Vertical);
+            int dx = Scale(Integer(c["dx"]), policy.Horizontal);
+            int dy = Scale(Integer(c["dy"]), policy.Vertical);
             if ((dx | dy) == 0) throw Invalid();
             return Action("relative") with { X = dx, Y = policy.Invert ? -dy : dy };
         }
-        var (x, y) = Point("x", "y");
-        if (c["button"]?.GetValue<string>() is not (null or "left")) throw Invalid();
+        if (c.ContainsKey("button") && Name(c["button"]) != "left") throw Invalid();
+        if (command.Kind == "drag")
+        {
+            (int X, int Y) start, end;
+            if (c.ContainsKey("points"))
+            {
+                Only(c, "type", "points", "button", "hold_ms");
+                if (c["points"] is not JsonArray { Count: 2 } path) throw Invalid();
+                start = Endpoint(path[0]); end = Endpoint(path[1]);
+            }
+            else if (c.ContainsKey("from") || c.ContainsKey("to"))
+            {
+                Only(c, "type", "from", "to", "button", "hold_ms");
+                start = Endpoint(c["from"]); end = Endpoint(c["to"]);
+            }
+            else
+            {
+                Only(c, "type", "x", "y", "end_x", "end_y", "button", "hold_ms");
+                start = Point(c["x"], c["y"]); end = Point(c["end_x"], c["end_y"]);
+            }
+            if (start == end) throw Invalid();
+            return Action("drag") with { X = start.X, Y = start.Y, EndX = end.X, EndY = end.Y, Hold = Hold() };
+        }
+        var (x, y) = Point(c["x"], c["y"]);
         switch (command.Kind)
         {
             case "move":
                 Only(c, "type", "x", "y");
                 return Action("move") with { X = x, Y = y };
             case "click":
-                Only(c, "type", "x", "y", "button", "count", "hold_ms");
-                if ((c["count"]?.GetValue<int>() ?? 1) != 1) throw Invalid();
+                Only(c, "type", "x", "y", "button", "count", "hold_ms", "modifiers");
+                if (c.ContainsKey("count") && Integer(c["count"]) != 1 ||
+                    c.ContainsKey("modifiers") && c["modifiers"] is not JsonArray { Count: 0 }) throw Invalid();
                 return Action("click") with { X = x, Y = y, Hold = Hold() };
             case "scroll":
-                Only(c, "type", "x", "y", "dx", "dy");
-                int dy = c["dy"]?.GetValue<int>() ?? throw Invalid();
-                if ((c["dx"]?.GetValue<int>() ?? 0) != 0 || dy is not (-120 or -1 or 1 or 120)) throw Invalid();
+                Only(c, "type", "x", "y", "dx", "dy", "delta_x", "delta_y", "scroll_x", "scroll_y");
+                string prefix = c.ContainsKey("dy") ? "d" : c.ContainsKey("delta_y") ? "delta_" : "scroll_";
+                if (c.Any(p => p.Key is not ("type" or "x" or "y") && p.Key != prefix + "x" && p.Key != prefix + "y")) throw Invalid();
+                int dy = Integer(c[prefix + "y"]);
+                if (c.ContainsKey(prefix + "x") && Integer(c[prefix + "x"]) != 0 || dy is not (-120 or -1 or 1 or 120)) throw Invalid();
                 return Action("wheel") with { X = x, Y = y, Delta = Math.Sign(dy) };
-            case "drag":
-                Only(c, "type", "x", "y", "end_x", "end_y", "button", "hold_ms");
-                var end = Point("end_x", "end_y");
-                return Action("drag") with { X = x, Y = y, EndX = end.X, EndY = end.Y, Hold = Hold() };
             default: throw Invalid();
         }
     }
