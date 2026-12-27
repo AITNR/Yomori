@@ -1,0 +1,2 @@
+MARYCOMPLEX/OpenDive @ a5ab2084ee5e2ef029bcac5bb662a683be9431a6
+Adapted signaling, streaming commands and bounded action formats from src/net/signaling.rs, src/input/protocol.rs and src/input/executor.rs. Yomori uses an independent WebRTC peer, optional microphone, a dedicated account, a single-use visual challenge and session-scoped input leases. Only bounded holds and explicit two-point drags are supported. No upstream desktop capture, local injection or account pool.
