@@ -275,6 +275,7 @@ namespace Yomori.Views
         private double _remoteHeight;
         private bool _inputLocked;             // 锁定：鼠标穿透 + 键盘映射全部停用
         private bool _layoutLocked;            // 布局强制锁（缩略格）：与用户手锁分离，不进配置、不亮锁图标
+        private readonly System.Collections.Generic.Dictionary<(RdpEmbeddedClient Client, int Session, ushort ScanCode, bool Extended), byte> _windowedKeysHeld = new();
 
         private const ulong VkNumLock = 0x90;  // 见 OnKeyDown：切换后需补发锁状态快照
 
@@ -318,6 +319,7 @@ namespace Yomori.Views
             // ---- 键盘（M3）----
             KeyDown += OnKeyDown;
             KeyUp += OnKeyUp;
+            LostFocus += (_, _) => ReleaseWindowedKeys();
 
             // 画面上的双击**不做**任何本地动作：双击要原样转投远端（双击图标、选中文字），
             // 全屏只留「F11 + 全屏按钮」两个显式入口。
@@ -436,6 +438,7 @@ namespace Yomori.Views
         public void DetachClient()
         {
             s_windowOcclusionChanged -= OnWindowOcclusionChanged;
+            ReleaseWindowedKeys();
             var oldClient = _client;
             if (oldClient is not null)
             {
@@ -502,6 +505,7 @@ namespace Yomori.Views
         public void Disconnect()
         {
             s_windowOcclusionChanged -= OnWindowOcclusionChanged;
+            ReleaseWindowedKeys();
             if (_client is null)
             {
                 return;
@@ -722,6 +726,7 @@ namespace Yomori.Views
                 if (value)
                 {
                     RelativeMouseController.Instance.ExitIfChannel(_client?.DiagnosticChannelId, "画面输入已锁定，已自动退出相对鼠标模式");
+                    ReleaseWindowedKeys();
                     ReleaseStuckButtons();
                 }
 
@@ -754,6 +759,7 @@ namespace Yomori.Views
 
                 if (value)
                 {
+                    ReleaseWindowedKeys();
                     ReleaseStuckButtons();
                 }
 
@@ -790,6 +796,62 @@ namespace Yomori.Views
             if (_middleDown && !client.SendMouse(YcnPointerFlags.Button3, 0, 0)) failed++;
             if (failed != 0) FailureLog.Write("rdp-input.release-pointer-incomplete", correlation: client.DiagnosticChannelId, observations: failed);
             _leftDown = _rightDown = _middleDown = false;
+        }
+
+        /// <summary>
+        /// 释放本视图在窗口化模式下已记账的按键（仅键盘）。幂等，可在原会话仍绑定时调用。
+        /// 只向记账时的连接实例和会话补发松开；已断线或代际已变化时仅清理本地状态。
+        /// 鼠标按钮由独立的 ReleaseStuckButtons 负责，不随键盘释放一起发出。
+        /// </summary>
+        internal void ReleaseWindowedKeys()
+        {
+            if (_windowedKeysHeld.Count == 0)
+            {
+                return;
+            }
+
+            var client = _client;
+            var failed = 0;
+            foreach (var key in _windowedKeysHeld.Keys)
+            {
+                if (client is null
+                    || !ReferenceEquals(key.Client, client)
+                    || key.Session != client.Session
+                    || client.State != RdpClientState.Connected)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    if (!client.SendKey(false, key.Extended, key.ScanCode))
+                    {
+                        failed++;
+                    }
+                }
+                catch (Exception error)
+                {
+                    failed++;
+                    FailureLog.Write("rdp-input.release-windowed-key", error, client.DiagnosticChannelId);
+                }
+            }
+
+            _windowedKeysHeld.Clear();
+            if (failed != 0)
+            {
+                FailureLog.Write("rdp-input.release-windowed-key-incomplete",
+                    correlation: client?.DiagnosticChannelId, observations: failed);
+            }
+        }
+
+        private static bool IsWindowedWinKey(Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e, ushort sc, bool ext)
+        {
+            if ((sc == 0x5B || sc == 0x5C) && ext)
+            {
+                return true;
+            }
+            var vk = (ulong)e.Key;
+            return vk == 0x5B || vk == 0x5C;
         }
 
         private void HookClient(RdpEmbeddedClient client)
@@ -1698,6 +1760,7 @@ namespace Yomori.Views
                     return;
                 }
 
+                _windowedKeysHeld.Clear();
                 ReleaseAvc444Presenter();
                 ShowOverlay($"已断开：{e.Detail}", progress: false);
                 SessionDisconnected?.Invoke(this, e);
@@ -1881,40 +1944,69 @@ namespace Yomori.Views
                 return;
             }
             var (sc, ext) = RdpInputMapper.MapKey((ushort)e.KeyStatus.ScanCode, e.KeyStatus.IsExtendedKey, (ulong)e.Key);
+            if (IsWindowedWinKey(e, sc, ext))
+            {
+                return;
+            }
             if (sc == 0)
             {
                 return;
             }
-            if (_client?.SendKey(true, ext, sc) == true)
+            var client = _client;
+            if (client is null)
+            {
+                return;
+            }
+            var session = client.Session;
+            if (client.SendKey(true, ext, sc))
             {
                 KeysForwarded++;
                 e.Handled = true;
+                if (client.State == RdpClientState.Connected && client.Session == session)
+                {
+                    _windowedKeysHeld[(client, session, sc, ext)] = 1;
+                }
                 // NumLock 键本身照常转发给服务器（它会跟着切），
                 // 随后补一次状态快照，让本机锁状态与服务器对齐 ——
                 // 否则用户在本机切了 NumLock，远端仍按旧状态解释小键盘（0-9 ↔ 方向键）。
                 if ((ulong)e.Key == VkNumLock)
                 {
-                    _client.SyncKeyboardState();
+                    client.SyncKeyboardState();
                 }
             }
         }
 
         private void OnKeyUp(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
         {
-            // 锁定时不转发 —— 但按下时已经发出去的键，在锁定的瞬间由 ReleaseStuckButtons 兜底
+            // 锁定时不转发 —— 但按下时已经发出去的键，在锁定的瞬间由 ReleaseWindowedKeys 兜底
             if (!InputForwardingEnabled)
             {
                 return;
             }
             var (sc, ext) = RdpInputMapper.MapKey((ushort)e.KeyStatus.ScanCode, e.KeyStatus.IsExtendedKey, (ulong)e.Key);
+            if (IsWindowedWinKey(e, sc, ext))
+            {
+                return;
+            }
             if (sc == 0)
             {
                 return;
             }
-            if (_client?.SendKey(false, ext, sc) == true)
+            var client = _client;
+            if (client is null)
+            {
+                return;
+            }
+            var key = (client, client.Session, sc, ext);
+            if (!_windowedKeysHeld.ContainsKey(key))
+            {
+                return;
+            }
+            if (client.SendKey(false, ext, sc))
             {
                 KeysForwarded++;
                 e.Handled = true;
+                _windowedKeysHeld.Remove(key);
             }
         }
     }

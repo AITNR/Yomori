@@ -43,6 +43,9 @@ namespace Yomori.Views
             {
                 if (args.WindowActivationState == WindowActivationState.Deactivated)
                 {
+                    TryRun("rdp-channel-window.deactivated-release-windowed-keys",
+                        View.ReleaseWindowedKeys,
+                        client.DiagnosticChannelId);
                     RelativeMouseController.Instance.ExitIfWindow(hwnd, null);
                 }
             };
@@ -60,5 +63,11 @@ namespace Yomori.Views
         /// 否则页面重新挂载时会出现两个渲染器抢同一个 client。
         /// </summary>
         public void DetachView() => View.DetachClient();
+
+        private static void TryRun(string operation, Action action, string correlation)
+        {
+            try { action(); }
+            catch (Exception error) { FailureLog.Write(operation, error, correlation); }
+        }
     }
 }

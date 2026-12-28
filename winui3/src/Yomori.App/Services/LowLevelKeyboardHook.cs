@@ -46,16 +46,16 @@ namespace Yomori.Services
             _proc = HookProc;
         }
 
-        public void Install()
+        public bool Install()
         {
             if (Active)
             {
-                return;
+                return true;
             }
             if (_hook != IntPtr.Zero)
             {
                 Remove();
-                if (_hook != IntPtr.Zero) return;
+                if (_hook != IntPtr.Zero) return false;
             }
 
             var module = GetModuleHandleW(null);
@@ -63,7 +63,7 @@ namespace Yomori.Services
             {
                 FailureLog.Write("rdp-keyboard.get-module", correlation: _correlation, code: Marshal.GetLastPInvokeError());
                 Report("键盘钩子挂载失败：无法获取程序模块");
-                return;
+                return false;
             }
 
             _hook = SetWindowsHookExW(WH_KEYBOARD_LL, _proc, module, 0);
@@ -71,11 +71,12 @@ namespace Yomori.Services
             {
                 FailureLog.Write("rdp-keyboard.install", correlation: _correlation, code: Marshal.GetLastPInvokeError());
                 Report("键盘钩子挂载失败");
-                return;
+                return false;
             }
 
             _acceptInput = true;
             Report("键盘钩子已挂（全屏接管生效）");
+            return true;
         }
 
         public void Remove()

@@ -924,9 +924,34 @@ public sealed partial class MainWindow : Window
     private void OnWindowActivated(object sender, WindowActivatedEventArgs args)
     {
         // 焦点变化不等于窗口隐藏，也不等于会话锁定 —— Deactivated 绝不能拿来置暂停。
-        if (args.WindowActivationState != WindowActivationState.Deactivated)
+        if (args.WindowActivationState == WindowActivationState.Deactivated)
+        {
+            ReleaseWindowedKeysInCurrentPage();
+        }
+        else
         {
             SyncOcclusionGate();
+        }
+    }
+
+    private void ReleaseWindowedKeysInCurrentPage()
+    {
+        if (ContentFrame?.Content is not DependencyObject root) return;
+        if (root is RdpView view) view.ReleaseWindowedKeys();
+
+        var visited = new HashSet<DependencyObject> { root };
+        var pending = new Queue<DependencyObject>(new[] { root });
+        while (pending.Count > 0 && visited.Count < 4096)
+        {
+            var node = pending.Dequeue();
+            var count = VisualTreeHelper.GetChildrenCount(node);
+            for (var index = 0; index < count; index++)
+            {
+                var child = VisualTreeHelper.GetChild(node, index);
+                if (!visited.Add(child)) continue;
+                if (child is RdpView childView) childView.ReleaseWindowedKeys();
+                pending.Enqueue(child);
+            }
         }
     }
 
