@@ -2,7 +2,7 @@
 //! resolves window lifetimes; waits never run on it or under the input mutex.
 use super::*;
 use crate::wgc_capture::export::ticks;
-use crate::window_capture::shell_surface::Gesture;
+use crate::window_capture::shell_surface::{Gesture,Navigation};
 use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{json, Value};
 use std::sync::Mutex;
@@ -414,6 +414,7 @@ pub(super) struct Owner {
     target: Option<BoundWindow>,
     running: bool,
     point_job: bool,
+    refused_read: Option<i32>,
     desktop_active: Option<Arc<AtomicBool>>,
     closing: bool,
     serial: i32,
@@ -423,10 +424,11 @@ impl Owner {
         self.scope.starts_with("sky")
     }
     fn desktop(&self) -> bool {
-        matches!(self.scope.as_str(), "desktop" | "sky-desktop" | "sky-desktop-r1" | "sky-desktop-r2" | "sky-monitor-r3")
+        matches!(self.scope.as_str(), "desktop" | "sky-desktop" | "sky-desktop-r1" | "sky-desktop-r2" | "sky-monitor-r3" | "sky-monitor-r4")
     }
-    fn detailed(&self) -> bool { matches!(self.scope.as_str(), "sky-r2" | "sky-desktop-r2" | "sky-monitor-r3") }
-    fn monitor(&self) -> bool {self.scope=="sky-monitor-r3"}
+    fn detailed(&self) -> bool { matches!(self.scope.as_str(), "sky-r2" | "sky-desktop-r2" | "sky-monitor-r3" | "sky-monitor-r4") }
+    fn monitor(&self) -> bool {self.scope=="sky-monitor-r3" || self.navigation()}
+    fn navigation(&self) -> bool {self.scope=="sky-monitor-r4"}
     fn shift(&self) -> bool {
         self.held.0.contains(&Held::Key(0x2a, false))
     }
@@ -459,6 +461,8 @@ impl Owner {
 }
 pub(crate) struct Job {
     gesture: Option<Gesture>,
+    shell_v2: bool,
+    navigation: Option<Navigation>,
     screen: Option<crate::window_capture::shell_surface::Scene>,
     id: String,
     serial: i32,
@@ -489,14 +493,14 @@ impl InputState {
             || self.click.is_some()
             || key.len() != 32
             || !key.bytes().all(|b| b.is_ascii_hexdigit())
-            || !matches!(button, "window" | "desktop" | "sky" | "sky-desktop" | "sky-r1" | "sky-desktop-r1" | "sky-r2" | "sky-desktop-r2" | "sky-monitor-r3")
+            || !matches!(button, "window" | "desktop" | "sky" | "sky-desktop" | "sky-r1" | "sky-desktop-r1" | "sky-r2" | "sky-desktop-r2" | "sky-monitor-r3" | "sky-monitor-r4")
             || (button == "desktop") != text.is_empty()
             || text.len() > 128
         {
             return Err("INPUT_BUSY".into());
         }
-        if (button=="sky-monitor-r3")!=text.starts_with("sky3:") {return Err("INPUT_SOURCE".into());}
-        let desktop_active=if button=="sky-monitor-r3" {
+        if matches!(button,"sky-monitor-r3"|"sky-monitor-r4")!=text.starts_with("sky3:") {return Err("INPUT_SOURCE".into());}
+        let desktop_active=if matches!(button,"sky-monitor-r3"|"sky-monitor-r4") {
             let flag=self.desk_ticket.as_ref().filter(|(source,_)|source==text).and_then(|(_,flag)|flag.upgrade()).ok_or("INPUT_SOURCE")?;
             self.desk_ticket=None;
             if flag.swap(true,Ordering::AcqRel){return Err("INPUT_BUSY".into());}
@@ -513,6 +517,7 @@ impl InputState {
             target: None,
             running: false,
             point_job: false,
+            refused_read: None,
             closing: false,
             serial: 0,
         });
@@ -579,7 +584,7 @@ impl InputState {
     // serial without outstanding buttons may receive a zero-delivery proof.
     pub(crate) fn zero_candidate(&self, key: &str, serial: i32) -> bool {
         self.automation.as_ref().is_some_and(|o| {
-            matches!(o.scope.as_str(), "sky-r1" | "sky-desktop-r1" | "sky-r2" | "sky-desktop-r2" | "sky-monitor-r3") && o.id == key
+            matches!(o.scope.as_str(), "sky-r1" | "sky-desktop-r1" | "sky-r2" | "sky-desktop-r2" | "sky-monitor-r3" | "sky-monitor-r4") && o.id == key
                 && o.serial.checked_add(1) == Some(serial) && !o.running && o.held.0.is_empty()
                 && o.held_since.is_none() && !o.expired(Instant::now())
         })
@@ -594,7 +599,7 @@ impl InputState {
     }
     pub(crate) fn rejected_before_job(&self, key: &str, serial: i32, error: &str) -> Option<i64> {
         let o = self.automation.as_ref()?;
-        if !matches!(o.scope.as_str(), "sky-r1" | "sky-desktop-r1" | "sky-r2" | "sky-desktop-r2" | "sky-monitor-r3") || o.id != key || o.serial != serial
+        if !matches!(o.scope.as_str(), "sky-r1" | "sky-desktop-r1" | "sky-r2" | "sky-desktop-r2" | "sky-monitor-r3" | "sky-monitor-r4") || o.id != key || o.serial != serial
             || o.running || !o.held.0.is_empty() || o.held_since.is_some() || o.expired(Instant::now()) {
             return None;
         }
@@ -611,6 +616,20 @@ impl InputState {
             _ => 8, // target, foreground or other preflight fault: stop, never retry
         })
     }
+    // Owned by the same serial MCP worker as the next screen read. No texture
+    // has been touched and no input was attempted for this serial.
+    pub(crate) fn remember_zero(&mut self,id:&str,serial:i32,reason:i64) {
+        if let Some(o)=self.automation.as_mut().filter(|o|o.navigation() && o.id==id && o.serial==serial &&
+            !o.running && o.held.0.is_empty() && o.held_since.is_none() && matches!(reason,3..=7)) {
+            o.refused_read=Some(serial);
+        }
+    }
+    pub(crate) fn take_zero_read(&mut self,source:&str,serial:i32)->bool {
+        let Some(o)=self.automation.as_mut() else {return false;};
+        if !o.navigation() || o.reference!=source || o.running || o.expired(Instant::now()) ||
+           !o.held.0.is_empty() || o.held_since.is_some() || serial<=0 || o.serial!=serial {return false;}
+        o.refused_read.take()==Some(serial)
+    }
     pub(crate) fn prepare_automation(
         &mut self,
         frames: &mut WindowFrames,
@@ -623,6 +642,7 @@ impl InputState {
             .filter(|o| o.id == c.key && !o.running && o.serial.checked_add(1) == Some(c.delta))
             .ok_or("INPUT_RETIRED")?;
         o.serial = c.delta;
+        o.refused_read=None;
         let source = if o.sky() { "sky" } else { &o.scope };
         let scene = if o.monitor() {Some(frames.desk_scene(&o.reference,&c.button,None)?)} else {None};
         let target = if let Some(s)=&scene {s.target().clone()} else {frames.automation_target(source, &o.reference, &c.button)?};
@@ -639,7 +659,7 @@ impl InputState {
             let events = o.held.0.iter().copied().rev().map(Event::Up).collect();
             let plan = Plan { rows: vec![Row { events, cost: 0 }], cursor: None, edit: None };
             o.running = true;
-            return Ok(Job { screen:None,gesture:None, id: o.id.clone(), serial: o.serial, plan, target, sky: true,
+            return Ok(Job { shell_v2:false,screen:None,gesture:None,navigation:None, id: o.id.clone(), serial: o.serial, plan, target, sky: true,
                 relative: false, budget: Duration::from_millis(c.hold_ms as u64) });
         }
         if c.text.len() > 65536 { return Err("INPUT_COUNT".into()); }
@@ -651,12 +671,16 @@ impl InputState {
         }) { return Err("INPUT_POLICY".into()); }
         let keyboard = o.detailed() && keyboard_only(&rows);
         let screen_point = scene.as_ref().filter(|_| rows.len()==1 && matches!(rows[0]["type"].as_str(),Some("move"|"click")) && o.held.0.is_empty());
+        let navigation=if let Some(s)=scene.as_ref().filter(|s| !s.application() && keyboard) {
+            if !o.navigation() || rows.len()!=1 || !o.held.0.is_empty() {return Err("INPUT_POLICY".into());}
+            Some(s.navigation(&rows[0],&o.id,o.serial)?)
+        }else{None};
         if let Some(s)=&scene {
-            if s.size()!=(c.end_x,c.end_y) || (screen_point.is_none() && !s.application()) ||
+            if s.size()!=(c.end_x,c.end_y) || (screen_point.is_none() && !s.application() && navigation.is_none()) || (s.searching() && !o.navigation()) ||
                 (rows.len()>1 && !keyboard) {return Err("INPUT_POLICY".into());}
         }
         let (mode, x, y, w, h) = if keyboard {
-            WindowFrames::verify_keyboard_target(&target, o.desktop(), o.modifiers())?;
+            if navigation.is_none() {WindowFrames::verify_keyboard_target(&target, o.desktop(), o.modifiers())?;}
             ("keyboard", 0, 0, c.end_x, c.end_y)
         } else if let Some(s)=screen_point {
             if WindowFrames::desktop_mode(s,o.modifiers())?!="absolute" {return Err("INPUT_MODE".into());}
@@ -684,7 +708,7 @@ impl InputState {
         let cursor = if keyboard { None } else if let Some(s)=screen_point {s.cursor()} else {
             target.pointer_position().filter(|[a, b]| target.click_position(*a, *b).ok() == Some(Some([*a, *b])))
         };
-        let edit = if rows.iter().any(|v| v["type"] == "text") {
+        let edit = if navigation.is_none() && rows.iter().any(|v| v["type"] == "text") {
             if o.detailed() { Some(target.edit_target(true).ok_or("INPUT_FOCUS")?) } else { target.safe_edit() }
         } else {
             None
@@ -695,7 +719,12 @@ impl InputState {
             scale,
             relative: mode == "relative",
         };
-        let plan = plan(&rows, o.sky(), geo, cursor, &o.held.0, edit)?;
+        let plan = if navigation.as_ref().is_some_and(Navigation::opens_start) {
+            Plan {rows:vec![Row{events:vec![Event::Down(Held::Key(0x5b,true))],cost:1}],cursor:None,edit:None}
+        }else if navigation.as_ref().is_some_and(Navigation::query) {
+            let events=rows[0]["text"].as_str().ok_or("INPUT_TEXT")?.chars().map(Event::Text).collect();
+            Plan {rows:vec![Row{events,cost:1}],cursor:None,edit:None}
+        }else{plan(&rows, o.sky(), geo, cursor, &o.held.0, edit)?};
         if o.sky()
             && (c.x != i32::from(geo.relative)
                 || plan.rows.iter().map(|r| r.cost).sum::<u32>() > c.y.max(0) as u32)
@@ -730,10 +759,12 @@ impl InputState {
             return Err("INPUT_DURATION".into());
         }
         o.running = true;
-        o.point_job=gesture.is_some();
+        o.point_job=gesture.is_some() || navigation.is_some();
         o.target = Some(target.clone());
         Ok(Job {
             screen: scene,
+            shell_v2:o.navigation(),
+            navigation,
             gesture,
             id: o.id.clone(),
             serial: o.serial,
@@ -799,6 +830,7 @@ impl Job {
         let started = Instant::now();
         let mut first = None;
         let mut gesture=self.gesture;
+        let mut navigation=self.navigation;
         let mut sent = 0;
         let mut statuses = Vec::new();
         let mut cursor = self.plan.cursor;
@@ -813,10 +845,13 @@ impl Job {
             // infer zero delivery from a failed call, even if held keys are now clear.
             let mut attempted = false;
             let executed = (|| -> Result<(), String> {
-                if let Some(g)=&mut gesture {g.inspect(false)?;}
+                if let Some(g)=&mut gesture {g.inspect(false,self.shell_v2)?;}
                 for e in &row.events {
                     if let Some(g)=&mut gesture {
-                        if matches!(e,Event::Down(Held::Button(_))) {g.inspect(true)?;}
+                        if matches!(e,Event::Down(Held::Button(_))) {g.inspect(true,self.shell_v2)?;}
+                    }
+                    if matches!(e,Event::Down(_)|Event::Text(_)) {
+                        if let Some(n)=&mut navigation {n.inspect()?;}
                     }
                     let wait = if let Event::Wait(ms) = *e {
                         Some(Instant::now() + Duration::from_millis(ms))
@@ -859,7 +894,10 @@ impl Job {
                         if !matches!(e,Event::Up(_)) {
                             if let Some(s)=self.screen.as_ref(){s.generation_current()?;}
                         }
-                        if let Some(g)=gesture.as_ref().filter(|_|!matches!(e,Event::Up(_))) {
+                        if let Some(n)=navigation.as_ref().filter(|_|!matches!(e,Event::Up(_))) {
+                            if started.elapsed()>=self.budget || cancel(){return Err("INPUT_INTERRUPTED".into());}
+                            n.verify()?;
+                        } else if let Some(g)=gesture.as_ref().filter(|_|!matches!(e,Event::Up(_))) {
                             g.check(!matches!(e,Event::Move(_)))?;
                             if !WindowFrames::modifiers_current(o.modifiers()) {return Err("INPUT_MODIFIERS".into());}
                             if let Some(p)=cursor.take(){if !g.cursor_matches(p){return Err("INPUT_CURSOR".into());}}
@@ -893,6 +931,19 @@ impl Job {
                         }
                         first.get_or_insert(started.elapsed().as_micros() as u64);
                         if !matches!(e, Event::Hit(_)) { attempted = true; }
+                        if let Some(n)=&navigation {
+                            if n.opens_start() {
+                                if let Err(failure)=desktop::shell_start_tap(){
+                                    if failure.sent==1 {o.held.0.push(Held::Key(0x5b,true));}
+                                    return Err("INPUT_SEND".into());
+                                }
+                                break;
+                            }
+                            if let Event::Text(ch)=e {
+                                desktop::window_character(*ch).map_err(|_|"INPUT_SEND")?;
+                                break;
+                            }
+                        }
                         if let (Some(g),Event::Move(p))=(&gesture,e){
                             if *p!=g.point(){return Err("INPUT_POSITION".into());}
                             desktop::window_pointer(p[0],p[1],WindowPointer::Move).map_err(|_|"INPUT_SEND")?;
@@ -934,6 +985,7 @@ impl Job {
         if cancel() || o.expired(Instant::now()) {
             return Err("INPUT_RETIRED".into());
         }
+        if failure.is_none() {if let Some(n)=&navigation {n.released();}}
         let floor = ticks()?;
         crate::gpu_direct_capture::notify_input_activity();
         let mut report = json!({"serial":self.serial,"statuses":statuses,"dispatched":sent,"held":o.held.0.len(),"ticks":floor,"first_us":first,"elapsed_us":started.elapsed().as_micros() as u64});
@@ -942,7 +994,7 @@ impl Job {
             report["reason"] = json!(reason);
             report["attempted"] = json!(attempted);
         }
-        if o.monitor() {report["handoff"]=json!(failure.is_none() && gesture.as_ref().is_some_and(Gesture::crossing));}
+        if o.monitor() {report["handoff"]=json!(failure.is_none() && (gesture.as_ref().is_some_and(Gesture::crossing) || navigation.as_ref().is_some_and(Navigation::crossing)));}
         Ok(report.to_string())
     }
 }
@@ -1114,7 +1166,7 @@ mod tests {
         let state = Mutex::new(state);
         // No native events: the synthetic empty row completes before the second
         // row encounters a zero budget. The third row must not be started.
-        let job = Job { screen:None,gesture:None,id, serial: 1, target: BoundWindow::fixture(), sky: true, relative: false,
+        let job = Job { shell_v2:false,screen:None,gesture:None,navigation:None,id, serial: 1, target: BoundWindow::fixture(), sky: true, relative: false,
             budget: Duration::ZERO, plan: Plan { cursor: None, edit: None, rows: vec![
                 Row { cost: 1, events: vec![] },
                 Row { cost: 1, events: vec![Event::Wait(1)] },
@@ -1139,6 +1191,26 @@ mod tests {
         assert!(screen.point(&json!({}),None).is_err());
         let client=Geometry{origin:[20,30],size:[900,700],..screen};
         assert!(client.point(&last,None).is_err());
+    }
+    #[test]
+    fn zero_refresh_is_consumed_only_by_the_current_monitor_serial(){
+        let mut state=InputState::default(); let key="b".repeat(32);let token="sky3:source";
+        let alive=Arc::new(AtomicBool::new(false));
+        state.offer_desktop(Some((token.into(),Arc::downgrade(&alive))));
+        state.open_automation(&key,"sky-monitor-r4",token).unwrap();
+        state.automation.as_mut().unwrap().serial=2;
+        for reason in [1,2,8,9] {state.remember_zero(&key,2,reason);assert!(!state.take_zero_read(token,2));}
+        state.remember_zero(&key,2,7);
+        assert!(!state.take_zero_read("other",2) && !state.take_zero_read(token,1));
+        assert!(state.take_zero_read(token,2));assert!(!state.take_zero_read(token,2));
+        state.remember_zero(&key,2,4);state.automation.as_mut().unwrap().running=true;
+        assert!(!state.take_zero_read(token,2));
+        state.stop_automation(Some(&key)).unwrap();assert!(!state.take_zero_read(token,2));
+        let legacy=Arc::new(AtomicBool::new(false));
+        state.offer_desktop(Some((token.into(),Arc::downgrade(&legacy))));
+        state.open_automation(&key,"sky-monitor-r3",token).unwrap();
+        state.automation.as_mut().unwrap().serial=2;state.remember_zero(&key,2,7);
+        assert!(!state.take_zero_read(token,2));
     }
     #[test]
     fn desktop_grant_is_single_use_and_not_a_window_token(){

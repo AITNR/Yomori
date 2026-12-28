@@ -1038,6 +1038,16 @@ static async Task CheckGpuReplies(AgentSessionServer server, FakeAgent agent, st
         agent.Reply(agent.Expect("gpu_v2_png"), SampleReply(badSample.Item3));
         await ExpectFailureAsync(rejected);
     }
+    foreach (var wrong in new[] { ("sky3:fixture", 2, "sky_unwritten_v1:3"), ("sky3:fixture", 1, "sky_unwritten_v1:2"),
+        ("old", 2, "sky_unwritten_v1:2"), ("sky3:fixture", 2, "sky_unwritten_v1:02") })
+    {
+        var malformedRead = server.CaptureGpuAsync(new McpCallFrame { Op = "gpu_v2_png", Key = wrong.Item1,
+            Text = "slot", ProcessExe = "Yomori.SessionDesktop", Button = "sky-frame-v1", X = wrong.Item2, Delta = 2 },
+            generation, token, epoch, drainObservation: true);
+        agent.Reply(agent.Expect("gpu_v2_png"), true, wrong.Item3);
+        await ExpectFailureAsync(malformedRead);
+    }
+    Console.WriteLine("PASS Skydive unwritten negative cases: source, phase, serial, format");
     var quietRead = ReadLive("sky-sample-v1", 2);
     agent.Reply(agent.Expect("gpu_v2_png"), true, "sky_frame_stale_v1");
     Require((await quietRead).Reply.Data == "sky_frame_idle_v1", "Stale candidates must not mint a frame");

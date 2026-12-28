@@ -229,7 +229,14 @@ public sealed partial class MainWindow
     private async Task<SkyAudioInput?> DriveDeviceAsync(SkydiveConfig config)
     {
         if (_external != null || !config.VoiceEnabled) return null;
-        try { return SkyAudioInput.Select(await SkydiveMicrophone.ListAsync(), config.MicrophoneId); }
+        try
+        {
+            var devices = await SkydiveMicrophone.ListAsync();
+            var selected = SkyAudioInput.Select(devices, config.MicrophoneId);
+            if (selected == null) FailureLog.Write("sky.mic-selection", code: devices.Length == 0 ? 1 :
+                devices.Count(d => d.Id == config.MicrophoneId) > 1 ? 2 : 3, level: FailureLog.Level.Info, localOnly: true);
+            return selected;
+        }
         catch (Exception error)
         {
             FailureLog.Write("sky.mic-enumeration", code: error.HResult, level: FailureLog.Level.Warning, localOnly: true);
@@ -298,19 +305,23 @@ public sealed partial class MainWindow
         }
         bool error = _driveResult?.StartsWith("[SKY-", StringComparison.Ordinal) == true;
         DriveProgress.Visibility = waiting || error || _driveHint != null || _external != null || target == null || Environment.TickCount64 < _notSentUntil ? Visibility.Visible : Visibility.Collapsed;
-        DriveProgress.Text = _driveStopping ? "停止中" : paused ? "已暂停" : control?.WaitingForFrame == true ? "等待新帧" : control?.PreparingMic == true ? "开麦核验中" : recording ? $"开麦 {control!.Voice.Remaining}s" :
+        DriveProgress.Text = _driveStopping ? "停止中" : paused ? "已暂停" : control?.WaitingForFrame == true ? "等待新帧" : control?.PreparingMic == true ? "开麦核验中" : recording ? $"{control!.Voice.Status} {control.Voice.Remaining}s" :
             control?.ClosingRound == true ? "收尾中" : live && control!.HasInstruction ? "等待视频" : live && control!.Sending ? "发送中" :
             Environment.TickCount64 < _notSentUntil ? "未发送" : live && Environment.TickCount64 < _sentNoticeUntil ? "已发送" :
+            live && control!.CurrentMicNotice is { } micNotice ? micNotice :
             live ? control!.LiveHint is { } hint ? (hint.StartsWith("AI · ", StringComparison.Ordinal) ? "共享 · AI 提示" : "共享 · 受限") : control.Progress ?? (control.StaticSharing ? "静态共享" : _driveHint ?? (target?.Monitor == true ? "整屏共享" : "共享中")) : running ? "连接中" : waiting ? "核验中" :
             _external != null ? "Agent 请求" : _driveHint ?? (error ? _driveResult!.Split(']')[0].TrimStart('[') : "未就绪");
         ToolTipService.SetToolTip(DriveProgress, control?.WaitingForFrame == true ? "等待画面更新，已暂停操作并关闭麦克风。" : control?.LiveHint is { } note ? note : recording ? $"开麦 · 音量 {control!.Voice.Level}% · {_driveText}" : _driveResult ?? _driveText);
         DriveCommand.PlaceholderText = paused ? "暂停中，草稿保留" : live ? "输入问题或指令，回车发送" :
             waiting ? "正在连接，可编辑草稿" : target == null ? "请连接副会话" : "开始即共享并控制";
-        DriveMic.IsEnabled = _external == null && live && control!.MediaReady && !control.ClosingRound &&
-            (!control.Sending || recording || control.PreparingMic);
+        DriveMic.IsEnabled = _external == null && live && control!.VoiceAllowed &&
+            (recording || control.PreparingMic || control.MediaReady && !control.ClosingRound && !control.Sending);
         DriveMicIcon.Glyph = recording ? "\uE720" : "\uEC54";
         DriveMicIcon.Foreground = new SolidColorBrush(recording ? Microsoft.UI.Colors.OrangeRed : Microsoft.UI.Colors.Gray);
-        string mic = control?.PreparingMic == true ? "取消开麦" : recording ? "关闭麦克风" : live && control!.VoiceAllowed ? "开麦并实时发送，最多 15 秒" : "请先开启并在设置中选好麦克风";
+        string mic = control?.PreparingMic == true ? "取消开麦" : recording ? "关闭麦克风，继续共享" :
+            !VM.Config.Skydive.VoiceEnabled ? "请在设置 → Skydive 启用麦克风" : !live ? "开始共享后可开麦" :
+            !control!.VoiceAllowed ? "录音设备不可用，请在设置中重新选择" : !control.MediaReady ? "等待新画面后可开麦" :
+            control.Sending || control.ClosingRound ? "当前指令处理后可开麦" : "开麦并实时发送，最多 15 秒";
         AutomationProperties.SetName(DriveMic, mic);
         ToolTipService.SetToolTip(DriveMic, mic);
         DrivePlayIcon.Glyph = running && !paused ? "\uE769" : "\uE768";

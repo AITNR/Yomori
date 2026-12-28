@@ -347,7 +347,7 @@ impl WindowFrames {
         let (w,h)=s.size();
         let mode=Self::desktop_mode(&s,mods).unwrap_or("unknown");
         let cursor=if mode=="absolute" {s.cursor()} else {None};
-        Ok(serde_json::json!({"mode":mode,"cursor":cursor,"client":[0,0,w,h]}).to_string())
+        Ok(serde_json::json!({"mode":mode,"cursor":cursor,"client":[0,0,w,h],"shell":!s.application()}).to_string())
     }
 
     pub(crate) fn automation_target(

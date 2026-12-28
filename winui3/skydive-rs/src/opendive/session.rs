@@ -470,6 +470,8 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>, rejection: &mut Option<[u8; 4]>
     let cfg: Value = serde_json::from_slice(&config).map_err(|_| 1u8)?;
     let path = Path::new(cfg["runtime"].as_str().ok_or(32u8)?);
     let voice = cfg["voice"].as_bool().ok_or(1u8)?;
+    // Local pipe only. Never add diagnostics fields to the RTC offer.
+    let audio_receipts = voice && cfg["audio_receipts"] == 2;
     let model = cfg["model"].as_str().ok_or(1u8)?;
     let effort = cfg["effort"].as_str().ok_or(1u8)?;
     let prompt = cfg["task"].as_str().unwrap_or_default();
@@ -609,12 +611,17 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>, rejection: &mut Option<[u8; 4]>
                         emit(if idr {b'J'} else if requested {b'F'} else {b'f'},&[])?;
                     }
                     (b'M',mut data) if voice && previous>0=>{
+                        let mut receipt=[0u8;17];
+                        receipt[..16].copy_from_slice(data.get(..16).ok_or(16u8)?);
+                        let cancelled=data.last()==Some(&0);
                         let packet=pcm.packet(&mut data,voice::now_ms().map_err(|_|16u8)?);data.fill(0);
-                        let mut sent=false;
-                        if let Some(mut samples)=packet.map_err(|_|16u8)? {
-                            sent=rtc.audio_ready() && rtc.push_audio_pcm16_48k_mono(&samples);samples.fill(0);
-                        }
-                        emit(if sent {b'm'}else{b'x'},&[])?;
+                        let reason=if let Some(mut samples)=packet.map_err(|_|16u8)? {
+                            let code=if !rtc.audio_ready(){3}else if rtc.push_audio_pcm16_48k_mono(&samples){0}else{4};
+                            samples.fill(0);code
+                        }else if cancelled{1}else{2};
+                        receipt[16]=reason;
+                        let length=if !audio_receipts {0} else if reason==0 {16} else {17};
+                        emit(if reason==0 {b'm'}else{b'x'},&receipt[..length])?;
                     }
                     (b'I',data)=>{
                         if !rtc.send_json(&append(&data)?){return Err(17);}

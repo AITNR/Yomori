@@ -11,6 +11,7 @@ const DENY: &str = "INPUT_TARGET";
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetShellWindow() -> isize;
+    fn GetAsyncKeyState(vk: i32) -> i16;
     fn GetClassNameW(hwnd: isize, buf: *mut u16, len: i32) -> i32;
     fn GetWindow(hwnd: isize, cmd: u32) -> isize;
     fn GetWindowRect(hwnd: isize, r: *mut Rect) -> i32;
@@ -79,6 +80,7 @@ fn class(h: isize) -> String {
 enum Kind {
     Desktop,
     Taskbar,
+    Search,
     Start,
     Files,
     App,
@@ -92,6 +94,17 @@ fn kind(path: &str, root: &str, win: &str) -> Option<Kind> {
             "CabinetWClass" => Some(Kind::Files),
             _ => None,
         };
+    }
+    if exe == "searchhost.exe" {
+        return (path
+            == format!(
+                r"{win}\systemapps\microsoftwindows.client.cbs_cw5n1h2txyewy\searchhost.exe"
+            )
+            && matches!(
+                root,
+                "Windows.UI.Core.CoreWindow" | "SearchHost" | "XamlExplorerHostIslandWindow"
+            ))
+        .then_some(Kind::Search);
     }
     if exe == "startmenuexperiencehost.exe" {
         return (path==format!(r"{win}\systemapps\microsoft.windows.startmenuexperiencehost_cw5n1h2txyewy\startmenuexperiencehost.exe") &&
@@ -236,6 +249,8 @@ impl Surface {
 #[derive(Clone, PartialEq, Eq)]
 enum Expect {
     Window(BoundWindow),
+    Search,
+    Dismiss,
     Start,
     Files,
     Program(String),
@@ -245,6 +260,8 @@ impl Expect {
         match self {
             Self::Window(w) => w == &s.root,
             Self::Start => s.kind == Kind::Start,
+            Self::Search => s.kind == Kind::Search,
+            Self::Dismiss => matches!(s.kind, Kind::Desktop | Kind::Taskbar | Kind::Start),
             Self::Files => s.kind == Kind::Files,
             Self::Program(id) => {
                 s.kind == Kind::App
@@ -263,6 +280,7 @@ impl Expect {
     }
 }
 struct Flight {
+    released: Option<Instant>,
     expectation: Expect,
     start: Instant,
     from: u64,
@@ -288,6 +306,53 @@ fn dpi() -> u32 {
 impl Scene {
     pub(crate) fn target(&self) -> &BoundWindow {
         &self.surface.root
+    }
+    pub(crate) fn searching(&self) -> bool {
+        self.surface.kind == Kind::Search
+    }
+    pub(crate) fn navigation(
+        &self,
+        cmd: &serde_json::Value,
+        owner: &str,
+        serial: i32,
+    ) -> Check<Navigation> {
+        self.current()?;
+        let action = nav_action(self.surface.kind, cmd).ok_or("INPUT_POLICY")?;
+        let expected = match action {
+            Nav::Start => Some(Expect::Start),
+            Nav::Escape => Some(Expect::Dismiss),
+            _ => None,
+        };
+        Ok(Navigation {
+            scene: self.clone(),
+            action,
+            expected,
+            owner: owner.into(),
+            serial,
+            focus: None,
+        })
+    }
+    fn arm(&self, owner: &str, serial: i32, expectation: &Expect) -> Check<()> {
+        let mut gate = self.gate.lock().unwrap();
+        if let Some(f) = gate.as_ref() {
+            if f.owner != owner
+                || f.serial != serial
+                || f.from != self.generation
+                || &f.expectation != expectation
+            {
+                return Err(DENY.into());
+            }
+        } else {
+            *gate = Some(Flight {
+                released: None,
+                expectation: expectation.clone(),
+                start: Instant::now(),
+                from: self.generation,
+                owner: owner.into(),
+                serial,
+            });
+        }
+        Ok(())
     }
     pub(crate) fn application(&self) -> bool {
         self.surface.kind == Kind::App
@@ -407,14 +472,21 @@ impl Desk {
             }
             return Ok("monitor-only".into());
         };
-        let same = self.confirmed.as_ref().is_some_and(|old| {
+        let mut same = self.confirmed.as_ref().is_some_and(|old| {
             old.generation == gen && old.surface == new.surface && old.foreground == new.foreground
         });
         if let Some(f) = guard.as_ref() {
-            if same || f.from == gen {
+            // Escape can dismiss an inner panel without changing the top-level
+            // HWND. Require the release and a new scene token even in that case.
+            let dismiss =
+                same && f.expectation == Expect::Dismiss && f.released.is_some_and(|t| new.at > t);
+            if !dismiss && (same || f.from == gen) {
                 return Ok("desk3:wait".into());
             }
-            if !f.expectation.accepts(&new.surface) {
+            if dismiss {
+                same = false;
+            }
+            if !dismiss && !f.expectation.accepts(&new.surface) {
                 // The Start menu can close to the desktop before the app opens.
                 if matches!(new.surface.kind, Kind::Desktop | Kind::Taskbar) {
                     return Ok("desk3:wait".into());
@@ -540,7 +612,7 @@ impl Gesture {
     }
     // Called on the input worker, never while holding the input mutex. UIA is
     // read-only: inspect the actual hit, never invoke a control or read document text.
-    pub(crate) fn inspect(&mut self, again: bool) -> Check<()> {
+    pub(crate) fn inspect(&mut self, again: bool, navigation: bool) -> Check<()> {
         let _pixels = PhysicalPixels::enter()?;
         self.check(again)?;
         if self.click && self.shell() {
@@ -551,6 +623,10 @@ impl Gesture {
                 self.count,
             )
             .ok_or("INPUT_POLICY")?;
+            if !navigation && (expected == Some(Expect::Search) || self.target.kind == Kind::Search)
+            {
+                return Err("INPUT_POLICY".into());
+            }
             if again && self.expected != expected {
                 return Err(DENY.into());
             }
@@ -559,25 +635,105 @@ impl Gesture {
         self.check(again)
     }
     pub(crate) fn arm(&self) -> Check<()> {
-        if let Some(expectation) = &self.expected {
-            let mut gate = self.scene.gate.lock().unwrap();
-            if let Some(f) = gate.as_ref() {
-                if f.owner != self.owner
-                    || f.serial != self.serial
-                    || f.from != self.scene.generation
-                    || &f.expectation != expectation
-                {
-                    return Err(DENY.into());
-                }
-            } else {
-                *gate = Some(Flight {
-                    expectation: expectation.clone(),
-                    start: Instant::now(),
-                    from: self.scene.generation,
-                    owner: self.owner.clone(),
-                    serial: self.serial,
-                });
+        if let Some(e) = &self.expected {
+            self.scene.arm(&self.owner, self.serial, e)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Nav {
+    Start,
+    Escape,
+    Arrow,
+    Tab,
+    Erase,
+    Result,
+    Query,
+}
+fn nav_action(kind: Kind, cmd: &serde_json::Value) -> Option<Nav> {
+    if cmd["type"] == "text" && kind == Kind::Search && metadata::local_query(cmd["text"].as_str()?)
+    {
+        return Some(Nav::Query);
+    }
+    if cmd["type"] != "key" || !matches!(cmd["ms"].as_u64(), Some(1..=250)) {
+        return None;
+    }
+    let [k] = cmd["keys"].as_array()?.as_slice() else {
+        return None;
+    };
+    Some(match (kind, k.as_str()?) {
+        (Kind::Desktop | Kind::Taskbar, "win") => Nav::Start,
+        (Kind::Start | Kind::Search, "escape") => Nav::Escape,
+        (Kind::Start | Kind::Search, "left" | "right" | "up" | "down") => Nav::Arrow,
+        (Kind::Start | Kind::Search, "tab") => Nav::Tab,
+        (Kind::Search, "backspace") => Nav::Erase,
+        (Kind::Start | Kind::Search, "enter") => Nav::Result,
+        _ => return None,
+    })
+}
+// The paired key action always stays in the unified input job. UIA only
+// establishes a purpose and a focus identity, outside the input mutex.
+pub(crate) struct Navigation {
+    scene: Scene,
+    action: Nav,
+    expected: Option<Expect>,
+    owner: String,
+    serial: i32,
+    focus: Option<(String, String)>,
+}
+impl Navigation {
+    pub(crate) fn released(&self) {
+        if self.action != Nav::Escape {
+            return;
+        }
+        let mut gate = self.scene.gate.lock().unwrap();
+        if let Some(f) = gate.as_mut().filter(|f| {
+            f.serial == self.serial && f.owner == self.owner && f.from == self.scene.generation
+        }) {
+            f.released = Some(Instant::now());
+        }
+    }
+
+    pub(crate) fn opens_start(&self) -> bool {
+        self.action == Nav::Start
+    }
+    pub(crate) fn query(&self) -> bool {
+        self.action == Nav::Query
+    }
+    pub(crate) fn crossing(&self) -> bool {
+        self.expected.is_some()
+    }
+    pub(crate) fn inspect(&mut self) -> Check<()> {
+        self.scene.current()?;
+        if !self.opens_start() {
+            let (focus, expected) = metadata::focus(
+                self.scene.surface.kind,
+                self.scene.target().window.pid,
+                self.action,
+            )
+            .ok_or("INPUT_FOCUS")?;
+            if self.focus.as_ref().is_some_and(|old| old != &focus) {
+                return Err("INPUT_FOCUS".into());
             }
+            self.focus = Some(focus);
+            if self.action == Nav::Result {
+                self.expected = Some(expected.ok_or("INPUT_FOCUS")?);
+            }
+        }
+        self.scene.generation_current()
+    }
+    pub(crate) fn verify(&self) -> Check<()> {
+        self.scene.current()?;
+        if !self.scene.target().sky_focus_safe()
+            || !WindowFrames::modifiers_current((false, false, false))
+            || (self.opens_start() && (1..=254).any(|vk| unsafe { GetAsyncKeyState(vk) < 0 }))
+        {
+            return Err("INPUT_MODIFIERS".into());
+        }
+        if let Some(e) = &self.expected {
+            self.scene.arm(&self.owner, self.serial, e)?;
         }
         Ok(())
     }
@@ -585,6 +741,42 @@ impl Gesture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shell_navigation_never_grants_chords_or_unverified_search() {
+        use serde_json::json;
+        let key = |keys: Vec<&str>| json!({"type":"key","keys":keys,"ms":50});
+        assert_eq!(
+            nav_action(Kind::Desktop, &key(vec!["win"])),
+            Some(Nav::Start)
+        );
+        for cmd in [
+            key(vec!["win", "r"]),
+            key(vec!["ctrl", "escape"]),
+            key(vec!["enter"]),
+            json!({"type":"hold","keys":["win"]}),
+            json!({"type":"text","text":"notepad"}),
+        ] {
+            assert!(nav_action(Kind::Desktop, &cmd).is_none());
+        }
+        assert_eq!(
+            nav_action(Kind::Search, &json!({"type":"text","text":"记事本"})),
+            Some(Nav::Query)
+        );
+        assert_eq!(
+            nav_action(Kind::Start, &key(vec!["down"])),
+            Some(Nav::Arrow)
+        );
+        assert!(nav_action(Kind::Files, &key(vec!["win"])).is_none());
+        for text in [
+            "notepad.exe",
+            "notepad /a",
+            "https://example.invalid",
+            "cmd",
+            "a\nb",
+        ] {
+            assert!(nav_action(Kind::Search, &json!({"type":"text","text":text})).is_none());
+        }
+    }
     #[test]
     fn only_the_expected_surface_can_finish_a_handoff() {
         let w = BoundWindow::fixture();
@@ -601,6 +793,7 @@ mod tests {
         assert!(!Expect::Window(w).accepts(&s));
         let mut desk = Desk::default();
         *desk.gate.lock().unwrap() = Some(Flight {
+            released: None,
             expectation: Expect::Start,
             start: Instant::now(),
             from: 3,

@@ -10,7 +10,10 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     private readonly InputModeResolver _mode = new(policy);
     private readonly SkySampleGate _sampling = new();
     internal Task<SkySampleGate.Lease> ReadAsync(CancellationToken token) => _sampling.ReadAsync(token);
-    internal bool CanSample => _session?.Current == true && !_reserved && !_uncertain && _held == 0 && !FreeRdpChannelInput.HasPending;
+    internal bool CanSample => _session?.Current == true && !_reserved && !_uncertain && (!_crossing || _transition.Ready) && _held == 0 && !FreeRdpChannelInput.HasPending;
+    internal SkyZeroRead? InFlight { get; private set; }
+    private long _zeroAt;
+    internal bool NeedsRefresh => _zeroAt != 0;
     private UnifiedInputSession? _session;
     private long _sentAt, _since, _targetSince, _epoch, _ticks, _floor;
     private string? _binding;
@@ -106,12 +109,18 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         {
             if (_held != 0 || !slot.DesktopControl || slot.ConfirmedBinding == "monitor-only") throw InputFailure(CodexIssue.InputTarget);
             if (slot.ForegroundChanged) { _mode.Reset(); _since = 0; }
-            _transition.Publish(slot.ConfirmedBinding, slot.FrameSequence);
+            if (!_uncertain && !slot.Sampled && slot.VideoTicks > _floor) _transition.Publish(slot.ConfirmedBinding, slot.FrameSequence);
         }
         else if (slot.ForegroundChanged || _sentAt != 0 && Environment.TickCount64 - _sentAt >= 1500 && !_reserved && _held == 0)
         {
             if (_reserved || _held != 0) throw new CodexFailure("操作期间前台已变化，请核对原目标。", CodexIssue.Target);
             Reset();
+        }
+        if (_zeroAt != 0)
+        {
+            FailureLog.Write("sky.zero-refresh", code: slot.Sampled ? 2 : 1, elapsedMs: Environment.TickCount64 - _zeroAt,
+                level: FailureLog.Level.Info, localOnly: true);
+            _zeroAt = 0;
         }
         _mode.Sample(slot.FrameSequence, slot.CursorMode);
         _sentAt = Environment.TickCount64;
@@ -180,16 +189,16 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         _crossing = AwaitingDestination = false;
         FailureLog.Write("sky.shell-switch", code: 1, localOnly: true, level: FailureLog.Level.Info);
     }
-    internal async Task<int> DispatchAsync(SkyCommandGroup group, Func<long,bool> authorized, int remainingMs, CancellationToken ct)
+    internal async Task<int> DispatchAsync(SkyCommandGroup group, Func<long,bool> authorized, int remainingMs, CancellationToken ct, Func<bool>? voiceCurrent = null)
     {
         long queued = Environment.TickCount64;
         if (AwaitingDestination) throw InputFailure(CodexIssue.InputTarget);
-        var items = group.Actions(slot.DesktopControl);
+        var items = group.Actions(slot.DesktopControl, slot.Pointer?.Shell == true);
         bool pointer = items.Any(SkyCommandGroup.NeedsPointer);
         var originalBinding = _binding;
         var originalMode = _epoch;
         using var turn = await _sampling.DispatchAsync(ct, () => CanSample && _sentAt != 0 &&
-            Environment.TickCount64 - _sentAt is >= 950 and < 1500);
+            (NeedsRefresh || Environment.TickCount64 - _sentAt is >= 950 and < 1500));
         if (originalBinding != _binding || pointer && originalMode != _epoch)
             throw new SkyRefusal(SkyDeny.Superseded, originalBinding != _binding ? 7 : _binding == "monitor-only" ? 8 : 9);
         remainingMs -= (int)Math.Clamp(Environment.TickCount64 - queued, 0L, 90_000L);
@@ -231,7 +240,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         bool newMarker = !_reserved;
         _marker ??= FreeRdpChannelInput.Reserve(slot.Window.Target.WindowsSession);
         var binding = _binding;
-        bool canSwitch = slot.DesktopControl && items is [{ Kind: "click" }] && newMarker && _held == 0;
+        bool canSwitch = slot.DesktopControl && items is [{ Kind: "click" or "key" }] && newMarker && _held == 0;
         _crossing = canSwitch;
         if (canSwitch)
         {
@@ -242,61 +251,76 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         _uncertain = true;
         var progress = TrackWrite(turn);
         var session = _session!;
-        var result = await session.ExecuteAsync(actions.ToJsonString(), items.Length, binding, _width, _height,
-            slot.ClientWidth, slot.ClientHeight, pointer && _mode.Mode == "relative", Limit - Confirmed, remainingMs, progress);
-        if (result.Report is not { } report)
+        var pendingRead = InFlight = slot.DesktopControl && newMarker && _held == 0 ? new SkyZeroRead(checked(session.Serial + 1)) : null;
+        try
         {
-            _crossing = false;
-            int refusal = session.ZeroReason;
-            bool notWritten = !progress.Started;
-            if (newMarker && _held == 0 && (notWritten || refusal > 0 && session.Current))
+            var result = await session.ExecuteAsync(actions.ToJsonString(), items.Length, binding, _width, _height,
+                slot.ClientWidth, slot.ClientHeight, pointer && _mode.Mode == "relative", Limit - Confirmed, remainingMs, progress, voiceCurrent);
+            if (result.Report is not { } report)
             {
-                _uncertain = false;
-                Complete();
+                _crossing = false;
+                int refusal = session.ZeroReason;
+                bool notWritten = !progress.Started;
+                if (newMarker && _held == 0 && (notWritten || refusal > 0 && session.Current))
+                {
+                    _uncertain = false;
+                    Complete();
+                    if (pendingRead != null && !notWritten && refusal is >= 3 and <= 7 && session.Current && pendingRead.Serial == session.Serial)
+                    {
+                        _zeroAt = Environment.TickCount64;
+                        pendingRead.Settle(true);
+                    }
+                    ct.ThrowIfCancellationRequested();
+                    check();
+                    if (notWritten && result.Error == "VOICE_RETIRED") throw new SkyRefusal(SkyDeny.Voice);
+                    if (notWritten) throw InputFailure(CodexIssue.InputNotSent);
+                    if (refusal is 2 or 8) throw InputFailure(CodexIssue.InputTarget);
+                    if (refusal is 1 or 9) NoFrame();
+                    throw new SkyRefusal(refusal switch { 1 or 9 => SkyDeny.Stale, 3 => SkyDeny.Mode, 4 => SkyDeny.Cursor,
+                        5 => SkyDeny.Position, 6 => SkyDeny.Hold, _ => SkyDeny.Policy });
+                }
                 ct.ThrowIfCancellationRequested();
-                check();
-                if (notWritten) throw InputFailure(CodexIssue.InputNotSent);
-                if (refusal is 2 or 8) throw InputFailure(CodexIssue.InputTarget);
-                if (refusal is 1 or 9) NoFrame();
-                throw new SkyRefusal(refusal switch { 1 or 9 => SkyDeny.Stale, 3 => SkyDeny.Mode, 4 => SkyDeny.Cursor,
-                    5 => SkyDeny.Position, 6 => SkyDeny.Hold, _ => SkyDeny.Policy });
+                throw InputFailure(result.Error == "INPUT_RETIRED" ? CodexIssue.InputRetired : CodexIssue.InputUnconfirmed);
             }
-            ct.ThrowIfCancellationRequested();
-            throw InputFailure(result.Error == "INPUT_RETIRED" ? CodexIssue.InputRetired : CodexIssue.InputUnconfirmed);
-        }
-        ct.ThrowIfCancellationRequested(); check();
-        Record(report);
-        int completed = report.MatchedPrefix(costs);
-        bool switchConfirmed = canSwitch && report.Handoff && completed == 1 && report.Held == 0;
-        bool mismatch = report.Handoff && !switchConfirmed || !switchConfirmed && binding != _binding;
-        _crossing = switchConfirmed;
-        if (completed != items.Length || mismatch)
-        {
-            int detail = mismatch ? 8 : completed < 0 ? 7 : report.Reason;
-            FailureLog.Write("sky.input-batch", correlation: session.LastRequest, code: items.Length,
-                observations: cost, localOnly: true, level: FailureLog.Level.Warning);
-            FailureLog.Write("sky.input-outcome", correlation: session.LastRequest, code: detail + (report.Attempted ? 10 : 0),
-                observations: completed < 0 || completed == items.Length ? 0 : completed + 1, localOnly: true, level: FailureLog.Level.Warning);
-            FailureLog.Write("sky.input-completed", correlation: session.LastRequest, code: report.Dispatched,
-                observations: report.Held, localOnly: true, level: FailureLog.Level.Warning);
-            if (completed < 0 || mismatch) throw InputFailure(CodexIssue.InputUnconfirmed);
-            if (report.Attempted)
+            InFlight = null;
+            pendingRead?.Settle(false);
+            ct.ThrowIfCancellationRequested(); check();
+            Record(report);
+            int completed = report.MatchedPrefix(costs);
+            bool switchConfirmed = canSwitch && report.Handoff && completed == 1 && report.Held == 0;
+            bool mismatch = report.Handoff && !switchConfirmed || !switchConfirmed && binding != _binding;
+            _crossing = switchConfirmed;
+            if (completed != items.Length || mismatch)
             {
-                // Preserve the known prefix for K, but never retire the marker or
-                // re-enter the queue on an ambiguous partial row.
-                group.Interrupt(completed, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                throw InputFailure(CodexIssue.InputUnconfirmed);
+                int detail = mismatch ? 8 : completed < 0 ? 7 : report.Reason;
+                FailureLog.Write("sky.input-batch", correlation: session.LastRequest, code: items.Length,
+                    observations: cost, localOnly: true, level: FailureLog.Level.Warning);
+                FailureLog.Write("sky.input-outcome", correlation: session.LastRequest, code: detail + (report.Attempted ? 10 : 0),
+                    observations: completed < 0 || completed == items.Length ? 0 : completed + 1, localOnly: true, level: FailureLog.Level.Warning);
+                FailureLog.Write("sky.input-completed", correlation: session.LastRequest, code: report.Dispatched,
+                    observations: report.Held, localOnly: true, level: FailureLog.Level.Warning);
+                if (completed < 0 || mismatch) throw InputFailure(CodexIssue.InputUnconfirmed);
+                if (report.Attempted)
+                {
+                    // Preserve the known prefix for K, but never retire the marker or
+                    // re-enter the queue on an ambiguous partial row.
+                    group.Interrupt(completed, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                    throw InputFailure(CodexIssue.InputUnconfirmed);
+                }
             }
+            bool noInput = completed == 0 && newMarker && _held == 0 && report.FirstUs == null;
+            _held = report.Held; _floor = report.Ticks; _uncertain = false;
+            if (switchConfirmed && _ticks > _floor && !slot.Sampled && slot.VideoTicks == _ticks)
+                _transition.Publish(_binding, slot.FrameSequence);
+            if (noInput) Complete();
+            else await EvidenceAsync(ct);
+            AwaitingDestination = switchConfirmed;
+            if (completed == items.Length && (dx | dy) != 0 && !CameraFeedback.Consistent(before, _publishedLuma, dx, dy))
+                throw new CodexFailure("无法确认视角变化方向，已停止，请人工核对。", CodexIssue.Target);
+            Confirmed += report.Dispatched;
+            if (completed < items.Length) group.Interrupt(completed, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            return completed;
         }
-        bool noInput = completed == 0 && newMarker && _held == 0 && report.FirstUs == null;
-        _held = report.Held; _floor = report.Ticks; _uncertain = false;
-        if (noInput) Complete();
-        else await EvidenceAsync(ct);
-        AwaitingDestination = switchConfirmed;
-        if (completed == items.Length && (dx | dy) != 0 && !CameraFeedback.Consistent(before, _publishedLuma, dx, dy))
-            throw new CodexFailure("无法确认视角变化方向，已停止，请人工核对。", CodexIssue.Target);
-        Confirmed += report.Dispatched;
-        if (completed < items.Length) group.Interrupt(completed, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-        return completed;
+        finally { InFlight = null; pendingRead?.Settle(false); }
     }
 }

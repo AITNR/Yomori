@@ -47,20 +47,26 @@ internal static class SkydiveMicrophone
                 {
                     int hr = await worker;
                     worker = null;
-                    if (!token.IsCancellationRequested && (hr < 0 || gate.Current(epoch)))
+                    // A previous worker can return late after mute/reopen. It must
+                    // neither close the new generation nor disable text sharing.
+                    if (!token.IsCancellationRequested && gate.Current(epoch))
                     {
-                        control.VoiceFailure = true;
-                        gate.Mute();
+                        control.MicError(hr);
                         FailureLog.Write("sky.mic-capture", code: hr, localOnly: true, level: FailureLog.Level.Warning);
-                        status("麦克风不可用或权限被拒绝，本轮已停止。请核对录音设备。");
-                        session.Cancel();
-                        return;
+                        if (!control.LocalConsole)
+                        {
+                            control.VoiceFailure = true;
+                            session.Cancel();
+                            return;
+                        }
+                        status("麦克风不可用，已静音。请核对录音设备和权限，仍可发文字。");
                     }
                     if (gate.ActiveEpoch == 0) { gate.Mute(); control.Changed?.Invoke(); }
                 }
-                if (worker == null && control.MediaReady && gate.ActiveEpoch is > 0)
+                long active = gate.ActiveEpoch;
+                if (worker == null && control.MediaReady && active > 0)
                 {
-                    epoch = gate.ActiveEpoch;
+                    epoch = active;
                     long generation = epoch;
                     worker = Task.Factory.StartNew(() => capture(control.DeviceId,
                         (ptr, n) => !token.IsCancellationRequested && gate.Push(generation, ptr, n) ? 1 : 0, control.LineInput ? 1 : 0),

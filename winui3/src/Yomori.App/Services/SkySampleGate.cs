@@ -106,3 +106,15 @@ internal sealed class SkyDesktopTransition
         _to = next;
     }
 }
+
+// A no-write frame response alone is never a zero-delivery proof. Wait for the
+// matching input reply and marker retirement; a failed or superseded job cannot
+// lend this permit to a later read.
+internal sealed class SkyZeroRead(int serial)
+{
+    private readonly TaskCompletionSource<bool> _settled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal int Serial { get; } = serial;
+    internal void Settle(bool retired) => _settled.TrySetResult(retired);
+    internal async Task<bool> VerifiedAsync(int candidate, CancellationToken token) =>
+        candidate == Serial && Serial > 0 && await _settled.Task.WaitAsync(token);
+}

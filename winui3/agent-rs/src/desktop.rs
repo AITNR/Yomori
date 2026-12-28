@@ -995,6 +995,12 @@ fn submit_native_inputs(inputs: &[NativeInput]) -> Result<(), InputSendFailure> 
     Err(InputSendFailure { sent, expected, code })
 }
 
+// One native submission: a shell navigation tap cannot become a held Win key
+// between jobs. The owner handles a partial down using the normal release path.
+pub(crate) fn shell_start_tap() -> Result<(), InputSendFailure> {
+    submit_native_inputs(&[key_in(0x5b,true,false),key_in(0x5b,true,true)])
+}
+
 pub(crate) fn send_key(sc: u16, ext: bool, up: bool) -> Result<(), InputSendFailure> {
     submit_native_inputs(&[key_in(sc, ext, up)])
 }

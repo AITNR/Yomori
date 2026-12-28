@@ -1,6 +1,6 @@
 //! Inspect only the shell item under the pointer. No UIA Invoke, Resolve,
 //! text pattern, clipboard, process launch or persistent UI metadata.
-use super::{windows_dir, Expect, Kind};
+use super::{windows_dir, Expect, Kind, Nav};
 use std::{os::windows::fs::MetadataExt, path::PathBuf};
 use windows::{
     core::{Interface, PCWSTR},
@@ -128,6 +128,99 @@ fn folder(t: &str) -> bool {
         "file folder" | "folder" | "文件夹" | "資料夾"
     )
 }
+pub(super) fn local_query(text: &str) -> bool {
+    matches!(
+        text.to_ascii_lowercase().as_str(),
+        "记事本"
+            | "記事本"
+            | "notepad"
+            | "计算器"
+            | "計算機"
+            | "calculator"
+            | "画图"
+            | "小畫家"
+            | "paint"
+            | "文件资源管理器"
+            | "file explorer"
+    )
+}
+fn search_edit(id: &str, class: &str) -> bool {
+    matches!(
+        id,
+        "SearchBox"
+            | "SearchTextBox"
+            | "SearchBoxTextBox"
+            | "SearchInput"
+            | "SearchBoxInput"
+            | "SearchEditBox"
+    ) && matches!(
+        class,
+        "TextBox" | "RichEditBox" | "Edit" | "RichEditD2DPT" | "SearchBox" | "AutoSuggestBox"
+    )
+}
+fn result_id(id: &str, class: &str) -> Option<Expect> {
+    if let Some(e) = launch_id(id) {
+        return Some(e);
+    }
+    if matches!(
+        class,
+        "StartMenuPinnedListItem"
+            | "StartMenuAppListItem"
+            | "StartMenuAppListItemAutomationPeer"
+            | "StartMenuPinnedListItemAutomationPeer"
+            | "GridViewItem"
+            | "ListViewItem"
+    ) {
+        let item = id.strip_prefix("AppListItem_").and_then(launch_id)?;
+        if item == Expect::Program("notepad".into()) {
+            return Some(item);
+        }
+    }
+    None
+}
+pub(super) fn focus(
+    kind: Kind,
+    pid: u32,
+    action: Nav,
+) -> Option<((String, String), Option<Expect>)> {
+    if !matches!(kind, Kind::Start | Kind::Search) {
+        return None;
+    }
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
+        let _apartment = Apartment;
+        let ui: IUIAutomation2 =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+        ui.SetConnectionTimeout(180).ok()?;
+        ui.SetTransactionTimeout(120).ok()?;
+        let el = ui.GetFocusedElement().ok()?;
+        if el.CurrentProcessId().ok()? != pid as i32
+            || !el.CurrentHasKeyboardFocus().ok()?.as_bool()
+            || el.CurrentIsPassword().ok()?.as_bool()
+            || !el.CurrentIsEnabled().ok()?.as_bool()
+            || el.CurrentIsOffscreen().ok()?.as_bool()
+        {
+            return None;
+        }
+        let id = el.CurrentAutomationId().ok()?.to_string();
+        let class = el.CurrentClassName().ok()?.to_string();
+        let ty = el.CurrentControlType().ok()?;
+        let edit = kind == Kind::Search && ty == UIA_EditControlTypeId && search_edit(&id, &class);
+        let result = if ty == UIA_ListItemControlTypeId || ty == UIA_ButtonControlTypeId {
+            result_id(&id, &class)
+        } else {
+            None
+        };
+        let valid = match action {
+            Nav::Query | Nav::Erase => edit,
+            Nav::Result => result.is_some(),
+            Nav::Arrow | Nav::Tab => edit || result.is_some(),
+            Nav::Escape => true,
+            _ => false,
+        };
+        valid.then_some(((id, class), result))
+    }
+}
 pub(super) fn destination(
     kind: Kind,
     pid: u32,
@@ -159,11 +252,24 @@ pub(super) fn destination(
                 return None;
             }
             let ty = el.CurrentControlType().ok()?;
-            if ty == UIA_EditControlTypeId || ty == UIA_MenuItemControlTypeId {
+            if ty == UIA_MenuItemControlTypeId {
                 return None;
             }
             let id = el.CurrentAutomationId().ok()?.to_string();
             let class = el.CurrentClassName().ok()?.to_string();
+            if count == 1
+                && kind == Kind::Start
+                && (ty == UIA_EditControlTypeId || ty == UIA_ButtonControlTypeId)
+                && matches!(
+                    id.as_str(),
+                    "SearchBox" | "SearchButton" | "SearchBoxButton" | "SearchTextBox"
+                )
+            {
+                return Some(Some(Expect::Search));
+            }
+            if ty == UIA_EditControlTypeId {
+                return None;
+            }
             let button = ty == UIA_ButtonControlTypeId;
             let item = ty == UIA_ListItemControlTypeId;
             match kind {
@@ -188,22 +294,9 @@ pub(super) fn destination(
                     }
                     return None;
                 }
-                Kind::Start if (button || item) && count == 1 => {
-                    if let Some(e) = launch_id(&id) {
+                Kind::Start | Kind::Search if (button || item) && count == 1 => {
+                    if let Some(e) = result_id(&id, &class) {
                         return Some(Some(e));
-                    }
-                    if matches!(
-                        class.as_str(),
-                        "StartMenuPinnedListItem"
-                            | "StartMenuAppListItem"
-                            | "StartMenuAppListItemAutomationPeer"
-                            | "StartMenuPinnedListItemAutomationPeer"
-                            | "GridViewItem"
-                            | "ListViewItem"
-                    ) {
-                        if id.contains("Microsoft.WindowsNotepad_8wekyb3d8bbwe!") {
-                            return Some(Some(Expect::Program("notepad".into())));
-                        }
                     }
                 }
                 Kind::Desktop if item => {
@@ -226,6 +319,9 @@ pub(super) fn destination(
 }
 #[test]
 fn shell_metadata_rejects_commands_ambiguous_paths_and_power() {
+    let id = "AppListItem_Microsoft.WindowsNotepad_8wekyb3d8bbwe!App";
+    assert!(result_id(id, "ListViewItem") == Some(Expect::Program("notepad".into())));
+    assert!(result_id(id, "Unknown").is_none());
     assert!(matches!(
         launch_id("Appid: Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
         Some(Expect::Program(_))

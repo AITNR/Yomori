@@ -908,6 +908,17 @@ public sealed partial class AgentSessionServer : IDisposable
                     reply.SkySampled = true;
                 }
             }
+            if (reply.Data?.StartsWith("sky_unwritten_v1:", StringComparison.Ordinal) == true)
+            {
+                if (!skyRead || call.Button != "sky-frame-v1" || call.X != 2 || call.Delta <= 0 || call.ProcessExe != "Yomori.SessionDesktop" ||
+                    !call.Key.StartsWith("sky3:", StringComparison.Ordinal) || !reply.Ok || reply.Error.Length != 0 || reply.DeliveryUncertain ||
+                    reply.Id != call.Id || reply.WindowBinding != null || reply.FrameSeq != 0 || reply.Width != 0 || reply.Height != 0 ||
+                    reply.SourceWidth != 0 || reply.SourceHeight != 0 || reply.FrameTimingUs != null || validateReply != null ||
+                    reply.Data != FormattableString.Invariant($"sky_unwritten_v1:{call.Delta}"))
+                    throw Reject("agent-server.sky-unwritten-invalid", "未写入回执不匹配");
+                session.V2Binding = null;
+                return (reply, session.Generation, epoch);
+            }
             if (reply.Data == "sky_frame_idle_v1")
             {
                 if (!skyRead || !reply.Ok || reply.Error.Length != 0 || reply.DeliveryUncertain || reply.Id != call.Id ||

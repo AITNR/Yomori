@@ -25,7 +25,7 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
 {
     internal const string Capability = "unified_input_v1";
     internal const string ReceiptCapability = "sky-receipt-v2";
-    internal const string ShellCapability = "sky-shell-v1";
+    internal const string ShellCapability = "sky-shell-v2";
     private readonly bool _supervised = scope is "sky" or "sky-desktop" or "sky-monitor";
     internal int ZeroReason { get; private set; }
     internal string? LastRequest { get; private set; }
@@ -42,16 +42,17 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
     private readonly CancellationTokenSource _stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
     private Task? _pulse;
     private int _serial, _ending;
+    internal int Serial => Volatile.Read(ref _serial);
     private bool _requested;
     internal bool Current => !_stop.IsCancellationRequested && server.CaptureEpoch(generation) == epoch;
-    private Task<McpReplyFrame> Send(McpCallFrame frame, int timeout, CancellationToken ct, AgentWriteProgress? progress = null) =>
-        server.CallMcpAsync(generation, frame, TimeSpan.FromSeconds(timeout), ct, () => Current && !ct.IsCancellationRequested, progress);
+    private Task<McpReplyFrame> Send(McpCallFrame frame, int timeout, CancellationToken ct, AgentWriteProgress? progress = null, Func<bool>? stillAllowed = null) =>
+        server.CallMcpAsync(generation, frame, TimeSpan.FromSeconds(timeout), ct, () => Current && !ct.IsCancellationRequested && (stillAllowed?.Invoke() ?? true), progress);
     internal async Task<bool> OpenAsync()
     {
         var cap = await Send(new() { Op = "window_input_capabilities", Text = Capability }, 3, _stop.Token).ConfigureAwait(false);
         if (!cap.Ok || cap.DeliveryUncertain || cap.Data != Capability || !Current) return false;
         _requested = true;
-        var reply = await Send(new() { Op = "input_open_v1", Key = _owner, Button = scope == "sky-monitor" ? "sky-monitor-r3" : _supervised ? scope + "-r2" : scope, Text = reference }, 3, _stop.Token).ConfigureAwait(false);
+        var reply = await Send(new() { Op = "input_open_v1", Key = _owner, Button = scope == "sky-monitor" ? "sky-monitor-r4" : _supervised ? scope + "-r2" : scope, Text = reference }, 3, _stop.Token).ConfigureAwait(false);
         if (!reply.Ok && !reply.DeliveryUncertain) _requested = false;
         if (!reply.Ok || reply.DeliveryUncertain || reply.Data != Capability || !Current) return false;
         _pulse = RenewAsync();
@@ -69,7 +70,7 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
         }
     }
     internal async Task<(InputReport? Report, string Error)> ExecuteAsync(string commands, int count, string binding = "",
-        int width = 0, int height = 0, int sourceWidth = 0, int sourceHeight = 0, bool relative = false, int remaining = 0, int remainingMs = 16000, AgentWriteProgress? progress = null)
+        int width = 0, int height = 0, int sourceWidth = 0, int sourceHeight = 0, bool relative = false, int remaining = 0, int remainingMs = 16000, AgentWriteProgress? progress = null, Func<bool>? voiceCurrent = null)
     {
         ZeroReason = 0;
         LastRequest = null;
@@ -80,10 +81,16 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
             EndY = sourceHeight, X = relative ? 1 : 0, Y = remaining, HoldMs = Math.Min(16000, remainingMs) };
         LastRequest = call.Id;
         long started = Environment.TickCount64;
-        var reply = await Send(call, 20, _stop.Token, progress).ConfigureAwait(false);
+        var reply = await Send(call, 20, _stop.Token, progress, voiceCurrent).ConfigureAwait(false);
         if (_supervised)
         {
-            if (progress?.Started != true) return (null, "INPUT_NOT_SENT");
+            if (progress?.Started != true)
+            {
+                // Only a definitely unwritten request leaves the agent serial unconsumed.
+                if (progress != null && voiceCurrent != null && !voiceCurrent() && Current && !reply.DeliveryUncertain &&
+                    Interlocked.CompareExchange(ref _serial, serial - 1, serial) == serial) return (null, "VOICE_RETIRED");
+                return (null, "INPUT_NOT_SENT");
+            }
             if (!progress.Flushed || !Current || reply.DeliveryUncertain || reply.Id != call.Id) return (null, "INPUT_UNKNOWN");
             if (reply.Data?.StartsWith("sky_zero_v1:", StringComparison.Ordinal) == true)
             {

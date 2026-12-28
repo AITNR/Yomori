@@ -46,11 +46,11 @@ internal sealed partial class WindowGpuCapture : IDisposable
     private long _lastReadStarted;
     private long _verifiedAt;
     internal bool FreshPreview => SkyFramePolicy.Fresh(_verifiedAt, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-    private async Task<McpReplyFrame> ReadSourceAsync(string slot, bool reopen, CodexIssue phase, CancellationToken ct, bool adaptive = false, bool urgent = false)
+    private async Task<McpReplyFrame> ReadSourceAsync(string slot, bool reopen, CodexIssue phase, CancellationToken ct, bool adaptive = false, bool urgent = false, int pendingSerial = 0)
     {
         var call = new McpCallFrame { Op = "gpu_v2_png", Key = _binding, Text = slot, ProcessExe = Window.Exe,
             Width = ClientWidth, Height = ClientHeight, X = phase is CodexIssue.FirstVideo or CodexIssue.VideoIdle ? 2 : 1,
-            Y = adaptive && urgent ? 1 : 0,
+            Y = adaptive && urgent ? 1 : 0, Delta = pendingSerial,
             Button = reopen ? SkyFramePolicy.Reopen : adaptive ? SkyFramePolicy.Sample : SkyFramePolicy.Capability };
         long began = Environment.TickCount64;
         try
@@ -223,16 +223,18 @@ internal sealed partial class WindowGpuCapture : IDisposable
 
     internal bool Sampled { get; private set; }
     internal async Task<long?> ReadVideoAsync(DirectFrameSlot video, Action<IntPtr, long> encode, bool reopen, CodexIssue phase,
-        CancellationToken ct, bool adaptive, bool urgent)
+        CancellationToken ct, bool adaptive, bool urgent, int pendingSerial = 0)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         if (_last <= 0 || Expired) throw new CodexFailure("原预览已过期，请重新预览。");
         _lastReadStarted = Environment.TickCount64;
         var layout = _slot.Layout;
-        var reply = Window.Controlled ? await ReadSourceAsync(video.Target, reopen, phase, ct, adaptive, urgent).ConfigureAwait(false) :
+        var reply = Window.Controlled ? await ReadSourceAsync(video.Target, reopen, phase, ct, adaptive, urgent, pendingSerial).ConfigureAwait(false) :
             await QueryAsync(Window.Target, new McpCallFrame { Op = "gpu_v2_png", Key = _binding,
                 Button = "sky-video-v1", Text = video.Target, ProcessExe = Window.Exe, Width = layout.Width,
                 Height = layout.Height }, ct).ConfigureAwait(false);
+        if (DesktopControl && pendingSerial > 0 && !adaptive && !reopen &&
+            reply.Data == FormattableString.Invariant($"sky_unwritten_v1:{pendingSerial}")) return 0;
         Sampled = reply.SkySampled;
         if (Sampled && (!adaptive || reopen || !Window.Controlled)) throw SkyFramePolicy.Failure(CodexIssue.CaptureCopy);
         if (Window.Controlled && reply.Data == SkyFramePolicy.Idle) return null;

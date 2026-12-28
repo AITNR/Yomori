@@ -23,6 +23,7 @@ internal static class CameraFeedback
 
 internal sealed record SkyPointer(string Mode, int Left, int Top, int Right, int Bottom, int[]? Cursor)
 {
+    internal bool Shell { get; private init; }
     internal bool Contains(int x, int y) => x >= Left && x < Right && y >= Top && y < Bottom;
     internal static SkyPointer Read(string data, int width, int height)
     {
@@ -32,7 +33,7 @@ internal sealed record SkyPointer(string Mode, int Left, int Top, int Right, int
         var b = bounds.Select(v => v!.GetValue<int>()).ToArray();
         if (b[0] < 0 || b[1] < 0 || b[2] > width || b[3] > height || b[2] <= b[0] || b[3] <= b[1]) throw SkydiveCommands.Invalid();
         int[]? cursor = obj["cursor"]?.AsArray().Select(v => v!.GetValue<int>()).ToArray();
-        var scene = new SkyPointer(obj["mode"]!.GetValue<string>(), b[0], b[1], b[2], b[3], cursor);
+        var scene = new SkyPointer(obj["mode"]!.GetValue<string>(), b[0], b[1], b[2], b[3], cursor) { Shell = obj["shell"]?.GetValue<bool>() == true };
         if (cursor != null && (cursor.Length != 2 || scene.Mode != "absolute" || !scene.Contains(cursor[0], cursor[1]))) throw SkydiveCommands.Invalid();
         return scene;
     }

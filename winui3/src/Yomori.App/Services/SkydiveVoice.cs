@@ -44,7 +44,7 @@ internal sealed class SkyConsoleRound(Func<long> clock)
         if (!Active || Expired) throw new InvalidOperationException("指令已过期。");
         _published = submitted ?? clock();
         if (_published > clock()) throw new InvalidOperationException("指令提交时间异常。");
-        HasText |= text;
+        HasText = text; // A newly opened mic cannot borrow a preceding typed grant.
     }
     internal bool Allows(long received) => Active && !Expired && received > _published;
     internal void End() { Active = HasText = false; _published = long.MaxValue; }
@@ -63,6 +63,24 @@ internal sealed class SkyRunControl(string? deviceId)
     internal bool StaticSharing { get; private set; }
     internal bool PreparingMic { get; private set; }
     private long _micRequested, _previousVideo;
+    internal int MicRequests { get; private set; }
+    internal int MicStarts { get; private set; }
+    internal int MicStalls { get; private set; }
+    internal string? MicNotice { get; private set; }
+    private long _micNoticeUntil;
+    internal string? CurrentMicNotice => Environment.TickCount64 < _micNoticeUntil ? MicNotice : null;
+    internal void MicMessage(string? message)
+    {
+        MicNotice = message;
+        _micNoticeUntil = message == null ? 0 : Environment.TickCount64 + 4000;
+        Changed?.Invoke();
+    }
+    internal void MicError(int hr)
+    {
+        Voice.Mute();
+        MicMessage(hr == unchecked((int)0x80070005) ? "录音权限被拒绝" : "录音设备不可用");
+    }
+
     private long _boostUntil;
     private bool _initialConsidered;
     internal Func<bool>? InitialDraftCurrent { get; set; }
@@ -103,9 +121,20 @@ internal sealed class SkyRunControl(string? deviceId)
     }
     internal void ToggleMic(long now)
     {
-        if (PreparingMic || Voice.Enabled) { PreparingMic = false; Voice.Mute(); return; }
+        if (PreparingMic || Voice.Enabled)
+        {
+            bool cancelled = PreparingMic;
+            PreparingMic = false;
+            Voice.Mute();
+            MicMessage(cancelled ? "已取消开麦" : "已静音 · 仍在共享");
+            return;
+        }
         if (!Connected || !VoiceAllowed || !MediaReady || ClosingRound || WaitingForFrame || Paused || Sending) return;
         _micRequested = now;
+        MicRequests++;
+        MicNotice = null;
+        _needFrame = true;
+        BoostFrames();
         PreparingMic = true;
     }
     internal void CheckMic(long now)
@@ -114,6 +143,8 @@ internal sealed class SkyRunControl(string? deviceId)
         {
             PreparingMic = false;
             Voice.EndRound();
+            MicStalls++;
+            MicMessage("画面刷新不足 · 已静音");
             Hint("画面刷新不足，麦克风已关闭。请使用文字或待画面恢复后再开麦。", false);
         }
     }
@@ -124,11 +155,12 @@ internal sealed class SkyRunControl(string? deviceId)
         StaticSharing = sampled;
         bool prepared = PreparingMic && _previousVideo > _micRequested && now - _previousVideo is >= 0 and <= 350;
         _previousVideo = now;
+        Voice.VideoPublished();
         FrameReady();
         if (prepared && PreparingMic && Connected && !ClosingRound && !Paused)
         {
             PreparingMic = false;
-            Voice.Enable();
+            if (Voice.Enable() != 0) MicStarts++;
             changed = true;
         }
         if (changed) Changed?.Invoke();
@@ -137,6 +169,7 @@ internal sealed class SkyRunControl(string? deviceId)
     {
         if (WaitingForFrame) return;
         WaitingForFrame = true;
+        if (PreparingMic || Voice.Enabled) MicStalls++;
         PreparingMic = StaticSharing = _needFrame = false;
         MediaReady = false;
         Voice.EndRound();
@@ -185,6 +218,7 @@ internal sealed class SkyRunControl(string? deviceId)
     {
         if (!LocalConsole || !Connected || WaitingForFrame || Paused || ClosingRound || Sending || string.IsNullOrWhiteSpace(text) ||
             text.Length > 800 || text.Any(char.IsControl) || InstructionStatus == null) return false;
+        MicNotice = null;
         PreparingMic = false;
         QueueText(text);
         return true;
@@ -262,6 +296,7 @@ internal sealed class SkyRunControl(string? deviceId)
         _hint = null;
         PreparingMic = StaticSharing = _needFrame = false;
         _previousVideo = 0;
+        MicNotice = null;
         WaitingForFrame = ClosingRound = MediaReady = Sharing = false;
         DiscardQueued();
         if (_sending is { } id) InstructionStatus?.Invoke(id, "unknown");
@@ -303,13 +338,56 @@ internal sealed class SkyVoiceGate(Func<long>? clock = null)
     internal int Level { get { lock (_sync) return _level; } }
     internal int Remaining { get { lock (_sync) return (int)Math.Max(0, (_until - Now + 999) / 1000); } }
     private long _audibleSince = long.MaxValue;
-    internal bool NonSilentAudioSent => _audibleSince != long.MaxValue;
-    internal bool AfterVoice(long received) => NonSilentAudioSent && received > _audibleSince;
+    private long _videoAt = -1;
+    private int _delivered, _failed, _lastDrop;
+    private int _captured;
+    internal int Captured => Volatile.Read(ref _captured);
+    internal int Accepted { get; private set; }
+    internal int AudibleSegments { get; private set; }
+    internal int[] Drops { get; } = new int[5];
+    internal void VideoPublished() { lock (_sync) _videoAt = Now; }
+    private bool FreshVideo => _videoAt < 0 || Now - _videoAt is >= 0 and <= 350;
+    internal bool NonSilentAudioSent { get { lock (_sync) return Enabled && FreshVideo && _audibleSince != long.MaxValue; } }
+    internal bool AfterVoice(long received) { lock (_sync) return NonSilentAudioSent && received > _audibleSince; }
+    internal string Status
+    {
+        get
+        {
+            lock (_sync)
+            {
+                if (!Enabled) return "已静音";
+                if (_sequence == 0) return "启动录音";
+                if (_failed >= 5) return _lastDrop == 3 ? "音频未就绪" : "音频未送达";
+                if (NonSilentAudioSent) return "语音已发送";
+                return _delivered >= 25 ? "未检测到说话声" : "正在采音";
+            }
+        }
+    }
+    internal void Dropped(byte[] frame, int reason)
+    {
+        if (reason is < 1 or > 4) throw new InvalidDataException();
+        lock (_sync)
+        {
+            Drops[reason]++;
+            if (frame.Length != Size || !Current(BinaryPrimitives.ReadInt64LittleEndian(frame))) return;
+            _activeFrames = 0;
+            _lastDrop = reason;
+            _failed++;
+        }
+    }
+    internal bool Authorized(long epoch, long received)
+    {
+        lock (_sync) return Current(epoch) && AfterVoice(received);
+    }
     internal void MarkSent(byte[] frame)
     {
         lock (_sync)
         {
-            if (!Valid(frame) || NonSilentAudioSent) return;
+            if (!Valid(frame)) return;
+            Accepted++;
+            _delivered++;
+            _failed = 0;
+            if (NonSilentAudioSent) return;
             // Never let silence or an isolated pop satisfy the voice-only input prerequisite.
             // Energy is not proof of intent: the confirmed window, visual code and action guards still apply.
             long energy = 0, sum = 0;
@@ -323,12 +401,12 @@ internal sealed class SkyVoiceGate(Func<long>? clock = null)
             var stamp = BinaryPrimitives.ReadInt64LittleEndian(frame.AsSpan(16));
             if (stamp - _previousActive is < 0 or > 100) _activeFrames = 0;
             _previousActive = stamp;
-            if (++_activeFrames >= 6) _audibleSince = Environment.TickCount64;
+            if (++_activeFrames >= 6) { _audibleSince = Now; AudibleSegments++; }
         }
     }
     internal void EndRound()
     {
-        lock (_sync) { Mute(); _audibleSince = long.MaxValue; _activeFrames = 0; }
+        lock (_sync) Mute();
     }
     internal void SetReady() { lock (_sync) { _audibleSince = long.MaxValue; _ready = true; } }
     internal long Enable()
@@ -338,23 +416,30 @@ internal sealed class SkyVoiceGate(Func<long>? clock = null)
             if (!_ready || Enabled) return 0;
             _enabled = true;
             _until = Now + 15000;
-            _activeFrames = 0;
+            ResetEvidence();
             _sequence = 0;
             return ++_epoch;
         }
+    }
+    private void ResetEvidence()
+    {
+        _audibleSince = long.MaxValue;
+        _previousActive = 0;
+        _activeFrames = _delivered = _failed = _lastDrop = 0;
     }
     internal void Mute()
     {
         lock (_sync)
         {
             _enabled = false;
+            ResetEvidence();
             _level = 0;
             _until = 0;
             ++_epoch;
             while (_frames.TryDequeue(out var frame)) Array.Clear(frame);
         }
     }
-    internal void Disconnect() { lock (_sync) { _ready = false; Mute(); } }
+    internal void Disconnect() { lock (_sync) { _ready = false; _videoAt = -1; Mute(); } }
     internal long ActiveEpoch { get { lock (_sync) return Enabled ? _epoch : 0; } }
     internal bool Current(long epoch) { lock (_sync) return epoch > 0 && epoch == _epoch && Enabled; }
     internal bool Push(long epoch, IntPtr samples, uint count)
@@ -364,6 +449,8 @@ internal sealed class SkyVoiceGate(Func<long>? clock = null)
             if (!Current(epoch)) return false;
             if (count == 0) return samples == IntPtr.Zero;
             if (count != Samples || samples == IntPtr.Zero) return false;
+            if (!FreshVideo) return true; // discard before copying; UI closes the stale mic
+            _captured++;
             var frame = new byte[Size];
             BinaryPrimitives.WriteInt64LittleEndian(frame, epoch);
             BinaryPrimitives.WriteInt64LittleEndian(frame.AsSpan(8), ++_sequence);
@@ -390,12 +477,31 @@ internal sealed class SkyVoiceGate(Func<long>? clock = null)
             return null;
         }
     }
-    private bool Valid(byte[] frame) => frame.Length == Size && Current(BinaryPrimitives.ReadInt64LittleEndian(frame)) &&
+    private bool Valid(byte[] frame) => frame.Length == Size && FreshVideo && Current(BinaryPrimitives.ReadInt64LittleEndian(frame)) &&
         DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - BinaryPrimitives.ReadInt64LittleEndian(frame.AsSpan(16)) is >= 0 and <= 150;
     internal bool CanQueue(byte[] frame) { lock (_sync) return Valid(frame); }
     // Serialize the final byte with mute/revoke; the large body is never written under this lock.
     internal void Commit(byte[] frame, Action<byte> write)
     {
         lock (_sync) write(Valid(frame) ? (byte)1 : (byte)0);
+    }
+}
+
+// Local-only correlation. Only one audio packet is outstanding. A late ACK for a
+// muted/timed-out epoch never satisfies a later microphone request.
+internal readonly record struct SkyAudioAck(long Epoch, long Sequence, byte Reason)
+{
+    internal static SkyAudioAck Read(char kind, ReadOnlySpan<byte> payload)
+    {
+        if (kind is not ('m' or 'x') || payload.Length != (kind == 'm' ? 16 : 17)) throw new InvalidDataException();
+        var ack = new SkyAudioAck(BinaryPrimitives.ReadInt64LittleEndian(payload),
+            BinaryPrimitives.ReadInt64LittleEndian(payload[8..]), kind == 'm' ? (byte)0 : payload[16]);
+        if (ack.Epoch <= 0 || ack.Sequence <= 0 || kind == 'x' && ack.Reason is not (>= 1 and <= 4)) throw new InvalidDataException();
+        return ack;
+    }
+    internal bool Matches(long epoch, long sequence)
+    {
+        if (Epoch > epoch || Epoch == epoch && Sequence > sequence) throw new InvalidDataException();
+        return Epoch == epoch && Sequence == sequence;
     }
 }

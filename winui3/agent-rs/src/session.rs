@@ -524,7 +524,12 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                                     && (!live || call.x!=2 || state.streaming_source(&call.key))
                                     && (!(reopen || adaptive) || state.can_reopen_capture())
                             };
-                            let result=windows.gpu_v2(&call,process_exe.as_deref().unwrap_or_default(),epoch,leased,owns,timing.as_mut(),valid);
+                            let zero = live && call.x==2 && call.button=="sky-frame-v1" && call.delta>0 &&
+                                process_exe.as_deref()==Some("Yomori.SessionDesktop") && !leased && after_input_sequence.is_none() &&
+                                valid(0) && owner.window_input.lock().unwrap().take_zero_read(&call.key,call.delta);
+                            let result=if zero {
+                                Ok(desktop::reply_data(call.id.clone(),format!("sky_unwritten_v1:{}",call.delta)))
+                            } else { windows.gpu_v2(&call,process_exe.as_deref().unwrap_or_default(),epoch,leased,owns,timing.as_mut(),valid) };
                             if call.op=="gpu_v2_info" && call.button=="sky-monitor-v2" && matches!(&result,Ok(Frame::McpReply{ok:true,..})) {
                                 let mut state=owner.window_input.lock().unwrap();
                                 if state.epoch()==epoch {state.offer_desktop(windows.desk_ticket());}
@@ -549,6 +554,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         }
                     }
                     "window_capabilities" => WindowFrames::capability(call.id),
+                    "window_input_capabilities" if call.text == "sky-shell-v2" => desktop::reply_data(call.id,"sky-shell-v2".into()),
                     "window_input_capabilities" if call.text == "sky-shell-v1" => desktop::reply_data(call.id, "sky-shell-v1".into()),
                     "window_input_capabilities" if call.text == "sky-receipt-v1" => desktop::reply_data(call.id, "sky-receipt-v1".into()),
                     "window_input_capabilities" if call.text == "sky-receipt-v2" => desktop::reply_data(call.id, "sky-receipt-v2".into()),
@@ -573,6 +579,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                                     let code=if eligible {state.rejected_before_job(&call.key,call.delta,&e)} else {None};
                                     owner.log.trace("agent_input_reject",&call.id,2,code.unwrap_or(10),request_started.elapsed().as_millis() as u64);
                                     if let Some(reason)=code {
+                                        state.remember_zero(&call.key,call.delta,reason);
                                         desktop::reply_data(call.id,format!("sky_zero_v1:{}:{}",call.delta,reason))
                                     } else {
                                         desktop::fail_reply(&call.id,match e.as_str(){

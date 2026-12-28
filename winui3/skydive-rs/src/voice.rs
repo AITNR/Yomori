@@ -77,3 +77,17 @@ fn mute_stale_and_epoch_fences() {
     assert!(e.packet(&mut fixture(2, 2, 302), 302).unwrap().is_some());
     assert!(e.packet(&mut [0; 8], 302).is_err());
 }
+
+#[cfg(test)]
+#[test]
+fn stale_audio_never_crosses_reopen_or_replays() {
+    let mut packets = VoicePackets::default();
+    assert!(packets.packet(&mut fixture(5, 1, 100), 300).unwrap().is_some());
+    assert!(packets.packet(&mut fixture(5, 2, 100), 301).unwrap().is_none());
+    assert!(packets.packet(&mut fixture(5, 2, 301), 301).is_err());
+    let mut cancelled = fixture(5, 3, 302);
+    cancelled[PACKET_SIZE - 1] = 0;
+    assert!(packets.packet(&mut cancelled, 302).unwrap().is_none());
+    assert!(packets.packet(&mut fixture(7, 1, 303), 303).unwrap().is_some());
+    assert!(packets.packet(&mut fixture(5, 4, 304), 304).is_err());
+}

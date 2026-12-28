@@ -363,6 +363,12 @@ internal static class SkydiveChecks
         Require(mixed.Actions().Length == 1 && !mixed.Actions().Any(SkyCommandGroup.NeedsPointer));
         mixed.Succeed(1, 1691011200000L);
         Require(mixed.Actions().Length == 1 && mixed.Actions().All(SkyCommandGroup.NeedsPointer));
+        var navigation = new SkyCommandGroup(9, 9, [new("open", new JsonObject { ["type"] = "key" }, 10),
+            new("follow", new JsonObject { ["type"] = "key" }, 11)]);
+        Require(navigation.Actions(true, false).Length == 2 && navigation.Actions(true, true).Length == 1);
+        navigation.Succeed(10, 1691011200000L); navigation.ReplaceQueued();
+        using var tail = JsonDocument.Parse(navigation.TakeReceipt());
+        Require(tail.RootElement.GetProperty("results")[1].GetProperty("s").GetString() == "skipped");
         var partial = new SkyCommandGroup(6, 6, [new("a", new JsonObject { ["type"] = "key" }, 1),
             new("b", new JsonObject { ["type"] = "key" }, 2), new("c", new JsonObject { ["type"] = "text" }, 3)]);
         partial.Interrupt(1, 1691011200000L);
@@ -654,6 +660,19 @@ internal static class SkydiveChecks
         Require(!control.SubmitLocal("stale"));
         control.PublishedVideo(true, 66000);
         Require(control.StaticSharing && !control.Voice.Enabled && !control.HasInstruction);
+        control.ToggleMic(66001); control.PublishedVideo(true, 66100); control.PublishedVideo(true, 66200);
+        Require(control.Voice.Enabled && control.Connected);
+        control.ToggleMic(66201);
+        Require(!control.Voice.Enabled && control.Connected && control.SubmitLocal("next"));
+        var nextText = control.TakeInstruction() ?? throw new InvalidOperationException("mute blocked next text");
+        control.Sent(nextText.Id);
+        control.BeginClosing(); control.Voice.EndRound(); control.Idle();
+        Require(control.Connected && control.SubmitLocal("another"));
+        control.DiscardQueued();
+        control.MicError(unchecked((int)0x80070005));
+        Require(control.Connected && !control.Voice.Enabled && control.SubmitLocal("text-only"));
+        control.DiscardQueued();
+        Console.WriteLine("PASS Skydive persistent console: microphone off, round idle, device error and next text");
         var gate = new SkySampleGate();
         using var read = await gate.ReadAsync(segment.Token);
         var request = gate.DispatchAsync(segment.Token);
@@ -764,6 +783,10 @@ internal static class SkydiveChecks
         Require(!round.Allows(now) && round.RemainingMs == 90000);
         round.Published(true);
         Require(!round.Allows(now) && round.Allows(++now));
+        round.Published(false);
+        Require(!round.HasText && !round.Allows(now));
+        round.Published(true);
+        Require(round.HasText && !round.Allows(now));
         long previous = now;
         now += 89000;
         round.Start(); // a correction does not reset the 90 second budget
@@ -908,6 +931,37 @@ internal static class SkydiveChecks
                 Require(gate.NonSilentAudioSent == (i == 5));
             }
             Require(!gate.AfterVoice(0) && gate.AfterVoice(Environment.TickCount64 + 1));
+            Require(gate.Push(resumed, samples, 960));
+            var delayed = gate.Take()!;
+            var ok = SkyAudioAck.Read('m', delayed.AsSpan(0, 16));
+            Require(ok.Matches(resumed, ok.Sequence) && !ok.Matches(resumed + 1, 1) && gate.Authorized(resumed, long.MaxValue));
+            var rejectedAudio = delayed[..17]; rejectedAudio[16] = 3;
+            Require(SkyAudioAck.Read('x', rejectedAudio).Reason == 3);
+            rejectedAudio[16] = 9;
+            try { SkyAudioAck.Read('x', rejectedAudio); throw new Exception("unknown voice reason accepted"); }
+            catch (InvalidDataException) { Require(gate.Enabled); }
+
+            gate.Mute();
+            Require(!gate.AfterVoice(long.MaxValue) && !gate.NonSilentAudioSent && !gate.CanQueue(delayed));
+            long reopened = gate.Enable();
+            Require(reopened > resumed && !gate.AfterVoice(long.MaxValue));
+            Require(!gate.Authorized(resumed, long.MaxValue));
+            gate.MarkSent(delayed);
+            Require(!gate.NonSilentAudioSent && Flag(delayed) == 0);
+            for (int i = 0; i < 5; i++)
+            {
+                Require(gate.Push(reopened, samples, 960)); gate.MarkSent(gate.Take()!);
+            }
+            Require(gate.Push(reopened, samples, 960)); gate.Dropped(gate.Take()!, 3);
+            Require(gate.Push(reopened, samples, 960)); gate.MarkSent(gate.Take()!);
+            Require(!gate.NonSilentAudioSent && gate.Drops[3] == 1 && gate.AudibleSegments == 1);
+            var bounded = new SkyVoiceGate(() => testClock);
+            bounded.SetReady(); bounded.VideoPublished(); long attempt = bounded.Enable();
+            Require(bounded.Push(attempt, samples, 960)); var inFlight = bounded.Take()!;
+            testClock += 350; Require(bounded.CanQueue(inFlight));
+            testClock++; byte committed = 1; bounded.Commit(inFlight, value => committed = value);
+            Require(committed == 0 && !bounded.CanQueue(inFlight));
+            Console.WriteLine("PASS Skydive microphone generations: mute, late receipt, drop, stale commit");
             control.Disconnect();
             Require(gate.Enable() == 0);
         }

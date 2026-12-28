@@ -101,7 +101,7 @@ internal static class UnifiedInputChecks
         var deskCap = agent.Expect("window_input_capabilities");
         agent.Reply(deskCap, true, deskCap.Text);
         var deskOpen = agent.Expect("input_open_v1");
-        Require(deskOpen.Button == "sky-monitor-r3" && deskOpen.Text == "source" && deskOpen.Key != open.Key);
+        Require(deskOpen.Button == "sky-monitor-r4" && deskOpen.Text == "source" && deskOpen.Key != open.Key);
         agent.Reply(deskOpen, true, UnifiedInputSession.Capability);
         Require(await startDesk);
         const string details = ",\"reason\":0,\"attempted\":false";
@@ -116,6 +116,43 @@ internal static class UnifiedInputChecks
             var result = await sent;
             Require(test.ok ? result.Report is { Handoff: true, Held: 0 } : result.Error == "INPUT_UNKNOWN");
         }
+        int serialBeforeMute = desktop.Serial;
+        var notStarted = new AgentWriteProgress(() => throw new InvalidOperationException("muted frame flushed"));
+        var muted = await desktop.ExecuteAsync("[]", 1, binding, progress: notStarted, voiceCurrent: () => false);
+        Require(muted.Error == "VOICE_RETIRED" && !notStarted.Started && desktop.Serial == serialBeforeMute);
+        foreach (bool frameFirst in new[] { true, false })
+        {
+            var pendingZero = new SkyZeroRead(desktop.Serial + 1);
+            var dispatchZero = desktop.ExecuteAsync("[]", 1, binding, progress: new AgentWriteProgress(() => { }));
+            var batchZero = agent.Expect("input_batch_v1");
+            Require(pendingZero.Serial == batchZero.Delta);
+            var reading = server.CaptureGpuAsync(new McpCallFrame { Op = "gpu_v2_png", Text = "slot", Button = "sky-frame-v1",
+                ProcessExe = "Yomori.SessionDesktop", X = 2, Key = "sky3:source", Delta = batchZero.Delta }, generation, ct, epoch, drainObservation: true);
+            var readZero = agent.Expect("gpu_v2_png");
+            string marker = $"sky_unwritten_v1:{batchZero.Delta}";
+            Task<bool>? verified = null;
+            if (frameFirst)
+            {
+                agent.Reply(readZero, true, marker);
+                Require((await reading).Reply.Data == marker);
+                verified = pendingZero.VerifiedAsync(batchZero.Delta, ct);
+                Require(!verified.IsCompleted);
+            }
+            agent.Reply(batchZero, true, $"sky_zero_v1:{batchZero.Delta}:7");
+            Require((await dispatchZero).Error == "INPUT_NOT_DISPATCHED" && desktop.ZeroReason == 7);
+            pendingZero.Settle(true);
+            if (!frameFirst)
+            {
+                agent.Reply(readZero, true, marker);
+                Require((await reading).Reply.Data == marker);
+                verified = pendingZero.VerifiedAsync(batchZero.Delta, ct);
+            }
+            Require(await verified! && !await pendingZero.VerifiedAsync(batchZero.Delta + 1, ct));
+        }
+        var uncertain = new SkyZeroRead(20);
+        uncertain.Settle(false); uncertain.Settle(true);
+        Require(!await uncertain.VerifiedAsync(20, ct));
+        Console.WriteLine("PASS Skydive unwritten TCP: both reply orders, serial fence and no false settlement");
         var releaseDesk = desktop.EndAsync();
         agent.Reply(agent.Expect("input_end_v1"), true, "released");
         Require(await releaseDesk);
