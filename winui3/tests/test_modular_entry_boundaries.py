@@ -30,6 +30,17 @@ class EntryBoundaryChecks(unittest.TestCase):
         self.assertIn('McpChannelQuery.Match(', server)
         self.assertNotIn('StartFromMcp(', read(APP / 'ViewModels/MainViewModel.McpConfiguration.cs'))
 
+    def test_mcp_start_and_toggles_resolve_global_indexes_before_scope_checks(self):
+        server = read(APP / 'Services/YomoriMcpServer.cs')
+        action = server.split('if (act is "enable" or "disable")', 1)[1].split('if (act != "list")', 1)[0]
+        self.assertIn('LegacyQueueQuery.Find(QueueBrowseTasks().ToArray(), q, filterId)', action)
+        self.assertLess(action.index('if (hit is null) return Err('), action.index('hit.Enabled ='))
+        self.assertLess(action.index('hit.Enabled ='), action.index('_vm.FlushAutoSave()'))
+        case = read(APP / 'Application/Runs/McpTaskStart.cs')
+        self.assertIn('var candidates = LegacyQueueQuery.Ordinary(host.ConfiguredTasks).ToArray();', case)
+        self.assertIn('LegacyQueueQuery.Find(candidates, q, channelId)', case)
+        self.assertLess(case.index('if (hit is null) return Invalid('), case.index('host.SaveConfig();'))
+
     def test_behavior_checks_link_production_sources_once(self):
         runner = ROOT / 'tests/RunnerMemoryChecks'
         project = read(runner / 'RunnerMemoryChecks.csproj').replace('\\', '/')

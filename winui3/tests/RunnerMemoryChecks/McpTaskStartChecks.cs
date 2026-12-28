@@ -5,31 +5,33 @@ internal static class McpTaskStartChecks
 {
     public static Task Run()
     {
+        CheckGlobalIndexes();
         var h = new Host();
         IMcpTaskStart start = new McpTaskStart(h);
         var task = h.Queue[1];
         task.Enabled = false;
         task.McpTaskId = "pick";
-        Check(start.Start("missing", []).InvalidSelection && start.Start("b", ["1", "bad"]).InvalidSelection,
+        Check(start.Start("missing", []).InvalidSelection && start.Start("b", ["2", "bad"]).InvalidSelection,
             "invalid channel or partial selection must not start");
         h.TransferBusy = true;
-        var busy = start.Start("b", ["1"]);
+        var busy = start.Start("b", ["2"]);
         Check(!busy.Started && !busy.InvalidSelection && h.Saves == 0 && h.Batch is null, "transfer gate");
         h.TransferBusy = false;
-        var reply = start.Start(" USER-B ", ["1", "PICK", task.Name]);
+        var reply = start.Start(" USER-B ", ["2", "PICK", task.Name]);
         Check(reply.Started && reply.IsRunning && reply.Channels.SequenceEqual(new[] { "b" }) && h.Saves == 1,
-            "filter before indexing, deduplicate matches, return state after handoff");
+            "global index, ID and scoped name deduplicate to one task and return state after handoff");
         var picked = h.Batch!.ToLaunch.Single().Tasks;
         Check(picked.Count == 2 && picked[0].Enabled && !task.Enabled && !ReferenceEquals(picked[0], task)
             && picked[1].IsFinishTask && !ReferenceEquals(picked[1], h.Queue[2]), "enable only copies and keep finish");
         Check(!start.Start(null, []).Started && !start.Start(null, ["1", "2"]).Started, "no full or mixed append");
         h.Active = true;
-        Check(!start.Start("b", ["1"]).Started, "same scope is running");
+        var active = start.Start("b", ["2"]);
+        Check(!active.Started && !active.InvalidSelection, "same scope is running");
         h.Active = false;
         h.Stopping = true;
         Check(!start.Start("b", ["pick"]).Started && h.Appends == 0, "no append while stopping");
         h.Stopping = false;
-        Check(start.Start("b", ["1"]).Started && h.Appends == 1, "single idle remote append");
+        Check(start.Start("b", ["2"]).Started && h.Appends == 1, "single idle remote append");
         h.IsRunning = false;
         h.RdpEnabled = false;
         var local = start.Start("b", ["pick"]);
@@ -42,6 +44,32 @@ internal static class McpTaskStartChecks
         return Task.CompletedTask;
     }
 
+    private static void CheckGlobalIndexes()
+    {
+        var rows = Enumerable.Range(1, 11).Select(i => TaskConfig.CreateWait(i <= 4 ? "a" : "b", i)).ToList();
+        var fifth = rows[4];
+        fifth.Enabled = false;
+        fifth.McpTaskId = "fifth";
+        rows[0].McpTaskId = "outside";
+        rows[5].Name = "1";
+        rows[6].Name = "2147483648";
+        rows.Insert(4, TaskConfig.CreateFinish("a", 4));
+        rows.Add(TaskConfig.CreateFinish("b", 12));
+        var h = new Host { Queue = rows };
+        var start = new McpTaskStart(h);
+        var enabled = rows.Select(t => t.Enabled).ToArray();
+        foreach (var invalid in new[] { "1", "4", "0", "-1", "12", "2147483648", "outside" })
+            Check(start.Start("b", ["5", invalid]).InvalidSelection, "invalid or foreign index: " + invalid);
+        Check(h.Saves == 0 && h.Batch is null && h.Appends == 0 && rows.Select(t => t.Enabled).SequenceEqual(enabled),
+            "partially invalid selection has no side effects");
+        Check(start.Start("B", ["5", "FIFTH", "11"]).Started, "both ends of the scoped list are selectable");
+        var picked = h.Batch!.ToLaunch.Single().Tasks;
+        Check(picked.Count == 3 && picked[0].Order == 5 && picked[1].Order == 11 && picked[2].IsFinishTask
+            && picked[0].Enabled && !fifth.Enabled, "5 must not become 9; finishes do not consume indexes");
+        Check(start.Start("b", ["1"]).InvalidSelection && h.Saves == 1 && h.Appends == 0,
+            "wrong channel cannot append while running");
+    }
+
     private static void Check(bool ok, string detail)
     {
         if (!ok) throw new InvalidOperationException("MCP task start: " + detail);
@@ -51,7 +79,7 @@ internal static class McpTaskStartChecks
     {
         public IReadOnlyList<RdpChannel> Channels { get; } =
             [new RdpChannel { Id = "b", User = "user-b", Enabled = true, Host = "localhost" }];
-        public IReadOnlyList<TaskConfig> Queue { get; } =
+        public IReadOnlyList<TaskConfig> Queue { get; init; } =
             [TaskConfig.CreateWait("", 1), TaskConfig.CreateWait("b", 2), TaskConfig.CreateFinish("b", 3)];
         public IReadOnlyList<TaskConfig> ConfiguredTasks => Queue;
         public bool RdpEnabled { get; set; } = true;

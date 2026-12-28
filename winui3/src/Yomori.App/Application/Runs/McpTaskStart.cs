@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using Yomori.Models;
 
@@ -47,12 +48,26 @@ internal static class LegacyQueueQuery
     internal static IEnumerable<TaskConfig> Ordinary(IEnumerable<TaskConfig> tasks) => tasks
         .Where(t => t is not null && !string.Equals(t.TaskKind, TaskKinds.Finish, StringComparison.OrdinalIgnoreCase));
 
-    internal static TaskConfig? Find(IReadOnlyList<TaskConfig> candidates, string query)
+    // list assigns index before filtering or paging. A channel restricts access, never numbering.
+    internal static TaskConfig? Find(IReadOnlyList<TaskConfig> ordinary, string query, string? channelId)
     {
         if (query.Length == 0) return null;
-        if (int.TryParse(query, out var idx) && idx >= 1 && idx <= candidates.Count) return candidates[idx - 1];
-        return candidates.FirstOrDefault(t => string.Equals(t.McpTaskId, query, StringComparison.OrdinalIgnoreCase))
-            ?? candidates.FirstOrDefault(t => string.Equals(t.DisplayName, query, StringComparison.OrdinalIgnoreCase)
+        bool InScope(TaskConfig task) => channelId is null ||
+            string.Equals(task.ChannelId, channelId, StringComparison.OrdinalIgnoreCase);
+
+        var digits = query[0] is '+' or '-' ? query[1..] : query;
+        if (digits.Length > 0 && digits.All(char.IsAsciiDigit))
+        {
+            // Never reinterpret an invalid index (including overflow) as an ID or name.
+            if (!int.TryParse(query, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var index)
+                || index < 1 || index > ordinary.Count) return null;
+            var task = ordinary[index - 1];
+            return InScope(task) ? task : null;
+        }
+
+        var scoped = ordinary.Where(InScope);
+        return scoped.FirstOrDefault(t => string.Equals(t.McpTaskId, query, StringComparison.OrdinalIgnoreCase))
+            ?? scoped.FirstOrDefault(t => string.Equals(t.DisplayName, query, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(t.Name, query, StringComparison.OrdinalIgnoreCase));
     }
 }
@@ -77,17 +92,14 @@ internal sealed class McpTaskStart(IMcpStartHost host) : IMcpTaskStart
             channelId = match.Id;
         }
 
-        // Unlike list's global display indexes, start uses the filtered queue's one-based indexes.
         var selected = new List<TaskConfig>();
         if (queries is { Count: > 0 })
         {
-            var candidates = LegacyQueueQuery.Ordinary(host.ConfiguredTasks)
-                .Where(t => channelId is null || string.Equals(t.ChannelId, channelId, StringComparison.OrdinalIgnoreCase))
-                .ToArray();
+            var candidates = LegacyQueueQuery.Ordinary(host.ConfiguredTasks).ToArray();
             foreach (var raw in queries)
             {
                 var q = (raw ?? string.Empty).Trim();
-                var hit = LegacyQueueQuery.Find(candidates, q);
+                var hit = LegacyQueueQuery.Find(candidates, q, channelId);
                 if (hit is null) return Invalid($"找不到任务「{q}」");
                 if (!selected.Contains(hit)) selected.Add(hit);
             }

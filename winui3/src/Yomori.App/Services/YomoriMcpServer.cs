@@ -59,7 +59,7 @@ public sealed partial class YomoriMcpServer : IDisposable
             readOnly: false, destructive: false, idempotent: false),
         Tool("yomori_tasks", "查询或控制旧版任务队列",
             "只操作 config.json 中的旧版任务队列，不读取或改写日历任务库 daily_orchestration.v2.json。list 查看任务；start 启动全部、指定 channel 或指定 tasks 列表；stop 停止全部或指定 channel（可选 stop_script_only=true 仅停止脚本并保留游戏进程）；enable/disable 开关单个任务。",
-            """{"type":"object","properties":{"action":{"type":"string","enum":["list","start","stop","enable","disable"],"description":"默认 list 查看任务；start 启动队列；stop 停止队列；enable/disable 开关单个任务"},"channel":{"type":"string","description":"可选按通道名、用户名或 ID 筛选/指定启动或停止目标"},"task":{"type":"string","description":"enable/disable 时的任务 ID、名称或 1 基序号"},"tasks":{"type":"array","items":{"type":"string"},"description":"start 时可选仅运行这些任务（传任务 ID、名称或 1 基序号，不改动原启用开关）"},"stop_script_only":{"type":"boolean","description":"stop 时为 true 仅停止脚本与监控，保留已启动的游戏进程"},"view":{"enum":["full","summary"],"description":"默认 full；summary 只读摘要"},"limit":{"type":"integer","minimum":1,"maximum":50,"description":"summary 每页条数，默认 10"},"cursor":{"type":"string","minLength":1,"maxLength":96,"description":"仅传上页返回的 nextCursor"}},"additionalProperties":false}""",
+            """{"type":"object","properties":{"action":{"type":"string","enum":["list","start","stop","enable","disable"],"description":"默认 list 查看任务；start 启动队列；stop 停止队列；enable/disable 开关单个任务"},"channel":{"type":"string","description":"可选按通道名、用户名或 ID 筛选/指定启动或停止目标，不重新编号"},"task":{"type":"string","description":"enable/disable 时的任务 ID、名称或 list 返回的全局 index（从 1 开始）"},"tasks":{"type":"array","items":{"type":"string"},"description":"start 时可选仅运行这些任务（传任务 ID、名称或 list 返回的全局 index，从 1 开始，不改动原启用开关）"},"stop_script_only":{"type":"boolean","description":"stop 时为 true 仅停止脚本与监控，保留已启动的游戏进程"},"view":{"enum":["full","summary"],"description":"默认 full；summary 只读摘要"},"limit":{"type":"integer","minimum":1,"maximum":50,"description":"summary 每页条数，默认 10"},"cursor":{"type":"string","minLength":1,"maxLength":96,"description":"仅传上页返回的 nextCursor"}},"additionalProperties":false}""",
             readOnly: false, destructive: false, idempotent: false),
         Tool("yomori_stop", "紧急停止输入与队列",
             "立即中断目标通道正在执行的按住/拖拽动作并释放全部鼠标与修饰键，可选同时停止日常任务队列。",
@@ -740,11 +740,8 @@ public sealed partial class YomoriMcpServer : IDisposable
         if (act is "enable" or "disable")
         {
             var q = (args.Task ?? string.Empty).Trim();
-            if (q.Length == 0) return Err($"{act} 需要提供任务 ID、名称或 1 基序号（task）");
-            var candidates = QueueBrowseTasks()
-                .Where(t => filterId is null || string.Equals(t.ChannelId, filterId, StringComparison.OrdinalIgnoreCase))
-                .ToList();
-            var hit = LegacyQueueQuery.Find(candidates, q);
+            if (q.Length == 0) return Err($"{act} 需要提供任务 ID、名称或列表中的全局序号（task）");
+            var hit = LegacyQueueQuery.Find(QueueBrowseTasks().ToArray(), q, filterId);
             if (hit is null) return Err($"找不到任务「{q}」");
             hit.Enabled = act == "enable";
             _vm.FlushAutoSave();
