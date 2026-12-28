@@ -584,7 +584,7 @@
     {"operation": "catch-route.delegated.rdp-tool-downloader.verify-existing.5af94fc7", "original": "5af94fc7125bf80a09ea", "instrumented": "edcdbd554218d5697cce"},
     {"operation": "catch-route.delegated.rdp-tool-downloader.verify-existing.e086dc28", "original": "e086dc2844d87c30f939", "instrumented": "f7211bc5febf7dabbbdc"},
     {"operation": "catch-route.delegated.rdp-tool-process-tree.observe.51e522fa", "original": "51e522fac2f0a70df679", "instrumented": "717fa04e94dcbd2e21a4"},
-    {"operation": "catch-route.delegated.rdp-view-xaml.await-soft-render-a.e0306c0f", "original": "e0306c0ffa6d32bca210", "instrumented": "539ee1b6e2df1a11c967"},
+    {"operation": "catch-route.delegated.rdp-view-xaml.await-soft-render-a.e0306c0f", "original": "e0306c0ffa6d32bca210", "instrumented": "f9f4c5b41aaa29c1a589"},
     {"operation": "catch-route.delegated.rdp-view-xaml.begin-soft-render.faebac5e", "original": "faebac5e5bf70461f4dc", "instrumented": "be7226c6be75aed268ba"},
     {"operation": "catch-route.delegated.read-only-frame-pump.dispose-async.7b82552a", "original": "7b82552add6d7f836d2b", "instrumented": "2d8126f5c8e1986d9764"},
     {"operation": "catch-route.delegated.read-only-frame-pump.dispose-async.8d7667a9", "original": "8d7667a9fd60e9420b91", "instrumented": "9b87d76354cf03dbc879"},
