@@ -1417,13 +1417,16 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
     private bool ApplyTaskToggles(IReadOnlyList<(TaskConfig Task, bool Enabled, bool Previous)> changes, string correlation)
     {
-        if (!LegacyTasks.TrySaveTaskToggles(changes, correlation, out var appliedRows))
+        ILegacyTaskToggleEditor editor = LegacyTasks;
+        var result = editor.ApplyRows(changes, correlation, out var appliedRows);
+        if (!result.Succeeded)
         {
-            ShowEditFailure(VM.IsRunning ? "执行中不能修改任务开关，请先停止执行" : "任务开关未能保存", correlation);
+            ShowEditFailure(result.FailureReason == TaskToggleFailureReason.Running
+                ? "执行中不能修改任务开关，请先停止执行" : "任务开关未能保存", correlation);
             return false;
         }
         foreach (var (task, enabled, previous) in changes.Where(item => appliedRows.Contains(item.Task)))
-            RecordUndo("task-toggle", id => LegacyTasks.TrySaveTaskToggles(new[] { (task, previous, enabled) }, id));
+            RecordUndo("task-toggle", id => editor.ApplyRows([(task, previous, enabled)], id, out _).Succeeded);
         return true;
     }
 

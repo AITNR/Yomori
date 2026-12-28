@@ -26,6 +26,13 @@ public interface ITaskToggleHost
     void WriteRestoreFailure(Exception error, string correlation);
 }
 
+// Only detached rows cross the page boundary. The resolver stays inside the editing session.
+internal interface ILegacyTaskToggleEditor
+{
+    TaskToggleApplyResult ApplyRows(IReadOnlyList<(TaskConfig Task, bool Enabled, bool Previous)> changes,
+        string correlation, out TaskConfig[] appliedRows);
+}
+
 /// <summary>承接任务启用开关的校验、应用和保存回滚。</summary>
 public sealed class ApplyTaskToggles
 {
@@ -36,6 +43,32 @@ public sealed class ApplyTaskToggles
     {
         _host = host ?? throw new ArgumentNullException(nameof(host));
         _saveCoordinator = saveCoordinator ?? throw new ArgumentNullException(nameof(saveCoordinator));
+    }
+
+    internal TaskToggleApplyResult ApplyProjected(
+        IReadOnlyList<(TaskConfig Task, bool Enabled, bool Previous)> changes,
+        Func<TaskConfig, TaskConfig?> resolve, string correlation, out TaskConfig[] appliedRows)
+    {
+        appliedRows = [];
+        var actual = new List<TaskToggleChange>(changes.Count);
+        var applied = new List<TaskConfig>(changes.Count);
+        var unique = new HashSet<TaskConfig>(ReferenceEqualityComparer.Instance);
+        foreach (var item in changes)
+        {
+            var live = resolve(item.Task);
+            if (live is null || !unique.Add(live) || _host.IsFinishTask(live))
+                return TaskToggleApplyResult.Rejected(TaskToggleFailureReason.InvalidTask);
+            var previous = live.Enabled;
+            // A concurrent edit already reached the requested state. Do not undo it later.
+            if (previous == item.Enabled) continue;
+            if (previous != item.Previous)
+                return TaskToggleApplyResult.Rejected(TaskToggleFailureReason.InvalidTask);
+            actual.Add(new TaskToggleChange(live, item.Enabled, previous));
+            applied.Add(item.Task);
+        }
+        var result = Apply(actual, correlation);
+        if (result.Succeeded) appliedRows = applied.ToArray();
+        return result;
     }
 
     public TaskToggleApplyResult Apply(IReadOnlyList<TaskToggleChange> changes, string correlation)

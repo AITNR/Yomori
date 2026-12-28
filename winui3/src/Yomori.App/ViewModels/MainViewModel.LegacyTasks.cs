@@ -13,7 +13,7 @@ public sealed partial class MainViewModel
     internal LegacyTaskPageSession CreateLegacyTaskPageSession() => new(this);
 
     /// <summary>One page's detached queue and edit drafts. Live objects never cross this boundary.</summary>
-    internal sealed class LegacyTaskPageSession
+    internal sealed class LegacyTaskPageSession : ILegacyTaskToggleEditor
     {
         private readonly MainViewModel _vm;
         private readonly ObservableCollection<TaskConfig> _scope = new();
@@ -634,35 +634,20 @@ public sealed partial class MainViewModel
             finally { CompleteChange(); }
         }
 
-        internal bool TrySaveTaskToggles(IReadOnlyList<(TaskConfig Task, bool Enabled, bool Previous)> changes,
-            string correlation) => TrySaveTaskToggles(changes, correlation, out _);
-
-        internal bool TrySaveTaskToggles(IReadOnlyList<(TaskConfig Task, bool Enabled, bool Previous)> changes,
+        TaskToggleApplyResult ILegacyTaskToggleEditor.ApplyRows(
+            IReadOnlyList<(TaskConfig Task, bool Enabled, bool Previous)> changes,
             string correlation, out TaskConfig[] appliedRows)
         {
             appliedRows = [];
-            if (changes.Count == 0) return true;
-            if (!AllowedEdit()) return false;
-            var actual = new List<(TaskConfig Task, bool Enabled, bool Previous)>();
-            var applied = new List<TaskConfig>();
-            var unique = new HashSet<TaskConfig>(ReferenceEqualityComparer.Instance);
-            foreach (var item in changes)
-            {
-                if (!TryResolve(item.Task, out var state) || !unique.Add(state.Live)) return false;
-                var previous = state.Live.Enabled;
-                // An external edit already requesting the same state is a no-op, not an undoable
-                // write. Otherwise the user's displayed baseline must still match actual state.
-                if (previous == item.Enabled) continue;
-                if (previous != item.Previous) { Refresh(); return false; }
-                actual.Add((state.Live, item.Enabled, previous));
-                applied.Add(item.Task);
-            }
+            if (changes.Count == 0) return TaskToggleApplyResult.Success;
+            if (!AllowedEdit() || IsSynchronizing)
+                return TaskToggleApplyResult.Rejected(_vm.IsRunning
+                    ? TaskToggleFailureReason.Running : TaskToggleFailureReason.ConfigInProgress);
             _busy++;
             try
             {
-                if (!_vm.TrySaveTaskToggles(actual, correlation)) return false;
-                appliedRows = applied.ToArray();
-                return true;
+                return _vm.TaskToggleApplier.ApplyProjected(changes,
+                    row => TryResolve(row, out var state) ? state.Live : null, correlation, out appliedRows);
             }
             finally { CompleteChange(); }
         }

@@ -21,6 +21,7 @@ internal static class TaskEditingChecks
     private static void RunCases()
     {
         SuccessfulToggleClearsPendingSave();
+        ProjectedTogglesAreAtomicAndUndoOnlyOwnWrites();
         FailedSaveRollsBackToggle();
         ValidationOrderMatchesLegacyEntryPoint();
         ConfigReentryIsRejectedBeforeApply();
@@ -32,6 +33,33 @@ internal static class TaskEditingChecks
         DeferredEditSurvivesRejectedDispatchAndExit();
         AnnouncedEditPreservesRollbackAndStartupPolicy();
         LockedFileAndLegacyConfigRoundTrip();
+    }
+
+    private static void ProjectedTogglesAreAtomicAndUndoOnlyOwnWrites()
+    {
+        var live = new TaskConfig { Enabled = true };
+        var row = live.Clone();
+        var other = live.Clone();
+        var save = new SaveHost { SaveResult = true };
+        var editor = new ApplyTaskToggles(new ToggleHost(live), new ConfigSaveCoordinator(save));
+        TaskConfig? Resolve(TaskConfig value) => ReferenceEquals(value, row) ? live : null;
+        Assert(!editor.ApplyProjected([(row, false, true), (other, false, true)], Resolve, "stale", out var stale).Succeeded
+            && stale.Length == 0 && live.Enabled && save.SavedCount == 0, "stale row rejects whole edit");
+        Assert(!editor.ApplyProjected([(row, false, true), (other, false, true)], _ => live, "duplicate", out _).Succeeded
+            && live.Enabled && save.SavedCount == 0, "two detached rows cannot alias a target");
+        Assert(!editor.ApplyProjected([(row, false, false)], Resolve, "conflict", out _).Succeeded,
+            "mismatched previous state is not a write");
+        Assert(editor.ApplyProjected([(row, false, true)], Resolve, "disable", out var applied).Succeeded
+            && applied.Length == 1 && ReferenceEquals(applied[0], row) && !live.Enabled && row.Enabled,
+            "return detached identities, not mutable source tasks");
+        Assert(editor.ApplyProjected([(row, false, true)], Resolve, "same", out var noop).Succeeded
+            && noop.Length == 0 && save.SavedCount == 1, "already applied is not undoable");
+        save.SaveResult = false;
+        Assert(!editor.ApplyProjected([(row, true, false)], Resolve, "undo", out var failed).Succeeded
+            && failed.Length == 0 && !live.Enabled, "failed undo rolls back without a new undo record");
+        save.SaveResult = true;
+        Assert(editor.ApplyProjected([(row, true, false)], Resolve, "retry", out _).Succeeded && live.Enabled,
+            "the same undo can be retried");
     }
 
     private static void SuccessfulToggleClearsPendingSave()
