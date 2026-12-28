@@ -199,6 +199,8 @@ public sealed class RdpChannelSession
             }
             catch
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.forwarded.rdp-channel-session.try-write-command.f91a8f80", handledRoute: true);
                 if (!confirmed) throw;
                 ownership.Session = this;
                 ownership.CommandId = commandId ?? string.Empty;

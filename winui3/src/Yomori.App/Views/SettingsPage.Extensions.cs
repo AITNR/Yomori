@@ -129,8 +129,9 @@ public sealed partial class SettingsPage
                 try
                 {
                     scanToken.ThrowIfCancellationRequested();
+                    var trace = CreateExtensionTraceSink();
                     var registry = new ExtensionCandidateRegistry(
-                        new ExtensionPackageReader(scanRoot, CreateExtensionManifestValidator()), previous);
+                        new ExtensionPackageReader(scanRoot, CreateExtensionManifestValidator(), trace), previous);
                     return registry.Scan(scanToken);
                 }
                 finally { s_extensionScanGate.Release(); }
@@ -148,6 +149,8 @@ public sealed partial class SettingsPage
         }
         catch (OperationCanceledException) when (scanToken.IsCancellationRequested)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.settings-extension.scan-cancel.badbd800", handledRoute: true);
             // The UI already invalidated this sequence and retained the last displayed result.
         }
         catch (Exception error)
@@ -342,6 +345,41 @@ public sealed partial class SettingsPage
 
     private static Brush ResourceBrush(string key) =>
         (Brush)Application.Current.Resources[key];
+
+    private static ExtensionTraceSink? CreateExtensionTraceSink() =>
+        FailureLog.HandledRouteTraceEnabled ? new ExtensionTraceSink(WriteExtensionTrace) : null;
+
+    private static void WriteExtensionTrace(ExtensionTraceStage stage)
+    {
+        switch (stage)
+        {
+            case ExtensionTraceStage.OpenRoot:
+                FailureLog.Write("catch-route.forwarded.extension-fs.open.afce6fcd", handledRoute: true);
+                break;
+            case ExtensionTraceStage.OpenDirectory:
+                FailureLog.Write("catch-route.forwarded.extension-fs.open-directory.b976f52e", handledRoute: true);
+                break;
+            case ExtensionTraceStage.ReadManifestCandidate:
+                FailureLog.Write("catch-route.forwarded.extension-manifest.read-candidate.996bbf61", handledRoute: true);
+                break;
+            case ExtensionTraceStage.ReadJson:
+                FailureLog.Write("catch-route.forwarded.extension-manifest.read-json.c5f90293", handledRoute: true);
+                break;
+            case ExtensionTraceStage.CaptureIdentifier:
+                FailureLog.Write("catch-route.normal.extension-manifest.capture-id.ae4a0d9b", handledRoute: true);
+                break;
+            case ExtensionTraceStage.Discover:
+                FailureLog.Write("catch-route.forwarded.extension-reader.discover.cb97b732", handledRoute: true);
+                break;
+            case ExtensionTraceStage.Check:
+                FailureLog.Write("catch-route.forwarded.extension-reader.check.7d4d38fc", handledRoute: true);
+                break;
+            case ExtensionTraceStage.ReadCandidate:
+                FailureLog.Write("catch-route.forwarded.extension-reader.read-candidate.48cec53b", handledRoute: true);
+                break;
+            default: return;
+        }
+    }
 
     private static ExtensionManifestValidator CreateExtensionManifestValidator()
     {

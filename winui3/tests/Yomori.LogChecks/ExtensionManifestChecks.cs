@@ -35,6 +35,7 @@ internal static class ExtensionManifestChecks
     {
         var registered = BuiltIns();
         var validator = new ExtensionManifestValidator(Host, registered);
+        CheckScopedTrace();
         ExtensionManifest Parse(string json) => validator.ReadDataPack(Bytes(json));
         var pack = Parse(Manifest);
         Expect(pack.Id == Id && pack.Kind == ExtensionKind.DataPack && pack.PackageVersion == new Version(1, 0, 0)
@@ -113,6 +114,51 @@ internal static class ExtensionManifestChecks
             """{"aliases":[1]}""", """{"aliases":["x"],"aliases":["y"]}""", """{"aliases":[{"script":"blocked"}]}""",
             JsonSerializer.Serialize(new { aliases = Enumerable.Repeat("label", MaxEntriesPerResource + 1) }),
         }) Invalid(() => ExtensionManifestValidator.ReadResource(pack, Bytes(invalid)), invalid);
+    }
+
+    private static void CheckScopedTrace()
+    {
+        var validator = new ExtensionManifestValidator(Host, BuiltIns());
+        var first = new List<ExtensionTraceStage>();
+        var second = new List<ExtensionTraceStage>();
+        var firstTrace = new ExtensionTraceSink(first.Add);
+        var secondTrace = new ExtensionTraceSink(second.Add);
+        var malformed = Bytes("{");
+        var without = validator.ReadDataPackCandidate(malformed);
+        var withFirst = validator.ReadDataPackCandidate(malformed, firstTrace);
+        Expect(without == withFirst && without.Manifest is null && without.Failure is not null,
+            "Tracing must preserve the actual rejection.");
+        Expect(first.SequenceEqual(new[] { ExtensionTraceStage.ReadJson, ExtensionTraceStage.ReadManifestCandidate })
+            && second.Count == 0, "The first trace must receive distinct typed stages in order.");
+        validator.ReadDataPackCandidate(malformed);
+        Expect(first.Count == 2, "Default null trace must not inherit the last reader's sink.");
+        var withSecond = validator.ReadDataPackCandidate(malformed, secondTrace);
+        Expect(without == withSecond && first.Count == 2 && second.SequenceEqual(first),
+            "Two sinks must be isolated.");
+        var failingCalls = 0;
+        var failing = new ExtensionTraceSink(_ =>
+        {
+            failingCalls++;
+            throw new InvalidOperationException("synthetic observer failure");
+        });
+        Expect(validator.ReadDataPackCandidate(malformed, failing) == without && failingCalls == 2,
+            "A diagnostic callback failure must not replace the original rejection.");
+        validator.ReadDataPack(Bytes(Manifest), trace: firstTrace);
+        Expect(first.Count == 2, "A successful read must not emit a handled exception route.");
+
+        using var temp = new TempDirectory();
+        var stages = new List<ExtensionTraceStage>();
+        var reader = new ExtensionPackageReader(Path.Combine(temp.Path, "missing"), validator,
+            new ExtensionTraceSink(stages.Add));
+        var missing = reader.Discover();
+        Expect(missing.Failure is not null &&
+            stages.SequenceEqual(new[] { ExtensionTraceStage.OpenRoot, ExtensionTraceStage.Discover }),
+            "Discover must propagate the same scoped trace from an unavailable root.");
+        stages.Clear();
+        var check = reader.Check(Id, new[] { "candidate" }, previous: null);
+        Expect(check.Failure is not null && check.Enabled is null &&
+            stages.SequenceEqual(new[] { ExtensionTraceStage.OpenRoot, ExtensionTraceStage.Check }),
+            "The explicit Check caller retains the scoped trace and original rejection.");
     }
 
     public static void CheckPaths()

@@ -1228,6 +1228,8 @@ public sealed class ScriptRunner
             }
             catch (Exception error)
             {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.forwarded.script-runner.read-attributes.d575e33e", handledRoute: true);
                 attributeProbes.Add((path, error, false));
                 throw;
             }
@@ -2251,7 +2253,12 @@ public sealed class ScriptRunner
         var text = (raw ?? string.Empty).Trim();
         if (text.Length == 0) return string.Empty;
         try { return ProcessHelper.BareImageName(Path.GetFileName(text)); }
-        catch (ArgumentException) { return string.Empty; }
+        catch (ArgumentException)
+        {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.script-runner.normalize-cleanup-image-name.4b8808f9", handledRoute: true);
+            return string.Empty;
+        }
     }
 
     internal static HashSet<string> ExactCleanupImageNames(IEnumerable<string> names)

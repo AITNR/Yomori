@@ -4150,12 +4150,12 @@ class ExtensionBoundaryTests(unittest.TestCase):
             if source.name == "ExtensionPackageReader.cs":
                 self.assertNotRegex(text, file_system_api, source.name)
                 for fragment in (
-                    "using var root = ExtensionFileSystemRoot.Open(extensionRoot);",
+                    "using var root = ExtensionFileSystemRoot.Open(extensionRoot, trace: trace);",
                     "using var directory = root.OpenDirectory(folder);",
-                    "var manifest = validator.ReadDataPack(directory.ReadFile(ManifestName, MaxManifestBytes));",
+                    "var manifest = validator.ReadDataPack(directory.ReadFile(ManifestName, MaxManifestBytes), trace: trace);",
                     "var bytes = directory.ReadFile(path, Math.Min(MaxResourceBytes, remaining));",
                     "var parsed = validator.ReadDataPackCandidate("
-                    "directory.ReadFile(ManifestName, MaxManifestBytes));",
+                    "directory.ReadFile(ManifestName, MaxManifestBytes), trace);",
                     "FileAttributes.ReparsePoint",
                     "FileAttributes.Directory",
                 ):

@@ -68,7 +68,11 @@ public sealed partial class MainViewModel
         internal void Dispose()
         {
             try { Cancellation.Dispose(); }
-            catch (ObjectDisposedException) { }
+            catch (ObjectDisposedException)
+            {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.calendar-dispatch.convergence-run-dispose.abdfac8e", handledRoute: true);
+            }
         }
     }
 
@@ -851,6 +855,8 @@ public sealed partial class MainViewModel
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.calendar-dispatch.retry-convergence-cancel.8d0916ee", handledRoute: true);
             cancelled = true;
         }
         catch (Exception error)

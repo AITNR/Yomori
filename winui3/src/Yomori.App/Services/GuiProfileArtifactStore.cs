@@ -68,7 +68,7 @@ internal static class GuiProfileArtifactStore
         }
         catch (Exception ex)
         {
-            ErrorDiagnostic(stage, ex, diagnosticId);
+            FailureLog.Write($"subtask-capture.{stage}", ex, diagnosticId);
             error = ex.Message;
         }
         finally
@@ -83,7 +83,7 @@ internal static class GuiProfileArtifactStore
                     catch (Exception ex)
                     {
                         retained = true;
-                        ErrorDiagnostic("verify-profile-reference", ex, diagnosticId);
+                        FailureLog.Write("subtask-capture.verify-profile-reference", ex, diagnosticId);
                     }
                 }
                 if (retained)
@@ -133,9 +133,6 @@ internal static class GuiProfileArtifactStore
             if (temporaryCreated) DeleteOwnedFile(temporary, "task-edit.gui-image-profile-cleanup", correlation);
         }
     }
-
-    private static void ErrorDiagnostic(string stage, Exception error, string correlation) =>
-        FailureLog.Write($"subtask-capture.{stage}", error, correlation);
 
     private static void DeleteOwnedFile(string path, string operation, string correlation)
     {

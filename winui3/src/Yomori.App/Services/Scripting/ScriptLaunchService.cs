@@ -6,7 +6,7 @@ namespace Yomori.Services.Scripting;
 
 /// <summary>
 /// 脚本启动前的静态准备计划。只计算结果，不探测真实文件、不构造默认命令、不启动进程，
-/// 也不生成关联编号、采集进程基线、写日志或推进任务完成。
+/// 也不生成关联编号、采集进程基线、默认写日志或推进任务完成；仅在显式开启诊断时记录固定 catch 路由。
 /// </summary>
 internal static class ScriptLaunchService
 {
@@ -83,6 +83,8 @@ internal static class ScriptLaunchService
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.script-launch-service.prepare.59f963ba", handledRoute: true);
             var status = ex switch
             {
                 FileNotFoundException or DirectoryNotFoundException => PreparationStatus.ScriptNotFound,
@@ -103,6 +105,8 @@ internal static class ScriptLaunchService
         }
         catch (Exception ex)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.script-launch-service.prepare.6fb9d1be", handledRoute: true);
             return Failure(PreparationStatus.CommandBuildFailed, ex, scriptPath);
         }
 
@@ -148,6 +152,8 @@ internal static class ScriptLaunchService
         }
         catch (Exception ex)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.script-launch-service.probe-file.2d213d05", handledRoute: true);
             error = ex;
             return false;
         }

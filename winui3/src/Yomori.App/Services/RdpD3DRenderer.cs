@@ -1573,6 +1573,8 @@ namespace Yomori.Services
                     try { UnbindDirectSurface(); }
                     catch (Exception error)
                     {
+                        if (FailureLog.HandledRouteTraceEnabled)
+                            FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.dispose.6adc15e3", handledRoute: true);
                         ReleaseSucceeded = false;
                         ReportFailure("dispose-unbind-direct-surface", error: error);
                     }

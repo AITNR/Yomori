@@ -163,5 +163,27 @@ class RawArchiveTests(unittest.TestCase):
         self.assertIn("path.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)", telemetry)
 
 
+    def test_raw_catch_diagnostics_keep_normal_routes_default_off_and_failures_local_only(self):
+        import re
+        data = (SERVICES / "RawLogArchive.cs").read_text(encoding="utf-8")
+        stages = ("journal-path-probe", "candidate-enumeration", "source-discover",
+                  "source-poll-aborted", "source-read", "file-end-emission",
+                  "tail-end-emission", "source-handle-close")
+        for stage in stages:
+            match = re.search(r'FailureLog\.Write\("raw-log-archive\.' + stage + r'"[^;]*\);', data)
+            self.assertIsNotNone(match)
+            self.assertIn("localOnly: true", match.group(0))
+            self.assertIn("coalesce: true", match.group(0))
+            self.assertNotIn("exception.Message", match.group(0))
+            self.assertNotIn("block.Data", match.group(0))
+        for call in re.finditer(r'FailureLog\.Write\("catch-route\.[^"]+", handledRoute: true\);', data):
+            self.assertTrue(data[:call.start()].rstrip().endswith("if (FailureLog.HandledRouteTraceEnabled)"))
+        self.assertIn("catch (OperationCanceledException) when (token.IsCancellationRequested)", data)
+        self.assertIn("catch (ObjectDisposedException)", data)
+        identity = (SERVICES / "LogAnalysisIdentity.cs").read_text(encoding="utf-8-sig")
+        self.assertIn("catch-route.normal.log-analysis-identity.add-directory.", identity)
+        self.assertNotIn("catch-route.normal.log-analysis-identity.list-labels.", identity)
+
+
 if __name__ == "__main__":
     unittest.main()

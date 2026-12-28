@@ -143,7 +143,7 @@ internal sealed record LogAnalysisIdentity(
             catch (DirectoryNotFoundException)
             {
                 if (FailureLog.HandledRouteTraceEnabled)
-                    FailureLog.Write("catch-route.normal.log-analysis-identity.list-labels.3b7f3b6c", handledRoute: true);
+                    FailureLog.Write("catch-route.normal.log-analysis-identity.add-directory.766187c5", handledRoute: true);
             }
         }
 

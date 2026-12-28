@@ -28,15 +28,17 @@ internal sealed class ExtensionFileSystemRoot : IDisposable
     private readonly SafeFileHandle _volumeRootHandle;
     private readonly SafeFileHandle _extensionRootHandle;
     private readonly CancellationToken _scanToken;
+    private readonly ExtensionTraceSink? _trace;
     private bool _disposed;
 
     private string HandlePath { get; }
     private string FullPath { get; }
 
     private ExtensionFileSystemRoot(List<SafeFileHandle> handles, SafeFileHandle volumeRootHandle,
-        SafeFileHandle extensionRootHandle, ValidatedPath path, CancellationToken scanToken)
+        SafeFileHandle extensionRootHandle, ValidatedPath path, CancellationToken scanToken, ExtensionTraceSink? trace)
     {
         _scanToken = scanToken;
+        _trace = trace;
         _handles = handles;
         _volumeRootHandle = volumeRootHandle;
         _extensionRootHandle = extensionRootHandle;
@@ -44,7 +46,7 @@ internal sealed class ExtensionFileSystemRoot : IDisposable
         FullPath = path.FullPath;
     }
 
-    internal static ExtensionFileSystemRoot Open(string root, CancellationToken scanToken = default)
+    internal static ExtensionFileSystemRoot Open(string root, CancellationToken scanToken = default, ExtensionTraceSink? trace = null)
     {
         scanToken.ThrowIfCancellationRequested();
         if (!OperatingSystem.IsWindows())
@@ -79,11 +81,13 @@ internal sealed class ExtensionFileSystemRoot : IDisposable
                     volumeRootHandle: volumeRootHandle);
                 if (isExtensionRoot) extensionRootHandle = childHandle;
             }
-            return new(handles, volumeRootHandle, extensionRootHandle, validated, scanToken);
+            return new(handles, volumeRootHandle, extensionRootHandle, validated, scanToken, trace);
         }
         catch
         {
             for (var index = handles.Count - 1; index >= 0; index--) handles[index].Dispose();
+            if (trace is not null)
+                trace.Report(ExtensionTraceStage.OpenRoot);
             throw;
         }
     }
@@ -125,6 +129,8 @@ internal sealed class ExtensionFileSystemRoot : IDisposable
         catch
         {
             handle.Dispose();
+            if (_trace is not null)
+                _trace.Report(ExtensionTraceStage.OpenDirectory);
             throw;
         }
     }

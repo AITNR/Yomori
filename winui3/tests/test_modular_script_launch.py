@@ -216,15 +216,62 @@ class ScriptLaunchGuard(unittest.TestCase):
             r"private\s+static\s+Preparation\s+Failure\s*\([^)]*\)\s*=>\s*"
             r"new\s*\(\s*status\s*,\s*null\s*,\s*error\s*,\s*failedPath\s*\)\s*;",
         )
-        _, probe_masked = method_views(self.service_raw, "ProbeFile")
+        probe_raw, probe_masked = method_views(self.service_raw, "ProbeFile")
         self.assertIn(
             compact("return (readAttributes(path) & FileAttributes.Directory) == 0;"),
             compact(probe_masked),
         )
+        probe_code = compact(mask_csharp(probe_raw, keep_strings=True))
         self.assertIn(
-            compact("catch (Exception ex) { error = ex; return false; }"),
+            compact("""catch (Exception ex) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.script-launch-service.probe-file.2d213d05", handledRoute: true);
+                error = ex;
+                return false;
+            }"""),
+            probe_code,
+        )
+        self.assertEqual(probe_code.count("FailureLog.Write("), 1)
+
+        # Only these three reviewed, default-off catch traces are permitted.
+        # Locate exact lexical spans, prove that they occur as executable code
+        # in the appropriate catch, then strip only those spans before the
+        # existing deny-list (including FailureLog) is applied.
+        allowed_traces = (
+            "catch-route.forwarded.script-launch-service.prepare.59f963ba",
+            "catch-route.forwarded.script-launch-service.prepare.6fb9d1be",
+            "catch-route.delegated.script-launch-service.probe-file.2d213d05",
+        )
+        trace_view = mask_csharp(self.service_raw, keep_strings=True)
+        without_traces = list(self.service_raw)
+        guards = []
+        for operation in allowed_traces:
+            guard = (
+                'if (FailureLog.HandledRouteTraceEnabled) '
+                f'FailureLog.Write("{operation}", handledRoute: true);'
+            )
+            start, end = compact_span(trace_view, guard)
+            masked_guard = compact(mask_csharp(guard, keep_interpolations=True))
+            self.assertEqual(compact(service_masked[start:end]), masked_guard)
+            guards.append(masked_guard)
+            for pos in range(start, end):
+                if without_traces[pos] not in "\r\n":
+                    without_traces[pos] = " "
+        self.assertIn(
+            compact("catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) {")
+            + guards[0] + compact("var status = ex switch"),
+            code,
+        )
+        self.assertIn(
+            compact("catch (Exception ex) {") + guards[1]
+            + compact("return Failure(PreparationStatus.CommandBuildFailed, ex, scriptPath); }"),
+            code,
+        )
+        self.assertIn(
+            compact("catch (Exception ex) {") + guards[2] + compact("error = ex; return false; }"),
             compact(probe_masked),
         )
+        service_masked = mask_csharp("".join(without_traces), keep_interpolations=True)
         for forbidden in (
             "ProcessLauncher",
             "Process.Start",
@@ -793,6 +840,33 @@ class ScriptLaunchGuard(unittest.TestCase):
 
     def test_in_memory_counterexamples_are_rejected(self):
         mutations = [
+            (
+                "service_raw", "其他准备路径不得新增默认日志写入",
+                [("var scriptText = (request.ScriptPath ?? string.Empty).Trim();",
+                  'FailureLog.Write("unreviewed.sample"); var scriptText = (request.ScriptPath ?? string.Empty).Trim();')],
+                "test_prepare_order_and_all_statuses",
+            ),
+            (
+                "service_raw", "探测诊断不得变成默认写入",
+                [(
+                    'if (FailureLog.HandledRouteTraceEnabled)\n'
+                    '                FailureLog.Write("catch-route.delegated.script-launch-service.probe-file.2d213d05", handledRoute: true);',
+                    'FailureLog.Write("catch-route.delegated.script-launch-service.probe-file.2d213d05", handledRoute: true);'
+                )],
+                "test_prepare_order_and_all_statuses",
+            ),
+            (
+                "service_raw", "探测失败不得在保留原异常前提前返回",
+                [("            error = ex;\n            return false;",
+                  "            return false;\n            error = ex;")],
+                "test_prepare_order_and_all_statuses",
+            ),
+            (
+                "service_raw", "探测失败不得返回成功",
+                [("            error = ex;\n            return false;",
+                  "            error = ex;\n            return true;")],
+                "test_prepare_order_and_all_statuses",
+            ),
             (
                 "runner_raw", "失败分支不得脱离 if",
                 [("if (!preparation.Ready || preparation.Plan is not { } plan)",

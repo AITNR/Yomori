@@ -168,7 +168,7 @@ def cancel_reuse_issues(extension):
 
     for token in (
         "var previous = SameExtensionRoot(_extensionPreflightDisplayedRoot, scanRoot) ? _extensionPreflightDisplayedSnapshot : null;",
-        "var registry = new ExtensionCandidateRegistry( new ExtensionPackageReader(scanRoot, CreateExtensionManifestValidator()), previous);",
+        "var trace = CreateExtensionTraceSink(); var registry = new ExtensionCandidateRegistry( new ExtensionPackageReader(scanRoot, CreateExtensionManifestValidator(), trace), previous);",
         "return registry.Scan(scanToken);",
     ):
         if token not in scan:

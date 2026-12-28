@@ -157,7 +157,9 @@ class ModularObservationWiring(unittest.TestCase):
         self.assertLess(success, write.index("ownership.Session = this;"))
         self.assertLess(write.index("ownership.CommandId = commandId ?? string.Empty;"),
                         write.index("transportWritten = true;"))
-        self.assertIn("catch { if (!confirmed) throw; ownership.Session = this; "
+        self.assertIn("catch { if (FailureLog.HandledRouteTraceEnabled) "
+                      'FailureLog.Write("catch-route.forwarded.rdp-channel-session.try-write-command.f91a8f80", handledRoute: true); '
+                      "if (!confirmed) throw; ownership.Session = this; "
                       "ownership.CommandId = commandId ?? string.Empty; throw; }", write)
 
     def test_only_the_registered_owner_may_reset_gateway_status(self):

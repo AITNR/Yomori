@@ -19,13 +19,13 @@ internal sealed record ExtensionCandidateReport(string PackageDirectory, Extensi
 internal sealed record ExtensionDiscoveryResult(ImmutableArray<ExtensionCandidateReport> Candidates, string? Failure);
 
 /// <summary>宿主提供专用本地根目录。显式调用时只读发现和预检数据包，不写入启用记录或加载代码。</summary>
-internal sealed class ExtensionPackageReader(string extensionRoot, ExtensionManifestValidator validator)
+internal sealed class ExtensionPackageReader(string extensionRoot, ExtensionManifestValidator validator, ExtensionTraceSink? trace = null)
 {
     internal ExtensionDiscoveryResult Discover(CancellationToken scanToken = default)
     {
         try
         {
-            using var root = ExtensionFileSystemRoot.Open(extensionRoot, scanToken);
+            using var root = ExtensionFileSystemRoot.Open(extensionRoot, scanToken, trace);
             var candidates = ImmutableArray.CreateBuilder<ExtensionCandidateReport>();
             foreach (var folder in root.EnumerateDirectories())
             {
@@ -41,6 +41,8 @@ internal sealed class ExtensionPackageReader(string extensionRoot, ExtensionMani
         catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException
             or ArgumentException or NotSupportedException or System.Security.SecurityException)
         {
+            if (trace is not null)
+                trace.Report(ExtensionTraceStage.Discover);
             return new([], Describe(error));
         }
     }
@@ -58,9 +60,9 @@ internal sealed class ExtensionPackageReader(string extensionRoot, ExtensionMani
 
         try
         {
-            using var root = ExtensionFileSystemRoot.Open(extensionRoot);
+            using var root = ExtensionFileSystemRoot.Open(extensionRoot, trace: trace);
             using var directory = root.OpenDirectory(folder);
-            var manifest = validator.ReadDataPack(directory.ReadFile(ManifestName, MaxManifestBytes));
+            var manifest = validator.ReadDataPack(directory.ReadFile(ManifestName, MaxManifestBytes), trace: trace);
             if (manifest.Id != expectedId) return Reject("清单 ID 与目标扩展 ID 不一致。");
 
             var resources = ImmutableDictionary.CreateBuilder<string, ExtensionResource>(StringComparer.OrdinalIgnoreCase);
@@ -69,7 +71,7 @@ internal sealed class ExtensionPackageReader(string extensionRoot, ExtensionMani
             {
                 var bytes = directory.ReadFile(path, Math.Min(MaxResourceBytes, remaining));
                 remaining -= bytes.Length;
-                resources.Add(path, ExtensionManifestValidator.ReadResource(manifest, bytes));
+                resources.Add(path, ExtensionManifestValidator.ReadResource(manifest, bytes, trace));
             }
 
             return new(new EnabledExtension(folder, manifest, resources.ToImmutable()), null);
@@ -77,6 +79,8 @@ internal sealed class ExtensionPackageReader(string extensionRoot, ExtensionMani
         catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException
             or ArgumentException or NotSupportedException or System.Security.SecurityException)
         {
+            if (trace is not null)
+                trace.Report(ExtensionTraceStage.Check);
             return Reject(error switch
             {
                 InvalidDataException => error.Message,
@@ -94,7 +98,7 @@ internal sealed class ExtensionPackageReader(string extensionRoot, ExtensionMani
         try
         {
             using var directory = root.OpenDirectory(folder);
-            var parsed = validator.ReadDataPackCandidate(directory.ReadFile(ManifestName, MaxManifestBytes));
+            var parsed = validator.ReadDataPackCandidate(directory.ReadFile(ManifestName, MaxManifestBytes), trace);
             stableId = parsed.StableId;
             if (parsed.Manifest is null)
                 return new(folder, null, null, parsed.Failure ?? "候选扩展未通过校验。", stableId);
@@ -105,13 +109,15 @@ internal sealed class ExtensionPackageReader(string extensionRoot, ExtensionMani
             {
                 var bytes = directory.ReadFile(path, Math.Min(MaxResourceBytes, remaining));
                 remaining -= bytes.Length;
-                resources.Add(path, ExtensionManifestValidator.ReadResource(manifest, bytes));
+                resources.Add(path, ExtensionManifestValidator.ReadResource(manifest, bytes, trace));
             }
             return new(folder, manifest, new EnabledExtension(folder, manifest, resources.ToImmutable()), null, stableId);
         }
         catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException
             or ArgumentException or NotSupportedException or System.Security.SecurityException)
         {
+            if (trace is not null)
+                trace.Report(ExtensionTraceStage.ReadCandidate);
             return new(folder, manifest, null, Describe(error), stableId ?? manifest?.Id);
         }
     }

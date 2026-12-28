@@ -62,6 +62,8 @@ internal static class CalendarChannelPreparation
         }
         catch (Exception error)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.calendar-channel-preparation.with-gate.9380e81a", handledRoute: true);
             reportFailure(error);
             return "连接准备失败或超时";
         }

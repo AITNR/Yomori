@@ -74,7 +74,20 @@ internal sealed class RawLogArchive
                 File.ResolveLinkTarget(path, returnFinalTarget: true) is { } target)
                 return IsManagedName(target.Name);
         }
-        catch (Exception) { /* Existing discovery owns ordinary IO failure reporting. */ }
+        catch (FileNotFoundException)
+        {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.raw-log-archive.journal-file-gone.e979429c", handledRoute: true);
+        }
+        catch (DirectoryNotFoundException)
+        {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.raw-log-archive.journal-directory-gone.2d0eec44", handledRoute: true);
+        }
+        catch (Exception)
+        {
+            FailureLog.Write("raw-log-archive.journal-path-probe", level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+        }
         return false;
     }
 
@@ -400,7 +413,12 @@ internal sealed class LocalRawWorker : IDisposable
                     {
                         capture.Poll();
                         try { await Task.Delay(250, token).ConfigureAwait(false); }
-                        catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
+                        catch (OperationCanceledException) when (token.IsCancellationRequested)
+                        {
+                            if (FailureLog.HandledRouteTraceEnabled)
+                                FailureLog.Write("catch-route.normal.raw-log-archive.worker-cancelled.1e8fcb89", handledRoute: true);
+                            break;
+                        }
                     }
                 }
                 catch (Exception)
@@ -413,6 +431,8 @@ internal sealed class LocalRawWorker : IDisposable
         }
         catch
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.raw-log-archive.worker-start.40579940", handledRoute: true);
             pump?.Close("local_worker_start_failed");
             Interlocked.Decrement(ref _active);
             _stop.Dispose();
@@ -424,7 +444,11 @@ internal sealed class LocalRawWorker : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         try { _stop.Cancel(); }
-        catch (ObjectDisposedException) { }
+        catch (ObjectDisposedException)
+        {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.raw-log-archive.worker-already-disposed.438e82c9", handledRoute: true);
+        }
         finally { _pump.RequestCloseAfterGrace(); }
         // Cancellation is only a signal. The archive worker owns final drain/handles and
         // can report partial asynchronously even if task settlement has completed.
@@ -483,6 +507,8 @@ internal sealed class LocalRawCapture : IDisposable
         }
         catch
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.raw-log-archive.capture-start.a7cb5265", handledRoute: true);
             Abort("local_start_failed");
             throw;
         }
@@ -530,9 +556,23 @@ internal sealed class LocalRawCapture : IDisposable
                 }
             }
         }
-        catch (FileNotFoundException) { _partial |= _files.Count > 0; }
-        catch (DirectoryNotFoundException) { _partial |= _files.Count > 0; }
-        catch (Exception) { _partial = true; }
+        catch (FileNotFoundException)
+        {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.raw-log-archive.candidate-file-gone.4694ee72", handledRoute: true);
+            _partial |= _files.Count > 0;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.raw-log-archive.candidate-directory-gone.28b1051b", handledRoute: true);
+            _partial |= _files.Count > 0;
+        }
+        catch (Exception)
+        {
+            FailureLog.Write("raw-log-archive.candidate-enumeration", correlation: _pump.Command, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            _partial = true;
+        }
         return paths.ToList();
     }
 
@@ -594,7 +634,23 @@ internal sealed class LocalRawCapture : IDisposable
                 Emit("file_begin", cursor.File, offset, filename);
                 if (verified && !_pump.IsClosed) verifiedBaseline.Add(path);
             }
-            catch (Exception) { _partial = true; }
+            catch (FileNotFoundException)
+            {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.raw-log-archive.discover-file-gone.1addc8cb", handledRoute: true);
+                _partial = true;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.raw-log-archive.discover-directory-gone.c2babaf6", handledRoute: true);
+                _partial = true;
+            }
+            catch (Exception)
+            {
+                FailureLog.Write("raw-log-archive.source-discover", correlation: _pump.Command, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+                _partial = true;
+            }
             finally { if (handle is not null) CloseHandle(handle); }
         }
         // A path that appeared in enumeration but was not successfully opened, validated
@@ -611,6 +667,7 @@ internal sealed class LocalRawCapture : IDisposable
         try { return PollCore(); }
         catch (Exception)
         {
+            FailureLog.Write("raw-log-archive.source-poll-aborted", correlation: _pump.Command, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             Abort("local_poll_failed");
             return false;
         }
@@ -664,7 +721,26 @@ internal sealed class LocalRawCapture : IDisposable
                     CloseHandle(file.Handle);
                 }
             }
-            catch (Exception) { remaining = true; _partial = true; }
+            catch (FileNotFoundException)
+            {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.raw-log-archive.poll-file-gone.bb469c5c", handledRoute: true);
+                remaining = true;
+                _partial = true;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.raw-log-archive.poll-directory-gone.ddbe41fe", handledRoute: true);
+                remaining = true;
+                _partial = true;
+            }
+            catch (Exception)
+            {
+                FailureLog.Write("raw-log-archive.source-read", correlation: _pump.Command, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+                remaining = true;
+                _partial = true;
+            }
         }
         return remaining && _written < ByteLimit;
     }
@@ -680,7 +756,11 @@ internal sealed class LocalRawCapture : IDisposable
         {
             foreach (var file in _files) Emit("file_end", file.File, file.Offset, complete: false);
         }
-        catch (Exception) { _partial = true; }
+        catch (Exception)
+        {
+            FailureLog.Write("raw-log-archive.file-end-emission", correlation: _pump.Command, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            _partial = true;
+        }
         finally
         {
             _disposed = true;
@@ -689,7 +769,11 @@ internal sealed class LocalRawCapture : IDisposable
                 CloseHandles();
                 Emit("tail_end", complete: false);
             }
-            catch (Exception) { _partial = true; }
+            catch (Exception)
+            {
+                FailureLog.Write("raw-log-archive.tail-end-emission", correlation: _pump.Command, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+                _partial = true;
+            }
             finally { _pump.Close("local_observed_before_stop"); }
         }
     }
@@ -705,7 +789,11 @@ internal sealed class LocalRawCapture : IDisposable
     private void CloseHandle(FileStream handle)
     {
         try { handle.Dispose(); }
-        catch (Exception) { _partial = true; }
+        catch (Exception)
+        {
+            FailureLog.Write("raw-log-archive.source-handle-close", correlation: _pump.Command, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            _partial = true;
+        }
     }
 
     private void CloseHandles()

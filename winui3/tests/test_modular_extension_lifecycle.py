@@ -260,7 +260,7 @@ def extension_file_system_issues(code):
         "validated = Validate(childHandle, directory: true, validated.FullPath, rootFullPath: null, "
         "volumeRootHandle: volumeRootHandle);",
         "if (isExtensionRoot) extensionRootHandle = childHandle;",
-        "return new(handles, volumeRootHandle, extensionRootHandle, validated, scanToken);",
+        "return new(handles, volumeRootHandle, extensionRootHandle, validated, scanToken, trace);",
         "for (var index = handles.Count - 1; index >= 0; index--) handles[index].Dispose();",
     )
     if open_root:
@@ -380,9 +380,9 @@ class ExtensionLifecycleTests(unittest.TestCase):
             "if (candidates.Count != 1) return Reject(",
             "var folder = candidates[0];",
             "if (!ExtensionPaths.IsSegment(folder)) return Reject(",
-            "using var root = ExtensionFileSystemRoot.Open(extensionRoot);",
+            "using var root = ExtensionFileSystemRoot.Open(extensionRoot, trace: trace);",
             "using var directory = root.OpenDirectory(folder);",
-            "var manifest = validator.ReadDataPack(directory.ReadFile(ManifestName, MaxManifestBytes));",
+            "var manifest = validator.ReadDataPack(directory.ReadFile(ManifestName, MaxManifestBytes), trace: trace);",
             "if (manifest.Id != expectedId) return Reject(",
             "foreach (var path in manifest.Resources)",
         )
@@ -400,14 +400,14 @@ class ExtensionLifecycleTests(unittest.TestCase):
         self.assertIn("ImmutableArray<string> Aliases, ImmutableDictionary<string, string> Fields", CONTRACT)
         self.assert_ordered(
             check,
-            "using var root = ExtensionFileSystemRoot.Open(extensionRoot);",
+            "using var root = ExtensionFileSystemRoot.Open(extensionRoot, trace: trace);",
             "using var directory = root.OpenDirectory(folder);",
-            "var manifest = validator.ReadDataPack(directory.ReadFile(ManifestName, MaxManifestBytes));",
+            "var manifest = validator.ReadDataPack(directory.ReadFile(ManifestName, MaxManifestBytes), trace: trace);",
             "var remaining = MaxTotalResourceBytes;",
             "foreach (var path in manifest.Resources) {",
             "var bytes = directory.ReadFile(path, Math.Min(MaxResourceBytes, remaining));",
             "remaining -= bytes.Length;",
-            "resources.Add(path, ExtensionManifestValidator.ReadResource(manifest, bytes)); }",
+            "resources.Add(path, ExtensionManifestValidator.ReadResource(manifest, bytes, trace)); }",
             "return new(new EnabledExtension(folder, manifest, resources.ToImmutable()), null);",
             "catch (Exception error) when (error is InvalidDataException or IOException "
             "or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)",
@@ -493,7 +493,7 @@ class ExtensionLifecycleTests(unittest.TestCase):
             "validated = Validate(childHandle, directory: true, validated.FullPath, rootFullPath: null, "
             "volumeRootHandle: volumeRootHandle);",
             "if (isExtensionRoot) extensionRootHandle = childHandle;",
-            "return new(handles, volumeRootHandle, extensionRootHandle, validated, scanToken);",
+            "return new(handles, volumeRootHandle, extensionRootHandle, validated, scanToken, trace);",
             "for (var index = handles.Count - 1; index >= 0; index--) handles[index].Dispose();",
         )
         self.assertEqual(open_root.count("OpenHandle("), 2)
@@ -782,8 +782,8 @@ class ExtensionLifecycleTests(unittest.TestCase):
         )
         reject(
             "volume-root-passed-as-extension-root",
-            "return new(handles, volumeRootHandle, extensionRootHandle, validated, scanToken);",
-            "return new(handles, volumeRootHandle, volumeRootHandle, validated, scanToken);",
+            "return new(handles, volumeRootHandle, extensionRootHandle, validated, scanToken, trace);",
+            "return new(handles, volumeRootHandle, volumeRootHandle, validated, scanToken, trace);",
         )
         reject(
             "drive-root-root-validation",
@@ -876,7 +876,7 @@ class ExtensionLifecycleTests(unittest.TestCase):
         discover = method(READER, "ExtensionDiscoveryResult Discover")
         self.assert_ordered(
             discover,
-            "using var root = ExtensionFileSystemRoot.Open(extensionRoot, scanToken);",
+            "using var root = ExtensionFileSystemRoot.Open(extensionRoot, scanToken, trace);",
             "var candidates = ImmutableArray.CreateBuilder<ExtensionCandidateReport>();",
             "foreach (var folder in root.EnumerateDirectories())",
             "if (string.IsNullOrEmpty(folder)) continue;",
@@ -896,7 +896,7 @@ class ExtensionLifecycleTests(unittest.TestCase):
         self.assert_ordered(
             read,
             "using var directory = root.OpenDirectory(folder);",
-            "var parsed = validator.ReadDataPackCandidate(directory.ReadFile(ManifestName, MaxManifestBytes));",
+            "var parsed = validator.ReadDataPackCandidate(directory.ReadFile(ManifestName, MaxManifestBytes), trace);",
             "stableId = parsed.StableId;",
             "if (parsed.Manifest is null)",
             'return new(folder, null, null, parsed.Failure ?? "候选扩展未通过校验。", stableId);',
@@ -904,7 +904,7 @@ class ExtensionLifecycleTests(unittest.TestCase):
             "foreach (var path in manifest.Resources) {",
             "var bytes = directory.ReadFile(path, Math.Min(MaxResourceBytes, remaining));",
             "remaining -= bytes.Length;",
-            "resources.Add(path, ExtensionManifestValidator.ReadResource(manifest, bytes));",
+            "resources.Add(path, ExtensionManifestValidator.ReadResource(manifest, bytes, trace));",
             "return new(folder, manifest, new EnabledExtension(folder, manifest, resources.ToImmutable()), null, stableId);",
             "catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException",
             "return new(folder, manifest, null, Describe(error), stableId ?? manifest?.Id);",
@@ -1045,7 +1045,7 @@ class ExtensionLifecycleTests(unittest.TestCase):
         self.assert_ordered(
             parse,
             'Require(root.ValueKind == JsonValueKind.Object, "扩展清单必须是对象。");',
-            "CaptureIdentifier(root, captureId);",
+            "CaptureIdentifier(root, captureId, trace);",
             'var fields = new HashSet<string>(StringComparer.Ordinal);',
             "foreach (var property in root.EnumerateObject())",
             'Require(Text(root, "kind") == "data-pack",',
@@ -1071,7 +1071,7 @@ class ExtensionLifecycleTests(unittest.TestCase):
             'if (property.Name != "id") continue;',
             "if (stableId is not null || property.Value.ValueKind != JsonValueKind.String) return;",
             "stableId = property.Value.GetString();",
-            "catch (InvalidOperationException) { return; }",
+            "catch (InvalidOperationException) { if (trace is not null) trace.Report(ExtensionTraceStage.CaptureIdentifier); return; }",
         )
         candidate = method(VALIDATOR, "ExtensionDataPackRead ReadDataPackCandidate")
         self.assert_ordered(
@@ -1167,7 +1167,7 @@ class ExtensionLifecycleTests(unittest.TestCase):
         self.assertNotEqual(aliased, capture)
         self.assertTrue(capture_identifier_issues(aliased))
 
-        catch_block = "catch (InvalidOperationException) { return; }"
+        catch_block = "catch (InvalidOperationException) { if (trace is not null) trace.Report(ExtensionTraceStage.CaptureIdentifier); return; }"
         assignment = "stableId = property.Value.GetString();"
         callback_variants = {
             "catch-callback": capture.replace(
@@ -1269,7 +1269,7 @@ class ExtensionLifecycleTests(unittest.TestCase):
             parse,
             "Require(utf8.Length is > 0 and <= MaxManifestBytes,",
             'Require(root.ValueKind == JsonValueKind.Object, "扩展清单必须是对象。");',
-            "CaptureIdentifier(root, captureId);",
+            "CaptureIdentifier(root, captureId, trace);",
             'Require(Text(root, "kind") == "data-pack",',
             'var manifest = new ExtensionManifest(ExtensionKind.DataPack, Text(root, "id"),',
             'ReadVersion(root, "packageVersion"), contractMajor, ReadVersion(root, "minimumHostVersion"),',
