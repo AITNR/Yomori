@@ -743,6 +743,30 @@ class ChannelLifecycleChecks(unittest.TestCase):
             with self.subTest(mutation=label), self.assertRaises(AssertionError):
                 self.assert_creation_cleanup_contract(mutated)
 
+    def test_remove_channel_only_commits_after_a_current_choice(self):
+        vm = source("MainViewModel")
+        body = block(vm, "Task RemoveChannelAsync(")
+        before_prompt, prompt, _ = body.partition("await PromptReassignAsync(")
+        self.assertTrue(prompt)
+        self.assertNotRegex(before_prompt, r"Tasks\.Remove\(|\.ChannelId\s*=|SaveConfig\(|DisposeMstscaxSurface\(")
+        self.ordered(body, "ChannelRemovalPlan.Prepare(", "await PromptReassignAsync(plan.Prompt)",
+                     "plan.TryApplyTasks(", "TaskListRevision", "IsRunning || IsRdpBusy || _applyingConfig",
+                     "if (result == ChannelRemovalResult.Cancelled) return;",
+                     "if (result != ChannelRemovalResult.Applied)", "return;",
+                     "Config.Rdp.Channels.Remove(channel);", "_channelMstsc.Remove(",
+                     "DisposeMstscaxSurface(", "SaveConfig();", "ReloadChannels();")
+        self.assertNotIn("await ", body[body.index("Config.Rdp.Channels.Remove(channel);"):])
+        dialog = block(vm, "Task<string?> PromptReassignAsync(")
+        self.assertNotIn("TaskScopePlanner.LocalScopeId", dialog)
+        self.assertNotIn("ChannelScopes", dialog)
+
+    def test_channel_removal_behavior_checks_are_linked(self):
+        runner = APP.parents[1] / "tests" / "RunnerMemoryChecks"
+        project = (runner / "RunnerMemoryChecks.csproj").read_text(encoding="utf-8-sig").replace("\\", "/")
+        self.assertIn('Include="ChannelRemovalChecks.cs"', project)
+        self.assertIn("Application/Editing/ChannelRemovalPlan.cs", project)
+        self.assertIn("ChannelRemovalChecks.Run", (runner / "Program.cs").read_text(encoding="utf-8-sig"))
+
     def test_reload_retires_only_bindings_that_no_longer_match(self):
         manager = session_lifecycle_source()
         vm = source("MainViewModel")

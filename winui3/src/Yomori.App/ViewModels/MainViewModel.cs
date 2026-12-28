@@ -4416,45 +4416,23 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             return;
         }
 
-        var affected = TaskScopePlanner.TasksForScope(Tasks, channel.Id);
-
-        // 收尾任务随通道一起消失：它表达的是"这条通道跑完做什么"，改派到别的通道会让目标
-        // 通道多出第二条收尾（破坏"每通道恰好一条"）。先摘掉，再问其余任务的归属。
-        var removedFinish = affected.Where(t => t is not null && TaskTypeResolver.IsFinish(t)).ToList();
-        foreach (var finish in removedFinish)
+        var plan = ChannelRemovalPlan.Prepare(channel, Tasks, Config.Rdp.Channels, TaskListRevision);
+        if (plan is null)
         {
-            Tasks.Remove(finish);
+            await DialogHelper.ShowMessageAsync("提示", "通道已变化，请重新选择后再删除。");
+            return;
         }
 
-        if (removedFinish.Count > 0)
+        var affectedCount = plan.Prompt.TaskNames.Count;
+        var reassignTo = affectedCount == 0 ? TaskScopePlanner.LocalScopeId : await PromptReassignAsync(plan.Prompt);
+        if (!_dispatcher.HasThreadAccess) throw new InvalidOperationException("删除通道必须在配置线程完成。");
+        var result = plan.TryApplyTasks(reassignTo, Tasks, Config.Rdp.Channels, TaskListRevision,
+            IsRunning || IsRdpBusy || _applyingConfig);
+        if (result == ChannelRemovalResult.Cancelled) return;
+        if (result != ChannelRemovalResult.Applied)
         {
-            affected = affected.Where(t => t is not null && !TaskTypeResolver.IsFinish(t)).ToList();
-        }
-
-        // 有任务指向它就先问清归属 —— 删完不管，那些任务会变成"未知通道"被静默跳过，
-        // 而且在任务页里还找不到它们（计划书 D5/D6）。
-        var reassignTo = TaskScopePlanner.LocalScopeId;
-        if (affected.Count > 0)
-        {
-            var picked = await PromptReassignAsync(channel, affected);
-            if (picked is null)
-            {
-                return;   // 取消删除
-            }
-
-            reassignTo = picked;
-
-            if (!string.Equals(picked, TaskScopePlanner.KeepOrphan, StringComparison.Ordinal))
-            {
-                foreach (var task in affected)
-                {
-                    task.ChannelId = TaskScopePlanner.NormalizeId(picked);
-                }
-
-                // 目标 scope 原本可能是空的（没有收尾行）—— 现在它有任务了，补上那条
-                TaskScopePlanner.EnsureFinishTask(Tasks, reassignTo, Config.Rdp.Channels);
-                TaskScopePlanner.NormalizeOrdersByChannel(Tasks, Config.Rdp.Channels);
-            }
+            await DialogHelper.ShowMessageAsync("未删除通道", "通道、任务或运行状态已变化，请重新确认后再删除。");
+            return;
         }
 
         Config.Rdp.Channels.Remove(channel);
@@ -4463,11 +4441,11 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         SaveConfig();
         ReloadChannels();
 
-        var tail = affected.Count == 0
+        var tail = affectedCount == 0
             ? string.Empty
             : string.Equals(reassignTo, TaskScopePlanner.KeepOrphan, StringComparison.Ordinal)
-                ? $"，{affected.Count} 个任务仍指向它（会显示为「未知通道」，本轮不执行）"
-                : $"，{affected.Count} 个任务已改派到「{DescribeScope(reassignTo)}」";
+                ? $"，{affectedCount} 个任务仍指向它（会显示为「未知通道」，本轮不执行）"
+                : $"，{affectedCount} 个任务已改派到「{DescribeScope(reassignTo!)}」";
         AppendLog($"[会话通道] 已删除通道「{channel.DisplayName}」{tail}。");
     }
 
@@ -4487,48 +4465,27 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     /// 删除通道时问"里面的任务交给谁"。
     /// 返回目标 scope id（空串 = 本地执行）或 <see cref="TaskScopePlanner.KeepOrphan"/>；**null = 取消删除**。
     /// </summary>
-    private async Task<string?> PromptReassignAsync(RdpChannel channel, IReadOnlyList<TaskConfig> affected)
+    private static async Task<string?> PromptReassignAsync(ChannelRemovalPrompt prompt)
     {
-        if (App.MainWindow?.Content.XamlRoot is null)
-        {
-            // 没有窗口（例如冒烟/无人值守）时按推荐默认值走：移回本地执行
-            return TaskScopePlanner.LocalScopeId;
-        }
+        var root = App.MainWindow?.Content.XamlRoot;
+        if (root is null) return null;
 
-        var names = string.Join("、", affected.Take(5).Select(t => t.DisplayName));
-        if (affected.Count > 5)
-        {
-            names += $" 等 {affected.Count} 个";
-        }
+        var names = string.Join("、", prompt.TaskNames.Take(5));
+        if (prompt.TaskNames.Count > 5) names += $" 等 {prompt.TaskNames.Count} 个";
 
         var box = new ComboBox
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
             MinWidth = 280,
-            DisplayMemberPath = "Value",
-            SelectedValuePath = "Key",
         };
 
-        box.Items.Add(new KeyValuePair<string, string>(TaskScopePlanner.LocalScopeId, "本地执行（当前会话）"));
-
-        foreach (var scope in ChannelScopes)
-        {
-            // 排除正要删的那条，以及"未知通道"组（改派过去等于没解决）
-            if (scope.IsMissing || string.Equals(scope.Id, channel.Id, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            box.Items.Add(new KeyValuePair<string, string>(scope.Id, scope.Name));
-        }
-
-        box.Items.Add(new KeyValuePair<string, string>(TaskScopePlanner.KeepOrphan, "保持未知（这些任务本轮不执行）"));
+        foreach (var target in prompt.Targets) box.Items.Add(target.Value);
         box.SelectedIndex = 0;
 
         var panel = new StackPanel { Spacing = 8 };
         panel.Children.Add(new TextBlock
         {
-            Text = $"通道「{channel.DisplayName}」下有 {affected.Count} 个任务：{names}",
+            Text = $"通道「{prompt.ChannelName}」下有 {prompt.TaskNames.Count} 个任务：{names}",
             TextWrapping = TextWrapping.Wrap,
         });
         panel.Children.Add(new TextBlock
@@ -4546,12 +4503,13 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             PrimaryButtonText = "确定",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Primary,
-            XamlRoot = App.MainWindow.Content.XamlRoot,
+            XamlRoot = root,
         };
 
         var result = await DialogHelper.ShowAsync(dialog);
-        return result == ContentDialogResult.Primary
-            ? box.SelectedValue as string ?? TaskScopePlanner.LocalScopeId
+        var index = box.SelectedIndex;
+        return result == ContentDialogResult.Primary && index >= 0 && index < prompt.Targets.Count
+            ? prompt.Targets[index].Key
             : null;
     }
 

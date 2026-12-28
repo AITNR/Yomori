@@ -138,6 +138,7 @@ var tests = new (string Name, Func<Task> Run)[]
         TaskMoveChecks.Run();
         return Task.CompletedTask;
     }),
+    ("Channel removal preserves cancelled queues and rejects stale decisions", ChannelRemovalChecks.Run),
     ("OneDragon binds and updates the installed launcher family and runs source checkouts", OneDragonInstallationChecks.Run),
     ("GPU log panel preserves order, archive and explicit early end", TestTaskLogPanel),
     ("Projection and failed asynchronous analysis preserve archives and diagnostic evidence", TestLogProjectionFailures),
