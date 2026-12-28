@@ -17,6 +17,7 @@ internal static class DispatchObservationChecks
         {
             CheckOwnership();
             CheckSharedGatewayReplacement();
+            CheckConditionalWrites();
             CheckPostTransportWriteFailure();
             CheckTransportCallbackFailureOrdering();
             CheckOwnershipConcurrency();
@@ -88,8 +89,43 @@ internal static class DispatchObservationChecks
         Check(batch.IsPending(session) && batch.Results.Count == 0, "Changing the live command cannot rebind or settle an existing attempt.");
     }
 
+    private sealed class ConditionalGateway : SharedGateway, IConditionalCommandWriter
+    {
+        public string? CurrentGeneration { get; set; } = "active";
+        public int Attempts;
+        public bool Reconnected;
+        public bool TryWriteAtGeneration(RdpCommand command, string generation, Action confirmed)
+        {
+            Attempts++;
+            if (Reconnected || CurrentGeneration != generation) return false;
+            return WriteCommand(command, confirmed);
+        }
+    }
+
+    private static void CheckConditionalWrites()
+    {
+        var plain = new SharedGateway();
+        var command = new RdpCommand { Id = "conditional" };
+        var callbacks = 0;
+        void Confirm() => callbacks++;
+        Check(!plain.WriteConditionalCommand(command, "active", Confirm) && plain.Writes.Count == 0,
+            "a gateway without conditional support cannot fall back to ordinary writes");
+        var gateway = new ConditionalGateway();
+        Check(!gateway.WriteConditionalCommand(command, "old", Confirm) && gateway.Attempts == 0,
+            "reject stale generations before reaching the transport");
+        gateway.Reconnected = true;
+        Check(!gateway.WriteConditionalCommand(command, "active", Confirm) && gateway.Attempts == 1
+            && gateway.Writes.Count == 0 && callbacks == 0, "a late reconnect cannot trigger a fallback");
+        gateway.Reconnected = false;
+        var session = new RdpChannelSession(new RdpChannel { Id = "a" }, gateway);
+        Check(!session.TryWriteCommand(command.Id, cb => gateway.WriteConditionalCommand(command, "active", cb),
+            out var written, () => false) && !written && gateway.Attempts == 1, "ownership checked before transport");
+        Check(gateway.WriteConditionalCommand(command, "active", Confirm) && gateway.Attempts == 2
+            && callbacks == 1 && gateway.Writes.Count == 1, "one transport callback per confirmed write");
+    }
+
     // Replay raw inputs, including foreign rows. Only the production session and batch decide ownership.
-    private sealed class SharedGateway : IRdpChannelGateway
+    private class SharedGateway : IRdpChannelGateway
     {
         public string LastError => string.Empty;
         public string CommandPath => string.Empty;

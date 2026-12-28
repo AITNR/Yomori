@@ -22,7 +22,7 @@ using Yomori.Models;
 
 namespace Yomori.Services;
 
-public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
+public sealed class AgentSessionGateway : IRdpChannelGateway, IConditionalCommandWriter, ITaskStallProbe, IDisposable
 {
     private readonly AgentSessionServer _server;
     private readonly string _endpoint;
@@ -127,8 +127,9 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
 
     public bool WriteCommand(RdpCommand command) => WriteCommandCore(command, null, null);
     public bool WriteCommand(RdpCommand command, Action onTransportWritten) => WriteCommandCore(command, null, onTransportWritten);
-    internal bool WriteConditionalCommand(RdpCommand command, string generation) => WriteCommandCore(command, generation, null);
-    internal bool WriteConditionalCommand(RdpCommand command, string generation, Action onTransportWritten) =>
+    string? IConditionalCommandWriter.CurrentGeneration => _server.CurrentGeneration;
+    Task<bool> ITaskStallProbe.ProbeTaskStallAsync(string generation) => _server.ProbeTaskStallAsync(generation);
+    bool IConditionalCommandWriter.TryWriteAtGeneration(RdpCommand command, string generation, Action onTransportWritten) =>
         WriteCommandCore(command, generation, onTransportWritten);
 
     private bool WriteCommandCore(RdpCommand command, string? generation, Action? onTransportWritten)

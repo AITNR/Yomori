@@ -68,3 +68,25 @@ public interface IRdpChannelGateway
     /// </summary>
     AckFrame? TryReadAck(string commandId) => null;
 }
+
+// Optional: a generation is an opaque connection identity, not an online flag.
+internal interface IConditionalCommandWriter
+{
+    string? CurrentGeneration { get; }
+    // The adapter must also compare the generation at the transport boundary.
+    bool TryWriteAtGeneration(RdpCommand command, string generation, Action onTransportWritten);
+}
+
+internal interface ITaskStallProbe
+{
+    System.Threading.Tasks.Task<bool> ProbeTaskStallAsync(string generation);
+}
+
+internal static class ConditionalCommandWrite
+{
+    internal static bool WriteConditionalCommand(this IRdpChannelGateway gateway, RdpCommand command,
+        string generation, Action onTransportWritten) =>
+        !string.IsNullOrEmpty(generation) && gateway is IConditionalCommandWriter writer &&
+        string.Equals(writer.CurrentGeneration, generation, StringComparison.Ordinal) &&
+        writer.TryWriteAtGeneration(command, generation, onTransportWritten);
+}

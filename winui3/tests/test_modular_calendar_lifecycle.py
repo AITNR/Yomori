@@ -1358,10 +1358,14 @@ class CalendarLifecycleTests(unittest.TestCase):
 
     def test_ambiguous_send_and_unknown_ack_do_not_clear_may_have_sent(self):
         core = flow(self.host, "RunChannelCoreAsync",
+                    "var conditionalWriter = gateway as IConditionalCommandWriter;",
+                    "var calendarGeneration = calendar is not null ? conditionalWriter?.CurrentGeneration : null;",
+                    "if (calendar is not null && calendarGeneration is null)",
+                    "await probe.ProbeTaskStallAsync(g)",
                     "calendar.MayHaveSent = true;", "var sent = RunHostActions.AttemptCommandWrite(",
                     "() => session.TryWriteCommand(command.Id, onTransportWritten =>",
                     "(calendarGeneration ?? stallGeneration) is { } dispatchGeneration",
-                    "WriteConditionalCommand(command, dispatchGeneration, onTransportWritten)",
+                    "gateway.WriteConditionalCommand(command, dispatchGeneration, onTransportWritten)",
                     "receipt => ObserveDispatchFact(session, DispatchFactKind.WriteFailed",
                     "if (!RunHostActions.ShouldAwaitCommandReceipt(sent, transportWritten)) { await RunOnUiThreadAsync(() => { "
                     "if (calendar is not null && _runBatch.IsPending(session) && "

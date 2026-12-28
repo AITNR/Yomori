@@ -8596,8 +8596,8 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             return;
         }
 
-        var calendarGeneration = calendar is not null && gateway is AgentSessionGateway calendarGateway
-            ? calendarGateway.Server.CurrentGeneration : null;
+        var conditionalWriter = gateway as IConditionalCommandWriter;
+        var calendarGeneration = calendar is not null ? conditionalWriter?.CurrentGeneration : null;
         if (calendar is not null && calendarGeneration is null)
         {
             await FinishStartupOnUiAsync(session, "未获得有效代理会话", commandId, commandId: commandId);
@@ -8625,8 +8625,8 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         string? stallGeneration = null;
         if (guards.Count > 0)
         {
-            if (gateway is AgentSessionGateway sg && sg.Server.CurrentGeneration is { } g &&
-                (calendarGeneration is null || calendarGeneration == g) && await sg.Server.ProbeTaskStallAsync(g))
+            if (gateway is ITaskStallProbe probe && conditionalWriter?.CurrentGeneration is { } g &&
+                (calendarGeneration is null || calendarGeneration == g) && await probe.ProbeTaskStallAsync(g))
                 stallGeneration = g;
             else { guards.Clear(); AppendLog($"[通道：{tag}] 任务卡死检测本次仅提醒，请更新通道代理并重新连接。"); }
         }
@@ -8768,7 +8768,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             var sent = RunHostActions.AttemptCommandWrite(
                 () => session.TryWriteCommand(command.Id, onTransportWritten =>
                     (calendarGeneration ?? stallGeneration) is { } dispatchGeneration
-                        ? ((AgentSessionGateway)gateway).WriteConditionalCommand(command, dispatchGeneration, onTransportWritten)
+                        ? gateway.WriteConditionalCommand(command, dispatchGeneration, onTransportWritten)
                         : gateway.WriteCommand(command, onTransportWritten), out transportWritten, TransportStillOwned),
                 receipt => ObserveDispatchFact(session, DispatchFactKind.WriteFailed, mayHaveBeenWritten: true,
                     failureStage: transportWritten ? "gateway-post-transport-setup" :

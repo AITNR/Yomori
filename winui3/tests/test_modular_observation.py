@@ -102,8 +102,16 @@ class ModularObservationWiring(unittest.TestCase):
         self.assertEqual(write.count("gateway.WriteCommand("), 1)
         self.assertNotRegex(write, r"gateway\.WriteCommand\(command\)")
         self.assertIn("() => session.TryWriteCommand(command.Id, onTransportWritten =>", write)
-        self.assertIn("((AgentSessionGateway)gateway).WriteConditionalCommand("
-                      "command, dispatchGeneration, onTransportWritten)", write)
+        self.assertIn("gateway.WriteConditionalCommand(command, dispatchGeneration, onTransportWritten)", write)
+        self.assertNotIn("(AgentSessionGateway)gateway", write)
+        capability = source(WINUI / "src/Yomori.App/Services/IRdpChannelGateway.cs").split("class ConditionalCommandWrite", 1)[1]
+        self.assertIn("gateway is IConditionalCommandWriter writer", capability)
+        self.assertIn("string.Equals(writer.CurrentGeneration, generation, StringComparison.Ordinal)", capability)
+        self.assertEqual(capability.count("writer.TryWriteAtGeneration(command, generation, onTransportWritten)"), 1)
+        self.assertNotIn(".WriteCommand(", capability)
+        adapter = source(WINUI / "src/Yomori.App/Services/AgentSessionGateway.cs")
+        self.assertIn("WriteCommandCore(command, generation, onTransportWritten)", adapter)
+        self.assertIn("_server.SendCommand(frame, out error, generation)", adapter)
         self.assertIn("gateway.WriteCommand(command, onTransportWritten), out transportWritten, TransportStillOwned)", write)
         self.assertEqual(write.count("DispatchFactKind.WriteFailed"), 1)
         self.assertIn("receipt => ObserveDispatchFact(session, DispatchFactKind.WriteFailed, "
