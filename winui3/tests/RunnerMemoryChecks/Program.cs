@@ -140,6 +140,7 @@ var tests = new (string Name, Func<Task> Run)[]
     }),
     ("Channel removal preserves cancelled queues and rejects stale decisions", ChannelRemovalChecks.Run),
     ("MCP start resolves detached selections and admits only idle single-channel appends", McpTaskStartChecks.Run),
+    ("Surface leases isolate remounts, frame evidence and retired GPU cleanup", SurfaceMountChecks.Run),
     ("OneDragon binds and updates the installed launcher family and runs source checkouts", OneDragonInstallationChecks.Run),
     ("GPU log panel preserves order, archive and explicit early end", TestTaskLogPanel),
     ("Projection and failed asynchronous analysis preserve archives and diagnostic evidence", TestLogProjectionFailures),

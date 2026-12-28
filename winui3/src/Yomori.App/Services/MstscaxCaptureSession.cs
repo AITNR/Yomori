@@ -43,7 +43,8 @@ public sealed class MstscaxCaptureSession : IDisposable
     private readonly Action<string>? _log;
     private static long s_nextSessionInstance;
     private readonly SurfaceCoordinator _surfaceState = new();
-    private SurfaceMountToken _surfaceMount;
+    private readonly SurfaceMountLease _mountLease;
+    private SurfaceMountToken _surfaceMount => _mountLease.Current;
     private SurfaceMountToken _lastFailedMount;
     private long SessionInstance { get; } = Interlocked.Increment(ref s_nextSessionInstance);
     private IntPtr _sourceHwnd;
@@ -87,6 +88,7 @@ public sealed class MstscaxCaptureSession : IDisposable
     public MstscaxCaptureSession(string channelId, IMstscaxSurface surface, DispatcherQueue dispatcher,
         Action<string>? log)
     {
+        _mountLease = new SurfaceMountLease(_surfaceState);
         _channelId = channelId;
         _surface = surface;
         _sourceHwnd = surface.CaptureHwnd;
@@ -182,8 +184,7 @@ public sealed class MstscaxCaptureSession : IDisposable
         _panel = panel;
         _lastFault = null;
         Interlocked.Exchange(ref _frames, 0);
-        _surfaceState.Release(_surfaceMount);
-        _surfaceMount = _surfaceState.Mount(_channelId, SessionInstance, SurfaceIdentity.ForWindow(panel),
+        _mountLease.Mount(null, _channelId, SessionInstance, SurfaceIdentity.ForWindow(panel),
             SurfacePresentationMode.MstscaxCapture);
 
         var stage = "get-panel-interop";
@@ -846,8 +847,7 @@ public sealed class MstscaxCaptureSession : IDisposable
             _acquiredSinceSwapChain = 0;
             _captureRevision++;
         }
-        _surfaceState.Release(_surfaceMount);
-        _surfaceMount = default;
+        _mountLease.Retire(releasingMount);
         if (queueDrops != 0) Record("enqueue-present-ended", lastQueueError, observations: queueDrops, level: FailureLog.Level.Warning);
         var session = _session;
         _session = null;
@@ -904,7 +904,7 @@ public sealed class MstscaxCaptureSession : IDisposable
         released &= DisposeResource(_device, "dispose-device");
         _device = null;
         // Callback retirement is not evidence that native resources were disposed.
-        _surfaceState.CompleteGpuRelease(releasingMount, released);
+        _mountLease.CompleteGpuRelease(releasingMount, released);
     }
 
     private void ArmFirstFrameTimer()

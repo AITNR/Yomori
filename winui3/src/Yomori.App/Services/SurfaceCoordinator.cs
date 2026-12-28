@@ -9,7 +9,7 @@ namespace Yomori.Services;
 /// 在进程内只允许一个；全屏、弹窗、页面重建或另一个 RdpView 接管时，
 /// 旧令牌立即失效并主动解挂旧消费者，不能靠各自局部 Detach/挂起互相猜测。
 /// </summary>
-internal sealed class SurfaceCoordinator
+internal sealed class SurfaceCoordinator : ISurfaceMountLifetime
 {
     private readonly record struct ClientKey(
         string ChannelId,
@@ -53,7 +53,7 @@ internal sealed class SurfaceCoordinator
         get { lock (Gate) return _state; }
     }
 
-    internal SurfaceMountToken Mount(string channelId, long connectionInstance, string windowTarget,
+    public SurfaceMountToken Mount(string channelId, long connectionInstance, string windowTarget,
         SurfacePresentationMode mode, bool captureActive = false,
         Action<SurfaceMountToken>? superseded = null)
         => MountCore(null, channelId, connectionInstance, windowTarget, mode, captureActive, superseded);
@@ -62,7 +62,7 @@ internal sealed class SurfaceCoordinator
     /// 按真实连接对象协调挂载。同一个 RdpEmbeddedClient 的 RdpView 即使各自拥有
     /// SurfaceCoordinator 实例，也会竞争同一个活动槽位。
     /// </summary>
-    internal SurfaceMountToken Mount(object connectionOwner, string channelId, long connectionInstance,
+    public SurfaceMountToken Mount(object connectionOwner, string channelId, long connectionInstance,
         string windowTarget, SurfacePresentationMode mode, bool captureActive = false,
         Action<SurfaceMountToken>? superseded = null)
     {
@@ -130,7 +130,7 @@ internal sealed class SurfaceCoordinator
         return token;
     }
 
-    internal bool IsCurrent(SurfaceMountToken token)
+    public bool IsCurrent(SurfaceMountToken token)
     {
         lock (Gate) return MatchesLocked(token) && _active;
     }
@@ -291,7 +291,7 @@ internal sealed class SurfaceCoordinator
         }
     }
 
-    internal bool Release(SurfaceMountToken token)
+    public bool Release(SurfaceMountToken token)
     {
         lock (Gate)
         {
@@ -310,7 +310,7 @@ internal sealed class SurfaceCoordinator
     }
 
     // Completes a retired owner's explicit teardown, never a live or remounted surface.
-    internal bool CompleteGpuRelease(SurfaceMountToken token, bool released)
+    public bool CompleteGpuRelease(SurfaceMountToken token, bool released)
     {
         lock (Gate)
         {

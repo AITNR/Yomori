@@ -83,8 +83,7 @@ def first_frame_state_guard(texts=None):
         cs.require(signature in coordinator, f"Services/SurfaceCoordinator.cs: missing {signature}")
 
     expect(WGC, "Bind",
-           "_surfaceState.Release(_surfaceMount)",
-           "_surfaceMount = _surfaceState.Mount(_channelId, SessionInstance, SurfaceIdentity.ForWindow(panel),",
+           "_mountLease.Mount(null, _channelId, SessionInstance, SurfaceIdentity.ForWindow(panel),",
            "SurfacePresentationMode.MstscaxCapture")
     expect(COORDINATOR, "MountCore", "FirstFrameState = SurfaceFirstFrameState.Waiting")
 
@@ -276,7 +275,7 @@ def first_frame_state_guard(texts=None):
            "state.IsRetired",
            "generation !=",
            "Read(ref _renderGeneration)",
-           "!_surfaceCoordinator.IsCurrent(mount)",
+           "!_mountLease.IsCurrent(mount)",
            "return;",
            "_presentedSeq = sequence",
            "_pendingFirstFrame = false",
@@ -285,7 +284,7 @@ def first_frame_state_guard(texts=None):
            "state.PresentFailure.Report(ex)",
            "if (!state.IsRetired",
            "generation ==",
-           "&& _surfaceCoordinator.IsCurrent(mount)",
+           "&& _mountLease.IsCurrent(mount)",
            "MarkFrameUnavailable();",
            under="catch (Exception ex)")
     cs.require(success_soft.count("_surfaceCoordinator.CommitPresent(") == 1,
@@ -1644,9 +1643,9 @@ class SurfaceLifecycleChecks(unittest.TestCase):
     def test_d3d_renderer_has_explicit_retirement_evidence(self):
         check(VIEW, "EnsureRendererOnUi", "BeginTrackedGpuAllocation(_surfaceMount)",
               "new RdpD3DRenderer(", "_renderer.Initialize(", "SurfaceGpuResourceState.Ready")
-        check(VIEW, "DetachClient", "var releasingMount = _surfaceMount", "ReleaseSurface()",
+        check(VIEW, "DetachClient", "var releasingMount = _mountLease.Retire(_surfaceMount)",
               "ReleaseRenderer(releasingMount, retired: true)")
-        check(VIEW, "Disconnect", "var releasingMount = _surfaceMount", "ReleaseSurface()",
+        check(VIEW, "Disconnect", "var releasingMount = _mountLease.Retire(_surfaceMount)",
               "ReleaseRenderer(releasingMount, retired: true)")
         check(VIEW, "ReleaseRenderer", "SurfaceGpuResourceState.Releasing", "renderer.Dispose()",
               "released = renderer.ReleaseSucceeded", "CompleteLocalGpuRelease(token, retired, released)")
@@ -1680,7 +1679,7 @@ class SurfaceLifecycleChecks(unittest.TestCase):
               "_avc444Presenter = IntPtr.Zero", "ycn_rdp_avc444_release_v1(presenter)",
               "released = false", "CompleteLocalGpuRelease(token, retired, released)")
         for method in ("DetachClient", "Disconnect"):
-            check(VIEW, method, "var releasingMount = _surfaceMount", "ReleaseSurface()",
+            check(VIEW, method, "var releasingMount = _mountLease.Retire(_surfaceMount)",
                   "ReleaseAvc444Presenter(", "releasingMount, retired: true)", "ReleaseRenderer(releasingMount, retired: true)")
 
     def test_missing_first_frame_and_hardware_failures_have_separate_paths(self):
@@ -1742,7 +1741,7 @@ class SurfaceLifecycleChecks(unittest.TestCase):
 
     def test_explicit_fallback_owns_failed_mount_target_and_accepted_decision(self):
         check(WGC, "Fault", "_lastFailedMount = _surfaceMount", "StopCapture()")
-        check(WGC, "Bind", "_lastFailedMount = default", "_surfaceMount = _surfaceState.Mount(")
+        check(WGC, "Bind", "_lastFailedMount = default", "_mountLease.Mount(null,")
         check(WGC, "MarkFallbackOutcome", "!failedMount.IsEmpty && failedMount == _lastFailedMount",
               "_surfaceState.SetRetiredFallback(failedMount, outcome)")
         check(COORDINATOR, "SetRetiredFallback", "if (_active || token.IsEmpty || token != _currentToken) return false;",
@@ -1964,16 +1963,16 @@ class SurfaceLifecycleChecks(unittest.TestCase):
             where="Services/SurfaceCoordinator.cs / ReleasedState")
 
     def test_embedded_view_mounts_by_connection_and_commits_after_real_present(self):
-        check(VIEW, "MountSurface", "_surfaceCoordinator.Mount(", "client.ConnectionInstance",
+        check(VIEW, "MountSurface", "_mountLease.Mount(", "client.ConnectionInstance",
               "SurfaceIdentity.ForWindow(PartPanel)", "superseded: OnSurfaceSuperseded")
         check(VIEW, "OnSurfaceSuperseded", "!_surfaceMount.Equals(token)", "return;",
               "DetachClient()")
         check(VIEW, "AttachClient", "DetachClient()", "_client = client", "MountSurface(_client)",
               "HookClient(_client)", "AddFrameConsumer()", "MarkPendingFirstFrame()", "StartPresentTimer()")
-        check(VIEW, "DetachClient", "ReleaseSurface()", "oldClient.StallPreview?.Invalidate(this)",
+        check(VIEW, "DetachClient", "_mountLease.Retire(_surfaceMount)", "oldClient.StallPreview?.Invalidate(this)",
               "oldClient.RemoveFrameConsumer()", "Increment(ref _renderGeneration)",
               "ReleaseAvc444Presenter(", "ReleaseRenderer(releasingMount, retired: true)")
-        check(VIEW, "Disconnect", "ReleaseSurface()", "oldClient.StallPreview?.Invalidate(this)",
+        check(VIEW, "Disconnect", "_mountLease.Retire(_surfaceMount)", "oldClient.StallPreview?.Invalidate(this)",
               "oldClient.Dispose()", "ReleaseAvc444Presenter(")
         check(VIEW, "OnFrameArrived", absent=("CommitPresent(",))
         check(VIEW, "OnPresentTick", "_presentedSeq = seq",
@@ -1988,7 +1987,7 @@ class SurfaceLifecycleChecks(unittest.TestCase):
               "_surfaceCoordinator.CommitPresent(_surfaceMount, SurfacePresentationMode.Avc444Direct, seq)",
               "FramesRendered++")
         check(VIEW, "AwaitSoftRenderAsync", "await operation", "state.IsRetired", "generation !=",
-              "Read(ref _renderGeneration)", "!_surfaceCoordinator.IsCurrent(mount)", "return;",
+              "Read(ref _renderGeneration)", "!_mountLease.IsCurrent(mount)", "return;",
               "_presentedSeq = sequence", "_pendingFirstFrame = false",
               "_surfaceCoordinator.CommitPresent(mount, SurfacePresentationMode.EmbeddedSoftware, sequence)")
         check(VIEW, "MarkFrameUnavailable", "_pendingFirstFrame = false",
@@ -2001,27 +2000,27 @@ class SurfaceLifecycleChecks(unittest.TestCase):
               "if (committed)", "_surfaceState.CommitPresent(_surfaceMount, SurfacePresentationMode.MstscaxCapture, sequence)",
               "if (firstForChain)", "StopFirstFrameTimer()", "Notify(FramePresented,")
         check(WGC, "PresentPending", absent=("CommitPresent(",), under="if (firstForChain)")
-        check(WGC, "StopCapture", "StopFirstFrameTimer()", "_captureRevision++", "_surfaceState.Release(_surfaceMount)",
-              "_surfaceMount = default", "pool.FrameArrived -= OnFrameArrived",
+        check(WGC, "StopCapture", "StopFirstFrameTimer()", "_captureRevision++", "_mountLease.Retire(releasingMount)",
+              "pool.FrameArrived -= OnFrameArrived",
               "DisposeResource(pending,", "DisposeResource(session,", "DisposeResource(pool,")
         check(WGC, "Resize", "_captureRevision++", "_surfaceState.InvalidateFrameEvidence(_surfaceMount)",
               "DisposeResource(pending,", "_backBuffer?.Dispose()", "_swapChain.Dispose()")
 
     def test_wgc_allocation_and_teardown_report_actual_call_outcome_on_retired_token(self):
-        check(WGC, "Bind", "_surfaceState.Mount(", "_surfaceState.BeginTrackedGpuAllocation(_surfaceMount)",
+        check(WGC, "Bind", "_mountLease.Mount(null,", "_surfaceState.BeginTrackedGpuAllocation(_surfaceMount)",
               "CreateDevice(", "CreateSwapChain(", "_session.StartCapture()", "SurfaceGpuResourceState.Ready")
         check(WGC, "Resize", "InvalidateFrameEvidence(", "_surfaceState.BeginTrackedGpuAllocation(_surfaceMount)",
               "_backBuffer?.Dispose()", "_swapChain.Dispose()", "CreateSwapChain(", "if (ok)",
               "SurfaceGpuResourceState.Ready")
         check(WGC, "StopCapture", "var releasingMount = _surfaceMount", "SurfaceGpuResourceState.Releasing",
               "var released = DisposeResource(_stallProbe,", "_captureRevision++",
-              "_surfaceState.Release(_surfaceMount)", "_surfaceMount = default",
+              "_mountLease.Retire(releasingMount)",
               "released &= DisposeResource(pending,", "released &= DisposeResource(session,",
               "released &= DisposeResource(pool,", "SetPanelSwapChain(IntPtr.Zero)",
               "released &= DisposeResource(_backBuffer,", "released &= DisposeResource(_swapChain,",
               "released &= DisposeResource(_rtDevice as IDisposable,", "released &= DisposeResource(_context,",
               "released &= DisposeResource(_device,", "_device = null;",
-              "_surfaceState.CompleteGpuRelease(releasingMount, released)")
+              "_mountLease.CompleteGpuRelease(releasingMount, released)")
         stop = method_compact(WGC, "StopCapture")
         self.assertEqual(stop.count("released=false;"), 3)  # two handlers and panel detach exceptions
         self.assertIn("released&=!_swapChainAttached||_panelPtr!=IntPtr.Zero;", stop)
@@ -2666,11 +2665,23 @@ class SurfaceLifecycleChecks(unittest.TestCase):
               "item.ConnectionInstance == connectionInstance",
               "string.Equals(item.ChannelId, channel, StringComparison.Ordinal))")
 
+    def test_mount_lease_is_the_only_view_token_writer(self):
+        lease = source("Services/SurfaceMountLease.cs")
+        cs.require_in_order(lease, "Retire(Current);", "Current = owner is null", "lifetime.Mount(channelId,",
+                            "lifetime.Mount(owner, channelId,", where="mount replacement")
+        cs.require_in_order(lease, "expected.IsEmpty || expected != Current", "Current = default;",
+                            "lifetime.Release(expected);", "return expected;", where="retire only the matching token")
+        self.assertIn("token == Current && lifetime.IsCurrent(token)", lease)
+        self.assertIn("retired != Current && lifetime.CompleteGpuRelease(retired, released)", lease)
+        for path in (VIEW, WGC):
+            self.assertIn("SurfaceMountToken _surfaceMount => _mountLease.Current;", source(path))
+            self.assertNotRegex(source(path), r"_surfaceMount\s*=(?![=>])")
+
     def test_shared_coordinator_separates_views_but_invalidates_old_mount_on_switch(self):
         self.assertIn("private readonly SurfaceCoordinator _surfaceCoordinator = new();", source(VIEW))
         check(VIEW, "AttachClient", "DetachClient()", "_client = client", "MountSurface(_client)",
               "HookClient(_client)", "AddFrameConsumer()")
-        check(VIEW, "MountSurface", "_surfaceCoordinator.Mount(", "client,",
+        check(VIEW, "MountSurface", "_mountLease.Mount(", "client,",
               "SurfaceIdentity.ForWindow(PartPanel)", "superseded: OnSurfaceSuperseded")
         check(VIEW, "OnSurfaceSuperseded", "!_surfaceMount.Equals(token)", "return;", "DetachClient()")
         check(COORDINATOR, "MountCore",

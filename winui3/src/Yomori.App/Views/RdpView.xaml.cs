@@ -20,7 +20,8 @@ namespace Yomori.Views
     {
         private RdpEmbeddedClient? _client;
         private readonly SurfaceCoordinator _surfaceCoordinator = new();
-        private SurfaceMountToken _surfaceMount;
+        private readonly SurfaceMountLease _mountLease;
+        private SurfaceMountToken _surfaceMount => _mountLease.Current;
         private SoftRenderState? _softRenderState;
         /// <summary>
         /// 软渲染复用的 SoftwareBitmap（由 SoftRenderState 持有；尺寸不变就原地更新内容）。
@@ -302,6 +303,7 @@ namespace Yomori.Views
 
         public RdpView()
         {
+            _mountLease = new SurfaceMountLease(_surfaceCoordinator);
             InitializeComponent();
             Loaded += (_, _) =>
             {
@@ -409,7 +411,7 @@ namespace Yomori.Views
                 : RdpD3DRenderer.ShouldUseSoftware
                     ? SurfacePresentationMode.EmbeddedSoftware
                     : SurfacePresentationMode.Unknown;
-            _surfaceMount = _surfaceCoordinator.Mount(
+            _mountLease.Mount(
                 client,
                 string.IsNullOrWhiteSpace(client.DiagnosticChannelId) ? "rdp" : client.DiagnosticChannelId,
                 client.ConnectionInstance,
@@ -419,8 +421,7 @@ namespace Yomori.Views
                 superseded: OnSurfaceSuperseded);
         }
 
-        internal bool IsSurfaceCurrent =>
-            !_surfaceMount.IsEmpty && _surfaceCoordinator.IsCurrent(_surfaceMount);
+        internal bool IsSurfaceCurrent => _mountLease.IsCurrent(_surfaceMount);
 
         void IPreviewStallStateSink.SetPreviewStallState(RdpPreviewStallTap source, SurfaceStallState state)
         {
@@ -436,12 +437,6 @@ namespace Yomori.Views
             {
                 FailureLog.Write("rdp-view.surface-superseded", error, token.ChannelId);
             }
-        }
-
-        private void ReleaseSurface()
-        {
-            _surfaceCoordinator.Release(_surfaceMount);
-            _surfaceMount = default;
         }
 
         /// <summary>
@@ -487,8 +482,7 @@ namespace Yomori.Views
         {
             s_windowOcclusionChanged -= OnWindowOcclusionChanged;
             var oldClient = _client;
-            var releasingMount = _surfaceMount;
-            ReleaseSurface();
+            var releasingMount = _mountLease.Retire(_surfaceMount);
             if (oldClient is not null)
             {
                 try
@@ -576,8 +570,7 @@ namespace Yomori.Views
                 return;
             }
             var oldClient = _client;
-            var releasingMount = _surfaceMount;
-            ReleaseSurface();
+            var releasingMount = _mountLease.Retire(_surfaceMount);
             oldClient.StallPreview?.Invalidate(this);
             (oldClient.DirectBridge as DirectGpuBridge)?.RemovePreviewConsumer(_previewConsumerId);
             UnhookClient(oldClient);
@@ -759,7 +752,7 @@ namespace Yomori.Views
             _gpuTeardownFailed |= !released;
             if (_renderer is not null || _avc444Presenter != IntPtr.Zero) return;
             if (retired)
-                _surfaceCoordinator.CompleteGpuRelease(token, !_gpuTeardownFailed);
+                _mountLease.CompleteGpuRelease(token, !_gpuTeardownFailed);
             else
                 _surfaceCoordinator.SetGpuResources(token, _gpuTeardownFailed
                     ? SurfaceGpuResourceState.ReleaseFailed : SurfaceGpuResourceState.Released);
@@ -1794,7 +1787,7 @@ namespace Yomori.Views
                 // await 回来后再校验：等待期间可能已断开 / 换过实例。
                 // 不校验的话，后续计数会记到已废弃的对象上（无害但误导）。
                 if (state.IsRetired || generation != System.Threading.Volatile.Read(ref _renderGeneration) ||
-                    !_surfaceCoordinator.IsCurrent(mount))
+                    !_mountLease.IsCurrent(mount))
                 {
                     return;
                 }
@@ -1821,7 +1814,7 @@ namespace Yomori.Views
                 state.PresentFailure.Report(ex);
                 if (!state.IsRetired
                     && generation == System.Threading.Volatile.Read(ref _renderGeneration)
-                    && _surfaceCoordinator.IsCurrent(mount))
+                    && _mountLease.IsCurrent(mount))
                 {
                     MarkFrameUnavailable();
                 }
