@@ -357,11 +357,14 @@ class LogLifecycleChecks(unittest.TestCase):
         claim = member("AgentLogProjector", "ClaimRuleCapture")
         self.assert_ordered(
             claim,
-            "template.RawCaptureId.Length == 0 || _capturedSources.Contains(template)",
+            "template.RawCaptureId.Length == 0",
             "ExternalLogFilter.ShouldArchive(line.Level)",
-            "_capturedSources.Add(template);",
-            "return true;",
+            "return _capturedSources.TryAdd(template, CapturedSourceMarker);",
         )
+        self.assertIn("ConditionalWeakTable<LogFrame, object> _capturedSources", projector)
+        self.assertIn("static readonly object CapturedSourceMarker = new();", projector)
+        self.assertNotIn("HashSet<LogFrame>", projector)
+        self.assertIn("_capturedSources.Clear();", member("AgentLogProjector", "Reset"))
         self.assert_ordered(
             member("AgentSessionGateway", "EnqueueProjected"),
             "if (_logProjector is not null) frame.CaptureTail = 0;",

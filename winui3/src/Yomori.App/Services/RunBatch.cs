@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using Yomori.Domain.Runs;
@@ -10,11 +9,9 @@ namespace Yomori.Services;
 /// <summary>主控在 UI 线程登记执行组，按会话实例结算，同一实例只能结算一次。</summary>
 internal sealed class RunBatch
 {
-    private readonly ConcurrentDictionary<RdpChannelSession, RunLaunchAdmission> _pending = new();
-    private readonly List<RunPartResult> _results = new();
+    private readonly RunHostSettlementLedger<RdpChannelSession, RunPartResult> _settlements;
     private readonly Dictionary<string, DispatchAttemptState> _observedAttempts = new(StringComparer.Ordinal);
     private readonly Action<string, string> _reportDifference;
-    private bool _finalized;
     private volatile bool _abortRequested;
 
     internal bool AbortRequested => _abortRequested;
@@ -27,52 +24,55 @@ internal sealed class RunBatch
     internal void MarkStoppedOrError() => StoppedOrError = true;
     internal void MarkEnded(DateTimeOffset endedAt)
     {
-        if (_finalized && EndedAt is null) EndedAt = endedAt;
+        if (_settlements.IsFinalized && EndedAt is null) EndedAt = endedAt;
     }
 
     internal RunBatch() : this(static (operation, correlation) =>
         FailureLog.Write(operation, correlation: correlation, level: FailureLog.Level.Warning, localOnly: true)) { }
 
-    internal RunBatch(Action<string, string> reportDifference) => _reportDifference = reportDifference;
+    internal RunBatch(Action<string, string> reportDifference)
+    {
+        _reportDifference = reportDifference;
+        _settlements = new(Id);
+    }
 
     internal string Id { get; } = Guid.NewGuid().ToString("N")[..12];
-    internal int PendingCount => _pending.Count;
+    internal int PendingCount => _settlements.PendingCount;
     internal int ComparisonFailureCount { get; private set; }
     internal int RetirementFailureCount { get; private set; }
-    internal IReadOnlyList<RunPartResult> Results => _results;
+    internal IReadOnlyList<RunPartResult> Results => _settlements.Results;
 
     internal bool Register(RdpChannelSession session)
     {
-        if (_finalized || session.CompletionReported || _pending.ContainsKey(session)) return false;
+        if (session.CompletionReported || !_settlements.CanRegister(session)) return false;
         var command = new RunCommandRequest(Id, session.ChannelId, session.InstanceId,
             session.CommandId, session.IsRemote, session.Total);
-        if (!_pending.TryAdd(session, new RunLaunchAdmission(command))) return false;
+        if (!_settlements.TryRegister(session, command)) return false;
         if (session.IsRemote) _observedAttempts[session.InstanceId] = DescribeAttempt(session);
         return true;
     }
 
-    internal bool IsPending(RdpChannelSession session) => _pending.ContainsKey(session);
+    internal bool IsPending(RdpChannelSession session) => _settlements.IsPending(session);
 
     // 同一实例的准备和写指令必须先在真实宿主登记闸门中取得 Core 授权。
     // 本批仍在 UI 线程管理登记与结算；外部网关写入从未交给纯 Core。
     internal bool TryReserveLaunch(RdpChannelSession session, string? commandId) =>
-        !session.CompletionReported && _pending.TryGetValue(session, out var admission) &&
-        admission.TryReserve(Id, session.ChannelId, session.InstanceId, commandId);
+        !session.CompletionReported &&
+        _settlements.TryReserveLaunch(session, session.ChannelId, session.InstanceId, commandId);
 
     internal bool IsLaunchReserved(RdpChannelSession session) =>
-        _pending.TryGetValue(session, out var admission) && admission.Reserved;
+        _settlements.IsLaunchReserved(session);
 
     internal RunDirective? TakeWriteDirective(RdpChannelSession session, string? commandId) =>
-        !session.StopBeforeCommand && !session.CompletionReported && _pending.TryGetValue(session, out var admission)
-            ? admission.TakeWrite(Id, session.ChannelId, session.InstanceId, commandId) : null;
+        !session.StopBeforeCommand && !session.CompletionReported
+            ? _settlements.TakeWriteDirective(session, session.ChannelId, session.InstanceId, commandId) : null;
 
     // 停止请求由真实批次收束。在实际端点执行，未获发送确认不等于停止完成，
     // 停止仅脚本到整体停止的显式升级与用户补发规则保持不变。
     internal bool RequestScopeStop(RdpChannelSession run, bool stopScriptOnly,
         Action observeStop, Action requestLocalStop, Action reject, Func<DateTimeOffset>? now = null)
     {
-        if (run.CompletionReported || !_pending.TryGetValue(run, out var admission)) return false;
-        admission.CancelBeforeWrite();
+        if (run.CompletionReported || !_settlements.TryCancelPendingLaunch(run)) return false;
         observeStop();
         var escalateFullStop = !stopScriptOnly && run.StopPending && run.StopScriptOnly;
         if (!run.IsRemote)
@@ -163,7 +163,7 @@ internal sealed class RunBatch
         var current = ObservedAttempt(session);
         if (current is null)
             return new(DescribeAttempt(session), DispatchIgnoreReason.UnownedEvent, [], "没有已登记的远程尝试。");
-        if (!_pending.ContainsKey(session) || session.CompletionReported)
+        if (!_settlements.IsPending(session) || session.CompletionReported)
             return new(current, DispatchIgnoreReason.DuplicateTerminal, [], "宿主已完成本次结算。");
         if (!current.Identity.HasOwner || current.Identity.ChannelId != session.ChannelId ||
             fact.Identity is not { HasOwner: true } identity)
@@ -185,8 +185,7 @@ internal sealed class RunBatch
 
     internal bool TryComplete(RdpChannelSession session, RunPartResult result)
     {
-        if (!_pending.TryRemove(session, out _)) return false;
-        _results.Add(result);
+        if (!_settlements.TryAcceptHostResult(session, result)) return false;
         if (result.Abnormal || result.Stopped) MarkStoppedOrError();
         session.MarkCompletionReported();
         if (session.IsRemote) CompareCompletion(session, result);
@@ -230,10 +229,5 @@ internal sealed class RunBatch
         return null;
     }
 
-    internal bool TryFinalize()
-    {
-        if (_pending.Count != 0 || _results.Count == 0 || _finalized) return false;
-        _finalized = true;
-        return true;
-    }
+    internal bool TryFinalize() => _settlements.TryFinalize();
 }

@@ -15,6 +15,9 @@ using Windows.UI;
 using Yomori.Helpers;
 using Yomori.Models;
 using Yomori.Services;
+using Yomori.UseCases.Configuration;
+using MaintenanceAction = Yomori.UseCases.Configuration.SettingsMaintenanceCommands.MaintenanceAction;
+using MaintenanceLease = Yomori.UseCases.Configuration.SettingsMaintenanceCommands.MaintenanceLease;
 using Yomori.ViewModels;
 using static Yomori.ViewModels.MainViewModel;
 
@@ -329,6 +332,7 @@ public sealed partial class SettingsPage : Page
             VM.McpDisplayPreferencesChanged -= OnMcpDisplayPreferencesChanged;
             GlassEffectSettings.LevelChanged -= SyncCardGlassFromExternal;
             ScriptAdaptationUpdates.Changed -= OnScriptAdaptationChanged;
+            SettingsMaintenanceCommands.BusyChanged -= OnMaintenanceBusyChanged;
             if (_latestUpdateNotification is { } update)
             {
                 update.PropertyChanged -= OnUpdateNotificationChanged;
@@ -354,11 +358,13 @@ public sealed partial class SettingsPage : Page
             GlassEffectSettings.LevelChanged += SyncCardGlassFromExternal;
             ScriptAdaptationUpdates.Changed -= OnScriptAdaptationChanged;
             ScriptAdaptationUpdates.Changed += OnScriptAdaptationChanged;
+            SettingsMaintenanceCommands.BusyChanged -= OnMaintenanceBusyChanged;
+            SettingsMaintenanceCommands.BusyChanged += OnMaintenanceBusyChanged;
             SetUpdateNotification(_latestUpdateNotification);
             SyncSettingsSnapshot();
             SyncSpecialSettings();
             // 测试版构建在 OnLaunched 里自动拉起采集；等它结束再同步开关，显示才不会骗人。
-            if (DiagnosticWatchdog.StartupTask is { } startup)
+            if (SettingsMaintenanceCommands.WatchdogStartup is { } startup)
             {
                 try { await startup; }
                 catch (Exception error) { FailureLog.Write("settings.watchdog-startup", error); }
@@ -367,14 +373,7 @@ public sealed partial class SettingsPage : Page
             {
                 if (_unloaded) return;
                 if (generation != _loadGeneration) return;
-                _syncingHangDump = true;
-                try
-                {
-                    HangDumpToggle.IsOn = DiagnosticWatchdog.IsEnabled;
-                    if (DiagnosticWatchdog.IsEnabled)
-                        HangDumpStatus.Text = DiagnosticWatchdog.DefaultEnabled ? "测试版默认启用转储。" : "已启用转储。";
-                }
-                finally { _syncingHangDump = false; }
+                SyncWatchdogSnapshotStatus();
             });
         };
 
@@ -479,9 +478,7 @@ public sealed partial class SettingsPage : Page
             ApplyGeneralBooleanSettings(VM.SettingsSnapshot);
             SyncStartupPreference();
             ChannelPasswordPolicySwitch.IsEnabled = true;
-            HangDumpToggle.IsEnabled = true;
-            ExportDiagnosticButton.IsEnabled = true;
-            ExternalLogPruneButton.IsEnabled = true;
+            SyncMaintenanceBusyControls();
             SyncClientModeSelection();
             SyncRenderBackendSelection();
             SyncDecodeBackendSelection();
@@ -846,16 +843,6 @@ public sealed partial class SettingsPage : Page
         _saveStatusTimer.Start();
     }
 
-    private bool TrySaveToggle(ToggleSwitch toggle, string operation, bool current, Action<bool> set, string? correlation = null)
-    {
-        correlation ??= Guid.NewGuid().ToString("N")[..12];
-        var requested = toggle.IsOn;
-        if (VM.TrySaveEdit(operation, correlation, () => set(requested), () => set(current))) return true;
-        RestoreSettingToggle(toggle, current, correlation);
-        ShowSaveStatus(false, correlation);
-        return false;
-    }
-
     private void RestoreSettingToggle(ToggleSwitch toggle, bool current, string correlation)
     {
         var wasSyncing = _syncing;
@@ -1160,18 +1147,61 @@ public sealed partial class SettingsPage : Page
 
     private bool _syncingHangDump;
 
+    private const string DiagnosticExportPending = "诊断导出操作进行中…";
+    private const string DiagnosticExportCollecting = "正在收集诊断记录…";
+
+    private void SyncMaintenanceBusyControls()
+    {
+        HangDumpToggle.IsEnabled = !SettingsMaintenanceCommands.IsBusy(MaintenanceAction.Watchdog);
+        var exporting = SettingsMaintenanceCommands.IsBusy(MaintenanceAction.DiagnosticExport);
+        ExportDiagnosticButton.IsEnabled = !exporting;
+        if (exporting && DiagnosticExportStatus.Text is not (DiagnosticExportPending or DiagnosticExportCollecting))
+            DiagnosticExportStatus.Text = DiagnosticExportPending;
+        else if (!exporting && DiagnosticExportStatus.Text is (DiagnosticExportPending or DiagnosticExportCollecting))
+            DiagnosticExportStatus.Text = string.Empty;
+        ExternalLogPruneButton.IsEnabled = !SettingsMaintenanceCommands.IsBusy(MaintenanceAction.ExternalLogPrune);
+    }
+
+    private void SyncWatchdogSnapshotStatus()
+    {
+        _syncingHangDump = true;
+        try
+        {
+            var snapshot = SettingsMaintenanceCommands.ReadWatchdog();
+            HangDumpToggle.IsOn = snapshot.Enabled;
+            HangDumpStatus.Text = snapshot.Enabled
+                ? (snapshot.EnabledByDefault ? "测试版默认启用转储。" : "已启用转储。")
+                : "已关闭转储。";
+        }
+        finally { _syncingHangDump = false; }
+    }
+
+    private void OnMaintenanceBusyChanged(MaintenanceAction action)
+    {
+        var generation = _loadGeneration;
+        RunOnUi(DispatcherQueue, () =>
+        {
+            if (!IsCurrentLoad(generation)) return;
+            SyncMaintenanceBusyControls();
+            if (action != MaintenanceAction.Watchdog || SettingsMaintenanceCommands.IsBusy(action)) return;
+            SyncWatchdogSnapshotStatus();
+        });
+    }
+
     private async void OnHangDumpToggled(object sender, RoutedEventArgs e)
     {
         if (_syncingHangDump || _unloaded || !IsLoaded || sender is not ToggleSwitch toggle) return;
         var queue = DispatcherQueue;
         var generation = _loadGeneration;
         var requested = toggle.IsOn;
-        toggle.IsEnabled = false;
+        var lease = SettingsMaintenanceCommands.TryBegin(MaintenanceAction.Watchdog);
+        if (lease is null) { SyncMaintenanceBusyControls(); return; }
         var status = requested ? "已启用转储。" : "已关闭转储。";
         try
         {
+            toggle.IsEnabled = false;
             var hwnd = App.MainWindow is { } window ? WindowHelper.GetHwnd(window) : IntPtr.Zero;
-            await DiagnosticWatchdog.SetEnabledAsync(requested, hwnd);
+            await SettingsMaintenanceCommands.SetWatchdogEnabledAsync(lease, requested, hwnd);
         }
         catch (Exception ex)
         {
@@ -1180,12 +1210,13 @@ public sealed partial class SettingsPage : Page
         }
         finally
         {
+            lease.Dispose();
             RunOnUi(queue, () =>
             {
-                if (!IsCurrentLoad(generation)) return;
+                if (!IsCurrentLoad(generation) || !lease.IsLatest || SettingsMaintenanceCommands.IsBusy(MaintenanceAction.Watchdog)) return;
                 _syncingHangDump = true;
-                try { toggle.IsOn = DiagnosticWatchdog.IsEnabled; }
-                finally { _syncingHangDump = false; toggle.IsEnabled = true; }
+                try { toggle.IsOn = SettingsMaintenanceCommands.ReadWatchdog().Enabled; }
+                finally { _syncingHangDump = false; SyncMaintenanceBusyControls(); }
                 HangDumpStatus.Text = status;
             });
         }
@@ -1193,23 +1224,23 @@ public sealed partial class SettingsPage : Page
 
     private async void OnExportDiagnostic(object sender, RoutedEventArgs e)
     {
+        if (_unloaded || !IsLoaded) return;
+        var lease = SettingsMaintenanceCommands.TryBegin(MaintenanceAction.DiagnosticExport);
+        if (lease is null) { SyncMaintenanceBusyControls(); return; }
         var queue = DispatcherQueue;
         var generation = _loadGeneration;
-        ExportDiagnosticButton.IsEnabled = false;
-        DiagnosticExportStatus.Text = string.Empty;
         var status = string.Empty;
         try
         {
+            ExportDiagnosticButton.IsEnabled = false;
+            DiagnosticExportStatus.Text = DiagnosticExportPending;
             var destination = await DialogHelper.PickSaveFileAsync($"Yomori-diagnostic-{DateTime.Now:yyyyMMdd-HHmmss}.zip", ("诊断 ZIP", ".zip"));
-            if (destination is null) return;
+            if (destination is null || !IsCurrentLoad(generation)) return;
             RunOnUi(queue, () =>
             {
-                if (IsCurrentLoad(generation)) DiagnosticExportStatus.Text = "正在收集诊断记录…";
+                if (IsCurrentLoad(generation)) DiagnosticExportStatus.Text = DiagnosticExportCollecting;
             });
-            var run = DiagnosticRun.Current;
-            var logDir = AppPaths.LogDir;
-            var dataDir = RdpSessionService.AgentPayloadRoot;
-            await Task.Run(() => DiagnosticBundle.ExportAsync(destination, logDir, dataDir, run?.Snapshot, run?.MarkerStatus ?? "未初始化"));
+            await SettingsMaintenanceCommands.ExportDiagnosticAsync(lease, destination);
             status = "诊断包已保存：" + destination;
         }
         catch (Exception ex)
@@ -1219,11 +1250,12 @@ public sealed partial class SettingsPage : Page
         }
         finally
         {
+            lease.Dispose();
             RunOnUi(queue, () =>
             {
-                if (!IsCurrentLoad(generation)) return;
+                if (!IsCurrentLoad(generation) || !lease.IsLatest || SettingsMaintenanceCommands.IsBusy(MaintenanceAction.DiagnosticExport)) return;
                 DiagnosticExportStatus.Text = status;
-                ExportDiagnosticButton.IsEnabled = true;
+                SyncMaintenanceBusyControls();
             });
         }
     }
@@ -1238,14 +1270,13 @@ public sealed partial class SettingsPage : Page
         _syncingTaskLogModel = true;
         try
         {
-            var model = TaskLogModelPackage.Current;
-            var installed = model is not null;
-            TaskLogModelToggle.IsOn = installed && TaskLogModel.Enabled;
-            TaskLogModelErrorToggle.IsOn = installed && TaskLogModel.ErrorsEnabled;
-            TaskLogModelToggle.IsEnabled = installed && !_importingTaskLogModel;
+            var snapshot = SettingsMaintenanceCommands.ReadLogModel();
+            TaskLogModelToggle.IsOn = snapshot.Enabled;
+            TaskLogModelErrorToggle.IsOn = snapshot.ErrorsEnabled;
+            TaskLogModelToggle.IsEnabled = snapshot.Installed && !_importingTaskLogModel;
             TaskLogModelErrorToggle.IsEnabled = TaskLogModelToggle.IsEnabled && TaskLogModelToggle.IsOn;
             ImportTaskLogModelButton.IsEnabled = !_importingTaskLogModel;
-            TaskLogModelStatus.Text = status ?? (model is not null ? $"已导入 {model.DisplayName}"
+            TaskLogModelStatus.Text = status ?? (snapshot.Installed ? $"已导入 {snapshot.DisplayName}"
                 : "未导入 GPU 日志模型");
         }
         finally { _syncingTaskLogModel = false; }
@@ -1271,17 +1302,17 @@ public sealed partial class SettingsPage : Page
         try
         {
             var path = await DialogHelper.PickOpenFileAsync(("Yomori GPU 日志模型", ".zip"));
-            if (string.IsNullOrEmpty(path)) return;
+            if (string.IsNullOrEmpty(path) || !IsCurrentLoad(generation)) return;
             RunOnUi(queue, () =>
             {
                 if (IsCurrentLoad(generation)) RefreshTaskLogModelSettings("正在校验并导入 GPU 日志模型…");
             });
-            var model = await TaskLogModelPackage.ImportAsync(path);
-            status = $"已导入 {model.DisplayName}。开启后有日志需要整理时才加载。";
+            var displayName = await SettingsMaintenanceCommands.ImportLogModelAsync(path);
+            status = $"已导入 {displayName}。开启后有日志需要整理时才加载。";
             RunOnUi(queue, () =>
             {
                 if (!IsCurrentLoad(generation)) return;
-                VM.AppendLog($"已导入 GPU 日志模型 {model.DisplayName}。");
+                VM.AppendLog($"已导入 GPU 日志模型 {displayName}。");
                 VM.RefreshOpenStatsPage();
             });
         }
@@ -1297,6 +1328,7 @@ public sealed partial class SettingsPage : Page
             {
                 _importingTaskLogModel = false;
                 if (IsCurrentLoad(generation)) RefreshTaskLogModelSettings(status);
+                else if (!_unloaded) RefreshTaskLogModelSettings();
             });
         }
     }
@@ -1327,7 +1359,7 @@ public sealed partial class SettingsPage : Page
         var correlation = Guid.NewGuid().ToString("N")[..12];
         try
         {
-            var usage = await Task.Run(() => ExternalLogStore.GetUsage(correlation));
+            var usage = await SettingsMaintenanceCommands.ReadExternalLogUsageAsync(correlation);
 
             RunOnUi(queue, () =>
             {
@@ -1364,20 +1396,23 @@ public sealed partial class SettingsPage : Page
     private void OnExternalLogPrune(object sender, RoutedEventArgs e)
     {
         if (sender is not Button { IsEnabled: true } button) return;
+        if (_unloaded || !IsLoaded) return;
         var keep = VM.CaptureSettingsUiSnapshot().ExternalLogKeepFiles;
-        button.IsEnabled = false;
-        _ = PruneExternalLogsAsync(keep, button, DispatcherQueue, _loadGeneration);
+        var lease = SettingsMaintenanceCommands.TryBegin(MaintenanceAction.ExternalLogPrune);
+        if (lease is null) { SyncMaintenanceBusyControls(); return; }
+        _ = PruneExternalLogsAsync(lease, keep, button, DispatcherQueue, _loadGeneration);
     }
 
     private async Task PruneExternalLogsAsync(
-        int keep, Button button, Microsoft.UI.Dispatching.DispatcherQueue? queue, long generation)
+        MaintenanceLease lease, int keep, Button button, Microsoft.UI.Dispatching.DispatcherQueue? queue, long generation)
     {
         var correlation = Guid.NewGuid().ToString("N")[..12];
         string status;
         try
         {
             // Prune 要遍历两处目录并删文件，丢线程池。
-            var result = await Task.Run(() => ExternalLogStore.Prune(keep, correlation));
+            button.IsEnabled = false;
+            var result = await SettingsMaintenanceCommands.PruneExternalLogsAsync(lease, keep, correlation);
             status = result.Summary();
         }
         catch (Exception ex)
@@ -1385,11 +1420,12 @@ public sealed partial class SettingsPage : Page
             FailureLog.Write("settings.external-log-prune", ex, correlation);
             status = $"外部日志清理未完成。诊断编号 {correlation}。";
         }
+        finally { lease.Dispose(); }
         RunOnUi(queue, () =>
         {
             VM.AppendLog("外部日志清理：" + status);
-            if (!IsCurrentLoad(generation)) return;
-            button.IsEnabled = true;
+            if (!IsCurrentLoad(generation) || !lease.IsLatest || SettingsMaintenanceCommands.IsBusy(MaintenanceAction.ExternalLogPrune)) return;
+            SyncMaintenanceBusyControls();
             SetExternalLogAction($"清理：{status} {DateTime.Now:HH:mm:ss}");
             if (ExternalLogUsagePanel.Visibility == Visibility.Visible) RefreshExternalLogUsageDetail(announce: false);
             else RefreshExternalLogSection();
@@ -1493,7 +1529,7 @@ public sealed partial class SettingsPage : Page
         // 打开"真正在写日志的那一处"，不是本进程的安装目录。
         // 目标账户会话里的日志是**代理**写的，落在 %ProgramData%\Yomori\agent\external_logs；
         // 以前这里打开 <程序目录>\external_logs，对绝大多数用户来说是个永远不长的空文件夹。
-        var root = ExternalLogStore.PreferredRoot();
+        var root = SettingsMaintenanceCommands.ReadPreferredExternalLogFolder();
         VM.OpenDirectory(root.Path);
         SetExternalLogAction($"已请求打开：{root.Path}（{root.Label}）");
     }
@@ -1679,26 +1715,20 @@ public sealed partial class SettingsPage : Page
 
     private void OnUpdateProxyModeChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_syncing || UpdateProxyModeBox.SelectedItem is not KeyValuePair<string, string> item)
+        if (_syncing || _unloaded || !IsLoaded || UpdateProxyModeBox.SelectedItem is not KeyValuePair<string, string> item)
         {
             return;
         }
 
-        var mode = UpdateProxyModes.Normalize(item.Key);
-        var snapshot = VM.CaptureSettingsUiSnapshot();
-        if (snapshot.UpdateProxyMode != mode)
-        {
-            var correlation = Guid.NewGuid().ToString("N")[..12];
-            if (VM.TrySaveUpdateProxyMode(mode, correlation))
-                VM.AppendLog($"网络代理已切换为「{UpdateProxyModes.Label(mode)}」。");
-            else ShowSaveStatus(false, correlation);
-
-            // 换模式等于换出口：缓存里按旧模式建的 client 不能再复用
-            UpdateService.InvalidateClients();
-        }
-
-        // 只有"自定义"才需要地址与说明；切走时保留已填内容，不主动清空
-        ApplyProxyMode(mode, DescribeStoredProxy(VM.CaptureSettingsUiSnapshot().UpdateProxyUrl));
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        var result = VM.ApplySettingsProxyMode(item.Key, correlation);
+        var wasSyncing = _syncing;
+        _syncing = true;
+        try { UpdateProxyModeBox.SelectedIndex = IndexOfItem(UpdateProxyModes.Items, result.ActualMode); }
+        finally { _syncing = wasSyncing; }
+        if (!result.Saved) ShowSaveStatus(false, correlation);
+        // 只有实际的"自定义"模式显示地址与说明；切走时保留已填内容。
+        ApplyProxyMode(result.ActualMode, DescribeStoredProxy(result.ActualUrl));
     }
 
     private void ApplyProxyMode(string mode, string status = "")
@@ -1735,94 +1765,14 @@ public sealed partial class SettingsPage : Page
 
     private void OnUpdateProxyUrlLostFocus(object sender, RoutedEventArgs e)
     {
+        if (_syncing || _unloaded || !IsLoaded) return;
         var typed = (UpdateProxyUrlBox.Text ?? string.Empty).Trim();
         var correlation = Guid.NewGuid().ToString("N")[..12];
-        var commit = CommitProxyAddress(typed, correlation);
-        var changed = VM.CaptureSettingsUiSnapshot().UpdateProxyUrl != commit.Stored;
-        var saved = true;
-
-        if (changed)
-        {
-            saved = VM.TrySaveUpdateProxyUrl(commit.Stored, correlation);
-        }
-
-        // 只改密码时地址一字不变，缓存键也就没变 —— 必须显式让旧的 client 作废，
-        // 否则表现是"密码改了还是 407"（见 UpdateService.InvalidateClients）。
-        // 反过来，光标进出但什么都没改时不能动缓存，那等于每次失焦都新建一个连接池。
-        if (changed || commit.SecretTouched)
-        {
-            UpdateService.InvalidateClients();
-            if (saved) VM.AppendLog("网络代理：" + commit.Status);
-        }
-
-        // 回显落盘后的形状（密码不在里面），免得用户以为没存住又反复重填
-        if (typed != commit.Stored)
-        {
-            UpdateProxyUrlBox.Text = commit.Stored;
-        }
-
-        var status = saved ? commit.Status : $"代理地址暂未保存到配置。诊断编号 {correlation}。";
-        if (!saved)
-        {
-            FailureLog.Write("settings.proxy-address-not-saved", correlation: correlation);
-            ShowSaveStatus(false, correlation);
-        }
-        SetProxyHint(status);
-    }
-
-    /// <summary>
-    /// 把输入框里的内容落成"配置里该存的样子"：认证拆开，密码交给凭据管理器。
-    /// </summary>
-    private static (string Stored, string Status, bool SecretTouched) CommitProxyAddress(string typed, string correlation)
-    {
-        if (typed.Length == 0)
-        {
-            return WithoutProxyAuthentication(string.Empty, "地址已清空 —— 自定义代理不再使用，请求直连。", correlation);
-        }
-
-        if (!UpdateProxyModes.TryParse(typed, out var address))
-        {
-            FailureLog.Write("settings.proxy-address-invalid", correlation: correlation, level: FailureLog.Level.Warning);
-            // 解析不出来就原样存着，让用户自己改回来（静默清掉他填的东西更糟）。
-            // 状态里不回显地址本身 —— 未解析的串里可能带着密码。
-            return (typed, "地址解析不出来：这次请求会退回系统代理，请检查协议与端口。", false);
-        }
-
-        if (!address.HasUser)
-        {
-            return WithoutProxyAuthentication(address.StoredText, $"已保存代理 {address.Authority}（不使用认证）。", correlation);
-        }
-
-        if (address.Password.Length > 0 && !UpdateProxySecretStore.Save(address.User, address.Password, correlation))
-        {
-            FailureLog.Write("settings.proxy-credential-save", correlation: correlation);
-            return (address.StoredText,
-                $"代理地址已保存，但密码写不进 Windows 凭据管理器。诊断编号 {correlation}。",
-                false);
-        }
-
-        var tail = address.Password.Length > 0
-            ? "密码已存进 Windows 凭据管理器"
-            : "密码沿用上次保存的那份";
-
-        return (address.StoredText,
-            $"已保存代理 {address.Authority}（用户 {address.User}，{tail}）。",
-            address.Password.Length > 0);
-    }
-
-    /// <summary>
-    /// 取消代理认证时核对旧凭据是否删除，避免把删除失败显示为成功。
-    /// </summary>
-    private static (string Stored, string Status, bool SecretTouched) WithoutProxyAuthentication(
-        string address, string status, string correlation)
-    {
-        if (UpdateProxySecretStore.Read(correlation).Length == 0)
-        {
-            return (address, status, false);
-        }
-
-        if (UpdateProxySecretStore.Clear(correlation)) return (address, status, true);
-        return (address, $"{status} Windows 中的旧代理密码未能删除。诊断编号 {correlation}。", false);
+        var result = VM.ApplySettingsProxyAddress(typed, correlation);
+        // 读回实际落盘值；正常解析的代理地址已移除密码，旧无效地址编辑行为不变。
+        if (typed != result.ActualUrl) UpdateProxyUrlBox.Text = result.ActualUrl;
+        if (!result.Saved || result.CredentialConfirmed == false) ShowSaveStatus(false, correlation);
+        SetProxyHint(result.Status);
     }
 
     private bool _checkingScriptAdaptation;
@@ -2513,7 +2463,7 @@ public sealed partial class SettingsPage : Page
         try
         {
             // DescribeState 内部读凭据管理器，同步跑会拖住进页。
-            var text = await Task.Run(() => GitHubTokenStore.Default.DescribeState(correlation));
+            var text = await SettingsNetworkCommands.ReadGitHubTokenStatusAsync(correlation);
             if (seq != _tokenStateSeq || !IsCurrentLoad(generation)) return;
 
             RunOnUi(queue, () =>
@@ -2539,17 +2489,17 @@ public sealed partial class SettingsPage : Page
     /// </remarks>
     private async void OnSaveGitHubToken(object sender, RoutedEventArgs e)
     {
+        if (_unloaded || !IsLoaded) return;
         var action = ++_tokenActionSeq;
         ++_tokenStateSeq;
         var queue = DispatcherQueue;
         var generation = _loadGeneration;
         var correlation = Guid.NewGuid().ToString("N")[..12];
-        var store = GitHubTokenStore.Default;
         var stage = "settings.github-token-save";
         try
         {
-            var (saved, error) = store.Save(GitHubTokenBox.Password, correlation);
-            if (saved is null)
+            var (verification, error) = SettingsNetworkCommands.BeginGitHubTokenSave(GitHubTokenBox.Password, correlation);
+            if (verification is null)
             {
                 ShowStatus("没有保存：" + error + $" 诊断编号 {correlation}。");
                 return;
@@ -2559,27 +2509,23 @@ public sealed partial class SettingsPage : Page
             ShowStatus("已保存，正在向 GitHub 验证…");
             stage = "settings.github-token-verify";
             var network = VM.CaptureUpdateNetworkSettings();
-            var (state, message) = await GitHubTokenProbeRunner.ProbeAsync(UpdateService.NetworkClient(network), saved, correlation);
-
-            if (state == GitHubTokenProbe.Invalid)
+            var result = await verification.VerifyAsync(network);
+            if (result.Status == SettingsNetworkCommands.GitHubVerificationStatus.RejectedSuperseded)
             {
-                stage = "settings.github-token-remove-rejected";
-                var removal = store.RemoveRejected(saved, correlation);
-                if (removal == GitHubTokenStore.RejectedTokenRemoval.Superseded)
+                RunOnUi(queue, () =>
                 {
-                    RunOnUi(queue, () =>
-                    {
-                        if (action == _tokenActionSeq && IsCurrentLoad(generation)) RefreshGitHubTokenState();
-                    }, correlation);
-                    return;
-                }
-                ShowStatus(removal == GitHubTokenStore.RejectedTokenRemoval.Cleared
-                    ? "验证失败，已清除：" + message
-                    : $"GitHub 拒绝了令牌，清除未完成。诊断编号 {correlation}。");
+                    if (action == _tokenActionSeq && IsCurrentLoad(generation)) RefreshGitHubTokenState();
+                }, correlation);
                 return;
             }
-
-            ShowStatus(state == GitHubTokenProbe.Valid ? message : $"{message} 令牌已保存。诊断编号 {correlation}。");
+            ShowStatus(result.Status switch
+            {
+                SettingsNetworkCommands.GitHubVerificationStatus.Valid => result.Message,
+                SettingsNetworkCommands.GitHubVerificationStatus.RejectedCleared => "验证失败，已清除：" + result.Message,
+                SettingsNetworkCommands.GitHubVerificationStatus.RejectedRetained => $"GitHub 拒绝了令牌，清除未完成。诊断编号 {correlation}。",
+                SettingsNetworkCommands.GitHubVerificationStatus.Failed => $"令牌操作未完成。诊断编号 {correlation}。",
+                _ => $"{result.Message} 令牌已保存。诊断编号 {correlation}。",
+            });
         }
         catch (Exception error)
         {
@@ -2602,7 +2548,7 @@ public sealed partial class SettingsPage : Page
         ++_tokenActionSeq;
         ++_tokenStateSeq;
         var correlation = Guid.NewGuid().ToString("N")[..12];
-        if (!GitHubTokenStore.Default.Clear(correlation))
+        if (!SettingsNetworkCommands.ClearGitHubToken(correlation))
         {
             RunOnUi(DispatcherQueue, () => GitHubTokenState.Text = $"令牌清除失败。诊断编号 {correlation}。", correlation);
             return;

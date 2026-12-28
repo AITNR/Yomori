@@ -1,7 +1,6 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
-using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Linq;
 using System.Threading.Tasks;
@@ -35,6 +34,8 @@ public sealed partial class HomePage : Page
     public void OpenQuickDrawerForPreview() => SetQuickDrawerOpen(true, animate: false);
 
     private bool _isPageActive;
+    private IDisposable? _homeChannelsSubscription;
+    private IDisposable? _homeScopeTasksSubscription;
     private bool _showingQueueTab;
     private readonly ViewMotion _hudMotion = new();
     private bool _syncingDrawerSwitches;
@@ -60,8 +61,8 @@ public sealed partial class HomePage : Page
 
         VM.PropertyChanged += OnVmPropertyChanged;
         VM.ChannelMenuChanged += OnChannelsOrScopeChanged;
-        VM.Channels.CollectionChanged += OnChannelsCollectionChanged;
-        VM.ScopeTasks.CollectionChanged += OnScopeTasksCollectionChanged;
+        _homeChannelsSubscription = VM.WatchHomeChannels(OnChannelsCollectionChanged);
+        _homeScopeTasksSubscription = VM.WatchHomeScopeTasks(OnScopeTasksCollectionChanged);
         if (App.MainWindow is not null)
         {
             App.MainWindow.WallpaperStateChanged += OnWindowWallpaperStateChanged;
@@ -91,8 +92,10 @@ public sealed partial class HomePage : Page
 
         VM.PropertyChanged -= OnVmPropertyChanged;
         VM.ChannelMenuChanged -= OnChannelsOrScopeChanged;
-        VM.Channels.CollectionChanged -= OnChannelsCollectionChanged;
-        VM.ScopeTasks.CollectionChanged -= OnScopeTasksCollectionChanged;
+        _homeChannelsSubscription?.Dispose();
+        _homeChannelsSubscription = null;
+        _homeScopeTasksSubscription?.Dispose();
+        _homeScopeTasksSubscription = null;
         if (App.MainWindow is not null)
         {
             App.MainWindow.WallpaperStateChanged -= OnWindowWallpaperStateChanged;
@@ -124,8 +127,8 @@ public sealed partial class HomePage : Page
 
         if (e.PropertyName is nameof(MainViewModel.Channels))
         {
-            VM.Channels.CollectionChanged -= OnChannelsCollectionChanged;
-            VM.Channels.CollectionChanged += OnChannelsCollectionChanged;
+            _homeChannelsSubscription?.Dispose();
+            _homeChannelsSubscription = VM.WatchHomeChannels(OnChannelsCollectionChanged);
             RefreshAllStageWidgets();
             return;
         }
@@ -150,7 +153,7 @@ public sealed partial class HomePage : Page
         }
     }
 
-    private void OnChannelsCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    private void OnChannelsCollectionChanged()
     {
         if (_isPageActive)
         {
@@ -158,7 +161,7 @@ public sealed partial class HomePage : Page
         }
     }
 
-    private void OnScopeTasksCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    private void OnScopeTasksCollectionChanged()
     {
         if (_isPageActive)
         {
@@ -246,7 +249,8 @@ public sealed partial class HomePage : Page
         RightAvatarStrip.Children.Clear();
         var resources = Application.Current.Resources;
 
-        if (VM.Channels.Count == 0)
+        var channels = VM.CaptureHomeChannels();
+        if (channels.Count == 0)
         {
             var addBtn = new Button
             {
@@ -263,15 +267,12 @@ public sealed partial class HomePage : Page
 
         RightChannelDock.Visibility = Visibility.Visible;
 
-        foreach (var ch in VM.Channels)
+        foreach (var ch in channels)
         {
-            var embedClient = VM.GetSurfaceClient(ch.Id);
-            var mstscaxState = VM.MstscaxState(ch.Id);
-            var mstscaxLoggedIn = VM.GetMstscaxSurface(ch.Id)?.IsLoginComplete == true;
-            var connected = embedClient?.State == RdpClientState.Connected || mstscaxLoggedIn;
-            var loginPending = mstscaxState == MstscaxSurfaceState.Connected && !mstscaxLoggedIn;
-            var connecting = embedClient?.State == RdpClientState.Connecting
-                             || mstscaxState == MstscaxSurfaceState.Connecting;
+            var mstscaxLoggedIn = ch.MstscaxLoggedIn;
+            var connected = ch.Connected;
+            var loginPending = ch.LoginPending;
+            var connecting = ch.Connecting;
 
             var dotBrush = (Brush)resources[connected
                 ? "YomoriSuccessBrush"
@@ -632,7 +633,7 @@ public sealed partial class HomePage : Page
             HomeQuickDrawer.Visibility = Visibility.Collapsed;
             HomeQuickDrawer.Opacity = 1;
             HomeQuickDrawer.RenderTransform = null;
-            RightChannelDock.Visibility = VM.Channels.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            RightChannelDock.Visibility = VM.HasHomeChannels ? Visibility.Visible : Visibility.Collapsed;
             return;
         }
 

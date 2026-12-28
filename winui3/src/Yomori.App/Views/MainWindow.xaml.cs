@@ -55,6 +55,7 @@ public sealed partial class MainWindow : Window
     /// <summary>程序自己发起的退出（自动退出 / 托盘菜单退出）。为 true 时关闭拦截一律放行。</summary>
     private bool _exiting;
     private volatile bool _windowSubscriptionsClosed;
+    private IDisposable? _windowChannelsSubscription;
 
     /// <summary>收到 WM_QUERYENDSESSION：系统要关机/注销，必须放行，不能拦。</summary>
     private bool _systemShuttingDown;
@@ -173,7 +174,7 @@ public sealed partial class MainWindow : Window
         VM.SessionsChanged += OnVmChannelMenuChanged;
         VM.ChannelMenuChanged += OnVmChannelMenuChanged;
         VM.PropertyChanged += OnViewModelPropertyChanged;
-        VM.Channels.CollectionChanged += OnVmChannelsCollectionChanged;
+        _windowChannelsSubscription = VM.WatchWindowChannels(OnVmChannelsCollectionChanged);
 
         // M5：窗口关闭时释放内嵌连接（ycn_rdp_disconnect 语义 = 会话保留；原生事件循环线程须退出，
         // 否则非后台线程会拖住进程退出）
@@ -186,7 +187,8 @@ public sealed partial class MainWindow : Window
             VM.SessionsChanged -= OnVmChannelMenuChanged;
             VM.ChannelMenuChanged -= OnVmChannelMenuChanged;
             VM.PropertyChanged -= OnViewModelPropertyChanged;
-            VM.Channels.CollectionChanged -= OnVmChannelsCollectionChanged;
+            _windowChannelsSubscription?.Dispose();
+            _windowChannelsSubscription = null;
             VM.Notifications.Changed -= OnVmNotificationsChanged;
             Interlocked.Increment(ref _wallpaperRequestVersion);
             var correlation = Guid.NewGuid().ToString("N")[..12];
@@ -2707,8 +2709,7 @@ public sealed partial class MainWindow : Window
 
     private void OnVmChannelMenuChanged(object? sender, EventArgs e) => RebuildChannelMenuItems();
 
-    private void OnVmChannelsCollectionChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e) =>
-        RebuildChannelMenuItems();
+    private void OnVmChannelsCollectionChanged() => RebuildChannelMenuItems();
 
     private void OnVmNotificationsChanged(object? sender, EventArgs e) => ReceiveWindowEvent(UpdateNotifyChrome);
 
@@ -2740,7 +2741,7 @@ public sealed partial class MainWindow : Window
 
             if (VM.IsRunning && !_wasRunning)
             {
-                Announce($"开始执行，共 {VM.ScopeTasks.Count} 项", assertive: false);
+                Announce($"开始执行，共 {VM.LegacyScopeTaskCount} 项", assertive: false);
             }
             else if (!VM.IsRunning && _wasRunning)
             {

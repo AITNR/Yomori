@@ -9726,34 +9726,8 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         });
     }
 
-    private static RunPartResult BuildSessionCompletion(RdpChannelSession session, RdpChannelTick tick, bool stopped, bool abnormal)
-    {
-
-        var status = tick.Status;
-        var tag = session.DisplayName;
-
-        // 汇总正文优先取 Finished 事件的 Message。不要用 status.StatusText ——
-        // 常驻代理 1Hz 的 idle 心跳会把它覆盖成「代理在线，等待指令。」，
-        // 日志里已实证这个竞态真的命中过（汇总通知正文变成了一句废话）。
-        var summary = status?.Events.LastOrDefault(e => e.Kind == RdpEventKinds.Finished)?.Message;
-        if (string.IsNullOrWhiteSpace(summary))
-        {
-            summary = string.IsNullOrWhiteSpace(status?.StatusText) ? "全部任务结束" : status!.StatusText;
-        }
-
-        // 「手动停止」不是异常：代理对停止请求同样以 abnormal 收尾
-        // （旧副本更是直接把停止写成「已完成（有异常）」）。
-        // 主控端自己下发过停止请求，就按"停止"记 —— 与本地执行组的判定保持一致。
-        if (stopped)
-        {
-            summary = "已手动停止（本轮未跑完）";
-        }
-
-        // 异常时把"哪个任务、为什么"一并收回：状态栏与运行日志都要能说出来
-        var reasons = abnormal ? CollectSessionAbnormalReasons(session, status) : null;
-
-        return new RunPartResult($"通道「{tag}」", true, abnormal, summary, reasons, stopped);
-    }
+    private static RunPartResult BuildSessionCompletion(RdpChannelSession session, RdpChannelTick tick, bool stopped, bool abnormal) =>
+        RunHostActions.BuildRemoteCompletion(session.DisplayName, tick.Status, session.Events, session.StallReasons, stopped, abnormal);
 
     private void PublishSessionCompletion(RdpChannelSession session, string summary, string commandId)
     {
@@ -9773,64 +9747,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         RunCompletionStep("dispatch.log-channel-completion", commandId, () =>
             AppendChannelLog(session, $"远程执行结束：{summary}（会话处理方式：{SessionFinishModes.Label(finishMode)}）。"));
         RunCompletionStep("dispatch.release-finished-surface", commandId, () => ScheduleSurfaceReleaseAfterFinish(session, finishMode, commandId));
-    }
-
-    /// <summary>
-    /// 从一条通道本轮的事件流里捞出异常任务的结束原因。
-    ///
-    /// <para>代理的 Finished 事件正文只有「已完成（有异常）」这一句 —— 那是结论、不是原因。
-    /// 真正的原因在带 <c>IsAbnormal</c> 的 TaskDone 事件里（`启动失败，已跳过` /
-    /// `脚本不存在，已跳过` / `超时处理：…`），任务名单独放在 <c>TaskName</c> 上。</para>
-    ///
-    /// <para>优先读主控端累积的 <see cref="RdpChannelSession.Events"/>（它跨 idle 心跳保留），
-    /// 拿不到再退回本次 tick 的快照；两者都没有就明说"没有具体原因"，
-    /// 而不是拿收尾语冒充原因。</para>
-    /// </summary>
-    private static IReadOnlyList<string> CollectSessionAbnormalReasons(RdpChannelSession session, RdpStatus? status)
-    {
-        IEnumerable<RdpTaskEvent> source = session.Events.Count > 0
-            ? session.Events
-            : status?.Events ?? new List<RdpTaskEvent>();
-
-        var reasons = session.StallReasons.Take(RunSummary.MaxReasons).ToList();
-        string? finished = null;
-
-        foreach (var ev in source)
-        {
-            if (!ev.IsAbnormal)
-            {
-                continue;
-            }
-
-            if (ev.Kind == RdpEventKinds.Finished)
-            {
-                finished ??= ev.Message;
-                continue;
-            }
-
-            if (ev.Kind != RdpEventKinds.TaskDone)
-            {
-                continue;
-            }
-
-            var name = string.IsNullOrWhiteSpace(ev.TaskName) ? "（未知任务）" : ev.TaskName.Trim();
-            var detail = string.IsNullOrWhiteSpace(ev.Message) ? "异常结束" : ev.Message.Trim();
-            var line = ev.Result.Code is "preview_stall" or "preview_stall_cleanup_unconfirmed" ? ev.Headline : $"任务「{name}」{detail}";
-
-            if (!reasons.Contains(line) && reasons.Count < RunSummary.MaxReasons)
-            {
-                reasons.Add(line);
-            }
-        }
-
-        if (reasons.Count == 0)
-        {
-            reasons.Add(string.IsNullOrWhiteSpace(finished)
-                ? "代理没有上报具体原因（详见「运行日志」里该通道的输出）"
-                : $"代理只报告了「{finished.Trim()}」，没有具体任务原因（详见「运行日志」里该通道的输出）");
-        }
-
-        return reasons;
     }
 
     /// <summary>

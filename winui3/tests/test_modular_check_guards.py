@@ -154,6 +154,7 @@ class OfflineGuardTests(unittest.TestCase):
     def calendar_check(self, attribute, method_name, old, new):
         path = {
             "store": calendar.cs.APP / "Services" / "CalendarStore.cs",
+            "run_rules": Path(calendar.__file__).resolve().parents[1] / "src/Yomori.Core/Domain/Calendar/CalendarRunRules.cs",
             "bindings": calendar.cs.APP / "Services" / "CalendarDispatchBindings.cs",
             "clock": calendar.cs.APP / "ViewModels" / "MainViewModel.CalendarClock.cs",
             "dispatch": calendar.cs.APP / "ViewModels" / "MainViewModel.CalendarDispatch.cs",
@@ -179,18 +180,17 @@ class OfflineGuardTests(unittest.TestCase):
     def test_calendar_store_mutations_are_detected(self):
         with self.subTest(change="duplicate-token-in-request"):
             self.calendar_check(
-                "store", "test_store_first_binding_noop_and_duplicate_token_contracts",
-                "if (!claimedTokens.Add(candidate.Token)) continue;", "")
+                "run_rules", "test_store_first_binding_noop_and_duplicate_token_contracts",
+                "reserveAttemptedTokens: true,", "reserveAttemptedTokens: false,")
         with self.subTest(change="foreign-batch-overwrite"):
             self.calendar_check(
-                "store", "test_store_first_binding_noop_and_duplicate_token_contracts",
-                "            return false;\n        if (preserveDispatchFailure && run.Status == \"dispatch_failed\") return false;",
-                "            incomingBatch = boundBatch;\n        if (preserveDispatchFailure && run.Status == \"dispatch_failed\") return false;")
+                "run_rules", "test_store_first_binding_noop_and_duplicate_token_contracts",
+                "if (!string.Equals(current.BatchId, incomingBatch, StringComparison.Ordinal))", "if (false)")
         with self.subTest(change="noop-write"):
             self.calendar_check(
                 "store", "test_store_first_binding_noop_and_duplicate_token_contracts",
-                "        if (!changed) return true;\n        Write(data);",
-                "        Write(data);")
+                "        if (!decision.ShouldWrite) return true;\n        run.BatchId = decision.State.BatchId;",
+                "        run.BatchId = decision.State.BatchId;")
         with self.subTest(change="unlocked-claim-read"):
             self.calendar_check(
                 "store", "test_store_first_binding_noop_and_duplicate_token_contracts",

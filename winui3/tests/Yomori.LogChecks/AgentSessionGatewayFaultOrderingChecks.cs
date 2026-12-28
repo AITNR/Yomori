@@ -3,6 +3,8 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Yomori.Models;
@@ -15,8 +17,60 @@ internal static class AgentSessionGatewayFaultOrderingChecks
     internal static async Task CheckAsync(string baseDir)
     {
         Directory.CreateDirectory(baseDir);
+        CheckCanonicalCaptureIdentityAndLifetime(baseDir);
         await CheckConfigureTasksFailureAfterTransportAsync(baseDir);
         await CheckResetStatusFailureAfterTransportAsync(baseDir);
+    }
+
+    private static void CheckCanonicalCaptureIdentityAndLifetime(string baseDir)
+    {
+        using var temp = new ScenarioDirectory(baseDir);
+        var projector = new AgentLogProjector(baseDirectory: temp.Path);
+        var source = SyntheticCaptureSource(1, "a50300000011", "[DEBUG] synthetic first ineligible row");
+        source.Level = "debug";
+        var ineligible = projector.Project(source);
+        Assert(ineligible.All(row => row.RawCaptureId.Length == 0),
+            "an ineligible source projection cannot consume the canonical rule identity");
+        source.Message = "[ERROR] synthetic canonical first row";
+        source.Level = "error";
+        var first = projector.Project(source);
+        Assert(first.Count(row => row.RawCaptureId == source.RawCaptureId) == 1,
+            "the first eligible projection must claim the source's canonical identity");
+        source.Message = "[ERROR] synthetic canonical second row";
+        var second = projector.Project(source);
+        Assert(second.Count > 0 && second.All(row => row.RawCaptureId.Length == 0),
+            "a second nonempty projection of the same live source must not duplicate the capture identity");
+        var other = SyntheticCaptureSource(2, "a50300000012", "[ERROR] synthetic independent source");
+        Assert(projector.Project(other).Count(row => row.RawCaptureId == other.RawCaptureId) == 1,
+            "a different source owns its own capture identity");
+
+        var released = ProjectShortLivedCaptureSource(projector);
+        // The source is created only in a non-inlined method; no queued model is used.
+        // Keep the projector itself live so the test cannot pass by collecting its entire table.
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+        GC.WaitForPendingFinalizers();
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+        Assert(!released.TryGetTarget(out _), "completed capture source frames must not be retained by a long-lived projector");
+        GC.KeepAlive(projector);
+        projector.Reset();
+        source.Message = "[ERROR] synthetic canonical after reset";
+        Assert(projector.Project(source).Count(row => row.RawCaptureId == source.RawCaptureId) == 1,
+            "reset clears the still-live source's capture identity before a new run");
+    }
+
+    private static LogFrame SyntheticCaptureSource(long seq, string captureId, string message) => new()
+    {
+        Id = "a50300000001", Seq = seq, TaskName = "capture-lifetime-fixture",
+        Message = message, Level = "error", RawCaptureId = captureId,
+    };
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference<LogFrame> ProjectShortLivedCaptureSource(AgentLogProjector projector)
+    {
+        var source = SyntheticCaptureSource(3, "a50300000013", "[ERROR] synthetic short lived source");
+        Assert(projector.Project(source).Count(row => row.RawCaptureId == source.RawCaptureId) == 1,
+            "the collectible source must actually have claimed a capture identity");
+        return new WeakReference<LogFrame>(source);
     }
 
     private static async Task CheckConfigureTasksFailureAfterTransportAsync(string baseDir)
@@ -206,19 +260,23 @@ internal static class AgentSessionGatewayFaultOrderingChecks
         var taskPipelinesField = RequireProjectorField(
             "_taskPipelines",
             typeof(Dictionary<string, (ExternalLogPipeline, IReadOnlyList<string>)>));
-        var capturedSourcesField = RequireProjectorField("_capturedSources", typeof(HashSet<LogFrame>));
+        var capturedSourcesField = RequireProjectorField("_capturedSources", typeof(ConditionalWeakTable<LogFrame, object>));
         var taskPipelines = (Dictionary<string, (ExternalLogPipeline Pipeline, IReadOnlyList<string>? Keywords)>)
             (taskPipelinesField.GetValue(projector) ?? throw new InvalidOperationException(
                 "AgentLogProjector._taskPipelines unexpectedly contained null"));
-        var capturedSources = (HashSet<LogFrame>)
+        var capturedSources = (ConditionalWeakTable<LogFrame, object>)
             (capturedSourcesField.GetValue(projector) ?? throw new InvalidOperationException(
                 "AgentLogProjector._capturedSources unexpectedly contained null"));
-        capturedSources.Add(new LogFrame
+        // Seed evidence through the real projection path, not by mutating the marker table.
+        // The callback and post-reset assertion strongly hold this key, so GC cannot fake a reset.
+        var markerFrame = new LogFrame
         {
-            Id = previousId,
-            Seq = 1,
-            RawCaptureId = "marker000001",
-        });
+            Id = previousId, Seq = 1, TaskName = previousTask.DisplayName,
+            Message = "[ERROR] synthetic reset marker", Level = "error", RawCaptureId = "marker000001",
+        };
+        Assert(projector.Project(markerFrame).Any(row => row.RawCaptureId == markerFrame.RawCaptureId) &&
+               capturedSources.TryGetValue(markerFrame, out _),
+            "the previous live source must establish a real capture marker before injection");
         var resetFault = new OneShotResetFaultAdapter(taskPipelines, sentinelKey);
         var faultPipeline = new ExternalLogPipeline(view: null, maafw: null, adapter: resetFault);
         Assert(taskPipelines.ContainsKey(previousTask.DisplayName),
@@ -243,7 +301,7 @@ internal static class AgentSessionGatewayFaultOrderingChecks
                     callbackCount++;
                     callbackObservedPreviousStatus = gateway.TryReadStatus() is
                         { CommandId: previousId, Phase: "running" };
-                    callbackObservedCapturedMarker = capturedSources.Count == 1;
+                    callbackObservedCapturedMarker = capturedSources.TryGetValue(markerFrame, out _);
                     confirm();
                 });
                 return gatewaySent;
@@ -264,8 +322,8 @@ internal static class AgentSessionGatewayFaultOrderingChecks
         Assert(!string.IsNullOrWhiteSpace(gateway.LastError) &&
                gateway.LastError.Contains("下发指令失败", StringComparison.Ordinal),
             "the post-transport ResetStatus failure must be visible through LastError");
-        Assert(capturedSources.Count == 0,
-            "ResetStatus must pass through AgentLogProjector._capturedSources before the injected reset failure");
+        Assert(!capturedSources.TryGetValue(markerFrame, out _),
+            "ResetStatus must clear the strongly held previous source's capture marker before the injected reset failure");
         Assert(taskPipelines.TryGetValue(previousTask.DisplayName, out var retainedPipeline) &&
                ReferenceEquals(retainedPipeline.Pipeline, faultPipeline) &&
                !taskPipelines.ContainsKey(nextTask.DisplayName),

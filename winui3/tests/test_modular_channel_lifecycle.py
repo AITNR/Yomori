@@ -1090,8 +1090,17 @@ class ChannelLifecycleChecks(unittest.TestCase):
             self.assertEqual(scenario.count("gateway.WriteCommand(nextCommand,"), 1)
             self.assertIn("Assert(!gatewaySent && !sessionSent && transportWritten,", scenario)
             self.assertIn("await ReadCommandAsync(reader, nextId, nextTask.DisplayName, token);", scenario)
-        self.assertIn("callbackObservedCapturedMarker = capturedSources.Count == 1;",
+        self.assertIn("callbackObservedCapturedMarker = capturedSources.TryGetValue(markerFrame, out _);",
                       block(reset, "gatewaySent = gateway.WriteCommand(nextCommand, () =>"))
+        self.assertIn("typeof(ConditionalWeakTable<LogFrame, object>)", reset)
+        self.ordered(reset, "projector.Project(markerFrame).Any", "capturedSources.TryGetValue(markerFrame, out _)",
+                     "gatewaySent = gateway.WriteCommand(nextCommand, () =>",
+                     "Assert(!capturedSources.TryGetValue(markerFrame, out _)")
+        lifetime = block(fixture, "private static void CheckCanonicalCaptureIdentityAndLifetime(")
+        self.ordered(lifetime, "projector.Project(source)", "first.Count(", "second.Count > 0",
+                     "ProjectShortLivedCaptureSource(projector)", "GC.Collect(", "!released.TryGetTarget(out _)",
+                     "GC.KeepAlive(projector)", "projector.Reset()")
+        self.assertIn("[MethodImpl(MethodImplOptions.NoInlining)]", fixture)
         fault = block(block(fixture, "class OneShotResetFaultAdapter"), "public void Reset()")
         self.ordered(fault, "Interlocked.Increment(ref _resetCalls) == 1",
                      "_taskPipelines.TryGetValue(_sentinelKey, out var sentinel)",

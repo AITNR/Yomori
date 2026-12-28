@@ -15,6 +15,7 @@ internal static class RunCoordinatorChecks
         CheckPlanAndCancellation();
         CheckFirstLocalRegistration();
         CheckLaunchAdmissions();
+        CheckHostSettlementLedger();
         CheckHostActions();
         CheckRegistrationAndOwnership();
         CheckStartupAndFailures();
@@ -869,6 +870,64 @@ internal static class RunCoordinatorChecks
             "Old batches, channels and instances cannot exchange launch authority.");
     }
 
+    private static void CheckHostSettlementLedger()
+    {
+        var ledger = new RunHostSettlementLedger<object, object>("real-host");
+        var remote = new object();
+        var local = new object();
+        var replacement = new object();
+        var remoteCommand = new RunCommandRequest("real-host", "channel", "remote-first", null, true, 1);
+        var localCommand = new RunCommandRequest("real-host", "", "local", null, false, 1);
+        var replacementCommand = new RunCommandRequest("real-host", "channel", "remote-second", null, true, 1);
+        var firstResult = new object();
+        var secondResult = new object();
+        var thirdResult = new object();
+        Check(!ledger.TryFinalize() && ledger.PendingCount == 0 && ledger.Results.Count == 0,
+            "Empty ledger never finalizes.");
+        Check(!ledger.TryRegister(remote, new RunCommandRequest("other", "channel", "remote-first", null, true, 1)) &&
+            ledger.TryRegister(remote, remoteCommand) && !ledger.TryRegister(remote, remoteCommand) &&
+            ledger.TryRegister(local, localCommand) && ledger.PendingCount == 2,
+            "Only current-batch, exact registered instances get slots.");
+        Check(ledger.TryReserveLaunch(remote, "channel", "remote-first", "cmd") &&
+            ledger.TakeWriteDirective(remote, "channel", "remote-first", "cmd") is { Kind: RunDirectiveKind.WriteCommand } &&
+            ledger.TryCancelPendingLaunch(remote) && ledger.IsPending(remote),
+            "Already authorized writes keep the pending slot available to the actual host stop path.");
+        Check(ledger.TryReserveLaunch(local, "", "local", null) && ledger.TryCancelPendingLaunch(local) && ledger.IsPending(local) &&
+            ledger.TakeWriteDirective(local, "", "local", null) is null,
+            "Stop intent cancels a local unconsumed authorization but never settles it.");
+        Check(ledger.TryAcceptHostResult(remote, firstResult) && !ledger.TryAcceptHostResult(remote, secondResult) &&
+            !ledger.TryRegister(remote, remoteCommand) && ledger.PendingCount == 1 && !ledger.TryFinalize(),
+            "An actual remote host completion with no synthetic terminal evidence stays single-use; the other session is pending.");
+        var beforeAppend = ledger.Results;
+        Check(ledger.TryRegister(replacement, replacementCommand) && ledger.PendingCount == 2 &&
+            !ledger.TryReserveLaunch(remote, "channel", "remote-first", "cmd"),
+            "A replacement object in the same channel may register; the retired object cannot take another admission.");
+        Check(ledger.TryAcceptHostResult(local, secondResult) && !ledger.TryFinalize() &&
+            ledger.TryAcceptHostResult(replacement, thirdResult) &&
+            ReferenceEquals(beforeAppend[0], firstResult) && beforeAppend.Count == 1 &&
+            ledger.Results.Count == 3 && ReferenceEquals(ledger.Results[1], secondResult) && ReferenceEquals(ledger.Results[2], thirdResult),
+            "Actual local and replacement outcomes are accepted in order, without mutating any former snapshot.");
+        if (beforeAppend is object[] copy) copy[0] = secondResult;
+        Check(ReferenceEquals(ledger.Results[0], firstResult) && ledger.TryFinalize() && !ledger.TryFinalize() &&
+            !ledger.TryRegister(new object(), replacementCommand) && ledger.IsFinalized,
+            "Snapshot mutation cannot affect ledger, and finalization cannot reopen the batch.");
+
+        var raced = new RunHostSettlementLedger<object, object>("race");
+        var owner = new object();
+        var cmd = new RunCommandRequest("race", "", "one", null, false, 1);
+        var registered = 0;
+        var reserved = 0;
+        var writes = 0;
+        var completed = 0;
+        System.Threading.Tasks.Parallel.For(0, 16, _ => { if (raced.TryRegister(owner, cmd)) System.Threading.Interlocked.Increment(ref registered); });
+        System.Threading.Tasks.Parallel.For(0, 16, _ => { if (raced.TryReserveLaunch(owner, "", "one", null)) System.Threading.Interlocked.Increment(ref reserved); });
+        System.Threading.Tasks.Parallel.For(0, 16, _ => { if (raced.TakeWriteDirective(owner, "", "one", null) is not null) System.Threading.Interlocked.Increment(ref writes); });
+        System.Threading.Tasks.Parallel.For(0, 16, _ => { if (raced.TryAcceptHostResult(owner, firstResult)) System.Threading.Interlocked.Increment(ref completed); });
+        Check(registered == 1 && reserved == 1 && writes == 1 && completed == 1 && raced.Results.Count == 1 &&
+            raced.PendingCount == 0 && !raced.TryRegister(owner, cmd) && raced.TryFinalize(),
+            "Concurrent duplicate host gate operations accept exactly one registration, write, completion and finalization.");
+    }
+
     private static void CheckHostActions()
     {
         var tasks = new[]
@@ -925,6 +984,23 @@ internal static class RunCoordinatorChecks
             RunHostActions.ShouldAwaitCommandReceipt(true, false) && RunHostActions.ShouldAwaitCommandReceipt(true, true),
             "Only a failure with no transport confirmation can follow the unsent path.");
         postTransportSession.ReleaseGatewayOwnership("post-transport-command");
+
+        var finished = new RdpTaskEvent { Kind = RdpEventKinds.Finished, IsAbnormal = true, Message = "已结束（异常）" };
+        var failedTask = new RdpTaskEvent { Kind = RdpEventKinds.TaskDone, IsAbnormal = true, TaskName = " test ", Message = " 启动失败，已跳过 " };
+        var idleStatus = new RdpStatus { StatusText = "代理在线，等待指令。", Events = [finished] };
+        var composed = RunHostActions.BuildRemoteCompletion("synthetic", idleStatus, [failedTask, failedTask, finished],
+            ["stall marker"], stopped: false, abnormal: true);
+        Check(composed.Label == "通道「synthetic」" && composed.Summary == "已结束（异常）" && composed.Abnormal &&
+            composed.Reasons!.SequenceEqual(new[] { "stall marker", "任务「test」启动失败，已跳过" }),
+            "Actual Finished beats idle heartbeat; the accumulated task reason is deduplicated after existing stall evidence.");
+        var stoppedResult = RunHostActions.BuildRemoteCompletion("synthetic", idleStatus, [failedTask], [], stopped: true, abnormal: false);
+        Check(stoppedResult.Stopped && !stoppedResult.Abnormal && stoppedResult.Reasons is null &&
+            stoppedResult.Summary == "已手动停止（本轮未跑完）", "Manual stop summary has no abnormal reasons.");
+        var fallbackResult = RunHostActions.BuildRemoteCompletion("synthetic", idleStatus, [], [], stopped: false, abnormal: true);
+        Check(fallbackResult.Reasons!.Single().StartsWith("代理只报告了「已结束（异常）」", StringComparison.Ordinal),
+            "When no specific failed task was received, the only terminal report is explicitly labeled insufficient.");
+        Check(RunHostActions.BuildRemoteCompletion("synthetic", null, [], [], stopped: false, abnormal: false).Summary == "全部任务结束",
+            "Missing status keeps the existing completion summary fallback.");
     }
 
     private static void CheckRegistrationAndOwnership()

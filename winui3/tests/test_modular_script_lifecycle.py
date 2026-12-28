@@ -1510,14 +1510,43 @@ class LocalScriptLifecycle(unittest.TestCase):
                 "return FinishLaunchFailure(failure, complete);")
 
     def test_subtask_stop_and_join_precede_resource_release(self):
-        ordered(method(self.runner, "RunOneTask"), "RunSubtasksAsync(task, clock, subtaskStop.Token, step.Cleanup)",
-                "finally", "if (outcome != RunOutcome.Continue || step.Cleanup.Failure is not null)",
-                "subtaskStop.Cancel()", "catch (Exception error)", "step.Cleanup.Record(new CleanupResult(false,",
-                "subtasks.GetAwaiter().GetResult()", "catch (Exception error)", "step.Cleanup.Record(new CleanupResult(false,",
-                "finally", "RecordCandidateProcesses(", "Interlocked.Decrement(ref s_liveTaskWorkers)",
-                "Interlocked.Decrement(ref _liveTaskWorkers)", "QueueAllTrackedProcessesForDisposeIfFinished()",
+        host = method(self.runner, "RunOneTask")
+        ordered(host, "new TaskProcessScope(beforePids, baselineComplete, cleanupId)",
+                "using var subtasks = new ScriptSubtaskService.SubtaskRun(_stopCancellation.Token)",
+                "Interlocked.Increment(ref s_liveTaskWorkers)", "Interlocked.Increment(ref _liveTaskWorkers)",
+                "RunOneTaskCore(task, index, total, step, () => { if (!task.HasEnabledSubtasks) return;",
+                "subtasks.StartWorker((clock, cancellation) => RunSubtasksAsync(task, clock, cancellation, step.Cleanup));",
+                "}, scope, out scriptExited)", "catch (Exception error) when (scope.Started)",
+                "finally { try { subtasks.JoinWorker(task, outcome, step.Cleanup, () => _stopRequested, _correlation, Log); }",
+                "finally", "LearnScriptDescendants(scope)", "RecordCandidateProcesses(",
+                "Interlocked.Decrement(ref s_liveTaskWorkers)", "Interlocked.Decrement(ref _liveTaskWorkers)",
+                "QueueAllTrackedProcessesForDisposeIfFinished()",
                 "if (scriptExited && closeGames && !_stopRequested)", "step.Cleanup.Check(", "CloseGamesAfterScriptExit(",
                 "return step.Cleanup.Resolve(outcome, _stopRequested);")
+        for token in ("SubtaskRun(", "subtasks.StartWorker(", "subtasks.JoinWorker("):
+            self.assertEqual(host.count(token), 1)
+        for token in ("CreateLinkedTokenSource(", "Task.Run(", "GetAwaiter(", "subtaskStop"):
+            self.assertNotIn(token, host)
+
+        workers = block(self.subtask, self.subtask.index("class SubtaskRun"))
+        self.assertIn("privatereadonlyCancellationTokenSource_stop=CancellationTokenSource.CreateLinkedTokenSource(parentStop);", workers)
+        self.assertIn("privateTask?_worker;", workers)
+        self.assertIn("publicvoidDispose()=>_stop.Dispose();", workers)
+        self.assertEqual(method(self.subtask, "StartWorker"),
+                         "varclock=Stopwatch.StartNew();_worker=Task.Run(()=>run(clock,_stop.Token));")
+        # No cancellation callback or join exception can bypass the one shared cleanup record or the join.
+        # Exact masked statements prohibit dead branches and early returns as well as dropped guards.
+        self.assertEqual(method(self.subtask, "JoinWorker"),
+                         "varworker=_worker;if(workerisnotnull){"
+                         "if(outcome!=RunOutcome.Continue||cleanup.Failureisnotnull){"
+                         "try{_stop.Cancel();}catch(Exceptionerror){"
+                         "cleanup.Record(newCleanupResult(false,,correlation));FailureLog.Write(,error,correlation);}}"
+                         "try{worker.GetAwaiter().GetResult();}catch(Exceptionerror){"
+                         "cleanup.Record(newCleanupResult(false,,correlation));FailureLog.Write(,error,correlation);}}"
+                         "elseif(task.HasEnabledSubtasks&&!stopRequested()){Log(task.DisplayName);}")
+        for token in ("ProcessLauncher", "TaskProcessScope", "ProcessHelper", "Terminate(", "CleanupForStop",
+                      "TrackProcess", "_currentProcesses", "CaptureStopTargets", "RaiseTaskCompleted", "RaiseFinished"):
+            self.assertNotIn(token, workers)
         self.assertEqual(method(self.runner, "RunSubtasksAsync"),
             "returnScriptSubtaskService.RunSubtasksAsync(task,clock,cancellation,cleanup,"
             "()=>_pauseRequested,_correlation,CapturePidSnapshot,Log);")
@@ -1527,6 +1556,26 @@ class LocalScriptLifecycle(unittest.TestCase):
                 "catch (OperationCanceledException", "return;", "catch (Exception ex)", "finally",
                 "if (!exited) cleanup.Record(StopSubtaskProcess(process, correlation))", "replayErrors.FinishAsync()",
                 "DisposeSubtaskProcess(process, correlation)")
+
+    def test_parent_subtask_scope_mutations_cannot_bypass_join_or_own_processes(self):
+        test_name = "test_subtask_stop_and_join_precede_resource_release"
+        cases = (
+            ("runner", "subtasks.JoinWorker(task, outcome, step.Cleanup, () => _stopRequested, _correlation, Log);",
+             "if (false) subtasks.JoinWorker(task, outcome, step.Cleanup, () => _stopRequested, _correlation, Log);"),
+            ("runner", "using var subtasks = new ScriptSubtaskService.SubtaskRun(_stopCancellation.Token);",
+             "var subtasks = new ScriptSubtaskService.SubtaskRun(_stopCancellation.Token);"),
+            ("subtask", "CancellationTokenSource.CreateLinkedTokenSource(parentStop)", "new CancellationTokenSource()"),
+            ("subtask", "public void Dispose() => _stop.Dispose();", "public void Dispose() { }"),
+            ("subtask", "if (outcome != RunOutcome.Continue || cleanup.Failure is not null)",
+             "if (outcome != RunOutcome.Continue && cleanup.Failure is not null)"),
+            ("subtask", "try { _stop.Cancel(); }", "try { if (false) _stop.Cancel(); }"),
+            ("subtask", "try { worker.GetAwaiter().GetResult(); }", "try { if (false) worker.GetAwaiter().GetResult(); }"),
+            ("subtask", "_worker = Task.Run(() => run(clock, _stop.Token));",
+             "ProcessLauncher.Start(null, null, null); _worker = Task.Run(() => run(clock, _stop.Token));"),
+        )
+        for owner, before, after in cases:
+            with self.subTest(mutation=before):
+                self.assert_mutation_is_detected(owner, before, after, test_name)
 
     def test_subtask_exit_requires_poll_evidence_even_after_gui_setup_failure(self):
         self.assertEqual(method(self.runner, "StopSubtaskProcess"),
@@ -2464,9 +2513,17 @@ class LocalScriptLifecycle(unittest.TestCase):
                 "test_empty_sets_need_complete_evidence_and_manual_wait_has_no_false_failure")
 
     def test_memory_cleanup_checks_execute_stop_and_window_refresh_paths(self):
-        checks = "".join(source(WINUI / "tests/RunnerMemoryChecks/ScriptCleanupChecks.cs").split())
-        ordered(checks, "CheckTaskProcessScopeIntegration();", "new ScriptRunner.TaskProcessScope(",
+        checks_source = source(WINUI / "tests/RunnerMemoryChecks/ScriptCleanupChecks.cs")
+        checks = "".join(checks_source.split())
+        ordered(checks, "CheckTaskProcessScopeIntegration();", "CheckParentSubtaskRun();", "new ScriptRunner.TaskProcessScope(",
                 ".RecordWindowTargets(", ".Stop(", "ResolvesCleanupUnconfirmed(")
+        parent = method(checks_source, "CheckParentSubtaskRun")
+        ordered(parent, "new SubtaskRun(parentStop.Token)", "run.StartWorker(", "run.JoinWorker(task, Outcome.Continue,",
+                "Check(normalJoined && cleanup.Failure is null", "run.JoinWorker(task, Outcome.StopAll, cleanup,",
+                "Check(canceledJoined && cleanup.Failure is null && !parentStop.IsCancellationRequested,",
+                "run.JoinWorker(task, Outcome.StopAll, failing,", "Check(joinedAfterCancelFailure && failing.Failure ==",
+                "sticky.Record(first)", "run.JoinWorker(task, Outcome.Continue, sticky,", "Check(stickyCanceled && sticky.Failure == first,",
+                "parentStop.Cancel()", "Check(linkedStop && cleanup.Failure is null,")
         self.assertIn("TaskKinds.Wait", checks)
         self.assertIn("TaskKinds.Finish", checks)
 

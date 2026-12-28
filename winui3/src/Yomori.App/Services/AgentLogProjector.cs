@@ -1,6 +1,7 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Yomori.Models;
@@ -26,8 +27,10 @@ public sealed class AgentLogProjector
     private readonly Dictionary<string, (ExternalLogPipeline Pipeline, IReadOnlyList<string>? Keywords)> _taskPipelines = new(StringComparer.Ordinal);
     private readonly TaskLogQueue<LogFrame> _pending = new();
     private readonly HashSet<string> _activeTasks = new(StringComparer.Ordinal);
-    // 一条源行可以投影成多行；规则捕获身份只交给其中一条 canonical 输出。
-    private readonly HashSet<LogFrame> _capturedSources = new();
+    // 同一原始帧的多条投影共享一个捕获身份；待处理队列持有帧期间标记有效。
+    // 弱键不把已投影的原始日志正文强留到整次长任务结束；值不持有源帧。
+    private static readonly object CapturedSourceMarker = new();
+    private readonly ConditionalWeakTable<LogFrame, object> _capturedSources = new();
 
     internal TaskLogModel.Usage? ModelUsage { get; set; }
 
@@ -205,11 +208,10 @@ public sealed class AgentLogProjector
 
     private bool ClaimRuleCapture(LogFrame template, ExternalLogLine line)
     {
-        if (template.RawCaptureId.Length == 0 || _capturedSources.Contains(template)) return false;
+        if (template.RawCaptureId.Length == 0) return false;
         if (!ExternalLogFilter.ShouldArchive(line.Level) ||
             (line.PanelText.Length == 0 && line.ArchiveText.Length == 0)) return false;
-        _capturedSources.Add(template);
-        return true;
+        return _capturedSources.TryAdd(template, CapturedSourceMarker);
     }
 
     /// <summary>

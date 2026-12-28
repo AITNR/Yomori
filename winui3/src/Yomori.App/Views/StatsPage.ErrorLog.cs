@@ -85,39 +85,11 @@ public sealed partial class StatsPage
 
     private Task<TimelineErrorLog> LoadTimelineErrorLogAsync(TimelineEvent item)
     {
-        var channel = GetTimelineLogChannel(item);
+        var source = VM.CaptureStatsTimelineLogSource(item.Source, item.Task, item.Error.Channel, item.Error.ScreenshotPath);
+        var channel = source.Channel;
         if (channel is null)
             return Task.FromResult(TimelineErrorLog.Unavailable("无法确定这次异常对应的日志通道。"));
-
-        var paths = VM.Config.Tasks.Where(task =>
-                string.Equals(task.DisplayName, item.Task, StringComparison.OrdinalIgnoreCase) &&
-                (channel == ExternalLogStore.LocalChannelTag
-                    ? !VM.Config.Rdp.Enabled || string.IsNullOrEmpty(task.ChannelId)
-                    : VM.Config.Rdp.Channels.Any(configured => configured.Id == task.ChannelId &&
-                        string.Equals(Path.GetFileName(RdpChannelPaths.AgentBridgeDir(configured.User)),
-                            channel, StringComparison.OrdinalIgnoreCase))))
-            .Select(task => task.ScriptPath).Where(path => !string.IsNullOrWhiteSpace(path))
-            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        return Task.Run(() => ReadTimelineErrorLog(item, channel) with { ScriptPath = paths.Length == 1 ? paths[0] : null });
-    }
-
-    private string? GetTimelineLogChannel(TimelineEvent item)
-    {
-        if (item.Error.Channel.Length > 0) return item.Error.Channel;
-        if (item.Source == StatsSourcePlanner.LocalLabel)
-            return ExternalLogStore.LocalChannelTag;
-
-        var bridgePaths = StatsSourcePlanner.Plan(VM.Config.Rdp, null)
-            .Where(source => source.Kind == StatsSourceKind.Bridge && source.Label == item.Source)
-            .Select(source => source.TimelineBridgePath)
-            .OfType<string>()
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-        var screenshotDirectory = Path.GetDirectoryName(item.Error.ScreenshotPath);
-        var screenshotBridge = Path.GetDirectoryName(screenshotDirectory);
-        var bridge = bridgePaths.FirstOrDefault(path =>
-            string.Equals(path, screenshotBridge, StringComparison.OrdinalIgnoreCase));
-        return Path.GetFileName(bridge ?? (bridgePaths.Length == 1 ? bridgePaths[0] : null));
+        return Task.Run(() => ReadTimelineErrorLog(item, channel) with { ScriptPath = source.ScriptPath });
     }
 
     private static TimelineErrorLog ReadTimelineErrorLog(TimelineEvent item, string channel)

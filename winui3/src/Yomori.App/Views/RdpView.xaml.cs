@@ -335,8 +335,7 @@ namespace Yomori.Views
             // 渲染后端选择必须在任何判断之前同步进来（DisableD3D 本来只看命令行，
             // 现在覆盖 render_backend 配置项）。
             Yomori.Services.RdpD3DRenderer.PushRenderBackend(
-                RenderBackends.Normalize(App.ViewModel.RdpSettings.RenderBackend)
-                == RenderBackends.Software);
+                App.ViewModel.RdpSurfaceSoftwareOnly);
 
             PrepareRenderSurface();
 
@@ -373,8 +372,7 @@ namespace Yomori.Views
 
             // 同 Connect：入口处同步一次渲染后端选择。
             Yomori.Services.RdpD3DRenderer.PushRenderBackend(
-                RenderBackends.Normalize(App.ViewModel.RdpSettings.RenderBackend)
-                == RenderBackends.Software);
+                App.ViewModel.RdpSurfaceSoftwareOnly);
             PrepareRenderSurface();
 
             _client = client;

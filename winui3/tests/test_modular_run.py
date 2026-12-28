@@ -886,9 +886,13 @@ class RunCoordinatorChecks(unittest.TestCase):
                    "_state = prepared.State;", "return write;")
         offsets = [take.index(part) for part in ordered]
         self.assertEqual(offsets, sorted(offsets))
-        self.assertIn("_pending.TryAdd(session, new RunLaunchAdmission(command))", self.batch)
-        self.assertIn("ConcurrentDictionary<RdpChannelSession, RunLaunchAdmission> _pending", self.batch)
-        self.assertIn("_pending.TryGetValue(session, out var admission)", self.batch)
+        ledger = source(CORE / "RunHostSettlementLedger.cs")
+        self.assertIn("RunHostSettlementLedger<RdpChannelSession, RunPartResult> _settlements", self.batch)
+        self.assertIn("_settlements.TryRegister(session, command)", self.batch)
+        self.assertIn("_pending.Add(session, new RunLaunchAdmission(command))", method(ledger, "TryRegister"))
+        self.assertIn("_settlements.TryReserveLaunch(session, session.ChannelId, session.InstanceId, commandId)", self.batch)
+        self.assertIn("_settlements.TakeWriteDirective(session, session.ChannelId, session.InstanceId, commandId)", self.batch)
+        self.assertIn("lock (_gate) return _pending.TryGetValue(session, out var admission)", method(ledger, "TakeWriteDirective"))
         self.assertIn("!session.StopBeforeCommand && !session.CompletionReported", self.batch)
         local = method(self.vm, "StartLocalRun")
         self.assertLess(local.index("batch.TryReserveLaunch(session, commandId: null)"),
@@ -929,7 +933,7 @@ class RunCoordinatorChecks(unittest.TestCase):
         self.assertIn("if (stillOwned is not null && !stillOwned()) return false;", gateway)
         self.assertLess(gateway.index("if (stillOwned is not null && !stillOwned()) return false;"),
                         gateway.index("var sent = write(() => { confirmed = true; });"))
-        self.assertIn("run.CompletionReported || !_pending.TryGetValue(run, out var admission)",
+        self.assertIn("run.CompletionReported || !_settlements.TryCancelPendingLaunch(run)",
                       method(self.batch, "RequestScopeStop"))
         self.assertIn("batch.RequestScopeStop(run, stopScriptOnly", method(self.vm, "RequestScopeStop"))
         checks = source(RUNNER / "RunCoordinatorChecks.cs")
@@ -941,6 +945,47 @@ class RunCoordinatorChecks(unittest.TestCase):
                          "batch.AbortRequested && !batch.StoppedOrError && !batch.TryFinalize()",
                          "batch.EndedAt == end && !batch.TryFinalize()"):
             self.assertIn(expected, launch)
+
+    def test_remote_completion_composition_uses_host_evidence_without_owning_settlement(self):
+        actions = source(APP / "Services/RunHostActions.cs")
+        self.assertIn("RunHostActions.BuildRemoteCompletion(session.DisplayName, tick.Status, session.Events, session.StallReasons, stopped, abnormal)", self.vm)
+        self.assertNotIn("CollectSessionAbnormalReasons", self.vm)
+        compose = method(actions, "BuildRemoteCompletion")
+        self.assertLess(compose.index("status?.Events.LastOrDefault(e => e.Kind == RdpEventKinds.Finished)?.Message"),
+                        compose.index("status!.StatusText"))
+        self.assertRegex(compose, r'if \(stopped\) \{ summary = "[^"]+"; \}')
+        self.assertIn("abnormal ? CollectSessionAbnormalReasons(cumulativeEvents, stallReasons, status) : null", compose)
+        reasons = method(actions, "CollectSessionAbnormalReasons")
+        self.assertIn("cumulativeEvents.Count > 0 ? cumulativeEvents : status?.Events", reasons)
+        self.assertIn("if (!reasons.Contains(line) && reasons.Count < RunSummary.MaxReasons)", reasons)
+        self.assertNotRegex(compose + reasons, r"\b(?:NotificationService|TryComplete|TryFinalize|WriteStop|AgentSessionGateway)\b")
+        self.assertIn("var composed = RunHostActions.BuildRemoteCompletion(", method(source(RUNNER / "RunCoordinatorChecks.cs"), "CheckHostActions"))
+
+    def test_host_settlement_ledger_accepts_only_pending_actual_results_and_finalizes_once(self):
+        ledger = source(CORE / "RunHostSettlementLedger.cs")
+        self.assertIn("Dictionary<TSession, RunLaunchAdmission> _pending = new(ReferenceEqualityComparer.Instance)", ledger)
+        self.assertIn("ConditionalWeakTable<TSession, object> _retired", ledger)
+        self.assertIn("!_finalized && !_pending.ContainsKey(session) && !_retired.TryGetValue(session, out _)", ledger)
+        self.assertIn("if (!CanRegisterLocked(session) || command.BatchId != _batchId) return false;", method(ledger, "TryRegister"))
+        self.assertIn("lock (_gate)", method(ledger, "TryRegister"))
+        self.assertIn("lock (_gate) return _results.ToArray();", ledger)
+        accept = method(ledger, "TryAcceptHostResult")
+        self.assertIn("lock (_gate) { if (!_pending.Remove(session)) return false; _retired.Add(session, RetiredMarker); _results.Add(actualResult); return true; }", accept)
+        self.assertIn("lock (_gate) { if (_pending.Count != 0 || _results.Count == 0 || _finalized) return false; _finalized = true; return true; }", method(ledger, "TryFinalize"))
+        self.assertIn("if (!_pending.TryGetValue(session, out var admission)) return false; admission.CancelBeforeWrite(); return true;", method(ledger, "TryCancelPendingLaunch"))
+        host_complete = method(self.batch, "TryComplete")
+        self.assertLess(host_complete.index("_settlements.TryAcceptHostResult(session, result)"), host_complete.index("session.MarkCompletionReported()"))
+        self.assertLess(host_complete.index("session.MarkCompletionReported()"), host_complete.index("CompareCompletion(session, result)"))
+        self.assertIn("internal bool TryFinalize() => _settlements.TryFinalize();", self.batch)
+        self.assertNotRegex(ledger, r"\b(?:RunStateMachine|RunFact|RunOutcome|WriteStop|MarkCompletionReported|NotificationService|RdpChannelSession|FailureLog)\b")
+        checks = source(RUNNER / "RunCoordinatorChecks.cs")
+        self.assertIn("CheckHostSettlementLedger();", method(checks, "Run"))
+        cases = method(checks, "CheckHostSettlementLedger")
+        for expected in ("!ledger.TryFinalize()", "!ledger.TryRegister(remote, remoteCommand)",
+                         "ReferenceEquals(beforeAppend[0], firstResult)", "ledger.TryRegister(replacement, replacementCommand)",
+                         "!ledger.TryAcceptHostResult(remote, secondResult)", "ledger.TryFinalize() && !ledger.TryFinalize()",
+                         "registered == 1 && reserved == 1 && writes == 1 && completed == 1"):
+            self.assertIn(expected, cases)
 
     def test_local_runner_queued_callbacks_are_scoped_to_current_batch_and_instance(self):
         scoped = method(self.vm, "PostLocalRunner")
@@ -976,8 +1021,8 @@ class RunCoordinatorChecks(unittest.TestCase):
                       "() => ObserveDispatchFact(run, DispatchFactKind.StopRequested), "
                       "() => _runner?.RequestStop(),", adapter)
         request = method(self.batch, "RequestScopeStop")
-        self.assertTrue(request.startswith("if (run.CompletionReported || !_pending.TryGetValue(run, out var admission)) return false; "
-                                           "admission.CancelBeforeWrite(); observeStop();"),
+        self.assertTrue(request.startswith("if (run.CompletionReported || !_settlements.TryCancelPendingLaunch(run)) return false; "
+                                           "observeStop();"),
                         request)
         self.assertIn("if (!run.IsRemote) { if (run.StopBeforeCommand) return false; "
                       "run.StopBeforeCommand = true; requestLocalStop(); }", request)
@@ -1088,6 +1133,10 @@ class RunCoordinatorChecks(unittest.TestCase):
                 'batch.TryReserveLaunch(local, null) && '
                 'batch.TakeWriteDirective(local, null) is { Kind: RunDirectiveKind.WriteCommand, CommandId: null } && '
                 'batch.TakeWriteDirective(local, null) is null'),
+            "CheckHostSettlementLedger": (
+                "!ledger.TryFinalize() && ledger.PendingCount == 0 && ledger.Results.Count == 0",
+                "registered == 1 && reserved == 1 && writes == 1 && completed == 1 && raced.Results.Count == 1 && "
+                "raced.PendingCount == 0 && !raced.TryRegister(owner, cmd) && raced.TryFinalize()"),
             "CheckHostActions": (
                 "!stale && onlineChecks == 0 && delays == 0",
                 "!stopped && delays == 0",

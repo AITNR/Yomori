@@ -8,14 +8,16 @@ using Windows.ApplicationModel.DataTransfer;
 using Windows.System;
 using Yomori.Helpers;
 using Yomori.Models;
+using Yomori.ViewModels;
 
 namespace Yomori.Views;
 
 public sealed partial class TaskWorkspacePage
 {
     private (string Key, int Slot, int Queue, int Row)? _drag;
-    private string ChannelName(string id) => id.Length == 0 ? "本地执行" :
-        VM.Config.Rdp.Channels.FirstOrDefault(c => c.Id == id)?.DisplayName ?? "通道已移除";
+    private string ChannelName(string id) => ChannelName(id, VM.CaptureCalendarPageChannels());
+    private static string ChannelName(string id, IReadOnlyList<MainViewModel.CalendarPageChannel> channels) =>
+        id.Length == 0 ? "本地执行" : channels.FirstOrDefault(c => c.Id == id)?.DisplayName ?? "通道已移除";
     private TaskDefinition? Definition(string id) => _calendar.Document.Library.FirstOrDefault(t => t.Id == id);
     private string EntryName(CalendarEntry entry)
     {
@@ -31,13 +33,14 @@ public sealed partial class TaskWorkspacePage
     private ComboBox ChannelPicker(IEnumerable<string>? excluded = null)
     {
         var combo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
+        var channels = VM.CaptureCalendarPageChannels();
         void Add(string id)
         {
             if (excluded?.Contains(id, StringComparer.OrdinalIgnoreCase) != true)
-                combo.Items.Add(new ComboBoxItem { Content = ChannelName(id), Tag = id });
+                combo.Items.Add(new ComboBoxItem { Content = ChannelName(id, channels), Tag = id });
         }
         Add("");
-        foreach (var channel in VM.Config.Rdp.Channels) Add(channel.Id);
+        foreach (var channel in channels) Add(channel.Id);
         if (combo.Items.Count > 0) combo.SelectedIndex = 0;
         return combo;
     }

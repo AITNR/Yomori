@@ -1724,6 +1724,75 @@ var claimedAt = new DateTimeOffset(2026, 12, 28, 8, 0, 0, TimeSpan.FromHours(8))
         CalendarDragGeometry.Offset(rows, 2, -1, 0) == 0, "回原位和越界恢复位移");
 }
 
+// File-compatible Core admission preserves the original claim transaction even with malformed history.
+{
+    var directory = NewTempDir("stored-claim-compatibility");
+    try
+    {
+        var path = Path.Combine(directory, "daily_orchestration.v2.json");
+        var store = new CalendarStore(path);
+        var boundFailure = Run("bad-date", "old-bound", "Remote", "bound-failure", claimedAt, "dispatch_failed");
+        boundFailure.BatchId = "bound-batch";
+        Check(store.Save(new CalendarDocument
+        {
+            Migrated = true,
+            Runs =
+            {
+                Run("bad-date", "*", "*", "invalid-date", claimedAt),
+                Run("2026-12-29", "", "Remote", "invalid-slot", claimedAt),
+                Run("2026-12-28", "occupied", "Remote", "existing", claimedAt),
+                Run("2026-12-28", "legacy-one", "Remote", "duplicate-history", claimedAt),
+                Run("2026-12-28", "legacy-two", "Remote", "duplicate-history", claimedAt),
+                boundFailure,
+            },
+        }, 0), "legacy history is preserved for store compatibility");
+        var revision = store.Read().Revision;
+        var existingRuns = store.Read().Runs;
+        Check(existingRuns.Count == 6 && CalendarStore.IsOccupied(existingRuns,
+                Run("bad-date", "any", "any", "other", claimedAt)) &&
+            !CalendarStore.IsOccupied(existingRuns,
+                Run("2026-12-29", "valid", "Remote", "other", claimedAt)),
+            "legacy history wildcard matches the same original day only; malformed slots do not block unrelated claims");
+
+        var blocked = Run("2026-12-28", "OCCUPIED", "remote", "attempt-shared", claimedAt);
+        var sameTokenFree = Run("2026-12-29", "valid", "Remote", "attempt-shared", claimedAt);
+        var accepted = Run("2026-12-29", "valid", "Remote", "accepted", claimedAt);
+        var claims = store.TryClaimMany([blocked, sameTokenFree, accepted], revision);
+        Check(claims.Count == 1 && ReferenceEquals(claims[0], accepted) && store.Read().Revision == revision &&
+            store.Read().Runs.Any(run => run.Token == "accepted") &&
+            !store.Read().Runs.Any(run => run.Token == "attempt-shared"),
+            "the first automatic attempt consumes its token even if occupied; only actual accepted request survives disk commit");
+        var strict = Yomori.Domain.Calendar.CalendarRunRules.PlanClaims(
+            [new Yomori.Domain.Calendar.CalendarRunClaim(new DateOnly(2026, 12, 28), "occupied", "Remote", "existing")],
+            [
+                new Yomori.Domain.Calendar.CalendarRunClaim(new DateOnly(2026, 12, 28), "OCCUPIED", "remote", "shared"),
+                new Yomori.Domain.Calendar.CalendarRunClaim(new DateOnly(2026, 12, 29), "valid", "Remote", "shared"),
+            ]);
+        Check(!strict[0].Accepted && strict[1].Accepted,
+            "the strict independent API still only consumes tokens for accepted claims");
+
+        var manual = Run("2026-12-28", "occupied", "Remote", "manual-new", claimedAt);
+        var manualDuplicate = Run("2026-12-28", "OCCUPIED", "remote", "manual-shared", claimedAt);
+        var laterManual = Run("2026-12-28", "next", "Remote", "manual-shared", claimedAt);
+        var manualFree = Run("2026-12-28", "next", "Remote", "manual-free", claimedAt);
+        claims = store.TryClaimMany([manual, manualDuplicate, laterManual, manualFree], revision, allowHistoricalRepeat: true);
+        Check(claims.Count == 2 && ReferenceEquals(claims[0], manual) && ReferenceEquals(claims[1], manualFree) &&
+            !store.Read().Runs.Any(run => run.Token == "manual-shared"),
+            "manual rerun accepts historical overlap but reserves rejected duplicate-request tokens within the batch");
+
+        var before = File.ReadAllText(path);
+        Expect<InvalidDataException>(() => store.NoteBatch("duplicate-history", "batch", "dispatched"),
+            "ambiguous legacy token cannot bind a batch");
+        Check(File.ReadAllText(path) == before &&
+            !store.NoteBatch("bound-failure", "bound-batch", "dispatched", preserveDispatchFailure: true) &&
+            File.ReadAllText(path) == before, "legacy duplicate and preserve-failure rejection never write the file");
+        Check(store.NoteBatch("bound-failure", "bound-batch", "dispatched") &&
+            store.Read().Runs.Single(run => run.Token == "bound-failure").Status == "dispatched",
+            "legacy NoteBatch default still allows explicit update of the same batch when failure preservation is off");
+    }
+    finally { DeleteTempDir(directory); }
+}
+
 CalendarDomainRulesChecks.Run(Check);
 CalendarClockCoordinatorChecks.Run(Check);
 await CalendarPreparationCoordinatorChecks.RunAsync(Check);

@@ -818,6 +818,7 @@ class CalendarLifecycleTests(unittest.TestCase):
         cls.store = cs.read_text(cs.APP / "Services" / "CalendarStore.cs")
         cls.binding = cs.read_text(cs.APP / "Models" / "CalendarDispatchBinding.cs")
         cls.coordinator = cs.read_text(cs.APP / "Services" / "CalendarCoordinator.cs")
+        cls.run_rules = cs.read_text(Path(__file__).resolve().parents[1] / "src/Yomori.Core/Domain/Calendar/CalendarRunRules.cs")
         cls.bindings = cs.read_text(cs.APP / "Services" / "CalendarDispatchBindings.cs")
 
     def test_resume_and_time_change_report_misses_without_enqueuing_them(self):
@@ -1157,11 +1158,24 @@ class CalendarLifecycleTests(unittest.TestCase):
              "CalendarCoordinator.EvaluateSlotConflicts(candidates, activeRemote, RdpNativeLimits.MaxSessions)",
              "if (blocked[index] is { } reason) plans[index].Blocked = reason;")
         flow(self.coordinator, "EvaluateSlotConflicts",
-             "maxRemote - activeRemote", "if (!plan.Ready) continue;",
-             "usedTargets.TryGetValue(plan.TargetKey,", "blocked[index] =", "continue;",
-             "usedAgents.TryGetValue(plan.AgentPort,", "blocked[index] =", "continue;",
-             "if (!plan.Local && remoteRemaining <= 0)", "blocked[index] =", "continue;",
-             "usedTargets[plan.TargetKey] =", "usedAgents[plan.AgentPort] =", "if (!plan.Local) remoteRemaining--;")
+             "new CalendarChannelPreviewCandidate( plan.Ready, plan.Local, plan.TargetKey, plan.AgentPort, plan.ChannelName)",
+             "CalendarChannelConflictRules.EvaluatePreview(candidates, activeRemote, maxRemote)",
+             "var decision = decisions[index];", "blocked[index] = decision.Conflict switch",
+             "CalendarChannelConflictKind.DuplicateTarget", "CalendarChannelConflictKind.DuplicateAgentPort",
+             "CalendarChannelConflictKind.RemoteConcurrencyLimit")
+        core = (Path(__file__).resolve().parents[1] / "src/Yomori.Core/Domain/Calendar/CalendarChannelConflictRules.cs").read_text(encoding="utf-8-sig")
+        flow(core, "Evaluate", "Math.Max(0, maxRemoteSessions - Math.Max(0, activeRemoteSessions))",
+             "if (!IsValidCandidate(candidate))", "continue;", "allocation.TryAllocate(candidate.ChannelId, candidate.TargetKey,")
+        flow(core, "EvaluatePreview", "maxRemoteSessions - activeRemoteSessions", "if (!candidate.Ready)",
+             "continue;", "allocation.TryAllocate(candidate.ChannelName,",
+             "candidate.TargetKey.Length > 0 ? candidate.TargetKey : null",
+             "!candidate.IsLocal && candidate.AgentPort > 0 ? candidate.AgentPort : null")
+        flow(core, "TryAllocate", "_targetOwners.TryGetValue(targetKey,",
+             "return (CalendarChannelConflictKind.DuplicateTarget,", "_portOwners.TryGetValue(port,",
+             "return (CalendarChannelConflictKind.DuplicateAgentPort,", "RemoteRemaining <= 0",
+             "return (CalendarChannelConflictKind.RemoteConcurrencyLimit,",
+             "_targetOwners[targetKey] = owner;", "_portOwners[reservedPort] = owner;",
+             "RemoteRemaining--;", "RemoteUsed++;")
         flow(self.dispatch, "ResolveCalendarSlot", "ApplyCalendarSlotConflicts(plans); return plans;")
         flow(self.dispatch, "CompleteCalendarStart",
              "var plans = ResolveCalendarSlot(doc, activeSlot, channelId, checkedTargets, policy);",
@@ -1394,55 +1408,71 @@ class CalendarLifecycleTests(unittest.TestCase):
 
     def test_store_keeps_claims_unique_and_binds_each_run_to_its_first_batch(self):
         self.assertIn("public bool NoteBatch(string token, string batchId, string status, "
-                      "bool preserveDispatchFailure = false)",
-                      cs.method_signature(self.store, "NoteBatch"))
+                      "bool preserveDispatchFailure = false)", cs.method_signature(self.store, "NoteBatch"))
         flow(self.store, "TryClaimMany",
-             "var claimedTokens = new HashSet<string>(data.Runs.Select(run => run.Token), StringComparer.Ordinal);",
-             "if (!claimedTokens.Add(candidate.Token)) continue;",
-             "if (allowHistoricalRepeat)", "var key = Key(candidate);",
-             "if (claimedKeys.Contains(key)) continue;", "claimedKeys.Add(key);",
-             "else if (IsOccupied(data.Runs, candidate))",
-             "data.Runs.Add(candidate);", "request.Token = candidate.Token;")
-        note = flow(self.store, "NoteBatch",
-                    "var matches = data.Runs.Where(item =>",
-                    "if (matches.Count == 0) throw new InvalidDataException",
-                    "if (matches.Count > 1) throw new InvalidDataException",
-                    "var incomingBatch = string.IsNullOrWhiteSpace(batchId) ? null : batchId.Trim();",
-                    "var boundBatch = string.IsNullOrWhiteSpace(run.BatchId) ? null : run.BatchId.Trim();",
-                    "if (boundBatch is not null && (incomingBatch is null || "
-                    "!string.Equals(boundBatch, incomingBatch, StringComparison.Ordinal))) return false;",
-                    "if (preserveDispatchFailure && run.Status == \"dispatch_failed\") return false;",
-                    "if (boundBatch is null && incomingBatch is not null) { run.BatchId = incomingBatch; changed = true; }",
-                    "if (!changed) return true;", "Write(data);", "return true;")
-        self.assertLess(note.find("if (boundBatch is not null"), note.find("Write(data);"))
+             "var candidate = run.Copy();", "candidate.Normalize();", "if (!TryParseDay(candidate.Day))",
+             "if (candidate.SlotId.Length == 0)", "pending.Add((run, candidate));",
+             "using var held = AcquireLock();", "var data = Read();",
+             "if (data.Revision != expectedRevision) return new List<CalendarRun>();",
+             "CalendarRunRules.PlanStoredClaims(data.Runs.Select(ToStoredRun).ToArray(),",
+             "pending.Select(item => ToStoredRun(item.Candidate)).ToArray(), allowHistoricalRepeat)",
+             "if (!decisions[index].Accepted) continue;", "var (request, candidate) = pending[index];",
+             "data.Runs.Add(candidate);", "request.Token = candidate.Token;", "claimed.Add(request);")
+        flow(self.run_rules, "PlanClaims", "PlanClaimsCore(existingRuns, candidates, allowHistoricalRepeat,",
+             "reserveAttemptedTokens: false, IsValidClaim", "CalendarRunClaimRejection.MissingSlot",
+             "CalendarRunClaimRejection.MissingToken", "ClaimsOverlap(existing.Day == candidate.Day,")
+        flow(self.run_rules, "PlanStoredClaims", "PlanClaimsCore(existingRuns, candidates, allowHistoricalRepeat,",
+             "reserveAttemptedTokens: true, static existing => existing is not null",
+             "static _ => CalendarRunClaimRejection.None", "StoredClaimsOverlap")
+        flow(self.run_rules, "PlanClaimsCore<T>",
+             "var tokens = new HashSet<string?>(StringComparer.Ordinal);",
+             "if (!validHistorical(existing))", "tokens.Add(token(existing));", "history.Add(existing);",
+             "var requestKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);",
+             "var invalid = validateCandidate(candidate);", "if (invalidExistingRun)",
+             "if (reserveAttemptedTokens ? !tokens.Add(candidateToken) : tokens.Contains(candidateToken))",
+             "CalendarRunClaimRejection.DuplicateToken", "if (allowHistoricalRepeat)",
+             "if (requestKeys.Contains(key(candidate)))", "CalendarRunClaimRejection.DuplicateInRequest",
+             "history.Any(existing => overlaps(existing, candidate))", "accepted.Any(existing => overlaps(existing, candidate))",
+             "CalendarRunClaimRejection.Occupied", "tokens.Add(candidateToken);",
+             "requestKeys.Add(key(candidate));", "accepted.Add(candidate);")
+        self.assertIn("CalendarRunRules.IsStoredOccupied(existingRuns.Select(ToStoredRun), ToStoredRun(candidate));",
+                      self.store)
+        self.assertIn("ClaimsOverlap(string.Equals(existing.Day, candidate.Day, StringComparison.Ordinal),",
+                      self.run_rules)
+        self.assertIn("sameDay && (existingSlot == Wildcard || existingChannel == Wildcard ||",
+                      self.run_rules)
 
     def test_store_first_binding_noop_and_duplicate_token_contracts(self):
+        # Test the real host delegation as well as both policy points in the Core allocator.
+        self.test_store_keeps_claims_unique_and_binds_each_run_to_its_first_batch()
         claim = flow(self.store, "TryClaimMany",
                      "using var held = AcquireLock();", "var data = Read();",
-                     "var claimedTokens = new HashSet<string>(data.Runs.Select(run => run.Token), StringComparer.Ordinal);",
-                     "if (!claimedTokens.Add(candidate.Token)) continue;",
-                     "if (allowHistoricalRepeat)", "else if (IsOccupied(data.Runs, candidate))",
+                     "if (data.Revision != expectedRevision) return new List<CalendarRun>();",
+                     "CalendarRunRules.PlanStoredClaims(", "if (!decisions[index].Accepted) continue;",
                      "data.Runs.Add(candidate);", "request.Token = candidate.Token;",
                      "if (claimed.Count > 0) Write(data);", "return claimed;")
         self.assertLess(claim.index("using var held = AcquireLock();"), claim.index("Write(data);"))
-        self.assertLess(claim.index("if (!claimedTokens.Add(candidate.Token)) continue;"),
-                        claim.index("data.Runs.Add(candidate);"))
-
         note = flow(self.store, "NoteBatch",
                     "using var held = AcquireLock();", "var data = Read();",
                     "var matches = data.Runs.Where(item =>",
                     "if (matches.Count == 0) throw new InvalidDataException",
                     "if (matches.Count > 1) throw new InvalidDataException",
-                    "if (boundBatch is not null &&",
-                    "return false;",
-                    "if (preserveDispatchFailure && run.Status == \"dispatch_failed\") return false;",
-                    "if (boundBatch is null && incomingBatch is not null) { run.BatchId = incomingBatch; changed = true; }",
-                    "if (!changed) return true;", "Write(data);", "return true;")
-        self.assertLess(note.index("if (boundBatch is not null &&"), note.index("Write(data);"))
-        self.assertLess(note.index("if (!changed) return true;"), note.index("Write(data);"))
-        self.assertLess(note.index("if (matches.Count > 1) throw new InvalidDataException"),
-                        note.index("Write(data);"))
-        self.assertIn("StringComparer.Ordinal", self.store)
+                    "CalendarRunRules.DecideBatchBinding( new CalendarRunBatchState(run.BatchId, run.Status), batchId, status, preserveDispatchFailure)",
+                    "if (!decision.Accepted) return false;", "if (!decision.ShouldWrite) return true;",
+                    "run.BatchId = decision.State.BatchId;", "run.Status = decision.State.Status;",
+                    "Write(data);", "return true;")
+        self.assertLess(note.index("if (!decision.Accepted) return false;"), note.index("Write(data);"))
+        self.assertLess(note.index("if (!decision.ShouldWrite) return true;"), note.index("Write(data);"))
+        flow(self.run_rules, "DecideBatchBinding",
+             "if (current.BatchId is not null)", "if (incomingBatch is null)",
+             "CalendarBatchBindingRejection.EmptyBatchAfterBinding",
+             "if (!string.Equals(current.BatchId, incomingBatch, StringComparison.Ordinal))",
+             "CalendarBatchBindingRejection.BoundToDifferentBatch",
+             "if (preserveDispatchFailure && current.IsDispatchFailed)",
+             "CalendarBatchBindingRejection.DispatchFailurePreserved",
+             "var nextBatch = current.BatchId ?? incomingBatch;",
+             "var changed = !string.Equals(current.BatchId, nextBatch, StringComparison.Ordinal)",
+             "return new CalendarBatchBindingDecision( next, true, changed, CalendarBatchBindingRejection.None);")
 
     def test_manual_rerun_gets_new_token_while_automatic_claims_keep_occupancy(self):
         flow(self.coordinator, "CreateCandidates<T>", 'Token = Guid.NewGuid().ToString("N")')
@@ -2037,6 +2067,38 @@ class CalendarStoreBehaviorTests(unittest.TestCase):
                     [_calendar_run("2026-12-28", "slot-b", "Local", "old-run")],
                     0, allow_historical_repeat=True),
                 [])
+
+    def test_legacy_history_and_rejected_attempt_tokens_stay_compatible(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "daily_orchestration.v2.json"
+            store = CalendarStoreBehavior(path)
+            data = store.read()
+            data["runs"] = [
+                _calendar_run("bad-date", "*", "*", "legacy-day"),
+                _calendar_run("2026-12-29", "", "Remote", "legacy-slot"),
+                _calendar_run("2026-12-28", "occupied", "Remote", "existing"),
+            ]
+            with store.lock:
+                store._write_locked(data)
+            self.assertTrue(_calendar_occupied(data["runs"], _calendar_run("bad-date", "any", "other", "new")))
+            self.assertFalse(_calendar_occupied(data["runs"], _calendar_run("2026-12-29", "valid", "Remote", "new")))
+            occupied = _calendar_run("2026-12-28", "OCCUPIED", "remote", "attempt-shared")
+            retry = _calendar_run("2026-12-29", "valid", "Remote", "attempt-shared")
+            good = _calendar_run("2026-12-29", "valid", "Remote", "good")
+            result = store.try_claim_many([occupied, retry, good], 0)
+            self.assertEqual(len(result), 1)
+            self.assertIs(result[0], good)
+            self.assertNotIn("attempt-shared", [run["token"] for run in store.read()["runs"]])
+
+            manual = _calendar_run("2026-12-28", "occupied", "Remote", "manual")
+            duplicate = _calendar_run("2026-12-28", "OCCUPIED", "remote", "manual-shared")
+            retry_manual = _calendar_run("2026-12-28", "next", "Remote", "manual-shared")
+            free = _calendar_run("2026-12-28", "next", "Remote", "free")
+            result = store.try_claim_many([manual, duplicate, retry_manual, free], 0, allow_historical_repeat=True)
+            self.assertEqual(len(result), 2)
+            self.assertIs(result[0], manual)
+            self.assertIs(result[1], free)
+            self.assertNotIn("manual-shared", [run["token"] for run in store.read()["runs"]])
 
     def test_claim_and_first_batch_races_are_serialized(self):
         with tempfile.TemporaryDirectory() as directory:

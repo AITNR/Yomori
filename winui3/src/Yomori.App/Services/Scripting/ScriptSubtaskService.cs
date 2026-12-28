@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using Yomori.Models;
 using CleanupResult = Yomori.Services.ScriptRunner.CleanupResult;
 using TaskCleanup = Yomori.Services.ScriptRunner.TaskCleanup;
+using RunOutcome = Yomori.Services.ScriptRunner.RunOutcome;
 using TaskProcessScope = Yomori.Services.ScriptRunner.TaskProcessScope;
 
 namespace Yomori.Services.Scripting;
@@ -15,6 +16,51 @@ namespace Yomori.Services.Scripting;
 internal static class ScriptSubtaskService
 {
     internal delegate HashSet<int> CaptureBaseline(string? correlation, out bool complete);
+
+    /// <summary>One parent's delayed subtask worker. Owns only its linked cancellation and join, never the parent's processes.</summary>
+    internal sealed class SubtaskRun(CancellationToken parentStop) : IDisposable
+    {
+        private readonly CancellationTokenSource _stop = CancellationTokenSource.CreateLinkedTokenSource(parentStop);
+        private Task? _worker;
+
+        // The real parent invokes this only after its script has started.
+        internal void StartWorker(Func<Stopwatch, CancellationToken, Task> run)
+        {
+            var clock = Stopwatch.StartNew();
+            _worker = Task.Run(() => run(clock, _stop.Token));
+        }
+
+        // Join even if cancellation callbacks fail. The shared cleanup state keeps the first failure.
+        internal void JoinWorker(TaskConfig task, RunOutcome outcome, TaskCleanup cleanup,
+            Func<bool> stopRequested, string correlation, Action<string> Log)
+        {
+            var worker = _worker;
+            if (worker is not null)
+            {
+                if (outcome != RunOutcome.Continue || cleanup.Failure is not null)
+                {
+                    try { _stop.Cancel(); }
+                    catch (Exception error)
+                    {
+                        cleanup.Record(new CleanupResult(false, "取消子任务", correlation));
+                        FailureLog.Write("script-runner.subtask-cancel-worker", error, correlation);
+                    }
+                }
+                try { worker.GetAwaiter().GetResult(); }
+                catch (Exception error)
+                {
+                    cleanup.Record(new CleanupResult(false, "等待子任务退出", correlation));
+                    FailureLog.Write("script-runner.subtask-join-worker", error, correlation);
+                }
+            }
+            else if (task.HasEnabledSubtasks && !stopRequested())
+            {
+                Log($"[子任务] {task.DisplayName} 未启动，已跳过子任务。");
+            }
+        }
+
+        public void Dispose() => _stop.Dispose();
+    }
 
     internal static async Task RunSubtasksAsync(TaskConfig task, Stopwatch clock, CancellationToken cancellation,
         TaskCleanup cleanup, Func<bool> isPaused, string runCorrelation, CaptureBaseline CapturePidSnapshot, Action<string> Log)

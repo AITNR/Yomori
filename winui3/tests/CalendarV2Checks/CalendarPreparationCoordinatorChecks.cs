@@ -175,6 +175,25 @@ internal static class CalendarPreparationCoordinatorChecks
         check(exhausted[0] is not null && exhausted[1] is null,
             "remote capacity rejection does not reserve a target or block local execution");
 
+        var rawPreview = CalendarCoordinator.EvaluateSlotConflicts([
+            Candidate("empty", "", 0),
+            Candidate("large-port", "*", 65536),
+            Candidate("blocked-port", "free", 65536),
+            Candidate("reused-target", "free", 0, local: true),
+            Candidate("wildcard", "*", 0, local: true),
+            Candidate("spaced", " free ", 0, local: true),
+        ], 0, 2);
+        check(rawPreview.SequenceEqual([null, null, "与通道「large-port」的代理端口冲突", null,
+            "与通道「large-port」使用同一目标会话", null]),
+            "preview preserves wildcard, oversized port, verbatim target and conflict precedence until preflight");
+        var strict = Yomori.Domain.Calendar.CalendarChannelConflictRules.Evaluate([
+            new("empty", "", 0), new("large-port", "*", 65536),
+            new("valid", "free", 1),
+        ], 0, 2);
+        check(!strict.Decisions[0].Accepted && !strict.Decisions[1].Accepted &&
+            strict.Decisions[2].Accepted && strict.RemoteCapacityUsed == 1,
+            "strict endpoint admission still rejects preview-only malformed candidates without reserving capacity");
+
         static bool HandedOff(bool remote, Observation? prior, Observation? current) =>
             CalendarCoordinator.WasHandedOff(remote, prior, current,
                 item => item.Command, item => item.Completed, item => item.Status, item => item.Pending);

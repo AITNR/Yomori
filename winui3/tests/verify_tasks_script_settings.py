@@ -1526,9 +1526,12 @@ def test_plan_header_and_flyout() -> None:
     require_in_order(method_code(guard, "StartLegacyFromTasksPageAsync"), "ReferenceEquals(ContentFrame.Content, page)",
                      "GuardScriptSettingsSaveAsync(page)", "page.HeaderDraftSaved", "VM.SaveConfig()",
                      "VM.StartLegacyTasks()", "VM.StartScopeAsync(scopeId)", where="explicit legacy page only")
+    initial = method_code(guard, "EnsureInitialLegacyScopeSelection")
+    scope_policy = method_code(read_text(APP / "ViewModels/MainViewModel.UiProjection.cs"), "EnsureInitialLegacyRemoteScope")
     require("EnsureInitialLegacyScopeSelection" in read_text(VIEWS / "TasksPage.xaml.cs") and
-            "VM.SelectedScope" in method_code(guard, "EnsureInitialLegacyScopeSelection"),
-            "initial channel selection lives exclusively on old page")
+            "IsIndependentLegacyPage(page)" in initial and "VM.EnsureInitialLegacyRemoteScope();" in initial and
+            "if (HasLegacyLocalTasks) return;" in scope_policy and "SelectedScope = firstRemote;" in scope_policy,
+            "initial channel selection uses the host's real scope command exclusively on old page")
     require("CurrentChannelFlyout.Hide();" in method_code(window, "NavigateToCore"),
             "close the previous page's menu on navigation")
 

@@ -910,8 +910,12 @@ class PageLifecycleChecks(unittest.TestCase):
                         "update.PropertyChanged -= OnUpdateNotificationChanged;"):
             cs.require_in_order(leave, "_unloaded = true;", cleanup, where="settings unload")
         sync = block(enter, "RunOnUi(queue, () =>")
-        self.assertLess(sync.index("if (_unloaded) return;"), sync.index("HangDumpToggle.IsOn ="))
-        self.assertIn("if (generation != _loadGeneration) return;", sync)
+        cs.require_in_order(sync, "if (_unloaded) return;", "if (generation != _loadGeneration) return;",
+                            "SyncWatchdogSnapshotStatus();", where="current load watchdog snapshot")
+        snapshot = method("SettingsPage.xaml", "SyncWatchdogSnapshotStatus")
+        cs.require_in_order(snapshot, "_syncingHangDump = true;", "SettingsMaintenanceCommands.ReadWatchdog();",
+                            "HangDumpToggle.IsOn = snapshot.Enabled;", "HangDumpStatus.Text = snapshot.Enabled", "finally",
+                            where="actual watchdog readback")
 
     def test_password_policy_page_delegates_command_and_renders_in_current_generation(self):
         view = ET.parse(cs.VIEWS / "SettingsPage.xaml")
@@ -1459,14 +1463,19 @@ class PageLifecycleChecks(unittest.TestCase):
     def test_hang_dump_finally_reads_back_actual_state_on_dispatcher(self):
         handler = method("SettingsPage.xaml", "OnHangDumpToggled")
         cs.require_in_order(handler, "var queue = DispatcherQueue;", "toggle.IsEnabled = false;",
-                            "await DiagnosticWatchdog.SetEnabledAsync(", "catch (Exception ex)", "finally",
+                            "await SettingsMaintenanceCommands.SetWatchdogEnabledAsync(", "catch (Exception ex)", "finally",
                             where="hang dump toggle")
         finish = block(block(handler, "finally"), "RunOnUi(queue, () =>")
-        cs.require_in_order(finish, "_syncingHangDump = true;", "try { toggle.IsOn = DiagnosticWatchdog.IsEnabled; }",
+        cs.require_in_order(finish, "_syncingHangDump = true;", "try { toggle.IsOn = SettingsMaintenanceCommands.ReadWatchdog().Enabled; }",
                             "finally", where="hang dump readback")
         unlock = block(finish, "finally")
         self.assertIn("_syncingHangDump = false;", unlock)
-        self.assertIn("toggle.IsEnabled = true;", unlock)
+        self.assertIn("SyncMaintenanceBusyControls();", unlock)
+        self.assertIn("lease.Dispose();", block(handler, "finally"))
+        self.assertIn("!lease.IsLatest || SettingsMaintenanceCommands.IsBusy(MaintenanceAction.Watchdog)", finish)
+        maintenance = code(cs.read_text(cs.APP / "Application/Configuration/SettingsMaintenanceCommands.cs"))
+        self.assertIn("new(DiagnosticWatchdog.IsEnabled, DiagnosticWatchdog.DefaultEnabled)", maintenance)
+        self.assertIn("return DiagnosticWatchdog.SetEnabledAsync(enabled, window);", maintenance)
 
     def test_window_menu_dispatch_rejection_releases_queued_flag(self):
         body = method("MainWindow.xaml", "RebuildChannelMenuItems")

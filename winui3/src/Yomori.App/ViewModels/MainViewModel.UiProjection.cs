@@ -19,6 +19,26 @@ public sealed partial class MainViewModel
     // The initial legacy scope uses the existing persisted task projection, not a separately edited list.
     internal bool HasLegacyLocalTasks => Config.Tasks.Any(t => !t.IsFinishTask && string.IsNullOrEmpty(t.ChannelId));
 
+    internal int LegacyScopeTaskCount => ScopeTasks.Count;
+
+    internal void EnsureInitialLegacyRemoteScope()
+    {
+        if (SelectedScope is { Id.Length: > 0 } || Channels.Count == 0 || ChannelScopes.Count <= 1) return;
+        if (HasLegacyLocalTasks) return;
+        if (ChannelScopes.FirstOrDefault(s => !string.IsNullOrEmpty(s.Id) && s.Enabled && s.CanAddTask) is { } firstRemote)
+            SelectedScope = firstRemote;
+    }
+
+    internal bool CanStartCurrentLegacyScope(string scopeId) =>
+        SelectedScope is { Enabled: true, CanAddTask: true } current &&
+        string.Equals(current.Id, scopeId, StringComparison.OrdinalIgnoreCase) &&
+        ChannelScopes.Contains(current) &&
+        GetChannelRunControls(scopeId) is { Action: ChannelRunAction.Start, CanAct: true };
+
+    internal IDisposable WatchWindowChannels(Action changed) => new PageCollectionSubscription(Channels, changed);
+
+    internal bool RdpSurfaceSoftwareOnly => RenderBackends.Normalize(RdpSettings.RenderBackend) == RenderBackends.Software;
+
     internal List<(string Id, string Name, string Tooltip)> CaptureChannelMenuEntries()
     {
         var configured = Config.Rdp.Channels.Select(channel => new ChannelMenuChannel(

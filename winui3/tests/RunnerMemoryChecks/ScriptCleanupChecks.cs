@@ -2,6 +2,7 @@ using Yomori.Services;
 using Yomori.Models;
 using Outcome = Yomori.Services.ScriptRunner.RunOutcome;
 using ProcessIdentity = Yomori.Services.ScriptRunner.ProcessIdentity;
+using SubtaskRun = Yomori.Services.Scripting.ScriptSubtaskService.SubtaskRun;
 
 internal static class ScriptCleanupChecks
 {
@@ -26,6 +27,7 @@ internal static class ScriptCleanupChecks
             CheckCleanupPlanAndExactNames();
             CheckFirstWindowRefreshEvidence();
             CheckTaskProcessScopeIntegration();
+            CheckParentSubtaskRun();
             CheckOkWorkerSelection();
             CheckManualStopVerification();
 
@@ -61,6 +63,104 @@ internal static class ScriptCleanupChecks
             return Task.CompletedTask;
         }
         finally { FailureLog.Configure(null); }
+    }
+
+    private static void CheckParentSubtaskRun()
+    {
+        var task = ScriptTask("parent", @"C:\scripts\fixture.cmd");
+        task.Subtasks = [new SubtaskConfig { Enabled = true }];
+        var messages = new List<string>();
+        using var parentStop = new CancellationTokenSource();
+        var cleanup = new ScriptRunner.TaskCleanup();
+        var normalJoined = false;
+        using (var run = new SubtaskRun(parentStop.Token))
+        {
+            run.StartWorker((clock, token) =>
+            {
+                Check(clock.IsRunning && !token.IsCancellationRequested,
+                    "The child worker receives the parent's start-relative clock and local token.");
+                normalJoined = true;
+                return Task.CompletedTask;
+            });
+            run.JoinWorker(task, Outcome.Continue, cleanup, () => false, "ab000001", messages.Add);
+            Check(normalJoined && cleanup.Failure is null && messages.Count == 0,
+                "A normally completed parent joins its worker without cancellation or a skip message.");
+        }
+
+        var canceledJoined = false;
+        using (var run = new SubtaskRun(parentStop.Token))
+        {
+            run.StartWorker(async (_, token) =>
+            {
+                var wake = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var registration = token.Register(() => wake.TrySetResult(true));
+                await wake.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                canceledJoined = token.IsCancellationRequested;
+            });
+            run.JoinWorker(task, Outcome.StopAll, cleanup, () => false, "ab000002", messages.Add);
+            Check(canceledJoined && cleanup.Failure is null && !parentStop.IsCancellationRequested,
+                "Parent outcome cancellation joins its own worker without canceling the whole runner.");
+        }
+
+        var failing = new ScriptRunner.TaskCleanup();
+        var ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var joinedAfterCancelFailure = false;
+        using (var run = new SubtaskRun(parentStop.Token))
+        {
+            run.StartWorker(async (_, token) =>
+            {
+                var wake = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var fault = token.Register(() =>
+                {
+                    wake.TrySetResult(true);
+                    throw new InvalidOperationException("cancel callback fixture");
+                });
+                ready.TrySetResult(true);
+                await wake.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                joinedAfterCancelFailure = true;
+                throw new InvalidOperationException("join fixture");
+            });
+            ready.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            run.JoinWorker(task, Outcome.StopAll, failing, () => false, "ab000003", messages.Add);
+            Check(joinedAfterCancelFailure && failing.Failure == new ScriptRunner.CleanupResult(false, "取消子任务", "ab000003"),
+                "A cancel failure must still join the faulted worker and keep the first failure.");
+        }
+
+        var sticky = new ScriptRunner.TaskCleanup();
+        var first = new ScriptRunner.CleanupResult(false, "earlier cleanup", "ab000004");
+        sticky.Record(first);
+        var stickyCanceled = false;
+        using (var run = new SubtaskRun(parentStop.Token))
+        {
+            run.StartWorker(async (_, token) =>
+            {
+                var wake = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var registration = token.Register(() => wake.TrySetResult(true));
+                await wake.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                stickyCanceled = token.IsCancellationRequested;
+                throw new InvalidOperationException("late worker fixture");
+            });
+            run.JoinWorker(task, Outcome.Continue, sticky, () => false, "ab000005", messages.Add);
+            Check(stickyCanceled && sticky.Failure == first,
+                "A prior cleanup failure cancels and joins even on Continue, without changing the failure.");
+        }
+
+        using (var run = new SubtaskRun(parentStop.Token))
+        {
+            run.JoinWorker(task, Outcome.Continue, cleanup, () => true, "ab000006", messages.Add);
+            Check(messages.Count == 0, "An explicitly stopped parent does not emit a skipped-subtask message.");
+            run.JoinWorker(task, Outcome.Continue, cleanup, () => false, "ab000006", messages.Add);
+            Check(messages.Count == 1, "Enabled subtasks that never started retain the original skip message.");
+        }
+        using (var run = new SubtaskRun(parentStop.Token))
+        {
+            parentStop.Cancel();
+            var linkedStop = false;
+            run.StartWorker((_, token) => { linkedStop = token.IsCancellationRequested; return Task.CompletedTask; });
+            run.JoinWorker(task, Outcome.Continue, cleanup, () => true, "ab000007", messages.Add);
+            Check(linkedStop && cleanup.Failure is null,
+                "The actual runner stop cancellation reaches a newly started child worker.");
+        }
     }
 
     private static void CheckManualStopVerification()

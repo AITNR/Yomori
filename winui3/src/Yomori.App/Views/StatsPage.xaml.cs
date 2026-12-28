@@ -127,7 +127,7 @@ public sealed partial class StatsPage : Page
 
         var selected = SourcePicker.SelectedItem as string;
         var sources = VM.StatsRuns.Select(run => run.Source)
-            .Concat(StatsSourcePlanner.Plan(VM.Config.Rdp, null).Select(source => source.Label))
+            .Concat(VM.CaptureStatsPageSourceLabels())
             .Append(StatsSourcePlanner.LocalLabel)
             .Distinct(StringComparer.Ordinal)
             .OrderBy(source => source, StringComparer.CurrentCulture).Prepend(AllSources).ToArray();

@@ -140,33 +140,20 @@ internal static class CalendarCoordinator
     internal static IReadOnlyList<string?> EvaluateSlotConflicts(IReadOnlyList<SlotConflictCandidate> plans,
         int activeRemote, int maxRemote)
     {
-        var usedTargets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var usedAgents = new Dictionary<int, string>();
-        var remoteRemaining = Math.Max(0, maxRemote - activeRemote);
+        var candidates = plans.Select(plan => new CalendarChannelPreviewCandidate(
+            plan.Ready, plan.Local, plan.TargetKey, plan.AgentPort, plan.ChannelName)).ToArray();
+        var decisions = CalendarChannelConflictRules.EvaluatePreview(candidates, activeRemote, maxRemote);
         var blocked = new string?[plans.Count];
         for (int index = 0; index < plans.Count; index++)
         {
-            var plan = plans[index];
-            if (!plan.Ready) continue;
-            if (plan.TargetKey.Length > 0 &&
-                usedTargets.TryGetValue(plan.TargetKey, out var targetOwner))
+            var decision = decisions[index];
+            blocked[index] = decision.Conflict switch
             {
-                blocked[index] = $"与通道「{targetOwner}」使用同一目标会话";
-                continue;
-            }
-            if (!plan.Local && plan.AgentPort > 0 && usedAgents.TryGetValue(plan.AgentPort, out var portOwner))
-            {
-                blocked[index] = $"与通道「{portOwner}」的代理端口冲突";
-                continue;
-            }
-            if (!plan.Local && remoteRemaining <= 0)
-            {
-                blocked[index] = "已达远程并发上限";
-                continue;
-            }
-            if (plan.TargetKey.Length > 0) usedTargets[plan.TargetKey] = plan.ChannelName;
-            if (!plan.Local && plan.AgentPort > 0) usedAgents[plan.AgentPort] = plan.ChannelName;
-            if (!plan.Local) remoteRemaining--;
+                CalendarChannelConflictKind.DuplicateTarget => $"与通道「{decision.BlockingChannelName}」使用同一目标会话",
+                CalendarChannelConflictKind.DuplicateAgentPort => $"与通道「{decision.BlockingChannelName}」的代理端口冲突",
+                CalendarChannelConflictKind.RemoteConcurrencyLimit => "已达远程并发上限",
+                _ => null,
+            };
         }
         return blocked;
     }

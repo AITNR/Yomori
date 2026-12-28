@@ -209,7 +209,7 @@ class LocalCompletion(unittest.TestCase):
         exit_cleanup = masked(SCRIPT.parent / "Scripting/ScriptTaskExitCleanup.cs")
         self.assertEqual(trace(method(exit_cleanup, "CloseGamesAfterScriptExit")), [])
         subtask = masked(SCRIPT.parent / "Scripting/ScriptSubtaskService.cs")
-        for name in ("RunSubtasksAsync", "StartSubtask", "StopSubtaskProcess", "DisposeSubtaskProcess"):
+        for name in ("StartWorker", "JoinWorker", "RunSubtasksAsync", "StartSubtask", "StopSubtaskProcess", "DisposeSubtaskProcess"):
             self.assertEqual(trace(method(subtask, name)), [])
 
     def test_confirm_and_monitor_failures_leave_publication_to_queue(self):

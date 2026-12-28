@@ -886,9 +886,8 @@ public sealed class ScriptRunner
         var cleanupId = Guid.NewGuid().ToString("N")[..12];
         var beforePids = CapturePidSnapshot(cleanupId, out var baselineComplete);
         using var scope = new TaskProcessScope(beforePids, baselineComplete, cleanupId);
-        Task? subtasks = null;
         var scriptExited = false;
-        using var subtaskStop = CancellationTokenSource.CreateLinkedTokenSource(_stopCancellation.Token);
+        using var subtasks = new ScriptSubtaskService.SubtaskRun(_stopCancellation.Token);
         RunOutcome outcome = RunOutcome.StopAll;
         Interlocked.Increment(ref s_liveTaskWorkers);
         Interlocked.Increment(ref _liveTaskWorkers);
@@ -897,8 +896,7 @@ public sealed class ScriptRunner
             outcome = RunOneTaskCore(task, index, total, step, () =>
             {
                 if (!task.HasEnabledSubtasks) return;
-                var clock = Stopwatch.StartNew();
-                subtasks = Task.Run(() => RunSubtasksAsync(task, clock, subtaskStop.Token, step.Cleanup));
+                subtasks.StartWorker((clock, cancellation) => RunSubtasksAsync(task, clock, cancellation, step.Cleanup));
             }, scope, out scriptExited);
         }
         catch (Exception error) when (scope.Started)
@@ -912,28 +910,7 @@ public sealed class ScriptRunner
         {
             try
             {
-                if (subtasks is not null)
-                {
-                    if (outcome != RunOutcome.Continue || step.Cleanup.Failure is not null)
-                    {
-                        try { subtaskStop.Cancel(); }
-                        catch (Exception error)
-                        {
-                            step.Cleanup.Record(new CleanupResult(false, "取消子任务", _correlation));
-                            FailureLog.Write("script-runner.subtask-cancel-worker", error, _correlation);
-                        }
-                    }
-                    try { subtasks.GetAwaiter().GetResult(); }
-                    catch (Exception error)
-                    {
-                        step.Cleanup.Record(new CleanupResult(false, "等待子任务退出", _correlation));
-                        FailureLog.Write("script-runner.subtask-join-worker", error, _correlation);
-                    }
-                }
-                else if (task.HasEnabledSubtasks && !_stopRequested)
-                {
-                    Log($"[子任务] {task.DisplayName} 未启动，已跳过子任务。");
-                }
+                subtasks.JoinWorker(task, outcome, step.Cleanup, () => _stopRequested, _correlation, Log);
             }
             finally
             {
