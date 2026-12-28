@@ -740,7 +740,7 @@ static void TestExternalLogModelSummaryFallback()
         AnalysisErrors = [new AnalyzedTaskError("模型确认异常", "12:00:00")],
         AnalysisComplete = true,
     };
-    var queue = new TaskLogQueue<ExternalLogLine>();
+    var queue = new TaskLogQueue<string>();
     queue.Add("summary", original, Task.FromResult(summary), "model-summary");
     ExternalLogLine? emitted = null;
     queue.Drain((_, line) => { emitted = line; });
@@ -760,7 +760,7 @@ static void TestExternalLogModelSummaryFallback()
         AnalysisComplete = true,
         CanCaptureError = false,
     };
-    var staleQueue = new TaskLogQueue<ExternalLogLine>();
+    var staleQueue = new TaskLogQueue<string>();
     staleQueue.Add("stale", original, Task.FromResult(stale), "stale-model");
     emitted = null;
     staleQueue.Drain((_, line) => { emitted = line; });
@@ -768,7 +768,7 @@ static void TestExternalLogModelSummaryFallback()
         emitted.ErrorCaptureId == original.ErrorCaptureId,
         "a stale model result falls back to the rule row without changing its capture identity");
 
-    var failedQueue = new TaskLogQueue<ExternalLogLine>();
+    var failedQueue = new TaskLogQueue<string>();
     failedQueue.Add("failed", original,
         Task.FromException<ExternalLogLine>(new InvalidOperationException("model failed")), "failed-model");
     emitted = null;
@@ -829,7 +829,7 @@ static void TestExternalLogFinalQueueDrain()
         CanCaptureError = true,
         ErrorCaptureId = "direct-123456",
     };
-    var analyzePanel = new TaskLogQueue<ExternalLogLine>();
+    var analyzePanel = new TaskLogQueue<string>();
     analyzePanel.Add("pending", pendingOriginal, pending, "pending-model");
     analyzePanel.Add("completed", completedOriginal, Task.FromResult(completed), "completed-model");
     analyzePanel.Add("direct", direct, Task.FromResult(direct), "direct-line");
@@ -2765,7 +2765,7 @@ static async Task TestModelLogErrorCapture()
     async Task AssertNoCaptureAsync(long ping)
     {
         writer.Write(new PingFrame { T = ping });
-        Assert(await reader.ReadFrameAsync(token) is PingFrame { Type: AgentMessageTypes.Pong, T: ping },
+        Assert(await reader.ReadFrameAsync(token) is PingFrame { Type: AgentMessageTypes.Pong } pong && pong.T == ping,
             "no unexpected screenshot request was sent");
     }
 }

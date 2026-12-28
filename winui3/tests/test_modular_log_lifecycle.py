@@ -507,6 +507,18 @@ class LogLifecycleChecks(unittest.TestCase):
         self.assertNotIn("line.CanCaptureError = false", read)
         self.assertNotIn("line.ErrorCaptureId = string.Empty", read)
 
+    def test_logchecks_fixture_label_type_and_variable_pong_contract(self):
+        # The queue's generic value is the caller's label, not its log row.
+        production = source("TaskLogPanel")
+        self.assertIn("public void Add(T value, ExternalLogLine original, Task<ExternalLogLine> output", production)
+        fixture = (Path(__file__).resolve().parent / "Yomori.LogChecks/Program.cs").read_text(encoding="utf-8-sig")
+        for name in ("queue", "staleQueue", "failedQueue", "analyzePanel"):
+            self.assertIn(f"var {name} = new TaskLogQueue<string>();", fixture)
+        self.assertNotIn("new TaskLogQueue<ExternalLogLine>();", fixture)
+        # A variable token is a runtime equality, not a C# constant property pattern.
+        self.assertIn("is PingFrame { Type: AgentMessageTypes.Pong } pong && pong.T == ping", fixture)
+        self.assertNotIn("T: ping }", fixture)
+
     def test_final_queue_drain_clears_fallback_and_completed_model_capture_state(self):
         self.assert_final_queue_capture_clearance()
 
