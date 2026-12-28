@@ -19,7 +19,7 @@ def read_exact(fd, length):
     return bytes(data)
 
 
-def check(native, peer, voice, runtime=None, task=None):
+def check(native, peer, voice, runtime=None, task=None, *, ordinary=False):
     kernel = c.WinDLL("kernel32", use_last_error=True)
     kernel.CloseHandle.argtypes = [w.HANDLE]
     kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
@@ -63,8 +63,8 @@ def check(native, peer, voice, runtime=None, task=None):
     try:
         if hr or not job.value or not process.value: raise RuntimeError(f'sky_launch HRESULT 0x{hr & 0xffffffff:08x}')
         config = json.dumps(dict(runtime=runtime or 'untrusted.dll', voice=voice, model='sd-fast', effort='low',
-                                 task=task, metrics=task is not None, probe=False,
-                                 source=[1920, 1080] if task is not None else None)).encode()
+                                 task=task, metrics=ordinary, probe=task is not None,
+                                 source=[1920, 1080] if ordinary or task is not None else None)).encode()
         os.write(parent_write, b'P'+len(config).to_bytes(4, 'little')+config)
         reader.start()
         reader.join(15)
@@ -91,5 +91,6 @@ if __name__ == "__main__":
     native, peer = (Path(x).resolve(strict=True) for x in sys.argv[1:3])
     runtime = str(Path(sys.argv[3]).resolve(strict=True)) if len(sys.argv) == 4 else None
     for voice in (False, True):
-        for task in (None, '测试 "7" / ☁'):
-            check(native, peer, voice, runtime, task)
+        check(native, peer, voice, runtime)  # no video slot
+        check(native, peer, voice, runtime, ordinary=True)  # empty input even with video
+        check(native, peer, voice, runtime, '测试 "7" / ☁')  # paired challenge fixture

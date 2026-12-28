@@ -27,7 +27,7 @@ pub fn build_bootstrap_payload(
                 "platform": "windows",
                 "inspect": true,
                 "reasoning_effort": reasoning,
-                "command_extensions": ["confirm", "annotations.clear"],
+                "command_extensions": ["confirm"],
                 "previews": ["label_text"],
                 "keyboard": {
                     "keys": [

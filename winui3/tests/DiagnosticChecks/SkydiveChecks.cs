@@ -387,31 +387,132 @@ internal static class SkydiveChecks
         Require(absent.Accept(Packet(1,1,6,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0)));
         Require(absent.Accept(Packet(1,2,6,1,0,0,0,0,2,1,0,0,1,0,0,0,0,0,0,0)));
         Require(absent.Latest![3] == 1 && absent.Latest[5] == 0);
+        var start = new SkyTextStart();
+        var connected = new SkyFlow();
+        Require(connected.Accept(Packet(1,1,6,1,100,1,4,2,4,1,0,0,0,0,0,0,0,0,0,0)));
+        start.Begin(100);
+        for (int i = 0; i < 3; i++)
+        {
+            start.Published(100 + 550 * i, 2000 + 550 * i);
+            Require(!start.Ready(connected, 100 + 550 * i, 2000 + 550 * i));
+        }
+        start.Published(1750, 3650);
+        Require(start.Ready(connected, 1750, 3650) && start.Ready(connected, 2249, 4149));
+        Require(!start.Ready(connected, 2250, 4149) && !start.Ready(connected, 2249, 4150));
+        Require(!start.Ready(connected, 1750, 3649) && !start.Ready(new SkyFlow(), 1750, 3650));
+        Require(!start.Ready(absent, 1750, 3650)); // valid statistics but zero frames sent
+        foreach (int flags in new[] { 0, 2, 4, 7 })
+        {
+            var invalid = new SkyFlow();
+            Require(invalid.Accept(Packet(1,1,flags,1,1,1,1,1,4,1,0,0,0,0,0,0,0,0,0,0)));
+            Require(!start.Ready(invalid, 1750, 3650));
+        }
+        start.Published(2301, 4201); // 551ms: restart the consecutive run
+        Require(!start.Ready(connected, 2301, 4201));
+        start.Published(2426, 4201); // duplicate capture cannot advance readiness
+        start.Published(2551, 4451); start.Published(2676, 4576);
+        Require(!start.Ready(connected, 2676, 4576));
+        start.Published(2801, 4701);
+        Require(start.Ready(connected, 2801, 4701));
+        start.Gap();
+        Require(!start.Ready(connected, 2801, 4701));
+        start.Begin(6000); // polling cannot renew the original deadline
+        Require(!start.Expired(8099) && start.Expired(8100));
+        start.End();
+        Require(!start.Waiting && !start.Ready(connected, 8100, 10000));
+        start.Begin(9000);
+        Require(!start.Expired(9000));
         foreach (bool edit in new[] { true, false })
         {
             bool current = true;
             var states = new List<string>();
             using var segment = new CancellationTokenSource();
-            var control = new SkyRunControl(null) { LocalConsole = true, InitialDraftCurrent = () => current,
-                InstructionStatus = (_, state) => states.Add(state) };
+            var control = new SkyRunControl("fixture") { LocalConsole = true, InitialDraftCurrent = () => current,
+                QueuedDraftCurrent = () => current, InstructionStatus = (_, state) => states.Add(state) };
             control.Attach(segment);
+            Require(control.BeginInitial(Sentinel) && !control.BeginInitial(Sentinel));
+            Require(control.HasInstruction && control.TakeInstruction() == null && states.SequenceEqual(new[] { "queued" }));
+            control.FrameReady(); control.Ready(); control.ToggleMic(100);
+            Require(!control.PreparingMic && !control.Voice.Enabled && !control.SubmitLocal("duplicate"));
+            var admission = new SkyTextStart();
+            int writes = 0;
+            string? eventId = null;
+            ValueTask CommitPacket(ReadOnlyMemory<byte> packet)
+            {
+                writes++;
+                Require(packet.Span[0] == (byte)'I' &&
+                    System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(packet.Span[1..]) == packet.Length - 5);
+                using var json = JsonDocument.Parse(packet[5..]);
+                var request = json.RootElement;
+                Require(request.GetProperty("type").GetString() == "input.text.append" &&
+                    request.GetProperty("source").GetString() == "typed" && request.GetProperty("text").GetString() == Sentinel);
+                eventId = request.GetProperty("event_id").GetString();
+                return ValueTask.CompletedTask;
+            }
+            admission.Begin(0);
+            admission.Published(100, 1100);
+            Require(admission.TryWrite(control, connected, 100, 1100, CommitPacket) == null);
+            control.WaitForFrame(keepUnsent: true); admission.Gap();
+            Require(control.HasInstruction && control.WaitingForFrame && !control.MediaReady);
+            for (int i = 0; i < 4; ++i)
+            {
+                control.PublishedVideo(i != 1, 200 + i * 200);
+                admission.Published(200 + i * 200, 1200 + i * 200);
+            }
+            Require(admission.Ready(connected, 800, 1800));
+            // The account check took 500ms. Keep the original queue entry, not a retry.
+            Require(admission.TryWrite(control, connected, 1300, 2300, CommitPacket) == null &&
+                writes == 0 && control.HasInstruction);
+            admission.Published(1301, 2301);
             current = !edit;
-            Require(control.BeginInitial(Sentinel) == !edit && !control.BeginInitial(Sentinel));
-            Require(control.TakeInstruction() == null && states.Count == 0);
-            control.FrameReady(); control.Ready();
-            Require(!control.Sending && control.TakeInstruction() == null);
-            control.QueuedDraftCurrent = () => current;
-            Require(control.SubmitLocal("manual"));
-            var item = control.TakeInstruction()!.Value;
-            Require(control.MayWrite(item.Id) == !edit && !control.MayWrite("other"));
-            if (edit) control.Unsent(item.Id); else control.Sent(item.Id);
+            var started = admission.TryWrite(control, connected, 1301, 2301, CommitPacket);
+            if (edit)
+            {
+                Require(!started.HasValue && writes == 0 && control.HasInstruction);
+                control.DiscardQueued();
+            }
+            else
+            {
+                var sent = started ?? throw new InvalidOperationException("Initial text not written");
+                Require(sent.Write.IsCompletedSuccessfully && eventId == "evt_" + sent.Id && writes == 1 && control.Sending);
+                Require(admission.TryWrite(control, connected, 1302, 2302, CommitPacket) == null && writes == 1);
+                control.Sent(sent.Id);
+            }
             Require(states.SequenceEqual(new[] { "queued", edit ? "discarded" : "sent" }));
-            Require(!control.MayWrite(item.Id));
+            Require(!control.Sending && control.TakeInstruction() == null);
             control.ShowProgress("waiting"); control.Pause();
             Require(control.Progress == null && control.TakeInstruction() == null && !control.BeginInitial(Sentinel));
         }
-        var external = new SkyRunControl(null) { LocalConsole = false, InitialDraftCurrent = () => true };
-        Require(!external.BeginInitial(Sentinel));
+        using (var segment = new CancellationTokenSource())
+        {
+            bool valid = false;
+            var staged = new SkyRunControl(null) { LocalConsole = true, InitialDraftCurrent = () => valid,
+                InstructionStatus = (_, _) => { } };
+            staged.Attach(segment);
+            Require(!staged.BeginInitial(Sentinel) && !staged.HasInstruction);
+            valid = true;
+            Require(staged.BeginInitial(Sentinel));
+            staged.PublishedVideo(true, 100); staged.Ready(); staged.Pause();
+            Require(!staged.HasInstruction && !staged.Sending && segment.IsCancellationRequested);
+        }
+        using (var segment = new CancellationTokenSource())
+        {
+            var external = new SkyRunControl(null) { InstructionStatus = (_, _) => { } };
+            external.Attach(segment);
+            Require(external.BeginInitial(new string('a', 800)) && !external.BeginInitial(Sentinel));
+            external.PublishedVideo(false, 100); external.Ready();
+            Require(!external.Enqueue(Guid.NewGuid().ToString("N"), "early"));
+            var item = external.TakeInstruction()!.Value;
+            Require(external.Sending && !external.Enqueue(Guid.NewGuid().ToString("N"), "busy"));
+            external.Sent(item.Id);
+            Require(external.Enqueue(Guid.NewGuid().ToString("N"), "next"));
+            external.Disconnect();
+            Require(!external.HasInstruction && !external.BeginInitial(Sentinel));
+        }
+        Require(!new SkyRunControl("mic") { InstructionStatus = (_, _) => { } }.BeginInitial(Sentinel));
+        Require(!SkySampleGate.Evidence(false, 99, 100) && !SkySampleGate.Evidence(false, 100, 100) &&
+            !SkySampleGate.Evidence(true, 101, 100) && SkySampleGate.Evidence(false, 102, 100));
+        Console.WriteLine("PASS Skydive video-first text: four frames, RTC sent, draft, pause, external queue and post-release fence");
         var schedule = new SkyKeyframes();
         schedule.Observed('J', 0, 100);
         Require(!schedule.Due(599, true) && schedule.Due(600, true) && !schedule.Due(600, false));
@@ -431,7 +532,7 @@ internal static class SkydiveChecks
         using var receipt = JsonDocument.Parse(skipped.TakeReceipt());
         var rows = receipt.RootElement.GetProperty("results");
         Require(rows[0].GetProperty("frame")[0].GetInt64() == 6 && rows[1].GetProperty("s").GetString() == "skipped");
-        Console.WriteLine("PASS OpenDive official flow: bootstrap, typed correction, bounded GOP, inspect and queue replacement");
+        Console.WriteLine("PASS OpenDive official flow: empty bootstrap, typed correction, bounded GOP, inspect and queue replacement");
         var receiver = new SkydiveCommands();
         for (int i = 1; i <= 2; i++)
         {
@@ -443,7 +544,7 @@ internal static class SkydiveChecks
             group.Succeed(1000, 1691011200000L);
             Require(group.Complete && group.TakeReceipt().Length > 0);
         }
-        Console.WriteLine("PASS Skydive live flow: missing vs zero, reset, single bootstrap, edit, pause and split groups");
+        Console.WriteLine("PASS Skydive live flow: missing vs zero, reset, single typed submission, edit, pause and split groups");
     }
 
     private static void EncodingChecks()
@@ -652,6 +753,7 @@ internal static class SkydiveChecks
             Require(!control.SubmitLocal("early"));
             control.Ready();
             Require(!control.MediaReady && !control.Sharing && !control.Voice.Enabled);
+            control.FrameReady();
             Require(!control.SubmitLocal(" ") && !control.SubmitLocal(new string('a', 801)) && !control.SubmitLocal("a\nb"));
             Require(!control.Enqueue(Guid.NewGuid().ToString("N"), "foreign"));
             var ids = new HashSet<string>();

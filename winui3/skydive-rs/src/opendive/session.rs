@@ -717,10 +717,7 @@ mod tests {
             let request = signaling::build_bootstrap_payload(prompt, "offer", "sd-fast", "low");
             let computer = &request["session"]["computer"];
             assert_eq!(computer["previews"], json!(["label_text"]));
-            assert_eq!(
-                computer["command_extensions"],
-                json!(["confirm", "annotations.clear"])
-            );
+            assert_eq!(computer["command_extensions"], json!(["confirm"]));
             let drawing = computer["drawing"]["supported"].as_array().unwrap();
             assert_eq!(drawing.len(), 11);
             assert!(drawing.iter().any(|entry| entry == "ink"));

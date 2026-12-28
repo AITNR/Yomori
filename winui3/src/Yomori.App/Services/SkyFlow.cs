@@ -47,6 +47,50 @@ internal sealed class SkyFlow
     }
 }
 
+// Local readiness only. A nonzero RTC sender snapshot is not a remote decode ACK.
+// Keep this on the video/command UI context; only SkyFlow.Latest crosses threads.
+internal sealed class SkyTextStart
+{
+    private int _consecutive;
+    private long _last, _capture;
+    private long? _started;
+    internal bool Waiting => _started.HasValue;
+    internal void Begin(long now) => _started ??= now;
+    internal void End() => _started = null;
+    internal void Gap() => _consecutive = 0;
+    internal bool Expired(long now) => _started is long start && (now < start || now - start >= 8000);
+
+    internal void Published(long now, long captureMs)
+    {
+        _consecutive = _consecutive > 0 && now - _last is >= 0 and <= 550 && captureMs > _capture
+            ? Math.Min(4, _consecutive + 1) : 1;
+        _last = now;
+        _capture = captureMs;
+    }
+
+    internal bool Ready(SkyFlow flow, long now, long utcMs) => Waiting && !Expired(now) &&
+        _consecutive == 4 && now - _last is >= 0 and < 500 && utcMs - _capture is >= 0 and < 500 &&
+        flow.Latest is { } totals && (totals[2] & 7) == 6 && totals[3] > 0 && totals[5] > 0;
+
+    // Called only after account verification and acquiring the writer. No await,
+    // UI callbacks or Task.Run between final admission and initiating the packet.
+    internal (string Id, ValueTask Write)? TryWrite(SkyRunControl control, SkyFlow flow, long now, long utcMs,
+        Func<ReadOnlyMemory<byte>, ValueTask> beginWrite)
+    {
+        if (Waiting && !Ready(flow, now, utcMs) || !control.DraftCurrent ||
+            control.TakeInstruction() is not { } instruction) return null;
+        var payload = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            type = "input.text.append", event_id = "evt_" + instruction.Id, source = "typed", text = instruction.Text
+        });
+        var packet = new byte[5 + payload.Length];
+        packet[0] = (byte)'I';
+        BinaryPrimitives.WriteInt32LittleEndian(packet.AsSpan(1), payload.Length);
+        payload.CopyTo(packet, 5);
+        return (instruction.Id, beginWrite(packet));
+    }
+}
+
 // One pending request survives intermediate P frames and failed codec calls. An
 // older in-flight IDR must not satisfy a newer inspect or text request.
 internal sealed class SkyKeyframes

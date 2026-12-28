@@ -292,14 +292,15 @@ public sealed partial class MainWindow
         bool error = _driveResult?.StartsWith("[SKY-", StringComparison.Ordinal) == true;
         DriveProgress.Visibility = waiting || error || _driveHint != null || _external != null || target == null || Environment.TickCount64 < _notSentUntil ? Visibility.Visible : Visibility.Collapsed;
         DriveProgress.Text = _driveStopping ? "停止中" : paused ? "已暂停" : control?.WaitingForFrame == true ? "等待新帧" : control?.PreparingMic == true ? "开麦核验中" : recording ? $"开麦 {control!.Voice.Remaining}s" :
-            control?.ClosingRound == true ? "收尾中" : control?.Sending == true ? "发送中" :
+            control?.ClosingRound == true ? "收尾中" : live && control!.HasInstruction ? "等待视频" : live && control!.Sending ? "发送中" :
             Environment.TickCount64 < _notSentUntil ? "未发送" : live && Environment.TickCount64 < _sentNoticeUntil ? "已发送" :
             live ? control!.LiveHint is { } hint ? (hint.StartsWith("AI · ", StringComparison.Ordinal) ? "共享 · AI 提示" : "共享 · 受限") : control.Progress ?? (control.StaticSharing ? "静态共享" : _driveHint ?? (target?.Monitor == true ? "整屏共享" : "共享中")) : running ? "连接中" : waiting ? "核验中" :
             _external != null ? "Agent 请求" : _driveHint ?? (error ? _driveResult!.Split(']')[0].TrimStart('[') : "未就绪");
         ToolTipService.SetToolTip(DriveProgress, control?.WaitingForFrame == true ? "等待画面更新，已暂停操作并关闭麦克风。" : control?.LiveHint is { } note ? note : recording ? $"开麦 · 音量 {control!.Voice.Level}% · {_driveText}" : _driveResult ?? _driveText);
         DriveCommand.PlaceholderText = paused ? "暂停中，草稿保留" : live ? "输入问题或指令，回车发送" :
             waiting ? "正在连接，可编辑草稿" : target == null ? "请连接副会话" : "开始即共享并控制";
-        DriveMic.IsEnabled = _external == null && live && control!.MediaReady && !control.ClosingRound;
+        DriveMic.IsEnabled = _external == null && live && control!.MediaReady && !control.ClosingRound &&
+            (!control.Sending || recording || control.PreparingMic);
         DriveMicIcon.Glyph = recording ? "\uE720" : "\uEC54";
         DriveMicIcon.Foreground = new SolidColorBrush(recording ? Microsoft.UI.Colors.OrangeRed : Microsoft.UI.Colors.Gray);
         string mic = control?.PreparingMic == true ? "取消开麦" : recording ? "关闭麦克风" : live && control!.VoiceAllowed ? "开麦并实时发送，最多 15 秒" : "请先开启并在设置中选好麦克风";
@@ -482,10 +483,6 @@ public sealed partial class MainWindow
                         _sentVersion == _draftVersion && !_composingDrive;
                     control.InitialDraftCurrent = () => Current() && ReferenceEquals(control, _driveControl) &&
                         initialDraft == _draftVersion && !_composingDrive && DriveCommand.Text.Trim() == instruction;
-                    control.InitialSubmitted = () =>
-                    {
-                        if (control.InitialDraftCurrent?.Invoke() == true) DriveCommand.Text = "";
-                    };
                     control.InstructionStatus = (id, state) =>
                     {
                         if (!Current() || !ReferenceEquals(_driveControl, control)) return;

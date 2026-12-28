@@ -1301,14 +1301,27 @@ def test_plan_header_and_flyout() -> None:
                      where="one compact target, text, microphone, play/pause row")
     voice = read_text(APP / 'Services' / 'SkydiveVoice.cs')
     live = read_text(APP / 'Services' / 'SkydiveLive.cs')
-    require('control.InitialDraftCurrent =' in drive and 'control.InitialSubmitted =' in drive and
-            'QueueInitial(' not in live and 'control.Progress' in drive, 'initial text must not be resent as typed input')
-    require_in_order(live, 'string.IsNullOrWhiteSpace(drive.TaskText) ? null : drive.TaskText',
-                     'drive!.Control.BeginInitial(task)', "await Send('P'", 'drive!.Control.InitialDraftCurrent?.Invoke()',
+    require('control.InitialDraftCurrent =' in drive and 'control.QueuedDraftCurrent =' in drive and
+            'InitialSubmitted' not in live + drive + voice and 'control.Progress' in drive,
+            'the initial draft must not be cleared on session creation')
+    require_in_order(live, 'string? initialText = drive?.Bound != null',
+                     'drive!.Control.BeginInitial(initialText)', 'string? task = drive?.Input != null',
+                     "await Send('P'", 'drive!.Control.InitialDraftCurrent?.Invoke()',
                      'backend.ExchangeNativeAsync(engine, offer.Body, task, token, CheckBeforeSend)',
-                     'drive.Control.InitialSubmitted?.Invoke()', 'drive.Control.Ready()',
-                     'drive.Control.TakeInstruction()', 'drive.Control.MayWrite(instruction.Id)', "await Commit('I', payload, 'i', instruction.Id)",
-                     'drive.Control.Sent(instruction.Id)', where='bootstrap once, recheck draft and use typed input only for steering')
+                     "await Commit('V'", 'textStart.Published(lastVideo, stamp)', 'drive.Control.Ready()',
+                     'textStart.Begin(now)', 'if (!VideoReadyForText())', 'await WriteTextAsync()',
+                     "!= 'i'", 'drive.Control.Sent(instructionId)', 'round.Published(true, lastInstruction)',
+                     where='empty ordinary bootstrap, then one typed write after real video and RTC readiness')
+    flow = read_text(APP / 'Services' / 'SkyFlow.cs')
+    require_in_order(live, 'async Task<string?> WriteTextAsync()', 'await requireAccount(token)', 'await writer.WaitAsync(token)',
+                     'check();', 'textStart.TryWrite(', 'target.Server.CommitObservation(', 'send.WriteAsync(packet, token)',
+                     where='only take text after account, writer and final UI checks')
+    require_in_order(flow, 'Waiting && !Ready(flow, now, utcMs)', '!control.DraftCurrent', 'control.TakeInstruction()',
+                     'type = "input.text.append"', 'beginWrite(packet)', where='one video-gated text packet')
+    require((flow + live).count('type = "input.text.append"') == 1 and 'textStart.Gap()' in live and
+            'drive.Control.WaitForFrame(keepUnsent: !round.Active && !externalText)' in live and
+            'drive.Control.Sending ||' in live and 'QueueText(text)' in method_code(voice, 'BeginInitial'),
+            'first text shares the typed writer and rechecks readiness at write time')
     require('control.Pause()' in drive and 'control.Resume()' in drive and 'control.ToggleMic(' in drive and
             'Voice.Mute()' in method_code(voice, 'ToggleMic') and 'Voice.Enable()' in method_code(voice, 'PublishedVideo') and
             'PreparingMic' in drive and 'Voice.Enable()' not in drive and

@@ -65,7 +65,6 @@ internal sealed class SkyRunControl(string? deviceId)
     private long _micRequested, _previousVideo;
     private long _boostUntil;
     private bool _initialConsidered;
-    internal Action? InitialSubmitted { get; set; }
     internal Func<bool>? InitialDraftCurrent { get; set; }
     internal Func<bool>? QueuedDraftCurrent { get; set; }
     internal string? Progress { get; private set; }
@@ -76,23 +75,25 @@ internal sealed class SkyRunControl(string? deviceId)
         Changed?.Invoke();
     }
     internal void BoostFrames() => _boostUntil = Environment.TickCount64 + 2500;
-    // The first local message belongs exclusively to the bootstrap. Never enqueue it
-    // as typed input, including after reconnecting a paused session.
+    // Staged only in the controller. A resumed segment gets an empty TaskText and
+    // cannot re-arm an instruction already considered by this authorization.
     internal bool BeginInitial(string text)
     {
-        if (!LocalConsole || _initialConsidered || text.Length is 0 or > 800 || text.Any(char.IsControl) ||
-            string.IsNullOrWhiteSpace(text) || InitialDraftCurrent?.Invoke() != true) return false;
+        if (_initialConsidered || Connected || Paused || Sending || InstructionStatus == null ||
+            text.Length is 0 or > 800 || text.Any(char.IsControl) || string.IsNullOrWhiteSpace(text) ||
+            (LocalConsole ? InitialDraftCurrent?.Invoke() != true : VoiceAllowed)) return false;
         _initialConsidered = true;
+        QueueText(text);
         return true;
     }
-    internal bool MayWrite(string id) => _sending == id && Connected && MediaReady && !Paused && !WaitingForFrame && !ClosingRound &&
-        (!LocalConsole || QueuedDraftCurrent?.Invoke() != false);
-    internal void Unsent(string id)
+    private void QueueText(string text)
     {
-        if (_sending != id) return;
-        _sending = null;
-        InstructionStatus?.Invoke(id, "discarded");
+        var id = Guid.NewGuid().ToString("N");
+        _needFrame = true;
+        _queued = (id, text);
+        if (LocalConsole) InstructionStatus?.Invoke(id, "queued");
     }
+    internal bool DraftCurrent => !LocalConsole || QueuedDraftCurrent?.Invoke() != false;
     private bool _needFrame;
     internal bool WantFastFrame()
     {
@@ -103,7 +104,7 @@ internal sealed class SkyRunControl(string? deviceId)
     internal void ToggleMic(long now)
     {
         if (PreparingMic || Voice.Enabled) { PreparingMic = false; Voice.Mute(); return; }
-        if (!Connected || !VoiceAllowed || !MediaReady || ClosingRound || WaitingForFrame || Paused) return;
+        if (!Connected || !VoiceAllowed || !MediaReady || ClosingRound || WaitingForFrame || Paused || Sending) return;
         _micRequested = now;
         PreparingMic = true;
     }
@@ -132,7 +133,7 @@ internal sealed class SkyRunControl(string? deviceId)
         }
         if (changed) Changed?.Invoke();
     }
-    internal void WaitForFrame()
+    internal void WaitForFrame(bool keepUnsent = false)
     {
         if (WaitingForFrame) return;
         WaitingForFrame = true;
@@ -140,7 +141,8 @@ internal sealed class SkyRunControl(string? deviceId)
         MediaReady = false;
         Voice.EndRound();
         Voice.Disconnect();
-        DiscardQueued();
+        // Only an unsent start may survive a gap, never a correction or an in-flight write.
+        if (!keepUnsent) DiscardQueued();
         Changed?.Invoke();
     }
     internal void FrameReady()
@@ -183,10 +185,8 @@ internal sealed class SkyRunControl(string? deviceId)
     {
         if (!LocalConsole || !Connected || WaitingForFrame || Paused || ClosingRound || Sending || string.IsNullOrWhiteSpace(text) ||
             text.Length > 800 || text.Any(char.IsControl) || InstructionStatus == null) return false;
-        var id = Guid.NewGuid().ToString("N");
-        _needFrame = true;
-        _queued = (id, text);
-        InstructionStatus(id, "queued");
+        PreparingMic = false;
+        QueueText(text);
         return true;
     }
     internal void Sent(string id)
@@ -210,7 +210,7 @@ internal sealed class SkyRunControl(string? deviceId)
     internal Action<int>? StepReleased { get; set; }
     internal bool Enqueue(string id, string text)
     {
-        if (LocalConsole || !Connected || WaitingForFrame || Paused || VoiceAllowed || _queued != null || InstructionStatus == null ||
+        if (LocalConsole || !Connected || WaitingForFrame || Paused || VoiceAllowed || Sending || InstructionStatus == null ||
             !Guid.TryParseExact(id, "N", out _) || string.IsNullOrWhiteSpace(text) || text.Length > 256 || text.Any(char.IsControl)) return false;
         _needFrame = true;
         _queued = (id, text);
@@ -218,6 +218,7 @@ internal sealed class SkyRunControl(string? deviceId)
     }
     internal (string Id, string Text)? TakeInstruction()
     {
+        if (!Connected || !MediaReady || Paused || WaitingForFrame || ClosingRound || _sending != null) return null;
         var item = _queued;
         _queued = null;
         if (item.HasValue) _sending = item.Value.Id;
