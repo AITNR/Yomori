@@ -1612,9 +1612,11 @@ class SurfaceLifecycleChecks(unittest.TestCase):
                                ("FrameArrived", "OnFrameArrived"), ("DesktopResized", "OnDesktopResized")):
             with self.subTest(event=event):
                 check(VIEW, "HookClient", f"client.{event} += {handler}")
-                check(VIEW, "DetachClient", f"oldClient.{event} -= {handler}")
+                self.assertNotIn(f"oldClient.{event} -= {handler}", source(VIEW))
                 check(VIEW, "UnhookClient", f"client.{event} -= {handler}")
-        check(VIEW, "DetachClient", "StallPreview?.Invalidate(this)", "RemoveFrameConsumer()",
+        for method in ("DetachClient", "Disconnect"):
+            self.assertEqual(method_compact(VIEW, method).count("UnhookClient(oldClient)"), 1)
+        check(VIEW, "DetachClient", "StallPreview?.Invalidate(this)", "UnhookClient(oldClient)", "RemoveFrameConsumer()",
               "Increment(ref _renderGeneration)", "ReleaseAvc444Presenter(", "ReleaseRenderer(releasingMount, retired: true)",
               "RetireSoftRenderState()", "_presentTimer?.Stop()",
               absent=("oldClient.Dispose(", "_client.Dispose(", "Disconnect("))
@@ -2737,10 +2739,7 @@ class SurfaceLifecycleChecks(unittest.TestCase):
                       "currentClient?.ConnectionInstance == connectionInstance", "!connectionStillOwned",
                       "VM.MarkSurfacePoppedOut(channelId, false)", refresh)
         check(VIEW, "DetachClient", "try", "oldClient.StallPreview?.Invalidate(this)",
-              "finally", "oldClient.Connected -= OnClientConnected",
-              "oldClient.FrameArrived -= OnFrameArrived",
-              "oldClient.DesktopResized -= OnDesktopResized",
-              "oldClient.Disconnected -= OnClientDisconnected",
+              "finally", "UnhookClient(oldClient)",
               "oldClient.RemoveFrameConsumer()", "oldClient.SurfaceLifecycle?.Invoke(false)", "_client = null",
               "ReleaseRenderer(releasingMount, retired: true)")
 

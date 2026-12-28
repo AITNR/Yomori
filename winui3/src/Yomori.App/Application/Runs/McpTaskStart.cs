@@ -32,6 +32,16 @@ internal interface IMcpStartHost
     void Append(ChannelPlan target);
 }
 
+// A configured channel and a runtime projection have different types but the same explicit lookup order.
+internal static class McpChannelQuery
+{
+    internal static T? Match<T>(IReadOnlyList<T> all, string query, Func<T, string> id,
+        Func<T, string> name, Func<T, string> user) where T : class =>
+        all.FirstOrDefault(c => string.Equals(id(c), query, StringComparison.OrdinalIgnoreCase))
+        ?? all.FirstOrDefault(c => string.Equals(name(c), query, StringComparison.OrdinalIgnoreCase))
+        ?? all.FirstOrDefault(c => string.Equals(user(c), query, StringComparison.OrdinalIgnoreCase));
+}
+
 internal static class LegacyQueueQuery
 {
     internal static IEnumerable<TaskConfig> Ordinary(IEnumerable<TaskConfig> tasks) => tasks
@@ -62,9 +72,7 @@ internal sealed class McpTaskStart(IMcpStartHost host) : IMcpTaskStart
             var q = channel.Trim();
             var all = host.Channels.Where(c => c is not null).ToArray();
             if (all.Length == 0) return Invalid("当前未配置任何远程通道");
-            var match = all.FirstOrDefault(c => string.Equals(c.Id, q, StringComparison.OrdinalIgnoreCase))
-                ?? all.FirstOrDefault(c => string.Equals(c.DisplayName, q, StringComparison.OrdinalIgnoreCase))
-                ?? all.FirstOrDefault(c => string.Equals(c.User, q, StringComparison.OrdinalIgnoreCase));
+            var match = McpChannelQuery.Match(all, q, c => c.Id, c => c.DisplayName, c => c.User);
             if (match is null) return Invalid($"找不到通道「{q}」（可选：{string.Join("、", all.Select(c => c.DisplayName))}）");
             channelId = match.Id;
         }

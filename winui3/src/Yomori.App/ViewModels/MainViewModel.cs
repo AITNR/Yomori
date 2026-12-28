@@ -1462,15 +1462,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         return TrySaveEdit("task-edit.subtasks", correlation, () => parent.Subtasks = subtasks, () => parent.Subtasks = previous);
     }
 
-    internal bool TrySaveTaskToggles(IReadOnlyList<(TaskConfig Task, bool Enabled, bool Previous)> changes, string correlation)
-    {
-        if (changes.Count == 0) return true;
-        var toggleChanges = changes
-            .Select(change => new TaskToggleChange(change.Task, change.Enabled, change.Previous))
-            .ToArray();
-        return TaskToggleApplier.Apply(toggleChanges, correlation).Succeeded;
-    }
-
     internal bool TrySaveEdit(string operation, string correlation, Action apply, Action rollback, bool syncStartup = true)
     {
         return ConfigSaveCoordinator.TrySaveEdit(operation, correlation, apply, rollback, syncStartup).Succeeded;

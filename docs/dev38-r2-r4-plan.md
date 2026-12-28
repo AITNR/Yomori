@@ -1,6 +1,6 @@
 # Yomori dev.38：接续 R1 的 R2–R4 实施计划
 
-**状态：待确认。** 工作分支 `refactor/dev38-r2-r4`，从交接 R1 原提交接续。本文将交接包的 `dev38-r2-r4-plan.md` 和 `Yomori-4x8-Frontend.html` 落到现有调用路径。只在本分支开发、提交、推送和验证；不合并 main，不发布，不安装到维护者设备，不操作真实账户或会话。
+**状态：已确认，迁移记录见第 5 节。** 工作分支 `refactor/dev38-r2-r4`，从交接 R1 原提交接续。本文将交接包的 `dev38-r2-r4-plan.md` 和 `Yomori-4x8-Frontend.html` 落到现有调用路径。只在本分支开发、提交、推送和验证；不合并 main，不发布，不安装到维护者设备，不操作真实账户或会话。
 
 ## 1. 基线与接入结论
 
@@ -73,3 +73,14 @@
 2. 仅推送 `refactor/dev38-r2-r4`，复核远端 SHA 后手动指定该 ref 运行 `.github/workflows/verify-shared-rdp-rollout.yml`。该分支不匹配其自动 push 规则。核实 `adaptations`、`calendar-v2`、`package` 各自结论、运行 ID、`headSha` 和 `app-package`，保留独立产物。`build.yml` → `ci_parallel.py` → `ci_checks.ps1` 内无参 `RunnerMemoryChecks` 才覆盖 R1 新用例，不能用 `--adaptations` 或 `--calendar-v2` 代替。不调可能创建 Release 的常规 `ci.yml` 或 `release.yml`。若不能调度，报告阻断，不改 main 或绕过工作流。
 3. 以固定样本比较任务顺序、通道、发送/回调次数、配置写入、结算与通知次数，分开报告静态、C# 行为、构建、真机结论。真实弹窗和重启回读、真实账户、五模式像素/GPU、多通道及安装回退待另行设备授权。
 4. 任一切片发生无法解释的目标、顺序、发送或资源差异，停止后续迁移，保留复现用例，独立回退该切片。配置先收束在途提交，执行以整轮为切换单位；不重发可能已送达的命令，不清理原 Skydive 树。
+
+## 5. R4 迁移结果与保留边界
+
+| 操作 | 生产路径 | 保留的宿主职责 |
+| --- | --- | --- |
+| 旧队列开关及撤销 | `ILegacyTaskToggleEditor.ApplyRows` → `ApplyTaskToggles.ApplyProjected` → `Apply` → `ConfigSaveCoordinator`。首页凭自己的令牌校验后直接复用 `Apply`，不再需要 `TrySaveTaskToggles`。 | 页面会话仍维护脱离真实配置的投影、修订和刷新。首页、子任务、移动与其他编辑的选择语义不同，不互换其身份。 |
+| MCP 启动 | `TasksAsync` 的 start 分支 → `IMcpTaskStart` → `McpTaskStart` → `IMcpStartHost`。没有其他 `StartFromMcp` 调用者，故直接删除旧方法。显式通道匹配复用 `McpChannelQuery`，不为启动探测画面。 | `McpStartHost` 提供已有配置、运行状态和启动/追加能力。主 VM 仍管理批次和预检；MCP 列表、启停开关、停止、配置和其他工具仍有未迁移的 VM 依赖。定时入口保留自己的日历上下文。 |
+| 条件派发 | `IRdpChannelGateway` 的条件扩展验证 `IConditionalCommandWriter`，适配器将原代次交给 `SendCommand`；`ITaskStallProbe` 只做能力探测。 | `RunChannelCoreAsync` 仍编排预检、派发和收尾。暂停、截图、握手版本、停滞目标核实与确认等专用操作未改成条件写接口。 |
+| 画面 | `RdpView`、`MstscaxCaptureSession` 每个显示宿主各有一个 `SurfaceMountLease`；只有它写入或清空当前令牌。`ISurfaceMountLifetime` 由 `SurfaceCoordinator` 实现。 | 帧证据仍由协调器记录。借用归还和断开都调用 `UnhookClient`，仅后者销毁连接；WGC 帧池事件按原池和修订解绑。页面的草稿与投影事件保留开始前先解绑和停止时解绑，防止重入重复订阅。 |
+
+本轮的内部职责调整不新增用户功能，删除通道的可见修复已随 R1 更新测试版日志。R1 的仅产物运行 `52365688677` 成功；R2 初次运行 `52367119915` 的无参 Runner 发现新增 MCP 测试把前一次模拟启动误当作空闲，已拆分运行中拒绝与空闲放行断言。各构建按对应提交单独验收，不能用 R1 结果代表后续提交。

@@ -497,10 +497,7 @@ namespace Yomori.Views
                 }
                 finally
                 {
-                    oldClient.Connected -= OnClientConnected;
-                    oldClient.FrameArrived -= OnFrameArrived;
-                    oldClient.DesktopResized -= OnDesktopResized;
-                    oldClient.Disconnected -= OnClientDisconnected;
+                    UnhookClient(oldClient);
                     // 不论前面的资源清理是否异常，都必须先摘掉事件与消费者，避免半挂载双消费者。
                     try { oldClient.RemoveFrameConsumer(); }
                     catch (Exception error)

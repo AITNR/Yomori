@@ -12,11 +12,10 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Dispatching;
 using Yomori.Models;
+using Yomori.UseCases.Runs;
 using Yomori.ViewModels;
 
 namespace Yomori.Services;
-
-using Yomori.UseCases.Runs;
 
 public sealed partial class YomoriMcpServer : IDisposable
 {
@@ -819,9 +818,7 @@ public sealed partial class YomoriMcpServer : IDisposable
             }
             return all.Count == 1 ? (all[0], string.Empty) : (null, $"请指定 channel（可选：{string.Join("、", all.Select(x => x.Name))}）");
         }
-        var hit = all.FirstOrDefault(x => string.Equals(x.Id, q, StringComparison.OrdinalIgnoreCase))
-               ?? all.FirstOrDefault(x => string.Equals(x.Name, q, StringComparison.OrdinalIgnoreCase))
-               ?? all.FirstOrDefault(x => string.Equals(x.User, q, StringComparison.OrdinalIgnoreCase));
+        var hit = McpChannelQuery.Match(all, q, c => c.Id, c => c.Name, c => c.User);
         return hit is not null ? (hit, string.Empty) : (null, $"找不到通道「{q}」（可选：{string.Join("、", all.Select(x => x.Name))}）");
     }
 

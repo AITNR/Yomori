@@ -1,5 +1,6 @@
 using Yomori.Models;
 using Yomori.Services;
+using Yomori.UseCases.Editing;
 
 namespace Yomori.ViewModels;
 
@@ -35,7 +36,7 @@ public sealed partial class MainViewModel
         if (IsRunning || CalendarModeActive || !_homeQuickTargets.TryGetValue(token, out var task) ||
             !Tasks.Contains(task) || !task.CanToggleEnabled || task.Enabled != expected) return false;
         if (task.Enabled == desired) return true;
-        return TrySaveTaskToggles([(task, desired, expected)], correlation);
+        return TaskToggleApplier.Apply([new TaskToggleChange(task, desired, expected)], correlation).Succeeded;
     }
 
     internal HomeCalendarView CaptureHomeCalendar()
