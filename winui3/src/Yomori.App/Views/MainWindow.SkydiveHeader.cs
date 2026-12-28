@@ -186,6 +186,11 @@ public sealed partial class MainWindow
         {
             if (_driveControl is { } control)
             {
+                if (_driveTarget?.Monitor == true && _external == null && control.Connected)
+                {
+                    CancelHeaderDrive("整屏控制已暂停并撤销，重新开始时不会重放原指令。");
+                    return;
+                }
                 if (control.CanResume) { _pausedLocally = false; control.Resume(); }
                 else if (control.Connected) { _pausedLocally = true; control.Pause(); }
                 RefreshDriveHeader();
@@ -265,7 +270,9 @@ public sealed partial class MainWindow
         bool recording = live && control!.Voice.Enabled;
         DriveTargetLabel.Text = target?.Target.Name ?? "选目标";
         DriveScopeLabel.Text = target == null ? "" : target.Scope == SkyScope.SessionDesktop ? "· 整屏" : "· 窗口";
-        string scope = target == null ? "无就绪的本机副会话，请检查连接和普通目标设置。" : $"{target.Target.Name} · {target.Label} · 开始即共享画面并允许受限控制";
+        string scope = target == null ? "无就绪的本机副会话，请检查连接和普通目标设置。" :
+            target.Monitor && _external == null ? $"{target.Target.Name} · 整屏 · 开始即共享并允许操作桌面和切换应用" :
+            $"{target.Target.Name} · {target.Label} · 开始即共享画面并允许受限控制";
         if (_external != null) scope = "外部 Agent · " + scope + " · 确认开始前请核对指令。";
         ToolTipService.SetToolTip(DriveTargetButton, scope);
         AutomationProperties.SetName(DriveTargetButton, scope);
@@ -307,7 +314,7 @@ public sealed partial class MainWindow
         AutomationProperties.SetName(DriveMic, mic);
         ToolTipService.SetToolTip(DriveMic, mic);
         DrivePlayIcon.Glyph = running && !paused ? "\uE769" : "\uE768";
-        string play = paused ? "继续 Skydive，保持静音" : running ? "暂停 Skydive" : scope;
+        string play = paused ? "继续 Skydive，保持静音" : running ? target?.Monitor == true && _external == null ? "暂停并撤销整屏控制，再次开始需重新授权" : "暂停 Skydive" : scope;
         AutomationProperties.SetName(DriveStart, play);
         ToolTipService.SetToolTip(DriveStart, play);
         DriveStart.IsEnabled = !_driveStopping && !DriveConflict &&
@@ -470,7 +477,7 @@ public sealed partial class MainWindow
                 Validate();
                 var selected = await DriveDeviceAsync(config);
                 Validate();
-                await DriveSession.PreviewAsync(window, Validate, Show, ct);
+                await DriveSession.PreviewAsync(window, Validate, Show, ct, desktopControl: console && window.Monitor);
                 Validate();
                 if (!DriveSession.CanDrive) throw new CodexFailure(DriveSession.InputUncertain ? FreeRdpChannelInput.UncertainMessage :
                     "请确认目标在前台且使用同构建代理。", CodexIssue.Target);

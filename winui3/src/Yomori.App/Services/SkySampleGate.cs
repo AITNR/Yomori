@@ -86,3 +86,23 @@ internal sealed class SkySampleGate
     internal static bool Released(bool reserved, bool uncertain, int held, long floor) =>
         reserved && !uncertain && held == 0 && floor > 0;
 }
+
+// The source stays fixed. Neither a wait token nor a single snapshot of a new
+// foreground is sufficient to authorize the next desktop decision.
+internal sealed class SkyDesktopTransition
+{
+    private string? _from, _to;
+    private long _seq;
+    private int _seen;
+    internal bool Ready => _seen >= 2;
+    internal void Begin(string from) { _from = from; _seq = 0; Gap(); }
+    internal void Gap() { _seen = 0; _to = null; }
+    internal void Publish(string? next, long seq)
+    {
+        if (_from == null || next == _from || next is null or "monitor-only" or "desk3:wait" or "desk3:change" ||
+            !next.StartsWith("desk3:", StringComparison.Ordinal) || seq <= _seq) { Gap(); return; }
+        _seq = seq;
+        _seen = next == _to ? _seen + 1 : 1;
+        _to = next;
+    }
+}

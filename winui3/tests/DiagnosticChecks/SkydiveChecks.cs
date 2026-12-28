@@ -371,6 +371,28 @@ internal static class SkydiveChecks
         var statuses = interrupted.RootElement.GetProperty("results").EnumerateArray().ToArray();
         Require(statuses.Select(x => x.GetProperty("s").GetString()).SequenceEqual(new[] { "succeeded", "interrupted", "skipped" }) &&
             statuses[0].GetProperty("t").GetInt64() == 3900000000000L && statuses[1].GetProperty("t").GetInt64() == 0);
+        var crossing = new SkyCommandGroup(8, 8, [new("first", new JsonObject { ["type"] = "click" }, 10),
+            new("second", new JsonObject { ["type"] = "click" }, 11), new("last", new JsonObject { ["type"] = "text" }, 12)]);
+        Require(crossing.Actions().Length == 2 && crossing.Actions(desktop: true).Length == 1);
+        crossing.Succeed(10, 1691011200000L);
+        crossing.ReplaceQueued();
+        using var retired = JsonDocument.Parse(crossing.TakeReceipt());
+        Require(retired.RootElement.GetProperty("results").EnumerateArray().Select(v => v.GetProperty("s").GetString())
+            .SequenceEqual(new[] { "succeeded", "skipped", "skipped" }));
+        var transition = new SkyDesktopTransition();
+        string a = "desk3:" + new string('a', 32), b = "desk3:" + new string('b', 32);
+        transition.Begin(a);
+        foreach (var next in new[] { a, "monitor-only", "desk3:wait", "desk3:change", b })
+        {
+            transition.Publish(next, 20);
+            Require(!transition.Ready);
+        }
+        transition.Publish(b, 20); Require(!transition.Ready);
+        transition.Publish(b, 21); transition.Gap();
+        transition.Publish(b, 22); Require(!transition.Ready);
+        transition.Publish(b, 23); Require(transition.Ready);
+        transition.Begin(b); transition.Publish(b, 24); Require(!transition.Ready);
+        Console.WriteLine("PASS Skydive screen switch: isolated click, retired suffix, two fresh destination frames");
         Console.WriteLine("PASS Skydive literal typing: click boundary, repeated keys and interrupted suffix");
         Console.WriteLine("PASS Skydive grouped pipeline: notes, ordered input, skipped suffix, next group, once-only results");
     }

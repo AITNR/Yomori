@@ -110,7 +110,7 @@ internal sealed class SkyCommandGroup(long group, long seq, List<Ready> commands
 
     // Preserve a contiguous operation run as one agent submission. Notices and service
     // outcomes remain on the host; they must never turn into synthetic key events.
-    internal Ready[] Actions()
+    internal Ready[] Actions(bool desktop = false)
     {
         var items = new List<Ready>();
         foreach (var item in commands.Skip(_results.Count))
@@ -120,7 +120,7 @@ internal sealed class SkyCommandGroup(long group, long seq, List<Ready> commands
             // the click and its observation, never during the click's preflight.
             if (items.Count != 0 && (item.Kind == "text" || NeedsPointer(item) != NeedsPointer(items[0]))) break;
             items.Add(item);
-            if (item.Kind is "move_relative" or "text") break;
+            if (item.Kind is "move_relative" or "text" || desktop && NeedsPointer(item)) break;
         }
         if (items.Count == 0) throw new SkyRefusal(SkyDeny.Unsupported);
         return items.ToArray();

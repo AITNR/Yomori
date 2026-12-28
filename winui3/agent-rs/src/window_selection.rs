@@ -34,19 +34,22 @@ unsafe extern "system" {
 thread_local! { static LIVE: RefCell<HashMap<isize,Weak<AtomicBool>>> = RefCell::default(); }
 // EVENT_SYSTEM_FOREGROUND is delivered on the serial capture worker. An A -> B -> A
 // switch invalidates queued monitor pixels even when the final HWND is unchanged.
-thread_local! { static FOREGROUND: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+thread_local! { static FOREGROUND: Arc<std::sync::atomic::AtomicU64> = Arc::default(); }
+// The input worker must read the installing capture worker's clock, not its own TLS.
+pub(super) fn foreground_clock() -> Arc<std::sync::atomic::AtomicU64> { FOREGROUND.with(Arc::clone) }
 extern "system" fn switched(_:isize,_:u32,_:isize,_:i32,_:i32,_:u32,_:u32) {
-    FOREGROUND.with(|n| n.set(n.get().wrapping_add(1)));
+    FOREGROUND.with(|n| n.fetch_add(1,Ordering::AcqRel));
 }
 pub(super) fn foreground_generation() -> u64 {
     pump();
-    FOREGROUND.with(|n| n.get())
+    FOREGROUND.with(|n| n.load(Ordering::Acquire))
 }
 #[test]
 fn foreground_round_trip_invalidates_queued_pixels() {
-    let start=FOREGROUND.with(|n|n.get());
+    let clock=foreground_clock();
+    let start=clock.load(Ordering::Acquire);
     switched(0,3,2,0,0,0,0);switched(0,3,1,0,0,0,0);
-    assert_ne!(FOREGROUND.with(|n|n.get()),start);
+    assert_ne!(std::thread::spawn(move||clock.load(Ordering::Acquire)).join().unwrap(),start);
 }
 extern "system" fn destroyed(_: isize, _: u32, h: isize, obj: i32, child: i32, _: u32, _: u32) {
     if obj == 0 && child == 0 {
@@ -147,6 +150,11 @@ impl Registry {
         let b = &self.refs.get(key).ok_or("INPUT_REF_EXPIRED")?.1;
         b.identity()?;
         b.refreshed(false)
+    }
+
+    pub(super) fn shell_lifetime(&mut self, hwnd: isize) -> Result<Life, String> {
+        self.prepare()?;
+        Life::new(hwnd, true)
     }
 
     pub(super) fn current_foreground(&mut self) -> Result<Option<BoundWindow>, String> {

@@ -152,9 +152,10 @@ internal sealed class CodexSessionCoordinator
     }
 
     internal async Task PreviewAsync(CodexWindow window, Action validate, Func<CodexFrame, CancellationToken, Task> show,
-        CancellationToken stop)
+        CancellationToken stop, bool desktopControl = false)
     {
         validate();
+        if (desktopControl && (!HeaderOwns || !window.Monitor)) throw SkyReceipt.Invalid();
         if (_grant != null) throw new CodexFailure("请先停止上一个窗口的预览。");
         var target = window.Target;
         var grant = CodexObservationGuard.TryObserve(MainViewModel.SharingTarget(target.Channel, target.User, true, target.Server), StopTrace)
@@ -165,7 +166,7 @@ internal sealed class CodexSessionCoordinator
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(stop, grant.Token);
         var ct = linked.Token;
         validate();
-        _slot = await Task.Run(() => WindowGpuCapture.OpenAsync(window, ct), ct);
+        _slot = await Task.Run(() => WindowGpuCapture.OpenAsync(window, ct, desktopControl), ct);
         var preview = await CaptureAsync(validate, show, ct);
         if (window.Controlled)
         {
@@ -265,6 +266,7 @@ internal sealed class CodexSessionCoordinator
         {
             Check();
             using var client = await CodexAppServerClient.StartAsync(ct);
+            if (_slot.DesktopControl && (!HeaderOwns || !window.Monitor || !control.LocalConsole)) throw SkyReceipt.Invalid();
             var bound = window.Controlled ? new BoundControlExecutor(_slot, policy!, Check) : null;
             var drive = new SkydiveLive.Drive(_slot, input, task, control, Observe, Execute, bound, StopTrace);
             while (true)
@@ -284,6 +286,7 @@ internal sealed class CodexSessionCoordinator
                 catch (OperationCanceledException) when (control.Paused && !ct.IsCancellationRequested)
                 {
                     FailureLog.Write("sky.paused", code: 0, level: FailureLog.Level.Info, localOnly: true);
+                    if (_slot.DesktopControl) throw new CodexFailure("整屏授权已结束，请重新开始。", CodexIssue.Cancelled);
                     if (FreeRdpChannelInput.HasPending || !(bound?.Resumable ?? input!.Resumable) || input != null && drive.Confirmed >= 5) throw SkyReceipt.Invalid();
                     Check();
                     status(control.LocalConsole ? "已暂停 · 15 秒内可恢复待命，不重发指令" : "已暂停 · 15 秒内可继续，继续时不会自动开麦");

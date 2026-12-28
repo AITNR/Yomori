@@ -14,7 +14,12 @@ def main():
     data = json.loads(subprocess.check_output([
         'cargo', '+1.95.0', 'metadata', '--format-version=1', '--locked', '--filter-platform',
         'x86_64-pc-windows-msvc', '--manifest-path', str(ROOT / 'skydive-rs/Cargo.toml')]))
-    packages = data['packages']
+    agent = json.loads(subprocess.check_output([
+        'cargo', '+1.95.0', 'metadata', '--format-version=1', '--locked', '--filter-platform',
+        'x86_64-pc-windows-msvc', '--manifest-path', str(ROOT / 'agent-rs/Cargo.toml')]))
+    # Include the agent's UI Automation bindings and their locked dependencies.
+    packages = list({p['id']: p for p in data['packages'] + agent['packages']
+                     if p['name'] not in {'yomori-agent', 'yomori-skydive'}}.values())
     if {'webrtc', 'opus', 'audiopus_sys'} & {p['name'] for p in packages}:
         raise SystemExit('Independent WebRTC or Opus transport must not reappear')
     if {'enigo', 'xcap', 'cpal', 'screenshots', 'rdev'} & {p['name'] for p in packages}:
@@ -22,10 +27,9 @@ def main():
     text = [(UPSTREAM / 'NOTICE').read_text('utf-8'),
             'https://github.com/MARYCOMPLEX/OpenDive/tree/' + PIN, (UPSTREAM / 'LICENSE').read_text('utf-8'),
             'Cargo.lock SHA-256: ' + hashlib.sha256((ROOT / 'skydive-rs/Cargo.lock').read_bytes()).hexdigest()]
+    text.append('Agent Cargo.lock SHA-256: ' + hashlib.sha256((ROOT / 'agent-rs/Cargo.lock').read_bytes()).hexdigest())
     for pkg in sorted(packages, key=lambda p: (p['name'], p['version'])):
         name, source = pkg['name'], pkg['source'] or ''
-        if name == 'yomori-skydive':
-            continue
         if source != 'registry+https://github.com/rust-lang/crates.io-index':
             raise SystemExit('Unexpected dependency source: ' + name)
         path = Path(pkg['manifest_path']).parent
@@ -38,7 +42,7 @@ def main():
         for item in sorted(set(files)):
             text.append(item.read_text('utf-8', errors='replace'))
     Path(sys.argv[1]).write_text('\n\n'.join(text), 'utf-8')
-    print(f'Skydive: {len(packages)-1} dependency records, OpenDive MIT transport adapter; external runtime not redistributed')
+    print(f'Skydive: {len(packages)} peer and agent dependency records, OpenDive MIT transport adapter; external runtime not redistributed')
 
 
 if __name__ == '__main__':

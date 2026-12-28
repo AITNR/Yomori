@@ -36,6 +36,7 @@ internal sealed partial class WindowGpuCapture : IDisposable
 {
     internal static readonly SemaphoreSlim Limit = new(8, 8);
     internal readonly CodexWindow Window;
+    internal bool DesktopControl { get; private init; }
     private readonly DirectFrameSlot _slot;
     private readonly string _binding;
     internal string ControlSource => _binding;
@@ -138,8 +139,9 @@ internal sealed partial class WindowGpuCapture : IDisposable
         return rows;
     }
 
-    internal static async Task<WindowGpuCapture> OpenAsync(CodexWindow window, CancellationToken ct)
+    internal static async Task<WindowGpuCapture> OpenAsync(CodexWindow window, CancellationToken ct, bool desktopControl = false)
     {
+        if (desktopControl && !window.Monitor) throw SkyReceipt.Invalid();
         if (!window.Monitor && !WindowActivation.Token(window.Reference)) throw new CodexFailure("需要重新选择窗口。");
         if (!await Limit.WaitAsync(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false)) throw new CodexFailure("显存取帧繁忙。");
         try
@@ -161,15 +163,21 @@ internal sealed partial class WindowGpuCapture : IDisposable
                 if (frames.Data != SkyFramePolicy.Sample || frames.FrameSeq != 0 || frames.WindowBinding != null)
                     throw new CodexFailure("请更新配套通道代理并重新连接，以支持静态画面采集。", CodexIssue.CaptureSource);
             }
+            if (desktopControl)
+            {
+                var shell = await QueryAsync(t, new McpCallFrame { Op = "window_input_capabilities", Text = UnifiedInputSession.ShellCapability }, ct).ConfigureAwait(false);
+                if (shell.Data != UnifiedInputSession.ShellCapability || shell.FrameSeq != 0 || shell.WindowBinding != null)
+                    throw new CodexFailure("请更新通道代理并重新连接，以使用整屏桌面控制。", CodexIssue.InputRetired);
+            }
             string access = window.Scope switch
             {
-                SkyScope.Preview => "observe", SkyScope.Window => "sky-window-v1", SkyScope.SessionDesktop => window.Monitor ? "sky-monitor-v1" : "sky-desktop-v1",
+                SkyScope.Preview => "observe", SkyScope.Window => "sky-window-v1", SkyScope.SessionDesktop => desktopControl ? "sky-monitor-v2" : window.Monitor ? "sky-monitor-v1" : "sky-desktop-v1",
                 _ => throw SkyReceipt.Invalid()
             };
             var info = await QueryAsync(t, new McpCallFrame { Op = "gpu_v2_info", Button = access, ProcessExe = window.Exe,
                 Text = window.Reference, Key = t.Luid.ToString(CultureInfo.InvariantCulture) }, ct).ConfigureAwait(false);
             FrameReplyValidation.CheckProbe(info, t.Luid, true, 0, 0);
-            return new(window, info);
+            return new(window, info) { DesktopControl = desktopControl };
         }
         catch (Exception error)
         {

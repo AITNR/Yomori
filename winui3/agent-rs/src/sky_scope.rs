@@ -27,7 +27,7 @@ unsafe extern "system" {
     fn GetWindow(hwnd: isize, cmd: u32) -> isize;
 }
 
-fn allowed(exe: &str) -> bool {
+pub(super) fn allowed(exe: &str) -> bool {
     !matches!(
         exe.to_ascii_lowercase().as_str(),
         "windowinputprobe.exe"
@@ -114,6 +114,10 @@ impl Scope {
     }
 }
 
+pub(super) fn shell_cursor_visible()->bool {
+    let mut info=CursorInfo{size:std::mem::size_of::<CursorInfo>() as u32,..Default::default()};
+    unsafe{GetCursorInfo(&mut info)!=0 && info.flags==1}
+}
 fn classify(visible: bool, confined: bool, centered: bool, captured: bool) -> &'static str {
     match (visible, confined, centered, captured) {
         (true, _, _, false) => "absolute",
@@ -180,7 +184,8 @@ impl WindowFrames {
         let recheck = c.button == "sky-frame-v1";
         if exe == "Yomori.SessionDesktop" {
             let hwnd = unsafe { GetForegroundWindow() };
-            let target = if recheck {
+            let independent=self.monitor_stream.as_ref().is_some_and(|m|m.token==c.key && m.desk.is_some());
+            let target = if recheck && !independent {
                 self.selection.current_foreground()?
             } else {
                 None
@@ -190,7 +195,13 @@ impl WindowFrames {
                 .as_mut()
                 .filter(|m| m.token == c.key)
                 .ok_or("SKY_SOURCE")?;
-            if recheck {
+            if let Some(desk)=m.desk.as_ref(){
+                m.verify()?;
+                if recheck {
+                    m.verify_idle(&None,hwnd)?;
+                    desk.idle()?;
+                }
+            } else if recheck {
                 m.verify_idle(&target, hwnd)?;
             } else {
                 m.verify()?;
@@ -300,6 +311,43 @@ impl WindowFrames {
             }
             result => result,
         }
+    }
+
+    pub(crate) fn desk_scene(&self, reference:&str, binding:&str, seq:Option<i64>)->Result<shell_surface::Scene,String>{
+        if self.input_gpu.as_deref()!=Some(reference) || seq.is_some_and(|n|n!=self.sequence) {return Err("INPUT_SOURCE".into());}
+        let m=self.monitor_stream.as_ref().filter(|m|m.token==reference && m.ready_for_input()).ok_or("INPUT_SOURCE")?;
+        m.verify()?;
+        m.desk.as_ref().ok_or("INPUT_SOURCE")?.source(binding)
+    }
+    pub(crate) fn desk_gesture(&mut self, scene:shell_surface::Scene, point:[i32;2],click:bool,count:u32,owner:&str,serial:i32)->Result<shell_surface::Gesture,String>{
+        shell_surface::Gesture::prepare(&mut self.selection,scene,point,click,count,owner,serial)
+    }
+    pub(crate) fn desktop_mode(scene:&shell_surface::Scene,mods:(bool,bool,bool))->Result<&'static str,String>{
+        let _dpi=PhysicalPixels::enter()?;
+        scene.current()?;
+        let mut info=CursorInfo {size:std::mem::size_of::<CursorInfo>() as u32,..Default::default()};
+        if !Self::modifiers_current(mods) || unsafe{GetCursorInfo(&mut info)}==0 {return Err("INPUT_MODIFIERS".into());}
+        if info.flags==1 {return Ok("absolute");}
+        if scene.application() {return Ok(Self::automation_geometry(scene.target(),true,false,mods)?.0);}
+        Ok("unknown")
+    }
+    pub(crate) fn desk_pointer(&self,source:&str,binding:&str,seq:i64,mods:(bool,bool,bool))->Result<String,String>{
+        // A click may arm a transition after gpu_v2_confirm and before the
+        // read-only scene query. Do not turn that frame into a new input mode.
+        if self.input_gpu.as_deref()==Some(source) && self.sequence==seq {
+            if let Some(m)=self.monitor_stream.as_ref().filter(|m|m.token==source && m.ready_for_input()) {
+                if m.desk.as_ref().is_some_and(|d|d.querying_previous(binding)) {
+                    m.verify()?;
+                    let (_,w,h)=super::sky_monitor::display()?;
+                    return Ok(serde_json::json!({"mode":"unknown","cursor":null,"client":[0,0,w,h]}).to_string());
+                }
+            }
+        }
+        let s=self.desk_scene(source,binding,Some(seq))?;
+        let (w,h)=s.size();
+        let mode=Self::desktop_mode(&s,mods).unwrap_or("unknown");
+        let cursor=if mode=="absolute" {s.cursor()} else {None};
+        Ok(serde_json::json!({"mode":mode,"cursor":cursor,"client":[0,0,w,h]}).to_string())
     }
 
     pub(crate) fn automation_target(

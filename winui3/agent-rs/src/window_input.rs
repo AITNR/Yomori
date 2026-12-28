@@ -139,6 +139,7 @@ impl Lease {
 
 #[derive(Default)]
 pub(crate) struct InputState {
+    desk_ticket: Option<(String,std::sync::Weak<std::sync::atomic::AtomicBool>)>,
     automation: Option<automation::Owner>,
     lease: Option<Lease>,
     click: Option<click::Pending>,
@@ -240,6 +241,7 @@ impl InputState {
     }
 
     fn retire_control(&mut self) {
+        self.desk_ticket=None;
         self.epoch = self.epoch.wrapping_add(1);
         self.last_release = None;
         self.release_gpu = None;
@@ -333,6 +335,12 @@ impl InputState {
         let action = input.action.as_str();
         if action == "sky_scene" {
             if self.lease.is_some() { return Err("SKY_BUSY".into()); }
+            if input.binding.as_deref().is_some_and(|b| b.starts_with("desk3:")) {
+                if busy || observed_epoch!=Some(epoch) || call.text!="unified_input_v1" {return Err("INPUT_TARGET".into());}
+                let src=input.control_source.as_deref().ok_or("INPUT_SOURCE")?;
+                let mods=self.desk_modifiers(src)?;
+                return frames.desk_pointer(src,input.binding.as_deref().unwrap(),input.frame_seq.ok_or("INPUT_SOURCE")?,mods);
+            }
             let target = self.checked_target(frames, input, epoch, observed_epoch, busy)?;
             if matches!(call.text.as_str(), "sky_control_v3" | "unified_input_v1") {
                 let (drag,modifiers) = self.automation_modifiers(target, input.control_source.as_deref())?;

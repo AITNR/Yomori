@@ -12,6 +12,9 @@ mod sky_frames;
 #[path = "sky_monitor.rs"]
 mod sky_monitor;
 pub(super) use sky_monitor::SkyMonitor;
+pub(super) fn shell_cursor_visible()->bool {sky_scope::shell_cursor_visible()}
+pub(super) fn shell_app_allowed(exe:&str)->bool { sky_scope::allowed(exe) }
+pub(super) fn same_shell_display(d:(isize,u32,u32))->bool {sky_monitor::display().is_ok_and(|now|now==d)}
 
 pub(super) struct GpuWindow {
     live: sky_frames::LiveFrames,

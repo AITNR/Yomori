@@ -530,6 +530,8 @@ internal static class SkydiveLive
                         await Commit('V', frame, 'F', requestVersion: requestVersion);
                         if (drive.Control.WaitingForFrame) RetireEarlierCommands();
                         drive.Bound?.Sent(width, height);
+                        if (drive.Bound?.ObserveOnly == true && (count == 0 || capture.ForegroundChanged))
+                            drive.Control.Hint("仅可查看，当前桌面目标不可操作。", false);
                         previous = stamp;
                         lastVideo = Environment.TickCount64;
                         textStart.Published(lastVideo, stamp);
@@ -800,6 +802,13 @@ internal static class SkydiveLive
                                                 drive.Control.ShowProgress("已投递·待核对");
                                                 if (console && executor.Confirmed >= BoundControlExecutor.Limit) drive.Control.BeginClosing();
                                                 batch.Succeed(Environment.TickCount64, UnixNow(), span, executor.Confirmed >= BoundControlExecutor.Limit);
+                                                if (executor.AwaitingDestination)
+                                                {
+                                                    batch.ReplaceQueued();
+                                                    RetireEarlierCommands();
+                                                    keyframes.Request();
+                                                    drive.Control.ShowProgress("正在核对新窗口");
+                                                }
                                                 status($"本轮已投递 {executor.Confirmed} 次操作，应用效果待核对。");
                                             }
                                         }
@@ -817,7 +826,7 @@ internal static class SkydiveLive
                                     if (Replaced(batch)) batch.ReplaceQueued();
                                     else batch.Deny(refusal.Reason);
                                     rejectedGroups++;
-                                    drive.Control.Hint(refusal.Reason switch
+                                    drive.Control.Hint(executor.ObserveOnly ? "仅可查看，当前桌面目标不可操作。" : refusal.Reason switch
                                     {
                                         SkyDeny.Cursor or SkyDeny.Position => "未确认指针位置或落点，未执行本步。",
                                         SkyDeny.Stale or SkyDeny.Superseded or SkyDeny.Mode => "画面、模式或指令已变化，已跳过旧操作。",
@@ -878,6 +887,12 @@ internal static class SkydiveLive
                                 if ((batch.Finish || refusals >= 3) && drive.Bound != null) await drive.Bound.ReleaseAsync(token);
                                 await Commit('K', batch.TakeReceipt(), 'B');
                                 pending = null;
+                                if (drive.Bound is { AwaitingDestination: true } switching)
+                                {
+                                    await switching.AwaitDestinationAsync(token);
+                                    RetireEarlierCommands();
+                                    drive.Control.ShowProgress("已切换应用");
+                                }
                                 if (batch.Finish || refusals >= 3)
                                 {
                                     if (console)

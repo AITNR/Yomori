@@ -863,7 +863,7 @@ public sealed partial class AgentSessionServer : IDisposable
                 // gate and reply registration until the read settles. Never deliver a revoked frame.
                 if (drainObservation)
                 {
-                    if (!(call.Op == "gpu_v2_png" || (call.Op == "gpu_v2_info" && call.Button is "observe" or "sky-window-v1" or "sky-desktop-v1" or "sky-monitor-v1") ||
+                    if (!(call.Op == "gpu_v2_png" || (call.Op == "gpu_v2_info" && call.Button is "observe" or "sky-window-v1" or "sky-desktop-v1" or "sky-monitor-v1" or "sky-monitor-v2") ||
                         (call.Op == "gpu_video_info" && call.Button == "observe" && call.Text.Length == 32 &&
                          !string.IsNullOrEmpty(call.ProcessExe) && call.WindowInput == null && call.AfterInputSequence == null && validateReply != null) ||
                         (call.Op == "sky_window_check_v1" && call.Button == "probe" && call.ProcessExe?.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase) == true)))
@@ -941,7 +941,8 @@ public sealed partial class AgentSessionServer : IDisposable
             validateReply?.Invoke(reply);
             if (validateReply is not null && !Valid())
                 throw Reject("agent-server.gpu-validation-retired", "取帧已取消或代理已换代");
-            if (confirm) session.V2Binding = call.Op == "gpu_v2_confirm" && reply.WindowBinding != "monitor-only" ? reply.WindowBinding : null;
+            if (confirm) session.V2Binding = call.Op == "gpu_v2_confirm" && reply.WindowBinding != "monitor-only" &&
+                reply.WindowBinding?.StartsWith("desk3:", StringComparison.Ordinal) != true ? reply.WindowBinding : null;
             if (call.Op == "gpu_v2_info") session.V2Available = true;
             // The probe is serialized with activation. Its control epoch guards the
             // RPC above; only a continuous source lives in the video epoch domain.

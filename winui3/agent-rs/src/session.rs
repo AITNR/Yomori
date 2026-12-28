@@ -525,6 +525,10 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                                     && (!(reopen || adaptive) || state.can_reopen_capture())
                             };
                             let result=windows.gpu_v2(&call,process_exe.as_deref().unwrap_or_default(),epoch,leased,owns,timing.as_mut(),valid);
+                            if call.op=="gpu_v2_info" && call.button=="sky-monitor-v2" && matches!(&result,Ok(Frame::McpReply{ok:true,..})) {
+                                let mut state=owner.window_input.lock().unwrap();
+                                if state.epoch()==epoch {state.offer_desktop(windows.desk_ticket());}
+                            }
                             if live {
                                 let code=match &result{
                                     Ok(Frame::McpReply{data,..}) if data=="sky_frame_idle_v1"=>1,
@@ -545,6 +549,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         }
                     }
                     "window_capabilities" => WindowFrames::capability(call.id),
+                    "window_input_capabilities" if call.text == "sky-shell-v1" => desktop::reply_data(call.id, "sky-shell-v1".into()),
                     "window_input_capabilities" if call.text == "sky-receipt-v1" => desktop::reply_data(call.id, "sky-receipt-v1".into()),
                     "window_input_capabilities" if call.text == "sky-receipt-v2" => desktop::reply_data(call.id, "sky-receipt-v2".into()),
                     "window_input_capabilities" if call.text == "sky-sample-v1" => desktop::reply_data(call.id, "sky-sample-v1".into()),

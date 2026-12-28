@@ -25,6 +25,7 @@ foreach ($filter in @(
     'desktop::tests::releasing_input_reports_failure_and_still_attempts_every_release',
     'window_capture::gpu::pending_frame_keeps_source_until_confirmation_deadline',
     'input_commands::contract::', 'window_input::automation::tests::',
+    'window_capture::shell_surface::',
     'window_capture::diagnostics::supervised_edit_class_and_style_are_both_required',
     'wgc_capture::export::first_snapshot_frame_on_static_source_without_preview_must_be_new',
     'window_capture::gpu::sky_frames::tests::', 'wgc_capture::export::snapshot_waits_bounded_and_rejects_a_frame_after_cancel_or_timeout',

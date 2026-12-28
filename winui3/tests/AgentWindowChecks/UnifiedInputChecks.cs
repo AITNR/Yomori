@@ -91,6 +91,33 @@ internal static class UnifiedInputChecks
         var ending = sky.EndAsync();
         agent.Reply(agent.Expect("input_end_v1"), true, "released");
         Require(await ending);
+        string binding = "desk3:" + new string('a', 32);
+        Require(FrameReplyValidation.ScopeMatches(binding, true) && !FrameReplyValidation.ScopeMatches(binding, false));
+        Require(!FrameReplyValidation.ScopeMatches(binding + "x", true) && !FrameReplyValidation.ScopeMatches("legacy", true));
+        Require(FrameReplyValidation.DesktopWaiting("desk3:wait") && !FrameReplyValidation.DesktopBinding("desk3:wait"));
+        Require(FrameReplyValidation.DesktopWaiting("desk3:change") && !FrameReplyValidation.DesktopBinding("monitor-only"));
+        var desktop = new UnifiedInputSession(server, generation, epoch, "sky-monitor", "source", ct);
+        var startDesk = desktop.OpenAsync();
+        var deskCap = agent.Expect("window_input_capabilities");
+        agent.Reply(deskCap, true, deskCap.Text);
+        var deskOpen = agent.Expect("input_open_v1");
+        Require(deskOpen.Button == "sky-monitor-r3" && deskOpen.Text == "source" && deskOpen.Key != open.Key);
+        agent.Reply(deskOpen, true, UnifiedInputSession.Capability);
+        Require(await startDesk);
+        foreach (var test in new[] { (held: 0, field: ",\"handoff\":true", ok: true), (held: 1, field: ",\"handoff\":true", ok: false),
+            (held: 0, field: "", ok: false), (held: 0, field: ",\"handoff\":1", ok: false) })
+        {
+            var sent = desktop.ExecuteAsync("[]", 1, binding, progress: new AgentWriteProgress(() => { }));
+            var call = agent.Expect("input_batch_v1");
+            Require(call.Key == deskOpen.Key && call.Button == binding);
+            agent.Reply(call, true, $$"""{"serial":{{call.Delta}},"statuses":["succeeded"],"dispatched":1,"held":{{test.held}},"ticks":40,"first_us":1,"elapsed_us":42{{test.field}} }""");
+            var result = await sent;
+            Require(test.ok ? result.Report is { Handoff: true, Held: 0 } : result.Error == "INPUT_UNKNOWN");
+        }
+        var releaseDesk = desktop.EndAsync();
+        agent.Reply(agent.Expect("input_end_v1"), true, "released");
+        Require(await releaseDesk);
+        Console.WriteLine("PASS Skydive desktop TCP: separate grant, scoped bindings, strict handoff and release");
         Console.WriteLine("PASS Skydive dispatch TCP: sixth sample, flush before read, no receipt deadlock, partial write and serial fence");
     }
     internal static async Task RunAsync(AgentSessionServer server, FakeAgent agent, string generation, int epoch, CancellationToken ct)

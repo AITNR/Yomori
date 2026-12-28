@@ -32,6 +32,9 @@ impl SamplePacer {
 
 #[derive(Default)]
 pub(super) struct LiveFrames {
+    // A screen may span an authorized foreground transition. Its separate
+    // confirmation gate never grants input from a mixed-generation frame.
+    pub(super) independent_scene: bool,
     confirmed: i64,
     idle: bool,
     reopened: bool,
@@ -68,9 +71,7 @@ impl LiveFrames {
     pub(super) fn valid_pending(&self, luid: i64, button: &str) -> bool {
         self.sampled() == (button == "sky-sample-v1")
             && self.sample.as_ref().is_none_or(|s| s.luid() == luid)
-            && self
-                .pending_generation
-                .is_none_or(|n| n == selection::foreground_generation())
+            && (self.independent_scene || self.pending_generation.is_none_or(|n| n == selection::foreground_generation()))
     }
     fn floor(&self, now: i64, cold: bool, fence: i64) -> i64 {
         // Only use a queued candidate from the same scene and at most 350ms of backlog.
@@ -111,12 +112,13 @@ impl LiveFrames {
             return Err("SKY_FOREGROUND_CHANGED".into());
         }
         let changed = changed || self.confirmed_generation.is_some_and(|n| n != generation);
+        let independent_scene = self.independent_scene;
         let check = || {
             if !current(0) {
                 return Err("SKY_REVOKED".to_string());
             }
             verify()?;
-            if selection::foreground_generation() != generation {
+            if !independent_scene && selection::foreground_generation() != generation {
                 return Err("SKY_FOREGROUND_CHANGED".into());
             }
             Ok(())

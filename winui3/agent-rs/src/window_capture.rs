@@ -248,6 +248,8 @@ fn identify(expected: &str) -> Result<Window, String> {
     inspect(expected, Some(unsafe { GetForegroundWindow() }))
 }
 
+#[path = "shell_surface.rs"]
+pub(crate) mod shell_surface;
 #[path = "window_selection.rs"]
 mod selection;
 #[path = "window_diagnostics.rs"]

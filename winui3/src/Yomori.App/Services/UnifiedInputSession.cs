@@ -3,7 +3,7 @@ using System.Text.Json;
 namespace Yomori.Services;
 
 internal sealed record InputReport(string[] Statuses, int Dispatched, int Held, long Ticks, long? FirstUs, long ElapsedUs,
-    int Reason, bool Attempted)
+    int Reason, bool Attempted, bool Handoff = false)
 {
     // Only a contiguous success prefix, at most one interrupted row and a skipped
     // suffix are representable. The interrupted row never contributes to cost.
@@ -25,7 +25,8 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
 {
     internal const string Capability = "unified_input_v1";
     internal const string ReceiptCapability = "sky-receipt-v2";
-    private readonly bool _supervised = scope is "sky" or "sky-desktop";
+    internal const string ShellCapability = "sky-shell-v1";
+    private readonly bool _supervised = scope is "sky" or "sky-desktop" or "sky-monitor";
     internal int ZeroReason { get; private set; }
     internal string? LastRequest { get; private set; }
     internal static int ParseZero(McpReplyFrame reply, string id, int serial)
@@ -50,7 +51,7 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
         var cap = await Send(new() { Op = "window_input_capabilities", Text = Capability }, 3, _stop.Token).ConfigureAwait(false);
         if (!cap.Ok || cap.DeliveryUncertain || cap.Data != Capability || !Current) return false;
         _requested = true;
-        var reply = await Send(new() { Op = "input_open_v1", Key = _owner, Button = _supervised ? scope + "-r2" : scope, Text = reference }, 3, _stop.Token).ConfigureAwait(false);
+        var reply = await Send(new() { Op = "input_open_v1", Key = _owner, Button = scope == "sky-monitor" ? "sky-monitor-r3" : _supervised ? scope + "-r2" : scope, Text = reference }, 3, _stop.Token).ConfigureAwait(false);
         if (!reply.Ok && !reply.DeliveryUncertain) _requested = false;
         if (!reply.Ok || reply.DeliveryUncertain || reply.Data != Capability || !Current) return false;
         _pulse = RenewAsync();
@@ -125,11 +126,14 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
         long elapsed = root.GetProperty("elapsed_us").GetInt64();
         // Only an explicit null can prove no event reached dispatch. A malformed
         // timestamp must never be treated as evidence for removing a pending marker.
-        if (_supervised && (root.EnumerateObject().Count() != 9 || reason is < 0 or > 6 ||
+        if (_supervised && (root.EnumerateObject().Count() != (scope == "sky-monitor" ? 10 : 9) || reason is < 0 or > 6 ||
             first.ValueKind is not (JsonValueKind.Null or JsonValueKind.Number) || elapsed < 0 ||
             firstUs is < 0 || firstUs > elapsed || (sent > 0 || attempted) && firstUs == null ||
             reason == 5 && !attempted)) return (null, "INPUT_UNKNOWN");
-        return (new(rows, sent, held, ticks, firstUs, elapsed, reason, attempted), "");
+        bool handoff = scope == "sky-monitor" && root.GetProperty("handoff").GetBoolean();
+        if (handoff && (held != 0 || attempted || reason != 0 || sent is < 1 or > 2 || rows is not ["succeeded"]))
+            return (null, "INPUT_UNKNOWN");
+        return (new(rows, sent, held, ticks, firstUs, elapsed, reason, attempted, handoff), "");
     }
     internal static async Task<bool> VerifyIdleAsync(AgentSessionServer server, string generation, int epoch)
     {

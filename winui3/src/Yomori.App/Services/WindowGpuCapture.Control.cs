@@ -42,6 +42,7 @@ internal sealed partial class WindowGpuCapture
         {
             reply = await QueryAsync(Window.Target, call, ct).ConfigureAwait(false);
             FrameReplyValidation.CheckConfirmation(reply, source, ClientWidth, ClientHeight);
+            if (!FrameReplyValidation.ScopeMatches(reply.WindowBinding, DesktopControl)) throw SkyReceipt.Invalid();
             ForegroundChanged = _confirmed != null && _confirmed.WindowBinding != reply.WindowBinding;
             if (!FrameReplyValidation.SupervisedFrame(_confirmed, reply, Window.Monitor, lease != null)) throw SkyReceipt.Invalid();
         }
@@ -55,7 +56,7 @@ internal sealed partial class WindowGpuCapture
         if (lease == null)
         {
             CursorMode = "unknown";
-            if (reply.WindowBinding == "monitor-only") return;
+            if (reply.WindowBinding == "monitor-only" || FrameReplyValidation.DesktopWaiting(reply.WindowBinding)) return;
             var scene = await SceneAsync(ct).ConfigureAwait(false);
             Pointer = SkyPointer.Read(scene.Data, ClientWidth, ClientHeight);
             CursorMode = Pointer.Mode;

@@ -23,7 +23,7 @@ impl WindowFrames {
         let _dpi = PhysicalPixels::enter()?;
         let began = Instant::now();
         let info = c.op == "gpu_v2_info";
-        if exe == "Yomori.SessionDesktop" && (c.button == "sky-monitor-v1" || !info) {
+        if exe == "Yomori.SessionDesktop" && (matches!(c.button.as_str(), "sky-monitor-v1" | "sky-monitor-v2") || !info) {
             return self.monitor_frame(c, epoch, leased, owns, current);
         }
         let index = if info {

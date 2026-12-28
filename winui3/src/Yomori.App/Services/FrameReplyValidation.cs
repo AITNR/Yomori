@@ -56,6 +56,13 @@ internal static class FrameReplyValidation
 
     // Monitor-only proves delivery, never an input binding. A new foreground can be
     // accepted only by an idle desktop source; a lease stays bound through release.
+    internal static bool DesktopBinding(string? binding) => binding is { Length: 38 } &&
+        binding.StartsWith("desk3:", StringComparison.Ordinal) &&
+        binding[6..].All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '/');
+    internal static bool DesktopWaiting(string? binding) => binding is "desk3:wait" or "desk3:change";
+    internal static bool ScopeMatches(string? binding, bool desktop) => desktop
+        ? binding == "monitor-only" || DesktopWaiting(binding) || DesktopBinding(binding)
+        : binding?.StartsWith("desk3:", StringComparison.Ordinal) != true;
     internal static bool SupervisedFrame(McpReplyFrame? previous, McpReplyFrame next, bool monitor, bool leased)
     {
         if (next.FrameSeq <= (previous?.FrameSeq ?? 0) || string.IsNullOrEmpty(next.WindowBinding)) return false;
