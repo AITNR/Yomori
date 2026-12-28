@@ -21,7 +21,8 @@ public sealed partial class StatsPage
         public static TimelineErrorLog Unavailable(string message) => new(message, Array.Empty<TimelineLogLine>());
     }
 
-    private sealed record TimelineLogAnalysis(string CachePath, string? Projection, string Model);
+    private sealed record TimelineLogAnalysis(string CachePath, string? Projection, string Model, string Identity,
+        string LabelIdentity);
 
     private static TimelineLogAnalysis? ReadTimelineLogAnalysis(TimelineErrorLog log, string taskName)
     {
@@ -29,9 +30,12 @@ public sealed partial class StatsPage
 
         // The excerpt can grow while late log lines are still arriving.
         var model = TaskLogModel.Identity;
+        var identity = LogAnalysisIdentity.For(model);
+        var labelIdentity = LogAnalysisIdentity.LabelIdentity(log.ScriptPath);
         var hash = SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
         {
-            Version = 2, model, taskName, log.ScriptPath, log.Original,
+            Version = identity.StructureVersion, Identity = identity.Key, LabelIdentity = labelIdentity,
+            taskName, log.ScriptPath, log.Original,
         }));
         var path = Path.Combine(AppPaths.StatsDir, "log-analysis", Convert.ToHexString(hash) + ".txt");
         string? projection = null;
@@ -48,7 +52,7 @@ public sealed partial class StatsPage
         {
             FailureLog.Write("stats-page.read-projection", error);
         }
-        return new TimelineLogAnalysis(path, projection, model);
+        return new TimelineLogAnalysis(path, projection, model, identity.Key, labelIdentity);
     }
 
     private static void SaveTimelineLogAnalysis(string path, string projection)
@@ -198,6 +202,7 @@ public sealed partial class StatsPage
         cancellation.ThrowIfCancellationRequested();
         using var usage = TaskLogModel.Acquire();
         if (usage.ActiveSession is not { } session || analysis.Model != session.Identity) return null;
+        if (analysis.Identity != LogAnalysisIdentity.For(session.Identity).Key) return null;
 
         var pipeline = new ExternalLogPipeline(ExternalLogViews.Panel, null, null);
         bool? ready = null;
@@ -243,7 +248,9 @@ public sealed partial class StatsPage
         if (ready is false || !ReferenceEquals(usage.ActiveSession, session)) return null;
 
         var projection = string.Join(Environment.NewLine, output);
-        if (completed) SaveTimelineLogAnalysis(analysis.CachePath, projection);
+        if (completed && analysis.Identity == LogAnalysisIdentity.For(session.Identity).Key &&
+            analysis.LabelIdentity == LogAnalysisIdentity.LabelIdentity(log.ScriptPath))
+            SaveTimelineLogAnalysis(analysis.CachePath, projection);
 
         // The dialog already switches to the original excerpt when formatting is unavailable.
         return projection.Length == 0 ? null : projection;

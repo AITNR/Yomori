@@ -26,6 +26,7 @@ class TaskMoveWiring(unittest.TestCase):
         cls.moves = read(APP / "Application/Editing/TaskMoves.cs")
         cls.page = read(APP / "Views/TasksPage.xaml.cs")
         cls.host = read(APP / "ViewModels/MainViewModel.TaskMoves.cs")
+        cls.legacy = read(APP / "ViewModels/MainViewModel.LegacyTasks.cs")
 
     def test_runner_uses_production_sources(self):
         files = [part.replace("\\", "/") for node in ET.parse(RUNNER / "RunnerMemoryChecks.csproj").iter("Compile")
@@ -70,14 +71,18 @@ class TaskMoveWiring(unittest.TestCase):
             self.assertIn(handler, handlers)
             self.assertIn("void " + handler + "(", self.page)
         for action in ("ByOffset", "ToIndex", "AcrossScopes", "ReorderSubtask"):
-            self.assertIn("VM.TaskMover." + action + "(", self.page)
+            self.assertIn("LegacyTasks." + action + "(", self.page)
+            self.assertIn("_vm.TaskMover." + action + "(actual,", self.legacy)
+        self.assertNotIn("VM.TaskMover.", self.page)
+        self.assertIn("ConditionalWeakTable<MoveSource, TaskMoveSource>", self.legacy)
+        self.assertIn("ConditionalWeakTable<SubMoveSource, SubtaskMoveSource>", self.legacy)
         for prefix, release in (("Task", "OnTaskGripPointerReleased"), ("Subtask", "HandleSubtaskDragRelease")):
             press = method(self.page, "private void On" + prefix + "GripPointerPressed(")
             self.assertLess(press.index(".Capture("), press.index("CapturePointer("))
             self.assertIn("CurrentQueue(", method(self.page, "private void " + release + "("))
         sub = method(self.page, "private void HandleSubtaskDragRelease(")
         self.assertNotIn("parent.Subtasks[index]", sub)
-        self.assertIn("TaskMoves.FindParent(VM.Tasks, item)", self.page)
+        self.assertIn("TaskMoves.FindParent(LegacyTasks.Tasks, item)", self.page)
         self.assertIn("source.Siblings.SequenceEqual(", self.moves)
         self.assertIn("source.Revision == _host.TaskListRevision", self.moves)
         self.assertIn("VM.ChannelScopes.Contains(target)", self.page)
@@ -94,10 +99,29 @@ class TaskMoveWiring(unittest.TestCase):
         history = method(self.moves, "public bool TryUndo(")
         self.assertLess(history.index("if (!entry.Undo(correlation)) return false;"), history.index("_entries.RemoveAt("))
         self.assertIn("MaxUndoSteps = 20;", self.moves)
-        for name, control in (("OnViewModelConfigSaved", "SaveStatusText.Text"), ("ShowToggleNotice", "ToggleNoticeBar.Message")):
-            callback = method(self.page, "private void " + name + "(")
-            self.assertLess(callback.index("DispatcherQueue.HasThreadAccess"), callback.index("!_isPageLoaded"))
-            self.assertLess(callback.index("!_isPageLoaded"), callback.index(control))
+        self.assertIn(
+            "private bool IsCurrentPage(long generation) =>\n"
+            "        generation == _loadGeneration && _isPageLoaded;",
+            self.page,
+        )
+        loaded = self.page[self.page.index("Loaded += (_, _) =>"):self.page.index("Unloaded += (_, _) =>")]
+        self.assertLess(loaded.index("_loadGeneration++;"), loaded.index("_isPageLoaded = true;"))
+        detach = method(self.page, "private void CommitAndDetachBeforeUnload(")
+        self.assertLess(detach.index("_isPageLoaded = false;"), detach.index("_loadGeneration++;"))
+        for name, control, callback in (
+            ("OnViewModelConfigSaved", "SaveStatusText.Text", "OnViewModelConfigSaved();"),
+            ("ShowToggleNotice", "ToggleNoticeBar.Message", "ShowToggleNotice(message, actionText, action);"),
+            ("OnViewModelPropertyChanged", "SyncTaskSelection();", "OnViewModelPropertyChanged(sender, args);"),
+        ):
+            with self.subTest(method=name):
+                body = method(self.page, "private void " + name + "(")
+                dispatch = body.index("if (!DispatcherQueue.HasThreadAccess)")
+                queued = body.index("if (generation == _loadGeneration) " + callback)
+                guard = body.index("if (!IsCurrentPage(generation)) return;")
+                self.assertLess(body.index("var generation = _loadGeneration;"), dispatch)
+                self.assertLess(dispatch, queued)
+                self.assertLess(queued, guard)
+                self.assertLess(guard, body.index(control))
 
     def test_bottom_drop_contract_for_all_small_queues(self):
         # Independent index oracle for the visual drop line and the planner after removing the source.

@@ -58,6 +58,7 @@ public sealed partial class RdpMultiViewPage : Page
 
     /// <summary>本页是否还挂在可视树里（弹出窗口关闭回调据此决定要不要立即刷界面）。</summary>
     private bool _pageAlive;
+    private int _pageGeneration;
 
     /// <summary>分页页码（0 起）。</summary>
     private int _gridPage;
@@ -98,15 +99,6 @@ public sealed partial class RdpMultiViewPage : Page
     /// </summary>
     private readonly Dictionary<string, (int X, int Y, int Width, int Height)> _hostRectCache = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>
-    /// 画面缓存：通道 → 压到 1/8 的静态帧。运行时每 750ms 刷新一次，
-    /// 拖动时直接拿最近一张显示 —— 不用现场抓帧，所以拖动首帧零延迟。
-    /// </summary>
-    private readonly Dictionary<string, ImageSource> _freezeCache = new(StringComparer.OrdinalIgnoreCase);
-
-    /// <summary>清晰缓存：拖动过渡的第一帧用它（然后淡入模糊版）。</summary>
-    private readonly Dictionary<string, ImageSource> _sharpCache = new(StringComparer.OrdinalIgnoreCase);
-
     /// <summary>画面缓存刷新定时器（只有 mstscax 模式、有画面时才跑）。</summary>
     private DispatcherQueueTimer? _cacheTimer;
 
@@ -127,7 +119,7 @@ public sealed partial class RdpMultiViewPage : Page
     private readonly record struct FreezeAttempt(int Generation, string Correlation);
 
     private sealed record FreezeCell(int Slot, RdpSurfaceCell Cell, string ChannelId, IMstscaxSurface Surface,
-        IntPtr ControlHwnd, Rectangle Content, Rectangle Window);
+        IntPtr ControlHwnd, Rectangle Content, Rectangle Window, SurfaceFreezeCache.Capture Capture);
 
     public RdpMultiViewPage()
     {
@@ -156,7 +148,7 @@ public sealed partial class RdpMultiViewPage : Page
             cell.KeyDown += OnCellKeyDown;
         }
 
-        _layoutMode = WindowConfig.NormalizeSurfaceLayoutMode(VM.Config.Window.SurfaceLayoutMode);
+        _layoutMode = VM.RdpSurfaceLayoutMode;
         _effectiveLayoutMode = _layoutMode;
         _modeBeforeNarrow = _layoutMode;
         InitializeLayoutPicker();
@@ -230,6 +222,7 @@ public sealed partial class RdpMultiViewPage : Page
     private void ActivateSurfaces()
     {
         if (_pageAlive) return;
+        var pageGeneration = Interlocked.Increment(ref _pageGeneration);
         // 与 OnNavigatedFrom 成对：先退后订保证重复导航时也只订一次。
         VM.SurfaceRefreshRequested -= OnSurfaceRefreshRequested;
         VM.SurfaceRefreshRequested += OnSurfaceRefreshRequested;
@@ -253,10 +246,10 @@ public sealed partial class RdpMultiViewPage : Page
             cell.MstscaxHostTarget.SizeChanged += OnHostSizeChanged;
         }
 
-        StartCacheTimer();
+        StartCacheTimer(pageGeneration);
 
         // 回来时先用各格「离开前那一帧」顶上，再渐变到清晰
-        BeginReturnTransitions();
+        BeginReturnTransitions(pageGeneration);
 
         // 与主控端 1Hz 轮询同节奏刷新展示。重复导航先停掉上一实例，
         // 否则旧定时器不会自动回收，会累积成每拍多次重排。
@@ -265,7 +258,11 @@ public sealed partial class RdpMultiViewPage : Page
         _refreshTimer = DispatcherQueue.CreateTimer();
         _refreshTimer.Interval = TimeSpan.FromSeconds(1);
         _refreshTimer.IsRepeating = true;
-        _refreshTimer.Tick += (_, _) => LayoutSurfaces();
+        _refreshTimer.Tick += (_, _) =>
+        {
+            if (_pageAlive && pageGeneration == Volatile.Read(ref _pageGeneration))
+                LayoutSurfaces();
+        };
         _refreshTimer.Start();
     }
 
@@ -281,6 +278,7 @@ public sealed partial class RdpMultiViewPage : Page
     {
         if (!_pageAlive) return;
         _pageAlive = false;
+        Interlocked.Increment(ref _pageGeneration);
         EndSwapDrag();
         RelativeMouseController.Instance.Exit(null);
         lock (_freezeCacheFailures)
@@ -307,8 +305,11 @@ public sealed partial class RdpMultiViewPage : Page
         _cacheTimer = null;
         _keyWatcher?.Stop();
         _keyWatcher = null;
-        _freezeCache.Clear();
-        _sharpCache.Clear();
+        _returnTimer?.Stop();
+        if (_returnTimer is not null && _returnTimerTick is not null)
+            _returnTimer.Tick -= _returnTimerTick;
+        _returnTimer = null;
+        _returnTimerTick = null;
         UnfreezeHosts();
         // 页面卸载后动画回调不能再碰控件
         CancelSurfaceLayoutAnimation();
@@ -329,9 +330,9 @@ public sealed partial class RdpMultiViewPage : Page
             if (cell.IsMstscaxMode && cell.ChannelId.Length > 0)
             {
                 // 藏之前先把模糊帧留在原位：新页面盖上来之前能看到一眼「刚才的画面」
-                if (VM.SurfaceFreezeCache.TryGetValue(cell.ChannelId, out var leaving))
+                if (VM.TryReadSurfaceFreeze(cell.ChannelId, out var leaving))
                 {
-                    cell.ShowFreezeTransition(leaving.Sharp, leaving.Blurred);
+                    cell.ShowFreezeTransition(leaving);
                 }
 
                 HideMstscaxHost(cell.ChannelId);
@@ -549,8 +550,11 @@ public sealed partial class RdpMultiViewPage : Page
             return;
         }
 
-        VM.Config.Window.SurfaceLayoutMode = mode;
-        SaveSurfaceLayoutPreference("surface-layout.save-mode");
+        if (!VM.TrySaveRdpSurfaceLayoutMode(mode))
+        {
+            SyncLayoutModeFromModel();
+            return;
+        }
         SyncLayoutModeFromModel();
 
         // 换布局也走 FLIP：每格从旧形态插值到新形态，比整块淡入更能说明
@@ -560,7 +564,7 @@ public sealed partial class RdpMultiViewPage : Page
 
     private void SyncLayoutModeFromModel()
     {
-        var mode = WindowConfig.NormalizeSurfaceLayoutMode(VM.Config.Window.SurfaceLayoutMode);
+        var mode = VM.RdpSurfaceLayoutMode;
         if (_layoutMode == mode) return;
         _layoutMode = mode;
         LayoutButtonText.Text = $"布局：{LayoutModeLabel(mode)}";
@@ -643,7 +647,7 @@ public sealed partial class RdpMultiViewPage : Page
             return;
         }
 
-        if (string.Equals(channelId, VM.Config.Window.SurfaceMainChannel, StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(channelId, VM.RdpSurfaceMainChannel, StringComparison.OrdinalIgnoreCase))
         {
             return;
         }
@@ -663,8 +667,7 @@ public sealed partial class RdpMultiViewPage : Page
             return;
         }
 
-        VM.Config.Window.SurfaceMainChannel = channelId;
-        SaveSurfaceLayoutPreference("surface-layout.save-main-channel");
+        if (!VM.TrySaveRdpSurfaceMainChannel(channelId)) return;
 
         // 重排 + FLIP 由 RelayoutWithFlip 统一处理（冻结、记录旧矩形、动画、解冻）。
         _lastLayoutSignature = string.Empty; // 强制重排
@@ -1243,12 +1246,9 @@ public sealed partial class RdpMultiViewPage : Page
 
     // ---------------- M2：分隔条拖动 ----------------
 
-    private string RatioKey(string axis) => $"{CurrentLayoutMode}:{axis}";
-
     private double GetRatio(string axis)
     {
-        var key = RatioKey(axis);
-        if (VM.Config.Window.SurfaceLayoutRatios.TryGetValue(key, out var ratio))
+        if (VM.ReadRdpSurfaceLayoutRatio(CurrentLayoutMode, axis) is { } ratio)
         {
             return Math.Clamp(ratio, 0.05, 0.95);
         }
@@ -1519,8 +1519,7 @@ public sealed partial class RdpMultiViewPage : Page
 
         if (commit && ratio >= 0)
         {
-            VM.Config.Window.SurfaceLayoutRatios[RatioKey(axis)] = ratio;
-            SaveSurfaceLayoutPreference("surface-layout.save-drag-ratio");
+            VM.TrySaveRdpSurfaceLayoutRatio(CurrentLayoutMode, axis, ratio, MainViewModel.SurfaceRatioChange.Drag);
 
             ApplyRatios();
         }
@@ -1550,8 +1549,7 @@ public sealed partial class RdpMultiViewPage : Page
             return;
         }
 
-        VM.Config.Window.SurfaceLayoutRatios[RatioKey(axis)] = ClampRatio(axis, step);
-        SaveSurfaceLayoutPreference("surface-layout.save-keyboard-ratio");
+        VM.TrySaveRdpSurfaceLayoutRatio(CurrentLayoutMode, axis, ClampRatio(axis, step), MainViewModel.SurfaceRatioChange.Keyboard);
 
         ApplyRatios();
         e.Handled = true;
@@ -1563,20 +1561,9 @@ public sealed partial class RdpMultiViewPage : Page
     private void ResetSplitterRatio()
     {
         var axis = _splitterOrientation == SplitterThumbOrientation.Horizontal ? "horizontal" : "vertical";
-        VM.Config.Window.SurfaceLayoutRatios[RatioKey(axis)] = 0.5;
-        SaveSurfaceLayoutPreference("surface-layout.save-reset-ratio");
+        VM.TrySaveRdpSurfaceLayoutRatio(CurrentLayoutMode, axis, 0.5, MainViewModel.SurfaceRatioChange.Reset);
 
         ApplyRatios();
-    }
-
-    private void SaveSurfaceLayoutPreference(string operation)
-    {
-        var correlation = Guid.NewGuid().ToString("N")[..12];
-        try
-        {
-            if (!VM.SaveConfig(correlation)) FailureLog.Write(operation, correlation: correlation);
-        }
-        catch (Exception error) { FailureLog.Write(operation, error, correlation); }
     }
 
     // ---------------- 交互 ----------------
@@ -1857,9 +1844,9 @@ public sealed partial class RdpMultiViewPage : Page
 
     /// <summary>
     /// 回到页面时每格各自做「模糊 → 清晰」渐变，全部结束后把画面交回宿主。
-    /// 缓存从 <see cref="MainViewModel.SurfaceFreezeCache"/> 取 —— 页面重建后页面字段已经没了。
+    /// 缓存从 主视图模型中已核对连接身份的共享缓存 取 —— 页面重建后页面字段已经没了。
     /// </summary>
-    private void BeginReturnTransitions()
+    private void BeginReturnTransitions(int pageGeneration)
     {
         var any = false;
 
@@ -1876,12 +1863,12 @@ public sealed partial class RdpMultiViewPage : Page
                 continue;
             }
 
-            if (!VM.SurfaceFreezeCache.TryGetValue(channelId, out var cache))
+            if (!VM.TryReadSurfaceFreeze(channelId, out var cache))
             {
                 continue;
             }
 
-            cell.ShowReturnTransition(cache.Sharp, cache.Blurred);
+            cell.ShowReturnTransition(cache);
             any = true;
         }
 
@@ -1894,20 +1881,33 @@ public sealed partial class RdpMultiViewPage : Page
         _hostsFrozen = true;
 
         _returnTimer?.Stop();
-        _returnTimer = DispatcherQueue.CreateTimer();
-        _returnTimer.Interval = TimeSpan.FromMilliseconds(840);
-        _returnTimer.IsRepeating = false;
-        _returnTimer.Tick += (sender, _) =>
+        if (_returnTimer is not null && _returnTimerTick is not null)
+            _returnTimer.Tick -= _returnTimerTick;
+        var timer = DispatcherQueue.CreateTimer();
+        timer.Interval = TimeSpan.FromMilliseconds(840);
+        timer.IsRepeating = false;
+        Windows.Foundation.TypedEventHandler<Microsoft.UI.Dispatching.DispatcherQueueTimer, object> tick = null!;
+        tick = (sender, _) =>
         {
             sender.Stop();
+            sender.Tick -= tick;
+            if (!_pageAlive || pageGeneration != Volatile.Read(ref _pageGeneration) ||
+                !ReferenceEquals(sender, _returnTimer))
+                return;
+            _returnTimer = null;
+            _returnTimerTick = null;
             _hostsFrozen = false;
             UnfreezeHosts();
         };
-        _returnTimer.Start();
+        _returnTimer = timer;
+        _returnTimerTick = tick;
+        timer.Tick += tick;
+        timer.Start();
     }
 
     /// <summary>回来过渡的收尾定时器（保活，局部变量会被 GC）。</summary>
     private DispatcherQueueTimer? _returnTimer;
+    private Windows.Foundation.TypedEventHandler<Microsoft.UI.Dispatching.DispatcherQueueTimer, object>? _returnTimerTick;
 
     // ---------------- 画面缓存 + 拖动冻结 ----------------
 
@@ -1918,13 +1918,17 @@ public sealed partial class RdpMultiViewPage : Page
     /// 缓存好之后拖动首帧直接拿最近一张显示 —— 零延迟。代价是缓存最多 750ms 旧，
     /// 但模糊帧本来就是过渡画面，看不出差别。</para>
     /// </summary>
-    private void StartCacheTimer()
+    private void StartCacheTimer(int pageGeneration)
     {
         _cacheTimer?.Stop();
         _cacheTimer = DispatcherQueue.CreateTimer();
         _cacheTimer.Interval = TimeSpan.FromMilliseconds(750);
         _cacheTimer.IsRepeating = true;
-        _cacheTimer.Tick += (_, _) => RefreshFreezeCache();
+        _cacheTimer.Tick += (_, _) =>
+        {
+            if (_pageAlive && pageGeneration == Volatile.Read(ref _pageGeneration))
+                RefreshFreezeCache();
+        };
         _cacheTimer.Start();
     }
 
@@ -2049,10 +2053,7 @@ public sealed partial class RdpMultiViewPage : Page
                     var published = await DispatchFreezeCacheAsync(dispatcher, attempt, cell.Slot, () =>
                     {
                         if (!CanPublishFreezeFrame(attempt, cell)) return false;
-                        _sharpCache[cell.ChannelId] = sharp;
-                        _freezeCache[cell.ChannelId] = blurred;
-                        VM.SurfaceFreezeCache[cell.ChannelId] = (sharp, blurred);
-                        return true;
+                        return VM.TryPublishSurfaceFreeze(cell.Capture, sharp, blurred);
                     }).ConfigureAwait(false);
                     if (published) EndFreezeFailure(phase, attempt, cell.Slot);
                 }
@@ -2138,10 +2139,11 @@ public sealed partial class RdpMultiViewPage : Page
                 continue;
             }
 
-            var surface = VM.GetMstscaxSurface(channelId);
-            var controlHwnd = surface?.ControlHwnd ?? IntPtr.Zero;
+            var capture = VM.BeginSurfaceFreezeCapture(channelId);
+            var surface = capture?.Source.Surface;
+            var controlHwnd = capture?.Source.ControlHwnd ?? IntPtr.Zero;
             UpdateFreezeSlot(slot, controlHwnd);
-            if (surface is null || surface.HostHwnd == IntPtr.Zero || controlHwnd == IntPtr.Zero)
+            if (capture is null || surface is null || surface.HostHwnd == IntPtr.Zero || controlHwnd == IntPtr.Zero)
             {
                 continue;
             }
@@ -2176,7 +2178,7 @@ public sealed partial class RdpMultiViewPage : Page
             }
 
             var window = new Rectangle(windowRect.Left, windowRect.Top, width, height);
-            cells.Add(new FreezeCell(slot, cell, channelId, surface, controlHwnd, content, window));
+            cells.Add(new FreezeCell(slot, cell, channelId, surface, controlHwnd, content, window, capture));
         }
 
         return cells;
@@ -2290,22 +2292,15 @@ public sealed partial class RdpMultiViewPage : Page
                 continue;
             }
 
-            if (blurFreeze)
+            if (VM.TryReadSurfaceFreeze(channelId, out var frame))
             {
-                // 换主：直接定格在模糊帧上，画面本体不参与动画。
-                _freezeCache.TryGetValue(channelId, out var blurredFrame);
-                cell.ShowBlurFreeze(blurredFrame);
+                if (blurFreeze)
+                    cell.ShowBlurFreeze(frame);
+                else
+                    cell.ShowFreezeTransition(frame);
             }
-            // 有清晰+模糊两份就走「清晰 → 模糊」过渡；只有模糊版就直接铺上
-            else if (_sharpCache.TryGetValue(channelId, out var sharp) &&
-                     _freezeCache.TryGetValue(channelId, out var blurred))
-            {
-                cell.ShowFreezeTransition(sharp, blurred);
-            }
-            else if (_freezeCache.TryGetValue(channelId, out var onlyBlurred))
-            {
-                cell.ShowFreezeTransition(onlyBlurred, onlyBlurred);
-            }
+            else if (blurFreeze)
+                cell.ShowBlurFreeze(null);
 
             HideMstscaxHost(channelId);
         }
@@ -2368,6 +2363,12 @@ public sealed partial class RdpMultiViewPage : Page
 
     private void OnKeyWatchTick(DispatcherQueueTimer sender, object args)
     {
+        if (!_pageAlive || !ReferenceEquals(sender, _keyWatcher))
+        {
+            sender.Stop();
+            return;
+        }
+
         var stillDown = (GetAsyncKeyState(VkLeftButton) & 0x8000) != 0;
         if (stillDown && Environment.TickCount64 - _freezeWatchStart < 8000)
         {
@@ -2684,32 +2685,77 @@ public sealed partial class RdpMultiViewPage : Page
             return;
         }
 
-        if (VM.IsSurfacePoppedOut(channelId))
+        var windowTarget = SurfaceIdentity.NewWindowTarget();
+        if (!SurfaceWindowLease.Shared.TryAcquire(channelId, client.ConnectionInstance, windowTarget,
+                out var leaseOwner))
         {
             VM.AppendLog($"[通道：{VM.ChannelDisplayName(channelId)}] 这路画面已经在独立窗口里了。");
             return;
         }
 
-        // 顺序要紧：先把本格让出来（解挂），再让新窗口接管同一个 client，
-        // 否则两个渲染器会同时挂在一条会话上互相打架。
-        VM.MarkSurfacePoppedOut(channelId, true);
-        LayoutSurfaces();
-
-        var window = new RdpChannelWindow(client, channelId);
-
-        window.Closed += (_, _) =>
+        var pageGeneration = Volatile.Read(ref _pageGeneration);
+        RdpChannelWindow? window = null;
+        try
         {
-            // 同样先解挂、再归还，页面才会重新接管
-            window.DetachView();
+            // 顺序要紧：先把本格让出来（解挂），再让新窗口接管同一个 client，
+            // 否则两个渲染器会同时挂在一条会话上互相打架。
+            VM.MarkSurfacePoppedOut(channelId, true);
+            LayoutSurfaces();
+
+            var createdWindow = new RdpChannelWindow(client, channelId, windowTarget);
+            window = createdWindow;
+            createdWindow.Closed += (_, _) => OnPopOutWindowClosed(
+                channelId, client.ConnectionInstance, windowTarget, leaseOwner, createdWindow, pageGeneration);
+            createdWindow.Activate();
+            VM.AppendLog($"[通道：{VM.ChannelDisplayName(channelId)}] 画面已弹出到独立窗口。");
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("surface-popout.open", error, channelId);
+            try { window?.Close(); }
+            catch (Exception closeError)
+            {
+                FailureLog.Write("surface-popout.close-failed-open", closeError, channelId);
+            }
+            FinishPopOutWindowClosed(channelId, client.ConnectionInstance, windowTarget, leaseOwner,
+                window, pageGeneration);
+        }
+    }
+
+    private void OnPopOutWindowClosed(string channelId, long connectionInstance, string windowTarget,
+        object leaseOwner, RdpChannelWindow window, int pageGeneration)
+    {
+        FinishPopOutWindowClosed(channelId, connectionInstance, windowTarget, leaseOwner, window, pageGeneration);
+    }
+
+    private void FinishPopOutWindowClosed(string channelId, long connectionInstance, string windowTarget,
+        object leaseOwner, RdpChannelWindow? window, int pageGeneration)
+    {
+        if (window is not null)
+        {
+            // 旧窗口只能归还它自己；不能把后来窗口的占用状态或当前页面的布局清掉。
+            try { window.DetachView(); }
+            catch (Exception error)
+            {
+                FailureLog.Write("surface-popout.detach-view", error, channelId);
+            }
+        }
+
+        var releasedTarget = window?.WindowTarget ?? windowTarget;
+        SurfaceWindowLease.Shared.Release(
+            channelId, connectionInstance, releasedTarget, leaseOwner, out var connectionStillOwned);
+
+        var currentClient = VM.GetSurfaceClient(channelId);
+        if (currentClient?.ConnectionInstance == connectionInstance && !connectionStillOwned)
             VM.MarkSurfacePoppedOut(channelId, false);
 
-            if (_pageAlive)
+        if (_pageAlive && pageGeneration == Volatile.Read(ref _pageGeneration))
+        {
+            try { LayoutSurfaces(); }
+            catch (Exception error)
             {
-                LayoutSurfaces();
+                FailureLog.Write("surface-popout.refresh-after-close", error, channelId);
             }
-        };
-
-        window.Activate();
-        VM.AppendLog($"[通道：{VM.ChannelDisplayName(channelId)}] 画面已弹出到独立窗口。");
+        }
     }
 }

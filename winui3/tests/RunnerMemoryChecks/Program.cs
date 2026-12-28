@@ -77,13 +77,19 @@ var tests = new (string Name, Func<Task> Run)[]
         DispatchObservationChecks.Run();
         return Task.CompletedTask;
     }),
+    ("Run coordinator preserves host ownership, action counts, outcomes and bounded retention", () =>
+    {
+        RunCoordinatorChecks.Run();
+        return Task.CompletedTask;
+    }),
     ("Legacy concurrent-group tasks finish sequentially", TestLegacyConcurrentGroupSequential),
     ("TaskCompleted event exceptions do not hang and release workers", TestTaskCompletedExceptionReleasesSlots),
     ("Delayed Enter is cancellable without a dedicated sleeper", TestDelayedEnterCancellation),
     ("Task slot cap and stop-time slot return", TestTaskSlotCapAndStopReturn),
-    ("Subtask starts before a long parent finishes", () => TestSubtaskTiming(4, true)),
-    ("Subtask still runs after a short parent finishes", () => TestSubtaskTiming(0, false)),
-    ("Stop cancels a pending subtask", TestSubtaskCancellation),
+    ("Subtask starts during a long parent wait and joins before completion", () => TestSubtaskTiming(4, true)),
+    ("Subtask runs after a zero-length parent wait and joins before completion", () => TestSubtaskTiming(0, false)),
+    ("Stop cancels a delayed subtask before parent completion", TestSubtaskCancellation),
+    ("Subtask exit evidence and first cleanup failure determine the local outcome", ScriptCleanupChecks.Run),
     ("Subtask startup errors and exit codes retain their run and process identifiers", TestSubtaskFailureLogs),
     ("Concurrent PowerShell stderr is bounded, correlated and redacted", TestGuiReplayErrorCapture),
     ("Screenshot import locates circles without treating solid red as marks", TestRedMarks),
@@ -492,11 +498,14 @@ static Task TestCoreAssemblyBoundary()
     Assert(core.GetName().Name == "Yomori.Core" && core != Assembly.GetExecutingAssembly(),
         "Dispatch rules must be consumed through the core project reference.");
     Assert(typeof(DispatchAttemptState).Assembly == core && typeof(DispatchCompletion).Assembly == core &&
+        typeof(RunPlanSnapshot).Assembly == core && typeof(RunCommandRequest).Assembly == core &&
+        typeof(RunFact).Assembly == core && typeof(RunOutcome).Assembly == core &&
         typeof(ConfigEditResult).Assembly == core &&
         typeof(TaskToggleApplyResult).Assembly == core && typeof(ConfigEditFailureStage).Assembly == core &&
         typeof(TaskToggleFailureReason).Assembly == core,
         "The runner must not compile its own copy of the dispatch state or edit results.");
-    Assert(typeof(RunBatch).Assembly != core && typeof(TaskToggleChange).Assembly != core &&
+    Assert(typeof(RunBatch).Assembly != core && typeof(RunCoordinator).Assembly != core &&
+        typeof(RunCoordinatorObserver).Assembly != core && typeof(TaskToggleChange).Assembly != core &&
         typeof(ConfigSaveCoordinator).Assembly != core && typeof(ApplyTaskToggles).Assembly != core,
         "Live sessions, mutable tasks and persistence belong to the host.");
     return Task.CompletedTask;
@@ -1020,6 +1029,44 @@ static Task TestMonitorObservationFailure()
     Assert(ScriptRunner.ConfirmedMonitorAbsence(ref since, false, true, 32), "15 seconds of observed absence should complete");
     Assert(!ScriptRunner.ConfirmedMonitorAbsence(ref since, true, true, 33) && since is null,
         "a match resets the absence window again");
+
+    // Pure monitor transition checks: no files, script, OS process or UI calls.
+    var progress = new Yomori.Services.Scripting.ScriptMonitorPolicy.Progress();
+    Assert(progress.Observe(true, false, false, false, 1, 0).FirstPresent,
+        "A present match remains enough to appear even when other probes were incomplete.");
+    Assert(!progress.Observe(true, true, false, false, 2, 0).FirstPresent,
+        "Repeated presence must not notify twice.");
+    Assert(progress.Observe(false, true, false, false, 3, 0).AbsenceStarted,
+        "Known absence starts the grace window.");
+    Assert(!progress.Observe(false, false, false, false, 18, 0).AbsenceConfirmed,
+        "An unknown sample at the deadline cannot confirm absence.");
+    Assert(progress.Observe(false, true, false, false, 19, 0).AbsenceStarted,
+        "The next reliable absence starts over.");
+    Assert(!progress.Observe(false, true, false, false, 33.999, 0).AbsenceConfirmed,
+        "A fractional second before the 15-second boundary is insufficient.");
+    Assert(progress.Observe(false, true, false, false, 34, 0).AbsenceConfirmed,
+        "A fresh 15-second absence confirms completion.");
+    Assert(!progress.Observe(true, true, false, false, 35, 0).FirstPresent &&
+           progress.Observe(false, true, false, false, 36, 0).AbsenceStarted,
+        "Renewed presence resets absence, not the first-appearance notification.");
+
+    var standard = new Yomori.Services.Scripting.ScriptMonitorPolicy.Progress();
+    var first = standard.Observe(false, false, true, false, 180, 180);
+    Assert(first.FirstLauncherExit && first.AppearanceDeadline,
+        "Standard monitor's elapsed-from-start deadline and first exit can share a poll.");
+    var repeat = standard.Observe(false, true, true, false, 181, 180);
+    Assert(!repeat.FirstLauncherExit && repeat.AppearanceDeadline,
+        "First exit is reported once.");
+
+    var ok = new Yomori.Services.Scripting.ScriptMonitorPolicy.Progress();
+    Assert(ok.Observe(false, true, true, true, 100, 0).FirstLauncherExit,
+        "OK's appearance clock starts at first launcher exit.");
+    Assert(!ok.Observe(false, true, true, true, 279.999, 0).AppearanceDeadline,
+        "OK uses elapsed-after-exit, not total task elapsed.");
+    Assert(!ok.Observe(false, true, true, true, 280, 280).AppearanceDeadline,
+        "At equal OK task timeout the existing timeout path wins.");
+    Assert(ok.Observe(false, false, true, true, 280, 281).AppearanceDeadline,
+        "Before the task timeout, the appearance deadline remains independent of query completeness.");
     return Task.CompletedTask;
 }
 
@@ -1208,6 +1255,17 @@ static async Task TestLogProjectionFailures()
 
 static async Task TestTaskLogModelShutdown()
 {
+    var idle = new TaskLogModel.IdleState();
+    var timeout = TaskLogModel.IdleState.DelayMs;
+    Assert(idle.Remaining(100) < 0, "An unused model must not create an idle timer.");
+    idle.Enter();
+    idle.Enter();
+    Assert(!idle.Leave(100) && idle.Remaining(timeout + 200) < 0, "A busy worker must not expire.");
+    Assert(idle.Leave(200) && idle.Remaining(timeout + 199) == 1, "Idle time begins at the last operation.");
+    idle.Enter();
+    Assert(idle.Remaining(timeout + 200) < 0, "An old callback cannot close a newly active model.");
+    Assert(idle.Leave(400) && idle.Remaining(timeout + 200) == 200, "An old callback must honor the new deadline.");
+    Assert(idle.Remaining(timeout + 400) == 0, "Expiry requires a complete idle window.");
     var previousStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     var unused = new TaskLogModel.Session(previousStop.Task);
     Assert(ReferenceEquals(previousStop.Task, unused.StopAsync()), "Stopping an unused session should not enqueue startup.");
@@ -1730,7 +1788,7 @@ static async Task TestDelayedEnterCancellation()
     Assert(method is not null, "delayed Enter scheduler exists");
 
     var started = Stopwatch.StartNew();
-    var scheduled = (Task?)method!.Invoke(runner, new object[] { 30, "cancelled-enter" });
+    var scheduled = (Task?)method!.Invoke(runner, new object[] { 30, "cancelled-enter", new ScriptRunner.TaskCleanup() });
     Assert(scheduled is not null, "delayed Enter returns an awaitable task");
     Assert(!scheduled!.IsCompleted, "delayed Enter remains pending before its delay expires");
     Assert(started.Elapsed < TimeSpan.FromSeconds(1), "scheduling delayed Enter returns promptly");
@@ -1781,7 +1839,7 @@ static TaskConfig[] MakeInvalidConcurrentTasks(string root, int count, string gr
     }).ToArray();
 }
 
-static async Task TestSubtaskTiming(int parentSeconds, bool whileParentRuns)
+static async Task TestSubtaskTiming(int parentSeconds, bool duringParentWait)
 {
     using var fixture = new RunnerFixture();
     var child = Path.Combine(fixture.Path, "child.cmd");
@@ -1790,42 +1848,133 @@ static async Task TestSubtaskTiming(int parentSeconds, bool whileParentRuns)
     var parent = new TaskConfig { Name = "parent", TaskKind = TaskKinds.Wait, WaitSeconds = parentSeconds };
     parent.Subtasks.Add(new SubtaskConfig { Name = "child", Kind = SubtaskConfig.ScriptKind, ScriptPath = child, DelaySeconds = 1 });
     var runner = fixture.CreateRunner(new[] { parent });
-    var started = Stopwatch.StartNew();
+    const int waiting = 1, waitEnded = 2;
+    var waitPhase = 0;
+    var phaseAtChildStart = 0;
+    const string childStart = "[子任务] parent / child 开始（父任务已运行 ";
+    const string elapsedSuffix = " 秒）。";
+    var started = new Stopwatch();
     TimeSpan? childAt = null;
-    bool? parentDoneAtChild = null;
-    var parentDone = false;
-    runner.TaskCompleted += (_, _) => Volatile.Write(ref parentDone, true);
+    var reportedSeconds = 0d;
+    var childFinished = false;
+    var completions = 0;
+    var completedAfterJoin = false;
+    runner.TaskStarted += (_, _) => started.Start();
     runner.Logged += (_, line) =>
     {
-        if (!line.Contains("[子任务] parent / child 开始", StringComparison.Ordinal)) return;
-        childAt = started.Elapsed;
-        parentDoneAtChild = Volatile.Read(ref parentDone);
+        var offset = line.IndexOf(childStart, StringComparison.Ordinal);
+        if (line.Contains($"[等待] 等待 {parentSeconds} 秒。", StringComparison.Ordinal))
+            Volatile.Write(ref waitPhase, waiting);
+        else if (line.Contains(parentSeconds == 0 ? "[等待] 时长为 0，不等待。" : "[等待] 等待结束，用时 ", StringComparison.Ordinal))
+            Volatile.Write(ref waitPhase, waitEnded);
+        else if (offset >= 0 && line.EndsWith(elapsedSuffix, StringComparison.Ordinal))
+        {
+            phaseAtChildStart = Volatile.Read(ref waitPhase);
+            childAt = started.Elapsed;
+            // TaskStarted 早于任务槽和进程快照，日志中的 F1 秒数才来自调度子任务的计时器。
+            double.TryParse(line[(offset + childStart.Length)..^elapsedSuffix.Length], out reportedSeconds);
+        }
+        else if (line.Contains("[子任务] parent / child 已完成。", StringComparison.Ordinal))
+            Volatile.Write(ref childFinished, true);
+    };
+    runner.TaskCompleted += (_, info) =>
+    {
+        Interlocked.Increment(ref completions);
+        completedAfterJoin = info.Name == parent.DisplayName && !info.IsAbnormal &&
+            Volatile.Read(ref waitPhase) == waitEnded && Volatile.Read(ref childFinished) && ScriptRunner.LiveTaskWorkers == 0;
     };
     await runner.RunAsync().WaitAsync(TimeSpan.FromSeconds(15));
     Assert(File.Exists(marker), "child script created its marker before the run returned");
-    Assert(childAt >= TimeSpan.FromSeconds(0.95), "child respected its delay");
-    Equal(!whileParentRuns, parentDoneAtChild ?? throw new InvalidOperationException("child event missing"), "child deadline is relative to parent start");
+    Assert(childAt >= TimeSpan.FromSeconds(0.95), "child respected its delay from parent start");
+    Assert(reportedSeconds >= 1.0, "the parent clock reached the one-second child deadline");
+    Equal(duringParentWait ? waiting : waitEnded, phaseAtChildStart, "child starts in the expected parent wait phase");
+    Equal(1, completions, "parent completed exactly once");
+    Assert(completedAfterJoin, "parent completed successfully after both the wait and the child worker finished");
 }
 
 static async Task TestSubtaskCancellation()
 {
     using var fixture = new RunnerFixture();
-    var child = Path.Combine(fixture.Path, "cancel-child.cmd");
-    File.WriteAllText(child, "@echo off\r\necho ran>cancel-ran.txt\r\n");
-    var parent = new TaskConfig { TaskKind = TaskKinds.Wait, WaitSeconds = 0 };
-    parent.Subtasks.Add(new SubtaskConfig { Kind = SubtaskConfig.ScriptKind, ScriptPath = child, DelaySeconds = 30 });
+    var parent = new TaskConfig
+    {
+        Name = "Cancellation parent", TaskKind = TaskKinds.Wait, WaitSeconds = 0, CloseGameOnScriptExit = false,
+    };
+    var child = new SubtaskConfig
+    {
+        Name = "Delayed child", Kind = SubtaskConfig.ScriptKind, DelaySeconds = 30,
+        ScriptPath = Path.Combine(fixture.Path, "cancel child.cmd"),
+    };
+    parent.Subtasks.Add(child);
+
+    // RequestStop 会按整轮配置清理，连等待任务的名称也可能成为模糊匹配的进程名。
+    Assert(parent.IsWaitTask && !parent.CloseGameOnScriptExit && string.IsNullOrWhiteSpace(parent.ScriptPath) &&
+        string.IsNullOrWhiteSpace(parent.LauncherProcess) && string.IsNullOrWhiteSpace(parent.WaitProcessName) &&
+        string.IsNullOrWhiteSpace(parent.MainProcess) && string.IsNullOrWhiteSpace(parent.GameProcess) &&
+        parent.ProcessKeywords.Count == 0, "the wait task must not target any process");
+    Assert(parent.WindowKeywords.Count == 0 && string.IsNullOrWhiteSpace(parent.WindowProcessKeyword),
+        "the wait task must not target any window");
+    Assert(!ProcessHelper.LooksLikeImageName(parent.Name) && !ProcessHelper.LooksLikeImageName(parent.DisplayName) &&
+        !string.IsNullOrWhiteSpace(child.Name) && !ProcessHelper.LooksLikeImageName(child.Name),
+        "cancellation labels must not double as process names");
+    Assert(child.Kind == SubtaskConfig.ScriptKind && string.IsNullOrWhiteSpace(child.Args) &&
+        Path.GetExtension(child.ScriptPath).Equals(".cmd", StringComparison.OrdinalIgnoreCase) &&
+        !ProcessHelper.LooksLikeImageName(Path.GetFileName(child.ScriptPath)) &&
+        !ProcessHelper.LooksLikeImageName(Path.GetFileNameWithoutExtension(child.ScriptPath)),
+        "the delayed script must be a batch file without an image-like name");
+    var buildPlan = typeof(ScriptRunner).GetMethod("BuildCleanupPlan", BindingFlags.Static | BindingFlags.NonPublic);
+    Assert(buildPlan?.Invoke(null, new object?[] { parent, null }) is List<(string, List<string>)> { Count: 0 },
+        "the runner must derive an empty stop cleanup plan before this test can run");
+
+    File.WriteAllText(child.ScriptPath, "@echo off\r\necho ran>cancel-ran.txt\r\n");
+    var cancellationLog = $"[子任务] {parent.DisplayName} / {child.Name} 已取消。";
     const string id = "bf93426061b7";
     var runner = fixture.CreateRunner(new[] { parent }, id);
-    var parentDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-    runner.TaskCompleted += (_, _) => parentDone.TrySetResult();
+    var waitEnded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var childYielded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    // 0 秒日志仅证明 Task.Run 已登记。此用例只派发一个子任务，首次让出执行权的地方是 30 秒延迟。
+    // 标记随 Task.Run 流到子线程，等它退出该执行上下文，排除父线程自身的上下文切换。
+    var dispatchThread = new AsyncLocal<int>(change =>
+    {
+        if (change.ThreadContextChanged && change.CurrentValue == 0 && change.PreviousValue != 0 &&
+            change.PreviousValue != Environment.CurrentManagedThreadId)
+            childYielded.TrySetResult();
+    });
+    var childCancelled = false;
+    var completions = 0;
+    var completedAfterJoin = false;
+    runner.TaskStarted += (_, _) => dispatchThread.Value = Environment.CurrentManagedThreadId;
+    runner.Logged += (_, line) =>
+    {
+        if (line.Contains("[等待] 时长为 0，不等待。", StringComparison.Ordinal))
+        {
+            dispatchThread.Value = 0;
+            waitEnded.TrySetResult();
+        }
+        else if (line.Contains(cancellationLog, StringComparison.Ordinal))
+            Volatile.Write(ref childCancelled, true);
+    };
+    runner.TaskCompleted += (_, info) =>
+    {
+        Interlocked.Increment(ref completions);
+        completedAfterJoin = info.Name == parent.DisplayName && Volatile.Read(ref childCancelled) && ScriptRunner.LiveTaskWorkers == 0;
+    };
     FailureLog.Configure(fixture.LogDir, fixture.LogDir);
     try
     {
         var run = runner.RunAsync();
-        await parentDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert(!run.IsCompleted, "run remains active during a pending subtask");
-        runner.RequestStop();
-        await run.WaitAsync(TimeSpan.FromSeconds(3));
+        try
+        {
+            await Task.WhenAll(waitEnded.Task, childYielded.Task).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert(!run.IsCompleted, "run remains active during a pending subtask");
+            Equal(0, Volatile.Read(ref completions), "parent completion is pending while the child is delayed");
+        }
+        finally
+        {
+            runner.RequestStop();
+            await run.WaitAsync(TimeSpan.FromSeconds(3));
+        }
+        Equal(1, completions, "stopped parent completed exactly once");
+        Assert(completedAfterJoin, "parent completed after the child acknowledged cancellation and joined");
         Assert(runner.WasStopped && !File.Exists(Path.Combine(fixture.Path, "cancel-ran.txt")), "stopping skipped the pending action");
         var rows = Directory.EnumerateFiles(Path.Combine(fixture.LogDir, "failures"), "failures-*.log").SelectMany(File.ReadAllLines);
         Assert(rows.Any(row => row.Contains(" script-runner.subtask-delay-cancelled ") && row.Contains($" {id} ") &&

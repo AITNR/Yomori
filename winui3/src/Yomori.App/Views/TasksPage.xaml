@@ -355,7 +355,7 @@
                         Background="{ThemeResource YomoriGlassTrayBrush}">
                     <ListView x:Name="TaskList"
                               TabIndex="30"
-                              ItemsSource="{x:Bind VM.ScopeTasks, Mode=OneWay}"
+                              ItemsSource="{x:Bind LegacyScopeRows, Mode=OneTime}"
                               SelectionMode="Single"
                               SelectionChanged="OnSelectionChanged">
                         <ListView.ItemContainerStyle>
@@ -681,7 +681,7 @@
                     </Grid.ColumnDefinitions>
                     <yc:ScriptProjectIcon x:Name="SettingsIcon" Width="38" Height="38" VerticalAlignment="Center" />
                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                        <TextBlock x:Name="SettingsTaskName" Text="{x:Bind VM.SelectedTask.DisplayName, Mode=OneWay}"
+                        <TextBlock x:Name="SettingsTaskName" Text=""
                                    FontSize="18" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
                         <TextBlock x:Name="SettingsContext" FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" TextTrimming="CharacterEllipsis" />
                     </StackPanel>
@@ -955,8 +955,8 @@
                                 </StackPanel>
                                 <ToggleSwitch Grid.Column="1" MinWidth="0" OnContent="启用" OffContent="停用"
                                               AutomationProperties.Name="任务启用" IsEnabled="{x:Bind VM.CanEdit, Mode=OneWay}"
-                                              yc:SafeToggle.Model="{x:Bind VM.SelectedTask, Mode=OneWay}"
-                                              yc:SafeToggle.IsOn="{x:Bind VM.SelectedTask.Enabled, Mode=OneWay}"
+                                              yc:SafeToggle.Model="{Binding}"
+                                              yc:SafeToggle.IsOn="{Binding Enabled, Mode=OneWay}"
                                               Toggled="OnTaskEnabledToggled" />
                             </Grid>
                             <StackPanel x:Name="TaskTimeoutSettings" Spacing="10">

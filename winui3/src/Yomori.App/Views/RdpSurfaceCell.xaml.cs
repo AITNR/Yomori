@@ -413,13 +413,16 @@ public sealed partial class RdpSurfaceCell : UserControl
 
     /// <summary>淡入过渡的 Storyboard（必须挂字段，局部变量会被 GC，动画就停在中途）。</summary>
     private Storyboard? _freezeTransition;
+    private SurfaceFreezeCache.Frame? _displayedFreeze;
 
     /// <summary>
     /// 进入拖动冻结：先显示清晰缓存帧，再让模糊帧淡入盖住它（280ms），
     /// 这样是「画面慢慢模糊」而不是「啪一下变糊」。
     /// </summary>
-    public void ShowFreezeTransition(ImageSource sharp, ImageSource blurred)
+    internal void ShowFreezeTransition(SurfaceFreezeCache.Frame frame)
     {
+        var (sharp, blurred) = (frame.Sharp, frame.Blurred);
+        _displayedFreeze = frame;
         _freezeTransition?.Stop();
         _freezeTransition = null;
 
@@ -450,6 +453,7 @@ public sealed partial class RdpSurfaceCell : UserControl
         board.Children.Add(fade);
         board.Completed += (_, _) =>
         {
+            if (!ReferenceEquals(_freezeTransition, board)) return;
             // 模糊帧已经完全盖住，清晰层可以收了（省一层合成）
             SharpFrame.Visibility = Visibility.Collapsed;
             SharpFrame.Source = null;
@@ -464,8 +468,10 @@ public sealed partial class RdpSurfaceCell : UserControl
     /// 露出的就是清晰缓存。与 <see cref="ShowFreezeTransition"/> 方向相反 ——
     /// 那个是「变糊」，这个是「变清楚」。
     /// </summary>
-    public void ShowReturnTransition(ImageSource sharp, ImageSource blurred)
+    internal void ShowReturnTransition(SurfaceFreezeCache.Frame frame)
     {
+        var (sharp, blurred) = (frame.Sharp, frame.Blurred);
+        _displayedFreeze = frame;
         _freezeTransition?.Stop();
         _freezeTransition = null;
 
@@ -492,7 +498,10 @@ public sealed partial class RdpSurfaceCell : UserControl
 
         var board = new Storyboard();
         board.Children.Add(fade);
-        board.Completed += (_, _) => ClearFreezeFrames();
+        board.Completed += (_, _) =>
+        {
+            if (ReferenceEquals(_freezeTransition, board)) ClearFreezeFrames();
+        };
 
         _freezeTransition = board;
         board.Begin();
@@ -508,8 +517,10 @@ public sealed partial class RdpSurfaceCell : UserControl
     ///
     /// <para>没有模糊缓存时保持锚点黑底（等价 letterbox），也比跟着动好。</para>
     /// </summary>
-    public void ShowBlurFreeze(ImageSource? blurred)
+    internal void ShowBlurFreeze(SurfaceFreezeCache.Frame? frame)
     {
+        var blurred = frame?.Blurred;
+        _displayedFreeze = frame;
         _freezeTransition?.Stop();
         _freezeTransition = null;
 
@@ -540,6 +551,7 @@ public sealed partial class RdpSurfaceCell : UserControl
     /// <summary>只撤两层静态帧（不碰锚点可见性与宿主）。</summary>
     private void ClearFreezeFrames()
     {
+        _displayedFreeze = null;
         SharpFrame.Visibility = Visibility.Collapsed;
         SharpFrame.Source = null;
         SharpFrame.Opacity = 1;
@@ -551,6 +563,7 @@ public sealed partial class RdpSurfaceCell : UserControl
     /// <summary>拖动结束：撤掉两层静态帧，画面交回原生宿主。</summary>
     public void HideFreezeFrame()
     {
+        _displayedFreeze = null;
         _freezeTransition?.Stop();
         _freezeTransition = null;
 
@@ -574,6 +587,8 @@ public sealed partial class RdpSurfaceCell : UserControl
     /// </summary>
     public void ApplyMstscaxChrome(bool connected, bool locked, string stateText, bool allowNativeFullScreen = false)
     {
+        if (_displayedFreeze is { } frame && !VM.IsCurrentSurfaceFreeze(_channelId, frame))
+            HideFreezeFrame();
         Placeholder.Visibility = connected ? Visibility.Collapsed : Visibility.Visible;
         if (IsMstscaxCaptureMode)
         {
@@ -633,8 +648,13 @@ public sealed partial class RdpSurfaceCell : UserControl
             return;
         }
 
-        if (!VM.SurfaceFreezeCache.TryGetValue(_channelId, out var frames) || frames.Blurred is null)
+        if (!VM.TryReadSurfaceFreeze(_channelId, out var frames))
         {
+            _dialogBlurFade?.Stop();
+            _dialogBlurSource = null;
+            DialogBlur.Visibility = Visibility.Collapsed;
+            DialogBlur.Opacity = 0;
+            DialogBlur.Source = null;
             return;
         }
 

@@ -120,13 +120,21 @@ public sealed partial class YomoriMcpServer : IDisposable
 
     public void Start() => ApplyConfig(_vm.Config.McpEnabled, _vm.Config.McpPort);
 
-    public void ApplyConfig(bool configEnabled, int configPort)
+    public void ApplyConfig(bool configEnabled, int configPort) =>
+        _ = TryApplyConfig(configEnabled, configPort, out _);
+
+    public bool TryApplyConfig(bool configEnabled, int configPort, out string error)
     {
+        error = "";
         var wantEnabled = !_envDisabled && (_envEnabled || configEnabled);
         var wantPort = _envPort ?? Math.Clamp(configPort, 1024, 65535);
         lock (_lifecycleGate)
         {
-            if (_disposed != 0) return;
+            if (_disposed != 0)
+            {
+                error = "本机 MCP 服务已释放。";
+                return false;
+            }
             var wasListening = _listener is { IsListening: true };
             var portChanged = _port != wantPort;
             (_enabled, _port) = (wantEnabled, wantPort);
@@ -134,23 +142,29 @@ public sealed partial class YomoriMcpServer : IDisposable
             {
                 StopListenerUnsafe();
                 if (wasListening) _log("[MCP] 已关闭本机 MCP 服务。");
-                return;
+                return true;
             }
-            if (wasListening && !portChanged) return;
+            if (wasListening && !portChanged) return true;
             StopListenerUnsafe();
             try
             {
                 var listener = StartLoopbackListener(_port);
+                _listener = listener;
                 var cts = new CancellationTokenSource();
-                (_listener, _listenerCts) = (listener, cts);
+                _listenerCts = cts;
                 _frameTimer = new System.Threading.Timer(_ => ReapFrames(), null, 1000, 1000);
                 _ = Task.Run(() => AcceptLoopAsync(listener, cts.Token));
                 _log($"[MCP] 已监听 {Endpoint}");
+                return true;
             }
             catch (Exception ex)
             {
+                _enabled = false;
+                StopListenerUnsafe();
                 FailureLog.Write("mcp-server.start-listener", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+                error = ex.Message.Length == 0 ? ex.GetType().Name : ex.Message;
                 _log($"[MCP] 监听 {Endpoint} 失败：{ex.Message}");
+                return false;
             }
         }
     }

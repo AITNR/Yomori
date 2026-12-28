@@ -862,6 +862,7 @@ struct ActiveGpuPublisher {
     exports: std::sync::mpsc::SyncSender<crate::wgc_capture::export::Export>,
     log: Arc<AgentLog>,
     worker: Option<JoinHandle<()>>,
+    stop_failed: bool,
 }
 
 static GPU_PUBLISHER: OnceLock<Mutex<Option<ActiveGpuPublisher>>> = OnceLock::new();
@@ -901,6 +902,9 @@ pub(crate) fn export_frame(name: String, width: u32, height: u32, persistent: bo
     let (log, queued, wake_failed) = {
         let guard = publisher_slot().lock().map_err(|_| "显存发布器不可用")?;
         let p = guard.as_ref().ok_or("显存发布器已关闭")?;
+        if p.stop.load(Ordering::Acquire) {
+            return Err("显存发布器正在停止".into());
+        }
         let queued = p.exports.try_send(Export { name, width, height, persistent, after: ticks()?, started, deadline, done,
             request_id: request_id.to_owned(), log: Arc::clone(&p.log) });
         let wake_failed = queued.is_ok() && match p.wake.0.lock() {
@@ -1554,6 +1558,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
         exports,
         log,
         worker: Some(worker),
+        stop_failed: false,
     });
 
     Ok(format!("纯显存直传推流已启动：{ctrl_name} ({fps} fps)"))
@@ -1574,6 +1579,9 @@ fn send_gpu_cmd(cmd: GpuCmd, timeout_msg: &str, start_request: &str, trace: &Gpu
         drop(guard);
         trace.record("agent_gpu_command_stale", 0);
         return Err("显存直传推流已更换".to_string());
+    }
+    if p.stop.load(Ordering::Acquire) {
+        return Err("显存发布器正在停止".to_string());
     }
     let (rebind, wake) = (Arc::clone(&p.rebind), Arc::clone(&p.wake));
     drop(guard);
@@ -1635,38 +1643,73 @@ pub(crate) fn reset_wgc(start_request: &str, log: &AgentLog, id: &str) -> Result
     send_gpu_cmd(cmd, "重建 WGC 采集器超时（WGC 工作线程未响应）", start_request, &trace)
 }
 
-pub(crate) fn stop_matching_publisher(start_request: &str, log: &AgentLog, request_id: Option<&str>) -> Result<(), String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PublisherStopEvidence {
+    WorkerJoined,
+    NoPublisher,
+    DifferentPublisher,
+}
+
+impl PublisherStopEvidence {
+    pub(crate) fn wire_value(self) -> &'static str {
+        match self {
+            Self::WorkerJoined => "worker_joined",
+            Self::NoPublisher => "no_publisher",
+            Self::DifferentPublisher => "different_publisher",
+        }
+    }
+}
+
+pub(crate) fn stop_matching_publisher(start_request: &str, log: &AgentLog, request_id: Option<&str>) -> Result<PublisherStopEvidence, String> {
     stop_publisher_in(publisher_slot(), start_request, log, request_id)
 }
 
 fn stop_publisher_in(slot: &Mutex<Option<ActiveGpuPublisher>>, start_request: &str,
-                     log: &AgentLog, request_id: Option<&str>) -> Result<(), String> {
+                     log: &AgentLog, request_id: Option<&str>) -> Result<PublisherStopEvidence, String> {
     let started = Instant::now();
-    let mut slot = slot.lock().map_err(|error| {
+    let lock_failure = |error| {
         drop(error);
         let id = request_id.map_or_else(crate::gui_replay::run_id, str::to_owned);
         GpuCommandTrace { log, id: &id, kind: 3, started }.record("agent_gpu_command_publisher_lock", 0);
-        "显存发布器状态锁不可用，无法确认停止"
-    })?;
-    if !start_request.is_empty() && slot.as_ref().is_some_and(|active| active.start_request != start_request) {
-        drop(slot);
+        "显存发布器状态锁不可用，无法确认停止".to_string()
+    };
+    let mut guard = slot.lock().map_err(|error| lock_failure(error))?;
+    let Some(active) = guard.as_mut() else { return Ok(PublisherStopEvidence::NoPublisher) };
+    if !start_request.is_empty() && active.start_request != start_request {
+        drop(guard);
         GpuCommandTrace { log, id: request_id.unwrap_or(start_request), kind: 3, started }
             .record("agent_gpu_command_stale", 0);
-        return Ok(());
+        return Ok(PublisherStopEvidence::DifferentPublisher);
     }
-    let Some(mut active) = slot.take() else { return Ok(()) };
-    drop(slot);
-    let trace = GpuCommandTrace { log, id: request_id.unwrap_or(&active.start_request), kind: 3, started };
-    active.stop.store(true, Ordering::Relaxed);
-    if !wake_publisher(&active.wake) {
+    let Some(worker) = active.worker.take() else {
+        return Err(if active.stop_failed { "显存发布器退出发生异常，无法确认清理" }
+                   else { "显存发布器正在停止，尚未确认退出" }.to_string());
+    };
+    let owner = active.start_request.clone();
+    let wake = Arc::clone(&active.wake);
+    active.stop.store(true, Ordering::Release);
+    // Keep the owner's slot occupied, but never hold the slot lock over a native worker join.
+    // A concurrent stop cannot report absence and a competing start cannot replace it.
+    drop(guard);
+    let trace = GpuCommandTrace { log, id: request_id.unwrap_or(&owner), kind: 3, started };
+    if !wake_publisher(&wake) {
         trace.record("agent_gpu_command_wake_failed", 0);
     }
-    if let Some(handle) = active.worker.take() {
-        if handle.join().is_err() {
-            trace.record("agent_gpu_command_worker_panicked", 0);
-        }
+    let joined = worker.join();
+    let mut guard = slot.lock().map_err(|error| lock_failure(error))?;
+    let Some(active) = guard.as_mut().filter(|active| active.start_request == owner &&
+        active.worker.is_none() && active.stop.load(Ordering::Acquire)) else {
+        return Err("显存发布器身份已变化，无法确认停止".to_string());
+    };
+    if joined.is_err() {
+        active.stop_failed = true;
+        trace.record("agent_gpu_command_worker_panicked", 0);
+        return Err("显存发布器退出发生异常，无法确认清理".to_string());
     }
-    Ok(())
+    let _ = guard.take();
+    // WorkerJoined means the managed worker returned through its teardown path, not proof
+    // that the graphics driver has reclaimed every allocation.
+    Ok(PublisherStopEvidence::WorkerJoined)
 }
 
 pub fn publisher_status_json(log: &AgentLog, request_id: &str) -> String {
@@ -1691,6 +1734,8 @@ pub fn publisher_status_json(log: &AgentLog, request_id: &str) -> String {
     let err = read_field(&p.last_error, 8);
     let status = serde_json::json!({
         "active": true,
+        "stopping": p.stop.load(Ordering::Acquire),
+        "stopFailed": p.stop_failed,
         "mode": "direct_gpu",
         "control": p.ctrl_name,
         "sharedTexture": tex,
@@ -2007,6 +2052,65 @@ mod tests {
         let content = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         assert!(content.contains(&format!("[diag-v1] agent_gpu_command_publisher_lock {id} 3 0 ")));
+    }
+
+    fn test_stop_publisher(log: Arc<AgentLog>, worker: JoinHandle<()>) -> ActiveGpuPublisher {
+        let (exports, _) = mpsc::sync_channel(1);
+        ActiveGpuPublisher {
+            ctrl_name: String::new(), start_request: "owner".into(),
+            shared_tex_name: Arc::new(Mutex::new(String::new())),
+            stop: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new((Mutex::new(0), Condvar::new())),
+            frames: Arc::new(AtomicU64::new(0)), paused_ticks: Arc::new(AtomicU64::new(0)),
+            wgc_retries: Arc::new(AtomicU64::new(0)), desktop_switches: Arc::new(AtomicU64::new(0)),
+            is_paused: Arc::new(AtomicBool::new(false)), current_fps_cap: Arc::new(AtomicU32::new(0)),
+            adapter_name: Arc::new(Mutex::new(String::new())), adapter_luid: Arc::new(AtomicU64::new(0)),
+            gpu_shared_active: Arc::new(AtomicBool::new(false)), fatal_error: Arc::new(AtomicBool::new(false)),
+            desktop_state: Arc::new(Mutex::new(String::new())), last_error: Arc::new(Mutex::new(String::new())),
+            rebind: Arc::new(RebindChannel::default()), exports, log, worker: Some(worker), stop_failed: false,
+        }
+    }
+
+    #[test]
+    fn gpu_stop_keeps_owner_until_join_and_rejects_duplicate_confirmation() {
+        let id = crate::gui_replay::run_id();
+        let path = std::env::temp_dir().join(format!("yomori-gpu-stop-owned-{id}.log"));
+        let log = Arc::new(AgentLog::for_test(path.clone()));
+        let (release, wait) = mpsc::channel();
+        let active = test_stop_publisher(Arc::clone(&log), thread::spawn(move || {
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        let wake = Arc::clone(&active.wake);
+        let slot = Mutex::new(Some(active));
+        thread::scope(|scope| {
+            let stopping = scope.spawn(|| stop_publisher_in(&slot, "owner", &log, Some(&id)));
+            let (generation, _) = wake.1.wait_timeout_while(wake.0.lock().unwrap(), Duration::from_secs(3),
+                |value| *value == 0).unwrap();
+            assert_ne!(*generation, 0);
+            drop(generation);
+            assert!(slot.lock().unwrap().is_some());
+            assert!(stop_publisher_in(&slot, "owner", &log, Some(&id)).is_err());
+            assert!(stop_publisher_in(&slot, "", &log, Some(&id)).is_err());
+            assert_eq!(stop_publisher_in(&slot, "other", &log, Some(&id)).unwrap(),
+                       PublisherStopEvidence::DifferentPublisher);
+            release.send(()).unwrap();
+            assert_eq!(stopping.join().unwrap().unwrap(), PublisherStopEvidence::WorkerJoined);
+        });
+        assert_eq!(stop_publisher_in(&slot, "owner", &log, Some(&id)).unwrap(), PublisherStopEvidence::NoPublisher);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn gpu_stop_worker_panic_never_becomes_successful_absence() {
+        let id = crate::gui_replay::run_id();
+        let path = std::env::temp_dir().join(format!("yomori-gpu-stop-panic-{id}.log"));
+        let log = Arc::new(AgentLog::for_test(path.clone()));
+        let slot = Mutex::new(Some(test_stop_publisher(Arc::clone(&log), thread::spawn(|| panic!("synthetic worker panic")))));
+        assert!(stop_publisher_in(&slot, "owner", &log, Some(&id)).is_err());
+        assert!(slot.lock().unwrap().as_ref().unwrap().stop_failed);
+        assert!(stop_publisher_in(&slot, "owner", &log, Some(&id)).is_err());
+        assert!(stop_publisher_in(&slot, "", &log, Some(&id)).is_err());
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

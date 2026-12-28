@@ -184,6 +184,9 @@ namespace Yomori.Services
 
         public string? LastError { get; private set; }
 
+        // Managed release evidence accumulates over this renderer's lifetime.
+        internal bool ReleaseSucceeded { get; private set; } = true;
+
         internal RdpD3DRenderer(string? diagnosticChannelId = null) => _diagnosticChannelId = diagnosticChannelId;
 
         private void ReportFailure(string stage, int? code = null, Exception? error = null)
@@ -425,6 +428,8 @@ namespace Yomori.Services
                 {
                     if (FailureLog.HandledRouteTraceEnabled)
                         FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.try-create-direct-p.8d2d2075", handledRoute: true);
+                    // A throwing constructor may have failed to release a partially created presentation.
+                    if (stage == "direct-create-presentation") ReleaseSucceeded = false;
                     ReportFailure(stage, error: ex);
                     error = ex.Message;
                     return false;
@@ -523,7 +528,11 @@ namespace Yomori.Services
             lock (_gate)
             {
                 if (!_directSurfaceBound) return false;
-                try { SetPanelSwapChain(_swapChain?.NativePointer ?? IntPtr.Zero); }
+                try
+                {
+                    UnbindDirectSurface();
+                    SetPanelSwapChain(_swapChain?.NativePointer ?? IntPtr.Zero);
+                }
                 catch (Exception ex)
                 {
                     if (FailureLog.HandledRouteTraceEnabled)
@@ -712,9 +721,12 @@ namespace Yomori.Services
             {
                 DirectGpuControlBlock.FreeSecurityDescriptor(sd, _diagnosticChannelId);
                 if (handle != IntPtr.Zero && !CloseHandle(handle))
+                {
+                    ReleaseSucceeded = false;
                     ReportFailure("shared-close-unpublished-handle", Marshal.GetLastPInvokeError());
-                mutex?.Dispose();
-                tex?.Dispose();
+                }
+                DisposeResource(mutex, "shared-release-unpublished-mutex");
+                DisposeResource(tex, "shared-release-unpublished-texture");
             }
         }
 
@@ -754,16 +766,21 @@ namespace Yomori.Services
         private void ReleaseSharedTextureLocked()
         {
             DisposeResource(_directPresentation, "direct-release-presentation");
+            if (_directPresentation is not null) ReleaseSucceeded &= _directPresentation.ReleaseSucceeded;
             _directPresentation = null;
-            _directSurfaceBound = false;
-            _boundDirectSurfaceHandle = IntPtr.Zero;
+            // Bridge teardown may run off UI; keep panel-bound identity until the UI
+            // explicitly detaches/changes the handle, rather than declaring it unbound.
             DisposeResource(_sharedMutex, "shared-release-keyed-mutex");
             _sharedMutex = null;
             DisposeResource(_sharedTexture, "shared-release-texture");
             _sharedTexture = null;
             if (_sharedHandle != IntPtr.Zero)
             {
-                if (!CloseHandle(_sharedHandle)) ReportFailure("shared-close-handle", Marshal.GetLastPInvokeError());
+                if (!CloseHandle(_sharedHandle))
+                {
+                    ReleaseSucceeded = false;
+                    ReportFailure("shared-close-handle", Marshal.GetLastPInvokeError());
+                }
                 _sharedHandle = IntPtr.Zero;
             }
             _sharedName = null;
@@ -776,6 +793,7 @@ namespace Yomori.Services
             catch (Exception error) {
                 if (FailureLog.HandledRouteTraceEnabled)
                     FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.dispose-resource.dcd69db8", handledRoute: true);
+                ReleaseSucceeded = false;
                 ReportFailure(stage, error: error);
             }
         }
@@ -1531,6 +1549,18 @@ namespace Yomori.Services
             }
         }
 
+        private unsafe void UnbindDirectSurface()
+        {
+            var iid = new Guid("88fd8248-10da-4810-bb4c-010dd27faea9");
+            Marshal.ThrowExceptionForHR(Marshal.QueryInterface(_panelPtr, ref iid, out var native));
+            try
+            {
+                var setHandle = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)(*(IntPtr**)native)[4];
+                Marshal.ThrowExceptionForHR(setHandle(native, IntPtr.Zero));
+            }
+            finally { Marshal.Release(native); GC.KeepAlive(_panel); }
+        }
+
         public void Dispose()
         {
             lock (_gate)
@@ -1538,16 +1568,26 @@ namespace Yomori.Services
                 if (_dirtyAttached) { _frameTextureValid = false; }
                 if (Initialized) { System.Threading.Interlocked.Decrement(ref _liveRenderers); }
                 Initialized = false;
-                _directSurfaceBound = false;
-                _boundDirectSurfaceHandle = IntPtr.Zero;
+                if (_directSurfaceBound)
+                {
+                    try { UnbindDirectSurface(); }
+                    catch (Exception error)
+                    {
+                        ReleaseSucceeded = false;
+                        ReportFailure("dispose-unbind-direct-surface", error: error);
+                    }
+                }
                 try { SetPanelSwapChain(IntPtr.Zero); }
                 catch (Exception ex) {
                     if (FailureLog.HandledRouteTraceEnabled)
                         FailureLog.Write("catch-route.delegated.rdp-d3-drenderer.dispose.9a6d762a", handledRoute: true);
+                    ReleaseSucceeded = false;
                     ReportFailure("dispose-unbind-swap-chain", error: ex);
                 }
                 finally
                 {
+                    _directSurfaceBound = false;
+                    _boundDirectSurfaceHandle = IntPtr.Zero;
                     _panelPtr = IntPtr.Zero;
                     _panel = null;
                 }

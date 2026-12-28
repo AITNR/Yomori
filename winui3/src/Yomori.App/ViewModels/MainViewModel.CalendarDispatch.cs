@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -21,8 +20,68 @@ public sealed partial class MainViewModel
     private const string CalendarRunClaimed = "claimed";
     private const string CalendarRunDispatched = "dispatched";
     private const string CalendarRunDispatchFailed = "dispatch_failed";
+    private const string CalendarStartStaleMessage = "页面、日期或草稿已变化，未派发。请核对后重试。";
+
+    private sealed class CalendarConvergenceLifetime
+    {
+        internal CalendarConvergenceLifetime(string batchId) => BatchId = batchId;
+
+        internal string BatchId { get; }
+        internal CancellationTokenSource Cancellation { get; } = new();
+        internal Dictionary<string, CalendarConvergenceRetryRequest> Pending { get; } =
+            new(StringComparer.Ordinal);
+        internal Dictionary<string, CalendarConvergenceRun> Running { get; } =
+            new(StringComparer.Ordinal);
+
+        internal void Cancel()
+        {
+            try { Cancellation.Cancel(); }
+            catch (ObjectDisposedException error)
+            {
+                FailureLog.Write("dispatch.calendar-convergence-cancel-stale", error,
+                    level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            }
+        }
+    }
+
+    private sealed class CalendarConvergenceRun
+    {
+        internal CalendarConvergenceRun(CalendarConvergenceLifetime lifetime)
+        {
+            Lifetime = lifetime;
+            Cancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Cancellation.Token);
+        }
+
+        internal CalendarConvergenceLifetime Lifetime { get; }
+        internal CancellationTokenSource Cancellation { get; }
+
+        internal void Cancel()
+        {
+            try { Cancellation.Cancel(); }
+            catch (ObjectDisposedException error)
+            {
+                FailureLog.Write("dispatch.calendar-convergence-run-cancel-stale", error,
+                    level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            }
+        }
+
+        internal void Dispose()
+        {
+            try { Cancellation.Dispose(); }
+            catch (ObjectDisposedException) { }
+        }
+    }
+
+    private sealed record CalendarConvergenceRetryRequest(
+        RdpChannelSession Session, CalendarLaunchContext Context, string BatchId, string Status, string Token);
 
     private int _calendarStartGate;
+    private readonly object _calendarConvergenceSync = new();
+    private readonly CalendarDispatchBindings _calendarBindings = new();
+    private readonly HashSet<string> _calendarConvergenceRetryEvidence = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, CalendarConvergenceRun> _calendarConvergenceRetryRuns =
+        new(StringComparer.Ordinal);
+    private CalendarConvergenceLifetime? _calendarConvergenceLifetime;
 
     internal CalendarStore CalendarPlans { get; } = new(Path.Combine(AppPaths.BaseDir, "daily_orchestration.v2.json"));
 
@@ -42,7 +101,7 @@ public sealed partial class MainViewModel
         var lines = new List<string>();
         if (!doc.CalendarMode) lines.Add("日历模式未启用：定时时段不会自动触发，可手动确认启动。");
         if (string.IsNullOrWhiteSpace(slot.Id)) lines.Add("时段缺少稳定 ID，无法登记派发。");
-        if (slot.Time is not null && !TryCalendarTime(slot.Time, out _))
+        if (slot.Time is not null && !CalendarCoordinator.TryCalendarTime(slot.Time, out _))
             lines.Add("时段启动时刻格式无效（应为 HH:mm）。");
 
         var plans = ResolveCalendarSlot(doc, slot, channelId, checkedTargets: null);
@@ -70,7 +129,7 @@ public sealed partial class MainViewModel
         if (!doc.CalendarMode)
             lines.Add("日历模式未启用：定时时段不会自动触发，可手动确认启动。");
         if (string.IsNullOrWhiteSpace(slot.Id)) lines.Add("时段缺少稳定 ID，无法登记派发。");
-        if (slot.Time is not null && !TryCalendarTime(slot.Time, out _))
+        if (slot.Time is not null && !CalendarCoordinator.TryCalendarTime(slot.Time, out _))
             lines.Add("时段启动时刻格式无效（应为 HH:mm）。");
         var plans = ResolveCalendarSlot(doc, slot, channelId, checkedTargets: null);
         if (plans.Count == 0) lines.Add(channelId is null ? "此时段没有安排任何通道。" : $"此时段没有安排通道「{CalendarChannelLabel(channelId)}」。");
@@ -93,7 +152,7 @@ public sealed partial class MainViewModel
         if (!doc.CalendarMode)
             lines.Add("日历模式未启用：定时时段不会自动触发，可手动确认启动。");
         if (string.IsNullOrWhiteSpace(slot.Id)) lines.Add("时段缺少稳定 ID，无法登记派发。");
-        if (slot.Time is not null && !TryCalendarTime(slot.Time, out _))
+        if (slot.Time is not null && !CalendarCoordinator.TryCalendarTime(slot.Time, out _))
             lines.Add("时段启动时刻格式无效（应为 HH:mm）。");
 
         var plans = ResolveCalendarSlot(doc, slot, channelId, checkedTargets: null, policy: policy);
@@ -119,14 +178,23 @@ public sealed partial class MainViewModel
     internal async Task<string> StartCalendarSlotAsync(DateOnly day, string slotId, long expectedRevision,
         string? channelId = null, bool automatic = false, Func<bool>? stillCurrent = null,
         ChannelLaunchPolicy policy = ChannelLaunchPolicy.OnlineOnly,
-        CalendarExecutionScope executionScope = CalendarExecutionScope.Date)
+        CalendarExecutionScope executionScope = CalendarExecutionScope.Date,
+        CancellationToken cancellationToken = default)
     {
         if (Interlocked.CompareExchange(ref _calendarStartGate, 1, 0) != 0)
             return "当前正在启动一个日历时段，请稍后再试。";
 
         var tracked = false;
+        var generation = Interlocked.Read(ref _calendarGeneration);
+        var generationToken = cancellationToken.CanBeCanceled
+            ? cancellationToken
+            : CalendarPreflightToken();
+        if (!generationToken.IsCancellationRequested) RetryPendingCalendarDispatchConvergence();
         try
         {
+            if (!CalendarPreflightCurrent(generation, stillCurrent, generationToken))
+                return CalendarStartStaleMessage;
+
             if (automatic || policy != ChannelLaunchPolicy.CalendarConnect)
             {
                 policy = ChannelLaunchPolicy.OnlineOnly;
@@ -141,7 +209,7 @@ public sealed partial class MainViewModel
             tracked = true;
 
             var doc = CalendarPlans.Read();
-            var validation = ValidateCalendarStart(doc, day, normalizedSlotId, expectedRevision,
+            var validation = CalendarCoordinator.ValidateCalendarStart(doc, day, normalizedSlotId, expectedRevision,
                 automatic, DateTimeOffset.Now, executionScope, out var slot);
             if (validation is not null) return validation;
 
@@ -152,23 +220,37 @@ public sealed partial class MainViewModel
                 .GroupBy(item => item.ChannelId, StringComparer.OrdinalIgnoreCase)
                 .Select(group => group.First())
                 .ToArray();
+            if (!CalendarPreflightCurrent(generation, stillCurrent, generationToken))
+                return CalendarStartStaleMessage;
             var checks = targets.Length == 0
                 ? Array.Empty<CalendarCheckedTarget>()
-                : await Task.WhenAll(targets.Select(target => CheckCalendarTargetAsync(target, policy)));
+                : await Task.WhenAll(targets.Select(target =>
+                    CheckCalendarTargetAsync(target, policy, generation, stillCurrent, generationToken)));
+            if (!CalendarPreflightCurrent(generation, stillCurrent, generationToken))
+                return CalendarStartStaleMessage;
             var checkedTargets = checks.ToDictionary(item => item.ChannelId, StringComparer.OrdinalIgnoreCase);
 
             var result = "没有启动。";
             await RunOnUiThreadAsync(() =>
             {
-                if (stillCurrent is not null && !stillCurrent())
+                if (generation != Interlocked.Read(ref _calendarGeneration) ||
+                    generationToken.IsCancellationRequested ||
+                    (stillCurrent is not null && !stillCurrent()))
                 {
-                    result = "页面、日期或草稿已变化，未派发。请核对后重试。";
+                    result = CalendarStartStaleMessage;
                     return;
                 }
                 result = CompleteCalendarStart(day, normalizedSlotId, expectedRevision, channelId,
                     automatic, checkedTargets, policy, executionScope);
             });
             return result;
+        }
+        catch (OperationCanceledException) when (
+            !CalendarPreflightCurrent(generation, stillCurrent, generationToken))
+        {
+            FailureLog.Write("calendar.preflight-cancelled", level: FailureLog.Level.Info,
+                localOnly: true, coalesce: true);
+            return CalendarStartStaleMessage;
         }
         catch (Exception error)
         {
@@ -182,21 +264,49 @@ public sealed partial class MainViewModel
         }
     }
 
-    private async Task<CalendarCheckedTarget> CheckCalendarTargetAsync(CalendarCheckedTarget check, ChannelLaunchPolicy policy)
+    private bool CalendarPreflightCurrent(long generation, Func<bool>? stillCurrent,
+        CancellationToken cancellationToken) =>
+        generation == Interlocked.Read(ref _calendarGeneration) &&
+        !cancellationToken.IsCancellationRequested &&
+        (stillCurrent is null || stillCurrent());
+
+    private void EnsureCalendarPreflightCurrent(long generation, Func<bool>? stillCurrent,
+        CancellationToken cancellationToken)
+    {
+        if (!CalendarPreflightCurrent(generation, stillCurrent, cancellationToken))
+            throw new OperationCanceledException(cancellationToken);
+    }
+
+    private async Task<CalendarCheckedTarget> CheckCalendarTargetAsync(CalendarCheckedTarget check,
+        ChannelLaunchPolicy policy, long generation, Func<bool>? stillCurrent,
+        CancellationToken cancellationToken)
     {
         try
         {
-            var result = await CheckChannelAgentAsync(check.Target);
-            if (!result.Ready)
-                return check with { Error = string.Join("；", new[] { result.DeploymentIssue, result.AutoStartIssue }.Where(issue => issue is not null)) };
-            if (policy == ChannelLaunchPolicy.CalendarConnect)
-            {
-                var readiness = await Task.Run(() => RdpSessionService.CheckReadiness(check.Channel.Host,
-                    check.Channel.User, check.Channel.CredentialSaved, check.Channel.BridgePath)).WaitAsync(TimeSpan.FromSeconds(20));
-                if (!readiness.CredentialSaved || (readiness.IsLocal && (!readiness.UserExists || !readiness.RemoteDesktopEnabled)))
-                    return check with { Error = "目标账户、凭据或远程桌面未就绪" };
-            }
-            return check with { Ready = true };
+            var error = await CalendarChannelPreparation.PreflightAsync(policy,
+                () => EnsureCalendarPreflightCurrent(generation, stillCurrent, cancellationToken),
+                async () =>
+                {
+                    var result = await CheckChannelAgentAsync(check.Target);
+                    return new CalendarChannelPreparation.AgentObservation(result.Ready,
+                        result.DeploymentIssue, result.AutoStartIssue);
+                },
+                () => Task.Run(() =>
+                {
+                    var readiness = ChannelReadinessProbe.CheckReadiness(check.Channel.Host,
+                        check.Channel.User, check.Channel.CredentialSaved, check.Channel.BridgePath);
+                    return new CalendarChannelPreparation.RdpObservation(readiness.CredentialSaved,
+                        readiness.IsLocal, readiness.UserExists, readiness.RemoteDesktopEnabled);
+                }),
+                cancellationToken);
+            return error is null ? check with { Ready = true } : check with { Error = error };
+        }
+        catch (OperationCanceledException) when (
+            !CalendarPreflightCurrent(generation, stillCurrent, cancellationToken))
+        {
+            FailureLog.Write("calendar.preflight-cancelled", correlation: check.ChannelId,
+                level: FailureLog.Level.Info, localOnly: true, coalesce: true);
+            throw;
         }
         catch (Exception error)
         {
@@ -224,7 +334,7 @@ public sealed partial class MainViewModel
             return "日历计划无法读取，未启动。";
         }
 
-        var validation = ValidateCalendarStart(doc, day, slotId, expectedRevision, automatic,
+        var validation = CalendarCoordinator.ValidateCalendarStart(doc, day, slotId, expectedRevision, automatic,
             DateTimeOffset.Now, executionScope, out var slot);
         if (validation is not null) return validation;
         var activeSlot = slot!;
@@ -272,29 +382,12 @@ public sealed partial class MainViewModel
                 : "没有启动：\n" + string.Join("\n", previewLines);
         }
 
-        var claimedAt = DateTimeOffset.Now;
-        var candidates = new List<(CalendarQueuePlan Plan, CalendarRun Run)>();
-        foreach (var plan in ready)
-        {
-            candidates.Add((plan, new CalendarRun
-            {
-                Day = DailyCalendar.Key(day),
-                SlotId = activeSlot.Id.Trim(),
-                ChannelId = plan.ChannelId,
-                Token = Guid.NewGuid().ToString("N"),
-                BatchId = null,
-                Status = CalendarRunClaimed,
-                Time = activeSlot.Time,
-                TaskNames = new List<string>(plan.TaskNames),
-                ClaimedAt = claimedAt,
-            }));
-        }
-
+        var candidates = CalendarCoordinator.CreateCandidates(ready, day, activeSlot, DateTimeOffset.Now,
+            plan => plan.ChannelId, plan => plan.TaskNames);
         List<CalendarRun> accepted;
         try
         {
-            accepted = CalendarPlans.TryClaimMany(candidates.Select(item => item.Run).ToList(), expectedRevision,
-                allowHistoricalRepeat: !automatic);
+            accepted = CalendarCoordinator.TryClaimMany(CalendarPlans, candidates, expectedRevision, automatic);
         }
         catch (Exception error)
         {
@@ -302,22 +395,7 @@ public sealed partial class MainViewModel
             return "未启动：登记派发占用失败（" + error.Message + "）。";
         }
 
-        var acceptedByToken = new Dictionary<string, CalendarRun>(StringComparer.Ordinal);
-        foreach (var run in accepted)
-        {
-            if (run is null || string.IsNullOrWhiteSpace(run.Token)) continue;
-            acceptedByToken.TryAdd(run.Token, run);
-        }
-        var claims = new List<(CalendarQueuePlan Plan, CalendarRun Run)>();
-        var occupied = new List<string>();
-        foreach (var candidate in candidates)
-        {
-            if (acceptedByToken.TryGetValue(candidate.Run.Token, out var acceptedRun))
-                claims.Add((candidate.Plan, acceptedRun));
-            else
-                occupied.Add(candidate.Plan.ChannelName);
-        }
-
+        var (claims, occupied) = CalendarCoordinator.MatchAccepted(candidates, accepted, plan => plan.ChannelName);
         if (claims.Count == 0)
         {
             return automatic
@@ -336,11 +414,10 @@ public sealed partial class MainViewModel
         try
         {
             var execution = MaterializeCalendarPlan(claimedPlans);
-            var contexts = policy == ChannelLaunchPolicy.CalendarConnect
-                ? claims.Where(item => !item.Plan.Local && item.Plan.Channel is not null).ToDictionary(
-                    item => item.Plan.ChannelId, item => new CalendarLaunchContext(day, activeSlot.Id, expectedRevision,
-                        item.Run.Token, GetAgentTarget(item.Plan.Channel!), RdpSettings.ClientMode, executionScope), StringComparer.OrdinalIgnoreCase)
-                : null;
+            var contexts = claims.Where(item => !item.Plan.Local && item.Plan.Channel is not null).ToDictionary(
+                item => item.Plan.ChannelId, item => new CalendarLaunchContext(day, activeSlot.Id, expectedRevision,
+                    item.Run.Token, GetAgentTarget(item.Plan.Channel!), RdpSettings.ClientMode, executionScope),
+                StringComparer.OrdinalIgnoreCase);
             if (!IsRunning) StartCore(execution, policy, contexts);
             else AddDailyScopes(execution, policy, contexts);
             batchId = _runBatch.Id;
@@ -361,26 +438,42 @@ public sealed partial class MainViewModel
                 attached[plan] = current;
         }
         if (attached.Count > 0 && batchId.Length == 0) batchId = _runBatch.Id;
+        var bindingBatchId = batchId.Length > 0 ? batchId : _runBatch.Id;
         var linkFailed = false;
+        var started = new List<CalendarQueuePlan>();
+        var failed = new List<CalendarQueuePlan>();
         foreach (var (plan, run) in claims)
         {
-            var handedOff = attached.ContainsKey(plan);
+            var handedOff = attached.TryGetValue(plan, out var attachedSession) && attachedSession is not null;
+            if (handedOff && attachedSession is not null)
+                handedOff = BindCalendarSession(attachedSession, bindingBatchId, run.Token, day, activeSlot.Id,
+                    expectedRevision, executionScope, recordAttempt: true);
+            var noted = false;
             try
             {
-                CalendarPlans.NoteBatch(run.Token, handedOff ? batchId : string.Empty,
-                    handedOff ? CalendarRunDispatched : CalendarRunDispatchFailed, preserveDispatchFailure: policy == ChannelLaunchPolicy.CalendarConnect);
+                noted = CalendarPlans.NoteBatch(run.Token, handedOff ? batchId : string.Empty,
+                    handedOff ? CalendarRunDispatched : CalendarRunDispatchFailed,
+                    preserveDispatchFailure: true);
+                if (!noted)
+                    FailureLog.Write("calendar.link-batch-ignored", correlation: run.Token,
+                        level: FailureLog.Level.Info, localOnly: true, coalesce: true);
             }
             catch (Exception error)
             {
                 linkFailed = true;
                 FailureLog.Write("calendar.link-batch", error, run.Token);
             }
+            if (handedOff && noted)
+            {
+                started.Add(plan);
+                AppendLog($"[日历编排] 批次 {batchId}，令牌 {run.Token}，通道 {plan.ChannelId}（{plan.ChannelName}）。");
+            }
+            else
+            {
+                failed.Add(plan);
+            }
         }
 
-        var started = claims.Where(item => attached.ContainsKey(item.Plan))
-            .Select(item => item.Plan).ToList();
-        var failed = claims.Where(item => !attached.ContainsKey(item.Plan))
-            .Select(item => item.Plan).ToList();
         var notes = new List<string>();
         if (started.Count > 0)
             notes.Add($"已交给执行队列（批次 {batchId}）：{FormatCalendarQueueSummary(started)}。");
@@ -406,36 +499,518 @@ public sealed partial class MainViewModel
         return string.Join("\n", notes);
     }
 
-    private static string? ValidateCalendarStart(CalendarDocument doc, DateOnly day, string slotId,
-        long expectedRevision, bool automatic, DateTimeOffset now, CalendarExecutionScope executionScope, out CalendarSlot? slot)
+    private bool BindCalendarSession(RdpChannelSession session, string batchId, string token,
+        DateOnly day, string slotId, long revision, CalendarExecutionScope executionScope,
+        bool recordAttempt = false)
     {
-        slot = null;
-        if (!doc.CalendarMode && automatic) return "日历模式未启用，未自动启动。";
-        if (day != DailyCalendar.Today(now, TimeZoneInfo.Local)) return "只可启动今天的安排。";
-        if (doc.Revision != expectedRevision) return "计划已经变化，请刷新后重新确认。";
-
-        var slots = doc.ResolveForExecution(day, executionScope);
-        var matches = slots.Where(candidate => candidate is not null &&
-            string.Equals((candidate.Id ?? string.Empty).Trim(), slotId, StringComparison.OrdinalIgnoreCase)).ToList();
-        if (matches.Count == 0) return "此时段已变化或不存在，请刷新后重试。";
-        if (matches.Count > 1) return "时段 ID 不唯一，未启动。";
-
-        slot = matches[0];
-        if (slot.Time is null)
+        if (!CalendarDispatchBinding.TryCreate(batchId, session.InstanceId, session.ChannelId, token,
+                day, slotId, revision, executionScope, out var binding) || binding is null)
         {
-            if (automatic) return "手动时段不能自动启动。";
-            return null;
+            FailureLog.Write("calendar.token-binding-invalid", correlation: token,
+                level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            return false;
+        }
+        if (recordAttempt && !_calendarBindings.TryRecordAttempt(session, binding))
+        {
+            FailureLog.Write("calendar.token-attempt-conflict", correlation: token,
+                level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            return false;
+        }
+        if (!_calendarBindings.TryBind(session, binding))
+        {
+            FailureLog.Write("calendar.token-binding-conflict", correlation: token,
+                level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            return false;
+        }
+        return true;
+    }
+
+    private bool BindCalendarSession(RdpChannelSession session, CalendarLaunchContext context, string batchId)
+    {
+        var normalizedBatch = (batchId ?? string.Empty).Trim();
+        if (normalizedBatch.Length == 0 ||
+            (context.BatchId.Length > 0 &&
+             !string.Equals(context.BatchId, normalizedBatch, StringComparison.Ordinal)))
+            return false;
+        var recordAttempt = context.SessionId.Length == 0;
+        if (!context.TryBindSession(session.InstanceId)) return false;
+        context.BatchId = normalizedBatch;
+        return BindCalendarSession(session, normalizedBatch, context.Token, context.Day, context.SlotId,
+            context.Revision, context.ExecutionScope, recordAttempt);
+    }
+
+    private bool CalendarSessionOwnedBy(RdpChannelSession session, CalendarLaunchContext context, string batchId)
+    {
+        var normalizedBatch = (batchId ?? string.Empty).Trim();
+        if (normalizedBatch.Length == 0 ||
+            !string.Equals(context.BatchId, normalizedBatch, StringComparison.Ordinal) ||
+            !string.Equals(context.SessionId, session.InstanceId, StringComparison.Ordinal))
+            return false;
+        if (!_calendarBindings.TryResolve(session, normalizedBatch, session.ChannelId,
+                session.InstanceId, out var binding) || binding is null)
+            return false;
+        return string.Equals(binding.Token, context.Token, StringComparison.Ordinal) &&
+               string.Equals(binding.Day, DailyCalendar.Key(context.Day), StringComparison.Ordinal) &&
+               string.Equals(binding.SlotId, context.SlotId.Trim(), StringComparison.OrdinalIgnoreCase) &&
+               binding.Revision == context.Revision &&
+               binding.ExecutionScope == context.ExecutionScope;
+    }
+
+    private static bool CalendarDispatchAttemptMatches(RdpChannelSession session, CalendarLaunchContext context,
+        string normalizedBatch, CalendarDispatchAttempt attempt)
+    {
+        var binding = attempt.Binding;
+        return string.Equals(binding.BatchId, normalizedBatch, StringComparison.Ordinal) &&
+               string.Equals(binding.ChannelId, session.ChannelId, StringComparison.OrdinalIgnoreCase) &&
+               (!attempt.IsFor(session) ||
+                string.Equals(binding.SessionId, session.InstanceId, StringComparison.Ordinal)) &&
+               string.Equals(binding.Token, context.Token.Trim(), StringComparison.Ordinal) &&
+               string.Equals(binding.Day, DailyCalendar.Key(context.Day), StringComparison.Ordinal) &&
+               string.Equals(binding.SlotId, context.SlotId.Trim(), StringComparison.OrdinalIgnoreCase) &&
+               binding.Revision == context.Revision &&
+               binding.ExecutionScope == context.ExecutionScope;
+    }
+
+    private bool CalendarDispatchSessionCurrent(RdpChannelSession session, CalendarDispatchAttempt attempt)
+    {
+        var current = _sessions.FirstOrDefault(candidate =>
+            string.Equals(candidate.ChannelId, session.ChannelId, StringComparison.OrdinalIgnoreCase));
+        if (!ReferenceEquals(current, session)) return false;
+        if (attempt.IsFor(session)) return true;
+        return !_sessions.Any(candidate => attempt.IsFor(candidate));
+    }
+
+    private static bool CalendarRunMatchesDispatch(CalendarRun run, RdpChannelSession session,
+        CalendarLaunchContext context, string normalizedBatch)
+    {
+        return string.Equals(run.Token, context.Token.Trim(), StringComparison.Ordinal) &&
+               string.Equals(run.BatchId, normalizedBatch, StringComparison.Ordinal) &&
+               string.Equals(run.ChannelId, session.ChannelId, StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(run.Day, DailyCalendar.Key(context.Day), StringComparison.Ordinal) &&
+               string.Equals((run.SlotId ?? string.Empty).Trim(), context.SlotId.Trim(),
+                   StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string CalendarConvergenceToken(CalendarLaunchContext context) =>
+        (context.Token ?? string.Empty).Trim();
+
+    private void RememberCalendarConvergenceRetry(CalendarLaunchContext context)
+    {
+        var token = CalendarConvergenceToken(context);
+        var batchId = (context.BatchId ?? string.Empty).Trim();
+        if (token.Length == 0 || batchId.Length == 0) return;
+        lock (_calendarConvergenceSync)
+        {
+            if (_runAbortRequested ||
+                !string.Equals(_runBatch.Id, batchId, StringComparison.Ordinal))
+                return;
+            _calendarConvergenceRetryEvidence.Add(token);
+        }
+    }
+
+    private void ClearCalendarConvergenceRetry(CalendarLaunchContext context)
+    {
+        var token = CalendarConvergenceToken(context);
+        if (token.Length == 0) return;
+        lock (_calendarConvergenceSync)
+        {
+            _calendarConvergenceRetryEvidence.Remove(token);
+            _calendarConvergenceLifetime?.Pending.Remove(token);
+        }
+    }
+
+    private bool HasCalendarConvergenceRetry(CalendarLaunchContext context)
+    {
+        var token = CalendarConvergenceToken(context);
+        if (token.Length == 0) return false;
+        lock (_calendarConvergenceSync) return _calendarConvergenceRetryEvidence.Contains(token);
+    }
+
+    private bool CalendarDispatchSettled(RdpChannelSession session, CalendarLaunchContext context,
+        string normalizedBatch)
+    {
+        try
+        {
+            var matches = (CalendarPlans.Read().Runs ?? new List<CalendarRun>()).Where(candidate =>
+                candidate is not null &&
+                string.Equals(candidate.Token, context.Token.Trim(), StringComparison.Ordinal)).Take(2).ToList();
+            return matches.Count == 1 &&
+                   CalendarRunMatchesDispatch(matches[0], session, context, normalizedBatch) &&
+                   string.Equals(matches[0].Status, CalendarRunDispatchFailed, StringComparison.Ordinal);
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("dispatch.calendar-dispatch-confirm", error, context.Token);
+            return false;
+        }
+    }
+
+    private bool ConvergeCalendarDispatchFailure(RdpChannelSession session, CalendarLaunchContext context,
+        string batchId, CancellationToken cancellationToken = default)
+    {
+        var normalizedBatch = (batchId ?? string.Empty).Trim();
+        if (cancellationToken.IsCancellationRequested || _runAbortRequested || session.StopBeforeCommand)
+            return false;
+        if (normalizedBatch.Length == 0 ||
+            !string.Equals(context.BatchId, normalizedBatch, StringComparison.Ordinal) ||
+            !string.Equals(_runBatch.Id, normalizedBatch, StringComparison.Ordinal) ||
+            !_runBatch.IsPending(session))
+            return false;
+        if (!_calendarBindings.TryGetAttempt(session, normalizedBatch, session.ChannelId, context.Token,
+                out var attempt) || attempt is null ||
+            !CalendarDispatchAttemptMatches(session, context, normalizedBatch, attempt) ||
+            !CalendarDispatchSessionCurrent(session, attempt))
+            return false;
+        try
+        {
+            if (cancellationToken.IsCancellationRequested || _runAbortRequested || session.StopBeforeCommand)
+                return false;
+            var runs = (CalendarPlans.Read().Runs ?? new List<CalendarRun>()).Where(candidate =>
+                candidate is not null &&
+                string.Equals(candidate.Token, context.Token.Trim(), StringComparison.Ordinal)).ToList();
+            if (runs.Count != 1) return false;
+            var run = runs[0];
+            if (!CalendarRunMatchesDispatch(run, session, context, normalizedBatch)) return false;
+            if (string.Equals(run.Status, CalendarRunDispatchFailed, StringComparison.Ordinal))
+            {
+                ClearCalendarConvergenceRetry(context);
+                return true;
+            }
+            if (!string.Equals(run.Status, CalendarRunDispatched, StringComparison.Ordinal)) return false;
+            if (cancellationToken.IsCancellationRequested || _runAbortRequested || session.StopBeforeCommand)
+                return false;
+            if (!CalendarPlans.NoteBatch(context.Token, normalizedBatch, CalendarRunDispatchFailed,
+                    preserveDispatchFailure: true))
+            {
+                if (cancellationToken.IsCancellationRequested || _runAbortRequested || session.StopBeforeCommand)
+                    return false;
+                if (CalendarDispatchSettled(session, context, normalizedBatch))
+                {
+                    ClearCalendarConvergenceRetry(context);
+                    return true;
+                }
+                FailureLog.Write("dispatch.calendar-dispatch-failure-ignored", correlation: context.Token,
+                    level: FailureLog.Level.Info, localOnly: true, coalesce: true);
+                RememberCalendarConvergenceRetry(context);
+                return false;
+            }
+            ClearCalendarConvergenceRetry(context);
+            return true;
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("dispatch.calendar-dispatch-failure", error, context.Token);
+            if (!cancellationToken.IsCancellationRequested && !_runAbortRequested && !session.StopBeforeCommand)
+                RememberCalendarConvergenceRetry(context);
+            return false;
+        }
+    }
+
+    private bool CalendarConvergenceRequestCurrent(CalendarConvergenceRun run,
+        CalendarConvergenceRetryRequest request)
+    {
+        lock (_calendarConvergenceSync)
+        {
+            return !run.Cancellation.IsCancellationRequested &&
+                   !run.Lifetime.Cancellation.IsCancellationRequested &&
+                   !_runAbortRequested &&
+                   ReferenceEquals(_calendarConvergenceLifetime, run.Lifetime) &&
+                   string.Equals(_runBatch.Id, request.BatchId, StringComparison.Ordinal) &&
+                   _runBatch.IsPending(request.Session) &&
+                   !request.Session.StopBeforeCommand;
+        }
+    }
+
+    private bool CalendarConvergenceLifetimeCurrent(CalendarConvergenceLifetime lifetime)
+    {
+        lock (_calendarConvergenceSync)
+        {
+            return !lifetime.Cancellation.IsCancellationRequested &&
+                   ReferenceEquals(_calendarConvergenceLifetime, lifetime);
+        }
+    }
+
+    private bool TryStartCalendarConvergenceRetryLocked(CalendarConvergenceLifetime lifetime,
+        CalendarConvergenceRetryRequest request, out CalendarConvergenceRun? run)
+    {
+        run = null;
+        if (lifetime.Cancellation.IsCancellationRequested ||
+            lifetime.Running.ContainsKey(request.Token) ||
+            _calendarConvergenceRetryRuns.ContainsKey(request.Token))
+            return false;
+        var created = new CalendarConvergenceRun(lifetime);
+        lifetime.Running.Add(request.Token, created);
+        _calendarConvergenceRetryRuns.Add(request.Token, created);
+        run = created;
+        return true;
+    }
+
+    private void QueueCalendarDispatchConvergenceRetry(RdpChannelSession session, CalendarLaunchContext context,
+        string batchId, string status)
+    {
+        var token = CalendarConvergenceToken(context);
+        var normalizedBatch = (batchId ?? string.Empty).Trim();
+        if (token.Length == 0 || normalizedBatch.Length == 0) return;
+        var request = new CalendarConvergenceRetryRequest(session, context, normalizedBatch, status, token);
+        CalendarConvergenceRun? run = null;
+        lock (_calendarConvergenceSync)
+        {
+            if (!_calendarConvergenceRetryEvidence.Contains(token) ||
+                _runAbortRequested ||
+                !string.Equals(_runBatch.Id, normalizedBatch, StringComparison.Ordinal) ||
+                !string.Equals(context.BatchId, normalizedBatch, StringComparison.Ordinal))
+                return;
+            if (_calendarConvergenceLifetime is null)
+                _calendarConvergenceLifetime = new CalendarConvergenceLifetime(normalizedBatch);
+            var lifetime = _calendarConvergenceLifetime;
+            if (!string.Equals(lifetime.BatchId, normalizedBatch, StringComparison.Ordinal) ||
+                lifetime.Cancellation.IsCancellationRequested)
+                return;
+            lifetime.Pending[token] = request;
+            _calendarConvergenceRetryEvidence.Remove(token);
+            if (!TryStartCalendarConvergenceRetryLocked(lifetime, request, out run))
+                return;
+        }
+        _ = RetryCalendarDispatchConvergenceAsync(run!, request);
+    }
+
+    internal void RetryPendingCalendarDispatchConvergence()
+    {
+        if (!_dispatcher.HasThreadAccess)
+        {
+            Post(RetryPendingCalendarDispatchConvergence, operation: "calendar-convergence-rearm");
+            return;
         }
 
-        if (!TryCalendarTime(slot.Time, out var minuteOfDay))
-            return "时段启动时刻格式无效（应为 HH:mm），未启动。";
-        if (automatic)
+        var starts = new List<(CalendarConvergenceRun Run, CalendarConvergenceRetryRequest Request)>();
+        lock (_calendarConvergenceSync)
         {
-            var localNow = TimeZoneInfo.ConvertTime(now, TimeZoneInfo.Local);
-            if (localNow.Hour * 60 + localNow.Minute != minuteOfDay)
-                return "当前时刻与计划不一致，未自动启动。";
+            var lifetime = _calendarConvergenceLifetime;
+            if (lifetime is null ||
+                lifetime.Cancellation.IsCancellationRequested ||
+                _runAbortRequested ||
+                !string.Equals(_runBatch.Id, lifetime.BatchId, StringComparison.Ordinal))
+                return;
+            foreach (var request in lifetime.Pending.Values.ToArray())
+            {
+                if (!_runBatch.IsPending(request.Session) ||
+                    request.Session.StopBeforeCommand)
+                {
+                    lifetime.Pending.Remove(request.Token);
+                    _calendarConvergenceRetryEvidence.Remove(request.Token);
+                    continue;
+                }
+                if (TryStartCalendarConvergenceRetryLocked(lifetime, request, out var run))
+                    starts.Add((run!, request));
+            }
         }
-        return null;
+        foreach (var (run, request) in starts)
+            _ = RetryCalendarDispatchConvergenceAsync(run, request);
+    }
+
+    private async Task RetryCalendarDispatchConvergenceAsync(CalendarConvergenceRun run,
+        CalendarConvergenceRetryRequest request)
+    {
+        var lifetime = run.Lifetime;
+        var cancellationToken = run.Cancellation.Token;
+        var token = request.Token;
+        var delays = new[] { 150, 500, 1500, 4000, 10000 };
+        var attempted = 0;
+        var confirmed = false;
+        var converged = false;
+        var cancelled = false;
+        Exception? failure = null;
+        try
+        {
+            foreach (var delay in delays)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await Task.Delay(delay, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                attempted++;
+                var attemptConverged = false;
+                await RunOnUiThreadAsync(() =>
+                {
+                    if (!CalendarConvergenceRequestCurrent(run, request)) return;
+                    if (!ConvergeCalendarDispatchFailure(request.Session, request.Context, request.BatchId,
+                            cancellationToken))
+                        return;
+                    confirmed = true;
+                    if (!CalendarConvergenceRequestCurrent(run, request)) return;
+                    FailureLog.Write("dispatch.calendar-convergence-confirmed", correlation: token,
+                        level: FailureLog.Level.Info, localOnly: true, observations: attempted);
+                    FinishScopeStartup(request.Session, request.Status, request.BatchId, commandId: null);
+                    converged = true;
+                    attemptConverged = true;
+                }, request.BatchId, "calendar-convergence-retry");
+                if (converged || attemptConverged) return;
+                if (cancellationToken.IsCancellationRequested ||
+                    !CalendarConvergenceLifetimeCurrent(lifetime))
+                    return;
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            cancelled = true;
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("dispatch.calendar-convergence-retry", error, token);
+            failure = error;
+        }
+        finally
+        {
+            var deferred = false;
+            lock (_calendarConvergenceSync)
+            {
+                if (_calendarConvergenceRetryRuns.TryGetValue(token, out var currentRun) &&
+                    ReferenceEquals(currentRun, run))
+                    _calendarConvergenceRetryRuns.Remove(token);
+                if (lifetime.Running.TryGetValue(token, out var lifetimeRun) &&
+                    ReferenceEquals(lifetimeRun, run))
+                    lifetime.Running.Remove(token);
+                var keepPending = !converged && !cancelled &&
+                    !cancellationToken.IsCancellationRequested &&
+                    !_runAbortRequested &&
+                    ReferenceEquals(_calendarConvergenceLifetime, lifetime) &&
+                    !lifetime.Cancellation.IsCancellationRequested &&
+                    string.Equals(_runBatch.Id, request.BatchId, StringComparison.Ordinal) &&
+                    _runBatch.IsPending(request.Session) &&
+                    !request.Session.StopBeforeCommand;
+                if (converged)
+                {
+                    lifetime.Pending.Remove(token);
+                    if (ReferenceEquals(_calendarConvergenceLifetime, lifetime))
+                        _calendarConvergenceRetryEvidence.Remove(token);
+                }
+                else if (keepPending)
+                {
+                    if (!lifetime.Pending.TryGetValue(token, out var existing) ||
+                        ReferenceEquals(existing, request))
+                        lifetime.Pending[token] = request;
+                    _calendarConvergenceRetryEvidence.Remove(token);
+                    deferred = true;
+                }
+                else
+                {
+                    if (lifetime.Pending.TryGetValue(token, out var existing) &&
+                        ReferenceEquals(existing, request))
+                        lifetime.Pending.Remove(token);
+                    if (ReferenceEquals(_calendarConvergenceLifetime, lifetime) && !lifetime.Pending.ContainsKey(token))
+                        _calendarConvergenceRetryEvidence.Remove(token);
+                }
+            }
+            run.Dispose();
+            if (deferred)
+            {
+                var detail = failure is not null
+                    ? "界面回调异常 " + failure.GetType().Name
+                    : confirmed ? "写盘已确认，界面收束未完成" : "尚未确认写盘";
+                FailureLog.Write("dispatch.calendar-convergence-retry-deferred", correlation: token,
+                    level: FailureLog.Level.Warning, localOnly: true, observations: attempted);
+                Post(() => AppendLog(
+                        $"[日历编排] 批次 {request.BatchId} 的派发失败状态尚未收束，已保留待重试（{detail}）。"),
+                    token, "calendar-convergence-retry-deferred");
+            }
+        }
+    }
+
+    private void CancelCalendarDispatchConvergence(string operation, string? batchId = null,
+        bool releaseAll = false)
+    {
+        CalendarConvergenceLifetime? lifetime = null;
+        var runs = new List<CalendarConvergenceRun>();
+        var normalizedBatch = (batchId ?? string.Empty).Trim();
+        var clearsActiveEvidence = normalizedBatch.Length > 0 &&
+            string.Equals(_runBatch.Id, normalizedBatch, StringComparison.Ordinal);
+        lock (_calendarConvergenceSync)
+        {
+            if (releaseAll)
+            {
+                lifetime = _calendarConvergenceLifetime;
+                _calendarConvergenceLifetime = null;
+                _calendarConvergenceRetryEvidence.Clear();
+                runs.AddRange(_calendarConvergenceRetryRuns.Values);
+                _calendarConvergenceRetryRuns.Clear();
+                if (lifetime is not null)
+                {
+                    runs.AddRange(lifetime.Running.Values);
+                    lifetime.Running.Clear();
+                    lifetime.Pending.Clear();
+                }
+            }
+            else if (normalizedBatch.Length > 0)
+            {
+                // A late cancellation for an old batch must never cancel the active lifetime.
+                if (_calendarConvergenceLifetime is { } currentLifetime &&
+                    string.Equals(currentLifetime.BatchId, normalizedBatch, StringComparison.Ordinal))
+                {
+                    lifetime = currentLifetime;
+                    _calendarConvergenceLifetime = null;
+                    _calendarConvergenceRetryEvidence.Clear();
+                    runs.AddRange(lifetime.Running.Values);
+                    lifetime.Running.Clear();
+                    lifetime.Pending.Clear();
+                }
+                else if (clearsActiveEvidence)
+                {
+                    _calendarConvergenceRetryEvidence.Clear();
+                }
+                foreach (var (token, run) in _calendarConvergenceRetryRuns.ToArray())
+                {
+                    if (!string.Equals(run.Lifetime.BatchId, normalizedBatch, StringComparison.Ordinal))
+                        continue;
+                    runs.Add(run);
+                    _calendarConvergenceRetryRuns.Remove(token);
+                }
+            }
+        }
+
+        var cancelled = runs.Distinct().ToArray();
+        lifetime?.Cancel();
+        foreach (var run in cancelled) run.Cancel();
+        if (releaseAll) _calendarBindings.Clear();
+        else if (normalizedBatch.Length > 0) _calendarBindings.ReleaseBatch(normalizedBatch);
+        if (lifetime is not null || cancelled.Length > 0)
+        {
+            FailureLog.Write(operation, level: FailureLog.Level.Info, localOnly: true, coalesce: true,
+                observations: cancelled.Length);
+        }
+    }
+
+    private void ReleaseCalendarDispatchSession(RdpChannelSession session)
+    {
+        CalendarDispatchBinding? binding = null;
+        _calendarBindings.TryResolve(session, out binding);
+        _calendarBindings.Release(session);
+        var tokens = new HashSet<string>(StringComparer.Ordinal);
+        if (binding is not null) tokens.Add(binding.Token);
+        var runs = new List<CalendarConvergenceRun>();
+        lock (_calendarConvergenceSync)
+        {
+            if (_calendarConvergenceLifetime is { } lifetime)
+            {
+                foreach (var pair in lifetime.Pending.ToArray())
+                {
+                    if (!ReferenceEquals(pair.Value.Session, session)) continue;
+                    tokens.Add(pair.Key);
+                    lifetime.Pending.Remove(pair.Key);
+                    _calendarConvergenceRetryEvidence.Remove(pair.Key);
+                }
+            }
+            foreach (var token in tokens)
+            {
+                _calendarConvergenceRetryEvidence.Remove(token);
+                _calendarConvergenceLifetime?.Pending.Remove(token);
+                if (!_calendarConvergenceRetryRuns.TryGetValue(token, out var found)) continue;
+                _calendarConvergenceRetryRuns.Remove(token);
+                if (found.Lifetime.Running.TryGetValue(token, out var lifetimeRun) &&
+                    ReferenceEquals(lifetimeRun, found))
+                    found.Lifetime.Running.Remove(token);
+                runs.Add(found);
+            }
+        }
+        foreach (var run in runs) run.Cancel();
     }
 
     private List<CalendarQueuePlan> ResolveCalendarSlot(CalendarDocument doc, CalendarSlot slot,
@@ -562,39 +1137,13 @@ public sealed partial class MainViewModel
 
     private void ApplyCalendarSlotConflicts(List<CalendarQueuePlan> plans)
     {
-        var usedTargets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var usedAgents = new Dictionary<int, string>();
         var activeRemote = _sessions.Count(session => session.IsRemote && !session.CompletionReported);
-        var remoteRemaining = Math.Max(0, RdpNativeLimits.MaxSessions - activeRemote);
-
-        foreach (var plan in plans)
+        var candidates = plans.Select(plan => new CalendarCoordinator.SlotConflictCandidate(
+            plan.Ready, plan.Local, plan.TargetKey, plan.Channel?.AgentPort ?? 0, plan.ChannelName)).ToArray();
+        var blocked = CalendarCoordinator.EvaluateSlotConflicts(candidates, activeRemote, RdpNativeLimits.MaxSessions);
+        for (var index = 0; index < plans.Count; index++)
         {
-            if (!plan.Ready) continue;
-
-            if (plan.TargetKey.Length > 0 &&
-                usedTargets.TryGetValue(plan.TargetKey, out var targetOwner))
-            {
-                plan.Blocked = $"与通道「{targetOwner}」使用同一目标会话";
-                continue;
-            }
-
-            if (!plan.Local && plan.Channel is { AgentPort: > 0 } agentChannel &&
-                usedAgents.TryGetValue(agentChannel.AgentPort, out var portOwner))
-            {
-                plan.Blocked = $"与通道「{portOwner}」的代理端口冲突";
-                continue;
-            }
-
-            if (!plan.Local && remoteRemaining <= 0)
-            {
-                plan.Blocked = "已达远程并发上限";
-                continue;
-            }
-
-            if (plan.TargetKey.Length > 0) usedTargets[plan.TargetKey] = plan.ChannelName;
-            if (!plan.Local && plan.Channel is { AgentPort: > 0 } portChannel)
-                usedAgents[portChannel.AgentPort] = plan.ChannelName;
-            if (!plan.Local) remoteRemaining--;
+            if (blocked[index] is { } reason) plans[index].Blocked = reason;
         }
     }
 
@@ -831,17 +1380,9 @@ public sealed partial class MainViewModel
 
     private bool CalendarSessionHandedOff(bool remote, RdpChannelSession? previous, RdpChannelSession? current)
     {
-        if (current is null || ReferenceEquals(previous, current)) return false;
-        if (remote)
-        {
-            if (current.HasCommand) return true;
-            if (current.CompletionReported) return false;
-            return _runBatch.IsPending(current);
-        }
-        if (current.CompletionReported && string.Equals(current.StatusText, "本地执行启动失败",
-                StringComparison.Ordinal))
-            return false;
-        return _runBatch.IsPending(current) || current.CompletionReported;
+        return CalendarCoordinator.WasHandedOff(remote, previous, current,
+            session => session.HasCommand, session => session.CompletionReported,
+            session => session.StatusText, session => _runBatch.IsPending(session));
     }
 
     private static List<string> FormatCalendarPlanLines(IReadOnlyList<CalendarQueuePlan> plans)
@@ -894,16 +1435,6 @@ public sealed partial class MainViewModel
 
     private static string CalendarLocalTargetKey() =>
         "本机/" + RdpChannelPaths.Slug(Environment.UserName);
-
-    private static bool TryCalendarTime(string? value, out int minuteOfDay)
-    {
-        minuteOfDay = -1;
-        if (string.IsNullOrWhiteSpace(value)) return false;
-        if (!TimeOnly.TryParseExact(value.Trim(), "HH:mm", CultureInfo.InvariantCulture,
-                DateTimeStyles.None, out var parsed)) return false;
-        minuteOfDay = parsed.Hour * 60 + parsed.Minute;
-        return true;
-    }
 
     private sealed class CalendarQueuePlan
     {

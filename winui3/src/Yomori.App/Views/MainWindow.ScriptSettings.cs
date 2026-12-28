@@ -181,7 +181,7 @@ public sealed partial class MainWindow
         if (_didInitialRemoteScopeSelect || !IsIndependentLegacyPage(page)) return;
         _didInitialRemoteScopeSelect = true;
         if (VM.SelectedScope is { Id.Length: > 0 } || VM.Channels.Count == 0 || VM.ChannelScopes.Count <= 1) return;
-        if (VM.Config.Tasks.Any(t => !t.IsFinishTask && string.IsNullOrEmpty(t.ChannelId))) return;
+        if (VM.HasLegacyLocalTasks) return;
         if (VM.ChannelScopes.FirstOrDefault(s => !string.IsNullOrEmpty(s.Id) && s.Enabled && s.CanAddTask) is { } firstRemote)
             VM.SelectedScope = firstRemote;
     }

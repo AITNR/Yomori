@@ -203,6 +203,8 @@ namespace Yomori.Services
         public event EventHandler<(int Session, int Code, string Message)>? ErrorOccurred;
 
         internal Action<bool>? SurfaceLifecycle { get; set; }
+        private static long s_nextConnectionInstance;
+        internal long ConnectionInstance { get; } = Interlocked.Increment(ref s_nextConnectionInstance);
         private readonly string _diagnosticChannelId = Guid.NewGuid().ToString("N")[..8];
         internal string DiagnosticChannelId
         {

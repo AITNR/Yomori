@@ -8,6 +8,7 @@
 // ⚠️ 纯 BCL：Services 目录会被 Yomori.Agent 工程「链接 + 排除」复用编译，
 // 本文件不能出现 Microsoft.UI.Xaml / WinUI 任何类型。
 
+using System;
 using System.Collections.Generic;
 using Yomori.Models;
 
@@ -24,6 +25,12 @@ public interface IRdpChannelGateway
     void EnsureDirectory();
 
     bool WriteCommand(RdpCommand command);
+
+    /// <summary>
+    /// 下发指令，并在传输层确认写出后立即回调。默认实现复用普通下发，
+    /// 由调用方在返回 true 后登记归属。
+    /// </summary>
+    bool WriteCommand(RdpCommand command, Action onTransportWritten) => WriteCommand(command);
 
     /// <summary>复位本通道的状态累加器，并记下本轮指令归属。</summary>
     void ResetStatus(string commandId);

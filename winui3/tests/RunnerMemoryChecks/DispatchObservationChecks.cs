@@ -16,6 +16,12 @@ internal static class DispatchObservationChecks
         try
         {
             CheckOwnership();
+            CheckSharedGatewayReplacement();
+            CheckPostTransportWriteFailure();
+            CheckTransportCallbackFailureOrdering();
+            CheckOwnershipConcurrency();
+            CheckStaleLogBounds();
+            CheckReleaseFailure();
             CheckInterleavedChannels();
             CheckStartupAndLocal();
             CheckDifferences(fixture);
@@ -80,6 +86,438 @@ internal static class DispatchObservationChecks
         Ignored(batch, session, new(DispatchFactKind.Completed, id), DispatchIgnoreReason.StaleCommand);
         Ignored(batch, session, new(DispatchFactKind.Completed, id with { CommandId = "other-command" }), DispatchIgnoreReason.StaleCommand);
         Check(batch.IsPending(session) && batch.Results.Count == 0, "Changing the live command cannot rebind or settle an existing attempt.");
+    }
+
+    // Replay raw inputs, including foreign rows. Only the production session and batch decide ownership.
+    private sealed class SharedGateway : IRdpChannelGateway
+    {
+        public string LastError => string.Empty;
+        public string CommandPath => string.Empty;
+        public bool SupportsAck => true;
+        public Queue<AckFrame> Acks { get; } = new();
+        public RdpStatus? Status { get; set; }
+        public Queue<(long Offset, List<RdpLiveLog> Rows)> Batches { get; } = new();
+        public List<(string CommandId, long Offset)> Reads { get; } = new();
+        public List<string> Releases { get; } = new();
+        public List<string> Writes { get; } = new();
+        public List<string> Resets { get; } = new();
+        public List<string> Events { get; } = new();
+        public string CurrentCommandId { get; private set; } = string.Empty;
+        public string ConfiguredCommandId { get; private set; } = string.Empty;
+        public bool ThrowOnRelease { get; init; }
+        public PostTransportFailure ThrowAt { get; set; }
+        public int Confirmations { get; private set; }
+
+        public void EnsureDirectory() { }
+        public bool WriteCommand(RdpCommand command) => WriteCommand(command, static () => { });
+        public bool WriteCommand(RdpCommand command, Action onTransportWritten)
+        {
+            Writes.Add(command.Id);
+            Confirmations++;
+            Events.Add($"send:{command.Id}");
+            onTransportWritten();
+            Events.Add($"callback:{command.Id}");
+            try
+            {
+                ResetStatus(command.Id);
+                ConfigureTasks(command);
+                return true;
+            }
+            catch (InvalidOperationException) when (ThrowAt != PostTransportFailure.None)
+            {
+                return false;
+            }
+        }
+        public bool WriteStop(string commandId, bool emergency) => throw new NotSupportedException();
+        public void ResetStatus(string commandId)
+        {
+            Resets.Add(commandId);
+            Events.Add($"reset:{commandId}");
+            if (string.Equals(CurrentCommandId, commandId, StringComparison.Ordinal)) return;
+            if (ThrowAt == PostTransportFailure.Reset)
+                throw new InvalidOperationException("fixture reset-status failure");
+            CurrentCommandId = commandId;
+            Status = null;
+        }
+        private void ConfigureTasks(RdpCommand command)
+        {
+            Events.Add($"configure:{command.Id}");
+            ConfiguredCommandId = command.Id;
+            if (ThrowAt == PostTransportFailure.Configure)
+                throw new InvalidOperationException("fixture configure-tasks failure");
+        }
+        public AckFrame? TryReadAck(string commandId) => Acks.Dequeue();
+        public RdpStatus? TryReadStatus() => Status;
+        public void EndLogAnalysis(string commandId)
+        {
+            Releases.Add(commandId);
+            if (ThrowOnRelease) throw new InvalidOperationException("fixture release failure");
+        }
+
+        public bool TryReadLiveLogs(string commandId, ref long byteOffset, out List<RdpLiveLog> logs)
+        {
+            Reads.Add((commandId, byteOffset));
+            if (Batches.TryDequeue(out var batch))
+            {
+                (byteOffset, logs) = batch;
+                return true;
+            }
+            logs = [];
+            return false;
+        }
+
+        public enum PostTransportFailure
+        {
+            None,
+            Reset,
+            Configure,
+        }
+    }
+
+    private static void CheckSharedGatewayReplacement()
+    {
+        var gateway = new SharedGateway();
+        var retired = new RdpChannelSession(new RdpChannel { Id = "shared" }, gateway);
+        var current = new RdpChannelSession(new RdpChannel { Id = "shared" }, gateway);
+        var batch = new RunBatch();
+        var now = DateTimeOffset.UtcNow;
+        var old = Register(batch, retired, "000000000001");
+        Check(retired.TryWriteCommand(old.CommandId, () => gateway.WriteCommand(new RdpCommand { Id = old.CommandId })) &&
+            gateway.Writes.SequenceEqual([old.CommandId]) && gateway.CurrentCommandId == old.CommandId,
+            "The shared gateway records the actual written session and command.");
+        batch.Observe(retired, new(DispatchFactKind.WriteStarted, old));
+        var timeout = batch.Observe(retired, new(DispatchFactKind.TimedOut, old, MayHaveBeenWritten: true));
+        retired.Begin(old.CommandId, 1, now);
+        Check(timeout.State.Delivery == DispatchDeliveryEvidence.Unknown && timeout.State.Identity == old,
+            "An ACK timeout leaves the first command available for polling.");
+
+        // The read starts under the old owner. Delay applying its terminal snapshot until after replacement.
+        gateway.Status = new RdpStatus
+        {
+            CommandId = old.CommandId, Phase = "error", Progress = 1, Total = 1, UpdatedAt = now.ToString("O"),
+            Events = [new RdpTaskEvent { Kind = RdpEventKinds.Finished, Seq = 90, IsAbnormal = true }]
+        };
+        var oldLine = new RdpLiveLog { CommandId = old.CommandId, Seq = long.MaxValue, Message = "old tail" };
+        gateway.Batches.Enqueue((900, [oldLine]));
+        var delayed = retired.ReadPollSnapshot(old.CommandId, retired.LiveLogByteOffset, PollFailed);
+        Check(delayed.LogsRead && gateway.Reads[0] == (old.CommandId, 0L) &&
+            delayed.Logs.SequenceEqual([oldLine]) && delayed.Offset == 900 &&
+            retired.LiveLogByteOffset == 0 && retired.ExternalLogs.Count == 0,
+            "Reading the old snapshot does not commit its log cursor.");
+
+        var next = Register(batch, current, "000000000002");
+        Check(current.TryWriteCommand(next.CommandId, () => gateway.WriteCommand(new RdpCommand { Id = next.CommandId })) &&
+            gateway.Writes.SequenceEqual([old.CommandId, next.CommandId]) &&
+            gateway.CurrentCommandId == next.CommandId,
+            "A replacement writes once and becomes the shared gateway owner.");
+        var resetsBeforeReplacement = gateway.Resets.Count;
+        Check(!retired.ResetStatusIfOwned(old.CommandId) && gateway.CurrentCommandId == next.CommandId &&
+            gateway.Resets.Count == resetsBeforeReplacement,
+            "A delayed old callback cannot reset the replacement gateway state.");
+        Check(current.ResetStatusIfOwned(next.CommandId) && gateway.CurrentCommandId == next.CommandId,
+            "Only the current owner may reset its own command.");
+        gateway.Status = null;
+        var writing = batch.Observe(current, new(DispatchFactKind.WriteStarted, next));
+        Check(old.ChannelId == next.ChannelId && old.SessionId != next.SessionId &&
+            ReferenceEquals(retired.Gateway, current.Gateway) && batch.PendingCount == 2 &&
+            writing.State.Identity == next && writing.State.Delivery == DispatchDeliveryEvidence.MayHaveBeenWritten,
+            "The replacement has its own reserved command on the same gateway.");
+
+        gateway.Acks.Enqueue(new AckFrame { Id = old.CommandId, Ok = true });
+        gateway.Acks.Enqueue(new AckFrame { Id = next.CommandId, Ok = true });
+        var resetsBeforeLateAck = gateway.Resets.Count;
+        var late = ReadAck(retired, old);
+        Ignored(batch, current, late, DispatchIgnoreReason.ReplacedSession);
+        Ignored(batch, current, late with { Identity = next with { CommandId = old.CommandId } }, DispatchIgnoreReason.StaleCommand);
+        Check(gateway.CurrentCommandId == next.CommandId && gateway.Resets.Count == resetsBeforeLateAck &&
+            gateway.Writes.Count == 2, "A late ACK neither resets state nor writes the command again.");
+        Check(ReferenceEquals(timeout.State, batch.ObservedAttempt(retired)),
+            "Misrouted ACKs cannot change delivery evidence on the old slot either.");
+        var accepted = batch.Observe(current, ReadAck(current, next));
+        Check(!accepted.Ignored && accepted.State.Identity == next && accepted.State.Delivery == DispatchDeliveryEvidence.Accepted,
+            "Only the replacement's own ACK establishes acceptance.");
+        current.Begin(next.CommandId, 2, now);
+        Ignored(batch, current, late, DispatchIgnoreReason.StaleCommand);
+
+        gateway.Status = new RdpStatus
+        {
+            CommandId = next.CommandId, Phase = "running", Progress = 1, Total = 2, UpdatedAt = now.ToString("O"),
+            Events = [new RdpTaskEvent { Kind = RdpEventKinds.TaskStarted, Seq = 1 }]
+        };
+        var first = new RdpLiveLog { CommandId = next.CommandId, Seq = 1, Message = "new start" };
+        gateway.Batches.Enqueue((10, [first]));
+        var start = current.ReadPollSnapshot(next.CommandId, current.LiveLogByteOffset, PollFailed);
+        current.ApplyLiveLogs(next.CommandId, start.Offset, start.Logs);
+        var started = current.Tick(start.Status ?? throw new InvalidOperationException("Missing current status."), now, 30);
+        var progress = batch.Observe(current, new(DispatchFactKind.Progress, next, 1));
+        Check(start.LogsRead && gateway.Reads[^1] == (next.CommandId, 0L) && started.NewEvents.Count == 1 &&
+            !started.CompletionSignaled && current.IsActive && current.LiveLogByteOffset == 10 &&
+            current.ExternalLogs.SequenceEqual([first]) && !progress.Ignored && progress.State.Identity == next &&
+            progress.State is { Execution: DispatchExecutionResult.Running, LastEventSequence: 1 },
+            "The replacement starts at its own cursor with independent progress and live logs.");
+
+        var oldStatus = delayed.Status ?? throw new InvalidOperationException("Missing old status.");
+        retired.ApplyLiveLogs(old.CommandId, delayed.Offset, delayed.Logs);
+        var oldTick = retired.Tick(oldStatus, now, 30);
+        Check(oldTick.CompletionSignaled && oldTick.Abnormal && oldTick.SawFinished &&
+            retired.LiveLogByteOffset == 900 && retired.ExternalLogs.SequenceEqual([oldLine]),
+            "The delayed failure and its log still belong to the original instance.");
+        var failed = batch.Observe(retired, new(DispatchFactKind.Completed, old, 90, DispatchExecutionResult.Failed));
+        Check(failed.State.Settled && failed.State.Identity == old && gateway.Releases.Count == 0,
+            "Observation alone cannot release either command.");
+        Check(batch.TryComplete(retired, Failure) && !batch.TryComplete(retired, Failure) &&
+            retired.CompletionReported && !retired.HasCommand && gateway.Releases.SequenceEqual([old.CommandId]) &&
+            batch.PendingCount == 1 && batch.IsPending(current) && !current.CompletionReported &&
+            current.CommandId == next.CommandId && gateway.CurrentCommandId == next.CommandId && !batch.TryFinalize(),
+            "Retiring the old instance releases exactly its command once and keeps the replacement pending.");
+        Ignored(batch, retired, late, DispatchIgnoreReason.DuplicateTerminal);
+
+        var staleTick = current.Tick(oldStatus, now, 30);
+        Check(staleTick.AwaitingAgent && !staleTick.CompletionSignaled && !staleTick.Abnormal &&
+            !staleTick.SawFinished && staleTick.NewEvents.Count == 0 && current.IsActive &&
+            current.Progress == 1 && current.Total == 2 && current.Events is [{ Seq: 1 }] &&
+            current.CommandId == next.CommandId && ReferenceEquals(progress.State, batch.ObservedAttempt(current)),
+            "The old terminal snapshot cannot finish the replacement or advance its event sequence.");
+
+        current.ApplyLiveLogs(old.CommandId, delayed.Offset, delayed.Logs);
+        Check(current.LiveLogByteOffset == 10 && current.ExternalLogs.SequenceEqual([first]),
+            "An entire late batch for the old command must not move the replacement cursor or append rows.");
+
+        // The outer command matches. The high sequence on the foreign row must not hide the next valid row.
+        var second = new RdpLiveLog { CommandId = next.CommandId, Seq = 2, Message = "new progress" };
+        gateway.Batches.Enqueue((20, [oldLine, second]));
+        var mixed = current.ReadPollSnapshot(next.CommandId, current.LiveLogByteOffset, PollFailed);
+        Check(mixed.LogsRead && gateway.Reads[^1] == (next.CommandId, 10L) && mixed.Logs.SequenceEqual([oldLine, second]),
+            "Both rows reach the session unchanged, starting at the last committed replacement offset.");
+        current.ApplyLiveLogs(next.CommandId, mixed.Offset, mixed.Logs);
+        Check(current.LiveLogByteOffset == 20 && current.ExternalLogs is
+            [{ Seq: 1, Message: "new start" }, { Seq: 2, Message: "new progress" }] &&
+            current.CommandId == next.CommandId && gateway.Releases.SequenceEqual([old.CommandId]),
+            "A current batch advances its offset but only its own rows may advance the sequence.");
+
+        gateway.Status = new RdpStatus
+        {
+            CommandId = next.CommandId, Phase = "done", Progress = 2, Total = 2, UpdatedAt = now.ToString("O"),
+            Events = [new RdpTaskEvent { Kind = RdpEventKinds.Finished, Seq = 2 }]
+        };
+        var tail = new RdpLiveLog { CommandId = next.CommandId, Seq = 3, Message = "new tail" };
+        gateway.Batches.Enqueue((30, [tail]));
+        var finalRead = gateway.Reads.Count;
+        var final = current.ReadPollSnapshot(next.CommandId, current.LiveLogByteOffset, PollFailed);
+        current.ApplyLiveLogs(next.CommandId, final.Offset, final.Logs);
+        var done = current.Tick(final.Status ?? throw new InvalidOperationException("Missing final status."), now, 30);
+        Check(final.LogsRead && gateway.Reads[finalRead] == (next.CommandId, 20L) &&
+            done.CompletionSignaled && done.SawFinished && !done.Abnormal &&
+            done.NewEvents is [{ Seq: 2 }] && current.Phase == "done" && current.Progress == 2 &&
+            current.LiveLogByteOffset == 30 && current.ExternalLogs.SequenceEqual([first, second, tail]) &&
+            current.ExternalLogs[^1] is { Seq: 3, Message: "new tail" } &&
+            current.ExternalLogs.All(row => row.CommandId == next.CommandId) &&
+            retired.LiveLogByteOffset == 900 && retired.ExternalLogs is [{ Seq: 90, Message: "old tail" }] &&
+            retired.ExternalLogs[0].CommandId == old.CommandId,
+            "The replacement can still receive its own final event and logs after the old owner releases.");
+        var completed = batch.Observe(current, new(DispatchFactKind.Completed, next, 2, DispatchExecutionResult.Succeeded));
+        Check(!completed.Ignored && completed.State.Identity == next && completed.State.Settled &&
+            completed.State.Delivery == DispatchDeliveryEvidence.Accepted && completed.State.LastEventSequence == 2 &&
+            gateway.Releases.SequenceEqual([old.CommandId]), "The new command remains owned until host settlement.");
+        Check(batch.TryComplete(current, Success) && !batch.TryComplete(current, Failure) &&
+            current.CompletionReported && !current.HasCommand && gateway.Releases.SequenceEqual([old.CommandId, next.CommandId]) &&
+            !current.ResetStatusIfOwned(next.CommandId) && batch.Results.SequenceEqual([Failure, Success]) &&
+            batch.TryFinalize() && !batch.TryFinalize(),
+            "Both instances settle once and release their own commands in order.");
+
+        static void PollFailed(string operation, Exception error) => throw new InvalidOperationException(operation, error);
+
+        static DispatchAttemptFact ReadAck(RdpChannelSession session, DispatchAttemptIdentity owner)
+        {
+            var ack = session.Gateway.TryReadAck(owner.CommandId);
+            if (ack is not { Ok: true }) throw new InvalidOperationException("Expected a positive ACK.");
+            return new(DispatchFactKind.Acknowledged, owner with { CommandId = ack.Id });
+        }
+    }
+
+    private static void CheckPostTransportWriteFailure()
+    {
+        var gateway = new SharedGateway();
+        var retired = new RdpChannelSession(new RdpChannel { Id = "shared" }, gateway);
+        var current = new RdpChannelSession(new RdpChannel { Id = "shared" }, gateway);
+        var batch = new RunBatch();
+        var old = Register(batch, retired, "000000000001");
+        Check(retired.TryWriteCommand(old.CommandId, () => gateway.WriteCommand(new RdpCommand { Id = old.CommandId })),
+            "The previous owner writes before the post-send failure fixture.");
+
+        gateway.ThrowAt = SharedGateway.PostTransportFailure.Configure;
+        var next = Register(batch, current, "000000000002");
+        var sent = current.TryWriteCommand(next.CommandId, confirm =>
+            ((IRdpChannelGateway)gateway).WriteCommand(new RdpCommand { Id = next.CommandId }, confirm));
+        Check(!sent && gateway.Confirmations == 2 &&
+            gateway.Writes.SequenceEqual([old.CommandId, next.CommandId]) &&
+            gateway.CurrentCommandId == next.CommandId,
+            "A post-send local failure reports failure but retains the actual write owner.");
+
+        var resets = gateway.Resets.Count;
+        Check(!retired.ResetStatusIfOwned(old.CommandId) && gateway.CurrentCommandId == next.CommandId &&
+            gateway.Resets.Count == resets,
+            "A late ACK from the previous owner cannot reset the newly written command.");
+        retired.ReleaseGatewayOwnership(old.CommandId);
+        Check(current.ResetStatusIfOwned(next.CommandId),
+            "An old release cannot clear the new owner.");
+        current.ReleaseGatewayOwnership(next.CommandId);
+        current.ReleaseGatewayOwnership(next.CommandId);
+        Check(!current.ResetStatusIfOwned(next.CommandId) && !retired.ResetStatusIfOwned(old.CommandId),
+            "Repeated release is idempotent and only clears its matching owner.");
+    }
+
+    private static void CheckTransportCallbackFailureOrdering()
+    {
+        foreach (var failure in new[]
+                 {
+                     SharedGateway.PostTransportFailure.Reset,
+                     SharedGateway.PostTransportFailure.Configure,
+                 })
+        {
+            var gateway = new SharedGateway();
+            var previous = new RdpChannelSession(new RdpChannel { Id = "shared" }, gateway);
+            var current = new RdpChannelSession(new RdpChannel { Id = "shared" }, gateway);
+            var batch = new RunBatch();
+            var old = Register(batch, previous, "000000000001");
+            Check(previous.TryWriteCommand(old.CommandId, confirm =>
+                    ((IRdpChannelGateway)gateway).WriteCommand(new RdpCommand { Id = old.CommandId }, confirm)),
+                "The previous owner writes before the post-transport ordering fixture.");
+            gateway.Events.Clear();
+
+            gateway.ThrowAt = failure;
+            var next = Register(batch, current, "000000000002");
+            var sent = current.TryWriteCommand(next.CommandId, confirm =>
+                    ((IRdpChannelGateway)gateway).WriteCommand(new RdpCommand { Id = next.CommandId }, confirm),
+                out var transportWritten);
+            string[] expected = failure == SharedGateway.PostTransportFailure.Reset
+                ? [$"send:{next.CommandId}", $"callback:{next.CommandId}", $"reset:{next.CommandId}"]
+                : [$"send:{next.CommandId}", $"callback:{next.CommandId}", $"reset:{next.CommandId}",
+                    $"configure:{next.CommandId}"];
+            Check(!sent && transportWritten && gateway.Events.SequenceEqual(expected) &&
+                gateway.Confirmations == 2 && gateway.Writes.SequenceEqual([old.CommandId, next.CommandId]) &&
+                gateway.ConfiguredCommandId == (failure == SharedGateway.PostTransportFailure.Configure
+                    ? next.CommandId : old.CommandId),
+                $"The transport callback precedes {failure} and still preserves the confirmed write.");
+
+            var resets = gateway.Resets.Count;
+            Check(!previous.ResetStatusIfOwned(old.CommandId) && gateway.Resets.Count == resets,
+                "A failed post-transport handoff cannot let the retired owner reset the replacement.");
+            gateway.ThrowAt = SharedGateway.PostTransportFailure.None;
+            Check(current.ResetStatusIfOwned(next.CommandId),
+                "Ownership is recorded even when reset or task configuration throws after transport confirmation.");
+            current.ReleaseGatewayOwnership(next.CommandId);
+        }
+    }
+
+    private static void CheckOwnershipConcurrency()
+    {
+        var gateway = new SharedGateway();
+        var first = new RdpChannelSession(new RdpChannel { Id = "first" }, gateway);
+        var second = new RdpChannelSession(new RdpChannel { Id = "second" }, gateway);
+        var start = new ManualResetEventSlim(false);
+        var failures = 0;
+        Task[] workers =
+        [
+            Task.Run(() =>
+            {
+                start.Wait();
+                for (var i = 0; i < 100; i++)
+                {
+                    try
+                    {
+                        var id = $"first-{i}";
+                        first.TryWriteCommand(id, confirm => gateway.WriteCommand(new RdpCommand { Id = id }, confirm));
+                        first.ResetStatusIfOwned(id);
+                        first.ReleaseGatewayOwnership(id);
+                    }
+                    catch { Interlocked.Increment(ref failures); }
+                }
+            }),
+            Task.Run(() =>
+            {
+                start.Wait();
+                for (var i = 0; i < 100; i++)
+                {
+                    try
+                    {
+                        var id = $"second-{i}";
+                        second.TryWriteCommand(id, confirm => gateway.WriteCommand(new RdpCommand { Id = id }, confirm));
+                        second.ResetStatusIfOwned(id);
+                        second.ReleaseGatewayOwnership(id);
+                    }
+                    catch { Interlocked.Increment(ref failures); }
+                }
+            }),
+            Task.Run(() =>
+            {
+                start.Wait();
+                for (var i = 0; i < 200; i++)
+                {
+                    try
+                    {
+                        first.ResetStatusIfOwned("missing");
+                        second.ResetStatusIfOwned("missing");
+                    }
+                    catch { Interlocked.Increment(ref failures); }
+                }
+            })
+        ];
+        start.Set();
+        var completed = Task.WaitAll(workers, TimeSpan.FromSeconds(10));
+        start.Dispose();
+        Check(completed && Volatile.Read(ref failures) == 0 && gateway.Writes.Count == 200,
+            "Concurrent write, reset and release calls complete without deadlock.");
+        Check(!first.ResetStatusIfOwned("first-99") && !second.ResetStatusIfOwned("second-99"),
+            "Concurrent ownership operations leave no stale owner after release.");
+    }
+
+    private static void CheckStaleLogBounds()
+    {
+        var gateway = new SharedGateway();
+        var session = new RdpChannelSession(new RdpChannel { Id = "logs" }, gateway);
+        var batch = new RunBatch();
+        var id = Register(batch, session, "current-log");
+        session.Begin(id.CommandId, 2, DateTimeOffset.UtcNow);
+        var first = new RdpLiveLog { CommandId = id.CommandId, Seq = 1, Message = "first" };
+        gateway.Batches.Enqueue((10, [first]));
+        var start = session.ReadPollSnapshot(id.CommandId, session.LiveLogByteOffset, PollFailed);
+        session.ApplyLiveLogs(id.CommandId, start.Offset, start.Logs);
+        var old = new RdpLiveLog { CommandId = "old-log", Seq = long.MaxValue, Message = "old" };
+        var duplicate = new RdpLiveLog { CommandId = id.CommandId, Seq = 1, Message = "duplicate" };
+        gateway.Batches.Enqueue((4, [old, duplicate]));
+        var stale = session.ReadPollSnapshot(id.CommandId, session.LiveLogByteOffset, PollFailed);
+        session.ApplyLiveLogs(id.CommandId, stale.Offset, stale.Logs);
+        Check(stale.LogsRead && stale.Offset == 4 && session.LiveLogByteOffset == 10 &&
+            session.ExternalLogs.SequenceEqual([first]),
+            "A stale offset cannot rewind the committed cursor or accept old and duplicate rows.");
+
+        var next = new RdpLiveLog { CommandId = id.CommandId, Seq = 2, Message = "second" };
+        gateway.Batches.Enqueue((20, [old, next]));
+        var mixed = session.ReadPollSnapshot(id.CommandId, session.LiveLogByteOffset, PollFailed);
+        session.ApplyLiveLogs(id.CommandId, mixed.Offset, mixed.Logs);
+        Check(mixed.LogsRead && mixed.Offset == 20 && session.LiveLogByteOffset == 20 &&
+            session.ExternalLogs.SequenceEqual([first, next]),
+            "A foreign max sequence row cannot block the next valid row or exceed the offset bounds.");
+
+        static void PollFailed(string operation, Exception error) => throw new InvalidOperationException(operation, error);
+    }
+
+    private static void CheckReleaseFailure()
+    {
+        var gateway = new SharedGateway { ThrowOnRelease = true };
+        var session = new RdpChannelSession(new RdpChannel { Id = "release" }, gateway);
+        var batch = new RunBatch();
+        var id = Register(batch, session, "release-failure");
+        Check(session.TryWriteCommand(id.CommandId, () => gateway.WriteCommand(new RdpCommand { Id = id.CommandId })) &&
+            gateway.Writes.SequenceEqual([id.CommandId]),
+            "The release-failure fixture writes its command once.");
+        session.Begin(id.CommandId, 1, DateTimeOffset.UtcNow);
+        Check(batch.TryComplete(session, Failure) && !batch.TryComplete(session, Failure) &&
+            session.CompletionReported && !session.HasCommand && batch.PendingCount == 0 &&
+            batch.Results.SequenceEqual([Failure]) && gateway.Releases.SequenceEqual([id.CommandId]) &&
+            gateway.Writes.Count == 1,
+            "A release exception cannot repeat settlement, completion or command release.");
     }
 
     private static void CheckInterleavedChannels()

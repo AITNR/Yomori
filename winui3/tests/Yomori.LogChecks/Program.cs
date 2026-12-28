@@ -42,7 +42,7 @@ var tests = new (string Name, Action Run)[]
     ("Agent capability placeholder and takeover", TestAgentCapabilities),
     ("Agent session replacement, pending replies and diagnostic redaction",
         () => TestAgentSessionReplacement(failureLogs.Path).GetAwaiter().GetResult()),
-    ("Model-confirmed screenshot requests keep their live command and connection",
+    ("Rule error screenshots keep their live command and connection",
         () => TestModelLogErrorCapture().GetAwaiter().GetResult()),
     ("Legacy MAS tasks keep ordinary protocol and relative mouse",
         TestLegacyMasProtocolCompatibility),
@@ -53,6 +53,8 @@ var tests = new (string Name, Action Run)[]
     ("Agent listener startup isolates credential and log callback faults", () => TestAgentManagerStartup(failureLogs.Path)),
     ("Agent gateway continues processing after a statistics sink failure",
         () => TestAgentGatewaySinkFailure(failureLogs.Path).GetAwaiter().GetResult()),
+    ("Agent session gateway post-transport faults preserve callback and ownership",
+        () => AgentSessionGatewayFaultOrderingChecks.CheckAsync(failureLogs.Path).GetAwaiter().GetResult()),
     ("Agent statistics publication preserves partial results and earlier artifacts", () => TestAgentStatsArtifacts(failureLogs.Path)),
     ("Statistics refresh correlates bridge retries, fallback and malformed history", () => TestStatsRefreshDiagnostics(failureLogs.Path)),
     ("Agent screenshot validation and atomic publication", () => TestAgentShotArtifacts(failureLogs.Path)),
@@ -80,6 +82,7 @@ var tests = new (string Name, Action Run)[]
     ("Extension manifests enforce host compatibility, capabilities and built-in IDs", ExtensionManifestChecks.CheckContract),
     ("Extension resources reject unsafe paths and reparse points", ExtensionManifestChecks.CheckPaths),
     ("Extension package validation preserves the last confirmed snapshot", ExtensionManifestChecks.CheckUpdates),
+    ("Raw external log archives preserve byte ranges and reject sequence gaps", RawLogArchiveChecks.Check),
     ("Test-only descriptor and projection, tick and reset failure recovery", TestFixtureAdapter),
     ("External log content probe respects line 32, binding and raw view", () => TestExternalLogProbe(failedCatalog)),
     ("All adapter streams match legacy projections across ticks and resets", () => TestAdapterReplay(failedCatalog)),
@@ -87,6 +90,9 @@ var tests = new (string Name, Action Run)[]
     ("BetterGI clock boundaries, explicit reset and stream isolation", TestBetterGILifecycle),
     ("Local tail and agent projection retain their distinct entry hints", TestAdapterEntryPoints),
     ("External log screenshot timing and incremental boundary", TestExternalLogErrorScreenshot),
+    ("Rule-owned failures and warnings bypass model rewriting", TaskLogPanelRuleChecks.Check),
+    ("Model summaries and history fallback keep rule capture boundaries", TestExternalLogModelSummaryFallback),
+    ("Final queue drain clears pending and completed capture state", TestExternalLogFinalQueueDrain),
     ("ExternalLogTail incremental, rotation, partial lines and encoding", TestExternalLogTail),
     ("ExternalLogTail large backlog drains in order across polls", TestExternalLogTailLargeBacklog),
     ("ExternalLogTail oversized lines and bytewise UTF-16/UTF-32", TestExternalLogTailOversizeAndUtf16Utf32),
@@ -609,6 +615,15 @@ static void TestExternalLogFilter()
 
 static void TestExternalLogErrorScreenshot()
 {
+    static void AssertNoCaptureState(ExternalLogTail current, IEnumerable<ExternalLogLine> rows, string message)
+    {
+        var settled = rows.ToArray();
+        Assert(current.RawErrorCaptureId.Length == 0 &&
+            settled.All(line => !line.CanCaptureError && line.ErrorCaptureId.Length == 0) &&
+            settled.All(line => line.CanCaptureError == (line.ErrorCaptureId.Length != 0)),
+            message);
+    }
+
     long? previous = null;
     foreach (var second in new[] { 0, 5, 10, 16 })
     {
@@ -628,16 +643,31 @@ static void TestExternalLogErrorScreenshot()
             File.AppendAllText(path, "[ERROR] 历史续行\n");
             var lines = tail.Poll(null);
             if (!followTail) { Assert(lines.Any(line => line.Text.Contains("历史错误")), "history remains visible"); }
-            Assert(tail.RawErrorCaptureId.Length == 0 && lines.All(line => !line.CanCaptureError),
-                "old bytes and old half-line are ineligible");
+            Assert(tail.RawErrorCaptureId.Length == 0 && lines.All(line =>
+                    !line.CanCaptureError && line.ErrorCaptureId.Length == 0),
+                "old bytes and old half-line are ineligible and carry no rule capture id");
             File.AppendAllText(path, "[INFO] 本轮半行");
-            Assert(tail.Poll(null).All(line => !line.CanCaptureError), "incomplete new line is held");
+            var incompleteRows = tail.Poll(null);
+            Assert(incompleteRows.Count == 0 && tail.RawErrorCaptureId.Length == 0,
+                "incomplete new line is held without capture eligibility");
             File.AppendAllText(path, "\n");
-            Assert(tail.Poll(null).Any(line => line.CanCaptureError && line.AnalysisErrors.Count == 0),
-                "new complete row is eligible independently of log level, but carries no error before analysis");
+            var infoRows = tail.Poll(null);
+            Assert(tail.RawErrorCaptureId.Length == 0 &&
+                infoRows.Any(line => line.Text.Contains("本轮半行", StringComparison.Ordinal)) &&
+                infoRows.All(line => !line.CanCaptureError && line.ErrorCaptureId.Length == 0),
+                "a complete INFO row is visible but the raw rule does not capture it");
             File.AppendAllText(path, "[INFO] talk about ERROR\n");
-            tail.Poll(null);
+            var ordinaryRows = tail.Poll(null);
             Equal(string.Empty, tail.RawErrorCaptureId, "a severity word in ordinary text is not an error header");
+            Assert(ordinaryRows.Any(line => line.Text.Contains("talk about ERROR", StringComparison.Ordinal)) &&
+                ordinaryRows.All(line => !line.CanCaptureError && line.ErrorCaptureId.Length == 0),
+                "ordinary text does not inherit screenshot eligibility");
+            File.AppendAllText(path, "[ERROR] 本轮错误\n");
+            var errorRows = tail.Poll(null);
+            var rawError = errorRows.Single(line => line.Text.Contains("本轮错误", StringComparison.Ordinal));
+            Assert(tail.RawErrorCaptureId.Length == 12 && rawError.CanCaptureError &&
+                rawError.ErrorCaptureId == tail.RawErrorCaptureId,
+                "a fresh rule error supplies the mandatory screenshot identifier");
             File.WriteAllText(path, "[ERR] 轮转\n");
             var rotated = tail.Poll(null);
             Assert(tail.RawErrorCaptureId.Length == 12 && rotated.Any(line => line.CanCaptureError &&
@@ -645,20 +675,185 @@ static void TestExternalLogErrorScreenshot()
             File.AppendAllText(path, "[ERROR] 收尾");
             var final = tail.Drain(null);
             Assert(final.Any(line => line.Text.Contains("收尾")), "final drain emits an incomplete line");
-            Assert(tail.RawErrorCaptureId.Length == 0 && final.All(line => !line.CanCaptureError), "final drain is ineligible");
+            AssertNoCaptureState(tail, final,
+                "final drain clears the raw capture id and every row capture flag and identifier together");
         }
 
         File.WriteAllText(path, "[ERROR] 历史错误\n");
         using var modelTail = new ExternalLogTail(path, null, ExternalLogEncodings.Utf8, followTail: false,
             trackCaptureBaseline: true, captureModelErrors: true);
+        File.AppendAllText(path, "[WARN] 本轮普通行\n");
+        var ordinaryModelRows = modelTail.Poll(null);
+        Assert(modelTail.RawErrorCaptureId.Length == 0 && ordinaryModelRows.All(line =>
+                !line.CanCaptureError && line.ErrorCaptureId.Length == 0),
+            "legacy captureModelErrors mode does not make ordinary rows eligible");
         File.AppendAllText(path, "[ERROR] 本轮错误\n");
         var modelRows = modelTail.Poll(null);
-        Assert(modelTail.RawErrorCaptureId.Length == 0 && modelRows.All(line => line.ErrorCaptureId.Length == 0),
-            "model mode never starts raw error capture");
-        Assert(modelRows.Single(line => line.CanCaptureError).Text.Contains("本轮错误", StringComparison.Ordinal),
-            "model mode retains capture eligibility only for the fresh error");
+        var modelError = modelRows.Single(line => line.Text.Contains("本轮错误", StringComparison.Ordinal));
+        Assert(modelTail.RawErrorCaptureId.Length == 12 && modelError.CanCaptureError &&
+            modelError.ErrorCaptureId == modelTail.RawErrorCaptureId,
+            "legacy captureModelErrors mode still uses the raw rule and its capture id");
     }
     finally { File.Delete(path); }
+}
+
+static void TestExternalLogModelSummaryFallback()
+{
+    var panel = new TaskLogPanel(_ => Task.FromResult<int?>(5));
+    var modelPlain = panel.Prepare(new ExternalLogLine
+    {
+        Text = "[WARN] 连接超时",
+        Raw = "[WARN] 连接超时",
+        Level = ExternalLogLevel.Warn,
+    }, "model-summary").GetAwaiter().GetResult();
+    Assert(modelPlain.Text == "⚠ 连接超时" && modelPlain.AnalysisComplete &&
+        !modelPlain.CanCaptureError && modelPlain.ErrorCaptureId.Length == 0,
+        "a model summary cannot mint a screenshot token on an ordinary row");
+
+    var modelRule = panel.Prepare(new ExternalLogLine
+    {
+        Text = "[ERROR] 连接超时",
+        Raw = "[ERROR] 连接超时",
+        Level = ExternalLogLevel.Error,
+        CanCaptureError = true,
+        ErrorCaptureId = "rule-1234567",
+    }, "model-rule").GetAwaiter().GetResult();
+    Assert(modelRule.Text == "⚠ 连接超时" && modelRule.AnalysisComplete &&
+        modelRule.CanCaptureError && modelRule.ErrorCaptureId == "rule-1234567",
+        "a model summary preserves only the existing rule screenshot identity");
+
+    var original = new ExternalLogLine
+    {
+        Text = "规则行",
+        NodeText = "规则归档",
+        Raw = "[ERROR] 规则错误",
+        Level = ExternalLogLevel.Error,
+        CanCaptureError = true,
+        ErrorCaptureId = "rule-1234567",
+    };
+    var summary = new ExternalLogLine
+    {
+        Text = "模型摘要",
+        NodeText = "历史归档",
+        Raw = original.Raw,
+        Level = original.Level,
+        AnalysisErrors = [new AnalyzedTaskError("模型确认异常", "12:00:00")],
+        AnalysisComplete = true,
+    };
+    var queue = new TaskLogQueue<ExternalLogLine>();
+    queue.Add("summary", original, Task.FromResult(summary), "model-summary");
+    ExternalLogLine? emitted = null;
+    queue.Drain((_, line) => { emitted = line; });
+    Assert(emitted is not null && emitted.Text == summary.Text && emitted.ArchiveText == summary.ArchiveText &&
+        emitted.AnalysisErrors.Count == 1 && emitted.AnalysisComplete &&
+        !emitted.CanCaptureError && emitted.ErrorCaptureId.Length == 0,
+        "model summaries and historical archive text stay visible without setting a screenshot token");
+
+    var stale = new ExternalLogLine
+    {
+        Text = "过时模型摘要",
+        NodeText = "过时归档",
+        Raw = original.Raw,
+        Level = original.Level,
+        AnalysisModelIdentity = "old-model",
+        AnalysisModelGeneration = 1,
+        AnalysisComplete = true,
+        CanCaptureError = false,
+    };
+    var staleQueue = new TaskLogQueue<ExternalLogLine>();
+    staleQueue.Add("stale", original, Task.FromResult(stale), "stale-model");
+    emitted = null;
+    staleQueue.Drain((_, line) => { emitted = line; });
+    Assert(ReferenceEquals(original, emitted) && emitted!.CanCaptureError &&
+        emitted.ErrorCaptureId == original.ErrorCaptureId,
+        "a stale model result falls back to the rule row without changing its capture identity");
+
+    var failedQueue = new TaskLogQueue<ExternalLogLine>();
+    failedQueue.Add("failed", original,
+        Task.FromException<ExternalLogLine>(new InvalidOperationException("model failed")), "failed-model");
+    emitted = null;
+    failedQueue.Drain((_, line) => { emitted = line; });
+    Assert(ReferenceEquals(original, emitted) && emitted!.ArchiveText == original.ArchiveText &&
+        emitted.CanCaptureError == original.CanCaptureError && emitted.ErrorCaptureId == original.ErrorCaptureId,
+        "a failed model call falls back to the rule row without minting a screenshot token");
+}
+
+static void TestExternalLogFinalQueueDrain()
+{
+    var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var release = new TaskCompletionSource<int?>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var panel = new TaskLogPanel(_ =>
+    {
+        started.TrySetResult();
+        return release.Task;
+    });
+    var pendingOriginal = new ExternalLogLine
+    {
+        Text = "规则错误待分类",
+        NodeText = "规则错误归档",
+        Raw = "[ERROR] 规则错误待分类",
+        Level = ExternalLogLevel.Error,
+        CanCaptureError = true,
+        ErrorCaptureId = "pending-1234",
+    };
+    var pending = panel.Prepare(pendingOriginal, "pending-final");
+    started.Task.GetAwaiter().GetResult();
+    Assert(!pending.IsCompleted, "the real panel classifier is still pending before the final drain");
+
+    var completedOriginal = new ExternalLogLine
+    {
+        Text = "已完成模型原始行",
+        NodeText = "已完成模型原始归档",
+        Raw = "[ERROR] 已完成模型错误",
+        Level = ExternalLogLevel.Error,
+        CanCaptureError = true,
+        ErrorCaptureId = "completed-original-1234",
+    };
+    var completed = new ExternalLogLine
+    {
+        Text = "已完成模型摘要",
+        NodeText = "已完成模型归档",
+        Raw = completedOriginal.Raw,
+        Level = completedOriginal.Level,
+        AnalysisErrors = [new AnalyzedTaskError("模型确认异常", "12:00:01")],
+        AnalysisComplete = true,
+        CanCaptureError = true,
+        ErrorCaptureId = "completed-result-1234",
+    };
+    var direct = new ExternalLogLine
+    {
+        Text = "普通直接行",
+        NodeText = "普通直接归档",
+        Raw = "[ERROR] 直接错误",
+        Level = ExternalLogLevel.Error,
+        CanCaptureError = true,
+        ErrorCaptureId = "direct-123456",
+    };
+    var analyzePanel = new TaskLogQueue<ExternalLogLine>();
+    analyzePanel.Add("pending", pendingOriginal, pending, "pending-model");
+    analyzePanel.Add("completed", completedOriginal, Task.FromResult(completed), "completed-model");
+    analyzePanel.Add("direct", direct, Task.FromResult(direct), "direct-line");
+
+    var waiting = new List<ExternalLogLine>();
+    analyzePanel.Drain((_, line) => waiting.Add(line));
+    Assert(waiting.Count == 0 && !pending.IsCompleted,
+        "the unfinished classification holds all later rows in the analyze panel queue");
+
+    var settled = new List<ExternalLogLine>();
+    analyzePanel.Drain((_, line) => settled.Add(line), final: true);
+    Assert(settled.Count == 3 && !pending.IsCompleted,
+        "final drain emits fallback, completed model and direct rows without waiting for analysis");
+    Assert(settled[0].Text == pendingOriginal.Text && settled[0].ArchiveText == pendingOriginal.ArchiveText &&
+        settled[1].Text == completed.Text && settled[1].ArchiveText == completed.ArchiveText &&
+        settled[1].AnalysisErrors.Count == 1 &&
+        settled[2].Text == direct.Text && settled[2].ArchiveText == direct.ArchiveText,
+        "final drain preserves pending raw text, completed model summaries and direct archive text");
+    Assert(settled.All(line => !line.CanCaptureError && line.ErrorCaptureId.Length == 0 &&
+            line.CanCaptureError == (line.ErrorCaptureId.Length != 0)),
+        "every final output clears CanCaptureError and ErrorCaptureId so late rows cannot request screenshots");
+
+    release.TrySetResult(null);
+    pending.GetAwaiter().GetResult();
 }
 
 static void TestExternalLogTail()
@@ -1582,7 +1777,8 @@ static void TestAdapterEntryPoints()
             else Same($"{entry} remote keeps original", input[0], row.Message);
         }
         Assert(remote.All(row => row.Id == "fixture-command" && row.TaskName == task.DisplayName &&
-            row.CaptureTail == 0 && row.AnalysisErrors.Count == 0), "projection retains routing without new capture events");
+            row.CaptureTail == 0 && row.RawCaptureId.Length == 0 && row.AnalysisErrors.Count == 0),
+            "projection retains routing without minting capture events");
 
         task.LaunchPresetId = preset;
         remote = Replay();
@@ -2386,6 +2582,7 @@ static async Task TestAgentSessionReplacement(string logDirectory)
 static async Task TestModelLogErrorCapture()
 {
     const string account = "synthetic-agent-account";
+    const string legacyCommandId = "abc123def500";
     const string commandId = "abc123def501";
     const string taskName = "synthetic task";
     using var temp = new TempDirectory();
@@ -2396,68 +2593,180 @@ static async Task TestModelLogErrorCapture()
     File.WriteAllText(keyPath, key);
     using var server = new AgentSessionServer(0, account, keyPath, _ => { });
     server.Start();
-    using var gateway = new AgentSessionGateway(server, "loopback", server.BoundPort);
+    var projector = new AgentLogProjector(baseDirectory: temp.Path);
+    using var gateway = new AgentSessionGateway(server, "loopback", server.BoundPort, logProjector: projector);
+
+    var task = new TaskConfig
+    {
+        Name = taskName,
+        ScriptPath = Path.Combine(temp.Path, "fixture.exe"),
+        ExternalLogPath = Path.Combine(temp.Path, "fixture.log"),
+        ExternalLogPattern = "*.log",
+        ExternalLogEncoding = ExternalLogEncodings.Utf8,
+        ExternalLogView = ExternalLogViews.Panel,
+    };
 
     using var olderAgent = new TcpClient();
-    var (olderReader, _) = await ConnectAgentAsync(olderAgent, server.BoundPort, account, key, 12344, token);
+    var (olderReader, olderWriter) = await ConnectAgentAsync(olderAgent, server.BoundPort, account, key, 12344, token);
+    var legacyCommand = new RdpCommand
+    {
+        Id = legacyCommandId,
+        EnableLogErrorScreenshot = true,
+        EnableModelLogErrorScreenshot = false,
+        Tasks = [task],
+    };
     Assert(await olderReader.ReadFrameAsync(token) is HelloOkFrame, "the older agent authenticated");
     while (!server.IsOnline) await Task.Delay(10, token);
     Assert(!server.SupportsModelLogErrorCapture, "the older agent lacks model-only screenshot support");
+    Assert(gateway.WriteCommand(legacyCommand), "the legacy fallback command was sent to the same older agent");
+    var legacyFrame = await olderReader.ReadFrameAsync(token) as CommandFrame;
+    Assert(legacyFrame is { Id: legacyCommandId, EnableLogErrorScreenshot: true, EnableModelLogErrorScreenshot: false } &&
+           legacyFrame.Tasks.Count == 1 && legacyFrame.Tasks[0].DisplayName == task.DisplayName,
+        "the older agent receives raw rule screenshots enabled and model-only screenshots disabled");
+
+    long legacyOffset = 0;
+    olderWriter.Write(new LogFrame
+    {
+        Id = legacyCommandId, Seq = 1, TaskName = task.DisplayName,
+        Message = "[ERROR] legacy rule failure", Level = "error", CaptureTail = 7,
+    });
+    RdpLiveLog? legacyLog = null;
+    while (legacyLog is null)
+    {
+        gateway.TryReadLiveLogs(legacyCommandId, ref legacyOffset, out var legacyLogs);
+        if (legacyLogs.Count != 0) legacyLog = legacyLogs[0];
+        else await Task.Delay(10, token);
+    }
+    olderWriter.Write(new PingFrame { T = 10 });
+    Assert(await olderReader.ReadFrameAsync(token) is PingFrame { Type: AgentMessageTypes.Pong, T: 10 },
+        "the older agent does not receive a controller CaptureLogErrorFrame");
+    Assert(legacyLog is not null && legacyLog.RawCaptureId.Length == 0,
+        "the legacy fallback does not mint a controller-side screenshot identifier");
 
     using var agent = new TcpClient();
     var (reader, writer) = await ConnectAgentAsync(agent, server.BoundPort, account, key, 12345, token, agentVersion: "3.2.10");
     Assert(await reader.ReadFrameAsync(token) is HelloOkFrame, "the supported agent authenticated");
     while (!server.SupportsModelLogErrorCapture) await Task.Delay(10, token);
-    Assert(gateway.WriteCommand(new RdpCommand { Id = commandId, EnableModelLogErrorScreenshot = true }), "the command was sent");
+    var command = new RdpCommand
+    {
+        Id = commandId,
+        EnableModelLogErrorScreenshot = true,
+        Tasks = [task],
+    };
+    Assert(gateway.WriteCommand(command), "the command was sent");
     Assert(await reader.ReadFrameAsync(token) is CommandFrame
         { Id: commandId, EnableModelLogErrorScreenshot: true, EnableLogErrorScreenshot: false },
-        "the wire command authorizes model screenshots without enabling raw captures");
+        "the wire command keeps the legacy model flag without enabling raw captures");
 
     long offset = 0;
-    writer.Write(new LogFrame { Id = commandId, Seq = 1, TaskName = taskName, Message = "synthetic error", Level = "error", CaptureTail = 7 });
-    var live = await ReadLogAsync();
-    Equal(7UL, live.CaptureTail, "the fresh error carries the agent's capture token");
-    Assert(gateway.TryCaptureModelLogError(commandId, live) is null, "a raw error alone cannot request model capture");
+    var pending = new List<RdpLiveLog>();
+    writer.Write(new LogFrame
+    {
+        Id = commandId, Seq = 1, TaskName = task.DisplayName,
+        Message = "[INFO] synthetic normal", Level = "info", CaptureTail = 7,
+    });
+    var ordinary = await NextLiveLogAsync();
+    await AssertNoCaptureAsync(11);
+    Assert(ordinary.CaptureTail == 0 && ordinary.RawCaptureId.Length == 0 &&
+        ordinary.Message.Contains("synthetic normal", StringComparison.Ordinal),
+        "a non-rule row is projected without a screenshot token");
+    ordinary.AnalysisErrors = [new AnalyzedTaskError("model summary", "12:00:00")];
+    Assert(gateway.TryCaptureModelLogError(commandId, ordinary) is null &&
+        ordinary.CaptureTail == 0 && ordinary.RawCaptureId.Length == 0,
+        "model analysis cannot attach a screenshot token to a non-rule row");
 
-    // Supply the structured result at the boundary after projection, without using a GPU in this test.
-    live.AnalysisErrors = [new AnalyzedTaskError("confirmed error", "12:34:56")];
-    var captureId = gateway.TryCaptureModelLogError(commandId, live);
-    Assert(captureId is { Length: 12 }, "the confirmed live error received a screenshot identifier");
-    Assert(await reader.ReadFrameAsync(token) is CaptureLogErrorFrame capture && capture.Id == commandId &&
-        capture.TaskName == taskName && capture.TailToken == 7 && capture.CaptureId == captureId,
-        "the agent receives the original command, task and capture token");
-    Assert(gateway.TryCaptureModelLogError(commandId, live) is null, "the same row cannot send a second request");
+    writer.Write(new LogFrame
+    {
+        Id = commandId, Seq = 2, TaskName = task.DisplayName,
+        Message = "[ERROR] synthetic rule failure", Level = "error", CaptureTail = 7,
+    });
+    var capture = await reader.ReadFrameAsync(token) as CaptureLogErrorFrame
+        ?? throw new InvalidOperationException("the rule error did not request a screenshot");
+    Assert(capture.Id == commandId && capture.TaskName == taskName &&
+        capture.TailToken == 7 && capture.CaptureId.Length == 12 && capture.CaptureId.All(Uri.IsHexDigit),
+        "the raw rule error requests a screenshot with the original command and capture token");
+    var rule = await NextLiveLogAsync();
+    Assert(rule.CaptureTail == 0 && rule.RawCaptureId == capture.CaptureId &&
+        rule.Message.Contains("synthetic rule failure", StringComparison.Ordinal),
+        "projection preserves the rule capture id and clears the agent token");
+    rule.AnalysisErrors = [new AnalyzedTaskError("model-confirmed summary", "12:34:56")];
+    Assert(gateway.TryCaptureModelLogError(commandId, rule) is null &&
+        rule.CaptureTail == 0 && rule.RawCaptureId == capture.CaptureId,
+        "model analysis neither reuses nor replaces a rule screenshot token");
+
+    writer.Write(new LogFrame
+    {
+        Id = commandId, Seq = 2, TaskName = task.DisplayName,
+        Message = "[ERROR] synthetic rule failure", Level = "error", CaptureTail = 7,
+    });
+    writer.Write(new LogFrame
+    {
+        Id = commandId, Seq = 3, TaskName = task.DisplayName,
+        Message = "[ERROR] synthetic untracked failure", Level = "error", CaptureTail = 0,
+    });
+    var untracked = await NextLiveLogAsync();
+    await AssertNoCaptureAsync(12);
+    Assert(untracked.CaptureTail == 0 && untracked.RawCaptureId.Length == 0 &&
+        untracked.Message.Contains("synthetic untracked failure", StringComparison.Ordinal),
+        "an error without an agent tail token does not request a rule screenshot");
+    untracked.AnalysisErrors = [new AnalyzedTaskError("model-only failure", "12:35:00")];
+    Assert(gateway.TryCaptureModelLogError(commandId, untracked) is null &&
+        untracked.CaptureTail == 0 && untracked.RawCaptureId.Length == 0,
+        "model analysis cannot set a screenshot token without a rule capture");
 
     writer.Write(new StatusFrame { Id = commandId, Phase = "done" });
     while (gateway.TryReadStatus()?.Phase != "done") await Task.Delay(10, token);
-    writer.Write(new LogFrame { Id = commandId, Seq = 2, TaskName = taskName, Message = "late result", CaptureTail = 7 });
-    var final = await ReadLogAsync();
-    final.AnalysisErrors = live.AnalysisErrors;
-    Assert(gateway.TryCaptureModelLogError(commandId, final) is null, "a result delivered in the terminal drain only archives");
-    writer.Write(new PingFrame { T = 18 });
-    Assert(await reader.ReadFrameAsync(token) is PingFrame { Type: AgentMessageTypes.Pong, T: 18 },
-        "duplicate and terminal results did not reach the agent");
+    writer.Write(new LogFrame
+    {
+        Id = commandId, Seq = 4, TaskName = task.DisplayName,
+        Message = "[ERROR] late rule failure", Level = "error", CaptureTail = 7,
+    });
+    var late = await NextLiveLogAsync();
+    await AssertNoCaptureAsync(13);
+    Assert(late.CaptureTail == 0 && late.RawCaptureId.Length == 0,
+        "a rule error in the terminal drain is archived without requesting a screenshot");
+    late.AnalysisErrors = [new AnalyzedTaskError("late model summary", "12:36:00")];
+    Assert(gateway.TryCaptureModelLogError(commandId, late) is null &&
+        late.CaptureTail == 0 && late.RawCaptureId.Length == 0,
+        "a model result delivered in the terminal drain cannot set a screenshot token");
 
     using var replacement = new TcpClient();
     var (replacementReader, replacementWriter) = await ConnectAgentAsync(replacement, server.BoundPort, account, key, 12346,
         token, agentVersion: "3.2.10");
     Assert(await replacementReader.ReadFrameAsync(token) is HelloOkFrame, "the replacement agent authenticated");
-    while (server.CurrentGeneration is null || server.IsCurrentGeneration(live.CaptureConnectionGeneration))
+    while (server.CurrentGeneration is null || server.IsCurrentGeneration(rule.CaptureConnectionGeneration))
         await Task.Delay(10, token);
-    Assert(!server.SendLogErrorCapture(commandId, taskName, "abc123def502", live.CaptureTail, live.CaptureConnectionGeneration),
+    Assert(!server.SendLogErrorCapture(commandId, taskName, "abc123def502", 7, rule.CaptureConnectionGeneration),
         "a token from the old connection is rejected before sending to the replacement");
     replacementWriter.Write(new PingFrame { T = 19 });
     Assert(await replacementReader.ReadFrameAsync(token) is PingFrame { Type: AgentMessageTypes.Pong, T: 19 },
         "the stale request did not reach the replacement agent");
 
-    async Task<RdpLiveLog> ReadLogAsync()
+    async Task<RdpLiveLog> NextLiveLogAsync()
     {
         while (true)
         {
+            if (pending.Count > 0)
+            {
+                var next = pending[0];
+                pending.RemoveAt(0);
+                return next;
+            }
             gateway.TryReadLiveLogs(commandId, ref offset, out var logs);
-            if (logs.Count != 0) return logs.Single();
+            if (logs.Count != 0)
+            {
+                pending.AddRange(logs);
+                continue;
+            }
             await Task.Delay(10, token);
         }
+    }
+
+    async Task AssertNoCaptureAsync(long ping)
+    {
+        writer.Write(new PingFrame { T = ping });
+        Assert(await reader.ReadFrameAsync(token) is PingFrame { Type: AgentMessageTypes.Pong, T: ping },
+            "no unexpected screenshot request was sent");
     }
 }
 

@@ -23,6 +23,7 @@
     <Compile Include="TaskLogModelChecks.cs" />
     <Compile Include="OneDragonInstallationChecks.cs" />
     <Compile Include="ScriptVersionChecks.cs" />
+    <Compile Include="ScriptCleanupChecks.cs" />
     <Compile Include="ScriptMcpChecks.cs" />
     <Compile Include="McpBrowseChecks.cs" />
     <Compile Include="McpConfigurationChecks.cs" />
@@ -107,10 +108,13 @@
     <Compile Include="..\..\src\Yomori.App\Services\IRdpChannelGateway.cs" Link="Production\Services\IRdpChannelGateway.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\RdpChannelSession.cs" Link="Production\Services\RdpChannelSession.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\RunBatch.cs;..\..\src\Yomori.App\Models\RunSummary.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\RunCoordinator.cs" Link="Production\Services\RunCoordinator.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\RunHostActions.cs" Link="Production\Services\RunHostActions.cs" />
+    <Compile Include="RunCoordinatorChecks.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\CommandLine.cs" Link="Production\Services\CommandLine.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ExternalLogFilter.cs" Link="Production\Services\ExternalLogFilter.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ExternalLogTail.cs" Link="Production\Services\ExternalLogTail.cs" />
-    <Compile Include="..\..\src\Yomori.App\Services\ExternalLogStore.cs;..\..\src\Yomori.App\Services\TaskLogFindings.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\ExternalLogStore.cs;..\..\src\Yomori.App\Services\RawLogArchive.cs;..\..\src\Yomori.App\Services\LogAnalysisIdentity.cs;..\..\src\Yomori.App\Services\TaskLogFindings.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\ExternalLogGrammar.cs;..\..\src\Yomori.App\Models\*LogAdapter.cs;..\..\src\Yomori.App\Models\ExternalLogProjector.cs;..\..\src\Yomori.App\Models\LogLabelMap.cs" />
     <Compile Include="..\..\src\Yomori.App\Modules\ScriptAdapters\Contracts\*.cs;..\..\src\Yomori.App\Modules\ScriptAdapters\BuiltInCatalog.cs;..\..\src\Yomori.App\Modules\ScriptAdapters\BuiltIns\**\*AdapterDescriptor.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\TaskTypeModels.cs" />
@@ -123,6 +127,16 @@
     <Compile Include="..\..\src\Yomori.App\Services\ProcessHelper.cs" Link="Production\Services\ProcessHelper.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\NativeMethods.cs" Link="Production\Services\NativeMethods.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\RuntimeStatsManager.cs" Link="Production\Services\RuntimeStatsManager.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\Scripting\ScriptTaskProcess.cs" Link="Production\Services\Scripting\ScriptTaskProcess.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\Scripting\ScriptLaunchService.cs" Link="Production\Services\Scripting\ScriptLaunchService.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\Scripting\ScriptMonitorPolicy.cs" Link="Production\Services\Scripting\ScriptMonitorPolicy.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\Scripting\ScriptMonitorProbe.cs" Link="Production\Services\Scripting\ScriptMonitorProbe.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\Scripting\ScriptLaunchConfirmation.cs" Link="Production\Services\Scripting\ScriptLaunchConfirmation.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\Scripting\ScriptSubtaskService.cs" Link="Production\Services\Scripting\ScriptSubtaskService.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\Scripting\ScriptTaskStepService.cs" Link="Production\Services\Scripting\ScriptTaskStepService.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\Scripting\ScriptTaskTimeout.cs" Link="Production\Services\Scripting\ScriptTaskTimeout.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\Scripting\ScriptTaskExitCleanup.cs" Link="Production\Services\Scripting\ScriptTaskExitCleanup.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\Scripting\ScriptManualStopVerification.cs" Link="Production\Services\Scripting\ScriptManualStopVerification.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ScriptRunner.cs" Link="Production\Services\ScriptRunner.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\GuiReplayErrorCapture.cs" Link="Production\Services\GuiReplayErrorCapture.cs" />
   </ItemGroup>

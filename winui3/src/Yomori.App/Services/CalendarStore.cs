@@ -133,12 +133,13 @@ public sealed class CalendarStore
         var claimedTokens = new HashSet<string>(data.Runs.Select(run => run.Token), StringComparer.Ordinal);
         foreach (var (request, candidate) in pending)
         {
+            // 日历 Token 是批次与命令回调的唯一归属，同令牌不能用于另一条占用记录。
+            if (!claimedTokens.Add(candidate.Token)) continue;
             if (allowHistoricalRepeat)
             {
                 var key = Key(candidate);
-                if (claimedKeys.Contains(key) || claimedTokens.Contains(candidate.Token)) continue;
+                if (claimedKeys.Contains(key)) continue;
                 claimedKeys.Add(key);
-                claimedTokens.Add(candidate.Token);
             }
             else if (IsOccupied(data.Runs, candidate))
             {
@@ -153,16 +154,40 @@ public sealed class CalendarStore
         return claimed;
     }
 
-    public void NoteBatch(string token, string batchId, string status, bool preserveDispatchFailure = false)
+    public bool NoteBatch(string token, string batchId, string status, bool preserveDispatchFailure = false)
     {
         using var held = AcquireLock();
         var data = Read();
-        var run = data.Runs.FirstOrDefault(item => string.Equals(item.Token, token, StringComparison.Ordinal))
-            ?? throw new InvalidDataException("未找到本轮的编排占用记录。");
-        if (preserveDispatchFailure && run.Status == "dispatch_failed") return;
-        run.BatchId = string.IsNullOrWhiteSpace(batchId) ? null : batchId.Trim();
-        run.Status = (status ?? string.Empty).Trim();
+        var matches = data.Runs.Where(item =>
+            string.Equals(item.Token, (token ?? string.Empty).Trim(), StringComparison.Ordinal)).ToList();
+        if (matches.Count == 0) throw new InvalidDataException("未找到本轮的编排占用记录。");
+        if (matches.Count > 1) throw new InvalidDataException("本轮的编排占用令牌不唯一；未写入批次关联。");
+
+        var run = matches[0];
+        var incomingBatch = string.IsNullOrWhiteSpace(batchId) ? null : batchId.Trim();
+        var boundBatch = string.IsNullOrWhiteSpace(run.BatchId) ? null : run.BatchId.Trim();
+        var nextStatus = (status ?? string.Empty).Trim();
+
+        // 首次非空批次绑定后，后续只接受同一批次；空批次或异批次回写视为旧回调。
+        if (boundBatch is not null &&
+            (incomingBatch is null || !string.Equals(boundBatch, incomingBatch, StringComparison.Ordinal)))
+            return false;
+        if (preserveDispatchFailure && run.Status == "dispatch_failed") return false;
+
+        var changed = false;
+        if (boundBatch is null && incomingBatch is not null)
+        {
+            run.BatchId = incomingBatch;
+            changed = true;
+        }
+        if (!string.Equals(run.Status, nextStatus, StringComparison.Ordinal))
+        {
+            run.Status = nextStatus;
+            changed = true;
+        }
+        if (!changed) return true;
         Write(data);
+        return true;
     }
 
     private static bool TryParseDay(string? day) =>
