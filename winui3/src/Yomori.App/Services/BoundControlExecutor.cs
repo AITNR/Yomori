@@ -189,7 +189,10 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
                 await next.WaitAsync(timeout.Token);
             }
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested && timeout.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && timeout.IsCancellationRequested)
+        {
+            FailureLog.Write("sky.camera-timeout", localOnly: true, level: FailureLog.Level.Warning);
+        }
         return false;
     }
     internal async Task ReleaseAsync(CancellationToken ct)
