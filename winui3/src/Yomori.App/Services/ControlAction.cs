@@ -2,7 +2,7 @@ using System.Text.Json.Nodes;
 
 namespace Yomori.Services;
 
-internal static class CameraFeedback
+internal static partial class CameraFeedback
 {
     internal static bool Consistent(byte[] before, byte[] after, int dx, int dy)
     {

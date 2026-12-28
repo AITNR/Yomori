@@ -426,7 +426,17 @@ impl Stream {
             } else {
                 executor::normalize(&c.command, k)
             };
-            items.push(json!({"id":id,"at":started,"cmd":body}));
+            let mut item = json!({"id":id,"at":started,"cmd":body});
+            // Private host envelope only. The normal pointer parser rounds coordinates;
+            // never let a fractional axis become an integer camera authorization.
+            if !self.probe
+                && k == "move"
+                && c.command["x"]["relative"].as_i64().is_some()
+                && c.command.get("y").is_none_or(|y| y["relative"].as_i64() == Some(0))
+            {
+                item["integer_pan"] = json!(true);
+            }
+            items.push(item);
             entries.push((id.to_owned(), k.to_owned()));
         }
         if items.is_empty() {
@@ -828,6 +838,24 @@ mod tests {
         let stop = json!({"batch_seq":9,"updates":[{"op":"ready","command_id":"a","command":{"type":"click"}},
             {"op":"ready","command_id":"b","command":{"type":"computer.hangup"}}]});
         assert_eq!(s.ingest(&stop, 110), Err(50));
+    }
+
+    #[test]
+    fn integer_pan_requires_original_relative_axes() {
+        for (x, y, ok) in [
+            (json!(120), json!(0), true),
+            (json!(240.4), json!(0), false),
+            (json!(120), json!(0.4), false),
+            (json!(-80), json!(1), false),
+        ] {
+            let mut worker = Stream::default();
+            let event = json!({"batch_seq":1,"updates":[{"op":"ready","command_id":"m",
+                "command":{"type":"move","x":{"relative":x},"y":{"relative":y}}}]});
+            let packet = worker.ingest(&event, 100).unwrap().unwrap();
+            let data = super::super::wire::unique(&packet).unwrap();
+            assert_eq!(data["items"][0].get("integer_pan").is_some(), ok);
+            assert_eq!(data["items"][0]["cmd"]["type"], "move");
+        }
     }
 
     #[test]

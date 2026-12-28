@@ -222,6 +222,87 @@ internal static class SkydiveChecks
         Require(!retiring.Fresh(11) && !retiring.Touch(11) && !progress.Current(listener.Token));
     }
 
+    private static void Camera()
+    {
+        static void Refuse(Action run)
+        {
+            try { run(); } catch (SkyRefusal) { return; }
+            throw new InvalidOperationException("Unexpected camera conversion");
+        }
+        static JsonObject Body(object value) => JsonSerializer.SerializeToNode(value)!.AsObject();
+        Require(SkyCamera.Bracketed(100, 101, 110) && !SkyCamera.Bracketed(0, 101, 110) &&
+            !SkyCamera.Bracketed(101, 101, 110) && !SkyCamera.Bracketed(100, 120, 110) && !SkyCamera.Bracketed(100, 101, 6000000));
+        var original = Body(new { type = "move", x = new { relative = 120 }, y = new { relative = 0 } });
+        var stream = new SkydiveCommands();
+        var marked = stream.ReadGroup(JsonSerializer.SerializeToUtf8Bytes(new { v = 1, group = 1, seq = 1,
+            items = new[] { new { id = "raw", at = 90, cmd = original, integer_pan = true } } }), 100, 1000);
+        var unmarked = stream.ReadGroup(JsonSerializer.SerializeToUtf8Bytes(new { v = 1, group = 2, seq = 2,
+            items = new[] { new { id = "rounded", at = 91, cmd = original } } }), 100, 1000);
+        marked.CameraUnverified = true;
+        Require(marked.Next.IntegerPan && !unmarked.Next.IntegerPan && !unmarked.CameraUnverified);
+        var group = new SkyCommandGroup(1, 0, [new("pan", original, 1)]);
+        var mapped = SkyCamera.Horizontal(group.Next.Body, group.Single, 0);
+        Require(mapped["type"]!.GetValue<string>() == "move_relative" && mapped["dx"]!.GetValue<int>() == 120 &&
+            mapped["dy"]!.GetValue<int>() == 0 && group.Next.Kind == "move" && group.Next.Id == "pan");
+        var left = Body(new { type = "move", x = new { relative = -80 } });
+        Require(SkyCamera.Horizontal(left, true, 0)["dx"]!.GetValue<int>() == -80);
+        Require(SkyCamera.Scale(-80, 125) == -100 && SkyCamera.Scale(160, 200) == 240 && SkyCamera.Scale(1, 10) == 0);
+        Refuse(() => SkyCamera.Scale(241, 10));
+        Refuse(() => SkyCamera.Scale(int.MinValue, 100));
+        Refuse(() => SkyCamera.Horizontal(original, true, 1));
+        var mixed = new SkyCommandGroup(2, 1, [new("a", original, 1), new("b", Body(new { type = "click" }), 1)]);
+        Refuse(() => SkyCamera.Horizontal(mixed.Next.Body, mixed.Single, 0));
+        foreach (var invalid in new object[] {
+            new { type = "move", x = 120, y = 0 }, new { type = "move", x = new { relative = 1 }, y = 0 },
+            new { type = "move", x = new { relative = 0 } }, new { type = "move", x = new { relative = false } },
+            new { type = "move", x = new { relative = 2.5 } }, new { type = "move", x = new { relative = 1, other = 0 } },
+            new { type = "move", x = new { relative = 1 }, y = new { relative = 2 } },
+            new { type = "move", x = new { relative = 1 }, ms = 1 }, new { type = "click", x = new { relative = 1 } }
+        }) Refuse(() => SkyCamera.Horizontal(Body(invalid), true, 0));
+        group.Succeed(100, 1000);
+        using var receipt = JsonDocument.Parse(group.TakeReceipt());
+        var results = receipt.RootElement.GetProperty("results");
+        Require(results.GetArrayLength() == 1 && results[0].GetProperty("id").GetString() == "pan");
+        try { group.TakeReceipt(); throw new InvalidOperationException("Repeated camera result"); }
+        catch (CodexFailure e) when (e.Issue == CodexIssue.Protocol) { Require(group.Complete); }
+
+        const int width = 1920;
+        byte[] texture = new byte[width * 16];
+        new Random(73).NextBytes(texture);
+        CameraSample Frame(long tick, int offset, long epoch = 1, string binding = "a", bool oneSide = false)
+        {
+            byte[] pixels = new byte[texture.Length];
+            for (int i = 0; i < pixels.Length; ++i)
+            {
+                int x = i % width;
+                int move = oneSide && x >= width / 2 ? 0 : offset;
+                pixels[i] = texture[i - x + (width + x + move) % width];
+            }
+            return new CameraSample(binding, epoch, tick, width, 1080, pixels);
+        }
+        var baseline = Frame(5, 0);
+        Require(CameraFeedback.Measure(baseline, Frame(6, 0)) == CameraMotion.Still);
+        Require(CameraFeedback.Measure(baseline, Frame(6, -72)) == CameraMotion.Left);
+        Require(CameraFeedback.Measure(baseline, Frame(6, 72, oneSide: true)) == CameraMotion.Unknown);
+        Require(CameraFeedback.Measure(baseline, Frame(6, 256)) == CameraMotion.Unknown);
+        var idle = Frame(6, 0);
+        for (int row = 0; row < 16; row++) Array.Clear(idle.Rows, row * width + 820, 260);
+        Require(CameraFeedback.Measure(baseline, idle) == CameraMotion.Still);
+        var proof = new CameraProof(baseline, 120, 10);
+        Require(proof.Observe(Frame(10, 72)) == null && proof.Observe(Frame(11, 0)) == null);
+        Require(proof.Observe(Frame(12, 72)) == null && proof.Observe(Frame(12, 72)) == null);
+        Require(proof.Observe(Frame(13, 72)) == true);
+        Require(new CameraProof(baseline, 1, 10).Observe(Frame(11, -72)) == false);
+        Require(new CameraProof(baseline, 1, 10).Observe(Frame(11, 72, 2)) == false);
+        Require(new CameraProof(baseline, 1, 10).Observe(Frame(11, 72, binding: "other")) == false);
+        Require(new CameraProof(baseline, 1, 10).Observe(null) == false);
+        for (int i = 0; i < texture.Length; ++i) texture[i] = (byte)((i % 16) * 15);
+        Require(CameraFeedback.Measure(Frame(1, 0), Frame(2, 72)) == CameraMotion.Unknown);
+        Array.Clear(texture);
+        Require(CameraFeedback.Measure(Frame(1, 0), Frame(2, 0)) == CameraMotion.Unknown);
+        Console.WriteLine("PASS Skydive horizontal camera: axes, gain, single receipt, bilateral motion, delayed frames and stale rejection");
+    }
+
     private static void Hybrid()
     {
         var policy = new InputPolicy("auto", 150, 80, true);
@@ -1006,6 +1087,7 @@ internal static class SkydiveChecks
         Commands();
         Pipeline();
         Hybrid();
+        Camera();
         AgentLifecycle();
         InputSelection();
         var engine = new SkydiveEngine("workspace", "sd-fast", "low");

@@ -49,7 +49,8 @@ struct Encoder {
     ComPtr<ID3D11VideoContext> blit;
     ComPtr<ID3D11VideoProcessorEnumerator> formats;
     ComPtr<ID3D11VideoProcessor> processor;
-    ComPtr<ID3D11Texture2D> input, probe;
+    ComPtr<ID3D11Texture2D> input, probe, camera;
+    LONGLONG cameraStamp{};
     ComPtr<ID3D11VideoProcessorInputView> source;
     ComPtr<IMFDXGIDeviceManager> manager;
     ComPtr<IMFActivate> activation;
@@ -279,6 +280,7 @@ struct Encoder {
 
 extern "C" __declspec(dllexport) HRESULT sky_encode_v3(Encoder** state, ID3D11Texture2D* texture, LONGLONG stamp,
     BYTE* dst, DWORD capacity, DWORD* size, UINT* width, UINT* height, UINT code, BYTE* luma, UINT* stage) noexcept try {
+    if (state && *state) (*state)->cameraStamp = 0;
     if (!stage) return E_POINTER;
     *stage = Arguments;
     if (!size || !width || !height) return E_POINTER;
@@ -292,8 +294,42 @@ extern "C" __declspec(dllexport) HRESULT sky_encode_v3(Encoder** state, ID3D11Te
     }
     *size = (*state)->encode(texture, stamp, dst, capacity, code, luma, *stage);
     *width = (*state)->width; *height = (*state)->height;
+    if (!code) (*state)->cameraStamp = stamp;
     *stage = 0;
     return S_OK;
+} catch (HRESULT hr) { return hr; } catch (...) { return E_FAIL; }
+
+// Same serialized encoder owner, immediately after successful encode. The shared
+// texture is never mapped. Only 16 green scanlines leave the private GPU copy.
+extern "C" __declspec(dllexport) HRESULT sky_camera_rows_v1(Encoder* state, LONGLONG stamp,
+    UINT width, UINT height, BYTE* dst, UINT capacity) noexcept try {
+    if (!state || !dst || stamp <= 0 || stamp != state->cameraStamp || width < 640 || width > 8192 ||
+        height < 360 || height > 8192) return E_INVALIDARG;
+    D3D11_TEXTURE2D_DESC desc{};
+    state->input->GetDesc(&desc);
+    const UINT columns = std::min(width, 1920u);
+    if (width != desc.Width || height != desc.Height || capacity != columns * 16) return E_INVALIDARG;
+    state->cameraStamp = 0;
+    if (!state->camera) {
+        desc.Height = 16;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        check(state->device->CreateTexture2D(&desc, nullptr, &state->camera));
+    }
+    for (UINT row = 0; row < 16; ++row) {
+        const UINT y = (148 + 50 * row) * height / 1080;
+        D3D11_BOX box{0, y, 0, width, y + 1, 1};
+        state->context->CopySubresourceRegion(state->camera.Get(), 0, 0, row, 0, state->input.Get(), 0, &box);
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    check(state->context->Map(state->camera.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+    for (UINT row = 0; row < 16; ++row) {
+        const auto pixels = static_cast<const BYTE*>(mapped.pData) + row * mapped.RowPitch;
+        for (UINT x = 0; x < columns; ++x)
+            dst[row * columns + x] = pixels[4 * (x * width / columns) + 1];
+    }
+    state->context->Unmap(state->camera.Get(), 0);
+    return state->device->GetDeviceRemovedReason();
 } catch (HRESULT hr) { return hr; } catch (...) { return E_FAIL; }
 
 extern "C" __declspec(dllexport) HRESULT sky_encode_v2(Encoder** state, ID3D11Texture2D* texture, LONGLONG stamp,

@@ -267,7 +267,8 @@ internal sealed class CodexSessionCoordinator
             Check();
             using var client = await CodexAppServerClient.StartAsync(ct);
             if (_slot.DesktopControl && (!HeaderOwns || !window.Monitor || !control.LocalConsole)) throw SkyReceipt.Invalid();
-            var bound = window.Controlled ? new BoundControlExecutor(_slot, policy!, Check) : null;
+            var bound = window.Controlled ? new BoundControlExecutor(_slot, policy!, Check,
+                HeaderOwns && control.LocalConsole && window.Scope == SkyScope.Window) : null;
             var drive = new SkydiveLive.Drive(_slot, input, task, control, Observe, Execute, bound, StopTrace);
             while (true)
             {

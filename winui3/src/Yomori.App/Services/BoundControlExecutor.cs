@@ -4,13 +4,17 @@ namespace Yomori.Services;
 
 // One owner per live segment. Only a published frame strictly newer than the agent's
 // QPC fence is evidence. Never request a second PNG for a supervised gesture.
-internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy policy, Action check)
+internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy policy, Action check, bool cameraEnabled)
 {
     internal const int Limit = 60;
     private readonly InputModeResolver _mode = new(policy);
     private readonly SkySampleGate _sampling = new();
+    internal bool CameraEnabled => cameraEnabled && policy.Strategy != "absolute";
+    private long _cameraSerial;
+    private CameraSample? _previousCamera, _camera;
+    private bool _checkingCamera;
     internal Task<SkySampleGate.Lease> ReadAsync(CancellationToken token) => _sampling.ReadAsync(token);
-    internal bool CanSample => _session?.Current == true && !_reserved && !_uncertain && (!_crossing || _transition.Ready) && _held == 0 && !FreeRdpChannelInput.HasPending;
+    internal bool CanSample => _session?.Current == true && !_checkingCamera && !_reserved && !_uncertain && (!_crossing || _transition.Ready) && _held == 0 && !FreeRdpChannelInput.HasPending;
     internal SkyZeroRead? InFlight { get; private set; }
     private long _zeroAt;
     internal bool NeedsRefresh => _zeroAt != 0;
@@ -60,7 +64,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     }
     internal bool Resumable => !_uncertain && !_reserved && _held == 0 && Confirmed < Limit;
     internal string Strategy => policy.Strategy;
-    internal void Reset() { _mode.Reset(); _sentAt = _since = _targetSince = _floor = _ticks = 0; _binding = null; }
+    internal void Reset() { _previousCamera = _camera = null; _mode.Reset(); _sentAt = _since = _targetSince = _floor = _ticks = 0; _binding = null; }
     internal void EndRound()
     {
         if (_reserved || _uncertain || _held != 0) throw InputFailure(CodexIssue.InputUnconfirmed);
@@ -75,6 +79,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     }
     internal async Task CloseAsync()
     {
+        _previousCamera = _camera = null;
         if (_session == null) return;
         var session = _session; _session = null;
         if (!await session.EndAsync()) { _uncertain = true; throw InputFailure(CodexIssue.InputRelease); }
@@ -90,6 +95,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     internal void NoFrame()
     {
         // Never reset _floor/_ticks, complete the marker or wake an evidence waiter on idle.
+        _previousCamera = _camera = null;
         _mode.Reset();
         _sentAt = _since = _targetSince = 0;
         // A release in flight still needs its own acknowledged QPC. Neither this
@@ -102,7 +108,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         if (_reserved || _uncertain || _held != 0 || FreeRdpChannelInput.HasPending)
             throw SkyFramePolicy.Failure(CodexIssue.InputEvidence);
     }
-    internal void Sent(int width, int height)
+    internal void Sent(int width, int height, byte[]? strips)
     {
         if (_session?.Current != true) throw new CodexFailure("输入会话已失效或按住超时，已停止。", CodexIssue.Target);
         if (_crossing)
@@ -127,6 +133,11 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         if (!_mode.Stable || _epoch != _mode.Epoch || _since == 0) { _since = _sentAt; _epoch = _mode.Epoch; }
         if (_targetSince == 0 || _binding != slot.ConfirmedBinding) _targetSince = _sentAt;
         _binding = slot.ConfirmedBinding;
+        ++_cameraSerial;
+        _previousCamera = _camera;
+        _camera = CameraEnabled && strips != null && _mode.Mode == "relative" && _binding != null && !slot.Sampled
+            ? new CameraSample(_binding, _epoch, slot.VideoTicks, slot.ClientWidth, slot.ClientHeight, strips) : null;
+        if (_camera == null) _previousCamera = null;
         _publishedLuma = Luma.ToArray();
         _width = width; _height = height;
         if (slot.ConfirmedBinding != "desk3:change" && SkySampleGate.Evidence(slot.Sampled, slot.VideoTicks, _floor))
@@ -151,6 +162,35 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
             throw SkyFramePolicy.Failure(CodexIssue.InputEvidence);
         }
         if (_held == 0) Complete();
+    }
+    // Input evidence is settled separately. Never reserve another input or reopen
+    // capture while waiting for the game to present the effect of this one.
+    private async Task<bool> VerifyCameraAsync(CameraSample baseline, int dx, long until, CancellationToken ct)
+    {
+        var proof = new CameraProof(baseline, dx, _floor);
+        long expected = _cameraSerial;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromMilliseconds(Math.Max(0L, until - Environment.TickCount64)));
+        try
+        {
+            while (Environment.TickCount64 < until)
+            {
+                check(); timeout.Token.ThrowIfCancellationRequested();
+                var next = _published.Task;
+                var frame = _camera;
+                // Fail closed on a skipped publication: it could show a reversal.
+                if (frame == null || frame.Ticks != _ticks || _cameraSerial != expected) return false;
+                var result = await Task.Run(() => proof.Observe(frame), timeout.Token);
+                check(); timeout.Token.ThrowIfCancellationRequested();
+                if (_camera == null || !_camera.Follows(baseline) || Environment.TickCount64 >= until) return false;
+                if (result == false) return false;
+                if (result == true && _cameraSerial == expected) return true;
+                ++expected;
+                await next.WaitAsync(timeout.Token);
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && timeout.IsCancellationRequested) { }
+        return false;
     }
     internal async Task ReleaseAsync(CancellationToken ct)
     {
@@ -215,20 +255,38 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         if (pointer) group.Scene ??= _epoch;
         var actions = new JsonArray();
         int[] costs = new int[items.Length];
+        CameraSample? baseline = null;
         int dx = 0, dy = 0;
         foreach (var item in items)
         {
             var body = item.Body.DeepClone().AsObject();
-            if (item.Kind == "move_relative")
+            bool adapt = CameraEnabled && _mode.Mode == "relative" && item.Kind == "move";
+            if (adapt)
+            {
+                if (!item.IntegerPan) throw new SkyRefusal(SkyDeny.Shape);
+                body = SkyCamera.Horizontal(body, group.Single, _held);
+            }
+            if (adapt || item.Kind == "move_relative")
             {
                 if (_mode.Mode != "relative") throw new SkyRefusal(SkyDeny.Mode);
-                int Scale(string key, int gain)
+                dx = SkyCamera.Scale(body["dx"]!.GetValue<int>(), policy.Horizontal);
+                dy = SkyCamera.Scale(body["dy"]!.GetValue<int>(), policy.Vertical) * (policy.Invert ? -1 : 1);
+                if (adapt && dx == 0) throw new SkyRefusal(SkyDeny.Position);
+                if (CameraEnabled && group.Single && _held == 0 && dx != 0 && dy == 0)
                 {
-                    int n = body[key]!.GetValue<int>();
-                    if (n is < -240 or > 240) throw new SkyRefusal(SkyDeny.Position);
-                    return Math.Clamp((int)Math.Round(n * gain / 100d), -240, 240);
+                    // Dispatch owns the read turn. No publication can replace these samples during validation.
+                    if (_previousCamera is not { } previous || _camera is not { } current || current.Ticks != _ticks ||
+                        current.Binding != _binding || current.Epoch != _epoch) throw new SkyRefusal(SkyDeny.Stale);
+                    long start = Environment.TickCount64;
+                    var motion = await Task.Run(() => CameraFeedback.Measure(previous, current), ct);
+                    ct.ThrowIfCancellationRequested(); check();
+                    remainingMs -= (int)Math.Clamp(Environment.TickCount64 - start, 0L, 90_000L);
+                    if (!authorized(item.Received) || !ReferenceEquals(current, _camera) ||
+                        Environment.TickCount64 - _sentAt >= 1500 || Environment.TickCount64 - oldest >= 5000)
+                        throw new SkyRefusal(SkyDeny.Superseded);
+                    if (motion != CameraMotion.Still) throw new SkyRefusal(SkyDeny.Ambiguous);
+                    baseline = current;
                 }
-                dx = Scale("dx", policy.Horizontal); dy = Scale("dy", policy.Vertical) * (policy.Invert ? -1 : 1);
                 body["dx"] = dx; body["dy"] = dy;
             }
             costs[actions.Count] = item.Kind == "release" ? 0 : item.Kind == "click" ? body["count"]!.GetValue<int>() : 1;
@@ -312,15 +370,23 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
             _held = report.Held; _floor = report.Ticks; _uncertain = false;
             if (switchConfirmed && _ticks > _floor && !slot.Sampled && slot.VideoTicks == _ticks)
                 _transition.Publish(_binding, slot.FrameSequence);
+            _checkingCamera = baseline != null && completed == 1;
+            if (_checkingCamera && _held != 0) throw InputFailure(CodexIssue.InputUnconfirmed);
+            long cameraUntil = Environment.TickCount64 + 3000;
             if (noInput) Complete();
             else await EvidenceAsync(ct);
             AwaitingDestination = switchConfirmed;
-            if (completed == items.Length && (dx | dy) != 0 && !CameraFeedback.Consistent(before, _publishedLuma, dx, dy))
+            if (_checkingCamera)
+            {
+                group.CameraUnverified = !await VerifyCameraAsync(baseline!, dx, cameraUntil, ct);
+                FailureLog.Write("sky.camera-proof", code: group.CameraUnverified ? 0 : 1, localOnly: true, level: FailureLog.Level.Info);
+            }
+            else if (completed == items.Length && (dx | dy) != 0 && !CameraFeedback.Consistent(before, _publishedLuma, dx, dy))
                 throw new CodexFailure("无法确认视角变化方向，已停止，请人工核对。", CodexIssue.Target);
             Confirmed += report.Dispatched;
             if (completed < items.Length) group.Interrupt(completed, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             return completed;
         }
-        finally { InFlight = null; pendingRead?.Settle(false); }
+        finally { _checkingCamera = false; InFlight = null; pendingRead?.Settle(false); }
     }
 }

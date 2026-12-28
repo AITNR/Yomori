@@ -18,6 +18,8 @@ internal sealed class SkyCommandGroup(long group, long seq, List<Ready> commands
     private long _until;
     private bool _waiting, _sent;
     internal long Number => group;
+    internal bool Single => commands.Count == 1;
+    internal bool CameraUnverified { get; set; }
     internal bool Complete => _results.Count == commands.Count;
     internal bool Finish { get; private set; }
     internal long? Scene { get; set; }
