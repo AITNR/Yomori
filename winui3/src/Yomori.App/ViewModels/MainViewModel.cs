@@ -8756,10 +8756,11 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
                 blockedAtTransport = !owned;
                 return owned;
             }
+            string? conditionalFailure = null;
             var sent = RunHostActions.AttemptCommandWrite(
                 () => session.TryWriteCommand(command.Id, onTransportWritten =>
                     (calendarGeneration ?? stallGeneration) is { } dispatchGeneration
-                        ? gateway.WriteConditionalCommand(command, dispatchGeneration, onTransportWritten)
+                        ? gateway.WriteConditionalCommand(command, dispatchGeneration, onTransportWritten, out conditionalFailure)
                         : gateway.WriteCommand(command, onTransportWritten), out transportWritten, TransportStillOwned),
                 receipt => ObserveDispatchFact(session, DispatchFactKind.WriteFailed, mayHaveBeenWritten: true,
                     failureStage: transportWritten ? "gateway-post-transport-setup" :
@@ -8785,7 +8786,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
                     return;
                 }
                 FailureLog.Write("dispatch.gateway-write-failed", correlation: commandId);
-                AppendLog($"[通道：{tag}] ✗ 指令下发失败：{gateway.LastError}");
+                AppendLog($"[通道：{tag}] ✗ 指令下发失败：{conditionalFailure ?? gateway.LastError}");
                 _ = DialogHelper.ShowMessageAsync("下发失败",
                     $"通道「{tag}」无法把指令送到代理（{gateway.CommandPath}）。\n\n" +
                     "请确认目标会话的代理在线；若改过密码，请重新保存凭据以刷新代理密钥。");

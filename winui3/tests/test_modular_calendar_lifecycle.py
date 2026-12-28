@@ -1365,7 +1365,7 @@ class CalendarLifecycleTests(unittest.TestCase):
                     "calendar.MayHaveSent = true;", "var sent = RunHostActions.AttemptCommandWrite(",
                     "() => session.TryWriteCommand(command.Id, onTransportWritten =>",
                     "(calendarGeneration ?? stallGeneration) is { } dispatchGeneration",
-                    "gateway.WriteConditionalCommand(command, dispatchGeneration, onTransportWritten)",
+                    "gateway.WriteConditionalCommand(command, dispatchGeneration, onTransportWritten, out conditionalFailure)",
                     "receipt => ObserveDispatchFact(session, DispatchFactKind.WriteFailed",
                     "if (!RunHostActions.ShouldAwaitCommandReceipt(sent, transportWritten)) { await RunOnUiThreadAsync(() => { "
                     "if (calendar is not null && _runBatch.IsPending(session) && "

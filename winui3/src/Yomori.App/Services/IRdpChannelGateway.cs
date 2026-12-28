@@ -85,8 +85,21 @@ internal interface ITaskStallProbe
 internal static class ConditionalCommandWrite
 {
     internal static bool WriteConditionalCommand(this IRdpChannelGateway gateway, RdpCommand command,
-        string generation, Action onTransportWritten) =>
-        !string.IsNullOrEmpty(generation) && gateway is IConditionalCommandWriter writer &&
-        string.Equals(writer.CurrentGeneration, generation, StringComparison.Ordinal) &&
-        writer.TryWriteAtGeneration(command, generation, onTransportWritten);
+        string generation, Action onTransportWritten, out string? failure)
+    {
+        // A rejected precondition never enters the adapter. LastError may describe an earlier command.
+        if (gateway is not IConditionalCommandWriter writer)
+        {
+            failure = "当前代理不支持按指定会话下发，指令未发送。";
+            return false;
+        }
+        if (string.IsNullOrEmpty(generation) || !string.Equals(writer.CurrentGeneration, generation, StringComparison.Ordinal))
+        {
+            failure = "代理会话已变化或断开，指令未发送。请确认通道连接后再启动。";
+            return false;
+        }
+        var sent = writer.TryWriteAtGeneration(command, generation, onTransportWritten);
+        failure = sent ? null : gateway.LastError;
+        return sent;
+    }
 }

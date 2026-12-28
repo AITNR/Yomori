@@ -108,19 +108,21 @@ internal static class DispatchObservationChecks
         var command = new RdpCommand { Id = "conditional" };
         var callbacks = 0;
         void Confirm() => callbacks++;
-        Check(!plain.WriteConditionalCommand(command, "active", Confirm) && plain.Writes.Count == 0,
+        Check(!plain.WriteConditionalCommand(command, "active", Confirm, out var unsupported) && plain.Writes.Count == 0
+            && unsupported?.Contains("不支持") == true,
             "a gateway without conditional support cannot fall back to ordinary writes");
         var gateway = new ConditionalGateway();
-        Check(!gateway.WriteConditionalCommand(command, "old", Confirm) && gateway.Attempts == 0,
+        Check(!gateway.WriteConditionalCommand(command, "old", Confirm, out var stale) && gateway.Attempts == 0
+            && stale?.Contains("会话已变化") == true && stale != gateway.LastError,
             "reject stale generations before reaching the transport");
         gateway.Reconnected = true;
-        Check(!gateway.WriteConditionalCommand(command, "active", Confirm) && gateway.Attempts == 1
+        Check(!gateway.WriteConditionalCommand(command, "active", Confirm, out _) && gateway.Attempts == 1
             && gateway.Writes.Count == 0 && callbacks == 0, "a late reconnect cannot trigger a fallback");
         gateway.Reconnected = false;
         var session = new RdpChannelSession(new RdpChannel { Id = "a" }, gateway);
-        Check(!session.TryWriteCommand(command.Id, cb => gateway.WriteConditionalCommand(command, "active", cb),
+        Check(!session.TryWriteCommand(command.Id, cb => gateway.WriteConditionalCommand(command, "active", cb, out _),
             out var written, () => false) && !written && gateway.Attempts == 1, "ownership checked before transport");
-        Check(gateway.WriteConditionalCommand(command, "active", Confirm) && gateway.Attempts == 2
+        Check(gateway.WriteConditionalCommand(command, "active", Confirm, out var failure) && failure is null && gateway.Attempts == 2
             && callbacks == 1 && gateway.Writes.Count == 1, "one transport callback per confirmed write");
     }
 
