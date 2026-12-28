@@ -40,6 +40,7 @@ class LegacyTaskProjectionChecks(unittest.TestCase):
         text = SESSION.read_text(encoding="utf-8-sig")
         self.assertIn("Row = live.Clone();", text)
         self.assertIn("Baseline = live.Clone();", text)
+        self.assertIn("HasPendingDrafts => _invalidatedDraft || _all.Any(row => _byRow.TryGetValue(row, out var state) && DraftFields.Any(draftField => !draftField.Same(row, state.Baseline)));", compact(text))
         self.assertIn("Dictionary<TaskConfig, RowState> _byLive", text)
         self.assertIn("Dictionary<TaskConfig, RowState> _byRow", text)
         self.assertIn("_revision == _vm.TaskListRevision", text)

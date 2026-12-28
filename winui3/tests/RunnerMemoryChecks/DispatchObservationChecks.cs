@@ -311,10 +311,14 @@ internal static class DispatchObservationChecks
             done.NewEvents is [{ Seq: 2 }] && current.Phase == "done" && current.Progress == 2 &&
             current.LiveLogByteOffset == 30 && current.ExternalLogs.SequenceEqual([first, second, tail]) &&
             current.ExternalLogs[^1] is { Seq: 3, Message: "new tail" } &&
-            current.ExternalLogs.All(row => row.CommandId == next.CommandId) &&
-            retired.LiveLogByteOffset == 900 && retired.ExternalLogs is [{ Seq: 90, Message: "old tail" }] &&
-            retired.ExternalLogs[0].CommandId == old.CommandId,
+            current.ExternalLogs.All(row => row.CommandId == next.CommandId),
             "The replacement can still receive its own final event and logs after the old owner releases.");
+        // Status-event and live-log sequence numbers are intentionally different. The old
+        // max-sequence log must neither change on release nor suppress the new owner's small sequence.
+        Check(retired.LiveLogByteOffset == 900 && retired.ExternalLogs.SequenceEqual([oldLine]) &&
+            retired.ExternalLogs is [{ Seq: long.MaxValue, Message: "old tail" }] &&
+            retired.ExternalLogs[0].CommandId == old.CommandId && retired.Events is [{ Seq: 90 }],
+            "Retiring the original owner retains its own independent event and live-log cursors.");
         var completed = batch.Observe(current, new(DispatchFactKind.Completed, next, 2, DispatchExecutionResult.Succeeded));
         Check(!completed.Ignored && completed.State.Identity == next && completed.State.Settled &&
             completed.State.Delivery == DispatchDeliveryEvidence.Accepted && completed.State.LastEventSequence == 2 &&
@@ -513,6 +517,12 @@ internal static class DispatchObservationChecks
             gateway.Writes.SequenceEqual([id.CommandId]),
             "The release-failure fixture writes its command once.");
         session.Begin(id.CommandId, 1, DateTimeOffset.UtcNow);
+        // This fixture isolates failure during resource release, not a missing completion
+        // observation. Keep the actual failed outcome aligned so the later journal test is independent.
+        var observed = batch.Observe(session, new(DispatchFactKind.Completed, id, Result: DispatchExecutionResult.Failed));
+        Check(!observed.Ignored && observed.State.Settled && observed.State.Execution == DispatchExecutionResult.Failed &&
+            batch.IsPending(session) && batch.Results.Count == 0 && gateway.Releases.Count == 0,
+            "The failed execution is observed without settling or releasing before the host completes it.");
         Check(batch.TryComplete(session, Failure) && !batch.TryComplete(session, Failure) &&
             session.CompletionReported && !session.HasCommand && batch.PendingCount == 0 &&
             batch.Results.SequenceEqual([Failure]) && gateway.Releases.SequenceEqual([id.CommandId]) &&

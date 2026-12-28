@@ -54,8 +54,8 @@ def account_policy_command_issues(body):
             "applied = await ApplyChannelPasswordPolicyAsync(accounts, neverExpires, correlation).ConfigureAwait(false);",
             "if (!applied.AllOk)",
             "TryRollbackChannelPasswordPolicyAsync(accounts, currentPolicy, correlation).ConfigureAwait(false)",
-            "var aligned = accounts.Count == 0 || rolledBack;",
-            "return new(false, false, rolledBack, aligned, currentPolicy, applied.Summary, applied.Changed,",
+            "var aligned = accounts.Count == 0 || partialRollback;",
+            "return new(false, false, partialRollback, aligned, currentPolicy, applied.Summary, applied.Changed,",
             "await RunOnUiThreadAsync(() =>",
             "saved = TrySaveChannelPasswordNeverExpires(neverExpires, correlation);",
             "actual = RdpSettings.ChannelPasswordNeverExpires;",
@@ -76,8 +76,8 @@ def account_policy_command_issues(body):
                 "applied = await ApplyChannelPasswordPolicyAsync(accounts, neverExpires, correlation).ConfigureAwait(false);",
                 "if (!applied.AllOk)",
                 "TryRollbackChannelPasswordPolicyAsync(accounts, currentPolicy, correlation).ConfigureAwait(false)",
-                "var aligned = accounts.Count == 0 || rolledBack;",
-                "return new(false, false, rolledBack, aligned, currentPolicy, applied.Summary, applied.Changed,",
+                "var aligned = accounts.Count == 0 || partialRollback;",
+                "return new(false, false, partialRollback, aligned, currentPolicy, applied.Summary, applied.Changed,",
                 "await RunOnUiThreadAsync(() =>",
                 "saved = TrySaveChannelPasswordNeverExpires(neverExpires, correlation);",
                 "actual = RdpSettings.ChannelPasswordNeverExpires;",
@@ -92,7 +92,7 @@ def account_policy_command_issues(body):
             execution_failure = block(body, "if (!applied.AllOk)")
             cs.require("TrySaveChannelPasswordNeverExpires" not in execution_failure,
                        "execution failure must not save the target config")
-            cs.require("return new(false, false, rolledBack, aligned, currentPolicy" in execution_failure,
+            cs.require("return new(false, false, partialRollback, aligned, currentPolicy" in execution_failure,
                        "execution failure must return actual previous config")
             saved_success = block(body, "if (saved)")
             cs.require("return new(true, true, false, true, actual, applied.Summary, applied.Changed" in saved_success,
@@ -946,7 +946,7 @@ class PageLifecycleChecks(unittest.TestCase):
         execution_failure = block(body, "if (!applied.AllOk)")
         self.assertNotIn("TrySaveChannelPasswordNeverExpires", execution_failure)
         self.assertIn("TryRollbackChannelPasswordPolicyAsync(accounts, currentPolicy, correlation)", execution_failure)
-        self.assertIn("return new(false, false, rolledBack, aligned, currentPolicy, applied.Summary, applied.Changed,",
+        self.assertIn("return new(false, false, partialRollback, aligned, currentPolicy, applied.Summary, applied.Changed,",
                       execution_failure)
 
         saved = block(body, "if (saved)")
@@ -983,7 +983,7 @@ class PageLifecycleChecks(unittest.TestCase):
         cs.require_in_order(
             command,
             "if (!applied.AllOk)",
-            "return new(false, false, rolledBack, aligned, currentPolicy, applied.Summary, applied.Changed,",
+            "return new(false, false, partialRollback, aligned, currentPolicy, applied.Summary, applied.Changed,",
             "await RunOnUiThreadAsync(() =>",
             "saved = TrySaveChannelPasswordNeverExpires(neverExpires, correlation);",
             "actual = RdpSettings.ChannelPasswordNeverExpires;",

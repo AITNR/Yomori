@@ -2470,6 +2470,45 @@ class LocalScriptLifecycle(unittest.TestCase):
         self.assertIn("TaskKinds.Wait", checks)
         self.assertIn("TaskKinds.Finish", checks)
 
+    def test_nonempty_memory_fixture_crosses_real_game_name_boundary(self):
+        text = (WINUI / "tests/RunnerMemoryChecks/ScriptCleanupChecks.cs").read_text(encoding="utf-8-sig")
+
+        def check_fixture(raw):
+            scope = method(mask_csharp(raw), "CheckTaskProcessScopeIntegration")
+            # This particular fixture must not pass configured .exe strings directly into the
+            # normalized internal scope. Exercise the real configuration-to-cleanup route.
+            case = scope[scope.index("varnonemptyAccess="):]
+            ordered(case, "Liveness = _ => true,", "task.GameProcess = ;",
+                    "scope.Begin(Root.Pid, LaunchedAt)", "Check(scope.Descendants.SequenceEqual([Game]),",
+                    "var result = Yomori.Services.Scripting.ScriptTaskExitCleanup.CloseGamesAfterScriptExit(",
+                    "task, correlation, (stage, games) => {",
+                    "Check(games.SetEquals([]) && !games.Contains(),",
+                    "return scope.Stop(stage, correlation, task, games);", "}, logs.Add);",
+                    "Check(!result.Confirmed && ResolvesCleanupUnconfirmed(result),",
+                    "Check(nonemptyAccess.Terminations.SequenceEqual([Game]) &&",
+                    "nonemptyAccess.Probes.SequenceEqual([Game, Game]) && logs.Count == 1,")
+            literals = method(mask_csharp(raw, keep_strings=True), "CheckTaskProcessScopeIntegration")
+            literals = literals[literals.index("varnonemptyAccess="):]
+            self.assertIn('task.GameProcess="gameclient.exe";', literals)
+            self.assertIn('Check(games.SetEquals(["gameclient"])&&!games.Contains("gameclient.exe"),', literals)
+            self.assertEqual(case.count("ScriptTaskExitCleanup.CloseGamesAfterScriptExit("), 1)
+            self.assertEqual(case.count("scope.Stop("), 1)
+
+        check_fixture(text)
+        for before, after in (
+            ('task.GameProcess = "gameclient.exe";', 'task.GameProcess = "gameclient";'),
+            ('return scope.Stop(stage, correlation, task, games);',
+             'return scope.Stop(stage, correlation, task, Games("gameclient.exe"));'),
+            ('Check(!result.Confirmed && ResolvesCleanupUnconfirmed(result),\n'
+             '                "Non-empty live target evidence must remain unconfirmed.");',
+             'Check(result.Confirmed, "Non-empty live target evidence must remain unconfirmed.");'),
+            ('nonemptyAccess.Terminations.SequenceEqual([Game])', 'nonemptyAccess.Terminations.Contains(Game)'),
+        ):
+            with self.subTest(mutation=before):
+                self.assertEqual(text.count(before), 1)
+                with self.assertRaises(AssertionError):
+                    check_fixture(text.replace(before, after))
+
     def test_manual_stop_limits_configured_hits_to_the_execution_session(self):
         compact = "".join(self.runner.split())
         ordered(compact, "internal static bool IsSharedHostProcess(string? imageName)",

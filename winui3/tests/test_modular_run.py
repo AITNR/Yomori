@@ -1100,7 +1100,9 @@ class RunCoordinatorChecks(unittest.TestCase):
                 "Slot(observer, batch, preflight).LastFact?.State.Delivery == DispatchDeliveryEvidence.None && "
                 "!batch.TryFinalize() && batch.PendingCount == 3",
                 "Slot(observer, batch, running).Outcome is null && batch.PendingCount == 1 && !batch.TryFinalize()",
-                "!batch.TryFinalize() && observer.Coordinator.CompletionCount(batch.Id) == 0"),
+                "completedBeforeStop == 1 && batch.Results.Count == completedBeforeStop && pendingBeforeStop == 3",
+                "!batch.TryFinalize() && observer.Coordinator.CompletionCount(batch.Id) == completedBeforeStop && "
+                "batch.Results.Count == completedBeforeStop && batch.PendingCount == pendingBeforeStop"),
             "CheckRetentionAndRelease": (
                 "last is { FactCount: 513, LastFact.EventSequence: 512 }",
                 "coordinator.GetSnapshot(batch.Id) is null && coordinator.GetSession(batch.Id, anchor.InstanceId) is null && "
@@ -1130,6 +1132,16 @@ class RunCoordinatorChecks(unittest.TestCase):
                 blocks = [part for part in direct if part.startswith("try {")]
                 self.assertEqual(len(blocks), 1, case)
                 direct = statements(blocks[0][len("try {"):-1])
+            if case == "CheckStartupAndFailures":
+                stop_markers = (
+                    "Settle(batch, observer, preflight, Failed);",
+                    "var completedBeforeStop = observer.Coordinator.CompletionCount(batch.Id);",
+                    "var pendingBeforeStop = batch.PendingCount;",
+                    "observer.Stop(cancelled.InstanceId, true);",
+                    'Observe(batch, observer, cancelled, DispatchFactKind.StopRequested, "");',
+                )
+                positions = [direct.index(part) for part in stop_markers]
+                self.assertEqual(positions, sorted(positions), case)
             conditions = [assertion_condition(part, "Check") for part in direct if part.startswith("Check(")]
             for condition in required:
                 self.assertIn(condition, conditions, case)

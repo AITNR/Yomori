@@ -43,6 +43,8 @@ class GuiProfileTransactionChecks(unittest.TestCase):
         page = read_csharp(VIEWS / "TasksPage.xaml.cs")
         compact = " ".join(page.split())
         self.assertIn("await DialogHelper.PickSaveFileAsync(", compact)
+        self.assertIn("private Expander BuildGuiImageEditor(bool annotated,", compact)
+        self.assertNotIn("private static Expander BuildGuiImageEditor", compact)
         self.assertIn("await VM.ExportGuiImageProfileAsync(output, selected,", compact)
         self.assertNotIn("File.WriteAllTextAsync(output,", compact)
         service = method(read_csharp(APP / "Services/GuiProfileArtifactStore.cs"), "ExportImageProfileAsync")

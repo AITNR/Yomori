@@ -997,11 +997,16 @@ internal static class RunCoordinatorChecks
         Settle(batch, observer, preflight, Failed);
         Check(Slot(observer, batch, preflight).LastFact?.State.Delivery == DispatchDeliveryEvidence.None &&
             !batch.TryFinalize() && batch.PendingCount == 3, "A preflight failure cannot settle another channel.");
+        var completedBeforeStop = observer.Coordinator.CompletionCount(batch.Id);
+        var pendingBeforeStop = batch.PendingCount;
+        Check(completedBeforeStop == 1 && batch.Results.Count == completedBeforeStop && pendingBeforeStop == 3,
+            "The earlier preflight failure is one real completion before requesting stop.");
         observer.Stop(cancelled.InstanceId, true);
         Observe(batch, observer, cancelled, DispatchFactKind.StopRequested, "");
         Check(Slot(observer, batch, cancelled) is { StopReason: "script-only", Outcome: null } &&
             Slot(observer, batch, running).StopReason is null, "Stop before a command is a scoped request only.");
-        Check(!batch.TryFinalize() && observer.Coordinator.CompletionCount(batch.Id) == 0,
+        Check(!batch.TryFinalize() && observer.Coordinator.CompletionCount(batch.Id) == completedBeforeStop &&
+            batch.Results.Count == completedBeforeStop && batch.PendingCount == pendingBeforeStop,
             "A stop request never settles a session or the batch.");
         Observe(batch, observer, cancelled, DispatchFactKind.PreparationFailed, "reserved", result: DispatchExecutionResult.Stopped);
         Settle(batch, observer, cancelled, Stopped);

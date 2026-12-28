@@ -36,7 +36,7 @@ public sealed partial class MainViewModel
         internal event Action? ProjectionChanged;
         internal bool IsSynchronizing => _busy != 0 || _refreshing;
         internal bool HasPendingDrafts => _invalidatedDraft || _all.Any(row => _byRow.TryGetValue(row, out var state) &&
-            DraftFields.Any(field => !field.Same(row, state.Baseline)));
+            DraftFields.Any(draftField => !draftField.Same(row, state.Baseline)));
 
         internal LegacyTaskPageSession(MainViewModel vm)
         {

@@ -635,16 +635,16 @@ public sealed partial class MainViewModel
         {
             FailureLog.Write("settings.account-policy-incomplete", correlation: correlation, observations: applied.Changed);
             var currentPolicy = CaptureSettingsUiSnapshot().ChannelPasswordNeverExpires;
-            var rolledBack = accounts.Count > 0
+            var partialRollback = accounts.Count > 0
                 && await TryRollbackChannelPasswordPolicyAsync(accounts, currentPolicy, correlation).ConfigureAwait(false);
-            var aligned = accounts.Count == 0 || rolledBack;
+            var aligned = accounts.Count == 0 || partialRollback;
             var verifiedPolicy = CaptureSettingsUiSnapshot().ChannelPasswordNeverExpires;
             aligned &= verifiedPolicy == currentPolicy;
             currentPolicy = verifiedPolicy;
             AppendLog($"[账户策略] 执行未全部成功。已确认变更 {applied.Changed} 个 Windows 账户，配置保持原值。"
                 + $"{(aligned ? "Windows 账户已恢复原状态" : "Windows 账户未能全部恢复原状态")}。"
                 + $"诊断编号 {correlation}。");
-            return new(false, false, rolledBack, aligned, currentPolicy, applied.Summary, applied.Changed,
+            return new(false, false, partialRollback, aligned, currentPolicy, applied.Summary, applied.Changed,
                 applied.Summary.Length > 0 ? applied.Summary : "账户策略执行未全部成功。");
         }
 

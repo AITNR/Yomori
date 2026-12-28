@@ -1521,7 +1521,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
     private static Task RunOnUiThreadAsync(Action action) =>
         RunOnUiThreadAsync(() => { action(); return true; });
 
-    private static Expander BuildGuiImageEditor(bool annotated, Action<Expander, string> applyProfile)
+    private Expander BuildGuiImageEditor(bool annotated, Action<Expander, string> applyProfile)
     {
         var editor = new StackPanel { Spacing = 8 };
         var expander = new Expander

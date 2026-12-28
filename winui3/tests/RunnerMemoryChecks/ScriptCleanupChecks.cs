@@ -603,14 +603,27 @@ internal static class ScriptCleanupChecks
         };
         using (var scope = new ScriptRunner.TaskProcessScope(Baseline(), true, "scope-nonempty", nonemptyAccess))
         {
+            var task = ScriptTask("Chrome", @"C:\scripts\Chrome.py");
+            task.GameProcess = "gameclient.exe";
+            const string correlation = "cc000006";
             scope.Begin(Root.Pid, LaunchedAt);
-            var games = Games("gameclient.exe");
-            var result = scope.Stop("nonempty", "cc000006",
-                ScriptTask("Chrome", @"C:\scripts\Chrome.py"), games);
+            Check(scope.Descendants.SequenceEqual([Game]),
+                "The non-empty fixture must establish exactly one owned child before cleanup.");
+            // The real exit cleanup normalizes configured .exe names before calling the scope.
+            // Do not construct a raw configuration-name set for the normalized internal API.
+            var logs = new List<string>();
+            var result = Yomori.Services.Scripting.ScriptTaskExitCleanup.CloseGamesAfterScriptExit(
+                task, correlation, (stage, games) =>
+                {
+                    Check(games.SetEquals(["gameclient"]) && !games.Contains("gameclient.exe"),
+                        "Configured .exe names must be normalized before the task scope is called.");
+                    return scope.Stop(stage, correlation, task, games);
+                }, logs.Add);
             Check(!result.Confirmed && ResolvesCleanupUnconfirmed(result),
                 "Non-empty live target evidence must remain unconfirmed.");
-            Check(nonemptyAccess.Terminations.Contains(Game),
-                "The proven child target was not passed to the real cleanup path.");
+            Check(nonemptyAccess.Terminations.SequenceEqual([Game]) &&
+                  nonemptyAccess.Probes.SequenceEqual([Game, Game]) && logs.Count == 1,
+                "Only the proven child must be terminated once, probed before/after, and reported once.");
         }
     }
 
