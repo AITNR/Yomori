@@ -6,7 +6,8 @@ namespace Yomori.Services;
 // QPC fence is evidence. Never request a second PNG for a supervised gesture.
 internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy policy, Action check, bool localHeader)
 {
-    internal const int Limit = 60;
+    private const int ExternalLimit = 60;
+    internal bool AtLimit => !localHeader && Confirmed >= ExternalLimit;
     private readonly InputModeResolver _mode = new(policy);
     private readonly SkySampleGate _sampling = new();
     internal Task<SkySampleGate.Lease> ReadAsync(CancellationToken token) => _sampling.ReadAsync(token);
@@ -56,13 +57,14 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         Dispatched += report.Dispatched;
         if (report.Held == 0) ReleasedReports++;
     }
-    internal bool Resumable => !_uncertain && !_reserved && _held == 0 && Confirmed < Limit;
+    internal bool Resumable => !_uncertain && !_reserved && _held == 0 && !AtLimit;
     internal string Strategy => policy.Strategy;
     internal void Reset() { _mode.Reset(); _sentAt = _since = _targetSince = _floor = _ticks = 0; _binding = null; }
     internal void EndRound()
     {
         if (_reserved || _uncertain || _held != 0) throw InputFailure(CodexIssue.InputUnconfirmed);
-        Reset(); Confirmed = 0;
+        // A normal task boundary does not replace the live capture or pointer mode.
+        Confirmed = 0;
     }
     internal async Task OpenAsync(CancellationToken ct)
     {
@@ -186,9 +188,8 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         _crossing = AwaitingDestination = false;
         FailureLog.Write("sky.shell-switch", code: 1, localOnly: true, level: FailureLog.Level.Info);
     }
-    internal async Task<int> DispatchAsync(SkyCommandGroup group, Func<long,bool> authorized, int remainingMs, CancellationToken ct, Func<bool>? voiceCurrent = null)
+    internal async Task<int> DispatchAsync(SkyCommandGroup group, Func<long,bool> authorized, CancellationToken ct, Func<bool>? voiceCurrent = null)
     {
-        long queued = Environment.TickCount64;
         if (AwaitingDestination) throw InputFailure(CodexIssue.InputTarget);
         var items = group.Actions(slot.DesktopControl, slot.Pointer?.Shell == true, _mode.Mode == "relative");
         bool pointer = items.Any(SkyCommandGroup.NeedsPointer);
@@ -198,7 +199,6 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
             (NeedsRefresh || Environment.TickCount64 - _sentAt is >= 950 and < 1500));
         if (originalBinding != _binding || pointer && originalMode != _epoch)
             throw new SkyRefusal(SkyDeny.Superseded, originalBinding != _binding ? 7 : _binding == "monitor-only" ? 8 : 9);
-        remainingMs -= (int)Math.Clamp(Environment.TickCount64 - queued, 0L, 90_000L);
         ct.ThrowIfCancellationRequested();
         check();
         var oldest = items.Min(i => i.Received);
@@ -221,7 +221,9 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
             actions.Add(body);
         }
         int cost = costs.Sum();
-        if (remainingMs <= 0 || cost > Limit - Confirmed) throw new SkyRefusal(SkyDeny.Budget);
+        // The agent checks this submission's cost, not a lifetime quota.
+        int allowance = localHeader ? cost : ExternalLimit - Confirmed;
+        if (cost > allowance) throw new SkyRefusal(SkyDeny.Budget);
         check(); ct.ThrowIfCancellationRequested();
         bool newMarker = !_reserved;
         _marker ??= FreeRdpChannelInput.Reserve(slot.Window.Target.WindowsSession);
@@ -231,7 +233,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         if (canSwitch)
         {
             _transition.Begin(binding);
-            _switchUntil = Environment.TickCount64 + Math.Min(5000, remainingMs);
+            _switchUntil = Environment.TickCount64 + 5000;
         }
         _uncertain = true;
         var progress = TrackWrite(turn);
@@ -240,12 +242,19 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         try
         {
             var result = await session.ExecuteAsync(actions.ToJsonString(), items.Length, binding, _width, _height,
-                slot.ClientWidth, slot.ClientHeight, pointer && _mode.Mode == "relative", Limit - Confirmed, remainingMs, progress, voiceCurrent);
+                slot.ClientWidth, slot.ClientHeight, pointer && _mode.Mode == "relative", allowance, progress: progress, voiceCurrent: voiceCurrent);
             if (result.Report is not { } report)
             {
                 _crossing = false;
                 int refusal = session.ZeroReason;
                 bool notWritten = !progress.Started;
+                if (!newMarker && _held != 0 && notWritten && result.Error == "VOICE_RETIRED" && session.Current)
+                {
+                    // The serial was rolled back before writing. The refusal path must still
+                    // release the prior hold and confirm its own frame before clearing the marker.
+                    _uncertain = false;
+                    throw new SkyRefusal(SkyDeny.Superseded);
+                }
                 // A held key precludes a zero-owner receipt. Only a matched, flushed
                 // preflight refusal can settle this move. Keep the marker until the
                 // normal interrupted-group release gets its own report and new frame.

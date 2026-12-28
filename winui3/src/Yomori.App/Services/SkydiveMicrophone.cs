@@ -61,7 +61,7 @@ internal static class SkydiveMicrophone
                         }
                         status("麦克风不可用，已静音。请核对录音设备和权限，仍可发文字。");
                     }
-                    if (gate.ActiveEpoch == 0) { gate.Mute(); control.Changed?.Invoke(); }
+                    if (gate.ActiveEpoch == 0) control.Changed?.Invoke();
                 }
                 long active = gate.ActiveEpoch;
                 if (worker == null && control.MediaReady && active > 0)

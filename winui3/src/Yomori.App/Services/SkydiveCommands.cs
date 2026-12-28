@@ -33,6 +33,7 @@ internal sealed partial class SkydiveCommands
     }
     private long _batch = -1, _group;
     internal long HighestBatch => Interlocked.Read(ref _batch);
+    internal bool Continuous { get; init; }
     private readonly HashSet<string> _used = new(StringComparer.Ordinal);
     private string? _proof;
     private long _proofAt;
@@ -68,7 +69,7 @@ internal sealed partial class SkydiveCommands
         foreach (var item in items.EnumerateArray())
         {
             if (CodexRpc.Text(item, "id") is not { Length: > 0 and <= 128 } id ||
-                !id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.') || _used.Count >= 4096 || !_used.Add(id)) throw Invalid();
+                !id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.') || (!Continuous && _used.Count >= 4096) || !_used.Add(id)) throw Invalid();
             ulong at = item.GetProperty("at").GetUInt64();
             if (at > tick || tick - at > (ulong)long.MaxValue) throw Invalid();
             var body = JsonNode.Parse(item.GetProperty("cmd").GetRawText())?.AsObject() ?? throw Invalid();

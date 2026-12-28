@@ -101,6 +101,7 @@ internal sealed class SkyCommandGroup(long group, long seq, List<Ready> commands
                 }
                 break;
             case "unsupported": Deny(SkyDeny.Unsupported); return true;
+            case "expired": throw new SkyRefusal(SkyDeny.Superseded);
             case "malformed": throw new SkyRefusal(SkyDeny.Shape);
             default: return false;
         }

@@ -289,11 +289,12 @@ internal sealed class CodexSessionCoordinator
                     if (_slot.DesktopControl) throw new CodexFailure("整屏授权已结束，请重新开始。", CodexIssue.Cancelled);
                     if (FreeRdpChannelInput.HasPending || !(bound?.Resumable ?? input!.Resumable) || input != null && drive.Confirmed >= 5) throw SkyReceipt.Invalid();
                     Check();
-                    status(control.LocalConsole ? "已暂停 · 15 秒内可恢复待命，不重发指令" : "已暂停 · 15 秒内可继续，继续时不会自动开麦");
+                    status(control.LocalConsole ? "已暂停 · 点击继续时重新核验目标，不重发指令" : "已暂停 · 15 秒内可继续，继续时不会自动开麦");
                     await control.WaitForResumeAsync(ct);
                     Check();
-                    if (PreviewExpired) throw SkyReceipt.Invalid();
-                    if (control.LocalConsole) bound!.EndRound(); else bound?.Reset();
+                    if (PreviewExpired) throw new CodexFailure("暂停期间原画面引用已过期，请重新选择目标。", CodexIssue.Target);
+                    if (control.LocalConsole) bound!.EndRound();
+                    bound?.Reset();
                     // A new peer must never replay a previously submitted task, including external delegation.
                     if (bound != null) drive = drive with { TaskText = "" };
                     await client.RequireAccountAsync(account, ct);

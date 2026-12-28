@@ -706,9 +706,11 @@ internal static class SkydiveChecks
         control.PublishedVideo(true, 61400);
         Require(control.Voice.Enabled && !control.PreparingMic);
         control.CheckMic(61751);
-        Require(!control.Voice.Enabled);
+        Require(control.Voice.Enabled && control.Voice.Suspended);
         control.PublishedVideo(false, 62000);
-        Require(!control.StaticSharing && !control.Voice.Enabled);
+        Require(!control.StaticSharing && control.Voice.Enabled && !control.Voice.Suspended);
+        control.ToggleMic(62000);
+        Require(!control.Voice.Enabled);
         control.ToggleMic(62001);
         control.CheckMic(64401);
         Require(!control.PreparingMic && !control.Voice.Enabled);
@@ -812,18 +814,18 @@ internal static class SkydiveChecks
         long mic = control.Voice.Enable();
         Require(mic > 0 && control.SubmitLocal("unsent"));
         control.WaitForFrame(); control.WaitForFrame();
-        Require(control.Connected && control.WaitingForFrame && !control.MediaReady && !control.Voice.Enabled &&
-            !control.Voice.Current(mic) && control.Voice.Enable() == 0 && !control.SubmitLocal("stale") &&
+        Require(control.Connected && control.WaitingForFrame && !control.MediaReady && control.Voice.Suspended &&
+            control.Voice.Current(mic) && control.Voice.Enable() == 0 && !control.SubmitLocal("stale") &&
             control.TakeInstruction() == null && phases.SequenceEqual(new[] { "queued", "discarded" }));
-        control.FrameReady();
-        Require(!control.WaitingForFrame && control.MediaReady && !control.Voice.Enabled && control.TakeInstruction() == null);
-        Require(control.Voice.Enable() > mic && control.SubmitLocal("new"));
+        control.PublishedVideo(false, 600);
+        Require(!control.WaitingForFrame && control.MediaReady && control.Voice.Current(mic) && !control.Voice.Suspended);
+        Require(control.TakeInstruction() == null && control.SubmitLocal("new"));
         control.WaitForFrame(); control.Pause();
         Require(segment.IsCancellationRequested && !control.WaitingForFrame && !control.MediaReady && !control.Connected);
         foreach (var issue in new[] { CodexIssue.PreviewFrame, CodexIssue.BeforeSignal, CodexIssue.FirstVideo,
             CodexIssue.VideoIdle, CodexIssue.CaptureSource, CodexIssue.CaptureCopy, CodexIssue.InputEvidence })
             Require(SkyFramePolicy.Failure(issue).Issue == issue && issue != CodexIssue.LocalTest);
-        Console.WriteLine("PASS Skydive WGC policy: preflight age, bounded restart, idle, mute, no replay and stop");
+        Console.WriteLine("PASS Skydive WGC policy: preflight age, bounded restart, audio gap, no replay and stop");
     }
 
     private static async Task ConsoleChecks()
@@ -833,10 +835,10 @@ internal static class SkydiveChecks
         foreach (var idle in new[] { 30001, 90001, 125001, 300001 })
         {
             now = idle;
-            Require(!round.Active && !round.Expired && !round.Allows(now));
+            Require(!round.Active && !round.Allows(now));
         }
         round.Start();
-        Require(!round.Allows(now) && round.RemainingMs == 90000);
+        Require(!round.Allows(now) && round.Active);
         round.Published(true);
         Require(!round.Allows(now) && round.Allows(++now));
         round.Published(false);
@@ -845,13 +847,15 @@ internal static class SkydiveChecks
         Require(round.HasText && !round.Allows(now));
         long previous = now;
         now += 89000;
-        round.Start(); // a correction does not reset the 90 second budget
+        round.Start(); // correction within the same session
         round.Published(true);
         Require(!round.Allows(previous) && round.Allows(++now));
         now += 1000;
-        Require(round.Expired && !round.Allows(now) && round.RemainingMs == 0);
+        Require(round.Active && round.Allows(now));
+        now += 3_600_000;
+        Require(round.Active && round.Allows(now));
         round.End(); now += 300001;
-        Require(!round.Active && !round.HasText && !round.Expired);
+        Require(!round.Active && !round.HasText && !round.Allows(now));
         round.Start(); round.Published(false);
         Require(!round.HasText && !round.Allows(previous) && round.Allows(++now));
         round.End();
@@ -886,12 +890,15 @@ internal static class SkydiveChecks
                 control.Sent("stale"); Require(control.Sending);
                 control.Sent(item.Id); Require(!control.Sending && phases[^1] == "sent");
             }
-            Require(control.SubmitLocal("cancel-at-round-end"));
+            Require(control.SubmitLocal("correction-at-round-end"));
             control.Sharing = control.MediaReady = true;
             control.BeginClosing();
-            Require(!control.SubmitLocal("too-late") && control.TakeInstruction() == null && phases[^1] == "discarded");
+            Require(!control.SubmitLocal("too-late") && control.TakeInstruction() == null && phases[^1] == "queued");
             control.Idle();
             Require(!control.ClosingRound && control.MediaReady && control.Sharing);
+            var correction = control.TakeInstruction()!.Value;
+            Require(correction.Text == "correction-at-round-end");
+            control.Sent(correction.Id);
             Require(control.SubmitLocal("pending"));
             var pending = control.TakeInstruction()!.Value;
             control.Pause(); control.Sent(pending.Id);
@@ -904,6 +911,28 @@ internal static class SkydiveChecks
             Require(!control.Voice.Enabled && control.TakeInstruction() == null && control.SubmitLocal("new"));
             control.Disconnect(); Require(!control.Sending && !control.SubmitLocal("closed"));
         }
+        var receiver = new SkydiveCommands { Continuous = true };
+        byte[] Packet(int seq, int id) => JsonSerializer.SerializeToUtf8Bytes(new { v = 1, group = seq, seq,
+            items = new[] { new { id = $"m{id}", at = 100, cmd = new { type = "move", x = new { relative = 10 } } } } });
+        var late = new SkyCommandGroup(1, 1, [new("old", new JsonObject { ["type"] = "expired" }, 1),
+            new("suffix", new JsonObject { ["type"] = "click" }, 2)]);
+        try { late.HandleNotice(100, 1000, _ => { }, () => { }); throw new Exception("expired draft accepted"); }
+        catch (SkyRefusal refused) when (refused.Reason == SkyDeny.Superseded) { late.Deny(refused.Reason); }
+        using var result = JsonDocument.Parse(late.TakeReceipt());
+        Require(result.RootElement.GetProperty("results").EnumerateArray().Select(r => r.GetProperty("s").GetString())
+            .SequenceEqual(new[] { "interrupted", "skipped" }));
+        long startBytes = GC.GetTotalMemory(true);
+        for (int seq = 1; seq <= 10000; ++seq)
+        {
+            var batch = receiver.ReadGroup(Packet(seq, seq), 101, now);
+            if (seq <= 5) batch.Deny(SkyDeny.Shape);
+            else batch.Succeed(now, 1000);
+            Require(batch.Complete && batch.TakeReceipt().Length > 0);
+        }
+        try { receiver.ReadGroup(Packet(10001, 1), 101, now); throw new Exception("replayed old command"); }
+        catch (CodexFailure e) when (e.Issue == CodexIssue.Protocol) { Require(receiver.HighestBatch == 10000); }
+        Console.WriteLine($"PASS Skydive long console: 10000 IDs, repeated refusals, no replay; managed delta {GC.GetTotalMemory(true) - startBytes}");
+        GC.KeepAlive(receiver);
         Console.WriteLine("PASS Skydive local console: empty launch, idle deadlines, repeated text, no replay, voice isolation");
     }
 
@@ -930,7 +959,13 @@ internal static class SkydiveChecks
         clocked.SetReady();
         long old = clocked.Enable();
         testClock = 15000;
-        Require(clocked.Enable() > old && !clocked.Current(old));
+        Require(clocked.Enabled && clocked.Current(old) && clocked.Enable() == 0);
+        testClock = 3_600_000;
+        Require(clocked.Enabled && clocked.Current(old));
+        clocked.EndRound();
+        Require(clocked.Current(old));
+        clocked.Mute();
+        Require(!clocked.Enabled && clocked.Enable() > old);
         var gate = control.Voice;
         byte Flag(byte[] packet)
         {
@@ -1017,6 +1052,31 @@ internal static class SkydiveChecks
             testClock += 350; Require(bounded.CanQueue(inFlight));
             testClock++; byte committed = 1; bounded.Commit(inFlight, value => committed = value);
             Require(committed == 0 && !bounded.CanQueue(inFlight));
+            bounded.SuspendAudio(); bounded.VideoPublished();
+            Require(bounded.Current(attempt) && !bounded.CanQueue(inFlight));
+            for (int i = 0; i < 6; i++)
+            {
+                Require(bounded.Push(attempt, samples, 960)); bounded.MarkSent(bounded.Take()!);
+            }
+            Require(bounded.Authorized(attempt, long.MaxValue));
+            Require(bounded.Push(attempt, samples, 960));
+            var oldAck = bounded.Take()!;
+            bounded.EndRound();
+            Require(bounded.Current(attempt) && !bounded.Authorized(attempt, long.MaxValue));
+            for (int i = 0; i < 5; i++)
+            {
+                Require(bounded.Push(attempt, samples, 960)); bounded.MarkSent(bounded.Take()!);
+            }
+            bounded.MarkSent(oldAck);
+            Require(!bounded.NonSilentAudioSent && !bounded.CanQueue(oldAck));
+            Require(bounded.Push(attempt, samples, 960)); bounded.MarkSent(bounded.Take()!);
+            Require(bounded.AudibleSegments == 2 && bounded.Authorized(attempt, long.MaxValue));
+            bounded.AcceptCommand(attempt, long.MaxValue);
+            bounded.MuteByUser();
+            Require(!bounded.Enabled && !bounded.Push(attempt, samples, 960) && bounded.Authorized(attempt, long.MaxValue));
+            bounded.EndRound();
+            Require(!bounded.Authorized(attempt, long.MaxValue));
+            Console.WriteLine("PASS Skydive continuous mic: long clock, gap, end, fresh speech, late ACK and deliberate mute");
             Console.WriteLine("PASS Skydive microphone generations: mute, late receipt, drop, stale commit");
             control.Disconnect();
             Require(gate.Enable() == 0);

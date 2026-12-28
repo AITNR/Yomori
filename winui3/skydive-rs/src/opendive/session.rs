@@ -135,6 +135,31 @@ fn live(v: &Value, answer: &Value) -> Check<Event> {
         other => other,
     }
 }
+// OpenDive interactive sessions keep listening after ordinary runtime errors.
+// Only the private, local console can use this distinction. Never downgrade
+// signaling, identity, safety, session closure or explicit fatal failures.
+fn runtime_notice(v: &Value, stage: u8, interactive: bool) -> Option<u8> {
+    if !interactive || v["type"] != "error" || !matches!(stage, 45 | 51) {
+        return None;
+    }
+    let e = &v["error"];
+    if !(e.is_object() || e.is_string()) || [v, e].iter().any(|a| {
+        a["fatal"] == true || a["recoverable"] == false || a["severity"] == "fatal"
+    }) {
+        return None;
+    }
+    // An unknown code must not mask a known fatal error type.
+    if matches!(e["type"].as_str(), Some("permission_denied" | "forbidden" | "access_denied"
+        | "authentication_error" | "invalid_api_key" | "invalid_token" | "model_not_found"
+        | "rate_limit_exceeded" | "insufficient_quota" | "usage_limit_reached" | "server_error" | "internal_error")) {
+        return None;
+    }
+    if e["recoverable"] == true || v["recoverable"] == true {
+        Some(1)
+    } else {
+        (stage == 51).then_some(2)
+    }
+}
 fn message(event: Option<RtcEvent>) -> Check<(Value, u64)> {
     let Some(RtcEvent::DataMessage(text, at)) = event else {
         return Err(12);
@@ -229,7 +254,12 @@ async fn wait_created(
         }
     }
 }
-fn append(data: &[u8]) -> Check<String> {
+// Only an explicit reference to an older request proves that the live correction
+// is unaffected. Do not infer association from a message string or event order.
+fn stale_refusal(v: &Value, latest: Option<&str>, previous: &HashSet<String>) -> bool {
+    v["error"]["event_id"].as_str().is_some_and(|id| latest != Some(id) && previous.contains(id))
+}
+fn append(data: &[u8]) -> Check<(String, String)> {
     let v: Value = serde_json::from_slice(data).map_err(|_| 17u8)?;
     let id = v["event_id"]
         .as_str()
@@ -246,7 +276,8 @@ fn append(data: &[u8]) -> Check<String> {
     {
         return Err(17);
     }
-    Ok(json!({"type":"input.text.append","event_id":format!("evt_{}",&id[..12]),"source":"typed","text":text}).to_string())
+    let event_id = format!("evt_{}", &id[..12]);
+    Ok((json!({"type":"input.text.append","event_id":event_id,"source":"typed","text":text}).to_string(), event_id))
 }
 
 #[derive(Default)]
@@ -254,6 +285,7 @@ struct Stream {
     acc: CommandAccumulator,
     open: HashMap<String, (u64, usize)>,
     used: HashSet<String>,
+    interactive: bool,
     seq: Option<u64>,
     group: u64,
     pending: VecDeque<executor::Pending>,
@@ -317,10 +349,23 @@ impl Stream {
             if matches!(op, "cancelled" | "cancel") && self.expired_drafts.contains(id) {
                 continue;
             }
+            if self.interactive && self.expired_drafts.contains(id) {
+                if op == "delta" { continue; }
+                if op == "ready" {
+                    if matches!(executor::kind(&u["command"]), Some("stop" | "hangup")) {
+                        return Err(50);
+                    }
+                    // Settle the stale row and skip dependent suffixes once, never revive its body.
+                    self.expired_drafts.remove(id);
+                    items.push(json!({"id":id,"at":at,"cmd":{"type":"expired"}}));
+                    entries.push((id.to_owned(), "expired".into()));
+                    continue;
+                }
+            }
             if matches!(op, "cancelled" | "cancel") && !self.open.contains_key(id) {
                 return Err(50);
             }
-            if self.used.contains(id) || self.used.len() >= 4096 {
+            if self.used.contains(id) || (!self.interactive && self.used.len() >= 4096) {
                 return Err(31);
             }
             let mut update = u.clone();
@@ -537,10 +582,15 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>, rejection: &mut Option<[u8; 4]>
         return Err(15);
     }
     emit(b'R', &[])?;
+    let probe = cfg["probe"].as_bool().unwrap_or(false);
+    let interactive = metrics && !probe && cfg["interactive"] == true;
     let mut stream = Stream {
-        probe: cfg["probe"].as_bool().unwrap_or(false),
+        probe,
+        interactive,
         ..Stream::default()
     };
+    let mut latest_text: Option<String> = None;
+    let mut previous_text = HashSet::<String>::new();
     let mut pcm = voice::VoicePackets::default();
     let mut previous = 0;
     let mut inspect = flow.inspect > 0;
@@ -573,15 +623,26 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>, rejection: &mut Option<[u8; 4]>
             event=events.recv()=>{
                 let (msg,at)=message(event)?;
                 flow.observe(&msg);
+                let stale_text = || stale_refusal(&msg, latest_text.as_deref(), &previous_text);
                 let event = match live(&msg,&answer) {
+                    Ok(Event::TypedRefusal) if interactive && stale_text() => continue,
                     Ok(event) => event,
                     Err(code) => {
                         snapshot(&mut flow)?;
+                        if let Some(category) = runtime_notice(&msg, code, interactive) {
+                            if stale_text() { continue; }
+                            let mut notice = [0u8; 9];
+                            notice[0] = category;
+                            notice[1..].copy_from_slice(&at.to_le_bytes());
+                            emit(b'W', &notice)?;
+                            continue;
+                        }
                         *rejection = rejection_detail(&msg, code, true);
                         return Err(code);
                     }
                 };
                 match event {
+                    Event::TypedRefusal if interactive=>emit(b'N',&at.to_le_bytes())?,
                     Event::TypedRefusal=>emit(b'N',&[])?,
                     Event::Notice=>{
                         if (msg["type"]=="input.accepted" && flow.accepted==1) || (msg["type"]=="telemetry.frame" && flow.telemetry==1) {snapshot(&mut flow)?;}
@@ -638,7 +699,11 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>, rejection: &mut Option<[u8; 4]>
                         emit(if reason==0 {b'm'}else{b'x'},&receipt[..length])?;
                     }
                     (b'I',data)=>{
-                        if !rtc.send_json(&append(&data)?){return Err(17);}
+                        let (payload, id) = append(&data)?;
+                        if !rtc.send_json(&payload){return Err(17);}
+                        if interactive {
+                            if let Some(old) = latest_text.replace(id) { previous_text.insert(old); }
+                        }
                         let submitted=super::wire::tick();
                         flow.appended=flow.appended.saturating_add(1);
                         emit(b'i',&submitted.to_le_bytes())?;
@@ -655,6 +720,56 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>, rejection: &mut Option<[u8; 4]>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interactive_notice_keeps_stream_but_never_downgrades_closure() {
+        let answer = json!({"id":"s"});
+        let generic = json!({"type":"error","error":{"code":"unknown"}});
+        assert_eq!(live(&generic, &answer), Err(51));
+        assert_eq!(runtime_notice(&generic, 51, true), Some(2));
+        assert_eq!(runtime_notice(&generic, 51, false), None);
+        assert_eq!(runtime_notice(&json!({"type":"error","error":{"recoverable":true}}), 51, true), Some(1));
+        for v in [
+            json!({"type":"error","error":{"fatal":true}}),
+            json!({"type":"error","error":{"recoverable":false}}),
+            json!({"type":"error","error":{"code":"unknown","type":"authentication_error"}}),
+            json!({"type":"error","error":{"code":"permission_denied"}}),
+            json!({"type":"error","error":{"code":"server_error"}}),
+            json!({"type":"error","session_id":"other","error":{}}),
+            json!({"type":"session.error","error":{}}),
+            json!({"type":"session.closed"}),
+            json!({"type":"computer.safety.finished"}),
+        ] {
+            let stage = live(&v, &answer).unwrap_err();
+            assert_eq!(runtime_notice(&v, stage, true), None);
+        }
+        assert_eq!(live(&json!({"type":"computer.commands"}), &answer), Ok(Event::Commands));
+    }
+
+    #[test]
+    fn late_refusal_cannot_cancel_a_newer_identified_correction() {
+        let old = HashSet::from([String::from("evt_a")]);
+        for (id, stale) in [("evt_a", true), ("evt_b", false), ("other", false)] {
+            let v = json!({"type":"error","error":{"event_id":id}});
+            assert_eq!(stale_refusal(&v, Some("evt_b"), &old), stale);
+        }
+        assert!(!stale_refusal(&json!({"event_id":"evt_a"}), Some("evt_b"), &old));
+    }
+
+    #[test]
+    fn interactive_stream_accepts_ten_thousand_without_replay() {
+        let mut stream = Stream { interactive: true, ..Default::default() };
+        for i in 1..=10_000 {
+            let event = json!({"batch_seq":i,"updates":[{"op":"ready","command_id":i.to_string(),
+                "command":{"type":"move","x":{"relative":10}}}]});
+            assert!(stream.ingest(&event, 100).unwrap().is_some());
+            let reply = json!({"v":1,"group":i,"seq":i,"results":[{"id":i.to_string(),"s":"skipped","t":0}]});
+            stream.complete(reply.to_string().as_bytes()).unwrap();
+        }
+        assert!(stream.pending.is_empty() && stream.open.is_empty());
+        let replay = json!({"batch_seq":10001,"updates":[{"op":"ready","command_id":"1","command":{"type":"move","x":1}}]});
+        assert_eq!(stream.ingest(&replay, 101), Err(31));
+    }
+
     #[test]
     fn only_scoped_recoverable_text_error_is_nonfatal() {
         let a = json!({"id":"s"});
@@ -917,6 +1032,12 @@ mod tests {
         assert!(s.ingest(&msg("cancelled"), 5001).unwrap().is_none());
         assert!(s.ingest(&msg("cancel"), 5002).unwrap().is_none());
         assert_eq!(s.ingest(&msg("ready"), 5003), Err(31));
+        let mut local = Stream { interactive: true, ..Default::default() };
+        assert!(local.ingest(&msg("begin"), 1).unwrap().is_none());
+        let out = local.ingest(&msg("ready"), 5003).unwrap().unwrap();
+        let packet = super::super::wire::unique(&out).unwrap();
+        assert_eq!(packet["items"][0]["cmd"], json!({"type":"expired"}));
+        assert_eq!(local.ingest(&msg("ready"), 5004), Err(31));
         assert_eq!(
             classify(
                 &json!({"type":"computer.task.finished"}),
@@ -1064,7 +1185,7 @@ mod tests {
         for text in ["first", "second"] {
             let raw = json!({"type":"input.text.append","text":text,"event_id":"evt_1234567890abcdef1234567890abcdef","source":"typed"});
             let out: Value =
-                serde_json::from_str(&append(raw.to_string().as_bytes()).unwrap()).unwrap();
+                serde_json::from_str(&append(raw.to_string().as_bytes()).unwrap().0).unwrap();
             assert_eq!(out["text"], text);
             assert_eq!(out["event_id"], "evt_1234567890ab");
         }

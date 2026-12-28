@@ -590,7 +590,7 @@
                                 <ToggleSwitch x:Name="SkyExternalEnabled" Header="允许外部 Agent 通过 MCP 请求 Skydive" />
                                 <TextBlock Text="需先启用普通目标、本机 MCP 并配置请求头令牌。外部任务仍需本机确认，不开放麦克风。" TextWrapping="Wrap" FontSize="12" />
                                 <ToggleSwitch x:Name="SkyVoiceEnabled" Header="允许在 Skydive 运行中使用麦克风" />
-                                <TextBlock Text="默认关闭。打开后可选择录音设备。开始连接后默认静音，可直接点麦克风说话，再点关闭，单次最长 15 秒。未选择可用设备仍可发文字。不会保存录音；已发送的声音无法撤回。连接测试不开麦。" TextWrapping="Wrap" FontSize="12" />
+                                <TextBlock Text="默认关闭。打开后可选择录音设备。连接后默认静音。点开麦克风后持续发送声音，任务完成不会关麦。再点仅关麦，停止共享和操作请按 F8。未选择可用设备仍可发文字。不会保存录音；已发送的声音无法撤回。连接测试不开麦。" TextWrapping="Wrap" FontSize="12" />
                                 <ComboBox x:Name="SkyMicrophone" Header="主控麦克风或声卡输入" PlaceholderText="请选择录音设备" HorizontalAlignment="Stretch" Visibility="Collapsed" />
                                 <Button x:Name="SkyRefreshInputs" Content="刷新录音设备" Visibility="Collapsed" />
                                 <TextBlock x:Name="SkyVoiceStatus" TextWrapping="Wrap" FontSize="12" AutomationProperties.LiveSetting="Polite" />

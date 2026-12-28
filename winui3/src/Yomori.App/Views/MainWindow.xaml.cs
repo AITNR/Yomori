@@ -3148,7 +3148,7 @@ public sealed partial class MainWindow : Window
 
     private async Task SwitchWorkspaceAsync(Views.TaskWorkspacePage workspace, string tag)
     {
-        CancelHeaderDrive("页面切换，已停止 Drive。", SkyStopReason.Navigation);
+        if (!PersistentHeader) CancelHeaderDrive("页面切换，已停止 Drive。", SkyStopReason.Navigation);
         if (CurrentChannelFlyout?.IsOpen == true) CurrentChannelFlyout.Hide();
         _scriptSettingsTransitionActive = true;
         try
@@ -3188,7 +3188,7 @@ public sealed partial class MainWindow : Window
 
     private void NavigateToCore(string tag, bool animate)
     {
-        CancelHeaderDrive("页面切换，已停止 Drive。", SkyStopReason.Navigation);
+        if (!PersistentHeader) CancelHeaderDrive("页面切换，已停止 Drive。", SkyStopReason.Navigation);
         if (CurrentChannelFlyout?.IsOpen == true) CurrentChannelFlyout.Hide();
         var returningHome = ContentFrame.Content is not null and not Views.HomePage;
         _homeEntrance.Stop();

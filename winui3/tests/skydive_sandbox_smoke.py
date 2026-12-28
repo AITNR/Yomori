@@ -63,7 +63,7 @@ def check(native, peer, voice, runtime=None, task=None, *, ordinary=False):
     try:
         if hr or not job.value or not process.value: raise RuntimeError(f'sky_launch HRESULT 0x{hr & 0xffffffff:08x}')
         config = json.dumps(dict(runtime=runtime or 'untrusted.dll', voice=voice, model='sd-fast', effort='low',
-                                 task=task, metrics=ordinary, probe=task is not None, audio_receipts=2 if voice else 0,
+                                 task=task, metrics=ordinary, interactive=ordinary, probe=task is not None, audio_receipts=2 if voice else 0,
                                  source=[1920, 1080] if ordinary or task is not None else None)).encode()
         os.write(parent_write, b'P'+len(config).to_bytes(4, 'little')+config)
         reader.start()

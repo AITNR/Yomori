@@ -40,8 +40,11 @@ public sealed partial class MainWindow
 
     private readonly DispatcherTimer _driveWatch = new() { Interval = TimeSpan.FromMilliseconds(350) };
     private CodexSessionCoordinator DriveSession => VM.CodexSessions;
+    private bool PersistentHeader => _headerDrive && _external == null && DriveSession.HeaderOwns &&
+        _driveTarget?.Controlled == true && HeaderDriveGroup.Visibility == Visibility.Visible &&
+        DriveStop.Visibility == Visibility.Visible && DriveStop.IsEnabled;
     private bool DriveConflict => _exiting || _headerStarting || _legacyPageStarting || _stopPending ||
-        _scriptSettingsTransitionActive || VM.IsRunning || VM.CanStop;
+        (_scriptSettingsTransitionActive && !PersistentHeader) || VM.IsRunning || VM.CanStop;
 
     private void AddSkydiveChoice()
     {
@@ -305,23 +308,23 @@ public sealed partial class MainWindow
         }
         bool error = _driveResult?.StartsWith("[SKY-", StringComparison.Ordinal) == true;
         DriveProgress.Visibility = waiting || error || _driveHint != null || _external != null || target == null || Environment.TickCount64 < _notSentUntil ? Visibility.Visible : Visibility.Collapsed;
-        DriveProgress.Text = _driveStopping ? "停止中" : paused ? "已暂停" : control?.WaitingForFrame == true ? "等待新帧" : control?.PreparingMic == true ? "开麦核验中" : recording ? $"{control!.Voice.Status} {control.Voice.Remaining}s" :
+        DriveProgress.Text = _driveStopping ? "停止中" : paused ? "已暂停" : control?.WaitingForFrame == true ? "等待新帧" : control?.PreparingMic == true ? "开麦核验中" : recording ? control!.Voice.Status :
             control?.ClosingRound == true ? "收尾中" : live && control!.HasInstruction ? "等待视频" : live && control!.Sending ? "发送中" :
             Environment.TickCount64 < _notSentUntil ? "未发送" : live && Environment.TickCount64 < _sentNoticeUntil ? "已发送" :
             live && control!.CurrentMicNotice is { } micNotice ? micNotice :
             live ? control!.LiveHint is { } hint ? (hint.StartsWith("AI · ", StringComparison.Ordinal) ? "共享 · AI 提示" : "共享 · 受限") : control.Progress ?? (control.StaticSharing ? "静态共享" : _driveHint ?? (target?.Monitor == true ? "整屏共享" : "共享中")) : running ? "连接中" : waiting ? "核验中" :
             _external != null ? "Agent 请求" : _driveHint ?? (error ? _driveResult!.Split(']')[0].TrimStart('[') : "未就绪");
-        ToolTipService.SetToolTip(DriveProgress, control?.WaitingForFrame == true ? "等待画面更新，已暂停操作并关闭麦克风。" : control?.LiveHint is { } note ? note : recording ? $"开麦 · 音量 {control!.Voice.Level}% · {_driveText}" : _driveResult ?? _driveText);
+        ToolTipService.SetToolTip(DriveProgress, control?.WaitingForFrame == true ? "等待画面更新，已暂停操作和音频发送。" : control?.LiveHint is { } note ? note : recording ? $"开麦 · 音量 {control!.Voice.Level}% · {_driveText}" : _driveResult ?? _driveText);
         DriveCommand.PlaceholderText = paused ? "暂停中，草稿保留" : live ? "输入问题或指令，回车发送" :
             waiting ? "正在连接，可编辑草稿" : target == null ? "请连接副会话" : "开始即共享并控制";
         DriveMic.IsEnabled = _external == null && live && control!.VoiceAllowed &&
             (recording || control.PreparingMic || control.MediaReady && !control.ClosingRound && !control.Sending);
         DriveMicIcon.Glyph = recording ? "\uE720" : "\uEC54";
         DriveMicIcon.Foreground = new SolidColorBrush(recording ? Microsoft.UI.Colors.OrangeRed : Microsoft.UI.Colors.Gray);
-        string mic = control?.PreparingMic == true ? "取消开麦" : recording ? "关闭麦克风，继续共享" :
+        string mic = control?.PreparingMic == true ? "取消开麦" : recording ? "关闭麦克风，已接受的任务仍可继续；停止请按 F8" :
             !VM.Config.Skydive.VoiceEnabled ? "请在设置 → Skydive 启用麦克风" : !live ? "开始共享后可开麦" :
             !control!.VoiceAllowed ? "录音设备不可用，请在设置中重新选择" : !control.MediaReady ? "等待新画面后可开麦" :
-            control.Sending || control.ClosingRound ? "当前指令处理后可开麦" : "开麦并实时发送，最多 15 秒";
+            control.Sending || control.ClosingRound ? "当前指令处理后可开麦" : "持续开麦并实时发送，再点关闭。任务完成不会关麦。";
         AutomationProperties.SetName(DriveMic, mic);
         ToolTipService.SetToolTip(DriveMic, mic);
         DrivePlayIcon.Glyph = running && !paused ? "\uE769" : "\uE768";
@@ -460,7 +463,8 @@ public sealed partial class MainWindow
         _driveHint = _driveResult = null;
         DriveTargetFlyout.Hide();
         bool succeeded = false;
-        bool Current() => generation == _driveGeneration && _headerDrive && !_driveStopping && !_exiting && ReferenceEquals(ContentFrame.Content, page);
+        bool Current() => generation == _driveGeneration && _headerDrive && !_driveStopping && !_exiting &&
+            (ReferenceEquals(ContentFrame.Content, page) || console && PersistentHeader);
         void Validate()
         {
             if (!Current() || !DriveCurrent(window) || !DriveSession.HeaderOwns || !ReferenceEquals(external, _external))

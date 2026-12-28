@@ -1,6 +1,8 @@
 MARYCOMPLEX/OpenDive @ ce92d3455ad58a07003ce7226f57e3b81c0dd61d
 Copyright (c) 2026 MARYCOMPLEX. MIT; see LICENSE.
 Initial port: a5ab2084ee5e2ef029bcac5bb662a683be9431a6.
+Interactive session behavior compared with b283c08347a8ca66637720e2a468bf3e4fa07fa8
+(unchanged upstream src and LICENSE). Local authorization and error handling differ.
 The bootstrap uses the initial port's confirm-only command extensions and
 label_text-only previews; the full drawing list is from the updated port.
 Updated bootstrap, stream drafts, queue replacement, inspect and video pacing
