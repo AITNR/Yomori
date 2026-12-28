@@ -32,8 +32,13 @@ internal static class McpTaskStartChecks
         Check(start.Start("b", ["1"]).Started && h.Appends == 1, "single idle remote append");
         h.IsRunning = false;
         h.RdpEnabled = false;
-        Check(start.Start("b", ["pick"]).Channels.Single() == "local", "respect existing RDP switch");
-        Check(start.Start(null, null).Started && h.Batch!.LocalTasks.Any(t => t.ChannelId == ""), "legacy full queue");
+        var local = start.Start("b", ["pick"]);
+        Check(local.Started && local.Channels.Single() == "local", "respect existing RDP switch");
+        var running = h.Batch;
+        Check(!start.Start(null, null).Started && ReferenceEquals(h.Batch, running), "full queue cannot replace a running batch");
+        h.IsRunning = false; // Finish the simulated local run before starting another batch.
+        Check(start.Start(null, null).Started && !ReferenceEquals(h.Batch, running)
+            && h.Batch!.LocalTasks.Any(t => t.ChannelId == ""), "legacy full queue");
         return Task.CompletedTask;
     }
 
