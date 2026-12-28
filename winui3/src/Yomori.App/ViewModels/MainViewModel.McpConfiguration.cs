@@ -3,6 +3,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Yomori.Models;
 using Yomori.Services;
+using Yomori.UseCases.Runs;
 
 namespace Yomori.ViewModels;
 
@@ -983,86 +984,22 @@ public sealed partial class MainViewModel
         return true;
     }
 
-    internal (bool Started, string Message, string[] Channels) StartFromMcp(string? channelId, IReadOnlyList<TaskConfig>? selectedTasks)
+    internal sealed class McpStartHost(MainViewModel owner) : IMcpStartHost
     {
-        if (ScriptTransferGate.BlocksStart) return (false, "脚本正在下载或更新，请稍后再启动。", []);
-
-        SaveConfig();
-
-        IEnumerable<TaskConfig> source;
-        if (selectedTasks is { Count: > 0 })
-        {
-            var picked = new List<TaskConfig>(selectedTasks.Count + 4);
-            var scopes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var t in selectedTasks)
-            {
-                var clone = t.Clone();
-                clone.Enabled = true;
-                picked.Add(clone);
-                scopes.Add(TaskScopePlanner.NormalizeId(t.ChannelId));
-            }
-            foreach (var finish in Tasks.Where(t => t.IsFinishTask &&
-                TaskCompatibilityGuard.IsEffectivelyEnabled(t) &&
-                scopes.Contains(TaskScopePlanner.NormalizeId(t.ChannelId))))
-                picked.Add(finish.Clone());
-            source = picked;
-        }
-        else if (!string.IsNullOrWhiteSpace(channelId))
-        {
-            var scope = TaskScopePlanner.NormalizeId(channelId);
-            source = Tasks.Where(t => string.Equals(TaskScopePlanner.NormalizeId(t.ChannelId), scope, StringComparison.OrdinalIgnoreCase));
-        }
-        else
-        {
-            source = Tasks;
-        }
-
-        var plan = RdpChannelPlanner.Plan(
-            source, Config.Rdp.Channels, RdpSettings.Enabled, localEnabled: Config.LocalExecutionEnabled);
-
-        if (plan.IsEmpty)
-        {
-            return (false, string.IsNullOrWhiteSpace(channelId)
-                ? "当前没有可执行的启用任务。"
-                : $"通道「{channelId}」没有可执行的任务。", []);
-        }
-
-        var blocked = TaskCompatibilityGuard.FirstEnabledIssue(
-            plan.LocalTasks.Concat(plan.ToLaunch.SelectMany(entry => entry.Tasks)));
-        if (blocked is not null)
-        {
-            LogCompatibilityRejection("mcp-start", blocked);
-            return (false, blocked.Reason, []);
-        }
-
-        var launched = plan.ToLaunch.Select(p => p.Channel.Id).ToList();
-        if (plan.LocalTasks.Count > 0) launched.Add("local");
-
-        if (string.IsNullOrWhiteSpace(channelId) && selectedTasks is not { Count: > 0 })
-        {
-            if (IsRunning) return (false, "任务队列已在运行中。", launched.ToArray());
-            _ = StartWithChannelAgentsAsync(plan);
-            return (true, "已启动日常任务队列。", launched.ToArray());
-        }
-
-        if (!IsRunning)
-        {
-            _ = StartWithChannelAgentsAsync(plan);
-            return (true, "已启动指定任务。", launched.ToArray());
-        }
-
-        if (plan.ToLaunch.Count == 1 && plan.LocalTasks.Count == 0)
-        {
-            var target = plan.ToLaunch[0];
-            if (ActiveRunForScope(target.Channel.Id) is not null)
-                return (false, $"通道「{target.Channel.DisplayName}」已在运行中。", [target.Channel.Id]);
-            if (_runAbortRequested)
-                return (false, "当前队列正在停止，请稍后再试。", []);
-            _ = StartAdditionalScopeFromMcpAsync(target);
-            return (true, $"已为通道「{target.Channel.DisplayName}」追加启动任务。", [target.Channel.Id]);
-        }
-
-        return (false, "任务队列已在运行中，请先停止或按单个空闲通道启动。", []);
+        public IReadOnlyList<RdpChannel> Channels => owner.Config.Rdp.Channels;
+        public IReadOnlyList<TaskConfig> ConfiguredTasks => owner.Config.Tasks;
+        public IReadOnlyList<TaskConfig> Queue => owner.Tasks;
+        public bool RdpEnabled => owner.RdpSettings.Enabled;
+        public bool LocalEnabled => owner.Config.LocalExecutionEnabled;
+        public bool TransferBusy => ScriptTransferGate.BlocksStart;
+        public bool IsRunning => owner.IsRunning;
+        public bool Stopping => owner._runAbortRequested;
+        public string StatusText => owner.PanelStatusText;
+        public bool IsActive(string channelId) => owner.ActiveRunForScope(channelId) is not null;
+        public void SaveConfig() => owner.SaveConfig();
+        public void RejectCompatibility(TaskCompatibilityIssue issue) => owner.LogCompatibilityRejection("mcp-start", issue);
+        public void StartBatch(ExecutionPlan plan) => _ = owner.StartWithChannelAgentsAsync(plan);
+        public void Append(ChannelPlan target) => _ = owner.StartAdditionalScopeFromMcpAsync(target);
     }
 
     private async Task StartAdditionalScopeFromMcpAsync(ChannelPlan target)

@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml;
 using ConfigSaveCoordinator = Yomori.UseCases.Configuration.ConfigSaveCoordinator;
 using ApplyTaskToggles = Yomori.UseCases.Editing.ApplyTaskToggles;
 using Yomori.Services;
+using Yomori.UseCases.Runs;
 
 namespace Yomori;
 
@@ -67,7 +68,8 @@ public partial class App : Application
 
         ViewModel.Initialize();
 
-        McpServer = new YomoriMcpServer(ViewModel, MainWindow.DispatcherQueue, ViewModel.AppendLog);
+        var taskStart = new McpTaskStart(new ViewModels.MainViewModel.McpStartHost(ViewModel));
+        McpServer = new YomoriMcpServer(ViewModel, MainWindow.DispatcherQueue, ViewModel.AppendLog, taskStart);
         McpServer.Start();
 
         // 配置读完之后才能拿到真正的「窗口背景」取值，所以背景在这里落一次

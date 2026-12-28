@@ -16,6 +16,8 @@ using Yomori.ViewModels;
 
 namespace Yomori.Services;
 
+using Yomori.UseCases.Runs;
+
 public sealed partial class YomoriMcpServer : IDisposable
 {
     public const int DefaultPort = 23100;
@@ -75,6 +77,7 @@ public sealed partial class YomoriMcpServer : IDisposable
     };
 
     private readonly MainViewModel _vm;
+    private readonly IMcpTaskStart _taskStart;
     private readonly DispatcherQueue _dispatcher;
     private readonly Action<string> _log;
     private readonly LocalMcpAccess _access;
@@ -93,8 +96,12 @@ public sealed partial class YomoriMcpServer : IDisposable
     private int _port, _disposed;
 
     public YomoriMcpServer(MainViewModel vm, DispatcherQueue dispatcher, Action<string> log)
+        : this(vm, dispatcher, log, new McpTaskStart(new MainViewModel.McpStartHost(vm))) { }
+
+    internal YomoriMcpServer(MainViewModel vm, DispatcherQueue dispatcher, Action<string> log, IMcpTaskStart taskStart)
     {
         (_vm, _dispatcher, _log) = (vm, dispatcher, log);
+        _taskStart = taskStart;
         _access = new LocalMcpAccess(Environment.GetEnvironmentVariable("YOMORI_MCP_TOKEN"));
         _envDisabled = EnvFlag("YOMORI_MCP_DISABLE");
         _envEnabled = !_envDisabled && EnvFlag("YOMORI_MCP_ENABLE");
@@ -703,6 +710,14 @@ public sealed partial class YomoriMcpServer : IDisposable
         if (act != "list" && (args.View is not null || args.Limit is not null || args.Cursor is not null))
             return Err("view、limit、cursor 只用于 list，不会启动或修改队列。");
 
+        if (act == "start")
+        {
+            var result = _taskStart.Start(args.EffectiveChannel, args.Tasks);
+            if (result.InvalidSelection) return Err(result.Message);
+            return Ok(new { started = result.Started, isRunning = result.IsRunning, message = result.Message,
+                channels = result.Channels, statusText = result.StatusText });
+        }
+
         string? filterId = null;
         if (!string.IsNullOrWhiteSpace(args.EffectiveChannel))
         {
@@ -711,26 +726,6 @@ public sealed partial class YomoriMcpServer : IDisposable
             filterId = matched.Channel.Id;
         }
 
-        if (act == "start")
-        {
-            List<TaskConfig>? picked = null;
-            if (args.Tasks is { Length: > 0 } queries)
-            {
-                var candidates = QueueBrowseTasks()
-                    .Where(t => filterId is null || string.Equals(t.ChannelId, filterId, StringComparison.OrdinalIgnoreCase))
-                    .ToList();
-                picked = new List<TaskConfig>(queries.Length);
-                foreach (var raw in queries)
-                {
-                    var q = (raw ?? string.Empty).Trim();
-                    var hit = FindTaskByQuery(candidates, q);
-                    if (hit is null) return Err($"找不到任务「{q}」");
-                    if (!picked.Contains(hit)) picked.Add(hit);
-                }
-            }
-            var (started, message, channels) = _vm.StartFromMcp(filterId, picked);
-            return Ok(new { started, isRunning = _vm.IsRunning, message, channels, statusText = _vm.PanelStatusText });
-        }
         if (act == "stop")
         {
             var stopScriptOnly = args.StopScriptOnly == true;
@@ -750,7 +745,7 @@ public sealed partial class YomoriMcpServer : IDisposable
             var candidates = QueueBrowseTasks()
                 .Where(t => filterId is null || string.Equals(t.ChannelId, filterId, StringComparison.OrdinalIgnoreCase))
                 .ToList();
-            var hit = FindTaskByQuery(candidates, q);
+            var hit = LegacyQueueQuery.Find(candidates, q);
             if (hit is null) return Err($"找不到任务「{q}」");
             hit.Enabled = act == "enable";
             _vm.FlushAutoSave();
@@ -778,17 +773,7 @@ public sealed partial class YomoriMcpServer : IDisposable
         return Ok(new { isRunning = _vm.IsRunning, currentTask = _vm.PanelCurrentTask, progress = _vm.PanelProgressText, tasks });
     });
 
-    private static TaskConfig? FindTaskByQuery(List<TaskConfig> candidates, string query)
-    {
-        if (query.Length == 0) return null;
-        if (int.TryParse(query, out var idx) && idx >= 1 && idx <= candidates.Count) return candidates[idx - 1];
-        return candidates.FirstOrDefault(t => string.Equals(t.McpTaskId, query, StringComparison.OrdinalIgnoreCase))
-            ?? candidates.FirstOrDefault(t => string.Equals(t.DisplayName, query, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(t.Name, query, StringComparison.OrdinalIgnoreCase));
-    }
-
-    private IEnumerable<TaskConfig> QueueBrowseTasks() => _vm.Config.Tasks
-        .Where(t => t is not null && !string.Equals(t.TaskKind, TaskKinds.Finish, StringComparison.OrdinalIgnoreCase));
+    private IEnumerable<TaskConfig> QueueBrowseTasks() => LegacyQueueQuery.Ordinary(_vm.Config.Tasks);
 
     private McpBrowse.TaskRow[] BrowseTaskRows() => QueueBrowseTasks()
         .Select((t, i) => new McpBrowse.TaskRow(i + 1, t.ChannelId, t.DisplayName, t.Enabled, t.TaskKind)).ToArray();
