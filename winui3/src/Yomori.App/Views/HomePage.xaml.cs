@@ -18,7 +18,7 @@ using Yomori.Helpers;
 using Yomori.Models;
 using Yomori.Services;
 using Yomori.ViewModels;
-using SettingKey = Yomori.ViewModels.MainViewModel.SettingKey;
+using SettingKey = Yomori.ViewModels.SettingKey;
 
 namespace Yomori.Views;
 
@@ -40,7 +40,7 @@ public sealed partial class HomePage : Page
     private readonly ViewMotion _hudMotion = new();
     private bool _syncingDrawerSwitches;
     private long _drawerNavigationGeneration;
-    private MainViewModel.SettingsReadOnlySnapshot? _drawerDisplayedSettings;
+    private SettingsReadOnlySnapshot? _drawerDisplayedSettings;
     private readonly Dictionary<SettingKey, bool> _drawerPendingSettings = new();
     private DispatcherQueueTimer? _bannerNoticeTimer;
     private Storyboard? _drawerBoard;
@@ -50,7 +50,7 @@ public sealed partial class HomePage : Page
         InitializeComponent();
     }
 
-    public MainViewModel VM => App.ViewModel;
+    public HomePageModel VM => App.Home;
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
     {
@@ -113,7 +113,7 @@ public sealed partial class HomePage : Page
             return;
         }
 
-        if (e.PropertyName is nameof(MainViewModel.SettingsSnapshot) or nameof(MainViewModel.CalendarModeActive))
+        if (e.PropertyName is nameof(HomePageModel.SettingsSnapshot) or nameof(HomePageModel.CalendarModeActive))
         {
             var generation = _drawerNavigationGeneration;
             if (DispatcherQueue.HasThreadAccess) SyncDrawerSwitches();
@@ -125,7 +125,7 @@ public sealed partial class HomePage : Page
             return;
         }
 
-        if (e.PropertyName is nameof(MainViewModel.Channels))
+        if (e.PropertyName is nameof(PageChange.Channels))
         {
             _homeChannelsSubscription?.Dispose();
             _homeChannelsSubscription = VM.WatchHomeChannels(OnChannelsCollectionChanged);
@@ -133,13 +133,13 @@ public sealed partial class HomePage : Page
             return;
         }
 
-        if (e.PropertyName is nameof(MainViewModel.SelectedScope)
-            or nameof(MainViewModel.ScopeOwnerText)
-            or nameof(MainViewModel.StatsAverageText)
-            or nameof(MainViewModel.IsRunning)
-            or nameof(MainViewModel.CanPause)
-            or nameof(MainViewModel.PanelCurrentTask)
-            or nameof(MainViewModel.PanelProgressText))
+        if (e.PropertyName is nameof(PageChange.SelectedScope)
+            or nameof(HomePageModel.ScopeOwnerText)
+            or nameof(HomePageModel.StatsAverageText)
+            or nameof(HomePageModel.IsRunning)
+            or nameof(HomePageModel.CanPause)
+            or nameof(HomePageModel.PanelCurrentTask)
+            or nameof(HomePageModel.PanelProgressText))
         {
             RefreshAllStageWidgets();
         }
@@ -493,7 +493,7 @@ public sealed partial class HomePage : Page
         return btn;
     }
 
-    private UIElement BuildQuickTaskRow(MainViewModel.HomeQuickTaskView task, ResourceDictionary resources, bool compact)
+    private UIElement BuildQuickTaskRow(HomeQuickTaskView task, ResourceDictionary resources, bool compact)
     {
         var row = new Grid
         {
@@ -565,14 +565,7 @@ public sealed partial class HomePage : Page
             : current;
         HeroRunningProgressText.Text = VM.PanelProgressText;
 
-        var done = 0;
-        var total = 0;
-        foreach (var s in VM.Sessions)
-        {
-            done += s.Progress;
-            total += s.Total;
-        }
-        HeroRunningProgressBar.Value = total > 0 ? Math.Clamp((double)done / total, 0d, 1d) : 0d;
+        HeroRunningProgressBar.Value = VM.ProgressFraction;
 
         var paused = !VM.CanPause;
         HeroPauseResumeGlyph.Glyph = paused ? "\uE768" : "\uE769";
@@ -739,7 +732,7 @@ public sealed partial class HomePage : Page
         var requested = toggle.IsOn;
         if (requested == actual) return;
         var generation = _drawerNavigationGeneration;
-        var command = new MainViewModel.SetSettingsBooleanCommand(key, requested, revision, Guid.NewGuid().ToString("N"));
+        var command = new SetSettingsBooleanCommand(key, requested, revision, Guid.NewGuid().ToString("N"));
         _drawerPendingSettings.Add(key, requested);
         // Trim 必须立即取消待执行回收，不得排在已到期的 Tick 后。
         if (key == SettingKey.TrimWorkingSetOnIdle)
@@ -755,7 +748,7 @@ public sealed partial class HomePage : Page
         }
     }
 
-    private void SubmitDrawerSetting(MainViewModel.SetSettingsBooleanCommand command, long generation)
+    private void SubmitDrawerSetting(SetSettingsBooleanCommand command, long generation)
     {
         if (!_isPageActive || generation != _drawerNavigationGeneration) return;
         try

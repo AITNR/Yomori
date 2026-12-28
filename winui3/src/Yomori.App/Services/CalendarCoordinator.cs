@@ -162,7 +162,7 @@ internal static class CalendarCoordinator
     // the handoff evidence to link a claim; it never registers, starts or finishes a session.
     internal static bool WasHandedOff<TSession>(bool remote, TSession? previous, TSession? current,
         Func<TSession, bool> hasCommand, Func<TSession, bool> completionReported,
-        Func<TSession, string?> statusText, Func<TSession, bool> isPending) where TSession : class
+        Func<TSession, bool> localRunnerStarted, Func<TSession, bool> isPending) where TSession : class
     {
         if (current is null || ReferenceEquals(previous, current)) return false;
         if (remote)
@@ -171,10 +171,7 @@ internal static class CalendarCoordinator
             if (completionReported(current)) return false;
             return isPending(current);
         }
-        if (completionReported(current) && string.Equals(statusText(current), "本地执行启动失败",
-                StringComparison.Ordinal))
-            return false;
-        return isPending(current) || completionReported(current);
+        return localRunnerStarted(current) && (isPending(current) || completionReported(current));
     }
 
     // Before each asynchronous connection boundary and the actual write, require the same

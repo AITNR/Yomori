@@ -1390,7 +1390,7 @@ class LocalScriptLifecycle(unittest.TestCase):
                 "scope, out scriptExited)", "catch (Exception error) when (scope.Started)",
                 "step.Cleanup.Record(new CleanupResult(false,", "throw;")
         ordered(method(self.runner, "RunOneTaskCore"), "launchedAt = DateTime.UtcNow.ToFileTimeUtc()",
-                "process = ProcessLauncher.Start(", "TrackProcess(process)", "scope.Begin(process.Pid, launchedAt)",
+                "process = StartScript(", "TrackProcess(process)", "scope.Begin(process.Pid, launchedAt)",
                 "started();", "scope.Follow(worker.Pid)", "scope.Observe()", "scope.Follow(owner.Pid)")
         begin = method(self.TaskProcessScope, "RegisterLaunch")
         ordered(begin, "var session = _access.CurrentSession()",
@@ -1483,7 +1483,7 @@ class LocalScriptLifecycle(unittest.TestCase):
 
     def test_launch_exception_closes_log_tail_before_reporting_failure(self):
         core = method(self.runner, "RunOneTaskCore")
-        ordered(core, "StartExternalLogTail(", "process = ProcessLauncher.Start(", "catch (Exception ex)",
+        ordered(core, "StartExternalLogTail(", "process = StartScript(", "catch (Exception ex)",
                 "StopExternalLogTail(task)", "step.Cleanup.Record(new CleanupResult(false,", "return RunOutcome.CleanupUnconfirmed;",
                 "MarkTaskError(message, name)", "RaiseTaskCompleted(", "abnormal: true)", "return RunOutcome.",
                 "TrackProcess(process)", "scope.Begin(process.Pid, launchedAt)", "started();")
@@ -2656,7 +2656,7 @@ class LocalScriptLifecycle(unittest.TestCase):
                 "waitPoll(100)", "return null;")
         core = method(self.runner, "RunOneTaskCore")
         ordered(core, "ScriptLaunchConfirmation.WaitForOkWorker(", "() => stopwatch.Elapsed.TotalSeconds",
-                "() => _stopRequested || step.Cleanup.Failure is not null", "() => ProcessLauncher.FindStartedChild(",
+                "() => _stopRequested || step.Cleanup.Failure is not null", "() => FindWorker(",
                 "windowDiagnostics.EndObservation", "milliseconds => WaitPoll(milliseconds)", "if (worker is not null)",
                 "if (!confirmed && !_stopRequested && step.Cleanup.Failure is null)", "MarkTaskError(",
                 "ConfirmLaunchSuccess(", "windowDiagnostics, step.Cleanup)",
@@ -2688,7 +2688,7 @@ class LocalScriptLifecycle(unittest.TestCase):
         ordered(run, "finally", "StopAllExternalLogTails()", "QueueAllTrackedProcessesForDisposeIfFinished(markRunFinished: true)")
 
     def test_parent_stats_and_completion_are_deferred_until_cleanup_resolves(self):
-        core = method(self.runner, "RunOneTaskCore").split("process=ProcessLauncher.Start(", 1)[1]
+        core = method(self.runner, "RunOneTaskCore").split("process=StartScript(", 1)[1]
         after_start = core.split("started();", 1)[1]
         for chunk in (after_start, method(self.runner, "RunWaitTask"), method(self.steps, "RunWaitTask"),
                       method(self.runner, "RunOneTask")):

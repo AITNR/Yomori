@@ -286,7 +286,7 @@ internal sealed class InitWizardController
     private void FireFailed(InitWizardFailureReport report, string diagnostic)
     {
         FailureLog.Write("init-wizard.failure-reported", correlation: _diagnosticId, observations: report.ExhaustedRetries);
-        Fire("failure-log", () => App.ViewModel.AppendLog(
+        Fire("failure-log", () => App.Wizard.AppendLog(
             $"[初始化向导] {report.Location}失败。{report.Reason} 诊断编号 {_diagnosticId}。{Environment.NewLine}{diagnostic.TrimEnd()}"));
         Fire("failed", () => Failed?.Invoke(report));
     }

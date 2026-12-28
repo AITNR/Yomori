@@ -7,7 +7,7 @@ namespace Yomori.Views;
 
 public sealed partial class SettingsPage
 {
-    private MainViewModel.StartupPreference? _startupDisplayed;
+    private StartupPreference? _startupDisplayed;
     private bool? _startupPending;
     private bool _syncStartupToggle;
 
@@ -44,7 +44,7 @@ public sealed partial class SettingsPage
         }
         if (toggle.IsOn == displayed.Enabled) return;
         var generation = _loadGeneration;
-        var command = new MainViewModel.StartupPreferenceCommand(toggle.IsOn,
+        var command = new StartupPreferenceCommand(toggle.IsOn,
             displayed.Revision, Guid.NewGuid().ToString("N")[..12]);
         _startupPending = toggle.IsOn;
         if (!DispatcherQueue.TryEnqueue(() => SubmitStartupPreference(command, generation)))
@@ -55,7 +55,7 @@ public sealed partial class SettingsPage
         }
     }
 
-    private void SubmitStartupPreference(MainViewModel.StartupPreferenceCommand command, long generation)
+    private void SubmitStartupPreference(StartupPreferenceCommand command, long generation)
     {
         if (!IsCurrentLoad(generation)) return;
         try

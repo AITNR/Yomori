@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Yomori.Models;
 using Yomori.Services;
+using Yomori.UseCases.Scheduling;
 
 namespace Yomori.ViewModels;
 
@@ -92,7 +93,7 @@ public sealed partial class MainViewModel
 
     internal async Task<string> StartDailyPlanAsync(DateOnly day, long expectedRevision)
     {
-        if (_dailyStarting || _pendingScriptStarts > 0 || ScriptTransferGate.BlocksStart
+        if (_dailyStarting || StartPending || ScriptTransferGate.BlocksStart
             || (IsRunning && _runAbortRequested))
             return "当前正在启动、停止或传输脚本，请稍后再试。";
         if (day != DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local)) return "只可手动启动今天的安排。";
@@ -154,8 +155,8 @@ public sealed partial class MainViewModel
                     return;
                 }
 
-                if (!IsRunning) StartCore(plan, ChannelLaunchPolicy.OnlineOnly);
-                else AddDailyScopes(plan);
+                CalendarSchedule.Dispatch(IsRunning, () => StartCore(plan, ChannelLaunchPolicy.OnlineOnly),
+                    () => AddDailyScopes(plan));
                 var batchId = _runBatch.Id;
                 try { DailyPlans.NoteBatch(day, claim.Token, batchId); }
                 catch (Exception error) { FailureLog.Write("daily-plan.link-batch", error, batchId); }

@@ -108,6 +108,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("RDP probes distinguish missing files from unreadable data and TCP query failure", TestRdpProbeReadFailures),
     ("TaskConfig.Clone detaches listeners and deep copies subtasks", () => { TestTaskConfigClone(); return Task.CompletedTask; }),
     ("Unconfigured catalog tasks survive reload and do not start a channel", () => { TestCatalogTaskPlanning(); return Task.CompletedTask; }),
+    ("Script preparation failure cannot start a process", TestScriptPreparationBoundary),
     ("Legacy MAS tasks fail once locally and the queue continues", TestLegacyMasRunnerCompatibility),
     ("Client modes preserve legacy routing and recognize direct_gpu", () => { TestClientModes(); return Task.CompletedTask; }),
     ("Script MCP catalog, direct transfer, import, save and undo", YomoriMcpServer.CheckAsync),
@@ -140,6 +141,7 @@ var tests = new (string Name, Func<Task> Run)[]
     }),
     ("Channel removal preserves cancelled queues and rejects stale decisions", ChannelRemovalChecks.Run),
     ("MCP start resolves detached selections and admits only idle single-channel appends", McpTaskStartChecks.Run),
+    ("Script workspace retains failed downloads and rejects stale cleanup", WorkspaceChecks.Run),
     ("Surface leases isolate remounts, frame evidence and retired GPU cleanup", SurfaceMountChecks.Run),
     ("OneDragon binds and updates the installed launcher family and runs source checkouts", OneDragonInstallationChecks.Run),
     ("GPU log panel preserves order, archive and explicit early end", TestTaskLogPanel),
@@ -1673,6 +1675,33 @@ static void TestCatalogTaskPlanning()
     Assert(RdpChannelPlanner.Plan(new[] { legacyFinish }, null, rdpEnabled: false)
             .LocalTasks.SequenceEqual(new[] { legacyFinish }),
         "unsanitized disabled finish legacy task still reaches local execution");
+}
+
+static async Task TestScriptPreparationBoundary()
+{
+    using var fixture = new RunnerFixture();
+    var task = new TaskConfig { Enabled = true, TaskKind = TaskKinds.Script, Order = 1,
+        Name = "prepare-only", ScriptPath = Path.Combine(fixture.Path, "missing.cmd") };
+    var prepared = 0;
+    var launched = 0;
+    var completed = 0;
+    var runner = new ScriptRunner(new[] { task }, false, 0, new FileLogger(fixture.LogDir),
+        new RuntimeStatsManager(fixture.StatsDir), false)
+    {
+        PrepareScript = (_, _, _) =>
+        {
+            Interlocked.Increment(ref prepared);
+            return new(Yomori.Services.Scripting.ScriptLaunchService.PreparationStatus.ScriptNotFound);
+        },
+        StartScript = (_, _, _, _) =>
+        {
+            Interlocked.Increment(ref launched);
+            throw new InvalidOperationException("unexpected process launch");
+        },
+    };
+    runner.TaskCompleted += (_, _) => Interlocked.Increment(ref completed);
+    await runner.RunAsync().WaitAsync(TimeSpan.FromSeconds(15));
+    Assert(prepared == 1 && launched == 0 && completed == 1, "preparation failure must settle once without launching");
 }
 
 static async Task TestLegacyMasRunnerCompatibility()

@@ -1,6 +1,6 @@
 using Microsoft.UI.Xaml.Controls;
 using Yomori.Services;
-using static Yomori.ViewModels.MainViewModel;
+using Yomori.ViewModels;
 
 namespace Yomori.Views;
 

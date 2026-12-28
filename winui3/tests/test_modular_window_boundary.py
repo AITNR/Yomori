@@ -38,7 +38,7 @@ class MainWindowBoundaryChecks(unittest.TestCase):
         self.assertNotIn("VM.ScopeTasks.Count", window)
         self.assertIn("LegacyScopeTaskCount => ScopeTasks.Count", source)
         renderer = read_csharp(VIEWS / "RdpView.xaml.cs")
-        self.assertEqual(renderer.count("App.ViewModel.RdpSurfaceSoftwareOnly"), 2)
+        self.assertEqual(renderer.count("App.Renderer.RdpSurfaceSoftwareOnly"), 2)
         self.assertNotIn("App.ViewModel.RdpSettings", renderer)
         self.assertIn("RdpSurfaceSoftwareOnly => RenderBackends.Normalize(RdpSettings.RenderBackend) == RenderBackends.Software", source)
         self.assertIn("VM.CheckScriptAdaptations(correlation)", read_csharp(VIEWS / "MainWindow.ScriptAdaptations.cs"))

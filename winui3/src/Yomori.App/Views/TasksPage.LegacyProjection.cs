@@ -8,8 +8,8 @@ namespace Yomori.Views;
 
 public sealed partial class TasksPage
 {
-    private MainViewModel.LegacyTaskPageSession? _legacyTasks;
-    private MainViewModel.LegacyTaskPageSession LegacyTasks => _legacyTasks ??= VM.CreateLegacyTaskPageSession();
+    private ILegacyTaskSession? _legacyTasks;
+    private ILegacyTaskSession LegacyTasks => _legacyTasks ??= App.CreateLegacyTaskSession();
     public ReadOnlyObservableCollection<TaskConfig> LegacyScopeRows => LegacyTasks.ScopeTasks;
 
     private DispatcherQueueTimer? _legacyDraftTimer;

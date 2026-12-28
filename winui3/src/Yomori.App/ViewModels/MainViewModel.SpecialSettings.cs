@@ -4,18 +4,21 @@ using Yomori.Services;
 
 namespace Yomori.ViewModels;
 
+internal enum SpecialSettingKey
+{
+    LowChromaAvc444, AutoReturnToControllerSession, UuSessionFix, ChannelPasswordNeverExpires,
+    Telemetry, DeveloperMode, EmbeddedRdpFps,
+}
+
+internal readonly record struct SpecialSettingSnapshot(bool Value, long Revision, string RequestId, bool Busy, string Status);
+
+internal readonly record struct SpecialSettingCommand(SpecialSettingKey Key, bool Value, long ExpectedRevision, string RequestId);
+
+internal readonly record struct SpecialSettingResult(bool Saved, bool Applied, bool RolledBack, bool SystemAligned,
+    SpecialSettingSnapshot Snapshot, string Error);
+
 public sealed partial class MainViewModel
 {
-    internal enum SpecialSettingKey
-    {
-        LowChromaAvc444, AutoReturnToControllerSession, UuSessionFix, ChannelPasswordNeverExpires,
-        Telemetry, DeveloperMode, EmbeddedRdpFps,
-    }
-
-    internal readonly record struct SpecialSettingSnapshot(bool Value, long Revision, string RequestId, bool Busy, string Status);
-    internal readonly record struct SpecialSettingCommand(SpecialSettingKey Key, bool Value, long ExpectedRevision, string RequestId);
-    internal readonly record struct SpecialSettingResult(bool Saved, bool Applied, bool RolledBack, bool SystemAligned,
-        SpecialSettingSnapshot Snapshot, string Error);
 
     private readonly object _specialSettingsGate = new();
     private readonly long[] _specialRevisions = new long[Enum.GetValues<SpecialSettingKey>().Length];

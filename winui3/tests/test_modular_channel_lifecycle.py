@@ -140,8 +140,9 @@ class ChannelLifecycleChecks(unittest.TestCase):
                      "if (answer == ContentDialogResult.Primary && localGaps)", "RepairLocal(gaps)")
         self.assertNotRegex(loop.split("RepairLocal(gaps)", 1)[1], r"\b(return|break)\b")
         mcp = block(vm, " ConnectChannelFromMcpAsync(")
-        self.ordered(mcp, "allowInteractiveRepair: false", "Config.Rdp.Channels.Contains(channel)",
-                     "TryConnectChannelFromMcp(")
+        self.ordered(mcp, "target = GetAgentTarget(channel)", "allowInteractiveRepair: false",
+                     "Config.Rdp.Channels.Contains(channel)", "GetAgentTarget(channel) == target",
+                     "ReferenceEquals(channel, Config.Rdp.Channels.FirstOrDefault(", "TryConnectChannelFromMcp(channel,")
 
     def assert_readiness_deployment_boundaries(self, gate, probe, deploy, service, vm):
         self.assertIn("internal static Check CheckTarget(Target target) => ChannelReadinessProbe.CheckTarget(target);", compact(gate))
@@ -750,12 +751,21 @@ class ChannelLifecycleChecks(unittest.TestCase):
         self.assertTrue(prompt)
         self.assertNotRegex(before_prompt, r"Tasks\.Remove\(|\.ChannelId\s*=|SaveConfig\(|DisposeMstscaxSurface\(")
         self.ordered(body, "ChannelRemovalPlan.Prepare(", "await PromptReassignAsync(plan.Prompt)",
-                     "plan.TryApplyTasks(", "TaskListRevision", "IsRunning || IsRdpBusy || _applyingConfig",
+                     "CaptureRemovedChannelResources(id)", "plan.Commit(", "TaskListRevision", "IsRunning || IsRdpBusy || _applyingConfig",
                      "if (result == ChannelRemovalResult.Cancelled) return;",
                      "if (result != ChannelRemovalResult.Applied)", "return;",
-                     "Config.Rdp.Channels.Remove(channel);", "_channelMstsc.Remove(",
-                     "DisposeMstscaxSurface(", "SaveConfig();", "ReloadChannels();")
-        self.assertNotIn("await ", body[body.index("Config.Rdp.Channels.Remove(channel);"):])
+                     "var released = release();", "ReloadChannels();", "if (!released)")
+        self.assertNotIn("SaveConfig(", body)
+        plan = (APP / 'Application/Editing/ChannelRemovalPlan.cs').read_text(encoding='utf-8-sig')
+        self.ordered(plan, 'if (_consumed)', 'if (target is null)', 'if (busy', 'SequenceEqual(current)',
+                     'save.TrySaveEdit(', 'void Apply()', 'channels.RemoveAt(index)', 'void Rollback()',
+                     'channels.Insert(index', 'tasks.Insert(', 'Restore(restoreSelection)')
+        self.assertEqual(plan.count('save.TrySaveEdit('), 1)
+        release = source('MainViewModel.ChannelRemoval')
+        self.ordered(release, 'if (Reused())', 'current.Equals(client)', '_channelMstsc.Remove(id)',
+                     'ReferenceEquals(embedded, GetSurfaceClient(id))', 'DisposeSurface(id)', 'lock (GetChannelMstscaxLock(id))',
+                     'ReferenceEquals(target, now)', 'ReferenceEquals(capture, bound)', '_channelMstscax.TryRemove(',
+                     'DisposeCaptureSession(id, capture)', 'surface.Dispose()')
         dialog = block(vm, "Task<string?> PromptReassignAsync(")
         self.assertNotIn("TaskScopePlanner.LocalScopeId", dialog)
         self.assertNotIn("ChannelScopes", dialog)
@@ -771,7 +781,7 @@ class ChannelLifecycleChecks(unittest.TestCase):
         manager = session_lifecycle_source()
         vm = source("MainViewModel")
         self.assertNotIn("ReconcileBindings(", block(vm, "void ReloadChannels("))
-        self.ordered(block(vm, "Task RemoveChannelAsync("), "Config.Rdp.Channels.Remove(channel);", "SaveConfig();", "ReloadChannels();")
+        self.ordered(block(vm, "Task RemoveChannelAsync("), "plan.Commit(", "if (result != ChannelRemovalResult.Applied)", "release();", "ReloadChannels();")
         self.ordered(block(vm, "Task ImportConfigAsync("), "ReloadChannels(refreshReadiness: false);",
                      "saved = ConfigSaveCoordinator.SaveNow(", "if (!saved) throw new IOException(")
         reconcile = block(manager, "void ReconcileBindings(")
@@ -845,7 +855,11 @@ class ChannelLifecycleChecks(unittest.TestCase):
                      "return false;")
         self.assertIn("new EndpointCloseFence(gateway.Port)", block(manager, "private GatewayRelease? ReleaseEndpointLocked("))
         self.assertIn("EndpointCloseFence(int port) => Port = port;", manager)
-        self.assertEqual(vm.count("waitForClose: !_dispatcher.HasThreadAccess"), 3)
+        self.assertEqual(vm.count("_agentSessions.GetOrCreate("), 3)
+        self.assertEqual(vm.count("waitForClose: !_dispatcher.HasThreadAccess"), 2)
+        connect = block(vm, "private bool TryConnectChannelFromMcp(")
+        self.ordered(connect, "_agentSessions.GetOrCreate(channel, waitForClose: false);",
+                     "if (UsesMstscaxMode)", "if (IsEmbeddedMode)", "ConnectSurfaceNow(channel)")
         self.assertIn("if (startListener) GetOrCreate(channel, waitForClose: false);", manager)
         self.assertNotIn("CloseReleased(stale);", get.replace("QueueCloseReleased(stale);", ""))
         self.assertIn("if (stale is not null) { QueueCloseReleased(stale);", compact(get))
@@ -945,8 +959,10 @@ class ChannelLifecycleChecks(unittest.TestCase):
         self.ordered(drop, "lock (_endpointLeaseGate)", "_endpointLeaseEnded = true;", "lease = _endpointLease;",
                      "_endpointLease = null;", "lease?.Dispose();")
         self.assertNotIn("Dispose", block(drop, "lock (_endpointLeaseGate)"))
-        self.ordered(block(vm, "void FinishRunPart("), "if (!batch.TryCompleteAndRetire(session, result,",
-                     "() => EndStallPreview(session),", "session.ReleaseEndpointLease)) return;")
+        self.ordered(block(vm, 'void FinishRunPart('), 'RunLifecycle.CompletePart(', '() => EndStallPreview(session),')
+        lifecycle = (APP / 'Application/Runs/RunLifecycle.cs').read_text(encoding='utf-8-sig')
+        self.ordered(block(lifecycle, 'bool CompletePart('), 'batch.TryCompleteAndRetire(session, result,',
+                     'endStall, session.ReleaseEndpointLease)) return false;', 'PublishAccepted(')
         self.ordered(block(source("RunBatch"), "bool TryCompleteAndRetire("),
                      "if (!TryComplete(session, result)) return false;", "try", 'RetireStep("run.release-stall-preview", endStall);',
                      'finally { RetireStep("run.release-endpoint-lease", releaseEndpointLease); }', "return true;")

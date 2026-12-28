@@ -320,6 +320,8 @@ public sealed class RdpChannelSession
 
     /// <summary>"跑完了"这件事是否已经收尾（保证一轮指令只收尾一次）。</summary>
     public bool CompletionReported => _completionReported;
+    internal bool LocalRunnerStarted { get; private set; }
+    internal void MarkLocalRunnerStarted() => LocalRunnerStarted = true;
 
     // ---------------- 停止请求的投递状态 ----------------
 
@@ -401,6 +403,7 @@ public sealed class RdpChannelSession
     /// </summary>
     public void BeginLocal(int total)
     {
+        LocalRunnerStarted = false;
         _invalidChannelEvents.End();
         Total = total;
         Progress = 0;

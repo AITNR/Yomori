@@ -33,9 +33,18 @@ class EntryBoundaryChecks(unittest.TestCase):
     def test_mcp_start_and_toggles_resolve_global_indexes_before_scope_checks(self):
         server = read(APP / 'Services/YomoriMcpServer.cs')
         action = server.split('if (act is "enable" or "disable")', 1)[1].split('if (act != "list")', 1)[0]
-        self.assertIn('LegacyQueueQuery.Find(QueueBrowseTasks().ToArray(), q, filterId)', action)
-        self.assertLess(action.index('if (hit is null) return Err('), action.index('hit.Enabled ='))
-        self.assertLess(action.index('hit.Enabled ='), action.index('_vm.FlushAutoSave()'))
+        self.assertIn('_queue.Toggle(q, filterId, act == "enable")', action)
+        self.assertIn('if (hit is null) return Err(error!);', action)
+        tasks = server.split('private Task<object> TasksAsync(', 1)[1].split('private static object BrowseReply', 1)[0]
+        for forbidden in ('_vm.', 'ListRuntimesUnsafe', 'hit.Enabled =', 'FlushAutoSave', 'TaskConfig'):
+            self.assertNotIn(forbidden, tasks)
+        for call in ('_queue.Resolve(', '_queue.Read(', '_queue.Stop(', 'BrowseTaskRows(summary)'):
+            self.assertIn(call, tasks)
+        queue = read(APP / 'Application/Runs/McpQueue.cs')
+        self.assertIn('LegacyQueueQuery.Find(candidates, query, channel)', queue)
+        self.assertLess(queue.index('if (previous != enabled)'), queue.index('editor.Apply('))
+        self.assertIn('if (!result.Succeeded) return (null,', queue)
+        self.assertIn('McpQueueUsesOwnerTransaction();', read(ROOT / 'tests/RunnerMemoryChecks/TaskEditingChecks.cs'))
         case = read(APP / 'Application/Runs/McpTaskStart.cs')
         self.assertIn('var candidates = LegacyQueueQuery.Ordinary(host.ConfiguredTasks).ToArray();', case)
         self.assertIn('LegacyQueueQuery.Find(candidates, q, channelId)', case)
@@ -49,5 +58,6 @@ class EntryBoundaryChecks(unittest.TestCase):
             self.assertEqual(project.count(f'Include="{case}.cs"'), 1)
             self.assertEqual(main.count(case + '.Run'), 1)
         for name in ('Application/Runs/McpTaskStart', 'Services/SurfaceCoordinator', 'Services/SurfaceState',
+                     'Application/Runs/McpQueue',
                      'Services/SurfaceMountLease', 'Services/IRdpChannelGateway', 'Application/Editing/ApplyTaskToggles'):
             self.assertEqual(project.count(f'Include="../../src/Yomori.App/{name}.cs"'), 1, name)

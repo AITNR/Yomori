@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Yomori.Models;
 using Yomori.Services;
+using Yomori.UseCases.Scheduling;
 
 namespace Yomori.ViewModels;
 
@@ -206,7 +207,7 @@ public sealed partial class MainViewModel
             }
             var normalizedSlotId = (slotId ?? string.Empty).Trim();
             if (normalizedSlotId.Length == 0) return "缺少时段 ID，无法启动。";
-            if (_dailyStarting || Volatile.Read(ref _pendingScriptStarts) > 0 ||
+            if (_dailyStarting || StartPending ||
                 ScriptTransferGate.BlocksStart || (IsRunning && _runAbortRequested))
                 return "当前正在启动、停止或传输脚本，请稍后再试。";
             Interlocked.Increment(ref _pendingScriptStarts);
@@ -323,7 +324,7 @@ public sealed partial class MainViewModel
         string? channelId, bool automatic, IReadOnlyDictionary<string, CalendarCheckedTarget> checkedTargets,
         ChannelLaunchPolicy policy, CalendarExecutionScope executionScope)
     {
-        if (_dailyStarting || Volatile.Read(ref _pendingScriptStarts) > 1 ||
+        if (_dailyStarting || _runStart.Busy || Volatile.Read(ref _pendingScriptStarts) > 1 ||
             ScriptTransferGate.BlocksStart || (IsRunning && _runAbortRequested))
             return "状态已变化，未启动。";
 
@@ -386,12 +387,13 @@ public sealed partial class MainViewModel
                 : "没有启动：\n" + string.Join("\n", previewLines);
         }
 
-        var candidates = CalendarCoordinator.CreateCandidates(ready, day, activeSlot, DateTimeOffset.Now,
-            plan => plan.ChannelId, plan => plan.TaskNames);
-        List<CalendarRun> accepted;
+        List<(CalendarQueuePlan Plan, CalendarRun Run)> claims;
+        List<string> occupied;
         try
         {
-            accepted = CalendarCoordinator.TryClaimMany(CalendarPlans, candidates, expectedRevision, automatic);
+            (claims, occupied) = CalendarSchedule.Claim(ready, day, activeSlot, DateTimeOffset.Now,
+                plan => plan.ChannelId, plan => plan.TaskNames, plan => plan.ChannelName,
+                candidates => CalendarCoordinator.TryClaimMany(CalendarPlans, candidates, expectedRevision, automatic));
         }
         catch (Exception error)
         {
@@ -399,7 +401,6 @@ public sealed partial class MainViewModel
             return "未启动：登记派发占用失败（" + error.Message + "）。";
         }
 
-        var (claims, occupied) = CalendarCoordinator.MatchAccepted(candidates, accepted, plan => plan.ChannelName);
         if (claims.Count == 0)
         {
             return automatic
@@ -422,8 +423,8 @@ public sealed partial class MainViewModel
                 item => item.Plan.ChannelId, item => new CalendarLaunchContext(day, activeSlot.Id, expectedRevision,
                     item.Run.Token, GetAgentTarget(item.Plan.Channel!), RdpSettings.ClientMode, executionScope),
                 StringComparer.OrdinalIgnoreCase);
-            if (!IsRunning) StartCore(execution, policy, contexts);
-            else AddDailyScopes(execution, policy, contexts);
+            CalendarSchedule.Dispatch(IsRunning, () => StartCore(execution, policy, contexts),
+                () => AddDailyScopes(execution, policy, contexts));
             batchId = _runBatch.Id;
         }
         catch (Exception error)
@@ -1388,7 +1389,7 @@ public sealed partial class MainViewModel
     {
         return CalendarCoordinator.WasHandedOff(remote, previous, current,
             session => session.HasCommand, session => session.CompletionReported,
-            session => session.StatusText, session => _runBatch.IsPending(session));
+            session => session.LocalRunnerStarted, session => _runBatch.IsPending(session));
     }
 
     private static List<string> FormatCalendarPlanLines(IReadOnlyList<CalendarQueuePlan> plans)

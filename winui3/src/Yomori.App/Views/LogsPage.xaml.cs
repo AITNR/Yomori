@@ -29,7 +29,7 @@ public sealed partial class LogsPage : Page
             _active = true;
             SyncLevelSegmentedSelection();
             VM.AttachLogPage();
-            VM.FilteredLogLines.CollectionChanged += OnRowsChanged;
+            ((INotifyCollectionChanged)VM.FilteredLogLines).CollectionChanged += OnRowsChanged;
             FollowTailSwitch.Toggled += OnFollowChanged;
             QueueScroll();
         };
@@ -39,12 +39,12 @@ public sealed partial class LogsPage : Page
             _logMotion.Stop();
             _active = false;
             FollowTailSwitch.Toggled -= OnFollowChanged;
-            VM.FilteredLogLines.CollectionChanged -= OnRowsChanged;
+            ((INotifyCollectionChanged)VM.FilteredLogLines).CollectionChanged -= OnRowsChanged;
             VM.DetachLogPage();
         };
     }
 
-    public MainViewModel VM => App.ViewModel;
+    internal ILogsPage VM => App.Logs;
 
     private void OnHeaderSizeChanged(object sender, SizeChangedEventArgs e)
     {

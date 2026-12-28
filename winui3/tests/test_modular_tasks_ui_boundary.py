@@ -65,10 +65,14 @@ class TaskPageBoundaryChecks(unittest.TestCase):
         self.assertEqual([create.index(x) for x in steps], sorted(create.index(x) for x in steps))
         self.assertNotIn("overwrite:", service)
         self.assertNotIn("Process.Start(", service)
-        for name, move in (("PublishDownloadedInstaller", "File.Move("),
-                           ("PublishExtractedInstaller", "File.Move("),
-                           ("PublishOneDragonBundle", "Directory.Move("),
-                           ("PublishChosenEntry", "Directory.Move(")):
+        adapter = read_csharp(APP / "Services/ScriptWorkspaceFiles.cs")
+        self.assertIn("new(File.Move, Directory.Move,", adapter)
+        self.assertNotIn("overwrite:", adapter)
+        self.assertIn("files ?? ScriptWorkspaceFiles.Local", create)
+        for name, move in (("PublishDownloadedInstaller", "_files.MoveFile("),
+                           ("PublishExtractedInstaller", "_files.MoveFile("),
+                           ("PublishOneDragonBundle", "_files.MoveDirectory("),
+                           ("PublishChosenEntry", "_files.MoveDirectory(")):
             body = method(service, name)
             self.assertLess(body.index("cancellationToken.ThrowIfCancellationRequested();"), body.index(move), name)
             self.assertLess(body.index("AvailableDownloadPath("), body.index(move), name)
@@ -89,7 +93,8 @@ class TaskPageBoundaryChecks(unittest.TestCase):
         service = read_csharp(APP / "Application/Editing/ScriptPackageWorkspace.cs")
         self.assertIn("KeepWorkspace ? Task.CompletedTask : Task.Run(() =>", service)
         cleanup = method(service, "CleanupAsync") if "CleanupAsync() {" in service else service[service.index("CleanupAsync()") : service.index("private void RequireOwnership()")]
-        self.assertLess(cleanup.index("RequireOwnership();"), cleanup.index("Directory.Delete(_stage, recursive: true);"))
+        self.assertLess(cleanup.index("RequireOwnership();"), cleanup.index("_files.DeleteTree(_stage);"))
+        self.assertIn("Directory.Delete(path, recursive: true)", read_csharp(APP / "Services/ScriptWorkspaceFiles.cs"))
         self.assertIn("if (ReferenceEquals(_scriptTransfer, transfer))", body)
         self.assertIn("IsCurrentPage(generation) && ReferenceEquals(_scriptTransfer, transfer)", page)
         offer = method(page, "OfferScriptDownloadPageAsync")

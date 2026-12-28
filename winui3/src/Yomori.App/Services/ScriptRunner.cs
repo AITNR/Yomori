@@ -121,6 +121,18 @@ public sealed class ScriptRunner
     private static int s_liveTaskWorkers;
     private static int s_liveLogWorkers;
 
+    // Fixed for the lifetime of this runner. Preparation cannot start a process; execution returns
+    // the actual monitored process, never a log-derived status or a synthetic completion.
+    internal delegate ScriptLaunchService.Preparation PreparePlan(ScriptLaunchService.Request request,
+        Func<string, FileAttributes> readAttributes, Func<ScriptLaunchService.CommandInput, ScriptLaunchService.Command> buildCommand);
+    internal delegate IMonitoredProcess StartProcess(string fileName, string arguments, string workingDirectory, bool requireElevation);
+    internal PreparePlan PrepareScript { get; init; } = ScriptLaunchService.Prepare;
+    internal StartProcess StartScript { get; init; } = ProcessLauncher.Start;
+    internal Func<string, FileAttributes> ReadScriptAttributes { get; init; } = File.GetAttributes;
+    internal delegate IMonitoredProcess? WorkerProbe(int parentPid, string imagePath, long launchedAt,
+        uint sessionId, string? correlation, Action<string, int, int>? report);
+    internal WorkerProbe FindWorker { get; init; } = ProcessLauncher.FindStartedChild;
+
     private readonly List<TaskConfig> _tasks;
     private readonly bool _shutdownAfterDone;
     private readonly int _shutdownDelaySeconds;
@@ -1199,7 +1211,7 @@ public sealed class ScriptRunner
         {
             try
             {
-                var attributes = File.GetAttributes(path);
+                var attributes = ReadScriptAttributes(path);
                 attributeProbes.Add((path, null, (attributes & FileAttributes.Directory) != 0));
                 return attributes;
             }
@@ -1212,7 +1224,7 @@ public sealed class ScriptRunner
             }
         }
 
-        var preparation = ScriptLaunchService.Prepare(
+        var preparation = PrepareScript(
             new ScriptLaunchService.Request(
                 task.ScriptPath,
                 task.ScriptProjectId,
@@ -1337,7 +1349,7 @@ public sealed class ScriptRunner
         var launchedAt = DateTime.UtcNow.ToFileTimeUtc();
         try
         {
-            process = ProcessLauncher.Start(fileName, arguments, workingDirectory, requireElevation: launchOkAp);
+            process = StartScript(fileName, arguments, workingDirectory, requireElevation: launchOkAp);
         }
         catch (Exception ex)
         {
@@ -1385,7 +1397,7 @@ public sealed class ScriptRunner
             var worker = ScriptLaunchConfirmation.WaitForOkWorker(
                 () => stopwatch.Elapsed.TotalSeconds,
                 () => _stopRequested || step.Cleanup.Failure is not null,
-                () => ProcessLauncher.FindStartedChild(process.Pid, workerPath, launchedAt, workerSession,
+                () => FindWorker(process.Pid, workerPath, launchedAt, workerSession,
                     windowDiagnostics.Id, windowDiagnostics.Report),
                 windowDiagnostics.EndObservation, milliseconds => WaitPoll(milliseconds));
             if (worker is not null)

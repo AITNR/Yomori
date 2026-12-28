@@ -337,7 +337,7 @@ namespace Yomori.Views
             // 渲染后端选择必须在任何判断之前同步进来（DisableD3D 本来只看命令行，
             // 现在覆盖 render_backend 配置项）。
             Yomori.Services.RdpD3DRenderer.PushRenderBackend(
-                App.ViewModel.RdpSurfaceSoftwareOnly);
+                App.Renderer.RdpSurfaceSoftwareOnly);
 
             PrepareRenderSurface();
 
@@ -374,7 +374,7 @@ namespace Yomori.Views
 
             // 同 Connect：入口处同步一次渲染后端选择。
             Yomori.Services.RdpD3DRenderer.PushRenderBackend(
-                App.ViewModel.RdpSurfaceSoftwareOnly);
+                App.Renderer.RdpSurfaceSoftwareOnly);
             PrepareRenderSurface();
 
             _client = client;
@@ -889,10 +889,12 @@ namespace Yomori.Views
             _leftDown = _rightDown = _middleDown = false;
         }
 
+        private readonly SurfaceFrameSubscription _frames = new();
+
         private void HookClient(RdpEmbeddedClient client)
         {
             client.Connected += OnClientConnected;
-            client.FrameArrived += OnFrameArrived;
+            _frames.Bind(client, () => client.FrameArrived += OnFrameArrived, () => client.FrameArrived -= OnFrameArrived);
             client.DesktopResized += OnDesktopResized;
             client.Disconnected += OnClientDisconnected;
         }
@@ -900,7 +902,7 @@ namespace Yomori.Views
         private void UnhookClient(RdpEmbeddedClient client)
         {
             client.Connected -= OnClientConnected;
-            client.FrameArrived -= OnFrameArrived;
+            _frames.Release(client);
             client.DesktopResized -= OnDesktopResized;
             client.Disconnected -= OnClientDisconnected;
         }
@@ -1867,7 +1869,7 @@ namespace Yomori.Views
 
         private void UpdateFpsOverlay(long now, RdpEmbeddedClient client)
         {
-            if (!App.ViewModel.EmbeddedRdpFpsEnabled || FramesRendered == 0
+            if (!App.Renderer.EmbeddedRdpFpsEnabled || FramesRendered == 0
                 || PartOverlay.Visibility == Visibility.Visible || client.State != RdpClientState.Connected)
             {
                 PartFpsOverlay.Reset();
@@ -1907,7 +1909,7 @@ namespace Yomori.Views
         /// ⚠️ 锁定也走这里 —— 但**只拦转发**，不拦「锁定」按钮自己（它在格子顶部条上，不走本控件）。
         /// </summary>
         private bool InputForwardingEnabled =>
-            _client is not null && !_inputLocked && !_layoutLocked && PartOverlay.Visibility == Visibility.Collapsed;
+            SurfaceInputPolicy.Embedded(_client is not null, _inputLocked, _layoutLocked, PartOverlay.Visibility == Visibility.Collapsed);
 
         private bool TryForwardPointer(Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e, uint extraFlags)
         {

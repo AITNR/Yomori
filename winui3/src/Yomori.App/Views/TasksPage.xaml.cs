@@ -17,9 +17,9 @@ using Yomori.Models;
 using Yomori.Services;
 using Yomori.UseCases.Editing;
 using Yomori.ViewModels;
-using TaskMoveSource = Yomori.ViewModels.MainViewModel.LegacyTaskPageSession.MoveSource;
-using SubtaskMoveSource = Yomori.ViewModels.MainViewModel.LegacyTaskPageSession.SubMoveSource;
-using SubtaskEditToken = Yomori.ViewModels.MainViewModel.LegacyTaskPageSession.SubtaskEditToken;
+using TaskMoveSource = Yomori.ViewModels.MoveSource;
+using SubtaskMoveSource = Yomori.ViewModels.SubMoveSource;
+using SubtaskEditToken = Yomori.ViewModels.SubtaskEditToken;
 
 namespace Yomori.Views;
 
@@ -30,8 +30,9 @@ namespace Yomori.Views;
 /// 排序、改归属、重编序号这些逻辑全在 <see cref="TaskScopePlanner"/>（纯函数，可脱离 WinUI 测）——
 /// 塞进页面里就没法写冒烟了。
 /// </summary>
-public sealed partial class TasksPage : Page, ITaskDraftPage
+public sealed partial class TasksPage : Page, ITaskDraftPage, IScriptEditObserver
 {
+    private IDisposable? _editorLease;
     private readonly TaskEditHistory _undoActions = new();
     private bool _syncing;
     private bool _isPageLoaded;
@@ -127,9 +128,8 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             if (LegacyTasks.HasPendingDrafts) QueueLegacyDraftCommit();
             ObserveLegacyScopeSelection();
             RefreshLegacyStartControls();
-            VM.ScriptEditor = this;
-            foreach (var undo in VM.PendingScriptUndo) RecordUndo("script-setup", _ => undo());
-            VM.PendingScriptUndo.Clear();
+            _editorLease?.Dispose();
+            _editorLease = VM.AttachEditor(this, undo => RecordUndo("script-setup", _ => undo()));
         };
         Unloaded += (_, _) =>
         {
@@ -249,7 +249,8 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             _editingSubtaskToken = null;
             _editingSubtaskIndex = -1;
         }
-        if (ReferenceEquals(VM.ScriptEditor, this)) VM.ScriptEditor = null;
+        _editorLease?.Dispose();
+        _editorLease = null;
         _scriptTransfer?.Cancel();
         _syncing = true;
         try
@@ -366,12 +367,12 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         if (!IsCurrentPage(generation)) return;
         switch (args.PropertyName)
         {
-            case nameof(MainViewModel.SelectedTask):
+            case nameof(PageChange.SelectedTask):
                 SyncTaskSelection();
                 SyncForm();
                 break;
 
-            case nameof(MainViewModel.SelectedScope):
+            case nameof(ITaskPage.SelectedScope):
                 ObserveLegacyScopeSelection();
                 RefreshLegacyStartControls();
                 SyncScopeSelection();
@@ -380,7 +381,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
                 break;
 
             // 任务视图被重建（增删 / 排序 / 改派）后要把列表选中态对回去
-            case nameof(MainViewModel.ScopeTasks):
+            case nameof(PageChange.ScopeTasks):
                 SyncTaskSelection();
                 if (_settingsTask is { } current)
                 {
@@ -393,16 +394,16 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
                 }
                 break;
 
-            case nameof(MainViewModel.IsRunning):
+            case nameof(ITaskPage.IsRunning):
                 SyncForm();
                 break;
 
-            case nameof(MainViewModel.IsRunFocus):
-            case nameof(MainViewModel.CurrentTaskDisplay):
+            case nameof(ITaskPage.IsRunFocus):
+            case nameof(ITaskPage.CurrentTaskDisplay):
                 SyncRunFocus();
                 break;
 
-            case nameof(MainViewModel.PanelHasAbnormal):
+            case nameof(ITaskPage.PanelHasAbnormal):
                 if (VM.PanelHasAbnormal && !_failureNoticeShown)
                 {
                     _failureNoticeShown = true;
@@ -424,7 +425,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         }
     }
 
-    public MainViewModel VM => App.ViewModel;
+    internal ITaskPage VM => App.TaskPage;
 
     /// <summary>P1-A：窄窗时通道栏收进顶栏 Flyout，主区队列 40% + 详情 60%。</summary>
     public void SetNarrowLayout(bool narrow)
@@ -1248,14 +1249,14 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         ShowToggleNotice("停止未在 3 秒内完成。", "重试停止", () => App.MainWindow?.RetryStop());
     }
 
-    internal string? ScriptEditBlocker => _changingSettings ? "editor_dirty"
+    string? IScriptEditObserver.ScriptEditBlocker => _changingSettings ? "editor_dirty"
         : _editingSubtaskDraft is not null ? "subtask_draft"
         : _dragTask is not null || _dragSubtaskParent is not null ? "drag_active"
         : _scriptFolderTask is not null ? "folder_picker"
         : _pendingTaskToggles.Count != 0 || _pendingScopeToggles.Count != 0 ? "toggle_pending"
         : _detailDirty || LegacyTasks.HasPendingDrafts ? "editor_dirty" : null;
 
-    internal void ScriptEditSaved(Func<bool>? undo)
+    void IScriptEditObserver.ScriptEditSaved(Func<bool>? undo)
     {
         if (undo is not null) RecordUndo("script-setup", _ => undo());
         LegacyTasks.Refresh();
@@ -4393,7 +4394,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
     internal static async Task<string> RunPersistenceSelfTestAsync()
     {
-        var vm = App.ViewModel;
+        var vm = App.TaskProbe;
         var win = App.MainWindow!;
 
         return await RunOnUiThreadAsync(() =>
@@ -4573,7 +4574,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             await DelayOnUiAsync(180);
             return await RunOnUiThreadAsync(() =>
             {
-                var movedDisabled = vm.Tasks.FirstOrDefault(t => t.Name == "绝区零连拨验证项");
+                var movedDisabled = vm.FindProbeTask("绝区零连拨验证项");
                 if (movedDisabled is null || movedDisabled.Enabled)
                 {
                     return $"FAIL: disabled task2 turned ON after async layout tick (exists={movedDisabled is not null}, enabled={movedDisabled?.Enabled})";

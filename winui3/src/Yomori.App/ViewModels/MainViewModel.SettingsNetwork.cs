@@ -4,10 +4,12 @@ using Yomori.UseCases.Configuration;
 
 namespace Yomori.ViewModels;
 
+internal readonly record struct SettingsProxyModeResult(bool Saved, string ActualMode, string ActualUrl);
+
+internal readonly record struct SettingsProxyAddressResult(bool Saved, string ActualUrl, string Status, bool? CredentialConfirmed);
+
 public sealed partial class MainViewModel
 {
-    internal readonly record struct SettingsProxyModeResult(bool Saved, string ActualMode, string ActualUrl);
-    internal readonly record struct SettingsProxyAddressResult(bool Saved, string ActualUrl, string Status, bool? CredentialConfirmed);
 
     internal SettingsProxyModeResult ApplySettingsProxyMode(string requested, string correlation)
     {

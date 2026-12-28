@@ -35,7 +35,7 @@ class HomeDrawerSettingsChecks(unittest.TestCase):
                           self.compact)
             self.assertIn(f"SettingKey.{key} => (displayed.{key}, displayed.{key}Revision)", body)
             self.assertNotIn(f"VM.Config.{key}", self.code)
-        self.assertIn("new MainViewModel.SetSettingsBooleanCommand(key, requested, revision, Guid.NewGuid()", body)
+        self.assertIn("new SetSettingsBooleanCommand(key, requested, revision, Guid.NewGuid()", body)
 
     def test_trim_is_synchronous_and_queued_commands_die_on_navigation(self):
         body = method(self.code, "RequestDrawerSetting")
@@ -63,7 +63,7 @@ class HomeDrawerSettingsChecks(unittest.TestCase):
         self.assertIn("if (command.Key == SettingKey.AutoStartTasks && VM.CalendarModeActive) return; "
                       "var result = VM.SetSettingsBoolean(command);", method(self.code, "SubmitDrawerSetting"))
         notify = method(self.code, "OnVmPropertyChanged")
-        self.assertIn("nameof(MainViewModel.SettingsSnapshot)", notify)
+        self.assertIn("nameof(HomePageModel.SettingsSnapshot)", notify)
         self.assertIn("if (_isPageActive && generation == _drawerNavigationGeneration) SyncDrawerSwitches();", notify)
 
     def test_home_quick_queue_contains_values_and_uses_rollback_command(self):

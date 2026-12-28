@@ -15,6 +15,8 @@ internal static class DispatchObservationChecks
         FailureLog.Configure(fixture.Path, fixture.Path);
         try
         {
+            CheckLifecyclePublication();
+            CheckRunControl();
             CheckOwnership();
             CheckSharedGatewayReplacement();
             CheckConditionalWrites();
@@ -28,6 +30,67 @@ internal static class DispatchObservationChecks
             CheckDifferences(fixture);
         }
         finally { FailureLog.Configure(null); }
+    }
+
+    private static void CheckRunControl()
+    {
+        var gate = new Yomori.UseCases.Runs.RunStartGate();
+        var first = gate.TryEnter()!;
+        Check(gate.Busy && gate.TryEnter() is null, "synchronous registration cannot replace a batch");
+        first.Dispose();
+        using (var second = gate.TryEnter())
+        {
+            first.Dispose();
+            Check(second is not null && gate.Busy, "old lease cannot release the next registration");
+        }
+        Check(!gate.Busy, "registration must release after startup");
+        var localBatch = new RunBatch();
+        var local = new RdpChannelSession(null, new PollFailureGateway());
+        local.BeginLocal(1);
+        Check(localBatch.Register(local) && localBatch.TryReserveLaunch(local, null) &&
+            localBatch.TakeWriteDirective(local, null) is not null &&
+            Yomori.UseCases.Runs.RunLifecycle.CanLaunchLocal(localBatch, local), "local authorization");
+        Check(localBatch.RequestScopeStop(local, false, () => { }, () => { }, () => { }) &&
+            !Yomori.UseCases.Runs.RunLifecycle.CanLaunchLocal(localBatch, local) && !local.LocalRunnerStarted,
+            "stop received while publishing startup prevents runner handoff");
+
+        var batch = new RunBatch();
+        var observer = new RunCoordinatorObserver();
+        var session = Remote("only");
+        var actions = new List<string>();
+        var busy = false;
+        Yomori.UseCases.Runs.RunLifecycle.StartLegacy(() => busy, () => busy = true,
+            () => throw new InvalidOperationException("save reentered"), () => true,
+            _ => actions.Add("unexpected"), _ => actions.Add("unexpected"));
+        Yomori.UseCases.Runs.RunLifecycle.RegisterLegacy(batch, observer, [session]);
+        Yomori.UseCases.Runs.RunLifecycle.StopAll(batch, observer, [session], true, () => true,
+            () => actions.Add("cancel"), () => actions.Add("return"),
+            (run, only) => { if (only && batch.AbortRequested && ReferenceEquals(run, session)) actions.Add("stop"); });
+        Check(batch.PendingCount == 1 && actions.SequenceEqual(new[] { "cancel", "return", "stop" }), "stop is not completion");
+        bool Complete() => Yomori.UseCases.Runs.RunLifecycle.CompletePart(batch, observer, session, Stopped,
+            batch.Id, () => true, () => actions.Add("release"), () => actions.Add("stall"),
+            () => actions.Add("publish"), () => actions.Add("unexpected"), null, () => actions.Add("end"));
+        Check(Complete() && !Complete() && batch.EndedAt is not null && batch.Results.Count == 1 &&
+            actions.Skip(3).SequenceEqual(new[] { "release", "stall", "publish", "end" }), "settle and notify once");
+    }
+
+    private static void CheckLifecyclePublication()
+    {
+        var batch = new RunBatch();
+        var observer = new RunCoordinatorObserver();
+        var first = Remote("a");
+        var second = Remote("b");
+        Yomori.UseCases.Runs.RunLifecycle.RegisterLegacy(batch, observer, [first, first, second]);
+        Check(batch.PendingCount == 2 && batch.TryComplete(first, Success), "register unique sessions");
+        var current = true;
+        var actions = new List<string>();
+        var finalize = Yomori.UseCases.Runs.RunLifecycle.PublishAccepted(batch, Success, batch.Id, () => current,
+            () => { actions.Add("publish"); throw new InvalidOperationException("refresh"); },
+            () => { actions.Add("panel"); current = false; }, () => actions.Add("stale"));
+        Check(!finalize && actions.SequenceEqual(new[] { "publish", "panel" }), "retired UI must not select a replacement");
+        Check(batch.TryComplete(second, Success) && Yomori.UseCases.Runs.RunLifecycle.PublishAccepted(
+            batch, Success, batch.Id, () => true, null, () => actions.Add("extra"), null) && actions.Count == 2,
+            "final accepted result proceeds directly to the host finalization gate");
     }
 
     private static RdpChannelSession Remote(string channel) => new(new RdpChannel { Id = channel }, new PollFailureGateway());

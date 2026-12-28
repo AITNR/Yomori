@@ -65,5 +65,5 @@ class RdpPreferenceBoundaryChecks(unittest.TestCase):
         self.assertIn("_loadGeneration++; ResetExtensionPreflightOnUnload(); ResetRdpBackendSelection();", compact)
         self.assertIn("var generation = ++_loadGeneration; ResetRdpBackendSelection();", compact)
         changed = method(page, "OnReadinessPropertyChanged")
-        self.assertIn("case nameof(MainViewModel.RdpBackendSettings): RunOnUi(DispatcherQueue, () => { "
+        self.assertIn("case nameof(ISettingsPage.RdpBackendSettings): RunOnUi(DispatcherQueue, () => { "
                       "if (!IsCurrentLoad(generation)) return; SyncRenderBackendSelection(); SyncDecodeBackendSelection();", changed)

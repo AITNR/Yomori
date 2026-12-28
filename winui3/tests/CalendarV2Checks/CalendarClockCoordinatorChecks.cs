@@ -4,6 +4,7 @@ using System.Linq;
 using Yomori.Domain.Calendar;
 using Yomori.Models;
 using Yomori.Services;
+using Yomori.UseCases.Scheduling;
 
 internal static class CalendarClockCoordinatorChecks
 {
@@ -24,6 +25,20 @@ internal static class CalendarClockCoordinatorChecks
     private static void CheckClaimRevalidation(Action<bool, string> check)
     {
         var day = new DateOnly(2026, 12, 28);
+        var handledDay = day.AddDays(-1);
+        var handled = new HashSet<string> { "old" };
+        var announced = new HashSet<string> { "old" };
+        var slot = Slot("morning", "08:00");
+        var tick = CalendarSchedule.Advance(Snap(day, 7, 59, 59), Snap(day, 8, 0, 1), _ => [slot],
+            ref handledDay, handled, announced);
+        check(tick.Due.Count == 1 && handledDay == day && !handled.Contains("old") && announced.Count == 0,
+            "normal tick resets previous day before dispatch");
+        var result = CalendarSchedule.Claim(new[] { "a", "b" }, day, slot, Snap(day, 8, 0, 1).Instant,
+            id => id, id => new[] { id }, id => id, candidates => new[] { candidates[1].Run });
+        check(result.Claims.Single().Plan == "b" && result.Occupied.Single() == "a", "dispatch only admitted channel");
+        int starts = 0, appends = 0;
+        CalendarSchedule.Dispatch(true, () => starts++, () => appends++);
+        check(starts == 0 && appends == 1, "append to existing batch exactly once");
         var claim = new CalendarRun { Token = "token", Day = DailyCalendar.Key(day),
             SlotId = "slot", ChannelId = "channel", Status = "claimed" };
         var doc = new CalendarDocument { Revision = 17, Runs = [claim] };

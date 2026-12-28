@@ -42,7 +42,7 @@ class RdpPageBoundaryChecks(unittest.TestCase):
         self.assertIn("if (!VM.TrySaveRdpSurfaceMainChannel(channelId)) return;", method(multi, "PromoteToMain"))
         self.assertIn("if (!VM.TrySaveRdpSurfaceLayoutMode(mode)) { SyncLayoutModeFromModel(); return; }",
                       method(multi, "ApplyLayoutMode"))
-        self.assertIn("VM.TrySaveRdpSurfaceLayoutRatio(CurrentLayoutMode, axis, 0.5, MainViewModel.SurfaceRatioChange.Reset); "
+        self.assertIn("VM.TrySaveRdpSurfaceLayoutRatio(CurrentLayoutMode, axis, 0.5, SurfaceRatioChange.Reset); "
                       "ApplyRatios();", method(multi, "ResetSplitterRatio"))
         self.assertIn("if (!VM.TrySwapRdpSurfaceSlots(CurrentLayoutMode, GridPageSize, _gridPage, visible, from, to)) return;",
                       method(swap, "SwapSlots"))

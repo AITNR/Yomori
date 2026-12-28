@@ -409,7 +409,7 @@ public sealed partial class TaskWorkspacePage
         if (!_calendar.IsDirty) return true;
         var panel = Stack();
         var doc = _calendar.Document;
-        var saved = VM.CalendarPlans.Read();
+        var saved = VM.ReadCalendar();
         var todayKey = DailyCalendar.Key(Today);
         var ran = saved.Runs.Where(x => x.Day == todayKey).ToArray();
         panel.Children.Add(new TextBlock
@@ -452,7 +452,7 @@ public sealed partial class TaskWorkspacePage
             return;
         }
         var revision = _calendar.Document.Revision;
-        var current = VM.CalendarPlans.Read();
+        var current = VM.ReadCalendar();
         if (current.Revision != revision)
         {
             _calendar.Reload();

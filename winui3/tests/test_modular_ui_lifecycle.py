@@ -644,10 +644,10 @@ def general_boolean_page_issues(xaml_source, page_source):
             "ReleaseGeneralBooleanCommand(key);",
             "FailureLog.Write(",
             "if (IsCurrentLoad(generation))",
-            "ApplyGeneralBooleanSettings(VM.SettingsSnapshot, skipPendingCommands: true);"):
+            "ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot, skipPendingCommands: true);"):
         if token not in handler:
             issues.append(f"toggle handler missing `{token}`")
-    if "VM.SetSettingsBoolean(" in handler:
+    if "SetSettingsBoolean(" in handler:
         issues.append("toggle handler must not submit the VM command directly")
     if handler.count("SubmitGeneralBooleanSetting(") != 2 or (
             "if (key == SettingKey.TrimWorkingSetOnIdle) { SubmitGeneralBooleanSetting(command, generation, toggle); return; }"
@@ -655,14 +655,14 @@ def general_boolean_page_issues(xaml_source, page_source):
         issues.append("only Trim may submit immediately; other switches must use the queued callback")
 
     submit = method_from_source(page_source, "SubmitGeneralBooleanSetting")
-    applied = "ApplyGeneralBooleanSettings(VM.SettingsSnapshot, skipPendingCommands: true);"
+    applied = "ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot, skipPendingCommands: true);"
     try:
         if not submit.startswith("{ if (!IsCurrentLoad(generation)) return;"):
             issues.append("stale request must be rejected before the VM write")
         cs.require_in_order(
             submit,
-            "if (command.Key == SettingKey.AutoStartTasks && VM.CalendarModeActive) return;",
-            "var result = VM.SetSettingsBoolean(command);",
+            "if (command.Key == SettingKey.AutoStartTasks && Preferences.CalendarModeActive) return;",
+            "var result = Preferences.SetSettingsBoolean(command);",
             "if (!IsCurrentLoad(generation)) return;",
             "if (!result.Saved)",
             "finally",
@@ -712,7 +712,7 @@ def general_boolean_page_issues(xaml_source, page_source):
         issues.append(str(error))
 
     sync = method_from_source(page_source, "SyncSettingsSnapshot")
-    if "ApplyGeneralBooleanSettings(VM.SettingsSnapshot);" not in sync:
+    if "ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot);" not in sync:
         issues.append("reload must apply the read-only settings snapshot")
 
     external = method_from_source(page_source, "OnReadinessPropertyChanged")
@@ -720,10 +720,10 @@ def general_boolean_page_issues(xaml_source, page_source):
         cs.require_in_order(
             external,
             "var generation = _loadGeneration;",
-            "case nameof(MainViewModel.SettingsSnapshot):",
+            "case nameof(BooleanSettingsModel.SettingsSnapshot):",
             "RunOnUi(DispatcherQueue, () =>",
             "if (IsCurrentLoad(generation))",
-            "ApplyGeneralBooleanSettings(VM.SettingsSnapshot, skipPendingCommands: true);",
+            "ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot, skipPendingCommands: true);",
             where="external general boolean refresh")
     except AssertionError as error:
         issues.append(str(error))
@@ -853,8 +853,13 @@ class PageLifecycleChecks(unittest.TestCase):
         self.assertIn("CommitAndDetachBeforeUnload();", leave)
         detach = method("TasksPage.xaml", "CommitAndDetachBeforeUnload")
         cs.require_in_order(detach, "CommitAndFlushBeforeLeaving();", "_isPageLoaded = false;",
-                            "if (ReferenceEquals(VM.ScriptEditor, this)) VM.ScriptEditor = null;",
+                            "_editorLease?.Dispose();", "_editorLease = null;",
                             "_scriptTransfer?.Cancel();", where="task page detach")
+        self.assertIn("_editorLease = VM.AttachEditor(this,", enter)
+        host = cs.read_text(cs.APP / "ViewModels/MainViewModel.ScriptSetup.cs")
+        cs.require_in_order(host, "if (!ReferenceEquals(host._editorLease, this)) return;",
+                            "host._editorLease = null;", "if (ReferenceEquals(host.ScriptEditor, editor)) host.ScriptEditor = null;",
+                            where="editor identity")
 
     def test_tasks_vm_callbacks_dispatch_then_check_page_before_ui(self):
         for name, callback, update in [
@@ -1309,13 +1314,13 @@ class PageLifecycleChecks(unittest.TestCase):
                         "direct mutable config write must fail")
 
         no_restore = mutate_method(page, "SubmitGeneralBooleanSetting",
-            "ApplyGeneralBooleanSettings(VM.SettingsSnapshot, skipPendingCommands: true);", "")
+            "ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot, skipPendingCommands: true);", "")
         self.assertTrue(general_boolean_page_issues(xaml, no_restore),
                         "missing save-failure rollback must fail")
 
         nested_restore = mutate_method(page, "SubmitGeneralBooleanSetting",
-            "ApplyGeneralBooleanSettings(VM.SettingsSnapshot, skipPendingCommands: true);",
-            "if (false) { ApplyGeneralBooleanSettings(VM.SettingsSnapshot, skipPendingCommands: true); }")
+            "ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot, skipPendingCommands: true);",
+            "if (false) { ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot, skipPendingCommands: true); }")
         self.assertTrue(general_boolean_page_issues(xaml, nested_restore),
                         "rollback that only runs on success must fail")
 
@@ -1332,20 +1337,20 @@ class PageLifecycleChecks(unittest.TestCase):
                         "programmatic IsOn assignment must suppress Toggled")
 
         late_write = mutate_method(page, "SubmitGeneralBooleanSetting",
-            "var result = VM.SetSettingsBoolean(command); if (!IsCurrentLoad(generation)) return;",
-            "var result = VM.SetSettingsBoolean(command);")
+            "var result = Preferences.SetSettingsBoolean(command); if (!IsCurrentLoad(generation)) return;",
+            "var result = Preferences.SetSettingsBoolean(command);")
         self.assertTrue(general_boolean_page_issues(xaml, late_write),
                         "stale unloaded callback writing controls must fail")
 
         dispatch_bypass = page.replace(
             "Guid.NewGuid().ToString(\"N\")[..12]);",
-            "Guid.NewGuid().ToString(\"N\")[..12]);\n        VM.SetSettingsBoolean(command);", 1)
+            "Guid.NewGuid().ToString(\"N\")[..12]);\n        Preferences.SetSettingsBoolean(command);", 1)
         self.assertTrue(general_boolean_page_issues(xaml, dispatch_bypass),
                         "mutation even when dispatcher rejects must fail")
 
         skipped_pending = mutate_method(page, "OnReadinessPropertyChanged",
-            "ApplyGeneralBooleanSettings(VM.SettingsSnapshot, skipPendingCommands: true);",
-            "ApplyGeneralBooleanSettings(VM.SettingsSnapshot);")
+            "ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot, skipPendingCommands: true);",
+            "ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot);")
         self.assertTrue(general_boolean_page_issues(xaml, skipped_pending),
                         "external refresh must not overwrite a pending user toggle")
 
@@ -1361,7 +1366,7 @@ class PageLifecycleChecks(unittest.TestCase):
                         "a stale unloaded request must not write configuration")
         stale_display = mutate_method(page, "OnGeneralBooleanSettingToggled",
             "if (_generalBooleanDisplayed[index] is not { } snapshot) return;",
-            "var snapshot = VM.SettingsSnapshot;")
+            "var snapshot = Preferences.SettingsSnapshot;")
         self.assertTrue(general_boolean_page_issues(xaml, stale_display),
                         "a toggle must submit the revision actually displayed to the user")
 
@@ -1372,11 +1377,11 @@ class PageLifecycleChecks(unittest.TestCase):
         no_external_refresh = page.replace(
             "                    if (IsCurrentLoad(generation))\n"
             "                    {\n"
-            "                        ApplyGeneralBooleanSettings(VM.SettingsSnapshot, skipPendingCommands: true);\n"
+            "                        ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot, skipPendingCommands: true);\n"
             "                    }",
             "                    if (true)\n"
             "                    {\n"
-            "                        ApplyGeneralBooleanSettings(VM.SettingsSnapshot, skipPendingCommands: true);\n"
+            "                        ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot, skipPendingCommands: true);\n"
             "                    }", 1)
         self.assertTrue(general_boolean_page_issues(xaml, no_external_refresh),
                         "stale external snapshot callbacks must be rejected")
@@ -1392,8 +1397,9 @@ class PageLifecycleChecks(unittest.TestCase):
                         "old request overwriting a newer revision must fail")
 
         mutable_payload = source.replace(
-            "SettingKey Key,\n        bool Value,\n        long ExpectedRevision,",
-            "AppConfig Config,\n        bool Value,\n        long ExpectedRevision,", 1)
+            "SettingKey Key,\n    bool Value,\n    long ExpectedRevision,",
+            "AppConfig Config,\n    bool Value,\n    long ExpectedRevision,", 1)
+        self.assertNotEqual(source, mutable_payload)
         self.assertTrue(general_boolean_command_issues(mutable_payload),
                         "command carrying mutable config must fail")
 

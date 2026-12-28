@@ -10,6 +10,7 @@ using Microsoft.Win32;
 using Yomori.Models;
 using Yomori.Domain.Calendar;
 using Yomori.Services;
+using Yomori.UseCases.Scheduling;
 
 namespace Yomori.ViewModels;
 
@@ -418,7 +419,8 @@ public sealed partial class MainViewModel
         var previous = new CalendarTimeSnapshot(_calendarBaselineInstant, _calendarBaselineWall,
             _calendarTimeZoneId, _calendarUtcOffset);
         var current = new CalendarTimeSnapshot(now, nowWall, zone.Id, localNow.Offset);
-        var tick = CalendarTimeRules.ClassifyTick(previous, current);
+        var (tick, dueSlots, missedSlots) = CalendarSchedule.Advance(previous, current, EnsureCalendarSlots,
+            ref _calendarHandledDay, _calendarHandledSlots, _calendarMissedAnnounced);
         if (tick != CalendarTickKind.Normal)
         {
             var reason = tick == CalendarTickKind.TimeZoneOrOffsetChanged
@@ -435,16 +437,6 @@ public sealed partial class MainViewModel
             return;
         }
 
-        var endDay = DateOnly.FromDateTime(nowWall);
-        if (endDay != _calendarHandledDay)
-        {
-            _calendarHandledDay = endDay;
-            _calendarHandledSlots.Clear();
-            _calendarMissedAnnounced.Clear();
-        }
-
-        var (dueSlots, missedSlots) = CalendarCoordinator.ScanNormalTick(previous, current,
-            EnsureCalendarSlots, _calendarHandledSlots);
         var due = dueSlots.Select(item => new PendingCalendarSlot(item.Day, item.SlotId,
             item.DisplayTime, _calendarGeneration)).ToList();
         var missed = missedSlots.Select(item => new MissedCalendarSlot(item.Key, item.MissedLabel)).ToList();

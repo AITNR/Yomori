@@ -196,7 +196,7 @@ internal static class CalendarPreparationCoordinatorChecks
 
         static bool HandedOff(bool remote, Observation? prior, Observation? current) =>
             CalendarCoordinator.WasHandedOff(remote, prior, current,
-                item => item.Command, item => item.Completed, item => item.Status, item => item.Pending);
+                item => item.Command, item => item.Completed, item => item.LocalStarted, item => item.Pending);
         var old = new Observation(true, false, "", true);
         check(!HandedOff(true, old, old) && !HandedOff(true, old, null),
             "prior instance or absent instance is not a new handoff");
@@ -204,8 +204,11 @@ internal static class CalendarPreparationCoordinatorChecks
         check(!HandedOff(true, old, new(false, true, "", false)), "completed remote without command is not dispatched");
         check(HandedOff(true, old, new(false, false, "", true)), "pending remote start is queue handoff");
         check(!HandedOff(false, old, new(false, true, "本地执行启动失败", false)), "local startup failure is not a handoff");
-        check(HandedOff(false, old, new(false, true, "完成", false)), "completed local is a true handoff");
+        check(!HandedOff(false, old, new(false, true, "已停止", false)), "stop before RunAsync is not a handoff");
+        check(!HandedOff(false, old, new(false, false, "启动确认中", true)), "registration alone is not a local handoff");
+        check(HandedOff(false, old, new(false, true, "已停止", false, true)), "stopped after launch is a handoff");
+        check(HandedOff(false, old, new(false, true, "完成", false, true)), "completed local is a true handoff");
     }
 
-    private sealed record Observation(bool Command, bool Completed, string Status, bool Pending);
+    private sealed record Observation(bool Command, bool Completed, string Status, bool Pending, bool LocalStarted = false);
 }

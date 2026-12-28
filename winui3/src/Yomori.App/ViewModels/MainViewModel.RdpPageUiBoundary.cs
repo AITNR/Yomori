@@ -3,10 +3,18 @@ using Yomori.Services;
 
 namespace Yomori.ViewModels;
 
+internal sealed record RdpChannelPageSnapshot(
+    string DisplayName, string Host, string User, string BridgeDirectory, int DesktopWidth, int DesktopHeight);
+
+internal enum SurfaceRatioChange
+{
+    Drag,
+    Keyboard,
+    Reset,
+}
+
 public sealed partial class MainViewModel
 {
-    internal sealed record RdpChannelPageSnapshot(
-        string DisplayName, string Host, string User, string BridgeDirectory, int DesktopWidth, int DesktopHeight);
 
     internal RdpChannelPageSnapshot? CaptureRdpChannelPage(RdpChannelSession? session, string channelId)
     {
@@ -35,13 +43,6 @@ public sealed partial class MainViewModel
 
     internal double? ReadRdpSurfaceLayoutRatio(string layout, string axis) =>
         Config.Window.SurfaceLayoutRatios.TryGetValue($"{layout}:{axis}", out var ratio) ? ratio : null;
-
-    internal enum SurfaceRatioChange
-    {
-        Drag,
-        Keyboard,
-        Reset,
-    }
 
     private bool CommitRdpUiPreference(string operation, Action apply, Action rollback)
     {

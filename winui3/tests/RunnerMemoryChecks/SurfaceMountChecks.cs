@@ -5,6 +5,32 @@ internal static class SurfaceMountChecks
     public static Task Run()
     {
         var owner = new object();
+        var frames = new SurfaceFrameSubscription();
+        var other = new object();
+        var changes = new List<int>();
+        frames.Bind(owner, () => changes.Add(1), () => changes.Add(-1));
+        frames.Bind(owner, () => changes.Add(99), () => changes.Add(-99));
+        Check(changes.SequenceEqual(new[] { 1 }), "same source must not double subscribe");
+        frames.Bind(other, () => changes.Add(2), () => changes.Add(-2));
+        frames.Release(owner);
+        Check(changes.SequenceEqual(new[] { 1, -1, 2 }), "stale detach preserves the new source");
+        frames.Release(other);
+        frames.Release(other);
+        Check(changes.SequenceEqual(new[] { 1, -1, 2, -2 }), "release once");
+        var attached = 0;
+        try { frames.Bind(owner, () => { attached++; throw new IOException("fixture"); }, () => attached--); }
+        catch (IOException) { }
+        frames.Release(owner);
+        Check(attached == 0, "partially failed subscription must detach exactly once");
+        frames.Bind(owner, () => attached++, () => attached--);
+        Check(attached == 1, "a failed bind cannot block a later mount");
+        frames.Release(owner);
+        Check(SurfaceInputPolicy.Embedded(true, false, false, true) && !SurfaceInputPolicy.Embedded(true, false, false, false)
+            && !SurfaceInputPolicy.Embedded(true, true, false, true) && !SurfaceInputPolicy.Embedded(true, false, true, true),
+            "embedded input requires an unobscured unlocked view");
+        Check(SurfaceInputPolicy.Capture(true, false, true, true, true) && !SurfaceInputPolicy.Capture(false, false, true, false, false)
+            && !SurfaceInputPolicy.Capture(true, true, true, false, false) && !SurfaceInputPolicy.Capture(true, false, false, false, true),
+            "fullscreen cannot bypass capture ownership or suspension");
         var firstState = new SurfaceCoordinator(() => 1);
         var secondState = new SurfaceCoordinator(() => 2);
         var first = new SurfaceMountLease(firstState);

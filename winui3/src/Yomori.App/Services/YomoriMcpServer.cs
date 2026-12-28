@@ -13,7 +13,6 @@ using System.Threading.Tasks;
 using Microsoft.UI.Dispatching;
 using Yomori.Models;
 using Yomori.UseCases.Runs;
-using Yomori.ViewModels;
 
 namespace Yomori.Services;
 
@@ -75,8 +74,13 @@ public sealed partial class YomoriMcpServer : IDisposable
             readOnly: false, destructive: false, idempotent: false),
     };
 
-    private readonly MainViewModel _vm;
+    private readonly McpEditPort _edits;
+    private readonly McpCalendarPort _calendar;
+    private readonly McpScriptPort _scripts;
+    private readonly McpStatusPort _status;
+    private readonly McpDesktopPort _desktop;
     private readonly IMcpTaskStart _taskStart;
+    private readonly IMcpQueue _queue;
     private readonly DispatcherQueue _dispatcher;
     private readonly Action<string> _log;
     private readonly LocalMcpAccess _access;
@@ -94,25 +98,29 @@ public sealed partial class YomoriMcpServer : IDisposable
     private bool _enabled;
     private int _port, _disposed;
 
-    public YomoriMcpServer(MainViewModel vm, DispatcherQueue dispatcher, Action<string> log)
-        : this(vm, dispatcher, log, new McpTaskStart(new MainViewModel.McpStartHost(vm))) { }
-
-    internal YomoriMcpServer(MainViewModel vm, DispatcherQueue dispatcher, Action<string> log, IMcpTaskStart taskStart)
+    internal YomoriMcpServer(DispatcherQueue dispatcher, Action<string> log,
+        IMcpTaskStart taskStart, IMcpQueue queue, McpEditPort edits, McpCalendarPort calendar,
+        McpScriptPort scripts, McpStatusPort status, McpDesktopPort desktop)
     {
-        (_vm, _dispatcher, _log) = (vm, dispatcher, log);
+        (_dispatcher, _log) = (dispatcher, log);
+        (_edits, _calendar, _scripts, _status, _desktop) = (edits, calendar, scripts, status, desktop);
         _taskStart = taskStart;
+        _queue = queue;
         _access = new LocalMcpAccess(Environment.GetEnvironmentVariable("YOMORI_MCP_TOKEN"));
         _envDisabled = EnvFlag("YOMORI_MCP_DISABLE");
         _envEnabled = !_envDisabled && EnvFlag("YOMORI_MCP_ENABLE");
         _envPort = int.TryParse(Environment.GetEnvironmentVariable("YOMORI_MCP_PORT"), out var p) && p is >= 1024 and <= 65535 ? p : null;
-        ApplyWindowVideo(vm.Config.McpWindowVideoEnabled, vm.Config.McpWindowVideoFps);
-        _enabled = !_envDisabled && (_envEnabled || vm.Config.McpEnabled);
-        _port = _envPort ?? Math.Clamp(vm.Config.McpPort, 1024, 65535);
+        var listener = edits.Listener;
+        ApplyWindowVideo(listener.Video, listener.Fps);
+        _enabled = !_envDisabled && (_envEnabled || listener.Enabled);
+        _port = _envPort ?? Math.Clamp(listener.Port, 1024, 65535);
     }
 
     // Used by Windows verification hosts, never by JSON-RPC or application settings.
-    internal YomoriMcpServer(MainViewModel vm, DispatcherQueue dispatcher, Action<string> log,
-        string packageRoot, ScriptPackageTestTransport transport) : this(vm, dispatcher, log)
+    internal YomoriMcpServer(DispatcherQueue dispatcher, Action<string> log, IMcpTaskStart taskStart,
+        IMcpQueue queue, McpEditPort edits, McpCalendarPort calendar, McpScriptPort scripts,
+        McpStatusPort status, McpDesktopPort desktop, string packageRoot, ScriptPackageTestTransport transport)
+        : this(dispatcher, log, taskStart, queue, edits, calendar, scripts, status, desktop)
     {
         if (!ScriptSetup.LocalPath(packageRoot) || Path.Exists(packageRoot))
             throw new ArgumentException("The isolated package root must be a new local directory.", nameof(packageRoot));
@@ -124,7 +132,11 @@ public sealed partial class YomoriMcpServer : IDisposable
     public bool IsEnabled => _enabled;
     public bool IsEnvOverridden => _envDisabled || _envEnabled;
 
-    public void Start() => ApplyConfig(_vm.Config.McpEnabled, _vm.Config.McpPort);
+    public void Start()
+    {
+        var listener = _edits.Listener;
+        ApplyConfig(listener.Enabled, listener.Port);
+    }
 
     public void ApplyConfig(bool configEnabled, int configPort) =>
         _ = TryApplyConfig(configEnabled, configPort, out _);
@@ -405,7 +417,7 @@ public sealed partial class YomoriMcpServer : IDisposable
         if (args.View != "summary" && (args.Limit is not null || args.Cursor is not null))
             return Err("分页只用于 summary 视图。");
         if (args.View == "summary" && args.LogLines is not (null or 0)) return Err("summary 不读取日志；请使用 full。");
-        var list = ListRuntimesUnsafe(createAgent: false);
+        var list = ListRuntimesUnsafe();
         string? filterId = null;
         if (!string.IsNullOrWhiteSpace(args.EffectiveChannel))
         {
@@ -414,10 +426,11 @@ public sealed partial class YomoriMcpServer : IDisposable
             list = new List<ChannelRt> { m.Channel };
             filterId = m.Channel.Id;
         }
+        var panel = _status.Read(args.View == "summary");
         if (args.View == "summary")
             return BrowseReply(McpBrowse.Channels(filterId, list.Select(rt => new McpBrowse.ChannelRow(rt.Id,
                 rt.ConfiguredName, rt.State, rt.AgentOnline, rt.McpReady)).ToArray(), BrowseTaskRows(),
-                _vm.IsRunning, _vm.PanelHasAbnormal, true, args.Limit, args.Cursor));
+                panel.Running, panel.Abnormal, true, args.Limit, args.Cursor));
         var channels = list.Select(rt => new
         {
             id = rt.Id, name = rt.Name, user = rt.User, state = rt.State, clientMode = rt.Mode,
@@ -427,16 +440,16 @@ public sealed partial class YomoriMcpServer : IDisposable
         }).ToList();
         var queue = new
         {
-            isRunning = _vm.IsRunning, statusText = _vm.PanelStatusText, currentTask = _vm.PanelCurrentTask,
-            progress = _vm.PanelProgressText, elapsed = _vm.PanelElapsedText,
-            hasAbnormal = _vm.PanelHasAbnormal, abnormalReason = _vm.PanelAbnormalReason,
+            isRunning = panel.Running, statusText = panel.Status, currentTask = panel.Current,
+            progress = panel.Progress, elapsed = panel.Elapsed,
+            hasAbnormal = panel.Abnormal, abnormalReason = panel.Reason,
         };
         var takeLogs = Math.Clamp(args.LogLines ?? 15, 0, 100);
-        var recentLogs = takeLogs > 0 ? _vm.LogLines.TakeLast(takeLogs).ToList() : new List<string>();
+        var recentLogs = takeLogs > 0 ? _status.RecentLogs(takeLogs) : new List<string>();
         return Ok(new
         {
             endpoint = Endpoint, controllerVersion = UpdateService.CurrentVersion,
-            clientMode = ClientModes.Normalize(_vm.RdpSettings.ClientMode),
+            clientMode = ClientModes.Normalize(_edits.ClientMode),
             controlAllowed = true, tokenRequired = _access.TokenRequired,
             frameProtocol = "direct_gpu_v1", frameAccess = _access.FrameAccess, frameFormats = new[] { "d3d11", "bgra8" },
             queue, channels, recentLogs,
@@ -548,8 +561,8 @@ public sealed partial class YomoriMcpServer : IDisposable
 
     private Task<(RdpChannel? Channel, AgentSessionServer? Server)> ResolveExactChannelAsync(string channelId) =>
         OnUiAsync<(RdpChannel?, AgentSessionServer?)>(() =>
-            _vm.Config.Rdp.Channels.Where(ch => ch is not null && string.Equals(ch.Id, channelId, StringComparison.OrdinalIgnoreCase))
-                .Take(2).ToArray() is [RdpChannel unique] ? (unique, _vm.FindExistingAgentServer(unique)) : (null, null));
+            _edits.Channels.Where(ch => ch is not null && string.Equals(ch.Id, channelId, StringComparison.OrdinalIgnoreCase))
+                .Take(2).ToArray() is [RdpChannel unique] ? (unique, _desktop.FindExistingAgentServer(unique)) : (null, null));
 
     private async Task<object> ConnectAsync(ToolArgs args)
     {
@@ -559,12 +572,12 @@ public sealed partial class YomoriMcpServer : IDisposable
         {
             if (ch.Server is { IsOnline: true, SupportsMcpDesktop: true } srv)
                 await srv.CallMcpAsync(new McpCallFrame { Op = "release_all" }, TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false);
-            await OnUiAsync(() => { _vm.CloseMstscaxChannel(ch.Id); _vm.DisposeSurface(ch.Id); return true; }).ConfigureAwait(false);
+            await OnUiAsync(() => { _desktop.Disconnect(ch.Id); return true; }).ConfigureAwait(false);
             return Ok(new { channelId = ch.Id, name = ch.Name, state = "Disconnected" });
         }
 
         var (targetId, targetName) = (ch.Id, ch.Name);
-        var (started, startErr) = await _vm.ConnectChannelFromMcpAsync(targetId).ConfigureAwait(false);
+        var (started, startErr) = await _desktop.Connect(targetId).ConfigureAwait(false);
         if (!started) return Err($"通道「{targetName}」发起连接失败：{startErr}");
 
         var deadline = DateTimeOffset.UtcNow.AddSeconds(15);
@@ -720,32 +733,26 @@ public sealed partial class YomoriMcpServer : IDisposable
         string? filterId = null;
         if (!string.IsNullOrWhiteSpace(args.EffectiveChannel))
         {
-            var matched = MatchChannelUnsafe(ListRuntimesUnsafe(createAgent: false), args.EffectiveChannel, preferConnected: false);
-            if (matched.Channel is null) return Err(matched.Error);
-            filterId = matched.Channel.Id;
+            var matched = _queue.Resolve(args.EffectiveChannel);
+            if (matched.Error is not null) return Err(matched.Error);
+            filterId = matched.Id;
         }
 
         if (act == "stop")
         {
             var stopScriptOnly = args.StopScriptOnly == true;
+            var stop = _queue.Stop(filterId, stopScriptOnly);
             if (filterId is not null)
-            {
-                _vm.StopScope(filterId, stopScriptOnly);
-                return Ok(new { stopped = true, channelId = filterId, stopScriptOnly, isRunning = _vm.IsRunning });
-            }
-            var wasRunning = _vm.IsRunning;
-            if (wasRunning) _vm.Stop(stopScriptOnly);
-            return Ok(new { stopped = wasRunning, stopScriptOnly, isRunning = _vm.IsRunning });
+                return Ok(new { stopped = stop.Requested, channelId = filterId, stopScriptOnly, isRunning = stop.IsRunning });
+            return Ok(new { stopped = stop.Requested, stopScriptOnly, isRunning = stop.IsRunning });
         }
         if (act is "enable" or "disable")
         {
             var q = (args.Task ?? string.Empty).Trim();
             if (q.Length == 0) return Err($"{act} 需要提供任务 ID、名称或列表中的全局序号（task）");
-            var hit = LegacyQueueQuery.Find(QueueBrowseTasks().ToArray(), q, filterId);
-            if (hit is null) return Err($"找不到任务「{q}」");
-            hit.Enabled = act == "enable";
-            _vm.FlushAutoSave();
-            return Ok(new { taskId = hit.McpTaskId, name = hit.DisplayName, enabled = hit.Enabled, channelId = hit.ChannelId, channel = hit.ChannelDisplay });
+            var (hit, error) = _queue.Toggle(q, filterId, act == "enable");
+            if (hit is null) return Err(error!);
+            return Ok(new { taskId = hit.TaskId, name = hit.Name, enabled = hit.Enabled, channelId = hit.ChannelId, channel = hit.Channel });
         }
         if (act != "list") return Err($"未知 tasks 动作：{act}");
         if (args.View is not (null or "full" or "summary")) return Err("view 需为 full 或 summary。");
@@ -755,24 +762,24 @@ public sealed partial class YomoriMcpServer : IDisposable
         if (args.View == "summary")
         {
             if (string.IsNullOrEmpty(filterId)) return Err("任务摘要需指定一个通道。");
-            return BrowseReply(McpBrowse.Tasks(filterId, BrowseTaskRows(), _vm.IsRunning, args.Limit, args.Cursor));
+            var summary = _queue.Read(summary: true);
+            return BrowseReply(McpBrowse.Tasks(filterId, BrowseTaskRows(summary), summary.IsRunning, args.Limit, args.Cursor));
         }
-        var tasks = QueueBrowseTasks()
-            .Select((t, i) => new
+        var snapshot = _queue.Read();
+        var tasks = snapshot.Rows.Select(t => new
             {
-                index = i + 1, taskId = t.McpTaskId, name = t.DisplayName, enabled = t.Enabled,
-                kind = t.TaskKind, channelId = t.ChannelId, channel = t.ChannelDisplay,
-                path = t.ScriptPath, args = t.Args, useArgs = t.UseArgs, badge = t.BadgeText,
+                index = t.Index, taskId = t.TaskId, name = t.Name, enabled = t.Enabled,
+                kind = t.Kind, channelId = t.ChannelId, channel = t.Channel,
+                path = t.Path, args = t.Args, useArgs = t.UseArgs, badge = t.Badge,
             })
             .Where(t => filterId is null || string.Equals(t.channelId, filterId, StringComparison.OrdinalIgnoreCase))
             .ToList();
-        return Ok(new { isRunning = _vm.IsRunning, currentTask = _vm.PanelCurrentTask, progress = _vm.PanelProgressText, tasks });
+        return Ok(new { isRunning = snapshot.IsRunning, currentTask = snapshot.CurrentTask, progress = snapshot.Progress, tasks });
     });
 
-    private IEnumerable<TaskConfig> QueueBrowseTasks() => LegacyQueueQuery.Ordinary(_vm.Config.Tasks);
-
-    private McpBrowse.TaskRow[] BrowseTaskRows() => QueueBrowseTasks()
-        .Select((t, i) => new McpBrowse.TaskRow(i + 1, t.ChannelId, t.DisplayName, t.Enabled, t.TaskKind)).ToArray();
+    private McpBrowse.TaskRow[] BrowseTaskRows(QueueSnapshot? snapshot = null) =>
+        (snapshot ?? _queue.Read(summary: true)).Rows
+            .Select(t => new McpBrowse.TaskRow(t.Index, t.ChannelId, t.Name, t.Enabled, t.Kind)).ToArray();
 
     private static object BrowseReply(McpBrowse.Result result) => result.Error is string error ? Err(error) : Ok(result.Data!);
 
@@ -780,7 +787,7 @@ public sealed partial class YomoriMcpServer : IDisposable
     {
         var targets = await OnUiAsync(() =>
         {
-            if (args.StopQueue == true && _vm.IsRunning) _vm.Stop();
+            if (args.StopQueue == true) _queue.Stop(null, false);
             var all = ListRuntimesUnsafe();
             if (string.IsNullOrWhiteSpace(args.EffectiveChannel)) return all.Where(x => x.Server is { IsOnline: true, SupportsMcpDesktop: true }).ToList();
             var m = MatchChannelUnsafe(all, args.EffectiveChannel, preferConnected: false);
@@ -819,20 +826,20 @@ public sealed partial class YomoriMcpServer : IDisposable
         return hit is not null ? (hit, string.Empty) : (null, $"找不到通道「{q}」（可选：{string.Join("、", all.Select(x => x.Name))}）");
     }
 
-    private List<ChannelRt> ListRuntimesUnsafe(bool createAgent = true)
+    private List<ChannelRt> ListRuntimesUnsafe()
     {
-        var mode = ClientModes.Normalize(_vm.RdpSettings.ClientMode);
-        return _vm.Config.Rdp.Channels.Where(c => c is not null).Select(c => BuildRuntime(c!, mode, createAgent)).ToList();
+        var mode = ClientModes.Normalize(_edits.ClientMode);
+        return _edits.Channels.Where(c => c is not null).Select(c => BuildRuntime(c!, mode)).ToList();
     }
 
-    private ChannelRt BuildRuntime(RdpChannel c, string mode, bool createAgent = true)
+    private ChannelRt BuildRuntime(RdpChannel c, string mode)
     {
-        var srv = createAgent ? _vm.GetAgentServer(c) : _vm.FindExistingAgentServer(c);
-        var state = _vm.MstscaxState(c.Id) switch
+        var srv = _desktop.FindExistingAgentServer(c);
+        var state = _desktop.MstscaxState(c.Id) switch
         {
             MstscaxSurfaceState.Connected => "Connected",
             MstscaxSurfaceState.Connecting => "Connecting",
-            _ => _vm.GetSurfaceClient(c.Id)?.State switch
+            _ => _desktop.GetSurfaceClient(c.Id)?.State switch
             {
                 RdpClientState.Connected => "Connected",
                 RdpClientState.Connecting => "Connecting",
@@ -840,8 +847,8 @@ public sealed partial class YomoriMcpServer : IDisposable
             },
         };
         var inputLocked = ClientModes.UsesMstscax(mode)
-            ? _vm.IsMstscaxInputLocked(c.Id)
-            : _vm.IsSurfaceInputLocked(c.Id);
+            ? _desktop.IsMstscaxInputLocked(c.Id)
+            : _desktop.IsSurfaceInputLocked(c.Id);
         return new ChannelRt(c.Id, c.DisplayName, c.User, state, mode, srv?.IsOnline == true, srv?.Implementation ?? "", srv?.AgentVersion ?? "", srv?.Integrity ?? "", srv?.SupportsMcpDesktop == true, inputLocked, c.DesktopWidth, c.DesktopHeight, srv, c.Name);
     }
 

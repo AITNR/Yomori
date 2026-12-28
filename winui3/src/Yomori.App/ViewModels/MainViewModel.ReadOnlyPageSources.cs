@@ -9,6 +9,13 @@ using Yomori.Services;
 
 namespace Yomori.ViewModels;
 
+internal sealed record HomeChannelView(string Id, string DisplayName, bool Enabled, bool Connected,
+    bool LoginPending, bool Connecting, bool MstscaxLoggedIn);
+
+internal sealed record CalendarPageChannel(string Id, string DisplayName);
+
+internal readonly record struct StatsTimelineLogSource(string? Channel, string? ScriptPath);
+
 public sealed partial class MainViewModel
 {
     // Page callers get values and notification-only leases, never the mutable collection or its event args.
@@ -37,9 +44,6 @@ public sealed partial class MainViewModel
     internal IDisposable WatchHomeChannels(Action changed) => new PageCollectionSubscription(Channels, changed);
     internal bool HasHomeChannels => Channels.Count != 0;
 
-    internal sealed record HomeChannelView(string Id, string DisplayName, bool Enabled, bool Connected,
-        bool LoginPending, bool Connecting, bool MstscaxLoggedIn);
-
     internal IReadOnlyList<HomeChannelView> CaptureHomeChannels()
     {
         var result = new List<HomeChannelView>(Channels.Count);
@@ -57,8 +61,6 @@ public sealed partial class MainViewModel
         return result.AsReadOnly();
     }
 
-    internal sealed record CalendarPageChannel(string Id, string DisplayName);
-
     // Preserve configured order and raw IDs; each calendar page retains its own existing matching rules.
     internal IReadOnlyList<CalendarPageChannel> CaptureCalendarPageChannels() =>
         Array.AsReadOnly(Config.Rdp.Channels.Where(channel => channel is not null)
@@ -66,8 +68,6 @@ public sealed partial class MainViewModel
 
     internal IReadOnlyList<string> CaptureStatsPageSourceLabels() =>
         Array.AsReadOnly(StatsSourcePlanner.Plan(Config.Rdp, null).Select(source => source.Label).ToArray());
-
-    internal readonly record struct StatsTimelineLogSource(string? Channel, string? ScriptPath);
 
     // This is resolved on the caller's original thread before the asynchronous log I/O starts.
     // No task, channel, or configuration object is retained by the page or its worker.

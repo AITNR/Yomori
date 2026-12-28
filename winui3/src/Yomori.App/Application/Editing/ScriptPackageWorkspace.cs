@@ -23,20 +23,23 @@ internal sealed class ScriptPackageWorkspace
     private readonly string _correlation;
     private readonly string _ownerMarker;
     private readonly string _ownerNonce;
+    private readonly ScriptWorkspaceFiles _files;
     internal string? DownloadPath { get; private set; }
     internal bool KeepWorkspace { get; set; }
     private string Extracted => Path.Combine(_stage, "extracted");
 
-    private ScriptPackageWorkspace(string folder, string stage, string correlation, string marker, string nonce)
+    private ScriptPackageWorkspace(string folder, string stage, string correlation, string marker, string nonce,
+        ScriptWorkspaceFiles files)
     {
         _folder = folder;
         _stage = stage;
         _correlation = correlation;
         _ownerMarker = marker;
         _ownerNonce = nonce;
+        _files = files;
     }
 
-    internal static ScriptPackageWorkspace Create(string chosenFolder, string correlation)
+    internal static ScriptPackageWorkspace Create(string chosenFolder, string correlation, ScriptWorkspaceFiles? files = null)
     {
         if (!Guid.TryParseExact(correlation, "N", out _) || !Path.IsPathFullyQualified(chosenFolder))
             throw new IOException("脚本下载临时目录无效。");
@@ -61,7 +64,7 @@ internal sealed class ScriptPackageWorkspace
             owner.Write(bytes, 0, bytes.Length);
             owner.Flush(flushToDisk: true);
         }
-        var workspace = new ScriptPackageWorkspace(folder, stage, correlation, marker, nonce);
+        var workspace = new ScriptPackageWorkspace(folder, stage, correlation, marker, nonce, files ?? ScriptWorkspaceFiles.Local);
         workspace.RequireOwnership();
         return workspace;
     }
@@ -83,7 +86,7 @@ internal sealed class ScriptPackageWorkspace
             return null;
         }
         var namedDownload = Path.Combine(_stage, FileName(name));
-        File.Move(download, namedDownload);
+        _files.MoveFile(download, namedDownload);
         DownloadPath = namedDownload;
         return name;
     }
@@ -96,7 +99,7 @@ internal sealed class ScriptPackageWorkspace
     {
         cancellationToken.ThrowIfCancellationRequested();
         var target = AvailableDownloadPath(_folder, package.Name);
-        File.Move(RequireDownload(), target);
+        _files.MoveFile(RequireDownload(), target);
         DownloadPath = null;
         return target;
     }
@@ -118,7 +121,7 @@ internal sealed class ScriptPackageWorkspace
         cancellationToken.ThrowIfCancellationRequested();
         RequireExtractedEntry(installer);
         var target = AvailableDownloadPath(_folder, Path.GetFileName(installer));
-        File.Move(installer, target);
+        _files.MoveFile(installer, target);
         return target;
     }
 
@@ -138,7 +141,7 @@ internal sealed class ScriptPackageWorkspace
             throw new IOException("源码启动器包缺少安装器，请从发布页下载完整安装包。");
         var destination = AvailableDownloadPath(_folder, Path.GetFileNameWithoutExtension(package.Name));
         var installFolder = Path.Combine(destination, Path.GetRelativePath(Extracted, bundle));
-        Directory.Move(Extracted, destination);
+        _files.MoveDirectory(Extracted, destination);
         return installFolder;
     }
 
@@ -151,7 +154,7 @@ internal sealed class ScriptPackageWorkspace
         if (!File.Exists(path)) throw new IOException($"找不到启动文件：{path}");
         var destination = AvailableDownloadPath(_folder, Path.GetFileNameWithoutExtension(package.Name));
         var relativeEntry = Path.GetRelativePath(Extracted, path);
-        Directory.Move(Extracted, destination);
+        _files.MoveDirectory(Extracted, destination);
         return Path.Combine(destination, relativeEntry);
     }
 
@@ -162,7 +165,7 @@ internal sealed class ScriptPackageWorkspace
     {
         var download = RequireDownload();
         var target = AvailableDownloadPath(_folder, Path.GetFileName(download));
-        File.Move(download, target);
+        _files.MoveFile(download, target);
         DownloadPath = null;
         return target;
     }
@@ -173,7 +176,7 @@ internal sealed class ScriptPackageWorkspace
         // ownership reuse; it is not a handle-based CAS against a malicious actor.
         // Missing/changed/reparse state throws and the UI reports the preserved directory.
         RequireOwnership();
-        Directory.Delete(_stage, recursive: true);
+        _files.DeleteTree(_stage);
     });
 
     private void RequireOwnership()

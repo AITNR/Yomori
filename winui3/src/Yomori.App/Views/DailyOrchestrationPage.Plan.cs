@@ -579,7 +579,7 @@ public sealed partial class DailyOrchestrationPage
         });
         if (await DialogHelper.ShowAsync(Dialog("导入旧版任务与日历", intro, "预览")) != ContentDialogResult.Primary ||
             !IsLoaded || !Editable) return;
-        var current = VM.CalendarPlans.Read();
+        var current = VM.ReadCalendar();
         if (current.Revision != _editor.Document.Revision)
         {
             ReadCurrent();
@@ -604,11 +604,11 @@ public sealed partial class DailyOrchestrationPage
         var confirm = Dialog("确认导入", summary, "备份并导入");
         if (string.IsNullOrWhiteSpace(preview.Summary) ||
             await DialogHelper.ShowAsync(confirm) != ContentDialogResult.Primary || !IsLoaded) return;
-        var latest = VM.CalendarPlans.Read();
+        var latest = VM.ReadCalendar();
         if (latest.Revision != current.Revision || HasAnyRules(latest))
             throw new InvalidOperationException("配置已变化，请重新预览导入。");
         VM.BackupCalendarImport();
-        if (!VM.CalendarPlans.SaveImport(preview.Document, current.Revision))
+        if (!VM.SaveCalendarImport(preview.Document, current.Revision))
             throw new InvalidOperationException("配置已变化，请重新预览导入。");
         VM.RefreshCalendarClock();
         ReadCurrent();

@@ -16,7 +16,7 @@ public sealed partial class TaskWorkspacePage
 {
     private (string Key, int Slot, int Queue, int Row)? _drag;
     private string ChannelName(string id) => ChannelName(id, VM.CaptureCalendarPageChannels());
-    private static string ChannelName(string id, IReadOnlyList<MainViewModel.CalendarPageChannel> channels) =>
+    private static string ChannelName(string id, IReadOnlyList<CalendarPageChannel> channels) =>
         id.Length == 0 ? "本地执行" : channels.FirstOrDefault(c => c.Id == id)?.DisplayName ?? "通道已移除";
     private TaskDefinition? Definition(string id) => _calendar.Document.Library.FirstOrDefault(t => t.Id == id);
     private string EntryName(CalendarEntry entry)

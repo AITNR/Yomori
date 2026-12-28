@@ -34,17 +34,17 @@ public sealed partial class YomoriMcpServer
         }
         private void SurfaceChanged()
         {
-            if (!host._dispatcher.HasThreadAccess || !ReferenceEquals(_surface, host._vm.GetSurfaceClient(Source.Channel))) Revoke();
+            if (!host._dispatcher.HasThreadAccess || !ReferenceEquals(_surface, host._desktop.GetSurfaceClient(Source.Channel))) Revoke();
         }
         private async Task ValidateDomainAsync(CancellationToken token)
         {
             var valid = await host.OnUiAsync(() =>
             {
-                var vm = host._vm;
-                var rdp = vm.Config.Rdp;
-                var surface = vm.GetSurfaceClient(Source.Channel);
-                if (token.IsCancellationRequested || !vm.IsDirectGpuMode || surface?.State != RdpClientState.Connected ||
-                    !ReferenceEquals(vm.FindExistingAgentServer(channel), stream.Server) ||
+                var desktop = host._desktop;
+                var rdp = desktop.Settings();
+                var surface = desktop.GetSurfaceClient(Source.Channel);
+                if (token.IsCancellationRequested || !desktop.IsDirectGpuMode || surface?.State != RdpClientState.Connected ||
+                    !ReferenceEquals(desktop.FindExistingAgentServer(channel), stream.Server) ||
                     !ReferenceEquals(rdp.Channels.SingleOrDefault(c => c?.Id == Source.Channel), channel)) return false;
                 if (_surface == null)
                 {
@@ -52,7 +52,7 @@ public sealed partial class YomoriMcpServer
                     _rdp = rdp;
                     channel.PropertyChanged += Changed;
                     rdp.PropertyChanged += Changed;
-                    vm.EmbedClientChanged += SurfaceChanged;
+                    desktop.Subscribe(SurfaceChanged);
                 }
                 return ReferenceEquals(surface, _surface) && ReferenceEquals(_rdp, rdp) && !Invalid;
             }).ConfigureAwait(false);
@@ -132,7 +132,7 @@ public sealed partial class YomoriMcpServer
                 {
                     channel.PropertyChanged -= Changed;
                     _rdp.PropertyChanged -= Changed;
-                    host._vm.EmbedClientChanged -= SurfaceChanged;
+                    host._desktop.Unsubscribe(SurfaceChanged);
                 }
                 _surface = null;
                 _rdp = null;

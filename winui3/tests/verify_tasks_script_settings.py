@@ -897,7 +897,7 @@ def test_settings_task_picker_avoids_selection_reentrancy() -> None:
 
     property_changed = masked_method(page, "OnViewModelPropertyChanged")
     scope_case = re.search(
-        r"case nameof\(MainViewModel\.ScopeTasks\):(.*?)\bbreak;",
+        r"case nameof\(PageChange\.ScopeTasks\):(.*?)\bbreak;",
         property_changed,
         re.S,
     )
@@ -1001,7 +1001,7 @@ def test_task_workspace_navigation_and_events() -> None:
     for forbidden in ("VM.DailyPlans", "VM.PreviewDailyPlan", "VM.StartDailyPlanAsync", "VM.DailyScripts()"):
         require(forbidden not in old_sources,
                 f"restored page still uses legacy data path: {forbidden}")
-    for token in ("new CalendarEditor(VM.CalendarPlans)", "VM.PreviewCalendarSlotStart(",
+    for token in ("VM.CreateCalendarEditor()", "VM.PreviewCalendarSlotStart(",
                   "VM.StartCalendarSlotAsync("):
         require(token in old_page, f"restored page must use V2 calendar path: {token}")
     require("VM.PreviewCalendarSlotDetail(saved, slot, id)" not in old_page,
@@ -1033,7 +1033,7 @@ def test_task_workspace_navigation_and_events() -> None:
             "disabled entries must be explicit and excluded from active counts")
     require('ApplyCalendarBinding(checkedTask, taskId, normalizedChannel, targetKey,' in read_text(APP / "ViewModels/MainViewModel.CalendarDispatch.cs"),
             "task preflight must apply the target channel binding")
-    for token in ("VM.BackupCalendarImport()", "VM.CalendarPlans.SaveImport(preview.Document, current.Revision)",
+    for token in ("VM.BackupCalendarImport()", "VM.SaveCalendarImport(preview.Document, current.Revision)",
                   "HasAnyRules(current)", "配置已变化，请重新预览导入"):
         require(token in old_plan, f"legacy import must stay guarded and backed up: {token}")
     require("从旧版导入任务与日历" in read_text(VIEWS / "TaskWorkspacePage.xaml") and
@@ -1179,7 +1179,7 @@ def test_library_owns_editor_target() -> None:
     for forbidden in ("VM.SelectedTask =", "VM.AddTaskRelativeToSelection(", "LegacyTasks.SelectedTask =", "LegacyTasks.AddTaskRelativeToSelection(", "VM.SaveConfig(", "VM.Start("):
         require(forbidden not in library, f"library touched the legacy queue via {forbidden}")
     require_in_order(method_code(library, "ImportAsync"), "VM.PreviewCalendarImport(",
-                     "VM.BackupCalendarImport()", "VM.CalendarPlans.SaveImport(", "VM.RefreshCalendarClock()",
+                     "VM.BackupCalendarImport()", "VM.SaveCalendarImport(", "VM.RefreshCalendarClock()",
                      where="calendar import")
     require_in_order(method_code(library, "PersistDraft"), "_library.Save()", "VM.RefreshCalendarClock()",
                      where="library save")
@@ -1363,7 +1363,7 @@ def test_header_calendar_start() -> None:
     start = method_code(header, "StartTodayFromHeaderAsync")
     require_in_order(start, "_headerStarting = true", "var executionScope = _headerExecutionScope", "HeaderSelection(today)",
                      "_headerExecutionScope == executionScope", "GuardScriptSettingsSaveAsync",
-                     "VM.CalendarPlans.Read()", "planner.HeaderRevision == doc.Revision", "if (!StillCurrent())",
+                     "VM.ReadCalendar()", "planner.HeaderRevision == doc.Revision", "if (!StillCurrent())",
                      "executionScope == CalendarExecutionScope.Date ? selection?.Slot : null",
                      "CalendarHeaderTarget.Choose", "PreviewCalendarSlotStart", "executionScope: executionScope",
                      "VM.StartCalendarSlotAsync", "channelId: null", "automatic: false", "stillCurrent: StillCurrent",

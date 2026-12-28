@@ -40,7 +40,7 @@ class ModularObservationWiring(unittest.TestCase):
         before, reserved = self.code.split("private async Task RunChannelAsync(", 1)
         legacy = source(APP.with_name("MainViewModel.McpConfiguration.cs"))
         for code, count, suffix in (
-            (before, 11, r", (?:batchId|batch\.Id|_runBatch\.Id), commandId: null\);$"),
+            (before, 12, r", (?:batchId|batch\.Id|_runBatch\.Id), commandId: null\);$"),
             (legacy, 2, r", batchId\);$"),
             (reserved, 24, r", commandId, commandId: commandId\);$"),
         ):
@@ -48,6 +48,7 @@ class ModularObservationWiring(unittest.TestCase):
             self.assertEqual(len(sites), count)
             for site in sites:
                 self.assertRegex(site, suffix)
+        self.assertIn('if (!session.LocalRunnerStarted) FinishScopeStartup(session, "已停止", batchId, commandId: null);', before)
 
         finish = section(self.code, "private async Task FinishStartupOnUiAsync", "private void ObservePreparationFailureIfUnsent")
         self.assertIn("string correlation, string? commandId = null)", finish)
@@ -67,7 +68,9 @@ class ModularObservationWiring(unittest.TestCase):
         self.assertNotRegex(finish, r"StopRequested|StopAcknowledged|StopBeforeCommand")
         self.assertEqual(finish.count("FinishRunPart("), 1)
         observer = section(self.code, "private void ObserveDispatchFact(", "private void ApplyChannelTick")
-        self.assertLess(observer.index("if (!session.IsRemote) return;"), observer.index("new DispatchAttemptFact("))
+        self.assertLess(observer.index("if (!session.IsRemote) return;"), observer.index("RunLifecycle.Observe("))
+        observer = source(WINUI / 'src/Yomori.App/Application/Runs/RunLifecycle.cs')
+        self.assertLess(observer.index('if (!batch.IsPending(session)) return;'), observer.index('new DispatchAttemptFact('))
         self.assertIn("var identity = commandId is null ||", observer)
         self.assertNotIn("string.IsNullOrWhiteSpace(commandId)", observer)
 
@@ -220,7 +223,8 @@ class ModularObservationWiring(unittest.TestCase):
         domain = source(WINUI / "src/Yomori.Core/Domain/Runs/DispatchAttempt.cs")
         self.assertIn("long EventSequence", domain)
         self.assertIn("long LastEventSequence", domain)
-        observer = section(self.code, "private void ObserveDispatchFactCore(", "private void ApplyChannelTick")
+        self.assertIn('RunLifecycle.Observe(_runBatch, _runObserver, session, kind, eventSequence,', self.code)
+        observer = source(WINUI / 'src/Yomori.App/Application/Runs/RunLifecycle.cs')
         self.assertIn("long eventSequence,", observer)
         self.assertIn("new DispatchAttemptFact( kind, identity, eventSequence, result,", observer)
         self.assertIn("observations: eventSequence is >= int.MinValue and <= int.MaxValue "

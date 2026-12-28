@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Yomori.Models;
+using Yomori.UseCases.Configuration;
 
 namespace Yomori.UseCases.Editing;
 
@@ -9,7 +10,7 @@ namespace Yomori.UseCases.Editing;
 internal sealed record ChannelRemovalPrompt(string ChannelName, IReadOnlyList<string> TaskNames,
     IReadOnlyList<KeyValuePair<string, string>> Targets);
 
-internal enum ChannelRemovalResult { Cancelled, Stale, Applied }
+internal enum ChannelRemovalResult { Cancelled, Stale, Applied, SaveFailed, RestoreFailed }
 
 /// <summary>只在配置所属线程使用。等待用户选择期间不摘收尾行，也不触发自动保存。</summary>
 internal sealed class ChannelRemovalPlan
@@ -40,6 +41,7 @@ internal sealed class ChannelRemovalPlan
     private bool _consumed;
 
     internal ChannelRemovalPrompt Prompt { get; }
+    internal int AssociatedTaskCount => _rows.Count(row => SameId(row.ChannelId, _source.Id));
 
     private static bool SameId(string a, string b) => string.Equals(TaskScopePlanner.NormalizeId(a),
         TaskScopePlanner.NormalizeId(b), StringComparison.OrdinalIgnoreCase);
@@ -74,15 +76,16 @@ internal sealed class ChannelRemovalPlan
         Prompt = new ChannelRemovalPrompt(source.Name, names.AsReadOnly(), choices.AsReadOnly());
     }
 
-    internal ChannelRemovalResult TryApplyTasks(string? target, IList<TaskConfig> tasks,
-        IReadOnlyList<RdpChannel> channels, int revision, bool busy)
+    internal ChannelRemovalResult Commit(string? target, IList<TaskConfig> tasks, List<RdpChannel> channels,
+        int revision, bool busy, ConfigSaveCoordinator save, Action restoreSelection, bool deleteAssociated = false)
     {
         if (_consumed) return ChannelRemovalResult.Stale;
         _consumed = true; // 集合通知可能同步重入；取消或过期的计划也不可复用。
         if (target is null) return ChannelRemovalResult.Cancelled;
         if (busy || revision != _revision || !_source.IsCurrent(channels)) return ChannelRemovalResult.Stale;
 
-        var keep = target == TaskScopePlanner.KeepOrphan;
+        // Cascading removal is an explicit protocol operation, never an ID supplied by the caller.
+        var keep = deleteAssociated || target == TaskScopePlanner.KeepOrphan;
         if (!keep && target != TaskScopePlanner.LocalScopeId &&
             (!_targets.TryGetValue(target, out var destination) || !destination.IsCurrent(channels)))
             return ChannelRemovalResult.Stale;
@@ -92,18 +95,63 @@ internal sealed class ChannelRemovalPlan
         var current = tasks.Where(t => Affected(t.ChannelId)).Select(Row.Capture);
         if (!expected.SequenceEqual(current)) return ChannelRemovalResult.Stale;
 
-        // 所有检查结束才开始改动。宿主随后在同一线程删除通道、保存并刷新。
+        var index = channels.IndexOf(_source.Channel);
+        var before = tasks.Select((task, position) => (task, position, task.ChannelId, task.Order)).ToArray();
         var sourceTasks = TaskScopePlanner.TasksForScope(tasks, _source.Id);
-        foreach (var task in sourceTasks)
+        var removed = new HashSet<TaskConfig>(ReferenceEqualityComparer.Instance);
+        TaskConfig? created = null;
+        var result = save.TrySaveEdit("channel.remove", Guid.NewGuid().ToString("N"), Apply, Rollback,
+            syncStartup: !deleteAssociated);
+        return result.Succeeded ? ChannelRemovalResult.Applied : result.FailureStage == ConfigEditFailureStage.Rollback
+            ? ChannelRemovalResult.RestoreFailed : ChannelRemovalResult.SaveFailed;
+
+        void Apply()
         {
-            if (TaskTypeResolver.IsFinish(task)) tasks.Remove(task);
-            else if (!keep) task.ChannelId = target;
+            foreach (var task in sourceTasks)
+            {
+                if (deleteAssociated || TaskTypeResolver.IsFinish(task)) Remove(task);
+                else if (!keep) task.ChannelId = target;
+            }
+            if (!keep && Prompt.TaskNames.Count != 0)
+            {
+                // Plan finish membership on a separate list. Record identities before notifying the live collection.
+                var draft = tasks.ToList();
+                created = TaskScopePlanner.EnsureFinishTask(draft, target, channels, out var duplicates);
+                foreach (var extra in duplicates) Remove(extra);
+                if (created is not null) tasks.Add(created);
+                TaskScopePlanner.NormalizeOrdersByChannel(tasks, channels);
+            }
+            if (index < 0 || index >= channels.Count || !ReferenceEquals(channels[index], _source.Channel))
+                throw new InvalidOperationException("通道列表已变化。");
+            channels.RemoveAt(index);
         }
-        if (!keep && Prompt.TaskNames.Count != 0)
+
+        void Remove(TaskConfig task)
         {
-            TaskScopePlanner.EnsureFinishTask(tasks, target, channels);
-            TaskScopePlanner.NormalizeOrdersByChannel(tasks, channels);
+            removed.Add(task);
+            tasks.Remove(task);
         }
-        return ChannelRemovalResult.Applied;
+
+        void Rollback()
+        {
+            Exception? first = null;
+            void Restore(Action action)
+            {
+                var error = TaskEditRollback.RestoreItem(action);
+                first ??= error;
+            }
+            if (!channels.Contains(_source.Channel)) Restore(() => channels.Insert(index, _source.Channel));
+            if (created is not null && tasks.Contains(created)) Restore(() => tasks.Remove(created));
+            foreach (var row in before)
+            {
+                if (removed.Contains(row.task) && !tasks.Contains(row.task))
+                    Restore(() => tasks.Insert(Math.Min(row.position, tasks.Count), row.task));
+                if (!keep && SameId(row.ChannelId, _source.Id) && row.task.ChannelId == target)
+                    Restore(() => row.task.ChannelId = row.ChannelId);
+                if (row.task.Order != row.Order) Restore(() => row.task.Order = row.Order);
+            }
+            Restore(restoreSelection);
+            if (first is not null) throw new InvalidOperationException("通道删除回滚通知失败。", first);
+        }
     }
 }

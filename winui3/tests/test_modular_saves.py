@@ -63,7 +63,8 @@ class ModularSaveChecks(unittest.TestCase):
         self.assertIn('"config.saved-subscriber"', coordinator)
         self.assertEqual(commit.count("manager.Save("), 1)
         ordered = ["var original = config.Tasks", "NormalizeOrdersByChannel(", "config.Tasks = new List",
-                   "syncStartup?.Invoke()", "manager.Save(", "committed = true;", "return ordersChanged;", "if (!committed)",
+                   "syncStartup?.Invoke()", "config.Tasks.Sort(", "manager.Save(ConfigManager.SnapshotForSave(config), correlation)",
+                   "committed = true;", "return ordersChanged;", "if (!committed)",
                    "config.Tasks = original;", "task.Order = order;"]
         offsets = [commit.index(step) for step in ordered]
         self.assertEqual(offsets, sorted(offsets))

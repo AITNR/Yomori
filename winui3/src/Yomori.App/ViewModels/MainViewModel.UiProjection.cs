@@ -5,8 +5,6 @@ namespace Yomori.ViewModels;
 
 public sealed partial class MainViewModel
 {
-    internal readonly record struct WindowPlacementSnapshot(int? X, int? Y, int Width, int Height, bool Maximized);
-
     internal WindowPlacementSnapshot CaptureWindowPlacement()
     {
         var window = Config.Window;

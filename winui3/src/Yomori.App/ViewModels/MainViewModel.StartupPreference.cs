@@ -4,11 +4,14 @@ using Yomori.Services;
 
 namespace Yomori.ViewModels;
 
+internal readonly record struct StartupPreference(bool Enabled, long Revision);
+
+internal readonly record struct StartupPreferenceCommand(bool Enabled, long ExpectedRevision, string RequestId);
+
+internal readonly record struct StartupPreferenceResult(StartupPreference Actual, bool Saved, bool RegistryRestored);
+
 public sealed partial class MainViewModel
 {
-    internal readonly record struct StartupPreference(bool Enabled, long Revision);
-    internal readonly record struct StartupPreferenceCommand(bool Enabled, long ExpectedRevision, string RequestId);
-    internal readonly record struct StartupPreferenceResult(StartupPreference Actual, bool Saved, bool RegistryRestored);
     private readonly object _startupPreferenceGate = new();
     private bool _startupPreferenceWatching;
     private long _startupPreferenceRevision;

@@ -20,7 +20,7 @@ namespace Yomori.Views;
 /// 在会话出问题时把原因显示出来、把本机的指针/键盘按「有效内容矩形」换算成
 /// 归一化坐标后交给宿主（宿主再用 PostMessage 定向投给控件）。</para>
 ///
-/// <para><b>不负责连接</b>：连接、锁定、断开仍由页面通过 <c>MainViewModel</c> 驱动，
+/// <para><b>不负责连接</b>：连接、锁定、断开仍由页面通过 <c>ICaptureView</c> 驱动，
 /// 与原生 mstscax 完全共用一套生命周期 —— 两种方式只差呈现与输入投递。</para>
 ///
 /// <para><b>⚠️ 未验证项</b>：真实 RDP 会话上的鼠标抓取、松键、滚轮与组合键尚未实测
@@ -81,7 +81,7 @@ public sealed partial class MstscaxCaptureView : UserControl
     public event EventHandler? FullScreenToggleRequested;
     public event EventHandler? RelativeMouseToggleRequested;
 
-    private static MainViewModel VM => App.ViewModel;
+    private static ICaptureView VM => App.Capture;
 
     /// <summary>
     /// 绑定通道并开始呈现。重复调用同一条通道是空操作（切页回来 / 1Hz 重排都会走到这里）。
@@ -117,7 +117,7 @@ public sealed partial class MstscaxCaptureView : UserControl
 
             ReleaseRemoteInput();
             _session.Faulted -= OnSessionFaulted;
-            _session.FramePresented -= OnFramePresented;
+            _frames.Release(_session);
             _session.Unbind(CapturePanel);
             _session = null;
             StopFpsTimer();
@@ -164,7 +164,8 @@ public sealed partial class MstscaxCaptureView : UserControl
 
         _session = session;
         session.Faulted += OnSessionFaulted;
-        session.FramePresented += OnFramePresented;
+        void Presented() { if (ReferenceEquals(_session, session)) OnFramePresented(); }
+        _frames.Bind(session, () => session.FramePresented += Presented, () => session.FramePresented -= Presented);
 
         _fallbackOffer = null;
         var target = VM.GetConnectedSurfaceTarget(channelId);
@@ -210,7 +211,7 @@ public sealed partial class MstscaxCaptureView : UserControl
         {
             ReleaseRemoteInput();
             _session.Faulted -= OnSessionFaulted;
-            _session.FramePresented -= OnFramePresented;
+            _frames.Release(_session);
             try { _session.Unbind(CapturePanel); }
             catch (Exception error) { FailureLog.Write("mstscax-capture.unbind-view", error, _channelId); }
             _session = null;
@@ -363,10 +364,18 @@ public sealed partial class MstscaxCaptureView : UserControl
 
     internal bool FullScreenInput { get; set; }
 
-    internal bool InputAllowed => _attached && _session is { IsRunning: true } &&
-        ReferenceEquals(_session.BoundPanel, CapturePanel) &&
-        (FullScreenInput || (!VM.IsMstscaxInputLocked(_channelId) && !VM.IsMstscaxLayoutLocked(_channelId))) &&
-        !MstscaxVisibilityGate.IsSuspended;
+    private readonly SurfaceFrameSubscription _frames = new();
+
+    internal bool InputAllowed
+    {
+        get
+        {
+            var ownsPanel = _attached && _session is { IsRunning: true } && ReferenceEquals(_session.BoundPanel, CapturePanel);
+            var checkLocks = ownsPanel && !FullScreenInput;
+            return SurfaceInputPolicy.Capture(ownsPanel, MstscaxVisibilityGate.IsSuspended, FullScreenInput,
+                checkLocks && VM.IsMstscaxInputLocked(_channelId), checkLocks && VM.IsMstscaxLayoutLocked(_channelId));
+        }
+    }
 
     internal bool ForwardFullScreenKey(ulong virtualKey, ushort scanCode, bool extended, bool down)
     {

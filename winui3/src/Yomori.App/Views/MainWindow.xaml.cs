@@ -685,7 +685,7 @@ public sealed partial class MainWindow : Window
 
     public void ApplyBackdrop()
     {
-        var config = App.ViewModel?.Config;
+        var config = App.Shell?.CaptureAppearance();
         if (config is null)
         {
             return;
@@ -741,7 +741,7 @@ public sealed partial class MainWindow : Window
 
                 if (!_hasWindowWallpaper && wantsBackdrop && !supported)
                 {
-                    App.ViewModel?.AppendLog(acrylic
+                    App.Shell?.AppendLog(acrylic
                         ? "[界面] 当前系统不支持亚克力（需要 Windows 11 22H2 及以上），已退回纯色背景。"
                         : "[界面] 当前系统不支持云母（需要 Windows 11 22H2 及以上），已退回纯色背景。");
                 }
@@ -767,7 +767,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    public MainViewModel VM => App.ViewModel;
+    internal IWindowShell VM => App.Shell;
 
     // ---------------- 窗口位置 / 尺寸记忆 ----------------
 
@@ -1474,7 +1474,7 @@ public sealed partial class MainWindow : Window
 
         // 退出流程一开始就掐掉「切回主控会话」的排队请求：再等窗口 Closed 才处理，
         // 切换命令可能已经和关闭时序抢在一起了。
-        RunWindowCleanup("window.cancel-controller-return", () => App.ViewModel?.SuppressControllerSessionReturn(), correlation);
+        RunWindowCleanup("window.cancel-controller-return", () => App.Shell?.SuppressControllerSessionReturn(), correlation);
         RunWindowCleanup("window.dispose-working-set-trim", VM.DisposeWorkingSetTrim, correlation);
 
         RunWindowCleanup("window.stop-auto-exit-timer", () => _autoExitTimer?.Stop(), correlation);
@@ -1511,7 +1511,7 @@ public sealed partial class MainWindow : Window
     ///
     /// <para>失败只吞掉不抛：退出路径上任一步抛异常都会变成"程序关不掉"或
     /// "改动留在内存里"两种糟糕结果，而落盘失败自有
-    /// <c>MainViewModel.ReportAutoSaveFailure</c> 那条链路留痕。</para>
+    /// 由自动保存失败处理链路留痕。</para>
     /// </summary>
     private void OnGlassLevelChanged(int level)
     {
@@ -1576,7 +1576,7 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 智能模式：任务跑完（<see cref="MainViewModel.IsRunning"/> 由 true→false）且窗口仍在状态栏里，
+    /// 智能模式：任务跑完（<see cref="IWindowRunPanel.IsRunning"/> 由 true→false）且窗口仍在状态栏里，
     /// 延迟几秒后退出。延迟是为了让"本轮结束"的汇总通知先弹出来。
     ///
     /// <para>三个取消条件缺一不可：窗口已被叫回来（用户正在看）、又开始跑了、策略被改成别的。
@@ -2415,7 +2415,7 @@ public sealed partial class MainWindow : Window
         }
 
         var vm = VM;
-        var sessions = vm.Sessions;
+        var sessions = vm.CaptureSessions();
 
         var statusText = vm.PanelStatusText;
         var taskText = vm.PanelCurrentTask;
@@ -2483,7 +2483,7 @@ public sealed partial class MainWindow : Window
         SideStatusValue.Text = statusText;
         SideProgressText.Text = $"{CompactProgress(progressText)} · {ratio * 100:0}%";
         SideElapsedText.Text = elapsedText;
-        if (!vm.IsRunning && vm.Sessions.Count == 0)
+        if (!vm.IsRunning && sessions.Count == 0)
         {
             SideProgressText.Text = "0 / 0 项";
             SideElapsedText.Text = "--:--:--";
@@ -2564,7 +2564,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private static string GetSideStatusTaskName(RdpChannelSession session)
+    private static string GetSideStatusTaskName(WindowSessionRow session)
     {
         var taskName = session.TaskDisplay;
         return (session.Phase is "running" or "paused") && !session.IsStale && !session.CompletionReported
@@ -2582,7 +2582,7 @@ public sealed partial class MainWindow : Window
     /// 项目里反复设置它掀掉过进程（多画面页 1Hz 全量重设那三次），
     /// 因此它单独按文本去重、且复用同一个 TextBlock 实例。</para>
     /// </summary>
-    private void RefreshSideAbnormalBox(MainViewModel vm)
+    private void RefreshSideAbnormalBox(IWindowRunPanel vm)
     {
         var reason = vm.PanelAbnormalReason;
         var show = vm.PanelHasAbnormal && !string.IsNullOrWhiteSpace(reason);
@@ -2723,19 +2723,19 @@ public sealed partial class MainWindow : Window
         }
 
         // 通道配置整体换过（ReloadChannels 会 raise Channels）→ 子菜单跟着重建
-        if (e.PropertyName == nameof(MainViewModel.SettingsSnapshot))
+        if (e.PropertyName == nameof(IWindowShell.SettingsSnapshot))
         {
             SyncToolbarContextualButtons();
             return;
         }
 
-        if (e.PropertyName == nameof(MainViewModel.Channels))
+        if (e.PropertyName == nameof(PageChange.Channels))
         {
             RebuildChannelMenuItems();
             return;
         }
 
-        if (e.PropertyName == nameof(MainViewModel.IsRunning))
+        if (e.PropertyName == nameof(IWindowRunPanel.IsRunning))
         {
             UpdateTrayState();
 
@@ -2775,7 +2775,7 @@ public sealed partial class MainWindow : Window
             }
         }
 
-        if (e.PropertyName == nameof(MainViewModel.PanelStatusText))
+        if (e.PropertyName == nameof(IWindowRunPanel.PanelStatusText))
         {
             SyncToolbarContextualButtons();
             var status = VM.PanelStatusText;
@@ -2794,7 +2794,7 @@ public sealed partial class MainWindow : Window
         }
 
         // 当前项变化才播报；1Hz 刷新即使重复通知，文本相同也不会再播。
-        if (e.PropertyName == nameof(MainViewModel.PanelCurrentTask) && VM.IsRunning)
+        if (e.PropertyName == nameof(IWindowRunPanel.PanelCurrentTask) && VM.IsRunning)
         {
             var current = VM.CurrentTaskDisplay;
             if (!string.IsNullOrWhiteSpace(current)
@@ -2806,7 +2806,7 @@ public sealed partial class MainWindow : Window
             }
         }
 
-        if (e.PropertyName == nameof(MainViewModel.PanelHasAbnormal))
+        if (e.PropertyName == nameof(IWindowRunPanel.PanelHasAbnormal))
         {
             if (VM.PanelHasAbnormal && !_wasAbnormal)
             {

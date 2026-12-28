@@ -21,6 +21,7 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Yomori.Domain.Runs;
 using Yomori.UseCases.Configuration;
 using Yomori.UseCases.Editing;
+using Yomori.UseCases.Runs;
 using Yomori.Helpers;
 using Yomori.Models;
 using Yomori.Services;
@@ -1473,6 +1474,13 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
     Action? IConfigSaveHost.ConfigSavedHandlers => ConfigSaved;
 
+    void IConfigSaveHost.WritePreferences(string correlation)
+    {
+        var version = _windowPreferenceVersion;
+        _configManager.Save(ConfigManager.SnapshotForSave(Config), correlation);
+        if (version == _windowPreferenceVersion) _windowPreferencesPending = false;
+    }
+
     void IConfigSaveHost.WriteFailure(string operation, Exception? error, string? correlation, bool warning) =>
         FailureLog.Write(operation, error, correlation, level: warning ? FailureLog.Level.Warning : FailureLog.Level.Error);
 
@@ -1504,6 +1512,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     {
         var id = correlation ?? Guid.NewGuid().ToString("N");
         StopAutoSaveTimer(_autoSaveTimer);
+        var windowVersion = _windowPreferenceVersion;
         _applyingConfig = true;
         try
         {
@@ -1527,7 +1536,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             }
 
             // 文件已替换。刷新失败不能向调用者报告写入失败或触发回拨。
-            _windowPreferencesPending = false;
+            if (windowVersion == _windowPreferenceVersion) _windowPreferencesPending = false;
             if (_lastAutoSaveError.Length > 0)
                 FailureLog.Write("config.save-recovered", correlation: _autoSaver.Correlation ?? id, level: FailureLog.Level.Info);
             _lastAutoSaveError = string.Empty;
@@ -1795,27 +1804,9 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     {
         var previous = Config.HomeBannerPath;
         if (string.Equals(previous, path, StringComparison.Ordinal)) return true;
-        if (_applyingConfig)
-        {
-            FailureLog.Write("window.wallpaper-save-in-progress", correlation: correlation, level: FailureLog.Level.Warning);
-            return false;
-        }
-
-        _applyingConfig = true;
-        try
-        {
-            Config.HomeBannerPath = path;
-            _configManager.Save(Config, correlation);
-            _windowPreferencesPending = false;
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Config.HomeBannerPath = previous;
-            FailureLog.Write("window.wallpaper-save-selection", ex, correlation);
-            return false;
-        }
-        finally { _applyingConfig = false; }
+        return ConfigSaveCoordinator.TrySavePreferences("window.wallpaper-save-selection", correlation,
+            () => Config.HomeBannerPath = path, () => Config.HomeBannerPath = previous,
+            () => Config.HomeBannerPath == previous).Succeeded;
     }
 
     /// <summary>
@@ -1897,6 +1888,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     }
 
     private bool _windowPreferencesPending;
+    private long _windowPreferenceVersion;
 
     internal void FlushWindowPreferences()
     {
@@ -1906,17 +1898,8 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     private void SaveWindowPreference(string operation)
     {
         _windowPreferencesPending = true;
-        if (_applyingConfig) return;
-
-        var correlation = Guid.NewGuid().ToString("N")[..12];
-        _applyingConfig = true;
-        try
-        {
-            _configManager.Save(Config, correlation);
-            _windowPreferencesPending = false;
-        }
-        catch (Exception error) { FailureLog.Write(operation, error, correlation); }
-        finally { _applyingConfig = false; }
+        _windowPreferenceVersion++;
+        if (!_applyingConfig) ConfigSaveCoordinator.TrySavePreferences(operation, Guid.NewGuid().ToString("N")[..12]);
     }
 
     /// <summary>
@@ -1937,20 +1920,10 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
         var previous = Config.Window.CloseAction;
         var correlation = Guid.NewGuid().ToString("N")[..12];
-        Config.Window.CloseAction = normalized;
-
-        try
-        {
-            _configManager.Save(Config, correlation);
-            return true;
-        }
-        catch (Exception error)
-        {
-            FailureLog.Write("settings.close-action-save", error, correlation);
-            try { Config.Window.CloseAction = previous; }
-            catch (Exception rollbackError) { FailureLog.Write("settings.close-action-rollback", rollbackError, correlation); }
-            return false;
-        }
+        var window = Config.Window;
+        return ConfigSaveCoordinator.TrySavePreferences("settings.close-action-save", correlation,
+            () => window.CloseAction = normalized, () => window.CloseAction = previous,
+            () => ReferenceEquals(window, Config.Window) && window.CloseAction == previous).Succeeded;
     }
 
     /// <summary>设置页「关闭按钮」下拉框的选项。</summary>
@@ -2490,13 +2463,14 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     /// </summary>
     public void Start()
     {
-        if (CalendarModeActive)
+        var route = RunLifecycle.Route(CalendarModeActive, CalendarStoreUnavailable);
+        if (route == StartRoute.Calendar)
         {
             RequestCalendarStart();
             return;
         }
 
-        if (CalendarStoreUnavailable)
+        if (route == StartRoute.Unavailable)
         {
             _ = DialogHelper.ShowMessageAsync("提示",
                 "日历计划文件无法读取，已暂停自动执行。请修复后在「编排」重新保存日历计划；如确需运行旧版队列，请到「旧版任务」手动启动。");
@@ -2512,29 +2486,12 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     /// </summary>
     public void StartLegacyTasks()
     {
-        if (IsRunning || ScriptTransferGate.BlocksStart)
-        {
-            return;
-        }
-
-        SaveConfig();
-
-        var plan = RdpChannelPlanner.Plan(
-            Tasks, Config.Rdp.Channels, RdpSettings.Enabled, localEnabled: Config.LocalExecutionEnabled);
-
-        if (plan.IsEmpty)
-        {
-            _ = DialogHelper.ShowMessageAsync("提示", "当前没有启用的任务。");
-            return;
-        }
-
-        if (!HasUsableTaskConfig())
-        {
-            _ = DialogHelper.ShowMessageAsync("提示", "还没有设置可执行的脚本配置。");
-            return;
-        }
-
-        _ = StartWithChannelAgentsAsync(plan);
+        RunLifecycle.StartLegacy(() => IsRunning || StartPending || ScriptTransferGate.BlocksStart,
+            () => SaveConfig(),
+            () => RdpChannelPlanner.Plan(Tasks, Config.Rdp.Channels, RdpSettings.Enabled,
+                localEnabled: Config.LocalExecutionEnabled),
+            () => HasUsableTaskConfig(), plan => _ = StartWithChannelAgentsAsync(plan),
+            message => _ = DialogHelper.ShowMessageAsync("提示", message));
     }
 
     public (ChannelRunAction Action, bool CanAct, bool ShowStop, bool CanStop) GetChannelRunControls(string id)
@@ -2561,13 +2518,31 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     private RdpChannelSession? ActiveRunForScope(string id) => _sessions.FirstOrDefault(session =>
         !session.CompletionReported && string.Equals(session.ChannelId, id, StringComparison.OrdinalIgnoreCase));
 
+    private void PublishAdditionalScope(RdpChannelSession run)
+    {
+        var previous = _sessions.FindIndex(s => string.Equals(s.ChannelId, run.ChannelId,
+            StringComparison.OrdinalIgnoreCase));
+        if (previous < 0) _sessions.Add(run);
+        else
+        {
+            var replaceActive = ReferenceEquals(_activeSession, _sessions[previous]);
+            _sessions[previous] = run;
+            if (replaceActive) RunCompletionStep("run.select-scope", _runBatch.Id, () => ActiveSession = run);
+        }
+        RunCompletionStep("run.publish-scope", _runBatch.Id, RaiseSessionsChanged);
+    }
+
     public async Task StartScopeAsync(string id)
     {
-        if (ScriptTransferGate.BlocksStart) return;
+        if (StartPending || ScriptTransferGate.BlocksStart) return;
         if (ActiveRunForScope(id) is not null || (IsRunning && _runAbortRequested)) return;
         if (id.Length != 0 && !RdpSettings.Enabled) return;
 
+        var originalBatch = _runBatch;
         SaveConfig();
+        if (!ReferenceEquals(originalBatch, _runBatch) || StartPending || ScriptTransferGate.BlocksStart ||
+            ActiveRunForScope(id) is not null || (IsRunning && _runAbortRequested) ||
+            (id.Length != 0 && !RdpSettings.Enabled)) return;
         var tasks = Tasks.Where(task => string.Equals(TaskScopePlanner.NormalizeId(task.ChannelId), id,
             StringComparison.OrdinalIgnoreCase));
         if (id.Length == 0 && !RdpSettings.Enabled) tasks = Tasks;
@@ -2602,34 +2577,30 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             if (!ValidateChannel(remote.Channel, runTasks)) return;
         }
 
-        if (!IsRunning)
+        RdpChannelSession run;
+        using (var registration = _runStart.TryEnter())
         {
-            ResetSessions(plan);
-            BeginRunBatch();
-        }
-        else
-        {
-            var previous = _sessions.FindIndex(session => string.Equals(session.ChannelId, id,
-                StringComparison.OrdinalIgnoreCase));
-            var next = CreateRunSession(remote?.Channel, runTasks.Count);
-            if (previous >= 0)
+            if (registration is null || _pendingScriptStarts > 0 || ScriptTransferGate.BlocksStart ||
+                !ReferenceEquals(originalBatch, _runBatch) || ActiveRunForScope(id) is not null ||
+                (IsRunning && _runAbortRequested)) return;
+            var append = IsRunning;
+            if (append) run = CreateRunSession(remote?.Channel, runTasks.Count);
+            else
             {
-                var replaceActive = ReferenceEquals(_activeSession, _sessions[previous]);
-                _sessions[previous] = next;
-                if (replaceActive) ActiveSession = next;
+                ResetSessions(plan);
+                BeginRunBatch();
+                run = ActiveRunForScope(id)!;
             }
-            else _sessions.Add(next);
-            RaiseSessionsChanged();
+            if (run is null || !_runObserver.Register(_runBatch, run, "scope"))
+            {
+                FailureLog.Write("run.scope-registration-rejected", correlation: _runBatch.Id);
+                return;
+            }
+            if (append) PublishAdditionalScope(run);
+            else RunCompletionStep("run.publish-sessions", _runBatch.Id, PublishResetSessions);
+            RunCompletionStep("run.set-running", _runBatch.Id, () => IsRunning = true);
+            RunCompletionStep("run.publish-start", _runBatch.Id, RaisePanelChanged);
         }
-
-        var run = ActiveRunForScope(id)!;
-        if (!_runObserver.Register(_runBatch, run, "scope"))
-        {
-            FailureLog.Write("run.scope-registration-rejected", correlation: _runBatch.Id);
-            return;
-        }
-        RunCompletionStep("run.set-running", _runBatch.Id, () => IsRunning = true);
-        RunCompletionStep("run.publish-start", _runBatch.Id, RaisePanelChanged);
         if (remote is null)
         {
             _runTaskErrorCount = 0;
@@ -2681,8 +2652,9 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     {
         var run = ActiveRunForScope(id);
         if (run is null) return;
-        _runObserver.Stop(run.InstanceId, stopScriptOnly);
-        RequestScopeStop(run, stopScriptOnly);
+        var batch = _runBatch;
+        RunLifecycle.StopScope(batch, _runObserver, run, stopScriptOnly,
+            () => ReferenceEquals(batch, _runBatch), RequestScopeStop);
         RaisePanelChanged();
     }
 
@@ -2736,8 +2708,12 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     }
 
     private int _pendingScriptStarts;
+    private readonly RunStartGate _runStart = new();
+    private bool StartPending => _runStart.Busy || Volatile.Read(ref _pendingScriptStarts) > 0;
+
     private async Task StartWithChannelAgentsAsync(ExecutionPlan plan)
     {
+        if (IsRunning || StartPending || ScriptTransferGate.BlocksStart) return;
         if (FirstRemoteCompatibilityIssue(plan) is { } blocked)
         {
             LogCompatibilityRejection("channel-batch", blocked);
@@ -2873,6 +2849,8 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     private void StartCore(ExecutionPlan plan, ChannelLaunchPolicy policy = ChannelLaunchPolicy.Normal,
         IReadOnlyDictionary<string, CalendarLaunchContext>? contexts = null)
     {
+        using var registration = _runStart.TryEnter();
+        if (registration is null || IsRunning) return;
         // 没启动的任务必须说明原因（通道停用 / 没配账户 / 超并发上限 / 引用了不存在的通道）。
         // 静默丢掉最糟 —— 用户会以为它们在跑。
         foreach (var skipped in plan.Skipped)
@@ -2882,7 +2860,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
         // 并发上限单独再点一次名：这是唯一一种"看起来该跑、其实没跑"的截断，
         // 而且用户自己就能解决（合并通道 / 分两轮）。其余原因多半是配置笔误，上面那行已经说明白了。
-        var overflow = plan.Skipped.Where(s => s.Reason.Contains("并发上限")).ToList();
+        var overflow = RunLifecycle.Overflow(plan);
         if (overflow.Count > 0)
         {
             var names = string.Join("、", overflow.Select(s => s.Channel?.DisplayName ?? "未命名通道"));
@@ -2894,7 +2872,8 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         ResetSessions(plan);
 
         BeginRunBatch();
-        foreach (var session in _sessions) _runObserver.Register(_runBatch, session, "legacy");
+        RunLifecycle.RegisterLegacy(_runBatch, _runObserver, _sessions);
+        RunCompletionStep("run.publish-sessions", _runBatch.Id, PublishResetSessions);
 
         if (_runBatch.PendingCount == 0)
         {
@@ -2914,16 +2893,16 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
                 "\n\n被截断通道里的任务本轮不会执行。可以让这些通道分两轮跑，或把任务合并到排在前面的通道。");
         }
 
-        if (LocalGroup is { } local) StartLocalRun(local, plan.LocalTasks);
-
-        if (plan.ToLaunch.Count > 0)
+        var batch = _runBatch;
+        RunLifecycle.Dispatch(batch, () => ReferenceEquals(batch, _runBatch), LocalGroup, plan,
+            (local, tasks) => StartLocalRun(local, tasks), () =>
         {
             AppendLog(
                 $"本轮启动 {plan.ToLaunch.Count} 条会话通道并行执行：" +
                 string.Join("、", plan.ToLaunch.Select(p => p.Channel.DisplayName)) + "。");
 
             _ = RunChannelsAsync(plan.ToLaunch, prevalidated: false, policy: policy, contexts: contexts);
-        }
+        });
 
         RaisePanelChanged();
     }
@@ -2968,6 +2947,11 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
         // 界面默认展示第一条远程通道（没有就展示本地组）
         _activeSession = _sessions.FirstOrDefault(s => s.IsRemote) ?? _sessions.FirstOrDefault();
+    }
+
+    // Publish only after registration so a synchronous Stop sees the new pending sessions.
+    private void PublishResetSessions()
+    {
         OnPropertyChanged(nameof(ActiveSession));
         OnPropertyChanged(nameof(ActiveChannelName));
         OnPropertyChanged(nameof(RdpEvents));
@@ -2987,7 +2971,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         if (!batch.TryReserveLaunch(session, commandId: null))
         {
             if (ReferenceEquals(batch, _runBatch) && batch.IsPending(session) && !batch.IsLaunchReserved(session))
-                FinishScopeStartup(session, "本地执行启动失败", batchId, commandId: null);
+                FinishScopeStartup(session, session.StopBeforeCommand ? "已停止" : "本地执行启动失败", batchId, commandId: null);
             return;
         }
         if (batch.TakeWriteDirective(session, commandId: null) is not { Kind: RunDirectiveKind.WriteCommand })
@@ -2996,7 +2980,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
                 FinishScopeStartup(session, session.StopBeforeCommand ? "已停止" : "本地执行启动失败", batchId, commandId: null);
             return;
         }
-        try { StartLocalRunCore(session, tasks, batchId); }
+        try { StartLocalRunCore(session, tasks, batch); }
         catch (Exception error)
         {
             FailureLog.Write("run.start-local", error, batchId);
@@ -3008,8 +2992,9 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
     private bool UseModelForLogErrorScreenshots => Config.UseTaskLogModel && Config.UseTaskLogModelForErrors;
 
-    private void StartLocalRunCore(RdpChannelSession session, IReadOnlyList<TaskConfig> tasks, string batchId)
+    private void StartLocalRunCore(RdpChannelSession session, IReadOnlyList<TaskConfig> tasks, RunBatch batch)
     {
+        var batchId = batch.Id;
         StatusText = "启动确认中";
         CurrentTaskName = "-";
         ElapsedText = "00:00";
@@ -3030,6 +3015,14 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         var captureModelErrors = UseModelForLogErrorScreenshots;
         if (enableLogErrorScreenshot && captureModelErrors && snapshots.Any(task => task.ExternalLogActive) && !TaskLogModel.Enabled)
             AppendLog("[本地执行] GPU 日志模型当前不可用，日志摘要与模型异常详情暂不可用；原始日志规则仍会触发报错截图。");
+
+        // Status and log callbacks may synchronously stop the queue after launch authorization.
+        if (!ReferenceEquals(batch, _runBatch) || !batch.IsPending(session)) return;
+        if (!RunLifecycle.CanLaunchLocal(batch, session))
+        {
+            if (!session.LocalRunnerStarted) FinishScopeStartup(session, "已停止", batchId, commandId: null);
+            return;
+        }
 
         var runner = new ScriptRunner(
             snapshots,
@@ -3059,6 +3052,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         runner.TaskExternalLogLineRead += (_, item) => OnExternalLogLine(session, item);
 
         _runTask = runner.RunAsync();
+        session.MarkLocalRunnerStarted();
         _ = ObserveLocalRunnerAsync(_runTask, runner, session, batchId);
     }
 
@@ -3289,15 +3283,11 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     /// </summary>
     public void Stop(bool stopScriptOnly = false)
     {
-        // 先置中止标志：还没下发指令的通道可能正卡在「连接前等待」里，
-        // 它们没有任何 runner / stop.json 可通知，只能靠这个标志醒过来。
-        _runBatch.RequestAbort();
-        CancelCalendarDispatchConvergence("dispatch.calendar-convergence-stop", _runBatch.Id);
-        _runObserver.Stop(_runBatch.Id, stopScriptOnly);
-
-        // 停止时先作废尚未提交的切回请求：用户要的是「停下」，不是把桌面再抢一次。
-        _controllerSessionReturn.CancelPending();
-        foreach (var run in _sessions.ToList()) RequestScopeStop(run, stopScriptOnly);
+        var batch = _runBatch;
+        RunLifecycle.StopAll(batch, _runObserver, _sessions, stopScriptOnly,
+            () => ReferenceEquals(batch, _runBatch),
+            () => CancelCalendarDispatchConvergence("dispatch.calendar-convergence-stop", batch.Id),
+            () => _controllerSessionReturn.CancelPending(), RequestScopeStop);
         RaisePanelChanged();
     }
 
@@ -4417,20 +4407,50 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         var affectedCount = plan.Prompt.TaskNames.Count;
         var reassignTo = affectedCount == 0 ? TaskScopePlanner.LocalScopeId : await PromptReassignAsync(plan.Prompt);
         if (!_dispatcher.HasThreadAccess) throw new InvalidOperationException("删除通道必须在配置线程完成。");
-        var result = plan.TryApplyTasks(reassignTo, Tasks, Config.Rdp.Channels, TaskListRevision,
-            IsRunning || IsRdpBusy || _applyingConfig);
+        if (reassignTo is null) return;
+        var id = channel.Id;
+        var release = CaptureRemovedChannelResources(id);
+        var selection = (SelectedChannel, SelectedScope, SelectedTask);
+        var retry = _autoSaveScheduled;
+        ChannelRemovalResult result;
+        try
+        {
+            _savingChannelRemoval = true;
+            result = plan.Commit(reassignTo, Tasks, Config.Rdp.Channels, TaskListRevision,
+                IsRunning || IsRdpBusy || _applyingConfig, ConfigSaveCoordinator, () =>
+                {
+                    SelectedChannel = selection.SelectedChannel;
+                    SelectedScope = selection.SelectedScope;
+                    SelectedTask = selection.SelectedTask;
+                });
+        }
+        finally { _savingChannelRemoval = false; }
         if (result == ChannelRemovalResult.Cancelled) return;
         if (result != ChannelRemovalResult.Applied)
         {
-            await DialogHelper.ShowMessageAsync("未删除通道", "通道、任务或运行状态已变化，请重新确认后再删除。");
+            if (retry && !_autoSaveScheduled && _autoSaver.HasPending) RestartAutoSaveTimer();
+            await DialogHelper.ShowMessageAsync("未删除通道", result switch
+            {
+                ChannelRemovalResult.SaveFailed => "无法保存配置，已保留通道和原任务。",
+                ChannelRemovalResult.RestoreFailed => "保存失败，恢复时出现异常，请检查任务列表和日志。",
+                _ => "通道、任务或运行状态已变化，请重新确认后再删除。",
+            });
             return;
         }
 
-        Config.Rdp.Channels.Remove(channel);
-        _channelMstsc.Remove(channel.Id);
-        DisposeMstscaxSurface(channel.Id);
-        SaveConfig();
-        ReloadChannels();
+        channel.PropertyChanged -= OnNestedConfigChangedForAutoSave;
+        var released = release();
+        try { ReloadChannels(); }
+        catch (Exception error)
+        {
+            FailureLog.Write("channel.remove.refresh", error, id);
+            released = false;
+        }
+        if (!released)
+        {
+            await DialogHelper.ShowMessageAsync("已删除通道", "配置已保存，但画面清理或列表刷新失败。请查看日志，无需重复删除。");
+            return;
+        }
 
         var tail = affectedCount == 0
             ? string.Empty
@@ -5830,8 +5850,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         _agentSessions.Dispose();
     }
 
-    /// <summary>获取通道对应的会话代理 TCP 服务端（供本机回环 MCP 转发桌面截图与输入）。</summary>
-    public AgentSessionServer? GetAgentServer(RdpChannel channel) => _agentSessions.GetOrCreate(channel, waitForClose: !_dispatcher.HasThreadAccess)?.Server;
 
     internal AgentSessionServer? FindExistingAgentServer(RdpChannel channel) => _agentSessions.FindExisting(channel)?.Server;
 
@@ -5847,10 +5865,12 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     public async Task<(bool Started, string Error)> ConnectChannelFromMcpAsync(string channelId)
     {
         RdpChannel? channel = null;
+        AgentStartGate.Target target = default;
         await RunOnUiThreadAsync(() =>
         {
             channel = Config.Rdp.Channels.FirstOrDefault(candidate =>
                 string.Equals(candidate.Id, channelId, StringComparison.OrdinalIgnoreCase));
+            if (channel is not null) target = GetAgentTarget(channel);
         });
         if (channel is null) return (false, $"找不到通道「{channelId}」");
         if (!await EnsureChannelAgentsAsync(new[] { channel }, allowInteractiveRepair: false))
@@ -5859,23 +5879,20 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         (bool Started, string Error) result = (false, "目标通道已改变或正在处理其他操作。");
         await RunOnUiThreadAsync(() =>
         {
-            if (!IsRdpBusy && Config.Rdp.Channels.Contains(channel))
-                result = (TryConnectChannelFromMcp(channelId, out var error), error);
+            if (!IsRdpBusy && Config.Rdp.Channels.Contains(channel) && GetAgentTarget(channel) == target &&
+                ReferenceEquals(channel, Config.Rdp.Channels.FirstOrDefault(c =>
+                    string.Equals(c.Id, channelId, StringComparison.OrdinalIgnoreCase))))
+                result = (TryConnectChannelFromMcp(channel, out var error), error);
         });
         return result;
     }
 
-    private bool TryConnectChannelFromMcp(string channelId, out string error)
+    private bool TryConnectChannelFromMcp(RdpChannel channel, out string error)
     {
         error = string.Empty;
-        var channel = Config.Rdp.Channels.FirstOrDefault(c =>
-            c is not null && string.Equals(c.Id, channelId, StringComparison.OrdinalIgnoreCase));
-        if (channel is null)
-        {
-            error = $"找不到通道「{channelId}」";
-            return false;
-        }
 
+        // A read-only MCP lookup never creates endpoints. Only connect opens the verified target.
+        _agentSessions.GetOrCreate(channel, waitForClose: false);
         NotifyUuFixRelevantAction("MCP 连接通道");
 
         if (UsesMstscaxMode)
@@ -6617,18 +6634,10 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             return;
         }
 
-        apply(channel);
-
-        try
-        {
-            _configManager.Save(Config);
-        }
-        catch (Exception ex)
-        {
-            FailureLog.Write("rdp-surface.save-toggle", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
-            // 开关本身已经生效，不让落盘失败回滚用户刚做的选择；只把问题写进运行日志。
-            AppendSurfaceLog(key, $"保存画面开关失败：{ex.Message}");
-        }
+        var result = ConfigSaveCoordinator.TrySavePreferences("rdp-surface.save-toggle", Guid.NewGuid().ToString("N"),
+            () => apply(channel), current: () => ReferenceEquals(channel, SurfaceChannelPreference(key)));
+        // The live renderer already applied the toggle. Persistence failure must not undo it.
+        if (!result.Succeeded) AppendSurfaceLog(key, "画面开关已生效，但未能保存本次偏好。");
     }
 
     /// <summary>标记 / 撤销「画面已弹出到独立窗口」。</summary>
@@ -8066,6 +8075,8 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         {
             if (IsRunning || IsRdpBusy || GetAgentTarget(channel) != GetAgentTarget(ChannelFromSettings())) return;
 
+            using var registration = _runStart.TryEnter();
+            if (registration is null || _pendingScriptStarts > 0) return;
             var session = CreateRunSession(channel, tasks.Count);
             var previous = _sessions.FindIndex(candidate => candidate.IsRemote &&
                 string.Equals(candidate.ChannelId, channel.Id, StringComparison.OrdinalIgnoreCase));
@@ -9410,58 +9421,15 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         if (!session.IsRemote) return;
         try
         {
-            if (!_dispatcher.HasThreadAccess)
-            {
-                RunOnUiThreadSync(() => ObserveDispatchFactCore(session, kind, eventSequence, result,
-                    mayHaveBeenWritten, failureStage, commandId), commandId ?? session.CommandId, "observe-dispatch-fact");
-                return;
-            }
-
-            ObserveDispatchFactCore(session, kind, eventSequence, result, mayHaveBeenWritten, failureStage, commandId);
+            void Observe() => RunLifecycle.Observe(_runBatch, _runObserver, session, kind, eventSequence,
+                result, mayHaveBeenWritten, failureStage, commandId);
+            if (_dispatcher.HasThreadAccess) Observe();
+            else RunOnUiThreadSync(Observe, commandId ?? session.CommandId, "observe-dispatch-fact");
         }
         catch (Exception error)
         {
             // 观察失败不能遮蔽网关写入异常，也不能中断原有收尾。
             FailureLog.Write("dispatch.readonly-observation-ui", error, commandId ?? session.CommandId,
-                level: FailureLog.Level.Warning, coalesce: true);
-        }
-    }
-
-    private void ObserveDispatchFactCore(
-        RdpChannelSession session,
-        DispatchFactKind kind,
-        long eventSequence,
-        DispatchExecutionResult result,
-        bool mayHaveBeenWritten,
-        string? failureStage,
-        string? commandId)
-    {
-        try
-        {
-            if (!_runBatch.IsPending(session)) return;
-            var described = _runBatch.DescribeAttempt(session).Identity;
-            // 未指定时沿用会话命令。显式空串表示本次尚未分配命令，不从快照补号。
-            var identity = commandId is null ||
-                string.Equals(described.CommandId, commandId, StringComparison.Ordinal)
-                ? described
-                : described with { CommandId = commandId };
-            var previous = _runBatch.ObservedAttempt(session);
-            var fact = new DispatchAttemptFact(
-                kind, identity, eventSequence, result, mayHaveBeenWritten, failureStage);
-            var decision = _runBatch.Observe(session, fact);
-            _runObserver.Observe(session.InstanceId, previous, fact, decision);
-            if (decision.Ignored && decision.IgnoreReason is not DispatchIgnoreReason.DuplicateEvent
-                and not DispatchIgnoreReason.OutOfOrderEvent)
-            {
-                FailureLog.Write("dispatch.readonly-observation", correlation: identity.CommandId,
-                    code: (int)decision.IgnoreReason,
-                    observations: eventSequence is >= int.MinValue and <= int.MaxValue ? (int)eventSequence : null,
-                    level: FailureLog.Level.Warning, coalesce: true);
-            }
-        }
-        catch (Exception error)
-        {
-            FailureLog.Write("dispatch.readonly-observation-failed", error, session.CommandId,
                 level: FailureLog.Level.Warning, coalesce: true);
         }
     }
@@ -9724,28 +9692,11 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     private void FinishRunPart(RdpChannelSession session, RunPartResult result, string correlation, Action? publish = null)
     {
         var batch = _runBatch;
-        if (!batch.TryCompleteAndRetire(session, result,
-            () => ReleaseCalendarDispatchSession(session),
-            () => _runObserver.Complete(batch, session, result),
-            () => EndStallPreview(session),
-            session.ReleaseEndpointLease)) return;
-        FailureLog.Write(result.Stopped ? "run.part-stopped" : result.Abnormal ? "run.part-failed" : "run.part-completed",
-            correlation: correlation, level: result.Abnormal ? FailureLog.Level.Error : FailureLog.Level.Info,
-            observations: batch.PendingCount);
-        if (publish is not null) RunCompletionStep("run.publish-part-result", correlation, publish);
-        if (!ReferenceEquals(batch, _runBatch)) return;
-
-        if (batch.PendingCount > 0)
-        {
-            RunCompletionStep("run.publish-part-panel", correlation, RaisePanelChanged);
-            if (session.IsRemote) RunCompletionStep("run.select-next-channel", correlation, () => FinishChannel(session));
-            return;
-        }
-        if (!batch.TryFinalizeAndRetire(
-            () => CancelCalendarDispatchConvergence("dispatch.calendar-convergence-complete", batch.Id),
-            () => _runObserver.Release(batch.Id))) return;
-
-        batch.MarkEnded(DateTimeOffset.Now);
+        if (!RunLifecycle.CompletePart(batch, _runObserver, session, result, correlation,
+            () => ReferenceEquals(batch, _runBatch), () => ReleaseCalendarDispatchSession(session),
+            () => EndStallPreview(session), publish, RaisePanelChanged,
+            session.IsRemote ? () => FinishChannel(session) : null,
+            () => CancelCalendarDispatchConvergence("dispatch.calendar-convergence-complete", batch.Id))) return;
         var mayExit = Config.AutoExitAfterDone && !batch.StoppedOrError;
         RunCompletionStep("run.stop-polling", batch.Id, StopRdpPolling);
         RunCompletionStep("run.finalize-summary", batch.Id, () => FinalizeRunSummary(batch));

@@ -17,6 +17,31 @@ internal static class McpTaskStartChecks
         var busy = start.Start("b", ["2"]);
         Check(!busy.Started && !busy.InvalidSelection && h.Saves == 0 && h.Batch is null, "transfer gate");
         h.TransferBusy = false;
+        foreach (var initiallyRunning in new[] { false, true })
+        {
+            var changed = new Host { IsRunning = initiallyRunning };
+            changed.OnSave = () => changed.IsRunning = !initiallyRunning;
+            Check(!new McpTaskStart(changed).Start("b", ["2"]).Started && changed.Saves == 1 &&
+                changed.Batch is null && changed.Appends == 0, "save cannot turn a batch into an append or vice versa");
+        }
+        h.StartPending = true;
+        var pending = start.Start("b", ["2"]);
+        Check(!pending.Started && !pending.InvalidSelection && h.Saves == 0 && h.Batch is null && h.Appends == 0,
+            "pending start refuses before saving");
+        h.StartPending = false;
+        foreach (var running in new[] { false, true })
+        foreach (var transfer in new[] { false, true })
+        {
+            var changing = new Host { IsRunning = running };
+            changing.OnSave = () =>
+            {
+                if (transfer) changing.TransferBusy = true;
+                else changing.StartPending = true;
+            };
+            var refused = new McpTaskStart(changing).Start("b", ["2"]);
+            Check(!refused.Started && !refused.InvalidSelection && changing.Saves == 1
+                && changing.Batch is null && changing.Appends == 0, "save callback must not race batch or append");
+        }
         var reply = start.Start(" USER-B ", ["2", "PICK", task.Name]);
         Check(reply.Started && reply.IsRunning && reply.Channels.SequenceEqual(new[] { "b" }) && h.Saves == 1,
             "global index, ID and scoped name deduplicate to one task and return state after handoff");
@@ -85,6 +110,8 @@ internal static class McpTaskStartChecks
         public bool RdpEnabled { get; set; } = true;
         public bool LocalEnabled => true;
         public bool TransferBusy { get; set; }
+        public bool StartPending { get; set; }
+        public Action? OnSave { get; set; }
         public bool IsRunning { get; set; }
         public bool Stopping { get; set; }
         public bool Active { get; set; }
@@ -92,7 +119,7 @@ internal static class McpTaskStartChecks
         public ExecutionPlan? Batch { get; private set; }
         public int Saves, Appends;
         public bool IsActive(string channelId) => Active;
-        public void SaveConfig() => Saves++;
+        public void SaveConfig() { Saves++; OnSave?.Invoke(); }
         public void RejectCompatibility(TaskCompatibilityIssue issue) => throw new InvalidOperationException(issue.Reason);
         public void StartBatch(ExecutionPlan plan) { Batch = plan; IsRunning = true; }
         public void Append(ChannelPlan target) { Check(target.Channel.Id == "b", "append owner"); Appends++; }

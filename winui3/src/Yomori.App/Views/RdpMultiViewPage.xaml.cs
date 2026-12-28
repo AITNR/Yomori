@@ -35,7 +35,7 @@ namespace Yomori.Views;
 ///
 /// <list type="bullet">
 /// <item>网格 2×2、每页最多 4 格（4 路同时渲染是有意的上限），>4 分页；</item>
-/// <item>列出的通道 = 配置里启用中的 + 本轮在跑的（见 <see cref="MainViewModel.SurfaceGridChannelIds"/>），
+/// <item>列出的通道 = 配置里启用中的 + 本轮在跑的（见 <see cref="IMultiViewPage.SurfaceGridChannelIds"/>），
 ///       没连接的格子会给「连接到这条通道」，所以不跑任务时也能先看画面；</item>
 /// <item>每格可以独立全屏，页头可注销已连接的会话。</item>
 /// </list>
@@ -129,7 +129,7 @@ public sealed partial class RdpMultiViewPage : Page
         foreach (var cell in _cells)
         {
             // 同通道页：把画面诊断日志接进运行日志，否则多画面下看不出渲染路径
-            cell.View.DiagnosticLog = App.ViewModel.AppendLog;
+            cell.View.DiagnosticLog = App.MultiView.AppendLog;
             cell.ShowFullScreenButton = true;
             cell.EnableResponsiveToolbar();
             _embeddedFullScreens.Add(cell, new RdpFullScreenCoordinator(cell.View, VM.AppendLog, listenForHostToggle: false));
@@ -208,7 +208,7 @@ public sealed partial class RdpMultiViewPage : Page
         });
     }
 
-    private static MainViewModel VM => App.ViewModel;
+    private static IMultiViewPage VM => App.MultiView;
 
     // ---------------- 生命周期 ----------------
 
@@ -1519,7 +1519,7 @@ public sealed partial class RdpMultiViewPage : Page
 
         if (commit && ratio >= 0)
         {
-            VM.TrySaveRdpSurfaceLayoutRatio(CurrentLayoutMode, axis, ratio, MainViewModel.SurfaceRatioChange.Drag);
+            VM.TrySaveRdpSurfaceLayoutRatio(CurrentLayoutMode, axis, ratio, SurfaceRatioChange.Drag);
 
             ApplyRatios();
         }
@@ -1549,7 +1549,7 @@ public sealed partial class RdpMultiViewPage : Page
             return;
         }
 
-        VM.TrySaveRdpSurfaceLayoutRatio(CurrentLayoutMode, axis, ClampRatio(axis, step), MainViewModel.SurfaceRatioChange.Keyboard);
+        VM.TrySaveRdpSurfaceLayoutRatio(CurrentLayoutMode, axis, ClampRatio(axis, step), SurfaceRatioChange.Keyboard);
 
         ApplyRatios();
         e.Handled = true;
@@ -1561,7 +1561,7 @@ public sealed partial class RdpMultiViewPage : Page
     private void ResetSplitterRatio()
     {
         var axis = _splitterOrientation == SplitterThumbOrientation.Horizontal ? "horizontal" : "vertical";
-        VM.TrySaveRdpSurfaceLayoutRatio(CurrentLayoutMode, axis, 0.5, MainViewModel.SurfaceRatioChange.Reset);
+        VM.TrySaveRdpSurfaceLayoutRatio(CurrentLayoutMode, axis, 0.5, SurfaceRatioChange.Reset);
 
         ApplyRatios();
     }

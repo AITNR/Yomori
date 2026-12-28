@@ -86,7 +86,7 @@ class ReadOnlyPageSources(unittest.TestCase):
         ordered(leave, "_isPageActive = false;", "_homeChannelsSubscription?.Dispose();", "_homeChannelsSubscription = null;",
                 "_homeScopeTasksSubscription?.Dispose();", "_homeScopeTasksSubscription = null;", "base.OnNavigatedFrom(e);")
         change = body(files[HOME], "OnVmPropertyChanged(object? sender, PropertyChangedEventArgs e)")
-        ordered(change, "if (e.PropertyName is nameof(MainViewModel.Channels)) {", "_homeChannelsSubscription?.Dispose();",
+        ordered(change, "if (e.PropertyName is nameof(PageChange.Channels)) {", "_homeChannelsSubscription?.Dispose();",
                 "_homeChannelsSubscription = VM.WatchHomeChannels(OnChannelsCollectionChanged);", "RefreshAllStageWidgets();", "return;")
         self.assertEqual(body(files[HOME], "OnChannelsCollectionChanged()"), "if(_isPageActive){RefreshAllStageWidgets();}")
         self.assertEqual(body(files[HOME], "OnScopeTasksCollectionChanged()"), "if(_isPageActive){RefreshTaskListsAndCta();}")

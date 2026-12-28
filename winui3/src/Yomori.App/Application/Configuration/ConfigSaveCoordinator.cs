@@ -22,6 +22,8 @@ public interface IConfigSaveHost
 
     bool SaveConfigNow(bool announce, string? correlation, bool syncStartup);
 
+    void WritePreferences(string correlation) => throw new NotSupportedException();
+
     void ClearAutoSave() { }
 
     void WriteFailure(string operation, Exception? error, string? correlation, bool warning);
@@ -56,7 +58,8 @@ public sealed class ConfigSaveCoordinator
         : ConfigEditResult.Success;
 
     // 串行范围包括应用、回滚和保存后的通知。同步回调不能等待自身结束，退出请求延到通知后处理。
-    private ConfigEditResult Run(string operation, string? correlation, Func<ConfigEditResult> save, bool flush = false)
+    private ConfigEditResult Run(string operation, string? correlation, Func<ConfigEditResult> save,
+        bool flush = false, bool preferences = false)
     {
         var result = ConfigEditResult.Failed(ConfigEditFailureStage.ConfigInProgress);
         try
@@ -73,9 +76,11 @@ public sealed class ConfigSaveCoordinator
                 _saving = true;
                 try
                 {
-                    _state.AcceptDeferredEdit();
+                    // A preference write must not consume the deferred edit before its timer is armed.
+                    if (!preferences) _state.AcceptDeferredEdit();
                     result = save();
-                    if ((flush || _flushRequested) && result.Succeeded)
+                    if ((flush || _flushRequested) && (result.Succeeded ||
+                        (preferences && result.FailureStage != ConfigEditFailureStage.Rollback)))
                     {
                         _state.AcceptDeferredEdit();
                         if (!_state.HasPending) return;
@@ -101,6 +106,35 @@ public sealed class ConfigSaveCoordinator
         }
         return result;
     }
+
+    // Share the owner's serialization gate, not the task snapshot, startup or autosave acknowledgement.
+    internal ConfigEditResult TrySavePreferences(string operation, string correlation,
+        Action? apply = null, Action? rollback = null, Func<bool>? current = null) =>
+        Run(operation, correlation, () =>
+        {
+            if (current is not null && !current()) return ConfigEditResult.Failed(ConfigEditFailureStage.Apply);
+            var stage = ConfigEditFailureStage.Apply;
+            _host.SetApplyingConfig(true);
+            try
+            {
+                apply?.Invoke();
+                stage = ConfigEditFailureStage.Save;
+                _host.WritePreferences(correlation);
+                return ConfigEditResult.Success;
+            }
+            catch (Exception error)
+            {
+                try { rollback?.Invoke(); }
+                catch (Exception restore)
+                {
+                    stage = ConfigEditFailureStage.Rollback;
+                    _host.WriteFailure(operation + "-rollback", restore, correlation, warning: false);
+                }
+                _host.WriteFailure(operation, error, correlation, warning: true);
+                return ConfigEditResult.Failed(stage);
+            }
+            finally { _host.SetApplyingConfig(false); }
+        }, preferences: true);
 
     /// <summary>执行一次同步编辑。保存失败只回拨本次变更，保留之前积累的待保存内容。</summary>
     public ConfigEditResult TrySaveEdit(
@@ -215,7 +249,9 @@ internal static class ConfigFileCommit
             stage = "config.sync-startup";
             syncStartup?.Invoke();
             stage = "config.save-attempt";
-            manager.Save(config, correlation);
+            config.Tasks.Sort((a, b) => a.Order.CompareTo(b.Order));
+            // Sanitize can replace unrelated subtask collections, even when the file is locked.
+            manager.Save(ConfigManager.SnapshotForSave(config), correlation);
             committed = true;
             return ordersChanged;
         }

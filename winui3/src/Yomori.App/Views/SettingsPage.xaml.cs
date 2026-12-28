@@ -19,7 +19,6 @@ using Yomori.UseCases.Configuration;
 using MaintenanceAction = Yomori.UseCases.Configuration.SettingsMaintenanceCommands.MaintenanceAction;
 using MaintenanceLease = Yomori.UseCases.Configuration.SettingsMaintenanceCommands.MaintenanceLease;
 using Yomori.ViewModels;
-using static Yomori.ViewModels.MainViewModel;
 
 namespace Yomori.Views;
 
@@ -475,7 +474,7 @@ public sealed partial class SettingsPage : Page
         try
         {
             SyncMcpControlsUnsafe();
-            ApplyGeneralBooleanSettings(VM.SettingsSnapshot);
+            ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot);
             SyncStartupPreference();
             ChannelPasswordPolicySwitch.IsEnabled = true;
             SyncMaintenanceBusyControls();
@@ -611,7 +610,7 @@ public sealed partial class SettingsPage : Page
         SettingsReadOnlySnapshot snapshot,
         bool skipPendingCommands = false)
     {
-        LegacyAutoStartSwitch.IsEnabled = !VM.CalendarModeActive;
+        LegacyAutoStartSwitch.IsEnabled = !Preferences.CalendarModeActive;
         foreach (SettingKey key in Enum.GetValues<SettingKey>())
         {
             if (skipPendingCommands && _generalBooleanPendingCommands[(int)key] > 0)
@@ -649,9 +648,9 @@ public sealed partial class SettingsPage : Page
 
         var generation = _loadGeneration;
         if (_generalBooleanDisplayed[index] is not { } snapshot) return;
-        if (key == SettingKey.AutoStartTasks && VM.CalendarModeActive)
+        if (key == SettingKey.AutoStartTasks && Preferences.CalendarModeActive)
         {
-            ApplyGeneralBooleanSettings(VM.SettingsSnapshot, skipPendingCommands: true);
+            ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot, skipPendingCommands: true);
             return;
         }
         var current = ReadGeneralBooleanSetting(snapshot, key);
@@ -678,7 +677,7 @@ public sealed partial class SettingsPage : Page
             FailureLog.Write("settings.general-boolean-dispatch", correlation: command.RequestId);
             if (IsCurrentLoad(generation))
             {
-                ApplyGeneralBooleanSettings(VM.SettingsSnapshot, skipPendingCommands: true);
+                ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot, skipPendingCommands: true);
             }
         }
     }
@@ -691,8 +690,8 @@ public sealed partial class SettingsPage : Page
         if (!IsCurrentLoad(generation)) return;
         try
         {
-            if (command.Key == SettingKey.AutoStartTasks && VM.CalendarModeActive) return;
-            var result = VM.SetSettingsBoolean(command);
+            if (command.Key == SettingKey.AutoStartTasks && Preferences.CalendarModeActive) return;
+            var result = Preferences.SetSettingsBoolean(command);
             if (!IsCurrentLoad(generation)) return;
 
             if (!result.Saved)
@@ -713,7 +712,7 @@ public sealed partial class SettingsPage : Page
             if (IsCurrentLoad(generation))
             {
                 ReleaseGeneralBooleanCommand(command.Key);
-                ApplyGeneralBooleanSettings(VM.SettingsSnapshot, skipPendingCommands: true);
+                ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot, skipPendingCommands: true);
             }
         }
     }
@@ -727,8 +726,9 @@ public sealed partial class SettingsPage : Page
         }
     }
 
-    public MainViewModel VM => App.ViewModel;
-    public bool LegacyAutoStartAvailable => !VM.CalendarModeActive;
+    internal ISettingsPage VM => App.Settings;
+    private BooleanSettingsModel Preferences => App.BooleanSettings;
+    public bool LegacyAutoStartAvailable => !Preferences.CalendarModeActive;
 
     public IReadOnlyList<KeyValuePair<string, string>> ThemeItems => AppConfig.ThemeItems;
 
@@ -2009,7 +2009,7 @@ public sealed partial class SettingsPage : Page
             return null;
         }
 
-        if (!item.HasProgress && item.DownloadedFile.Length == 0 && !VM.Notifications.Items.Contains(item))
+        if (!item.HasProgress && item.DownloadedFile.Length == 0 && !VM.ContainsNotification(item))
         {
             SetUpdateNotification(VM.PublishUpdateNotification(release, update.Channel));
         }
@@ -2065,7 +2065,7 @@ public sealed partial class SettingsPage : Page
         UpdateInstallerButton.Content = item switch
         {
             { HasProgress: true } => "正在下载…",
-            { DownloadedFile.Length: > 0 } completed when MainViewModel.IsInstaller(completed.DownloadedFile) => "退出并更新",
+            { DownloadedFile.Length: > 0 } completed when App.IsInstaller(completed.DownloadedFile) => "退出并更新",
             { DownloadedFile.Length: > 0 } => "打开所在文件夹",
             _ => "下载安装包",
         };
@@ -2384,8 +2384,8 @@ public sealed partial class SettingsPage : Page
         var generation = _loadGeneration;
         switch (e.PropertyName)
         {
-            case nameof(MainViewModel.ChannelReadinessText):
-            case nameof(MainViewModel.RdpStatusText):
+            case nameof(ISettingsPage.ChannelReadinessText):
+            case nameof(PageChange.RdpStatusText):
                 RunOnUi(DispatcherQueue, () =>
                 {
                     if (IsCurrentLoad(generation))
@@ -2394,8 +2394,8 @@ public sealed partial class SettingsPage : Page
                     }
                 });
                 break;
-            case nameof(MainViewModel.SelectedChannel):
-            case nameof(MainViewModel.Channels):
+            case nameof(ISettingsPage.SelectedChannel):
+            case nameof(ISettingsPage.Channels):
                 RunOnUi(DispatcherQueue, () =>
                 {
                     if (IsCurrentLoad(generation))
@@ -2404,13 +2404,13 @@ public sealed partial class SettingsPage : Page
                     }
                 });
                 break;
-            case nameof(MainViewModel.StartupSettings):
+            case nameof(ISettingsPage.StartupSettings):
                 RunOnUi(DispatcherQueue, () =>
                 {
                     if (IsCurrentLoad(generation)) SyncStartupPreference();
                 });
                 break;
-            case nameof(MainViewModel.RdpBackendSettings):
+            case nameof(ISettingsPage.RdpBackendSettings):
                 RunOnUi(DispatcherQueue, () =>
                 {
                     if (!IsCurrentLoad(generation)) return;
@@ -2418,13 +2418,13 @@ public sealed partial class SettingsPage : Page
                     SyncDecodeBackendSelection();
                 });
                 break;
-            case nameof(MainViewModel.SettingsSnapshot):
-            case nameof(MainViewModel.CalendarModeActive):
+            case nameof(BooleanSettingsModel.SettingsSnapshot):
+            case nameof(BooleanSettingsModel.CalendarModeActive):
                 RunOnUi(DispatcherQueue, () =>
                 {
                     if (IsCurrentLoad(generation))
                     {
-                        ApplyGeneralBooleanSettings(VM.SettingsSnapshot, skipPendingCommands: true);
+                        ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot, skipPendingCommands: true);
                     }
                 });
                 break;

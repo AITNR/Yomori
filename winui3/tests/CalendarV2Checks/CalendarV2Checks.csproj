@@ -23,6 +23,7 @@
     <Compile Include="../../src/Yomori.App/Services/FailureLog.cs" Link="Production/Services/FailureLog.cs" />
     <Compile Include="../../src/Yomori.App/Services/CalendarStore.cs" Link="Production/Services/CalendarStore.cs" />
     <Compile Include="../../src/Yomori.App/Services/CalendarCoordinator.cs" Link="Production/Services/CalendarCoordinator.cs" />
+    <Compile Include="../../src/Yomori.App/Application/Scheduling/CalendarSchedule.cs" Link="Production/Application/Scheduling/CalendarSchedule.cs" />
     <Compile Include="../../src/Yomori.App/Services/CalendarDispatchBindings.cs" Link="Production/Services/CalendarDispatchBindings.cs" />
     <Compile Include="../../src/Yomori.App/Services/CalendarHeaderTarget.cs" Link="Production/Services/CalendarHeaderTarget.cs" />
     <Compile Include="../../src/Yomori.App/Services/CalendarChannelPreparation.cs" Link="Production/Services/CalendarChannelPreparation.cs" />

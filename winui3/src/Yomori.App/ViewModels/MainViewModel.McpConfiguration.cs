@@ -7,134 +7,134 @@ using Yomori.UseCases.Runs;
 
 namespace Yomori.ViewModels;
 
+internal sealed record McpUiSnapshot(
+    bool Enabled,
+    bool Locked,
+    int Port,
+    bool WindowVideoEnabled,
+    int WindowVideoFps,
+    bool UuSessionFixEnabled,
+    string Endpoint);
+
+internal enum SettingKey
+{
+    AutoStartTasks,
+    ShutdownAfterDone,
+    AutoExitAfterDone,
+    EnableTimeoutScreenshot,
+    EnableLogErrorScreenshot,
+    TrimWorkingSetOnIdle,
+    NotifyOnTaskDone,
+    NotifyOnChannelDone,
+    NotifyOnAllDone,
+    NotifyLocalTaskDone,
+    AudioEnabled,
+    GfxEnabled,
+}
+
+public sealed record SettingsReadOnlySnapshot(
+    bool AutoStartTasks,
+    bool ShutdownAfterDone,
+    bool AutoExitAfterDone,
+    bool EnableTimeoutScreenshot,
+    bool EnableLogErrorScreenshot,
+    bool TrimWorkingSetOnIdle,
+    bool NotifyOnTaskDone,
+    bool NotifyOnChannelDone,
+    bool NotifyOnAllDone,
+    bool NotifyLocalTaskDone,
+    bool AudioEnabled,
+    bool GfxEnabled,
+    long AutoStartTasksRevision,
+    long ShutdownAfterDoneRevision,
+    long AutoExitAfterDoneRevision,
+    long EnableTimeoutScreenshotRevision,
+    long EnableLogErrorScreenshotRevision,
+    long TrimWorkingSetOnIdleRevision,
+    long NotifyOnTaskDoneRevision,
+    long NotifyOnChannelDoneRevision,
+    long NotifyOnAllDoneRevision,
+    long NotifyLocalTaskDoneRevision,
+    long AudioEnabledRevision,
+    long GfxEnabledRevision,
+    string AutoStartTasksRequestId,
+    string ShutdownAfterDoneRequestId,
+    string AutoExitAfterDoneRequestId,
+    string EnableTimeoutScreenshotRequestId,
+    string EnableLogErrorScreenshotRequestId,
+    string TrimWorkingSetOnIdleRequestId,
+    string NotifyOnTaskDoneRequestId,
+    string NotifyOnChannelDoneRequestId,
+    string NotifyOnAllDoneRequestId,
+    string NotifyLocalTaskDoneRequestId,
+    string AudioEnabledRequestId,
+    string GfxEnabledRequestId,
+    long Revision,
+    string RequestId);
+
+internal readonly record struct SetSettingsBooleanCommand(
+    SettingKey Key,
+    bool Value,
+    long ExpectedRevision,
+    string RequestId);
+
+internal readonly record struct SetSettingsBooleanResult(
+    bool ActualValue,
+    long Revision,
+    bool Saved,
+    bool RolledBack,
+    string Error,
+    string RequestId);
+
+internal sealed record SettingsUiSnapshot(
+    string Theme,
+    string Backdrop,
+    int BackdropOpacity,
+    string ClientMode,
+    string RenderBackend,
+    string DecodeBackend,
+    string UpdateChannel,
+    string CloseAction,
+    string UpdateCheckMode,
+    string UpdateProxyMode,
+    string UpdateProxyUrl,
+    bool DeveloperMode,
+    bool ShowEmbeddedRdpFps,
+    bool AutoReturnToControllerSession,
+    bool LowChromaAvc444,
+    bool ChannelPasswordNeverExpires,
+    int ExternalLogKeepFiles,
+    int ShutdownDelaySeconds,
+    int ConnectTimeoutSeconds,
+    bool TelemetryUploadEnabled,
+    string RdpAccelerationPrefix);
+
+internal readonly record struct McpApplyResult(
+    bool Changed,
+    bool Saved,
+    bool Applied,
+    bool RolledBack,
+    McpUiSnapshot Snapshot,
+    string Error)
+{
+    internal bool Succeeded => Saved && Applied;
+}
+
+internal readonly record struct ChannelPasswordPolicyApplyResult(
+    bool AllOk,
+    bool Saved,
+    bool RolledBack,
+    bool SystemAligned,
+    bool ChannelPasswordNeverExpires,
+    string Summary,
+    int Changed,
+    string Error);
+
 public sealed partial class MainViewModel
 {
     internal bool CanEditMcpConfiguration => !_applyingConfig;
 
     internal event Action? McpDisplayPreferencesChanged;
-
-    internal sealed record McpUiSnapshot(
-        bool Enabled,
-        bool Locked,
-        int Port,
-        bool WindowVideoEnabled,
-        int WindowVideoFps,
-        bool UuSessionFixEnabled,
-        string Endpoint);
-
-    internal enum SettingKey
-    {
-        AutoStartTasks,
-        ShutdownAfterDone,
-        AutoExitAfterDone,
-        EnableTimeoutScreenshot,
-        EnableLogErrorScreenshot,
-        TrimWorkingSetOnIdle,
-        NotifyOnTaskDone,
-        NotifyOnChannelDone,
-        NotifyOnAllDone,
-        NotifyLocalTaskDone,
-        AudioEnabled,
-        GfxEnabled,
-    }
-
-    public sealed record SettingsReadOnlySnapshot(
-        bool AutoStartTasks,
-        bool ShutdownAfterDone,
-        bool AutoExitAfterDone,
-        bool EnableTimeoutScreenshot,
-        bool EnableLogErrorScreenshot,
-        bool TrimWorkingSetOnIdle,
-        bool NotifyOnTaskDone,
-        bool NotifyOnChannelDone,
-        bool NotifyOnAllDone,
-        bool NotifyLocalTaskDone,
-        bool AudioEnabled,
-        bool GfxEnabled,
-        long AutoStartTasksRevision,
-        long ShutdownAfterDoneRevision,
-        long AutoExitAfterDoneRevision,
-        long EnableTimeoutScreenshotRevision,
-        long EnableLogErrorScreenshotRevision,
-        long TrimWorkingSetOnIdleRevision,
-        long NotifyOnTaskDoneRevision,
-        long NotifyOnChannelDoneRevision,
-        long NotifyOnAllDoneRevision,
-        long NotifyLocalTaskDoneRevision,
-        long AudioEnabledRevision,
-        long GfxEnabledRevision,
-        string AutoStartTasksRequestId,
-        string ShutdownAfterDoneRequestId,
-        string AutoExitAfterDoneRequestId,
-        string EnableTimeoutScreenshotRequestId,
-        string EnableLogErrorScreenshotRequestId,
-        string TrimWorkingSetOnIdleRequestId,
-        string NotifyOnTaskDoneRequestId,
-        string NotifyOnChannelDoneRequestId,
-        string NotifyOnAllDoneRequestId,
-        string NotifyLocalTaskDoneRequestId,
-        string AudioEnabledRequestId,
-        string GfxEnabledRequestId,
-        long Revision,
-        string RequestId);
-
-    internal readonly record struct SetSettingsBooleanCommand(
-        SettingKey Key,
-        bool Value,
-        long ExpectedRevision,
-        string RequestId);
-
-    internal readonly record struct SetSettingsBooleanResult(
-        bool ActualValue,
-        long Revision,
-        bool Saved,
-        bool RolledBack,
-        string Error,
-        string RequestId);
-
-    internal sealed record SettingsUiSnapshot(
-        string Theme,
-        string Backdrop,
-        int BackdropOpacity,
-        string ClientMode,
-        string RenderBackend,
-        string DecodeBackend,
-        string UpdateChannel,
-        string CloseAction,
-        string UpdateCheckMode,
-        string UpdateProxyMode,
-        string UpdateProxyUrl,
-        bool DeveloperMode,
-        bool ShowEmbeddedRdpFps,
-        bool AutoReturnToControllerSession,
-        bool LowChromaAvc444,
-        bool ChannelPasswordNeverExpires,
-        int ExternalLogKeepFiles,
-        int ShutdownDelaySeconds,
-        int ConnectTimeoutSeconds,
-        bool TelemetryUploadEnabled,
-        string RdpAccelerationPrefix);
-
-    internal readonly record struct McpApplyResult(
-        bool Changed,
-        bool Saved,
-        bool Applied,
-        bool RolledBack,
-        McpUiSnapshot Snapshot,
-        string Error)
-    {
-        internal bool Succeeded => Saved && Applied;
-    }
-
-    internal readonly record struct ChannelPasswordPolicyApplyResult(
-        bool AllOk,
-        bool Saved,
-        bool RolledBack,
-        bool SystemAligned,
-        bool ChannelPasswordNeverExpires,
-        string Summary,
-        int Changed,
-        string Error);
 
     internal bool UuSessionFixEnabled => RdpSettings.UuSessionFixEnabled;
 
@@ -967,12 +967,11 @@ public sealed partial class MainViewModel
     internal bool SaveMcpConfiguration(Action apply, Action rollback, bool channelsChanged = false, bool tasksChanged = false)
     {
         if (!CanEditMcpConfiguration) return false;
-        var orders = Tasks.Select(t => (t, t.Order)).ToArray();
+        var original = Config.Tasks;
         var saved = TrySaveEdit("mcp.config-edit", Guid.NewGuid().ToString("N"), apply, () =>
         {
-            rollback();
-            foreach (var (task, order) in orders) task.Order = order;
-            Config.Tasks = new(Tasks);
+            try { rollback(); }
+            finally { Config.Tasks = original; }
         }, syncStartup: false);
         if (!saved) return false;
         if (channelsChanged) ReloadChannels(refreshReadiness: false);
@@ -984,14 +983,22 @@ public sealed partial class MainViewModel
         return true;
     }
 
-    internal sealed class McpStartHost(MainViewModel owner) : IMcpStartHost
+    internal sealed class McpStartHost(MainViewModel owner) : IMcpStartHost, IMcpQueueHost
     {
+        public string CurrentTask => owner.PanelCurrentTask;
+        public string Progress => owner.PanelProgressText;
+        public void RequestStop(string? channel, bool scriptOnly)
+        {
+            if (channel is null) owner.Stop(scriptOnly);
+            else owner.StopScope(channel, scriptOnly);
+        }
         public IReadOnlyList<RdpChannel> Channels => owner.Config.Rdp.Channels;
         public IReadOnlyList<TaskConfig> ConfiguredTasks => owner.Config.Tasks;
         public IReadOnlyList<TaskConfig> Queue => owner.Tasks;
         public bool RdpEnabled => owner.RdpSettings.Enabled;
         public bool LocalEnabled => owner.Config.LocalExecutionEnabled;
         public bool TransferBusy => ScriptTransferGate.BlocksStart;
+        public bool StartPending => owner.StartPending;
         public bool IsRunning => owner.IsRunning;
         public bool Stopping => owner._runAbortRequested;
         public string StatusText => owner.PanelStatusText;
@@ -1004,26 +1011,21 @@ public sealed partial class MainViewModel
 
     private async Task StartAdditionalScopeFromMcpAsync(ChannelPlan target)
     {
-        var id = target.Channel.Id;
-        var previous = _sessions.FindIndex(s => string.Equals(s.ChannelId, id, StringComparison.OrdinalIgnoreCase));
-        var next = CreateRunSession(target.Channel, target.Tasks.Count);
-        if (previous >= 0)
+        RdpChannelSession run;
+        using (var registration = _runStart.TryEnter())
         {
-            var replaceActive = ReferenceEquals(_activeSession, _sessions[previous]);
-            _sessions[previous] = next;
-            if (replaceActive) ActiveSession = next;
+            if (registration is null || !IsRunning || _runAbortRequested ||
+                ActiveRunForScope(target.Channel.Id) is not null) return;
+            run = CreateRunSession(target.Channel, target.Tasks.Count);
+            if (!_runObserver.Register(_runBatch, run, "mcp"))
+            {
+                FailureLog.Write("run.mcp-scope-registration-rejected", correlation: _runBatch.Id);
+                return;
+            }
+            PublishAdditionalScope(run);
+            RunCompletionStep("run.set-running", _runBatch.Id, () => IsRunning = true);
+            RunCompletionStep("run.publish-start", _runBatch.Id, RaisePanelChanged);
         }
-        else _sessions.Add(next);
-        RaiseSessionsChanged();
-
-        var run = ActiveRunForScope(id);
-        if (run is null || !_runObserver.Register(_runBatch, run, "mcp"))
-        {
-            FailureLog.Write("run.mcp-scope-registration-rejected", correlation: _runBatch.Id);
-            return;
-        }
-        RunCompletionStep("run.set-running", _runBatch.Id, () => IsRunning = true);
-        RunCompletionStep("run.publish-start", _runBatch.Id, RaisePanelChanged);
         var batchId = _runBatch.Id;
         try
         {

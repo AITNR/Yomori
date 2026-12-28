@@ -4,21 +4,22 @@ using Yomori.Services;
 
 namespace Yomori.ViewModels;
 
+internal enum RdpBackendSettingKey
+{
+    Render,
+    Decode,
+}
+
+internal readonly record struct RdpBackendSnapshot(
+    string Render, long RenderRevision, string Decode, long DecodeRevision);
+
+internal readonly record struct SetRdpBackendCommand(
+    RdpBackendSettingKey Key, string Requested, long ExpectedRevision, string RequestId);
+
+internal readonly record struct SetRdpBackendResult(string Actual, long Revision, bool Saved);
+
 public sealed partial class MainViewModel
 {
-    internal enum RdpBackendSettingKey
-    {
-        Render,
-        Decode,
-    }
-
-    internal readonly record struct RdpBackendSnapshot(
-        string Render, long RenderRevision, string Decode, long DecodeRevision);
-
-    internal readonly record struct SetRdpBackendCommand(
-        RdpBackendSettingKey Key, string Requested, long ExpectedRevision, string RequestId);
-
-    internal readonly record struct SetRdpBackendResult(string Actual, long Revision, bool Saved);
 
     private readonly object _rdpBackendGate = new();
     private long _renderBackendRevision;

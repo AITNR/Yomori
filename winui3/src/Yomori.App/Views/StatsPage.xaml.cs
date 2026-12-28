@@ -22,7 +22,7 @@ namespace Yomori.Views;
 
 public sealed partial class StatsPage : Page
 {
-    public MainViewModel VM => App.ViewModel;
+    internal IStatsPage VM => App.Stats;
 
     private RuntimeStatsTrend _trend = new(Array.Empty<RuntimeStatsRun>());
     private DateTime _selectedDate = DateTime.Today;

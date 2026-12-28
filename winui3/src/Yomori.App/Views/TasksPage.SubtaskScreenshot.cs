@@ -11,7 +11,7 @@ using Windows.Storage.Streams;
 using Yomori.Models;
 using Yomori.Services;
 using Path = System.IO.Path;
-using SubtaskEditToken = Yomori.ViewModels.MainViewModel.LegacyTaskPageSession.SubtaskEditToken;
+using SubtaskEditToken = Yomori.ViewModels.SubtaskEditToken;
 
 namespace Yomori.Views;
 

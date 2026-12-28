@@ -73,7 +73,7 @@ class SpecialSettingsTests(unittest.TestCase):
         self.assertIn("已打开 AVC444 低色度模式（下次连接生效）", vm)
         self.assertIn("已打开开发者模式", vm)
         self.assertIn("TrySaveShowEmbeddedRdpFps(command.Value", vm)
-        self.assertIn("App.ViewModel.EmbeddedRdpFpsEnabled", (APP / "Views/RdpView.xaml.cs").read_text(encoding="utf-8-sig"))
+        self.assertIn("App.Renderer.EmbeddedRdpFpsEnabled", (APP / "Views/RdpView.xaml.cs").read_text(encoding="utf-8-sig"))
 
     def test_uu_failure_rollback_uses_exact_revision_not_page_lifetime(self):
         vm = VM.read_text(encoding="utf-8-sig")

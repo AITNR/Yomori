@@ -1608,8 +1608,11 @@ class SurfaceLifecycleChecks(unittest.TestCase):
     def test_view_detaches_consumers_without_disposing_the_borrowed_client(self):
         check(VIEW, "AttachClient", "DetachClient()", "HookClient(_client)", "AddFrameConsumer()",
               "MarkPendingFirstFrame()", "StartPresentTimer()")
+        check(VIEW, "HookClient", "_frames.Bind(client,", "client.FrameArrived += OnFrameArrived",
+              "client.FrameArrived -= OnFrameArrived")
+        check(VIEW, "UnhookClient", "_frames.Release(client)")
         for event, handler in (("Connected", "OnClientConnected"), ("Disconnected", "OnClientDisconnected"),
-                               ("FrameArrived", "OnFrameArrived"), ("DesktopResized", "OnDesktopResized")):
+                               ("DesktopResized", "OnDesktopResized")):
             with self.subTest(event=event):
                 check(VIEW, "HookClient", f"client.{event} += {handler}")
                 self.assertNotIn(f"oldClient.{event} -= {handler}", source(VIEW))
@@ -1705,9 +1708,12 @@ class SurfaceLifecycleChecks(unittest.TestCase):
               "StopFpsTimer()", under="Unloaded += (_, _) =>")
         check(CAPTURE_VIEW, "Attach", "ReferenceEquals(_session.BoundPanel, CapturePanel)",
               "_session.Unbind(CapturePanel)", "GetOrCreateCaptureSession(", "session.Bind(CapturePanel)")
-        for event, handler in (("Faulted", "OnSessionFaulted"), ("FramePresented", "OnFramePresented")):
-            check(CAPTURE_VIEW, "Attach", f"_session.{event} -= {handler}", f"session.{event} += {handler}")
-            check(CAPTURE_VIEW, "Detach", f"_session.{event} -= {handler}", "_session.Unbind(CapturePanel)")
+        check(CAPTURE_VIEW, "Attach", "_session.Faulted -= OnSessionFaulted", "_frames.Release(_session)",
+              "_session.Unbind(CapturePanel)", "session.Faulted += OnSessionFaulted", "ReferenceEquals(_session, session)",
+              "_frames.Bind(session,", "session.FramePresented += Presented", "session.FramePresented -= Presented",
+              "session.Bind(CapturePanel)")
+        check(CAPTURE_VIEW, "Detach", "ReleaseRemoteInput()", "_session.Faulted -= OnSessionFaulted",
+              "_frames.Release(_session)", "_session.Unbind(CapturePanel)")
         check(CAPTURE_VIEW, "OnSessionFaulted", "TryEnqueue(", "!ReferenceEquals(_session, failedSession)",
               "!ReferenceEquals(failedSession.BoundPanel, CapturePanel)", "return;", "DisposeCaptureSession(")
         check(WGC, "Unbind", "!ReferenceEquals(_panel, panel)", "return;", "StopCapture()", "_panel = null")

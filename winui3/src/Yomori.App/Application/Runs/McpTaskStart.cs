@@ -23,6 +23,7 @@ internal interface IMcpStartHost
     bool RdpEnabled { get; }
     bool LocalEnabled { get; }
     bool TransferBusy { get; }
+    bool StartPending { get; }
     bool IsRunning { get; }
     bool Stopping { get; }
     string StatusText { get; }
@@ -36,6 +37,16 @@ internal interface IMcpStartHost
 // A configured channel and a runtime projection have different types but the same explicit lookup order.
 internal static class McpChannelQuery
 {
+    internal static (string? Id, string? Error) Resolve(IReadOnlyList<RdpChannel> channels, string query)
+    {
+        var q = query.Trim();
+        var all = channels.Where(c => c is not null).ToArray();
+        if (all.Length == 0) return (null, "当前未配置任何远程通道");
+        var match = McpChannelQuery.Match(all, q, c => c.Id, c => c.DisplayName, c => c.User);
+        return match is null ? (null, $"找不到通道「{q}」（可选：{string.Join("、", all.Select(c => c.DisplayName))}）")
+            : (match.Id, null);
+    }
+
     internal static T? Match<T>(IReadOnlyList<T> all, string query, Func<T, string> id,
         Func<T, string> name, Func<T, string> user) where T : class =>
         all.FirstOrDefault(c => string.Equals(id(c), query, StringComparison.OrdinalIgnoreCase))
@@ -84,12 +95,9 @@ internal sealed class McpTaskStart(IMcpStartHost host) : IMcpTaskStart
         string? channelId = null;
         if (!string.IsNullOrWhiteSpace(channel))
         {
-            var q = channel.Trim();
-            var all = host.Channels.Where(c => c is not null).ToArray();
-            if (all.Length == 0) return Invalid("当前未配置任何远程通道");
-            var match = McpChannelQuery.Match(all, q, c => c.Id, c => c.DisplayName, c => c.User);
-            if (match is null) return Invalid($"找不到通道「{q}」（可选：{string.Join("、", all.Select(c => c.DisplayName))}）");
-            channelId = match.Id;
+            var resolved = McpChannelQuery.Resolve(host.Channels, channel);
+            if (resolved.Error is not null) return Invalid(resolved.Error);
+            channelId = resolved.Id;
         }
 
         var selected = new List<TaskConfig>();
@@ -105,7 +113,11 @@ internal sealed class McpTaskStart(IMcpStartHost host) : IMcpTaskStart
             }
         }
         if (host.TransferBusy) return Reply(false, "脚本正在下载或更新，请稍后再启动。");
+        if (host.StartPending) return Reply(false, "任务队列正在启动，请稍后再试。");
+        var wasRunning = host.IsRunning;
         host.SaveConfig();
+        if (host.StartPending || host.TransferBusy || host.IsRunning != wasRunning)
+            return Reply(false, "任务队列或脚本状态已变化，请稍后再试。");
         var plan = RdpChannelPlanner.Plan(SelectTasks(host.Queue, channelId, selected), host.Channels,
             host.RdpEnabled, localEnabled: host.LocalEnabled);
         if (plan.IsEmpty) return Reply(false, string.IsNullOrWhiteSpace(channelId)

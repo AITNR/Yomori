@@ -28,10 +28,10 @@ namespace Yomori.Views
             var hwnd = IntPtr.Zero;
             try
             {
-                View.DiagnosticLog = App.ViewModel.AppendLog;
+                View.DiagnosticLog = App.RemoteChannel.AppendLog;
                 View.AttachClient(client);
                 Content = View;
-                Title = $"Yomori · {App.ViewModel.ChannelDisplayName(channelId)}";
+                Title = $"Yomori · {App.RemoteChannel.ChannelDisplayName(channelId)}";
 
                 // 默认给一个能看清整屏又不铺满的尺寸；用户可自由缩放 / 并排
                 AppWindow.Resize(new Windows.Graphics.SizeInt32(1024, 640));

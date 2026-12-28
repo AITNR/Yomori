@@ -768,8 +768,10 @@ class RunCoordinatorChecks(unittest.TestCase):
                 self._assert_history_entry_is_read_only)
 
     def test_only_successful_host_registrations_feed_the_plan(self):
-        sites = ((self.vm, "StartCore", "session", "legacy"),
-                 (self.vm, "StartScopeAsync", "run", "scope"),
+        lifecycle = source(APP / 'Application/Runs/RunLifecycle.cs')
+        self.assertIn('RunLifecycle.RegisterLegacy(_runBatch, _runObserver, _sessions);', method(self.vm, 'StartCore'))
+        self.assertEqual(method(lifecycle, 'RegisterLegacy').count('observer.Register(batch, session, "legacy")'), 1)
+        sites = ((self.vm, "StartScopeAsync", "run", "scope"),
                  (self.vm, "ConnectAndRunAsync", "session", "connect-and-run"),
                  (source(VM / "MainViewModel.DailyOrchestration.cs"), "RegisterDailyScope", "run", "daily"),
                  (source(VM / "MainViewModel.McpConfiguration.cs"), "StartAdditionalScopeFromMcpAsync", "run", "mcp"))
@@ -783,6 +785,13 @@ class RunCoordinatorChecks(unittest.TestCase):
                 self.assertEqual(body.count(registration), 1)
                 if origin in ("daily", "mcp", "scope"):
                     self.assertIn("!" + registration, body)
+                if origin in ("scope", "mcp"):
+                    points = [body.index(step) for step in ("using (var registration = _runStart.TryEnter())",
+                              registration, "PublishAdditionalScope(run)", '"run.publish-start"',
+                              "await EnsureChannelAgentsAsync(")]
+                    self.assertEqual(points, sorted(points))
+                    self.assertRegex(body, r'"run.publish-start", _runBatch.Id, RaisePanelChanged\);\s*\}')
+                    self.assertNotIn("await ", body[points[0]:points[3]])
                 if origin == "connect-and-run":
                     self.assertLess(body.index("BeginRunBatch();"), body.index(registration))
                     self.assertLess(body.index(registration), body.index("RunChannelAsync(session, tasks)"))
@@ -796,13 +805,14 @@ class RunCoordinatorChecks(unittest.TestCase):
         self.assertNotIn("new RunPlanSnapshot", views)
 
     def test_accepted_host_decision_is_the_only_fact_source(self):
-        observe = method(self.vm, "ObserveDispatchFactCore")
-        self.assertIn("if (!_runBatch.IsPending(session)) return;", observe)
-        self.assertIn("var previous = _runBatch.ObservedAttempt(session); var fact = new DispatchAttemptFact( "
-                      "kind, identity, eventSequence, result, mayHaveBeenWritten, failureStage); "
-                      "var decision = _runBatch.Observe(session, fact); "
-                      "_runObserver.Observe(session.InstanceId, previous, fact, decision);", observe)
-        self.assertEqual(self.vm.count("_runObserver.Observe("), 1)
+        self.assertIn('RunLifecycle.Observe(_runBatch, _runObserver, session, kind, eventSequence,', self.vm)
+        observe = method(source(APP / 'Application/Runs/RunLifecycle.cs'), 'Observe')
+        self.assertIn('if (!batch.IsPending(session)) return;', observe)
+        self.assertIn('var previous = batch.ObservedAttempt(session); var fact = new DispatchAttemptFact( '
+                      'kind, identity, eventSequence, result, mayHaveBeenWritten, failureStage); '
+                      'var decision = batch.Observe(session, fact); '
+                      'observer.Observe(session.InstanceId, previous, fact, decision);', observe)
+        self.assertNotIn('_runObserver.Observe(', self.vm)
         forward = method(self.adapter, "Observe")
         self.assertIn('if (decision.Ignored || previous is null) return; Record("run.coordinator-fact"', forward)
         self.assertIn("Coordinator.SubmitFact(sessionId, new RunFact(previous, input, decision))", forward)
@@ -898,7 +908,18 @@ class RunCoordinatorChecks(unittest.TestCase):
         self.assertLess(local.index("batch.TryReserveLaunch(session, commandId: null)"),
                         local.index("batch.TakeWriteDirective(session, commandId: null)"))
         self.assertLess(local.index("batch.TakeWriteDirective(session, commandId: null)"),
-                        local.index("StartLocalRunCore(session, tasks, batchId)"))
+                        local.index("StartLocalRunCore(session, tasks, batch)"))
+        live = method(self.vm, "StartLocalRunCore")
+        points = [live.index(step) for step in ("RaisePanelChanged();", "RunLifecycle.CanLaunchLocal(batch, session)",
+                                               "new ScriptRunner(", "runner.RunAsync();", "session.MarkLocalRunnerStarted();")]
+        self.assertEqual(points, sorted(points))
+        start = method(self.vm, "StartCore")
+        self.assertLess(start.index("_runStart.TryEnter()"), start.index("ResetSessions(plan)"))
+        self.assertLess(start.index("RunLifecycle.RegisterLegacy("), start.index("PublishResetSessions"))
+        scope = method(self.vm, "StartScopeAsync")
+        self.assertLess(scope.index("_runObserver.Register("), scope.index("PublishResetSessions"))
+        self.assertNotRegex(method(self.vm, "ResetSessions"), r"OnPropertyChanged|RaiseSessionsChanged|MirrorActiveSession")
+        self.assertIn("RaiseSessionsChanged();", method(self.vm, "PublishResetSessions"))
         remote = method(self.vm, "RunChannelAsync")
         self.assertLess(remote.index("batch.TryReserveLaunch(session, commandId)"),
                         remote.index("RunChannelCoreAsync(batch, session, tasks, commandId, policy, calendar)"))
@@ -1006,16 +1027,18 @@ class RunCoordinatorChecks(unittest.TestCase):
 
     def test_stops_and_completion_cannot_bypass_host_actions(self):
         stop = method(self.vm, "Stop")
-        self.assertTrue(stop.startswith(
-            "_runBatch.RequestAbort(); "
-            'CancelCalendarDispatchConvergence("dispatch.calendar-convergence-stop", _runBatch.Id); '
-            "_runObserver.Stop(_runBatch.Id, stopScriptOnly); "
-            "_controllerSessionReturn.CancelPending(); "
-            "foreach (var run in _sessions.ToList()) RequestScopeStop(run, stopScriptOnly); "
-            "RaisePanelChanged();"), stop)
-        self.assertEqual(stop.count("RequestScopeStop("), 1)
-        self.assertIn("_runObserver.Stop(run.InstanceId, stopScriptOnly); RequestScopeStop(run, stopScriptOnly);",
-                      method(self.vm, "StopScope"))
+        lifecycle = source(APP / 'Application/Runs/RunLifecycle.cs')
+        self.assertIn('RunLifecycle.StopAll(batch, _runObserver, _sessions, stopScriptOnly,', stop)
+        self.assertIn('() => _controllerSessionReturn.CancelPending(), RequestScopeStop); RaisePanelChanged();', stop)
+        stop_all = method(lifecycle, 'StopAll')
+        self.assertTrue(stop_all.startswith('batch.RequestAbort(); var owned = sessions.ToArray(); cancelCalendar(); '
+                                            'observer.Stop(batch.Id, scriptOnly); if (!current()) return; cancelReturn();'))
+        self.assertIn('foreach (var run in owned) { if (!current()) return; if (batch.IsPending(run)) stop(run, scriptOnly);', stop_all)
+        self.assertEqual(stop_all.count('stop(run, scriptOnly)'), 1)
+        self.assertIn("RunLifecycle.StopScope(batch, _runObserver, run, stopScriptOnly, "
+                      "() => ReferenceEquals(batch, _runBatch), RequestScopeStop);", method(self.vm, "StopScope"))
+        self.assertIn("observer.Stop(run.InstanceId, scriptOnly); if (current() && batch.IsPending(run)) request(run, scriptOnly);",
+                      method(lifecycle, "StopScope"))
         adapter = method(self.vm, "RequestScopeStop")
         self.assertIn("batch.RequestScopeStop(run, stopScriptOnly, "
                       "() => ObserveDispatchFact(run, DispatchFactKind.StopRequested), "
@@ -1031,22 +1054,26 @@ class RunCoordinatorChecks(unittest.TestCase):
                       "run.MarkStopping(emergency: false, now?.Invoke() ?? DateTimeOffset.Now, stopScriptOnly);", request)
         self.assertNotIn("Outcome =", method(self.coordinator, "Stop"))
         finish = method(self.vm, "FinishRunPart")
-        self.assertIn("if (!batch.TryCompleteAndRetire(session, result, () => ReleaseCalendarDispatchSession(session), "
-                      "() => _runObserver.Complete(batch, session, result), "
-                      "() => EndStallPreview(session), session.ReleaseEndpointLease)) return;", finish)
+        self.assertIn('if (!RunLifecycle.CompletePart(batch, _runObserver, session, result, correlation,', finish)
+        complete = method(lifecycle, 'CompletePart')
+        self.assertIn('!batch.TryCompleteAndRetire(session, result, releaseCalendar, () => observer.Complete(batch, session, result), endStall, session.ReleaseEndpointLease)) return false;', complete)
         self.assertIn('if (!TryComplete(session, result)) return false; try { RetireStep("run.release-calendar-session", releaseCalendar); '
                       'RetireStep("run.observe-part-completion", observeCompletion); RetireStep("run.release-stall-preview", endStall); } '
                       'finally { RetireStep("run.release-endpoint-lease", releaseEndpointLease); } return true;',
                       method(self.batch, "TryCompleteAndRetire"))
-        self.assertIn('if (!batch.TryFinalizeAndRetire( () => CancelCalendarDispatchConvergence("dispatch.calendar-convergence-complete", batch.Id), '
-                      "() => _runObserver.Release(batch.Id))) return;", finish)
+        self.assertIn('if (!batch.TryFinalizeAndRetire(cancelCalendar, () => observer.Release(batch.Id))) return false;', complete)
+        self.assertIn('() => CancelCalendarDispatchConvergence("dispatch.calendar-convergence-complete", batch.Id))) return;', finish)
         self.assertIn('if (!TryFinalize()) return false; RetireStep("run.release-calendar-batch", cancelCalendar); '
                       'RetireStep("run.release-batch-observation", releaseObservation); return true;',
                       method(self.batch, "TryFinalizeAndRetire"))
         self.assertIn("RetirementFailureCount++;", method(self.batch, "RetireStep"))
-        self.assertLess(finish.index("publish is not null"), finish.index("batch.TryFinalizeAndRetire("))
-        self.assertLess(finish.index("batch.TryFinalizeAndRetire("), finish.index("FinalizeRunSummary(batch)"))
-        self.assertIn("batch.MarkEnded(DateTimeOffset.Now);", finish)
+        self.assertLess(complete.index('PublishAccepted('), complete.index('batch.TryFinalizeAndRetire('))
+        publish = method(source(APP / 'Application/Runs/RunLifecycle.cs'), 'PublishAccepted')
+        self.assertLess(publish.index('publish is not null'), publish.index('if (!current()) return false;'))
+        self.assertIn('if (batch.PendingCount == 0) return true;', publish)
+        self.assertIn('if (selectNext is not null && current())', publish)
+        self.assertLess(finish.index('RunLifecycle.CompletePart('), finish.index('FinalizeRunSummary(batch)'))
+        self.assertLess(complete.index('batch.TryFinalizeAndRetire('), complete.index('batch.MarkEnded(DateTimeOffset.Now);'))
         self.assertIn("Config.AutoExitAfterDone && !batch.StoppedOrError", finish)
         self.assertIn("MarkStoppedOrError();", request)
         self.assertIn("if (result.Abnormal || result.Stopped) MarkStoppedOrError();", self.batch)
@@ -1054,8 +1081,8 @@ class RunCoordinatorChecks(unittest.TestCase):
         self.assertIn("private DateTimeOffset _runStartedAt => _runBatch.StartedAt;", self.vm)
         self.assertIn("private DateTimeOffset? _runEndedAt => _runBatch.EndedAt;", self.vm)
         self.assertIn("_runObserver.Release(_runBatch.Id); _runBatch = new RunBatch { StartedAt = startedAt };", method(self.vm, "BeginRunBatch"))
-        self.assertEqual(self.vm.count("batch.TryCompleteAndRetire("), 1)
-        self.assertEqual(self.vm.count("batch.TryFinalizeAndRetire("), 1)
+        self.assertEqual((self.vm + lifecycle).count('batch.TryCompleteAndRetire('), 1)
+        self.assertEqual((self.vm + lifecycle).count('batch.TryFinalizeAndRetire('), 1)
         self.assertNotIn("batch.TryComplete(", self.vm)
         self.assertNotIn("batch.TryFinalize(", self.vm)
         self.assertEqual(method(self.batch, "TryCompleteAndRetire").count("TryComplete("), 1)

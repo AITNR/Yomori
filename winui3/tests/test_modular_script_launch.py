@@ -70,7 +70,7 @@ def compact_span(text, needle):
 def launch_calls(raw):
     """Offsets in the original C#; interpolation expressions count, literal/format text does not."""
     code = mask_csharp(raw, keep_interpolations=True)
-    return list(re.finditer(r"\bProcessLauncher\s*\.\s*Start\s*\(", code))
+    return list(re.finditer(r"\b(?:ProcessLauncher\s*\.\s*Start|StartScript)\s*\(", code))
 
 
 def method_views(raw, name):
@@ -354,6 +354,7 @@ class ScriptLaunchGuard(unittest.TestCase):
                     f"{name} must return Continue",
                 )
                 self.assertNotIn("ProcessLauncher.Start(", branch_code)
+                self.assertNotIn("StartScript(", branch_code)
 
     def test_error_copy_and_shared_window_diagnostics(self):
         core_raw, core_masked = method_views(self.runner_raw, "RunOneTaskCore")
@@ -429,7 +430,7 @@ class ScriptLaunchGuard(unittest.TestCase):
         self.assert_ordered(
             core_code,
             "using var windowDiagnostics = new MonitorDiagnostics();",
-            "var preparation = ScriptLaunchService.Prepare(",
+            "var preparation = PrepareScript(",
         )
         self.assertNotIn("new MonitorDiagnostics", okap_raw)
 
@@ -536,7 +537,7 @@ class ScriptLaunchGuard(unittest.TestCase):
         runner_strings = compact(mask_csharp(self.runner_raw, keep_strings=True))
         self.assertIn(
             compact(
-                "process = ProcessLauncher.Start(fileName, arguments, workingDirectory, "
+                "process = StartScript(fileName, arguments, workingDirectory, "
                 "requireElevation: launchOkAp);"
             ),
             runner_strings,
@@ -547,7 +548,7 @@ class ScriptLaunchGuard(unittest.TestCase):
         )
         self.assertIn(
             compact(
-                "ProcessLauncher.FindStartedChild(process.Pid, workerPath, launchedAt, "
+                "FindWorker(process.Pid, workerPath, launchedAt, "
                 "workerSession, windowDiagnostics.Id, windowDiagnostics.Report)"
             ),
             runner_strings,
@@ -613,7 +614,7 @@ class ScriptLaunchGuard(unittest.TestCase):
 
         self.assertIn(
             compact(
-                "process = ProcessLauncher.Start(fileName, arguments, workingDirectory, "
+                "process = StartScript(fileName, arguments, workingDirectory, "
                 "requireElevation: launchOkAp);"
             ),
             runner_strings,
@@ -621,7 +622,7 @@ class ScriptLaunchGuard(unittest.TestCase):
         self.assertIn(compact("if (trackOkAp)"), runner_strings)
         self.assertIn(
             compact(
-                "ProcessLauncher.FindStartedChild(process.Pid, workerPath, launchedAt, "
+                "FindWorker(process.Pid, workerPath, launchedAt, "
                 "workerSession, windowDiagnostics.Id, windowDiagnostics.Report)"
             ),
             runner_strings,
@@ -634,7 +635,7 @@ class ScriptLaunchGuard(unittest.TestCase):
             "ScriptLaunchConfirmation.WaitForOkWorker(",
             "() => stopwatch.Elapsed.TotalSeconds",
             "() => _stopRequested || step.Cleanup.Failure is not null",
-            "() => ProcessLauncher.FindStartedChild(",
+            "() => FindWorker(",
             "windowDiagnostics.EndObservation",
             "milliseconds => WaitPoll(milliseconds)",
             "if (worker is not null)",
@@ -663,13 +664,13 @@ class ScriptLaunchGuard(unittest.TestCase):
         self.assert_ordered(
             core_code,
             "var launchedAt = DateTime.UtcNow.ToFileTimeUtc();",
-            "process = ProcessLauncher.Start(fileName, arguments, workingDirectory, "
+            "process = StartScript(fileName, arguments, workingDirectory, "
             "requireElevation: launchOkAp);",
             "TrackProcess(process);",
             "scope.Begin(process.Pid, launchedAt);",
             "started();",
         )
-        start_position = core_code.index("ProcessLauncher.Start(")
+        start_position = core_code.index("StartScript(")
         for handoff in (
             "TrackProcess(process);",
             "scope.Begin(process.Pid, launchedAt);",
@@ -800,8 +801,8 @@ class ScriptLaunchGuard(unittest.TestCase):
 
         _, core_masked = method_views(self.runner_raw, "RunOneTaskCore")
         core_code = compact(core_masked)
-        preparation = core_code.index("varpreparation=ScriptLaunchService.Prepare(")
-        start_position = core_code.index("ProcessLauncher.Start(")
+        preparation = core_code.index("varpreparation=PrepareScript(")
+        start_position = core_code.index("StartScript(")
         started_position = core_code.find("started();", start_position)
         self.assertGreaterEqual(started_position, 0)
         launch_segment = core_code[preparation:started_position + len("started();")]
@@ -819,8 +820,8 @@ class ScriptLaunchGuard(unittest.TestCase):
             self.assertNotIn(forbidden, launch_segment, forbidden)
 
     def test_starter_count_uses_executable_tokens_including_interpolation(self):
-        ordinary = "ProcessLauncher.Start(fileName, arguments, workingDirectory, requireElevation: launchOkAp)"
-        spaced = "ProcessLauncher /* qualifier */ . Start (fileName, arguments, workingDirectory, requireElevation: launchOkAp)"
+        ordinary = "StartScript(fileName, arguments, workingDirectory, requireElevation: launchOkAp)"
+        spaced = "StartScript /* entry */ (fileName, arguments, workingDirectory, requireElevation: launchOkAp)"
         original = self.runner_raw
         self.assertEqual(original.count(ordinary), 1)
         formatted = original.replace(ordinary, spaced)
@@ -934,10 +935,10 @@ class ScriptLaunchGuard(unittest.TestCase):
                 "提前启动进程",
                 [
                     (
-                        "        var preparation = ScriptLaunchService.Prepare(",
+                        "        var preparation = PrepareScript(",
                         '        var premature = ProcessLauncher.Start("cmd.exe", "", "", '
                         "requireElevation: false);\n"
-                        "        var preparation = ScriptLaunchService.Prepare(",
+                        "        var preparation = PrepareScript(",
                     )
                 ],
                 "test_failure_or_ready_without_plan_never_reaches_process_launcher",

@@ -4,10 +4,12 @@ using Yomori.UseCases.Editing;
 
 namespace Yomori.ViewModels;
 
+internal readonly record struct HomeQuickTaskView(Guid Token, string DisplayName, bool Enabled, bool CanToggleEnabled);
+
+internal readonly record struct HomeCalendarView(int Count, IReadOnlyList<string> Rows);
+
 public sealed partial class MainViewModel
 {
-    internal readonly record struct HomeQuickTaskView(Guid Token, string DisplayName, bool Enabled, bool CanToggleEnabled);
-    internal readonly record struct HomeCalendarView(int Count, IReadOnlyList<string> Rows);
 
     // A row identifier is valid only for the most recently displayed snapshot.
     // The live task reference never leaves the business boundary.

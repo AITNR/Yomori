@@ -268,13 +268,13 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         // 画面诊断日志（D3D 初始化成功/失败、渲染路径、Present 失败）接进运行日志。
         // 不接的话通道页——也就是用户真正看画面的地方——这些关键信息全被丢掉，
         // 出撕裂时根本分不清走的是 D3D 还是软渲染回退。
-        Cell0.View.DiagnosticLog = App.ViewModel.AppendLog;
+        Cell0.View.DiagnosticLog = App.RemoteChannel.AppendLog;
 
         // 画面上的 F11 也走同一条全屏路径（浮层按钮只是显式入口）
-        _fullScreen = new RdpFullScreenCoordinator(Cell0.View, App.ViewModel.AppendLog, OnFullScreenStateChanged);
+        _fullScreen = new RdpFullScreenCoordinator(Cell0.View, App.RemoteChannel.AppendLog, OnFullScreenStateChanged);
 
         // mstscax 全屏走主窗口 presenter（画面宿主离不开主窗口），与上面那条独立窗口路径互不干扰
-        _mstscaxFullScreen = new MstscaxFullScreenCoordinator(App.ViewModel.AppendLog, OnMstscaxFullScreenChanged);
+        _mstscaxFullScreen = new MstscaxFullScreenCoordinator(App.RemoteChannel.AppendLog, OnMstscaxFullScreenChanged);
 
         // 本页只有一格，全屏按钮常开
         Cell0.ShowFullScreenButton = true;
@@ -377,12 +377,12 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
     private void RaiseAllChanged() =>
         PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(null));
 
-    private MainViewModel VM => App.ViewModel;
+    private IRdpChannelPage VM => App.RemoteChannel;
 
     // ---------------- 绑定属性（1Hz 由 Bindings.Update() 推送） ----------------
 
     /// <summary>本页对应的通道配置（<c>_sessions</c> 里没有时回退到配置）。</summary>
-    private MainViewModel.RdpChannelPageSnapshot? Channel => VM.CaptureRdpChannelPage(_session, _channelId);
+    private RdpChannelPageSnapshot? Channel => VM.CaptureRdpChannelPage(_session, _channelId);
 
     public string ChannelName =>
         _session?.DisplayName
@@ -424,8 +424,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         base.OnNavigatedTo(e);
 
         _channelId = e.Parameter as string ?? string.Empty;
-        _session = VM.Sessions.FirstOrDefault(s =>
-            s.IsRemote && string.Equals(s.ChannelId, _channelId, StringComparison.OrdinalIgnoreCase));
+        _session = VM.FindRemoteSession(_channelId);
 
         // 通道存在就以其 id 为准（大小写 / 空白归一）
         if (_session is not null)
@@ -475,8 +474,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
                 return;
             }
 
-            _session = VM.Sessions.FirstOrDefault(s =>
-                s.IsRemote && string.Equals(s.ChannelId, _channelId, StringComparison.OrdinalIgnoreCase));
+            _session = VM.FindRemoteSession(_channelId);
             SyncExternalLogs();
             RefreshSurface();
             RaiseAllChanged();
@@ -980,7 +978,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
                 {
                     FailureLog.Write("rdp-freeze.encode-cache-background", ex,
                         level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
-                    App.ViewModel.AppendLog($"[缓存] 后台编码异常 {ex.GetType().Name}: {ex.Message}");
+                    App.RemoteChannel.AppendLog($"[缓存] 后台编码异常 {ex.GetType().Name}: {ex.Message}");
                     pair = null;
                 }
                 finally
@@ -1002,7 +1000,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
                         var blurred = await DecodeFreezeImageAsync(pair.Value.Blurred);
                         if (sharp is null || blurred is null)
                         {
-                            App.ViewModel.AppendLog($"[缓存] 解码失败 sharp={sharp is not null} blurred={blurred is not null}");
+                            App.RemoteChannel.AppendLog($"[缓存] 解码失败 sharp={sharp is not null} blurred={blurred is not null}");
                             return;
                         }
 
@@ -1017,7 +1015,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
                     {
                         FailureLog.Write("rdp-freeze.apply-cache", ex,
                             level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
-                        App.ViewModel.AppendLog($"[缓存] UI 段异常 {ex.GetType().Name}: {ex.Message}");
+                        App.RemoteChannel.AppendLog($"[缓存] UI 段异常 {ex.GetType().Name}: {ex.Message}");
                     }
                     finally
                     {
@@ -1034,7 +1032,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         catch (Exception ex)
         {
             FailureLog.Write("rdp-freeze.refresh-cache", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
-            App.ViewModel.AppendLog($"[缓存] 刷新异常 {ex.GetType().Name}: {ex.Message}");
+            App.RemoteChannel.AppendLog($"[缓存] 刷新异常 {ex.GetType().Name}: {ex.Message}");
             Interlocked.Exchange(ref _cacheBusy, 0);
         }
     }
@@ -1111,7 +1109,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
             0, 0, 0, 0,
             visible: false);
 
-        App.ViewModel.AppendLog("[冻结] 进入冻结，宿主已隐藏（走状态机）");
+        App.RemoteChannel.AppendLog("[冻结] 进入冻结，宿主已隐藏（走状态机）");
 
         StartFreezeKeyWatcher();
     }
@@ -1181,7 +1179,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
         // 先置位：下面任何一步抛异常都不会让状态卡在「冻结中」
         _hostsFrozen = false;
-        App.ViewModel.AppendLog("[冻结] 解冻开始");
+        App.RemoteChannel.AppendLog("[冻结] 解冻开始");
 
         // 撤静态帧与恢复宿主**分开兜**：动画 Stop() 在页面卸载 / 动画已完成时可能抛，
         // 一次异常就会跳过后面的 SyncMstscaxBounds —— 表现就是画面永久黑着不回来。
@@ -1192,7 +1190,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         catch (Exception ex)
         {
             FailureLog.Write("rdp-freeze.clear-still", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
-            App.ViewModel.AppendLog($"[冻结] 撤静态帧异常：{ex.GetType().Name}: {ex.Message}");
+            App.RemoteChannel.AppendLog($"[冻结] 撤静态帧异常：{ex.GetType().Name}: {ex.Message}");
         }
 
         try
@@ -1200,12 +1198,12 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
             // 宿主是在隐藏状态下被挪过的，位置缓存不可信
             VM.GetMstscaxSurface(_channelId)?.InvalidateBoundsCache();
             SyncMstscaxBounds();
-            App.ViewModel.AppendLog($"[冻结] 解冻完成，宿主 0x{VM.GetMstscaxSurface(_channelId)?.HostHwnd.ToInt64():X}");
+            App.RemoteChannel.AppendLog($"[冻结] 解冻完成，宿主 0x{VM.GetMstscaxSurface(_channelId)?.HostHwnd.ToInt64():X}");
         }
         catch (Exception ex)
         {
             FailureLog.Write("rdp-freeze.resume-host", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
-            App.ViewModel.AppendLog($"[冻结] 恢复宿主异常：{ex.GetType().Name}: {ex.Message}");
+            App.RemoteChannel.AppendLog($"[冻结] 恢复宿主异常：{ex.GetType().Name}: {ex.Message}");
         }
     }
 

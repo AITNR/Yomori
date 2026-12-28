@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using Yomori.Models;
 using Yomori.UseCases.Editing;
+using Yomori.UseCases.Configuration;
 
 internal static class ChannelRemovalChecks
 {
@@ -11,6 +12,7 @@ internal static class ChannelRemovalChecks
         ReassignOnlyOrdinaryTasks();
         UnrelatedEditsArePreserved();
         EmptyAndFinishOnlyChannels();
+        RemovalCommitBoundary();
         return Task.CompletedTask;
     }
 
@@ -38,7 +40,7 @@ internal static class ChannelRemovalChecks
             change(f);
             var edits = f.Edits;
             var snapshot = f.Tasks.ToArray();
-            var result = plan.TryApplyTasks(target, f.Tasks, f.Channels, revision, busy);
+            var result = plan.Commit(target, f.Tasks, f.Channels, revision, busy, new ConfigSaveCoordinator(new Save(true)), () => { });
             Check(result == ChannelRemovalResult.Stale && edits == f.Edits && snapshot.SequenceEqual(f.Tasks),
                 "a stale or busy prompt cannot apply any changes");
         }
@@ -128,6 +130,50 @@ internal static class ChannelRemovalChecks
         }
     }
 
+    private sealed class Save(bool ok) : IConfigSaveHost
+    {
+        public int Writes;
+        public int Notifications;
+        public bool IsApplyingConfig { get; private set; }
+        public void SetApplyingConfig(bool value) => IsApplyingConfig = value;
+        public bool SaveConfigNow(bool announce, string? correlation, bool syncStartup) { Writes++; return ok; }
+        public Action? ConfigSavedHandlers => () => { Notifications++; throw new IOException("subscriber"); };
+        public void WriteFailure(string operation, Exception? error, string? correlation, bool warning) { }
+    }
+
+    private static void RemovalCommitBoundary()
+    {
+        foreach (var mode in new[] { "apply", "write", "success", "cancel", "busy" })
+        {
+            var f = new Fixture();
+            f.Tasks.Remove(f.TargetFinish); // creates a new finish during reassignment
+            var rows = f.Tasks.Select(t => (t, t.ChannelId, t.Order)).ToArray();
+            var plan = f.Prepare();
+            var host = new Save(mode == "success");
+            var save = new ConfigSaveCoordinator(host);
+            if (mode == "apply") f.Tasks.CollectionChanged += (_, e) =>
+            {
+                if (e.NewItems != null && !e.NewItems.Contains(f.Finish)) throw new IOException("collection");
+            };
+            var restored = 0;
+            ChannelRemovalResult Commit() => plan.Commit(mode == "cancel" ? null : "b", f.Tasks, f.Channels,
+                1, mode == "busy", save, () => restored++);
+            var result = Commit();
+            Check(Commit() == ChannelRemovalResult.Stale, "no second commit or release");
+            Check(host.Writes == (mode is "write" or "success" ? 1 : 0), "write count");
+            if (mode == "success")
+            {
+                Check(result == ChannelRemovalResult.Applied && host.Notifications == 1 && restored == 0 &&
+                    f.Channels.SequenceEqual(new[] { f.Target }) && f.Tasks.Count(t => t.IsFinishTask) == 1,
+                    "subscriber cannot roll back published removal");
+                continue;
+            }
+            Check(result != ChannelRemovalResult.Applied && host.Notifications == 0 &&
+                restored == (mode is "cancel" or "busy" ? 0 : 1) && f.Channels.SequenceEqual(new[] { f.Source, f.Target }) &&
+                rows.SequenceEqual(f.Tasks.Select(t => (t, t.ChannelId, t.Order))), "restore exact rows: " + mode);
+        }
+    }
+
     private sealed class Fixture
     {
         internal RdpChannel Source { get; } = new() { Id = "a", User = "A" };
@@ -155,7 +201,7 @@ internal static class ChannelRemovalChecks
         internal ChannelRemovalPlan Prepare() => ChannelRemovalPlan.Prepare(Source, Tasks, Channels, 1)
             ?? throw new InvalidOperationException("valid channel expected");
         internal ChannelRemovalResult Apply(ChannelRemovalPlan plan, string? target) =>
-            plan.TryApplyTasks(target, Tasks, Channels, 1, false);
+            plan.Commit(target, Tasks, Channels, 1, false, new ConfigSaveCoordinator(new Save(true)), () => { });
     }
 
     private static void Check(bool ok, string message)

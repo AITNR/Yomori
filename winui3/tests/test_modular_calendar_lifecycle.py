@@ -842,15 +842,17 @@ class CalendarLifecycleTests(unittest.TestCase):
         tick = flow(clock, "EvaluateCalendarClock",
                     "if (_calendarPowerSuspended) return;",
                     "var previous = new CalendarTimeSnapshot(", "var current = new CalendarTimeSnapshot(",
-                    "var tick = CalendarTimeRules.ClassifyTick(previous, current);",
+                    "CalendarSchedule.Advance(previous, current, EnsureCalendarSlots, ref _calendarHandledDay, _calendarHandledSlots, _calendarMissedAnnounced)",
                     "if (tick != CalendarTickKind.Normal)", "HandleCalendarClockJump(now, reason); return;",
                     "if (current.Instant <= previous.Instant)",
-                    "CalendarCoordinator.ScanNormalTick(previous, current,",
-                    "EnsureCalendarSlots, _calendarHandledSlots)",
                     "dueSlots.Select(item => new PendingCalendarSlot(item.Day, item.SlotId, item.DisplayTime, _calendarGeneration))",
                     "missedSlots.Select(item => new MissedCalendarSlot(item.Key, item.MissedLabel))",
                     "foreach (var item in due) _calendarPending.Enqueue(item);")
         self.assertEqual(tick.count("_calendarPending.Enqueue("), 1)
+        schedule = cs.read_text(cs.APP / 'Application/Scheduling/CalendarSchedule.cs')
+        flow(schedule, 'Advance', 'CalendarTimeRules.ClassifyTick(previous, current);',
+             'current.Instant <= previous.Instant', 'handled.Clear();', 'announced.Clear();',
+             'CalendarCoordinator.ScanNormalTick(previous, current, resolve, handled)')
         core = flow(coordinator, "ScanNormalTick",
                     "CalendarTimeRules.ClassifyTick(previous, current) != CalendarTickKind.Normal",
                     "current.Instant <= previous.Instant", "ReadTimedSlots(day, resolve)",
@@ -1180,7 +1182,7 @@ class CalendarLifecycleTests(unittest.TestCase):
         flow(self.dispatch, "CompleteCalendarStart",
              "var plans = ResolveCalendarSlot(doc, activeSlot, channelId, checkedTargets, policy);",
              "var ready = plans.Where(item => item.Ready).ToList();",
-             "CalendarCoordinator.CreateCandidates(ready, day, activeSlot, DateTimeOffset.Now,",
+             "CalendarSchedule.Claim(ready, day, activeSlot, DateTimeOffset.Now,",
              "plan => plan.ChannelId, plan => plan.TaskNames", "CalendarCoordinator.TryClaimMany(")
         flow(self.coordinator, "CreateCandidates<T>", "foreach (var plan in ready)",
              "ChannelId = channelId(plan)", "Token = Guid.NewGuid()")
@@ -1194,25 +1196,29 @@ class CalendarLifecycleTests(unittest.TestCase):
              "ReferenceEquals(acceptedRun, candidate.Run))",
              "acceptedByToken.Remove(candidate.Run.Token);", "claims.Add((candidate.Plan, candidate.Run));",
              "return (claims, occupied);")
-        flow(self.dispatch, "CompleteCalendarStart", "accepted = CalendarCoordinator.TryClaimMany(",
-             "CalendarCoordinator.MatchAccepted(candidates, accepted, plan => plan.ChannelName)",
+        schedule = cs.read_text(cs.APP / 'Application/Scheduling/CalendarSchedule.cs')
+        flow(schedule, 'Claim<T>', 'CalendarCoordinator.CreateCandidates(', 'var accepted = tryClaim(candidates);',
+             'return CalendarCoordinator.MatchAccepted(candidates, accepted, label);')
+        flow(schedule, 'Dispatch', 'if (running) append();', 'else start();')
+        flow(self.dispatch, 'CompleteCalendarStart', '(claims, occupied) = CalendarSchedule.Claim(',
+             'plan => plan.ChannelName, candidates => CalendarCoordinator.TryClaimMany(',
              "if (claims.Count == 0) { return", "var claimedPlans = claims.Select(item => item.Plan).ToList();",
              "MaterializeCalendarPlan(claimedPlans)",
              "var contexts = claims.Where(item => !item.Plan.Local",
              "item => item.Plan.ChannelId, item => new CalendarLaunchContext(",
-             "item.Run.Token, GetAgentTarget(item.Plan.Channel!)", "StartCore(execution, policy, contexts);")
+             'item.Run.Token, GetAgentTarget(item.Plan.Channel!)', 'CalendarSchedule.Dispatch(IsRunning,',
+             '() => StartCore(execution, policy, contexts),', '() => AddDailyScopes(execution, policy, contexts)')
 
     def test_handoff_excludes_prior_session_and_marks_unattached_claims_failed(self):
         flow(self.dispatch, "CalendarSessionHandedOff",
              "CalendarCoordinator.WasHandedOff(remote, previous, current,",
              "session => session.HasCommand, session => session.CompletionReported,",
-             "session => session.StatusText, session => _runBatch.IsPending(session))")
+             "session => session.LocalRunnerStarted, session => _runBatch.IsPending(session))")
         flow(self.coordinator, "WasHandedOff<TSession>",
              "if (current is null || ReferenceEquals(previous, current)) return false;",
              "if (remote)", "if (hasCommand(current)) return true;", "if (completionReported(current)) return false;",
              "return isPending(current);",
-             'if (completionReported(current) && string.Equals(statusText(current), "本地执行启动失败",',
-             "return false;", "return isPending(current) || completionReported(current);")
+             "return localRunnerStarted(current) && (isPending(current) || completionReported(current));")
         flow(self.dispatch, "CompleteCalendarStart",
              "var beforeSessions = claimedPlans.ToDictionary(", "StartCore(", "batchId = _runBatch.Id;",
              "beforeSessions.TryGetValue(plan.ChannelId,",
@@ -1484,8 +1490,8 @@ class CalendarLifecycleTests(unittest.TestCase):
              "store.TryClaimMany(candidates.Select(item => item.Run).ToList(), expectedRevision, "
              "allowHistoricalRepeat: !automatic);")
         flow(self.dispatch, "CompleteCalendarStart",
-             "CalendarCoordinator.CreateCandidates(ready, day, activeSlot, DateTimeOffset.Now,",
-             "CalendarCoordinator.TryClaimMany(CalendarPlans, candidates, expectedRevision, automatic);")
+             "CalendarSchedule.Claim(ready, day, activeSlot, DateTimeOffset.Now,",
+             "CalendarCoordinator.TryClaimMany(CalendarPlans, candidates, expectedRevision, automatic));")
         flow(self.dispatch, "CompleteCalendarStart",
              "var attached = new Dictionary<CalendarQueuePlan, RdpChannelSession>();",
              "if (attached.Count > 0 && batchId.Length == 0) batchId = _runBatch.Id;",
@@ -1775,16 +1781,17 @@ class CalendarLifecycleTests(unittest.TestCase):
     def test_convergence_retry_lifecycle_has_unified_cancel_and_rearm_entries(self):
         flow(self.dispatch, "StartCalendarSlotAsync",
              "if (!generationToken.IsCancellationRequested) RetryPendingCalendarDispatchConvergence();")
-        flow(self.host, "Stop",
-             "_runBatch.RequestAbort();",
-             'CancelCalendarDispatchConvergence("dispatch.calendar-convergence-stop", _runBatch.Id);')
+        lifecycle = cs.read_text(cs.APP / 'Application/Runs/RunLifecycle.cs')
+        flow(lifecycle, 'StopAll', 'batch.RequestAbort();', 'cancelCalendar();', 'observer.Stop(batch.Id, scriptOnly);')
+        flow(self.host, 'Stop', 'RunLifecycle.StopAll(',
+             'CancelCalendarDispatchConvergence("dispatch.calendar-convergence-stop", batch.Id),')
         flow(self.host, "BeginRunBatch",
              'CancelCalendarDispatchConvergence("dispatch.calendar-convergence-reset", _runBatch.Id);')
-        flow(self.host, "FinishRunPart",
-             "if (!batch.TryCompleteAndRetire(session, result,",
-             "() => ReleaseCalendarDispatchSession(session),",
-             "if (!batch.TryFinalizeAndRetire(",
-             '() => CancelCalendarDispatchConvergence("dispatch.calendar-convergence-complete", batch.Id),')
+        flow(lifecycle, 'CompletePart', 'batch.TryCompleteAndRetire(session, result, releaseCalendar,',
+             'PublishAccepted(', 'batch.TryFinalizeAndRetire(cancelCalendar,')
+        flow(self.host, 'FinishRunPart', 'RunLifecycle.CompletePart(',
+             '() => ReleaseCalendarDispatchSession(session),',
+             '() => CancelCalendarDispatchConvergence("dispatch.calendar-convergence-complete", batch.Id))) return;')
         batch = cs.read_text(cs.APP / "Services/RunBatch.cs")
         flow(batch, "TryCompleteAndRetire", "if (!TryComplete(session, result)) return false;",
               'RetireStep("run.release-calendar-session", releaseCalendar);',

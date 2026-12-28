@@ -37,6 +37,7 @@
     <Compile Include="..\..\src\Yomori.App\Services\McpConfiguration.Layout.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\McpSubtaskMaterial.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\YomoriMcpServer.Configuration.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\McpEditPort.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\YomoriMcpServer.Orchestration.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\McpOrchestrationConfiguration.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\OrchestrationBackup.cs" />
@@ -55,15 +56,22 @@
     <Compile Include="ChannelRemovalChecks.cs" />
     <Compile Include="McpTaskStartChecks.cs" />
     <Compile Include="SurfaceMountChecks.cs" />
+    <Compile Include="WorkspaceChecks.cs" />
+    <Compile Include="..\..\src\Yomori.App\Application\Editing\ScriptPackageWorkspace.cs" Link="Production\Application\Editing\ScriptPackageWorkspace.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\ScriptWorkspaceFiles.cs" Link="Production\Services\ScriptWorkspaceFiles.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\SurfaceState.cs" Link="Production\Services\SurfaceState.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\SurfaceCoordinator.cs" Link="Production\Services\SurfaceCoordinator.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\SurfaceCapabilities.cs" Link="Production\Services\SurfaceCapabilities.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\SurfaceMountLease.cs" Link="Production\Services\SurfaceMountLease.cs" />
     <Compile Include="DispatchObservationChecks.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Configuration\ConfigSaveCoordinator.cs" Link="Production\Application\Configuration\ConfigSaveCoordinator.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Editing\ApplyTaskToggles.cs" Link="Production\Application\Editing\ApplyTaskToggles.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Editing\TaskMoves.cs" Link="Production\Application\Editing\TaskMoves.cs" />
+    <Compile Include="..\..\src\Yomori.App\Application\Editing\TaskListEdits.cs" Link="Production\Application\Editing\TaskListEdits.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Editing\ChannelRemovalPlan.cs" Link="Production\Application\Editing\ChannelRemovalPlan.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Runs\McpTaskStart.cs" Link="Production\Application\Runs\McpTaskStart.cs" />
+    <Compile Include="..\..\src\Yomori.App\Application\Runs\RunLifecycle.cs" Link="Production\Application\Runs\RunLifecycle.cs" />
+    <Compile Include="..\..\src\Yomori.App\Application\Runs\McpQueue.cs" Link="Production\Application\Runs\McpQueue.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LaunchPreset.cs" Link="Production\Models\LaunchPreset.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LaunchPresetResolver.cs" Link="Production\Models\LaunchPresetResolver.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LauncherProfile.cs" Link="Production\Models\LauncherProfile.cs" />

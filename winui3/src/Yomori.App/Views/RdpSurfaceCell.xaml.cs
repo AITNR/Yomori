@@ -718,7 +718,7 @@ public sealed partial class RdpSurfaceCell : UserControl
             : "全屏显示这一路画面（键盘一并接管；F11 退出）");
     }
 
-    private static MainViewModel VM => App.ViewModel;
+    private static ISurfaceCell VM => App.SurfaceCell;
 
     /// <summary>主画面 + 小画面模式下标出主格（Accent 2px 边）。</summary>
     public void SetPrimarySurface(bool primary)
@@ -1011,7 +1011,7 @@ public sealed partial class RdpSurfaceCell : UserControl
     {
         var locked = _layoutInputLocked || VM.IsSurfaceInputLocked(_channelId);
         var active = connected && !locked && RelativeMouseController.Instance.IsActiveFor(_channelId);
-        var supports = connected && VM.TryGetAgentServer(_channelId) is { IsOnline: true, SupportsRelativeMouse: true };
+        var supports = connected && VM.SupportsRelativeMouse(_channelId);
 
         RelativeMouseButton.IsEnabled = connected && !locked;
         RelativeMouseButton.Background = active ? AccentTint : null;

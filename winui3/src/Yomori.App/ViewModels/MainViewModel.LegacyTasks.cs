@@ -8,12 +8,24 @@ using Yomori.UseCases.Editing;
 
 namespace Yomori.ViewModels;
 
+internal sealed class DraftIntent { }
+
+internal sealed class SubtaskEditToken { }
+
+internal sealed record MoveSource(TaskConfig Task, string ScopeId, int Revision, TaskConfig[] Rows)
+{
+    public int Index => Array.IndexOf(Rows, Task);
+}
+
+internal sealed record SubMoveSource(MoveSource Parent, SubtaskConfig Item, SubtaskConfig[] Siblings)
+{
+    public int Index => Array.IndexOf(Siblings, Item);
+}
+
 public sealed partial class MainViewModel
 {
-    internal LegacyTaskPageSession CreateLegacyTaskPageSession() => new(this);
-
     /// <summary>One page's detached queue and edit drafts. Live objects never cross this boundary.</summary>
-    internal sealed class LegacyTaskPageSession : ILegacyTaskToggleEditor
+    internal sealed class LegacyTaskPageSession : ILegacyTaskSession
     {
         private readonly MainViewModel _vm;
         private readonly ObservableCollection<TaskConfig> _scope = new();
@@ -32,10 +44,10 @@ public sealed partial class MainViewModel
         private int _busy;
         private bool _refreshing;
         private bool _invalidatedDraft;
-        internal event Action? DraftChanged;
-        internal event Action? ProjectionChanged;
-        internal bool IsSynchronizing => _busy != 0 || _refreshing;
-        internal bool HasPendingDrafts => _invalidatedDraft || _all.Any(row => _byRow.TryGetValue(row, out var state) &&
+        public event Action? DraftChanged;
+        public event Action? ProjectionChanged;
+        public bool IsSynchronizing => _busy != 0 || _refreshing;
+        public bool HasPendingDrafts => _invalidatedDraft || _all.Any(row => _byRow.TryGetValue(row, out var state) &&
             DraftFields.Any(draftField => !draftField.Same(row, state.Baseline)));
 
         internal LegacyTaskPageSession(MainViewModel vm)
@@ -45,10 +57,10 @@ public sealed partial class MainViewModel
             Tasks = _all.AsReadOnly();
         }
 
-        internal ReadOnlyObservableCollection<TaskConfig> ScopeTasks { get; }
-        internal ReadOnlyCollection<TaskConfig> Tasks { get; }
+        public ReadOnlyObservableCollection<TaskConfig> ScopeTasks { get; }
+        public ReadOnlyCollection<TaskConfig> Tasks { get; }
 
-        internal TaskConfig? SelectedTask
+        public TaskConfig? SelectedTask
         {
             get => _vm.SelectedTask is { } selected && _byLive.TryGetValue(selected, out var state) &&
                 _vm.Tasks.Contains(selected) ? state.Row : null;
@@ -60,7 +72,7 @@ public sealed partial class MainViewModel
             }
         }
 
-        internal void Start()
+        public void Start()
         {
             if (_active) { Refresh(); return; }
             _active = true;
@@ -81,7 +93,7 @@ public sealed partial class MainViewModel
             Refresh();
         }
 
-        internal void Stop()
+        public void Stop()
         {
             if (!_active) return;
             _active = false;
@@ -215,7 +227,7 @@ public sealed partial class MainViewModel
                 DraftChanged?.Invoke();
         }
 
-        internal void Refresh()
+        public void Refresh()
         {
             if (!_active || _refreshing || _busy != 0) return;
             _refreshing = true;
@@ -363,7 +375,7 @@ public sealed partial class MainViewModel
         private bool AllowedEdit() => _active && _vm._dispatcher.HasThreadAccess && !_vm.IsRunning
             && !_vm._applyingConfig && _revision == _vm.TaskListRevision;
 
-        internal bool CommitDrafts(string correlation)
+        public bool CommitDrafts(string correlation)
         {
             if (!_active || _busy != 0) return true;
             if (_invalidatedDraft)
@@ -442,7 +454,7 @@ public sealed partial class MainViewModel
         private bool SaveListEdit(string operation, string correlation, Action apply)
         {
             if (!AllowedEdit()) return false;
-            var previous = _vm.Tasks.Select(t => (Task: t, t.Order, t.ScopeOrder, t.ChannelId, t.ChannelDisplay)).ToArray();
+            var restoreTasks = TaskListEdits.CaptureRestore(_vm.Tasks);
             var scopeId = _vm.SelectedScope?.Id;
             var selected = _vm.SelectedTask;
             _busy++;
@@ -450,15 +462,7 @@ public sealed partial class MainViewModel
             {
                 return _vm.TrySaveEdit(operation, correlation, apply, () =>
                 {
-                    var restore = new List<Action> { () => _vm.Tasks.Clear() };
-                    foreach (var item in previous)
-                    {
-                        restore.Add(() => item.Task.Order = item.Order);
-                        restore.Add(() => item.Task.ScopeOrder = item.ScopeOrder);
-                        restore.Add(() => item.Task.ChannelId = item.ChannelId);
-                        restore.Add(() => item.Task.ChannelDisplay = item.ChannelDisplay);
-                        restore.Add(() => _vm.Tasks.Add(item.Task));
-                    }
+                    var restore = new List<Action> { restoreTasks };
                     restore.Add(_vm.RefreshChannelScopes);
                     restore.Add(() => _vm.SelectedScope = _vm.ChannelScopes.FirstOrDefault(s => s.Id == scopeId));
                     restore.Add(() => _vm.SelectedTask = selected);
@@ -481,7 +485,7 @@ public sealed partial class MainViewModel
             if (failure is not null) throw new InvalidOperationException("恢复旧任务编辑时通知失败。", failure);
         }
 
-        internal TaskConfig? AddTaskRelativeToSelection(string kind, LaunchProject? project = null, bool append = false)
+        public TaskConfig? AddTaskRelativeToSelection(string kind, LaunchProject? project = null, bool append = false)
         {
             TaskConfig? added = null;
             if (!SaveListEdit("task-edit.add", NewId(), () =>
@@ -492,20 +496,20 @@ public sealed partial class MainViewModel
             return added is not null && _byLive.TryGetValue(added, out var state) ? state.Row : null;
         }
 
-        internal bool RemoveTaskForUndo(TaskConfig row, string correlation)
+        public bool RemoveTaskForUndo(TaskConfig row, string correlation)
         {
             if (!TryResolve(row, out var state) || state.Live.IsFinishTask) return false;
             return SaveListEdit("task-edit.undo-add", correlation, () => _vm.RemoveTaskForUndo(state.Live));
         }
 
-        internal bool DeleteTask(TaskConfig row, string correlation)
+        public bool DeleteTask(TaskConfig row, string correlation)
         {
             if (!TryResolve(row, out var state) || state.Live.IsFinishTask ||
                 !ReferenceEquals(_vm.SelectedTask, state.Live)) return false;
             return SaveListEdit("task-edit.delete", correlation, _vm.DeleteSelectedTask);
         }
 
-        internal bool RestoreTaskPosition(TaskConfig row, int absoluteIndex, string scopeId, int index, string correlation)
+        public bool RestoreTaskPosition(TaskConfig row, int absoluteIndex, string scopeId, int index, string correlation)
         {
             if (!AllowedEdit() || !_removedRows.TryGetValue(row, out var state) || _vm.Tasks.Contains(state.Live)) return false;
             var scope = _vm.ChannelScopes.FirstOrDefault(item => string.Equals(item.Id, scopeId, StringComparison.OrdinalIgnoreCase));
@@ -525,7 +529,7 @@ public sealed partial class MainViewModel
             });
         }
 
-        internal SubtaskConfig? AddSubtaskToSelectedParent()
+        public SubtaskConfig? AddSubtaskToSelectedParent()
         {
             if (!AllowedEdit() || _vm.SelectedTask is null) return null;
             var parent = _vm.SelectedTask;
@@ -537,26 +541,24 @@ public sealed partial class MainViewModel
                 state.LiveToRow.TryGetValue(added, out var row) ? row : null;
         }
 
-        internal sealed class DraftIntent { }
         private sealed record DraftExpected(RowState State, int Revision, TaskConfig Displayed);
 
-        internal DraftIntent CaptureDraftIntent(TaskConfig row)
+        public DraftIntent CaptureDraftIntent(TaskConfig row)
         {
             var token = new DraftIntent();
             if (TryResolve(row, out var state)) _draftIntents.Add(token, new(state, _revision, row.Clone()));
             return token;
         }
 
-        internal bool IsDraftIntentCurrent(TaskConfig row, DraftIntent token) =>
+        public bool IsDraftIntentCurrent(TaskConfig row, DraftIntent token) =>
             TryResolve(row, out var state) && _draftIntents.TryGetValue(token, out var expected) &&
             expected.Revision == _revision && ReferenceEquals(expected.State, state) &&
             expected.Displayed.ChannelId == state.Live.ChannelId && expected.Displayed.TaskKind == state.Live.TaskKind &&
             DraftFields.All(field => field.Same(row, expected.Displayed) && field.Same(state.Live, expected.Displayed));
 
-        internal sealed class SubtaskEditToken { }
         private sealed record SubtaskExpected(RowState State, int Revision, string ChannelId, string TaskKind, SubtaskConfig[] Items, SubtaskConfig[] Values);
 
-        internal SubtaskEditToken CaptureSubtaskEdit(TaskConfig row)
+        public SubtaskEditToken CaptureSubtaskEdit(TaskConfig row)
         {
             var token = new SubtaskEditToken();
             if (TryResolve(row, out var state) && state.CurrentLiveSubtasks.Length == state.Live.Subtasks.Count &&
@@ -566,7 +568,7 @@ public sealed partial class MainViewModel
             return token;
         }
 
-        internal bool? IsProfileReferenced(TaskConfig row, string profile)
+        public bool? IsProfileReferenced(TaskConfig row, string profile)
         {
             if (!TryResolve(row, out _)) return null;
             // A failed write or replaced projection cannot prove the durable file unreferenced.
@@ -606,7 +608,7 @@ public sealed partial class MainViewModel
             }
         }
 
-        internal bool TrySaveSubtasks(TaskConfig row, List<SubtaskConfig> subtasks, string? correlation, SubtaskEditToken expected)
+        public bool TrySaveSubtasks(TaskConfig row, List<SubtaskConfig> subtasks, string? correlation, SubtaskEditToken expected)
         {
             correlation ??= NewId();
             if (!AllowedEdit() || !TryResolve(row, out var state) ||
@@ -652,17 +654,7 @@ public sealed partial class MainViewModel
             finally { CompleteChange(); }
         }
 
-        internal sealed record MoveSource(TaskConfig Task, string ScopeId, int Revision, TaskConfig[] Rows)
-        {
-            public int Index => Array.IndexOf(Rows, Task);
-        }
-
-        internal sealed record SubMoveSource(MoveSource Parent, SubtaskConfig Item, SubtaskConfig[] Siblings)
-        {
-            public int Index => Array.IndexOf(Siblings, Item);
-        }
-
-        internal MoveSource Capture(TaskConfig row)
+        public MoveSource Capture(TaskConfig row)
         {
             if (!TryResolve(row, out var state)) return new(row, row.ChannelId, -1, []);
             var actual = _vm.TaskMover.Capture(state.Live);
@@ -672,7 +664,7 @@ public sealed partial class MainViewModel
             return projection;
         }
 
-        internal SubMoveSource Capture(TaskConfig parent, SubtaskConfig item)
+        public SubMoveSource Capture(TaskConfig parent, SubtaskConfig item)
         {
             var projection = new SubMoveSource(Capture(parent), item, parent.Subtasks.ToArray());
             if (TryResolve(parent, out var state) && state.RowToLive.TryGetValue(item, out var live))
@@ -680,14 +672,14 @@ public sealed partial class MainViewModel
             return projection;
         }
 
-        internal bool IsCurrent(MoveSource source) =>
+        public bool IsCurrent(MoveSource source) =>
             AllowedEdit() && _moves.TryGetValue(source, out var actual) && _vm.TaskMover.IsCurrent(actual)
             && source.Rows.SequenceEqual(ScopeTasks);
 
-        internal bool MatchesVisibleQueue(MoveSource source) =>
+        public bool MatchesVisibleQueue(MoveSource source) =>
             _moves.TryGetValue(source, out var actual) && _vm.MatchesVisibleQueue(actual);
 
-        internal bool IsCurrent(SubMoveSource source) =>
+        public bool IsCurrent(SubMoveSource source) =>
             AllowedEdit() && _subMoves.TryGetValue(source, out var actual) && _vm.TaskMover.IsCurrent(actual)
             && source.Siblings.SequenceEqual(source.Parent.Task.Subtasks);
 
@@ -707,19 +699,19 @@ public sealed partial class MainViewModel
             });
         }
 
-        internal TaskMoveResult ByOffset(MoveSource source, int delta, string correlation) =>
+        public TaskMoveResult ByOffset(MoveSource source, int delta, string correlation) =>
             IsCurrent(source) && _moves.TryGetValue(source, out var actual)
                 ? RunMove(() => _vm.TaskMover.ByOffset(actual, delta, correlation)) : new(false);
 
-        internal TaskMoveResult ToIndex(MoveSource source, int target, string correlation) =>
+        public TaskMoveResult ToIndex(MoveSource source, int target, string correlation) =>
             IsCurrent(source) && _moves.TryGetValue(source, out var actual)
                 ? RunMove(() => _vm.TaskMover.ToIndex(actual, target, correlation)) : new(false);
 
-        internal TaskMoveResult AcrossScopes(MoveSource source, string target, string correlation) =>
+        public TaskMoveResult AcrossScopes(MoveSource source, string target, string correlation) =>
             IsCurrent(source) && _moves.TryGetValue(source, out var actual)
                 ? RunMove(() => _vm.TaskMover.AcrossScopes(actual, target, correlation)) : new(false);
 
-        internal TaskMoveResult ReorderSubtask(SubMoveSource source, int target, string correlation) =>
+        public TaskMoveResult ReorderSubtask(SubMoveSource source, int target, string correlation) =>
             IsCurrent(source) && _subMoves.TryGetValue(source, out var actual)
                 ? RunMove(() => _vm.TaskMover.ReorderSubtask(actual, target, correlation)) : new(false);
 
