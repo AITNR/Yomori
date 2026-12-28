@@ -104,8 +104,10 @@ internal static class UnifiedInputChecks
         Require(deskOpen.Button == "sky-monitor-r3" && deskOpen.Text == "source" && deskOpen.Key != open.Key);
         agent.Reply(deskOpen, true, UnifiedInputSession.Capability);
         Require(await startDesk);
-        foreach (var test in new[] { (held: 0, field: ",\"handoff\":true", ok: true), (held: 1, field: ",\"handoff\":true", ok: false),
-            (held: 0, field: "", ok: false), (held: 0, field: ",\"handoff\":1", ok: false) })
+        const string details = ",\"reason\":0,\"attempted\":false";
+        foreach (var test in new[] { (held: 0, field: details + ",\"handoff\":true", ok: true), (held: 1, field: details + ",\"handoff\":true", ok: false),
+            (held: 0, field: details, ok: false), (held: 0, field: details + ",\"handoff\":1", ok: false),
+            (held: 0, field: ",\"handoff\":true", ok: false) })
         {
             var sent = desktop.ExecuteAsync("[]", 1, binding, progress: new AgentWriteProgress(() => { }));
             var call = agent.Expect("input_batch_v1");

@@ -18,16 +18,20 @@ unsafe extern "system" {
 }
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GetCurrentProcess() -> isize;
+    fn GetCurrentProcess() -> *mut std::ffi::c_void;
     fn GetWindowsDirectoryW(buf: *mut u16, len: u32) -> u32;
     fn GetApplicationUserModelId(handle: isize, n: *mut u32, buf: *mut u16) -> i32;
 }
 #[link(name = "advapi32")]
 unsafe extern "system" {
-    fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
+    fn OpenProcessToken(
+        process: *mut std::ffi::c_void,
+        access: u32,
+        token: *mut *mut std::ffi::c_void,
+    ) -> i32;
     fn GetTokenInformation(
-        token: isize,
-        kind: u32,
+        token: *mut std::ffi::c_void,
+        kind: i32,
         ptr: *mut std::ffi::c_void,
         len: u32,
         actual: *mut u32,
@@ -36,15 +40,15 @@ unsafe extern "system" {
 }
 fn same_user(process: isize) -> bool {
     fn user(p: isize, buf: &mut [usize; 64]) -> bool {
-        let mut token = 0;
-        if unsafe { OpenProcessToken(p, 8, &mut token) } == 0 {
+        let mut token = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(p as *mut _, 8, &mut token) } == 0 || token.is_null() {
             return false;
         }
-        let token = WindowProcess(token);
+        let token = WindowProcess(token as isize);
         let mut needed = 0;
         unsafe {
             GetTokenInformation(
-                token.0,
+                token.0 as *mut _,
                 1,
                 buf.as_mut_ptr().cast(),
                 std::mem::size_of_val(buf) as u32,
@@ -54,7 +58,7 @@ fn same_user(process: isize) -> bool {
         }
     }
     let (mut a, mut b) = ([0usize; 64], [0usize; 64]);
-    user(unsafe { GetCurrentProcess() }, &mut a)
+    user(unsafe { GetCurrentProcess() } as isize, &mut a)
         && user(process, &mut b)
         && unsafe { EqualSid(a[0] as *const _, b[0] as *const _) != 0 }
 }
