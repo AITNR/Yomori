@@ -244,9 +244,9 @@ impl WindowFrames {
         &self,
         target: &BoundWindow,
         dragging: bool,
-        own_shift: bool,
+        modifiers: (bool, bool, bool),
     ) -> Result<String, String> {
-        let (mode, x, y) = self.sky_scene(target, dragging, own_shift)?;
+        let (mode, x, y) = self.scene_with_modifiers(target, dragging, modifiers, true)?;
         let r = target.window.client;
         let cursor = target.pointer_position().and_then(|[a, b]| {
             if mode == "absolute" && target.click_position(a, b).ok()? == Some([a, b]) {
@@ -263,6 +263,12 @@ impl WindowFrames {
         target: &BoundWindow,
         dragging: bool,
         own_shift: bool,
+    ) -> Result<(&'static str, i32, i32), String> {
+        self.scene_with_modifiers(target, dragging, (own_shift, false, false), false)
+    }
+
+    fn scene_with_modifiers(
+        &self, target: &BoundWindow, dragging: bool, modifiers: (bool, bool, bool), observe: bool,
     ) -> Result<(&'static str, i32, i32), String> {
         let _pixels = PhysicalPixels::enter()?;
         let scope = if let Some(m) = self
@@ -284,7 +290,16 @@ impl WindowFrames {
             scope.verify(target)?;
             scope
         };
-        Self::check_mode(target, scope, dragging, own_shift, false, false)
+        match Self::check_mode(target, scope, dragging, modifiers.0, modifiers.1, modifiers.2) {
+            // Observing a frame needs a verified target, not a usable mouse. Never
+            // turn a suppressed pointer into an absolute or relative grant.
+            Err(e) if observe && e == "SKY_CURSOR_UNSAFE" => {
+                let r = target.window.client;
+                let (x, y) = if scope.monitor.is_some() { (r.left, r.top) } else { (0, 0) };
+                Ok(("unknown", x, y))
+            }
+            result => result,
+        }
     }
 
     pub(crate) fn automation_target(
@@ -345,6 +360,21 @@ impl WindowFrames {
         };
         Ok(target)
     }
+    pub(crate) fn modifiers_current(modifiers: (bool, bool, bool)) -> bool {
+        owned_modifiers(modifiers.0, modifiers.1, modifiers.2, |vk| (unsafe { GetAsyncKeyState(vk) }) < 0)
+    }
+    // A typing cursor is allowed to disappear. Never infer a new target from it.
+    pub(crate) fn verify_keyboard_target(
+        target: &BoundWindow, desktop: bool, modifiers: (bool, bool, bool),
+    ) -> Result<(), String> {
+        Scope::open(target, desktop)?;
+        if !Self::modifiers_current(modifiers) {
+            return Err("INPUT_MODIFIERS".into());
+        }
+        if !target.supervised_keyboard_focus() { return Err("INPUT_FOCUS".into()); }
+        Ok(())
+    }
+
     pub(crate) fn automation_geometry(
         target: &BoundWindow,
         desktop: bool,

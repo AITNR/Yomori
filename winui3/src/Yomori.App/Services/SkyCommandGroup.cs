@@ -21,6 +21,8 @@ internal sealed class SkyCommandGroup(long group, long seq, List<Ready> commands
     internal bool Complete => _results.Count == commands.Count;
     internal bool Finish { get; private set; }
     internal long? Scene { get; set; }
+    internal string? TargetBinding { get; set; }
+    internal bool Interrupted { get; private set; }
     internal Ready Next => commands[_results.Count];
     internal bool Due(long now) => !Complete && now >= _until;
     internal bool RetiredBy(long highWater) => seq <= highWater;
@@ -29,7 +31,7 @@ internal sealed class SkyCommandGroup(long group, long seq, List<Ready> commands
     internal static int Category(string kind) => kind switch
     {
         "move" or "move_relative" => 1, "click" => 2, "scroll" => 3, "drag" => 4,
-        "key" or "hold" or "button_hold" or "release" => 5, "restricted" => 6,
+        "key" or "hold" or "button_hold" or "release" => 5, "text" => 6,
         "note" or "annotations.clear" or "canvas.list" => 7, "wait" or "sleep" or "confirm" or "confirm.cancel" => 8,
         "inspect" => 9, "task.finish" or "done" => 10, "malformed" => 11, _ => 0
     };
@@ -64,6 +66,18 @@ internal sealed class SkyCommandGroup(long group, long seq, List<Ready> commands
         _until = now + 55;
         if (Finish) SkipRest();
     }
+    internal void Interrupt(int completed, long unixMs)
+    {
+        if (completed < 0 || completed >= commands.Count - _results.Count) throw SkydiveCommands.Invalid();
+        for (int i = 0; i < completed; ++i) Add("succeeded", unixMs);
+        Add("interrupted", 0);
+        SkipRest();
+        Interrupted = Finish = true;
+    }
+
+    internal static bool NeedsPointer(Ready item) => Category(item.Kind) is >= 1 and <= 4 ||
+        item.Kind == "button_hold" || item.Kind == "release" && item.Body.ContainsKey("button");
+
     // Called from the live pump. Waiting must never suspend the media loop or own any input.
     internal bool HandleNotice(long now, long unixMs, Action<string> show, Action inspect)
     {
@@ -87,7 +101,6 @@ internal sealed class SkyCommandGroup(long group, long seq, List<Ready> commands
                 }
                 break;
             case "unsupported": Deny(SkyDeny.Unsupported); return true;
-            case "restricted": throw new SkyRefusal(SkyDeny.Policy);
             case "malformed": throw new SkyRefusal(SkyDeny.Shape);
             default: return false;
         }
@@ -102,9 +115,12 @@ internal sealed class SkyCommandGroup(long group, long seq, List<Ready> commands
         var items = new List<Ready>();
         foreach (var item in commands.Skip(_results.Count))
         {
-            if (Category(item.Kind) is < 1 or > 5) break;
+            if (Category(item.Kind) is < 1 or > 6) break;
+            // A preceding click may change the focused editor. Resolve it only after
+            // the click and its observation, never during the click's preflight.
+            if (items.Count != 0 && (item.Kind == "text" || NeedsPointer(item) != NeedsPointer(items[0]))) break;
             items.Add(item);
-            if (item.Kind == "move_relative") break;
+            if (item.Kind is "move_relative" or "text") break;
         }
         if (items.Count == 0) throw new SkyRefusal(SkyDeny.Unsupported);
         return items.ToArray();

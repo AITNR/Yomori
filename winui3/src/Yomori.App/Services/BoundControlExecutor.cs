@@ -12,7 +12,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     internal Task<SkySampleGate.Lease> ReadAsync(CancellationToken token) => _sampling.ReadAsync(token);
     internal bool CanSample => _session?.Current == true && !_reserved && !_uncertain && _held == 0 && !FreeRdpChannelInput.HasPending;
     private UnifiedInputSession? _session;
-    private long _sentAt, _since, _epoch, _ticks, _floor;
+    private long _sentAt, _since, _targetSince, _epoch, _ticks, _floor;
     private string? _binding;
     private int _width, _height, _held;
     private string? _marker;
@@ -52,7 +52,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     }
     internal bool Resumable => !_uncertain && !_reserved && _held == 0 && Confirmed < Limit;
     internal string Strategy => policy.Strategy;
-    internal void Reset() { _mode.Reset(); _sentAt = _since = _floor = _ticks = 0; _binding = null; }
+    internal void Reset() { _mode.Reset(); _sentAt = _since = _targetSince = _floor = _ticks = 0; _binding = null; }
     internal void EndRound()
     {
         if (_reserved || _uncertain || _held != 0) throw InputFailure(CodexIssue.InputUnconfirmed);
@@ -76,14 +76,14 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     }
     private void Complete()
     {
-        if (_marker != null && !FreeRdpChannelInput.CompleteMarker(_marker)) throw InputFailure(CodexIssue.InputUnconfirmed);
+        if (_marker != null && !FreeRdpChannelInput.CompleteMarker(_marker, _session?.LastRequest)) throw InputFailure(CodexIssue.InputUnconfirmed);
         _marker = null;
     }
     internal void NoFrame()
     {
         // Never reset _floor/_ticks, complete the marker or wake an evidence waiter on idle.
         _mode.Reset();
-        _sentAt = _since = 0;
+        _sentAt = _since = _targetSince = 0;
         // A release in flight still needs its own acknowledged QPC. Neither this
         // empty poll nor a preceding down-frame can settle or cancel that proof.
         if (_releasing) return;
@@ -104,6 +104,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         _mode.Sample(slot.FrameSequence, slot.CursorMode);
         _sentAt = Environment.TickCount64;
         if (!_mode.Stable || _epoch != _mode.Epoch || _since == 0) { _since = _sentAt; _epoch = _mode.Epoch; }
+        if (_targetSince == 0 || _binding != slot.ConfirmedBinding) _targetSince = _sentAt;
         _binding = slot.ConfirmedBinding;
         _publishedLuma = Luma.ToArray();
         _width = width; _height = height;
@@ -141,7 +142,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
             _uncertain = true;
             var result = await _session!.ExecuteAsync("[{\"type\":\"release\"}]", 1, _binding!, _width, _height,
                 slot.ClientWidth, slot.ClientHeight, _mode.Mode == "relative", 0, progress: TrackWrite(turn));
-            if (result.Report is not { Held: 0, Statuses: ["succeeded"] } released) throw InputFailure(CodexIssue.InputRelease);
+            if (result.Report is not { Held: 0, Statuses: ["succeeded"], Dispatched: 0, Reason: 0, Attempted: false } released) throw InputFailure(CodexIssue.InputRelease);
             Record(released);
             _held = 0; _floor = released.Ticks; _uncertain = false;
         }
@@ -151,24 +152,29 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     internal async Task<int> DispatchAsync(SkyCommandGroup group, Func<long,bool> authorized, int remainingMs, CancellationToken ct)
     {
         long queued = Environment.TickCount64;
+        var items = group.Actions();
+        bool pointer = items.Any(SkyCommandGroup.NeedsPointer);
         var originalBinding = _binding;
         var originalMode = _epoch;
         using var turn = await _sampling.DispatchAsync(ct, () => CanSample && _sentAt != 0 &&
             Environment.TickCount64 - _sentAt is >= 950 and < 1500);
-        if (originalBinding != _binding || originalMode != _epoch)
+        if (originalBinding != _binding || pointer && originalMode != _epoch)
             throw new SkyRefusal(SkyDeny.Superseded, originalBinding != _binding ? 7 : _binding == "monitor-only" ? 8 : 9);
         remainingMs -= (int)Math.Clamp(Environment.TickCount64 - queued, 0L, 90_000L);
         ct.ThrowIfCancellationRequested();
         check();
-        var items = group.Actions();
         var oldest = items.Min(i => i.Received);
         if (items.Any(i => !authorized(i.Received))) throw new SkyRefusal(SkyDeny.Superseded, 10);
         if (Environment.TickCount64 - oldest is < 0 or >= 5000) throw new SkyRefusal(SkyDeny.Stale);
-        if (!_mode.Stable || _sentAt == 0 || Environment.TickCount64 - _sentAt >= 1500 || oldest < _since ||
-            _binding is null or "monitor-only" || group.Scene.HasValue && group.Scene != _epoch) throw new SkyRefusal(SkyDeny.Mode, _binding == "monitor-only" ? 8 : 11);
-        group.Scene ??= _epoch;
+        if (_sentAt == 0 || Environment.TickCount64 - _sentAt >= 1500 || oldest < _targetSince ||
+            _binding is null or "monitor-only" || group.TargetBinding != null && group.TargetBinding != _binding ||
+            pointer && (!_mode.Stable || oldest < _since || group.Scene.HasValue && group.Scene != _epoch))
+            throw new SkyRefusal(SkyDeny.Mode, _binding == "monitor-only" ? 8 : 11);
+        group.TargetBinding ??= _binding;
+        if (pointer) group.Scene ??= _epoch;
         var actions = new JsonArray();
-        int cost = 0, dx = 0, dy = 0;
+        int[] costs = new int[items.Length];
+        int dx = 0, dy = 0;
         foreach (var item in items)
         {
             var body = item.Body.DeepClone().AsObject();
@@ -184,9 +190,10 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
                 dx = Scale("dx", policy.Horizontal); dy = Scale("dy", policy.Vertical) * (policy.Invert ? -1 : 1);
                 body["dx"] = dx; body["dy"] = dy;
             }
-            cost += item.Kind == "release" ? 0 : item.Kind == "click" ? body["count"]!.GetValue<int>() : 1;
+            costs[actions.Count] = item.Kind == "release" ? 0 : item.Kind == "click" ? body["count"]!.GetValue<int>() : 1;
             actions.Add(body);
         }
+        int cost = costs.Sum();
         if (remainingMs <= 0 || cost > Limit - Confirmed) throw new SkyRefusal(SkyDeny.Budget);
         check(); ct.ThrowIfCancellationRequested();
         bool newMarker = !_reserved;
@@ -197,7 +204,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         var progress = TrackWrite(turn);
         var session = _session!;
         var result = await session.ExecuteAsync(actions.ToJsonString(), items.Length, binding, _width, _height,
-            slot.ClientWidth, slot.ClientHeight, _mode.Mode == "relative", Limit - Confirmed, remainingMs, progress);
+            slot.ClientWidth, slot.ClientHeight, pointer && _mode.Mode == "relative", Limit - Confirmed, remainingMs, progress);
         if (result.Report is not { } report)
         {
             int refusal = session.ZeroReason;
@@ -219,12 +226,33 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         }
         ct.ThrowIfCancellationRequested(); check();
         Record(report);
-        if (report.Statuses.Any(s => s != "succeeded") || report.Dispatched != cost || binding != _binding) throw InputFailure(CodexIssue.InputUnconfirmed);
+        int completed = report.MatchedPrefix(costs);
+        if (completed != items.Length || binding != _binding)
+        {
+            int detail = binding != _binding ? 8 : completed < 0 ? 7 : report.Reason;
+            FailureLog.Write("sky.input-batch", correlation: session.LastRequest, code: items.Length,
+                observations: cost, localOnly: true, level: FailureLog.Level.Warning);
+            FailureLog.Write("sky.input-outcome", correlation: session.LastRequest, code: detail + (report.Attempted ? 10 : 0),
+                observations: completed < 0 || completed == items.Length ? 0 : completed + 1, localOnly: true, level: FailureLog.Level.Warning);
+            FailureLog.Write("sky.input-completed", correlation: session.LastRequest, code: report.Dispatched,
+                observations: report.Held, localOnly: true, level: FailureLog.Level.Warning);
+            if (completed < 0 || binding != _binding) throw InputFailure(CodexIssue.InputUnconfirmed);
+            if (report.Attempted)
+            {
+                // Preserve the known prefix for K, but never retire the marker or
+                // re-enter the queue on an ambiguous partial row.
+                group.Interrupt(completed, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                throw InputFailure(CodexIssue.InputUnconfirmed);
+            }
+        }
+        bool noInput = completed == 0 && newMarker && _held == 0 && report.FirstUs == null;
         _held = report.Held; _floor = report.Ticks; _uncertain = false;
-        await EvidenceAsync(ct);
-        if ((dx | dy) != 0 && !CameraFeedback.Consistent(before, _publishedLuma, dx, dy))
+        if (noInput) Complete();
+        else await EvidenceAsync(ct);
+        if (completed == items.Length && (dx | dy) != 0 && !CameraFeedback.Consistent(before, _publishedLuma, dx, dy))
             throw new CodexFailure("无法确认视角变化方向，已停止，请人工核对。", CodexIssue.Target);
-        Confirmed += cost;
-        return items.Length;
+        Confirmed += report.Dispatched;
+        if (completed < items.Length) group.Interrupt(completed, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        return completed;
     }
 }

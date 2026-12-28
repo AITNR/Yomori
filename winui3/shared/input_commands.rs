@@ -154,6 +154,10 @@ fn button(c: &Value, k: &str) -> Option<String> {
     }
     Some(a)
 }
+pub fn supervised_text(text: &str) -> bool {
+    !text.is_empty() && text.encode_utf16().count() <= 2000
+        && !text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
 fn parse(c: &Value, k: &str) -> Option<Value> {
     let hold = ["ms", "duration_ms", "hold_ms"];
     Some(match k {
@@ -333,8 +337,15 @@ fn parse(c: &Value, k: &str) -> Option<Value> {
                 json!({"type":k})
             }
         }
-        // Never forward arbitrary target text to the host/agent under ordinary control grants.
-        "text" | "type" => json!({"type":"restricted"}),
+        // Only literal model actions. Never infer text from annotations or the prompt.
+        "text" | "type" => {
+            fields(c, &["text"])?;
+            let text = c["text"].as_str()?;
+            if !supervised_text(text) {
+                return None;
+            }
+            json!({"type":"text", "text":text})
+        }
         _ => json!({"type":"unsupported"}),
     })
 }
@@ -399,6 +410,23 @@ pub fn direct(c: &Value) -> Option<Value> {
 #[cfg(test)]
 mod contract {
     use super::*;
+    #[test]
+    fn literal_text_preserves_unicode_and_repetitions() {
+        for text in ["77", " 空 格 🐈 ", "  "] {
+            let expected = json!({"type":"text","text":text});
+            for ty in ["computer.type", "text", "computer.text"] {
+                let input = json!({"type":ty,"text":text});
+                assert_eq!(normalize(&input, kind(&input).unwrap()), expected);
+            }
+            assert_eq!(direct(&expected), Some(expected));
+        }
+        for bad in [json!({"type":"type","text":""}), json!({"type":"text","text":"a\nb"}),
+            json!({"type":"text","text":"a\u{2028}b"}), json!({"type":"text","text":"a\u{2029}b"}),
+            json!({"type":"text","text":"a","key":"a"}), json!({"type":"text","text":"🐈".repeat(1001)})] {
+            assert_eq!(normalize(&bad, kind(&bad).unwrap())["type"], "malformed");
+        }
+        assert!(direct(&json!({"type":"type","text":"77"})).is_none());
+    }
     #[test]
     fn canonical_input_equivalence() {
         for (mcp, sky) in [

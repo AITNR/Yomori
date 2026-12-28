@@ -30,7 +30,7 @@ internal static class UnifiedInputChecks
         var cap = agent.Expect("window_input_capabilities");
         agent.Reply(cap, true, cap.Text);
         var open = agent.Expect("input_open_v1");
-        Require(open.Button == "sky-desktop-r1");
+        Require(UnifiedInputSession.ReceiptCapability == "sky-receipt-v2" && open.Button == "sky-desktop-r2");
         agent.Reply(open, true, "unified_input_v1");
         Require(await opening);
         for (int i = 0; i < 5; i++) (await gate.ReadAsync(ct)).Dispose();
@@ -65,6 +65,29 @@ internal static class UnifiedInputChecks
         Require(UnifiedInputSession.ParseZero(new McpReplyFrame { Id = input.Id, Ok = true, Data = "sky_zero_v1:1:10" }, input.Id, 1) == 0);
         var bad = new McpReplyFrame { Id = input.Id, Ok = true, Data = "sky_zero_v1:1:1", DeliveryUncertain = true };
         Require(UnifiedInputSession.ParseZero(bad, input.Id, 1) == 0);
+        var known = sky.ExecuteAsync("[]", 3, "fixture", progress: new AgentWriteProgress(() => { }));
+        var third = agent.Expect("input_batch_v1");
+        agent.Reply(third, true, """{"serial":3,"statuses":["succeeded","interrupted","skipped"],"dispatched":1,"held":0,"ticks":20,"first_us":1,"elapsed_us":50100,"reason":1,"attempted":false}""");
+        var report = (await known).Report ?? throw new InvalidOperationException("missing partial receipt");
+        Require(report.MatchedPrefix([1,1,1]) == 1 && !report.Attempted && report.Reason == 1);
+        Require(report.MatchedPrefix([2,1,1]) == -1 && (report with { Held = 1 }).MatchedPrefix([1,1,1]) == -1);
+        Require((report with { Statuses = ["succeeded", "skipped", "succeeded"] }).MatchedPrefix([1,1,1]) == -1);
+        var unknown = sky.ExecuteAsync("[]", 1, "fixture", progress: new AgentWriteProgress(() => { }));
+        agent.Reply(agent.Expect("input_batch_v1"), true, """{"serial":4,"statuses":["interrupted"],"dispatched":0,"held":0,"ticks":21,"first_us":1,"elapsed_us":400,"reason":5,"attempted":true}""");
+        Require((await unknown).Report is { Reason: 5, Attempted: true });
+        var legacy = sky.ExecuteAsync("[]", 1, "fixture", progress: new AgentWriteProgress(() => { }));
+        agent.Reply(agent.Expect("input_batch_v1"), true, """{"serial":5,"statuses":["succeeded"],"dispatched":1,"held":0,"ticks":22,"first_us":1,"elapsed_us":100}""");
+        Require((await legacy).Error == "INPUT_UNKNOWN");
+        foreach (var stamp in new[] { "false", "-1", "401", "null" })
+        {
+            var checking = sky.ExecuteAsync("[]", 1, "fixture", progress: new AgentWriteProgress(() => { }));
+            var request = agent.Expect("input_batch_v1");
+            agent.Reply(request, true, $$"""{"serial":{{request.Delta}},"statuses":["interrupted"],"dispatched":0,"held":0,"ticks":23,"first_us":{{stamp}},"elapsed_us":400,"reason":4,"attempted":false}""");
+            var checkedReport = await checking;
+            Require(stamp == "null" ? checkedReport.Report is { FirstUs: null, Attempted: false } zero &&
+                zero.MatchedPrefix([1]) == 0 : checkedReport.Error == "INPUT_UNKNOWN");
+        }
+        Console.WriteLine("PASS Skydive v2 input receipts: prefix, cost, held, uncertain and legacy");
         var ending = sky.EndAsync();
         agent.Reply(agent.Expect("input_end_v1"), true, "released");
         Require(await ending);

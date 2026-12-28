@@ -30,14 +30,25 @@ internal static class SkyPendingMarker
 
     // Compare and retire the same object with exclusive read + DELETE access. Never
     // unlink by path after a delayed session query: that path may now be a new run.
-    internal static bool Retire(string path, string expected)
+    internal static bool Retire(string path, string expected) => Retire(path, expected, out _);
+    internal static bool Retire(string path, string expected, out int stage)
     {
+        stage = 1;
         if (!Valid(expected)) return false;
+        stage = 2;
         using var handle = CreateFileW(path, 0x80010000, 0, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
-        if (handle.IsInvalid || RandomAccess.GetLength(handle) != 96) return false;
+        if (handle.IsInvalid) return false;
+        stage = 3;
+        if (RandomAccess.GetLength(handle) != 96) return false;
+        stage = 4;
         Span<byte> bytes = stackalloc byte[96];
-        if (RandomAccess.Read(handle, bytes, 0) != bytes.Length || !bytes.SequenceEqual(Encoding.ASCII.GetBytes(expected))) return false;
+        if (RandomAccess.Read(handle, bytes, 0) != bytes.Length) return false;
+        stage = 5;
+        if (!bytes.SequenceEqual(Encoding.ASCII.GetBytes(expected))) return false;
+        stage = 6;
         byte delete = 1;
-        return SetFileInformationByHandle(handle, 4, ref delete, 1); // FileDispositionInfo
+        if (!SetFileInformationByHandle(handle, 4, ref delete, 1)) return false; // FileDispositionInfo
+        stage = 0;
+        return true;
     }
 }

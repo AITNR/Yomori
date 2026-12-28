@@ -335,8 +335,8 @@ impl InputState {
             if self.lease.is_some() { return Err("SKY_BUSY".into()); }
             let target = self.checked_target(frames, input, epoch, observed_epoch, busy)?;
             if matches!(call.text.as_str(), "sky_control_v3" | "unified_input_v1") {
-                let (drag,shift) = self.automation_modifiers(target, input.control_source.as_deref())?;
-                return frames.sky_pointer(target,drag,shift);
+                let (drag,modifiers) = self.automation_modifiers(target, input.control_source.as_deref())?;
+                return frames.sky_pointer(target,drag,modifiers);
             }
             return Ok(frames.sky_scene(target, false, false)?.0.into());
         }

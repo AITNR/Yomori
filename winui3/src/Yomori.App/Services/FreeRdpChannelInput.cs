@@ -62,9 +62,29 @@ internal sealed class FreeRdpChannelInput
         if (_probeMarker == null || !CompleteMarker(_probeMarker)) throw SkyReceipt.Invalid();
         _probeMarker = null;
     }
-    internal static bool CompleteMarker(string expected)
+    internal static bool CompleteMarker(string expected, string? correlation = null)
     {
-        lock (MarkerGate) return SkyPendingMarker.Retire(Marker, expected) && !HasPending;
+        lock (MarkerGate)
+        {
+            int stage = 0;
+            try
+            {
+                if (SkyPendingMarker.Retire(Marker, expected, out stage))
+                {
+                    if (!HasPending) return true;
+                    stage = 7;
+                }
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                FailureLog.Write("sky.marker-io", correlation: correlation, code: stage,
+                    localOnly: true, level: FailureLog.Level.Warning);
+                return false;
+            }
+            FailureLog.Write("sky.marker-retire", correlation: correlation, code: stage,
+                localOnly: true, level: FailureLog.Level.Warning);
+            return false;
+        }
     }
     internal static string Reserve(int windowsSession)
     {

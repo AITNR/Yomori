@@ -339,6 +339,12 @@ internal static class SkydiveChecks
                     {
                         var actions = batch.Actions();
                         Require(actions.Length > 0 && resolver.Stable && pointer.Contains(0, 0));
+                        if (batch.Number == 4)
+                        {
+                            Require(actions.Length == 1 && SkyCommandGroup.NeedsPointer(actions[0]) == (actions[0].Kind == "click"));
+                            if (actions[0].Kind == "text") Require(actions[0].Body["text"]!.GetValue<string>() == "77");
+                        }
+                        if (batch.Number == 5) Require(actions.Length == 2 && !actions.Any(SkyCommandGroup.NeedsPointer));
                         sent.AddRange(actions.Select(x => x.Kind));
                         batch.Succeed(now, unix, actions.Length);
                         continue;
@@ -351,7 +357,21 @@ internal static class SkydiveChecks
             try { batch.TakeReceipt(); throw new InvalidOperationException("Repeated group receipt"); }
             catch (CodexFailure e) when (e.Issue == CodexIssue.Protocol) { Require(batch.Complete); }
         }
-        Require(sent.SequenceEqual(new[] { "move", "click" }) && notes.SequenceEqual(new[] { "note", "review", "" }));
+        Require(sent.SequenceEqual(new[] { "move", "click", "click", "text", "key", "key" }) && notes.SequenceEqual(new[] { "note", "review", "" }));
+        var mixed = new SkyCommandGroup(7, 7, [new("k", new JsonObject { ["type"] = "key" }, 1),
+            new("c", new JsonObject { ["type"] = "click" }, 2)]);
+        Require(mixed.Actions().Length == 1 && !mixed.Actions().Any(SkyCommandGroup.NeedsPointer));
+        mixed.Succeed(1, 1691011200000L);
+        Require(mixed.Actions().Length == 1 && mixed.Actions().All(SkyCommandGroup.NeedsPointer));
+        var partial = new SkyCommandGroup(6, 6, [new("a", new JsonObject { ["type"] = "key" }, 1),
+            new("b", new JsonObject { ["type"] = "key" }, 2), new("c", new JsonObject { ["type"] = "text" }, 3)]);
+        partial.Interrupt(1, 1691011200000L);
+        Require(partial.Interrupted && partial.Complete && partial.Finish);
+        using var interrupted = JsonDocument.Parse(partial.TakeReceipt());
+        var statuses = interrupted.RootElement.GetProperty("results").EnumerateArray().ToArray();
+        Require(statuses.Select(x => x.GetProperty("s").GetString()).SequenceEqual(new[] { "succeeded", "interrupted", "skipped" }) &&
+            statuses[0].GetProperty("t").GetInt64() == 3900000000000L && statuses[1].GetProperty("t").GetInt64() == 0);
+        Console.WriteLine("PASS Skydive literal typing: click boundary, repeated keys and interrupted suffix");
         Console.WriteLine("PASS Skydive grouped pipeline: notes, ordered input, skipped suffix, next group, once-only results");
     }
 
@@ -658,10 +678,10 @@ internal static class SkydiveChecks
         try
         {
             File.WriteAllText(path, replacement);
-            Require(!SkyPendingMarker.Retire(path, old) && File.ReadAllText(path) == replacement);
+            Require(!SkyPendingMarker.Retire(path, old, out int stage) && stage == 5 && File.ReadAllText(path) == replacement);
             using (var busy = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
-                Require(!SkyPendingMarker.Retire(path, replacement));
-            Require(SkyPendingMarker.Retire(path, replacement) && !File.Exists(path));
+                Require(!SkyPendingMarker.Retire(path, replacement, out stage) && stage == 2);
+            Require(SkyPendingMarker.Retire(path, replacement, out stage) && stage == 0 && !File.Exists(path));
         }
         finally { File.Delete(path); }
         Console.WriteLine("PASS Skydive pending recovery: original gone, disconnected, incomplete WTS, exclusive matching file");

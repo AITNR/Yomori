@@ -112,7 +112,7 @@
           "command_id": "test-2-1",
           "command": {
             "type": "computer.type",
-            "text": "never-forward"
+            "text": "invalid\ntext"
           }
         },
         {
@@ -142,7 +142,7 @@
           "id": "test-2-1",
           "at": 100,
           "cmd": {
-            "type": "restricted"
+            "type": "malformed"
           }
         },
         {
@@ -275,6 +275,146 @@
         },
         {
           "id": "test-3-3",
+          "s": "succeeded",
+          "t": 3900000000000
+        }
+      ]
+    }
+  },
+  {
+    "event": {
+      "type": "computer.commands",
+      "batch_seq": 4,
+      "updates": [
+        {
+          "op": "ready",
+          "command_id": "test-4-0",
+          "command": {
+            "type": "computer.click",
+            "x": 10,
+            "y": 20
+          }
+        },
+        {
+          "op": "ready",
+          "command_id": "test-4-1",
+          "command": {
+            "type": "computer.type",
+            "text": "77"
+          }
+        }
+      ]
+    },
+    "packet": {
+      "v": 1,
+      "group": 4,
+      "seq": 4,
+      "items": [
+        {
+          "id": "test-4-0",
+          "at": 100,
+          "cmd": {
+            "type": "click",
+            "x": 10,
+            "y": 20,
+            "count": 1,
+            "button": "left",
+            "ms": 35,
+            "modifiers": []
+          }
+        },
+        {
+          "id": "test-4-1",
+          "at": 100,
+          "cmd": {
+            "type": "text",
+            "text": "77"
+          }
+        }
+      ]
+    },
+    "reply": {
+      "v": 1,
+      "group": 4,
+      "seq": 4,
+      "results": [
+        {
+          "id": "test-4-0",
+          "s": "succeeded",
+          "t": 3900000000000
+        },
+        {
+          "id": "test-4-1",
+          "s": "succeeded",
+          "t": 3900000000000
+        }
+      ]
+    }
+  },
+  {
+    "event": {
+      "type": "computer.commands",
+      "batch_seq": 5,
+      "updates": [
+        {
+          "op": "ready",
+          "command_id": "test-5-0",
+          "command": {
+            "type": "computer.key",
+            "key": "7"
+          }
+        },
+        {
+          "op": "ready",
+          "command_id": "test-5-1",
+          "command": {
+            "type": "computer.key",
+            "key": "7"
+          }
+        }
+      ]
+    },
+    "packet": {
+      "v": 1,
+      "group": 5,
+      "seq": 5,
+      "items": [
+        {
+          "id": "test-5-0",
+          "at": 100,
+          "cmd": {
+            "type": "key",
+            "keys": [
+              "7"
+            ],
+            "ms": 50
+          }
+        },
+        {
+          "id": "test-5-1",
+          "at": 100,
+          "cmd": {
+            "type": "key",
+            "keys": [
+              "7"
+            ],
+            "ms": 50
+          }
+        }
+      ]
+    },
+    "reply": {
+      "v": 1,
+      "group": 5,
+      "seq": 5,
+      "results": [
+        {
+          "id": "test-5-0",
+          "s": "succeeded",
+          "t": 3900000000000
+        },
+        {
+          "id": "test-5-1",
           "s": "succeeded",
           "t": 3900000000000
         }

@@ -789,12 +789,19 @@ internal static class SkydiveLive
                                             check();
                                             refusals = 0;
                                             drive.Control.StepReleased?.Invoke(executor.Confirmed);
-                                            batchesCompleted++;
-                                            stepsConfirmed += span;
-                                            drive.Control.ShowProgress("已投递·待核对");
-                                            if (console && executor.Confirmed >= BoundControlExecutor.Limit) drive.Control.BeginClosing();
-                                            batch.Succeed(Environment.TickCount64, UnixNow(), span, executor.Confirmed >= BoundControlExecutor.Limit);
-                                            status($"本轮已投递 {executor.Confirmed} 次操作，应用效果待核对。");
+                                            if (span > 0) { batchesCompleted++; stepsConfirmed += span; }
+                                            if (batch.Interrupted)
+                                            {
+                                                if (console) drive.Control.BeginClosing();
+                                                drive.Control.Hint($"本组已完成 {span} 项，后续操作已中止，不自动重发。", false);
+                                            }
+                                            else
+                                            {
+                                                drive.Control.ShowProgress("已投递·待核对");
+                                                if (console && executor.Confirmed >= BoundControlExecutor.Limit) drive.Control.BeginClosing();
+                                                batch.Succeed(Environment.TickCount64, UnixNow(), span, executor.Confirmed >= BoundControlExecutor.Limit);
+                                                status($"本轮已投递 {executor.Confirmed} 次操作，应用效果待核对。");
+                                            }
                                         }
                                     }
                                 }
@@ -822,6 +829,13 @@ internal static class SkydiveLive
                                 }
                                 catch (CodexFailure error)
                                 {
+                                    if (batch.Interrupted && error.Issue == CodexIssue.InputUnconfirmed &&
+                                        !token.IsCancellationRequested)
+                                    {
+                                        // The agent confirmed the prefix, not the effect of the last row.
+                                        // One result only; a missing ACK is never a reason to resend input.
+                                        await Commit('K', batch.TakeReceipt(), 'B');
+                                    }
                                     FailureLog.Write("sky.bound-command-denied", code: (int)(error.Issue ?? CodexIssue.Interrupted),
                                         level: FailureLog.Level.Warning, localOnly: true);
                                     throw;
@@ -875,6 +889,7 @@ internal static class SkydiveLive
                                     else
                                     {
                                         await FinishPeer();
+                                        if (batch.Interrupted) throw new CodexFailure("任务中断，已执行的部分不会重放。", CodexIssue.Interrupted);
                                         status(drive.Bound != null ? $"本轮结束，已收到 {drive.Confirmed} 步释放与后续帧回执，任务效果请人工核对。" :
                                             drive.Confirmed == 5 ? "测试窗已核实 5 步、9 个事件，按住 0。" :
                                             $"服务已结束本轮。测试窗实际核实 {drive.Confirmed} 步。");
