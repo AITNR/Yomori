@@ -1079,6 +1079,42 @@ class ChannelLifecycleChecks(unittest.TestCase):
                      "if (!_sessions.Contains(session) || session.CommandId != commandId) return;",
                      "session.ApplyLiveLogs(", "session.Tick(", "ApplyChannelTick(")
 
+    def test_post_transport_fault_fixture_injects_and_observes_actual_callbacks(self):
+        fixture = (APP.parents[1] / "tests/Yomori.LogChecks/AgentSessionGatewayFaultOrderingChecks.cs").read_text(encoding="utf-8-sig")
+        configure = block(fixture, "private static async Task CheckConfigureTasksFailureAfterTransportAsync(")
+        reset = block(fixture, "private static async Task CheckResetStatusFailureAfterTransportAsync(")
+        for scenario in (configure, reset):
+            callback = block(scenario, "gatewaySent = gateway.WriteCommand(nextCommand, () =>")
+            self.ordered(callback, "callbackCount++;", "callbackObservedPreviousStatus =", "confirm();")
+            self.assertEqual(scenario.count("callbackCount++;"), 1)
+            self.assertEqual(scenario.count("gateway.WriteCommand(nextCommand,"), 1)
+            self.assertIn("Assert(!gatewaySent && !sessionSent && transportWritten,", scenario)
+            self.assertIn("await ReadCommandAsync(reader, nextId, nextTask.DisplayName, token);", scenario)
+        self.assertIn("callbackObservedCapturedMarker = capturedSources.Count == 1;",
+                      block(reset, "gatewaySent = gateway.WriteCommand(nextCommand, () =>"))
+        fault = block(block(fixture, "class OneShotResetFaultAdapter"), "public void Reset()")
+        self.ordered(fault, "Interlocked.Increment(ref _resetCalls) == 1",
+                     "_taskPipelines.TryGetValue(_sentinelKey, out var sentinel)",
+                     "_taskPipelines.Remove(_sentinelKey)", "RemovedSentinelOnFirstReset = true;",
+                     "_taskPipelines.Add(_sentinelKey, sentinel);", "ReinsertedSentinelOnFirstReset = true;")
+        self.assertIn("resetFault.ReinsertedSentinelOnFirstReset && !taskPipelines.ContainsKey(sentinelKey)", reset)
+        self.assertIn("taskPipelines.Remove(sentinelKey);", block(reset, "finally"))
+        self.assertIn("ReferenceEquals(retainedPipeline.Pipeline, faultPipeline)", reset)
+        self.assertIn("!taskPipelines.ContainsKey(nextTask.DisplayName)", reset)
+        self.assertIn("!previous.ResetStatusIfOwned(previousId)", reset)
+        self.assertIn("current.ResetStatusIfOwned(nextId)", reset)
+
+        write = block(source("AgentSessionGateway"), "bool WriteCommandCore(")
+        self.ordered(write, "_server.SendCommand(frame, out error, generation)", "onTransportWritten?.Invoke();",
+                     "ResetStatus(command.Id);", "_logProjector.ConfigureTasks(",
+                     "catch (Exception sendError)", "return false;")
+        self.assertEqual(write.count("_server.SendCommand("), 1)
+        projector = block(source("AgentLogProjector"), "internal void Reset()")
+        self.ordered(projector, "_capturedSources.Clear();", "foreach (var entry in _taskPipelines.Values) entry.Pipeline.Reset();")
+        pipeline = block(source("ExternalLogPipeline"), "internal void Reset()")
+        self.assertIn("try { _adapter?.Reset(); }", pipeline)
+        self.assertIn("catch (Exception error)", pipeline)
+
     def test_old_command_cannot_release_the_current_log_model(self):
         finish = block(source("RdpChannelSession"), "void MarkCompletionReported()")
         self.ordered(finish, "if (_completionReported) return;", "_completionReported = true;",

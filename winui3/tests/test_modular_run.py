@@ -920,7 +920,10 @@ class RunCoordinatorChecks(unittest.TestCase):
         self.assertIn("ReferenceEquals(batch, _runBatch) && batch.IsPending(session)", after_observation)
         self.assertIn("!session.StopBeforeCommand && !session.CompletionReported", after_observation)
         self.assertIn("CalendarSessionOwnedBy(session, calendar, batch.Id)", after_observation)
-        self.assertIn("gateway.WriteCommand(command, onTransportWritten), TransportStillOwned)", after_observation)
+        self.assertIn("gateway.WriteCommand(command, onTransportWritten), out transportWritten, TransportStillOwned)", after_observation)
+        self.assertIn("if (!RunHostActions.ShouldAwaitCommandReceipt(sent, transportWritten))", after_observation)
+        self.assertIn("internal static bool ShouldAwaitCommandReceipt(bool sent, bool transportWritten) => sent || transportWritten;",
+                      source(APP / "Services/RunHostActions.cs"))
         gateway = source(APP / "Services/RdpChannelSession.cs")
         self.assertIn("lock (ownership.SyncRoot)", gateway)
         self.assertIn("if (stillOwned is not null && !stillOwned()) return false;", gateway)
@@ -1090,7 +1093,11 @@ class RunCoordinatorChecks(unittest.TestCase):
                 "!stopped && delays == 0",
                 "!timeout && delays == 2",
                 "RunHostActions.AttemptCommandWrite(() => { writes++; return true; }, receipts.Add) && "
-                "writes == 3 && receipts.SequenceEqual(new bool?[] { false, null })"),
+                "writes == 3 && receipts.SequenceEqual(new bool?[] { false, null })",
+                "!postTransportSent && transportWritten && postTransportReceipts.SequenceEqual(new bool?[] { false }) && "
+                "RunHostActions.ShouldAwaitCommandReceipt(postTransportSent, transportWritten)",
+                "!RunHostActions.ShouldAwaitCommandReceipt(false, false) && "
+                "RunHostActions.ShouldAwaitCommandReceipt(true, false) && RunHostActions.ShouldAwaitCommandReceipt(true, true)"),
             "CheckRegistrationAndOwnership": (
                 "ReferenceEquals(unbound, coordinator.GetSnapshot(batch.Id)) && Slot(observer, batch, session).FactCount == 0",
                 "batch.TryFinalize() && !batch.TryFinalize() && coordinator.CompletionCount(batch.Id) == 3",

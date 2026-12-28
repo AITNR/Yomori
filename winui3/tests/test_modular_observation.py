@@ -104,14 +104,22 @@ class ModularObservationWiring(unittest.TestCase):
         self.assertIn("() => session.TryWriteCommand(command.Id, onTransportWritten =>", write)
         self.assertIn("((AgentSessionGateway)gateway).WriteConditionalCommand("
                       "command, dispatchGeneration, onTransportWritten)", write)
-        self.assertIn("gateway.WriteCommand(command, onTransportWritten)", write)
+        self.assertIn("gateway.WriteCommand(command, onTransportWritten), out transportWritten, TransportStillOwned)", write)
         self.assertEqual(write.count("DispatchFactKind.WriteFailed"), 1)
         self.assertIn("receipt => ObserveDispatchFact(session, DispatchFactKind.WriteFailed, "
-                      'mayHaveBeenWritten: true, failureStage: receipt is null ? "gateway-write-exception" : "gateway-write", '
-                      "commandId: command.Id)); if (sent is false)", write)
+                      'mayHaveBeenWritten: true, failureStage: transportWritten ? "gateway-post-transport-setup" : '
+                      'receipt is null ? "gateway-write-exception" : "gateway-write", '
+                      "commandId: command.Id)); if (!RunHostActions.ShouldAwaitCommandReceipt(sent, transportWritten))", write)
         self.assertNotIn("catch", write)
-        self.assertEqual(write.count("FailureLog.Write("), 1)
-        self.assertIn('FailureLog.Write("dispatch.gateway-write-failed", correlation: commandId)', write)
+        self.assertEqual(write.count("FailureLog.Write("), 2)
+        unsent = write[write.index("if (!RunHostActions.ShouldAwaitCommandReceipt(sent, transportWritten))"):write.index("if (!sent)")]
+        confirmed = write[write.index("if (!sent)"):]
+        self.assertIn('FailureLog.Write("dispatch.gateway-write-failed", correlation: commandId)', unsent)
+        self.assertIn("calendar.SendFailed = true; calendar.MayHaveSent = false;", unsent)
+        self.assertIn('FailureLog.Write("dispatch.gateway-post-transport-setup-failed", correlation: commandId,', confirmed)
+        self.assertNotIn("FinishStartupOnUiAsync", confirmed)
+        self.assertNotIn("calendar.MayHaveSent = false", confirmed)
+        self.assertNotIn("return;", confirmed)
         self.assertEqual(self.launch.count('"dispatch.channel-start-exception", error, commandId)'), 1)
 
     def test_command_is_not_bound_by_begin_before_write(self):
@@ -138,7 +146,7 @@ class ModularObservationWiring(unittest.TestCase):
         self.assertLess(callback, reset)
         self.assertLess(reset, configure)
         self.assertLess(configure, keywords)
-        self.assertIn("if (sent) { onTransportWritten?.Invoke(); ResetStatus(command.Id);", write)
+        self.assertIn("if (sent) { _logSetupDegraded = true; onTransportWritten?.Invoke(); ResetStatus(command.Id);", write)
         self.assertIn("catch (Exception sendError)", write)
         self.assertIn('FailureLog.Write("agent-gateway.send-command", sendError, command.Id, _port);', write)
         self.assertIn("return false;", write)

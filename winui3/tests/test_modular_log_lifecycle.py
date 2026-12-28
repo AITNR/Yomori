@@ -390,6 +390,37 @@ class LogLifecycleChecks(unittest.TestCase):
         self.assertIn("EnableModelLogErrorScreenshot = command.EnableModelLogErrorScreenshot", command)
         self.assertIn("captureModelErrors: captureModelErrors", member("ExternalLogTail", "ExternalLogTail"))
 
+    def test_gateway_confirmed_setup_failure_is_archive_only_until_new_setup_succeeds(self):
+        command = member("AgentSessionGateway", "WriteCommandCore")
+        self.assert_ordered(command, "sent = _server.SendCommand(", "if (sent)",
+                            "_logSetupDegraded = true;", "onTransportWritten?.Invoke();",
+                            "ResetStatus(command.Id);", "_logProjector.ConfigureTasks(",
+                            "_logProjector.SetKeywords(", "_analyzeLogs = command.Tasks.Any(",
+                            "_logSetupDegraded = false;")
+        self.assertEqual(source("AgentSessionGateway").count("_logSetupDegraded = false;"), 1)
+        incoming = member("AgentSessionGateway", "HandleIncomingFrame")
+        self.assert_ordered(incoming, "log.Seq <= _rawLogSeq", "_rawLogSeq = log.Seq;",
+                            "if (_logSetupDegraded) { EnqueueProjected(ArchiveOnlyAfterSetupFailure(log)); break; }",
+                            "TryRequestRuleErrorCaptureLocked(log);", "TaskLogModel.Acquire()",
+                            "ProjectIncomingLog(log)")
+        tick = member("AgentSessionGateway", "TryReadLiveLogs")
+        self.assert_ordered(tick, "if (!_logSetupDegraded && _logProjector is not null",
+                            "_logProjector.Tick(", "if (!_server.IsOnline) ReleaseLogModel(_logProjector);")
+        archived = member("AgentSessionGateway", "ArchiveOnlyAfterSetupFailure")
+        for token in ("Id = frame.Id", "TaskName = frame.TaskName", "Level = frame.Level",
+                      "ArchiveMessage = frame.Message", "Message = string.Empty",
+                      "Kind = string.Empty", "Compact = false", "IsAbnormal = false",
+                      "AnalysisErrors = Array.Empty<AnalyzedTaskError>()", "AnalysisComplete = false",
+                      "AnalysisModelIdentity = string.Empty", "AnalysisModelGeneration = 0",
+                      "CaptureTail = 0", "RawCaptureId = string.Empty", "CaptureConnectionGeneration = null"):
+            self.assertIn(token, archived)
+        self.assertNotIn("EndRawLogArchive", archived)
+        fixture = (Path(__file__).resolve().parent / "Yomori.LogChecks/AgentSessionGatewayFaultOrderingChecks.cs").read_text(encoding="utf-8-sig")
+        self.assertEqual(fixture.count("await VerifyDegradedLogAsync("), 2)
+        self.assertEqual(fixture.count("await VerifyRecoveredLogAsync("), 2)
+        self.assertIn("resetFault.ProjectCalls == 0", fixture)
+        self.assertIn("observed.RawCaptureId == capture!.CaptureId", fixture)
+
     def test_model_capture_entry_is_disabled_and_rule_findings_survive_model_misses(self):
         gateway = source("AgentSessionGateway")
         self.assertNotIn("_lastModelCaptureSeq", gateway)

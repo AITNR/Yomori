@@ -57,6 +57,9 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     /// </summary>
     private readonly AgentLogProjector? _logProjector;
     private bool _analyzeLogs;
+    // Only a fully configured, transport-confirmed command may reuse the stateful projector.
+    // Until setup succeeds its log rows are retained for archive only; ACK/status remain live.
+    private bool _logSetupDegraded;
 
     private readonly Task _pumpTask;
     private readonly Action<StatsFrame>? _statsSink;
@@ -177,6 +180,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                 sent = _server.SendCommand(frame, out error, generation);
                 if (sent)
                 {
+                    _logSetupDegraded = true;
                     onTransportWritten?.Invoke();
                     ResetStatus(command.Id);
                     _captureModelErrors = command.EnableModelLogErrorScreenshot;
@@ -187,6 +191,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                             .Where(keyword => !string.IsNullOrWhiteSpace(keyword)).ToArray());
                         _analyzeLogs = command.Tasks.Any(task => task.Enabled && task.ExternalLogActive);
                     }
+                    _logSetupDegraded = false;
                 }
             }
         }
@@ -308,7 +313,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             // 心跳 / 日志中断（缺口 #6）：这条 1 Hz 的读路径是唯一稳定的节拍源 ——
             // 代理侧不会知道主控面板上已经多久没刷新了，只有这里能补。
             // 必须在取快照**之前**入队，否则这一拍补出来的行要等下一拍才显示。
-            if (_logProjector is not null && Volatile.Read(ref _disposed) == 0)
+            if (!_logSetupDegraded && _logProjector is not null && Volatile.Read(ref _disposed) == 0)
             {
                 LogFrame? template = null;
                 foreach (var queued in _logs)
@@ -330,7 +335,10 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                         FailureLog.Write("catch-route.delegated.agent-session-gateway.try-read-live-logs.5a1223b1", handledRoute: true);
                     _tickFailure.Report(error, _currentId);
                 }
-                // The remote run may continue during a disconnect. Resume only when new logs arrive.
+            }
+            // The remote run may continue during a disconnect. Release usage even if setup failed.
+            if (_logProjector is not null && Volatile.Read(ref _disposed) == 0)
+            {
                 if (!_server.IsOnline) ReleaseLogModel(_logProjector);
             }
 
@@ -476,6 +484,11 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                     case LogFrame log:
                         if (!string.Equals(log.Id, _currentId, StringComparison.Ordinal) || log.Seq <= _rawLogSeq) break;
                         _rawLogSeq = log.Seq;
+                        if (_logSetupDegraded)
+                        {
+                            EnqueueProjected(ArchiveOnlyAfterSetupFailure(log));
+                            break;
+                        }
                         TryRequestRuleErrorCaptureLocked(log);
                         if (_analyzeLogs && _logProjector is { ModelUsage: null } projector)
                         {
@@ -544,6 +557,19 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             catch (Exception error) { FailureLog.Write("agent-gateway.end-log-diagnostics", error, _server.ChannelId, _port); }
         }
         _cts.Dispose();
+    }
+
+    private static LogFrame ArchiveOnlyAfterSetupFailure(LogFrame frame)
+    {
+        return new LogFrame
+        {
+            Id = frame.Id, Seq = frame.Seq, Time = frame.Time, TaskName = frame.TaskName,
+            Level = frame.Level, ArchiveMessage = frame.Message, Message = string.Empty,
+            Kind = string.Empty, Compact = false, IsAbnormal = false,
+            AnalysisErrors = Array.Empty<AnalyzedTaskError>(), AnalysisComplete = false,
+            AnalysisModelIdentity = string.Empty, AnalysisModelGeneration = 0,
+            CaptureTail = 0, RawCaptureId = string.Empty, CaptureConnectionGeneration = null,
+        };
     }
 
     private IReadOnlyList<LogFrame> ProjectIncomingLog(LogFrame frame)

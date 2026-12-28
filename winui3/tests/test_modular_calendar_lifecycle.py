@@ -1349,7 +1349,7 @@ class CalendarLifecycleTests(unittest.TestCase):
                     "(calendarGeneration ?? stallGeneration) is { } dispatchGeneration",
                     "WriteConditionalCommand(command, dispatchGeneration, onTransportWritten)",
                     "receipt => ObserveDispatchFact(session, DispatchFactKind.WriteFailed",
-                    "if (sent is false) { await RunOnUiThreadAsync(() => { "
+                    "if (!RunHostActions.ShouldAwaitCommandReceipt(sent, transportWritten)) { await RunOnUiThreadAsync(() => { "
                     "if (calendar is not null && _runBatch.IsPending(session) && "
                     "CalendarSessionOwnedBy(session, calendar, _runBatch.Id) && "
                     "string.Equals(calendar.CommandId, commandId, StringComparison.Ordinal)) { "
@@ -1554,7 +1554,7 @@ class CalendarLifecycleTests(unittest.TestCase):
 
     def test_post_send_ack_and_calendar_updates_require_ownership(self):
         core = flow(self.host, "RunChannelCoreAsync",
-                    "if (sent is false) { await RunOnUiThreadAsync(() => { "
+                    "if (!RunHostActions.ShouldAwaitCommandReceipt(sent, transportWritten)) { await RunOnUiThreadAsync(() => { "
                     "if (calendar is not null && _runBatch.IsPending(session) && "
                     "CalendarSessionOwnedBy(session, calendar, _runBatch.Id) && "
                     "string.Equals(calendar.CommandId, commandId, StringComparison.Ordinal)) { "

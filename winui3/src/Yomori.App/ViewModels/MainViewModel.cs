@@ -8797,6 +8797,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             if (calendar is not null) calendar.MayHaveSent = true; // exception/unknown result: do not resend
             // null 表示网关未正常返回。只观察一次写入失败，原异常交给 RunChannelAsync 记录。
             var blockedAtTransport = false;
+            var transportWritten = false;
             bool TransportStillOwned()
             {
                 var owned = ReferenceEquals(batch, _runBatch) && batch.IsPending(session) &&
@@ -8810,10 +8811,11 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
                 () => session.TryWriteCommand(command.Id, onTransportWritten =>
                     (calendarGeneration ?? stallGeneration) is { } dispatchGeneration
                         ? ((AgentSessionGateway)gateway).WriteConditionalCommand(command, dispatchGeneration, onTransportWritten)
-                        : gateway.WriteCommand(command, onTransportWritten), TransportStillOwned),
+                        : gateway.WriteCommand(command, onTransportWritten), out transportWritten, TransportStillOwned),
                 receipt => ObserveDispatchFact(session, DispatchFactKind.WriteFailed, mayHaveBeenWritten: true,
-                    failureStage: receipt is null ? "gateway-write-exception" : "gateway-write", commandId: command.Id));
-            if (sent is false)
+                    failureStage: transportWritten ? "gateway-post-transport-setup" :
+                        receipt is null ? "gateway-write-exception" : "gateway-write", commandId: command.Id));
+            if (!RunHostActions.ShouldAwaitCommandReceipt(sent, transportWritten))
             {
                 await RunOnUiThreadAsync(() =>
                 {
@@ -8842,6 +8844,14 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
                 // 这条通道不再等结果：标记收尾，让整轮计数能正常归零
                 await FinishStartupOnUiAsync(session, "指令下发失败", commandId, commandId: commandId);
                 return;
+            }
+
+            if (!sent)
+            {
+                // 传输已有真实确认，但本地主控准备失败。不得按未发结算或重发相同任务。
+                FailureLog.Write("dispatch.gateway-post-transport-setup-failed", correlation: commandId,
+                    level: FailureLog.Level.Warning, localOnly: true);
+                AppendLog($"[通道：{tag}] 指令已写出，但主控准备阶段失败（诊断编号 {commandId}）。继续等待代理回执与状态，不重发。");
             }
 
             // 等代理回 ack：明确拒收要停止本条派发，缺能力、超时和读取错误只记为未知，
@@ -8916,7 +8926,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         }
         if (policy != ChannelLaunchPolicy.Normal)
         {
-            session.SetStatusText("指令已送达，等待任务进度…");
+            session.SetStatusText("指令已写出，等待代理回执或任务进度…");
             MirrorSessionIfActive(session);
             AppendChannelLog(session, "编排指令已送出，等待本轮回执或任务进度；不再新建画面连接。");
             return;

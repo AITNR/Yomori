@@ -908,6 +908,23 @@ internal static class RunCoordinatorChecks
         Check(RunHostActions.AttemptCommandWrite(() => { writes++; return true; }, receipts.Add) &&
             writes == 3 && receipts.SequenceEqual(new bool?[] { false, null }),
             "Each host write occurs exactly once; unknown failure stays unknown and success does not report failure.");
+
+        var postTransportSession = Session("post-transport");
+        var postTransportReceipts = new List<bool?>();
+        var transportWritten = false;
+        var postTransportSent = RunHostActions.AttemptCommandWrite(() =>
+            postTransportSession.TryWriteCommand("post-transport-command", confirm =>
+            {
+                confirm();
+                return false; // The transport confirmed, then local gateway setup failed.
+            }, out transportWritten), postTransportReceipts.Add);
+        Check(!postTransportSent && transportWritten && postTransportReceipts.SequenceEqual(new bool?[] { false }) &&
+            RunHostActions.ShouldAwaitCommandReceipt(postTransportSent, transportWritten),
+            "A confirmed transport remains observable after a false local gateway result.");
+        Check(!RunHostActions.ShouldAwaitCommandReceipt(false, false) &&
+            RunHostActions.ShouldAwaitCommandReceipt(true, false) && RunHostActions.ShouldAwaitCommandReceipt(true, true),
+            "Only a failure with no transport confirmation can follow the unsent path.");
+        postTransportSession.ReleaseGatewayOwnership("post-transport-command");
     }
 
     private static void CheckRegistrationAndOwnership()

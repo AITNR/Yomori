@@ -39,6 +39,10 @@ internal static class RunHostActions
         }
     }
 
+    // A transport-confirmed write remains a live command even if subsequent local setup failed.
+    // Such a receipt must be observed, never classified as an unsent command and reissued.
+    internal static bool ShouldAwaitCommandReceipt(bool sent, bool transportWritten) => sent || transportWritten;
+
     internal static async Task<bool> WaitForAgentOnlineAsync(string tag, int seconds,
         Func<bool> isOnline, Func<bool> stopBeforeCommand, Func<bool>? stillCurrent, Action<string> log,
         Func<DateTimeOffset>? clock = null, Func<int, Task>? delay = null)

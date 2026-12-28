@@ -43,7 +43,7 @@ internal static class AgentSessionGatewayFaultOrderingChecks
         var previousTask = MakeTask("configure-old-task", temp.Path);
         var nextTask = MakeTask("configure-new-task", temp.Path);
         var previousCommand = new RdpCommand { Id = previousId, Tasks = [previousTask] };
-        var nextCommand = new RdpCommand { Id = nextId, Tasks = [nextTask] };
+        var nextCommand = new RdpCommand { Id = nextId, Tasks = [nextTask], EnableModelLogErrorScreenshot = true };
 
         Assert(previous.TryWriteCommand(previousId, confirm => gateway.WriteCommand(previousCommand, confirm)),
             "the previous gateway owner must send its command before replacement");
@@ -74,10 +74,13 @@ internal static class AgentSessionGatewayFaultOrderingChecks
             LaunchPresetStore.Activate(new LaunchPresetLibrary { Projects = null! });
             sessionSent = current.TryWriteCommand(nextId, confirm =>
             {
-                callbackCount++;
-                callbackObservedPreviousStatus = gateway.TryReadStatus() is
-                    { CommandId: previousId, Phase: "running" };
-                gatewaySent = gateway.WriteCommand(nextCommand, confirm);
+                gatewaySent = gateway.WriteCommand(nextCommand, () =>
+                {
+                    callbackCount++;
+                    callbackObservedPreviousStatus = gateway.TryReadStatus() is
+                        { CommandId: previousId, Phase: "running" };
+                    confirm();
+                });
                 return gatewaySent;
             }, out transportWritten);
         }
@@ -148,9 +151,11 @@ internal static class AgentSessionGatewayFaultOrderingChecks
         Assert(gateway.TryReadAck(nextId) is { Ok: true } && gateway.TryReadAck(previousId) is null,
             "the replacement command keeps its own ACK state");
 
+        await VerifyDegradedLogAsync(gateway, reader, writer, nextId, nextTask.DisplayName, token);
         Assert(current.ResetStatusIfOwned(nextId),
             "the replacement owner must retain reset ownership after the old reset and release attempts");
         current.ReleaseGatewayOwnership(nextId);
+        await VerifyRecoveredLogAsync(current, gateway, reader, writer, "a50100000003", nextTask, token);
     }
 
     private static async Task CheckResetStatusFailureAfterTransportAsync(string baseDir)
@@ -178,7 +183,7 @@ internal static class AgentSessionGatewayFaultOrderingChecks
         var previousTask = MakeTask("reset-old-task", temp.Path);
         var nextTask = MakeTask("reset-new-task", temp.Path);
         var previousCommand = new RdpCommand { Id = previousId, Tasks = [previousTask] };
-        var nextCommand = new RdpCommand { Id = nextId, Tasks = [nextTask] };
+        var nextCommand = new RdpCommand { Id = nextId, Tasks = [nextTask], EnableModelLogErrorScreenshot = true };
 
         Assert(previous.TryWriteCommand(previousId, confirm => gateway.WriteCommand(previousCommand, confirm)),
             "the previous gateway owner must send its command before the reset failure");
@@ -233,11 +238,14 @@ internal static class AgentSessionGatewayFaultOrderingChecks
         {
             sessionSent = current.TryWriteCommand(nextId, confirm =>
             {
-                callbackCount++;
-                callbackObservedPreviousStatus = gateway.TryReadStatus() is
-                    { CommandId: previousId, Phase: "running" };
-                callbackObservedCapturedMarker = capturedSources.Count == 1;
-                gatewaySent = gateway.WriteCommand(nextCommand, confirm);
+                gatewaySent = gateway.WriteCommand(nextCommand, () =>
+                {
+                    callbackCount++;
+                    callbackObservedPreviousStatus = gateway.TryReadStatus() is
+                        { CommandId: previousId, Phase: "running" };
+                    callbackObservedCapturedMarker = capturedSources.Count == 1;
+                    confirm();
+                });
                 return gatewaySent;
             }, out transportWritten);
         }
@@ -251,7 +259,7 @@ internal static class AgentSessionGatewayFaultOrderingChecks
         Assert(!gatewaySent && !sessionSent && transportWritten,
             "a ResetStatus exception after transport confirmation must return false and report transportWritten");
         Assert(resetFault.ResetCalls == 1 && resetFault.RemovedSentinelOnFirstReset &&
-               !taskPipelines.ContainsKey(sentinelKey),
+               resetFault.ReinsertedSentinelOnFirstReset && !taskPipelines.ContainsKey(sentinelKey),
             "the one-shot reset fault must trigger on the first projector reset and disarm itself");
         Assert(!string.IsNullOrWhiteSpace(gateway.LastError) &&
                gateway.LastError.Contains("下发指令失败", StringComparison.Ordinal),
@@ -269,9 +277,77 @@ internal static class AgentSessionGatewayFaultOrderingChecks
         Assert(!previous.ResetStatusIfOwned(previousId),
             "the previous owner must not reset the replacement after ResetStatus failed");
         previous.ReleaseGatewayOwnership(previousId);
+        // Deliberately use the retained previous pipeline's task name, with the new command ID.
+        await VerifyDegradedLogAsync(gateway, reader, writer, nextId, previousTask.DisplayName, token);
+        Assert(resetFault.ProjectCalls == 0, "the degraded command must not invoke a previous task adapter");
         Assert(current.ResetStatusIfOwned(nextId),
             "a post-transport ResetStatus failure must preserve the replacement owner");
         current.ReleaseGatewayOwnership(nextId);
+        await VerifyRecoveredLogAsync(current, gateway, reader, writer, "a50200000003", nextTask, token);
+    }
+
+    private static async Task VerifyDegradedLogAsync(AgentSessionGateway gateway, AgentFrameReader reader,
+        AgentFrameWriter writer, string commandId, string taskName, CancellationToken token)
+    {
+        long offset = 0;
+        for (var sequence = 1; sequence <= 2; sequence++)
+        {
+            var original = $"[ERROR] synthetic degraded log {sequence}";
+            writer.Write(new LogFrame
+            {
+                Id = commandId, Seq = sequence, TaskName = taskName, Message = original,
+                Level = "error", CaptureTail = 7, RawCaptureId = sequence == 1 ? string.Empty : "da7020000001",
+                Kind = "TaskDone", Compact = true, IsAbnormal = true,
+            });
+            RdpLiveLog? observed = null;
+            while (observed is null)
+            {
+                gateway.TryReadLiveLogs(commandId, ref offset, out var rows);
+                observed = rows.Find(row => row.ArchiveMessage == original || row.Message.Contains(original));
+                if (observed is null) await Task.Delay(10, token);
+            }
+            Assert(observed.CommandId == commandId && observed.TaskName == taskName && observed.Level == "error" &&
+                   observed.ArchiveMessage == original && observed.Message.Length == 0 &&
+                   observed.Kind.Length == 0 && !observed.Compact && !observed.IsAbnormal &&
+                   observed.AnalysisErrors.Count == 0 && !observed.AnalysisComplete &&
+                   observed.AnalysisModelIdentity.Length == 0 && observed.AnalysisModelGeneration == 0 &&
+                   observed.CaptureTail == 0 && observed.RawCaptureId.Length == 0 &&
+                   observed.CaptureConnectionGeneration is null,
+                "degraded logs must retain their source line only, without stale projection, analysis or capture");
+        }
+        writer.Write(new PingFrame { T = 67 });
+        Assert(await reader.ReadFrameAsync(token) is PingFrame { Type: AgentMessageTypes.Pong, T: 67 },
+            "the degraded command must not request a new screenshot");
+    }
+
+    private static async Task VerifyRecoveredLogAsync(RdpChannelSession owner, AgentSessionGateway gateway,
+        AgentFrameReader reader, AgentFrameWriter writer, string commandId, TaskConfig task, CancellationToken token)
+    {
+        var command = new RdpCommand { Id = commandId, Tasks = [task], EnableModelLogErrorScreenshot = true };
+        Assert(owner.TryWriteCommand(commandId, confirm => gateway.WriteCommand(command, confirm)),
+            "a later command must reconfigure the projector and leave degraded mode");
+        await ReadCommandAsync(reader, commandId, task.DisplayName, token);
+        const string original = "[ERROR] synthetic recovered rule failure";
+        writer.Write(new LogFrame
+        {
+            Id = commandId, Seq = 1, TaskName = task.DisplayName, Message = original,
+            Level = "error", CaptureTail = 9,
+        });
+        var capture = await reader.ReadFrameAsync(token) as CaptureLogErrorFrame;
+        Assert(capture is { TailToken: 9 } && capture.Id == commandId && capture.TaskName == task.DisplayName &&
+               capture.CaptureId.Length != 0, "successful setup restores only the new command's rule capture");
+        long offset = 0;
+        RdpLiveLog? observed = null;
+        while (observed is null)
+        {
+            gateway.TryReadLiveLogs(commandId, ref offset, out var rows);
+            observed = rows.Find(row => row.Message.Contains("synthetic recovered rule failure"));
+            if (observed is null) await Task.Delay(10, token);
+        }
+        Assert(observed.CommandId == commandId && observed.TaskName == task.DisplayName &&
+               observed.CaptureTail == 0 && observed.RawCaptureId == capture!.CaptureId,
+            "reconfigured projection must emit the fresh capture identity rather than a degraded or stale row");
+        owner.ReleaseGatewayOwnership(commandId);
     }
 
     private sealed class OneShotResetFaultAdapter : IExternalLogAdapter
@@ -279,6 +355,7 @@ internal static class AgentSessionGatewayFaultOrderingChecks
         private readonly Dictionary<string, (ExternalLogPipeline Pipeline, IReadOnlyList<string>? Keywords)> _taskPipelines;
         private readonly string _sentinelKey;
         private int _resetCalls;
+        private int _projectCalls;
 
         internal OneShotResetFaultAdapter(
             Dictionary<string, (ExternalLogPipeline Pipeline, IReadOnlyList<string>? Keywords)> taskPipelines,
@@ -289,20 +366,33 @@ internal static class AgentSessionGatewayFaultOrderingChecks
         }
 
         internal int ResetCalls => Volatile.Read(ref _resetCalls);
+        internal int ProjectCalls => Volatile.Read(ref _projectCalls);
 
         internal bool RemovedSentinelOnFirstReset { get; private set; }
+        internal bool ReinsertedSentinelOnFirstReset { get; private set; }
 
         public string Id => "gateway-reset-fault";
 
-        public ExternalLogProjection Project(string rawLine, long nowMs) => ExternalLogProjection.Pass;
+        public ExternalLogProjection Project(string rawLine, long nowMs)
+        {
+            Interlocked.Increment(ref _projectCalls);
+            return ExternalLogProjection.Pass;
+        }
 
         public ExternalLogProjection? Tick(long nowMs) => null;
 
         public void Reset()
         {
-            if (Interlocked.Increment(ref _resetCalls) == 1)
+            if (Interlocked.Increment(ref _resetCalls) == 1 &&
+                _taskPipelines.TryGetValue(_sentinelKey, out var sentinel) &&
+                _taskPipelines.Remove(_sentinelKey))
             {
-                RemovedSentinelOnFirstReset = _taskPipelines.Remove(_sentinelKey);
+                RemovedSentinelOnFirstReset = true;
+                // Removing a Dictionary entry does not invalidate active enumerators on
+                // modern .NET. Re-inserting it genuinely changes the enumerator version.
+                // The fixture removes this temporary key in its finally block.
+                _taskPipelines.Add(_sentinelKey, sentinel);
+                ReinsertedSentinelOnFirstReset = true;
             }
         }
     }
