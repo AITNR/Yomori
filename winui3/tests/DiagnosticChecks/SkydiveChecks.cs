@@ -222,96 +222,71 @@ internal static class SkydiveChecks
         Require(!retiring.Fresh(11) && !retiring.Touch(11) && !progress.Current(listener.Token));
     }
 
-    private static void Camera()
+    private static void RelativeInput()
     {
-        static void Refuse(Action run)
+        static SkydiveCommands.Ready Cmd(string id, object body) => new(id, JsonSerializer.SerializeToNode(body)!.AsObject(), 1);
+        static JsonObject Map(object cmd, string mode = "relative", bool app = true, InputPolicy? policy = null) =>
+            SkyPointer.ForInput(Cmd("a", cmd), mode, app, policy ?? new InputPolicy("auto"));
+        static void Denied(Action run)
         {
             try { run(); } catch (SkyRefusal) { return; }
-            throw new InvalidOperationException("Unexpected camera conversion");
+            throw new InvalidOperationException("Invalid motion was accepted");
         }
-        static JsonObject Body(object value) => JsonSerializer.SerializeToNode(value)!.AsObject();
-        Require(SkyCamera.Bracketed(100, 101, 110) && !SkyCamera.Bracketed(0, 101, 110) &&
-            !SkyCamera.Bracketed(101, 101, 110) && !SkyCamera.Bracketed(100, 120, 110) && !SkyCamera.Bracketed(100, 101, 6000000));
-        var original = Body(new { type = "move", x = new { relative = 120 }, y = new { relative = 0 } });
-        var stream = new SkydiveCommands();
-        var marked = stream.ReadGroup(JsonSerializer.SerializeToUtf8Bytes(new { v = 1, group = 1, seq = 1,
-            items = new[] { new { id = "raw", at = 90, cmd = original, integer_pan = true } } }), 100, 1000);
-        var unmarked = stream.ReadGroup(JsonSerializer.SerializeToUtf8Bytes(new { v = 1, group = 2, seq = 2,
-            items = new[] { new { id = "rounded", at = 91, cmd = original } } }), 100, 1000);
-        marked.CameraUnverified = true;
-        Require(marked.Next.IntegerPan && !unmarked.Next.IntegerPan && !unmarked.CameraUnverified);
-        var group = new SkyCommandGroup(1, 0, [new("pan", original, 1)]);
-        var mapped = SkyCamera.Horizontal(group.Next.Body, group.Single, 0);
-        Require(mapped["type"]!.GetValue<string>() == "move_relative" && mapped["dx"]!.GetValue<int>() == 120 &&
-            mapped["dy"]!.GetValue<int>() == 0 && group.Next.Kind == "move" && group.Next.Id == "pan");
-        var left = Body(new { type = "move", x = new { relative = -80 } });
-        Require(SkyCamera.Horizontal(left, true, 0)["dx"]!.GetValue<int>() == -80);
-        Require(SkyCamera.Scale(-80, 125) == -100 && SkyCamera.Scale(160, 200) == 240 && SkyCamera.Scale(1, 10) == 0);
-        Refuse(() => SkyCamera.Scale(241, 10));
-        Refuse(() => SkyCamera.Scale(int.MinValue, 100));
-        Refuse(() => SkyCamera.Horizontal(original, true, 1));
-        var mixed = new SkyCommandGroup(2, 1, [new("a", original, 1), new("b", Body(new { type = "click" }), 1)]);
-        Refuse(() => SkyCamera.Horizontal(mixed.Next.Body, mixed.Single, 0));
-        foreach (var invalid in new object[] {
-            new { type = "move", x = 120, y = 0 }, new { type = "move", x = new { relative = 1 }, y = 0 },
-            new { type = "move", x = new { relative = 0 } }, new { type = "move", x = new { relative = false } },
-            new { type = "move", x = new { relative = 2.5 } }, new { type = "move", x = new { relative = 1, other = 0 } },
-            new { type = "move", x = new { relative = 1 }, y = new { relative = 2 } },
-            new { type = "move", x = new { relative = 1 }, ms = 1 }, new { type = "click", x = new { relative = 1 } }
-        }) Refuse(() => SkyCamera.Horizontal(Body(invalid), true, 0));
-        group.Succeed(100, 1000);
-        using var receipt = JsonDocument.Parse(group.TakeReceipt());
-        var results = receipt.RootElement.GetProperty("results");
-        Require(results.GetArrayLength() == 1 && results[0].GetProperty("id").GetString() == "pan");
-        try { group.TakeReceipt(); throw new InvalidOperationException("Repeated camera result"); }
-        catch (CodexFailure e) when (e.Issue == CodexIssue.Protocol) { Require(group.Complete); }
-
-        const int width = 1920;
-        byte[] texture = new byte[width * 16];
-        new Random(73).NextBytes(texture);
-        CameraSample Frame(long tick, int offset, long epoch = 1, string binding = "a", bool oneSide = false)
+        static void Delta(JsonObject cmd, int dx, int dy) => Require(cmd.Count == 3 && cmd["type"]!.GetValue<string>() == "move_relative" &&
+            cmd["dx"]!.GetValue<int>() == dx && cmd["dy"]!.GetValue<int>() == dy);
+        var x = new { type = "move", x = new { relative = -80 } };
+        var y = new { type = "move", y = new { relative = 72 } };
+        var diagonal = new { type = "move", x = new { relative = 13.75 }, y = new { relative = -16.1 } };
+        var raw = new { type = "move_relative", dx = 160, dy = -40 };
+        Delta(Map(x), -80, 0); Delta(Map(y), 0, 72); Delta(Map(diagonal), 14, -16);
+        Delta(Map(raw, policy: new InputPolicy("auto", 200, 50, true)), 240, 20);
+        Delta(Map(diagonal, policy: new InputPolicy("relative", 150, 100, true)), 21, 16);
+        var menu = Map(new { type = "move", x = new { relative = -1.5 }, y = 100 }, "absolute");
+        Require(menu["type"]!.GetValue<string>() == "move" && menu["x"]!["relative"]!.GetValue<int>() == -2 && menu["y"]!.GetValue<int>() == 100);
+        Require(Map(new { type = "drag" })["type"]!.GetValue<string>() == "drag");
+        Denied(() => Map(x, app: false)); Denied(() => Map(raw, "absolute"));
+        Denied(() => Map(new { type = "move", x = 720, y = 360 }));
+        Denied(() => Map(new { type = "move", x = new { relative = 10 }, y = 0 }));
+        Denied(() => Map(new { type = "move", x = new { relative = 240.4 } }));
+        Denied(() => Map(new { type = "move_relative", dx = 0, dy = -240.1 }));
+        Denied(() => Map(new { type = "move", x = new { relative = 0.1 } }));
+        Denied(() => Map(new { type = "move", y = new { relative = false } }));
+        Require((int)SkyDeny.Voice == 12);
+        foreach (bool desktop in new[] { false, true })
         {
-            byte[] pixels = new byte[texture.Length];
-            for (int i = 0; i < pixels.Length; ++i)
+            var group = new SkyCommandGroup(1, 1, [Cmd("a", x), Cmd("b", diagonal), Cmd("c", raw)]);
+            foreach (var id in new[] { "a", "b", "c" })
             {
-                int x = i % width;
-                int move = oneSide && x >= width / 2 ? 0 : offset;
-                pixels[i] = texture[i - x + (width + x + move) % width];
+                var item = group.Actions(desktop, shell: false, relative: true).Single();
+                Require(item.Id == id && SkyPointer.ForInput(item, "relative", true, new("auto"))["type"]!.GetValue<string>() == "move_relative");
+                Require(item.Kind == (id == "c" ? "move_relative" : "move"));
+                group.Succeed(100, 1000);
             }
-            return new CameraSample(binding, epoch, tick, width, 1080, pixels);
+            using var reply = JsonDocument.Parse(group.TakeReceipt());
+            Require(reply.RootElement.GetProperty("results").EnumerateArray().Select(i => i.GetProperty("id").GetString())
+                .SequenceEqual(new[] { "a", "b", "c" }));
+            try { group.TakeReceipt(); throw new InvalidOperationException("Repeated motion result"); }
+            catch (CodexFailure e) when (e.Issue == CodexIssue.Protocol) { Require(group.Complete); }
         }
-        var baseline = Frame(5, 0);
-        Require(CameraFeedback.Measure(baseline, Frame(6, 0)) == CameraMotion.Still);
-        Require(CameraFeedback.Measure(baseline, Frame(6, -72)) == CameraMotion.Left);
-        Require(CameraFeedback.Measure(baseline, Frame(6, 72, oneSide: true)) == CameraMotion.Unknown);
-        Require(CameraFeedback.Measure(baseline, Frame(6, 256)) == CameraMotion.Unknown);
-        var idle = Frame(6, 0);
-        for (int row = 0; row < 16; row++) Array.Clear(idle.Rows, row * width + 820, 260);
-        Require(CameraFeedback.Measure(baseline, idle) == CameraMotion.Still);
-        var proof = new CameraProof(baseline, 120, 10);
-        Require(proof.Observe(Frame(10, 72)) == null && proof.Observe(Frame(11, 0)) == null);
-        Require(proof.Observe(Frame(12, 72)) == null && proof.Observe(Frame(12, 72)) == null);
-        Require(proof.Observe(Frame(13, 72)) == true);
-        Require(new CameraProof(baseline, 1, 10).Observe(Frame(11, -72)) == false);
-        Require(new CameraProof(baseline, 1, 10).Observe(Frame(11, 72, 2)) == false);
-        Require(new CameraProof(baseline, 1, 10).Observe(Frame(11, 72, binding: "other")) == false);
-        Require(new CameraProof(baseline, 1, 10).Observe(null) == false);
-        for (int i = 0; i < texture.Length; ++i) texture[i] = (byte)((i % 16) * 15);
-        Require(CameraFeedback.Measure(Frame(1, 0), Frame(2, 72)) == CameraMotion.Unknown);
-        Array.Clear(texture);
-        Require(CameraFeedback.Measure(Frame(1, 0), Frame(2, 0)) == CameraMotion.Unknown);
-        Console.WriteLine("PASS Skydive horizontal camera: axes, gain, single receipt, bilateral motion, delayed frames and stale rejection");
+        var interrupted = new SkyCommandGroup(2, 2, [Cmd("a", x), Cmd("b", y), Cmd("c", raw)]);
+        interrupted.Succeed(100, 1000); interrupted.Deny(SkyDeny.Mode);
+        using var partial = JsonDocument.Parse(interrupted.TakeReceipt());
+        Require(partial.RootElement.GetProperty("results").EnumerateArray().Select(i => i.GetProperty("s").GetString())
+            .SequenceEqual(new[] { "succeeded", "failed", "skipped" }));
+        var held = new SkyCommandGroup(3, 3, [Cmd("h", new { type = "hold" }), Cmd("m", x), Cmd("r", new { type = "release" })]);
+        Require(held.Actions(relative: true).Single().Id == "h");
+        held.Succeed(100, 1000);
+        Require(held.Actions(relative: true).Single().Id == "m");
+        held.Interrupt(0, 1001);
+        using var heldAck = JsonDocument.Parse(held.TakeReceipt());
+        Require(held.Finish && held.Interrupted && heldAck.RootElement.GetProperty("results").EnumerateArray()
+            .Select(i => i.GetProperty("s").GetString()).SequenceEqual(new[] { "succeeded", "interrupted", "skipped" }));
+        Console.WriteLine("PASS Skydive direct movement: axes, gains, menu, grouped input, refusal and one receipt");
     }
 
     private static void Hybrid()
     {
         var policy = new InputPolicy("auto", 150, 80, true);
-        byte[] pattern = Enumerable.Range(0, 256).Select(i => (byte)((i * 137 + i * i) % 251)).ToArray();
-        byte[] shifted = [.. pattern.Skip(1), (byte)0];
-        Require(CameraFeedback.Consistent(pattern, shifted, 60, 0));
-        Require(!CameraFeedback.Consistent(pattern, shifted, -60, 0) && !CameraFeedback.Consistent(pattern, pattern, 60, 0));
-        byte[] vertical = [.. pattern.Skip(16), .. new byte[16]];
-        Require(CameraFeedback.Consistent(pattern, vertical, 0, 40) && !CameraFeedback.Consistent(pattern, vertical, 0, -40));
         var pinned = new InputModeResolver(new("absolute"));
         pinned.Sample(10, "relative"); pinned.Sample(11, "relative"); Require(!pinned.Stable);
         pinned.Sample(12, "absolute"); pinned.Sample(13, "absolute"); Require(pinned.Stable);
@@ -1087,7 +1062,7 @@ internal static class SkydiveChecks
         Commands();
         Pipeline();
         Hybrid();
-        Camera();
+        RelativeInput();
         AgentLifecycle();
         InputSelection();
         var engine = new SkydiveEngine("workspace", "sd-fast", "low");

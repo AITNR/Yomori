@@ -6,10 +6,6 @@ internal sealed partial class WindowGpuCapture
     internal long FrameSequence => _confirmed?.FrameSeq ?? 0;
     internal bool ForegroundChanged { get; private set; }
     internal string CursorMode { get; private set; } = "unknown";
-    // Local sessions share the WGC/QPC time base. A scene reply alone only
-    // describes the pointer AFTER capture; also require a preceding observation.
-    private long _relativeObserved;
-    internal bool RelativeBracketed { get; private set; }
     internal SkyPointer? Pointer { get; private set; }
     internal int ClientWidth => _slot.Layout.Width;
     internal int ClientHeight => _slot.Layout.Height;
@@ -55,9 +51,6 @@ internal sealed partial class WindowGpuCapture
             FailureLog.Write("sky.frame-confirm", correlation: call.Id, code: (int)CodexIssue.CaptureCopy, localOnly: true, level: FailureLog.Level.Warning);
             throw SkyFramePolicy.Failure(CodexIssue.CaptureCopy);
         }
-        var preceding = _relativeObserved;
-        _relativeObserved = 0;
-        RelativeBracketed = false;
         _confirmed = reply;
         Pointer = null;
         if (lease == null)
@@ -67,13 +60,6 @@ internal sealed partial class WindowGpuCapture
             var scene = await SceneAsync(ct).ConfigureAwait(false);
             Pointer = SkyPointer.Read(scene.Data, ClientWidth, ClientHeight);
             CursorMode = Pointer.Mode;
-            if (Window.Scope == SkyScope.Window && CursorMode == "relative" && !source.SkySampled)
-            {
-                var now = (long)((Int128)System.Diagnostics.Stopwatch.GetTimestamp() * TimeSpan.TicksPerSecond /
-                    System.Diagnostics.Stopwatch.Frequency);
-                RelativeBracketed = !ForegroundChanged && SkyCamera.Bracketed(preceding, source.FrameSeq, now);
-                _relativeObserved = now;
-            }
         }
     }
 

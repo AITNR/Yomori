@@ -10,7 +10,6 @@ internal sealed partial class SkydiveCommands
 {
     internal sealed record Ready(string Id, JsonObject Body, long Received)
     {
-        internal bool IntegerPan { get; init; }
         internal string Kind => Body["type"]?.GetValue<string>() switch
         {
             string t when t.StartsWith("computer.", StringComparison.Ordinal) => t[9..],
@@ -73,10 +72,7 @@ internal sealed partial class SkydiveCommands
             ulong at = item.GetProperty("at").GetUInt64();
             if (at > tick || tick - at > (ulong)long.MaxValue) throw Invalid();
             var body = JsonNode.Parse(item.GetProperty("cmd").GetRawText())?.AsObject() ?? throw Invalid();
-            var ready = new Ready(id, body, checked(now - (long)(tick - at)))
-            {
-                IntegerPan = item.TryGetProperty("integer_pan", out var pan) && pan.ValueKind == JsonValueKind.True
-            };
+            var ready = new Ready(id, body, checked(now - (long)(tick - at)));
             if (ready.Kind is "stop" or "hangup") throw new CodexFailure("已撤回本轮输入。", CodexIssue.Cancelled);
             list.Add(ready);
         }

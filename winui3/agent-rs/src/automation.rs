@@ -247,6 +247,9 @@ fn plan(
             "move_relative" => {
                 let (dx, dy) = (integer(&c["dx"])?, integer(&c["dy"])?);
                 let max = dx.unsigned_abs().max(dy.unsigned_abs());
+                if sky && held.iter().any(|key| matches!(key, Held::Button(_))) {
+                    return Err("INPUT_RELATIVE");
+                }
                 if max == 0 || max > if sky { 240 } else { 20000 } || (sky && !geo.relative) {
                     return Err("INPUT_RELATIVE");
                 }
@@ -1029,6 +1032,36 @@ mod tests {
         assert!(held.0.is_empty());
         (events, now)
     }
+    #[test]
+    fn relative_motion_keeps_keyboard_hold_but_never_drags() {
+        let mut g = geo();
+        g.relative = true;
+        g.scale = [1.5, 1.5];
+        let rows = [json!({"type":"move_relative","dx":-73,"dy":41})];
+        let key = Held::Key(0x11, false);
+        let p = plan(&rows, true, g, None, &[key], None).unwrap();
+        let mut total = (0, 0);
+        for e in &p.rows[0].events {
+            match *e {
+                Event::Relative(x, y) => {
+                    assert!(x.abs() <= 24 && y.abs() <= 24);
+                    total.0 += x;
+                    total.1 += y;
+                }
+                Event::Wait(10) => {}
+                _ => panic!("unexpected input edge"),
+            }
+        }
+        assert_eq!(total, (-73, 41));
+        assert_eq!(p.rows[0].cost, 1);
+        let button = Held::Button(WindowButton::Left);
+        assert!(plan(&rows, true, g, None, &[button], None).is_err());
+        assert!(plan(&rows, true, geo(), None, &[], None).is_err());
+        assert!(plan(&[json!({"type":"move_relative","dx":241,"dy":0})], true, g, None, &[], None).is_err());
+        let release = plan(&[json!({"type":"release"})], true, g, None, &[key], None).unwrap();
+        assert_eq!(release.rows[0].events, vec![Event::Up(key)]);
+    }
+
     #[test]
     fn paired_mcp_and_sky_share_one_timeline() {
         let input = [

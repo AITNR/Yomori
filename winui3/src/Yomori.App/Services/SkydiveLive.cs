@@ -16,7 +16,6 @@ internal static class SkydiveLive
         out IntPtr job, out IntPtr process);
     private delegate int Encode(ref IntPtr state, IntPtr texture, long timestamp, [Out] byte[] data, int capacity,
         out int size, out int width, out int height, int proof, [Out] byte[] luma, out int stage);
-    private delegate int CameraRows(IntPtr state, long timestamp, int width, int height, [Out] byte[] rows, int capacity);
     private delegate int RequestKeyframe(IntPtr state);
     private delegate void Release(IntPtr state);
     [DllImport("kernel32.dll")]
@@ -115,7 +114,6 @@ internal static class SkydiveLive
         {
             var launch = Export<Launch>("sky_launch");
             var encode = Export<Encode>("sky_encode_v3");
-            var cameraRows = drive?.Bound?.CameraEnabled == true ? Export<CameraRows>("sky_camera_rows_v1") : null;
             var forceKeyframe = Export<RequestKeyframe>("sky_request_keyframe_v1");
             var release = Export<Release>("sky_release");
             check();
@@ -486,7 +484,7 @@ internal static class SkydiveLive
                 try
                 {
                     var buffer = new byte[2 * 1024 * 1024 - 16];
-                    var luma = drive.Bound?.Luma ?? new byte[256];
+                    var luma = new byte[256];
                     long previous = 0;
                     int count = 0;
                     int width = 0, height = 0;
@@ -498,19 +496,11 @@ internal static class SkydiveLive
                         int size = 0;
                         bool requestNow = false;
                         int? forceResult = null;
-                        byte[]? strips = null;
                         void EncodeTexture(IntPtr texture, long stamp)
                         {
                             if (requestNow && encoder != IntPtr.Zero) forceResult = forceKeyframe(encoder);
                             int hr = encode(ref encoder, texture, stamp, buffer, buffer.Length, out size, out width, out height, 0, luma, out int encodeStage);
                             SkydiveEncoding.Check(hr, encodeStage, size, buffer.Length, width, height);
-                            if (cameraRows != null && !reopen && !capture.Sampled && capture.RelativeBracketed &&
-                                capture.ClientWidth is >= 640 and <= 8192 && capture.ClientHeight is >= 360 and <= 8192)
-                            {
-                                var rows = new byte[CameraFeedback.Rows * Math.Min(CameraFeedback.MaxWidth, capture.ClientWidth)];
-                                if (cameraRows(encoder, stamp, capture.ClientWidth, capture.ClientHeight, rows, rows.Length) == 0)
-                                    strips = rows;
-                            }
                         }
                         var stage = count == 0 ? CodexIssue.FirstVideo : CodexIssue.VideoIdle;
                         using var sample = drive.Bound == null ? null : await drive.Bound.ReadAsync(token);
@@ -580,7 +570,7 @@ internal static class SkydiveLive
 
                         await Commit('V', frame, 'F', requestVersion: requestVersion);
                         if (drive.Control.WaitingForFrame) RetireEarlierCommands();
-                        drive.Bound?.Sent(width, height, strips);
+                        drive.Bound?.Sent(width, height);
                         if (drive.Bound?.ObserveOnly == true && (count == 0 || capture.ForegroundChanged))
                             drive.Control.Hint("仅可查看，当前桌面目标不可操作。", false);
                         previous = stamp;
@@ -894,7 +884,7 @@ internal static class SkydiveLive
                                         SkyDeny.Cursor or SkyDeny.Position => "未确认指针位置或落点，未执行本步。",
                                         SkyDeny.Stale or SkyDeny.Superseded or SkyDeny.Mode => "画面、模式或指令已变化，已跳过旧操作。",
                                         SkyDeny.Budget => "本组操作超出剩余步数，未执行本步。",
-                                        SkyDeny.Shape or SkyDeny.Ambiguous => "指令参数无效或冲突，未执行本步。",
+                                        SkyDeny.Shape => "指令参数无效或冲突，未执行本步。",
                                         SkyDeny.Voice => "尚未确认非静音语音，未执行本步。",
                                         _ => "本步超出当前允许的操作范围，未执行。"
                                     }, false);
@@ -950,9 +940,6 @@ internal static class SkydiveLive
                                 if ((batch.Finish || refusals >= 3) && drive.Bound != null) await drive.Bound.ReleaseAsync(token);
                                 await Commit('K', batch.TakeReceipt(), 'B');
                                 pending = null;
-                                // The single input already succeeded. Its K is not a claim of visible effect.
-                                if (batch.CameraUnverified)
-                                    throw new CodexFailure("已投递鼠标移动，但未确认视角方向，已停止，不会重复移动。", CodexIssue.Target);
                                 if (drive.Bound is { AwaitingDestination: true } switching)
                                 {
                                     await switching.AwaitDestinationAsync(token);

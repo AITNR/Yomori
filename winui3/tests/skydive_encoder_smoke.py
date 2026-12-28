@@ -139,13 +139,6 @@ def run(stack, args):
     encode.restype = HRESULT
     dll.sky_release.argtypes = [PTR]
     dll.sky_release.restype = None
-    camera = dll.sky_camera_rows_v1
-    camera.argtypes = [PTR, ct.c_int64, UINT, UINT, PTR, UINT]
-    camera.restype = HRESULT
-    rows = (ct.c_ubyte * (16 * W))()
-    if camera(None, 1, W, H, rows, len(rows)) & 0xffffffff != 0x80070057:
-        raise RuntimeError('invalid camera sample accepted')
-    print('PASS Skydive camera rows ABI')
     request = dll.sky_request_keyframe_v1
     request.argtypes = [PTR]
     request.restype = HRESULT
@@ -190,14 +183,6 @@ def run(stack, args):
                         raise RuntimeError(f'encode failed: stage={stage} HRESULT=0x{hr:08X}')
                     if (w, h) != (1280, 720) or not 5 <= n <= CAPACITY or set(luma) != {gray}:
                         raise RuntimeError('wrong dimensions, output length or stale keyed texture')
-                    for t, x, y, count in ((stamp - 1, W, H, len(rows)), (stamp, W - 1, H, len(rows)),
-                                           (stamp, W, H + 1, len(rows)), (stamp, W, H, len(rows) - 1)):
-                        if camera(state, t, x, y, rows, count) & 0xffffffff != 0x80070057:
-                            raise RuntimeError('camera accepted stale timestamp, size or capacity')
-                    if camera(state, stamp, W, H, rows, len(rows)) or set(rows) != {gray}:
-                        raise RuntimeError('missing or stale camera rows')
-                    if camera(state, stamp, W, H, rows, len(rows)) & 0xffffffff != 0x80070057:
-                        raise RuntimeError('reused camera sample')
                     packets.append(bytes(data[:n]))
                     units = {b[0] & 31 for b in re.split(rb'\x00\x00\x00?\x01', bytes(data[:n]))[1:] if b}
                     if not units.intersection({1, 5}) or index == 0 and not {5, 7, 8}.issubset(units):

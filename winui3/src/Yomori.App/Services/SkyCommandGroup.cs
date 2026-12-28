@@ -5,7 +5,7 @@ using Ready = Yomori.Services.SkydiveCommands.Ready;
 namespace Yomori.Services;
 
 // Only deterministic, pre-dispatch refusals are recoverable. No catch-all around a lease.
-internal enum SkyDeny { Unsupported = 1, Shape, Policy, Cursor, Mode, Position, Budget, Stale, Superseded, Hold, Ambiguous, Voice }
+internal enum SkyDeny { Unsupported = 1, Shape, Policy, Cursor, Mode, Position, Budget, Stale, Superseded, Hold, Voice = 12 }
 internal sealed class SkyRefusal(SkyDeny reason, int detail = 0) : Exception("Supervised request denied")
 {
     internal SkyDeny Reason => reason;
@@ -18,8 +18,6 @@ internal sealed class SkyCommandGroup(long group, long seq, List<Ready> commands
     private long _until;
     private bool _waiting, _sent;
     internal long Number => group;
-    internal bool Single => commands.Count == 1;
-    internal bool CameraUnverified { get; set; }
     internal bool Complete => _results.Count == commands.Count;
     internal bool Finish { get; private set; }
     internal long? Scene { get; set; }
@@ -112,7 +110,7 @@ internal sealed class SkyCommandGroup(long group, long seq, List<Ready> commands
 
     // Preserve a contiguous operation run as one agent submission. Notices and service
     // outcomes remain on the host; they must never turn into synthetic key events.
-    internal Ready[] Actions(bool desktop = false, bool shell = false)
+    internal Ready[] Actions(bool desktop = false, bool shell = false, bool relative = false)
     {
         var items = new List<Ready>();
         foreach (var item in commands.Skip(_results.Count))
@@ -120,9 +118,11 @@ internal sealed class SkyCommandGroup(long group, long seq, List<Ready> commands
             if (Category(item.Kind) is < 1 or > 6) break;
             // A preceding click may change the focused editor. Resolve it only after
             // the click and its observation, never during the click's preflight.
-            if (items.Count != 0 && (item.Kind == "text" || NeedsPointer(item) != NeedsPointer(items[0]))) break;
+            // A relative move takes one input turn, not exclusive ownership of the service group.
+            bool turn = item.Kind == "move_relative" || relative && item.Kind == "move";
+            if (items.Count != 0 && (turn || item.Kind == "text" || NeedsPointer(item) != NeedsPointer(items[0]))) break;
             items.Add(item);
-            if (item.Kind is "move_relative" or "text" || desktop && (shell || NeedsPointer(item))) break;
+            if (turn || item.Kind == "text" || desktop && (shell || NeedsPointer(item))) break;
         }
         if (items.Count == 0) throw new SkyRefusal(SkyDeny.Unsupported);
         return items.ToArray();

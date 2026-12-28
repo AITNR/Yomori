@@ -43,7 +43,6 @@
     <Compile Include="..\..\src\Yomori.App\Services\SkydiveCommands.cs" Link="Production\SkydiveCommands.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\SkyAgentRequest.cs" Link="Production\SkyAgentRequest.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ControlAction.cs" Link="Production\ControlAction.cs" />
-    <Compile Include="..\..\src\Yomori.App\Services\SkyCamera.cs" Link="Production\SkyCamera.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\InputModeResolver.cs" Link="Production\InputModeResolver.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\SkydiveVoice.cs" Link="Production\SkydiveVoice.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\SkyReceipt.cs" Link="Production\SkyReceipt.cs" />
