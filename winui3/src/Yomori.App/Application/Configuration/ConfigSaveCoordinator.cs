@@ -128,9 +128,9 @@ public sealed class ConfigSaveCoordinator
                 catch (Exception restore)
                 {
                     stage = ConfigEditFailureStage.Rollback;
-                    _host.WriteFailure(operation + "-rollback", restore, correlation, warning: false);
+                    FailureLog.Write(operation + "-rollback", restore, correlation);
                 }
-                _host.WriteFailure(operation, error, correlation, warning: true);
+                FailureLog.Write(operation, error, correlation, level: FailureLog.Level.Warning);
                 return ConfigEditResult.Failed(stage);
             }
             finally { _host.SetApplyingConfig(false); }

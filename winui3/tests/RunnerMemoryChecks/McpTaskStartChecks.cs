@@ -29,10 +29,10 @@ internal static class McpTaskStartChecks
         Check(!pending.Started && !pending.InvalidSelection && h.Saves == 0 && h.Batch is null && h.Appends == 0,
             "pending start refuses before saving");
         h.StartPending = false;
-        foreach (var running in new[] { false, true })
+        foreach (var queueRunning in new[] { false, true })
         foreach (var transfer in new[] { false, true })
         {
-            var changing = new Host { IsRunning = running };
+            var changing = new Host { IsRunning = queueRunning };
             changing.OnSave = () =>
             {
                 if (transfer) changing.TransferBusy = true;

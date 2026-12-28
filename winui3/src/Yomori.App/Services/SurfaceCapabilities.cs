@@ -13,8 +13,9 @@ internal sealed class SurfaceFrameSubscription
         if (ReferenceEquals(_source, source)) return;
         if (_source is not null) Release(_source);
         try { subscribe(); }
-        catch
+        catch (Exception error)
         {
+            FailureLog.Write("surface.frame-subscribe", error);
             // An event accessor may throw after attaching the handler.
             unsubscribe();
             throw;

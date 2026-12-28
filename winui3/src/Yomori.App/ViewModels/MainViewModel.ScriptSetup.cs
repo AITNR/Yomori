@@ -30,7 +30,12 @@ public sealed partial class MainViewModel
             PendingScriptUndo.Clear();
             return lease;
         }
-        catch { lease.Dispose(); throw; }
+        catch (Exception error)
+        {
+            lease.Dispose();
+            FailureLog.Write("task-edit.attach-editor", error);
+            throw;
+        }
     }
     internal string? ScriptEditBlocker => !CanEdit ? "queue_running" : _pendingScriptStarts > 0 ? "start_pending"
         : _applyingConfig ? "config_applying" : ScriptEditor?.ScriptEditBlocker;
