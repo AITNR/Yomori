@@ -12,8 +12,17 @@ internal sealed class Probe : Form
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args is ["--sky"] or ["--drive"] or [])
+        {
+            Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+            using var target = new SkyTarget(challenge: args is ["--drive"]);
+            Application.Run(target);
+            return 0;
+        }
         if (args is ["--self-test"])
         {
+            SkyTarget.CheckSequence();
+            CheckHybridScenes();
             foreach (var mode in new[] { "immediate", "delayed", "unchanged" })
             {
                 using var probe = new Probe(mode);
@@ -44,6 +53,37 @@ internal sealed class Probe : Form
         using var window = new Probe(args[0]);
         Application.Run(window);
         return 0;
+    }
+
+    // Pure signal replay. This does not inspect, focus or inject into any real window.
+    private static void CheckHybridScenes()
+    {
+        var mode = new Yomori.Services.InputModeResolver(new("auto"));
+        long frame = 0;
+        void Expect(string signal, string expected)
+        {
+            mode.Sample(++frame, signal);
+            if (mode.Mode != expected) throw new InvalidOperationException("Input mode replay failed");
+        }
+        foreach (var scene in new[] { "absolute", "relative", "absolute" })
+        {
+            long epoch = mode.Epoch;
+            Expect(scene, "transition");
+            if (mode.Epoch == epoch) throw new InvalidOperationException("Old scene still authorized");
+            Expect(scene, scene);
+        }
+        Expect("unknown", "unknown"); // Hidden or custom cursor without positive camera evidence.
+        Expect("relative", "transition");
+        mode.Reset(); // A replaced or obscured target must start from scratch.
+        Expect("relative", "transition");
+        Expect("relative", "relative");
+        try { mode.Sample(frame, "relative"); }
+        catch (InvalidOperationException) when (!mode.Stable)
+        {
+            Console.WriteLine("Skydive mode replay: menu, camera, ambiguity, revocation and stale frame passed");
+            return;
+        }
+        throw new InvalidOperationException("Stale scene accepted");
     }
 
     private Probe(string mode)

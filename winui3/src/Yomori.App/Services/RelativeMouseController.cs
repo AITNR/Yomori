@@ -59,6 +59,7 @@ internal sealed class RelativeMouseController : IDisposable
     private bool _active;
     private string _channelId = string.Empty;
     private IntPtr _targetWindowHwnd;
+    private CodexObservationGuard.Writer? _relativeOwner;
     private AgentSessionServer? _activeServer;
     private Func<bool>? _canStayActive;
     private int _cursorHideCount;
@@ -143,7 +144,24 @@ internal sealed class RelativeMouseController : IDisposable
             Exit(null);
         }
 
-        beforeEnter?.Invoke();
+        var channel = vm.Config.Rdp.Channels.FirstOrDefault(c => c != null && string.Equals(c.Id, channelId, StringComparison.OrdinalIgnoreCase));
+        if (channel == null) return false;
+        var sharing = CodexObservationGuard.BeginRelative(ViewModels.MainViewModel.SharingTarget(
+            channelId, channel.User, Models.RdpTargets.IsLocal(channel.Host), server));
+        if (sharing.Blocked)
+        {
+            sharing.Dispose();
+            vm.AppendLog($"[通道：{displayName}] {CodexObservationGuard.BusyReason}");
+            return false;
+        }
+        try { beforeEnter?.Invoke(); }
+        catch (Exception error)
+        {
+            sharing.Dispose();
+            FailureLog.Write("rel-mouse.prepare", code: error.HResult, level: FailureLog.Level.Warning);
+            throw;
+        }
+        _relativeOwner = sharing;
 
         _dispatcher = dispatcher;
         _channelId = channelId;
@@ -210,7 +228,7 @@ internal sealed class RelativeMouseController : IDisposable
         var flushToken = _flushCts.Token;
         var urgent = _urgentSignal;
         var move = _moveSignal;
-        _flushTask = Task.Run(() => FlushLoop(server, channelId, coalescer, urgent, move, flushToken));
+        _flushTask = Task.Run(() => FlushLoop(server, channelId, coalescer, urgent, move, flushToken, sharing.Token));
 
         _watchdog = dispatcher.CreateTimer();
         _watchdog.Interval = TimeSpan.FromMilliseconds(150);
@@ -262,6 +280,8 @@ internal sealed class RelativeMouseController : IDisposable
 
     private void CleanupHandles(bool releaseRemote)
     {
+        var owner = _relativeOwner;
+        _relativeOwner = null;
         var server = _activeServer;
         var channelId = _channelId;
 
@@ -337,7 +357,7 @@ internal sealed class RelativeMouseController : IDisposable
             {
                 try
                 {
-                    if (task is not null) task.Wait(120);
+                    task?.GetAwaiter().GetResult();
                     // 若后台循环在取消前尚未发掉 releaseAll，此处兜底补发一次。
                     if (coalescer is null || (coalescer.TryDequeue(out var pkt) && pkt.ReleaseAll))
                     {
@@ -350,6 +370,7 @@ internal sealed class RelativeMouseController : IDisposable
                 }
                 finally
                 {
+                    owner?.Dispose();
                     cts?.Dispose();
                     urgent?.Dispose();
                     move?.Dispose();
@@ -360,10 +381,11 @@ internal sealed class RelativeMouseController : IDisposable
         {
             _ = Task.Run(() =>
             {
-                try { task?.Wait(120); }
+                try { task?.GetAwaiter().GetResult(); }
                 catch (Exception ex) { FailureLog.Write("rel-mouse.wait-flush", ex, channelId, level: FailureLog.Level.Warning); }
                 finally
                 {
+                    owner?.Dispose();
                     cts?.Dispose();
                     urgent?.Dispose();
                     move?.Dispose();
@@ -378,7 +400,7 @@ internal sealed class RelativeMouseController : IDisposable
         RelativeMouseCoalescer coalescer,
         AutoResetEvent urgent,
         AutoResetEvent move,
-        CancellationToken token)
+        CancellationToken token, CancellationToken revoked)
     {
         var waitHandles = new WaitHandle[] { urgent, move };
         try
@@ -389,6 +411,7 @@ internal sealed class RelativeMouseController : IDisposable
                 while (coalescer.TryDequeue(out var pkt))
                 {
                     sentAny = true;
+                    if (revoked.IsCancellationRequested && !pkt.ReleaseAll) continue;
                     server.SendRelativeMouse(pkt.Dx, pkt.Dy, pkt.DownMask, pkt.UpMask, pkt.Wheel, pkt.ReleaseAll);
                     if (pkt.ReleaseAll)
                     {
@@ -431,7 +454,7 @@ internal sealed class RelativeMouseController : IDisposable
             Exit("应用弹窗已打开，已自动退出相对鼠标模式");
             return;
         }
-        if (App.ViewModel.IsSurfaceInputLocked(_channelId))
+        if (_relativeOwner?.Token.IsCancellationRequested == true || App.ViewModel.IsSurfaceInputLocked(_channelId))
         {
             Exit("画面输入已锁定，已自动退出相对鼠标模式");
             return;

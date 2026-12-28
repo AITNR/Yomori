@@ -976,6 +976,35 @@ impl WgcCapturer {
             ));
         }
 
+        self.start_pool(wake, size, window_size.is_some(), target, exclude_cursor)
+    }
+
+    // A quiet supervised source uses a fresh pool/session on the same COM thread.
+    // Retain each interface independently; the original session and its slots stay alive.
+    fn sample_instance(&self, wake: Arc<(Mutex<u64>, Condvar)>, exclude_cursor: bool) -> Result<Self, String> {
+        if self.adapter_luid == 0 || self.device.is_null() || self.context.is_null() || self.winrt_device.is_null()
+            || self.item.is_null() || self.session.is_null() { return Err("SKY_SOURCE".into()); }
+        unsafe fn retain(p: *mut c_void) -> *mut c_void {
+            let add: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*com_vtbl(p).add(1));
+            add(p);
+            p
+        }
+        let mut other = Self::uninitialized(self.report.clone(), None);
+        unsafe {
+            other.device = retain(self.device);
+            other.context = retain(self.context);
+            other.winrt_device = retain(self.winrt_device);
+            other.item = retain(self.item);
+        }
+        other.adapter_luid = self.adapter_luid;
+        other.adapter_name = self.adapter_name.clone();
+        other.start_pool(wake, self.pool_size, self.hmon == 0, self.hmon, exclude_cursor)?;
+        Ok(other)
+    }
+
+    fn start_pool(&mut self, wake: Arc<(Mutex<u64>, Condvar)>, size: SizeInt32,
+        window: bool, target: isize, exclude_cursor: bool) -> Result<(), String> {
+        let report = &self.report;
         // 2. 创建 FreeThreaded 帧池（无需 DispatcherQueue 消息循环）
         let pool_statics = get_activation_factory(
             "Windows.Graphics.Capture.Direct3D11CaptureFramePool",
@@ -1030,10 +1059,10 @@ impl WgcCapturer {
         }
 
         unsafe {
-            if window_size.is_none() {
+            if !window {
                 set_session_option(self.session, &IID_IGRAPHICS_CAPTURE_SESSION3, 0, "query_border_option", "set_border_option", report);
             }
-            set_session_option(self.session, &IID_IGRAPHICS_CAPTURE_SESSION2, u8::from(window_size.is_none() && !exclude_cursor),
+            set_session_option(self.session, &IID_IGRAPHICS_CAPTURE_SESSION2, u8::from(!window && !exclude_cursor),
                 "query_cursor_option", "set_cursor_option", report);
         }
 
@@ -1046,7 +1075,7 @@ impl WgcCapturer {
             return Err(native_failure(report, "start_capture_session", hr_start, "StartCapture 失败"));
         }
 
-        self.hmon = if window_size.is_none() { target } else { 0 };
+        self.hmon = if !window { target } else { 0 };
         self.pool_size = size;
         Ok(())
     }
