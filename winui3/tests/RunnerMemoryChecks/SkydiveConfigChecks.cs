@@ -69,10 +69,10 @@ internal static class SkydiveConfigChecks
             var manager = new ConfigManager(path);
             CheckLegacyKeys(manager, path);
             Check(!new AppConfig().Skydive.Enabled, "Fresh install exposed Skydive");
-            foreach (string section in new[] { "skydive", "skydrive" })
+            foreach (string sectionKey in new[] { "skydive", "skydrive" })
             {
                 File.WriteAllText(path, JsonSerializer.Serialize(new Dictionary<string, object> {
-                    [section] = new { control_enabled = true, external_enabled = true, voice_enabled = true, microphone_id = "fixture" }
+                    [sectionKey] = new { control_enabled = true, external_enabled = true, voice_enabled = true, microphone_id = "fixture" }
                 }));
                 var migrated = manager.LoadExisting();
                 Check(migrated.Skydive.Copy() is { Enabled: false, ControlEnabled: true, ExternalEnabled: true,
@@ -142,6 +142,7 @@ internal static class SkydiveConfigChecks
             copy.Skydive.PreferredMode = SkydiveConfig.Subscription;
             copy.Skydive.Profiles.RemoveAt(0);
             copy.Skydive.DefaultModel = "changed";
+            copy.Skydive.Enabled = true;
             copy.Skydive.ControlEnabled = copy.Skydive.ExternalEnabled = false;
             Check(copy.Skydive.DefaultEngine == "assigned/medium" && copy.Skydive.Profiles[0].EngineOverride == "assigned/low", "Live preferences lost");
             Check(restored.Skydive.Profiles.Count == 3 && restored.Skydive.DefaultModel == "vision", "Clone shared mutable state");
@@ -152,7 +153,7 @@ internal static class SkydiveConfigChecks
             using var doc = JsonDocument.Parse(File.ReadAllText(path));
             var section = doc.RootElement.GetProperty("skydive");
             Check(section.EnumerateObject().All(p => p.Name is "profiles" or "default_model" or "default_engine" or "preferred_mode" or "drive_profile_id" or "realtime_model" or "reasoning_effort" or "voice_enabled" or "microphone_id"
-                or "control_enabled" or "external_enabled"), "Unexpected account state");
+                or "enabled" or "control_enabled" or "external_enabled"), "Unexpected account state");
             foreach (var row in section.GetProperty("profiles").EnumerateArray())
                 Check(row.EnumerateObject().All(p => p.Name is "id" or "name" or "channel_id" or "process_exe" or "model_override" or "engine_override" or "instruction_template"
                     or "input_strategy" or "horizontal_percent" or "vertical_percent" or "invert_vertical"), "Unexpected live window state");
@@ -163,7 +164,7 @@ internal static class SkydiveConfigChecks
                 catch (UnauthorizedAccessException) { }
             }
             var afterFailure = manager.LoadExisting().Skydive;
-            Check(afterFailure.ControlEnabled && afterFailure.ExternalEnabled, "Failed save changed control preferences");
+            Check(!afterFailure.Enabled && afterFailure.ControlEnabled && afterFailure.ExternalEnabled, "Failed save changed control preferences");
             Check(afterFailure.PreferredMode == SkydiveConfig.Native, "Failed save changed connection mode");
             Check(afterFailure.Profiles.SequenceEqual(sky.Profiles) && afterFailure.DefaultEngine == sky.DefaultEngine &&
                   afterFailure.DefaultModel == sky.DefaultModel, "Failed save changed previous file");
