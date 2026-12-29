@@ -806,14 +806,18 @@ class CalendarConvergenceRetryBehavior:
 
 
 class CalendarLifecycleTests(unittest.TestCase):
+    runs = cs.read_text(cs.APP / 'Application/Runs/RunSessionOwner.cs')
     @classmethod
     def setUpClass(cls):
         vm = cs.APP / "ViewModels"
         cls.clock = cs.read_text(vm / "MainViewModel.CalendarClock.cs")
-        cls.dispatch = cs.read_text(vm / "MainViewModel.CalendarDispatch.cs")
+        cls.scheduler = cs.read_text(cs.APP / 'Application/Scheduling/CalendarScheduler.cs')
+        cls.dispatch = cs.read_text(cs.APP / 'Application/Scheduling/CalendarDispatch.cs')
+        cls.calendar_effects = cs.read_text(vm / 'MainViewModel.CalendarEffects.cs')
         cls.preparation = cs.read_text(cs.APP / "Services" / "CalendarChannelPreparation.cs")
         cls.daily = cs.read_text(vm / "MainViewModel.DailyOrchestration.cs")
         cls.connect = cs.read_text(vm / "MainViewModel.CalendarAutoConnect.cs")
+        cls.connect += cs.read_text(cs.APP / 'Models/CalendarLaunchContext.cs')
         cls.host = cs.read_text(vm / "MainViewModel.cs")
         cls.store = cs.read_text(cs.APP / "Services" / "CalendarStore.cs")
         cls.binding = cs.read_text(cs.APP / "Models" / "CalendarDispatchBinding.cs")
@@ -828,12 +832,12 @@ class CalendarLifecycleTests(unittest.TestCase):
         flow(self.clock, "HandleCalendarSystemTimeChanged",
              "TimeZoneInfo.ClearCachedData();", "HandleCalendarClockJump(DateTimeOffset.Now,")
         jump = flow(self.clock, "HandleCalendarClockJump",
-                    "nowWall > _calendarBaselineWall", "CollectMissedCalendarSlots(_calendarBaselineWall, nowWall, missed)",
-                    "ResetCalendarBaseline(now);", "_calendarHandledSlots.Add(item.Key)",
+                    "nowWall > _scheduler.BaselineWall", "CollectMissedCalendarSlots(_scheduler.BaselineWall, nowWall, missed)",
+                    "ResetCalendarBaseline(now);", "_scheduler.MarkMissed(item.Key)",
                     "AnnounceMissedCalendarSlots(missed, reason)")
         flow(self.clock, "HandleCalendarClockJump",
-             "_calendarPowerSuspended = false;", "AdvanceCalendarGeneration();",
-             "_calendarPending.Clear();")
+             "_calendarPowerSuspended = false;", "_scheduler.AdvanceCalendarGeneration();")
+        flow(self.scheduler, 'AdvanceCalendarGeneration', '_calendarPending.Clear();', 'previous.Cancel();')
         for body in (jump, cs.method_code(self.clock, "CollectMissedCalendarSlots"),
                      cs.method_code(self.clock, "AnnounceMissedCalendarSlots")):
             self.assertNotRegex(body, r"_calendarPending\.Enqueue|StartCalendar(?:Dispatch|SlotAsync)\(")
@@ -841,14 +845,17 @@ class CalendarLifecycleTests(unittest.TestCase):
     def assert_clock_coordinator_routes(self, clock, coordinator):
         tick = flow(clock, "EvaluateCalendarClock",
                     "if (_calendarPowerSuspended) return;",
-                    "var previous = new CalendarTimeSnapshot(", "var current = new CalendarTimeSnapshot(",
-                    "CalendarSchedule.Advance(previous, current, EnsureCalendarSlots, ref _calendarHandledDay, _calendarHandledSlots, _calendarMissedAnnounced)",
+                    "var current = new CalendarTimeSnapshot(", "_scheduler.Advance(current, EnsureCalendarSlots)",
                     "if (tick != CalendarTickKind.Normal)", "HandleCalendarClockJump(now, reason); return;",
-                    "if (current.Instant <= previous.Instant)",
-                    "dueSlots.Select(item => new PendingCalendarSlot(item.Day, item.SlotId, item.DisplayTime, _calendarGeneration))",
                     "missedSlots.Select(item => new MissedCalendarSlot(item.Key, item.MissedLabel))",
-                    "foreach (var item in due) _calendarPending.Enqueue(item);")
-        self.assertEqual(tick.count("_calendarPending.Enqueue("), 1)
+                    "_scheduler.DrainAsync(")
+        self.assertNotIn('_calendarPending', tick)
+        advance = flow(self.scheduler, 'Advance', 'var previous = _baseline;',
+                       'CalendarSchedule.Advance(previous, current, resolve, ref _handledDay, _handled, _announced)',
+                       'if (tick != CalendarTickKind.Normal) return', '_baseline = current;',
+                       'if (current.Instant <= previous.Instant)', 'foreach (var item in due)',
+                       '_calendarPending.Enqueue(new PendingCalendarSlot(item.Day, item.SlotId, item.DisplayTime, Generation))')
+        self.assertEqual(advance.count('_calendarPending.Enqueue('), 1)
         schedule = cs.read_text(cs.APP / 'Application/Scheduling/CalendarSchedule.cs')
         flow(schedule, 'Advance', 'CalendarTimeRules.ClassifyTick(previous, current);',
              'current.Instant <= previous.Instant', 'handled.Clear();', 'announced.Clear();',
@@ -865,11 +872,11 @@ class CalendarLifecycleTests(unittest.TestCase):
              "slot is null || string.IsNullOrWhiteSpace(slot.Id)", "queue is { Enabled: true }",
              "entry is { Enabled: true }", "CalendarTimeRules.TryParseMinute(slot.Time, out var minute)", "yield return new(")
         flow(clock, "CollectMissedCalendarSlots",
-             "CalendarCoordinator.ScanMissedWindow(windowStart, windowEnd,",
-             "EnsureCalendarSlots, CalendarSlotFullyRun, _calendarHandledSlots)")
+             "_scheduler.Missed(windowStart, windowEnd, EnsureCalendarSlots, CalendarSlotFullyRun)")
         flow(clock, "AnnounceStartupMissedCalendarSlots",
-             "CalendarCoordinator.ScanEarlierToday(nowWall, EnsureCalendarSlots,",
-             "CalendarSlotFullyRun, _calendarHandledSlots)", "AnnounceMissedCalendarSlots(")
+             "_scheduler.EarlierToday(nowWall, EnsureCalendarSlots, CalendarSlotFullyRun)", "AnnounceMissedCalendarSlots(")
+        self.assertIn('CalendarCoordinator.ScanMissedWindow(start, end, resolve, ran, _handled)', self.scheduler)
+        self.assertIn('CalendarCoordinator.ScanEarlierToday(wall, resolve, ran, _handled)', self.scheduler)
         flow(coordinator, "ScanMissedWindow", "CalendarMissedScanMaxDays", "endDay.AddDays(",
              "if (slot.Wall <= windowStart || slot.Wall > windowEnd) continue;",
              "if (fullyRun(day, slot.Slot) || !handled.Add(slot.Key)) continue;", "missed.Add(slot);")
@@ -901,17 +908,24 @@ class CalendarLifecycleTests(unittest.TestCase):
     def test_reload_invalidates_waiting_slots_on_read_failure_and_success(self):
         flow(self.clock, "ReloadCalendarClock",
              "catch (Exception error)", "_calendarModeActive = false;",
-             "AdvanceCalendarGeneration(); _calendarPending.Clear();", "return;",
+             "_scheduler.AdvanceCalendarGeneration();", "return;",
              "_calendarPlanRevision = document.Revision;", "_calendarModeActive = document.CalendarMode;",
-             "AdvanceCalendarGeneration(); _calendarPending.Clear();", "ResetCalendarBaseline(DateTimeOffset.Now);")
-        flow(self.clock, "DrainCalendarDispatchQueueAsync",
-             "var candidate = _calendarPending.Dequeue();",
-             "if (candidate.Generation != _calendarGeneration || !CalendarModeActive) continue;",
-             "pending = candidate;", "if (pending is not { } item) continue;",
-             "if (item.Generation != _calendarGeneration || !CalendarModeActive) return;",
-             "StartCalendarSlotAsync(item.Day, item.SlotId, _calendarPlanRevision, channelId: null, automatic: true,",
-             "stillCurrent: () => item.Generation == _calendarGeneration && CalendarModeActive",
-             "await dispatchTask;", "finally", "FinishCalendarDispatch()")
+             "_scheduler.AdvanceCalendarGeneration(reload: true);", "ResetCalendarBaseline(DateTimeOffset.Now);")
+        self.assert_drain()
+
+    def assert_drain(self):
+        flow(self.clock, 'EvaluateCalendarClock', '_scheduler.DrainAsync(action => RunOnUiThreadAsync(action),',
+             '() => CalendarModeActive', 'StartCalendarSlotAsync(day, slotId, _calendarPlanRevision,',
+             'channelId: null, automatic: true,', 'stillCurrent: stillCurrent, cancellationToken: token)', 'AppendLog')
+        flow(self.scheduler, 'DrainAsync', 'if (_dispatching ||', '_dispatching = true;', 'while (true)',
+             'await onOwner(', 'var candidate = _calendarPending.Dequeue();',
+             'if (candidate.Generation != Generation || !active()) continue;', 'pending = candidate;',
+             'var token = Token;', 'dispatch = start(candidate.Day, candidate.SlotId,',
+             '() => candidate.Generation == Generation && active(), token);', 'drained = true;',
+             'if (pending is not { } item || dispatch is null) continue;', 'await dispatch;',
+             'if (item.Generation != Generation || !active()) return;', 'log($"[日历定时] {item.DisplayTime}',
+             'finally', '_dispatching = false;', 'if (drained && active() && _calendarPending.Count > 0)',
+             '_ = DrainAsync(onOwner, active, start, log);')
 
     def test_automatic_minute_check_is_repeated_after_async_preflight(self):
         self.assertIn("bool automatic = false", cs.method_signature(self.dispatch, "StartCalendarSlotAsync"))
@@ -919,8 +933,8 @@ class CalendarLifecycleTests(unittest.TestCase):
                       cs.method_signature(self.dispatch, "StartCalendarSlotAsync"))
         flow(self.dispatch, "StartCalendarSlotAsync",
              "Interlocked.CompareExchange(ref _calendarStartGate, 1, 0)",
-             "var generation = Interlocked.Read(ref _calendarGeneration);",
-             "var generationToken = cancellationToken.CanBeCanceled ? cancellationToken : CalendarPreflightToken();",
+             "var generation = _scheduler.Generation;",
+             "var generationToken = cancellationToken.CanBeCanceled ? cancellationToken : _scheduler.Token;",
              "if (!CalendarPreflightCurrent(generation, stillCurrent, generationToken)) return",
              "policy = ChannelLaunchPolicy.OnlineOnly;", "ValidateCalendarStart(",
              "if (!CalendarPreflightCurrent(generation, stillCurrent, generationToken)) return",
@@ -930,7 +944,7 @@ class CalendarLifecycleTests(unittest.TestCase):
              "finally", "Volatile.Write(ref _calendarStartGate, 0);")
         flow(self.dispatch, "CompleteCalendarStart",
              "doc = CalendarPlans.Read();",
-             "ValidateCalendarStart(doc, day, slotId, expectedRevision, automatic, DateTimeOffset.Now,",
+             "ValidateCalendarStart(doc, day, slotId, expectedRevision, automatic, effects.Now,",
              "if (validation is not null) return validation;", "CalendarCoordinator.TryClaimMany(")
         flow(self.coordinator, "ValidateCalendarStart",
              "if (day != DailyCalendar.Today(now, TimeZoneInfo.Local)) return",
@@ -941,13 +955,13 @@ class CalendarLifecycleTests(unittest.TestCase):
     def test_stale_generation_cancels_preflight_and_releases_the_start_gate(self):
         start = flow(self.dispatch, "StartCalendarSlotAsync",
                      "Interlocked.CompareExchange(ref _calendarStartGate, 1, 0)",
-                     "var generation = Interlocked.Read(ref _calendarGeneration);",
-                     "var generationToken = cancellationToken.CanBeCanceled ? cancellationToken : CalendarPreflightToken();",
+                     "var generation = _scheduler.Generation;",
+                     "var generationToken = cancellationToken.CanBeCanceled ? cancellationToken : _scheduler.Token;",
                      "if (!CalendarPreflightCurrent(generation, stillCurrent, generationToken)) return CalendarStartStaleMessage;",
                      "var checks = targets.Length == 0", "await Task.WhenAll(",
                      "if (!CalendarPreflightCurrent(generation, stillCurrent, generationToken)) return CalendarStartStaleMessage;",
-                     "await RunOnUiThreadAsync(() =>",
-                     "if (generation != Interlocked.Read(ref _calendarGeneration) || "
+                     "await effects.OnOwner(() =>",
+                     "if (generation != _scheduler.Generation || "
                      "generationToken.IsCancellationRequested || "
                      "(stillCurrent is not null && !stillCurrent()))",
                      "catch (OperationCanceledException) when ( "
@@ -959,12 +973,9 @@ class CalendarLifecycleTests(unittest.TestCase):
         flow(self.dispatch, "CheckCalendarTargetAsync",
              "await CalendarChannelPreparation.PreflightAsync(policy,",
              "() => EnsureCalendarPreflightCurrent(generation, stillCurrent, cancellationToken),",
-             "var result = await CheckChannelAgentAsync(check.Target);",
+             "var result = await effects.CheckAgent(check.Target);",
              "new CalendarChannelPreparation.AgentObservation(result.Ready,",
-             "() => Task.Run(() =>",
-             "ChannelReadinessProbe.CheckReadiness(check.Channel.Host,",
-             "check.Channel.User, check.Channel.CredentialSaved, check.Channel.BridgePath)",
-             "new CalendarChannelPreparation.RdpObservation(readiness.CredentialSaved,",
+             "() => effects.CheckRdp(check.Channel),",
              "cancellationToken);", "return error is null ?",
              "catch (OperationCanceledException) when ( "
              "!CalendarPreflightCurrent(generation, stillCurrent, cancellationToken))")
@@ -980,47 +991,37 @@ class CalendarLifecycleTests(unittest.TestCase):
         self.assertEqual(check.count("checkAgent()"), 1)
         self.assertEqual(check.count("checkRdp()"), 1)
 
-        advance = flow(self.clock, "AdvanceCalendarGeneration",
+        advance = flow(self.scheduler, "AdvanceCalendarGeneration",
                        "Interlocked.Increment(ref _calendarGeneration);",
                        "Interlocked.Exchange(ref _calendarPreflightGeneration, new CancellationTokenSource());",
-                       "previous.Cancel();")
-        self.assertIn("private CancellationToken CalendarPreflightToken()", self.clock)
+                       "_calendarPending.Clear();", "previous.Cancel();")
+        self.assertIn('Generation => Interlocked.Read(ref _calendarGeneration)', self.scheduler)
+        self.assertIn('Token => Volatile.Read(ref _calendarPreflightGeneration).Token', self.scheduler)
+        for fragment in ('Task.Run(() =>', 'ChannelReadinessProbe.CheckReadiness(channel.Host, channel.User, channel.CredentialSaved, channel.BridgePath)',
+                         'new CalendarChannelPreparation.RdpObservation(readiness.CredentialSaved,', 'CheckChannelAgentAsync(target)'):
+            self.assertIn(fragment, cs.collapse_ws(self.calendar_effects))
         self.assertIn(
             "private bool CalendarPreflightCurrent(long generation, Func<bool>? stillCurrent, "
             "CancellationToken cancellationToken) => "
-            "generation == Interlocked.Read(ref _calendarGeneration) && "
+            "generation == _scheduler.Generation && "
             "!cancellationToken.IsCancellationRequested && "
             "(stillCurrent is null || stillCurrent());",
             cs.collapse_ws(self.dispatch))
-        for method, step in (
-                ("ReloadCalendarClock", "AdvanceCalendarGeneration(); _calendarPending.Clear();"),
-                ("OnCalendarPowerModeChanged", "AdvanceCalendarGeneration(); _calendarPending.Clear();"),
-                ("HandleCalendarClockJump", "AdvanceCalendarGeneration(); _calendarPending.Clear();")):
-            self.assertIn(step, cs.method_code(self.clock, method), method)
-        flow(self.clock, "DrainCalendarDispatchQueueAsync",
-             "var generationToken = CalendarPreflightToken();",
-             "StartCalendarSlotAsync(item.Day, item.SlotId, _calendarPlanRevision,",
-             "stillCurrent: () => item.Generation == _calendarGeneration && CalendarModeActive",
-             "cancellationToken: generationToken);")
+        for method in ('ReloadCalendarClock', 'OnCalendarPowerModeChanged', 'HandleCalendarClockJump'):
+            self.assertIn('_scheduler.AdvanceCalendarGeneration();', cs.method_code(self.clock, method), method)
+        self.assert_drain()
 
     def test_cross_minute_and_new_queue_are_not_blocked_by_stale_results(self):
-        self.assertIn("DateTimeOffset.Now", cs.method_code(self.dispatch, "CompleteCalendarStart"))
+        self.assertIn('ICalendarEffects.Now => DateTimeOffset.Now', self.calendar_effects)
         flow(self.dispatch, "CompleteCalendarStart",
              "doc = CalendarPlans.Read();", "ValidateCalendarStart(doc, day, slotId, expectedRevision, automatic,",
-             "DateTimeOffset.Now,", "CalendarCoordinator.TryClaimMany(")
-        drain = cs.method_code(self.clock, "DrainCalendarDispatchQueueAsync")
-        flow(self.clock, "DrainCalendarDispatchQueueAsync",
-             "while (true)", "await dispatchTask;",
-             "if (item.Generation != _calendarGeneration || !CalendarModeActive) return;",
-             "AppendLog($\"[日历定时] {item.DisplayTime}")
+             "effects.Now,", "if (!currentRequest()", "CalendarCoordinator.TryClaimMany(")
+        drain = cs.method_code(self.scheduler, 'DrainAsync')
+        self.assert_drain()
         self.assertNotIn("catch (OperationCanceledException) { break; }", drain)
         self.assertIn("catch (OperationCanceledException) when ( "
                       "!CalendarPreflightCurrent(generation, stillCurrent, generationToken))",
                       cs.method_code(self.dispatch, "StartCalendarSlotAsync"))
-        flow(self.clock, "FinishCalendarDispatch",
-             "_calendarDispatching = false;",
-             "if (_calendarDispatchDrained && _calendarModeActive && _calendarPending.Count > 0)",
-             "StartCalendarDispatch();")
 
     def test_dispatch_binding_carries_token_by_batch_and_session_identity(self):
         signature = cs.collapse_ws(cs.method_signature(self.binding, "CalendarDispatchBinding"))
@@ -1095,7 +1096,7 @@ class CalendarLifecycleTests(unittest.TestCase):
              "_bySession.Remove(session);",
              "PruneAttemptsLocked();")
 
-        context = cs.collapse_ws(cs.read_text(cs.APP / "ViewModels" / "MainViewModel.CalendarAutoConnect.cs"))
+        context = cs.collapse_ws(self.connect)
         for token in (
                 "private string _sessionId = string.Empty;",
                 "internal bool TryBindSession(string sessionId)",
@@ -1144,14 +1145,13 @@ class CalendarLifecycleTests(unittest.TestCase):
              "string.Equals(binding.Token, context.Token, StringComparison.Ordinal)",
              "binding.Revision == context.Revision",
              "binding.ExecutionScope == context.ExecutionScope")
-        flow(self.daily, "AddDailyScopes",
-             "var session = RegisterDailyScope(entry.Channel, entry.Tasks.Count);",
-             "registered.Add((entry, session));",
-             "if (!BindCalendarSession(session, context, _runBatch.Id))",
-             "FinishScopeStartup(session, \"日历会话归属已变化\", _runBatch.Id, commandId: null);",
-             "continue;",
-             "remote.Add(entry);",
-             "_ = RunChannelsAsync(remote, policy: policy, contexts: contexts);")
+        flow(self.runs, 'AppendScheduled', 'RegisterAdditional(entry.Channel, entry.Tasks.Count, "daily")',
+             'registered.Add((entry, run));', 'registered.Where(pair => bind(pair.Plan, pair.Session))',
+             'if (remote.Count > 0 && ReferenceEquals(batch, _batch)) launch(remote);')
+        flow(self.daily, 'AddDailyScopes', 'Runs.AppendScheduled(plan,',
+             'if (BindCalendarSession(session, context, _runBatch.Id)) return true;',
+             'FinishScopeStartup(session, "日历会话归属已变化", _runBatch.Id, commandId: null);',
+             'return false;', '_ = RunChannelsAsync(remote, policy: policy, contexts: contexts)')
 
     def test_conflicting_queues_do_not_consume_capacity_or_receive_claims(self):
         flow(self.dispatch, "ApplyCalendarSlotConflicts",
@@ -1182,7 +1182,7 @@ class CalendarLifecycleTests(unittest.TestCase):
         flow(self.dispatch, "CompleteCalendarStart",
              "var plans = ResolveCalendarSlot(doc, activeSlot, channelId, checkedTargets, policy);",
              "var ready = plans.Where(item => item.Ready).ToList();",
-             "CalendarSchedule.Claim(ready, day, activeSlot, DateTimeOffset.Now,",
+             "CalendarSchedule.Claim(ready, day, activeSlot, effects.Now,",
              "plan => plan.ChannelId, plan => plan.TaskNames", "CalendarCoordinator.TryClaimMany(")
         flow(self.coordinator, "CreateCandidates<T>", "foreach (var plan in ready)",
              "ChannelId = channelId(plan)", "Token = Guid.NewGuid()")
@@ -1207,7 +1207,7 @@ class CalendarLifecycleTests(unittest.TestCase):
              "var contexts = claims.Where(item => !item.Plan.Local",
              "item => item.Plan.ChannelId, item => new CalendarLaunchContext(",
              'item.Run.Token, GetAgentTarget(item.Plan.Channel!)', 'CalendarSchedule.Dispatch(IsRunning,',
-             '() => StartCore(execution, policy, contexts),', '() => AddDailyScopes(execution, policy, contexts)')
+             '() => effects.StartScheduledBatch(execution, policy, contexts),', '() => effects.AddDailyScopes(execution, policy, contexts)')
 
     def test_handoff_excludes_prior_session_and_marks_unattached_claims_failed(self):
         flow(self.dispatch, "CalendarSessionHandedOff",
@@ -1220,7 +1220,7 @@ class CalendarLifecycleTests(unittest.TestCase):
              "return isPending(current);",
              "return localRunnerStarted(current) && (isPending(current) || completionReported(current));")
         flow(self.dispatch, "CompleteCalendarStart",
-             "var beforeSessions = claimedPlans.ToDictionary(", "StartCore(", "batchId = _runBatch.Id;",
+             'var beforeSessions = claimedPlans.ToDictionary(', 'StartScheduledBatch(', 'batchId = _runBatch.Id;',
              "beforeSessions.TryGetValue(plan.ChannelId,",
              "CalendarSessionHandedOff(!plan.Local, previous, current)) attached[plan] = current;",
              "foreach (var (plan, run) in claims)",
@@ -1389,32 +1389,23 @@ class CalendarLifecycleTests(unittest.TestCase):
     def test_clock_jump_power_and_stale_callbacks_invalidate_old_generation(self):
         flow(self.clock, "OnCalendarPowerModeChanged",
              "PowerModes.Suspend", "_calendarPowerSuspended = true;",
-             "AdvanceCalendarGeneration();", "_calendarPending.Clear();",
+             "_scheduler.AdvanceCalendarGeneration();",
              "PowerModes.Resume", "HandleCalendarClockJump(DateTimeOffset.Now,")
         jump = flow(self.clock, "HandleCalendarClockJump",
                     "_calendarPowerSuspended = false;",
-                    "AdvanceCalendarGeneration();", "_calendarPending.Clear();",
-                    "nowWall > _calendarBaselineWall",
-                    "CollectMissedCalendarSlots(_calendarBaselineWall, nowWall, missed)",
+                    "_scheduler.AdvanceCalendarGeneration();",
+                    "nowWall > _scheduler.BaselineWall",
+                    "CollectMissedCalendarSlots(_scheduler.BaselineWall, nowWall, missed)",
                     "ResetCalendarBaseline(now);",
-                    "foreach (var item in missed) _calendarHandledSlots.Add(item.Key);",
+                    "foreach (var item in missed) _scheduler.MarkMissed(item.Key);",
                     "AnnounceMissedCalendarSlots(missed, reason)")
         self.assertNotRegex(jump, r"_calendarPending\.Enqueue|StartCalendar(?:Dispatch|SlotAsync)\(")
         flow(self.clock, "AnnounceMissedCalendarSlots",
              "if (!_dispatcher.HasThreadAccess)", "var copy = missed.ToArray();",
-             "var generation = _calendarGeneration;",
-             "if (generation != _calendarGeneration || !_calendarModeActive) return;",
+             "var generation = _scheduler.Generation;",
+             "if (generation != _scheduler.Generation || !_calendarModeActive) return;",
              "AnnounceMissedCalendarSlots(copy, reason)")
-        flow(self.clock, "DrainCalendarDispatchQueueAsync",
-             "dispatch = StartCalendarSlotAsync(item.Day, item.SlotId, _calendarPlanRevision,",
-             "stillCurrent: () => item.Generation == _calendarGeneration && CalendarModeActive",
-             "await dispatchTask;",
-             "if (item.Generation != _calendarGeneration || !CalendarModeActive) return;",
-             "AppendLog($\"[日历定时] {item.DisplayTime}")
-        flow(self.clock, "FinishCalendarDispatch",
-             "_calendarDispatching = false;",
-             "if (_calendarDispatchDrained && _calendarModeActive && _calendarPending.Count > 0)",
-             "StartCalendarDispatch();")
+        self.assert_drain()
 
     def test_store_keeps_claims_unique_and_binds_each_run_to_its_first_batch(self):
         self.assertIn("public bool NoteBatch(string token, string batchId, string status, "
@@ -1490,7 +1481,7 @@ class CalendarLifecycleTests(unittest.TestCase):
              "store.TryClaimMany(candidates.Select(item => item.Run).ToList(), expectedRevision, "
              "allowHistoricalRepeat: !automatic);")
         flow(self.dispatch, "CompleteCalendarStart",
-             "CalendarSchedule.Claim(ready, day, activeSlot, DateTimeOffset.Now,",
+             "CalendarSchedule.Claim(ready, day, activeSlot, effects.Now,",
              "CalendarCoordinator.TryClaimMany(CalendarPlans, candidates, expectedRevision, automatic));")
         flow(self.dispatch, "CompleteCalendarStart",
              "var attached = new Dictionary<CalendarQueuePlan, RdpChannelSession>();",
@@ -1507,7 +1498,7 @@ class CalendarLifecycleTests(unittest.TestCase):
              "（{plan.ChannelName}）。\");")
 
     def test_one_connection_context_binds_one_batch_and_one_command(self):
-        context = cs.read_text(cs.APP / "ViewModels" / "MainViewModel.CalendarAutoConnect.cs")
+        context = cs.read_text(cs.APP / 'Models/CalendarLaunchContext.cs')
         for token in (
             "private string _batchId = string.Empty;",
             "private string _commandId = string.Empty;",
@@ -1580,7 +1571,7 @@ class CalendarLifecycleTests(unittest.TestCase):
                     "dispatchIssue = \"日历指令归属已变化\";",
                     "if (dispatchIssue is not null) { await FinishStartupOnUiAsync(session, dispatchIssue, commandId, "
                     "commandId: commandId); return; }",
-                    "batch.TakeWriteDirective(session, command.Id)",
+                    'Runs.AuthorizeRemote(batch, session, command.Id)',
                     "ObserveDispatchFact(session, DispatchFactKind.WriteStarted, commandId: command.Id);",
                     "!ReferenceEquals(batch, _runBatch) || !batch.IsPending(session)",
                     "var lateIssue = calendar is null ? null : CalendarLaunchIssue(session, calendar, requireOnline: true);",
@@ -1631,7 +1622,7 @@ class CalendarLifecycleTests(unittest.TestCase):
         packed = cs.collapse_ws(cs.mask_csharp(self.dispatch, keep_strings=True))
         cs.require_in_order(
             packed,
-            "private bool BindCalendarSession(RdpChannelSession session, CalendarLaunchContext context, string batchId)",
+            "internal bool BindCalendarSession(RdpChannelSession session, CalendarLaunchContext context, string batchId)",
             "if (normalizedBatch.Length == 0 ||",
             "(context.BatchId.Length > 0 &&",
             "!string.Equals(context.BatchId, normalizedBatch, StringComparison.Ordinal)))",
@@ -1643,16 +1634,15 @@ class CalendarLifecycleTests(unittest.TestCase):
 
     def test_daily_scope_and_complete_start_bind_failures_are_not_dispatched(self):
         daily = flow(self.daily, "AddDailyScopes",
-                     "if (contexts is not null)",
+                     'if (contexts is null) return true;',
                      "if (!contexts.TryGetValue(entry.Channel.Id, out var context))",
                      "FinishScopeStartup(session, \"缺少日历派发占用\", _runBatch.Id, commandId: null);",
-                     "continue;",
-                     "if (!BindCalendarSession(session, context, _runBatch.Id))",
+                     'return false;',
+                     'if (BindCalendarSession(session, context, _runBatch.Id)) return true;',
                      "FailureLog.Write(\"calendar.session-binding-rejected\"",
                      "FinishScopeStartup(session, \"日历会话归属已变化\", _runBatch.Id, commandId: null);",
-                     "continue;",
-                     "remote.Add(entry);",
-                     "_ = RunChannelsAsync(remote, policy: policy, contexts: contexts);")
+                     'return false;', '_ = RunChannelsAsync(remote, policy: policy, contexts: contexts)')
+        flow(self.runs, 'AppendScheduled', 'registered.Where(pair => bind(pair.Plan, pair.Session))', 'launch(remote);')
         self.assertNotIn("BindCalendarSession(session, context, _runBatch.Id);", daily)
         flow(self.dispatch, "CompleteCalendarStart",
              "var handedOff = attached.TryGetValue(plan, out var attachedSession) && attachedSession is not null;",
@@ -1676,7 +1666,7 @@ class CalendarLifecycleTests(unittest.TestCase):
     def test_automatic_start_keeps_legacy_daily_orchestration_duplicate_guard(self):
         flow(self.dispatch, "CompleteCalendarStart",
              "if (automatic)",
-             "legacy = DailyPlans.Read();",
+             "legacy = effects.ReadLegacy();",
              "catch (Exception error)",
              "\"未启动：旧版每日编排记录（daily_orchestration.json）损坏或无法读取，无法确认今天是否已派发。请修复旧文件后重试。\"",
              "if (legacy.Runs is not null && legacy.Runs.ContainsKey(DailyCalendar.Key(day)))",
@@ -1760,7 +1750,7 @@ class CalendarLifecycleTests(unittest.TestCase):
              "cancellationToken))",
              "confirmed = true;",
              "if (!CalendarConvergenceRequestCurrent(run, request)) return;",
-             "FinishScopeStartup(request.Session, request.Status, request.BatchId, commandId: null);",
+             "Runs.Fail(request.Session, request.Status, request.BatchId, commandId: null);",
              "converged = true;",
              "if (converged || attemptConverged) return;",
              "var deferred = false;",
@@ -1783,15 +1773,17 @@ class CalendarLifecycleTests(unittest.TestCase):
              "if (!generationToken.IsCancellationRequested) RetryPendingCalendarDispatchConvergence();")
         lifecycle = cs.read_text(cs.APP / 'Application/Runs/RunLifecycle.cs')
         flow(lifecycle, 'StopAll', 'batch.RequestAbort();', 'cancelCalendar();', 'observer.Stop(batch.Id, scriptOnly);')
-        flow(self.host, 'Stop', 'RunLifecycle.StopAll(',
-             'CancelCalendarDispatchConvergence("dispatch.calendar-convergence-stop", batch.Id),')
-        flow(self.host, "BeginRunBatch",
-             'CancelCalendarDispatchConvergence("dispatch.calendar-convergence-reset", _runBatch.Id);')
+        flow(self.runs, 'Stop', 'RunLifecycle.StopAll(', 'effects.CancelCalendar("dispatch.calendar-convergence-stop", batch.Id),')
+        flow(self.runs, 'BeginBatch', 'effects.Reset();', '_observer.Release(_batch.Id);', '_batch = new RunBatch')
+        self.assertIn('CancelCalendarDispatchConvergence("dispatch.calendar-convergence-reset", _runBatch.Id);', self.host)
         flow(lifecycle, 'CompletePart', 'batch.TryCompleteAndRetire(session, result, releaseCalendar,',
              'PublishAccepted(', 'batch.TryFinalizeAndRetire(cancelCalendar,')
-        flow(self.host, 'FinishRunPart', 'RunLifecycle.CompletePart(',
-             '() => ReleaseCalendarDispatchSession(session),',
-             '() => CancelCalendarDispatchConvergence("dispatch.calendar-convergence-complete", batch.Id))) return;')
+        flow(self.runs, 'Complete', 'RunLifecycle.CompletePart(',
+             '() => effects.ReleaseCalendar(session),',
+             '() => effects.CancelCalendar("dispatch.calendar-convergence-complete", batch.Id))) return;')
+        effects = cs.read_text(cs.APP / 'ViewModels/MainViewModel.RunEffects.cs')
+        self.assertIn('=> ReleaseCalendarDispatchSession(session);', effects)
+        self.assertIn('=> CancelCalendarDispatchConvergence(operation, batchId);', effects)
         batch = cs.read_text(cs.APP / "Services/RunBatch.cs")
         flow(batch, "TryCompleteAndRetire", "if (!TryComplete(session, result)) return false;",
               'RetireStep("run.release-calendar-session", releaseCalendar);',
@@ -1814,7 +1806,7 @@ class CalendarLifecycleTests(unittest.TestCase):
              "_calendarBindings.Clear();",
              "_calendarBindings.ReleaseBatch(normalizedBatch);")
         flow(self.dispatch, "RetryPendingCalendarDispatchConvergence",
-             "if (!_dispatcher.HasThreadAccess)",
+             "if (!effects.OnOwnerThread)",
              "Post(RetryPendingCalendarDispatchConvergence",
              "var lifetime = _calendarConvergenceLifetime;",
              "if (!_runBatch.IsPending(request.Session) ||",

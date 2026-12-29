@@ -31,7 +31,7 @@ internal interface IMcpStartHost
     void SaveConfig();
     void RejectCompatibility(TaskCompatibilityIssue issue);
     void StartBatch(ExecutionPlan plan);
-    void Append(ChannelPlan target);
+    bool Append(ChannelPlan target);
 }
 
 // A configured channel and a runtime projection have different types but the same explicit lookup order.
@@ -145,7 +145,7 @@ internal sealed class McpTaskStart(IMcpStartHost host) : IMcpTaskStart
         if (host.IsActive(target.Channel.Id))
             return Reply(false, $"通道「{target.Channel.DisplayName}」已在运行中。", target.Channel.Id);
         if (host.Stopping) return Reply(false, "当前队列正在停止，请稍后再试。");
-        host.Append(target);
+        if (!host.Append(target)) return Reply(false, "已达到并发上限，或该目标代理正在执行其他通道的任务。", target.Channel.Id);
         return Reply(true, $"已为通道「{target.Channel.DisplayName}」追加启动任务。", target.Channel.Id);
     }
 

@@ -24,6 +24,7 @@ from unittest.mock import patch
 
 APP = Path(__file__).resolve().parents[1] / "src/Yomori.App"
 HOST = "ViewModels/MainViewModel"
+FEEDBACK = 'Application/Feedback/RunLogFeedback'
 DETAIL = "Views/StatsPage.ErrorLog"
 
 
@@ -249,14 +250,21 @@ class LogLifecycleChecks(unittest.TestCase):
         self.assertIn("identity == Identity && generation == Generation", source("TaskLogModel"))
 
     def test_archive_body_is_independent_of_panel_visibility_and_analysis_ledger(self):
-        self.assert_ordered(member(HOST, "OnExternalLogLine"), "ExternalLogFilter.ShouldArchive(",
-                            "ExternalLogText(item.Line.ArchiveText,", "TaskLogFindings.Append(",
+        self.assertIn('_logFeedback.OnExternalLogLine(session, item)', member(HOST, 'StartLocalRunCore'))
+        self.assertIn('TaskLogModel.IsCurrentAnalysis, ExternalLogFilter.ShouldArchive', source(FEEDBACK))
+        self.assertIn('TaskLogFindings.Append(', source(FEEDBACK))
+        self.assert_ordered(member(FEEDBACK, "OnExternalLogLine"), "shouldArchive(", 'omitted % 500 == 0',
+                            "ExternalLogText(item.Line.ArchiveText,", "archive(ExternalLogStore.LocalChannelTag,",
                             "if (item.Line.PanelText.Length == 0) return;")
         shape = member("AgentLogProjector", "Shape")
         self.assertIn("Message = line.PanelText", shape)
         self.assertIn("ArchiveMessage = line.ArchiveText", shape)
-        self.assert_ordered(member(HOST, "ArchiveChannelLog"), "ExternalLogFilter.ShouldArchive(",
-                            "log.ArchiveMessage ?? log.Message", "TaskLogFindings.Append(")
+        self.assert_ordered(member(FEEDBACK, "ArchiveChannelLog"), "shouldArchive(",
+                            "log.ArchiveMessage ?? log.Message", "archive(channel, time,")
+        self.assert_ordered(member(FEEDBACK, 'OnExternalLogLine'), '_localLiveLogs.Enqueue(', '_localLiveLogs.Count > 4000',
+                            '_localLiveLogs.TryDequeue(', 'Schedule(item.RunId, false)')
+        self.assert_ordered(member(FEEDBACK, 'Drain'), 'i < 500', 'display(entry.Session, entry.Item, text)',
+                            'finally', 'Volatile.Write(ref _pending, 0)', 'Schedule(next.Item.RunId, true)')
         self.assert_ordered(member("TaskLogFindings", "Append"), "lock (WriteLock)", "offset = stream.Position",
                             "stream.Write(bytes)", "stream.Flush()", "if (analyzed || findings.Count > 0)",
                             "new LiveRow(offset, offset + bytes.Length, analyzed, RowSignature(row)", "events.Write(")
@@ -438,30 +446,30 @@ class LogLifecycleChecks(unittest.TestCase):
 
         poll = member(HOST, "PollChannelAsync")
         self.assert_ordered(poll, "session.ReadPollSnapshot(", "ArchiveChannelLog(channel, commandId, log, captureModelErrors)")
-        archive = member(HOST, "ArchiveChannelLog")
+        archive = member(FEEDBACK, "ArchiveChannelLog")
         self.assert_ordered(
             archive,
             "var modelErrors =",
             "BuildCaptureFindings(",
             "log.RawCaptureId",
-            "TaskLogFindings.Append(",
+            "archive(channel, time,",
         )
         self.assertIn("modelErrors || string.IsNullOrEmpty(log.AnalysisModelIdentity)", archive)
         self.assertNotIn("TryCaptureModelLogError", archive)
 
-        local = member(HOST, "OnExternalLogLine")
+        local = member(FEEDBACK, "OnExternalLogLine")
         self.assert_ordered(
             local,
             "item.Line.ArchiveText",
             "item.Line.AnalysisErrors",
             "BuildCaptureFindings(",
             "item.Line.ErrorCaptureId",
-            "TaskLogFindings.Append(",
+            "archive(ExternalLogStore.LocalChannelTag,",
         )
         self.assertNotIn("hasModelCapture", local)
         self.assertIn("modelErrors || string.IsNullOrEmpty(item.Line.AnalysisModelIdentity)", local)
 
-        findings = member(HOST, "BuildCaptureFindings")
+        findings = member(FEEDBACK, "BuildCaptureFindings")
         self.assert_ordered(
             findings,
             "if (analysisErrors.Count > 0 && (includeAnalysis || captureId.Length > 0))",
@@ -871,7 +879,12 @@ class LogLifecycleChecks(unittest.TestCase):
         self.assertIn("IsAbnormal = info.IsAbnormal", member(HOST, "OnRunnerTaskCompleted"))
         for name in ("OnRunnerTaskCompleted", "OnRunnerFinished", "ApplyChannelTick", "ReportSessionCompletion", "FinishRunPart"):
             with self.subTest(name=name):
-                self.assertNotRegex(member(HOST, name), r"TaskLogModel|AnalysisErrors|ModelBoundary|ExternalLogKind|PanelKind")
+                if name == 'FinishRunPart':
+                    self.assertIn('Runs.Complete(session, result, correlation, publish)', source(HOST))
+                    body = member('Application/Runs/RunSessionOwner', 'Complete')
+                else:
+                    body = member(HOST, name)
+                self.assertNotRegex(body, r"TaskLogModel|AnalysisErrors|ModelBoundary|ExternalLogKind|PanelKind")
 
     def test_model_and_history_services_have_no_direct_control_side_effects(self):
         # Live entry points still own the actual capture call, but model and history

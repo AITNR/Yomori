@@ -16,7 +16,7 @@ namespace Yomori.Services;
 /// <para>⚠️ 纯 BCL：Services 目录会被 Yomori.Agent 工程「链接 + 排除」复用编译，
 /// 本文件不能出现 Microsoft.UI.Xaml / WinUI 任何类型。</para>
 /// </summary>
-public static class AgentStartGate
+public static partial class AgentStartGate
 {
     public sealed class Result
     {
@@ -118,14 +118,6 @@ public static class AgentStartGate
         RdpSessionService.IsAgentDeployed,
         RdpSessionService.AgentExeName,
         RdpSessionService.LegacyAgentExeName);
-
-    internal readonly record struct Target(string Name, string Host, string User, string TaskChannelId,
-        int AgentPort, string? BridgePath, bool AllowLegacyTask);
-
-    internal readonly record struct Check(Target Channel, bool IsLocal, string? DeploymentIssue, string? AutoStartIssue)
-    {
-        public bool Ready => DeploymentIssue is null && AutoStartIssue is null;
-    }
 
     internal static Check CheckTarget(Target target) => ChannelReadinessProbe.CheckTarget(target);
 

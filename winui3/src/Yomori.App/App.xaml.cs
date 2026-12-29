@@ -18,6 +18,8 @@ public partial class App : Application
 
     internal static ViewModels.HomePageModel Home { get; private set; } = null!;
     internal static ViewModels.BooleanSettingsModel BooleanSettings { get; private set; } = null!;
+    internal static UseCases.Configuration.MirrorCredentialCommands MirrorCredentials { get; } = new(
+        () => !string.IsNullOrEmpty(MirrorChyanUpdate.ReadCdk()), MirrorChyanUpdate.SaveCdk, MirrorChyanUpdate.ClearCdk);
     internal static ViewModels.ILegacyTaskSession CreateLegacyTaskSession() => new ViewModels.MainViewModel.LegacyTaskPageSession(ViewModel);
     internal static ViewModels.ITaskPage TaskPage => ViewModel;
     internal static ViewModels.ITaskPersistenceProbe TaskProbe => ViewModel;
@@ -90,8 +92,11 @@ public partial class App : Application
 
         ViewModel.Initialize();
 
-        var queueHost = new ViewModels.MainViewModel.McpStartHost(ViewModel);
         var owner = ViewModel;
+        var queueHost = new McpRunPort(owner.Runs, () => owner.Config, () => owner.Tasks,
+            () => ScriptTransferGate.BlocksStart, () => owner.SaveConfig(),
+            issue => owner.LogCompatibilityRejection("mcp-start", issue),
+            () => owner.PanelStatusText, () => owner.PanelCurrentTask, () => owner.PanelProgressText);
         var edits = new McpEditPort(() => owner.Config, () => owner.Tasks, () => owner.CanEditMcpConfiguration,
             owner.SaveMcpConfiguration, owner.RefreshMcpDisplayPreferences, owner.RefreshMcpAppearance,
             () => owner.ChannelRemovalBusy, owner.RemoveAssociatedChannel,

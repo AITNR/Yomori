@@ -112,6 +112,7 @@ internal static class TaskEditingChecks
 
     private sealed class QueueHost(TaskConfig[] tasks) : IMcpQueueHost
     {
+        public bool StartPending { get; set; }
         public IReadOnlyList<TaskConfig> ConfiguredTasks => tasks;
         public IReadOnlyList<RdpChannel> Channels => [new() { Id = "a", User = "userA" }];
         public string CurrentTask => "now";
@@ -146,6 +147,10 @@ internal static class TaskEditingChecks
         host.IsRunning = true;
         Assert(queue.Stop(null, false).IsRunning && host.Stops.Count == 2 && host.Stops[0] == ("a", true) &&
             host.Stops[1] == ((string?)null, false), "stop request is not completion");
+        host.IsRunning = false;
+        host.StartPending = true;
+        Assert(queue.Stop(null, true) == (true, false) && host.Stops.Count == 3 &&
+            host.Stops[2] == ((string?)null, true), "global stop reaches pending preflight without claiming a running batch");
     }
 
     private static void ProjectedTogglesAreAtomicAndUndoOnlyOwnWrites()

@@ -11,6 +11,7 @@ internal interface IMcpQueueHost
     IReadOnlyList<RdpChannel> Channels { get; }
     IReadOnlyList<TaskConfig> ConfiguredTasks { get; }
     bool IsRunning { get; }
+    bool StartPending { get; }
     string CurrentTask { get; }
     string Progress { get; }
     void RequestStop(string? channel, bool scriptOnly);
@@ -65,7 +66,7 @@ internal sealed class McpQueue(IMcpQueueHost host, ApplyTaskToggles editor) : IM
 
     public (bool Requested, bool IsRunning) Stop(string? channel, bool scriptOnly)
     {
-        var requested = channel is not null || host.IsRunning;
+        var requested = channel is not null || host.IsRunning || host.StartPending;
         if (requested) host.RequestStop(channel, scriptOnly);
         return (requested, host.IsRunning);
     }

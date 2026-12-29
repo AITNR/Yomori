@@ -22,7 +22,11 @@ class Dev45Boundaries(unittest.TestCase):
             self.assertNotIn(forbidden, lifecycle)
         vm = read('ViewModels/MainViewModel.cs')
         self.assertNotIn('ObserveDispatchFactCore(', vm)
-        self.assertEqual(vm.count('RunLifecycle.Observe('), 1)
+        owner = read('Application/Runs/RunSessionOwner.cs')
+        self.assertEqual(vm.count('Runs.Observe('), 1)
+        self.assertEqual((owner + vm).count('RunLifecycle.Observe('), 1)
+        self.assertIn('new McpRunPort(owner.Runs,', read('App.xaml.cs'))
+        self.assertNotIn('McpStartHost(', read('App.xaml.cs'))
         self.assertIn('RunOnUiThreadSync(Observe,', vm)
 
     def test_pages_use_composed_commands_and_detached_home_data(self):
@@ -51,11 +55,28 @@ class Dev45Boundaries(unittest.TestCase):
         bindings = read('ViewModels/MainViewModel.PageBindings.cs')
         self.assertIn('ILogsPage.FilteredLogLines => _logRows ??= new(FilteredLogLines)', bindings)
         self.assertIn('IStatsPage.StatsRuns => StatsRuns;', bindings)
-        self.assertIn('CalendarPlans.SaveImport(document, revision)', bindings)
+        imports = read('ViewModels/MainViewModel.CalendarImport.cs')
+        self.assertIn('CalendarImportCommands ICalendarPage.Imports => _imports ??= new(', imports)
+        self.assertIn('BackupCalendarImport, CalendarPlans.SaveImport,', imports)
+        self.assertNotIn('SaveCalendarImport(', bindings + read('ViewModels/PageContracts.cs'))
         self.assertIn('var sessions = vm.CaptureSessions();', read('Views/MainWindow.xaml.cs'))
         surface = read('ViewModels/SurfacePageContracts.cs')
         render = surface.split('interface IRenderView', 1)[1].split('interface ICaptureView', 1)[0]
         self.assertNotRegex(render, r'DisposeSurface|Start\(|Stop\(|GetAgentServer|ConnectChannel')
+
+    def test_settings_credentials_expose_presence_only(self):
+        page = read('Views/SettingsPage.xaml.cs')
+        app = read('App.xaml.cs')
+        commands = read('Application/Configuration/MirrorCredentialCommands.cs')
+        self.assertNotRegex(page, r'MirrorChyanUpdate\.(?:Read|Save|Clear)Cdk|RdpCredentialStore\.')
+        self.assertIn('() => !string.IsNullOrEmpty(MirrorChyanUpdate.ReadCdk()), MirrorChyanUpdate.SaveCdk, MirrorChyanUpdate.ClearCdk', app)
+        self.assertIn('App.MirrorCredentials.Configured()', page)
+        self.assertRegex(page, r'(?s)App\.MirrorCredentials\.Save\(MirrorChyanCdkBox.Password\).*?result != CredentialResult.Saved.*?return;\s*}\s*MirrorChyanCdkBox.Password = "";')
+        self.assertRegex(page, r'OnClearMirrorChyanCdk\([^{}]*\)\s*{\s*MirrorChyanCdkBox.Password = "";\s*var cleared = App.MirrorCredentials.Clear\(\)')
+        self.assertIn('internal bool? Configured()', commands)
+        self.assertNotRegex(commands, r'Func<string\??>|internal string|\.Message|\.ToString\(')
+        self.assertEqual(re.findall(r'FailureLog.Write\((.*?)\);', commands, re.S),
+                         [f'"mirror-credential.{op}", level: FailureLog.Level.Warning' for op in ('read', 'save', 'clear')])
 
     def test_mcp_gets_composed_ports_and_never_the_main_view_model(self):
         files = list((APP / 'Services').glob('YomoriMcpServer*.cs'))

@@ -30,44 +30,15 @@ public sealed partial class MainViewModel
     private bool _calendarPowerSuspended;
     private bool _calendarReadFailureReported;
     private bool _calendarStartupMissedChecked;
-    private bool _calendarDispatching;
-    private bool _calendarDispatchDrained;
+    private readonly CalendarScheduler _scheduler = new();
     private long _calendarPlanRevision;
-    private long _calendarGeneration;
-    private CancellationTokenSource _calendarPreflightGeneration = new();
-    private DateOnly _calendarHandledDay;
-    private DateTimeOffset _calendarBaselineInstant;
-    private DateTime _calendarBaselineWall;
-    private string _calendarTimeZoneId = string.Empty;
-    private TimeSpan _calendarUtcOffset;
     private string _calendarSlotsDayKey = string.Empty;
     private IReadOnlyList<CalendarSlot> _calendarSlots = Array.Empty<CalendarSlot>();
-    private readonly HashSet<string> _calendarHandledSlots = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _calendarMissedAnnounced = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Queue<PendingCalendarSlot> _calendarPending = new();
-
-    private readonly record struct PendingCalendarSlot(
-        DateOnly Day, string SlotId, string DisplayTime, long Generation);
-
     private readonly record struct MissedCalendarSlot(string Key, string Label);
 
     internal bool CalendarModeActive => _calendarModeActive;
     internal bool CalendarStoreUnavailable => _calendarStoreUnavailable;
 
-    private CancellationToken CalendarPreflightToken() =>
-        Volatile.Read(ref _calendarPreflightGeneration).Token;
-
-    private void AdvanceCalendarGeneration()
-    {
-        Interlocked.Increment(ref _calendarGeneration);
-        var previous = Interlocked.Exchange(ref _calendarPreflightGeneration, new CancellationTokenSource());
-        try { previous.Cancel(); }
-        catch (ObjectDisposedException error)
-        {
-            FailureLog.Write("calendar.clock.preflight-cancel-stale", error,
-                level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
-        }
-    }
 
     private void InitializeCalendarClockState()
     {
@@ -126,8 +97,7 @@ public sealed partial class MainViewModel
             _calendarModeActive = false;
             _calendarDocument = null;
             _calendarPlanRevision = 0;
-            AdvanceCalendarGeneration();
-            _calendarPending.Clear();
+            _scheduler.AdvanceCalendarGeneration();
             _calendarSlotsDayKey = string.Empty;
             _calendarSlots = Array.Empty<CalendarSlot>();
             UpdateCalendarClockTimer();
@@ -149,10 +119,7 @@ public sealed partial class MainViewModel
         _calendarDocument = document;
         _calendarPlanRevision = document.Revision;
         _calendarModeActive = document.CalendarMode;
-        AdvanceCalendarGeneration();
-        _calendarPending.Clear();
-        _calendarHandledSlots.Clear();
-        _calendarMissedAnnounced.Clear();
+        _scheduler.AdvanceCalendarGeneration(reload: true);
         _calendarSlotsDayKey = string.Empty;
         _calendarSlots = Array.Empty<CalendarSlot>();
         ResetCalendarBaseline(DateTimeOffset.Now);
@@ -167,17 +134,7 @@ public sealed partial class MainViewModel
         var wall = DateTime.SpecifyKind(localNow.DateTime, DateTimeKind.Unspecified);
         var day = DateOnly.FromDateTime(wall);
 
-        if (day != _calendarHandledDay)
-        {
-            _calendarHandledDay = day;
-            _calendarHandledSlots.Clear();
-            _calendarMissedAnnounced.Clear();
-        }
-
-        _calendarBaselineInstant = now;
-        _calendarBaselineWall = wall;
-        _calendarTimeZoneId = zone.Id;
-        _calendarUtcOffset = localNow.Offset;
+        _scheduler.Reset(new CalendarTimeSnapshot(now, wall, zone.Id, localNow.Offset));
         _calendarPowerSuspended = false;
 
         if (_calendarModeActive)
@@ -219,8 +176,7 @@ public sealed partial class MainViewModel
             if (e.Mode == PowerModes.Suspend)
             {
                 _calendarPowerSuspended = true;
-                AdvanceCalendarGeneration();
-                _calendarPending.Clear();
+                _scheduler.AdvanceCalendarGeneration();
                 AppendLog("[日历定时] 系统即将睡眠或休眠；恢复后不会补跑睡眠期间的时段。");
             }
             else if (e.Mode == PowerModes.Resume)
@@ -270,20 +226,19 @@ public sealed partial class MainViewModel
 
         _calendarPowerSuspended = false;
         // 跳时、时区变化和睡眠恢复都使旧队列失效；旧派发循环只能看到新代次。
-        AdvanceCalendarGeneration();
-        _calendarPending.Clear();
+        _scheduler.AdvanceCalendarGeneration();
         var zone = TimeZoneInfo.Local;
         var localNow = TimeZoneInfo.ConvertTime(now, zone);
         var nowWall = DateTime.SpecifyKind(localNow.DateTime, DateTimeKind.Unspecified);
         var missed = new List<MissedCalendarSlot>();
 
-        if (_calendarModeActive && _calendarDocument is not null && nowWall > _calendarBaselineWall)
+        if (_calendarModeActive && _calendarDocument is not null && nowWall > _scheduler.BaselineWall)
         {
-            CollectMissedCalendarSlots(_calendarBaselineWall, nowWall, missed);
+            CollectMissedCalendarSlots(_scheduler.BaselineWall, nowWall, missed);
         }
 
         ResetCalendarBaseline(now);
-        foreach (var item in missed) _calendarHandledSlots.Add(item.Key);
+        foreach (var item in missed) _scheduler.MarkMissed(item.Key);
         AppendLog($"[日历定时] {reason}，已按当前本地时间重新计算下一次触发；不会补跑旧时段。");
         if (missed.Count > 0)
             AnnounceMissedCalendarSlots(missed, reason);
@@ -293,8 +248,7 @@ public sealed partial class MainViewModel
         List<MissedCalendarSlot> missed)
     {
         if (_calendarDocument is null || windowEnd <= windowStart) return;
-        missed.AddRange(CalendarCoordinator.ScanMissedWindow(windowStart, windowEnd,
-            EnsureCalendarSlots, CalendarSlotFullyRun, _calendarHandledSlots)
+        missed.AddRange(_scheduler.Missed(windowStart, windowEnd, EnsureCalendarSlots, CalendarSlotFullyRun)
             .Select(item => new MissedCalendarSlot(item.Key, item.MissedLabel)));
     }
 
@@ -303,8 +257,7 @@ public sealed partial class MainViewModel
         if (!_calendarModeActive || _calendarDocument is null) return;
         var now = TimeZoneInfo.ConvertTime(DateTimeOffset.Now, TimeZoneInfo.Local);
         var nowWall = DateTime.SpecifyKind(now.DateTime, DateTimeKind.Unspecified);
-        var missed = CalendarCoordinator.ScanEarlierToday(nowWall, EnsureCalendarSlots,
-                CalendarSlotFullyRun, _calendarHandledSlots)
+        var missed = _scheduler.EarlierToday(nowWall, EnsureCalendarSlots, CalendarSlotFullyRun)
             .Select(item => new MissedCalendarSlot(item.Key, item.MissedLabel)).ToList();
 
         if (missed.Count > 0)
@@ -316,16 +269,16 @@ public sealed partial class MainViewModel
         if (!_dispatcher.HasThreadAccess)
         {
             var copy = missed.ToArray();
-            var generation = _calendarGeneration;
+            var generation = _scheduler.Generation;
             Post(() =>
             {
-                if (generation != _calendarGeneration || !_calendarModeActive) return;
+                if (generation != _scheduler.Generation || !_calendarModeActive) return;
                 AnnounceMissedCalendarSlots(copy, reason);
             }, operation: "calendar-announce-missed");
             return;
         }
 
-        var newlyMissed = missed.Where(item => _calendarMissedAnnounced.Add(item.Key)).ToList();
+        var newlyMissed = missed.Where(item => _scheduler.Announce(item.Key)).ToList();
         if (newlyMissed.Count == 0) return;
 
         var display = string.Join("、", newlyMissed.Take(6).Select(item => item.Label));
@@ -406,21 +359,14 @@ public sealed partial class MainViewModel
         var nowWall = DateTime.SpecifyKind(localNow.DateTime, DateTimeKind.Unspecified);
 
         if (_calendarPowerSuspended) return;
-
+        var current = new CalendarTimeSnapshot(now, nowWall, zone.Id, localNow.Offset);
         if (!_calendarModeActive || _calendarStoreUnavailable || _calendarDocument is null)
         {
-            _calendarBaselineInstant = now;
-            _calendarBaselineWall = nowWall;
-            _calendarTimeZoneId = zone.Id;
-            _calendarUtcOffset = localNow.Offset;
+            _scheduler.Reset(current);
             return;
         }
 
-        var previous = new CalendarTimeSnapshot(_calendarBaselineInstant, _calendarBaselineWall,
-            _calendarTimeZoneId, _calendarUtcOffset);
-        var current = new CalendarTimeSnapshot(now, nowWall, zone.Id, localNow.Offset);
-        var (tick, dueSlots, missedSlots) = CalendarSchedule.Advance(previous, current, EnsureCalendarSlots,
-            ref _calendarHandledDay, _calendarHandledSlots, _calendarMissedAnnounced);
+        var (tick, missedSlots) = _scheduler.Advance(current, EnsureCalendarSlots);
         if (tick != CalendarTickKind.Normal)
         {
             var reason = tick == CalendarTickKind.TimeZoneOrOffsetChanged
@@ -430,31 +376,14 @@ public sealed partial class MainViewModel
             return;
         }
 
-        if (current.Instant <= previous.Instant)
-        {
-            _calendarBaselineInstant = now;
-            _calendarBaselineWall = nowWall;
-            return;
-        }
-
-        var due = dueSlots.Select(item => new PendingCalendarSlot(item.Day, item.SlotId,
-            item.DisplayTime, _calendarGeneration)).ToList();
         var missed = missedSlots.Select(item => new MissedCalendarSlot(item.Key, item.MissedLabel)).ToList();
-
-        _calendarBaselineInstant = now;
-        _calendarBaselineWall = nowWall;
-        _calendarTimeZoneId = zone.Id;
-        _calendarUtcOffset = localNow.Offset;
 
         if (missed.Count > 0)
             AnnounceMissedCalendarSlots(missed, "定时时段已超时");
 
-        if (due.Count > 0)
-        {
-            foreach (var item in due) _calendarPending.Enqueue(item);
-        }
-        if (_calendarPending.Count > 0)
-            StartCalendarDispatch();
+        _ = _scheduler.DrainAsync(action => RunOnUiThreadAsync(action), () => CalendarModeActive,
+            (day, slotId, stillCurrent, token) => _calendar.StartCalendarSlotAsync(day, slotId, _calendarPlanRevision,
+                channelId: null, automatic: true, stillCurrent: stillCurrent, cancellationToken: token), AppendLog);
     }
 
     private IReadOnlyList<CalendarSlot> EnsureCalendarSlots(DateOnly day)
@@ -503,100 +432,6 @@ public sealed partial class MainViewModel
             ran.Add(TaskScopePlanner.NormalizeId(run.ChannelId));
         }
         return required.IsSubsetOf(ran);
-    }
-
-    private void StartCalendarDispatch()
-    {
-        if (_calendarDispatching) return;
-        _calendarDispatching = true;
-        _calendarDispatchDrained = false;
-        _ = DrainCalendarDispatchQueueAsync();
-    }
-
-    private async Task DrainCalendarDispatchQueueAsync()
-    {
-        try
-        {
-            while (true)
-            {
-                PendingCalendarSlot? pending = null;
-                var queueEmpty = false;
-                await RunOnUiThreadAsync(() =>
-                {
-                    while (_calendarPending.Count > 0)
-                    {
-                        var candidate = _calendarPending.Dequeue();
-                        if (candidate.Generation != _calendarGeneration || !CalendarModeActive) continue;
-                        pending = candidate;
-                        return;
-                    }
-                    queueEmpty = true;
-                    _calendarDispatchDrained = true;
-                }, operation: "calendar-dispatch-dequeue");
-
-                if (queueEmpty) break;
-                if (pending is not { } item) continue;
-
-                Task<string>? dispatch = null;
-                var generationToken = CalendarPreflightToken();
-                await RunOnUiThreadAsync(() =>
-                {
-                    if (item.Generation != _calendarGeneration || !CalendarModeActive) return;
-                    dispatch = StartCalendarSlotAsync(item.Day, item.SlotId, _calendarPlanRevision,
-                        channelId: null, automatic: true,
-                        stillCurrent: () => item.Generation == _calendarGeneration && CalendarModeActive,
-                        cancellationToken: generationToken);
-                }, operation: "calendar-dispatch-start");
-                if (dispatch is null) continue;
-                var dispatchTask = dispatch;
-
-                string? result = null;
-                Exception? failure = null;
-                try { result = await dispatchTask; }
-                catch (Exception error)
-                {
-                    failure = error;
-                    FailureLog.Write("calendar-clock.dispatch", error, item.SlotId, level: FailureLog.Level.Warning);
-                }
-
-                await RunOnUiThreadAsync(() =>
-                {
-                    if (item.Generation != _calendarGeneration || !CalendarModeActive) return;
-                    if (failure is not null)
-                    {
-                        AppendLog($"[日历定时] {item.DisplayTime} 自动启动失败，详情已写入诊断日志。");
-                    }
-                    else if (!string.IsNullOrWhiteSpace(result))
-                    {
-                        AppendLog($"[日历定时] {item.DisplayTime} {result}");
-                    }
-                }, operation: "calendar-dispatch-result");
-            }
-        }
-        catch (Exception error)
-        {
-            FailureLog.Write("calendar-clock.dispatch-loop", error, level: FailureLog.Level.Warning);
-        }
-        finally
-        {
-            try
-            {
-                if (_dispatcher.HasThreadAccess) FinishCalendarDispatch();
-                else await RunOnUiThreadAsync(FinishCalendarDispatch, operation: "calendar-dispatch-finish");
-            }
-            catch (Exception error)
-            {
-                _calendarDispatching = false;
-                FailureLog.Write("calendar-clock.dispatch-finish", error, level: FailureLog.Level.Warning);
-            }
-        }
-    }
-
-    private void FinishCalendarDispatch()
-    {
-        _calendarDispatching = false;
-        if (_calendarDispatchDrained && _calendarModeActive && _calendarPending.Count > 0)
-            StartCalendarDispatch();
     }
 
     private void RequestCalendarStart()

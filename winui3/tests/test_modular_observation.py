@@ -29,19 +29,27 @@ class ModularObservationWiring(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.code = source(APP)
+        cls.owner = source(WINUI / 'src/Yomori.App/Application/Runs/RunSessionOwner.cs')
+        cls.failure_body = section(cls.owner, 'internal void Fail(', 'internal void Complete(')
         cls.gateway = source(AGENT_GATEWAY)
         cls.session = source(CHANNEL_SESSION)
         cls.launch = section(cls.code, "private async Task RunChannelAsync", "private async Task RunChannelCoreAsync")
         cls.core = section(cls.code, "private async Task RunChannelCoreAsync", "private async Task<bool> WaitForAgentOnlineAsync")
 
     def test_startup_calls_separate_batch_correlation_from_command_ownership(self):
-        # Include the existing three-argument MCP callers in the other partial class.
-        calls = re.compile(r"(?:FinishStartupOnUiAsync|FinishScopeStartup)\((?:run|session), [^();]+\);")
+        # Both scope entry points share the same preflight and failure paths now.
+        calls = re.compile(r"(?<!\.)(?:FinishStartupOnUiAsync|FinishScopeStartup|Fail)\((?:run|session), [^();]+\)\)?;")
         before, reserved = self.code.split("private async Task RunChannelAsync(", 1)
-        legacy = source(APP.with_name("MainViewModel.McpConfiguration.cs"))
+        self.assertIn('appendOnly ? "mcp" : "scope"', self.owner)
+        self.assertIn('Runs.StartScopeAsync(originalBatch, id, plan, appendOnly: false)', before)
+        self.assertIn('appendOnly: true', source(WINUI / 'src/Yomori.App/Application/Runs/McpRunPort.cs'))
+        pending_record = section(self.owner, 'private void RequestStop(', 'internal void Observe(')
+        self.assertIn('run.AwaitingCalendarFailureRecord && !run.HasCommand && !batch.IsLaunchReserved(run)', pending_record)
+        self.assertIn('ReferenceEquals(batch, _batch) && batch.IsPending(run)', pending_record)
+        self.assertEqual(calls.findall(pending_record), ['Fail(run, "已停止", batch.Id, null);'])
         for code, count, suffix in (
-            (before, 12, r", (?:batchId|batch\.Id|_runBatch\.Id), commandId: null\);$"),
-            (legacy, 2, r", batchId\);$"),
+            (before, 7, r", (?:batchId|batch\.Id|_runBatch\.Id), commandId: null\);$"),
+            (self.owner.replace(pending_record, '', 1), 5, r", batch\.Id, null\)\)?;$"),
             (reserved, 24, r", commandId, commandId: commandId\);$"),
         ):
             sites = calls.findall(code)
@@ -50,25 +58,27 @@ class ModularObservationWiring(unittest.TestCase):
                 self.assertRegex(site, suffix)
         self.assertIn('if (!session.LocalRunnerStarted) FinishScopeStartup(session, "已停止", batchId, commandId: null);', before)
 
-        finish = section(self.code, "private async Task FinishStartupOnUiAsync", "private void ObservePreparationFailureIfUnsent")
+        finish = section(self.code, 'private async Task FinishStartupOnUiAsync', 'private int _pendingScriptStarts')
         self.assertIn("string correlation, string? commandId = null)", finish)
         self.assertIn("FinishScopeStartup(session, status, correlation, commandId), correlation)", finish)
-        self.assertIn("ObservePreparationFailureIfUnsent(session, status, commandId, stopped)", finish)
-        self.assertNotIn("ObservePreparationFailureIfUnsent(session, status, correlation", finish)
-        self.assertIn("correlation, () => { session.UpdateLocal(", finish)
+        self.assertIn('Runs.Fail(session, status, correlation, commandId)', finish)
+        self.assertNotIn('commandId: correlation', self.failure_body)
+        self.assertIn('correlation, () => effects.Failed(session, status, stopped)', self.failure_body)
+        self.assertIn('session.UpdateLocal(phase: stopped ?', source(APP.with_name('MainViewModel.RunEffects.cs')))
 
     def test_preparation_uses_actual_stop_result_and_skips_local_groups(self):
-        finish = section(self.code, "private void FinishScopeStartup", "private int _pendingScriptStarts")
+        finish = self.failure_body
         self.assertEqual(finish.count('status == "已停止"'), 1)
         self.assertIn('var stopped = status == "已停止";', finish)
-        self.assertIn("if (session.IsRemote) RunCompletionStep(", finish)
+        self.assertIn('if (session.IsRemote) Step(', finish)
         self.assertIn("session.IsRemote, !stopped, status, [status], stopped)", finish)
         self.assertIn("result: stopped ? DispatchExecutionResult.Stopped : DispatchExecutionResult.Failed", finish)
         self.assertIn("failureStage: status, commandId: commandId ?? string.Empty", finish)
         self.assertNotRegex(finish, r"StopRequested|StopAcknowledged|StopBeforeCommand")
-        self.assertEqual(finish.count("FinishRunPart("), 1)
+        self.assertEqual(finish.count('Complete('), 1)
         observer = section(self.code, "private void ObserveDispatchFact(", "private void ApplyChannelTick")
-        self.assertLess(observer.index("if (!session.IsRemote) return;"), observer.index("RunLifecycle.Observe("))
+        self.assertLess(observer.index('if (!session.IsRemote) return;'), observer.index('Runs.Observe('))
+        self.assertIn('if (session.IsRemote) RunLifecycle.Observe(', self.owner)
         observer = source(WINUI / 'src/Yomori.App/Application/Runs/RunLifecycle.cs')
         self.assertLess(observer.index('if (!batch.IsPending(session)) return;'), observer.index('new DispatchAttemptFact('))
         self.assertIn("var identity = commandId is null ||", observer)
@@ -213,17 +223,19 @@ class ModularObservationWiring(unittest.TestCase):
         self.assertIn("failureStage: \"stop-ack-timeout\"", self.code)
 
     def test_preparation_failure_is_gated_after_write_evidence(self):
-        gate = section(self.code, "private void ObservePreparationFailureIfUnsent", "private int _pendingScriptStarts")
+        gate = self.failure_body
         for evidence in ("MayHaveBeenWritten", "Unknown", "Accepted", "Rejected"):
             self.assertIn(f"DispatchDeliveryEvidence.{evidence}", gate)
         self.assertIn("observed.Settled", gate)
-        self.assertIn("ObserveDispatchFact(session, DispatchFactKind.PreparationFailed", gate)
+        self.assertIn('Observe(session, DispatchFactKind.PreparationFailed', gate)
 
     def test_only_diagnostic_count_narrows_the_event_sequence(self):
         domain = source(WINUI / "src/Yomori.Core/Domain/Runs/DispatchAttempt.cs")
         self.assertIn("long EventSequence", domain)
         self.assertIn("long LastEventSequence", domain)
-        self.assertIn('RunLifecycle.Observe(_runBatch, _runObserver, session, kind, eventSequence,', self.code)
+        self.assertIn('Runs.Observe(session, kind, eventSequence,', self.code)
+        self.assertIn('long sequence = 0', self.owner)
+        self.assertIn('RunLifecycle.Observe(_batch, _observer, session, kind, sequence,', self.owner)
         observer = source(WINUI / 'src/Yomori.App/Application/Runs/RunLifecycle.cs')
         self.assertIn("long eventSequence,", observer)
         self.assertIn("new DispatchAttemptFact( kind, identity, eventSequence, result,", observer)

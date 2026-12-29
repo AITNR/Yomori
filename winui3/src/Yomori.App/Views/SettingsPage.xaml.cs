@@ -1558,21 +1558,26 @@ public sealed partial class SettingsPage : Page
 
     private void RefreshMirrorChyanCdkState(string? message = null)
     {
-        var configured = !string.IsNullOrEmpty(MirrorChyanUpdate.ReadCdk());
-        ClearMirrorChyanCdkButton.IsEnabled = configured;
-        MirrorChyanCdkState.Text = message ?? (configured ? "已保存 CDK" : "未配置 CDK");
+        var configured = App.MirrorCredentials.Configured();
+        ClearMirrorChyanCdkButton.IsEnabled = configured == true;
+        MirrorChyanCdkState.Text = message ?? (configured switch
+        {
+            true => "已保存 CDK",
+            false => "未配置 CDK",
+            null => "无法读取 Windows 凭据管理器中的 CDK 状态。",
+        });
     }
 
     private void OnSaveMirrorChyanCdk(object sender, RoutedEventArgs e)
     {
-        var cdk = MirrorChyanCdkBox.Password;
-        if (string.IsNullOrWhiteSpace(cdk))
+        var result = App.MirrorCredentials.Save(MirrorChyanCdkBox.Password);
+        if (result == CredentialResult.Empty)
         {
             RefreshMirrorChyanCdkState("请输入 Mirror 酱 CDK。");
             return;
         }
 
-        if (!MirrorChyanUpdate.SaveCdk(cdk))
+        if (result != CredentialResult.Saved)
         {
             RefreshMirrorChyanCdkState("无法将 CDK 保存到 Windows 凭据管理器。");
             return;
@@ -1585,7 +1590,7 @@ public sealed partial class SettingsPage : Page
     private void OnClearMirrorChyanCdk(object sender, RoutedEventArgs e)
     {
         MirrorChyanCdkBox.Password = "";
-        var cleared = MirrorChyanUpdate.ClearCdk();
+        var cleared = App.MirrorCredentials.Clear() == CredentialResult.Cleared;
         RefreshMirrorChyanCdkState(cleared ? null : "无法从 Windows 凭据管理器清除 CDK。");
     }
 

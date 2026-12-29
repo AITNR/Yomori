@@ -1016,7 +1016,7 @@ def test_task_workspace_navigation_and_events() -> None:
         require(token in old_plan, f"restored page V2 plan editor missing `{token}`")
     require("new CalendarEntry().WaitSeconds" in old_plan and "WaitSeconds = 30" in old_channels,
             "new task and wait entries must share the V2 wait default")
-    dispatch = read_text(APP / "ViewModels/MainViewModel.CalendarDispatch.cs")
+    dispatch = read_text(APP / "Application/Scheduling/CalendarDispatch.cs")
     require("CalendarStore.IsOccupied(runs, new CalendarRun" not in dispatch and
             "if (automatic)" in dispatch and
             "legacy.Runs is not null && legacy.Runs.ContainsKey(DailyCalendar.Key(day))" in dispatch and
@@ -1031,11 +1031,29 @@ def test_task_workspace_navigation_and_events() -> None:
             "whole-day run history must not block other channels or slots")
     require("已停用，本次执行将跳过" in old_channels and "entry.Enabled && !string.IsNullOrWhiteSpace(entry.TaskId)" in old_page,
             "disabled entries must be explicit and excluded from active counts")
-    require('ApplyCalendarBinding(checkedTask, taskId, normalizedChannel, targetKey,' in read_text(APP / "ViewModels/MainViewModel.CalendarDispatch.cs"),
+    require('ApplyCalendarBinding(checkedTask, taskId, normalizedChannel, targetKey,' in read_text(APP / "Application/Scheduling/CalendarDispatch.cs"),
             "task preflight must apply the target channel binding")
-    for token in ("VM.BackupCalendarImport()", "VM.SaveCalendarImport(preview.Document, current.Revision)",
-                  "HasAnyRules(current)", "配置已变化，请重新预览导入"):
-        require(token in old_plan, f"legacy import must stay guarded and backed up: {token}")
+    imports = read_text(APP / "Application/Scheduling/CalendarImportCommands.cs")
+    binding = read_text(APP / "ViewModels/MainViewModel.CalendarImport.cs")
+    require_in_order(method_code(old_plan, "ImportLegacyAsync"), "!EditorCurrent()",
+                     "VM.Imports.Preview(ImportPolicy.EmptyOnly, include.IsOn, editor.Document.Revision)",
+                     "await DialogHelper.ShowAsync(confirm)", "preview.Confirm(accepted, EditorCurrent,", "ReadCurrent()",
+                     "ImportResult.Stale", "ImportResult.RefreshFailed", where="guarded calendar import")
+    require_in_order(method_code(imports, "Preview"), "current.Revision != expectedRevision.Value",
+                     "policy == ImportPolicy.EmptyOnly", "CalendarImport.HasAnyRules(current)", "!HasData(legacy, source)",
+                     "CalendarImport.Preview(", "Commit(policy, current.Revision, preview.Document", where="import preview")
+    require_in_order(method_code(imports, "Confirm"), "Interlocked.Exchange(ref _consumed, 1)",
+                     "accepted ? commit(editorCurrent, reloadPage) : ImportResult.Cancelled", where="one-shot confirmation")
+    commit = method_code(imports, "Commit")
+    require_in_order(commit, "!editorCurrent() || !idle()", "latest.Revision != revision", "policy == ImportPolicy.EmptyOnly",
+                     "CalendarImport.HasAnyRules(latest)", "backup();", "!editorCurrent() || !idle()", "!saveImport(draft, revision)",
+                     "refreshClock()", "reloadPage()", "ImportResult.RefreshFailed", where="shared calendar commit")
+    require(commit.count("backup();") == commit.count("saveImport(") == 1 and
+            "BackupCalendarImport, CalendarPlans.SaveImport" in binding and "CalendarImport.Backup(" in binding and
+            "!IsRunning && !StartPending && !_dailyStarting" in binding and "RefreshCalendarClock();" in binding and
+            "配置已变化，请重新预览导入" in old_plan, "shared import needs one guarded backup/save and a real clock refresh")
+    require_in_order(method_code(read_text(APP / "Services/CalendarStore.cs"), "SaveCore"),
+                     "AcquireLock()", "current = Read()", "current.Revision != expectedRevision", "Write(next)", where="import lock")
     require("从旧版导入任务与日历" in read_text(VIEWS / "TaskWorkspacePage.xaml") and
             'Click="OnImport"' in read_text(VIEWS / "TaskWorkspacePage.xaml"),
             "the legacy import entry must remain visible from task settings")
@@ -1065,16 +1083,15 @@ def test_task_workspace_navigation_and_events() -> None:
                   "if (document.Migrated || hasLegacyData)",
                   "没有可导入的旧版任务或日历，未设置迁移标记"):
         require(token in import_text, f"empty legacy import must not mark migrated: `{token}`")
-    import_vm = read_text(APP / "ViewModels/MainViewModel.CalendarImport.cs")
-    require("internal bool HasLegacyImportData()" in import_vm and
-            "legacy.Week.Any(HasChannels)" in import_vm and
-            "(legacy.Days?.Count ?? 0) > 0" in import_vm and
-            "!task.IsFinishTask" in import_vm,
+    require("internal bool HasLegacyImportData()" in imports and "legacy.Week.Any(HasChannels)" in imports and
+            "(legacy.Days?.Count ?? 0) > 0" in imports and "(legacy.Runs?.Count ?? 0) > 0" in imports and
+            "!task.IsFinishTask" in imports and "DailyPlans.Read, () => Tasks, CaptureImportScopes" in binding,
             "legacy import availability must inspect real legacy calendar/tasks, not only an empty V2 document")
-    require("!HasAnyRules(_editor.Document) && VM.HasLegacyImportData()" in old_plan and
+    require("VM.Imports.CanOffer(_editor.Document)" in old_plan and "!VM.Imports.HasLegacyImportData()" in old_plan and
+            "!CalendarImport.HasAnyRules(document) && HasLegacyImportData()" in imports and
             "未检测到旧版任务或日历规则，未修改任何文件" in old_plan,
             "restored page must show and accept legacy import only when legacy data exists")
-    require("if (!VM.HasLegacyImportData())" in read_text(VIEWS / "TaskWorkspacePage.Library.cs"),
+    require("if (!VM.Imports.HasLegacyImportData())" in read_text(VIEWS / "TaskWorkspacePage.Library.cs"),
             "task settings import entry must also reject empty legacy imports before preview")
     require("Tag=\"calendar-rule:daily\"" in read_text(VIEWS / "TaskWorkspacePage.xaml"),
             "task settings menu must open the restored daily rule")
@@ -1178,9 +1195,12 @@ def test_library_owns_editor_target() -> None:
             "the library must not keep a MAS plugin-center entry")
     for forbidden in ("VM.SelectedTask =", "VM.AddTaskRelativeToSelection(", "LegacyTasks.SelectedTask =", "LegacyTasks.AddTaskRelativeToSelection(", "VM.SaveConfig(", "VM.Start("):
         require(forbidden not in library, f"library touched the legacy queue via {forbidden}")
-    require_in_order(method_code(library, "ImportAsync"), "VM.PreviewCalendarImport(",
-                     "VM.BackupCalendarImport()", "VM.SaveCalendarImport(", "VM.RefreshCalendarClock()",
-                     where="calendar import")
+    importing = method_code(library, "ImportAsync")
+    require_in_order(importing, "LeaveLibraryAsync()", "!EditorCurrent()", "VM.Imports.Preview(ImportPolicy.Merge, include.IsOn)",
+                     "preview.Confirm(accepted, EditorCurrent,", "_calendar.Reload()", "_library.Reload()", "RenderPage()",
+                     "ImportResult.Stale", "ImportResult.RefreshFailed", where="calendar import")
+    require("VM.BackupCalendarImport()" not in importing and "VM.SaveCalendarImport(" not in library and
+            library.count("VM.BackupCalendarImport()") == 2, "only explicit backup and pre-restore may back up outside import")
     require_in_order(method_code(library, "PersistDraft"), "_library.Save()", "VM.RefreshCalendarClock()",
                      where="library save")
 
@@ -1370,8 +1390,8 @@ def test_header_calendar_start() -> None:
                      "executionScope: executionScope", "finally", "_headerStarting = false", where="guarded header dispatch")
     for token in ("NavigateTo(", "ShowToday(", "VM.Start()", "ShowAsync(", "StartLegacyTasks("):
         require(token not in start, f"header cannot fall back to navigation, dialog or legacy path: {token}")
-    vm = read_text(APP / "ViewModels/MainViewModel.CalendarDispatch.cs")
-    require_in_order(method_code(vm, "StartCalendarSlotAsync"), "Task.WhenAll", "RunOnUiThreadAsync",
+    vm = read_text(APP / "Application/Scheduling/CalendarDispatch.cs")
+    require_in_order(method_code(vm, "StartCalendarSlotAsync"), "Task.WhenAll", "effects.OnOwner",
                      "!stillCurrent()", "CompleteCalendarStart", where="recheck intent after remote preflight")
     require_in_order(method_code(vm, "CompleteCalendarStart"), "ValidateCalendarStart", "TryClaimMany",
                      where="validate date and revision before claiming a channel")
@@ -1416,7 +1436,7 @@ def test_header_calendar_start() -> None:
 
 
 def test_header_auto_connect_policy() -> None:
-    vm = read_text(APP / "ViewModels/MainViewModel.CalendarDispatch.cs")
+    vm = read_text(APP / "Application/Scheduling/CalendarDispatch.cs")
     header = read_text(VIEWS / "MainWindow.CalendarHeader.cs")
     core = read_text(APP / "ViewModels/MainViewModel.cs")
     connect = read_text(APP / "ViewModels/MainViewModel.CalendarAutoConnect.cs")
@@ -1426,7 +1446,7 @@ def test_header_auto_connect_policy() -> None:
     require_in_order(method_code(vm, "StartCalendarSlotAsync"), "if (automatic || policy !=", "ResolveCalendarSlot",
                      "CheckCalendarTargetAsync", "CompleteCalendarStart", where="offline eligibility still preflights")
     require_in_order(method_code(vm, "CompleteCalendarStart"), "TryClaimMany", "new CalendarLaunchContext",
-                     "StartCore(execution, policy, contexts)", "AddDailyScopes(execution, policy, contexts)",
+                     "effects.StartScheduledBatch(execution, policy, contexts)", "effects.AddDailyScopes(execution, policy, contexts)",
                      where="claim before connection, both batch paths")
     require_in_order(method_code(core, "RunChannelCoreAsync"), "WaitAbortableAsync", "CalendarChannelPreparation.PrepareAsync",
                      "CurrentGeneration", "CalendarLaunchIssue(session, calendar, requireOnline: true)",

@@ -157,13 +157,16 @@ class OfflineGuardTests(unittest.TestCase):
             "run_rules": Path(calendar.__file__).resolve().parents[1] / "src/Yomori.Core/Domain/Calendar/CalendarRunRules.cs",
             "bindings": calendar.cs.APP / "Services" / "CalendarDispatchBindings.cs",
             "clock": calendar.cs.APP / "ViewModels" / "MainViewModel.CalendarClock.cs",
-            "dispatch": calendar.cs.APP / "ViewModels" / "MainViewModel.CalendarDispatch.cs",
+            "scheduler": calendar.cs.APP / "Application/Scheduling/CalendarScheduler.cs",
+            "dispatch": calendar.cs.APP / "Application/Scheduling/CalendarDispatch.cs",
             "preparation": calendar.cs.APP / "Services" / "CalendarChannelPreparation.cs",
             "connect": calendar.cs.APP / "ViewModels" / "MainViewModel.CalendarAutoConnect.cs",
             "daily": calendar.cs.APP / "ViewModels" / "MainViewModel.DailyOrchestration.cs",
             "host": calendar.cs.APP / "ViewModels" / "MainViewModel.cs",
         }[attribute]
         original = path.read_text(encoding="utf-8-sig")
+        if attribute == 'connect':
+            original += (calendar.cs.APP / 'Models/CalendarLaunchContext.cs').read_text(encoding='utf-8-sig')
         self.assertEqual(original.count(old), 1, old)
         changed = original.replace(old, new)
         self.assertNotEqual(original, changed)
@@ -200,7 +203,7 @@ class OfflineGuardTests(unittest.TestCase):
     def test_calendar_generation_and_session_binding_mutations_are_detected(self):
         with self.subTest(change="keep-stale-preflight-token"):
             self.calendar_check(
-                "clock", "test_stale_generation_cancels_preflight_and_releases_the_start_gate",
+                "scheduler", "test_stale_generation_cancels_preflight_and_releases_the_start_gate",
                 "        try { previous.Cancel(); }\n        catch (ObjectDisposedException error)",
                 "        try { _ = previous; }\n        catch (ObjectDisposedException error)")
         with self.subTest(change="automatic-only-generation-token"):
@@ -208,14 +211,14 @@ class OfflineGuardTests(unittest.TestCase):
                 "dispatch", "test_stale_generation_cancels_preflight_and_releases_the_start_gate",
                 "        var generationToken = cancellationToken.CanBeCanceled\n"
                 "            ? cancellationToken\n"
-                "            : CalendarPreflightToken();",
+                "            : _scheduler.Token;",
                 "        var generationToken = automatic && !cancellationToken.CanBeCanceled\n"
-                "            ? CalendarPreflightToken()\n"
+                "            ? _scheduler.Token\n"
                 "            : cancellationToken;")
         with self.subTest(change="drop-generation-check"):
             self.calendar_check(
                 "dispatch", "test_stale_generation_cancels_preflight_and_releases_the_start_gate",
-                "        generation == Interlocked.Read(ref _calendarGeneration) &&\n"
+                "        generation == _scheduler.Generation &&\n"
                 "        !cancellationToken.IsCancellationRequested &&",
                 "        !cancellationToken.IsCancellationRequested &&")
         with self.subTest(change="drop-after-agent-preflight-check"):
@@ -343,18 +346,8 @@ class OfflineGuardTests(unittest.TestCase):
         with self.subTest(change="daily-scope-bind-failure-still-dispatches"):
             self.calendar_check(
                 "daily", "test_daily_scope_and_complete_start_bind_failures_are_not_dispatched",
-                "                if (!BindCalendarSession(session, context, _runBatch.Id))\n"
-                "                {\n"
-                "                    FailureLog.Write(\"calendar.session-binding-rejected\", "
-                "correlation: _runBatch.Id,\n"
-                "                        level: FailureLog.Level.Warning, localOnly: true, coalesce: true);\n"
-                "                    FinishScopeStartup(session, \"日历会话归属已变化\", "
-                "_runBatch.Id, commandId: null);\n"
-                "                    continue;\n"
-                "                }\n"
-                "                remote.Add(entry);",
-                "                BindCalendarSession(session, context, _runBatch.Id);\n"
-                "                remote.Add(entry);")
+                '            if (BindCalendarSession(session, context, _runBatch.Id)) return true;',
+                '            BindCalendarSession(session, context, _runBatch.Id); return true;')
         with self.subTest(change="complete-start-swallows-bind-failure"):
             self.calendar_check(
                 "dispatch", "test_daily_scope_and_complete_start_bind_failures_are_not_dispatched",
@@ -404,7 +397,7 @@ class OfflineGuardTests(unittest.TestCase):
                 "            DailyPlanDocument legacy;\n"
                 "            try\n"
                 "            {\n"
-                "                legacy = DailyPlans.Read();\n"
+                "                legacy = effects.ReadLegacy();\n"
                 "            }\n"
                 "            catch (Exception error)\n"
                 "            {\n"

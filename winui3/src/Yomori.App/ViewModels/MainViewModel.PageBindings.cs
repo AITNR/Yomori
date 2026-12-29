@@ -29,9 +29,8 @@ public sealed partial class MainViewModel : IHomePageSource, ILogsPage, IStatsPa
     CalendarDocument ICalendarPage.ReadCalendar() => CalendarPlans.Read();
     CalendarEditor ICalendarPage.CreateCalendarEditor() => new(CalendarPlans);
     TaskLibrarySession ICalendarPage.CreateTaskLibrary() => new(CalendarPlans);
-    bool ICalendarPage.SaveCalendarImport(CalendarDocument document, long revision) => CalendarPlans.SaveImport(document, revision);
     Task<string> ICalendarPage.StartCalendarSlotAsync(DateOnly day, string slotId, long expectedRevision, string? channelId) =>
-        StartCalendarSlotAsync(day, slotId, expectedRevision, channelId);
+        _calendar.StartCalendarSlotAsync(day, slotId, expectedRevision, channelId);
 
     bool IChannelsPage.ChannelPasswordNeverExpires => RdpSettings.ChannelPasswordNeverExpires;
     void IChannelsPage.PrepareEmbeddedProbe(string host, string user, string password)
@@ -87,19 +86,16 @@ public sealed partial class MainViewModel : IHomePageSource, ILogsPage, IStatsPa
 
     void ICalendarPage.RefreshCalendarClock() => RefreshCalendarClock();
     void ICalendarPage.BackupCalendarImport() => BackupCalendarImport();
-    bool ICalendarPage.HasLegacyImportData() => HasLegacyImportData();
-    (CalendarDocument Document, string Summary) ICalendarPage.PreviewCalendarImport(CalendarDocument current, bool includeQueues) =>
-        PreviewCalendarImport(current, includeQueues);
     IReadOnlyList<CalendarPageChannel> ICalendarPage.CaptureCalendarPageChannels() => CaptureCalendarPageChannels();
-    string ICalendarPage.CalendarTargetKey(string channelId) => CalendarTargetKey(channelId);
+    string ICalendarPage.CalendarTargetKey(string channelId) => _calendar.CalendarTargetKey(channelId);
     string? ICalendarPage.CalendarTaskBlockedReason(CalendarDocument doc, string taskId, string channelId, TaskConfig task) =>
-        CalendarTaskBlockedReason(doc, taskId, channelId, task);
+        _calendar.CalendarTaskBlockedReason(doc, taskId, channelId, task);
     string ICalendarPage.PreviewCalendarSlot(CalendarDocument doc, CalendarSlot slot, string? channelId) =>
-        PreviewCalendarSlot(doc, slot, channelId);
+        _calendar.PreviewCalendarSlot(doc, slot, channelId);
     CalendarSlotPreview ICalendarPage.PreviewCalendarSlotDetail(CalendarDocument doc, CalendarSlot slot, string? channelId) =>
-        PreviewCalendarSlotDetail(doc, slot, channelId);
+        _calendar.PreviewCalendarSlotDetail(doc, slot, channelId);
     CalendarSlotPreview ICalendarPage.PreviewCalendarSlotStart(CalendarDocument doc, CalendarSlot slot, DateOnly day, ChannelLaunchPolicy policy, string? channelId) =>
-        PreviewCalendarSlotStart(doc, slot, day, policy, channelId);
+        _calendar.PreviewCalendarSlotStart(doc, slot, day, policy, channelId);
 
     bool IChannelsPage.SaveChannelEdits(RdpChannel channel, (int Width, int Height)? resolution) =>
         SaveChannelEdits(channel, resolution);

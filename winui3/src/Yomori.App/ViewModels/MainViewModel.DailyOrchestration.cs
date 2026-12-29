@@ -99,8 +99,9 @@ public sealed partial class MainViewModel
         if (day != DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local)) return "只可手动启动今天的安排。";
         var calendarBlocked = CalendarV2DailyStartBlocked(day);
         if (calendarBlocked is not null) return calendarBlocked;
+        var stopGeneration = Runs.StopGeneration;
         _dailyStarting = true;
-        _pendingScriptStarts++;
+        Runs.BeginPreparation();
         try
         {
             var doc = DailyPlans.Read();
@@ -112,15 +113,19 @@ public sealed partial class MainViewModel
             if (preliminary.Ready.Channels.Count == 0) return "今天没有可启动的通道；请先查看预检。";
             var targetIds = preliminary.Ready.Channels.Where(c => c.ChannelId.Length != 0)
                 .Select(c => c.ChannelId).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var targets = Config.Rdp.Channels.Where(c => targetIds.Contains(c.Id))
-                .Select(c => (c.Id, Target: GetAgentTarget(c))).ToArray();
+            var originals = Config.Rdp.Channels.Where(c => targetIds.Contains(c.Id)).ToArray();
+            var targets = originals.Select(c => (c.Id, Target: GetAgentTarget(c))).ToArray();
+            bool Current() => stopGeneration == Runs.StopGeneration && !ScriptTransferGate.BlocksStart &&
+                !(IsRunning && _runAbortRequested) && originals.Select((channel, i) =>
+                    Config.Rdp.Channels.Any(live => ReferenceEquals(live, channel)) && channel.Enabled &&
+                    GetAgentTarget(channel) == targets[i].Target && channel.Id == targets[i].Id).All(valid => valid);
             var checkedTargets = (await Task.WhenAll(targets.Select(ProbeAsync)))
                 .ToDictionary(x => x.Id, x => (x.Target, x.Ready), StringComparer.OrdinalIgnoreCase);
             var result = "没有启动。";
             await RunOnUiThreadAsync(() =>
             {
                 // Recheck after the async probe and before claiming the day or attaching work.
-                if (ScriptTransferGate.BlocksStart || (IsRunning && _runAbortRequested))
+                if (!Current())
                 {
                     result = "状态已变化，未启动。";
                     return;
@@ -148,6 +153,7 @@ public sealed partial class MainViewModel
                     result = blocked.Reason;
                     return;
                 }
+                if (!Current()) { result = "状态已变化，未启动。"; return; }
                 var claim = DailyPlans.TryClaim(day, expectedRevision, resolved.Ready, DateTimeOffset.Now, TimeZoneInfo.Local);
                 if (claim is null)
                 {
@@ -155,7 +161,7 @@ public sealed partial class MainViewModel
                     return;
                 }
 
-                CalendarSchedule.Dispatch(IsRunning, () => StartCore(plan, ChannelLaunchPolicy.OnlineOnly),
+                CalendarSchedule.Dispatch(IsRunning, () => StartScheduledBatch(plan, ChannelLaunchPolicy.OnlineOnly),
                     () => AddDailyScopes(plan));
                 var batchId = _runBatch.Id;
                 try { DailyPlans.NoteBatch(day, claim.Token, batchId); }
@@ -168,12 +174,12 @@ public sealed partial class MainViewModel
         {
             await RunOnUiThreadAsync(() =>
             {
-                _pendingScriptStarts--;
+                Runs.EndPreparation();
                 _dailyStarting = false;
             });
         }
 
-        static async Task<(string Id, AgentStartGate.Target Target, bool Ready)> ProbeAsync(
+        async Task<(string Id, AgentStartGate.Target Target, bool Ready)> ProbeAsync(
             (string Id, AgentStartGate.Target Target) entry)
         {
             try { return (entry.Id, entry.Target, (await CheckChannelAgentAsync(entry.Target)).Ready); }
@@ -243,65 +249,21 @@ public sealed partial class MainViewModel
     private void AddDailyScopes(ExecutionPlan plan, ChannelLaunchPolicy policy = ChannelLaunchPolicy.OnlineOnly,
         IReadOnlyDictionary<string, CalendarLaunchContext>? contexts = null)
     {
-        RdpChannelSession? local = null;
-        if (plan.LocalTasks.Count > 0) local = RegisterDailyScope(null, plan.LocalTasks.Count);
-        var remote = new List<ChannelPlan>();
-        var registered = new List<(ChannelPlan Plan, RdpChannelSession Session)>();
-        foreach (var entry in plan.ToLaunch)
+        Runs.AppendScheduled(plan, (entry, session) =>
         {
-            var session = RegisterDailyScope(entry.Channel, entry.Tasks.Count);
-            if (session is null) continue;
-            registered.Add((entry, session));
-        }
-        if (contexts is not null)
-        {
-            foreach (var (entry, session) in registered)
+            if (contexts is null) return true;
+            if (!contexts.TryGetValue(entry.Channel.Id, out var context))
             {
-                if (!contexts.TryGetValue(entry.Channel.Id, out var context))
-                {
-                    FailureLog.Write("calendar.context-missing", correlation: _runBatch.Id,
-                        level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
-                    FinishScopeStartup(session, "缺少日历派发占用", _runBatch.Id, commandId: null);
-                    continue;
-                }
-                if (!BindCalendarSession(session, context, _runBatch.Id))
-                {
-                    FailureLog.Write("calendar.session-binding-rejected", correlation: _runBatch.Id,
-                        level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
-                    FinishScopeStartup(session, "日历会话归属已变化", _runBatch.Id, commandId: null);
-                    continue;
-                }
-                remote.Add(entry);
+                FailureLog.Write("calendar.context-missing", correlation: _runBatch.Id,
+                    level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+                FinishScopeStartup(session, "缺少日历派发占用", _runBatch.Id, commandId: null);
+                return false;
             }
-        }
-        else
-        {
-            foreach (var (entry, _) in registered) remote.Add(entry);
-        }
-        RaiseSessionsChanged();
-        if (local is not null) StartLocalRun(local, plan.LocalTasks);
-        if (remote.Count > 0) _ = RunChannelsAsync(remote, policy: policy, contexts: contexts);
-        RaisePanelChanged();
-    }
-
-    private RdpChannelSession? RegisterDailyScope(RdpChannel? channel, int count)
-    {
-        var id = channel?.Id ?? "";
-        if (ActiveRunForScope(id) is not null) return null;
-        var run = CreateRunSession(channel, count);
-        if (!_runObserver.Register(_runBatch, run, "daily"))
-        {
-            FailureLog.Write("daily-plan.scope-registration-rejected", correlation: _runBatch.Id);
-            return null;
-        }
-        var index = _sessions.FindIndex(s => string.Equals(s.ChannelId, id, StringComparison.OrdinalIgnoreCase));
-        if (index < 0) _sessions.Add(run);
-        else
-        {
-            if (ReferenceEquals(_activeSession, _sessions[index])) ActiveSession = run;
-            _sessions[index] = run;
-        }
-        if (_activeSession is null) ActiveSession = run;
-        return run;
+            if (BindCalendarSession(session, context, _runBatch.Id)) return true;
+            FailureLog.Write("calendar.session-binding-rejected", correlation: _runBatch.Id,
+                level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            FinishScopeStartup(session, "日历会话归属已变化", _runBatch.Id, commandId: null);
+            return false;
+        }, remote => _ = RunChannelsAsync(remote, policy: policy, contexts: contexts));
     }
 }

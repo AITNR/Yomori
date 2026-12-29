@@ -122,6 +122,6 @@ internal static class McpTaskStartChecks
         public void SaveConfig() { Saves++; OnSave?.Invoke(); }
         public void RejectCompatibility(TaskCompatibilityIssue issue) => throw new InvalidOperationException(issue.Reason);
         public void StartBatch(ExecutionPlan plan) { Batch = plan; IsRunning = true; }
-        public void Append(ChannelPlan target) { Check(target.Channel.Id == "b", "append owner"); Appends++; }
+        public bool Append(ChannelPlan target) { Check(target.Channel.Id == "b", "append owner"); Appends++; return true; }
     }
 }

@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Windows.Input;
 using Yomori.Models;
 using Yomori.Services;
+using Yomori.UseCases.Scheduling;
 
 namespace Yomori.ViewModels;
 internal interface IScriptEditObserver
@@ -81,11 +82,9 @@ internal interface ICalendarPage
     CalendarDocument ReadCalendar();
     CalendarEditor CreateCalendarEditor();
     TaskLibrarySession CreateTaskLibrary();
-    bool SaveCalendarImport(CalendarDocument document, long revision);
+    CalendarImportCommands Imports { get; }
     void RefreshCalendarClock();
     void BackupCalendarImport();
-    bool HasLegacyImportData();
-    (CalendarDocument Document, string Summary) PreviewCalendarImport(CalendarDocument current, bool includeQueues);
     IReadOnlyList<CalendarPageChannel> CaptureCalendarPageChannels();
     string CalendarTargetKey(string channelId);
     string? CalendarTaskBlockedReason(CalendarDocument doc, string taskId, string channelId, TaskConfig task);

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading.Tasks;
 using Yomori.Domain.Calendar;
 using Yomori.Models;
 using Yomori.Services;
@@ -77,9 +78,42 @@ internal static class CalendarClockCoordinatorChecks
         check(!Current(), "connection recheck rejects changed slot");
     }
 
+    private static async Task CheckDrainAsync(Action<bool, string> check)
+    {
+        var scheduler = new CalendarScheduler();
+        var day = new DateOnly(2026, 12, 28);
+        scheduler.Reset(Snap(day, 7, 59, 59));
+        scheduler.Advance(Snap(day, 8, 0, 1), _ => [Slot("first", "08:00"), Slot("discard", "08:00")]);
+        var waiting = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var original = scheduler.Token;
+        Func<bool>? current = null;
+        var attempts = new List<string>();
+        var messages = new List<string>();
+        Task Drain() => scheduler.DrainAsync(action => { action(); return Task.CompletedTask; }, () => true,
+            (_, id, valid, token) =>
+            {
+                attempts.Add(id);
+                if (id != "first") return Task.FromResult("new");
+                current = valid;
+                return waiting.Task;
+            }, messages.Add);
+        var drain = Drain();
+        scheduler.AdvanceCalendarGeneration(reload: true);
+        scheduler.Reset(Snap(day, 8, 0, 59));
+        scheduler.Advance(Snap(day, 8, 1, 1), _ => [Slot("second", "08:01")]);
+        await Drain();
+        check(original.IsCancellationRequested && current?.Invoke() == false && attempts.Count == 1,
+            "reload invalidates preflight without adding a parallel consumer");
+        waiting.SetResult("old");
+        await drain;
+        check(attempts.SequenceEqual(new[] { "first", "second" }) && messages.Count == 1 &&
+            messages[0].EndsWith("new", StringComparison.Ordinal), "drop obsolete siblings and late results");
+    }
+
     internal static void Run(Action<bool, string> check)
     {
         CheckClaimRevalidation(check);
+        CheckDrainAsync(check).GetAwaiter().GetResult();
         var day = new DateOnly(2026, 12, 28);
         CalendarSlot[] slots = [
             Slot("earlier", "07:50"), Slot("due", "08:00"), Slot("DUE", "08:00"),

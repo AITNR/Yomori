@@ -109,8 +109,8 @@ public sealed partial class MainViewModel : IWindowShell
     void IWindowRunPanel.EnsureInitialLegacyRemoteScope() => EnsureInitialLegacyRemoteScope();
     CalendarDocument IWindowRunPanel.ReadCalendar() => CalendarPlans.Read();
     CalendarSlotPreview IWindowRunPanel.PreviewCalendarSlotStart(CalendarDocument doc, CalendarSlot slot, DateOnly day,
-        ChannelLaunchPolicy policy) => PreviewCalendarSlotStart(doc, slot, day, policy);
+        ChannelLaunchPolicy policy) => _calendar.PreviewCalendarSlotStart(doc, slot, day, policy);
     Task<string> IWindowRunPanel.StartCalendarSlotAsync(DateOnly day, string slotId, long expectedRevision,
         string? channelId, bool automatic, Func<bool> stillCurrent, ChannelLaunchPolicy policy, CalendarExecutionScope executionScope) =>
-        StartCalendarSlotAsync(day, slotId, expectedRevision, channelId, automatic, stillCurrent, policy, executionScope);
+        _calendar.StartCalendarSlotAsync(day, slotId, expectedRevision, channelId, automatic, stillCurrent, policy, executionScope);
 }

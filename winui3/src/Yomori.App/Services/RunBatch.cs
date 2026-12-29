@@ -83,6 +83,7 @@ internal sealed class RunBatch
         }
         else if (!run.HasCommand)
         {
+            run.DeferredStopScriptOnly = stopScriptOnly && (!run.StopBeforeCommand || run.DeferredStopScriptOnly);
             run.StopBeforeCommand = true;
         }
         else if ((!run.StopPending || run.StopGiveUp || escalateFullStop) && run.WriteStop(emergency: false, out _, stopScriptOnly))

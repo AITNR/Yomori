@@ -131,14 +131,26 @@ class ChannelLifecycleChecks(unittest.TestCase):
                      "DeployAgent(", "RegisterAgentAutoStartForGate(targets)")
         vm = source("MainViewModel")
         gate = block(vm, "Task<bool> EnsureChannelAgentsAsync(")
-        self.ordered(gate, "_channelAgentPreflight.WaitAsync()", "targets = selected.Select(GetAgentTarget)",
-                     "while (true)", "finally { _channelAgentPreflight.Release(); }")
-        loop = block(gate, "while (true)")
-        self.ordered(loop, "targets.Select(CheckChannelAgentAsync)", "checks.Where(check => !check.Ready)",
-                     "if (gaps.Length == 0)", "targets.SequenceEqual(selected.Select(GetAgentTarget).Distinct())",
-                     "return sameTargets;", "if (!allowInteractiveRepair) return false;", "await prompt;",
-                     "if (answer == ContentDialogResult.Primary && localGaps)", "RepairLocal(gaps)")
-        self.assertNotRegex(loop.split("RepairLocal(gaps)", 1)[1], r"\b(return|break)\b")
+        self.assertIn('_agentPreflight.EnsureAsync(channels, allowInteractiveRepair, current, snapshot)', gate)
+        preflight = (APP / 'Application/Runs/AgentPreflight.cs').read_text(encoding='utf-8-sig')
+        gate = block(preflight, 'Task<AgentReadiness> EnsureAsync(')
+        self.ordered(gate, 'original = Capture()', '_gate.WaitAsync(cancellation)', 'if (!await StillCurrent())',
+                     'var targets = original.Select(', 'while (true)', 'finally { if (entered) _gate.Release(); }')
+        self.ordered(gate, 'var live = Capture();', 'ReferenceEquals(before.Original, after.Original)', 'before.Target == after.Target')
+        loop = block(gate, 'while (true)')
+        self.ordered(loop, 'targets.Select(CheckChannelAgentAsync)', 'checks.Where(check => !check.Ready)',
+                     'if (!await StillCurrent())', 'if (gaps.Length == 0) return AgentReadiness.Ready;',
+                     'if (!allowInteractiveRepair) return AgentReadiness.Missing;', 'gap.IsLocal && RdpTargets.IsLocal(',
+                     'if (Valid()) prompt = effects.Confirm(', 'await prompt;', 'if (!await StillCurrent())',
+                     'if (choice != AgentChoice.Repair) continue;', 'if (local.Length == 0)',
+                     'if (Valid()) repair = effects.Repair(local)', 'previous = await repair;',
+                     'if (!await StillCurrent()) return AgentReadiness.Stale;')
+        self.assertNotRegex(loop.split('previous = await repair;', 1)[1], r'return AgentReadiness.Ready|\bbreak\b')
+        adapter = source('MainViewModel.AgentEffects')
+        self.ordered(adapter, 'ReferenceEquals(live, channel)', 'GetAgentTarget(live) != target',
+                     'AgentStartGate.CheckTarget(target)', 'DialogHelper.ShowMessageAsync(',
+                     'ContentDialogResult.Primary && localGaps', 'AgentStartGate.RepairLocal(local)')
+        self.assertNotIn('DialogHelper', preflight)
         mcp = block(vm, " ConnectChannelFromMcpAsync(")
         self.ordered(mcp, "target = GetAgentTarget(channel)", "allowInteractiveRepair: false",
                      "Config.Rdp.Channels.Contains(channel)", "GetAgentTarget(channel) == target",
@@ -959,7 +971,10 @@ class ChannelLifecycleChecks(unittest.TestCase):
         self.ordered(drop, "lock (_endpointLeaseGate)", "_endpointLeaseEnded = true;", "lease = _endpointLease;",
                      "_endpointLease = null;", "lease?.Dispose();")
         self.assertNotIn("Dispose", block(drop, "lock (_endpointLeaseGate)"))
-        self.ordered(block(vm, 'void FinishRunPart('), 'RunLifecycle.CompletePart(', '() => EndStallPreview(session),')
+        owner = (APP / 'Application/Runs/RunSessionOwner.cs').read_text(encoding='utf-8-sig')
+        self.assertIn('Runs.Complete(session, result, correlation, publish)', vm)
+        self.ordered(block(owner, 'void Complete('), 'RunLifecycle.CompletePart(', '() => effects.EndStall(session),')
+        self.assertIn('=> EndStallPreview(session);', (APP / 'ViewModels/MainViewModel.RunEffects.cs').read_text(encoding='utf-8-sig'))
         lifecycle = (APP / 'Application/Runs/RunLifecycle.cs').read_text(encoding='utf-8-sig')
         self.ordered(block(lifecycle, 'bool CompletePart('), 'batch.TryCompleteAndRetire(session, result,',
                      'endStall, session.ReleaseEndpointLease)) return false;', 'PublishAccepted(')

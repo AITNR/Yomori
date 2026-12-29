@@ -291,6 +291,8 @@ def _is_independent_copy(expression, body, parameter, seen=None):
 
 
 class RunCoordinatorChecks(unittest.TestCase):
+    owner = source(APP / 'Application/Runs/RunSessionOwner.cs')
+    effects = source(VM / 'MainViewModel.RunEffects.cs')
     @classmethod
     def setUpClass(cls):
         cls.vm = source(VM / "MainViewModel.cs")
@@ -769,33 +771,34 @@ class RunCoordinatorChecks(unittest.TestCase):
 
     def test_only_successful_host_registrations_feed_the_plan(self):
         lifecycle = source(APP / 'Application/Runs/RunLifecycle.cs')
-        self.assertIn('RunLifecycle.RegisterLegacy(_runBatch, _runObserver, _sessions);', method(self.vm, 'StartCore'))
+        plan = method(self.owner, 'RegisterPlan')
+        self.assertIn('RunLifecycle.RegisterLegacy(_batch, _observer, _sessions);', plan)
         self.assertEqual(method(lifecycle, 'RegisterLegacy').count('observer.Register(batch, session, "legacy")'), 1)
-        sites = ((self.vm, "StartScopeAsync", "run", "scope"),
-                 (self.vm, "ConnectAndRunAsync", "session", "connect-and-run"),
-                 (source(VM / "MainViewModel.DailyOrchestration.cs"), "RegisterDailyScope", "run", "daily"),
-                 (source(VM / "MainViewModel.McpConfiguration.cs"), "StartAdditionalScopeFromMcpAsync", "run", "mcp"))
         views = "\n".join(source(path) for path in VM.glob("MainViewModel*.cs"))
-        self.assertNotIn("_runBatch.Register(", views)
-        self.assertEqual(views.count("_runObserver.Register("), len(sites))
-        for code, member, instance, origin in sites:
-            with self.subTest(member=member):
-                body = method(code, member)
-                registration = f'_runObserver.Register(_runBatch, {instance}, "{origin}")'
-                self.assertEqual(body.count(registration), 1)
-                if origin in ("daily", "mcp", "scope"):
-                    self.assertIn("!" + registration, body)
-                if origin in ("scope", "mcp"):
-                    points = [body.index(step) for step in ("using (var registration = _runStart.TryEnter())",
-                              registration, "PublishAdditionalScope(run)", '"run.publish-start"',
-                              "await EnsureChannelAgentsAsync(")]
-                    self.assertEqual(points, sorted(points))
-                    self.assertRegex(body, r'"run.publish-start", _runBatch.Id, RaisePanelChanged\);\s*\}')
-                    self.assertNotIn("await ", body[points[0]:points[3]])
-                if origin == "connect-and-run":
-                    self.assertLess(body.index("BeginRunBatch();"), body.index(registration))
-                    self.assertLess(body.index(registration), body.index("RunChannelAsync(session, tasks)"))
-                    self.assertNotIn("foreach", body.split("BeginRunBatch();", 1)[1])
+        self.assertNotRegex(views, r'_(?:runBatch|runObserver)\.Register\(|_sessions\.(?:Add|Clear)\(|new RunBatch\b')
+        self.assertEqual(self.owner.count('_observer.Register('), 3)
+        self.assertIn('_observer.Register(_batch, session, source)', plan)
+        self.assertIn('RegisterPlan(plan, "legacy")', method(self.owner, 'Start'))
+        settings = method(self.owner, 'StartSettingsChannel')
+        points = [settings.index(s) for s in ('BeginBatch();', 'if (!_observer.Register(_batch, session, "connect-and-run")) return;',
+                                             'Replace(session);', 'launch(session);')]
+        self.assertEqual(points, sorted(points))
+        self.assertNotIn('foreach', settings)
+        self.assertIn('Runs.StartSettingsChannel(', method(self.vm, 'ConnectAndRunAsync'))
+        additional = method(self.owner, 'RegisterAdditional')
+        points = [additional.index(s) for s in ('if (!_observer.Register(_batch, run, source))', 'return null;',
+                  'Replace(run)', 'effects.SessionsChanged(') if s != 'return null;']
+        self.assertEqual(points, sorted(points))
+        self.assertIn('return null;', additional[points[0]:points[1]])
+        self.assertIn('RegisterAdditional(entry.Channel, entry.Tasks.Count, "daily")', method(self.owner, 'AppendScheduled'))
+        scope = method(self.owner, 'StartScopeAsync')
+        points = [scope.index(s) for s in ('using (var registration = _registration.TryEnter())', 'RegisterAdditional(',
+                  'appendOnly ? "mcp" : "scope"', 'SetRunning(true);', '"run.publish-start"', 'await effects.CheckAgents(')]
+        self.assertEqual(points, sorted(points))
+        self.assertIn('Step("run.publish-start", effects.Refresh); }', scope)
+        self.assertNotIn('await ', scope[points[0]:points[4]])
+        self.assertIn('Runs.StartScopeAsync(originalBatch, id, plan, appendOnly: false)', method(self.vm, 'StartScopeAsync'))
+        self.assertIn('appendOnly: true', source(APP / 'Application/Runs/McpRunPort.cs'))
         register = method(self.adapter, "Register")
         self.assertIn('if (!batch.Register(session)) return false; Record("run.coordinator-register", batch.Id, () => {', register)
         self.assertIn("new RunCommandRequest(batch.Id, session.ChannelId, session.InstanceId, session.CommandId, session.IsRemote, session.Total)", register)
@@ -805,7 +808,8 @@ class RunCoordinatorChecks(unittest.TestCase):
         self.assertNotIn("new RunPlanSnapshot", views)
 
     def test_accepted_host_decision_is_the_only_fact_source(self):
-        self.assertIn('RunLifecycle.Observe(_runBatch, _runObserver, session, kind, eventSequence,', self.vm)
+        self.assertIn('Runs.Observe(session, kind, eventSequence,', self.vm)
+        self.assertIn('RunLifecycle.Observe(_batch, _observer, session, kind, sequence,', method(self.owner, 'Observe'))
         observe = method(source(APP / 'Application/Runs/RunLifecycle.cs'), 'Observe')
         self.assertIn('if (!batch.IsPending(session)) return;', observe)
         self.assertIn('var previous = batch.ObservedAttempt(session); var fact = new DispatchAttemptFact( '
@@ -904,31 +908,36 @@ class RunCoordinatorChecks(unittest.TestCase):
         self.assertIn("_settlements.TakeWriteDirective(session, session.ChannelId, session.InstanceId, commandId)", self.batch)
         self.assertIn("lock (_gate) return _pending.TryGetValue(session, out var admission)", method(ledger, "TakeWriteDirective"))
         self.assertIn("!session.StopBeforeCommand && !session.CompletionReported", self.batch)
-        local = method(self.vm, "StartLocalRun")
+        local = method(self.owner, 'StartLocal')
         self.assertLess(local.index("batch.TryReserveLaunch(session, commandId: null)"),
                         local.index("batch.TakeWriteDirective(session, commandId: null)"))
         self.assertLess(local.index("batch.TakeWriteDirective(session, commandId: null)"),
-                        local.index("StartLocalRunCore(session, tasks, batch)"))
+                        local.index("effects.StartLocal(session, tasks, batch)"))
+        self.assertIn('StartLocalRunCore(session, tasks, batch)', self.effects)
         live = method(self.vm, "StartLocalRunCore")
         points = [live.index(step) for step in ("RaisePanelChanged();", "RunLifecycle.CanLaunchLocal(batch, session)",
                                                "new ScriptRunner(", "runner.RunAsync();", "session.MarkLocalRunnerStarted();")]
         self.assertEqual(points, sorted(points))
-        start = method(self.vm, "StartCore")
-        self.assertLess(start.index("_runStart.TryEnter()"), start.index("ResetSessions(plan)"))
-        self.assertLess(start.index("RunLifecycle.RegisterLegacy("), start.index("PublishResetSessions"))
-        scope = method(self.vm, "StartScopeAsync")
-        self.assertLess(scope.index("_runObserver.Register("), scope.index("PublishResetSessions"))
-        self.assertNotRegex(method(self.vm, "ResetSessions"), r"OnPropertyChanged|RaiseSessionsChanged|MirrorActiveSession")
-        self.assertIn("RaiseSessionsChanged();", method(self.vm, "PublishResetSessions"))
+        start = method(self.owner, 'Start')
+        self.assertLess(start.index('_registration.TryEnter()'), start.index('RegisterPlan(plan,'))
+        plan = method(self.owner, 'RegisterPlan')
+        for call in ('RunLifecycle.RegisterLegacy(', '_observer.Register('):
+            self.assertLess(plan.index(call), plan.index('effects.SessionsChanged('))
+        self.assertIn('RegisterPlan(plan, "scope")', method(self.owner, 'StartScopeAsync'))
+        self.assertNotRegex(plan, r'OnPropertyChanged|RaiseSessionsChanged|MirrorActiveSession')
+        self.assertIn('void IRunSessionEffects.SessionsChanged(', self.vm)
+        self.assertIn('RaiseSessionsChanged();', self.vm.split('void IRunSessionEffects.SessionsChanged(')[1].split('private bool UseModel')[0])
         remote = method(self.vm, "RunChannelAsync")
         self.assertLess(remote.index("batch.TryReserveLaunch(session, commandId)"),
                         remote.index("RunChannelCoreAsync(batch, session, tasks, commandId, policy, calendar)"))
         core = method(self.vm, "RunChannelCoreAsync")
         self.assertLess(core.index("!ReferenceEquals(batch, _runBatch) || !batch.IsPending(session)"),
-                        core.index("batch.TakeWriteDirective(session, command.Id)"))
-        self.assertLess(core.index("batch.TakeWriteDirective(session, command.Id)"),
+                        core.index("Runs.AuthorizeRemote(batch, session, command.Id)"))
+        self.assertLess(core.index("Runs.AuthorizeRemote(batch, session, command.Id)"),
                         core.index("RunHostActions.AttemptCommandWrite("))
-        self.assertEqual(core.count("batch.TakeWriteDirective(session, command.Id)"), 1)
+        self.assertEqual(core.count('Runs.AuthorizeRemote(batch, session, command.Id)'), 1)
+        self.assertEqual(self.owner.count('batch.TakeWriteDirective(session, commandId)'), 1)
+        self.assertIn('session.IsRemote && CanWrite(batch, session) &&', self.owner)
         self.assertIn("!batch.IsLaunchReserved(session)", local)
         self.assertIn("!batch.IsLaunchReserved(session)", remote)
         cancel = method(admission, "CancelBeforeWrite")
@@ -942,8 +951,9 @@ class RunCoordinatorChecks(unittest.TestCase):
                         after_observation.index("RunHostActions.AttemptCommandWrite("))
         self.assertLess(after_observation.index("CalendarLaunchIssue(session, calendar, requireOnline: true)"),
                         after_observation.index("calendar.MayHaveSent = true"))
-        self.assertIn("ReferenceEquals(batch, _runBatch) && batch.IsPending(session)", after_observation)
-        self.assertIn("!session.StopBeforeCommand && !session.CompletionReported", after_observation)
+        self.assertIn('var owned = Runs.CanWrite(batch, session) &&', after_observation)
+        self.assertIn('ReferenceEquals(batch, _batch) && batch.IsPending(session) && !batch.AbortRequested', self.owner)
+        self.assertIn('!session.StopBeforeCommand && !session.CompletionReported', self.owner)
         self.assertIn("CalendarSessionOwnedBy(session, calendar, batch.Id)", after_observation)
         self.assertIn("gateway.WriteCommand(command, onTransportWritten), out transportWritten, TransportStillOwned)", after_observation)
         self.assertIn("if (!RunHostActions.ShouldAwaitCommandReceipt(sent, transportWritten))", after_observation)
@@ -956,7 +966,7 @@ class RunCoordinatorChecks(unittest.TestCase):
                         gateway.index("var sent = write(() => { confirmed = true; });"))
         self.assertIn("run.CompletionReported || !_settlements.TryCancelPendingLaunch(run)",
                       method(self.batch, "RequestScopeStop"))
-        self.assertIn("batch.RequestScopeStop(run, stopScriptOnly", method(self.vm, "RequestScopeStop"))
+        self.assertIn('_batch.RequestScopeStop(run, scriptOnly', self.owner)
         checks = source(RUNNER / "RunCoordinatorChecks.cs")
         self.assertIn("CheckLaunchAdmissions();", method(checks, "Run"))
         launch = method(checks, "CheckLaunchAdmissions")
@@ -1026,23 +1036,26 @@ class RunCoordinatorChecks(unittest.TestCase):
                         shutdown.index("ShutdownPromptRequested?.Invoke"))
 
     def test_stops_and_completion_cannot_bypass_host_actions(self):
-        stop = method(self.vm, "Stop")
+        stop = method(self.owner, 'Stop')
+        self.assertIn('=> Runs.Stop(null, stopScriptOnly);', self.vm)
+        self.assertIn('=> Runs.Stop(id, stopScriptOnly);', self.vm)
         lifecycle = source(APP / 'Application/Runs/RunLifecycle.cs')
-        self.assertIn('RunLifecycle.StopAll(batch, _runObserver, _sessions, stopScriptOnly,', stop)
-        self.assertIn('() => _controllerSessionReturn.CancelPending(), RequestScopeStop); RaisePanelChanged();', stop)
+        self.assertIn('RunLifecycle.StopAll(batch, _observer, _sessions, scriptOnly,', stop)
+        self.assertIn('effects.CancelReturn, RequestStop);', stop)
+        self.assertIn('_controllerSessionReturn.CancelPending()', self.effects)
+        self.assertTrue(stop.endswith('effects.Refresh();'))
         stop_all = method(lifecycle, 'StopAll')
         self.assertTrue(stop_all.startswith('batch.RequestAbort(); var owned = sessions.ToArray(); cancelCalendar(); '
                                             'observer.Stop(batch.Id, scriptOnly); if (!current()) return; cancelReturn();'))
         self.assertIn('foreach (var run in owned) { if (!current()) return; if (batch.IsPending(run)) stop(run, scriptOnly);', stop_all)
         self.assertEqual(stop_all.count('stop(run, scriptOnly)'), 1)
-        self.assertIn("RunLifecycle.StopScope(batch, _runObserver, run, stopScriptOnly, "
-                      "() => ReferenceEquals(batch, _runBatch), RequestScopeStop);", method(self.vm, "StopScope"))
+        self.assertIn('RunLifecycle.StopScope(batch, _observer, run, scriptOnly, '
+                      '() => ReferenceEquals(batch, _batch), RequestStop);', stop)
         self.assertIn("observer.Stop(run.InstanceId, scriptOnly); if (current() && batch.IsPending(run)) request(run, scriptOnly);",
                       method(lifecycle, "StopScope"))
-        adapter = method(self.vm, "RequestScopeStop")
-        self.assertIn("batch.RequestScopeStop(run, stopScriptOnly, "
-                      "() => ObserveDispatchFact(run, DispatchFactKind.StopRequested), "
-                      "() => _runner?.RequestStop(),", adapter)
+        self.assertIn('_batch.RequestScopeStop(run, scriptOnly, () => Observe(run, DispatchFactKind.StopRequested), '
+                      'effects.StopLocal, () => effects.StopRejected(run))', ' '.join(self.owner.split()))
+        self.assertIn('IRunSessionEffects.StopLocal() => _runner?.RequestStop()', self.effects)
         request = method(self.batch, "RequestScopeStop")
         self.assertTrue(request.startswith("if (run.CompletionReported || !_settlements.TryCancelPendingLaunch(run)) return false; "
                                            "observeStop();"),
@@ -1053,8 +1066,9 @@ class RunCoordinatorChecks(unittest.TestCase):
                       "run.WriteStop(emergency: false, out _, stopScriptOnly)) { "
                       "run.MarkStopping(emergency: false, now?.Invoke() ?? DateTimeOffset.Now, stopScriptOnly);", request)
         self.assertNotIn("Outcome =", method(self.coordinator, "Stop"))
-        finish = method(self.vm, "FinishRunPart")
-        self.assertIn('if (!RunLifecycle.CompletePart(batch, _runObserver, session, result, correlation,', finish)
+        finish = method(self.owner, 'Complete')
+        self.assertIn('=> Runs.Complete(session, result, correlation, publish);', self.vm)
+        self.assertIn('if (!RunLifecycle.CompletePart(batch, _observer, session, result, correlation,', finish)
         complete = method(lifecycle, 'CompletePart')
         self.assertIn('!batch.TryCompleteAndRetire(session, result, releaseCalendar, () => observer.Complete(batch, session, result), endStall, session.ReleaseEndpointLease)) return false;', complete)
         self.assertIn('if (!TryComplete(session, result)) return false; try { RetireStep("run.release-calendar-session", releaseCalendar); '
@@ -1062,7 +1076,7 @@ class RunCoordinatorChecks(unittest.TestCase):
                       'finally { RetireStep("run.release-endpoint-lease", releaseEndpointLease); } return true;',
                       method(self.batch, "TryCompleteAndRetire"))
         self.assertIn('if (!batch.TryFinalizeAndRetire(cancelCalendar, () => observer.Release(batch.Id))) return false;', complete)
-        self.assertIn('() => CancelCalendarDispatchConvergence("dispatch.calendar-convergence-complete", batch.Id))) return;', finish)
+        self.assertIn('() => effects.CancelCalendar("dispatch.calendar-convergence-complete", batch.Id))) return;', finish)
         self.assertIn('if (!TryFinalize()) return false; RetireStep("run.release-calendar-batch", cancelCalendar); '
                       'RetireStep("run.release-batch-observation", releaseObservation); return true;',
                       method(self.batch, "TryFinalizeAndRetire"))
@@ -1072,19 +1086,22 @@ class RunCoordinatorChecks(unittest.TestCase):
         self.assertLess(publish.index('publish is not null'), publish.index('if (!current()) return false;'))
         self.assertIn('if (batch.PendingCount == 0) return true;', publish)
         self.assertIn('if (selectNext is not null && current())', publish)
-        self.assertLess(finish.index('RunLifecycle.CompletePart('), finish.index('FinalizeRunSummary(batch)'))
+        self.assertLess(finish.index('RunLifecycle.CompletePart('), finish.index('effects.FinalizeBatch(batch)'))
+        self.assertLess(finish.index('effects.FinalizeBatch(batch)'), finish.index('SetRunning(false)'))
+        self.assertIn('FinalizeRunSummary(batch)', self.vm.split('void IRunSessionEffects.FinalizeBatch(')[1].split('void IRunSessionEffects.Finished(')[0])
         self.assertLess(complete.index('batch.TryFinalizeAndRetire('), complete.index('batch.MarkEnded(DateTimeOffset.Now);'))
-        self.assertIn("Config.AutoExitAfterDone && !batch.StoppedOrError", finish)
+        self.assertIn('effects.AutoExit && !batch.StoppedOrError', finish)
+        self.assertIn('IRunSessionEffects.AutoExit => Config.AutoExitAfterDone', self.effects)
         self.assertIn("MarkStoppedOrError();", request)
         self.assertIn("if (result.Abnormal || result.Stopped) MarkStoppedOrError();", self.batch)
         self.assertIn("private bool _runAbortRequested => _runBatch.AbortRequested;", self.vm)
         self.assertIn("private DateTimeOffset _runStartedAt => _runBatch.StartedAt;", self.vm)
         self.assertIn("private DateTimeOffset? _runEndedAt => _runBatch.EndedAt;", self.vm)
-        self.assertIn("_runObserver.Release(_runBatch.Id); _runBatch = new RunBatch { StartedAt = startedAt };", method(self.vm, "BeginRunBatch"))
-        self.assertEqual((self.vm + lifecycle).count('batch.TryCompleteAndRetire('), 1)
-        self.assertEqual((self.vm + lifecycle).count('batch.TryFinalizeAndRetire('), 1)
-        self.assertNotIn("batch.TryComplete(", self.vm)
-        self.assertNotIn("batch.TryFinalize(", self.vm)
+        self.assertIn('_observer.Release(_batch.Id); _batch = new RunBatch { StartedAt = DateTimeOffset.Now };', method(self.owner, 'BeginBatch'))
+        self.assertEqual((self.vm + self.owner + lifecycle).count('batch.TryCompleteAndRetire('), 1)
+        self.assertEqual((self.vm + self.owner + lifecycle).count('batch.TryFinalizeAndRetire('), 1)
+        self.assertNotIn('batch.TryComplete(', self.vm + self.owner)
+        self.assertNotIn('batch.TryFinalize(', self.vm + self.owner)
         self.assertEqual(method(self.batch, "TryCompleteAndRetire").count("TryComplete("), 1)
         self.assertEqual(method(self.batch, "TryFinalizeAndRetire").count("TryFinalize("), 1)
         self.assertEqual(self.vm.count("FinalizeRunSummary(batch)"), 1)
@@ -1121,8 +1138,9 @@ class RunCoordinatorChecks(unittest.TestCase):
         self.assertNotRegex(self.service + self.coordinator, r"\b(?:WriteCommand|WriteConditionalCommand|WriteStop|TryComplete|TryFinalize|"
                             r"NotificationService|IRdpChannelGateway|ScriptRunner|StartRdpPolling|PollChannelAsync)\b")
         for name in ("RunChannelCoreAsync", "PollChannelAsync", "ApplyChannelTick", "ReportSessionCompletion",
-                     "FinalizeRunSummary", "StartLocalRun"):
+                     "FinalizeRunSummary", "StartLocalRunCore"):
             self.assertNotIn("_runObserver", method(self.vm, name))
+        self.assertNotIn('_observer', method(self.owner, 'StartLocal'))
 
     def test_runner_links_the_production_sources_once_and_exercises_both_paths(self):
         tree = ET.parse(RUNNER / "RunnerMemoryChecks.csproj")

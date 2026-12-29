@@ -315,6 +315,9 @@ public sealed class RdpChannelSession
 
     public bool PausedByController { get; set; }
     public bool StopBeforeCommand { get => _stopBeforeCommand; set => _stopBeforeCommand = value; }
+    // 在 Begin 重置投递状态之前收到的停止意图，不能与已投递的 StopScriptOnly 混用。
+    internal bool DeferredStopScriptOnly { get; set; }
+    internal bool AwaitingCalendarFailureRecord { get; set; }
 
     public bool HasCommand => !string.IsNullOrEmpty(CommandId);
 
