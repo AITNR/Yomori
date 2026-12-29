@@ -159,6 +159,19 @@ jobs:
           dotnet run --project winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj --configuration Release -- --calendar-v2
           if ($LASTEXITCODE -ne 0) { throw '任务库 MCP 与备份恢复回归未通过' }
 
+  diagnostics:
+    name: 校验远程输入与诊断
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: 执行输入所有权与诊断回归
+        run: dotnet run --project winui3/tests/DiagnosticChecks/DiagnosticChecks.csproj --configuration Release
+
   build:
     name: 编译
     needs: [adaptations, calendar-v2]

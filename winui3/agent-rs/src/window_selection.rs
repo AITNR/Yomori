@@ -32,6 +32,25 @@ unsafe extern "system" {
     fn GetDpiForWindow(hwnd: isize) -> u32;
 }
 thread_local! { static LIVE: RefCell<HashMap<isize,Weak<AtomicBool>>> = RefCell::default(); }
+// EVENT_SYSTEM_FOREGROUND is delivered on the serial capture worker. An A -> B -> A
+// switch invalidates queued monitor pixels even when the final HWND is unchanged.
+thread_local! { static FOREGROUND: Arc<std::sync::atomic::AtomicU64> = Arc::default(); }
+// The input worker must read the installing capture worker's clock, not its own TLS.
+pub(super) fn foreground_clock() -> Arc<std::sync::atomic::AtomicU64> { FOREGROUND.with(Arc::clone) }
+extern "system" fn switched(_:isize,_:u32,_:isize,_:i32,_:i32,_:u32,_:u32) {
+    FOREGROUND.with(|n| n.fetch_add(1,Ordering::AcqRel));
+}
+pub(super) fn foreground_generation() -> u64 {
+    pump();
+    FOREGROUND.with(|n| n.load(Ordering::Acquire))
+}
+#[test]
+fn foreground_round_trip_invalidates_queued_pixels() {
+    let clock=foreground_clock();
+    let start=clock.load(Ordering::Acquire);
+    switched(0,3,2,0,0,0,0);switched(0,3,1,0,0,0,0);
+    assert_ne!(std::thread::spawn(move||clock.load(Ordering::Acquire)).join().unwrap(),start);
+}
 extern "system" fn destroyed(_: isize, _: u32, h: isize, obj: i32, child: i32, _: u32, _: u32) {
     if obj == 0 && child == 0 {
         LIVE.with(|map| {
@@ -95,23 +114,71 @@ impl Life {
 }
 #[derive(Default)]
 pub(super) struct Registry {
+    foreground_hook: isize,
     hook: isize,
     refs: HashMap<String, (Instant, BoundWindow)>,
+    selected: Option<(String, BoundWindow)>,
 }
 impl Drop for Registry {
     fn drop(&mut self) {
+        if self.foreground_hook != 0 && unsafe { UnhookWinEvent(self.foreground_hook) } == 0 {
+            report_window_check_result("window_remove_event_hook", 0);
+        }
         if self.hook != 0 && unsafe { UnhookWinEvent(self.hook) } == 0 {
             report_window_check_result("window_remove_event_hook", 0);
         }
     }
 }
 impl Registry {
+    pub(super) fn track_foreground(&mut self) -> Result<u64,String> {
+        if self.foreground_hook == 0 {
+            self.foreground_hook = unsafe {SetWinEventHook(3,3,0,switched,0,0,0)};
+            if self.foreground_hook == 0 {return Err("SKY_FOREGROUND_TRACKING".into());}
+        }
+        Ok(foreground_generation())
+    }
+
     // Invalidate external selectors but keep the destruction hook for live video bindings.
     pub(super) fn clear_references(&mut self) { self.refs.clear(); }
 
     pub(super) fn watch(&mut self, hwnd: isize) -> Result<Life, String> {
         self.prepare()?;
         Life::new(hwnd, false)
+    }
+
+    // Only the private local capture opcode can consume this choice. It never
+    // extends the lifetime of a reference in the public window list.
+    pub(super) fn local_window(&mut self, exe: &str, token: &str) -> Result<BoundWindow,String> {
+        self.prepare()?;
+        let (_, b) = self.selected.as_ref().filter(|(k,b)| k == token && b.exe.eq_ignore_ascii_case(exe))
+            .ok_or("WINDOW_REF_INVALID")?;
+        b.identity()?;
+        b.refreshed(false)
+    }
+    pub(super) fn referenced(&mut self, key: &str) -> Result<BoundWindow,String> {
+        self.prepare()?;
+        let b = &self.refs.get(key).ok_or("INPUT_REF_EXPIRED")?.1;
+        b.identity()?;
+        b.refreshed(false)
+    }
+
+    pub(super) fn shell_lifetime(&mut self, hwnd: isize) -> Result<Life, String> {
+        self.prepare()?;
+        Life::new(hwnd, true)
+    }
+
+    pub(super) fn current_foreground(&mut self) -> Result<Option<BoundWindow>, String> {
+        self.prepare()?;
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd == 0 { return Ok(None); }
+        let (pid, _) = window_owner(hwnd).map_err(|_| "SKY_FOREGROUND")?;
+        let exe = fullscreen::basename(pid).ok_or("SKY_FOREGROUND")?;
+        if exe.eq_ignore_ascii_case("explorer.exe") { return Ok(None); }
+        let life = Life::new(hwnd, true)?;
+        let window = inspect_selected(&exe, Some(hwnd), Some(hwnd))?;
+        let bound = BoundWindow { window, exe: exe.to_ascii_lowercase(), life: Some(life) };
+        bound.identity()?;
+        Ok(Some(bound))
     }
 
     fn prepare(&mut self) -> Result<(), String> {
@@ -192,11 +259,14 @@ impl Registry {
 }
 impl BoundWindow {
     pub(super) fn identity(&self) -> Result<(), String> {
+        self.identity_for(false)
+    }
+    pub(super) fn identity_for(&self, verified_shell: bool) -> Result<(), String> {
         let w = &self.window;
         if !owner_matches(w.hwnd, w.pid, w.tid)
             || unsafe { IsWindowVisible(w.hwnd) } == 0
             || dwm_attr::<u32>(w.hwnd, 14)? != 0
-            || !activation::interactive(w, &mut crate::session::report_window_probe)
+            || !activation::interactive_for(w, verified_shell, &mut crate::session::report_window_probe)
             || process_start(w.pid, &self.exe, w.session, &mut vec![0; 32768])? != w.started_at
         {
             return Err("WINDOW_CHANGED_OR_UNAVAILABLE".into());
@@ -255,6 +325,17 @@ impl WindowFrames {
         self.input_source.clear();
         self.input_gpu = None;
         Ok(json!({"binding":binding,"seq":seq,"x":cx,"y":cy}).to_string())
+    }
+    pub(crate) fn choose_sky_window(&mut self, key: &str, clear: bool) -> Result<String,String> {
+        if clear {
+            if self.selection.selected.as_ref().is_some_and(|(k,_)| k == key) { self.selection.selected = None; }
+            return Ok("cleared".into());
+        }
+        let _dpi = PhysicalPixels::enter()?;
+        let b = self.selection.referenced(key)?;
+        let token = secret::base64_encode(&secret::random_bytes(24));
+        self.selection.selected = Some((token.clone(), b));
+        Ok(token)
     }
     pub(crate) fn list_windows(&mut self, exe: &str) -> Result<String, String> {
         let _dpi = PhysicalPixels::enter()?;

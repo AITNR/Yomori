@@ -1813,7 +1813,10 @@ public static class RdpSessionService
             return false;
         }
 
-        if (!EnsureAgentPayload(sourceExe, targetUser, out var exe, out var copyError, out var payloadNote, correlation))
+        // Startup repair may use a free deployment slot, never terminate a sibling
+        // session using the shared payload. Explicit manual deployment is unchanged.
+        if (!EnsureAgentPayload(sourceExe, targetUser, out var exe, out var copyError, out var payloadNote, correlation,
+                stopRunningAgent: gateTargets is null))
         {
             message = copyError;
             return false;
