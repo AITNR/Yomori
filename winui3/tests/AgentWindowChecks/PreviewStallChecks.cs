@@ -28,7 +28,14 @@ internal static class PreviewStallChecks
 
         var still = new PreviewStallDetector();
         for (var ms = 0; ms <= 70_000; ms += 5_000)
+        {
             Require(still.Observe(Frame(start + ms)) == (ms == 60_000), "sixty seconds, once only");
+            Require(still.HasObservation && still.IsStalled == (ms >= 60_000),
+                "continuous picture state is retained separately from one-shot alert");
+        }
+        still.Interrupt();
+        Require(!still.HasObservation && !still.IsStalled && still.ObservedMs == 0,
+            "missing picture evidence clears observation but is not another alert");
 
         var longer = new PreviewStallDetector(180);
         for (var ms=0; ms <= 185_000; ms+=5_000)

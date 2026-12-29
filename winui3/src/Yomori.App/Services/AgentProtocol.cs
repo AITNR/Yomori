@@ -26,6 +26,7 @@ public static class AgentMessageTypes
     public const string Ack = "ack";
     public const string Status = "status";
     public const string Log = "log";
+    internal const string RawLogV1 = "raw_log_v1";
     public const string Stop = "stop";
     public const string SetPaused = "set_paused";
     public const string Stats = "stats";
@@ -64,6 +65,7 @@ public sealed class AuthFrame : AgentFrame
 
 public sealed class HelloFrame : AgentFrame
 {
+    [JsonPropertyName("rawLogV1")] public bool RawLogV1 { get; set; }
     [JsonPropertyName("conditionalQueueTerminal")]
     public bool ConditionalQueueTerminal { get; set; }
 
@@ -116,6 +118,7 @@ public sealed class HelloRejectFrame : AgentFrame
 
 public sealed class CommandFrame : AgentFrame
 {
+    [JsonPropertyName("rawLogV1")] public bool RawLogV1 { get; set; }
     [JsonPropertyName("stallGuards")] public List<TaskStallGuard>? StallGuards { get; set; }
     [JsonPropertyName("createdAt")]
     public string CreatedAt { get; set; } = "";
@@ -152,6 +155,18 @@ public sealed class CommandFrame : AgentFrame
 
     [JsonPropertyName("includeStatsRuns")]
     public bool IncludeStatsRuns { get; set; }
+}
+
+internal sealed class RawLogFrame : AgentFrame
+{
+    [JsonPropertyName("tail")] public ulong Tail { get; set; }
+    [JsonPropertyName("seq")] public ulong Seq { get; set; }
+    [JsonPropertyName("kind")] public string Kind { get; set; } = "";
+    [JsonPropertyName("file")] public ulong File { get; set; }
+    [JsonPropertyName("offset")] public long Offset { get; set; }
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("data")] public string Data { get; set; } = "";
+    [JsonPropertyName("complete")] public bool Complete { get; set; }
 }
 
 public sealed class AckFrame : AgentFrame
@@ -526,6 +541,7 @@ public static class AgentProtocol
                 fields["agentNonce"] = f.AgentNonce;
                 break;
             case HelloFrame f:
+                if (f.RawLogV1) fields["rawLogV1"] = true;
                 if (f.ConditionalQueueTerminal) fields["conditionalQueueTerminal"] = true;
                 fields["agentVersion"] = f.AgentVersion;
                 fields["impl"] = f.Impl;
@@ -546,6 +562,7 @@ public static class AgentProtocol
                 fields["reason"] = f.Reason;
                 break;
             case CommandFrame f:
+                if (f.RawLogV1) fields["rawLogV1"] = true;
                 fields["createdAt"] = f.CreatedAt;
                 fields["controllerUser"] = f.ControllerUser;
                 fields["tasks"] = f.Tasks;
@@ -599,6 +616,11 @@ public static class AgentProtocol
                 fields["liveLogProtocol"] = f.LiveLogProtocol;
                 fields["liveLogError"] = f.LiveLogError;
                 fields["candidateProcesses"] = f.CandidateProcesses;
+                break;
+            case RawLogFrame f:
+                fields["tail"] = f.Tail; fields["seq"] = f.Seq; fields["kind"] = f.Kind;
+                fields["file"] = f.File; fields["offset"] = f.Offset; fields["name"] = f.Name;
+                fields["data"] = f.Data; fields["complete"] = f.Complete;
                 break;
             case LogFrame f:
                 fields["seq"] = f.Seq;
@@ -693,6 +715,7 @@ public static class AgentProtocol
         AckFrame => AgentMessageTypes.Ack,
         StatusFrame => AgentMessageTypes.Status,
         LogFrame => AgentMessageTypes.Log,
+        RawLogFrame => AgentMessageTypes.RawLogV1,
         TaskStallFailFrame => "task_stall_fail",
         TaskStallReplyFrame => "task_stall_reply",
         StopFrame => AgentMessageTypes.Stop,
@@ -757,6 +780,7 @@ public static class AgentProtocol
             AgentMessageTypes.Ack => JsonSerializer.Deserialize<AckFrame>(line, ReadOptions)!,
             AgentMessageTypes.Status => JsonSerializer.Deserialize<StatusFrame>(line, ReadOptions)!,
             AgentMessageTypes.Log => JsonSerializer.Deserialize<LogFrame>(line, ReadOptions)!,
+            AgentMessageTypes.RawLogV1 => JsonSerializer.Deserialize<RawLogFrame>(line, ReadOptions)!,
             "task_stall_fail" => JsonSerializer.Deserialize<TaskStallFailFrame>(line, ReadOptions)!,
             "task_stall_reply" => JsonSerializer.Deserialize<TaskStallReplyFrame>(line, ReadOptions)!,
             AgentMessageTypes.Stop => JsonSerializer.Deserialize<StopFrame>(line, ReadOptions)!,

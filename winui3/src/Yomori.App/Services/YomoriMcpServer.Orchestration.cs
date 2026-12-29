@@ -13,8 +13,8 @@ public sealed partial class YomoriMcpServer
     {
         try
         {
-            var document = _vm.CalendarPlans.Read();
-            return Ok(McpOrchestrationConfiguration.PublicCalendar(document, _vm.CalendarModeActive));
+            var document = _calendar.Read();
+            return Ok(McpOrchestrationConfiguration.PublicCalendar(document, _calendar.Active));
         }
         catch (Exception error) when (IsCalendarStorageFailure(error))
         {
@@ -28,7 +28,7 @@ public sealed partial class YomoriMcpServer
         CalendarDocument document;
         try
         {
-            document = _vm.CalendarPlans.Read();
+            document = _calendar.Read();
         }
         catch (Exception error) when (IsCalendarStorageFailure(error))
         {
@@ -201,7 +201,7 @@ public sealed partial class YomoriMcpServer
                 ? next.Days.Remove(dayKey)
                 : next.Week.Remove(weekday);
             if (!removed)
-                return Ok(McpOrchestrationConfiguration.PublicCalendar(next, _vm.CalendarModeActive));
+                return Ok(McpOrchestrationConfiguration.PublicCalendar(next, _calendar.Active));
         }
         else
         {
@@ -213,7 +213,7 @@ public sealed partial class YomoriMcpServer
                     .Where(id => id.Length > 0),
                 StringComparer.OrdinalIgnoreCase);
             var channelIds = new HashSet<string>(
-                _vm.Config.Rdp.Channels.Where(channel => channel is not null)
+                _edits.Channels.Where(channel => channel is not null)
                     .Select(channel => (channel.Id ?? string.Empty).Trim()),
                 StringComparer.OrdinalIgnoreCase)
             {
@@ -229,7 +229,7 @@ public sealed partial class YomoriMcpServer
 
         var saveError = SaveCalendar(next, current.Revision, "mcp.calendar-rule");
         if (saveError is not null) return saveError;
-        return Ok(McpOrchestrationConfiguration.PublicCalendar(next, _vm.CalendarModeActive));
+        return Ok(McpOrchestrationConfiguration.PublicCalendar(next, _calendar.Active));
     }
 
     private object? ReadCalendarForEdit(string? revision, out CalendarDocument document)
@@ -237,7 +237,7 @@ public sealed partial class YomoriMcpServer
         document = null!;
         try
         {
-            var current = _vm.CalendarPlans.Read();
+            var current = _calendar.Read();
             if (revision is not null && revision != McpOrchestrationConfiguration.Revision(current))
                 return Err("MCP_CONFIG_STALE");
             document = current;
@@ -254,8 +254,7 @@ public sealed partial class YomoriMcpServer
     {
         try
         {
-            if (!_vm.CalendarPlans.Save(next, expectedRevision)) return Err("MCP_CONFIG_STALE");
-            _vm.RefreshCalendarClock();
+            if (!_calendar.Save(next, expectedRevision)) return Err("MCP_CONFIG_STALE");
             return null;
         }
         catch (Exception error) when (IsCalendarStorageFailure(error))

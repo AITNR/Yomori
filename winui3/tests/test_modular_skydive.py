@@ -1,0 +1,162 @@
+"""Production wiring shared by Skydive, desktop control and the task host."""
+from pathlib import Path
+import unittest
+
+WIN = Path(__file__).resolve().parents[1]
+APP = WIN / 'src/Yomori.App'
+
+
+def read(name):
+    return (APP / name).read_text(encoding='utf-8-sig')
+
+
+class SkydiveIntegration(unittest.TestCase):
+    def test_one_calendar_and_control_gate(self):
+        self.assertFalse((APP / 'ViewModels/MainViewModel.CalendarDispatch.cs').exists())
+        dispatch = read('Application/Scheduling/CalendarDispatch.cs')
+        self.assertLess(dispatch.index('BeforeChannelWork('), dispatch.index('CheckCalendarTargetAsync(target,'))
+        self.assertIn('sharing.Allows(target.ChannelId)', dispatch)
+        gate = read('Services/CodexObservationGuard.cs')
+        for item in ('ChannelControlCoordinator.Gate', 'PendingMatches(t)', 'reader._controlling',
+                     'ReferenceEquals(Server, other.Server)', 'LocalSession == other.LocalSession'):
+            self.assertIn(item, gate)
+
+    def test_no_ui_backdoors(self):
+        for path in (APP / 'Services').glob('YomoriMcpServer*.cs'):
+            self.assertNotRegex(path.read_text(encoding='utf-8-sig'), r'\b(?:MainViewModel|_vm)\b|App\.MainWindow', path.name)
+        self.assertNotIn('App.ViewModel', read('Views/RdpView.InputProbe.cs'))
+        self.assertNotIn('TrySaveToggle(', read('Views/SettingsPage.Skydive.cs'))
+        self.assertNotIn('HeaderOwns =', read('Views/MainWindow.SkydiveHeader.cs'))
+        self.assertFalse((APP / 'Services/CodexSessionCoordinator.cs').exists())
+        coordinator = read('Application/Skydive/CodexSessionCoordinator.cs')
+        self.assertNotRegex(coordinator, r'MainViewModel|Microsoft\.UI')
+        self.assertIn('grant.TryControl()', coordinator)
+        self.assertIn('grant.HoldUnconfirmed()', coordinator)
+
+    def test_distinct_tools_and_default_checks(self):
+        server = read('Services/YomoriMcpServer.cs')
+        for call in ('DiscoverSkyToolsAsync(http, acceptedBy)', 'InputAsync(a, http, acceptedBy)',
+                     'SkyAgentAsync(a, http, acceptedBy)'):
+            self.assertIn(call, server)
+        self.assertNotIn('InputAsync(ToolArgs', server)
+        program = (WIN / 'tests/RunnerMemoryChecks/Program.cs').read_text(encoding='utf-8-sig')
+        for check in ('SkydiveConfigChecks.Run', 'CheckSkyAgentAsync', 'RunSessionOwnerChecks.Run'):
+            self.assertIn(check, program)
+
+    def test_paired_payloads(self):
+        check = (WIN / 'tools/verify_modular_artifacts.ps1').read_text(encoding='utf-8-sig')
+        workflow = (WIN.parent / '.github/workflows/build.yml').read_text(encoding='utf-8-sig')
+        for name in ('Yomori.Core.dll', 'Yomori.deps.json', 'YomoriSkydive.dll', 'yomori-skydive.exe', 'Skydive-NOTICES.txt'):
+            self.assertIn(name, check)
+        for gate in ('-VerifyDir', '-VerifyZip', 'sky_probe::', 'skydive_sandbox_smoke.py', 'skydive_encoder_smoke.py'):
+            self.assertIn(gate, workflow)
+        self.assertIn('YOMORI_SKY_TARGET_SHA256', workflow[workflow.index('python winui3/tools/ci_parallel.py'):])
+
+    def test_revocation_and_transfer_order(self):
+        code = read('ViewModels/MainViewModel.cs').split('private async Task RunChannelCoreAsync(', 1)[1]
+        code = code.split('var acceptance = await ConfirmCommandAcceptedAsync', 1)[0]
+        chain = ('Runs.AuthorizeRemote(batch, session, command.Id)', 'var owner = BeforeChannelWork([channel])',
+                 'controlRevoked.IsCancellationRequested || !owner.Allows(channel.Id) || !session.TryAttachInputOwner(owner)',
+                 'owner.Dispose();', 'calendar.MayHaveSent = true', 'bool TransportStillOwned()',
+                 'Runs.CanWrite(batch, session) && !controlRevoked.IsCancellationRequested',
+                 '!owner.Token.IsCancellationRequested && owner.Allows(channel.Id)',
+                 'CalendarSessionOwnedBy(session, calendar, batch.Id)', 'calendar.CommandId == command.Id',
+                 'RunHostActions.AttemptCommandWrite(', 'out transportWritten, TransportStillOwned)')
+        def verify(text):
+            pos = 0
+            for part in chain:
+                pos = text.index(part, pos) + len(part)
+            self.assertEqual(text.count('session.TryAttachInputOwner('), 1)
+            self.assertEqual(text.count('owner.Dispose();'), 1)
+        verify(code)
+        for part in chain:
+            with self.subTest(part=part), self.assertRaises(ValueError):
+                verify(code.replace(part, ''))
+        session = read('Services/RdpChannelSession.cs')
+        self.assertEqual(session.count('_inputOwner = null;'), 1)
+        self.assertEqual(session.count('input?.Dispose();'), 1)
+        finish = session.split('public void MarkCompletionReported()', 1)[1]
+        self.assertLess(finish.index('_inputOwner = null;'), finish.index('input?.Dispose();'))
+
+    def test_listener_bound_ports_and_no_ui_test_double(self):
+        server = read('Services/YomoriMcpServer.cs')
+        for call in ('WindowToolAsync(hasArgs ? a : EmptyObject, acceptedBy)', 'ScreenshotAsync(args, acceptedBy)',
+                     'FramesAsync(a, acceptedBy)', 'FramePipeAsync(a, acceptedBy)', 'StartFrameAsync(acceptedBy,'):
+            self.assertIn(call, server)
+        for name in ('Input', 'Activation', 'Frames', 'FramePipe', 'DesktopSnapshot'):
+            handler = read(f'Services/YomoriMcpServer.{name}.cs')
+            self.assertNotIn('_listenerCts?.Token', handler)
+            self.assertIn('SkyListenerCurrent(', handler)
+        sky = read('Services/YomoriMcpServer.Skydive.cs')
+        self.assertEqual(sky.count('SkyListenerCurrent(acceptedBy) && _sky.Enabled()'), 2)
+        self.assertIn('_sky.ExecuteAsync(request, acceptedBy)', sky)
+        self.assertIn('result == null || !SkyListenerCurrent(acceptedBy)', sky)
+        runner = WIN / 'tests/RunnerMemoryChecks'
+        project = (runner / 'RunnerMemoryChecks.csproj').read_text(encoding='utf-8-sig')
+        self.assertEqual(project.count('Application/Skydive/SkyDelegation.cs'), 1)
+        self.assertNotIn('MainWindow.SkyAgent.cs', project)
+        self.assertNotIn('class MainWindow', (runner / 'SkyAgentLoopbackChecks.cs').read_text(encoding='utf-8-sig'))
+
+    def test_owner_generation_and_target_identity(self):
+        session = read('Application/Skydive/HeaderSession.cs')
+        self.assertLess(session.index('if (generation != HeaderGeneration) return false;'), session.index('HeaderTarget = null;'))
+        self.assertIn('ReferenceEquals(window, HeaderTarget) && ReferenceEquals(config, HeaderConfig)', session)
+        self.assertIn('external && (!config.ExternalEnabled || !window.Controlled || window.Monitor)', session)
+        self.assertEqual(read('App.xaml.cs').count('new UseCases.Skydive.CodexSessionCoordinator('), 1)
+        target = read('Application/Skydive/SkyTargetSelection.cs')
+        for token in ('matches.Length != 1', 'session == facts.ControllerSession', 'facts.RunningAlias(key)',
+                      'server.CaptureEpoch(generation)', 'target.Current ? target : null'):
+            self.assertIn(token, target)
+        self.assertNotIn('MainViewModel.SharingTarget', read('Services/RelativeMouseController.cs'))
+        activated = read('Views/MainWindow.xaml.cs').split('private void OnWindowActivated(', 1)[1].split('private void ReleaseWindowedKeysInCurrentPage', 1)[0]
+        self.assertLess(activated.index('ReleaseWindowedKeysInCurrentPage();'), activated.index('if (LocalSharing) return;'))
+        self.assertLess(activated.index('if (LocalSharing) return;'), activated.index('SkyStopReason.Focus'))
+
+    def test_stop_bound_to_listener_and_agent(self):
+        server = read('Services/YomoriMcpServer.cs')
+        self.assertIn('StopAsync(args, acceptedBy)', server)
+        self.assertIn('TasksAsync(args, acceptedBy)', server)
+        stop = server.split('private async Task<object> StopAsync(', 1)[1].split('ResolveChannelAsync(', 1)[0]
+        self.assertNotIn('CancellationToken.None', stop)
+        for part in ('SkyListenerCurrent(acceptedBy)', 'TryRevokeCaptures(generation, epoch)',
+                     'CodexObservationGuard.BeginStop(', 'CallMcpAsync(generation,',
+                     'server.CaptureEpoch(generation) == releaseEpoch', 'finally', 'hold.Dispose()'):
+            self.assertIn(part, stop)
+        agent = read('Services/AgentSessionServer.cs').split('internal bool TryRevokeCaptures(', 1)[1].split('internal ValueTask CommitObservation', 1)[0]
+        self.assertLess(agent.index('lock (_gate)'), agent.index('CaptureEpoch(generation) != epoch'))
+        self.assertLess(agent.index('CaptureEpoch(generation) != epoch'), agent.index('RevokeCaptures();'))
+
+    def test_idle_proof_is_single_quarantine_only(self):
+        guard = read('Services/CodexObservationGuard.cs')
+        self.assertIn('Quarantined[target] = new object()', guard)
+        self.assertIn('ReferenceEquals(current, proof)', guard)
+        handler = read('Services/YomoriMcpServer.Input.cs')
+        sequence = ('IdleProofFor(target)', 'VerifyIdleAsync(server, generation, epoch)',
+                    'server.CaptureEpoch(generation) != epoch', '!CodexObservationGuard.VerifiedIdle(target, proof)',
+                    'BeginMcp(target)', 'Quarantine(target)', 'grant.Dispose();')
+        pos = 0
+        for token in sequence:
+            pos = handler.index(token, pos) + len(token)
+
+    def test_open_failure_closes_only_original_binding(self):
+        code = read('Services/WindowGpuCapture.cs')
+        opening = code.split('internal static async Task<WindowGpuCapture> OpenAsync', 1)[1].split('internal bool IsTestWindow', 1)[0]
+        self.assertIn('validateReply:', opening)
+        self.assertLess(opening.index('pending = reply.WindowBinding'), opening.index('new WindowGpuCapture('))
+        self.assertLess(opening.index('new WindowGpuCapture('), opening.index('pending = null;', opening.index('new WindowGpuCapture(')))
+        self.assertIn('await CloseSourceAsync(window, pending)', opening)
+        self.assertEqual(opening.count('Limit.Release();'), 1)
+        self.assertIn('CallMcpAsync(t.Generation, new McpCallFrame { Op = "sky_close_v1", Key = binding }', code)
+        drain = read('Services/AgentSessionServer.cs').split('if (reply.DeliveryUncertain) throw new CaptureUnconfirmedException();', 1)[1].split('cancellation.ThrowIfCancellationRequested();', 1)[0]
+        self.assertIn('"gpu_v2_info"', drain)
+        self.assertIn('validateReply', drain)
+
+    def test_scoped_stop_before_registration(self):
+        owner = read('Application/Runs/RunSessionOwner.cs')
+        self.assertIn('internal bool Stop(string? id, bool scriptOnly)', owner)
+        self.assertIn('_preflight?.Remove(id) == true', owner)
+        start = owner.split('internal async Task StartCheckedAsync(', 1)[1].split('private void BeginBatch()', 1)[0]
+        self.assertLess(start.index('_preflight ='), start.index('await effects.CheckAgents('))
+        self.assertLess(start.index('await effects.CheckAgents('), start.index('pending.Contains('))
+        self.assertIn('_preflight = null;', start)
+        self.assertIn('&& host.RequestStop(channel, scriptOnly)', read('Application/Runs/McpQueue.cs'))

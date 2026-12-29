@@ -240,6 +240,16 @@ internal static class UnifiedInputChecks
         Require(await Send("b", generation, ct) is string && await Send("a", "other", ct) is string && calls == 1);
         using var replaced = new CancellationTokenSource();
         Require(await Send("a", generation, replaced.Token) is string && calls == 1);
+        var pointer = Parse(Args("""
+            [{"type":"move","x":1024,"y":576},{"type":"click","x":1073,"y":1056},
+             {"type":"wait","ms":150},{"type":"move","x":{"relative":-177},"y":504},
+             {"type":"scroll","dy":-120},{"type":"drag","points":[{"x":8,"y":8},{"x":80,"y":40}]}]
+            """)) ?? throw new InvalidOperationException("desktop mouse batch rejected");
+        Require(pointer.Scope == "desktop" && pointer.Reference.Length == 0 && pointer.Count == 6);
+        // Reusing the same request ID for a different batch must not replay either operation.
+        var conflict = await ledger.OnceAsync(pointer, "a", ct, generation, epoch,
+            () => Task.FromResult<object>(Interlocked.Increment(ref calls)), e => e);
+        Require(conflict is "INPUT_REQUEST_CONFLICT" && calls == 1);
         var control = new UnifiedInputSession(server, generation, epoch, "desktop", "", ct);
         var opening = control.OpenAsync();
         var probe = agent.Expect("window_input_capabilities"); Require(probe.Text == "unified_input_v1");
@@ -250,6 +260,12 @@ internal static class UnifiedInputChecks
         var payload = agent.Expect("input_batch_v1"); Require(payload.Key == open.Key && payload.Delta == 1 && payload.Text == batch.Commands);
         agent.Reply(payload, true, """{"statuses":["succeeded","succeeded","succeeded"],"held":0,"ticks":10,"serial":1,"dispatched":1,"first_us":1,"elapsed_us":500001}""");
         Require((await sending).Report is { Held: 0, Dispatched: 1, Statuses.Length: 3 });
+        var moving = control.ExecuteAsync(pointer.Commands, pointer.Count);
+        var mouse = agent.Expect("input_batch_v1");
+        Require(mouse.Key == open.Key && mouse.Delta == 2 && mouse.Text == pointer.Commands &&
+            string.IsNullOrEmpty(open.Text) && string.IsNullOrEmpty(mouse.Button));
+        agent.Reply(mouse, true, """{"serial":2,"statuses":["succeeded","succeeded","succeeded","succeeded","succeeded","succeeded"],"dispatched":5,"held":0,"ticks":11,"first_us":1,"elapsed_us":355000}""");
+        Require((await moving).Report is { Held: 0, Dispatched: 5, Statuses.Length: 6 });
         var ending = control.EndAsync(); var close = agent.Expect("input_end_v1"); Require(close.Key == open.Key);
         agent.Reply(close, true, "released"); Require(await ending);
         var idle = UnifiedInputSession.VerifyIdleAsync(server, generation, epoch);

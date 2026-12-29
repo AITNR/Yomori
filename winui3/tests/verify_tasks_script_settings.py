@@ -33,7 +33,209 @@ def collapse_ws(text: str) -> str:
     return " ".join(text.split())
 
 
-def mask_csharp(source: str, *, keep_strings: bool = False) -> str:
+def _csharp_char_end(source: str, start: int) -> int:
+    length = len(source)
+    index = start + 1
+    while index < length:
+        char = source[index]
+        if char == "\\" and index + 1 < length:
+            index += 2
+            continue
+        if char == "'":
+            return index + 1
+        if char in "\r\n":
+            return index
+        index += 1
+    return length
+
+
+def _csharp_regular_string_end(
+    source: str, start: int, *, interpolated: bool, verbatim: bool, holes=None
+) -> int:
+    length = len(source)
+    index = start
+    while index < length:
+        char = source[index]
+        if verbatim:
+            if char == '"':
+                if index + 1 < length and source[index + 1] == '"':
+                    index += 2
+                    continue
+                return index + 1
+        else:
+            if char == "\\" and index + 1 < length:
+                index += 2
+                continue
+            if char == '"':
+                return index + 1
+        if interpolated:
+            if char == "{":
+                if index + 1 < length and source[index + 1] == "{":
+                    index += 2
+                    continue
+                index = _csharp_interpolation_end(source, index + 1, 1, holes)
+                continue
+            if char == "}":
+                if index + 1 < length and source[index + 1] == "}":
+                    index += 2
+                    continue
+                index += 1
+                continue
+        index += 1
+    return length
+
+
+def _csharp_interpolation_end(source: str, start: int, dollars: int, holes=None) -> int:
+    length = len(source)
+    index = start
+    paren = bracket = brace = 0
+    while index < length:
+        if source.startswith("//", index):
+            end = source.find("\n", index + 2)
+            index = length if end < 0 else end
+            continue
+        if source.startswith("/*", index):
+            end = source.find("*/", index + 2)
+            index = length if end < 0 else end + 2
+            continue
+        char = source[index]
+        string_end = (
+            _csharp_string_end(source, index)
+            if char in '@$"'
+            else None
+        )
+        if string_end is not None:
+            index = string_end
+            continue
+        if char == "'":
+            index = _csharp_char_end(source, index)
+            continue
+        if char == "(":
+            paren += 1
+        elif char == ")":
+            paren = max(0, paren - 1)
+        elif char == "[":
+            bracket += 1
+        elif char == "]":
+            bracket = max(0, bracket - 1)
+        elif char == "{":
+            brace += 1
+        elif char == "}":
+            if brace > 0:
+                brace -= 1
+            elif paren == 0 and bracket == 0:
+                run = 1
+                while index + run < length and source[index + run] == "}":
+                    run += 1
+                if run >= dollars:
+                    if holes is not None:
+                        holes.append((start, index))
+                    return index + dollars
+                index += run
+                continue
+        elif char == ":" and paren == 0 and bracket == 0 and brace == 0:
+            previous = index - 1
+            while previous >= start and source[previous].isspace():
+                previous -= 1
+            following = index + 1
+            while following < length and source[following].isspace():
+                following += 1
+            if not (previous >= start and source[previous] == ":") and not (
+                following < length and source[following] == ":"
+            ):
+                if holes is not None:
+                    holes.append((start, index))
+                end = index + 1
+                while end < length:
+                    if source[end] == "}":
+                        run = 1
+                        while end + run < length and source[end + run] == "}":
+                            run += 1
+                        if dollars <= 1:
+                            return end + 1
+                        if run >= dollars:
+                            return end + dollars
+                        end += run
+                        continue
+                    end += 1
+                return length
+        index += 1
+    return length
+
+
+def _csharp_raw_string_end(source: str, start: int, quote_count: int, dollars: int, holes=None) -> int:
+    length = len(source)
+    index = start
+    while index < length:
+        char = source[index]
+        if char == '"':
+            end = index
+            while end < length and source[end] == '"':
+                end += 1
+            if end - index >= quote_count:
+                return end
+            index = end
+            continue
+        if dollars and char == "{":
+            end = index
+            while end < length and source[end] == "{":
+                end += 1
+            if end - index >= dollars:
+                index = _csharp_interpolation_end(source, end, dollars, holes)
+                continue
+            index = end
+            continue
+        index += 1
+    return length
+
+
+def _csharp_string_end(source: str, start: int, holes=None) -> int | None:
+    length = len(source)
+    index = start
+    dollars = 0
+    verbatim = False
+    if source[index] == "@":
+        if index + 1 < length and source[index + 1] == '"':
+            verbatim = True
+            quote = index + 1
+        elif index + 2 < length and source[index + 1] == "$" and source[index + 2] == '"':
+            verbatim = True
+            dollars = 1
+            quote = index + 2
+        else:
+            return None
+    elif source[index] == "$":
+        while index < length and source[index] == "$":
+            dollars += 1
+            index += 1
+        if index < length and source[index] == "@":
+            if dollars != 1:
+                return None
+            verbatim = True
+            index += 1
+        if index >= length or source[index] != '"':
+            return None
+        quote = index
+    elif source[index] == '"':
+        quote = index
+    else:
+        return None
+    if verbatim:
+        return _csharp_regular_string_end(
+            source, quote + 1, interpolated=dollars > 0, verbatim=True, holes=holes
+        )
+    run = quote
+    while run < length and source[run] == '"':
+        run += 1
+    quote_count = run - quote
+    if quote_count >= 3:
+        return _csharp_raw_string_end(source, run, quote_count, dollars, holes)
+    return _csharp_regular_string_end(
+        source, quote + 1, interpolated=dollars > 0, verbatim=False, holes=holes
+    )
+
+
+def mask_csharp(source: str, *, keep_strings: bool = False, keep_interpolations: bool = False) -> str:
     """Mask comments and literals while preserving offsets and newlines."""
     chars = list(source)
     length = len(source)
@@ -60,43 +262,26 @@ def mask_csharp(source: str, *, keep_strings: bool = False) -> str:
             hide(index, end)
             index = end
             continue
-        if source.startswith('@"', index):
-            end = index + 2
-            while end < length:
-                if source[end] == '"':
-                    if end + 1 < length and source[end + 1] == '"':
-                        end += 2
-                        continue
-                    end += 1
-                    break
-                end += 1
-            hide(index, end, preserve_strings=True)
-            index = end
-            continue
-        if source[index] == '"':
-            end = index + 1
-            while end < length:
-                if source[end] == "\\" and end + 1 < length:
-                    end += 2
-                    continue
-                if source[end] == '"':
-                    end += 1
-                    break
-                end += 1
-            hide(index, end, preserve_strings=True)
-            index = end
-            continue
         if source[index] == "'":
-            end = index + 1
-            while end < length:
-                if source[end] == "\\" and end + 1 < length:
-                    end += 2
-                    continue
-                if source[end] == "'":
-                    end += 1
-                    break
-                end += 1
+            end = _csharp_char_end(source, index)
             hide(index, end, preserve_strings=True)
+            index = end
+            continue
+        holes = [] if keep_interpolations and not keep_strings else None
+        end = (
+            _csharp_string_end(source, index, holes)
+            if source[index] in '@$"'
+            else None
+        )
+        if end is not None:
+            if source.startswith("u8", end) and (
+                end + 2 >= length or not (source[end + 2].isalnum() or source[end + 2] == "_")
+            ):
+                end += 2
+            hide(index, end, preserve_strings=True)
+            for left, right in holes or ():
+                # Keep executable expressions, not nested literals or format text.
+                chars[left:right] = mask_csharp(source[left:right], keep_interpolations=True)
             index = end
             continue
         index += 1
@@ -321,8 +506,8 @@ def test_same_page_layout_is_full_width() -> None:
     )
     for token in (
         "task.IsScriptTask",
-        "VM.ScopeTasks.Contains(task)",
-        "ReferenceEquals(VM.SelectedTask, task)",
+        "LegacyTasks.ScopeTasks.Contains(task)",
+        "ReferenceEquals(LegacyTasks.SelectedTask, task)",
         "CommitPendingFormEdits()",
         "_settingsTask = task",
         "_settingsChannel = task.ChannelId",
@@ -463,12 +648,12 @@ def test_settings_group_routes_and_legacy_isolation() -> None:
         target,
         "if (TaskCompatibilityGuard.IsLegacyMasTask(task) || !task.IsScriptTask) return false;",
         "LibraryOwner is not null",
-        "VM.Tasks.Contains(task) && VM.ScopeTasks.Contains(task)",
+        "LegacyTasks.Tasks.Contains(task) && LegacyTasks.ScopeTasks.Contains(task)",
         where="IsSettingsTarget",
     )
     picker = method_code(settings, "RefreshSettingsTaskPicker")
     require(
-        "VM.ScopeTasks.Where(t => t.IsScriptTask && !TaskCompatibilityGuard.IsLegacyMasTask(t))" in picker,
+        "LegacyTasks.ScopeTasks.Where(t => t.IsScriptTask && !TaskCompatibilityGuard.IsLegacyMasTask(t))" in picker,
         "the settings task picker must exclude legacy MAS tasks",
     )
 
@@ -484,7 +669,7 @@ def test_draft_leave_save_and_navigation_guards() -> None:
         finish,
         "if (_changingSettings) return Task.FromResult(false);",
         "if (!CommitPendingFormEdits()) return Task.FromResult(false);",
-        "FlushTaskToggles();",
+        "if (!FlushTaskToggles() || !FlushScopeToggles()) return Task.FromResult(false);",
         "ClearSubtaskEditState();",
         "return Task.FromResult(true);",
         where="FinishSettingsEditAsync",
@@ -495,7 +680,7 @@ def test_draft_leave_save_and_navigation_guards() -> None:
     leave = method_code(settings, "TryLeaveScriptSettingsAsync")
     require_in_order(
         leave,
-        "if (_settingsTask is null) return true;",
+        "if (_settingsTask is null) return !HasScriptSettingsDraft || await FinishSettingsEditAsync();",
         "if (!await FinishSettingsEditAsync()) return false;",
         "CloseSettingsView();",
         "FocusSettings(OpenSettingsButton, _quickScroll);",
@@ -508,9 +693,9 @@ def test_draft_leave_save_and_navigation_guards() -> None:
         "!task.IsScriptTask",
         "LibraryOwner is not null",
         "ReferenceEquals(EditorTask, task)",
-        "VM.Tasks.Contains(task)",
-        "VM.ScopeTasks.Contains(task)",
-        "ReferenceEquals(VM.SelectedTask, task)",
+        "LegacyTasks.Tasks.Contains(task)",
+        "LegacyTasks.ScopeTasks.Contains(task)",
+        "ReferenceEquals(LegacyTasks.SelectedTask, task)",
         "task.ChannelId == _settingsChannel",
     ):
         require(token in target, f"settings target check lost `{token}`")
@@ -519,7 +704,7 @@ def test_draft_leave_save_and_navigation_guards() -> None:
     require_in_order(
         switch_task,
         "if (!await FinishSettingsEditAsync())",
-        "VM.SelectedTask = target;",
+        "LegacyTasks.SelectedTask = target;",
         where="OnSettingsTaskChanged",
     )
     require(
@@ -712,7 +897,7 @@ def test_settings_task_picker_avoids_selection_reentrancy() -> None:
 
     property_changed = masked_method(page, "OnViewModelPropertyChanged")
     scope_case = re.search(
-        r"case nameof\(MainViewModel\.ScopeTasks\):(.*?)\bbreak;",
+        r"case nameof\(PageChange\.ScopeTasks\):(.*?)\bbreak;",
         property_changed,
         re.S,
     )
@@ -816,7 +1001,7 @@ def test_task_workspace_navigation_and_events() -> None:
     for forbidden in ("VM.DailyPlans", "VM.PreviewDailyPlan", "VM.StartDailyPlanAsync", "VM.DailyScripts()"):
         require(forbidden not in old_sources,
                 f"restored page still uses legacy data path: {forbidden}")
-    for token in ("new CalendarEditor(VM.CalendarPlans)", "VM.PreviewCalendarSlotStart(",
+    for token in ("VM.CreateCalendarEditor()", "VM.PreviewCalendarSlotStart(",
                   "VM.StartCalendarSlotAsync("):
         require(token in old_page, f"restored page must use V2 calendar path: {token}")
     require("VM.PreviewCalendarSlotDetail(saved, slot, id)" not in old_page,
@@ -831,7 +1016,7 @@ def test_task_workspace_navigation_and_events() -> None:
         require(token in old_plan, f"restored page V2 plan editor missing `{token}`")
     require("new CalendarEntry().WaitSeconds" in old_plan and "WaitSeconds = 30" in old_channels,
             "new task and wait entries must share the V2 wait default")
-    dispatch = read_text(APP / "ViewModels/MainViewModel.CalendarDispatch.cs")
+    dispatch = read_text(APP / "Application/Scheduling/CalendarDispatch.cs")
     require("CalendarStore.IsOccupied(runs, new CalendarRun" not in dispatch and
             "if (automatic)" in dispatch and
             "legacy.Runs is not null && legacy.Runs.ContainsKey(DailyCalendar.Key(day))" in dispatch and
@@ -846,11 +1031,29 @@ def test_task_workspace_navigation_and_events() -> None:
             "whole-day run history must not block other channels or slots")
     require("已停用，本次执行将跳过" in old_channels and "entry.Enabled && !string.IsNullOrWhiteSpace(entry.TaskId)" in old_page,
             "disabled entries must be explicit and excluded from active counts")
-    require('ApplyCalendarBinding(checkedTask, taskId, normalizedChannel, targetKey,' in read_text(APP / "ViewModels/MainViewModel.CalendarDispatch.cs"),
+    require('ApplyCalendarBinding(checkedTask, taskId, normalizedChannel, targetKey,' in read_text(APP / "Application/Scheduling/CalendarDispatch.cs"),
             "task preflight must apply the target channel binding")
-    for token in ("VM.BackupCalendarImport()", "VM.CalendarPlans.SaveImport(preview.Document, current.Revision)",
-                  "HasAnyRules(current)", "配置已变化，请重新预览导入"):
-        require(token in old_plan, f"legacy import must stay guarded and backed up: {token}")
+    imports = read_text(APP / "Application/Scheduling/CalendarImportCommands.cs")
+    binding = read_text(APP / "ViewModels/MainViewModel.CalendarImport.cs")
+    require_in_order(method_code(old_plan, "ImportLegacyAsync"), "!EditorCurrent()",
+                     "VM.Imports.Preview(ImportPolicy.EmptyOnly, include.IsOn, editor.Document.Revision)",
+                     "await DialogHelper.ShowAsync(confirm)", "preview.Confirm(accepted, EditorCurrent,", "ReadCurrent()",
+                     "ImportResult.Stale", "ImportResult.RefreshFailed", where="guarded calendar import")
+    require_in_order(method_code(imports, "Preview"), "current.Revision != expectedRevision.Value",
+                     "policy == ImportPolicy.EmptyOnly", "CalendarImport.HasAnyRules(current)", "!HasData(legacy, source)",
+                     "CalendarImport.Preview(", "Commit(policy, current.Revision, preview.Document", where="import preview")
+    require_in_order(method_code(imports, "Confirm"), "Interlocked.Exchange(ref _consumed, 1)",
+                     "accepted ? commit(editorCurrent, reloadPage) : ImportResult.Cancelled", where="one-shot confirmation")
+    commit = method_code(imports, "Commit")
+    require_in_order(commit, "!editorCurrent() || !idle()", "latest.Revision != revision", "policy == ImportPolicy.EmptyOnly",
+                     "CalendarImport.HasAnyRules(latest)", "backup();", "!editorCurrent() || !idle()", "!saveImport(draft, revision)",
+                     "refreshClock()", "reloadPage()", "ImportResult.RefreshFailed", where="shared calendar commit")
+    require(commit.count("backup();") == commit.count("saveImport(") == 1 and
+            "BackupCalendarImport, CalendarPlans.SaveImport" in binding and "CalendarImport.Backup(" in binding and
+            "!IsRunning && !StartPending && !_dailyStarting" in binding and "RefreshCalendarClock();" in binding and
+            "配置已变化，请重新预览导入" in old_plan, "shared import needs one guarded backup/save and a real clock refresh")
+    require_in_order(method_code(read_text(APP / "Services/CalendarStore.cs"), "SaveCore"),
+                     "AcquireLock()", "current = Read()", "current.Revision != expectedRevision", "Write(next)", where="import lock")
     require("从旧版导入任务与日历" in read_text(VIEWS / "TaskWorkspacePage.xaml") and
             'Click="OnImport"' in read_text(VIEWS / "TaskWorkspacePage.xaml"),
             "the legacy import entry must remain visible from task settings")
@@ -880,16 +1083,15 @@ def test_task_workspace_navigation_and_events() -> None:
                   "if (document.Migrated || hasLegacyData)",
                   "没有可导入的旧版任务或日历，未设置迁移标记"):
         require(token in import_text, f"empty legacy import must not mark migrated: `{token}`")
-    import_vm = read_text(APP / "ViewModels/MainViewModel.CalendarImport.cs")
-    require("internal bool HasLegacyImportData()" in import_vm and
-            "legacy.Week.Any(HasChannels)" in import_vm and
-            "(legacy.Days?.Count ?? 0) > 0" in import_vm and
-            "!task.IsFinishTask" in import_vm,
+    require("internal bool HasLegacyImportData()" in imports and "legacy.Week.Any(HasChannels)" in imports and
+            "(legacy.Days?.Count ?? 0) > 0" in imports and "(legacy.Runs?.Count ?? 0) > 0" in imports and
+            "!task.IsFinishTask" in imports and "DailyPlans.Read, () => Tasks, CaptureImportScopes" in binding,
             "legacy import availability must inspect real legacy calendar/tasks, not only an empty V2 document")
-    require("!HasAnyRules(_editor.Document) && VM.HasLegacyImportData()" in old_plan and
+    require("VM.Imports.CanOffer(_editor.Document)" in old_plan and "!VM.Imports.HasLegacyImportData()" in old_plan and
+            "!CalendarImport.HasAnyRules(document) && HasLegacyImportData()" in imports and
             "未检测到旧版任务或日历规则，未修改任何文件" in old_plan,
             "restored page must show and accept legacy import only when legacy data exists")
-    require("if (!VM.HasLegacyImportData())" in read_text(VIEWS / "TaskWorkspacePage.Library.cs"),
+    require("if (!VM.Imports.HasLegacyImportData())" in read_text(VIEWS / "TaskWorkspacePage.Library.cs"),
             "task settings import entry must also reject empty legacy imports before preview")
     require("Tag=\"calendar-rule:daily\"" in read_text(VIEWS / "TaskWorkspacePage.xaml"),
             "task settings menu must open the restored daily rule")
@@ -982,7 +1184,7 @@ def test_library_owns_editor_target() -> None:
     adapter = read_text(VIEWS / "TasksPage.LibraryEditor.cs")
     library = read_text(VIEWS / "TaskWorkspacePage.Library.cs")
     catalog = read_text(VIEWS / "TasksPage.ScriptCatalog.cs")
-    require("LibraryOwner is null ? VM.SelectedTask : LibraryOwner.Draft" in adapter,
+    require("LibraryOwner is null ? LegacyTasks.SelectedTask : LibraryOwner.Draft" in adapter,
             "the library must never fall through to the legacy selection")
     require("internal Task AddLibraryTaskAsync() => ShowScriptCatalogAsync();" in adapter,
             "the library new-task entry must use the ordinary script picker")
@@ -991,11 +1193,14 @@ def test_library_owns_editor_target() -> None:
             "the ordinary script catalog must support independent creation")
     require("ShowMasPluginCenterAsync" not in adapter and "ShowMasPluginCenterAsync" not in catalog,
             "the library must not keep a MAS plugin-center entry")
-    for forbidden in ("VM.SelectedTask =", "VM.AddTaskRelativeToSelection(", "VM.SaveConfig(", "VM.Start("):
+    for forbidden in ("VM.SelectedTask =", "VM.AddTaskRelativeToSelection(", "LegacyTasks.SelectedTask =", "LegacyTasks.AddTaskRelativeToSelection(", "VM.SaveConfig(", "VM.Start("):
         require(forbidden not in library, f"library touched the legacy queue via {forbidden}")
-    require_in_order(method_code(library, "ImportAsync"), "VM.PreviewCalendarImport(",
-                     "VM.BackupCalendarImport()", "VM.CalendarPlans.SaveImport(", "VM.RefreshCalendarClock()",
-                     where="calendar import")
+    importing = method_code(library, "ImportAsync")
+    require_in_order(importing, "LeaveLibraryAsync()", "!EditorCurrent()", "VM.Imports.Preview(ImportPolicy.Merge, include.IsOn)",
+                     "preview.Confirm(accepted, EditorCurrent,", "_calendar.Reload()", "_library.Reload()", "RenderPage()",
+                     "ImportResult.Stale", "ImportResult.RefreshFailed", where="calendar import")
+    require("VM.BackupCalendarImport()" not in importing and "VM.SaveCalendarImport(" not in library and
+            library.count("VM.BackupCalendarImport()") == 2, "only explicit backup and pre-restore may back up outside import")
     require_in_order(method_code(library, "PersistDraft"), "_library.Save()", "VM.RefreshCalendarClock()",
                      where="library save")
 
@@ -1178,15 +1383,15 @@ def test_header_calendar_start() -> None:
     start = method_code(header, "StartTodayFromHeaderAsync")
     require_in_order(start, "_headerStarting = true", "var executionScope = _headerExecutionScope", "HeaderSelection(today)",
                      "_headerExecutionScope == executionScope", "GuardScriptSettingsSaveAsync",
-                     "VM.CalendarPlans.Read()", "planner.HeaderRevision == doc.Revision", "if (!StillCurrent())",
+                     "VM.ReadCalendar()", "planner.HeaderRevision == doc.Revision", "if (!StillCurrent())",
                      "executionScope == CalendarExecutionScope.Date ? selection?.Slot : null",
                      "CalendarHeaderTarget.Choose", "PreviewCalendarSlotStart", "executionScope: executionScope",
                      "VM.StartCalendarSlotAsync", "channelId: null", "automatic: false", "stillCurrent: StillCurrent",
                      "executionScope: executionScope", "finally", "_headerStarting = false", where="guarded header dispatch")
     for token in ("NavigateTo(", "ShowToday(", "VM.Start()", "ShowAsync(", "StartLegacyTasks("):
         require(token not in start, f"header cannot fall back to navigation, dialog or legacy path: {token}")
-    vm = read_text(APP / "ViewModels/MainViewModel.CalendarDispatch.cs")
-    require_in_order(method_code(vm, "StartCalendarSlotAsync"), "Task.WhenAll", "RunOnUiThreadAsync",
+    vm = read_text(APP / "Application/Scheduling/CalendarDispatch.cs")
+    require_in_order(method_code(vm, "StartCalendarSlotAsync"), "Task.WhenAll", "effects.OnOwner",
                      "!stillCurrent()", "CompleteCalendarStart", where="recheck intent after remote preflight")
     require_in_order(method_code(vm, "CompleteCalendarStart"), "ValidateCalendarStart", "TryClaimMany",
                      where="validate date and revision before claiming a channel")
@@ -1198,9 +1403,12 @@ def test_header_calendar_start() -> None:
             "manual preview must not filter historical dispatch occupancy")
     require("CalendarStore.IsOccupied" not in resolve and "今天已派发，将跳过" not in resolve,
             "shared slot resolution must not filter historical dispatch occupancy")
-    require_in_order(complete, "if (automatic)", "DailyPlanDocument legacy", "TryClaimMany",
-                     "allowHistoricalRepeat: !automatic",
-                     where="only automatic dispatch keeps legacy history and occupancy checks")
+    require_in_order(complete, "if (automatic)", "DailyPlanDocument legacy",
+                     "CalendarCoordinator.TryClaimMany(CalendarPlans, candidates, expectedRevision, automatic)",
+                     where="only automatic dispatch keeps legacy history checks")
+    require("allowHistoricalRepeat: !automatic" in method_code(
+            read_text(APP / "Services/CalendarCoordinator.cs"), "TryClaimMany<T>"),
+            "only manual dispatch bypasses historical occupancy")
     board = read_text(VIEWS / "DailyOrchestrationPage.xaml.cs")
     require("CalendarStore.IsOccupied" not in board
             and "PreviewCalendarSlotStart(saved, slot, _day)" in board
@@ -1209,7 +1417,8 @@ def test_header_calendar_start() -> None:
     require_in_order(start, "PreviewCalendarSlotStart", "StartCalendarSlotAsync", "automatic: false",
                      where="header manual rerun uses the same entry point")
     choose = method_code(read_text(APP / "Services/CalendarHeaderTarget.cs"), "Choose")
-    validate = method_code(vm, "ValidateCalendarStart")
+    coordinator = read_text(APP / "Services/CalendarCoordinator.cs")
+    validate = method_code(coordinator, "ValidateCalendarStart")
     require("doc.ResolveForExecution(today, executionScope)" in choose and
             "doc.ResolveForExecution(day, executionScope)" in validate and "doc.Resolve(day)" not in validate,
             "preview and actual dispatch resolve the identical execution source")
@@ -1227,7 +1436,7 @@ def test_header_calendar_start() -> None:
 
 
 def test_header_auto_connect_policy() -> None:
-    vm = read_text(APP / "ViewModels/MainViewModel.CalendarDispatch.cs")
+    vm = read_text(APP / "Application/Scheduling/CalendarDispatch.cs")
     header = read_text(VIEWS / "MainWindow.CalendarHeader.cs")
     core = read_text(APP / "ViewModels/MainViewModel.cs")
     connect = read_text(APP / "ViewModels/MainViewModel.CalendarAutoConnect.cs")
@@ -1237,7 +1446,7 @@ def test_header_auto_connect_policy() -> None:
     require_in_order(method_code(vm, "StartCalendarSlotAsync"), "if (automatic || policy !=", "ResolveCalendarSlot",
                      "CheckCalendarTargetAsync", "CompleteCalendarStart", where="offline eligibility still preflights")
     require_in_order(method_code(vm, "CompleteCalendarStart"), "TryClaimMany", "new CalendarLaunchContext",
-                     "StartCore(execution, policy, contexts)", "AddDailyScopes(execution, policy, contexts)",
+                     "effects.StartScheduledBatch(execution, policy, contexts)", "effects.AddDailyScopes(execution, policy, contexts)",
                      where="claim before connection, both batch paths")
     require_in_order(method_code(core, "RunChannelCoreAsync"), "WaitAbortableAsync", "CalendarChannelPreparation.PrepareAsync",
                      "CurrentGeneration", "CalendarLaunchIssue(session, calendar, requireOnline: true)",
@@ -1332,12 +1541,12 @@ def test_plan_header_and_flyout() -> None:
             "window picker stays flat, settings own templates and model")
     require("ReadCatalogAsync" not in drive and "DriveRestriction(" in drive and "DriveSession.CanDrive" in drive,
             "picker must not require a model catalog and must reject unpaired input")
-    require('CodexWindow.Desktop(t)' in drive and 'SurfaceMainChannel' in drive and 'DriveSession.CanDrive' in drive
+    require('CodexWindow.Desktop(t)' in drive and 'VM.SkyMainChannel' in drive and 'DriveSession.CanDrive' in drive
             and 'SkyControlEnabled' in settings_xml and 'SkyExternalEnabled' in settings_xml
             and 'if (_external != null || !config.VoiceEnabled) return null' in drive
             and 'new SkyRunControl(selected?.Id)' in drive and 'SkyRefreshInputs' in settings_xml
             and 'devices.Length == 1' not in drive, 'default desktop, explicit microphone and no external microphone')
-    require_in_order(drive, 'OrderByDescending', 'SurfaceMainChannel', 'VM.CodexTargetFor(c.Id)',
+    require_in_order(drive, 'OrderByDescending', 'VM.SkyMainChannel', 'VM.CodexTargetFor(c.Id)',
                      'MonitorAvailableAsync(t,', 'if (!Eligible()', 'VM.CodexTargetFor(c.Id) != t', 'CodexWindow.Desktop(t)',
                      where='default requires a read-only single-monitor check and the original generation')
     require('!ReferenceEquals(window, Chosen)' in drive and 'DriveScopeLabel' in header_xml and
@@ -1361,17 +1570,27 @@ def test_plan_header_and_flyout() -> None:
             "status must not replace the live draft or overlap the send button")
     choose_drive = method_code(drive, "AddSkydiveChoice")
     toolbar = method_code(read_text(VIEWS / 'RdpSurfaceCell.Toolbar.cs'), 'OnToolbarMenuOpening')
-    require_in_order(toolbar, 'var access = VM.Config.Skydive', 'if (access.Enabled)', 'ReferenceEquals(access, VM.Config.Skydive)',
-                     'access.Enabled', 'CodexRequested?.Invoke', where='reject stale toolbar entries')
+    contracts = read_text(APP / 'ViewModels' / 'SkydivePageContracts.cs')
+    require_in_order(contracts, 'IWindowShell.SkyMainChannel => Config.Window.SurfaceMainChannel',
+                     'ISurfaceCell.CaptureSkydiveAccess()', 'var access = Config.Skydive;',
+                     'ReferenceEquals(access, Config.Skydive) && access.Enabled', where='identity-bound toolbar permission')
+    require_in_order(toolbar, 'var access = VM.CaptureSkydiveAccess()', 'if (access())', 'if (access()) CodexRequested?.Invoke',
+                     where='reject stale toolbar entries')
     gate = read_text(VIEWS / 'SettingsPage.Skydive.cs')
     settings_page = read_text(VIEWS / 'SettingsPage.xaml.cs')
-    require('!VM.Config.Skydive.Enabled' in choose_drive and '!VM.Config.Skydive.Enabled' in method_code(drive, 'StartDriveAsync') and
+    require('!VM.SkySettings.Enabled' in choose_drive and '!VM.SkySettings.Enabled' in method_code(drive, 'StartDriveAsync') and
             'SkyConfig.Enabled' in method_code(gate, 'EnterSkydive') and 'SkyConfig.Enabled' in method_code(gate, 'OnNavigatedTo') and
             'SkyConfig.Enabled' in method_code(settings_page, 'ShowSection'), 'disabled Skydive must gate UI and deep links')
-    require_in_order(method_code(gate, 'OnSkydiveEnabledToggled'), 'RevokeSkydive()', 'TrySaveToggle(', 'SyncSkydiveNav()', where='revoke before save')
-    require_in_order(method_code(drive, 'RevokeSkydive'), '_skyChoices.Clear()', 'CancelHeaderDrive(', where='retire tickets before stop')
-    require_in_order(method_code(drive, 'CancelHeaderDrive'), '_driveControl?.Disconnect()', 'await DriveSession.StopAsync(cause)',
-                     'SetDriveHeader(false)', where='stop before restoring calendar')
+    delegation = read_text(APP / 'Application' / 'Skydive' / 'SkyDelegation.cs')
+    session = read_text(APP / 'Application' / 'Skydive' / 'HeaderSession.cs')
+    policy = read_text(APP.parent / 'Yomori.Core' / 'Domain' / 'Skydive' / 'ControlPolicy.cs')
+    require_in_order(method_code(gate, 'OnSkydiveEnabledToggled'), 'RevokeSkydive()', 'VM.SaveSkydive(',
+                     'toggle.IsOn = SkyConfig.Enabled', 'SyncSkydiveNav()', where='revoke before save')
+    require_in_order(method_code(delegation, 'Revoke'), '++_epoch', '_choices.Clear()', '_history.Clear()', where='retire tickets')
+    require_in_order(method_code(drive, 'RevokeSkydive'), 'Delegation.Revoke()', 'CancelHeaderDrive(', where='retire tickets before stop')
+    require_in_order(method_code(session, 'BeginHeaderStop'), '++HeaderGeneration', 'control?.Disconnect()', where='invalidate before disconnect')
+    require_in_order(method_code(drive, 'CancelHeaderDrive'), 'DriveSession.BeginHeaderStop()', 'await DriveSession.StopAsync(cause)',
+                     'DriveSession.FinishHeader(generation)', 'SetDriveHeader(false)', where='stop before restoring calendar')
     require_in_order(choose_drive, "CurrentChannelFlyout.Hide()", "generation != _channelFlyoutGeneration",
                      "SetDriveHeader(true)", where="Skydive switches in place")
     require(not any(s in drive for s in ("NavigateTo(", "StartTodayFromHeaderAsync", "VM.Start(", "_headerExecutionScope =")),
@@ -1381,7 +1600,9 @@ def test_plan_header_and_flyout() -> None:
     require_in_order(method_code(window, "OnStartClicked"), "if (_headerDrive || VM.CodexSessions.HeaderOwns) return;",
                      "StartTodayFromHeaderAsync();", where="stale calendar click blocked in Drive")
     require("DriveSession.DriveAsync(" in drive and "DriveSession.PreviewAsync(" in drive and
-            "DriveSession.StopAsync(cause)" in drive and "!SkyStopTrace.Blocked(window.Controlled," in drive and
+            "DriveSession.StopAsync(cause)" in drive and 'DriveSession.HeaderCurrent(window, VM.SkySettings' in drive and
+            'ControlPolicy.CanContinue(config.Enabled, window.Controlled, config.ControlEnabled, manualLock, totalLock)' in session and
+            'enabled && !totalLock && (controlled ? controlEnabled : !manualLock)' in policy and
             "VM.AllInputLocked(window.Target.Channel)" in drive and "_driveManualLocked" not in drive,
             "Drive: manual preference is not the total control lock")
     surface = method_code(read_text(APP / 'ViewModels' / 'MainViewModel.cs'), 'SetSurfaceInputLocked')
@@ -1434,9 +1655,12 @@ def test_plan_header_and_flyout() -> None:
     require_in_order(method_code(guard, "StartLegacyFromTasksPageAsync"), "ReferenceEquals(ContentFrame.Content, page)",
                      "GuardScriptSettingsSaveAsync(page)", "page.HeaderDraftSaved", "VM.SaveConfig()",
                      "VM.StartLegacyTasks()", "VM.StartScopeAsync(scopeId)", where="explicit legacy page only")
+    initial = method_code(guard, "EnsureInitialLegacyScopeSelection")
+    scope_policy = method_code(read_text(APP / "ViewModels/MainViewModel.UiProjection.cs"), "EnsureInitialLegacyRemoteScope")
     require("EnsureInitialLegacyScopeSelection" in read_text(VIEWS / "TasksPage.xaml.cs") and
-            "VM.SelectedScope" in method_code(guard, "EnsureInitialLegacyScopeSelection"),
-            "initial channel selection lives exclusively on old page")
+            "IsIndependentLegacyPage(page)" in initial and "VM.EnsureInitialLegacyRemoteScope();" in initial and
+            "if (HasLegacyLocalTasks) return;" in scope_policy and "SelectedScope = firstRemote;" in scope_policy,
+            "initial channel selection uses the host's real scope command exclusively on old page")
     require("CurrentChannelFlyout.Hide();" in method_code(window, "NavigateToCore"),
             "close the previous page's menu on navigation")
 

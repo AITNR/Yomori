@@ -28,7 +28,7 @@ public sealed partial class TasksPage
 
     // "HasScriptSettingsDraft" also means the legacy settings view is open, even after saving.
     // For today's calendar dispatch, check actual pending input rather than that view state.
-    internal bool HeaderDraftSaved => HeaderStartAvailable && !_detailDirty &&
+    internal bool HeaderDraftSaved => HeaderStartAvailable && !_detailDirty && !LegacyTasks.HasPendingDrafts &&
         _pendingScopeToggles.Count == 0 && _pendingTaskToggles.Count == 0 &&
         (_editingSubtaskDraft is not { } draft ||
             _editingSubtaskParent?.Subtasks.Any(step => SameSubtask(step, draft)) == true);
@@ -82,7 +82,8 @@ public sealed partial class TasksPage
                     string.Equals(candidate.Id, id, StringComparison.OrdinalIgnoreCase));
                 if (target is null || !CommitPendingFormEdits()) return;
                 VM.SelectedScope = target;
-                VM.SelectedTask = VM.ScopeTasks.FirstOrDefault();
+                LegacyTasks.Refresh();
+                LegacyTasks.SelectedTask = LegacyTasks.ScopeTasks.FirstOrDefault();
             };
             menu.Items.Add(item);
         }

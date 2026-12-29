@@ -20,6 +20,8 @@ internal sealed class PreviewStallDetector
     private readonly int _durationMs;
     internal long ObservedMs { get; private set; }
     internal int StableTiles { get; private set; }
+    internal bool HasObservation => _baseline is not null;
+    internal bool IsStalled => HasObservation && ObservedMs >= _durationMs;
     internal PreviewStallDetector(int seconds = 60)
     {
         if (seconds is < 60 or > 3600) throw new ArgumentOutOfRangeException(nameof(seconds));
@@ -73,6 +75,8 @@ internal sealed class PreviewStallDetector
     {
         _baseline = null;
         _lastMs = 0;
+        ObservedMs = 0;
+        StableTiles = 0;
     }
 
     internal bool Observe(PreviewStallSample next)
@@ -93,9 +97,12 @@ internal sealed class PreviewStallDetector
             !SamePictureSource(baseline, next) || (StableTiles = CountStable(baseline.Luma, next.Luma)) < 12)
         {
             _baseline = next;
+            ObservedMs = 0;
+            StableTiles = 0;
             return false;
         }
-        if (_alerted is not null || (ObservedMs = next.SourceMs - baseline.SourceMs) < _durationMs) return false;
+        ObservedMs = next.SourceMs - baseline.SourceMs;
+        if (_alerted is not null || !IsStalled) return false;
         _alerted = next;
         return true;
     }

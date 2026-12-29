@@ -244,9 +244,10 @@ public static class ExternalLogStore
                         FailureLog.Write(operation + "-cleanup-skip-linked-channel", correlation: correlation, level: FailureLog.Level.Warning);
                         continue;
                     }
-                    foreach (var file in dir.EnumerateFiles(sidecarArchives is null ? "*.log" : "*.log*"))
+                    foreach (var file in dir.EnumerateFiles(sidecarArchives is null ? "*.log" : "*.log*")
+                        .Concat(dir.EnumerateFiles("raw-v1-*.rawlog")))
                     {
-                        if (!file.Name.EndsWith(".log", StringComparison.OrdinalIgnoreCase))
+                        if (!file.Name.EndsWith(".log", StringComparison.OrdinalIgnoreCase) && !RawLogArchive.IsManagedName(file.Name))
                         {
                             if (sidecarArchives is not null && TaskLogFindings.ArchiveNameForSidecar(file.Name) is { } name
                                 && IsManagedArchiveName(name, dir.Name))
@@ -417,14 +418,24 @@ public static class ExternalLogStore
                 freed += result.FreedBytes;
                 sidecarFailures += result.Failures;
             }
-            foreach (var group in scanned.Files.GroupBy(item => item.ChannelTag))
+            foreach (var group in scanned.Files.GroupBy(item => (item.ChannelTag, Raw: RawLogArchive.IsManagedName(item.FileName))))
             {
-                if (keep > 0 && scanned.IncompleteChannels.Contains(group.Key)) continue;
+                if (keep > 0 && scanned.IncompleteChannels.Contains(group.Key.ChannelTag)) continue;
 
                 foreach (var file in group.OrderByDescending(f => f.LastWriteTimeUtc).Skip(keep))
                 {
                     try
                     {
+                        if (group.Key.Raw)
+                        {
+                            if (RawLogArchive.DeleteInactive(file.FilePath, out var rawBytes))
+                            {
+                                deleted++;
+                                freed += rawBytes;
+                            }
+                            else if (RawLogArchive.IsActive(file.FilePath) && keep == 0) archiveFailures++;
+                            continue;
+                        }
                         var result = TaskLogFindings.DeleteArchive(file.FilePath, correlation);
                         if (result.Deleted) deleted++;
                         freed += result.FreedBytes;

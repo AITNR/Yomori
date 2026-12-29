@@ -139,8 +139,11 @@ internal static class RuntimeStatsScreenshots
                 }
                 var id = match.Groups["id"].Value;
                 var origin = match.Groups["origin"].Value;
-                var model = origin == "model_" || bridge && id.Length == 12 && !match.Groups["nanos"].Success;
-                var raw = origin == "raw_" || match.Groups["nanos"].Success;
+                // 12 位十六进制标识不再代表“模型触发”：主控现在用它保存原始规则截图。
+                // 只有本机显式的 model_log_error 文件名才算模型来源；桥目录的 log_error
+                // 全部按原始规则/显式捕获处理，避免在传统时间线被跳过。
+                var model = origin == "model_";
+                var raw = origin == "raw_" || match.Groups["nanos"].Success || bridge && id.Length == 12;
                 shots.Add(new Shot(file.FullName, id, match.Groups["task"].Value, time, archive, match.Groups["stage"].Value, model, raw));
             }
         }

@@ -2,6 +2,8 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Yomori.Models;
+using Yomori.UseCases.Editing;
+using Yomori.UseCases.Configuration;
 
 namespace Yomori.Services;
 
@@ -15,12 +17,24 @@ public sealed partial class YomoriMcpServer
     private readonly CancellationTokenSource _listenerCts = new();
     private Task<string?> PickLocalScriptAsync(string project) => Task.FromResult<string?>(null);
     private readonly TestVm _vm = new();
+    private readonly McpEditPort _edits;
+    private readonly McpScriptPort _scripts;
+    private readonly McpCalendarPort _calendar;
+    private YomoriMcpServer()
+    {
+        _edits = new(() => _vm.Config, () => _vm.Tasks, () => _vm.CanEditMcpConfiguration,
+            _vm.SaveMcpConfiguration, _vm.RefreshMcpDisplayPreferences, _vm.RefreshMcpAppearance,
+            () => _vm.ChannelRemovalBusy, _vm.RemoveAssociatedChannel,
+            (parent, next) => _vm.TrySaveSubtasks(parent, next, fromMcp: true));
+        _scripts = new(() => _vm.Config, () => _vm.ScriptEditBlocker, _vm.SaveScriptEdit, _vm.SaveMcpConfiguration);
+        _calendar = new(() => _vm.CalendarPlans, () => _vm.CalendarModeActive, _vm.RefreshCalendarClock);
+    }
     private static void _log(string text) => Console.WriteLine(text);
     private static object Ok(object data) => new { structuredContent = data };
     private static object Err(string message) => new { isError = true, content = new[] { new { type = "text", text = message } } };
     private static Task<T> OnUiAsync<T>(Func<T> fn) => Task.FromResult(fn());
 
-    private sealed class TestVm
+    private sealed class TestVm : IConfigSaveHost
     {
         internal AppConfig Config { get; } = new();
         internal RdpConfig RdpSettings => Config.Rdp;
@@ -29,6 +43,23 @@ public sealed partial class YomoriMcpServer
         internal string? ScriptEditBlocker => CanEditScripts ? null : "editor_dirty";
         internal bool SaveOk = true;
         internal bool CanEditMcpConfiguration => CanEditScripts && !ScriptTransferGate.BlocksStart;
+        internal bool ChannelRemovalBusy { get; set; }
+        public bool IsApplyingConfig { get; private set; }
+        public void SetApplyingConfig(bool applying) => IsApplyingConfig = applying;
+        public void WriteFailure(string operation, Exception? error, string? correlation, bool warning) { }
+        public bool SaveConfigNow(bool announce, string? correlation, bool syncStartup)
+        {
+            if (!SaveOk || syncStartup) return false;
+            ConfigStore?.Save(ConfigManager.SnapshotForSave(Config), correlation);
+            return true;
+        }
+        internal bool RemoveAssociatedChannel(RdpChannel channel, out int removed)
+        {
+            var plan = ChannelRemovalPlan.Prepare(channel, Tasks, Config.Rdp.Channels, 1)!;
+            removed = plan.AssociatedTaskCount;
+            return plan.Commit(TaskScopePlanner.KeepOrphan, Tasks, Config.Rdp.Channels, 1, ChannelRemovalBusy,
+                new ConfigSaveCoordinator(this), () => { }, deleteAssociated: true) == ChannelRemovalResult.Applied;
+        }
         internal ConfigManager? ConfigStore;
         internal int RefreshDisplayCalls;
         internal int RefreshAppearanceCalls;
@@ -70,9 +101,8 @@ public sealed partial class YomoriMcpServer
 
     private readonly HashSet<string> _syntheticOnline = new(StringComparer.Ordinal);
     private sealed record SyntheticRuntime(string State, bool AgentOnline, bool McpReady = false);
-    private SyntheticRuntime BuildRuntime(RdpChannel channel, string mode, bool createAgent = true) => _syntheticOnline.Contains(channel.Id)
+    private SyntheticRuntime BuildRuntime(RdpChannel channel, string mode) => _syntheticOnline.Contains(channel.Id)
         ? new("Connected", true) : new("Disconnected", false);
-    private IEnumerable<SyntheticRuntime> ListRuntimesUnsafe() => _vm.Config.Rdp.Channels.Select(c => BuildRuntime(c, _vm.RdpSettings.ClientMode));
     private static void Check(bool ok, string why)
     {
         if (!ok) throw new InvalidOperationException(why);
@@ -90,8 +120,20 @@ public sealed partial class YomoriMcpServer
         }
     }
 
+    private void CheckStaleRegistration()
+    {
+        var original = new Dictionary<string, List<string>> { ["fixture"] = ["first"] };
+        _vm.Config.LocalScriptEntries = original;
+        var snapshot = _scripts.Entries!;
+        original["fixture"].Add("second");
+        Check(snapshot["fixture"].Count == 1 && !_scripts.Register(snapshot, new()) &&
+            ReferenceEquals(_vm.Config.LocalScriptEntries, original), "stale import replaced a newer registration");
+        _vm.Config.LocalScriptEntries = null;
+    }
+
     private async Task ExerciseAsync()
     {
+        CheckStaleRegistration();
         const string projectId = "zzz", channelId = "demo";
         async Task<JsonElement> Call(object args)
         {

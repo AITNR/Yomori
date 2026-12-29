@@ -2,7 +2,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Net;
 using Yomori.Models;
 
 namespace Yomori.Services;
@@ -17,7 +16,7 @@ namespace Yomori.Services;
 /// <para>⚠️ 纯 BCL：Services 目录会被 Yomori.Agent 工程「链接 + 排除」复用编译，
 /// 本文件不能出现 Microsoft.UI.Xaml / WinUI 任何类型。</para>
 /// </summary>
-public static class AgentStartGate
+public static partial class AgentStartGate
 {
     public sealed class Result
     {
@@ -120,156 +119,9 @@ public static class AgentStartGate
         RdpSessionService.AgentExeName,
         RdpSessionService.LegacyAgentExeName);
 
-    internal readonly record struct Target(string Name, string Host, string User, string TaskChannelId,
-        int AgentPort, string? BridgePath, bool AllowLegacyTask);
+    internal static Check CheckTarget(Target target) => ChannelReadinessProbe.CheckTarget(target);
 
-    internal readonly record struct Check(Target Channel, bool IsLocal, string? DeploymentIssue, string? AutoStartIssue)
-    {
-        public bool Ready => DeploymentIssue is null && AutoStartIssue is null;
-    }
-
-    internal static Check CheckTarget(Target target)
-    {
-        var host = RdpTargets.Normalize(target.Host);
-        var local = RdpTargets.IsLocal(host);
-        var address = RdpSessionService.SplitHostPort(host).Address.Trim('[', ']');
-        var remoteOption = string.Empty;
-        if (!local)
-        {
-            if (!IPAddress.TryParse(address, out _) && Uri.CheckHostName(address) != UriHostNameType.Dns)
-            {
-                FailureLog.Write("agent-preflight.invalid-host", correlation: target.TaskChannelId);
-                return new Check(target, false, "无法核验远程代理部署", "无法核验远程登录自启计划");
-            }
-
-            remoteOption = $" /s \"{address}\"";
-        }
-
-        var deployed = local && RdpSessionService.FindDeployedAgentExeIn(RdpSessionService.AgentPayloadRoot) is not null;
-        var taskName = AgentAutoStartTask.TaskName(target.User, target.TaskChannelId);
-        var task = ReadTask(taskName);
-        if (task.Status != AgentAutoStartTask.TaskXmlQueryStatus.Found && target.AllowLegacyTask)
-        {
-            var legacyName = AgentAutoStartTask.TaskName(target.User);
-            var legacy = ReadTask(legacyName);
-            if (legacy.Status == AgentAutoStartTask.TaskXmlQueryStatus.Found)
-            {
-                task = legacy;
-                taskName = legacyName;
-                FailureLog.Write("agent-preflight.legacy-task-found", correlation: target.TaskChannelId,
-                    code: target.AgentPort, level: FailureLog.Level.Info);
-            }
-            else if (task.Status == AgentAutoStartTask.TaskXmlQueryStatus.NotFound)
-            {
-                task = legacy;
-            }
-        }
-
-        var validPath = false;
-        if (task.Definition.Command is { } command)
-        {
-            if (local)
-            {
-                var root = RdpSessionService.AgentPayloadRoot;
-                var isLocalSlot = string.Equals(command, Path.Combine(root, "agent", RdpSessionService.AgentExeName),
-                                      StringComparison.OrdinalIgnoreCase)
-                                  || string.Equals(command, Path.Combine(root, "agent_b", RdpSessionService.AgentExeName),
-                                      StringComparison.OrdinalIgnoreCase);
-                if (!isLocalSlot) FailureLog.Write("agent-preflight.local-path-outside-slot", correlation: target.TaskChannelId);
-                validPath = isLocalSlot && RdpSessionService.IsRustAgentPayload(command, target.TaskChannelId);
-            }
-            else
-            {
-                validPath = RemotePayloadExists(address, command, target.TaskChannelId);
-                deployed = validPath;
-            }
-        }
-
-        (string? operation, string? issue) = (task.Status, task.Definition.Problem) switch
-        {
-            (AgentAutoStartTask.TaskXmlQueryStatus.NotFound, _) => ("agent-preflight.task-not-found", "未找到登录自启计划"),
-            (AgentAutoStartTask.TaskXmlQueryStatus.Error, _) => (null, "无法读取登录自启计划"),
-            (_, AgentAutoStartTask.LogonTaskProblem.InvalidXml) => ("agent-preflight.task-invalid-xml", "登录自启计划 XML 无效"),
-            (_, AgentAutoStartTask.LogonTaskProblem.TaskDisabled) => ("agent-preflight.task-disabled", "登录自启计划已禁用"),
-            (_, AgentAutoStartTask.LogonTaskProblem.LogonTriggerMissing) => ("agent-preflight.task-no-logon-trigger", "登录自启计划缺少登录触发器"),
-            (_, AgentAutoStartTask.LogonTaskProblem.LogonTriggerDisabled) => ("agent-preflight.task-logon-trigger-disabled", "登录自启计划的登录触发器已禁用"),
-            (_, AgentAutoStartTask.LogonTaskProblem.EndpointMismatch) => ("agent-preflight.task-endpoint-mismatch", "登录自启计划的连接参数不匹配"),
-            (_, AgentAutoStartTask.LogonTaskProblem.CommandMissing) => ("agent-preflight.task-command-missing", "登录自启计划缺少启动命令"),
-            _ => validPath ? (null, null) : ("agent-preflight.task-payload-unavailable", "登录自启计划未指向可用的代理副本"),
-        };
-        if (operation is not null)
-            FailureLog.Write(operation, task.Definition.Error, target.TaskChannelId, code: target.AgentPort);
-        if (!deployed)
-            FailureLog.Write(local ? "agent-preflight.local-payload-missing" : "agent-preflight.remote-payload-unverified",
-                correlation: target.TaskChannelId, code: target.AgentPort);
-
-        return new Check(target, local, deployed ? null : local ? "代理未部署" : "无法确认目标机已部署代理",
-            issue is null ? null : $"{issue}（{taskName}）");
-
-        (AgentAutoStartTask.TaskXmlQueryStatus Status, AgentAutoStartTask.LogonTaskCheck Definition) ReadTask(string name)
-        {
-            if (local)
-            {
-                var localStatus = AgentAutoStartTask.QueryTaskXml(name, out var xml, out _, target.TaskChannelId, timeoutMs: 8000);
-                return (localStatus, localStatus == AgentAutoStartTask.TaskXmlQueryStatus.Found
-                    ? AgentAutoStartTask.ReadLogonTask(xml, target.AgentPort, RdpSessionService.AgentConnectHost)
-                    : default);
-            }
-            var result = ProcessHelper.RunCommand("schtasks", $"/query{remoteOption} /tn \"{name}\" /xml",
-                8000, preserveOutput: true, correlation: target.TaskChannelId);
-            var status = AgentAutoStartTask.ClassifyTaskXmlQuery(result.Ok, result.ExitCode, result.Detail);
-            if (status == AgentAutoStartTask.TaskXmlQueryStatus.Error)
-                FailureLog.Write("agent-preflight.task-query", correlation: target.TaskChannelId, code: result.ExitCode);
-            return (status, status == AgentAutoStartTask.TaskXmlQueryStatus.Found
-                ? AgentAutoStartTask.ReadLogonTask(result.Detail, target.AgentPort,
-                    local ? RdpSessionService.AgentConnectHost : null)
-                : default);
-        }
-    }
-
-    private static bool RemotePayloadExists(string address, string command, string channelId)
-    {
-        // 只读取目标机上由计划任务引用的 Yomori 代理副本。
-        var parts = command.Split('\\');
-        if (parts.Length < 5 || parts[0].Length != 2 || parts[0][1] != ':' || !char.IsAsciiLetter(parts[0][0])
-            || Array.Exists(parts, part => part is "" or "." or ".." || part.Contains('/'))
-            || !string.Equals(parts[^1], RdpSessionService.AgentExeName, StringComparison.OrdinalIgnoreCase)
-            || !(parts[^2].Equals("agent", StringComparison.OrdinalIgnoreCase)
-                 || parts[^2].Equals("agent_b", StringComparison.OrdinalIgnoreCase))
-            || !parts[^3].Equals("Yomori", StringComparison.OrdinalIgnoreCase))
-        {
-            FailureLog.Write("agent-preflight.remote-path-outside-slot", correlation: channelId);
-            return false;
-        }
-
-        if (address.Contains(':')) address = address.Replace(':', '-').Replace('%', 's') + ".ipv6-literal.net";
-        var exe = $@"\\{address}\{parts[0][0]}${command[2..]}";
-        return RdpSessionService.IsRustAgentPayload(exe, channelId);
-    }
-
-    internal static string RepairLocal(IReadOnlyList<Check> gaps)
-    {
-        var targets = new List<AgentAutoStartTask.AutoStartTarget>();
-        Check? missingPayload = null;
-        foreach (var gap in gaps)
-        {
-            if (!gap.IsLocal) continue;
-            var target = gap.Channel;
-            targets.Add(new AgentAutoStartTask.AutoStartTarget(target.User, target.AgentPort, target.TaskChannelId));
-            if (gap.DeploymentIssue is not null) missingPayload ??= gap;
-        }
-
-        if (targets.Count == 0) return string.Empty;
-        if (missingPayload is { } missing)
-        {
-            var target = missing.Channel;
-            RdpSessionService.DeployAgent(out var message, target.BridgePath, target.User,
-                target.AgentPort, targets);
-            return message;
-        }
-
-        return RdpSessionService.RegisterAgentAutoStartForGate(targets);
-    }
+    internal static string RepairLocal(IReadOnlyList<Check> gaps) => ChannelAgentDeployment.RepairLocal(gaps);
 
     /// <summary>
     /// 缺哪样做哪样：缺副本时一步到位走「部署」（部署本身会连自启项一起建好），

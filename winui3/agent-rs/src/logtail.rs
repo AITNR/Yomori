@@ -201,6 +201,21 @@ impl FailureBatch {
     }
 }
 
+/// Reserved journal names must never enter ordinary display or raw discovery.
+fn raw_journal_name(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else { return false; };
+    let bytes = name.as_bytes();
+    bytes.len() == 46 && bytes[..7].eq_ignore_ascii_case(b"raw-v1-") &&
+        bytes[39..].eq_ignore_ascii_case(b".rawlog") && bytes[7..39].iter().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn is_managed_raw_journal(path: &str) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    let path = std::path::Path::new(path);
+    raw_journal_name(path) || (std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_attributes() & 0x400 != 0) &&
+        std::fs::canonicalize(path).is_ok_and(|target| raw_journal_name(&target)))
+}
+
 impl LogTail {
     pub fn new(config: TailConfig) -> Self {
         let root = expand_and_full(&config.root);
@@ -286,6 +301,26 @@ impl LogTail {
 
     pub(crate) fn take_limit_notice(&mut self) -> Option<usize> {
         std::mem::take(&mut self.limit_reached).then_some(MAX_RECURSIVE_FILES)
+    }
+
+    // Snapshot only existing baseline evidence, not file data, pending lines, or handles.
+    // The separate archive worker opens and reads files asynchronously; a delayed/replaced
+    // baseline must be detected rather than silently starting at a new EOF.
+    pub(crate) fn raw_source(&self) -> RawSource {
+        let baseline = self.files.iter().map(|(path, cursor)| RawBaseline {
+            path: path.clone(), creation: cursor.creation, offset: cursor.offset, anchor: cursor.anchor.clone(),
+        }).collect();
+        RawSource {
+            baseline,
+            complete: self.initial_failures.is_empty() && !self.limit_reached && self.note.is_empty() && !raw_journal_name(std::path::Path::new(&self.root)),
+            view: LogTail {
+                root: self.root.clone(), patterns: self.patterns.clone(), recursive: self.recursive,
+                encoding: self.encoding, keywords: Vec::new(), files: Vec::new(), note: String::new(),
+                last_error: String::new(), initial_failures: BTreeMap::new(), read_failures: BTreeMap::new(),
+                read_complete: false, limit_reached: false, current_file: None, error_watch_start: None,
+                detect_raw_errors: false,
+            },
+        }
     }
 
     pub(crate) fn take_initial_failures(&mut self) -> BTreeMap<TailFailure, u32> {
@@ -472,6 +507,7 @@ impl LogTail {
     }
 
     fn candidates(&self, failures: &mut FailureBatch) -> FileResult<(Vec<String>, bool)> {
+        if is_managed_raw_journal(&self.root) { return Ok((Vec::new(), false)); }
         if self.root.is_empty() {
             return Err(("log-root-metadata", io::Error::new(io::ErrorKind::InvalidInput, "日志路径为空")));
         }
@@ -504,6 +540,7 @@ impl LogTail {
                 |api, error| failures.record((api, error)),
             );
             for file in files {
+                if is_managed_raw_journal(&file) { continue; }
                 if self.recursive && winfs::depth_of(&self.root, &file) > MAX_RECURSIVE_DEPTH {
                     continue;
                 }
@@ -521,6 +558,367 @@ impl LogTail {
         }
 
         (result, overflow)
+    }
+}
+
+// The archival reader is independent of the display cursor. All observed matching files,
+// not just the newest display file, get bounded byte ranges. File handles are held through
+// rotation; an observed truncation, disappearance, incomplete scan or cap is explicit partial.
+const RAW_MAX_OPEN: usize = 32;
+const RAW_MAX_GENERATIONS: u64 = 500;
+const RAW_MAX_CAPTURE_BYTES: u64 = 16 * 1024 * 1024;
+const RAW_CHUNK: usize = 4096;
+const RAW_POLL: usize = 64 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RawIdentity(u32, u64);
+#[repr(C)]
+struct RawFileInfo {
+    attrs: u32, creation: [u32; 2], access: [u32; 2], write: [u32; 2],
+    volume: u32, size_high: u32, size_low: u32, links: u32,
+    index_high: u32, index_low: u32,
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut RawFileInfo) -> i32;
+}
+fn raw_identity(file: &File) -> io::Result<RawIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    let mut info: RawFileInfo = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(RawIdentity(info.volume, (u64::from(info.index_high) << 32) | u64::from(info.index_low)))
+}
+
+struct RawStream {
+    path: String,
+    file: File,
+    identity: RawIdentity,
+    number: u64,
+    offset: u64,
+    anchor: Vec<u8>,
+    present: bool,
+}
+
+struct RawBaseline {
+    path: String,
+    creation: u64,
+    offset: u64,
+    anchor: Option<Vec<u8>>,
+}
+
+pub(crate) struct RawSource {
+    baseline: Vec<RawBaseline>,
+    complete: bool,
+    view: LogTail,
+}
+
+pub(crate) struct RawCapture {
+    token: u64,
+    seq: u64,
+    next: u64,
+    written: u64,
+    partial: bool,
+    online: bool,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    files: Vec<RawStream>,
+}
+
+impl RawCapture {
+    pub(crate) fn start(source: &RawSource, token: u64, stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        send: &mut impl FnMut(crate::proto::Frame) -> bool, command: &str) -> Self {
+        let partial = stop.load(std::sync::atomic::Ordering::Acquire) || !source.complete ||
+            is_managed_raw_journal(&source.view.root);
+        let mut capture = Self { token, seq: 0, next: 0, written: 0, partial, online: true, stop, files: Vec::new() };
+        capture.emit("tail_begin", 0, 0, "", "", false, send, command);
+        capture.discover(&source.view, Some(&source.baseline), send, command);
+        capture
+    }
+
+    fn emit(&mut self, kind: &str, file: u64, offset: u64, name: &str, data: &str, complete: bool,
+        send: &mut impl FnMut(crate::proto::Frame) -> bool, command: &str) {
+        if !self.online || offset > i64::MAX as u64 || name.encode_utf16().count() > 256 {
+            self.online = false;
+            return;
+        }
+        self.seq += 1;
+        self.online = send(crate::proto::Frame::RawLogV1 { id: command.to_owned(), tail: self.token,
+            seq: self.seq, kind: kind.into(), file, offset: offset as i64, name: name.into(),
+            data: data.into(), complete });
+        if !self.online { self.partial = true; }
+    }
+
+    fn stopped(&self) -> bool { self.stop.load(std::sync::atomic::Ordering::Acquire) }
+
+    fn discover(&mut self, tail: &LogTail, baseline: Option<&[RawBaseline]>,
+        send: &mut impl FnMut(crate::proto::Frame) -> bool, command: &str) {
+        if self.stopped() { self.partial = true; return; }
+        if !self.online {
+            self.partial |= baseline.is_some_and(|old| !old.is_empty());
+            return;
+        }
+        let mut errors = FailureBatch::default();
+        let (candidates, overflow) = match tail.candidates(&mut errors) {
+            Ok(value) => value,
+            Err(_) => { self.partial = true; return; }
+        };
+        if self.stopped() { self.partial = true; return; }
+        self.partial |= overflow || !errors.counts.is_empty() || candidates.len() > RAW_MAX_OPEN;
+        if let Some(baseline) = baseline {
+            self.partial |= baseline.iter().any(|old| !candidates.iter().any(|path| path.eq_ignore_ascii_case(&old.path)));
+        }
+        for entry in &mut self.files { entry.present = false; }
+        if candidates.is_empty() {
+            if !self.files.is_empty() { self.partial = true; }
+            return;
+        }
+        let Ok(root) = std::fs::canonicalize(&tail.root) else { self.partial = true; return; };
+        let mut seen = HashSet::new();
+        let mut verified_baseline = HashSet::new();
+        for path in candidates.into_iter().take(RAW_MAX_OPEN) {
+            if self.stopped() { self.partial = true; break; }
+            if !self.online { break; }
+            let Ok(actual) = std::fs::canonicalize(&path) else { self.partial = true; continue; };
+            if actual != root && !actual.starts_with(&root) { self.partial = true; continue; }
+            if raw_journal_name(&actual) { self.partial = true; continue; }
+            if self.stopped() { self.partial = true; break; }
+            let Ok(mut file) = File::open(&actual) else { self.partial = true; continue; };
+            if self.stopped() { self.partial = true; break; }
+            let Ok(identity) = raw_identity(&file) else { self.partial = true; continue; };
+            if let Some(existing) = self.files.iter_mut().find(|entry| entry.identity == identity) {
+                existing.path = path.clone();
+                existing.present = true;
+                seen.insert(existing.number);
+                continue;
+            }
+            if self.files.len() >= RAW_MAX_OPEN || self.next >= RAW_MAX_GENERATIONS {
+                self.partial = true;
+                continue;
+            }
+            let Ok(meta) = file.metadata() else { self.partial = true; continue; };
+            if self.stopped() { self.partial = true; break; }
+            if !meta.is_file() { self.partial = true; continue; }
+            let mut offset = 0;
+            let mut verified_path = None;
+            if let Some(old) = baseline.and_then(|values| values.iter().find(|old| path.eq_ignore_ascii_case(&old.path))) {
+                use std::os::windows::fs::MetadataExt;
+                let intact = meta.creation_time() == old.creation && meta.len() >= old.offset &&
+                    old.anchor.as_ref().is_some_and(|anchor| read_file_anchor(&mut file, old.offset)
+                        .is_ok_and(|actual| &actual == anchor));
+                if intact { offset = old.offset; verified_path = Some(old.path.clone()); }
+                else { self.partial = true; }
+            }
+            if self.stopped() { self.partial = true; break; }
+            let Ok(anchor) = read_file_anchor(&mut file, offset) else { self.partial = true; continue; };
+            if self.stopped() { self.partial = true; break; }
+            self.next += 1;
+            let number = self.next;
+            let name = actual.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+            seen.insert(number);
+            self.emit("file_begin", number, offset, &name, "", false, send, command);
+            if self.online {
+                if let Some(old_path) = verified_path { verified_baseline.insert(old_path); }
+            }
+            self.files.push(RawStream { path, file, identity, number, offset, anchor, present: true });
+        }
+        // Candidate presence alone does not prove that the original baseline file was
+        // opened, validated and registered. Missing, skipped, duplicate-handle or replaced
+        // baseline paths stay unverified and prohibit a complete observed range.
+        if let Some(baseline) = baseline {
+            self.partial |= baseline.iter().any(|old| !verified_baseline.contains(&old.path));
+        }
+        if self.files.iter().any(|entry| !seen.contains(&entry.number)) {
+            // The handle may still be readable after unlink/rename. Retain and drain it, but
+            // cannot prove unseen writes/rotations across a discovery gap.
+            self.partial = true;
+        }
+    }
+
+    pub(crate) fn poll(&mut self, source: &RawSource,
+        send: &mut impl FnMut(crate::proto::Frame) -> bool, command: &str) -> bool {
+        if self.stopped() { self.partial = true; return false; }
+        if !self.online { return false; }
+        self.discover(&source.view, None, send, command);
+        if self.stopped() { self.partial = true; return false; }
+        let mut budget = RAW_POLL;
+        let mut remaining = false;
+        let mut files = std::mem::take(&mut self.files);
+        for mut entry in files.drain(..) {
+            if self.stopped() { self.partial = true; self.files.push(entry); continue; }
+            if !self.online { break; }
+            let check = entry.file.metadata().and_then(|meta| {
+                if self.stopped() { return Err(io::Error::new(io::ErrorKind::Interrupted, "capture stopped")); }
+                read_file_anchor(&mut entry.file, entry.offset).map(|anchor| (meta.len(), anchor))
+                    .map_err(|(_, error)| error)
+            });
+            if self.stopped() { self.partial = true; self.files.push(entry); continue; }
+            let end = match check {
+                Ok((end, anchor)) if end >= entry.offset && anchor == entry.anchor => end,
+                _ => {
+                    // In-place rewrite can destroy unread bytes; close old generation as partial.
+                    self.partial = true;
+                    self.emit("file_end", entry.number, entry.offset, "", "", false, send, command);
+                    remaining = true;
+                    continue;
+                }
+            };
+            let mut buffer = [0u8; RAW_CHUNK];
+            while entry.offset < end && budget > 0 && self.online && !self.stopped() {
+                if self.written >= RAW_MAX_CAPTURE_BYTES { self.partial = true; break; }
+                let count = RAW_CHUNK.min(budget).min((end - entry.offset) as usize)
+                    .min((RAW_MAX_CAPTURE_BYTES-self.written) as usize);
+                let read = entry.file.seek(SeekFrom::Start(entry.offset)).and_then(|_| entry.file.read(&mut buffer[..count]));
+                // A read completing after task stop cannot be attributed to its old tail.
+                // Do not emit it or advance offset, even if the next task already appended.
+                if self.stopped() { self.partial = true; break; }
+                let Ok(actual) = read else { self.partial = true; remaining = true; break; };
+                if actual == 0 { self.partial = true; remaining = true; break; }
+                let data = crate::secret::base64_encode(&buffer[..actual]);
+                self.emit("data", entry.number, entry.offset, "", &data, false, send, command);
+                entry.offset += actual as u64;
+                self.written += actual as u64;
+                budget -= actual;
+                // Compare an anchor derived from bytes actually captured (not reread bytes that
+                // might already have changed), preserving evidence across in-place rewrite.
+                entry.anchor.extend_from_slice(&buffer[..actual]);
+                if entry.anchor.len() > ANCHOR_BYTES as usize {
+                    entry.anchor.drain(..entry.anchor.len() - ANCHOR_BYTES as usize);
+                }
+            }
+            remaining |= entry.offset < end;
+            if !entry.present && entry.offset == end {
+                self.partial = true;
+                self.emit("file_end", entry.number, entry.offset, "", "", false, send, command);
+            } else { self.files.push(entry); }
+        }
+        remaining && self.online && self.written < RAW_MAX_CAPTURE_BYTES
+    }
+
+    pub(crate) fn finish(mut self,
+        send: &mut impl FnMut(crate::proto::Frame) -> bool, command: &str) {
+        // No stop-time file watermark is available without doing I/O on the task path.
+        // Retire only the already observed ranges; never discover or read a later task's bytes.
+        self.partial = true;
+        for entry in std::mem::take(&mut self.files) {
+            self.emit("file_end", entry.number, entry.offset, "", "", false, send, command);
+        }
+        self.emit("tail_end", 0, 0, "", "", false, send, command);
+    }
+
+}
+
+// Per-command raw I/O worker. A stuck filesystem read cannot delay task startup,
+// task settlement, log display or runner teardown. A global worker cap prevents
+// pathological file I/O in abandoned runs from creating unbounded threads.
+static RAW_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+enum RawWork { Start(u64, RawSource, std::sync::Arc<std::sync::atomic::AtomicBool>), Stop(u64), Finish }
+
+pub(crate) struct RawWorker {
+    queue: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<RawWork>>>,
+    incomplete: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stops: std::sync::Mutex<BTreeMap<u64, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+}
+
+impl RawWorker {
+    pub(crate) fn spawn(output: std::sync::Arc<crate::session::SessionOutput>, epoch: u64, command: String) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        if RAW_WORKERS.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+                |active| (active < 8).then_some(active + 1)).is_err() { return None; }
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let incomplete = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failed = std::sync::Arc::clone(&incomplete);
+        let started = std::thread::Builder::new().name("raw-log-capture".into()).spawn(move || {
+            struct WorkerRelease;
+            impl Drop for WorkerRelease {
+                fn drop(&mut self) { RAW_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel); }
+            }
+            let _release = WorkerRelease;
+            let mut send = |frame| {
+                let sent = output.send_raw(epoch, frame);
+                if !sent { failed.store(true, Ordering::Release); }
+                sent
+            };
+            let mut active: Vec<(u64, RawSource, RawCapture)> = Vec::new();
+            let mut normal = false;
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+                    Ok(RawWork::Start(token, source, stop)) => {
+                        if token > RAW_MAX_GENERATIONS || active.len() >= RAW_MAX_OPEN {
+                            failed.store(true, Ordering::Release);
+                            continue;
+                        }
+                        let capture = RawCapture::start(&source, token, stop, &mut send, &command);
+                        active.push((token, source, capture));
+                    }
+                    Ok(RawWork::Stop(token)) => {
+                        if let Some(index) = active.iter().position(|entry| entry.0 == token) {
+                            let (_, _, capture) = active.remove(index);
+                            capture.finish(&mut send, &command);
+                        } else { failed.store(true, Ordering::Release); }
+                    }
+                    Ok(RawWork::Finish) => { normal = true; break; }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        for (_, source, capture) in &mut active { capture.poll(source, &mut send, &command); }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            if !normal || !active.is_empty() { failed.store(true, Ordering::Release); }
+            for (_, _, capture) in active {
+                capture.finish(&mut send, &command);
+            }
+            send(crate::proto::Frame::RawLogV1 { id: command, tail: 0, seq: 0,
+                kind: "command_end".into(), file: 0, offset: 0, name: String::new(), data: String::new(),
+                complete: normal && !failed.load(Ordering::Acquire) });
+        });
+        if started.is_err() {
+            RAW_WORKERS.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self { queue: std::sync::Mutex::new(Some(tx)), incomplete, stops: std::sync::Mutex::new(BTreeMap::new()) })
+    }
+
+    fn post(&self, item: RawWork) {
+        use std::sync::atomic::Ordering;
+        let Ok(queue) = self.queue.lock() else { self.incomplete.store(true, Ordering::Release); return; };
+        if queue.as_ref().is_none_or(|tx| tx.try_send(item).is_err()) {
+            self.incomplete.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn start(&self, token: u64, source: RawSource) {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Ok(mut stops) = self.stops.lock() {
+            if stops.len() >= RAW_MAX_GENERATIONS as usize {
+                self.incomplete.store(true, std::sync::atomic::Ordering::Release);
+                return;
+            }
+            stops.insert(token, std::sync::Arc::clone(&stop));
+        } else {
+            self.incomplete.store(true, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        self.post(RawWork::Start(token, source, stop));
+    }
+
+    pub(crate) fn stop(&self, token: u64) {
+        if let Ok(mut stops) = self.stops.lock() {
+            if let Some(stop) = stops.remove(&token) {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        self.post(RawWork::Stop(token));
+    }
+
+    pub(crate) fn finish(&self) {
+        if let Ok(mut stops) = self.stops.lock() {
+            for stop in stops.values() { stop.store(true, std::sync::atomic::Ordering::Release); }
+            stops.clear();
+        }
+        self.post(RawWork::Finish);
+        if let Ok(mut queue) = self.queue.lock() { queue.take(); }
+        // No JoinHandle is retained or awaited by a task/runner.
     }
 }
 
