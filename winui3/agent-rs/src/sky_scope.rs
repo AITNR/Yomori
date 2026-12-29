@@ -402,6 +402,39 @@ impl WindowFrames {
         Ok((clock, generation))
     }
 
+    // Public MCP desktop coordinates are relative to the captured desktop, not
+    // to a foreground HWND. No WGC source or shell window is needed here.
+    pub(crate) fn mcp_desktop_layout() -> Result<([i32; 2], [i32; 2]), String> {
+        let _dpi = PhysicalPixels::enter()?;
+        if !crate::gpu_direct_capture::interactive_desktop(|_, _| {}) {
+            return Err("INPUT_TARGET".into());
+        }
+        let metric = |i| unsafe { GetSystemMetrics(i) };
+        let size = [metric(78), metric(79)]; // SM_CXVIRTUALSCREEN / SM_CYVIRTUALSCREEN
+        if size[0] <= 0 || size[1] <= 0 {
+            return Err("INPUT_POSITION".into());
+        }
+        Ok(([metric(76), metric(77)], size))
+    }
+
+    pub(crate) fn mcp_desktop_cursor([left, top]: [i32; 2]) -> Option<[i32; 2]> {
+        let _dpi = PhysicalPixels::enter().ok()?;
+        let mut p = Point::default();
+        if unsafe { GetCursorPos(&mut p) } == 0 { return None; }
+        Some([p.x.checked_sub(left)?, p.y.checked_sub(top)?])
+    }
+
+    pub(crate) fn mcp_desktop_pointer(
+        [left, top]: [i32; 2], [x, y]: [i32; 2], action: desktop::WindowPointer,
+    ) -> Result<(), String> {
+        let _dpi = PhysicalPixels::enter()?;
+        desktop::window_pointer(
+            left.checked_add(x).ok_or("INPUT_POSITION")?,
+            top.checked_add(y).ok_or("INPUT_POSITION")?,
+            action,
+        )
+    }
+
     pub(crate) fn automation_target(
         &mut self,
         source: &str,
