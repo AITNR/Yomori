@@ -451,6 +451,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                     | "window_video_activate_v1" | "window_activate" | "window_activate_capabilities" | "observe_window" | "window_input");
                 let gpu_operation = matches!(call.op.as_str(), "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "gpu_v2_confirm"
                     | "gpu_window_info" | "gpu_window_read" | "gpu_info" | "gpu_read" | "gpu_control" | "gpu_png" | "gpu_confirm"
+                    | "gpu_desktop_stream_info_v1" | "gpu_desktop_stream_read_v1" | "gpu_desktop_stream_close_v1"
                     | "gpu_desktop_snapshot_info" | "gpu_desktop_snapshot_png");
                 windows.input_fence = after_input_sequence.and_then(|seq| {
                     let state = owner.window_input.lock().unwrap();
@@ -512,8 +513,10 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                             Err(e) => desktop::fail_reply(&call.id, e),
                         }
                     }
+                    "gpu_desktop_stream_info_v1" | "gpu_desktop_stream_read_v1" | "gpu_desktop_stream_close_v1" |
                     "gpu_desktop_snapshot_info" | "gpu_desktop_snapshot_png" => {
                         let epoch = owner.window_input.lock().unwrap().epoch();
+                        windows.sync_window_epoch(epoch);
                         windows.gpu_desktop_snapshot(&call, || !closed.load(Ordering::Acquire)
                             && !abort_mcp.load(Ordering::Acquire) && owner.window_input.lock().unwrap().epoch() == epoch)
                     }
@@ -592,6 +595,11 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                             let result=if zero {
                                 Ok(desktop::reply_data(call.id.clone(),format!("sky_unwritten_v1:{}",call.delta)))
                             } else { windows.gpu_v2(&call,process_exe.as_deref().unwrap_or_default(),epoch,leased,owns,timing.as_mut(),valid) };
+                            let result = match result {
+                                Err(e) if e == "SKY_POLL_UNWRITTEN" && adaptive && call.end_x == 1 && valid(0) =>
+                                    Ok(desktop::reply_data(call.id.clone(), "sky_poll_unwritten_v1".into())),
+                                other => other,
+                            };
                             if call.op=="gpu_v2_info" && matches!(call.button.as_str(),"sky-monitor-v2"|"sky-monitor-v3") && matches!(&result,Ok(Frame::McpReply{ok:true,..})) {
                                 let mut state=owner.window_input.lock().unwrap();
                                 if state.epoch()==epoch {state.offer_desktop(windows.desk_ticket());}

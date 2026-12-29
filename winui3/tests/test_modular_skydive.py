@@ -11,6 +11,42 @@ def read(name):
 
 
 class SkydiveIntegration(unittest.TestCase):
+    def test_headless_sources_are_not_preview_consumers(self):
+        selection = read('Application/Skydive/SkyTargetSelection.cs')
+        capture = read('Services/WindowGpuCapture.cs')
+        origin = read('Services/YomoriMcpServer.FrameOrigin.cs')
+        for code in (selection, capture, origin):
+            self.assertNotIn('.IsGpuActive', code)
+            self.assertIn('WindowSessionActive', code)
+        for guard in ('Client.Session == Native', 'Server.CaptureEpoch(Generation) == Epoch',
+                      'Server.CurrentWindowsSession(Generation) == Session', 'ReferenceEquals(_desktop.GetSurfaceClient(id), origin.Client)'):
+            self.assertIn(guard, origin)
+        self.assertLess(capture.index('await target.BindAsync(ct)', capture.index('Task<List<CodexWindow>> ListAsync')),
+                        capture.index('Op = "fullscreen_inspect"'))
+        self.assertIn('previous != 0 && previous != adapter', capture)
+        self.assertIn('FrameReplyValidation.CheckDesktopSnapshotProbe(reply)', capture)
+        frames = read('Services/YomoriMcpServer.Frames.cs')
+        independent = frames.split('origin = await FrameOriginAsync', 1)[1].split('else\n            {', 1)[0]
+        self.assertIn('await ValidateOriginAsync', independent)
+        self.assertNotIn('UpdatePreviewConsumer', independent)
+        self.assertIn('control ? "control" : "observe"', independent)
+        agent = (WIN / 'agent-rs/src/window_gpu.rs').read_text(encoding='utf-8')
+        for op in ('gpu_desktop_stream_info_v1', 'gpu_desktop_stream_read_v1', 'gpu_desktop_stream_close_v1'):
+            self.assertIn(op, capture + frames)
+            self.assertIn(op, agent)
+        self.assertIn('self.desktop_readers.clear()', (WIN / 'agent-rs/src/window_gpu_v2.rs').read_text(encoding='utf-8'))
+
+    def test_short_poll_is_not_input_evidence(self):
+        live = read('Services/SkydiveLive.cs')
+        self.assertIn('drive.Bound == null ? 100 : 125', live)
+        self.assertIn('fps = 8', read('Application/Skydive/SkyDelegation.cs'))
+        branch = live.split('if (shortPoll && received == -1)', 1)[1].split('if (received == 0)', 1)[0]
+        self.assertIn('return;', branch)
+        for token in ('Published(', 'Commit(', 'Sent(', 'CancelAfter('):
+            self.assertNotIn(token, branch)
+        self.assertIn('if (yielded) return -1;', read('Services/WindowGpuCapture.cs'))
+        self.assertIn('turn.Dispose();', read('Services/BoundControlExecutor.cs'))
+
     def test_one_calendar_and_control_gate(self):
         self.assertFalse((APP / 'ViewModels/MainViewModel.CalendarDispatch.cs').exists())
         dispatch = read('Application/Scheduling/CalendarDispatch.cs')

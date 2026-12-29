@@ -16,6 +16,10 @@ pub(super) fn shell_cursor_visible()->bool {sky_scope::shell_cursor_visible()}
 pub(super) fn shell_app_allowed(exe:&str)->bool { sky_scope::allowed(exe) }
 pub(super) fn same_shell_display(d:(isize,u32,u32))->bool {sky_monitor::display().is_ok_and(|now|now==d)}
 
+#[path = "desktop_reader.rs"]
+mod desktop_reader;
+pub(super) use desktop_reader::DesktopReader;
+
 pub(super) struct GpuWindow {
     live: sky_frames::LiveFrames,
     scope: Option<sky_scope::Scope>,
@@ -56,6 +60,7 @@ fn pending_frame_keeps_source_until_confirmation_deadline() {
 impl WindowFrames {
     pub(crate) fn expire_capture(&mut self) {
         selection::pump();
+        self.desktop_readers.retain_mut(DesktopReader::active);
         if self.monitor_stream.as_ref().is_some_and(|m| m.last.elapsed() >= Duration::from_secs(35)) { self.monitor_stream = None; }
         self.sources.retain_mut(|g| {
             // Confirmation needs the same WGC device until the pending frame expires.
@@ -120,10 +125,14 @@ impl WindowFrames {
     // Authenticated, read-only whole-monitor snapshot. A fresh WGC session is scoped
     // to this request: it can provide a first frame for an otherwise static desktop.
     // No main-controller renderer, preview consumer, cached frame or input binding.
-    pub(crate) fn gpu_desktop_snapshot(&self, call: &desktop::CallParams, current: impl Fn() -> bool) -> Frame {
+    pub(crate) fn gpu_desktop_snapshot(&mut self, call: &desktop::CallParams, current: impl Fn() -> bool) -> Frame {
         let result = (|| -> Result<Frame,String> {
-            let info = call.op == "gpu_desktop_snapshot_info";
+            let info = matches!(call.op.as_str(), "gpu_desktop_snapshot_info" | "gpu_desktop_stream_info_v1");
             if !valid_desktop_snapshot_request(call) { return Err("MCP_DESKTOP_INVALID_REQUEST".into()); }
+            if call.op == "gpu_desktop_stream_close_v1" {
+                self.desktop_readers.retain_mut(|r| r.remove(&call.text));
+                return Ok(desktop::reply_data(call.id.clone(), "closed".into()));
+            }
             let _dpi = PhysicalPixels::enter()?;
             let report = self.capture_report();
             let verify_desktop = || {
@@ -154,10 +163,24 @@ impl WindowFrames {
             // request must never be presented as a fresh frame.
             let after = wgc_capture::export::ticks()?;
             let deadline = Instant::now() + Duration::from_millis(2300);
-            let mut source = WindowSource::new_monitor(monitor, width, height, luid, report, call.exclude_cursor)?;
             let cancelled = || !current();
-            let stamp = source.next_until(after, [0,0,w as usize,h as usize], &call.text, false, None, deadline,
-                same_target, Some(&cancelled))?;
+            let crop = [0, 0, w as usize, h as usize];
+            let stamp = if call.op == "gpu_desktop_stream_read_v1" {
+                let source = DesktopReader::acquire(&mut self.desktop_readers, call, (monitor,w,h), luid, report)?;
+                let poll = Instant::now() + Duration::from_millis(200);
+                match source.next_with_budget(after, crop, &call.text, true, None, poll, deadline, &same_target, Some(&cancelled)) {
+                    Err(e) if e == wgc_capture::export::NO_NEW_FRAME => {
+                        // A static desktop may not signal. Only retry a pre-copy miss, never a failed write.
+                        same_target()?;
+                        source.fresh_sample()?.next_until(after, crop, &call.text, false, None, deadline, &same_target, Some(&cancelled))?
+                    }
+                    result => result?,
+                }
+            } else {
+                let mut source = WindowSource::new_monitor(monitor, width, height, luid, report, call.exclude_cursor)?;
+                source.next_until(after, crop, &call.text, false, None, deadline, &same_target, Some(&cancelled))?
+            };
+            same_target()?;
             let (seq, time) = stamp.for_delivery(|_| current())?;
             Ok(desktop_snapshot_reply(call, width, height, seq, time, seq))
         })();
@@ -282,8 +305,9 @@ impl WindowFrames {
 fn valid_desktop_snapshot_request(call: &desktop::CallParams) -> bool {
     if !call.button.is_empty() { return false; }
     match call.op.as_str() {
-        "gpu_desktop_snapshot_info" => call.text.is_empty() && call.key.is_empty() && call.width == 0 && call.height == 0,
-        "gpu_desktop_snapshot_png" => valid_slot(&call.text) && parse_adapter(&call.key).is_ok() && call.width > 0 && call.height > 0,
+        "gpu_desktop_snapshot_info" | "gpu_desktop_stream_info_v1" => call.text.is_empty() && call.key.is_empty() && call.width == 0 && call.height == 0,
+        "gpu_desktop_snapshot_png" | "gpu_desktop_stream_read_v1" => valid_slot(&call.text) && parse_adapter(&call.key).is_ok() && call.width > 0 && call.height > 0,
+        "gpu_desktop_stream_close_v1" => valid_slot(&call.text) && call.key.is_empty() && call.width == 0 && call.height == 0,
         _ => false,
     }
 }
@@ -304,6 +328,18 @@ fn desktop_snapshot_is_read_only_and_never_accepts_an_arbitrary_writer() {
     request.button = "fixture-lease".into();
     assert!(!valid_desktop_snapshot_request(&request));
     request.button.clear();
+    request.op = "gpu_desktop_stream_read_v1".into();
+    assert!(valid_desktop_snapshot_request(&request));
+    request.op = "gpu_desktop_stream_close_v1".into();
+    assert!(!valid_desktop_snapshot_request(&request));
+    request.width = 0;
+    request.height = 0;
+    request.key.clear();
+    assert!(valid_desktop_snapshot_request(&request));
+    let mut frames = WindowFrames::default();
+    let reply = frames.gpu_desktop_snapshot(&request, || panic!("close should never capture"));
+    assert!(matches!(reply, Frame::McpReply { ok: true, data, .. } if data == "closed"));
+    assert!(frames.desktop_readers.is_empty() && frames.input_gpu.is_none());
     request.text = r"Global\other application's resource".into();
     assert!(!valid_desktop_snapshot_request(&request));
 }

@@ -24,6 +24,8 @@ foreach ($filter in @(
     'window_input::tests::foreground_retires_fences_but_stop_and_disconnect_also_revoke_video',
     'desktop::tests::releasing_input_reports_failure_and_still_attempts_every_release',
     'window_capture::gpu::pending_frame_keeps_source_until_confirmation_deadline',
+    'window_capture::gpu::desktop_snapshot_is_read_only_and_never_accepts_an_arbitrary_writer',
+    'gpu_direct_capture::gpu_cadence::busy_is_not_an_empty_pool_or_a_publication',
     'input_commands::contract::', 'window_input::automation::tests::',
     'window_capture::shell_surface::',
     'window_capture::diagnostics::supervised_edit_class_and_style_are_both_required',

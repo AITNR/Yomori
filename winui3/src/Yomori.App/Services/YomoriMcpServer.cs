@@ -479,7 +479,7 @@ public sealed partial class YomoriMcpServer : IDisposable
             string source = "agent_window";
             try
             {
-                var bridge = await FrameBridgeAsync(ch.Id, server).ConfigureAwait(false);
+                var bridge = await FrameBridgeAsync(ch.Id, server, independent: true).ConfigureAwait(false);
                 if (bridge is not null)
                 {
                     (winReply, _) = await CapturePngAsync(lifetime, ch.Id, server, bridge, processExe, null, 0, null).ConfigureAwait(false);
@@ -487,13 +487,19 @@ public sealed partial class YomoriMcpServer : IDisposable
                 }
                 else
                 {
+                    if (ClientModes.IsDirectGpu(ch.Mode)) return Err("直连显存连接已变更，请重新连接通道。");
                     (winReply, _) = await server.CaptureWindowAsync(processExe, lifetime).ConfigureAwait(false);
                 }
             }
             catch (Exception error)
             {
-                FailureLog.Write("mcp-screenshot.window-gpu-fallback", error, ch.Id, level: FailureLog.Level.Info, localOnly: true, coalesce: true);
                 lifetime.ThrowIfCancellationRequested();
+                if (ClientModes.IsDirectGpu(ch.Mode))
+                {
+                    FailureLog.Write("mcp-screenshot.window-gpu", error, ch.Id, level: FailureLog.Level.Info, localOnly: true, coalesce: true);
+                    return Err("显存窗口截图失败，请核对目标唯一性、代理版本及通道连接。");
+                }
+                FailureLog.Write("mcp-screenshot.window-gpu-fallback", error, ch.Id, level: FailureLog.Level.Info, localOnly: true, coalesce: true);
                 (winReply, _) = await server.CaptureWindowAsync(processExe, lifetime).ConfigureAwait(false);
                 source = "agent_window_fallback";
             }

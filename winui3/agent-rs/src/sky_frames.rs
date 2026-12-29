@@ -172,19 +172,24 @@ impl LiveFrames {
             Duration::from_millis(1200)
         };
         let deadline = start + Duration::from_millis(if adaptive { 1650 } else { 1200 });
+        // Negotiated active video only. Bound the candidate wait, never clock verification,
+        // copy or confirmation. Do not move the pacer forward on a partial backoff.
+        let slice = adaptive && c.end_x == 1 && c.y == 1 && c.delta == 0 && !changed
+            && self.confirmed > 0 && self.same_generation() && !self.idle && !self.reopened;
+        let poll = if slice { primary.min(Duration::from_millis(125)) } else { primary };
         let mut stamp = src.next_with_budget(
             after,
             crop,
             &c.text,
             false,
             None,
-            start + primary,
+            start + poll,
             deadline,
             &check,
             Some(&|| !current(0)),
         );
         self.stale = src.stale_seen();
-        if adaptive && matches!(&stamp, Err(e) if e == NO_NEW_FRAME) {
+        if adaptive && poll == primary && matches!(&stamp, Err(e) if e == NO_NEW_FRAME) {
             // wait_fresh returns this sentinel only BEFORE any shared-slot write.
             check()?;
             self.pacer.begin(Instant::now());
@@ -201,7 +206,7 @@ impl LiveFrames {
                 &c.text,
                 false,
                 None,
-                deadline - Duration::from_millis(120),
+                if slice { start + Duration::from_millis(150) } else { deadline - Duration::from_millis(120) },
                 deadline,
                 &check,
                 Some(&|| !current(0)),
@@ -210,6 +215,12 @@ impl LiveFrames {
             if stamp.is_ok() {
                 self.pacer.missed = false;
                 self.sample = Some(one); // retained until confirmation on this COM thread
+            }
+        }
+        if slice && matches!(&stamp, Err(e) if e == NO_NEW_FRAME) {
+            check()?;
+            if self.same_generation() && !self.stale {
+                return Err("SKY_POLL_UNWRITTEN".into());
             }
         }
         self.pending_generation = stamp.is_ok().then_some(generation);

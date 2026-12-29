@@ -623,6 +623,7 @@ namespace Yomori.Views
         public void SuspendRendering()
         {
             _renderSuspended = true;
+            _renderer?.PauseDirectCadence();
             _client?.StallPreview?.Invalidate(this);
             PartFpsOverlay.Reset();
             SyncDirectPreviewConsumer();
@@ -1173,7 +1174,9 @@ namespace Yomori.Views
         {
             // 闸门翻转只记一行诊断：这次故障最难查的就是「静默黑屏」——
             // 帧与解码都在跑、日志里却没有任何线索（2026-11-08）。
+            long directTick = System.Diagnostics.Stopwatch.GetTimestamp();
             var occluded = IsWindowOccluded;
+            if (occluded && !_occlusionLogged) _renderer?.PauseDirectCadence();
             if (occluded != _occlusionLogged)
             {
                 _occlusionLogged = occluded;
@@ -1255,6 +1258,7 @@ namespace Yomori.Views
                     return;
                 }
 
+                activeRenderer.NoteDirectTick(directTick, gpuBridge, _layoutLocked ? 30 : 60, DiagnosticLog);
                 var gpuOutcome = gpuBridge.Tick(activeRenderer, out var gpuPresented, stall, this);
                 if (gpuOutcome == DirectTickOutcome.Fatal)
                 {

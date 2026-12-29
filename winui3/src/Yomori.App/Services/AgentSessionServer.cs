@@ -994,6 +994,15 @@ public sealed partial class AgentSessionServer : IDisposable
                 session.V2Binding = null;
                 return (reply, session.Generation, epoch);
             }
+            if (reply.Data == "sky_poll_unwritten_v1")
+            {
+                if (!skyRead || !adaptive || call.EndX != 1 || call.Y != 1 || call.Delta != 0 || !reply.Ok ||
+                    reply.Error.Length != 0 || reply.DeliveryUncertain || reply.Id != call.Id || reply.WindowBinding != null ||
+                    reply.FrameSeq != 0 || reply.Width != 0 || reply.Height != 0 || reply.SourceWidth != 0 ||
+                    reply.SourceHeight != 0 || reply.FrameTimingUs != null || validateReply != null)
+                    throw Reject("agent-server.sky-poll-invalid", "短采样未写入回执不匹配");
+                return (reply, session.Generation, epoch);
+            }
             if (reply.Data == "sky_frame_idle_v1")
             {
                 if (!skyRead || !reply.Ok || reply.Error.Length != 0 || reply.DeliveryUncertain || reply.Id != call.Id ||

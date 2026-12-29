@@ -30,6 +30,7 @@ internal sealed class SkyDelegation(ISkyDelegationHost host, Func<long> clock)
     private readonly List<SkyAgentProgress> _history = [];
     private CancellationTokenRegistration _shutdown;
     private bool _listing;
+    private CancellationTokenSource? _listingDeadline;
     private int _epoch;
     internal SkyAgentProgress? Active { get; private set; }
     internal Choice? Selected { get; private set; }
@@ -47,6 +48,7 @@ internal sealed class SkyDelegation(ISkyDelegationHost host, Func<long> clock)
     internal void Revoke()
     {
         ++_epoch;
+        _listingDeadline?.Cancel();
         _choices.Clear();
         _history.Clear();
     }
@@ -82,13 +84,14 @@ internal sealed class SkyDelegation(ISkyDelegationHost host, Func<long> clock)
         {
             host.Retain();
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+            _listingDeadline = deadline;
             deadline.CancelAfter(TimeSpan.FromSeconds(8));
             foreach (var channel in host.Channels.ToArray())
             {
                 if (host.Resolve(channel) is not { } target) continue;
                 var rows = await host.ListAsync(target, deadline.Token);
                 if (epoch != _epoch || !Idle || !Enabled || deadline.IsCancellationRequested ||
-                    !ReferenceEquals(config, host.Settings) || host.Resolve(channel) != target) return null;
+                    !ReferenceEquals(config, host.Settings) || !target.Current || host.Resolve(channel) != target) return null;
                 foreach (var window in rows)
                 {
                     if (!window.Controlled || window.ReferenceExpired || window.Target != target) continue;
@@ -101,7 +104,8 @@ internal sealed class SkyDelegation(ISkyDelegationHost host, Func<long> clock)
             }
             return new { targets = result };
         }
-        finally { _listing = false; }
+        catch (OperationCanceledException) when (epoch != _epoch || lifetime.IsCancellationRequested) { return null; }
+        finally { _listingDeadline = null; _listing = false; }
     }
 
     internal async Task<object?> ExecuteAsync(SkyAgentRequest request, CancellationToken lifetime)
@@ -109,7 +113,7 @@ internal sealed class SkyDelegation(ISkyDelegationHost host, Func<long> clock)
         if (!Enabled || lifetime.IsCancellationRequested) return null;
         long now = clock();
         Expire();
-        if (request.Action == "status") return new { busy = !Idle, available = Idle, voice = false, fps = 10, maxSteps = 60 };
+        if (request.Action == "status") return new { busy = !Idle, available = Idle, voice = false, fps = 8, maxSteps = 60 };
         if (request.Action == "targets") return await TargetsAsync(request.Caller, lifetime);
         if (request.Action == "start")
         {
@@ -118,7 +122,7 @@ internal sealed class SkyDelegation(ISkyDelegationHost host, Func<long> clock)
             if (!Idle || _history.Count >= 64 || host.Editing || !_choices.TryGetValue(request.Target, out var item) ||
                 item.Caller != request.Caller || item.Listener != lifetime || !ReferenceEquals(item.Config, host.Settings)) return null;
             var w = item.Window;
-            if (!w.Controlled || w.ReferenceExpired || w.Target.Channel != request.Channel || host.Resolve(request.Channel) != w.Target ||
+            if (!w.Controlled || !w.Target.Current || w.ReferenceExpired || w.Target.Channel != request.Channel || host.Resolve(request.Channel) != w.Target ||
                 request.Scope != (w.Scope == SkyScope.Window ? "window" : "desktop")) return null;
             _choices.Clear();
             PausedLocally = false;

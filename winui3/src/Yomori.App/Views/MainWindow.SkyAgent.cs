@@ -19,7 +19,13 @@ public sealed partial class MainWindow : ISkyDelegationHost
 
     SkydiveConfig ISkyDelegationHost.Settings => VM.SkySettings;
     IEnumerable<string> ISkyDelegationHost.Channels => VM.SkyChannels.Where(c => c != null).Select(c => c.Id);
-    CodexTarget? ISkyDelegationHost.Resolve(string channel) => VM.CodexTargetFor(channel);
+    CodexTarget? ISkyDelegationHost.Resolve(string channel)
+    {
+        var target = VM.CodexTargetFor(channel);
+        if (target == null) FailureLog.Write(VM.AllInputLocked(channel) ? "sky.target-locked" : "sky.target-no-eligible-connection",
+            correlation: channel, level: FailureLog.Level.Info, localOnly: true, coalesce: true);
+        return target;
+    }
     bool ISkyDelegationHost.Exiting => _exiting;
     bool ISkyDelegationHost.Occupied => _driveBusy || _driveStopping || DriveSession.Busy || DriveSession.Blocked ||
         DriveSession.HeaderOwns || DriveSession.Preview != null || OtherWork || DriveConflict;
@@ -33,9 +39,29 @@ public sealed partial class MainWindow : ISkyDelegationHost
 
     async Task<List<CodexWindow>> ISkyDelegationHost.ListAsync(CodexTarget target, CancellationToken token)
     {
-        var rows = await DriveSession.ListAsync(target, token);
-        return DriveTargets(rows, true).Where(w => w.Controlled &&
-            DriveRestriction(w, null, VM.IsSurfaceInputLocked(target.Channel)) == null).ToList();
+        try
+        {
+            var settings = VM.SkySettings;
+            bool Allowed() => Delegation.Enabled && ReferenceEquals(settings, VM.SkySettings) &&
+                !((ISkyDelegationHost)this).Occupied && target.Current && VM.CodexTargetFor(target.Channel) == target;
+            await Task.Run(() => target.BindAsync(token), token);
+            token.ThrowIfCancellationRequested();
+            if (!Allowed()) return [];
+            var rows = await DriveSession.ListAsync(target, token);
+            token.ThrowIfCancellationRequested();
+            if (!Allowed()) return [];
+            var choices = DriveTargets(rows, true).Where(w => w.Controlled &&
+                DriveRestriction(w, null, VM.IsSurfaceInputLocked(target.Channel)) == null).ToList();
+            if (choices.Count == 0) FailureLog.Write("sky.target-no-foreground", correlation: target.Channel,
+                level: FailureLog.Level.Info, localOnly: true, coalesce: true);
+            return choices;
+        }
+        catch (Exception error) when (!token.IsCancellationRequested && error is CodexFailure or InvalidOperationException)
+        {
+            FailureLog.Write("sky.target-source-unavailable", correlation: target.Channel, code: error.HResult,
+                level: FailureLog.Level.Info, localOnly: true, coalesce: true);
+            return [];
+        }
     }
 
     void ISkyDelegationHost.ConfirmLocally(string text)

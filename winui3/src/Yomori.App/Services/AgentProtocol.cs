@@ -905,12 +905,12 @@ internal sealed class AgentFrameReadException(string reason, int byteCount, Exce
 }
 
 // One request only. Started without Flushed is always delivery-uncertain.
-internal sealed class AgentWriteProgress(Action flushed)
+internal sealed class AgentWriteProgress(Action flushed, Action? starting = null)
 {
     private int _state;
     internal bool Started => Volatile.Read(ref _state) != 0;
     internal bool Flushed => Volatile.Read(ref _state) == 2;
-    internal void Begin() => Volatile.Write(ref _state, 1);
+    internal void Begin() { Volatile.Write(ref _state, 1); starting?.Invoke(); }
     internal void Commit()
     {
         if (Interlocked.CompareExchange(ref _state, 2, 1) == 1) flushed();

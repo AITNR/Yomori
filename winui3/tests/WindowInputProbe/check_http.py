@@ -70,7 +70,7 @@ def main():
             raise RuntimeError('Expected rejection for missing Skydive client ID')
         headers['X-Yomori-Skydive-Client'] = uuid.uuid4().hex
         status = rpc(args.port, 'tools/call', command, headers)['result']['structuredContent']
-        if status['voice'] or status['maxSteps'] != 60 or status['fps'] != 10:
+        if status['voice'] or status['maxSteps'] != 60 or status['fps'] != 8:
             raise RuntimeError('Incorrect Skydive limits')
         print('Skydive status passed; no media or actions requested')
     print('MCP loopback check passed:', args.expect, len(listed), 'tools')

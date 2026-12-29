@@ -1065,6 +1065,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
 
         ctrl.set_online(true, 0);
         let mut diagnostics = WgcDiagnostics::new(&log_bg, &ctrl, &ctrl_name_bg, &adapter_luid_bg, request_bg);
+        let mut cadence = gpu_cadence::Cadence::default();
         let lifecycle: WgcLifecycleReporter = {
             let context = diagnostics.context.clone();
             let request = diagnostics.request_id.clone();
@@ -1124,6 +1125,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                             trace.record("agent_gpu_command_worker_rejected", 1);
                             Err("恢复需要新一代共享纹理".to_string())
                         } else {
+                            cadence.flush(&diagnostics, &current_tex_name);
                             current_tex_name = new_name.clone();
                             if let Ok(mut tn) = tex_name_bg.lock() { *tn = new_name; }
                             recovery = FLAG_GPU_RECOVERING;
@@ -1140,6 +1142,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                         }
                     }
                     GpuCmd::Rebind(new_name) => {
+                        cadence.flush(&diagnostics, &current_tex_name);
                         current_tex_name = new_name.clone();
                         if let Ok(mut tn) = tex_name_bg.lock() {
                             *tn = new_name.clone();
@@ -1169,6 +1172,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                                     }
                                     match capturer.reblit_last_gpu_to_shared() {
                                         Ok(WgcCaptureStatus::FramePublished(_)) => {
+                                            cadence.repaint += 1;
                                             waiting = 0;
                                             let _ = ctrl.publish_seq(FLAG_WGC_ACTIVE | FLAG_GPU_SHARED_ACTIVE);
                                             frames_bg.fetch_add(1, Ordering::Relaxed);
@@ -1399,6 +1403,9 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
             }
             let preview = !managed || preview_active || !warmed_up;
             let should_pause = !preview && export.is_none();
+            let cap = if !preview { 0 } else if managed && fps_cap > 0 { fps_cap.clamp(1, 60) } else { fps };
+            cadence.tick(&diagnostics, &current_tex_name, cap, wgc.as_ref().map_or(0, WgcCapturer::take_callbacks));
+            if should_pause { cadence.paused += 1; }
             if should_pause {
                 if !is_paused_bg.swap(true, Ordering::Relaxed) {
                     let base = publisher_flags(gpu_shared_bg.load(Ordering::Relaxed),
@@ -1438,6 +1445,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
                 if capturer.is_gpu_shared_attached() {
                     let mut frame_pool = FramePoolResults::default();
                     let result = capturer.capture_latest_to_shared_gpu(&mut export, preview, &mut frame_pool);
+                    cadence.capture(&frame_pool, matches!(&result, Ok(WgcCaptureStatus::FramePublished(_))));
                     diagnostics.frame_pool_results(frame_pool);
                     match result {
                         Ok(WgcCaptureStatus::FramePublished(_)) => {
@@ -1524,6 +1532,7 @@ pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, req
         }
         gpu_shared_bg.store(false, Ordering::Relaxed);
         ctrl.set_producer_flags(0);
+        cadence.flush(&diagnostics, &current_tex_name);
         close_wgc(&mut wgc, "publisher_exit");
         drop(apartment);
         diagnostics.flush_monitor_repeats();
@@ -2181,3 +2190,6 @@ mod tests {
         );
     }
 }
+
+#[path = "gpu_cadence.rs"]
+mod gpu_cadence;

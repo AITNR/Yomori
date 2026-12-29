@@ -67,6 +67,9 @@ public sealed class DirectGpuBridge : IDisposable
     private WeakReference<RdpD3DRenderer>? _boundRenderer;
     private static long _nextGpuSharedGeneration;
     private long _gpuSharedGeneration;
+    internal long TextureGeneration => Interlocked.Read(ref _gpuSharedGeneration);
+    internal int EffectivePreviewCap => _previewActive ? Volatile.Read(ref _lastLoggedFpsCap) : 0;
+    internal Action<string>? CadenceLog => _log;
     private bool _agentStarted;
     private long _startupDeadline;
     private long _waitAgentSinceTick;

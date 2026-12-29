@@ -19,9 +19,16 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
         public IntPtr Handle, Buffer, Available, Ready, Writable;
         public bool Submitted;
         public long OwnershipEpoch;
+        public long SubmittedAt;
     }
 
     private readonly Slot[] _slots = { new(), new() };
+    internal DirectGpuCadence Cadence { get; } = new();
+    internal void PauseCadence()
+    {
+        Cadence.Pause();
+        foreach (var slot in _slots) slot.SubmittedAt = 0;
+    }
     private IntPtr _manager, _surface, _handle, _lost;
     private Slot? _ready;
     private Slot? _current;
@@ -121,6 +128,7 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
                 _next = (index + 1) % _slots.Length;
             }
         }
+        if (_ready == null) Cadence.Empty(_slots[0].Submitted && _slots[1].Submitted);
         return _ready?.Texture;
     }
 
@@ -148,6 +156,7 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
         var present = (delegate* unmanaged[Stdcall]<IntPtr, int>)Vtbl(_manager)[9];
         Check(present(_manager), "present");
         slot.Submitted = true;
+        slot.SubmittedAt = Cadence.Submitted();
         _current = slot;
         _ready = null;
     }
@@ -161,6 +170,8 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
             Report("return-slot", error);
             throw new Win32Exception(error);
         }
+        if (slot.Submitted) Cadence.Returned(slot.SubmittedAt);
+        slot.SubmittedAt = 0;
         slot.Submitted = false;
     }
 
@@ -229,6 +240,7 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        Cadence.Pause();
         Release(_surface, "release-surface");
         Release(_manager, "release-manager");
         Close(_lost, "close-lost-event");

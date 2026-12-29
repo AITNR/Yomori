@@ -26,7 +26,7 @@ internal static class SkyTargetSelection
         var channel = matches[0];
         if (channel.AllInputLocked || !channel.Enabled || !channel.IsConfigured || !RdpTargets.IsLocal(channel.Host) || facts.Occupied(channel) ||
             facts.Client(id) is not { State: RdpClientState.Connected, Session: > 0, DirectBridge: DirectGpuBridge bridge } client ||
-            !bridge.IsGpuActive || bridge.PreferredAdapterLuid == 0 || facts.Server(channel) is not { } server ||
+            !bridge.WindowSessionActive || facts.Server(channel) is not { } server ||
             server.CurrentGeneration is not string generation || server.CurrentWindowsSession(generation) is not int session ||
             server.CaptureEpoch(generation) is not int epoch || session == facts.ControllerSession) return null;
         var key = new CodexObservationGuard.Target(id, ChannelControlTarget.BareUserName(channel.User), session, server);
@@ -40,7 +40,7 @@ internal static class SkyTargetSelection
                 (facts.Occupied(alias) || facts.Client(alias.Id) is { } otherClient && !ReferenceEquals(otherClient, client))) return null;
         }
         var target = new CodexTarget(id, channel.DisplayName, channel.Host, channel.User, client, client.Session, bridge,
-            bridge.PreferredAdapterLuid, server, generation, epoch, session);
+            server, generation, epoch, session);
         return target.Current ? target : null;
     }
 }

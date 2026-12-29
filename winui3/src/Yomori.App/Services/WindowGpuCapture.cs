@@ -6,10 +6,27 @@ using Yomori.Models;
 namespace Yomori.Services;
 
 internal sealed record CodexTarget(string Channel, string Name, string Host, string User, RdpEmbeddedClient Client,
-    int NativeSession, DirectGpuBridge Bridge, long Luid, AgentSessionServer Server, string Generation, int Epoch, int WindowsSession)
+    int NativeSession, DirectGpuBridge Bridge, AgentSessionServer Server, string Generation, int Epoch, int WindowsSession)
 {
+    // Synchronous re-resolution compares only the original connection. The exact
+    // instance retained by a choice additionally pins its device until retirement.
+    private sealed class Device { internal long Value; }
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<CodexTarget, Device> Devices = new();
+    internal long Luid => Devices.TryGetValue(this, out var pin) ? Volatile.Read(ref pin.Value) : 0;
+    internal async Task BindAsync(CancellationToken ct)
+    {
+        Verify();
+        var (_, adapter) = await WindowGpuCapture.ProbeDesktopAsync(Server, Generation, Epoch, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        var pin = Devices.GetValue(this, static _ => new Device());
+        long previous = Interlocked.CompareExchange(ref pin.Value, adapter, 0);
+        if (previous != 0 && previous != adapter) throw new CodexFailure("采集显卡已变化，请重新选择目标。");
+        Verify();
+    }
+
     internal bool Current => Client.State == RdpClientState.Connected && Client.Session == NativeSession &&
-        ReferenceEquals(Client.DirectBridge, Bridge) && Bridge.IsGpuActive && Bridge.PreferredAdapterLuid == Luid && Luid != 0 &&
+        ReferenceEquals(Client.DirectBridge, Bridge) && Bridge.WindowSessionActive &&
+        (Luid == 0 || Bridge.PreferredAdapterLuid == 0 || Bridge.PreferredAdapterLuid == Luid) &&
         Server.CurrentWindowsSession(Generation) == WindowsSession && Server.CaptureEpoch(Generation) == Epoch;
 
     internal void Verify()
@@ -35,6 +52,17 @@ internal sealed record CodexWindow(CodexTarget Target, string Exe, string Refere
 internal sealed partial class WindowGpuCapture : IDisposable
 {
     internal static readonly SemaphoreSlim Limit = new(8, 8);
+    internal static async Task<(McpReplyFrame Info, long Adapter)> ProbeDesktopAsync(AgentSessionServer server,
+        string generation, int epoch, CancellationToken ct, bool stream = false)
+    {
+        long adapter = 0;
+        var (info, _, _) = await server.CaptureGpuAsync(new McpCallFrame {
+            Op = stream ? "gpu_desktop_stream_info_v1" : "gpu_desktop_snapshot_info" }, generation, ct, epoch,
+            validateReply: reply => adapter = FrameReplyValidation.CheckDesktopSnapshotProbe(reply)).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        return (info, adapter);
+    }
+
     internal readonly CodexWindow Window;
     internal bool LocalConsole { get; private init; }
     internal bool DesktopControl { get; private init; }
@@ -48,11 +76,13 @@ internal sealed partial class WindowGpuCapture : IDisposable
     private long _lastReadStarted;
     private long _verifiedAt;
     internal bool FreshPreview => SkyFramePolicy.Fresh(_verifiedAt, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-    private async Task<McpReplyFrame> ReadSourceAsync(string slot, bool reopen, CodexIssue phase, CancellationToken ct, bool adaptive = false, bool urgent = false, int pendingSerial = 0)
+    private async Task<McpReplyFrame> ReadSourceAsync(string slot, bool reopen, CodexIssue phase, CancellationToken ct,
+        bool adaptive = false, bool urgent = false, int pendingSerial = 0, bool shortPoll = false)
     {
         var call = new McpCallFrame { Op = "gpu_v2_png", Key = _binding, Text = slot, ProcessExe = Window.Exe,
             Width = ClientWidth, Height = ClientHeight, X = phase is CodexIssue.FirstVideo or CodexIssue.VideoIdle ? 2 : 1,
             Y = adaptive && urgent ? 1 : 0, Delta = pendingSerial,
+            EndX = shortPoll ? 1 : 0,
             Button = reopen ? SkyFramePolicy.Reopen : adaptive ? SkyFramePolicy.Sample : SkyFramePolicy.Capability };
         long began = Environment.TickCount64;
         try
@@ -133,6 +163,7 @@ internal sealed partial class WindowGpuCapture : IDisposable
     internal static async Task<List<CodexWindow>> ListAsync(CodexTarget target, CancellationToken ct)
     {
         // Metadata only. Unlike windows_list, fullscreen_inspect supplies the exe for each explicit window_ref.
+        if (target.Luid == 0) await target.BindAsync(ct).ConfigureAwait(false);
         long listedAt = Environment.TickCount64;
         var reply = await QueryAsync(target, new McpCallFrame { Op = "fullscreen_inspect" }, ct).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(reply.Data);
@@ -161,6 +192,7 @@ internal sealed partial class WindowGpuCapture : IDisposable
         try
         {
             var t = window.Target;
+            await t.BindAsync(ct).ConfigureAwait(false);
             var capability = await QueryAsync(t, new McpCallFrame { Op = "window_v2_capabilities" }, ct).ConfigureAwait(false);
             if (capability.Data != "window_v2") throw new CodexFailure("请更新通道代理并重连。");
             if (!localConsole && !window.Monitor && window.ReferenceExpired) throw new CodexFailure("窗口列表已过期，请刷新后重新选窗。");
@@ -263,16 +295,21 @@ internal sealed partial class WindowGpuCapture : IDisposable
 
     internal bool Sampled { get; private set; }
     internal async Task<long?> ReadVideoAsync(DirectFrameSlot video, Action<IntPtr, long> encode, bool reopen, CodexIssue phase,
-        CancellationToken ct, bool adaptive, bool urgent, int pendingSerial = 0)
+        CancellationToken ct, bool adaptive, bool urgent, int pendingSerial = 0, bool shortPoll = false, SkyStageTimings? timings = null)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         if (_last <= 0 || Expired) throw new CodexFailure("原预览已过期，请重新预览。");
         _lastReadStarted = Environment.TickCount64;
         var layout = _slot.Layout;
-        var reply = Window.Controlled ? await ReadSourceAsync(video.Target, reopen, phase, ct, adaptive, urgent, pendingSerial).ConfigureAwait(false) :
+        long began = SkyStageTimings.Start();
+        var reply = Window.Controlled ? await ReadSourceAsync(video.Target, reopen, phase, ct, adaptive, urgent, pendingSerial, shortPoll).ConfigureAwait(false) :
             await QueryAsync(Window.Target, new McpCallFrame { Op = "gpu_v2_png", Key = _binding,
                 Button = "sky-video-v1", Text = video.Target, ProcessExe = Window.Exe, Width = layout.Width,
                 Height = layout.Height }, ct).ConfigureAwait(false);
+        bool yielded = shortPoll && reply.Data == "sky_poll_unwritten_v1";
+        timings?.End(yielded ? "yield" : reply.Data == SkyFramePolicy.Idle ? "idle" : reopen ? "rebuild" :
+            reply.SkySampled ? "sample" : adaptive ? "resident" : "fixed", began);
+        if (yielded) return -1; // no slot write, no confirmation, no new input evidence
         if (DesktopControl && pendingSerial > 0 && !adaptive && !reopen &&
             reply.Data == FormattableString.Invariant($"sky_unwritten_v1:{pendingSerial}")) return 0;
         Sampled = reply.SkySampled;
@@ -280,9 +317,13 @@ internal sealed partial class WindowGpuCapture : IDisposable
         if (Window.Controlled && reply.Data == SkyFramePolicy.Idle) return null;
         FrameReplyValidation.CheckCapture(reply, layout.Width, layout.Height, _last, Window.Controlled ? null : _binding, false);
         if (!LocalConsole) FrameReplyValidation.CheckAge(reply, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        began = SkyStageTimings.Start();
         if (Window.Controlled) await ConfirmAsync(reply, video.Target, null, null, ct,
             LocalConsole && DesktopControl && !adaptive && !reopen && !Sampled).ConfigureAwait(false);
+        if (Window.Controlled) timings?.End("confirm", began);
+        began = SkyStageTimings.Start();
         video.WithVideoTexture(texture => { ct.ThrowIfCancellationRequested(); encode(texture, reply.CapturedAtMs); });
+        timings?.End("encode", began);
         ct.ThrowIfCancellationRequested();
         Window.Target.Verify();
         _last = reply.FrameSeq;

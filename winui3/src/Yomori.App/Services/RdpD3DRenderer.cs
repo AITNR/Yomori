@@ -121,6 +121,9 @@ namespace Yomori.Services
         private ID3D11Texture2D? _backBuffer;
         private Microsoft.UI.Xaml.Controls.SwapChainPanel? _panel;
         private DirectGpuPresentation? _directPresentation;
+        internal void NoteDirectTick(long at, DirectGpuBridge bridge, int requested, Action<string>? log) =>
+            _directPresentation?.Cadence.Tick(at, bridge.TextureGeneration, requested, bridge.EffectivePreviewCap, bridge.CadenceLog ?? log);
+        internal void PauseDirectCadence() => _directPresentation?.PauseCadence();
         private bool _directSurfaceBound;
         private IntPtr _boundDirectSurfaceHandle;
 

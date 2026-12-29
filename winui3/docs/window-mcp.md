@@ -8,14 +8,15 @@
 
 适合大模型及常规 AI 看图：
 - `direct_gpu` 模式下，优先直接从 WGC GPU 显存抓取 1:1 原始像素 PNG（支持 `xywh` 显卡侧裁剪与 `max_width` 缩放），**完全不经过 FreeRDP 压缩**，也不依赖主控预览窗口。
-- 当显存源暂时不可用（例如刚重连或非 `direct_gpu` 模式）时，**自动无缝回退到代理本地截屏**，并在返回元数据的 `source` 字段中标注来源（`direct_gpu` / `agent_fallback` / `agent`）。
-- 传入可选 `process_exe`（例如 `"Client-Win64-Shipping.exe"`）时，截取该进程窗口客户区 PNG。
+- 仅单张桌面截图保留代理截屏回退，实际来源见 `source`（`direct_gpu` / `agent_fallback` / `agent`）。
+- 传入 `process_exe`（例如 `"Client-Win64-Shipping.exe"`）时截取该进程窗口客户区。直连模式按唯一窗口只读采集，目标不唯一、连接变化或显卡核验失败时返回错误，不改截整屏。
 - 无 5 秒票据限制、无整屏 SHA-256 比对打回。
 
 ## 2. 统一 GPU 显存帧流（`yomori_frames`）
 
 适合本机高频视觉脚本 / C++ / Python GPU 推理程序零拷贝读取 D3D11 纹理或 BGRA8 共享内存：
-- **拉帧订阅**：`action` 为 `open` / `acquire` / `release` / `close`，支持 `scope: "channel" | "window"`、`format: "d3d11" | "bgra8"`；传入 `adapter_luid` 时自动开启不依赖预览窗的独立窗口显存流。
+- **拉帧订阅**：`action` 为 `open` / `acquire` / `release` / `close`，支持 `scope: "channel" | "window"`、`format: "d3d11" | "bgra8"`。更新主控和通道代理（3.2.27+）并重连后，本机直连通道无需打开多画面，也不必手填 `adapter_luid`。第一次 `acquire` 传 `after_seq: 0`，每次 `release` 传对应的 `source_seq`，不用时 `close`。旧代理不支持独立通道流时请升级。
+- `yomori_skydive.targets` 也不要求预览已挂载，枚举只查显卡与窗口元数据。`status.fps` 为任务期目标 **8 FPS**，不是实际接收帧率。外部任务仍须本人在顶栏确认。
 - **双槽高速连续管道**：`action` 为 `pipe_open` / `pipe_status` / `pipe_close`，直接建立本机命名管道连续双槽流（配合 `winui3/tools/frame-sdk/window_pipe.hpp` 使用，零 HTTP 往返）。
 - 为保持向后兼容，`tools/call` 仍兼容旧工具名 `yomori_window_frames_open` 与 `yomori_frame_stream`。
 

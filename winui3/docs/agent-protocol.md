@@ -583,11 +583,19 @@ YomoriAgent_<账户名>_<通道 id>
 
 普通命令不需要 `label` 画面码；配套测试窗保留独立挑战。按 `command_id` 匹配结果，等待和 inspect 不产生键鼠，`confirm` 是协议节奏回执而非替用户确认操作。窗口前台、租约、边界、动作时效和释放验证保留；投递不代表应用采纳。开始即共享，单轮收尾不停止本机实时传输；未收到有效文字或已授权语音证据时不派发控制。暂停停传，恢复保持静音，不自动重发。
 
+### 独立桌面拉帧与显存诊断（Rust 3.2.27）
+
+同一已连接的本机 `direct_gpu` 副会话内，`gpu_desktop_snapshot_info` 仅探测硬件 LUID 和尺寸；窗口使用原 `gpu_v2_info` 绑定。默认通道流以 `gpu_desktop_stream_info_v1` 协商，探测无帧、无窗口绑定。`gpu_desktop_stream_read_v1` 传 `text=私有槽名`、`key=规范十进制 LUID`、原宽高和 `excludeCursor`。只在读取时启用 WGC，同显示器、显卡和光标策略共用源。仅候选等待超时且未写槽可尝试独立新采样。`gpu_desktop_stream_close_v1` 只传槽名，按槽幂等移除；最后一个槽关闭、空闲 3 秒、换代或断线释放采集源。无输入租约或确认权限，不改变 MCP 客户端协议。
+
+按通道与纹理 `generation` 对齐 `gpu_cadence`（回调、空池、取出、丢旧、双槽忙、发布、补绘、休眠拍数）和 `ui_cadence`（请求/生效上限、无就绪、两槽待归还、提交）。`gpu_us` 为 GPU 复制提交至完成检查结束，`gap_us` 为发布间隔，`tick_us`、`submit_us`、`return_us` 分别为 UI 拍间隔、提交间隔、单槽提交至 UI 观察到可归还并归还的耗时，均按 `数量/P50/P95/最大值/超过250ms次数/超过500ms次数/超过1000ms次数` 汇总，时间值为微秒。静止无新帧、补绘、显示器扫描和 RTC 接收不可混算。
+
 ### Skydive 取帧空闲与静态复采 `sky-sample-v1`
 
 普通监督目标在原连接用 `window_input_capabilities` 查询 `sky-sample-v1`，必须原样返回，旧代理需更新并重连。`gpu_v2_png` 的 `button=sky-frame-v1` 读取原来源，`sky-reopen-v1` 只在已收到空闲且无输入未决时重建该来源的 WGC 对象。常驻源帧确认时 `button` 为空。`sky_idle_v1` 携带 `button=sky-frame-v1` 只复核目标、前台与连接，不销毁采集源，不发放输入许可。专用测试窗和其他 MCP 客户端不使用此分支。`x=1` 为预检，`x=2` 为已建立控制会话的实时读取，后者持续核对控制会话来源。`sky_close_v1` 在同一串行工作线程按来源令牌回收该源，不清除其他订阅。
 
 普通实时段允许 `gpu_v2_png` 使用 `button=sky-sample-v1,x=2`，`y=0` 常规、`y=1` 首帧或交互加速。先读常驻源，未写槽才可从同目标临时 WGC 源取得真帧。只有临时帧返回 `data=sky_sample_v1:<frameSeq>`；主控核对请求与字段后以纯数字 `key`、原槽 `text`、`button=sky-sample-v1` 确认。代理核对所有权、临时源、适配器、前台代次，确认后释放临时源。临时帧不能结算动作。两路均空闲时，发现过旧候选返回 `sky_frame_stale_v1`，按无写入空闲处理，不能作为真帧。
+
+3.2.27 起，活跃期同代次已稳定的 `x=2,y=1,button=sky-sample-v1,delta=0` 可用 `endX=1` 请求短等待。仅在未写槽、无过旧候选且重新核实原前台与权限后返回 `sky_poll_unwritten_v1`，无尺寸、序号或绑定。它只结束本次读取，不推进帧、证据、空闲次数或截止时间。强制刷新、首帧、输入未决和重建不使用该回执。主控在同一实时段只合并 RPC 发出前的账号核验，不缓存已发出或已完成的结果。`sky.*-p50us` / `-p95us` 的 code 为微秒，count 为样本数，elapsed_ms 为最大耗时。`rtc-local-ack` 仅代表本地回执。
 
 只有等待候选帧超时且未写入纹理、再次核实同一目标后才可返回 `ok=true,data=sky_frame_idle_v1`。尺寸与序号为 0，无绑定、无输入屏障。此状态不消费显存槽、不推进时钟、不允许输入。复制前后、时钟、确认、源失效或连接换代不可改判空闲。`agent_sky_capture` 按请求标识记录普通/重建及数字原因；主控 `sky.frame-idle`、`sky.frame-reopened`、`sky.frame-source`、`sky.frame-confirm` 仅使用关联编号、阶段和耗时。
 

@@ -11,7 +11,10 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     private readonly InputModeResolver _mode = new(policy, localHeader);
     private readonly SkySampleGate _sampling = new();
     internal Task<SkySampleGate.Lease> ReadAsync(CancellationToken token) => _sampling.ReadAsync(token);
-    internal bool CanSample => _session?.Current == true && !_reserved && !_uncertain && (!_crossing || _transition.Ready) && _held == 0 && !FreeRdpChannelInput.HasPending;
+    internal string? SampleBlock => _session?.Current != true ? "session" : _uncertain ? "pending" :
+        _held != 0 ? "held" : _crossing && !_transition.Ready ? "transition" : _reserved ? "reserved" :
+        FreeRdpChannelInput.HasPending ? "other-input" : null;
+    internal bool CanSample => SampleBlock == null;
     internal SkyZeroRead? InFlight { get; private set; }
     private long _zeroAt;
     internal bool NeedsRefresh => _zeroAt != 0;
@@ -48,14 +51,24 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     internal int Reports { get; private set; }
     internal int Dispatched { get; private set; }
     internal int ReleasedReports { get; private set; }
-    private AgentWriteProgress TrackWrite(SkySampleGate.Lease turn) => new(() =>
+    internal SkyStageTimings? Timings { get; set; }
+    private AgentWriteProgress TrackWrite(SkySampleGate.Lease turn)
     {
-        Interlocked.Increment(ref _writes);
-        turn.Dispose();
-    });
+        long queued = SkyStageTimings.Start(), started = 0;
+        return new(() =>
+        {
+            long flushed = SkyStageTimings.Start();
+            Interlocked.Increment(ref _writes);
+            turn.Dispose();
+            if (started == 0) return;
+            Timings?.Add("write-queue", System.Diagnostics.Stopwatch.GetElapsedTime(queued, started).Ticks / 10);
+            Timings?.Add("flush", System.Diagnostics.Stopwatch.GetElapsedTime(started, flushed).Ticks / 10);
+        }, () => started = SkyStageTimings.Start());
+    }
     private void Record(InputReport report)
     {
         Reports++;
+        if (report.FirstUs is long first) Timings?.Add("agent-first", first);
         Dispatched += report.Dispatched;
         if (report.Held == 0) ReleasedReports++;
     }
@@ -218,8 +231,11 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         bool pointer = items.Any(SkyCommandGroup.NeedsPointer);
         var originalBinding = _binding;
         var originalMode = _epoch;
-        using var turn = await _sampling.DispatchAsync(ct, () => CanSample && _sentAt != 0 &&
+        long waited = SkyStageTimings.Start();
+        bool refresh = false;
+        using var turn = await _sampling.DispatchAsync(ct, () => refresh = CanSample && _sentAt != 0 &&
             (NeedsRefresh || Environment.TickCount64 - _sentAt is >= 950 and < 1500));
+        Timings?.End(refresh ? "dispatch-refresh" : "dispatch", waited);
         if (originalBinding != _binding || pointer && originalMode != _epoch)
             throw new SkyRefusal(SkyDeny.Superseded, originalBinding != _binding ? 7 : ObserveOnly ? 8 : 9);
         ct.ThrowIfCancellationRequested();
@@ -259,6 +275,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
             _switchUntil = Environment.TickCount64 + 5000;
         }
         _uncertain = true;
+        var dispatched = SkyStageTimings.Start();
         var progress = TrackWrite(turn);
         var session = _session!;
         var pendingRead = InFlight = slot.DesktopControl && newMarker && _held == 0 ? new SkyZeroRead(checked(session.Serial + 1)) : null;
@@ -266,6 +283,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         {
             var result = await session.ExecuteAsync(actions.ToJsonString(), items.Length, binding, _width, _height,
                 slot.ClientWidth, slot.ClientHeight, pointer && _mode.Mode == "relative", allowance, progress: progress, voiceCurrent: voiceCurrent);
+            Timings?.End("input-report", dispatched);
             if (result.Report is not { } report)
             {
                 _crossing = false;
@@ -347,7 +365,12 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
                 _transition.Publish(_binding, slot.FrameSequence);
             if (localHeader && _held != 0 && binding != _binding) ReleaseOnChange = true;
             if (noInput) Complete();
-            else await EvidenceAsync(ct);
+            else
+            {
+                var evidence = SkyStageTimings.Start();
+                try { await EvidenceAsync(ct); }
+                finally { Timings?.End(switchConfirmed ? "transition" : _held != 0 ? "held" : "evidence", evidence); }
+            }
             AwaitingDestination = switchConfirmed;
             Confirmed += report.Dispatched;
             if (completed < items.Length) group.Interrupt(completed, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), !localHeader);

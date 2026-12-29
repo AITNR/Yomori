@@ -11,7 +11,8 @@ namespace Yomori
     internal sealed class DelegationFixture : ISkyDelegationHost
     {
         private readonly AppConfig _config;
-        private readonly CodexTarget _target = new("fixture");
+        private CodexTarget _target = new("fixture");
+        internal void ReplaceTarget() { _target.Current = false; _target = new("fixture"); }
         private string _prompt = "";
         internal SkyDelegation Delegation { get; }
         internal DelegationFixture(AppConfig config)
@@ -61,7 +62,7 @@ namespace Yomori
 namespace Yomori.Services
 {
     internal enum SkyScope { Window, SessionDesktop }
-    internal sealed record CodexTarget(string Channel) { internal bool Current => true; }
+    internal sealed record CodexTarget(string Channel) { internal bool Current { get; set; } = true; }
     internal sealed record CodexWindow(CodexTarget Target, SkyScope Scope, long ListedAt)
     {
         internal bool Controlled => true;
@@ -196,6 +197,7 @@ namespace Yomori.Services
             obsolete.Cancel();
             Check(Denied(await Send(status, accepted: obsolete.Token)), "retired listener");
             Check(!(await Send(status)).GetProperty("voice").GetBoolean(), "voice leaked");
+            Check((await Send(status)).GetProperty("fps").GetInt32() == 8, "wrong active video target");
             async Task<string> Target() => (await Send(new { action = "targets" })).GetProperty("targets")[0].GetProperty("target").GetString()!;
             object Start(string target, string scope = "window") => new { action = "start", target, scope, strategy = "auto",
                 request = Guid.NewGuid().ToString("N"), channel = "fixture", text = sentinel };
@@ -206,6 +208,9 @@ namespace Yomori.Services
                 request_id = Guid.NewGuid().ToString("N"), commands = new[] { new { type = "press", keys = new[] { "w" }, ms = 25000 } } }, direct: true))
                 && dispatches == 2, "MCP inherited local duration");
             Console.WriteLine("PASS Skydive local isolation: external busy and MCP duration");
+            var replaced = await Target();
+            window.ReplaceTarget();
+            Check(Denied(await Send(Start(replaced))) && window.Released, "retired GPU target accepted");
             var stale = await Target();
             var disabled = _vm.Config.Skydive.Copy();
             disabled.Enabled = false;

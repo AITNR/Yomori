@@ -45,9 +45,7 @@ public sealed partial class YomoriMcpServer
             }
 
             await VerifyAsync().ConfigureAwait(false);
-            long adapter = 0;
-            var (info, _, _) = await server.CaptureGpuAsync(new McpCallFrame { Op = "gpu_desktop_snapshot_info" },
-                generation, token, epoch, validateReply: reply => adapter = FrameReplyValidation.CheckDesktopSnapshotProbe(reply)).ConfigureAwait(false);
+            var (info, adapter) = await WindowGpuCapture.ProbeDesktopAsync(server, generation, epoch, token).ConfigureAwait(false);
             await VerifyAsync().ConfigureAwait(false);
             using var slot = new DirectFrameSlot(adapter, info.Width, info.Height, initial.User, "png", crop, channelId);
             var (frame, _, _) = await server.CaptureGpuAsync(new McpCallFrame { Op = "gpu_desktop_snapshot_png",
