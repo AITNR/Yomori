@@ -98,6 +98,10 @@ impl WindowFrames {
         Some((m.token.clone(),m.desk.as_ref()?.ticket()))
     }
 
+    pub(crate) fn proof_source(&self, call: &desktop::CallParams) -> Option<&str> {
+        let m = self.monitor_stream.as_ref()?;
+        (m.live.follow && m.has_pending(call) && !m.sampled()).then_some(m.token.as_str())
+    }
     pub(crate) fn single_monitor_ready() -> bool {
         let Ok(_dpi) = PhysicalPixels::enter() else {
             return false;
@@ -209,6 +213,9 @@ impl WindowFrames {
             || m.foreground
                 .as_ref()
                 .is_some_and(|(old, h)| old != &target || *h != hwnd);
+        if changed && m.live.follow {
+            m.live.begin_scene(generation, hwnd, wgc_capture::export::ticks()?);
+        }
         if changed && !m.live.follow && c.button == "sky-reopen-v1" {
             return Err("SKY_FOREGROUND_CHANGED".into());
         }
@@ -297,11 +304,12 @@ impl WindowFrames {
         let m = self.monitor_stream.as_mut().ok_or("SKY_SOURCE")?;
         m.verify()?;
         let (p, target, hwnd) = m.pending.take().ok_or("SKY_FRAME")?;
+        let proof = c.button == "sky-monitor-proof-v1" && m.live.follow && !leased && p.lease.is_empty();
         if p.epoch != epoch
             || p.fence != self.input_fence
             || p.fence.is_some_and(|(_, t)| p.ticks <= t)
             || !m.live.valid_pending(p.luid, &c.button)
-            || (!m.live.sampled() && p.lease != c.button)
+            || (!proof && !m.live.sampled() && p.lease != c.button)
             || (!m.live.follow && p.began.elapsed() >= Duration::from_secs(5))
             || m.source.as_ref().map(WindowSource::luid) != Some(p.luid)
             || (leased
@@ -329,11 +337,17 @@ impl WindowFrames {
         }
         m.foreground = Some((target.clone(), hwnd));
         m.confirmed_generation = m.pending_generation;
+        let resident = proof && m.live.stable_resident(current_generation);
         m.live.confirmed(p.ticks);
         let source = m.token.clone();
         let (token, seq) = if let Some(desk) = m.desk.as_mut() {
             let stable = m.pending_generation==current_generation && hwnd==unsafe{GetForegroundWindow()};
-            let id=desk.confirm(current_generation,stable)?;
+            let mut id=desk.confirm(current_generation,stable)?;
+            if resident && stable && id == "monitor-only" && selection::foreground_generation() == current_generation
+                && hwnd == unsafe { GetForegroundWindow() } {
+                // A publication witness only; never inserted into Desk::confirmed.
+                id = "desk3:observed".into();
+            }
             self.latest_input=None;
             self.last=None;
             self.sequence+=1;

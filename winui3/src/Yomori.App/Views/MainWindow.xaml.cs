@@ -1224,7 +1224,7 @@ public sealed partial class MainWindow : Window
 
         var running = VM.IsRunning;
         _tray.SetStartStopLabel(running);
-        var active = LocalSharing && !_driveStopping;
+        var active = LocalSharing;
         _skyHotkeyReady = _tray.SetSkydive(active);
         _tray.Tip = active ? "Yomori — Skydive · " + (_driveControl?.Paused == true ? "暂停" :
             _driveControl?.Voice.Enabled == true ? "共享中 · 正在发送麦克风" : _driveControl?.Connected == true ? "共享中 · 静音" : "连接中") +
@@ -1963,10 +1963,10 @@ public sealed partial class MainWindow : Window
     {
         if (CurrentChannelButton is null || CurrentChannelLabel is null) return;
         var title = _headerDrive ? "Skydive" : PlanScopeLabel(_headerExecutionScope);
+        AutomationProperties.SetName(CurrentChannelButton, title + (VM.Config.Skydive.Enabled ? "：选择日历来源或 Skydive" : "：选择日历来源"));
         if (CurrentChannelLabel.Text != title)
         {
             CurrentChannelLabel.Text = title;
-            AutomationProperties.SetName(CurrentChannelButton, title + "：选择日历来源或 Skydive");
             if (!_headerDrive) ToolTipService.SetToolTip(StartButton, $"按「{title}」启动今日日历任务");
         }
     }
@@ -3228,7 +3228,15 @@ public sealed partial class MainWindow : Window
         TryFlushAutoSave();
 
         string? skydiveChannel = Views.SettingsPage.SkydiveChannelFromRoute(tag);
-        if (skydiveChannel != null) tag = "settings";
+        if (skydiveChannel != null)
+        {
+            tag = "settings";
+            if (!VM.Config.Skydive.Enabled)
+            {
+                Views.SettingsPage.PendingInitialSection = "developer";
+                skydiveChannel = null;
+            }
+        }
 
         var calendarRuleRoute = tag.StartsWith(Views.DailyOrchestrationPage.RuleRoutePrefix, StringComparison.Ordinal);
         var orchestrationRoute = calendarRuleRoute ||

@@ -24,7 +24,7 @@ public sealed partial class SettingsPage
     private readonly DispatcherTimer _skyTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private CodexSessionCoordinator SkySession => VM.CodexSessions;
     private SkydiveConfig SkyConfig => VM.Config.Skydive;
-    private bool SkyIdle => _skyActive && !_skyStopping && !SkySession.Busy && !SkySession.HeaderOwns && !SkySession.Blocked;
+    private bool SkyIdle => SkyConfig.Enabled && _skyActive && !_skyStopping && !SkySession.Busy && !SkySession.HeaderOwns && !SkySession.Blocked;
     private RdpChannel? SkySelectedChannel => SkyChannel.SelectedItem as RdpChannel;
     private string SkyEffortId => (SkyEffort.SelectedItem as ComboBoxItem)?.Tag as string ?? "";
 
@@ -32,7 +32,7 @@ public sealed partial class SettingsPage
     {
         base.OnNavigatedTo(e);
         if (e.Parameter is not string { Length: > 0 } channel) return;
-        _skyHint = channel;
+        _skyHint = SkyConfig.Enabled ? channel : null;
         ShowSection("skydive", animate: false);
     }
 
@@ -40,6 +40,30 @@ public sealed partial class SettingsPage
     {
         LeaveSkydive();
         base.OnNavigatedFrom(e);
+    }
+
+    private void SyncSkydiveNav()
+    {
+        if (FindName("SkydiveNav") is ListViewItem item)
+            item.Visibility = SkyConfig.Enabled ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OnSkydiveEnabledToggled(object sender, RoutedEventArgs e)
+    {
+        if (_syncing || _unloaded || sender is not ToggleSwitch toggle || toggle.IsOn == SkyConfig.Enabled) return;
+        var previous = SkyConfig;
+        var next = previous.Copy();
+        next.Enabled = toggle.IsOn;
+        if (!next.Enabled)
+        {
+            _skyHint = null;
+            LeaveSkydive();
+            App.MainWindow?.RevokeSkydive();
+        }
+        if (!TrySaveToggle(toggle, "settings.skydive-enabled", previous.Enabled,
+            value => VM.Config.Skydive = value == next.Enabled ? next : previous)) return;
+        SyncSkydiveNav();
+        App.MainWindow?.RefreshSkydiveAccess();
     }
 
     private void InitializeSkydive()
@@ -200,13 +224,13 @@ public sealed partial class SettingsPage
 
     private async void EnterSkydive()
     {
-        if (_skyActive || _unloaded) return;
+        if (!SkyConfig.Enabled || _skyActive || _unloaded) return;
         _skyActive = true;
         int epoch = ++_skyEpoch;
         _skyStopping = true;
         UpdateSky();
         await SkySession.Settled;
-        if (!_skyActive || epoch != _skyEpoch) return;
+        if (!SkyConfig.Enabled || !_skyActive || epoch != _skyEpoch) return;
         _skyChannels = VM.Config.Rdp.Channels.Where(c => c != null && RdpTargets.IsLocal(c.Host)).ToArray();
         SkySync(() => { SkyControlEnabled.IsOn = SkyConfig.ControlEnabled; SkyExternalEnabled.IsOn = SkyConfig.ExternalEnabled; });
         SkySync(() => SkyVoiceEnabled.IsOn = SkyConfig.VoiceEnabled);
@@ -270,6 +294,7 @@ public sealed partial class SettingsPage
 
     private bool SaveSkyConfig(SkydiveConfig next)
     {
+        if (!SkyConfig.Enabled || !_skyActive || !next.Enabled) return false;
         var previous = SkyConfig;
         var id = Guid.NewGuid().ToString("N")[..12];
         bool saved = VM.TrySaveEdit("settings.skydive", id, () => VM.Config.Skydive = next,

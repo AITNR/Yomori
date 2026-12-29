@@ -205,6 +205,8 @@ namespace Yomori.Services
             var status = new { action = "status" };
             Check(Count(await Send()) == 10 && Denied(await Send(status)), "initial opt-in");
             _vm.Config.Skydive.ControlEnabled = _vm.Config.Skydive.ExternalEnabled = _vm.Config.Skydive.VoiceEnabled = true;
+            Check(Count(await Send()) == 10 && Denied(await Send(status)), "Old permissions bypassed disabled feature");
+            _vm.Config.Skydive.Enabled = true;
             Check(Count(await Send(token: false)) == 10 && Count(await Send(query: true)) == 10 && Count(await Send()) == 11, "discovery");
             Check(Denied(await Send(status, omitClient: true)) && Denied(await Send(status, token: false)) && Denied(await Send(status, query: true)), "header required");
             Check(Count(await Send(accepted: obsolete.Token)) == 10 && Denied(await Send(status, accepted: obsolete.Token)), "wrong listener");
@@ -221,6 +223,15 @@ namespace Yomori.Services
                 request_id = Guid.NewGuid().ToString("N"), commands = new[] { new { type = "press", keys = new[] { "w" }, ms = 25000 } } }, direct: true))
                 && dispatches == 2, "MCP inherited local duration");
             Console.WriteLine("PASS Skydive local isolation: external busy and MCP duration");
+            var stale = await Target();
+            var disabled = _vm.Config.Skydive.Copy();
+            disabled.Enabled = false;
+            _vm.Config.Skydive = disabled;
+            Check(Count(await Send()) == 10 && Denied(await Send(Start(stale))), "disabled ticket accepted");
+            _vm.Config.Skydive = disabled.Copy();
+            _vm.Config.Skydive.Enabled = true;
+            Check(Denied(await Send(Start(stale))), "ticket survived disable/re-enable");
+            Console.WriteLine("PASS Skydive access isolation: discovery, calls and retired tickets");
             var ticket = await Target();
             var start = Start(ticket);
             Check(Denied(await Send(start, other)) && Denied(await Send(Start(ticket, "desktop"))), "ticket caller or scope changed");

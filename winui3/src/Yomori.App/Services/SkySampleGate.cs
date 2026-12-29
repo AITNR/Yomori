@@ -83,6 +83,13 @@ internal sealed class SkySampleGate
         finally { if (!transferred) EndDispatch(); }
     }
     internal static bool Evidence(bool sampled, long ticks, long floor) => !sampled && ticks > floor;
+    internal static bool PublishedEvidence(string? binding, bool stableObservation, bool sampled, long ticks, long floor) =>
+        Evidence(sampled, ticks, floor) && (binding switch
+        {
+            null or "" or "desk3:change" or "desk3:wait" or "window-only" or "desk3:observed" => false,
+            "monitor-only" => stableObservation,
+            _ => !stableObservation
+        });
     internal static bool Released(bool reserved, bool uncertain, int held, long floor) =>
         reserved && !uncertain && held == 0 && floor > 0;
 }

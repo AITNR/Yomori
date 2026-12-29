@@ -121,7 +121,9 @@ internal sealed class SkyCommandGroup(long group, long seq, List<Ready> commands
             // A preceding click may change the focused editor. Resolve it only after
             // the click and its observation, never during the click's preflight.
             // A relative move takes one input turn, not exclusive ownership of the service group.
-            bool turn = item.Kind == "move_relative" || relative && item.Kind == "move";
+            bool systemKey = desktop && item.Kind == "key" && item.Body["keys"] is JsonArray keys &&
+                keys.Any(key => key is JsonValue value && value.TryGetValue<string>(out var name) && name == "win");
+            bool turn = systemKey || item.Kind == "move_relative" || relative && item.Kind == "move";
             if (items.Count != 0 && (turn || item.Kind == "text" || NeedsPointer(item) != NeedsPointer(items[0]))) break;
             items.Add(item);
             if (turn || item.Kind == "text" || desktop && (shell || NeedsPointer(item))) break;

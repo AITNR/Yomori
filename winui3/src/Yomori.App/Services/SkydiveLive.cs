@@ -564,12 +564,14 @@ internal static class SkydiveLive
                             reopen = frames.OnIdle(Environment.TickCount64, safe && drive.Bound.CanSample);
                             textStart.Gap();
                             drive.Control.WaitForFrame(keepUnsent: !round.Active && !externalText);
+                            drive.Control.WaitingAfterRelease = console && drive.Bound.AwaitingReleasedFrame;
                             drive.Bound.NoFrame();
                             RetireEarlierCommands();
                             if (frames.IdleCount == 1) await requireAccount(token);
                             check();
                             if (!console && count == 0 && !reopen) throw SkyFramePolicy.Failure(CodexIssue.FirstVideo);
-                            if (frames.IdleCount == 1) status(console ? "正在等待新画面，暂不投递操作。" : "等待画面更新，操作和音频发送已暂停。");
+                            if (frames.IdleCount == 1) status(console && drive.Bound.AwaitingReleasedFrame ? "输入已释放，等待原整屏或窗口的新画面，不会重复操作。" :
+                                console ? "正在等待新画面，暂不投递操作。" : "等待画面更新，操作和音频发送已暂停。");
                             // This acknowledgement proves only that the original capture worker is alive.
                             // It does not renew lastVideo, publish a frame, advance a round or wake input.
                             await KeepAliveAsync();
@@ -587,7 +589,8 @@ internal static class SkydiveLive
                             textStart.Gap();
                             keyframes.Request();
                             drive.Control.WaitForFrame(keepUnsent: !round.Active);
-                            drive.Bound!.NoFrame();
+                            drive.Control.WaitingAfterRelease = drive.Bound!.AwaitingReleasedFrame;
+                            drive.Bound.NoFrame();
                             RetireEarlierCommands();
                             await KeepAliveAsync();
                             deadline.CancelAfter(TimeSpan.FromSeconds(5));
@@ -608,7 +611,7 @@ internal static class SkydiveLive
                         publishedBinding = capture.ConfirmedBinding;
                         drive.Bound?.Sent(width, height);
                         if (drive.Bound?.ObserveOnly == true && (count == 0 || capture.ForegroundChanged))
-                            drive.Control.Hint("仅可查看，等待目标就绪。", false);
+                            drive.Control.Hint("当前前台归属或焦点尚未核实，仅查看，不投递操作。", false);
                         previous = stamp;
                         lastVideo = Environment.TickCount64;
                         textStart.Published(lastVideo, stamp);

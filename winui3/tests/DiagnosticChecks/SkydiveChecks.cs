@@ -432,6 +432,13 @@ internal static class SkydiveChecks
         var navigation = new SkyCommandGroup(9, 9, [new("open", new JsonObject { ["type"] = "key" }, 10),
             new("follow", new JsonObject { ["type"] = "key" }, 11)]);
         Require(navigation.Actions(true, false).Length == 2 && navigation.Actions(true, true).Length == 1);
+        var systemSearch = new SkyCommandGroup(11, 11, [new("before", new JsonObject { ["type"] = "key" }, 10),
+            new("search", new JsonObject { ["type"] = "key", ["keys"] = new JsonArray("win", "s") }, 11),
+            new("after", new JsonObject { ["type"] = "key" }, 12)]);
+        Require(systemSearch.Actions().Length == 3 && systemSearch.Actions(true, false).Single().Id == "before");
+        systemSearch.Succeed(10, 1691011200000L);
+        Require(systemSearch.Actions(true, false).Single().Id == "search");
+        Console.WriteLine("PASS Skydive system key boundary: before and after Win+S");
         navigation.Succeed(10, 1691011200000L); navigation.ReplaceQueued();
         using var tail = JsonDocument.Parse(navigation.TakeReceipt());
         Require(tail.RootElement.GetProperty("results")[1].GetProperty("s").GetString() == "skipped");
@@ -634,6 +641,14 @@ internal static class SkydiveChecks
         Require(!new SkyRunControl("mic") { InstructionStatus = (_, _) => { } }.BeginInitial(Sentinel));
         Require(!SkySampleGate.Evidence(false, 99, 100) && !SkySampleGate.Evidence(false, 100, 100) &&
             !SkySampleGate.Evidence(true, 101, 100) && SkySampleGate.Evidence(false, 102, 100));
+        foreach (var state in new[] { "monitor-only", "window-only", "desk3:change", "desk3:wait", "desk3:observed" })
+        {
+            Require(!SkySampleGate.PublishedEvidence(state, false, false, 101, 100));
+            Require(!SkySampleGate.PublishedEvidence(state, true, true, 101, 100));
+            Require(!SkySampleGate.PublishedEvidence(state, true, false, 100, 100));
+            Require(SkySampleGate.PublishedEvidence(state, true, false, 101, 100) == (state == "monitor-only"));
+        }
+        Console.WriteLine("PASS Skydive monitor evidence: no grant, no samples, strict release QPC");
         Console.WriteLine("PASS Skydive video-first text: four frames, RTC sent, draft, pause, external queue and post-release fence");
         var schedule = new SkyKeyframes();
         schedule.Observed('J', 0, 100);

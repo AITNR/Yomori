@@ -2,6 +2,8 @@ namespace Yomori.Services;
 
 internal sealed partial class WindowGpuCapture
 {
+    private const string MonitorProof = "sky-monitor-proof-v1";
+    internal bool StableObservation { get; private set; }
     private McpReplyFrame? _confirmed;
     internal long FrameSequence => _confirmed?.FrameSeq ?? 0;
     internal bool ForegroundChanged { get; private set; }
@@ -33,16 +35,26 @@ internal sealed partial class WindowGpuCapture
         _lastReadStarted = began;
     }
 
-    private async Task ConfirmAsync(McpReplyFrame source, string slot, string? lease, long? after, CancellationToken ct)
+    private async Task ConfirmAsync(McpReplyFrame source, string slot, string? lease, long? after, CancellationToken ct, bool proof = false)
     {
+        StableObservation = false;
+        if (proof && (!LocalConsole || !DesktopControl || source.SkySampled || lease != null || after != null ||
+            !_binding.StartsWith("sky3:live:", StringComparison.Ordinal))) throw SkyReceipt.Invalid();
         bool pinned = LocalConsole && Window.Scope == SkyScope.Window && _binding.StartsWith("win3:", StringComparison.Ordinal);
         var call = new McpCallFrame { Op = "gpu_v2_confirm", Text = slot,
-            Key = source.Data, Button = source.SkySampled ? SkyFramePolicy.Sample : lease ?? "", AfterInputSequence = after };
+            Key = source.Data, Button = proof ? MonitorProof : source.SkySampled ? SkyFramePolicy.Sample : lease ?? "", AfterInputSequence = after };
         McpReplyFrame reply;
         try
         {
             reply = await QueryAsync(Window.Target, call, ct).ConfigureAwait(false);
             FrameReplyValidation.CheckConfirmation(reply, source, ClientWidth, ClientHeight);
+            if (reply.WindowBinding == "desk3:observed")
+            {
+                if (!proof || !reply.Ok || reply.DeliveryUncertain || reply.Id != call.Id || reply.Error != "" ||
+                    _confirmed == null || source.FrameSeq <= _last) throw SkyReceipt.Invalid();
+                reply.WindowBinding = "monitor-only";
+                StableObservation = true;
+            }
             if (!FrameReplyValidation.ScopeMatches(reply.WindowBinding, DesktopControl) ||
                 !FrameReplyValidation.PinnedBinding(reply.WindowBinding, pinned, lease != null)) throw SkyReceipt.Invalid();
             ForegroundChanged = _confirmed != null && _confirmed.WindowBinding != reply.WindowBinding;

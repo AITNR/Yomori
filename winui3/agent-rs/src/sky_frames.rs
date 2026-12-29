@@ -37,6 +37,8 @@ pub(super) struct LiveFrames {
     pub(super) independent_scene: bool,
     pub(super) follow: bool,
     confirmed: i64,
+    scene_floor: Option<(u64, isize, i64)>,
+    resident: bool,
     idle: bool,
     reopened: bool,
     pacer: SamplePacer,
@@ -48,6 +50,8 @@ pub(super) struct LiveFrames {
 impl LiveFrames {
     pub(super) fn confirmed(&mut self, ticks: i64) {
         self.confirmed = ticks;
+        self.scene_floor = None;
+        self.resident = false;
         self.sample = None;
         self.confirmed_generation = self.pending_generation.take();
         self.idle = false;
@@ -82,6 +86,17 @@ impl LiveFrames {
             now.saturating_sub(3_500_000)
         };
         begin.max(self.confirmed).max(fence)
+    }
+    // An idle read must not move the switch fence past a frame that arrived
+    // between two reads of the same new foreground. Never reuse across A-B-A.
+    pub(super) fn begin_scene(&mut self, generation: u64, hwnd: isize, now: i64) {
+        if !self.scene_floor.is_some_and(|(g, h, _)| g == generation && h == hwnd) {
+            self.scene_floor = Some((generation, hwnd, now));
+        }
+    }
+    pub(super) fn stable_resident(&self, generation: u64) -> bool {
+        self.follow && self.independent_scene && self.resident && !self.reopened && !self.sampled()
+            && self.confirmed > 0 && self.pending_generation == Some(generation)
     }
     fn restart(&mut self, asked: bool) -> Result<(), String> {
         if asked {
@@ -133,7 +148,10 @@ impl LiveFrames {
             *source = None;
         }
         // Take the lower bound BEFORE CreateCaptureSession/StartCapture, including on rebuild.
-        let after = self.floor(ticks()?, source.is_none() || changed, 0);
+        let now = ticks()?;
+        let fence = self.scene_floor.filter(|(g, _, _)| *g == generation && self.follow && changed);
+        let after = self.floor(now, source.is_none() || changed && fence.is_none(), fence.map_or(0, |v| v.2));
+        self.resident = source.is_some() && c.x == 2 && c.button == "sky-frame-v1";
         if !current(0) {
             *source = None;
             return Err("SKY_REVOKED".into());
@@ -322,6 +340,24 @@ mod tests {
         live.confirmed(101);
         assert!(live.same_generation() && live.pending_generation.is_none());
         assert!(!live.valid_pending(1, "sky-sample-v1"));
+    }
+    #[test]
+    fn stable_monitor_evidence_requires_resident_and_current_generation() {
+        let mut f = LiveFrames { follow: true, independent_scene: true, ..Default::default() };
+        f.confirmed(10);
+        f.begin_scene(3, 7, 100);
+        f.begin_scene(3, 7, 200);
+        assert_eq!(f.scene_floor.unwrap().2, 100);
+        f.begin_scene(4, 7, 300);
+        assert_eq!(f.scene_floor.unwrap().2, 300);
+        f.pending_generation = Some(4);
+        assert!(!f.stable_resident(4));
+        f.resident = true;
+        assert!(f.stable_resident(4) && !f.stable_resident(5));
+        f.reopened = true;
+        assert!(!f.stable_resident(4));
+        f.confirmed(400);
+        assert!(!f.stable_resident(4) && f.scene_floor.is_none());
     }
     #[test]
     fn cold_first_and_inter_request_frames_are_eligible() {

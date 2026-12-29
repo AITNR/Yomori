@@ -36,7 +36,12 @@ foreach ($filter in @(
     'stats::tests::', 'monitor::tests::', 'wts::tests::', 'desktop::tests::', 'gui_replay::tests::',
     'shot::tests::', 'session::tests::', 'runner::tests::log_pump_', 'runner::tests::process_poll_'
 )) {
-    if ($filter -eq 'window_input::automation::tests::') {
+    if ($filter -eq 'window_capture::shell_surface::') {
+        $suite = Test-AgentSuite $filter
+        foreach ($name in @('click_stack_and_first_activation_do_not_retarget', 'local_navigation_stays_in_its_own_shell', 'desktop_launch_options_and_same_item_only', 'shell_navigation_never_grants_chords_or_unverified_search')) {
+            if (-not ($suite -match "::$name \.\.\. ok")) { throw "Missing shell input test: $name" }
+        }
+    } elseif ($filter -eq 'window_input::automation::tests::') {
         $suite = Test-AgentSuite $filter
         foreach ($name in @('local_plan_preserves_axes_holds_and_release', 'local_control_requires_matching_source_and_progress')) {
             if (-not ($suite -match "::$name \.\.\. ok")) { throw "Missing local input test: $name" }

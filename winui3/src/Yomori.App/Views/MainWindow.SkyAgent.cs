@@ -13,6 +13,7 @@ public sealed partial class MainWindow
     private SkyChoice? _externalChoice;
     private string _externalText = "", _externalStrategy = "", _externalStop = "cancelled";
     private bool _listingSky, _pausedLocally;
+    private int _skyAccessEpoch;
     private readonly Microsoft.UI.Xaml.DispatcherTimer _skyRetention = new() { Interval = TimeSpan.FromSeconds(1) };
 
     private void ExpireAgentData()
@@ -24,7 +25,7 @@ public sealed partial class MainWindow
         if (_skyChoices.Count == 0 && _skyHistory.Count == 0 && !_listingSky) _skyRetention.Stop();
     }
     private CancellationTokenRegistration _skyShutdown;
-    private bool ExternalAllowed => VM.Config.Skydive is { ControlEnabled: true, ExternalEnabled: true } && !_exiting;
+    private bool ExternalAllowed => VM.Config.Skydive is { Enabled: true, ControlEnabled: true, ExternalEnabled: true } && !_exiting;
     private bool ExternalCurrent => _external == null || ExternalAllowed && _external.Fresh(Environment.TickCount64) &&
         _externalChoice is { } item && !item.Listener.IsCancellationRequested && ReferenceEquals(item.Config, VM.Config.Skydive) &&
         item.Window.Target.Current && (_driveTarget != null || !item.Window.ReferenceExpired);
@@ -54,6 +55,7 @@ public sealed partial class MainWindow
         if (request.Action == "targets")
         {
             if (!AgentIdle || _listingSky || _skyChoices.Count >= 96) return null;
+            var epoch = _skyAccessEpoch;
             var config = VM.Config.Skydive;
             var result = new List<object>();
             _listingSky = true;
@@ -66,7 +68,7 @@ public sealed partial class MainWindow
                 {
                     if (channel == null || VM.CodexTargetFor(channel.Id) is not { } target) continue;
                     var rows = await Task.Run(() => WindowGpuCapture.ListAsync(target, deadline.Token), deadline.Token);
-                    if (!AgentIdle || !ExternalAllowed || lifetime.IsCancellationRequested || !ReferenceEquals(config, VM.Config.Skydive) ||
+                    if (epoch != _skyAccessEpoch || !AgentIdle || !ExternalAllowed || lifetime.IsCancellationRequested || !ReferenceEquals(config, VM.Config.Skydive) ||
                         VM.CodexTargetFor(channel.Id) != target) return null;
                     foreach (var w in DriveTargets(rows, true))
                     {

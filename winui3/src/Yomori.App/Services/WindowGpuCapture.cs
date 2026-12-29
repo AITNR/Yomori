@@ -180,6 +180,12 @@ internal sealed partial class WindowGpuCapture : IDisposable
                 if (shell.Data != UnifiedInputSession.ShellCapability || shell.FrameSeq != 0 || shell.WindowBinding != null)
                     throw new CodexFailure("请更新通道代理并重新连接，以使用持续控制。", CodexIssue.InputRetired);
             }
+            if (localConsole && desktopControl)
+            {
+                var proof = await QueryAsync(t, new McpCallFrame { Op = "window_input_capabilities", Text = MonitorProof }, ct).ConfigureAwait(false);
+                if (proof.Data != MonitorProof || proof.FrameSeq != 0 || proof.WindowBinding != null || proof.DeliveryUncertain)
+                    throw new CodexFailure("请同步更新通道代理并重新连接，以核验整屏切换后的画面。", CodexIssue.InputRetired);
+            }
             string access = window.Scope switch
             {
                 SkyScope.Preview => "observe", SkyScope.Window => localConsole ? "sky-window-v2" : "sky-window-v1", SkyScope.SessionDesktop => desktopControl ? "sky-monitor-v3" : window.Monitor ? "sky-monitor-v1" : "sky-desktop-v1",
@@ -251,7 +257,8 @@ internal sealed partial class WindowGpuCapture : IDisposable
         if (Window.Controlled && reply.Data == SkyFramePolicy.Idle) return null;
         FrameReplyValidation.CheckCapture(reply, layout.Width, layout.Height, _last, Window.Controlled ? null : _binding, false);
         if (!LocalConsole) FrameReplyValidation.CheckAge(reply, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-        if (Window.Controlled) await ConfirmAsync(reply, video.Target, null, null, ct).ConfigureAwait(false);
+        if (Window.Controlled) await ConfirmAsync(reply, video.Target, null, null, ct,
+            LocalConsole && DesktopControl && !adaptive && !reopen && !Sampled).ConfigureAwait(false);
         video.WithVideoTexture(texture => { ct.ThrowIfCancellationRequested(); encode(texture, reply.CapturedAtMs); });
         ct.ThrowIfCancellationRequested();
         Window.Target.Verify();

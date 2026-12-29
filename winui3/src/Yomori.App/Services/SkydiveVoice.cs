@@ -56,6 +56,7 @@ internal sealed class SkyRunControl(string? deviceId)
     internal bool LocalConsole { get; init; }
     internal bool MediaReady { get; set; }
     internal bool WaitingForFrame { get; private set; }
+    internal bool WaitingAfterRelease { get; set; }
     internal bool StaticSharing { get; private set; }
     internal bool PreparingMic { get; private set; }
     private long _micRequested, _previousVideo;
@@ -186,7 +187,7 @@ internal sealed class SkyRunControl(string? deviceId)
     internal void FrameReady()
     {
         bool resume = WaitingForFrame;
-        WaitingForFrame = false;
+        WaitingAfterRelease = WaitingForFrame = false;
         MediaReady = Sharing = true;
         if (!resume) return;
         if (Connected && VoiceAllowed && !LocalConsole) Voice.SetReady();
@@ -300,7 +301,7 @@ internal sealed class SkyRunControl(string? deviceId)
         PreparingMic = StaticSharing = _needFrame = false;
         _previousVideo = 0;
         MicNotice = null;
-        WaitingForFrame = ClosingRound = MediaReady = Sharing = false;
+        WaitingAfterRelease = WaitingForFrame = ClosingRound = MediaReady = Sharing = false;
         DiscardQueued();
         if (_sending is { } id) InstructionStatus?.Invoke(id, "unknown");
         _sending = null;

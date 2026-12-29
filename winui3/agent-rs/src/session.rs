@@ -72,6 +72,10 @@ pub(crate) fn report_window_probe(stage: &'static str, code: u32) {
     with_window_request_log(|log, id| crate::gpu_direct_capture::trace_desktop_probe(log, id, stage, code, 0));
 }
 
+pub(crate) fn report_shell(stage: i32, reason: i64) {
+    with_window_request_log(|log, id| log.trace("agent_sky_shell", id, stage, reason, 0));
+}
+
 pub(crate) fn report_window_input_send(sent: u32, code: u32) {
     with_window_request_log(|log, id| log.trace("agent_window_send_input", id, sent as i32, i64::from(code), 0));
 }
@@ -518,6 +522,11 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                                     call.button=="sky-sample-v1" && !closed.load(Ordering::Acquire) && !abort_mcp.load(Ordering::Acquire)
                                         && state.epoch()==epoch && state.streaming_source(key) && state.can_reopen_capture()
                                 }
+                                None if call.button == "sky-monitor-proof-v1" => {
+                                    let state = owner.window_input.lock().unwrap();
+                                    !closed.load(Ordering::Acquire) && !abort_mcp.load(Ordering::Acquire) && state.epoch() == epoch
+                                        && windows.proof_source(&call).is_some_and(|key| state.streaming_source(key))
+                                }
                                 None => call.button!="sky-sample-v1",
                             };
                             let r=if valid { windows.confirm_gpu(&call,epoch,leased,owns) }
@@ -570,6 +579,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         }
                     }
                     "window_capabilities" => WindowFrames::capability(call.id),
+                    "window_input_capabilities" if call.text == "sky-monitor-proof-v1" => desktop::reply_data(call.id,"sky-monitor-proof-v1".into()),
                     "window_input_capabilities" if call.text == "sky-shell-v3" => desktop::reply_data(call.id,"sky-shell-v3".into()),
                     "window_input_capabilities" if call.text == "sky-shell-v2" => desktop::reply_data(call.id,"sky-shell-v2".into()),
                     "window_input_capabilities" if call.text == "sky-shell-v1" => desktop::reply_data(call.id, "sky-shell-v1".into()),
@@ -594,6 +604,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                             match state.prepare_automation(&mut windows,&call){
                                 Err(e)=>{
                                     let code=if eligible {state.rejected_before_job(&call.key,call.delta,&e)} else {None};
+                                    if eligible { report_shell(1, code.unwrap_or(10)); }
                                     owner.log.trace("agent_input_reject",&call.id,2,code.unwrap_or(10),request_started.elapsed().as_millis() as u64);
                                     if let Some(reason)=code {
                                         state.remember_zero(&call.key,call.delta,reason);
@@ -608,6 +619,8 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                                     let supervised = job.supervised();
                                     let shared=Arc::clone(&owner);let dead=Arc::clone(&closed);let replies=tx_mcp.clone();let id=call.id.clone();
                                     if thread::Builder::new().name("unified-input".into()).spawn(move ||{
+                                        let _request = WindowWgcRequest::enter(&id);
+                                        WINDOW_PROBE_LOG.with(|slot| { slot.get_or_init(|| Arc::clone(&shared.log)); });
                                         if supervised { shared.log.trace("agent_sky_job",&id,1,0,request_started.elapsed().as_millis() as u64); }
                                         let result=job.run(&shared.window_input,||dead.load(Ordering::Acquire)||shared.busy.load(Ordering::SeqCst));
                                         if supervised { shared.log.trace("agent_sky_job",&id,2,if result.is_ok(){1}else{0},request_started.elapsed().as_millis() as u64); }

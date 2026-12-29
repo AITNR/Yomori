@@ -1360,6 +1360,18 @@ def test_plan_header_and_flyout() -> None:
             'DriveSend" Grid.Column="3"' in header_xml and 'VerticalContentAlignment="Center"' in header_xml,
             "status must not replace the live draft or overlap the send button")
     choose_drive = method_code(drive, "AddSkydiveChoice")
+    toolbar = method_code(read_text(VIEWS / 'RdpSurfaceCell.Toolbar.cs'), 'OnToolbarMenuOpening')
+    require_in_order(toolbar, 'var access = VM.Config.Skydive', 'if (access.Enabled)', 'ReferenceEquals(access, VM.Config.Skydive)',
+                     'access.Enabled', 'CodexRequested?.Invoke', where='reject stale toolbar entries')
+    gate = read_text(VIEWS / 'SettingsPage.Skydive.cs')
+    settings_page = read_text(VIEWS / 'SettingsPage.xaml.cs')
+    require('!VM.Config.Skydive.Enabled' in choose_drive and '!VM.Config.Skydive.Enabled' in method_code(drive, 'StartDriveAsync') and
+            'SkyConfig.Enabled' in method_code(gate, 'EnterSkydive') and 'SkyConfig.Enabled' in method_code(gate, 'OnNavigatedTo') and
+            'SkyConfig.Enabled' in method_code(settings_page, 'ShowSection'), 'disabled Skydive must gate UI and deep links')
+    require_in_order(method_code(gate, 'OnSkydiveEnabledToggled'), 'RevokeSkydive()', 'TrySaveToggle(', 'SyncSkydiveNav()', where='revoke before save')
+    require_in_order(method_code(drive, 'RevokeSkydive'), '_skyChoices.Clear()', 'CancelHeaderDrive(', where='retire tickets before stop')
+    require_in_order(method_code(drive, 'CancelHeaderDrive'), '_driveControl?.Disconnect()', 'await DriveSession.StopAsync(cause)',
+                     'SetDriveHeader(false)', where='stop before restoring calendar')
     require_in_order(choose_drive, "CurrentChannelFlyout.Hide()", "generation != _channelFlyoutGeneration",
                      "SetDriveHeader(true)", where="Skydive switches in place")
     require(not any(s in drive for s in ("NavigateTo(", "StartTodayFromHeaderAsync", "VM.Start(", "_headerExecutionScope =")),

@@ -27,6 +27,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     internal bool ReleaseOnChange { get; private set; }
     internal bool AwaitingDestination { get; private set; }
     private long _switchUntil;
+    internal bool AwaitingReleasedFrame => SkySampleGate.Released(_reserved, _uncertain, _held, _floor) && _ticks <= _floor;
     internal bool ObserveOnly => slot.DesktopControl && _binding == "monitor-only" || localHeader && _binding == "window-only";
     private CodexFailure InputFailure(CodexIssue issue)
     {
@@ -140,9 +141,10 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         if (_targetSince == 0 || _binding != slot.ConfirmedBinding) _targetSince = _sentAt;
         _binding = slot.ConfirmedBinding;
         _width = width; _height = height;
-        if (slot.ConfirmedBinding is not ("desk3:change" or "desk3:wait" or "monitor-only" or "window-only") && SkySampleGate.Evidence(slot.Sampled, slot.VideoTicks, _floor))
+        if (SkySampleGate.PublishedEvidence(slot.ConfirmedBinding, localHeader && slot.DesktopControl && slot.StableObservation,
+            slot.Sampled, slot.VideoTicks, _floor))
             _ticks = slot.VideoTicks;
-        else if (!_crossing) return;
+        else if (!_crossing && !ReleaseOnChange) return;
         var pulse = _published;
         _published = new(TaskCreationOptions.RunContinuationsAsynchronously);
         pulse.TrySetResult();
@@ -153,7 +155,15 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         {
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
             if (!localHeader) limit.CancelAfter(TimeSpan.FromSeconds(3));
-            while (_ticks <= _floor) await _published.Task.WaitAsync(limit.Token);
+            while (_ticks <= _floor)
+            {
+                if (localHeader && ReleaseOnChange && _held != 0)
+                {
+                    await ReleaseAsync(ct); // wait instead for the final release QPC, not the earlier down
+                    return;
+                }
+                await _published.Task.WaitAsync(limit.Token);
+            }
             ct.ThrowIfCancellationRequested();
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)

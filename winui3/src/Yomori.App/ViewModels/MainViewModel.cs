@@ -5647,6 +5647,8 @@ public sealed partial class MainViewModel : ObservableObject
             EnqueueUi(() =>
             {
                 if (!ReferenceEquals(GetMstscaxSurface(channelId), surface)) return;
+                if (_mstscaxTargets.TryGetValue(channelId, out var target) && ReferenceEquals(surface, target.Connection) && RdpTargets.IsLocal(target.Host))
+                    _ = CodexSessions.RecheckAfterLogoffAsync();
                 AppendLog($"[mstscax] 通道「{channelId}」已收到远程登录完成事件。");
                 SurfaceRefreshRequested?.Invoke();
             }, channelId, "surface-login-completed");
@@ -7204,6 +7206,8 @@ public sealed partial class MainViewModel : ObservableObject
 
         Post(() =>
         {
+            if (ReferenceEquals(conn.Client, client) && RdpTargets.IsLocal(conn.LastHost))
+                _ = CodexSessions.RecheckAfterLogoffAsync();
             if (RdpStatusText.Contains("内嵌连接中", StringComparison.Ordinal))
             {
                 RdpStatusText = "内嵌画面已连接";

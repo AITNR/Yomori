@@ -11,6 +11,7 @@ public sealed class SkydiveConfig
 {
     public const string Subscription = "subscription";
     public const string Native = "native";
+    [JsonPropertyName("enabled")] public bool Enabled { get; set; }
     [JsonPropertyName("control_enabled")] public bool ControlEnabled { get; set; }
     [JsonPropertyName("external_enabled")] public bool ExternalEnabled { get; set; }
     [JsonPropertyName("voice_enabled")] public bool VoiceEnabled { get; set; }
@@ -27,7 +28,7 @@ public sealed class SkydiveConfig
 
     public SkydiveConfig Copy() => new()
     {
-        ControlEnabled = ControlEnabled, ExternalEnabled = ExternalEnabled,
+        Enabled = Enabled, ControlEnabled = ControlEnabled, ExternalEnabled = ExternalEnabled,
         VoiceEnabled = VoiceEnabled, MicrophoneId = MicrophoneId,
         RealtimeModel = RealtimeModel, ReasoningEffort = ReasoningEffort, DriveProfileId = DriveProfileId,
         PreferredMode = PreferredMode,

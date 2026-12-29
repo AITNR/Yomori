@@ -129,6 +129,7 @@ public sealed partial class SettingsPage : Page
     /// 位移会让 TransformToVisual 量到的坐标偏十几像素。</param>
     private void ShowSection(string key, bool resetScroll = true, bool animate = true)
     {
+        if (key is "skydive" or "skydrive") key = SkyConfig.Enabled ? "skydive" : "developer";
         if (Array.IndexOf(SectionKeys, key) < 0 || _unloaded)
         {
             return;
@@ -426,6 +427,7 @@ public sealed partial class SettingsPage : Page
 
         // 分类导航初始化完毕，此后 SelectionChanged 才算用户操作。
         // XAML 里第一项带 IsSelected="True"，构造期间那次回调要挡掉。
+        SyncSkydiveNav();
         _sectionsReady = true;
 
         if (!string.IsNullOrWhiteSpace(PendingInitialSection))
@@ -2075,6 +2077,7 @@ public sealed partial class SettingsPage : Page
         SyncClientModeSelection();
         SyncRenderBackendSelection();
         SyncDecodeBackendSelection();
+        SyncSkydiveNav();
         ShowSection(_currentSection, resetScroll: false, animate: false);
         if (_rdpAutoDetectDone)
         {

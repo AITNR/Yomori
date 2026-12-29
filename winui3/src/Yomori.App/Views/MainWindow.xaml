@@ -109,7 +109,7 @@
                                     BorderThickness="0"
                                     FontSize="12.5"
                                     FontWeight="Medium"
-                                    ToolTipService.ToolTip="切换今日安排或 Skydive，或查看实时画面"
+                                    ToolTipService.ToolTip="切换今日安排或查看实时画面"
                                     AutomationProperties.Name="指定日期：选择今日安排的执行模式">
                         <TextBlock x:Name="CurrentChannelLabel" Text="指定日期" TextTrimming="CharacterEllipsis" />
                         <DropDownButton.Flyout>

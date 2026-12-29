@@ -259,11 +259,14 @@ impl Registry {
 }
 impl BoundWindow {
     pub(super) fn identity(&self) -> Result<(), String> {
+        self.identity_for(false)
+    }
+    pub(super) fn identity_for(&self, verified_shell: bool) -> Result<(), String> {
         let w = &self.window;
         if !owner_matches(w.hwnd, w.pid, w.tid)
             || unsafe { IsWindowVisible(w.hwnd) } == 0
             || dwm_attr::<u32>(w.hwnd, 14)? != 0
-            || !activation::interactive(w, &mut crate::session::report_window_probe)
+            || !activation::interactive_for(w, verified_shell, &mut crate::session::report_window_probe)
             || process_start(w.pid, &self.exe, w.session, &mut vec![0; 32768])? != w.started_at
         {
             return Err("WINDOW_CHANGED_OR_UNAVAILABLE".into());

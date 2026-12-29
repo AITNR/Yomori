@@ -11,6 +11,7 @@ const DENY: &str = "INPUT_TARGET";
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetShellWindow() -> isize;
+    fn GetDoubleClickTime() -> u32;
     fn GetAsyncKeyState(vk: i32) -> i16;
     fn GetClassNameW(hwnd: isize, buf: *mut u16, len: i32) -> i32;
     fn GetWindow(hwnd: isize, cmd: u32) -> isize;
@@ -196,6 +197,7 @@ fn bounds(h: isize) -> Check<Rect> {
 }
 #[derive(Clone, PartialEq, Eq)]
 struct Surface {
+    local: bool,
     root: BoundWindow,
     kind: Kind,
 }
@@ -245,6 +247,7 @@ impl Surface {
             }
         };
         let result = Self {
+            local,
             root: BoundWindow {
                 window,
                 exe,
@@ -257,7 +260,10 @@ impl Surface {
     }
     fn verify(&self) -> Check<()> {
         let w = &self.root.window;
-        self.root.identity()?;
+        let shell = self.local && self.kind != Kind::App;
+        if shell && (classify_surface(&image(w.pid)?, &class(w.hwnd), &windows_dir().ok_or(DENY)?, true) != Some(self.kind)
+            || current_window_session().map_err(|_| DENY)? != w.session) { return Err(DENY.into()); }
+        self.root.identity_for(shell)?;
         if self.kind == Kind::App {
             self.root.verify_mode(true)?;
         } else if bounds(w.hwnd)? != w.frame || unsafe { IsIconic(w.hwnd) } != 0 {
@@ -269,6 +275,7 @@ impl Surface {
 #[derive(Clone, PartialEq, Eq)]
 enum Expect {
     Window(BoundWindow),
+    DesktopItem(String, Box<Expect>),
     Search,
     Dismiss,
     Start,
@@ -279,6 +286,7 @@ impl Expect {
     fn accepts(&self, s: &Surface) -> bool {
         match self {
             Self::Window(w) => w == &s.root,
+            Self::DesktopItem(..) => false, // identity only; never a legacy handoff
             Self::Start => s.kind == Kind::Start,
             Self::Search => s.kind == Kind::Search,
             Self::Dismiss => matches!(s.kind, Kind::Desktop | Kind::Taskbar | Kind::Start),
@@ -308,8 +316,32 @@ struct Flight {
     owner: String,
 }
 type Gate = Arc<Mutex<Option<Flight>>>;
+// Keep only transient geometry and owner identities, never titles or pixels.
+#[derive(Clone, PartialEq, Eq)]
+struct Layer { owner: CandidateWindow, rect: Rect }
+fn layers() -> Option<Vec<Layer>> {
+    let mut result = Vec::new();
+    for owner in enumerate_visible(false)? {
+        let mut rect = Rect::default();
+        if unsafe { GetWindowRect(owner.0, &mut rect) } == 0 { return None; }
+        // Keep unrelated opaque/cloaked roots in the comparison. Only the real
+        // receiver needs a successful DWM visibility check in Surface::verify.
+        if rect.left < rect.right && rect.top < rect.bottom {
+            result.push(Layer { owner, rect });
+        }
+    }
+    Some(result)
+}
+fn same_hit_stack(before: &[Layer], after: &[Layer], point: [i32; 2], hwnd: isize) -> bool {
+    before.iter().any(|w| w.owner.0 == hwnd && inside(w.rect, point)) &&
+        before.iter().filter(|w| inside(w.rect, point)).eq(after.iter().filter(|w| inside(w.rect, point)))
+}
+fn activated_desktop(kind: Kind, old: isize, target: isize, now: isize, generation: u64, current: u64) -> bool {
+    kind == Kind::Desktop && old != target && target != 0 && now == target && generation.checked_add(1) == Some(current)
+}
 #[derive(Clone)]
 pub(crate) struct Scene {
+    layers: Option<Vec<Layer>>,
     follow: bool,
     clock: Arc<AtomicU64>,
     surface: Surface,
@@ -339,11 +371,11 @@ impl Scene {
         serial: i32,
     ) -> Check<Navigation> {
         self.current()?;
-        let action = if self.follow && matches!(self.surface.kind,Kind::Start|Kind::Search) && cmd["type"]=="text" &&
-            cmd["text"].as_str().is_some_and(metadata::search_name) {Nav::Query}
-            else {nav_action(self.surface.kind, cmd).ok_or("INPUT_POLICY")?};
+        let action = if self.follow { live_action(self.surface.kind, cmd) }
+            else { nav_action(self.surface.kind, cmd) }.ok_or("INPUT_POLICY")?;
         let expected = match action {
             Nav::Start => Some(Expect::Start),
+            Nav::Search => Some(Expect::Search),
             Nav::Escape => Some(Expect::Dismiss),
             _ => None,
         };
@@ -378,6 +410,9 @@ impl Scene {
             });
         }
         Ok(())
+    }
+    pub(crate) fn system_tap(&self, cmd: &serde_json::Value) -> bool {
+        self.follow && matches!(live_action(self.surface.kind, cmd), Some(Nav::Start | Nav::Search))
     }
     pub(crate) fn application(&self) -> bool {
         self.surface.kind == Kind::App
@@ -469,6 +504,7 @@ impl Desk {
             .ok()
             .filter(|s| fg != 0 || s.kind == Kind::Desktop);
         self.candidate = surface.map(|surface| Scene {
+            layers: if self.follow { layers() } else { None },
             follow: self.follow,
             clock: selection::foreground_clock(),
             surface,
@@ -512,7 +548,7 @@ impl Desk {
             return Ok("monitor-only".into());
         };
         let mut same = self.confirmed.as_ref().is_some_and(|old| {
-            old.generation == gen && old.surface == new.surface && old.foreground == new.foreground
+            old.generation == gen && old.surface == new.surface && old.foreground == new.foreground && old.layers == new.layers
         });
         if let Some(f) = guard.as_ref() {
             // Escape can dismiss an inner panel without changing the top-level
@@ -577,6 +613,7 @@ pub(crate) struct Gesture {
     child: isize,
     click: bool,
     count: u32,
+    first_down: Option<Instant>,
     expected: Option<Expect>,
     owner: String,
     serial: i32,
@@ -598,6 +635,9 @@ impl Gesture {
         let _pixels = PhysicalPixels::enter()?;
         scene.current()?;
         let (h, child) = hit(point);
+        if scene.follow && click && !same_hit_stack(scene.layers.as_deref().ok_or(DENY)?, &layers().ok_or(DENY)?, point, h) {
+            return Err("INPUT_POSITION".into());
+        }
         let target = Surface::open(reg, h, scene.follow)?;
         let w = &target.root.window;
         if if scene.follow && target.kind == Kind::App {
@@ -620,6 +660,7 @@ impl Gesture {
             child,
             click,
             count,
+            first_down: None,
             expected,
             owner: owner.into(),
             serial,
@@ -636,6 +677,22 @@ impl Gesture {
     }
     pub(crate) fn point(&self) -> [i32; 2] {
         self.point
+    }
+    // Only the second half of this same desktop double-click can follow the
+    // focus activation. The input owner, display, point and item stay pinned.
+    pub(crate) fn desktop_activation(&mut self) -> Check<()> {
+        if self.first_down.is_none() || !matches!(self.expected, Some(Expect::DesktopItem(..))) { return Ok(()); }
+        let foreground = unsafe { GetForegroundWindow() };
+        let current = self.scene.clock.load(Ordering::Acquire);
+        if activated_desktop(self.target.kind, self.scene.foreground, self.target.root.window.hwnd,
+            foreground, self.scene.generation, current) {
+            self.target.verify()?;
+            if hit(self.point) != (foreground, self.child) || self.scene.cursor() != Some(self.point) { return Err(DENY.into()); }
+            self.scene.foreground = foreground;
+            self.scene.generation = current;
+            self.scene.surface = self.target.clone();
+        }
+        self.scene.current()
     }
     pub(crate) fn check(&self, at_point: bool) -> Check<()> {
         let _pixels = PhysicalPixels::enter()?;
@@ -662,10 +719,11 @@ impl Gesture {
             let expected = metadata::destination(
                 self.target.kind,
                 self.target.root.window.pid,
+                self.target.root.window.hwnd,
                 self.point,
                 self.count, self.scene.follow,
             )
-            .ok_or("INPUT_POLICY")?;
+            .ok_or_else(|| { crate::session::report_shell(5, 1); "INPUT_POLICY" })?;
             if !navigation && (expected == Some(Expect::Search) || self.target.kind == Kind::Search)
             {
                 return Err("INPUT_POLICY".into());
@@ -677,7 +735,14 @@ impl Gesture {
         }
         self.check(again)
     }
-    pub(crate) fn arm(&self) -> Check<()> {
+    pub(crate) fn arm(&mut self) -> Check<()> {
+        if self.scene.follow && self.target.kind == Kind::Desktop && self.count == 2 {
+            // check() has just required the identical physical cursor point, a
+            // stricter bound than the system double-click rectangle.
+            let limit = Duration::from_millis(unsafe { GetDoubleClickTime() } as u64);
+            if self.first_down.is_some_and(|t| t.elapsed() >= limit) { return Err("INPUT_BUDGET".into()); }
+            self.first_down = Some(Instant::now());
+        }
         if let Some(e) = &self.expected {
             self.scene.arm(&self.owner, self.serial, e)?;
         }
@@ -688,12 +753,48 @@ impl Gesture {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Nav {
     Start,
+    Search,
+    Letter,
     Escape,
     Arrow,
     Tab,
     Erase,
     Result,
     Query,
+}
+fn live_action(kind: Kind, cmd: &serde_json::Value) -> Option<Nav> {
+    let search = matches!(kind, Kind::Start | Kind::Search);
+    let list = matches!(kind, Kind::Desktop | Kind::Files);
+    if cmd["type"] == "text" {
+        let text = cmd["text"].as_str()?;
+        return (search && metadata::search_name(text) || list && text.chars().all(char::is_alphanumeric)
+            && !text.is_empty()).then_some(Nav::Query);
+    }
+    if cmd["type"] != "key" || cmd["ms"].as_u64()? == 0 { return None; }
+    let keys = cmd["keys"].as_array()?.as_slice();
+    if let [modifier, key] = keys {
+        return match (modifier.as_str()?, key.as_str()?) {
+            ("win", "s") => Some(Nav::Search),
+            ("shift", "tab") if kind != Kind::App => Some(Nav::Tab),
+            ("ctrl", "a" | "left" | "right" | "backspace" | "delete" | "z" | "y") if search => Some(Nav::Erase),
+            ("shift", "left" | "right" | "home" | "end") if search => Some(Nav::Erase),
+            _ => None,
+        };
+    }
+    let [key] = keys else { return None; };
+    let key = key.as_str()?;
+    if key == "win" { return Some(Nav::Start); }
+    if kind == Kind::App { return None; }
+    Some(match key {
+        "escape" => Nav::Escape,
+        "left" | "right" | "up" | "down" | "home" | "end" | "pageup" | "pagedown" => Nav::Arrow,
+        "tab" => Nav::Tab,
+        "backspace" | "delete" if search => Nav::Erase,
+        "enter" => Nav::Result,
+        "space" if search => Nav::Letter,
+        k if (list || search) && k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => Nav::Letter,
+        _ => return None,
+    })
 }
 fn nav_action(kind: Kind, cmd: &serde_json::Value) -> Option<Nav> {
     if cmd["type"] == "text" && kind == Kind::Search && metadata::local_query(cmd["text"].as_str()?)
@@ -740,7 +841,10 @@ impl Navigation {
     }
 
     pub(crate) fn opens_start(&self) -> bool {
-        self.action == Nav::Start
+        matches!(self.action, Nav::Start | Nav::Search)
+    }
+    pub(crate) fn opens_search(&self) -> bool {
+        self.action == Nav::Search
     }
     pub(crate) fn query(&self) -> bool {
         self.action == Nav::Query
@@ -750,10 +854,14 @@ impl Navigation {
     }
     pub(crate) fn inspect(&mut self) -> Check<()> {
         self.scene.current()?;
+        if self.opens_start() && self.scene.application() {
+            self.scene.target().accessible_focus(false).ok_or("INPUT_FOCUS")?;
+        }
         if !self.opens_start() {
             let (focus, expected) = metadata::focus(
                 self.scene.surface.kind,
                 self.scene.target().window.pid,
+                self.scene.target().window.hwnd,
                 self.action, self.scene.follow,
             )
             .ok_or("INPUT_FOCUS")?;
@@ -767,12 +875,12 @@ impl Navigation {
         }
         self.scene.generation_current()
     }
-    pub(crate) fn verify(&self) -> Check<()> {
+    pub(crate) fn verify(&self, modifiers: (bool, bool, bool)) -> Check<()> {
         self.scene.current()?;
         let empty_desktop = self.scene.follow && self.opens_start() && self.scene.foreground==0 &&
             self.scene.surface.kind==Kind::Desktop && self.scene.target().window.hwnd==unsafe{GetShellWindow()};
         if !empty_desktop && !self.scene.target().sky_focus_safe()
-            || !WindowFrames::modifiers_current((false, false, false))
+            || !WindowFrames::modifiers_current(modifiers)
             || (self.opens_start() && (1..=254).any(|vk| unsafe { GetAsyncKeyState(vk) < 0 }))
         {
             return Err("INPUT_MODIFIERS".into());
@@ -786,6 +894,39 @@ impl Navigation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn click_stack_and_first_activation_do_not_retarget() {
+        let layer = |h, x| Layer { owner: (h, 1, 2), rect: Rect { left:x, top:0, right:x+20, bottom:20 } };
+        let before = [layer(3, 0), layer(4, 0)];
+        assert!(same_hit_stack(&before, &before, [3, 3], 3));
+        assert!(!same_hit_stack(&before, &[layer(3, 30), layer(4, 0)], [3, 3], 4));
+        assert!(!same_hit_stack(&before, &[layer(4, 0), layer(3, 0)], [3, 3], 4));
+        assert!(activated_desktop(Kind::Desktop, 2, 3, 3, 4, 5));
+        assert!(!activated_desktop(Kind::Desktop, 2, 3, 4, 4, 5));
+        assert!(!activated_desktop(Kind::Desktop, 2, 3, 3, 4, 7));
+        assert!(!activated_desktop(Kind::App, 2, 3, 3, 4, 5));
+    }
+    #[test]
+    fn local_navigation_stays_in_its_own_shell() {
+        use serde_json::json;
+        let key = |keys: Vec<&str>| json!({"type":"key","keys":keys,"ms":300});
+        for kind in [Kind::Desktop, Kind::Taskbar, Kind::Start, Kind::Search, Kind::Files, Kind::App] {
+            assert_eq!(live_action(kind, &key(vec!["win", "s"])), Some(Nav::Search));
+            assert_eq!(live_action(kind, &key(vec!["win"])), Some(Nav::Start));
+            assert!(live_action(kind, &key(vec!["win", "r"])).is_none());
+            assert!(live_action(kind, &key(vec!["ctrl", "shift", "enter"])).is_none());
+            assert!(nav_action(kind, &key(vec!["win", "s"])).is_none());
+        }
+        for k in ["left", "home", "tab", "a", "enter"] {
+            assert!(live_action(Kind::Desktop, &key(vec![k])).is_some());
+        }
+        assert_eq!(live_action(Kind::Search, &key(vec!["ctrl", "a"])), Some(Nav::Erase));
+        let query = json!({"type":"text","text":"文档（副本） 1.2"});
+        assert_eq!(live_action(Kind::Start, &query), Some(Nav::Query));
+        assert_eq!(live_action(Kind::Search, &query), Some(Nav::Query));
+        assert!(live_action(Kind::Desktop, &query).is_none());
+        assert!(live_action(Kind::Start, &json!({"type":"text","text":"cmd /c"})).is_none());
+    }
     #[test]
     fn shell_navigation_never_grants_chords_or_unverified_search() {
         use serde_json::json;
@@ -826,6 +967,7 @@ mod tests {
     fn only_the_expected_surface_can_finish_a_handoff() {
         let w = BoundWindow::fixture();
         let mut s = Surface {
+            local: false,
             root: w.clone(),
             kind: Kind::Start,
         };

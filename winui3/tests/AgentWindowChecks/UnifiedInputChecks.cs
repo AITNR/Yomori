@@ -94,6 +94,8 @@ internal static class UnifiedInputChecks
         string binding = "desk3:" + new string('a', 32);
         Require(FrameReplyValidation.ScopeMatches(binding, true) && !FrameReplyValidation.ScopeMatches(binding, false));
         Require(!FrameReplyValidation.ScopeMatches(binding + "x", true) && !FrameReplyValidation.ScopeMatches("legacy", true));
+        Require(!FrameReplyValidation.DesktopBinding("desk3:observed") &&
+            !FrameReplyValidation.ScopeMatches("desk3:observed", true) && !FrameReplyValidation.ScopeMatches("desk3:observed", false));
         Require(FrameReplyValidation.DesktopWaiting("desk3:wait") && !FrameReplyValidation.DesktopBinding("desk3:wait"));
         Require(FrameReplyValidation.DesktopWaiting("desk3:change") && !FrameReplyValidation.DesktopBinding("monitor-only"));
         Require(FrameReplyValidation.PinnedBinding("window-only", true, false) &&

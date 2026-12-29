@@ -59,7 +59,7 @@
                         <TextBlock Text="连接" FontSize="13.5" VerticalAlignment="Center" />
                     </StackPanel>
                 </ListViewItem>
-                <ListViewItem Tag="skydive">
+                <ListViewItem Tag="skydive" x:Name="SkydiveNav" Visibility="Collapsed">
                     <StackPanel Orientation="Horizontal" Spacing="10">
                         <FontIcon Glyph="&#xE7F4;" FontSize="14" Opacity="0.8" />
                         <TextBlock Text="Skydive" FontSize="13.5" VerticalAlignment="Center" />
@@ -1119,6 +1119,17 @@
 
                 <!-- ==================== 分类 7：开发者 ==================== -->
                 <StackPanel x:Name="Section_developer" Tag="developer" Spacing="14" Width="740" Visibility="Collapsed">
+                    <Border Style="{StaticResource YomoriCardStyle}">
+                        <StackPanel Spacing="4">
+                            <Grid Style="{StaticResource YomoriSettingRowStyle}">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                <TextBlock Text="启用 Skydive（实验性）" VerticalAlignment="Center" Style="{StaticResource YomoriBodyStyle}" />
+                                <ToggleSwitch Grid.Column="1" MinWidth="0" OnContent="" OffContent="" AutomationProperties.Name="启用 Skydive（实验性）"
+                                              IsOn="{x:Bind VM.Config.Skydive.Enabled, Mode=OneWay}" Toggled="OnSkydiveEnabledToggled" />
+                            </Grid>
+                            <TextBlock Margin="16,0,16,12" TextWrapping="Wrap" Opacity="0.75" Text="打开后显示 Skydive 设置和操作入口。关闭将停止共享、麦克风和控制，不删除已保存的偏好。" />
+                        </StackPanel>
+                    </Border>
                     <Border Padding="0" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel>
                             <Grid Style="{StaticResource YomoriSettingRowStyle}">

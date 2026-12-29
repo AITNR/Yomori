@@ -737,7 +737,7 @@ impl InputState {
         }) { return Err("INPUT_POLICY".into()); }
         let keyboard = o.detailed() && keyboard_only(&rows);
         let screen_point = scene.as_ref().filter(|_| rows.len()==1 && matches!(rows[0]["type"].as_str(),Some("move"|"click")) && (o.held.0.is_empty() || o.local() && !o.dragging()));
-        let navigation=if let Some(s)=scene.as_ref().filter(|s| !s.application() && keyboard) {
+        let navigation=if let Some(s)=scene.as_ref().filter(|s| keyboard && (!s.application() || rows.len() == 1 && s.system_tap(&rows[0]))) {
             if !o.navigation() || rows.len()!=1 || !o.held.0.is_empty() {return Err("INPUT_POLICY".into());}
             Some(s.navigation(&rows[0],&o.id,o.serial)?)
         }else{None};
@@ -924,6 +924,7 @@ impl Job {
                 if let Some(g)=&mut gesture {g.inspect(false,self.shell_v2)?;}
                 for e in &row.events {
                     if let Some(g)=&mut gesture {
+                        if matches!(e, Event::Hit(_)) { g.desktop_activation()?; }
                         if matches!(e,Event::Down(Held::Button(_))) {g.inspect(true,self.shell_v2)?;}
                     }
                     if matches!(e,Event::Down(_)|Event::Text(_)) {
@@ -984,12 +985,12 @@ impl Job {
                                 continue;
                             }
                         }
-                        if !matches!(e,Event::Up(_)) {
+                        if gesture.is_none() && !matches!(e,Event::Up(_)) {
                             if let Some(s)=self.screen.as_ref(){s.generation_current()?;}
                         }
                         if let Some(n)=navigation.as_ref().filter(|_|!matches!(e,Event::Up(_))) {
                             if started.elapsed()>=self.budget || cancel(){return Err("INPUT_INTERRUPTED".into());}
-                            n.verify()?;
+                            n.verify(o.modifiers())?;
                         } else if let Some(g)=gesture.as_ref().filter(|_|!matches!(e,Event::Up(_))) {
                             g.check(!matches!(e,Event::Move(_)))?;
                             if !WindowFrames::modifiers_current(o.modifiers()) {return Err("INPUT_MODIFIERS".into());}
@@ -1021,7 +1022,7 @@ impl Job {
                             return Err("INPUT_INTERRUPTED".into());
                         }
                         if gesture.is_some() && matches!(e,Event::Hit(_)){break;}
-                        if let Some(g)=&gesture {
+                        if let Some(g)=&mut gesture {
                             if started.elapsed()>=self.budget {return Err("INPUT_BUDGET".into());}
                             if matches!(e,Event::Down(Held::Button(_))){g.arm()?;}
                         }
@@ -1029,8 +1030,9 @@ impl Job {
                         if !matches!(e, Event::Hit(_)) { attempted = true; in_api = true; }
                         if let Some(n)=&navigation {
                             if n.opens_start() {
-                                if let Err(failure)=desktop::shell_start_tap(){
-                                    if failure.sent==1 {o.held.0.push(Held::Key(0x5b,true));}
+                                if let Err(failure)=desktop::shell_start_tap(n.opens_search()) {
+                                    if failure.sent > 0 { o.held.0.push(Held::Key(0x5b,true)); }
+                                    if n.opens_search() && failure.sent == 2 { o.held.0.push(Held::Key(0x1f,false)); }
                                     return Err("INPUT_SEND".into());
                                 }
                                 in_api = false;
@@ -1064,6 +1066,13 @@ impl Job {
                 Ok(())
             })();
             if let Err(error) = executed {
+                if self.shell_v2 {
+                    crate::session::report_shell(if attempted { 3 } else { 2 }, match error.as_str() {
+                        "INPUT_POSITION" => 11, "INPUT_TARGET" => 12, "INPUT_POLICY" => 13,
+                        "WINDOW_CHANGED_OR_UNAVAILABLE" => 14, "INPUT_MODIFIERS" => 15,
+                        _ => i64::from(failure_code(&error)),
+                    });
+                }
                 let code=if self.budget==Duration::MAX && attempted && !in_api { 7 } else { failure_code(&error) };
                 failure = Some((code, attempted));
                 statuses.push("interrupted");
@@ -1079,7 +1088,10 @@ impl Job {
             .filter(|o| o.id == self.id && o.serial == self.serial && o.running)
             .ok_or("INPUT_RETIRED")?;
         if !o.sky() || failure.is_some() || cancel() || o.expired(Instant::now()) {
-            o.clear()?;
+            o.clear().map_err(|error| {
+                if self.shell_v2 { crate::session::report_shell(4, 1); }
+                error
+            })?;
         }
         o.running = false;
         o.point_job=false;

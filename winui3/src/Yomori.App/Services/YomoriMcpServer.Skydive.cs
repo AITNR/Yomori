@@ -23,7 +23,7 @@ public sealed partial class YomoriMcpServer
 
     private Task<object[]> DiscoverSkyToolsAsync(HttpListenerRequest http, CancellationToken acceptedBy) =>
         !SkyHeader(http) ? Task.FromResult(ToolDefinitions) : OnUiAsync<object[]>(() =>
-            SkyListenerCurrent(acceptedBy) && _vm.Config.Skydive is { ControlEnabled: true, ExternalEnabled: true }
+            SkyListenerCurrent(acceptedBy) && _vm.Config.Skydive is { Enabled: true, ControlEnabled: true, ExternalEnabled: true }
                 ? [.. ToolDefinitions, SkydiveTool] : ToolDefinitions);
 
     private async Task<object> SkyAgentAsync(JsonElement args, HttpListenerRequest http, CancellationToken acceptedBy)
@@ -34,7 +34,7 @@ public sealed partial class YomoriMcpServer
         try
         {
             var result = await OnUiAsync(() => SkyListenerCurrent(acceptedBy) &&
-                _vm.Config.Skydive is { ControlEnabled: true, ExternalEnabled: true } && App.MainWindow is { } window
+                _vm.Config.Skydive is { Enabled: true, ControlEnabled: true, ExternalEnabled: true } && App.MainWindow is { } window
                     ? window.SkyAgentAsync(request, acceptedBy) : Task.FromResult<object?>(null))
                 .Unwrap().ConfigureAwait(false);
             return result == null || !SkyListenerCurrent(acceptedBy) ? Err("SKY_UNAVAILABLE_OR_EXPIRED") : Ok(result);

@@ -68,6 +68,23 @@ internal static class SkydiveConfigChecks
             string path = Path.Combine(root.FullName, "config.json");
             var manager = new ConfigManager(path);
             CheckLegacyKeys(manager, path);
+            Check(!new AppConfig().Skydive.Enabled, "Fresh install exposed Skydive");
+            foreach (string section in new[] { "skydive", "skydrive" })
+            {
+                File.WriteAllText(path, JsonSerializer.Serialize(new Dictionary<string, object> {
+                    [section] = new { control_enabled = true, external_enabled = true, voice_enabled = true, microphone_id = "fixture" }
+                }));
+                var migrated = manager.LoadExisting();
+                Check(migrated.Skydive.Copy() is { Enabled: false, ControlEnabled: true, ExternalEnabled: true,
+                    VoiceEnabled: true, MicrophoneId: "fixture" }, "Old permissions must neither enable nor be lost");
+                migrated.Skydive.Enabled = true;
+                manager.Save(migrated);
+                Check(manager.LoadExisting().Skydive.Copy().Enabled && !migrated.DeveloperMode, "Explicit opt-in did not round-trip independently");
+                migrated.Skydive.Enabled = false;
+                manager.Save(migrated);
+                Check(manager.LoadExisting().Skydive is { Enabled: false, VoiceEnabled: true, ExternalEnabled: true }, "Disable cleared preferences");
+            }
+            Console.WriteLine("PASS Skydive developer gate: defaults, migration, copy and persistence");
             File.WriteAllText(path, "{\"update_channel\":\"beta\"}");
             var config = manager.LoadExisting();
             var sky = config.Skydive;
@@ -76,7 +93,7 @@ internal static class SkydiveConfigChecks
                 "Fresh and missing sections must default to subscription");
             Check(sky.RealtimeModel == "sd-fast" && sky.ReasoningEffort == "low" && sky.DriveProfile == null, "Unexpected live defaults");
             Check(!sky.VoiceEnabled && !new SkydiveConfig().VoiceEnabled && sky.MicrophoneId.Length == 0, "Voice must default off");
-            Check(!sky.ControlEnabled && !sky.ExternalEnabled, "Missing section enabled control");
+            Check(!sky.Enabled && !sky.ControlEnabled && !sky.ExternalEnabled, "Missing section enabled control");
             sky.ControlEnabled = true;
             sky.ExternalEnabled = true;
             sky.VoiceEnabled = true;
