@@ -59,6 +59,14 @@ enum Event {
     TypedRefusal,
     Finished,
 }
+fn passive(v: &Value) -> bool {
+    v["error"].is_null() && v["fatal"] != true && v["recoverable"] != false
+        && ["command", "commands", "updates", "actions", "safety", "tool_calls"].iter().all(|k| v.get(*k).is_none())
+}
+fn informational(v: &Value) -> bool {
+    passive(v)
+        && v["type"].as_str().is_some_and(|k| k.starts_with("telemetry.") || k.starts_with("rate_limits."))
+}
 fn classify(v: &Value, answer: &Value) -> Check<Event> {
     let id = answer["id"]
         .as_str()
@@ -471,7 +479,7 @@ impl Stream {
             } else {
                 // Validate with the shared parser. Defer rounding relative deltas
                 // until the host knows whether the application has locked the cursor.
-                let mut body = executor::normalize(&c.command, k);
+                let mut body = if self.interactive { crate::input_commands::interactive(&c.command, k) } else { executor::normalize(&c.command, k) };
                 if body["type"] == "move" {
                     for axis in ["x", "y"] {
                         if body[axis].get("relative").is_some() {
@@ -627,6 +635,11 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>, rejection: &mut Option<[u8; 4]>
                 let event = match live(&msg,&answer) {
                     Ok(Event::TypedRefusal) if interactive && stale_text() => continue,
                     Ok(event) => event,
+                    Err(56) if interactive && passive(&msg) => {
+                        emit(b'U', &at.to_le_bytes())?;
+                        continue;
+                    }
+                    Err(26) if interactive && informational(&msg) => continue,
                     Err(code) => {
                         snapshot(&mut flow)?;
                         if let Some(category) = runtime_notice(&msg, code, interactive) {
@@ -685,11 +698,12 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>, rejection: &mut Option<[u8; 4]>
                         if idr {flow.idrs=flow.idrs.saturating_add(1);}
                         emit(if idr {b'J'} else if requested {b'F'} else {b'f'},&[])?;
                     }
-                    (b'M',mut data) if voice && previous>0=>{
+                    (b'H',data) if interactive && data.as_slice()==[1] => {},
+                    (b'M',mut data) if voice && (interactive || previous>0)=>{
                         let mut receipt=[0u8;17];
                         receipt[..16].copy_from_slice(data.get(..16).ok_or(16u8)?);
                         let cancelled=data.last()==Some(&0);
-                        let packet=pcm.packet(&mut data,voice::now_ms().map_err(|_|16u8)?);data.fill(0);
+                        let packet=if interactive {pcm.accept(&mut data,None)} else {pcm.packet(&mut data,voice::now_ms().map_err(|_|16u8)?)};data.fill(0);
                         let reason=if let Some(mut samples)=packet.map_err(|_|16u8)? {
                             let code=if !rtc.audio_ready(){3}else if rtc.push_audio_pcm16_48k_mono(&samples){0}else{4};
                             samples.fill(0);code
@@ -720,6 +734,31 @@ pub async fn run(mut rx: mpsc::Receiver<Packet>, rejection: &mut Option<[u8; 4]>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interactive_terminal_and_notification_fences() {
+        let answer = json!({"id":"s"});
+        let incomplete = json!({"type":"computer.task.incomplete"});
+        assert_eq!(live(&incomplete,&answer),Err(56));
+        assert!(passive(&incomplete));
+        for kind in ["telemetry.new", "rate_limits.future"] {
+            let msg = json!({"type":kind});
+            assert!(informational(&msg));
+            for field in ["commands", "command", "updates", "actions", "safety", "error", "fatal"] {
+                let mut bad = msg.clone();
+                bad[field] = json!(true);
+                assert!(!informational(&bad));
+            }
+        }
+        assert!(!passive(&json!({"type":"computer.task.incomplete","recoverable":false})));
+        assert!(!passive(&json!({"type":"computer.task.incomplete","error":{"code":"fatal"}})));
+        for (kind,stage) in [("computer.safety.started",25), ("session.closed",29), ("computer.future",26)] {
+            let msg=json!({"type":kind});
+            assert!(!informational(&msg));
+            assert_eq!(live(&msg,&answer),Err(stage));
+        }
+        assert_eq!(live(&json!({"type":"telemetry.new","session_id":"other"}),&answer), Err(22));
+    }
+
     #[test]
     fn interactive_notice_keeps_stream_but_never_downgrades_closure() {
         let answer = json!({"id":"s"});

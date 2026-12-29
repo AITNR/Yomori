@@ -213,7 +213,7 @@ struct Encoder {
         if (!origin) origin = stamp;
         stage = Visibility;
         context->CopyResource(input.Get(), texture);
-        verify_visible(luma);
+        if (luma) verify_visible(luma); // probe/legacy only; black is valid video
         challenge(code);
         stage = Conversion;
         D3D11_TEXTURE2D_DESC d{};
@@ -277,24 +277,34 @@ struct Encoder {
 };
 }
 
-extern "C" __declspec(dllexport) HRESULT sky_encode_v3(Encoder** state, ID3D11Texture2D* texture, LONGLONG stamp,
+static HRESULT encode_frame(bool live, Encoder** state, ID3D11Texture2D* texture, LONGLONG stamp,
     BYTE* dst, DWORD capacity, DWORD* size, UINT* width, UINT* height, UINT code, BYTE* luma, UINT* stage) noexcept try {
     if (!stage) return E_POINTER;
     *stage = Arguments;
     if (!size || !width || !height) return E_POINTER;
     *size = *width = *height = 0;
-    if (!state || !texture || !dst || !luma || capacity < 5 || stamp <= 0) return E_INVALIDARG;
+    if (!state || !texture || !dst || (!live && !luma) || capacity < 5 || stamp <= 0) return E_INVALIDARG;
     if (!*state) {
         *stage = Device;
         auto encoder = std::make_unique<Encoder>();
         encoder->init(texture, *stage);
         *state = encoder.release();
     }
-    *size = (*state)->encode(texture, stamp, dst, capacity, code, luma, *stage);
+    *size = (*state)->encode(texture, stamp, dst, capacity, code, live ? nullptr : luma, *stage);
     *width = (*state)->width; *height = (*state)->height;
     *stage = 0;
     return S_OK;
 } catch (HRESULT hr) { return hr; } catch (...) { return E_FAIL; }
+
+extern "C" __declspec(dllexport) HRESULT sky_encode_v3(Encoder** state, ID3D11Texture2D* texture, LONGLONG stamp,
+    BYTE* dst, DWORD capacity, DWORD* size, UINT* width, UINT* height, UINT code, BYTE* luma, UINT* stage) noexcept {
+    return encode_frame(false, state, texture, stamp, dst, capacity, size, width, height, code, luma, stage);
+}
+// Same calling convention as v3. Live desktop sharing never draws a challenge or reads pixels back.
+extern "C" __declspec(dllexport) HRESULT sky_encode_live_v1(Encoder** state, ID3D11Texture2D* texture, LONGLONG stamp,
+    BYTE* dst, DWORD capacity, DWORD* size, UINT* width, UINT* height, UINT, BYTE*, UINT* stage) noexcept {
+    return encode_frame(true, state, texture, stamp, dst, capacity, size, width, height, 0, nullptr, stage);
+}
 
 extern "C" __declspec(dllexport) HRESULT sky_encode_v2(Encoder** state, ID3D11Texture2D* texture, LONGLONG stamp,
     BYTE* dst, DWORD capacity, DWORD* size, UINT* width, UINT* height, UINT code, BYTE* luma) noexcept {

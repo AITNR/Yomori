@@ -125,7 +125,16 @@ internal sealed class SkyRunControl(string? deviceId)
             MicMessage(cancelled ? "已取消开麦" : "已静音 · 仍在共享");
             return;
         }
-        if (!Connected || !VoiceAllowed || !MediaReady || ClosingRound || WaitingForFrame || Paused || Sending) return;
+        if (!Connected || !VoiceAllowed || Paused) return;
+        if (LocalConsole)
+        {
+            MicRequests++;
+            if (Voice.Enable() != 0) MicStarts++;
+            MicMessage(null);
+            BoostFrames();
+            return;
+        }
+        if (!MediaReady || ClosingRound || WaitingForFrame || Sending) return;
         _micRequested = now;
         MicRequests++;
         MicNotice = null;
@@ -135,11 +144,7 @@ internal sealed class SkyRunControl(string? deviceId)
     }
     internal void CheckMic(long now)
     {
-        if (LocalConsole && Voice.Enabled && now - _previousVideo > 350)
-        {
-            if (Voice.SuspendAudio()) { MicStalls++; Changed?.Invoke(); }
-            return;
-        }
+        if (LocalConsole) return;
         if (PreparingMic && now - _micRequested >= 2400 || !LocalConsole && Voice.Enabled && now - _previousVideo > 350)
         {
             PreparingMic = false;
@@ -170,11 +175,10 @@ internal sealed class SkyRunControl(string? deviceId)
     {
         if (WaitingForFrame) return;
         WaitingForFrame = true;
-        if (PreparingMic || Voice.Enabled) MicStalls++;
+        if (!LocalConsole && (PreparingMic || Voice.Enabled)) MicStalls++;
         PreparingMic = StaticSharing = _needFrame = false;
         MediaReady = false;
-        if (LocalConsole) Voice.SuspendAudio();
-        else Voice.Disconnect();
+        if (!LocalConsole) Voice.Disconnect();
         // Only an unsent start may survive a gap, never a correction or an in-flight write.
         if (!keepUnsent) DiscardQueued();
         Changed?.Invoke();
@@ -284,7 +288,7 @@ internal sealed class SkyRunControl(string? deviceId)
     {
         if (Paused || _connection?.IsCancellationRequested != false) throw new OperationCanceledException();
         Connected = true;
-        if (VoiceAllowed) Voice.SetReady();
+        if (VoiceAllowed) { Voice.Interactive = LocalConsole; Voice.SetReady(); }
         Changed?.Invoke();
     }
     internal void Disconnect()
@@ -322,7 +326,9 @@ internal sealed class SkyVoiceGate(Func<long>? clock = null)
     private long Now => clock?.Invoke() ?? Environment.TickCount64;
     private readonly object _sync = new();
     private readonly Queue<byte[]> _frames = new();
-    private long _epoch, _sequence, _discardThrough;
+    private long _epoch, _sequence, _discardThrough, _writtenThrough, _acknowledged;
+    internal bool Interactive { get; set; }
+    internal bool AudioDelivered { get { lock (_sync) return Enabled && _delivered > 0; } }
     private long _acceptedEpoch, _acceptedSince = long.MaxValue;
     private bool _suspended;
     private bool _ready, _enabled;
@@ -341,7 +347,7 @@ internal sealed class SkyVoiceGate(Func<long>? clock = null)
     internal int AudibleSegments { get; private set; }
     internal int[] Drops { get; } = new int[5];
     internal void VideoPublished() { lock (_sync) { _videoAt = Now; _suspended = false; } }
-    private bool FreshVideo => !_suspended && (_videoAt < 0 || Now - _videoAt is >= 0 and <= 350);
+    private bool FreshVideo => Interactive || !_suspended && (_videoAt < 0 || Now - _videoAt is >= 0 and <= 350);
     private void DiscardAudio()
     {
         _discardThrough = _sequence;
@@ -358,8 +364,8 @@ internal sealed class SkyVoiceGate(Func<long>? clock = null)
             return true;
         }
     }
-    internal bool NonSilentAudioSent { get { lock (_sync) return Enabled && FreshVideo && _audibleSince != long.MaxValue; } }
-    internal bool AfterVoice(long received) { lock (_sync) return NonSilentAudioSent && received > _audibleSince; }
+    internal bool NonSilentAudioSent { get { lock (_sync) return !Interactive && Enabled && FreshVideo && _audibleSince != long.MaxValue; } }
+    internal bool AfterVoice(long received) { lock (_sync) return (Interactive ? AudioDelivered : NonSilentAudioSent) && received > _audibleSince; }
     internal string Status
     {
         get
@@ -370,6 +376,7 @@ internal sealed class SkyVoiceGate(Func<long>? clock = null)
                 if (_suspended) return "等待画面 · 暂停送音";
                 if (_sequence == 0) return "启动录音";
                 if (_failed >= 5) return _lastDrop == 3 ? "音频未就绪" : "音频未送达";
+                if (Interactive) return AudioDelivered ? "音频发送中" : "正在采音";
                 if (NonSilentAudioSent) return "语音已发送";
                 return _delivered >= 25 ? "未检测到说话声" : "正在采音";
             }
@@ -402,6 +409,29 @@ internal sealed class SkyVoiceGate(Func<long>? clock = null)
             if (!Current(epoch) || !AfterVoice(received)) return;
             _acceptedEpoch = epoch;
             _acceptedSince = _audibleSince;
+        }
+    }
+    // Live audio does not serialize capture behind each ACK. The media pipe is
+    // ordered; correlate just the sequence, never retain audio waiting for ACK.
+    internal void Acknowledge(SkyAudioAck ack)
+    {
+        lock (_sync)
+        {
+            if (ack.Epoch < _epoch || ack.Epoch == _epoch && ack.Sequence <= _discardThrough) return;
+            if (!Interactive || ack.Epoch > _epoch || ack.Epoch == _epoch && ack.Sequence > _writtenThrough)
+                throw new InvalidDataException();
+            if (!Current(ack.Epoch) || ack.Sequence <= Math.Max(_acknowledged, _discardThrough)) return;
+            _acknowledged = ack.Sequence;
+            if (ack.Reason != 0)
+            {
+                Drops[ack.Reason]++;
+                _lastDrop = ack.Reason;
+                _failed++;
+                return;
+            }
+            Accepted++;
+            _failed = 0;
+            if (_delivered++ == 0) _audibleSince = Now;
         }
     }
     internal void MarkSent(byte[] frame)
@@ -449,7 +479,7 @@ internal sealed class SkyVoiceGate(Func<long>? clock = null)
             _discardThrough = 0;
             _suspended = false;
             ResetEvidence();
-            _sequence = 0;
+            _writtenThrough = _acknowledged = _sequence = 0;
             return ++_epoch;
         }
     }
@@ -502,7 +532,13 @@ internal sealed class SkyVoiceGate(Func<long>? clock = null)
             for (int i = 24; i < Size - 1; i += 2)
                 peak = Math.Max(peak, Math.Abs((int)BinaryPrimitives.ReadInt16LittleEndian(frame.AsSpan(i))));
             _level = Math.Min(100, peak * 100 / 32768);
-            if (_frames.Count == 4) Array.Clear(_frames.Dequeue());
+            // A stalled writer must not accumulate a recording. Discard the
+            // backlog as a unit rather than playing it into the next live turn.
+            if (Interactive && _frames.Count >= 50)
+            {
+                while (_frames.TryDequeue(out var old)) { Array.Clear(old); Drops[2]++; }
+            }
+            else if (!Interactive && _frames.Count == 4) Array.Clear(_frames.Dequeue());
             _frames.Enqueue(frame);
             return true;
         }
@@ -521,16 +557,21 @@ internal sealed class SkyVoiceGate(Func<long>? clock = null)
     }
     private bool Valid(byte[] frame) => frame.Length == Size && FreshVideo && Current(BinaryPrimitives.ReadInt64LittleEndian(frame)) &&
         BinaryPrimitives.ReadInt64LittleEndian(frame.AsSpan(8)) > _discardThrough &&
-        DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - BinaryPrimitives.ReadInt64LittleEndian(frame.AsSpan(16)) is >= 0 and <= 150;
+        (Interactive || DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - BinaryPrimitives.ReadInt64LittleEndian(frame.AsSpan(16)) is >= 0 and <= 150);
     internal bool CanQueue(byte[] frame) { lock (_sync) return Valid(frame); }
     // Serialize the final byte with mute/revoke; the large body is never written under this lock.
     internal void Commit(byte[] frame, Action<byte> write)
     {
-        lock (_sync) write(Valid(frame) ? (byte)1 : (byte)0);
+        lock (_sync)
+        {
+            bool valid = Valid(frame);
+            if (Interactive && valid) _writtenThrough = BinaryPrimitives.ReadInt64LittleEndian(frame.AsSpan(8));
+            write(valid ? (byte)1 : (byte)0);
+        }
     }
 }
 
-// Local-only correlation. Only one audio packet is outstanding. A late ACK for a
+// Local-only correlation. The legacy mode waits for each packet. A late ACK for a
 // muted/timed-out epoch never satisfies a later microphone request.
 internal readonly record struct SkyAudioAck(long Epoch, long Sequence, byte Reason)
 {

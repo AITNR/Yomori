@@ -152,10 +152,10 @@ internal sealed class CodexSessionCoordinator
     }
 
     internal async Task PreviewAsync(CodexWindow window, Action validate, Func<CodexFrame, CancellationToken, Task> show,
-        CancellationToken stop, bool desktopControl = false)
+        CancellationToken stop, bool desktopControl = false, bool localConsole = false)
     {
         validate();
-        if (desktopControl && (!HeaderOwns || !window.Monitor)) throw SkyReceipt.Invalid();
+        if (localConsole && (!HeaderOwns || !window.Controlled) || desktopControl && (!HeaderOwns || !window.Monitor)) throw SkyReceipt.Invalid();
         if (_grant != null) throw new CodexFailure("请先停止上一个窗口的预览。");
         var target = window.Target;
         var grant = CodexObservationGuard.TryObserve(MainViewModel.SharingTarget(target.Channel, target.User, true, target.Server), StopTrace)
@@ -166,7 +166,7 @@ internal sealed class CodexSessionCoordinator
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(stop, grant.Token);
         var ct = linked.Token;
         validate();
-        _slot = await Task.Run(() => WindowGpuCapture.OpenAsync(window, ct, desktopControl), ct);
+        _slot = await Task.Run(() => WindowGpuCapture.OpenAsync(window, ct, desktopControl, localConsole), ct);
         var preview = await CaptureAsync(validate, show, ct);
         if (window.Controlled)
         {

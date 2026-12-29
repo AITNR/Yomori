@@ -36,11 +36,13 @@ internal sealed partial class WindowGpuCapture : IDisposable
 {
     internal static readonly SemaphoreSlim Limit = new(8, 8);
     internal readonly CodexWindow Window;
+    internal bool LocalConsole { get; private init; }
     internal bool DesktopControl { get; private init; }
     private readonly DirectFrameSlot _slot;
     private readonly string _binding;
     internal string ControlSource => _binding;
-    internal string? ConfirmedBinding => _confirmed?.WindowBinding;
+    private string? _viewOnly;
+    internal string? ConfirmedBinding => _viewOnly ?? _confirmed?.WindowBinding;
     internal long VideoTicks => _last;
     private long _last;
     private long _lastReadStarted;
@@ -111,6 +113,15 @@ internal sealed partial class WindowGpuCapture : IDisposable
     }
 
     // A metadata query only. No WGC source, frame, input binding or cloud session is opened.
+    internal static async Task<CodexWindow> SelectLocalAsync(CodexWindow row, bool clear = false)
+    {
+        if (row.Scope != SkyScope.Window) return row;
+        var reply = await QueryAsync(row.Target, new McpCallFrame { Op = "sky_select_v1", Key = row.Reference,
+            Button = clear ? "clear" : "choose" }, CancellationToken.None).ConfigureAwait(false);
+        if (clear) return row;
+        if (!WindowActivation.Token(reply.Data) || reply.FrameSeq != 0 || reply.WindowBinding != null) throw SkyReceipt.Invalid();
+        return row with { Reference = reply.Data, ListedAt = Environment.TickCount64 };
+    }
     internal static async Task<bool> MonitorAvailableAsync(CodexTarget target, CancellationToken ct)
     {
         var reply = await QueryAsync(target, new McpCallFrame { Op = "window_input_capabilities", Text = "sky_monitor_v1" }, ct).ConfigureAwait(false);
@@ -139,7 +150,7 @@ internal sealed partial class WindowGpuCapture : IDisposable
         return rows;
     }
 
-    internal static async Task<WindowGpuCapture> OpenAsync(CodexWindow window, CancellationToken ct, bool desktopControl = false)
+    internal static async Task<WindowGpuCapture> OpenAsync(CodexWindow window, CancellationToken ct, bool desktopControl = false, bool localConsole = false)
     {
         if (desktopControl && !window.Monitor) throw SkyReceipt.Invalid();
         if (!window.Monitor && !WindowActivation.Token(window.Reference)) throw new CodexFailure("需要重新选择窗口。");
@@ -149,7 +160,7 @@ internal sealed partial class WindowGpuCapture : IDisposable
             var t = window.Target;
             var capability = await QueryAsync(t, new McpCallFrame { Op = "window_v2_capabilities" }, ct).ConfigureAwait(false);
             if (capability.Data != "window_v2") throw new CodexFailure("请更新通道代理并重连。");
-            if (!window.Monitor && window.ReferenceExpired) throw new CodexFailure("窗口列表已过期，请刷新后重新选窗。");
+            if (!localConsole && !window.Monitor && window.ReferenceExpired) throw new CodexFailure("窗口列表已过期，请刷新后重新选窗。");
             if (window.Controlled)
             {
                 if (!window.Foreground || window.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase))
@@ -163,21 +174,21 @@ internal sealed partial class WindowGpuCapture : IDisposable
                 if (frames.Data != SkyFramePolicy.Sample || frames.FrameSeq != 0 || frames.WindowBinding != null)
                     throw new CodexFailure("请更新配套通道代理并重新连接，以支持静态画面采集。", CodexIssue.CaptureSource);
             }
-            if (desktopControl)
+            if (localConsole || desktopControl)
             {
                 var shell = await QueryAsync(t, new McpCallFrame { Op = "window_input_capabilities", Text = UnifiedInputSession.ShellCapability }, ct).ConfigureAwait(false);
                 if (shell.Data != UnifiedInputSession.ShellCapability || shell.FrameSeq != 0 || shell.WindowBinding != null)
-                    throw new CodexFailure("请更新通道代理并重新连接，以使用整屏桌面控制。", CodexIssue.InputRetired);
+                    throw new CodexFailure("请更新通道代理并重新连接，以使用持续控制。", CodexIssue.InputRetired);
             }
             string access = window.Scope switch
             {
-                SkyScope.Preview => "observe", SkyScope.Window => "sky-window-v1", SkyScope.SessionDesktop => desktopControl ? "sky-monitor-v2" : window.Monitor ? "sky-monitor-v1" : "sky-desktop-v1",
+                SkyScope.Preview => "observe", SkyScope.Window => localConsole ? "sky-window-v2" : "sky-window-v1", SkyScope.SessionDesktop => desktopControl ? "sky-monitor-v3" : window.Monitor ? "sky-monitor-v1" : "sky-desktop-v1",
                 _ => throw SkyReceipt.Invalid()
             };
             var info = await QueryAsync(t, new McpCallFrame { Op = "gpu_v2_info", Button = access, ProcessExe = window.Exe,
                 Text = window.Reference, Key = t.Luid.ToString(CultureInfo.InvariantCulture) }, ct).ConfigureAwait(false);
             FrameReplyValidation.CheckProbe(info, t.Luid, true, 0, 0);
-            return new(window, info) { DesktopControl = desktopControl };
+            return new(window, info) { DesktopControl = desktopControl, LocalConsole = localConsole };
         }
         catch (Exception error)
         {
@@ -239,7 +250,7 @@ internal sealed partial class WindowGpuCapture : IDisposable
         if (Sampled && (!adaptive || reopen || !Window.Controlled)) throw SkyFramePolicy.Failure(CodexIssue.CaptureCopy);
         if (Window.Controlled && reply.Data == SkyFramePolicy.Idle) return null;
         FrameReplyValidation.CheckCapture(reply, layout.Width, layout.Height, _last, Window.Controlled ? null : _binding, false);
-        FrameReplyValidation.CheckAge(reply, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        if (!LocalConsole) FrameReplyValidation.CheckAge(reply, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         if (Window.Controlled) await ConfirmAsync(reply, video.Target, null, null, ct).ConfigureAwait(false);
         video.WithVideoTexture(texture => { ct.ThrowIfCancellationRequested(); encode(texture, reply.CapturedAtMs); });
         ct.ThrowIfCancellationRequested();
@@ -279,7 +290,7 @@ internal sealed partial class WindowGpuCapture : IDisposable
         FrameReplyValidation.CheckCapture(reply, layout.Width, layout.Height, _last, Window.Controlled ? null : _binding, false);
         FrameReplyValidation.CheckAge(reply, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         if (Window.Controlled) await ConfirmAsync(reply, _slot.Target, lease, after, ct).ConfigureAwait(false);
-        var frame = CheckedImage(layout, width => _slot.Deliver(reply.FrameSeq, width), reply.CapturedAtMs);
+        var frame = CheckedImage(layout, width => _slot.Deliver(reply.FrameSeq, width), reply.CapturedAtMs, LocalConsole);
         t.Verify();
         FrameReplyValidation.CheckAge(reply, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         ct.ThrowIfCancellationRequested();
@@ -288,7 +299,7 @@ internal sealed partial class WindowGpuCapture : IDisposable
         return frame;
     }
 
-    internal static CodexFrame CheckedImage(DirectFrameLayout layout, Func<int, string> encode, long capturedAt)
+    internal static CodexFrame CheckedImage(DirectFrameLayout layout, Func<int, string> encode, long capturedAt, bool live = false)
     {
         int maxWidth = Math.Min(1280, 1280 * layout.Width / layout.Height);
         if (maxWidth < 1) throw new CodexFailure("窗口比例异常。");
@@ -296,14 +307,17 @@ internal sealed partial class WindowGpuCapture : IDisposable
         string data = encode(maxWidth);
         using (var stream = new MemoryStream(Convert.FromBase64String(data)))
         using (var image = new Bitmap(stream))
-        using (var thumb = new Bitmap(image, 32, 32))
         {
+            if (image.Width != width || image.Height != height || height > 1280)
+                throw new CodexFailure("窗口画面尺寸异常，已停止。");
+            if (live) return new(data, width, height, layout.Width, layout.Height, capturedAt);
+            using var thumb = new Bitmap(image, 32, 32);
             bool visible = false;
             for (int y = 0; !visible && y < 32; y++)
                 for (int x = 0; x < 32; x++)
                     if (thumb.GetPixel(x, y).GetBrightness() > .03f) { visible = true; break; }
-            if (!visible || image.Width != width || image.Height != height || height > 1280)
-                throw new CodexFailure("窗口画面全黑或尺寸异常，已停止。");
+            if (!visible)
+                throw new CodexFailure("窗口画面全黑，已停止。");
         }
         return new(data, width, height, layout.Width, layout.Height, capturedAt);
     }

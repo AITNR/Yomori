@@ -586,11 +586,11 @@
                                     </ComboBox>
                                 </Grid>
                                 <ToggleSwitch x:Name="SkyControlEnabled" Header="允许选择普通窗口或整个副会话桌面" />
-                                <TextBlock Text="默认关闭。仅本机单独副会话；整屏可能包含通知。顶栏默认选择可用通道整屏，点开始即授权共享画面和受限操作。F8 急停。" TextWrapping="Wrap" FontSize="12" />
+                                <TextBlock Text="默认关闭。仅本机单独副会话；整屏可能包含通知、新打开的网页和弹窗。顶栏默认选择可用通道整屏，点开始即授权共享画面和受限操作。后台和收进托盘后仍共享。按 F8 或使用托盘、顶栏停止。" TextWrapping="Wrap" FontSize="12" />
                                 <ToggleSwitch x:Name="SkyExternalEnabled" Header="允许外部 Agent 通过 MCP 请求 Skydive" />
                                 <TextBlock Text="需先启用普通目标、本机 MCP 并配置请求头令牌。外部任务仍需本机确认，不开放麦克风。" TextWrapping="Wrap" FontSize="12" />
                                 <ToggleSwitch x:Name="SkyVoiceEnabled" Header="允许在 Skydive 运行中使用麦克风" />
-                                <TextBlock Text="默认关闭。打开后可选择录音设备。连接后默认静音。点开麦克风后持续发送声音，任务完成不会关麦。再点仅关麦，停止共享和操作请按 F8。未选择可用设备仍可发文字。不会保存录音；已发送的声音无法撤回。连接测试不开麦。" TextWrapping="Wrap" FontSize="12" />
+                                <TextBlock Text="默认关闭。打开后可选择录音设备。连接后默认静音。点开后持续发送声音，任务完成、切到后台、最小化、收进托盘或等待画面时仍会发送。再点仅关麦。按 F8 或使用托盘、顶栏停止 Skydive；后台热键冲突时请用菜单或顶栏。未选择可用设备仍可发文字。不会保存录音；已发送的声音无法撤回。连接测试不开麦。" TextWrapping="Wrap" FontSize="12" />
                                 <ComboBox x:Name="SkyMicrophone" Header="主控麦克风或声卡输入" PlaceholderText="请选择录音设备" HorizontalAlignment="Stretch" Visibility="Collapsed" />
                                 <Button x:Name="SkyRefreshInputs" Content="刷新录音设备" Visibility="Collapsed" />
                                 <TextBlock x:Name="SkyVoiceStatus" TextWrapping="Wrap" FontSize="12" AutomationProperties.LiveSetting="Polite" />

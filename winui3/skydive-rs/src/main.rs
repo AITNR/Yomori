@@ -25,7 +25,7 @@ fn read_packet(input: &mut impl Read) -> Result<Packet> {
     input.read_exact(&mut header).map_err(|_| ())?;
     let limit = match header[0] {
         b'P' => 32768,
-        b'Q' => 1,
+        b'Q' | b'H' => 1,
         b'M' => voice::PACKET_SIZE,
         b'A' => 262144,
         b'K' => 65536,

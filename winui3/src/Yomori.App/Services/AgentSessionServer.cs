@@ -863,7 +863,7 @@ public sealed partial class AgentSessionServer : IDisposable
                 // gate and reply registration until the read settles. Never deliver a revoked frame.
                 if (drainObservation)
                 {
-                    if (!(call.Op == "gpu_v2_png" || (call.Op == "gpu_v2_info" && call.Button is "observe" or "sky-window-v1" or "sky-desktop-v1" or "sky-monitor-v1" or "sky-monitor-v2") ||
+                    if (!(call.Op == "gpu_v2_png" || (call.Op == "gpu_v2_info" && call.Button is "observe" or "sky-window-v1" or "sky-desktop-v1" or "sky-monitor-v1" or "sky-monitor-v2" or "sky-monitor-v3" or "sky-window-v2") ||
                         (call.Op == "gpu_video_info" && call.Button == "observe" && call.Text.Length == 32 &&
                          !string.IsNullOrEmpty(call.ProcessExe) && call.WindowInput == null && call.AfterInputSequence == null && validateReply != null) ||
                         (call.Op == "sky_window_check_v1" && call.Button == "probe" && call.ProcessExe?.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase) == true)))

@@ -50,6 +50,7 @@ namespace Yomori
         private bool _driveStopping => false;
         private bool _exiting => false;
         private bool DriveConflict => false;
+        internal bool OtherWork { get; set; }
         private CodexWindow? _driveTarget;
         private SkyRunControl? _driveControl;
         internal MainWindow(AppConfig config) => VM = new(config);
@@ -213,6 +214,13 @@ namespace Yomori.Services
             async Task<string> Target() => (await Send(new { action = "targets" })).GetProperty("targets")[0].GetProperty("target").GetString()!;
             object Start(string target, string scope = "window") => new { action = "start", target, scope, strategy = "auto",
                 request = Guid.NewGuid().ToString("N"), channel = "fixture", text = sentinel };
+            window.OtherWork = true;
+            Check((await Send(status)).GetProperty("busy").GetBoolean(), "external inherited local parallelism");
+            window.OtherWork = false;
+            Check(Denied(await Send(new { channel_id = "fixture", target = new { scope = "desktop" },
+                request_id = Guid.NewGuid().ToString("N"), commands = new[] { new { type = "press", keys = new[] { "w" }, ms = 25000 } } }, direct: true))
+                && dispatches == 2, "MCP inherited local duration");
+            Console.WriteLine("PASS Skydive local isolation: external busy and MCP duration");
             var ticket = await Target();
             var start = Start(ticket);
             Check(Denied(await Send(start, other)) && Denied(await Send(Start(ticket, "desktop"))), "ticket caller or scope changed");

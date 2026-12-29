@@ -447,6 +447,12 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         probes.probe(&mut windows, &call, process_exe.as_deref().unwrap_or_default(), epoch, leased)
                             .unwrap_or_else(|e| desktop::fail_reply(&call.id, e))
                     }
+                    "sky_select_v1" if matches!(call.button.as_str(), "choose" | "clear") => {
+                        match windows.choose_sky_window(&call.key,call.button=="clear") {
+                            Ok(data) => desktop::reply_data(call.id,data),
+                            Err(_) => desktop::fail_reply(&call.id,"WINDOW_REF_INVALID"),
+                        }
+                    }
                     "window_v2_capabilities" => desktop::reply_data(call.id,"window_v2".into()),
                     "fullscreen_capabilities" => desktop::reply_data(call.id, "fullscreen_v1".into()),
                     "fullscreen_inspect" | "fullscreen_bind" => {
@@ -478,6 +484,9 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         match result {Ok(data)=>desktop::reply_data(call.id,data),Err(e)=>desktop::fail_reply(&call.id,e)}
                     }
                     "sky_close_v1" => {
+                        let mut state=owner.window_input.lock().unwrap();
+                        if state.live_window_ticket.as_deref()==Some(&call.key) { state.live_window_ticket=None; }
+                        drop(state);
                         windows.close_sky_capture(&call.key);
                         desktop::reply_data(call.id,"closed".into())
                     }
@@ -513,7 +522,14 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                             };
                             let r=if valid { windows.confirm_gpu(&call,epoch,leased,owns) }
                                 else { desktop::fail_reply(&call.id,"SKY_REVOKED") };
-                            if matches!(&r,Frame::McpReply{ok:true,..}){observed_epoch=Some(epoch)} r
+                            if matches!(&r,Frame::McpReply{ok:true,..}) {
+                                observed_epoch=Some(epoch);
+                                // A local preview on the original source is also required on resume.
+                                if let Some(src)=windows.input_gpu.as_ref().filter(|src|src.starts_with("win3:")) {
+                                    let mut state=owner.window_input.lock().unwrap();
+                                    if state.epoch()==epoch && !state.automation_busy() { state.live_window_ticket=Some(src.clone()); }
+                                }
+                            } r
                         }else{
                             let live = call.op=="gpu_v2_png" && matches!(call.button.as_str(),"sky-frame-v1"|"sky-reopen-v1"|"sky-sample-v1");
                             let reopen=live && call.button=="sky-reopen-v1";
@@ -530,7 +546,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                             let result=if zero {
                                 Ok(desktop::reply_data(call.id.clone(),format!("sky_unwritten_v1:{}",call.delta)))
                             } else { windows.gpu_v2(&call,process_exe.as_deref().unwrap_or_default(),epoch,leased,owns,timing.as_mut(),valid) };
-                            if call.op=="gpu_v2_info" && call.button=="sky-monitor-v2" && matches!(&result,Ok(Frame::McpReply{ok:true,..})) {
+                            if call.op=="gpu_v2_info" && matches!(call.button.as_str(),"sky-monitor-v2"|"sky-monitor-v3") && matches!(&result,Ok(Frame::McpReply{ok:true,..})) {
                                 let mut state=owner.window_input.lock().unwrap();
                                 if state.epoch()==epoch {state.offer_desktop(windows.desk_ticket());}
                             }
@@ -554,6 +570,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         }
                     }
                     "window_capabilities" => WindowFrames::capability(call.id),
+                    "window_input_capabilities" if call.text == "sky-shell-v3" => desktop::reply_data(call.id,"sky-shell-v3".into()),
                     "window_input_capabilities" if call.text == "sky-shell-v2" => desktop::reply_data(call.id,"sky-shell-v2".into()),
                     "window_input_capabilities" if call.text == "sky-shell-v1" => desktop::reply_data(call.id, "sky-shell-v1".into()),
                     "window_input_capabilities" if call.text == "sky-receipt-v1" => desktop::reply_data(call.id, "sky-receipt-v1".into()),
@@ -1166,8 +1183,9 @@ fn read_loop<R: std::io::Read>(
                 } else if matches!(op.as_str(),"input_pulse_v1"|"input_end_v1") {
                     let mut state=shared.window_input.lock().unwrap();
                     let result=if op=="input_end_v1"{state.stop_automation(Some(&key))}else{state.pulse_automation(&key)};
+                    let running=result.is_ok() && op=="input_pulse_v1" && delta>0 && state.live_step(&key,delta,button=="cut");
                     drop(state);
-                    let reply=match result{Ok(())=>desktop::reply_data(id,if op=="input_end_v1"{"released"}else{"renewed"}.into()),Err(_)=>desktop::fail_reply(&id,"INPUT_RETIRED")};
+                    let reply=match result{Ok(())=>desktop::reply_data(id,if op=="input_end_v1"{"released"}else if running {"working"}else{"renewed"}.into()),Err(_)=>desktop::fail_reply(&id,"INPUT_RETIRED")};
                     send_mcp_reply(tx,reply,&shared.log,"unified input control")?;
                 } else if op == "sky_abort_v2" && !button.is_empty() {
                     // An issued lease may currently be dragging. Do not queue behind its worker.

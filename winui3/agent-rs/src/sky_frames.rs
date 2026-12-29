@@ -35,6 +35,7 @@ pub(super) struct LiveFrames {
     // A screen may span an authorized foreground transition. Its separate
     // confirmation gate never grants input from a mixed-generation frame.
     pub(super) independent_scene: bool,
+    pub(super) follow: bool,
     confirmed: i64,
     idle: bool,
     reopened: bool,
@@ -108,7 +109,7 @@ impl LiveFrames {
         }
         self.stale = false;
         let generation = selection::foreground_generation();
-        if self.confirmed_generation.is_some_and(|n| n != generation) && reopen {
+        if !self.follow && self.confirmed_generation.is_some_and(|n| n != generation) && reopen {
             return Err("SKY_FOREGROUND_CHANGED".into());
         }
         let changed = changed || self.confirmed_generation.is_some_and(|n| n != generation);
@@ -307,6 +308,20 @@ mod tests {
         assert_eq!(live.data(300), "300");
         live.pending_generation = Some(selection::foreground_generation().wrapping_add(1));
         assert!(!live.valid_pending(1, ""));
+    }
+    #[test]
+    fn follow_keeps_video_but_not_input_across_foreground_changes() {
+        let mut live = LiveFrames { independent_scene: true, follow: true, ..Default::default() };
+        let clock = selection::foreground_clock();
+        live.pending_generation = Some(selection::foreground_generation());
+        clock.fetch_add(2, std::sync::atomic::Ordering::AcqRel);
+        assert!(live.valid_pending(1, ""));
+        live.confirmed(100);
+        assert!(!live.same_generation());
+        live.pending_generation = Some(selection::foreground_generation());
+        live.confirmed(101);
+        assert!(live.same_generation() && live.pending_generation.is_none());
+        assert!(!live.valid_pending(1, "sky-sample-v1"));
     }
     #[test]
     fn cold_first_and_inter_request_frames_are_eligible() {

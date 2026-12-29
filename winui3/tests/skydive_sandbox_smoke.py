@@ -46,6 +46,8 @@ def check(native, peer, voice, runtime=None, task=None, *, ordinary=False):
                 return
             if header[:1] != b'O' or not 1 <= length <= 262144: return
             request = json.loads(read_exact(parent_read, length))
+            # Local-only heartbeat, receipts and interactive grants must never reach signaling.
+            if any(k in request or k in request['session'] for k in ('interactive','audio_receipts','heartbeat','local_console')): return
             sdp = request['transport']['sdp'].lower()
             expected = json.loads(Path(__file__).with_name('skydive_bootstrap.json').read_bytes())
             expected['transport']['sdp'] = request['transport']['sdp']

@@ -86,7 +86,7 @@ def shared_frames(stack, adapter, reader):
     write_lock, read_lock = query(stack, target, MUTEX), query(stack, texture, MUTEX)
     desc.misc = desc.bind = 0
     sources = []
-    for gray in (48, 112, 192):
+    for gray in (48, 112, 192, 0):
         pixels = ct.create_string_buffer(bytes([gray, gray, gray, 255]) * (W * H))
         data = InitialData(ct.cast(pixels, PTR), 4 * W, 4 * W * H)
         src = output(stack, 'synthetic texture', writer, 5, [PTR, PTR], ct.byref(desc), ct.byref(data))
@@ -103,7 +103,7 @@ def shared_frames(stack, adapter, reader):
     return frame
 
 
-def decode_recovery(ffmpeg, packets):
+def decode_recovery(ffmpeg, packets, alternating=False):
     # Match the Annex-B subsets submitted to RTC; never read a real desktop.
     stream = []
     sets = b''
@@ -125,6 +125,10 @@ def decode_recovery(ffmpeg, packets):
     late = decode(1)
     if len(full) != 12 * 256 or len(late) < 8 * 256 or not full.endswith(late):
         raise RuntimeError('decoder failed to recover at the next independent frame')
+    if alternating:
+        levels = [sum(full[i:i+256]) / 256 for i in range(0, len(full), 256)]
+        if max(levels[::2]) + 30 >= min(levels[1::2]):
+            raise RuntimeError('decoded black and bright input order did not survive the live encoder')
     print(f'PASS Skydive midstream recovery: full={len(full)//256} late={len(late)//256} bytes={sum(map(len,stream))}')
 
 
@@ -137,6 +141,8 @@ def run(stack, args):
     encode = dll.sky_encode_v3
     encode.argtypes = common + [ct.POINTER(UINT)]
     encode.restype = HRESULT
+    legacy, live = encode, dll.sky_encode_live_v1
+    live.argtypes, live.restype = encode.argtypes, HRESULT
     dll.sky_release.argtypes = [PTR]
     dll.sky_release.restype = None
     request = dll.sky_request_keyframe_v1
@@ -167,11 +173,12 @@ def run(stack, args):
     frame = shared_frames(stack, *selected)
     for generation in range(2):
         try:
+            encode = live if generation else legacy
             packets = []
             for index in range(12 if args.recovery_decoder else 3):
                 stamp = 1000000 + (generation * 12 + index) * 125
                 force = (index > 0 and index % 4 == 0) if args.recovery_decoder else index == 2
-                with frame(index) as (texture, gray):
+                with frame((3 if index % 2 == 0 else 1) if generation else index % 3) as (texture, gray):
                     if force:
                         force_hr = request(state) & 0xffffffff
                     hr, stage, n, w, h = call(texture, stamp)
@@ -181,7 +188,7 @@ def run(stack, args):
                         return
                     if hr or stage or not state.value:
                         raise RuntimeError(f'encode failed: stage={stage} HRESULT=0x{hr:08X}')
-                    if (w, h) != (1280, 720) or not 5 <= n <= CAPACITY or set(luma) != {gray}:
+                    if (w, h) != (1280, 720) or not 5 <= n <= CAPACITY or (not generation and set(luma) != {gray}):
                         raise RuntimeError('wrong dimensions, output length or stale keyed texture')
                     packets.append(bytes(data[:n]))
                     units = {b[0] & 31 for b in re.split(rb'\x00\x00\x00?\x01', bytes(data[:n]))[1:] if b}
@@ -193,11 +200,12 @@ def run(stack, args):
                     if index == 2 and call(texture, stamp) != invalid:
                         raise RuntimeError('duplicate timestamp accepted')
             if args.recovery_decoder:
-                decode_recovery(args.recovery_decoder, packets)
+                decode_recovery(args.recovery_decoder, packets, alternating=bool(generation))
         finally:
             if state.value:
                 dll.sky_release(state)
                 state.value = None
+    print('PASS Skydive live GPU: black first frame and alternating black/bright')
     print('PASS Skydive hardware H.264: keyed SRV 0x08, two devices, IDR, stale rejection, rebuild')
 
 

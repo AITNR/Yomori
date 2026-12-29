@@ -32,6 +32,26 @@ public sealed class TrayIcon : IDisposable
     private const int CommandStartStop = 2;
     private const int CommandCloseBehavior = 3;
     private const int CommandExit = 4;
+    private const int CommandStopSkydive = 5, SkyHotkey = 0x534b;
+    private bool _skydive, _skyKey;
+    internal event EventHandler? StopSkydiveRequested;
+    internal bool SetSkydive(bool active)
+    {
+        if (_skydive == active || _hwnd == IntPtr.Zero) return _skyKey;
+        _skydive = active;
+        if (active)
+        {
+            _skyKey = TrayNative.RegisterHotKey(_hwnd, SkyHotkey, 0x4000, 0x77); // MOD_NOREPEAT, F8
+            if (!_skyKey) FailureLog.Write("sky.hotkey-busy", code: Marshal.GetLastPInvokeError(), localOnly: true);
+        }
+        else if (_skyKey)
+        {
+            if (!TrayNative.UnregisterHotKey(_hwnd, SkyHotkey))
+                FailureLog.Write("sky.hotkey-release", code: Marshal.GetLastPInvokeError(), localOnly: true);
+            _skyKey = false;
+        }
+        return _skyKey;
+    }
 
     /// <summary>活动实例表：防止 TrayIcon 被回收后窗口类里的函数指针变成野指针。</summary>
     private static readonly List<TrayIcon> s_live = new();
@@ -73,6 +93,7 @@ public sealed class TrayIcon : IDisposable
         set
         {
             var text = string.IsNullOrWhiteSpace(value) ? "Yomori" : value.Trim();
+            if (_tip == text) return;
             _tip = text.Length > 127 ? text[..127] : text;
             UpdateTip();
         }
@@ -172,6 +193,7 @@ public sealed class TrayIcon : IDisposable
             return;
         }
 
+        SetSkydive(false);
         _disposed = true;
 
         try
@@ -365,6 +387,9 @@ public sealed class TrayIcon : IDisposable
 
             switch (msg)
             {
+                case 0x0312 when _skydive && _skyKey && wParam.ToInt64() == SkyHotkey: // WM_HOTKEY
+                    StopSkydiveRequested?.Invoke(this, EventArgs.Empty);
+                    return IntPtr.Zero;
                 case TrayNative.TrayCallbackMessage:
                 {
                     // 未启用 NOTIFYICON_VERSION_4，lParam 低 16 位就是鼠标消息
@@ -432,6 +457,7 @@ public sealed class TrayIcon : IDisposable
         {
             AppendMenuItem(menu, CommandShow, "显示主界面", enabled: true);
             AppendSeparator(menu);
+            if (_skydive) AppendMenuItem(menu, CommandStopSkydive, _skyKey ? "停止 Skydive  F8" : "停止 Skydive（后台 F8 不可用）", enabled: true);
             AppendMenuItem(menu, CommandStartStop, _startStopLabel, enabled: true);
             AppendMenuItem(menu, CommandCloseBehavior, "关闭行为设置…", enabled: true);
             AppendSeparator(menu);
@@ -467,6 +493,9 @@ public sealed class TrayIcon : IDisposable
             {
                 case CommandShow:
                     ShowRequested?.Invoke(this, EventArgs.Empty);
+                    break;
+                case CommandStopSkydive when _skydive:
+                    StopSkydiveRequested?.Invoke(this, EventArgs.Empty);
                     break;
                 case CommandStartStop:
                     StartStopRequested?.Invoke(this, EventArgs.Empty);

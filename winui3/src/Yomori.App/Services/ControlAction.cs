@@ -7,7 +7,7 @@ internal sealed record SkyPointer(string Mode, int Left, int Top, int Right, int
     // Only monitor scenes report shell membership. Absence is not an application grant.
     internal bool? Shell { get; private init; }
 
-    internal static JsonObject ForInput(SkydiveCommands.Ready item, string mode, bool application, InputPolicy policy)
+    internal static JsonObject ForInput(SkydiveCommands.Ready item, string mode, bool application, InputPolicy policy, bool live = false)
     {
         var body = item.Body.DeepClone().AsObject();
         bool raw = item.Kind == "move_relative";
@@ -32,6 +32,12 @@ internal sealed record SkyPointer(string Mode, int Left, int Top, int Right, int
                 value = axis["relative"];
             }
             double n = Number(value);
+            if (live)
+            {
+                double scaled = Math.Round(n * gain / 100d);
+                if (!double.IsFinite(scaled) || scaled < -int.MaxValue || scaled > int.MaxValue) throw new SkyRefusal(SkyDeny.Position);
+                return (int)scaled;
+            }
             if (n is < -240 or > 240) throw new SkyRefusal(SkyDeny.Position);
             return Math.Clamp((int)Math.Round(n * gain / 100d), -240, 240);
         }

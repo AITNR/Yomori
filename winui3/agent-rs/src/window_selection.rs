@@ -117,6 +117,7 @@ pub(super) struct Registry {
     foreground_hook: isize,
     hook: isize,
     refs: HashMap<String, (Instant, BoundWindow)>,
+    selected: Option<(String, BoundWindow)>,
 }
 impl Drop for Registry {
     fn drop(&mut self) {
@@ -145,6 +146,15 @@ impl Registry {
         Life::new(hwnd, false)
     }
 
+    // Only the private local capture opcode can consume this choice. It never
+    // extends the lifetime of a reference in the public window list.
+    pub(super) fn local_window(&mut self, exe: &str, token: &str) -> Result<BoundWindow,String> {
+        self.prepare()?;
+        let (_, b) = self.selected.as_ref().filter(|(k,b)| k == token && b.exe.eq_ignore_ascii_case(exe))
+            .ok_or("WINDOW_REF_INVALID")?;
+        b.identity()?;
+        b.refreshed(false)
+    }
     pub(super) fn referenced(&mut self, key: &str) -> Result<BoundWindow,String> {
         self.prepare()?;
         let b = &self.refs.get(key).ok_or("INPUT_REF_EXPIRED")?.1;
@@ -312,6 +322,17 @@ impl WindowFrames {
         self.input_source.clear();
         self.input_gpu = None;
         Ok(json!({"binding":binding,"seq":seq,"x":cx,"y":cy}).to_string())
+    }
+    pub(crate) fn choose_sky_window(&mut self, key: &str, clear: bool) -> Result<String,String> {
+        if clear {
+            if self.selection.selected.as_ref().is_some_and(|(k,_)| k == key) { self.selection.selected = None; }
+            return Ok("cleared".into());
+        }
+        let _dpi = PhysicalPixels::enter()?;
+        let b = self.selection.referenced(key)?;
+        let token = secret::base64_encode(&secret::random_bytes(24));
+        self.selection.selected = Some((token.clone(), b));
+        Ok(token)
     }
     pub(crate) fn list_windows(&mut self, exe: &str) -> Result<String, String> {
         let _dpi = PhysicalPixels::enter()?;

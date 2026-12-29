@@ -96,6 +96,32 @@ internal static class CodexChannelChecks
         Check(!relative.Blocked && busy.Blocked && !ChannelControlCoordinator.Locked(a));
     }
 
+    private static void ParallelChannels()
+    {
+        var owner = new CodexObservationGuard.Target("alpha", "alice", 11, new object());
+        var other = new CodexObservationGuard.Target("beta", "bob", 12, new object());
+        using (var work = CodexObservationGuard.BeginWrite(other))
+        using (var live = CodexObservationGuard.TryObserve(owner) ?? throw new Exception("other task blocked sharing"))
+        {
+            Check(live.TryControl() && work.Allows(other.Id));
+            Check(CodexObservationGuard.TryObserve(other) == null);
+            Check(!CodexObservationGuard.StopAutomation(other) && !live.Token.IsCancellationRequested);
+        }
+        using (var live = CodexObservationGuard.TryObserve(owner) ?? throw new Exception("sharing not released"))
+        {
+            Check(live.TryControl());
+            foreach (var alias in new CodexObservationGuard.Target[] { owner, new("account", "ALICE"), new("wts", "", 11), new("agent", "", null, owner.Server) })
+            {
+                using var work = CodexObservationGuard.BeginWrite(alias, other);
+                Check(!work.Allows(alias.Id) && work.Allows(other.Id) && !live.Token.IsCancellationRequested);
+            }
+            ChannelControlCoordinator.ReplaceLocks([other]);
+            try { Check(!live.Token.IsCancellationRequested); }
+            finally { ChannelControlCoordinator.ReplaceLocks([]); }
+        }
+        Console.WriteLine("PASS Skydive parallel channels: both orders, aliases and independent stop");
+    }
+
     private static void ManualInputDuringDispatch()
     {
         var channel = new CodexObservationGuard.Target("running", "alice", 31);
@@ -136,6 +162,7 @@ internal static class CodexChannelChecks
         SharingConflicts();
         Ownership();
         ManualInputDuringDispatch();
+        ParallelChannels();
         var firstTarget = new CodexObservationGuard.Target("one", "first");
         var secondTarget = new CodexObservationGuard.Target("two", "second");
         using (var first = CodexObservationGuard.TryObserve(firstTarget) ?? throw new Exception("missing first lease"))

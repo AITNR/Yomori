@@ -43,7 +43,7 @@ public sealed partial class MainWindow
     }
 
     private bool AgentIdle => !_driveBusy && !_driveStopping && !DriveSession.Busy && !DriveSession.Blocked &&
-        !DriveSession.HeaderOwns && DriveSession.Preview == null && !DriveConflict && _external == null;
+        !DriveSession.HeaderOwns && DriveSession.Preview == null && !OtherWork && !DriveConflict && _external == null;
 
     internal async Task<object?> SkyAgentAsync(SkyAgentRequest request, CancellationToken lifetime)
     {

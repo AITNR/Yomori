@@ -6,6 +6,7 @@ use super::*;
 pub(super) struct Scope {
     pub(super) monitor: Option<(isize, u32, u32)>,
     dpi: u32,
+    local: bool,
 }
 
 #[repr(C)]
@@ -58,6 +59,9 @@ pub(super) fn allowed(exe: &str) -> bool {
 
 impl Scope {
     pub(super) fn open(target: &BoundWindow, desktop: bool) -> Result<Self, String> {
+        Self::checked(target, desktop, false)
+    }
+    pub(super) fn checked(target: &BoundWindow, desktop: bool, local: bool) -> Result<Self,String> {
         let _pixels = PhysicalPixels::enter()?;
         target.verify()?;
         let hwnd = target.window.hwnd;
@@ -65,7 +69,8 @@ impl Scope {
         if dpi == 0
             || !allowed(&target.exe)
             || target.life.is_none()
-            || unsafe { GetWindow(hwnd, 4) } != 0
+            || (!local && unsafe { GetWindow(hwnd, 4) } != 0)
+            || local && !shell_surface::ordinary_chain(hwnd)
             || !crate::gpu_direct_capture::interactive_desktop(|_, _| {})
             || !target.sky_focus_safe()
         {
@@ -73,7 +78,7 @@ impl Scope {
         }
         let r = target.window.client;
         let (w, h) = (r.right - r.left, r.bottom - r.top);
-        for (x, y) in [
+        if !local { for (x, y) in [
             (0, 0),
             (w - 1, 0),
             (0, h - 1),
@@ -81,7 +86,7 @@ impl Scope {
             (w / 2, h / 2),
         ] {
             target.click_position(x, y)?;
-        }
+        } }
         let monitor = if desktop {
             let (handle, width, height) = wgc_capture::query_primary_monitor_info()
                 .monitor
@@ -103,11 +108,24 @@ impl Scope {
         } else {
             None
         };
-        Ok(Self { monitor, dpi })
+        Ok(Self { monitor, dpi, local })
+    }
+
+    // A pinned WGC source stays on the original HWND even while it is not the input target.
+    pub(super) fn verify_capture(self, target: &BoundWindow) -> Result<(), String> {
+        if !self.local || self.monitor.is_some() { return self.verify(target); }
+        let _pixels = PhysicalPixels::enter()?;
+        target.verify_mode(true)?;
+        let hwnd = target.window.hwnd;
+        if unsafe { GetDpiForWindow(hwnd) } != self.dpi || !shell_surface::ordinary_chain(hwnd)
+            || !crate::gpu_direct_capture::interactive_desktop(|_, _| {}) {
+            return Err("SKY_LAYOUT_CHANGED".into());
+        }
+        Ok(())
     }
 
     pub(super) fn verify(self, target: &BoundWindow) -> Result<(), String> {
-        if Self::open(target, self.monitor.is_some())? != self {
+        if Self::checked(target, self.monitor.is_some(), self.local)? != self {
             return Err("SKY_LAYOUT_CHANGED".into());
         }
         Ok(())
@@ -197,7 +215,7 @@ impl WindowFrames {
                 .ok_or("SKY_SOURCE")?;
             if let Some(desk)=m.desk.as_ref(){
                 m.verify()?;
-                if recheck {
+                if recheck && !desk.follow {
                     m.verify_idle(&None,hwnd)?;
                     desk.idle()?;
                 }
@@ -219,7 +237,7 @@ impl WindowFrames {
                     && g.last_use.elapsed() < Duration::from_secs(35)
             })
             .ok_or("SKY_SOURCE")?;
-        g.scope.ok_or("SKY_SCOPE")?.verify(&g.target)?;
+        g.scope.ok_or("SKY_SCOPE")?.verify_capture(&g.target)?;
         if recheck {
             if g.pending.is_some() || g.source.as_ref().map(WindowSource::luid) != g.pinned {
                 return Err("SKY_SOURCE".into());
@@ -251,6 +269,19 @@ impl WindowFrames {
 
     // Return only geometry in the same coordinate system as the confirmed GPU source.
     // A cursor outside the foreground client is never a default click target.
+    pub(crate) fn pinned_pointer(&self, source: &str, target: &BoundWindow, drag: bool,
+        modifiers: (bool, bool, bool)) -> Result<String, String> {
+        let g = self.sources.iter().find(|g| g.token == source && g.live.follow && !g.observe
+            && g.pending.is_none() && g.target == *target).ok_or("SKY_SOURCE")?;
+        let scope = g.scope.ok_or("SKY_SCOPE")?;
+        scope.verify_capture(target)?;
+        let pointer = self.sky_pointer(target, drag, modifiers);
+        if !g.live.same_generation() || !target.sky_focus_safe() || target.verify().is_err() {
+            return Ok("window-only".into());
+        }
+        pointer
+    }
+
     pub(crate) fn sky_pointer(
         &self,
         target: &BoundWindow,
@@ -328,7 +359,8 @@ impl WindowFrames {
         let mut info=CursorInfo {size:std::mem::size_of::<CursorInfo>() as u32,..Default::default()};
         if !Self::modifiers_current(mods) || unsafe{GetCursorInfo(&mut info)}==0 {return Err("INPUT_MODIFIERS".into());}
         if info.flags==1 {return Ok("absolute");}
-        if scene.application() {return Ok(Self::automation_geometry(scene.target(),true,false,mods)?.0);}
+        if scene.application() && scene.follow() && info.flags == 0 { return Ok("relative"); }
+        if scene.application() {return Ok(Self::automation_geometry(scene.target(),true,false,mods,scene.follow())?.0);}
         Ok("unknown")
     }
     pub(crate) fn desk_pointer(&self,source:&str,binding:&str,seq:i64,mods:(bool,bool,bool))->Result<String,String>{
@@ -336,18 +368,38 @@ impl WindowFrames {
         // read-only scene query. Do not turn that frame into a new input mode.
         if self.input_gpu.as_deref()==Some(source) && self.sequence==seq {
             if let Some(m)=self.monitor_stream.as_ref().filter(|m|m.token==source && m.ready_for_input()) {
-                if m.desk.as_ref().is_some_and(|d|d.querying_previous(binding)) {
+                if m.desk.as_ref().is_some_and(|d|d.querying_previous(binding) || d.changed_since_confirm(binding)) {
                     m.verify()?;
+                    if source.starts_with("sky3:live:") {return Ok("monitor-only".into());}
                     let (_,w,h)=super::sky_monitor::display()?;
                     return Ok(serde_json::json!({"mode":"unknown","cursor":null,"client":[0,0,w,h]}).to_string());
                 }
             }
         }
-        let s=self.desk_scene(source,binding,Some(seq))?;
+        let s=match self.desk_scene(source,binding,Some(seq)) {
+            Ok(scene) => scene,
+            Err(_) if self.input_gpu.as_deref()==Some(source) && self.sequence==seq && source.starts_with("sky3:live:") => {
+                let m=self.monitor_stream.as_ref().filter(|m|m.token==source && m.ready_for_input()).ok_or("INPUT_SOURCE")?;
+                m.verify()?;
+                return Ok("monitor-only".into());
+            }
+            Err(e) => return Err(e),
+        };
         let (w,h)=s.size();
         let mode=Self::desktop_mode(&s,mods).unwrap_or("unknown");
+        if s.follow() && s.generation_current().is_err() {return Ok("monitor-only".into());}
         let cursor=if mode=="absolute" {s.cursor()} else {None};
         Ok(serde_json::json!({"mode":mode,"cursor":cursor,"client":[0,0,w,h],"shell":!s.application()}).to_string())
+    }
+
+    // Snapshot on the capture thread. The worker must never sample its own TLS clock.
+    pub(crate) fn pinned_clock(&self, source: &str) -> Result<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64), String> {
+        let clock = selection::foreground_clock();
+        let generation = selection::foreground_generation();
+        if !self.sources.iter().any(|g| g.token == source && g.live.follow && g.live.same_generation()) {
+            return Err("INPUT_TARGET".into());
+        }
+        Ok((clock, generation))
     }
 
     pub(crate) fn automation_target(
@@ -402,6 +454,10 @@ impl WindowFrames {
                 return Err("INPUT_STALE_FRAME".into());
             }
             "sky" if self.supervised_source() && self.input_gpu.as_deref() == Some(reference) => {
+                if reference.starts_with("win3:") && !self.sources.iter().any(|g|
+                    g.token == reference && g.live.follow && g.live.same_generation()) {
+                    return Err("INPUT_TARGET".into());
+                }
                 self.for_input(Some(binding), Some(self.sequence))?.clone()
             }
             _ => return Err("INPUT_SOURCE".into()),
@@ -413,13 +469,13 @@ impl WindowFrames {
     }
     // A typing cursor is allowed to disappear. Never infer a new target from it.
     pub(crate) fn verify_keyboard_target(
-        target: &BoundWindow, desktop: bool, modifiers: (bool, bool, bool),
+        target: &BoundWindow, desktop: bool, modifiers: (bool, bool, bool), local: bool,
     ) -> Result<(), String> {
-        Scope::open(target, desktop)?;
+        Scope::checked(target, desktop, local)?;
         if !Self::modifiers_current(modifiers) {
             return Err("INPUT_MODIFIERS".into());
         }
-        if !target.supervised_keyboard_focus() { return Err("INPUT_FOCUS".into()); }
+        if !(if local { target.live_keyboard_focus() } else { target.supervised_keyboard_focus() }) { return Err("INPUT_FOCUS".into()); }
         Ok(())
     }
 
@@ -428,9 +484,10 @@ impl WindowFrames {
         desktop: bool,
         dragging: bool,
         modifiers: (bool, bool, bool),
+        local: bool,
     ) -> Result<(&'static str, i32, i32, i32, i32), String> {
         let _dpi = PhysicalPixels::enter()?;
-        let scope = Scope::open(target, desktop)?;
+        let scope = Scope::checked(target, desktop, local)?;
         let (mode, x, y) = Self::check_mode(
             target,
             scope,
@@ -457,7 +514,7 @@ impl WindowFrames {
         };
         let mut clip = Rect::default();
         if unsafe { GetCursorInfo(&mut info) } == 0
-            || unsafe { GetClipCursor(&mut clip) } == 0
+            || !scope.local && unsafe { GetClipCursor(&mut clip) } == 0
             || info.flags > 1
             || !owned_modifiers(own_shift, own_ctrl, own_alt, |vk| {
                 (unsafe { GetAsyncKeyState(vk) }) < 0
@@ -466,6 +523,11 @@ impl WindowFrames {
             return Err("SKY_CURSOR_UNSAFE".into());
         }
         let r = target.window.client;
+        if scope.local {
+            target.sky_captured()?;
+            let (x,y) = if scope.monitor.is_some() { (r.left,r.top) } else { (0,0) };
+            return Ok((if info.flags == 1 { "absolute" } else { "relative" },x,y));
+        }
         let confined = clip.left >= r.left
             && clip.top >= r.top
             && clip.right <= r.right

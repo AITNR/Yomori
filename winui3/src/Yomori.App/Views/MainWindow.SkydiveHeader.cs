@@ -13,7 +13,7 @@ public sealed partial class MainWindow
     private int _driveGeneration, _pickerGeneration;
     private CodexWindow? _driveTarget, _selection;
     private SkydiveConfig? _driveConfig;
-    private bool _explicitTarget;
+    private bool _explicitTarget, _selectingWindow;
     private string? _driveResult;
     private string _driveText = "";
     private SkyRunControl? _driveControl;
@@ -43,8 +43,10 @@ public sealed partial class MainWindow
     private bool PersistentHeader => _headerDrive && _external == null && DriveSession.HeaderOwns &&
         _driveTarget?.Controlled == true && HeaderDriveGroup.Visibility == Visibility.Visible &&
         DriveStop.Visibility == Visibility.Visible && DriveStop.IsEnabled;
-    private bool DriveConflict => _exiting || _headerStarting || _legacyPageStarting || _stopPending ||
-        (_scriptSettingsTransitionActive && !PersistentHeader) || VM.IsRunning || VM.CanStop;
+    private bool OtherWork => _headerStarting || _legacyPageStarting || _stopPending || VM.IsRunning || VM.CanStop;
+    private bool LocalSharing => DriveSession.HeaderOwns && _external == null && _driveTarget?.Controlled == true;
+    private bool DriveConflict => _exiting || (_scriptSettingsTransitionActive && !PersistentHeader) ||
+        ((_external != null || _driveTarget is { Controlled: false }) && OtherWork);
 
     private void AddSkydiveChoice()
     {
@@ -69,6 +71,7 @@ public sealed partial class MainWindow
             SyncHeaderRunVisibility();
         };
         CurrentChannelFlyoutPanel.Children.Add(item);
+
     }
 
     private void SetDriveHeader(bool enabled)
@@ -88,6 +91,7 @@ public sealed partial class MainWindow
         {
             _driveWatch.Stop();
             CancelHeaderDrive("已退出 Skydive。");
+            if (_explicitTarget) _ = ForgetSelectionAsync(_selection);
             _selection = null;
             _driveResult = null;
             DriveCommand.Text = "";
@@ -278,6 +282,7 @@ public sealed partial class MainWindow
         bool paused = control?.Paused == true;
         bool live = control?.Connected == true;
         bool recording = live && control!.Voice.Enabled;
+        UpdateTrayState();
         DriveTargetLabel.Text = target?.Target.Name ?? "选目标";
         DriveScopeLabel.Text = target == null ? "" : target.Scope == SkyScope.SessionDesktop ? "· 整屏" : "· 窗口";
         string scope = target == null ? "无就绪的本机副会话，请检查连接和普通目标设置。" :
@@ -308,23 +313,22 @@ public sealed partial class MainWindow
         }
         bool error = _driveResult?.StartsWith("[SKY-", StringComparison.Ordinal) == true;
         DriveProgress.Visibility = waiting || error || _driveHint != null || _external != null || target == null || Environment.TickCount64 < _notSentUntil ? Visibility.Visible : Visibility.Collapsed;
-        DriveProgress.Text = _driveStopping ? "停止中" : paused ? "已暂停" : control?.WaitingForFrame == true ? "等待新帧" : control?.PreparingMic == true ? "开麦核验中" : recording ? control!.Voice.Status :
+        DriveProgress.Text = _driveStopping ? "停止中" : LocalSharing && !_skyHotkeyReady ? "后台 F8 不可用" : paused ? "已暂停" : control?.WaitingForFrame == true ? "等待新帧" : control?.PreparingMic == true ? "开麦核验中" : recording ? control!.Voice.Status :
             control?.ClosingRound == true ? "收尾中" : live && control!.HasInstruction ? "等待视频" : live && control!.Sending ? "发送中" :
             Environment.TickCount64 < _notSentUntil ? "未发送" : live && Environment.TickCount64 < _sentNoticeUntil ? "已发送" :
             live && control!.CurrentMicNotice is { } micNotice ? micNotice :
             live ? control!.LiveHint is { } hint ? (hint.StartsWith("AI · ", StringComparison.Ordinal) ? "共享 · AI 提示" : "共享 · 受限") : control.Progress ?? (control.StaticSharing ? "静态共享" : _driveHint ?? (target?.Monitor == true ? "整屏共享" : "共享中")) : running ? "连接中" : waiting ? "核验中" :
             _external != null ? "Agent 请求" : _driveHint ?? (error ? _driveResult!.Split(']')[0].TrimStart('[') : "未就绪");
-        ToolTipService.SetToolTip(DriveProgress, control?.WaitingForFrame == true ? "等待画面更新，已暂停操作和音频发送。" : control?.LiveHint is { } note ? note : recording ? $"开麦 · 音量 {control!.Voice.Level}% · {_driveText}" : _driveResult ?? _driveText);
+        ToolTipService.SetToolTip(DriveProgress, LocalSharing && !_skyHotkeyReady ? "后台 F8 不可用，请使用托盘或顶栏停止 Skydive。" : control?.WaitingForFrame == true ? "等待画面更新，暂停操作；已开启的麦克风继续发送。" : control?.LiveHint is { } note ? note : recording ? $"开麦 · 音量 {control!.Voice.Level}% · {_driveText}" : _driveResult ?? _driveText);
         DriveCommand.PlaceholderText = paused ? "暂停中，草稿保留" : live ? "输入问题或指令，回车发送" :
             waiting ? "正在连接，可编辑草稿" : target == null ? "请连接副会话" : "开始即共享并控制";
         DriveMic.IsEnabled = _external == null && live && control!.VoiceAllowed &&
-            (recording || control.PreparingMic || control.MediaReady && !control.ClosingRound && !control.Sending);
+            !paused;
         DriveMicIcon.Glyph = recording ? "\uE720" : "\uEC54";
         DriveMicIcon.Foreground = new SolidColorBrush(recording ? Microsoft.UI.Colors.OrangeRed : Microsoft.UI.Colors.Gray);
         string mic = control?.PreparingMic == true ? "取消开麦" : recording ? "关闭麦克风，已接受的任务仍可继续；停止请按 F8" :
             !VM.Config.Skydive.VoiceEnabled ? "请在设置 → Skydive 启用麦克风" : !live ? "开始共享后可开麦" :
-            !control!.VoiceAllowed ? "录音设备不可用，请在设置中重新选择" : !control.MediaReady ? "等待新画面后可开麦" :
-            control.Sending || control.ClosingRound ? "当前指令处理后可开麦" : "持续开麦并实时发送，再点关闭。任务完成不会关麦。";
+            !control!.VoiceAllowed ? "录音设备不可用，请在设置中重新选择" : "持续发送麦克风音频，切到后台或等待画面时仍会发送。再点关闭。";
         AutomationProperties.SetName(DriveMic, mic);
         ToolTipService.SetToolTip(DriveMic, mic);
         DrivePlayIcon.Glyph = running && !paused ? "\uE769" : "\uE768";
@@ -343,6 +347,7 @@ public sealed partial class MainWindow
         _driveControl?.Disconnect();
         _driveControl = null;
         _driveStopping = true;
+        UpdateTrayState();
         if (DriveTargetFlyout.IsOpen) DriveTargetFlyout.Hide();
         if (DriveSession.HeaderOwns)
         {
@@ -381,6 +386,12 @@ public sealed partial class MainWindow
         }
     }
 
+    private static async Task ForgetSelectionAsync(CodexWindow? old)
+    {
+        if (old?.Scope != SkyScope.Window || !old.Target.Current) return;
+        try { await WindowGpuCapture.SelectLocalAsync(old, clear: true); }
+        catch (Exception error) { FailureLog.Write("sky.selection-clear", code: error.HResult, localOnly: true); }
+    }
     private async Task ListDriveWindowsAsync()
     {
         if (_driveBusy || _driveStopping || _external != null) return;
@@ -393,10 +404,27 @@ public sealed partial class MainWindow
             var item = new Button { HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left,
                 IsEnabled = reason == null, Content = new TextBlock { Text = row.Target.Name + " · " + row.Label, TextWrapping = TextWrapping.Wrap } };
             if (reason != null) ToolTipService.SetToolTip(item, reason);
-            item.Click += (_, _) =>
+            item.Click += async (_, _) =>
             {
                 if (!Current() || VM.CodexTargetFor(row.Target.Channel) != row.Target) return;
-                _selection = row;
+                if (_selectingWindow) return;
+                _selectingWindow = true;
+                CodexWindow selected;
+                try { selected = await WindowGpuCapture.SelectLocalAsync(row); }
+                catch (Exception error)
+                {
+                    FailureLog.Write("sky.selection", code: error.HResult, localOnly: true);
+                    if (Current()) DriveMessage("窗口已变化或代理不支持当前选窗，请更新代理并重新选择。");
+                    return;
+                }
+                finally { _selectingWindow = false; }
+                if (!Current() || VM.CodexTargetFor(row.Target.Channel) != row.Target)
+                {
+                    _ = ForgetSelectionAsync(selected);
+                    return;
+                }
+                if (_explicitTarget) _ = ForgetSelectionAsync(_selection);
+                _selection = selected;
                 _explicitTarget = true;
                 _driveHint = _driveResult = null;
                 DriveTargetFlyout.Hide();
@@ -432,7 +460,7 @@ public sealed partial class MainWindow
 
     private async Task StartDriveAsync(CodexWindow window)
     {
-        if (!_headerDrive || _driveBusy || _driveStopping || DriveConflict || DriveSession.Busy || DriveSession.Blocked ||
+        if (_selectingWindow || !_headerDrive || _driveBusy || _driveStopping || DriveConflict || DriveSession.Busy || DriveSession.Blocked ||
             !ReferenceEquals(window, Chosen)) return;
         var external = _external;
         var config = VM.Config.Skydive;
@@ -440,10 +468,17 @@ public sealed partial class MainWindow
         string instruction = DriveCommand.Text.Trim();
         if (external != null && (!ExternalCurrent || DriveCommand.Text != _externalText)) { CancelHeaderDrive("外部授权已变化。", SkyStopReason.External); return; }
         if (VM.CodexTargetFor(window.Target.Channel) != window.Target || window.Controlled && !config.ControlEnabled ||
-            !window.Monitor && window.ReferenceExpired)
+            !console && !window.Monitor && window.ReferenceExpired)
         {
             _driveHint = "请重选目标";
             DriveMessage("目标已变化或引用过期，请重新选择。未切换其他通道。");
+            return;
+        }
+        if (!console && OtherWork) return;
+        if (console && !EnsureTray())
+        {
+            _driveHint = "托盘不可用";
+            DriveMessage("无法创建后台停止入口，未开始共享。");
             return;
         }
         if (!DriveSession.RefreshRecovery())
@@ -475,9 +510,11 @@ public sealed partial class MainWindow
         }
         void Report(string message) { if (Current()) DriveMessage(message); }
         Task Show(CodexFrame frame, CancellationToken token) { token.ThrowIfCancellationRequested(); Validate(); return Task.CompletedTask; }
-        DriveMessage("正在检查本轮目标与登录…");
         try
         {
+            DriveMessage("正在检查本轮目标与登录…");
+            if (console && !_skyHotkeyReady)
+                VM.Notifications.Add("Skydive", "后台 F8 不可用，请使用托盘菜单或顶栏停止 Skydive。", AppNotificationKinds.Info);
             await DriveSession.ExecuteAsync(async ct =>
             {
                 Validate();
@@ -492,7 +529,7 @@ public sealed partial class MainWindow
                 Validate();
                 var selected = await DriveDeviceAsync(config);
                 Validate();
-                await DriveSession.PreviewAsync(window, Validate, Show, ct, desktopControl: console && window.Monitor);
+                await DriveSession.PreviewAsync(window, Validate, Show, ct, desktopControl: console && window.Monitor, localConsole: console);
                 Validate();
                 if (!DriveSession.CanDrive) throw new CodexFailure(DriveSession.InputUncertain ? FreeRdpChannelInput.UncertainMessage :
                     "请确认目标在前台且使用同构建代理。", CodexIssue.Target);

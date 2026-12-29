@@ -16,6 +16,34 @@ impl Drop for Apartment {
         unsafe { CoUninitialize() }
     }
 }
+// Inspect only accessibility state and ancestry; never read Value, Name or document text.
+pub(super) fn accessible_focus(root:isize, focus:isize, pid:u32, receiver:u32, text:bool) -> Option<()> {
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
+        let _apartment=Apartment;
+        let ui:IUIAutomation2=CoCreateInstance(&CUIAutomation8,None,CLSCTX_INPROC_SERVER).ok()?;
+        ui.SetConnectionTimeout(180).ok()?;
+        ui.SetTransactionTimeout(120).ok()?;
+        let el=ui.GetFocusedElement().ok()?;
+        let process=el.CurrentProcessId().ok()? as u32;
+        if (process!=pid && process!=receiver) || !el.CurrentHasKeyboardFocus().ok()?.as_bool() ||
+            el.CurrentIsPassword().ok()?.as_bool() || !el.CurrentIsEnabled().ok()?.as_bool() || el.CurrentIsOffscreen().ok()?.as_bool() {return None;}
+        if text {
+            let value:IUIAutomationValuePattern=el.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
+            if value.CurrentIsReadOnly().ok()?.as_bool() {return None;}
+        }
+        let walker=ui.RawViewWalker().ok()?;
+        let mut node=el.clone();
+        for _ in 0..64 {
+            let hwnd=node.CurrentNativeWindowHandle().ok()?.0 as isize;
+            if hwnd==focus || hwnd==root {
+                return ui.CompareElements(&el,&ui.GetFocusedElement().ok()?).ok()?.as_bool().then_some(());
+            }
+            node=walker.GetParentElement(&node).ok()?;
+        }
+        None
+    }
+}
 fn normal_item(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 240
@@ -54,7 +82,7 @@ fn launch_id(raw: &str) -> Option<Expect> {
     }
     Some(Expect::Program(id.into()))
 }
-fn desktop_item(name: &str) -> Option<Expect> {
+fn desktop_item(name: &str, live: bool) -> Option<Expect> {
     if !normal_item(name) {
         return None;
     }
@@ -115,6 +143,9 @@ fn desktop_item(name: &str) -> Option<Expect> {
                 found = Some(Expect::Program("notepad".into()));
             } else if target == format!(r"{win}\explorer.exe") {
                 found = Some(Expect::Files);
+            } else if live && target.ends_with(".exe") && target.as_bytes().get(1)==Some(&b':') &&
+                !target.contains('%') && PathBuf::from(&target).is_file() && ordinary_app(target.rsplit('\\').next()?) {
+                found=Some(Expect::Program(target));
             } else {
                 return None;
             }
@@ -127,6 +158,22 @@ fn folder(t: &str) -> bool {
         t.trim().to_ascii_lowercase().as_str(),
         "file folder" | "folder" | "文件夹" | "資料夾"
     )
+}
+fn ordinary_app(id:&str) -> bool {
+    let lower=id.to_ascii_lowercase();
+    !["cmd", "powershell", "pwsh", "terminal", "wscript", "cscript", "mshta", "regedit", "taskmgr", "rundll32", "runas", "credential", "password", "powershell_ise", "admin", "securityhealth", "controlpanel", "shutdown", "logoff", "systemsettings", "命令提示符", "管理员", "终端", "运行命令", "注册表", "密码", "关机", "重启"]
+        .iter().any(|word|lower.contains(word)) && super::super::gpu::shell_app_allowed(&lower)
+}
+pub(super) fn search_name(text:&str) -> bool {
+    !text.trim().is_empty() && ordinary_app(text) && text.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '+' | '·'))
+}
+fn verified_app(id:&str) -> Option<Expect> {
+    let id=id.strip_prefix("AppListItem_").or_else(||id.strip_prefix("Appid: ")).unwrap_or(id);
+    let (family,app)=id.split_once('!')?;
+    let (_,publisher)=family.rsplit_once('_')?;
+    if publisher.len()!=13 || !publisher.bytes().all(|c|c.is_ascii_alphanumeric()) || app.is_empty() ||
+        !id.bytes().all(|c|c.is_ascii_alphanumeric() || matches!(c,b'.'|b'-'|b'_'|b'!')) || !ordinary_app(id) {return None;}
+    Some(Expect::Program(id.to_ascii_lowercase()))
 }
 pub(super) fn local_query(text: &str) -> bool {
     matches!(
@@ -182,6 +229,7 @@ pub(super) fn focus(
     kind: Kind,
     pid: u32,
     action: Nav,
+    live: bool,
 ) -> Option<((String, String), Option<Expect>)> {
     if !matches!(kind, Kind::Start | Kind::Search) {
         return None;
@@ -205,9 +253,9 @@ pub(super) fn focus(
         let id = el.CurrentAutomationId().ok()?.to_string();
         let class = el.CurrentClassName().ok()?.to_string();
         let ty = el.CurrentControlType().ok()?;
-        let edit = kind == Kind::Search && ty == UIA_EditControlTypeId && search_edit(&id, &class);
+        let edit = (kind == Kind::Search || live && kind == Kind::Start) && ty == UIA_EditControlTypeId && (live || search_edit(&id, &class));
         let result = if ty == UIA_ListItemControlTypeId || ty == UIA_ButtonControlTypeId {
-            result_id(&id, &class)
+            result_id(&id, &class).or_else(|| if live {verified_app(&id)} else {None})
         } else {
             None
         };
@@ -226,8 +274,9 @@ pub(super) fn destination(
     pid: u32,
     [x, y]: [i32; 2],
     count: u32,
+    live: bool,
 ) -> Option<Option<Expect>> {
-    if count == 0 || count > 2 {
+    if count == 0 || !live && count > 2 {
         return None;
     }
     unsafe {
@@ -267,6 +316,12 @@ pub(super) fn destination(
             {
                 return Some(Some(Expect::Search));
             }
+            if live && matches!(kind, Kind::Start | Kind::Search | Kind::Taskbar) {
+                if ty == UIA_EditControlTypeId && kind!=Kind::Taskbar {return Some(None);}
+                if ty == UIA_ButtonControlTypeId || ty == UIA_ListItemControlTypeId {
+                    if let Some(e)=verified_app(&id) {return Some(Some(e));}
+                }
+            }
             if ty == UIA_EditControlTypeId {
                 return None;
             }
@@ -300,7 +355,7 @@ pub(super) fn destination(
                     }
                 }
                 Kind::Desktop if item => {
-                    let e = desktop_item(&el.CurrentName().ok()?.to_string())?;
+                    let e = desktop_item(&el.CurrentName().ok()?.to_string(),live)?;
                     return Some((count == 2).then_some(e));
                 }
                 Kind::Files
@@ -316,6 +371,15 @@ pub(super) fn destination(
         }
     }
     None
+}
+#[test]
+fn local_search_rejects_command_and_privileged_targets() {
+    assert!(search_name("笔记工具 2") && search_name("Sample Editor"));
+    assert!(verified_app("AppListItem_Example.Reader_1234567890abc!App").is_some());
+    for denied in ["cmd", "管理员", "PowerShell", "shutdown", "runas", "a/b", "a:b", "x\ny"] {
+        assert!(!search_name(denied));
+    }
+    assert!(verified_app("Example.Reader_1234567890abc!Admin").is_none());
 }
 #[test]
 fn shell_metadata_rejects_commands_ambiguous_paths_and_power() {

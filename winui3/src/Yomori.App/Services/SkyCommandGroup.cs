@@ -66,13 +66,14 @@ internal sealed class SkyCommandGroup(long group, long seq, List<Ready> commands
         _until = now + 55;
         if (Finish) SkipRest();
     }
-    internal void Interrupt(int completed, long unixMs)
+    internal void Interrupt(int completed, long unixMs, bool end = true)
     {
         if (completed < 0 || completed >= commands.Count - _results.Count) throw SkydiveCommands.Invalid();
         for (int i = 0; i < completed; ++i) Add("succeeded", unixMs);
         Add("interrupted", 0);
         SkipRest();
-        Interrupted = Finish = true;
+        Interrupted = true;
+        Finish = end;
     }
 
     internal static bool NeedsPointer(Ready item) => Category(item.Kind) is >= 1 and <= 4 ||

@@ -63,11 +63,36 @@ impl BoundWindow {
         self.focus_properties().is_some_and(|(_, class, style)| keyboard_class(&class, style))
     }
     fn focus_properties(&self) -> Option<(isize, String, i32)> {
+        self.receiver_properties(false)
+    }
+    pub(crate) fn live_keyboard_focus(&self) -> bool {
+        self.receiver_properties(true).is_some_and(|(_,class,style)| keyboard_class(&class,style))
+    }
+    pub(crate) fn live_focus(&self) -> Option<isize> {
+        let (h,class,style)=self.receiver_properties(true)?;
+        keyboard_class(&class,style).then_some(h)
+    }
+    pub(crate) fn live_edit(&self) -> Option<isize> {
+        let (h,class,style)=self.receiver_properties(true)?;
+        (!edit_class(&class,true) || writable_class(&class,style,true)).then_some(h)
+    }
+    // UIA calls are made by the input worker before taking the ownership mutex.
+    pub(crate) fn accessible_focus(&self, text: bool) -> Option<isize> {
+        let (h,class,style)=self.receiver_properties(true)?;
+        if !keyboard_class(&class,style) {return None;}
+        if edit_class(&class,true) {return (!text || writable_class(&class,style,true)).then_some(h);}
+        let web = class.starts_with("Chrome_") || class.starts_with("Mozilla") || class.contains("WebView") ||
+            window_owner(h).ok()?.0!=self.window.pid;
+        if !text && !web {return Some(h);}
+        shell_surface::accessible_focus(self.window.hwnd,h,self.window.pid,window_owner(h).ok()?.0,text).then_some(h)
+    }
+    fn receiver_properties(&self, local: bool) -> Option<(isize,String,i32)> {
         let mut info = GuiThreadInfo { size: std::mem::size_of::<GuiThreadInfo>() as u32, ..Default::default() };
         let mut name=[0u16;64];
         unsafe {
             if GetGUIThreadInfo(self.window.tid,&mut info)==0 || info.focus==0 || GetAncestor(info.focus,2)!=self.window.hwnd
-                || window_owner(info.focus).ok()?.0!=self.window.pid { return None; }
+                || if local { !shell_surface::receiver(self.window.hwnd, info.focus) }
+                    else { window_owner(info.focus).ok()?.0!=self.window.pid } { return None; }
             let len=GetClassNameW(info.focus,name.as_mut_ptr(),64);
             let style=GetWindowLongW(info.focus,-16);
             if len <= 0 || len as usize >= name.len() { return None; }

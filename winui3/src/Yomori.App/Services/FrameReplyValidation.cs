@@ -63,6 +63,9 @@ internal static class FrameReplyValidation
     internal static bool ScopeMatches(string? binding, bool desktop) => desktop
         ? binding == "monitor-only" || DesktopWaiting(binding) || DesktopBinding(binding)
         : binding?.StartsWith("desk3:", StringComparison.Ordinal) != true;
+    internal static bool PinnedBinding(string? binding, bool pinned, bool leased) => binding == "window-only"
+        ? pinned && !leased
+        : !pinned || binding is { Length: 32 } && binding.All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '/');
     internal static bool SupervisedFrame(McpReplyFrame? previous, McpReplyFrame next, bool monitor, bool leased)
     {
         if (next.FrameSeq <= (previous?.FrameSeq ?? 0) || string.IsNullOrEmpty(next.WindowBinding)) return false;

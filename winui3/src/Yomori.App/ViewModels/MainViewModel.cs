@@ -3508,6 +3508,13 @@ public sealed partial class MainViewModel : ObservableObject
         try
         {
             var clock = Stopwatch.StartNew();
+            bool sharing = false;
+            await RunOnUiThreadAsync(() => { sharing = CodexSessions.HeaderOwns; });
+            if (sharing)
+            {
+                await RunOnUiThreadAsync(() => AppendLog("Skydive 仍在共享，已跳过本轮自动关机。"));
+                return;
+            }
             var result = await ShutdownService.ScheduleAsync(delay);
             if (!result.Ok)
             {
@@ -9747,7 +9754,7 @@ public sealed partial class MainViewModel : ObservableObject
         if (!batch.TryFinalize()) return;
 
         _runEndedAt = DateTimeOffset.Now;
-        var mayExit = Config.AutoExitAfterDone && !_runStoppedOrError;
+        var mayExit = Config.AutoExitAfterDone && !_runStoppedOrError && !CodexSessions.HeaderOwns;
         RunCompletionStep("run.stop-polling", batch.Id, StopRdpPolling);
         RunCompletionStep("run.finalize-summary", batch.Id, () => FinalizeRunSummary(batch));
         RunCompletionStep("run.clear-rdp-busy", batch.Id, () => IsRdpBusy = false);
@@ -9769,7 +9776,7 @@ public sealed partial class MainViewModel : ObservableObject
                 {
                     if (!ReferenceEquals(_runExitTimer, timer)) return;
                     _runExitTimer = null;
-                    if (!ReferenceEquals(batch, _runBatch) || IsRunning) return;
+                    if (!ReferenceEquals(batch, _runBatch) || IsRunning || CodexSessions.HeaderOwns) return;
                     RunCompletionStep("run.auto-exit", batch.Id, () => App.MainWindow?.RequestExit());
                 };
                 timer.Start();

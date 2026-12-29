@@ -114,7 +114,7 @@ internal static class SkydiveLive
         try
         {
             var launch = Export<Launch>("sky_launch");
-            var encode = Export<Encode>("sky_encode_v3");
+            var encode = Export<Encode>(drive?.Control.LocalConsole == true ? "sky_encode_live_v1" : "sky_encode_v3");
             var forceKeyframe = Export<RequestKeyframe>("sky_request_keyframe_v1");
             var release = Export<Release>("sky_release");
             check();
@@ -193,6 +193,7 @@ internal static class SkydiveLive
                     if (kind switch { 'O' => n is < 1 or > 262144, 'D' => n is < 1 or > 65536, 'E' => n is not (1 or 5),
                         'W' => !console || n != 9,
                         'T' => !metrics || n != SkyFlow.Bytes,
+                        'U' => !console || n != 8,
                         'i' or 'X' or 'Z' => !metrics || n != 8,
                         'N' => n != (console ? 8 : 0),
                         'R' or 'B' or 'F' or 'f' or 'J' or 'q' => n != 0,
@@ -238,7 +239,7 @@ internal static class SkydiveLive
                     {
                         var original = drive.Capture.ConfirmedBinding;
                         await drive.Observe(token);
-                        if (drive.Capture.ForegroundChanged || drive.Capture.ConfirmedBinding != original)
+                        if (!drive.Capture.LocalConsole && (drive.Capture.ForegroundChanged || drive.Capture.ConfirmedBinding != original))
                             throw SkyFramePolicy.Failure(CodexIssue.BeforeSignal);
                         await drive.Capture.VerifyIdleAsync(token);
                     }
@@ -353,7 +354,7 @@ internal static class SkydiveLive
                                 Volatile.Write(ref replacedThrough, through);
                                 continue;
                             }
-                            if (message.Kind is 'Z' or 'W' or 'N')
+                            if (message.Kind is 'Z' or 'W' or 'N' or 'U')
                             {
                                 if (message.Kind == 'N' && !console) throw PeerFailure(45);
                                 if (message.Kind == 'W' && message.Body[0] is not (1 or 2)) throw SkydiveCommands.Invalid();
@@ -375,7 +376,9 @@ internal static class SkydiveLive
                             }
                             else if (message.Kind is 'm' or 'x')
                             {
-                                if (!voice || !voiceReceipts.Writer.TryWrite(SkyAudioAck.Read(message.Kind, message.Body)))
+                                var ack = SkyAudioAck.Read(message.Kind, message.Body);
+                                if (console) drive.Control.Voice.Acknowledge(ack);
+                                else if (!voice || !voiceReceipts.Writer.TryWrite(ack))
                                     throw SkydiveCommands.Invalid();
                             }
                             else if (message.Kind is 'F' or 'f' or 'J')
@@ -418,8 +421,15 @@ internal static class SkydiveLive
                 }
                 async Task SendAudio(byte[] pcm)
                 {
-                    // Revalidate on the UI thread. Do not continue talking if video verification stalls.
+                    // Check authorization for every write. Only legacy audio follows video cadence.
                     var gate = drive.Control.Voice;
+                    if (console)
+                    {
+                        await requireAccount(token);
+                        check();
+                        if (!await Send('M', pcm, pcm)) gate.Dropped(pcm, 1);
+                        return;
+                    }
                     if (!drive.Control.MediaReady || Environment.TickCount64 - lastVideo > 350) { gate.Dropped(pcm, 2); return; }
                     await requireAccount(token);
                     check();
@@ -432,7 +442,6 @@ internal static class SkydiveLive
                     long sequence = BinaryPrimitives.ReadInt64LittleEndian(pcm.AsSpan(8));
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
                     timeout.CancelAfter(1000);
-                    try
                     {
                         while (true)
                         {
@@ -441,15 +450,6 @@ internal static class SkydiveLive
                             if (ack.Reason == 0) gate.MarkSent(pcm);
                             else gate.Dropped(pcm, ack.Reason);
                             break;
-                        }
-                    }
-                    catch (OperationCanceledException) when (console && !token.IsCancellationRequested && timeout.IsCancellationRequested)
-                    {
-                        FailureLog.Write("sky.mic-timeout", code: 1, level: FailureLog.Level.Warning, localOnly: true);
-                        if (gate.Current(epoch))
-                        {
-                            gate.Mute();
-                            drive.Control.MicMessage("音频回执超时 · 已静音");
                         }
                     }
                 }
@@ -496,7 +496,14 @@ internal static class SkydiveLive
                 {
                     var buffer = new byte[2 * 1024 * 1024 - 16];
                     var luma = new byte[256];
-                    long previous = 0;
+                    long previous = 0, encoded = 0, lastHeartbeat = 0;
+                    string? publishedBinding = null;
+                    async Task KeepAliveAsync()
+                    {
+                        if (!console || Environment.TickCount64 - lastHeartbeat < 5000) return;
+                        await Send('H', new byte[] { 1 });
+                        lastHeartbeat = Environment.TickCount64;
+                    }
                     int count = 0;
                     int width = 0, height = 0;
                     int externalRefusals = 0, lastReason = -1;
@@ -509,9 +516,11 @@ internal static class SkydiveLive
                         int? forceResult = null;
                         void EncodeTexture(IntPtr texture, long stamp)
                         {
+                            if (console && (stamp <= encoded || DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - stamp is < 0 or >= 1500)) return;
                             if (requestNow && encoder != IntPtr.Zero) forceResult = forceKeyframe(encoder);
                             int hr = encode(ref encoder, texture, stamp, buffer, buffer.Length, out size, out width, out height, 0, luma, out int encodeStage);
                             SkydiveEncoding.Check(hr, encodeStage, size, buffer.Length, width, height);
+                            encoded = stamp;
                         }
                         var stage = count == 0 ? CodexIssue.FirstVideo : CodexIssue.VideoIdle;
                         using var sample = drive.Bound == null ? null : await drive.Bound.ReadAsync(token);
@@ -548,7 +557,7 @@ internal static class SkydiveLive
                         }
                         token.ThrowIfCancellationRequested();
                         check();
-                        if (drive.Bound != null && frames.Expired(Environment.TickCount64)) throw SkyFramePolicy.Failure(stage);
+                        if (drive.Bound != null && (!console || count == 0) && frames.Expired(Environment.TickCount64)) throw SkyFramePolicy.Failure(stage);
                         if (received is not long stamp)
                         {
                             if (drive.Bound == null) throw SkyReceipt.Invalid();
@@ -559,10 +568,11 @@ internal static class SkydiveLive
                             RetireEarlierCommands();
                             if (frames.IdleCount == 1) await requireAccount(token);
                             check();
-                            if (count == 0 && !reopen) throw SkyFramePolicy.Failure(CodexIssue.FirstVideo);
-                            if (frames.IdleCount == 1) status("等待画面更新，操作和音频发送已暂停。");
+                            if (!console && count == 0 && !reopen) throw SkyFramePolicy.Failure(CodexIssue.FirstVideo);
+                            if (frames.IdleCount == 1) status(console ? "正在等待新画面，暂不投递操作。" : "等待画面更新，操作和音频发送已暂停。");
                             // This acknowledgement proves only that the original capture worker is alive.
                             // It does not renew lastVideo, publish a frame, advance a round or wake input.
+                            await KeepAliveAsync();
                             deadline.CancelAfter(TimeSpan.FromSeconds(5));
                             return;
                         }
@@ -571,7 +581,20 @@ internal static class SkydiveLive
                         if (drive.Input != null) await drive.Input.VerifyLiveTargetAsync(token);
                         check();
                         if (stamp <= previous || DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - stamp is < 0 or >= 1500 ||
-                            Environment.TickCount64 - started >= 2000) throw SkyFramePolicy.Failure(CodexIssue.CaptureCopy);
+                            Environment.TickCount64 - started >= 2000 || size == 0)
+                        {
+                            if (!console) throw SkyFramePolicy.Failure(CodexIssue.CaptureCopy);
+                            textStart.Gap();
+                            keyframes.Request();
+                            drive.Control.WaitForFrame(keepUnsent: !round.Active);
+                            drive.Bound!.NoFrame();
+                            RetireEarlierCommands();
+                            await KeepAliveAsync();
+                            deadline.CancelAfter(TimeSpan.FromSeconds(5));
+                            sample?.Dispose();
+                            await Task.Delay(30, token);
+                            return;
+                        }
                         deadline.CancelAfter(TimeSpan.FromSeconds(5));
                         var frame = new byte[16 + size];
                         BinaryPrimitives.WriteInt64LittleEndian(frame, stamp);
@@ -580,10 +603,12 @@ internal static class SkydiveLive
                         Buffer.BlockCopy(buffer, 0, frame, 16, size);
 
                         await Commit('V', frame, 'F', requestVersion: requestVersion);
-                        if (drive.Control.WaitingForFrame) RetireEarlierCommands();
+                        if (drive.Control.WaitingForFrame || console && publishedBinding != null && publishedBinding != capture.ConfirmedBinding)
+                            RetireEarlierCommands();
+                        publishedBinding = capture.ConfirmedBinding;
                         drive.Bound?.Sent(width, height);
                         if (drive.Bound?.ObserveOnly == true && (count == 0 || capture.ForegroundChanged))
-                            drive.Control.Hint("仅可查看，当前桌面目标不可操作。", false);
+                            drive.Control.Hint("仅可查看，等待目标就绪。", false);
                         previous = stamp;
                         lastVideo = Environment.TickCount64;
                         textStart.Published(lastVideo, stamp);
@@ -596,7 +621,7 @@ internal static class SkydiveLive
                         if (active) activeFrames++;
                         bool restored = drive.Control.WaitingForFrame;
                         drive.Control.PublishedVideo(capture.Sampled, lastVideo);
-                        if (restored) status(drive.Control.Voice.Enabled ? "画面已恢复，继续发送新音频。" : "画面已恢复，麦克风保持关闭。");
+                        if (restored) status(drive.Control.Voice.Enabled ? "画面已恢复，麦克风保持开启。" : "画面已恢复，麦克风保持关闭。");
                         if (count == 0)
                         {
                             phase = 5;
@@ -699,10 +724,12 @@ internal static class SkydiveLive
                     {
                         check();
                         if (drive.Bound == null) deadline.CancelAfter(TimeSpan.FromSeconds(5));
+                        if (drive.Bound?.ReleaseOnChange == true) await drive.Bound.ReleaseAsync(token);
                         if (Interlocked.Exchange(ref turnEnd, null) is { } boundary)
                         {
                             if (!console) { await FinishPeer(); return; }
                             await EndRound(boundary);
+                            if (boundary.Kind == 'U') drive.Control.Hint("任务未完成，仍在共享，等待下一条指令。", false);
                             if (boundary.Kind == 'N') drive.Control.Hint("服务未接受文字，请检查后重新输入。", false);
                             if (boundary.Kind == 'W') drive.Control.Hint("实时服务返回提示，仍在共享。请核对画面后继续说话或输入文字。", false);
                             continue;
@@ -772,16 +799,21 @@ internal static class SkydiveLive
                         long currentMic = drive.Control.Voice.ActiveEpoch;
                         if (console && currentMic > 0)
                         {
-                            if (currentMic != micEpoch)
+                            if (currentMic != micEpoch && round.HasText)
+                            {
+                                // Opening the microphone is not a correction to an active typed instruction.
+                                micEpoch = currentMic;
+                            }
+                            else if (currentMic != micEpoch)
                             {
                                 micEpoch = currentMic;
                                 RetireEarlierCommands();
                                 round.Start();
                                 round.Published(false, lastInstruction);
                             }
-                            else if (!round.Active && drive.Control.Voice.NonSilentAudioSent)
+                            else if (!round.Active && drive.Control.Voice.AudioDelivered)
                             {
-                                // Same open device, fresh acknowledged speech after the last terminal.
+                                // Same open device, fresh acknowledged audio after the last terminal.
                                 round.Start();
                                 round.Published(false, lastInstruction);
                             }
@@ -838,7 +870,7 @@ internal static class SkydiveLive
                                     {
                                         if (!Authorized(command.Received)) throw new SkyRefusal(SkyDeny.Superseded,
                                             command.Received < firstVideoAt ? 4 : !drive.Control.MediaReady ? 5 : 6);
-                                        if (Environment.TickCount64 - command.Received is < 0 or >= 5000) throw new SkyRefusal(SkyDeny.Stale);
+                                        if (command.Received > Environment.TickCount64 || (!console || batch.TargetBinding == null) && Environment.TickCount64 - command.Received >= 5000) throw new SkyRefusal(SkyDeny.Stale);
                                         if (!finish) drive.Control.ShowProgress("收到操作");
                                         if (finish)
                                         {
@@ -849,21 +881,23 @@ internal static class SkydiveLive
                                         {
                                             await requireAccount(token);
                                             check();
-                                            bool allowText = console ? round.HasText && (drive.Control.Voice.ActiveEpoch is 0 || drive.Control.Voice.ActiveEpoch == micEpoch) : externalText;
+                                            bool allowText = console ? round.HasText : externalText;
                                             var voiceGate = drive.Control.Voice;
                                             long voiceEpoch = console ? micEpoch : voiceGate.ActiveEpoch;
                                             if (!allowText && !voiceGate.Authorized(voiceEpoch, command.Received)) throw new SkyRefusal(SkyDeny.Voice);
                                             if (console && !allowText) voiceGate.AcceptCommand(voiceEpoch, command.Received);
                                             int span = await executor.DispatchAsync(batch,
                                                 at => Authorized(at) && (allowText || voiceGate.Authorized(voiceEpoch, at)), token,
-                                                () => !InterruptedTurn() && (allowText || voiceGate.Authorized(voiceEpoch, command.Received)));
+                                                () => !InterruptedTurn() && !Replaced(batch) && (!console || !drive.Control.HasInstruction) &&
+                                                    (allowText || voiceGate.Authorized(voiceEpoch, command.Received)));
                                             check();
                                             externalRefusals = 0;
                                             drive.Control.StepReleased?.Invoke(executor.Confirmed);
                                             if (span > 0) { batchesCompleted++; stepsConfirmed += span; }
                                             if (batch.Interrupted)
                                             {
-                                                if (console) drive.Control.BeginClosing();
+                                                if (console && batch.Finish) drive.Control.BeginClosing();
+                                                await executor.ReleaseAsync(token);
                                                 drive.Control.Hint($"本组已完成 {span} 项，后续操作已中止，不自动重发。", false);
                                             }
                                             else
@@ -897,14 +931,14 @@ internal static class SkydiveLive
                                     if (Replaced(batch)) batch.ReplaceQueued();
                                     else batch.Deny(refusal.Reason);
                                     rejectedGroups++;
-                                    drive.Control.Hint(executor.ObserveOnly ? "仅可查看，当前桌面目标不可操作。" : refusal.Reason switch
+                                    drive.Control.Hint(executor.ObserveOnly ? "仅可查看，等待目标就绪。" : refusal.Reason switch
                                     {
                                         SkyDeny.Policy => "当前桌面或控件不支持此操作，未执行。",
                                         SkyDeny.Cursor or SkyDeny.Position => "未确认指针位置或落点，未执行本步。",
                                         SkyDeny.Stale or SkyDeny.Superseded or SkyDeny.Mode => "画面、模式或指令已变化，已跳过旧操作。",
                                         SkyDeny.Budget => "本组操作超出剩余步数，未执行本步。",
                                         SkyDeny.Shape => "指令参数无效或冲突，未执行本步。",
-                                        SkyDeny.Voice => "尚未确认非静音语音，未执行本步。",
+                                        SkyDeny.Voice => "尚未确认本次开麦的音频送达，未执行本步。",
                                         _ => "本步超出当前允许的操作范围，未执行。"
                                     }, false);
                                 }

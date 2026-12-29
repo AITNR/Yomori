@@ -96,6 +96,12 @@ internal static class UnifiedInputChecks
         Require(!FrameReplyValidation.ScopeMatches(binding + "x", true) && !FrameReplyValidation.ScopeMatches("legacy", true));
         Require(FrameReplyValidation.DesktopWaiting("desk3:wait") && !FrameReplyValidation.DesktopBinding("desk3:wait"));
         Require(FrameReplyValidation.DesktopWaiting("desk3:change") && !FrameReplyValidation.DesktopBinding("monitor-only"));
+        Require(FrameReplyValidation.PinnedBinding("window-only", true, false) &&
+            !FrameReplyValidation.PinnedBinding("window-only", false, false) &&
+            !FrameReplyValidation.PinnedBinding("window-only", true, true) &&
+            !FrameReplyValidation.PinnedBinding("monitor-only", true, false) &&
+            !FrameReplyValidation.PinnedBinding(binding, true, false) &&
+            FrameReplyValidation.PinnedBinding(new string('a',32), true, false));
         var desktop = new UnifiedInputSession(server, generation, epoch, "sky-monitor", "source", ct);
         var startDesk = desktop.OpenAsync();
         var deskCap = agent.Expect("window_input_capabilities");
@@ -156,6 +162,48 @@ internal static class UnifiedInputChecks
         var releaseDesk = desktop.EndAsync();
         agent.Reply(agent.Expect("input_end_v1"), true, "released");
         Require(await releaseDesk);
+        foreach (var entry in new[] { (scope: "sky-monitor", grant: "sky-monitor-r5", prefix: "sky3:live:"),
+            (scope: "sky", grant: "sky-r3", prefix: "win3:") })
+        {
+            string refId = entry.prefix + new string('a', 32);
+            var local = new UnifiedInputSession(server, generation, epoch, entry.scope, refId, ct) { LocalConsole = true };
+            var liveOpening = local.OpenAsync();
+            var liveCap = agent.Expect("window_input_capabilities");
+            agent.Reply(liveCap, true, liveCap.Text);
+            var grant = agent.Expect("input_open_v1");
+            Require(grant.Button == entry.grant && grant.Text == refId && grant.Key != deskOpen.Key);
+            agent.Reply(grant, true, UnifiedInputSession.Capability);
+            Require(await liveOpening);
+            var work = local.ExecuteAsync("[]", 1, binding, progress: new AgentWriteProgress(() => { }));
+            var request = agent.Expect("input_batch_v1");
+            Require(request.Delta == 1 && request.HoldMs > 25000);
+            string extra = entry.scope == "sky" ? "" : ",\"handoff\":false";
+            agent.Reply(request, true, $$"""{"serial":1,"statuses":["succeeded"],"dispatched":1,"held":9,"ticks":55,"first_us":1,"elapsed_us":25000010,"reason":0,"attempted":false{{extra}} }""");
+            Require((await work).Report is { Held: 9, ElapsedUs: 25000010 });
+            if (entry.scope == "sky")
+            {
+                int allowed = 1;
+                var moving = local.ExecuteAsync("[]", 1, new string('c', 32), progress: new AgentWriteProgress(() => { }),
+                    voiceCurrent: () => Volatile.Read(ref allowed) == 1);
+                var activeCall = agent.Expect("input_batch_v1");
+                var renewal = agent.Expect("input_pulse_v1");
+                Require(renewal.Delta == 2 && renewal.Button != "cut" && renewal.Key == grant.Key);
+                Volatile.Write(ref allowed, 0);
+                agent.Reply(renewal, true, "working");
+                var cancelCall = agent.Expect("input_pulse_v1");
+                Require(cancelCall.Delta == 2 && cancelCall.Button == "cut");
+                agent.Reply(cancelCall, true, "working");
+                agent.Reply(activeCall, true, """{"serial":2,"statuses":["interrupted"],"dispatched":0,"held":0,"ticks":56,"first_us":1,"elapsed_us":2200000,"reason":7,"attempted":true}""");
+                Require((await moving).Report is { Reason: 7, Attempted: true, Held: 0 } stopped && stopped.MatchedPrefix([1]) == 0);
+                var invalidCut = local.ExecuteAsync("[]", 1, progress: new AgentWriteProgress(() => { }));
+                agent.Reply(agent.Expect("input_batch_v1"), true, """{"serial":3,"statuses":["interrupted"],"dispatched":0,"held":1,"ticks":57,"first_us":1,"elapsed_us":100,"reason":7,"attempted":true}""");
+                Require((await invalidCut).Error == "INPUT_UNKNOWN");
+            }
+            var drain = local.EndAsync();
+            agent.Reply(agent.Expect("input_end_v1"), true, "released");
+            Require(await drain);
+        }
+        Console.WriteLine("PASS Skydive local TCP: independent grants and long-action receipts");
         Console.WriteLine("PASS Skydive desktop TCP: separate grant, scoped bindings, strict handoff and release");
         Console.WriteLine("PASS Skydive dispatch TCP: sixth sample, flush before read, no receipt deadlock, partial write and serial fence");
     }

@@ -11,8 +11,14 @@ public sealed partial class MainViewModel
     private static CodexObservationGuard.Target SharingTarget(RdpChannel channel) =>
         new(channel.Id, RdpTargets.IsLocal(channel.Host) ? BareUserName(channel.User) : "");
 
-    private static CodexObservationGuard.Writer BeforeChannelWork(IEnumerable<RdpChannel> channels) =>
-        CodexObservationGuard.BeginWrite(channels.Select(SharingTarget).ToArray());
+    // Never open a connection during admission. When available, include the actual
+    // server and WTS session so a second channel name cannot race the same owner.
+    private CodexObservationGuard.Target WorkTarget(RdpChannel channel) =>
+        RdpTargets.IsLocal(channel.Host) && FindExistingAgentServer(channel) is { } server
+            ? SharingTarget(channel.Id, channel.User, true, server) : SharingTarget(channel);
+
+    private CodexObservationGuard.Writer BeforeChannelWork(IEnumerable<RdpChannel> channels) =>
+        CodexObservationGuard.BeginWrite(channels.Select(WorkTarget).ToArray());
 
     private static ExecutionPlan AllowedChannels(ExecutionPlan plan, CodexObservationGuard.Writer sharing) =>
         !sharing.Blocked ? plan : plan with
@@ -82,12 +88,12 @@ public sealed partial class MainViewModel
         if (session == host.SessionId) return null;
         var key = SharingTarget(id, channel.User, true, server);
         if (ChannelControlCoordinator.Locked(key)) return null;
-        if (_sessions.Any(run => !run.CompletionReported && run.Channel is { } actual && key.Matches(SharingTarget(actual)))) return null;
+        if (_sessions.Any(run => !run.CompletionReported && run.Channel is { } actual && key.Matches(WorkTarget(actual)))) return null;
         foreach (var alias in Config.Rdp.Channels)
         {
             if (alias == null || ReferenceEquals(alias, channel) || !RdpTargets.IsLocal(alias.Host)) continue;
             var other = FindExistingAgentServer(alias);
-            if ((key.Matches(SharingTarget(alias)) || other?.MatchesWindowSession((uint)session) == true) &&
+            if ((key.Matches(SharingTarget(alias)) || ReferenceEquals(other, server) || other?.MatchesWindowSession((uint)session) == true) &&
                 (ActiveRunForScope(alias.Id) != null || _agentSessions.IsBusyForDailyPlan(alias) || IsSurfacePoppedOut(alias.Id) ||
                  RelativeMouseController.Instance.IsActiveFor(alias.Id) || GetSurfaceClient(alias.Id) is { } otherClient && !ReferenceEquals(otherClient, client))) return null;
         }

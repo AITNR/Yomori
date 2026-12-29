@@ -57,8 +57,11 @@ struct HeldInputs(Vec<Held>);
 
 impl HeldInputs {
     fn press(&mut self, input: Held, send: impl FnOnce(Held, bool) -> Result<(), String>) -> Result<(), String> {
+        self.press_for(input, false, send)
+    }
+    fn press_for(&mut self, input: Held, live: bool, send: impl FnOnce(Held, bool) -> Result<(), String>) -> Result<(), String> {
         if self.0.contains(&input) { return Err("此键鼠已经按下".to_string()); }
-        if self.0.len() >= 16 { return Err("同时按住的键鼠数量已达上限".to_string()); }
+        if !live && self.0.len() >= 16 { return Err("同时按住的键鼠数量已达上限".to_string()); }
         send(input, false)?;
         self.0.push(input);
         Ok(())
@@ -139,6 +142,7 @@ impl Lease {
 
 #[derive(Default)]
 pub(crate) struct InputState {
+    pub(crate) live_window_ticket: Option<String>,
     desk_ticket: Option<(String,std::sync::Weak<std::sync::atomic::AtomicBool>)>,
     automation: Option<automation::Owner>,
     lease: Option<Lease>,
@@ -242,6 +246,7 @@ impl InputState {
 
     fn retire_control(&mut self) {
         self.desk_ticket=None;
+        self.live_window_ticket=None;
         self.epoch = self.epoch.wrapping_add(1);
         self.last_release = None;
         self.release_gpu = None;
@@ -340,6 +345,13 @@ impl InputState {
                 let src=input.control_source.as_deref().ok_or("INPUT_SOURCE")?;
                 let mods=self.desk_modifiers(src)?;
                 return frames.desk_pointer(src,input.binding.as_deref().unwrap(),input.frame_seq.ok_or("INPUT_SOURCE")?,mods);
+            }
+            if let Some(src) = input.control_source.as_deref().filter(|s| s.starts_with("win3:")) {
+                if busy || observed_epoch != Some(epoch) || call.text != "unified_input_v1"
+                    || frames.input_gpu.as_deref() != Some(src) { return Err("INPUT_TARGET".into()); }
+                let target = frames.for_input(input.binding.as_deref(), input.frame_seq)?;
+                let (drag, mods) = self.automation_modifiers(target, Some(src))?;
+                return frames.pinned_pointer(src, target, drag, mods);
             }
             let target = self.checked_target(frames, input, epoch, observed_epoch, busy)?;
             if matches!(call.text.as_str(), "sky_control_v3" | "unified_input_v1") {

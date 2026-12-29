@@ -85,7 +85,9 @@ enum Kind {
     Files,
     App,
 }
-fn kind(path: &str, root: &str, win: &str) -> Option<Kind> {
+#[cfg(test)]
+fn kind(path: &str, root: &str, win: &str) -> Option<Kind> { classify_surface(path,root,win,false) }
+fn classify_surface(path: &str, root: &str, win: &str, local: bool) -> Option<Kind> {
     let exe = path.rsplit('\\').next()?;
     if path == format!(r"{win}\explorer.exe") {
         return match root {
@@ -110,10 +112,10 @@ fn kind(path: &str, root: &str, win: &str) -> Option<Kind> {
         return (path==format!(r"{win}\systemapps\microsoft.windows.startmenuexperiencehost_cw5n1h2txyewy\startmenuexperiencehost.exe") &&
             matches!(root,"Windows.UI.Core.CoreWindow"|"StartMenuExperienceHost"|"XamlExplorerHostIslandWindow")).then_some(Kind::Start);
     }
-    if root.is_empty()
+    if root.is_empty() || (!local && matches!(root,"#32770" | "#32768"))
         || matches!(
             root,
-            "#32770" | "#32768" | "Progman" | "WorkerW" | "Shell_TrayWnd" | "CabinetWClass"
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "CabinetWClass"
         )
         || matches!(
             exe,
@@ -130,6 +132,9 @@ fn kind(path: &str, root: &str, win: &str) -> Option<Kind> {
         return None;
     }
     Some(Kind::App)
+}
+pub(super) fn accessible_focus(root:isize, focus:isize, pid:u32, receiver:u32, text:bool) -> bool {
+    metadata::accessible_focus(root,focus,pid,receiver,text).is_some()
 }
 fn process(pid: u32) -> Check<WindowProcess> {
     let h = unsafe { OpenProcess(0x1000, 0, pid) };
@@ -152,6 +157,21 @@ fn image(pid: u32) -> Check<String> {
     Ok(String::from_utf16(&buf[..n as usize])
         .map_err(|_| DENY)?
         .to_ascii_lowercase())
+}
+// Verify every owner on the same account. Invalid or cyclic chains fail closed.
+pub(super) fn ordinary_chain(mut hwnd: isize) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    while hwnd != 0 {
+        if !seen.insert(hwnd) {return false;}
+        let Ok((pid,_))=window_owner(hwnd) else {return false;};
+        let Ok(path)=image(pid) else {return false;};
+        if !super::gpu::shell_app_allowed(path.rsplit('\\').next().unwrap_or("")) {return false;}
+        hwnd=unsafe{GetWindow(hwnd,4)};
+    }
+    true
+}
+pub(super) fn receiver(root: isize, child: isize) -> bool {
+    child != 0 && unsafe{GetAncestor(child,2)} == root && ordinary_chain(child)
 }
 fn app_id(pid: u32) -> Option<String> {
     let p = process(pid).ok()?;
@@ -180,7 +200,7 @@ struct Surface {
     kind: Kind,
 }
 impl Surface {
-    fn open(reg: &mut selection::Registry, h: isize) -> Check<Self> {
+    fn open(reg: &mut selection::Registry, h: isize, local: bool) -> Check<Self> {
         if h == 0 || unsafe { GetAncestor(h, 2) } != h {
             return Err(DENY.into());
         }
@@ -188,9 +208,9 @@ impl Surface {
         let (pid, tid) = window_owner(h).map_err(|_| DENY)?;
         let path = image(pid)?;
         let exe = path.rsplit('\\').next().ok_or(DENY)?.to_owned();
-        let kind = kind(&path, &class(h), &windows_dir().ok_or(DENY)?).ok_or(DENY)?;
+        let kind = classify_surface(&path, &class(h), &windows_dir().ok_or(DENY)?, local).ok_or(DENY)?;
         let window = if kind == Kind::App {
-            if unsafe { GetWindow(h, 4) } != 0 {
+            if (!local && unsafe { GetWindow(h, 4) } != 0) || (local && !ordinary_chain(h)) {
                 return Err(DENY.into());
             }
             inspect_selected(&exe, None, Some(h))?
@@ -290,6 +310,7 @@ struct Flight {
 type Gate = Arc<Mutex<Option<Flight>>>;
 #[derive(Clone)]
 pub(crate) struct Scene {
+    follow: bool,
     clock: Arc<AtomicU64>,
     surface: Surface,
     foreground: isize,
@@ -304,6 +325,7 @@ fn dpi() -> u32 {
     unsafe { GetDpiForWindow(GetShellWindow()) }
 }
 impl Scene {
+    pub(crate) fn follow(&self) -> bool { self.follow }
     pub(crate) fn target(&self) -> &BoundWindow {
         &self.surface.root
     }
@@ -317,7 +339,9 @@ impl Scene {
         serial: i32,
     ) -> Check<Navigation> {
         self.current()?;
-        let action = nav_action(self.surface.kind, cmd).ok_or("INPUT_POLICY")?;
+        let action = if self.follow && matches!(self.surface.kind,Kind::Start|Kind::Search) && cmd["type"]=="text" &&
+            cmd["text"].as_str().is_some_and(metadata::search_name) {Nav::Query}
+            else {nav_action(self.surface.kind, cmd).ok_or("INPUT_POLICY")?};
         let expected = match action {
             Nav::Start => Some(Expect::Start),
             Nav::Escape => Some(Expect::Dismiss),
@@ -333,6 +357,7 @@ impl Scene {
         })
     }
     fn arm(&self, owner: &str, serial: i32, expectation: &Expect) -> Check<()> {
+        if self.follow { return Ok(()); }
         let mut gate = self.gate.lock().unwrap();
         if let Some(f) = gate.as_ref() {
             if f.owner != owner
@@ -363,7 +388,7 @@ impl Scene {
     pub(crate) fn current(&self) -> Check<()> {
         self.generation_current()?;
         let _pixels = PhysicalPixels::enter()?;
-        if self.at.elapsed() >= Duration::from_secs(5)
+        if !self.follow && self.at.elapsed() >= Duration::from_secs(5)
             || self.foreground != unsafe { GetForegroundWindow() }
             || self.dpi == 0
             || self.dpi != dpi()
@@ -392,6 +417,7 @@ impl Scene {
 }
 #[derive(Default)]
 pub(super) struct Desk {
+    pub(super) follow: bool,
     active: Arc<AtomicBool>,
     gate: Gate,
     confirmed: Option<Scene>,
@@ -405,6 +431,10 @@ impl Drop for Desk {
     }
 }
 impl Desk {
+    pub(super) fn new(follow: bool) -> Self { let mut desk = Self::default(); desk.follow = follow; desk }
+    pub(super) fn changed_since_confirm(&self, binding: &str) -> bool {
+        self.follow && self.confirmed.as_ref().is_some_and(|s| s.binding == binding && s.current().is_err())
+    }
     pub(super) fn querying_previous(&self, binding: &str) -> bool {
         self.confirmed
             .as_ref()
@@ -435,10 +465,11 @@ impl Desk {
         } else {
             fg
         };
-        let surface = Surface::open(reg, h)
+        let surface = Surface::open(reg, h, self.follow)
             .ok()
             .filter(|s| fg != 0 || s.kind == Kind::Desktop);
         self.candidate = surface.map(|surface| Scene {
+            follow: self.follow,
             clock: selection::foreground_clock(),
             surface,
             foreground: fg,
@@ -453,6 +484,9 @@ impl Desk {
     }
     pub(super) fn confirm(&mut self, gen: u64, stable: bool) -> Check<String> {
         let mut guard = self.gate.lock().unwrap();
+        // The local owner authorized this display, not a predicted destination.
+        // A transition frame is still video, but it retires the old input grant.
+        if self.follow { *guard = None; }
         if guard.as_ref().is_some_and(|f| {
             !self.active.load(Ordering::Acquire) || f.start.elapsed() >= Duration::from_secs(5)
         }) {
@@ -466,6 +500,11 @@ impl Desk {
             // An in-between frame can be displayed, never used as an input grant.
             if guard.is_some() {
                 return Ok("desk3:change".into());
+            }
+            if self.follow {
+                self.confirmed = None;
+                self.generation = None;
+                return Ok("monitor-only".into());
             }
             if self.confirmed.is_some() {
                 return Err("SKY_FOREGROUND_CHANGED".into());
@@ -497,7 +536,7 @@ impl Desk {
                 return Err(DENY.into());
             }
             *guard = None;
-        } else if !same && self.generation.is_some() {
+        } else if !self.follow && !same && self.generation.is_some() {
             return Err("SKY_FOREGROUND_CHANGED".into());
         }
         new.binding = if same {
@@ -519,6 +558,7 @@ impl Desk {
         if self.gate.lock().unwrap().is_some() {
             return Err(DENY.into());
         }
+        if s.at.elapsed() >= Duration::from_secs(5) { return Err("INPUT_STALE_FRAME".into()); }
         s.current()?;
         Ok(s.clone())
     }
@@ -558,11 +598,13 @@ impl Gesture {
         let _pixels = PhysicalPixels::enter()?;
         scene.current()?;
         let (h, child) = hit(point);
-        let target = Surface::open(reg, h)?;
+        let target = Surface::open(reg, h, scene.follow)?;
         let w = &target.root.window;
-        if !inside(w.client, point)
-            || window_owner(child).map_err(|_| DENY)?.0 != w.pid
-            || count > 2
+        if if scene.follow && target.kind == Kind::App {
+            !inside(w.frame,point) || !receiver(h,child)
+        } else {
+            !inside(w.client, point) || window_owner(child).map_err(|_| DENY)?.0 != w.pid || !scene.follow && count > 2
+        }
         {
             return Err("INPUT_POSITION".into());
         }
@@ -603,6 +645,7 @@ impl Gesture {
         if !super::gpu::shell_cursor_visible() {
             return Err("INPUT_MODE".into());
         }
+        if self.scene.follow && self.target.kind == Kind::App && !receiver(self.target.root.window.hwnd,self.child) {return Err(DENY.into());}
         if hit(self.point) != (self.target.root.window.hwnd, self.child)
             || (at_point && self.scene.cursor() != Some(self.point))
         {
@@ -620,7 +663,7 @@ impl Gesture {
                 self.target.kind,
                 self.target.root.window.pid,
                 self.point,
-                self.count,
+                self.count, self.scene.follow,
             )
             .ok_or("INPUT_POLICY")?;
             if !navigation && (expected == Some(Expect::Search) || self.target.kind == Kind::Search)
@@ -711,7 +754,7 @@ impl Navigation {
             let (focus, expected) = metadata::focus(
                 self.scene.surface.kind,
                 self.scene.target().window.pid,
-                self.action,
+                self.action, self.scene.follow,
             )
             .ok_or("INPUT_FOCUS")?;
             if self.focus.as_ref().is_some_and(|old| old != &focus) {
@@ -726,7 +769,9 @@ impl Navigation {
     }
     pub(crate) fn verify(&self) -> Check<()> {
         self.scene.current()?;
-        if !self.scene.target().sky_focus_safe()
+        let empty_desktop = self.scene.follow && self.opens_start() && self.scene.foreground==0 &&
+            self.scene.surface.kind==Kind::Desktop && self.scene.target().window.hwnd==unsafe{GetShellWindow()};
+        if !empty_desktop && !self.scene.target().sky_focus_safe()
             || !WindowFrames::modifiers_current((false, false, false))
             || (self.opens_start() && (1..=254).any(|vk| unsafe { GetAsyncKeyState(vk) < 0 }))
         {

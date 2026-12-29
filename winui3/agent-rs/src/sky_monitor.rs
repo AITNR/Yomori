@@ -130,17 +130,18 @@ impl WindowFrames {
         let (handle, w, h) = d;
         let (width, height) = (w as i32, h as i32);
         if c.op == "gpu_v2_info" {
-            if leased || !c.text.is_empty() || !matches!(c.button.as_str(),"sky-monitor-v1"|"sky-monitor-v2") {
+            if leased || !c.text.is_empty() || !matches!(c.button.as_str(),"sky-monitor-v1"|"sky-monitor-v2"|"sky-monitor-v3") {
                 return Err("SKY_BUSY".into());
             }
             let luid = parse_adapter(&c.key)?;
             wgc_capture::verify_hardware_adapter(luid)?;
             let token = secret::base64_encode(&secret::random_bytes(24));
             let mut live = sky_frames::LiveFrames::default();
-            live.independent_scene = c.button == "sky-monitor-v2";
-            let token = if live.independent_scene {format!("sky3:{token}")}else{token};
+            live.follow = c.button == "sky-monitor-v3";
+            live.independent_scene = live.follow || c.button == "sky-monitor-v2";
+            let token = if live.follow { format!("sky3:live:{token}") } else if live.independent_scene {format!("sky3:{token}")}else{token};
             self.monitor_stream = Some(SkyMonitor {
-                desk: live.independent_scene.then(shell_surface::Desk::default),
+                desk: live.independent_scene.then(|| shell_surface::Desk::new(live.follow)),
                 live,
                 foreground: None,
                 confirmed_generation: 0,
@@ -208,7 +209,7 @@ impl WindowFrames {
             || m.foreground
                 .as_ref()
                 .is_some_and(|(old, h)| old != &target || *h != hwnd);
-        if changed && c.button == "sky-reopen-v1" {
+        if changed && !m.live.follow && c.button == "sky-reopen-v1" {
             return Err("SKY_FOREGROUND_CHANGED".into());
         }
         let luid = m.luid;
@@ -301,7 +302,7 @@ impl WindowFrames {
             || p.fence.is_some_and(|(_, t)| p.ticks <= t)
             || !m.live.valid_pending(p.luid, &c.button)
             || (!m.live.sampled() && p.lease != c.button)
-            || p.began.elapsed() >= Duration::from_secs(5)
+            || (!m.live.follow && p.began.elapsed() >= Duration::from_secs(5))
             || m.source.as_ref().map(WindowSource::luid) != Some(p.luid)
             || (leased
                 && (!owns

@@ -35,6 +35,7 @@ internal sealed partial class WindowGpuCapture
 
     private async Task ConfirmAsync(McpReplyFrame source, string slot, string? lease, long? after, CancellationToken ct)
     {
+        bool pinned = LocalConsole && Window.Scope == SkyScope.Window && _binding.StartsWith("win3:", StringComparison.Ordinal);
         var call = new McpCallFrame { Op = "gpu_v2_confirm", Text = slot,
             Key = source.Data, Button = source.SkySampled ? SkyFramePolicy.Sample : lease ?? "", AfterInputSequence = after };
         McpReplyFrame reply;
@@ -42,22 +43,31 @@ internal sealed partial class WindowGpuCapture
         {
             reply = await QueryAsync(Window.Target, call, ct).ConfigureAwait(false);
             FrameReplyValidation.CheckConfirmation(reply, source, ClientWidth, ClientHeight);
-            if (!FrameReplyValidation.ScopeMatches(reply.WindowBinding, DesktopControl)) throw SkyReceipt.Invalid();
+            if (!FrameReplyValidation.ScopeMatches(reply.WindowBinding, DesktopControl) ||
+                !FrameReplyValidation.PinnedBinding(reply.WindowBinding, pinned, lease != null)) throw SkyReceipt.Invalid();
             ForegroundChanged = _confirmed != null && _confirmed.WindowBinding != reply.WindowBinding;
-            if (!FrameReplyValidation.SupervisedFrame(_confirmed, reply, Window.Monitor, lease != null)) throw SkyReceipt.Invalid();
+            if (!FrameReplyValidation.SupervisedFrame(_confirmed, reply, Window.Monitor || pinned, lease != null)) throw SkyReceipt.Invalid();
         }
         catch (Exception error) when (error is not (OperationCanceledException or AgentSessionServer.CaptureUnconfirmedException))
         {
             FailureLog.Write("sky.frame-confirm", correlation: call.Id, code: (int)CodexIssue.CaptureCopy, localOnly: true, level: FailureLog.Level.Warning);
             throw SkyFramePolicy.Failure(CodexIssue.CaptureCopy);
         }
+        _viewOnly = null;
         _confirmed = reply;
         Pointer = null;
         if (lease == null)
         {
             CursorMode = "unknown";
-            if (reply.WindowBinding == "monitor-only" || FrameReplyValidation.DesktopWaiting(reply.WindowBinding)) return;
+            if (LocalConsole && !SkyFramePolicy.Fresh(reply.CapturedAtMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())) return;
+            if (reply.WindowBinding is "monitor-only" or "window-only" || FrameReplyValidation.DesktopWaiting(reply.WindowBinding)) return;
             var scene = await SceneAsync(ct).ConfigureAwait(false);
+            if (pinned && scene.Data == "window-only" || LocalConsole && DesktopControl && scene.Data == "monitor-only")
+            {
+                _viewOnly = scene.Data;
+                ForegroundChanged = true;
+                return;
+            }
             Pointer = SkyPointer.Read(scene.Data, ClientWidth, ClientHeight);
             CursorMode = Pointer.Mode;
         }
@@ -68,7 +78,7 @@ internal sealed partial class WindowGpuCapture
         var t = Window.Target;
         t.Verify();
         ct.ThrowIfCancellationRequested();
-        if (!Window.Controlled || _confirmed is not { } source || source.WindowBinding == "monitor-only" || string.IsNullOrEmpty(source.WindowBinding))
+        if (!Window.Controlled || _confirmed is not { } source || source.WindowBinding is "monitor-only" or "window-only" || string.IsNullOrEmpty(source.WindowBinding))
             throw SkyReceipt.Invalid();
         FrameReplyValidation.CheckAge(source, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         var call = new McpCallFrame { Op = "window_input", Text = UnifiedInputSession.Capability,

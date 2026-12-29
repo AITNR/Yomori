@@ -76,15 +76,15 @@ fn legacy_sky_key(key: &str) -> bool {
     matches!(key, "up" | "down" | "left" | "right" | "escape" | "space" | "backspace" | "tab" | "shift")
         || (key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric())
 }
-fn names(c: &Value, sky: bool) -> Check<Vec<Held>> {
+fn names(c: &Value, sky: bool, local: bool) -> Check<Vec<Held>> {
     let a = c["keys"]
         .as_array()
-        .filter(|a| (1..=4).contains(&a.len()))
+        .filter(|a| !a.is_empty() && (local || a.len() <= 4))
         .ok_or("INPUT_KEYS")?;
     let mut keys = Vec::new();
     for v in a {
         let key = v.as_str().ok_or("INPUT_KEYS")?;
-        if !legacy_sky_key(key)
+        if !local && !legacy_sky_key(key)
             && !matches!(
                     key,
                     "enter"
@@ -114,15 +114,18 @@ fn names(c: &Value, sky: bool) -> Check<Vec<Held>> {
         let &[(sc, ex)] = chord.as_slice() else {
             return Err("INPUT_KEYS");
         };
+        // System keys never form a shortcut. Only the verified shell can tap Win.
+        if local && matches!((sc,ex), (0x5b | 0x5c | 0x37, true) | (0x36, false) | (0x1d | 0x38, true)) { return Err("INPUT_POLICY"); }
         let held = Held::Key(sc, ex);
         if keys.contains(&held) {
             return Err("INPUT_KEYS");
         }
         keys.push(held);
     }
-    // Ctrl/Alt are scoped chords, never standalone cross-message holds. Check
-    // the normalized set regardless of alias or modifier order, then press modifiers first.
-    if sky {
+    // Legacy Ctrl/Alt stay within a chord. Local holds also check the accumulated keys below.
+    if local {
+        keys.sort_by_key(|k| !matches!(k, Held::Key(0x1d | 0x38 | 0x2a, false)));
+    } else if sky {
         let ctrl = keys.contains(&Held::Key(0x1d, false));
         let alt = keys.contains(&Held::Key(0x38, false));
         if ctrl || alt {
@@ -172,14 +175,20 @@ fn click_modifiers(values: &[Value], sky: bool) -> Check<Vec<Held>> {
     }
     Ok(result)
 }
-fn plan(
+#[cfg(test)]
+fn plan(rows: &[Value], sky: bool, geo: Geometry, cursor: Option<[i32;2]>, initial: &[Held], edit: Option<isize>) -> Check<Plan> {
+    plan_for(rows, sky, geo, cursor, initial, edit, false)
+}
+fn plan_for(
     rows: &[Value],
     sky: bool,
     geo: Geometry,
     cursor: Option<[i32; 2]>,
     initial: &[Held],
     edit: Option<isize>,
+    local: bool,
 ) -> Check<Plan> {
+    let max_ms = if local { i32::MAX as u64 } else { 6000 };
     if rows.is_empty() || rows.len() > 64 {
         return Err("INPUT_COUNT");
     }
@@ -210,7 +219,7 @@ fn plan(
             "text" if held.is_empty() && edit.is_some() => {
                 if sky && rows.len() != 1 { return Err("INPUT_SHAPE"); }
                 let text = c["text"].as_str().ok_or("INPUT_TEXT")?;
-                if sky && !crate::input_commands::supervised_text(text) {
+                if sky && !(if local { crate::input_commands::interactive_text(text) } else { crate::input_commands::supervised_text(text) }) {
                     return Err("INPUT_TEXT");
                 }
                 for ch in text.chars() {
@@ -218,12 +227,12 @@ fn plan(
                 }
             }
             "key" | "hold" => {
-                let keys = names(&c, sky)?;
+                let keys = names(&c, sky, local)?;
                 for &key in &keys {
                     events.push(Event::Down(key));
                 }
                 if k == "key" || c.get("ms").is_some() {
-                    events.push(Event::Wait(millis(&c, 6000)?));
+                    events.push(Event::Wait(millis(&c, max_ms)?));
                     for key in keys.into_iter().rev() {
                         events.push(Event::Up(key));
                     }
@@ -231,7 +240,7 @@ fn plan(
             }
             "release" => {
                 let keys = if c.get("keys").is_some() {
-                    names(&c, sky)?
+                    names(&c, sky, local)?
                 } else if c.get("button").is_some() {
                     vec![button(&c)?]
                 } else {
@@ -247,18 +256,19 @@ fn plan(
             "move_relative" => {
                 let (dx, dy) = (integer(&c["dx"])?, integer(&c["dy"])?);
                 let max = dx.unsigned_abs().max(dy.unsigned_abs());
-                if sky && held.iter().any(|key| matches!(key, Held::Button(_))) {
+                if sky && !local && held.iter().any(|key| matches!(key, Held::Button(_))) {
                     return Err("INPUT_RELATIVE");
                 }
-                if max == 0 || max > if sky { 240 } else { 20000 } || (sky && !geo.relative) {
+                if max == 0 || (!local && max > if sky { 240 } else { 20000 }) || (sky && !geo.relative) {
                     return Err("INPUT_RELATIVE");
                 }
-                let steps = max.div_ceil(24) as usize;
+                // Keep the exact sum without allocating in proportion to an untrusted axis.
+                let steps = if local { max.div_ceil(128).min(128) } else { max.div_ceil(24) } as usize;
                 for (i, (x, y)) in desktop::distribute_relative_steps(dx, dy, steps)
                     .into_iter()
                     .enumerate()
                 {
-                    if i != 0 {
+                    if i != 0 && !local {
                         events.push(Event::Wait(if sky { 10 } else { 2 }));
                     }
                     events.push(Event::Relative(x, y));
@@ -271,7 +281,7 @@ fn plan(
                     Some(
                         c["points"]
                             .as_array()
-                            .filter(|a| a.len() <= 12 && a.len() != 1)
+                            .filter(|a| (local || a.len() <= 12) && a.len() != 1)
                             .ok_or("INPUT_PATH")?,
                     )
                 } else {
@@ -293,7 +303,7 @@ fn plan(
                     "move" => {}
                     "scroll" => {
                         let (dx, dy) = (integer(&c["dx"])?, integer(&c["dy"])?);
-                        if (dx | dy) == 0 || dx.unsigned_abs().max(dy.unsigned_abs()) > 2880 {
+                        if (dx | dy) == 0 || !local && dx.unsigned_abs().max(dy.unsigned_abs()) > 2880 {
                             return Err("INPUT_WHEEL");
                         }
                         for (n, h) in [(dy, false), (dx, true)] {
@@ -306,7 +316,7 @@ fn plan(
                         let b = button(&c)?;
                         let count = c["count"]
                             .as_u64()
-                            .filter(|n| (1..=5).contains(n))
+                            .filter(|n| (1..=if local { 255 } else { 5 }).contains(n))
                             .ok_or("INPUT_COUNT")?;
                         let mods = c["modifiers"].as_array().ok_or("INPUT_KEYS")?;
                         let mods = click_modifiers(mods, sky)?;
@@ -318,7 +328,7 @@ fn plan(
                             events.extend(mods.iter().copied().map(Event::Down));
                             events.push(Event::Hit(p));
                             events.push(Event::Down(b));
-                            events.push(Event::Wait(millis(&c, 6000)?));
+                            events.push(Event::Wait(millis(&c, max_ms)?));
                             events.push(Event::Up(b));
                             events.extend(mods.iter().rev().copied().map(Event::Up));
                         }
@@ -328,7 +338,7 @@ fn plan(
                         events.push(Event::Down(b));
                         let points = path.unwrap();
                         if !points.is_empty() {
-                            let duration = millis(&c, 6000)?;
+                            let duration = millis(&c, max_ms)?;
                             let parts = points.len() - 1;
                             let steps = 10usize.div_ceil(parts);
                             let total = (steps * parts) as u64;
@@ -356,7 +366,7 @@ fn plan(
                         let b = button(&c)?;
                         events.push(Event::Down(b));
                         if c.get("ms").is_some() {
-                            events.push(Event::Wait(millis(&c, 6000)?));
+                            events.push(Event::Wait(millis(&c, max_ms)?));
                             events.push(Event::Up(b));
                         }
                     }
@@ -370,7 +380,7 @@ fn plan(
                     if held.is_empty() {
                         held_since = elapsed;
                     }
-                    if held.len() >= 8 || held.contains(key) {
+                    if !local && held.len() >= 8 || held.contains(key) {
                         return Err("INPUT_DUPLICATE_DOWN");
                     }
                     if sky {
@@ -381,6 +391,16 @@ fn plan(
                         }
                     }
                     held.push(*key);
+                    if local {
+                        let down = |scan| held.contains(&Held::Key(scan, false));
+                        let ctrl = down(0x1d);
+                        let alt = down(0x38);
+                        if ctrl && (down(0x2e) || down(0x2d) || down(0x2f) || down(0x01) ||
+                            held.contains(&Held::Key(0x52, true)) || alt && held.contains(&Held::Key(0x53, true))) ||
+                            alt && (down(0x0f) || down(0x01) || down(0x39)) {
+                            return Err("INPUT_POLICY");
+                        }
+                    }
                 }
                 Event::Up(key) => {
                     let i = held.iter().position(|x| x == key).ok_or("INPUT_RELEASE")?;
@@ -388,7 +408,7 @@ fn plan(
                 }
                 Event::Wait(ms) => {
                     elapsed += ms;
-                    if elapsed > 15000 || (!held.is_empty() && elapsed - held_since > 6000) {
+                    if !local && (elapsed > 15000 || (!held.is_empty() && elapsed - held_since > 6000)) {
                         return Err("INPUT_DURATION");
                     }
                 }
@@ -412,6 +432,9 @@ pub(super) struct Owner {
     scope: String,
     reference: String,
     expires: Instant,
+    cut: bool,
+    last_step: Instant,
+    pinned: Option<(Arc<std::sync::atomic::AtomicU64>, u64)>,
     held_since: Option<Instant>,
     held: HeldInputs,
     target: Option<BoundWindow>,
@@ -427,11 +450,12 @@ impl Owner {
         self.scope.starts_with("sky")
     }
     fn desktop(&self) -> bool {
-        matches!(self.scope.as_str(), "desktop" | "sky-desktop" | "sky-desktop-r1" | "sky-desktop-r2" | "sky-monitor-r3" | "sky-monitor-r4")
+        matches!(self.scope.as_str(), "desktop" | "sky-desktop" | "sky-desktop-r1" | "sky-desktop-r2" | "sky-monitor-r3" | "sky-monitor-r4" | "sky-monitor-r5")
     }
-    fn detailed(&self) -> bool { matches!(self.scope.as_str(), "sky-r2" | "sky-desktop-r2" | "sky-monitor-r3" | "sky-monitor-r4") }
+    fn detailed(&self) -> bool { matches!(self.scope.as_str(), "sky-r2" | "sky-r3" | "sky-desktop-r2" | "sky-monitor-r3" | "sky-monitor-r4" | "sky-monitor-r5") }
     fn monitor(&self) -> bool {self.scope=="sky-monitor-r3" || self.navigation()}
-    fn navigation(&self) -> bool {self.scope=="sky-monitor-r4"}
+    fn navigation(&self) -> bool {matches!(self.scope.as_str(), "sky-monitor-r4" | "sky-monitor-r5")}
+    fn local(&self) -> bool {matches!(self.scope.as_str(), "sky-r3" | "sky-monitor-r5")}
     fn shift(&self) -> bool {
         self.held.0.contains(&Held::Key(0x2a, false))
     }
@@ -445,11 +469,15 @@ impl Owner {
     fn dragging(&self) -> bool {
         self.held.0.iter().any(|h| matches!(h, Held::Button(_)))
     }
+    fn switched(&self) -> bool {
+        self.pinned.as_ref().is_some_and(|(clock, at)| clock.load(Ordering::Acquire) != *at)
+    }
     fn expired(&self, now: Instant) -> bool {
         self.closing
             || now >= self.expires
             || self.desktop_active.as_ref().is_some_and(|active|!active.load(Ordering::Acquire))
-            || self
+            || self.local() && self.running && now.saturating_duration_since(self.last_step) >= LEASE_TERM
+            || !self.local() && self
                 .held_since
                 .is_some_and(|t| now.saturating_duration_since(t) >= LIMIT)
     }
@@ -496,14 +524,21 @@ impl InputState {
             || self.click.is_some()
             || key.len() != 32
             || !key.bytes().all(|b| b.is_ascii_hexdigit())
-            || !matches!(button, "window" | "desktop" | "sky" | "sky-desktop" | "sky-r1" | "sky-desktop-r1" | "sky-r2" | "sky-desktop-r2" | "sky-monitor-r3" | "sky-monitor-r4")
+            || !matches!(button, "window" | "desktop" | "sky" | "sky-desktop" | "sky-r1" | "sky-desktop-r1" | "sky-r2" | "sky-r3" | "sky-desktop-r2" | "sky-monitor-r3" | "sky-monitor-r4" | "sky-monitor-r5")
             || (button == "desktop") != text.is_empty()
             || text.len() > 128
         {
             return Err("INPUT_BUSY".into());
         }
-        if matches!(button,"sky-monitor-r3"|"sky-monitor-r4")!=text.starts_with("sky3:") {return Err("INPUT_SOURCE".into());}
-        let desktop_active=if matches!(button,"sky-monitor-r3"|"sky-monitor-r4") {
+        if matches!(button,"sky-monitor-r3"|"sky-monitor-r4"|"sky-monitor-r5")!=text.starts_with("sky3:") {return Err("INPUT_SOURCE".into());}
+        if (button == "sky-monitor-r5") != text.starts_with("sky3:live:") || (button == "sky-r3") != text.starts_with("win3:") {
+            return Err("INPUT_SOURCE".into());
+        }
+        if button == "sky-r3" {
+            if self.live_window_ticket.as_deref()!=Some(text) { return Err("INPUT_SOURCE".into()); }
+            self.live_window_ticket = None;
+        }
+        let desktop_active=if matches!(button,"sky-monitor-r3"|"sky-monitor-r4"|"sky-monitor-r5") {
             let flag=self.desk_ticket.as_ref().filter(|(source,_)|source==text).and_then(|(_,flag)|flag.upgrade()).ok_or("INPUT_SOURCE")?;
             self.desk_ticket=None;
             if flag.swap(true,Ordering::AcqRel){return Err("INPUT_BUSY".into());}
@@ -515,6 +550,9 @@ impl InputState {
             scope: button.to_owned(),
             reference: text.to_owned(),
             expires: Instant::now() + LEASE_TERM,
+            cut: false,
+            last_step: Instant::now(),
+            pinned: None,
             held_since: None,
             held: HeldInputs::default(),
             target: None,
@@ -525,6 +563,12 @@ impl InputState {
             serial: 0,
         });
         Ok("unified_input_v1".into())
+    }
+    // Only an in-progress matching local serial can be interrupted or attest progress.
+    pub(crate) fn live_step(&mut self,id:&str,serial:i32,cut:bool)->bool {
+        let Some(o)=self.automation.as_mut().filter(|o|o.local() && o.id==id && o.running && o.serial==serial && !o.expired(Instant::now())) else {return false;};
+        o.cut |= cut;
+        true
     }
     pub(crate) fn pulse_automation(&mut self, id: &str) -> Result<(), String> {
         let owner = self
@@ -548,6 +592,13 @@ impl InputState {
         Ok(())
     }
     pub(super) fn watch_automation(&mut self) -> Result<(), String> {
+        if let Some(o) = self.automation.as_mut().filter(|o| o.local() && !o.expired(Instant::now())) {
+            if !o.held.0.is_empty() && !(o.running && o.point_job) &&
+                (o.switched() || o.target.as_ref().is_none_or(|t| t.verify().is_err() || !t.sky_focus_safe())) {
+                if o.running { o.cut=true; } else { o.clear()?; }
+            }
+            return Ok(());
+        }
         if self.automation.as_ref().is_some_and(|o| {
             o.expired(Instant::now())
                 || (!o.held.0.is_empty() && !(o.running && o.point_job)
@@ -587,7 +638,7 @@ impl InputState {
     // serial without outstanding buttons may receive a zero-delivery proof.
     pub(crate) fn zero_candidate(&self, key: &str, serial: i32) -> bool {
         self.automation.as_ref().is_some_and(|o| {
-            matches!(o.scope.as_str(), "sky-r1" | "sky-desktop-r1" | "sky-r2" | "sky-desktop-r2" | "sky-monitor-r3" | "sky-monitor-r4") && o.id == key
+            matches!(o.scope.as_str(), "sky-r1" | "sky-desktop-r1" | "sky-r2" | "sky-r3" | "sky-desktop-r2" | "sky-monitor-r3" | "sky-monitor-r4" | "sky-monitor-r5") && o.id == key
                 && o.serial.checked_add(1) == Some(serial) && !o.running && o.held.0.is_empty()
                 && o.held_since.is_none() && !o.expired(Instant::now())
         })
@@ -602,7 +653,7 @@ impl InputState {
     }
     pub(crate) fn rejected_before_job(&self, key: &str, serial: i32, error: &str) -> Option<i64> {
         let o = self.automation.as_ref()?;
-        if !matches!(o.scope.as_str(), "sky-r1" | "sky-desktop-r1" | "sky-r2" | "sky-desktop-r2" | "sky-monitor-r3" | "sky-monitor-r4") || o.id != key || o.serial != serial
+        if !matches!(o.scope.as_str(), "sky-r1" | "sky-desktop-r1" | "sky-r2" | "sky-r3" | "sky-desktop-r2" | "sky-monitor-r3" | "sky-monitor-r4" | "sky-monitor-r5") || o.id != key || o.serial != serial
             || o.running || !o.held.0.is_empty() || o.held_since.is_some() || o.expired(Instant::now()) {
             return None;
         }
@@ -645,8 +696,20 @@ impl InputState {
             .filter(|o| o.id == c.key && !o.running && o.serial.checked_add(1) == Some(c.delta))
             .ok_or("INPUT_RETIRED")?;
         o.serial = c.delta;
+        o.cut = false;
+        o.last_step = Instant::now();
         o.refused_read=None;
         let source = if o.sky() { "sky" } else { &o.scope };
+        // Releasing our own keys is independent of the new foreground. The
+        // watchdog may already have cleared the hold before this serial arrived.
+        if o.local() && c.text == r#"[{"type":"release"}]"# && o.target.is_some() {
+            let events = o.held.0.iter().copied().rev().map(Event::Up).collect();
+            let plan = Plan { rows: vec![Row { events, cost: 0 }], cursor: None, edit: None };
+            o.running = true;
+            o.point_job = true;
+            return Ok(Job { shell_v2:false,screen:None,gesture:None,navigation:None, id:o.id.clone(),serial:o.serial,
+                plan,target:o.target.clone().unwrap(),sky:true,relative:false,budget:LEASE_TERM });
+        }
         let scene = if o.monitor() {Some(frames.desk_scene(&o.reference,&c.button,None)?)} else {None};
         let target = if let Some(s)=&scene {s.target().clone()} else {frames.automation_target(source, &o.reference, &c.button)?};
         if o.target.as_ref().is_some_and(|t| t != &target) && (!o.held.0.is_empty() || !o.desktop())
@@ -673,7 +736,7 @@ impl InputState {
             row["type"] == "text" || keys.chain(mods).any(|key| !legacy_sky_key(key))
         }) { return Err("INPUT_POLICY".into()); }
         let keyboard = o.detailed() && keyboard_only(&rows);
-        let screen_point = scene.as_ref().filter(|_| rows.len()==1 && matches!(rows[0]["type"].as_str(),Some("move"|"click")) && o.held.0.is_empty());
+        let screen_point = scene.as_ref().filter(|_| rows.len()==1 && matches!(rows[0]["type"].as_str(),Some("move"|"click")) && (o.held.0.is_empty() || o.local() && !o.dragging()));
         let navigation=if let Some(s)=scene.as_ref().filter(|s| !s.application() && keyboard) {
             if !o.navigation() || rows.len()!=1 || !o.held.0.is_empty() {return Err("INPUT_POLICY".into());}
             Some(s.navigation(&rows[0],&o.id,o.serial)?)
@@ -683,13 +746,13 @@ impl InputState {
                 (rows.len()>1 && !keyboard) {return Err("INPUT_POLICY".into());}
         }
         let (mode, x, y, w, h) = if keyboard {
-            if navigation.is_none() {WindowFrames::verify_keyboard_target(&target, o.desktop(), o.modifiers())?;}
+            if navigation.is_none() {WindowFrames::verify_keyboard_target(&target, o.desktop(), o.modifiers(), o.local())?;}
             ("keyboard", 0, 0, c.end_x, c.end_y)
         } else if let Some(s)=screen_point {
             if WindowFrames::desktop_mode(s,o.modifiers())?!="absolute" {return Err("INPUT_MODE".into());}
             ("absolute",0,0,c.end_x,c.end_y)
         } else {
-            WindowFrames::automation_geometry(&target, o.desktop(), o.dragging(), o.modifiers())?
+            WindowFrames::automation_geometry(&target, o.desktop(), o.dragging(), o.modifiers(), o.local())?
         };
         let mut scale = [1.0; 2];
         if o.sky() {
@@ -712,7 +775,7 @@ impl InputState {
             target.pointer_position().filter(|[a, b]| target.click_position(*a, *b).ok() == Some(Some([*a, *b])))
         };
         let edit = if navigation.is_none() && rows.iter().any(|v| v["type"] == "text") {
-            if o.detailed() { Some(target.edit_target(true).ok_or("INPUT_FOCUS")?) } else { target.safe_edit() }
+            if o.local() { Some(target.live_edit().ok_or("INPUT_FOCUS")?) } else if o.detailed() { Some(target.edit_target(true).ok_or("INPUT_FOCUS")?) } else { target.safe_edit() }
         } else {
             None
         };
@@ -727,7 +790,7 @@ impl InputState {
         }else if navigation.as_ref().is_some_and(Navigation::query) {
             let events=rows[0]["text"].as_str().ok_or("INPUT_TEXT")?.chars().map(Event::Text).collect();
             Plan {rows:vec![Row{events,cost:1}],cursor:None,edit:None}
-        }else{plan(&rows, o.sky(), geo, cursor, &o.held.0, edit)?};
+        }else{plan_for(&rows, o.sky(), geo, cursor, &o.held.0, edit, o.local())?};
         if o.sky()
             && (c.x != i32::from(geo.relative)
                 || plan.rows.iter().map(|r| r.cost).sum::<u32>() > c.y.max(0) as u32)
@@ -738,7 +801,7 @@ impl InputState {
             let point=plan.rows[0].events.iter().find_map(|e|match e {Event::Hit(p)=>Some(*p),_=>None}).ok_or("INPUT_POSITION")?;
             let click=rows[0]["type"]=="click";
             let g=frames.desk_gesture(s.clone(),point,click,plan.rows[0].cost,&o.id,o.serial)?;
-            if click && (g.shell() || g.crossing()) && (rows[0]["button"]!="left" ||
+            if click && !o.local() && (g.shell() || g.crossing()) && (rows[0]["button"]!="left" ||
                 !rows[0]["modifiers"].as_array().is_some_and(Vec::is_empty) || rows[0]["ms"].as_u64().unwrap_or(6000)>500) {return Err("INPUT_POLICY".into());}
             Some(g)
         }else{
@@ -748,18 +811,23 @@ impl InputState {
             }
             None
         };
-        if !(1..=16000).contains(&c.hold_ms) {
+        if c.hold_ms <= 0 || !o.local() && c.hold_ms > 16000 {
             return Err("INPUT_DURATION".into());
         }
-        let budget = Duration::from_millis(c.hold_ms as u64);
+        let budget = if o.local() { Duration::MAX } else { Duration::from_millis(c.hold_ms as u64) };
         let delay: u64 = plan
             .rows
             .iter()
             .flat_map(|r| r.events.iter())
             .map(|e| if let Event::Wait(n) = e { *n } else { 0 })
             .sum();
-        if delay > c.hold_ms as u64 {
+        if !o.local() && delay > c.hold_ms as u64 {
             return Err("INPUT_DURATION".into());
+        }
+        if o.scope == "sky-r3" {
+            let snapshot = frames.pinned_clock(&o.reference)?;
+            if !o.held.0.is_empty() && o.switched() { return Err("INPUT_TARGET".into()); }
+            o.pinned = Some(snapshot);
         }
         o.running = true;
         o.point_job=gesture.is_some() || navigation.is_some();
@@ -785,8 +853,9 @@ fn apply(o: &mut Owner, t: &BoundWindow, e: &Event, edit: Option<isize>) -> Resu
             if o.held.0.is_empty() {
                 o.held_since = Some(Instant::now());
             }
+            let live=o.local();
             o.held
-                .press(k, |k, up| send_logged(k, up, Held::dispatch))?;
+                .press_for(k, live, |k, up| send_logged(k, up, Held::dispatch))?;
         }
         Event::Up(k) => {
             o.held
@@ -801,13 +870,14 @@ fn apply(o: &mut Owner, t: &BoundWindow, e: &Event, edit: Option<isize>) -> Resu
                 return Err("INPUT_CURSOR".into());
             }
         }
-        Event::Wheel([x, y], n, h) => t.pointer(x, y, WindowPointer::SkyWheel(n, h))?,
+        Event::Wheel([x, y], n, h) => t.pointer(x, y, if o.local() { WindowPointer::LiveWheel(n,h) } else { WindowPointer::SkyWheel(n, h) })?,
+        Event::Relative(x, y) if o.local() => desktop::live_relative(x, y)?,
         Event::Relative(x, y) => desktop::window_relative(x, y)?,
         Event::Text(ch) => {
-            if edit.is_none() || t.edit_target(o.detailed()) != edit {
+            if edit.is_none() || (if o.local() { t.live_edit() } else { t.edit_target(o.detailed()) }) != edit {
                 return Err("INPUT_FOCUS".into());
             }
-            desktop::window_character(ch)?;
+            if o.local() { desktop::live_character(ch)?; } else { desktop::window_character(ch)?; }
         }
         Event::Wait(_) => unreachable!(),
     }
@@ -847,6 +917,9 @@ impl Job {
             // Whether the failing row reached a potentially effectful API. Never
             // infer zero delivery from a failed call, even if held keys are now clear.
             let mut attempted = false;
+            // An interruption between successful calls differs from a failed API:
+            // the latter never receives a known-partial receipt.
+            let mut in_api = false;
             let executed = (|| -> Result<(), String> {
                 if let Some(g)=&mut gesture {g.inspect(false,self.shell_v2)?;}
                 for e in &row.events {
@@ -856,6 +929,10 @@ impl Job {
                     if matches!(e,Event::Down(_)|Event::Text(_)) {
                         if let Some(n)=&mut navigation {n.inspect()?;}
                     }
+                    let focused = if self.budget==Duration::MAX && navigation.is_none() && gesture.is_none() &&
+                        matches!(e,Event::Down(Held::Key(..))|Event::Text(_)) {
+                        Some(self.target.accessible_focus(matches!(e,Event::Text(_))).ok_or("INPUT_FOCUS")?)
+                    } else { None };
                     let wait = if let Event::Wait(ms) = *e {
                         Some(Instant::now() + Duration::from_millis(ms))
                     } else {
@@ -875,7 +952,20 @@ impl Job {
                                     && !o.expired(Instant::now())
                             })
                             .ok_or("INPUT_RETIRED")?;
+                        o.last_step = Instant::now();
+                        if (o.cut || o.switched()) && !matches!(e,Event::Up(_)) {return Err("INPUT_INTERRUPTED".into());}
                         if let Some(until) = wait {
+                            if o.local() && !o.held.0.is_empty() {
+                                if let Some(s) = self.screen.as_ref() {
+                                    if s.generation_current().is_err() {
+                                        // A mouse down often activates the destination. End the
+                                        // delay now, always lift it; any next down is revalidated.
+                                        if gesture.is_some() && o.dragging() {break;}
+                                        return Err("INPUT_INTERRUPTED".into());
+                                    }
+                                }
+                                if !o.point_job && !self.target.sky_focus_safe() { return Err("INPUT_FOCUS".into()); }
+                            }
                             drop(guard);
                             let left = until.saturating_duration_since(Instant::now());
                             if left.is_zero() {
@@ -905,13 +995,16 @@ impl Job {
                             if !WindowFrames::modifiers_current(o.modifiers()) {return Err("INPUT_MODIFIERS".into());}
                             if let Some(p)=cursor.take(){if !g.cursor_matches(p){return Err("INPUT_CURSOR".into());}}
                         } else if self.sky && o.detailed() && matches!(e, Event::Down(Held::Key(..)) | Event::Text(_)) {
-                            WindowFrames::verify_keyboard_target(&self.target, o.desktop(), o.modifiers())?;
+                            if let Some(focus)=focused {
+                                if self.target.live_focus()!=Some(focus) {return Err("INPUT_FOCUS".into());}
+                            }
+                            WindowFrames::verify_keyboard_target(&self.target, o.desktop(), o.modifiers(), o.local())?;
                         } else if !matches!(e, Event::Up(_)) {
                             let (mode, _, _, _, _) = WindowFrames::automation_geometry(
                                 &self.target,
                                 o.desktop(),
                                 o.dragging(),
-                                o.modifiers(),
+                                o.modifiers(), o.local(),
                             )?;
                             if self.sky
                                 && (mode == "unknown" || (mode == "relative") != self.relative)
@@ -933,23 +1026,26 @@ impl Job {
                             if matches!(e,Event::Down(Held::Button(_))){g.arm()?;}
                         }
                         first.get_or_insert(started.elapsed().as_micros() as u64);
-                        if !matches!(e, Event::Hit(_)) { attempted = true; }
+                        if !matches!(e, Event::Hit(_)) { attempted = true; in_api = true; }
                         if let Some(n)=&navigation {
                             if n.opens_start() {
                                 if let Err(failure)=desktop::shell_start_tap(){
                                     if failure.sent==1 {o.held.0.push(Held::Key(0x5b,true));}
                                     return Err("INPUT_SEND".into());
                                 }
+                                in_api = false;
                                 break;
                             }
                             if let Event::Text(ch)=e {
                                 desktop::window_character(*ch).map_err(|_|"INPUT_SEND")?;
+                                in_api = false;
                                 break;
                             }
                         }
                         if let (Some(g),Event::Move(p))=(&gesture,e){
                             if *p!=g.point(){return Err("INPUT_POSITION".into());}
                             desktop::window_pointer(p[0],p[1],WindowPointer::Move).map_err(|_|"INPUT_SEND")?;
+                            in_api = false;
                             break;
                         }
                         apply(o, &self.target, e, self.plan.edit).map_err(|err| match e {
@@ -957,6 +1053,7 @@ impl Job {
                             Event::Text(_) if err != "INPUT_FOCUS" => "INPUT_SEND".to_owned(),
                             _ => err,
                         })?;
+                        in_api = false;
                         if self.sky && o.detailed() && matches!(e,
                             Event::Down(Held::Key(0x1d | 0x38 | 0x2a, false)) | Event::Up(Held::Key(0x1d | 0x38 | 0x2a, false))) {
                             modifier_changed = Some(Instant::now());
@@ -967,7 +1064,8 @@ impl Job {
                 Ok(())
             })();
             if let Err(error) = executed {
-                failure = Some((failure_code(&error), attempted));
+                let code=if self.budget==Duration::MAX && attempted && !in_api { 7 } else { failure_code(&error) };
+                failure = Some((code, attempted));
                 statuses.push("interrupted");
             } else {
                 sent += row.cost;
@@ -997,7 +1095,7 @@ impl Job {
             report["reason"] = json!(reason);
             report["attempted"] = json!(attempted);
         }
-        if o.monitor() {report["handoff"]=json!(failure.is_none() && (gesture.as_ref().is_some_and(Gesture::crossing) || navigation.as_ref().is_some_and(Navigation::crossing)));}
+        if o.monitor() {report["handoff"]=json!(!o.local() && failure.is_none() && (gesture.as_ref().is_some_and(Gesture::crossing) || navigation.as_ref().is_some_and(Navigation::crossing)));}
         Ok(report.to_string())
     }
 }
@@ -1032,6 +1130,74 @@ mod tests {
         assert!(held.0.is_empty());
         (events, now)
     }
+    #[test]
+    fn local_plan_preserves_axes_holds_and_release() {
+        let button = Held::Button(WindowButton::Left);
+        let mut g = geo();
+        g.relative = true;
+        let rows = [json!({"type":"move_relative","dx":-42017,"dy":9623}), json!({"type":"release"})];
+        let p = plan_for(&rows, true, g, None, &[button], None, true).unwrap();
+        let mut total = (0,0);
+        assert!(p.rows[0].events.len() <= 128);
+        for event in &p.rows[0].events {
+            let Event::Relative(x,y) = *event else { panic!("unexpected edge") };
+            total.0 += x;
+            total.1 += y;
+        }
+        assert_eq!(total, (-42017,9623));
+        assert_eq!(p.rows[1].events, vec![Event::Up(button)]);
+        assert!(plan(&rows, true, g, None, &[button], None).is_err());
+        let chord = [json!({"type":"hold","keys":["a","s","d","f","g","h","j","k","l"],"ms":25001})];
+        let (edges,elapsed) = trace(&plan_for(&chord,true,geo(),None,&[],None,true).unwrap());
+        assert_eq!((edges.len(),elapsed),(18,25001));
+        for i in 0..9 {assert_eq!(edges[17-i],(25001,edges[i].1,true));}
+        assert!(plan(&chord,true,geo(),None,&[],None).is_err());
+        let text = [json!({"type":"text","text":"重复重复\n第二行"})];
+        assert!(plan_for(&text,true,geo(),None,&[],Some(1),true).is_ok());
+        assert!(plan_for(&text,true,geo(),None,&[],None,true).is_err());
+        for keys in [json!(["ctrl","v"]),json!(["ctrl","alt","delete"]),json!(["shift","insert"])] {
+            let rows=[json!({"type":"key","keys":keys,"ms":40})];
+            assert!(plan_for(&rows,true,geo(),None,&[],None,true).is_err());
+        }
+    }
+
+    #[test]
+    fn local_control_requires_matching_source_and_progress() {
+        let mut state = InputState::default();
+        let id = "a".repeat(32);
+        let src = "win3:one";
+        assert!(state.open_automation(&id,"sky-r3",src).is_err());
+        state.live_window_ticket = Some(src.into());
+        assert!(state.open_automation(&id,"sky-r2",src).is_err());
+        assert!(state.open_automation(&id,"sky-r3","win3:other").is_err());
+        state.open_automation(&id,"sky-r3",src).unwrap();
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let owner = state.automation.as_mut().unwrap();
+        owner.serial = 3;
+        owner.running = true;
+        owner.pinned = Some((clock.clone(),1));
+        owner.held_since = Some(Instant::now()-LIMIT);
+        assert!(!owner.expired(Instant::now()) && !owner.switched());
+        clock.fetch_add(2,Ordering::AcqRel);
+        assert!(owner.switched());
+        assert!(!state.live_step(&id,2,true) && !state.live_step("bad",3,true));
+        assert!(state.live_step(&id,3,false) && !state.automation.as_ref().unwrap().cut);
+        assert!(state.live_step(&id,3,true) && state.automation.as_ref().unwrap().cut);
+        state.automation.as_mut().unwrap().last_step=Instant::now()-LEASE_TERM;
+        assert!(state.pulse_automation(&id).is_err() && !state.live_step(&id,3,false));
+        state.stop_automation(Some(&id)).unwrap();
+        assert!(state.open_automation(&id,"sky-r3",src).is_err());
+        let active = Arc::new(AtomicBool::new(false));
+        let display = "sky3:live:one";
+        state.offer_desktop(Some((display.into(),Arc::downgrade(&active))));
+        assert!(state.open_automation(&id,"sky-monitor-r4",display).is_err());
+        state.open_automation(&id,"sky-monitor-r5",display).unwrap();
+        assert!(active.load(Ordering::Acquire));
+        state.stop_automation(Some(&id)).unwrap();
+        assert!(!active.load(Ordering::Acquire));
+        assert!(state.open_automation(&id,"sky-monitor-r5",display).is_err());
+    }
+
     #[test]
     fn relative_motion_keeps_keyboard_hold_but_never_drags() {
         let mut g = geo();

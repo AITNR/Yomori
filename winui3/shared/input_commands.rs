@@ -107,11 +107,12 @@ fn mods(c: &Value) -> Option<Vec<String>> {
         None => Some(vec![]),
     }
 }
-fn keys(c: &Value, k: &str) -> Option<Vec<String>> {
+fn keys(c: &Value, k: &str, local: bool) -> Option<Vec<String>> {
     if let Some(v) = c.get("keys") {
         if c.get("key").is_some() || c.get("character").is_some() || !mods(c)?.is_empty() {
             return None;
         }
+        if local { return v.as_array()?.iter().map(alias).collect::<Option<Vec<_>>>().filter(|a| !a.is_empty()); }
         return list(v).filter(|l| !l.is_empty());
     }
     if matches!(k, "keys" | "hotkey") || c.get("key").is_some() == c.get("character").is_some() {
@@ -119,6 +120,7 @@ fn keys(c: &Value, k: &str) -> Option<Vec<String>> {
     }
     let mut result = mods(c)?;
     let key = alias(c.get("key").or_else(|| c.get("character"))?)?;
+    if local && key == "+" { result.push("plus".into()); return Some(result); }
     if key.contains('+') && !result.is_empty() {
         return None;
     }
@@ -158,7 +160,13 @@ pub fn supervised_text(text: &str) -> bool {
     !text.is_empty() && text.encode_utf16().count() <= 2000
         && !text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
-fn parse(c: &Value, k: &str) -> Option<Value> {
+pub fn interactive_text(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 65536 && text.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+}
+pub fn interactive(c: &Value, k: &str) -> Value {
+    parse(c, k, true).unwrap_or_else(|| json!({"type":"malformed"}))
+}
+fn parse(c: &Value, k: &str, local: bool) -> Option<Value> {
     let hold = ["ms", "duration_ms", "hold_ms"];
     Some(match k {
         "ink" | "label" | "box" | "rect" | "line" | "platter" | "circle" | "arc" | "polyline"
@@ -216,7 +224,7 @@ fn parse(c: &Value, k: &str) -> Option<Value> {
                     }
                 }
             };
-            if !(1..=5).contains(&count) || (k == "double_click" && count != 2) {
+            if count < 1 || count > if local { 255 } else { 5 } || (k == "double_click" && count != 2) {
                 return None;
             }
             cmd["type"] = json!("click");
@@ -266,7 +274,7 @@ fn parse(c: &Value, k: &str) -> Option<Value> {
                     return None;
                 }
                 let a = v.as_array()?;
-                if !(2..=12).contains(&a.len()) {
+                if a.len() < 2 || !local && a.len() > 12 {
                     return None;
                 }
                 a.iter().map(point).collect::<Option<Vec<_>>>()?
@@ -317,7 +325,7 @@ fn parse(c: &Value, k: &str) -> Option<Value> {
                         "duration_ms",
                     ],
                 )?;
-                let mut cmd = json!({"type":if k=="hold"{"hold"}else{"key"},"keys":keys(c,k)?});
+                let mut cmd = json!({"type":if k=="hold"{"hold"}else{"key"},"keys":keys(c,k,local)?});
                 if k != "hold" || hold.iter().any(|a| c.get(*a).is_some()) {
                     cmd["ms"] = json!(duration(c, 50)?);
                 }
@@ -330,7 +338,7 @@ fn parse(c: &Value, k: &str) -> Option<Value> {
                 if c.get("button").is_some() {
                     return None;
                 }
-                json!({"type":k,"keys":keys(c,k)?})
+                json!({"type":k,"keys":keys(c,k,local)?})
             } else if c.get("button").is_some() {
                 json!({"type":k,"button":button(c,k)?})
             } else {
@@ -341,7 +349,7 @@ fn parse(c: &Value, k: &str) -> Option<Value> {
         "text" | "type" => {
             fields(c, &["text"])?;
             let text = c["text"].as_str()?;
-            if !supervised_text(text) {
+            if !(if local { interactive_text(text) } else { supervised_text(text) }) {
                 return None;
             }
             json!({"type":"text", "text":text})
@@ -350,7 +358,7 @@ fn parse(c: &Value, k: &str) -> Option<Value> {
     })
 }
 pub fn normalize(c: &Value, k: &str) -> Value {
-    parse(c, k).unwrap_or_else(|| json!({"type":"malformed"}))
+    parse(c, k, false).unwrap_or_else(|| json!({"type":"malformed"}))
 }
 
 // The only public MCP shape is a canonical subset, not the service's aliases.
@@ -404,7 +412,7 @@ pub fn direct(c: &Value) -> Option<Value> {
     if matches!(k, "press" | "hold") && c.get("keys").is_none() {
         return None;
     }
-    parse(c, k)
+    parse(c, k, false)
 }
 
 #[cfg(test)]

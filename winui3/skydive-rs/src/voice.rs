@@ -17,6 +17,9 @@ pub struct VoicePackets {
 }
 impl VoicePackets {
     pub fn packet(&mut self, data: &mut [u8], now: u64) -> Result<Option<[i16; SAMPLES]>> {
+        self.accept(data, Some(now))
+    }
+    pub fn accept(&mut self, data: &mut [u8], now: Option<u64>) -> Result<Option<[i16; SAMPLES]>> {
         if data.len() != PACKET_SIZE {
             return Err(());
         }
@@ -38,7 +41,7 @@ impl VoicePackets {
             self.epoch = epoch;
         }
         self.seq = seq;
-        if now.checked_sub(stamp).is_none_or(|age| age > 200) {
+        if now.is_some_and(|t| t.checked_sub(stamp).is_none_or(|age| age > 200)) {
             return Ok(None);
         }
         let mut pcm = [0i16; SAMPLES];
@@ -50,6 +53,14 @@ impl VoicePackets {
         }
         Ok(Some(pcm))
     }
+}
+#[test]
+fn interactive_audio_uses_sequence_not_wall_clock() {
+    let mut p = VoicePackets::default();
+    assert!(p.accept(&mut fixture(1,1,1), None).unwrap().is_some());
+    assert!(p.accept(&mut fixture(1,1,1), None).is_err());
+    assert!(p.accept(&mut fixture(2,1,1), None).unwrap().is_some());
+    assert!(p.accept(&mut fixture(1,2,1), None).is_err());
 }
 #[cfg(test)]
 pub fn fixture(epoch: u64, seq: u64, time: u64) -> Vec<u8> {

@@ -14,7 +14,7 @@ internal sealed record InputReport(string[] Statuses, int Dispatched, int Held, 
         while (completed < costs.Length && Statuses[completed] == "succeeded") sent += costs[completed++];
         if (sent != Dispatched) return -1;
         if (completed == costs.Length) return Reason == 0 && !Attempted ? completed : -1;
-        return Held == 0 && Reason is >= 1 and <= 6 && Statuses[completed] == "interrupted" &&
+        return Held == 0 && Reason is >= 1 and <= 7 && Statuses[completed] == "interrupted" &&
             Statuses.Skip(completed + 1).All(s => s == "skipped") ? completed : -1;
     }
 }
@@ -25,7 +25,8 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
 {
     internal const string Capability = "unified_input_v1";
     internal const string ReceiptCapability = "sky-receipt-v2";
-    internal const string ShellCapability = "sky-shell-v2";
+    internal const string ShellCapability = "sky-shell-v3";
+    internal bool LocalConsole { get; init; }
     private readonly bool _supervised = scope is "sky" or "sky-desktop" or "sky-monitor";
     internal int ZeroReason { get; private set; }
     internal string? LastRequest { get; private set; }
@@ -42,17 +43,19 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
     private readonly CancellationTokenSource _stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
     private Task? _pulse;
     private int _serial, _ending;
+    private sealed record ActiveBatch(int Serial, Func<bool>? Allowed);
+    private ActiveBatch? _activeBatch;
     internal int Serial => Volatile.Read(ref _serial);
     private bool _requested;
     internal bool Current => !_stop.IsCancellationRequested && server.CaptureEpoch(generation) == epoch;
     private Task<McpReplyFrame> Send(McpCallFrame frame, int timeout, CancellationToken ct, AgentWriteProgress? progress = null, Func<bool>? stillAllowed = null) =>
-        server.CallMcpAsync(generation, frame, TimeSpan.FromSeconds(timeout), ct, () => Current && !ct.IsCancellationRequested && (stillAllowed?.Invoke() ?? true), progress);
+        server.CallMcpAsync(generation, frame, timeout < 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(timeout), ct, () => Current && !ct.IsCancellationRequested && (stillAllowed?.Invoke() ?? true), progress);
     internal async Task<bool> OpenAsync()
     {
         var cap = await Send(new() { Op = "window_input_capabilities", Text = Capability }, 3, _stop.Token).ConfigureAwait(false);
         if (!cap.Ok || cap.DeliveryUncertain || cap.Data != Capability || !Current) return false;
         _requested = true;
-        var reply = await Send(new() { Op = "input_open_v1", Key = _owner, Button = scope == "sky-monitor" ? "sky-monitor-r4" : _supervised ? scope + "-r2" : scope, Text = reference }, 3, _stop.Token).ConfigureAwait(false);
+        var reply = await Send(new() { Op = "input_open_v1", Key = _owner, Button = scope == "sky-monitor" ? (LocalConsole ? "sky-monitor-r5" : "sky-monitor-r4") : LocalConsole && scope == "sky" ? "sky-r3" : _supervised ? scope + "-r2" : scope, Text = reference }, 3, _stop.Token).ConfigureAwait(false);
         if (!reply.Ok && !reply.DeliveryUncertain) _requested = false;
         if (!reply.Ok || reply.DeliveryUncertain || reply.Data != Capability || !Current) return false;
         _pulse = RenewAsync();
@@ -61,12 +64,21 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
     private async Task RenewAsync()
     {
         var ct = _stop.Token;
+        int observed = 0, idle = 0;
         while (Current)
         {
             await Task.Delay(1000, ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             if (!Current) return;
-            var r = await Send(new() { Op = "input_pulse_v1", Key = _owner }, 2, ct).ConfigureAwait(false);
-            if (!r.Ok || r.DeliveryUncertain || r.Data != "renewed") { _stop.Cancel(); return; }
+            var batch = Volatile.Read(ref _activeBatch);
+            int serial = batch?.Serial ?? 0;
+            if (observed != serial) { observed = serial; idle = 0; }
+            var r = await Send(new() { Op = "input_pulse_v1", Key = _owner, Delta = serial,
+                Button = batch?.Allowed?.Invoke() == false ? "cut" : "" }, 2, ct).ConfigureAwait(false);
+            bool working = serial > 0 && r.Data == "working";
+            if (!r.Ok || r.DeliveryUncertain || (!working && r.Data != "renewed")) { _stop.Cancel(); return; }
+            // An alive connection without a running worker cannot mask a lost final receipt.
+            if (working || batch == null || !ReferenceEquals(batch, Volatile.Read(ref _activeBatch))) idle = 0;
+            else if (++idle >= 5) { _stop.Cancel(); return; }
         }
     }
     internal async Task<(InputReport? Report, string Error)> ExecuteAsync(string commands, int count, string binding = "",
@@ -78,10 +90,13 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
         int serial = Interlocked.Increment(ref _serial);
         var call = new McpCallFrame { Op = "input_batch_v1", Id = Guid.NewGuid().ToString("N")[..12], Key = _owner,
             Button = binding, Delta = serial, Text = commands, Width = width, Height = height, EndX = sourceWidth,
-            EndY = sourceHeight, X = relative ? 1 : 0, Y = remaining, HoldMs = Math.Min(16000, remainingMs) };
+            EndY = sourceHeight, X = relative ? 1 : 0, Y = remaining, HoldMs = LocalConsole ? int.MaxValue : Math.Min(16000, remainingMs) };
         LastRequest = call.Id;
         long started = Environment.TickCount64;
-        var reply = await Send(call, 20, _stop.Token, progress, voiceCurrent).ConfigureAwait(false);
+        McpReplyFrame reply;
+        if (LocalConsole) Volatile.Write(ref _activeBatch, new ActiveBatch(serial, voiceCurrent));
+        try { reply = await Send(call, LocalConsole ? -1 : 20, _stop.Token, progress, voiceCurrent).ConfigureAwait(false); }
+        finally { if (LocalConsole) Volatile.Write(ref _activeBatch, null); }
         if (_supervised)
         {
             if (progress?.Started != true)
@@ -125,7 +140,7 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
         int sent = root.GetProperty("dispatched").GetInt32(), held = root.GetProperty("held").GetInt32();
         long ticks = root.GetProperty("ticks").GetInt64();
         if (root.GetProperty("serial").GetInt32() != serial || rows.Length != count || rows.Any(x => x is not ("succeeded" or "interrupted" or "failed" or "skipped")) ||
-            sent < 0 || sent > count * 5 || held is < 0 or > 8 || ticks <= 0) return (null, "INPUT_UNKNOWN");
+            sent < 0 || held < 0 || (!LocalConsole && (sent > count * 5 || held > 8)) || ticks <= 0) return (null, "INPUT_UNKNOWN");
         int reason = _supervised ? root.GetProperty("reason").GetInt32() : 0;
         bool attempted = _supervised && root.GetProperty("attempted").GetBoolean();
         var first = root.GetProperty("first_us");
@@ -133,7 +148,8 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
         long elapsed = root.GetProperty("elapsed_us").GetInt64();
         // Only an explicit null can prove no event reached dispatch. A malformed
         // timestamp must never be treated as evidence for removing a pending marker.
-        if (_supervised && (root.EnumerateObject().Count() != (scope == "sky-monitor" ? 10 : 9) || reason is < 0 or > 6 ||
+        if (_supervised && (root.EnumerateObject().Count() != (scope == "sky-monitor" ? 10 : 9) || reason is < 0 or > 7 ||
+            reason == 7 && (!LocalConsole || !attempted || held != 0) ||
             first.ValueKind is not (JsonValueKind.Null or JsonValueKind.Number) || elapsed < 0 ||
             firstUs is < 0 || firstUs > elapsed || (sent > 0 || attempted) && firstUs == null ||
             reason == 5 && !attempted)) return (null, "INPUT_UNKNOWN");

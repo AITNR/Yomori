@@ -81,26 +81,32 @@ impl WindowFrames {
                 || (gpu.scope.is_some() && leased && pending.fence.is_none())
                 || pending.fence != self.input_fence || pending.fence.is_some_and(|(_, floor)| pending.ticks <= floor)
                 || (pending.fence.is_some() && self.input_gpu.as_ref() != Some(&gpu.token))
-                || (leased && pending.owner != self.input_source) || pending.began.elapsed() >= Duration::from_secs(5)
+                || (leased && pending.owner != self.input_source) || (!gpu.live.follow && pending.began.elapsed() >= Duration::from_secs(5))
                 || if v2 { gpu.pinned != Some(pending.luid) || gpu.source.as_ref().map(WindowSource::luid) != gpu.pinned
                     || (!pending.lease.is_empty() && (!owns || pending.lease != call.button)) || (leased && pending.owner.is_empty() && pending.lease.is_empty()) }
                 else { active_adapter(&call.id)? != pending.luid } { return Err("窗口帧确认已过期或不属于当前流".into()); }
             let target = gpu.target.clone();
             let input_gpu = gpu.token.clone();
             let pending = gpu.pending.take().ok_or("窗口帧已确认")?;
-            target.verify()?;
+            if let Some(scope) = gpu.scope { scope.verify_capture(&target)?; } else { target.verify()?; }
             let (_, _, crop) = target.window.geometry()?;
-            if let Some(scope) = gpu.scope { scope.verify(&target)?; }
+            let pinned = v2 && gpu.live.follow && input_gpu.starts_with("win3:");
+            let changed = pinned && !gpu.live.same_generation();
             let (width, height) = gpu.scope.and_then(|s| s.monitor).map_or((crop[2] as i32, crop[3] as i32), |(_, w, h)| (w as i32, h as i32));
             if gpu.scope.is_some() {
                 if !gpu.live.valid_pending(pending.luid, &call.button) { return Err("SKY_FOREGROUND_CHANGED".into()); }
                 gpu.live.confirmed(pending.ticks);
             }
-            let (token, seq) = self.record_bound(&target);
+            let view_only = pinned && (!gpu.live.same_generation() || target.verify().is_err() || !target.sky_focus_safe());
+            if changed || view_only { self.last = None; }
+            let (token, seq) = if view_only {
+                self.sequence += 1;
+                ("window-only".to_owned(), self.sequence)
+            } else { self.record_bound(&target) };
             self.sky_confirmation = pending.fence.map(|release| SkyConfirmation {
                 lease: pending.lease, frame: seq, release, ticks: pending.ticks,
             });
-            self.latest_input = Some((target, pending.began));
+            self.latest_input = (!view_only).then_some((target, pending.began));
             self.input_source = pending.owner;
             self.input_gpu = Some(input_gpu);
             Ok(Frame::McpReply { id: call.id.clone(), ok: true, error: String::new(), width, height,

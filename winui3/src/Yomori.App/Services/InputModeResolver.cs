@@ -5,7 +5,7 @@ internal sealed record InputPolicy(string Strategy, int Horizontal = 100, int Ve
     internal bool Valid => Strategy is "auto" or "absolute" or "relative" && Horizontal is >= 10 and <= 200 && Vertical is >= 10 and <= 200;
 }
 
-internal sealed class InputModeResolver(InputPolicy policy)
+internal sealed class InputModeResolver(InputPolicy policy, bool live = false)
 {
     private string _candidate = "unknown";
     private long _last;
@@ -25,7 +25,7 @@ internal sealed class InputModeResolver(InputPolicy policy)
         if (signal != _candidate)
         {
             _candidate = signal;
-            Mode = "transition";
+            Mode = live ? signal : "transition";
             Epoch++;
             return;
         }

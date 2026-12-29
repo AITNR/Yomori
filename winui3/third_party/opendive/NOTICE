@@ -13,7 +13,7 @@ src/input/executor.rs and named aliases from src/input/keymap.rs. Native command
 families and ordered outcomes use bounded, versioned IPC. The controller owns
 credentials and authorizes gestures; the session agent checks foreground, cursor,
 leases and release evidence. Shared input_commands.rs adapts the same command
-normalization for the session agent and the RTC worker. Holds remain bounded. Literal text/type commands
+normalization for the session agent and the RTC worker. Local interactive holds require a renewable owner and worker progress; legacy limits remain unchanged. Literal text/type commands
 use the focused, verified editor in the authorized session, without the clipboard.
 No upstream account pool, recording or direct controller desktop injection.
 SkydiveRTC.dll is an external dependency of the installed Codex desktop app;

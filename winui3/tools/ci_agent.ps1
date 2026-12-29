@@ -36,7 +36,12 @@ foreach ($filter in @(
     'stats::tests::', 'monitor::tests::', 'wts::tests::', 'desktop::tests::', 'gui_replay::tests::',
     'shot::tests::', 'session::tests::', 'runner::tests::log_pump_', 'runner::tests::process_poll_'
 )) {
-    Test-AgentSuite $filter | Out-Null
+    if ($filter -eq 'window_input::automation::tests::') {
+        $suite = Test-AgentSuite $filter
+        foreach ($name in @('local_plan_preserves_axes_holds_and_release', 'local_control_requires_matching_source_and_progress')) {
+            if (-not ($suite -match "::$name \.\.\. ok")) { throw "Missing local input test: $name" }
+        }
+    } else { Test-AgentSuite $filter | Out-Null }
 }
 Test-AgentSuite 'wgc_capture::export::measured_span_preserves_result_and_reports_failure_cost' -Expected 1 | Out-Null
 foreach ($case in @('recovery::stale_pid_and_child_are_both_vetoes', 'runner::missing_entry_is_not_access_denied_or_a_successful_task')) {

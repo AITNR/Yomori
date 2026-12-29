@@ -234,6 +234,16 @@ internal static class SkydiveChecks
         }
         static void Delta(JsonObject cmd, int dx, int dy) => Require(cmd.Count == 3 && cmd["type"]!.GetValue<string>() == "move_relative" &&
             cmd["dx"]!.GetValue<int>() == dx && cmd["dy"]!.GetValue<int>() == dy);
+        var liveMode = new InputModeResolver(new("auto"), live: true);
+        liveMode.Sample(1,"relative");
+        Require(liveMode.Stable && liveMode.Mode == "relative");
+        liveMode.Sample(2,"absolute");
+        Require(liveMode.Stable && liveMode.Mode == "absolute");
+        Delta(SkyPointer.ForInput(Cmd("wide", new { type = "move", x = new { relative = 800 }, y = new { relative = -650 } }),
+            "relative", true, new("auto",150,50,true), live: true),1200,325);
+        Denied(() => SkyPointer.ForInput(Cmd("mix", new { type = "move", x = 600, y = new { relative = -650 } }),
+            "relative", true, new("auto"), live: true));
+        Console.WriteLine("PASS Skydive live axes: one frame, full delta, no mixed-axis rotation");
         var x = new { type = "move", x = new { relative = -80 } };
         var y = new { type = "move", y = new { relative = 72 } };
         var diagonal = new { type = "move", x = new { relative = 13.75 }, y = new { relative = -16.1 } };
@@ -427,6 +437,14 @@ internal static class SkydiveChecks
         Require(tail.RootElement.GetProperty("results")[1].GetProperty("s").GetString() == "skipped");
         var partial = new SkyCommandGroup(6, 6, [new("a", new JsonObject { ["type"] = "key" }, 1),
             new("b", new JsonObject { ["type"] = "key" }, 2), new("c", new JsonObject { ["type"] = "text" }, 3)]);
+        var releasedPrefix = new SkyCommandGroup(10, 10, [new("one", new JsonObject { ["type"] = "key" }, 1),
+            new("two", new JsonObject { ["type"] = "key" }, 2), new("three", new JsonObject { ["type"] = "text" }, 3)]);
+        releasedPrefix.Interrupt(1, 1691011200000L, end: false);
+        Require(releasedPrefix.Interrupted && releasedPrefix.Complete && !releasedPrefix.Finish);
+        using var localResult = JsonDocument.Parse(releasedPrefix.TakeReceipt());
+        Require(localResult.RootElement.GetProperty("results").EnumerateArray().Select(v => v.GetProperty("s").GetString())
+            .SequenceEqual(new[] { "succeeded", "interrupted", "skipped" }));
+        Console.WriteLine("PASS Skydive partial group: one receipt without closing the local round");
         partial.Interrupt(1, 1691011200000L);
         Require(partial.Interrupted && partial.Complete && partial.Finish);
         using var interrupted = JsonDocument.Parse(partial.TakeReceipt());
@@ -537,7 +555,7 @@ internal static class SkydiveChecks
             Require(control.BeginInitial(Sentinel) && !control.BeginInitial(Sentinel));
             Require(control.HasInstruction && control.TakeInstruction() == null && states.SequenceEqual(new[] { "queued" }));
             control.FrameReady(); control.Ready(); control.ToggleMic(100);
-            Require(!control.PreparingMic && !control.Voice.Enabled && !control.SubmitLocal("duplicate"));
+            Require(!control.PreparingMic && control.Voice.Enabled && !control.SubmitLocal("duplicate"));
             var admission = new SkyTextStart();
             int writes = 0;
             string? eventId = null;
@@ -702,22 +720,23 @@ internal static class SkydiveChecks
         Require(frames.Expired(76000));
         control.ToggleMic(61001);
         control.PublishedVideo(true, 61200);
-        Require(!control.Voice.Enabled && control.PreparingMic);
+        Require(control.Voice.Enabled && !control.PreparingMic);
         control.PublishedVideo(true, 61400);
         Require(control.Voice.Enabled && !control.PreparingMic);
         control.CheckMic(61751);
-        Require(control.Voice.Enabled && control.Voice.Suspended);
+        Require(control.Voice.Enabled && !control.Voice.Suspended);
         control.PublishedVideo(false, 62000);
         Require(!control.StaticSharing && control.Voice.Enabled && !control.Voice.Suspended);
         control.ToggleMic(62000);
         Require(!control.Voice.Enabled);
         control.ToggleMic(62001);
         control.CheckMic(64401);
-        Require(!control.PreparingMic && !control.Voice.Enabled);
+        Require(!control.PreparingMic && control.Voice.Enabled);
         control.WaitForFrame();
         Require(!control.SubmitLocal("stale"));
         control.PublishedVideo(true, 66000);
-        Require(control.StaticSharing && !control.Voice.Enabled && !control.HasInstruction);
+        Require(control.StaticSharing && control.Voice.Enabled && !control.HasInstruction);
+        control.ToggleMic(66000);
         control.ToggleMic(66001); control.PublishedVideo(true, 66100); control.PublishedVideo(true, 66200);
         Require(control.Voice.Enabled && control.Connected);
         control.ToggleMic(66201);
@@ -814,7 +833,7 @@ internal static class SkydiveChecks
         long mic = control.Voice.Enable();
         Require(mic > 0 && control.SubmitLocal("unsent"));
         control.WaitForFrame(); control.WaitForFrame();
-        Require(control.Connected && control.WaitingForFrame && !control.MediaReady && control.Voice.Suspended &&
+        Require(control.Connected && control.WaitingForFrame && !control.MediaReady && !control.Voice.Suspended &&
             control.Voice.Current(mic) && control.Voice.Enable() == 0 && !control.SubmitLocal("stale") &&
             control.TakeInstruction() == null && phases.SequenceEqual(new[] { "queued", "discarded" }));
         control.PublishedVideo(false, 600);
@@ -1076,6 +1095,21 @@ internal static class SkydiveChecks
             Require(!bounded.Enabled && !bounded.Push(attempt, samples, 960) && bounded.Authorized(attempt, long.MaxValue));
             bounded.EndRound();
             Require(!bounded.Authorized(attempt, long.MaxValue));
+            var stream = new SkyVoiceGate(() => testClock) { Interactive = true };
+            stream.SetReady(); stream.VideoPublished(); long opened = stream.Enable();
+            testClock += 60_000;
+            System.Runtime.InteropServices.Marshal.Copy(new short[960], 0, samples, 960);
+            Require(stream.Push(opened, samples, 960));
+            var quiet = stream.Take()!;
+            stream.Commit(quiet, flag => Require(flag == 1));
+            testClock += 1500;
+            stream.Acknowledge(new(opened, 1, 0));
+            Require(stream.Enabled && stream.AudioDelivered && stream.Authorized(opened, testClock + 1));
+            stream.EndRound(); stream.Acknowledge(new(opened, 1, 0));
+            Require(stream.Enabled && !stream.AudioDelivered);
+            stream.Mute(); long nextOpen = stream.Enable(); stream.Acknowledge(new(opened, 1, 0));
+            Require(nextOpen > opened && !stream.AudioDelivered && stream.Enabled);
+            Console.WriteLine("PASS Skydive interactive microphone: quiet PCM, video gap, late ACK and mute generation");
             Console.WriteLine("PASS Skydive continuous mic: long clock, gap, end, fresh speech, late ACK and deliberate mute");
             Console.WriteLine("PASS Skydive microphone generations: mute, late receipt, drop, stale commit");
             control.Disconnect();

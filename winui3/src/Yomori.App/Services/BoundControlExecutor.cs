@@ -8,7 +8,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
 {
     private const int ExternalLimit = 60;
     internal bool AtLimit => !localHeader && Confirmed >= ExternalLimit;
-    private readonly InputModeResolver _mode = new(policy);
+    private readonly InputModeResolver _mode = new(policy, localHeader);
     private readonly SkySampleGate _sampling = new();
     internal Task<SkySampleGate.Lease> ReadAsync(CancellationToken token) => _sampling.ReadAsync(token);
     internal bool CanSample => _session?.Current == true && !_reserved && !_uncertain && (!_crossing || _transition.Ready) && _held == 0 && !FreeRdpChannelInput.HasPending;
@@ -24,9 +24,10 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     private bool _uncertain, _releasing;
     private bool _crossing;
     private readonly SkyDesktopTransition _transition = new();
+    internal bool ReleaseOnChange { get; private set; }
     internal bool AwaitingDestination { get; private set; }
     private long _switchUntil;
-    internal bool ObserveOnly => slot.DesktopControl && _binding == "monitor-only";
+    internal bool ObserveOnly => slot.DesktopControl && _binding == "monitor-only" || localHeader && _binding == "window-only";
     private CodexFailure InputFailure(CodexIssue issue)
     {
         FailureLog.Write("sky.input-failure", correlation: _session?.LastRequest, code: (int)issue, localOnly: true, level: FailureLog.Level.Warning);
@@ -69,7 +70,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     internal async Task OpenAsync(CancellationToken ct)
     {
         var t = slot.Window.Target;
-        _session = new(t.Server, t.Generation, t.Epoch, slot.DesktopControl ? "sky-monitor" : slot.Window.Scope == SkyScope.SessionDesktop ? "sky-desktop" : "sky", slot.ControlSource, ct);
+        _session = new(t.Server, t.Generation, t.Epoch, slot.DesktopControl ? "sky-monitor" : slot.Window.Scope == SkyScope.SessionDesktop ? "sky-desktop" : "sky", slot.ControlSource, ct) { LocalConsole = localHeader };
         if (!await _session.OpenAsync()) throw new CodexFailure("请更新配套代理并重新连接，或等待当前控制者释放。", CodexIssue.Target);
         _writes = Reports = Dispatched = ReleasedReports = 0;
     }
@@ -94,6 +95,10 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         _sentAt = _since = _targetSince = 0;
         // A release in flight still needs its own acknowledged QPC. Neither this
         // empty poll nor a preceding down-frame can settle or cancel that proof.
+        if (localHeader)
+        {
+            return; // idle is not a failed input. Wait for a genuine publication.
+        }
         if (_crossing) { _transition.Gap(); return; }
         if (_releasing) return;
         // A fully released dispatch has its own three-second evidence timer. A single
@@ -105,7 +110,14 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     internal void Sent(int width, int height)
     {
         if (_session?.Current != true) throw new CodexFailure("输入会话已失效或按住超时，已停止。", CodexIssue.Target);
-        if (_crossing)
+        if (localHeader && (_binding != slot.ConfirmedBinding || slot.ForegroundChanged))
+        {
+            if (_held != 0) ReleaseOnChange = true;
+            _mode.Reset();
+            _since = _targetSince = 0;
+            // Preserve the in-flight delivery/release QPC across a scene change.
+        }
+        else if (_crossing)
         {
             if (_held != 0 || !slot.DesktopControl || slot.ConfirmedBinding == "monitor-only") throw InputFailure(CodexIssue.InputTarget);
             if (slot.ForegroundChanged) { _mode.Reset(); _since = 0; }
@@ -128,7 +140,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         if (_targetSince == 0 || _binding != slot.ConfirmedBinding) _targetSince = _sentAt;
         _binding = slot.ConfirmedBinding;
         _width = width; _height = height;
-        if (slot.ConfirmedBinding != "desk3:change" && SkySampleGate.Evidence(slot.Sampled, slot.VideoTicks, _floor))
+        if (slot.ConfirmedBinding is not ("desk3:change" or "desk3:wait" or "monitor-only" or "window-only") && SkySampleGate.Evidence(slot.Sampled, slot.VideoTicks, _floor))
             _ticks = slot.VideoTicks;
         else if (!_crossing) return;
         var pulse = _published;
@@ -140,7 +152,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         try
         {
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            limit.CancelAfter(TimeSpan.FromSeconds(3));
+            if (!localHeader) limit.CancelAfter(TimeSpan.FromSeconds(3));
             while (_ticks <= _floor) await _published.Task.WaitAsync(limit.Token);
             ct.ThrowIfCancellationRequested();
         }
@@ -153,6 +165,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     }
     internal async Task ReleaseAsync(CancellationToken ct)
     {
+        ReleaseOnChange = false;
         if (_held == 0) return;
         _releasing = true;
         try
@@ -198,16 +211,16 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         using var turn = await _sampling.DispatchAsync(ct, () => CanSample && _sentAt != 0 &&
             (NeedsRefresh || Environment.TickCount64 - _sentAt is >= 950 and < 1500));
         if (originalBinding != _binding || pointer && originalMode != _epoch)
-            throw new SkyRefusal(SkyDeny.Superseded, originalBinding != _binding ? 7 : _binding == "monitor-only" ? 8 : 9);
+            throw new SkyRefusal(SkyDeny.Superseded, originalBinding != _binding ? 7 : ObserveOnly ? 8 : 9);
         ct.ThrowIfCancellationRequested();
         check();
         var oldest = items.Min(i => i.Received);
         if (items.Any(i => !authorized(i.Received))) throw new SkyRefusal(SkyDeny.Superseded, 10);
-        if (Environment.TickCount64 - oldest is < 0 or >= 5000) throw new SkyRefusal(SkyDeny.Stale);
+        if (oldest > Environment.TickCount64 || (!localHeader || group.TargetBinding == null) && Environment.TickCount64 - oldest >= 5000) throw new SkyRefusal(SkyDeny.Stale);
         if (_sentAt == 0 || Environment.TickCount64 - _sentAt >= 1500 || oldest < _targetSince ||
-            _binding is null or "monitor-only" || FrameReplyValidation.DesktopWaiting(_binding) || group.TargetBinding != null && group.TargetBinding != _binding ||
+            _binding is null or "monitor-only" or "window-only" || FrameReplyValidation.DesktopWaiting(_binding) || group.TargetBinding != null && group.TargetBinding != _binding ||
             pointer && (!_mode.Stable || oldest < _since || group.Scene.HasValue && group.Scene != _epoch))
-            throw new SkyRefusal(SkyDeny.Mode, _binding == "monitor-only" ? 8 : 11);
+            throw new SkyRefusal(SkyDeny.Mode, ObserveOnly ? 8 : 11);
         group.TargetBinding ??= _binding;
         if (pointer) group.Scene ??= _epoch;
         var actions = new JsonArray();
@@ -216,7 +229,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
             slot.DesktopControl && slot.Pointer?.Shell == false);
         foreach (var item in items)
         {
-            var body = SkyPointer.ForInput(item, _mode.Mode, application, policy);
+            var body = SkyPointer.ForInput(item, _mode.Mode, application, policy, localHeader);
             costs[actions.Count] = item.Kind == "release" ? 0 : item.Kind == "click" ? body["count"]!.GetValue<int>() : 1;
             actions.Add(body);
         }
@@ -228,7 +241,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         bool newMarker = !_reserved;
         _marker ??= FreeRdpChannelInput.Reserve(slot.Window.Target.WindowsSession);
         var binding = _binding;
-        bool canSwitch = slot.DesktopControl && items is [{ Kind: "click" or "key" }] && newMarker && _held == 0;
+        bool canSwitch = !localHeader && slot.DesktopControl && items is [{ Kind: "click" or "key" }] && newMarker && _held == 0;
         _crossing = canSwitch;
         if (canSwitch)
         {
@@ -259,11 +272,12 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
                 // preflight refusal can settle this move. Keep the marker until the
                 // normal interrupted-group release gets its own report and new frame.
                 if (!newMarker && _held != 0 && session.Current && progress.Flushed &&
-                    items.Length == 1 && actions[0]?["type"]?.GetValue<string>() == "move_relative" &&
-                    result.Error is "INPUT_DURATION" or "INPUT_RELATIVE" or "INPUT_MODE" or "INPUT_POLICY")
+                    (localHeader || items.Length == 1 && actions[0]?["type"]?.GetValue<string>() == "move_relative") &&
+                    result.Error is "INPUT_DURATION" or "INPUT_RELATIVE" or "INPUT_MODE" or "INPUT_POLICY" or "INPUT_TARGET" or "INPUT_CURSOR" or "INPUT_POSITION" or "INPUT_KEYS" or "INPUT_DUPLICATE_DOWN")
                 {
                     ct.ThrowIfCancellationRequested(); check();
-                    group.Interrupt(0, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                    _uncertain = false;
+                    group.Interrupt(0, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), !localHeader);
                     return 0;
                 }
                 if (newMarker && _held == 0 && (notWritten || refusal > 0 && session.Current))
@@ -279,7 +293,11 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
                     check();
                     if (notWritten && result.Error == "VOICE_RETIRED") throw new SkyRefusal(SkyDeny.Voice);
                     if (notWritten) throw InputFailure(CodexIssue.InputNotSent);
-                    if (refusal is 2 or 8) throw InputFailure(CodexIssue.InputTarget);
+                    if (refusal is 2 or 8)
+                    {
+                        if (localHeader) throw new SkyRefusal(SkyDeny.Superseded, 7);
+                        throw InputFailure(CodexIssue.InputTarget);
+                    }
                     if (refusal is 1 or 9) NoFrame();
                     throw new SkyRefusal(refusal switch { 1 or 9 => SkyDeny.Stale, 3 => SkyDeny.Mode, 4 => SkyDeny.Cursor,
                         5 => SkyDeny.Position, 6 => SkyDeny.Hold, _ => SkyDeny.Policy });
@@ -293,7 +311,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
             Record(report);
             int completed = report.MatchedPrefix(costs);
             bool switchConfirmed = canSwitch && report.Handoff && completed == 1 && report.Held == 0;
-            bool mismatch = report.Handoff && !switchConfirmed || !switchConfirmed && binding != _binding;
+            bool mismatch = report.Handoff && !switchConfirmed || !localHeader && !slot.DesktopControl && !switchConfirmed && binding != _binding;
             _crossing = switchConfirmed;
             if (completed != items.Length || mismatch)
             {
@@ -305,7 +323,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
                 FailureLog.Write("sky.input-completed", correlation: session.LastRequest, code: report.Dispatched,
                     observations: report.Held, localOnly: true, level: FailureLog.Level.Warning);
                 if (completed < 0 || mismatch) throw InputFailure(CodexIssue.InputUnconfirmed);
-                if (report.Attempted)
+                if (report.Attempted && !(localHeader && report.Reason == 7 && report.Held == 0))
                 {
                     // Preserve the known prefix for K, but never retire the marker or
                     // re-enter the queue on an ambiguous partial row.
@@ -317,11 +335,12 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
             _held = report.Held; _floor = report.Ticks; _uncertain = false;
             if (switchConfirmed && _ticks > _floor && !slot.Sampled && slot.VideoTicks == _ticks)
                 _transition.Publish(_binding, slot.FrameSequence);
+            if (localHeader && _held != 0 && binding != _binding) ReleaseOnChange = true;
             if (noInput) Complete();
             else await EvidenceAsync(ct);
             AwaitingDestination = switchConfirmed;
             Confirmed += report.Dispatched;
-            if (completed < items.Length) group.Interrupt(completed, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            if (completed < items.Length) group.Interrupt(completed, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), !localHeader);
             return completed;
         }
         finally { InFlight = null; pendingRead?.Settle(false); }
