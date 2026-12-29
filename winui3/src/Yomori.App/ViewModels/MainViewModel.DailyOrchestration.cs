@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Yomori.Models;
 using Yomori.Services;
+using Yomori.UseCases.Scheduling;
 
 namespace Yomori.ViewModels;
 
@@ -92,7 +93,7 @@ public sealed partial class MainViewModel
 
     internal async Task<string> StartDailyPlanAsync(DateOnly day, long expectedRevision)
     {
-        if (_dailyStarting || _pendingScriptStarts > 0 || ScriptTransferGate.BlocksStart
+        if (_dailyStarting || StartPending || ScriptTransferGate.BlocksStart
             || (IsRunning && _runAbortRequested))
             return "当前正在启动、停止或传输脚本，请稍后再试。";
         if (day != DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local)) return "只可手动启动今天的安排。";
@@ -154,8 +155,8 @@ public sealed partial class MainViewModel
                     return;
                 }
 
-                if (!IsRunning) StartCore(plan, ChannelLaunchPolicy.OnlineOnly);
-                else AddDailyScopes(plan);
+                CalendarSchedule.Dispatch(IsRunning, () => StartCore(plan, ChannelLaunchPolicy.OnlineOnly),
+                    () => AddDailyScopes(plan));
                 var batchId = _runBatch.Id;
                 try { DailyPlans.NoteBatch(day, claim.Token, batchId); }
                 catch (Exception error) { FailureLog.Write("daily-plan.link-batch", error, batchId); }
@@ -245,8 +246,38 @@ public sealed partial class MainViewModel
         RdpChannelSession? local = null;
         if (plan.LocalTasks.Count > 0) local = RegisterDailyScope(null, plan.LocalTasks.Count);
         var remote = new List<ChannelPlan>();
+        var registered = new List<(ChannelPlan Plan, RdpChannelSession Session)>();
         foreach (var entry in plan.ToLaunch)
-            if (RegisterDailyScope(entry.Channel, entry.Tasks.Count) is not null) remote.Add(entry);
+        {
+            var session = RegisterDailyScope(entry.Channel, entry.Tasks.Count);
+            if (session is null) continue;
+            registered.Add((entry, session));
+        }
+        if (contexts is not null)
+        {
+            foreach (var (entry, session) in registered)
+            {
+                if (!contexts.TryGetValue(entry.Channel.Id, out var context))
+                {
+                    FailureLog.Write("calendar.context-missing", correlation: _runBatch.Id,
+                        level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+                    FinishScopeStartup(session, "缺少日历派发占用", _runBatch.Id, commandId: null);
+                    continue;
+                }
+                if (!BindCalendarSession(session, context, _runBatch.Id))
+                {
+                    FailureLog.Write("calendar.session-binding-rejected", correlation: _runBatch.Id,
+                        level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+                    FinishScopeStartup(session, "日历会话归属已变化", _runBatch.Id, commandId: null);
+                    continue;
+                }
+                remote.Add(entry);
+            }
+        }
+        else
+        {
+            foreach (var (entry, _) in registered) remote.Add(entry);
+        }
         RaiseSessionsChanged();
         if (local is not null) StartLocalRun(local, plan.LocalTasks);
         if (remote.Count > 0) _ = RunChannelsAsync(remote, policy: policy, contexts: contexts);
@@ -258,7 +289,7 @@ public sealed partial class MainViewModel
         var id = channel?.Id ?? "";
         if (ActiveRunForScope(id) is not null) return null;
         var run = CreateRunSession(channel, count);
-        if (!_runBatch.Register(run))
+        if (!_runObserver.Register(_runBatch, run, "daily"))
         {
             FailureLog.Write("daily-plan.scope-registration-rejected", correlation: _runBatch.Id);
             return null;

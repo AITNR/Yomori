@@ -954,6 +954,18 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     [JsonIgnore]
     public bool HasEnabledSubtasks => !IsFinishTask && Subtasks?.Exists(step => step?.Enabled == true) == true;
 
+    // Only the detached legacy editor calls this when it replays a list-valued snapshot.
+    // Preserve the original text setter's single-notification contract for TwoWay bindings.
+    internal void NotifyDetachedKeywordText(string listProperty)
+    {
+        switch (listProperty)
+        {
+            case nameof(ProcessKeywords): OnPropertyChanged(nameof(ProcessKeywordsText)); break;
+            case nameof(WindowKeywords): OnPropertyChanged(nameof(WindowKeywordsText)); break;
+            case nameof(ExternalLogKeywords): OnPropertyChanged(nameof(ExternalLogKeywordsText)); break;
+        }
+    }
+
     public TaskConfig Clone()
     {
         var copy = (TaskConfig)MemberwiseClone();

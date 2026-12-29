@@ -95,6 +95,32 @@ class DispatchChecks(unittest.TestCase):
             self.assertNotIn("DispatchNextAction.Settle", cases[kind])
         self.assertNotIn("DispatchNextAction", source(SERVICES / "RunBatch.cs"))
 
+    def test_replacement_fixture_checks_independent_event_and_log_sequences(self):
+        fixture = source(WINUI / "tests/RunnerMemoryChecks/DispatchObservationChecks.cs")
+        replacement = fixture.split("private static void CheckSharedGatewayReplacement()", 1)[1].split(
+            "private static void CheckPostTransportWriteFailure()", 1)[0]
+        self.assertIn("Kind = RdpEventKinds.Finished, Seq = 90, IsAbnormal = true", replacement)
+        self.assertIn('var oldLine = new RdpLiveLog { CommandId = old.CommandId, Seq = long.MaxValue, Message = "old tail" };', replacement)
+        self.assertIn("current.ApplyLiveLogs(next.CommandId, mixed.Offset, mixed.Logs);", replacement)
+        self.assertIn("current.ExternalLogs.SequenceEqual([first, second, tail])", replacement)
+        self.assertIn("retired.ExternalLogs.SequenceEqual([oldLine])", replacement)
+        self.assertIn("retired.ExternalLogs is [{ Seq: long.MaxValue,", replacement)
+        self.assertIn("retired.Events is [{ Seq: 90 }]", replacement)
+        session = source(SERVICES / "RdpChannelSession.cs")
+        append = session.split("private bool AddLiveLog(RdpLiveLog log)", 1)[1].split(
+            "private void ResetLiveLogCursor", 1)[0]
+        self.assertLess(append.index("!string.Equals(log.CommandId, _liveLogCommandId, StringComparison.Ordinal)"),
+                        append.index("_lastLiveLogSeq = log.Seq;"))
+        self.assertIn("ExternalLogs.Add(log);", append)
+        self.assertNotIn("log.Seq =", append)
+
+        release = fixture.split("private static void CheckReleaseFailure()", 1)[1].split(
+            "private static void CheckInterleavedChannels()", 1)[0]
+        self.assertLess(release.index("batch.Observe(session, new(DispatchFactKind.Completed, id, Result: DispatchExecutionResult.Failed))"),
+                        release.index("batch.TryComplete(session, Failure)"))
+        self.assertIn("observed.State.Settled", release)
+        self.assertIn("batch.IsPending(session) && batch.Results.Count == 0 && gateway.Releases.Count == 0", release)
+
     def test_runner_registration(self):
         runner = source(WINUI / "tests/RunnerMemoryChecks/Program.cs")
         tests = runner.split("var tests = ", 1)[1].split("var failures = ", 1)[0]

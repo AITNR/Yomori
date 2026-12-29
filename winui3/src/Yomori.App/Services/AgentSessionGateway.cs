@@ -22,7 +22,7 @@ using Yomori.Models;
 
 namespace Yomori.Services;
 
-public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
+public sealed class AgentSessionGateway : IRdpChannelGateway, IConditionalCommandWriter, ITaskStallProbe, IDisposable
 {
     private readonly AgentSessionServer _server;
     private readonly string _endpoint;
@@ -44,7 +44,9 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     /// <summary>主控投影序号独立递增，代理序号只用于接收去重。</summary>
     private long _maxLogSeq;
     private long _rawLogSeq;
-    private long _lastModelCaptureSeq;
+    // 原始代理序号；只和同一个到达循环里的原始 LogFrame.Seq 比较，不能与投影序号混用。
+    private long _lastRuleCaptureRawSeq;
+    // 旧协议字段启用时，主控通过 CaptureTail 请求规则截图；模型结果不再参与请求。
     private bool _captureModelErrors;
 
     /// <summary>
@@ -55,6 +57,9 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
     /// </summary>
     private readonly AgentLogProjector? _logProjector;
     private bool _analyzeLogs;
+    // Only a fully configured, transport-confirmed command may reuse the stateful projector.
+    // Until setup succeeds its log rows are retained for archive only; ACK/status remain live.
+    private bool _logSetupDegraded;
 
     private readonly Task _pumpTask;
     private readonly Action<StatsFrame>? _statsSink;
@@ -120,10 +125,14 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         // TCP 没有共享目录；保留方法只为与文件桥同接口。
     }
 
-    public bool WriteCommand(RdpCommand command) => WriteCommandCore(command, null);
-    internal bool WriteConditionalCommand(RdpCommand command, string generation) => WriteCommandCore(command, generation);
+    public bool WriteCommand(RdpCommand command) => WriteCommandCore(command, null, null);
+    public bool WriteCommand(RdpCommand command, Action onTransportWritten) => WriteCommandCore(command, null, onTransportWritten);
+    string? IConditionalCommandWriter.CurrentGeneration => _server.CurrentGeneration;
+    Task<bool> ITaskStallProbe.ProbeTaskStallAsync(string generation) => _server.ProbeTaskStallAsync(generation);
+    bool IConditionalCommandWriter.TryWriteAtGeneration(RdpCommand command, string generation, Action onTransportWritten) =>
+        WriteCommandCore(command, generation, onTransportWritten);
 
-    private bool WriteCommandCore(RdpCommand command, string? generation)
+    private bool WriteCommandCore(RdpCommand command, string? generation, Action? onTransportWritten)
     {
         LastError = string.Empty;
         if (!IsOnline)
@@ -172,6 +181,8 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                 sent = _server.SendCommand(frame, out error, generation);
                 if (sent)
                 {
+                    _logSetupDegraded = true;
+                    onTransportWritten?.Invoke();
                     ResetStatus(command.Id);
                     _captureModelErrors = command.EnableModelLogErrorScreenshot;
                     if (_logProjector is not null)
@@ -181,6 +192,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                             .Where(keyword => !string.IsNullOrWhiteSpace(keyword)).ToArray());
                         _analyzeLogs = command.Tasks.Any(task => task.Enabled && task.ExternalLogActive);
                     }
+                    _logSetupDegraded = false;
                 }
             }
         }
@@ -231,7 +243,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             _lastLogSeq = 0;
             _maxLogSeq = 0;
             _rawLogSeq = 0;
-            _lastModelCaptureSeq = 0;
+            _lastRuleCaptureRawSeq = 0;
             _logProjector?.Reset();
         }
         LastError = string.Empty;
@@ -242,6 +254,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         lock (_gate)
         {
             if (!string.Equals(commandId, _currentId, StringComparison.Ordinal)) return;
+            _server.EndRawLogArchive(commandId);
             _captureModelErrors = false;
             if (_logProjector is null) return;
             _analyzeLogs = false;
@@ -301,7 +314,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
             // 心跳 / 日志中断（缺口 #6）：这条 1 Hz 的读路径是唯一稳定的节拍源 ——
             // 代理侧不会知道主控面板上已经多久没刷新了，只有这里能补。
             // 必须在取快照**之前**入队，否则这一拍补出来的行要等下一拍才显示。
-            if (_logProjector is not null && Volatile.Read(ref _disposed) == 0)
+            if (!_logSetupDegraded && _logProjector is not null && Volatile.Read(ref _disposed) == 0)
             {
                 LogFrame? template = null;
                 foreach (var queued in _logs)
@@ -323,7 +336,10 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                         FailureLog.Write("catch-route.delegated.agent-session-gateway.try-read-live-logs.5a1223b1", handledRoute: true);
                     _tickFailure.Report(error, _currentId);
                 }
-                // The remote run may continue during a disconnect. Resume only when new logs arrive.
+            }
+            // The remote run may continue during a disconnect. Release usage even if setup failed.
+            if (_logProjector is not null && Volatile.Read(ref _disposed) == 0)
+            {
                 if (!_server.IsOnline) ReleaseLogModel(_logProjector);
             }
 
@@ -367,20 +383,25 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         (status.Phase is "done" or "stopped" or "error" ||
          status.Events?.Any(e => e?.Kind == RdpEventKinds.Finished) == true);
 
+    private void TryRequestRuleErrorCaptureLocked(LogFrame log)
+    {
+        if (!_captureModelErrors || log.CaptureTail == 0 || !string.IsNullOrEmpty(log.RawCaptureId) ||
+            log.Seq <= _lastRuleCaptureRawSeq || CurrentRunIsTerminal ||
+            !ExternalLogFilter.IsScreenshotError(log.Message ?? string.Empty)) return;
+        var captureId = Guid.NewGuid().ToString("N")[..12];
+        if (!_server.SendLogErrorCapture(log.Id, log.TaskName, captureId, log.CaptureTail, log.CaptureConnectionGeneration))
+            return;
+        _lastRuleCaptureRawSeq = log.Seq;
+        log.RawCaptureId = captureId;
+    }
+
     internal string? TryCaptureModelLogError(string commandId, RdpLiveLog log)
     {
-        if (log.CommandId != commandId || log.CaptureTail == 0 || log.AnalysisErrors.Count == 0 ||
-            !string.IsNullOrEmpty(log.RawCaptureId)) return null;
-        lock (_gate)
-        {
-            if (_disposed != 0 || !_captureModelErrors || commandId != _currentId || CurrentRunIsTerminal ||
-                log.Seq <= _lastModelCaptureSeq) return null;
-            _lastModelCaptureSeq = log.Seq;
-        }
-
-        var captureId = Guid.NewGuid().ToString("N")[..12];
-        return _server.SendLogErrorCapture(commandId, log.TaskName, captureId, log.CaptureTail, log.CaptureConnectionGeneration)
-            ? captureId : null;
+        // 兼容旧调用和旧测试的入口。截图只由 HandleIncomingFrame 的原始规则错误请求，
+        // 模型摘要、模型失败或模型漏判都不能再生成抓图标识。
+        _ = commandId;
+        _ = log;
+        return null;
     }
 
     public bool SupportsPause => _server.SupportsPause;
@@ -464,6 +485,12 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
                     case LogFrame log:
                         if (!string.Equals(log.Id, _currentId, StringComparison.Ordinal) || log.Seq <= _rawLogSeq) break;
                         _rawLogSeq = log.Seq;
+                        if (_logSetupDegraded)
+                        {
+                            EnqueueProjected(ArchiveOnlyAfterSetupFailure(log));
+                            break;
+                        }
+                        TryRequestRuleErrorCaptureLocked(log);
                         if (_analyzeLogs && _logProjector is { ModelUsage: null } projector)
                         {
                             try
@@ -533,6 +560,19 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
         _cts.Dispose();
     }
 
+    private static LogFrame ArchiveOnlyAfterSetupFailure(LogFrame frame)
+    {
+        return new LogFrame
+        {
+            Id = frame.Id, Seq = frame.Seq, Time = frame.Time, TaskName = frame.TaskName,
+            Level = frame.Level, ArchiveMessage = frame.Message, Message = string.Empty,
+            Kind = string.Empty, Compact = false, IsAbnormal = false,
+            AnalysisErrors = Array.Empty<AnalyzedTaskError>(), AnalysisComplete = false,
+            AnalysisModelIdentity = string.Empty, AnalysisModelGeneration = 0,
+            CaptureTail = 0, RawCaptureId = string.Empty, CaptureConnectionGeneration = null,
+        };
+    }
+
     private IReadOnlyList<LogFrame> ProjectIncomingLog(LogFrame frame)
     {
         if (_logProjector is not null)
@@ -550,6 +590,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IDisposable
 
     private void EnqueueProjected(LogFrame frame)
     {
+        if (_logProjector is not null) frame.CaptureTail = 0;
         frame.Seq = ++_maxLogSeq;
         _logs.Enqueue(frame);
         while (_logs.Count > 4000)

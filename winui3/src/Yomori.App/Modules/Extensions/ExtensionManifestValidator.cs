@@ -5,6 +5,8 @@ using static Yomori.Modules.Extensions.ExtensionContract;
 
 namespace Yomori.Modules.Extensions;
 
+internal sealed record ExtensionDataPackRead(ExtensionManifest? Manifest, string? StableId, string? Failure);
+
 /// <summary>只处理宿主显式提供的描述和有界清单，不访问扩展目录。</summary>
 internal sealed class ExtensionManifestValidator
 {
@@ -23,12 +25,13 @@ internal sealed class ExtensionManifestValidator
         }
     }
 
-    internal ExtensionManifest ReadDataPack(ReadOnlyMemory<byte> utf8)
+    internal ExtensionManifest ReadDataPack(ReadOnlyMemory<byte> utf8, Action<string>? captureId = null, ExtensionTraceSink? trace = null)
     {
         Require(utf8.Length is > 0 and <= MaxManifestBytes, "扩展清单为空或超过大小限制。");
         return ReadJson<ExtensionManifest>(utf8, 4, "扩展清单", root =>
         {
             Require(root.ValueKind == JsonValueKind.Object, "扩展清单必须是对象。");
+            CaptureIdentifier(root, captureId, trace);
             var fields = new HashSet<string>(StringComparer.Ordinal);
             foreach (var property in root.EnumerateObject())
             {
@@ -41,15 +44,35 @@ internal sealed class ExtensionManifestValidator
             if (!root.TryGetProperty("contractMajor", out var major) || major.ValueKind != JsonValueKind.Number ||
                 !major.TryGetInt32(out var contractMajor)) throw new InvalidDataException("契约主版本必须是整数。");
 
-            return Validate(new ExtensionManifest(ExtensionKind.DataPack, Text(root, "id"),
+            var manifest = new ExtensionManifest(ExtensionKind.DataPack, Text(root, "id"),
                 ReadVersion(root, "packageVersion"), contractMajor, ReadVersion(root, "minimumHostVersion"),
                 Strings(root, "requiredCapabilities", MaxCapabilities),
                 Strings(root, "optionalCapabilities", MaxCapabilities, optional: true),
-                Strings(root, "resources", MaxResources)));
-        });
+                Strings(root, "resources", MaxResources));
+            return Validate(manifest);
+        }, trace);
     }
 
-    internal static ExtensionResource ReadResource(ExtensionManifest manifest, ReadOnlyMemory<byte> utf8)
+    internal ExtensionDataPackRead ReadDataPackCandidate(ReadOnlyMemory<byte> utf8, ExtensionTraceSink? trace = null)
+    {
+        string? stableId = null;
+        try
+        {
+            var manifest = ReadDataPack(utf8, id =>
+            {
+                if (IsIdentifier(id)) stableId = id;
+            }, trace);
+            return new(manifest, stableId, null);
+        }
+        catch (InvalidDataException error)
+        {
+            if (trace is not null)
+                trace.Report(ExtensionTraceStage.ReadManifestCandidate);
+            return new(null, stableId, error.Message);
+        }
+    }
+
+    internal static ExtensionResource ReadResource(ExtensionManifest manifest, ReadOnlyMemory<byte> utf8, ExtensionTraceSink? trace = null)
     {
         Require(utf8.Length is > 0 and <= MaxResourceBytes, "扩展资源大小无效。");
         bool Has(string capability) => manifest.RequiredCapabilities.Contains(capability) ||
@@ -84,11 +107,11 @@ internal sealed class ExtensionManifestValidator
             }
             Require(aliases.Count + fields.Count > 0, "扩展资源没有数据。");
             return new(aliases.ToImmutable(), fields.ToImmutable());
-        });
+        }, trace);
     }
 
     // 字符串解码可能延迟到访问属性时才失败，读取和转换都必须在文档释放前完成。
-    private static T ReadJson<T>(ReadOnlyMemory<byte> utf8, int maxDepth, string subject, Func<JsonElement, T> read)
+    private static T ReadJson<T>(ReadOnlyMemory<byte> utf8, int maxDepth, string subject, Func<JsonElement, T> read, ExtensionTraceSink? trace)
     {
         try
         {
@@ -97,6 +120,8 @@ internal sealed class ExtensionManifestValidator
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException)
         {
+            if (trace is not null)
+                trace.Report(ExtensionTraceStage.ReadJson);
             throw new InvalidDataException($"{subject}必须是有效的 UTF-8 JSON。", error);
         }
     }
@@ -106,6 +131,28 @@ internal sealed class ExtensionManifestValidator
         if (value.ValueKind != JsonValueKind.String || value.GetString() is not { Length: > 0 and <= 512 } label ||
             string.IsNullOrWhiteSpace(label) || label.Any(char.IsControl)) throw new InvalidDataException("扩展资源文本无效。");
         return label;
+    }
+
+    private static void CaptureIdentifier(JsonElement root, Action<string>? captureId, ExtensionTraceSink? trace)
+    {
+        if (captureId is null) return;
+        try
+        {
+            string? stableId = null;
+            foreach (var property in root.EnumerateObject())
+            {
+                if (property.Name != "id") continue;
+                if (stableId is not null || property.Value.ValueKind != JsonValueKind.String) return;
+                stableId = property.Value.GetString();
+            }
+            if (stableId is not null && IsIdentifier(stableId)) captureId(stableId);
+        }
+        catch (InvalidOperationException)
+        {
+            if (trace is not null)
+                trace.Report(ExtensionTraceStage.CaptureIdentifier);
+            return;
+        }
     }
 
     private ExtensionManifest Validate(ExtensionManifest manifest)
@@ -140,7 +187,7 @@ internal sealed class ExtensionManifestValidator
         return manifest with { OptionalCapabilities = optional.Where(Supported).ToImmutableArray() };
     }
 
-    private static bool IsIdentifier(string value) => value is { Length: > 0 and <= 64 } && Identifier.IsMatch(value);
+    internal static bool IsIdentifier(string value) => value is { Length: > 0 and <= 64 } && Identifier.IsMatch(value);
 
     private static string Text(JsonElement root, string key) =>
         root.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String

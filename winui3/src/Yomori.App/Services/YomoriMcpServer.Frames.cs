@@ -80,13 +80,13 @@ public sealed partial class YomoriMcpServer
 
     private Task<DirectGpuBridge?> FrameBridgeAsync(string id, AgentSessionServer server, bool independent = false) => OnUiAsync<DirectGpuBridge?>(() =>
     {
-        var channel = _vm.Config.Rdp.Channels.SingleOrDefault(c => c != null && c.Id == id);
-        if (channel == null || !ReferenceEquals(server, _vm.FindExistingAgentServer(channel)))
+        var channel = _desktop.Settings().Channels.SingleOrDefault(c => c != null && c.Id == id);
+        if (channel == null || !ReferenceEquals(server, _desktop.FindExistingAgentServer(channel)))
             throw new InvalidOperationException("取帧通道已更换");
-        var surface = _vm.GetSurfaceClient(id);
+        var surface = _desktop.GetSurfaceClient(id);
         var bridge = surface?.DirectBridge as DirectGpuBridge;
-        if (!_vm.IsDirectGpuMode && bridge == null) return null;
-        if (!_vm.IsDirectGpuMode || surface?.State != RdpClientState.Connected || bridge == null ||
+        if (!_desktop.IsDirectGpuMode && bridge == null) return null;
+        if (!_desktop.IsDirectGpuMode || surface?.State != RdpClientState.Connected || bridge == null ||
             (independent ? !bridge.WindowSessionActive : !bridge.IsGpuActive || bridge.PreferredAdapterLuid == 0))
             throw new InvalidOperationException("直连显存源未就绪或连接方式已更换，拒绝降级截图");
         return bridge;
@@ -94,9 +94,9 @@ public sealed partial class YomoriMcpServer
 
     private Task<bool> WindowConnectedAsync(string id, AgentSessionServer server) => OnUiAsync(() =>
     {
-        var channel = _vm.Config.Rdp.Channels.SingleOrDefault(c => c != null && c.Id == id);
-        return channel != null && _vm.IsDirectGpuMode && ReferenceEquals(server, _vm.FindExistingAgentServer(channel)) &&
-            _vm.GetSurfaceClient(id)?.State == RdpClientState.Connected;
+        var channel = _desktop.Settings().Channels.SingleOrDefault(c => c != null && c.Id == id);
+        return channel != null && _desktop.IsDirectGpuMode && ReferenceEquals(server, _desktop.FindExistingAgentServer(channel)) &&
+            _desktop.GetSurfaceClient(id)?.State == RdpClientState.Connected;
     });
 
     private async Task ValidateAsync(FrameStream stream)

@@ -1020,6 +1020,7 @@ namespace Yomori.Models
     public sealed class TaskConfig
     {
         public bool HasEnabledSubtasks => false;
+        public bool ExternalLogActive => false;
         public string? MasProfileJson { get; set; }
         public string ScriptPath { get; set; } = "";
         public bool UseArgs { get; set; }

@@ -15,6 +15,9 @@ using Windows.UI;
 using Yomori.Helpers;
 using Yomori.Models;
 using Yomori.Services;
+using Yomori.UseCases.Configuration;
+using MaintenanceAction = Yomori.UseCases.Configuration.SettingsMaintenanceCommands.MaintenanceAction;
+using MaintenanceLease = Yomori.UseCases.Configuration.SettingsMaintenanceCommands.MaintenanceLease;
 using Yomori.ViewModels;
 
 namespace Yomori.Views;
@@ -22,6 +25,12 @@ namespace Yomori.Views;
 public sealed partial class SettingsPage : Page
 {
     private bool _syncing;
+    private bool _syncingGeneralBooleanSettings;
+    private bool _syncingSpecialSettings;
+    private readonly SpecialSettingSnapshot?[] _specialDisplayed = new SpecialSettingSnapshot?[Enum.GetValues<SpecialSettingKey>().Length];
+    private readonly int[] _generalBooleanPendingCommands = new int[Enum.GetValues<SettingKey>().Length];
+    private readonly bool[] _generalBooleanPendingValues = new bool[Enum.GetValues<SettingKey>().Length];
+    private readonly SettingsReadOnlySnapshot?[] _generalBooleanDisplayed = new SettingsReadOnlySnapshot?[Enum.GetValues<SettingKey>().Length];
     private CancellationTokenSource? _themeHintCts;
     private DispatcherQueueTimer? _saveStatusTimer;
 
@@ -49,6 +58,7 @@ public sealed partial class SettingsPage : Page
 
     /// <summary>页面是否已经卸载。卸载之后不能再往控件上写（会摸到失效元素）。</summary>
     private bool _unloaded;
+    private long _loadGeneration;
 
     /// <summary>外部日志占用统计的请求序号。连改「最多保留」时只让最后一次结果落地。</summary>
     private int _externalLogUsageSeq;
@@ -303,14 +313,25 @@ public sealed partial class SettingsPage : Page
         Unloaded += (_, __) =>
         {
             _unloaded = true;
+            _loadGeneration++;
+            ResetExtensionPreflightOnUnload();
+            ResetRdpBackendSelection();
+            Array.Clear(_generalBooleanPendingCommands);
+            Array.Clear(_generalBooleanDisplayed);
+            Array.Clear(_specialDisplayed);
+            ResetStartupPreference();
+            _saveStatusTimer?.Stop();
+            _saveStatusTimer = null;
             // 页面卸载后不能再往控件上写：动画回调里会碰 Opacity / RenderTransform。
             CancelSectionAnimation();
             _themeHintCts?.Cancel();
             // 单例 VM：页面切换时解绑，别把本页的控件留在订阅链上
             VM.PropertyChanged -= OnReadinessPropertyChanged;
+            VM.SpecialSettingsChanged -= OnSpecialSettingsChanged;
             VM.McpDisplayPreferencesChanged -= OnMcpDisplayPreferencesChanged;
             GlassEffectSettings.LevelChanged -= SyncCardGlassFromExternal;
             ScriptAdaptationUpdates.Changed -= OnScriptAdaptationChanged;
+            SettingsMaintenanceCommands.BusyChanged -= OnMaintenanceBusyChanged;
             if (_latestUpdateNotification is { } update)
             {
                 update.PropertyChanged -= OnUpdateNotificationChanged;
@@ -319,15 +340,30 @@ public sealed partial class SettingsPage : Page
         Loaded += async (_, _) =>
         {
             var queue = DispatcherQueue;
+            var generation = ++_loadGeneration;
+            ResetRdpBackendSelection();
+            Array.Clear(_generalBooleanPendingCommands);
+            Array.Clear(_generalBooleanDisplayed);
+            Array.Clear(_specialDisplayed);
+            ResetStartupPreference();
             _unloaded = false;
+            VM.PropertyChanged -= OnReadinessPropertyChanged;
+            VM.PropertyChanged += OnReadinessPropertyChanged;
+            VM.SpecialSettingsChanged -= OnSpecialSettingsChanged;
+            VM.SpecialSettingsChanged += OnSpecialSettingsChanged;
             VM.McpDisplayPreferencesChanged -= OnMcpDisplayPreferencesChanged;
             VM.McpDisplayPreferencesChanged += OnMcpDisplayPreferencesChanged;
+            GlassEffectSettings.LevelChanged -= SyncCardGlassFromExternal;
+            GlassEffectSettings.LevelChanged += SyncCardGlassFromExternal;
             ScriptAdaptationUpdates.Changed -= OnScriptAdaptationChanged;
             ScriptAdaptationUpdates.Changed += OnScriptAdaptationChanged;
+            SettingsMaintenanceCommands.BusyChanged -= OnMaintenanceBusyChanged;
+            SettingsMaintenanceCommands.BusyChanged += OnMaintenanceBusyChanged;
             SetUpdateNotification(_latestUpdateNotification);
-            RefreshScriptAdaptationStatus();
+            SyncSettingsSnapshot();
+            SyncSpecialSettings();
             // 测试版构建在 OnLaunched 里自动拉起采集；等它结束再同步开关，显示才不会骗人。
-            if (DiagnosticWatchdog.StartupTask is { } startup)
+            if (SettingsMaintenanceCommands.WatchdogStartup is { } startup)
             {
                 try { await startup; }
                 catch (Exception error) { FailureLog.Write("settings.watchdog-startup", error); }
@@ -335,14 +371,8 @@ public sealed partial class SettingsPage : Page
             RunOnUi(queue, () =>
             {
                 if (_unloaded) return;
-                _syncingHangDump = true;
-                try
-                {
-                    HangDumpToggle.IsOn = DiagnosticWatchdog.IsEnabled;
-                    if (DiagnosticWatchdog.IsEnabled)
-                        HangDumpStatus.Text = DiagnosticWatchdog.DefaultEnabled ? "测试版默认启用转储。" : "已启用转储。";
-                }
-                finally { _syncingHangDump = false; }
+                if (generation != _loadGeneration) return;
+                SyncWatchdogSnapshotStatus();
             });
         };
 
@@ -365,8 +395,6 @@ public sealed partial class SettingsPage : Page
         SyncReadinessChannelSelection();
 
         Loaded += OnReadinessSectionLoaded;
-        VM.PropertyChanged += OnReadinessPropertyChanged;
-        GlassEffectSettings.LevelChanged += SyncCardGlassFromExternal;
 
         _syncing = true;
         try
@@ -375,7 +403,8 @@ public sealed partial class SettingsPage : Page
             CardGlassValueText.Text = GlassEffectSettings.FormatBadge(GlassEffectSettings.Level);
             SyncMcpControlsUnsafe();
 
-            var theme = VM.Config.Theme;
+            var snapshot = VM.CaptureSettingsUiSnapshot();
+            var theme = snapshot.Theme;
             var index = 0;
             var found = 0;
             foreach (var item in AppConfig.ThemeItems)
@@ -392,21 +421,21 @@ public sealed partial class SettingsPage : Page
             ThemeBox.SelectedIndex = found;
 
             BackdropBox.SelectedIndex = IndexOfItem(
-                WindowBackdrops.Items, WindowBackdrops.Normalize(VM.Config.Backdrop));
-            BackdropOpacitySlider.Value = WindowBackdrops.NormalizeOpacity(VM.Config.BackdropOpacity);
+                WindowBackdrops.Items, WindowBackdrops.Normalize(snapshot.Backdrop));
+            BackdropOpacitySlider.Value = WindowBackdrops.NormalizeOpacity(snapshot.BackdropOpacity);
             UpdateBackdropUi();
 
-            UpdateChannelBox.SelectedIndex = IndexOfUpdateChannel(VM.Config.UpdateChannel);
-            CloseActionBox.SelectedIndex = IndexOfCloseAction(VM.Config.Window.CloseAction);
+            UpdateChannelBox.SelectedIndex = IndexOfUpdateChannel(snapshot.UpdateChannel);
+            CloseActionBox.SelectedIndex = IndexOfCloseAction(snapshot.CloseAction);
 
             // 启动检查方式 / 下载代理：同样在 _syncing 里摆初值，别让 SelectionChanged 把
             // "读配置"当成"用户改设置"而反复写盘。
             UpdateCheckModeBox.SelectedIndex = IndexOfItem(
-                UpdateCheckModes.Items, UpdateCheckModes.Normalize(VM.Config.UpdateCheckMode));
+                UpdateCheckModes.Items, UpdateCheckModes.Normalize(snapshot.UpdateCheckMode));
             UpdateProxyModeBox.SelectedIndex = IndexOfItem(
-                UpdateProxyModes.Items, UpdateProxyModes.Normalize(VM.Config.UpdateProxyMode));
-            UpdateProxyUrlBox.Text = VM.Config.UpdateProxyUrl;
-            ApplyProxyMode(VM.Config.UpdateProxyMode, DescribeStoredProxy(VM.Config.UpdateProxyUrl));
+                UpdateProxyModes.Items, UpdateProxyModes.Normalize(snapshot.UpdateProxyMode));
+            UpdateProxyUrlBox.Text = snapshot.UpdateProxyUrl;
+            ApplyProxyMode(snapshot.UpdateProxyMode, DescribeStoredProxy(snapshot.UpdateProxyUrl));
         }
         finally
         {
@@ -430,24 +459,297 @@ public sealed partial class SettingsPage : Page
         }
     }
 
-    public MainViewModel VM => App.ViewModel;
-    public bool LegacyAutoStartAvailable => !VM.CalendarModeActive;
+    private bool IsCurrentLoad(long generation) =>
+        !_unloaded && generation == _loadGeneration;
+
+    /// <summary>
+    /// 重新进入设置页时把非模板绑定的控件拉回当前配置快照，避免沿用旧页面
+    /// 或上一次加载时留下的显示值。所有写入都在 _syncing 内完成，不触发保存。
+    /// </summary>
+    private void SyncSettingsSnapshot()
+    {
+        var snapshot = VM.CaptureSettingsUiSnapshot();
+        var wasSyncing = _syncing;
+        _syncing = true;
+        try
+        {
+            SyncMcpControlsUnsafe();
+            ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot);
+            SyncStartupPreference();
+            ChannelPasswordPolicySwitch.IsEnabled = true;
+            SyncMaintenanceBusyControls();
+            SyncClientModeSelection();
+            SyncRenderBackendSelection();
+            SyncDecodeBackendSelection();
+            SyncReadinessChannelSelection();
+
+            var theme = snapshot.Theme;
+            var index = 0;
+            var found = 0;
+            foreach (var item in AppConfig.ThemeItems)
+            {
+                if (item.Key == theme)
+                {
+                    found = index;
+                    break;
+                }
+                index++;
+            }
+            ThemeBox.SelectedIndex = found;
+            BackdropBox.SelectedIndex = IndexOfItem(
+                WindowBackdrops.Items, WindowBackdrops.Normalize(snapshot.Backdrop));
+            BackdropOpacitySlider.Value = WindowBackdrops.NormalizeOpacity(snapshot.BackdropOpacity);
+            UpdateBackdropUi();
+
+            UpdateChannelBox.SelectedIndex = IndexOfUpdateChannel(snapshot.UpdateChannel);
+            CloseActionBox.SelectedIndex = IndexOfCloseAction(snapshot.CloseAction);
+            UpdateCheckModeBox.SelectedIndex = IndexOfItem(
+                UpdateCheckModes.Items, UpdateCheckModes.Normalize(snapshot.UpdateCheckMode));
+            UpdateProxyModeBox.SelectedIndex = IndexOfItem(
+                UpdateProxyModes.Items, UpdateProxyModes.Normalize(snapshot.UpdateProxyMode));
+            UpdateProxyUrlBox.Text = snapshot.UpdateProxyUrl;
+            ApplyProxyMode(snapshot.UpdateProxyMode, DescribeStoredProxy(snapshot.UpdateProxyUrl));
+
+            CardGlassSlider.Value = GlassEffectSettings.Level;
+            CardGlassValueText.Text = GlassEffectSettings.FormatBadge(GlassEffectSettings.Level);
+        }
+        finally
+        {
+            _syncing = wasSyncing;
+        }
+
+        RefreshScriptAdaptationStatus();
+        RefreshExternalLogSection();
+        RefreshTaskLogModelSettings();
+        SyncExtensionPreflightView();
+    }
+
+    private static SettingKey? GeneralBooleanSettingKeyFor(ToggleSwitch toggle) => toggle.Name switch
+    {
+        "LegacyAutoStartSwitch" => SettingKey.AutoStartTasks,
+        "ShutdownAfterDoneSwitch" => SettingKey.ShutdownAfterDone,
+        "AutoExitAfterDoneSwitch" => SettingKey.AutoExitAfterDone,
+        "EnableTimeoutScreenshotSwitch" => SettingKey.EnableTimeoutScreenshot,
+        "EnableLogErrorScreenshotSwitch" => SettingKey.EnableLogErrorScreenshot,
+        "TrimWorkingSetOnIdleSwitch" => SettingKey.TrimWorkingSetOnIdle,
+        "NotifyOnTaskDoneSwitch" => SettingKey.NotifyOnTaskDone,
+        "NotifyOnChannelDoneSwitch" => SettingKey.NotifyOnChannelDone,
+        "NotifyOnAllDoneSwitch" => SettingKey.NotifyOnAllDone,
+        "NotifyLocalTaskDoneSwitch" => SettingKey.NotifyLocalTaskDone,
+        "RdpAudioEnabledSwitch" => SettingKey.AudioEnabled,
+        "RdpGfxEnabledSwitch" => SettingKey.GfxEnabled,
+        _ => null,
+    };
+
+    private static bool ReadGeneralBooleanSetting(SettingsReadOnlySnapshot snapshot, SettingKey key) => key switch
+    {
+        SettingKey.AutoStartTasks => snapshot.AutoStartTasks,
+        SettingKey.ShutdownAfterDone => snapshot.ShutdownAfterDone,
+        SettingKey.AutoExitAfterDone => snapshot.AutoExitAfterDone,
+        SettingKey.EnableTimeoutScreenshot => snapshot.EnableTimeoutScreenshot,
+        SettingKey.EnableLogErrorScreenshot => snapshot.EnableLogErrorScreenshot,
+        SettingKey.TrimWorkingSetOnIdle => snapshot.TrimWorkingSetOnIdle,
+        SettingKey.NotifyOnTaskDone => snapshot.NotifyOnTaskDone,
+        SettingKey.NotifyOnChannelDone => snapshot.NotifyOnChannelDone,
+        SettingKey.NotifyOnAllDone => snapshot.NotifyOnAllDone,
+        SettingKey.NotifyLocalTaskDone => snapshot.NotifyLocalTaskDone,
+        SettingKey.AudioEnabled => snapshot.AudioEnabled,
+        SettingKey.GfxEnabled => snapshot.GfxEnabled,
+        _ => false,
+    };
+
+    private static long ReadGeneralBooleanSettingRevision(SettingsReadOnlySnapshot snapshot, SettingKey key) => key switch
+    {
+        SettingKey.AutoStartTasks => snapshot.AutoStartTasksRevision,
+        SettingKey.ShutdownAfterDone => snapshot.ShutdownAfterDoneRevision,
+        SettingKey.AutoExitAfterDone => snapshot.AutoExitAfterDoneRevision,
+        SettingKey.EnableTimeoutScreenshot => snapshot.EnableTimeoutScreenshotRevision,
+        SettingKey.EnableLogErrorScreenshot => snapshot.EnableLogErrorScreenshotRevision,
+        SettingKey.TrimWorkingSetOnIdle => snapshot.TrimWorkingSetOnIdleRevision,
+        SettingKey.NotifyOnTaskDone => snapshot.NotifyOnTaskDoneRevision,
+        SettingKey.NotifyOnChannelDone => snapshot.NotifyOnChannelDoneRevision,
+        SettingKey.NotifyOnAllDone => snapshot.NotifyOnAllDoneRevision,
+        SettingKey.NotifyLocalTaskDone => snapshot.NotifyLocalTaskDoneRevision,
+        SettingKey.AudioEnabled => snapshot.AudioEnabledRevision,
+        SettingKey.GfxEnabled => snapshot.GfxEnabledRevision,
+        _ => 0,
+    };
+
+    private ToggleSwitch? GeneralBooleanSettingToggle(SettingKey key) => key switch
+    {
+        SettingKey.AutoStartTasks => LegacyAutoStartSwitch,
+        SettingKey.ShutdownAfterDone => ShutdownAfterDoneSwitch,
+        SettingKey.AutoExitAfterDone => AutoExitAfterDoneSwitch,
+        SettingKey.EnableTimeoutScreenshot => EnableTimeoutScreenshotSwitch,
+        SettingKey.EnableLogErrorScreenshot => EnableLogErrorScreenshotSwitch,
+        SettingKey.TrimWorkingSetOnIdle => TrimWorkingSetOnIdleSwitch,
+        SettingKey.NotifyOnTaskDone => NotifyOnTaskDoneSwitch,
+        SettingKey.NotifyOnChannelDone => NotifyOnChannelDoneSwitch,
+        SettingKey.NotifyOnAllDone => NotifyOnAllDoneSwitch,
+        SettingKey.NotifyLocalTaskDone => NotifyLocalTaskDoneSwitch,
+        SettingKey.AudioEnabled => RdpAudioEnabledSwitch,
+        SettingKey.GfxEnabled => RdpGfxEnabledSwitch,
+        _ => null,
+    };
+
+    private void ApplyGeneralBooleanSettingToggle(ToggleSwitch toggle, bool value)
+    {
+        var wasSyncing = _syncingGeneralBooleanSettings;
+        _syncingGeneralBooleanSettings = true;
+        try
+        {
+            toggle.IsOn = value;
+        }
+        finally
+        {
+            _syncingGeneralBooleanSettings = wasSyncing;
+        }
+    }
+
+    private void ApplyGeneralBooleanSettings(
+        SettingsReadOnlySnapshot snapshot,
+        bool skipPendingCommands = false)
+    {
+        LegacyAutoStartSwitch.IsEnabled = !Preferences.CalendarModeActive;
+        foreach (SettingKey key in Enum.GetValues<SettingKey>())
+        {
+            if (skipPendingCommands && _generalBooleanPendingCommands[(int)key] > 0)
+            {
+                continue;
+            }
+
+            if (GeneralBooleanSettingToggle(key) is { } toggle)
+            {
+                _generalBooleanDisplayed[(int)key] = snapshot;
+                ApplyGeneralBooleanSettingToggle(toggle, ReadGeneralBooleanSetting(snapshot, key));
+            }
+        }
+    }
+
+    private void OnGeneralBooleanSettingToggled(object sender, RoutedEventArgs e)
+    {
+        if (_syncing || _syncingGeneralBooleanSettings || _unloaded || !IsLoaded ||
+            sender is not ToggleSwitch toggle ||
+            GeneralBooleanSettingKeyFor(toggle) is not { } key)
+        {
+            return;
+        }
+
+        var index = (int)key;
+        if (_generalBooleanPendingCommands[index] > 0)
+        {
+            if (toggle.IsOn != _generalBooleanPendingValues[index])
+            {
+                ApplyGeneralBooleanSettingToggle(toggle, _generalBooleanPendingValues[index]);
+            }
+
+            return;
+        }
+
+        var generation = _loadGeneration;
+        if (_generalBooleanDisplayed[index] is not { } snapshot) return;
+        if (key == SettingKey.AutoStartTasks && Preferences.CalendarModeActive)
+        {
+            ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot, skipPendingCommands: true);
+            return;
+        }
+        var current = ReadGeneralBooleanSetting(snapshot, key);
+        var requested = toggle.IsOn;
+        if (current == requested) return;
+
+        _generalBooleanPendingValues[index] = requested;
+        _generalBooleanPendingCommands[index]++;
+        var command = new SetSettingsBooleanCommand(
+            key,
+            requested,
+            ReadGeneralBooleanSettingRevision(snapshot, key),
+            Guid.NewGuid().ToString("N")[..12]);
+        // Trim is immediately observable by the idle scheduler; do not queue behind its due tick.
+        if (key == SettingKey.TrimWorkingSetOnIdle)
+        {
+            SubmitGeneralBooleanSetting(command, generation, toggle);
+            return;
+        }
+        var queue = DispatcherQueue;
+        if (!queue.TryEnqueue(() => SubmitGeneralBooleanSetting(command, generation, toggle)))
+        {
+            ReleaseGeneralBooleanCommand(key);
+            FailureLog.Write("settings.general-boolean-dispatch", correlation: command.RequestId);
+            if (IsCurrentLoad(generation))
+            {
+                ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot, skipPendingCommands: true);
+            }
+        }
+    }
+
+    private void SubmitGeneralBooleanSetting(
+        SetSettingsBooleanCommand command,
+        long generation,
+        ToggleSwitch toggle)
+    {
+        if (!IsCurrentLoad(generation)) return;
+        try
+        {
+            if (command.Key == SettingKey.AutoStartTasks && Preferences.CalendarModeActive) return;
+            var result = Preferences.SetSettingsBoolean(command);
+            if (!IsCurrentLoad(generation)) return;
+
+            if (!result.Saved)
+            {
+                if (!string.IsNullOrWhiteSpace(result.Error))
+                    ShowSettingsStatus($"{result.Error} 诊断编号 {command.RequestId}");
+                else
+                    ShowSaveStatus(false, command.RequestId);
+            }
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("settings.general-boolean-submit", error, command.RequestId);
+            if (IsCurrentLoad(generation)) ShowSaveStatus(false, command.RequestId);
+        }
+        finally
+        {
+            if (IsCurrentLoad(generation))
+            {
+                ReleaseGeneralBooleanCommand(command.Key);
+                ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot, skipPendingCommands: true);
+            }
+        }
+    }
+
+    private void ReleaseGeneralBooleanCommand(SettingKey key)
+    {
+        var index = (int)key;
+        if (_generalBooleanPendingCommands[index] > 0)
+        {
+            _generalBooleanPendingCommands[index]--;
+        }
+    }
+
+    internal ISettingsPage VM => App.Settings;
+    private BooleanSettingsModel Preferences => App.BooleanSettings;
+    public bool LegacyAutoStartAvailable => !Preferences.CalendarModeActive;
 
     public IReadOnlyList<KeyValuePair<string, string>> ThemeItems => AppConfig.ThemeItems;
 
     private void SyncCardGlassFromExternal(int level)
     {
-        if (_unloaded)
-        {
-            return;
-        }
-
         if (!DispatcherQueue.HasThreadAccess)
         {
-            RunOnUi(DispatcherQueue, () => SyncCardGlassFromExternal(level));
+            var generation = _loadGeneration;
+            RunOnUi(DispatcherQueue, () =>
+            {
+                if (IsCurrentLoad(generation)) ApplyCardGlassLevel(level);
+            });
             return;
         }
 
+        if (_unloaded) return;
+        ApplyCardGlassLevel(level);
+    }
+
+    private void ApplyCardGlassLevel(int level)
+    {
         _syncing = true;
         try
         {
@@ -525,6 +827,7 @@ public sealed partial class SettingsPage : Page
 
     private void ShowSettingsStatus(string message)
     {
+        if (_unloaded) return;
         _saveStatusTimer?.Stop();
         SaveStatusText.Text = message;
         SaveStatusText.Visibility = Visibility.Visible;
@@ -534,19 +837,10 @@ public sealed partial class SettingsPage : Page
         _saveStatusTimer.Tick += (timer, _) =>
         {
             timer.Stop();
+            if (_unloaded) return;
             SaveStatusText.Visibility = Visibility.Collapsed;
         };
         _saveStatusTimer.Start();
-    }
-
-    private bool TrySaveToggle(ToggleSwitch toggle, string operation, bool current, Action<bool> set, string? correlation = null)
-    {
-        correlation ??= Guid.NewGuid().ToString("N")[..12];
-        var requested = toggle.IsOn;
-        if (VM.TrySaveEdit(operation, correlation, () => set(requested), () => set(current))) return true;
-        RestoreSettingToggle(toggle, current, correlation);
-        ShowSaveStatus(false, correlation);
-        return false;
     }
 
     private void RestoreSettingToggle(ToggleSwitch toggle, bool current, string correlation)
@@ -568,24 +862,19 @@ public sealed partial class SettingsPage : Page
             return;
         }
 
+        var snapshot = VM.CaptureSettingsUiSnapshot();
         // 值没变 = 程序性重设（见 OnThemeChanged 的同款说明），别当成用户操作
-        if (WindowBackdrops.Normalize(VM.Config.Backdrop) == item.Key)
+        if (WindowBackdrops.Normalize(snapshot.Backdrop) == item.Key)
         {
             UpdateBackdropUi();
             return;
         }
 
-        VM.Config.Backdrop = item.Key;
-        ShowSaveStatus(ApplyBackdropAndPersist());
-    }
-
-    /// <summary>离散选择模式：改完立刻落盘（跟主题、关闭行为这些一致）。</summary>
-    private bool ApplyBackdropAndPersist()
-    {
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        var saved = VM.TrySaveBackdrop(item.Key, correlation);
         App.MainWindow?.ApplyBackdrop();
-        var saved = VM.SaveConfig();
         UpdateBackdropUi();
-        return saved;
+        ShowSaveStatus(saved, saved ? null : correlation);
     }
 
     /// <summary>拖动「背景不透明度」。滑块是连续值，这里只在整数变化时落一次。</summary>
@@ -596,13 +885,14 @@ public sealed partial class SettingsPage : Page
             return;
         }
 
+        var snapshot = VM.CaptureSettingsUiSnapshot();
         var value = (int)Math.Round(e.NewValue);
-        if (WindowBackdrops.NormalizeOpacity(VM.Config.BackdropOpacity) == value)
+        if (WindowBackdrops.NormalizeOpacity(snapshot.BackdropOpacity) == value)
         {
             return;
         }
 
-        VM.Config.BackdropOpacity = value;
+        VM.SetBackdropOpacity(value);
 
         // ⚠️ 这里**不写盘**：拖动时这个处理器每帧都会进来，每帧同步写一次 config.json
         // 会把界面卡出闪烁。配置的自动保存（600ms 去抖）会接手落盘。
@@ -613,11 +903,12 @@ public sealed partial class SettingsPage : Page
     /// <summary>把"这个模式下滑块有没有用、当前是多少"讲清楚。纯色模式下不透明度不生效，滑块禁用但不清零。</summary>
     private void UpdateBackdropUi()
     {
-        var kind = WindowBackdrops.Normalize(VM.Config.Backdrop);
+        var snapshot = VM.CaptureSettingsUiSnapshot();
+        var kind = WindowBackdrops.Normalize(snapshot.Backdrop);
         var usesBackdrop = WindowBackdrops.UsesBackdrop(kind);
         var acrylic = WindowBackdrops.IsAcrylic(kind);
         var supported = acrylic ? Yomori.MainWindow.IsAcrylicSupported : Yomori.MainWindow.IsMicaSupported;
-        var opacity = WindowBackdrops.NormalizeOpacity(VM.Config.BackdropOpacity);
+        var opacity = WindowBackdrops.NormalizeOpacity(snapshot.BackdropOpacity);
 
         // 滑块对云母和亚克力都有效，只有纯色下不生效
         BackdropOpacitySlider.IsEnabled = usesBackdrop;
@@ -650,9 +941,10 @@ public sealed partial class SettingsPage : Page
             return;
         }
 
+        var snapshot = VM.CaptureSettingsUiSnapshot();
         // 值没变 = 程序性重设（改 RequestedTheme 会让 ComboBox 重新模板化，进而再触发一次
         // SelectionChanged），别当成用户操作 —— 否则会重复落盘 + 重复提示。
-        if (VM.Config.Theme == item.Key)
+        if (snapshot.Theme == item.Key)
         {
             return;
         }
@@ -660,12 +952,12 @@ public sealed partial class SettingsPage : Page
         _syncing = true;
         try
         {
-            VM.Config.Theme = item.Key;
+            var correlation = Guid.NewGuid().ToString("N")[..12];
+            var saved = VM.TrySaveTheme(item.Key, correlation);
             ApplyTheme(item.Key);
-            var saved = VM.SaveConfig();
 
             ShowThemeHint(saved ? $"已切换到「{item.Value}」。" : $"当前已切换到「{item.Value}」，配置暂未保存。");
-            ShowSaveStatus(saved);
+            ShowSaveStatus(saved, saved ? null : correlation);
         }
         finally
         {
@@ -682,17 +974,18 @@ public sealed partial class SettingsPage : Page
         _themeHintCts?.Cancel();
         var cts = new CancellationTokenSource();
         _themeHintCts = cts;
+        var generation = _loadGeneration;
 
-        _ = HideThemeHintLaterAsync(cts);
+        _ = HideThemeHintLaterAsync(cts, generation);
     }
 
-    private async Task HideThemeHintLaterAsync(CancellationTokenSource cts)
+    private async Task HideThemeHintLaterAsync(CancellationTokenSource cts, long generation)
     {
         try
         {
             await Task.Delay(TimeSpan.FromSeconds(4), cts.Token);
 
-            if (!cts.IsCancellationRequested)
+            if (!cts.IsCancellationRequested && IsCurrentLoad(generation))
             {
                 ThemeHintText.Visibility = Visibility.Collapsed;
             }
@@ -719,300 +1012,122 @@ public sealed partial class SettingsPage : Page
     ///   （构造期 <see cref="_syncing"/> 还没置位，挡不住这一类），那会儿两个值相等，
     ///   直接返回即可，不然会白写一次盘、白追一条日志。
     /// </summary>
-    private void OnDeveloperModeToggled(object sender, RoutedEventArgs e)
+    private async void OnDeveloperModeToggled(object sender, RoutedEventArgs e)
     {
-        if (_syncing)
-        {
-            return;
-        }
-
-        // 用 sender 而不是字段 DeveloperModeSwitch：Toggled 有可能在
-        // InitializeComponent 期间（x:Bind 初次求值写 IsOn 时）就触发，
-        // 那会儿字段是否已赋值不该成为一条隐含前提。
-        if (sender is not ToggleSwitch toggle)
-        {
-            return;
-        }
-
-        var on = toggle.IsOn;
-        if (VM.Config.DeveloperMode == on)
-        {
-            return;
-        }
-
-        if (!TrySaveToggle(toggle, "settings.developer-mode", VM.Config.DeveloperMode, value => VM.Config.DeveloperMode = value))
-            return;
-
-        // ⚠️ 这两句**不能**写成 "[embed]" 那个字面标签：过滤是按行里有没有该标签做的，
-        // 关掉的那一刻写进来的这句话会被自己过滤掉 —— 用户就看不到任何反馈了。
-        VM.AppendLog(on
-            ? "已打开开发者模式：运行日志页开始显示带 embed 标签的内嵌画面诊断日志。"
-            : "已关闭开发者模式：运行日志页不再显示带 embed 标签的内嵌画面诊断日志（日志文件里仍完整保留）。");
+        await SubmitSpecialSettingAsync(sender, SpecialSettingKey.DeveloperMode);
     }
 
-    private void OnShowEmbeddedRdpFpsToggled(object sender, RoutedEventArgs e)
+    private async void OnShowEmbeddedRdpFpsToggled(object sender, RoutedEventArgs e)
     {
-        if (_syncing || sender is not ToggleSwitch toggle || VM.Config.ShowEmbeddedRdpFps == toggle.IsOn)
-        {
-            return;
-        }
-
-        TrySaveToggle(toggle, "settings.embedded-fps", VM.Config.ShowEmbeddedRdpFps, value => VM.Config.ShowEmbeddedRdpFps = value);
+        await SubmitSpecialSettingAsync(sender, SpecialSettingKey.EmbeddedRdpFps);
     }
 
-    /// <summary>
-    /// 自动切回主控会话开关。
-    ///
-    /// <para>与开发者模式同一套路：<c>OneWay</c> 绑定 + 手动写回 + 立刻落盘。
-    /// 原因不是风格问题 —— <c>TwoWay</c> 下 <c>Toggled</c> 早于绑定写回，
-    /// 在回调里读配置会读到旧值，判断「有没有变」就永远不成立。</para>
-    ///
-    /// <para>关闭时顺手作废排队中的请求：用户关掉开关的意思就是「别再动我的桌面」。</para>
-    /// </summary>
-    private void OnAutoReturnToggled(object sender, RoutedEventArgs e)
+    private async void OnAutoReturnToggled(object sender, RoutedEventArgs e)
     {
-        if (_syncing)
-        {
-            return;
-        }
-
-        if (sender is not ToggleSwitch toggle)
-        {
-            return;
-        }
-
-        var on = toggle.IsOn;
-        if (VM.RdpSettings.AutoReturnToControllerSession == on)
-        {
-            return;
-        }
-
-        if (!TrySaveToggle(toggle, "settings.auto-return", VM.RdpSettings.AutoReturnToControllerSession,
-                value => VM.RdpSettings.AutoReturnToControllerSession = value))
-            return;
-
-        if (!on)
-        {
-            VM.SuppressControllerSessionReturn();
-        }
-
-        VM.AppendLog(on
-            ? "已开启「连接本机通道后自动切回主控会话」：本机内嵌通道连上后，控制台会切回本程序所在会话。"
-            : "已关闭「连接本机通道后自动切回主控会话」：之后不再自动切换桌面归属。");
+        await SubmitSpecialSettingAsync(sender, SpecialSettingKey.AutoReturnToControllerSession);
     }
 
-    /// <summary>
-    /// UU 远程修复开关：只记录「是否启用」，**不立即执行**。
-    ///
-    /// <para>真正的应用交给 <see cref="UuSessionFixScheduler"/>：在「开始执行 / 连接通道」
-    /// 这类可能改变控制台归属的操作之后静置 18 秒再动手，避免与正在建立的会话抢时序。
-    /// 勾选时立刻注入会撞上连接过程，之前就是那么把 UU 弄得设备离线的。</para>
-    ///
-    /// <para>关闭时只取消尚未开始的等待，不重启 UU 服务 —— 撤销动作副作用太大，
-    /// 不该藏在一个开关里。已生效的修正随服务重启自然失效。</para>
-    /// </summary>
-    private void OnUuFixToggled(object sender, RoutedEventArgs e)
+    private async void OnUuFixToggled(object sender, RoutedEventArgs e)
     {
-        if (_syncing)
-        {
-            return;
-        }
-
-        if (sender is not ToggleSwitch toggle)
-        {
-            return;
-        }
-
-        var on = toggle.IsOn;
-        if (VM.RdpSettings.UuSessionFixEnabled == on)
-        {
-            return;
-        }
-
-        var correlation = Guid.NewGuid().ToString("N")[..12];
-        if (!TrySaveToggle(toggle, "settings.uu-session-fix", VM.RdpSettings.UuSessionFixEnabled,
-                value => VM.RdpSettings.UuSessionFixEnabled = value, correlation))
-        {
-            UuFixStatusText.Visibility = Visibility.Visible;
-            UuFixStatusText.Text = $"未能保存会话修正开关。诊断编号 {correlation}。";
-            return;
-        }
-
-        if (on)
-        {
-            UuFixStatusText.Visibility = Visibility.Visible;
-            UuFixStatusText.Text = "已开启：正在装载修正…";
-
-            // 立刻装 hook（不杀投屏进程）。装晚了的代价很实在：
-            // 在这段窗口里 UU 会照旧去占通道会话，把内嵌画面踢掉并让主控崩掉。
-            _ = LoadUuFixHookAsync(correlation);
-            VM.AppendLog("[UU 修复] 已开启，正在装载会话修正。");
-            return;
-        }
-
-        VM.CancelUuFixSchedule();
-        UuFixStatusText.Visibility = Visibility.Visible;
-        UuFixStatusText.Text = "已关闭：不再自动应用。已生效的修正会在 UU 服务重启后失效。";
-        VM.AppendLog("[UU 修复] " + UuFixStatusText.Text);
+        await SubmitSpecialSettingAsync(sender, SpecialSettingKey.UuSessionFix);
     }
 
-    /// <summary>开启开关后立刻装 hook；结果回 UI 线程再写状态文字。</summary>
-    private async Task LoadUuFixHookAsync(string correlation)
+    private async void OnAvc444LowChromaToggled(object sender, RoutedEventArgs e)
     {
-        try
-        {
-            var result = await UuSessionFixService.InjectOnlyAsync(CancellationToken.None, correlation);
-            if (!result.IsSuccess)
-                FailureLog.Write("settings.uu-fix-load-failed", correlation: correlation, code: (int)result.Outcome);
-            ApplyUuFixStatus(result.IsSuccess
-                ? "已开启：修正已装载。连接或开始执行后 18 秒会自动检查投屏进程所在会话。"
-                : $"已开启，但装载失败：{result.Detail} 诊断编号 {correlation}。", correlation);
-            VM.AppendLog("[UU 修复] " + result.Detail);
-        }
-        catch (Exception ex)
-        {
-            FailureLog.Write("settings.uu-fix-load-error", ex, correlation);
-            var detail = ex.Message.Length == 0 ? ex.GetType().Name : ex.Message;
-            ApplyUuFixStatus($"已开启，但装载异常：{detail} 诊断编号 {correlation}。", correlation);
-            VM.AppendLog("[UU 修复] 装载异常：" + detail);
-        }
+        await SubmitSpecialSettingAsync(sender, SpecialSettingKey.LowChromaAvc444);
     }
 
-    /// <summary>状态文字必须自己回 UI 线程（服务内部有 ConfigureAwait(false)）。</summary>
-    private void ApplyUuFixStatus(string text, string correlation)
-    {
-        void Apply()
-        {
-            if (_unloaded || !VM.RdpSettings.UuSessionFixEnabled) return;
-            UuFixStatusText.Visibility = Visibility.Visible;
-            UuFixStatusText.Text = text;
-        }
-
-        if (DispatcherQueue.HasThreadAccess)
-        {
-            Apply();
-        }
-        else
-        {
-            if (!DispatcherQueue.TryEnqueue(() => SafeUiInvoke(Apply)))
-                FailureLog.Write("settings.uu-fix-status-dispatch-rejected", correlation: correlation, level: FailureLog.Level.Warning);
-        }
-    }
-
-    /// <summary>
-    /// AVC444 低色度模式开关。
-    ///
-    /// <para>与开发者模式同一套路：<c>OneWay</c> 绑定 + 手动写回 + 立刻落盘。
-    /// <c>TwoWay</c> 下 <c>Toggled</c> 早于绑定写回，回调里读配置会读到旧值。</para>
-    ///
-    /// <para>落盘失败必须把开关拨回：留下「看着是开的、其实没存」的状态，
-    /// 下次启动就静默恢复成关闭。</para>
-    /// </summary>
-    private void OnAvc444LowChromaToggled(object sender, RoutedEventArgs e)
-    {
-        if (_syncing)
-        {
-            return;
-        }
-
-        if (sender is not ToggleSwitch toggle)
-        {
-            return;
-        }
-
-        var on = toggle.IsOn;
-        if (VM.RdpSettings.LowChromaAvc444 == on)
-        {
-            return;
-        }
-
-        if (!TrySaveToggle(toggle, "settings.avc444-low-chroma", VM.RdpSettings.LowChromaAvc444,
-                value => VM.RdpSettings.LowChromaAvc444 = value))
-            return;
-
-        VM.AppendLog(on
-            ? "已打开 AVC444 低色度模式（下次连接生效）：客户端只解主流并直接转 BGRA，彩色细边可能变软。"
-            : "已关闭 AVC444 低色度模式（下次连接生效）：恢复完整 AVC444 4:4:4 解码。");
-    }
-
-    /// <summary>
-    /// 「通道账户密码永不过期」开关：默认勾选，只作用于已添加进 Yomori 的本机本地通道账户。
-    ///
-    /// <para>刻意用 OneWay + Toggled：必须**先执行成功再落配置**。执行失败或被拒绝还原时
-    /// 把开关拨回原位，不留下「看着是开的、其实没做」的状态。</para>
-    ///
-    /// <para>取消勾选会还原 Windows 账户的标志位；若某个账户的密码年龄已达系统策略上限，
-    /// 服务整批拒绝还原 —— 那种情况下清掉标志位会让密码立刻过期、通道当场断连。</para>
-    /// </summary>
     private async void OnChannelPasswordPolicyToggled(object sender, RoutedEventArgs e)
     {
-        if (_syncing)
-        {
-            return;
-        }
+        await SubmitSpecialSettingAsync(sender, SpecialSettingKey.ChannelPasswordNeverExpires);
+    }
 
-        if (sender is not ToggleSwitch { IsEnabled: true } toggle)
-        {
-            return;
-        }
+    private ToggleSwitch SpecialSettingToggle(SpecialSettingKey key) => key switch
+    {
+        SpecialSettingKey.LowChromaAvc444 => Avc444LowChromaSwitch,
+        SpecialSettingKey.AutoReturnToControllerSession => AutoReturnSwitch,
+        SpecialSettingKey.UuSessionFix => UuFixSwitch,
+        SpecialSettingKey.ChannelPasswordNeverExpires => ChannelPasswordPolicySwitch,
+        SpecialSettingKey.Telemetry => TelemetryUploadSwitch,
+        SpecialSettingKey.DeveloperMode => DeveloperModeSwitch,
+        SpecialSettingKey.EmbeddedRdpFps => EmbeddedFpsSwitch,
+        _ => throw new ArgumentOutOfRangeException(nameof(key)),
+    };
 
-        var on = toggle.IsOn;
-        if (VM.RdpSettings.ChannelPasswordNeverExpires == on)
+    private void OnSpecialSettingsChanged()
+    {
+        var generation = _loadGeneration;
+        RunOnUi(DispatcherQueue, () =>
         {
-            return;
-        }
+            if (!IsCurrentLoad(generation)) return;
+            SyncSpecialSettings();
+        });
+    }
 
-        // 账户快照在界面线程取好；服务本身不读配置，也就不会碰到绑定对象。
-        var correlation = Guid.NewGuid().ToString("N")[..12];
-        var previous = VM.RdpSettings.ChannelPasswordNeverExpires;
-        var queue = DispatcherQueue;
-        toggle.IsEnabled = false;
-        (bool AllOk, string Summary, int Changed) result;
+    private void SyncSpecialSettings()
+    {
+        if (_unloaded) return;
+        var prior = _syncingSpecialSettings;
+        _syncingSpecialSettings = true;
         try
         {
-            var accounts = VM.GetChannelPolicyAccounts();
-            result = await VM.ApplyChannelPasswordPolicyAsync(accounts, on, correlation).ConfigureAwait(false);
-        }
-        catch (Exception ex)
-        {
-            FailureLog.Write("settings.account-policy-apply", ex, correlation);
-            var detail = ex.Message.Length == 0 ? ex.GetType().Name : ex.Message;
-            result = (false, "执行异常：" + detail, 0);
-        }
-
-        // await 的续体不保证在界面线程：所有控件写入与配置写入都显式投递回去。
-        RunOnUi(queue, () =>
-        {
-            try
+            foreach (var key in Enum.GetValues<SpecialSettingKey>())
             {
-                VM.AppendLog($"[账户策略] {(on ? "开启" : "关闭")}：{result.Summary}");
-
-                if (!result.AllOk)
+                var snapshot = VM.CaptureSpecialSetting(key);
+                var toggle = SpecialSettingToggle(key);
+                _specialDisplayed[(int)key] = snapshot;
+                toggle.IsEnabled = !snapshot.Busy;
+                toggle.IsOn = snapshot.Value;
+                if (key == SpecialSettingKey.Telemetry) TelemetryStatusText.Text = snapshot.Status;
+                if (key == SpecialSettingKey.UuSessionFix)
                 {
-                    FailureLog.Write("settings.account-policy-incomplete", correlation: correlation, observations: result.Changed);
-                    RestoreSettingToggle(toggle, previous, correlation);
-                    VM.AppendLog($"[账户策略] 执行未全部成功。已确认变更 {result.Changed} 个 Windows 账户，配置保持原值。诊断编号 {correlation}。");
-                    return;
-                }
-
-                if (!VM.TrySaveEdit("settings.account-policy", correlation,
-                        () => VM.RdpSettings.ChannelPasswordNeverExpires = on,
-                        () => VM.RdpSettings.ChannelPasswordNeverExpires = previous))
-                {
-                    FailureLog.Write("settings.account-policy-config-not-saved", correlation: correlation, observations: result.Changed);
-                    RestoreSettingToggle(toggle, previous, correlation);
-                    ShowSaveStatus(false, correlation);
-                    VM.AppendLog($"[账户策略] Windows 已确认变更 {result.Changed} 个账户，Yomori 配置未能保存。请重试开关保存。诊断编号 {correlation}。");
+                    UuFixStatusText.Text = snapshot.Status;
+                    UuFixStatusText.Visibility = snapshot.Status.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
                 }
             }
-            catch (Exception ex)
+        }
+        finally { _syncingSpecialSettings = prior; }
+    }
+
+    private async Task SubmitSpecialSettingAsync(object sender, SpecialSettingKey key)
+    {
+        if (_syncing || _syncingSpecialSettings || _unloaded || !IsLoaded ||
+            sender is not ToggleSwitch { IsEnabled: true } toggle) return;
+        var generation = _loadGeneration;
+        if (!IsCurrentLoad(generation)) return;
+        if (_specialDisplayed[(int)key] is not { } displayed || displayed.Busy)
+        {
+            SyncSpecialSettings();
+            return;
+        }
+        if (toggle.IsOn == displayed.Value) return;
+        var command = new SpecialSettingCommand(key, toggle.IsOn, displayed.Revision, Guid.NewGuid().ToString("N")[..12]);
+        toggle.IsEnabled = false;
+        SpecialSettingResult result;
+        try { result = await VM.ApplySpecialSettingAsync(command).ConfigureAwait(false); }
+        catch (Exception error)
+        {
+            FailureLog.Write("settings.special-page-command", error, command.RequestId);
+            RunOnUi(DispatcherQueue, () =>
             {
-                FailureLog.Write("settings.account-policy-finish", ex, correlation);
-                var detail = ex.Message.Length == 0 ? ex.GetType().Name : ex.Message;
-                VM.AppendLog("[账户策略] 收尾失败：" + detail);
-            }
-            finally { toggle.IsEnabled = true; }
-        }, correlation);
+                if (!IsCurrentLoad(generation)) return;
+                SyncSpecialSettings();
+                ShowSettingsStatus($"设置操作出现异常。诊断编号 {command.RequestId}");
+            }, command.RequestId);
+            return;
+        }
+        RunOnUi(DispatcherQueue, () =>
+        {
+            if (!IsCurrentLoad(generation)) return;
+            SyncSpecialSettings();
+            var actual = VM.CaptureSpecialSetting(key);
+            // An old result must not overwrite or announce success/failure for a newer setting.
+            if (actual.Revision != result.Snapshot.Revision || actual.RequestId != result.Snapshot.RequestId) return;
+            if (!result.Saved || !result.Applied)
+                ShowSettingsStatus(!result.SystemAligned
+                    ? $"设置未全部生效，系统状态未能全部恢复。诊断编号 {command.RequestId}"
+                    : $"{(result.Error.Length == 0 ? "设置未能完成" : result.Error)} 诊断编号 {command.RequestId}");
+        }, command.RequestId);
     }
 
     private async void OnExport(object sender, RoutedEventArgs e) => await VM.ExportConfigAsync();
@@ -1025,34 +1140,68 @@ public sealed partial class SettingsPage : Page
 
     private void OnOpenStatsFolder(object sender, RoutedEventArgs e) => VM.OpenDirectory(AppPaths.StatsDir);
 
-    private void OnTelemetryUploadToggled(object sender, RoutedEventArgs e)
+    private async void OnTelemetryUploadToggled(object sender, RoutedEventArgs e)
     {
-        if (_syncing || sender is not ToggleSwitch toggle || VM.Config.TelemetryUploadEnabled == toggle.IsOn)
-        {
-            return;
-        }
-
-        var correlation = Guid.NewGuid().ToString("N")[..12];
-        if (!VM.TrySetTelemetryUpload(toggle.IsOn, uploadOnStartup: false, correlation: correlation))
-        {
-            RestoreSettingToggle(toggle, VM.Config.TelemetryUploadEnabled, correlation);
-            ShowSaveStatus(false, correlation);
-        }
+        await SubmitSpecialSettingAsync(sender, SpecialSettingKey.Telemetry);
     }
 
     private bool _syncingHangDump;
 
+    private const string DiagnosticExportPending = "诊断导出操作进行中…";
+    private const string DiagnosticExportCollecting = "正在收集诊断记录…";
+
+    private void SyncMaintenanceBusyControls()
+    {
+        HangDumpToggle.IsEnabled = !SettingsMaintenanceCommands.IsBusy(MaintenanceAction.Watchdog);
+        var exporting = SettingsMaintenanceCommands.IsBusy(MaintenanceAction.DiagnosticExport);
+        ExportDiagnosticButton.IsEnabled = !exporting;
+        if (exporting && DiagnosticExportStatus.Text is not (DiagnosticExportPending or DiagnosticExportCollecting))
+            DiagnosticExportStatus.Text = DiagnosticExportPending;
+        else if (!exporting && DiagnosticExportStatus.Text is (DiagnosticExportPending or DiagnosticExportCollecting))
+            DiagnosticExportStatus.Text = string.Empty;
+        ExternalLogPruneButton.IsEnabled = !SettingsMaintenanceCommands.IsBusy(MaintenanceAction.ExternalLogPrune);
+    }
+
+    private void SyncWatchdogSnapshotStatus()
+    {
+        _syncingHangDump = true;
+        try
+        {
+            var snapshot = SettingsMaintenanceCommands.ReadWatchdog();
+            HangDumpToggle.IsOn = snapshot.Enabled;
+            HangDumpStatus.Text = snapshot.Enabled
+                ? (snapshot.EnabledByDefault ? "测试版默认启用转储。" : "已启用转储。")
+                : "已关闭转储。";
+        }
+        finally { _syncingHangDump = false; }
+    }
+
+    private void OnMaintenanceBusyChanged(MaintenanceAction action)
+    {
+        var generation = _loadGeneration;
+        RunOnUi(DispatcherQueue, () =>
+        {
+            if (!IsCurrentLoad(generation)) return;
+            SyncMaintenanceBusyControls();
+            if (action != MaintenanceAction.Watchdog || SettingsMaintenanceCommands.IsBusy(action)) return;
+            SyncWatchdogSnapshotStatus();
+        });
+    }
+
     private async void OnHangDumpToggled(object sender, RoutedEventArgs e)
     {
-        if (_syncingHangDump || !IsLoaded || sender is not ToggleSwitch toggle) return;
+        if (_syncingHangDump || _unloaded || !IsLoaded || sender is not ToggleSwitch toggle) return;
         var queue = DispatcherQueue;
+        var generation = _loadGeneration;
         var requested = toggle.IsOn;
-        toggle.IsEnabled = false;
+        var lease = SettingsMaintenanceCommands.TryBegin(MaintenanceAction.Watchdog);
+        if (lease is null) { SyncMaintenanceBusyControls(); return; }
         var status = requested ? "已启用转储。" : "已关闭转储。";
         try
         {
+            toggle.IsEnabled = false;
             var hwnd = App.MainWindow is { } window ? WindowHelper.GetHwnd(window) : IntPtr.Zero;
-            await DiagnosticWatchdog.SetEnabledAsync(requested, hwnd);
+            await SettingsMaintenanceCommands.SetWatchdogEnabledAsync(lease, requested, hwnd);
         }
         catch (Exception ex)
         {
@@ -1061,11 +1210,13 @@ public sealed partial class SettingsPage : Page
         }
         finally
         {
+            lease.Dispose();
             RunOnUi(queue, () =>
             {
+                if (!IsCurrentLoad(generation) || !lease.IsLatest || SettingsMaintenanceCommands.IsBusy(MaintenanceAction.Watchdog)) return;
                 _syncingHangDump = true;
-                try { toggle.IsOn = DiagnosticWatchdog.IsEnabled; }
-                finally { _syncingHangDump = false; toggle.IsEnabled = true; }
+                try { toggle.IsOn = SettingsMaintenanceCommands.ReadWatchdog().Enabled; }
+                finally { _syncingHangDump = false; SyncMaintenanceBusyControls(); }
                 HangDumpStatus.Text = status;
             });
         }
@@ -1073,19 +1224,23 @@ public sealed partial class SettingsPage : Page
 
     private async void OnExportDiagnostic(object sender, RoutedEventArgs e)
     {
+        if (_unloaded || !IsLoaded) return;
+        var lease = SettingsMaintenanceCommands.TryBegin(MaintenanceAction.DiagnosticExport);
+        if (lease is null) { SyncMaintenanceBusyControls(); return; }
         var queue = DispatcherQueue;
-        ExportDiagnosticButton.IsEnabled = false;
-        DiagnosticExportStatus.Text = string.Empty;
+        var generation = _loadGeneration;
         var status = string.Empty;
         try
         {
+            ExportDiagnosticButton.IsEnabled = false;
+            DiagnosticExportStatus.Text = DiagnosticExportPending;
             var destination = await DialogHelper.PickSaveFileAsync($"Yomori-diagnostic-{DateTime.Now:yyyyMMdd-HHmmss}.zip", ("诊断 ZIP", ".zip"));
-            if (destination is null) return;
-            RunOnUi(queue, () => DiagnosticExportStatus.Text = "正在收集诊断记录…");
-            var run = DiagnosticRun.Current;
-            var logDir = AppPaths.LogDir;
-            var dataDir = RdpSessionService.AgentPayloadRoot;
-            await Task.Run(() => DiagnosticBundle.ExportAsync(destination, logDir, dataDir, run?.Snapshot, run?.MarkerStatus ?? "未初始化"));
+            if (destination is null || !IsCurrentLoad(generation)) return;
+            RunOnUi(queue, () =>
+            {
+                if (IsCurrentLoad(generation)) DiagnosticExportStatus.Text = DiagnosticExportCollecting;
+            });
+            await SettingsMaintenanceCommands.ExportDiagnosticAsync(lease, destination);
             status = "诊断包已保存：" + destination;
         }
         catch (Exception ex)
@@ -1095,10 +1250,12 @@ public sealed partial class SettingsPage : Page
         }
         finally
         {
+            lease.Dispose();
             RunOnUi(queue, () =>
             {
+                if (!IsCurrentLoad(generation) || !lease.IsLatest || SettingsMaintenanceCommands.IsBusy(MaintenanceAction.DiagnosticExport)) return;
                 DiagnosticExportStatus.Text = status;
-                ExportDiagnosticButton.IsEnabled = true;
+                SyncMaintenanceBusyControls();
             });
         }
     }
@@ -1113,14 +1270,13 @@ public sealed partial class SettingsPage : Page
         _syncingTaskLogModel = true;
         try
         {
-            var model = TaskLogModelPackage.Current;
-            var installed = model is not null;
-            TaskLogModelToggle.IsOn = installed && TaskLogModel.Enabled;
-            TaskLogModelErrorToggle.IsOn = installed && TaskLogModel.ErrorsEnabled;
-            TaskLogModelToggle.IsEnabled = installed && !_importingTaskLogModel;
+            var snapshot = SettingsMaintenanceCommands.ReadLogModel();
+            TaskLogModelToggle.IsOn = snapshot.Enabled;
+            TaskLogModelErrorToggle.IsOn = snapshot.ErrorsEnabled;
+            TaskLogModelToggle.IsEnabled = snapshot.Installed && !_importingTaskLogModel;
             TaskLogModelErrorToggle.IsEnabled = TaskLogModelToggle.IsEnabled && TaskLogModelToggle.IsOn;
             ImportTaskLogModelButton.IsEnabled = !_importingTaskLogModel;
-            TaskLogModelStatus.Text = status ?? (model is not null ? $"已导入 {model.DisplayName}"
+            TaskLogModelStatus.Text = status ?? (snapshot.Installed ? $"已导入 {snapshot.DisplayName}"
                 : "未导入 GPU 日志模型");
         }
         finally { _syncingTaskLogModel = false; }
@@ -1139,19 +1295,24 @@ public sealed partial class SettingsPage : Page
     {
         if (_importingTaskLogModel) return;
         var queue = DispatcherQueue;
+        var generation = _loadGeneration;
         _importingTaskLogModel = true;
         RefreshTaskLogModelSettings("请选择 GPU 日志模型 ZIP。");
         string? status = null;
         try
         {
             var path = await DialogHelper.PickOpenFileAsync(("Yomori GPU 日志模型", ".zip"));
-            if (string.IsNullOrEmpty(path)) return;
-            RunOnUi(queue, () => RefreshTaskLogModelSettings("正在校验并导入 GPU 日志模型…"));
-            var model = await TaskLogModelPackage.ImportAsync(path);
-            status = $"已导入 {model.DisplayName}。开启后有日志需要整理时才加载。";
+            if (string.IsNullOrEmpty(path) || !IsCurrentLoad(generation)) return;
             RunOnUi(queue, () =>
             {
-                VM.AppendLog($"已导入 GPU 日志模型 {model.DisplayName}。");
+                if (IsCurrentLoad(generation)) RefreshTaskLogModelSettings("正在校验并导入 GPU 日志模型…");
+            });
+            var displayName = await SettingsMaintenanceCommands.ImportLogModelAsync(path);
+            status = $"已导入 {displayName}。开启后有日志需要整理时才加载。";
+            RunOnUi(queue, () =>
+            {
+                if (!IsCurrentLoad(generation)) return;
+                VM.AppendLog($"已导入 GPU 日志模型 {displayName}。");
                 VM.RefreshOpenStatsPage();
             });
         }
@@ -1166,7 +1327,8 @@ public sealed partial class SettingsPage : Page
             RunOnUi(queue, () =>
             {
                 _importingTaskLogModel = false;
-                if (!_unloaded) RefreshTaskLogModelSettings(status);
+                if (IsCurrentLoad(generation)) RefreshTaskLogModelSettings(status);
+                else if (!_unloaded) RefreshTaskLogModelSettings();
             });
         }
     }
@@ -1184,22 +1346,24 @@ public sealed partial class SettingsPage : Page
         // 占用统计要遍历两处日志目录（本机 + 目标账户会话），同步扫会拖住切页。
         // 丢线程池，结果用 RunOnUi 搬回界面线程；序号防连改时旧结果盖新结果。
         var seq = ++_externalLogUsageSeq;
-        var keepFiles = VM.Config.ExternalLogKeepFiles;
+        var keepFiles = VM.CaptureSettingsUiSnapshot().ExternalLogKeepFiles;
         var queue = DispatcherQueue;
-        _ = RefreshExternalLogUsageAsync(seq, keepFiles, queue, showDetail: false, announce: false);
+        var generation = _loadGeneration;
+        _ = RefreshExternalLogUsageAsync(seq, keepFiles, queue, generation, showDetail: false, announce: false);
     }
 
     private async Task RefreshExternalLogUsageAsync(
-        int seq, int keepFiles, Microsoft.UI.Dispatching.DispatcherQueue? queue, bool showDetail, bool announce)
+        int seq, int keepFiles, Microsoft.UI.Dispatching.DispatcherQueue? queue, long generation,
+        bool showDetail, bool announce)
     {
         var correlation = Guid.NewGuid().ToString("N")[..12];
         try
         {
-            var usage = await Task.Run(() => ExternalLogStore.GetUsage(correlation));
+            var usage = await SettingsMaintenanceCommands.ReadExternalLogUsageAsync(correlation);
 
             RunOnUi(queue, () =>
             {
-                if (seq != _externalLogUsageSeq || _unloaded) return;
+                if (seq != _externalLogUsageSeq || !IsCurrentLoad(generation)) return;
                 ExternalLogInfoText.Text = usage.ScanFailures > 0 ? DescribePartialUsage(usage) : usage.FileCount == 0
                     ? "还没有外部日志文件。任务跑起来、并且任务上配了外部日志路径之后，这里会显示占用。"
                       + "（占用统计与清理同时覆盖两处：本机执行的那份，以及目标账户会话里代理写的那份。）"
@@ -1212,7 +1376,7 @@ public sealed partial class SettingsPage : Page
             FailureLog.Write("settings.external-log-usage", error, correlation);
             RunOnUi(queue, () =>
             {
-                if (seq != _externalLogUsageSeq || _unloaded) return;
+                if (seq != _externalLogUsageSeq || !IsCurrentLoad(generation)) return;
                 var status = $"无法刷新外部日志占用。诊断编号 {correlation}。";
                 ExternalLogInfoText.Text = status;
                 if (announce) SetExternalLogAction(status);
@@ -1223,8 +1387,8 @@ public sealed partial class SettingsPage : Page
     /// <summary>改「最多保留」—— 只落盘，清理交给启动流程或手动按钮。</summary>
     private void SaveExternalLogKeep(int value)
     {
-        VM.Config.ExternalLogKeepFiles = value;
-        if (!VM.SaveConfig()) ShowSaveStatus(false);
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        if (!VM.TrySaveExternalLogKeepFiles(value, correlation)) ShowSaveStatus(false, correlation);
         RefreshExternalLogSection();
     }
 
@@ -1232,19 +1396,23 @@ public sealed partial class SettingsPage : Page
     private void OnExternalLogPrune(object sender, RoutedEventArgs e)
     {
         if (sender is not Button { IsEnabled: true } button) return;
-        var keep = VM.Config.ExternalLogKeepFiles;
-        button.IsEnabled = false;
-        _ = PruneExternalLogsAsync(keep, button, DispatcherQueue);
+        if (_unloaded || !IsLoaded) return;
+        var keep = VM.CaptureSettingsUiSnapshot().ExternalLogKeepFiles;
+        var lease = SettingsMaintenanceCommands.TryBegin(MaintenanceAction.ExternalLogPrune);
+        if (lease is null) { SyncMaintenanceBusyControls(); return; }
+        _ = PruneExternalLogsAsync(lease, keep, button, DispatcherQueue, _loadGeneration);
     }
 
-    private async Task PruneExternalLogsAsync(int keep, Button button, Microsoft.UI.Dispatching.DispatcherQueue? queue)
+    private async Task PruneExternalLogsAsync(
+        MaintenanceLease lease, int keep, Button button, Microsoft.UI.Dispatching.DispatcherQueue? queue, long generation)
     {
         var correlation = Guid.NewGuid().ToString("N")[..12];
         string status;
         try
         {
             // Prune 要遍历两处目录并删文件，丢线程池。
-            var result = await Task.Run(() => ExternalLogStore.Prune(keep, correlation));
+            button.IsEnabled = false;
+            var result = await SettingsMaintenanceCommands.PruneExternalLogsAsync(lease, keep, correlation);
             status = result.Summary();
         }
         catch (Exception ex)
@@ -1252,11 +1420,12 @@ public sealed partial class SettingsPage : Page
             FailureLog.Write("settings.external-log-prune", ex, correlation);
             status = $"外部日志清理未完成。诊断编号 {correlation}。";
         }
+        finally { lease.Dispose(); }
         RunOnUi(queue, () =>
         {
-            button.IsEnabled = true;
             VM.AppendLog("外部日志清理：" + status);
-            if (_unloaded) return;
+            if (!IsCurrentLoad(generation) || !lease.IsLatest || SettingsMaintenanceCommands.IsBusy(MaintenanceAction.ExternalLogPrune)) return;
+            SyncMaintenanceBusyControls();
             SetExternalLogAction($"清理：{status} {DateTime.Now:HH:mm:ss}");
             if (ExternalLogUsagePanel.Visibility == Visibility.Visible) RefreshExternalLogUsageDetail(announce: false);
             else RefreshExternalLogSection();
@@ -1279,7 +1448,9 @@ public sealed partial class SettingsPage : Page
     private void RefreshExternalLogUsageDetail(bool announce)
     {
         var seq = ++_externalLogUsageSeq;
-        _ = RefreshExternalLogUsageAsync(seq, VM.Config.ExternalLogKeepFiles, DispatcherQueue, showDetail: true, announce: announce);
+        _ = RefreshExternalLogUsageAsync(seq, VM.CaptureSettingsUiSnapshot().ExternalLogKeepFiles, DispatcherQueue,
+            _loadGeneration,
+            showDetail: true, announce: announce);
     }
 
     private static string DescribePartialUsage(ExternalLogUsage usage) =>
@@ -1358,7 +1529,7 @@ public sealed partial class SettingsPage : Page
         // 打开"真正在写日志的那一处"，不是本进程的安装目录。
         // 目标账户会话里的日志是**代理**写的，落在 %ProgramData%\Yomori\agent\external_logs；
         // 以前这里打开 <程序目录>\external_logs，对绝大多数用户来说是个永远不长的空文件夹。
-        var root = ExternalLogStore.PreferredRoot();
+        var root = SettingsMaintenanceCommands.ReadPreferredExternalLogFolder();
         VM.OpenDirectory(root.Path);
         SetExternalLogAction($"已请求打开：{root.Path}（{root.Label}）");
     }
@@ -1466,7 +1637,7 @@ public sealed partial class SettingsPage : Page
             return;
         }
 
-        if (VM.Config.Window.CloseAction == item.Key)
+        if (VM.CaptureSettingsUiSnapshot().CloseAction == item.Key)
         {
             return;
         }
@@ -1475,7 +1646,7 @@ public sealed partial class SettingsPage : Page
         if (!saved)
         {
             _syncing = true;
-            try { CloseActionBox.SelectedIndex = IndexOfCloseAction(VM.Config.Window.CloseAction); }
+            try { CloseActionBox.SelectedIndex = IndexOfCloseAction(VM.CaptureSettingsUiSnapshot().CloseAction); }
             finally { _syncing = false; }
         }
         ShowSaveStatus(saved);
@@ -1490,17 +1661,17 @@ public sealed partial class SettingsPage : Page
 
         var channel = item.Key;
 
-        if (VM.Config.UpdateChannel == channel)
+        if (VM.CaptureSettingsUiSnapshot().UpdateChannel == channel)
         {
             return;
         }
 
-        VM.Config.UpdateChannel = channel;
-        var saved = VM.SaveConfig();
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        var saved = VM.TrySaveUpdateChannel(channel, correlation);
 
         HideUpdateResult();
         if (saved) VM.AppendLog($"检查更新渠道已切换为「{UpdateChannels.Label(channel)}」。");
-        else ShowSaveStatus(false);
+        else ShowSaveStatus(false, correlation);
     }
 
     /// <summary>
@@ -1531,36 +1702,33 @@ public sealed partial class SettingsPage : Page
         }
 
         var mode = UpdateCheckModes.Normalize(item.Key);
-        if (VM.Config.UpdateCheckMode == mode)
+        if (VM.CaptureSettingsUiSnapshot().UpdateCheckMode == mode)
         {
             return;
         }
 
-        VM.Config.UpdateCheckMode = mode;
-        if (VM.SaveConfig()) VM.AppendLog($"启动时检查更新已设为「{UpdateCheckModes.Label(mode)}」。");
-        else ShowSaveStatus(false);
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        if (VM.TrySaveUpdateCheckMode(mode, correlation))
+            VM.AppendLog($"启动时检查更新已设为「{UpdateCheckModes.Label(mode)}」。");
+        else ShowSaveStatus(false, correlation);
     }
 
     private void OnUpdateProxyModeChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_syncing || UpdateProxyModeBox.SelectedItem is not KeyValuePair<string, string> item)
+        if (_syncing || _unloaded || !IsLoaded || UpdateProxyModeBox.SelectedItem is not KeyValuePair<string, string> item)
         {
             return;
         }
 
-        var mode = UpdateProxyModes.Normalize(item.Key);
-        if (VM.Config.UpdateProxyMode != mode)
-        {
-            VM.Config.UpdateProxyMode = mode;
-            if (VM.SaveConfig()) VM.AppendLog($"网络代理已切换为「{UpdateProxyModes.Label(mode)}」。");
-            else ShowSaveStatus(false);
-
-            // 换模式等于换出口：缓存里按旧模式建的 client 不能再复用
-            UpdateService.InvalidateClients();
-        }
-
-        // 只有"自定义"才需要地址与说明；切走时保留已填内容，不主动清空
-        ApplyProxyMode(mode, DescribeStoredProxy(VM.Config.UpdateProxyUrl));
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        var result = VM.ApplySettingsProxyMode(item.Key, correlation);
+        var wasSyncing = _syncing;
+        _syncing = true;
+        try { UpdateProxyModeBox.SelectedIndex = IndexOfItem(UpdateProxyModes.Items, result.ActualMode); }
+        finally { _syncing = wasSyncing; }
+        if (!result.Saved) ShowSaveStatus(false, correlation);
+        // 只有实际的"自定义"模式显示地址与说明；切走时保留已填内容。
+        ApplyProxyMode(result.ActualMode, DescribeStoredProxy(result.ActualUrl));
     }
 
     private void ApplyProxyMode(string mode, string status = "")
@@ -1597,103 +1765,26 @@ public sealed partial class SettingsPage : Page
 
     private void OnUpdateProxyUrlLostFocus(object sender, RoutedEventArgs e)
     {
+        if (_syncing || _unloaded || !IsLoaded) return;
         var typed = (UpdateProxyUrlBox.Text ?? string.Empty).Trim();
         var correlation = Guid.NewGuid().ToString("N")[..12];
-        var commit = CommitProxyAddress(typed, correlation);
-        var changed = VM.Config.UpdateProxyUrl != commit.Stored;
-        var saved = true;
-
-        if (changed)
-        {
-            VM.Config.UpdateProxyUrl = commit.Stored;
-            saved = VM.SaveConfig(correlation);
-        }
-
-        // 只改密码时地址一字不变，缓存键也就没变 —— 必须显式让旧的 client 作废，
-        // 否则表现是"密码改了还是 407"（见 UpdateService.InvalidateClients）。
-        // 反过来，光标进出但什么都没改时不能动缓存，那等于每次失焦都新建一个连接池。
-        if (changed || commit.SecretTouched)
-        {
-            UpdateService.InvalidateClients();
-            if (saved) VM.AppendLog("网络代理：" + commit.Status);
-        }
-
-        // 回显落盘后的形状（密码不在里面），免得用户以为没存住又反复重填
-        if (typed != commit.Stored)
-        {
-            UpdateProxyUrlBox.Text = commit.Stored;
-        }
-
-        var status = saved ? commit.Status : $"代理地址暂未保存到配置。诊断编号 {correlation}。";
-        if (!saved)
-        {
-            FailureLog.Write("settings.proxy-address-not-saved", correlation: correlation);
-            ShowSaveStatus(false, correlation);
-        }
-        SetProxyHint(status);
-    }
-
-    /// <summary>
-    /// 把输入框里的内容落成"配置里该存的样子"：认证拆开，密码交给凭据管理器。
-    /// </summary>
-    private static (string Stored, string Status, bool SecretTouched) CommitProxyAddress(string typed, string correlation)
-    {
-        if (typed.Length == 0)
-        {
-            return WithoutProxyAuthentication(string.Empty, "地址已清空 —— 自定义代理不再使用，请求直连。", correlation);
-        }
-
-        if (!UpdateProxyModes.TryParse(typed, out var address))
-        {
-            FailureLog.Write("settings.proxy-address-invalid", correlation: correlation, level: FailureLog.Level.Warning);
-            // 解析不出来就原样存着，让用户自己改回来（静默清掉他填的东西更糟）。
-            // 状态里不回显地址本身 —— 未解析的串里可能带着密码。
-            return (typed, "地址解析不出来：这次请求会退回系统代理，请检查协议与端口。", false);
-        }
-
-        if (!address.HasUser)
-        {
-            return WithoutProxyAuthentication(address.StoredText, $"已保存代理 {address.Authority}（不使用认证）。", correlation);
-        }
-
-        if (address.Password.Length > 0 && !UpdateProxySecretStore.Save(address.User, address.Password, correlation))
-        {
-            FailureLog.Write("settings.proxy-credential-save", correlation: correlation);
-            return (address.StoredText,
-                $"代理地址已保存，但密码写不进 Windows 凭据管理器。诊断编号 {correlation}。",
-                false);
-        }
-
-        var tail = address.Password.Length > 0
-            ? "密码已存进 Windows 凭据管理器"
-            : "密码沿用上次保存的那份";
-
-        return (address.StoredText,
-            $"已保存代理 {address.Authority}（用户 {address.User}，{tail}）。",
-            address.Password.Length > 0);
-    }
-
-    /// <summary>
-    /// 取消代理认证时核对旧凭据是否删除，避免把删除失败显示为成功。
-    /// </summary>
-    private static (string Stored, string Status, bool SecretTouched) WithoutProxyAuthentication(
-        string address, string status, string correlation)
-    {
-        if (UpdateProxySecretStore.Read(correlation).Length == 0)
-        {
-            return (address, status, false);
-        }
-
-        if (UpdateProxySecretStore.Clear(correlation)) return (address, status, true);
-        return (address, $"{status} Windows 中的旧代理密码未能删除。诊断编号 {correlation}。", false);
+        var result = VM.ApplySettingsProxyAddress(typed, correlation);
+        // 读回实际落盘值；正常解析的代理地址已移除密码，旧无效地址编辑行为不变。
+        if (typed != result.ActualUrl) UpdateProxyUrlBox.Text = result.ActualUrl;
+        if (!result.Saved || result.CredentialConfirmed == false) ShowSaveStatus(false, correlation);
+        SetProxyHint(result.Status);
     }
 
     private bool _checkingScriptAdaptation;
 
-    private void OnScriptAdaptationChanged(string correlation) => RunOnUi(DispatcherQueue, () =>
+    private void OnScriptAdaptationChanged(string correlation)
     {
-        if (!_unloaded) RefreshScriptAdaptationStatus();
-    }, correlation);
+        var generation = _loadGeneration;
+        RunOnUi(DispatcherQueue, () =>
+        {
+            if (IsCurrentLoad(generation)) RefreshScriptAdaptationStatus();
+        }, correlation);
+    }
 
     private void RefreshScriptAdaptationStatus()
     {
@@ -1710,12 +1801,13 @@ public sealed partial class SettingsPage : Page
     private async void OnCheckScriptAdaptation(object sender, RoutedEventArgs e)
     {
         var queue = DispatcherQueue;
+        var generation = _loadGeneration;
         var correlation = Guid.NewGuid().ToString("N")[..12];
         _checkingScriptAdaptation = true;
         RefreshScriptAdaptationStatus();
         try
         {
-            var check = ScriptAdaptationUpdates.CheckAsync(UpdateNetworkSettings.FromConfig(VM.Config), correlation);
+            var check = ScriptAdaptationUpdates.CheckAsync(VM.CaptureUpdateNetworkSettings(), correlation);
             correlation = check.Correlation;
             var result = await check.Result;
             RunOnUi(queue, () => VM.AppendLog($"[脚本适配] {result}"), correlation);
@@ -1730,7 +1822,7 @@ public sealed partial class SettingsPage : Page
             RunOnUi(queue, () =>
             {
                 _checkingScriptAdaptation = false;
-                if (!_unloaded) RefreshScriptAdaptationStatus();
+                if (IsCurrentLoad(generation)) RefreshScriptAdaptationStatus();
             }, correlation);
         }
     }
@@ -1745,10 +1837,11 @@ public sealed partial class SettingsPage : Page
     /// </summary>
     private async void OnCheckUpdate(object sender, RoutedEventArgs e)
     {
-        var channel = UpdateChannels.Normalize(VM.Config.UpdateChannel);
+        var channel = UpdateChannels.Normalize(VM.CaptureSettingsUiSnapshot().UpdateChannel);
 
         // 先在本线程（UI 线程）拿到派发器：await 之后就未必还在这条线程上了
         var queue = DispatcherQueue;
+        var generation = _loadGeneration;
 
         SetUpdateBusy(true);
         HideUpdateResult();
@@ -1757,12 +1850,14 @@ public sealed partial class SettingsPage : Page
         {
             // 带上网代理设置：用户在这里配的代理同样作用于手动检查（否则"自定义代理"
             // 只在启动自动检查时生效，手动点一下反而连不上，像是代理没配好）。
-            var network = UpdateNetworkSettings.FromConfig(VM.Config);
+            var network = VM.CaptureUpdateNetworkSettings();
             var result = await Task.Run(() => UpdateService.CheckAsync(channel, network));
             RunOnUi(queue, () =>
             {
+                if (!IsCurrentLoad(generation)) return;
                 SetUpdateBusy(false);
-                if (string.Equals(channel, UpdateChannels.Normalize(VM.Config.UpdateChannel), StringComparison.Ordinal))
+                if (string.Equals(channel, UpdateChannels.Normalize(VM.CaptureSettingsUiSnapshot().UpdateChannel),
+                        StringComparison.Ordinal))
                 {
                     ShowUpdateResult(result, channel);
                 }
@@ -1775,8 +1870,10 @@ public sealed partial class SettingsPage : Page
             var detail = $"{ex.GetType().Name}: {ex.Message}";
             RunOnUi(queue, () =>
             {
+                if (!IsCurrentLoad(generation)) return;
                 SetUpdateBusy(false);
-                if (!string.Equals(channel, UpdateChannels.Normalize(VM.Config.UpdateChannel), StringComparison.Ordinal))
+                if (!string.Equals(channel, UpdateChannels.Normalize(VM.CaptureSettingsUiSnapshot().UpdateChannel),
+                        StringComparison.Ordinal))
                 {
                     return;
                 }
@@ -1912,7 +2009,7 @@ public sealed partial class SettingsPage : Page
             return null;
         }
 
-        if (!item.HasProgress && item.DownloadedFile.Length == 0 && !VM.Notifications.Items.Contains(item))
+        if (!item.HasProgress && item.DownloadedFile.Length == 0 && !VM.ContainsNotification(item))
         {
             SetUpdateNotification(VM.PublishUpdateNotification(release, update.Channel));
         }
@@ -1941,13 +2038,24 @@ public sealed partial class SettingsPage : Page
         if (args.PropertyName is nameof(AppNotification.Progress) or nameof(AppNotification.DownloadStatus)
             or nameof(AppNotification.DownloadedFile))
         {
+            if (!DispatcherQueue.HasThreadAccess)
+            {
+                var generation = _loadGeneration;
+                if (!DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (IsCurrentLoad(generation)) RefreshUpdateDownloadProgress();
+                    }))
+                    FailureLog.Write("settings.update-progress-dispatch-rejected", level: FailureLog.Level.Warning);
+                return;
+            }
+
             RefreshUpdateDownloadProgress();
         }
     }
 
     private void RefreshUpdateDownloadProgress()
     {
-        if (_unloaded)
+        if (_unloaded || !IsLoaded)
         {
             return;
         }
@@ -1957,7 +2065,7 @@ public sealed partial class SettingsPage : Page
         UpdateInstallerButton.Content = item switch
         {
             { HasProgress: true } => "正在下载…",
-            { DownloadedFile.Length: > 0 } completed when MainViewModel.IsInstaller(completed.DownloadedFile) => "退出并更新",
+            { DownloadedFile.Length: > 0 } completed when App.IsInstaller(completed.DownloadedFile) => "退出并更新",
             { DownloadedFile.Length: > 0 } => "打开所在文件夹",
             _ => "下载安装包",
         };
@@ -2065,6 +2173,7 @@ public sealed partial class SettingsPage : Page
     /// </remarks>
     private async void OnPageLoaded(object sender, RoutedEventArgs e)
     {
+        var generation = _loadGeneration;
         LegacyAutoStartSwitch.IsEnabled = LegacyAutoStartAvailable;
         SyncClientModeSelection();
         SyncRenderBackendSelection();
@@ -2078,8 +2187,11 @@ public sealed partial class SettingsPage : Page
         _rdpAutoDetectDone = true;
 
         // 令牌状态在构造时读不出来（PasswordBox 还没进树），放在首次加载
-        RunOnUi(DispatcherQueue, RefreshGitHubTokenState);
-        await RefreshRdpSectionAsync(announce: false);
+        RunOnUi(DispatcherQueue, () =>
+        {
+            if (IsCurrentLoad(generation)) RefreshGitHubTokenState();
+        });
+        await RefreshRdpSectionAsync(announce: false, generation);
     }
 
     // ---------------- 执行与通知 / 通道预检（2026-11-12 从通道管理页迁入） ----------------
@@ -2091,7 +2203,7 @@ public sealed partial class SettingsPage : Page
     /// </summary>
     private void SyncClientModeSelection()
     {
-        var mode = ClientModes.Normalize(VM.RdpSettings.ClientMode);
+        var mode = ClientModes.Normalize(VM.CaptureSettingsUiSnapshot().ClientMode);
         var index = -1;
         for (var i = 0; i < ClientModeCombo.Items.Count; i++)
         {
@@ -2125,36 +2237,38 @@ public sealed partial class SettingsPage : Page
     /// </summary>
     private void SyncDecodeCardVisibility()
     {
-        DecodeCard.Visibility = ClientModes.UsesEmbeddedSurface(VM.RdpSettings.ClientMode)
+        DecodeCard.Visibility = ClientModes.UsesEmbeddedSurface(VM.CaptureSettingsUiSnapshot().ClientMode)
             ? Microsoft.UI.Xaml.Visibility.Visible
             : Microsoft.UI.Xaml.Visibility.Collapsed;
     }
 
     private void OnClientModeChanged(object sender, SelectionChangedEventArgs e)
     {
+        var snapshot = VM.CaptureSettingsUiSnapshot();
         if (_syncingClientMode || _unloaded || !IsLoaded ||
             ClientModeCombo.SelectedItem is not KeyValuePair<string, string> item ||
-            ClientModes.Normalize(VM.RdpSettings.ClientMode) == item.Key)
+            ClientModes.Normalize(snapshot.ClientMode) == item.Key)
         {
             return;
         }
 
-        var render = ClientModes.ResolveRenderBackend(item.Key, VM.RdpSettings.RenderBackend);
-        var autoSwitchedRender = render != RenderBackends.Normalize(VM.RdpSettings.RenderBackend);
-        VM.RdpSettings.ClientMode = item.Key;
+        var render = ClientModes.ResolveRenderBackend(item.Key, snapshot.RenderBackend);
+        var autoSwitchedRender = render != RenderBackends.Normalize(snapshot.RenderBackend);
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        var saved = VM.TrySaveClientMode(item.Key, correlation);
         if (autoSwitchedRender)
         {
-            VM.RdpSettings.RenderBackend = render;
             SyncRenderBackendSelection();
         }
-        if (!ClientModes.UsesMstscax(item.Key))
+        if (saved && !ClientModes.UsesMstscax(item.Key))
         {
             VM.CloseIdleMstscaxChannels();
         }
         SyncDecodeCardVisibility();
-        if (!VM.SaveConfig())
+        if (!saved)
         {
-            ShowSaveStatus(false);
+            SyncClientModeSelection();
+            ShowSaveStatus(false, correlation);
             return;
         }
         VM.AppendLog($"[设置] 连接方式已切换为「{ClientModes.Label(item.Key)}」（对之后建立的连接生效）。");
@@ -2164,18 +2278,24 @@ public sealed partial class SettingsPage : Page
         }
     }
 
-    private void SyncRenderBackendSelection()
-    {
-        var key = RenderBackends.Normalize(VM.RdpSettings.RenderBackend);
-        if (!string.Equals(RenderBackendCombo.SelectedValue as string, key, StringComparison.Ordinal))
-        {
-            RenderBackendCombo.SelectedValue = key;
-        }
-    }
-
     private void OnMcpDisplayPreferencesChanged()
     {
+        var generation = _loadGeneration;
+        if (!DispatcherQueue.HasThreadAccess)
+        {
+            if (!DispatcherQueue.TryEnqueue(() => ApplyMcpDisplayPreferences(generation)))
+                FailureLog.Write("settings.mcp-display-dispatch-rejected", level: FailureLog.Level.Warning);
+            return;
+        }
+
+        ApplyMcpDisplayPreferences(generation);
+    }
+
+    private void ApplyMcpDisplayPreferences(long generation)
+    {
+        if (!IsCurrentLoad(generation)) return;
         if (_unloaded || !IsLoaded) return;
+        var snapshot = VM.CaptureSettingsUiSnapshot();
         var previous = _syncing;
         _syncing = true;
         try
@@ -2183,24 +2303,16 @@ public sealed partial class SettingsPage : Page
             SyncClientModeSelection();
             SyncRenderBackendSelection();
             SyncDecodeBackendSelection();
-            ThemeBox.SelectedIndex = IndexOfItem(AppConfig.ThemeItems, VM.Config.Theme);
-            BackdropBox.SelectedIndex = IndexOfItem(WindowBackdrops.Items, WindowBackdrops.Normalize(VM.Config.Backdrop));
-            BackdropOpacitySlider.Value = WindowBackdrops.NormalizeOpacity(VM.Config.BackdropOpacity);
+            SyncMcpControlsUnsafe();
+            ThemeBox.SelectedIndex = IndexOfItem(AppConfig.ThemeItems, snapshot.Theme);
+            BackdropBox.SelectedIndex = IndexOfItem(WindowBackdrops.Items, WindowBackdrops.Normalize(snapshot.Backdrop));
+            BackdropOpacitySlider.Value = WindowBackdrops.NormalizeOpacity(snapshot.BackdropOpacity);
             UpdateBackdropUi();
         }
         finally { _syncing = previous; }
     }
 
     /// <summary>解码方式下拉框与渲染后端一样受 x:Bind 求值顺序影响，ctor 和 Loaded 都补一次。</summary>
-    private void SyncDecodeBackendSelection()
-    {
-        var key = DecodeBackends.Normalize(VM.RdpSettings.DecodeBackend);
-        if (!string.Equals(DecodeBackendCombo.SelectedValue as string, key, StringComparison.Ordinal))
-        {
-            DecodeBackendCombo.SelectedValue = key;
-        }
-    }
-
     /// <summary>把预检下拉的选中项拉回 VM 当前选中的通道（同一份全局状态，两页共用）。</summary>
     private void SyncReadinessChannelSelection()
     {
@@ -2269,25 +2381,50 @@ public sealed partial class SettingsPage : Page
     /// </summary>
     private void OnReadinessPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        var generation = _loadGeneration;
         switch (e.PropertyName)
         {
-            case nameof(MainViewModel.ChannelReadinessText):
-            case nameof(MainViewModel.RdpStatusText):
+            case nameof(ISettingsPage.ChannelReadinessText):
+            case nameof(PageChange.RdpStatusText):
                 RunOnUi(DispatcherQueue, () =>
                 {
-                    if (!_unloaded)
+                    if (IsCurrentLoad(generation))
                     {
                         SyncReadinessChrome();
                     }
                 });
                 break;
-            case nameof(MainViewModel.SelectedChannel):
-            case nameof(MainViewModel.Channels):
+            case nameof(ISettingsPage.SelectedChannel):
+            case nameof(ISettingsPage.Channels):
                 RunOnUi(DispatcherQueue, () =>
                 {
-                    if (!_unloaded)
+                    if (IsCurrentLoad(generation))
                     {
                         SyncReadinessChannelSelection();
+                    }
+                });
+                break;
+            case nameof(ISettingsPage.StartupSettings):
+                RunOnUi(DispatcherQueue, () =>
+                {
+                    if (IsCurrentLoad(generation)) SyncStartupPreference();
+                });
+                break;
+            case nameof(ISettingsPage.RdpBackendSettings):
+                RunOnUi(DispatcherQueue, () =>
+                {
+                    if (!IsCurrentLoad(generation)) return;
+                    SyncRenderBackendSelection();
+                    SyncDecodeBackendSelection();
+                });
+                break;
+            case nameof(BooleanSettingsModel.SettingsSnapshot):
+            case nameof(BooleanSettingsModel.CalendarModeActive):
+                RunOnUi(DispatcherQueue, () =>
+                {
+                    if (IsCurrentLoad(generation))
+                    {
+                        ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot, skipPendingCommands: true);
                     }
                 });
                 break;
@@ -2317,21 +2454,21 @@ public sealed partial class SettingsPage : Page
     {
         var seq = ++_tokenStateSeq;
         var queue = DispatcherQueue;
-        _ = RefreshGitHubTokenStateAsync(seq, queue, Guid.NewGuid().ToString("N")[..12]);
+        _ = RefreshGitHubTokenStateAsync(seq, queue, _loadGeneration, Guid.NewGuid().ToString("N")[..12]);
     }
 
     private async Task RefreshGitHubTokenStateAsync(
-        int seq, Microsoft.UI.Dispatching.DispatcherQueue? queue, string correlation)
+        int seq, Microsoft.UI.Dispatching.DispatcherQueue? queue, long generation, string correlation)
     {
         try
         {
             // DescribeState 内部读凭据管理器，同步跑会拖住进页。
-            var text = await Task.Run(() => GitHubTokenStore.Default.DescribeState(correlation));
-            if (seq != _tokenStateSeq || _unloaded) return;
+            var text = await SettingsNetworkCommands.ReadGitHubTokenStatusAsync(correlation);
+            if (seq != _tokenStateSeq || !IsCurrentLoad(generation)) return;
 
             RunOnUi(queue, () =>
             {
-                if (seq != _tokenStateSeq || _unloaded) return;
+                if (seq != _tokenStateSeq || !IsCurrentLoad(generation)) return;
                 GitHubTokenState.Text = text;
             }, correlation);
         }
@@ -2352,16 +2489,17 @@ public sealed partial class SettingsPage : Page
     /// </remarks>
     private async void OnSaveGitHubToken(object sender, RoutedEventArgs e)
     {
+        if (_unloaded || !IsLoaded) return;
         var action = ++_tokenActionSeq;
         ++_tokenStateSeq;
         var queue = DispatcherQueue;
+        var generation = _loadGeneration;
         var correlation = Guid.NewGuid().ToString("N")[..12];
-        var store = GitHubTokenStore.Default;
         var stage = "settings.github-token-save";
         try
         {
-            var (saved, error) = store.Save(GitHubTokenBox.Password, correlation);
-            if (saved is null)
+            var (verification, error) = SettingsNetworkCommands.BeginGitHubTokenSave(GitHubTokenBox.Password, correlation);
+            if (verification is null)
             {
                 ShowStatus("没有保存：" + error + $" 诊断编号 {correlation}。");
                 return;
@@ -2370,28 +2508,24 @@ public sealed partial class SettingsPage : Page
             GitHubTokenBox.Password = "";
             ShowStatus("已保存，正在向 GitHub 验证…");
             stage = "settings.github-token-verify";
-            var network = UpdateNetworkSettings.FromConfig(VM.Config);
-            var (state, message) = await GitHubTokenProbeRunner.ProbeAsync(UpdateService.NetworkClient(network), saved, correlation);
-
-            if (state == GitHubTokenProbe.Invalid)
+            var network = VM.CaptureUpdateNetworkSettings();
+            var result = await verification.VerifyAsync(network);
+            if (result.Status == SettingsNetworkCommands.GitHubVerificationStatus.RejectedSuperseded)
             {
-                stage = "settings.github-token-remove-rejected";
-                var removal = store.RemoveRejected(saved, correlation);
-                if (removal == GitHubTokenStore.RejectedTokenRemoval.Superseded)
+                RunOnUi(queue, () =>
                 {
-                    RunOnUi(queue, () =>
-                    {
-                        if (action == _tokenActionSeq && !_unloaded) RefreshGitHubTokenState();
-                    }, correlation);
-                    return;
-                }
-                ShowStatus(removal == GitHubTokenStore.RejectedTokenRemoval.Cleared
-                    ? "验证失败，已清除：" + message
-                    : $"GitHub 拒绝了令牌，清除未完成。诊断编号 {correlation}。");
+                    if (action == _tokenActionSeq && IsCurrentLoad(generation)) RefreshGitHubTokenState();
+                }, correlation);
                 return;
             }
-
-            ShowStatus(state == GitHubTokenProbe.Valid ? message : $"{message} 令牌已保存。诊断编号 {correlation}。");
+            ShowStatus(result.Status switch
+            {
+                SettingsNetworkCommands.GitHubVerificationStatus.Valid => result.Message,
+                SettingsNetworkCommands.GitHubVerificationStatus.RejectedCleared => "验证失败，已清除：" + result.Message,
+                SettingsNetworkCommands.GitHubVerificationStatus.RejectedRetained => $"GitHub 拒绝了令牌，清除未完成。诊断编号 {correlation}。",
+                SettingsNetworkCommands.GitHubVerificationStatus.Failed => $"令牌操作未完成。诊断编号 {correlation}。",
+                _ => $"{result.Message} 令牌已保存。诊断编号 {correlation}。",
+            });
         }
         catch (Exception error)
         {
@@ -2401,7 +2535,7 @@ public sealed partial class SettingsPage : Page
 
         void ShowStatus(string text) => RunOnUi(queue, () =>
         {
-            if (action != _tokenActionSeq || _unloaded) return;
+            if (action != _tokenActionSeq || !IsCurrentLoad(generation)) return;
             ++_tokenStateSeq;
             GitHubTokenState.Text = text;
         }, correlation);
@@ -2410,10 +2544,11 @@ public sealed partial class SettingsPage : Page
     /// <summary>清除令牌。</summary>
     private void OnClearGitHubToken(object sender, RoutedEventArgs e)
     {
+        if (_unloaded || !IsLoaded) return;
         ++_tokenActionSeq;
         ++_tokenStateSeq;
         var correlation = Guid.NewGuid().ToString("N")[..12];
-        if (!GitHubTokenStore.Default.Clear(correlation))
+        if (!SettingsNetworkCommands.ClearGitHubToken(correlation))
         {
             RunOnUi(DispatcherQueue, () => GitHubTokenState.Text = $"令牌清除失败。诊断编号 {correlation}。", correlation);
             return;
@@ -2438,7 +2573,7 @@ public sealed partial class SettingsPage : Page
     /// 而这里改的是 TextBlock.Text / Children，跨线程就是 RPC_E_WRONG_THREAD + 掀进程。
     /// <para>检测器自己不抛异常，catch 只是兜底；兜底时也要把按钮恢复可点，那是用户唯一的重试入口。</para>
     /// </remarks>
-    private async Task<RdpUnlockSnapshot?> RefreshRdpSectionAsync(bool announce)
+    private async Task<RdpUnlockSnapshot?> RefreshRdpSectionAsync(bool announce, long? loadGeneration = null)
     {
         if (_rdpDetecting || _rdpBusy)
         {
@@ -2447,6 +2582,7 @@ public sealed partial class SettingsPage : Page
 
         _rdpDetecting = true;
         var queue = DispatcherQueue;
+        var generation = loadGeneration ?? _loadGeneration;
 
         RdpProbeSummaryText.Text = "正在检测…";
         SetRdpBusy(true);
@@ -2456,10 +2592,7 @@ public sealed partial class SettingsPage : Page
             var snapshot = await Task.Run(RdpReadOnlyDetector.Detect);
             RunOnUi(queue, () =>
             {
-                if (_unloaded)
-                {
-                    return;
-                }
+                if (!IsCurrentLoad(generation)) return;
 
                 if (announce || _rdpSnapshot is null || !snapshot.MatchesIniTarget(_rdpSnapshot))
                 {
@@ -2489,10 +2622,7 @@ public sealed partial class SettingsPage : Page
             var detail = $"{ex.GetType().Name}: {ex.Message}";
             RunOnUi(queue, () =>
             {
-                if (_unloaded)
-                {
-                    return;
-                }
+                if (!IsCurrentLoad(generation)) return;
 
                 _rdpDetecting = false;
                 RdpSupplementIniButton.Visibility = Visibility.Collapsed;
@@ -2566,9 +2696,10 @@ public sealed partial class SettingsPage : Page
         }
 
         var queue = DispatcherQueue;
+        var generation = _loadGeneration;
         var previousTarget = ReferenceEquals(sender, RdpSupplementIniButton) ? _rdpSnapshot : null;
-        var snapshot = await RefreshRdpSectionAsync(announce: false);
-        if (snapshot is null || _unloaded)
+        var snapshot = await RefreshRdpSectionAsync(announce: false, generation);
+        if (snapshot is null || !IsCurrentLoad(generation))
         {
             return;
         }
@@ -2588,9 +2719,9 @@ public sealed partial class SettingsPage : Page
             return;
         }
 
-        var network = UpdateNetworkSettings.FromConfig(VM.Config);
+        var network = VM.CaptureUpdateNetworkSettings();
         var text = await RunOnUiAsync(queue, () => ShowRdpIniDialogAsync(snapshot));
-        if (string.IsNullOrWhiteSpace(text) || _unloaded || _rdpDetecting)
+        if (string.IsNullOrWhiteSpace(text) || !IsCurrentLoad(generation) || _rdpDetecting)
         {
             return;
         }
@@ -2818,6 +2949,7 @@ public sealed partial class SettingsPage : Page
     /// </remarks>
     private async void OnRdpDiagnose(object sender, RoutedEventArgs e)
     {
+        var generation = _loadGeneration;
         if (_rdpSnapshot is not { } snapshot)
         {
             await DialogHelper.ShowMessageAsync("还没有检测结果", "先点「重新检测」拿到一份结果，再看诊断。");
@@ -2859,7 +2991,7 @@ public sealed partial class SettingsPage : Page
             DefaultButton = ContentDialogButton.Close,
         };
 
-        if (await DialogHelper.ShowAsync(dialog) == ContentDialogResult.Primary)
+        if (await DialogHelper.ShowAsync(dialog) == ContentDialogResult.Primary && IsCurrentLoad(generation))
         {
             CopyRdpDiagnostics(text);
         }
@@ -2930,7 +3062,9 @@ public sealed partial class SettingsPage : Page
             return;
         }
 
-        await EnsureRdpSnapshotAsync();
+        var generation = _loadGeneration;
+        await EnsureRdpSnapshotAsync(generation);
+        if (!IsCurrentLoad(generation)) return;
 
         // 对话框必须在界面线程上创建（见 RunOnUiAsync 的说明），而这里已经在 await 之后
         var queue = DispatcherQueue;
@@ -2940,9 +3074,10 @@ public sealed partial class SettingsPage : Page
         {
             return;
         }
+        if (!IsCurrentLoad(generation)) return;
 
-        var network = UpdateNetworkSettings.FromConfig(VM.Config);
-        var savedPrefix = VM.Config.RdpAccelerationPrefix;
+        var network = VM.CaptureUpdateNetworkSettings();
+        var savedPrefix = VM.CaptureSettingsUiSnapshot().RdpAccelerationPrefix;
 
         RdpAccelerationSettings acceleration;
         if (firstInstall || _rdpSnapshot is not { WrapperState: RdpWrapperState.Installed }
@@ -2965,6 +3100,7 @@ public sealed partial class SettingsPage : Page
                 return await picker.ShowDialogAsync();
             });
 
+            if (!IsCurrentLoad(generation)) return;
             if (pick is null)
             {
                 SetRdpAction("已取消：没有下载任何东西，也没有改动系统。");
@@ -2973,12 +3109,14 @@ public sealed partial class SettingsPage : Page
 
             // 配置写入必须回界面线程：SetProperty 会触发绑定的 PropertyChanged，
             // 跨线程改绑定会抛 0x8001010E 并掀掉进程。
-            if (VM.Config.RdpAccelerationPrefix != pick.CustomPrefix)
+            if (VM.CaptureSettingsUiSnapshot().RdpAccelerationPrefix != pick.CustomPrefix)
             {
                 RunOnUi(queue, () =>
                 {
-                    VM.Config.RdpAccelerationPrefix = pick.CustomPrefix;
-                    if (!VM.SaveConfig()) ShowSaveStatus(false);
+                    if (!IsCurrentLoad(generation)) return;
+                    var correlation = Guid.NewGuid().ToString("N")[..12];
+                    if (!VM.TrySaveRdpAccelerationPrefix(pick.CustomPrefix, correlation))
+                        ShowSaveStatus(false, correlation);
                 });
                 UpdateService.InvalidateClients();
             }
@@ -3004,6 +3142,7 @@ public sealed partial class SettingsPage : Page
             return;
         }
 
+        var generation = _loadGeneration;
         RdpTransactionStore.TransactionCatalog catalog;
         try
         {
@@ -3036,6 +3175,7 @@ public sealed partial class SettingsPage : Page
             closeText: "取消",
             primaryText: "确认还原");
 
+        if (!IsCurrentLoad(generation)) return;
         if (confirmed != ContentDialogResult.Primary)
         {
             return;
@@ -3060,7 +3200,9 @@ public sealed partial class SettingsPage : Page
             return;
         }
 
-        await EnsureRdpSnapshotAsync();
+        var generation = _loadGeneration;
+        await EnsureRdpSnapshotAsync(generation);
+        if (!IsCurrentLoad(generation)) return;
 
         if (_rdpSnapshot?.WrapperState != RdpWrapperState.Installed)
         {
@@ -3082,6 +3224,7 @@ public sealed partial class SettingsPage : Page
             closeText: "取消",
             primaryText: "确认卸载");
 
+        if (!IsCurrentLoad(generation)) return;
         if (confirmed != ContentDialogResult.Primary)
         {
             return;
@@ -3095,6 +3238,7 @@ public sealed partial class SettingsPage : Page
                 SetRdpAction("已取消：没有下载任何东西，也没有改动系统。");
                 return;
             }
+            if (!IsCurrentLoad(generation)) return;
 
             allowDownload = true;
         }
@@ -3104,9 +3248,9 @@ public sealed partial class SettingsPage : Page
         var request = new RdpUninstallRequest
         {
             AllowDownload = allowDownload,
-            Acceleration = new RdpAccelerationSettings(true, VM.Config.RdpAccelerationPrefix),
+            Acceleration = new RdpAccelerationSettings(true, VM.CaptureSettingsUiSnapshot().RdpAccelerationPrefix),
         };
-        var network = UpdateNetworkSettings.FromConfig(VM.Config);
+        var network = VM.CaptureUpdateNetworkSettings();
 
         await RunRdpOperationAsync("卸载 RDP 解锁",
             (progress, token) => RdpUninstallService.UninstallAsync(request, network, progress, token));
@@ -3120,6 +3264,7 @@ public sealed partial class SettingsPage : Page
             return;
         }
 
+        var generation = _loadGeneration;
         RdpTransactionStore.TransactionCatalog catalog;
         try
         {
@@ -3178,7 +3323,7 @@ public sealed partial class SettingsPage : Page
             DefaultButton = ContentDialogButton.Close,
         };
 
-        if (await DialogHelper.ShowAsync(dialog) != ContentDialogResult.Primary)
+        if (await DialogHelper.ShowAsync(dialog) != ContentDialogResult.Primary || !IsCurrentLoad(generation))
         {
             return;
         }
@@ -3196,7 +3341,7 @@ public sealed partial class SettingsPage : Page
             closeText: "取消",
             primaryText: "确认还原"));
 
-        if (confirmed != ContentDialogResult.Primary)
+        if (confirmed != ContentDialogResult.Primary || !IsCurrentLoad(generation))
         {
             return;
         }
@@ -3207,14 +3352,14 @@ public sealed partial class SettingsPage : Page
     }
 
     /// <summary>没有检测结果时先补一次，避免"按 Wrapper 状态分岔"的判断基于 null。</summary>
-    private async Task EnsureRdpSnapshotAsync()
+    private async Task EnsureRdpSnapshotAsync(long generation)
     {
         if (_rdpSnapshot is not null || _rdpDetecting)
         {
             return;
         }
 
-        await RefreshRdpSectionAsync(announce: false);
+        await RefreshRdpSectionAsync(announce: false, generation);
     }
 
     private async Task<bool> ConfirmUnlockRiskAsync(bool firstInstall)
@@ -3282,10 +3427,12 @@ public sealed partial class SettingsPage : Page
 
         var queue = DispatcherQueue;
         var correlation = Guid.NewGuid().ToString("N")[..12];
+        var generation = _loadGeneration;
         _rdpBusy = true;
 
         RunOnUi(queue, () =>
         {
+            if (!IsCurrentLoad(generation)) return;
             SetRdpBusy(true);
             RdpResultBar.IsOpen = false;
             RdpSupplementIniButton.Visibility = Visibility.Collapsed;
@@ -3293,7 +3440,7 @@ public sealed partial class SettingsPage : Page
 
         var progress = new DispatcherProgress<RdpProgressInfo>(queue, info =>
         {
-            if (_unloaded)
+            if (!IsCurrentLoad(generation))
             {
                 return;
             }
@@ -3311,12 +3458,8 @@ public sealed partial class SettingsPage : Page
                     observations: result.Steps.Count);
             RunOnUi(queue, () =>
             {
-                if (_unloaded)
-                {
-                    return;
-                }
-
                 _rdpBusy = false;
+                if (!IsCurrentLoad(generation)) return;
                 try { RenderRdpOperationResult(title, result, requiresLoginVerification); }
                 finally { SetRdpBusy(false); }
             }, correlation);
@@ -3328,12 +3471,9 @@ public sealed partial class SettingsPage : Page
             var detail = $"{ex.GetType().Name}: {ex.Message}";
             RunOnUi(queue, () =>
             {
-                if (_unloaded)
-                {
-                    return;
-                }
-
                 _rdpBusy = false;
+                VM.AppendLog($"[RDP 解锁] {title} 异常：{detail}");
+                if (!IsCurrentLoad(generation)) return;
                 SetRdpBusy(false);
                 RdpResultBar.Severity = InfoBarSeverity.Error;
                 RdpResultBar.Title = title + "：出现未预期错误";
@@ -3341,7 +3481,6 @@ public sealed partial class SettingsPage : Page
                 RdpResultBar.IsOpen = true;
                 SetRdpAction($"{title} 失败：{detail}");
             }, correlation);
-            VM.AppendLog($"[RDP 解锁] {title} 异常：{detail}");
         }
     }
 
@@ -3445,7 +3584,11 @@ public sealed partial class SettingsPage : Page
             return;
         }
 
-        RunOnUi(DispatcherQueue, action);
+        var generation = _loadGeneration;
+        RunOnUi(DispatcherQueue, () =>
+        {
+            if (IsCurrentLoad(generation)) action();
+        });
     }
 
     /// <summary>
@@ -3566,7 +3709,7 @@ public sealed partial class SettingsPage : Page
     private void OnRestartOnboarding(object sender, RoutedEventArgs e)
     {
         var dialog = new InitWizardDialog();
-        dialog.Start(VM.Config, replay: true);
+        dialog.Start(VM.CaptureOnboardingConfigSnapshot(), replay: true);
         _ = DialogHelper.ShowAsync(dialog);
     }
 
@@ -3586,58 +3729,103 @@ public sealed partial class SettingsPage : Page
 
     private void SyncMcpControlsUnsafe()
     {
-        var mcpLocked = App.McpServer?.IsEnvOverridden == true;
-        McpEnabledSwitch.IsOn = App.McpServer?.IsEnabled ?? VM.Config.McpEnabled;
-        McpPortBox.IsEnabled = !mcpLocked;
-        McpEnabledSwitch.IsEnabled = !mcpLocked;
-        WindowVideoSwitch.IsOn = VM.Config.McpWindowVideoEnabled;
-        WindowVideoFpsBox.IsEnabled = VM.Config.McpWindowVideoEnabled;
+        var snapshot = VM.CaptureMcpUiSnapshot();
+        McpEnabledSwitch.IsOn = snapshot.Enabled;
+        McpPortBox.IsEnabled = !snapshot.Locked;
+        McpEnabledSwitch.IsEnabled = !snapshot.Locked;
+        WindowVideoSwitch.IsOn = snapshot.WindowVideoEnabled;
+        WindowVideoFpsBox.IsEnabled = snapshot.WindowVideoEnabled;
         SyncNumberFields();
     }
 
     private void OnWindowVideoToggled(object sender, RoutedEventArgs e)
     {
-        if (_syncing || _unloaded || sender is not ToggleSwitch toggle || toggle.IsOn == VM.Config.McpWindowVideoEnabled) return;
-        if (TrySaveToggle(toggle, "settings.window-video", VM.Config.McpWindowVideoEnabled,
-            value => VM.Config.McpWindowVideoEnabled = value))
-            App.McpServer?.ApplyWindowVideo(toggle.IsOn, VM.Config.McpWindowVideoFps);
+        if (_syncing || _unloaded || !IsLoaded || sender is not ToggleSwitch toggle) return;
+        var generation = _loadGeneration;
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        var result = VM.TryApplyMcpWindowVideo(toggle.IsOn, correlation);
+        if (!IsCurrentLoad(generation)) return;
+        if (!result.Saved)
+        {
+            RestoreSettingToggle(toggle, result.Snapshot.WindowVideoEnabled, correlation);
+            ShowSaveStatus(false, correlation);
+        }
+        else if (!result.Applied)
+        {
+            RestoreSettingToggle(toggle, result.Snapshot.WindowVideoEnabled, correlation);
+            ShowSettingsStatus($"连续视频流设置已保存，但应用失败。诊断编号 {correlation}");
+        }
         SyncMcpControls();
     }
 
     private void SaveWindowVideoFps(int fps)
     {
-        var current = VM.Config.McpWindowVideoFps;
-        if (current != fps)
+        var generation = _loadGeneration;
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        var result = VM.TryApplyMcpWindowVideoFps(fps, correlation);
+        if (IsCurrentLoad(generation))
         {
-            var correlation = Guid.NewGuid().ToString("N")[..12];
-            if (VM.TrySaveEdit("settings.window-video-fps", correlation, () => VM.Config.McpWindowVideoFps = fps,
-                () => VM.Config.McpWindowVideoFps = current))
-                App.McpServer?.ApplyWindowVideo(VM.Config.McpWindowVideoEnabled, fps);
-            else ShowSaveStatus(false, correlation);
+            if (!result.Saved)
+                ShowSaveStatus(false, correlation);
+            else if (!result.Applied)
+                ShowSettingsStatus($"连续视频流帧率已保存，但应用失败。诊断编号 {correlation}");
+            SyncMcpControls();
         }
-        SyncMcpControls();
     }
 
     private void OnMcpEnabledToggled(object sender, RoutedEventArgs e)
     {
-        if (_syncing || _unloaded || sender is not ToggleSwitch toggle) return;
-        if (VM.Config.McpEnabled == toggle.IsOn) return;
-        VM.Config.McpEnabled = toggle.IsOn;
-        VM.FlushAutoSave();
-        App.McpServer?.ApplyConfig(VM.Config.McpEnabled, VM.Config.McpPort);
+        if (_syncing || _unloaded || !IsLoaded || sender is not ToggleSwitch toggle) return;
+        var snapshot = VM.CaptureMcpUiSnapshot();
+        if (snapshot.Enabled == toggle.IsOn)
+        {
+            SyncMcpControls();
+            return;
+        }
+
+        var generation = _loadGeneration;
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        var result = VM.TryApplyMcpEnabled(toggle.IsOn, correlation);
+        if (!IsCurrentLoad(generation)) return;
+        if (!result.Saved)
+        {
+            RestoreSettingToggle(toggle, result.Snapshot.Enabled, correlation);
+            ShowSaveStatus(false, correlation);
+        }
+        else if (!result.Applied)
+        {
+            RestoreSettingToggle(toggle, result.Snapshot.Enabled, correlation);
+            ShowSettingsStatus(result.RolledBack
+                ? $"本机 AI 接入未能应用，已恢复原设置。诊断编号 {correlation}"
+                : $"本机 AI 接入未能应用，设置未能回退。诊断编号 {correlation}");
+            if (result.Error.Length > 0)
+                VM.AppendLog($"[MCP] 应用失败：{result.Error} 诊断编号 {correlation}。");
+        }
+        SyncMcpControls();
     }
 
     private void SaveMcpPort(int port)
     {
-        if (VM.Config.McpPort == port) return;
-        VM.Config.McpPort = port;
-        VM.FlushAutoSave();
-        App.McpServer?.ApplyConfig(VM.Config.McpEnabled, VM.Config.McpPort);
+        var generation = _loadGeneration;
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        var result = VM.TryApplyMcpPort(port, correlation);
+        if (!IsCurrentLoad(generation)) return;
+        if (!result.Saved)
+            ShowSaveStatus(false, correlation);
+        else if (!result.Applied)
+        {
+            ShowSettingsStatus(result.RolledBack
+                ? $"MCP 端口未能应用，已恢复原端口。诊断编号 {correlation}"
+                : $"MCP 端口未能应用，设置未能回退。诊断编号 {correlation}");
+            if (result.Error.Length > 0)
+                VM.AppendLog($"[MCP] 端口应用失败：{result.Error} 诊断编号 {correlation}。");
+        }
+        SyncMcpControls();
     }
 
     private void OnCopyMcpEndpoint(object sender, RoutedEventArgs e)
     {
-        var url = App.McpServer?.Endpoint ?? $"http://127.0.0.1:{VM.Config.McpPort}/mcp/";
+        var url = VM.CaptureMcpUiSnapshot().Endpoint;
         var pkg = new DataPackage();
         pkg.SetText(url);
         Clipboard.SetContent(pkg);

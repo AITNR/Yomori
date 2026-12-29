@@ -20,7 +20,7 @@ namespace Yomori.Views;
 /// 在会话出问题时把原因显示出来、把本机的指针/键盘按「有效内容矩形」换算成
 /// 归一化坐标后交给宿主（宿主再用 PostMessage 定向投给控件）。</para>
 ///
-/// <para><b>不负责连接</b>：连接、锁定、断开仍由页面通过 <c>MainViewModel</c> 驱动，
+/// <para><b>不负责连接</b>：连接、锁定、断开仍由页面通过 <c>ICaptureView</c> 驱动，
 /// 与原生 mstscax 完全共用一套生命周期 —— 两种方式只差呈现与输入投递。</para>
 ///
 /// <para><b>⚠️ 未验证项</b>：真实 RDP 会话上的鼠标抓取、松键、滚轮与组合键尚未实测
@@ -39,6 +39,7 @@ public sealed partial class MstscaxCaptureView : UserControl
 
     /// <summary>本轮连续自动重绑次数（成功后清零）。防止源窗口已销毁时每秒重试刷屏。</summary>
     private int _bindAttempts;
+    private object? _fallbackOffer;
 
     private const int MaxBindAttempts = 2;
 
@@ -61,13 +62,15 @@ public sealed partial class MstscaxCaptureView : UserControl
         // OnNavigatedTo 可能早于面板挂上视觉树，Loaded 后补绑一次。
         Loaded += (_, _) =>
         {
-            VM.Config.PropertyChanged += OnFpsSettingChanged;
+            VM.EmbeddedRdpFpsChanged -= OnFpsSettingChanged;
+            VM.EmbeddedRdpFpsChanged += OnFpsSettingChanged;
             if (_attached) Attach(_channelId);
             UpdateFpsTimer();
         };
         Unloaded += (_, _) =>
         {
-            VM.Config.PropertyChanged -= OnFpsSettingChanged;
+            VM.EmbeddedRdpFpsChanged -= OnFpsSettingChanged;
+            _fallbackOffer = null;
             StopFpsTimer();
         };
     }
@@ -78,7 +81,7 @@ public sealed partial class MstscaxCaptureView : UserControl
     public event EventHandler? FullScreenToggleRequested;
     public event EventHandler? RelativeMouseToggleRequested;
 
-    private static MainViewModel VM => App.ViewModel;
+    private static ICaptureView VM => App.Capture;
 
     /// <summary>
     /// 绑定通道并开始呈现。重复调用同一条通道是空操作（切页回来 / 1Hz 重排都会走到这里）。
@@ -106,13 +109,15 @@ public sealed partial class MstscaxCaptureView : UserControl
             if (VM.MstscaxState(channelId) == MstscaxSurfaceState.Connected && _session.IsRunning &&
                 ReferenceEquals(_session.BoundPanel, CapturePanel))
             {
+                _fallbackOffer = null;
+                _bindAttempts = 0;
                 if (!InputAllowed) ReleaseRemoteInput();
                 return;
             }
 
             ReleaseRemoteInput();
             _session.Faulted -= OnSessionFaulted;
-            _session.FramePresented -= OnFramePresented;
+            _frames.Release(_session);
             _session.Unbind(CapturePanel);
             _session = null;
             StopFpsTimer();
@@ -129,6 +134,7 @@ public sealed partial class MstscaxCaptureView : UserControl
         var state = VM.MstscaxState(channelId);
         if (!IsLoaded || state != MstscaxSurfaceState.Connected)
         {
+            _fallbackOffer = null;
             _bindAttempts = 0;
             ShowStatus(state switch
             {
@@ -158,8 +164,11 @@ public sealed partial class MstscaxCaptureView : UserControl
 
         _session = session;
         session.Faulted += OnSessionFaulted;
-        session.FramePresented += OnFramePresented;
+        void Presented() { if (ReferenceEquals(_session, session)) OnFramePresented(); }
+        _frames.Bind(session, () => session.FramePresented += Presented, () => session.FramePresented -= Presented);
 
+        _fallbackOffer = null;
+        var target = VM.GetConnectedSurfaceTarget(channelId);
         _bindAttempts++;
 
         if (session.Bind(CapturePanel))
@@ -173,10 +182,23 @@ public sealed partial class MstscaxCaptureView : UserControl
             ShowStatus(session.LastError.Length > 0
                 ? $"纹理画面不可用：{session.LastError}"
                 : "纹理画面启动失败（原因见运行日志）。");
-            if (_bindAttempts == MaxBindAttempts)
+            if (_bindAttempts == MaxBindAttempts && target is not null && session.LastFailedMount is { IsEmpty: false } failedMount)
             {
-                if (!DispatcherQueue.TryEnqueue(() => _ = VM.OfferFreeRdpFallbackAsync(channelId, session)))
+                var offer = new object();
+                _fallbackOffer = offer;
+                bool StillCurrent() => ReferenceEquals(_fallbackOffer, offer) && _attached && IsLoaded &&
+                    string.Equals(_channelId, channelId, StringComparison.OrdinalIgnoreCase) &&
+                    _bindAttempts == MaxBindAttempts && !session.IsRunning &&
+                    MstscaxCaptureWindow.OwnsView(channelId, this);
+                if (!DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (StillCurrent())
+                        _ = VM.OfferFreeRdpFallbackAsync(channelId, session, failedMount, target, StillCurrent);
+                }))
+                {
+                    _fallbackOffer = null;
                     FailureLog.Write("mstscax-capture.enqueue-fallback", correlation: channelId, observations: _bindAttempts);
+                }
             }
         }
     }
@@ -189,12 +211,13 @@ public sealed partial class MstscaxCaptureView : UserControl
         {
             ReleaseRemoteInput();
             _session.Faulted -= OnSessionFaulted;
-            _session.FramePresented -= OnFramePresented;
+            _frames.Release(_session);
             try { _session.Unbind(CapturePanel); }
             catch (Exception error) { FailureLog.Write("mstscax-capture.unbind-view", error, _channelId); }
             _session = null;
         }
 
+        _fallbackOffer = null;
         _attached = false;
         _channelId = string.Empty;
         _bindAttempts = 0;
@@ -205,6 +228,7 @@ public sealed partial class MstscaxCaptureView : UserControl
     public void Retarget(IntPtr captureHwnd)
     {
         if (_session is null || captureHwnd == IntPtr.Zero) return;
+        _fallbackOffer = null;
         ReleaseRemoteInput();
         _session.RetargetWindow(captureHwnd);
         if (_session.IsRunning && _session.PresentedFrames == 0) ShowStatus("正在等待远程桌面画面…");
@@ -213,11 +237,12 @@ public sealed partial class MstscaxCaptureView : UserControl
     private void OnSessionFaulted(string reason)
     {
         var failedSession = _session;
+        var failedRevision = failedSession?.StallPreviewRevision;
         var failedChannel = _channelId;
         if (!DispatcherQueue.TryEnqueue(() =>
         {
             if (!_attached || failedSession is null || !ReferenceEquals(_session, failedSession) ||
-                failedSession.IsRunning || !ReferenceEquals(failedSession.BoundPanel, CapturePanel)) return;
+                failedSession.StallPreviewRevision != failedRevision || failedSession.IsRunning || !ReferenceEquals(failedSession.BoundPanel, CapturePanel)) return;
 
             ReleaseRemoteInput();
             VM.DisposeCaptureSession(_channelId, failedSession);
@@ -243,17 +268,14 @@ public sealed partial class MstscaxCaptureView : UserControl
         UpdateFpsTimer();
     }
 
-    private void OnFpsSettingChanged(object? sender, PropertyChangedEventArgs e)
+    private void OnFpsSettingChanged()
     {
-        if (e.PropertyName == nameof(AppConfig.ShowEmbeddedRdpFps))
-        {
-            UpdateFpsTimer();
-        }
+        if (IsLoaded) UpdateFpsTimer();
     }
 
     private void UpdateFpsTimer()
     {
-        if (!IsLoaded || !VM.Config.ShowEmbeddedRdpFps || StatusPanel.Visibility == Visibility.Visible
+        if (!IsLoaded || !VM.EmbeddedRdpFpsEnabled || StatusPanel.Visibility == Visibility.Visible
             || _session is not { IsRunning: true } session || !ReferenceEquals(session.BoundPanel, CapturePanel))
         {
             StopFpsTimer();
@@ -342,10 +364,18 @@ public sealed partial class MstscaxCaptureView : UserControl
 
     internal bool FullScreenInput { get; set; }
 
-    internal bool InputAllowed => _attached && _session is { IsRunning: true } &&
-        ReferenceEquals(_session.BoundPanel, CapturePanel) &&
-        (FullScreenInput || (!VM.IsMstscaxInputLocked(_channelId) && !VM.IsMstscaxLayoutLocked(_channelId))) &&
-        !MstscaxVisibilityGate.IsSuspended;
+    private readonly SurfaceFrameSubscription _frames = new();
+
+    internal bool InputAllowed
+    {
+        get
+        {
+            var ownsPanel = _attached && _session is { IsRunning: true } && ReferenceEquals(_session.BoundPanel, CapturePanel);
+            var checkLocks = ownsPanel && !FullScreenInput;
+            return SurfaceInputPolicy.Capture(ownsPanel, MstscaxVisibilityGate.IsSuspended, FullScreenInput,
+                checkLocks && VM.IsMstscaxInputLocked(_channelId), checkLocks && VM.IsMstscaxLayoutLocked(_channelId));
+        }
+    }
 
     internal bool ForwardFullScreenKey(ulong virtualKey, ushort scanCode, bool extended, bool down)
     {

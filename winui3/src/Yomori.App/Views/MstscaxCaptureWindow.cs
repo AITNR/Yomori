@@ -28,7 +28,7 @@ internal sealed class MstscaxCaptureWindow : Window
     {
         _channelId = channelId;
         _returnToPageOnExit = fullScreen;
-        _keyboard = new LowLevelKeyboardHook(InterceptKey, App.ViewModel.AppendLog, channelId);
+        _keyboard = new LowLevelKeyboardHook(InterceptKey, App.Capture.AppendLog, channelId);
         Activated += (_, args) =>
         {
             if (args.WindowActivationState == WindowActivationState.Deactivated)
@@ -42,7 +42,7 @@ internal sealed class MstscaxCaptureWindow : Window
                 _keyboard.Install();
             }
         };
-        Title = $"Yomori · {App.ViewModel.ChannelDisplayName(channelId)}";
+        Title = $"Yomori · {App.Capture.ChannelDisplayName(channelId)}";
 
         var root = new Grid();
         root.Children.Add(_view);
@@ -91,12 +91,12 @@ internal sealed class MstscaxCaptureWindow : Window
     private void ToggleRelativeMouse()
     {
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-        if (hwnd == IntPtr.Zero || App.ViewModel.IsSurfaceInputLocked(_channelId)) return;
+        if (hwnd == IntPtr.Zero || App.Capture.IsSurfaceInputLocked(_channelId)) return;
         RelativeMouseController.Instance.Toggle(
             _channelId,
             hwnd,
             DispatcherQueue,
-            canStayActive: () => App.ViewModel.MstscaxState(_channelId) == MstscaxSurfaceState.Connected && !App.ViewModel.IsSurfaceInputLocked(_channelId),
+            canStayActive: () => App.Capture.MstscaxState(_channelId) == MstscaxSurfaceState.Connected && !App.Capture.IsSurfaceInputLocked(_channelId),
             beforeEnter: _view.ReleaseRemoteInput,
             onEntered: () => _view.Focus(FocusState.Programmatic),
             getClipRect: () => RelativeMouseController.TryGetElementScreenRect(_view, hwnd));
@@ -119,7 +119,7 @@ internal sealed class MstscaxCaptureWindow : Window
 
         if (fullScreen)
         {
-            if (!App.ViewModel.SetMstscaxFullScreenInput(_channelId, true)) return;
+            if (!App.Capture.SetMstscaxFullScreenInput(_channelId, true)) return;
             _view.FullScreenInput = true;
             try
             {
@@ -148,7 +148,7 @@ internal sealed class MstscaxCaptureWindow : Window
         if (!_view.FullScreenInput) return;
         _view.ReleaseRemoteInput();
         _view.FullScreenInput = false;
-        App.ViewModel.SetMstscaxFullScreenInput(_channelId, false);
+        App.Capture.SetMstscaxFullScreenInput(_channelId, false);
     }
 
     private void UpdateButton() => _fullScreenButton.Content = IsFullScreen ? "退出全屏 (F11)" : "全屏 (F11)";
@@ -163,7 +163,7 @@ internal sealed class MstscaxCaptureWindow : Window
 
     internal static void Show(string channelId, MstscaxCaptureView source, bool fullScreen, Action refreshOrigin)
     {
-        var vm = App.ViewModel;
+        var vm = App.Capture;
         if (!vm.IsMstscaxCaptureMode || vm.MstscaxState(channelId) != MstscaxSurfaceState.Connected) return;
         if (OpenWindows.TryGetValue(channelId, out var existing))
         {
@@ -217,7 +217,7 @@ internal sealed class MstscaxCaptureWindow : Window
         if (!DispatcherQueue.TryEnqueue(() =>
         {
             if (!OpenWindows.TryGetValue(_channelId, out var window) || !ReferenceEquals(window, this)) return;
-            var vm = App.ViewModel;
+            var vm = App.Capture;
             if (!vm.IsMstscaxCaptureMode || vm.MstscaxState(_channelId) != MstscaxSurfaceState.Connected)
             {
                 Close();

@@ -54,6 +54,8 @@ public sealed partial class MainWindow : Window
 
     /// <summary>程序自己发起的退出（自动退出 / 托盘菜单退出）。为 true 时关闭拦截一律放行。</summary>
     private bool _exiting;
+    private volatile bool _windowSubscriptionsClosed;
+    private IDisposable? _windowChannelsSubscription;
 
     /// <summary>收到 WM_QUERYENDSESSION：系统要关机/注销，必须放行，不能拦。</summary>
     private bool _systemShuttingDown;
@@ -154,13 +156,8 @@ public sealed partial class MainWindow : Window
         }
 
         VM.ShutdownPromptRequested += OnShutdownPromptRequested;
-        VM.RequestNavigation += (_, tag) => NavigateTo(tag);
-        VM.CalendarStartRequested += () =>
-        {
-            if (ContentFrame.Content is Views.DailyOrchestrationPage page)
-                page.ShowToday();
-            else NavigateTo("date-orchestration");
-        };
+        VM.RequestNavigation += OnVmNavigationRequested;
+        VM.CalendarStartRequested += OnVmCalendarStartRequested;
 
         // 会话通道（M4 / 计划书 §8.1）：「会话通道」是**父项**，下面挂子菜单 ——
         //   父项本身        = 只负责展开/收起子菜单，点击**不导航**（否则和子项重复）；
@@ -174,15 +171,25 @@ public sealed partial class MainWindow : Window
         //   Channels.CollectionChanged = 通道管理页增删通道（ReloadChannels 重建镜像）；
         //   ChannelMenuChanged     = 只改了某条通道的 enabled（任务执行页那个开关），
         //                            集合一点没动 —— 少了它就会出现「通道关掉了，左下角还挂着」。
-        VM.SessionsChanged += (_, _) => RebuildChannelMenuItems();
-        VM.ChannelMenuChanged += (_, _) => RebuildChannelMenuItems();
+        VM.SessionsChanged += OnVmChannelMenuChanged;
+        VM.ChannelMenuChanged += OnVmChannelMenuChanged;
         VM.PropertyChanged += OnViewModelPropertyChanged;
-        VM.Channels.CollectionChanged += (_, _) => RebuildChannelMenuItems();
+        _windowChannelsSubscription = VM.WatchWindowChannels(OnVmChannelsCollectionChanged);
 
         // M5：窗口关闭时释放内嵌连接（ycn_rdp_disconnect 语义 = 会话保留；原生事件循环线程须退出，
         // 否则非后台线程会拖住进程退出）
         Closed += (_, _) =>
         {
+            _windowSubscriptionsClosed = true;
+            VM.ShutdownPromptRequested -= OnShutdownPromptRequested;
+            VM.RequestNavigation -= OnVmNavigationRequested;
+            VM.CalendarStartRequested -= OnVmCalendarStartRequested;
+            VM.SessionsChanged -= OnVmChannelMenuChanged;
+            VM.ChannelMenuChanged -= OnVmChannelMenuChanged;
+            VM.PropertyChanged -= OnViewModelPropertyChanged;
+            _windowChannelsSubscription?.Dispose();
+            _windowChannelsSubscription = null;
+            VM.Notifications.Changed -= OnVmNotificationsChanged;
             Interlocked.Increment(ref _wallpaperRequestVersion);
             var correlation = Guid.NewGuid().ToString("N")[..12];
             TryFlushAutoSave();
@@ -247,7 +254,7 @@ public sealed partial class MainWindow : Window
         HeaderSubpageRunGroup.SizeChanged += (_, _) => UpdateHeaderSpace();
 
         // 启动时异步解码唯一一张跨窗壁纸（限宽 1366px，无多图缓存）
-        _ = UpdateWindowWallpaperAsync(DispatcherQueue, (VM.Config.HomeBannerPath ?? string.Empty).Trim(), persistSelection: false);
+        _ = UpdateWindowWallpaperAsync(DispatcherQueue, VM.WindowWallpaperPath, persistSelection: false);
 
         _errorBadgeFlashTimer = DispatcherQueue.CreateTimer();
         _errorBadgeFlashTimer.Interval = TimeSpan.FromMilliseconds(700);
@@ -619,7 +626,7 @@ public sealed partial class MainWindow : Window
 
     private void OnWindowWallpaperMenuOpening(object sender, object e)
     {
-        var pinned = (VM.Config.HomeBannerPath ?? string.Empty).Trim().Length > 0;
+        var pinned = VM.WindowWallpaperPath.Length > 0;
         WindowShuffleMenuItem.IsEnabled = !pinned;
         WindowRestoreRandomMenuItem.IsEnabled = pinned;
     }
@@ -678,7 +685,7 @@ public sealed partial class MainWindow : Window
 
     public void ApplyBackdrop()
     {
-        var config = App.ViewModel?.Config;
+        var config = App.Shell?.CaptureAppearance();
         if (config is null)
         {
             return;
@@ -734,7 +741,7 @@ public sealed partial class MainWindow : Window
 
                 if (!_hasWindowWallpaper && wantsBackdrop && !supported)
                 {
-                    App.ViewModel?.AppendLog(acrylic
+                    App.Shell?.AppendLog(acrylic
                         ? "[界面] 当前系统不支持亚克力（需要 Windows 11 22H2 及以上），已退回纯色背景。"
                         : "[界面] 当前系统不支持云母（需要 Windows 11 22H2 及以上），已退回纯色背景。");
                 }
@@ -760,7 +767,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    public MainViewModel VM => App.ViewModel;
+    internal IWindowShell VM => App.Shell;
 
     // ---------------- 窗口位置 / 尺寸记忆 ----------------
 
@@ -769,7 +776,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private void RestoreWindowPlacement()
     {
-        var saved = VM.Config.Window;
+        var saved = VM.CaptureWindowPlacement();
 
         // 记过位置就按那个坐标找显示器（多屏场景），否则用主屏
         DisplayArea? area = null;
@@ -1116,7 +1123,7 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
-            var action = WindowConfig.NormalizeCloseAction(VM.Config.Window.CloseAction);
+            var action = VM.WindowCloseAction;
             var outcome = CloseDecision.Decide(action, VM.IsRunning);
 
             if (outcome is CloseOutcome.Exit or CloseOutcome.HideToTray)
@@ -1492,7 +1499,7 @@ public sealed partial class MainWindow : Window
 
         // 退出流程一开始就掐掉「切回主控会话」的排队请求：再等窗口 Closed 才处理，
         // 切换命令可能已经和关闭时序抢在一起了。
-        RunWindowCleanup("window.cancel-controller-return", () => App.ViewModel?.SuppressControllerSessionReturn(), correlation);
+        RunWindowCleanup("window.cancel-controller-return", () => App.Shell?.SuppressControllerSessionReturn(), correlation);
         RunWindowCleanup("window.dispose-working-set-trim", VM.DisposeWorkingSetTrim, correlation);
 
         RunWindowCleanup("window.stop-auto-exit-timer", () => _autoExitTimer?.Stop(), correlation);
@@ -1529,7 +1536,7 @@ public sealed partial class MainWindow : Window
     ///
     /// <para>失败只吞掉不抛：退出路径上任一步抛异常都会变成"程序关不掉"或
     /// "改动留在内存里"两种糟糕结果，而落盘失败自有
-    /// <c>MainViewModel.ReportAutoSaveFailure</c> 那条链路留痕。</para>
+    /// 由自动保存失败处理链路留痕。</para>
     /// </summary>
     private void OnGlassLevelChanged(int level)
     {
@@ -1594,7 +1601,7 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 智能模式：任务跑完（<see cref="MainViewModel.IsRunning"/> 由 true→false）且窗口仍在状态栏里，
+    /// 智能模式：任务跑完（<see cref="IWindowRunPanel.IsRunning"/> 由 true→false）且窗口仍在状态栏里，
     /// 延迟几秒后退出。延迟是为了让"本轮结束"的汇总通知先弹出来。
     ///
     /// <para>三个取消条件缺一不可：窗口已被叫回来（用户正在看）、又开始跑了、策略被改成别的。
@@ -1621,7 +1628,7 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
-            if (WindowConfig.NormalizeCloseAction(VM.Config.Window.CloseAction) != WindowConfig.CloseActionAuto)
+            if (VM.WindowCloseAction != WindowConfig.CloseActionAuto)
             {
                 return;
             }
@@ -1685,7 +1692,7 @@ public sealed partial class MainWindow : Window
         };
         _bellTimer.Start();
 
-        VM.Notifications.Changed += (_, _) => UpdateNotifyChrome();
+        VM.Notifications.Changed += OnVmNotificationsChanged;
         UpdateNotifyChrome();
     }
 
@@ -1753,6 +1760,7 @@ public sealed partial class MainWindow : Window
     /// <summary>刷新红点、空列表提示与 tooltip；未读清零时立刻停止摇动并归零。</summary>
     private void UpdateNotifyChrome()
     {
+        if (_windowSubscriptionsClosed) return;
         var unread = VM.HasUnreadNotifications;
         var items = VM.Notifications.Items.OrderByDescending(item => item.HasProgress).ToList();
         if (!NotifyList.Items.Cast<AppNotification>().SequenceEqual(items))
@@ -2432,7 +2440,7 @@ public sealed partial class MainWindow : Window
         }
 
         var vm = VM;
-        var sessions = vm.Sessions;
+        var sessions = vm.CaptureSessions();
 
         var statusText = vm.PanelStatusText;
         var taskText = vm.PanelCurrentTask;
@@ -2500,7 +2508,7 @@ public sealed partial class MainWindow : Window
         SideStatusValue.Text = statusText;
         SideProgressText.Text = $"{CompactProgress(progressText)} · {ratio * 100:0}%";
         SideElapsedText.Text = elapsedText;
-        if (!vm.IsRunning && vm.Sessions.Count == 0)
+        if (!vm.IsRunning && sessions.Count == 0)
         {
             SideProgressText.Text = "0 / 0 项";
             SideElapsedText.Text = "--:--:--";
@@ -2581,7 +2589,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private static string GetSideStatusTaskName(RdpChannelSession session)
+    private static string GetSideStatusTaskName(WindowSessionRow session)
     {
         var taskName = session.TaskDisplay;
         return (session.Phase is "running" or "paused") && !session.IsStale && !session.CompletionReported
@@ -2599,7 +2607,7 @@ public sealed partial class MainWindow : Window
     /// 项目里反复设置它掀掉过进程（多画面页 1Hz 全量重设那三次），
     /// 因此它单独按文本去重、且复用同一个 TextBlock 实例。</para>
     /// </summary>
-    private void RefreshSideAbnormalBox(MainViewModel vm)
+    private void RefreshSideAbnormalBox(IWindowRunPanel vm)
     {
         var reason = vm.PanelAbnormalReason;
         var show = vm.PanelHasAbnormal && !string.IsNullOrWhiteSpace(reason);
@@ -2704,8 +2712,35 @@ public sealed partial class MainWindow : Window
             "YomoriStatus");
     }
 
+    // Named subscriptions can be removed at Closed. Queued callbacks recheck ownership on the UI thread.
+    private void ReceiveWindowEvent(Action apply)
+    {
+        if (_windowSubscriptionsClosed) return;
+        if (DispatcherQueue.HasThreadAccess) apply();
+        else if (!DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_windowSubscriptionsClosed) apply();
+        })) FailureLog.Write("window.enqueue-view-event", level: FailureLog.Level.Warning);
+    }
+
+    private void OnVmNavigationRequested(object? sender, string tag) =>
+        ReceiveWindowEvent(() => NavigateTo(tag));
+
+    private void OnVmCalendarStartRequested() => ReceiveWindowEvent(() =>
+    {
+        if (ContentFrame.Content is Views.DailyOrchestrationPage page) page.ShowToday();
+        else NavigateTo("date-orchestration");
+    });
+
+    private void OnVmChannelMenuChanged(object? sender, EventArgs e) => RebuildChannelMenuItems();
+
+    private void OnVmChannelsCollectionChanged() => RebuildChannelMenuItems();
+
+    private void OnVmNotificationsChanged(object? sender, EventArgs e) => ReceiveWindowEvent(UpdateNotifyChrome);
+
     private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
+        if (_windowSubscriptionsClosed) return;
         if (!DispatcherQueue.HasThreadAccess)
         {
             DispatcherQueue.TryEnqueue(() => OnViewModelPropertyChanged(sender, e));
@@ -2713,19 +2748,25 @@ public sealed partial class MainWindow : Window
         }
 
         // 通道配置整体换过（ReloadChannels 会 raise Channels）→ 子菜单跟着重建
-        if (e.PropertyName == nameof(MainViewModel.Channels))
+        if (e.PropertyName == nameof(IWindowShell.SettingsSnapshot))
+        {
+            SyncToolbarContextualButtons();
+            return;
+        }
+
+        if (e.PropertyName == nameof(PageChange.Channels))
         {
             RebuildChannelMenuItems();
             return;
         }
 
-        if (e.PropertyName == nameof(MainViewModel.IsRunning))
+        if (e.PropertyName == nameof(IWindowRunPanel.IsRunning))
         {
             UpdateTrayState();
 
             if (VM.IsRunning && !_wasRunning)
             {
-                Announce($"开始执行，共 {VM.ScopeTasks.Count} 项", assertive: false);
+                Announce($"开始执行，共 {VM.LegacyScopeTaskCount} 项", assertive: false);
             }
             else if (!VM.IsRunning && _wasRunning)
             {
@@ -2753,13 +2794,13 @@ public sealed partial class MainWindow : Window
             // 智能模式：躲进状态栏之后任务跑完了 → 到点自动退出。
             // 只有"仍然躲着"才算数；用户中途把窗口叫回来就不再自动关（见 ScheduleAutoExit）。
             if (_hiddenToTray && !VM.IsRunning &&
-                WindowConfig.NormalizeCloseAction(VM.Config.Window.CloseAction) == WindowConfig.CloseActionAuto)
+                VM.WindowCloseAction == WindowConfig.CloseActionAuto)
             {
                 ScheduleAutoExit();
             }
         }
 
-        if (e.PropertyName == nameof(MainViewModel.PanelStatusText))
+        if (e.PropertyName == nameof(IWindowRunPanel.PanelStatusText))
         {
             SyncToolbarContextualButtons();
             var status = VM.PanelStatusText;
@@ -2778,7 +2819,7 @@ public sealed partial class MainWindow : Window
         }
 
         // 当前项变化才播报；1Hz 刷新即使重复通知，文本相同也不会再播。
-        if (e.PropertyName == nameof(MainViewModel.PanelCurrentTask) && VM.IsRunning)
+        if (e.PropertyName == nameof(IWindowRunPanel.PanelCurrentTask) && VM.IsRunning)
         {
             var current = VM.CurrentTaskDisplay;
             if (!string.IsNullOrWhiteSpace(current)
@@ -2790,7 +2831,7 @@ public sealed partial class MainWindow : Window
             }
         }
 
-        if (e.PropertyName == nameof(MainViewModel.PanelHasAbnormal))
+        if (e.PropertyName == nameof(IWindowRunPanel.PanelHasAbnormal))
         {
             if (VM.PanelHasAbnormal && !_wasAbnormal)
             {
@@ -2815,6 +2856,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private void RebuildChannelMenuItems()
     {
+        if (_windowSubscriptionsClosed) return;
         if (!DispatcherQueue.HasThreadAccess)
         {
             DispatcherQueue.TryEnqueue(RebuildChannelMenuItems);
@@ -2831,7 +2873,7 @@ public sealed partial class MainWindow : Window
         if (!DispatcherQueue.TryEnqueue(() =>
             {
                 _menuRebuildQueued = false;
-                RebuildChannelMenuItemsCore();
+                if (!_windowSubscriptionsClosed) RebuildChannelMenuItemsCore();
             }))
         {
             _menuRebuildQueued = false;
@@ -3059,14 +3101,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private List<(string Id, string Name, string Tooltip)> EnumerateChannelMenuEntries()
     {
-        var configured = VM.Config.Rdp.Channels.Select(channel => new ChannelMenuChannel(
-            channel.Id, channel.DisplayName, channel.Host, channel.User, channel.Enabled));
-
-        var sessions = VM.Sessions.Select(session => new ChannelMenuSession(
-            session.ChannelId, session.DisplayName, session.TargetHost, session.TargetUser,
-            session.StatusText, session.IsRemote, session.CompletionReported));
-
-        return ChannelMenuPolicy.BuildEntries(configured, sessions);
+        return VM.CaptureChannelMenuEntries();
     }
 
     private void OnNavigationSelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
@@ -3476,6 +3511,12 @@ public sealed partial class MainWindow : Window
 
     private async void OnShutdownPromptRequested(object? sender, int delaySeconds)
     {
+        if (_windowSubscriptionsClosed) return;
+        if (!DispatcherQueue.HasThreadAccess)
+        {
+            ReceiveWindowEvent(() => OnShutdownPromptRequested(sender, delaySeconds));
+            return;
+        }
         try
         {
             // The countdown needs a visible window so the operator can cancel the request.
@@ -3758,7 +3799,7 @@ public sealed partial class MainWindow : Window
         PauseButton.Visibility = running && localAction == ChannelRunAction.Pause ? Visibility.Visible : Visibility.Collapsed;
         ResumeButton.Visibility = isPaused ? Visibility.Visible : Visibility.Collapsed;
         StopButton.Visibility = running || VM.CanStop ? Visibility.Visible : Visibility.Collapsed;
-        CancelShutdownButton.Visibility = VM.Config.ShutdownAfterDone ? Visibility.Visible : Visibility.Collapsed;
+        CancelShutdownButton.Visibility = VM.SettingsSnapshot.ShutdownAfterDone ? Visibility.Visible : Visibility.Collapsed;
 
         SyncHeaderRunVisibility();
         UpdateCurrentChannelButton();

@@ -1,6 +1,7 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Yomori.Models;
@@ -26,7 +27,10 @@ public sealed class AgentLogProjector
     private readonly Dictionary<string, (ExternalLogPipeline Pipeline, IReadOnlyList<string>? Keywords)> _taskPipelines = new(StringComparer.Ordinal);
     private readonly TaskLogQueue<LogFrame> _pending = new();
     private readonly HashSet<string> _activeTasks = new(StringComparer.Ordinal);
-    private long _lastCaptureSourceSeq;
+    // 同一原始帧的多条投影共享一个捕获身份；待处理队列持有帧期间标记有效。
+    // 弱键不把已投影的原始日志正文强留到整次长任务结束；值不持有源帧。
+    private static readonly object CapturedSourceMarker = new();
+    private readonly ConditionalWeakTable<LogFrame, object> _capturedSources = new();
 
     internal TaskLogModel.Usage? ModelUsage { get; set; }
 
@@ -86,7 +90,7 @@ public sealed class AgentLogProjector
     internal void Reset()
     {
         _pending.Clear();
-        _lastCaptureSourceSeq = 0;
+        _capturedSources.Clear();
         _pipeline.Reset();
         _activeTasks.Clear();
         foreach (var entry in _taskPipelines.Values) entry.Pipeline.Reset();
@@ -166,21 +170,15 @@ public sealed class AgentLogProjector
                 _pending.Add(source, line, pipeline.ClassifyPanel(line, name, ModelUsage?.ActiveSession), source.Id);
             }
         }
-        _pending.Drain((source, line) => result.Add(Shape(source, line, final)), final);
+        _pending.Drain((source, line) => result.Add(Shape(source, line)), final);
 
         return result;
     }
 
     /// <summary>把投影结果套回协议帧。</summary>
-    private LogFrame Shape(LogFrame template, ExternalLogLine line, bool final = false)
+    private LogFrame Shape(LogFrame template, ExternalLogLine line)
     {
-        // One source row can project to several rows, including across separate drains.
-        var captureTail = 0UL;
-        if (!final && template.CaptureTail != 0 && template.Seq > _lastCaptureSourceSeq && line.AnalysisErrors.Count != 0)
-        {
-            _lastCaptureSourceSeq = template.Seq;
-            captureTail = template.CaptureTail;
-        }
+        var rawCaptureId = ClaimRuleCapture(template, line) ? template.RawCaptureId : string.Empty;
         return new LogFrame
         {
             Id = template.Id,
@@ -193,9 +191,9 @@ public sealed class AgentLogProjector
             AnalysisComplete = line.AnalysisComplete,
             AnalysisModelIdentity = line.AnalysisModelIdentity,
             AnalysisModelGeneration = line.AnalysisModelGeneration,
-            CaptureTail = captureTail,
+            CaptureTail = 0,
             CaptureConnectionGeneration = template.CaptureConnectionGeneration,
-            RawCaptureId = template.RawCaptureId,
+            RawCaptureId = rawCaptureId,
             Level = line.Level.ToString().ToLowerInvariant(),
             // 异常标记以"投影后的级别"为准：原始行里的 error 字样可能只是正文里提到它，
             // 而适配器已经按真实字段判过一遍（`SaveError` 之类不会被当错误）。
@@ -206,6 +204,14 @@ public sealed class AgentLogProjector
             // 换成小写会让两套日志在归档里出现两种写法。
             Kind = line.PanelKind.ToString(),
         };
+    }
+
+    private bool ClaimRuleCapture(LogFrame template, ExternalLogLine line)
+    {
+        if (template.RawCaptureId.Length == 0) return false;
+        if (!ExternalLogFilter.ShouldArchive(line.Level) ||
+            (line.PanelText.Length == 0 && line.ArchiveText.Length == 0)) return false;
+        return _capturedSources.TryAdd(template, CapturedSourceMarker);
     }
 
     /// <summary>

@@ -9,30 +9,130 @@ namespace Yomori.Services;
 /// <summary>主控在 UI 线程登记执行组，按会话实例结算，同一实例只能结算一次。</summary>
 internal sealed class RunBatch
 {
-    private readonly HashSet<RdpChannelSession> _pending = new();
-    private readonly List<RunPartResult> _results = new();
+    private readonly RunHostSettlementLedger<RdpChannelSession, RunPartResult> _settlements;
     private readonly Dictionary<string, DispatchAttemptState> _observedAttempts = new(StringComparer.Ordinal);
     private readonly Action<string, string> _reportDifference;
-    private bool _finalized;
+    private volatile bool _abortRequested;
+
+    internal bool AbortRequested => _abortRequested;
+    internal bool StoppedOrError { get; private set; }
+    internal DateTimeOffset StartedAt { get; init; }
+    internal DateTimeOffset? EndedAt { get; private set; }
+
+    // 请求全部停止与实际完成仍是不同状态。
+    internal void RequestAbort() => _abortRequested = true;
+    internal void MarkStoppedOrError() => StoppedOrError = true;
+    internal void MarkEnded(DateTimeOffset endedAt)
+    {
+        if (_settlements.IsFinalized && EndedAt is null) EndedAt = endedAt;
+    }
 
     internal RunBatch() : this(static (operation, correlation) =>
         FailureLog.Write(operation, correlation: correlation, level: FailureLog.Level.Warning, localOnly: true)) { }
 
-    internal RunBatch(Action<string, string> reportDifference) => _reportDifference = reportDifference;
+    internal RunBatch(Action<string, string> reportDifference)
+    {
+        _reportDifference = reportDifference;
+        _settlements = new(Id);
+    }
 
     internal string Id { get; } = Guid.NewGuid().ToString("N")[..12];
-    internal int PendingCount => _pending.Count;
+    internal int PendingCount => _settlements.PendingCount;
     internal int ComparisonFailureCount { get; private set; }
-    internal IReadOnlyList<RunPartResult> Results => _results;
+    internal int RetirementFailureCount { get; private set; }
+    internal IReadOnlyList<RunPartResult> Results => _settlements.Results;
 
     internal bool Register(RdpChannelSession session)
     {
-        if (_finalized || session.CompletionReported || !_pending.Add(session)) return false;
+        if (session.CompletionReported || !_settlements.CanRegister(session)) return false;
+        var command = new RunCommandRequest(Id, session.ChannelId, session.InstanceId,
+            session.CommandId, session.IsRemote, session.Total);
+        if (!_settlements.TryRegister(session, command)) return false;
         if (session.IsRemote) _observedAttempts[session.InstanceId] = DescribeAttempt(session);
         return true;
     }
 
-    internal bool IsPending(RdpChannelSession session) => _pending.Contains(session);
+    internal bool IsPending(RdpChannelSession session) => _settlements.IsPending(session);
+
+    // 同一实例的准备和写指令必须先在真实宿主登记闸门中取得 Core 授权。
+    // 本批仍在 UI 线程管理登记与结算；外部网关写入从未交给纯 Core。
+    internal bool TryReserveLaunch(RdpChannelSession session, string? commandId) =>
+        !session.CompletionReported &&
+        _settlements.TryReserveLaunch(session, session.ChannelId, session.InstanceId, commandId);
+
+    internal bool IsLaunchReserved(RdpChannelSession session) =>
+        _settlements.IsLaunchReserved(session);
+
+    internal RunDirective? TakeWriteDirective(RdpChannelSession session, string? commandId) =>
+        !session.StopBeforeCommand && !session.CompletionReported
+            ? _settlements.TakeWriteDirective(session, session.ChannelId, session.InstanceId, commandId) : null;
+
+    // 停止请求由真实批次收束。在实际端点执行，未获发送确认不等于停止完成，
+    // 停止仅脚本到整体停止的显式升级与用户补发规则保持不变。
+    internal bool RequestScopeStop(RdpChannelSession run, bool stopScriptOnly,
+        Action observeStop, Action requestLocalStop, Action reject, Func<DateTimeOffset>? now = null)
+    {
+        if (run.CompletionReported || !_settlements.TryCancelPendingLaunch(run)) return false;
+        observeStop();
+        var escalateFullStop = !stopScriptOnly && run.StopPending && run.StopScriptOnly;
+        if (!run.IsRemote)
+        {
+            if (run.StopBeforeCommand) return false;
+            run.StopBeforeCommand = true;
+            requestLocalStop();
+        }
+        else if (!run.HasCommand)
+        {
+            run.StopBeforeCommand = true;
+        }
+        else if ((!run.StopPending || run.StopGiveUp || escalateFullStop) && run.WriteStop(emergency: false, out _, stopScriptOnly))
+        {
+            run.MarkStopping(emergency: false, now?.Invoke() ?? DateTimeOffset.Now, stopScriptOnly);
+        }
+        else if (!run.StopPending || run.StopGiveUp || escalateFullStop)
+        {
+            reject();
+            return false;
+        }
+        MarkStoppedOrError();
+        return true;
+    }
+
+    // 真实结算闸门先接受，再执行本次资源退役；释放 lease 必须在 finally。
+    // 观察、通知和 UI 回调不能代替结算，也不能把同一 session 再登记成完成。
+    internal bool TryCompleteAndRetire(RdpChannelSession session, RunPartResult result,
+        Action releaseCalendar, Action observeCompletion, Action endStall, Action releaseEndpointLease)
+    {
+        if (!TryComplete(session, result)) return false;
+        try
+        {
+            RetireStep("run.release-calendar-session", releaseCalendar);
+            RetireStep("run.observe-part-completion", observeCompletion);
+            RetireStep("run.release-stall-preview", endStall);
+        }
+        finally { RetireStep("run.release-endpoint-lease", releaseEndpointLease); }
+        return true;
+    }
+
+    internal bool TryFinalizeAndRetire(Action cancelCalendar, Action releaseObservation)
+    {
+        if (!TryFinalize()) return false;
+        RetireStep("run.release-calendar-batch", cancelCalendar);
+        RetireStep("run.release-batch-observation", releaseObservation);
+        return true;
+    }
+
+    private void RetireStep(string operation, Action action)
+    {
+        try { action(); }
+        catch (Exception error)
+        {
+            // 已接受的任务结算不能因独立资源、观察或诊断回调抛错再次结算或永远卡住。
+            RetirementFailureCount++;
+            try { FailureLog.Write(operation, error, Id, localOnly: true); }
+            catch (Exception) { }
+        }
+    }
 
     /// <summary>
     /// 以当前批次和会话快照构造一次只读领域推演状态。
@@ -63,7 +163,7 @@ internal sealed class RunBatch
         var current = ObservedAttempt(session);
         if (current is null)
             return new(DescribeAttempt(session), DispatchIgnoreReason.UnownedEvent, [], "没有已登记的远程尝试。");
-        if (!_pending.Contains(session) || session.CompletionReported)
+        if (!_settlements.IsPending(session) || session.CompletionReported)
             return new(current, DispatchIgnoreReason.DuplicateTerminal, [], "宿主已完成本次结算。");
         if (!current.Identity.HasOwner || current.Identity.ChannelId != session.ChannelId ||
             fact.Identity is not { HasOwner: true } identity)
@@ -85,8 +185,8 @@ internal sealed class RunBatch
 
     internal bool TryComplete(RdpChannelSession session, RunPartResult result)
     {
-        if (!_pending.Remove(session)) return false;
-        _results.Add(result);
+        if (!_settlements.TryAcceptHostResult(session, result)) return false;
+        if (result.Abnormal || result.Stopped) MarkStoppedOrError();
         session.MarkCompletionReported();
         if (session.IsRemote) CompareCompletion(session, result);
         return true;
@@ -129,10 +229,5 @@ internal sealed class RunBatch
         return null;
     }
 
-    internal bool TryFinalize()
-    {
-        if (_pending.Count != 0 || _results.Count == 0 || _finalized) return false;
-        _finalized = true;
-        return true;
-    }
+    internal bool TryFinalize() => _settlements.TryFinalize();
 }

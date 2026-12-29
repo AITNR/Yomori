@@ -218,7 +218,11 @@ pub fn execute(call: CallParams, abort: &AtomicBool, log: &Arc<AgentLog>) -> Fra
             }
         },
         "gpu_direct_stop" => match crate::gpu_direct_capture::stop_matching_publisher(&call.text, log, Some(&call.id)) {
-            Ok(()) => ok_reply(&call.id, 0, 0),
+            Ok(evidence) => Frame::McpReply {
+                id: call.id, ok: true, error: String::new(), width: 0, height: 0,
+                source_width: 0, source_height: 0, frame_seq: 0, captured_at_ms: now_ms(),
+                data: evidence.wire_value().to_string(), window_binding: None, frame_timing_us: None,
+            },
             Err(error) => fail_reply(&call.id, error),
         },
         "gpu_direct_status" => {

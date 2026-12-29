@@ -16,9 +16,12 @@ using Yomori.Services;
 
 namespace Yomori.Views
 {
-    public sealed partial class RdpView : UserControl
+    public sealed partial class RdpView : UserControl, IPreviewStallStateSink
     {
         private RdpEmbeddedClient? _client;
+        private readonly SurfaceCoordinator _surfaceCoordinator = new();
+        private readonly SurfaceMountLease _mountLease;
+        private SurfaceMountToken _surfaceMount => _mountLease.Current;
         private SoftRenderState? _softRenderState;
         /// <summary>
         /// 软渲染复用的 SoftwareBitmap（由 SoftRenderState 持有；尺寸不变就原地更新内容）。
@@ -29,6 +32,8 @@ namespace Yomori.Views
         /// </summary>
         private Microsoft.UI.Dispatching.DispatcherQueue? _dispatcher;
         private RdpD3DRenderer? _renderer;
+        private bool _gpuTeardownFailed;
+        private bool _avc444PanelBindingAttempted;
         private bool _d3dFailed;               // D3D 初始化/呈现失败后本实例停用并在界面显式报错（不静默回退软渲染）
         private bool _avc444Failed;            // AVC444 GPU 直显失败后本实例显式报错（不静默降级 GDI）
         private string? _lastDirectOverlay;    // DirectGpu 进度/错误覆盖层去重（避免 120Hz 重复写 XAML）
@@ -299,6 +304,7 @@ namespace Yomori.Views
 
         public RdpView()
         {
+            _mountLease = new SurfaceMountLease(_surfaceCoordinator);
             InitializeComponent();
             Loaded += (_, _) =>
             {
@@ -333,13 +339,13 @@ namespace Yomori.Views
             // 渲染后端选择必须在任何判断之前同步进来（DisableD3D 本来只看命令行，
             // 现在覆盖 render_backend 配置项）。
             Yomori.Services.RdpD3DRenderer.PushRenderBackend(
-                RenderBackends.Normalize(App.ViewModel.RdpSettings.RenderBackend)
-                == RenderBackends.Software);
+                App.Renderer.RdpSurfaceSoftwareOnly);
 
             PrepareRenderSurface();
 
             _dispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
             _client = new RdpEmbeddedClient();
+            MountSurface(_client);
             HookClient(_client);
             _client.AddFrameConsumer();
             MarkPendingFirstFrame();
@@ -348,11 +354,14 @@ namespace Yomori.Views
             ShowOverlay("连接中…", progress: true);
             try
             {
-                return _client.Connect(info);
+                var connected = _client.Connect(info);
+                if (!connected) _surfaceCoordinator.MarkFirstFrameUnavailable(_surfaceMount);
+                return connected;
             }
             catch (Exception ex)
             {
                 FailureLog.Write("rdp-view.connect", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+                _surfaceCoordinator.MarkFirstFrameUnavailable(_surfaceMount);
                 ShowOverlay($"连接失败：{ex.Message}", progress: false);
                 return false;
             }
@@ -367,11 +376,11 @@ namespace Yomori.Views
 
             // 同 Connect：入口处同步一次渲染后端选择。
             Yomori.Services.RdpD3DRenderer.PushRenderBackend(
-                RenderBackends.Normalize(App.ViewModel.RdpSettings.RenderBackend)
-                == RenderBackends.Software);
+                App.Renderer.RdpSurfaceSoftwareOnly);
             PrepareRenderSurface();
 
             _client = client;
+            MountSurface(_client);
             HookClient(_client);
             // 挂上即恢复解码（若之前因「没人看」被暂停，原生层会在下一帧请求全帧刷新）。
             var wasPaused = client.DecodePaused;
@@ -394,6 +403,42 @@ namespace Yomori.Views
             s_windowOcclusionChanged += OnWindowOcclusionChanged;
             SyncDirectSuppressPolicy("画面视图已挂接");
             SyncDirectPreviewConsumer();
+        }
+
+        private void MountSurface(RdpEmbeddedClient client)
+        {
+            _gpuTeardownFailed = false;
+            var mode = client.DirectBridge is DirectGpuBridge
+                ? SurfacePresentationMode.DirectGpu
+                : RdpD3DRenderer.ShouldUseSoftware
+                    ? SurfacePresentationMode.EmbeddedSoftware
+                    : SurfacePresentationMode.Unknown;
+            _mountLease.Mount(
+                client,
+                string.IsNullOrWhiteSpace(client.DiagnosticChannelId) ? "rdp" : client.DiagnosticChannelId,
+                client.ConnectionInstance,
+                SurfaceIdentity.ForWindow(PartPanel),
+                mode,
+                captureActive: client.State == RdpClientState.Connected,
+                superseded: OnSurfaceSuperseded);
+        }
+
+        internal bool IsSurfaceCurrent => _mountLease.IsCurrent(_surfaceMount);
+
+        void IPreviewStallStateSink.SetPreviewStallState(RdpPreviewStallTap source, SurfaceStallState state)
+        {
+            if (ReferenceEquals(_client?.StallPreview, source))
+                _surfaceCoordinator.SetStall(_surfaceMount, state);
+        }
+
+        private void OnSurfaceSuperseded(SurfaceMountToken token)
+        {
+            if (!_surfaceMount.Equals(token)) return;
+            try { DetachClient(); }
+            catch (Exception error)
+            {
+                FailureLog.Write("rdp-view.surface-superseded", error, token.ChannelId);
+            }
         }
 
         /// <summary>
@@ -440,24 +485,40 @@ namespace Yomori.Views
             s_windowOcclusionChanged -= OnWindowOcclusionChanged;
             ReleaseWindowedKeys();
             var oldClient = _client;
+            var releasingMount = _mountLease.Retire(_surfaceMount);
             if (oldClient is not null)
             {
-                oldClient.StallPreview?.Invalidate(this);
-                (oldClient.DirectBridge as DirectGpuBridge)?.RemovePreviewConsumer(_previewConsumerId);
-                _renderer?.DetachDirtyClient(oldClient);
-                oldClient.Connected -= OnClientConnected;
-                oldClient.FrameArrived -= OnFrameArrived;
-                oldClient.DesktopResized -= OnDesktopResized;
-                oldClient.Disconnected -= OnClientDisconnected;
-                // 本视图不再消费画面。若这是最后一个消费者，原生层会把该会话的帧整帧丢弃。
-                oldClient.RemoveFrameConsumer();
-                oldClient.SurfaceLifecycle?.Invoke(false);
+                try
+                {
+                    oldClient.StallPreview?.Invalidate(this);
+                    (oldClient.DirectBridge as DirectGpuBridge)?.RemovePreviewConsumer(_previewConsumerId);
+                    _renderer?.DetachDirtyClient(oldClient);
+                }
+                catch (Exception error)
+                {
+                    FailureLog.Write("rdp-view.detach-render-consumer", error, oldClient.DiagnosticChannelId);
+                }
+                finally
+                {
+                    UnhookClient(oldClient);
+                    // 不论前面的资源清理是否异常，都必须先摘掉事件与消费者，避免半挂载双消费者。
+                    try { oldClient.RemoveFrameConsumer(); }
+                    catch (Exception error)
+                    {
+                        FailureLog.Write("rdp-view.remove-frame-consumer", error, oldClient.DiagnosticChannelId);
+                    }
+                    try { oldClient.SurfaceLifecycle?.Invoke(false); }
+                    catch (Exception error)
+                    {
+                        FailureLog.Write("rdp-view.surface-lifecycle-detach", error, oldClient.DiagnosticChannelId);
+                    }
+                    _client = null;
+                }
                 if (oldClient.DecodePaused)
                 {
                     DiagnosticLog?.Invoke("[embed] 已摘除画面：本通道无消费者，暂停解码（服务端仍推帧，带宽不变）");
                     (oldClient.DirectBridge as DirectGpuBridge)?.SetSuppressAllowed(true, "画面视图已摘除");
                 }
-                _client = null;
             }
             // 推进世代号：让已在飞的软渲染任务在下一个检查点自行退出
             System.Threading.Interlocked.Increment(ref _renderGeneration);
@@ -465,9 +526,8 @@ namespace Yomori.Views
             // 会像遮挡闸门一样跨重建残留，使新 renderer 永不呈现（2026-11-08）。
             _renderSuspended = false;
             _occlusionLogged = false;
-            ReleaseAvc444Presenter(oldClient?.DiagnosticChannelId);
-            _renderer?.Dispose();
-            _renderer = null;
+            ReleaseAvc444Presenter(oldClient?.DiagnosticChannelId, releasingMount, retired: true);
+            ReleaseRenderer(releasingMount, retired: true);
             _initQueued = false;
             System.Threading.Interlocked.Exchange(ref _initQueueRejected, 0);
             _d3dFailed = false;
@@ -511,6 +571,7 @@ namespace Yomori.Views
                 return;
             }
             var oldClient = _client;
+            var releasingMount = _mountLease.Retire(_surfaceMount);
             oldClient.StallPreview?.Invalidate(this);
             (oldClient.DirectBridge as DirectGpuBridge)?.RemovePreviewConsumer(_previewConsumerId);
             UnhookClient(oldClient);
@@ -523,9 +584,8 @@ namespace Yomori.Views
             // 会像遮挡闸门一样跨重建残留，使新 renderer 永不呈现（2026-11-08）。
             _renderSuspended = false;
             _occlusionLogged = false;
-            ReleaseAvc444Presenter(oldClient.DiagnosticChannelId);
-            _renderer?.Dispose();
-            _renderer = null;
+            ReleaseAvc444Presenter(oldClient.DiagnosticChannelId, releasingMount, retired: true);
+            ReleaseRenderer(releasingMount, retired: true);
             _initQueued = false;
             System.Threading.Interlocked.Exchange(ref _initQueueRejected, 0);
             _d3dFailed = false;
@@ -605,6 +665,7 @@ namespace Yomori.Views
             _pendingFirstFrame = true;
             _pendingFirstFrameTries = 0;
             _endingOverlayShown = false;
+            _surfaceCoordinator.SetFirstFrame(_surfaceMount, SurfaceFirstFrameState.Waiting);
         }
 
         /// <summary>
@@ -625,6 +686,7 @@ namespace Yomori.Views
                 return false;
             }
 
+            if (!_surfaceCoordinator.BeginTrackedGpuAllocation(_surfaceMount)) return false;
             _renderer = new RdpD3DRenderer(_client?.DiagnosticChannelId);
             var direct = _client?.DirectBridge as DirectGpuBridge;
             var preferredLuid = direct?.PreferredAdapterLuid ?? 0;
@@ -634,6 +696,7 @@ namespace Yomori.Views
                 PartPanel.Visibility = Visibility.Visible;
                 PartViewbox.Visibility = Visibility.Visible;
                 PartFrame.Visibility = Visibility.Collapsed;
+                _surfaceCoordinator.SetGpuResources(_surfaceMount, SurfaceGpuResourceState.Ready);
                 DiagnosticLog?.Invoke($"[embed] D3D 渲染器初始化成功（{width}×{height}，adapter={_renderer.AdapterName}，luid=0x{_renderer.AdapterLuid:X16}）");
                 LogRenderPathOnce("D3D11 / SwapChainPanel");
             }
@@ -641,9 +704,10 @@ namespace Yomori.Views
             {
                 var err = _renderer.LastError ?? "未知错误";
                 DiagnosticLog?.Invoke($"[embed] D3D11 初始化失败（{err}；未静默回退 SoftwareBitmap）");
-                _renderer.Dispose();
-                _renderer = null;
+                ReleaseRenderer(_surfaceMount);
                 _d3dFailed = true;
+                _surfaceCoordinator.MarkFirstFrameUnavailable(_surfaceMount);
+                _surfaceCoordinator.SetFallback(_surfaceMount, SurfaceFallbackState.Unavailable);
                 PartFrame.Visibility = Visibility.Collapsed;
                 PartPanel.Visibility = Visibility.Collapsed;
                 PartViewbox.Visibility = Visibility.Collapsed;
@@ -660,6 +724,39 @@ namespace Yomori.Views
             _remoteHeight = height;
 
             return _renderer is { Initialized: true };
+        }
+
+        private void ReleaseRenderer(SurfaceMountToken token, bool retired = false)
+        {
+            var renderer = _renderer;
+            if (renderer is null) return;
+            _renderer = null;
+            if (!retired && _avc444Presenter == IntPtr.Zero)
+                _surfaceCoordinator.SetGpuResources(token, SurfaceGpuResourceState.Releasing);
+            var released = false;
+            try
+            {
+                renderer.Dispose();
+                released = renderer.ReleaseSucceeded;
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("rdp-view.dispose-renderer", error, token.ChannelId);
+            }
+            CompleteLocalGpuRelease(token, retired, released);
+        }
+
+        // The managed renderer and native AVC presenter may briefly coexist during handoff.
+        // Their final local release must not be reported until both have been retired.
+        private void CompleteLocalGpuRelease(SurfaceMountToken token, bool retired, bool released)
+        {
+            _gpuTeardownFailed |= !released;
+            if (_renderer is not null || _avc444Presenter != IntPtr.Zero) return;
+            if (retired)
+                _mountLease.CompleteGpuRelease(token, !_gpuTeardownFailed);
+            else
+                _surfaceCoordinator.SetGpuResources(token, _gpuTeardownFailed
+                    ? SurfaceGpuResourceState.ReleaseFailed : SurfaceGpuResourceState.Released);
         }
 
         private bool IsCurrentClient(RdpEmbeddedClient client, int generation) =>
@@ -854,10 +951,12 @@ namespace Yomori.Views
             return vk == 0x5B || vk == 0x5C;
         }
 
+        private readonly SurfaceFrameSubscription _frames = new();
+
         private void HookClient(RdpEmbeddedClient client)
         {
             client.Connected += OnClientConnected;
-            client.FrameArrived += OnFrameArrived;
+            _frames.Bind(client, () => client.FrameArrived += OnFrameArrived, () => client.FrameArrived -= OnFrameArrived);
             client.DesktopResized += OnDesktopResized;
             client.Disconnected += OnClientDisconnected;
         }
@@ -865,7 +964,7 @@ namespace Yomori.Views
         private void UnhookClient(RdpEmbeddedClient client)
         {
             client.Connected -= OnClientConnected;
-            client.FrameArrived -= OnFrameArrived;
+            _frames.Release(client);
             client.DesktopResized -= OnDesktopResized;
             client.Disconnected -= OnClientDisconnected;
         }
@@ -892,6 +991,7 @@ namespace Yomori.Views
                     return;
                 }
 
+                _surfaceCoordinator.SetCapture(_surfaceMount, SurfaceCaptureState.Active);
                 _remoteWidth = e.Width;
                 _remoteHeight = e.Height;
                 if (client.DirectBridge is DirectGpuBridge)
@@ -1129,11 +1229,13 @@ namespace Yomori.Views
             {
                 if (client.State is RdpClientState.Disconnected or RdpClientState.Failed)
                 {
+                    _surfaceCoordinator.MarkFirstFrameUnavailable(_surfaceMount);
                     return;
                 }
                 if (RdpD3DRenderer.ShouldUseSoftware)
                 {
                     gpuBridge.NotifySoftwareRenderBlocked();
+                    _surfaceCoordinator.MarkFirstFrameUnavailable(_surfaceMount);
                     const string msg = "显存直传不支持软件渲染，请在「设置 → 连接 → 内嵌解码 → 画面渲染」中切回 D3D11 硬件加速（未静默回退 RDP）。";
                     if (!string.Equals(_lastDirectOverlay, msg, StringComparison.Ordinal))
                     {
@@ -1157,6 +1259,8 @@ namespace Yomori.Views
                 if (gpuOutcome == DirectTickOutcome.Fatal)
                 {
                     stall?.Invalidate(this);
+                    _surfaceCoordinator.MarkFirstFrameUnavailable(_surfaceMount);
+                    _surfaceCoordinator.SetFallback(_surfaceMount, SurfaceFallbackState.Unavailable);
                     var msg = $"显存直传失败：{gpuBridge.FatalError ?? "未知错误"}\n（已禁用静默回退 RDP）";
                     if (!string.Equals(_lastDirectOverlay, msg, StringComparison.Ordinal))
                     {
@@ -1189,6 +1293,8 @@ namespace Yomori.Views
                     }
                     LogRenderPathOnce("跨会话共享显存直传（WGC → Composition Swapchain）");
                     _pendingFirstFrame = false;
+                    _surfaceCoordinator.CommitPresent(_surfaceMount, SurfacePresentationMode.DirectGpu,
+                        gpuBridge.LastPresentedSequence);
                     FramesRendered++;
                     _directFramesInWindow++;
                     ClearEndingOverlay();
@@ -1227,6 +1333,7 @@ namespace Yomori.Views
                     if (!client.SupportsDirtyFrameCopy)
                     {
                         _d3dFailed = true;
+                        _surfaceCoordinator.MarkFirstFrameUnavailable(_surfaceMount);
                         FailureLog.Write("rdp-renderer.dirty-api-unavailable", correlation: client.DiagnosticChannelId, code: client.Session);
                         DiagnosticLog?.Invoke("[embed] 原生桥接缺少 D3D 脏矩形导出（未静默回退托管整帧拷贝）");
                         ShowOverlay("原生桥接 ycn_rdp.dll 缺少 D3D 脏矩形导出（版本不匹配，未静默降级）。", progress: false);
@@ -1244,6 +1351,7 @@ namespace Yomori.Views
                         if (!dirtyRenderer.AttachDirtyClient(client))
                         {
                             _d3dFailed = true;
+                            _surfaceCoordinator.MarkFirstFrameUnavailable(_surfaceMount);
                             DiagnosticLog?.Invoke("[embed] 挂接 D3D 脏矩形客户端失败（未静默回退）");
                             ShowOverlay("挂接 D3D 脏矩形渲染客户端失败（未静默降级）。", progress: false);
                             return;
@@ -1262,6 +1370,7 @@ namespace Yomori.Views
                             _phaseStats.RecordD3D(dirtyPresentTicks, dw, dh, ds, uploaded: true);
                             _presentedSeq = seq;
                             _pendingFirstFrame = false;
+                            _surfaceCoordinator.CommitPresent(_surfaceMount, SurfacePresentationMode.EmbeddedD3D, seq);
                             FramesRendered++;
                             ClearEndingOverlay();
                             return;
@@ -1278,9 +1387,9 @@ namespace Yomori.Views
                         var err = dirtyRenderer.LastError ?? "未知错误";
                         DiagnosticLog?.Invoke($"[embed] D3D 脏矩形渲染失败（未静默回退整帧拷贝或软渲染）：{err}");
                         dirtyRenderer.DetachDirtyClient(client);
-                        dirtyRenderer.Dispose();
-                        _renderer = null;
+                        ReleaseRenderer(_surfaceMount);
                         _d3dFailed = true;
+                        _surfaceCoordinator.MarkFirstFrameUnavailable(_surfaceMount);
                         ShowOverlay($"D3D11 渲染失败：{err}\n未静默回退软渲染。", progress: false);
                         return;
                     }
@@ -1310,7 +1419,7 @@ namespace Yomori.Views
                     stall?.Bind(this, PreviewStallRoute.Software, _renderGeneration);
                     var stallSource = stall?.FreshPaintSource(seq == System.Threading.Volatile.Read(ref _stallPaintSeq) ? seq : _presentedSeq, _presentedSeq,
                         System.Threading.Volatile.Read(ref _lastFrameArrivedTick)) ?? 0;
-                    if (!BeginSoftRender(state, _renderGeneration, seq, pixels, mw, mh, mstride, stall, stallSource))
+                    if (!BeginSoftRender(state, _surfaceMount, _renderGeneration, seq, pixels, mw, mh, mstride, stall, stallSource))
                     {
                         MarkFrameUnavailable();
                     }
@@ -1337,6 +1446,7 @@ namespace Yomori.Views
             IntPtr chain;
             uint width, height;
             int result;
+            var previousPresenter = _avc444Presenter;
             if (stall is not null && client.Avc444DirectActive)
             {
                 stall.Bind(this, PreviewStallRoute.Avc444, _renderGeneration);
@@ -1349,6 +1459,15 @@ namespace Yomori.Views
                     ticket, stall!.NativeRequestAfter, buffer, out nativeSampleTick);
             }
             else result = client.PresentAvc444(ref _avc444Presenter, out chain, out width, out height);
+            if (_avc444Presenter != IntPtr.Zero && _avc444Presenter != previousPresenter && _renderer is null)
+            {
+                // Native creation/replacement may have happened even if Present returned busy/error.
+                if (!_surfaceCoordinator.BeginTrackedGpuAllocation(_surfaceMount))
+                {
+                    ReleaseAvc444Presenter();
+                    return true;
+                }
+            }
             if (result == 0)
             {
                 var wasDirect = _avc444SwapChain != IntPtr.Zero;
@@ -1356,6 +1475,7 @@ namespace Yomori.Views
                 if (wasDirect)
                 {
                     _avc444Failed = true;
+                    _surfaceCoordinator.MarkFirstFrameUnavailable(_surfaceMount);
                     FailureLog.Write("rdp-renderer.avc444-direct-interrupted", correlation: client.DiagnosticChannelId, code: client.Session);
                     DiagnosticLog?.Invoke("[embed] AVC444 GPU 直显已中断（未静默降级 GDI）");
                     ShowOverlay("AVC444 GPU 直显已中断（未静默降级 GDI）。", progress: false);
@@ -1370,6 +1490,7 @@ namespace Yomori.Views
             if (result < 0)
             {
                 _avc444Failed = true;
+                _surfaceCoordinator.MarkFirstFrameUnavailable(_surfaceMount);
                 FailureLog.Write("rdp-renderer.avc444-present-native", correlation: client.DiagnosticChannelId, code: result);
                 var detail = RdpEmbeddedClient.GetLastError(client.Session);
                 ReleaseAvc444Presenter();
@@ -1381,19 +1502,22 @@ namespace Yomori.Views
             if (chain != _avc444SwapChain)
             {
                 _renderer?.DetachDirtyClient(client);
-                _renderer?.Dispose();
-                _renderer = null;
+                ReleaseRenderer(_surfaceMount);
                 try
                 {
+                    _avc444PanelBindingAttempted = true;
                     RdpD3DRenderer.SetPanelSwapChain(PartPanel, chain);
                     _avc444SwapChain = chain;
+                    _surfaceCoordinator.SetGpuResources(_surfaceMount, SurfaceGpuResourceState.Ready);
                 }
                 catch (Exception ex)
                 {
                     _avc444Failed = true;
+                    _surfaceCoordinator.MarkFirstFrameUnavailable(_surfaceMount);
                     FailureLog.Write("rdp-renderer.avc444-bind-swap-chain", ex, client.DiagnosticChannelId);
                     DiagnosticLog?.Invoke($"[embed] AVC444 直显交换链绑定失败（0x{ex.HResult:X8}，未静默降级 GDI）");
                     client.DisableAvc444Direct();
+                    ReleaseAvc444Presenter();
                     ShowOverlay($"AVC444 GPU 直显交换链绑定失败（0x{ex.HResult:X8}）。", progress: false);
                     return true;
                 }
@@ -1413,12 +1537,14 @@ namespace Yomori.Views
                 width, height, width * 4, uploaded: false);
             _presentedSeq = seq;
             _pendingFirstFrame = false;
+            _surfaceCoordinator.CommitPresent(_surfaceMount, SurfacePresentationMode.Avc444Direct, seq);
             FramesRendered++;
             ClearEndingOverlay();
             return true;
         }
 
-        private void ReleaseAvc444Presenter(string? channelId = null)
+        private void ReleaseAvc444Presenter(string? channelId = null, SurfaceMountToken token = default,
+            bool retired = false)
         {
             if (_avc444Presenter == IntPtr.Zero)
             {
@@ -1426,27 +1552,39 @@ namespace Yomori.Views
             }
 
             channelId ??= _client?.DiagnosticChannelId;
+            if (token.IsEmpty) token = _surfaceMount;
+            if (!retired && _renderer is null)
+                _surfaceCoordinator.SetGpuResources(token, SurfaceGpuResourceState.Releasing);
+            var released = true;
             _client?.StallPreview?.Invalidate(this);
             _avc444StallBuffer = null;
             try
             {
-                if (_avc444SwapChain != IntPtr.Zero)
+                if (_avc444PanelBindingAttempted || _avc444SwapChain != IntPtr.Zero)
                 {
                     RdpD3DRenderer.SetPanelSwapChain(PartPanel, IntPtr.Zero);
                 }
             }
             catch (Exception ex)
             {
+                released = false;
                 FailureLog.Write("rdp-renderer.avc444-unbind-swap-chain", ex, channelId);
                 DiagnosticLog?.Invoke($"[embed] AVC444 直显交换链解绑失败（0x{ex.HResult:X8}）");
             }
             finally
             {
+                _avc444PanelBindingAttempted = false;
                 _avc444SwapChain = IntPtr.Zero;
                 var presenter = _avc444Presenter;
                 _avc444Presenter = IntPtr.Zero;
                 try { RdpNativeInterop.ycn_rdp_avc444_release_v1(presenter); }
-                catch (Exception ex) { FailureLog.Write("rdp-renderer.avc444-release-presenter", ex, channelId); }
+                catch (Exception ex)
+                {
+                    released = false;
+                    FailureLog.Write("rdp-renderer.avc444-release-presenter", ex, channelId);
+                }
+                // The void native API proves only that local presenter teardown returned.
+                CompleteLocalGpuRelease(token, retired, released);
             }
         }
 
@@ -1463,6 +1601,7 @@ namespace Yomori.Views
             }
 
             _pendingFirstFrame = false;
+            _surfaceCoordinator.MarkFirstFrameUnavailable(_surfaceMount);
 
             // 10 秒都取不到「最后一帧」：原生侧已经没有可用的画面缓冲了
             // （会话被注销 / teardown 卡住时 s->frame 已释放，grab 恒失败）。
@@ -1621,7 +1760,8 @@ namespace Yomori.Views
         /// 之后只 await SetBitmapAsync。pixels（客户端复用缓冲）不会跨 await 被读取，
         /// 因此不会出现复用数组被下一拍覆盖导致的撕裂，客户端生命周期也与旧实现一致。
         /// </summary>
-        private bool BeginSoftRender(SoftRenderState state, int generation, int sequence, byte[] pixels, uint width, uint height, uint stride,
+        private bool BeginSoftRender(SoftRenderState state, SurfaceMountToken mount, int generation, int sequence,
+            byte[] pixels, uint width, uint height, uint stride,
             RdpPreviewStallTap? stall, long stallSource)
         {
             PreviewStallSample? stallSample = null;
@@ -1686,13 +1826,14 @@ namespace Yomori.Views
             }
 
             // operation 非空后由 AwaitSoftRenderAsync 的 finally 接管收尾（Exit/EndRender 仍各一次）。
-            _ = AwaitSoftRenderAsync(state, generation, sequence, operation, stall, stallTicket, stallSample);
+            _ = AwaitSoftRenderAsync(state, mount, generation, sequence, operation, stall, stallTicket, stallSample);
             return true;
         }
 
         /// <summary>等待 SetBitmapAsync 完成并收尾软渲染生命周期（与旧 RenderFrameAsync 一致）。</summary>
         private async System.Threading.Tasks.Task AwaitSoftRenderAsync(
-            SoftRenderState state, int generation, int sequence, Windows.Foundation.IAsyncAction operation,
+            SoftRenderState state, SurfaceMountToken mount, int generation, int sequence,
+            Windows.Foundation.IAsyncAction operation,
             RdpPreviewStallTap? stall, long stallTicket, PreviewStallSample? stallSample)
         {
             var awaitStart = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -1706,7 +1847,8 @@ namespace Yomori.Views
 
                 // await 回来后再校验：等待期间可能已断开 / 换过实例。
                 // 不校验的话，后续计数会记到已废弃的对象上（无害但误导）。
-                if (state.IsRetired || generation != System.Threading.Volatile.Read(ref _renderGeneration))
+                if (state.IsRetired || generation != System.Threading.Volatile.Read(ref _renderGeneration) ||
+                    !_mountLease.IsCurrent(mount))
                 {
                     return;
                 }
@@ -1715,6 +1857,7 @@ namespace Yomori.Views
                 // 否则会把没上屏的帧永久跳过（旧实现就在抓帧后无条件推进）。
                 _presentedSeq = sequence;
                 _pendingFirstFrame = false;
+                _surfaceCoordinator.CommitPresent(mount, SurfacePresentationMode.EmbeddedSoftware, sequence);
                 if (stallSample is not null && IsLoaded && !_renderSuspended && !IsWindowOccluded)
                     stall?.DeliverCpu(stallTicket, stallSample);
                 FramesRendered++;
@@ -1731,7 +1874,8 @@ namespace Yomori.Views
                     FailureLog.Write("catch-route.delegated.rdp-view-xaml.await-soft-render-a.e0306c0f", handledRoute: true);
                 state.PresentFailure.Report(ex);
                 if (!state.IsRetired
-                    && generation == System.Threading.Volatile.Read(ref _renderGeneration))
+                    && generation == System.Threading.Volatile.Read(ref _renderGeneration)
+                    && _mountLease.IsCurrent(mount))
                 {
                     MarkFrameUnavailable();
                 }
@@ -1761,6 +1905,8 @@ namespace Yomori.Views
                 }
 
                 _windowedKeysHeld.Clear();
+                _surfaceCoordinator.SetCapture(_surfaceMount, SurfaceCaptureState.Faulted);
+                _surfaceCoordinator.MarkFirstFrameUnavailable(_surfaceMount);
                 ReleaseAvc444Presenter();
                 ShowOverlay($"已断开：{e.Detail}", progress: false);
                 SessionDisconnected?.Invoke(this, e);
@@ -1786,7 +1932,7 @@ namespace Yomori.Views
 
         private void UpdateFpsOverlay(long now, RdpEmbeddedClient client)
         {
-            if (!App.ViewModel.Config.ShowEmbeddedRdpFps || FramesRendered == 0
+            if (!App.Renderer.EmbeddedRdpFpsEnabled || FramesRendered == 0
                 || PartOverlay.Visibility == Visibility.Visible || client.State != RdpClientState.Connected)
             {
                 PartFpsOverlay.Reset();
@@ -1826,7 +1972,7 @@ namespace Yomori.Views
         /// ⚠️ 锁定也走这里 —— 但**只拦转发**，不拦「锁定」按钮自己（它在格子顶部条上，不走本控件）。
         /// </summary>
         private bool InputForwardingEnabled =>
-            _client is not null && !_inputLocked && !_layoutLocked && PartOverlay.Visibility == Visibility.Collapsed;
+            SurfaceInputPolicy.Embedded(_client is not null, _inputLocked, _layoutLocked, PartOverlay.Visibility == Visibility.Collapsed);
 
         private bool TryForwardPointer(Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e, uint extraFlags)
         {

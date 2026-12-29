@@ -265,7 +265,7 @@ public sealed partial class DailyOrchestrationPage
         var title = active ? "启用日历模式？" : "切回旧版启动方式？";
         var message = active
             ? "定时时段会在主控运行期间按本地时间自动触发，程序启动后不再自动运行旧队列。已保存的手动时段仍需手动确认。"
-            : $"停止后续定时自动触发，保留日历安排与任务库。程序启动后自动执行旧队列沿用现有设置（当前{(VM.Config.AutoStartTasks ? "开启" : "关闭")}）。";
+            : $"停止后续定时自动触发，保留日历安排与任务库。程序启动后自动执行旧队列沿用现有设置（当前{(VM.SettingsSnapshot.AutoStartTasks ? "开启" : "关闭")}）。";
         var confirm = Dialog(title, new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap }, "确认切换", "取消");
         if (await DialogHelper.ShowAsync(confirm) != ContentDialogResult.Primary || !IsLoaded)
         {
@@ -579,7 +579,7 @@ public sealed partial class DailyOrchestrationPage
         });
         if (await DialogHelper.ShowAsync(Dialog("导入旧版任务与日历", intro, "预览")) != ContentDialogResult.Primary ||
             !IsLoaded || !Editable) return;
-        var current = VM.CalendarPlans.Read();
+        var current = VM.ReadCalendar();
         if (current.Revision != _editor.Document.Revision)
         {
             ReadCurrent();
@@ -604,11 +604,11 @@ public sealed partial class DailyOrchestrationPage
         var confirm = Dialog("确认导入", summary, "备份并导入");
         if (string.IsNullOrWhiteSpace(preview.Summary) ||
             await DialogHelper.ShowAsync(confirm) != ContentDialogResult.Primary || !IsLoaded) return;
-        var latest = VM.CalendarPlans.Read();
+        var latest = VM.ReadCalendar();
         if (latest.Revision != current.Revision || HasAnyRules(latest))
             throw new InvalidOperationException("配置已变化，请重新预览导入。");
         VM.BackupCalendarImport();
-        if (!VM.CalendarPlans.SaveImport(preview.Document, current.Revision))
+        if (!VM.SaveCalendarImport(preview.Document, current.Revision))
             throw new InvalidOperationException("配置已变化，请重新预览导入。");
         VM.RefreshCalendarClock();
         ReadCurrent();

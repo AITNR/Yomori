@@ -39,6 +39,7 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
     private LowLevelKeyboardHook? _kbdHook;
     private RdpFullScreenWindow? _fullWindow;
     private RdpEmbeddedClient? _sessionClient;
+    private Action? _finishActiveWindow;
     private bool _detached;
     private bool _inputReady;
 
@@ -128,6 +129,11 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
         catch (Exception error)
         {
             FailureLog.Write("rdp-fullscreen.create-window", error, client.DiagnosticChannelId);
+            if (_host.IsLoaded && !_host.IsSurfaceCurrent)
+            {
+                RunStep("rdp-fullscreen.restore-host-after-create-failure",
+                    () => _host.AttachClient(client), client.DiagnosticChannelId);
+            }
             _log("无法打开独立全屏窗口，画面保留在当前页面。");
             return;
         }
@@ -189,10 +195,13 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
             }
         };
 
-        // Alt+F4 / 系统关闭：与 Exit() 走同一条复位路径（免得出现"窗口没了但钩子还在"）
-        window.Closed += (_, _) =>
+        var cleanedUp = false;
+        void FinishWindow()
         {
-            stopFollowingLock();
+            if (cleanedUp) return;
+            cleanedUp = true;
+            var windowWasCurrent = window.View.IsSurfaceCurrent;
+            RunStep("rdp-fullscreen.stop-following-lock", stopFollowingLock, client.DiagnosticChannelId);
             client.Disconnected -= OnDisconnected;
             client.Connected -= OnConnected;
             window.View.InputLockChanged -= OnViewInputLockChanged;
@@ -207,8 +216,10 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
             // 全屏窗自己的渲染器先摘下来，再归还原宿主渲染
             RunStep("rdp-fullscreen.detach-view", window.View.DetachClient, client.DiagnosticChannelId);
 
+            if (!ReferenceEquals(_fullWindow, window)) return;
             _fullWindow = null;
             _sessionClient = null;
+            _finishActiveWindow = null;
             IsFullScreen = false;
             _exitQueued = false;
             _inputReady = false;
@@ -218,10 +229,24 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
                 s_active = null;
             }
 
-            RunStep("rdp-fullscreen.resume-host", _host.ResumeRendering, client.DiagnosticChannelId);
+            var current = App.RemoteChannel.GetSurfaceClient(client.DiagnosticChannelId);
+            var canRestoreHost = windowWasCurrent && _host.IsLoaded && ReferenceEquals(current, client) &&
+                                 (client.State is RdpClientState.Connected or RdpClientState.Connecting);
+            if (canRestoreHost)
+            {
+                RunStep("rdp-fullscreen.attach-host", () => _host.AttachClient(client), client.DiagnosticChannelId);
+            }
+            else
+            {
+                RunStep("rdp-fullscreen.resume-host", _host.ResumeRendering, client.DiagnosticChannelId);
+            }
             RunStep("rdp-fullscreen.notify-close", () => _onStateChanged?.Invoke(false), client.DiagnosticChannelId);
             _log("内嵌画面退出全屏，键盘接管已停用");
-        };
+        }
+
+        _finishActiveWindow = FinishWindow;
+        // Alt+F4 / 系统关闭：与 Exit() 走同一条复位路径（免得出现"窗口没了但钩子还在"）
+        window.Closed += (_, _) => FinishWindow();
 
         // 宿主挂起，避免全屏期间双路渲染（CPU 翻倍）
         IsFullScreen = true;
@@ -264,6 +289,8 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
         {
             _exitQueued = false;
             FailureLog.Write("rdp-fullscreen.close-window", error, _fullWindow?.View.InputDiagnosticChannelId);
+            RunStep("rdp-fullscreen.force-finish-window",
+                () => _finishActiveWindow?.Invoke(), _fullWindow?.View.InputDiagnosticChannelId);
             if (hadKeyboardHook && IsFullScreen) _kbdHook?.Install();
         }
     }

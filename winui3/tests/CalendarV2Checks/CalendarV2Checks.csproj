@@ -7,7 +7,9 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/Yomori.App/Models/CalendarEntryRules.cs" Link="Production/Models/CalendarEntryRules.cs" />
+    <Compile Include="../../src/Yomori.App/Models/CalendarDispatchBinding.cs" Link="Production/Models/CalendarDispatchBinding.cs" />
     <Compile Include="../../src/Yomori.App/Models/CalendarPlan.cs" Link="Production/Models/CalendarPlan.cs" />
+    <Compile Include="../../src/Yomori.App/Models/DailyOrchestration.cs" Link="Production/Models/DailyOrchestration.cs" />
     <Compile Include="../../src/Yomori.App/Models/ChannelLaunchPolicy.cs" Link="Production/Models/ChannelLaunchPolicy.cs" />
     <Compile Include="../../src/Yomori.App/Models/TaskConfig.cs" Link="Production/Models/TaskConfig.cs" />
     <Compile Include="../../src/Yomori.App/Models/TaskCompatibilityGuard.cs" Link="Production/Models/TaskCompatibilityGuard.cs" />
@@ -20,9 +22,15 @@
     <Compile Include="../../src/Yomori.App/Helpers/KeywordHelper.cs" Link="Production/Helpers/KeywordHelper.cs" />
     <Compile Include="../../src/Yomori.App/Services/FailureLog.cs" Link="Production/Services/FailureLog.cs" />
     <Compile Include="../../src/Yomori.App/Services/CalendarStore.cs" Link="Production/Services/CalendarStore.cs" />
+    <Compile Include="../../src/Yomori.App/Services/CalendarCoordinator.cs" Link="Production/Services/CalendarCoordinator.cs" />
+    <Compile Include="../../src/Yomori.App/Application/Scheduling/CalendarSchedule.cs" Link="Production/Application/Scheduling/CalendarSchedule.cs" />
+    <Compile Include="../../src/Yomori.App/Services/CalendarDispatchBindings.cs" Link="Production/Services/CalendarDispatchBindings.cs" />
     <Compile Include="../../src/Yomori.App/Services/CalendarHeaderTarget.cs" Link="Production/Services/CalendarHeaderTarget.cs" />
     <Compile Include="../../src/Yomori.App/Services/CalendarChannelPreparation.cs" Link="Production/Services/CalendarChannelPreparation.cs" />
     <Compile Include="../../src/Yomori.App/Services/CalendarEditor.cs" Link="Production/Services/CalendarEditor.cs" />
     <Compile Include="../../src/Yomori.App/Services/TaskLibrarySession.cs" Link="Production/Services/TaskLibrarySession.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Yomori.Core/Yomori.Core.csproj" />
   </ItemGroup>
 </Project>

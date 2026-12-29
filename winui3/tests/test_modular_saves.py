@@ -63,7 +63,8 @@ class ModularSaveChecks(unittest.TestCase):
         self.assertIn('"config.saved-subscriber"', coordinator)
         self.assertEqual(commit.count("manager.Save("), 1)
         ordered = ["var original = config.Tasks", "NormalizeOrdersByChannel(", "config.Tasks = new List",
-                   "syncStartup?.Invoke()", "manager.Save(", "committed = true;", "return ordersChanged;", "if (!committed)",
+                   "syncStartup?.Invoke()", "config.Tasks.Sort(", "manager.Save(ConfigManager.SnapshotForSave(config), correlation)",
+                   "committed = true;", "return ordersChanged;", "if (!committed)",
                    "config.Tasks = original;", "task.Order = order;"]
         offsets = [commit.index(step) for step in ordered]
         self.assertEqual(offsets, sorted(offsets))
@@ -85,9 +86,13 @@ class ModularSaveChecks(unittest.TestCase):
         imported = vm.split('stage = "config.import-save";', 1)[1].split("if (!saved) throw", 1)[0]
         self.assertLess(imported.index("RunOnUiThreadAsync("), imported.index("ConfigSaveCoordinator.SaveNow(announce: false"))
         self.assertIn("if (!saved) ScheduleAutoSave();", imported)
-        fallback = vm.split("ConfigSaveCoordinator.TrySaveAnnouncedEdit(", 1)[1].split("ConnectChannelSurfaceCore(channel);", 1)[0]
+        fallback = vm.split("internal async Task OfferFreeRdpFallbackAsync(", 1)[1].split(
+            "public MstscaxCaptureSession? GetOrCreateCaptureSession(", 1)[0]
         self.assertLess(fallback.index("ClientModes.Embedded"), fallback.index("ClientModes.MstscaxCapture"))
-        self.assertLess(fallback.index("return;"), fallback.index("CloseMstscaxChannel(channelId);"))
+        save_gate = fallback.split("ConfigSaveCoordinator.TrySaveAnnouncedEdit(", 1)[1]
+        self.assertLess(save_gate.index("return;"), save_gate.index("TryCloseMstscaxChannel(channelId, target)"))
+        self.assertLess(save_gate.index("TryCloseMstscaxChannel(channelId, target)"),
+                        save_gate.index("ConnectChannelSurfaceCore(channel, closeExistingMstscax: false)"))
         host = vm.split("bool IConfigSaveHost.SaveConfigNow(", 1)[1].split("\n    }", 1)[0]
         self.assertIn("syncStartup ? () => WindowsStartupService.Apply(Config.WindowsStartup, id) : null", host)
         self.assertLess(host.index("ConfigFileCommit.Write("), host.index("RefreshScopeTasks();"))

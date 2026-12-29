@@ -103,6 +103,8 @@ pub enum Frame {
         supports_pause: bool,
         #[serde(rename = "conditionalQueueTerminal", default, skip_serializing_if = "is_false")]
         conditional_queue_terminal: bool,
+        #[serde(rename = "rawLogV1", default, skip_serializing_if = "is_false")]
+        raw_log_v1: bool,
     },
     HelloOk {
         #[serde(default)]
@@ -156,6 +158,8 @@ pub enum Frame {
         notify_on_all_done: bool,
         #[serde(rename = "includeStatsRuns", default, skip_serializing_if = "std::ops::Not::not")]
         include_stats_runs: bool,
+        #[serde(rename = "rawLogV1", default, skip_serializing_if = "is_false")]
+        raw_log_v1: bool,
     },
     Ack {
         #[serde(default)]
@@ -220,6 +224,18 @@ pub enum Frame {
         capture_tail: u64,
         #[serde(rename = "rawCaptureId", default, skip_serializing_if = "String::is_empty")]
         raw_capture_id: String,
+    },
+    #[serde(rename = "raw_log_v1")]
+    RawLogV1 {
+        id: String,
+        tail: u64,
+        seq: u64,
+        kind: String,
+        file: u64,
+        offset: i64,
+        name: String,
+        data: String,
+        complete: bool,
     },
     Stop {
         #[serde(default)]
@@ -412,6 +428,7 @@ impl Frame {
         let line = serde_json::to_string(self).map_err(|e| e.to_string())?;
         let limit = match self {
             Frame::Shot { .. } | Frame::McpReply { .. } => MAX_SHOT_LINE_BYTES,
+            Frame::RawLogV1 { .. } => 32 * 1024,
             _ => MAX_LINE_BYTES,
         };
         if line.as_bytes().len() > limit {
@@ -432,6 +449,7 @@ impl Frame {
             | Frame::Ack { id, .. }
             | Frame::Status { id, .. }
             | Frame::Log { id, .. }
+            | Frame::RawLogV1 { id, .. }
             | Frame::Stop { id, .. }
             | Frame::SetPaused { id, .. }
             | Frame::CaptureLogError { id, .. }
@@ -560,6 +578,7 @@ mod tests {
             last_phase: String::new(),
             supports_pause: true,
             conditional_queue_terminal: true,
+            raw_log_v1: false,
         };
         let line = hello.to_line().unwrap();
         assert!(!line.contains("masExecutor"), "新代理不得通告 MAS 能力：{line}");

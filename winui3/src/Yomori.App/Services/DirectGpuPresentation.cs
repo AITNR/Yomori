@@ -27,6 +27,7 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
     private Slot? _current;
     private int _next;
     private bool _disposed;
+    internal bool ReleaseSucceeded { get; private set; } = true;
     private readonly string? _diagnosticChannelId;
     public IntPtr Handle => _handle;
     public ID3D11Texture2D? CurrentTexture => _current?.Texture;
@@ -243,6 +244,7 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
             catch (Exception ex) {
                 if (FailureLog.HandledRouteTraceEnabled)
                     FailureLog.Write("catch-route.delegated.direct-gpu-presentatio.dispose.0ef6722d", handledRoute: true);
+                ReleaseSucceeded = false;
                 Report("release-texture", error: ex);
             }
         }
@@ -255,13 +257,18 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
         catch (Exception error) {
             if (FailureLog.HandledRouteTraceEnabled)
                 FailureLog.Write("catch-route.delegated.direct-gpu-presentatio.release.72d187dc", handledRoute: true);
+            ReleaseSucceeded = false;
             Report(stage, error: error);
         }
     }
 
     private void Close(IntPtr handle, string stage)
     {
-        if (handle != IntPtr.Zero && !CloseHandle(handle)) Report(stage, Marshal.GetLastPInvokeError());
+        if (handle != IntPtr.Zero && !CloseHandle(handle))
+        {
+            ReleaseSucceeded = false;
+            Report(stage, Marshal.GetLastPInvokeError());
+        }
     }
 
     [DllImport("dcomp.dll", ExactSpelling = true)]
