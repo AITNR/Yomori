@@ -5,18 +5,8 @@ namespace Yomori.Services;
 internal sealed record InputReport(string[] Statuses, int Dispatched, int Held, long Ticks, long? FirstUs, long ElapsedUs,
     int Reason, bool Attempted, bool Handoff = false)
 {
-    // Only a contiguous success prefix, at most one interrupted row and a skipped
-    // suffix are representable. The interrupted row never contributes to cost.
-    internal int MatchedPrefix(int[] costs)
-    {
-        if (costs.Length == 0 || costs.Length != Statuses.Length) return -1;
-        int completed = 0, sent = 0;
-        while (completed < costs.Length && Statuses[completed] == "succeeded") sent += costs[completed++];
-        if (sent != Dispatched) return -1;
-        if (completed == costs.Length) return Reason == 0 && !Attempted ? completed : -1;
-        return Held == 0 && Reason is >= 1 and <= 7 && Statuses[completed] == "interrupted" &&
-            Statuses.Skip(completed + 1).All(s => s == "skipped") ? completed : -1;
-    }
+    internal int MatchedPrefix(int[] costs) =>
+        Yomori.Domain.Skydive.ControlPolicy.MatchedPrefix(costs, Statuses, Dispatched, Held, Reason, Attempted);
 }
 
 // No authority comes from a model message. One anonymous owner token per authenticated connection.

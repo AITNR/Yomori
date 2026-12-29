@@ -275,7 +275,7 @@ python winui3/tools/patch_setup_manifest.py dist/Yomori-2.1.0-setup.exe --expect
 
 ```text
 winui3/
-├─ Yomori.sln                   # 只包含 Yomori.App
+├─ Yomori.sln                   # Yomori.App、Yomori.Core 和 Yomori.Watchdog
 ├─ docs/                            # 设计文档（内嵌 RDP / 多会话通道 / 菜单重构计划书）
 ├─ third_party/
 │  ├─ components.json               # 第三方组件清单（唯一数据源：界面与打包脚本共用）
@@ -287,6 +287,7 @@ winui3/
 ├─ src/Yomori.RdpNative/        # 原生 FreeRDP 封装（ycn_rdp.c / .h + CMakeLists.txt）
 │  └─ ycn_rdp.c                     #   多会话上限 YCN_MAX_SESSIONS = 8
 ├─ agent-rs/                   # Rust 会话代理，随包放在 agent-rust/
+├─ src/Yomori.Core/             # 派发推演、配置编辑结果和任务开关结果（net8.0）
 └─ src/Yomori.App/
    ├─ Yomori.App.csproj
    ├─ app.manifest                 # asInvoker + PerMonitorV2 + UTF-8
@@ -356,7 +357,16 @@ winui3/
       └─ ShutdownCountdownDialog.xaml(.cs)  # 关机倒计时
 ```
 
-代码量约 **19000 行**（76 个 `.cs` / `.xaml`，不含 obj 下的自动生成文件），全部在 `Yomori.App`。
+主控、RunnerMemoryChecks 和 Yomori.LogChecks 通过项目引用共享 [Yomori.Core](src/Yomori.Core/Yomori.Core.csproj)。会话、任务配置、保存与回滚由主控管理。
+
+CI 在判断能否复用适配验证结果之前，先检查扩展清单、模块依赖和打包样例。在仓库根目录可以用 Python 3.12 离线运行这些检查。
+
+```powershell
+python winui3/tests/test_extension_manifest.py
+python -m unittest discover -s winui3/tests -p "test_modular_*.py"
+python winui3/tests/test_modular_package.py
+```
+
 > 早期那个承载 COM ActiveX 的 WinForms 类库 `Yomori.RdpHost` 已随「改用 FreeRDP 内嵌」一并删除，不再出现在目录里。
 
 ---

@@ -182,6 +182,11 @@ public sealed class ConfigManager
 
     public void Save(AppConfig config, string? correlation = null) => SaveCore(config, correlation);
 
+    // Sanitize rewrites nested collections. Isolate it from live editing references until publish.
+    internal static AppConfig SnapshotForSave(AppConfig config) =>
+        JsonSerializer.Deserialize<AppConfig>(JsonSerializer.SerializeToUtf8Bytes(config, SerializeOptions), DeserializeOptions)
+        ?? throw new InvalidOperationException("无法创建配置保存副本。");
+
     private void SaveCore(AppConfig config, string? correlation, bool overwrite = true, byte[]? expected = null)
     {
         var attempt = Guid.NewGuid().ToString("N");

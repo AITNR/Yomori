@@ -84,12 +84,14 @@ internal sealed partial class WindowGpuCapture : IDisposable
         _slot = new DirectFrameSlot(t.Luid, info.Width, info.Height, t.User, "png", null, t.Channel);
     }
 
-    internal async Task CloseSourceAsync()
+    internal Task CloseSourceAsync() => CloseSourceAsync(Window, _binding);
+
+    private static async Task CloseSourceAsync(CodexWindow window, string binding)
     {
-        if (!Window.Controlled) return;
-        var t = Window.Target;
+        if (!window.Controlled) return;
+        var t = window.Target;
         if (!t.Server.IsCurrentGeneration(t.Generation)) return; // old worker owns teardown on disconnect
-        var response = await t.Server.CallMcpAsync(t.Generation, new McpCallFrame { Op = "sky_close_v1", Key = _binding },
+        var response = await t.Server.CallMcpAsync(t.Generation, new McpCallFrame { Op = "sky_close_v1", Key = binding },
             TimeSpan.FromSeconds(4), CancellationToken.None, () => t.Server.IsCurrentGeneration(t.Generation)).ConfigureAwait(false);
         if ((!response.Ok || response.DeliveryUncertain || response.Data != "closed") && t.Server.IsCurrentGeneration(t.Generation))
             throw new AgentSessionServer.CaptureUnconfirmedException();
@@ -155,6 +157,7 @@ internal sealed partial class WindowGpuCapture : IDisposable
         if (desktopControl && !window.Monitor) throw SkyReceipt.Invalid();
         if (!window.Monitor && !WindowActivation.Token(window.Reference)) throw new CodexFailure("需要重新选择窗口。");
         if (!await Limit.WaitAsync(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false)) throw new CodexFailure("显存取帧繁忙。");
+        string? pending = null;
         try
         {
             var t = window.Target;
@@ -191,14 +194,34 @@ internal sealed partial class WindowGpuCapture : IDisposable
                 SkyScope.Preview => "observe", SkyScope.Window => localConsole ? "sky-window-v2" : "sky-window-v1", SkyScope.SessionDesktop => desktopControl ? "sky-monitor-v3" : window.Monitor ? "sky-monitor-v1" : "sky-desktop-v1",
                 _ => throw SkyReceipt.Invalid()
             };
-            var info = await QueryAsync(t, new McpCallFrame { Op = "gpu_v2_info", Button = access, ProcessExe = window.Exe,
-                Text = window.Reference, Key = t.Luid.ToString(CultureInfo.InvariantCulture) }, ct).ConfigureAwait(false);
+            t.Verify();
+            var (info, _, _) = await t.Server.CaptureGpuAsync(new McpCallFrame { Op = "gpu_v2_info", Button = access,
+                ProcessExe = window.Exe, Text = window.Reference, Key = t.Luid.ToString(CultureInfo.InvariantCulture) },
+                t.Generation, ct, t.Epoch, validateReply: reply =>
+                {
+                    if (!window.Controlled) return;
+                    if (string.IsNullOrEmpty(reply.WindowBinding)) throw new AgentSessionServer.CaptureUnconfirmedException();
+                    pending = reply.WindowBinding;
+                }, drainObservation: true).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            t.Verify();
             FrameReplyValidation.CheckProbe(info, t.Luid, true, 0, 0);
-            return new(window, info) { DesktopControl = desktopControl, LocalConsole = localConsole };
+            var capture = new WindowGpuCapture(window, info) { DesktopControl = desktopControl, LocalConsole = localConsole };
+            pending = null; // The returned slot now owns the binding and the capacity permit.
+            return capture;
         }
         catch (Exception error)
         {
-            Limit.Release();
+            try
+            {
+                if (pending != null) await CloseSourceAsync(window, pending).ConfigureAwait(false);
+            }
+            catch (Exception cleanup)
+            {
+                FailureLog.Write("codex.window-slot-rollback", code: cleanup.HResult, localOnly: true);
+                throw new AgentSessionServer.CaptureUnconfirmedException();
+            }
+            finally { Limit.Release(); }
             if (!ct.IsCancellationRequested) FailureLog.Write("codex.window-slot-open", level: FailureLog.Level.Warning);
             if (window.Controlled && error is not (OperationCanceledException or AgentSessionServer.CaptureUnconfirmedException or CodexFailure { Issue: not null }))
                 throw SkyFramePolicy.Failure(CodexIssue.CaptureSource);

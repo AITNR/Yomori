@@ -175,26 +175,7 @@ public sealed partial class StatsPage
         TimelineAnalysisStatus.Visibility = status is null ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    private TaskLogArchiveReplay.Source[] TimelineArchiveSources()
-    {
-        var local = ExternalLogStore.LocalChannelTag;
-        var channels = VM.Config.Rdp.Channels;
-        string TaskChannel(TaskConfig task) => !VM.Config.Rdp.Enabled || string.IsNullOrEmpty(task.ChannelId)
-            ? local : ExternalLogStore.SanitizeTag(RdpChannelPaths.Slug(channels.FirstOrDefault(channel => channel.Id == task.ChannelId)?.User));
-        var scripts = VM.Config.Tasks.Where(task => !string.IsNullOrWhiteSpace(task.ScriptPath))
-            .ToLookup(TaskChannel, StringComparer.OrdinalIgnoreCase);
-        var sources = StatsSourcePlanner.Plan(VM.Config.Rdp, null).Where(source => source.Kind == StatsSourceKind.Bridge)
-            .Select(source => (Channel: ExternalLogStore.SanitizeTag(Path.GetFileName(source.TimelineBridgePath)),
-                Label: source.Label, Directory: source.TimelineBridgePath ?? source.Path))
-            .Prepend((Channel: local, Label: StatsSourcePlanner.LocalLabel, Directory: AppPaths.LogDir));
-        return sources.DistinctBy(source => source.Channel, StringComparer.OrdinalIgnoreCase)
-            .Select(source => new TaskLogArchiveReplay.Source(source.Channel, source.Label,
-                Path.Combine(source.Directory, AgentArtifactSink.ShotDirName), scripts[source.Channel]
-                    .GroupBy(task => task.DisplayName, StringComparer.OrdinalIgnoreCase)
-                    .Where(group => group.Select(task => task.ScriptPath).Distinct(StringComparer.OrdinalIgnoreCase).Count() == 1)
-                    .ToDictionary(group => group.Key, group => group.First().ScriptPath, StringComparer.OrdinalIgnoreCase)))
-            .ToArray();
-    }
+    private TaskLogArchiveReplay.Source[] TimelineArchiveSources() => VM.CaptureStatsTimelineArchiveSources();
 
     private static List<RuntimeStatsScreenshots.Shot> ReadTimelineShots(TaskLogArchiveReplay.Source source,
         IReadOnlyList<TaskLogArchiveReplay.Archive> archives)

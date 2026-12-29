@@ -8,12 +8,11 @@ public sealed partial class YomoriMcpServer
 {
     private static readonly Version DesktopSnapshotAgentVersion = new(3, 2, 11);
 
-    private async Task<McpReplyFrame> CaptureDesktopSnapshotAsync(string channelId, AgentSessionServer server, int[]? crop, int maxWidth, bool excludeCursor = false)
+    private async Task<McpReplyFrame> CaptureDesktopSnapshotAsync(CancellationToken lifetime, string channelId, AgentSessionServer server, int[]? crop, int maxWidth, bool excludeCursor = false)
     {
         if (!Version.TryParse(server.AgentVersion, out var version) || version < DesktopSnapshotAgentVersion)
             throw new InvalidOperationException("MCP_DESKTOP_SNAPSHOT_AGENT_UPGRADE_REQUIRED");
-        CancellationToken lifetime;
-        lock (_lifecycleGate) lifetime = _listenerCts?.Token ?? throw new InvalidOperationException("MCP 已关闭");
+        if (!SkyListenerCurrent(lifetime)) throw new InvalidOperationException("MCP 已关闭");
 
         // One short-lived, read-only snapshot counts toward the same system-wide
         // cap as GPU streams. CaptureGpuAsync also serializes operations per agent.

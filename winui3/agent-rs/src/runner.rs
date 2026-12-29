@@ -198,10 +198,13 @@ pub struct RunnerConfig {
     pub include_stats_runs: bool,
     pub stall_guards:Vec<crate::stall::Guard>,
     pub stall_generation:String,
+    pub raw_log_epoch: Option<u64>,
 }
 
 impl RunnerConfig {
     fn log_error_screenshot_enabled(&self) -> bool {
+        // enable_model_log_error_screenshot 仅保留协议兼容；它不再启用模型截图，
+        // 两种旧开关都只授权原始规则错误截图。
         self.enable_log_error_screenshot || self.enable_model_log_error_screenshot
     }
 }
@@ -564,6 +567,7 @@ pub struct Runner {
     status_cache: Arc<Mutex<Option<Frame>>>,
     dropped_log_frames: std::sync::atomic::AtomicUsize,
     log_drop_reasons: std::sync::atomic::AtomicUsize,
+    raw_worker: Option<crate::logtail::RawWorker>,
     snapshot_failures: Mutex<HashMap<proc::ProcessFailure, (u32, Instant)>>,
 }
 
@@ -577,6 +581,8 @@ impl Runner {
         shot_dir: PathBuf,
         status_cache: Arc<Mutex<Option<Frame>>>,
     ) -> Arc<Self> {
+        let raw_worker = config.raw_log_epoch.and_then(|epoch|
+            crate::logtail::RawWorker::spawn(Arc::clone(&tx), epoch, config.command_id.clone()));
         Arc::new(Self {
             config, stall:Default::default(), retained:Default::default(),blocked:Default::default(),
             tx,
@@ -590,6 +596,7 @@ impl Runner {
             status_cache,
             dropped_log_frames: std::sync::atomic::AtomicUsize::new(0),
             log_drop_reasons: std::sync::atomic::AtomicUsize::new(0),
+            raw_worker,
             snapshot_failures: Mutex::new(HashMap::new()),
         })
     }
@@ -660,7 +667,7 @@ impl Runner {
             recursive: task.external_log_recursive,
             keywords: task.external_log_keywords.clone(),
             track_capture_baseline: self.config.log_error_screenshot_enabled(),
-            detect_raw_errors: self.config.enable_log_error_screenshot && !self.config.enable_model_log_error_screenshot,
+            detect_raw_errors: self.config.log_error_screenshot_enabled(),
         };
 
         let token = self.tail_token.fetch_add(1, Ordering::Relaxed) + 1;
@@ -670,6 +677,7 @@ impl Runner {
         {
             let mut tails = self.lock_tails("agent_tail_start_lock", token)?;
             let mut tail = LogTail::new(config);
+            if let Some(worker) = &self.raw_worker { worker.start(token, tail.raw_source()); }
             for (failure, count) in tail.take_initial_failures() {
                 self.log_tail_failure(token, "baseline", failure, count, started.elapsed());
             }
@@ -704,10 +712,12 @@ impl Runner {
             Some(tails.remove(position))
         });
         let Some(mut entry) = entry else { return; };
+        // Fence raw ownership now; the existing display drain is not a raw watermark.
+        if let Some(worker) = &self.raw_worker { worker.stop(entry.token); }
         let mut unread = true;
         for _ in 0..64 {
             for line in entry.tail.drain() {
-                self.send_external_log_line(&entry.task, line, 0, String::new());
+                self.send_external_log_line(&entry.task, line, String::new());
             }
             unread = entry.tail.verify_drain();
             self.trace_tail_read(&mut entry);
@@ -762,7 +772,7 @@ impl Runner {
     }
 
     fn pump_logs(self: &Arc<Self>) -> bool {
-        let mut batch: Vec<(String, crate::logtail::Line, u64, String)> = Vec::new();
+        let mut batch: Vec<(String, crate::logtail::Line, String)> = Vec::new();
         let mut warnings: Vec<(String, String)> = Vec::new();
         let mut raw_errors = Vec::new();
         {
@@ -785,8 +795,9 @@ impl Runner {
                     if line.text.is_empty() {
                         continue;
                     }
-                    let capture_tail = if line.fresh && !line.raw_error && entry.screenshot_pid.is_some() { entry.token } else { 0 };
-                    batch.push((entry.task.clone(), line, capture_tail, raw_capture_id));
+                    // 模型结果不再发送截图信号；协议里的 capture_tail 固定为 0，
+                    // 原始规则错误只通过 raw_capture_id 触发截图。
+                    batch.push((entry.task.clone(), line, raw_capture_id));
                 }
                 self.trace_tail_read(entry);
 
@@ -820,19 +831,19 @@ impl Runner {
 
         for (task_name, message) in warnings {
             self.log(&format!("{message}（任务「{task_name}」）"));
-            self.send_log_frame(&task_name, &message, "warn", false, 0, String::new());
+            self.send_log_frame(&task_name, &message, "warn", false, String::new());
         }
 
-        for (task_name, line, capture_tail, raw_capture_id) in batch {
-            self.send_external_log_line(&task_name, line, capture_tail, raw_capture_id);
+        for (task_name, line, raw_capture_id) in batch {
+            self.send_external_log_line(&task_name, line, raw_capture_id);
         }
         true
     }
 
-    fn send_external_log_line(&self, task_name: &str, line: crate::logtail::Line, capture_tail: u64, raw_capture_id: String) {
+    fn send_external_log_line(&self, task_name: &str, line: crate::logtail::Line, raw_capture_id: String) {
         if line.text.is_empty() || !should_archive(line.level, archive_verbose()) { return; }
         // 主控用原始行做投影，收尾与实时抽水走同一归档规则。
-        self.send_log_frame(task_name, &line.text, line.level.as_str(), line.level == Level::Error, capture_tail, raw_capture_id);
+        self.send_log_frame(task_name, &line.text, line.level.as_str(), line.level == Level::Error, raw_capture_id);
     }
 
     pub fn request_log_error_shot(self: &Arc<Self>, id: &str, token: u64, name: String, capture_id: String) {
@@ -917,7 +928,7 @@ impl Runner {
     }
 
     /// 发一帧 `log`。序号在 `state` 上递增，跨轮不清（主控按 seq 去重 / 排序）。
-    fn send_log_frame(&self, task_name: &str, message: &str, level: &str, abnormal: bool, capture_tail: u64, raw_capture_id: String) {
+    fn send_log_frame(&self, task_name: &str, message: &str, level: &str, abnormal: bool, raw_capture_id: String) {
         let seq = {
             let mut state = match self.state.lock() {
                 Ok(guard) => guard,
@@ -940,7 +951,7 @@ impl Runner {
             is_abnormal: abnormal,
             compact: false,
             kind: String::new(),
-            capture_tail,
+            capture_tail: 0,
             raw_capture_id,
         }) {
             self.record_dropped_log(error.code());
@@ -1137,6 +1148,7 @@ impl Runner {
                 self.log.trace("agent_log_pump_panic", &self.config.command_id, 0, 1, 0);
             }
         }
+        if let Some(worker) = &self.raw_worker { worker.finish(); }
         let dropped = self.dropped_log_frames.load(Ordering::Relaxed);
         if dropped > 0 {
             self.log.trace("agent_log_loss_total", &self.config.command_id, 0, dropped as i64, 0);
@@ -1179,7 +1191,6 @@ impl Runner {
             let message = "没有启用的任务，执行结束。";
             self.log(message);
             self.raise_status("已完成");
-            self.append_event("finished", message, false);
             return self.finish(false, "没有可执行的任务");
         }
 

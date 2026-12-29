@@ -325,6 +325,20 @@ try
         try { await observing; throw new Exception("Revoked observation returned a frame"); }
         catch (OperationCanceledException) when (!deadline.IsCancellationRequested) { }
     }
+    using (var cancelSkyOpen = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token))
+    {
+        var bindings = new List<string?>();
+        var skyOpening = server.CaptureGpuAsync(new McpCallFrame { Op = "gpu_v2_info", Button = "sky-window-v1",
+            ProcessExe = processExe, Text = new string('a', 32), Key = "123" }, pinned, cancelSkyOpen.Token, epoch,
+            validateReply: reply => bindings.Add(reply.WindowBinding), drainObservation: true);
+        var skyProbe = legacy.Expect("gpu_v2_info");
+        cancelSkyOpen.Cancel();
+        Require(!skyOpening.IsCompleted, "Cancelled control probe must still drain the binding");
+        legacy.Reply(skyProbe, true, "123", binding: new string('c', 32));
+        try { await skyOpening; throw new Exception("Cancelled open published a slot"); }
+        catch (OperationCanceledException) when (!deadline.IsCancellationRequested) { }
+        Require(bindings.Count == 1 && bindings[0] == new string('c', 32), "Original binding must reach cleanup once");
+    }
     using (var cancelVideoProbe = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token))
     {
         int reservations = 0;
@@ -570,7 +584,10 @@ try
     int committedImages = 0;
     ValueTask CommitSample() { committedImages++; return ValueTask.CompletedTask; }
     await server.CommitObservation(pinned, epoch, CommitSample);
-    server.RevokeCaptures();
+    Require(!server.TryRevokeCaptures("wrong-generation", epoch) && server.CaptureEpoch(pinned) == epoch,
+        "Retired agent must not revoke the replacement");
+    Require(server.TryRevokeCaptures(pinned, epoch) && !server.TryRevokeCaptures(pinned, epoch) &&
+        server.CaptureEpoch(pinned) == epoch + 1, "One stop per captured agent epoch");
     try { await server.CommitObservation(pinned, epoch, CommitSample); throw new Exception("Stale image committed"); }
     catch (InvalidOperationException) { Require(committedImages == 1, "Revoked epoch reached the writer"); }
     await ExpectRejection(server.ReleaseWindowVideoAsync("wrong-generation", processExe, "observe-only", requireReceipt: true));
@@ -656,6 +673,12 @@ try
     Require(frame2.Ok && frame2.WindowBinding == "second-binding" && generation2 != generation1
         && server.IsCurrentGeneration(generation2), "The new connection must negotiate and use a new generation");
 
+    var replacementEpoch = server.CaptureEpoch(generation2!)!.Value;
+    Require(!server.TryRevokeCaptures(generation1!, replacementEpoch) && server.CaptureEpoch(generation2!) == replacementEpoch,
+        "A delayed stop cannot revoke a reconnected agent");
+    var staleRelease = await server.CallMcpAsync(generation1!, new McpCallFrame { Op = "release_all" },
+        TimeSpan.FromSeconds(2), deadline.Token, () => true);
+    Require(!staleRelease.Ok, "A retired release must never be sent to the replacement agent");
     int retired = 0;
     bool authorized = true;
     Task<McpReplyFrame> Activate(uint session = 73) => server.ActivateWindowAsync(generation2!,
@@ -1189,6 +1212,7 @@ namespace Yomori.Models
     public sealed class TaskConfig
     {
         public bool HasEnabledSubtasks => false;
+        public bool ExternalLogActive => false;
         public string? MasProfileJson { get; set; }
         public string ScriptPath { get; set; } = "";
         public bool UseArgs { get; set; }

@@ -11,7 +11,7 @@ namespace Yomori.Views;
 public sealed partial class RdpMultiViewPage
 {
     private bool _loggingOff;
-    private (string Id, MainViewModel.ConnectedSurfaceTarget Target)[] _logoffTargets = [];
+    private (string Id, ConnectedSurfaceTarget Target)[] _logoffTargets = [];
 
     private void RefreshLogoffButton(IReadOnlyList<string> ids)
     {
@@ -40,7 +40,7 @@ public sealed partial class RdpMultiViewPage
         }
     }
 
-    private async Task LogoffChannelsAsync(IReadOnlyList<(string Id, MainViewModel.ConnectedSurfaceTarget Target)> targets)
+    private async Task LogoffChannelsAsync(IReadOnlyList<(string Id, ConnectedSurfaceTarget Target)> targets)
     {
         if (_loggingOff || !_pageAlive) return;
         _loggingOff = true;
