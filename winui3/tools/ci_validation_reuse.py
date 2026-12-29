@@ -5,7 +5,6 @@ originating run, attempt, workflow, job, real test steps, and payload are verifi
 """
 import argparse
 import datetime as dt
-import fnmatch
 import hashlib
 import json
 import os
@@ -34,6 +33,7 @@ PROTOCOL = 1
 SEED_DAYS = 7
 MIB = 1 << 20
 PROJECT = Path("winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj")
+CORE = Path("winui3/src/Yomori.Core/Yomori.Core.csproj")
 RECORD = "validation-record.json"
 JOB = {"adaptations": "校验脚本适配"}
 HEAVY = {"adaptations": {"校验配置、客户端日志规则和图标"}}
@@ -72,11 +72,26 @@ def selected(path, kind, rules):
             or parts[-1].endswith((".props", ".targets", ".slnx")))
 
 
+def is_core_reference(path):
+    return bool(path) and path.replace("\\", "/") == Path(os.path.relpath(CORE, PROJECT.parent)).as_posix()
+
+
+def core_inputs(root, tracked):
+    # Only the self-contained SDK project using default source globs has been reviewed.
+    require(CORE.as_posix() in tracked, "missing core project")
+    core = ET.parse(root / CORE).getroot()
+    require(core.tag == "Project" and core.attrib == {"Sdk": "Microsoft.NET.Sdk"}
+            and len(core) == 1 and core[0].tag == "PropertyGroup" and not core[0].attrib
+            and all(n.tag in {"TargetFramework", "Nullable", "ImplicitUsings"} and not n.attrib and len(n) == 0
+                    for n in core[0]), "unreviewed core project inputs")
+    return {p for p in tracked if p.startswith(CORE.parent.as_posix() + "/")}
+
+
 def project_inputs(root, tracked):
     """Reject unknown item kinds/dynamic imports rather than guessing their file dependencies."""
     # Imported build logic can discover or generate arbitrary new inputs. Changes to the SDK
     # image and resolved packages are tracked; unreviewed repository imports disable reuse.
-    parents = set(PROJECT.parents)
+    parents = set(PROJECT.parents) | set(CORE.parents)
     for p in tracked:
         fp = Path(p)
         if fp.parent in parents and fp.name.lower() in {
@@ -96,7 +111,12 @@ def project_inputs(root, tracked):
     for node in tree.iter():
         if node.tag == "Project":
             require(node.get("Sdk") == "Microsoft.NET.Sdk", "unknown test project SDK")
-        if node.tag in {"Import", "ProjectReference", "Target", "UsingTask", "Sdk"}:
+        if node.tag == "ProjectReference":
+            require(set(node.attrib) == {"Include"} and len(node) == 0 and is_core_reference(node.get("Include")),
+                    "new project reference requires review")
+            refs.update(core_inputs(root, tracked))
+            continue
+        if node.tag in {"Import", "Target", "UsingTask", "Sdk"}:
             raise ValueError("new project input requires review")
         require(not any(a in node.attrib for a in ("Condition", "Exclude", "Update", "Remove")),
                 "dynamic MSBuild selection")
@@ -110,7 +130,11 @@ def project_inputs(root, tracked):
             require(not re.search(r"[:$@%!?]", pattern), "dynamic MSBuild item")
             pattern = os.path.normpath(str(PROJECT.parent / pattern.replace("\\", "/"))).replace("\\", "/")
             require(not pattern.startswith(("../", "/")), "out-of-tree project input")
-            matches = {p for p in tracked if fnmatch.fnmatchcase(p.lower(), pattern.lower())}
+            # In MSBuild **/ matches zero or more directories. A single * stays in its directory.
+            require("**" not in pattern.replace("**/", ""), "unsupported recursive MSBuild item")
+            glob = re.escape(pattern.lower()).replace(r"\*\*/", "(?:.*/)?").replace(r"\*", "[^/]*")
+            match = re.compile(glob).fullmatch
+            matches = {p for p in tracked if match(p.lower())}
             require(matches or "*" in pattern, "missing project input")
             refs.update(matches)
     return refs
@@ -139,6 +163,12 @@ def source_identity(kind, root=ROOT):
     return packed_hash([rules["schema"], result])
 
 
+def has_library_identity(library):
+    if library.get("type") == "project":
+        return is_core_reference(library.get("msbuildProject"))
+    return library.get("type") == "package" and bool(library.get("sha512"))
+
+
 def tool_identity(kind):
     require(kind in JOB, "unsupported validation kind")
     e = os.environ
@@ -152,7 +182,7 @@ def tool_identity(kind):
     # Resolve NuGet for THIS environment. A mutable transitive resolution cannot reuse older results.
     assets = read_json(ROOT / PROJECT.parent / "obj/project.assets.json")
     libs = assets["libraries"]
-    require(libs and all(v.get("type") == "package" and v.get("sha512") for v in libs.values()),
+    require(libs and all(has_library_identity(v) for v in libs.values()),
             "incomplete NuGet content identities")
     data.update(dotnet=command("dotnet", "--version"), runtimes=command("dotnet", "--list-runtimes"),
                 sdks=command("dotnet", "--list-sdks"), packages=libs, targets=assets["targets"])

@@ -640,6 +640,8 @@ jobs:
             if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "安装验证 $case 找不到 $exe" }
             if (Test-Path -LiteralPath $model) { throw "安装验证 $case 发现随包模型目录" }
             ./winui3/tools/stage_shared_rdp.ps1 -VerifyDir $app -Manifest 'winui3/src/Yomori.RdpNative/build/Release/shared-rdp-files.json'
+            Write-Host "安装验证 $case：核对核心程序集和依赖清单"
+            ./winui3/tools/verify_modular_artifacts.ps1 -SourceDir 'dist/app' -VerifyDir $app
           }
 
           if (Test-Path -LiteralPath $defaultExe) { throw '安装验证需要干净的默认目录' }
@@ -678,10 +680,11 @@ jobs:
           }
           if (Test-Path -LiteralPath $defaultExe) { throw '覆盖安装在默认目录产生了第二份程序' }
 
-      - name: 验证便携包内的 13 个共享 FreeRDP DLL
+      - name: 验证便携包内的 13 个共享 FreeRDP DLL、核心程序集和依赖清单
         shell: pwsh
         run: |
           ./winui3/tools/stage_shared_rdp.ps1 -VerifyZip 'dist/${{ steps.pack.outputs.zip_name }}' -Manifest 'winui3/src/Yomori.RdpNative/build/Release/shared-rdp-files.json'
+          ./winui3/tools/verify_modular_artifacts.ps1 -SourceDir 'dist/app' -VerifyZip 'dist/${{ steps.pack.outputs.zip_name }}'
 
       - name: 上传发布包
         uses: actions/upload-artifact@v4

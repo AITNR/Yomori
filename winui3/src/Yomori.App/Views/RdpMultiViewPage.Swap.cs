@@ -143,20 +143,14 @@ public sealed partial class RdpMultiViewPage
         if (drag.Frozen) UnfreezeHosts();
     }
 
-    private SurfacePageOrder CurrentPageOrder() => new(VM.Config.Window.SurfaceSlotOrder,
-        CurrentLayoutMode == WindowConfig.SurfaceLayoutMain ? VM.Config.Window.SurfaceMainChannel : null);
+    private SurfacePageOrder CurrentPageOrder() => VM.CaptureRdpSurfaceOrder(CurrentLayoutMode);
 
     private void SwapSlots(int from, int to)
     {
         if (!_pageAlive || _swap != null || (uint)from >= (uint)_slotCells.Count || (uint)to >= (uint)_slotCells.Count
             || !CanSwap(_slotCells[from]) || !CanSwap(_slotCells[to])) return;
         var visible = _slotCells.Select(cell => cell.ChannelId).ToArray();
-        var swap = CurrentPageOrder().Exchange(VM.SurfaceGridChannelIds, GridPageSize, _gridPage, visible, from, to);
-        if (swap is not { } result) return;
-
-        VM.Config.Window.SurfaceSlotOrder = result.Order;
-        if (result.NewMain != null) VM.Config.Window.SurfaceMainChannel = result.NewMain;
-        SaveSurfaceLayoutPreference("surface-layout.save-slot-order");
+        if (!VM.TrySwapRdpSurfaceSlots(CurrentLayoutMode, GridPageSize, _gridPage, visible, from, to)) return;
         _lastLayoutSignature = string.Empty;
         RelayoutWithFlip(announce: $"已与画面 {to + 1} 交换");
     }

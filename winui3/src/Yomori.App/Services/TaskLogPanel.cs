@@ -132,6 +132,11 @@ internal sealed class TaskLogPanel
             StackFrame.IsMatch(text) || Secret.IsMatch(text) || BareInput.IsMatch(text))
             return Task.FromResult(line.KeywordHit ? WithAnalysis(line, line.Text) : Create(line, archive, string.Empty, line.Kind));
 
+        // Adapter- and rule-owned failure/warning events are already final.
+        // Keep the safety filters above, but let neither derived rules nor the model rewrite them.
+        if (line.Kind is ExternalLogKind.TaskFail or ExternalLogKind.NodeFail or ExternalLogKind.Warn)
+            return Task.FromResult(WithAnalysis(line, line.Text));
+
         if (line.Kind == ExternalLogKind.TaskStart)
         {
             if (text.StartsWith("一条龙任务执行", StringComparison.Ordinal))
@@ -534,6 +539,11 @@ internal sealed class TaskLogQueue<T>
             if (output.ModelOnly) output = new ExternalLogLine { NodeText = output.ArchiveText, Raw = output.Raw,
                 Level = output.Level, SourceTime = output.SourceTime, CanCaptureError = output.CanCaptureError, ErrorCaptureId = output.ErrorCaptureId };
             output.DisplayOverride = item.Original.DisplayOverride;
+            if (final)
+            {
+                output.CanCaptureError = false;
+                output.ErrorCaptureId = string.Empty;
+            }
             emit(item.Value, output);
         }
         if (waiting > 0)

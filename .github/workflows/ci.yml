@@ -86,6 +86,14 @@ jobs:
           dotnet-version: '8.0.x'
       - name: 复用机制回归
         run: python winui3/tests/test_ci_validation_reuse.py
+      # 即使命中适配验证记录，也要检查本次检出的模块和清单。
+      - name: 扩展清单离线回归
+        run: python winui3/tests/test_extension_manifest.py
+      - name: 模块化离线回归
+        run: python -m unittest discover -s winui3/tests -p "test_modular_*.py"
+      # 打包检查使用独立的 main() 执行函数用例，unittest 不会收集这些函数。
+      - name: 核心程序集打包离线回归
+        run: python winui3/tests/test_modular_package.py
       - name: 解析当前适配测试依赖（失败则走正常验证）
         id: resolve
         if: env.REUSE_ALLOWED == 'true' && vars.DISABLE_VALIDATION_REUSE != 'true' && github.run_attempt == '1'

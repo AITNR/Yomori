@@ -22,7 +22,9 @@ public sealed partial class TasksPage
     private double _quickScroll;
 
     // 切换通道前总览也要退出，否则任务选择与旧页标题可能不一致。
-    internal bool HasScriptSettingsDraft => _settingsTask is not null;
+    internal bool HasScriptSettingsDraft => LibraryOwner is null && (_settingsTask is not null ||
+        _detailDirty || LegacyTasks.HasPendingDrafts || _editingSubtaskDraft is not null ||
+        _pendingTaskToggles.Count != 0 || _pendingScopeToggles.Count != 0);
 
     internal async Task<bool> SaveScriptSettingsDraftAsync()
     {
@@ -35,13 +37,13 @@ public sealed partial class TasksPage
     {
         if (TaskCompatibilityGuard.IsLegacyMasTask(task) || !task.IsScriptTask) return false;
         if (LibraryOwner is not null) return ReferenceEquals(EditorTask, task);
-        return VM.Tasks.Contains(task) && VM.ScopeTasks.Contains(task)
-            && ReferenceEquals(VM.SelectedTask, task) && task.ChannelId == _settingsChannel;
+        return LegacyTasks.Tasks.Contains(task) && LegacyTasks.ScopeTasks.Contains(task)
+            && ReferenceEquals(LegacyTasks.SelectedTask, task) && task.ChannelId == _settingsChannel;
     }
 
     private void OnOpenScriptSettings(object sender, RoutedEventArgs e)
     {
-        if (VM.SelectedTask is { IsScriptTask: true } task) OpenScriptSettings(task);
+        if (LegacyTasks.SelectedTask is { IsScriptTask: true } task) OpenScriptSettings(task);
     }
 
     // 手动添加和目录添加在任务创建并选中后也走这一入口。
@@ -52,10 +54,10 @@ public sealed partial class TasksPage
             LegacyTaskNotice.IsOpen = true;
             return;
         }
-        if (!_isPageLoaded || _changingSettings || !task.IsScriptTask || !VM.ScopeTasks.Contains(task)
-            || !ReferenceEquals(VM.SelectedTask, task) || !CommitPendingFormEdits()) return;
+        if (!_isPageLoaded || _changingSettings || !task.IsScriptTask || !LegacyTasks.ScopeTasks.Contains(task)
+            || !ReferenceEquals(LegacyTasks.SelectedTask, task) || !CommitPendingFormEdits()) return;
 
-        FlushTaskToggles();
+        if (!FlushTaskToggles() || !FlushScopeToggles()) return;
         if (_settingsTask is null) _quickScroll = DetailScrollViewer.VerticalOffset;
         _detailStoryboard?.Stop();
         DetailContent.Opacity = 1;
@@ -84,6 +86,7 @@ public sealed partial class TasksPage
 
     private void SyncSettingsHeader(TaskConfig task)
     {
+        SettingsTaskName.Text = task.DisplayName;
         SettingsContext.Text = $"普通脚本  ·  {VM.ScopeOwnerText}  ·  第 {task.ScopeOrder} 项";
         SettingsIcon.ProjectId = task.ScriptProjectId;
         SettingsIcon.TaskName = task.Name;
@@ -102,7 +105,7 @@ public sealed partial class TasksPage
         try
         {
             SettingsTaskPicker.Items.Clear();
-            foreach (var item in VM.ScopeTasks.Where(t => t.IsScriptTask && !TaskCompatibilityGuard.IsLegacyMasTask(t)))
+            foreach (var item in LegacyTasks.ScopeTasks.Where(t => t.IsScriptTask && !TaskCompatibilityGuard.IsLegacyMasTask(t)))
             {
                 var entry = new ComboBoxItem
                 {
@@ -141,9 +144,10 @@ public sealed partial class TasksPage
     private void OnSettingsTaskPickerDropDownClosed(object sender, object e)
     {
         if (!_settingsTaskPickerRefreshPending) return;
+        var generation = _loadGeneration;
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (!_isPageLoaded || _changingSettings || _settingsTask is not { } task ||
+            if (!IsCurrentPage(generation) || _changingSettings || _settingsTask is not { } task ||
                 !IsSettingsTarget(task)) return;
             RefreshSettingsTaskPicker(task);
         });
@@ -295,9 +299,10 @@ public sealed partial class TasksPage
 
     private void FocusSettings(Control control, double offset = 0)
     {
+        var generation = _loadGeneration;
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (!_isPageLoaded || control.Visibility != Visibility.Visible) return;
+            if (!IsCurrentPage(generation) || control.Visibility != Visibility.Visible) return;
             control.Focus(FocusState.Programmatic);
             DetailScrollViewer.ChangeView(null, offset, null, true);
         });
@@ -319,8 +324,9 @@ public sealed partial class TasksPage
     private async Task ReturnToOverviewAsync()
     {
         if (_settingsTask is not { } task) return;
+        var generation = _loadGeneration;
         var from = _settingsGroup;
-        if (!await FinishSettingsEditAsync() || !_isPageLoaded) return;
+        if (!await FinishSettingsEditAsync() || !IsCurrentPage(generation)) return;
         if (!IsSettingsTarget(task))
         {
             CloseSettingsView();
@@ -347,7 +353,7 @@ public sealed partial class TasksPage
         try
         {
             if (!CommitPendingFormEdits()) return Task.FromResult(false);
-            FlushTaskToggles();
+            if (!FlushTaskToggles() || !FlushScopeToggles()) return Task.FromResult(false);
             ClearSubtaskEditState();
             return Task.FromResult(true);
         }
@@ -356,7 +362,7 @@ public sealed partial class TasksPage
 
     internal async Task<bool> TryLeaveScriptSettingsAsync()
     {
-        if (_settingsTask is null) return true;
+        if (_settingsTask is null) return !HasScriptSettingsDraft || await FinishSettingsEditAsync();
         if (!await FinishSettingsEditAsync()) return false;
         if (!_isPageLoaded) return true;
         CloseSettingsView();
@@ -386,24 +392,25 @@ public sealed partial class TasksPage
             SettingsTaskPicker.SelectedItem is not ComboBoxItem { Tag: TaskConfig target }
             || ReferenceEquals(target, current)) return;
 
+        var generation = _loadGeneration;
         // 先处理旧任务的未保存内容，再切换实际选中项。
         if (!await FinishSettingsEditAsync())
         {
             SyncSettingsHeader(current);
             DispatcherQueue.TryEnqueue(() =>
             {
-                if (!_isPageLoaded || _changingSettings || !ReferenceEquals(_settingsTask, current)) return;
+                if (!IsCurrentPage(generation) || _changingSettings || !ReferenceEquals(_settingsTask, current)) return;
                 SelectSettingsTaskPickerItem(current);
             });
             return;
         }
-        if (!_isPageLoaded) return;
-        if (!IsSettingsTarget(current) || !VM.ScopeTasks.Contains(target) || !target.IsScriptTask ||
+        if (!IsCurrentPage(generation)) return;
+        if (!IsSettingsTarget(current) || !LegacyTasks.ScopeTasks.Contains(target) || !target.IsScriptTask ||
             target.ChannelId != _settingsChannel)
         {
             DispatcherQueue.TryEnqueue(() =>
             {
-                if (!_isPageLoaded || _changingSettings || !ReferenceEquals(_settingsTask, current)) return;
+                if (!IsCurrentPage(generation) || _changingSettings || !ReferenceEquals(_settingsTask, current)) return;
                 CloseSettingsView();
                 ShowToggleNotice("通道任务已变更，请重新选择脚本。", "知道了", null);
             });
@@ -412,7 +419,7 @@ public sealed partial class TasksPage
         _settingsGroup = null;
         _quickScroll = 0;
         _settingsTask = target;
-        VM.SelectedTask = target;
+        LegacyTasks.SelectedTask = target;
         SyncSettingsHeader(target);
         FocusSettings(LaunchCard);
     }

@@ -179,7 +179,7 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 
 `command.tasks[]` 元素为现有 `TaskConfig` 模型，共 40 个键，全部为 snake_case。完整键名见 `tests/fixtures/agent/command-minimal.ndjson`。任务类型由 `task_kind` 决定（`script` / `wait` / `finish`）。
 
-`enableLogErrorScreenshot` 授权代理按原始日志错误触发截图，命中的日志可附带 `rawCaptureId`。Rust 代理 3.2.8 起支持 `enableModelLogErrorScreenshot`。这个字段设为 `true` 时，只有主控可以请求报错截图，代理在本轮新增且关联活动任务进程的日志上附带 `captureTail`，包括原始级别为错误的行。主控分析确认任务错误后，以原指令 ID、任务名和 `tailToken` 请求截图。代理核对任务仍在执行，沿用截图限频，并以 `shot` 帧回传 `stage: "log_error"` 和对应 `captureId`。缺少 `enableModelLogErrorScreenshot` 的指令按原协议处理。
+`enableLogErrorScreenshot` 授权代理只按原始日志错误规则截图，命中的日志可附带 `rawCaptureId`。`enableModelLogErrorScreenshot` 仅为兼容既有协议字段保留，不再授权模型触发或决定截图。新版 Rust 代理将这两个字段任一为 `true` 视为原始规则截图授权：仅在本轮新增、关联活动任务进程且命中原始规则的日志上生成 `rawCaptureId`，沿用截图限频并直接抓图；`captureTail` 固定为 `0`。为兼容仍发送 `captureTail` 的旧代理，主控收到 `log` 后也只在原始消息命中规则时发送 `capture_log_error`，代理核对任务仍在执行后以 `shot` 帧回传 `stage: "log_error"` 和对应 `captureId`。主控遇到不支持模型截图协议（Rust 3.2.8 之前或非会话代理）的通道时，回退为下发 `enableLogErrorScreenshot` 的原始规则截图；低于 3.2.1 的代理不启用日志报错截图。模型只用于日志摘要、异常点和详情展示，不参与截图授权、请求或判定，也不改变任务状态或通知。
 
 `status.events[]` 元素字段：`seq`、`kind`、`time`、`taskName`、`message`、`index`、`total`、`elapsedSeconds`、`isAbnormal`。`kind` 取值包含 `task_started`、`task_done`、`finished`、`ext_log`。
 
@@ -475,3 +475,34 @@ YomoriAgent_<账户名>_<通道 id>
 {"type":"task_stall_reply","id":"command","requestId":"0123456789abcdef0123456789abcdef","index":2,"attemptId":"opaque","result":"pending"}
 ```
 `pending` 不是退出确认；代理执行线程在自然完成/停止等检查之后独立核验并裁决。写出后回执丢失仅查询、不盲重发；最终结果只取该序号的 `task_done`。只提醒的旧主控/旧代理继续使用原有协议。
+
+
+## 原始外部日志归档扩展 rawLogV1（独立于展示 log）
+
+该功能只适用于已启用外部实时日志且已配置日志路径的任务。现有 `log` 帧、状态、通知、截图及模型分析链路原样保留。原字节帧只能进入本机 external_logs 原始归档队列，禁止进入展示投影、错误识别、模型输入、MCP 或远程排障上传。原始文件保留条件与外部日志目录相同；它可能包含脚本写入的敏感信息。
+
+握手 hello 可选布尔字段 `rawLogV1`。新主控只在对端已认证、声明支持并为启用外部日志的命令写入 `command.rawLogV1=true` 后接收此扩展。旧主控不发该字段，所以新代理不发送扩展帧。新主控遇到旧代理在原字节归档写入 `unavailable_old_agent`，决不把既有展示行补作原文。重连不会续接原字节归档：旧命令的发送端被固定在原连接 epoch，主控按真实连接代次和命令归档，断线默认不完整。
+
+`raw_log_v1` 独立 NDJSON 帧：
+
+| 字段 | 含义 |
+|---|---|
+| id | 原 command.id |
+| tail / seq | 本命令中的采集令牌、每 tail 从 1 开始连续递增；缺帧、重复、乱序不可标完整 |
+| kind | tail_begin、file_begin、data、file_end、tail_end；另有 command_end（tail/seq/file/offset 均为 0） |
+| file | 捕获内独立数字文件代号，轮转/截断后新代号，不取远端路径作为本机文件名 |
+| offset | 原文件绝对字节偏移；file_begin 是 baseline，data 按字节推进，file_end 为最终偏移 |
+| name | file_begin 的文件名提示（最多 256 UTF-16 码元）；仅供识别，不作路径 |
+| data | data 帧标准 Base64，解码后至多 16KiB；其余帧为空 |
+| complete | file_end / tail_end 对所属观察范围的完成声明；command_end 上为本命令未观测到原始发送失败；其他帧 false |
+
+采集原字节保持 BOM、NUL、CR、CRLF、非 UTF-8、长行等原样，不通过逐行解码及筛选。follow-tail 只保存启动 baseline 之后的字节；没有配置跟尾时才自零读取现有匹配文件。文件句柄身份用 Windows volume+file-index 去重；轮转时保留旧句柄进行有界排空，已观察的缺失、短读、截断、重写和超限皆不能标作完整；未观察到的瞬时创建删除、采集启动前字节以及文件系统无法提供的历史不是可证范围。每次读取至多 64KiB、最多 32 打开文件/500 代、16MiB 原始字节/采集。停止后的原字节捕获不再读取。代理同一连接最多 64 个尚未写出的原始帧，主控每次归档有界队列最多 64 帧；达到限额停止扩展采集或标不完整，绝不等待原字节归档而改变任务成败。
+
+归档格式 `external_logs/<channel>/raw-v1-<guid>.rawlog`，每行 JSON，版本头、原始数据块、独立 per-tail 收尾、可选 command 末尾。接收端重新检查序号、绝对偏移、合法 Base64 和限额。仅归档头/无完整尾标、`archive_partial`、非 capture_ended 结尾或任一 tail 未完成均非完整；`allObservedRangesComplete` 仅证明当前实际观察范围的首尾与连续性，不声明所有计划任务均启动。归档没有模型读取路由。与外部日志设置共用本机目录的访问权限和占用/清理入口，原字节保留份数与每日展示日志分组计数；32MiB/归档、512MiB/根（为活动归档预留）和 2048 份上限；活动文件原句柄独占写入，清理不得移走活动文件。
+
+
+### 生命周期补充
+
+原字节读源、观察范围封存以及归档落盘均由独立的有界采集/归档 worker 执行。Rust 和本机路径分别限制同时最多 8 个采集 worker；启动只转交既有展示读取器已建立的文件位置、创建时间及锚点，不把迟到的文件末尾当作原 baseline。不能证明该 baseline 时标记不完整。任务停止仅同步置停止标志并发消息，不等待原字节 I/O 或磁盘写入。原字节 worker 不在 stop 后做迟到的 64 轮排空：下一任务可能已写入同一文件，不能把迟到字节归旧任务。因为真实任务路径没有可证明的停止水位，只封存停止前已完成的读取，跨停止完成的读取不提交 offset；正常停止的 tail 标记为部分观察范围，不宣称完整任务全窗口。终态、显式结束分析或本机取消之后给原 pump 5 秒接收尾标宽限；原 pump 已正常收尾则不变；宽限耗尽按不完整关闭，不查询新会话或新的命令。真实命令发送失败及拒收 ACK 关闭相应 pump。存储/序号/限额失败立即退役 pump 并释放其文件配额。
+
+原归档保留文件名 `raw-v1-<32位十六进制GUID>.rawlog` 在本机与代理的原显示及原字节文件发现中均专门排除；直接指向该保留名（含文件链接指向它）的配置不作为脚本日志源，不能造成自馈或将 Base64 存档送入既有模型投影。普通文件名的日志不因该扩展被排除。单次系统文件 I/O 可能因故障设备或网络路径阻塞而无法立即取消，但与真实任务关键路径隔离；worker 上限和独立接收退役限制其资源影响。旧显示读取路径的既有磁盘延迟不在此次原字节改动的保证范围内。

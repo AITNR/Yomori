@@ -69,7 +69,7 @@ public sealed partial class MainWindow
                 ReportHeaderStart(executionScope, "草稿尚未保存，未启动。请先处理页面上的提示。");
                 return;
             }
-            var doc = VM.CalendarPlans.Read();
+            var doc = VM.ReadCalendar();
             bool StillCurrent() => SameContext() &&
                 (legacy is not null ? legacy.HeaderDraftSaved :
                     workspace is not null ? workspace.HeaderDraftSaved : !TryGetScriptSettingsDraftTasksPage(out _)) &&

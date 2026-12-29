@@ -335,7 +335,7 @@ public sealed partial class TaskWorkspacePage
         }
         if (!Yes(await DialogHelper.ShowMessageAsync(active ? "启用日历模式？" : "切回旧版启动方式？",
             active ? "首页和托盘的开始按钮将打开今日安排。程序启动后不再自动运行旧队列，已保存的定时时段会在主控运行时触发。"
-                : $"停止后续定时触发，保留日历安排。旧版启动后自动运行设置为{(VM.Config.AutoStartTasks ? "开启" : "关闭")}。",
+                : $"停止后续定时触发，保留日历安排。旧版启动后自动运行设置为{(VM.SettingsSnapshot.AutoStartTasks ? "开启" : "关闭")}。",
             "取消", "确认切换"))) return;
         _calendar.SetMode(active);
         VM.RefreshCalendarClock();
@@ -409,7 +409,7 @@ public sealed partial class TaskWorkspacePage
         if (!_calendar.IsDirty) return true;
         var panel = Stack();
         var doc = _calendar.Document;
-        var saved = VM.CalendarPlans.Read();
+        var saved = VM.ReadCalendar();
         var todayKey = DailyCalendar.Key(Today);
         var ran = saved.Runs.Where(x => x.Day == todayKey).ToArray();
         panel.Children.Add(new TextBlock
@@ -452,7 +452,7 @@ public sealed partial class TaskWorkspacePage
             return;
         }
         var revision = _calendar.Document.Revision;
-        var current = VM.CalendarPlans.Read();
+        var current = VM.ReadCalendar();
         if (current.Revision != revision)
         {
             _calendar.Reload();

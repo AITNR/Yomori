@@ -134,7 +134,9 @@
                                         <yc:HelpTip ShowOnHover="True" Title="启动后自动运行" Body="启用日历模式时暂停此设置，保留原有选择。切回旧版启动方式后重新生效。" />
                                     </StackPanel>
                                     <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
-                                                  x:Name="LegacyAutoStartSwitch" IsEnabled="{x:Bind LegacyAutoStartAvailable}" IsOn="{x:Bind VM.Config.AutoStartTasks, Mode=TwoWay}" />
+                                                  x:Name="LegacyAutoStartSwitch" IsEnabled="{x:Bind LegacyAutoStartAvailable}"
+                                                  Tag="AutoStartTasks"
+                                                  Toggled="OnGeneralBooleanSettingToggled" />
                                 </Grid>
                                 <Border Style="{StaticResource YomoriRowDividerStyle}" />
 
@@ -144,8 +146,8 @@
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Grid.Column="0" Text="开机自启动" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                    <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
-                                                  IsOn="{x:Bind VM.Config.WindowsStartup, Mode=TwoWay}" />
+                                    <ToggleSwitch x:Name="WindowsStartupSwitch" Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
+                                                  Toggled="OnWindowsStartupToggled" />
                                 </Grid>
                                 <Border Style="{StaticResource YomoriRowDividerStyle}" />
 
@@ -161,8 +163,9 @@
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
                                         <TextBox x:Name="ShutdownDelayBox" AutomationProperties.Name="自动关机倒计时（秒）" Width="104" InputScope="Number" TextAlignment="Center" />
                                         <TextBlock Text="秒" VerticalAlignment="Center" />
-                                        <ToggleSwitch OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
-                                                      IsOn="{x:Bind VM.Config.ShutdownAfterDone, Mode=TwoWay}" />
+                                        <ToggleSwitch x:Name="ShutdownAfterDoneSwitch" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
+                                                      Tag="ShutdownAfterDone"
+                                                      Toggled="OnGeneralBooleanSettingToggled" />
                                     </StackPanel>
                                 </Grid>
                                 <Border Style="{StaticResource YomoriRowDividerStyle}" />
@@ -173,8 +176,9 @@
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Grid.Column="0" Text="完成后退出程序" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                    <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
-                                                  IsOn="{x:Bind VM.Config.AutoExitAfterDone, Mode=TwoWay}" />
+                                    <ToggleSwitch x:Name="AutoExitAfterDoneSwitch" Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
+                                                  Tag="AutoExitAfterDone"
+                                                  Toggled="OnGeneralBooleanSettingToggled" />
                                 </Grid>
                                 <Border Style="{StaticResource YomoriRowDividerStyle}" />
 
@@ -187,8 +191,9 @@
                                         <TextBlock Text="任务超时保存截图" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
                                         <yc:HelpTip ShowOnHover="True" Title="超时现场留存" Body="当脚本超出最大运行时间被强行终止前后，自动保存桌面截图以便复盘卡死位置。" />
                                     </StackPanel>
-                                    <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
-                                                  IsOn="{x:Bind VM.Config.EnableTimeoutScreenshot, Mode=TwoWay}" />
+                                    <ToggleSwitch x:Name="EnableTimeoutScreenshotSwitch" Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
+                                                  Tag="EnableTimeoutScreenshot"
+                                                  Toggled="OnGeneralBooleanSettingToggled" />
                                 </Grid>
                                 <Border Style="{StaticResource YomoriRowDividerStyle}" />
 
@@ -199,10 +204,11 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="日志报错时截图" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip ShowOnHover="True" Title="日志报错时截图" Body="按任务启动时选定的异常识别规则截图。开启模型辅助识别后，由模型确认实时异常时触发。同一组连续报错只拍一次。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="日志报错时截图" Body="只按原始日志错误规则触发截图。模型辅助识别仅用于日志整理和异常展示，不决定是否截图。同一组连续报错只拍一次。" />
                                     </StackPanel>
-                                    <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
-                                                  IsOn="{x:Bind VM.Config.EnableLogErrorScreenshot, Mode=TwoWay}" />
+                                    <ToggleSwitch x:Name="EnableLogErrorScreenshotSwitch" Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
+                                                  Tag="EnableLogErrorScreenshot"
+                                                  Toggled="OnGeneralBooleanSettingToggled" />
                                 </Grid>
                                 <Border Style="{StaticResource YomoriRowDividerStyle}" />
 
@@ -215,9 +221,10 @@
                                         <TextBlock Text="连接后自动回收多余内存" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
                                         <yc:HelpTip ShowOnHover="True" Title="工作集内存整理" Body="连接成功后 18 秒整理一次应用的常驻物理内存，不中断任务，也不清空显存。" />
                                     </StackPanel>
-                                    <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
+                                    <ToggleSwitch x:Name="TrimWorkingSetOnIdleSwitch" Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
                                                   AutomationProperties.Name="连接后自动回收多余内存"
-                                                  IsOn="{x:Bind VM.Config.TrimWorkingSetOnIdle, Mode=TwoWay}" />
+                                                  Tag="TrimWorkingSetOnIdle"
+                                                  Toggled="OnGeneralBooleanSettingToggled" />
                                 </Grid>
                                 <Border Style="{StaticResource YomoriRowDividerStyle}" />
 
@@ -389,7 +396,7 @@
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Grid.Column="0" Text="播放远端声音" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
                                     <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
-                                                  IsOn="{x:Bind VM.RdpSettings.AudioEnabled, Mode=TwoWay}" />
+                                                  x:Name="RdpAudioEnabledSwitch" Tag="AudioEnabled" Toggled="OnGeneralBooleanSettingToggled" />
                                 </Grid>
                                 <Border Style="{StaticResource YomoriRowDividerStyle}" />
 
@@ -427,7 +434,7 @@
                                     </StackPanel>
                                     <ComboBox x:Name="DecodeBackendCombo" Grid.Column="1" Width="200"
                                               DisplayMemberPath="Value" SelectedValuePath="Key"
-                                              SelectedValue="{x:Bind VM.RdpSettings.DecodeBackend, Mode=TwoWay}" />
+                                              SelectionChanged="OnRdpBackendSelectionChanged" />
                                 </Grid>
                                 <Border Style="{StaticResource YomoriRowDividerStyle}" />
 
@@ -442,7 +449,7 @@
                                     </StackPanel>
                                     <ComboBox x:Name="RenderBackendCombo" Grid.Column="1" Width="200"
                                               DisplayMemberPath="Value" SelectedValuePath="Key"
-                                              SelectedValue="{x:Bind VM.RdpSettings.RenderBackend, Mode=TwoWay}" />
+                                              SelectionChanged="OnRdpBackendSelectionChanged" />
                                 </Grid>
                                 <Border Style="{StaticResource YomoriRowDividerStyle}" />
 
@@ -456,7 +463,7 @@
                                         <yc:HelpTip ShowOnHover="True" Title="H.264 图形管线" Body="H.264 视频流必需管线，建议保持开启；重连后生效。" />
                                     </StackPanel>
                                     <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
-                                                  IsOn="{x:Bind VM.RdpSettings.GfxEnabled, Mode=TwoWay}" />
+                                                  x:Name="RdpGfxEnabledSwitch" Tag="GfxEnabled" Toggled="OnGeneralBooleanSettingToggled" />
                                 </Grid>
                                 <Border Style="{StaticResource YomoriRowDividerStyle}" />
 
@@ -471,7 +478,6 @@
                                     </StackPanel>
                                     <ToggleSwitch x:Name="Avc444LowChromaSwitch" Grid.Column="1"
                                                   OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
-                                                  IsOn="{x:Bind VM.RdpSettings.LowChromaAvc444, Mode=OneWay}"
                                                   Toggled="OnAvc444LowChromaToggled" />
                                 </Grid>
                             </StackPanel>
@@ -493,7 +499,6 @@
                                     </StackPanel>
                                     <ToggleSwitch x:Name="AutoReturnSwitch" Grid.Column="1"
                                                   OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
-                                                  IsOn="{x:Bind VM.RdpSettings.AutoReturnToControllerSession, Mode=OneWay}"
                                                   Toggled="OnAutoReturnToggled" />
                                 </Grid>
                                 <Border Style="{StaticResource YomoriRowDividerStyle}" />
@@ -509,7 +514,6 @@
                                     </StackPanel>
                                     <ToggleSwitch x:Name="UuFixSwitch" Grid.Column="1"
                                                   OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
-                                                  IsOn="{x:Bind VM.RdpSettings.UuSessionFixEnabled, Mode=OneWay}"
                                                   Toggled="OnUuFixToggled" />
                                 </Grid>
                                 <TextBlock x:Name="UuFixStatusText" Margin="18,0,18,6" FontSize="12"
@@ -528,7 +532,6 @@
                                     </StackPanel>
                                     <ToggleSwitch x:Name="ChannelPasswordPolicySwitch" Grid.Column="1"
                                                   OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
-                                                  IsOn="{x:Bind VM.RdpSettings.ChannelPasswordNeverExpires, Mode=OneWay}"
                                                   Toggled="OnChannelPasswordPolicyToggled" />
                                 </Grid>
                             </StackPanel>
@@ -548,7 +551,7 @@
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="单个任务完成通知" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
                                 <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
-                                              IsOn="{x:Bind VM.RdpSettings.NotifyOnTaskDone, Mode=TwoWay}" />
+                                              x:Name="NotifyOnTaskDoneSwitch" Tag="NotifyOnTaskDone" Toggled="OnGeneralBooleanSettingToggled" />
                             </Grid>
                             <Border Style="{StaticResource YomoriRowDividerStyle}" />
 
@@ -556,7 +559,7 @@
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="单条通道完成通知" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
                                 <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
-                                              IsOn="{x:Bind VM.RdpSettings.NotifyOnChannelDone, Mode=TwoWay}" />
+                                              x:Name="NotifyOnChannelDoneSwitch" Tag="NotifyOnChannelDone" Toggled="OnGeneralBooleanSettingToggled" />
                             </Grid>
                             <Border Style="{StaticResource YomoriRowDividerStyle}" />
 
@@ -564,7 +567,7 @@
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="全部队列汇总通知" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
                                 <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
-                                              IsOn="{x:Bind VM.RdpSettings.NotifyOnAllDone, Mode=TwoWay}" />
+                                              x:Name="NotifyOnAllDoneSwitch" Tag="NotifyOnAllDone" Toggled="OnGeneralBooleanSettingToggled" />
                             </Grid>
                             <Border Style="{StaticResource YomoriRowDividerStyle}" />
 
@@ -572,7 +575,7 @@
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="本机任务完成通知" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
                                 <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
-                                              IsOn="{x:Bind VM.RdpSettings.NotifyLocalTaskDone, Mode=TwoWay}" />
+                                              x:Name="NotifyLocalTaskDoneSwitch" Tag="NotifyLocalTaskDone" Toggled="OnGeneralBooleanSettingToggled" />
                             </Grid>
                         </StackPanel>
                     </Border>
@@ -627,6 +630,47 @@
 
                                 <TextBlock Text="{x:Bind VM.ChannelAgentActionText, Mode=OneWay}"
                                            TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <StackPanel Spacing="6">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <TextBlock Text="数据型扩展预检" Style="{StaticResource YomoriSectionEyebrowStyle}" />
+                            <yc:HelpTip ShowOnHover="True" Title="数据型扩展预检"
+                                        Body="只读扫描所选目录中的扩展包，仅展示清单、能力与资源元数据，不改变设置。" />
+                        </StackPanel>
+
+                        <Border x:Name="ExtensionPreflightCard" Style="{StaticResource YomoriCardStyle}">
+                            <StackPanel Spacing="12">
+                                <Grid ColumnSpacing="10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center">
+                                        <TextBlock Text="只读扫描所选目录中的扩展包，仅展示检查结果。"
+                                                   Style="{StaticResource YomoriBodyStyle}" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="ExtensionPreflightRootText" Text="尚未选择扩展目录"
+                                                   Style="{StaticResource YomoriCaptionStyle}" TextWrapping="Wrap"
+                                                   IsTextSelectionEnabled="True" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                        <ProgressRing x:Name="ExtensionPreflightProgress" Width="16" Height="16"
+                                                      IsActive="False" Visibility="Collapsed" />
+                                        <Button x:Name="ExtensionPickFolderButton" Content="选择目录"
+                                                Click="OnPickExtensionDirectory" />
+                                        <Button x:Name="ExtensionRescanButton" Content="重新扫描"
+                                                Click="OnRescanExtensionPreflight" />
+                                    </StackPanel>
+                                </Grid>
+
+                                <InfoBar x:Name="ExtensionPreflightBar"
+                                         IsOpen="True" IsClosable="False" CornerRadius="10"
+                                         Severity="Informational" Title="扩展预检"
+                                         Message="请选择包含数据型扩展包的目录进行只读检查。" />
+
+                                <StackPanel x:Name="ExtensionPreflightList" Spacing="8" />
                             </StackPanel>
                         </Border>
                     </StackPanel>
@@ -897,7 +941,7 @@
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                     <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="模型辅助识别异常" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip ShowOnHover="True" Title="模型辅助识别异常" Body="在耗时统计中标出模型确认的异常。同时开启「日志报错时截图」后，从下一轮任务起，模型确认异常后才会截图。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="模型辅助识别异常" Body="在耗时统计中展示模型整理的异常点与日志详情。模型不触发或决定「日志报错时截图」；是否截图只由原始日志错误规则决定。" />
                                     </StackPanel>
                                     <ToggleSwitch x:Name="TaskLogModelErrorToggle" Grid.Column="1" AutomationProperties.Name="模型辅助识别异常"
                                                   OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center" IsEnabled="False"
@@ -912,13 +956,12 @@
                                             <TextBlock Text="上报使用统计和原始脚本日志" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
                                             <yc:HelpTip ShowOnHover="True" Title="上报内容" Body="每天首次启动时上报，两类数据通过安装标识关联，可随时关闭。&#xA;使用统计：Windows 和 Yomori 版本、CPU、内存、物理显卡、屏幕、系统盘容量、使用时长、页面访问和远程桌面连接次数，以及崩溃和失败操作统计。&#xA;原始日志：发送已添加脚本前一天匹配到的原始日志文件。" />
                                         </StackPanel>
-                                        <TextBlock Text="{x:Bind VM.Config.TelemetryScriptLogStatus, Mode=OneWay}"
+                                        <TextBlock x:Name="TelemetryStatusText"
                                                    FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                        <ToggleSwitch AutomationProperties.Name="上报使用统计和原始脚本日志"
+                                        <ToggleSwitch x:Name="TelemetryUploadSwitch" AutomationProperties.Name="上报使用统计和原始脚本日志"
                                                       OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
-                                                      IsOn="{x:Bind VM.Config.TelemetryUploadEnabled, Mode=OneWay}"
                                                       Toggled="OnTelemetryUploadToggled" />
                                     </StackPanel>
                                 </Grid>
@@ -934,7 +977,7 @@
                                         <TextBox x:Name="ExternalLogKeepBox" AutomationProperties.Name="外部日志保留份数" Width="96" InputScope="Number" TextAlignment="Center" />
                                         <TextBlock Text="份" VerticalAlignment="Center" />
                                         <Button Content="占用" Click="OnExternalLogUsage" />
-                                        <Button Content="清理" Click="OnExternalLogPrune" />
+                                        <Button x:Name="ExternalLogPruneButton" Content="清理" Click="OnExternalLogPrune" />
                                         <Button Content="目录" Click="OnOpenExternalLogFolder" />
                                     </StackPanel>
                                 </Grid>
@@ -979,7 +1022,6 @@
                                     <yc:HelpTip ShowOnHover="True" Title="底层日志开关" Body="开启后在日志页显示 [embed]、[memory] 诊断行；关闭仅隐藏界面行，磁盘文件始终完整保留。" />
                                 </StackPanel>
                                 <ToggleSwitch x:Name="DeveloperModeSwitch" Grid.Column="1" OnContent="" OffContent="" MinWidth="0"
-                                              IsOn="{x:Bind VM.Config.DeveloperMode, Mode=OneWay}"
                                               Toggled="OnDeveloperModeToggled" />
                             </Grid>
                             <Border Style="{StaticResource YomoriRowDividerStyle}" />
@@ -990,9 +1032,8 @@
                                     <TextBlock Text="显示内嵌 RDP 帧率" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
                                     <yc:HelpTip ShowOnHover="True" Title="显示内嵌 RDP 帧率" Body="在内嵌画面左上角显示每秒呈现的新帧数。支持 FreeRDP、显存直传和 mstscax 纹理画面。" />
                                 </StackPanel>
-                                <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
+                                <ToggleSwitch x:Name="EmbeddedFpsSwitch" Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
                                               AutomationProperties.Name="显示内嵌 RDP 帧率"
-                                              IsOn="{x:Bind VM.Config.ShowEmbeddedRdpFps, Mode=OneWay}"
                                               Toggled="OnShowEmbeddedRdpFpsToggled" />
                             </Grid>
                             <Border Style="{StaticResource YomoriRowDividerStyle}" />

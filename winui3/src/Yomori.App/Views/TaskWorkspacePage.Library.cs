@@ -462,11 +462,11 @@ public sealed partial class TaskWorkspacePage
         if (!await LeaveLibraryAsync()) return;
         var include = new ToggleSwitch { Header = "同时将旧队列转为手动安排", IsOn = false };
         if (!Yes(await Ask("导入旧任务与日历", Stack(include, Label("关闭时只导入任务定义与旧日历。", 12, true)), "预览"))) return;
-        var current = VM.CalendarPlans.Read();
+        var current = VM.ReadCalendar();
         var preview = VM.PreviewCalendarImport(current, include.IsOn);
         if (!Yes(await Ask("确认导入", new TextBlock { Text = preview.Summary, TextWrapping = TextWrapping.Wrap }, "备份并导入"))) return;
         VM.BackupCalendarImport();
-        if (!VM.CalendarPlans.SaveImport(preview.Document, current.Revision))
+        if (!VM.SaveCalendarImport(preview.Document, current.Revision))
             throw new InvalidOperationException("配置已变化，请重新预览导入。");
         VM.RefreshCalendarClock();
         _calendar.Reload();

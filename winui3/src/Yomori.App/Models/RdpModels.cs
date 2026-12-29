@@ -1079,8 +1079,17 @@ public sealed class RdpConfig : ObservableObject, ICloneable
     public List<RdpChannel> Channels
     {
         get => _channels;
-        set => SetProperty(ref _channels, value ?? new List<RdpChannel>());
+        set
+        {
+            HasExplicitChannels = value is not null;
+            SetProperty(ref _channels, value ?? new List<RdpChannel>());
+        }
     }
+
+    // A persisted empty array is a deliberate choice, not a pre-channel configuration.
+    internal bool HasExplicitChannels { get; private set; }
+
+    internal void MarkChannelsInitialized() => HasExplicitChannels = true;
 
     /// <summary>
     /// 早期版本把这一节写成了 PascalCase（"TargetUser"、"SessionFinish"…）。
