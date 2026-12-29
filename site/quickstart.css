@@ -1,0 +1,116 @@
+/* 长教程的目录可以一次跨过十几张图，直接定位到目标步骤。 */
+:root { scroll-behavior: auto; }
+.wrap { max-width: 1190px; }
+.cover {
+  border-bottom: 1px solid var(--line);
+  background:
+    radial-gradient(ellipse 36% 145% at 80% 95%, #9074e524, transparent),
+    radial-gradient(ellipse 30% 130% at 63% 12%, #ed83b219, transparent),
+    linear-gradient(115deg, var(--paper), var(--panel));
+}
+.cover-inner { display: flex; align-items: center; justify-content: space-between; gap: 5%; padding-block: clamp(36px, 4vw, 66px); }
+.breadcrumb { display: flex; align-items: center; gap: 9px; margin-bottom: 14px; font-size: 14px; color: var(--accent); }
+.breadcrumb a, .breadcrumb svg { color: var(--muted); }
+.breadcrumb svg { width: 14px; }
+.breadcrumb a:hover, h1 em { color: var(--accent); font-style: normal; }
+h1 { font-size: clamp(28px, 3vw, 44px); letter-spacing: -.02em; text-wrap: balance; }
+h1 + p { max-width: 620px; margin-top: 14px; color: var(--text); line-height: 1.9; font-size: 17px; }
+.flow {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  flex: 0 0 35%;
+  position: relative;
+  isolation: isolate;
+}
+.flow::before {
+  content: "";
+  position: absolute;
+  inset: 32px 16% auto;
+  height: 1px;
+  background: linear-gradient(90deg, var(--accent), #9e87eb, var(--accent));
+  z-index: -1;
+}
+.flow div { text-align: center; font-size: 13px; color: var(--muted); }
+.flow strong { display: block; font-size: 16px; color: var(--ink); }
+.flow svg {
+  width: 64px;
+  height: 64px;
+  padding: 15px;
+  margin: 0 auto 12px;
+  background: var(--panel);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, currentColor 35%, transparent);
+  border-radius: 20px;
+  box-shadow: 0 12px 30px -12px var(--shadow);
+}
+.flow div:nth-child(2) svg { color: #aa94f0; }
+.light .flow div:nth-child(2) svg { color: #7258ba; }
+
+.manual { display: grid; grid-template-columns: 200px minmax(0, 840px); gap: 8%; justify-content: center; }
+aside { align-self: start; position: sticky; top: calc(var(--bar) + 40px); margin-top: 54px; }
+.chapters { display: grid; gap: 4px; border-left: 1px solid var(--line); }
+.chapters a { display: flex; align-items: center; gap: 14px; padding: 10px 0 10px 18px; font-weight: 500; }
+.chapters span { width: 20px; text-align: center; color: var(--muted); font: 600 14px/1 "Segoe UI", sans-serif; }
+.chapters a[aria-current] { box-shadow: -2px 0 var(--accent); background: linear-gradient(90deg, #e7799914, transparent); }
+.chapters a[aria-current] span, .back:hover { color: var(--accent); }
+.back { display: inline-block; margin: 24px 0 0 18px; font-size: 14px; color: var(--muted); }
+article { line-height: 1.9; font-size: 17px; color: var(--text); overflow-wrap: anywhere; }
+article section { padding-block: 52px; }
+article section + section { border-top: 1px solid var(--line); }
+article h2, article h3, article strong { color: var(--ink); }
+article h2 { display: flex; gap: 16px; align-items: baseline; margin-bottom: 20px; font-size: clamp(25px, 2.1vw, 32px); }
+article h2 span { font: 600 .8em/1 "Segoe UI", sans-serif; color: var(--accent); }
+article h3 { margin: 34px 0 12px; scroll-margin-top: 24px; }
+article p + p, article li + li { margin-top: 12px; }
+article :is(ol, ul) { padding-left: 1.45em; margin-block: 22px; }
+article li::marker { color: var(--accent); font-weight: 600; }
+article a:not(.shot) { color: var(--accent); text-decoration: underline; text-underline-offset: 4px; }
+article a:not(.shot):hover { color: var(--ink); }
+article code { font: .94em Consolas, monospace; color: var(--ink); background: var(--panel); border-radius: 5px; padding: 2px 5px; }
+.note { margin-top: 24px; padding: 14px 18px; border-left: 3px solid var(--accent); background: var(--panel); font-size: 16px; }
+.pair, .with-image { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; align-items: center; }
+.wizard { max-width: 660px; align-items: start; }
+.mixed { grid-template-columns: 1.6fr 1fr; }
+.with-image { grid-template-columns: minmax(0, 1fr) 36%; gap: 5%; }
+.with-image h3 { margin-top: 0; }
+.pair, .with-image, article section > figure { margin: 24px auto; }
+.pair .shot, .with-image .shot { box-shadow: none; }
+.shot svg { width: 31px; height: 31px; padding: 7px; bottom: 12px; right: 12px; opacity: 0; }
+.shot:is(:hover, :focus-visible) svg { opacity: 1; }
+figcaption { margin: 8px 0 0; text-align: center; color: var(--muted); font-size: 14px; }
+.top-link { display: inline-block; margin-top: 28px; }
+footer { border-top: 1px solid var(--line); }
+dialog { width: min(94vw, 1440px); }
+.viewer-bar strong { font-size: 15px; }
+.viewer-bar a, .round { flex-shrink: 0; }
+
+@media (max-width: 1050px) {
+  .manual { grid-template-columns: 176px minmax(0, 1fr); gap: 5%; }
+  .chapters a { padding-left: 12px; gap: 8px; }
+  .with-image { grid-template-columns: 1fr 40%; }
+}
+@media (max-width: 900px), (max-height: 510px) {
+  .manual { display: block; max-width: 820px; }
+  aside { position: static; margin-top: 24px; }
+  .chapters { grid-template-columns: repeat(3, 1fr); border: 0; border-bottom: 1px solid var(--line); padding-bottom: 20px; }
+  .chapters a[aria-current] { box-shadow: none; background: none; }
+  .back { display: none; }
+  article section { padding-block: 34px; }
+}
+@media (max-width: 760px) {
+  .flow { display: none; }
+  .cover-inner { padding-block: 30px; }
+  .with-image { display: block; }
+  .with-image figure { max-width: 340px; margin: 22px auto; }
+  article, h1 + p { font-size: 16px; }
+}
+@media (max-width: 580px) {
+  h1 { font-size: clamp(22px, 5.9vw, 28px); }
+  .chapters { grid-template-columns: 1fr 1fr; }
+  .chapters a { padding: 7px 0; font-size: clamp(14px, 4.4vw, 15px); }
+  .pair { grid-template-columns: 1fr; }
+  .wizard, .mixed figure:last-child { max-width: 320px; margin-inline: auto; }
+  .viewer-bar { gap: 12px; }
+  .viewer-bar strong { font-size: 14px; }
+  .note { font-size: 15px; }
+}
