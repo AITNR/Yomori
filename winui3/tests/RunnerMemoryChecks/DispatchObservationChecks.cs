@@ -67,6 +67,10 @@ internal static class DispatchObservationChecks
             () => actions.Add("cancel"), () => actions.Add("return"),
             (run, only) => { if (only && batch.AbortRequested && ReferenceEquals(run, session)) actions.Add("stop"); });
         Check(batch.PendingCount == 1 && actions.SequenceEqual(new[] { "cancel", "return", "stop" }), "stop is not completion");
+        var stopped = batch.Observe(session, new(DispatchFactKind.PreparationFailed,
+            batch.DescribeAttempt(session).Identity, Result: DispatchExecutionResult.Stopped));
+        Check(!stopped.Ignored && stopped.State is { Settled: true, Execution: DispatchExecutionResult.Stopped }
+            && batch.IsPending(session) && batch.Results.Count == 0, "preflight stop is observed before host settlement");
         bool Complete() => Yomori.UseCases.Runs.RunLifecycle.CompletePart(batch, observer, session, Stopped,
             batch.Id, () => true, () => actions.Add("release"), () => actions.Add("stall"),
             () => actions.Add("publish"), () => actions.Add("unexpected"), null, () => actions.Add("end"));
@@ -81,6 +85,15 @@ internal static class DispatchObservationChecks
         var first = Remote("a");
         var second = Remote("b");
         Yomori.UseCases.Runs.RunLifecycle.RegisterLegacy(batch, observer, [first, first, second]);
+        // Observe each remote result first. Publication tests must not generate missing-evidence diagnostics.
+        foreach (var session in new[] { first, second })
+        {
+            session.Begin("publication-" + session.ChannelId, 1, DateTimeOffset.UtcNow);
+            var completed = batch.Observe(session, new(DispatchFactKind.Completed,
+                batch.DescribeAttempt(session).Identity, Result: DispatchExecutionResult.Succeeded));
+            Check(!completed.Ignored && completed.State is { Settled: true, Execution: DispatchExecutionResult.Succeeded }
+                && batch.IsPending(session) && batch.Results.Count == 0, "observation cannot publish a host result");
+        }
         Check(batch.PendingCount == 2 && batch.TryComplete(first, Success), "register unique sessions");
         var current = true;
         var actions = new List<string>();
