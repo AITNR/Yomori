@@ -248,6 +248,8 @@ fn identify(expected: &str) -> Result<Window, String> {
     inspect(expected, Some(unsafe { GetForegroundWindow() }))
 }
 
+#[path = "shell_surface.rs"]
+pub(crate) mod shell_surface;
 #[path = "window_selection.rs"]
 mod selection;
 #[path = "window_diagnostics.rs"]
@@ -428,6 +430,13 @@ pub(crate) mod video;
 #[path = "window_activation.rs"]
 mod activation;
 
+pub(crate) struct SkyConfirmation {
+    pub(crate) lease: String,
+    pub(crate) frame: i64,
+    pub(crate) release: (i64, i64),
+    pub(crate) ticks: i64,
+}
+
 #[derive(Default)]
 pub(crate) struct WindowFrames {
     last: Option<(Window, String)>,
@@ -437,10 +446,13 @@ pub(crate) struct WindowFrames {
     independent: Option<gpu::GpuWindow>,
     selection: selection::Registry,
     sources: Vec<gpu::GpuWindow>,
+    monitor_stream: Option<gpu::SkyMonitor>,
     epoch: u64,
     pick: Option<activation::Pick>,
     input_source: String,
     pub(crate) input_gpu: Option<String>,
+    // Confirmation evidence belongs to a particular frame, not the current RPC's transient input_fence.
+    pub(crate) sky_confirmation: Option<SkyConfirmation>,
     pub(crate) input_fence: Option<(i64, i64)>,
     capture_report: Option<wgc_capture::WgcReporter>,
 }

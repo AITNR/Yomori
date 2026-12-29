@@ -19,17 +19,29 @@ foreach ($filter in @(
     'stall::tests', 'proc::stall_job::tests',
     'window_capture::tests', 'window_capture::video::tests', 'window_capture::video::publisher::tests',
     'window_capture::video::foreground::tests', 'window_capture::activation::tests',
+    'window_capture::selection::foreground_round_trip_invalidates_queued_pixels',
     'window_capture::selection::destruction_retires_even_reused_handles',
     'window_input::tests::foreground_retires_fences_but_stop_and_disconnect_also_revoke_video',
     'desktop::tests::releasing_input_reports_failure_and_still_attempts_every_release',
     'window_capture::gpu::pending_frame_keeps_source_until_confirmation_deadline',
+    'input_commands::contract::', 'window_input::automation::tests::',
+    'window_capture::shell_surface::',
+    'window_capture::diagnostics::supervised_edit_class_and_style_are_both_required',
+    'wgc_capture::export::first_snapshot_frame_on_static_source_without_preview_must_be_new',
+    'window_capture::gpu::sky_frames::tests::', 'wgc_capture::export::snapshot_waits_bounded_and_rejects_a_frame_after_cancel_or_timeout',
+    'window_capture::gpu::sky_scope::', 'window_capture::gpu::sky_monitor::', 'window_input::sky_action::',
     'wgc_capture::export::clock::tests', 'wgc_capture::export::slot::tests', 'window_input::tests',
     'proto::tests::window_mcp_wire_contract', 'gpu_direct_capture::tests::', 'wgc_capture::tests::',
     'log::tests::', 'logtail::tests::', 'winfs::tests::', 'proc::tests::', 'integrity::tests::',
     'stats::tests::', 'monitor::tests::', 'wts::tests::', 'desktop::tests::', 'gui_replay::tests::',
     'shot::tests::', 'session::tests::', 'runner::tests::log_pump_', 'runner::tests::process_poll_'
 )) {
-    Test-AgentSuite $filter | Out-Null
+    if ($filter -eq 'window_input::automation::tests::') {
+        $suite = Test-AgentSuite $filter
+        foreach ($name in @('local_plan_preserves_axes_holds_and_release', 'local_control_requires_matching_source_and_progress')) {
+            if (-not ($suite -match "::$name \.\.\. ok")) { throw "Missing local input test: $name" }
+        }
+    } else { Test-AgentSuite $filter | Out-Null }
 }
 Test-AgentSuite 'wgc_capture::export::measured_span_preserves_result_and_reports_failure_cost' -Expected 1 | Out-Null
 foreach ($case in @('recovery::stale_pid_and_child_are_both_vetoes', 'runner::missing_entry_is_not_access_denied_or_a_successful_task')) {

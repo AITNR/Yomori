@@ -1,0 +1,270 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Net.Sockets;
+using System.Text.Json;
+using Yomori.Models;
+using Yomori.Services;
+
+// Test-only substitutes for the XAML surface, GPU enumerator and user gesture. The
+// production tool handlers, request parser, session state and voice gate are linked.
+namespace Microsoft.UI.Xaml
+{
+    internal sealed class DispatcherTimer
+    {
+        public TimeSpan Interval { get; set; }
+        public void Start() { }
+        public void Stop() { }
+    }
+}
+
+namespace Yomori
+{
+    internal static class App { internal static MainWindow? MainWindow { get; set; } }
+
+    public sealed partial class MainWindow
+    {
+        private sealed class Surface
+        {
+            internal string Text { get; set; } = "";
+            internal bool IsReadOnly { get; set; }
+            internal bool IsOpen => false;
+            internal bool Busy => false;
+            internal bool Blocked => false;
+            internal bool HeaderOwns => false;
+            internal object? Preview => null;
+            internal bool InputUncertain => false;
+            internal bool TryEnqueue(Action work) { work(); return true; }
+        }
+        private sealed class TestViewModel(AppConfig config)
+        {
+            internal AppConfig Config => config;
+            internal CodexTarget Target { get; } = new("fixture");
+            internal CodexTarget? CodexTargetFor(string channel) => channel == Target.Channel ? Target : null;
+            internal bool IsSurfaceInputLocked(string channel) => true;
+        }
+        private readonly TestViewModel VM;
+        private readonly Surface DriveCommand = new(), DriveTargetFlyout = new(), DriveTargetLabel = new(),
+            DriveSession = new(), DispatcherQueue = new();
+        private bool _headerDrive;
+        private bool _driveBusy => false;
+        private bool _driveStopping => false;
+        private bool _exiting => false;
+        private bool DriveConflict => false;
+        internal bool OtherWork { get; set; }
+        private CodexWindow? _driveTarget;
+        private SkyRunControl? _driveControl;
+        internal MainWindow(AppConfig config) => VM = new(config);
+        private void SetDriveHeader(bool active) => _headerDrive = active;
+        private void SyncHeaderRunVisibility() { }
+        private void RefreshDriveHeader() { }
+        private void DriveMessage(string message) { }
+        private void CancelHeaderDrive(string reason, SkyStopReason cause)
+        {
+            if (cause != SkyStopReason.External) throw new InvalidOperationException("External cancellation lost its source");
+            _driveControl?.Disconnect();
+            _driveControl = null;
+            _driveTarget = null;
+            FinishExternal(_externalStop);
+        }
+        private static IEnumerable<CodexWindow> DriveTargets(List<CodexWindow> rows, bool enabled) => rows;
+        private static string? DriveRestriction(CodexWindow w, SkydiveProfile? profile, bool locked) => null;
+        internal bool Pending => _external != null && _driveControl == null && DriveCommand.IsReadOnly;
+        internal long LastContact => _external?.LastContact ?? -1;
+        internal bool Released => _external == null && _driveControl == null && DriveCommand.Text.Length == 0;
+        internal SkyRunControl ConfirmLocally(CancellationTokenSource segment)
+        {
+            if (!Pending || !ExternalCurrent) throw new InvalidOperationException("missing pending operation");
+            _driveTarget = _externalChoice!.Window;
+            var active = _external!;
+            var control = _driveControl = new SkyRunControl(null) { InstructionStatus = active.Instruction };
+            control.Changed = () => active.Update(control.Paused ? "paused" : "running");
+            control.Attach(segment);
+            control.Ready();
+            return control;
+        }
+        internal void PauseLocally() { _pausedLocally = true; _driveControl!.Pause(); }
+    }
+}
+
+namespace Yomori.Services
+{
+    internal enum SkyScope { Window, SessionDesktop }
+    internal sealed record CodexTarget(string Channel) { internal bool Current => true; }
+    internal sealed record CodexWindow(CodexTarget Target, SkyScope Scope, long ListedAt)
+    {
+        internal bool Controlled => true;
+        internal bool ReferenceExpired => Environment.TickCount64 - ListedAt >= 27000;
+    }
+    internal static class WindowGpuCapture
+    {
+        internal static Action? BeforeReply;
+        internal static Task<List<CodexWindow>> ListAsync(CodexTarget target, CancellationToken ct)
+        {
+            BeforeReply?.Invoke(); // A late response can race listener shutdown even when a token was passed.
+            return Task.FromResult(new List<CodexWindow> { new(target, SkyScope.Window, Environment.TickCount64) });
+        }
+    }
+
+    public sealed partial class YomoriMcpServer
+    {
+        // Nine inert placeholders and the production input schema. No desktop gateway here.
+        private static readonly object[] ToolDefinitions = Enumerable.Range(0, 9).Select(i => (object)new { name = "base" + i })
+            .Append(new { name = "yomori_input", inputSchema = JsonSerializer.Deserialize<JsonElement>(McpInputBatch.Schema()) }).ToArray();
+        private static object Tool(string name, string title, string description, string schema, bool readOnly, bool destructive, bool idempotent, bool openWorld) =>
+            new { name, inputSchema = JsonSerializer.Deserialize<JsonElement>(schema) };
+
+        internal static async Task CheckSkyAgentAsync()
+        {
+            var server = new YomoriMcpServer();
+            var config = server._vm.Config;
+            config.Rdp.Channels = [new() { Id = "fixture", User = "private-account" }];
+            var window = App.MainWindow = new MainWindow(config);
+            try { await server.ExerciseSkyAgentAsync(window); }
+            finally
+            {
+                server._listenerCts.Cancel();
+                server._listenerCts.Dispose();
+                App.MainWindow = null;
+                Directory.Delete(server.PackageRoot, true);
+            }
+        }
+
+        private async Task ExerciseSkyAgentAsync(MainWindow window)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var ct = timeout.Token;
+            using var reservation = new TcpListener(IPAddress.Loopback, 0);
+            reservation.Start();
+            int port = ((IPEndPoint)reservation.LocalEndpoint).Port;
+            reservation.Stop();
+            using var listener = new HttpListener();
+            string endpoint = $"http://127.0.0.1:{port}/{Guid.NewGuid():N}/";
+            listener.Prefixes.Add(endpoint);
+            listener.Start();
+            using var client = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false });
+            string caller = Guid.NewGuid().ToString("N"), other = Guid.NewGuid().ToString("N");
+            string credential = Guid.NewGuid().ToString("N");
+            _access = new LocalMcpAccess(credential);
+            using var obsolete = new CancellationTokenSource();
+            var current = _listenerCts.Token;
+            const string sentinel = "private-task";
+            var ledger = new InputRequests(); int dispatches = 0;
+            async Task<JsonElement> Send(object? args = null, string? owner = null, bool token = true, bool query = false,
+                CancellationToken? accepted = null, bool omitClient = false, bool direct = false)
+            {
+                using var message = new HttpRequestMessage(HttpMethod.Post, endpoint + (query ? "?token=forbidden" : ""));
+                if (token) message.Headers.Authorization = new("Bearer", credential);
+                if (!omitClient) message.Headers.Add("X-Yomori-Skydive-Client", owner ?? caller);
+                message.Content = JsonContent.Create(args ?? new { });
+                var pending = listener.GetContextAsync();
+                var response = client.SendAsync(message, ct);
+                var context = await pending.WaitAsync(ct);
+                using (context.Response)
+                {
+                    var request = context.Request;
+                    Check(LocalMcpAccess.Accept(request.LocalEndPoint, request.RemoteEndPoint, port,
+                        request.Headers["Host"], request.Headers["Origin"]), "loopback rejected");
+                    using var doc = await JsonDocument.ParseAsync(request.InputStream, cancellationToken: ct);
+                    object result;
+                    if (direct)
+                    {
+                        var batch = McpInputBatch.Parse(doc.RootElement);
+                        result = batch == null ? Err(McpInputBatch.Migration) : await ledger.OnceAsync(batch, owner ?? caller,
+                            accepted ?? current, "fixture", 1, () => Task.FromResult(Ok(new { dispatch = Interlocked.Increment(ref dispatches) })), Err);
+                    }
+                    else result = args == null
+                        ? new { tools = await DiscoverSkyToolsAsync(request, accepted ?? current) }
+                        : await SkyAgentAsync(doc.RootElement, request, accepted ?? current);
+                    var bytes = JsonSerializer.SerializeToUtf8Bytes(result);
+                    context.Response.ContentLength64 = bytes.Length;
+                    await context.Response.OutputStream.WriteAsync(bytes, ct);
+                }
+                using var reply = await response;
+                var raw = await reply.Content.ReadAsStringAsync(ct);
+                Check(!raw.Contains(sentinel) && !raw.Contains(credential) && !raw.Contains("private-account"), "private data returned");
+                var json = JsonSerializer.Deserialize<JsonElement>(raw);
+                return json.TryGetProperty("structuredContent", out var data) ? data : json;
+            }
+            static bool Denied(JsonElement r) => r.TryGetProperty("isError", out var v) && v.GetBoolean();
+            static string Phase(JsonElement r) => r.GetProperty("phase").GetString()!;
+            static int Count(JsonElement r) => r.GetProperty("tools").GetArrayLength();
+            var schema = (await Send()).GetProperty("tools").EnumerateArray().Single(x => x.GetProperty("name").GetString() == "yomori_input").GetProperty("inputSchema");
+            Check(schema.GetProperty("required").GetArrayLength() == 4 && !schema.GetProperty("properties").TryGetProperty("action", out _), "duplicate input API");
+            var directId = Guid.NewGuid().ToString("N");
+            var single = new { channel_id = "fixture", target = new { scope = "desktop" }, request_id = directId,
+                commands = new[] { new { type = "click", x = 2, y = 4 } } };
+            Check(Denied(await Send(new { channel = "fixture", action = "click", x = 2, y = 4 }, direct: true)) && dispatches == 0, "legacy request dispatched");
+            Check((await Send(single, direct: true)).GetProperty("dispatch").GetInt32() == 1, "single array");
+            Check((await Send(single, direct: true)).GetProperty("dispatch").GetInt32() == 1 && Denied(await Send(single, other, direct: true)), "duplicate owner");
+            var group = new { channel_id = "fixture", target = new { scope = "window", window_ref = new string('a',32) },
+                request_id = Guid.NewGuid().ToString("N"), commands = new object[] { new { type = "hold", keys = new[] { "w", "d" } },
+                    new { type = "wait", ms = 500 }, new { type = "release" } } };
+            Check((await Send(group, direct: true)).GetProperty("dispatch").GetInt32() == 2 && dispatches == 2, "ordered command array");
+            Check(Denied(await Send(single, accepted: obsolete.Token, direct: true)), "request crossed listener");
+            Console.WriteLine("PASS unified input HTTP loopback: one schema, single and grouped arrays, no legacy or duplicate dispatch");
+            var status = new { action = "status" };
+            Check(Count(await Send()) == 10 && Denied(await Send(status)), "initial opt-in");
+            _vm.Config.Skydive.ControlEnabled = _vm.Config.Skydive.ExternalEnabled = _vm.Config.Skydive.VoiceEnabled = true;
+            Check(Count(await Send(token: false)) == 10 && Count(await Send(query: true)) == 10 && Count(await Send()) == 11, "discovery");
+            Check(Denied(await Send(status, omitClient: true)) && Denied(await Send(status, token: false)) && Denied(await Send(status, query: true)), "header required");
+            Check(Count(await Send(accepted: obsolete.Token)) == 10 && Denied(await Send(status, accepted: obsolete.Token)), "wrong listener");
+            obsolete.Cancel();
+            Check(Denied(await Send(status, accepted: obsolete.Token)), "retired listener");
+            Check(!(await Send(status)).GetProperty("voice").GetBoolean(), "voice leaked");
+            async Task<string> Target() => (await Send(new { action = "targets" })).GetProperty("targets")[0].GetProperty("target").GetString()!;
+            object Start(string target, string scope = "window") => new { action = "start", target, scope, strategy = "auto",
+                request = Guid.NewGuid().ToString("N"), channel = "fixture", text = sentinel };
+            window.OtherWork = true;
+            Check((await Send(status)).GetProperty("busy").GetBoolean(), "external inherited local parallelism");
+            window.OtherWork = false;
+            Check(Denied(await Send(new { channel_id = "fixture", target = new { scope = "desktop" },
+                request_id = Guid.NewGuid().ToString("N"), commands = new[] { new { type = "press", keys = new[] { "w" }, ms = 25000 } } }, direct: true))
+                && dispatches == 2, "MCP inherited local duration");
+            Console.WriteLine("PASS Skydive local isolation: external busy and MCP duration");
+            var ticket = await Target();
+            var start = Start(ticket);
+            Check(Denied(await Send(start, other)) && Denied(await Send(Start(ticket, "desktop"))), "ticket caller or scope changed");
+            var first = await Send(start);
+            string operation = first.GetProperty("operation").GetString()!;
+            object Op(string action) => new { action, operation };
+            Check(window.Pending && Phase(first) == "pending_local_preview" && (await Send(start)).GetProperty("operation").GetString() == operation, "pending replay");
+            long contact = window.LastContact;
+            Check(Denied(await Send(Op("stop"), other)) && Denied(await Send(Op("resume"))) && window.LastContact == contact, "rejected call refreshed lifetime");
+            using var segment = new CancellationTokenSource();
+            var control = window.ConfirmLocally(segment);
+            control.Hint("private-live-note");
+            Check(control.LiveHint?.Contains("private-live-note") == true && !(await Send(Op("progress"))).GetRawText().Contains("private-live-note"),
+                "AI note leaked through agent progress");
+            var correction = new { action = "instruct", operation, request = Guid.NewGuid().ToString("N"), text = sentinel };
+            Check(!control.VoiceAllowed && (await Send(correction)).GetProperty("instruction").GetString() == "queued" && Denied(await Send(correction)), "correction replay");
+            Check(Phase(await Send(Op("pause"))) == "paused" && segment.IsCancellationRequested && control.TakeInstruction() == null, "pause cleanup");
+            var resume = control.WaitForResumeAsync(ct);
+            Check(control.LiveHint == null, "pause retained a private note");
+            await Send(Op("resume"));
+            await resume.WaitAsync(ct);
+            using var next = new CancellationTokenSource();
+            control.Attach(next); control.Ready();
+            Check(Denied(await Send(correction)), "correction replay after resume");
+            window.PauseLocally();
+            var local = control.WaitForResumeAsync(ct);
+            Check(Denied(await Send(Op("resume"))) && !local.IsCompleted, "local pause overridden");
+            control.Resume(); await local.WaitAsync(ct);
+            var ended = await Send(Op("handoff"));
+            Check(Phase(ended) == "handed_off" && window.Released && Phase(await Send(Op("result"))) == "handed_off", "handoff");
+            Check(Denied(await Send(Op("progress"), other)) && Denied(await Send(Start(ticket))), "stale owner or ticket");
+            Check(Phase(await Send(Start(await Target()))) == "pending_local_preview", "new request");
+            _listenerCts.Cancel();
+            Check(window.Released && Count(await Send()) == 10 && Denied(await Send(status)), "listener shutdown");
+            using var nextListener = new CancellationTokenSource();
+            try
+            {
+                var result = SkyAgentRequest.Parse(JsonSerializer.SerializeToElement(Op("result")), caller)!;
+                Check(await window.SkyAgentAsync(result, nextListener.Token) == null, "history crossed listener generation");
+                WindowGpuCapture.BeforeReply = nextListener.Cancel;
+                var list = SkyAgentRequest.Parse(JsonSerializer.SerializeToElement(new { action = "targets" }), caller)!;
+                Check(await window.SkyAgentAsync(list, nextListener.Token) == null, "late target survived shutdown");
+            }
+            finally { WindowGpuCapture.BeforeReply = null; }
+        }
+    }
+}

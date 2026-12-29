@@ -3,7 +3,22 @@ use super::*;
 use crate::gpu_direct_capture::{active_adapter, export_frame};
 use crate::wgc_capture::export::{valid_slot, WindowSource};
 
+#[path = "sky_scope.rs"]
+mod sky_scope;
+
+#[path = "sky_frames.rs"]
+mod sky_frames;
+
+#[path = "sky_monitor.rs"]
+mod sky_monitor;
+pub(super) use sky_monitor::SkyMonitor;
+pub(super) fn shell_cursor_visible()->bool {sky_scope::shell_cursor_visible()}
+pub(super) fn shell_app_allowed(exe:&str)->bool { sky_scope::allowed(exe) }
+pub(super) fn same_shell_display(d:(isize,u32,u32))->bool {sky_monitor::display().is_ok_and(|now|now==d)}
+
 pub(super) struct GpuWindow {
+    live: sky_frames::LiveFrames,
+    scope: Option<sky_scope::Scope>,
     target: BoundWindow,
     token: String,
     pinned: Option<i64>,
@@ -11,6 +26,7 @@ pub(super) struct GpuWindow {
     last_use: Instant,
     pending: Option<Pending>,
     observe: bool,
+    sky_frame: Option<(i64, u64, Instant)>,
 }
 
 struct Pending {
@@ -40,9 +56,10 @@ fn pending_frame_keeps_source_until_confirmation_deadline() {
 impl WindowFrames {
     pub(crate) fn expire_capture(&mut self) {
         selection::pump();
+        if self.monitor_stream.as_ref().is_some_and(|m| m.last.elapsed() >= Duration::from_secs(35)) { self.monitor_stream = None; }
         self.sources.retain_mut(|g| {
             // Confirmation needs the same WGC device until the pending frame expires.
-            if source_expired(g.last_use.elapsed(), g.pending.as_ref().map(|p| p.began.elapsed())) { g.source = None; }
+            if g.scope.is_none() && source_expired(g.last_use.elapsed(), g.pending.as_ref().map(|p| p.began.elapsed())) { g.source = None; }
             g.last_use.elapsed() < Duration::from_secs(35)
         });
         for gpu in [&mut self.gpu, &mut self.independent].into_iter().flatten() {
@@ -53,24 +70,43 @@ impl WindowFrames {
     pub(crate) fn confirm_gpu(&mut self, call: &desktop::CallParams, epoch: u64, leased: bool, owns: bool) -> Frame {
         let result = (|| -> Result<Frame, String> {
             let v2 = call.op == "gpu_v2_confirm";
+            if v2 && self.monitor_stream.as_ref().is_some_and(|m|m.has_pending(call)) {
+                return self.confirm_monitor(call, epoch, leased, owns);
+            }
             let gpu = if v2 { self.sources.iter_mut().find(|g| !g.observe && g.pending.as_ref().is_some_and(|p| p.name == call.text && p.ticks.to_string() == call.key)) }
                 else { self.gpu.as_mut() }.ok_or("窗口已失效")?;
             let pending = gpu.pending.as_ref().ok_or("没有待确认的窗口帧")?;
             if pending.name != call.text || pending.ticks.to_string() != call.key || pending.epoch != epoch
+                || (gpu.scope.is_some() && !gpu.live.valid_pending(pending.luid, &call.button))
+                || (gpu.scope.is_some() && leased && pending.fence.is_none())
                 || pending.fence != self.input_fence || pending.fence.is_some_and(|(_, floor)| pending.ticks <= floor)
                 || (pending.fence.is_some() && self.input_gpu.as_ref() != Some(&gpu.token))
-                || (leased && pending.owner != self.input_source) || pending.began.elapsed() >= Duration::from_secs(5)
+                || (leased && pending.owner != self.input_source) || (!gpu.live.follow && pending.began.elapsed() >= Duration::from_secs(5))
                 || if v2 { gpu.pinned != Some(pending.luid) || gpu.source.as_ref().map(WindowSource::luid) != gpu.pinned
                     || (!pending.lease.is_empty() && (!owns || pending.lease != call.button)) || (leased && pending.owner.is_empty() && pending.lease.is_empty()) }
                 else { active_adapter(&call.id)? != pending.luid } { return Err("窗口帧确认已过期或不属于当前流".into()); }
             let target = gpu.target.clone();
             let input_gpu = gpu.token.clone();
             let pending = gpu.pending.take().ok_or("窗口帧已确认")?;
-            target.verify()?;
+            if let Some(scope) = gpu.scope { scope.verify_capture(&target)?; } else { target.verify()?; }
             let (_, _, crop) = target.window.geometry()?;
-            let (width, height) = (crop[2] as i32, crop[3] as i32);
-            let (token, seq) = self.record_bound(&target);
-            self.latest_input = Some((target, pending.began));
+            let pinned = v2 && gpu.live.follow && input_gpu.starts_with("win3:");
+            let changed = pinned && !gpu.live.same_generation();
+            let (width, height) = gpu.scope.and_then(|s| s.monitor).map_or((crop[2] as i32, crop[3] as i32), |(_, w, h)| (w as i32, h as i32));
+            if gpu.scope.is_some() {
+                if !gpu.live.valid_pending(pending.luid, &call.button) { return Err("SKY_FOREGROUND_CHANGED".into()); }
+                gpu.live.confirmed(pending.ticks);
+            }
+            let view_only = pinned && (!gpu.live.same_generation() || target.verify().is_err() || !target.sky_focus_safe());
+            if changed || view_only { self.last = None; }
+            let (token, seq) = if view_only {
+                self.sequence += 1;
+                ("window-only".to_owned(), self.sequence)
+            } else { self.record_bound(&target) };
+            self.sky_confirmation = pending.fence.map(|release| SkyConfirmation {
+                lease: pending.lease, frame: seq, release, ticks: pending.ticks,
+            });
+            self.latest_input = (!view_only).then_some((target, pending.began));
             self.input_source = pending.owner;
             self.input_gpu = Some(input_gpu);
             Ok(Frame::McpReply { id: call.id.clone(), ok: true, error: String::new(), width, height,
@@ -171,8 +207,8 @@ impl WindowFrames {
                     if independent && state.as_ref().is_some_and(|g| g.last_use.elapsed() < Duration::from_secs(3)) {
                         return Err("独立采集器正在使用其他窗口或显卡".into());
                     }
-                    *state = Some(GpuWindow { target, pinned, token: secret::base64_encode(&secret::random_bytes(24)),
-                        source: None, last_use: began, pending: None, observe: false });
+                    *state = Some(GpuWindow { live: Default::default(), scope: None, target, pinned, token: secret::base64_encode(&secret::random_bytes(24)),
+                        source: None, last_use: began, pending: None, observe: false, sky_frame: None });
                 }
                 binding = state.as_ref().map(|g| g.token.clone());
                 (crop[2] as i32, crop[3] as i32)
@@ -280,6 +316,8 @@ fn desktop_snapshot_reply(call: &desktop::CallParams, width: i32, height: i32, f
 
 #[path = "window_gpu_v2.rs"]
 mod v2;
+#[path = "sky_probe.rs"]
+mod sky_probe;
 pub(super) fn parse_adapter(value: &str) -> Result<i64, String> {
     value.parse::<i64>().ok().filter(|v| *v != 0 && v.to_string() == value)
         .ok_or_else(|| "需要明确指定硬件适配器 LUID".into())

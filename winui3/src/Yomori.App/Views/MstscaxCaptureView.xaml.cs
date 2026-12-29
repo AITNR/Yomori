@@ -344,6 +344,7 @@ public sealed partial class MstscaxCaptureView : UserControl
 
     internal bool InputAllowed => _attached && _session is { IsRunning: true } &&
         ReferenceEquals(_session.BoundPanel, CapturePanel) &&
+        !VM.AutomationBlocksManual(_channelId) &&
         (FullScreenInput || (!VM.IsMstscaxInputLocked(_channelId) && !VM.IsMstscaxLayoutLocked(_channelId))) &&
         !MstscaxVisibilityGate.IsSuspended;
 
@@ -436,6 +437,7 @@ public sealed partial class MstscaxCaptureView : UserControl
 
     private void OnKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        if (e.Key == VirtualKey.F8 && Yomori.Services.CodexObservationGuard.StopAutomation()) { e.Handled = true; return; }
         if (e.Key == VirtualKey.F11 && FullScreenToggleRequested is { } toggle)
         {
             e.Handled = true;
