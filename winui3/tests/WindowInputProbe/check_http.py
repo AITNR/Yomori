@@ -1,4 +1,4 @@
-"""Loopback contract smoke check for the streamlined 10-tool MCP surface."""
+"""Loopback smoke check for the 10 core MCP tools and optional Skydive."""
 import argparse
 import http.client
 import json
@@ -41,8 +41,10 @@ def main():
     args = parser.parse_args()
     listed = rpc(args.port, 'tools/list', {})['result']['tools']
     names = {t['name'] for t in listed}
-    if names != EXPECTED_TOOLS:
-        raise RuntimeError(f'Unexpected tool set: {sorted(names)} != {sorted(EXPECTED_TOOLS)}')
+    extended = EXPECTED_TOOLS | {'yomori_skydive'}
+    allowed = (EXPECTED_TOOLS, extended) if args.expect == 'open' else (EXPECTED_TOOLS,)
+    if names not in allowed or len(listed) != len(names):
+        raise RuntimeError(f'Unexpected tool set for {args.expect}: {sorted(names)}')
     inputs = [t for t in listed if t['name'] == 'yomori_input']
     if len(inputs) != 1 or set(inputs[0]['inputSchema']['properties']) != {'channel_id', 'target', 'request_id', 'commands'}:
         raise RuntimeError('Expected a single canonical input array interface')
@@ -53,22 +55,25 @@ def main():
     elif reply.get('isError'):
         raise RuntimeError(f'Expected open access, got error: {reply}')
     if args.skydive:
-        token = os.environ.get('YOMORI_MCP_TOKEN', '').strip()
-        if not token or args.expect != 'token':
-            raise RuntimeError('Requires --expect token and a configured YOMORI_MCP_TOKEN')
-        headers = {'Authorization': 'Bearer ' + token}
-        tools = rpc(args.port, 'tools/list', {}, headers)['result']['tools']
-        if {t['name'] for t in tools} != EXPECTED_TOOLS | {'yomori_skydive'} or len(tools) != 11:
-            raise RuntimeError('Unexpected authenticated tool set')
+        headers = {}
+        if args.expect == 'token':
+            token = os.environ.get('YOMORI_MCP_TOKEN', '').strip()
+            if not token:
+                raise RuntimeError('--expect token --skydive requires YOMORI_MCP_TOKEN')
+            headers['Authorization'] = 'Bearer ' + token
+            listed = rpc(args.port, 'tools/list', {}, headers)['result']['tools']
+        if {t['name'] for t in listed} != extended or len(listed) != len(extended):
+            raise RuntimeError(f'yomori_skydive not advertised in {args.expect} mode; check build and permissions')
         command = dict(name='yomori_skydive', arguments={'action': 'status'})
-        if not rpc(args.port, 'tools/call', command, headers)['result'].get('isError'):
-            raise RuntimeError('Missing client nonce accepted')
+        denied = rpc(args.port, 'tools/call', command, headers)['result']
+        if not denied.get('isError') or denied['content'][0]['text'] != 'SKY_ACCESS_OR_ARGUMENTS':
+            raise RuntimeError('Expected rejection for missing Skydive client ID')
         headers['X-Yomori-Skydive-Client'] = uuid.uuid4().hex
         status = rpc(args.port, 'tools/call', command, headers)['result']['structuredContent']
         if status['voice'] or status['maxSteps'] != 60 or status['fps'] != 10:
             raise RuntimeError('Incorrect Skydive limits')
-        print('Authenticated Skydive status passed; no media or actions requested')
-    print('Streamlined 10-tool MCP loopback check passed:', args.expect)
+        print('Skydive status passed; no media or actions requested')
+    print('MCP loopback check passed:', args.expect, len(listed), 'tools')
 
 
 if __name__ == '__main__':

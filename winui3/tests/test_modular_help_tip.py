@@ -24,9 +24,26 @@ class HelpTipChecks(unittest.TestCase):
                 self.assertEqual(tip.get("ShowOnHover", "false").lower(), expected, page)
                 for field in ("Title", "Body"):
                     self.assertTrue(tip.get(field, "").strip(), (page, field))
-        self.assertEqual(counts, {"SettingsPage.xaml": 40, "ChannelsPage.xaml": 5,
+        self.assertEqual(counts, {"SettingsPage.xaml": 41, "ChannelsPage.xaml": 5,
                                   "DailyOrchestrationPage.xaml": 1, "HomePage.xaml": 3,
                                   "LogsPage.xaml": 1, "StatsPage.xaml": 1, "TasksPage.xaml": 5})
+
+    def test_skydive_shares_the_developer_card_and_keeps_its_help_inline(self):
+        page = ET.parse(VIEWS / "SettingsPage.xaml")
+        section = page.find(".//{*}StackPanel[@Tag='developer']")
+        card, = section.findall("{*}Border")
+        row, divider, diagnostics = list(card.find("{*}StackPanel"))[:3]
+        self.assertEqual(divider.get("Style"), "{StaticResource YomoriRowDividerStyle}")
+        self.assertIsNotNone(diagnostics.find("{*}ToggleSwitch[@Toggled='OnDeveloperModeToggled']"))
+        toggle, = page.findall(".//{*}ToggleSwitch[@Toggled='OnSkydiveEnabledToggled']")
+        self.assertIs(toggle, row.find("{*}ToggleSwitch"))
+        self.assertEqual(toggle.get("IsOn"), "{x:Bind VM.SkySettings.Enabled, Mode=OneWay}")
+        label = row.find("{*}StackPanel[@Orientation='Horizontal']")
+        tip, = label.findall("{*}HelpTip")
+        self.assertEqual(tip.get("Title"), label.find("{*}TextBlock").get("Text"))
+        self.assertEqual(tip.get("Title"), toggle.get("AutomationProperties.Name"))
+        self.assertIn("关闭将停止共享、麦克风和控制", tip.get("Body"))
+        self.assertNotIn(tip.get("Body"), [node.get("Text") for node in section.iterfind(".//{*}TextBlock")])
 
     def test_manual_preview_has_a_non_hit_test_owner_and_restores_click_mode(self):
         self.assertEqual(BUTTON.get("ToolTipService.ToolTip"), "点击查看说明")

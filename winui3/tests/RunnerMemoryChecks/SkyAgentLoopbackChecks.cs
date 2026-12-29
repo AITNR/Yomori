@@ -180,6 +180,16 @@ namespace Yomori.Services
             _vm.Config.Skydive.ControlEnabled = _vm.Config.Skydive.ExternalEnabled = _vm.Config.Skydive.VoiceEnabled = true;
             Check(Count(await Send()) == 10 && Denied(await Send(status)), "Old permissions bypassed disabled feature");
             _vm.Config.Skydive.Enabled = true;
+            _access = new LocalMcpAccess(null);
+            _vm.Config.Skydive.ExternalEnabled = false;
+            Check(Count(await Send(token: false)) == 10 && Denied(await Send(status, token: false)), "loopback ignored external opt-in");
+            _vm.Config.Skydive.ExternalEnabled = true;
+            Check(Count(await Send(token: false, omitClient: true)) == 11 &&
+                (await Send(status, token: false)).GetProperty("available").GetBoolean(), "loopback discovery or status failed");
+            Check(Denied(await Send(status, token: false, omitClient: true)) &&
+                Count(await Send(token: false, query: true)) == 10 && Denied(await Send(status, token: false, query: true)),
+                "loopback accepted missing client or query");
+            _access = new LocalMcpAccess(credential);
             Check(Count(await Send(token: false)) == 10 && Count(await Send(query: true)) == 10 && Count(await Send()) == 11, "discovery");
             Check(Denied(await Send(status, omitClient: true)) && Denied(await Send(status, token: false)) && Denied(await Send(status, query: true)), "header required");
             Check(Count(await Send(accepted: obsolete.Token)) == 10 && Denied(await Send(status, accepted: obsolete.Token)), "wrong listener");

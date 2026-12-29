@@ -591,7 +591,7 @@
                                 <ToggleSwitch x:Name="SkyControlEnabled" Header="允许选择普通窗口或整个副会话桌面" />
                                 <TextBlock Text="默认关闭。仅本机单独副会话；整屏可能包含通知、新打开的网页和弹窗。顶栏默认选择可用通道整屏，点开始即授权共享画面和受限操作。后台和收进托盘后仍共享。按 F8 或使用托盘、顶栏停止。" TextWrapping="Wrap" FontSize="12" />
                                 <ToggleSwitch x:Name="SkyExternalEnabled" Header="允许外部 Agent 通过 MCP 请求 Skydive" />
-                                <TextBlock Text="需先启用普通目标、本机 MCP 并配置请求头令牌。外部任务仍需本机确认，不开放麦克风。" TextWrapping="Wrap" FontSize="12" />
+                                <TextBlock Text="需先启用普通目标和本机 MCP。默认免令牌；若已设置本机 MCP 令牌，客户端需在请求头中提供。外部任务仍需本人确认，不能开启麦克风。" TextWrapping="Wrap" FontSize="12" />
                                 <ToggleSwitch x:Name="SkyVoiceEnabled" Header="允许在 Skydive 运行中使用麦克风" />
                                 <TextBlock Text="默认关闭。打开后可选择录音设备。连接后默认静音。点开后持续发送声音，任务完成、切到后台、最小化、收进托盘或等待画面时仍会发送。再点仅关麦。按 F8 或使用托盘、顶栏停止 Skydive；后台热键冲突时请用菜单或顶栏。未选择可用设备仍可发文字。不会保存录音；已发送的声音无法撤回。连接测试不开麦。" TextWrapping="Wrap" FontSize="12" />
                                 <ComboBox x:Name="SkyMicrophone" Header="主控麦克风或声卡输入" PlaceholderText="请选择录音设备" HorizontalAlignment="Stretch" Visibility="Collapsed" />
@@ -1162,19 +1162,19 @@
 
                 <!-- ==================== 分类 7：开发者 ==================== -->
                 <StackPanel x:Name="Section_developer" Tag="developer" Spacing="14" Width="740" Visibility="Collapsed">
-                    <Border Style="{StaticResource YomoriCardStyle}">
-                        <StackPanel Spacing="4">
+                    <Border Padding="0" Style="{StaticResource YomoriCardStyle}">
+                        <StackPanel>
                             <Grid Style="{StaticResource YomoriSettingRowStyle}">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                <TextBlock Text="启用 Skydive（实验性）" VerticalAlignment="Center" Style="{StaticResource YomoriBodyStyle}" />
+                                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                    <TextBlock Text="启用 Skydive（实验性）" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
+                                    <yc:HelpTip ShowOnHover="True" Title="启用 Skydive（实验性）" Body="打开后显示 Skydive 设置和操作入口。关闭将停止共享、麦克风和控制，不删除已保存的偏好。" />
+                                </StackPanel>
                                 <ToggleSwitch Grid.Column="1" MinWidth="0" OnContent="" OffContent="" AutomationProperties.Name="启用 Skydive（实验性）"
                                               IsOn="{x:Bind VM.SkySettings.Enabled, Mode=OneWay}" Toggled="OnSkydiveEnabledToggled" />
                             </Grid>
-                            <TextBlock Margin="16,0,16,12" TextWrapping="Wrap" Opacity="0.75" Text="打开后显示 Skydive 设置和操作入口。关闭将停止共享、麦克风和控制，不删除已保存的偏好。" />
-                        </StackPanel>
-                    </Border>
-                    <Border Padding="0" Style="{StaticResource YomoriCardStyle}">
-                        <StackPanel>
+                            <Border Style="{StaticResource YomoriRowDividerStyle}" />
+
                             <Grid Style="{StaticResource YomoriSettingRowStyle}">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                 <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">

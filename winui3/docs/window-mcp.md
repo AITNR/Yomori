@@ -58,7 +58,9 @@
 
 ## 可选第 11 个工具：`yomori_skydive`
 
-默认工具集合仍为 10 个。开启本机 MCP 并在启动 Yomori 前配置 `YOMORI_MCP_TOKEN`，再在「设置 → Skydive」打开普通目标和外部 Agent。不要把令牌放到 URL。`tools/list` 和调用都要求 `Authorization: Bearer …` 或 `X-Yomori-Mcp-Token`；调用还要设置每个客户端独立生成并保密的 `X-Yomori-Skydive-Client`，格式为无连字符的随机小写 UUID。客户端标识是本轮所有权凭据，不是另一个登录账号。只向可信本地客户端提供 MCP 令牌；原有输入、截图和配置工具仍有各自权限。
+在「设置 → 开发者」启用本机 MCP 和 Skydive，再在「设置 → Skydive」允许普通目标和外部 Agent。此时本机客户端默认无需令牌即可发现和调用 `yomori_skydive`。本机回环不区分 Windows 用户，其他能访问端口的本机进程也能发起请求；执行仍需本人确认。
+
+如已设置 `YOMORI_MCP_TOKEN` 并重启 Yomori，`tools/list` 和调用均需提供 `Authorization: Bearer …` 或 `X-Yomori-Mcp-Token` 才能使用第 11 个工具。两种模式都不接受带查询串的 Skydive 请求。每次调用都要带 `X-Yomori-Skydive-Client`：每个客户端独立生成并保密的随机小写 UUID（无连字符），同一轮保持不变。该标识用于区分任务归属，不是 MCP 令牌，也不是登录账号。
 
 1. `{"action":"status"}` 查看是否忙碌。`{"action":"targets"}` 仅列出就绪通道的前台候选，返回 `channel`、短期 `target`、`scope`（`window` 或 `desktop`）和剩余毫秒。列表不采集画面；最终资格以本机预览核验为准。
 2. `start` 必填 `channel`、`target`、`scope`、`strategy`（`auto`、`absolute` 或 `relative`）、`text`（单行，最多 800 字）和随机 `request`（同客户端标识格式）。返回 `operation` 和 `pending_local_preview`。同一客户端在保留期内复用 `request` 只返回原操作，不替换内容。用户核对顶栏的外部来源、任务和目标后，点击开始才授权。选窗列表不承担授权。不能自动授权或开麦。
@@ -68,4 +70,6 @@
 
 Skydive 普通目标需要配套 `unified_input_v1` 代理。多击按实际次数计入 60 次预算，不按一次服务消息计算。模型注记只在主控顶栏短暂显示，`progress`、`result` 不回传原文。受限动作不执行，普通拒绝不等于整段连接已结束。此扩展不增加外部 MCP 请求字段，不允许直接提交代理手势、目标代填或借用本机控制权。
 
-离线合约检查见 `DiagnosticChecks`；`RunnerMemoryChecks` 还通过临时 HTTP 回环地址检查工具发现、请求头、跨客户端拒绝、模拟授权、追加、暂停、交还与监听器撤销。该测试替换界面和目标枚举，不接触真实账号、录音或输入。已有获授权的本机测试环境可运行 `python winui3/tests/WindowInputProbe/check_http.py --expect token --skydive`，只检查工具发现、缺客户端标识拒绝和状态，不开始任务。
+离线合约检查见 `AgentWindowChecks` 和 `DiagnosticChecks`；`RunnerMemoryChecks` 通过临时 HTTP 回环地址检查两种令牌设置下的工具发现和状态，以及跨客户端拒绝、模拟授权、追加、暂停、交还与监听器撤销。该测试替换界面和目标枚举，不接触真实账号、录音或输入。
+
+在已开启上述许可的本机环境运行 `python winui3/tests/WindowInputProbe/check_http.py --expect open --skydive`。已设置令牌时，客户端使用相同的 `YOMORI_MCP_TOKEN`，将 `open` 换成 `token`。脚本只检查工具发现、缺客户端标识拒绝和状态，不开始任务。
