@@ -14,6 +14,7 @@ internal interface IRenderView
 
 internal interface ICaptureView : IRenderView
 {
+    bool AutomationBlocksManual(string? id);
     event Action EmbeddedRdpFpsChanged;
     void AppendLog(string message);
     string ChannelDisplayName(string? channelId);
@@ -31,6 +32,8 @@ internal interface ICaptureView : IRenderView
 
 internal interface ISurfaceCell : IRenderView
 {
+    Func<bool> CaptureSkydiveAccess();
+    bool AllInputLocked(string? id);
     bool IsEmbeddedMode { get; }
     bool UsesMstscaxMode { get; }
     bool IsSurfacePoppedOut(string? channelId);
@@ -77,6 +80,7 @@ internal interface ISurfacePage
 
 internal interface IRdpChannelPage : ISurfacePage
 {
+    (string Host, string User, string Generation)? InputProbeTarget(string id);
     RdpChannelSession? FindRemoteSession(string id);
     RdpChannelPageSnapshot? CaptureRdpChannelPage(RdpChannelSession? session, string channelId);
     bool HasRdpPagePreview(RdpChannelSession? session, string channelId);
@@ -90,6 +94,7 @@ internal interface IRdpChannelPage : ISurfacePage
 
 internal interface IMultiViewPage : ISurfacePage
 {
+    bool SkydiveEnabled { get; }
     IReadOnlyList<string> SurfaceGridChannelIds { get; }
     string RdpSurfaceLayoutMode { get; }
     string RdpSurfaceMainChannel { get; }

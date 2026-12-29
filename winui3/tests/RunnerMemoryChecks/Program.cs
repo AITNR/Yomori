@@ -32,6 +32,8 @@ if (args is ["--task-log-gpu-parity", var assetDirectory, var backend])
 
 var tests = new (string Name, Func<Task> Run)[]
 {
+    ("Skydive: legacy config, independent window preferences and model selection", SkydiveConfigChecks.Run),
+    ("Skydive: HTTP loopback, local consent, caller and listener lifetime", YomoriMcpServer.CheckSkyAgentAsync),
     ("Missing scripts are skipped, not completed", () =>
     {
         var ev = new RdpTaskEvent { Kind = RdpEventKinds.TaskDone, TaskName = "fixture", IsAbnormal = true,
@@ -2563,12 +2565,13 @@ sealed class PollFailureGateway : IRdpChannelGateway
     public bool WriteCommand(RdpCommand command) => true;
     public void ResetStatus(string commandId) { }
     public RdpStatus? TryReadStatus() => StatusError ? throw new IOException("status is temporarily unreadable") : Status;
-    public bool WriteStop(string commandId, bool emergency) => true;
+    internal bool AcceptStop { get; set; } = true;
+    public bool WriteStop(string commandId, bool emergency) => AcceptStop;
     internal List<(string Command, bool ScriptOnly)> Stops { get; } = [];
     public bool WriteStop(string commandId, bool emergency, bool stopScriptOnly)
     {
         Stops.Add((commandId, stopScriptOnly));
-        return true;
+        return AcceptStop;
     }
 
     public void EndLogAnalysis(string commandId)

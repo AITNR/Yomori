@@ -21,8 +21,8 @@ public sealed partial class YomoriMcpServer : IDisposable
     public const int DefaultPort = 23100;
     private const string ServerInstructions =
         "Yomori 多会话远程桌面与自动化任务控制服务（全面放权模式）。" +
-        "仅单通道在线/配置时可省略 channel；yomori_screenshot 自适应优先走 GPU 显存直连返回 1:1 物理像素 PNG（不经过 FreeRDP 压缩），" +
-        "本地视觉程序如需零拷贝高速连续显存帧请使用 yomori_frames；yomori_input 绝对坐标与截图一致，3D 视角旋转用 action=\"move_relative\" + dx/dy，按键支持直观键名（Esc、Enter、Space、F8、Ctrl+C），文本输入用 action=\"type\"。" +
+        "直接键鼠操作只用 yomori_input：先从 yomori_status 读取 ID；指定窗口先用 yomori_window list 取 window_ref。每次都传 channel_id、target、request_id、commands 数组，单步也一样。" +
+        "截图使用 yomori_screenshot；连续显存帧使用 yomori_frames。yomori_skydive 仅用于另行授权的自然语言任务，不用于直接输入。" +
         "yomori_tasks 以及 yomori_config 的 tasks/subtasks 只操作旧版队列；日历任务库与排期使用 yomori_config 的 task_library/calendar，MCP 不会切换日历模式。";
 
     private static readonly string[] SupportedProtocols = { "2025-06-18", "2025-03-26", "2024-11-05" };
@@ -48,10 +48,9 @@ public sealed partial class YomoriMcpServer : IDisposable
             "面向本机 AI/视觉程序的零拷贝显存帧接口。支持拉帧订阅（open/acquire/release/close，d3d11 共享纹理或 bgra8 共享内存，可传 adapter_luid 开独立窗口流）及双槽连续显存管道（pipe_open/pipe_status/pipe_close）。大模型看单帧图请直接用 yomori_screenshot。",
             """{"type":"object","properties":{"action":{"enum":["open","acquire","release","close","pipe_open","pipe_status","pipe_close"]},"channel_id":{"type":"string"},"scope":{"enum":["channel","window"]},"process_exe":{"type":"string"},"adapter_luid":{"type":"string","description":"可选有符号十进制显卡 LUID，用于开启独立窗口流"},"access":{"enum":["observe","control"]},"window_ref":{"type":"string"},"format":{"enum":["d3d11","bgra8"]},"for_input":{"type":"boolean"},"exclude_cursor":{"type":"boolean","description":"open 时为 true 则不绘制鼠标光标（不影响主控预览光标）"},"stream":{"type":"string"},"after_seq":{"type":"integer","minimum":0},"after_input_sequence":{"type":"integer","minimum":1},"diagnostics":{"type":"boolean"},"source_seq":{"type":"integer","minimum":1},"timeout_ms":{"type":"integer","minimum":1,"maximum":5000},"client_pid":{"type":"integer","minimum":1,"description":"pipe_open 时传入本机读者进程 PID"},"window":{"type":"object","description":"pipe_open 时传入目标窗口对象 {channel_id, process_exe, adapter_luid, window_ref}"}},"required":["action"],"additionalProperties":false}""",
             readOnly: false, destructive: false, idempotent: false),
-        Tool("yomori_input", "执行无状态键鼠与文本输入",
-            "向已连接通道执行原子桌面输入：click / double_click / move / move_relative / drag / wheel / key / chord / type。3D 锁光标视角旋转用 action=\"move_relative\" + dx/dy（可选 steps、step_delay_ms、button）；按键支持键名（Esc、Enter、F8、Ctrl+C）及非修饰多键同时按住（keys=[\"W\",\"Shift\"] 或 action=\"chord\"）；文本输入用 action=\"type\" + text。",
-            """{"type":"object","properties":{"channel":{"type":"string","description":"通道名、用户名或 ID；单通道在线时可省略"},"action":{"type":"string","enum":["click","double_click","move","move_relative","drag","wheel","key","chord","type"],"description":"输入类型"},"x":{"type":"integer","minimum":0,"description":"目标横坐标（绝对鼠标动作必填）"},"y":{"type":"integer","minimum":0,"description":"目标纵坐标（绝对鼠标动作必填）"},"dx":{"type":"integer","minimum":-20000,"maximum":20000,"description":"相对水平位移像素（move_relative 使用，正数向右、负数向左，默认 0；dx 与 dy 至少一项非零）"},"dy":{"type":"integer","minimum":-20000,"maximum":20000,"description":"相对垂直位移像素（move_relative 使用，正数向下、负数向上，默认 0；dx 与 dy 至少一项非零）"},"steps":{"type":"integer","minimum":1,"maximum":100,"description":"move_relative 分段次数（1–100）；省略时按每段 ≤100 像素自动分段"},"step_delay_ms":{"type":"integer","minimum":0,"maximum":200,"description":"move_relative 每段间隔毫秒（0–200）；省略时多段默认 10、单段默认 0"},"end_x":{"type":"integer","minimum":0,"description":"拖拽终点横坐标（drag 必填）"},"end_y":{"type":"integer","minimum":0,"description":"拖拽终点纵坐标（drag 必填）"},"delta":{"type":"integer","minimum":-24,"maximum":24,"description":"滚轮格数（正数向上滚，负数向下滚）"},"key":{"type":"string","description":"键名或组合键，如 Esc、Enter、Space、F8、Up、Ctrl+C、W+Shift"},"keys":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":4,"description":"可选同时按住的键名列表（1–4 个，支持非修饰键如 [\"W\",\"Shift\"] 或 [\"W\",\"D\"]；与 key 二选一）"},"text":{"type":"string","maxLength":2000,"description":"action=\"type\" 时输入的中英文文本"},"scancode":{"type":"integer","minimum":1,"maximum":255,"description":"可选硬件扫描码兜底"},"extended":{"type":"boolean","description":"扫描码扩展键标志"},"hold_ms":{"type":"integer","minimum":0,"maximum":6000,"description":"按住或拖拽持续毫秒数"},"button":{"type":"string","enum":["left","right","middle"],"description":"鼠标按键：click/double_click/drag 默认 left；move_relative 省略时不按键，显式传入时按住移动后自动释放"}},"required":["action"],"additionalProperties":false}""",
-            readOnly: false, destructive: false, idempotent: false),
+        Tool("yomori_input", "在一个副会话执行有序键鼠动作",
+            "唯一直接输入入口。target.scope 为 desktop 或 window（须附 window_ref）。坐标是副会话桌面或窗口客户区物理像素；原始视角增量用 move_relative；scroll 的 120 为一格。press/hold 用 keys 数组，无时长 hold 必须在同组 release。最多 64 项、15 秒，按住最多 6 秒。新操作使用随机 request_id，结果不明不得换 ID 重发。",
+            McpInputBatch.Schema(), readOnly: false, destructive: true, idempotent: false),
         Tool("yomori_window", "枚举、激活、恢复或关闭通道窗口",
             "list 枚举副会话可见窗口（可选按 process_exe 筛选）；activate 置前指定进程窗口；restore 恢复最小化窗口；close 向目标窗口发送 WM_CLOSE 优雅关闭窗口。",
             """{"type":"object","properties":{"action":{"enum":["list","activate","restore","close"],"description":"默认 list"},"channel":{"type":"string","description":"通道名、用户名或 ID；单通道在线时可省略"},"channel_id":{"type":"string"},"process_exe":{"type":"string","description":"目标进程文件名（如 game.exe），activate/restore/close 必填"},"window_ref":{"type":"string","description":"可选窗口引用"}},"additionalProperties":false}""",
@@ -79,6 +78,7 @@ public sealed partial class YomoriMcpServer : IDisposable
     private readonly McpScriptPort _scripts;
     private readonly McpStatusPort _status;
     private readonly McpDesktopPort _desktop;
+    private readonly McpSkyPort _sky;
     private readonly IMcpTaskStart _taskStart;
     private readonly IMcpQueue _queue;
     private readonly DispatcherQueue _dispatcher;
@@ -100,10 +100,11 @@ public sealed partial class YomoriMcpServer : IDisposable
 
     internal YomoriMcpServer(DispatcherQueue dispatcher, Action<string> log,
         IMcpTaskStart taskStart, IMcpQueue queue, McpEditPort edits, McpCalendarPort calendar,
-        McpScriptPort scripts, McpStatusPort status, McpDesktopPort desktop)
+        McpScriptPort scripts, McpStatusPort status, McpDesktopPort desktop, McpSkyPort sky)
     {
         (_dispatcher, _log) = (dispatcher, log);
         (_edits, _calendar, _scripts, _status, _desktop) = (edits, calendar, scripts, status, desktop);
+        _sky = sky;
         _taskStart = taskStart;
         _queue = queue;
         _access = new LocalMcpAccess(Environment.GetEnvironmentVariable("YOMORI_MCP_TOKEN"));
@@ -119,8 +120,8 @@ public sealed partial class YomoriMcpServer : IDisposable
     // Used by Windows verification hosts, never by JSON-RPC or application settings.
     internal YomoriMcpServer(DispatcherQueue dispatcher, Action<string> log, IMcpTaskStart taskStart,
         IMcpQueue queue, McpEditPort edits, McpCalendarPort calendar, McpScriptPort scripts,
-        McpStatusPort status, McpDesktopPort desktop, string packageRoot, ScriptPackageTestTransport transport)
-        : this(dispatcher, log, taskStart, queue, edits, calendar, scripts, status, desktop)
+        McpStatusPort status, McpDesktopPort desktop, McpSkyPort sky, string packageRoot, ScriptPackageTestTransport transport)
+        : this(dispatcher, log, taskStart, queue, edits, calendar, scripts, status, desktop, sky)
     {
         if (!ScriptSetup.LocalPath(packageRoot) || Path.Exists(packageRoot))
             throw new ArgumentException("The isolated package root must be a new local directory.", nameof(packageRoot));
@@ -238,11 +239,11 @@ public sealed partial class YomoriMcpServer : IDisposable
                 if (!ct.IsCancellationRequested) FailureLog.Write("mcp-server.accept-request", error);
                 break;
             }
-            _ = Task.Run(() => HandleHttpAsync(ctx));
+            _ = Task.Run(() => HandleHttpAsync(ctx, ct));
         }
     }
 
-    private async Task HandleHttpAsync(HttpListenerContext ctx)
+    private async Task HandleHttpAsync(HttpListenerContext ctx, CancellationToken acceptedBy)
     {
         try
         {
@@ -282,7 +283,7 @@ public sealed partial class YomoriMcpServer : IDisposable
                 var replies = new List<object>();
                 foreach (var item in root.EnumerateArray())
                 {
-                    var single = await ProcessRpcObjectAsync(item, ctx.Request).ConfigureAwait(false);
+                    var single = await ProcessRpcObjectAsync(item, ctx.Request, acceptedBy).ConfigureAwait(false);
                     if (single is not null) replies.Add(single);
                 }
                 if (replies.Count == 0) { ctx.Response.StatusCode = 202; return; }
@@ -295,7 +296,7 @@ public sealed partial class YomoriMcpServer : IDisposable
                 return;
             }
 
-            var reply = await ProcessRpcObjectAsync(root, ctx.Request).ConfigureAwait(false);
+            var reply = await ProcessRpcObjectAsync(root, ctx.Request, acceptedBy).ConfigureAwait(false);
             if (reply is null) { ctx.Response.StatusCode = 202; return; }
             await WriteJsonAsync(ctx, 200, reply).ConfigureAwait(false);
         }
@@ -318,7 +319,7 @@ public sealed partial class YomoriMcpServer : IDisposable
         }
     }
 
-    private async Task<object?> ProcessRpcObjectAsync(JsonElement req, HttpListenerRequest http)
+    private async Task<object?> ProcessRpcObjectAsync(JsonElement req, HttpListenerRequest http, CancellationToken acceptedBy)
     {
         var hasId = req.TryGetProperty("id", out var idProp) && idProp.ValueKind is not JsonValueKind.Undefined;
         var reqId = hasId ? (JsonElement?)idProp.Clone() : null;
@@ -332,11 +333,11 @@ public sealed partial class YomoriMcpServer : IDisposable
             {
                 "initialize" => BuildInitializeResult(req),
                 "ping" => new { },
-                "tools/list" => new { tools = ToolDefinitions },
+                "tools/list" => new { tools = await DiscoverSkyToolsAsync(http, acceptedBy).ConfigureAwait(false) },
                 "resources/list" => new { resources = Array.Empty<object>() },
                 "resources/templates/list" => new { resourceTemplates = Array.Empty<object>() },
                 "prompts/list" => new { prompts = Array.Empty<object>() },
-                "tools/call" => await DispatchToolAsync(req, http).ConfigureAwait(false),
+                "tools/call" => await DispatchToolAsync(req, http, acceptedBy).ConfigureAwait(false),
                 _ => throw new McpRpcException(-32601, $"未知方法：{method}"),
             };
             return new { jsonrpc = "2.0", id = reqId, result };
@@ -368,7 +369,7 @@ public sealed partial class YomoriMcpServer : IDisposable
         };
     }
 
-    private async Task<object> DispatchToolAsync(JsonElement root, HttpListenerRequest http)
+    private async Task<object> DispatchToolAsync(JsonElement root, HttpListenerRequest http, CancellationToken acceptedBy)
     {
         if (!root.TryGetProperty("params", out var p) || p.ValueKind != JsonValueKind.Object) throw new McpRpcException(-32602, "缺少 params");
         var tool = p.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
@@ -378,16 +379,21 @@ public sealed partial class YomoriMcpServer : IDisposable
             http.Headers["X-Yomori-Mcp-Token"] ?? http.QueryString["token"]))
             return Err("本机已配置 YOMORI_MCP_TOKEN，请发送有效的 Authorization: Bearer 令牌");
 
+        if (tool == "yomori_input")
+            return hasArgs ? await InputAsync(a, http, acceptedBy).ConfigureAwait(false) : Err(McpInputBatch.Migration);
+        if (tool == "yomori_skydive")
+            return hasArgs ? await SkyAgentAsync(a, http, acceptedBy).ConfigureAwait(false) : Err("SKY_ARGUMENTS");
         if (tool is "yomori_frames" or "yomori_window_frames_open" or "yomori_frame_stream")
         {
             if (!hasArgs) return Err("缺少帧操作参数");
-            if (tool == "yomori_frame_stream") return await FramePipeAsync(a).ConfigureAwait(false);
+            if (!SkyListenerCurrent(acceptedBy)) return Err("MCP 已关闭");
+            if (tool == "yomori_frame_stream") return await FramePipeAsync(a, acceptedBy).ConfigureAwait(false);
             if (tool == "yomori_window_frames_open")
             {
                 if (!WindowFrameOpen.TryParse(a, out var request, "slot")) return Err("WINDOW_ARGUMENTS_INVALID");
-                return await StartFrameAsync(request.Channel, request.Exe, "window", request.Format, request.Access == "control", request.Luid, request).ConfigureAwait(false);
+                return await StartFrameAsync(acceptedBy, request.Channel, request.Exe, "window", request.Format, request.Access == "control", request.Luid, request).ConfigureAwait(false);
             }
-            return await FramesAsync(a).ConfigureAwait(false);
+            return await FramesAsync(a, acceptedBy).ConfigureAwait(false);
         }
 
         if (tool == "yomori_config")
@@ -395,17 +401,16 @@ public sealed partial class YomoriMcpServer : IDisposable
         if (tool == "yomori_scripts")
             return hasArgs ? await ScriptsAsync(a).ConfigureAwait(false) : Err("缺少脚本操作参数");
         if (tool == "yomori_window")
-            return await WindowToolAsync(hasArgs ? a : EmptyObject).ConfigureAwait(false);
+            return await WindowToolAsync(hasArgs ? a : EmptyObject, acceptedBy).ConfigureAwait(false);
 
         var args = hasArgs ? a.Deserialize<ToolArgs>(JsonRead) ?? new ToolArgs() : new ToolArgs();
         return tool switch
         {
             "yomori_status" => await StatusAsync(args).ConfigureAwait(false),
-            "yomori_screenshot" or "yomori_observe" => await ScreenshotAsync(args).ConfigureAwait(false),
+            "yomori_screenshot" or "yomori_observe" => await ScreenshotAsync(args, acceptedBy).ConfigureAwait(false),
             "yomori_connect" => await ConnectAsync(args).ConfigureAwait(false),
-            "yomori_input" => await InputAsync(args).ConfigureAwait(false),
-            "yomori_tasks" => await TasksAsync(args).ConfigureAwait(false),
-            "yomori_stop" => await StopAsync(args).ConfigureAwait(false),
+            "yomori_tasks" => await TasksAsync(args, acceptedBy).ConfigureAwait(false),
+            "yomori_stop" => await StopAsync(args, acceptedBy).ConfigureAwait(false),
             _ => throw new McpRpcException(-32602, $"未知工具：{tool}"),
         };
     }
@@ -456,7 +461,7 @@ public sealed partial class YomoriMcpServer : IDisposable
         });
     });
 
-    private async Task<object> ScreenshotAsync(ToolArgs args)
+    private async Task<object> ScreenshotAsync(ToolArgs args, CancellationToken lifetime)
     {
         var (ch, err) = await ResolveChannelAsync(args.EffectiveChannel, preferConnected: true).ConfigureAwait(false);
         if (ch is null) return Err(err);
@@ -477,18 +482,19 @@ public sealed partial class YomoriMcpServer : IDisposable
                 var bridge = await FrameBridgeAsync(ch.Id, server).ConfigureAwait(false);
                 if (bridge is not null)
                 {
-                    (winReply, _) = await CapturePngAsync(ch.Id, server, bridge, processExe, null, 0, null).ConfigureAwait(false);
+                    (winReply, _) = await CapturePngAsync(lifetime, ch.Id, server, bridge, processExe, null, 0, null).ConfigureAwait(false);
                     source = "direct_gpu_window";
                 }
                 else
                 {
-                    (winReply, _) = await server.CaptureWindowAsync(processExe, CancellationToken.None).ConfigureAwait(false);
+                    (winReply, _) = await server.CaptureWindowAsync(processExe, lifetime).ConfigureAwait(false);
                 }
             }
             catch (Exception error)
             {
                 FailureLog.Write("mcp-screenshot.window-gpu-fallback", error, ch.Id, level: FailureLog.Level.Info, localOnly: true, coalesce: true);
-                (winReply, _) = await server.CaptureWindowAsync(processExe, CancellationToken.None).ConfigureAwait(false);
+                lifetime.ThrowIfCancellationRequested();
+                (winReply, _) = await server.CaptureWindowAsync(processExe, lifetime).ConfigureAwait(false);
                 source = "agent_window_fallback";
             }
             if (!winReply.Ok || string.IsNullOrEmpty(winReply.Data))
@@ -514,13 +520,14 @@ public sealed partial class YomoriMcpServer : IDisposable
         {
             try
             {
-                reply = await CaptureDesktopSnapshotAsync(ch.Id, server, args.Xywh, call.MaxWidth, excludeCursor).ConfigureAwait(false);
+                reply = await CaptureDesktopSnapshotAsync(lifetime, ch.Id, server, args.Xywh, call.MaxWidth, excludeCursor).ConfigureAwait(false);
                 captureSource = "direct_gpu";
             }
             catch (Exception error)
             {
                 FailureLog.Write("mcp-desktop.snapshot-fallback", error, ch.Id, level: FailureLog.Level.Info, localOnly: true, coalesce: true);
-                reply = await server.CallMcpAsync(call, TimeSpan.FromSeconds(10), CancellationToken.None).ConfigureAwait(false);
+                lifetime.ThrowIfCancellationRequested();
+                reply = await server.CallMcpAsync(call, TimeSpan.FromSeconds(10), lifetime).ConfigureAwait(false);
                 captureSource = "agent_fallback";
             }
         }
@@ -531,7 +538,7 @@ public sealed partial class YomoriMcpServer : IDisposable
                 var bridge = await FrameBridgeAsync(ch.Id, server).ConfigureAwait(false);
                 if (bridge is not null)
                 {
-                    reply = (await CapturePngAsync(ch.Id, server, bridge, null, args.Xywh, call.MaxWidth, null, excludeCursor: excludeCursor).ConfigureAwait(false)).Reply;
+                    reply = (await CapturePngAsync(lifetime, ch.Id, server, bridge, null, args.Xywh, call.MaxWidth, null, excludeCursor: excludeCursor).ConfigureAwait(false)).Reply;
                     captureSource = "direct_gpu";
                 }
             }
@@ -539,7 +546,8 @@ public sealed partial class YomoriMcpServer : IDisposable
             {
                 FailureLog.Write("mcp-desktop.bridge-fallback", error, ch.Id, level: FailureLog.Level.Info, localOnly: true, coalesce: true);
             }
-            reply ??= await server.CallMcpAsync(call, TimeSpan.FromSeconds(10), CancellationToken.None).ConfigureAwait(false);
+            lifetime.ThrowIfCancellationRequested();
+            reply ??= await server.CallMcpAsync(call, TimeSpan.FromSeconds(10), lifetime).ConfigureAwait(false);
         }
 
         if (reply.Ok && string.IsNullOrEmpty(reply.Data))
@@ -592,132 +600,9 @@ public sealed partial class YomoriMcpServer : IDisposable
             : Err($"通道「{targetName}」未在 15 秒内连接就绪（state={ch?.State ?? "未知"}）");
     }
 
-    private async Task<object> InputAsync(ToolArgs args)
+    private Task<object> TasksAsync(ToolArgs args, CancellationToken acceptedBy) => OnUiAsync<object>(() =>
     {
-        var action = (args.Action ?? string.Empty).Trim().ToLowerInvariant();
-        if (action == "key_press") action = "key";
-        if (action is not ("click" or "double_click" or "move" or "move_relative" or "drag" or "wheel" or "key" or "chord" or "type"))
-            return Err($"不支持的输入动作：{args.Action}");
-
-        var (endX, endY) = (args.EndX ?? args.ToX, args.EndY ?? args.ToY);
-        int relDx = 0, relDy = 0, relSteps = 0, relStepDelayMs = 0;
-        var relButton = "";
-        var effectiveKey = args.Key ?? "";
-        if (action is "click" or "double_click" or "move" or "drag" or "wheel")
-        {
-            if (args.X is null || args.Y is null) return Err($"{action} 需要提供目标像素坐标 x 和 y");
-            if (action == "drag" && (endX is null || endY is null)) return Err("drag 需要提供终点像素坐标 end_x 和 end_y");
-            if (action == "wheel" && (args.Delta is null or 0 || Math.Abs(args.Delta.Value) > 24))
-                return Err("wheel 需要提供 [-24, 24] 内的非零整数 delta（正数向上滚，负数向下滚）");
-        }
-        else if (action == "move_relative")
-        {
-            if (args.Dx is null && args.Dy is null)
-                return Err("move_relative 需要提供相对位移 dx 或 dy");
-            relDx = args.Dx ?? 0;
-            relDy = args.Dy ?? 0;
-            if (relDx == 0 && relDy == 0)
-                return Err("move_relative 的 dx 和 dy 不能同时为 0");
-            if (relDx is < -20_000 or > 20_000 || relDy is < -20_000 or > 20_000)
-                return Err("move_relative 的 dx 和 dy 须在 [-20000, 20000] 之间");
-            if (args.Steps is { } requestedSteps)
-            {
-                if (requestedSteps is < 1 or > 100)
-                    return Err("move_relative 的 steps 须在 1 到 100 之间");
-                relSteps = requestedSteps;
-            }
-            else
-            {
-                var peak = Math.Max(Math.Abs(relDx), Math.Abs(relDy));
-                relSteps = Math.Clamp((peak + 99) / 100, 1, 100);
-            }
-            if (args.StepDelayMs is { } requestedDelay)
-            {
-                if (requestedDelay is < 0 or > 200)
-                    return Err("move_relative 的 step_delay_ms 须在 0 到 200 毫秒之间");
-                relStepDelayMs = requestedDelay;
-            }
-            else
-            {
-                relStepDelayMs = relSteps > 1 ? 10 : 0;
-            }
-            if ((relSteps - 1) * relStepDelayMs > 6000)
-                return Err("move_relative 总分段间隔超过 6000 毫秒上限，请减小 steps 或 step_delay_ms");
-            if (!string.IsNullOrWhiteSpace(args.Button))
-            {
-                relButton = args.Button.Trim().ToLowerInvariant();
-                if (relButton is not ("left" or "right" or "middle"))
-                    return Err($"move_relative 不支持的鼠标键：{args.Button}");
-            }
-        }
-        else if (action is "key" or "chord")
-        {
-            if (args.Keys is { Length: > 0 } keyList)
-            {
-                if (!string.IsNullOrWhiteSpace(args.Key))
-                    return Err("key 与 keys 不能同时提供");
-                if (keyList.Length > 4)
-                    return Err("keys 最多支持同时按住 4 个键");
-                var normalized = new List<string>(keyList.Length);
-                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var raw in keyList)
-                {
-                    var item = (raw ?? string.Empty).Trim();
-                    if (item.Length == 0) return Err("keys 中不能包含空键名");
-                    if (item == "+") item = "plus";
-                    else if (item.Contains('+')) return Err($"keys 单项不能包含 '+'：{item}");
-                    if (!seen.Add(item)) return Err($"keys 中包含重复键名：{item}");
-                    normalized.Add(item);
-                }
-                effectiveKey = string.Join("+", normalized);
-            }
-            if (string.IsNullOrWhiteSpace(effectiveKey) && (action == "chord" || args.Scancode is null or <= 0 or > 255))
-                return Err($"{action} 需要提供键名/组合键（key 或 keys）或 1–255 的 scancode");
-        }
-        else if (action == "type" && string.IsNullOrEmpty(args.Text))
-            return Err("type 需要提供非空文本参数 text");
-
-        var (ch, err) = await ResolveChannelAsync(args.EffectiveChannel, preferConnected: true).ConfigureAwait(false);
-        if (ch is null) return Err(err);
-        if (ch.Server is not { IsOnline: true }) return Err($"通道「{ch.Name}」未连接或会话代理离线");
-        if (!ch.Server.SupportsMcpDesktop) return Err($"通道「{ch.Name}」会话代理需升级至 Rust 3.1.0+（当前 {ch.AgentImpl} {ch.AgentVersion}），请在设置页重新部署会话代理");
-        if (action == "move_relative" && !ch.Server.SupportsRelativeMouse)
-            return Err($"通道「{ch.Name}」的 move_relative 需要 Rust {AgentSessionServer.MinimumRelativeMouseVersion}+ 会话代理（当前 {ch.AgentImpl} {ch.AgentVersion}），请通过 yomori_config(agent_deploy) 或设置页重新部署并重连会话代理");
-
-        await _inputGate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            var isRelative = action == "move_relative";
-            var wireOp = action == "chord" ? "key" : action;
-            var call = new McpCallFrame
-            {
-                Op = wireOp,
-                X = isRelative ? relDx : (args.X ?? 0),
-                Y = isRelative ? relDy : (args.Y ?? 0),
-                EndX = endX ?? 0,
-                EndY = endY ?? 0,
-                Delta = isRelative ? relSteps : (args.Delta ?? 0),
-                Key = effectiveKey,
-                Text = args.Text ?? "",
-                Scancode = args.Scancode ?? 0,
-                Extended = args.Extended ?? false,
-                HoldMs = isRelative ? relStepDelayMs : (args.HoldMs ?? 0),
-                Button = isRelative ? relButton : (args.Button ?? "left"),
-            };
-            var timeoutMs = isRelative
-                ? Math.Clamp((relSteps - 1) * relStepDelayMs, 0, 6000) + 5000
-                : Math.Clamp(call.HoldMs, 0, 6000) + (action == "type" ? Math.Min(15_000, call.Text.Length * 15 + 5000) : 5000);
-            var reply = await ch.Server.CallMcpAsync(call, TimeSpan.FromMilliseconds(timeoutMs), CancellationToken.None).ConfigureAwait(false);
-            if (!reply.Ok) return Err(string.IsNullOrEmpty(reply.Error) ? $"输入失败：{action}" : reply.Error);
-            return isRelative
-                ? Ok(new { channelId = ch.Id, channelName = ch.Name, action, dispatched = true, dx = relDx, dy = relDy, steps = relSteps, stepDelayMs = relStepDelayMs, button = string.IsNullOrEmpty(relButton) ? (string?)null : relButton, desktopSize = new[] { reply.SourceWidth, reply.SourceHeight }, executedAtMs = reply.CapturedAtMs })
-                : Ok(new { channelId = ch.Id, channelName = ch.Name, action, dispatched = true, desktopSize = new[] { reply.SourceWidth, reply.SourceHeight }, executedAtMs = reply.CapturedAtMs });
-        }
-        finally { _inputGate.Release(); }
-    }
-
-    private Task<object> TasksAsync(ToolArgs args) => OnUiAsync<object>(() =>
-    {
+        if (!SkyListenerCurrent(acceptedBy)) return Err("MCP 已关闭");
         var act = (args.Action ?? "list").Trim().ToLowerInvariant();
         if (act != "list" && (args.View is not null || args.Limit is not null || args.Cursor is not null))
             return Err("view、limit、cursor 只用于 list，不会启动或修改队列。");
@@ -740,6 +625,7 @@ public sealed partial class YomoriMcpServer : IDisposable
 
         if (act == "stop")
         {
+            if (!SkyListenerCurrent(acceptedBy)) return Err("MCP 已关闭");
             var stopScriptOnly = args.StopScriptOnly == true;
             var stop = _queue.Stop(filterId, stopScriptOnly);
             if (filterId is not null)
@@ -783,26 +669,54 @@ public sealed partial class YomoriMcpServer : IDisposable
 
     private static object BrowseReply(McpBrowse.Result result) => result.Error is string error ? Err(error) : Ok(result.Data!);
 
-    private async Task<object> StopAsync(ToolArgs args)
+    private async Task<object> StopAsync(ToolArgs args, CancellationToken acceptedBy)
     {
-        var targets = await OnUiAsync(() =>
+        if (!SkyListenerCurrent(acceptedBy)) return Err("MCP 已关闭");
+        bool queueStopped = false;
+        var releases = await OnUiAsync(() =>
         {
-            if (args.StopQueue == true) _queue.Stop(null, false);
+            if (!SkyListenerCurrent(acceptedBy)) return Array.Empty<Task<(string Name, string? Failure)>>();
             var all = ListRuntimesUnsafe();
-            if (string.IsNullOrWhiteSpace(args.EffectiveChannel)) return all.Where(x => x.Server is { IsOnline: true, SupportsMcpDesktop: true }).ToList();
-            var m = MatchChannelUnsafe(all, args.EffectiveChannel, preferConnected: false);
-            return m.Channel?.Server is { IsOnline: true, SupportsMcpDesktop: true } ? new List<ChannelRt> { m.Channel } : new List<ChannelRt>();
+            if (!string.IsNullOrWhiteSpace(args.EffectiveChannel))
+            {
+                var match = MatchChannelUnsafe(all, args.EffectiveChannel, preferConnected: false);
+                all = match.Channel is { } single ? [single] : [];
+            }
+            // Acquire each stop hold in this UI turn, before yielding to a replacement session.
+            var work = all.Where(ch => ch.Server is { IsOnline: true, SupportsMcpDesktop: true })
+                .DistinctBy(ch => ch.Server).Select(ReleaseAsync).ToArray();
+            if (args.StopQueue == true && SkyListenerCurrent(acceptedBy)) queueStopped = _queue.Stop(null, false).Requested;
+            return work;
         }).ConfigureAwait(false);
+        var results = await Task.WhenAll(releases).ConfigureAwait(false);
+        if (!SkyListenerCurrent(acceptedBy)) return Err("MCP 已关闭");
+        var failed = results.Where(r => r.Failure != null).Select(r => r.Failure).ToArray();
+        if (failed.Length != 0) return Err($"未能确认以下通道已松开输入：{string.Join("、", failed)}。请核对通道状态。");
+        return Ok(new { stopped = results.Length != 0 || queueStopped, channels = results.Select(r => r.Name).ToArray(), queueStopped });
 
-        foreach (var target in targets) target.Server!.RevokeCaptures();
-        var failed = new List<string>();
-        foreach (var ch in targets)
+        async Task<(string Name, string? Failure)> ReleaseAsync(ChannelRt ch)
         {
-            var reply = await ch.Server!.CallMcpAsync(new McpCallFrame { Op = "release_all" }, TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false);
-            if (!reply.Ok) failed.Add($"{ch.Name}（请求 {reply.Id}）");
+            var server = ch.Server!;
+            if (server.CurrentGeneration is not string generation || server.CaptureEpoch(generation) is not int epoch)
+                return (ch.Name, ch.Name);
+            var target = ChannelControlTarget.Resolve(ch.Id, ch.User, RdpTargets.IsLocal(ch.Host), server);
+            CodexObservationGuard.Writer? hold;
+            lock (_lifecycleGate)
+            {
+                if (!SkyListenerCurrent(acceptedBy)) return (ch.Name, ch.Name);
+                hold = CodexObservationGuard.BeginStop(target, () => server.TryRevokeCaptures(generation, epoch));
+            }
+            if (hold == null) return (ch.Name, ch.Name);
+            try
+            {
+                int releaseEpoch = unchecked(epoch + 1);
+                bool Current() => SkyListenerCurrent(acceptedBy) && server.CaptureEpoch(generation) == releaseEpoch;
+                var reply = await server.CallMcpAsync(generation, new McpCallFrame { Op = "release_all" },
+                    TimeSpan.FromSeconds(2), acceptedBy, Current).ConfigureAwait(false);
+                return (ch.Name, reply.Ok && !reply.DeliveryUncertain && Current() ? null : $"{ch.Name}（请求 {reply.Id}）");
+            }
+            finally { hold.Dispose(); }
         }
-        if (failed.Count != 0) return Err($"未能确认以下通道已松开输入：{string.Join("、", failed)}。请按请求 ID 查看主控与会话代理日志。");
-        return Ok(new { stopped = true, channels = targets.Select(x => x.Name).ToArray(), queueStopped = args.StopQueue == true });
     }
 
     private Task<(ChannelRt? Channel, string Error)> ResolveChannelAsync(string? query, bool preferConnected) =>
@@ -849,7 +763,7 @@ public sealed partial class YomoriMcpServer : IDisposable
         var inputLocked = ClientModes.UsesMstscax(mode)
             ? _desktop.IsMstscaxInputLocked(c.Id)
             : _desktop.IsSurfaceInputLocked(c.Id);
-        return new ChannelRt(c.Id, c.DisplayName, c.User, state, mode, srv?.IsOnline == true, srv?.Implementation ?? "", srv?.AgentVersion ?? "", srv?.Integrity ?? "", srv?.SupportsMcpDesktop == true, inputLocked, c.DesktopWidth, c.DesktopHeight, srv, c.Name);
+        return new ChannelRt(c.Id, c.DisplayName, c.User, state, mode, srv?.IsOnline == true, srv?.Implementation ?? "", srv?.AgentVersion ?? "", srv?.Integrity ?? "", srv?.SupportsMcpDesktop == true, inputLocked, c.DesktopWidth, c.DesktopHeight, srv, c.Name, c.Host);
     }
 
     private Task<T> OnUiAsync<T>(Func<T> fn)
@@ -880,7 +794,7 @@ public sealed partial class YomoriMcpServer : IDisposable
     private static object Ok(object data) => new { content = new[] { new { type = "text", text = JsonSerializer.Serialize(data, JsonWrite) } }, structuredContent = data };
     private static object Err(string message) => new { isError = true, content = new[] { new { type = "text", text = message } } };
 
-    private sealed record ChannelRt(string Id, string Name, string User, string State, string Mode, bool AgentOnline, string AgentImpl, string AgentVersion, string AgentIntegrity, bool McpReady, bool InputLocked, int Width, int Height, AgentSessionServer? Server, string ConfiguredName);
+    private sealed record ChannelRt(string Id, string Name, string User, string State, string Mode, bool AgentOnline, string AgentImpl, string AgentVersion, string AgentIntegrity, bool McpReady, bool InputLocked, int Width, int Height, AgentSessionServer? Server, string ConfiguredName, string Host);
     private sealed record ToolArgs
     {
         [JsonPropertyName("channel")] public string? Channel { get; init; }
@@ -900,24 +814,6 @@ public sealed partial class YomoriMcpServer : IDisposable
         [JsonPropertyName("xywh")] public int[]? Xywh { get; init; }
         [JsonPropertyName("max_width")] public int? MaxWidth { get; init; }
         [JsonPropertyName("action")] public string? Action { get; init; }
-        [JsonPropertyName("x")] public int? X { get; init; }
-        [JsonPropertyName("y")] public int? Y { get; init; }
-        [JsonPropertyName("dx")] public int? Dx { get; init; }
-        [JsonPropertyName("dy")] public int? Dy { get; init; }
-        [JsonPropertyName("steps")] public int? Steps { get; init; }
-        [JsonPropertyName("step_delay_ms")] public int? StepDelayMs { get; init; }
-        [JsonPropertyName("end_x")] public int? EndX { get; init; }
-        [JsonPropertyName("end_y")] public int? EndY { get; init; }
-        [JsonPropertyName("to_x")] public int? ToX { get; init; }
-        [JsonPropertyName("to_y")] public int? ToY { get; init; }
-        [JsonPropertyName("delta")] public int? Delta { get; init; }
-        [JsonPropertyName("key")] public string? Key { get; init; }
-        [JsonPropertyName("keys")] public string[]? Keys { get; init; }
-        [JsonPropertyName("text")] public string? Text { get; init; }
-        [JsonPropertyName("scancode")] public int? Scancode { get; init; }
-        [JsonPropertyName("extended")] public bool? Extended { get; init; }
-        [JsonPropertyName("hold_ms")] public int? HoldMs { get; init; }
-        [JsonPropertyName("button")] public string? Button { get; init; }
         [JsonIgnore] public string? EffectiveChannel => !string.IsNullOrWhiteSpace(Channel) ? Channel : ChannelId;
     }
 

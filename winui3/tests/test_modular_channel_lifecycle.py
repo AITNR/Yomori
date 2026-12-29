@@ -131,19 +131,24 @@ class ChannelLifecycleChecks(unittest.TestCase):
                      "DeployAgent(", "RegisterAgentAutoStartForGate(targets)")
         vm = source("MainViewModel")
         gate = block(vm, "Task<bool> EnsureChannelAgentsAsync(")
-        self.assertIn('_agentPreflight.EnsureAsync(channels, allowInteractiveRepair, current, snapshot)', gate)
+        self.assertIn('_agentPreflight.EnsureAsync(channels, allowInteractiveRepair, current, snapshot, included: included)', gate)
         preflight = (APP / 'Application/Runs/AgentPreflight.cs').read_text(encoding='utf-8-sig')
         gate = block(preflight, 'Task<AgentReadiness> EnsureAsync(')
         self.ordered(gate, 'original = Capture()', '_gate.WaitAsync(cancellation)', 'if (!await StillCurrent())',
-                     'var targets = original.Select(', 'while (true)', 'finally { if (entered) _gate.Release(); }')
-        self.ordered(gate, 'var live = Capture();', 'ReferenceEquals(before.Original, after.Original)', 'before.Target == after.Target')
+                     'while (true)', 'finally { if (entered) _gate.Release(); }')
+        self.ordered(gate, 'var live = Capture();', 'ReferenceEquals(before.Original, after.Original)', 'before.Target == after.Target',
+                     'targets = original.Where((_, index) => included?.Invoke(selected[index].Id) != false)',
+                     '.Select(item => item!.Value.Target).Distinct().ToArray();')
         loop = block(gate, 'while (true)')
         self.ordered(loop, 'targets.Select(CheckChannelAgentAsync)', 'checks.Where(check => !check.Ready)',
-                     'if (!await StillCurrent())', 'if (gaps.Length == 0) return AgentReadiness.Ready;',
+                     'if (!await StillCurrent())', 'gaps = gaps.Where(gap => targets.Contains(gap.Channel))',
+                     'if (gaps.Length == 0) return AgentReadiness.Ready;',
                      'if (!allowInteractiveRepair) return AgentReadiness.Missing;', 'gap.IsLocal && RdpTargets.IsLocal(',
-                     'if (Valid()) prompt = effects.Confirm(', 'await prompt;', 'if (!await StillCurrent())',
+                     'if (!Valid()) return;', 'prompt = gaps.All(gap => targets.Contains(gap.Channel))',
+                     'effects.Confirm(gaps, previous)', 'await prompt;', 'if (!await StillCurrent())',
                      'if (choice != AgentChoice.Repair) continue;', 'if (local.Length == 0)',
-                     'if (Valid()) repair = effects.Repair(local)', 'previous = await repair;',
+                     'if (!Valid()) return;', 'var remaining = local.Where(gap => targets.Contains(gap.Channel))',
+                     'remaining.Length == 0 ? Task.FromResult(previous) : effects.Repair(remaining)', 'previous = await repair;',
                      'if (!await StillCurrent()) return AgentReadiness.Stale;')
         self.assertNotRegex(loop.split('previous = await repair;', 1)[1], r'return AgentReadiness.Ready|\bbreak\b')
         adapter = source('MainViewModel.AgentEffects')

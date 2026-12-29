@@ -46,6 +46,9 @@ internal sealed class AgentPreflightChecks : IAgentPreflightEffects
         var stopped = false;
         e._duringPrompt = () => stopped = true;
         Require(await gate.EnsureAsync([e._live], true, () => !stopped) == AgentReadiness.Stale && e._repairs == 0);
+        stopped = false;
+        Require(await gate.EnsureAsync([e._live], true, included: _ => !stopped) == AgentReadiness.Ready &&
+            stopped && e._repairs == 0); // Scope withdrawn while the repair prompt was open.
         e._duringPrompt = null;
         e._waiting = new(TaskCreationOptions.RunContinuationsAsynchronously);
         using var cancel = new CancellationTokenSource();

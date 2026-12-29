@@ -324,6 +324,8 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
             return false;
         }
 
+        if (virtualKey == 0x77 && isDown && GetForegroundWindow() == window.Handle &&
+            Yomori.Services.CodexObservationGuard.StopAutomation()) return true;
         // F11（0x7A）：退出全屏。只看全屏窗是否前台，不看会话是否就绪。
         if (GetForegroundWindow() == window.Handle && virtualKey == VkF11)
         {

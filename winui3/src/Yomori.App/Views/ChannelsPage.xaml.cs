@@ -851,6 +851,17 @@ public sealed partial class ChannelsPage : Page
     /// 文本类字段（名称 / 主机 / 账户 / 桥目录）没有"选中即保存"的时机，
     /// 失焦时轻量落盘一次，免得用户填完直接切页面就丢了。
     /// </summary>
+    private void OnControlLockChanged(object sender, RoutedEventArgs e)
+    {
+        if (sender is not ToggleSwitch { IsLoaded: true } toggle || VM.SelectedChannel is not { } channel ||
+            toggle.IsOn == channel.AllInputLocked) return;
+        if (!VM.SetControlLock(channel, toggle.IsOn))
+        {
+            toggle.IsOn = channel.AllInputLocked;
+            VM.AppendLog("[通道] 全部输入锁保存失败，已恢复原设置。");
+        }
+    }
+
     private void OnChannelFieldLostFocus(object sender, RoutedEventArgs e)
     {
         // 目标主机：把环回写法当场纠正成 127.0.0.2 并回显。

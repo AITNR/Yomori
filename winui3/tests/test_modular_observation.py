@@ -43,10 +43,18 @@ class ModularObservationWiring(unittest.TestCase):
         self.assertIn('appendOnly ? "mcp" : "scope"', self.owner)
         self.assertIn('Runs.StartScopeAsync(originalBatch, id, plan, appendOnly: false)', before)
         self.assertIn('appendOnly: true', source(WINUI / 'src/Yomori.App/Application/Runs/McpRunPort.cs'))
-        pending_record = section(self.owner, 'private void RequestStop(', 'internal void Observe(')
+        pending_record = section(self.owner, 'private bool RequestStop(', 'internal void Observe(')
+        self.assertIn('effects.StopRejected(run))) return false;', pending_record)
         self.assertIn('run.AwaitingCalendarFailureRecord && !run.HasCommand && !batch.IsLaunchReserved(run)', pending_record)
         self.assertIn('ReferenceEquals(batch, _batch) && batch.IsPending(run)', pending_record)
         self.assertEqual(calls.findall(pending_record), ['Fail(run, "已停止", batch.Id, null);'])
+        rejected = 'FinishStartupOnUiAsync(session, CodexObservationGuard.BusyReason, commandId, commandId: commandId);'
+        admission, transport = reserved.split('private async Task RunChannelCoreAsync(', 1)
+        for body, guard in ((admission, 'if (sharing?.Blocked == true)'),
+                            (transport, 'if (controlRevoked.IsCancellationRequested || !owner.Allows(channel.Id) || !session.TryAttachInputOwner(owner))')):
+            self.assertEqual(body.count(rejected), 1)
+            self.assertIn(rejected, body.split(guard, 1)[1].split('return;', 1)[0])
+        reserved = reserved.replace(rejected, '')
         for code, count, suffix in (
             (before, 7, r", (?:batchId|batch\.Id|_runBatch\.Id), commandId: null\);$"),
             (self.owner.replace(pending_record, '', 1), 5, r", batch\.Id, null\)\)?;$"),
@@ -98,7 +106,7 @@ class ModularObservationWiring(unittest.TestCase):
 
     def test_write_facts_carry_the_real_command_id(self):
         self.assertIn('var commandId = Guid.NewGuid().ToString("N")[..12]', self.launch)
-        self.assertIn("RunChannelCoreAsync(batch, session, tasks, commandId, policy, calendar)", self.launch)
+        self.assertIn("RunChannelCoreAsync(batch, session, tasks, commandId, policy, calendar, sharing!.Token)", self.launch)
         self.assertIn("var command = new RdpCommand { Id = commandId,", self.core)
         for fact in ("WriteStarted", "WriteFailed", "Rejected", "Acknowledged", "TimedOut"):
             self.assertRegex(self.core, rf"DispatchFactKind\.{fact}, [^;]*?commandId: command\.Id\){{1,2}};")

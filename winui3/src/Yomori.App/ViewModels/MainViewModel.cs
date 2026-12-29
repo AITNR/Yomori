@@ -135,8 +135,9 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
     private int _runTaskErrorCount;
 
-    public MainViewModel(bool initializationCompleted)
+    internal MainViewModel(bool initializationCompleted, Yomori.UseCases.Skydive.CodexSessionCoordinator skydive)
     {
+        CodexSessions = skydive;
         Runs = new RunSessionOwner(this);
         _agentPreflight = new(this);
         _calendar = new(_scheduler, CalendarPlans, Runs, this);
@@ -206,6 +207,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         MstscaxVisibilityGate.Resumed += ResumeAllMstscaxHosts;
 
         Config = _configManager.LoadForStartup(initializationCompleted);
+        RefreshControlLocks();
         try
         {
             if (!ScriptTaskIdentity.Migrate(Config.Tasks, [], null,
@@ -1703,6 +1705,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     /// </summary>
     private void HookRdpForAutoSave()
     {
+        RefreshControlLocks();
         if (!_autoSaveEnabled)
         {
             return;
@@ -1756,7 +1759,12 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         ScheduleAutoSave();
     }
 
-    private void OnNestedConfigChangedForAutoSave(object? sender, PropertyChangedEventArgs e) => ScheduleAutoSave();
+    private void OnNestedConfigChangedForAutoSave(object? sender, PropertyChangedEventArgs e)
+    {
+        if (sender is RdpChannel && e.PropertyName is nameof(RdpChannel.Host) or nameof(RdpChannel.User) or nameof(RdpChannel.Id))
+            RefreshControlLocks();
+        ScheduleAutoSave();
+    }
 
     /// <summary>设置页直接绑到 <see cref="AppConfig"/> 的那些字段（关机 / 退出 / 自启 / 主题 / 更新…）。</summary>
     private void OnConfigChangedForAutoSave(object? sender, PropertyChangedEventArgs e) => ScheduleAutoSave();
@@ -2611,11 +2619,11 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     }
 
     private async Task<bool> EnsureChannelAgentsAsync(IEnumerable<RdpChannel> channels, bool allowInteractiveRepair = true,
-        Func<bool>? current = null, bool snapshot = false)
+        Func<bool>? current = null, bool snapshot = false, Func<string, bool>? included = null)
     {
         try
         {
-            var result = await _agentPreflight.EnsureAsync(channels, allowInteractiveRepair, current, snapshot);
+            var result = await _agentPreflight.EnsureAsync(channels, allowInteractiveRepair, current, snapshot, included: included);
             if (result == AgentReadiness.Stale)
             {
                 FailureLog.Write("agent-preflight.configuration-changed", level: FailureLog.Level.Warning);
@@ -3084,6 +3092,13 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         try
         {
             var clock = Stopwatch.StartNew();
+            bool sharing = false;
+            await RunOnUiThreadAsync(() => { sharing = CodexSessions.HeaderOwns; });
+            if (sharing)
+            {
+                await RunOnUiThreadAsync(() => AppendLog("Skydive 仍在共享，已跳过本轮自动关机。"));
+                return;
+            }
             var result = await ShutdownService.ScheduleAsync(delay);
             if (!result.Ok)
             {
@@ -5208,6 +5223,8 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             EnqueueUi(() =>
             {
                 if (!ReferenceEquals(GetMstscaxSurface(channelId), surface)) return;
+                if (_mstscaxTargets.TryGetValue(channelId, out var target) && ReferenceEquals(surface, target.Connection) && RdpTargets.IsLocal(target.Host))
+                    _ = CodexSessions.RecheckAfterLogoffAsync();
                 AppendLog($"[mstscax] 通道「{channelId}」已收到远程登录完成事件。");
                 SurfaceRefreshRequested?.Invoke();
             }, channelId, "surface-login-completed");
@@ -5574,6 +5591,16 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         return channel is null ? null : FindExistingAgentServer(channel);
     }
 
+    // Read-only preflight for the experimental pop-out; never create or restart a gateway here.
+    internal (string Host, string User, string Generation)? InputProbeTarget(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id) || !IsSurfacePoppedOut(id) || !CanActivateWindow(id)) return null;
+        var channel = Config.Rdp.Channels.FirstOrDefault(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase));
+        if (channel is null || AutomationBlocksManual(channel.Id) || channel.InputLocked || _agentSessions.IsBusyForDailyPlan(channel)) return null;
+        var generation = _agentSessions.TryGetServer(channel)?.CurrentGeneration;
+        return generation is null ? null : (channel.Host, channel.User, generation);
+    }
+
     /// <summary>供本机 MCP 无弹窗发起指定通道连接（不弹阻塞对话框，兼容全部四种远程连接方式）。</summary>
     public async Task<(bool Started, string Error)> ConnectChannelFromMcpAsync(string channelId)
     {
@@ -5719,7 +5746,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     /// </summary>
     /// <summary>这条通道的 mstscax 画面是否已锁定本机输入。</summary>
     public bool IsMstscaxInputLocked(string? channelId)
-        => SurfaceChannelPreference(channelId)?.InputLocked == true
+        => AllInputLocked(channelId) || SurfaceChannelPreference(channelId)?.InputLocked == true
            || (_channelMstscax.TryGetValue(channelId ?? string.Empty, out var surface)
                && !surface.InputEnabled
                && !IsMstscaxLayoutLocked(channelId));
@@ -5775,7 +5802,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         }
 
         var manual = manualLocked ?? SurfaceChannelPreference(key)?.InputLocked == true;
-        var locked = !_mstscaxFullScreenInput.ContainsKey(key) && (manual || IsMstscaxLayoutLocked(key));
+        var locked = AutomationBlocksManual(key) || (!_mstscaxFullScreenInput.ContainsKey(key) && (manual || IsMstscaxLayoutLocked(key)));
         return surface.SetInputEnabled(!locked, AppendLog) ? locked : null;
     }
 
@@ -5836,6 +5863,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     /// </summary>
     public bool? SetMstscaxInputLocked(string? channelId, bool locked)
     {
+        if (AllInputLocked(channelId)) return true;
         var key = channelId ?? string.Empty;
         if (!_channelMstscax.TryGetValue(key, out var surface) || surface.HostHwnd == IntPtr.Zero)
         {
@@ -6225,7 +6253,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     /// 没有内嵌连接时恒为 false —— 没画面就没得锁。
     /// </summary>
     public bool IsSurfaceInputLocked(string? channelId)
-        => (_embeds.TryGetValue(channelId ?? string.Empty, out var conn) && conn.InputLocked)
+        => AllInputLocked(channelId) || (_embeds.TryGetValue(channelId ?? string.Empty, out var conn) && conn.InputLocked)
            || SurfaceChannelPreference(channelId)?.InputLocked == true;
 
     /// <summary>这条通道的内嵌画面是否被本机静音（远端仍在出声，只是本机不放）。</summary>
@@ -6239,6 +6267,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     /// </summary>
     public bool SetSurfaceInputLocked(string? channelId, bool locked)
     {
+        if (AllInputLocked(channelId)) return true;
         var key = channelId ?? string.Empty;
         if (!_embeds.TryGetValue(key, out var conn) || conn.Client is null)
         {
@@ -6246,6 +6275,9 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         }
 
         conn.InputLocked = locked;
+        // Ordinary Skydive owns its input independently of the manual surface preference.
+        if (CodexSessions.Preview is { } preview && SkyStopTrace.StopForManualLock(locked, CodexSessions.Testing,
+            preview.Controlled, preview.Target.Channel == key)) _ = CodexSessions.StopAsync(SkyStopReason.ProbeLock);
         PersistSurfaceToggle(key, channel => channel.InputLocked = locked);
         AppendSurfaceLog(key, locked
             ? "已锁定画面输入：鼠标穿透与键盘映射都停用，点「已锁定」可解锁。"
@@ -6630,6 +6662,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         // 引用存在 conn 上，释放时用同一批委托实例解绑。
         var connectAt = Stopwatch.GetTimestamp();
         var client = new RdpEmbeddedClient { DiagnosticChannelId = key };
+        client.InputTarget = new CodexObservationGuard.Target(key, RdpTargets.IsLocal(normalized) ? BareUserName(conn.User) : "");
         var useDirectGpu = RdpTargets.IsLocal(normalized)
             && (IsDirectGpuMode || Array.Exists(Environment.GetCommandLineArgs(), a =>
                 string.Equals(a, "--enable-direct-gpu", StringComparison.OrdinalIgnoreCase)));
@@ -6803,6 +6836,8 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
         Post(() =>
         {
+            if (ReferenceEquals(conn.Client, client) && RdpTargets.IsLocal(conn.LastHost))
+                _ = CodexSessions.RecheckAfterLogoffAsync();
             if (RdpStatusText.Contains("内嵌连接中", StringComparison.Ordinal))
             {
                 RdpStatusText = "内嵌画面已连接";
@@ -7781,12 +7816,16 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             await DialogHelper.ShowMessageAsync("任务无法执行", blocked.Reason);
             return;
         }
+        using var sharing = BeforeChannelWork([channel]);
+        if (sharing.Blocked) { await DialogHelper.ShowMessageAsync("无法开始", CodexObservationGuard.BusyReason); return; }
+        var stopGeneration = Runs.StopGeneration;
         if (!ValidateChannel(channel, tasks) || !await EnsureChannelAgentsAsync(new[] { channel })) return;
 
         Task run = Task.CompletedTask;
         await RunOnUiThreadAsync(() =>
         {
-            if (IsRunning || IsRdpBusy || GetAgentTarget(channel) != GetAgentTarget(ChannelFromSettings())) return;
+            if (IsRunning || IsRdpBusy || stopGeneration != Runs.StopGeneration || sharing.Token.IsCancellationRequested ||
+                !sharing.Allows(channel.Id) || GetAgentTarget(channel) != GetAgentTarget(ChannelFromSettings())) return;
 
             Runs.StartSettingsChannel(channel, tasks.Count, session =>
             {
@@ -7826,15 +7865,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             : null;
     }
 
-    private static string BareUserName(string? user)
-    {
-        var text = (user ?? string.Empty).Trim();
-        var slash = text.LastIndexOf('\\');
-        if (slash >= 0) text = text[(slash + 1)..];
-        var at = text.IndexOf('@');
-        if (at > 0) text = text[..at];
-        return text;
-    }
+    private static string BareUserName(string? user) => ChannelControlTarget.BareUserName(user);
 
     private RdpChannel ChannelFromSettings() => new()
     {
@@ -8122,6 +8153,12 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         if (calendar is not null) calendar.BatchId = batch.Id;
         try
         {
+            using var sharing = session.Channel is { } targetChannel ? BeforeChannelWork([targetChannel]) : null;
+            if (sharing?.Blocked == true)
+            {
+                await FinishStartupOnUiAsync(session, CodexObservationGuard.BusyReason, commandId, commandId: commandId);
+                return;
+            }
             AppendLog($"[通道：{session.DisplayName}] 批次 {_runBatch.Id} 准备执行指令 {commandId}。");
             // GatewayFor may return a file bridge for display when a listener cannot be acquired.
             // A later online check on a different TCP gateway must not authorize writes to that file bridge.
@@ -8141,7 +8178,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
                 lease.Dispose();
                 return;
             }
-            await RunChannelCoreAsync(batch, session, tasks, commandId, policy, calendar);
+            await RunChannelCoreAsync(batch, session, tasks, commandId, policy, calendar, sharing!.Token);
         }
         catch (Exception error)
         {
@@ -8159,7 +8196,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     }
 
     private async Task RunChannelCoreAsync(RunBatch batch, RdpChannelSession session, IReadOnlyList<TaskConfig> tasks, string commandId,
-        ChannelLaunchPolicy policy, CalendarLaunchContext? calendar)
+        ChannelLaunchPolicy policy, CalendarLaunchContext? calendar, CancellationToken controlRevoked)
     {
         var channel = session.Channel!;
         var gateway = session.Gateway;
@@ -8458,13 +8495,22 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
                     commandId, commandId: commandId);
                 return;
             }
+            // Hold the actual endpoint, not just the earlier planning reservation, through settlement.
+            var owner = BeforeChannelWork([channel]);
+            if (controlRevoked.IsCancellationRequested || !owner.Allows(channel.Id) || !session.TryAttachInputOwner(owner))
+            {
+                owner.Dispose();
+                await FinishStartupOnUiAsync(session, CodexObservationGuard.BusyReason, commandId, commandId: commandId);
+                return;
+            }
             if (calendar is not null) calendar.MayHaveSent = true; // exception/unknown result: do not resend
             // null 表示网关未正常返回。只观察一次写入失败，原异常交给 RunChannelAsync 记录。
             var blockedAtTransport = false;
             var transportWritten = false;
             bool TransportStillOwned()
             {
-                var owned = Runs.CanWrite(batch, session) &&
+                var owned = Runs.CanWrite(batch, session) && !controlRevoked.IsCancellationRequested &&
+                    !owner.Token.IsCancellationRequested && owner.Allows(channel.Id) &&
                     (calendar is null || (CalendarSessionOwnedBy(session, calendar, batch.Id) &&
                         calendar.CommandId == command.Id));
                 blockedAtTransport = !owned;
@@ -9253,7 +9299,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         RunCompletionStep("run.refresh-readiness", batch.Id, RefreshRdpReadiness);
         RunCompletionStep("run.publish-remote-session", batch.Id, () => OnPropertyChanged(nameof(HasRemoteSession)));
         RunCompletionStep("run.publish-finished-panel", batch.Id, RaisePanelChanged);
-        if (mayExit && ReferenceEquals(batch, _runBatch))
+        if (mayExit && ReferenceEquals(batch, _runBatch) && !CodexSessions.HeaderOwns)
         {
             RunCompletionStep("run.log-auto-exit", batch.Id, () => AppendLog("已启用任务完成后自动退出程序，程序即将退出。"));
             RunCompletionStep("run.schedule-auto-exit", batch.Id, () =>
@@ -9265,7 +9311,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
                 {
                     if (!ReferenceEquals(_runExitTimer, timer)) return;
                     _runExitTimer = null;
-                    if (!ReferenceEquals(batch, _runBatch) || IsRunning) return;
+                    if (!ReferenceEquals(batch, _runBatch) || IsRunning || CodexSessions.HeaderOwns) return;
                     RunCompletionStep("run.auto-exit", batch.Id, () => App.MainWindow?.RequestExit());
                 };
                 timer.Start();

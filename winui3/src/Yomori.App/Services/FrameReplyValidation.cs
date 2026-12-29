@@ -54,6 +54,26 @@ internal static class FrameReplyValidation
         Check(reply, mismatch, "mcp-frame.invalid-capture-reply", "显存帧序号、目标或尺寸无效");
     }
 
+    // Monitor-only proves delivery, never an input binding. A new foreground can be
+    // accepted only by an idle desktop source; a lease stays bound through release.
+    internal static bool DesktopBinding(string? binding) => binding is { Length: 38 } &&
+        binding.StartsWith("desk3:", StringComparison.Ordinal) &&
+        binding[6..].All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '/');
+    internal static bool DesktopWaiting(string? binding) => binding is "desk3:wait" or "desk3:change";
+    internal static bool ScopeMatches(string? binding, bool desktop) => desktop
+        ? binding == "monitor-only" || DesktopWaiting(binding) || DesktopBinding(binding)
+        : binding?.StartsWith("desk3:", StringComparison.Ordinal) != true;
+    internal static bool PinnedBinding(string? binding, bool pinned, bool leased) => binding == "window-only"
+        ? pinned && !leased
+        : !pinned || binding is { Length: 32 } && binding.All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '/');
+    internal static bool SupervisedFrame(McpReplyFrame? previous, McpReplyFrame next, bool monitor, bool leased)
+    {
+        if (next.FrameSeq <= (previous?.FrameSeq ?? 0) || string.IsNullOrEmpty(next.WindowBinding)) return false;
+        if (next.WindowBinding == "monitor-only" && (!monitor || leased)) return false;
+        if (leased && previous == null) return false;
+        return previous == null || previous.WindowBinding == next.WindowBinding || monitor && !leased;
+    }
+
     internal static void CheckConfirmation(McpReplyFrame reply, McpReplyFrame source, int width, int height)
     {
         var mismatch = CheckDimensions(reply, width, height);

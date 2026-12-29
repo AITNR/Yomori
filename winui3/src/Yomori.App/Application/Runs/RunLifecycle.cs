@@ -32,12 +32,12 @@ internal static class RunLifecycle
         !session.IsRemote && batch.IsPending(session) && !session.CompletionReported &&
         !batch.AbortRequested && !session.StopBeforeCommand && !session.LocalRunnerStarted;
 
-    internal static void StopScope(RunBatch batch, RunCoordinatorObserver observer, RdpChannelSession run,
-        bool scriptOnly, Func<bool> current, Action<RdpChannelSession, bool> request)
+    internal static bool StopScope(RunBatch batch, RunCoordinatorObserver observer, RdpChannelSession run,
+        bool scriptOnly, Func<bool> current, Func<RdpChannelSession, bool, bool> request)
     {
-        if (!current() || !batch.IsPending(run)) return;
+        if (!current() || !batch.IsPending(run)) return false;
         observer.Stop(run.InstanceId, scriptOnly);
-        if (current() && batch.IsPending(run)) request(run, scriptOnly);
+        return current() && batch.IsPending(run) && request(run, scriptOnly);
     }
 
     internal static IReadOnlyList<SkippedChannelPlan> Overflow(ExecutionPlan plan) =>

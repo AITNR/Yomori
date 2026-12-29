@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using Yomori.Models;
+using Yomori.Services;
 
 namespace Yomori.UseCases.Runs;
 
@@ -15,7 +16,7 @@ internal interface IMcpTaskStart
 internal sealed record McpStartResult(bool Started, string Message, IReadOnlyList<string> Channels,
     bool IsRunning, string StatusText, bool InvalidSelection = false);
 
-internal interface IMcpStartHost
+internal interface IMcpStartHost : IChannelControlAccess
 {
     IReadOnlyList<RdpChannel> Channels { get; }
     IReadOnlyList<TaskConfig> ConfiguredTasks { get; }
@@ -130,13 +131,18 @@ internal sealed class McpTaskStart(IMcpStartHost host) : IMcpTaskStart
             return Reply(false, blocked.Reason);
         }
 
+        using var admission = host.BeforeChannelWork(plan.ToLaunch.Select(p => p.Channel));
+        plan = ChannelAdmission.Filter(plan, admission);
+        if (admission.Blocked && plan.ToLaunch.Count == 0 && plan.LocalTasks.Count == 0)
+            return Reply(false, CodexObservationGuard.BusyReason);
+        var notice = admission.Blocked ? "已跳过控制权不可用的通道。" : "";
         var launched = plan.ToLaunch.Select(p => p.Channel.Id).ToList();
         if (plan.LocalTasks.Count > 0) launched.Add("local");
         var fullQueue = string.IsNullOrWhiteSpace(channelId) && selected.Count == 0;
         if (!host.IsRunning)
         {
             host.StartBatch(plan);
-            return Reply(true, fullQueue ? "已启动日常任务队列。" : "已启动指定任务。", launched.ToArray());
+            return Reply(true, (fullQueue ? "已受理日常任务队列。" : "已受理指定任务。") + notice, launched.ToArray());
         }
         if (fullQueue) return Reply(false, "任务队列已在运行中。", launched.ToArray());
         if (plan.ToLaunch.Count != 1 || plan.LocalTasks.Count != 0)
@@ -146,7 +152,7 @@ internal sealed class McpTaskStart(IMcpStartHost host) : IMcpTaskStart
             return Reply(false, $"通道「{target.Channel.DisplayName}」已在运行中。", target.Channel.Id);
         if (host.Stopping) return Reply(false, "当前队列正在停止，请稍后再试。");
         if (!host.Append(target)) return Reply(false, "已达到并发上限，或该目标代理正在执行其他通道的任务。", target.Channel.Id);
-        return Reply(true, $"已为通道「{target.Channel.DisplayName}」追加启动任务。", target.Channel.Id);
+        return Reply(true, $"已受理通道「{target.Channel.DisplayName}」的追加任务。" + notice, target.Channel.Id);
     }
 
     private static IEnumerable<TaskConfig> SelectTasks(IReadOnlyList<TaskConfig> queue, string? channelId,

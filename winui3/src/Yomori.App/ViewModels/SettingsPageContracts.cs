@@ -57,8 +57,9 @@ internal interface IMcpSettings
     McpApplyResult TryApplyMcpWindowVideoFps(int fps, string correlation);
 }
 
-internal interface ISettingsPage : IDisplaySettings, IRemoteSettings, IMcpSettings, IUpdateSettings
+internal interface ISettingsPage : IDisplaySettings, IRemoteSettings, IMcpSettings, IUpdateSettings, ISkydivePage
 {
+    bool SaveSkydive(SkydiveConfig previous, SkydiveConfig next, string correlation);
     event Action? SettingsNumericValuesChanged;
     event Action? SpecialSettingsChanged;
     SettingsUiSnapshot CaptureSettingsUiSnapshot();

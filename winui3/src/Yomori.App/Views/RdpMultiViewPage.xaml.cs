@@ -134,6 +134,7 @@ public sealed partial class RdpMultiViewPage : Page
             cell.EnableResponsiveToolbar();
             _embeddedFullScreens.Add(cell, new RdpFullScreenCoordinator(cell.View, VM.AppendLog, listenForHostToggle: false));
             cell.PopOutRequested += OnCellPopOut;
+            cell.CodexRequested += OnCodexRequested;
             cell.FullScreenRequested += OnCellFullScreen;
             cell.CaptureView.FullScreenToggleRequested += (_, _) =>
                 MstscaxCaptureWindow.Show(cell.ChannelId, cell.CaptureView, fullScreen: true, OnSurfaceRefreshRequested);

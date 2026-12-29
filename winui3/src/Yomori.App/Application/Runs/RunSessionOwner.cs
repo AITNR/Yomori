@@ -4,14 +4,35 @@ using Yomori.Services;
 
 namespace Yomori.UseCases.Runs;
 
+// Same admission for UI, MCP and calendar. Only the adapter resolves existing agent identities.
+internal interface IChannelControlAccess
+{
+    CodexObservationGuard.Writer BeforeChannelWork(IEnumerable<RdpChannel> channels);
+}
+
+internal static class ChannelAdmission
+{
+    internal static ExecutionPlan Filter(ExecutionPlan plan, CodexObservationGuard.Writer writer)
+    {
+        if (!writer.Blocked) return plan;
+        var allowed = new List<ChannelPlan>();
+        var skipped = plan.Skipped.ToList();
+        foreach (var entry in plan.ToLaunch)
+            if (writer.Allows(entry.Channel.Id)) allowed.Add(entry);
+            else skipped.Add(new SkippedChannelPlan(entry.Channel, CodexObservationGuard.BusyReason, entry.Tasks));
+        return plan with { ToLaunch = allowed.ToArray(), Skipped = skipped.ToArray() };
+    }
+}
+
 // Commands run on the configuration owner thread. Adapters own UI, processes and network I/O.
-internal interface IRunSessionEffects
+internal interface IRunSessionEffects : IChannelControlAccess
 {
     bool TransferBusy { get; }
     bool AutoExit { get; }
     Task OnOwner(Action action);
-    Task<bool> CheckAgents(IEnumerable<RdpChannel> channels, Func<bool> current);
+    Task<bool> CheckAgents(IEnumerable<RdpChannel> channels, Func<bool> current, Func<string, bool>? included = null);
     void Reject(TaskCompatibilityIssue issue);
+    void RejectControl();
     RdpChannelSession Create(RdpChannel? channel, int count);
     void Reset();
     void ReportPlan(ExecutionPlan plan, bool empty);
@@ -40,6 +61,7 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
     private readonly RunCoordinatorObserver _observer = new();
     private volatile RunBatch _batch = new();
     private int _preparing;
+    private HashSet<string>? _preflight;
     private long _stopGeneration;
     internal long StopGeneration => Interlocked.Read(ref _stopGeneration);
     internal RunBatch Batch => _batch;
@@ -67,6 +89,9 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
         catch (Exception error) { FailureLog.Write(operation, error, id); }
     }
 
+    internal CodexObservationGuard.Writer BeforeChannelWork(IEnumerable<RdpChannel> channels) =>
+        effects.BeforeChannelWork(channels);
+
     internal async Task StartCheckedAsync(ExecutionPlan plan)
     {
         if (IsRunning || StartPending || effects.TransferBusy) return;
@@ -75,19 +100,41 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
             effects.Reject(issue);
             return;
         }
+        using var sharing = BeforeChannelWork(plan.ToLaunch.Select(entry => entry.Channel));
+        plan = ChannelAdmission.Filter(plan, sharing);
+        if (sharing.Blocked && plan.ToLaunch.Count == 0 && plan.LocalTasks.Count == 0)
+        {
+            effects.RejectControl();
+            return;
+        }
         var original = _batch;
         var generation = StopGeneration;
-        bool Current() => generation == StopGeneration && ReferenceEquals(original, _batch) && !IsRunning && !effects.TransferBusy;
+        var pending = plan.ToLaunch.Select(p => p.Channel.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (plan.LocalTasks.Count != 0) pending.Add("");
+        _preflight = pending;
+        bool Current() => generation == StopGeneration && ReferenceEquals(original, _batch) && !IsRunning && !effects.TransferBusy &&
+            !sharing.Token.IsCancellationRequested && plan.ToLaunch.All(p => sharing.Allows(p.Channel.Id));
         BeginPreparation();
         try
         {
-            if (!await effects.CheckAgents(plan.ToLaunch.Select(entry => entry.Channel), Current)) return;
+            if (!await effects.CheckAgents(plan.ToLaunch.Select(entry => entry.Channel), Current, pending.Contains)) return;
             await effects.OnOwner(() =>
             {
-                if (Current()) Start(plan);
+                if (!Current() || !ReferenceEquals(_preflight, pending)) return;
+                _preflight = null;
+                if (pending.Count == 0 && (plan.ToLaunch.Count != 0 || plan.LocalTasks.Count != 0)) return;
+                Start(plan with
+                {
+                    LocalTasks = pending.Contains("") ? plan.LocalTasks : [],
+                    ToLaunch = plan.ToLaunch.Where(p => pending.Contains(p.Channel.Id)).ToArray()
+                });
             });
         }
-        finally { EndPreparation(); }
+        finally
+        {
+            if (ReferenceEquals(_preflight, pending)) _preflight = null;
+            EndPreparation();
+        }
     }
 
     private void BeginBatch()
@@ -155,6 +202,8 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
     {
         using var registration = _registration.TryEnter();
         if (registration is null || IsRunning || PendingStarts > 0) return;
+        using var sharing = BeforeChannelWork([channel]);
+        if (!sharing.Allows(channel.Id)) { effects.RejectControl(); return; }
         var session = effects.Create(channel, count);
         BeginBatch();
         if (!_observer.Register(_batch, session, "connect-and-run")) return;
@@ -185,6 +234,8 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
         // Registration is synchronous; no other scope may claim the same endpoint during publication.
         var remote = plan.ToLaunch.FirstOrDefault();
         if (remote is not null && !CanAdmitRemote(remote.Channel)) return;
+        using var sharing = remote is null ? null : BeforeChannelWork([remote.Channel]);
+        if (sharing?.Blocked == true) { effects.RejectControl(); return; }
         RdpChannelSession? run;
         RunBatch batch;
         using (var registration = _registration.TryEnter())
@@ -207,12 +258,13 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
         try
         {
             effects.Preparing(run);
-            var ready = await effects.CheckAgents([remote.Channel], () => CanWrite(batch, run));
+            bool Current() => CanWrite(batch, run) && !sharing!.Token.IsCancellationRequested && sharing.Allows(remote.Channel.Id);
+            var ready = await effects.CheckAgents([remote.Channel], Current);
             Task launch = Task.CompletedTask;
             await effects.OnOwner(() =>
             {
                 if (!ReferenceEquals(batch, _batch) || !batch.IsPending(run)) return;
-                if (!ready || run.StopBeforeCommand) Fail(run, run.StopBeforeCommand ? "已停止" : "通道代理未就绪", batch.Id, null);
+                if (!ready || !Current()) Fail(run, run.StopBeforeCommand ? "已停止" : "通道代理未就绪或控制权已变化", batch.Id, null);
                 else launch = effects.StartRemote(plan.ToLaunch, validated: !appendOnly);
             });
             await launch;
@@ -254,17 +306,23 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
         }
     }
 
-    internal void Stop(string? id, bool scriptOnly)
+    internal bool Stop(string? id, bool scriptOnly)
     {
         var batch = _batch;
-        if (id is null) Interlocked.Increment(ref _stopGeneration);
+        bool accepted = id is null;
         if (id is null)
+        {
+            Interlocked.Increment(ref _stopGeneration);
+            _preflight = null;
             RunLifecycle.StopAll(batch, _observer, _sessions, scriptOnly, () => ReferenceEquals(batch, _batch),
-                () => effects.CancelCalendar("dispatch.calendar-convergence-stop", batch.Id), effects.CancelReturn, RequestStop);
-        else if (Active(id) is { } run)
-            RunLifecycle.StopScope(batch, _observer, run, scriptOnly, () => ReferenceEquals(batch, _batch), RequestStop);
-        else return;
+                () => effects.CancelCalendar("dispatch.calendar-convergence-stop", batch.Id), effects.CancelReturn,
+                (scope, only) => RequestStop(scope, only));
+        }
+        else if (Active(id) is { } run && batch.IsPending(run))
+            accepted = RunLifecycle.StopScope(batch, _observer, run, scriptOnly, () => ReferenceEquals(batch, _batch), RequestStop);
+        else return _preflight?.Remove(id) == true;
         effects.Refresh();
+        return accepted;
     }
 
     internal bool CanAdmitRemote(RdpChannel channel)
@@ -285,14 +343,15 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
         return true;
     }
 
-    private void RequestStop(RdpChannelSession run, bool scriptOnly)
+    private bool RequestStop(RdpChannelSession run, bool scriptOnly)
     {
         var batch = _batch;
         if (!_batch.RequestScopeStop(run, scriptOnly, () => Observe(run, DispatchFactKind.StopRequested),
-            effects.StopLocal, () => effects.StopRejected(run))) return;
+            effects.StopLocal, () => effects.StopRejected(run))) return false;
         if (run.AwaitingCalendarFailureRecord && !run.HasCommand && !batch.IsLaunchReserved(run) &&
             ReferenceEquals(batch, _batch) && batch.IsPending(run))
             Fail(run, "已停止", batch.Id, null);
+        return true;
     }
 
     internal void Observe(RdpChannelSession session, DispatchFactKind kind, long sequence = 0,

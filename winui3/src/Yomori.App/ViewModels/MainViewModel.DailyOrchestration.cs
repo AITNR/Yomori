@@ -119,13 +119,16 @@ public sealed partial class MainViewModel
                 !(IsRunning && _runAbortRequested) && originals.Select((channel, i) =>
                     Config.Rdp.Channels.Any(live => ReferenceEquals(live, channel)) && channel.Enabled &&
                     GetAgentTarget(channel) == targets[i].Target && channel.Id == targets[i].Id).All(valid => valid);
-            var checkedTargets = (await Task.WhenAll(targets.Select(ProbeAsync)))
+            using var sharing = BeforeChannelWork(originals);
+            foreach (var target in targets.Where(t => !sharing.Allows(t.Id)))
+                AppendLog($"[每日编排] 跳过 {target.Id}：{CodexObservationGuard.BusyReason}");
+            var checkedTargets = (await Task.WhenAll(targets.Where(t => sharing.Allows(t.Id)).Select(ProbeAsync)))
                 .ToDictionary(x => x.Id, x => (x.Target, x.Ready), StringComparer.OrdinalIgnoreCase);
             var result = "没有启动。";
             await RunOnUiThreadAsync(() =>
             {
                 // Recheck after the async probe and before claiming the day or attaching work.
-                if (!Current())
+                if (!Current() || sharing.Token.IsCancellationRequested || checkedTargets.Keys.Any(id => !sharing.Allows(id)))
                 {
                     result = "状态已变化，未启动。";
                     return;
@@ -153,7 +156,8 @@ public sealed partial class MainViewModel
                     result = blocked.Reason;
                     return;
                 }
-                if (!Current()) { result = "状态已变化，未启动。"; return; }
+                if (!Current() || sharing.Token.IsCancellationRequested || plan.ToLaunch.Any(p => !sharing.Allows(p.Channel.Id)))
+                { result = "状态已变化，未启动。"; return; }
                 var claim = DailyPlans.TryClaim(day, expectedRevision, resolved.Ready, DateTimeOffset.Now, TimeZoneInfo.Local);
                 if (claim is null)
                 {

@@ -631,7 +631,7 @@ fn round_div_i64(numerator: i64, denominator: i64) -> i32 {
     }
 }
 
-fn distribute_relative_steps(dx: i32, dy: i32, steps: usize) -> Vec<(i32, i32)> {
+pub(crate) fn distribute_relative_steps(dx: i32, dy: i32, steps: usize) -> Vec<(i32, i32)> {
     let total = steps.max(1);
     let den = total as i64;
     let mut result = Vec::with_capacity(total);
@@ -999,6 +999,16 @@ fn submit_native_inputs(inputs: &[NativeInput]) -> Result<(), InputSendFailure> 
     Err(InputSendFailure { sent, expected, code })
 }
 
+// One native submission: a shell navigation tap cannot become a held Win key
+// between jobs. The owner handles a partial down using the normal release path.
+pub(crate) fn shell_start_tap(search: bool) -> Result<(), InputSendFailure> {
+    if search {
+        return submit_native_inputs(&[key_in(0x5b,true,false), key_in(0x1f,false,false),
+            key_in(0x1f,false,true), key_in(0x5b,true,true)]);
+    }
+    submit_native_inputs(&[key_in(0x5b,true,false),key_in(0x5b,true,true)])
+}
+
 pub(crate) fn send_key(sc: u16, ext: bool, up: bool) -> Result<(), InputSendFailure> {
     submit_native_inputs(&[key_in(sc, ext, up)])
 }
@@ -1025,7 +1035,26 @@ pub(crate) fn send_button(button: WindowButton, up: bool) -> Result<(), InputSen
     submit_native_inputs(&[mouse_in(0, 0, 0, if up { up_flag } else { down_flag })])
 }
 
-pub(crate) enum WindowPointer { Move, Down(WindowButton), Wheel(i32) }
+pub(crate) enum WindowPointer { Move, Down(WindowButton), Wheel(i32), SkyWheel(i32, bool), LiveWheel(i32, bool) }
+
+pub(crate) fn window_character(ch: char) -> Result<(),String> {
+    if ch.is_control() {return Err("INPUT_TEXT".into());}
+    live_character(ch)
+}
+pub(crate) fn live_character(ch: char) -> Result<(),String> {
+    if ch.is_control() && !matches!(ch, '\r' | '\n' | '\t') {return Err("INPUT_TEXT".into());}
+    let mut units=[0u16;2];let mut inputs=Vec::with_capacity(4);
+    for &unit in ch.encode_utf16(&mut units).iter(){inputs.push(unicode_in(unit,false));inputs.push(unicode_in(unit,true));}
+    send_window_inputs(&inputs)
+}
+
+pub(crate) fn window_relative(dx: i32, dy: i32) -> Result<(), String> {
+    if dx.unsigned_abs().max(dy.unsigned_abs()) > 24 { return Err("SKY_DELTA".into()); }
+    live_relative(dx, dy)
+}
+pub(crate) fn live_relative(dx: i32, dy: i32) -> Result<(),String> {
+    send_window_inputs(&[mouse_in(dx, dy, 0, MOUSE_MOVE)])
+}
 
 pub(crate) fn window_pointer(x: i32, y: i32, action: WindowPointer) -> Result<(), String> {
     let (left, top, width, height) = get_bounds()?;
@@ -1037,6 +1066,12 @@ pub(crate) fn window_pointer(x: i32, y: i32, action: WindowPointer) -> Result<()
         WindowPointer::Down(button) => {
             let (down, _) = button.flags();
             send_window_inputs(&[mouse_in(nx, ny, 0, MOUSE_MOVE | MOUSE_ABS_DESK | down)])
+        }
+        // Supervised v3 uses native wheel units. Do not multiply by WHEEL_DELTA again.
+        WindowPointer::SkyWheel(raw, horizontal) | WindowPointer::LiveWheel(raw, horizontal) => {
+            if raw == 0 || matches!(action, WindowPointer::SkyWheel(..)) && raw.unsigned_abs() > 2880 { return Err("SKY_WHEEL".into()); }
+            let flag = if horizontal { 0x1000 } else { MOUSE_WHEEL }; // MOUSEEVENTF_HWHEEL
+            send_window_inputs(&[mouse_in(nx, ny, raw as u32, MOUSE_MOVE | MOUSE_ABS_DESK | flag)])
         }
         WindowPointer::Wheel(delta) if (-24..=24).contains(&delta) && delta != 0 =>
             send_window_inputs(&[mouse_in(nx, ny, (delta * 120) as u32, MOUSE_MOVE | MOUSE_ABS_DESK | MOUSE_WHEEL)]),

@@ -96,6 +96,17 @@ public sealed class RdpChannelSession
     private bool _awaitingLogged;
     private volatile bool _completionReported;
     private volatile bool _stopBeforeCommand;
+    private IDisposable? _inputOwner;
+
+    internal bool TryAttachInputOwner(IDisposable writer)
+    {
+        lock (_endpointLeaseGate)
+        {
+            if (_completionReported || _endpointLeaseEnded || _inputOwner != null) return false;
+            _inputOwner = writer;
+            return true;
+        }
+    }
     private DateTimeOffset? _statusGapSince;
     private readonly FailureLog.RepeatedStatus _invalidChannelEvents = new("dispatch.invalid-channel-events");
     private static readonly ConditionalWeakTable<IRdpChannelGateway, GatewayDispatchOwnership> GatewayOwnership = new();
@@ -606,7 +617,15 @@ public sealed class RdpChannelSession
     public void MarkCompletionReported()
     {
         if (_completionReported) return;
-        _completionReported = true;
+        IDisposable? input;
+        lock (_endpointLeaseGate)
+        {
+            if (_completionReported) return;
+            _completionReported = true;
+            input = _inputOwner;
+            _inputOwner = null;
+        }
+        input?.Dispose();
         var commandId = CommandId;
         CommandId = null;
         ResetStopTracking();

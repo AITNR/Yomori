@@ -105,6 +105,7 @@ internal interface IChannelSelection : INotifyPropertyChanged
 
 internal interface IChannelsPage : IChannelSelection
 {
+    bool SetControlLock(RdpChannel channel, bool locked);
     event Action? EmbedClientChanged;
     string ActiveEmbedChannelName { get; }
     RdpEmbeddedClient? ActiveEmbedClient { get; }

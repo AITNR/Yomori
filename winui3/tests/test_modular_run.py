@@ -929,7 +929,7 @@ class RunCoordinatorChecks(unittest.TestCase):
         self.assertIn('RaiseSessionsChanged();', self.vm.split('void IRunSessionEffects.SessionsChanged(')[1].split('private bool UseModel')[0])
         remote = method(self.vm, "RunChannelAsync")
         self.assertLess(remote.index("batch.TryReserveLaunch(session, commandId)"),
-                        remote.index("RunChannelCoreAsync(batch, session, tasks, commandId, policy, calendar)"))
+                        remote.index("RunChannelCoreAsync(batch, session, tasks, commandId, policy, calendar, sharing!.Token)"))
         core = method(self.vm, "RunChannelCoreAsync")
         self.assertLess(core.index("!ReferenceEquals(batch, _runBatch) || !batch.IsPending(session)"),
                         core.index("Runs.AuthorizeRemote(batch, session, command.Id)"))
@@ -1041,17 +1041,19 @@ class RunCoordinatorChecks(unittest.TestCase):
         self.assertIn('=> Runs.Stop(id, stopScriptOnly);', self.vm)
         lifecycle = source(APP / 'Application/Runs/RunLifecycle.cs')
         self.assertIn('RunLifecycle.StopAll(batch, _observer, _sessions, scriptOnly,', stop)
-        self.assertIn('effects.CancelReturn, RequestStop);', stop)
+        self.assertIn('effects.CancelReturn, (scope, only) => RequestStop(scope, only));', stop)
         self.assertIn('_controllerSessionReturn.CancelPending()', self.effects)
-        self.assertTrue(stop.endswith('effects.Refresh();'))
+        self.assertIn('else if (Active(id) is { } run && batch.IsPending(run))', stop)
+        self.assertTrue(stop.endswith('else return _preflight?.Remove(id) == true; effects.Refresh(); return accepted;'))
+        self.assertEqual(stop.count('effects.Refresh();'), 1)
         stop_all = method(lifecycle, 'StopAll')
         self.assertTrue(stop_all.startswith('batch.RequestAbort(); var owned = sessions.ToArray(); cancelCalendar(); '
                                             'observer.Stop(batch.Id, scriptOnly); if (!current()) return; cancelReturn();'))
         self.assertIn('foreach (var run in owned) { if (!current()) return; if (batch.IsPending(run)) stop(run, scriptOnly);', stop_all)
         self.assertEqual(stop_all.count('stop(run, scriptOnly)'), 1)
-        self.assertIn('RunLifecycle.StopScope(batch, _observer, run, scriptOnly, '
+        self.assertIn('accepted = RunLifecycle.StopScope(batch, _observer, run, scriptOnly, '
                       '() => ReferenceEquals(batch, _batch), RequestStop);', stop)
-        self.assertIn("observer.Stop(run.InstanceId, scriptOnly); if (current() && batch.IsPending(run)) request(run, scriptOnly);",
+        self.assertIn("observer.Stop(run.InstanceId, scriptOnly); return current() && batch.IsPending(run) && request(run, scriptOnly);",
                       method(lifecycle, "StopScope"))
         self.assertIn('_batch.RequestScopeStop(run, scriptOnly, () => Observe(run, DispatchFactKind.StopRequested), '
                       'effects.StopLocal, () => effects.StopRejected(run))', ' '.join(self.owner.split()))

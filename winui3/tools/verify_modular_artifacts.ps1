@@ -18,12 +18,19 @@ $zip = $null
 try {
   if ($PSCmdlet.ParameterSetName -eq 'Zip') {
     $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $VerifyZip).Path)
-    $hosts = @($zip.Entries | Where-Object { $_.FullName -imatch '\A(?:[^/]+/)?Yomori\.exe\z' })
+    $hosts = @($zip.Entries | Where-Object { $_.FullName.Replace('\','/') -imatch '\A(?:[^/]+/)?Yomori\.exe\z' })
     if ($hosts.Count -ne 1) { throw "便携包需要唯一的 Yomori.exe：$VerifyZip" }
-    $prefix = $hosts[0].FullName.Substring(0, $hosts[0].FullName.Length - $hosts[0].Name.Length)
+    $prefix = $hosts[0].FullName.Replace('\','/') -replace 'Yomori\.exe$', ''
   }
 
-  foreach ($name in 'Yomori.Core.dll', 'Yomori.deps.json') {
+  $names = if ($null -eq $zip) {
+    Get-ChildItem -LiteralPath $VerifyDir -File -Recurse -Force | ForEach-Object { $_.Name }
+  } else {
+    $zip.Entries | ForEach-Object { $_.FullName.Replace('\','/').Split('/')[-1] }
+  }
+  if ($names -icontains 'WindowInputProbe.exe') { throw 'WindowInputProbe.exe must not be included in the application' }
+  foreach ($name in 'Yomori.Core.dll', 'Yomori.deps.json', 'yomori-skydive.exe', 'YomoriSkydive.dll', 'Skydive-NOTICES.txt') {
+    if (@($names | Where-Object { $_ -ieq $name }).Count -ne 1) { throw "交付文件缺失或重复：$name" }
     $source = Join-Path $SourceDir $name
     $expected = Get-RequiredFileHash $source
     if ($null -eq $zip) {
@@ -31,7 +38,7 @@ try {
       $actual = Get-RequiredFileHash $target
     } else {
       $target = "$prefix$name"
-      $entries = @($zip.Entries | Where-Object { $_.FullName -ieq $target })
+      $entries = @($zip.Entries | Where-Object { $_.FullName.Replace('\','/') -ieq $target })
       if ($entries.Count -ne 1) { throw "便携包内文件缺失或重复：$target" }
       $stream = $entries[0].Open()
       try { $actual = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash }

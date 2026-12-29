@@ -9,6 +9,9 @@ unsafe extern "system" {
     fn IsWindowEnabled(hwnd: isize) -> i32;
     fn GetUserObjectInformationW(handle: isize, index: i32, data: *mut std::ffi::c_void, size: u32, needed: *mut u32) -> i32;
     fn GetThreadDesktop(thread: u32) -> isize;
+    fn OpenInputDesktop(flags: u32, inherit: i32, access: u32) -> isize;
+    fn CloseDesktop(desk: isize) -> i32;
+    fn EnumDesktopWindows(desk: isize, visit: unsafe extern "system" fn(isize, isize) -> i32, data: isize) -> i32;
 }
 #[link(name = "wtsapi32")]
 unsafe extern "system" {
@@ -21,6 +24,34 @@ fn last_win32_error() -> u32 {
 }
 
 pub(super) fn interactive(target: &Window, report: &mut impl FnMut(&'static str, u32)) -> bool {
+    interactive_for(target, false, report)
+}
+
+// Never infer ownership from access denied. Only the verified foreground system
+// shell may substitute a full enumeration of the current input desktop.
+fn on_input_desktop(w: &Window) -> bool {
+    struct Match { hwnd: isize, seen: bool }
+    unsafe extern "system" fn visit(hwnd: isize, data: isize) -> i32 {
+        let m = unsafe { &mut *(data as *mut Match) };
+        m.seen |= hwnd == m.hwnd;
+        1
+    }
+    let mut m = Match { hwnd: w.hwnd, seen: false };
+    unsafe {
+        if GetForegroundWindow() != w.hwnd || GetAncestor(w.hwnd, 2) != w.hwnd { return false; }
+        let desk = OpenInputDesktop(0, 0, 0x41); // DESKTOP_ENUMERATE | DESKTOP_READOBJECTS
+        if desk == 0 { return false; }
+        let mut input = 0i32;
+        let mut bytes = 0;
+        let ok = EnumDesktopWindows(desk, visit, (&mut m as *mut Match) as isize) != 0 && m.seen
+            && GetUserObjectInformationW(desk, 6, (&mut input as *mut i32).cast(), 4, &mut bytes) != 0
+            && input != 0 && bytes == 4 && GetForegroundWindow() == w.hwnd
+            && owner_matches(w.hwnd, w.pid, w.tid) && IsWindowEnabled(w.hwnd) != 0;
+        CloseDesktop(desk) != 0 && ok
+    }
+}
+
+pub(super) fn interactive_for(target: &Window, shell: bool, report: &mut impl FnMut(&'static str, u32)) -> bool {
     if target.session == 0 || !gpu_direct_capture::interactive_desktop(&mut *report) { return false; }
     unsafe {
         let mut state = std::ptr::null_mut();
@@ -45,7 +76,12 @@ pub(super) fn interactive(target: &Window, report: &mut impl FnMut(&'static str,
         }
         let desk = GetThreadDesktop(target.tid); // borrowed, never CloseDesktop
         if desk == 0 {
-            report("window_probe_thread_desktop", last_win32_error());
+            let error = last_win32_error();
+            if shell && error == 5 && on_input_desktop(target) {
+                report("window_probe_shell_verified", 1);
+                return true;
+            }
+            report("window_probe_thread_desktop", error);
             return false;
         }
         if IsWindowEnabled(target.hwnd) == 0 {

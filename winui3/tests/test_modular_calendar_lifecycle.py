@@ -938,7 +938,10 @@ class CalendarLifecycleTests(unittest.TestCase):
              "if (!CalendarPreflightCurrent(generation, stillCurrent, generationToken)) return",
              "policy = ChannelLaunchPolicy.OnlineOnly;", "ValidateCalendarStart(",
              "if (!CalendarPreflightCurrent(generation, stillCurrent, generationToken)) return",
-             "await Task.WhenAll(targets.Select(target => CheckCalendarTargetAsync(target, policy, generation, stillCurrent, generationToken)))",
+             "using var sharing = Runs.BeforeChannelWork(targets.Select(target => target.Original));",
+             "await Task.WhenAll(targets.Select(target => sharing.Allows(target.ChannelId)",
+             "? CheckCalendarTargetAsync(target, policy, generation, stillCurrent, generationToken)",
+             ": Task.FromResult(target with { Ready = false, Error = CodexObservationGuard.BusyReason })))",
              "if (!CalendarPreflightCurrent(generation, stillCurrent, generationToken)) return",
              "CompleteCalendarStart(day, normalizedSlotId, expectedRevision, channelId, automatic,",
              "finally", "Volatile.Write(ref _calendarStartGate, 0);")
@@ -962,7 +965,7 @@ class CalendarLifecycleTests(unittest.TestCase):
                      "if (!CalendarPreflightCurrent(generation, stillCurrent, generationToken)) return CalendarStartStaleMessage;",
                      "await effects.OnOwner(() =>",
                      "if (generation != _scheduler.Generation || "
-                     "generationToken.IsCancellationRequested || "
+                     "generationToken.IsCancellationRequested || !ControlCurrent() || "
                      "(stillCurrent is not null && !stillCurrent()))",
                      "catch (OperationCanceledException) when ( "
                      "!CalendarPreflightCurrent(generation, stillCurrent, generationToken))",
@@ -1356,7 +1359,9 @@ class CalendarLifecycleTests(unittest.TestCase):
              "continue;",
              "RunChannelAsync(session, entry.Tasks, policy, calendar)")
         flow(self.host, "RunChannelAsync",
-             "batch.TryReserveLaunch(session, commandId)", "calendar.BatchId = batch.Id;", "await RunChannelCoreAsync(batch, session, tasks, commandId, policy, calendar);",
+             "batch.TryReserveLaunch(session, commandId)", "calendar.BatchId = batch.Id;",
+             "BeforeChannelWork([targetChannel])", "if (sharing?.Blocked == true)",
+             "await RunChannelCoreAsync(batch, session, tasks, commandId, policy, calendar, sharing!.Token);",
              "finally { if (calendar is not null && !calendar.MayHaveSent) "
              "NoteCalendarNotSent(calendar, session, commandId);")
         flow(self.connect, "NoteCalendarNotSent",

@@ -252,10 +252,13 @@ internal sealed class CalendarDispatch(CalendarScheduler scheduler, CalendarStor
                 .ToArray();
             if (!CalendarPreflightCurrent(generation, stillCurrent, generationToken))
                 return CalendarStartStaleMessage;
+            using var sharing = Runs.BeforeChannelWork(targets.Select(target => target.Original));
             var checks = targets.Length == 0
                 ? Array.Empty<CalendarCheckedTarget>()
                 : await Task.WhenAll(targets.Select(target =>
-                    CheckCalendarTargetAsync(target, policy, generation, stillCurrent, generationToken)));
+                    sharing.Allows(target.ChannelId)
+                        ? CheckCalendarTargetAsync(target, policy, generation, stillCurrent, generationToken)
+                        : Task.FromResult(target with { Ready = false, Error = CodexObservationGuard.BusyReason })));
             if (!CalendarPreflightCurrent(generation, stillCurrent, generationToken))
                 return CalendarStartStaleMessage;
             var checkedTargets = checks.ToDictionary(item => item.ChannelId, StringComparer.OrdinalIgnoreCase);
@@ -263,8 +266,10 @@ internal sealed class CalendarDispatch(CalendarScheduler scheduler, CalendarStor
             var result = "没有启动。";
             await effects.OnOwner(() =>
             {
+                bool ControlCurrent() => !sharing.Token.IsCancellationRequested &&
+                    checks.All(item => !item.Ready || sharing.Allows(item.ChannelId));
                 if (generation != _scheduler.Generation ||
-                    generationToken.IsCancellationRequested ||
+                    generationToken.IsCancellationRequested || !ControlCurrent() ||
                     (stillCurrent is not null && !stillCurrent()))
                 {
                     result = CalendarStartStaleMessage;
@@ -272,7 +277,7 @@ internal sealed class CalendarDispatch(CalendarScheduler scheduler, CalendarStor
                 }
                 result = CompleteCalendarStart(day, normalizedSlotId, expectedRevision, channelId,
                     automatic, checkedTargets, policy, executionScope,
-                    () => CalendarPreflightCurrent(generation, stillCurrent, generationToken));
+                    () => CalendarPreflightCurrent(generation, stillCurrent, generationToken) && ControlCurrent());
             });
             return result;
         }

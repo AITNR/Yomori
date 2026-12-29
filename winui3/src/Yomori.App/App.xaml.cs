@@ -63,7 +63,10 @@ public partial class App : Application
         // 安装部署可能先生成 config.json，向导是否需要显示由独立的完成标记决定。
         var wizardState = new InitWizardState(System.IO.Path.Combine(AppPaths.BaseDir, "init-wizard.json"));
         var needsInitialization = wizardState.IsPending();
-        ViewModel = new ViewModels.MainViewModel(initializationCompleted: !needsInitialization);
+        var skydive = new UseCases.Skydive.CodexSessionCoordinator(new UseCases.Skydive.SkyMediaPort(
+            WindowGpuCapture.ListAsync, WindowGpuCapture.OpenAsync, CodexAppServerClient.StartAsync,
+            SkydiveBackend.OpenAsync, SkydiveLive.RunAsync));
+        ViewModel = new ViewModels.MainViewModel(initializationCompleted: !needsInitialization, skydive: skydive);
         var configSaveCoordinator = new ConfigSaveCoordinator(ViewModel);
         var taskToggleApplier = new ApplyTaskToggles(ViewModel, configSaveCoordinator);
         ViewModel.AttachApplicationEditors(configSaveCoordinator, taskToggleApplier);
@@ -110,9 +113,12 @@ public partial class App : Application
         var desktop = new McpDesktopPort(() => owner.RdpSettings, owner.FindExistingAgentServer,
             owner.MstscaxState, owner.GetSurfaceClient, owner.IsMstscaxInputLocked, owner.IsSurfaceInputLocked,
             owner.ConnectChannelFromMcpAsync, id => { owner.CloseMstscaxChannel(id); owner.DisposeSurface(id); },
-            handler => owner.EmbedClientChanged += handler, handler => owner.EmbedClientChanged -= handler);
+            handler => owner.EmbedClientChanged += handler, handler => owner.EmbedClientChanged -= handler,
+            owner.RefreshAutomationGates);
+        var delegation = MainWindow.Delegation;
+        var sky = new McpSkyPort(() => delegation.Enabled, delegation.ExecuteAsync);
         McpServer = new YomoriMcpServer(MainWindow.DispatcherQueue, owner.AppendLog,
-            new McpTaskStart(queueHost), new McpQueue(queueHost, taskToggleApplier), edits, calendar, scripts, status, desktop);
+            new McpTaskStart(queueHost), new McpQueue(queueHost, taskToggleApplier), edits, calendar, scripts, status, desktop, sky);
         McpServer.Start();
 
         // 配置读完之后才能拿到真正的「窗口背景」取值，所以背景在这里落一次

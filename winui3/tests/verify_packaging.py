@@ -38,6 +38,13 @@ def main() -> int:
     modular_package = read("winui3/tests/test_modular_package.py")
     ast.parse(modular_package, "winui3/tests/test_modular_package.py")
     build = read(".github/workflows/build.yml")
+    payloads = read("winui3/tools/verify_modular_artifacts.ps1")
+    check("verify_skydive_payloads.ps1" in build and all(
+        f"verify_modular_artifacts.ps1 -SourceDir 'dist/app' -Verify{kind}" in build for kind in ("Dir", "Zip")),
+        "安装目录和绿色版均执行最终载荷比对")
+    for name in ("Yomori.Core.dll", "Yomori.deps.json", "YomoriSkydive.dll", "yomori-skydive.exe", "Skydive-NOTICES.txt"):
+        check(name in payloads, f"交付哈希覆盖 {name}")
+    check("WindowInputProbe.exe" in payloads and "-icontains" in payloads, "输入探针不随主程序安装")
     parallel = read("winui3/tools/ci_parallel.py")
     ast.parse(parallel, "winui3/tools/ci_parallel.py")
     host = read("winui3/tools/ci_host.ps1")

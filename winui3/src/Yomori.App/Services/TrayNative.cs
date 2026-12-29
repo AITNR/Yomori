@@ -16,6 +16,13 @@ namespace Yomori.Services;
 /// </summary>
 internal static class TrayNative
 {
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool RegisterHotKey(IntPtr hwnd, int id, uint modifiers, uint key);
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool UnregisterHotKey(IntPtr hwnd, int id);
+
     // ---------------- Shell_NotifyIcon ----------------
 
     public const uint NIM_ADD = 0;

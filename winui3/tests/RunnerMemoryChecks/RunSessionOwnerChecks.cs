@@ -13,6 +13,8 @@ internal static class RunSessionOwnerChecks
 
     public static async Task Run()
     {
+        await CheckControlAsync();
+        await CheckScopedStopAsync();
         await CheckCalendarAsync();
         await AgentPreflightChecks.Run();
         var effects = new Effects();
@@ -69,6 +71,90 @@ internal static class RunSessionOwnerChecks
         Check(!owner.CanWrite(active, pending), "Stop after authorization still fences transport");
         owner.Fail(pending, "已停止", active.Id, "cmd");
         Check(!owner.IsRunning && effects.Final == 3 && effects.Released == 4, "Stop before transport retires once");
+    }
+
+    private static async Task CheckScopedStopAsync()
+    {
+        var effects = new Effects();
+        var owner = new RunSessionOwner(effects);
+        var port = new McpRunPort(owner, () => new AppConfig(), () => [], () => false, () => { },
+            _ => { }, () => "", () => "", () => "");
+        var queue = new McpQueue(port, null!); // Stop does not edit configuration.
+        var a = new ChannelPlan(new RdpChannel { Id = "a", User = "one" }, [new TaskConfig()]);
+        var b = new ChannelPlan(new RdpChannel { Id = "b", User = "two" }, [new TaskConfig()]);
+        var original = owner.Batch;
+        var probe = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        effects.Probe = probe.Task;
+        var start = owner.StartCheckedAsync(new ExecutionPlan([], [a], []));
+        Check(queue.Stop("missing", true) == (false, false) && queue.Stop("A", true) == (true, false) &&
+            !queue.Stop("a", false).Requested, "Only an outstanding initial scope accepts stop");
+        probe.SetResult(true);
+        await start;
+        Check(!owner.StartPending && ReferenceEquals(owner.Batch, original) && effects.Remote == 0,
+            "A late positive check cannot register a stopped target");
+        probe = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        effects.Probe = probe.Task;
+        start = owner.StartCheckedAsync(new ExecutionPlan([new TaskConfig()], [a, b], []));
+        Check(queue.Stop("b", false) == (true, false), "Stop one member of a mixed plan");
+        probe.SetResult(true);
+        await start;
+        Check(owner.Active("a") != null && owner.Active("b") == null && owner.Batch.PendingCount == 2 &&
+            effects.Remote == 1 && effects.Local == 1 && queue.Stop("b", false) == (false, true),
+            "Independent local and remote work survives, and a fresh request can use the previous id");
+        var remote = owner.Active("a")!;
+        Check(owner.Batch.TryReserveLaunch(remote, "scope") && owner.AuthorizeRemote(owner.Batch, remote, "scope"),
+            "Reserve the real remaining scope");
+        remote.Begin("scope", 1, DateTimeOffset.Now);
+        ((PollFailureGateway)remote.Gateway).AcceptStop = false;
+        Check(queue.Stop("a", true) == (false, true) && !remote.StopPending && owner.Batch.IsPending(remote),
+            "A rejected stop is not an accepted request or completion");
+    }
+
+    private static async Task CheckControlAsync()
+    {
+        var server = new object();
+        var target = new CodexObservationGuard.Target("a", "user-a", 17, server);
+        var sibling = new CodexObservationGuard.Target("b", "user-b", 18);
+        using (var preview = CodexObservationGuard.TryObserve(target))
+        using (var write = CodexObservationGuard.BeginWrite(target))
+            Check(preview != null && preview.Token.IsCancellationRequested && !preview.TryControl() && write.Allows("a"),
+                "Read-only preview yields and cannot upgrade after revocation");
+
+        var effects = new Effects();
+        var owner = new RunSessionOwner(effects);
+        var a = new ChannelPlan(new RdpChannel { Id = "a", User = "user-a" }, [new TaskConfig()]);
+        var b = new ChannelPlan(new RdpChannel { Id = "b", User = "user-b" }, [new TaskConfig()]);
+        var plan = new ExecutionPlan([], [a], []);
+        using (var grant = CodexObservationGuard.TryObserve(target))
+        {
+            Check(grant?.TryControl() == true, "AI acquires explicit control");
+            using var write = CodexObservationGuard.BeginWrite(target, sibling, new("c", "USER-A"),
+                new("d", "", 17), new("e", "", null, server), new("remote", ""));
+            Check(!write.Allows("a") && write.Allows("b") && !write.Allows("c") && !write.Allows("d") &&
+                !write.Allows("e") && write.Allows("remote"), "Account, WTS and server aliases are not independent targets");
+            var mixed = ChannelAdmission.Filter(new ExecutionPlan([new TaskConfig()], [a, b], []), write);
+            Check(mixed.LocalTasks.Count == 1 && mixed.ToLaunch.Single() == b && mixed.Skipped.Single().Channel == a.Channel,
+                "Preserve local and independent work");
+            await owner.StartCheckedAsync(plan);
+            Check(effects.ControlRejected == 1 && !owner.IsRunning && effects.Remote == 0, "No batch for denied target");
+            grant!.HoldUnconfirmed();
+        }
+        try
+        {
+            using var pending = CodexObservationGuard.BeginWrite(new("alias", "", 17), sibling);
+            Check(!pending.Allows("alias") && pending.Allows("b"), "Unconfirmed input survives disposal");
+        }
+        finally { CodexObservationGuard.RecoveryVerified(); }
+
+        var probe = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        effects.Probe = probe.Task;
+        var start = owner.StartCheckedAsync(plan);
+        Check(owner.StartPending, "Preflight is waiting");
+        try { ChannelControlCoordinator.ReplaceLocks([target]); }
+        finally { ChannelControlCoordinator.ReplaceLocks([]); }
+        probe.SetResult(true);
+        await start;
+        Check(!owner.StartPending && !owner.IsRunning && effects.Remote == 0, "Unlock cannot revive a revoked preflight");
     }
 
     private static async Task CheckCalendarAsync()
@@ -136,9 +222,14 @@ internal static class RunSessionOwnerChecks
                 _ => { }, () => "", () => "", () => "");
             Check(!port.Append(new ChannelPlan(duplicate, remote.Tasks)) && batch.PendingCount == 1,
                 "MCP must not append the same endpoint under another channel id");
+            var key = new CodexObservationGuard.Target(channel.Id, "", 25);
+            var writer = CodexObservationGuard.BeginWrite(key);
+            Check(session.TryAttachInputOwner(writer), "Transfer input ownership once");
             owner.Stop(null, true);
             Check(dispatch.CalendarSessionOwnedBy(session, context, batch.Id) && !session.HasCommand && gateway.Stops.Count == 0,
                 "Stopping must retain the binding until the issued command is tracked");
+            using (var contender = CodexObservationGuard.BeginMcp(key))
+                Check(contender.Blocked, "Stop before ACK must retain input ownership");
             session.Begin("cmd", 1, clock.Now);
             Check(owner.ApplyDeferredStop(batch, session) && !owner.ApplyDeferredStop(batch, session) &&
                 gateway.Stops.Count == 1 && gateway.Stops[0] == ("cmd", true) && session.StopScriptOnly,
@@ -148,6 +239,8 @@ internal static class RunSessionOwnerChecks
             owner.Complete(session, new("remote", true, false, "stopped"), "cmd");
             Check(!dispatch.CalendarSessionOwnedBy(session, context, batch.Id) && !owner.IsRunning,
                 "Settlement retires the binding");
+            using (var contender = CodexObservationGuard.BeginMcp(key))
+                Check(!contender.Blocked && !session.TryAttachInputOwner(writer), "Only settlement releases ownership");
 
             owner.Start(new ExecutionPlan([], [remote], []));
             var waiting = owner.Sessions.Single();
@@ -202,13 +295,16 @@ internal static class RunSessionOwnerChecks
 
     private sealed class Effects : IRunSessionEffects
     {
-        internal int Local, Remote, Final, Released;
+        public CodexObservationGuard.Writer BeforeChannelWork(IEnumerable<RdpChannel> channels) =>
+            CodexObservationGuard.BeginWrite(channels.Select(c => new CodexObservationGuard.Target(c.Id, c.User)).ToArray());
+        public void RejectControl() => ControlRejected++;
+        internal int Local, Remote, Final, Released, ControlRejected;
         internal Action? Published;
         internal Task<bool> Probe = Task.FromResult(true);
         public bool TransferBusy => false;
         public bool AutoExit => false;
         public Task OnOwner(Action action) { action(); return Task.CompletedTask; }
-        public Task<bool> CheckAgents(IEnumerable<RdpChannel> channels, Func<bool> current) => Probe;
+        public Task<bool> CheckAgents(IEnumerable<RdpChannel> channels, Func<bool> current, Func<string, bool>? included = null) => Probe;
         public void Reject(TaskCompatibilityIssue issue) => throw new InvalidOperationException(issue.Reason);
         public RdpChannelSession Create(RdpChannel? channel, int count)
         {

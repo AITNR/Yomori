@@ -54,7 +54,22 @@ fn is_false(value: &bool) -> bool { !*value }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SkyGesture {
+    pub button: String,
+    pub count: u8,
+    pub shift: bool,
+    pub wheel_x: i32,
+    pub cursor: Option<[i32; 2]>,
+    pub path: Option<Vec<[i32; 2]>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WindowInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sky_gesture: Option<SkyGesture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_source: Option<String>,
     pub action: String,
     pub binding: Option<String>,
     pub frame_seq: Option<i64>,
@@ -523,6 +538,12 @@ mod tests {
             if input.action == "key_down" && input.frame_seq == Some(7)));
         let value: Value = serde_json::from_str(&frame.to_line().unwrap()).unwrap();
         assert_eq!(value["windowInput"]["leaseId"].as_str(), Some("lease"));
+        assert!(value["windowInput"].get("skyGesture").is_none());
+        let gesture = r#"{"type":"mcp_call","id":"s3","op":"window_input","windowInput":{"action":"sky_step","controlSource":"source","binding":"bound","frameSeq":3,"leaseId":"lease","skyGesture":{"button":"right","count":1,"shift":false,"wheelX":0,"cursor":[30,40],"path":[[30,40],[50,60],[70,80]]}}}"#;
+        assert!(matches!(parse_line(gesture).unwrap(), Frame::McpCall { window_input:Some(i), .. }
+            if i.sky_gesture.as_ref().is_some_and(|g|g.cursor==Some([30,40]) && g.path.as_ref().unwrap().len()==3)));
+        assert!(parse_line(&gesture.replace("[30,40]", "[30,40,50]")).is_err());
+
         for op in ["key", "window_input_capabilities", "window_input_stop"] {
             let call = format!(r#"{{"type":"mcp_call","id":"legacy-shape","op":"{op}"}}"#);
             let value: Value = serde_json::from_str(&parse_line(&call).unwrap().to_line().unwrap()).unwrap();

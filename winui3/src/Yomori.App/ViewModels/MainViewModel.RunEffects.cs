@@ -8,10 +8,12 @@ namespace Yomori.ViewModels;
 public sealed partial class MainViewModel : IRunSessionEffects
 {
     bool IRunSessionEffects.TransferBusy => ScriptTransferGate.BlocksStart;
-    bool IRunSessionEffects.AutoExit => Config.AutoExitAfterDone;
+    bool IRunSessionEffects.AutoExit => Config.AutoExitAfterDone && !CodexSessions.HeaderOwns;
+    CodexObservationGuard.Writer IChannelControlAccess.BeforeChannelWork(IEnumerable<RdpChannel> channels) => BeforeChannelWork(channels);
+    void IRunSessionEffects.RejectControl() => AppendLog(CodexObservationGuard.BusyReason);
     Task IRunSessionEffects.OnOwner(Action action) => RunOnUiThreadAsync(action);
-    Task<bool> IRunSessionEffects.CheckAgents(IEnumerable<RdpChannel> channels, Func<bool> current) =>
-        EnsureChannelAgentsAsync(channels, current: current);
+    Task<bool> IRunSessionEffects.CheckAgents(IEnumerable<RdpChannel> channels, Func<bool> current, Func<string, bool>? included) =>
+        EnsureChannelAgentsAsync(channels, current: current, included: included);
     void IRunSessionEffects.Reject(TaskCompatibilityIssue issue)
     {
         LogCompatibilityRejection("channel-batch", issue);

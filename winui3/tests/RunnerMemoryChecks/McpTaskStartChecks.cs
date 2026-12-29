@@ -6,6 +6,12 @@ internal static class McpTaskStartChecks
     public static Task Run()
     {
         CheckGlobalIndexes();
+        using (var grant = Yomori.Services.CodexObservationGuard.TryObserve(new("alias", "user-b")))
+        {
+            var denied = new Host();
+            Check(grant?.TryControl() == true && !new McpTaskStart(denied).Start("b", ["2"]).Started &&
+                denied.Batch == null && denied.Appends == 0, "MCP may not accept an AI-controlled alias");
+        }
         var h = new Host();
         IMcpTaskStart start = new McpTaskStart(h);
         var task = h.Queue[1];
@@ -102,6 +108,9 @@ internal static class McpTaskStartChecks
 
     private sealed class Host : IMcpStartHost
     {
+        public Yomori.Services.CodexObservationGuard.Writer BeforeChannelWork(IEnumerable<RdpChannel> channels) =>
+            Yomori.Services.CodexObservationGuard.BeginWrite(channels.Select(c =>
+                new Yomori.Services.CodexObservationGuard.Target(c.Id, c.User)).ToArray());
         public IReadOnlyList<RdpChannel> Channels { get; } =
             [new RdpChannel { Id = "b", User = "user-b", Enabled = true, Host = "localhost" }];
         public IReadOnlyList<TaskConfig> Queue { get; init; } =

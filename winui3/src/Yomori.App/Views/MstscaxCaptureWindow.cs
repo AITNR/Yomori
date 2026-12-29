@@ -68,6 +68,7 @@ internal sealed class MstscaxCaptureWindow : Window
     private bool InterceptKey(ulong virtualKey, ushort scanCode, bool extended, bool down)
     {
         if (!IsFullScreen || GetForegroundWindow() != WinRT.Interop.WindowNative.GetWindowHandle(this)) return false;
+        if (virtualKey == 0x77 && down && Yomori.Services.CodexObservationGuard.StopAutomation()) return true;
         if (virtualKey == 0x78)
         {
             if (down) DispatcherQueue.TryEnqueue(ToggleRelativeMouse);

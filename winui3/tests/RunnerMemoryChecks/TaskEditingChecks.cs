@@ -119,7 +119,12 @@ internal static class TaskEditingChecks
         public string Progress => "1/2";
         public bool IsRunning { get; set; }
         public List<(string?, bool)> Stops { get; } = [];
-        public void RequestStop(string? channel, bool scriptOnly) => Stops.Add((channel, scriptOnly));
+        public bool RequestStop(string? channel, bool scriptOnly)
+        {
+            if (channel is not (null or "a")) return false;
+            Stops.Add((channel, scriptOnly));
+            return true;
+        }
     }
 
     private static void McpQueueUsesOwnerTransaction()
@@ -143,8 +148,9 @@ internal static class TaskEditingChecks
         save.SaveResult = true;
         Assert(queue.Toggle("same", "a", false).Error == null && !target.Enabled && before.Rows[1].Enabled &&
             queue.Toggle("2", "a", false).Error == null && save.SavedCount == 2, "duplicate save or mutable reply");
-        Assert(!queue.Stop(null, true).Requested && queue.Stop("a", true).Requested, "idle stop routing");
+        Assert(!queue.Stop(null, true).Requested && !queue.Stop("a", true).Requested && host.Stops.Count == 0, "idle stop routing");
         host.IsRunning = true;
+        Assert(!queue.Stop("missing", false).Requested && queue.Stop("a", true).Requested, "owner must accept the scope");
         Assert(queue.Stop(null, false).IsRunning && host.Stops.Count == 2 && host.Stops[0] == ("a", true) &&
             host.Stops[1] == ((string?)null, false), "stop request is not completion");
         host.IsRunning = false;

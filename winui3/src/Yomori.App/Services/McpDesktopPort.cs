@@ -16,7 +16,8 @@ internal sealed record McpDesktopPort(
     Func<string, Task<(bool Started, string Error)>> Connect,
     Action<string> Disconnect,
     Action<Action> Subscribe,
-    Action<Action> Unsubscribe)
+    Action<Action> Unsubscribe,
+    Func<bool> RefreshAutomationGates)
 {
     internal bool IsDirectGpuMode => ClientModes.IsDirectGpu(Settings().ClientMode);
 }

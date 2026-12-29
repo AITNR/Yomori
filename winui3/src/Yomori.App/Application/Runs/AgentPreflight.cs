@@ -48,19 +48,25 @@ internal sealed class AgentPreflight(IAgentPreflightEffects effects, TimeSpan? t
     }
 
     internal async Task<AgentReadiness> EnsureAsync(IEnumerable<RdpChannel> channels, bool allowInteractiveRepair,
-        Func<bool>? current = null, bool snapshot = false, CancellationToken cancellation = default)
+        Func<bool>? current = null, bool snapshot = false, CancellationToken cancellation = default,
+        Func<string, bool>? included = null)
     {
         var selected = channels.ToArray();
         if (selected.Length == 0) return AgentReadiness.Ready;
         AgentSelection?[] original = [];
+        Target[] targets = [];
         AgentSelection?[] Capture() => selected.Select(channel => effects.Capture(channel, snapshot)).ToArray();
         bool Valid()
         {
             if (cancellation.IsCancellationRequested || current?.Invoke() == false) return false;
             var live = Capture();
-            return original.Length == live.Length && original.Zip(live).All(pair =>
+            if (original.Length != live.Length || !original.Zip(live).All(pair =>
                 pair.First is { } before && pair.Second is { } after &&
-                ReferenceEquals(before.Original, after.Original) && before.Target == after.Target);
+                ReferenceEquals(before.Original, after.Original) && before.Target == after.Target)) return false;
+            // Only the owner can narrow an initial plan. A removed scope must not cause a repair prompt.
+            targets = original.Where((_, index) => included?.Invoke(selected[index].Id) != false)
+                .Select(item => item!.Value.Target).Distinct().ToArray();
+            return true;
         }
         async Task<bool> StillCurrent()
         {
@@ -75,18 +81,23 @@ internal sealed class AgentPreflight(IAgentPreflightEffects effects, TimeSpan? t
             await _gate.WaitAsync(cancellation);
             entered = true;
             if (!await StillCurrent()) return AgentReadiness.Stale;
-            var targets = original.Select(item => item!.Value.Target).Distinct().ToArray();
             var previous = string.Empty;
             while (true)
             {
                 var checks = await Task.WhenAll(targets.Select(CheckChannelAgentAsync)).WaitAsync(cancellation);
                 var gaps = checks.Where(check => !check.Ready).ToArray();
                 if (!await StillCurrent()) return AgentReadiness.Stale;
+                gaps = gaps.Where(gap => targets.Contains(gap.Channel)).ToArray();
                 if (gaps.Length == 0) return AgentReadiness.Ready;
                 if (!allowInteractiveRepair) return AgentReadiness.Missing;
                 var local = gaps.Where(gap => gap.IsLocal && RdpTargets.IsLocal(RdpTargets.Normalize(gap.Channel.Host))).ToArray();
                 Task<AgentChoice>? prompt = null;
-                await effects.OnOwner(() => { if (Valid()) prompt = effects.Confirm(gaps, previous); });
+                await effects.OnOwner(() =>
+                {
+                    if (!Valid()) return;
+                    prompt = gaps.All(gap => targets.Contains(gap.Channel))
+                        ? effects.Confirm(gaps, previous) : Task.FromResult(AgentChoice.Recheck);
+                });
                 if (prompt is null) return AgentReadiness.Stale;
                 var choice = await prompt;
                 if (choice == AgentChoice.Cancel) return AgentReadiness.Cancelled;
@@ -94,7 +105,12 @@ internal sealed class AgentPreflight(IAgentPreflightEffects effects, TimeSpan? t
                 if (choice != AgentChoice.Repair) continue;
                 if (local.Length == 0) return AgentReadiness.NeedsConfirmation;
                 Task<string>? repair = null;
-                await effects.OnOwner(() => { if (Valid()) repair = effects.Repair(local); });
+                await effects.OnOwner(() =>
+                {
+                    if (!Valid()) return;
+                    var remaining = local.Where(gap => targets.Contains(gap.Channel)).ToArray();
+                    repair = remaining.Length == 0 ? Task.FromResult(previous) : effects.Repair(remaining);
+                });
                 if (repair is null) return AgentReadiness.Stale;
                 previous = await repair;
                 if (!await StillCurrent()) return AgentReadiness.Stale;

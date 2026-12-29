@@ -52,8 +52,10 @@ internal interface IWindowRunPanel
         bool automatic, Func<bool> stillCurrent, ChannelLaunchPolicy policy, CalendarExecutionScope executionScope);
 }
 
-internal interface IWindowShell : INotifyPropertyChanged, IWindowRunPanel
+internal interface IWindowShell : INotifyPropertyChanged, IWindowRunPanel, ISkydivePage
 {
+    string SkyMainChannel { get; }
+    bool AllInputLocked(string? id);
     event EventHandler? ChannelMenuChanged;
     event EventHandler<string>? RequestNavigation;
     IDisposable WatchWindowChannels(Action changed);

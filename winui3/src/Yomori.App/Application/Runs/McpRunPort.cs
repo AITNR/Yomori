@@ -1,4 +1,5 @@
 using Yomori.Models;
+using Yomori.Services;
 
 namespace Yomori.UseCases.Runs;
 
@@ -23,6 +24,7 @@ internal sealed class McpRunPort(RunSessionOwner runs, Func<AppConfig> config,
     public bool IsActive(string channelId) => runs.Active(channelId) is not null;
     public void SaveConfig() => save();
     public void RejectCompatibility(TaskCompatibilityIssue issue) => reject(issue);
+    public CodexObservationGuard.Writer BeforeChannelWork(IEnumerable<RdpChannel> channels) => runs.BeforeChannelWork(channels);
     public void StartBatch(ExecutionPlan plan) => _ = runs.StartCheckedAsync(plan);
     public bool Append(ChannelPlan target)
     {
@@ -30,5 +32,5 @@ internal sealed class McpRunPort(RunSessionOwner runs, Func<AppConfig> config,
         _ = runs.StartScopeAsync(runs.Batch, target.Channel.Id, new ExecutionPlan([], [target], []), appendOnly: true);
         return true;
     }
-    public void RequestStop(string? channel, bool scriptOnly) => runs.Stop(channel, scriptOnly);
+    public bool RequestStop(string? channel, bool scriptOnly) => runs.Stop(channel, scriptOnly);
 }

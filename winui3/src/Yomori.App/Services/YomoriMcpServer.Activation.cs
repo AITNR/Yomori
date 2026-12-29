@@ -5,7 +5,7 @@ namespace Yomori.Services;
 
 public sealed partial class YomoriMcpServer
 {
-    private async Task<object> WindowToolAsync(JsonElement args)
+    private async Task<object> WindowToolAsync(JsonElement args, CancellationToken lifetime)
     {
         if (args.ValueKind != JsonValueKind.Object) return Err("缺少窗口参数");
         var action = (McpConfiguration.Text(args, "action") ?? "list").Trim().ToLowerInvariant();
@@ -28,8 +28,7 @@ public sealed partial class YomoriMcpServer
         if (ch.Server is not { IsOnline: true } server)
             return Err($"通道「{ch.Name}」未连接或会话代理离线（可先调用 yomori_connect）");
 
-        CancellationToken lifetime;
-        lock (_lifecycleGate) lifetime = _listenerCts?.Token ?? new CancellationToken(true);
+        if (!SkyListenerCurrent(lifetime)) return Err("MCP 已关闭");
 
         if (action == "list")
         {
@@ -59,11 +58,16 @@ public sealed partial class YomoriMcpServer
             return Err(string.IsNullOrEmpty(inspect.Error) ? "无法枚举通道窗口" : inspect.Error);
         }
 
-        if (!await _inputGate.WaitAsync(TimeSpan.FromSeconds(5), lifetime).ConfigureAwait(false))
+        if (server.CurrentGeneration is not string generation || server.CaptureEpoch(generation) is not int epoch)
+            return Err("会话代理连接已更换，请重试");
+        using var sharing = CodexObservationGuard.BeginMcp(ChannelControlTarget.Resolve(ch.Id, ch.User, Models.RdpTargets.IsLocal(ch.Host), server));
+        if (sharing.Blocked) return Err(CodexObservationGuard.BusyReason);
+        using var waiting = CancellationTokenSource.CreateLinkedTokenSource(lifetime, sharing.Token);
+        if (!await _inputGate.WaitAsync(TimeSpan.FromSeconds(5), waiting.Token).ConfigureAwait(false))
             return Err("当前通道输入繁忙，请稍后重试");
         try
         {
-            if (server.CurrentGeneration is not string generation || server.CaptureEpoch(generation) is not int epoch)
+            if (waiting.IsCancellationRequested || !SkyListenerCurrent(lifetime) || server.CaptureEpoch(generation) != epoch)
                 return Err("会话代理连接已更换，请重试");
             var session = RdpSessionService.FindSession(ch.User);
             using var host = Process.GetCurrentProcess();
@@ -115,7 +119,7 @@ public sealed partial class YomoriMcpServer
                 : null;
 
             var reply = await server.ActivateWindowAsync(generation, epoch, session.Id, exe,
-                () => !lifetime.IsCancellationRequested, Retire, lifetime, command, SnapshotVideos, FinishVideos).ConfigureAwait(false);
+                () => !lifetime.IsCancellationRequested && !sharing.Token.IsCancellationRequested, Retire, lifetime, command, SnapshotVideos, FinishVideos).ConfigureAwait(false);
             if (!reply.Ok) return Err(string.IsNullOrEmpty(reply.Error) ? "窗口激活失败" : reply.Error);
             return command is not null
                 ? Ok(JsonSerializer.Deserialize<JsonElement>(reply.Data))
