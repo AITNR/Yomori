@@ -77,7 +77,7 @@ public sealed partial class SettingsPage : Page
     /// <summary>分类键。与 XAML 里 Section_&lt;key&gt; 面板、导航项 Tag 一一对应。</summary>
     private static readonly string[] SectionKeys =
     {
-        "general", "appearance", "connection", "notifications", "environment",
+        "general", "appearance", "connection", "skydive", "notifications", "environment",
         "updates", "data", "developer", "about",
     };
 
@@ -129,6 +129,7 @@ public sealed partial class SettingsPage : Page
     /// 位移会让 TransformToVisual 量到的坐标偏十几像素。</param>
     private void ShowSection(string key, bool resetScroll = true, bool animate = true)
     {
+        if (key is "skydive" or "skydrive") key = SkyConfig.Enabled ? "skydive" : "developer";
         if (Array.IndexOf(SectionKeys, key) < 0 || _unloaded)
         {
             return;
@@ -138,6 +139,7 @@ public sealed partial class SettingsPage : Page
         // 连点分类时先收掉上一次动画，不能让两个 Storyboard 同时压着同一批属性。
         CancelSectionAnimation();
 
+        if (_currentSection == "skydive" && key != _currentSection) LeaveSkydive();
         _currentSection = key;
 
         FrameworkElement? entering = null;
@@ -190,6 +192,7 @@ public sealed partial class SettingsPage : Page
         {
             scroll.ChangeView(null, 0, null, true);
         }
+        if (key == "skydive" && IsLoaded) EnterSkydive();
 
         if (animate && entering is not null)
         {
@@ -272,6 +275,7 @@ public sealed partial class SettingsPage : Page
         "general" => "常规",
         "appearance" => "外观与壁纸",
         "connection" => "连接与显示",
+        "skydive" => "Skydive",
         "notifications" => "通知",
         "environment" => "环境检查",
         "updates" => "更新",
@@ -286,6 +290,7 @@ public sealed partial class SettingsPage : Page
         "general" => "程序启动、收尾与窗口常驻相关的常用设置。",
         "appearance" => "界面明暗主题、卡片亚克力毛玻璃浓度与全局背景壁纸。",
         "connection" => "远程桌面的连接方式、画面解码与会话行为；改动大多在下次连接生效。",
+        "skydive" => "一个 ChatGPT 账号，多份窗口配置，每次只共享一个窗口。",
         "notifications" => "任务与通道跑完时，本机主控端弹出的通知。",
         "environment" => "连接前的通道预检，以及本机多账户远程桌面（RDP）的只读检测与解锁。",
         "updates" => "版本信息、更新渠道、启动检查方式与下载代理。",
@@ -303,6 +308,7 @@ public sealed partial class SettingsPage : Page
         Unloaded += (_, __) =>
         {
             _unloaded = true;
+            LeaveSkydive();
             // 页面卸载后不能再往控件上写：动画回调里会碰 Opacity / RenderTransform。
             CancelSectionAnimation();
             _themeHintCts?.Cancel();
@@ -348,6 +354,7 @@ public sealed partial class SettingsPage : Page
 
         InitializeNumberFields();
         Loaded += OnPageLoaded;
+        InitializeSkydive();
 
         // 2026-11-12：执行与通知 / 通道预检从通道管理页迁入。
         // 两个下拉的 ItemsSource 必须早于 SelectedValue 生效（x:Bind 求值顺序坑），
@@ -420,6 +427,7 @@ public sealed partial class SettingsPage : Page
 
         // 分类导航初始化完毕，此后 SelectionChanged 才算用户操作。
         // XAML 里第一项带 IsSelected="True"，构造期间那次回调要挡掉。
+        SyncSkydiveNav();
         _sectionsReady = true;
 
         if (!string.IsNullOrWhiteSpace(PendingInitialSection))
@@ -2069,6 +2077,7 @@ public sealed partial class SettingsPage : Page
         SyncClientModeSelection();
         SyncRenderBackendSelection();
         SyncDecodeBackendSelection();
+        SyncSkydiveNav();
         ShowSection(_currentSection, resetScroll: false, animate: false);
         if (_rdpAutoDetectDone)
         {
