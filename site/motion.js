@@ -21,16 +21,18 @@ initialize('初始化导航失败', () => {
   const menu = requiredElement(document, '.menu');
   const navigation = requiredElement(document, '#navigation');
   const header = requiredElement(document, 'header');
-  const download = requiredElement(document, '#download');
-  const links = [...navigation.querySelectorAll('a')];
+  const download = document.querySelector('#download');
+  const sectionNav = document.querySelector('.chapters') || navigation;
+  const links = [...sectionNav.querySelectorAll('a[href^="#"]')];
   const sections = links.map(link => document.getElementById(link.hash.slice(1)));
   if (sections.some(section => !section)) logFailure('导航链接缺少目标区块', sections.filter(section => !section).length);
 
   function updateLocation() {
     const threshold = header.offsetHeight + window.innerHeight * 0.2;
-    const current = sections.filter(section => section && section.getBoundingClientRect().top <= threshold).pop();
+    const current = sections.filter(section => section && section.getBoundingClientRect().top <= threshold).pop() || sections[0];
+    const inDownload = download && download.getBoundingClientRect().top <= threshold;
     for (const [index, link] of links.entries()) {
-      if (sections[index] && sections[index] === current && download.getBoundingClientRect().top > threshold) {
+      if (sections[index] && sections[index] === current && !inDownload) {
         link.setAttribute('aria-current', 'location');
       } else {
         link.removeAttribute('aria-current');
@@ -94,6 +96,7 @@ initialize('初始化主题失败', () => {
 });
 
 initialize('初始化功能示例失败', () => {
+  if (!document.querySelector('.examples')) return;
   const choices = requiredElement(document, '.choices');
   const buttons = [...choices.querySelectorAll('button')];
   const figures = document.querySelectorAll('.examples figure');
@@ -127,10 +130,10 @@ initialize('初始化截图预览失败', () => {
   const viewer = requiredElement(document, 'dialog');
   if (typeof viewer.showModal !== 'function') return;
   const shots = document.querySelectorAll('.shot');
-  const buttons = document.querySelectorAll('.choices button');
-  if (shots.length !== buttons.length || shots.length === 0) {
-    throw new Error(`截图 ${shots.length} 张，标题 ${buttons.length} 个`);
-  }
+  const titles = [...shots].map(shot => {
+    const caption = requiredElement(shot.closest('figure'), 'figcaption');
+    return (caption.querySelector('h3') || caption).textContent;
+  });
   const image = requiredElement(viewer, 'img');
   const originalLink = requiredElement(viewer, 'a');
   const title = requiredElement(viewer, 'strong');
@@ -145,7 +148,7 @@ initialize('初始化截图预览失败', () => {
     image.src = shots[current].href;
     image.alt = thumbnails[current].alt.replace('放大查看', '');
     originalLink.href = image.src;
-    title.textContent = buttons[current].textContent;
+    title.textContent = titles[current];
     position.textContent = `${current + 1} / ${shots.length}`;
   }
   image.addEventListener('error', () => logFailure('加载预览截图失败', { index: current + 1 }));
@@ -225,4 +228,4 @@ async function refreshDownloads() {
   }
 }
 
-refreshDownloads();
+if (document.querySelector('#installer')) refreshDownloads();

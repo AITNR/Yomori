@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111116">
+  <meta name="description" content="跟着 19 张截图完成 Yomori 初始化，创建通道和任务，编排并运行脚本。教程以 BetterGI 为例，附补充 INI、Listener 和 Service 异常排查。">
+  <title>快速上手 · 从初始化到运行第一个任务 | Yomori</title>
+  <link rel="icon" href="assets/logo.png" type="image/png">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="quickstart.css">
+  <script src="motion.js" defer></script>
+</head>
+<body>
+  <svg class="icons" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .7a11.6 11.6 0 0 0-3.67 22.6c.58.1.79-.25.79-.56v-2.17c-3.23.7-3.91-1.37-3.91-1.37-.53-1.34-1.29-1.7-1.29-1.7-1.05-.72.08-.71.08-.71 1.16.08 1.78 1.2 1.78 1.2 1.04 1.77 2.72 1.26 3.38.97.1-.75.4-1.26.73-1.55-2.58-.29-5.29-1.29-5.29-5.73 0-1.27.45-2.3 1.2-3.11-.12-.29-.52-1.47.11-3.07 0 0 .98-.31 3.2 1.19a11.17 11.17 0 0 1 5.8 0c2.21-1.5 3.19-1.19 3.19-1.19.63 1.6.23 2.78.11 3.07.75.81 1.2 1.84 1.2 3.11 0 4.45-2.72 5.43-5.3 5.72.42.36.78 1.06.78 2.14v3.2c0 .31.21.67.8.56A11.6 11.6 0 0 0 12 .7Z"/></symbol>
+    <symbol id="chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="external" viewBox="0 0 24 24"><path d="M6 18 18 6M7 6h11v11"/></symbol>
+    <symbol id="download-icon" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
+    <symbol id="expand" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></symbol>
+  </svg>
+  <a class="skip" href="#main">跳到正文</a>
+  <header>
+    <div class="wrap navbar">
+      <a class="brand" href="index.html"><img src="assets/logo.png" width="44" height="44" alt="">Yomori</a>
+      <nav id="navigation" aria-label="主导航">
+        <a href="index.html">首页</a>
+        <a href="index.html#features">功能介绍</a>
+        <a href="quickstart.html" aria-current="page">快速上手</a>
+        <a href="#troubleshooting">常见问题</a>
+      </nav>
+      <div class="utilities">
+        <button class="theme" aria-label="切换到浅色主题" title="切换到浅色主题" hidden>
+          <svg viewBox="0 0 24 24"><path d="M21 14A9.5 9.5 0 0 1 10 3a9.4 9.4 0 1 0 11 11Z"/><path d="M17 3v5m-2.5-2.5h5"/></svg>
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2m0-16-2 2M6 18l-2 2"/></svg>
+        </button>
+        <a class="github" href="https://github.com/AITNR/Yomori" aria-label="GitHub 项目主页"><svg><use href="#github"/></svg><span>GitHub</span></a>
+        <a class="button secondary compact" href="index.html#download"><svg><use href="#download-icon"/></svg>立即下载</a>
+        <button class="menu" aria-controls="navigation" aria-expanded="false" aria-label="切换导航菜单" hidden><svg viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <div class="cover">
+      <div class="wrap cover-inner">
+        <div>
+          <p class="breadcrumb"><a href="index.html">Yomori</a><svg aria-hidden="true"><use href="#chevron"/></svg>快速上手</p>
+          <h1>从初始化到运行<em>第一个任务</em></h1>
+          <p>跟着下面五步，在同一台电脑上为另一个 Windows 账户创建通道，添加脚本，再按保存的安排启动任务。</p>
+        </div>
+        <div class="flow" aria-label="任务配置流程">
+          <div>
+            <svg viewBox="0 0 32 32" aria-hidden="true"><rect x="3" y="5" width="26" height="18" rx="3"/><path d="M16 23v4m-6 0h12"/><circle cx="16" cy="12" r="2.8"/><path d="M11 19c.8-4.6 9.2-4.6 10 0"/></svg>
+            通道<strong>选择账户</strong>
+          </div>
+          <div>
+            <svg viewBox="0 0 32 32" aria-hidden="true"><rect x="6" y="3" width="20" height="26" rx="3"/><path d="M11 10h10m-10 5h6m-6 6 3 3 7-7"/></svg>
+            任务<strong>添加脚本</strong>
+          </div>
+          <div>
+            <svg viewBox="0 0 32 32" aria-hidden="true"><rect x="4" y="6" width="24" height="22" rx="4"/><path d="M4 12h24M10 3v6m12-6v6m-8 7 6 3.5-6 3.5z"/></svg>
+            编排<strong>每日循环</strong>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="wrap manual">
+      <aside>
+        <nav class="chapters" aria-label="教程目录">
+          <a href="#setup"><span>01</span>首次初始化</a>
+          <a href="#channel"><span>02</span>创建通道</a>
+          <a href="#task"><span>03</span>创建任务</a>
+          <a href="#plan"><span>04</span>编排任务</a>
+          <a href="#run"><span>05</span>启动任务前的设置</a>
+          <a href="#troubleshooting"><span>?</span>常见问题</a>
+        </nav>
+        <a class="back" href="#main">返回顶部 ↑</a>
+      </aside>
+
+      <article>
+        <section id="setup">
+          <h2><span>01</span>首次初始化</h2>
+          <p>先<a href="index.html#download">下载并安装 Yomori</a>。第一次打开时，按 Windows 提示授予管理员权限。阅读隐私政策，自行决定是否上报使用统计和脚本原始日志，再点「下一步」。</p>
+          <p class="note">请先核实安装包来源。按本教程操作时，<strong>初始化期间必须暂时关闭所有杀毒软件。</strong>初始化完成或中止后，请立即恢复防护。</p>
+          <p>进入「确认本机远程桌面更改」后，打开<strong>「我同意在本机启用远程桌面组件」</strong>，点「下一步」。</p>
+          <div class="pair wizard">
+            <figure>
+              <a class="shot" href="assets/quickstart/welcome.webp"><img src="assets/quickstart/welcome.webp" width="840" height="1044" alt="放大查看欢迎页下方的使用数据统计与脚本日志上报开关"><svg aria-hidden="true"><use href="#expand"/></svg></a>
+              <figcaption>阅读隐私政策</figcaption>
+            </figure>
+            <figure>
+              <a class="shot" href="assets/quickstart/consent.webp"><img src="assets/quickstart/consent.webp" width="829" height="837" alt="放大查看第二步中用于同意启用本机远程桌面组件的开关"><svg aria-hidden="true"><use href="#expand"/></svg></a>
+              <figcaption>确认远程桌面更改</figcaption>
+            </figure>
+          </div>
+          <p>等 Yomori 检查本机远程桌面（RDP）环境。看到「初始化完成」后点「完成」。如果停在<a href="#ini">补充 INI 配置</a>，或提示 <a href="#listener">Listener 异常</a>、<a href="#service">Service 未运行</a>，先按对应说明处理。</p>
+          <div class="pair wizard">
+            <figure>
+              <a class="shot" href="assets/quickstart/detect.webp"><img loading="lazy" src="assets/quickstart/detect.webp" width="827" height="832" alt="放大查看正在初始化页面显示本机 RDP 配置检查进度"><svg aria-hidden="true"><use href="#expand"/></svg></a>
+              <figcaption>等待自动检查</figcaption>
+            </figure>
+            <figure>
+              <a class="shot" href="assets/quickstart/ready.webp"><img loading="lazy" src="assets/quickstart/ready.webp" width="830" height="833" alt="放大查看本机检查通过后，向导右下角显示完成按钮"><svg aria-hidden="true"><use href="#expand"/></svg></a>
+              <figcaption>完成初始化</figcaption>
+            </figure>
+          </div>
+        </section>
+
+        <section id="channel">
+          <h2><span>02</span>创建通道</h2>
+          <p>通道决定脚本在哪个 Windows 桌面里运行。点左侧<strong>「通道」→「新建」</strong>，根据这台电脑上是否已有其他 Windows 账户，选择下面一种方式。</p>
+          <figure>
+            <a class="shot" href="assets/quickstart/channel.webp"><img loading="lazy" src="assets/quickstart/channel.webp" width="2000" height="1065" alt="放大查看通道页上依次标出的通道图标、新建按钮和先建账户选项"><svg aria-hidden="true"><use href="#expand"/></svg></a>
+            <figcaption>选择新建方式</figcaption>
+          </figure>
+          <div class="with-image">
+            <div>
+              <h3>还没有，先建账户</h3>
+              <p>用户名可以用英文字母和数字，最长 20 个字符。给这个账户设置至少 8 位的独立强密码，再输入一次确认。</p>
+              <p>默认会把新账户设为本机管理员。确认权限后，如果不想在登录界面和切换用户列表里看到它，打开「在 Windows 登录界面隐藏这个账户」。这不影响远程登录。</p>
+              <p>第一次创建时，保留「建完直接存成当前通道的凭据」，点「创建」。还没有通道时，Yomori 会一起建好第一条。</p>
+              <p class="note">已有通道时，自动保存会把新账户填进当前通道。想保留原来的绑定，请先关闭这个开关，建好账户后再按下面的方法新建通道。</p>
+            </div>
+            <figure>
+              <a class="shot" href="assets/quickstart/new-user.webp"><img loading="lazy" src="assets/quickstart/new-user.webp" width="820" height="1135" alt="放大查看新建本机用户对话框中的隐藏账户和自动保存凭据开关"><svg aria-hidden="true"><use href="#expand"/></svg></a>
+              <figcaption>新建本机用户</figcaption>
+            </figure>
+          </div>
+          <h3>已有账户，新建通道</h3>
+          <p>点击「已有账户，新建通道」，主机选「本机」。展开「系统账户」，从扫描结果里选择要用的账户。列表会过滤当前主控账户等不可选项。填入该账户的 Windows 登录密码，点「保存凭据」。</p>
+          <figure>
+            <a class="shot" href="assets/quickstart/existing-user.webp"><img loading="lazy" src="assets/quickstart/existing-user.webp" width="2000" height="1065" alt="放大查看本机通道的系统账户下拉列表和保存凭据按钮"><svg aria-hidden="true"><use href="#expand"/></svg></a>
+            <figcaption>选择已有账户</figcaption>
+          </figure>
+          <p>核对「显示名称」和「系统账户」，点右上角「保存」。</p>
+          <p class="note">连接本机通道无需给路由器设置端口转发。请避免<a href="https://learn.microsoft.com/zh-cn/windows-server/remote/remote-desktop-services/remotepc/remote-desktop-allow-outside-access">把远程桌面端口直接暴露到公网</a>。</p>
+        </section>
+
+        <section id="task">
+          <h2><span>03</span>创建任务</h2>
+          <p>打开左侧<strong>「任务设置」</strong>，点击右上角「新建任务」。如果弹出菜单，选「Yomori 适配」。这里以 BetterGI 为例，在搜索框输入 <code>BetterGI</code>，选中对应卡片，点「创建任务」。</p>
+          <div class="pair mixed">
+            <figure>
+              <a class="shot" href="assets/quickstart/new-task.webp"><img loading="lazy" src="assets/quickstart/new-task.webp" width="2000" height="1065" alt="放大查看标有箭头的任务设置入口和右上角的新建任务按钮"><svg aria-hidden="true"><use href="#expand"/></svg></a>
+              <figcaption>打开任务设置</figcaption>
+            </figure>
+            <figure>
+              <a class="shot" href="assets/quickstart/catalog.webp"><img loading="lazy" src="assets/quickstart/catalog.webp" width="1088" height="934" alt="放大查看选择脚本窗口中的搜索框、脚本卡片和创建任务按钮"><svg aria-hidden="true"><use href="#expand"/></svg></a>
+              <figcaption>搜索并选择脚本</figcaption>
+            </figure>
+          </div>
+          <h3>告诉 Yomori 去哪里找脚本</h3>
+          <p>在任务列表选中 BetterGI，打开<strong>「启动与完成判断」</strong>。</p>
+          <figure>
+            <a class="shot" href="assets/quickstart/task-overview.webp"><img loading="lazy" src="assets/quickstart/task-overview.webp" width="2000" height="1065" alt="放大查看选中 BetterGI 后右侧的启动与完成判断入口"><svg aria-hidden="true"><use href="#expand"/></svg></a>
+            <figcaption>找到启动设置</figcaption>
+          </figure>
+          <ul>
+            <li><strong>已安装</strong>　点「选择目录」，选包含 <code>BetterGI.exe</code> 的文件夹。注意区分脚本目录和游戏安装目录。</li>
+            <li><strong>还没安装</strong>　如果没有 Mirror 酱，请先确保网络畅通，能正常连接 GitHub。使用 Mirror 酱时，勾选「通过 Mirror 酱」并配置 CDK。点「下载」，按提示选择安装位置。</li>
+          </ul>
+          <div class="pair">
+            <figure>
+              <a class="shot" href="assets/quickstart/script-source.webp"><img loading="lazy" src="assets/quickstart/script-source.webp" width="2000" height="1083" alt="放大查看BetterGI 的选择目录、下载按钮和通过 Mirror 酱选项"><svg aria-hidden="true"><use href="#expand"/></svg></a>
+              <figcaption>关联或下载 BetterGI</figcaption>
+            </figure>
+            <figure>
+              <a class="shot" href="assets/quickstart/script-ready.webp"><img loading="lazy" src="assets/quickstart/script-ready.webp" width="2000" height="1065" alt="放大查看关联完成后的 BetterGI 路径、启动命令和保存更改按钮"><svg aria-hidden="true"><use href="#expand"/></svg></a>
+              <figcaption>核对启动配置</figcaption>
+            </figure>
+          </div>
+          <p>选择目录或下载完成后，Yomori 会自动为已适配的脚本设置启动路径和命令，一般无需手动调整。点<strong>「保存更改」</strong>即可。</p>
+          <p class="note">Yomori 负责安排脚本在哪条通道、什么时间、按什么顺序运行。具体执行哪些任务，仍需在脚本里自行设置。</p>
+        </section>
+
+        <section id="plan">
+          <h2><span>04</span>把任务安排到通道</h2>
+          <p>先用「每日循环」手动试跑一次。点左侧<strong>「编排」→「每日循环」</strong>，选择「手动启动」。</p>
+          <figure>
+            <a class="shot" href="assets/quickstart/daily.webp"><img loading="lazy" src="assets/quickstart/daily.webp" width="2000" height="1065" alt="放大查看编排页的每日循环选项和对应通道右侧的添加脚本按钮"><svg aria-hidden="true"><use href="#expand"/></svg></a>
+            <figcaption>在目标通道添加脚本</figcaption>
+          </figure>
+          <p>找到刚创建的通道，点右侧的「添加脚本」。勾选刚才保存的任务，点「添加 1 项」。如果加到了「本地执行」，脚本就会在你当前使用的桌面里运行。一般建议把脚本都添加到对应的通道里。</p>
+          <figure>
+            <a class="shot" href="assets/quickstart/assign.webp"><img loading="lazy" src="assets/quickstart/assign.webp" width="2000" height="1065" alt="放大查看添加脚本窗口里选中 BetterGI 后出现添加 1 项按钮"><svg aria-hidden="true"><use href="#expand"/></svg></a>
+            <figcaption>勾选已保存的任务</figcaption>
+          </figure>
+          <p>展开通道，确认能看到 BetterGI，通道和脚本的开关都已打开，再点<strong>「保存每日循环」</strong>。保存后不会立刻运行。第一次试跑只启用这一条通道和一个脚本，方便核对结果。</p>
+          <h3>以后怎么安排？</h3>
+          <p>每天做同样的事，用「每日循环」。每周六想换一组任务，就在「每周循环」里单独设置周六。只改某一天，用「指定日期」。安排重叠时，指定日期优先，其次是每周循环，最后是每日循环。</p>
+          <p>同一通道中的任务按顺序执行。不同通道可并行运行，建议各用一个 Windows 账户。要到点自动运行，请设置定时时段、保存安排，再打开「日历模式」，并保持 Yomori 运行。</p>
+        </section>
+
+        <section id="run">
+          <h2><span>05</span>启动任务前的设置</h2>
+          <p>打开左侧<strong>「画面」</strong>，找到刚才添加脚本的通道，点「连接到这条通道」。这一步只打开桌面，方便你完成首次登录。</p>
+          <figure>
+            <a class="shot" href="assets/quickstart/connect.webp"><img loading="lazy" src="assets/quickstart/connect.webp" width="2000" height="1065" alt="放大查看多画面中目标通道的连接到这条通道按钮和顶部的今日安排"><svg aria-hidden="true"><use href="#expand"/></svg></a>
+            <figcaption>连接通道桌面</figcaption>
+          </figure>
+          <ol>
+            <li><strong>完成 Windows 初始设置。</strong> 新账户第一次登录时，按屏幕提示选择隐私选项，等桌面完整显示。</li>
+            <li><strong>在这个桌面里打开游戏。</strong> 桌面没有快捷方式时，去原安装目录打开启动器。如果启动器找不到游戏，先用它的定位功能选回原目录，通常可以复用已有文件。</li>
+            <li><strong>登录自己的游戏账号。</strong> 新的 Windows 账户有独立的用户目录。游戏可能要求重新登录或编译着色器。等到能正常进入游戏后退出。</li>
+            <li><strong>启动已保存的安排。</strong> 保持通道连接，点 Yomori 顶部「今日安排」左边的下拉菜单，选「每日循环」，再点旁边的「今日安排」。</li>
+          </ol>
+          <p class="note"><strong>怎样算跑通了？</strong> 在「画面」里看到 BetterGI 在目标桌面启动，按配置拉起游戏，且运行记录里开始出现任务进度。若只看到了桌面，先检查顶部选的是哪套安排，再核对<a href="#plan">通道和任务开关</a>。</p>
+        </section>
+
+        <section id="troubleshooting">
+          <h2><span>?</span>常见问题</h2>
+          <h3 id="ini">初始化提示「补充 INI 配置」怎么办？</h3>
+          <div class="with-image">
+            <div>
+              <p>先记下向导里显示的 <strong>termsrv.dll 完整版本号</strong>。我这次是 <code>10.0.26100.10068</code>，标红的是最后一段 <code>10068</code>。你的电脑可能不同。</p>
+              <p>点击「获取 ini」进入 <a href="https://github.com/stascorp/rdpwrap/issues">RDP Wrapper 的 GitHub Issues</a>。在搜索框中加入你自己的版本尾号，按回车，打开版本匹配的结果。</p>
+            </div>
+            <figure>
+              <a class="shot" href="assets/quickstart/ini-version.webp"><img loading="lazy" src="assets/quickstart/ini-version.webp" width="823" height="964" alt="放大查看补充 INI 配置页的获取 ini 链接、标红的版本尾号和输入框"><svg aria-hidden="true"><use href="#expand"/></svg></a>
+              <figcaption>记下本机版本</figcaption>
+            </figure>
+          </div>
+          <div class="pair">
+            <figure>
+              <a class="shot" href="assets/quickstart/ini-search.webp"><img loading="lazy" src="assets/quickstart/ini-search.webp" width="2000" height="1088" alt="放大查看GitHub Issues 搜索框内以 10068 为例的搜索和结果位置"><svg aria-hidden="true"><use href="#expand"/></svg></a>
+              <figcaption>搜索版本尾号</figcaption>
+            </figure>
+            <figure>
+              <a class="shot" href="assets/quickstart/ini-issue.webp"><img loading="lazy" src="assets/quickstart/ini-issue.webp" width="2000" height="1088" alt="放大查看问题标题中的完整版本 10.0.26100.10068 和下方的回复区"><svg aria-hidden="true"><use href="#expand"/></svg></a>
+              <figcaption>核对完整版本</figcaption>
+            </figure>
+          </div>
+          <p>往下翻到回复里的配置代码块。尾号只用来搜索，请逐段核对完整版本。确认来源可靠后，复制匹配的方括号标题及下方全部配置行，包括同版本的配套段。不要把网页说明或其他版本的内容一起粘贴。</p>
+          <figure>
+            <a class="shot" href="assets/quickstart/ini-section.webp"><img loading="lazy" src="assets/quickstart/ini-section.webp" width="2000" height="1088" alt="放大查看回复中红框标出的 INI 配置段与右上角复制按钮"><svg aria-hidden="true"><use href="#expand"/></svg></a>
+            <figcaption>复制匹配的配置段</figcaption>
+          </figure>
+          <p>返回 Yomori，把配置粘贴到输入框，点<strong>「提交并继续」</strong>。看到「初始化完成」后点「完成」，就可以<a href="#channel">继续创建通道</a>。找不到完全匹配的配置时，请保留版本号和报错信息反馈，避免套用相近版本。</p>
+
+          <h3 id="listener">Listener 异常怎么办？</h3>
+          <p>先保存工作，重启电脑后再检查。若刚补过 INI，核对完整版本号和配置段是否有遗漏。进入「设置 → 环境预检」，点「重新检测」并查看「诊断」。</p>
+          <p>如果确认需要重新安装由 Yomori 启用的组件，请先在本机保存工作、结束远程会话并备份配置。在同一处点「卸载」，确认完成后再点「一键解锁」，按提示授权并重新检测。</p>
+
+          <h3 id="service">Service 未运行或异常怎么办？</h3>
+          <p>在「设置 → 环境预检」里点「重新检测」，查看诊断中远程桌面服务的状态。若使用过精简系统，检查 Windows 的远程桌面服务及依赖组件是否完整。组件缺失时需要先修复系统，单独补 INI 无法恢复服务。</p>
+          <a class="top-link" href="#main">返回教程顶部 ↑</a>
+        </section>
+      </article>
+    </div>
+  </main>
+
+  <footer class="wrap">
+    <a class="brand" href="index.html"><img src="assets/logo.png" width="36" height="36" alt="">Yomori</a>
+    <p>请遵守各游戏的用户协议，用自己的号。</p>
+    <nav aria-label="项目链接">
+      <a href="https://github.com/AITNR/Yomori">GitHub</a>
+      <a href="https://github.com/AITNR/Yomori/issues">问题反馈</a>
+      <a href="https://qm.qq.com/q/Zm2aC5L10u">QQ 群</a>
+      <a href="https://github.com/AITNR/Yomori/blob/main/LICENSE">GPL-3.0</a>
+    </nav>
+  </footer>
+  <dialog aria-labelledby="preview-title">
+    <div class="viewer-bar">
+      <strong id="preview-title"></strong>
+      <a href="assets/quickstart/welcome.webp" target="_blank" rel="noopener">查看原图<svg><use href="#external"/></svg></a>
+      <button class="close round" aria-label="关闭预览" autofocus><svg viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></svg></button>
+    </div>
+    <img alt="">
+    <div class="viewer-bar">
+      <button class="previous round" aria-label="上一张截图"><svg><use href="#chevron"/></svg></button>
+      <span aria-live="polite"></span>
+      <button class="next round" aria-label="下一张截图"><svg><use href="#chevron"/></svg></button>
+    </div>
+  </dialog>
+</body>
+</html>
