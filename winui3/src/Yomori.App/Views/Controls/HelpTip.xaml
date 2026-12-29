@@ -53,7 +53,7 @@
             </Flyout>
         </Button.Flyout>
 
-        <TextBlock Text="?"
+        <TextBlock x:Name="PreviewOwner" Text="?"
                    FontSize="11"
                    FontWeight="Bold"
                    Foreground="{ThemeResource YomoriTextSecondaryBrush}"
