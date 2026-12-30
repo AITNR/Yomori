@@ -86,3 +86,6 @@ updates/
 
 # Isolated native dependency builds
 .native-work/
+
+# llmdoc 本地索引和检索记录
+/.llmdoc-tmp/

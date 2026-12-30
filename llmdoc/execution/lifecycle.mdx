@@ -1,0 +1,28 @@
+---
+description: 整轮任务从登记到一次结算；区分停止请求受理、脚本退出和实际收尾。
+kind: architecture
+code:
+  paths:
+    - winui3/src/Yomori.App/Application/Runs/RunSessionOwner.cs
+    - winui3/src/Yomori.App/Application/Runs/RunLifecycle.cs
+    - winui3/src/Yomori.App/Application/Runs/McpRunPort.cs
+    - winui3/src/Yomori.App/Services/RunBatch.cs
+    - winui3/src/Yomori.App/Services/ScriptRunner.cs
+    - winui3/src/Yomori.Core/Domain/Runs/RunHostSettlementLedger.cs
+---
+
+# 谁能结束一次运行？
+
+`RunSessionOwner` 管当前批次。页面和 MCP 共用这一份运行状态，日历把已认领的计划交给同一宿主。`RunBatch` 登记本机及各远程会话；启动前的观察记录不能取代真实宿主结果。
+
+## 停止请求受理不等于脚本退出
+
+- 预检期间可以撤回待启动的目标。已登记、尚未发命令的通道，符合条件时通过 `Fail` 和 `StartupFailure.Cancelled` 走正常结算路径，不再启动。
+- 已有命令时要区分仅停脚本、整轮停止和紧急停止。等待回执时保留延迟停止意图，不能先释放占用；继续执行前要确认还是原批次、原会话。空闲、目标未命中或写出被拒绝，不应向 MCP 报告已受理。
+- 本机查看 `ScriptRunner.CompletionReason`，区分完成、停止、失败和清理未确认。远程查看[回执与轮询](remote.mdx)。不要根据状态栏里是否包含“停止”推断结果。
+
+## 避免重复结算
+
+启动失败和正常结束都要回到 `RunSessionOwner.Complete`。`RunLifecycle.CompletePart` 审核当前批次和待结算会话，处理日历释放、运行证据和发布；只有整轮可以结束时才进入 `FinalizeBatch`。通知或界面刷新不应再单独递减一次计数。回调中可能开始了新批次，发布整轮完成前仍要核对对象身份。
+
+核对 `winui3/tests/RunnerMemoryChecks/RunSessionOwnerChecks.cs` 时，至少区分重复终态、下发前失败、旧回调和单通道停止。验证结果看结算次数与余下通道，不只看按钮颜色。

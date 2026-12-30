@@ -1,0 +1,31 @@
+---
+description: 面板过滤与原始日志归档、GPU 日志模型的职责，以及任务完成通知由谁发送。
+kind: architecture
+code:
+  paths:
+    - winui3/src/Yomori.App/Application/Feedback/RunLogFeedback.cs
+    - winui3/src/Yomori.App/Services/ExternalLogFilter.cs
+    - winui3/src/Yomori.App/Services/RawLogArchive.cs
+    - winui3/src/Yomori.App/Services/TaskLogModel.cs
+    - winui3/src/Yomori.App/Services/TaskLogArchiveReplay.cs
+    - winui3/tests/RunnerMemoryChecks/RunLogFeedbackChecks.cs
+    - winui3/tests/Yomori.LogChecks/RawLogArchiveChecks.cs
+---
+
+# 面板过滤后，原始日志还在吗？
+
+先分清三条数据流。面板没显示，不代表没有归档；归档里有一行文字，也不证明拿到了完整原始字节。
+
+- **面板**：`RunLogFeedback.OnExternalLogLine` 先尝试文本归档，再检查 `PanelText`。本地待展示队列保留最近 4000 条，每次 `Drain` 最多处理 500 条。这不是文件容量限制。
+- **文本归档**：`ExternalLogFilter.ShouldArchive` 默认过滤 TRACE、DEBUG，保留未知级别。远端 `ArchiveChannelLog` 优先使用 `ArchiveMessage`。历史异常详情优先复用有效结果，需要补分析时读文本档。
+- **原始字节**：`RawLogArchive` 保存已采集的字节范围，`.rawlog` 缺少完成证据时不能认定完整。它不是面板、模型、通知或截图的输入。
+
+## 日志模型能决定任务成功吗？
+
+不能。GPU 模型按需共享，用于整理面板和历史异常；过期结果不能接管当前任务。截图另看 `CanClaimCapture` 等规则及原有截图 ID；模型不能新造截图证据。真实结束看[批次结算](../execution/lifecycle.mdx)。
+
+## 任务完成通知由主控还是代理发送？
+
+主控处理实际任务事件和通道终态，代理保持静默。`ApplyChannelTick` 中的任务事件受 `NotifyOnTaskDone` 控制，通道汇总看 `NotifyOnChannelDone`。`FinalizeRunSummary` 在结果分部多于一个时才考虑 `NotifyOnAllDone`。Windows 接受通知提交不代表用户看到了横幅。
+
+验证：`RunLogFeedbackChecks` 检查排队、过滤和异常隔离；`RawLogArchiveChecks` 检查字节与缺口。通知中心持久化测试不能替代真实横幅验证。

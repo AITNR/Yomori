@@ -192,7 +192,11 @@ foreach (var invalidHost in new[] { "", "localhost", "localhost:1", "localhost.i
     Require(!LocalMcpAccess.Accept(local, peer, 23100, invalidHost, null), "Invalid Host accepted");
 var anonymous = new LocalMcpAccess(null);
 var protectedAccess = new LocalMcpAccess("fixture");
-Require(!anonymous.AuthorizesSkydive(null, null, false) && !protectedAccess.AuthorizesSkydive(null, null, false)
+Require(anonymous.AuthorizesSkydive(null, null, false) && !anonymous.AuthorizesSkydive(null, null, true)
+    && new LocalMcpAccess("  ").AuthorizesSkydive(null, null, false), "Skydive loopback access");
+Require(!protectedAccess.AuthorizesSkydive(null, null, false)
+    && !protectedAccess.AuthorizesSkydive("Bearer wrong", null, false)
+    && !protectedAccess.AuthorizesSkydive(null, "wrong", false)
     && !protectedAccess.AuthorizesSkydive("Bearer fixture", null, true)
     && protectedAccess.AuthorizesSkydive("Bearer fixture", null, false)
     && protectedAccess.AuthorizesSkydive(null, "fixture", false), "Skydive header gate");
@@ -324,6 +328,20 @@ try
         legacy.Reply(observation, true, "discard");
         try { await observing; throw new Exception("Revoked observation returned a frame"); }
         catch (OperationCanceledException) when (!deadline.IsCancellationRequested) { }
+    }
+    using (var cancelSkyOpen = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token))
+    {
+        var bindings = new List<string?>();
+        var skyOpening = server.CaptureGpuAsync(new McpCallFrame { Op = "gpu_v2_info", Button = "sky-window-v1",
+            ProcessExe = processExe, Text = new string('a', 32), Key = "123" }, pinned, cancelSkyOpen.Token, epoch,
+            validateReply: reply => bindings.Add(reply.WindowBinding), drainObservation: true);
+        var skyProbe = legacy.Expect("gpu_v2_info");
+        cancelSkyOpen.Cancel();
+        Require(!skyOpening.IsCompleted, "Cancelled control probe must still drain the binding");
+        legacy.Reply(skyProbe, true, "123", binding: new string('c', 32));
+        try { await skyOpening; throw new Exception("Cancelled open published a slot"); }
+        catch (OperationCanceledException) when (!deadline.IsCancellationRequested) { }
+        Require(bindings.Count == 1 && bindings[0] == new string('c', 32), "Original binding must reach cleanup once");
     }
     using (var cancelVideoProbe = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token))
     {
@@ -570,7 +588,10 @@ try
     int committedImages = 0;
     ValueTask CommitSample() { committedImages++; return ValueTask.CompletedTask; }
     await server.CommitObservation(pinned, epoch, CommitSample);
-    server.RevokeCaptures();
+    Require(!server.TryRevokeCaptures("wrong-generation", epoch) && server.CaptureEpoch(pinned) == epoch,
+        "Retired agent must not revoke the replacement");
+    Require(server.TryRevokeCaptures(pinned, epoch) && !server.TryRevokeCaptures(pinned, epoch) &&
+        server.CaptureEpoch(pinned) == epoch + 1, "One stop per captured agent epoch");
     try { await server.CommitObservation(pinned, epoch, CommitSample); throw new Exception("Stale image committed"); }
     catch (InvalidOperationException) { Require(committedImages == 1, "Revoked epoch reached the writer"); }
     await ExpectRejection(server.ReleaseWindowVideoAsync("wrong-generation", processExe, "observe-only", requireReceipt: true));
@@ -656,6 +677,12 @@ try
     Require(frame2.Ok && frame2.WindowBinding == "second-binding" && generation2 != generation1
         && server.IsCurrentGeneration(generation2), "The new connection must negotiate and use a new generation");
 
+    var replacementEpoch = server.CaptureEpoch(generation2!)!.Value;
+    Require(!server.TryRevokeCaptures(generation1!, replacementEpoch) && server.CaptureEpoch(generation2!) == replacementEpoch,
+        "A delayed stop cannot revoke a reconnected agent");
+    var staleRelease = await server.CallMcpAsync(generation1!, new McpCallFrame { Op = "release_all" },
+        TimeSpan.FromSeconds(2), deadline.Token, () => true);
+    Require(!staleRelease.Ok, "A retired release must never be sent to the replacement agent");
     int retired = 0;
     bool authorized = true;
     Task<McpReplyFrame> Activate(uint session = 73) => server.ActivateWindowAsync(generation2!,
@@ -1048,6 +1075,16 @@ static async Task CheckGpuReplies(AgentSessionServer server, FakeAgent agent, st
         await ExpectFailureAsync(malformedRead);
     }
     Console.WriteLine("PASS Skydive unwritten negative cases: source, phase, serial, format");
+    foreach (var (flag, sequence, binding) in new[] { (0, 0, ""), (1, 1, ""), (1, 0, "forged"), (1, 0, "") })
+    {
+        var poll = server.CaptureGpuAsync(new McpCallFrame { Op = "gpu_v2_png", Key = "synthetic", Text = "slot",
+            ProcessExe = "fixture.exe", Button = "sky-sample-v1", X = 2, Y = 1, EndX = flag, Width = width, Height = height },
+            generation, token, epoch, drainObservation: true);
+        agent.Reply(agent.Expect("gpu_v2_png"), new McpReplyFrame { Ok = true, Data = "sky_poll_unwritten_v1",
+            FrameSeq = sequence, WindowBinding = binding.Length == 0 ? null : binding });
+        if (flag != 1 || sequence != 0 || binding.Length != 0) await ExpectFailureAsync(poll);
+        else Require((await poll).Reply is { FrameSeq: 0, WindowBinding: null, SkySampled: false }, "Poll became a frame");
+    }
     var quietRead = ReadLive("sky-sample-v1", 2);
     agent.Reply(agent.Expect("gpu_v2_png"), true, "sky_frame_stale_v1");
     Require((await quietRead).Reply.Data == "sky_frame_idle_v1", "Stale candidates must not mint a frame");
@@ -1189,6 +1226,7 @@ namespace Yomori.Models
     public sealed class TaskConfig
     {
         public bool HasEnabledSubtasks => false;
+        public bool ExternalLogActive => false;
         public string? MasProfileJson { get; set; }
         public string ScriptPath { get; set; } = "";
         public bool UseArgs { get; set; }

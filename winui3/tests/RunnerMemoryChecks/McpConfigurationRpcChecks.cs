@@ -86,7 +86,21 @@ public sealed partial class YomoriMcpServer
         // Channel create and direct removal without confirmation.
         var created = await Call(new { action = "channel_create", patch = new { name = "Draft", user = "draft-user" } });
         var draftId = Text(created.GetProperty("channel"), "id");
+        var draftTask = TaskFor("draft-task", draftId, 1);
+        _vm.Tasks.Add(draftTask);
+        _vm.Tasks.Add(TaskConfig.CreateFinish(draftId, 2));
+        var beforeRemove = _vm.Tasks.ToArray();
+        _vm.ChannelRemovalBusy = true;
+        Error(await Call(new { action = "channel_remove", channel_id = draftId }), "MCP_CONFIG_BUSY");
+        _vm.ChannelRemovalBusy = false;
+        _vm.SaveOk = false;
+        Error(await Call(new { action = "channel_remove", channel_id = draftId }), "MCP_CONFIG_SAVE_FAILED");
+        Check(beforeRemove.SequenceEqual(_vm.Tasks) && _vm.RdpSettings.Channels.Any(ch => ch.Id == draftId),
+            "failed cascade restores tasks and channel");
+        _vm.SaveOk = true;
         var removed = await Call(new { action = "channel_remove", channel_id = draftId });
+        Check(removed.GetProperty("removed_tasks").GetInt32() == 2 && _vm.Tasks.All(t => t.ChannelId != draftId),
+            "cascade includes finish row exactly once");
         Check(Text(removed, "status") == "removed" && _vm.ConfigStore.LoadExisting().Rdp.Channels.All(ch => ch.Id != draftId), "direct channel removal");
 
         // Task reading exposes real script_path and args.

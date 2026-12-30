@@ -5,7 +5,7 @@ namespace Yomori.Services;
 
 public sealed partial class YomoriMcpServer
 {
-    private async Task<object> WindowToolAsync(JsonElement args)
+    private async Task<object> WindowToolAsync(JsonElement args, CancellationToken lifetime)
     {
         if (args.ValueKind != JsonValueKind.Object) return Err("缺少窗口参数");
         var action = (McpConfiguration.Text(args, "action") ?? "list").Trim().ToLowerInvariant();
@@ -14,7 +14,9 @@ public sealed partial class YomoriMcpServer
 
         var channelQuery = McpConfiguration.Text(args, "channel") ?? McpConfiguration.Text(args, "channel_id");
         var exe = (McpConfiguration.Text(args, "process_exe") ?? "").Trim();
-        var windowRef = (McpConfiguration.Text(args, "window_ref") ?? "").Trim();
+        var windowRef = McpConfiguration.Text(args, "window_ref") ?? "";
+        if (args.TryGetProperty("window_ref", out var supplied) && (supplied.ValueKind != JsonValueKind.String ||
+            supplied.GetString() != windowRef || !WindowActivation.Token(windowRef))) return Err("WINDOW_REF_INVALID");
 
         if (exe.Length > 0 && (exe.Length is < 5 or > 255 || !exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
             exe.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0))
@@ -28,8 +30,7 @@ public sealed partial class YomoriMcpServer
         if (ch.Server is not { IsOnline: true } server)
             return Err($"通道「{ch.Name}」未连接或会话代理离线（可先调用 yomori_connect）");
 
-        CancellationToken lifetime;
-        lock (_lifecycleGate) lifetime = _listenerCts?.Token ?? new CancellationToken(true);
+        if (!SkyListenerCurrent(lifetime)) return Err("MCP 已关闭");
 
         if (action == "list")
         {
@@ -45,6 +46,8 @@ public sealed partial class YomoriMcpServer
                     partial = info.TryGetProperty("partial", out var p) && p.ValueKind == JsonValueKind.True,
                 });
             }
+            if (args.TryGetProperty("window_ref", out _))
+                return Err(string.IsNullOrEmpty(inspect.Error) ? "WINDOW_REF_INVALID" : inspect.Error);
             if (exe.Length > 0 && server.CurrentGeneration is string listGen && server.CaptureEpoch(listGen) is int listEpoch)
             {
                 var session = RdpSessionService.FindSession(ch.User);
@@ -59,13 +62,16 @@ public sealed partial class YomoriMcpServer
             return Err(string.IsNullOrEmpty(inspect.Error) ? "无法枚举通道窗口" : inspect.Error);
         }
 
-        using var sharing = CodexObservationGuard.BeginMcp(ViewModels.MainViewModel.SharingTarget(ch.Id, ch.User, Models.RdpTargets.IsLocal(ch.Host), server));
+        if (server.CurrentGeneration is not string generation || server.CaptureEpoch(generation) is not int epoch)
+            return Err("会话代理连接已更换，请重试");
+        using var sharing = CodexObservationGuard.BeginMcp(ChannelControlTarget.Resolve(ch.Id, ch.User, Models.RdpTargets.IsLocal(ch.Host), server));
         if (sharing.Blocked) return Err(CodexObservationGuard.BusyReason);
-        if (!await _inputGate.WaitAsync(TimeSpan.FromSeconds(5), lifetime).ConfigureAwait(false))
+        using var waiting = CancellationTokenSource.CreateLinkedTokenSource(lifetime, sharing.Token);
+        if (!await _inputGate.WaitAsync(TimeSpan.FromSeconds(5), waiting.Token).ConfigureAwait(false))
             return Err("当前通道输入繁忙，请稍后重试");
         try
         {
-            if (server.CurrentGeneration is not string generation || server.CaptureEpoch(generation) is not int epoch)
+            if (waiting.IsCancellationRequested || !SkyListenerCurrent(lifetime) || server.CaptureEpoch(generation) != epoch)
                 return Err("会话代理连接已更换，请重试");
             var session = RdpSessionService.FindSession(ch.User);
             using var host = Process.GetCurrentProcess();

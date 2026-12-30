@@ -6,10 +6,27 @@ using Yomori.Models;
 namespace Yomori.Services;
 
 internal sealed record CodexTarget(string Channel, string Name, string Host, string User, RdpEmbeddedClient Client,
-    int NativeSession, DirectGpuBridge Bridge, long Luid, AgentSessionServer Server, string Generation, int Epoch, int WindowsSession)
+    int NativeSession, DirectGpuBridge Bridge, AgentSessionServer Server, string Generation, int Epoch, int WindowsSession)
 {
+    // Synchronous re-resolution compares only the original connection. The exact
+    // instance retained by a choice additionally pins its device until retirement.
+    private sealed class Device { internal long Value; }
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<CodexTarget, Device> Devices = new();
+    internal long Luid => Devices.TryGetValue(this, out var pin) ? Volatile.Read(ref pin.Value) : 0;
+    internal async Task BindAsync(CancellationToken ct)
+    {
+        Verify();
+        var (_, adapter) = await WindowGpuCapture.ProbeDesktopAsync(Server, Generation, Epoch, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        var pin = Devices.GetValue(this, static _ => new Device());
+        long previous = Interlocked.CompareExchange(ref pin.Value, adapter, 0);
+        if (previous != 0 && previous != adapter) throw new CodexFailure("采集显卡已变化，请重新选择目标。");
+        Verify();
+    }
+
     internal bool Current => Client.State == RdpClientState.Connected && Client.Session == NativeSession &&
-        ReferenceEquals(Client.DirectBridge, Bridge) && Bridge.IsGpuActive && Bridge.PreferredAdapterLuid == Luid && Luid != 0 &&
+        ReferenceEquals(Client.DirectBridge, Bridge) && Bridge.WindowSessionActive &&
+        (Luid == 0 || Bridge.PreferredAdapterLuid == 0 || Bridge.PreferredAdapterLuid == Luid) &&
         Server.CurrentWindowsSession(Generation) == WindowsSession && Server.CaptureEpoch(Generation) == Epoch;
 
     internal void Verify()
@@ -19,22 +36,21 @@ internal sealed record CodexTarget(string Channel, string Name, string Host, str
     }
 }
 
-internal enum SkyScope { Preview, Window, SessionDesktop }
-
-internal sealed record CodexWindow(CodexTarget Target, string Exe, string Reference, string Label, long ListedAt, SkyScope Scope = SkyScope.Preview, bool Foreground = false)
-{
-    internal bool Controlled => Scope != SkyScope.Preview;
-    internal bool Monitor => Scope == SkyScope.SessionDesktop && Exe == "Yomori.SessionDesktop" && Reference.Length == 0;
-    internal static CodexWindow Desktop(CodexTarget target) => new(target, "Yomori.SessionDesktop", "", "整个副会话桌面", Environment.TickCount64, SkyScope.SessionDesktop, true);
-    // Agent references last 30 s. Leave room for capability checks and the capture gate.
-    internal bool ReferenceExpired => Environment.TickCount64 - ListedAt >= 27_000;
-    public override string ToString() => Label;
-}
-
 // A private, explicitly scoped GPU slot, not an MCP subscription. Lives from local preview to end of consent.
 internal sealed partial class WindowGpuCapture : IDisposable
 {
     internal static readonly SemaphoreSlim Limit = new(8, 8);
+    internal static async Task<(McpReplyFrame Info, long Adapter)> ProbeDesktopAsync(AgentSessionServer server,
+        string generation, int epoch, CancellationToken ct, bool stream = false)
+    {
+        long adapter = 0;
+        var (info, _, _) = await server.CaptureGpuAsync(new McpCallFrame {
+            Op = stream ? "gpu_desktop_stream_info_v1" : "gpu_desktop_snapshot_info" }, generation, ct, epoch,
+            validateReply: reply => adapter = FrameReplyValidation.CheckDesktopSnapshotProbe(reply)).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        return (info, adapter);
+    }
+
     internal readonly CodexWindow Window;
     internal bool LocalConsole { get; private init; }
     internal bool DesktopControl { get; private init; }
@@ -48,11 +64,13 @@ internal sealed partial class WindowGpuCapture : IDisposable
     private long _lastReadStarted;
     private long _verifiedAt;
     internal bool FreshPreview => SkyFramePolicy.Fresh(_verifiedAt, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-    private async Task<McpReplyFrame> ReadSourceAsync(string slot, bool reopen, CodexIssue phase, CancellationToken ct, bool adaptive = false, bool urgent = false, int pendingSerial = 0)
+    private async Task<McpReplyFrame> ReadSourceAsync(string slot, bool reopen, CodexIssue phase, CancellationToken ct,
+        bool adaptive = false, bool urgent = false, int pendingSerial = 0, bool shortPoll = false)
     {
         var call = new McpCallFrame { Op = "gpu_v2_png", Key = _binding, Text = slot, ProcessExe = Window.Exe,
             Width = ClientWidth, Height = ClientHeight, X = phase is CodexIssue.FirstVideo or CodexIssue.VideoIdle ? 2 : 1,
             Y = adaptive && urgent ? 1 : 0, Delta = pendingSerial,
+            EndX = shortPoll ? 1 : 0,
             Button = reopen ? SkyFramePolicy.Reopen : adaptive ? SkyFramePolicy.Sample : SkyFramePolicy.Capability };
         long began = Environment.TickCount64;
         try
@@ -84,12 +102,14 @@ internal sealed partial class WindowGpuCapture : IDisposable
         _slot = new DirectFrameSlot(t.Luid, info.Width, info.Height, t.User, "png", null, t.Channel);
     }
 
-    internal async Task CloseSourceAsync()
+    internal Task CloseSourceAsync() => CloseSourceAsync(Window, _binding);
+
+    private static async Task CloseSourceAsync(CodexWindow window, string binding)
     {
-        if (!Window.Controlled) return;
-        var t = Window.Target;
+        if (!window.Controlled) return;
+        var t = window.Target;
         if (!t.Server.IsCurrentGeneration(t.Generation)) return; // old worker owns teardown on disconnect
-        var response = await t.Server.CallMcpAsync(t.Generation, new McpCallFrame { Op = "sky_close_v1", Key = _binding },
+        var response = await t.Server.CallMcpAsync(t.Generation, new McpCallFrame { Op = "sky_close_v1", Key = binding },
             TimeSpan.FromSeconds(4), CancellationToken.None, () => t.Server.IsCurrentGeneration(t.Generation)).ConfigureAwait(false);
         if ((!response.Ok || response.DeliveryUncertain || response.Data != "closed") && t.Server.IsCurrentGeneration(t.Generation))
             throw new AgentSessionServer.CaptureUnconfirmedException();
@@ -131,6 +151,7 @@ internal sealed partial class WindowGpuCapture : IDisposable
     internal static async Task<List<CodexWindow>> ListAsync(CodexTarget target, CancellationToken ct)
     {
         // Metadata only. Unlike windows_list, fullscreen_inspect supplies the exe for each explicit window_ref.
+        if (target.Luid == 0) await target.BindAsync(ct).ConfigureAwait(false);
         long listedAt = Environment.TickCount64;
         var reply = await QueryAsync(target, new McpCallFrame { Op = "fullscreen_inspect" }, ct).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(reply.Data);
@@ -155,9 +176,11 @@ internal sealed partial class WindowGpuCapture : IDisposable
         if (desktopControl && !window.Monitor) throw SkyReceipt.Invalid();
         if (!window.Monitor && !WindowActivation.Token(window.Reference)) throw new CodexFailure("需要重新选择窗口。");
         if (!await Limit.WaitAsync(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false)) throw new CodexFailure("显存取帧繁忙。");
+        string? pending = null;
         try
         {
             var t = window.Target;
+            await t.BindAsync(ct).ConfigureAwait(false);
             var capability = await QueryAsync(t, new McpCallFrame { Op = "window_v2_capabilities" }, ct).ConfigureAwait(false);
             if (capability.Data != "window_v2") throw new CodexFailure("请更新通道代理并重连。");
             if (!localConsole && !window.Monitor && window.ReferenceExpired) throw new CodexFailure("窗口列表已过期，请刷新后重新选窗。");
@@ -191,14 +214,34 @@ internal sealed partial class WindowGpuCapture : IDisposable
                 SkyScope.Preview => "observe", SkyScope.Window => localConsole ? "sky-window-v2" : "sky-window-v1", SkyScope.SessionDesktop => desktopControl ? "sky-monitor-v3" : window.Monitor ? "sky-monitor-v1" : "sky-desktop-v1",
                 _ => throw SkyReceipt.Invalid()
             };
-            var info = await QueryAsync(t, new McpCallFrame { Op = "gpu_v2_info", Button = access, ProcessExe = window.Exe,
-                Text = window.Reference, Key = t.Luid.ToString(CultureInfo.InvariantCulture) }, ct).ConfigureAwait(false);
+            t.Verify();
+            var (info, _, _) = await t.Server.CaptureGpuAsync(new McpCallFrame { Op = "gpu_v2_info", Button = access,
+                ProcessExe = window.Exe, Text = window.Reference, Key = t.Luid.ToString(CultureInfo.InvariantCulture) },
+                t.Generation, ct, t.Epoch, validateReply: reply =>
+                {
+                    if (!window.Controlled) return;
+                    if (string.IsNullOrEmpty(reply.WindowBinding)) throw new AgentSessionServer.CaptureUnconfirmedException();
+                    pending = reply.WindowBinding;
+                }, drainObservation: true).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            t.Verify();
             FrameReplyValidation.CheckProbe(info, t.Luid, true, 0, 0);
-            return new(window, info) { DesktopControl = desktopControl, LocalConsole = localConsole };
+            var capture = new WindowGpuCapture(window, info) { DesktopControl = desktopControl, LocalConsole = localConsole };
+            pending = null; // The returned slot now owns the binding and the capacity permit.
+            return capture;
         }
         catch (Exception error)
         {
-            Limit.Release();
+            try
+            {
+                if (pending != null) await CloseSourceAsync(window, pending).ConfigureAwait(false);
+            }
+            catch (Exception cleanup)
+            {
+                FailureLog.Write("codex.window-slot-rollback", code: cleanup.HResult, localOnly: true);
+                throw new AgentSessionServer.CaptureUnconfirmedException();
+            }
+            finally { Limit.Release(); }
             if (!ct.IsCancellationRequested) FailureLog.Write("codex.window-slot-open", level: FailureLog.Level.Warning);
             if (window.Controlled && error is not (OperationCanceledException or AgentSessionServer.CaptureUnconfirmedException or CodexFailure { Issue: not null }))
                 throw SkyFramePolicy.Failure(CodexIssue.CaptureSource);
@@ -206,7 +249,7 @@ internal sealed partial class WindowGpuCapture : IDisposable
         }
     }
 
-    internal bool IsTestWindow => Window.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase);
+    internal bool IsTestWindow => Window.IsProbe;
 
     internal async Task<SkyReceipt> CheckProbeAsync(CancellationToken ct)
     {
@@ -240,16 +283,21 @@ internal sealed partial class WindowGpuCapture : IDisposable
 
     internal bool Sampled { get; private set; }
     internal async Task<long?> ReadVideoAsync(DirectFrameSlot video, Action<IntPtr, long> encode, bool reopen, CodexIssue phase,
-        CancellationToken ct, bool adaptive, bool urgent, int pendingSerial = 0)
+        CancellationToken ct, bool adaptive, bool urgent, int pendingSerial = 0, bool shortPoll = false, SkyStageTimings? timings = null)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         if (_last <= 0 || Expired) throw new CodexFailure("原预览已过期，请重新预览。");
         _lastReadStarted = Environment.TickCount64;
         var layout = _slot.Layout;
-        var reply = Window.Controlled ? await ReadSourceAsync(video.Target, reopen, phase, ct, adaptive, urgent, pendingSerial).ConfigureAwait(false) :
+        long began = SkyStageTimings.Start();
+        var reply = Window.Controlled ? await ReadSourceAsync(video.Target, reopen, phase, ct, adaptive, urgent, pendingSerial, shortPoll).ConfigureAwait(false) :
             await QueryAsync(Window.Target, new McpCallFrame { Op = "gpu_v2_png", Key = _binding,
                 Button = "sky-video-v1", Text = video.Target, ProcessExe = Window.Exe, Width = layout.Width,
                 Height = layout.Height }, ct).ConfigureAwait(false);
+        bool yielded = shortPoll && reply.Data == "sky_poll_unwritten_v1";
+        timings?.End(yielded ? "yield" : reply.Data == SkyFramePolicy.Idle ? "idle" : reopen ? "rebuild" :
+            reply.SkySampled ? "sample" : adaptive ? "resident" : "fixed", began);
+        if (yielded) return -1; // no slot write, no confirmation, no new input evidence
         if (DesktopControl && pendingSerial > 0 && !adaptive && !reopen &&
             reply.Data == FormattableString.Invariant($"sky_unwritten_v1:{pendingSerial}")) return 0;
         Sampled = reply.SkySampled;
@@ -257,9 +305,13 @@ internal sealed partial class WindowGpuCapture : IDisposable
         if (Window.Controlled && reply.Data == SkyFramePolicy.Idle) return null;
         FrameReplyValidation.CheckCapture(reply, layout.Width, layout.Height, _last, Window.Controlled ? null : _binding, false);
         if (!LocalConsole) FrameReplyValidation.CheckAge(reply, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        began = SkyStageTimings.Start();
         if (Window.Controlled) await ConfirmAsync(reply, video.Target, null, null, ct,
             LocalConsole && DesktopControl && !adaptive && !reopen && !Sampled).ConfigureAwait(false);
+        if (Window.Controlled) timings?.End("confirm", began);
+        began = SkyStageTimings.Start();
         video.WithVideoTexture(texture => { ct.ThrowIfCancellationRequested(); encode(texture, reply.CapturedAtMs); });
+        timings?.End("encode", began);
         ct.ThrowIfCancellationRequested();
         Window.Target.Verify();
         _last = reply.FrameSeq;

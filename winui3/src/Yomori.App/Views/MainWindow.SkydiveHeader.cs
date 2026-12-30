@@ -4,19 +4,24 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Yomori.Models;
 using Yomori.Services;
+using Yomori.UseCases.Skydive;
 
 namespace Yomori;
 
 public sealed partial class MainWindow
 {
-    private bool _headerDrive, _driveBusy, _driveStopping;
-    private int _driveGeneration, _pickerGeneration;
-    private CodexWindow? _driveTarget, _selection;
-    private SkydiveConfig? _driveConfig;
+    private bool _headerDrive;
+    private int _pickerGeneration;
+    private CodexWindow? _selection;
+    private bool _driveBusy => DriveSession.HeaderOwns;
+    private bool _driveStopping => DriveSession.HeaderStopping;
+    private int _driveGeneration => DriveSession.HeaderGeneration;
+    private CodexWindow? _driveTarget => DriveSession.HeaderTarget;
+    private SkydiveConfig? _driveConfig => DriveSession.HeaderConfig;
     private bool _explicitTarget, _selectingWindow;
     private string? _driveResult;
     private string _driveText = "";
-    private SkyRunControl? _driveControl;
+    private SkyRunControl? _driveControl => DriveSession.HeaderControl;
     private bool _composingDrive;
     private int _compositionVersion, _draftVersion, _sentVersion;
     private string? _driveSendId;
@@ -52,9 +57,7 @@ public sealed partial class MainWindow
     internal void RevokeSkydive()
     {
         ++_pickerGeneration;
-        ++_skyAccessEpoch;
-        _skyChoices.Clear();
-        _skyHistory.Clear();
+        Delegation.Revoke();
         _skyRetention.Stop();
         if (_headerDrive || DriveSession.HeaderOwns || _external != null)
         {
@@ -75,7 +78,7 @@ public sealed partial class MainWindow
 
     private void AddSkydiveChoice()
     {
-        if (!VM.Config.Skydive.Enabled) return;
+        if (!VM.SkySettings.Enabled) return;
         var page = ContentFrame.Content;
         var generation = _channelFlyoutGeneration;
         var item = new Button
@@ -91,7 +94,7 @@ public sealed partial class MainWindow
         item.Click += (_, _) =>
         {
             CurrentChannelFlyout.Hide();
-            if (!VM.Config.Skydive.Enabled || _headerDrive || DriveConflict || _driveStopping || generation != _channelFlyoutGeneration ||
+            if (!VM.SkySettings.Enabled || _headerDrive || DriveConflict || _driveStopping || generation != _channelFlyoutGeneration ||
                 !ReferenceEquals(page, ContentFrame.Content) || page is not FrameworkElement { IsLoaded: true }) return;
             SetDriveHeader(true);
             SyncHeaderRunVisibility();
@@ -102,7 +105,7 @@ public sealed partial class MainWindow
 
     private void SetDriveHeader(bool enabled)
     {
-        if (_headerDrive == enabled || enabled && !VM.Config.Skydive.Enabled) return;
+        if (_headerDrive == enabled || enabled && !VM.SkySettings.Enabled) return;
         _headerDrive = enabled;
         if (enabled)
         {
@@ -133,17 +136,17 @@ public sealed partial class MainWindow
     private async void SelectDefault()
     {
         int generation = _driveGeneration;
-        bool Eligible() => VM.Config.Skydive.Enabled && generation == _driveGeneration && _headerDrive && _external == null && !_driveBusy &&
+        bool Eligible() => VM.SkySettings.Enabled && generation == _driveGeneration && _headerDrive && _external == null && !_driveBusy &&
             !_driveStopping && !_explicitTarget && !DriveConflict && !DriveTargetFlyout.IsOpen;
         if (_checkingDefault || !Eligible()) return;
-        if (!VM.Config.Skydive.ControlEnabled) { _selection = null; return; }
+        if (!VM.SkySettings.ControlEnabled) { _selection = null; return; }
         if (_selection != null && VM.CodexTargetFor(_selection.Target.Channel) != _selection.Target) _selection = null;
         if (Environment.TickCount64 < _nextDefaultCheck) return;
         _checkingDefault = true;
         try
         {
-            foreach (var c in VM.Config.Rdp.Channels.Where(c => c != null).OrderByDescending(c =>
-                string.Equals(c.Id, VM.Config.Window.SurfaceMainChannel, StringComparison.OrdinalIgnoreCase)).ToArray())
+            foreach (var c in VM.SkyChannels.Where(c => c != null).OrderByDescending(c =>
+                string.Equals(c.Id, VM.SkyMainChannel, StringComparison.OrdinalIgnoreCase)).ToArray())
             {
                 if (VM.CodexTargetFor(c.Id) is not { } t) continue;
                 bool available = false;
@@ -156,7 +159,7 @@ public sealed partial class MainWindow
                 {
                     FailureLog.Write("sky.monitor-unavailable", code: ex.HResult, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
                 }
-                if (!Eligible() || !VM.Config.Skydive.ControlEnabled) return;
+                if (!Eligible() || !VM.SkySettings.ControlEnabled) return;
                 if (!available || VM.CodexTargetFor(c.Id) != t) continue;
                 if (_selection?.Target != t) _selection = CodexWindow.Desktop(t);
                 return;
@@ -280,8 +283,6 @@ public sealed partial class MainWindow
     private void ResetDriveSelection()
     {
         _driveHint = null;
-        _driveTarget = null;
-        _driveConfig = null;
         ++_pickerGeneration;
         DriveChoices.Children.Clear();
     }
@@ -289,14 +290,12 @@ public sealed partial class MainWindow
     private SkyStopReason DriveInvalidReason() => _driveTarget is not { } w ? SkyStopReason.Target :
         VM.AllInputLocked(w.Target.Channel) ? SkyStopReason.TotalLock :
         !w.Controlled && VM.IsSurfaceInputLocked(w.Target.Channel) ? SkyStopReason.ProbeLock :
-        !ReferenceEquals(_driveConfig, VM.Config.Skydive) || w.Controlled && !VM.Config.Skydive.ControlEnabled ? SkyStopReason.Configuration :
+        !ReferenceEquals(_driveConfig, VM.SkySettings) || w.Controlled && !VM.SkySettings.ControlEnabled ? SkyStopReason.Configuration :
         !w.Target.Current ? SkyStopReason.Connection : SkyStopReason.Target;
 
-    private bool DriveCurrent(CodexWindow window) => VM.Config.Skydive.Enabled && _headerDrive && ExternalCurrent && !DriveConflict && ReferenceEquals(_driveTarget, window) &&
-        ReferenceEquals(_driveConfig, VM.Config.Skydive) && !SkyStopTrace.Blocked(window.Controlled,
-            VM.IsSurfaceInputLocked(window.Target.Channel), VM.AllInputLocked(window.Target.Channel)) &&
-        (!window.Controlled || VM.Config.Skydive.ControlEnabled) &&
-        window.Target.Current && VM.CodexTargetFor(window.Target.Channel) == window.Target;
+    private bool DriveCurrent(CodexWindow window) => _headerDrive && ExternalCurrent && !DriveConflict &&
+        DriveSession.HeaderCurrent(window, VM.SkySettings, VM.IsSurfaceInputLocked(window.Target.Channel),
+            VM.AllInputLocked(window.Target.Channel)) && VM.CodexTargetFor(window.Target.Channel) == window.Target;
 
     private void RefreshDriveHeader()
     {
@@ -353,7 +352,7 @@ public sealed partial class MainWindow
         DriveMicIcon.Glyph = recording ? "\uE720" : "\uEC54";
         DriveMicIcon.Foreground = new SolidColorBrush(recording ? Microsoft.UI.Colors.OrangeRed : Microsoft.UI.Colors.Gray);
         string mic = control?.PreparingMic == true ? "取消开麦" : recording ? "关闭麦克风，已接受的任务仍可继续；停止请按 F8" :
-            !VM.Config.Skydive.VoiceEnabled ? "请在设置 → Skydive 启用麦克风" : !live ? "开始共享后可开麦" :
+            !VM.SkySettings.VoiceEnabled ? "请在设置 → Skydive 启用麦克风" : !live ? "开始共享后可开麦" :
             !control!.VoiceAllowed ? "录音设备不可用，请在设置中重新选择" : "持续发送麦克风音频，切到后台或等待画面时仍会发送。再点关闭。";
         AutomationProperties.SetName(DriveMic, mic);
         ToolTipService.SetToolTip(DriveMic, mic);
@@ -369,10 +368,7 @@ public sealed partial class MainWindow
     {
         if (_driveStopping || (!_headerDrive && !DriveSession.HeaderOwns && _external == null)) return;
         _external?.Update("stopping");
-        ++_driveGeneration;
-        _driveControl?.Disconnect();
-        _driveControl = null;
-        _driveStopping = true;
+        int generation = DriveSession.BeginHeaderStop();
         UpdateTrayState();
         if (DriveTargetFlyout.IsOpen) DriveTargetFlyout.Hide();
         if (DriveSession.HeaderOwns)
@@ -381,12 +377,11 @@ public sealed partial class MainWindow
             RefreshDriveHeader();
             await DriveSession.StopAsync(cause);
             reason = DriveSession.StopTrace.Message ?? reason;
-            DriveSession.HeaderOwns = false;
         }
+        if (!DriveSession.FinishHeader(generation)) return;
         FinishExternal(_externalStop);
         _driveResult = _headerDrive ? DriveSession.InputUncertain ? FreeRdpChannelInput.UncertainMessage : reason : null;
         ResetDriveSelection();
-        _driveStopping = _driveBusy = false;
         UpdateTrayState();
         if (_exitDriveAfterStop)
         {
@@ -401,24 +396,6 @@ public sealed partial class MainWindow
         }
     }
 
-    private static string? DriveRestriction(CodexWindow w, SkydiveProfile? profile, bool locked)
-    {
-        if (w.Controlled && !w.Foreground) return "请先将目标切到副会话前台";
-        if (!w.Controlled && !w.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase)) return "请在设置中允许普通目标";
-        if (SkyStopTrace.Blocked(w.Controlled, locked, false)) return "专用探针要求解除人工输入锁";
-        return null;
-    }
-
-    private static IEnumerable<CodexWindow> DriveTargets(List<CodexWindow> rows, bool enabled)
-    {
-        foreach (var row in rows.OrderByDescending(w => w.Foreground))
-        {
-            if (!enabled || row.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase)) { yield return row; continue; }
-            yield return row with { Scope = SkyScope.Window };
-            if (row.Foreground) yield return row with { Scope = SkyScope.SessionDesktop, Label = $"整屏 · 仅控制 {row.Exe}" };
-        }
-    }
-
     private static async Task ForgetSelectionAsync(CodexWindow? old)
     {
         if (old?.Scope != SkyScope.Window || !old.Target.Current) return;
@@ -427,13 +404,13 @@ public sealed partial class MainWindow
     }
     private async Task ListDriveWindowsAsync()
     {
-        if (!VM.Config.Skydive.Enabled || _driveBusy || _driveStopping || _external != null) return;
+        if (!VM.SkySettings.Enabled || _driveBusy || _driveStopping || _external != null) return;
         int generation = ++_pickerGeneration;
         DriveChoices.Children.Clear();
         bool Current() => generation == _pickerGeneration && _headerDrive && DriveTargetFlyout.IsOpen && !_driveBusy && _external == null;
         void Add(CodexWindow row)
         {
-            string? reason = DriveRestriction(row, null, VM.IsSurfaceInputLocked(row.Target.Channel));
+            string? reason = SkyWindowChoices.Restriction(row, VM.IsSurfaceInputLocked(row.Target.Channel));
             var item = new Button { HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left,
                 IsEnabled = reason == null, Content = new TextBlock { Text = row.Target.Name + " · " + row.Label, TextWrapping = TextWrapping.Wrap } };
             if (reason != null) ToolTipService.SetToolTip(item, reason);
@@ -466,11 +443,11 @@ public sealed partial class MainWindow
             DriveChoices.Children.Add(item);
         }
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        foreach (var channel in VM.Config.Rdp.Channels.ToArray())
+        foreach (var channel in VM.SkyChannels.ToArray())
         {
             if (!Current()) return;
             if (channel == null || VM.CodexTargetFor(channel.Id) is not { } target) continue;
-            bool enabled = VM.Config.Skydive.ControlEnabled;
+            bool enabled = VM.SkySettings.ControlEnabled;
             try
             {
                 if (enabled && await Task.Run(() => WindowGpuCapture.MonitorAvailableAsync(target, timeout.Token), timeout.Token))
@@ -478,9 +455,9 @@ public sealed partial class MainWindow
                     if (!Current()) return;
                     Add(CodexWindow.Desktop(target));
                 }
-                var rows = await Task.Run(() => WindowGpuCapture.ListAsync(target, timeout.Token), timeout.Token);
+                var rows = await DriveSession.ListAsync(target, timeout.Token);
                 if (!Current()) return;
-                foreach (var row in DriveTargets(rows, enabled).Where(w => w.Scope != SkyScope.SessionDesktop)) Add(row);
+                foreach (var row in SkyWindowChoices.Candidates(rows, enabled, includeDesktop: false)) Add(row);
             }
             catch (Exception ex)
             {
@@ -493,10 +470,10 @@ public sealed partial class MainWindow
 
     private async Task StartDriveAsync(CodexWindow window)
     {
-        if (!VM.Config.Skydive.Enabled || _selectingWindow || !_headerDrive || _driveBusy || _driveStopping || DriveConflict || DriveSession.Busy || DriveSession.Blocked ||
+        if (!VM.SkySettings.Enabled || _selectingWindow || !_headerDrive || _driveBusy || _driveStopping || DriveConflict || DriveSession.Busy || DriveSession.Blocked ||
             !ReferenceEquals(window, Chosen)) return;
         var external = _external;
-        var config = VM.Config.Skydive;
+        var config = VM.SkySettings;
         bool console = external == null && window.Controlled;
         string instruction = DriveCommand.Text.Trim();
         if (external != null && (!ExternalCurrent || DriveCommand.Text != _externalText)) { CancelHeaderDrive("外部授权已变化。", SkyStopReason.External); return; }
@@ -522,12 +499,9 @@ public sealed partial class MainWindow
             FinishExternal("failed");
             return;
         }
-        int generation = ++_driveGeneration;
+        if (DriveSession.TryBeginHeader(window, config, external != null, OtherWork) is not int generation) return;
         int initialDraft = _draftVersion;
         var page = ContentFrame.Content;
-        _driveBusy = DriveSession.HeaderOwns = true;
-        _driveTarget = window;
-        _driveConfig = config;
         _driveHint = _driveResult = null;
         DriveTargetFlyout.Hide();
         bool succeeded = false;
@@ -550,23 +524,10 @@ public sealed partial class MainWindow
                 VM.Notifications.Add("Skydive", "后台 F8 不可用，请使用托盘菜单或顶栏停止 Skydive。", AppNotificationKinds.Info);
             await DriveSession.ExecuteAsync(async ct =>
             {
+                var (owner, control) = await DriveSession.PrepareHeaderAsync(generation, window, config, console, Validate,
+                    () => VM.IsSurfaceInputLocked(window.Target.Channel), () => DriveDeviceAsync(config), Show, ct);
                 Validate();
-                if (DriveRestriction(window, null, VM.IsSurfaceInputLocked(window.Target.Channel)) is string reason) throw new CodexFailure(reason, CodexIssue.Target);
-                SkydiveEngine.Validate(config.RealtimeModel, config.ReasoningEffort);
-                CodexAccount owner;
-                using (var client = await CodexAppServerClient.StartAsync(ct))
-                {
-                    owner = await client.AccountAsync(ct) ?? throw new CodexFailure("请先在设置 → Skydive 登录。", CodexIssue.Account);
-                    owner.RequireWorkspace();
-                }
-                Validate();
-                var selected = await DriveDeviceAsync(config);
-                Validate();
-                await DriveSession.PreviewAsync(window, Validate, Show, ct, desktopControl: console && window.Monitor, localConsole: console);
-                Validate();
-                if (!DriveSession.CanDrive) throw new CodexFailure(DriveSession.InputUncertain ? FreeRdpChannelInput.UncertainMessage :
-                    "请确认目标在前台且使用同构建代理。", CodexIssue.Target);
-                var control = _driveControl = new SkyRunControl(selected?.Id) { LineInput = selected?.Line == true, LocalConsole = console };
+                if (!ReferenceEquals(control, _driveControl)) throw SkyReceipt.Invalid();
                 if (console)
                 {
                     _driveSendId = null;
@@ -631,11 +592,8 @@ public sealed partial class MainWindow
         }
         finally
         {
-            if (generation == _driveGeneration)
+            if (DriveSession.FinishHeader(generation))
             {
-                _driveControl?.Disconnect();
-                _driveControl = null;
-                _driveBusy = DriveSession.HeaderOwns = false;
                 ResetDriveSelection();
                 FinishExternal(succeeded ? "ended_unverified" : "failed");
                 RefreshDriveHeader();

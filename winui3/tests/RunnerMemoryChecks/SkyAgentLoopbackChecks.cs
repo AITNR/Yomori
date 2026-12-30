@@ -4,96 +4,98 @@ using System.Net.Sockets;
 using System.Text.Json;
 using Yomori.Models;
 using Yomori.Services;
-
-// Test-only substitutes for the XAML surface, GPU enumerator and user gesture. The
-// production tool handlers, request parser, session state and voice gate are linked.
-namespace Microsoft.UI.Xaml
-{
-    internal sealed class DispatcherTimer
-    {
-        public TimeSpan Interval { get; set; }
-        public void Start() { }
-        public void Stop() { }
-    }
-}
+using Yomori.UseCases.Skydive;
 
 namespace Yomori
 {
-    internal static class App { internal static MainWindow? MainWindow { get; set; } }
-
-    public sealed partial class MainWindow
+    internal sealed class DelegationFixture : ISkyDelegationHost
     {
-        private sealed class Surface
+        private readonly AppConfig _config;
+        private CodexTarget _target = new("fixture");
+        internal void ReplaceTarget() { _target.Current = false; _target = new("fixture"); }
+        private string _prompt = "";
+        internal SkyDelegation Delegation { get; }
+        internal DelegationFixture(AppConfig config)
         {
-            internal string Text { get; set; } = "";
-            internal bool IsReadOnly { get; set; }
-            internal bool IsOpen => false;
-            internal bool Busy => false;
-            internal bool Blocked => false;
-            internal bool HeaderOwns => false;
-            internal object? Preview => null;
-            internal bool InputUncertain => false;
-            internal bool TryEnqueue(Action work) { work(); return true; }
+            _config = config;
+            Delegation = new(this, () => Environment.TickCount64);
         }
-        private sealed class TestViewModel(AppConfig config)
-        {
-            internal AppConfig Config => config;
-            internal CodexTarget Target { get; } = new("fixture");
-            internal CodexTarget? CodexTargetFor(string channel) => channel == Target.Channel ? Target : null;
-            internal bool IsSurfaceInputLocked(string channel) => true;
-        }
-        private readonly TestViewModel VM;
-        private readonly Surface DriveCommand = new(), DriveTargetFlyout = new(), DriveTargetLabel = new(),
-            DriveSession = new(), DispatcherQueue = new();
-        private bool _headerDrive;
-        private bool _driveBusy => false;
-        private bool _driveStopping => false;
-        private bool _exiting => false;
-        private bool DriveConflict => false;
+        public SkydiveConfig Settings => _config.Skydive;
+        public IEnumerable<string> Channels => _config.Rdp.Channels.Select(c => c.Id);
+        public CodexTarget? Resolve(string channel) => channel == _target.Channel ? _target : null;
+        public Task<List<CodexWindow>> ListAsync(CodexTarget target, CancellationToken token) =>
+            WindowGpuCapture.ListAsync(target, token);
         internal bool OtherWork { get; set; }
-        private CodexWindow? _driveTarget;
-        private SkyRunControl? _driveControl;
-        internal MainWindow(AppConfig config) => VM = new(config);
-        private void SetDriveHeader(bool active) => _headerDrive = active;
-        private void SyncHeaderRunVisibility() { }
-        private void RefreshDriveHeader() { }
-        private void DriveMessage(string message) { }
-        private void CancelHeaderDrive(string reason, SkyStopReason cause)
+        public bool Occupied => OtherWork || Started;
+        public bool Exiting => false;
+        public bool Editing => _prompt.Length != 0;
+        public bool Stopping => false;
+        public bool Started => Control != null;
+        public SkyRunControl? Control { get; private set; }
+        public void Retain() { }
+        public void Post(Action action) => action();
+        public void ConfirmLocally(string text) => _prompt = text;
+        public void Cancel(string reason)
         {
-            if (cause != SkyStopReason.External) throw new InvalidOperationException("External cancellation lost its source");
-            _driveControl?.Disconnect();
-            _driveControl = null;
-            _driveTarget = null;
-            FinishExternal(_externalStop);
+            Control?.Disconnect();
+            Control = null;
+            Delegation.Finish(Delegation.StopState, false);
+            _prompt = "";
         }
-        private static IEnumerable<CodexWindow> DriveTargets(List<CodexWindow> rows, bool enabled) => rows;
-        private static string? DriveRestriction(CodexWindow w, SkydiveProfile? profile, bool locked) => null;
-        internal bool Pending => _external != null && _driveControl == null && DriveCommand.IsReadOnly;
-        internal long LastContact => _external?.LastContact ?? -1;
-        internal bool Released => _external == null && _driveControl == null && DriveCommand.Text.Length == 0;
+        internal bool Pending => Delegation.Active != null && Control == null && _prompt.Length != 0;
+        internal long LastContact => Delegation.Active?.LastContact ?? -1;
+        internal bool Released => Delegation.Active == null && Control == null && _prompt.Length == 0;
         internal SkyRunControl ConfirmLocally(CancellationTokenSource segment)
         {
-            if (!Pending || !ExternalCurrent) throw new InvalidOperationException("missing pending operation");
-            _driveTarget = _externalChoice!.Window;
-            var active = _external!;
-            var control = _driveControl = new SkyRunControl(null) { InstructionStatus = active.Instruction };
+            if (!Pending || !Delegation.Current) throw new InvalidOperationException("missing pending operation");
+            var active = Delegation.Active!;
+            var control = Control = new SkyRunControl(null) { InstructionStatus = active.Instruction };
             control.Changed = () => active.Update(control.Paused ? "paused" : "running");
             control.Attach(segment);
             control.Ready();
             return control;
         }
-        internal void PauseLocally() { _pausedLocally = true; _driveControl!.Pause(); }
+        internal void PauseLocally() { Delegation.PausedLocally = true; Control!.Pause(); }
     }
 }
 
 namespace Yomori.Services
 {
-    internal enum SkyScope { Window, SessionDesktop }
-    internal sealed record CodexTarget(string Channel) { internal bool Current => true; }
-    internal sealed record CodexWindow(CodexTarget Target, SkyScope Scope, long ListedAt)
+    // Connection facts only. Production SkyTargetSelection decides identity and eligibility.
+    internal sealed record CodexTarget(string Channel, string Name = "", string Host = "", string User = "",
+        RdpEmbeddedClient? Client = null, int NativeSession = 0, DirectGpuBridge? Bridge = null,
+        AgentSessionServer? Server = null, string Generation = "", int Epoch = 0, int WindowsSession = 0)
     {
-        internal bool Controlled => true;
-        internal bool ReferenceExpired => Environment.TickCount64 - ListedAt >= 27000;
+        internal bool Current { get; set; } = true;
+    }
+    internal sealed class DirectGpuBridge { internal bool WindowSessionActive { get; set; } = true; }
+    internal sealed class RdpEmbeddedClient
+    {
+        internal RdpClientState State { get; set; } = RdpClientState.Connected;
+        internal int Session => 11;
+        internal DirectGpuBridge DirectBridge { get; } = new();
+    }
+    internal sealed class AgentSessionServer
+    {
+        internal string? CurrentGeneration { get; set; } = "first";
+        internal int? CurrentWindowsSession(string? generation) => generation == CurrentGeneration ? 7 : null;
+        internal int? CaptureEpoch(string generation) => generation == CurrentGeneration ? 3 : null;
+        internal bool MatchesWindowSession(uint id) => id == 7;
+    }
+    internal sealed class SelectionFacts : ISkyTargetFacts
+    {
+        internal readonly RdpChannel Primary = new() { Id = "one", Host = "localhost", User = "alpha" };
+        internal readonly RdpEmbeddedClient Surface = new();
+        internal readonly AgentSessionServer Agent = new();
+        internal RdpChannel? Alias;
+        public bool Available => true;
+        public int ControllerSession { get; set; } = 1;
+        public IReadOnlyList<RdpChannel> Channels => Alias is { } other ? [Primary, other] : [Primary];
+        public bool Occupied(RdpChannel channel) => ReferenceEquals(channel, Alias);
+        public bool RunningAlias(CodexObservationGuard.Target target) => false;
+        public AgentSessionServer? Server(RdpChannel channel) => ReferenceEquals(channel, Primary) ? Agent : null;
+        public RdpEmbeddedClient? Client(string id) => id == Primary.Id ? Surface : null;
+        internal CodexTarget? Resolve() => SkyTargetSelection.Resolve(this, Primary.Id);
     }
     internal static class WindowGpuCapture
     {
@@ -101,7 +103,7 @@ namespace Yomori.Services
         internal static Task<List<CodexWindow>> ListAsync(CodexTarget target, CancellationToken ct)
         {
             BeforeReply?.Invoke(); // A late response can race listener shutdown even when a token was passed.
-            return Task.FromResult(new List<CodexWindow> { new(target, SkyScope.Window, Environment.TickCount64) });
+            return Task.FromResult(new List<CodexWindow> { new(target, "demo.exe", "ref", "Demo", Environment.TickCount64, SkyScope.Window, true) });
         }
     }
 
@@ -113,24 +115,60 @@ namespace Yomori.Services
         private static object Tool(string name, string title, string description, string schema, bool readOnly, bool destructive, bool idempotent, bool openWorld) =>
             new { name, inputSchema = JsonSerializer.Deserialize<JsonElement>(schema) };
 
+        private McpSkyPort _sky = null!;
         internal static async Task CheckSkyAgentAsync()
         {
             var server = new YomoriMcpServer();
             var config = server._vm.Config;
             config.Rdp.Channels = [new() { Id = "fixture", User = "private-account" }];
-            var window = App.MainWindow = new MainWindow(config);
+            var window = new DelegationFixture(config);
+            server._sky = new(() => window.Delegation.Enabled, window.Delegation.ExecuteAsync);
             try { await server.ExerciseSkyAgentAsync(window); }
             finally
             {
                 server._listenerCts.Cancel();
                 server._listenerCts.Dispose();
-                App.MainWindow = null;
                 Directory.Delete(server.PackageRoot, true);
             }
         }
 
-        private async Task ExerciseSkyAgentAsync(MainWindow window)
+        private async Task ExerciseSkyAgentAsync(DelegationFixture window)
         {
+            var facts = new SelectionFacts();
+            Check(facts.Resolve() is { Generation: "first", WindowsSession: 7, Epoch: 3, NativeSession: 11 }, "Original session facts");
+            facts.Alias = new RdpChannel { Id = "ONE", User = "other" };
+            Check(facts.Resolve() == null, "Ambiguous channel id");
+            facts.Alias = new RdpChannel { Id = "alias", Host = "localhost", User = @"host\ALPHA" };
+            Check(facts.Resolve() == null, "Occupied local account alias");
+            facts.Alias = null;
+            facts.ControllerSession = 7;
+            Check(facts.Resolve() == null, "Cannot select the controller");
+            facts.ControllerSession = 1;
+            facts.Primary.AllInputLocked = true;
+            Check(facts.Resolve() == null, "All input lock");
+            facts.Primary.AllInputLocked = false;
+            facts.Surface.DirectBridge.WindowSessionActive = false;
+            Check(facts.Resolve() == null, "Window session retired");
+            facts.Surface.DirectBridge.WindowSessionActive = true;
+            facts.Agent.CurrentGeneration = null;
+            Check(facts.Resolve() == null, "Agent retired");
+            var original = new CodexTarget("choice");
+            var front = new CodexWindow(original, "demo.exe", "ref", "Demo", Environment.TickCount64, Foreground: true);
+            var probe = front with { Exe = "WindowInputProbe.exe" };
+            var rows = SkyWindowChoices.Candidates([front with { Foreground = false }, front, probe], true, true).ToArray();
+            Check(rows.Length == 4 && rows[0].Scope == SkyScope.Window && rows[1].Scope == SkyScope.SessionDesktop &&
+                !rows[1].Monitor && rows[2] == probe && !rows[3].Foreground, "Window scope and stable foreground ordering");
+            Check(SkyWindowChoices.Restriction(rows[3], false) != null && SkyWindowChoices.Restriction(probe, true) != null &&
+                SkyWindowChoices.Restriction(rows[0], true) == null, "Control and probe locks are independent");
+            var gates = new SkydiveConfig { Enabled = true, ControlEnabled = true, ExternalEnabled = true };
+            Check(SkyWindowChoices.MayStart(rows[0], gates, true, false) && !SkyWindowChoices.MayStart(probe, gates, true, false) &&
+                !SkyWindowChoices.MayStart(CodexWindow.Desktop(original), gates, true, false) &&
+                !SkyWindowChoices.MayStart(rows[0], gates, true, true) && SkyWindowChoices.MayStart(rows[0], gates, false, true),
+                "External consent does not inherit the local desktop or concurrent work exception");
+            Check(!SkyWindowChoices.MayStart(rows[0] with { ListedAt = Environment.TickCount64 - CodexWindow.ReferenceLifetimeMs },
+                gates, true, false), "Expired reference rejected");
+            original.Current = false;
+            Check(!SkyWindowChoices.MayStart(rows[0], gates, false, false), "Retired target rejected");
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             var ct = timeout.Token;
             using var reservation = new TcpListener(IPAddress.Loopback, 0);
@@ -207,12 +245,23 @@ namespace Yomori.Services
             _vm.Config.Skydive.ControlEnabled = _vm.Config.Skydive.ExternalEnabled = _vm.Config.Skydive.VoiceEnabled = true;
             Check(Count(await Send()) == 10 && Denied(await Send(status)), "Old permissions bypassed disabled feature");
             _vm.Config.Skydive.Enabled = true;
+            _access = new LocalMcpAccess(null);
+            _vm.Config.Skydive.ExternalEnabled = false;
+            Check(Count(await Send(token: false)) == 10 && Denied(await Send(status, token: false)), "loopback ignored external opt-in");
+            _vm.Config.Skydive.ExternalEnabled = true;
+            Check(Count(await Send(token: false, omitClient: true)) == 11 &&
+                (await Send(status, token: false)).GetProperty("available").GetBoolean(), "loopback discovery or status failed");
+            Check(Denied(await Send(status, token: false, omitClient: true)) &&
+                Count(await Send(token: false, query: true)) == 10 && Denied(await Send(status, token: false, query: true)),
+                "loopback accepted missing client or query");
+            _access = new LocalMcpAccess(credential);
             Check(Count(await Send(token: false)) == 10 && Count(await Send(query: true)) == 10 && Count(await Send()) == 11, "discovery");
             Check(Denied(await Send(status, omitClient: true)) && Denied(await Send(status, token: false)) && Denied(await Send(status, query: true)), "header required");
             Check(Count(await Send(accepted: obsolete.Token)) == 10 && Denied(await Send(status, accepted: obsolete.Token)), "wrong listener");
             obsolete.Cancel();
             Check(Denied(await Send(status, accepted: obsolete.Token)), "retired listener");
             Check(!(await Send(status)).GetProperty("voice").GetBoolean(), "voice leaked");
+            Check((await Send(status)).GetProperty("fps").GetInt32() == 8, "wrong active video target");
             async Task<string> Target() => (await Send(new { action = "targets" })).GetProperty("targets")[0].GetProperty("target").GetString()!;
             object Start(string target, string scope = "window") => new { action = "start", target, scope, strategy = "auto",
                 request = Guid.NewGuid().ToString("N"), channel = "fixture", text = sentinel };
@@ -223,6 +272,9 @@ namespace Yomori.Services
                 request_id = Guid.NewGuid().ToString("N"), commands = new[] { new { type = "press", keys = new[] { "w" }, ms = 25000 } } }, direct: true))
                 && dispatches == 2, "MCP inherited local duration");
             Console.WriteLine("PASS Skydive local isolation: external busy and MCP duration");
+            var replaced = await Target();
+            window.ReplaceTarget();
+            Check(Denied(await Send(Start(replaced))) && window.Released, "retired GPU target accepted");
             var stale = await Target();
             var disabled = _vm.Config.Skydive.Copy();
             disabled.Enabled = false;
@@ -270,10 +322,10 @@ namespace Yomori.Services
             try
             {
                 var result = SkyAgentRequest.Parse(JsonSerializer.SerializeToElement(Op("result")), caller)!;
-                Check(await window.SkyAgentAsync(result, nextListener.Token) == null, "history crossed listener generation");
+                Check(await window.Delegation.ExecuteAsync(result, nextListener.Token) == null, "history crossed listener generation");
                 WindowGpuCapture.BeforeReply = nextListener.Cancel;
                 var list = SkyAgentRequest.Parse(JsonSerializer.SerializeToElement(new { action = "targets" }), caller)!;
-                Check(await window.SkyAgentAsync(list, nextListener.Token) == null, "late target survived shutdown");
+                Check(await window.Delegation.ExecuteAsync(list, nextListener.Token) == null, "late target survived shutdown");
             }
             finally { WindowGpuCapture.BeforeReply = null; }
         }

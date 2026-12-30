@@ -121,6 +121,10 @@ const HEARTBEAT_FALLBACK_SECONDS: u64 = 10;
 
 /// 跨重连保留的运行态：最近一次指令的归属与终态（协议 3.12.1），
 /// 以及当前是否有一轮任务在跑、停止信号在哪。
+fn active_flag(shared: &Shared) -> Option<Arc<StopFlag>> {
+    shared.stop.lock().ok()?.as_ref().map(|(_, flag)| Arc::clone(flag))
+}
+
 struct Shared {
     log: Arc<AgentLog>,
     last_command: Mutex<(String, String)>,
@@ -148,7 +152,13 @@ struct Shared {
 
 /// Task execution outlives a TCP connection and sends to the currently authenticated writer.
 #[derive(Default)]
-pub(crate) struct SessionOutput(Mutex<Option<Sender<Frame>>>);
+pub(crate) struct SessionOutput(Mutex<OutputState>);
+#[derive(Default)]
+struct OutputState {
+    sender: Option<Sender<Frame>>,
+    epoch: u64,
+    raw_pending: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OutputError {
@@ -180,24 +190,52 @@ impl std::fmt::Display for OutputError {
 impl SessionOutput {
     pub(crate) fn send(&self, frame: Frame) -> Result<(), OutputError> {
         let slot = self.0.lock().map_err(|_| OutputError::StatePoisoned)?;
-        let sender = slot.as_ref().ok_or(OutputError::Offline)?;
+        let sender = slot.sender.as_ref().ok_or(OutputError::Offline)?;
         sender.send(frame).map_err(|_| OutputError::WriterExited)
     }
 
+    pub(crate) fn raw_epoch(&self) -> Option<u64> {
+        let slot = self.0.lock().ok()?;
+        slot.sender.as_ref()?;
+        Some(slot.epoch)
+    }
+
+    pub(crate) fn send_raw(&self, epoch: u64, frame: Frame) -> bool {
+        let Ok(slot) = self.0.lock() else { return false; };
+        if slot.epoch != epoch { return false; }
+        let (Some(sender), Some(pending)) = (&slot.sender, &slot.raw_pending) else { return false; };
+        if pending.load(Ordering::Acquire) >= 64 { return false; }
+        pending.fetch_add(1, Ordering::AcqRel);
+        if sender.send(frame).is_err() {
+            pending.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        true
+    }
+
+    #[cfg(test)]
     fn attach(&self, sender: &Sender<Frame>, status: &Mutex<Option<Frame>>) -> Result<(), String> {
+        self.attach_with_raw_budget(sender, status, Arc::new(std::sync::atomic::AtomicUsize::new(0)))
+    }
+
+    fn attach_with_raw_budget(&self, sender: &Sender<Frame>, status: &Mutex<Option<Frame>>,
+        raw_pending: Arc<std::sync::atomic::AtomicUsize>) -> Result<(), String> {
         let mut slot = self.0.lock().map_err(|_| "会话发送状态锁已损坏")?;
         let previous = status.lock().map_err(|_| "读取重连状态缓存失败：锁已损坏")?.clone();
         if let Some(frame) = previous { send_frame(sender, frame, "重发最近状态")?; }
-        *slot = Some(sender.clone());
+        slot.epoch = slot.epoch.checked_add(1).ok_or("会话代次耗尽")?;
+        slot.sender = Some(sender.clone());
+        slot.raw_pending = Some(raw_pending);
         Ok(())
     }
 
     fn detach(&self, log: &AgentLog) {
         match self.0.lock() {
-            Ok(mut slot) => *slot = None,
+            Ok(mut slot) => { slot.sender = None; slot.raw_pending = None; },
             Err(error) => {
                 let mut slot = error.into_inner();
-                *slot = None;
+                slot.sender = None;
+                slot.raw_pending = None;
                 self.0.clear_poison();
                 drop(slot);
                 log.diagnostic("清理当前会话发送端时发现状态锁损坏。");
@@ -281,12 +319,14 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
     let writer_socket = stream.try_clone().map_err(|e| format!("复制会话写入套接字失败：{e}"))?;
     let reader_socket = stream.try_clone().map_err(|e| format!("复制会话读取套接字失败：{e}"))?;
     let (tx, rx): (Sender<Frame>, Receiver<Frame>) = mpsc::channel();
+    let raw_pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let writer = thread::Builder::new().name("session-writer".into()).spawn({
         // 写线程的诊断必须落文件：Release 编成窗口子系统后 stderr 是无效句柄，
         // 原来那两处 eprintln! 会静默丢掉 —— 现象是"代理还在跑但一个帧都不发了"，
         // 而日志里没有任何解释。
         let log = Arc::clone(&shared.log);
-        move || writer_loop(writer_socket, rx, log)
+        let raw_budget = Arc::clone(&raw_pending);
+        move || writer_loop(writer_socket, rx, log, raw_budget)
     }).map_err(|e| format!("启动会话写线程失败：kind={:?} os={:?}", e.kind(), e.raw_os_error()))?;
 
     let mut reader = LineReader::new(reader_socket);
@@ -331,6 +371,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
         last_phase,
         supports_pause: true,
         conditional_queue_terminal: true,
+        raw_log_v1: true,
     }).map_err(|_| "写线程已退出".to_string())?;
 
     let reply = read_frame_within(&mut reader, HANDSHAKE_TIMEOUT)?.ok_or("握手没有回应")?;
@@ -414,6 +455,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                     | "window_video_activate_v1" | "window_activate" | "window_activate_capabilities" | "observe_window" | "window_input");
                 let gpu_operation = matches!(call.op.as_str(), "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "gpu_v2_confirm"
                     | "gpu_window_info" | "gpu_window_read" | "gpu_info" | "gpu_read" | "gpu_control" | "gpu_png" | "gpu_confirm"
+                    | "gpu_desktop_stream_info_v1" | "gpu_desktop_stream_read_v1" | "gpu_desktop_stream_close_v1"
                     | "gpu_desktop_snapshot_info" | "gpu_desktop_snapshot_png");
                 windows.input_fence = after_input_sequence.and_then(|seq| {
                     let state = owner.window_input.lock().unwrap();
@@ -475,8 +517,10 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                             Err(e) => desktop::fail_reply(&call.id, e),
                         }
                     }
+                    "gpu_desktop_stream_info_v1" | "gpu_desktop_stream_read_v1" | "gpu_desktop_stream_close_v1" |
                     "gpu_desktop_snapshot_info" | "gpu_desktop_snapshot_png" => {
                         let epoch = owner.window_input.lock().unwrap().epoch();
+                        windows.sync_window_epoch(epoch);
                         windows.gpu_desktop_snapshot(&call, || !closed.load(Ordering::Acquire)
                             && !abort_mcp.load(Ordering::Acquire) && owner.window_input.lock().unwrap().epoch() == epoch)
                     }
@@ -555,6 +599,11 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                             let result=if zero {
                                 Ok(desktop::reply_data(call.id.clone(),format!("sky_unwritten_v1:{}",call.delta)))
                             } else { windows.gpu_v2(&call,process_exe.as_deref().unwrap_or_default(),epoch,leased,owns,timing.as_mut(),valid) };
+                            let result = match result {
+                                Err(e) if e == "SKY_POLL_UNWRITTEN" && adaptive && call.end_x == 1 && valid(0) =>
+                                    Ok(desktop::reply_data(call.id.clone(), "sky_poll_unwritten_v1".into())),
+                                other => other,
+                            };
                             if call.op=="gpu_v2_info" && matches!(call.button.as_str(),"sky-monitor-v2"|"sky-monitor-v3") && matches!(&result,Ok(Frame::McpReply{ok:true,..})) {
                                 let mut state=owner.window_input.lock().unwrap();
                                 if state.epoch()==epoch {state.offer_desktop(windows.desk_ticket());}
@@ -588,12 +637,19 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                     "window_input_capabilities" if call.text == "sky-sample-v1" => desktop::reply_data(call.id, "sky-sample-v1".into()),
                     "window_input_capabilities" if call.text == "sky-frame-v1" => desktop::reply_data(call.id, "sky-frame-v1".into()),
                     "window_input_capabilities" if call.text == "unified_input_v1" => desktop::reply_data(call.id, "unified_input_v1".into()),
+                    "window_input_capabilities" if call.text == "mcp-receipt-v1" => desktop::reply_data(call.id, "mcp-receipt-v1".into()),
                     "input_batch_v1" => {
                         let mut state=owner.window_input.lock().unwrap();
                         let eligible=state.zero_candidate(&call.key,call.delta);
                         let expired=queued.is_some_and(|(_,at)| at.elapsed()>=Duration::from_secs(2));
+                        let transfer = state.transfer_owner(&call.key);
+                        let delegated = if transfer { active_flag(&owner) } else { None };
+                        let admitted = if transfer {
+                            delegated.as_ref().is_some_and(|f| f.owns_transfer_input(&call.key))
+                        } else { !owner.busy.load(Ordering::SeqCst) };
                         let current=queued.is_some_and(|(epoch,_)| epoch==state.epoch()) && !closed.load(Ordering::Acquire)
-                            && !owner.busy.load(Ordering::SeqCst) && !owner.legacy_uncertain.load(Ordering::Acquire);
+                            && admitted
+                            && !owner.legacy_uncertain.load(Ordering::Acquire);
                         if !current || expired {
                             let age=queued.map_or(0,|(_,at)|at.elapsed().as_millis() as u64);
                             owner.log.trace("agent_input_reject",&call.id,1,if expired {9}else{10},age);
@@ -606,7 +662,21 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                                     let code=if eligible {state.rejected_before_job(&call.key,call.delta,&e)} else {None};
                                     if eligible { report_shell(1, code.unwrap_or(10)); }
                                     owner.log.trace("agent_input_reject",&call.id,2,code.unwrap_or(10),request_started.elapsed().as_millis() as u64);
-                                    if let Some(reason)=code {
+                                    if call.button == "mcp-receipt-v1" && !eligible && call.delta > 0 {
+                                        // No Job exists yet: this is the only ordinary zero-dispatch proof.
+                                        let reason = match e.as_str() {
+                                            "INPUT_REF_EXPIRED" | "WINDOW_REF_INVALID" => "reference_expired",
+                                            "WINDOW_LIFETIME_CHANGED" | "WINDOW_IDENTITY_CHANGED" | "WINDOW_CHANGED_OR_UNAVAILABLE" => "window_changed",
+                                            "INPUT_FOCUS" | "WINDOW_FOCUS_CHANGED" | "WINDOW_NOT_FOREGROUND" | "INPUT_FOREGROUND" => "foreground",
+                                            "INPUT_BUSY" => "busy",
+                                            "INPUT_RETIRED" => "retired",
+                                            "INPUT_POLICY" | "INPUT_KEYS" | "INPUT_POSITION" | "INPUT_CURSOR" | "INPUT_RELEASE_REQUIRED" |
+                                            "INPUT_DURATION" | "INPUT_DUPLICATE_DOWN" | "INPUT_RELATIVE" | "INPUT_WHEEL" | "INPUT_SHAPE" |
+                                            "INPUT_PATH" | "INPUT_MODE" | "INPUT_SCHEMA_CHANGED" => e.as_str(),
+                                            _ => "target_validation",
+                                        };
+                                        desktop::reply_data(call.id,format!("mcp_zero_v1:{}:{}",call.delta,reason))
+                                    } else if let Some(reason)=code {
                                         state.remember_zero(&call.key,call.delta,reason);
                                         desktop::reply_data(call.id,format!("sky_zero_v1:{}:{}",call.delta,reason))
                                     } else {
@@ -617,12 +687,16 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                                 Ok(job)=>{
                                     drop(state);
                                     let supervised = job.supervised();
+                                    let input_owner = call.key.clone();
                                     let shared=Arc::clone(&owner);let dead=Arc::clone(&closed);let replies=tx_mcp.clone();let id=call.id.clone();
                                     if thread::Builder::new().name("unified-input".into()).spawn(move ||{
                                         let _request = WindowWgcRequest::enter(&id);
                                         WINDOW_PROBE_LOG.with(|slot| { slot.get_or_init(|| Arc::clone(&shared.log)); });
                                         if supervised { shared.log.trace("agent_sky_job",&id,1,0,request_started.elapsed().as_millis() as u64); }
-                                        let result=job.run(&shared.window_input,||dead.load(Ordering::Acquire)||shared.busy.load(Ordering::SeqCst));
+                                        let result=job.run(&shared.window_input,||dead.load(Ordering::Acquire) || match &delegated {
+                                            Some(flag) => !flag.owns_transfer_input(&input_owner),
+                                            None => shared.busy.load(Ordering::SeqCst),
+                                        });
                                         if supervised { shared.log.trace("agent_sky_job",&id,2,if result.is_ok(){1}else{0},request_started.elapsed().as_millis() as u64); }
                                         let reply=match result{Ok(data)=>desktop::reply_data(id,data),Err(_)=>{
                                             shared.log.trace("agent_input_reject",&id,3,11,request_started.elapsed().as_millis() as u64);
@@ -836,7 +910,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
         }
     }).map_err(|e| format!("启动桌面操作线程失败：kind={:?} os={:?}", e.kind(), e.raw_os_error()))?;
 
-    let result = shared.output.attach(&tx, &shared.last_status).and_then(|_| read_loop(
+    let result = shared.output.attach_with_raw_budget(&tx, &shared.last_status, raw_pending).and_then(|_| read_loop(
         &mut reader, &tx, &mcp_tx, &mcp_abort, shared, config, Duration::from_secs(seconds), video_sources,
     ));
     let reason = match result {
@@ -957,8 +1031,14 @@ fn epoch_seconds() -> i64 {
         .unwrap_or(0)
 }
 
-fn writer_loop(mut socket: TcpStream, rx: Receiver<Frame>, log: Arc<AgentLog>) {
+fn writer_loop(mut socket: TcpStream, rx: Receiver<Frame>, log: Arc<AgentLog>, raw_pending: Arc<std::sync::atomic::AtomicUsize>) {
     while let Ok(frame) = rx.recv() {
+        // Only this connection owns this counter. It cannot decrement a replacement connection.
+        struct Pending<'a>(Option<&'a std::sync::atomic::AtomicUsize>);
+        impl Drop for Pending<'_> {
+            fn drop(&mut self) { if let Some(count) = self.0 { count.fetch_sub(1, Ordering::AcqRel); } }
+        }
+        let _raw = Pending(matches!(&frame, Frame::RawLogV1 { .. }).then_some(raw_pending.as_ref()));
         let line = match frame.to_line() {
             Ok(line) => line,
             Err(error) => {
@@ -1040,6 +1120,7 @@ fn read_loop<R: std::io::Read>(
         fn drop(&mut self) {
             let active=self.0.runner.lock().ok().and_then(|r|r.as_ref().and_then(std::sync::Weak::upgrade));
             if let Some(r)=active {r.stall_disconnect(&self.1);}
+            if let Some(flag) = active_flag(self.0) { flag.revoke_transfer(&self.1); }
         }
     }
     let stall_generation = crate::stall::token();
@@ -1081,7 +1162,7 @@ fn read_loop<R: std::io::Read>(
             }
             Frame::Command { id, tasks, shutdown_after_done, shutdown_delay_seconds,
                 enable_timeout_screenshot, enable_log_error_screenshot, enable_model_log_error_screenshot,
-                pre_wait_done_for_order, include_stats_runs, stall_guards, .. } => {
+                pre_wait_done_for_order, include_stats_runs, stall_guards, raw_log_v1, .. } => {
                 if let Some(index) = task::legacy_mas_task_index(&tasks) {
                     shared.log.trace("agent_mas_command_rejected", &id, index as i32 + 1, 0, 0);
                     shared.log.line("收到旧版 MAS 任务指令：当前版本已移除该执行方式，已拒绝整批任务，不启动任何脚本。");
@@ -1107,7 +1188,7 @@ fn read_loop<R: std::io::Read>(
                 start_command(shared, tx, config, id, tasks,
                     shutdown_after_done, shutdown_delay_seconds,
                     enable_timeout_screenshot, enable_log_error_screenshot, enable_model_log_error_screenshot,
-                    pre_wait_done_for_order, include_stats_runs, stall_guards, stall_generation.clone());
+                    pre_wait_done_for_order, include_stats_runs, stall_guards, stall_generation.clone(), raw_log_v1);
             }
             Frame::TaskStallFail {id,request_id,index,attempt_id,ticket,observed_ms,stable_tiles} => {
                 let runner=shared.runner.lock().ok().and_then(|r|r.as_ref().and_then(std::sync::Weak::upgrade));
@@ -1180,6 +1261,28 @@ fn read_loop<R: std::io::Read>(
                 if invalid != 0 {
                     shared.log.trace("agent_mcp_invalid_parameters", &id, 0, invalid, 0);
                     send_mcp_reply(tx, desktop::fail_reply(&id, "窗口参数与操作不匹配"), &shared.log, "回复窗口参数校验")?;
+                } else if op == "task_handoff_v1" {
+                    let state = shared.window_input.lock().unwrap();
+                    let result = if rel_buttons.held == 0 && !shared.legacy_uncertain.load(Ordering::Acquire) && state.recovery_clear() {
+                        command_control(shared, &key).and_then(|flag| flag.transfer_action(&stall_generation, (x, delta), &text, &button))
+                    } else { None };
+                    drop(state);
+                    let reply = match result {
+                        Some(status) => desktop::reply_data(id, status.into()),
+                        None => desktop::fail_reply(&id, "HANDOFF_NOT_READY"),
+                    };
+                    send_mcp_reply(tx, reply, &shared.log, "task handoff")?;
+                } else if op == "handoff_input_v1" {
+                    let mut state = shared.window_input.lock().unwrap();
+                    let accepted = text.split_once(':').is_some_and(|(ticket, reference)| {
+                        button == "window" && reference.len() == 32 && rel_buttons.held == 0 && state.recovery_clear() &&
+                        shared.busy.load(Ordering::SeqCst) && !shared.legacy_uncertain.load(Ordering::Acquire) &&
+                        active_flag(shared).is_some_and(|f| f.transfer_input(&stall_generation, ticket, &key)) &&
+                        state.open_transfer(&key, reference)
+                    });
+                    drop(state);
+                    let reply = if accepted { desktop::reply_data(id,"unified_input_v1".into()) } else { desktop::fail_reply(&id,"INPUT_BUSY") };
+                    send_mcp_reply(tx, reply, &shared.log, "handoff input")?;
                 } else if op=="input_idle_v1" {
                     let idle = rel_buttons.held==0 && !shared.legacy_uncertain.load(Ordering::Acquire)
                         && shared.window_input.lock().unwrap().recovery_clear();
@@ -1324,6 +1427,7 @@ fn start_command(
     include_stats_runs: bool,
     stall_guards:Vec<crate::stall::Guard>,
     stall_generation:String,
+    raw_log_v1: bool,
 ) {
     let began = std::time::Instant::now();
     shared.log.trace("agent_receive", &id, 0, tasks.len() as i64, 0);
@@ -1381,6 +1485,7 @@ fn start_command(
             enable_model_log_error_screenshot,
             pre_wait_done_for_order,
             include_stats_runs, stall_guards, stall_generation,
+            raw_log_epoch: if raw_log_v1 { shared.output.raw_epoch() } else { None },
         },
         Arc::clone(&shared.output),
         Arc::clone(&shared.log),
@@ -1609,6 +1714,32 @@ mod tests {
         assert!(matches!(new_rx.try_recv(), Ok(Frame::Ping { t: 4, .. })));
         drop(new_rx);
         assert_eq!(running_task.send(Frame::Ping { id: String::new(), t: 5 }), Err(OutputError::WriterExited));
+    }
+
+    #[test]
+    fn raw_output_cannot_leak_after_reconnect_or_grow_unbounded() {
+        let output = SessionOutput::default();
+        let status = Mutex::new(None);
+        let (tx, old_rx) = mpsc::channel();
+        output.attach(&tx, &status).unwrap();
+        let old = output.raw_epoch().unwrap();
+        let raw = |seq| Frame::RawLogV1 { id: "fixture".into(), tail: 1, seq,
+            kind: "data".into(), file: 1, offset: 0, name: String::new(),
+            data: "AQID".into(), complete: false };
+        for seq in 1..=64 { assert!(output.send_raw(old, raw(seq))); }
+        assert!(!output.send_raw(old, raw(65)));
+        let path = std::env::temp_dir().join(format!("yomori-raw-epoch-{}.log", std::process::id()));
+        output.detach(&AgentLog::for_test(path));
+        drop(tx);
+        assert_eq!(old_rx.try_iter().count(), 64);
+        let (tx2, new_rx) = mpsc::channel();
+        output.attach(&tx2, &status).unwrap();
+        let new = output.raw_epoch().unwrap();
+        assert_ne!(new, old);
+        assert!(!output.send_raw(old, raw(66)));
+        assert!(new_rx.try_recv().is_err());
+        assert!(output.send_raw(new, raw(1)));
+        assert!(matches!(new_rx.try_recv(), Ok(Frame::RawLogV1 { seq: 1, .. })));
     }
 
     #[test]

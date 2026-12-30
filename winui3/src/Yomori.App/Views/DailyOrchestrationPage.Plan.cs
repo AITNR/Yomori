@@ -10,6 +10,7 @@ using Yomori.Helpers;
 using static Yomori.Models.CalendarEntryRules;
 using Yomori.Models;
 using Yomori.Services;
+using Yomori.UseCases.Scheduling;
 using Yomori.ViewModels;
 
 namespace Yomori.Views;
@@ -265,7 +266,7 @@ public sealed partial class DailyOrchestrationPage
         var title = active ? "启用日历模式？" : "切回旧版启动方式？";
         var message = active
             ? "定时时段会在主控运行期间按本地时间自动触发，程序启动后不再自动运行旧队列。已保存的手动时段仍需手动确认。"
-            : $"停止后续定时自动触发，保留日历安排与任务库。程序启动后自动执行旧队列沿用现有设置（当前{(VM.Config.AutoStartTasks ? "开启" : "关闭")}）。";
+            : $"停止后续定时自动触发，保留日历安排与任务库。程序启动后自动执行旧队列沿用现有设置（当前{(VM.SettingsSnapshot.AutoStartTasks ? "开启" : "关闭")}）。";
         var confirm = Dialog(title, new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap }, "确认切换", "取消");
         if (await DialogHelper.ShowAsync(confirm) != ContentDialogResult.Primary || !IsLoaded)
         {
@@ -536,14 +537,9 @@ public sealed partial class DailyOrchestrationPage
         Render();
     }
 
-    private static bool HasAnyRules(CalendarDocument document) =>
-        (document.Daily?.Count ?? 0) > 0 ||
-        (document.Week?.Count ?? 0) > 0 ||
-        (document.Days?.Count ?? 0) > 0;
-
     private bool ShouldOfferLegacyImport =>
         _ready && !_conflict && !History && _editor is not null &&
-        !HasAnyRules(_editor.Document) && VM.HasLegacyImportData();
+        VM.Imports.CanOffer(_editor.Document);
 
     private void UpdateImportNotice()
     {
@@ -558,7 +554,7 @@ public sealed partial class DailyOrchestrationPage
     private async Task ImportLegacyAsync()
     {
         if (!Editable || _editor is null) return;
-        if (!VM.HasLegacyImportData())
+        if (!VM.Imports.HasLegacyImportData())
         {
             Inform("没有可导入的旧版数据", "未检测到旧版任务或日历规则，未修改任何文件。");
             return;
@@ -568,6 +564,8 @@ public sealed partial class DailyOrchestrationPage
             Inform("请先保存当前修改", "导入需要重新读取排期；请先保存或放弃当前草稿。");
             return;
         }
+        var editor = _editor;
+        bool EditorCurrent() => IsLoaded && Editable && ReferenceEquals(editor, _editor) && !editor.IsDirty;
         var include = new ToggleSwitch { Header = "同时将旧队列转为手动安排", IsOn = false };
         var intro = new StackPanel { Spacing = 10 };
         intro.Children.Add(include);
@@ -578,20 +576,8 @@ public sealed partial class DailyOrchestrationPage
             TextWrapping = TextWrapping.Wrap,
         });
         if (await DialogHelper.ShowAsync(Dialog("导入旧版任务与日历", intro, "预览")) != ContentDialogResult.Primary ||
-            !IsLoaded || !Editable) return;
-        var current = VM.CalendarPlans.Read();
-        if (current.Revision != _editor.Document.Revision)
-        {
-            ReadCurrent();
-            Inform("安排已变化", "已刷新到最新版本，请重新预览导入。");
-            return;
-        }
-        if (HasAnyRules(current))
-        {
-            Inform("已有新版排期", "为避免覆盖现有规则，原编排页不再导入；请到任务设置中预览合并导入。");
-            return;
-        }
-        var preview = VM.PreviewCalendarImport(current, include.IsOn);
+            !EditorCurrent()) return;
+        var preview = VM.Imports.Preview(ImportPolicy.EmptyOnly, include.IsOn, editor.Document.Revision);
         var summary = new ScrollViewer
         {
             MaxHeight = Math.Max(120, Math.Min(420, XamlRoot.Size.Height - 260)),
@@ -602,16 +588,17 @@ public sealed partial class DailyOrchestrationPage
             },
         };
         var confirm = Dialog("确认导入", summary, "备份并导入");
-        if (string.IsNullOrWhiteSpace(preview.Summary) ||
-            await DialogHelper.ShowAsync(confirm) != ContentDialogResult.Primary || !IsLoaded) return;
-        var latest = VM.CalendarPlans.Read();
-        if (latest.Revision != current.Revision || HasAnyRules(latest))
-            throw new InvalidOperationException("配置已变化，请重新预览导入。");
-        VM.BackupCalendarImport();
-        if (!VM.CalendarPlans.SaveImport(preview.Document, current.Revision))
-            throw new InvalidOperationException("配置已变化，请重新预览导入。");
-        VM.RefreshCalendarClock();
-        ReadCurrent();
+        if (string.IsNullOrWhiteSpace(preview.Summary)) return;
+        var accepted = await DialogHelper.ShowAsync(confirm) == ContentDialogResult.Primary;
+        var result = preview.Confirm(accepted, EditorCurrent, () => { ReadCurrent(); return _ready; });
+        if (!IsLoaded || result == ImportResult.Cancelled) return;
+        if (result == ImportResult.Stale)
+            throw new InvalidOperationException("运行状态或配置已变化，请重新预览导入。");
+        if (result == ImportResult.RefreshFailed)
+        {
+            Inform("导入已保存，刷新失败", "请重新读取排期并核对日历调度，不要重复导入。", InfoBarSeverity.Warning);
+            return;
+        }
         if (_ready) Inform("导入完成", "已备份原配置，旧版文件保持不变；可继续在原编排页编辑。", InfoBarSeverity.Success);
     }
 

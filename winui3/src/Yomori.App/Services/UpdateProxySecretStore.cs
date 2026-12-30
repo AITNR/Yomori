@@ -22,6 +22,15 @@ internal static class UpdateProxySecretStore
     /// <summary>读取已保存的代理密码；没配过返回空串。</summary>
     public static string Read(string? correlation = null) => (RdpCredentialStore.ReadSecret(Target, correlation) ?? string.Empty).Trim();
 
+    // Same existing key and read operation as Read(), but distinguish a failure from
+    // a missing secret so the settings UI cannot claim a confirmed removal on read failure.
+    internal static CredentialReadStatus ReadPresence(string correlation)
+    {
+        var (status, secret) = RdpCredentialStore.ReadSecretWithStatus(Target, correlation);
+        return status == CredentialReadStatus.Found && string.IsNullOrWhiteSpace(secret)
+            ? CredentialReadStatus.Missing : status;
+    }
+
     /// <summary>保存密码。返回是否成功。</summary>
     public static bool Save(string user, string password, string correlation) =>
         RdpCredentialStore.WriteSecret(

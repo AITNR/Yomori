@@ -63,6 +63,10 @@ public static class ExternalLogFilter
     /// <summary>同 <see cref="ShouldArchive(ExternalLogLevel)"/>，直接用已解析的行（null 视为不归档）。</summary>
     public static bool ShouldArchive(ExternalLogLine? line)
         => line is not null && ShouldArchive(line.Level);
+
+    internal static bool CanClaimCapture(ExternalLogLine line, string text) =>
+        ShouldArchive(line.Level) && (text.Length > 0 || line.ArchiveText.Length > 0);
+
     /// <summary>ANSI 转义序列（颜色码 / 光标控制），日志里常见但显示出来是一坨乱码。</summary>
     private static readonly Regex AnsiEscape = new(@"\x1B\[[0-9;?]*[a-zA-Z]", RegexOptions.Compiled);
 

@@ -43,7 +43,7 @@ public sealed partial class RdpView
         Grid.SetRow(this, 1);
         root.Children.Add(this);
 
-        var vm = App.ViewModel;
+        var vm = App.RemoteChannel;
         var label = vm.ChannelDisplayName(channelId);
         var session = client.Session;
         var target = vm.InputProbeTarget(channelId);

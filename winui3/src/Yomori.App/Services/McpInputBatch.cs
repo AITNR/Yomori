@@ -123,8 +123,17 @@ internal sealed record McpInputBatch(string Channel, string Scope, string Refere
 // Bounded, fail-closed ledger for this server instance. No command text or account credentials retained.
 internal sealed class InputRequests
 {
-    private sealed record Entry(string Digest, string Caller, CancellationToken Listener, string Generation, int Epoch, Task<object> Result);
+    private sealed record Entry(string Digest, string Caller, string Channel, CancellationToken Listener, string Generation, int Epoch, Task<object> Result);
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
+    internal Task<object>? Lookup(string request, string channel, string caller, CancellationToken listener, string generation, int epoch)
+    {
+        lock (_entries)
+        {
+            if (listener.IsCancellationRequested || !_entries.TryGetValue(request, out var entry) || entry.Caller != caller ||
+                entry.Channel != channel || entry.Listener != listener || entry.Generation != generation || entry.Epoch != epoch) return null;
+            return entry.Result;
+        }
+    }
     internal Task<object> OnceAsync(McpInputBatch batch, string caller, CancellationToken listener, string generation, int epoch,
         Func<Task<object>> run, Func<string,object> error)
     {
@@ -137,7 +146,7 @@ internal sealed class InputRequests
                     ? old.Result : Task.FromResult(error("INPUT_REQUEST_CONFLICT"));
             if (_entries.Count >= 16384) return Task.FromResult(error("INPUT_LEDGER_FULL"));
             Task<object> task = Task.Run(run);
-            _entries.Add(batch.Request, new(digest, caller, listener, generation, epoch, task));
+            _entries.Add(batch.Request, new(digest, caller, batch.Channel, listener, generation, epoch, task));
             return task;
         }
     }

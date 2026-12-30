@@ -118,6 +118,10 @@ pub(super) struct Registry {
     hook: isize,
     refs: HashMap<String, (Instant, BoundWindow)>,
     selected: Option<(String, BoundWindow)>,
+    // Observation IDs are never accepted as selectors. Retain the destruction
+    // witness across short ticket rotations, not across connections.
+    identities: HashMap<isize, (BoundWindow, String, u64)>,
+    next_identity: u64,
 }
 impl Drop for Registry {
     fn drop(&mut self) {
@@ -138,8 +142,35 @@ impl Registry {
         Ok(foreground_generation())
     }
 
-    // Invalidate external selectors but keep the destruction hook for live video bindings.
-    pub(super) fn clear_references(&mut self) { self.refs.clear(); }
+    pub(super) fn clear_references(&mut self) {
+        self.refs.clear();
+        self.selected = None;
+    }
+    fn same_lifetime(a: &BoundWindow, b: &BoundWindow) -> bool {
+        same_identity(&a.window, &b.window) && a.exe.eq_ignore_ascii_case(&b.exe)
+            && matches!((&a.life, &b.life), (Some(x), Some(y)) if x == y && x.valid.load(Ordering::Acquire))
+    }
+    fn public_identity(&mut self, b: &BoundWindow) -> Result<(String, u64), String> {
+        let hwnd = b.window.hwnd;
+        if let Some((old, id, n)) = self.identities.get(&hwnd) {
+            if Self::same_lifetime(old, b) { return Ok((id.clone(), *n)); }
+        }
+        if self.identities.len() >= 4096 { return Err("WINDOW_ID_LIMIT".into()); }
+        self.next_identity = self.next_identity.checked_add(1).ok_or("WINDOW_ID_LIMIT")?;
+        let id = secret::base64_encode(&secret::random_bytes(18));
+        self.identities.insert(hwnd, (b.clone(), id.clone(), self.next_identity));
+        Ok((id, self.next_identity))
+    }
+    // Carry only original, unexpired selectors for this exact window lifetime.
+    pub(super) fn retain_activation(&mut self, key: &str, target: &BoundWindow) -> Result<(), String> {
+        self.selected = None;
+        self.refs.retain(|_, (at, b)| at.elapsed() < Duration::from_secs(30) && Self::same_lifetime(b, target));
+        if key.is_empty() || !self.refs.contains_key(key) {
+            self.refs.clear();
+            return Err("WINDOW_REF_INVALID".into());
+        }
+        Ok(())
+    }
 
     pub(super) fn watch(&mut self, hwnd: isize) -> Result<Life, String> {
         self.prepare()?;
@@ -190,6 +221,7 @@ impl Registry {
             }
         }
         pump();
+        self.identities.retain(|_, (b, _, _)| b.life.as_ref().is_some_and(|l| l.valid.load(Ordering::Acquire)));
         self.refs.retain(|_, (t, b)| {
             t.elapsed() < Duration::from_secs(30)
                 && b.life
@@ -310,6 +342,10 @@ fn same_identity(a: &Window, b: &Window) -> bool {
         == (b.hwnd, b.pid, b.tid, b.started_at, b.session)
 }
 impl WindowFrames {
+    pub(crate) fn input_reference_deadline(&self, key: &str) -> Result<Instant, String> {
+        self.selection.refs.get(key).and_then(|(at, _)| at.checked_add(Duration::from_secs(30)))
+            .filter(|until| *until > Instant::now()).ok_or_else(|| "INPUT_REF_EXPIRED".into())
+    }
     pub(crate) fn fullscreen_bind(&mut self, key: &str, x: i32, y: i32) -> Result<String, String> {
         let _dpi = PhysicalPixels::enter()?;
         self.selection.prepare()?;
@@ -347,7 +383,9 @@ impl WindowFrames {
         for b in rows {
             let w = &b.window;
             let key = secret::base64_encode(&secret::random_bytes(24));
-            out.push(json!({"window_ref":key,"visible":true,"minimized":unsafe{IsIconic(w.hwnd)}!=0,"foreground":unsafe{GetForegroundWindow()}==w.hwnd,"width":w.client.right,"height":w.client.bottom}));
+            let (id, generation) = self.selection.public_identity(&b)?;
+            out.push(json!({"window_ref":key,"window_id":id,"window_generation":generation,"expires_in_ms":30000,
+                "visible":true,"minimized":unsafe{IsIconic(w.hwnd)}!=0,"foreground":unsafe{GetForegroundWindow()}==w.hwnd,"width":w.client.right,"height":w.client.bottom}));
             self.selection.refs.insert(key, (Instant::now(), b));
         }
         Ok(json!({"windows":out,"expiresMs":30000}).to_string())
@@ -369,3 +407,34 @@ fn destruction_retires_even_reused_handles() {
 
 #[path = "fullscreen.rs"]
 mod fullscreen;
+
+#[test]
+fn activation_preserves_only_live_selectors_without_renewal() {
+    let mut frames = WindowFrames::default();
+    let mut original = BoundWindow::fixture();
+    let life = || Life { valid: Arc::new(AtomicBool::new(true)), explicit: true, dpi: 96 };
+    original.life = Some(life());
+    let issued = Instant::now() - Duration::from_secs(12);
+    let reg = &mut frames.selection;
+    let id = reg.public_identity(&original).unwrap();
+    let mut moved = original.clone();
+    moved.window.client.left += 1;
+    assert_eq!(id, reg.public_identity(&moved).unwrap());
+    let mut replacement = original.clone();
+    replacement.life = Some(life());
+    reg.refs.insert("a".into(), (issued, original.clone()));
+    reg.refs.insert("b".into(), (issued, moved.clone()));
+    reg.refs.insert("reused".into(), (issued, replacement.clone()));
+    reg.refs.insert("expired".into(), (issued - Duration::from_secs(30), moved.clone()));
+    reg.retain_activation("a", &moved).unwrap();
+    assert_eq!(reg.refs.len(), 2);
+    assert_eq!(reg.refs["b"].0, issued);
+    assert_eq!(frames.input_reference_deadline("a").unwrap(), issued + Duration::from_secs(30));
+    original.life.as_ref().unwrap().valid.store(false, Ordering::Release);
+    assert!(frames.selection.retain_activation("a", &original).is_err());
+    assert!(frames.selection.refs.is_empty());
+    assert_ne!(id, frames.selection.public_identity(&replacement).unwrap());
+    frames.selection.refs.insert("c".into(), (issued, replacement));
+    frames.sync_window_epoch(1);
+    assert!(frames.input_reference_deadline("c").is_err());
+}

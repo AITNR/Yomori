@@ -15,6 +15,7 @@ using Windows.ApplicationModel.DataTransfer;
 using Yomori.Helpers;
 using Yomori.Models;
 using Yomori.Services;
+using Yomori.UseCases.Editing;
 
 namespace Yomori.Views;
 
@@ -32,6 +33,7 @@ public sealed partial class TasksPage
 {
     private bool _scriptCatalogOpen;
     private TaskConfig? _scriptFolderTask;
+    private long _scriptFolderGeneration;
     private CancellationTokenSource? _scriptTransfer;
     private TaskConfig? _scriptTransferTask;
     private string _scriptTransferStatus = string.Empty;
@@ -83,6 +85,8 @@ public sealed partial class TasksPage
     private async Task ShowScriptCatalogAsync()
     {
         if (_scriptCatalogOpen || !_isPageLoaded || !VM.CanEdit || App.MainWindow is not { } window) return;
+        var generation = _loadGeneration;
+        var scopeVersion = LegacyScopeSelectionVersion;
         ChannelScope? scope = null;
         if (LibraryOwner is null)
         {
@@ -256,7 +260,7 @@ public sealed partial class TasksPage
                 updateAdaptation.IsEnabled = false;
                 updateResult = "正在检查脚本适配…";
                 RefreshCatalog();
-                var check = ScriptAdaptationUpdates.CheckAsync(UpdateNetworkSettings.FromConfig(VM.Config), correlation);
+                var check = ScriptAdaptationUpdates.CheckAsync(VM.CaptureUpdateNetworkSettings(), correlation);
                 correlation = check.Correlation;
                 result = await check.Result;
             }
@@ -301,7 +305,7 @@ public sealed partial class TasksPage
         {
             var result = await DialogHelper.ShowAsync(dialog);
             if (!await DialogHelper.ToUiThreadAsync(window)) return;
-            if (!_isPageLoaded || (LibraryOwner is null && (scope is null || VM.SelectedScope?.Id != scope.Id))) return;
+            if (!IsCurrentPage(generation) || (LibraryOwner is null && (scope is null || scopeVersion != LegacyScopeSelectionVersion || VM.SelectedScope?.Id != scope.Id))) return;
 
             var selected = result == ContentDialogResult.Primary ? list.SelectedItem as ScriptCatalogItem : null;
             var project = selected is null ? null : LaunchPresetStore.Library.Projects.FirstOrDefault(candidate =>
@@ -314,7 +318,9 @@ public sealed partial class TasksPage
                 return;
             }
 
-            if (VM.AddTaskRelativeToSelection(TaskKinds.Script, project, append: true) is { } task)
+            if (!CommitPendingFormEdits() || !FlushTaskToggles() || !FlushScopeToggles() ||
+                !IsCurrentPage(generation) || scopeVersion != LegacyScopeSelectionVersion) return;
+            if (LegacyTasks.AddTaskRelativeToSelection(TaskKinds.Script, project, append: true) is { } task)
             {
                 RecordAddedTask(task);
                 TaskList.ScrollIntoView(task);
@@ -367,21 +373,22 @@ public sealed partial class TasksPage
         ScriptDirectoryText.Text = task.HasScriptPath ? task.ScriptPath : "待配置 · 选择脚本目录或下载后即可配置运行";
         var sourceCheckout = project.Id == OneDragonInstallation.ProjectId
             && OneDragonInstallation.GetSourceRoot(task.ScriptPath) is not null;
-        if (sourceCheckout && VM.RdpSettings.Enabled && task.ChannelId.Length > 0)
+        if (sourceCheckout && VM.RdpEnabled && task.ChannelId.Length > 0)
             ScriptDirectoryText.Text = "源码运行需移到本地执行，或为此通道更换 EXE 启动目录。";
         ToolTipService.SetToolTip(ScriptDirectoryText, sourceCheckout
             ? "源码运行需要安装 uv，并在源码根目录执行 uv sync。" : null);
         ScriptFolderButton.Content = remote ? "填写远端路径" : task.HasScriptPath ? "更换目录" : "选择目录";
         var transferringTask = ReferenceEquals(task, _scriptTransferTask);
-        var canManage = VM.CanEdit && _scriptTransfer is null && _scriptFolderTask is null;
+        var folderPickerActive = _scriptFolderTask is not null && _scriptFolderGeneration == _loadGeneration;
+        var canManage = VM.CanEdit && _scriptTransfer is null && !folderPickerActive;
         ScriptFolderButton.IsEnabled = canManage;
         ScriptPackageButton.IsEnabled = canManage;
         ScriptPackageButton.Content = task.HasScriptPath ? "检查更新" : "下载";
         var hasMirror = project.MirrorChyanRid.Length > 0;
         ScriptMirrorChyanCheckBox.Visibility = hasMirror && !remote ? Visibility.Visible : Visibility.Collapsed;
         ScriptMirrorChyanCheckBox.IsEnabled = canManage;
-        ScriptMirrorChyanCheckBox.IsChecked = VM.Config.PreferMirrorChyanForScripts;
-        var tryMirror = hasMirror && VM.Config.PreferMirrorChyanForScripts;
+        ScriptMirrorChyanCheckBox.IsChecked = VM.ScriptPreferMirrorChyan;
+        var tryMirror = hasMirror && VM.ScriptPreferMirrorChyan;
         ToolTipService.SetToolTip(ScriptPackageButton,
             remote || !tryMirror && !task.HasScriptPath && ScriptPackageService.GetSource(project) is null
                 ? (task.HasScriptPath ? "打开项目页面查看版本" : "打开项目下载页")
@@ -396,27 +403,36 @@ public sealed partial class TasksPage
 
     private bool ScriptRunsOnRemoteHost(TaskConfig task) => ScriptRunsOnRemoteHost(LibraryOwner is null ? task.ChannelId : LibraryEnvironment);
 
-    private bool ScriptRunsOnRemoteHost(string channelId)
+    private bool ScriptRunsOnRemoteHost(string channelId) => VM.IsRemoteRdpChannel(channelId);
+
+    private bool TryCaptureScriptIntent(TaskConfig task, out Yomori.ViewModels.DraftIntent? intent)
     {
-        var channel = VM.Config.Rdp.Channels.FirstOrDefault(item =>
-            string.Equals(item.Id, channelId, StringComparison.OrdinalIgnoreCase));
-        return VM.RdpSettings.Enabled && channel is not null && !RdpTargets.IsLocal(channel.Host);
+        intent = null;
+        if (LibraryOwner is null && !CommitPendingFormEdits()) return false;
+        if (LibraryOwner is null) intent = LegacyTasks.CaptureDraftIntent(task);
+        return true;
     }
 
-    private bool CanSetScriptPath(TaskConfig task, string channelId) =>
-        _isPageLoaded && VM.CanEdit && IsEditorTarget(task) && task.IsScriptTask && task.ChannelId == channelId;
+    private bool CanSetScriptPath(TaskConfig task, string channelId, long generation) =>
+        IsCurrentPage(generation) && VM.CanEdit && IsEditorTarget(task) && task.IsScriptTask && task.ChannelId == channelId;
 
     private async void OnChooseScriptDirectory(object sender, RoutedEventArgs e)
     {
+        var generation = _loadGeneration;
+        if (!IsCurrentPage(generation)) return;
+
         var library = LaunchPresetStore.Library;
-        if (_scriptFolderTask is not null || _scriptTransfer is not null
+        if (_scriptFolderTask is not null && _scriptFolderGeneration == generation
+            || _scriptTransfer is not null
             || App.MainWindow is not { } window || EditorTask is not { } task
             || FindScriptProject(task, library) is not { } project || !VM.CanEdit) return;
 
+        if (!TryCaptureScriptIntent(task, out var intent)) return;
         var channelId = task.ChannelId;
         var originalPath = task.ScriptPath;
         var remote = ScriptRunsOnRemoteHost(task);
         _scriptFolderTask = task;
+        _scriptFolderGeneration = generation;
         try
         {
             RefreshScriptSummary(task);
@@ -424,6 +440,7 @@ public sealed partial class TasksPage
             var useEntryDefaults = true;
             if (remote)
             {
+                if (!IsCurrentPage(generation)) return;
                 var box = new TextBox { Header = "目标机器上的脚本入口路径", Text = task.ScriptPath };
                 var dialog = new ContentDialog
                 {
@@ -433,12 +450,16 @@ public sealed partial class TasksPage
                     CloseButtonText = "取消",
                 };
                 var result = await DialogHelper.ShowAsync(dialog);
+                if (!IsCurrentPage(generation)) return;
                 if (!await DialogHelper.ToUiThreadAsync(window)) return;
+                if (!IsCurrentPage(generation)) return;
                 if (result != ContentDialogResult.Primary) return;
                 path = box.Text.Trim().Trim('"');
                 if (!Path.IsPathFullyQualified(path) || !ScriptPackageService.IsSupportedEntry(path))
                 {
+                    if (!IsCurrentPage(generation)) return;
                     await DialogHelper.ShowMessageAsync("路径格式不正确", "请填写目标机器上 .exe、.cmd、.bat 或 .py 文件的完整路径。");
+                    if (!IsCurrentPage(generation)) return;
                     return;
                 }
                 var entry = Path.GetFileName(path);
@@ -449,54 +470,75 @@ public sealed partial class TasksPage
             else
             {
                 var directory = await DialogHelper.PickFolderAsync();
+                if (!IsCurrentPage(generation)) return;
                 if (!await DialogHelper.ToUiThreadAsync(window)) return;
-                if (directory is null || !CanSetScriptPath(task, channelId)) return;
-                var includeSource = !VM.RdpSettings.Enabled || channelId.Length == 0;
+                if (!IsCurrentPage(generation)) return;
+                if (directory is null || !CanSetScriptPath(task, channelId, generation)) return;
+                var includeSource = !VM.RdpEnabled || channelId.Length == 0;
                 var entries = await Task.Run(() => ScriptPackageService.FindEntries(project, directory,
                     includeSubdirectories: true, includeOneDragonSource: includeSource, library: library));
+                if (!IsCurrentPage(generation)) return;
                 if (!await DialogHelper.ToUiThreadAsync(window)) return;
-                if (!CanSetScriptPath(task, channelId)) return;
+                if (!IsCurrentPage(generation)) return;
+                if (!CanSetScriptPath(task, channelId, generation)) return;
                 if (entries.Count == 0)
                 {
                     useEntryDefaults = false;
-                    path = await PickUnlistedScriptEntryAsync(project, directory);
+                    path = await PickUnlistedScriptEntryAsync(project, directory, () => IsCurrentPage(generation));
+                    if (!IsCurrentPage(generation)) return;
                 }
                 else
                 {
-                    path = await ChooseScriptEntryAsync(project, entries, directory);
+                    path = await ChooseScriptEntryAsync(project, entries, directory, () => IsCurrentPage(generation));
+                    if (!IsCurrentPage(generation)) return;
                 }
             }
 
             if (!await DialogHelper.ToUiThreadAsync(window)) return;
-            if (path is not null && CanSetScriptPath(task, channelId) && task.ScriptPath == originalPath
+            if (!IsCurrentPage(generation)) return;
+            if (path is not null && CanSetScriptPath(task, channelId, generation) && task.ScriptPath == originalPath
+                && (intent is null || LegacyTasks.IsDraftIntentCurrent(task, intent))
                 && remote == ScriptRunsOnRemoteHost(task))
             {
                 if (!remote && !File.Exists(path)) throw new IOException($"找不到启动文件：{path}");
                 if (project.Id == OneDragonInstallation.ProjectId && OneDragonInstallation.GetSourceRoot(path) is not null
-                    && VM.RdpSettings.Enabled && channelId.Length > 0)
+                    && VM.RdpEnabled && channelId.Length > 0)
                 {
+                    if (!IsCurrentPage(generation)) return;
                     await DialogHelper.ShowMessageAsync("请选择 EXE 启动器", "一条龙源码运行可在本地执行组绑定。");
+                    if (!IsCurrentPage(generation)) return;
                     return;
                 }
+                if (!IsCurrentPage(generation)) return;
                 SetCatalogScriptPath(task, library, project, path, useEntryDefaults);
             }
         }
         catch (Exception ex)
         {
             FailureLog.Write("script-catalog.bind-directory", ex, channelId);
-            if (await DialogHelper.ToUiThreadAsync(window) && _isPageLoaded)
-                await DialogHelper.ShowMessageAsync("无法绑定脚本目录", ex.Message);
+            if (!await DialogHelper.ToUiThreadAsync(window)) return;
+            if (!IsCurrentPage(generation)) return;
+            await DialogHelper.ShowMessageAsync("无法绑定脚本目录", ex.Message);
+            if (!IsCurrentPage(generation)) return;
         }
         finally
         {
             var onUi = await DialogHelper.ToUiThreadAsync(window);
-            _scriptFolderTask = null;
-            if (onUi && _isPageLoaded) RefreshScriptSummary(EditorTask);
+            var stillCurrent = IsCurrentPage(generation);
+            if (onUi && _scriptFolderGeneration == generation && ReferenceEquals(_scriptFolderTask, task))
+            {
+                _scriptFolderTask = null;
+                _scriptFolderGeneration = 0;
+                if (stillCurrent) RefreshScriptSummary(EditorTask);
+            }
         }
     }
 
-    private static async Task<string?> PickUnlistedScriptEntryAsync(LaunchProject project, string directory)
+    private static async Task<string?> PickUnlistedScriptEntryAsync(LaunchProject project, string directory,
+        Func<bool>? isCurrent = null)
     {
+        bool Current() => isCurrent?.Invoke() != false;
+        if (!Current()) return null;
         if (App.MainWindow is not { } window) return null;
         var result = await DialogHelper.ShowAsync(new ContentDialog
         {
@@ -510,14 +552,20 @@ public sealed partial class TasksPage
             CloseButtonText = "取消",
         });
         if (!await DialogHelper.ToUiThreadAsync(window)) return null;
+        if (!Current()) return null;
         if (result != ContentDialogResult.Primary) return null;
         var path = await DialogHelper.PickOpenFileAsync(
             ("脚本入口", ".exe"), ("脚本入口", ".cmd"), ("脚本入口", ".bat"), ("脚本入口", ".py"));
+        if (!await DialogHelper.ToUiThreadAsync(window)) return null;
+        if (!Current()) return null;
         return path is not null && ScriptPackageService.IsSupportedEntry(path) ? path : null;
     }
 
-    private static async Task<string?> ChooseScriptEntryAsync(LaunchProject project, IReadOnlyList<string> entries, string directory)
+    private static async Task<string?> ChooseScriptEntryAsync(LaunchProject project, IReadOnlyList<string> entries,
+        string directory, Func<bool>? isCurrent = null)
     {
+        bool Current() => isCurrent?.Invoke() != false;
+        if (!Current()) return null;
         if (App.MainWindow is not { } window) return null;
         if (entries.Count == 0)
         {
@@ -551,6 +599,7 @@ public sealed partial class TasksPage
             CloseButtonText = "取消",
         });
         if (!await DialogHelper.ToUiThreadAsync(window)) return null;
+        if (!Current()) return null;
         return result == ContentDialogResult.Primary ? (list.SelectedItem as ListViewItem)?.Tag as string : null;
     }
 
@@ -579,6 +628,7 @@ public sealed partial class TasksPage
             _suppressExternalLogEvents = previous;
         }
 
+        if (LibraryOwner is null) CommitLegacyDrafts();
         if (ReferenceEquals(task, EditorTask)) SyncForm();
     }
 
@@ -586,7 +636,21 @@ public sealed partial class TasksPage
 
     private void OnScriptMirrorChyanClick(object sender, RoutedEventArgs e)
     {
-        VM.Config.PreferMirrorChyanForScripts = ScriptMirrorChyanCheckBox.IsChecked == true;
+        var generation = _loadGeneration;
+        if (!IsCurrentPage(generation)) return;
+        var enabled = ScriptMirrorChyanCheckBox.IsChecked == true;
+        var previous = VM.ScriptPreferMirrorChyan;
+        if (previous == enabled) return;
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        if (!VM.TrySetScriptPreferMirrorChyan(enabled, correlation))
+        {
+            if (!IsCurrentPage(generation)) return;
+            ScriptMirrorChyanCheckBox.IsChecked = previous;
+            SaveStatusText.Text = "保存失败";
+            SaveStatusText.ClearValue(TextBlock.ForegroundProperty);
+            return;
+        }
+        if (!IsCurrentPage(generation)) return;
         RefreshScriptSummary(EditorTask);
     }
 
@@ -598,6 +662,8 @@ public sealed partial class TasksPage
         if (App.MainWindow is not { } window || EditorTask is not { } task || FindScriptProject(task, library) is not { } project
             || !VM.CanEdit || _scriptTransfer is not null || _scriptFolderTask is not null) return;
 
+        var generation = _loadGeneration;
+        if (!TryCaptureScriptIntent(task, out var intent)) return;
         using var packageLease = ScriptTransferGate.TryEnter();
         if (packageLease is null)
         {
@@ -605,7 +671,7 @@ public sealed partial class TasksPage
             return;
         }
         var update = task.HasScriptPath;
-        var tryMirror = VM.Config.PreferMirrorChyanForScripts && project.MirrorChyanRid.Length > 0;
+        var tryMirror = VM.ScriptPreferMirrorChyan && project.MirrorChyanRid.Length > 0;
         var remote = ScriptRunsOnRemoteHost(task);
         var upstreamPage = ScriptPackageService.DownloadPage(project, allowMirrorPage: remote);
         if (remote || !tryMirror && !update && ScriptPackageService.GetSource(project) is null)
@@ -625,19 +691,17 @@ public sealed partial class TasksPage
         var page = mirrorPage ?? upstreamPage;
         var originalPath = task.ScriptPath;
         var channelId = task.ChannelId;
-        var network = UpdateNetworkSettings.FromConfig(VM.Config);
+        var network = VM.CaptureUpdateNetworkSettings();
         var correlation = Guid.NewGuid().ToString("N");
         using var transfer = new CancellationTokenSource(TimeSpan.FromMinutes(60));
         _scriptTransfer = transfer;
         _scriptTransferTask = task;
         var token = transfer.Token;
-        string? download = null;
-        var keepDownload = false;
-        var stage = "";
+        ScriptPackageWorkspace? workspace = null;
         var phase = "read-installed-version";
         var installedText = string.Empty;
-        bool CanContinue() => !token.IsCancellationRequested && CanSetScriptPath(task, channelId)
-            && task.ScriptPath == originalPath && string.Equals(task.ScriptProjectId, project.Id, StringComparison.OrdinalIgnoreCase)
+        bool CanContinue() => !token.IsCancellationRequested && CanSetScriptPath(task, channelId, generation)
+            && (intent is null || LegacyTasks.IsDraftIntentCurrent(task, intent)) && task.ScriptPath == originalPath && string.Equals(task.ScriptProjectId, project.Id, StringComparison.OrdinalIgnoreCase)
             && !ScriptRunsOnRemoteHost(task);
 
         try
@@ -807,15 +871,11 @@ public sealed partial class TasksPage
 
                 if (package is null) return;
                 phase = "create-staging-directory";
-                if (stage.Length == 0)
-                {
-                    stage = Path.Combine(folder, ".yomori-script-" + correlation);
-                    Directory.CreateDirectory(stage);
-                }
-                download = Path.Combine(stage, package.Name);
+                workspace ??= ScriptPackageWorkspace.Create(folder, correlation);
+                var download = workspace.PrepareDownload(package);
                 phase = "download-package";
                 var result = await DownloadScriptCandidateAsync(package, download, network, expectedSha256, viaMirror, transfer,
-                    window.DispatcherQueue, correlation);
+                    window.DispatcherQueue, correlation, generation);
                 if (!await DialogHelper.ToUiThreadAsync(window, correlation)) return;
                 token.ThrowIfCancellationRequested();
                 if (!CanContinue()) return;
@@ -829,18 +889,14 @@ public sealed partial class TasksPage
                 if (viaMirror)
                 {
                     phase = "identify-mirror-package";
-                    var name = ScriptPackageService.MirrorPackageName(project, package.Version, download);
+                    var name = workspace.IdentifyMirrorPackage(project, package.Version);
                     if (name is null)
                     {
                         FailureLog.Write("script-package.mirror-format-unsupported", correlation: correlation, level: FailureLog.Level.Warning);
                         mirrorError = "Mirror 酱脚本包格式不受支持。";
-                        download = null;
                         continue;
                     }
                     package = package with { Name = name };
-                    var namedDownload = Path.Combine(stage, name);
-                    File.Move(download, namedDownload);
-                    download = namedDownload;
                 }
                 break;
             }
@@ -849,35 +905,29 @@ public sealed partial class TasksPage
             if (!package.IsArchive)
             {
                 phase = "verify-installer";
-                if (!package.Name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || !ScriptPackageService.IsWindowsExecutable(download, correlation))
-                    throw new IOException("下载的安装包格式无效。");
+                if (!workspace!.IsInstaller(package)) throw new IOException("下载的安装包格式无效。");
                 phase = "save-installer";
-                var target = AvailableDownloadPath(folder, package.Name);
-                File.Move(download, target);
-                download = null;
+                var target = workspace.PublishDownloadedInstaller(package, token);
                 await ShowManualScriptInstallationAsync(window, target, folder, update, CanContinue, correlation);
                 return;
             }
 
             ReportScriptTransfer("正在解压并检查脚本入口…");
-            var extracted = Path.Combine(stage, "extracted");
             phase = "extract-package";
-            var entries = await ScriptPackageService.ExtractAsync(project, package, download, extracted, token,
-                writeVersionMarker: !update, library: library, correlation: correlation);
+            var entries = await workspace!.ExtractAsync(project, package, library, writeVersionMarker: !update, cancellationToken: token);
             if (!await DialogHelper.ToUiThreadAsync(window, correlation)) return;
             token.ThrowIfCancellationRequested();
             if (!CanContinue()) return;
 
             phase = "verify-script-entry";
             var singleInstaller = entries.Count == 0
-                ? await Task.Run(() => ScriptPackageService.FindSingleInstaller(project, extracted, correlation), token) : null;
+                ? await workspace.FindSingleInstallerAsync(project, token) : null;
             if (!await DialogHelper.ToUiThreadAsync(window, correlation)) return;
             if (!CanContinue()) return;
             if (singleInstaller is not null)
             {
                 phase = "save-extracted-installer";
-                var target = AvailableDownloadPath(folder, Path.GetFileName(singleInstaller));
-                File.Move(singleInstaller, target);
+                var target = workspace.PublishExtractedInstaller(singleInstaller, token);
                 await ShowManualScriptInstallationAsync(window, target, folder, update, CanContinue, correlation);
                 return;
             }
@@ -889,12 +939,11 @@ public sealed partial class TasksPage
                     throw new IOException($"下载包里没有现有启动器 {installedLauncher}，请从发布页选择对应的安装包。");
                 ReportScriptTransfer("正在覆盖原目录…");
                 phase = "apply-update";
-                await Task.Run(() => ScriptPackageService.ApplyArchiveUpdate(project, package, extracted, installedEntry, stage, token,
-                    correlation), token);
+                await workspace.ApplyArchiveUpdateAsync(project, package, installedEntry, token);
                 FailureLog.Write("script-package.update-completed", correlation: correlation, level: FailureLog.Level.Info);
                 if (!await DialogHelper.ToUiThreadAsync(window, correlation)) return;
                 VM.AppendLog($"[脚本] {project.Name} 已在原目录更新至 {package.Version}。");
-                if (_isPageLoaded)
+                if (CanContinue())
                     await ShowScriptPackageDialogAsync("脚本已更新", $"{project.Name} · {package.Version}\n启动路径 · {installedEntry}");
                 return;
             }
@@ -904,28 +953,20 @@ public sealed partial class TasksPage
             if (oneDragon && entries.All(entry => string.Equals(Path.GetFileName(entry), OneDragonInstallation.SourceLauncher,
                     StringComparison.OrdinalIgnoreCase)))
             {
-                var bundle = Path.GetDirectoryName(entries[0])!;
-                if (!File.Exists(Path.Combine(bundle, OneDragonInstallation.Installer)))
-                    throw new IOException("源码启动器包缺少安装器，请从发布页下载完整安装包。");
-                var destination = AvailableDownloadPath(folder, Path.GetFileNameWithoutExtension(package.Name));
-                var installFolder = Path.Combine(destination, Path.GetRelativePath(extracted, bundle));
-                Directory.Move(extracted, destination);
+                var installFolder = workspace.PublishOneDragonBundle(package, entries[0], token);
                 var action = await ShowScriptPackageDialogAsync("一条龙安装包已解压",
                     $"请运行 {OneDragonInstallation.Installer}。安装完成后，在任务中选择实际安装目录。\n{installFolder}",
                     closeText: "关闭", primaryText: "打开保存目录");
                 if (!await DialogHelper.ToUiThreadAsync(window, correlation)) return;
-                if (action == ContentDialogResult.Primary) VM.OpenDirectory(installFolder);
+                if (action == ContentDialogResult.Primary && CanContinue()) VM.OpenDirectory(installFolder);
                 return;
             }
-            var path = await ChooseScriptEntryAsync(project, entries, extracted);
+            var path = await ChooseScriptEntryAsync(project, entries, workspace.ExtractedDirectoryForPicker);
             if (!await DialogHelper.ToUiThreadAsync(window, correlation)) return;
             if (path is not null && CanContinue() && !token.IsCancellationRequested)
             {
-                if (!File.Exists(path)) throw new IOException($"找不到启动文件：{path}");
-                var destination = AvailableDownloadPath(folder, Path.GetFileNameWithoutExtension(package.Name));
-                var relativeEntry = Path.GetRelativePath(extracted, path);
-                Directory.Move(extracted, destination);
-                SetCatalogScriptPath(task, library, project, Path.Combine(destination, relativeEntry));
+                var entry = workspace.PublishChosenEntry(package, path, token);
+                SetCatalogScriptPath(task, library, project, entry);
             }
         }
         catch (OperationCanceledException error)
@@ -938,7 +979,7 @@ public sealed partial class TasksPage
         catch (Exception ex)
         {
             FailureLog.Write($"script-package.{phase}", ex, correlation);
-            if (ex is ScriptPackageService.UpdateRollbackException) keepDownload = true;
+            if (ex is ScriptPackageService.UpdateRollbackException && workspace is not null) workspace.KeepWorkspace = true;
             var onUi = await DialogHelper.ToUiThreadAsync(window, correlation);
             var message = ex.Message;
             if (ex is ScriptPackageService.UpdateRollbackException)
@@ -946,33 +987,32 @@ public sealed partial class TasksPage
                 if (onUi)
                 {
                     VM.AppendLog($"[脚本] {project.Name} · {message.Replace('\n', ' ')}");
-                    if (_isPageLoaded) await ShowScriptPackageDialogAsync("部分更新文件未能恢复", message);
+                    if (IsCurrentPage(generation)) await ShowScriptPackageDialogAsync("部分更新文件未能恢复", message);
                 }
                 return;
             }
-            if (!token.IsCancellationRequested && download is not null && File.Exists(download))
+            if (!token.IsCancellationRequested && workspace is { HasDownload: true })
             {
                 try
                 {
-                    var target = AvailableDownloadPath(Path.GetDirectoryName(stage)!, Path.GetFileName(download));
-                    File.Move(download, target);
+                    var target = workspace.PreserveFailedDownload();
                     message += $"\n下载包已保存，可手动处理。\n{target}";
                 }
                 catch (Exception saveError)
                 {
-                    keepDownload = true;
+                    workspace.KeepWorkspace = true;
                     FailureLog.Write("script-package.preserve-failed-download", saveError, correlation);
-                    message += $"\n下载包位于 {download}\n{saveError.Message}";
+                    message += $"\n下载包位于 {workspace.DownloadPath}\n{saveError.Message}";
                 }
             }
-            if (onUi && !token.IsCancellationRequested)
+            if (onUi && CanContinue())
                 await OfferScriptDownloadPageAsync(page, update ? $"{installedText}\n{message}".TrimStart() : message);
         }
         finally
         {
-            if (!keepDownload && stage.Length > 0)
+            if (workspace is not null && !workspace.KeepWorkspace)
             {
-                try { await Task.Run(() => Directory.Delete(stage, recursive: true)); }
+                try { await workspace.CleanupAsync(); }
                 catch (DirectoryNotFoundException) {
                     if (FailureLog.HandledRouteTraceEnabled)
                         FailureLog.Write("catch-route.normal.tasks-page-script-cata.transfer-script-asy.6e395f55", handledRoute: true);
@@ -985,9 +1025,12 @@ public sealed partial class TasksPage
                 }
             }
             var onUi = await DialogHelper.ToUiThreadAsync(window, correlation);
-            _scriptTransfer = null;
-            _scriptTransferTask = null;
-            if (onUi && _isPageLoaded) RefreshScriptSummary(EditorTask);
+            if (ReferenceEquals(_scriptTransfer, transfer))
+            {
+                _scriptTransfer = null;
+                _scriptTransferTask = null;
+                if (onUi && _isPageLoaded) RefreshScriptSummary(EditorTask);
+            }
         }
     }
 
@@ -1038,14 +1081,7 @@ public sealed partial class TasksPage
 
         try
         {
-            if (!File.Exists(installerPath)) throw new FileNotFoundException("找不到已下载的安装包，文件可能已移动。");
-            if (!ScriptPackageService.IsWindowsExecutable(installerPath, correlation)) throw new IOException("安装包无法读取或格式无效。");
-            using var process = Process.Start(new ProcessStartInfo(installerPath)
-            {
-                UseShellExecute = true,
-                WorkingDirectory = Path.GetDirectoryName(installerPath)!,
-            }) ?? throw new IOException("Windows 未返回脚本安装程序进程。");
-            FailureLog.Write("script-package.installer-started", correlation: correlation, code: process.Id, level: FailureLog.Level.Info);
+            VM.OpenManualScriptInstaller(installerPath, correlation);
         }
         catch (Exception ex)
         {
@@ -1059,7 +1095,7 @@ public sealed partial class TasksPage
 
     private async Task<(bool Ok, string Message)> DownloadScriptCandidateAsync(ScriptPackageService.Package package,
         string path, UpdateNetworkSettings network, string? expectedSha256, bool viaMirror, CancellationTokenSource transfer,
-        Microsoft.UI.Dispatching.DispatcherQueue dispatcher, string correlation)
+        Microsoft.UI.Dispatching.DispatcherQueue dispatcher, string correlation, long generation)
     {
         ReportScriptTransfer(viaMirror ? "正在通过 Mirror 酱下载…" : $"正在从上游下载 {package.Name}…");
         var progressClock = Stopwatch.StartNew();
@@ -1074,7 +1110,7 @@ public sealed partial class TasksPage
 
             dispatcher.TryEnqueue(() =>
             {
-                if (isDownloading && ReferenceEquals(_scriptTransfer, transfer))
+                if (isDownloading && IsCurrentPage(generation) && ReferenceEquals(_scriptTransfer, transfer))
                     ReportScriptTransfer("正在下载…", Math.Clamp(fraction * 100, _scriptTransferPercent, 100));
             });
         });
@@ -1083,16 +1119,6 @@ public sealed partial class TasksPage
             transfer.Token, correlation, mirrorDelivery: viaMirror);
         isDownloading = false;
         return result;
-    }
-
-    private static string AvailableDownloadPath(string folder, string name)
-    {
-        var target = Path.Combine(folder, name);
-        if (File.Exists(target) || Directory.Exists(target))
-        {
-            target = Path.Combine(folder, $"{Path.GetFileNameWithoutExtension(name)}-{Guid.NewGuid():N}{Path.GetExtension(name)}");
-        }
-        return target;
     }
 
     private void ReportScriptTransfer(string status, double percent = 0)
@@ -1106,10 +1132,11 @@ public sealed partial class TasksPage
         string primaryText = "打开下载页")
     {
         if (!_isPageLoaded || App.MainWindow is not { } window) return;
+        var generation = _loadGeneration;
         var result = await ShowScriptPackageDialogAsync(title, message,
             closeText: "关闭", primaryText: primaryText);
         if (!await DialogHelper.ToUiThreadAsync(window)) return;
-        if (result == ContentDialogResult.Primary) OpenScriptDownloadPage(page);
+        if (result == ContentDialogResult.Primary && IsCurrentPage(generation)) OpenScriptDownloadPage(page);
     }
 
     private void OpenScriptDownloadPage(string page)

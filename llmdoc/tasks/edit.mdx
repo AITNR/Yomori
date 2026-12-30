@@ -1,0 +1,24 @@
+---
+description: 任务管理中的新增、排序、跨通道移动、撤销与运行态编辑限制。
+kind: guide
+code:
+  paths:
+    - winui3/src/Yomori.App/Application/Editing/TaskListEdits.cs
+    - winui3/src/Yomori.App/Application/Editing/TaskMoves.cs
+    - winui3/src/Yomori.App/Models/TaskScopePlanner.cs
+    - winui3/tests/RunnerMemoryChecks/TaskEditingChecks.cs
+---
+
+# 新加的任务为什么显示在最后？
+
+先看 `TaskListEdits.InsertDraft`。它按任务总数给草稿分配新的 `Order`，再用当前通道里仍有效的选中项决定集合插入位置。这两件事并不相同。
+
+例如已有 A、B，选中 A 新增 X，底层集合可以是 **A、X、B**，按 `Order` 展示和执行仍是 **A、B、X**。这是兼容行为，不能用集合下标代替执行序号。修改排序需求时同时检查 `TaskEditingChecks.DraftInsertionAndAccess` 和 `TaskScopePlanner`，不要只改列表显示。
+
+## 跨通道移动与撤销
+
+- `Reorder` 只接受当前通道普通任务的完整排列。多一个副本、缺一项或混入收尾任务，都不能按这份顺序写回。
+- `Move` 核对原通道的归属，再通过 `MoveToScope` 调整。`CaptureRestore` 为失败回滚保留原对象、顺序和通道信息。保存失败后的恢复不是一次新的用户撤销。
+- `TaskMoves.cs` 将编排撤销限制为最近 20 步。回归时检查任务和子任务的位置、跨通道返回后的原通道和原顺序；不要把多画面布局写入这份历史。
+
+运行中修改启用状态，要分别走专用开关和通用配置补丁的准入判断，不能因两者最终都写布尔值就默认许可相同。写盘失败时还要检查[配置回滚](../application/save.mdx)。

@@ -1,0 +1,32 @@
+---
+description: 区分 WGC、FreeRDP 与 GPU 直显，验证回读路径和窗口取帧取消后的采集源清理。
+kind: guide
+code:
+  paths:
+    - winui3/src/Yomori.App/Models/RdpModels.cs
+    - winui3/src/Yomori.App/Services/WindowGpuCapture.cs
+    - winui3/src/Yomori.App/Services/DirectGpuBridge.cs
+    - winui3/src/Yomori.App/Services/DirectFrameSlot.cs
+    - winui3/src/Yomori.App/Services/MstscaxCaptureSession.cs
+    - winui3/agent-rs/src/window_gpu_v2.rs
+    - winui3/tests/AgentWindowChecks/Program.cs
+---
+
+# 如何确认 GPU 直显没有 CPU 回读？
+
+先分清显示模式，再追实际帧经过的纹理和呈现器。帧率、心跳和显卡占用都不能单独证明直显。
+
+| 模式 | 要核实的路径 |
+| --- | --- |
+| `mstsc` / `mstscax` | 系统独立窗口 / 内嵌 ActiveX 窗口，不能凭窗口可见推断是自有纹理呈现。 |
+| `mstscax_capture` | WGC 捕获隐藏的 ActiveX 宿主，拷贝纹理到交换链呈现。 |
+| `embedded` | FreeRDP 的实际协商编码、硬软解码与呈现路径。声称 AVC444 直显前检查解码到呈现是否一直在 GPU 上。 |
+| `direct_gpu` | 副会话 WGC 桌面经 DXGI 共享纹理送到主控。检查实际像素、序号与共享纹理链，不把底层 RDP 帧当作成功。 |
+
+## 窗口取帧不等于桌面呈现
+
+`WindowGpuCapture.OpenAsync` 取得容量后固定目标会话、代理代次、采集代次和显卡身份。`gpu_v2_info` 探测成功后建立 `DirectFrameSlot`。`ReadAsync` 的 PNG 路径会读回编码；`ReadVideoAsync` 把纹理交给编码器。不能用截图有回读来否定直显，也不能反过来保证截图零拷贝。
+
+取消时仍可能收到绑定。建槽失败要对已取得、需关闭的原绑定调用 `CloseSourceAsync`，并在失败路径归还配额。成功转交后，远端关闭与本地 `Dispose` 是两件事；不能用释放本地槽代替远端确认。清理不确定时查[目标隔离](../skydive/ownership.mdx)。
+
+`AgentWindowChecks/Program.cs` 验证迟到绑定和帧校验，不证明物理显卡路径。共享纹理约定见 `winui3/docs/shared-frames.md`。

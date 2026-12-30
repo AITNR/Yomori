@@ -1,0 +1,29 @@
+---
+description: 日历到点、同一时段的去重与认领、多通道计划的漏跑提醒和派发交接。
+kind: architecture
+code:
+  paths:
+    - winui3/src/Yomori.App/Application/Scheduling/CalendarScheduler.cs
+    - winui3/src/Yomori.App/Application/Scheduling/CalendarSchedule.cs
+    - winui3/src/Yomori.App/Application/Scheduling/CalendarDispatch.cs
+    - winui3/src/Yomori.App/Services/CalendarStore.cs
+    - winui3/src/Yomori.App/Services/CalendarCoordinator.cs
+    - winui3/src/Yomori.Core/Domain/Calendar/CalendarRunRules.cs
+---
+
+# 同一时段为什么不会因两次时钟通知重复启动？
+
+到点只产生候选。判断谁能启动，看认领记录；判断是否真的执行，再看[任务批次](../execution/lifecycle.mdx)和代理证据。
+
+1. `CalendarScheduler` 按日期、时段和代次排队。`AdvanceCalendarGeneration` 切换取消源；`DrainAsync` 跳过旧代次或已停用的请求。不要让页面另开定时器直接发任务。
+2. `CalendarDispatch` 在预检后重查请求、停止代次和当前状态。自动路径按在线策略处理，不能借手动连接分支自行扩展到离线目标。
+3. `CalendarSchedule.Claim` 经 `CalendarCoordinator.TryClaimMany` 交给 `CalendarStore.TryClaimMany`，带上预期修订。按实际认领到的队列生成执行计划；返回空集合或认领异常不能继续启动。
+4. `BindCalendarSession` 将批次、会话实例、通道与认领令牌关联。快速结束时不能把旧令牌绑到下一次运行。派发后更新记录失败，先查 `RetryPendingCalendarDispatchConvergence`，重试记录不等于重新派发。
+
+## 漏跑提醒与成功执行是两回事
+
+`CalendarSchedule.FullyRun` 只服务于提醒。当天时段或通道的通配记录可覆盖当天；普通记录则要求每条启用且有启用项的队列都能在该时段找到对应通道。比如 A 已认领、B 未认领，不能因为 A 出现过就认定整个时段已跑。没有有效队列也不凭空认定完成。
+
+自动和手动路径也要分开测：`CalendarCoordinator.TryClaimMany` 传入 `allowHistoricalRepeat: !automatic`，手动允许历史重复并不代表能抢占正在运行的队列。
+
+验证入口：`winui3/tests/CalendarV2Checks/`。分别覆盖跨日、重复到点、配置改版和预检中取消；检查真实派发时还要对齐令牌和会话实例。

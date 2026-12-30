@@ -1,0 +1,31 @@
+---
+description: 远程启动指令的单次写入许可、代理连接代次、ACK 超时和迟到回执。
+kind: architecture
+relations:
+  requires: [execution/lifecycle.mdx]
+code:
+  paths:
+    - winui3/src/Yomori.App/Application/Runs/RemoteDispatch.cs
+    - winui3/src/Yomori.App/Services/RdpChannelSession.cs
+    - winui3/src/Yomori.App/Services/RunHostActions.cs
+    - winui3/src/Yomori.App/Services/AgentSessionGateway.cs
+    - winui3/tests/RunnerMemoryChecks/RunSessionOwnerChecks.cs
+---
+
+# 没收到回执，能再发一次启动命令吗？
+
+**不能。** 接收方可能已经启动脚本，只是回执尚未送达。排障时固定批次、会话实例和命令 ID，分别查是否获准写、传输是否发生、代理是否接收、任务是否结束。
+
+## 为什么换了连接就不能继续写指令
+
+`RunChannelCoreAsync` 经 `RunSessionOwner.AuthorizeRemote` 取得本次许可。`RemoteDispatch.WriteRemoteCommand` 通过 `RdpChannelSession.TryWriteCommand` 在端点锁内再次调用 `TransportStillOwned`。若指定代理代次，只能走 `WriteConditionalCommand`；不能换到另一条连接降级重发。返回值 `Sent` 与 `Written` 分开，传输之后本地准备失败并不能证明没有写出。
+
+| `ConfirmCommandAcceptedAsync` 的观察 | 后续判断 |
+| --- | --- |
+| `Accepted` | 代理已接受，继续看进度，不等于成功结束 |
+| `Rejected` | 明确否定的 ACK，按拒收处理 |
+| `Unknown` | 不支持 ACK、读取异常或等待超时，继续观察，不重发启动 |
+
+支持 ACK 时，初始观察窗口为 1500 毫秒，未取得结果时约每 100 毫秒再查。这个窗口不是脚本执行超时。`RetryStop` 只按既有停止模式补发停止请求，不是启动重试入口。
+
+`ApplyRemoteStatus` 先取得状态变化；只要已经出现真实终态，即使展示回调异常，仍在 `finally` 中触发完成处理。查看 `RunSessionOwnerChecks` 中的 `CheckRemoteDispatchAsync` 和 `CheckRemoteMonitor`，核对撤权、缺少条件写入能力、拒收和迟到状态。

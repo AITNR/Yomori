@@ -2,7 +2,7 @@
 <!-- 一格画面（M6 多画面同屏）：
      每格 = 一块 RdpView + 顶部「通道名 / 状态 / 操作」条 + 无画面时的占位。
      通道页按「单画面 / 多画面」摆 1 格或最多 2×2 格，每格各挂**自己那条通道**的内嵌连接
-     （连接按通道分家见 MainViewModel 的 _embeds 字典）。 -->
+     （连接和画面分别按通道管理）。 -->
 <UserControl
     x:Class="Yomori.Views.RdpSurfaceCell"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"

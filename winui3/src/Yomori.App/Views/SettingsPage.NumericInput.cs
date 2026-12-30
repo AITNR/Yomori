@@ -1,5 +1,4 @@
 using System;
-using System.ComponentModel;
 using System.Globalization;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -21,13 +20,15 @@ public sealed partial class SettingsPage
     {
         _numberFields = new[]
         {
-            new NumberField(ShutdownDelayBox, 0, 86400, () => VM.Config.ShutdownDelaySeconds,
-                value => VM.Config.ShutdownDelaySeconds = value),
-            new NumberField(ConnectTimeoutBox, 15, 600, () => VM.RdpSettings.ConnectTimeoutSeconds,
-                value => VM.RdpSettings.ConnectTimeoutSeconds = value),
-            new NumberField(ExternalLogKeepBox, 1, 365, () => VM.Config.ExternalLogKeepFiles, SaveExternalLogKeep),
-            new NumberField(McpPortBox, 1024, 65535, () => VM.Config.McpPort, SaveMcpPort),
-            new NumberField(WindowVideoFpsBox, 1, 60, () => VM.Config.McpWindowVideoFps, SaveWindowVideoFps),
+            new NumberField(ShutdownDelayBox, 0, 86400, () => VM.CaptureSettingsUiSnapshot().ShutdownDelaySeconds,
+                value => VM.SetShutdownDelaySeconds(value)),
+            new NumberField(ConnectTimeoutBox, Models.RdpConfig.MinConnectTimeout, Models.RdpConfig.MaxConnectTimeout, () => VM.CaptureSettingsUiSnapshot().ConnectTimeoutSeconds,
+                value => VM.SetConnectTimeoutSeconds(value)),
+            new NumberField(ExternalLogKeepBox, 1, 365, () => VM.CaptureSettingsUiSnapshot().ExternalLogKeepFiles,
+                SaveExternalLogKeep),
+            new NumberField(McpPortBox, 1024, 65535, () => VM.CaptureMcpUiSnapshot().Port, SaveMcpPort),
+            new NumberField(WindowVideoFpsBox, 1, 60, () => VM.CaptureMcpUiSnapshot().WindowVideoFps,
+                SaveWindowVideoFps),
         };
         foreach (var field in _numberFields)
         {
@@ -44,24 +45,23 @@ public sealed partial class SettingsPage
         // 点不可聚焦的卡片或空白时也能退出；不拦截按钮点击、拖选和滚动手势。
         AddHandler(TappedEvent, new TappedEventHandler(OnSettingsTapped), true);
         var queue = DispatcherQueue;
-        void OnNumberChanged(object? sender, PropertyChangedEventArgs args)
+        void OnNumberChanged()
         {
-            if (args.PropertyName is "ShutdownDelaySeconds" or "ConnectTimeoutSeconds" or "ExternalLogKeepFiles"
-                or "McpPort" or "McpWindowVideoFps" or null or "")
-                queue.TryEnqueue(SyncNumberFields);
+            var generation = _loadGeneration;
+            queue.TryEnqueue(() =>
+            {
+                if (IsCurrentLoad(generation)) SyncNumberFields();
+            });
         }
         Loaded += (_, _) =>
         {
-            VM.Config.PropertyChanged -= OnNumberChanged;
-            VM.Config.PropertyChanged += OnNumberChanged;
-            VM.RdpSettings.PropertyChanged -= OnNumberChanged;
-            VM.RdpSettings.PropertyChanged += OnNumberChanged;
+            VM.SettingsNumericValuesChanged -= OnNumberChanged;
+            VM.SettingsNumericValuesChanged += OnNumberChanged;
             SyncNumberFields();
         };
         Unloaded += (_, _) =>
         {
-            VM.Config.PropertyChanged -= OnNumberChanged;
-            VM.RdpSettings.PropertyChanged -= OnNumberChanged;
+            VM.SettingsNumericValuesChanged -= OnNumberChanged;
             _editingNumber = null;
         };
     }
@@ -92,9 +92,11 @@ public sealed partial class SettingsPage
         _numberBeforeEdit = field.Read();
         _wheelRemainder = 0;
         // 等首次鼠标定位光标后再全选；不干扰后续单击和局部选择。
+        var generation = _loadGeneration;
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (_editingNumber == field && field.Box.SelectionLength == 0) field.Box.SelectAll();
+            if (IsCurrentLoad(generation) && _editingNumber == field && field.Box.SelectionLength == 0)
+                field.Box.SelectAll();
         });
     }
 
