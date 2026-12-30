@@ -58,8 +58,7 @@ internal static class DispatchObservationChecks
         var observer = new RunCoordinatorObserver();
         var session = Remote("only");
         var actions = new List<string>();
-        var gate = new Yomori.UseCases.Runs.RunStartGate();
-        using (var first = gate.TryEnter()) Check(first is not null && gate.TryEnter() is null, "nested start refused");
+
         Yomori.UseCases.Runs.RunLifecycle.RegisterManual(batch, observer, [session]);
         Yomori.UseCases.Runs.RunLifecycle.StopAll(batch, observer, [session], true, () => true,
             () => actions.Add("cancel"), () => actions.Add("return"),

@@ -225,13 +225,13 @@ public sealed partial class YomoriMcpServer
         }
 
         // Script task identity migration remains stable and duplicate-free.
-        var original = new TaskConfig { ChannelId = "a", McpTaskId = "existing" };
+        var originalIdentity = new TaskConfig { ChannelId = "a", McpTaskId = "existing" };
         var duplicate = new TaskConfig { ChannelId = "b", McpTaskId = "EXISTING" };
         var blank = new TaskConfig { ChannelId = "b", Enabled = false };
-        TaskConfig[] legacyRows = [duplicate, original, blank];
+        TaskConfig[] legacyRows = [duplicate, originalIdentity, blank];
         Check(!ScriptTaskIdentity.Migrate(legacyRows, ["existing"], "b", () => true), "ambiguous grant");
         Check(!ScriptTaskIdentity.Migrate(legacyRows, [], "b", () => false) && blank.McpTaskId is null && duplicate.McpTaskId == "EXISTING", "migration rollback");
-        Check(ScriptTaskIdentity.Migrate(legacyRows, [], "b", () => true) && original.McpTaskId == "existing" &&
+        Check(ScriptTaskIdentity.Migrate(legacyRows, [], "b", () => true) && originalIdentity.McpTaskId == "existing" &&
             legacyRows.All(t => ScriptTaskIdentity.IsToken(t.McpTaskId)) && legacyRows.Select(t => t.McpTaskId).Distinct().Count() == 3, "scoped migration");
         Check(ScriptTaskIdentity.Migrate(legacyRows, [], null, () => throw new Exception("unnecessary save")), "migration replay");
 

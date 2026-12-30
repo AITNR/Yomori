@@ -144,8 +144,8 @@ var tests = new (string Name, Func<Task> Run)[]
         TaskMoveChecks.Run();
         return Task.CompletedTask;
     }),
-    ("Channel removal preserves cancelled queues and rejects stale decisions", ChannelRemovalChecks.Run),
-    ("MCP start resolves detached selections and admits only idle single-channel appends", McpTaskStartChecks.Run),
+    ("Channel removal preserves cancelled queues and rejects stale decisions", () => { ChannelRemovalChecks.Run(); return Task.CompletedTask; }),
+    ("MCP start resolves detached selections and admits only idle single-channel appends", () => { McpTaskStartChecks.Run(); return Task.CompletedTask; }),
     ("One run owner registers before publication and retires only accepted sessions", RunSessionOwnerChecks.Run),
     ("Run feedback isolates archive and bounded display", RunLogFeedbackChecks.Run),
     ("Calendar import commits once and settings expose credential presence only", PageCommandChecks.Run),
@@ -518,7 +518,7 @@ static Task TestCoreAssemblyBoundary()
         typeof(TaskToggleFailureReason).Assembly == core,
         "The runner must not compile its own copy of the dispatch state or edit results.");
     Assert(typeof(RunBatch).Assembly != core && typeof(RunCoordinator).Assembly != core &&
-        typeof(RunCoordinatorObserver).Assembly != core && typeof(TaskToggleChange).Assembly != core &&
+        typeof(RunCoordinatorObserver).Assembly != core && typeof(CalendarEntryRules).Assembly != core &&
         typeof(ConfigSaveCoordinator).Assembly != core && typeof(TaskEditHistory).Assembly != core,
         "Live sessions, mutable tasks and persistence belong to the host.");
     return Task.CompletedTask;
