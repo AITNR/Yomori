@@ -101,6 +101,7 @@
   ],
   "catches": [
     {"hash": "8e378371ab4c88171833", "file": "winui3/src/Yomori.App/Application/Editing/ApplyTaskToggles.cs", "member": "RestoreItem", "group": "G79", "count": 1},
+    {"hash": "779736582b21ecf5031a", "file": "winui3/src/Yomori.App/Application/Skydive/SkyDelegation.cs", "member": "TargetsAsync", "group": "G02", "count": 1},
     {"hash": "85afafa58a0d307f4210", "file": "winui3/src/Yomori.App/Helpers/HomeBannerPicker.cs", "member": "ReadCatalog", "group": "G01", "count": 1},
     {"hash": "ea5419a2cdaaa868d6d4", "file": "winui3/src/Yomori.App/Helpers/HomeBannerPicker.cs", "member": "ReadCatalog", "group": "G01", "count": 1},
     {"hash": "94a3cbec502a94868f8b", "file": "winui3/src/Yomori.App/Helpers/RelayCommand.cs", "member": "Execute", "group": "G10", "count": 1},
