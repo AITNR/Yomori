@@ -74,13 +74,13 @@ public sealed partial class YomoriMcpServer
         }
     }
 
-    private async Task<object> StartFrameAsync(CancellationToken lifetime, string id, string? exe, string scope, string format, bool control, long? pinned, WindowFrameOpen? request = null, bool excludeCursor = false)
+    private async Task<object> StartFrameAsync(CancellationToken lifetime, string id, string? exe, string scope, string format, bool control, long? pinned, WindowFrameOpen? request = null, bool excludeCursor = false, string? reference = null)
     {
         var (channel, server) = await ResolveExactChannelAsync(id).ConfigureAwait(false);
         if (channel == null || server == null) return Err("需要确切且已连接的直连通道");
         var bridge = request?.Access != null ? null : await FrameBridgeAsync(channel.Id, server, independent: true).ConfigureAwait(false);
         if (bridge == null && request?.Access == null) return Err("直连通道未就绪");
-        var opened = await OpenFrameAsync(lifetime, channel.Id, server, bridge, exe, format, control, pinned: pinned, request: request, excludeCursor: excludeCursor).ConfigureAwait(false);
+        var opened = await OpenFrameAsync(lifetime, channel.Id, server, bridge, exe, format, control, pinned: pinned, request: request, excludeCursor: excludeCursor, reference: reference).ConfigureAwait(false);
         lock (_lifecycleGate)
         {
             if (opened.Invalid || !_frames.TryAdd(opened.Id, opened))
@@ -202,7 +202,7 @@ public sealed partial class YomoriMcpServer
     }
 
     private async Task<FrameStream> OpenFrameAsync(CancellationToken lifetime, string id, AgentSessionServer server, DirectGpuBridge? bridge,
-        string? exe, string format, bool control, int[]? crop = null, long? pinned = null, WindowFrameOpen? request = null, bool excludeCursor = false)
+        string? exe, string format, bool control, int[]? crop = null, long? pinned = null, WindowFrameOpen? request = null, bool excludeCursor = false, string? reference = null)
     {
         if (!SkyListenerCurrent(lifetime)) throw new InvalidOperationException("MCP 已关闭");
         if (!await _frameLimit.WaitAsync(TimeSpan.FromSeconds(2), lifetime).ConfigureAwait(false))
@@ -232,12 +232,13 @@ public sealed partial class YomoriMcpServer
                 if (exe == null) probe = (metadata, origin.Generation, origin.Epoch, adapter);
                 else
                 {
-                    request = new WindowFrameOpen(id, exe, adapter, control ? "control" : "observe", Format: format);
+                    request = new WindowFrameOpen(id, exe, adapter, control ? "control" : "observe", reference, Format: format);
                     probe = await ProbeFrameAsync(server, bridge, exe, adapter, lifetime, request, origin: origin).ConfigureAwait(false);
                 }
             }
             else
             {
+                if (reference != null) throw new InvalidOperationException("WINDOW_V2_UNAVAILABLE");
                 if (bridge != null && !pinned.HasValue && request?.Access == null)
                 {
                     if (!bridge.IsGpuActive || bridge.PreferredAdapterLuid == 0)
@@ -578,6 +579,13 @@ public sealed partial class YomoriMcpServer
                 if (ecProp.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return Err("exclude_cursor 需为布尔值");
                 excludeCursor = ecProp.GetBoolean();
             }
+            var reference = Text("window_ref");
+            if (args.TryGetProperty("window_ref", out _) && (reference == null || !WindowActivation.Token(reference) ||
+                string.IsNullOrWhiteSpace(Text("process_exe")) || args.TryGetProperty("scope", out _) && Text("scope") != "window"))
+                return Err("WINDOW_REF_INVALID");
+            if (args.TryGetProperty("access", out _) && Text("access") is not ("control" or "observe") ||
+                args.TryGetProperty("for_input", out var requested) && (requested.ValueKind is not (JsonValueKind.True or JsonValueKind.False) ||
+                    Text("access") != null && (Text("access") == "control") != requested.GetBoolean())) return Err("WINDOW_ARGUMENTS_INVALID");
             if (args.TryGetProperty("adapter_luid", out _))
             {
                 var openObj = new Dictionary<string, object?>();
@@ -598,7 +606,7 @@ public sealed partial class YomoriMcpServer
                 || Text("access") == "control";
             if (string.IsNullOrWhiteSpace(id) || format is not ("d3d11" or "bgra8") || scope is not ("window" or "channel") ||
                 (scope == "window" ? string.IsNullOrWhiteSpace(exe) : exe != null || control)) return Err("订阅范围或格式无效");
-            return await StartFrameAsync(lifetime, id, exe, scope, format, control, null, excludeCursor: excludeCursor).ConfigureAwait(false);
+            return await StartFrameAsync(lifetime, id, exe, scope, format, control, null, excludeCursor: excludeCursor, reference: reference).ConfigureAwait(false);
         }
         var streamId = Text("stream") ?? "";
         if (!_frames.TryGetValue(streamId, out var s))

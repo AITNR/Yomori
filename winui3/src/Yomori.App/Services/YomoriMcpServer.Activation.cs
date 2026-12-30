@@ -14,7 +14,9 @@ public sealed partial class YomoriMcpServer
 
         var channelQuery = McpConfiguration.Text(args, "channel") ?? McpConfiguration.Text(args, "channel_id");
         var exe = (McpConfiguration.Text(args, "process_exe") ?? "").Trim();
-        var windowRef = (McpConfiguration.Text(args, "window_ref") ?? "").Trim();
+        var windowRef = McpConfiguration.Text(args, "window_ref") ?? "";
+        if (args.TryGetProperty("window_ref", out var supplied) && (supplied.ValueKind != JsonValueKind.String ||
+            supplied.GetString() != windowRef || !WindowActivation.Token(windowRef))) return Err("WINDOW_REF_INVALID");
 
         if (exe.Length > 0 && (exe.Length is < 5 or > 255 || !exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
             exe.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0))
@@ -44,6 +46,8 @@ public sealed partial class YomoriMcpServer
                     partial = info.TryGetProperty("partial", out var p) && p.ValueKind == JsonValueKind.True,
                 });
             }
+            if (args.TryGetProperty("window_ref", out _))
+                return Err(string.IsNullOrEmpty(inspect.Error) ? "WINDOW_REF_INVALID" : inspect.Error);
             if (exe.Length > 0 && server.CurrentGeneration is string listGen && server.CaptureEpoch(listGen) is int listEpoch)
             {
                 var session = RdpSessionService.FindSession(ch.User);

@@ -633,6 +633,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                     "window_input_capabilities" if call.text == "sky-sample-v1" => desktop::reply_data(call.id, "sky-sample-v1".into()),
                     "window_input_capabilities" if call.text == "sky-frame-v1" => desktop::reply_data(call.id, "sky-frame-v1".into()),
                     "window_input_capabilities" if call.text == "unified_input_v1" => desktop::reply_data(call.id, "unified_input_v1".into()),
+                    "window_input_capabilities" if call.text == "mcp-receipt-v1" => desktop::reply_data(call.id, "mcp-receipt-v1".into()),
                     "input_batch_v1" => {
                         let mut state=owner.window_input.lock().unwrap();
                         let eligible=state.zero_candidate(&call.key,call.delta);
@@ -651,7 +652,21 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                                     let code=if eligible {state.rejected_before_job(&call.key,call.delta,&e)} else {None};
                                     if eligible { report_shell(1, code.unwrap_or(10)); }
                                     owner.log.trace("agent_input_reject",&call.id,2,code.unwrap_or(10),request_started.elapsed().as_millis() as u64);
-                                    if let Some(reason)=code {
+                                    if call.button == "mcp-receipt-v1" && !eligible && call.delta > 0 {
+                                        // No Job exists yet: this is the only ordinary zero-dispatch proof.
+                                        let reason = match e.as_str() {
+                                            "INPUT_REF_EXPIRED" | "WINDOW_REF_INVALID" => "reference_expired",
+                                            "WINDOW_LIFETIME_CHANGED" | "WINDOW_IDENTITY_CHANGED" | "WINDOW_CHANGED_OR_UNAVAILABLE" => "window_changed",
+                                            "INPUT_FOCUS" | "WINDOW_FOCUS_CHANGED" | "WINDOW_NOT_FOREGROUND" | "INPUT_FOREGROUND" => "foreground",
+                                            "INPUT_BUSY" => "busy",
+                                            "INPUT_RETIRED" => "retired",
+                                            "INPUT_POLICY" | "INPUT_KEYS" | "INPUT_POSITION" | "INPUT_CURSOR" | "INPUT_RELEASE_REQUIRED" |
+                                            "INPUT_DURATION" | "INPUT_DUPLICATE_DOWN" | "INPUT_RELATIVE" | "INPUT_WHEEL" | "INPUT_SHAPE" |
+                                            "INPUT_PATH" | "INPUT_MODE" | "INPUT_SCHEMA_CHANGED" => e.as_str(),
+                                            _ => "target_validation",
+                                        };
+                                        desktop::reply_data(call.id,format!("mcp_zero_v1:{}:{}",call.delta,reason))
+                                    } else if let Some(reason)=code {
                                         state.remember_zero(&call.key,call.delta,reason);
                                         desktop::reply_data(call.id,format!("sky_zero_v1:{}:{}",call.delta,reason))
                                     } else {

@@ -21,6 +21,7 @@ foreach ($filter in @(
     'window_capture::video::foreground::tests', 'window_capture::activation::tests',
     'window_capture::selection::foreground_round_trip_invalidates_queued_pixels',
     'window_capture::selection::destruction_retires_even_reused_handles',
+    'window_capture::selection::activation_preserves_only_live_selectors_without_renewal',
     'window_input::tests::foreground_retires_fences_but_stop_and_disconnect_also_revoke_video',
     'desktop::tests::releasing_input_reports_failure_and_still_attempts_every_release',
     'window_capture::gpu::pending_frame_keeps_source_until_confirmation_deadline',

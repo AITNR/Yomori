@@ -34,7 +34,7 @@ public sealed partial class YomoriMcpServer : IDisposable
     {
         Tool("yomori_status", "查询全局与通道状态",
             "查看日常任务队列进度、各远程通道连接/会话代理状态、运行能力以及最新运行日志；传 diagnosticId 可查单条脚本诊断。",
-            """{"type":"object","properties":{"channel":{"type":"string","description":"可选按通道名、用户名或 ID 筛选"},"log_lines":{"type":"integer","minimum":0,"maximum":100,"description":"返回最近日志行数，默认 15"},"diagnosticId":{"type":"string","maxLength":64,"description":"可选 12 位脚本诊断编号"},"view":{"enum":["full","summary"],"description":"默认 full；summary 只读摘要"},"limit":{"type":"integer","minimum":1,"maximum":50,"description":"summary 每页条数，默认 10"},"cursor":{"type":"string","minLength":1,"maxLength":96,"description":"仅传上页返回的 nextCursor"}},"additionalProperties":false}""",
+            """{"type":"object","properties":{"channel":{"type":"string","description":"通道名或 ID；查输入回执时必须是原 ID"},"log_lines":{"type":"integer","minimum":0,"maximum":100},"diagnosticId":{"type":"string","maxLength":64},"view":{"enum":["full","summary","capabilities","input_request"]},"request_id":{"type":"string","pattern":"^[0-9a-f]{32}$","description":"只读查询，需原 X-Yomori-Input-Client"},"limit":{"type":"integer","minimum":1,"maximum":50},"cursor":{"type":"string","minLength":1,"maxLength":96}},"additionalProperties":false}""",
             readOnly: true, destructive: false, idempotent: true),
         Tool("yomori_connect", "连接或断开远程通道",
             "发起或断开指定通道的远程桌面会话，连接后自动等待会话代理就绪。",
@@ -404,6 +404,12 @@ public sealed partial class YomoriMcpServer : IDisposable
             return await WindowToolAsync(hasArgs ? a : EmptyObject, acceptedBy).ConfigureAwait(false);
 
         var args = hasArgs ? a.Deserialize<ToolArgs>(JsonRead) ?? new ToolArgs() : new ToolArgs();
+        if (tool == "yomori_status" && args.View == "input_request")
+            return await InputStatusAsync(args, http, acceptedBy).ConfigureAwait(false);
+        if (tool == "yomori_status" && args.View == "capabilities")
+            return Ok(new { input_protocol = "commands", input_request = true, input_client_header = "X-Yomori-Input-Client",
+                window_identity_min_agent = "3.2.28", input_evidence_min_agent = "3.2.28", window_ref_ttl_ms = 30000 });
+        if (args.RequestId != null) return Err("INPUT_QUERY_INVALID");
         return tool switch
         {
             "yomori_status" => await StatusAsync(args).ConfigureAwait(false),
@@ -812,6 +818,7 @@ public sealed partial class YomoriMcpServer : IDisposable
         [JsonPropertyName("stop_script_only")] public bool? StopScriptOnly { get; init; }
         [JsonPropertyName("exclude_cursor")] public bool? ExcludeCursor { get; init; }
         [JsonPropertyName("view")] public string? View { get; init; }
+        [JsonPropertyName("request_id")] public string? RequestId { get; init; }
         [JsonPropertyName("limit")] public int? Limit { get; init; }
         [JsonPropertyName("cursor")] public string? Cursor { get; init; }
         [JsonPropertyName("log_lines")] public int? LogLines { get; init; }

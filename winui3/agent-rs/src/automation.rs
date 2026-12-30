@@ -506,6 +506,8 @@ pub(super) struct Owner {
     id: String,
     scope: String,
     reference: String,
+    mcp_receipt: bool,
+    reference_deadline: Option<Instant>,
     expires: Instant,
     cut: bool,
     last_step: Instant,
@@ -624,6 +626,8 @@ impl InputState {
             id: key.to_owned(),
             scope: button.to_owned(),
             reference: text.to_owned(),
+            mcp_receipt: false,
+            reference_deadline: None,
             expires: Instant::now() + LEASE_TERM,
             cut: false,
             last_step: Instant::now(),
@@ -771,6 +775,7 @@ impl InputState {
             .filter(|o| o.id == c.key && !o.running && o.serial.checked_add(1) == Some(c.delta))
             .ok_or("INPUT_RETIRED")?;
         o.serial = c.delta;
+        o.mcp_receipt = !o.sky() && c.button == "mcp-receipt-v1";
         o.cut = false;
         o.last_step = Instant::now();
         o.refused_read=None;
@@ -794,6 +799,7 @@ impl InputState {
         }
         let scene = if o.monitor() {Some(frames.desk_scene(&o.reference,&c.button,None)?)} else {None};
         let target = if let Some(s)=&scene {s.target().clone()} else {frames.automation_target(source, &o.reference, &c.button)?};
+        if source == "window" { o.reference_deadline = Some(frames.input_reference_deadline(&o.reference)?); }
         if o.target.as_ref().is_some_and(|t| t != &target) && (!o.held.0.is_empty() || !o.desktop())
         {
             return Err("INPUT_TARGET".into());
@@ -1025,6 +1031,9 @@ impl Job {
                         o.last_step = Instant::now();
                         if (o.cut || o.switched()) && !matches!(e,Event::Up(_)) {return Err("INPUT_INTERRUPTED".into());}
                         if let Some(until) = wait {
+                            if o.reference_deadline.is_some_and(|at| Instant::now() >= at) {
+                                return Err("INPUT_REF_EXPIRED".into());
+                            }
                             if o.local() && !o.held.0.is_empty() {
                                 if let Some(s) = self.screen.as_ref() {
                                     if s.generation_current().is_err() {
@@ -1101,6 +1110,9 @@ impl Job {
                                 }
                             }
                         }
+                        if !matches!(e, Event::Up(_)) && o.reference_deadline.is_some_and(|at| Instant::now() >= at) {
+                            return Err("INPUT_REF_EXPIRED".into());
+                        }
                         if cancel() || o.expired(Instant::now()) {
                             return Err("INPUT_INTERRUPTED".into());
                         }
@@ -1156,7 +1168,8 @@ impl Job {
                         _ => i64::from(failure_code(&error)),
                     });
                 }
-                let code=if self.budget==Duration::MAX && attempted && !in_api { 7 } else { failure_code(&error) };
+                let code=if (self.budget==Duration::MAX || !self.sky) && attempted && !in_api { 7 }
+                    else if !self.sky && error == "INPUT_REF_EXPIRED" { 8 } else { failure_code(&error) };
                 failure = Some((code, attempted));
                 statuses.push("interrupted");
             } else {
@@ -1185,7 +1198,7 @@ impl Job {
         let floor = ticks()?;
         crate::gpu_direct_capture::notify_input_activity();
         let mut report = json!({"serial":self.serial,"statuses":statuses,"dispatched":sent,"held":o.held.0.len(),"ticks":floor,"first_us":first,"elapsed_us":started.elapsed().as_micros() as u64});
-        if o.detailed() {
+        if o.detailed() || o.mcp_receipt {
             let (reason, attempted) = failure.unwrap_or((0, false));
             report["reason"] = json!(reason);
             report["attempted"] = json!(attempted);

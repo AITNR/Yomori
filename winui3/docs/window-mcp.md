@@ -1,5 +1,20 @@
 # 本机 MCP：自适应显存截图、显存帧流与键鼠控制
 
+## 窗口与输入回执（配套代理 3.2.28 起）
+
+用 `yomori_status {"view":"capabilities"}` 检查能力。列窗的 `window_id` 和 `window_generation` 用于同一连接内核对匿名身份，不是操作凭据。`window_ref` 是短期引用，`expires_in_ms` 为剩余时间，最长 30 秒；重复枚举可能返回同一引用或新引用。激活同一窗口不续期。窗口销毁、重建、DPI 变化、停止或换代后重新核对；不能按进程名或坐标替代原引用。过期中止后续输入，仍释放已按下的键。显式 `window_ref` 即使省略 `adapter_luid` 也要核验；`access` 与 `for_input` 不得冲突。
+
+需要事后查询时，在输入和查询中发送同一保密的 `X-Yomori-Input-Client`（随机非零 UUID，32 位小写十六进制）。每次新操作使用独立的 `request_id`。例如向已授权的前台窗口发 Esc：
+
+```json
+{"channel_id":"example","request_id":"0123456789abcdef0123456789abcdef","target":{"scope":"window","window_ref":"<原引用>"},"commands":[{"type":"press","keys":["esc"],"ms":100}]}
+```
+
+只读查询 `yomori_status {"view":"input_request","channel":"example","request_id":"0123456789abcdef0123456789abcdef"}`。已完成返回原工具结果（包括 `isError`）；处理中为 `pending`。未命中、监听器更换、调用方不符或代次变化为 `unknown`，不是未派发证明。账本仅在当前主控实例内有效，满额拒绝新请求。不要以重发代替查询。
+
+失败保留 `content` 错误码，检查 `structuredContent`，例如 `{"success":false,"error":"INPUT_TARGET","reason":"reference_expired","stage":"target_validation","delivery":"not_dispatched","dispatched":0,"held":0,"released":true,"release_verified":true,"retry_safe":false}`（节选）。`delivery` 还可能为 `partial`、`dispatched`、`unknown` 或纯等待的 `no_input`。`released` 仅说明本次输入释放，不证明窗口发生预期变化，不保证没有其他控制方。无法核验时计数或释放字段可为 null；不自动重放。旧代理保留基础输入，不能提供新证据时按未知处理。更新主控和代理后重新连接。
+
+
 在「设置 → 开发者」开启「本机 AI 接入（MCP）」后，本机 MCP 服务对外提供 **10 个精简核心工具**：
 
 `yomori_status`、`yomori_connect`、`yomori_screenshot`、`yomori_frames`、`yomori_input`、`yomori_window`、`yomori_tasks`、`yomori_stop`、`yomori_scripts`、`yomori_config`。

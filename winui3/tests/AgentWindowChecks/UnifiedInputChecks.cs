@@ -238,6 +238,10 @@ internal static class UnifiedInputChecks
             () => Task.FromResult<object>(Interlocked.Increment(ref calls)), e => e);
         Require((int)await Send("a", generation, ct) == 1 && (int)await Send("a", generation, ct) == 1);
         Require(await Send("b", generation, ct) is string && await Send("a", "other", ct) is string && calls == 1);
+        Require(ledger.Lookup(batch!.Request, batch.Channel, "a", ct, generation, epoch) is { IsCompletedSuccessfully: true });
+        Require(ledger.Lookup(batch.Request, batch.Channel, "b", ct, generation, epoch) == null);
+        Require(ledger.Lookup(batch.Request, "wrong", "a", ct, generation, epoch) == null);
+        Require(ledger.Lookup(batch.Request, batch.Channel, "a", ct, generation, epoch + 1) == null && calls == 1);
         using var replaced = new CancellationTokenSource();
         Require(await Send("a", generation, replaced.Token) is string && calls == 1);
         var pointer = Parse(Args("""
@@ -272,6 +276,29 @@ internal static class UnifiedInputChecks
         agent.Reply(agent.Expect("input_idle_v1"), true, "busy"); Require(!await idle);
         var verified = UnifiedInputSession.VerifyIdleAsync(server, generation, epoch);
         agent.Reply(agent.Expect("input_idle_v1"), true, "idle"); Require(await verified);
+        var receipt = new McpReplyFrame { Id = "receipt", Ok = true, CapturedAtMs = 1234, Data = "mcp_zero_v1:1:reference_expired" };
+        Require(UnifiedInputSession.McpRejection(receipt, "receipt", 1) == "reference_expired");
+        Require(UnifiedInputSession.McpRejection(receipt, "other", 1) == null);
+        Require(UnifiedInputSession.McpRejection(receipt, "receipt", 2) == null);
+        receipt.FrameSeq = 1;
+        Require(UnifiedInputSession.McpRejection(receipt, "receipt", 1) == null);
+        var evidence = new UnifiedInputSession(server, generation, epoch, "window", new string('c', 32), ct) { Evidence = true };
+        var negotiation = evidence.OpenAsync();
+        var evidenceProbe = agent.Expect("window_input_capabilities");
+        Require(evidenceProbe.Text == UnifiedInputSession.McpEvidence);
+        agent.Reply(evidenceProbe, true, evidenceProbe.Text);
+        var evidenceOpen = agent.Expect("input_open_v1");
+        Require(evidenceOpen.Text == new string('c', 32));
+        agent.Reply(evidenceOpen, true, UnifiedInputSession.Capability);
+        Require(await negotiation);
+        var refused = evidence.ExecuteAsync(batch.Commands, batch.Count, progress: new AgentWriteProgress(static () => { }));
+        var evidenceBatch = agent.Expect("input_batch_v1");
+        Require(evidenceBatch.Key == evidenceOpen.Key && evidenceBatch.Button == UnifiedInputSession.McpEvidence);
+        agent.Reply(evidenceBatch, true, "mcp_zero_v1:1:reference_expired");
+        Require((await refused).Error == "INPUT_TARGET" && evidence.Rejection == "reference_expired");
+        var evidenceEnd = evidence.EndAsync();
+        agent.Reply(agent.Expect("input_end_v1"), true, "released");
+        Require(await evidenceEnd);
         Console.WriteLine("PASS unified input: canonical array, duplicate fences, ordered TCP batch and release");
         await DispatchOrderAsync(server, agent, generation, epoch, ct);
     }

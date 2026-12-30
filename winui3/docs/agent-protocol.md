@@ -1,5 +1,11 @@
 # Yomori 主控端与会话代理通讯协议 v1
 
+## 窗口身份与普通输入证据（代理 3.2.28）
+
+- `window_v2_action` 的内部 `button=verify_foreground_v1` 只核验指定引用，返回 `current` 或 `switch`。仅后者允许进入原激活事务，派发前仍核验同一目标。成功切前台只保留同一窗口生命周期内尚未到期的引用，不复制旧控制权、帧绑定或输入栅栏。断线、停止、销毁、授权失效仍清退引用。
+- 普通输入协商 `window_input_capabilities(text=mcp-receipt-v1)`，应答精确匹配后沿用 `input_open_v1`，在 `input_batch_v1.button` 标记同一能力。只允许未创建作业的预检拒绝返回 `mcp_zero_v1:<serial>:<枚举原因>`。主控核对调用 ID、批次、写出、代次和负载，不认识的原因或不确定交付均不能证明未派发。旧版不发标记。
+- 执行报告增加 `reason` 和 `attempted`（中断项是否尝试有副作用的 API）；7 表示在已成功的调用之间中断，8 表示尚未尝试当前项时引用到期。`dispatched` 是完整成功项累计动作数，不是失败项中已执行的系统调用次数。释放由 `input_end_v1` 或同代次 `input_idle_v1` 另证，不能由停止请求推导。
+
 ## 连续只读窗口视频（代理 3.2.25）
 
 仅用于连续模式及其关闭清理，沿用 `mcp_call` / `mcp_reply` 的 ID 关联和本机 `window_pipe_v1`，不改变旧操作。以下操作均须指定 `processExe`，不接受 `windowInput`、`afterInputSequence`、诊断或输入租约。开流探测失败不自动降级。
