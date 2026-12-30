@@ -146,7 +146,7 @@ internal sealed class RelativeMouseController : IDisposable
 
         var channel = vm.Config.Rdp.Channels.FirstOrDefault(c => c != null && string.Equals(c.Id, channelId, StringComparison.OrdinalIgnoreCase));
         if (channel == null) return false;
-        var sharing = CodexObservationGuard.BeginRelative(ViewModels.MainViewModel.SharingTarget(
+        var sharing = CodexObservationGuard.BeginRelative(ChannelControlTarget.Resolve(
             channelId, channel.User, Models.RdpTargets.IsLocal(channel.Host), server));
         if (sharing.Blocked)
         {

@@ -30,6 +30,8 @@ public sealed partial class AgentSessionServer : IDisposable
     private readonly string _slug;
     private readonly string _keyPath;
     private readonly string? _channelId;
+    private readonly string? _rawArchiveRoot;
+    private readonly string? _rawArchiveTag;
     private readonly Action<string> _log;
     private readonly Channel<StatusFrame> _statuses = Channel.CreateUnbounded<StatusFrame>();
     private readonly Channel<LogFrame> _logs = Channel.CreateUnbounded<LogFrame>();
@@ -46,13 +48,16 @@ public sealed partial class AgentSessionServer : IDisposable
     private long? _cooldownStarted;
     private bool _disposed;
 
-    public AgentSessionServer(int port, string slug, string keyPath, Action<string> log, string? channelId = null)
+    public AgentSessionServer(int port, string slug, string keyPath, Action<string> log, string? channelId = null,
+        string? rawArchiveRoot = null, string? rawArchiveTag = null)
     {
         _port = port;
         _boundPort = port;
         _slug = slug;
         _keyPath = keyPath;
         _channelId = channelId;
+        _rawArchiveRoot = rawArchiveRoot;
+        _rawArchiveTag = rawArchiveTag;
         _log = log;
     }
 
@@ -325,7 +330,22 @@ public sealed partial class AgentSessionServer : IDisposable
                         case StatusFrame status:
                             status.SourceGeneration = session.Generation;
                             session.LastStatus = status;
+                            if (!string.IsNullOrEmpty(status.TerminalOutcome) &&
+                                session.RawArchive is { } statusArchive && statusArchive.Command == status.Id &&
+                                statusArchive.Generation == session.Generation)
+                                statusArchive.RequestCloseAfterGrace();
                             routed = _statuses.Writer.TryWrite(status);
+                            break;
+                        case RawLogFrame raw:
+                            // No route into ordinary logs, model projection or screenshot logic.
+                            if (session.RawArchive is { } archive && archive.Command == raw.Id && session.RawLogV1)
+                            {
+                                if (raw.Kind == "command_end" && raw.Tail == 0 && raw.Seq == 0 && raw.File == 0 &&
+                                    raw.Offset == 0 && raw.Name == "" && raw.Data == "")
+                                    archive.Close(raw.Complete ? "capture_ended" : "capture_delivery_partial");
+                                else archive.Offer(new RawLogArchive.Block(raw.Tail, raw.Seq, raw.Kind, raw.File,
+                                    raw.Offset, raw.Name, raw.Data, raw.Complete));
+                            }
                             break;
                         case LogFrame log:
                             if (log.CaptureTail != 0) log.CaptureConnectionGeneration = session.Generation;
@@ -347,6 +367,9 @@ public sealed partial class AgentSessionServer : IDisposable
                             break;
                         case AckFrame ack:
                             session.LastAck = ack;
+                            if (!ack.Ok && session.RawArchive is { } rejectedArchive &&
+                                rejectedArchive.Command == ack.Id && rejectedArchive.Generation == session.Generation)
+                                rejectedArchive.Close("command_rejected");
                             break;
                     }
                 }
@@ -365,7 +388,7 @@ public sealed partial class AgentSessionServer : IDisposable
 
             switch (frame)
             {
-                case StatusFrame or LogFrame or StatsFrame or ShotFrame or TaskStallReplyFrame:
+                case StatusFrame or LogFrame or RawLogFrame or StatsFrame or ShotFrame or TaskStallReplyFrame:
                     break;
                 case McpReplyFrame mcpReply:
                     if (!replied) FailureLog.Write("agent-server.request-reply-unmatched", correlation: mcpReply.Id,
@@ -473,15 +496,55 @@ public sealed partial class AgentSessionServer : IDisposable
             Trace("master_blocked", command.Id, 0, 2, Elapsed(started));
             return false;
         }
+        // Archive setup is advisory only. The negotiated feature never gates command delivery.
+        command.RawLogV1 = false;
+        RawLogArchivePump? commandArchive = null;
+        if (_rawArchiveRoot is not null && _rawArchiveTag is not null && command.Tasks.Exists(task => task.ExternalLogActive))
+        {
+            lock (_gate)
+            {
+                if (ReferenceEquals(_session, session) && !session.IsRetired &&
+                    session.RawArchive?.Command != command.Id)
+                {
+                    session.RawArchive?.Close("command_replaced");
+                    try
+                    {
+                        session.RawArchive = new(_rawArchiveRoot, _rawArchiveTag, command.Id, session.Generation, session.RawLogV1);
+                        command.RawLogV1 = session.RawLogV1;
+                    }
+                    catch (Exception)
+                    {
+                        session.RawArchive = null;
+                        FailureLog.Write("raw-log-archive.start-failed", correlation: command.Id, localOnly: true);
+                    }
+                }
+                else if (session.RawArchive?.Command == command.Id)
+                    command.RawLogV1 = session.RawLogV1;
+                if (session.RawArchive is { } selected && selected.Command == command.Id &&
+                    selected.Generation == session.Generation)
+                    commandArchive = selected;
+            }
+        }
         try { session.Send(command); }
         catch (Exception ex)
         {
+            commandArchive?.Close("command_send_failed");
             Trace("master_write_failed", command.Id, 0, ex.HResult, Elapsed(started));
             FailureLog.Write("agent-server.send-command", ex, command.Id);
             throw;
         }
         Trace("master_sent", command.Id, 0, session.Pid, Elapsed(started));
         return true;
+    }
+
+    internal void EndRawLogArchive(string commandId)
+    {
+        lock (_gate)
+        {
+            if (_session is { } session && session.RawArchive is { } archive &&
+                archive.Command == commandId && archive.Generation == session.Generation)
+                archive.RequestCloseAfterGrace();
+        }
     }
 
     private static long Elapsed(long started) => (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
@@ -501,6 +564,7 @@ public sealed partial class AgentSessionServer : IDisposable
 
     private void CompleteRequests(AgentSession session)
     {
+        session.RawArchive?.Close("connection_ended");
         foreach (var pending in session.StallReplies.Values) pending.Reply.TrySetResult("unknown");
         foreach (var (id, _) in session.PendingMcp)
         {
@@ -766,6 +830,16 @@ public sealed partial class AgentSessionServer : IDisposable
         }
     }
 
+    internal bool TryRevokeCaptures(string generation, int epoch)
+    {
+        lock (_gate)
+        {
+            if (CaptureEpoch(generation) != epoch) return false;
+            RevokeCaptures();
+            return true;
+        }
+    }
+
     // Only initiate the JSONL delimiter under the generation gate; never await I/O here.
     internal ValueTask CommitObservation(string generation, int epoch, Func<ValueTask> beginWrite)
     {
@@ -872,7 +946,8 @@ public sealed partial class AgentSessionServer : IDisposable
                     reply = await CallMcpAsync(session, call, TimeSpan.FromSeconds(6), CancellationToken.None,
                         () => !cancellation.IsCancellationRequested && Valid(), releaseLateProbe: call.Op == "gpu_video_info").ConfigureAwait(false);
                     if (reply.DeliveryUncertain) throw new CaptureUnconfirmedException();
-                    if (call.Op == "gpu_video_info" && reply.Ok)
+                    if (reply.Ok && (call.Op == "gpu_video_info" ||
+                        (call.Op == "gpu_v2_info" && call.Button != "observe" && validateReply != null)))
                     {
                         // Each successful probe owns one reservation. Hand off only its
                         // binding for cleanup, even if cancellation won the race.
@@ -917,6 +992,15 @@ public sealed partial class AgentSessionServer : IDisposable
                     reply.Data != FormattableString.Invariant($"sky_unwritten_v1:{call.Delta}"))
                     throw Reject("agent-server.sky-unwritten-invalid", "未写入回执不匹配");
                 session.V2Binding = null;
+                return (reply, session.Generation, epoch);
+            }
+            if (reply.Data == "sky_poll_unwritten_v1")
+            {
+                if (!skyRead || !adaptive || call.EndX != 1 || call.Y != 1 || call.Delta != 0 || !reply.Ok ||
+                    reply.Error.Length != 0 || reply.DeliveryUncertain || reply.Id != call.Id || reply.WindowBinding != null ||
+                    reply.FrameSeq != 0 || reply.Width != 0 || reply.Height != 0 || reply.SourceWidth != 0 ||
+                    reply.SourceHeight != 0 || reply.FrameTimingUs != null || validateReply != null)
+                    throw Reject("agent-server.sky-poll-invalid", "短采样未写入回执不匹配");
                 return (reply, session.Generation, epoch);
             }
             if (reply.Data == "sky_frame_idle_v1")
@@ -1335,6 +1419,7 @@ public sealed partial class AgentSessionServer : IDisposable
             LastPhase = hello.LastPhase;
             SupportsPause = hello.SupportsPause;
             ConditionalQueueTerminal = hello.ConditionalQueueTerminal;
+            RawLogV1 = hello.RawLogV1;
         }
 
         public TcpClient Tcp { get; }
@@ -1343,6 +1428,8 @@ public sealed partial class AgentSessionServer : IDisposable
         public int WindowsSession { get; }
         public SemaphoreSlim WindowCaptureGate { get; } = new(1, 1);
         public bool ConditionalQueueTerminal { get; }
+        public bool RawLogV1 { get; }
+        public RawLogArchivePump? RawArchive { get; set; }
         public bool SupportsMcpDesktop => string.Equals(Implementation, "rust", StringComparison.OrdinalIgnoreCase)
             && System.Version.TryParse(Version, out var version) && version >= new System.Version(3, 1, 0);
         public bool WindowCaptureNegotiated { get; set; }

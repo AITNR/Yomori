@@ -1,7 +1,6 @@
 using System.Net;
 using System.Text.Json;
 using Yomori.Models;
-using Yomori.ViewModels;
 
 namespace Yomori.Services;
 
@@ -13,7 +12,7 @@ public sealed partial class YomoriMcpServer
         if (!SkyListenerCurrent(acceptedBy)) return Err("INPUT_RETIRED");
         var batch = McpInputBatch.Parse(args);
         if (batch == null) return Err(McpInputBatch.Migration);
-        var ch = await OnUiAsync(() => ListRuntimesUnsafe(false).SingleOrDefault(c => c.Id == batch.Channel)).ConfigureAwait(false);
+        var ch = await OnUiAsync(() => ListRuntimesUnsafe().SingleOrDefault(c => c.Id == batch.Channel)).ConfigureAwait(false);
         if (ch == null || ch.State != "Connected" || ch.Server is not { IsOnline: true, SupportsMcpDesktop: true } server ||
             server.CurrentGeneration is not string generation || server.CaptureEpoch(generation) is not int epoch ||
             server.CurrentWindowsSession(generation) is not int session) return Err("INPUT_TARGET_UNAVAILABLE");
@@ -27,13 +26,15 @@ public sealed partial class YomoriMcpServer
         if (caller.Length is 0 or > 128 || caller.Any(char.IsControl)) return Err("INPUT_CLIENT");
         return await _inputRequests.OnceAsync(batch, caller, acceptedBy, generation, epoch, async () =>
         {
-            var target = MainViewModel.SharingTarget(ch.Id, ch.User, local, server);
-            if (CodexObservationGuard.NeedsIdleProof(target))
+            var target = ChannelControlTarget.Resolve(ch.Id, ch.User, local, server);
+            if (CodexObservationGuard.IdleProofFor(target) is { } proof)
             {
                 if (!await UnifiedInputSession.VerifyIdleAsync(server, generation, epoch).ConfigureAwait(false)) return Err("INPUT_RELEASE_PENDING");
-                CodexObservationGuard.VerifiedIdle(target);
-                await OnUiAsync(_vm.RefreshAutomationGates).ConfigureAwait(false);
+                if (!SkyListenerCurrent(acceptedBy) || server.CaptureEpoch(generation) != epoch ||
+                    !CodexObservationGuard.VerifiedIdle(target, proof)) return Err("INPUT_RELEASE_PENDING");
+                await OnUiAsync(_desktop.RefreshAutomationGates).ConfigureAwait(false);
             }
+            if (!SkyListenerCurrent(acceptedBy) || server.CaptureEpoch(generation) != epoch) return Err("INPUT_RETIRED");
             var grant = CodexObservationGuard.BeginMcp(target);
             if (grant.Blocked) { grant.Dispose(); return Err("INPUT_BUSY"); }
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(acceptedBy, grant.Token);
@@ -44,7 +45,7 @@ public sealed partial class YomoriMcpServer
             bool released = false;
             try
             {
-                if (await OnUiAsync(_vm.RefreshAutomationGates).ConfigureAwait(false) && await control.OpenAsync().ConfigureAwait(false))
+                if (await OnUiAsync(_desktop.RefreshAutomationGates).ConfigureAwait(false) && await control.OpenAsync().ConfigureAwait(false))
                     (report, error) = await control.ExecuteAsync(batch.Commands, batch.Count).ConfigureAwait(false);
             }
             finally
@@ -54,7 +55,7 @@ public sealed partial class YomoriMcpServer
                 {
                     if (!released) CodexObservationGuard.Quarantine(target);
                     grant.Dispose();
-                    await OnUiAsync(_vm.RefreshAutomationGates).ConfigureAwait(false);
+                    await OnUiAsync(_desktop.RefreshAutomationGates).ConfigureAwait(false);
                 }
             }
             if (!released || error == "INPUT_UNKNOWN") return Err("INPUT_UNCONFIRMED: 不要重放，请检查目标和按键释放状态。");

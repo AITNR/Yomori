@@ -6,6 +6,7 @@ impl WindowFrames {
             self.pick = None;
             self.sources.clear();
             self.monitor_stream = None;
+            self.desktop_readers.clear();
             self.sky_confirmation = None;
             self.epoch = epoch;
         }

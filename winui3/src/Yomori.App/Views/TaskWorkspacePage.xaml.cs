@@ -25,7 +25,7 @@ internal interface ITaskDraftPage
 
 public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
 {
-    private MainViewModel VM => App.ViewModel;
+    private ICalendarPage VM => App.Calendar;
     private readonly TasksPage _form = new();
     private readonly ViewMotion _workspaceMotion = new();
     private TaskLibrarySession _library = null!;
@@ -76,7 +76,7 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
             if (!IsLoaded || !IsToday || _busy || _drag != null || _calendar.IsDirty) return;
             try
             {
-                var current = VM.CalendarPlans.Read();
+                var current = VM.ReadCalendar();
                 if (current.Revision != _calendar.Document.Revision) return;
                 var runs = current.Runs.Where(r => r.Day == Key);
                 if (runs.Select(r => (r.Token, r.Status, r.BatchId)).SequenceEqual(
@@ -99,8 +99,8 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
     {
         try
         {
-            _calendar = new CalendarEditor(VM.CalendarPlans);
-            _library = new TaskLibrarySession(VM.CalendarPlans);
+            _calendar = VM.CreateCalendarEditor();
+            _library = VM.CreateTaskLibrary();
             SelectFirst();
             _showList = Draft is null;
             _ready = true;

@@ -19,6 +19,9 @@ public sealed partial class RdpEmbeddedClient
     internal PreviewStallSample? TakeStallSample(object owner, long now) =>
         State == RdpClientState.Connected && !DecodePaused ? StallPreview?.Take(owner, now) : null;
 
+    internal void ReportPreviewStallState(int revision, SurfaceStallState state)
+        => StallPreview?.ReportState(revision, state);
+
     internal void CancelStallSample(object owner) => StallPreview?.Cancel(owner);
     internal int StallPreviewRevision => StallPreview?.Revision ?? 0;
 }

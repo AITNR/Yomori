@@ -37,15 +37,32 @@ public sealed partial class YomoriMcpServer
         public long? AfterInputSequence;
         public bool Diagnostics;
         private int _disposed;
+        public FrameOrigin? Origin;
+        public bool DesktopReader => Origin != null && Exe == null;
+        private async Task CloseDesktopAsync()
+        {
+            try
+            {
+                if (Server.CaptureEpoch(Generation) != Epoch) return;
+                var reply = await Server.CallMcpAsync(Generation, new McpCallFrame {
+                    Op = "gpu_desktop_stream_close_v1", Text = Slot.Target }, TimeSpan.FromSeconds(4),
+                    CancellationToken.None, () => Server.CaptureEpoch(Generation) == Epoch).ConfigureAwait(false);
+                if (!reply.Ok || reply.DeliveryUncertain || reply.Data != "closed")
+                    FailureLog.Write("mcp-frame.desktop-close-unconfirmed", level: FailureLog.Level.Warning);
+            }
+            catch (Exception error) { FailureLog.Write("mcp-frame.desktop-close", error, localOnly: true); }
+        }
         public bool Continuous;
         public volatile bool VideoRevoked;
         public bool Invalid => Lifetime.IsCancellationRequested || VideoRevoked ||
+            (Origin != null && !Origin.Current(Luid)) ||
             (Continuous ? Server.VideoEpoch(Generation) : Server.CaptureEpoch(Generation)) != Epoch ||
             (!V2 && (Bridge == null || (Independent ? !Bridge.WindowSessionActive : !Bridge.IsGpuActive || Bridge.PreferredAdapterLuid != Luid)));
         public bool Expired => Invalid || Environment.TickCount64 - Used >= (Outstanding == null ? 30000 : 5000);
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            if (DesktopReader) _ = CloseDesktopAsync(); // agent also expires idle slots after 3 s
             try { Slot.Dispose(); }
             finally
             {
@@ -57,13 +74,13 @@ public sealed partial class YomoriMcpServer
         }
     }
 
-    private async Task<object> StartFrameAsync(string id, string? exe, string scope, string format, bool control, long? pinned, WindowFrameOpen? request = null, bool excludeCursor = false)
+    private async Task<object> StartFrameAsync(CancellationToken lifetime, string id, string? exe, string scope, string format, bool control, long? pinned, WindowFrameOpen? request = null, bool excludeCursor = false)
     {
         var (channel, server) = await ResolveExactChannelAsync(id).ConfigureAwait(false);
         if (channel == null || server == null) return Err("需要确切且已连接的直连通道");
-        var bridge = request?.Access != null ? null : await FrameBridgeAsync(channel.Id, server, pinned.HasValue).ConfigureAwait(false);
+        var bridge = request?.Access != null ? null : await FrameBridgeAsync(channel.Id, server, independent: true).ConfigureAwait(false);
         if (bridge == null && request?.Access == null) return Err("直连通道未就绪");
-        var opened = await OpenFrameAsync(channel.Id, server, bridge, exe, format, control, pinned: pinned, request: request, excludeCursor: excludeCursor).ConfigureAwait(false);
+        var opened = await OpenFrameAsync(lifetime, channel.Id, server, bridge, exe, format, control, pinned: pinned, request: request, excludeCursor: excludeCursor).ConfigureAwait(false);
         lock (_lifecycleGate)
         {
             if (opened.Invalid || !_frames.TryAdd(opened.Id, opened))
@@ -80,13 +97,13 @@ public sealed partial class YomoriMcpServer
 
     private Task<DirectGpuBridge?> FrameBridgeAsync(string id, AgentSessionServer server, bool independent = false) => OnUiAsync<DirectGpuBridge?>(() =>
     {
-        var channel = _vm.Config.Rdp.Channels.SingleOrDefault(c => c != null && c.Id == id);
-        if (channel == null || !ReferenceEquals(server, _vm.FindExistingAgentServer(channel)))
+        var channel = _desktop.Settings().Channels.SingleOrDefault(c => c != null && c.Id == id);
+        if (channel == null || !ReferenceEquals(server, _desktop.FindExistingAgentServer(channel)))
             throw new InvalidOperationException("取帧通道已更换");
-        var surface = _vm.GetSurfaceClient(id);
+        var surface = _desktop.GetSurfaceClient(id);
         var bridge = surface?.DirectBridge as DirectGpuBridge;
-        if (!_vm.IsDirectGpuMode && bridge == null) return null;
-        if (!_vm.IsDirectGpuMode || surface?.State != RdpClientState.Connected || bridge == null ||
+        if (!_desktop.IsDirectGpuMode && bridge == null) return null;
+        if (!_desktop.IsDirectGpuMode || surface?.State != RdpClientState.Connected || bridge == null ||
             (independent ? !bridge.WindowSessionActive : !bridge.IsGpuActive || bridge.PreferredAdapterLuid == 0))
             throw new InvalidOperationException("直连显存源未就绪或连接方式已更换，拒绝降级截图");
         return bridge;
@@ -94,14 +111,20 @@ public sealed partial class YomoriMcpServer
 
     private Task<bool> WindowConnectedAsync(string id, AgentSessionServer server) => OnUiAsync(() =>
     {
-        var channel = _vm.Config.Rdp.Channels.SingleOrDefault(c => c != null && c.Id == id);
-        return channel != null && _vm.IsDirectGpuMode && ReferenceEquals(server, _vm.FindExistingAgentServer(channel)) &&
-            _vm.GetSurfaceClient(id)?.State == RdpClientState.Connected;
+        var channel = _desktop.Settings().Channels.SingleOrDefault(c => c != null && c.Id == id);
+        return channel != null && _desktop.IsDirectGpuMode && ReferenceEquals(server, _desktop.FindExistingAgentServer(channel)) &&
+            _desktop.GetSurfaceClient(id)?.State == RdpClientState.Connected;
     });
 
     private async Task ValidateAsync(FrameStream stream)
     {
         using var elapsed = new FrameTimings.Span(stream.Slot.Timings, FrameTimings.Stage.Validate);
+        if (stream.Origin is { } origin)
+        {
+            await ValidateOriginAsync(stream.Channel, origin, stream.Luid).ConfigureAwait(false);
+            if (stream.Invalid) throw new InvalidOperationException("显存连接已改变");
+            return;
+        }
         if ((stream.V2 ? !await WindowConnectedAsync(stream.Channel, stream.Server).ConfigureAwait(false) :
             !ReferenceEquals(await FrameBridgeAsync(stream.Channel, stream.Server, stream.Independent).ConfigureAwait(false), stream.Bridge))
             || stream.Invalid)
@@ -145,11 +168,12 @@ public sealed partial class YomoriMcpServer
     }
 
     private async Task<(McpReplyFrame Info, string Generation, int Epoch, long Luid)> ProbeFrameAsync(
-        AgentSessionServer server, DirectGpuBridge? bridge, string? exe, long? pinned, CancellationToken lifetime, WindowFrameOpen? request, bool video = false)
+        AgentSessionServer server, DirectGpuBridge? bridge, string? exe, long? pinned, CancellationToken lifetime, WindowFrameOpen? request,
+        bool video = false, FrameOrigin? origin = null)
     {
         var v2 = request?.Access != null;
-        var expected = v2 ? server.CurrentGeneration ?? throw new InvalidOperationException("WINDOW_SESSION_CHANGED") : null;
-        int? expectedEpoch = null;
+        var expected = origin?.Generation ?? (v2 ? server.CurrentGeneration ?? throw new InvalidOperationException("WINDOW_SESSION_CHANGED") : null);
+        int? expectedEpoch = origin?.Epoch;
         if (v2)
         {
             var selector = request!.Value;
@@ -158,7 +182,7 @@ public sealed partial class YomoriMcpServer
             using var host = System.Diagnostics.Process.GetCurrentProcess();
             if (channel == null || current != server || RdpSessionService.FindSession(channel.User) is not { IsActive: true } session ||
                 session.Id == host.SessionId || !server.MatchesWindowSession(session.Id)) throw new InvalidOperationException("WINDOW_SESSION_CHANGED");
-            var (_, _, stopEpoch) = await server.CaptureGpuAsync(new McpCallFrame { Op = "window_v2_capabilities" }, expected, lifetime,
+            var (_, _, stopEpoch) = await server.CaptureGpuAsync(new McpCallFrame { Op = "window_v2_capabilities" }, expected, lifetime, expectedEpoch,
                 validateReply: reply =>
                 {
                     if (reply.Data == "window_v2") return;
@@ -177,11 +201,10 @@ public sealed partial class YomoriMcpServer
         return (info, generation, epoch, luid);
     }
 
-    private async Task<FrameStream> OpenFrameAsync(string id, AgentSessionServer server, DirectGpuBridge? bridge,
+    private async Task<FrameStream> OpenFrameAsync(CancellationToken lifetime, string id, AgentSessionServer server, DirectGpuBridge? bridge,
         string? exe, string format, bool control, int[]? crop = null, long? pinned = null, WindowFrameOpen? request = null, bool excludeCursor = false)
     {
-        CancellationToken lifetime;
-        lock (_lifecycleGate) lifetime = _listenerCts?.Token ?? throw new InvalidOperationException("MCP 已关闭");
+        if (!SkyListenerCurrent(lifetime)) throw new InvalidOperationException("MCP 已关闭");
         if (!await _frameLimit.WaitAsync(TimeSpan.FromSeconds(2), lifetime).ConfigureAwait(false))
             throw new InvalidOperationException("显存订阅数量已达上限");
         DirectFrameSlot? slot = null;
@@ -197,17 +220,39 @@ public sealed partial class YomoriMcpServer
                 throw new InvalidOperationException("目标通道不可用");
             if (pinned.HasValue && (pinned == 0 || exe == null || request?.Access == null && (control || format != "d3d11") || crop != null))
                 throw new InvalidOperationException("独立显存流仅支持只读窗口 D3D11");
-            if (bridge != null && !pinned.HasValue && request?.Access == null)
+            FrameOrigin? origin = null;
+            (McpReplyFrame info, string generation, int epoch, long luid) probe;
+            if (bridge != null && !pinned.HasValue && request?.Access == null &&
+                Version.TryParse(server.AgentVersion, out var version) && version >= (exe == null ? new Version(3, 2, 27) : DesktopSnapshotAgentVersion))
             {
-                mcpConsumerId = Interlocked.Decrement(ref _nextMcpConsumerId);
-                bridge.UpdatePreviewConsumer(mcpConsumerId, active: true, fpsCap: 60);
+                origin = await FrameOriginAsync(id, channel.User, server, bridge).ConfigureAwait(false);
+                var (metadata, adapter) = await WindowGpuCapture.ProbeDesktopAsync(server, origin.Generation, origin.Epoch,
+                    lifetime, stream: exe == null).ConfigureAwait(false);
+                await ValidateOriginAsync(id, origin, adapter).ConfigureAwait(false);
+                if (exe == null) probe = (metadata, origin.Generation, origin.Epoch, adapter);
+                else
+                {
+                    request = new WindowFrameOpen(id, exe, adapter, control ? "control" : "observe", Format: format);
+                    probe = await ProbeFrameAsync(server, bridge, exe, adapter, lifetime, request, origin: origin).ConfigureAwait(false);
+                }
             }
-            var (info, generation, epoch, luid) = await ProbeFrameAsync(server, bridge, exe, pinned, lifetime, request).ConfigureAwait(false);
+            else
+            {
+                if (bridge != null && !pinned.HasValue && request?.Access == null)
+                {
+                    if (!bridge.IsGpuActive || bridge.PreferredAdapterLuid == 0)
+                        throw new InvalidOperationException("请更新通道代理至 3.2.27 或更高版本并重连，以使用独立显存流。");
+                    mcpConsumerId = Interlocked.Decrement(ref _nextMcpConsumerId);
+                    bridge.UpdatePreviewConsumer(mcpConsumerId, active: true, fpsCap: 60);
+                }
+                probe = await ProbeFrameAsync(server, bridge, exe, pinned, lifetime, request).ConfigureAwait(false);
+            }
+            var (info, generation, epoch, luid) = probe;
             slot = new DirectFrameSlot(luid, info.Width, info.Height, channel.User, format, crop, channel.Id);
             slot.Timings = timing;
             var stream = new FrameStream { Server = server, Bridge = bridge, Generation = generation, Lifetime = lifetime,
                 Epoch = epoch, Luid = luid, Width = info.Width, Height = info.Height, Channel = channel.Id,
-                Independent = pinned.HasValue, V2 = request?.Access != null,
+                Origin = origin, Independent = origin != null || pinned.HasValue, V2 = request?.Access != null,
                 McpConsumerId = mcpConsumerId, ExcludeCursor = excludeCursor,
                 Slot = slot, Format = format, Exe = exe, Binding = info.WindowBinding, Control = control, Limit = _frameLimit };
             await ValidateAsync(stream).ConfigureAwait(false);
@@ -367,14 +412,13 @@ public sealed partial class YomoriMcpServer
         : Task.CompletedTask;
 
     private async Task<(ReadOnlyFramePump Pump, string First, string Second)> OpenBufferedWindowAsync(WindowFrameOpen request,
-        string diagnosticId)
+        string diagnosticId, CancellationToken lifetime)
     {
         var (channel, server) = await ResolveExactChannelAsync(request.Channel).ConfigureAwait(false);
         if (channel == null || server == null || request.Access == "control") throw new InvalidOperationException("独立只读窗口通道不可用");
         var bridge = request.Access != null ? null : await FrameBridgeAsync(channel.Id, server, true).ConfigureAwait(false);
         if (bridge == null && request.Access == null) throw new InvalidOperationException("独立窗口通道不可用");
-        CancellationToken lifetime;
-        lock (_lifecycleGate) lifetime = _listenerCts?.Token ?? throw new InvalidOperationException("MCP 已关闭");
+        if (!SkyListenerCurrent(lifetime)) throw new InvalidOperationException("MCP 已关闭");
         if (!await _frameLimit.WaitAsync(TimeSpan.FromSeconds(2), lifetime).ConfigureAwait(false))
             throw new InvalidOperationException("显存订阅数量已达上限");
         CaptureGroup? group = null;
@@ -440,11 +484,13 @@ public sealed partial class YomoriMcpServer
         await ValidateAsync(s).ConfigureAwait(false);
         var op = s.Independent ? "gpu_window_read" : s.Format == "png" ? "gpu_png" : s.Control ? "gpu_control" : "gpu_read";
         if (s.V2) op = s.Format == "png" ? "gpu_v2_png" : "gpu_v2_read";
+        if (s.DesktopReader) op = "gpu_desktop_stream_read_v1";
         var (r, _, _) = await s.Server.CaptureGpuAsync(new McpCallFrame { Op = op, Text = s.Slot.Target,
             AfterInputSequence = s.AfterInputSequence,
             Diagnostics = s.Diagnostics,
             ExcludeCursor = s.ExcludeCursor,
-            Key = s.Binding ?? "", ProcessExe = s.Exe, Width = s.Width, Height = s.Height, Button = lease ?? "" },
+            Key = s.DesktopReader ? s.Luid.ToString(System.Globalization.CultureInfo.InvariantCulture) : s.Binding ?? "",
+            ProcessExe = s.Exe, Width = s.Width, Height = s.Height, Button = lease ?? "" },
             s.Generation, token, s.Epoch, s.Slot.Timings).ConfigureAwait(false);
         FrameReplyValidation.CheckCapture(r, s.Width, s.Height, s.Last, s.Exe == null || s.Control ? null : s.Binding,
             allowMissingBinding: op == "gpu_png");
@@ -492,12 +538,12 @@ public sealed partial class YomoriMcpServer
         return r;
     }
 
-    private async Task<(McpReplyFrame Reply, string? Generation)> CapturePngAsync(string id, AgentSessionServer server,
+    private async Task<(McpReplyFrame Reply, string? Generation)> CapturePngAsync(CancellationToken lifetime, string id, AgentSessionServer server,
         DirectGpuBridge? bridge, string? exe, int[]? crop, int maxWidth, string? lease, WindowFrameOpen? request = null,
         long? afterInputSequence = null, bool excludeCursor = false)
     {
         if (exe != null && (crop != null || maxWidth != 0)) throw new InvalidOperationException("窗口观察必须使用原生客户区");
-        using var s = await OpenFrameAsync(id, server, bridge, exe, "png", request?.Access == "control", crop, request?.Luid, request, excludeCursor).ConfigureAwait(false);
+        using var s = await OpenFrameAsync(lifetime, id, server, bridge, exe, "png", request?.Access == "control", crop, request?.Luid, request, excludeCursor).ConfigureAwait(false);
         s.AfterInputSequence = request?.AfterInputSequence ?? afterInputSequence;
         var (source, png) = await ReadFrameAsync(s, s.Lifetime, maxWidth, lease).ConfigureAwait(false);
         var r = await ConfirmAsync(s, source, lease).ConfigureAwait(false);
@@ -506,7 +552,7 @@ public sealed partial class YomoriMcpServer
         return (r, s.Generation);
     }
 
-    private async Task<object> FramesAsync(JsonElement args)
+    private async Task<object> FramesAsync(JsonElement args, CancellationToken lifetime)
     {
         string? Text(string key) => args.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
         var action = Text("action");
@@ -515,7 +561,7 @@ public sealed partial class YomoriMcpServer
             var mapped = new Dictionary<string, object?> { ["action"] = action[5..] };
             foreach (var p in args.EnumerateObject())
                 if (p.Name != "action") mapped[p.Name] = p.Value;
-            return await FramePipeAsync(JsonSerializer.SerializeToElement(mapped)).ConfigureAwait(false);
+            return await FramePipeAsync(JsonSerializer.SerializeToElement(mapped), lifetime).ConfigureAwait(false);
         }
         string[] keys = action switch {
             "open" => ["action", "channel_id", "scope", "process_exe", "format", "for_input", "adapter_luid", "access", "window_ref", "exclude_cursor"],
@@ -542,7 +588,7 @@ public sealed partial class YomoriMcpServer
                     openObj["access"] = "control";
                 var openJson = JsonSerializer.SerializeToElement(openObj);
                 if (!WindowFrameOpen.TryParse(openJson, out var req, "slot")) return Err("WINDOW_ARGUMENTS_INVALID");
-                return await StartFrameAsync(req.Channel, req.Exe, "window", req.Format, req.Access == "control", req.Luid, req, excludeCursor).ConfigureAwait(false);
+                return await StartFrameAsync(lifetime, req.Channel, req.Exe, "window", req.Format, req.Access == "control", req.Luid, req, excludeCursor).ConfigureAwait(false);
             }
             var id = Text("channel_id");
             var exe = Text("process_exe");
@@ -552,12 +598,13 @@ public sealed partial class YomoriMcpServer
                 || Text("access") == "control";
             if (string.IsNullOrWhiteSpace(id) || format is not ("d3d11" or "bgra8") || scope is not ("window" or "channel") ||
                 (scope == "window" ? string.IsNullOrWhiteSpace(exe) : exe != null || control)) return Err("订阅范围或格式无效");
-            return await StartFrameAsync(id, exe, scope, format, control, null, excludeCursor: excludeCursor).ConfigureAwait(false);
+            return await StartFrameAsync(lifetime, id, exe, scope, format, control, null, excludeCursor: excludeCursor).ConfigureAwait(false);
         }
         var streamId = Text("stream") ?? "";
         if (!_frames.TryGetValue(streamId, out var s))
             return _frameCloseReceipts.Confirms(action, streamId)
                 ? Ok(new { stream = streamId, closed = true }) : Err("帧流不存在");
+        if (s.Lifetime != lifetime || !SkyListenerCurrent(lifetime)) return Err("帧订阅已失效");
         if (!s.Gate.TryEnter()) return Err("帧流正在处理请求");
         bool retire = false;
         var timing = s.Slot.Timings;
