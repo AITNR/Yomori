@@ -53,7 +53,6 @@ public sealed class ExternalLogTail : IDisposable
     private readonly string _encodingMode;
     private readonly Dictionary<string, Cursor> _files = new(StringComparer.OrdinalIgnoreCase);
     private readonly long _errorWatchStart;
-    private readonly bool _captureModelErrors;
     internal string RawErrorCaptureId { get; private set; } = string.Empty;
     internal string? ModelTaskName { get; init; }
     private static readonly Encoding StrictUtf8 = new UTF8Encoding(false, true);
@@ -91,6 +90,8 @@ public sealed class ExternalLogTail : IDisposable
     private readonly FailureLog.RepeatedFailure _unreadProbeFailure;
     private string _note = string.Empty;
     private bool _disposed;
+    private readonly LocalRawWorker? _rawCapture;
+    private bool _baselineEnumerationIncomplete;
 
     static ExternalLogTail() => Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
@@ -109,9 +110,9 @@ public sealed class ExternalLogTail : IDisposable
     public ExternalLogTail(string path, string? pattern, string? encodingName, bool followTail,
         string? baseDirectory = null, bool recursive = false, string? view = null,
         ExternalLogAdapterHint? adapterHint = null, bool trackCaptureBaseline = false, bool analyzePanel = false,
-        IReadOnlyList<LogDisplayRule>? displayRules = null, bool captureModelErrors = false)
+        IReadOnlyList<LogDisplayRule>? displayRules = null, bool captureModelErrors = false,
+        string? rawArchiveRoot = null, string? rawArchiveTag = null, string? rawCommand = null)
     {
-        _captureModelErrors = captureModelErrors;
         _readFailure = new("external-log-tail.read", correlation: _diagnosticId);
         _enumerationFailure = new("external-log-tail.enumerate", correlation: _diagnosticId);
         _unreadProbeFailure = new("external-log-tail.probe-unread", correlation: _diagnosticId);
@@ -149,6 +150,19 @@ public sealed class ExternalLogTail : IDisposable
             SetError(ex);
         }
         if (analyzePanel) _modelUsage = TaskLogModel.Acquire();
+        if (rawArchiveRoot is not null && rawArchiveTag is not null && rawCommand is not null)
+        {
+            try
+            {
+                var baseline = _files.ToDictionary(pair => pair.Key,
+                    pair => new LocalRawBaseline(pair.Value.Creation, pair.Value.Offset, pair.Value.Anchor.ToArray()),
+                    StringComparer.OrdinalIgnoreCase);
+                _rawCapture = new(_rootPath, _patterns.ToArray(), _recursive, baseline,
+                    !_baselineEnumerationIncomplete && _lastError.Length == 0 && _note.Length == 0,
+                    rawArchiveRoot, rawArchiveTag, rawCommand);
+            }
+            catch (Exception) { FailureLog.Write("raw-log-archive.local-start", correlation: _diagnosticId, localOnly: true); }
+        }
     }
 
     /// <summary>
@@ -304,7 +318,6 @@ public sealed class ExternalLogTail : IDisposable
             if (final)
             {
                 RawErrorCaptureId = string.Empty;
-                foreach (var line in result) line.CanCaptureError = false;
             }
             // If a file read failed after yielding lines, return those lines in order.
             for (; queued < result.Count; queued++) _panelQueue.Add(false, result[queued], Task.FromResult(result[queued]));
@@ -317,6 +330,7 @@ public sealed class ExternalLogTail : IDisposable
     private IEnumerable<string> Candidates()
     {
         if (_rootPath.Length == 0) { throw new IOException("日志路径为空"); }
+        if (RawLogArchive.IsManagedJournalPath(_rootPath)) return Array.Empty<string>();
         // GetAttributes 保留权限错误；File.Exists/Directory.Exists 会把它们掩盖为不存在。
         FileAttributes attributes;
         try { attributes = File.GetAttributes(_rootPath); }
@@ -360,6 +374,7 @@ public sealed class ExternalLogTail : IDisposable
             {
                 foreach (var file in Directory.EnumerateFiles(_rootPath, pattern, option))
                 {
+                    if (RawLogArchive.IsManagedJournalPath(file)) continue;
                     if (_recursive && DepthOf(file) > MaxRecursiveDepth) continue;
                     if (!seen.Add(file)) continue;
                     if (result.Count >= MaxRecursiveFiles) { overflow = true; break; }
@@ -376,6 +391,7 @@ public sealed class ExternalLogTail : IDisposable
             if (overflow) { break; }
         }
 
+        if (firstError is not null || overflow) _baselineEnumerationIncomplete = true;
         if (firstError is not null) _enumerationFailure.Report(firstError);
         else if (!overflow) _enumerationFailure.End(recovered: true);
 
@@ -721,7 +737,7 @@ public sealed class ExternalLogTail : IDisposable
 
         var raw = text.TrimEnd('\r');
         var fresh = _errorWatchStart != 0 && (lineStart ?? cursor.PendingStart) >= cursor.ErrorBaseline;
-        var captureId = fresh && !_captureModelErrors && RawErrorCaptureId.Length == 0 && ExternalLogFilter.IsScreenshotError(raw)
+        var captureId = fresh && RawErrorCaptureId.Length == 0 && ExternalLogFilter.IsScreenshotError(raw)
             ? Guid.NewGuid().ToString("N")[..12] : string.Empty;
         if (captureId.Length > 0) RawErrorCaptureId = captureId;
         var line = ExternalLogFilter.Parse(raw, keywords, wasTruncated);
@@ -730,10 +746,16 @@ public sealed class ExternalLogTail : IDisposable
         // 投影与适配在 ExternalLogPipeline 里（P7 抽出，主控侧共用同一份）。
         var first = result.Count;
         _pipeline.Append(line, raw, keywords, result, cursor.FileName);
+        // 一条原始行可能投影出多行。规则捕获标识只落在其中一条可归档的 canonical
+        // 记录上；重复写出会让同一张 PNG 对应多条 finding，后续归属只能被放弃。
+        var claimed = false;
         for (var index = first; index < result.Count; index++)
         {
-            result[index].CanCaptureError = fresh;
-            result[index].ErrorCaptureId = captureId;
+            var projected = result[index];
+            var canonical = !claimed && captureId.Length > 0 && ExternalLogFilter.CanClaimCapture(projected, projected.Text);
+            projected.CanCaptureError = canonical;
+            projected.ErrorCaptureId = canonical ? captureId : string.Empty;
+            if (canonical) claimed = true;
         }
     }
 
@@ -884,11 +906,20 @@ public sealed class ExternalLogTail : IDisposable
         _lastError = $"日志读取失败：{_rootPath}：{ex.Message.Replace("异常", "错误", StringComparison.Ordinal)}";
     }
 
+    // Called when task stop is requested, before the display worker's independent drain.
+    // Does not take _sync or wait for source file I/O.
+    internal void StopRawCapture()
+    {
+        try { _rawCapture?.Dispose(); }
+        catch (Exception) { FailureLog.Write("raw-log-archive.local-close", correlation: _diagnosticId, localOnly: true); }
+    }
+
     public void Dispose()
     {
         lock (_sync)
         {
             _disposed = true;
+            StopRawCapture();
             _readFailure.End(recovered: false);
             _enumerationFailure.End(recovered: false);
             _unreadProbeFailure.End(recovered: false);

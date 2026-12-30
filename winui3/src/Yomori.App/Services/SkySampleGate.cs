@@ -82,16 +82,12 @@ internal sealed class SkySampleGate
         }
         finally { if (!transferred) EndDispatch(); }
     }
-    internal static bool Evidence(bool sampled, long ticks, long floor) => !sampled && ticks > floor;
+    internal static bool Evidence(bool sampled, long ticks, long floor) =>
+        Yomori.Domain.Skydive.ControlPolicy.Evidence(sampled, ticks, floor);
     internal static bool PublishedEvidence(string? binding, bool stableObservation, bool sampled, long ticks, long floor) =>
-        Evidence(sampled, ticks, floor) && (binding switch
-        {
-            null or "" or "desk3:change" or "desk3:wait" or "window-only" or "desk3:observed" => false,
-            "monitor-only" => stableObservation,
-            _ => !stableObservation
-        });
+        Yomori.Domain.Skydive.ControlPolicy.PublishedEvidence(binding, stableObservation, sampled, ticks, floor);
     internal static bool Released(bool reserved, bool uncertain, int held, long floor) =>
-        reserved && !uncertain && held == 0 && floor > 0;
+        Yomori.Domain.Skydive.ControlPolicy.Released(reserved, uncertain, held, floor);
 }
 
 // The source stays fixed. Neither a wait token nor a single snapshot of a new

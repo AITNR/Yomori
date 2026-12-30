@@ -24,6 +24,7 @@ namespace Yomori.Views
             try
             {
                 View = view = new RdpView();
+                View.DiagnosticLog = App.RemoteChannel.AppendLog;
                 stage = "rdp-fullscreen.attach-view";
                 View.AttachClient(client);
                 Content = View;

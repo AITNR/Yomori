@@ -6,10 +6,12 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="../../src/Yomori.Core/Yomori.Core.csproj" />
     <Compile Include="..\..\src\Yomori.App\Services\SkySampleGate.cs" Link="Production\SkySampleGate.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentProtocol.cs" Link="Production\AgentProtocol.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\TaskStallGuard.cs" Link="Production\TaskStallGuard.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentSessionServer.cs" Link="Production\AgentSessionServer.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\RawLogArchive.cs" Link="Production\RawLogArchive.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\RelativeMouseCoalescer.cs" Link="Production\RelativeMouseCoalescer.cs" />
     <Compile Include="../../src/Yomori.App/Services/McpInputBatch.cs" Link="Production/McpInputBatch.cs" />
     <Compile Include="../../src/Yomori.App/Services/UnifiedInputSession.cs" Link="Production/UnifiedInputSession.cs" />

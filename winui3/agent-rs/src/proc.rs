@@ -771,6 +771,32 @@ impl ProcessOwner {
         terminate_process_tree(self.pid())
     }
 
+    /// Only the process object we still own. A query-only owner may require a
+    /// second handle; keep the original pinned until the exit check completes.
+    pub(crate) fn stop_owned_script(&mut self, report: &mut impl FnMut(ProcessFailure)) -> Option<bool> {
+        let pid = self.pid();
+        if pid == 0 || pid == std::process::id() { return None; }
+        match self.observe().0 {
+            ProcessStatus::Exited(_) => return Some(true),
+            ProcessStatus::Unknown => return None,
+            ProcessStatus::Running => {}
+        }
+        let session = crate::wts::query_process_session_id(std::process::id()).ok()?;
+        if !same_session(pid, session, report).ok()? { return None; }
+        let handle = match self {
+            ProcessOwner::Child(child) => child.as_raw_handle() as isize,
+            ProcessOwner::Opened { handle, .. } => handle.as_raw_handle() as isize,
+        };
+        if unsafe { GetProcessId(handle) } != pid { return None; }
+        // Holding a handle prevents recycling. Never use taskkill /T or a name sweep here.
+        let _ = kill_by_pid(pid, report);
+        match self.observe().0 {
+            ProcessStatus::Exited(_) => Some(true),
+            ProcessStatus::Running => Some(false),
+            ProcessStatus::Unknown => None,
+        }
+    }
+
     pub(crate) fn terminate_tree_with(&self, report: &mut impl FnMut(ProcessFailure)) -> TerminateResult {
         terminate_process_tree_with(self.pid(), report)
     }
@@ -1016,6 +1042,22 @@ mod tests {
         let result = terminate_process_tree(pid);
         assert!(result.ok, "整树终止失败：{}", result.detail);
         assert!(!is_same_process_alive(pid, None), "复查②后目标仍在：{}", result.detail);
+    }
+
+    #[test]
+    fn script_only_stops_the_owned_object_not_its_same_name_peer() {
+        let start = || ProcessOwner::Child(Command::new("ping")
+            .args(["-n", "10", "127.0.0.1"]).stdout(Stdio::null()).stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW).spawn().unwrap());
+        let mut first = start();
+        let mut peer = start();
+        let result = first.stop_owned_script(&mut |_| {});
+        let second = peer.observe().0;
+        let cleanup = peer.stop_owned_script(&mut |_| {});
+        assert_eq!(result, Some(true));
+        assert_eq!(second, ProcessStatus::Running);
+        assert_eq!(cleanup, Some(true));
+        assert_eq!(first.stop_owned_script(&mut |_| {}), Some(true));
     }
 
     #[test]

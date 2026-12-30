@@ -1,10 +1,11 @@
-using Yomori.ViewModels;
+using Yomori.Domain.Skydive;
+using Yomori.Services;
 
-namespace Yomori.Services;
+namespace Yomori.UseCases.Skydive;
 
 // One coordinator per main VM. All state transitions run on the UI thread. A revoked
 // observation stays registered until the outstanding read / RPC has actually unwound.
-internal sealed class CodexSessionCoordinator
+internal sealed partial class CodexSessionCoordinator
 {
     private CancellationTokenSource? _operation;
     private TaskCompletionSource? _settled;
@@ -15,7 +16,7 @@ internal sealed class CodexSessionCoordinator
     private FreeRdpChannelInput? _input;
     internal bool Testing { get; private set; }
     internal bool InputUncertain { get; private set; } = !FreeRdpChannelInput.CheckRecovery();
-    internal bool HeaderOwns { get; set; }
+    internal bool HeaderOwns => HeaderTarget != null;
     internal bool CanTest => _input is { Challenge: false } && !InputUncertain && !PreviewExpired && !Revoked;
     internal string? TestHint { get; private set; }
 
@@ -155,10 +156,10 @@ internal sealed class CodexSessionCoordinator
         CancellationToken stop, bool desktopControl = false, bool localConsole = false)
     {
         validate();
-        if (localConsole && (!HeaderOwns || !window.Controlled) || desktopControl && (!HeaderOwns || !window.Monitor)) throw SkyReceipt.Invalid();
+        if (!ControlPolicy.CanPreview(HeaderOwns, window.Controlled, window.Monitor, localConsole, desktopControl)) throw SkyReceipt.Invalid();
         if (_grant != null) throw new CodexFailure("请先停止上一个窗口的预览。");
         var target = window.Target;
-        var grant = CodexObservationGuard.TryObserve(MainViewModel.SharingTarget(target.Channel, target.User, true, target.Server), StopTrace)
+        var grant = CodexObservationGuard.TryObserve(ChannelControlTarget.Resolve(target.Channel, target.User, true, target.Server), StopTrace)
             ?? throw new CodexFailure("通道正忙，请等待任务或输入结束。");
         _grant = grant;
         _bound = window;
@@ -166,7 +167,7 @@ internal sealed class CodexSessionCoordinator
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(stop, grant.Token);
         var ct = linked.Token;
         validate();
-        _slot = await Task.Run(() => WindowGpuCapture.OpenAsync(window, ct, desktopControl, localConsole), ct);
+        _slot = await Task.Run(() => _media.Capture(window, ct, desktopControl, localConsole), ct);
         var preview = await CaptureAsync(validate, show, ct);
         if (window.Controlled)
         {
@@ -265,7 +266,8 @@ internal sealed class CodexSessionCoordinator
         try
         {
             Check();
-            using var client = await CodexAppServerClient.StartAsync(ct);
+            using var client = await _media.Connect(ct);
+            Check();
             if (_slot.DesktopControl && (!HeaderOwns || !window.Monitor || !control.LocalConsole)) throw SkyReceipt.Invalid();
             var bound = window.Controlled ? new BoundControlExecutor(_slot, policy!, Check, HeaderOwns && control.LocalConsole) : null;
             var drive = new SkydiveLive.Drive(_slot, input, task, control, Observe, Execute, bound, StopTrace);
@@ -276,9 +278,9 @@ internal sealed class CodexSessionCoordinator
                 control.Attach(segment);
                 try
                 {
-                    using var backend = await SkydiveBackend.OpenAsync(client, account, segment.Token);
+                    using var backend = await _media.Open(client, account, segment.Token);
                     Check();
-                    await SkydiveLive.RunAsync(drive, backend, engine, Check, token => client.RequireAccountAsync(account, token),
+                    await _media.Run(drive, backend, engine, Check, token => client.RequireAccountAsync(account, token),
                         message => { Check(); status(message); }, segment.Token);
                     Check();
                     return;

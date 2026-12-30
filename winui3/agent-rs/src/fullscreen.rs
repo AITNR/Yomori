@@ -57,10 +57,13 @@ impl WindowFrames {
             let mut buf = [0u16; 256];
             let n = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), 256) };
             let class = if n > 0 { String::from_utf16_lossy(&buf[..n as usize]) } else { "unknown".into() };
+            let (id, generation) = self.selection.public_identity(&b)?;
+            let remaining = 30000u64.saturating_sub(self.selection.refs[&reference].0.elapsed().as_millis() as u64);
             let r = b.window.client;
             let f = b.window.frame;
             let active = foreground == hwnd && unsafe { GetForegroundWindow() } == hwnd;
             out.push(json!({"process_exe":name,"window_ref":reference,"foreground":active,"visible":true,
+                "window_id":id,"window_generation":generation,"expires_in_ms":remaining,
                 "class_name":class,"title":"unknown","modal":"unknown","text":"unknown","buttons":"unknown",
                 "bounds":[f.left,f.top,f.right,f.bottom],"client_bounds":[r.left,r.top,r.right,r.bottom],
                 "input_ready":active && unsafe { IsWindowEnabled(hwnd) } != 0}));

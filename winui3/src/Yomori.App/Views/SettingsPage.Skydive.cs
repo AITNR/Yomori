@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Navigation;
 using Yomori.Models;
 using Yomori.Services;
+using Yomori.UseCases.Skydive;
 
 namespace Yomori.Views;
 
@@ -23,7 +24,7 @@ public sealed partial class SettingsPage
     private int _skyEpoch;
     private readonly DispatcherTimer _skyTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private CodexSessionCoordinator SkySession => VM.CodexSessions;
-    private SkydiveConfig SkyConfig => VM.Config.Skydive;
+    private SkydiveConfig SkyConfig => VM.SkySettings;
     private bool SkyIdle => SkyConfig.Enabled && _skyActive && !_skyStopping && !SkySession.Busy && !SkySession.HeaderOwns && !SkySession.Blocked;
     private RdpChannel? SkySelectedChannel => SkyChannel.SelectedItem as RdpChannel;
     private string SkyEffortId => (SkyEffort.SelectedItem as ComboBoxItem)?.Tag as string ?? "";
@@ -60,8 +61,17 @@ public sealed partial class SettingsPage
             LeaveSkydive();
             App.MainWindow?.RevokeSkydive();
         }
-        if (!TrySaveToggle(toggle, "settings.skydive-enabled", previous.Enabled,
-            value => VM.Config.Skydive = value == next.Enabled ? next : previous)) return;
+        var id = Guid.NewGuid().ToString("N")[..12];
+        bool saved = VM.SaveSkydive(previous, next, id);
+        ShowSaveStatus(saved, id);
+        if (!saved)
+        {
+            var syncing = _syncing;
+            _syncing = true;
+            try { toggle.IsOn = SkyConfig.Enabled; }
+            finally { _syncing = syncing; }
+            return;
+        }
         SyncSkydiveNav();
         App.MainWindow?.RefreshSkydiveAccess();
     }
@@ -231,7 +241,7 @@ public sealed partial class SettingsPage
         UpdateSky();
         await SkySession.Settled;
         if (!SkyConfig.Enabled || !_skyActive || epoch != _skyEpoch) return;
-        _skyChannels = VM.Config.Rdp.Channels.Where(c => c != null && RdpTargets.IsLocal(c.Host)).ToArray();
+        _skyChannels = VM.SkyChannels.Where(c => c != null && RdpTargets.IsLocal(c.Host)).ToArray();
         SkySync(() => { SkyControlEnabled.IsOn = SkyConfig.ControlEnabled; SkyExternalEnabled.IsOn = SkyConfig.ExternalEnabled; });
         SkySync(() => SkyVoiceEnabled.IsOn = SkyConfig.VoiceEnabled);
         _ = RefreshVoiceDevicesAsync();
@@ -297,8 +307,7 @@ public sealed partial class SettingsPage
         if (!SkyConfig.Enabled || !_skyActive || !next.Enabled) return false;
         var previous = SkyConfig;
         var id = Guid.NewGuid().ToString("N")[..12];
-        bool saved = VM.TrySaveEdit("settings.skydive", id, () => VM.Config.Skydive = next,
-            () => VM.Config.Skydive = previous, syncStartup: false);
+        bool saved = VM.SaveSkydive(previous, next, id);
         ShowSaveStatus(saved, id);
         if (!saved) SkyEditStatus.Text = "保存失败，原配置已恢复。请重试。";
         return saved;
@@ -368,7 +377,7 @@ public sealed partial class SettingsPage
             SkyAction.Logout => "正在注销 Yomori 专用账号…",
             _ => "正在检查已保存的登录状态…"
         };
-        using var client = await CodexAppServerClient.StartAsync(ct);
+        using var client = await SkySession.ConnectAsync(ct);
         ct.ThrowIfCancellationRequested();
         if (action == SkyAction.Logout)
         {
@@ -403,8 +412,6 @@ public sealed partial class SettingsPage
             if (!_skyActive || _skyAccount != account || SkySession.HeaderOwns || _skyAction != SkyAction.Check ||
                 engine.Model != SkyRealtimeModel.Text.Trim() || engine.Effort != SkyEffortId) throw SkyReceipt.Invalid();
         }
-        using var backend = await SkydiveBackend.OpenAsync(client, account, ct);
-        await SkydiveLive.RunAsync(null, backend, engine, Check, token => client.RequireAccountAsync(account, token),
-            text => { Check(); SkyAccount.Text = text; }, ct);
+        await SkySession.CheckMediaAsync(client, account, engine, Check, text => SkyAccount.Text = text, ct);
     }
 }

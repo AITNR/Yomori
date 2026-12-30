@@ -63,6 +63,72 @@ if ($review.PSObject.Properties['routes']) {
 }
 $routeHits = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $invalidRoutes = [Collections.Generic.List[string]]::new()
+# P12 has a pure-module, optional typed observer instead of an App-services dependency.
+# This whitelist and source fingerprints bind the exact reviewed forwarding topology,
+# callback implementation and actual SettingsPage production sink. Review these six
+# proof files again if they change; changing just a ledger hash cannot approve a fake sink.
+$extensionTraceStages = @{
+    OpenRoot = @{ file='winui3/src/Yomori.App/Modules/Extensions/ExtensionFileSystem.cs'; member='Open'; receiver='trace'; operation='catch-route.forwarded.extension-fs.open.afce6fcd' }
+    OpenDirectory = @{ file='winui3/src/Yomori.App/Modules/Extensions/ExtensionFileSystem.cs'; member='OpenDirectory'; receiver='_trace'; operation='catch-route.forwarded.extension-fs.open-directory.b976f52e' }
+    ReadManifestCandidate = @{ file='winui3/src/Yomori.App/Modules/Extensions/ExtensionManifestValidator.cs'; member='ReadDataPackCandidate'; receiver='trace'; operation='catch-route.forwarded.extension-manifest.read-candidate.996bbf61' }
+    ReadJson = @{ file='winui3/src/Yomori.App/Modules/Extensions/ExtensionManifestValidator.cs'; member='ReadJson'; receiver='trace'; operation='catch-route.forwarded.extension-manifest.read-json.c5f90293' }
+    CaptureIdentifier = @{ file='winui3/src/Yomori.App/Modules/Extensions/ExtensionManifestValidator.cs'; member='CaptureIdentifier'; receiver='trace'; operation='catch-route.normal.extension-manifest.capture-id.ae4a0d9b' }
+    Discover = @{ file='winui3/src/Yomori.App/Modules/Extensions/ExtensionPackageReader.cs'; member='Discover'; receiver='trace'; operation='catch-route.forwarded.extension-reader.discover.cb97b732' }
+    Check = @{ file='winui3/src/Yomori.App/Modules/Extensions/ExtensionPackageReader.cs'; member='Check'; receiver='trace'; operation='catch-route.forwarded.extension-reader.check.7d4d38fc' }
+    ReadCandidate = @{ file='winui3/src/Yomori.App/Modules/Extensions/ExtensionPackageReader.cs'; member='ReadCandidate'; receiver='trace'; operation='catch-route.forwarded.extension-reader.read-candidate.48cec53b' }
+}
+$extensionTraceTopology = @{
+    'winui3/src/Yomori.App/Modules/Extensions/ExtensionCandidateRegistry.cs' = '077b2e0b3b55c37142181c4c050a0e996cc77ecaaf9db35121385c6385be10b9'
+    'winui3/src/Yomori.App/Modules/Extensions/ExtensionFileSystem.cs' = '169431e2129e3bebeb25a0d68fe1ab9cb6ca19130c159c31f232e9c62ba23cb1'
+    'winui3/src/Yomori.App/Modules/Extensions/ExtensionManifestValidator.cs' = 'b797bf2fc45d530616b4bdb60ea3d37d0088d042a9111fc5cc791523f6aa6106'
+    'winui3/src/Yomori.App/Modules/Extensions/ExtensionPackageReader.cs' = '65ff93dbe78d842ae817a9d66e8af1ccb45e083276df07c5aa203b84a2d4799e'
+    'winui3/src/Yomori.App/Modules/Extensions/ExtensionTraceSink.cs' = 'f8744721192a2d355f2693e01daa86c7df7352604038328011382c17ecad3964'
+    'winui3/src/Yomori.App/Views/SettingsPage.Extensions.cs' = '877b4825e4b376838d02b9f6549afcff4b70d81cfdd547bb4266c00247e995b4'
+}
+$extensionTraceEnabled = @($extensionTraceStages.Values | Where-Object { $routes.ContainsKey($_.operation) }).Count -gt 0
+$extensionTraceValid = $extensionTraceEnabled
+if ($extensionTraceEnabled) {
+    foreach ($stage in $extensionTraceStages.Values) {
+        $entries = @($review.catches | Where-Object { $_.file -ceq $stage.file -and $_.member -ceq $stage.member })
+        if (!$routes.ContainsKey($stage.operation) -or $entries.Count -ne 1 -or
+            $routes[$stage.operation].original -cne $entries[0].hash) {
+            $invalidRoutes.Add("Missing or mismatched scoped extension trace review $($stage.operation)")
+            $extensionTraceValid = $false
+        }
+    }
+    foreach ($proof in $extensionTraceTopology.GetEnumerator()) {
+        $path = Join-Path $rootPath $proof.Key
+        if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
+            $invalidRoutes.Add("Missing scoped extension trace production proof $($proof.Key)")
+            $extensionTraceValid = $false
+            continue
+        }
+        $source = [IO.File]::ReadAllText($path).Replace("`r`n","`n")
+        $sha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($source))).ToLowerInvariant()
+        if ($sha -cne $proof.Value) {
+            $invalidRoutes.Add("Changed scoped extension trace production proof $($proof.Key)")
+            $extensionTraceValid = $false
+        }
+    }
+}
+function Get-ScopedExtensionRouteName($call, $catchBlock, [string] $relative, [string] $member) {
+    if (!$extensionTraceValid -or $call.ArgumentList.Arguments.Count -ne 1) { return }
+    $argument = $call.ArgumentList.Arguments[0].ToString()
+    if ($argument -cnotmatch '^ExtensionTraceStage\.([a-zA-Z]+)$') { return }
+    $stageKey = $Matches[1]
+    if (!$extensionTraceStages.ContainsKey($stageKey)) { return }
+    $stage = $extensionTraceStages[$stageKey]
+    if ($relative -cne $stage.file -or $member -cne $stage.member -or
+        $call.Expression.ToString().Trim() -cne "$($stage.receiver).Report") { return }
+    $statement = $call.Parent
+    $guard = $statement.Parent
+    if ($statement -is [Microsoft.CodeAnalysis.CSharp.Syntax.ExpressionStatementSyntax] -and
+        $guard -is [Microsoft.CodeAnalysis.CSharp.Syntax.IfStatementSyntax] -and !$guard.Else -and
+        $guard.Condition.ToString() -ceq "$($stage.receiver) is not null" -and
+        $guard.Parent.Span.Equals($catchBlock.Span)) {
+        return $stage.operation
+    }
+}
 # Check shape as well as text. The opted-in call must be guarded, source-defined, and carry no error data.
 function Get-HandledRouteName($call, $catchBlock) {
     if ($call.Expression.ToString().Trim() -cne 'FailureLog.Write' -or $call.ArgumentList.Arguments.Count -ne 2) { return }
@@ -90,6 +156,7 @@ $unknown = [Collections.Generic.List[string]]::new()
 $empty = 0
 $legacyDirect = 0
 $routedDirect = 0
+$scopedTraceOnly = 0
 $sourceFiles = @(Get-ChildItem -LiteralPath $sourceRoot -File -Filter '*.cs' -Recurse | Where-Object {
     [IO.Path]::GetRelativePath($sourceRoot, $_.FullName) -notmatch '(?:^|[/\\])(?:bin|obj)(?:[/\\]|$)'
 } | Sort-Object FullName)
@@ -98,16 +165,41 @@ foreach ($file in $sourceFiles) {
     $errors = @($tree.GetDiagnostics() | Where-Object Severity -eq ([Microsoft.CodeAnalysis.DiagnosticSeverity]::Error))
     if ($errors.Count) { throw "C# syntax errors in $($file.Name): $($errors[0])" }
     $relative = [IO.Path]::GetRelativePath($rootPath, $file.FullName).Replace('\','/')
-    foreach ($clause in $tree.GetRoot().DescendantNodes()) {
+    $rootNode = $tree.GetRoot()
+    if ($extensionTraceEnabled -and !$extensionTraceTopology.ContainsKey($relative)) {
+        # No alternate production observer, static slot or data-valued route outside the approved topology.
+        foreach ($token in $rootNode.DescendantTokens()) {
+            if ($token.ValueText -cin @('ExtensionTraceSink','ExtensionTraceStage','ExtensionPackageReader','ExtensionCandidateRegistry')) {
+                $invalidRoutes.Add("Unexpected scoped extension trace binding $relative")
+                break
+            }
+        }
+    }
+    foreach ($clause in $rootNode.DescendantNodes()) {
         if ($clause -isnot [Microsoft.CodeAnalysis.CSharp.Syntax.CatchClauseSyntax]) { continue }
         if (!$clause.Block.Statements.Count) { $empty++ }
         $direct = $false
         $routeName = $null
         $hasCall = $false
+        $isScopedRoute = $false
+        $owner = $clause.Parent
+        while ($null -ne $owner -and $owner.Kind().ToString() -notin $ownerKinds) { $owner = $owner.Parent }
+        $member = if ($null -ne $owner -and $owner.PSObject.Properties['Identifier']) {
+            $owner.Identifier.ValueText
+        } elseif ($null -ne $owner -and $owner.PSObject.Properties['Keyword']) { $owner.Keyword.ValueText } else { '' }
         $line = 1 + $tree.GetLineSpan($clause.Span).StartLinePosition.Line
         foreach ($node in $clause.Block.DescendantNodes($visit)) {
-            if ($node -isnot [Microsoft.CodeAnalysis.CSharp.Syntax.InvocationExpressionSyntax] -or
-                $node.Expression.ToString().Trim() -cnotin @('FailureLog.Write','FailureLog.WriteAt')) { continue }
+            if ($node -isnot [Microsoft.CodeAnalysis.CSharp.Syntax.InvocationExpressionSyntax]) { continue }
+            $expression = $node.Expression.ToString().Trim()
+            if ($relative -clike 'winui3/src/Yomori.App/Modules/Extensions/*' -and
+                ($expression -cin @('trace.Report','_trace.Report') -or
+                 $node.ArgumentList.ToString() -cmatch '\bExtensionTraceStage\b')) {
+                $name = Get-ScopedExtensionRouteName $node $clause.Block $relative $member
+                if (!$name -or $routeName) { $invalidRoutes.Add(("{0}:{1} invalid or duplicate scoped extension route call shape" -f $relative,$line)) }
+                else { $routeName = $name; $isScopedRoute = $true }
+                continue
+            }
+            if ($expression -cnotin @('FailureLog.Write','FailureLog.WriteAt')) { continue }
             $hasCall = $true
             $arguments = $node.ArgumentList.ToString()
             if ($arguments -match 'handledRoute\s*:|"catch-route\.') {
@@ -122,11 +214,6 @@ foreach ($file in $sourceFiles) {
             $counts.direct++
             continue
         }
-        $owner = $clause.Parent
-        while ($null -ne $owner -and $owner.Kind().ToString() -notin $ownerKinds) { $owner = $owner.Parent }
-        $member = if ($null -ne $owner -and $owner.PSObject.Properties['Identifier']) {
-            $owner.Identifier.ValueText
-        } elseif ($null -ne $owner -and $owner.PSObject.Properties['Keyword']) { $owner.Keyword.ValueText } else { '' }
         $fingerprint = ($relative, $member, $clause.ToString() -join [char]31).Replace([string][char]13,'')
         $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($fingerprint))).ToLowerInvariant().Substring(0,20)
         if ($routeName) {
@@ -135,6 +222,7 @@ foreach ($file in $sourceFiles) {
             } else {
                 $hash = $routes[$routeName].original
                 $routedDirect++
+                if ($isScopedRoute) { $scopedTraceOnly++ }
             }
         }
         if ($byHash.ContainsKey($hash) -and $byHash[$hash].file -ceq $relative -and $byHash[$hash].member -ceq $member) {
@@ -177,7 +265,7 @@ $directGap = [Math]::Max(0, $targetCount - $counts.direct - $routedDirect)
 $defaultGap = [Math]::Max(0, $targetCount - $counts.direct)
 Write-Host "Source files: $($sourceFiles.Count); empty catches: $empty."
 Write-Host "Direct writes (legacy syntax including opt-in paths): $legacyDirect / $total ($rawRate%); validated target gap: $directGap."
-Write-Host "Default direct writes: $($counts.direct) / $total ($defaultRate%); trace-only paths: $routedDirect; default target gap: $defaultGap."
+Write-Host "Default direct writes: $($counts.direct) / $total ($defaultRate%); trace-only paths: $routedDirect (including scoped=$scopedTraceOnly); default target gap: $defaultGap."
 Write-Host "Reviewed diagnostic paths: $observed / $eligible ($observedRate%); expected=$($counts.normal); protected=$($counts.protected); unclassified=$($counts.unknown)."
 Write-Host "Breakdown: direct=$($counts.direct), verified sinks=$($counts.structured), verified propagation=$($counts.propagated)."
 if ($unknown.Count) { $unknown | ForEach-Object { Write-Warning "Unclassified catch $_" } }
@@ -187,7 +275,7 @@ if ($invalidRoutes.Count) { $invalidRoutes | ForEach-Object { Write-Warning "Inv
 if ($JsonReport) {
     [pscustomobject]@{
         files=$sourceFiles.Count; total=$total; empty=$empty; legacyDirect=$legacyDirect; legacyDirectPercent=$rawRate;
-        defaultDirectPercent=$defaultRate; traceOnly=$routedDirect; directTargetGap=$directGap; defaultDirectTargetGap=$defaultGap;
+        defaultDirectPercent=$defaultRate; traceOnly=$routedDirect; scopedTraceOnly=$scopedTraceOnly; directTargetGap=$directGap; defaultDirectTargetGap=$defaultGap;
         observed=$observed; eligible=$eligible; observedPercent=$observedRate; counts=$counts;
         mismatchedReviews=$mismatch.Count; staleEvidence=$evidenceIssues.Count; invalidRoutes=$invalidRoutes.Count; details=$details.ToArray()
     } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $JsonReport -Encoding utf8NoBOM
