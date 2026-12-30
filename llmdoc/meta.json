@@ -14,32 +14,32 @@
       "verifiedAt": "2026-12-30T07:12:25.663Z"
     },
     "desktop/capture.mdx": {
-      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
-      "verifiedAt": "2026-12-30T07:12:25.663Z"
+      "validatedRevision": "b200aeb0071b50dbbf2347384aa47fd52c0e2120",
+      "verifiedAt": "2026-12-30T08:03:30.893Z"
     },
     "desktop/surface.mdx": {
       "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
       "verifiedAt": "2026-12-30T07:12:25.663Z"
     },
     "development/checks.mdx": {
-      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
-      "verifiedAt": "2026-12-30T07:12:25.663Z"
+      "validatedRevision": "b200aeb0071b50dbbf2347384aa47fd52c0e2120",
+      "verifiedAt": "2026-12-30T08:03:30.893Z"
     },
     "environment/preflight.mdx": {
       "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
       "verifiedAt": "2026-12-30T07:12:25.663Z"
     },
     "execution/lifecycle.mdx": {
-      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
-      "verifiedAt": "2026-12-30T07:12:25.663Z"
+      "validatedRevision": "b200aeb0071b50dbbf2347384aa47fd52c0e2120",
+      "verifiedAt": "2026-12-30T08:03:30.893Z"
     },
     "execution/remote.mdx": {
-      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
-      "verifiedAt": "2026-12-30T07:12:25.663Z"
+      "validatedRevision": "b200aeb0071b50dbbf2347384aa47fd52c0e2120",
+      "verifiedAt": "2026-12-30T08:03:30.893Z"
     },
     "feedback/logs.mdx": {
-      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
-      "verifiedAt": "2026-12-30T07:12:25.663Z"
+      "validatedRevision": "b200aeb0071b50dbbf2347384aa47fd52c0e2120",
+      "verifiedAt": "2026-12-30T08:03:30.893Z"
     },
     "scheduling/calendar.mdx": {
       "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
@@ -62,28 +62,36 @@
       "verifiedAt": "2026-12-30T07:12:25.663Z"
     },
     "application/updates.mdx": {
-      "validatedRevision": null
+      "validatedRevision": "b200aeb0071b50dbbf2347384aa47fd52c0e2120",
+      "verifiedAt": "2026-12-30T08:03:30.893Z"
     },
     "application/onboarding.mdx": {
-      "validatedRevision": null
+      "validatedRevision": "b200aeb0071b50dbbf2347384aa47fd52c0e2120",
+      "verifiedAt": "2026-12-30T08:03:30.893Z"
     },
     "execution/mcp.mdx": {
-      "validatedRevision": null
+      "validatedRevision": "b200aeb0071b50dbbf2347384aa47fd52c0e2120",
+      "verifiedAt": "2026-12-30T08:03:30.893Z"
     },
     "scripts/adaptations.mdx": {
-      "validatedRevision": null
+      "validatedRevision": "b200aeb0071b50dbbf2347384aa47fd52c0e2120",
+      "verifiedAt": "2026-12-30T08:03:30.893Z"
     },
     "desktop/recovery.mdx": {
-      "validatedRevision": null
+      "validatedRevision": "b200aeb0071b50dbbf2347384aa47fd52c0e2120",
+      "verifiedAt": "2026-12-30T08:03:30.893Z"
     },
     "skydive/media.mdx": {
-      "validatedRevision": null
+      "validatedRevision": "b200aeb0071b50dbbf2347384aa47fd52c0e2120",
+      "verifiedAt": "2026-12-30T08:03:30.893Z"
     },
     "skydive/input-evidence.mdx": {
-      "validatedRevision": null
+      "validatedRevision": "b200aeb0071b50dbbf2347384aa47fd52c0e2120",
+      "verifiedAt": "2026-12-30T08:03:30.893Z"
     },
     "feedback/model.mdx": {
-      "validatedRevision": null
+      "validatedRevision": "b200aeb0071b50dbbf2347384aa47fd52c0e2120",
+      "verifiedAt": "2026-12-30T08:03:30.893Z"
     }
   },
   "convergence": {
