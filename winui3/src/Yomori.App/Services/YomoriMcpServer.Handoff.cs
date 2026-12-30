@@ -67,7 +67,7 @@ public sealed partial class YomoriMcpServer
         {
             var ch = ListRuntimesUnsafe().SingleOrDefault(x => x.Id == channel);
             if (!SkyListenerCurrent(listener) || ch is not { State: "Connected", AgentOnline: true, Server: { } server } ||
-                !RdpTargets.IsLocal(ch.Host) || !Version.TryParse(ch.AgentVersion, out var v) || v < new Version(3, 2, 30) ||
+                !RdpTargets.IsLocal(ch.Host) || !Version.TryParse(ch.AgentVersion, out var v) || v < new Version(3, 2, 31) ||
                 server.CurrentGeneration is not string gen || _queue.Evidence?.Find(channel, args.BatchId, args.RunId) is not { } scope ||
                 scope.End != null || scope.Gap || scope.Current is not { Kind: "script", Attempt: > 0 } item || item.Id != args.RunId ||
                 scope.Live == null || !scope.Live.TryGetTarget(out var run) || run.InstanceId != scope.Instance || run.CompletionReported ||
@@ -83,6 +83,15 @@ public sealed partial class YomoriMcpServer
         if (lease == null) return Err("HANDOFF_UNAVAILABLE");
         var target = lease.Parent.Targets.SingleOrDefault(t => t.Id == channel);
         if (target.Id != channel || lease.Server.CaptureEpoch(lease.Generation) is not int epoch) return Err("HANDOFF_RETIRED");
+        // A lost end receipt quarantines this writer. Probe before admission,
+        // then compare the exact proof again to avoid clearing a newer quarantine.
+        if (!begin && CodexObservationGuard.IdleProofFor(target) is { } proof)
+        {
+            if (!await UnifiedInputSession.VerifyIdleAsync(lease.Server, lease.Generation, epoch).ConfigureAwait(false) ||
+                !lease.Valid || lease.Server.CaptureEpoch(lease.Generation) != epoch || !SkyListenerCurrent(listener) ||
+                !CodexObservationGuard.VerifiedIdle(target, proof)) return Err("HANDOFF_RELEASE_PENDING");
+            await OnUiAsync(_desktop.RefreshAutomationGates).ConfigureAwait(false);
+        }
         using var grant = CodexObservationGuard.BeginHandoff(target, lease.Parent);
         if (grant.Blocked || !lease.Valid) return Err("HANDOFF_BUSY");
         if (begin && !await OnUiAsync(() =>

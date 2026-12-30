@@ -409,7 +409,7 @@ public sealed partial class YomoriMcpServer : IDisposable
         if (tool == "yomori_status" && args.View == "capabilities")
             return Ok(new { input_protocol = "commands", input_request = true, input_client_header = "X-Yomori-Input-Client",
                 run_status = true, wait_events = true, script_stop_evidence_min_agent = "3.2.29",
-                handoff_min_agent = "3.2.30", handoff_timeout_ms = 120000, checkpoint_resume = false,
+                handoff_min_agent = "3.2.31", handoff_timeout_ms = 120000, checkpoint_resume = false,
                 window_identity_min_agent = "3.2.28", input_evidence_min_agent = "3.2.28", window_ref_ttl_ms = 30000 });
         if (tool == "yomori_tasks" && args.Action is "handoff" or "review" or "restart" or "skip" or "continue" or "resume")
             return await HandoffAsync(args, http, acceptedBy).ConfigureAwait(false);

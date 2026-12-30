@@ -29,6 +29,7 @@ impl StopFlag {
         let mut state = self.state.lock().ok()?;
         if state.stopped || state.paused_at.is_some() { return None; }
         let transfer = &mut state.transfer;
+        if transfer.review.as_ref().is_some_and(|t| !t.live()) { transfer.review = None; }
         if matches!(action, "handoff" | "review") && transfer.ticket.is_none() && transfer.review.is_none() && transfer.offer == Some(item) {
             let ticket = Ticket { item, connection: connection.into(), key: key.into(),
                 until: Instant::now() + Duration::from_secs(120), ready: false, decision: None, input: None };
@@ -63,8 +64,8 @@ impl StopFlag {
 
     pub(crate) fn revoke_transfer(&self, connection: &str) {
         if let Ok(mut state) = self.state.lock() {
-            if let Some(t) = state.transfer.review.as_mut().filter(|t| t.connection == connection) {
-                t.until = Instant::now();
+            if state.transfer.review.as_ref().is_some_and(|t| t.connection == connection) {
+                state.transfer.review = None;
             }
             if let Some(t) = state.transfer.ticket.as_mut().filter(|t| t.connection == connection && t.decision.is_none()) {
                 t.until = Instant::now();
@@ -76,7 +77,7 @@ impl StopFlag {
     pub(super) fn take_review(&self, index: i32) -> bool {
         let mut s = self.state.lock().unwrap();
         if s.stopped || s.transfer.ticket.is_some() { return false; }
-        let Some(ticket) = s.transfer.review.take().filter(|t| t.item.0 == index) else { return false; };
+        let Some(ticket) = s.transfer.review.take().filter(|t| t.item.0 == index && t.live()) else { return false; };
         s.transfer.ticket = Some(ticket);
         true
     }
@@ -105,7 +106,8 @@ impl Runner {
     pub(super) fn freeze_item(&self, index: i32, total: i32) -> Option<&'static str> {
         self.cleanup_script_only("交接当前任务");
         let allowed = {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            state.transfer_cleaned = true;
             state.script_exited == Some(true) && !state.subtask_unconfirmed && !state.unverified_descendants
         };
         let started = Instant::now();
@@ -181,4 +183,18 @@ fn review_is_not_immediate_authority_and_cannot_follow_another_item() {
     flag.revoke_transfer("a");
     assert!(!flag.transfer_input("a", key, "owner"));
     assert_eq!(flag.transfer_action("a", (1, 9), key, "continue"), None);
+}
+
+#[test]
+fn cancelled_review_cannot_override_normal_completion() {
+    let key = "12345678123456781234567812345678";
+    for disconnect in [false, true] {
+        let flag = StopFlag::new();
+        { let mut s = flag.state.lock().unwrap(); s.transfer.offer = Some((1, 1)); s.transfer.allow_review = true; }
+        assert_eq!(flag.transfer_action("conn", (1, 1), key, "review"), Some("accepted"));
+        if disconnect { flag.revoke_transfer("conn"); }
+        else { flag.state.lock().unwrap().transfer.review.as_mut().unwrap().until = Instant::now(); }
+        assert!(!flag.take_review(1));
+        assert!(!flag.transfer_pending());
+    }
 }

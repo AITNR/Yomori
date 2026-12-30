@@ -470,6 +470,7 @@ struct ExecState {
     game_alive: Option<bool>,
     exit_code: Option<i32>,
     subtask_unconfirmed: bool,
+    transfer_cleaned: bool,
     descendants: Vec<SnapshotEntry>,
     /// 监控实际命中的真实镜像名（配置里常写中文窗口标题，按名字杀不掉）。
     learned_images: HashSet<String>,
@@ -1229,6 +1230,7 @@ impl Runner {
                 state.game_alive = None;
                 state.exit_code = None;
                 state.subtask_unconfirmed = false;
+                state.transfer_cleaned = false;
             }
             self.raise_task_started(&task.display_name(), index as i32 + 1, total);
             self.raise_status("运行中");
@@ -1400,7 +1402,9 @@ impl Runner {
         if let Some(w)=worker {
             if w.join().is_err() {self.log.trace("agent_subtask_panic",&self.config.command_id,index,1,0);}
         }
-        if seconds.is_some() {
+        // Join the enter dispatch critical section before the next task can
+        // start, even after ordinary completion without a stall guard.
+        {
             let _enter=enter_lock.lock().unwrap();
             cancel.store(true,Ordering::Release); self.stop.signal.notify_all();
         }
@@ -1690,6 +1694,7 @@ impl Runner {
 
         let started = self.stop.active_time();
 
+        let mut pending_launcher = None;
         let confirmation = if let Some(session) = worker_session.filter(|_| track_ok_ap) {
             self.log(&format!("任务「{name}」正在等待 ok-ap 便携版启动工作进程。"));
             let mut found = false;
@@ -1703,7 +1708,12 @@ impl Runner {
                     let worker_pid = worker.pid();
                     self.track(worker, worker_pid, process_names.clone(), &name);
                     if self.config.log_error_screenshot_enabled() { self.set_log_shot_process(log_token, Some(worker_pid)); }
-                    self.untrack(pid);
+                    // Keep the launcher's original handle while it can still produce input.
+                    // A verified worker is not proof of its parent's exit.
+                    if matches!(self.poll_tracked(pid), Some(ProcessStatus::Exited(_))) {
+                        self.untrack(pid);
+                    }
+                    else { pending_launcher = Some(pid); }
                     pid = worker_pid;
                     if let Some(tracker) = game_tracker.as_deref_mut() { tracker.begin(pid); }
                     self.log(&format!("任务「{name}」已接续跟踪 ok-ap 工作进程，PID：{pid}。"));
@@ -1779,6 +1789,12 @@ impl Runner {
                 return RunOutcome::StopRequested;
             }
 
+            if let Some(launcher) = pending_launcher {
+                if matches!(self.poll_tracked(launcher), Some(ProcessStatus::Exited(_))) {
+                    self.untrack(launcher);
+                    pending_launcher = None;
+                }
+            }
             let Some(status) = self.poll_tracked(pid) else {
                 let message = "进程登记已丢失，无法确认执行结果";
                 self.mark_task_error(&format!("任务「{name}」{message}。"));
@@ -1887,7 +1903,7 @@ impl Runner {
                         *script_exited = task.uses_script_exit_cleanup();
                         {
                             let mut state = self.state.lock().unwrap();
-                            state.script_exited = Some(true);
+                            state.script_exited = (state.tracked.len() == 1 && state.tracked[0].pid == pid).then_some(true);
                             state.exit_code = code;
                             if self.stop.take_review(index) {
                                 *script_exited = false; // the explicit review replaces normal close-on-exit
@@ -2436,8 +2452,9 @@ impl Runner {
     /// 停止路径的统一收尾：脚本进程 → 后代 → 监控命中的真实镜像名 → 配置登记的清理名单。
     /// 仅停模式只处理有原始句柄的脚本。交接中断时已做过一次定向清理，不能扩大范围。
     fn cleanup_for_stop(&self) {
-        if self.stop.transfer_pending() { return; }
-        if self.stop.is_script_only() {
+        let transfer = self.stop.transfer_pending();
+        if transfer && self.state.lock().unwrap().transfer_cleaned { return; }
+        if transfer || self.stop.is_script_only() {
             self.cleanup_script_only("仅停止脚本");
         } else {
             self.cleanup_for_tasks("停止执行");
