@@ -1,9 +1,11 @@
 ---
-description: 面板过滤与原始日志归档、GPU 日志模型的职责，以及任务完成通知由谁发送。
+description: 脚本日志适配的样本与验证、面板过滤与原始日志归档、GPU 日志模型的职责和任务完成通知。
 kind: architecture
 code:
   paths:
     - winui3/src/Yomori.App/Services/ExternalLogTail.cs
+    - winui3/src/Yomori.App/Services/AgentLogProjector.cs
+    - winui3/agent-rs/src/logtail.rs
     - winui3/src/Yomori.App/Services/NotificationCenter.cs
     - winui3/src/Yomori.App/Models/ExternalLogProjector.cs
     - winui3/tests/NotificationChecks/Program.cs
@@ -22,11 +24,11 @@ code:
 
 先分清三条数据流。面板没显示，不代表没有归档；归档里有一行文字，也不证明拿到了完整原始字节。
 
-- **面板**：`RunLogFeedback.OnExternalLogLine` 先尝试文本归档，再检查 `PanelText`。本地待展示队列保留最近 4000 条，每次 `Drain` 最多处理 500 条。这不是文件容量限制。
+- **面板**：本机 `RunLogFeedback.OnExternalLogLine` 先尝试文本归档，再检查 `PanelText`。本地队列保留最近 4000 条，每次 `Drain` 最多处理 500 条。会话端由 Rust 代理经 TCP 发送 `log` 帧，`AgentSessionGateway` 区分来源序号和投影序号，投影队列保留最近 4000 条。`PollChannelAsync` 处理通道结果。重连可补最近状态，不补历史展示行。这些限制不是文件容量。
 - **文本归档**：`ExternalLogFilter.ShouldArchive` 默认过滤 TRACE、DEBUG，保留未知级别。远端 `ArchiveChannelLog` 优先使用 `ArchiveMessage`。历史异常详情优先复用有效结果，需要补分析时读文本档。
 - **原始字节**：`RawLogArchive` 保存已采集的字节范围，`.rawlog` 缺少完成证据时不能认定完整。它不是面板、模型、通知或截图的输入。
 
-## 新脚本的外部日志适配从哪里开始？
+## 脚本日志适配要准备哪些样本？
 
 查 `winui3/docs/external-log-adapter-guide.md` 的识别机制、接入步骤和验证章节。先用实际脚本版本与日志入口核对本地、代理两条路径，统计原始行的形状，再为规则保留脱敏的正例、反例和展示前后对照。不要拿主控追加前缀的归档文本冒充脚本原文。是否另写计划书按[开发流程](../development/checks.mdx)查项目规则。
 

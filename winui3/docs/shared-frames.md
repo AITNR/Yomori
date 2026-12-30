@@ -2,19 +2,19 @@
 
 > 新接入先看[统一帧工具](window-mcp.md)与[接口发现](../../llmdoc/execution/mcp.mdx)。当前主控公开 `yomori_frames`，单槽使用 `open/acquire/release/close`，连续管道使用 `pipe_open/pipe_status/pipe_close`。下文的 `yomori_window_frames_open` 和 `yomori_frame_stream` 是旧调用兼容入口，不要求 `tools/list` 列出它们。不可直接互换新旧参数。
 
-## 独立窗口 v2（本地试装）
+## 独立窗口 v2
 
-按下文准备连接及硬件 LUID。在 `yomori_frame_stream.open` 的 `window` 对象中添加 `access:"observe"`，可另传 `window_ref`；仅支持只读 D3D11。单槽 `yomori_window_frames_open` 在顶层添加 `access`（observe 或 control）、可选 `window_ref` 和 `format`（d3d11 或 bgra8）。两种模式均不依赖查看器纹理。仅 control 在前台帧归还确认后可申请租约。操作前核对 `forInput`。
+在 `yomori_frames` 中，单槽 `open` 的窗口参数放在顶层；双槽 `pipe_open` 放在 `window` 对象内。显式指定硬件 `adapter_luid` 时，带 `window_ref` 或单槽 `format` 必须同时指定 `access`。只读使用 `observe`；单槽还支持 `control`，格式为 `d3d11` 或 `bgra8`。双槽只读，只支持 D3D11，不传 `format`。两种模式都不依赖查看器纹理。`forInput` 描述帧用途，不是客户端输入授权。
 
-代理按窗口生命周期、访问方式与显卡区分最多八个来源；3 秒空闲释放采集资源，35 秒移除绑定。仍受主控八路、256 MiB 限制。多读者可共享同一观察来源，但不能合并控制与观察。窗口平移允许只读在下一帧重新核对，布局或尺寸变化需重开。未传 access 时使用下面的 v1 规则。
+代理按窗口生命周期、访问方式与显卡区分最多八个来源；3 秒空闲释放采集资源，35 秒移除绑定。仍受主控八路、256 MiB 限制。多读者可共享同一观察来源，但不能合并控制与观察。窗口平移允许只读在下一帧重新核对，布局或尺寸变化需重开。显式传 LUID 且不指定访问方式的只读请求使用下面的 v1 规则；自动选卡时主控可自行协商 v2。
 
-适用于声明 `frameProtocol: direct_gpu_v1` 的主控和配套 Rust 会话代理。免令牌订阅、区域读回和源时间复核已进入本地试装包，尚未正式发布。`open` 成功不代表已取得新帧。请遵守各游戏的用户协议，用自己的号。
+适用于声明 `frameProtocol: direct_gpu_v1` 的主控和配套 Rust 会话代理。具体能力以当前连接探测为准。`open` 成功不代表已取得新帧。请遵守各游戏的用户协议，用自己的号。
 
 ## 准备
 
 在「设置 → 开发者」启用本机 MCP，连接 `direct_gpu` 通道。只查看时不要开启控制。客户端与主控须在同一 Windows 用户、同一主会话内运行。连接主控显示的回环地址，不经代理，不带浏览器 `Origin`，`Host` 须匹配回环地址和监听端口。回环不区分本机用户，免令牌控制意味着其他可访问端口的本机进程也可请求控制。
 
-用 `yomori_status` 核对通道 ID、模式和 `frameFormats`。`frameAccess: loopback` 表示本机默认免令牌；`bearer` 表示用户在主控启动前显式设置了 `YOMORI_MCP_TOKEN`，每次帧请求须发送 `Authorization: Bearer <token>`。帧接口不接受 URL 令牌。不要记录令牌、流 ID、租约或资源名。旧版没有 `frameAccess` 时，不能用 `tokenRequired: false` 推断允许免令牌订阅；例如 `dev.24` 仍须配置令牌才能订阅。
+用 `yomori_status` 核对通道 ID、模式和 `frameFormats`。`frameAccess: loopback` 表示本机默认免令牌；`bearer` 表示主控启动时配置了 `YOMORI_MCP_TOKEN`。此时每次请求都要认证，推荐发送 `Authorization: Bearer <token>`。不要把令牌放进 URL，也不要记录令牌、流 ID、租约或资源名。旧版没有 `frameAccess` 时，不能用 `tokenRequired: false` 推断允许免令牌订阅。
 
 声明支持不代表显卡已就绪，以 `open` 和新帧响应为准。GPU 应用按实际 LUID 打开 AMD 或 NVIDIA 的硬件 D3D11 设备，不需要 CUDA，不允许换卡重试。需要图片的 AI 请使用[通道区域截图或窗口 PNG](window-mcp.md)，不要把本机纹理句柄发给模型。
 
@@ -22,9 +22,15 @@
 
 ## 独立只读窗口开流（可选，需配套代理）
 
-通过 `tools/list` 确认 `yomori_window_frames_open` 存在。保持本机 `direct_gpu` 通道连接，客户端从本次 DXGI 枚举选择硬件卡，将 LUID 的高低 32 位按原位组合为有符号 64 位整数，再传规范十进制字符串。不要保存上次启动的 LUID。请求仅含 `channel_id`、`process_exe` 和 `adapter_luid` 三个字符串，不传 `action`、`format`、`for_input` 或租约。沿用帧接口回环和 Bearer 检查。
+通过 `tools/list` 确认 `yomori_frames` 支持 `open`。保持本机 `direct_gpu` 通道连接。通常按下方示例自动选择显卡；若要固定硬件，从本次 DXGI 枚举取得 LUID，将高低 32 位按原位组合为有符号 64 位整数，传规范非零十进制字符串，不沿用上次启动值。
 
-此入口不要求预览已启动，仍要求唯一前台窗口。成功后核对 `adapterLuid`、`scope=window`、`format=d3d11`、`forInput=false`，使用下文 `yomori_frames` 的 acquire、release、close，不再调用普通 open。首帧才创建窗口 WGC，开流成功不等于首帧通过。每个代理连接的独立采集器一次绑定一个窗口和显卡，约 3 秒空闲后释放采集资源。输入租约占用、硬件不符或代理不支持时拒绝，不换路径。该入口仍逐帧请求，不是持续推流或输入授权。
+固定硬件的 v1 只读请求示例（替换三个占位值）：
+
+```json
+{"action":"open","scope":"window","channel_id":"<channel>","process_exe":"Example.exe","adapter_luid":"<luid>"}
+```
+
+此形式不传 `access`、`format` 或 `window_ref`，要求唯一前台窗口且无输入租约。成功后核对 `adapterLuid`、`scope=window`、`format=d3d11`、`forInput=false`，直接使用同一流执行 `acquire`、`release`、`close`。首帧才创建窗口 WGC。硬件不符或代理不支持时停止，不换路径。
 
 ## 调用示例
 
@@ -71,7 +77,7 @@ def read_one(call, consume, channel_id, process_exe):
 
 ## 窗口控制与预算
 
-默认只读。需要控制时在 `open` 指定 `scope: window` 和 `for_input: true`，主控必须允许控制。首次成功 `release` 后，使用其 `windowBinding`、`sessionGeneration` 和 `frameSeq` 单独申请窗口租约。后续观察沿用同一流。`sourceSeq` 不授予输入权限。结束时先用原租约释放键鼠并关闭租约，再关闭流；关闭流不代替释放输入。
+默认只读。窗口控制帧可在 `open` 中指定 `access: "control"`；若同时传 `for_input`，必须为 `true`。`release` 归还帧，返回的 `windowBinding`、`sessionGeneration`、`frameSeq` 不替代 `window_ref`。当前公开接口不提供单独申请窗口租约的动作。直接输入只走 [yomori_input](window-mcp.md)，单独检查目标、投递与释放。关闭帧流不能代替释放输入。
 
 主控最多同时分配 8 个流或一次性 PNG 请求，像素缓冲区合计上限 256 MiB。1920×1080 下每个 D3D11 流的两张纹理约 15.82 MiB；BGRA 流的写入纹理、读回暂存和共享映射约 23.73 MiB。预算不包含 WGC 帧池、驱动、应用副本或 PNG 编码。没有读请求时不额外复制。窗口采集器空闲约 3 秒释放，未归还帧 5 秒、空闲流 30 秒失效，主控每秒清理。外部进程仍持有的旧资源无法强制收回，不再写入或向其他订阅复用。
 
@@ -100,12 +106,12 @@ def read_one(call, consume, channel_id, process_exe):
 
 ## 可选的双槽只读窗口流：window_pipe_v1
 
-先从 `tools/list` 确认 `yomori_frame_stream`。仅在本机回环按现有 Bearer 配置调用。该工具不改变 `direct_gpu_v1`，也不授予输入权限。首次借用才启动预取，之后取最新可用帧，不保证采集发生在请求之后。不支持时直接报错，不切换来源。
+从 `tools/list` 确认 `yomori_frames` 支持 `pipe_open`、`pipe_status`、`pipe_close`。仅通过本机回环按现有令牌配置调用。首次借用才启动预取，之后取最新可用帧，不保证采集发生在请求之后。不授予输入权限，不支持时不切换来源。
 
-1. `open` 仅传 `action: "open"`、读者进程号 `client_pid` 和对象 `window`。对象内只有 `channel_id`、`process_exe` 和有符号十进制字符串 `adapter_luid`。核对响应的协议、通道、代次、尺寸、硬件、`format: "d3d11"` 和 `forInput: false`。
+1. 顶层只传 `action: "pipe_open"`、读者进程号 `client_pid` 和对象 `window`。对象内必填 `channel_id`、`process_exe` 和有符号十进制字符串 `adapter_luid`。v2 可加 `access: "observe"`，此时可再传 `window_ref`。核对响应的协议、通道、代次、尺寸、硬件、`format: "d3d11"` 和 `forInput: false`。
 2. 读者与主控必须是同一 Windows 用户、同一会话。连接本机 `pipe`，反查 `serverPid` 和 `serverStarted`。5 秒内将 `secret` 从十六进制解成 32 字节发送一次。服务端核对进程身份、创建时间和密钥后才返回两个各 32 字节的 ASCII 资源后缀。不得把握手信息、资源名或票据写入日志或命令行。
 3. 按 `Local\YomoriRead_` 前缀只读打开两张纹理。每次发送字节 `1`，读满 25 字节小端票据：槽号 u8、版本 i64、源序号 i64、采集时间 Unix 毫秒 i64。检查槽号、递增版本与序号和帧龄。仅在取得互斥键 1 后同步处理，提交复制并释放到键 0，原样回传票据，收到字节 `1` 才使用结果。每次只借一帧，不保留借用指针。
-4. `status` 和 `close` 只传 `action` 与 `stream`。前者返回 `connected/confirmed/dropped`，后者须核对 `closed: true`。借还约 5 秒、空闲约 30 秒超时；错误票据、失联或来源失效会结束流。失败时也应释放本地资源并请求关闭。
+4. `pipe_status` 和 `pipe_close` 只传 `action` 与 `stream`。前者返回 `connected/confirmed/dropped`，后者须核对 `closed: true`。借还约 5 秒、空闲约 30 秒超时；错误票据、失联或来源失效会结束流。失败时也应释放本地资源并请求关闭。
 
 [C++17 参考读者](../tools/frame-sdk/window_pipe.hpp)面向 Windows x64，链接 `dxgi.lib d3d11.lib`。调用方负责 MCP 协商与关闭，`yomori::window_pipe::read` 负责单次借还。
 
@@ -113,11 +119,11 @@ def read_one(call, consume, channel_id, process_exe):
 
 ### 指定窗口连续视频流（可选）
 
-更新主控和通道代理（3.2.25），重连通道，在「设置 → 开发者」打开「指定窗口连续视频流」。新装和旧配置缺字段时均关闭。上限默认 30 FPS，可设为 1–60 FPS；是每个源的目标上限，实际速度取决于窗口刷新、GPU 和客户端。开启后请重新 `open`，已有普通流不自动升级。关闭会结束连续流，重新开流即可按原方式读取。开流失败时先核对目标、硬件和代理版本，不会自动改读桌面或控制帧。
+使用配套主控和代理（3.2.25 起），升级后重连通道，在「设置 → 开发者」打开「指定窗口连续视频流」。新装和旧配置缺字段时均关闭。上限默认 30 FPS，可设为 1–60 FPS；是每个源的目标上限，实际速度取决于窗口刷新、GPU 和客户端。开启后请重新 `pipe_open`，已有普通流不自动升级。关闭会结束连续流，重新开流即可按原方式读取。开流失败时先核对目标、硬件和代理版本，不会自动改读桌面或控制帧。
 
 只影响 `yomori_frame_stream(action=open)` 和等价的 `yomori_frames(action=pipe_open)` 双槽接口，不改变单槽和截图。无需更改握手和票据。与窗口输入租约并用时在 `window` 传 `access:"observe"`，必要时加 `window_ref`；未传 `access` 的旧入口仍要求唯一前台窗口、无窗口租约。视频票据不能用于申请输入。
 
-仅打开设置或预留管道不会启动持续采集。首次借帧才开始，最后一个活跃读者退出后停止。输入与视频分开处理；慢读者会跳帧，检查 `status.dropped`。以源序号差除以 10000 得到毫秒间隔，并核对实际画面变化。静止窗口可能没有新画面，超时或窗口身份变化时须重新开流，不会重复旧帧。订阅时可能增加 CPU、GPU 和显存占用；不提供录制、编码或网络转发。
+仅打开设置或预留管道不会启动持续采集。首次借帧才开始，最后一个活跃读者退出后停止。输入与视频分开处理；慢读者会跳帧，检查 `pipe_status` 返回的 `dropped`。以源序号差除以 10000 得到毫秒间隔，并核对实际画面变化。静止窗口可能没有新画面，超时或窗口身份变化时须重新开流，不会重复旧帧。订阅时可能增加 CPU、GPU 和显存占用；不提供录制、编码或网络转发。
 
 **指定进程激活。** 开流后，`yomori_window(action=activate)` 重复激活已在前台的同一窗口（按唯一进程或有效 `window_ref`）时，代理复核通过的连续管道保留原 `stream`，无需重开。确需从后台切回时只有 `access:"observe"` 的有效绑定可以保留；普通前台限定流不能跨失焦继续使用。激活仍撤销旧控制凭证，后续输入要重新观察。再次按引用激活前重新列举窗口。窗口被重建、目标不符、激活结果不确定、关闭、恢复、急停或断线时不要复用失效管道。不要自动重放激活动作。
 
@@ -129,15 +135,15 @@ def read_one(call, consume, channel_id, process_exe):
 
 ### 同源多读者（P2.2）
 
-每个客户端单独 `open`、握手、借还和关闭。主控每次开流都重新向代理核验。仅同一监听周期、通道、代理连接与代次、停止代次、直连桥、账户 SID、进程名、窗口绑定、尺寸及硬件 LUID 完全一致的只读管道共用采集。新读者从首次请求之后开始的采集轮次加入，不补发历史帧。窗口或连接失效时整组停止；单个读者断开不撤销其他读者。
+每个客户端单独 `pipe_open`、握手、借还和关闭。主控每次开流都重新向代理核验。仅同一监听周期、通道、代理连接与代次、停止代次、直连桥、账户 SID、进程名、窗口绑定、尺寸及硬件 LUID 完全一致的只读管道共用采集。新读者从首次请求之后开始的采集轮次加入，不补发历史帧。窗口或连接失效时整组停止；单个读者断开不撤销其他读者。
 
-N 个读者占用 N 个全局名额，像素预算为 `(1 + 2 × N) × 宽 × 高 × 4` 字节。每组只有一张代理输入纹理，每个读者两张独立只读输出，纯显存路径不建 CPU 暂存。旧版逐帧接口、显示器和控制帧不加入该组。预算不是驱动实测显存。
+N 个读者占用 N 个全局名额，每个读者独占两张只读输出。普通双槽管道每组共享一张输入纹理，像素预算为 `(1 + 2 × N) × 宽 × 高 × 4` 字节；连续发布模式共享两张输入纹理，按 `(2 + 2 × N) × 宽 × 高 × 4` 估算。单槽拉帧、显示器和控制帧不加入该组。预算不是驱动实测显存。
 
-## 移动或点击释放后的窗口帧
+## 窗口控制帧的序号与诊断
 
-仅适用于窗口控制槽和 GPU 控制 PNG。`yomori_frames` 的 `acquire` 在原有 `stream` 与 `after_seq` 之外传 `after_input_sequence`（最近一次成功点击，或已协商 `move_frame_sync` 且 `move_sync_available:true` 的移动序号）。沿用同一控制流；归还槽时仍用 `source_seq`，确认后返回的 `frameSeq` 才能用于输入。`yomori_window_screenshot` 使用原控制 PNG 路径，同时传 `lease_id` 和 `after_input_sequence`。
+`yomori_frames` 的 `acquire` 只在窗口控制槽接受正整数 `after_input_sequence`。这是配套输入协议的顺序约束，不是 `request_id`、投递计数或帧序号。没有对应的输入序号时不要填写。`after_seq` 仍传上次归还的 `sourceSeq`，归还时用 `source_seq`。
 
-源帧时间必须严格晚于 `moved_at_100ns` 或 `released_at_100ns` 和本次代理取帧采样时间。同一租约内可复用该序号等待多帧，仍须推进流游标。新移动替换旧移动，新点击撤销旧移动和旧点击；停止、换代、关闭或过期后不得复用。超时不回退缓存。只读 `yomori_frame_stream`、桌面、CPU 截图不支持该约束。
+当前公开截图工具是 `yomori_screenshot`，不提供 `lease_id` 或 `after_input_sequence`。只读双槽和桌面拉帧也不支持此约束。超时、停止、换代或来源失效时不要复用旧帧；新帧不能单独证明输入生效。
 
 协商 `frame_diagnostics` 后，窗口控制槽 `acquire` 可加 `diagnostics:true`，无须设置环境变量。响应 `diagnostics` 中 `acquire_work_us` 包含主控取帧和交付；`capture_rpc_us` 包含代理排队 `queue_us` 和工作 `agent_work_us`，不要累加。`capture_wait_us`、`clock_us`、`copy_submit_us` 分别为等待候选、时钟复核、代理导出调用的 CPU 侧耗时，不是 GPU 执行完成时间。`frame_delivery_us` 是主控交付调用耗时；归还时另报 `confirmation_us`，包含确认和复核。端到端往返由调用方自行计时。
 

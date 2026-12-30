@@ -8,6 +8,10 @@ code:
     - winui3/src/Yomori.App/Services/YomoriMcpServer.Scripts.cs
     - winui3/tests/RunnerMemoryChecks/McpBrowseChecks.cs
     - winui3/src/Yomori.App/Services/YomoriMcpServer.cs
+    - winui3/src/Yomori.App/Services/YomoriMcpServer.ChannelAgent.cs
+    - winui3/src/Yomori.App/Services/YomoriMcpServer.Frames.cs
+    - winui3/src/Yomori.App/Services/YomoriMcpServer.FramePipe.cs
+    - winui3/src/Yomori.App/Services/WindowFrameOpen.cs
     - winui3/src/Yomori.App/Services/YomoriMcpServer.Configuration.cs
     - winui3/src/Yomori.App/Services/YomoriMcpServer.Skydive.cs
     - winui3/src/Yomori.App/Services/LocalMcpAccess.cs
@@ -44,3 +48,5 @@ code:
 - 通道摘要不读取日志，任务摘要必须指定一个通道，不返回完整参数和路径。默认每页 10 项、上限 50；身份或顺序变化就丢弃游标。普通项全局从 1 编号，禁用项占位，收尾不编号。操作前重查，不凭旧页序号重放。
 - `RunEvidence` 是内存运行证据，不能替代旧持久回执库的人工结案流程。缺失脚本的跳过、访问失败与成功是不同结果。重启后无法证明原运行状态时保留未知。
 - 直接桌面截图在共享源不可用时可能走 `agent_fallback`，不能将此保证推广到指定窗口。旧全屏票据、`action/steps` 与专用包装器设置不是通用输入或脚本更新契约。窗口身份用当前引用，不猜句柄。配置令牌、调用方、访问来源和预期修订分别核对。
+- 帧工具只发现 `yomori_frames`。单槽 `open` 与双槽 `pipe_open` 的窗口字段层级不同，旧分派名不是发现条件。普通桌面鼠标组与包含键盘、文字或原始相对位移的组分开核验；帧回执不能授权输入。
+- `agent_check` 返回检查快照。`agent_deploy` 只在 `can_register` 时尝试注册登录任务，不安装载荷，不证明代理已在线。继续按[代理预检](../environment/preflight.mdx)核对原目标。

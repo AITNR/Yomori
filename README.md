@@ -27,7 +27,7 @@ _✨ 二游脚本统合管理器 ✨_
 
 Yomori 是面向 Windows 的二游脚本统合管理器。它把脚本配置、任务队列、远程桌面和执行记录集中到同一个 WinUI 3 应用里。可以在当前桌面运行任务，也可以把任务分配给其他 Windows 账户或电脑。每条会话通道使用独立的桌面和输入焦点，多个通道可以并行执行。
 
-本文适用于 **v2.6.0**。完整变更见 [v2.6.0 发布说明](https://github.com/AITNR/Yomori/releases/tag/v2.6.0)。
+下方固定下载链接和[发布说明](https://github.com/AITNR/Yomori/releases/tag/v2.6.0)对应 **v2.6.0**。当前分支的功能可能与该发行版不同，请按所用版本核对[更新日志](winui3/CHANGELOG.md)。
 
 ![画面页：主画面与侧栏缩略画面](docs/images/screenshot-multiview.png)
 

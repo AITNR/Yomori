@@ -19,7 +19,7 @@ P1b 模块化迁移：四族选择描述和工厂均登记于 `Modules/ScriptAda
 5. 解析永不抛异常。不认识的行返回 `ExternalLogProjection.Pass` 原样放行；关键字命中、WARNING、ERROR 不得因降噪规则被丢弃。
 6. 输出必须幂等。主控端会对老代理发来的行再投一次，已精简文本不得被二次加工。
 7. 先取得真实日志样本并完成行形状统计，再编写规则。每条规则须能指向样本中的实测行。
-8. 修改代理链接复用的 `Models/`、`Services/`、`Helpers/` 后，先按当前载荷身份逻辑核对部署结果。`RdpSessionService.IsAgentPayloadCurrent()` 通过 `FindCurrentAgentPayload()` 筛选 Rust 代理，再由 `AgentPayloadIdentity.Matches()` 比较随包与已部署同名 EXE 的文件长度和 SHA-256；任一文件缺失或读失败都判为不一致并触发替换。当前这条路径不以 `<AgentVersion> +1` 作为判定条件。
+8. C# 日志适配器在主控运行，测试工程链接这些源码不代表 Rust 代理也会链接。若改动涉及代理侧采集或协议，分别核对 `winui3/agent-rs/`、配套主控和部署副本，见第 9 节。
 9. 实施范围与是否需要计划书按[项目规则](../../AGENTS.md#工作流程)判断。常规适配在既有文档或用例保留脱敏证据。需要编译的验证仅在 GitHub Actions 完成，区分本地源码检查、云端测试和真机结果；提交与推送另需授权。
 
 ## 1. 术语与边界
@@ -50,18 +50,18 @@ P1b 模块化迁移：四族选择描述和工厂均登记于 `Modules/ScriptAda
 ### 2.2 数据流
 
 ```
-脚本日志文件（构造 ExternalLogTail 时按显式线索选择一次）
-  → ExternalLogTail 逐行读（BOM / 编码 / \r 进度刷新 / 超长行）
-  → ExternalLogFilter.Parse（规整、级别、关键字）
-  → [view == raw 时原样返回]
-  → 仅未绑定且仍有预算时调用 DetectByContent（最多前 32 行）
-  → 命中：adapter.Project(raw) → ExternalLogLine（Compact / SourceTime / NodeText=原始行）
-    未命中：ExternalLogProjector.Project（MaaFW 投影或 Pass），逐行等价
-  → ScriptRunner 发 TaskExternalLogLine
-  → ① 归档（实际发出的行优先写 `ArchiveText`/`NodeText`；被 `MetaOnly` 过滤的头行不产生记录）
-    ② AgentLogProjector / AgentSessionGateway（远程）与 MainViewModel（本地）过桥或直达
-  → RdpLiveLog → RdpChannelSession.ExternalLogs
-  → RdpChannelPage 单行或双行模板
+本机：脚本日志文件 → ExternalLogTail → ExternalLogPipeline
+  → ScriptRunner.TaskExternalLogLineRead → RunLogFeedback.OnExternalLogLine
+  → 尝试文本归档；有面板正文时排队，由 Drain 分批显示
+
+会话：目标账户日志文件 → Rust logtail.rs / runner.rs → TCP log 帧
+  → AgentSessionServer → AgentSessionGateway.ProjectIncomingLog
+  → AgentLogProjector → EnqueueProjected（按投影结果重新编号）
+  → MainViewModel.PollChannelAsync → 通道文本归档和面板显示
+
+主控投影：raw 视图不做深度适配；其他视图先按显式线索绑定，
+  未绑定且仍有预算时探测内容（最多前 32 行）。命中后调用适配器，
+  否则走通用投影。原始字节归档独立于这条展示链。
 ```
 
 ### 2.3 与 MaaFramework 投影器的关系
@@ -127,14 +127,9 @@ public interface IExternalLogLabelAware { void SetLabels(LogLabelMap labels); }
 
 `RdpLogRow` 的 Compact 分支置空 `Task` 与 `Level`，正文 `NoWrap` + `CharacterEllipsis`，元信息行折叠；非 Compact 分支保持原映射与 `Wrap` / `None`，逐像素不变。
 
-### 3.4 兼容矩阵
+### 3.4 兼容边界
 
-| 代理 | 主控 | 结果 |
-|---|---|---|
-| 新 | 新 | 深度适配单行形态 |
-| 旧 | 新 | 老行无 `Compact` → 两行旧形态，不崩 |
-| 新 | 旧 | 老主控忽略 `Compact` → 两行旧形态，不崩 |
-| 旧 | 旧 | 现状 |
+`Compact` 是展示属性，不是代理版本判断。当前主控可对代理回传的原始行重新投影，缺少该字段不代表只能显示两行。分别测试未命中、已精简、缺字段和缺少能力的输入；旧主控能否展示新样式需以对应版本实测为准。不要把展示协议与独立的 `rawLogV1` 混为一谈。
 
 ## 4. 识别机制
 
@@ -265,7 +260,7 @@ Yomori.LogChecks/Program.cs 直接列出并执行四族目录、规则顺序、�
 
 ci.yml 可以先尝试受信成功记录和依赖复用。解析或复用探针步骤允许继续，但记录步骤失败不会触发重跑验证；只有工作流本身定义的后续完整校验步骤才会按既定流程执行。主构建的 ci_parallel.py 对 host、agent、checks 三车道任一非零都返回失败，build.yml 随即停止打包。验证结论必须引用 Actions 运行 ID、作业结论和实际日志，不得用本地未运行替代。
 
-Services、Helpers、Models 与 Modules/ScriptAdapters 改动是否进入代理副本，仍按对应工程的链接和当前载荷身份比较核对。该日志专项不要求修改 `<AgentVersion>`，也不把版本号变化当作代理已更新的证据。
+两个 C# 测试工程验证主控规则。涉及 Rust 采集时另核对代理工程、传输帧和真实部署结果，不能用主控测试通过替代。
 
 ### 8.2 适配专项断言清单
 
@@ -298,7 +293,7 @@ Services、Helpers、Models 与 Modules/ScriptAdapters 改动是否进入代理�
 
 安装入口 `AgentAutoDeploy.cs` 的当前调用是 `AutoDeployForInstall()`，它在 `AgentAutoDeploy.cs:125` 调用 `RdpSessionService.AutoDeployForInstall()`；安装部署方法随后调用 `FindCurrentAgentPayload()` 决定复用还是重铺。`RdpSessionService.IsAgentPayloadCurrent()` 是同一底层判定的独立方法，不是该安装入口的直接调用。两条方法最终都依赖 `IsRustAgentPayload` 与 `AgentPayloadIdentity.Matches()` 比较随包和已部署的同名 Rust 代理 EXE。`AgentPayloadIdentity.SameFile` 先比文件长度，再比 SHA-256，任一文件不存在或读取失败都按不一致处理。当前这条路径不走 `AgentVersionInfo.Same`，也不要求 `<AgentVersion> +1`。
 
-部署顺序：发布包含新代理载荷的版本 → 用户升级（安装器或 `AgentAutoDeploy` 重铺载荷）→ **注销目标账户重连**。部署前先由载荷身份比较决定复用还是替换，磁盘文件替换后，内存中的旧代理不会自行更换。若升级时任务正在执行，`StopAgentProcess` 会拒绝部署，需先「停止执行」，再到「通道管理」点「部署会话代理」，最后注销重连。`EnsureAgentPayload` 在载荷被占用时会退到备用槽 `%ProgramData%\Yomori\agent_b` 并改自启项。
+覆盖安装与手动部署不同。先停止任务并确认退出。安装路径即使发现相同载荷也先调用 `TryStopAgentForInstall` 强停本机旧代理，失败则中止；手动部署仍有执行中保护。注册登录任务后可尝试拉起已登录会话的代理；未登录的账户在下次登录时启动。核实自启项实际指向的副本、在线版本及回执，仍使用旧进程时再保存工作并重新登录。
 
 排障须知：当前 Rust 代理载荷以 `AgentPayloadIdentity.Matches` 的同名 EXE 文件长度和 SHA-256 为准，不能用 mtime 推断新旧。旧托管全量副本时期才适用 DLL、`VersionInfo.ProductVersion` 尾 commit hash 或二进制字节搜索；Git Bash 无 `strings`，`strings dll | grep -c` 会静默得到 0。CI 产物的 mtime 是 UTC，不可作为任何载荷的新旧判据。
 

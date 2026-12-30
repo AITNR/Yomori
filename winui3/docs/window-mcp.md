@@ -16,9 +16,11 @@
 
 ## 按通道查询执行证据（代理 3.2.29 起）
 
-`yomori_tasks {"action":"start","channel":"example","tasks":["<持久任务ID>"]}` 返回的 `batchId` 表示受理批次，预检仍可能失败。旧队列和日历的执行记录均可查；查询不启动任务、不改配置。用 `yomori_status {"view":"run","channel":"example","batch_id":"<批次>","detail":true}` 读取状态和每一项 `runId`；本机组用 `local`。`taskId` 来自执行快照，未配置的等待或收尾项不虚构持久 ID。`kind=finish` 是收尾。按 `run_id` 选择历史项，`currentRunId` 始终指向该执行组最后观察到的项。
+`yomori_tasks {"action":"start","channel":"example","tasks":["<持久任务ID>"]}` 返回的 `batchId` 表示受理批次，预检仍可能失败。以下 `<batch>` 替换为返回的 12 字符 `batchId`，`<run>` 替换为对应的 32 位小写十六进制 `runId`，不要填任务 ID。
 
-`yomori_tasks {"action":"wait","run_id":"<实例>","after_seq":7,"timeout_ms":5000}` 只等待该执行组有新事件或结束，传上次的 `next_seq`；超时 `changed=false`，游标落后且 `gap=true` 时重读快照。最多同时等待 16 个请求，每次最多 15 秒。按执行组保留最近 128 条脱敏事件，单次最多 64 条。重启或记录淘汰后 `RUN_NOT_FOUND` 不表示任务未执行。事件只包含类别、时间、序号、原因和实例关联，不返回原始脚本输出。
+旧队列和日历的执行记录均可查；查询不启动任务、不改配置。用 `yomori_status {"view":"run","channel":"example","batch_id":"<batch>","detail":true}` 读取状态和各项 `runId`；本机组用 `local`。`taskId` 来自执行快照，未配置的等待或收尾项不虚构持久 ID。`kind=finish` 是收尾。按 `run_id` 选择历史项时，`currentRunId` 仍指向该执行组最后观察到的项。
+
+`yomori_tasks {"action":"wait","run_id":"<run>","after_seq":7,"timeout_ms":5000}` 传上次的 `next_seq`。仅在游标与当前序号相等、执行组未结束且指定实例仍活动时等待新事件；没有 `run_id` 时须同时传 `channel` 和 `batch_id`。超时 `changed=false`，游标落后且 `gap=true` 时重读快照。最多同时等待 16 个请求，每次最多 15 秒。按执行组保留最近 128 条脱敏事件，单次最多 64 条。重启或记录淘汰后 `RUN_NOT_FOUND` 不表示任务未执行。事件不返回原始脚本输出。
 
 `stop_script_only=true` 仅支持明确指定配套代理通道。`stopped` 兼容旧字段，仅等于 `requested`，不是退出证明。通过 `view=run` 查询 `scriptExited`（已登记脚本）、`gameAlive`（可核验的受保护目标）、`inputReleased` 和 `exitCode`。缺字段或 null 表示未知，第三方脚本仍可能自行退出或关闭子进程。`ended` 表示执行结束，不证明每日目标完成；心跳与耗时不是进度，`businessOutcome` 无验收证据时为 `unknown`。
 
@@ -51,8 +53,8 @@
 
 适合大模型及常规 AI 看图：
 - `direct_gpu` 模式下，优先直接从 WGC GPU 显存抓取 1:1 原始像素 PNG（支持 `xywh` 显卡侧裁剪与 `max_width` 缩放），**完全不经过 FreeRDP 压缩**，也不依赖主控预览窗口。
-- 仅单张桌面截图保留代理截屏回退，实际来源见 `source`（`direct_gpu` / `agent_fallback` / `agent`）。
-- 传入 `process_exe`（例如 `"Client-Win64-Shipping.exe"`）时截取该进程窗口客户区。直连模式按唯一窗口只读采集，目标不唯一、连接变化或显卡核验失败时返回错误，不改截整屏。
+- 直连桌面截图失败时可能回退到代理截屏。核对 `source`（`direct_gpu` / `agent_fallback` / `agent`）。
+- 传入 `process_exe`（例如 `"Client-Win64-Shipping.exe"`）时截取该进程窗口客户区，不套用桌面裁剪和缩放。直连模式用 `direct_gpu_window`，目标不唯一、连接变化或显卡核验失败时返回错误；非直连模式可使用 `agent_window` 或 `agent_window_fallback`。两者都不改截整屏。
 - 无 5 秒票据限制、无整屏 SHA-256 比对打回。
 
 ## 2. 统一 GPU 显存帧流（`yomori_frames`）
@@ -60,7 +62,7 @@
 适合本机高频视觉脚本 / C++ / Python GPU 推理程序零拷贝读取 D3D11 纹理或 BGRA8 共享内存：
 - **拉帧订阅**：`action` 为 `open` / `acquire` / `release` / `close`，支持 `scope: "channel" | "window"`、`format: "d3d11" | "bgra8"`。更新主控和通道代理（3.2.27+）并重连后，本机直连通道无需打开多画面，也不必手填 `adapter_luid`。第一次 `acquire` 传 `after_seq: 0`，每次 `release` 传对应的 `source_seq`，不用时 `close`。旧代理不支持独立通道流时请升级。
 - `yomori_skydive.targets` 也不要求预览已挂载，枚举只查显卡与窗口元数据。`status.fps` 为任务期目标 **8 FPS**，不是实际接收帧率。外部任务仍须本人在顶栏确认。
-- **双槽高速连续管道**：`action` 为 `pipe_open` / `pipe_status` / `pipe_close`，直接建立本机命名管道连续双槽流（配合 `winui3/tools/frame-sdk/window_pipe.hpp` 使用，零 HTTP 往返）。
+- **双槽只读窗口管道**：`pipe_open` 必填 `client_pid` 和 `window`（含 `channel_id`、`process_exe`、`adapter_luid`）。`pipe_status`、`pipe_close` 使用 `stream`。控制请求走 MCP，逐帧借还通过本机命名管道，无需逐帧 HTTP 请求。见[共享帧](shared-frames.md)和 `winui3/tools/frame-sdk/window_pipe.hpp`。
 - 为保持向后兼容，`tools/call` 仍兼容旧工具名 `yomori_window_frames_open` 与 `yomori_frame_stream`。
 
 ## 3. 唯一键鼠入口 `yomori_input`
@@ -68,7 +70,7 @@
 这是不兼容更新。更新主控和代理、重新连接通道，再让客户端刷新 `tools/list`。旧的顶层 `action` 不再执行，也没有 `input_v2` 或 `action: execute` 入口。单步和连续操作均使用以下四个字段。`yomori_input` 不用 Skydive 登录，不开麦、不启动云端；只有明确要委派自然语言任务时才使用可选的 `yomori_skydive`。
 
 1. 从 `yomori_status` 读取通道 `id`，填入 `channel_id`。不会按名称猜测或自动选择唯一在线通道。
-2. 用 `yomori_window` 的 `list` 取当前连接的短期 `window_ref`，传 `target: {"scope":"window","window_ref":"…"}`。窗口坐标是客户区物理像素。整屏必须显式传 `target: {"scope":"desktop"}`，坐标相对单屏副会话桌面；实际输入仍限合格前台客户区。缩放或裁剪截图要先按返回的原尺寸、裁剪起点和比例反算。引用过期、遮挡、目标失效时不改投其他窗口。窗口管理仍由 `yomori_window` 完成。
+2. 窗口操作先用 `yomori_window` 的 `list` 获取当前连接的短期 `window_ref`，传 `target: {"scope":"window","window_ref":"…"}`，坐标为客户区物理像素。整屏必须显式传 `target: {"scope":"desktop"}`，坐标相对单屏副会话桌面。仅含 `move`、`click`、`drag`、`scroll`、`wait` 的桌面组可直接操作桌面、任务栏等，不要求前台应用。含键盘、文字或 `move_relative` 的组不走该路径，仍核验前台目标。缩放或裁剪截图要先反算原始坐标。引用过期或目标失效时不改投其他窗口。
 3. 每次新操作生成随机的 32 位小写十六进制 `request_id`。同一主控进程、监听器、客户端、连接代次、请求内容和 ID 只执行一次。可用固定随机 `X-Yomori-Input-Client` 请求头隔离本机调用方；不作为认证凭据。请求冲突、超时或结果未确认时不要改 ID 重发。主控退出后不保留去重表，不能跨进程重放。
 
 以下仅为参数示例，请替换通道、窗口和请求 ID。只在独立无敏感内容的副会话验收。
