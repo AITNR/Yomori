@@ -41,6 +41,12 @@ public sealed class MstscaxCaptureSession : IDisposable
     private readonly IMstscaxSurface _surface;
     private readonly DispatcherQueue _dispatcher;
     private readonly Action<string>? _log;
+    private static long s_nextSessionInstance;
+    private readonly SurfaceCoordinator _surfaceState = new();
+    private readonly SurfaceMountLease _mountLease;
+    private SurfaceMountToken _surfaceMount => _mountLease.Current;
+    private SurfaceMountToken _lastFailedMount;
+    private long SessionInstance { get; } = Interlocked.Increment(ref s_nextSessionInstance);
     private IntPtr _sourceHwnd;
     private volatile bool _disposed;
 
@@ -82,6 +88,7 @@ public sealed class MstscaxCaptureSession : IDisposable
     public MstscaxCaptureSession(string channelId, IMstscaxSurface surface, DispatcherQueue dispatcher,
         Action<string>? log)
     {
+        _mountLease = new SurfaceMountLease(_surfaceState);
         _channelId = channelId;
         _surface = surface;
         _sourceHwnd = surface.CaptureHwnd;
@@ -108,6 +115,18 @@ public sealed class MstscaxCaptureSession : IDisposable
     /// <summary>当前绑定的面板（null = 没有视图）。</summary>
     public SwapChainPanel? BoundPanel => _panel;
 
+    internal SurfaceMountToken LastFailedMount => _lastFailedMount;
+
+    internal bool IsCurrentFallbackFailure(SurfaceMountToken failedMount, IntPtr currentSourceHwnd)
+        => !failedMount.IsEmpty && failedMount == _lastFailedMount && _lastFault is not null && !IsRunning &&
+            _sourceHwnd == currentSourceHwnd;
+
+    internal void MarkFallbackOutcome(SurfaceMountToken failedMount, SurfaceFallbackState outcome)
+    {
+        if (!failedMount.IsEmpty && failedMount == _lastFailedMount)
+            _surfaceState.SetRetiredFallback(failedMount, outcome);
+    }
+
     internal bool IsForSurface(IMstscaxSurface surface) => ReferenceEquals(_surface, surface);
 
     // Same UI dispatcher as PresentPending; never creates or binds a preview.
@@ -123,6 +142,12 @@ public sealed class MstscaxCaptureSession : IDisposable
         => _context is null || !IsRunning || _panel is not { IsLoaded: true } ||
             _surface.State != MstscaxSurfaceState.Connected
                 ? null : _stallProbe?.TryTake(owner, _context, _captureRevision, nowMs);
+
+    internal void ReportPreviewStallState(int revision, SurfaceStallState state)
+    {
+        if (revision == _captureRevision)
+            _surfaceState.SetStall(_surfaceMount, state);
+    }
 
     internal void CancelStallSample(object owner) => _stallProbe?.Cancel(owner);
     internal int StallPreviewRevision => _captureRevision;
@@ -149,6 +174,7 @@ public sealed class MstscaxCaptureSession : IDisposable
     public bool Bind(SwapChainPanel panel)
     {
         if (_disposed || panel is null) { return false; }
+        _lastFailedMount = default;
         if (_sourceHwnd == IntPtr.Zero) return Fault("bind-source-missing", "捕获源窗口尚未就绪。");
 
         if (ReferenceEquals(_panel, panel) && _session is not null) { return true; }
@@ -158,6 +184,8 @@ public sealed class MstscaxCaptureSession : IDisposable
         _panel = panel;
         _lastFault = null;
         Interlocked.Exchange(ref _frames, 0);
+        _mountLease.Mount(null, _channelId, SessionInstance, SurfaceIdentity.ForWindow(panel),
+            SurfacePresentationMode.MstscaxCapture);
 
         var stage = "get-panel-interop";
         try
@@ -169,6 +197,7 @@ public sealed class MstscaxCaptureSession : IDisposable
                 return Fault(stage, "本系统不支持窗口捕获（Windows.Graphics.Capture 不可用）。");
             }
 
+            _surfaceState.BeginTrackedGpuAllocation(_surfaceMount);
             stage = "create-device";
             if (!CreateDevice(ref stage))
             {
@@ -233,6 +262,7 @@ public sealed class MstscaxCaptureSession : IDisposable
 
             stage = "start-capture";
             _session.StartCapture();
+            _surfaceState.SetGpuResources(_surfaceMount, SurfaceGpuResourceState.Ready);
             ArmFirstFrameTimer();
             Log($"已开始捕获 0x{_sourceHwnd.ToInt64():X} {_size.Width}x{_size.Height}");
             return true;
@@ -519,7 +549,10 @@ public sealed class MstscaxCaptureSession : IDisposable
                 SetPanelSwapChain(_swapChain.NativePointer);
                 _swapChainAttached = true;
             }
-            Interlocked.Increment(ref _frames);
+            var committed = !result.Failure;
+            var sequence = Interlocked.Increment(ref _frames);
+            if (committed)
+                _surfaceState.CommitPresent(_surfaceMount, SurfacePresentationMode.MstscaxCapture, sequence);
             if (firstForChain)
             {
                 if (_firstFrameLate)
@@ -559,8 +592,10 @@ public sealed class MstscaxCaptureSession : IDisposable
             _pendingFrame = null;
             _presentQueued = false;
             _acquiredSinceSwapChain = 0;
+            _surfaceState.InvalidateFrameEvidence(_surfaceMount);
         }
         StopFirstFrameTimer();
+        _surfaceState.BeginTrackedGpuAllocation(_surfaceMount);
         var stage = "recreate-pool";
         try
         {
@@ -586,6 +621,7 @@ public sealed class MstscaxCaptureSession : IDisposable
             var ok = CreateSwapChain(size.Width, size.Height, ref stage);
             if (ok)
             {
+                _surfaceState.SetGpuResources(_surfaceMount, SurfaceGpuResourceState.Ready);
                 ArmFirstFrameTimer();
                 Notify(FrameSizeChanged, handler => handler(size.Width, size.Height), "frame-size-subscriber");
             }
@@ -770,6 +806,7 @@ public sealed class MstscaxCaptureSession : IDisposable
             }
         }
         _lastFault = reason;
+        _lastFailedMount = _surfaceMount;
         StopCapture();
         Log($"!! {reason}");
         Notify(Faulted, handler => handler(reason), "fault-subscriber");
@@ -778,7 +815,13 @@ public sealed class MstscaxCaptureSession : IDisposable
 
     private void StopCapture()
     {
-        _stallProbe?.Dispose();
+        var releasingMount = _surfaceMount;
+        var ownedResources = _device is not null || _context is not null || _rtDevice is not null
+            || _swapChain is not null || _backBuffer is not null || _session is not null
+            || _pool is not null || _stallProbe is not null;
+        _surfaceState.SetGpuResources(releasingMount, ownedResources
+            ? SurfaceGpuResourceState.Releasing : SurfaceGpuResourceState.NotAllocated);
+        var released = DisposeResource(_stallProbe, "dispose-stall-probe");
         _stallProbe = null;
         StopFirstFrameTimer();
         FinishTextureQueryFailure(recovered: false);
@@ -804,6 +847,7 @@ public sealed class MstscaxCaptureSession : IDisposable
             _acquiredSinceSwapChain = 0;
             _captureRevision++;
         }
+        _mountLease.Retire(releasingMount);
         if (queueDrops != 0) Record("enqueue-present-ended", lastQueueError, observations: queueDrops, level: FailureLog.Level.Warning);
         var session = _session;
         _session = null;
@@ -814,6 +858,7 @@ public sealed class MstscaxCaptureSession : IDisposable
             catch (Exception ex) {
                 if (FailureLog.HandledRouteTraceEnabled)
                     FailureLog.Write("catch-route.delegated.mstscax-capture-sessio.stop-capture.a5e4edeb", handledRoute: true);
+                released = false;
                 Record("remove-frame-handler", ex);
             }
         }
@@ -823,37 +868,43 @@ public sealed class MstscaxCaptureSession : IDisposable
             catch (Exception ex) {
                 if (FailureLog.HandledRouteTraceEnabled)
                     FailureLog.Write("catch-route.delegated.mstscax-capture-sessio.stop-capture.a70dc688", handledRoute: true);
+                released = false;
                 Record("remove-closed-handler", ex);
             }
         }
 
-        DisposeResource(pending, "dispose-pending-frame");
-        DisposeResource(session, "dispose-session");
-        DisposeResource(pool, "dispose-pool");
+        released &= DisposeResource(pending, "dispose-pending-frame");
+        released &= DisposeResource(session, "dispose-session");
+        released &= DisposeResource(pool, "dispose-pool");
 
         // 先摘交换链再释放：面板还引用着它的时候释放会掉进 DComp 的悬空引用
+        released &= !_swapChainAttached || _panelPtr != IntPtr.Zero;
         if (_panelPtr != IntPtr.Zero && _swapChainAttached)
         {
             try { SetPanelSwapChain(IntPtr.Zero); }
             catch (Exception ex) {
                 if (FailureLog.HandledRouteTraceEnabled)
                     FailureLog.Write("catch-route.delegated.mstscax-capture-sessio.stop-capture.2282925a", handledRoute: true);
+                released = false;
                 Record("detach-swap-chain", ex);
             }
         }
 
-        DisposeResource(_backBuffer, "dispose-back-buffer");
+        released &= DisposeResource(_backBuffer, "dispose-back-buffer");
         _backBuffer = null;
-        DisposeResource(_swapChain, "dispose-swap-chain");
+        released &= DisposeResource(_swapChain, "dispose-swap-chain");
         _swapChain = null;
 
         _swapChainAttached = false;
-        DisposeResource(_rtDevice as IDisposable, "dispose-winrt-device");
+        released &= _rtDevice is null or IDisposable;
+        released &= DisposeResource(_rtDevice as IDisposable, "dispose-winrt-device");
         _rtDevice = null;
-        DisposeResource(_context, "dispose-context");
+        released &= DisposeResource(_context, "dispose-context");
         _context = null;
-        DisposeResource(_device, "dispose-device");
+        released &= DisposeResource(_device, "dispose-device");
         _device = null;
+        // Callback retirement is not evidence that native resources were disposed.
+        _mountLease.CompleteGpuRelease(releasingMount, released);
     }
 
     private void ArmFirstFrameTimer()
@@ -884,6 +935,7 @@ public sealed class MstscaxCaptureSession : IDisposable
         int acquired;
         lock (_frameGate) { acquired = _acquiredSinceSwapChain; }
         _firstFrameLate = true;
+        _surfaceState.MarkFirstFrameUnavailable(_surfaceMount);
         Record(acquired == 0 ? "first-frame-not-captured" : "first-frame-not-presented", observations: acquired,
             elapsedMs: FirstFrameElapsed(), level: FailureLog.Level.Warning);
         if (_mismatchedFrames != 0)
@@ -909,13 +961,14 @@ public sealed class MstscaxCaptureSession : IDisposable
         int? observations = null, long? elapsedMs = null) =>
         FailureLog.Write("mstscax-capture." + stage, error, _channelId, code, level, observations, elapsedMs);
 
-    private void DisposeResource(IDisposable? value, string stage)
+    private bool DisposeResource(IDisposable? value, string stage)
     {
-        try { value?.Dispose(); }
+        try { value?.Dispose(); return true; }
         catch (Exception ex) {
             if (FailureLog.HandledRouteTraceEnabled)
                 FailureLog.Write("catch-route.delegated.mstscax-capture-sessio.dispose-resource.136818f2", handledRoute: true);
             Record(stage, ex);
+            return false;
         }
     }
 

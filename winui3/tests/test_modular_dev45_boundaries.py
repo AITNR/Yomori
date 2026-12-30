@@ -1,0 +1,119 @@
+"""Dependency checks for migrated paths, not a substitute for running the Windows host."""
+from pathlib import Path
+import re
+import unittest
+import xml.etree.ElementTree as ET
+
+ROOT = Path(__file__).resolve().parents[1]
+APP = ROOT / 'src/Yomori.App'
+
+
+def read(path):
+    return (APP / path).read_text(encoding='utf-8-sig')
+
+
+class Dev45Boundaries(unittest.TestCase):
+    def test_application_has_no_page_or_dispatcher_dependency(self):
+        for path in (APP / 'Application').rglob('*.cs'):
+            with self.subTest(path=path.name):
+                self.assertNotRegex(read(path), r'\b(?:Microsoft\.UI|Yomori\.ViewModels|Yomori\.Views|MainViewModel|App\.ViewModel)\b')
+        lifecycle = read('Application/Runs/RunLifecycle.cs')
+        for forbidden in ('new RunBatch(', 'TakeWriteDirective(', 'WriteCommand(', 'TryClaimMany(', 'lock ('):
+            self.assertNotIn(forbidden, lifecycle)
+        vm = read('ViewModels/MainViewModel.cs')
+        self.assertNotIn('ObserveDispatchFactCore(', vm)
+        owner = read('Application/Runs/RunSessionOwner.cs')
+        self.assertEqual(vm.count('Runs.Observe('), 1)
+        self.assertEqual((owner + vm).count('RunLifecycle.Observe('), 1)
+        self.assertIn('new McpRunPort(owner.Runs,', read('App.xaml.cs'))
+        self.assertNotIn('McpStartHost(', read('App.xaml.cs'))
+        self.assertIn('RunOnUiThreadSync(Observe,', vm)
+
+    def test_pages_use_composed_commands_and_detached_home_data(self):
+        app = read('App.xaml.cs')
+        home = read('Views/HomePage.xaml.cs')
+        for member in ('BooleanSettings = new(', 'Home = new('):
+            self.assertLess(app.index(member), app.index('MainWindow = new MainWindow('))
+        self.assertIn('HomePageModel VM => App.Home;', home)
+        self.assertNotRegex(home, r'App\.ViewModel|VM\.(?:Sessions|Tasks|Config)\b')
+        self.assertIn('VM.ProgressFraction', home)
+        self.assertIn('VM.CanStart, Mode=OneWay', read('Views/HomePage.xaml'))
+        self.assertIn('public bool CanStart', read('ViewModels/HomePageModel.cs'))
+        settings = read('Views/SettingsPage.xaml.cs')
+        self.assertNotRegex(settings, r'VM\.(?:SettingsSnapshot|SetSettingsBoolean|CalendarModeActive)\b')
+        self.assertIn('Preferences.SetSettingsBoolean(command)', settings)
+        self.assertIn('App.CreateLegacyTaskSession()', read('Views/TasksPage.LegacyProjection.cs'))
+        self.assertNotIn('CreateLegacyTaskPageSession(', read('ViewModels/MainViewModel.LegacyTasks.cs'))
+
+    def test_views_depend_on_their_own_contracts(self):
+        for path in (APP / 'Views').rglob('*'):
+            if path.suffix in ('.cs', '.xaml'):
+                with self.subTest(path=path.name):
+                    self.assertNotRegex(read(path), r'\b(?:MainViewModel|App\.ViewModel|VM\.(?:Config|RdpSettings|CalendarPlans|Sessions|Tasks))\b')
+        self.assertNotIn('MainViewModel', read('ViewModels/HomePageModel.cs'))
+        self.assertIn('ILegacyTaskSession LegacyTasks', read('Views/TasksPage.LegacyProjection.cs'))
+        bindings = read('ViewModels/MainViewModel.PageBindings.cs')
+        self.assertIn('ILogsPage.FilteredLogLines => _logRows ??= new(FilteredLogLines)', bindings)
+        self.assertIn('IStatsPage.StatsRuns => StatsRuns;', bindings)
+        imports = read('ViewModels/MainViewModel.CalendarImport.cs')
+        self.assertIn('CalendarImportCommands ICalendarPage.Imports => _imports ??= new(', imports)
+        self.assertIn('BackupCalendarImport, CalendarPlans.SaveImport,', imports)
+        self.assertNotIn('SaveCalendarImport(', bindings + read('ViewModels/PageContracts.cs'))
+        self.assertIn('var sessions = vm.CaptureSessions();', read('Views/MainWindow.xaml.cs'))
+        surface = read('ViewModels/SurfacePageContracts.cs')
+        render = surface.split('interface IRenderView', 1)[1].split('interface ICaptureView', 1)[0]
+        self.assertNotRegex(render, r'DisposeSurface|Start\(|Stop\(|GetAgentServer|ConnectChannel')
+
+    def test_settings_credentials_expose_presence_only(self):
+        page = read('Views/SettingsPage.xaml.cs')
+        app = read('App.xaml.cs')
+        commands = read('Application/Configuration/MirrorCredentialCommands.cs')
+        self.assertNotRegex(page, r'MirrorChyanUpdate\.(?:Read|Save|Clear)Cdk|RdpCredentialStore\.')
+        self.assertIn('() => !string.IsNullOrEmpty(MirrorChyanUpdate.ReadCdk()), MirrorChyanUpdate.SaveCdk, MirrorChyanUpdate.ClearCdk', app)
+        self.assertIn('App.MirrorCredentials.Configured()', page)
+        self.assertRegex(page, r'(?s)App\.MirrorCredentials\.Save\(MirrorChyanCdkBox.Password\).*?result != CredentialResult.Saved.*?return;\s*}\s*MirrorChyanCdkBox.Password = "";')
+        self.assertRegex(page, r'OnClearMirrorChyanCdk\([^{}]*\)\s*{\s*MirrorChyanCdkBox.Password = "";\s*var cleared = App.MirrorCredentials.Clear\(\)')
+        self.assertIn('internal bool? Configured()', commands)
+        self.assertNotRegex(commands, r'Func<string\??>|internal string|\.Message|\.ToString\(')
+        self.assertEqual(re.findall(r'FailureLog.Write\((.*?)\);', commands, re.S),
+                         [f'"mirror-credential.{op}", level: FailureLog.Level.Warning' for op in ('read', 'save', 'clear')])
+
+    def test_mcp_gets_composed_ports_and_never_the_main_view_model(self):
+        files = list((APP / 'Services').glob('YomoriMcpServer*.cs'))
+        self.assertGreaterEqual(len(files), 13)
+        for path in files + list((APP / 'Services').glob('Mcp*Port.cs')):
+            self.assertNotRegex(read(path), r'\b(?:MainViewModel|App\.ViewModel|_vm)\b', path.name)
+        app = read('App.xaml.cs')
+        wiring = app.split('new YomoriMcpServer(', 1)[1].split(');', 1)[0]
+        self.assertIn('edits, calendar, scripts, status, desktop', wiring)
+        self.assertNotIn('ViewModel', wiring)
+        server = read('Services/YomoriMcpServer.cs')
+        self.assertIn('var srv = _desktop.FindExistingAgentServer(c);', server)
+        self.assertNotIn('GetAgentServer', read('Services/McpDesktopPort.cs'))
+        self.assertNotIn('createAgent', server)
+        publisher = read('Services/YomoriMcpServer.WindowPublisher.cs')
+        self.assertEqual(publisher.count('.Subscribe(SurfaceChanged);'), 1)
+        self.assertEqual(publisher.count('.Unsubscribe(SurfaceChanged);'), 1)
+        self.assertIn('ReferenceEquals(desktop.FindExistingAgentServer(channel), stream.Server)', publisher)
+
+    def test_capability_ownership(self):
+        surface = read('Services/SurfaceCapabilities.cs')
+        self.assertNotRegex(surface, r'\b(?:Disconnect|Stop|DisposeSurface|Texture2D|RunBatch|IMstscaxSurface)\b')
+        self.assertIn('SurfaceInputPolicy.Embedded(', read('Views/RdpView.xaml.cs'))
+        self.assertIn('SurfaceInputPolicy.Capture(', read('Views/MstscaxCaptureView.xaml.cs'))
+        runner = read('Services/ScriptRunner.cs')
+        for name, default in [('PrepareScript', 'ScriptLaunchService.Prepare'), ('StartScript', 'ProcessLauncher.Start'),
+                              ('FindWorker', 'ProcessLauncher.FindStartedChild'), ('ReadScriptAttributes', 'File.GetAttributes')]:
+            self.assertIn(name + ' { get; init; } = ' + default + ';', runner)
+            self.assertEqual(len(re.findall(r'\b' + name + r'\s*\(', runner)), 1)
+            self.assertNotIn(default + '(', runner)
+
+    def test_runner_uses_production_sources(self):
+        runner = ROOT / 'tests/RunnerMemoryChecks'
+        project = ET.parse(runner / 'RunnerMemoryChecks.csproj')
+        paths = [(runner / part.replace('\\', '/')).resolve() for item in project.iter('Compile')
+                 for part in item.attrib['Include'].split(';') if '*' not in part]
+        for name in ('Application/Runs/RunLifecycle', 'Application/Runs/McpQueue', 'Services/SurfaceCapabilities',
+                     'Services/ScriptRunner', 'Application/Editing/ChannelRemovalPlan', 'Application/Editing/TaskListEdits',
+                     'Services/McpEditPort', 'Application/Editing/ScriptPackageWorkspace', 'Services/ScriptWorkspaceFiles'):
+            self.assertEqual(paths.count((APP / (name + '.cs')).resolve()), 1, name)

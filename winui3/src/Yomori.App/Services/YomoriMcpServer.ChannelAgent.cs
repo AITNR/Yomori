@@ -15,7 +15,7 @@ public sealed partial class YomoriMcpServer
     private AgentTarget? AgentTargetFor(string? id)
     {
         if (FindConfigChannel(id) is not { } channel) return null;
-        var runtime = BuildRuntime(channel, ClientModes.Normalize(_vm.RdpSettings.ClientMode), createAgent: false);
+        var runtime = BuildRuntime(channel, ClientModes.Normalize(_edits.ClientMode));
         return new(channel.Id, channel.User, channel.AgentPort, McpConfiguration.ScopeRevision(channel, []),
             runtime.State, runtime.AgentOnline, runtime.McpReady, channel.CredentialSaved,
             RdpTargets.IsLocal(channel.Host), channel.IsConfigured, channel.Enabled);

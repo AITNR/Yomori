@@ -36,7 +36,10 @@
     <EmbeddedResource Include="..\skydive_bootstrap.json" LogicalName="skydive_bootstrap.json" />
     <EmbeddedResource Include="..\skydive_pipeline.json" LogicalName="skydive_pipeline.json" />
     <Compile Include="..\..\src\Yomori.App\Services\SkyPendingMarker.cs" Link="Production\SkyPendingMarker.cs" />
+    <ProjectReference Include="../../src/Yomori.Core/Yomori.Core.csproj" />
     <Compile Include="..\..\src\Yomori.App\Services\SkySampleGate.cs" Link="Production\SkySampleGate.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\SkyAccountBatch.cs" Link="Production\SkyAccountBatch.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\DirectGpuCadence.cs" Link="Production\DirectGpuCadence.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\SkyFlow.cs" Link="Production\SkyFlow.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\SkyFramePolicy.cs" Link="Production\SkyFramePolicy.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\SkyCommandGroup.cs" Link="Production\SkyCommandGroup.cs" />

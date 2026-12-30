@@ -5,8 +5,38 @@ namespace Yomori.ViewModels;
 
 public sealed partial class MainViewModel
 {
-    internal Views.TasksPage? ScriptEditor { get; set; }
-    internal List<Func<bool>> PendingScriptUndo { get; } = new();
+    private IScriptEditObserver? ScriptEditor { get; set; }
+    private List<Func<bool>> PendingScriptUndo { get; } = new();
+
+    private sealed class EditorLease(MainViewModel host, IScriptEditObserver editor) : IDisposable
+    {
+        public void Dispose()
+        {
+            if (!ReferenceEquals(host._editorLease, this)) return;
+            host._editorLease = null;
+            if (ReferenceEquals(host.ScriptEditor, editor)) host.ScriptEditor = null;
+        }
+    }
+
+    private EditorLease? _editorLease;
+    IDisposable ITaskPage.AttachEditor(IScriptEditObserver editor, Action<Func<bool>> recordUndo)
+    {
+        var lease = new EditorLease(this, editor);
+        _editorLease = lease;
+        ScriptEditor = editor;
+        try
+        {
+            foreach (var undo in PendingScriptUndo) recordUndo(undo);
+            PendingScriptUndo.Clear();
+            return lease;
+        }
+        catch (Exception error)
+        {
+            lease.Dispose();
+            FailureLog.Write("task-edit.attach-editor", error);
+            throw;
+        }
+    }
     internal string? ScriptEditBlocker => !CanEdit ? "queue_running" : _pendingScriptStarts > 0 ? "start_pending"
         : _applyingConfig ? "config_applying" : ScriptEditor?.ScriptEditBlocker;
     internal bool CanEditScripts => ScriptEditBlocker is null;

@@ -93,7 +93,8 @@ internal static class TaskLogArchiveReplay
         IReadOnlyList<RuntimeStatsRun> runs, TaskLogModel.Session session, CancellationToken cancellation)
     {
         var scan = archive.Scan;
-        if (scan.Rules != TaskLogFindings.RulesFor(session.Identity)) return false;
+        var expectedIdentity = TaskLogFindings.RulesFor(session.Identity);
+        if (scan.Rules != expectedIdentity) return false;
         var offset = scan.Offset;
         var errors = scan.Errors.ToList();
         var live = archive.Live.GroupBy(entry => entry.Offset).ToDictionary(group => group.Key, group => group.Last());
@@ -195,7 +196,8 @@ internal static class TaskLogArchiveReplay
                 return Array.Empty<TaskLogFindings.Finding>();
             projections.Clear();
             pipeline.Append(parsed, message, null, projections);
-            skipInference = replayContext || (live.TryGetValue(entry.Offset, out var recorded) && recorded.Complete && recorded.Model == session.Identity &&
+            skipInference = replayContext || (live.TryGetValue(entry.Offset, out var recorded) && recorded.Complete &&
+                recorded.Model == session.Identity && recorded.Identity == expectedIdentity &&
                 recorded.End == entry.End && recorded.Signature == entry.Signature);
             var found = new List<AnalyzedTaskError>();
             foreach (var line in projections)

@@ -3,6 +3,11 @@ using Vortice.Direct3D11;
 
 namespace Yomori.Services;
 
+internal interface IPreviewStallStateSink
+{
+    void SetPreviewStallState(RdpPreviewStallTap source, SurfaceStallState state);
+}
+
 internal enum PreviewStallRoute { Dirty, Software, Avc444, DirectGpu }
 
 // A single best-effort observation request from an existing RdpView. Never a frame consumer.
@@ -41,6 +46,7 @@ internal sealed class RdpPreviewStallTap(string channelId)
     internal void Bind(object view, PreviewStallRoute route, long epoch)
     {
         if (ReferenceEquals(_view, view) && _route == route && _epoch == epoch) return;
+        ReportState(Revision, SurfaceStallState.Unknown);
         _view = view;
         _route = route;
         _epoch = epoch;
@@ -55,6 +61,7 @@ internal sealed class RdpPreviewStallTap(string channelId)
     internal void Invalidate(object view)
     {
         if (!ReferenceEquals(_view, view)) return;
+        ReportState(Revision, SurfaceStallState.Unknown);
         _view = null;
         Revision++;
         CancelCore();
@@ -160,6 +167,12 @@ internal sealed class RdpPreviewStallTap(string channelId)
         var valid = sample.Revision == Revision && PreviewStallDetector.IsFresh(sample.SourceMs, _requestMs, now);
         CancelCore();
         return valid ? sample : null;
+    }
+
+    internal void ReportState(int revision, SurfaceStallState state)
+    {
+        if (revision == Revision && _view is IPreviewStallStateSink sink)
+            sink.SetPreviewStallState(this, state);
     }
 
     internal void Cancel(object owner)

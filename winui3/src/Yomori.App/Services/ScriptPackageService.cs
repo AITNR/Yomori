@@ -22,6 +22,20 @@ internal static class ScriptPackageService
                               || Name.EndsWith(".7z", StringComparison.OrdinalIgnoreCase);
     }
 
+    // Called only after the manual installation confirmation. Keep the existing executable checks,
+    // shell execution behavior and diagnostic correlation in the same service boundary.
+    internal static void OpenManualInstaller(string installerPath, string correlation)
+    {
+        if (!File.Exists(installerPath)) throw new FileNotFoundException("找不到已下载的安装包，文件可能已移动。");
+        if (!IsWindowsExecutable(installerPath, correlation)) throw new IOException("安装包无法读取或格式无效。");
+        using var process = Process.Start(new ProcessStartInfo(installerPath)
+        {
+            UseShellExecute = true,
+            WorkingDirectory = Path.GetDirectoryName(installerPath)!,
+        }) ?? throw new IOException("Windows 未返回脚本安装程序进程。");
+        FailureLog.Write("script-package.installer-started", correlation: correlation, code: process.Id, level: FailureLog.Level.Info);
+    }
+
     internal static bool IsSupportedEntry(string path) => Path.GetExtension(path).ToLowerInvariant() is
         ".exe" or ".cmd" or ".bat" or ".py";
 
