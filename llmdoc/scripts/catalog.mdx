@@ -1,0 +1,27 @@
+---
+description: 脚本目录、手动添加空白任务、下载期间切换通道、原地更新和失败恢复。
+kind: guide
+code:
+  paths:
+    - winui3/src/Yomori.App/Views/TasksPage.ScriptCatalog.cs
+    - winui3/src/Yomori.App/Application/Editing/ScriptPackageWorkspace.cs
+    - winui3/src/Yomori.App/Services/ScriptPackageService.cs
+    - winui3/src/Yomori.App/Services/ScriptSetup.cs
+    - winui3/tests/RunnerMemoryChecks/WorkspaceChecks.cs
+---
+
+# 从脚本选择到可运行的任务
+
+`ShowScriptCatalogAsync` 先显示可搜索的目录，确认后按 ID 从最新目录重新取项目。手动添加是独立入口：关闭选择器，旧队列在当前通道末尾追加并选中空白任务、聚焦名称；任务库使用 `CreateDraft`。选中目录项目后才进入绑定或下载。
+
+## 下载期间切换了通道
+
+`TryCaptureScriptIntent` 在等待前记录编辑意图。`TransferScriptAsync` 返回后要复核页面代次、编辑对象、项目、原路径及远程状态；旧队列还要核对 `DraftIntent`。目标已变化就不能把旧下载结果填给新任务。本地可扫描目录选择入口；远端要求目标机的绝对入口路径，不应用本机文件存在性判断。
+
+## 安装包、任务引用和配置分别确认
+
+- 有路径只决定是否进入检查更新。普通压缩包原地更新还需从入口唯一确定安装根。先备份再覆盖，最后写版本标记；失败或中途取消时恢复旧文件并清理新增项。`UpdateRollbackException` 表示恢复不全，要保留工作区和备份。
+- 新压缩包先选入口，再由 `PublishChosenEntry` 发布并绑定。安装器文件落地后仍需用户安装，不能据此声称脚本已可运行。
+- 绑定之后还有[草稿与配置保存](../application/save.mdx)。保存失败不说明已发布的文件也被撤回。脚本的 Mirror 酱勾选只控制脚本下载，不决定应用更新通道。
+
+复核 `RunnerMemoryChecks` 中的 `WorkspaceChecks` 和 `OneDragonInstallationChecks`：取消、工作区归属变更、版本标记被占用时，分别检查临时文件、原入口和任务引用。

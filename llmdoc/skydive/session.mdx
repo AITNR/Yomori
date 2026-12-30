@@ -1,0 +1,31 @@
+---
+description: Skydive 顶栏启动与外部委派，窗口列表过期、本机确认和整屏限制。
+kind: architecture
+relations:
+  requires: [skydive/ownership.mdx]
+code:
+  paths:
+    - winui3/src/Yomori.App/Application/Skydive/CodexSessionCoordinator.cs
+    - winui3/src/Yomori.App/Application/Skydive/HeaderSession.cs
+    - winui3/src/Yomori.App/Application/Skydive/SkyDelegation.cs
+    - winui3/src/Yomori.App/Application/Skydive/SkyTargetSelection.cs
+    - winui3/src/Yomori.App/Application/Skydive/SkyWindowChoices.cs
+    - winui3/src/Yomori.App/Services/CodexWindow.cs
+    - winui3/tests/RunnerMemoryChecks/SkyAgentLoopbackChecks.cs
+---
+
+# 谁能启动 Skydive 会话？
+
+顶栏、设置与外部调用共享 `CodexSessionCoordinator`。主窗口提供界面交互；不要为 MCP 再创建一套媒体会话。目标查询复用已有连接，不能因为列举目标就发起登录。
+
+## 外部委派不能直接控制本机整屏
+
+`SkyDelegation` 为当前调用方和监听器保存短期选择。外部 `start` 只提交待确认请求，必须由本机用户明确操作才可启动媒体。监听器失效、调用者变化或范围不符时不沿用旧请求。确认单窗不代表整屏授权，也不代表允许打开麦克风。
+
+`SkyWindowChoices.MayStart` 要求外部委派已开启、目标可控制且不是本机显示器，还要检查其他工作和引用时效。副会话桌面候选与本机整屏不同；`Candidates` 只在允许时为前台普通目标追加桌面候选，控制范围仍受目标约束。
+
+## 窗口列表过期怎么办？
+
+`CodexWindow.ReferenceLifetimeMs` 是 27 秒。过期的外部选择要重新枚举并确认，不能拿窗口标题补配；这不是已启动会话的运行时限。顶栏的本机受控路径有独立准入条件，不要套用外部请求的全部判断。
+
+检查 `PrepareHeaderAsync` 在设备选择、预览和接管后的身份复核。用 `RunnerMemoryChecks/SkyAgentLoopbackChecks.cs` 核对委派边界；真实媒体和授权撤回仍需单独验证。

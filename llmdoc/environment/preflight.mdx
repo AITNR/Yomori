@@ -1,0 +1,23 @@
+---
+description: 代理在线与派发就绪的区别，预检时取消单个通道、本机修复与远程只读边界。
+kind: guide
+code:
+  paths:
+    - winui3/src/Yomori.App/Application/Runs/AgentPreflight.cs
+    - winui3/src/Yomori.App/Services/AgentStartGate.cs
+    - winui3/src/Yomori.App/Services/AgentSessionServer.cs
+    - winui3/tests/RunnerMemoryChecks/AgentPreflightChecks.cs
+---
+
+# 代理在线仍不能派发，先检查什么？
+
+在线只说明有连接。先确认连接属于预期账户和会话，再核对代理载荷、登录自启任务及触发器、启动配置和当前连接。准备就绪之后仍要核对[命令回执](../execution/remote.mdx)和任务进度。远程桌面是否正在展示画面不能替代这些证据。
+
+## 沿预检调用链定位
+
+1. `RunSessionOwner.StartCheckedAsync` 在等待前登记待启动范围。预检时只取消一个通道，会移除该目标；本机和其他未取消的任务仍可继续。整轮停止则使原请求失效。
+2. `AgentPreflight.EnsureAsync` 捕获原目标，经过串行入口后并行检查各通道。等待、弹窗返回和修复前后均需验证有效性；同名但已替换的目标不能继承旧检查结果。
+3. 禁止交互时，有缺口就返回 `Missing`。远程检查只读；选择修复只处理仍在本次范围中的本机缺口，之后重新检查，而非把修复结束当作在线证明。
+4. 区分用户取消 `Cancelled`、目标过期 `Stale` 与未就绪。不要弹出旧目标的修复提示，也不要把预检阶段的取消变成一次实际启动。
+
+验证：`RunnerMemoryChecks` 中的 `AgentPreflightChecks` 与 `RunSessionOwnerChecks`。协议细节见 `winui3/docs/agent-protocol.md`。

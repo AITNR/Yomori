@@ -1,0 +1,71 @@
+{
+  "schema": "llmdoc.meta/v3",
+  "baseline": {
+    "revision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+    "verifiedAt": "2026-12-30T07:12:25Z"
+  },
+  "documents": {
+    "application/save.mdx": {
+      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+      "verifiedAt": "2026-12-30T07:12:25.663Z"
+    },
+    "architecture.mdx": {
+      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+      "verifiedAt": "2026-12-30T07:12:25.663Z"
+    },
+    "desktop/capture.mdx": {
+      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+      "verifiedAt": "2026-12-30T07:12:25.663Z"
+    },
+    "desktop/surface.mdx": {
+      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+      "verifiedAt": "2026-12-30T07:12:25.663Z"
+    },
+    "development/checks.mdx": {
+      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+      "verifiedAt": "2026-12-30T07:12:25.663Z"
+    },
+    "environment/preflight.mdx": {
+      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+      "verifiedAt": "2026-12-30T07:12:25.663Z"
+    },
+    "execution/lifecycle.mdx": {
+      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+      "verifiedAt": "2026-12-30T07:12:25.663Z"
+    },
+    "execution/remote.mdx": {
+      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+      "verifiedAt": "2026-12-30T07:12:25.663Z"
+    },
+    "feedback/logs.mdx": {
+      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+      "verifiedAt": "2026-12-30T07:12:25.663Z"
+    },
+    "scheduling/calendar.mdx": {
+      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+      "verifiedAt": "2026-12-30T07:12:25.663Z"
+    },
+    "scripts/catalog.mdx": {
+      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+      "verifiedAt": "2026-12-30T07:12:25.663Z"
+    },
+    "skydive/ownership.mdx": {
+      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+      "verifiedAt": "2026-12-30T07:12:25.663Z"
+    },
+    "skydive/session.mdx": {
+      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+      "verifiedAt": "2026-12-30T07:12:25.663Z"
+    },
+    "tasks/edit.mdx": {
+      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+      "verifiedAt": "2026-12-30T07:12:25.663Z"
+    }
+  },
+  "convergence": {
+    "capturedAt": "2026-12-30T07:12:25Z",
+    "source": "init",
+    "documentCount": 14,
+    "totalEstimatedTokens": 2689
+  }
+}
