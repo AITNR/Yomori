@@ -251,8 +251,13 @@ internal static class ConfigFileCommit
             stage = "config.save-attempt";
             config.Tasks.Sort((a, b) => a.Order.CompareTo(b.Order));
             // Sanitize can replace unrelated subtask collections, even when the file is locked.
-            manager.Save(ConfigManager.SnapshotForSave(config), correlation);
+            var snapshot = ConfigManager.SnapshotForSave(config);
+            var pending = config.Rdp.Channels.Zip(snapshot.Rdp.Channels)
+                .Where(pair => pair.First?.AgentPort == 0).ToArray();
+            if (pending.Length > 0) snapshot.Rdp.AssignMissingAgentPorts();
+            manager.Save(snapshot, correlation);
             committed = true;
+            PublishAgentPorts(config, pending, correlation);
             return ordersChanged;
         }
         finally
@@ -266,6 +271,27 @@ internal static class ConfigFileCommit
                     catch (Exception restoreError) { FailureLog.Write("config.restore-task-order", restoreError, correlation); }
                 }
             }
+        }
+    }
+
+    // 只补齐本次提交中仍属同一目标的端口。属性通知可能替换后续通道或抛错，不能回滚已发布的文件。
+    private static void PublishAgentPorts(AppConfig config, (RdpChannel Live, RdpChannel Saved)[] pending,
+        string correlation)
+    {
+        foreach (var (live, saved) in pending)
+        {
+            try
+            {
+                var rdp = config.Rdp;
+                if (live.AgentPort != 0 || live.Id != saved.Id || live.Host != saved.Host ||
+                    live.User != saved.User || live.BridgePath != saved.BridgePath) continue;
+                if (!rdp.Channels.Contains(live) ||
+                    rdp.Channels.Count(c => string.Equals(c?.Id, live.Id, StringComparison.OrdinalIgnoreCase)) != 1 ||
+                    saved.AgentPort == rdp.TargetAgentPort || rdp.Channels.Any(c => c?.AgentPort == saved.AgentPort))
+                    continue;
+                live.AgentPort = saved.AgentPort;
+            }
+            catch (Exception error) { FailureLog.Write("config.publish-agent-port", error, correlation); }
         }
     }
 }
