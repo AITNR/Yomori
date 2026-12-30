@@ -1143,6 +1143,20 @@ public sealed class RdpConfig : ObservableObject, ICloneable
         }
     }
 
+    // 保存副本先预留设置通道和所有已有端口，避免排在前面的新通道抢占后面的端口。
+    internal void AssignMissingAgentPorts()
+    {
+        var used = Channels.Select(c => c?.AgentPort ?? 0).ToHashSet();
+        used.Add(TargetAgentPort);
+        foreach (var channel in Channels)
+        {
+            if (channel?.AgentPort != 0) continue;
+            var port = NormalizeAgentPort(0, used);
+            if (!used.Add(port)) throw new InvalidOperationException("没有可用的通道代理端口。");
+            channel.AgentPort = port;
+        }
+    }
+
     private static int NormalizeAgentPort(int candidate, HashSet<int> used)
     {
         if (candidate is >= AgentPortStart and <= AgentPortEnd && used.Add(candidate))
