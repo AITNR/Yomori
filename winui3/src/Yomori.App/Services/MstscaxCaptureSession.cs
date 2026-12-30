@@ -896,7 +896,6 @@ public sealed class MstscaxCaptureSession : IDisposable
         _swapChain = null;
 
         _swapChainAttached = false;
-        released &= _rtDevice is null or IDisposable;
         released &= DisposeResource(_rtDevice as IDisposable, "dispose-winrt-device");
         _rtDevice = null;
         released &= DisposeResource(_context, "dispose-context");

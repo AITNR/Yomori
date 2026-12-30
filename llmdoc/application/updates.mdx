@@ -28,7 +28,9 @@ code:
 
 覆盖升级前区分运行目录和已登记安装路径，确认旧代理进程已退出、部署副本不再占用。不要把“文件相同”当成代理已部署、配置生效或会话在线的证明。安装和设备操作另行授权。
 
-`UpdatePackageCleanup.RunPendingCleanupLocked` 处理 `pending-cleanup.json`。`update.cleanup-delete-package` 是清理警告；核对下次启动时剩余标记与文件，不据此认定更新失败，也不扫描并删除整个更新目录。回归要覆盖自定义目录、路径含空格、取消、校验失败及旧包被占用。
+`UpdatePackageCleanup.RunPendingCleanupAsync` 在后台处理 `pending-cleanup.json`。安装器可能先拉起主控再退出。删除遇到拒绝访问、共享或锁冲突时，分别等待 1、2、4 秒，每次在锁外等待、锁内重读。仅重试原路径与安装 ID，写入时间变化时撤销旧登记，不删替换文件。应用内新下载等清理结束，主窗口与版本查询不等待。
+
+`update.cleanup-retry-scheduled` 只表示已安排重试；耗尽后仍失败则记录 `update.cleanup-delete-package` 并保留待清理项。清理告警不能证明更新失败。对照 `RunnerMemoryChecks` 的 `TestUpdatePackageCleanup`、`TestUpdateCleanupRetry`，复测占用、重新登记、同名替换和损坏清单。七天超期清理仍单独执行。
 
 ## 覆盖安装的三种判断
 

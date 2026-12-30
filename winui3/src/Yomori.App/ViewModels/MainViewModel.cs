@@ -386,6 +386,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
     /// <summary>是否已有一次下载在跑（并发写同一个 *.part 会把文件搞坏）。</summary>
     private int _updateDownloadBusy;
+    private Task _startupUpdateCleanup = Task.CompletedTask;
 
     /// <summary>
     /// 启动时按设置检查一次更新（取值见 <see cref="UpdateCheckModes"/>）。
@@ -489,10 +490,12 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             stage = "update.begin-download-ui";
             await RunOnUiThreadAsync(() =>
             {
-                item.DownloadStatus = "正在连接…";
+                item.DownloadStatus = _startupUpdateCleanup.IsCompleted ? "正在连接…" : "正在清理旧安装包…";
                 item.Progress = AppNotification.IndeterminateProgress;
             }, item.Id).ConfigureAwait(false);
 
+            // 安装包可能复用同一路径。不能让启动清理的延迟重试删掉本次下载。
+            await _startupUpdateCleanup.ConfigureAwait(false);
             stage = "update.notification-download";
             AppendLog($"[更新检查] 开始下载 {fileName}（代理：{UpdateProxyModes.Label(network.ProxyMode)}）。");
             (ok, message) = await DownloadFromUpdateSourceAsync(url, fileName, target, network, item)
@@ -670,12 +673,12 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     ///
     /// <para>失败一律只写日志：清理是多占几十 MB 的问题，不能影响启动。</para>
     /// </summary>
-    private void CleanupUpdatePackagesQuietly()
+    private async Task CleanupUpdatePackagesQuietlyAsync()
     {
         try
         {
             var directory = UpdateDownloadDir;
-            var (deleted, remaining) = UpdatePackageCleanup.RunPendingCleanup(directory);
+            var (deleted, remaining) = await UpdatePackageCleanup.RunPendingCleanupAsync(directory).ConfigureAwait(false);
             var stale = UpdatePackageCleanup.SweepStale(directory);
 
             if (deleted + remaining + stale == 0)
@@ -684,8 +687,8 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             }
 
             AppendLog(remaining == 0
-                ? $"[更新检查] 已清理 {deleted} 个安装好的安装包、{stale} 个超期残留。"
-                : $"[更新检查] 已清理 {deleted + stale} 个安装包，还有 {remaining} 个删不掉（被占用，下次启动再试）。");
+                ? $"[更新检查] 已处理 {deleted} 个待清理安装包、{stale} 个超期残留。"
+                : $"[更新检查] 已处理 {deleted + stale} 个更新文件，仍有 {remaining} 个安装包待清理，下次启动再试。");
         }
         catch (Exception ex)
         {
@@ -1013,9 +1016,8 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         // 只清文件、不碰任何运行状态；失败也只是少清一点，不影响启动。
         PruneExternalLogsQuietly();
 
-        // 更新装完之后留下的安装包：安装器运行时它被占着删不掉，只能等这一次启动删。
-        // 后台跑 —— 删几十 MB 不该拖慢启动（也一样失败不报错，只写一行日志）。
-        _ = Task.Run(CleanupUpdatePackagesQuietly);
+        // 安装器可能尚未退出，后台短暂重试，不阻塞主窗口或版本查询。
+        _startupUpdateCleanup = Task.Run(CleanupUpdatePackagesQuietlyAsync);
 
         RefreshStats();
         ReloadChannels(refreshReadiness: false);

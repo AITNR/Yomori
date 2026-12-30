@@ -128,6 +128,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Catalog binds configured entry files of all supported formats", TestCatalogEntryFormats),
     ("Single script installers are distinguished from portable packages", TestSingleScriptInstaller),
     ("Update cleanup preserves unreadable markers and retries in-use packages", TestUpdatePackageCleanup),
+    ("Startup cleanup retries only the original installer and preserves later registrations", TestUpdateCleanupRetry),
     ("Batch launch preserves spaced arguments and identifies its detached worker", TestBatchLaunchRelay),
     ("Process waits distinguish unavailable handles from a real exit code", TestProcessWaitEvidence),
     ("Script adaptation signing, schema, snapshot and display-only rules", ScriptAdaptationChecks.Run),
@@ -1442,6 +1443,88 @@ static Task TestUpdatePackageCleanup()
     }
     finally { FailureLog.Configure(null); }
     return Task.CompletedTask;
+}
+
+static async Task TestUpdateCleanupRetry()
+{
+    using var fixture = new RunnerFixture();
+    var directory = Directory.CreateDirectory(Path.Combine(fixture.Path, "update packages")).FullName;
+    var installer = Path.Combine(directory, "current-setup.exe");
+    var other = Path.Combine(directory, "other-setup.exe");
+    var marker = Path.Combine(directory, UpdatePackageCleanup.MarkerFileName);
+    const string transientId = "672d31a879f0", deniedId = "f93ad5182c71", newerId = "54c7c2347f02";
+    FailureLog.Configure(fixture.LogDir, fixture.LogDir);
+    try
+    {
+        File.WriteAllText(installer, "current");
+        File.WriteAllText(other, "previous");
+        UpdatePackageCleanup.MarkPendingDeletion(directory, other);
+        UpdatePackageCleanup.MarkPendingDeletion(directory, installer, transientId);
+        using (var held = File.Open(installer, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var result = await UpdatePackageCleanup.RunPendingCleanupAsync(directory, wait =>
+            {
+                Assert(wait == TimeSpan.FromSeconds(1) && !File.Exists(other), "Clean available files before waiting.");
+                held.Dispose();
+                return Task.CompletedTask;
+            });
+            Assert(result == (2, 0) && !File.Exists(installer) && !File.Exists(marker),
+                "The same startup consumes both packages exactly once after the installer exits.");
+        }
+
+        File.WriteAllText(installer, "denied");
+        UpdatePackageCleanup.MarkPendingDeletion(directory, installer, deniedId);
+        File.SetAttributes(installer, FileAttributes.ReadOnly);
+        try
+        {
+            var waits = new List<double>();
+            var result = await UpdatePackageCleanup.RunPendingCleanupAsync(directory, wait =>
+            {
+                waits.Add(wait.TotalSeconds);
+                return Task.CompletedTask;
+            });
+            Assert(result == (0, 1) && waits.SequenceEqual(new[] { 1d, 2d, 4d }) && File.Exists(installer)
+                && File.ReadAllText(marker).Contains(deniedId), "Access denied must stop retrying and retain the original ID.");
+        }
+        finally { File.SetAttributes(installer, FileAttributes.Normal); }
+
+        using (var held = File.Open(installer, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var result = await UpdatePackageCleanup.RunPendingCleanupAsync(directory, async _ =>
+            {
+                held.Dispose();
+                await Task.Run(() =>
+                {
+                    UpdatePackageCleanup.MarkPendingDeletion(directory, installer, newerId);
+                    File.WriteAllText(other, "new");
+                    UpdatePackageCleanup.MarkPendingDeletion(directory, other);
+                }).WaitAsync(TimeSpan.FromSeconds(5));
+            });
+            Assert(result == (0, 2) && File.Exists(installer) && File.Exists(other) && File.ReadAllText(marker).Contains(newerId),
+                "Delayed cleanup must not take over newly registered paths or a later installation of the same path.");
+        }
+
+        using (var held = File.Open(installer, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var result = await UpdatePackageCleanup.RunPendingCleanupAsync(directory, _ =>
+            {
+                held.Dispose();
+                File.WriteAllText(installer, "replacement");
+                File.SetLastWriteTimeUtc(installer, DateTime.UtcNow.AddMinutes(-5));
+                return Task.CompletedTask;
+            });
+            Assert(result == (1, 0) && !File.Exists(marker) && UpdatePackageCleanup.RunPendingCleanup(directory) == (0, 0)
+                && File.ReadAllText(installer) == "replacement", "Retire the old marker without deleting the replacement on either startup.");
+        }
+
+        var lines = Directory.GetFiles(Path.Combine(fixture.LogDir, "failures"), "failures-*.log").SelectMany(File.ReadAllLines).ToArray();
+        Assert(lines.Any(line => line.Contains("update.cleanup-retry-scheduled ") && line.Contains($" {transientId} "))
+            && !lines.Any(line => line.Contains("update.cleanup-delete-package ") && line.Contains($" {transientId} ")),
+            "A transient sharing failure is diagnostic, not a final cleanup warning.");
+        Assert(lines.Count(line => line.Contains("update.cleanup-delete-package ") && line.Contains($" {deniedId} ")) == 1,
+            "Only the exhausted attempt reports access denied.");
+    }
+    finally { FailureLog.Configure(null); }
 }
 
 static Task TestStatsHistoryRecovery()
