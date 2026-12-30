@@ -291,7 +291,8 @@ public sealed partial class MainViewModel
 
     private void UpdateCalendarClockTimer()
     {
-        var shouldRun = _calendarClockInitialized && _calendarModeActive && !_calendarStoreUnavailable;
+        var shouldRun = _calendarClockInitialized && _calendarModeActive && !_calendarStoreUnavailable &&
+            !_channelChangeBlocked && !_savingChannelRemoval && _configManager.StartupQueueUpgrade?.Complete != false;
         if (!shouldRun)
         {
             if (_calendarClockTimer is not null && _calendarTimerRunning)
@@ -432,23 +433,4 @@ public sealed partial class MainViewModel
         }
     }
 
-    private bool TryScheduleLegacyAutoStart()
-    {
-        if (CalendarModeActive)
-        {
-            AppendLog("已启用主控日历定时，旧版“程序启动后自动开始执行任务”本次不会运行。");
-            return false;
-        }
-
-        if (CalendarStoreUnavailable)
-        {
-            AppendLog("日历计划文件无法读取，已跳过旧版程序启动自动执行，避免错误补跑。");
-            Notifications.AddIfNew("日历计划无法读取",
-                "日历计划文件损坏或无法访问。已跳过旧版自动启动，也不会执行日历定时；请修复后重新保存。",
-                AppNotificationKinds.Warning);
-            return false;
-        }
-
-        return true;
-    }
 }

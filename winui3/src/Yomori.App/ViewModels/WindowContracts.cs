@@ -30,12 +30,9 @@ internal interface IWindowRunPanel
     string PanelStatusText { get; }
     IReadOnlyList<WindowSessionRow> CaptureSessions();
     IReadOnlyList<ChannelScope> ChannelScopes { get; }
-    int LegacyScopeTaskCount { get; }
-    bool CanStartCurrentLegacyScope(string scopeId);
-    void EnsureInitialLegacyRemoteScope();
     (ChannelRunAction Action, bool CanAct, bool ShowStop, bool CanStop) GetChannelRunControls(string id);
     void Start();
-    void StartLegacyTasks();
+
     Task StartScopeAsync(string id);
     void Pause();
     void Resume();
@@ -105,10 +102,7 @@ public sealed partial class MainViewModel : IWindowShell
     }
     IReadOnlyList<WindowSessionRow> IWindowRunPanel.CaptureSessions() => Sessions.Select(s => new WindowSessionRow(
         s.DisplayName, s.Progress, s.Total, s.StatusText, s.IsActive, s.IsStale, s.TaskDisplay, s.Phase, s.CompletionReported)).ToArray();
-    IReadOnlyList<ChannelScope> IWindowRunPanel.ChannelScopes => ((ITaskPage)this).ChannelScopes;
-    int IWindowRunPanel.LegacyScopeTaskCount => LegacyScopeTaskCount;
-    bool IWindowRunPanel.CanStartCurrentLegacyScope(string scopeId) => CanStartCurrentLegacyScope(scopeId);
-    void IWindowRunPanel.EnsureInitialLegacyRemoteScope() => EnsureInitialLegacyRemoteScope();
+    IReadOnlyList<ChannelScope> IWindowRunPanel.ChannelScopes => _scopeRows ??= new(ChannelScopes);
     CalendarDocument IWindowRunPanel.ReadCalendar() => CalendarPlans.Read();
     CalendarSlotPreview IWindowRunPanel.PreviewCalendarSlotStart(CalendarDocument doc, CalendarSlot slot, DateOnly day,
         ChannelLaunchPolicy policy) => _calendar.PreviewCalendarSlotStart(doc, slot, day, policy);

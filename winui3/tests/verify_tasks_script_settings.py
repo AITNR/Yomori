@@ -368,617 +368,104 @@ def element_descends_from(node: ET.Element, ancestor: ET.Element, parents: dict)
 
 
 def test_xaml_keeps_orchestration_and_adds_inline_settings() -> None:
-    root = ET.parse(VIEWS / "TasksPage.xaml").getroot()
-    named: dict[str, ET.Element] = {}
-    parents: dict[ET.Element, ET.Element] = {}
-    for parent in root.iter():
-        for child in parent:
-            parents[child] = parent
-            name = child.get(XAML_NAME)
-            if name:
-                named[name] = child
-
-    required_controls = {
-        "ChannelColumn",
-        "QueueColumn",
-        "DetailColumn",
-        "ChannelPane",
-        "QueuePane",
-        "DetailPane",
-        "ScopeList",
-        "TaskList",
-        "AddTaskButton",
-        "AddSubtaskMenuItem",
-        "MoveChannelButton",
-        "TaskNameBox",
-        "TimeoutBox",
-        "TimeoutActionBox",
-        "TimeoutActionHint",
-        "BasicSection",
-        "JudgeSection",
-        "AdvancedRoot",
-        "AdvancedSection",
-        "LogSection",
-        "ScriptPathBox",
-        "ArgsBox",
-        "WaitModeBox",
-        "ExternalLogViewBox",
-        "ExternalLogEncodingBox",
-        "WindowKeywordsBox",
-        "SubtaskFormHost",
-        "SubtaskKindBox",
-        "SubtaskScriptPathRow",
-        "SubtaskDelayBox",
-        "SubtaskArgsBox",
-        "SubtaskScreenshotPanel",
-        "SubtaskScreenshotButton",
-        "SubtaskProfilePanel",
-        "SettingsHeader",
-        "SettingsBack",
-        "SettingsHome",
-        "SettingsTaskPicker",
-        "SettingsOverview",
-        "LaunchCard",
-        "AccountCard",
-        "PlanCard",
-        "HostCard",
-        "SettingsSteps",
-        "TaskTiming",
-        "OpenSettingsButton",
-    }
-    missing = sorted(name for name in required_controls if name not in named)
-    require(not missing, f"TasksPage.xaml lost required controls: {missing}")
-
-    require(
-        named["OpenSettingsButton"].get("Click") == "OnOpenScriptSettings",
-        "quick settings must open the same-page script settings surface",
-    )
-    require(
-        named["SettingsTaskPicker"].get("SelectionChanged") == "OnSettingsTaskChanged",
-        "script settings task picker must go through the leave-confirm handler",
-    )
-    require(
-        named["SettingsBack"].get("Click") == "OnSettingsBack",
-        "settings header must keep the explicit back handler",
-    )
-    require(
-        named["AddSubtaskMenuItem"].get("Click") == "OnAddSubtaskClick",
-        "subtask menu entry must remain on the orchestration page",
-    )
-    require(
-        parents.get(named["SettingsHeader"]) is named["DetailPane"],
-        "settings header must stay fixed above the scrolling content",
-    )
-    require(
-        parents.get(named["DetailScrollViewer"]) is named["DetailPane"],
-        "settings scroll viewer must remain a sibling of the fixed header",
-    )
-    for child_name in ("SettingsBack", "SettingsHome", "SettingsTaskPicker"):
-        require(
-            element_descends_from(named[child_name], named["SettingsHeader"], parents),
-            f"{child_name} must stay in the fixed settings header",
-        )
-    require(
-        element_descends_from(named["OpenSettingsButton"], named["TaskTiming"], parents),
-        "quick settings must expose the detail entry",
-    )
-    require(
-        named["SettingsOverview"] in list(named["DetailContent"]),
-        "settings overview must use the same detail scroll area",
-    )
-    xaml = read_text(VIEWS / "TasksPage.xaml")
-    for removed in ("MasGroupHost", "MasDetails", "MasPluginCardTemplate", "MAS 插件中心"):
-        require(removed not in xaml, f"TasksPage.xaml must not keep MAS-only surface `{removed}`")
-    require("LegacyTaskNotice" in named, "TasksPage.xaml must keep the generic legacy task notice")
-
-    tags = {node.get("Tag") for node in root.iter()}
-    require(
-        {"TaskGrip", "SubtaskBody", "SubtaskGrip", "SubtaskRow"} <= tags,
-        "task and subtask drag/reorder markup must be preserved",
-    )
+    root = ET.parse(VIEWS / "TaskEditorControl.xaml").getroot()
+    named = {el.attrib[XAML_NAME]: el for el in root.iter() if XAML_NAME in el.attrib}
+    required = ("FormHost", "TaskNameBox", "TimeoutBox", "TimeoutActionBox", "BasicSection", "JudgeSection", "AdvancedRoot",
+                "AdvancedSection", "LogSection", "ScriptPathBox", "ArgsBox", "WaitModeBox", "ExternalLogViewBox",
+                "ExternalLogEncodingBox", "WindowKeywordsBox", "SubtaskFormHost", "SubtaskKindBox", "SubtaskScriptPathRow",
+                "SubtaskDelayBox", "SubtaskArgsBox", "SubtaskScreenshotPanel", "SubtaskScreenshotButton",
+                "SubtaskProfilePanel", "TaskTiming", "SettingsSteps", "LibraryStepControls")
+    require(all(name in named for name in required), f"independent editor lost controls: {[n for n in required if n not in named]}")
+    for removed in ("ScopeList", "TaskList", "LegacyRunPanel", "CompactLegacyScopePicker"):
+        require(removed not in named, f"retired queue leaked into independent editor: {removed}")
+    source = "\n".join(read_text(file) for file in VIEWS.glob("TaskEditorControl*.cs"))
+    for element in root.iter():
+        for event in ("Click", "SelectionChanged", "KeyDown", "LostFocus", "TextChanged", "ValueChanged"):
+            handler = element.get(event)
+            if handler and not handler.startswith("{"):
+                require(re.search(r"\b" + re.escape(handler) + r"\s*\(", source), f"missing handler {handler}")
 
 def test_same_page_layout_is_full_width() -> None:
-    settings = read_text(VIEWS / "TasksPage.ScriptSettings.cs")
-    page = read_text(VIEWS / "TasksPage.xaml.cs")
-    require(
-        "public sealed partial class TasksPage" in settings,
-        "TasksPage.ScriptSettings.cs must extend the existing TasksPage partial class",
-    )
-
-    open_signature = method_signature(settings, "OpenScriptSettings")
-    require(
-        re.search(
-            r"\bOpenScriptSettings\s*\(\s*TaskConfig\s+task\s*,\s*string\?\s+group\s*=\s*null\s*\)",
-            open_signature,
-        ),
-        "OpenScriptSettings must accept TaskConfig and optional group",
-    )
-    for name in ("SaveScriptSettingsDraftAsync", "TryLeaveScriptSettingsAsync"):
-        locate_method(settings, name)
-
-    open_code = method_code(settings, "OpenScriptSettings")
-    require_in_order(
-        open_code,
-        "if (TaskCompatibilityGuard.IsLegacyMasTask(task))",
-        "LegacyTaskNotice.IsOpen = true;",
-        "return;",
-        where="OpenScriptSettings legacy guard",
-    )
-    for token in (
-        "task.IsScriptTask",
-        "LegacyTasks.ScopeTasks.Contains(task)",
-        "ReferenceEquals(LegacyTasks.SelectedTask, task)",
-        "CommitPendingFormEdits()",
-        "_settingsTask = task",
-        "_settingsChannel = task.ChannelId",
-        "ApplySettingsLayout()",
-    ):
-        require(token in open_code, f"OpenScriptSettings must retain `{token}`")
-    require_in_order(
-        open_code,
-        "_settingsTask = task;",
-        "if (group is not null) EnterSettingsGroup(group);",
-        where="OpenScriptSettings",
-    )
-
-    layout = method_code(settings, "ApplySettingsLayout")
-    require("ChannelPane.Visibility" in layout and "QueuePane.Visibility" in layout,
-            "settings mode must hide the channel and queue panes")
-    require(
-        re.search(r"Grid\.SetColumn\(\s*DetailPane\s*,\s*open\s*\?\s*0\s*:\s*2\s*\)", layout),
-        "settings mode must move DetailPane to column 0",
-    )
-    require(
-        re.search(r"Grid\.SetColumnSpan\(\s*DetailPane\s*,\s*open\s*\?\s*3\s*:\s*1\s*\)", layout),
-        "settings mode must expand DetailPane across all three columns",
-    )
-
-    narrow = method_code(page, "SetNarrowLayout")
-    branch = re.search(r"if \(_settingsTask is not null\) \{(.*?)return;", narrow)
-    require(branch is not None, "SetNarrowLayout must keep the full-width settings branch")
-    require(
-        "ChannelColumn.Width = QueueColumn.Width = new GridLength(0)" in branch.group(1)
-        and "DetailColumn.Width = new GridLength(1, GridUnitType.Star)" in branch.group(1),
-        "narrow layout must give the active settings page the full width",
-    )
+    xml = read_text(VIEWS / "TaskWorkspacePage.xaml")
+    page = read_text(VIEWS / "TaskWorkspacePage.Library.cs")
+    adapter = read_text(VIEWS / "TaskEditorControl.LibraryEditor.cs")
+    require('x:Name="FormSlot"' in xml and 'x:Name="Detail"' in xml, "workspace owns the detail panel")
+    require_in_order(method_code(page, "OpenGroup"), "if (_form.LibraryBusy || Draft is null) return;",
+                     "TaskCompatibilityGuard.IsLegacyMasTask(Draft)", "FormSlot.Visibility = Visibility.Visible;",
+                     "_form.EditLibraryGroup(group)", where="independent settings use same detail")
+    require("EditorTask => LibraryOwner?.Draft" in adapter, "detail form can never fall back to a queue")
+    require("ScopeList" not in read_text(VIEWS / "TaskEditorControl.xaml"), "editor cannot mount hidden queue")
 
 
 def test_entry_points_and_legacy_task_guards() -> None:
-    settings = read_text(VIEWS / "TasksPage.ScriptSettings.cs")
-    catalog = read_text(VIEWS / "TasksPage.ScriptCatalog.cs")
-    page = read_text(VIEWS / "TasksPage.xaml.cs")
-    library_editor = read_text(VIEWS / "TasksPage.LibraryEditor.cs")
-
-    on_open = method_code(settings, "OnOpenScriptSettings")
-    require(
-        re.search(r"\bOpenScriptSettings\(\s*task\s*\)", on_open),
-        "the detail menu entry must call OpenScriptSettings(TaskConfig, string? = null)",
-    )
-
-    focus_name = method_code(page, "FocusTaskName")
-    require(
-        "TaskCompatibilityGuard.IsLegacyMasTask(script)" in focus_name
-        and
-        'OpenScriptSettings(script, "script")' in focus_name,
-        "manual add must skip legacy tasks and open ordinary scripts in the script group",
-    )
-    added = catalog.find("RecordAddedTask(task)")
-    opened = catalog.find('OpenScriptSettings(task, "script")')
-    require(
-        added >= 0 and opened > added,
-        "catalog add must open settings only after the real task is created",
-    )
-
-    require(
-        'PrimaryButtonText = "保存加密配置"' not in settings,
-        "the old MAS editor dialog must not return; inline groups own the save button",
-    )
-    for removed in (
-        VIEWS / "TasksPage.Mas.cs",
-        VIEWS / "TasksPage.MasDraft.cs",
-        VIEWS / "TasksPage.MasPluginCenter.cs",
-        VIEWS / "MasPluginCard.cs",
-    ):
-        require(not removed.exists(), f"MAS-only view source must stay removed: {removed.name}")
-
-    edit_library = method_code(library_editor, "EditLibraryGroup")
-    require_in_order(
-        edit_library,
-        "if (TaskCompatibilityGuard.IsLegacyMasTask(task))",
-        "LibraryOwner.ShowLegacyTaskNotice();",
-        "return;",
-        where="EditLibraryGroup legacy guard",
-    )
-
-    back = method_code(settings, "OnSettingsBack")
-    require_in_order(
-        back,
-        'if (_settingsGroup is null) await TryLeaveScriptSettingsAsync();',
-        "else await ReturnToOverviewAsync();",
-        where="OnSettingsBack",
-    )
+    library = read_text(VIEWS / "TaskWorkspacePage.Library.cs")
+    editor = read_text(VIEWS / "TaskEditorControl.LibraryEditor.cs")
+    require_in_order(method_code(library, "OpenGroup"), "TaskCompatibilityGuard.IsLegacyMasTask(Draft)",
+                     "ShowLegacyTaskNotice();", "return;", "_form.EditLibraryGroup(group)", where="open group refuses obsolete MAS")
+    require_in_order(method_code(editor, "EditLibraryGroup"), "EditorTask is not", "TaskCompatibilityGuard.IsLegacyMasTask(task)",
+                     "LibraryOwner.ShowLegacyTaskNotice();", "return;", "SyncForm();", where="form entry guard")
+    require("TaskCompatibilityGuard.IsLegacyMasTask" in read_text(APP / "Services/TaskLibrarySession.cs"),
+            "migration-compatible definition cannot be re-enabled implicitly")
 
 
 def test_settings_group_routes_and_legacy_isolation() -> None:
-    settings = read_text(VIEWS / "TasksPage.ScriptSettings.cs")
-
-    sync = method_code(settings, "SyncSettingsSections")
-    titles = re.search(r"SettingsGroupTitle\.Text\s*=\s*_settingsGroup switch \{(.*?)\};", sync)
-    require(titles is not None, "settings group title routing was not found")
-    for group in GROUP_KEYS:
-        require(f'"{group}"' in titles.group(1), f"group title routing lost `{group}`")
-    for removed in ('"account"', '"plan"'):
-        require(removed not in titles.group(1), f"group title routing must not keep `{removed}`")
-    for token in (
-        '_settingsGroup == "host"',
-        '_settingsGroup == "script"',
-        '_settingsGroup == "log"',
-        '_settingsGroup == "subtask"',
-        "var legacy = TaskCompatibilityGuard.IsLegacyMasTask(task);",
-        "TaskTimeoutSettings.Visibility = Show(!legacy);",
-        "OpenSettingsButton.Visibility = Show(!open && !legacy);",
-    ):
-        require(token in sync, f"SyncSettingsSections must retain `{token}`")
-    for removed in ("MasGroupHost", "MasPlugin", "ShowMasGroupAsync"):
-        require(removed not in sync, f"SyncSettingsSections must not keep MAS branch `{removed}`")
-
-    cards = method_code(settings, "OnSettingsCardClick")
-    require(
-        re.search(
-            r'sender == LaunchCard \? "script" : sender == HostCard \? "host"\s*'
-            r': sender == AccountCard \? "log" : "subtask"',
-            cards,
-        ),
-        "overview must route launch, log, subtask and host cards to ordinary groups",
-    )
-
-    enter = method_code(settings, "EnterSettingsGroup")
-    require_in_order(
-        enter,
-        "if (_changingSettings || _settingsTask is not { } task || !IsSettingsTarget(task)) return;",
-        "_settingsGroup = group;",
-        "SyncSettingsSections(task);",
-        where="EnterSettingsGroup",
-    )
-    require("ShowMasGroupAsync" not in enter and "MasGroupHost" not in enter,
-            "EnterSettingsGroup must not retain MAS group loading")
-
-    target = method_code(settings, "IsSettingsTarget")
-    require_in_order(
-        target,
-        "if (TaskCompatibilityGuard.IsLegacyMasTask(task) || !task.IsScriptTask) return false;",
-        "LibraryOwner is not null",
-        "LegacyTasks.Tasks.Contains(task) && LegacyTasks.ScopeTasks.Contains(task)",
-        where="IsSettingsTarget",
-    )
-    picker = method_code(settings, "RefreshSettingsTaskPicker")
-    require(
-        "LegacyTasks.ScopeTasks.Where(t => t.IsScriptTask && !TaskCompatibilityGuard.IsLegacyMasTask(t))" in picker,
-        "the settings task picker must exclude legacy MAS tasks",
-    )
+    editor = read_text(VIEWS / "TaskEditorControl.ScriptSettings.cs")
+    sync = method_code(editor, "SyncSettingsSections")
+    for token in ("TaskTiming.Visibility = Show(host);", "TaskTimeoutSettings.Visibility = Show(host);",
+                  "TaskNameBox.Visibility = Show(script || host);", "BasicSection.Visibility = JudgeSection.Visibility = Show(script);",
+                  "AdvancedRoot.Visibility = AdvancedSection.Visibility = Show(host);",
+                  'LogSection.Visibility = Show(_settingsGroup == "log");',
+                  'SettingsSteps.Visibility = Show(_settingsGroup == "subtask");'):
+        require(token in sync, f"independent settings section lost {token}")
+    require("!IsSettingsTarget(task)" in method_code(editor, "EnterSettingsGroup"),
+            "group change requires original current draft")
 
 
 def test_draft_leave_save_and_navigation_guards() -> None:
-    settings = read_text(VIEWS / "TasksPage.ScriptSettings.cs")
-    page = read_text(VIEWS / "TasksPage.xaml.cs")
-    main_window = read_text(VIEWS / "MainWindow.xaml.cs")
-    main_settings = read_text(VIEWS / "MainWindow.ScriptSettings.cs")
-
-    finish = method_code(settings, "FinishSettingsEditAsync")
-    require_in_order(
-        finish,
-        "if (_changingSettings) return Task.FromResult(false);",
-        "if (!CommitPendingFormEdits()) return Task.FromResult(false);",
-        "if (!FlushTaskToggles() || !FlushScopeToggles()) return Task.FromResult(false);",
-        "ClearSubtaskEditState();",
-        "return Task.FromResult(true);",
-        where="FinishSettingsEditAsync",
-    )
-    require("MasDraft" not in finish and "MasGroupHost" not in finish,
-            "FinishSettingsEditAsync must not keep MAS draft cleanup")
-
-    leave = method_code(settings, "TryLeaveScriptSettingsAsync")
-    require_in_order(
-        leave,
-        "if (_settingsTask is null) return !HasScriptSettingsDraft || await FinishSettingsEditAsync();",
-        "if (!await FinishSettingsEditAsync()) return false;",
-        "CloseSettingsView();",
-        "FocusSettings(OpenSettingsButton, _quickScroll);",
-        where="TryLeaveScriptSettingsAsync",
-    )
-
-    target = method_code(settings, "IsSettingsTarget")
-    for token in (
-        "TaskCompatibilityGuard.IsLegacyMasTask(task)",
-        "!task.IsScriptTask",
-        "LibraryOwner is not null",
-        "ReferenceEquals(EditorTask, task)",
-        "LegacyTasks.Tasks.Contains(task)",
-        "LegacyTasks.ScopeTasks.Contains(task)",
-        "ReferenceEquals(LegacyTasks.SelectedTask, task)",
-        "task.ChannelId == _settingsChannel",
-    ):
-        require(token in target, f"settings target check lost `{token}`")
-
-    switch_task = method_code(settings, "OnSettingsTaskChanged")
-    require_in_order(
-        switch_task,
-        "if (!await FinishSettingsEditAsync())",
-        "LegacyTasks.SelectedTask = target;",
-        where="OnSettingsTaskChanged",
-    )
-    require(
-        "target.ChannelId != _settingsChannel" in switch_task,
-        "task switching must stay inside the original channel",
-    )
-    require(
-        "IsSettingsTarget(current)" in switch_task and "!target.IsScriptTask" in switch_task,
-        "task switching must re-check the target and exclude legacy MAS tasks",
-    )
-
-    manual_save = method_code(page, "OnManualSaveClicked")
-    require_in_order(
-        manual_save,
-        "if (LibraryOwner is not null) { await LibraryOwner.SaveLibraryAsync(); return; }",
-        "if (!await SaveScriptSettingsDraftAsync()) return;",
-        "if (VM.SaveConfig()) return;",
-        where="OnManualSaveClicked",
-    )
-    require("savingMas" not in manual_save and "HasMasDraft" not in manual_save,
-            "manual save must not retain the MAS draft special case")
-
-    leave_guard = method_code(main_settings, "GuardScriptSettingsLeaveAsync")
-    require(
-        "await tasksPage.TryLeaveScriptSettingsAsync()" in leave_guard,
-        "MainWindow leave guard must call TryLeaveScriptSettingsAsync",
-    )
-    save_guard = method_code(main_settings, "GuardScriptSettingsSaveAsync")
-    require(
-        "await tasksPage.SaveScriptSettingsDraftAsync()" in save_guard,
-        "MainWindow start guard must await SaveScriptSettingsDraftAsync",
-    )
-    navigate_after = method_code(main_settings, "NavigateToAfterScriptSettingsAsync")
-    require_in_order(
-        navigate_after,
-        "await GuardScriptSettingsLeaveAsync(tasksPage)",
-        "ReferenceEquals(ContentFrame.Content, tasksPage)",
-        "NavigateToCore(tag, animate);",
-        where="NavigateToAfterScriptSettingsAsync",
-    )
-    before_close = method_code(main_settings, "TryLeaveScriptSettingsBeforeCloseAsync")
-    require(
-        "await GuardScriptSettingsLeaveAsync(tasksPage!)" in before_close,
-        "window close must run the same cancellable draft check",
-    )
-
-    close_request = method_code(main_window, "HandleCloseRequestAsync")
-    require_in_order(
-        close_request,
-        "await TryLeaveScriptSettingsBeforeCloseAsync()",
-        "CloseDecision.Decide",
-        where="HandleCloseRequestAsync",
-    )
+    library = read_text(VIEWS / "TaskWorkspacePage.Library.cs")
+    page = read_text(VIEWS / "TaskWorkspacePage.xaml.cs")
+    require_in_order(method_code(library, "LeaveLibraryAsync"), "_form.LibraryBusy", "_form.EditingLibraryGroup",
+                     "FinishLibraryGroupAsync()", "if (!_library.IsNew && !_library.IsDirty) return true;",
+                     "await DialogHelper.ShowMessageAsync", "if (choice == ContentDialogResult.Primary) return PersistDraft();",
+                     "if (choice != ContentDialogResult.Secondary) return false;", "_library.Discard();", where="leave guards")
+    require_in_order(method_code(library, "SaveLibraryAsync"), "_form.LibraryBusy", "_form.CommitLibraryFields()", "PersistDraft()", where="guarded save")
+    require("!_library.IsDirty && !_form.PendingLibraryInput" in page and "HeaderDraftSaved" in page,
+            "header must refuse unsaved task drafts")
+    test_restored_orchestration_draft_guards()
 
 
 def test_settings_task_picker_avoids_selection_reentrancy() -> None:
-    settings = read_text(VIEWS / "TasksPage.ScriptSettings.cs")
-    page = read_text(VIEWS / "TasksPage.xaml.cs")
-    picker_mutation = re.compile(
-        r"SettingsTaskPicker\s*\.\s*(?:"
-        r"Items\s*\.\s*(?:Clear|Add|Insert|RemoveAt|Remove)\s*\(|"
-        r"ItemsSource\s*=)"
-    )
-
-    def masked_method(source: str, name: str) -> str:
-        return collapse_ws(mask_csharp(method_body(source, name)))
-
-    def method_block(text: str, marker: str, where: str) -> str:
-        start = text.find(marker)
-        require(start >= 0, f"{where}: missing `{marker}`")
-        open_brace = text.find("{", start + len(marker))
-        require(open_brace >= 0, f"{where}: missing block after `{marker}`")
-        close_brace = matching_delimiter(text, open_brace, "{", "}")
-        require(close_brace >= 0, f"{where}: unbalanced block after `{marker}`")
-        return text[open_brace : close_brace + 1]
-
-    handler = masked_method(settings, "OnSettingsTaskChanged")
-    require(
-        not picker_mutation.search(handler),
-        "OnSettingsTaskChanged must not clear or rebuild SettingsTaskPicker.Items",
-    )
-    require(
-        "RefreshSettingsTaskPicker(" not in handler,
-        "OnSettingsTaskChanged must not call RefreshSettingsTaskPicker during SelectionChanged",
-    )
-
-    rollback = method_block(
-        handler,
-        "if (!await FinishSettingsEditAsync())",
-        "OnSettingsTaskChanged rollback",
-    )
-    require(
-        "DispatcherQueue.TryEnqueue(" in rollback
-        and "SelectSettingsTaskPickerItem(current);" in rollback,
-        "failed task switch must defer restoring the original picker selection",
-    )
-    require(
-        not picker_mutation.search(rollback),
-        "failed task switch must not rebuild picker Items",
-    )
-
-    invalid_target = method_block(
-        handler,
-        "if (!IsSettingsTarget(current)",
-        "OnSettingsTaskChanged invalid target",
-    )
-    require_in_order(
-        invalid_target,
-        "DispatcherQueue.TryEnqueue(",
-        "CloseSettingsView();",
-        where="OnSettingsTaskChanged invalid target",
-    )
-    require(
-        not picker_mutation.search(invalid_target),
-        "invalid task target must not rebuild picker Items",
-    )
-
-    header = masked_method(settings, "SyncSettingsHeader")
-    require(
-        not picker_mutation.search(header),
-        "SyncSettingsHeader must not mutate SettingsTaskPicker.Items",
-    )
-    require(
-        "SettingsTaskPicker.Items" not in header
-        and "SettingsTaskPicker.SelectedItem" not in header,
-        "SyncSettingsHeader must not touch picker Items or SelectedItem",
-    )
-
-    select = masked_method(settings, "SelectSettingsTaskPickerItem")
-    require(
-        not picker_mutation.search(select),
-        "SelectSettingsTaskPickerItem must not rebuild picker Items",
-    )
-    require(
-        "SettingsTaskPicker.SelectedItem = selected;" in select,
-        "SelectSettingsTaskPickerItem must restore the existing selected item",
-    )
-    require(
-        "if (ReferenceEquals(SettingsTaskPicker.SelectedItem, selected)) return;" in select,
-        "SelectSettingsTaskPickerItem must skip assigning the same selected item",
-    )
-
-    refresh = masked_method(settings, "RefreshSettingsTaskPicker")
-    require(
-        "if (SettingsTaskPicker.IsDropDownOpen)" in refresh,
-        "RefreshSettingsTaskPicker must preserve the open-dropdown guard",
-    )
-    require(
-        "_settingsTaskPickerRefreshPending = true;" in refresh
-        and "_settingsTaskPickerRefreshPending = false;" in refresh,
-        "RefreshSettingsTaskPicker must maintain the pending refresh marker",
-    )
-    require_in_order(
-        refresh,
-        "SettingsTaskPicker.Items.Clear();",
-        "SettingsTaskPicker.Items.Add(entry);",
-        where="RefreshSettingsTaskPicker",
-    )
-
-    _, _, _, refresh_open, refresh_close = locate_method(
-        settings, "RefreshSettingsTaskPicker", require_body=True
-    )
-    for path in sorted(VIEWS.glob("TasksPage*.cs")):
-        masked = mask_csharp(read_text(path))
-        matches = list(picker_mutation.finditer(masked))
-        if path.name == "TasksPage.ScriptSettings.cs":
-            require(
-                matches,
-                "RefreshSettingsTaskPicker must own SettingsTaskPicker Items Clear/Add",
-            )
-            for match in matches:
-                require(
-                    refresh_open <= match.start() <= refresh_close,
-                    "SettingsTaskPicker.Items may only be rebuilt inside RefreshSettingsTaskPicker",
-                )
-        else:
-            require(
-                not matches,
-                f"{path.name} must not rebuild SettingsTaskPicker.Items",
-            )
-
-    for method_name in ("OpenScriptSettings", "ReturnToOverviewAsync"):
-        code = masked_method(settings, method_name)
-        require_in_order(
-            code,
-            "RefreshSettingsTaskPicker(task);",
-            "SyncSettingsHeader(task);",
-            where=method_name,
-        )
-
-    property_changed = masked_method(page, "OnViewModelPropertyChanged")
-    scope_case = re.search(
-        r"case nameof\(PageChange\.ScopeTasks\):(.*?)\bbreak;",
-        property_changed,
-        re.S,
-    )
-    require(scope_case is not None, "OnViewModelPropertyChanged lost its ScopeTasks branch")
-    require(
-        "RefreshSettingsTaskPicker(current);" in scope_case.group(1),
-        "ScopeTasks changes must refresh SettingsTaskPicker outside SelectionChanged",
-    )
-
-    root = ET.parse(VIEWS / "TasksPage.xaml").getroot()
-    picker = next(
-        (node for node in root.iter() if node.get(XAML_NAME) == "SettingsTaskPicker"),
-        None,
-    )
-    require(picker is not None, "TasksPage.xaml lost SettingsTaskPicker")
-    require(
-        picker.get("DropDownClosed") == "OnSettingsTaskPickerDropDownClosed",
-        "SettingsTaskPicker must handle DropDownClosed for pending refreshes",
-    )
-
-    dropdown_closed = masked_method(settings, "OnSettingsTaskPickerDropDownClosed")
-    require(
-        "if (!_settingsTaskPickerRefreshPending) return;" in dropdown_closed,
-        "DropDownClosed handler must ignore refreshes when none are pending",
-    )
-    require_in_order(
-        dropdown_closed,
-        "DispatcherQueue.TryEnqueue(",
-        "RefreshSettingsTaskPicker(task);",
-        where="OnSettingsTaskPickerDropDownClosed",
-    )
+    library = read_text(VIEWS / "TaskWorkspacePage.Library.cs")
+    editor = read_text(VIEWS / "TaskEditorControl.LibraryEditor.cs")
+    catalog = read_text(VIEWS / "TaskEditorControl.ScriptCatalog.cs")
+    require("EditorTask => LibraryOwner?.Draft" in editor and "ReferenceEquals(task, EditorTask)" in editor,
+            "editor mutation is bound to the exact active draft")
+    require("!LibraryBusy" in editor or "if (LibraryBusy) return false;" in editor, "busy script dialog locks draft changes")
+    require("IsCurrentPage(generation) && VM.CanEdit && IsEditorTarget(task)" in catalog and
+            "task.ScriptPath == originalPath" in catalog, "stale chooser cannot alter replacement draft")
+    require("LeaveLibraryAsync()" in library, "selection still goes through leave confirmation")
 
 
 def test_keyboard_selftest_and_existing_controls_remain() -> None:
-    page = read_text(VIEWS / "TasksPage.xaml.cs")
-
-    keydown = method_code(page, "OnTasksPageKeyDown")
-    settings_branch = re.search(
-        r"if \(_settingsTask is not null\) \{(.*?)\breturn;",
-        keydown,
-        re.S,
-    )
-    require(settings_branch is not None, "settings mode must isolate queue shortcuts")
-    require(
-        "VirtualKey.Escape" in settings_branch.group(1)
-        and "OnSettingsBack" in settings_branch.group(1)
-        and "VirtualKey.Delete" not in settings_branch.group(1),
-        "Escape must return through the settings leave check without forwarding queue shortcuts",
-    )
-
-    preview = method_code(page, "OnTasksPagePreviewKeyDown")
-    preview_guard = preview.find("if (LibraryOwner is not null || _settingsTask is not null ||")
-    preview_undo = preview.find("UndoLastTaskEdit()")
-    require(
-        0 <= preview_guard < preview_undo,
-        "settings mode must disable task-queue undo shortcuts",
-    )
-
-    selftest = method_code(page, "RunPersistenceSelfTestAsync")
-    for token in (
-        "page1.SettingsOverview.Visibility",
-        "page1.QueuePane.Visibility",
-        "page1.EnterSettingsGroup(\"script\")",
-        "page1.EnterSettingsGroup(\"log\")",
-        "page1.EnterSettingsGroup(\"host\")",
-        "page1.LogSection.Visibility",
-        "page1.TaskTiming.Visibility",
-        "page1.AdvancedRoot.IsExpanded = true",
-        "page1.WindowKeywordsBox.Text",
-        "TaskCompatibilityGuard.IsLegacyMasTask(task)",
-    ):
-        require(token in selftest, f"existing in-app UI selftest lost `{token}`")
+    page = read_text(VIEWS / "TaskEditorControl.xaml.cs")
+    key = method_code(page, "OnEditorKeyDown")
+    require("TextBox or RichEditBox or PasswordBox" in key and "UndoLibraryEdit()" in key,
+            "native text undo remains isolated from subtask undo")
+    require_in_order(key, "if (!CommitPendingFormEdits()) return;", "MoveEditingSubtask(", where="keyboard reorder after draft commit")
+    lib = read_text(VIEWS / "TaskEditorControl.LibraryEditor.cs")
+    require("CommitPendingFormEdits()" in method_code(lib, "UndoLibraryEdit"), "undo belongs to current draft")
+    runner = read_text(APP.parent.parent / "tests/RunnerMemoryChecks/TaskMoveChecks.cs")
+    require("twenty edits retained" in runner and "never overwrite a changed row" in runner,
+            "CI exercises real undo and stale edit rejection")
 
 
 def test_task_workspace_navigation_and_events() -> None:
     nav = ET.parse(VIEWS / "MainWindow.xaml").getroot()
     tags = [item.get("Tag") for item in nav.iter() if item.tag.endswith("}NavigationViewItem")]
     window = read_text(VIEWS / "MainWindow.xaml.cs")
-    for tag in ("task-library", "daily-orchestration", "tasks"):
+    for tag in ("task-library", "daily-orchestration"):
         require(tags.count(tag) == 1, f"navigation item missing or duplicated: {tag}")
-    for tag in ("weekly-orchestration", "date-orchestration"):
+    for tag in ("tasks", "weekly-orchestration", "date-orchestration"):
         require(tags.count(tag) == 0, f"calendar scope must stay in the single page, not nav: {tag}")
     for tag in ("task-library", "daily-orchestration", "weekly-orchestration", "date-orchestration"):
         require(f'case "{tag}":' in window, f"missing page route for {tag}")
@@ -990,7 +477,7 @@ def test_task_workspace_navigation_and_events() -> None:
             "calendar scope routes must target the original single page")
     require("Views.DailyOrchestrationPage.RuleRoutePrefix" in window,
             "task library references must route back to the restored page")
-    require("ContentFrame.Navigate(typeof(Views.TasksPage))" in window, "legacy queue route lost")
+    require("ContentFrame.Navigate(typeof(Views.TasksPage))" not in window, "old queue route must be removed")
     require("internal static bool Supports(string tag) => tag is LibraryTag;" in read_text(VIEWS / "TaskWorkspacePage.xaml.cs"),
             "only the task library may claim workspace navigation")
     old_page = read_text(VIEWS / "DailyOrchestrationPage.xaml.cs")
@@ -1009,7 +496,7 @@ def test_task_workspace_navigation_and_events() -> None:
     require("_document.Library" in old_channels and "CalendarTaskBlockedReason(" in old_channels,
             "restored page must schedule tasks from the new task library")
     for token in ("CalendarModeSwitch", "SlotStrip", "OnAddSlot", "OnEditSlot",
-                  "ImportNotice", "OnImportLegacy", "OnAddWait", "OnFinish", "OnEntryNameClick", "OnEntryEnabledToggled"):
+                  "OnAddWait", "OnFinish", "OnEntryNameClick", "OnEntryEnabledToggled"):
         require(token in old_xaml_text, f"restored page lacks V2 plan control or entry: {token}")
     for token in ("OnCalendarModeToggled", "SetMode(active)", "WaitSeconds", "WaitTiming",
                   "SelectedSlot(", "ApplySelectedSlot(", "ApplySlots("):
@@ -1018,8 +505,7 @@ def test_task_workspace_navigation_and_events() -> None:
             "new task and wait entries must share the V2 wait default")
     dispatch = read_text(APP / "Application/Scheduling/CalendarDispatch.cs")
     require("CalendarStore.IsOccupied(runs, new CalendarRun" not in dispatch and
-            "if (automatic)" in dispatch and
-            "legacy.Runs is not null && legacy.Runs.ContainsKey(DailyCalendar.Key(day))" in dispatch and
+            "effects.ReadLegacy()" not in dispatch and
             "ResolveCalendarSlot(doc, slot, channelId, checkedTargets: null, policy: policy)" in dispatch,
             "manual preview must not filter dispatch history; automatic dispatch keeps legacy occupancy checks")
     resolve_signature = method_signature(dispatch, "ResolveCalendarSlot")
@@ -1033,28 +519,12 @@ def test_task_workspace_navigation_and_events() -> None:
             "disabled entries must be explicit and excluded from active counts")
     require('ApplyCalendarBinding(checkedTask, taskId, normalizedChannel, targetKey,' in read_text(APP / "Application/Scheduling/CalendarDispatch.cs"),
             "task preflight must apply the target channel binding")
-    imports = read_text(APP / "Application/Scheduling/CalendarImportCommands.cs")
-    binding = read_text(APP / "ViewModels/MainViewModel.CalendarImport.cs")
-    require_in_order(method_code(old_plan, "ImportLegacyAsync"), "!EditorCurrent()",
-                     "VM.Imports.Preview(ImportPolicy.EmptyOnly, include.IsOn, editor.Document.Revision)",
-                     "await DialogHelper.ShowAsync(confirm)", "preview.Confirm(accepted, EditorCurrent,", "ReadCurrent()",
-                     "ImportResult.Stale", "ImportResult.RefreshFailed", where="guarded calendar import")
-    require_in_order(method_code(imports, "Preview"), "current.Revision != expectedRevision.Value",
-                     "policy == ImportPolicy.EmptyOnly", "CalendarImport.HasAnyRules(current)", "!HasData(legacy, source)",
-                     "CalendarImport.Preview(", "Commit(policy, current.Revision, preview.Document", where="import preview")
-    require_in_order(method_code(imports, "Confirm"), "Interlocked.Exchange(ref _consumed, 1)",
-                     "accepted ? commit(editorCurrent, reloadPage) : ImportResult.Cancelled", where="one-shot confirmation")
-    commit = method_code(imports, "Commit")
-    require_in_order(commit, "!editorCurrent() || !idle()", "latest.Revision != revision", "policy == ImportPolicy.EmptyOnly",
-                     "CalendarImport.HasAnyRules(latest)", "backup();", "!editorCurrent() || !idle()", "!saveImport(draft, revision)",
-                     "refreshClock()", "reloadPage()", "ImportResult.RefreshFailed", where="shared calendar commit")
-    require(commit.count("backup();") == commit.count("saveImport(") == 1 and
-            "BackupCalendarImport, CalendarPlans.SaveImport" in binding and "CalendarImport.Backup(" in binding and
-            "!IsRunning && !StartPending && !_dailyStarting" in binding and "RefreshCalendarClock();" in binding and
-            "配置已变化，请重新预览导入" in old_plan, "shared import needs one guarded backup/save and a real clock refresh")
+    require("OnImportLegacy" not in old_plan, "legacy data is importable only through the task library")
+    require("LegacyQueueRetirement.ImportSelected(" in read_text(APP / "ViewModels/MainViewModel.CalendarImport.cs"),
+            "one guarded import path")
     require_in_order(method_code(read_text(APP / "Services/CalendarStore.cs"), "SaveCore"),
                      "AcquireLock()", "current = Read()", "current.Revision != expectedRevision", "Write(next)", where="import lock")
-    require("从旧版导入任务与日历" in read_text(VIEWS / "TaskWorkspacePage.xaml") and
+    require("从旧版导入" in read_text(VIEWS / "TaskWorkspacePage.Library.cs") and
             'Click="OnImport"' in read_text(VIEWS / "TaskWorkspacePage.xaml"),
             "the legacy import entry must remain visible from task settings")
     require('tag is "weekly-orchestration" or "date-orchestration" or "legacy-calendar"' in window and
@@ -1083,16 +553,11 @@ def test_task_workspace_navigation_and_events() -> None:
                   "if (document.Migrated || hasLegacyData)",
                   "没有可导入的旧版任务或日历，未设置迁移标记"):
         require(token in import_text, f"empty legacy import must not mark migrated: `{token}`")
-    require("internal bool HasLegacyImportData()" in imports and "legacy.Week.Any(HasChannels)" in imports and
-            "(legacy.Days?.Count ?? 0) > 0" in imports and "(legacy.Runs?.Count ?? 0) > 0" in imports and
-            "!task.IsFinishTask" in imports and "DailyPlans.Read, () => Tasks, CaptureImportScopes" in binding,
-            "legacy import availability must inspect real legacy calendar/tasks, not only an empty V2 document")
-    require("VM.Imports.CanOffer(_editor.Document)" in old_plan and "!VM.Imports.HasLegacyImportData()" in old_plan and
-            "!CalendarImport.HasAnyRules(document) && HasLegacyImportData()" in imports and
-            "未检测到旧版任务或日历规则，未修改任何文件" in old_plan,
-            "restored page must show and accept legacy import only when legacy data exists")
-    require("if (!VM.Imports.HasLegacyImportData())" in read_text(VIEWS / "TaskWorkspacePage.Library.cs"),
-            "task settings import entry must also reject empty legacy imports before preview")
+    migration = read_text(APP / "Services/LegacyQueueRetirement.cs")
+    require("if (!HasLegacy(rootObject) && previousJournal.Bytes is null && !File.Exists(v1Path))" in migration and
+            'if (!raw.ContainsKey("tasks")) return Success(null, false);' in migration,
+            "no history means no automatic or explicit import")
+    require("VM.Imports" not in old_plan, "calendar page cannot read retired queues")
     require("Tag=\"calendar-rule:daily\"" in read_text(VIEWS / "TaskWorkspacePage.xaml"),
             "task settings menu must open the restored daily rule")
     old_root = ET.parse(VIEWS / "DailyOrchestrationPage.xaml").getroot()
@@ -1169,38 +634,41 @@ def test_restored_orchestration_draft_guards() -> None:
             "navigation, close and start must reuse the shared ITaskDraftPage guards")
     require("await TryLeaveScriptSettingsBeforeCloseAsync()" in method_code(main_window, "HandleCloseRequestAsync"),
             "window close must run draft leave guard")
-    require("TryGetScriptSettingsDraftTasksPage(out var tasksPage)" in method_code(main_window, "OnTrayStartStop") and
+    require("TryGetTaskSettingsDraftPage(out var tasksPage)" in method_code(main_window, "OnTrayStartStop") and
             "StartAfterSavingScriptSettingsAsync(tasksPage!" in method_code(main_window, "OnTrayStartStop"),
             "tray start retains the existing draft guard")
     require("GuardScriptSettingsSaveAsync" in read_text(VIEWS / "MainWindow.CalendarHeader.cs"),
             "global calendar start retains the existing draft guard")
     require_in_order(method_code(main_window, "NavigateTo"),
-                     "if (TryGetScriptSettingsDraftTasksPage(out var tasksPage))",
+                     "if (TryGetTaskSettingsDraftPage(out var tasksPage))",
                      "NavigateToAfterScriptSettingsAsync(tasksPage!, tag, animate);",
                      where="navigation guard")
 
 
 def test_library_owns_editor_target() -> None:
-    adapter = read_text(VIEWS / "TasksPage.LibraryEditor.cs")
+    adapter = read_text(VIEWS / "TaskEditorControl.LibraryEditor.cs")
     library = read_text(VIEWS / "TaskWorkspacePage.Library.cs")
-    catalog = read_text(VIEWS / "TasksPage.ScriptCatalog.cs")
-    require("LibraryOwner is null ? LegacyTasks.SelectedTask : LibraryOwner.Draft" in adapter,
+    catalog = read_text(VIEWS / "TaskEditorControl.ScriptCatalog.cs")
+    require("EditorTask => LibraryOwner?.Draft" in adapter,
             "the library must never fall through to the legacy selection")
     require("internal Task AddLibraryTaskAsync() => ShowScriptCatalogAsync();" in adapter,
             "the library new-task entry must use the ordinary script picker")
     require('ScriptSetup.NewScript(project, "")' in catalog
-            and 'LibraryOwner.CreateDraft(project is null ? new TaskConfig { Name = "" } : ScriptSetup.NewScript(project, ""), true);' in catalog,
+            and 'LibraryOwner?.CreateDraft(project is null ? new TaskConfig { Name = "" } : ScriptSetup.NewScript(project, ""), true);' in catalog,
             "the ordinary script catalog must support independent creation")
     require("ShowMasPluginCenterAsync" not in adapter and "ShowMasPluginCenterAsync" not in catalog,
             "the library must not keep a MAS plugin-center entry")
     for forbidden in ("VM.SelectedTask =", "VM.AddTaskRelativeToSelection(", "LegacyTasks.SelectedTask =", "LegacyTasks.AddTaskRelativeToSelection(", "VM.SaveConfig(", "VM.Start("):
         require(forbidden not in library, f"library touched the legacy queue via {forbidden}")
     importing = method_code(library, "ImportAsync")
-    require_in_order(importing, "LeaveLibraryAsync()", "!EditorCurrent()", "VM.Imports.Preview(ImportPolicy.Merge, include.IsOn)",
-                     "preview.Confirm(accepted, EditorCurrent,", "_calendar.Reload()", "_library.Reload()", "RenderPage()",
-                     "ImportResult.Stale", "ImportResult.RefreshFailed", where="calendar import")
-    require("VM.BackupCalendarImport()" not in importing and "VM.SaveCalendarImport(" not in library and
-            library.count("VM.BackupCalendarImport()") == 2, "only explicit backup and pre-restore may back up outside import")
+    require_in_order(importing, "bool Clean()", "var revision = _calendar.Document.Revision;",
+                     "VM.PendingQueueMigration", "ChooseMappings(installed, pending)", "if (decided is null || !Clean()) return;",
+                     "VM.ResolveInstalledQueue(decided)", "PickOpenFileAsync", "备份并导入", "if (!Clean()) return;",
+                     "VM.ImportHistoricalQueue(picker, revision)", "if (!result.Complete)", "_calendar.Reload()", "_library.Reload()", "RenderPage()",
+                     where="explicit historical import")
+    migration = read_text(APP / "Services/LegacyQueueRetirement.cs")
+    require_in_order(method_code(migration, "ImportSelected"), "CalendarImport.Backup(", "LegacyQueueSource.AtomicWrite(selected",
+                     "CalendarImport.Preview(", "store.SaveGuardedImport(", "Equivalent(preview.Document, store.Read())", where="backup, merge and readback")
     require_in_order(method_code(library, "PersistDraft"), "_library.Save()", "VM.RefreshCalendarClock()",
                      where="library save")
 
@@ -1208,8 +676,8 @@ def test_library_owns_editor_target() -> None:
 def test_new_task_catalog_uses_the_visible_dialog_root() -> None:
     workspace = read_text(VIEWS / "TaskWorkspacePage.Library.cs")
     workspace_page = read_text(VIEWS / "TaskWorkspacePage.xaml.cs")
-    adapter = read_text(VIEWS / "TasksPage.LibraryEditor.cs")
-    catalog = read_text(VIEWS / "TasksPage.ScriptCatalog.cs")
+    adapter = read_text(VIEWS / "TaskEditorControl.LibraryEditor.cs")
+    catalog = read_text(VIEWS / "TaskEditorControl.ScriptCatalog.cs")
     new_task = method_code(workspace, "NewTaskAsync")
     require('ActionButton("新建任务", () => { ShowNewTaskMenu();' in workspace
             and 'new MenuFlyoutItem { Text = "Yomori 适配" }' in workspace
@@ -1220,8 +688,7 @@ def test_new_task_catalog_uses_the_visible_dialog_root() -> None:
     require("FormSlot.Visibility = Visibility.Collapsed;" in method_code(workspace, "ShowOverview")
             and "FormSlot.Visibility" not in new_task,
             "opening the picker must not depend on showing the editor")
-    require("await ShowScriptCatalogAsync();" in catalog,
-            "the legacy queue must continue to use the same script picker")
+    require("LegacyTasks" not in catalog, "the picker must not address old queue")
 
     picker = method_code(catalog, "ShowScriptCatalogAsync")
     require_in_order(picker,
@@ -1235,7 +702,7 @@ def test_new_task_catalog_uses_the_visible_dialog_root() -> None:
     require("XamlRoot.Size" not in picker,
             "the picker must not directly read the hidden editor root")
     for token in ("搜索游戏、脚本或框架", "没有你的脚本？手动添加",
-                  "ScriptSetup.NewScript(project", "LibraryOwner.CreateDraft("):
+                  "ScriptSetup.NewScript(project", "LibraryOwner?.CreateDraft("):
         require(token in picker, f"ordinary script picker lost `{token}`")
     for removed in ("MasCatalog", "ShowMasPluginCenterAsync", "OnManageMasComponents",
                     "OnChangeMasProgram", "browsingMas"):
@@ -1271,7 +738,8 @@ def test_workspace_mode_refresh_and_manual_rerun_preview() -> None:
     window = method_code(read_text(VIEWS / "MainWindow.xaml.cs"), "SwitchWorkspaceAsync")
     require_in_order(window, "workspace.SwitchPageAsync", "_currentTag = tag", "SyncWallpaperVeilAndRunBar()", "UpdateCurrentChannelButton()", where="workspace navigation")
     home = method_code(read_text(VIEWS / "HomePage.xaml.cs"), "RefreshTaskListsAndCta")
-    require_in_order(home, "ShowCalendarTasks()", "return;", "HeroStartLabel.Text", "DrawerTasksLabel.Text", "ToolTipService.SetToolTip", where="legacy home restoration")
+    require("ShowCalendarTasks()" in home, "home presents V2")
+    require_in_order(method_code(read_text(VIEWS / "HomePage.xaml.cs"), "ShowCalendarTasks"), "HeroStartLabel.Text", "DrawerTasksLabel.Text", "ToolTipService.SetToolTip", "VM.CaptureHomeCalendar()", where="home read-only calendar")
     start = method_code(read_text(VIEWS / "TaskWorkspacePage.Calendar.cs"), "StartAsync")
     require_in_order(start, "VM.PreviewCalendarSlotStart(", "channelId: channel", "preview.ReadyChannels == 0",
                      "await Ask(", "VM.StartCalendarSlotAsync(", where="manual rerun confirmation")
@@ -1334,7 +802,7 @@ def test_legacy_tasks_stay_visible_and_guarded() -> None:
     require('entry.TaskId == "" || legacy ? null : "环境覆盖"' in queues,
             "legacy queue entries must not expose ordinary script environment overrides")
 
-    catalog = read_text(VIEWS / "TasksPage.ScriptCatalog.cs")
+    catalog = read_text(VIEWS / "TaskEditorControl.ScriptCatalog.cs")
     summary = method_code(catalog, "RefreshScriptSummary")
     require_in_order(
         summary,
@@ -1345,23 +813,18 @@ def test_legacy_tasks_stay_visible_and_guarded() -> None:
         where="RefreshScriptSummary legacy guard",
     )
 
-    page = read_text(VIEWS / "TasksPage.xaml.cs")
-    require("LegacyTaskNotice.IsOpen = task is not null && TaskCompatibilityGuard.IsLegacyMasTask(task);" in page,
+    page = read_text(VIEWS / "TaskEditorControl.xaml.cs")
+    require("LegacyTaskNotice.IsOpen = TaskCompatibilityGuard.IsLegacyMasTask(task);" in page,
             "TasksPage must show the generic legacy notice from the selected task")
     require("task.IsScriptTask && !TaskCompatibilityGuard.IsLegacyMasTask(task)" in method_code(page, "UpdatePathValidation"),
             "legacy tasks must not enter ordinary script path validation")
-    require("if (task.IsScriptTask && !TaskCompatibilityGuard.IsLegacyMasTask(task))" in method_code(page, "SyncForm"),
+    require("if (!TaskCompatibilityGuard.IsLegacyMasTask(task))" in method_code(page, "SyncForm"),
             "legacy tasks must not load ordinary launch argument presets")
 
-    settings = read_text(VIEWS / "TasksPage.ScriptSettings.cs")
-    sync = method_code(settings, "SyncSettingsSections")
-    for token in ("TaskTimeoutSettings.Visibility = Show(!legacy);",
-                  "OpenSettingsButton.Visibility = Show(!open && !legacy);"):
-        require(token in sync, f"legacy tasks must not expose ordinary script editing via `{token}`")
-    require("!TaskCompatibilityGuard.IsLegacyMasTask(t)" in method_code(settings, "RefreshSettingsTaskPicker"),
-            "legacy tasks must not appear in the ordinary script settings picker")
-
-    xaml = read_text(VIEWS / "TasksPage.xaml")
+    adapter = read_text(VIEWS / "TaskEditorControl.LibraryEditor.cs")
+    require_in_order(method_code(adapter, "EditLibraryGroup"), "TaskCompatibilityGuard.IsLegacyMasTask(task)",
+                     "LibraryOwner.ShowLegacyTaskNotice();", "return;", where="obsolete MAS has no ordinary form")
+    xaml = read_text(VIEWS / "TaskEditorControl.xaml")
     require('x:Name="LegacyTaskNotice"' in xaml
             and 'Title="当前版本无法执行（旧 MAS 任务）"' in xaml,
             "TasksPage.xaml must keep the generic legacy task notice")
@@ -1376,7 +839,7 @@ def test_header_calendar_start() -> None:
     window = read_text(VIEWS / "MainWindow.xaml.cs")
     header = read_text(VIEWS / "MainWindow.CalendarHeader.cs")
     route = method_code(window, "OnStartClicked")
-    require_in_order(route, "_headerStarting", "_legacyPageStarting", "!VM.CanStart",
+    require_in_order(route, "_headerStarting", "!VM.CanStart",
                      "StartTodayFromHeaderAsync();", where="calendar click isolation")
     for token in ("VM.Start()", "StartLegacyTasks", "StartScopeAsync", "CalendarModeActive", "_currentTag"):
         require(token not in route, f"all pages' header start is calendar-only: {token}")
@@ -1403,9 +866,8 @@ def test_header_calendar_start() -> None:
             "manual preview must not filter historical dispatch occupancy")
     require("CalendarStore.IsOccupied" not in resolve and "今天已派发，将跳过" not in resolve,
             "shared slot resolution must not filter historical dispatch occupancy")
-    require_in_order(complete, "if (automatic)", "DailyPlanDocument legacy",
-                     "CalendarCoordinator.TryClaimMany(CalendarPlans, candidates, expectedRevision, automatic)",
-                     where="only automatic dispatch keeps legacy history checks")
+    require_in_order(complete, "CalendarSchedule.Claim(ready, day, receiptSlot", "CalendarCoordinator.TryClaimMany(CalendarPlans, candidates, expectedRevision, automatic)", where="V2 occupancy includes migrated wildcard history")
+    require("effects.ReadLegacy()" not in complete, "no live old queue source")
     require("allowHistoricalRepeat: !automatic" in method_code(
             read_text(APP / "Services/CalendarCoordinator.cs"), "TryClaimMany<T>"),
             "only manual dispatch bypasses historical occupancy")
@@ -1489,7 +951,7 @@ def test_calendar_entry_switches_and_scope_menu() -> None:
     require("_headerExecutionScope" not in board and "RefreshPlannerHeader" not in board and "SwitchScopeFromHeaderAsync" not in board,
             "editor view and manual execution source must remain independent")
     require("generation != _channelFlyoutGeneration" in menu and "origin is not FrameworkElement { IsLoaded: true }" in menu and
-            "_scriptSettingsTransitionActive" in menu and "_legacyPageStarting" in menu,
+            "_scriptSettingsTransitionActive" in menu and "_legacyPageStarting" not in menu,
             "reject stale, unloaded or concurrent menu callbacks")
 
 
@@ -1638,34 +1100,12 @@ def test_plan_header_and_flyout() -> None:
     menu = method_code(window, "AddCalendarScopeChoice")
     require("_headerExecutionScope == scope" in menu and "_headerExecutionScope = scope;" in menu and
             "NavigateTo" not in menu, "all pages may choose the manual execution source without navigation")
-    legacy = read_text(VIEWS / "TasksPage.LegacyRun.cs")
-    legacy_xml = read_text(VIEWS / "TasksPage.xaml")
-    require('x:Name="LegacyRunPanel" Visibility="Collapsed"' in legacy_xml and
-            'LibraryOwner is null' in method_code(legacy, "RefreshLegacyStartControls") and
-            "window?.IsIndependentLegacyPage(this) == true" in method_code(legacy, "RefreshLegacyStartControls"),
-            "embedded task library form never exposes old queue starts")
-    require('_currentTag == "tasks" && ReferenceEquals(ContentFrame?.Content, page) && page.LibraryOwner is null' in guard,
-            "independent page routing and owner checks apply to starts and visibility")
-    require("!SamePage() || !TargetReady()" in method_code(guard, "StartLegacyFromTasksPageAsync") and
-            "selectionVersion == page.LegacyScopeSelectionVersion" in method_code(guard, "StartLegacyFromTasksPageAsync"),
-            "after saving, stale destination or unavailable run state refuses dispatch")
+    require(not list(VIEWS.glob("TasksPage*")), "retired page and old queue controls must be absent")
+    require("StartLegacyFromTasksPageAsync" not in guard and "StartLegacyTasks()" not in window, "no old start route")
     require("if (state.Action == ChannelRunAction.Start) return;" in method_code(guard, "BeginCurrentChannelFlyoutAction") and
             "VM.GetChannelRunControls(scope.Id).CanStop" in opening, "stale flyout pause and stop controls recheck live state")
-    require("draft = legacy ?? draft;" in read_text(VIEWS / "MainWindow.CalendarHeader.cs") and
-            "legacy.HeaderDraftSaved" in read_text(VIEWS / "MainWindow.CalendarHeader.cs"),
-            "saving legacy quick edits does not require closing the legacy settings view")
-    require("Click=\"OnLegacyStartAllClicked\"" in legacy_xml and "Click=\"OnLegacyStartScopeClicked\"" in legacy_xml and
-            "ScopeList" in legacy_xml and "CompactLegacyScopePicker" in legacy_xml,
-            "legacy start all and selected scope stay accessible in the old page, including narrow layout")
-    require_in_order(method_code(guard, "StartLegacyFromTasksPageAsync"), "ReferenceEquals(ContentFrame.Content, page)",
-                     "GuardScriptSettingsSaveAsync(page)", "page.HeaderDraftSaved", "VM.SaveConfig()",
-                     "VM.StartLegacyTasks()", "VM.StartScopeAsync(scopeId)", where="explicit legacy page only")
-    initial = method_code(guard, "EnsureInitialLegacyScopeSelection")
-    scope_policy = method_code(read_text(APP / "ViewModels/MainViewModel.UiProjection.cs"), "EnsureInitialLegacyRemoteScope")
-    require("EnsureInitialLegacyScopeSelection" in read_text(VIEWS / "TasksPage.xaml.cs") and
-            "IsIndependentLegacyPage(page)" in initial and "VM.EnsureInitialLegacyRemoteScope();" in initial and
-            "if (HasLegacyLocalTasks) return;" in scope_policy and "SelectedScope = firstRemote;" in scope_policy,
-            "initial channel selection uses the host's real scope command exclusively on old page")
+    require("workspace.HeaderDraftSaved" in read_text(VIEWS / "MainWindow.CalendarHeader.cs"),
+            "library save guards the header without an old queue")
     require("CurrentChannelFlyout.Hide();" in method_code(window, "NavigateToCore"),
             "close the previous page's menu on navigation")
 
@@ -1715,7 +1155,7 @@ TESTS = (
     ("calendar motion parity and transactional drag", test_calendar_motion_matches_legacy_and_keeps_drag_transactional),
     ("direct header start guards drafts, revision and intent", test_header_calendar_start),
     ("header auto-connect policy and claimed dispatch", test_header_auto_connect_policy),
-    ("global calendar capsule and legacy page isolation", test_plan_header_and_flyout),
+    ("global calendar capsule and retired queue isolation", test_plan_header_and_flyout),
     ("legacy MAS tasks stay visible but guarded across the UI", test_legacy_tasks_stay_visible_and_guarded),
     ("restored page reuses ITaskDraftPage for navigation, close and start", test_restored_orchestration_draft_guards),
     ("workspace mode refresh and manual rerun preview", test_workspace_mode_refresh_and_manual_rerun_preview),
@@ -1723,13 +1163,13 @@ TESTS = (
     ("independent task library and migration", test_library_owns_editor_target),
     ("new task opens the script picker on the visible host", test_new_task_catalog_uses_the_visible_dialog_root),
     ("calendar editing and explicit dispatch", test_calendar_editor_and_start_are_separate),
-    ("TasksPage.xaml keeps orchestration and adds inline settings", test_xaml_keeps_orchestration_and_adds_inline_settings),
+    ("independent editor controls and event wiring", test_xaml_keeps_orchestration_and_adds_inline_settings),
     ("script settings use the same page at full width", test_same_page_layout_is_full_width),
     ("entry points use OpenScriptSettings and legacy tasks are guarded", test_entry_points_and_legacy_task_guards),
     ("settings groups route correctly and exclude legacy tasks", test_settings_group_routes_and_legacy_isolation),
     ("draft leave, save and navigation guards stay intact", test_draft_leave_save_and_navigation_guards),
     ("settings task picker avoids SelectionChanged reentrancy", test_settings_task_picker_avoids_selection_reentrancy),
-    ("keyboard isolation and existing UI selftest remain", test_keyboard_selftest_and_existing_controls_remain),
+    ("keyboard isolation and real current draft undo fixture", test_keyboard_selftest_and_existing_controls_remain),
 )
 
 
@@ -1742,7 +1182,7 @@ def main() -> int:
         except Exception as error:
             failed += 1
             print(f"FAIL {name}: {error}", file=sys.stderr)
-    print(f"{len(TESTS) - failed}/{len(TESTS)} TasksPage script settings checks passed.")
+    print(f"{len(TESTS) - failed}/{len(TESTS)} Task library and calendar checks passed.")
     return 1 if failed else 0
 
 

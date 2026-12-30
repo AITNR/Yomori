@@ -37,9 +37,30 @@ public sealed class ConfigManager
 
     public AppConfig Load() => LoadCore(Guid.NewGuid().ToString("N"), recover: true);
 
-    internal AppConfig LoadForStartup(bool initializationCompleted) =>
-        LoadCore(Guid.NewGuid().ToString("N"), recover: true,
+    internal QueueUpgradeResult? StartupQueueUpgrade { get; private set; }
+
+    private bool _reloadAfterQueueResolution;
+    internal QueueUpgradeResult ResolveStartupQueue(QueueIdentityDecisions choices)
+    {
+        var result = LegacyQueueRetirement.Upgrade(ConfigPath, DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local), choices: choices);
+        StartupQueueUpgrade = result;
+        _reloadAfterQueueResolution = result.Complete;
+        return result;
+    }
+
+    internal AppConfig LoadForStartup(bool initializationCompleted)
+    {
+        // Only the actual controller startup upgrades. Installer/RDP helper loads remain read-only.
+        try { ChannelRemovalFiles.Recover(ConfigPath); StartupQueueUpgrade = LegacyQueueRetirement.Upgrade(ConfigPath, DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local)); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidDataException or
+            InvalidOperationException or ArgumentException or NotSupportedException)
+        {
+            FailureLog.Write("config.queue-upgrade-deferred", error, level: FailureLog.Level.Warning, localOnly: true);
+            StartupQueueUpgrade = new(false, false, null, new[] { "备份、读取或回写未完成（" + error.GetType().Name + "）；请核对配置及 backups/calendar-import，再重试。" });
+        }
+        return LoadCore(Guid.NewGuid().ToString("N"), recover: true,
             defaultTelemetryUploadChoice: initializationCompleted ? true : null);
+    }
 
     internal AppConfig LoadExisting(string? correlation = null) => LoadCore(correlation ?? Guid.NewGuid().ToString("N"), recover: false);
 
@@ -90,7 +111,7 @@ public sealed class ConfigManager
             }
 
             var fallback = CreateDefaultConfig();
-            SaveCore(fallback, correlation, expected: snapshot);
+            // A corrupt file can still contain the only legacy queue. Never replace it by empty defaults.
             FailureLog.Write("config.default-after-backup", correlation: correlation, level: FailureLog.Level.Warning);
             return fallback;
         }
@@ -109,6 +130,19 @@ public sealed class ConfigManager
             FailureLog.Write("config.apply-loaded", error, correlation);
             throw;
         }
+    }
+
+    // Compatibility projection is strictly in-memory, after the exact source bytes
+    // have been backed up and validated. Never call Load/Save on the original here.
+    internal static HistoricalQueue ProjectHistoricalQueue(JsonObject source)
+    {
+        var json = NormalizeLegacyKeys(source.ToJsonString(), "queue-upgrade", null);
+        var config = JsonSerializer.Deserialize<AppConfig>(json, DeserializeOptions)
+            ?? throw new InvalidDataException("无法读取旧配置。");
+        var normalized = JsonNode.Parse(json, new JsonNodeOptions { PropertyNameCaseInsensitive = true })!.AsObject();
+        var tasks = normalized["tasks"]?.Deserialize<List<TaskConfig>>(DeserializeOptions) ?? new();
+        var autoStart = normalized["auto_start_tasks"]?.GetValue<bool>() ?? false;
+        return HistoricalQueue.Create(config, tasks, autoStart);
     }
 
     private static bool IsFileCollision(IOException error) =>
@@ -191,6 +225,8 @@ public sealed class ConfigManager
     {
         var attempt = Guid.NewGuid().ToString("N");
         var id = correlation ?? attempt;
+        if (_reloadAfterQueueResolution) throw new InvalidOperationException("迁移已完成，请重启后再保存设置。");
+        if (overwrite && StartupQueueUpgrade?.Complete == false) throw new InvalidOperationException("旧数据迁移或通道变更尚未完成，未保存设置。");
         var stage = "config.prepare-save";
         var temp = $"{ConfigPath}.{attempt}.tmp";
         var tempCreated = false;
@@ -198,6 +234,15 @@ public sealed class ConfigManager
         {
             var directory = Path.GetDirectoryName(ConfigPath);
             if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+            using var configLock = ChannelRemovalFiles.LockSettings(ConfigPath);
+            if (ChannelRemovalFiles.Pending(ConfigPath)) throw new IOException("通道变更待恢复，未覆盖设置。");
+            var before = LegacyQueueSource.Capture(ConfigPath);
+            if (before.Bytes is not null && overwrite)
+            {
+                var current = before.ParseObject();
+                if (LegacyQueueRetirement.HasLegacy(current))
+                    throw new IOException("旧队列尚未迁移；本次没有保存设置。请核对迁移提示及原始备份。");
+            }
             config.Sanitize();
             StripExportSecrets(config);
 
@@ -206,8 +251,12 @@ public sealed class ConfigManager
             using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 tempCreated = true;
-                JsonSerializer.Serialize(file, config, SerializeOptions);
+                var payload = JsonSerializer.SerializeToNode(config, SerializeOptions)!.AsObject();
+                LegacyQueueRetirement.RemoveRetiredProperties(payload);
+                JsonSerializer.Serialize(file, payload, SerializeOptions);
+                file.Flush(true);
             }
+            if (overwrite && !before.IsCurrent()) throw new IOException("主配置已由其他写入者更新；请重新加载。");
             if (expected is not null)
             {
                 stage = "config.recheck-invalid-original";

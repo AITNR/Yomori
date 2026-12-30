@@ -27,14 +27,16 @@ code:
 
 从 `YomoriMcpServer.cs` 的工具表、`tools/list` 和实际分派三处核对。MCP 初始化协商的日期、主控产品版本、会话代理能力版本不是同一个版本号。某个历史名称能兼容调用，也不等于它仍在发现列表中。
 
+
+编排查询与执行使用 `yomori_tasks`；按规则、时段、通道、步骤位置与预期修订定位。写入和启动需要有效令牌。旧名称或全局序号不再是执行依据，停用请求返回 `LEGACY_QUEUE_RETIRED`，不修改任何任务。
+
 ## 接口边界
 
 | 问题 | 现行入口 |
 | --- | --- |
 | 当前通道和运行 | `yomori_status`；启动响应丢失查[运行证据](lifecycle.mdx)，不用旧条件队列回执。 |
-| 旧版队列 | `yomori_tasks`。指定任务先按全局普通任务序号解析，再限制通道；不能按筛选后的下标重排。无效选择不扩大成整队。 |
 | 脚本安装和任务配置 | `yomori_scripts`；安装、绑定和首次配置是不同结果。详见 `winui3/docs/mcp-scripts.md`。 |
-| 日历任务库和排期 | `yomori_config` 中的相应分区与动作。与旧队列不同，写入检查 `MCP_CALENDAR_WRITE_REQUIRES_TOKEN`，不会替用户切换模式。 |
+| 日历任务库和排期 | `yomori_config` 中的相应分区与动作。写入检查 `MCP_CALENDAR_WRITE_REQUIRES_TOKEN`，不会替用户切换模式。 |
 | 桌面 | 区分连接、窗口、截图、帧流、输入与紧急停止。按 `winui3/docs/window-mcp.md` 核对本次能力，旧逐步输入示例不能当批输入使用。 |
 
 ## 为什么能查询但不能执行指定动作？

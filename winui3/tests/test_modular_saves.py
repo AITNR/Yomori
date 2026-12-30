@@ -62,11 +62,11 @@ class ModularSaveChecks(unittest.TestCase):
         self.assertIn("handlers.GetInvocationList()", coordinator)
         self.assertIn('"config.saved-subscriber"', coordinator)
         self.assertEqual(commit.count("manager.Save("), 1)
-        ordered = ["var original = config.Tasks", "NormalizeOrdersByChannel(", "config.Tasks = new List",
-                   "syncStartup?.Invoke()", "config.Tasks.Sort(", "var snapshot = ConfigManager.SnapshotForSave(config)",
-                   "manager.Save(snapshot, correlation)", "committed = true;", "PublishAgentPorts(config, pending, correlation)",
-                   "return ordersChanged;", "if (!committed)",
-                   "config.Tasks = original;", "task.Order = order;"]
+        ordered = ["syncStartup?.Invoke()", "var snapshot = ConfigManager.SnapshotForSave(config)",
+                   "config.Rdp.Channels.Zip(snapshot.Rdp.Channels)", "snapshot.Rdp.AssignMissingAgentPorts()",
+                   "manager.Save(snapshot, correlation)", "PublishAgentPorts(config, pending, correlation)",
+                   "live.AgentPort != 0", "rdp.Channels.Contains(live)", "live.AgentPort = saved.AgentPort"]
+        self.assertNotIn("config.Tasks", commit)
         offsets = [commit.index(step) for step in ordered]
         self.assertEqual(offsets, sorted(offsets))
         self.assertNotRegex(coordinator + commit, r"\b(?:File|FileStream|JsonSerializer|Registry|WindowsStartupService)\b")
@@ -96,7 +96,7 @@ class ModularSaveChecks(unittest.TestCase):
                         save_gate.index("ConnectChannelSurfaceCore(channel, closeExistingMstscax: false)"))
         host = vm.split("bool IConfigSaveHost.SaveConfigNow(", 1)[1].split("\n    }", 1)[0]
         self.assertIn("syncStartup ? () => WindowsStartupService.Apply(Config.WindowsStartup, id) : null", host)
-        self.assertLess(host.index("ConfigFileCommit.Write("), host.index("RefreshScopeTasks();"))
+        self.assertLess(host.index("ConfigFileCommit.Write("), host.index("_agentSessions.ReconcileBindings("))
         self.assertNotIn("return false;", host.split("_windowPreferencesPending = false;", 1)[1])
         self.assertIn("finally { _applyingConfig = false; }", host)
 
@@ -115,17 +115,16 @@ class ModularSaveChecks(unittest.TestCase):
         self.assertLess(coordinator.index("_state.AcceptDeferredEdit();"), coordinator.index("result = save();"))
 
     def test_legacy_movement_entries_delegate_without_target_bypass(self):
-        vm = read(VM)
-        movement = vm.split("public void MoveSelectedTaskInScope", 1)[1].split("public bool HasUsableTaskConfig", 1)[0]
-        for call in ("MoveTaskByOffset(delta)", "MoveTaskToIndex(task, targetIndex)",
-                     "MoveTaskAcrossScopes(task, targetScopeId, correlation)"):
-            self.assertEqual(movement.count("=> " + call + ";"), 1)
-        self.assertEqual(movement.count("restoreMissingScope"), 1)
-        self.assertNotIn("TaskScopePlanner.", movement)
+        page = read(APP / "Views/DailyOrchestrationPage.Channels.cs")
+        self.assertIn("CalendarEntryRules.TryMoveAcross(slot, from.Channel, from.EntryIndex, target)", page)
+        rules = read(APP / "Models/CalendarEntryRules.cs")
+        self.assertIn("TryMoveAcross(", rules)
+        self.assertIn("WaitTimings.IsBeforeConnect", rules)
+        self.assertNotIn("MoveTaskAcrossScopes", read(VM))
 
     def test_window_flush_survives_page_commit_exception(self):
         method = read(APP / "Views/MainWindow.xaml.cs").split("private void TryFlushAutoSave()", 1)[1].split("\n    }", 1)[0]
-        self.assertEqual(method.count("CommitAndFlushBeforeLeaving();"), 2)
+        self.assertEqual(method.count("CommitAndFlushBeforeLeaving();"), 1)
         self.assertEqual(method.count("VM.FlushAutoSave();"), 1)
         page, flush = method.split("VM.FlushAutoSave();")
         self.assertRegex(page, r"(?s)catch \(Exception error\).*?\}\s*(?://[^\n]*\n\s*)?try\s*\{\s*$")
@@ -133,20 +132,20 @@ class ModularSaveChecks(unittest.TestCase):
         self.assertIn('"config.flush-on-window-transition"', flush)
 
     def test_round_trip_fixture_exercises_actual_migrations_and_missing_fields(self):
-        sample = read(CHECKS).split('const string legacy = """', 1)[1].split('""";', 1)[0]
-        config = json.loads(sample)
-        self.assertNotIn("update_channel", config)
-        self.assertNotIn("update_proxy_mode", config)
-        self.assertNotIn("uu_session_fix_enabled", config["rdp"])
-        self.assertTrue(config["windows_startup"])
-        channels = {channel["id"] for channel in config["rdp"]["channels"]}
-        self.assertTrue(all(task["channel_id"] in channels for task in config["tasks"]))
-        first = config["tasks"][0]
+        program = read(RUNNER / "Program.cs")
+        sample = program.split('const string legacyWithComments = """', 1)[1].split('""";', 1)[0]
+        self.assertIn('"game_window_keywords"', sample)
+        self.assertIn('"start_process"', sample)
+        self.assertNotIn('"window_keywords"', sample)
+        self.assertNotIn('"launcher_process"', sample)
         manager = read(MANAGER)
         for old, current in (("game_window_keywords", "window_keywords"), ("start_process", "launcher_process")):
-            self.assertIn(old, first)
-            self.assertNotIn(current, first)
-            self.assertIn(f'task["{current}"] = task["{old}"]', manager)
+            self.assertIn(f'task["{current}"] = task["{old}"]!.DeepClone();', manager)
+        self.assertIn("ConfigManager.ProjectHistoricalQueue(LegacyQueueSource.Capture(path).ParseObject())", program)
+        fixture = read(RUNNER / "LegacyQueueRetirementChecks.cs")
+        self.assertIn("RoundTrip(stop)", fixture)
+        self.assertIn('File.ReadAllText(Path.Combine(result.Backup!, "config.v1.json")) == original', fixture)
+        self.assertIn("UnknownV2IsNotOverwritten();", fixture)
 
 
 if __name__ == "__main__":

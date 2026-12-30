@@ -137,7 +137,7 @@ internal static class SkydiveConfigChecks
             Check(edit.DefaultModel == "vision" && edit.Profiles[1].ModelOverride == "other" &&
                   restored.Skydive.Profiles[1].EngineOverride == "assigned/low" && restored.Skydive.RealtimeModel == "sd-fast",
                   "Changing realtime settings altered legacy preferences or the original profile");
-            var copy = restored.CloneWithTasks(Array.Empty<TaskConfig>());
+            var copy = System.Text.Json.JsonSerializer.Deserialize<AppConfig>(System.Text.Json.JsonSerializer.Serialize(restored))!;
             Check(copy.Skydive.PreferredMode == SkydiveConfig.Native, "Saved native mode lost during clone");
             copy.Skydive.PreferredMode = SkydiveConfig.Subscription;
             copy.Skydive.Profiles.RemoveAt(0);

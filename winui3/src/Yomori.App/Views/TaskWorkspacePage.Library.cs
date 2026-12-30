@@ -455,37 +455,68 @@ public sealed partial class TaskWorkspacePage
             Inform("暂时无法导入", "请先保存排期并等待执行结束。");
             return;
         }
-        if (!VM.Imports.HasLegacyImportData())
+        bool Clean() => IsLoaded && !VM.IsRunning && !_calendar.IsDirty && !_library.IsDirty && !_library.IsNew &&
+            !_form.LibraryBusy && !_form.EditingLibraryGroup && !_form.PendingLibraryInput;
+        if (!Clean()) { Inform("暂时无法导入", "请先保存任务定义和排期草稿。"); return; }
+        var revision = _calendar.Document.Revision;
+        var pending = VM.PendingQueueMigration;
+        if (pending is { Complete: false })
         {
-            Inform("没有可导入的旧版数据", "未检测到旧版任务或日历规则，未修改任何文件。");
+            if (VM.InspectQueueIdentities(null) is not { } installed)
+            { Inform("安装目录迁移尚未完成", string.Join(Environment.NewLine, pending.Problems)); return; }
+            var decided = await ChooseMappings(installed, pending);
+            if (decided is null || !Clean()) return;
+            var resolved = VM.ResolveInstalledQueue(decided);
+            Inform(resolved.Complete ? "已完成迁移，请重启" : "迁移仍未完成",
+                resolved.Complete ? "历史数据和备份已保留。请重启再执行或保存，当前不会派发任务。" :
+                    string.Join(Environment.NewLine, resolved.Problems));
             return;
         }
-        if (!await LeaveLibraryAsync()) return;
-        var editor = _calendar;
-        var library = _library;
-        bool EditorCurrent() => IsLoaded && _ready && ReferenceEquals(editor, _calendar) && ReferenceEquals(library, _library) &&
-            !editor.IsDirty && !library.IsDirty && !library.IsNew && !_form.LibraryBusy && !_form.PendingLibraryInput;
-        var include = new ToggleSwitch { Header = "同时将旧队列转为手动安排", IsOn = false };
-        if (!Yes(await Ask("导入旧任务与日历", Stack(include, Label("关闭时只导入任务定义与旧日历。", 12, true)), "预览"))) return;
-        if (!EditorCurrent()) return;
-        var preview = VM.Imports.Preview(ImportPolicy.Merge, include.IsOn);
-        var accepted = Yes(await Ask("确认导入", new TextBlock { Text = preview.Summary, TextWrapping = TextWrapping.Wrap }, "备份并导入"));
-        var result = preview.Confirm(accepted, EditorCurrent, () =>
+        var picker = await DialogHelper.PickOpenFileAsync(("历史设置或备份", "*.json"));
+        if (string.IsNullOrWhiteSpace(picker) || !Clean()) return;
+        if (!Yes(await DialogHelper.ShowMessageAsync("导入所选历史备份？",
+            "只读取所选文件。旧队列转成每日循环里的手动时段，不修改源文件，也不会开始执行。", "取消", "备份并导入"))) return;
+        if (!Clean()) return;
+        var result = VM.ImportHistoricalQueue(picker, revision);
+        if (!result.Complete && VM.InspectQueueIdentities(picker) is { } selected)
         {
-            _calendar.Reload();
-            _library.Reload();
-            RenderPage();
-            return _ready;
-        });
-        if (!IsLoaded || result == ImportResult.Cancelled) return;
-        if (result == ImportResult.Stale)
-            throw new InvalidOperationException("运行状态或配置已变化，请重新预览导入。");
-        if (result == ImportResult.RefreshFailed)
-        {
-            Inform("导入已保存，刷新失败", "请重新读取排期并核对日历调度，不要重复导入。", InfoBarSeverity.Warning);
-            return;
+            var decisions = await ChooseMappings(selected, result);
+            if (decisions is null || !Clean()) return;
+            result = VM.ImportHistoricalQueue(picker, revision, decisions);
         }
-        Inform("导入完成", "已保留旧版队列与配置备份。", InfoBarSeverity.Success);
+        if (!result.Complete) { Inform("未导入", string.Join(Environment.NewLine, result.Problems)); return; }
+        _calendar.Reload();
+        _library.Reload();
+        RenderPage();
+        Inform("导入完成", result.Backup is null ? "所选文件没有旧队列，未修改编排。" : "已保留原文件和备份，可在每日循环查看手动时段。");
+    }
+
+    private async Task<QueueIdentityDecisions?> ChooseMappings(QueueIdentityView view, QueueUpgradeResult pending)
+    {
+        var decisions = new Dictionary<int, QueueIdentityChoice>();
+        var rows = new ComboBox { Header = "原始脚本行", HorizontalAlignment = HorizontalAlignment.Stretch };
+        foreach (var row in view.Rows) rows.Items.Add($"第 {row.Row + 1} 行 · {row.Name} · {row.LegacyId}");
+        var target = new ComboBox { Header = "明确指定该行的处理方式", HorizontalAlignment = HorizontalAlignment.Stretch };
+        target.Items.Add("另存为独立的新定义");
+        foreach (var def in view.Definitions) target.Items.Add("关联已有定义：" + def.Value);
+        var add = new Button { Content = "记录此行的选择" };
+        var summary = new TextBlock { TextWrapping = TextWrapping.Wrap, Text = "尚未选择任何映射。" };
+        add.Click += (_, _) =>
+        {
+            if (rows.SelectedIndex < 0 || target.SelectedIndex < 0) return;
+            var row = view.Rows[rows.SelectedIndex];
+            decisions[row.Row] = new QueueIdentityChoice(row.Row, target.SelectedIndex == 0 ? null : view.Definitions[target.SelectedIndex-1].Key);
+            summary.Text = string.Join("；", decisions.Values.OrderBy(d => d.Row).Select(d =>
+                $"第 {d.Row + 1} 行 → {d.DefinitionId ?? "新定义"}"));
+        };
+        var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(new TextBlock { TextWrapping = TextWrapping.Wrap, Text = string.Join(Environment.NewLine, pending.Problems) +
+            (pending.Backup is null ? "" : Environment.NewLine + "备份：" + pending.Backup) });
+        panel.Children.Add(new TextBlock { TextWrapping = TextWrapping.Wrap, Text = "只对你选中的行应用映射。关联保留目标定义内容；另存保留旧脚本内容。其他冲突不会自动处理，取消不会清理源文件。" });
+        panel.Children.Add(rows); panel.Children.Add(target); panel.Children.Add(add); panel.Children.Add(summary);
+        var accepted = await Ask("核对历史来源与目标定义", panel, "按选择复核并导入");
+        return accepted == ContentDialogResult.Primary
+            ? new(view.SourceHash, view.Revision, decisions.Values.OrderBy(x => x.Row).ToList()) : null;
     }
 
     private void Jump(string tag) => DispatcherQueue.TryEnqueue(() => VM.Navigate(tag));

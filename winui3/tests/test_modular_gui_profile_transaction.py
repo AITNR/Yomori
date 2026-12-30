@@ -13,7 +13,7 @@ VIEWS = APP / "Views"
 
 class GuiProfileTransactionChecks(unittest.TestCase):
     def test_screenshot_assets_are_new_and_cleanup_is_owned_and_reference_aware(self):
-        page = read_csharp(VIEWS / "TasksPage.SubtaskScreenshot.cs")
+        page = read_csharp(VIEWS / "TaskEditorControl.SubtaskScreenshot.cs")
         service = read_csharp(APP / "Services/GuiProfileArtifactStore.cs")
         vm = " ".join(read_csharp(APP / "ViewModels/MainViewModel.TaskUiBoundary.cs").split())
         save = method(page, "SaveScreenshotPoint")
@@ -21,7 +21,7 @@ class GuiProfileTransactionChecks(unittest.TestCase):
         self.assertNotIn("File.Delete", save)
         self.assertIn("VM.SaveSubtaskScreenshotProfile(snapshot, x, y, diagnosticId, profile =>", save)
         self.assertIn("return SaveSubtasksWithUndo(parent, updated, token: token);", save)
-        self.assertIn("LibraryOwner is null ? LegacyTasks.IsProfileReferenced(parent, profile) :", save)
+        self.assertNotIn("LegacyTasks", save)
         self.assertIn("!IsEditorTarget(parent) ? null : parent.Subtasks.Any", save)
         self.assertIn("if (result.RetainedForSafety)", save)
         self.assertIn("draft.ProfilePath = result.ProfilePath;", save)
@@ -40,7 +40,7 @@ class GuiProfileTransactionChecks(unittest.TestCase):
         self.assertNotIn("File.Delete(", txn)
 
     def test_explicit_export_validates_then_publishes_completed_same_directory_file(self):
-        page = read_csharp(VIEWS / "TasksPage.xaml.cs")
+        page = read_csharp(VIEWS / "TaskEditorControl.xaml.cs")
         compact = " ".join(page.split())
         self.assertIn("await DialogHelper.PickSaveFileAsync(", compact)
         self.assertIn("private Expander BuildGuiImageEditor(bool annotated,", compact)

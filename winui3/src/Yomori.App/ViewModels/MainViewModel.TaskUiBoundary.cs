@@ -16,9 +16,4 @@ public sealed partial class MainViewModel
     internal void OpenManualScriptInstaller(string installerPath, string correlation) =>
         ScriptPackageService.OpenManualInstaller(installerPath, correlation);
 
-    // Only the explicit UI persistence selftest calls this. Do not expose the live ConfigManager or
-    // the shared AppConfig/lists to TasksPage. This returns a detached snapshot of what is on disk.
-    internal IReadOnlyList<TaskConfig> ReadPersistedTaskSnapshotForSelfTest() =>
-        new ConfigManager(Path.Combine(AppPaths.BaseDir, AppPaths.ConfigFileName)).Load().Tasks
-            .Select(task => task.Clone()).ToArray();
 }

@@ -17,7 +17,7 @@
 
 ```jsonl
 {"name":"yomori_status","arguments":{"view":"capabilities"}}
-{"name":"yomori_tasks","arguments":{"action":"list","view":"summary","channel":"<channel>","limit":10}}
+{"name":"yomori_tasks","arguments":{"action":"list","day":"<YYYY-MM-DD>","rule":"date","channel_id":"<channel-id>"}}
 ```
 
 任务摘要必须指定单个通道。分页默认 10 条、最多 50 条，只有摘要支持分页。范围或顺序变化后从头查询，游标不能当任务 ID。普通任务按全局序号选择，停用项仍占位，收尾项不编号。
@@ -33,7 +33,7 @@
 
 ## 3. 首次配置与创建任务
 
-入口存在不表示登录、游戏路径、首次配置和副会话文件权限都符合要求。先确认脚本自己的设置，再检查目标队列。`yomori_scripts` 的任务编辑针对旧版队列；日历任务库和排期另走 `yomori_config`，日历写入还要求令牌。不要用旧队列的任务编号去猜任务库定义 ID。
+入口存在不表示登录、游戏路径、首次配置和副会话文件权限都符合要求。先确认脚本自己的设置，再通过日历定位目标时段与通道。`yomori_scripts` 只管理脚本包与登记入口；任务库和排期走 `yomori_config`，日历写入与启动要求令牌。不要把退役队列的名称或 ID 当作新版定义或步骤标识。
 
 ## 4. 预检与精确提交
 

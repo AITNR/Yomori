@@ -48,7 +48,7 @@ public sealed partial class MainWindow
     private bool PersistentHeader => _headerDrive && _external == null && DriveSession.HeaderOwns &&
         _driveTarget?.Controlled == true && HeaderDriveGroup.Visibility == Visibility.Visible &&
         DriveStop.Visibility == Visibility.Visible && DriveStop.IsEnabled;
-    private bool OtherWork => _headerStarting || _legacyPageStarting || _stopPending || VM.IsRunning || VM.CanStop;
+    private bool OtherWork => _headerStarting || _stopPending || VM.IsRunning || VM.CanStop;
     private bool LocalSharing => DriveSession.HeaderOwns && _external == null && _driveTarget?.Controlled == true;
     private bool DriveConflict => _exiting || (_scriptSettingsTransitionActive && !PersistentHeader) ||
         ((_external != null || _driveTarget is { Controlled: false }) && OtherWork);
@@ -392,7 +392,7 @@ public sealed partial class MainWindow
         if (!_exiting)
         {
             if (_headerDrive) RefreshDriveHeader();
-            else StartButton.IsEnabled = VM.CanStart && !LegacyStartBlocked;
+            else StartButton.IsEnabled = VM.CanStart && !StartBlocked;
         }
     }
 

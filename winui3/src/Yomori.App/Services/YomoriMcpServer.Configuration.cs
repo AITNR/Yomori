@@ -9,6 +9,10 @@ public sealed partial class YomoriMcpServer
     {
         if (args.ValueKind != JsonValueKind.Object) return Task.FromResult(Err("MCP_CONFIG_INVALID_ARGUMENTS"));
         var action = McpConfiguration.Text(args, "action");
+        var section = McpConfiguration.Text(args, "section");
+        if (section is "tasks" or "subtasks" || (action != null && (action.StartsWith("task_", StringComparison.Ordinal)
+                || action.StartsWith("subtask_", StringComparison.Ordinal))))
+            return Task.FromResult(Err("LEGACY_QUEUE_RETIRED：请改用 task_library / calendar 及 calendar_task_* 或 calendar_rule_replace。"));
         if (string.IsNullOrWhiteSpace(action) || action == "get") return ConfigReadAsync(args);
         if (action is "agent_check" or "agent_deploy")
             return ChannelAgentAsync(args, action == "agent_check" ? "check" : "deploy");
@@ -26,7 +30,7 @@ public sealed partial class YomoriMcpServer
         var hasPage = limit is not null || cursor is not null;
         var section = McpConfiguration.Text(args, "section") ?? "settings";
         var useTask = args.TryGetProperty("task_id", out _);
-        if (useTask && section is not ("tasks" or "subtasks" or "task_library")) return Err("MCP_CONFIG_INVALID_ARGUMENTS");
+        if (useTask && section != "task_library") return Err("MCP_CONFIG_INVALID_ARGUMENTS");
         if (section == "calendar")
         {
             if (useScope || useTask || hasPage) return Err("MCP_CONFIG_INVALID_ARGUMENTS");
@@ -47,15 +51,7 @@ public sealed partial class YomoriMcpServer
         var channel = FindConfigChannel(scope);
         if (channel is null) return Err("MCP_CONFIG_INVALID_CHANNEL");
         if (section == "channels" && !hasPage) return PublicChannel(channel);
-        if (section == "tasks" && !useTask) return TaskPage(channel, limit, cursor);
-        if (!useTask || section == "tasks" && hasPage) return Err("MCP_CONFIG_INVALID_ARGUMENTS");
-        var task = FindConfigTask(channel.Id, McpConfiguration.Text(args, "task_id"));
-        if (task is null) return Err("MCP_CONFIG_INVALID_TASK");
-        return section == "subtasks" ? SubtaskPage(channel, task, limit, cursor) : Ok(new
-        {
-            section, channel_id = channel.Id, revision = TaskRevision(channel),
-            details = McpConfiguration.PublicTaskDetail(task),
-        });
+        return Err("MCP_CONFIG_INVALID_ARGUMENTS");
     });
 
     private Task<object> ConfigEditAsync(JsonElement args) => OnUiAsync<object>(() =>
@@ -67,16 +63,6 @@ public sealed partial class YomoriMcpServer
                 => new[] { "action", "expected_revision", "patch" },
             "channel_update" => new[] { "action", "expected_revision", "channel_id", "patch" },
             "channel_remove" => new[] { "action", "expected_revision", "channel_id" },
-            "task_create" => new[] { "action", "expected_revision", "channel_id", "patch" },
-            "task_update" => new[] { "action", "expected_revision", "channel_id", "task_id", "patch" },
-            "task_reorder" => new[] { "action", "expected_revision", "channel_id", "task_ids" },
-            "task_remove" => new[] { "action", "expected_revision", "channel_id", "task_id" },
-            "task_move" => new[] { "action", "expected_revision", "channel_id", "task_id", "target_channel_id", "target_revision" },
-            "subtask_create" => new[] { "action", "expected_revision", "channel_id", "task_id", "patch" },
-            "subtask_update" => new[] { "action", "expected_revision", "channel_id", "task_id", "subtask_id", "patch" },
-            "subtask_reorder" => new[] { "action", "expected_revision", "channel_id", "task_id", "subtask_ids" },
-            "subtask_remove" => new[] { "action", "expected_revision", "channel_id", "task_id", "subtask_id" },
-            "subtask_bind" => new[] { "action", "expected_revision", "channel_id", "task_id", "subtask_id", "material_id" },
             "calendar_task_create" => new[] { "action", "expected_revision", "patch" },
             "calendar_task_update" or "calendar_task_archive"
                 => new[] { "action", "expected_revision", "task_id", "patch" },
@@ -109,10 +95,6 @@ public sealed partial class YomoriMcpServer
             "channel_create" => CreatePublicChannel(revision, patch),
             "channel_update" when target is not null => EditPublicChannel(target, revision, patch),
             "channel_remove" when target is not null => RemovePublicChannel(target, revision),
-            "task_create" or "task_update" or "task_reorder" or "task_remove" or "task_move" when target is not null
-                => EditPublicTask(target, action, revision, patch, args),
-            "subtask_create" or "subtask_update" or "subtask_reorder" or "subtask_remove" or "subtask_bind" when target is not null
-                => EditPublicSubtask(target, action, revision, patch, args),
             _ => Err("MCP_CONFIG_INVALID_CHANNEL"),
         };
     });
@@ -196,14 +178,6 @@ public sealed partial class YomoriMcpServer
     private RdpChannel? FindConfigChannel(string? id)
         => McpConfiguration.FindExact(_edits.Channels, id, c => c.Id);
 
-    private TaskConfig? FindConfigTask(string channelId, string? id)
-    {
-        var scoped = ScopedConfigTasks(channelId);
-        return McpConfiguration.FindExact(scoped, id, t => t.McpTaskId)
-            ?? scoped.FirstOrDefault(t => string.Equals(t.DisplayName, id, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(t.Name, id, StringComparison.OrdinalIgnoreCase));
-    }
-
     private McpConfiguration.Channel[] ChannelRows() => _edits.Channels.Select(McpConfiguration.Channel.Capture).ToArray();
     private object ChannelPage(int? limit, string? cursor) => ConfigPage(ChannelRows(), "config-channels", limit, cursor, "channels", null);
 
@@ -249,23 +223,9 @@ public sealed partial class YomoriMcpServer
         if (_edits.RemovalBusy) return Err("MCP_CONFIG_BUSY");
         var id = channel.Id;
         return _edits.Remove(channel, out var count)
-            ? Ok(new { status = "removed", channel_id = id, removed_tasks = count })
-            : Err("MCP_CONFIG_SAVE_FAILED");
+            ? Ok(new { status = "removed", channel_id = id, removed_definitions = count })
+            : Err("MCP_CHANNEL_REFERENCED_OR_SAVE_FAILED：请在通道设置检查每日、周、日期及环境绑定；不会自动删除任务。");
     }
-
-    private IEnumerable<TaskConfig> FullConfigScope(string id) => _edits.Tasks.Where(t =>
-        string.Equals(t.ChannelId, id, StringComparison.OrdinalIgnoreCase)).OrderBy(t => t.Order);
-    private TaskConfig[] ScopedConfigTasks(string id) => FullConfigScope(id).Where(t => !t.IsFinishTask).ToArray();
-    private string TaskRevision(RdpChannel channel) => McpConfiguration.ScopeRevision(channel, FullConfigScope(channel.Id));
-
-    private object TaskPage(RdpChannel channel, int? limit = null, string? cursor = null)
-        => ConfigPage(ScopedConfigTasks(channel.Id).Select(McpConfiguration.TaskRow.Capture).ToArray(),
-            "config-tasks:" + channel.Id, limit, cursor, "tasks", channel.Id, TaskRevision(channel));
-
-    private object SubtaskPage(RdpChannel channel, TaskConfig task, int? limit = null, string? cursor = null)
-        => ConfigPage(task.Subtasks.Select(McpConfiguration.PublicSubtask.Capture).ToArray(),
-            "config-subtasks:" + channel.Id + ":" + task.McpTaskId, limit, cursor, "subtasks", channel.Id,
-            TaskRevision(channel), task.McpTaskId);
 
     private static object ConfigPage<T>(T[] rows, string scope, int? limit, string? cursor, string section, string? channelId,
         string? revision = null, string? taskId = null)
@@ -276,102 +236,4 @@ public sealed partial class YomoriMcpServer
             total = page.Total, items = page.Items, nextCursor = page.NextCursor });
     }
 
-    private object EditPublicTask(RdpChannel channel, string action, string? revision, JsonElement patch, JsonElement args)
-    {
-        var scoped = ScopedConfigTasks(channel.Id);
-        if (revision is not null && revision != TaskRevision(channel))
-            return Err("MCP_CONFIG_STALE");
-        object Page() => TaskPage(channel);
-        if (action == "task_create")
-        {
-            var fresh = McpConfiguration.PatchTask(null, channel.Id, patch);
-            if (fresh is null) return Err("MCP_CONFIG_INVALID_TASK_FIELDS");
-            var saved = _edits.Queue.Create(channel, fresh);
-            return saved ? Ok(new { status = "created", channel_id = channel.Id, revision = TaskRevision(channel),
-                details = McpConfiguration.PublicTaskDetail(fresh) }) : Err("MCP_CONFIG_SAVE_FAILED");
-        }
-        if (action == "task_reorder")
-        {
-            if (!args.TryGetProperty("task_ids", out var ids) || McpConfiguration.ValidateTaskOrder(scoped, ids) is not { } ordered)
-                return Err("MCP_CONFIG_INVALID_TASK_ORDER");
-            return _edits.Queue.Reorder(channel, ordered)
-                ? Page() : Err("MCP_CONFIG_SAVE_FAILED");
-        }
-        var task = FindConfigTask(channel.Id, McpConfiguration.Text(args, "task_id"));
-        if (task is null) return Err("MCP_CONFIG_INVALID_TASK");
-        if (action == "task_move") return MovePublicTask(channel, task, args);
-        if (action == "task_update")
-        {
-            var after = McpConfiguration.PatchTask(task, channel.Id, patch);
-            if (after is null) return Err("MCP_CONFIG_INVALID_TASK_FIELDS");
-            var saved = _edits.Queue.Update(channel, task, after);
-            return saved ? Ok(new { status = "updated", channel_id = channel.Id, revision = TaskRevision(channel),
-                details = McpConfiguration.PublicTaskDetail(task) }) : Err("MCP_CONFIG_SAVE_FAILED");
-        }
-        return _edits.Queue.Remove(channel, task)
-            ? Page() : Err("MCP_CONFIG_SAVE_FAILED");
-    }
-
-    private object MovePublicTask(RdpChannel source, TaskConfig task, JsonElement args)
-    {
-        var target = FindConfigChannel(McpConfiguration.Text(args, "target_channel_id"));
-        if (target is null || ReferenceEquals(target, source))
-            return Err("MCP_CONFIG_INVALID_CHANNEL");
-        var targetRevision = McpConfiguration.Text(args, "target_revision");
-        if (targetRevision is not null && targetRevision != TaskRevision(target)) return Err("MCP_CONFIG_TARGET_STALE");
-        var saved = _edits.Queue.Move(source, target, task);
-        return saved ? Ok(new { status = "moved", channel_id = target.Id, source_revision = TaskRevision(source),
-            revision = TaskRevision(target), details = McpConfiguration.PublicTaskDetail(task) }) : Err("MCP_CONFIG_SAVE_FAILED");
-    }
-
-    private object EditPublicSubtask(RdpChannel channel, string action, string? revision, JsonElement patch, JsonElement args)
-    {
-        if (revision is not null && revision != TaskRevision(channel)) return Err("MCP_CONFIG_STALE");
-        var parent = FindConfigTask(channel.Id, McpConfiguration.Text(args, "task_id"));
-        if (parent is null) return Err("MCP_CONFIG_INVALID_TASK");
-        var current = parent.Subtasks.ToArray();
-        List<SubtaskConfig> next;
-        if (action == "subtask_create")
-        {
-            if (current.Length >= 128 || McpConfiguration.PatchSubtask(null, patch) is not { } fresh)
-                return Err("MCP_CONFIG_INVALID_SUBTASK_FIELDS");
-            next = current.Append(fresh).ToList();
-        }
-        else if (action == "subtask_reorder")
-        {
-            if (!args.TryGetProperty("subtask_ids", out var ids) || McpConfiguration.ValidateSubtaskOrder(current, ids) is not { } ordered)
-                return Err("MCP_CONFIG_INVALID_SUBTASK_ORDER");
-            if (current.SequenceEqual(ordered)) return SubtaskPage(channel, parent);
-            next = ordered.ToList();
-        }
-        else
-        {
-            var child = McpConfiguration.FindExact(current, McpConfiguration.Text(args, "subtask_id"), step => step.Id);
-            if (child is null) return Err("MCP_CONFIG_INVALID_SUBTASK");
-            if (action == "subtask_update")
-            {
-                if (McpConfiguration.PatchSubtask(child, patch) is not { } updated)
-                    return Err("MCP_CONFIG_INVALID_SUBTASK_FIELDS");
-                next = current.Select(step => ReferenceEquals(step, child) ? updated : step).ToList();
-            }
-            else if (action == "subtask_bind")
-            {
-                var materialId = McpConfiguration.Text(args, "material_id");
-                var material = McpSubtaskMaterial.Read(McpMaterialRoot, materialId);
-                if (material is null) return Err("MCP_CONFIG_INVALID_SUBTASK_MATERIAL");
-                var updated = child.Clone();
-                updated.Kind = SubtaskConfig.GuiClickKind;
-                updated.ProfilePath = material.Path;
-                updated.Locator = "annotated";
-                updated.Enabled = true;
-                next = current.Select(step => ReferenceEquals(step, child) ? updated : step).ToList();
-            }
-            else
-            {
-                next = current.Where(step => !ReferenceEquals(step, child)).ToList();
-            }
-        }
-        return _edits.SaveSubtasks(parent, next)
-            ? SubtaskPage(channel, parent) : Err("MCP_CONFIG_SAVE_FAILED");
-    }
 }

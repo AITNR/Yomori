@@ -34,7 +34,6 @@ public sealed class HomePageModel : INotifyPropertyChanged
     internal bool CanPause => _host.CanPause;
     internal bool IsRunning => _host.IsRunning;
     internal string StatsAverageText => _host.StatsAverageText;
-    internal string ScopeOwnerText => _host.ScopeOwnerText;
     internal string PanelCurrentTask => _host.PanelCurrentTask;
     internal string PanelProgressText => _host.PanelProgressText;
     internal string WindowWallpaperPath => _host.WindowWallpaperPath;
@@ -48,14 +47,9 @@ public sealed class HomePageModel : INotifyPropertyChanged
         }
     }
 
-    internal IDisposable WatchHomeScopeTasks(Action changed) => _host.WatchHomeScopeTasks(changed);
     internal IDisposable WatchHomeChannels(Action changed) => _host.WatchHomeChannels(changed);
     internal IReadOnlyList<HomeChannelView> CaptureHomeChannels() => _host.CaptureHomeChannels();
-    internal IReadOnlyList<HomeQuickTaskView> CaptureHomeQuickTasks() => _host.CaptureHomeQuickTasks();
-    internal void ReleaseHomeQuickTasks() => _host.ReleaseHomeQuickTasks();
     internal HomeCalendarView CaptureHomeCalendar() => _host.CaptureHomeCalendar();
-    internal bool SetHomeQuickTaskEnabled(Guid token, bool expected, bool desired, string correlation) =>
-        _host.SetHomeQuickTaskEnabled(token, expected, desired, correlation);
     internal bool CalendarModeActive => _settings.CalendarModeActive;
     internal SettingsReadOnlySnapshot SettingsSnapshot => _settings.SettingsSnapshot;
     internal SetSettingsBooleanResult SetSettingsBoolean(SetSettingsBooleanCommand command) =>

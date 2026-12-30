@@ -766,26 +766,25 @@ class ChannelLifecycleChecks(unittest.TestCase):
         body = block(vm, "Task RemoveChannelAsync(")
         before_prompt, prompt, _ = body.partition("await PromptReassignAsync(")
         self.assertTrue(prompt)
-        self.assertNotRegex(before_prompt, r"Tasks\.Remove\(|\.ChannelId\s*=|SaveConfig\(|DisposeMstscaxSurface\(")
-        self.ordered(body, "ChannelRemovalPlan.Prepare(", "await PromptReassignAsync(plan.Prompt)",
-                     "CaptureRemovedChannelResources(id)", "plan.Commit(", "TaskListRevision", "IsRunning || IsRdpBusy || _applyingConfig",
-                     "if (result == ChannelRemovalResult.Cancelled) return;",
-                     "if (result != ChannelRemovalResult.Applied)", "return;",
-                     "var released = release();", "ReloadChannels();", "if (!released)")
-        self.assertNotIn("SaveConfig(", body)
-        plan = (APP / 'Application/Editing/ChannelRemovalPlan.cs').read_text(encoding='utf-8-sig')
-        self.ordered(plan, 'if (_consumed)', 'if (target is null)', 'if (busy', 'SequenceEqual(current)',
-                     'save.TrySaveEdit(', 'void Apply()', 'channels.RemoveAt(index)', 'void Rollback()',
-                     'channels.Insert(index', 'tasks.Insert(', 'Restore(restoreSelection)')
-        self.assertEqual(plan.count('save.TrySaveEdit('), 1)
+        self.assertNotRegex(before_prompt, r"\.ChannelId\s*=|SaveConfig\(|DisposeMstscaxSurface\(")
+        self.ordered(body, "PrepareChannelRemoval(channel)", "await PromptReassignAsync(plan.Prompt)",
+                     "if (target is null) return;", "CommitChannelRemoval(channel, plan, target")
         release = source('MainViewModel.ChannelRemoval')
+        self.ordered(block(release, "bool CommitChannelRemoval("), "if (ChannelRemovalBusy) return false;",
+                     "CaptureRemovedChannelResources(channel.Id)", "ConfigSaveCoordinator.SaveNow(",
+                     "ChannelRemovalFiles.Commit(", "Config.Rdp.Channels.Remove(channel)", "release();", "ReloadChannels(")
+        plan = (APP / 'Application/Editing/ChannelRemovalPlan.cs').read_text(encoding='utf-8-sig')
+        self.ordered(plan, "if (target is null || currentRevision != Before.Revision || !_source.Matches(channels)) return false;",
+                     "if (target == TaskScopePlanner.KeepOrphan)", "!destination.Matches(channels)", "var next = Before.Copy();",
+                     "rows.Count != 1 || item.Slot.Queues.Any(q => Same(q.ChannelId, target))", "rows[0].ChannelId = target;",
+                     "next.Bindings.RemoveAll(")
         self.ordered(release, 'if (Reused())', 'current.Equals(client)', '_channelMstsc.Remove(id)',
                      'ReferenceEquals(embedded, GetSurfaceClient(id))', 'DisposeSurface(id)', 'lock (GetChannelMstscaxLock(id))',
                      'ReferenceEquals(target, now)', 'ReferenceEquals(capture, bound)', '_channelMstscax.TryRemove(',
                      'DisposeCaptureSession(id, capture)', 'surface.Dispose()')
         dialog = block(vm, "Task<string?> PromptReassignAsync(")
-        self.assertNotIn("TaskScopePlanner.LocalScopeId", dialog)
-        self.assertNotIn("ChannelScopes", dialog)
+        self.assertIn("box.SelectedIndex = 0;", dialog)
+        self.assertIn("TaskScopePlanner.KeepOrphan", plan)
 
     def test_channel_removal_behavior_checks_are_linked(self):
         runner = APP.parents[1] / "tests" / "RunnerMemoryChecks"
@@ -798,7 +797,7 @@ class ChannelLifecycleChecks(unittest.TestCase):
         manager = session_lifecycle_source()
         vm = source("MainViewModel")
         self.assertNotIn("ReconcileBindings(", block(vm, "void ReloadChannels("))
-        self.ordered(block(vm, "Task RemoveChannelAsync("), "plan.Commit(", "if (result != ChannelRemovalResult.Applied)", "release();", "ReloadChannels();")
+        self.ordered(block(source("MainViewModel.ChannelRemoval"), "bool CommitChannelRemoval("), "ChannelRemovalFiles.Commit(", "Config.Rdp.Channels.Remove(channel)", "release();", "ReloadChannels(")
         self.ordered(block(vm, "Task ImportConfigAsync("), "ReloadChannels(refreshReadiness: false);",
                      "saved = ConfigSaveCoordinator.SaveNow(", "if (!saved) throw new IOException(")
         reconcile = block(manager, "void ReconcileBindings(")

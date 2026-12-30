@@ -46,7 +46,7 @@ public sealed partial class YomoriMcpServer
             Enabled = true,
             ScriptPath = @"X:\legacy.cmd",
         };
-        _vm.Tasks.Add(legacy);
+        _vm.HistoricalSource.Add(legacy);
         _vm.ConfigStore.Save(_vm.Config, "fixture");
 
         var initial = new CalendarDocument
@@ -129,8 +129,8 @@ public sealed partial class YomoriMcpServer
             patch = new { name = "legacy-renamed" },
         });
         // Saving the legacy queue materializes per-channel finish rows. Those are not script tasks.
-        TaskConfig LegacyScript() => _vm.Tasks.Single(t => !t.IsFinishTask && t.McpTaskId == "legacy-one");
-        Check(!legacyUpdate.IsError && LegacyScript().Name == "legacy-renamed", "legacy update");
+        TaskConfig LegacyScript() => _vm.HistoricalSource.Single(t => !t.IsFinishTask && t.McpTaskId == "legacy-one");
+        Check(legacyUpdate.IsError && LegacyScript().Name == legacy.Name, "legacy update rejected");
         var afterLegacy = _vm.CalendarPlans.Read();
         Check(afterLegacy.Library.Single(item => item.Id == "library-one").Task.Name == "shared-name",
             "legacy MCP must not rewrite the library by display name");
@@ -158,7 +158,7 @@ public sealed partial class YomoriMcpServer
               edited.Task.MasProfileJson == ciphertext && edited.Task.ChannelId.Length == 0 &&
               edited.Task.ConcurrentGroup.Length == 0 && edited.Version == 2,
             "calendar task update preserves ciphertext and strips runtime queue fields");
-        Check(LegacyScript().Name == "legacy-renamed" &&
+        Check(ReferenceEquals(legacy, LegacyScript()) &&
               _vm.CalendarRefreshCalls > 0 && !afterEdit.CalendarMode,
             "calendar edit never rewrites the legacy queue or enables calendar mode");
 

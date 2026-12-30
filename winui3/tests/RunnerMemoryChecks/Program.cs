@@ -18,7 +18,9 @@ if (args.Length is 2 or 3 && args[0] == "--adaptations")
 
 if (args is ["--calendar-v2"])
 {
+    LegacyQueueRetirementChecks.Run();
     await YomoriMcpServer.CheckOrchestrationAsync();
+    await YomoriMcpServer.CheckCalendarTaskRpcAsync();
     OrchestrationBackupChecks.Run();
     Console.WriteLine("PASS calendar V2 MCP task isolation and backup/restore");
     return 0;
@@ -517,7 +519,7 @@ static Task TestCoreAssemblyBoundary()
         "The runner must not compile its own copy of the dispatch state or edit results.");
     Assert(typeof(RunBatch).Assembly != core && typeof(RunCoordinator).Assembly != core &&
         typeof(RunCoordinatorObserver).Assembly != core && typeof(TaskToggleChange).Assembly != core &&
-        typeof(ConfigSaveCoordinator).Assembly != core && typeof(ApplyTaskToggles).Assembly != core,
+        typeof(ConfigSaveCoordinator).Assembly != core && typeof(TaskEditHistory).Assembly != core,
         "Live sessions, mutable tasks and persistence belong to the host.");
     return Task.CompletedTask;
 }
@@ -2208,7 +2210,7 @@ static Task TestInstallMcp()
     var upgraded = new ConfigManager(oldPath).Load();
     Assert(upgraded.McpEnabled && !upgraded.McpWindowVideoEnabled && upgraded.McpWindowVideoFps == 30,
         "upgrade should not enable background capture");
-    Assert(!config.AutoStartTasks && config.Tasks.Count == 0 && config.Rdp.Channels.Count == 0
+    Assert(config.Rdp.Channels.Count == 0
         && config.Window.ChannelEventsWidth == 311, "preserve clean defaults");
     foreach (var enabled in new[] { true, false })
     {
@@ -2221,7 +2223,7 @@ static Task TestInstallMcp()
         Assert(!manager.TryInstallMcpDefaults() && before.SequenceEqual(File.ReadAllBytes(path)), "no upgrade rewrite");
         var loaded = manager.Load();
         Assert(loaded.McpEnabled == enabled && loaded.McpPort == 23456, "restart");
-        var clone = loaded.CloneWithTasks(loaded.Tasks);
+        var clone = ConfigManager.SnapshotForSave(loaded);
         Assert(clone.McpWindowVideoEnabled == enabled && clone.McpWindowVideoFps == (enabled ? 60 : 1), "video save and clone");
     }
     File.WriteAllText(path, "{");
@@ -2308,12 +2310,12 @@ static Task TestDefaultConfig()
     Assert(config.Rdp.Channels.Count == 0 && string.IsNullOrEmpty(config.Rdp.TargetUser)
         && string.IsNullOrEmpty(config.Rdp.BridgePath) && !config.Rdp.CredentialSaved
         && string.IsNullOrEmpty(config.Rdp.ExportPassword), "no channel accounts or credentials in the preset");
-    Assert(!config.LocalExecutionEnabled && !config.AutoStartTasks, "local execution remains disabled like the source");
-    Assert(config.Tasks.Count == 0, "no local tasks are seeded into a fresh config");
+    Assert(!config.LocalExecutionEnabled, "local execution remains disabled like the source");
+    Assert(!System.Text.Json.JsonSerializer.Serialize(config).Contains("\"tasks\":", StringComparison.OrdinalIgnoreCase), "new settings do not expose any executable queue");
     var reloaded = manager.Load();
     Equal(defaultWindow, (reloaded.Window.X, reloaded.Window.Y, reloaded.Window.Width,
         reloaded.Window.Height, reloaded.Window.ChannelEventsWidth), "window geometry stays unset after reload");
-    Assert(reloaded.Tasks.Count == 0 && reloaded.Rdp.Channels.Count == 0,
+    Assert(reloaded.Rdp.Channels.Count == 0,
         "round-trip keeps the task list empty without creating a legacy channel");
     return Task.CompletedTask;
 }
@@ -2342,8 +2344,8 @@ static Task TestExistingConfig()
     Assert(config.Backdrop == WindowBackdrops.Mica && config.UpdateChannel == UpdateChannels.Stable
         && config.LocalExecutionEnabled && config.UpdateProxyMode == UpdateProxyModes.System, "existing and legacy field defaults are preserved");
     Assert(config.Rdp.Channels.Single().User == "fixture-user"
-        && config.Tasks.Any(task => task.Name == "existing test task" && task.ChannelId == "fixture")
-        && config.Tasks.All(task => task.Name != "新任务12"), "existing account and task assignments are kept without seed tasks");
+        && ConfigManager.ProjectHistoricalQueue(LegacyQueueSource.Capture(path).ParseObject()).Tasks.Any(task => task.Name == "existing test task" && task.ChannelId == "fixture")
+        && ConfigManager.ProjectHistoricalQueue(LegacyQueueSource.Capture(path).ParseObject()).Tasks.All(task => task.Name != "新任务12"), "existing account and task assignments are kept without seed tasks");
     Assert(!config.UseTaskLogModel && !config.UseTaskLogModelForErrors, "missing model options default off");
     File.WriteAllText(path, "{\"use_task_log_model\":true}");
     Assert(!manager.Load().UseTaskLogModel, "the pre-import version's enabled default is ignored");
@@ -2359,7 +2361,7 @@ static Task TestExistingConfig()
         }
         """;
     File.WriteAllText(path, legacyWithComments);
-    var legacy = manager.Load().Tasks.Single(task => task.Name == "legacy");
+    var legacy = ConfigManager.ProjectHistoricalQueue(LegacyQueueSource.Capture(path).ParseObject()).Tasks.Single(task => task.Name == "legacy");
     Assert(legacy.WindowKeywords.SequenceEqual(new[] { "fixture-game" }) && legacy.LauncherProcess == "fixture.exe",
         "legacy fields migrate even with comments and trailing commas");
     Equal(legacyWithComments, File.ReadAllText(path), "legacy migration does not rewrite the existing file");

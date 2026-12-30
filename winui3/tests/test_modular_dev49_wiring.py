@@ -16,7 +16,7 @@ class Dev49Wiring(unittest.TestCase):
     def test_shared_owner_and_effects(self):
         vm = '\n'.join(text(p) for p in (APP / 'ViewModels').glob('MainViewModel*.cs'))
         app = text(APP / 'App.xaml.cs')
-        self.assertEqual(app.count('new McpRunPort(owner.Runs,'), 1)
+        self.assertEqual(app.count('new McpLiveRuns('), 1)
         self.assertNotIn('new MainViewModel.McpStartHost', app)
         for token in ('Runs = new RunSessionOwner(this);', '_calendar = new(_scheduler, CalendarPlans, Runs, this);',
                       '_agentPreflight = new(this);', '_logFeedback = RunLogFeedback.Create(',
@@ -28,8 +28,8 @@ class Dev49Wiring(unittest.TestCase):
                     'BuildCaptureFindings(', 'SaveCalendarImport(', 'PreviewCalendarImport(', 'class McpStartHost'):
             self.assertNotIn(old, vm)
         self.assertFalse((APP / 'ViewModels/MainViewModel.CalendarDispatch.cs').exists())
-        port = text(APP / 'Application/Runs/McpRunPort.cs')
-        for call in ('runs.StartCheckedAsync(plan)', 'runs.StartScopeAsync(runs.Batch,', 'runs.Stop(channel, scriptOnly)'):
+        port = text(APP / 'Application/Runs/McpLiveRuns.cs')
+        for call in ('(running() || pending())', 'stop(channel, scriptOnly)', 'McpChannelQuery.Resolve(channels(), query)'):
             self.assertEqual(port.count(call), 1)
 
     def test_stop_fences_cover_preflight_receipt_and_controller_return(self):
@@ -37,9 +37,10 @@ class Dev49Wiring(unittest.TestCase):
         owner = text(APP / 'Application/Runs/RunSessionOwner.cs')
         dispatch = text(APP / 'Application/Scheduling/CalendarDispatch.cs')
         daily = text(APP / 'ViewModels/MainViewModel.DailyOrchestration.cs')
-        self.assertIn('host.IsRunning || host.StartPending', text(APP / 'Application/Runs/McpQueue.cs'))
+        self.assertIn('(running() || pending()) && stop(channel, scriptOnly)', text(APP / 'Application/Runs/McpLiveRuns.cs'))
         self.assertIn('stopGeneration == Runs.StopGeneration', dispatch)
-        self.assertIn('stopGeneration == Runs.StopGeneration', daily)
+        self.assertIn('Runs.AppendScheduled(', daily)
+        self.assertIn('!effects.ConfigurationTransitionPending', dispatch)
         self.assertNotIn('static async Task<(string Id, AgentStartGate.Target Target, bool Ready)> ProbeAsync', daily)
         self.assertIn('(!clearsActiveEvidence || _runBatch.PendingCount == 0)', dispatch)
         self.assertIn('RequestStop(run, run.DeferredStopScriptOnly);', owner)
@@ -47,14 +48,14 @@ class Dev49Wiring(unittest.TestCase):
         self.assertIn('run.AwaitingCalendarFailureRecord && !run.HasCommand && !batch.IsLaunchReserved(run)', owner)
         self.assertLess(vm.index('session.Begin(command.Id,'), vm.index('Runs.ApplyDeferredStop(batch, session)'))
         self.assertIn('if (ReferenceEquals(batch, _runBatch) && !batch.AbortRequested)\n                returnTask = TriggerControllerSessionReturnAsync', vm)
-        self.assertIn('if (!runs.CanAdmitRemote(target.Channel)) return false;', text(APP / 'Application/Runs/McpRunPort.cs'))
+        self.assertIn('!CanAdmitRemote(', owner)
         self.assertIn('active.Length < RdpNativeLimits.MaxSessions', owner)
         self.assertIn('effects.StartRemote(plan.ToLaunch, validated: !appendOnly)', owner)
 
 
     def test_default_runner_links_real_sources(self):
         for project, required in {
-            'RunnerMemoryChecks': ('Application/Runs/RunSessionOwner', 'Application/Runs/McpRunPort',
+            'RunnerMemoryChecks': ('Application/Runs/RunSessionOwner', 'Application/Runs/McpLiveRuns',
                 'Application/Runs/AgentPreflight', 'Services/AgentStartGate.Contracts', 'Models/CalendarLaunchContext',
                 'Application/Scheduling/CalendarDispatch', 'Application/Scheduling/CalendarScheduler',
                 'Application/Scheduling/CalendarImportCommands', 'Services/CalendarImport', 'Services/CalendarStore',

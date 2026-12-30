@@ -24,9 +24,9 @@ class HelpTipChecks(unittest.TestCase):
                 self.assertEqual(tip.get("ShowOnHover", "false").lower(), expected, page)
                 for field in ("Title", "Body"):
                     self.assertTrue(tip.get(field, "").strip(), (page, field))
-        self.assertEqual(counts, {"SettingsPage.xaml": 41, "ChannelsPage.xaml": 5,
+        self.assertEqual(counts, {"SettingsPage.xaml": 40, "ChannelsPage.xaml": 5,
                                   "DailyOrchestrationPage.xaml": 1, "HomePage.xaml": 3,
-                                  "LogsPage.xaml": 1, "StatsPage.xaml": 1, "TasksPage.xaml": 5})
+                                  "LogsPage.xaml": 1, "StatsPage.xaml": 1})
 
     def test_skydive_shares_the_developer_card_and_keeps_its_help_inline(self):
         page = ET.parse(VIEWS / "SettingsPage.xaml")

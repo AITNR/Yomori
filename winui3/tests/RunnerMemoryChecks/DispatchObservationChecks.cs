@@ -58,11 +58,9 @@ internal static class DispatchObservationChecks
         var observer = new RunCoordinatorObserver();
         var session = Remote("only");
         var actions = new List<string>();
-        var busy = false;
-        Yomori.UseCases.Runs.RunLifecycle.StartLegacy(() => busy, () => busy = true,
-            () => throw new InvalidOperationException("save reentered"), () => true,
-            _ => actions.Add("unexpected"), _ => actions.Add("unexpected"));
-        Yomori.UseCases.Runs.RunLifecycle.RegisterLegacy(batch, observer, [session]);
+        var gate = new Yomori.UseCases.Runs.RunStartGate();
+        using (var first = gate.TryEnter()) Check(first is not null && gate.TryEnter() is null, "nested start refused");
+        Yomori.UseCases.Runs.RunLifecycle.RegisterManual(batch, observer, [session]);
         Yomori.UseCases.Runs.RunLifecycle.StopAll(batch, observer, [session], true, () => true,
             () => actions.Add("cancel"), () => actions.Add("return"),
             (run, only) => { if (only && batch.AbortRequested && ReferenceEquals(run, session)) actions.Add("stop"); });
@@ -84,7 +82,7 @@ internal static class DispatchObservationChecks
         var observer = new RunCoordinatorObserver();
         var first = Remote("a");
         var second = Remote("b");
-        Yomori.UseCases.Runs.RunLifecycle.RegisterLegacy(batch, observer, [first, first, second]);
+        Yomori.UseCases.Runs.RunLifecycle.RegisterManual(batch, observer, [first, first, second]);
         // Observe each remote result first. Publication tests must not generate missing-evidence diagnostics.
         foreach (var session in new[] { first, second })
         {

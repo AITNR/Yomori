@@ -432,17 +432,6 @@
                                           Toggled="OnDrawerShutdownToggled" />
                         </Grid>
                         <Border Height="1" Background="{ThemeResource YomoriSubtleDividerBrush}" />
-                        <Grid MinHeight="36">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <TextBlock x:Name="DrawerAutoStartLabel" Text="启动软件后自动开跑" FontSize="13" VerticalAlignment="Center"
-                                       Foreground="{ThemeResource YomoriTextPrimaryBrush}" />
-                            <ToggleSwitch x:Name="DrawerAutoStartSwitch"
-                                          Grid.Column="1" MinWidth="0" OnContent="" OffContent=""
-                                          Toggled="OnDrawerAutoStartToggled" />
-                        </Grid>
                         <Border Height="1" Background="{ThemeResource YomoriSubtleDividerBrush}" />
                         <Grid MinHeight="36">
                             <Grid.ColumnDefinitions>

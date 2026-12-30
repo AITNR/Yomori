@@ -21,11 +21,7 @@ internal static class McpBrowseChecks
         Require(last.GetProperty("tasks")[0].GetProperty("index").GetInt32() == 3, "Retain global display index and queue order");
         var ordinary = tasks.Select(t => TaskConfig.CreateWait(t.ChannelId!, t.Index)).ToArray();
         var index = last.GetProperty("tasks")[0].GetProperty("index").GetRawText();
-        Require(ReferenceEquals(LegacyQueueQuery.Find(ordinary, index, "A"), ordinary[2]),
-            "the second page's index selects the same global task, independent of channel casing");
-        Require(LegacyQueueQuery.Find(ordinary, "2", "a") is null &&
-            ReferenceEquals(LegacyQueueQuery.Find(ordinary, "2", null), ordinary[1]),
-            "a channel restricts access but never renumbers interleaved tasks");
+        Require(index == "3", "pagination must not renumber visible row identifiers");
         Require(last.GetProperty("nextCursor").ValueKind == JsonValueKind.Null, "No cursor after final page");
         Require(McpBrowse.Tasks("b", tasks, false, 1, cursor).Error is not null, "Wrong scope must fail");
         Require(McpBrowse.Tasks("a", tasks.Reverse().ToArray(), false, 1, cursor).Error is not null, "Reorder must invalidate cursor");

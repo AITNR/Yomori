@@ -39,6 +39,27 @@ internal static class CalendarEntryRules
         return invalid;
     }
 
+    // One CalendarEditor.TryEdit owns both queues, so one undo restores both original entry orders and finish settings.
+    internal static bool TryMoveAcross(CalendarSlot slot, string sourceId, int index, string targetId)
+    {
+        bool Same(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+        if (Same(sourceId, targetId)) return false;
+        var sources = slot.Queues.Where(q => Same(q.ChannelId, sourceId)).ToArray();
+        var destinations = slot.Queues.Where(q => Same(q.ChannelId, targetId)).ToArray();
+        if (sources.Length != 1 || destinations.Length > 1 || index < 0 || index >= sources[0].Entries.Count) return false;
+        var source = sources[0];
+        var destination = destinations.FirstOrDefault() ?? new CalendarQueue { ChannelId = targetId };
+        var left = source.Entries.ToList();
+        var right = destination.Entries.ToList();
+        right.Add(left[index]);
+        left.RemoveAt(index);
+        if (InvalidBeforeConnectWaitCount(left) != 0 || InvalidBeforeConnectWaitCount(right) != 0) return false;
+        source.Entries = left;
+        destination.Entries = right;
+        if (destinations.Length == 0) slot.Queues.Add(destination);
+        return true;
+    }
+
     internal static bool CanSetEnabled(IReadOnlyList<CalendarEntry> entries, int index, bool enabled)
     {
         if (index < 0 || index >= entries.Count || entries[index] is not { } entry) return false;

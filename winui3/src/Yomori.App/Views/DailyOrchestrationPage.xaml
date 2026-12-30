@@ -68,6 +68,9 @@
                                        Foreground="{ThemeResource YomoriTextSecondaryBrush}" TextWrapping="Wrap" />
                         </StackPanel>
                         <StackPanel Grid.Column="4" Orientation="Horizontal" Spacing="4">
+                            <Button Style="{StaticResource QuietAction}" Click="OnMoveEntryToChannel" Tag="{x:Bind Row}"
+                                    Visibility="{x:Bind Actions}" AutomationProperties.Name="移动到其他通道"
+                                    ToolTipService.ToolTip="移动到其他通道"><FontIcon Glyph="&#xE8AB;" FontSize="11"/></Button>
                             <Button x:Name="RemoveEntryButton" Style="{StaticResource QuietAction}" Click="OnRemove" Loaded="OnEntryControlLoaded"
                                     Visibility="{x:Bind Actions}" Tag="{x:Bind Row}"
                                     AutomationProperties.Name="{x:Bind RemoveLabel}" ToolTipService.ToolTip="从编排移除，保留原脚本">
@@ -272,13 +275,6 @@
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
             <StackPanel Grid.Row="0" Spacing="6">
-                <InfoBar x:Name="ImportNotice" IsClosable="False" IsOpen="False" Severity="Informational"
-                         Title="尚未导入旧版任务与日历"
-                         Message="当前新版排期为空。可先预览旧版任务与日历的导入结果；导入前会自动备份，不会覆盖已有新版规则，也不会改写旧版文件。">
-                    <InfoBar.ActionButton>
-                        <Button Content="预览并导入旧版配置" Click="OnImportLegacy" />
-                    </InfoBar.ActionButton>
-                </InfoBar>
                 <InfoBar x:Name="Notice" CornerRadius="10" IsOpen="False" IsClosable="True" />
             </StackPanel>
             <ScrollViewer x:Name="BoardScroll" Grid.Row="1" HorizontalScrollMode="Disabled" ViewChanged="OnBoardViewChanged"

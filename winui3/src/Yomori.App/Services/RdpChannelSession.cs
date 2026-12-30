@@ -296,6 +296,8 @@ public sealed class RdpChannelSession
     /// <summary>当前下发指令的 Id —— 用于校验桥里的 status.json 是不是本指令写的。</summary>
     internal List<string> StallReasons { get; } = new();
     internal bool PreserveStallSession { get; private set; }
+    internal sealed record DispatchedFinish(string BatchId, string ChannelId, string CommandId, string Mode);
+    internal DispatchedFinish? FinishSnapshot { get; private set; }
     public string? CommandId { get; private set; }
 
     /// <summary>下发当前指令的时刻 —— 启动宽限期从这里起算。</summary>
@@ -388,10 +390,13 @@ public sealed class RdpChannelSession
     /// 事件序号归零 + 桥里的 status 已被 <see cref="RdpBridge.ResetStatus"/> 换成全新一份，
     /// 所以上一轮的 Finished 不会给本轮制造假完成。
     /// </summary>
-    public void Begin(string commandId, int total, DateTimeOffset now, bool captureModelErrors = false)
+    public void Begin(string commandId, int total, DateTimeOffset now, bool captureModelErrors = false,
+        string? batchId = null, string? finishMode = null)
     {
         _invalidChannelEvents.End();
         CommandId = commandId;
+        FinishSnapshot = !string.IsNullOrEmpty(batchId) && !string.IsNullOrEmpty(commandId)
+            ? new(batchId, ChannelId, commandId, SessionFinishModes.Normalize(finishMode)) : null;
         StallReasons.Clear();
         PreserveStallSession=false;
         CaptureModelErrors = captureModelErrors;
@@ -443,6 +448,7 @@ public sealed class RdpChannelSession
         _awaitingLogged = false;
         _completionReported = false;
         CommandId = null;
+        FinishSnapshot = null;
         ResetStopTracking();
     }
 
@@ -637,6 +643,7 @@ public sealed class RdpChannelSession
         input?.Dispose();
         var commandId = CommandId;
         CommandId = null;
+        FinishSnapshot = null;
         ResetStopTracking();
         _invalidChannelEvents.End();
         if (commandId is null) return;

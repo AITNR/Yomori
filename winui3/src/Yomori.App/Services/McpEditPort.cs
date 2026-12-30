@@ -1,26 +1,25 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using Yomori.Models;
 using Yomori.UseCases.Editing;
 
 namespace Yomori.Services;
 
-internal delegate bool McpCommit(Action apply, Action rollback, bool channelsChanged = false, bool tasksChanged = false);
+internal delegate bool McpCommit(Action apply, Action rollback, bool channelsChanged = false);
 internal delegate bool McpRemove(RdpChannel channel, out int count);
 
 // UI-owner thread only. Handler sees projected settings, not AppConfig or an arbitrary write callback.
-internal sealed class McpEditPort(Func<AppConfig> config, Func<IList<TaskConfig>> tasks,
+internal sealed class McpEditPort(Func<AppConfig> config,
     Func<bool> canEdit, McpCommit commit, Action<bool> display, Action appearance,
-    Func<bool> removalBusy, McpRemove remove, Func<TaskConfig, List<SubtaskConfig>, bool> subtasks)
+    Func<bool> removalBusy, McpRemove remove)
 {
     internal bool CanEdit => canEdit();
     internal string ClientMode => config().Rdp.ClientMode;
     // Preserve identity for owner-thread validation; never expose the mutable list itself.
     internal IReadOnlyList<RdpChannel> Channels => config().Rdp.Channels.ToArray();
-    internal IReadOnlyList<TaskConfig> Tasks => tasks().ToArray();
-    internal TaskListEdits Queue => new(tasks(), config().Rdp.Channels, (apply, rollback) => commit(apply, rollback, tasksChanged: true));
-    internal bool SaveSubtasks(TaskConfig parent, List<SubtaskConfig> next) => subtasks(parent, next);
     internal bool RemovalBusy => removalBusy();
     internal bool Remove(RdpChannel channel, out int count) => remove(channel, out count);
     internal (bool Enabled, int Port, bool Video, int Fps) Listener
@@ -68,7 +67,7 @@ internal sealed class McpEditPort(Func<AppConfig> config, Func<IList<TaskConfig>
 }
 
 internal sealed class McpScriptPort(Func<AppConfig> config, Func<string?> blocker,
-    Func<TaskConfig?, TaskConfig, string, bool> save, McpCommit commit)
+    McpCommit commit)
 {
     internal string? Blocker => blocker();
     internal bool Mirror => config().PreferMirrorChyanForScripts;
@@ -81,7 +80,6 @@ internal sealed class McpScriptPort(Func<AppConfig> config, Func<string?> blocke
             return source?.ToDictionary(pair => pair.Key, pair => new List<string>(pair.Value), source.Comparer);
         }
     }
-    internal bool Save(TaskConfig? current, TaskConfig draft, string id) => save(current, draft, id);
     internal bool Register(Dictionary<string, List<string>>? before, Dictionary<string, List<string>> updated)
     {
         var target = config();
@@ -93,9 +91,20 @@ internal sealed class McpScriptPort(Func<AppConfig> config, Func<string?> blocke
     }
 }
 
-internal sealed class McpCalendarPort(Func<CalendarStore> store, Func<bool> active, Action refresh)
+internal sealed record McpCalendarAdmission(string Message, string[] Accepted, string[] Unconfirmed);
+
+internal sealed class McpCalendarPort(Func<CalendarStore> store, Func<bool> active, Action refresh,
+    Func<DateOnly, string, long, string?, CalendarExecutionScope, IReadOnlyList<int>?, CancellationToken, Task<McpCalendarAdmission>>? start = null,
+    Func<CalendarDocument, CalendarSlot, DateOnly, string?, string>? preview = null, Func<bool>? writable = null, Func<string, string>? targetKey = null)
 {
+    internal Task<McpCalendarAdmission> Start(DateOnly day, string slot, long revision, string? channel, CalendarExecutionScope scope,
+        IReadOnlyList<int>? steps, CancellationToken cancel) =>
+        start?.Invoke(day, slot, revision, channel, scope, steps, cancel) ?? Task.FromResult(new McpCalendarAdmission("没有可用的编排执行宿主，未启动。", [], []));
+    internal string Preview(CalendarDocument doc, CalendarSlot slot, DateOnly day, string? channel) =>
+        preview?.Invoke(doc, slot, day, channel) ?? "未连接执行宿主";
     internal bool Active => active();
+    internal string TargetKey(string channelId) => targetKey?.Invoke(channelId) ?? "";
+    internal bool Editable => writable?.Invoke() == true;
     internal CalendarDocument Read() => store().Read();
     internal bool Save(CalendarDocument next, long revision)
     {

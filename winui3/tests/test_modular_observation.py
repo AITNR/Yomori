@@ -41,8 +41,8 @@ class ModularObservationWiring(unittest.TestCase):
         calls = re.compile(r"(?<!\.)(?:FinishStartupOnUiAsync|FinishScopeStartup|Fail)\((?:run|session), [^();]+\)\)?;")
         before, reserved = self.code.split("private async Task RunChannelAsync(", 1)
         self.assertIn('appendOnly ? "mcp" : "scope"', self.owner)
-        self.assertIn('Runs.StartScopeAsync(originalBatch, id, plan, appendOnly: false)', before)
-        self.assertIn('appendOnly: true', source(WINUI / 'src/Yomori.App/Application/Runs/McpRunPort.cs'))
+        self.assertNotIn('Runs.StartScopeAsync(originalBatch, id, plan, appendOnly: false)', before)
+        self.assertIn('AppendScheduled(', source(WINUI / 'src/Yomori.App/ViewModels/MainViewModel.DailyOrchestration.cs'))
         pending_record = section(self.owner, 'private bool RequestStop(', 'internal void Observe(')
         self.assertIn('effects.StopRejected(run))) return false;', pending_record)
         self.assertIn('run.AwaitingCalendarFailureRecord && !run.HasCommand && !batch.IsLaunchReserved(run)', pending_record)
@@ -56,7 +56,7 @@ class ModularObservationWiring(unittest.TestCase):
             self.assertIn(rejected, body.split(guard, 1)[1].split('return;', 1)[0])
         reserved = reserved.replace(rejected, '')
         for code, count, suffix in (
-            (before, 7, r", (?:batchId|batch\.Id|_runBatch\.Id), commandId: null\);$"),
+            (before, 6, r", (?:batchId|batch\.Id|_runBatch\.Id), commandId: null\);$"),
             (self.owner.replace(pending_record, '', 1), 5, r", batch\.Id, null\)\)?;$"),
             (reserved, 24, r", commandId, commandId: commandId\);$"),
         ):

@@ -4,46 +4,14 @@ using Yomori.UseCases.Editing;
 
 namespace Yomori.ViewModels;
 
-internal readonly record struct HomeQuickTaskView(Guid Token, string DisplayName, bool Enabled, bool CanToggleEnabled);
 
 internal readonly record struct HomeCalendarView(int Count, IReadOnlyList<string> Rows);
 
 public sealed partial class MainViewModel
 {
 
-    // A row identifier is valid only for the most recently displayed snapshot.
-    // The live task reference never leaves the business boundary.
-    private readonly Dictionary<Guid, TaskConfig> _homeQuickTargets = new();
-
-    internal IReadOnlyList<HomeQuickTaskView> CaptureHomeQuickTasks()
-    {
-        _homeQuickTargets.Clear();
-        var tasks = ScopeTasks.Where(task => !task.IsFinishTask).ToList();
-        if (tasks.Count == 0) tasks = Config.Tasks.Where(task => !task.IsFinishTask).ToList();
-        var result = new List<HomeQuickTaskView>(tasks.Count);
-        foreach (var task in tasks)
-        {
-            var token = Guid.NewGuid();
-            var editable = task.CanToggleEnabled && Tasks.Contains(task);
-            if (editable) _homeQuickTargets.Add(token, task);
-            result.Add(new(token, task.DisplayName, task.Enabled, editable));
-        }
-        return result;
-    }
-
-    internal void ReleaseHomeQuickTasks() => _homeQuickTargets.Clear();
-
-    internal bool SetHomeQuickTaskEnabled(Guid token, bool expected, bool desired, string correlation)
-    {
-        if (IsRunning || CalendarModeActive || !_homeQuickTargets.TryGetValue(token, out var task) ||
-            !Tasks.Contains(task) || !task.CanToggleEnabled || task.Enabled != expected) return false;
-        if (task.Enabled == desired) return true;
-        return TaskToggleApplier.Apply([new TaskToggleChange(task, desired, expected)], correlation).Succeeded;
-    }
-
     internal HomeCalendarView CaptureHomeCalendar()
     {
-        ReleaseHomeQuickTasks();
         var doc = CalendarPlans.Read();
         var today = DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local);
         var rows = new List<string>();

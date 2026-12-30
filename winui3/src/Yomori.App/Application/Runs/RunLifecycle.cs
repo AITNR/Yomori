@@ -7,7 +7,6 @@ using Yomori.Services;
 
 namespace Yomori.UseCases.Runs;
 
-internal enum StartRoute { Legacy, Calendar, Unavailable }
 
 // UI-owner only. ResetSessions and IsRunning notify synchronously before dispatch is safe.
 internal sealed class RunStartGate
@@ -42,22 +41,6 @@ internal static class RunLifecycle
 
     internal static IReadOnlyList<SkippedChannelPlan> Overflow(ExecutionPlan plan) =>
         plan.Skipped.Where(s => s.ExceedsParallelLimit).ToList();
-
-    internal static StartRoute Route(bool calendar, bool unavailable) =>
-        calendar ? StartRoute.Calendar : unavailable ? StartRoute.Unavailable : StartRoute.Legacy;
-
-    internal static void StartLegacy(Func<bool> busy, Action save, Func<ExecutionPlan> prepare,
-        Func<bool> usable, Action<ExecutionPlan> start, Action<string> reject)
-    {
-        if (busy()) return;
-        save();
-        // The save publishes synchronous callbacks; a different request may already have started.
-        if (busy()) return;
-        var plan = prepare();
-        if (plan.IsEmpty) reject("当前没有启用的任务。");
-        else if (!usable()) reject("还没有设置可执行的脚本配置。");
-        else if (!busy()) start(plan);
-    }
 
     internal static void Dispatch(RunBatch batch, Func<bool> current, RdpChannelSession? local,
         ExecutionPlan plan, Action<RdpChannelSession, IReadOnlyList<TaskConfig>> startLocal,
@@ -99,10 +82,10 @@ internal static class RunLifecycle
         return current();
     }
 
-    internal static void RegisterLegacy(RunBatch batch, RunCoordinatorObserver observer,
+    internal static void RegisterManual(RunBatch batch, RunCoordinatorObserver observer,
         IEnumerable<RdpChannelSession> sessions)
     {
-        foreach (var session in sessions) observer.Register(batch, session, "legacy");
+        foreach (var session in sessions) observer.Register(batch, session, "manual");
     }
 
     internal static void Observe(RunBatch batch, RunCoordinatorObserver observer, RdpChannelSession session,

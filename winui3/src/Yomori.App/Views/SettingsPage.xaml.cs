@@ -534,7 +534,6 @@ public sealed partial class SettingsPage : Page
 
     private static SettingKey? GeneralBooleanSettingKeyFor(ToggleSwitch toggle) => toggle.Name switch
     {
-        "LegacyAutoStartSwitch" => SettingKey.AutoStartTasks,
         "ShutdownAfterDoneSwitch" => SettingKey.ShutdownAfterDone,
         "AutoExitAfterDoneSwitch" => SettingKey.AutoExitAfterDone,
         "EnableTimeoutScreenshotSwitch" => SettingKey.EnableTimeoutScreenshot,
@@ -551,7 +550,6 @@ public sealed partial class SettingsPage : Page
 
     private static bool ReadGeneralBooleanSetting(SettingsReadOnlySnapshot snapshot, SettingKey key) => key switch
     {
-        SettingKey.AutoStartTasks => snapshot.AutoStartTasks,
         SettingKey.ShutdownAfterDone => snapshot.ShutdownAfterDone,
         SettingKey.AutoExitAfterDone => snapshot.AutoExitAfterDone,
         SettingKey.EnableTimeoutScreenshot => snapshot.EnableTimeoutScreenshot,
@@ -568,7 +566,6 @@ public sealed partial class SettingsPage : Page
 
     private static long ReadGeneralBooleanSettingRevision(SettingsReadOnlySnapshot snapshot, SettingKey key) => key switch
     {
-        SettingKey.AutoStartTasks => snapshot.AutoStartTasksRevision,
         SettingKey.ShutdownAfterDone => snapshot.ShutdownAfterDoneRevision,
         SettingKey.AutoExitAfterDone => snapshot.AutoExitAfterDoneRevision,
         SettingKey.EnableTimeoutScreenshot => snapshot.EnableTimeoutScreenshotRevision,
@@ -585,7 +582,6 @@ public sealed partial class SettingsPage : Page
 
     private ToggleSwitch? GeneralBooleanSettingToggle(SettingKey key) => key switch
     {
-        SettingKey.AutoStartTasks => LegacyAutoStartSwitch,
         SettingKey.ShutdownAfterDone => ShutdownAfterDoneSwitch,
         SettingKey.AutoExitAfterDone => AutoExitAfterDoneSwitch,
         SettingKey.EnableTimeoutScreenshot => EnableTimeoutScreenshotSwitch,
@@ -618,7 +614,6 @@ public sealed partial class SettingsPage : Page
         SettingsReadOnlySnapshot snapshot,
         bool skipPendingCommands = false)
     {
-        LegacyAutoStartSwitch.IsEnabled = !Preferences.CalendarModeActive;
         foreach (SettingKey key in Enum.GetValues<SettingKey>())
         {
             if (skipPendingCommands && _generalBooleanPendingCommands[(int)key] > 0)
@@ -656,11 +651,6 @@ public sealed partial class SettingsPage : Page
 
         var generation = _loadGeneration;
         if (_generalBooleanDisplayed[index] is not { } snapshot) return;
-        if (key == SettingKey.AutoStartTasks && Preferences.CalendarModeActive)
-        {
-            ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot, skipPendingCommands: true);
-            return;
-        }
         var current = ReadGeneralBooleanSetting(snapshot, key);
         var requested = toggle.IsOn;
         if (current == requested) return;
@@ -698,7 +688,6 @@ public sealed partial class SettingsPage : Page
         if (!IsCurrentLoad(generation)) return;
         try
         {
-            if (command.Key == SettingKey.AutoStartTasks && Preferences.CalendarModeActive) return;
             var result = Preferences.SetSettingsBoolean(command);
             if (!IsCurrentLoad(generation)) return;
 
@@ -736,7 +725,6 @@ public sealed partial class SettingsPage : Page
 
     internal ISettingsPage VM => App.Settings;
     private BooleanSettingsModel Preferences => App.BooleanSettings;
-    public bool LegacyAutoStartAvailable => !Preferences.CalendarModeActive;
 
     public IReadOnlyList<KeyValuePair<string, string>> ThemeItems => AppConfig.ThemeItems;
 
@@ -2187,7 +2175,6 @@ public sealed partial class SettingsPage : Page
     private async void OnPageLoaded(object sender, RoutedEventArgs e)
     {
         var generation = _loadGeneration;
-        LegacyAutoStartSwitch.IsEnabled = LegacyAutoStartAvailable;
         SyncClientModeSelection();
         SyncRenderBackendSelection();
         SyncDecodeBackendSelection();

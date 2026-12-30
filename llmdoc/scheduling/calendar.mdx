@@ -3,7 +3,8 @@ description: 日历到点、同一时段的去重与认领、多通道计划的�
 kind: architecture
 code:
   paths:
-    - winui3/src/Yomori.App/Application/Scheduling/CalendarImportCommands.cs
+    - winui3/src/Yomori.App/Services/LegacyQueueRetirement.cs
+    - winui3/src/Yomori.App/Services/ChannelRemovalFiles.cs
     - winui3/src/Yomori.App/Models/CalendarPlan.cs
     - winui3/src/Yomori.App/Views/MainWindow.CalendarHeader.cs
     - winui3/src/Yomori.App/ViewModels/MainViewModel.CalendarAutoConnect.cs
@@ -25,6 +26,9 @@ code:
 3. `CalendarSchedule.Claim` 经 `CalendarCoordinator.TryClaimMany` 交给 `CalendarStore.TryClaimMany`，带上预期修订。按实际认领到的队列生成执行计划；返回空集合或认领异常不能继续启动。
 4. `BindCalendarSession` 将批次、会话实例、通道与认领令牌关联。快速结束时不能把旧令牌绑到下一次运行。派发后更新记录失败，先查 `RetryPendingCalendarDispatchConvergence`，重试记录不等于重新派发。
 
+
+升级先保护原文件，再在每日循环新增手动时段；不会启动任务或打开自动模式。通道重分配或跨通道移动只影响明确选择的位置，收尾仍归各自队列。删除通道默认保留失效引用，不会改派本地。
+
 ## 漏跑提醒与成功执行是两回事
 
 `CalendarSchedule.FullyRun` 只服务于提醒。当天时段或通道的通配记录可覆盖当天；普通记录则要求每条启用且有启用项的队列都能在该时段找到对应通道。比如 A 已认领、B 未认领，不能因为 A 出现过就认定整个时段已跑。没有有效队列也不凭空认定完成。
@@ -35,6 +39,6 @@ code:
 
 ## 顶栏手动启动与自动到点有什么区别？
 
-指定日期、星期、每日依次匹配，按整天覆盖，显式空列表表示休息。任务定义和排期同存于 V2 文档；运行登记不推进编辑修订。保存定义不自动派发。`CalendarImportCommands` 在预览和确认间复核编辑者、空闲状态与修订；仅空库导入和合并导入不可混用，备份成功后再写。
+指定日期、星期、每日依次匹配，按整天覆盖，显式空列表表示休息。任务定义和排期同存于 V2 文档；运行登记不推进编辑修订。保存定义不自动派发。`LegacyQueueRetirement` 持锁校验原始哈希与当前修订，完成可复用的原样备份后才写 V2，回读正确后清理已退役设置字段。旧历史仅通过任务库显式导入入口和一次性启动迁移读取；V1 当日认领转成 V2 通配记录。
 
 顶栏显式 `CalendarConnect` 可以把离线通道列入候选。保存草稿后重查日期、时段和修订，只有已认领的目标才能进入批次。排队等待连接入口与等待实际代理上线是不同阶段；复用已有连接，不在此处擅自修复、注销或重发。普通自动派发仍按 `OnlineOnly`。核对 `CalendarV2Checks` 的冷热通道、修订冲突与跨日用例。

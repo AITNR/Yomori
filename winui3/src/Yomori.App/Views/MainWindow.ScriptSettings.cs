@@ -12,7 +12,7 @@ public sealed partial class MainWindow
     private bool _scriptSettingsTransitionActive;
     private bool _restoringNavigationSelection;
 
-    private bool TryGetScriptSettingsDraftTasksPage(out Views.ITaskDraftPage? tasksPage)
+    private bool TryGetTaskSettingsDraftPage(out Views.ITaskDraftPage? tasksPage)
     {
         tasksPage = ContentFrame?.Content as Views.ITaskDraftPage;
         return tasksPage is not null && tasksPage.HasScriptSettingsDraft;
@@ -106,7 +106,7 @@ public sealed partial class MainWindow
 
     private async Task<bool> TryLeaveScriptSettingsBeforeCloseAsync()
     {
-        if (!TryGetScriptSettingsDraftTasksPage(out var tasksPage))
+        if (!TryGetTaskSettingsDraftPage(out var tasksPage))
         {
             return true;
         }
@@ -167,51 +167,9 @@ public sealed partial class MainWindow
         RefreshChannelFlyoutControls();
     }
 
-    private bool _legacyPageStarting;
+    internal bool CalendarRequestClean => !StartBlocked && !TryGetTaskSettingsDraftPage(out _) &&
+        (ContentFrame?.Content is not Views.TaskWorkspacePage workspace || workspace.HeaderDraftSaved) &&
+        (ContentFrame?.Content is not Views.DailyOrchestrationPage planner || planner.ExternalExecutionClean);
 
-    internal bool LegacyStartBlocked => _headerStarting || _legacyPageStarting || _stopPending ||
-        _scriptSettingsTransitionActive || _exiting;
-
-    internal bool IsIndependentLegacyPage(Views.TasksPage page) =>
-        _currentTag == "tasks" && ReferenceEquals(ContentFrame?.Content, page) && page.LibraryOwner is null;
-
-    // The legacy queue's initial channel choice belongs to that page, not the global calendar header.
-    internal void EnsureInitialLegacyScopeSelection(Views.TasksPage page)
-    {
-        if (_didInitialRemoteScopeSelect || !IsIndependentLegacyPage(page)) return;
-        _didInitialRemoteScopeSelect = true;
-        VM.EnsureInitialLegacyRemoteScope();
-    }
-
-    // Only the explicit controls inside the independent legacy page can call this.
-    internal async Task StartLegacyFromTasksPageAsync(Views.TasksPage page, string? scopeId)
-    {
-        var selectionVersion = page.LegacyScopeSelectionVersion;
-        bool SamePage() => ReferenceEquals(ContentFrame.Content, page) && IsIndependentLegacyPage(page) &&
-            page.HeaderStartAvailable && !_headerStarting && !_stopPending && !_scriptSettingsTransitionActive && !_exiting;
-        bool TargetReady() => scopeId is null ? VM.CanStart :
-            selectionVersion == page.LegacyScopeSelectionVersion && VM.CanStartCurrentLegacyScope(scopeId);
-
-        if (_legacyPageStarting || !SamePage() || !TargetReady()) return;
-        _legacyPageStarting = true;
-        try
-        {
-            SyncHeaderRunVisibility();
-            if (!await GuardScriptSettingsSaveAsync(page) || !SamePage() || !TargetReady() ||
-                !page.HeaderDraftSaved || !VM.SaveConfig()) return;
-            if (!SamePage() || !TargetReady()) return;
-            if (scopeId is null) VM.StartLegacyTasks();
-            else await VM.StartScopeAsync(scopeId);
-        }
-        catch (Exception error)
-        {
-            FailureLog.Write("window.start-legacy-from-page", error);
-        }
-        finally
-        {
-            _legacyPageStarting = false;
-            SyncHeaderRunVisibility();
-        }
-    }
-
+    private bool StartBlocked => _headerStarting || _stopPending || _scriptSettingsTransitionActive || _exiting;
 }

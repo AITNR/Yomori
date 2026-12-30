@@ -9,14 +9,14 @@ public sealed partial class MainViewModel : ICalendarEffects
 {
     internal CalendarStore CalendarPlans { get; } = new(Path.Combine(AppPaths.BaseDir, "daily_orchestration.v2.json"));
     private readonly CalendarDispatch _calendar;
+    bool ICalendarEffects.ConfigurationTransitionPending => _channelChangeBlocked || _savingChannelRemoval ||
+        _configManager.StartupQueueUpgrade?.Complete == false;
     private const string CalendarRunDispatchFailed = CalendarDispatch.CalendarRunDispatchFailed;
     bool ICalendarEffects.OnOwnerThread => _dispatcher.HasThreadAccess;
-    bool ICalendarEffects.DailyStarting => _dailyStarting;
     bool ICalendarEffects.TransferBusy => ScriptTransferGate.BlocksStart;
     bool ICalendarEffects.LocalEnabled => Config.LocalExecutionEnabled;
     RdpConfig ICalendarEffects.Rdp => Config.Rdp;
     DateTimeOffset ICalendarEffects.Now => DateTimeOffset.Now;
-    DailyPlanDocument ICalendarEffects.ReadLegacy() => DailyPlans.Read();
     Task ICalendarEffects.OnOwner(Action action, string? correlation, string operation) => RunOnUiThreadAsync(action, correlation, operation);
     void ICalendarEffects.Post(Action action, string? correlation, string operation) => Post(action, correlation, operation);
     bool ICalendarEffects.IsOnline(RdpChannel channel) => _agentSessions.IsOnline(channel);

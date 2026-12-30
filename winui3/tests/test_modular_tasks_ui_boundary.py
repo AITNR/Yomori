@@ -13,7 +13,7 @@ VIEWS = APP / "Views"
 
 class TaskPageBoundaryChecks(unittest.TestCase):
     def test_manual_installer_requires_original_dialog_and_vm_command(self):
-        page = read_csharp(VIEWS / "TasksPage.ScriptCatalog.cs")
+        page = read_csharp(VIEWS / "TaskEditorControl.ScriptCatalog.cs")
         command = method(page, "ShowManualScriptInstallationAsync")
         ordered = ["await DialogHelper.ShowAsync(", "await DialogHelper.ToUiThreadAsync(window, correlation)",
                    "if (action != ContentDialogResult.Primary || !canContinue()) return;",
@@ -32,15 +32,15 @@ class TaskPageBoundaryChecks(unittest.TestCase):
         self.assertEqual(offsets, sorted(offsets))
 
     def test_persistence_selftest_uses_detached_disk_snapshot_not_live_config(self):
-        page = read_csharp(VIEWS / "TasksPage.xaml.cs")
+        page = read_csharp(VIEWS / "TaskEditorControl.xaml.cs")
         self.assertNotIn("new ConfigManager(", page)
-        self.assertEqual(page.count("vm.ReadPersistedTaskSnapshotForSelfTest()"), 1)
-        vm = " ".join(read_csharp(APP / "ViewModels/MainViewModel.TaskUiBoundary.cs").split())
-        self.assertIn("ReadPersistedTaskSnapshotForSelfTest() => new ConfigManager(Path.Combine(AppPaths.BaseDir, "
-                      "AppPaths.ConfigFileName)).Load().Tasks .Select(task => task.Clone()).ToArray();", vm)
+        self.assertNotIn("CalendarPlans.Save", page)
+        editor = read_csharp(VIEWS / "TaskWorkspacePage.Library.cs")
+        self.assertIn("_library.Save();", method(editor, "PersistDraft"))
+        self.assertIn("if (_form.LibraryBusy || !_form.CommitLibraryFields()) return false;", method(editor, "SaveLibraryAsync"))
 
     def test_package_workspace_owns_staging_and_explicit_publication(self):
-        page = read_csharp(VIEWS / "TasksPage.ScriptCatalog.cs")
+        page = read_csharp(VIEWS / "TaskEditorControl.ScriptCatalog.cs")
         body = method(page, "TransferScriptAsync")
         for writer in ("Directory.CreateDirectory(", "Directory.Move(", "Directory.Delete(", "File.Move(", "File.Delete(", "File.Write"):
             self.assertNotIn(writer, page)
@@ -82,7 +82,7 @@ class TaskPageBoundaryChecks(unittest.TestCase):
         self.assertIn("if (File.Exists(target) || Directory.Exists(target))", method(service, "AvailableDownloadPath"))
 
     def test_package_workspace_failed_update_keeps_original_recovery_directory(self):
-        page = read_csharp(VIEWS / "TasksPage.ScriptCatalog.cs")
+        page = read_csharp(VIEWS / "TaskEditorControl.ScriptCatalog.cs")
         body = method(page, "TransferScriptAsync")
         self.assertIn("ex is ScriptPackageService.UpdateRollbackException && workspace is not null) workspace.KeepWorkspace = true;", body)
         self.assertIn("if (!token.IsCancellationRequested && workspace is { HasDownload: true })", body)

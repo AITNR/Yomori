@@ -834,7 +834,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     /// 无法与"用户本来就没填"区分开。共用一个标志，语义只有一句：
     /// 用户动过之后，预设一个字都不许改。</para>
     ///
-    /// <para>置位时机：界面上手改并失焦、且值确实变了（见 TasksPage.MarkCleanupTouched）。
+    /// <para>置位时机：界面上手改并失焦、且值确实变了（见 TaskEditorControl.MarkCleanupTouched）。
     /// 还原推荐值时由界面显式清掉。</para>
     /// </summary>
     [JsonPropertyName("cleanup_touched")]

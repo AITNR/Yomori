@@ -349,7 +349,6 @@ public sealed partial class DailyOrchestrationPage
         RenderPlanBar(CurrentSlots());
         RefreshStrip();
         UpdateFooter();
-        UpdateImportNotice();
     }
 
     private void OnEntryEnabledToggled(object sender, RoutedEventArgs e)
@@ -403,7 +402,6 @@ public sealed partial class DailyOrchestrationPage
         RenderPlanBar(CurrentSlots());
         RefreshStrip();
         UpdateFooter();
-        UpdateImportNotice();
     }
 
     private async void OnAdd(object sender, RoutedEventArgs e)
@@ -523,7 +521,6 @@ public sealed partial class DailyOrchestrationPage
             RenderPlanBar(CurrentSlots());
             RefreshStrip();
             UpdateFooter();
-            UpdateImportNotice();
         });
     }
 
@@ -544,7 +541,6 @@ public sealed partial class DailyOrchestrationPage
         RenderPlanBar(CurrentSlots());
         RefreshStrip();
         UpdateFooter();
-        UpdateImportNotice();
     }
 
     private void OnRowKey(object sender, KeyRoutedEventArgs e)
@@ -573,6 +569,35 @@ public sealed partial class DailyOrchestrationPage
     }
 
     // 仅在拖放完成且目标已复核后，由动效层调用；所有排期约束留在原编辑事务。
+    private void OnMoveEntryToChannel(object sender, RoutedEventArgs args)
+    {
+        if (sender is not Button { Tag: PlanScriptRow from } anchor || !Editable || _busy) return;
+        var menu = new MenuFlyout();
+        foreach (var destination in _rows.Where(c => c.CanAdd && !Ids.Equals(c.Id, from.Channel)))
+        {
+            var target = destination.Id;
+            var item = new MenuFlyoutItem { Text = destination.Name };
+            item.Click += (_, _) =>
+            {
+                if (!Editable || _busy || !_rows.Any(c => Ids.Equals(c.Id, from.Channel) && LiveRow(c, from)) ||
+                    !_rows.Any(c => c.CanAdd && Ids.Equals(c.Id, target))) return;
+                CancelDrag();
+                var moved = ApplySelectedSlot(slot =>
+                {
+                    var source = FindQueue(slot, from.Channel);
+                    return source is not null && from.EntryIndex >= 0 && from.EntryIndex < source.Entries.Count &&
+                        EntryMatches(source.Entries[from.EntryIndex], from) &&
+                        CalendarEntryRules.TryMoveAcross(slot, from.Channel, from.EntryIndex, target);
+                }, createIfMissing: false);
+                if (moved) { Render(); return; }
+                Inform("未移动", "队列已改变，或移动后连接前等待不再位于首项。");
+            };
+            menu.Items.Add(item);
+        }
+        if (menu.Items.Count == 0) { Inform("没有其他可用通道", "请先启用目标通道。"); return; }
+        menu.ShowAt(anchor);
+    }
+
     private void CommitDragMove(PlanScriptRow from, int destination, string focusControl = "toggle")
     {
         if (!Editable || _busy || from.EntryIndex < 0 || destination == from.EntryIndex ||
@@ -606,6 +631,5 @@ public sealed partial class DailyOrchestrationPage
         RefreshChannel(from.Channel);
         RefreshStrip();
         UpdateFooter();
-        UpdateImportNotice();
     }
 }

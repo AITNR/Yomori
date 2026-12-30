@@ -19,24 +19,20 @@ using Yomori.UseCases.Editing;
 
 namespace Yomori.Views;
 
-public sealed record ScriptCatalogBadge(string Label, string Description, Brush Color);
-
-public sealed record ScriptCatalogItem(LaunchProject Project, string Metadata, ScriptCatalogBadge[] Badges)
-{
-    public string Name => Project.Name;
-    public string Compatibility { get; } = string.Join(" · ", Badges.Select(badge => badge.Description));
-    public string AccessibleName => $"{Name}，{Metadata}，{Compatibility}";
-    public string SearchText => $"{Name} {Project.Id} {Metadata} {Compatibility} {string.Join(" ", Project.Entries)}";
-}
-
-public sealed partial class TasksPage
+public sealed partial class TaskEditorControl
 {
     private bool _scriptCatalogOpen;
+
     private TaskConfig? _scriptFolderTask;
+
     private long _scriptFolderGeneration;
+
     private CancellationTokenSource? _scriptTransfer;
+
     private TaskConfig? _scriptTransferTask;
+
     private string _scriptTransferStatus = string.Empty;
+
     private double _scriptTransferPercent;
 
     private static LaunchProject? FindScriptProject(TaskConfig? task, LaunchPresetLibrary? library = null) =>
@@ -79,21 +75,10 @@ public sealed partial class TasksPage
         };
     }
 
-    private async void OnAddScriptTaskClick(object sender, RoutedEventArgs e) =>
-        await ShowScriptCatalogAsync();
-
     private async Task ShowScriptCatalogAsync()
     {
         if (_scriptCatalogOpen || !_isPageLoaded || !VM.CanEdit || App.MainWindow is not { } window) return;
         var generation = _loadGeneration;
-        var scopeVersion = LegacyScopeSelectionVersion;
-        ChannelScope? scope = null;
-        if (LibraryOwner is null)
-        {
-            if (VM.SelectedScope is not { CanAddTask: true } selectedScope) return;
-            scope = selectedScope;
-        }
-
         // 新建任务时编辑器仍可能折叠，弹窗使用可见宿主而不是编辑器的 XamlRoot。
         var dialogRoot = (LibraryOwner is { } owner ? owner.XamlRoot : XamlRoot) ?? window.Content?.XamlRoot;
         if (dialogRoot is null)
@@ -103,7 +88,7 @@ public sealed partial class TasksPage
         }
 
         var viewport = dialogRoot.Size;
-        var channelId = LibraryOwner is not null ? LibraryEnvironment : scope!.Id;
+        var channelId = LibraryEnvironment;
         var remote = ScriptRunsOnRemoteHost(channelId);
         var theme = Application.Current.Resources;
         var success = (Brush)theme["YomoriSuccessBrush"];
@@ -187,7 +172,7 @@ public sealed partial class TasksPage
         {
             Title = header,
             XamlRoot = dialogRoot,
-            PrimaryButtonText = LibraryOwner != null ? "创建任务" : "选择并加入队列",
+            PrimaryButtonText = "创建任务",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Primary,
             IsPrimaryButtonEnabled = false,
@@ -305,28 +290,14 @@ public sealed partial class TasksPage
         {
             var result = await DialogHelper.ShowAsync(dialog);
             if (!await DialogHelper.ToUiThreadAsync(window)) return;
-            if (!IsCurrentPage(generation) || (LibraryOwner is null && (scope is null || scopeVersion != LegacyScopeSelectionVersion || VM.SelectedScope?.Id != scope.Id))) return;
+            if (!IsCurrentPage(generation)) return;
 
             var selected = result == ContentDialogResult.Primary ? list.SelectedItem as ScriptCatalogItem : null;
             var project = selected is null ? null : LaunchPresetStore.Library.Projects.FirstOrDefault(candidate =>
                 candidate.Id.Equals(selected.Project.Id, StringComparison.OrdinalIgnoreCase));
             if (project is null && !(addManually && result == ContentDialogResult.None)) return;
 
-            if (LibraryOwner is not null)
-            {
-                LibraryOwner.CreateDraft(project is null ? new TaskConfig { Name = "" } : ScriptSetup.NewScript(project, ""), true);
-                return;
-            }
-
-            if (!CommitPendingFormEdits() || !FlushTaskToggles() || !FlushScopeToggles() ||
-                !IsCurrentPage(generation) || scopeVersion != LegacyScopeSelectionVersion) return;
-            if (LegacyTasks.AddTaskRelativeToSelection(TaskKinds.Script, project, append: true) is { } task)
-            {
-                RecordAddedTask(task);
-                TaskList.ScrollIntoView(task);
-                if (addManually) FocusTaskName();
-                else OpenScriptSettings(task, "script");
-            }
+            LibraryOwner?.CreateDraft(project is null ? new TaskConfig { Name = "" } : ScriptSetup.NewScript(project, ""), true);
         }
         catch (Exception ex)
         {
@@ -401,17 +372,9 @@ public sealed partial class TasksPage
         ScriptTransferStatus.Visibility = transferringTask ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private bool ScriptRunsOnRemoteHost(TaskConfig task) => ScriptRunsOnRemoteHost(LibraryOwner is null ? task.ChannelId : LibraryEnvironment);
+    private bool ScriptRunsOnRemoteHost(TaskConfig task) => ScriptRunsOnRemoteHost(LibraryEnvironment);
 
     private bool ScriptRunsOnRemoteHost(string channelId) => VM.IsRemoteRdpChannel(channelId);
-
-    private bool TryCaptureScriptIntent(TaskConfig task, out Yomori.ViewModels.DraftIntent? intent)
-    {
-        intent = null;
-        if (LibraryOwner is null && !CommitPendingFormEdits()) return false;
-        if (LibraryOwner is null) intent = LegacyTasks.CaptureDraftIntent(task);
-        return true;
-    }
 
     private bool CanSetScriptPath(TaskConfig task, string channelId, long generation) =>
         IsCurrentPage(generation) && VM.CanEdit && IsEditorTarget(task) && task.IsScriptTask && task.ChannelId == channelId;
@@ -427,7 +390,7 @@ public sealed partial class TasksPage
             || App.MainWindow is not { } window || EditorTask is not { } task
             || FindScriptProject(task, library) is not { } project || !VM.CanEdit) return;
 
-        if (!TryCaptureScriptIntent(task, out var intent)) return;
+        if (!IsEditorTarget(task)) return;
         var channelId = task.ChannelId;
         var originalPath = task.ScriptPath;
         var remote = ScriptRunsOnRemoteHost(task);
@@ -497,7 +460,7 @@ public sealed partial class TasksPage
             if (!await DialogHelper.ToUiThreadAsync(window)) return;
             if (!IsCurrentPage(generation)) return;
             if (path is not null && CanSetScriptPath(task, channelId, generation) && task.ScriptPath == originalPath
-                && (intent is null || LegacyTasks.IsDraftIntentCurrent(task, intent))
+
                 && remote == ScriptRunsOnRemoteHost(task))
             {
                 if (!remote && !File.Exists(path)) throw new IOException($"找不到启动文件：{path}");
@@ -628,7 +591,6 @@ public sealed partial class TasksPage
             _suppressExternalLogEvents = previous;
         }
 
-        if (LibraryOwner is null) CommitLegacyDrafts();
         if (ReferenceEquals(task, EditorTask)) SyncForm();
     }
 
@@ -646,8 +608,7 @@ public sealed partial class TasksPage
         {
             if (!IsCurrentPage(generation)) return;
             ScriptMirrorChyanCheckBox.IsChecked = previous;
-            SaveStatusText.Text = "保存失败";
-            SaveStatusText.ClearValue(TextBlock.ForegroundProperty);
+            ShowToggleNotice("镜像偏好保存失败，已恢复原值。", "知道了", null);
             return;
         }
         if (!IsCurrentPage(generation)) return;
@@ -663,7 +624,7 @@ public sealed partial class TasksPage
             || !VM.CanEdit || _scriptTransfer is not null || _scriptFolderTask is not null) return;
 
         var generation = _loadGeneration;
-        if (!TryCaptureScriptIntent(task, out var intent)) return;
+        if (!IsEditorTarget(task)) return;
         using var packageLease = ScriptTransferGate.TryEnter();
         if (packageLease is null)
         {
@@ -701,7 +662,7 @@ public sealed partial class TasksPage
         var phase = "read-installed-version";
         var installedText = string.Empty;
         bool CanContinue() => !token.IsCancellationRequested && CanSetScriptPath(task, channelId, generation)
-            && (intent is null || LegacyTasks.IsDraftIntentCurrent(task, intent)) && task.ScriptPath == originalPath && string.Equals(task.ScriptProjectId, project.Id, StringComparison.OrdinalIgnoreCase)
+             && task.ScriptPath == originalPath && string.Equals(task.ScriptProjectId, project.Id, StringComparison.OrdinalIgnoreCase)
             && !ScriptRunsOnRemoteHost(task);
 
         try
@@ -1154,4 +1115,5 @@ public sealed partial class TasksPage
             PrimaryButtonText = primaryText,
             Style = (Style)Resources["ScriptCatalogDialogStyle"],
         });
+
 }

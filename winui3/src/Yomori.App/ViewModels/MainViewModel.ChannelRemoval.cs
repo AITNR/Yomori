@@ -2,56 +2,62 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Yomori.Models;
+using Yomori.UseCases.Editing;
 using Yomori.Services;
 
 namespace Yomori.ViewModels;
 
 public sealed partial class MainViewModel
 {
-    internal bool ChannelRemovalBusy => IsRunning || IsRdpBusy || _applyingConfig || _savingChannelRemoval;
+    private bool _savingChannelRemoval, _channelChangeBlocked;
+    internal bool ChannelRemovalBusy => IsRunning || IsRdpBusy || _applyingConfig || _savingChannelRemoval ||
+        _channelChangeBlocked || _configManager.StartupQueueUpgrade?.Complete == false || App.MainWindow?.CalendarRequestClean == false;
 
+    private ChannelRemovalPlan? PrepareChannelRemoval(RdpChannel channel) =>
+        ChannelRemovalPlan.Prepare(channel, Config.Rdp.Channels, CalendarPlans.Read(),
+            DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local));
+
+    // A protocol request cannot silently remove tasks or reassign accounts. Referenced channels require the UI decision.
     internal bool RemoveAssociatedChannel(RdpChannel channel, out int removed)
     {
         removed = 0;
         if (ChannelRemovalBusy) return false;
-        var plan = Yomori.UseCases.Editing.ChannelRemovalPlan.Prepare(channel, Tasks, Config.Rdp.Channels, TaskListRevision);
-        if (plan is null) return false;
-        var id = channel.Id;
-        var release = CaptureRemovedChannelResources(id);
-        var selection = (SelectedChannel, SelectedScope, SelectedTask);
-        var retry = _autoSaveScheduled;
-        _savingChannelRemoval = true;
-        try
-        {
-            var result = plan.Commit(TaskScopePlanner.KeepOrphan, Tasks, Config.Rdp.Channels, TaskListRevision,
-                IsRunning || IsRdpBusy || _applyingConfig, ConfigSaveCoordinator, () =>
-                {
-                    SelectedChannel = selection.SelectedChannel;
-                    SelectedScope = selection.SelectedScope;
-                    SelectedTask = selection.SelectedTask;
-                }, deleteAssociated: true);
-            if (result != Yomori.UseCases.Editing.ChannelRemovalResult.Applied)
-            {
-                if (retry && !_autoSaveScheduled && _autoSaver.HasPending) RestartAutoSaveTimer();
-                return false;
-            }
-            removed = plan.AssociatedTaskCount;
-            if (removed != 0) TaskListRevision++;
-            channel.PropertyChanged -= OnNestedConfigChangedForAutoSave;
-            try { release(); }
-            catch (Exception error) { FailureLog.Write("channel.remove.release", error, id); }
-            try
-            {
-                ReloadChannels(refreshReadiness: false);
-                if (removed != 0) RefreshChannelScopes();
-            }
-            catch (Exception error) { FailureLog.Write("channel.remove.refresh", error, id); }
-            return true;
-        }
-        finally { _savingChannelRemoval = false; }
+        var plan = PrepareChannelRemoval(channel);
+        return plan is not null && plan.Prompt.References.Count == 0 &&
+            CommitChannelRemoval(channel, plan, TaskScopePlanner.KeepOrphan, out _);
     }
 
-    private bool _savingChannelRemoval;
+    private bool CommitChannelRemoval(RdpChannel channel, ChannelRemovalPlan plan, string target, out string detail)
+    {
+        detail = "通道、草稿或执行状态已改变，请重新确认。";
+        if (ChannelRemovalBusy) return false;
+        var release = CaptureRemovedChannelResources(channel.Id);
+        _savingChannelRemoval = true;
+        var persisted = false;
+        try
+        {
+            if (!ConfigSaveCoordinator.SaveNow(false, syncStartup: false))
+            { detail = "当前设置保存失败，未删除通道。"; return false; }
+            if (IsRunning || IsRdpBusy || App.MainWindow?.CalendarRequestClean == false) return false;
+            ChannelRemovalFiles.Commit(_configManager.ConfigPath, plan, channel, target, Config.Rdp.Channels);
+            persisted = true;
+            channel.PropertyChanged -= OnNestedConfigChangedForAutoSave;
+            if (!Config.Rdp.Channels.Remove(channel)) throw new InvalidOperationException("通道列表在保存后已改变。");
+            try { release(); } catch (Exception ex) { FailureLog.Write("channel.remove.release", ex, channel.Id); }
+            ReloadChannels(refreshReadiness: false);
+            RefreshCalendarClock();
+            detail = target == TaskScopePlanner.KeepOrphan ? "保留原引用，不会派发到其他通道。" : "已改派，原账户环境绑定未复制。";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            FailureLog.Write("channel.remove.transaction", ex, channel.Id);
+            _channelChangeBlocked = persisted || ChannelRemovalFiles.Pending(_configManager.ConfigPath);
+            detail = _channelChangeBlocked ? "变更待恢复，已停止派发。请重启以核对两份文件；不要重复删除。" : ex.Message;
+            return false;
+        }
+        finally { _savingChannelRemoval = false; UpdateCalendarClockTimer(); }
+    }
 
     // ConfigSaved subscribers can install a replacement between capture and retirement.
     private Func<bool> CaptureRemovedChannelResources(string id)

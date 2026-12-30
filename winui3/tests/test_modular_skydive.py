@@ -203,4 +203,4 @@ class SkydiveIntegration(unittest.TestCase):
         self.assertLess(start.index('_preflight ='), start.index('await effects.CheckAgents('))
         self.assertLess(start.index('await effects.CheckAgents('), start.index('pending.Contains('))
         self.assertIn('_preflight = null;', start)
-        self.assertIn('&& host.RequestStop(channel, scriptOnly)', read('Application/Runs/McpQueue.cs'))
+        self.assertIn('(running() || pending()) && stop(channel, scriptOnly)', read('Application/Runs/McpLiveRuns.cs'))

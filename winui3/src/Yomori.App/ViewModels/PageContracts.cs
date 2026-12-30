@@ -6,11 +6,6 @@ using Yomori.Services;
 using Yomori.UseCases.Scheduling;
 
 namespace Yomori.ViewModels;
-internal interface IScriptEditObserver
-{
-    string? ScriptEditBlocker { get; }
-    void ScriptEditSaved(Func<bool>? undo);
-}
 
 internal static class PageChange
 {
@@ -27,19 +22,14 @@ internal interface IHomePageSource : INotifyPropertyChanged
     bool CanPause { get; }
     bool IsRunning { get; }
     string StatsAverageText { get; }
-    string ScopeOwnerText { get; }
     string PanelCurrentTask { get; }
     string PanelProgressText { get; }
     string WindowWallpaperPath { get; }
     bool HasHomeChannels { get; }
     (long Done, long Total) CaptureProgress();
-    IDisposable WatchHomeScopeTasks(Action changed);
     IDisposable WatchHomeChannels(Action changed);
     IReadOnlyList<HomeChannelView> CaptureHomeChannels();
-    IReadOnlyList<HomeQuickTaskView> CaptureHomeQuickTasks();
-    void ReleaseHomeQuickTasks();
     HomeCalendarView CaptureHomeCalendar();
-    bool SetHomeQuickTaskEnabled(Guid token, bool expected, bool desired, string correlation);
     void Navigate(string target);
     void Start();
     void Pause();
@@ -82,7 +72,10 @@ internal interface ICalendarPage
     CalendarDocument ReadCalendar();
     CalendarEditor CreateCalendarEditor();
     TaskLibrarySession CreateTaskLibrary();
-    CalendarImportCommands Imports { get; }
+    QueueUpgradeResult ImportHistoricalQueue(string path, long expectedRevision, QueueIdentityDecisions? choices = null);
+    QueueIdentityView? InspectQueueIdentities(string? selectedFile);
+    QueueUpgradeResult? PendingQueueMigration { get; }
+    QueueUpgradeResult ResolveInstalledQueue(QueueIdentityDecisions choices);
     void RefreshCalendarClock();
     void BackupCalendarImport();
     IReadOnlyList<CalendarPageChannel> CaptureCalendarPageChannels();
@@ -151,36 +144,15 @@ internal interface INotificationDetails
 
 internal interface ITaskPage : INotifyPropertyChanged
 {
-    event Action? ConfigSaved;
-    event EventHandler? StopFallbackRequested;
-    event EventHandler<string>? StopNoticeRequested;
-    bool CanAddTaskToScope { get; }
-    bool CanDeleteSelected { get; }
-    bool CanMoveSelected { get; }
     bool CanEdit { get; }
-    bool CanStart { get; }
     bool IsRunning { get; }
-    bool IsRunFocus { get; }
-    bool PanelHasAbnormal { get; }
-    string PanelAbnormalReason { get; }
-    string CurrentTaskDisplay { get; }
-    string ScopeOwnerText { get; }
-    ReadOnlyObservableCollection<ChannelScope> ChannelScopes { get; }
-    ChannelScope? SelectedScope { get; set; }
-    bool IsUpdatingMoveSelection { get; }
-    int TaskListRevision { get; }
-    bool SetScopeEnabled(ChannelScope scope, bool enabled, string correlation);
-    (ChannelRunAction Action, bool CanAct, bool ShowStop, bool CanStop) GetChannelRunControls(string id);
-    IReadOnlyList<KeyValuePair<string, string>> PostTaskActionItems { get; }
     IReadOnlyList<KeyValuePair<string, string>> TimeoutActionItems { get; }
     IReadOnlyList<KeyValuePair<string, string>> WaitModeItems { get; }
-    IReadOnlyList<KeyValuePair<string, string>> WaitTimingItems { get; }
     bool RdpEnabled { get; }
     bool IsRemoteRdpChannel(string channelId);
     bool ScriptPreferMirrorChyan { get; }
     bool TrySetScriptPreferMirrorChyan(bool enabled, string correlation);
     UpdateNetworkSettings CaptureUpdateNetworkSettings();
-    IDisposable AttachEditor(IScriptEditObserver editor, Action<Func<bool>> recordUndo);
     void OpenManualScriptInstaller(string installerPath, string correlation);
     IReadOnlyList<ProcessSnapshotEntry> CandidateProcessesFor(string? taskName);
     Task ExportGuiImageProfileAsync(string output, string imagePath, string process, string title, int width, int height,
@@ -190,17 +162,4 @@ internal interface ITaskPage : INotifyPropertyChanged
     void AppendLog(string message);
     void Navigate(string target);
     void OpenDirectory(string path);
-    bool SaveConfig();
-    void FlushAutoSave();
-}
-
-// Never passed to normal task bindings. The persistence probe intentionally checks live identities.
-internal interface ITaskPersistenceProbe
-{
-    void Navigate(string target);
-    TaskConfig? SelectedTask { get; set; }
-    ChannelScope? SelectedScope { get; }
-    TaskConfig? AddTaskRelativeToSelection(string kind, LaunchProject? project = null, bool append = false);
-    TaskConfig? FindProbeTask(string name);
-    IReadOnlyList<TaskConfig> ReadPersistedTaskSnapshotForSelfTest();
 }

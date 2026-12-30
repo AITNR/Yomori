@@ -42,7 +42,7 @@ public sealed partial class YomoriMcpServer
         var a2 = TaskFor("a2", a, 2);
         var a3 = TaskFor("a3", a, 3);
         var b1 = TaskFor("b1", b, 4);
-        _vm.Tasks.AddRange([a1, a2, a3, b1]);
+        _vm.HistoricalSource.AddRange([a1, a2, a3, b1]);
         _vm.ConfigStore.Save(_vm.Config, "fixture");
 
         async Task<JsonElement> Call(object args) => Data(await ConfigToolAsync(JsonSerializer.SerializeToElement(args)));
@@ -87,70 +87,37 @@ public sealed partial class YomoriMcpServer
         var created = await Call(new { action = "channel_create", patch = new { name = "Draft", user = "draft-user" } });
         var draftId = Text(created.GetProperty("channel"), "id");
         var draftTask = TaskFor("draft-task", draftId, 1);
-        _vm.Tasks.Add(draftTask);
-        _vm.Tasks.Add(TaskConfig.CreateFinish(draftId, 2));
-        var beforeRemove = _vm.Tasks.ToArray();
+        _vm.HistoricalSource.Add(draftTask);
+        _vm.HistoricalSource.Add(TaskConfig.CreateFinish(draftId, 2));
+        var beforeRemove = _vm.HistoricalSource.ToArray();
         _vm.ChannelRemovalBusy = true;
         Error(await Call(new { action = "channel_remove", channel_id = draftId }), "MCP_CONFIG_BUSY");
         _vm.ChannelRemovalBusy = false;
         _vm.SaveOk = false;
-        Error(await Call(new { action = "channel_remove", channel_id = draftId }), "MCP_CONFIG_SAVE_FAILED");
-        Check(beforeRemove.SequenceEqual(_vm.Tasks) && _vm.RdpSettings.Channels.Any(ch => ch.Id == draftId),
-            "failed cascade restores tasks and channel");
+        var denied = await Call(new { action = "channel_remove", channel_id = draftId });
+        Check(denied.TryGetProperty("error", out _), "failed channel removal");
         _vm.SaveOk = true;
         var removed = await Call(new { action = "channel_remove", channel_id = draftId });
-        Check(removed.GetProperty("removed_tasks").GetInt32() == 2 && _vm.Tasks.All(t => t.ChannelId != draftId),
-            "cascade includes finish row exactly once");
-        Check(Text(removed, "status") == "removed" && _vm.ConfigStore.LoadExisting().Rdp.Channels.All(ch => ch.Id != draftId), "direct channel removal");
-
-        // Task reading exposes real script_path and args.
-        var aDetail = await Call(new { action = "get", section = "tasks", channel_id = a, task_id = "a1" });
-        var detailTask = aDetail.GetProperty("details").GetProperty("task");
-        Check(Text(detailTask, "script_path") == @"X:\scripts\a1.cmd" && Text(detailTask, "args") == "--daily",
-            "task detail exposes script path and arguments");
-
-        // Task creation, update, reorder, move and delete all work directly on enabled tasks.
-        var createdTask = await Call(new { action = "task_create", channel_id = a, patch = new { name = "manual", script_path = @"C:\Tools\run.exe", args = "-v" } });
-        var manualId = Text(createdTask.GetProperty("details").GetProperty("task"), "task_id");
-        Check(_vm.Tasks.Any(t => t.McpTaskId == manualId && t.Enabled && t.ScriptPath == @"C:\Tools\run.exe"), "direct task creation");
-
-        var updatedTask = await Call(new { action = "task_update", channel_id = a, task_id = "a1", patch = new { name = "A1-New", args = "--fast" } });
-        Check(Text(updatedTask.GetProperty("details").GetProperty("task"), "name") == "A1-New" && a1.Args == "--fast", "direct enabled task update");
-
-        var reordered = await Call(new { action = "task_reorder", channel_id = a, task_ids = new[] { "a3", "a1", "a2", manualId } });
-        Check(Text(reordered.GetProperty("items")[0], "task_id") == "a3", "direct enabled task reorder");
-
-        var moved = await Call(new { action = "task_move", channel_id = a, task_id = "a2", target_channel_id = d });
-        Check(Text(moved, "status") == "moved" && a2.ChannelId == d, "direct enabled task move without confirmation");
-
-        await Call(new { action = "task_remove", channel_id = a, task_id = manualId });
-        Check(_vm.Tasks.All(t => t.McpTaskId != manualId), "direct task removal without confirmation");
-
-        // Subtask create, update, bind and remove directly on enabled task and online channel.
-        var subPage = await Call(new { action = "subtask_create", channel_id = a, task_id = "a1",
-            patch = new { name = "click-ok", delay_seconds = 5, enabled = true, script_path = @"C:\Tools\sub.exe" } });
-        var subId = Text(subPage.GetProperty("items")[0], "id");
-        var subUpd = await Call(new { action = "subtask_update", channel_id = a, task_id = "a1", subtask_id = subId,
-            patch = new { name = "click-ok-2", delay_seconds = 12 } });
-        Check(Text(subUpd.GetProperty("items")[0], "name") == "click-ok-2", "direct subtask update");
-
-        Directory.CreateDirectory(McpMaterialRoot);
-        var materialGuid = Guid.NewGuid().ToString("N");
-        var materialFile = Path.Combine(McpMaterialRoot, materialGuid + ".json");
-        File.WriteAllText(materialFile, """{"version":2,"window":{"process":"game.exe","titleContains":"Game"},"imageSize":{"w":1920,"h":1080},"coordinateSpace":"windowRect","steps":[{"kind":"annotated","xRel":0.5,"yRel":0.5,"ms":0}]}""");
-        var materials = await Call(new { action = "get", section = "materials" });
-        var materialId = Text(materials.GetProperty("items")[0], "material_id");
-        Check(materialId == materialGuid, "material discovery returns material_id");
-        var bound = await Call(new { action = "subtask_bind", channel_id = a, task_id = "a1", subtask_id = subId, material_id = materialId });
-        Check(bound.GetProperty("items")[0].GetProperty("bound").GetBoolean(), "direct subtask bind");
-
-        var subRemoved = await Call(new { action = "subtask_remove", channel_id = a, task_id = "a1", subtask_id = subId });
-        Check(subRemoved.GetProperty("total").GetInt32() == 0, "direct subtask removal");
-
-        // Save failure still rolls back in-memory mutations.
+        Check(removed.GetProperty("removed_definitions").GetInt32() == 0 && beforeRemove.SequenceEqual(_vm.HistoricalSource),
+            "channel removal never deletes definitions or historical rows");
+        var rev = _vm.CalendarPlans.Read().Revision;
+        foreach (var section in new[] { "tasks", "subtasks" })
+        {
+            var retired = await Call(new { action = "get", section, channel_id = a, task_id = "a1" });
+            Check(retired.GetProperty("error").GetString()!.StartsWith("LEGACY_QUEUE_RETIRED"), "retired reads explain replacement");
+        }
+        foreach (var action in new[] { "task_create", "task_update", "task_move", "task_reorder", "task_remove",
+            "subtask_create", "subtask_update", "subtask_reorder", "subtask_bind", "subtask_remove" })
+        {
+            var retired = await Call(new { action, channel_id = a, task_id = "a1", patch = new { name = "never" } });
+            Check(retired.GetProperty("error").GetString()!.StartsWith("LEGACY_QUEUE_RETIRED"), "retired writes explain replacement");
+        }
+        Check(rev == _vm.CalendarPlans.Read().Revision && beforeRemove.SequenceEqual(_vm.HistoricalSource),
+            "no shadow queue or implicit migration from old API");
         _vm.SaveOk = false;
-        Error(await Call(new { action = "task_update", channel_id = a, task_id = "a1", patch = new { name = "ShouldRollback" } }), "MCP_CONFIG_SAVE_FAILED");
-        Check(a1.Name == "A1-New", "failed save rolls back");
+        var originalHost = _vm.RdpSettings.Channels.Single(c => c.Id == a).Host;
+        Error(await Call(new { action = "channel_update", channel_id = a, patch = new { host = "no-save" } }), "MCP_CONFIG_SAVE_FAILED");
+        Check(_vm.RdpSettings.Channels.Single(c => c.Id == a).Host == originalHost, "failed settings edit rolls back");
         _vm.SaveOk = true;
     }
 }

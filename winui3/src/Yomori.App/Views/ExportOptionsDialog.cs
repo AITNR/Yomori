@@ -19,7 +19,6 @@ namespace Yomori.Views;
 internal sealed class ExportOptionsDialog
 {
     private readonly CheckBox _appSettings = new() { Content = "本体设置（主题、关机与退出策略、截图开关、窗口大小）" };
-    private readonly CheckBox _tasks = new() { Content = "任务设置（脚本、参数、所属通道）", IsChecked = true };
     private readonly CheckBox _remote = new() { Content = "远程用户设置（RDP 主机、账户名、通道配置）", IsChecked = true };
     private readonly CheckBox _passwords = new() { Content = "一并导出密码（明文写在文件里）", IsChecked = true };
     private readonly TextBlock _warning = new();
@@ -34,7 +33,6 @@ internal sealed class ExportOptionsDialog
         // （RdpView / RdpChannel 全都"解析不到"），
         // 那些 WMC 报错全是这一个 CS 错误的下游症状，别顺着去查 XAML。
         HookToggle(_appSettings, () => Refresh());
-        HookToggle(_tasks, () => Refresh());
         HookToggle(_passwords, () => Refresh());
         HookToggle(_remote, () =>
         {
@@ -63,7 +61,6 @@ internal sealed class ExportOptionsDialog
             Opacity = 0.85,
         });
         panel.Children.Add(_appSettings);
-        panel.Children.Add(_tasks);
         panel.Children.Add(_remote);
         panel.Children.Add(_passwords);
         panel.Children.Add(_warning);
@@ -103,7 +100,6 @@ internal sealed class ExportOptionsDialog
     private ExportOptions CurrentOptions() => new()
     {
         IncludeAppSettings = _appSettings.IsChecked == true,
-        IncludeTasks = _tasks.IsChecked == true,
         IncludeRemoteAccounts = _remote.IsChecked == true,
         IncludePasswords = _remote.IsChecked == true && _passwords.IsChecked == true,
     };
@@ -111,16 +107,12 @@ internal sealed class ExportOptionsDialog
     /// <summary>把勾选结果拼成一句人话，让用户导出前就能复核一遍。</summary>
     private static string PreviewText(ExportOptions options)
     {
-        if (!options.IncludeTasks && !options.IncludeAppSettings && !options.IncludeRemoteAccounts)
+        if (!options.IncludeAppSettings && !options.IncludeRemoteAccounts)
         {
             return "（什么都没勾，会得到一个空配置）";
         }
 
         var parts = new System.Collections.Generic.List<string>();
-        if (options.IncludeTasks)
-        {
-            parts.Add("任务设置");
-        }
 
         if (options.IncludeAppSettings)
         {

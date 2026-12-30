@@ -1006,7 +1006,7 @@ class CalendarLifecycleTests(unittest.TestCase):
         self.assertIn(
             "private bool CalendarPreflightCurrent(long generation, Func<bool>? stillCurrent, "
             "CancellationToken cancellationToken) => "
-            "generation == _scheduler.Generation && "
+            "!effects.ConfigurationTransitionPending && generation == _scheduler.Generation && "
             "!cancellationToken.IsCancellationRequested && "
             "(stillCurrent is null || stillCurrent());",
             cs.collapse_ws(self.dispatch))
@@ -1185,7 +1185,7 @@ class CalendarLifecycleTests(unittest.TestCase):
         flow(self.dispatch, "CompleteCalendarStart",
              "var plans = ResolveCalendarSlot(doc, activeSlot, channelId, checkedTargets, policy);",
              "var ready = plans.Where(item => item.Ready).ToList();",
-             "CalendarSchedule.Claim(ready, day, activeSlot, effects.Now,",
+             "CalendarSchedule.Claim(ready, day, receiptSlot, effects.Now,",
              "plan => plan.ChannelId, plan => plan.TaskNames", "CalendarCoordinator.TryClaimMany(")
         flow(self.coordinator, "CreateCandidates<T>", "foreach (var plan in ready)",
              "ChannelId = channelId(plan)", "Token = Guid.NewGuid()")
@@ -1489,7 +1489,7 @@ class CalendarLifecycleTests(unittest.TestCase):
              "store.TryClaimMany(candidates.Select(item => item.Run).ToList(), expectedRevision, "
              "allowHistoricalRepeat: !automatic);")
         flow(self.dispatch, "CompleteCalendarStart",
-             "CalendarSchedule.Claim(ready, day, activeSlot, effects.Now,",
+             "CalendarSchedule.Claim(ready, day, receiptSlot, effects.Now,",
              "CalendarCoordinator.TryClaimMany(CalendarPlans, candidates, expectedRevision, automatic));")
         flow(self.dispatch, "CompleteCalendarStart",
              "var attached = new Dictionary<CalendarQueuePlan, RdpChannelSession>();",
@@ -1637,7 +1637,7 @@ class CalendarLifecycleTests(unittest.TestCase):
             "return false;",
             where="BindCalendarSession(context)")
         flow(self.dispatch, "CompleteCalendarStart",
-             "handedOff = BindCalendarSession(attachedSession, bindingBatchId, run.Token, day, activeSlot.Id,",
+             "handedOff = BindCalendarSession(attachedSession, bindingBatchId, run.Token, day, run.SlotId,",
              "expectedRevision, executionScope, recordAttempt: true);")
 
     def test_daily_scope_and_complete_start_bind_failures_are_not_dispatched(self):
@@ -1655,7 +1655,7 @@ class CalendarLifecycleTests(unittest.TestCase):
         flow(self.dispatch, "CompleteCalendarStart",
              "var handedOff = attached.TryGetValue(plan, out var attachedSession) && attachedSession is not null;",
              "if (handedOff && attachedSession is not null) handedOff = BindCalendarSession(attachedSession, "
-             "bindingBatchId, run.Token, day, activeSlot.Id,",
+             "bindingBatchId, run.Token, day, run.SlotId,",
              "expectedRevision, executionScope, recordAttempt: true);",
              "var noted = false;",
              "noted = CalendarPlans.NoteBatch(run.Token, handedOff ? batchId : string.Empty,",
@@ -1666,20 +1666,24 @@ class CalendarLifecycleTests(unittest.TestCase):
              "notes.Add(\"等待启动回执：交给执行队列不等于代理已接收或任务已完成，请到「运行态势」核对回执和结果。\");")
         complete = cs.method_code(self.dispatch, "CompleteCalendarStart")
         self.assertIn(
-            "handedOff = BindCalendarSession(attachedSession, bindingBatchId, run.Token, day, activeSlot.Id, "
+            "handedOff = BindCalendarSession(attachedSession, bindingBatchId, run.Token, day, run.SlotId, "
             "expectedRevision, executionScope, recordAttempt: true);", complete)
         self.assertNotIn("_ = BindCalendarSession(attachedSession", complete)
         self.assertNotIn("attached.ContainsKey", complete)
 
     def test_automatic_start_keeps_legacy_daily_orchestration_duplicate_guard(self):
-        flow(self.dispatch, "CompleteCalendarStart",
-             "if (automatic)",
-             "legacy = effects.ReadLegacy();",
-             "catch (Exception error)",
-             "\"未启动：旧版每日编排记录（daily_orchestration.json）损坏或无法读取，无法确认今天是否已派发。请修复旧文件后重试。\"",
-             "if (legacy.Runs is not null && legacy.Runs.ContainsKey(DailyCalendar.Key(day)))",
-             "\"未启动：今天已有旧版每日编排派发记录，禁止新旧日历重复启动。请先到「旧版任务」核对当天内容。\"",
-             "var plans = ResolveCalendarSlot(doc, activeSlot, channelId, checkedTargets, policy);")
+        migration = (Path(__file__).resolve().parents[1] / "src/Yomori.App/Services/LegacyQueueRetirement.cs").read_text(encoding="utf-8-sig")
+        self.assertIn("CalendarImport.Preview(initial, historical.Tasks, legacyCalendar, scopes", migration)
+        self.assertIn("RequireLosslessSource(oldV1, legacyCalendar)", migration)
+        self.assertIn("!Equivalent(target, store.Read())", migration)
+        core = (Path(__file__).resolve().parents[1] / "src/Yomori.Core/Domain/Calendar/CalendarRunRules.cs").read_text(encoding="utf-8-sig")
+        self.assertIn('public const string Wildcard = "*";', core)
+        self.assertIn('existingSlot == Wildcard || existingChannel == Wildcard', core)
+        self.assertNotIn("effects.ReadLegacy()", self.dispatch)
+        self.assertIn("TryClaimMany(CalendarPlans", self.dispatch)
+        fixture = (Path(__file__).resolve().parents[1] / "tests/RunnerMemoryChecks/LegacyQueueRetirementChecks.cs").read_text(encoding="utf-8-sig")
+        self.assertIn("PreserveV1OnlyHistory();", fixture)
+        self.assertIn('migrated.ChannelId == "*" && migrated.SlotId == "*"', fixture)
 
     def test_run_channels_binding_failure_converges_only_owned_dispatch(self):
         flow(self.host, "RunChannelsAsync",

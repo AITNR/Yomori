@@ -178,7 +178,7 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
             if (!next[i].IsRemote) Evidence.Bind(_batch.Id, next[i], plan.LocalTasks);
             else Evidence.Bind(_batch.Id, next[i], plan.ToLaunch[i - (plan.LocalTasks.Count > 0 ? 1 : 0)].Tasks);
         }
-        if (source == "legacy") RunLifecycle.RegisterLegacy(_batch, _observer, _sessions);
+        if (source == "manual") RunLifecycle.RegisterManual(_batch, _observer, _sessions);
         else foreach (var session in _sessions) _observer.Register(_batch, session, source);
         var first = _sessions.FirstOrDefault(s => s.IsRemote) ?? _sessions.FirstOrDefault();
         Step("run.publish-sessions", () => effects.SessionsChanged(null, first, true));
@@ -188,7 +188,7 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
     {
         using var registration = _registration.TryEnter();
         if (registration is null || IsRunning) return;
-        RegisterPlan(plan, "legacy");
+        RegisterPlan(plan, "manual");
         var batch = _batch;
         if (batch.PendingCount != 0) SetRunning(true);
         Step("run.report-plan", () => effects.ReportPlan(plan, batch.PendingCount == 0));

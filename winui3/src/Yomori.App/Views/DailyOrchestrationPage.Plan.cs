@@ -18,6 +18,7 @@ namespace Yomori.Views;
 public sealed partial class DailyOrchestrationPage
 {
     internal bool HeaderStartAvailable => IsLoaded && _ready && !_busy && !_conflict && _editor is not null;
+    internal bool ExternalExecutionClean => HeaderStartAvailable && _editor is { IsDirty: false };
     internal long HeaderRevision => _document.Revision;
     internal (string Rule, DateOnly Day, string? Slot) HeaderSelection(DateOnly today) =>
         (RuleKey, _day, Single && _day == today ? CurrentSlots().ElementAtOrDefault(_slotIndex)?.Id ?? "" : null);
@@ -266,7 +267,7 @@ public sealed partial class DailyOrchestrationPage
         var title = active ? "启用日历模式？" : "切回旧版启动方式？";
         var message = active
             ? "定时时段会在主控运行期间按本地时间自动触发，程序启动后不再自动运行旧队列。已保存的手动时段仍需手动确认。"
-            : $"停止后续定时自动触发，保留日历安排与任务库。程序启动后自动执行旧队列沿用现有设置（当前{(VM.SettingsSnapshot.AutoStartTasks ? "开启" : "关闭")}）。";
+            : "停止后续定时自动触发；手动启动、日历安排与任务库不变。";
         var confirm = Dialog(title, new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap }, "确认切换", "取消");
         if (await DialogHelper.ShowAsync(confirm) != ContentDialogResult.Primary || !IsLoaded)
         {
@@ -535,71 +536,6 @@ public sealed partial class DailyOrchestrationPage
         _document = _editor.Document;
         Notice.IsOpen = false;
         Render();
-    }
-
-    private bool ShouldOfferLegacyImport =>
-        _ready && !_conflict && !History && _editor is not null &&
-        VM.Imports.CanOffer(_editor.Document);
-
-    private void UpdateImportNotice()
-    {
-        ImportNotice.IsOpen = ShouldOfferLegacyImport;
-    }
-
-    private async void OnImportLegacy(object sender, RoutedEventArgs e)
-    {
-        await WithDialog(ImportLegacyAsync);
-    }
-
-    private async Task ImportLegacyAsync()
-    {
-        if (!Editable || _editor is null) return;
-        if (!VM.Imports.HasLegacyImportData())
-        {
-            Inform("没有可导入的旧版数据", "未检测到旧版任务或日历规则，未修改任何文件。");
-            return;
-        }
-        if (_editor.IsDirty)
-        {
-            Inform("请先保存当前修改", "导入需要重新读取排期；请先保存或放弃当前草稿。");
-            return;
-        }
-        var editor = _editor;
-        bool EditorCurrent() => IsLoaded && Editable && ReferenceEquals(editor, _editor) && !editor.IsDirty;
-        var include = new ToggleSwitch { Header = "同时将旧队列转为手动安排", IsOn = false };
-        var intro = new StackPanel { Spacing = 10 };
-        intro.Children.Add(include);
-        intro.Children.Add(new TextBlock
-        {
-            Text = "关闭时只导入任务定义与旧日历。导入前会备份当前配置，不改写旧版文件；已有新版规则时不会覆盖。",
-            FontSize = 12,
-            TextWrapping = TextWrapping.Wrap,
-        });
-        if (await DialogHelper.ShowAsync(Dialog("导入旧版任务与日历", intro, "预览")) != ContentDialogResult.Primary ||
-            !EditorCurrent()) return;
-        var preview = VM.Imports.Preview(ImportPolicy.EmptyOnly, include.IsOn, editor.Document.Revision);
-        var summary = new ScrollViewer
-        {
-            MaxHeight = Math.Max(120, Math.Min(420, XamlRoot.Size.Height - 260)),
-            Content = new TextBlock
-            {
-                Text = string.IsNullOrWhiteSpace(preview.Summary) ? "没有可导入的旧版数据。" : preview.Summary,
-                TextWrapping = TextWrapping.Wrap,
-            },
-        };
-        var confirm = Dialog("确认导入", summary, "备份并导入");
-        if (string.IsNullOrWhiteSpace(preview.Summary)) return;
-        var accepted = await DialogHelper.ShowAsync(confirm) == ContentDialogResult.Primary;
-        var result = preview.Confirm(accepted, EditorCurrent, () => { ReadCurrent(); return _ready; });
-        if (!IsLoaded || result == ImportResult.Cancelled) return;
-        if (result == ImportResult.Stale)
-            throw new InvalidOperationException("运行状态或配置已变化，请重新预览导入。");
-        if (result == ImportResult.RefreshFailed)
-        {
-            Inform("导入已保存，刷新失败", "请重新读取排期并核对日历调度，不要重复导入。", InfoBarSeverity.Warning);
-            return;
-        }
-        if (_ready) Inform("导入完成", "已备份原配置，旧版文件保持不变；可继续在原编排页编辑。", InfoBarSeverity.Success);
     }
 
     private bool HasPendingDraft =>

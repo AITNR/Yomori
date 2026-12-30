@@ -37,7 +37,7 @@ namespace Yomori.ViewModels;
 /// </summary>
 public enum ChannelRunAction { Start, Starting, Pause, Resume, Stopping }
 
-public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, ITaskToggleHost
+public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost
 {
     private const int MaxLogLines = 4000;
 
@@ -121,9 +121,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     /// <summary>P2 配置编辑协调器。App 在创建视图模型后组装，旧入口保留兼容转发。</summary>
     private ConfigSaveCoordinator? _configSaveCoordinator;
 
-    /// <summary>P2 任务开关协调器。只承接任务启用开关，其他编辑入口仍走旧兼容方法。</summary>
-    private ApplyTaskToggles? _taskToggleApplier;
-
     /// <summary>最近一次自动保存失败的信息：同一条只写一次日志，免得刷屏。</summary>
     private string _lastAutoSaveError = string.Empty;
 
@@ -132,7 +129,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     private string _currentTaskName = "-";
     private string _elapsedText = "00:00";
     private string _progressText = "0 / 0";
-    private TaskConfig? _selectedTask;
 
     private int _runTaskErrorCount;
 
@@ -209,22 +205,11 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
         Config = _configManager.LoadForStartup(initializationCompleted);
         RefreshControlLocks();
-        try
-        {
-            if (!ScriptTaskIdentity.Migrate(Config.Tasks, [], null,
-                () => { _configManager.Save(Config, Guid.NewGuid().ToString("N")); return true; }))
-                FailureLog.Write("mcp.task-identity-conflict", level: FailureLog.Level.Warning);
-        }
-        catch (Exception error)
-        {
-            FailureLog.Write("mcp.task-identity-migration", error, level: FailureLog.Level.Warning, localOnly: true);
-        }
         TaskLogModel.SetEnabled(Config.UseTaskLogModel, Config.UseTaskLogModelForErrors);
 
         // 开发者模式一改就要重排日志页（不然开关看着像没生效）
         Config.PropertyChanged += OnConfigPropertyChanged;
 
-        Tasks = new ObservableCollection<TaskConfig>(Config.Tasks);
 
         // 日志与统计集合必须在 StartListeners 之前就位：StartListeners 内部遇到端口或
         // agent.key 权限问题会立即同步调用 AppendLog，若集合尚未创建会直接抛 NullReferenceException
@@ -250,6 +235,14 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             _agentSessions.StartListeners(new[] { ChannelFromSettings() });
         }
 
+        if (_configManager.StartupQueueUpgrade is { } upgrade)
+        {
+            if (!upgrade.Complete)
+                Notifications.AddIfNew("旧队列尚未迁移", string.Join("\n", upgrade.Problems.Take(12)) +
+                    (upgrade.Backup == null ? "" : "\n原始备份：" + upgrade.Backup), AppNotificationKinds.Warning);
+            else if (upgrade.PriorAutostart)
+                Notifications.AddIfNew("旧自动执行设置已移除", "启动程序不会执行旧队列。需要定时请单独设置日历时段。", AppNotificationKinds.Info);
+        }
         InitializeCalendarClockState();
     }
 
@@ -257,17 +250,13 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     /// 由 <see cref="App"/> 组装本批应用层组件。保留惰性回退，避免旧的宿主或静态工具
     /// 在尚未完成组装时失去原有保存入口。
     /// </summary>
-    internal void AttachApplicationEditors(ConfigSaveCoordinator saveCoordinator, ApplyTaskToggles taskToggleApplier)
+    internal void AttachApplicationEditors(ConfigSaveCoordinator saveCoordinator)
     {
         _configSaveCoordinator = saveCoordinator ?? throw new ArgumentNullException(nameof(saveCoordinator));
-        _taskToggleApplier = taskToggleApplier ?? throw new ArgumentNullException(nameof(taskToggleApplier));
     }
 
     private ConfigSaveCoordinator ConfigSaveCoordinator =>
         _configSaveCoordinator ??= new ConfigSaveCoordinator(this);
-
-    private ApplyTaskToggles TaskToggleApplier =>
-        _taskToggleApplier ??= new ApplyTaskToggles(this, ConfigSaveCoordinator);
 
     // ---------------- 通知中心（铃铛） ----------------
 
@@ -735,40 +724,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
     public AppConfig Config { get; }
 
-    public ObservableCollection<TaskConfig> Tasks { get; }
-
-    public TaskConfig? SelectedTask
-    {
-        get => _selectedTask;
-        set
-        {
-            if (SetProperty(ref _selectedTask, value))
-            {
-                OnPropertyChanged(nameof(HasSelection));
-                OnPropertyChanged(nameof(HasNoSelection));
-                OnPropertyChanged(nameof(CanDeleteSelected));
-                OnPropertyChanged(nameof(CanMoveSelected));
-                OnPropertyChanged(nameof(CanChangeSelectedKind));
-            }
-        }
-    }
-
-    public bool HasSelection => SelectedTask is not null;
-
-    public bool HasNoSelection => SelectedTask is null;
-
-    /// <summary>
-    /// 选中的任务能不能删。收尾任务恒为 false —— 每通道恰好一条、由系统维护
-    /// （见 <c>llmdoc/tasks/edit.mdx</c>）。界面据此置灰，方法里再拒一次。
-    /// </summary>
-    public bool CanDeleteSelected => SelectedTask is not null && !TaskTypeResolver.IsFinish(SelectedTask);
-
-    /// <summary>选中任务能不能上移/下移：收尾恒在末位，不参与排序。</summary>
-    public bool CanMoveSelected => SelectedTask is not null && !TaskTypeResolver.IsFinish(SelectedTask);
-
-    /// <summary>选中任务能不能改类型：收尾任务不能改（它没有别的类型可选）。</summary>
-    public bool CanChangeSelectedKind => SelectedTask is not null && !TaskTypeResolver.IsFinish(SelectedTask);
-
     /// <summary>下拉选项源：Key 为配置值，Value 为中文显示名。</summary>
     public IReadOnlyList<KeyValuePair<string, string>> WaitModeItems => WaitModes.Items;
 
@@ -858,7 +813,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     {
         OnPropertyChanged(nameof(IsRunning));
         OnPropertyChanged(nameof(CanEdit));
-        OnPropertyChanged(nameof(CanAddTaskToScope));
+
         OnPropertyChanged(nameof(CanStart));
         OnPropertyChanged(nameof(CanPause));
         OnPropertyChanged(nameof(CanStop));
@@ -1021,7 +976,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
         RefreshStats();
         ReloadChannels(refreshReadiness: false);
-        SelectedTask = ScopeTasks.FirstOrDefault();
+
 
         // 自动保存从这里开始生效：此前的一切赋值都是程序自己的加载与规整，不该写盘。
         EnableAutoSave();
@@ -1059,15 +1014,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         _memorySampleTimer.Tick += (_, _) => LogMemorySample();
         _memorySampleTimer.Start();
 
-        if (Config.AutoStartTasks && TryScheduleLegacyAutoStart())
-        {
-            AppendLog("已启用程序启动后自动开始执行任务。");
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(1500);
-                Post(Start);
-            });
-        }
+
     }
 
     // ---------------- 通道账户密码策略 ----------------
@@ -1121,199 +1068,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             }
         });
     }
-
-    // ---------------- 任务编辑（在选中的执行通道内编排） ----------------
-
-    /// <summary>在当前执行通道下新建一个任务（默认「本地执行」，免得忘了选通道就悄悄跑远程）。</summary>
-    public void AddTaskToScope()
-    {
-        if (_selectedScope is { CanAddTask: true } scope)
-            AddDraft(scope, TaskKinds.Script, null, null, "，可随时在最后一行选择收尾动作。");
-    }
-
-    /// <summary>
-    /// P0-C1：按当前选中项的位置新建任务（脚本 / 等待）。
-    /// 有选中项 → 插到它下方（选中的是子任务时插到其父任务之后）；无选中 → 队列末尾。
-    /// </summary>
-    public TaskConfig? AddTaskRelativeToSelection(string kind, LaunchProject? project = null, bool append = false)
-    {
-        if (_selectedScope is not { CanAddTask: true } scope || !CanEdit) return null;
-        return AddDraft(scope, kind, project, append ? null : SelectedTask, "。");
-    }
-
-    private TaskConfig AddDraft(ChannelScope scope, string kind, LaunchProject? project, TaskConfig? anchor, string finishHint)
-    {
-        var task = TaskListEdits.InsertDraft(Tasks, Config.Rdp.Channels, scope.Id, kind, project, anchor, out var created);
-        if (created) AppendLog($"[任务] 已为「{scope.Name}」补上收尾任务（默认无操作）{finishHint}");
-        TaskScopePlanner.NormalizeOrdersByChannel(Tasks, Config.Rdp.Channels);
-        RefreshChannelScopes();
-        SelectedTask = task;
-        return task;
-    }
-
-    /// <summary>P0-C1：在选中父任务下追加一个子任务；无选中/收尾/执行中返回 null。</summary>
-    public SubtaskConfig? AddSubtaskToSelectedParent()
-    {
-        if (SelectedTask is not { IsFinishTask: false } parent || IsRunning)
-        {
-            return null;
-        }
-
-        var draft = parent.Subtasks.Select(step => step.Clone()).ToList();
-        var created = new SubtaskConfig
-        {
-            Name = $"子任务{draft.Count + 1}",
-            Kind = SubtaskConfig.ScriptKind,
-            ScriptPath = string.Empty,
-        };
-        draft.Add(created);
-
-        if (!TrySaveSubtasks(parent, draft))
-        {
-            return null;
-        }
-
-        return created;
-    }
-
-    /// <summary>P0-C1：撤销「新建任务」——把刚插入的那条移除。</summary>
-    public void RemoveTaskForUndo(TaskConfig task)
-    {
-        if (!Tasks.Remove(task))
-        {
-            return;
-        }
-
-        TaskScopePlanner.NormalizeOrdersByChannel(Tasks, Config.Rdp.Channels);
-        RefreshChannelScopes();
-        if (ReferenceEquals(SelectedTask, task))
-        {
-            SelectedTask = ScopeTasks.FirstOrDefault();
-        }
-    }
-
-    /// <summary>P0-C1：撤销删除任务时按原位置放回。</summary>
-    public void RestoreTask(TaskConfig task, int index)
-    {
-        if (Tasks.Contains(task))
-        {
-            return;
-        }
-
-        Tasks.Insert(Math.Clamp(index, 0, Tasks.Count), task);
-        TaskScopePlanner.NormalizeOrdersByChannel(Tasks, Config.Rdp.Channels);
-        RefreshChannelScopes();
-        SelectedTask = task;
-    }
-
-    /// <summary>P0-C1：撤销删除子任务时按原位置放回。</summary>
-    public bool RestoreSubtask(TaskConfig parent, SubtaskConfig subtask, int index)
-    {
-        if (parent.Subtasks.Any(step => string.Equals(step.Id, subtask.Id, StringComparison.Ordinal)))
-        {
-            return false;
-        }
-
-        var draft = parent.Subtasks.ToList();
-        draft.Insert(Math.Clamp(index, 0, draft.Count), subtask);
-        return TrySaveSubtasks(parent, draft);
-    }
-
-    /// <summary>
-    /// 改选中任务的类型。**收尾不在可选项里**（界面没有这个选项），这里再拒一次 ——
-    /// 界面没有入口不等于代码层面安全（导入、批量操作、将来的快捷键都可能绕过）。
-    /// </summary>
-    public void SetSelectedTaskKind(string kind)
-    {
-        var task = SelectedTask;
-        if (task is null)
-        {
-            return;
-        }
-
-        if (!TaskScopePlanner.SetTaskKind(Tasks, task, kind, Config.Rdp.Channels))
-        {
-            AppendLog($"[任务] 「{task.DisplayName}」的类型不能改成 {TaskKinds.Label(kind)}"
-                      + (TaskTypeResolver.IsFinish(task) ? "（收尾任务由系统固定维护）。" : "。"));
-            return;
-        }
-
-        SaveConfig();
-        RefreshScopeTasks();
-        RaiseTaskDerivedChanged();
-    }
-
-    /// <summary>改选中任务某条"按类型才有意义"的字段后，统一刷新界面派生文本。</summary>
-    public void RaiseTaskDerivedChanged()
-    {
-        OnPropertyChanged(nameof(SelectedTask));
-        OnPropertyChanged(nameof(CanDeleteSelected));
-        OnPropertyChanged(nameof(CanMoveSelected));
-        OnPropertyChanged(nameof(CanChangeSelectedKind));
-    }
-
-    public void DeleteSelectedTask()
-    {
-        if (SelectedTask is null)
-        {
-            return;
-        }
-
-        // 收尾任务不可删：每通道恰好一条，删了队列就没有收尾这一步。
-        // 按钮已经置灰，这里是第二道闸（界面状态从来不是闸门）。
-        if (TaskTypeResolver.IsFinish(SelectedTask))
-        {
-            AppendLog("[任务] 收尾任务固定存在，不可删除。");
-            return;
-        }
-
-        var scopeId = TaskScopePlanner.NormalizeId(SelectedTask.ChannelId);
-        var index = TaskScopePlanner.TasksForScope(Tasks, scopeId).IndexOf(SelectedTask);
-
-        Tasks.Remove(SelectedTask);
-        TaskScopePlanner.NormalizeOrdersByChannel(Tasks, Config.Rdp.Channels);
-
-        // 选中同通道里的下一个（没有就上一个）：跨通道选中会让表单看起来"跳到别处"
-        var remaining = TaskScopePlanner.TasksForScope(Tasks, scopeId);
-        SelectedTask = remaining.Count == 0
-            ? null
-            : remaining[Math.Min(Math.Max(index, 0), remaining.Count - 1)];
-
-        RefreshChannelScopes();
-    }
-
-    /// <summary>通道内上移 / 下移（delta = -1 / +1）—— 只与同通道内相邻的一项交换，别的通道不受影响。</summary>
-    public void MoveSelectedTaskInScope(int delta) => MoveTaskByOffset(delta);
-
-    /// <summary>拖动任务到当前通道的指定位置，复用任务移动和保存回拨逻辑。</summary>
-    public void MoveTaskInScopeTo(TaskConfig? task, int targetIndex) => MoveTaskToIndex(task, targetIndex);
-
-    /// <summary>
-    /// 把选中任务改派到另一条执行通道（含「本地执行」），落到目标通道末尾。
-    /// 改完自动切到目标通道 —— 否则任务会从当前列表里凭空消失，看着像被删了。
-    /// </summary>
-    public void MoveSelectedTaskToScope(string targetScopeId)
-    {
-        if (SelectedTask is { } task)
-        {
-            MoveTaskToScope(task, targetScopeId);
-        }
-    }
-
-    /// <summary>P0-C2：把指定任务改派到目标通道（跨通道拖拽用，不依赖当前选中项）。</summary>
-    public void MoveTaskToScope(TaskConfig task, string targetScopeId) =>
-        TryMoveTaskToScope(task, targetScopeId);
-
-    internal bool TryMoveTaskToScope(TaskConfig task, string targetScopeId, string? correlation = null,
-        bool restoreMissingScope = false) => MoveTaskAcrossScopes(task, targetScopeId, correlation);
-
-    /// <summary>
-    /// 有没有"真能跑起来"的脚本任务。
-    ///
-    /// <para>判据必须只看 <c>script</c> 类型：等待与收尾任务没有脚本路径，
-    /// 沿用"任意一条路径非空"会把只含等待/收尾的通道判成"没有可用配置"，直接不让开始执行。</para>
-    /// </summary>
-    public bool HasUsableTaskConfig() => TaskCompatibilityGuard.HasRunnableOrBlockedTask(Tasks);
 
     internal void LogCompatibilityRejection(string entryPoint, TaskCompatibilityIssue issue)
     {
@@ -1386,23 +1140,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         return null;
     }
 
-    internal bool TrySaveSubtasks(TaskConfig parent, List<SubtaskConfig> subtasks, string? correlation = null, bool fromMcp = false)
-    {
-        correlation ??= Guid.NewGuid().ToString("N")[..12];
-        var rejected = IsRunning ? "running" : parent.IsFinishTask ? "finish-task" :
-            !Tasks.Contains(parent) ? "missing-parent" : _applyingConfig ? "config-in-progress" : null;
-        if (rejected is not null)
-        {
-            FailureLog.Write("task-edit.subtasks-" + rejected, correlation: correlation,
-                observations: subtasks.Count, level: FailureLog.Level.Warning);
-            return false;
-        }
-        var previous = parent.Subtasks;
-        if (fromMcp)
-            return SaveMcpConfiguration(() => parent.Subtasks = subtasks, () => parent.Subtasks = previous, tasksChanged: true);
-        return TrySaveEdit("task-edit.subtasks", correlation, () => parent.Subtasks = subtasks, () => parent.Subtasks = previous);
-    }
-
     internal bool TrySaveEdit(string operation, string correlation, Action apply, Action rollback, bool syncStartup = true)
     {
         return ConfigSaveCoordinator.TrySaveEdit(operation, correlation, apply, rollback, syncStartup).Succeeded;
@@ -1424,22 +1161,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     void IConfigSaveHost.WriteFailure(string operation, Exception? error, string? correlation, bool warning) =>
         FailureLog.Write(operation, error, correlation, level: warning ? FailureLog.Level.Warning : FailureLog.Level.Error);
 
-    bool ITaskToggleHost.IsRunning => IsRunning;
 
-    bool ITaskToggleHost.IsApplyingConfig => _applyingConfig;
-
-    bool ITaskToggleHost.ContainsTask(TaskConfig task) => Tasks.Contains(task);
-
-    bool ITaskToggleHost.IsFinishTask(TaskConfig task) => task.IsFinishTask;
-
-    void ITaskToggleHost.WriteValidationFailure(string operation, string correlation, int observations) =>
-        FailureLog.Write(operation, correlation: correlation, observations: observations, level: FailureLog.Level.Warning);
-
-    void ITaskToggleHost.WriteRestoreFailure(Exception error, string correlation) =>
-        FailureLog.Write("task-edit.task-toggle-restore-item", error, correlation);
-
-    // 导入任务清单会替换对象实例，旧撤销记录不能再应用到新清单。
-    internal int TaskListRevision { get; private set; }
 
     /// <summary>每次配置成功写入 config.json 后触发（供任务页/通道页刷新「已保存」状态指示）。</summary>
     public event Action? ConfigSaved;
@@ -1456,11 +1178,10 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         _applyingConfig = true;
         try
         {
-            var stage = "config.prepare-task-orders";
-            bool ordersChanged;
+            var stage = "config.prepare-save";
             try
             {
-                ordersChanged = ConfigFileCommit.Write(Config, Tasks, _configManager, id,
+                ConfigFileCommit.Write(Config, _configManager, id,
                     syncStartup ? () => WindowsStartupService.Apply(Config.WindowsStartup, id) : null, out stage);
             }
             catch (Exception error)
@@ -1485,7 +1206,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             try
             {
                 if (announce) AppendLog("配置已保存。");
-                if (ordersChanged) RefreshScopeTasks();
             }
             catch (Exception error)
             {
@@ -1514,11 +1234,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
         _autoSaveEnabled = true;
 
-        Tasks.CollectionChanged += OnTasksCollectionChanged;
-        foreach (var task in Tasks)
-        {
-            HookTask(task);
-        }
 
         Config.PropertyChanged += OnConfigChangedForAutoSave;
         HookRdpForAutoSave();
@@ -1592,51 +1307,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         catch (Exception error) { FailureLog.Write("config.stop-autosave-timer", error, _autoSaver.Correlation); }
     }
 
-    private void OnTasksCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
-    {
-        if (e.OldItems is not null)
-        {
-            foreach (var item in e.OldItems)
-            {
-                UnhookTask(item as TaskConfig);
-            }
-        }
-
-        if (e.NewItems is not null)
-        {
-            foreach (var item in e.NewItems)
-            {
-                HookTask(item as TaskConfig);
-            }
-        }
-
-        // Reset（导入配置时的 Clear）没有 OldItems，也无从摘订阅：旧对象随集合一起放掉即可，
-        // 紧接着的 Add 会各自挂上（HookTask 自身幂等）。
-        ScheduleAutoSave();
-    }
-
-    /// <summary>挂任务字段变更。先 <c>-=</c> 再 <c>+=</c>，重复挂载也只会有一份订阅。</summary>
-    private void HookTask(TaskConfig? task)
-    {
-        if (task is null)
-        {
-            return;
-        }
-
-        task.PropertyChanged -= OnTaskChangedForAutoSave;
-        task.PropertyChanged += OnTaskChangedForAutoSave;
-    }
-
-    private void UnhookTask(TaskConfig? task)
-    {
-        if (task is null)
-        {
-            return;
-        }
-
-        task.PropertyChanged -= OnTaskChangedForAutoSave;
-    }
-
     /// <summary>
     /// 挂通道相关变更：<c>RdpConfig</c> 自身的字段（设置页的全局 RDP 选项）与每条通道的字段。
     /// 通道列表本身是 <c>List</c>，增删不产生通知 —— 那些位置已显式落盘。
@@ -1673,28 +1343,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
         channel.PropertyChanged -= OnNestedConfigChangedForAutoSave;
         channel.PropertyChanged += OnNestedConfigChangedForAutoSave;
-    }
-
-    private void OnTaskChangedForAutoSave(object? sender, PropertyChangedEventArgs e)
-    {
-        // 排除纯界面瞬态字段（选中高亮 / 运行徽章 / 子任务折叠 / 通道显示名），避免切行或切页空转写盘
-        switch (e.PropertyName)
-        {
-            case nameof(TaskConfig.IsSelected):
-            case nameof(TaskConfig.IsCurrent):
-            case nameof(TaskConfig.IsSubtaskExpanded):
-            case nameof(TaskConfig.StatusTone):
-            case nameof(TaskConfig.BadgeText):
-            case nameof(TaskConfig.TogglePending):
-            case nameof(TaskConfig.ChannelDisplay):
-            case nameof(TaskConfig.ScopeOrder):
-            case nameof(TaskConfig.ScopeOrderText):
-            case nameof(TaskConfig.CanConfigurePreviewStall):
-            case nameof(TaskConfig.AccessibleName):
-                return;
-        }
-
-        ScheduleAutoSave();
     }
 
     private void OnNestedConfigChangedForAutoSave(object? sender, PropertyChangedEventArgs e)
@@ -1959,12 +1607,12 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     {
         options.Normalize();
 
-        var export = new AppConfig(options.IncludeTasks ? new List<TaskConfig>(Tasks) : new List<TaskConfig>())
+        var export = new AppConfig()
         {
             ExportOptions = new ExportOptions
             {
                 IncludeAppSettings = options.IncludeAppSettings,
-                IncludeTasks = options.IncludeTasks,
+
                 IncludeRemoteAccounts = options.IncludeRemoteAccounts,
                 IncludePasswords = options.IncludePasswords,
             },
@@ -1978,7 +1626,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             export.ShutdownAfterDone = Config.ShutdownAfterDone;
             export.ShutdownDelaySeconds = Config.ShutdownDelaySeconds;
             export.AutoExitAfterDone = Config.AutoExitAfterDone;
-            export.AutoStartTasks = Config.AutoStartTasks;
             export.EnableTimeoutScreenshot = Config.EnableTimeoutScreenshot;
             export.EnableLogErrorScreenshot = Config.EnableLogErrorScreenshot;
             export.DeveloperMode = Config.DeveloperMode;
@@ -2101,46 +1748,14 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             imported.Sanitize();
             stage = "config.import-apply";
 
-            // ⚠️ 顺序要紧：先解掉旧选中态，再动集合。
-            //
-            // 之前是「Tasks.Clear() → 填新任务 → RefreshChannelScopes() → 赋 SelectedTask」，
-            // 于是 SelectedTask 在中途一直指着**已被 Clear 掉的旧 TaskConfig**（孤儿引用）。
-            // 同一个对象还被 FormHost.DataContext 绑着两向 TextBox
-            //（ProcessKeywordsText 的 setter 还会连带 OnPropertyChanged(ProcessKeywords)），
-            // 一次赋值触发两轮回写，把这串放大。
-            //
-            // ⚠️⚠️ 但更要紧的是**线程**——2026-10-04 真正的根因，抛 0x8001010E：
-            // 上面 `await DialogHelper.PickOpenFileAsync(...)` 用的是 Windows App SDK 1.8 的
-            // FileOpenPicker，它返回的 awaitable **不捕获 SynchronizationContext**，
-            // await 之后这段代码**不一定还在 UI 线程上**。而主页有
-            // `x:Bind VM.Tasks.Count`，x:Bind 生成的 setter 就是 `TextBlock.set_Text`，
-            // WinRT 对象只能在它所属的 UI 线程上碰。于是
-            // `Tasks.Clear()` → `ClearItems()` → 触发 `Update_VM_Tasks_Count`
-            // → `TextBlock.set_Text` → COMException 0x8001010E (RPC_E_WRONG_THREAD)。
-            // 现场栈（startup_error.log，2026-10-04 21:15:18）：
-            //   ImportConfigAsync → Tasks.Clear() → ClearItems()
-            //   → HomePage.g.cs Update_VM_Tasks_Count → TextBlock.set_Text
-            // 所以下面**凡是会动集合 / 触发绑定刷新的操作一律包进 RunOnUiThreadAsync**，
-            // 不靠"我这里看起来是 UI 线程"的运气。
             await RunOnUiThreadAsync(() =>
             {
-                // 先解掉旧选中态（旧引用当场断开），再换集合，最后按新集合重建选中态。
-                SelectedTask = null;
-                _selectedScope = null;
-
-                // 任务清单。导出时没勾「任务设置」的话这份就是空的，
-                // 那就**别把现有任务清掉** —— 空文件不该等价于"清空一切"。
-                if (HasImportedTasks(imported))
-                {
-                    TaskListRevision++;
-                    Tasks.Clear();
-                    foreach (var task in imported.Tasks)
-                    {
-                        // Imported copies must not inherit an existing local settings grant.
-                        if (task.IsScriptTask) task.McpTaskId = Guid.NewGuid().ToString("N");
-                        Tasks.Add(task);
-                    }
-                }
+                if (IsRunning || StartPending || ScriptTransferGate.BlocksStart)
+                    throw new InvalidOperationException("当前有任务启动、运行或传输，未导入。");
+                var migrated = LegacyQueueRetirement.ImportSelected(path, _configManager.ConfigPath, CalendarPlans,
+                    CaptureImportScopes().ToArray(), DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local));
+                if (!migrated.Complete) throw new InvalidDataException(string.Join("\n", migrated.Problems));
+                if (migrated.Backup != null) RefreshCalendarClock();
 
                 // 远程用户设置：导出时勾了才带，才导入。
                 // 开机自启动永远不导入（分享文件里也永远是关的，兜个底）。
@@ -2152,7 +1767,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
                 TaskScopePlanner.NormalizeOrdersByChannel(Tasks, Config.Rdp.Channels);
                 RefreshChannelScopes();
                 ReloadChannels(refreshReadiness: false);
-                SelectedTask = ScopeTasks.FirstOrDefault();
+
             });
 
             // 密码写进 Windows 凭据管理器，不进 config.json —— 这步**不能**放进上面的
@@ -2185,16 +1800,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             await DialogHelper.ShowMessageAsync("导入失败", $"导入配置失败：{ex.Message}");
         }
     }
-
-    /// <summary>
-    /// 导入文件里是否真的带了任务。
-    ///
-    /// 老版本导出、以及导出时没勾「任务设置」的文件，<c>tasks</c> 会是空数组。
-    /// 那时**不能**把它当成"清空现有任务" —— 现在的做法是保持原样，
-    /// 否则一次只想导入远程设置的操作会把任务清空。
-    /// </summary>
-    private static bool HasImportedTasks(AppConfig imported) =>
-        imported.Tasks is { Count: > 0 };
 
     /// <summary>
     /// 把导入文件里的远程用户设置搬进 <see cref="Config"/>。
@@ -2337,9 +1942,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         }
 
         var parts = new List<string>();
-        parts.Add(HasImportedTasks(imported)
-            ? $"任务配置（{imported.Tasks.Count} 条）"
-            : "未包含任务（本机任务保持不变）");
+        parts.Add("历史任务（若有）已按新版编排独立核对；不替换已存在的时段");
 
         if (options.IncludeRemoteAccounts)
         {
@@ -2409,35 +2012,12 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     /// </summary>
     public void Start()
     {
-        var route = RunLifecycle.Route(CalendarModeActive, CalendarStoreUnavailable);
-        if (route == StartRoute.Calendar)
+        if (CalendarStoreUnavailable)
         {
-            RequestCalendarStart();
+            _ = DialogHelper.ShowMessageAsync("无法启动", "编排文件无法读取。请修复或从备份恢复；未派发任何任务。");
             return;
         }
-
-        if (route == StartRoute.Unavailable)
-        {
-            _ = DialogHelper.ShowMessageAsync("提示",
-                "日历计划文件无法读取，已暂停自动执行。请修复后在「编排」重新保存日历计划；如确需运行旧版队列，请到「旧版任务」手动启动。");
-            return;
-        }
-
-        StartLegacyTasks();
-    }
-
-    /// <summary>
-    /// 明确从旧版页面手动启动原有任务队列。日历模式开启时仍保留此入口，
-    /// 与日历定时共用现有运行互斥和停止流程。
-    /// </summary>
-    public void StartLegacyTasks()
-    {
-        RunLifecycle.StartLegacy(() => IsRunning || StartPending || ScriptTransferGate.BlocksStart,
-            () => SaveConfig(),
-            () => RdpChannelPlanner.Plan(Tasks, Config.Rdp.Channels, RdpSettings.Enabled,
-                localEnabled: Config.LocalExecutionEnabled),
-            () => HasUsableTaskConfig(), plan => _ = Runs.StartCheckedAsync(plan),
-            message => _ = DialogHelper.ShowMessageAsync("提示", message));
+        RequestCalendarStart();
     }
 
     public (ChannelRunAction Action, bool CanAct, bool ShowStop, bool CanStop) GetChannelRunControls(string id)
@@ -2465,45 +2045,22 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
     public async Task StartScopeAsync(string id)
     {
-        if (StartPending || ScriptTransferGate.BlocksStart) return;
-        if (ActiveRunForScope(id) is not null || (IsRunning && _runAbortRequested)) return;
-        if (id.Length != 0 && !RdpSettings.Enabled) return;
-
-        var originalBatch = _runBatch;
-        SaveConfig();
-        if (!ReferenceEquals(originalBatch, _runBatch) || StartPending || ScriptTransferGate.BlocksStart ||
-            ActiveRunForScope(id) is not null || (IsRunning && _runAbortRequested) ||
-            (id.Length != 0 && !RdpSettings.Enabled)) return;
-        var tasks = Tasks.Where(task => string.Equals(TaskScopePlanner.NormalizeId(task.ChannelId), id,
-            StringComparison.OrdinalIgnoreCase));
-        if (id.Length == 0 && !RdpSettings.Enabled) tasks = Tasks;
-        var plan = RdpChannelPlanner.Plan(tasks, Config.Rdp.Channels, RdpSettings.Enabled,
-            localEnabled: Config.LocalExecutionEnabled);
-        foreach (var skipped in plan.Skipped) AppendLog("⚠ " + skipped.Describe());
-        var remote = plan.ToLaunch.FirstOrDefault();
-        var runTasks = remote?.Tasks ?? plan.LocalTasks;
-        if (runTasks.Count == 0)
+        if (StartPending || ScriptTransferGate.BlocksStart || (IsRunning && _runAbortRequested) ||
+            ActiveRunForScope(id) is not null || CalendarStoreUnavailable || App.MainWindow?.CalendarRequestClean == false) return;
+        // Never widen a single-channel request. Both preview and dispatch use the same channel ID.
+        var day = DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local);
+        var doc = CalendarPlans.Read();
+        var target = CalendarHeaderTarget.Choose(doc, day, null, slot =>
         {
-            await DialogHelper.ShowMessageAsync("提示", "此通道没有可执行的任务。");
-            return;
-        }
-        if (remote is not null && TaskCompatibilityGuard.FirstEnabledIssue(runTasks) is { } blocked)
-        {
-            LogCompatibilityRejection("channel-scope", blocked);
-            await DialogHelper.ShowMessageAsync("任务无法执行", blocked.Reason);
-            return;
-        }
-        if (remote is not null)
-        {
-            if (!Runs.CanAdmitRemote(remote.Channel))
-            {
-                await DialogHelper.ShowMessageAsync("无法开始", "已达到并发上限，或该目标代理正在执行其他通道的任务。");
-                return;
-            }
-            if (!ValidateChannel(remote.Channel, runTasks)) return;
-        }
-
-        await Runs.StartScopeAsync(originalBatch, id, plan, appendOnly: false);
+            var preview = _calendar.PreviewCalendarSlotStart(doc, slot, day, ChannelLaunchPolicy.CalendarConnect, id);
+            return (preview.CandidateChannels, preview.Message);
+        });
+        if (target.Slot is null) { await DialogHelper.ShowMessageAsync("通道安排", target.Message); return; }
+        var message = await _calendar.StartCalendarSlotAsync(day, target.Slot.Id, doc.Revision,
+            channelId: id, policy: ChannelLaunchPolicy.CalendarConnect,
+            stillCurrent: () => !CalendarStoreUnavailable && !ScriptTransferGate.BlocksStart && App.MainWindow?.CalendarRequestClean != false &&
+                DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local) == day && ActiveRunForScope(id) is null);
+        AppendLog("[通道安排] " + message);
     }
 
     public void ToggleScopePause(string id)
@@ -2715,6 +2272,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
         _runTask = runner.RunAsync();
         session.MarkLocalRunnerStarted();
+        DispatchedScriptSources.Remember(ExternalLogStore.LocalChannelTag, false, snapshots, Config.TelemetryUploadEnabled);
         _ = ObserveLocalRunnerAsync(_runTask, runner, session, batchId);
     }
 
@@ -3418,7 +2976,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
     private RelayCommand? _deployAgentCommand;
     private RelayCommand? _removeAgentCommand;
-    private AsyncRelayCommand? _connectAndRunCommand;
     private RelayCommand? _disconnectSessionCommand;
     private RelayCommand? _logoffSessionCommand;
     private RelayCommand? _refreshRdpCommand;
@@ -3457,67 +3014,26 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     /// </summary>
     public ObservableCollection<ChannelScope> ChannelScopes { get; } = new();
 
-    private ChannelScope? _selectedScope;
-
-    /// <summary>当前正在编排的通道。</summary>
-    public ChannelScope? SelectedScope
-    {
-        get => _selectedScope;
-        set
-        {
-            if (SetProperty(ref _selectedScope, value))
-            {
-                OnPropertyChanged(nameof(HasScopeSelection));
-                OnPropertyChanged(nameof(ScopeOwnerText));
-                OnPropertyChanged(nameof(CanAddTaskToScope));
-                RefreshScopeTasks();
-                if (SelectedTask is null || !ScopeTasks.Contains(SelectedTask))
-                {
-                    SelectedTask = ScopeTasks.FirstOrDefault();
-                }
-            }
-        }
-    }
-
-    public bool HasScopeSelection => SelectedScope is not null;
-
-    /// <summary>详情卡顶部那行"所属：X"。x:Bind 走不了 null 属性链，所以在 VM 里算好。</summary>
-    public string ScopeOwnerText => SelectedScope is null ? "－" : SelectedScope.Name;
-
-    public bool CanAddTaskToScope => CanEdit && SelectedScope is { CanAddTask: true };
-
-    /// <summary>
-    /// 当前通道的任务 —— 是 <see cref="Tasks"/> 的**派生视图**。
-    /// 写操作一律走 <see cref="TaskScopePlanner"/>，改完调 <see cref="RefreshScopeTasks"/> 重算。
-    /// </summary>
-    public ObservableCollection<TaskConfig> ScopeTasks { get; } = new();
-
     /// <summary>通道增删改 / 任务增删 / 导入配置之后都要调一次。</summary>
     public void RefreshChannelScopes()
     {
-        RefreshTaskChannelDisplay();
-
-        var keepId = _selectedScope?.Id;
-
-        ChannelScopes.Clear();
-        foreach (var scope in TaskScopePlanner.BuildScopes(
-                     Tasks, Config.Rdp.Channels, RdpSettings.Enabled, Config.LocalExecutionEnabled))
+        // Header channel selectors show today's effective V2 steps, not a writable task cache.
+        var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        try
         {
+            foreach (var queue in CalendarPlans.Read().Resolve(DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local)).SelectMany(s => s.Queues))
+                counts[queue.ChannelId] = counts.GetValueOrDefault(queue.ChannelId) + queue.Entries.Count(e => !string.IsNullOrWhiteSpace(e.TaskId));
+        }
+        catch (Exception error) { FailureLog.Write("calendar.scope-count", error); }
+        ChannelScopes.Clear();
+        foreach (var scope in TaskScopePlanner.BuildScopes(Array.Empty<TaskConfig>(), Config.Rdp.Channels, RdpSettings.Enabled, Config.LocalExecutionEnabled))
+        {
+            scope.TaskCount = counts.GetValueOrDefault(scope.Id);
             ChannelScopes.Add(scope);
         }
-
-        // 选中项按 id 复原：集合被整体重建后旧引用已失效，直接赋旧引用会选不上
-        _selectedScope = ChannelScopes.FirstOrDefault(s => string.Equals(s.Id, keepId, StringComparison.Ordinal))
-                         ?? ChannelScopes.FirstOrDefault();
-
-        OnPropertyChanged(nameof(SelectedScope));
-        OnPropertyChanged(nameof(HasScopeSelection));
-        OnPropertyChanged(nameof(ScopeOwnerText));
-        OnPropertyChanged(nameof(CanAddTaskToScope));
-        RefreshScopeTasks();
+        OnPropertyChanged(nameof(ChannelScopes));
     }
 
-    /// <summary>防止「改 <c>scope.Enabled</c> → 触发 Toggled → 又回到这里」的自激。</summary>
     private bool _syncingScopeToggle;
 
     /// <summary>
@@ -3626,51 +3142,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             ? "[本地执行] 已启用：本机任务会在下一次「开始执行」时一起跑。"
             : "[本地执行] 已停用：本机任务下一次「开始执行」时不会下发；任务本身保留，随时可以再打开。");
         return true;
-    }
-
-    /// <summary>按当前通道重算任务视图 + 通道内序号，并刷新各通道的任务数。</summary>
-    public void RefreshScopeTasks()
-    {
-        ScopeTasks.Clear();
-
-        var scope = _selectedScope;
-        if (scope is not null)
-        {
-            var list = TaskScopePlanner.TasksForScope(Tasks, scope.Id);
-            TaskScopePlanner.RenumberScope(list);
-            foreach (var task in list)
-            {
-                ScopeTasks.Add(task);
-            }
-        }
-
-        foreach (var item in ChannelScopes)
-        {
-            item.TaskCount = TaskScopePlanner.CountForScope(Tasks, item.Id);
-        }
-
-        OnPropertyChanged(nameof(ScopeTasks));
-    }
-
-    /// <summary>
-    /// 反查 <see cref="TaskConfig.ChannelDisplay"/>：任务只存 channel_id，
-    /// 给人看的名字得从通道配置里查（含"指向已删除通道"的情形）。
-    /// </summary>
-    private void RefreshTaskChannelDisplay()
-    {
-        var byId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var channel in Config.Rdp.Channels)
-        {
-            byId[channel.Id] = channel.DisplayName;
-        }
-
-        foreach (var task in Tasks)
-        {
-            var id = TaskScopePlanner.NormalizeId(task.ChannelId);
-            task.ChannelDisplay = id.Length == 0
-                ? "本地执行"
-                : byId.TryGetValue(id, out var name) ? name : $"未知通道（{id}）";
-        }
     }
 
     private void RaiseSessionsChanged()
@@ -4065,67 +3536,21 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             return;
         }
 
-        var plan = ChannelRemovalPlan.Prepare(channel, Tasks, Config.Rdp.Channels, TaskListRevision);
-        if (plan is null)
+        if (ChannelRemovalBusy)
         {
-            await DialogHelper.ShowMessageAsync("提示", "通道已变化，请重新选择后再删除。");
+            await DialogHelper.ShowMessageAsync("未删除通道", "正在连接、编辑或恢复，请保存当前草稿后再试。");
             return;
         }
-
-        var affectedCount = plan.Prompt.TaskNames.Count;
-        var reassignTo = affectedCount == 0 ? TaskScopePlanner.LocalScopeId : await PromptReassignAsync(plan.Prompt);
+        ChannelRemovalPlan? plan;
+        try { plan = PrepareChannelRemoval(channel); }
+        catch (Exception ex) { FailureLog.Write("channel.remove.read", ex); await DialogHelper.ShowMessageAsync("未删除通道","无法读取完整编排，未改动任何引用。"); return; }
+        if (plan is null) return;
+        var target = await PromptReassignAsync(plan.Prompt);
+        if (target is null) return;
         if (!_dispatcher.HasThreadAccess) throw new InvalidOperationException("删除通道必须在配置线程完成。");
-        if (reassignTo is null) return;
-        var id = channel.Id;
-        var release = CaptureRemovedChannelResources(id);
-        var selection = (SelectedChannel, SelectedScope, SelectedTask);
-        var retry = _autoSaveScheduled;
-        ChannelRemovalResult result;
-        try
-        {
-            _savingChannelRemoval = true;
-            result = plan.Commit(reassignTo, Tasks, Config.Rdp.Channels, TaskListRevision,
-                IsRunning || IsRdpBusy || _applyingConfig, ConfigSaveCoordinator, () =>
-                {
-                    SelectedChannel = selection.SelectedChannel;
-                    SelectedScope = selection.SelectedScope;
-                    SelectedTask = selection.SelectedTask;
-                });
-        }
-        finally { _savingChannelRemoval = false; }
-        if (result == ChannelRemovalResult.Cancelled) return;
-        if (result != ChannelRemovalResult.Applied)
-        {
-            if (retry && !_autoSaveScheduled && _autoSaver.HasPending) RestartAutoSaveTimer();
-            await DialogHelper.ShowMessageAsync("未删除通道", result switch
-            {
-                ChannelRemovalResult.SaveFailed => "无法保存配置，已保留通道和原任务。",
-                ChannelRemovalResult.RestoreFailed => "保存失败，恢复时出现异常，请检查任务列表和日志。",
-                _ => "通道、任务或运行状态已变化，请重新确认后再删除。",
-            });
-            return;
-        }
-
-        channel.PropertyChanged -= OnNestedConfigChangedForAutoSave;
-        var released = release();
-        try { ReloadChannels(); }
-        catch (Exception error)
-        {
-            FailureLog.Write("channel.remove.refresh", error, id);
-            released = false;
-        }
-        if (!released)
-        {
-            await DialogHelper.ShowMessageAsync("已删除通道", "配置已保存，但画面清理或列表刷新失败。请查看日志，无需重复删除。");
-            return;
-        }
-
-        var tail = affectedCount == 0
-            ? string.Empty
-            : string.Equals(reassignTo, TaskScopePlanner.KeepOrphan, StringComparison.Ordinal)
-                ? $"，{affectedCount} 个任务仍指向它（会显示为「未知通道」，本轮不执行）"
-                : $"，{affectedCount} 个任务已改派到「{DescribeScope(reassignTo!)}」";
-        AppendLog($"[会话通道] 已删除通道「{channel.DisplayName}」{tail}。");
+        if (!CommitChannelRemoval(channel, plan, target, out var detail))
+            await DialogHelper.ShowMessageAsync("未删除或待恢复", detail);
+        else AppendLog($"[会话通道] 已删除通道「{channel.DisplayName}」。{detail}");
     }
 
     /// <summary>把 scope id 说成人话（日志用）。</summary>
@@ -4149,8 +3574,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         var root = App.MainWindow?.Content.XamlRoot;
         if (root is null) return null;
 
-        var names = string.Join("、", prompt.TaskNames.Take(5));
-        if (prompt.TaskNames.Count > 5) names += $" 等 {prompt.TaskNames.Count} 个";
+        var names = string.Join(Environment.NewLine, prompt.References);
 
         var box = new ComboBox
         {
@@ -4164,12 +3588,13 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         var panel = new StackPanel { Spacing = 8 };
         panel.Children.Add(new TextBlock
         {
-            Text = $"通道「{prompt.ChannelName}」下有 {prompt.TaskNames.Count} 个任务：{names}",
+            Text = $"「{prompt.ChannelName}」今日启用 {prompt.EnabledToday} 个脚本；全部规则及绑定共 {prompt.References.Count} 处引用。",
             TextWrapping = TextWrapping.Wrap,
         });
+        if (names.Length != 0) panel.Children.Add(new ScrollViewer { MaxHeight = 200, Content = new TextBlock { Text = names, TextWrapping = TextWrapping.Wrap } });
         panel.Children.Add(new TextBlock
         {
-            Text = "删掉通道后，这些任务交给谁？",
+            Text = "默认保留未绑定引用。明确选择改派后，原账户的环境覆盖不会复制到新账户，请重新核对。",
             TextWrapping = TextWrapping.Wrap,
             Opacity = 0.7,
         });
@@ -4179,9 +3604,9 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         {
             Title = "删除通道",
             Content = panel,
-            PrimaryButtonText = "确定",
+            PrimaryButtonText = "删除通道",
             CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Primary,
+            DefaultButton = ContentDialogButton.Close,
             XamlRoot = root,
         };
 
@@ -6883,16 +6308,14 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         }
 
         var key = session.ChannelId;
-        if (!HasSurface(key))
-        {
+        if (!_embeds.TryGetValue(key, out var issuedSurface) || issuedSurface.Client is not { } issuedClient)
             return;
-        }
-
-        var endReason = mode == SessionFinishModes.Logoff ? "会话已注销" : "会话已断开";
+        var endReason = mode == SessionFinishModes.Logoff ? "按注销计划释放本端画面" : "按断开计划释放本端画面";
 
         Post(() =>
         {
-            if (!_embeds.TryGetValue(key, out var conn) || conn.Client is null)
+            if (!_embeds.TryGetValue(key, out var conn) || !ReferenceEquals(conn, issuedSurface) ||
+                !ReferenceEquals(conn.Client, issuedClient))
             {
                 return;
             }
@@ -7274,9 +6697,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
     public ICommand RemoveAgentCommand => _removeAgentCommand ??= new RelayCommand(RemoveRdpAgent);
 
-    public ICommand ConnectAndRunCommand =>
-        _connectAndRunCommand ??= new AsyncRelayCommand(ConnectAndRunAsync, () => !IsRunning && !IsRdpBusy);
-
     public ICommand DisconnectSessionCommand =>
         _disconnectSessionCommand ??= new RelayCommand(DisconnectTargetSession);
 
@@ -7288,7 +6708,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
     private void NotifyRdpCommands()
     {
-        _connectAndRunCommand?.RaiseCanExecuteChanged();
+
         _deployAgentCommand?.RaiseCanExecuteChanged();
         _removeAgentCommand?.RaiseCanExecuteChanged();
         _disconnectSessionCommand?.RaiseCanExecuteChanged();
@@ -7731,50 +7151,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             FailureLog.Write("rdp-session.confirm-logoff", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             AppendLog($"注销确认对话框失败：{ex.Message}");
         }
-    }
-
-    // ---------------- 主流程：连接并执行 ----------------
-
-    /// <summary>
-    /// 「连接并执行」单通道入口（远程页的按钮走这里）：用设置页那组 target_host / target_user /
-    /// bridge_path 合成一个临时通道，再走与多通道**完全相同**的路径 ——
-    /// 免得单通道与多通道各有一套实现，日后改一处漏一处。
-    /// </summary>
-    public async Task ConnectAndRunAsync()
-    {
-        var channel = ChannelFromSettings();
-        var plan = RdpChannelPlanner.Plan(Tasks, null, rdpEnabled: false);
-        foreach (var skipped in plan.Skipped)
-        {
-            AppendLog($"[任务] {skipped.Describe()}");
-        }
-        var tasks = plan.LocalTasks;
-
-        if (TaskCompatibilityGuard.FirstEnabledIssue(tasks) is { } blocked)
-        {
-            LogCompatibilityRejection("connect-and-run", blocked);
-            await DialogHelper.ShowMessageAsync("任务无法执行", blocked.Reason);
-            return;
-        }
-        using var sharing = BeforeChannelWork([channel]);
-        if (sharing.Blocked) { await DialogHelper.ShowMessageAsync("无法开始", CodexObservationGuard.BusyReason); return; }
-        var stopGeneration = Runs.StopGeneration;
-        if (!ValidateChannel(channel, tasks) || !await EnsureChannelAgentsAsync(new[] { channel })) return;
-
-        Task run = Task.CompletedTask;
-        await RunOnUiThreadAsync(() =>
-        {
-            if (IsRunning || IsRdpBusy || stopGeneration != Runs.StopGeneration || sharing.Token.IsCancellationRequested ||
-                !sharing.Allows(channel.Id) || GetAgentTarget(channel) != GetAgentTarget(ChannelFromSettings())) return;
-
-            Runs.StartSettingsChannel(channel, tasks.Count, session =>
-            {
-                if (RunCompletionStep("dispatch.start-polling", _runBatch.Id, StartRdpPolling))
-                    run = RunChannelAsync(session, tasks);
-                else FinishScopeStartup(session, "无法启动通道状态轮询", _runBatch.Id, commandId: null);
-            });
-        });
-        await run;
     }
 
     /// <summary>
@@ -8487,7 +7863,11 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
                     }
                 }
                 catch (Exception error) { FailureLog.Write("dispatch.reset-gateway-status", error, commandId); }
-                session.Begin(command.Id, tasks.Count, DateTimeOffset.Now, command.EnableModelLogErrorScreenshot);
+                session.Begin(command.Id, tasks.Count, DateTimeOffset.Now, command.EnableModelLogErrorScreenshot,
+                    batch.Id, TaskTypeResolver.ResolveSessionFinish(command.Tasks.Where(TaskCompatibilityGuard.IsEffectivelyEnabled)));
+                if (acceptance.Result == CommandAcceptance.Accepted && session.Channel is { } assigned)
+                    DispatchedScriptSources.Remember(ExternalLogStore.SanitizeTag(RdpChannelPaths.Slug(assigned.User)), true,
+                        command.Tasks, Config.TelemetryUploadEnabled);
                 TrackStallPreview(session, command.Id, stallTasks, stallGeneration);
                 trackingCommand = true;
                 deferredStop = Runs.ApplyDeferredStop(batch, session);
@@ -9049,14 +8429,23 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             failureStage: completion == DispatchExecutionResult.Failed ? "agent-reported-abnormal" : null,
             commandId: commandId);
         var result = BuildSessionCompletion(session, tick, completion == DispatchExecutionResult.Stopped, correlation);
+        var receipt = tick.Status;
+        var snapshot = session.FinishSnapshot;
+        // A planned action is not a receipt that logoff/disconnect actually succeeded.
+        var finishMode = snapshot is not null && !session.PreserveStallSession && !result.Stopped && !result.Abnormal
+            && string.Equals(snapshot.BatchId, _runBatch.Id, StringComparison.Ordinal)
+            && string.Equals(snapshot.ChannelId, session.ChannelId, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(snapshot.CommandId, commandId, StringComparison.Ordinal)
+            && receipt?.Phase == "done" && string.Equals(receipt.CommandId, commandId, StringComparison.Ordinal)
+                ? snapshot.Mode : SessionFinishModes.Keep;
         FinishRunPart(session, result, correlation, () =>
         {
             session.UpdateLocal(phase: result.Stopped ? "stopped" : result.Abnormal ? "error" : "done", statusText: result.Summary);
-            PublishSessionCompletion(session, result.Summary, correlation);
+            PublishSessionCompletion(session, result.Summary, correlation, finishMode);
         });
     }
 
-    private void PublishSessionCompletion(RdpChannelSession session, string summary, string commandId)
+    private void PublishSessionCompletion(RdpChannelSession session, string summary, string commandId, string finishMode)
     {
         RunCompletionStep("dispatch.channel-completion-notification", commandId, () =>
         {
@@ -9067,12 +8456,8 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             }
         });
 
-        var finishMode = SessionFinishModes.Keep;
-        if (!session.PreserveStallSession)
-            RunCompletionStep("dispatch.resolve-session-finish", commandId, () => finishMode = TaskTypeResolver.ResolveSessionFinish(
-                TaskScopePlanner.TasksForScope(Tasks, session.ChannelId).Where(TaskCompatibilityGuard.IsEffectivelyEnabled)));
         RunCompletionStep("dispatch.log-channel-completion", commandId, () =>
-            AppendChannelLog(session, $"远程执行结束：{summary}（会话处理方式：{SessionFinishModes.Label(finishMode)}）。"));
+            AppendChannelLog(session, $"远程执行结束：{summary}（本次收尾计划：{SessionFinishModes.Label(finishMode)}；不代表目标会话处置回执）。"));
         RunCompletionStep("dispatch.release-finished-surface", commandId, () => ScheduleSurfaceReleaseAfterFinish(session, finishMode, commandId));
     }
 

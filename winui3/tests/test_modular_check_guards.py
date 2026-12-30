@@ -218,9 +218,9 @@ class OfflineGuardTests(unittest.TestCase):
         with self.subTest(change="drop-generation-check"):
             self.calendar_check(
                 "dispatch", "test_stale_generation_cancels_preflight_and_releases_the_start_gate",
-                "        generation == _scheduler.Generation &&\n"
+                "        !effects.ConfigurationTransitionPending && generation == _scheduler.Generation &&\n"
                 "        !cancellationToken.IsCancellationRequested &&",
-                "        !cancellationToken.IsCancellationRequested &&")
+                "        !effects.ConfigurationTransitionPending && !cancellationToken.IsCancellationRequested &&")
         with self.subTest(change="drop-after-agent-preflight-check"):
             self.calendar_check(
                 "preparation", "test_stale_generation_cancels_preflight_and_releases_the_start_gate",
@@ -352,10 +352,10 @@ class OfflineGuardTests(unittest.TestCase):
             self.calendar_check(
                 "dispatch", "test_daily_scope_and_complete_start_bind_failures_are_not_dispatched",
                 "                handedOff = BindCalendarSession(attachedSession, bindingBatchId, run.Token, "
-                "day, activeSlot.Id,\n"
+                "day, run.SlotId,\n"
                 "                    expectedRevision, executionScope, recordAttempt: true);",
                 "                _ = BindCalendarSession(attachedSession, bindingBatchId, run.Token, "
-                "day, activeSlot.Id,\n"
+                "day, run.SlotId,\n"
                 "                    expectedRevision, executionScope, recordAttempt: true);")
         with self.subTest(change="late-token-rebinds-another-batch"):
             self.calendar_check(
@@ -389,27 +389,11 @@ class OfflineGuardTests(unittest.TestCase):
                 "                noted = CalendarPlans.NoteBatch(run.Token, handedOff ? batchId : string.Empty,\n"
                 "                    handedOff ? CalendarRunDispatched : CalendarRunDispatchFailed,\n"
                 "                    preserveDispatchFailure: policy == ChannelLaunchPolicy.CalendarConnect);")
-        with self.subTest(change="delete-legacy-daily-orchestration-guard"):
+        with self.subTest(change="automatic-dispatch-ignores-migrated-wildcard-history"):
             self.calendar_check(
-                "dispatch", "test_automatic_start_keeps_legacy_daily_orchestration_duplicate_guard",
-                "        if (automatic)\n"
-                "        {\n"
-                "            DailyPlanDocument legacy;\n"
-                "            try\n"
-                "            {\n"
-                "                legacy = effects.ReadLegacy();\n"
-                "            }\n"
-                "            catch (Exception error)\n"
-                "            {\n"
-                "                FailureLog.Write(\"calendar.legacy-check\", error);\n"
-                "                return \"未启动：旧版每日编排记录（daily_orchestration.json）损坏或无法读取，"
-                "无法确认今天是否已派发。请修复旧文件后重试。\";\n"
-                "            }\n"
-                "            if (legacy.Runs is not null && legacy.Runs.ContainsKey(DailyCalendar.Key(day)))\n"
-                "                return \"未启动：今天已有旧版每日编排派发记录，禁止新旧日历重复启动。"
-                "请先到「旧版任务」核对当天内容。\";\n"
-                "        }\n",
-                "")
+                "dispatch", "test_manual_rerun_gets_new_token_while_automatic_claims_keep_occupancy",
+                "CalendarCoordinator.TryClaimMany(CalendarPlans, candidates, expectedRevision, automatic)",
+                "CalendarCoordinator.TryClaimMany(CalendarPlans, candidates, expectedRevision, false)")
         with self.subTest(change="online-only-normal-branch-auto-connects"):
             self.calendar_check(
                 "host", "test_non_normal_policy_never_enters_normal_auto_connect",

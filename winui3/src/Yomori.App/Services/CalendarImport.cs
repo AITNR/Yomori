@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using Yomori.Models;
@@ -12,7 +14,11 @@ namespace Yomori.Services;
 
 internal sealed record CalendarImportScope(string ChannelId, bool Enabled);
 
-internal sealed record CalendarImportPreview(CalendarDocument Document, string Summary);
+internal sealed record CalendarImportPreview(CalendarDocument Document, string Summary)
+{
+    internal IReadOnlyList<string> Conflicts { get; init; } = Array.Empty<string>();
+    internal bool CanRetire => Conflicts.Count == 0;
+}
 
 internal static class CalendarImport
 {
@@ -31,7 +37,8 @@ internal static class CalendarImport
         DailyPlanDocument legacyCalendar,
         IEnumerable<CalendarImportScope>? scopes,
         bool includeQueues,
-        DateOnly today)
+        DateOnly today,
+        bool retireLegacyQueues = false, IReadOnlyDictionary<string,string>? explicitlyLinked = null)
     {
         ArgumentNullException.ThrowIfNull(current);
         ArgumentNullException.ThrowIfNull(legacyCalendar);
@@ -48,6 +55,26 @@ internal static class CalendarImport
             .ToList();
         var report = new ImportReport();
         var wasMigrated = current.Migrated;
+        var conflicts = new List<string>();
+        if (retireLegacyQueues)
+        {
+            if (!includeQueues) throw new ArgumentException("退役检查必须包含旧队列。", nameof(includeQueues));
+            var scopeIds = scopeList.Select(scope => scope.ChannelId).ToHashSet(IdCompare);
+            foreach (var group in taskList.GroupBy(task => TaskScopePlanner.NormalizeId(task.ChannelId), IdCompare))
+            {
+                var label = group.Key.Length == 0 ? "本地" : group.Key;
+                if (!scopeIds.Contains(group.Key))
+                    conflicts.Add($"通道 {label} 不存在；请重新关联目标，不会转到本地。");
+                var finish = group.Where(task => task.IsFinishTask).ToList();
+                if (finish.Count > 1 || (finish.Count == 1 && !group.Any(task => !task.IsFinishTask)
+                        && ResolveFinish(taskList, group.Key) != SessionFinishModes.Keep))
+                    conflicts.Add($"通道 {label} 的收尾没有唯一可附属的队列。");
+                foreach (var task in group.Where(task => task.IsWaitTask))
+                    if (task.WaitSeconds is < 0 or > 3600 ||
+                        (task.WaitTiming != WaitTimings.BeforeConnect && task.WaitTiming != WaitTimings.AfterConnect))
+                        conflicts.Add($"通道 {label} 第 {task.Order} 项的等待设置无法原样转换。");
+            }
+        }
 
         var scriptTasks = taskList.Where(task => task.IsScriptTask).ToList();
         var rows = scriptTasks.Select(task =>
@@ -81,6 +108,18 @@ internal static class CalendarImport
         {
             var rawId = row.RawId;
             var uniqueLegacyId = rawId.Length > 0 && rawCounts[rawId] == 1;
+            if (uniqueLegacyId && explicitlyLinked is not null && explicitlyLinked.TryGetValue(rawId, out var selectedId))
+            {
+                if (!existingById.TryGetValue(selectedId, out var approved) || approved.Count != 1 || approved[0].Archived)
+                {
+                    conflicts.Add($"第 {row.Task.Order} 项明确关联的定义已变化。");
+                    continue;
+                }
+                taskDefinitions[row.Task] = approved[0].Id;
+                legacyMap[rawId] = approved[0].Id;
+                report.ExistingTasks++;
+                continue;
+            }
             var occurrence = 0;
             if (rawId.Length > 0 && rawCounts[rawId] > 1)
             {
@@ -147,6 +186,9 @@ internal static class CalendarImport
                     continue;
                 }
 
+                if (retireLegacyQueues && (existing.Archived ||
+                    !existingById.TryGetValue(definitionId, out var owned) || owned.Count != 1))
+                    conflicts.Add($"任务 {row.Task.DisplayName} 对应已归档或不唯一的定义；请先确认。");
                 taskDefinitions[row.Task] = definitionId;
                 report.ExistingTasks++;
                 if (!SameTask(existing.Task, row.Task))
@@ -275,6 +317,21 @@ internal static class CalendarImport
             {
                 report.QueueNotes.Add("旧队列中没有可转换的任务。");
             }
+            else if (retireLegacyQueues)
+            {
+                var matches = document.Daily.Where(slot =>
+                    IdCompare.Equals(slot.Id, convertedQueues.Id)).ToList();
+                if (matches.Count == 0)
+                {
+                    document.Daily.Add(convertedQueues);
+                    report.QueueChannelsConverted = convertedQueues.Queues.Count;
+                }
+                else if (matches.Count != 1 || !SameSlots(matches, new[] { convertedQueues }))
+                    conflicts.Add("每日中的旧队列迁移时段已经改动或重复；请比较并选择，不会覆盖。");
+                foreach (var queue in convertedQueues.Queues)
+                    if (CalendarEntryRules.InvalidBeforeConnectWaitCount(queue.Entries) != 0)
+                        conflicts.Add($"通道 {queue.ChannelId} 的连接前等待必须是首个启用项，且大于零。");
+            }
             else if (document.Daily.Count > 0)
             {
                 report.QueueNotes.Add(
@@ -298,8 +355,27 @@ internal static class CalendarImport
         var unresolvedRefs = FindUnresolvedRuleReferences(document);
         if (document.Migrated || hasLegacyData)
             document.Migrated = unresolvedRefs.Count == 0;
-        return new CalendarImportPreview(document,
-            BuildSummary(report, includeQueues, document.Migrated, unresolvedRefs));
+        var summary = BuildSummary(report, includeQueues, document.Migrated, unresolvedRefs);
+        if (retireLegacyQueues)
+        {
+            void Flag(string message, IEnumerable<string> items) =>
+                conflicts.AddRange(items.Select(item => $"{message}：{item}"));
+            Flag("旧任务缺少唯一 ID", report.MissingTaskIds);
+            Flag("旧任务 ID 重复", report.DuplicateTaskIds);
+            Flag("定义内容不同", report.DifferentTasks);
+            Flag("定义匹配不唯一", report.TaskCollisions);
+            Flag("任务身份无法确认", report.SkippedUnidentifiedTasks);
+            Flag("缺少任务引用", report.MissingTaskRefs);
+            Flag("歧义引用", report.AmbiguousTaskRefs);
+            Flag("日期无效", report.InvalidDateKeys);
+            Flag("定义 ID 无效", report.InvalidLibraryIds);
+            Flag("未映射的步骤", report.UnmappedQueueTasks);
+            Flag("派发历史冲突", report.RunDiffs);
+            Flag("无法解析的引用", unresolvedRefs);
+            if (conflicts.Count != 0)
+                return new CalendarImportPreview(current.Copy(), summary) { Conflicts = conflicts.AsReadOnly() };
+        }
+        return new CalendarImportPreview(document, summary);
     }
 
     internal static string Backup(
@@ -317,7 +393,24 @@ internal static class CalendarImport
         var folder = Path.Combine(root,
             now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture)
             + "-" + Guid.NewGuid().ToString("N")[..8]);
-        Directory.CreateDirectory(folder);
+        // A portable installation can be on a shared drive; inherited ACLs are not sufficient
+        // for a byte-for-byte copy of the original user configuration.
+        if (OperatingSystem.IsWindows())
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            var user = identity.User ?? throw new IOException("无法确认备份目录所有者。");
+            var security = new DirectorySecurity();
+            security.SetOwner(user);
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            security.AddAccessRule(new FileSystemAccessRule(user, FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None, AccessControlType.Allow));
+            security.CreateDirectory(folder);
+        }
+        else
+        {
+            Directory.CreateDirectory(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
         try
         {
             var entries = new List<BackupEntry>
@@ -355,19 +448,32 @@ internal static class CalendarImport
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
             FailureLog.Write("calendar-import.source-absent", level: FailureLog.Level.Info, localOnly: true, coalesce: true);
-            return new BackupEntry(kind, sourcePath, Path.GetFileName(destination) ?? string.Empty, false, 0);
+            return new BackupEntry(kind, sourcePath, Path.GetFileName(destination) ?? string.Empty, false, 0, null);
         }
 
+        string digest;
+        long length = 0;
         using (input)
+        using (var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
         using (var output = new FileStream(destination, FileMode.CreateNew,
                    FileAccess.Write, FileShare.None))
         {
-            input.CopyTo(output);
+            var buffer = new byte[65536];
+            int read;
+            while ((read = input.Read(buffer, 0, buffer.Length)) != 0)
+            {
+                hash.AppendData(buffer, 0, read);
+                output.Write(buffer, 0, read);
+                length += read;
+            }
             output.Flush(flushToDisk: true);
+            digest = Convert.ToHexString(hash.GetHashAndReset());
         }
 
-        var length = new FileInfo(destination).Length;
-        return new BackupEntry(kind, sourcePath, Path.GetFileName(destination) ?? string.Empty, true, length);
+        using var verified = File.OpenRead(destination);
+        if (verified.Length != length || Convert.ToHexString(SHA256.HashData(verified)) != digest)
+            throw new IOException("备份回读与源字节不一致，已中止迁移。");
+        return new BackupEntry(kind, sourcePath, Path.GetFileName(destination) ?? string.Empty, true, length, digest);
     }
 
     private static DailySchedule[] NormalizeWeek(DailySchedule[]? source)
@@ -1048,7 +1154,7 @@ internal static class CalendarImport
     }
 
     private sealed record ScriptRow(TaskConfig Task, string RawId);
-    private sealed record BackupEntry(string Kind, string Source, string FileName, bool Exists, long Bytes);
+    private sealed record BackupEntry(string Kind, string Source, string FileName, bool Exists, long Bytes, string? Sha256);
     private sealed record BackupManifest(DateTimeOffset CreatedAt, IReadOnlyList<BackupEntry> Entries);
 
     private sealed class ImportReport

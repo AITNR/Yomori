@@ -29,10 +29,10 @@ internal static partial class TelemetryScriptLogs
     internal sealed record Part(string Id, int Number, long Bytes, string Sha256);
     private sealed record Snapshot(string File, string Entry, long Bytes, string Sha256);
 
-    internal static Source[] CaptureSources(AppConfig config) => config.Tasks.Where(task => task.IsScriptTask)
-        .Select(task => new Source(task.ExternalLogPath, task.ExternalLogPattern, task.ExternalLogRecursive,
-            task.ScriptPath, task.ScriptProjectId ?? string.Empty, !string.IsNullOrWhiteSpace(task.ChannelId)))
-        .ToArray();
+    internal static Source[] CaptureSources(AppConfig config) => !config.TelemetryUploadEnabled ? [] :
+        DispatchedScriptSources.Snapshot().Where(item => item.TelemetryEligible)
+            .Select(item => new Source(item.Log, item.Pattern, item.Recursive, item.Path, item.Project, item.Remote))
+            .Distinct().ToArray();
 
     internal static IReadOnlyList<Part> Build(string directory, IReadOnlyList<Source> sources, DateOnly day,
         TelemetryDiagnostics diagnostics, CancellationToken cancel, out int skipped)

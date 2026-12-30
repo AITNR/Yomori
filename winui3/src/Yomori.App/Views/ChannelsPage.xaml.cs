@@ -925,7 +925,7 @@ public sealed partial class ChannelsPage : Page
     }
 
     /// <summary>跳到任务执行页 —— 那边才是"哪条通道跑哪些任务"的地方（本页只管配通道）。</summary>
-    private void OnOpenTasks(object sender, RoutedEventArgs e) => VM.Navigate("tasks");
+    private void OnOpenTasks(object sender, RoutedEventArgs e) => VM.Navigate("daily-orchestration");
 
     // ---------------- 内嵌画面（正常折叠；自检模式与全屏时用到） ----------------
 

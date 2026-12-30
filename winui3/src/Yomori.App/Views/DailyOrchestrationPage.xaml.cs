@@ -235,7 +235,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
             RenderPlanBar(new List<CalendarSlot>());
             _rows.Clear();
             UpdateFooter();
-            UpdateImportNotice();
+
             Inform("无法读取编排", error.Message + " 请检查文件后重新读取，原安排未被覆盖。");
         }
     }
@@ -302,7 +302,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
         RefreshStrip(slots);
         BuildChannels();
         UpdateFooter();
-        UpdateImportNotice();
+
     }
 
     private void RefreshStrip(List<CalendarSlot>? selectedSlots = null)

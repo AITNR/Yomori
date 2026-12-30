@@ -26,7 +26,7 @@ internal interface ITaskDraftPage
 public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
 {
     private ICalendarPage VM => App.Calendar;
-    private readonly TasksPage _form = new();
+    private readonly TaskEditorControl _form = new();
     private readonly ViewMotion _workspaceMotion = new();
     private TaskLibrarySession _library = null!;
     private CalendarEditor _calendar = null!;
@@ -50,11 +50,14 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
         FormSlot.Content = _form;
         Loaded += (_, _) =>
         {
+            _loadGeneration++;
             _form.SetLibraryActive(true);
+            VM.SessionsChanged -= OnSessionsChanged;
             VM.SessionsChanged += OnSessionsChanged;
         };
         Unloaded += (_, _) =>
         {
+            _loadGeneration++;
             _workspaceMotion.Stop();
             VM.SessionsChanged -= OnSessionsChanged;
             _form.SetLibraryActive(false);
@@ -62,18 +65,23 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
     }
 
     private bool _refreshPending;
+    private long _loadGeneration;
     private void OnSessionsChanged(object? sender, EventArgs args)
     {
+        var generation = _loadGeneration;
         if (!DispatcherQueue.HasThreadAccess)
         {
-            DispatcherQueue.TryEnqueue(() => OnSessionsChanged(sender, args));
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (generation == _loadGeneration && IsLoaded) OnSessionsChanged(sender, args);
+            });
             return;
         }
         if (_refreshPending || !_ready || !IsLoaded || !IsToday || _busy || _drag != null || _calendar.IsDirty) return;
         _refreshPending = DispatcherQueue.TryEnqueue(() =>
         {
             _refreshPending = false;
-            if (!IsLoaded || !IsToday || _busy || _drag != null || _calendar.IsDirty) return;
+            if (generation != _loadGeneration || !IsLoaded || !IsToday || _busy || _drag != null || _calendar.IsDirty) return;
             try
             {
                 var current = VM.ReadCalendar();

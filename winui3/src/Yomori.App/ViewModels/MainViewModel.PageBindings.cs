@@ -5,7 +5,7 @@ using Yomori.Services;
 namespace Yomori.ViewModels;
 
 public sealed partial class MainViewModel : IHomePageSource, ILogsPage, IStatsPage, ICalendarPage,
-    IChannelsPage, ITaskPage, ITaskPersistenceProbe, IWizardPage, INotificationDetails, ISettingsPage,
+    IChannelsPage, ITaskPage, IWizardPage, INotificationDetails, ISettingsPage,
     ICaptureView, ISurfaceCell, IRdpChannelPage, IMultiViewPage
 {
     private ReadOnlyObservableCollection<LogLineView>? _logRows;
@@ -13,7 +13,6 @@ public sealed partial class MainViewModel : IHomePageSource, ILogsPage, IStatsPa
     private ReadOnlyObservableCollection<ChannelScope>? _scopeRows;
     ReadOnlyObservableCollection<LogLineView> ILogsPage.FilteredLogLines => _logRows ??= new(FilteredLogLines);
     ReadOnlyObservableCollection<RdpChannel> IChannelSelection.Channels => _channelRows ??= new(Channels);
-    ReadOnlyObservableCollection<ChannelScope> ITaskPage.ChannelScopes => _scopeRows ??= new(ChannelScopes);
 
     (long Done, long Total) IHomePageSource.CaptureProgress()
     {
@@ -25,6 +24,19 @@ public sealed partial class MainViewModel : IHomePageSource, ILogsPage, IStatsPa
         }
         return (done, total);
     }
+
+    internal async Task<McpCalendarAdmission> StartMcpCalendarAsync(DateOnly day, string slot, long revision, string? channel,
+        CalendarExecutionScope scope, IReadOnlyList<int>? steps, CancellationToken cancellationToken)
+    {
+        string[] accepted = [], unconfirmed = [];
+        var message = await _calendar.StartCalendarSlotAsync(day, slot, revision, channel, policy: ChannelLaunchPolicy.CalendarConnect,
+            executionScope: scope, cancellationToken: cancellationToken, stepOrdinals: steps,
+            stillCurrent: () => App.MainWindow?.CalendarRequestClean == true,
+            reportAdmission: (started, unknown) => (accepted, unconfirmed) = (started, unknown));
+        return new(message, accepted, unconfirmed);
+    }
+    internal string PreviewMcpCalendar(CalendarDocument doc, CalendarSlot slot, DateOnly day, string? channel) =>
+        _calendar.PreviewCalendarSlotStart(doc, slot, day, ChannelLaunchPolicy.CalendarConnect, channel).Message;
 
     CalendarDocument ICalendarPage.ReadCalendar() => CalendarPlans.Read();
     CalendarEditor ICalendarPage.CreateCalendarEditor() => new(CalendarPlans);
@@ -43,7 +55,6 @@ public sealed partial class MainViewModel : IHomePageSource, ILogsPage, IStatsPa
 
     void INotificationDetails.MarkRead(AppNotification item) => Notifications.MarkRead(item);
     bool IUpdateSettings.ContainsNotification(AppNotification item) => Notifications.Items.Contains(item);
-    TaskConfig? ITaskPersistenceProbe.FindProbeTask(string name) => Tasks.FirstOrDefault(task => task.Name == name);
 
     RdpChannelSession? IRdpChannelPage.FindRemoteSession(string id) => Sessions.FirstOrDefault(session =>
         session.IsRemote && string.Equals(session.ChannelId, id, StringComparison.OrdinalIgnoreCase));
@@ -52,14 +63,9 @@ public sealed partial class MainViewModel : IHomePageSource, ILogsPage, IStatsPa
 
     string IHomePageSource.WindowWallpaperPath => WindowWallpaperPath;
     bool IHomePageSource.HasHomeChannels => HasHomeChannels;
-    IDisposable IHomePageSource.WatchHomeScopeTasks(Action changed) => WatchHomeScopeTasks(changed);
     IDisposable IHomePageSource.WatchHomeChannels(Action changed) => WatchHomeChannels(changed);
     IReadOnlyList<HomeChannelView> IHomePageSource.CaptureHomeChannels() => CaptureHomeChannels();
-    IReadOnlyList<HomeQuickTaskView> IHomePageSource.CaptureHomeQuickTasks() => CaptureHomeQuickTasks();
-    void IHomePageSource.ReleaseHomeQuickTasks() => ReleaseHomeQuickTasks();
     HomeCalendarView IHomePageSource.CaptureHomeCalendar() => CaptureHomeCalendar();
-    bool IHomePageSource.SetHomeQuickTaskEnabled(Guid token, bool expected, bool desired, string correlation) =>
-        SetHomeQuickTaskEnabled(token, expected, desired, correlation);
 
     void ILogsPage.AttachLogPage() => AttachLogPage();
     void ILogsPage.DetachLogPage() => DetachLogPage();
@@ -104,10 +110,6 @@ public sealed partial class MainViewModel : IHomePageSource, ILogsPage, IStatsPa
     bool IWizardPage.TrySetTelemetryUpload(bool enabled, bool uploadOnStartup, string correlation) =>
         TrySetTelemetryUpload(enabled, uploadOnStartup, correlation);
 
-    bool ITaskPage.IsUpdatingMoveSelection => IsUpdatingMoveSelection;
-    int ITaskPage.TaskListRevision => TaskListRevision;
-    bool ITaskPage.SetScopeEnabled(ChannelScope scope, bool enabled, string correlation) =>
-        SetScopeEnabled(scope, enabled, correlation);
     bool ITaskPage.RdpEnabled => RdpEnabled;
     bool ITaskPage.IsRemoteRdpChannel(string channelId) => IsRemoteRdpChannel(channelId);
     bool ITaskPage.ScriptPreferMirrorChyan => ScriptPreferMirrorChyan;
@@ -121,8 +123,6 @@ public sealed partial class MainViewModel : IHomePageSource, ILogsPage, IStatsPa
     GuiProfileArtifactStore.ScreenshotSaveResult ITaskPage.SaveSubtaskScreenshotProfile(SubtaskWindowCapture.Snapshot snapshot, double x, double y, string diagnosticId, Func<string, bool> commit, Func<string, bool?> isReferenced) =>
         SaveSubtaskScreenshotProfile(snapshot, x, y, diagnosticId, commit, isReferenced);
 
-    IReadOnlyList<TaskConfig> ITaskPersistenceProbe.ReadPersistedTaskSnapshotForSelfTest() =>
-        ReadPersistedTaskSnapshotForSelfTest();
 
     void IDisplaySettings.SetBackdropOpacity(int opacity) => SetBackdropOpacity(opacity);
     bool IDisplaySettings.TrySaveBackdrop(string backdrop, string correlation) => TrySaveBackdrop(backdrop, correlation);

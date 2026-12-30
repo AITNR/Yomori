@@ -21,13 +21,7 @@ internal static class TaskEditingChecks
 
     private static void RunCases()
     {
-        McpQueueUsesOwnerTransaction();
-        DraftInsertionAndAccess();
         PreferenceWritesPreservePendingTasks();
-        SuccessfulToggleClearsPendingSave();
-        ProjectedTogglesAreAtomicAndUndoOnlyOwnWrites();
-        FailedSaveRollsBackToggle();
-        ValidationOrderMatchesLegacyEntryPoint();
         ConfigReentryIsRejectedBeforeApply();
         LaterEditsAndRetriedVersionsSurviveStaleCompletions();
         CallbackFailureDoesNotRollBackOrReenter();
@@ -37,40 +31,6 @@ internal static class TaskEditingChecks
         DeferredEditSurvivesRejectedDispatchAndExit();
         AnnouncedEditPreservesRollbackAndStartupPolicy();
         NewChannelPortsFollowFileCommit();
-        LockedFileAndLegacyConfigRoundTrip();
-        UpdateRestoresAfterThrowingSubscriber();
-        LastChannelRoundTrip();
-    }
-
-    private static void DraftInsertionAndAccess()
-    {
-        var tasks = new List<TaskConfig>();
-        RdpChannel[] channels = [new() { Id = "a" }, new() { Id = "b" }];
-        var first = TaskListEdits.InsertDraft(tasks, channels, "a", TaskKinds.Script, null, null, out var created);
-        Assert(created && first.Name == "新任务1" && first.Enabled && first.McpTaskId?.Length == 32 &&
-            first.TimeoutMinutes == 30 && first.WaitMode == WaitModes.DirectProcess && tasks.Single(t => t.IsFinishTask).ChannelId == "a",
-            "Script defaults and exactly one finish task");
-        var wait = TaskListEdits.InsertDraft(tasks, channels, "a", TaskKinds.Wait, null, first, out created);
-        Assert(!created && wait.Name == "新等待3" && wait.McpTaskId is null && tasks[1] == wait,
-            "Insert after selection, without duplicating the finish task");
-        var project = new LaunchProject { Id = "demo", Name = "Demo" };
-        var other = TaskListEdits.InsertDraft(tasks, channels, "b", TaskKinds.Script, project, first, out created);
-        Assert(created && tasks[3] == other && other.Name == project.Name && other.ScriptProjectId == project.Id,
-            "An anchor in another channel is ignored");
-        var last = TaskListEdits.InsertDraft(tasks, channels, "a", TaskKinds.Script, null, null, out created);
-        Assert(!created && tasks[^1] == last && tasks.Count(t => t.IsFinishTask) == 2, "Manual append");
-        // Baseline: the anchor governs collection position, not the independent Order projection.
-        TaskScopePlanner.NormalizeOrdersByChannel(tasks, channels);
-        var inserted = TaskListEdits.InsertDraft(tasks, channels, "a", TaskKinds.Wait, null, first, out created);
-        TaskScopePlanner.NormalizeOrdersByChannel(tasks, channels);
-        var projected = TaskScopePlanner.TasksForScope(tasks, "a");
-        Assert(tasks[1] == inserted && !created && projected[^1].IsFinishTask &&
-            projected.Take(4).SequenceEqual(new[] { first, wait, last, inserted }),
-            "Relative insertion preserves the established collection and execution ordering separately");
-        Assert(TaskEditPolicy.Live(true, true) == TaskToggleFailureReason.Running &&
-            TaskEditPolicy.Live(false, true) == TaskToggleFailureReason.ConfigInProgress &&
-            TaskEditPolicy.Live(false, false) == TaskToggleFailureReason.None &&
-            TaskEditPolicy.CanPatch(false) && !TaskEditPolicy.CanPatch(true), "Keep distinct edit contracts");
     }
 
     private static void PreferenceWritesPreservePendingTasks()
@@ -116,7 +76,7 @@ internal static class TaskEditingChecks
         var channels = config.Rdp.Channels;
         var state = new ConfigAutoSaver();
         var host = new SaveHost { AutoSaver = state, SaveResult = true };
-        host.OnSave = () => ConfigFileCommit.Write(config, config.Tasks, manager, host.LastCorrelation!, null, out _);
+        host.OnSave = () => ConfigFileCommit.Write(config, manager, host.LastCorrelation!, null, out _);
         var writer = new ConfigSaveCoordinator(host);
         bool Save() => writer.SaveNow(announce: true, syncStartup: false);
         // LoadExisting would allocate missing ports again and hide an incomplete file.
@@ -181,173 +141,6 @@ internal static class TaskEditingChecks
             Saved().Channels.Last().AgentPort == existing.AgentPort && ReferenceEquals(channels[1], replacement) &&
             stale.AgentPort == 0 && replacement.AgentPort == 0,
             "Reserve settings and existing ports and skip targets replaced during notification");
-    }
-
-    private static void LastChannelRoundTrip()
-    {
-        using var fixture = new RunnerFixture();
-        var path = Path.Combine(fixture.Path, "channels.json");
-        File.WriteAllText(path, """{"rdp":{"target_user":"legacy"},"tasks":[]}""");
-        var manager = new ConfigManager(path);
-        var config = manager.LoadExisting();
-        Assert(config.Rdp.Channels.Count == 1, "missing channels must migrate");
-        var task = TaskConfig.CreateWait(config.Rdp.Channels.Single().Id, 1);
-        var finish = TaskConfig.CreateFinish(task.ChannelId, 2);
-        var tasks = new List<TaskConfig> { task, finish };
-        var children = finish.Subtasks;
-        var source = config.Rdp.Channels.Single();
-        var original = config.Tasks;
-        var state = new ConfigAutoSaver();
-        state.MarkDirty("earlier");
-        var host = new SaveHost { AutoSaver = state, SaveResult = true };
-        host.OnSave = () => ConfigFileCommit.Write(config, tasks, manager, host.LastCorrelation!, null, out _);
-        var coordinator = new ConfigSaveCoordinator(host);
-        ChannelRemovalResult Remove() => ChannelRemovalPlan.Prepare(source, tasks, config.Rdp.Channels, 1)!
-            .Commit("", tasks, config.Rdp.Channels, 1, false, coordinator, () => { });
-        using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
-        {
-            Assert(Remove() == ChannelRemovalResult.SaveFailed && host.SavedCount == 1 && state.HasPending &&
-                state.Correlation == "earlier" && ReferenceEquals(config.Tasks, original) &&
-                ReferenceEquals(config.Rdp.Channels.Single(), source) && tasks.SequenceEqual(new[] { task, finish }) &&
-                task.ChannelId == source.Id && ReferenceEquals(finish.Subtasks, children), "locked removal rollback");
-        }
-        Assert(Remove() == ChannelRemovalResult.Applied && !state.HasPending && host.SavedCount == 2 &&
-            tasks.Single(t => t.IsFinishTask).ChannelId == "", "fresh removal commits once after unlock");
-        var loaded = manager.LoadExisting();
-        Assert(loaded.Rdp.Channels.Count == 0 && loaded.Rdp.TargetUser == "legacy" &&
-            loaded.Tasks.All(t => t.ChannelId == "") && ReferenceEquals(children, finish.Subtasks),
-            "explicit empty channels must stay empty without mutating nested references");
-    }
-
-    private sealed class QueueHost(TaskConfig[] tasks) : IMcpQueueHost
-    {
-        public bool StartPending { get; set; }
-        public IReadOnlyList<TaskConfig> ConfiguredTasks => tasks;
-        public IReadOnlyList<RdpChannel> Channels => [new() { Id = "a", User = "userA" }];
-        public string CurrentTask => "now";
-        public string Progress => "1/2";
-        public bool IsRunning { get; set; }
-        public List<(string?, bool)> Stops { get; } = [];
-        public bool RequestStop(string? channel, bool scriptOnly)
-        {
-            if (channel is not (null or "a")) return false;
-            Stops.Add((channel, scriptOnly));
-            return true;
-        }
-    }
-
-    private static void McpQueueUsesOwnerTransaction()
-    {
-        var target = new TaskConfig { Name = "same", ChannelId = "a", Enabled = true };
-        var host = new QueueHost([new() { ChannelId = "b", Name = "same" }, TaskConfig.CreateFinish("a", 1), target]);
-        var gate = new ToggleHost(target);
-        var save = new SaveHost();
-        var queue = new McpQueue(host, new ApplyTaskToggles(gate, new ConfigSaveCoordinator(save)));
-        var before = queue.Read();
-        Assert(queue.Resolve("userA").Id == "a" && queue.Resolve("missing").Error != null &&
-            before.Rows.Count == 2 && before.Rows[1].Index == 2, "global ordinary numbering");
-        Assert(queue.Toggle("1", "a", false).Error != null, "cross-channel edit");
-        gate.IsRunning = true;
-        Assert(queue.Toggle("2", "a", true).Error == null && queue.Toggle("2", "a", false).Error != null, "running/no-op");
-        gate.IsRunning = false;
-        gate.IsApplyingConfig = true;
-        Assert(queue.Toggle("2", "a", false).Error != null && save.SavedCount == 0, "busy wrote config");
-        gate.IsApplyingConfig = false;
-        Assert(queue.Toggle("2", "a", false).Error != null && target.Enabled && save.SavedCount == 1, "failed edit leaked");
-        save.SaveResult = true;
-        Assert(queue.Toggle("same", "a", false).Error == null && !target.Enabled && before.Rows[1].Enabled &&
-            queue.Toggle("2", "a", false).Error == null && save.SavedCount == 2, "duplicate save or mutable reply");
-        Assert(!queue.Stop(null, true).Requested && !queue.Stop("a", true).Requested && host.Stops.Count == 0, "idle stop routing");
-        host.IsRunning = true;
-        Assert(!queue.Stop("missing", false).Requested && queue.Stop("a", true).Requested, "owner must accept the scope");
-        Assert(queue.Stop(null, false).IsRunning && host.Stops.Count == 2 && host.Stops[0] == ("a", true) &&
-            host.Stops[1] == ((string?)null, false), "stop request is not completion");
-        host.IsRunning = false;
-        host.StartPending = true;
-        Assert(queue.Stop(null, true) == (true, false) && host.Stops.Count == 3 &&
-            host.Stops[2] == ((string?)null, true), "global stop reaches pending preflight without claiming a running batch");
-    }
-
-    private static void ProjectedTogglesAreAtomicAndUndoOnlyOwnWrites()
-    {
-        var live = new TaskConfig { Enabled = true };
-        var row = live.Clone();
-        var other = live.Clone();
-        var save = new SaveHost { SaveResult = true };
-        var editor = new ApplyTaskToggles(new ToggleHost(live), new ConfigSaveCoordinator(save));
-        TaskConfig? Resolve(TaskConfig value) => ReferenceEquals(value, row) ? live : null;
-        Assert(!editor.ApplyProjected([(row, false, true), (other, false, true)], Resolve, "stale", out var stale).Succeeded
-            && stale.Length == 0 && live.Enabled && save.SavedCount == 0, "stale row rejects whole edit");
-        Assert(!editor.ApplyProjected([(row, false, true), (other, false, true)], _ => live, "duplicate", out _).Succeeded
-            && live.Enabled && save.SavedCount == 0, "two detached rows cannot alias a target");
-        Assert(!editor.ApplyProjected([(row, false, false)], Resolve, "conflict", out _).Succeeded,
-            "mismatched previous state is not a write");
-        Assert(editor.ApplyProjected([(row, false, true)], Resolve, "disable", out var applied).Succeeded
-            && applied.Length == 1 && ReferenceEquals(applied[0], row) && !live.Enabled && row.Enabled,
-            "return detached identities, not mutable source tasks");
-        Assert(editor.ApplyProjected([(row, false, true)], Resolve, "same", out var noop).Succeeded
-            && noop.Length == 0 && save.SavedCount == 1, "already applied is not undoable");
-        save.SaveResult = false;
-        Assert(!editor.ApplyProjected([(row, true, false)], Resolve, "undo", out var failed).Succeeded
-            && failed.Length == 0 && !live.Enabled, "failed undo rolls back without a new undo record");
-        save.SaveResult = true;
-        Assert(editor.ApplyProjected([(row, true, false)], Resolve, "retry", out _).Succeeded && live.Enabled,
-            "the same undo can be retried");
-    }
-
-    private static void SuccessfulToggleClearsPendingSave()
-    {
-        var task = new TaskConfig { Enabled = true };
-        var saveHost = new SaveHost { SaveResult = true };
-        var toggleHost = new ToggleHost(task);
-        var applier = new ApplyTaskToggles(toggleHost, new ConfigSaveCoordinator(saveHost));
-
-        var result = applier.Apply(new[] { new TaskToggleChange(task, false, true) }, "toggle-success");
-
-        Assert(result.Succeeded, "a successful toggle should report success");
-        Assert(!task.Enabled, "the requested enabled value should be applied");
-        Assert(saveHost.ClearCount == 1, "successful edits clear the pending auto-save state once");
-        Assert(saveHost.SavedCount == 1, "successful edits save once");
-        Assert(saveHost.Events.SequenceEqual(new[] { "set:true", "set:false", "save", "clear" }),
-            "apply, release, save and clear must retain their legacy order");
-    }
-
-    private static void FailedSaveRollsBackToggle()
-    {
-        var task = new TaskConfig { Enabled = true };
-        var saveHost = new SaveHost { SaveResult = false };
-        var toggleHost = new ToggleHost(task);
-        var applier = new ApplyTaskToggles(toggleHost, new ConfigSaveCoordinator(saveHost));
-
-        var result = applier.Apply(new[] { new TaskToggleChange(task, false, true) }, "toggle-failure");
-
-        Assert(!result.Succeeded && result.FailureReason == TaskToggleFailureReason.SaveRejected,
-            "a failed save should return a save rejection");
-        Assert(result.SaveResult.FailureStage == ConfigEditFailureStage.Save,
-            "a failed save should retain the save failure stage after rollback");
-        Assert(task.Enabled, "a failed save should restore the previous toggle value");
-        Assert(saveHost.ClearCount == 0, "a failed save must leave auto-save retry state intact");
-        Assert(saveHost.Failures.Contains("task-edit.task-toggle-rejected"),
-            "a failed save should retain the legacy rejection diagnostic");
-    }
-
-    private static void ValidationOrderMatchesLegacyEntryPoint()
-    {
-        var task = new TaskConfig { Enabled = true };
-        var saveHost = new SaveHost { SaveResult = true };
-        var toggleHost = new ToggleHost(task) { IsRunning = true };
-        var applier = new ApplyTaskToggles(toggleHost, new ConfigSaveCoordinator(saveHost));
-
-        var running = applier.Apply(new[] { new TaskToggleChange(task, false, true) }, "toggle-running");
-        Assert(running.FailureReason == TaskToggleFailureReason.Running, "running must be checked first");
-        Assert(saveHost.SavedCount == 0 && task.Enabled, "running rejection must not apply or save");
-
-        toggleHost.IsRunning = false;
-        toggleHost.IsFinish = true;
-        var finish = applier.Apply(new[] { new TaskToggleChange(task, false, true) }, "toggle-finish");
-        Assert(finish.FailureReason == TaskToggleFailureReason.InvalidTask,
-            "finish tasks must be rejected as invalid targets");
-        Assert(saveHost.SavedCount == 0 && task.Enabled, "invalid target rejection must not save");
     }
 
     private static void ConfigReentryIsRejectedBeforeApply()
@@ -547,101 +340,6 @@ internal static class TaskEditingChecks
             "capture fallback retains the original startup policy and saves only once per attempt");
     }
 
-    private static void UpdateRestoresAfterThrowingSubscriber()
-    {
-        var channel = new RdpChannel { Id = "west" };
-        var task = new TaskConfig { ChannelId = channel.Id, Name = "old", Enabled = true, ScriptPath = "old.cmd" };
-        var next = task.Clone();
-        next.Name = "new";
-        next.Enabled = false;
-        next.ScriptPath = "new.cmd";
-        var notified = false;
-        task.PropertyChanged += (_, change) =>
-        {
-            if (change.PropertyName != nameof(TaskConfig.Name) || task.Name != "old") return;
-            notified = true;
-            throw new InvalidOperationException("restore notification");
-        };
-        var host = new SaveHost { SaveResult = false };
-        var writer = new ConfigSaveCoordinator(host);
-        var edits = new TaskListEdits(new List<TaskConfig> { task }, [channel], (apply, rollback) =>
-            writer.TrySaveEdit("edit", "fixture", apply, rollback).Succeeded);
-        Assert(!edits.Update(channel, task, next) && notified && task.Name == "old" && task.Enabled &&
-            task.ScriptPath == "old.cmd", "throwing rollback callback cannot leave a partially edited task");
-    }
-
-    private static void LockedFileAndLegacyConfigRoundTrip()
-    {
-        using var fixture = new RunnerFixture();
-        var path = Path.Combine(fixture.Path, "config.json");
-        const string legacy = """
-            {
-              "windows_startup": true,
-              "rdp": { "channels": [{ "id": "west", "user": "fixture" }] },
-              "tasks": [
-                { "name": "first", "order": 2, "channel_id": "west", "script_path": "first.cmd",
-                  "game_window_keywords": ["fixture-game"], "start_process": "fixture.exe" },
-                { "name": "other", "order": 1, "channel_id": "west", "script_path": "second.cmd" }
-              ]
-            }
-            """;
-        File.WriteAllText(path, legacy);
-        var manager = new ConfigManager(path);
-        var config = manager.LoadExisting();
-        var original = config.Tasks;
-        var tasks = original.ToList();
-        var first = tasks.Single(task => task.Name == "first");
-        var children = tasks.Select(task => (Task: task, Before: task.Subtasks)).ToArray();
-        first.Order = 90;
-        tasks.Single(task => task.Name == "other").Order = 40;
-        var orders = tasks.Select(task => task.Order).ToArray();
-        var state = new ConfigAutoSaver();
-        var host = new SaveHost { AutoSaver = state, SaveResult = true };
-        var coordinator = new ConfigSaveCoordinator(host);
-        var startupCalls = 0;
-        var notifications = 0;
-        host.OnSave = () => ConfigFileCommit.Write(config, tasks, manager, host.LastCorrelation!,
-            host.SyncStartup ? () => startupCalls++ : null, out _);
-        host.ConfigSavedHandlers = () => { notifications++; throw new InvalidOperationException("refresh"); };
-        FailureLog.Configure(fixture.LogDir, fixture.LogDir);
-        try
-        {
-            state.MarkDirty("abcd1234");
-            using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
-            {
-                var result = coordinator.TrySaveEdit("edit", "bcde1234", () => first.Enabled = false,
-                    () => first.Enabled = true, syncStartup: false);
-                Assert(result.FailureStage == ConfigEditFailureStage.Save && first.Enabled && notifications == 0,
-                    "an actual failed replacement rolls back the edit without publishing");
-                Assert(ReferenceEquals(config.Tasks, original) && tasks.Select(task => task.Order).SequenceEqual(orders),
-                    "failed normalization restores the exact original task list and all task orders");
-                Assert(children.Any(item => item.Task.IsFinishTask) &&
-                    children.All(item => ReferenceEquals(item.Before, item.Task.Subtasks)),
-                    "failed saves cannot replace unrelated child collections");
-                Assert(File.ReadAllText(path) == legacy && startupCalls == 0 && state.Correlation == "abcd1234",
-                    "the original file and the earlier pending save survive a failed explicit edit");
-            }
-            Assert(coordinator.ApplyPending(flush: true) && startupCalls == 1 && notifications == 1 && !state.HasPending,
-                "the pending version is written on exit despite the failed subscriber");
-            var loaded = new ConfigManager(path).LoadExisting();
-            var scripts = loaded.Tasks.Where(task => !task.IsFinishTask).ToArray();
-            Assert(loaded.WindowsStartup && loaded.UpdateChannel == UpdateChannels.Stable
-                && loaded.UpdateProxyMode == UpdateProxyModes.System && !loaded.Rdp.UuSessionFixEnabled,
-                "explicit startup choice and defaults for missing fields survive restart");
-            Assert(scripts.Select(task => task.Name).SequenceEqual(new[] { "other", "first" })
-                && scripts.All(task => task.ChannelId == "west") && scripts[1].ScriptPath == "first.cmd"
-                && scripts[1].LauncherProcess == "fixture.exe" && scripts[1].WindowKeywords.SequenceEqual(new[] { "fixture-game" }),
-                "old task keys, references and normalized order survive an actual save and reload");
-            Assert(coordinator.TrySaveEdit("edit", "cdef1234", () => config.UpdateChannel = UpdateChannels.Beta,
-                () => config.UpdateChannel = UpdateChannels.Stable, syncStartup: false).Succeeded,
-                "a subscriber exception cannot undo a successful explicit file replacement");
-            Assert(config.UpdateChannel == UpdateChannels.Beta && manager.LoadExisting().UpdateChannel == UpdateChannels.Beta
-                && startupCalls == 1 && notifications == 2 && !Directory.EnumerateFiles(fixture.Path, "*.tmp").Any(),
-                "explicit values round-trip without additional startup calls or orphaned attempts");
-        }
-        finally { FailureLog.Configure(null); }
-    }
-
     private sealed class SaveHost : IConfigSaveHost
     {
         public ConfigAutoSaver? AutoSaver { get; init; }
@@ -691,26 +389,6 @@ internal static class TaskEditingChecks
 
         public void WriteFailure(string operation, Exception? error, string? correlation, bool warning) =>
             Failures.Add(operation);
-    }
-
-    private sealed class ToggleHost : ITaskToggleHost
-    {
-        private readonly TaskConfig _task;
-
-        public ToggleHost(TaskConfig task) => _task = task;
-
-        public bool IsRunning { get; set; }
-        public bool IsApplyingConfig { get; set; }
-        public bool IsFinish { get; set; }
-
-        public bool ContainsTask(TaskConfig task) => ReferenceEquals(task, _task);
-
-        public bool IsFinishTask(TaskConfig task) => IsFinish;
-
-        public void WriteValidationFailure(string operation, string correlation, int observations) { }
-
-        public void WriteRestoreFailure(Exception error, string correlation) =>
-            throw new InvalidOperationException("restore failure was not expected", error);
     }
 
     private static void Assert(bool condition, string message)

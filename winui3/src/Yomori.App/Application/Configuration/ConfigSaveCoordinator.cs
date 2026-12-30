@@ -230,51 +230,25 @@ public sealed class ConfigSaveCoordinator
     }
 }
 
-/// <summary>一次同步文件提交。仅在文件发布前恢复原清单及按对象记录的序号。</summary>
+/// <summary>一次同步设置文件提交。分配的代理端口只在文件发布后回填到仍匹配的对象。</summary>
 internal static class ConfigFileCommit
 {
-    // 返回是否需要刷新任务序号。启动项按宿主选项执行，补偿策略独立于文件提交。
-    internal static bool Write(AppConfig config, IList<TaskConfig> tasks, ConfigManager manager,
+    // Configuration no longer owns or normalizes script queues. Preserve #57: publish assigned
+    // agent ports only after the corresponding safe snapshot has actually reached disk.
+    internal static void Write(AppConfig config, ConfigManager manager,
         string correlation, Action? syncStartup, out string stage)
     {
-        stage = "config.prepare-task-orders";
-        var original = config.Tasks;
-        var before = tasks.Select(task => (Task: task, task.Order)).ToArray();
-        var committed = false;
-        try
-        {
-            TaskScopePlanner.NormalizeOrdersByChannel(tasks, config.Rdp.Channels);
-            var ordersChanged = before.Any(item => item.Task.Order != item.Order);
-            config.Tasks = new List<TaskConfig>(tasks);
-            stage = "config.sync-startup";
-            syncStartup?.Invoke();
-            stage = "config.save-attempt";
-            config.Tasks.Sort((a, b) => a.Order.CompareTo(b.Order));
-            // Sanitize can replace unrelated subtask collections, even when the file is locked.
-            var snapshot = ConfigManager.SnapshotForSave(config);
-            var pending = config.Rdp.Channels.Zip(snapshot.Rdp.Channels)
-                .Where(pair => pair.First?.AgentPort == 0).ToArray();
-            if (pending.Length > 0) snapshot.Rdp.AssignMissingAgentPorts();
-            manager.Save(snapshot, correlation);
-            committed = true;
-            PublishAgentPorts(config, pending, correlation);
-            return ordersChanged;
-        }
-        finally
-        {
-            if (!committed)
-            {
-                config.Tasks = original;
-                foreach (var (task, order) in before)
-                {
-                    try { task.Order = order; }
-                    catch (Exception restoreError) { FailureLog.Write("config.restore-task-order", restoreError, correlation); }
-                }
-            }
-        }
+        stage = "config.sync-startup";
+        syncStartup?.Invoke();
+        stage = "config.save-attempt";
+        var snapshot = ConfigManager.SnapshotForSave(config);
+        var pending = config.Rdp.Channels.Zip(snapshot.Rdp.Channels)
+            .Where(pair => pair.First?.AgentPort == 0).ToArray();
+        if (pending.Length > 0) snapshot.Rdp.AssignMissingAgentPorts();
+        manager.Save(snapshot, correlation);
+        PublishAgentPorts(config, pending, correlation);
     }
 
-    // 只补齐本次提交中仍属同一目标的端口。属性通知可能替换后续通道或抛错，不能回滚已发布的文件。
     private static void PublishAgentPorts(AppConfig config, (RdpChannel Live, RdpChannel Saved)[] pending,
         string correlation)
     {

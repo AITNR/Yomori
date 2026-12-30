@@ -62,7 +62,7 @@ class ReadOnlyPageSources(unittest.TestCase):
         self.check_no_live_sources(self.files)
         # Actual executable uses in interpolated strings also fail, unlike comments.
         changed = dict(self.files)
-        changed[DAILY_PLAN] = changed[DAILY_PLAN].replace("VM.SettingsSnapshot.AutoStartTasks", "VM.Config.AutoStartTasks")
+        changed[DAILY_PLAN] = changed[DAILY_PLAN] + '\nstring Invalid = $"value {VM.Config.Rdp}";\n'
         with self.assertRaises(AssertionError):
             self.check_no_live_sources(changed)
         changed[DAILY_PLAN] = self.files[DAILY_PLAN] + "\n// VM.Config.Tasks is not executable.\n"
@@ -70,7 +70,7 @@ class ReadOnlyPageSources(unittest.TestCase):
 
     def check_home(self, files):
         host = compact(executable(files[VM]))
-        self.assertIn("WatchHomeScopeTasks(Actionchanged)=>newPageCollectionSubscription(ScopeTasks,changed);", host)
+        self.assertNotIn("WatchHomeScopeTasks", host)
         self.assertIn("WatchHomeChannels(Actionchanged)=>newPageCollectionSubscription(Channels,changed);", host)
         self.assertIn("HasHomeChannels=>Channels.Count!=0;", host)
         self.assertIn("privatevoidOnChanged(object?sender,NotifyCollectionChangedEventArgse)=>Volatile.Read(ref_changed)?.Invoke();", host)
@@ -81,15 +81,16 @@ class ReadOnlyPageSources(unittest.TestCase):
         enter = body(files[HOME], "OnNavigatedTo(NavigationEventArgs e)")
         ordered(enter, "if (_isPageActive) return;", "_isPageActive = true;",
                 "_homeChannelsSubscription = VM.WatchHomeChannels(OnChannelsCollectionChanged);",
-                "_homeScopeTasksSubscription = VM.WatchHomeScopeTasks(OnScopeTasksCollectionChanged);", "RefreshAllStageWidgets();")
+                "RefreshAllStageWidgets();")
         leave = body(files[HOME], "OnNavigatedFrom(NavigationEventArgs e)")
         ordered(leave, "_isPageActive = false;", "_homeChannelsSubscription?.Dispose();", "_homeChannelsSubscription = null;",
-                "_homeScopeTasksSubscription?.Dispose();", "_homeScopeTasksSubscription = null;", "base.OnNavigatedFrom(e);")
+                "base.OnNavigatedFrom(e);")
         change = body(files[HOME], "OnVmPropertyChanged(object? sender, PropertyChangedEventArgs e)")
         ordered(change, "if (e.PropertyName is nameof(PageChange.Channels)) {", "_homeChannelsSubscription?.Dispose();",
                 "_homeChannelsSubscription = VM.WatchHomeChannels(OnChannelsCollectionChanged);", "RefreshAllStageWidgets();", "return;")
         self.assertEqual(body(files[HOME], "OnChannelsCollectionChanged()"), "if(_isPageActive){RefreshAllStageWidgets();}")
-        self.assertEqual(body(files[HOME], "OnScopeTasksCollectionChanged()"), "if(_isPageActive){RefreshTaskListsAndCta();}")
+        self.assertNotIn("WatchHomeScopeTasks", files[HOME])
+        self.assertIn("VM.CaptureHomeCalendar()", files[HOME])
         projection = body(files[VM], "CaptureHomeChannels()")
         ordered(projection, "foreach (var channel in Channels)", "var embedClient = GetSurfaceClient(channel.Id);",
                 "var mstscaxState = MstscaxState(channel.Id);", "var mstscaxLoggedIn = GetMstscaxSurface(channel.Id)?.IsLoginComplete == true;",
@@ -112,13 +113,18 @@ class ReadOnlyPageSources(unittest.TestCase):
         self.assertIn("CaptureStatsPageSourceLabels()=>Array.AsReadOnly(StatsSourcePlanner.Plan(Config.Rdp,null).Select(source=>source.Label).ToArray());", host)
         log = body(files[VM], "CaptureStatsTimelineLogSource(string source, string taskName,")
         ordered(log, "var rdp = Config.Rdp;", "var channel = ResolveStatsTimelineChannel(rdp, source, errorChannel, screenshotPath);",
-                "if (channel is null) return new(null, null);", "Config.Tasks.Where(task =>",
-                "string.Equals(task.DisplayName, taskName, StringComparison.OrdinalIgnoreCase)",
-                "channel == ExternalLogStore.LocalChannelTag ? !rdp.Enabled || string.IsNullOrEmpty(task.ChannelId)",
-                "rdp.Channels.Any(configured => configured.Id == task.ChannelId &&",
-                "Path.GetFileName(RdpChannelPaths.AgentBridgeDir(configured.User))", "StringComparison.OrdinalIgnoreCase",
-                ".Select(task => task.ScriptPath).Where(path => !string.IsNullOrWhiteSpace(path))",
-                ".Distinct(StringComparer.OrdinalIgnoreCase).ToArray();", "return new(channel, paths.Length == 1 ? paths[0] : null);")
+                "if (channel is null) return new(null, null);", "ReadHistoricalScriptPaths().Where(item =>",
+                "string.Equals(item.Channel, channel, StringComparison.OrdinalIgnoreCase)",
+                "string.Equals(item.Name, taskName, StringComparison.OrdinalIgnoreCase)",
+                ".Select(item => item.Path).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();",
+                "return new(channel, paths.Length == 1 ? paths[0] : null);")
+        history = body(files[VM], "private IReadOnlyList<(string Channel, string Name, string Path)> ReadHistoricalScriptPaths()")
+        ordered(history, "DispatchedScriptSources.Snapshot()", "doc = CalendarPlans.Read()",
+                "doc.Daily.Concat(doc.Week.Values.SelectMany(s => s)).Concat(doc.Days.Values.SelectMany(s => s))",
+                "allSlots.SelectMany(slot => slot.Queues)", "remote.Count != 1", "defs.Count != 1 || defs[0].Archived",
+                "bindings.Count > 1", "bindings[0].TargetKey != _calendar.CalendarTargetKey(id)",
+                "known.Contains", "group.Select(i => i.Scope +", "i.Definition).Distinct(StringComparer.OrdinalIgnoreCase).Count() != 1",
+                "group.Select(i => i.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count() != 1")
         channel = body(files[VM], "private static string? ResolveStatsTimelineChannel(")
         ordered(channel, "if (errorChannel.Length > 0) return errorChannel;", "if (source == StatsSourcePlanner.LocalLabel)",
                 "return ExternalLogStore.LocalChannelTag;", "StatsSourcePlanner.Plan(rdp, null)",
@@ -127,15 +133,13 @@ class ReadOnlyPageSources(unittest.TestCase):
                 "var screenshotBridge = Path.GetDirectoryName(screenshotDirectory);", "string.Equals(path, screenshotBridge, StringComparison.OrdinalIgnoreCase)",
                 "return Path.GetFileName(bridge ?? (bridgePaths.Length == 1 ? bridgePaths[0] : null));")
         archive = body(files[VM], "CaptureStatsTimelineArchiveSources()")
-        ordered(archive, "var rdp = Config.Rdp;", "var channels = rdp.Channels;", "!rdp.Enabled || string.IsNullOrEmpty(task.ChannelId)",
-                "RdpChannelPaths.Slug(channels.FirstOrDefault(channel => channel.Id == task.ChannelId)?.User)",
-                "Config.Tasks.Where(task => !string.IsNullOrWhiteSpace(task.ScriptPath)).ToLookup(TaskChannel, StringComparer.OrdinalIgnoreCase)",
+        ordered(archive, "var rdp = Config.Rdp;", "ReadHistoricalScriptPaths().ToLookup(item => item.Channel, StringComparer.OrdinalIgnoreCase)",
                 "StatsSourcePlanner.Plan(rdp, null).Where(source => source.Kind == StatsSourceKind.Bridge)",
                 "source.TimelineBridgePath ?? source.Path", ".Prepend((Channel: local, Label: StatsSourcePlanner.LocalLabel, Directory: AppPaths.LogDir))",
                 "sources.DistinctBy(source => source.Channel, StringComparer.OrdinalIgnoreCase)",
-                ".GroupBy(task => task.DisplayName, StringComparer.OrdinalIgnoreCase)",
-                ".Where(group => group.Select(task => task.ScriptPath).Distinct(StringComparer.OrdinalIgnoreCase).Count() == 1)",
-                ".ToDictionary(group => group.Key, group => group.First().ScriptPath, StringComparer.OrdinalIgnoreCase)", ".ToArray();")
+                ".GroupBy(task => task.Name, StringComparer.OrdinalIgnoreCase)",
+                ".Where(group => group.Select(task => task.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count() == 1)",
+                ".ToDictionary(group => group.Key, group => group.First().Path, StringComparer.OrdinalIgnoreCase)", ".ToArray();")
         page_log = body(files[STATS_LOG], "LoadTimelineErrorLogAsync(TimelineEvent item)")
         ordered(page_log, "VM.CaptureStatsTimelineLogSource(item.Source, item.Task, item.Error.Channel, item.Error.ScreenshotPath);",
                 "var channel = source.Channel;", "if (channel is null)", "return Task.Run(() => ReadTimelineErrorLog(item, channel) with { ScriptPath = source.ScriptPath });")
@@ -169,14 +173,14 @@ class ReadOnlyPageSources(unittest.TestCase):
                 "Content = ChannelName(id, channels), Tag = id", "foreach (var channel in channels) Add(channel.Id);", "return combo;")
         self.assertEqual(picker.count("CaptureCalendarPageChannels("), 1)
         for page in (DAILY_PLAN, WORKSPACE_CALENDAR):
-            self.assertIn("VM.SettingsSnapshot.AutoStartTasks", executable(files[page]))
+            self.assertNotIn("AutoStartTasks", executable(files[page]))
 
     def test_calendar_channel_choices_are_values_and_fresh_recheck_keeps_existing_matching(self):
         self.check_calendar(self.files)
 
     def test_lost_lease_stale_channel_and_ambiguous_stats_source_mutations_are_rejected(self):
         cases = (
-            (HOME, "_homeScopeTasksSubscription?.Dispose();", "_homeScopeTasksSubscription = null;", self.check_home),
+            (HOME, "_homeChannelsSubscription = null;", "// _homeChannelsSubscription = null;", self.check_home),
             (VM, "_source.CollectionChanged -= OnChanged;", "_changed = null;", self.check_home),
             (VM, "|| mstscaxLoggedIn;", "|| mstscaxState == MstscaxSurfaceState.Connected;", self.check_home),
             (VM, "paths.Length == 1 ? paths[0] : null", "paths.Length > 0 ? paths[0] : null", self.check_stats),

@@ -35,7 +35,6 @@ public sealed partial class HomePage : Page
 
     private bool _isPageActive;
     private IDisposable? _homeChannelsSubscription;
-    private IDisposable? _homeScopeTasksSubscription;
     private bool _showingQueueTab;
     private readonly ViewMotion _hudMotion = new();
     private bool _syncingDrawerSwitches;
@@ -62,7 +61,6 @@ public sealed partial class HomePage : Page
         VM.PropertyChanged += OnVmPropertyChanged;
         VM.ChannelMenuChanged += OnChannelsOrScopeChanged;
         _homeChannelsSubscription = VM.WatchHomeChannels(OnChannelsCollectionChanged);
-        _homeScopeTasksSubscription = VM.WatchHomeScopeTasks(OnScopeTasksCollectionChanged);
         if (App.MainWindow is not null)
         {
             App.MainWindow.WallpaperStateChanged += OnWindowWallpaperStateChanged;
@@ -85,7 +83,6 @@ public sealed partial class HomePage : Page
         _drawerNavigationGeneration++;
         _drawerDisplayedSettings = null;
         _drawerPendingSettings.Clear();
-        VM.ReleaseHomeQuickTasks();
         _bannerNoticeTimer?.Stop();
         _drawerBoard?.Stop();
         _drawerBoard = null;
@@ -94,8 +91,6 @@ public sealed partial class HomePage : Page
         VM.ChannelMenuChanged -= OnChannelsOrScopeChanged;
         _homeChannelsSubscription?.Dispose();
         _homeChannelsSubscription = null;
-        _homeScopeTasksSubscription?.Dispose();
-        _homeScopeTasksSubscription = null;
         if (App.MainWindow is not null)
         {
             App.MainWindow.WallpaperStateChanged -= OnWindowWallpaperStateChanged;
@@ -133,9 +128,7 @@ public sealed partial class HomePage : Page
             return;
         }
 
-        if (e.PropertyName is nameof(PageChange.SelectedScope)
-            or nameof(HomePageModel.ScopeOwnerText)
-            or nameof(HomePageModel.StatsAverageText)
+        if (e.PropertyName is nameof(HomePageModel.StatsAverageText)
             or nameof(HomePageModel.IsRunning)
             or nameof(HomePageModel.CanPause)
             or nameof(HomePageModel.PanelCurrentTask)
@@ -161,13 +154,6 @@ public sealed partial class HomePage : Page
         }
     }
 
-    private void OnScopeTasksCollectionChanged()
-    {
-        if (_isPageActive)
-        {
-            RefreshTaskListsAndCta();
-        }
-    }
 
     private void OnWindowWallpaperStateChanged(object? sender, EventArgs e)
     {
@@ -409,46 +395,17 @@ public sealed partial class HomePage : Page
     {
         HomeQuickTaskRows.Children.Clear();
         DrawerTaskRows.Children.Clear();
-        if (VM.CalendarModeActive)
-        {
-            ShowCalendarTasks();
-            return;
-        }
-
-        HeroStartLabel.Text = "一键开始日常";
-        DrawerTasksLabel.Text = "完整任务编排";
-        ToolTipService.SetToolTip(HeroLaunchButton, "按已启用通道与脚本队列在后台开始执行");
-        var resources = Application.Current.Resources;
-        var tasks = VM.CaptureHomeQuickTasks();
-
-        var enabledCount = tasks.Count(t => t.Enabled);
-        HeroTaskCountText.Text = tasks.Count == 0 ? "待添加" : $"{enabledCount} 项就绪";
-        DrawerScopeHeaderText.Text = string.IsNullOrWhiteSpace(VM.ScopeOwnerText)
-            ? "当前脚本队列"
-            : $"{VM.ScopeOwnerText} · 脚本队列";
-        DrawerScopeCountText.Text = $"{enabledCount} / {tasks.Count} 启用";
-
-        if (tasks.Count == 0)
-        {
-            HomeQuickTaskRows.Children.Add(CreateAddTaskPlaceholderButton());
-            DrawerTaskRows.Children.Add(CreateAddTaskPlaceholderButton());
-            return;
-        }
-
-        foreach (var task in tasks)
-        {
-            HomeQuickTaskRows.Children.Add(BuildQuickTaskRow(task, resources, compact: true));
-            DrawerTaskRows.Children.Add(BuildQuickTaskRow(task, resources, compact: false));
-        }
+        ShowCalendarTasks();
     }
 
-    private string TaskDestination => VM.CalendarModeActive ? "date-orchestration" : "tasks";
+    private string TaskDestination => "date-orchestration";
 
     private void ShowCalendarTasks()
     {
-        HeroStartLabel.Text = DrawerTasksLabel.Text = "查看今日安排";
+        HeroStartLabel.Text = "执行今日安排";
+        DrawerTasksLabel.Text = "查看今日安排";
         DrawerScopeHeaderText.Text = "今日日历";
-        ToolTipService.SetToolTip(HeroLaunchButton, "查看今天的时段与通道，确认后再启动");
+        ToolTipService.SetToolTip(HeroLaunchButton, "按今天所选编排执行；只启动通过预检的通道");
         try
         {
             var today = VM.CaptureHomeCalendar();
@@ -492,61 +449,6 @@ public sealed partial class HomePage : Page
         btn.Click += OnOpenTasks;
         return btn;
     }
-
-    private UIElement BuildQuickTaskRow(HomeQuickTaskView task, ResourceDictionary resources, bool compact)
-    {
-        var row = new Grid
-        {
-            ColumnSpacing = 8,
-            Padding = compact ? new Thickness(4, 2, 4, 2) : new Thickness(6, 5, 6, 5),
-        };
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-        var check = new CheckBox
-        {
-            MinWidth = 0,
-            Padding = new Thickness(0),
-            IsChecked = task.Enabled,
-            IsEnabled = !VM.IsRunning && task.CanToggleEnabled,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        var generation = _drawerNavigationGeneration;
-        check.Click += (s, _) =>
-        {
-            if (s is not CheckBox cb)
-            {
-                return;
-            }
-            var desired = cb.IsChecked == true;
-            if (!DispatcherQueue.TryEnqueue(() =>
-            {
-                if (!_isPageActive || generation != _drawerNavigationGeneration) return;
-                var saved = VM.SetHomeQuickTaskEnabled(task.Token, task.Enabled, desired, Guid.NewGuid().ToString("N"));
-                if (!_isPageActive || generation != _drawerNavigationGeneration) return;
-                if (!saved) ShowWallpaperToast(DispatcherQueue, "任务开关未保存，已恢复当前值。");
-                RefreshTaskListsAndCta();
-            }))
-                RefreshTaskListsAndCta();
-        };
-        Grid.SetColumn(check, 0);
-        row.Children.Add(check);
-
-        var title = new TextBlock
-        {
-            Text = task.DisplayName,
-            FontSize = compact ? 12.5 : 13,
-            Foreground = (Brush)resources[task.Enabled ? "YomoriTextPrimaryBrush" : "YomoriTextTertiaryBrush"],
-            VerticalAlignment = VerticalAlignment.Center,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        };
-        Grid.SetColumn(title, 1);
-        row.Children.Add(title);
-
-        return row;
-    }
-
-    // ---------------- 主启动胶囊与运行态切换 ----------------
 
     private void RefreshRunningState()
     {
@@ -684,16 +586,12 @@ public sealed partial class HomePage : Page
     {
         if (!_isPageActive) return;
         var snapshot = VM.SettingsSnapshot;
-        var calendar = VM.CalendarModeActive;
         var wasSyncing = _syncingDrawerSwitches;
         _syncingDrawerSwitches = true;
         try
         {
             _drawerDisplayedSettings = snapshot;
             DrawerShutdownSwitch.IsOn = _drawerPendingSettings.GetValueOrDefault(SettingKey.ShutdownAfterDone, snapshot.ShutdownAfterDone);
-            DrawerAutoStartSwitch.IsEnabled = !calendar;
-            DrawerAutoStartLabel.Text = calendar ? "日历模式下停用旧版自启" : "启动软件后自动开跑";
-            DrawerAutoStartSwitch.IsOn = !calendar && _drawerPendingSettings.GetValueOrDefault(SettingKey.AutoStartTasks, snapshot.AutoStartTasks);
             DrawerTrimRamSwitch.IsOn = _drawerPendingSettings.GetValueOrDefault(SettingKey.TrimWorkingSetOnIdle, snapshot.TrimWorkingSetOnIdle);
         }
         finally
@@ -705,9 +603,6 @@ public sealed partial class HomePage : Page
     private void OnDrawerShutdownToggled(object sender, RoutedEventArgs e) =>
         RequestDrawerSetting(SettingKey.ShutdownAfterDone, sender);
 
-    private void OnDrawerAutoStartToggled(object sender, RoutedEventArgs e) =>
-        RequestDrawerSetting(SettingKey.AutoStartTasks, sender);
-
     private void OnDrawerTrimRamToggled(object sender, RoutedEventArgs e) =>
         RequestDrawerSetting(SettingKey.TrimWorkingSetOnIdle, sender);
 
@@ -715,8 +610,7 @@ public sealed partial class HomePage : Page
     {
         if (!_isPageActive || _syncingDrawerSwitches || sender is not ToggleSwitch toggle ||
             _drawerDisplayedSettings is not { } displayed) return;
-        if (_drawerPendingSettings.ContainsKey(key) ||
-            (key == SettingKey.AutoStartTasks && VM.CalendarModeActive))
+        if (_drawerPendingSettings.ContainsKey(key))
         {
             SyncDrawerSwitches();
             return;
@@ -725,7 +619,6 @@ public sealed partial class HomePage : Page
         var (actual, revision) = key switch
         {
             SettingKey.ShutdownAfterDone => (displayed.ShutdownAfterDone, displayed.ShutdownAfterDoneRevision),
-            SettingKey.AutoStartTasks => (displayed.AutoStartTasks, displayed.AutoStartTasksRevision),
             SettingKey.TrimWorkingSetOnIdle => (displayed.TrimWorkingSetOnIdle, displayed.TrimWorkingSetOnIdleRevision),
             _ => throw new ArgumentOutOfRangeException(nameof(key)),
         };
@@ -753,7 +646,6 @@ public sealed partial class HomePage : Page
         if (!_isPageActive || generation != _drawerNavigationGeneration) return;
         try
         {
-            if (command.Key == SettingKey.AutoStartTasks && VM.CalendarModeActive) return;
             var result = VM.SetSettingsBoolean(command);
             if (!result.Saved && _isPageActive && generation == _drawerNavigationGeneration)
                 ShowWallpaperToast(DispatcherQueue, result.Error);

@@ -55,7 +55,10 @@ public sealed class CalendarStore
     public bool SaveImport(CalendarDocument doc, long expectedRevision)
         => SaveCore(doc, expectedRevision, allowLegacyRunImport: true);
 
-    private bool SaveCore(CalendarDocument doc, long expectedRevision, bool allowLegacyRunImport)
+    internal bool SaveGuardedImport(CalendarDocument doc, long expectedRevision, Func<bool> sourceStillCurrent) =>
+        SaveCore(doc, expectedRevision, allowLegacyRunImport: true, sourceStillCurrent: sourceStillCurrent);
+
+    private bool SaveCore(CalendarDocument doc, long expectedRevision, bool allowLegacyRunImport, Func<bool>? sourceStillCurrent = null)
     {
         if (doc is null) throw new ArgumentNullException(nameof(doc));
         var incoming = doc.Copy();
@@ -64,6 +67,7 @@ public sealed class CalendarStore
         using var held = AcquireLock();
         var current = Read();
         if (current.Revision != expectedRevision) return false;
+        if (sourceStillCurrent?.Invoke() == false) return false;
 
         var next = incoming;
         next.Revision = checked(current.Revision + 1);
@@ -92,6 +96,7 @@ public sealed class CalendarStore
         }
         next.Runs = runs;
 
+        if (sourceStillCurrent?.Invoke() == false) return false;
         Write(next);
         doc.Revision = next.Revision;
         doc.Migrated = next.Migrated;
@@ -183,7 +188,9 @@ public sealed class CalendarStore
     internal static bool IsOccupied(IEnumerable<CalendarRun> existingRuns, CalendarRun candidate) =>
         CalendarRunRules.IsStoredOccupied(existingRuns.Select(ToStoredRun), ToStoredRun(candidate));
 
-    private FileStream AcquireLock()
+    internal FileStream HoldTransactionLock() => AcquireLock(allowPending: true);
+
+    private FileStream AcquireLock(bool allowPending = false)
     {
         var directory = Path.GetDirectoryName(_path);
         if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
@@ -193,7 +200,13 @@ public sealed class CalendarStore
         {
             try
             {
-                return new FileStream(_lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                var held = new FileStream(_lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                if (!allowPending && File.Exists(Path.Combine(Path.GetDirectoryName(_path)!, "backups", "channel-removal", "pending.json")))
+                {
+                    held.Dispose();
+                    throw new InvalidOperationException("通道变更待恢复；暂不写入编排。");
+                }
+                return held;
             }
             catch (IOException error) when (Environment.TickCount64 < deadline)
             {

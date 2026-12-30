@@ -10,7 +10,7 @@ namespace Yomori.Models;
 ///
 /// 为什么不直接全导：分享配置时最容易出事的是**把本机的东西一起发出去**。
 /// 开机自启动、窗口大小、主题这些换台机器就没意义甚至有害；密码更不该默认躺在文件里。
-/// 所以导出变成"先勾再导"，默认勾最该分享的（任务 + 远程用户）。
+/// 所以导出变成"先勾再导"，默认勾最该分享的（远程用户，不含密码）。
 /// </summary>
 public sealed class ExportOptions
 {
@@ -18,9 +18,6 @@ public sealed class ExportOptions
     [JsonPropertyName("include_app_settings")]
     public bool IncludeAppSettings { get; set; }
 
-    /// <summary>任务设置：任务清单（脚本、参数、通道归属等）。</summary>
-    [JsonPropertyName("include_tasks")]
-    public bool IncludeTasks { get; set; } = true;
 
     /// <summary>
     /// 远程用户设置：RDP 主机、账户名、通道配置。
@@ -55,10 +52,6 @@ public sealed class ExportOptions
         Normalize();
 
         var parts = new List<string>();
-        if (IncludeTasks)
-        {
-            parts.Add("任务设置");
-        }
 
         if (IncludeAppSettings)
         {

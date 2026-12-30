@@ -302,7 +302,6 @@ public sealed partial class MainWindow : Window
 
     public object? CurrentPage => ContentFrame?.Content;
 
-    private bool _didInitialRemoteScopeSelect;
 
     public event EventHandler? WallpaperStateChanged;
 
@@ -510,8 +509,7 @@ public sealed partial class MainWindow : Window
         HeaderDriveGroup.Visibility = _headerDrive ? Visibility.Visible : Visibility.Collapsed;
         if (HeaderStartLabel.Text != HeaderStartCaption) HeaderStartLabel.Text = HeaderStartCaption;
         StartButton.Visibility = VM.IsRunning || VM.CanStop || _stopPending ? Visibility.Collapsed : Visibility.Visible;
-        StartButton.IsEnabled = !_headerDrive && !VM.CodexSessions.HeaderOwns && VM.CanStart && !LegacyStartBlocked;
-        if (ContentFrame?.Content is Views.TasksPage page) page.RefreshLegacyStartControls();
+        StartButton.IsEnabled = !_headerDrive && !VM.CodexSessions.HeaderOwns && VM.CanStart && !StartBlocked;
     }
 
     private void UpdateTitleBarCaptionColors(bool dark)
@@ -1487,7 +1485,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (TryGetScriptSettingsDraftTasksPage(out var tasksPage))
+        if (TryGetTaskSettingsDraftPage(out var tasksPage))
         {
             _ = RequestExitAfterScriptSettingsAsync(tasksPage!, diagnosticCorrelation);
             return;
@@ -1570,11 +1568,7 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            if (ContentFrame?.Content is Views.TasksPage leavingTasks)
-            {
-                leavingTasks.CommitAndFlushBeforeLeaving();
-            }
-            else if (ContentFrame?.Content is Views.ChannelsPage leavingChannels)
+            if (ContentFrame?.Content is Views.ChannelsPage leavingChannels)
             {
                 leavingChannels.CommitAndFlushBeforeLeaving();
             }
@@ -1606,7 +1600,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (TryGetScriptSettingsDraftTasksPage(out var tasksPage))
+        if (TryGetTaskSettingsDraftPage(out var tasksPage))
         {
             _ = StartAfterSavingScriptSettingsAsync(tasksPage!, updateTrayState: true);
             return;
@@ -1979,10 +1973,6 @@ public sealed partial class MainWindow : Window
         _isNarrowLayout = narrow;
         SideStatusPanel.Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
         BottomStatusStrip.Visibility = narrow ? Visibility.Visible : Visibility.Collapsed;
-        if (ContentFrame.Content is Views.TasksPage page)
-        {
-            page.SetNarrowLayout(narrow);
-        }
 
         UpdateCurrentChannelButton();
     }
@@ -2152,7 +2142,7 @@ public sealed partial class MainWindow : Window
         if (LocalSharing)
         {
             var action = new Button { Content = VM.CanStop ? "停止普通任务" : $"启动今日安排 · {PlanScopeLabel(_headerExecutionScope)}",
-                IsEnabled = !_stopPending && (VM.CanStop || VM.CanStart && !LegacyStartBlocked) };
+                IsEnabled = !_stopPending && (VM.CanStop || VM.CanStart && !StartBlocked) };
             bool stop = VM.CanStop;
             action.Click += (_, _) =>
             {
@@ -2185,7 +2175,7 @@ public sealed partial class MainWindow : Window
             CurrentChannelFlyout.Hide();
             if (!ReferenceEquals(origin, ContentFrame.Content) || generation != _channelFlyoutGeneration ||
                 origin is not FrameworkElement { IsLoaded: true } ||
-                _headerStarting || _legacyPageStarting || _scriptSettingsTransitionActive || _exiting) return;
+                _headerStarting || _scriptSettingsTransitionActive || _exiting) return;
             if (_headerDrive && !LocalSharing)
             {
                 SetDriveHeader(false);
@@ -2769,11 +2759,8 @@ public sealed partial class MainWindow : Window
     private void OnVmNavigationRequested(object? sender, string tag) =>
         ReceiveWindowEvent(() => NavigateTo(tag));
 
-    private void OnVmCalendarStartRequested() => ReceiveWindowEvent(() =>
-    {
-        if (ContentFrame.Content is Views.DailyOrchestrationPage page) page.ShowToday();
-        else NavigateTo("date-orchestration");
-    });
+    private void OnVmCalendarStartRequested() =>
+        ReceiveWindowEvent(() => { _ = StartTodayFromHeaderAsync(); });
 
     private void OnVmChannelMenuChanged(object? sender, EventArgs e) => RebuildChannelMenuItems();
 
@@ -2809,7 +2796,7 @@ public sealed partial class MainWindow : Window
 
             if (VM.IsRunning && !_wasRunning)
             {
-                Announce($"开始执行，共 {VM.LegacyScopeTaskCount} 项", assertive: false);
+                Announce("编排已开始执行", assertive: false);
             }
             else if (!VM.IsRunning && _wasRunning)
             {
@@ -3193,7 +3180,7 @@ public sealed partial class MainWindow : Window
 
         if (string.Equals(tag, _currentTag, StringComparison.Ordinal))
         {
-            if (ContentFrame.Content is Views.TasksPage && !_scriptSettingsTransitionActive && TryGetScriptSettingsDraftTasksPage(out var tasksPage))
+            if (ContentFrame.Content is Views.TaskWorkspacePage && !_scriptSettingsTransitionActive && TryGetTaskSettingsDraftPage(out var tasksPage))
             {
                 _ = LeaveScriptSettingsWithoutNavigationAsync(tasksPage!);
             }
@@ -3214,6 +3201,7 @@ public sealed partial class MainWindow : Window
 
     private void NavigateTo(string tag, bool animate = true)
     {
+        if (tag == "tasks") tag = "task-library"; // Historic links open the library, never a legacy queue.
         tag = NormalizeNavigationTag(tag);
 
         if (string.Equals(_currentTag, tag, StringComparison.Ordinal))
@@ -3233,7 +3221,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (TryGetScriptSettingsDraftTasksPage(out var tasksPage))
+        if (TryGetTaskSettingsDraftPage(out var tasksPage))
         {
             _ = NavigateToAfterScriptSettingsAsync(tasksPage!, tag, animate);
             return;
@@ -3335,13 +3323,6 @@ public sealed partial class MainWindow : Window
 
         switch (tag)
         {
-            case "tasks":
-                ContentFrame.Navigate(typeof(Views.TasksPage));
-                if (ContentFrame.Content is Views.TasksPage tasksPage)
-                {
-                    tasksPage.SetNarrowLayout(_isNarrowLayout);
-                }
-                break;
             case "task-library":
                 ContentFrame.Navigate(typeof(Views.TaskWorkspacePage), tag);
                 break;
@@ -3549,7 +3530,7 @@ public sealed partial class MainWindow : Window
     private void OnStartClicked(object sender, RoutedEventArgs e)
     {
         if (_headerDrive || VM.CodexSessions.HeaderOwns) return;
-        if (_headerStarting || _legacyPageStarting || _stopPending || _scriptSettingsTransitionActive || _exiting || !VM.CanStart) return;
+        if (_headerStarting || _stopPending || _scriptSettingsTransitionActive || _exiting || !VM.CanStart) return;
         if (HeaderStartLabel.Text != HeaderStartCaption) { SyncHeaderRunVisibility(); return; }
         _ = StartTodayFromHeaderAsync();
     }

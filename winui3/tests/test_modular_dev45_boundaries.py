@@ -25,7 +25,8 @@ class Dev45Boundaries(unittest.TestCase):
         owner = read('Application/Runs/RunSessionOwner.cs')
         self.assertEqual(vm.count('Runs.Observe('), 1)
         self.assertEqual((owner + vm).count('RunLifecycle.Observe('), 1)
-        self.assertIn('new McpRunPort(owner.Runs,', read('App.xaml.cs'))
+        self.assertIn('new McpLiveRuns(', read('App.xaml.cs'))
+        self.assertIn('owner.Runs.StartPending, owner.Runs.Stop', read('App.xaml.cs'))
         self.assertNotIn('McpStartHost(', read('App.xaml.cs'))
         self.assertIn('RunOnUiThreadSync(Observe,', vm)
 
@@ -42,8 +43,8 @@ class Dev45Boundaries(unittest.TestCase):
         settings = read('Views/SettingsPage.xaml.cs')
         self.assertNotRegex(settings, r'VM\.(?:SettingsSnapshot|SetSettingsBoolean|CalendarModeActive)\b')
         self.assertIn('Preferences.SetSettingsBoolean(command)', settings)
-        self.assertIn('App.CreateLegacyTaskSession()', read('Views/TasksPage.LegacyProjection.cs'))
-        self.assertNotIn('CreateLegacyTaskPageSession(', read('ViewModels/MainViewModel.LegacyTasks.cs'))
+        self.assertIn('_form.AttachLibrary(this)', read('Views/TaskWorkspacePage.xaml.cs'))
+        self.assertFalse((APP / 'ViewModels/MainViewModel.LegacyTasks.cs').exists())
 
     def test_views_depend_on_their_own_contracts(self):
         for path in (APP / 'Views').rglob('*'):
@@ -51,13 +52,13 @@ class Dev45Boundaries(unittest.TestCase):
                 with self.subTest(path=path.name):
                     self.assertNotRegex(read(path), r'\b(?:MainViewModel|App\.ViewModel|VM\.(?:Config|RdpSettings|CalendarPlans|Sessions|Tasks))\b')
         self.assertNotIn('MainViewModel', read('ViewModels/HomePageModel.cs'))
-        self.assertIn('ILegacyTaskSession LegacyTasks', read('Views/TasksPage.LegacyProjection.cs'))
+        self.assertIn('EditorTask => LibraryOwner?.Draft', read('Views/TaskEditorControl.LibraryEditor.cs'))
         bindings = read('ViewModels/MainViewModel.PageBindings.cs')
         self.assertIn('ILogsPage.FilteredLogLines => _logRows ??= new(FilteredLogLines)', bindings)
         self.assertIn('IStatsPage.StatsRuns => StatsRuns;', bindings)
         imports = read('ViewModels/MainViewModel.CalendarImport.cs')
-        self.assertIn('CalendarImportCommands ICalendarPage.Imports => _imports ??= new(', imports)
-        self.assertIn('BackupCalendarImport, CalendarPlans.SaveImport,', imports)
+        self.assertIn('ICalendarPage.ImportHistoricalQueue(', imports)
+        self.assertIn('LegacyQueueRetirement.ImportSelected(', imports)
         self.assertNotIn('SaveCalendarImport(', bindings + read('ViewModels/PageContracts.cs'))
         self.assertIn('var sessions = vm.CaptureSessions();', read('Views/MainWindow.xaml.cs'))
         surface = read('ViewModels/SurfacePageContracts.cs')
@@ -113,7 +114,7 @@ class Dev45Boundaries(unittest.TestCase):
         project = ET.parse(runner / 'RunnerMemoryChecks.csproj')
         paths = [(runner / part.replace('\\', '/')).resolve() for item in project.iter('Compile')
                  for part in item.attrib['Include'].split(';') if '*' not in part]
-        for name in ('Application/Runs/RunLifecycle', 'Application/Runs/McpQueue', 'Services/SurfaceCapabilities',
-                     'Services/ScriptRunner', 'Application/Editing/ChannelRemovalPlan', 'Application/Editing/TaskListEdits',
+        for name in ('Application/Runs/RunLifecycle', 'Application/Runs/McpLiveRuns', 'Services/SurfaceCapabilities',
+                     'Services/ScriptRunner', 'Application/Editing/ChannelRemovalPlan', 'Application/Editing/TaskEditHistory',
                      'Services/McpEditPort', 'Application/Editing/ScriptPackageWorkspace', 'Services/ScriptWorkspaceFiles'):
             self.assertEqual(paths.count((APP / (name + '.cs')).resolve()), 1, name)

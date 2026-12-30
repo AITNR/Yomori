@@ -7,6 +7,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/Yomori.App/Models/CalendarEntryRules.cs" Link="Production/Models/CalendarEntryRules.cs" />
+    <Compile Include="../../src/Yomori.App/Models/CalendarStepSelection.cs" Link="Production/Models/CalendarStepSelection.cs" />
     <Compile Include="../../src/Yomori.App/Models/CalendarDispatchBinding.cs" Link="Production/Models/CalendarDispatchBinding.cs" />
     <Compile Include="../../src/Yomori.App/Models/CalendarPlan.cs" Link="Production/Models/CalendarPlan.cs" />
     <Compile Include="../../src/Yomori.App/Models/DailyOrchestration.cs" Link="Production/Models/DailyOrchestration.cs" />

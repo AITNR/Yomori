@@ -144,7 +144,7 @@ internal static class WorkingSetTrimChecks
             var config = JsonSerializer.Deserialize<AppConfig>(json)!;
             config.Sanitize();
             Expect(config.TrimWorkingSetOnIdle == enabled, $"Old setting did not load: {json}");
-            var copy = config.CloneWithTasks(Array.Empty<TaskConfig>());
+            var copy = System.Text.Json.JsonSerializer.Deserialize<AppConfig>(System.Text.Json.JsonSerializer.Serialize(config))!;
             Expect(copy.TrimWorkingSetOnIdle == enabled, $"Config clone changed the setting: {json}");
             using var saved = JsonDocument.Parse(JsonSerializer.Serialize(copy));
             Expect(saved.RootElement.GetProperty(key).GetBoolean() == enabled, "Saving must retain the legacy key and value.");

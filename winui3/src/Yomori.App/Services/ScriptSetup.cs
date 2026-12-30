@@ -58,13 +58,6 @@ internal sealed record ScriptRequest(string Action, string? ProjectId, string? C
 
 internal static class ScriptSetup
 {
-    internal static string LegacyTaskRef(int index, TaskConfig task)
-    {
-        var copy = task.Clone();
-        copy.McpTaskId = null;
-        return Digest(new { index, task = copy });
-    }
-
     internal static string Digest(object value) => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(value)));
 
     internal static string EntryType(string path) => Path.GetExtension(path).ToLowerInvariant() switch
@@ -180,90 +173,4 @@ internal static class ScriptSetup
         }
     }
 
-    internal static void CopyBinding(TaskConfig from, TaskConfig to)
-    {
-        to.Name = from.Name;
-        to.Enabled = from.Enabled;
-        to.ScriptProjectId = from.ScriptProjectId;
-        to.ScriptPath = from.ScriptPath;
-        to.UseArgs = from.UseArgs;
-        to.Args = from.Args;
-        to.LaunchPresetId = from.LaunchPresetId;
-        to.LaunchPresetRev = from.LaunchPresetRev;
-        to.TimeoutMinutes = from.TimeoutMinutes;
-        to.WaitMode = from.WaitMode;
-        to.WindowProcessKeyword = from.WindowProcessKeyword;
-        to.WindowKeywords = new(from.WindowKeywords);
-        to.ProcessKeywords = new(from.ProcessKeywords);
-        to.LauncherProcess = from.LauncherProcess;
-        to.MainProcess = from.MainProcess;
-        to.GameProcess = from.GameProcess;
-        to.CleanupPresetId = from.CleanupPresetId;
-        to.CleanupRev = from.CleanupRev;
-        to.ExternalLogEnabled = from.ExternalLogEnabled;
-        to.ExternalLogPath = from.ExternalLogPath;
-        to.ExternalLogPattern = from.ExternalLogPattern;
-        to.ExternalLogEncoding = from.ExternalLogEncoding;
-        to.ExternalLogFollowTail = from.ExternalLogFollowTail;
-        to.ExternalLogRecursive = from.ExternalLogRecursive;
-        to.ExternalLogKeywords = new(from.ExternalLogKeywords);
-        to.ExternalLogPresetId = from.ExternalLogPresetId;
-        to.ExternalLogRev = from.ExternalLogRev;
-    }
-
-    internal static bool SaveEdit(IList<TaskConfig> tasks, IReadOnlyList<RdpChannel> channels,
-        TaskConfig? current, TaskConfig draft, Func<bool> save, out Func<bool> undo)
-    {
-        undo = () => false;
-        var before = current?.Clone();
-        var orders = tasks.Select(t => (Task: t, t.Order)).ToArray();
-        TaskConfig? finish = null;
-        var saved = false;
-        try
-        {
-            if (current is null)
-            {
-                draft.Order = tasks.Count + 1;
-                tasks.Add(draft);
-                finish = TaskScopePlanner.EnsureFinishTask(tasks, draft.ChannelId, channels);
-            }
-            else CopyBinding(draft, current);
-            saved = save();
-        }
-        finally
-        {
-            if (!saved)
-            {
-                if (finish is not null) tasks.Remove(finish);
-                if (current is null) tasks.Remove(draft);
-                else CopyBinding(before!, current);
-                foreach (var item in orders) item.Task.Order = item.Order;
-            }
-        }
-        if (!saved) return false;
-        var originalFinish = finish is null ? null : Digest(finish);
-        undo = () =>
-        {
-            var target = current ?? draft;
-            var index = tasks.IndexOf(target);
-            if (index < 0) return true;
-            var previous = target.Clone();
-            var undoOrders = tasks.Select(t => (Task: t, t.Order)).ToArray();
-            var finishIndex = finish is null ? -1 : tasks.IndexOf(finish);
-            if (current is not null) CopyBinding(before!, current);
-            else
-            {
-                tasks.RemoveAt(index);
-                if (finish is not null && finishIndex >= 0 && Digest(finish) == originalFinish &&
-                    !tasks.Any(t => t != finish && t.ChannelId == finish.ChannelId)) tasks.Remove(finish);
-            }
-            if (save()) return true;
-            if (current is null) tasks.Insert(index, draft);
-            else CopyBinding(previous, current);
-            if (finishIndex >= 0 && !tasks.Contains(finish!)) tasks.Insert(finishIndex, finish!);
-            foreach (var item in undoOrders) item.Task.Order = item.Order;
-            return false;
-        };
-        return true;
-    }
 }

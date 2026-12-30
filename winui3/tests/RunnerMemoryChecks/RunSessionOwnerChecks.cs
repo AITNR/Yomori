@@ -136,9 +136,7 @@ internal static class RunSessionOwnerChecks
     {
         var effects = new Effects();
         var owner = new RunSessionOwner(effects);
-        var port = new McpRunPort(owner, () => new AppConfig(), () => [], () => false, () => { },
-            _ => { }, () => "", () => "", () => "");
-        var queue = new McpQueue(port, null!); // Stop does not edit configuration.
+        var queue = new McpLiveRuns(() => [], () => owner.Evidence, () => owner.IsRunning, () => owner.StartPending, owner.Stop);
         var a = new ChannelPlan(new RdpChannel { Id = "a", User = "one" }, [new TaskConfig()]);
         var b = new ChannelPlan(new RdpChannel { Id = "b", User = "two" }, [new TaskConfig()]);
         var original = owner.Batch;
@@ -277,9 +275,7 @@ internal static class RunSessionOwnerChecks
                 batch.TryReserveLaunch(session, "cmd") && owner.AuthorizeRemote(batch, session, "cmd"), "Bound remote write");
             var duplicate = channel.Clone();
             duplicate.Id = "a0b1c2d4";
-            var port = new McpRunPort(owner, () => new AppConfig(), () => [], () => false, () => { },
-                _ => { }, () => "", () => "", () => "");
-            Check(!port.Append(new ChannelPlan(duplicate, remote.Tasks)) && batch.PendingCount == 1,
+            Check(!owner.CanAdmitRemote(duplicate) && batch.PendingCount == 1,
                 "MCP must not append the same endpoint under another channel id");
             var key = new CodexObservationGuard.Target(channel.Id, "", 25);
             var writer = CodexObservationGuard.BeginWrite(key);

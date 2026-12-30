@@ -63,6 +63,9 @@ public sealed partial class YomoriMcpServer
 
     private async Task<object> ScriptsAsync(JsonElement args)
     {
+        if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("action", out var operation) &&
+            operation.ValueKind == JsonValueKind.String && operation.GetString() is "task_create" or "task_update")
+            return ScriptError("legacy_queue_retired", "使用带令牌和修订号的 yomori_config calendar_task_create 或 calendar_task_update；创建定义不会排期。", "LEGACY_QUEUE_RETIRED");
         var diagnosticId = Guid.NewGuid().ToString("N")[..12];
         ScriptRequest request;
         try { request = ScriptRequest.Parse(args); }
@@ -132,11 +135,16 @@ public sealed partial class YomoriMcpServer
         if (request.ChannelId is not null && channel is null)
             return ScriptError("invalid_channel", $"找不到通道「{request.ChannelId}」。");
 
-        var refs = _edits.Tasks.Select((task, index) => (task, index))
-            .Where(r => r.task.IsScriptTask && (channel is null || string.Equals(r.task.ChannelId, channel.Id, StringComparison.OrdinalIgnoreCase)))
-            .Select(r => new { r.task, id = ScriptSetup.LegacyTaskRef(r.index, r.task) }).ToArray();
-        var paths = _edits.Tasks.Where(t => t.IsScriptTask && t.ScriptProjectId is not null)
-            .ToLookup(t => t.ScriptProjectId!, t => t.ScriptPath);
+        var doc = _calendar.Read();
+        var refs = doc.Library.Where(t => !t.Archived && t.Task.IsScriptTask && t.Task.ScriptProjectId is not null)
+            .GroupBy(t => t.Id, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() == 1)
+            .Select(g => (id: g.Key, task: g.Single().Task)).ToArray();
+        var bindings = doc.Bindings.Where(b => !string.IsNullOrWhiteSpace(b.ScriptPath) && !string.IsNullOrWhiteSpace(b.TargetKey) &&
+            string.Equals(_calendar.TargetKey(b.ChannelId), b.TargetKey, StringComparison.OrdinalIgnoreCase))
+            .GroupBy(b => (b.TaskId, b.ChannelId)).Where(g => g.Count() == 1).Select(g => g.Single());
+        var paths = refs.Select(r => (project: r.task.ScriptProjectId!, path: r.task.ScriptPath))
+            .Concat(from r in refs join b in bindings on r.id equals b.TaskId select (r.task.ScriptProjectId!, b.ScriptPath!))
+            .ToLookup(r => r.Item1, r => r.Item2);
         var registrations = _scripts.Entries;
         IEnumerable<string> Known(string id) => paths[id].Concat(registrations?.GetValueOrDefault(id) ?? []);
 
@@ -146,7 +154,7 @@ public sealed partial class YomoriMcpServer
         if (read)
         {
             var summaries = refs.Where(r => request.ProjectId is null || r.task.ScriptProjectId == request.ProjectId)
-                .Select(r => new { taskRef = r.id, taskId = r.task.McpTaskId, projectId = r.task.ScriptProjectId, channelId = r.task.ChannelId,
+                .Select(r => new { taskRef = r.id, taskId = r.id, projectId = r.task.ScriptProjectId,
                     projectHint = ScriptSetup.ProjectHint(library, r.task),
                     game = projects.FirstOrDefault(p => p.Id == r.task.ScriptProjectId)?.Game,
                     script = projects.FirstOrDefault(p => p.Id == r.task.ScriptProjectId)?.Name,
@@ -164,57 +172,6 @@ public sealed partial class YomoriMcpServer
         var entries = await Task.Run(() => ScriptSetup.Entries(library, project, PackageRoot, Known(project.Id)).ToList(), lifetime);
         var entry = request.EntryId is not null ? entries.SingleOrDefault(e => e.Id == request.EntryId) : null;
         if (request.EntryId is not null && entry is null) return ScriptError("stale", "找不到指定的 entryId，请重新查询 installed。");
-
-        if (request.Action is "task_create" or "task_update")
-        {
-            TaskConfig? current = null;
-            if (request.Action == "task_update")
-            {
-                current = refs.FirstOrDefault(r =>
-                    (request.TaskId is not null && string.Equals(r.task.McpTaskId, request.TaskId, StringComparison.OrdinalIgnoreCase))
-                    || (request.TaskRef is not null && r.id == request.TaskRef))?.task;
-                if (current is null) return ScriptError("not_found", "找不到要更新的脚本任务，请传有效的 taskId 或 taskRef。");
-            }
-
-            var targetPath = entry?.Path ?? request.Path ?? current?.ScriptPath;
-            if (string.IsNullOrWhiteSpace(targetPath))
-                return ScriptError("invalid_arguments", "请提供 entryId 或本机脚本路径 path。");
-
-            LaunchChoice? choice = null;
-            LaunchLogPlan? logPlan = entry?.Log;
-            if (entry is not null)
-            {
-                choice = request.PresetId is not null
-                    ? entry.Choices.FirstOrDefault(c => c.Key == request.PresetId)
-                    : entry.Choices.FirstOrDefault(c => c.Primary) ?? entry.Choices.FirstOrDefault();
-                if (request.PresetId is not null && choice is null)
-                    return ScriptError("invalid_preset", "未找到指定的启动预设。");
-            }
-            else if (File.Exists(targetPath))
-            {
-                var profile = LaunchPresetStore.BuildProfile(targetPath, library);
-                var resolved = LaunchPresetResolver.ForProject(library, project, targetPath);
-                var choices = LaunchPresetResolver.BuildChoices(resolved, profile, out _).Where(c => c.Verified).ToList();
-                logPlan = LaunchPresetResolver.ResolveLog(library, resolved, profile, targetPath, useKnownLogLocation: true);
-                if (request.PresetId is not null) choice = choices.FirstOrDefault(c => c.Key == request.PresetId);
-            }
-
-            var draft = current?.Clone() ?? ScriptSetup.NewScript(project, channel!.Id, enabled: request.Enabled ?? true);
-            draft.ScriptProjectId = project.Id;
-            if (!string.IsNullOrWhiteSpace(request.Name)) draft.Name = request.Name;
-            ScriptSetup.Bind(draft, targetPath, choice, logPlan, library.Rev);
-            if (request.Args is not null)
-            {
-                draft.UseArgs = request.Args.Length > 0;
-                draft.Args = request.Args;
-            }
-            if (request.Enabled is { } enabled) draft.Enabled = enabled;
-
-            return _scripts.Save(current, draft, diagnosticId)
-                ? Ok(new { status = "saved", taskId = draft.McpTaskId, channelId = draft.ChannelId, name = draft.Name,
-                    path = draft.ScriptPath, presetId = draft.LaunchPresetId, useArgs = draft.UseArgs, args = draft.Args, enabled = draft.Enabled })
-                : ScriptError("save_failed", $"保存失败，未应用任务修改。诊断编号 {diagnosticId}");
-        }
 
         if (entry is not null && !entry.Managed) return ScriptError("manual_required", "非受管安装请直接重新导入或手动更新目录。");
         if (entry is null && (entries.Count != 0 || Directory.Exists(ScriptSetup.Folder(PackageRoot, project))))

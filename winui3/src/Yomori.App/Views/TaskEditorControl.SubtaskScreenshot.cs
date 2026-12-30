@@ -11,11 +11,10 @@ using Windows.Storage.Streams;
 using Yomori.Models;
 using Yomori.Services;
 using Path = System.IO.Path;
-using SubtaskEditToken = Yomori.ViewModels.SubtaskEditToken;
 
 namespace Yomori.Views;
 
-public sealed partial class TasksPage
+public sealed partial class TaskEditorControl
 {
     private bool _capturingSubtaskScreenshot;
 
@@ -94,7 +93,7 @@ public sealed partial class TasksPage
 
     private async Task DecodeAndEditScreenshotAsync(SubtaskConfig draft, SubtaskWindowCapture.Snapshot snapshot,
         BitmapImage bitmap, InMemoryRandomAccessStream stream, string diagnosticId, long generation,
-        SubtaskEditToken? token, SubtaskConfig? expected)
+        object? token, SubtaskConfig? expected)
     {
         stream.Seek(0);
         await bitmap.SetSourceAsync(stream);
@@ -102,7 +101,7 @@ public sealed partial class TasksPage
     }
 
     private Task EditScreenshotAsync(SubtaskConfig draft, SubtaskWindowCapture.Snapshot snapshot, BitmapImage bitmap,
-        string diagnosticId, long generation, SubtaskEditToken? token, SubtaskConfig? expected)
+        string diagnosticId, long generation, object? token, SubtaskConfig? expected)
     {
         if (!IsCurrentPage(generation) || !IsEditingScreenshot(draft)) return Task.CompletedTask;
         var image = new Image { Source = bitmap, Stretch = Stretch.Fill, IsHitTestVisible = false };
@@ -192,7 +191,7 @@ public sealed partial class TasksPage
     }
 
     private bool SaveScreenshotPoint(SubtaskConfig draft, SubtaskWindowCapture.Snapshot snapshot, double x, double y,
-        string diagnosticId, SubtaskEditToken? token, SubtaskConfig? expected)
+        string diagnosticId, object? token, SubtaskConfig? expected)
     {
         if (_editingSubtaskParent is not { } parent || _editingSubtaskSource is not { } source) return false;
         var index = parent.Subtasks.IndexOf(source);
@@ -205,7 +204,7 @@ public sealed partial class TasksPage
             updated[index].ProfilePath = profile;
             updated[index].Sanitize();
             return SaveSubtasksWithUndo(parent, updated, token: token);
-        }, profile => LibraryOwner is null ? LegacyTasks.IsProfileReferenced(parent, profile) :
+        }, profile =>
             !IsEditorTarget(parent) ? null : parent.Subtasks.Any(step => string.Equals(step.ProfilePath, profile, StringComparison.OrdinalIgnoreCase)));
         if (!result.Saved)
         {
@@ -230,4 +229,5 @@ public sealed partial class TasksPage
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr window);
+
 }

@@ -12,30 +12,25 @@ def app(path):
 
 class ReductionWiring(unittest.TestCase):
     def test_task_creation_and_script_intent(self):
-        vm = app('ViewModels/MainViewModel.cs')
-        create = vm.split('public void AddTaskToScope()', 1)[1].split('public SubtaskConfig? AddSubtaskToSelectedParent()', 1)[0]
-        self.assertEqual(create.count('TaskListEdits.InsertDraft('), 1)
-        self.assertNotIn('new TaskConfig', create)
-        self.assertEqual(create.count('RefreshChannelScopes();'), 1)
-        self.assertIn('!CanEdit', create)
-        catalog = app('Views/TasksPage.ScriptCatalog.cs')
-        tasks = catalog + app('Views/TasksPage.xaml.cs')
-        self.assertEqual(tasks.count('TryCaptureScriptIntent(task, out var intent)'), 3)
-        self.assertEqual(tasks.count('LegacyTasks.CaptureDraftIntent(task)'), 1)
-        self.assertEqual(tasks.count('LegacyTasks.IsDraftIntentCurrent(task, intent)'), 3)
-        self.assertNotIn('CanSetScriptPath(TaskConfig task, string channelId)', catalog)
-        checks = (TESTS / 'RunnerMemoryChecks/TaskEditingChecks.cs').read_text(encoding='utf-8-sig')
-        self.assertIn('DraftInsertionAndAccess();', checks)
+        library = app('Services/TaskLibrarySession.cs')
+        self.assertIn("SetNewDraft(NormalizeForLibrary(task, resetIdentity: true))", library)
+        self.assertIn("EnsureCanReplaceDraft()", library)
+        catalog = app('Views/TaskEditorControl.ScriptCatalog.cs')
+        self.assertIn("IsCurrentPage(generation) && VM.CanEdit && IsEditorTarget(task)", catalog)
+        self.assertIn("task.ScriptPath == originalPath", catalog)
+        self.assertIn("remote == ScriptRunsOnRemoteHost(task)", catalog)
+        self.assertNotIn("LegacyTasks", catalog)
+        self.assertNotIn("CanSetScriptPath(TaskConfig task, string channelId)", catalog)
 
     def test_edit_policy_preserves_entry_contracts(self):
-        for path in ('Application/Editing/ApplyTaskToggles.cs', 'Application/Editing/TaskMoves.cs',
-                     'ViewModels/MainViewModel.LegacyTasks.cs'):
-            self.assertIn('TaskEditPolicy.Live(', app(path))
-        self.assertIn('TaskEditPolicy.CanPatch(', app('ViewModels/MainViewModel.McpConfiguration.cs'))
-        self.assertIn('Set(() => task.Enabled = from.Enabled)', app('Application/Editing/TaskListEdits.cs'))
+        self.assertIn('!_calendar.Editable || !SkyListenerCurrent(listener)', app('Services/YomoriMcpServer.CalendarTasks.cs'))
+        self.assertIn("CalendarEntryRules.CanSetEnabled", app("Services/YomoriMcpServer.CalendarTasks.cs"))
+        self.assertIn("CalendarEntryRules.TryMoveAcross", app("Views/DailyOrchestrationPage.Channels.cs"))
+        self.assertIn("if (LibraryBusy) return false;", app("Views/TaskEditorControl.LibraryEditor.cs"))
+        self.assertIn("ReferenceEquals(token, _editingSubtaskToken)", app("Views/TaskEditorControl.xaml.cs"))
 
     def test_control_port_preserves_underlying_owner(self):
-        for path in ('Application/Runs/RunSessionOwner.cs', 'Application/Runs/McpRunPort.cs',
+        for path in ('Application/Runs/RunSessionOwner.cs',
                      'ViewModels/MainViewModel.RunEffects.cs', 'ViewModels/MainViewModel.Codex.cs'):
             self.assertNotIn('CodexObservationGuard.Writer', app(path))
             self.assertIn('IChannelControlLease', app(path))

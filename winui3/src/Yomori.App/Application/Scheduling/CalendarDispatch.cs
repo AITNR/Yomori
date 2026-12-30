@@ -13,12 +13,11 @@ namespace Yomori.UseCases.Scheduling;
 internal interface ICalendarEffects
 {
     bool OnOwnerThread { get; }
-    bool DailyStarting { get; }
+    bool ConfigurationTransitionPending => false;
     bool TransferBusy { get; }
     bool LocalEnabled { get; }
     RdpConfig Rdp { get; }
     DateTimeOffset Now { get; }
-    DailyPlanDocument ReadLegacy();
     void AppendLog(string message);
     Task OnOwner(Action action, string? correlation = null, string operation = "calendar-start");
     void Post(Action action, string? correlation = null, string operation = "calendar-post");
@@ -206,7 +205,8 @@ internal sealed class CalendarDispatch(CalendarScheduler scheduler, CalendarStor
         string? channelId = null, bool automatic = false, Func<bool>? stillCurrent = null,
         ChannelLaunchPolicy policy = ChannelLaunchPolicy.OnlineOnly,
         CalendarExecutionScope executionScope = CalendarExecutionScope.Date,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, IReadOnlyList<int>? stepOrdinals = null,
+        Action<string[],string[]>? reportAdmission = null)
     {
         if (Interlocked.CompareExchange(ref _calendarStartGate, 1, 0) != 0)
             return "当前正在启动一个日历时段，请稍后再试。";
@@ -232,7 +232,7 @@ internal sealed class CalendarDispatch(CalendarScheduler scheduler, CalendarStor
             }
             var normalizedSlotId = (slotId ?? string.Empty).Trim();
             if (normalizedSlotId.Length == 0) return "缺少时段 ID，无法启动。";
-            if (effects.DailyStarting || Runs.StartPending ||
+            if (Runs.StartPending ||
                 effects.TransferBusy || (IsRunning && _runAbortRequested))
                 return "当前正在启动、停止或传输脚本，请稍后再试。";
             Runs.BeginPreparation();
@@ -243,7 +243,9 @@ internal sealed class CalendarDispatch(CalendarScheduler scheduler, CalendarStor
                 automatic, effects.Now, executionScope, out var slot);
             if (validation is not null) return validation;
 
-            var initial = ResolveCalendarSlot(doc, slot!, channelId, checkedTargets: null, policy: policy);
+            var selectionError = CalendarStepSelection.Select(slot!, channelId, stepOrdinals, out var requestedSlot);
+            if (selectionError is not null) return selectionError;
+            var initial = ResolveCalendarSlot(doc, requestedSlot, channelId, checkedTargets: null, policy: policy);
             var targets = initial.Where(item => item.Ready && !item.Local && item.Channel is not null)
                 .Select(item => new CalendarCheckedTarget(item.ChannelId, item.TargetKey,
                     GetAgentTarget(item.Channel!), false, item.Channel!.Clone(), item.Channel!))
@@ -277,7 +279,7 @@ internal sealed class CalendarDispatch(CalendarScheduler scheduler, CalendarStor
                 }
                 result = CompleteCalendarStart(day, normalizedSlotId, expectedRevision, channelId,
                     automatic, checkedTargets, policy, executionScope,
-                    () => CalendarPreflightCurrent(generation, stillCurrent, generationToken) && ControlCurrent());
+                    () => CalendarPreflightCurrent(generation, stillCurrent, generationToken) && ControlCurrent(), stepOrdinals, reportAdmission);
             });
             return result;
         }
@@ -302,7 +304,7 @@ internal sealed class CalendarDispatch(CalendarScheduler scheduler, CalendarStor
 
     private bool CalendarPreflightCurrent(long generation, Func<bool>? stillCurrent,
         CancellationToken cancellationToken) =>
-        generation == _scheduler.Generation &&
+        !effects.ConfigurationTransitionPending && generation == _scheduler.Generation &&
         !cancellationToken.IsCancellationRequested &&
         (stillCurrent is null || stillCurrent());
 
@@ -347,9 +349,9 @@ internal sealed class CalendarDispatch(CalendarScheduler scheduler, CalendarStor
 
     private string CompleteCalendarStart(DateOnly day, string slotId, long expectedRevision,
         string? channelId, bool automatic, IReadOnlyDictionary<string, CalendarCheckedTarget> checkedTargets,
-        ChannelLaunchPolicy policy, CalendarExecutionScope executionScope, Func<bool> currentRequest)
+        ChannelLaunchPolicy policy, CalendarExecutionScope executionScope, Func<bool> currentRequest, IReadOnlyList<int>? stepOrdinals, Action<string[],string[]>? reportAdmission)
     {
-        if (effects.DailyStarting || Runs.Registering || Runs.PendingStarts > 1 ||
+        if (Runs.Registering || Runs.PendingStarts > 1 ||
             effects.TransferBusy || (IsRunning && _runAbortRequested))
             return "状态已变化，未启动。";
 
@@ -367,23 +369,11 @@ internal sealed class CalendarDispatch(CalendarScheduler scheduler, CalendarStor
         var validation = CalendarCoordinator.ValidateCalendarStart(doc, day, slotId, expectedRevision, automatic,
             effects.Now, executionScope, out var slot);
         if (validation is not null) return validation;
-        var activeSlot = slot!;
+        var selectionError = CalendarStepSelection.Select(slot!, channelId, stepOrdinals, out var activeSlot);
+        if (selectionError is not null) return selectionError;
 
-        if (automatic)
-        {
-            DailyPlanDocument legacy;
-            try
-            {
-                legacy = effects.ReadLegacy();
-            }
-            catch (Exception error)
-            {
-                FailureLog.Write("calendar.legacy-check", error);
-                return "未启动：旧版每日编排记录（daily_orchestration.json）损坏或无法读取，无法确认今天是否已派发。请修复旧文件后重试。";
-            }
-            if (legacy.Runs is not null && legacy.Runs.ContainsKey(DailyCalendar.Key(day)))
-                return "未启动：今天已有旧版每日编排派发记录，禁止新旧日历重复启动。请先到「旧版任务」核对当天内容。";
-        }
+        if (automatic && doc.Runs.Any(run => run.Day == DailyCalendar.Key(day) && run.SlotId == "*" && run.ChannelId == "*"))
+            return "未启动：今天已有迁移的每日派发记录，已阻止重复启动。";
 
         var plans = ResolveCalendarSlot(doc, activeSlot, channelId, checkedTargets, policy);
         var previewLines = FormatCalendarPlanLines(plans);
@@ -420,7 +410,15 @@ internal sealed class CalendarDispatch(CalendarScheduler scheduler, CalendarStor
         List<string> occupied;
         try
         {
-            (claims, occupied) = CalendarSchedule.Claim(ready, day, activeSlot, effects.Now,
+            // A manual subset is not a receipt for the entire scheduled queue.
+            // Keep the real slot for target/owner checks; only the receipt has a separate identity.
+            var receiptSlot = activeSlot;
+            if (stepOrdinals is not null)
+            {
+                receiptSlot = activeSlot.Copy();
+                receiptSlot.Id = "manual-subset:" + Guid.NewGuid().ToString("N");
+            }
+            (claims, occupied) = CalendarSchedule.Claim(ready, day, receiptSlot, effects.Now,
                 plan => plan.ChannelId, plan => plan.TaskNames, plan => plan.ChannelName,
                 candidates => CalendarCoordinator.TryClaimMany(CalendarPlans, candidates, expectedRevision, automatic));
         }
@@ -449,7 +447,7 @@ internal sealed class CalendarDispatch(CalendarScheduler scheduler, CalendarStor
         {
             var execution = MaterializeCalendarPlan(claimedPlans);
             var contexts = claims.Where(item => !item.Plan.Local && item.Plan.Channel is not null).ToDictionary(
-                item => item.Plan.ChannelId, item => new CalendarLaunchContext(day, activeSlot.Id, expectedRevision,
+                item => item.Plan.ChannelId, item => new CalendarLaunchContext(day, item.Run.SlotId, expectedRevision,
                     item.Run.Token, GetAgentTarget(item.Plan.Channel!), RdpSettings.ClientMode, executionScope),
                 StringComparer.OrdinalIgnoreCase);
             CalendarSchedule.Dispatch(IsRunning, () => effects.StartScheduledBatch(execution, policy, contexts),
@@ -481,7 +479,7 @@ internal sealed class CalendarDispatch(CalendarScheduler scheduler, CalendarStor
         {
             var handedOff = attached.TryGetValue(plan, out var attachedSession) && attachedSession is not null;
             if (handedOff && attachedSession is not null)
-                handedOff = BindCalendarSession(attachedSession, bindingBatchId, run.Token, day, activeSlot.Id,
+                handedOff = BindCalendarSession(attachedSession, bindingBatchId, run.Token, day, run.SlotId,
                     expectedRevision, executionScope, recordAttempt: true);
             // A synchronous runner may have settled before the handoff was recorded.
             if (handedOff && attachedSession is { CompletionReported: true })
@@ -535,6 +533,7 @@ internal sealed class CalendarDispatch(CalendarScheduler scheduler, CalendarStor
         var blocked = plans.Where(item => !item.Ready && item.Blocked is not null)
             .Select(item => $"{item.ChannelName}（{item.Blocked}）").ToList();
         if (blocked.Count > 0) notes.Add("未启动：" + string.Join("；", blocked) + "。");
+        reportAdmission?.Invoke(started.Select(s => s.ChannelId).ToArray(), unconfirmed.Select(s => s.ChannelId).ToArray());
         if (linkFailed) notes.Add("批次关联写入失败，请按运行态势核对占用记录。");
         if (started.Any(item => !item.Local))
             notes.Add("等待启动回执：交给执行队列不等于代理已接收或任务已完成，请到「运行态势」核对回执和结果。");

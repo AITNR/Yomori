@@ -220,7 +220,6 @@ def choose_directory_guard_issues(body):
 
 
 GENERAL_BOOLEAN_SETTINGS = (
-    ("AutoStartTasks", "LegacyAutoStartSwitch"),
     ("ShutdownAfterDone", "ShutdownAfterDoneSwitch"),
     ("AutoExitAfterDone", "AutoExitAfterDoneSwitch"),
     ("EnableTimeoutScreenshot", "EnableTimeoutScreenshotSwitch"),
@@ -235,7 +234,6 @@ GENERAL_BOOLEAN_SETTINGS = (
 )
 
 GENERAL_BOOLEAN_OPERATIONS = {
-    "AutoStartTasks": "settings.auto-start-tasks",
     "ShutdownAfterDone": "settings.shutdown-after-done",
     "AutoExitAfterDone": "settings.auto-exit-after-done",
     "EnableTimeoutScreenshot": "settings.timeout-screenshot",
@@ -661,7 +659,6 @@ def general_boolean_page_issues(xaml_source, page_source):
             issues.append("stale request must be rejected before the VM write")
         cs.require_in_order(
             submit,
-            "if (command.Key == SettingKey.AutoStartTasks && Preferences.CalendarModeActive) return;",
             "var result = Preferences.SetSettingsBoolean(command);",
             "if (!IsCurrentLoad(generation)) return;",
             "if (!result.Saved)",
@@ -840,65 +837,37 @@ def general_boolean_command_issues(vm_source):
 
 class PageLifecycleChecks(unittest.TestCase):
     def test_tasks_normal_page_rebinds_and_detaches_named_handlers(self):
-        ctor = method("TasksPage.xaml", "TasksPage")
+        ctor = method("TaskWorkspacePage.xaml", "TaskWorkspacePage")
         enter = block(ctor, "Loaded += (_, _) =>")
         leave = block(ctor, "Unloaded += (_, _) =>")
-        check_subscriptions(enter, leave, [
-            ("VM.PropertyChanged", "_vmPropertyChanged"),
-            ("VM.StopNoticeRequested", "OnStopNoticeRequested"),
-            ("VM.StopFallbackRequested", "OnStopFallbackRequested"),
-            ("VM.ConfigSaved", "_onConfigSaved"),
-            ("ScriptAdaptationUpdates.LibraryChanged", "OnScriptAdaptationLibraryChanged"),
-        ])
-        self.assertIn("CommitAndDetachBeforeUnload();", leave)
-        detach = method("TasksPage.xaml", "CommitAndDetachBeforeUnload")
-        cs.require_in_order(detach, "CommitAndFlushBeforeLeaving();", "_isPageLoaded = false;",
-                            "_editorLease?.Dispose();", "_editorLease = null;",
-                            "_scriptTransfer?.Cancel();", where="task page detach")
-        self.assertIn("_editorLease = VM.AttachEditor(this,", enter)
-        host = cs.read_text(cs.APP / "ViewModels/MainViewModel.ScriptSetup.cs")
-        cs.require_in_order(host, "if (!ReferenceEquals(host._editorLease, this)) return;",
-                            "host._editorLease = null;", "if (ReferenceEquals(host.ScriptEditor, editor)) host.ScriptEditor = null;",
-                            where="editor identity")
+        check_subscriptions(enter, leave, [("VM.SessionsChanged", "OnSessionsChanged")])
+        self.assertIn("_form.SetLibraryActive(true);", enter)
+        self.assertIn("_form.SetLibraryActive(false);", leave)
+        detached = source_method(cs.VIEWS / "TaskEditorControl.LibraryEditor.cs", "SetLibraryActive")
+        cs.require_in_order(detached, "_loadGeneration++;", "_isPageLoaded = active;", "if (!active) _scriptTransfer?.Cancel();", where="editor detach")
+        self.assertNotIn("CreateLegacyTaskSession", ctor)
 
     def test_tasks_vm_callbacks_dispatch_then_check_page_before_ui(self):
-        for name, callback, update in [
-            ("OnViewModelConfigSaved", "OnViewModelConfigSaved", "SaveStatusText.Text ="),
-            ("OnViewModelPropertyChanged", "() => OnViewModelPropertyChanged(sender, args)", "SyncTaskSelection();"),
-        ]:
-            with self.subTest(method=name):
-                body = method("TasksPage.xaml", name)
-                background = block(body, "if (!DispatcherQueue.HasThreadAccess)")
-                self.assertIn("if (!DispatcherQueue.TryEnqueue(() =>", background)
-                self.assertIn("if (generation == _loadGeneration)", background)
-                self.assertIn("OnViewModelConfigSaved();" if name == "OnViewModelConfigSaved"
-                              else "OnViewModelPropertyChanged(sender, args);", background)
-                self.assertTrue(background.endswith("return;"))
-                guard = "if (!IsCurrentPage(generation)) return;"
-                self.assertLess(body.index(background), body.index(guard))
-                self.assertLess(body.index(guard), body.index(update))
+        body = method("TaskWorkspacePage.xaml", "OnSessionsChanged")
+        background = block(body, "if (!DispatcherQueue.HasThreadAccess)")
+        self.assertIn("DispatcherQueue.TryEnqueue(() =>", background)
+        self.assertIn("if (generation == _loadGeneration && IsLoaded) OnSessionsChanged(sender, args);", background)
+        self.assertTrue(background.endswith("return;"))
+        cs.require_in_order(body, "var generation = _loadGeneration;", "if (!DispatcherQueue.HasThreadAccess)", "if (generation != _loadGeneration || !IsLoaded", "VM.ReadCalendar()", "RenderPage();", where="library session callback")
 
     def test_toggle_dispatch_rejection_and_failed_batch_restore_controls(self):
-        for kind in ("Scope", "Task"):
-            with self.subTest(kind=kind):
-                body = method("TasksPage.xaml", f"On{kind}EnabledToggled")
-                queued = f"if (!DispatcherQueue.TryEnqueue(() => {{ if (IsCurrentPage(generation)) Flush{kind}Toggles(); }}))"
-                rejected = block(body, queued)
-                self.assertIn("var generation = _loadGeneration;", body)
-                self.assertIn(f"FailToggleDispatch(_pending{kind}Toggles,", rejected)
-                self.assertIn(f"_{kind.lower()}ToggleFlushQueued = false;", rejected)
-        batch = method("TasksPage.xaml", "FlushTaskToggles")
-        self.assertIn("saved = ApplyTaskToggles(changes, correlation);", block(batch, "try"))
-        cleanup = block(batch, "finally")
-        self.assertIn("RestoreToggle(control, task, task.Enabled, correlation);", cleanup)
-        self.assertIn("task.TogglePending = false;", cleanup)
-        failure = method("TasksPage.xaml", "FailToggleDispatch<T>")
-        cs.require_in_order(failure, "foreach (var (model, (_, control)) in pending)",
-                            "RestoreToggle(control, model, getEnabled(model), correlation);", "pending.Clear();",
-                            where="toggle dispatch rejection")
-        restore = method("TasksPage.xaml", "RestoreToggle<T>")
-        self.assertIn("if (ReferenceEquals(Controls.SafeToggle.ResolveModel<T>(control), model)) "
-                      "Controls.SafeToggle.SetSilently(control, enabled);", restore)
+        page = cs.read_text(cs.VIEWS / "DailyOrchestrationPage.Channels.cs")
+        self.assertIn("!CanSetEnabled(queue.Entries, row.EntryIndex, next)", page)
+        self.assertIn("CalendarEntryRules", page)
+        editor = cs.read_text(cs.APP / "Models/CalendarEntryRules.cs")
+        self.assertIn("CanSetEnabled", editor)
+        self.assertIn("WaitTimings.IsBeforeConnect", editor)
+        self.assertNotIn("ApplyTaskToggles", page)
+        # Existing save failures must retain the editable draft, never swap a normalized disk read over it.
+        save = method("DailyOrchestrationPage.xaml", "SaveAsync")
+        self.assertIn("_editor.Save();", save)
+        self.assertIn("catch (Exception error)", save)
+        self.assertNotIn("_editor = VM.CreateCalendarEditor()", block(save, "catch (Exception error)"))
 
     def test_settings_rebinds_and_cancels_section_animation_and_theme_hint(self):
         ctor = method("SettingsPage.xaml", "SettingsPage")
@@ -1057,33 +1026,33 @@ class PageLifecycleChecks(unittest.TestCase):
             "if (_settingsBooleanWatchAttached != 0) return;", ""))
 
         for label, method, old, new in (
-                ("snapshot bool AutoStartTasks -> TrimWorkingSetOnIdle",
+                ("snapshot bool ShutdownAfterDone -> TrimWorkingSetOnIdle",
                  "CaptureSettingsReadOnlySnapshot",
-                 "Config.AutoStartTasks", "Config.TrimWorkingSetOnIdle"),
-                ("snapshot revision AutoStartTasks -> TrimWorkingSetOnIdle",
+                 "Config.ShutdownAfterDone", "Config.TrimWorkingSetOnIdle"),
+                ("snapshot revision ShutdownAfterDone -> TrimWorkingSetOnIdle",
                  "CaptureSettingsReadOnlySnapshot",
-                 "_settingsBooleanRevisions[(int)SettingKey.AutoStartTasks]",
+                 "_settingsBooleanRevisions[(int)SettingKey.ShutdownAfterDone]",
                  "_settingsBooleanRevisions[(int)SettingKey.TrimWorkingSetOnIdle]"),
-                ("snapshot request id AutoStartTasks -> TrimWorkingSetOnIdle",
+                ("snapshot request id ShutdownAfterDone -> TrimWorkingSetOnIdle",
                  "CaptureSettingsReadOnlySnapshot",
-                 "_settingsBooleanRequestIds[(int)SettingKey.AutoStartTasks]",
+                 "_settingsBooleanRequestIds[(int)SettingKey.ShutdownAfterDone]",
                  "_settingsBooleanRequestIds[(int)SettingKey.TrimWorkingSetOnIdle]"),
-                ("watch AutoStartTasks -> TrimWorkingSetOnIdle",
+                ("watch ShutdownAfterDone -> TrimWorkingSetOnIdle",
                  "TryGetSettingKey",
-                 "case nameof(AppConfig.AutoStartTasks): key = SettingKey.AutoStartTasks; return true;",
-                 "case nameof(AppConfig.AutoStartTasks): key = SettingKey.TrimWorkingSetOnIdle; return true;"),
-                ("read AutoStartTasks -> TrimWorkingSetOnIdle",
+                 "case nameof(AppConfig.ShutdownAfterDone): key = SettingKey.ShutdownAfterDone; return true;",
+                 "case nameof(AppConfig.ShutdownAfterDone): key = SettingKey.TrimWorkingSetOnIdle; return true;"),
+                ("read ShutdownAfterDone -> TrimWorkingSetOnIdle",
                  "ReadSettingsBoolean",
-                 "SettingKey.AutoStartTasks => Config.AutoStartTasks",
-                 "SettingKey.AutoStartTasks => Config.TrimWorkingSetOnIdle"),
-                ("write AutoStartTasks -> TrimWorkingSetOnIdle",
+                 "SettingKey.ShutdownAfterDone => Config.ShutdownAfterDone",
+                 "SettingKey.ShutdownAfterDone => Config.TrimWorkingSetOnIdle"),
+                ("write ShutdownAfterDone -> TrimWorkingSetOnIdle",
                  "WriteSettingsBoolean",
-                 "case SettingKey.AutoStartTasks: Config.AutoStartTasks = value; return;",
-                 "case SettingKey.AutoStartTasks: Config.TrimWorkingSetOnIdle = value; return;"),
-                ("operation AutoStartTasks -> TrimWorkingSetOnIdle",
+                 "case SettingKey.ShutdownAfterDone: Config.ShutdownAfterDone = value; return;",
+                 "case SettingKey.ShutdownAfterDone: Config.TrimWorkingSetOnIdle = value; return;"),
+                ("operation ShutdownAfterDone -> TrimWorkingSetOnIdle",
                  "SettingsBooleanOperation",
-                 'SettingKey.AutoStartTasks => "settings.auto-start-tasks"',
-                 'SettingKey.AutoStartTasks => "settings.trim-working-set-on-idle"')):
+                 'SettingKey.ShutdownAfterDone => "settings.shutdown-after-done"',
+                 'SettingKey.ShutdownAfterDone => "settings.trim-working-set-on-idle"')):
             with self.subTest(mapping=label):
                 assert_rejected(label, mutate_method(source, method, old, new))
 
@@ -1123,18 +1092,18 @@ class PageLifecycleChecks(unittest.TestCase):
         assert_rejected("snapshot bool swap", mutate_method(
             source,
             "CaptureSettingsReadOnlySnapshot",
-            "return new( Config.AutoStartTasks, Config.ShutdownAfterDone,",
-            "return new( Config.ShutdownAfterDone, Config.AutoStartTasks,"))
+            "return new( Config.ShutdownAfterDone, Config.AutoExitAfterDone,",
+            "return new( Config.AutoExitAfterDone, Config.ShutdownAfterDone,"))
         assert_rejected("copied config read mapping", mutate_method(
             source,
             "ReadSettingsBoolean",
-            "SettingKey.ShutdownAfterDone => Config.ShutdownAfterDone",
-            "SettingKey.ShutdownAfterDone => Config.AutoStartTasks"))
+            "SettingKey.AutoExitAfterDone => Config.AutoExitAfterDone",
+            "SettingKey.AutoExitAfterDone => Config.ShutdownAfterDone"))
         assert_rejected("copied config write mapping", mutate_method(
             source,
             "WriteSettingsBoolean",
-            "case SettingKey.ShutdownAfterDone: Config.ShutdownAfterDone = value; return;",
-            "case SettingKey.ShutdownAfterDone: Config.AutoStartTasks = value; return;"))
+            "case SettingKey.AutoExitAfterDone: Config.AutoExitAfterDone = value; return;",
+            "case SettingKey.AutoExitAfterDone: Config.ShutdownAfterDone = value; return;"))
         assert_rejected("missing config property case", mutate_method(
             source,
             "TryGetSettingKey",
@@ -1143,8 +1112,8 @@ class PageLifecycleChecks(unittest.TestCase):
         assert_rejected("copied config property case", mutate_method(
             source,
             "TryGetSettingKey",
-            "case nameof(AppConfig.ShutdownAfterDone): key = SettingKey.ShutdownAfterDone; return true;",
-            "case nameof(AppConfig.ShutdownAfterDone): key = SettingKey.AutoStartTasks; return true;"))
+            "case nameof(AppConfig.AutoExitAfterDone): key = SettingKey.AutoExitAfterDone; return true;",
+            "case nameof(AppConfig.AutoExitAfterDone): key = SettingKey.ShutdownAfterDone; return true;"))
         assert_rejected("missing config write case", mutate_method(
             source,
             "WriteSettingsBoolean",
@@ -1163,37 +1132,37 @@ class PageLifecycleChecks(unittest.TestCase):
             self.assertTrue(issues, f"{label} must be rejected")
 
         assert_rejected(
-            "ShutdownAfterDoneSwitch -> SettingKey.AutoStartTasks",
+            "AutoExitAfterDoneSwitch -> SettingKey.ShutdownAfterDone",
             xaml,
             mutate_method(
                 page,
                 "GeneralBooleanSettingKeyFor",
-                '"ShutdownAfterDoneSwitch" => SettingKey.ShutdownAfterDone',
-                '"ShutdownAfterDoneSwitch" => SettingKey.AutoStartTasks'))
+                '"AutoExitAfterDoneSwitch" => SettingKey.AutoExitAfterDone',
+                '"AutoExitAfterDoneSwitch" => SettingKey.ShutdownAfterDone'))
 
         for label, method, old, new in (
-                ("LegacyAutoStartSwitch -> SettingKey.TrimWorkingSetOnIdle",
+                ("ShutdownAfterDoneSwitch -> SettingKey.TrimWorkingSetOnIdle",
                  "GeneralBooleanSettingKeyFor",
-                 '"LegacyAutoStartSwitch" => SettingKey.AutoStartTasks',
-                 '"LegacyAutoStartSwitch" => SettingKey.TrimWorkingSetOnIdle'),
-                ("page snapshot AutoStartTasks -> TrimWorkingSetOnIdle",
+                 '"ShutdownAfterDoneSwitch" => SettingKey.ShutdownAfterDone',
+                 '"ShutdownAfterDoneSwitch" => SettingKey.TrimWorkingSetOnIdle'),
+                ("page snapshot ShutdownAfterDone -> TrimWorkingSetOnIdle",
                  "ReadGeneralBooleanSetting",
-                 "SettingKey.AutoStartTasks => snapshot.AutoStartTasks",
-                 "SettingKey.AutoStartTasks => snapshot.TrimWorkingSetOnIdle"),
-                ("page revision AutoStartTasks -> TrimWorkingSetOnIdle",
+                 "SettingKey.ShutdownAfterDone => snapshot.ShutdownAfterDone",
+                 "SettingKey.ShutdownAfterDone => snapshot.TrimWorkingSetOnIdle"),
+                ("page revision ShutdownAfterDone -> TrimWorkingSetOnIdle",
                  "ReadGeneralBooleanSettingRevision",
-                 "SettingKey.AutoStartTasks => snapshot.AutoStartTasksRevision",
-                 "SettingKey.AutoStartTasks => snapshot.TrimWorkingSetOnIdleRevision"),
-                ("page toggle AutoStartTasks -> TrimWorkingSetOnIdleSwitch",
+                 "SettingKey.ShutdownAfterDone => snapshot.ShutdownAfterDoneRevision",
+                 "SettingKey.ShutdownAfterDone => snapshot.TrimWorkingSetOnIdleRevision"),
+                ("page toggle ShutdownAfterDone -> TrimWorkingSetOnIdleSwitch",
                  "GeneralBooleanSettingToggle",
-                 "SettingKey.AutoStartTasks => LegacyAutoStartSwitch",
-                 "SettingKey.AutoStartTasks => TrimWorkingSetOnIdleSwitch")):
+                 "SettingKey.ShutdownAfterDone => ShutdownAfterDoneSwitch",
+                 "SettingKey.ShutdownAfterDone => TrimWorkingSetOnIdleSwitch")):
             with self.subTest(mapping=label):
                 assert_rejected(label, xaml, mutate_method(page, method, old, new))
         assert_rejected(
-            "XAML LegacyAutoStartSwitch -> TrimWorkingSetOnIdle",
+            "XAML ShutdownAfterDoneSwitch -> TrimWorkingSetOnIdle",
             xaml.replace(
-                'Tag="AutoStartTasks"', 'Tag="TrimWorkingSetOnIdle"', 1),
+                'Tag="ShutdownAfterDone"', 'Tag="TrimWorkingSetOnIdle"', 1),
             page)
 
         for index, (prop, control) in enumerate(GENERAL_BOOLEAN_SETTINGS):
@@ -1242,16 +1211,16 @@ class PageLifecycleChecks(unittest.TestCase):
             mutate_method(
                 page,
                 "GeneralBooleanSettingKeyFor",
-                '"ShutdownAfterDoneSwitch" => SettingKey.ShutdownAfterDone',
-                '"LegacyAutoStartSwitch" => SettingKey.ShutdownAfterDone'))
+                '"AutoExitAfterDoneSwitch" => SettingKey.AutoExitAfterDone',
+                '"ShutdownAfterDoneSwitch" => SettingKey.AutoExitAfterDone'))
         assert_rejected(
             "copied page snapshot mapping",
             xaml,
             mutate_method(
                 page,
                 "ReadGeneralBooleanSetting",
-                "SettingKey.ShutdownAfterDone => snapshot.ShutdownAfterDone",
-                "SettingKey.ShutdownAfterDone => snapshot.AutoStartTasks"))
+                "SettingKey.AutoExitAfterDone => snapshot.AutoExitAfterDone",
+                "SettingKey.AutoExitAfterDone => snapshot.ShutdownAfterDone"))
         assert_rejected(
             "missing page revision mapping",
             xaml,
@@ -1266,21 +1235,21 @@ class PageLifecycleChecks(unittest.TestCase):
             mutate_method(
                 page,
                 "GeneralBooleanSettingToggle",
-                "SettingKey.AutoStartTasks => LegacyAutoStartSwitch, "
-                "SettingKey.ShutdownAfterDone => ShutdownAfterDoneSwitch",
-                "SettingKey.AutoStartTasks => ShutdownAfterDoneSwitch, "
-                "SettingKey.ShutdownAfterDone => LegacyAutoStartSwitch"))
+                "SettingKey.ShutdownAfterDone => ShutdownAfterDoneSwitch, "
+                "SettingKey.AutoExitAfterDone => AutoExitAfterDoneSwitch",
+                "SettingKey.ShutdownAfterDone => AutoExitAfterDoneSwitch, "
+                "SettingKey.AutoExitAfterDone => ShutdownAfterDoneSwitch"))
         assert_rejected(
             "XAML switch property copy",
             xaml.replace(
-                'Tag="ShutdownAfterDone"', 'Tag="AutoStartTasks"', 1),
+                'Tag="AutoExitAfterDone"', 'Tag="ShutdownAfterDone"', 1),
             page)
         assert_rejected(
             "XAML switch property swap",
             xaml.replace(
-                'Tag="AutoStartTasks"', 'Tag="__swap__"', 1).replace(
-                'Tag="ShutdownAfterDone"', 'Tag="AutoStartTasks"', 1).replace(
-                'Tag="__swap__"', 'Tag="ShutdownAfterDone"', 1),
+                'Tag="ShutdownAfterDone"', 'Tag="__swap__"', 1).replace(
+                'Tag="AutoExitAfterDone"', 'Tag="ShutdownAfterDone"', 1).replace(
+                'Tag="__swap__"', 'Tag="AutoExitAfterDone"', 1),
             page)
         assert_rejected(
             "handler loses switch-to-key resolution",
@@ -1298,18 +1267,18 @@ class PageLifecycleChecks(unittest.TestCase):
         page = cs.read_text(page_path)
 
         two_way = xaml.replace(
-            'Tag="AutoStartTasks"', 'Tag="AutoStartTasks" IsOn="{x:Bind VM.SettingsSnapshot.AutoStartTasks, Mode=TwoWay}"', 1)
+            'Tag="ShutdownAfterDone"', 'Tag="ShutdownAfterDone" IsOn="{x:Bind VM.SettingsSnapshot.ShutdownAfterDone, Mode=TwoWay}"', 1)
         self.assertTrue(general_boolean_page_issues(two_way, page),
                         "TwoWay snapshot binding back to mutable config must fail")
 
         legacy_two_way = xaml.replace(
-            'Tag="AutoStartTasks"', 'Tag="AutoStartTasks" IsOn="{x:Bind VM.Config.AutoStartTasks, Mode=TwoWay}"', 1)
+            'Tag="ShutdownAfterDone"', 'Tag="ShutdownAfterDone" IsOn="{x:Bind VM.Config.ShutdownAfterDone, Mode=TwoWay}"', 1)
         self.assertTrue(general_boolean_page_issues(legacy_two_way, page),
                         "legacy TwoWay VM.Config binding must fail")
 
         direct = page.replace(
             "var requested = toggle.IsOn;",
-            "var requested = toggle.IsOn; VM.Config.AutoStartTasks = requested;", 1)
+            "var requested = toggle.IsOn; VM.Config.ShutdownAfterDone = requested;", 1)
         self.assertTrue(general_boolean_page_issues(xaml, direct),
                         "direct mutable config write must fail")
 
@@ -1537,14 +1506,14 @@ class PageLifecycleChecks(unittest.TestCase):
                 self.assertIn(f"{refresh}();", block(queued, "if (_pageAlive)"))
 
     def test_commented_unsubscribe_cannot_be_satisfied_by_load_time_removal(self):
-        ctor = cs.method_body(cs.read_text(cs.VIEWS / "TasksPage.xaml.cs"), "TasksPage")
-        remove = "VM.ConfigSaved -= _onConfigSaved;"
+        ctor = cs.method_body(cs.read_text(cs.VIEWS / "TaskWorkspacePage.xaml.cs"), "TaskWorkspacePage")
+        remove = "VM.SessionsChanged -= OnSessionsChanged;"
         before, marker, after = ctor.partition("Unloaded +=")
         self.assertIn(remove, after)
         broken = code(before + marker + after.replace(remove, f"/* {remove} */", 1))
-        with self.assertRaisesRegex(AssertionError, "missing unsubscribe: VM.ConfigSaved"):
+        with self.assertRaisesRegex(AssertionError, "missing unsubscribe: VM.SessionsChanged"):
             check_subscriptions(block(broken, "Loaded += (_, _) =>"), block(broken, "Unloaded += (_, _) =>"),
-                                [("VM.ConfigSaved", "_onConfigSaved")])
+                                [("VM.SessionsChanged", "OnSessionsChanged")])
 
     def test_settings_reload_reads_snapshots_and_has_no_mcp_service_access(self):
         sync = method("SettingsPage.xaml", "SyncSettingsSnapshot")
@@ -1599,7 +1568,7 @@ class PageLifecycleChecks(unittest.TestCase):
         self.assertIn("EnsureSettingsNumericWatch();", mcp_snapshot)
 
     def test_task_script_preference_goes_through_vm_and_restores_on_save_failure(self):
-        click = method("TasksPage.ScriptCatalog", "OnScriptMirrorChyanClick")
+        click = method("TaskEditorControl.ScriptCatalog", "OnScriptMirrorChyanClick")
         cs.require_in_order(click, "var generation = _loadGeneration;", "if (!IsCurrentPage(generation)) return;",
                             "var previous = VM.ScriptPreferMirrorChyan;",
                             "if (!VM.TrySetScriptPreferMirrorChyan(enabled, correlation))",
@@ -1613,7 +1582,7 @@ class PageLifecycleChecks(unittest.TestCase):
                             "Config.PreferMirrorChyanForScripts = previous", where="script mirror save")
 
     def test_tasks_choose_directory_guards_every_awaited_continuation(self):
-        body = source_method(cs.VIEWS / "TasksPage.ScriptCatalog.cs", "OnChooseScriptDirectory")
+        body = source_method(cs.VIEWS / "TaskEditorControl.ScriptCatalog.cs", "OnChooseScriptDirectory")
         self.assertEqual([], choose_directory_guard_issues(body))
         self.assertGreaterEqual(body.count(TASK_PAGE_GUARD), 14)
         self.assertNotIn("_isPageLoaded", body)
@@ -1622,10 +1591,10 @@ class PageLifecycleChecks(unittest.TestCase):
         first_write = body.index("SetCatalogScriptPath(task, library, project, path, useEntryDefaults);")
         self.assertTrue(body[:first_write].rstrip().endswith(TASK_PAGE_GUARD))
         self.assertIn("ReferenceEquals(_scriptFolderTask, task)", body)
-        self.assertIn("LegacyTasks.IsDraftIntentCurrent(task, intent)", body)
+        self.assertIn("CanSetScriptPath(task, channelId, generation) && task.ScriptPath == originalPath", body)
 
     def test_tasks_choose_directory_rejects_stale_write_and_error_variants(self):
-        body = source_method(cs.VIEWS / "TasksPage.ScriptCatalog.cs", "OnChooseScriptDirectory")
+        body = source_method(cs.VIEWS / "TaskEditorControl.ScriptCatalog.cs", "OnChooseScriptDirectory")
         self.assertEqual([], choose_directory_guard_issues(body))
 
         stale_task_write = without_immediate_guard(
@@ -1774,31 +1743,19 @@ class PageLifecycleChecks(unittest.TestCase):
                             "await RefreshRdpSectionAsync(announce: false, generation);", where="settings page load")
 
     def test_tasks_queued_callbacks_and_async_drafts_reject_stale_load(self):
-        ctor = method("TasksPage.xaml", "TasksPage")
-        enter = block(ctor, "Loaded += (_, _) =>")
-        self.assertLess(enter.index("_loadGeneration++;"), enter.index("_isPageLoaded = true;"))
-        detach = method("TasksPage.xaml", "CommitAndDetachBeforeUnload")
-        cs.require_in_order(detach, "CommitAndFlushBeforeLeaving();", "_isPageLoaded = false;", "_loadGeneration++;",
-                            "_editingSubtaskDraft = null;", where="task page detach")
-        helper = code(cs.read_text(cs.VIEWS / "TasksPage.xaml.cs"))
-        self.assertIn("private bool IsCurrentPage(long generation) => generation == _loadGeneration && _isPageLoaded;",
-                      helper)
-        for name in ("FocusTaskName", "FocusSubtaskName", "ShowToggleNotice", "OnStopNoticeRequested",
-                     "OnStopFallbackRequested", "PlayDetailTransition", "ScrollToCurrentItem", "SyncRunFocus",
-                     "OnScriptAdaptationLibraryChanged"):
+        helper = code(cs.read_text(cs.VIEWS / "TaskEditorControl.xaml.cs"))
+        self.assertIn("private bool IsCurrentPage(long generation) => generation == _loadGeneration && _isPageLoaded;", helper)
+        ctor = method("TaskEditorControl.xaml", "TaskEditorControl")
+        cs.require_in_order(ctor, "Loaded += (_, _) =>", "_loadGeneration++;", "_isPageLoaded = true;", "Unloaded += (_, _) =>", "_loadGeneration++;", "_isPageLoaded = false;", "_scriptTransfer?.Cancel();", where="editor lifecycle")
+        for name in ("FocusSubtaskName", "ShowToggleNotice", "PlayDetailTransition", "OnBrowseSubtaskProfile", "OnBrowseSubtaskScript", "OnBrowseScript"):
             with self.subTest(method=name):
-                body = method("TasksPage.xaml", name)
+                body = method("TaskEditorControl.xaml", name)
                 self.assertIn("var generation = _loadGeneration;", body)
-                self.assertIn("IsCurrentPage(generation)", body)
-        for name in ("OnBrowseSubtaskProfile", "OnBrowseSubtaskScript", "OnBrowseScript",
-                     "OnChooseScriptDirectory"):
-            with self.subTest(method=name):
-                body = (source_method(cs.VIEWS / "TasksPage.ScriptCatalog.cs", name)
-                        if name == "OnChooseScriptDirectory" else method("TasksPage.xaml", name))
-                self.assertIn("var generation = _loadGeneration;", body)
-                self.assertIn("!IsCurrentPage(generation)", body)
-        settings = code(cs.read_text(cs.VIEWS / "TasksPage.ScriptSettings.cs"))
-        self.assertIn("if (!IsCurrentPage(generation) || _changingSettings", settings)
-        self.assertIn("if (!IsCurrentPage(generation) || control.Visibility != Visibility.Visible) return;", settings)
+                self.assertIn("generation", body)
+        catalog = source_method(cs.VIEWS / "TaskEditorControl.ScriptCatalog.cs", "OnChooseScriptDirectory")
+        self.assertIn("!IsCurrentPage(generation)", catalog)
+        settings = code(cs.read_text(cs.VIEWS / "TaskEditorControl.ScriptSettings.cs"))
+        self.assertIn("if (_changingSettings || _settingsTask is not { } task || !IsSettingsTarget(task)) return;", settings)
+        self.assertIn("IsSettingsTarget(TaskConfig task) => IsEditorTarget(task)", settings)
 if __name__ == "__main__":
     unittest.main()

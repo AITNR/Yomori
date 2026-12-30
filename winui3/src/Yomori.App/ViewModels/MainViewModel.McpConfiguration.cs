@@ -19,7 +19,6 @@ internal sealed record McpUiSnapshot(
 
 internal enum SettingKey
 {
-    AutoStartTasks,
     ShutdownAfterDone,
     AutoExitAfterDone,
     EnableTimeoutScreenshot,
@@ -34,7 +33,6 @@ internal enum SettingKey
 }
 
 public sealed record SettingsReadOnlySnapshot(
-    bool AutoStartTasks,
     bool ShutdownAfterDone,
     bool AutoExitAfterDone,
     bool EnableTimeoutScreenshot,
@@ -46,7 +44,6 @@ public sealed record SettingsReadOnlySnapshot(
     bool NotifyLocalTaskDone,
     bool AudioEnabled,
     bool GfxEnabled,
-    long AutoStartTasksRevision,
     long ShutdownAfterDoneRevision,
     long AutoExitAfterDoneRevision,
     long EnableTimeoutScreenshotRevision,
@@ -58,7 +55,6 @@ public sealed record SettingsReadOnlySnapshot(
     long NotifyLocalTaskDoneRevision,
     long AudioEnabledRevision,
     long GfxEnabledRevision,
-    string AutoStartTasksRequestId,
     string ShutdownAfterDoneRequestId,
     string AutoExitAfterDoneRequestId,
     string EnableTimeoutScreenshotRequestId,
@@ -133,7 +129,7 @@ internal readonly record struct ChannelPasswordPolicyApplyResult(
 
 public sealed partial class MainViewModel
 {
-    internal bool CanEditMcpConfiguration => TaskEditPolicy.CanPatch(_applyingConfig);
+    internal bool CanEditMcpConfiguration => !_applyingConfig && !_savingChannelRemoval && !_channelChangeBlocked;
 
     internal event Action? McpDisplayPreferencesChanged;
 
@@ -154,7 +150,6 @@ public sealed partial class MainViewModel
         lock (_settingsBooleanGate)
         {
             return new(
-                Config.AutoStartTasks,
                 Config.ShutdownAfterDone,
                 Config.AutoExitAfterDone,
                 Config.EnableTimeoutScreenshot,
@@ -166,7 +161,6 @@ public sealed partial class MainViewModel
                 Config.Rdp.NotifyLocalTaskDone,
                 Config.Rdp.AudioEnabled,
                 Config.Rdp.GfxEnabled,
-                _settingsBooleanRevisions[(int)SettingKey.AutoStartTasks],
                 _settingsBooleanRevisions[(int)SettingKey.ShutdownAfterDone],
                 _settingsBooleanRevisions[(int)SettingKey.AutoExitAfterDone],
                 _settingsBooleanRevisions[(int)SettingKey.EnableTimeoutScreenshot],
@@ -178,7 +172,6 @@ public sealed partial class MainViewModel
                 _settingsBooleanRevisions[(int)SettingKey.NotifyLocalTaskDone],
                 _settingsBooleanRevisions[(int)SettingKey.AudioEnabled],
                 _settingsBooleanRevisions[(int)SettingKey.GfxEnabled],
-                _settingsBooleanRequestIds[(int)SettingKey.AutoStartTasks],
                 _settingsBooleanRequestIds[(int)SettingKey.ShutdownAfterDone],
                 _settingsBooleanRequestIds[(int)SettingKey.AutoExitAfterDone],
                 _settingsBooleanRequestIds[(int)SettingKey.EnableTimeoutScreenshot],
@@ -226,9 +219,6 @@ public sealed partial class MainViewModel
     {
         switch (propertyName)
         {
-            case nameof(AppConfig.AutoStartTasks):
-                key = SettingKey.AutoStartTasks;
-                return true;
             case nameof(AppConfig.ShutdownAfterDone):
                 key = SettingKey.ShutdownAfterDone;
                 return true;
@@ -270,7 +260,6 @@ public sealed partial class MainViewModel
 
     private bool ReadSettingsBoolean(SettingKey key) => key switch
     {
-        SettingKey.AutoStartTasks => Config.AutoStartTasks,
         SettingKey.ShutdownAfterDone => Config.ShutdownAfterDone,
         SettingKey.AutoExitAfterDone => Config.AutoExitAfterDone,
         SettingKey.EnableTimeoutScreenshot => Config.EnableTimeoutScreenshot,
@@ -289,9 +278,6 @@ public sealed partial class MainViewModel
     {
         switch (key)
         {
-            case SettingKey.AutoStartTasks:
-                Config.AutoStartTasks = value;
-                return;
             case SettingKey.ShutdownAfterDone:
                 Config.ShutdownAfterDone = value;
                 return;
@@ -332,7 +318,6 @@ public sealed partial class MainViewModel
 
     private static string SettingsBooleanOperation(SettingKey key) => key switch
     {
-        SettingKey.AutoStartTasks => "settings.auto-start-tasks",
         SettingKey.ShutdownAfterDone => "settings.shutdown-after-done",
         SettingKey.AutoExitAfterDone => "settings.auto-exit-after-done",
         SettingKey.EnableTimeoutScreenshot => "settings.timeout-screenshot",
@@ -495,7 +480,7 @@ public sealed partial class MainViewModel
 
     internal UpdateNetworkSettings CaptureUpdateNetworkSettings() => UpdateNetworkSettings.FromConfig(Config);
 
-    internal AppConfig CaptureOnboardingConfigSnapshot() => Config.CloneWithTasks([]);
+    internal AppConfig CaptureOnboardingConfigSnapshot() => ConfigManager.SnapshotForSave(Config);
 
     internal bool RdpEnabled => RdpSettings.Enabled;
 
@@ -965,22 +950,12 @@ public sealed partial class MainViewModel
         McpDisplayPreferencesChanged?.Invoke();
     });
 
-    internal bool SaveMcpConfiguration(Action apply, Action rollback, bool channelsChanged = false, bool tasksChanged = false)
+    internal bool SaveMcpConfiguration(Action apply, Action rollback, bool channelsChanged = false)
     {
         if (!CanEditMcpConfiguration) return false;
-        var original = Config.Tasks;
-        var saved = TrySaveEdit("mcp.config-edit", Guid.NewGuid().ToString("N"), apply, () =>
-        {
-            try { rollback(); }
-            finally { Config.Tasks = original; }
-        }, syncStartup: false);
+        var saved = TrySaveEdit("mcp.config-edit", Guid.NewGuid().ToString("N"), apply, rollback, syncStartup: false);
         if (!saved) return false;
         if (channelsChanged) ReloadChannels(refreshReadiness: false);
-        if (tasksChanged)
-        {
-            TaskListRevision++;
-            RefreshChannelScopes();
-        }
         return true;
     }
 

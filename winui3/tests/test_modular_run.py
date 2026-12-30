@@ -772,19 +772,20 @@ class RunCoordinatorChecks(unittest.TestCase):
     def test_only_successful_host_registrations_feed_the_plan(self):
         lifecycle = source(APP / 'Application/Runs/RunLifecycle.cs')
         plan = method(self.owner, 'RegisterPlan')
-        self.assertIn('RunLifecycle.RegisterLegacy(_batch, _observer, _sessions);', plan)
-        self.assertEqual(method(lifecycle, 'RegisterLegacy').count('observer.Register(batch, session, "legacy")'), 1)
+        self.assertIn('RunLifecycle.RegisterManual(_batch, _observer, _sessions);', plan)
+        self.assertEqual(method(lifecycle, 'RegisterManual').count('observer.Register(batch, session, "manual")'), 1)
         views = "\n".join(source(path) for path in VM.glob("MainViewModel*.cs"))
         self.assertNotRegex(views, r'_(?:runBatch|runObserver)\.Register\(|_sessions\.(?:Add|Clear)\(|new RunBatch\b')
         self.assertEqual(self.owner.count('_observer.Register('), 3)
         self.assertIn('_observer.Register(_batch, session, source)', plan)
-        self.assertIn('RegisterPlan(plan, "legacy")', method(self.owner, 'Start'))
+        self.assertIn('RegisterPlan(plan, "manual")', method(self.owner, 'Start'))
         settings = method(self.owner, 'StartSettingsChannel')
         points = [settings.index(s) for s in ('BeginBatch();', 'if (!_observer.Register(_batch, session, "connect-and-run")) return;',
                                              'Replace(session);', 'launch(session);')]
         self.assertEqual(points, sorted(points))
         self.assertNotIn('foreach', settings)
-        self.assertIn('Runs.StartSettingsChannel(', method(self.vm, 'ConnectAndRunAsync'))
+        self.assertIn("StartCalendarSlotAsync", method(self.vm, "StartScopeAsync"))
+        self.assertNotIn("ConnectAndRunAsync", self.vm)
         additional = method(self.owner, 'RegisterAdditional')
         points = [additional.index(s) for s in ('if (!_observer.Register(_batch, run, source))', 'return null;',
                   'Replace(run)', 'effects.SessionsChanged(') if s != 'return null;']
@@ -797,8 +798,8 @@ class RunCoordinatorChecks(unittest.TestCase):
         self.assertEqual(points, sorted(points))
         self.assertIn('Step("run.publish-start", effects.Refresh); }', scope)
         self.assertNotIn('await ', scope[points[0]:points[4]])
-        self.assertIn('Runs.StartScopeAsync(originalBatch, id, plan, appendOnly: false)', method(self.vm, 'StartScopeAsync'))
-        self.assertIn('appendOnly: true', source(APP / 'Application/Runs/McpRunPort.cs'))
+        self.assertNotIn('Runs.StartCheckedAsync(plan)', self.vm)
+        self.assertIn('AppendScheduled(', source(APP / 'ViewModels/MainViewModel.DailyOrchestration.cs'))
         register = method(self.adapter, "Register")
         self.assertIn('if (!batch.Register(session)) return false; Record("run.coordinator-register", batch.Id, () => {', register)
         self.assertIn("new RunCommandRequest(batch.Id, session.ChannelId, session.InstanceId, session.CommandId, session.IsRemote, session.Total)", register)
@@ -921,7 +922,7 @@ class RunCoordinatorChecks(unittest.TestCase):
         start = method(self.owner, 'Start')
         self.assertLess(start.index('_registration.TryEnter()'), start.index('RegisterPlan(plan,'))
         plan = method(self.owner, 'RegisterPlan')
-        for call in ('RunLifecycle.RegisterLegacy(', '_observer.Register('):
+        for call in ('RunLifecycle.RegisterManual(', '_observer.Register('):
             self.assertLess(plan.index(call), plan.index('effects.SessionsChanged('))
         self.assertIn('RegisterPlan(plan, "scope")', method(self.owner, 'StartScopeAsync'))
         self.assertNotRegex(plan, r'OnPropertyChanged|RaiseSessionsChanged|MirrorActiveSession')
@@ -1115,7 +1116,7 @@ class RunCoordinatorChecks(unittest.TestCase):
         self.assertEqual(self.vm.count("FinalizeRunSummary(batch)"), 1)
         report = method(self.vm, "ReportSessionCompletion")
         self.assertEqual(report.count("PublishSessionCompletion("), 1)
-        self.assertIn("PublishSessionCompletion(session, result.Summary, correlation);", report)
+        self.assertIn("PublishSessionCompletion(session, result.Summary, correlation, finishMode);", report)
         publish = method(self.vm, "PublishSessionCompletion")
         self.assertEqual(publish.count("NotificationService.ShowSummary("), 1)
         self.assertTrue(publish.startswith('RunCompletionStep("dispatch.channel-completion-notification", commandId, () => { '

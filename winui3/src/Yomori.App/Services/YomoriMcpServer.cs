@@ -23,7 +23,7 @@ public sealed partial class YomoriMcpServer : IDisposable
         "Yomori 多会话远程桌面与自动化任务控制服务（全面放权模式）。" +
         "直接键鼠操作只用 yomori_input：先从 yomori_status 读取 ID；指定窗口先用 yomori_window list 取 window_ref。每次都传 channel_id、target、request_id、commands 数组，单步也一样。" +
         "截图使用 yomori_screenshot；连续显存帧使用 yomori_frames。yomori_skydive 仅用于另行授权的自然语言任务，不用于直接输入。" +
-        "yomori_tasks 以及 yomori_config 的 tasks/subtasks 只操作旧版队列；日历任务库与排期使用 yomori_config 的 task_library/calendar，MCP 不会切换日历模式。";
+        "yomori_tasks 的新版编排按 day/rule/slot_id/expected_revision 精确选择；任务库与排期使用 yomori_config 的 task_library/calendar。旧版队列接口已退役，MCP 不会隐式切换模式或回退。";
 
     private static readonly string[] SupportedProtocols = { "2025-06-18", "2025-03-26", "2024-11-05" };
     private static readonly JsonSerializerOptions JsonRead = new() { PropertyNameCaseInsensitive = true };
@@ -33,7 +33,7 @@ public sealed partial class YomoriMcpServer : IDisposable
     private static readonly object[] ToolDefinitions =
     {
         Tool("yomori_status", "查询全局与通道状态",
-            "查看日常任务队列进度、各远程通道连接/会话代理状态、运行能力以及最新运行日志；传 diagnosticId 可查单条脚本诊断。",
+            "查看当前实际任务进度、各远程通道连接/会话代理状态、运行能力以及最新运行日志；传 diagnosticId 可查单条脚本诊断。",
             """{"type":"object","properties":{"channel":{"type":"string","description":"通道名或 ID；运行和输入查询用确切 ID"},"log_lines":{"type":"integer","minimum":0,"maximum":100},"diagnosticId":{"type":"string","maxLength":64},"view":{"enum":["full","summary","capabilities","input_request","run"]},"request_id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"batch_id":{"type":"string"},"run_id":{"type":"string"},"detail":{"type":"boolean"},"after_seq":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":50},"cursor":{"type":"string","minLength":1,"maxLength":96}},"additionalProperties":false}""",
             readOnly: true, destructive: false, idempotent: true),
         Tool("yomori_connect", "连接或断开远程通道",
@@ -55,21 +55,21 @@ public sealed partial class YomoriMcpServer : IDisposable
             "list 枚举副会话可见窗口（可选按 process_exe 筛选）；activate 置前指定进程窗口；restore 恢复最小化窗口；close 向目标窗口发送 WM_CLOSE 优雅关闭窗口。",
             """{"type":"object","properties":{"action":{"enum":["list","activate","restore","close"],"description":"默认 list"},"channel":{"type":"string","description":"通道名、用户名或 ID；单通道在线时可省略"},"channel_id":{"type":"string"},"process_exe":{"type":"string","description":"目标进程文件名（如 game.exe），activate/restore/close 必填"},"window_ref":{"type":"string","description":"可选窗口引用"}},"additionalProperties":false}""",
             readOnly: false, destructive: false, idempotent: false),
-        Tool("yomori_tasks", "查询或控制任务队列",
-            "list/start/enable/disable 用于旧版任务；stop 仅确认停止请求。wait 等待事件；handoff 申请交接，review 预约退出后验收，restart 重启当前项，skip/continue 进入下一项。交接需通道、批次、实例、请求编号和调用方标识。",
-            """{"type":"object","properties":{"action":{"enum":["list","start","stop","enable","disable","wait","handoff","review","restart","skip","continue"]},"channel":{"type":"string"},"task":{"type":"string"},"tasks":{"type":"array","items":{"type":"string"}},"stop_script_only":{"type":"boolean"},"view":{"enum":["full","summary"]},"limit":{"type":"integer","minimum":1,"maximum":50},"cursor":{"type":"string","minLength":1,"maxLength":96},"batch_id":{"type":"string"},"run_id":{"type":"string"},"request_id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"after_seq":{"type":"integer","minimum":0},"timeout_ms":{"type":"integer","minimum":1,"maximum":15000},"detail":{"type":"boolean"}},"additionalProperties":false}""",
+        Tool("yomori_tasks", "查询、预览、按修订执行新版编排或控制在途任务",
+            "list/preview/enable/disable/start 需指定 day 和 rule=date/weekly/daily；start 只可执行今天，enable/disable 只可编辑真实规则中的一个步骤，不能改继承规则。写入和执行需访问令牌、slot_id、expected_revision 及 channel_id 或 all_channels=true；step_indices 是升序的零基步骤位置。stop 仅确认停止请求。wait 等待事件；handoff 申请交接，review 预约退出后验收，restart 重启当前项，skip/continue 进入下一项。交接需通道、批次、实例、请求编号和调用方标识。",
+            """{"type":"object","properties":{"action":{"enum":["list","preview","enable","disable","start","stop","wait","handoff","review","restart","skip","continue","resume"]},"channel":{"type":"string"},"stop_script_only":{"type":"boolean"},"batch_id":{"type":"string"},"run_id":{"type":"string"},"request_id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"after_seq":{"type":"integer","minimum":0},"timeout_ms":{"type":"integer","minimum":1,"maximum":15000},"detail":{"type":"boolean"},"day":{"type":"string","format":"date"},"rule":{"enum":["date","weekly","daily"]},"slot_id":{"type":"string","maxLength":128},"expected_revision":{"type":"integer","minimum":0},"channel_id":{"type":"string","maxLength":128},"all_channels":{"type":"boolean"},"step_indices":{"type":"array","maxItems":1024,"uniqueItems":true,"items":{"type":"integer","minimum":0}}},"additionalProperties":false}""",
             readOnly: false, destructive: false, idempotent: false),
         Tool("yomori_stop", "紧急停止输入与队列",
             "立即中断目标通道正在执行的按住/拖拽动作并释放全部鼠标与修饰键，可选同时停止日常任务队列。",
             """{"type":"object","properties":{"channel":{"type":"string","description":"可选通道标识；省略时中止所有在线通道输入"},"stop_queue":{"type":"boolean","description":"为 true 时同时停止日常任务队列"}},"additionalProperties":false}""",
             readOnly: false, destructive: true, idempotent: true),
         Tool("yomori_scripts", "脚本目录、下载、导入与脚本任务配置",
-            "一站式脚本管理，无需二次确认。catalog 查目录，installed 查已装入口与任务，inspect/cancel 查停下载，download/update 自动下载更新，import 登记本地路径（不传 path 时弹窗选择），task_create/task_update 直接创建或修改旧版队列脚本任务，不改写日历任务库。",
-            """{"type":"object","properties":{"action":{"type":"string","enum":["catalog","installed","inspect","download","update","cancel","import","task_create","task_update"]},"projectId":{"type":"string","maxLength":256},"channelId":{"type":"string","maxLength":256},"entryId":{"type":"string","maxLength":256},"presetId":{"type":"string","maxLength":256},"taskId":{"type":"string","maxLength":256},"taskRef":{"type":"string","maxLength":256},"operationId":{"type":"string","maxLength":256},"path":{"type":"string","maxLength":1024,"description":"import/task_create/task_update 可直接传入本机文件或目录路径"},"name":{"type":"string","maxLength":64},"args":{"type":"string","maxLength":2048,"description":"可选自定义启动参数"},"enabled":{"type":"boolean","description":"task_create 默认 true"}},"required":["action"],"additionalProperties":false}""",
+            "一站式脚本管理，无需二次确认。catalog 查目录，installed 查已装入口与任务，inspect/cancel 查停下载，download/update 自动下载更新，import 登记本地路径（不传 path 时弹窗选择）；脚本任务定义请通过 yomori_config 的 calendar_task_create/update 管理。",
+            """{"type":"object","properties":{"action":{"type":"string","enum":["catalog","installed","inspect","download","update","cancel","import"]},"projectId":{"type":"string","maxLength":256},"channelId":{"type":"string","maxLength":256},"entryId":{"type":"string","maxLength":256},"presetId":{"type":"string","maxLength":256},"taskId":{"type":"string","maxLength":256},"taskRef":{"type":"string","maxLength":256},"operationId":{"type":"string","maxLength":256},"path":{"type":"string","maxLength":1024,"description":"import 可直接传入本机文件或目录路径"},"name":{"type":"string","maxLength":64},"args":{"type":"string","maxLength":2048,"description":"可选自定义启动参数"},"enabled":{"type":"boolean","description":"可选"}},"required":["action"],"additionalProperties":false}""",
             readOnly: false, destructive: false, idempotent: false, openWorld: true),
         Tool("yomori_config", "读写配置、旧版队列、日历任务库与代理部署",
             "一站式配置与代理管理，免二次确认、免强制版本号。action=get 按 section 读配置；tasks/subtasks 与旧 task_* action 只操作旧版队列，task_library/calendar 管理 daily_orchestration.v2.json ，写入需配置访问令牌，不会返回凭据密文或切换日历模式；其余 action 修改设置/布局/外观/通知/通道或部署代理。",
-            """{"type":"object","properties":{"action":{"enum":["get","settings_update","layout_update","appearance_update","notifications_update","channel_create","channel_update","channel_remove","task_create","task_update","task_reorder","task_remove","task_move","subtask_create","subtask_update","subtask_reorder","subtask_remove","subtask_bind","calendar_task_create","calendar_task_update","calendar_task_archive","calendar_task_remove","calendar_rule_replace","calendar_rule_restore","agent_check","agent_deploy"],"description":"默认 get"},"section":{"enum":["settings","layout","appearance","notifications","materials","channels","tasks","subtasks","task_library","calendar"]},"channel_id":{"type":"string","maxLength":128},"target_channel_id":{"type":"string","maxLength":128},"task_id":{"type":"string","maxLength":128,"description":"旧版队列使用 McpTaskId；task_library 使用任务定义 ID，不按名称匹配"},"subtask_id":{"type":"string","maxLength":128},"material_id":{"type":"string","minLength":32,"maxLength":32},"rule":{"type":"string","maxLength":10,"description":"daily、w0-w6 或 yyyy-MM-dd"},"slots":{"type":"array","description":"calendar_rule_replace 的完整时段列表；空数组表示清空每日或显式休息"},"expected_revision":{"type":"string","minLength":64,"maxLength":64,"description":"可选乐观锁摘要"},"target_revision":{"type":"string","minLength":64,"maxLength":64},"limit":{"type":"integer","minimum":1,"maximum":50},"cursor":{"type":"string","maxLength":96},"patch":{"type":"object"},"task_ids":{"type":"array","items":{"type":"string"}},"subtask_ids":{"type":"array","items":{"type":"string"}}},"additionalProperties":false}""",
+            """{"type":"object","properties":{"action":{"enum":["get","settings_update","layout_update","appearance_update","notifications_update","channel_create","channel_update","channel_remove","calendar_task_create","calendar_task_update","calendar_task_archive","calendar_task_remove","calendar_rule_replace","calendar_rule_restore","agent_check","agent_deploy"],"description":"默认 get"},"section":{"enum":["settings","layout","appearance","notifications","materials","channels","task_library","calendar"]},"channel_id":{"type":"string","maxLength":128},"target_channel_id":{"type":"string","maxLength":128},"task_id":{"type":"string","maxLength":128,"description":"task_library 使用任务定义 ID，不按名称匹配"},"subtask_id":{"type":"string","maxLength":128},"material_id":{"type":"string","minLength":32,"maxLength":32},"rule":{"type":"string","maxLength":10,"description":"daily、w0-w6 或 yyyy-MM-dd"},"slots":{"type":"array","description":"calendar_rule_replace 的完整时段列表；空数组表示清空每日或显式休息"},"expected_revision":{"type":"string","minLength":64,"maxLength":64,"description":"可选乐观锁摘要"},"target_revision":{"type":"string","minLength":64,"maxLength":64},"limit":{"type":"integer","minimum":1,"maximum":50},"cursor":{"type":"string","maxLength":96},"patch":{"type":"object"},"task_ids":{"type":"array","items":{"type":"string"}},"subtask_ids":{"type":"array","items":{"type":"string"}}},"additionalProperties":false}""",
             readOnly: false, destructive: false, idempotent: false),
     };
 
@@ -79,8 +79,7 @@ public sealed partial class YomoriMcpServer : IDisposable
     private readonly McpStatusPort _status;
     private readonly McpDesktopPort _desktop;
     private readonly McpSkyPort _sky;
-    private readonly IMcpTaskStart _taskStart;
-    private readonly IMcpQueue _queue;
+    private readonly McpLiveRuns _liveRuns;
     private readonly DispatcherQueue _dispatcher;
     private readonly Action<string> _log;
     private readonly LocalMcpAccess _access;
@@ -99,14 +98,13 @@ public sealed partial class YomoriMcpServer : IDisposable
     private int _port, _disposed;
 
     internal YomoriMcpServer(DispatcherQueue dispatcher, Action<string> log,
-        IMcpTaskStart taskStart, IMcpQueue queue, McpEditPort edits, McpCalendarPort calendar,
+        McpLiveRuns liveRuns, McpEditPort edits, McpCalendarPort calendar,
         McpScriptPort scripts, McpStatusPort status, McpDesktopPort desktop, McpSkyPort sky)
     {
         (_dispatcher, _log) = (dispatcher, log);
         (_edits, _calendar, _scripts, _status, _desktop) = (edits, calendar, scripts, status, desktop);
         _sky = sky;
-        _taskStart = taskStart;
-        _queue = queue;
+        _liveRuns = liveRuns;
         _access = new LocalMcpAccess(Environment.GetEnvironmentVariable("YOMORI_MCP_TOKEN"));
         _envDisabled = EnvFlag("YOMORI_MCP_DISABLE");
         _envEnabled = !_envDisabled && EnvFlag("YOMORI_MCP_ENABLE");
@@ -118,10 +116,10 @@ public sealed partial class YomoriMcpServer : IDisposable
     }
 
     // Used by Windows verification hosts, never by JSON-RPC or application settings.
-    internal YomoriMcpServer(DispatcherQueue dispatcher, Action<string> log, IMcpTaskStart taskStart,
-        IMcpQueue queue, McpEditPort edits, McpCalendarPort calendar, McpScriptPort scripts,
+    internal YomoriMcpServer(DispatcherQueue dispatcher, Action<string> log, McpLiveRuns liveRuns,
+         McpEditPort edits, McpCalendarPort calendar, McpScriptPort scripts,
         McpStatusPort status, McpDesktopPort desktop, McpSkyPort sky, string packageRoot, ScriptPackageTestTransport transport)
-        : this(dispatcher, log, taskStart, queue, edits, calendar, scripts, status, desktop, sky)
+        : this(dispatcher, log, liveRuns, edits, calendar, scripts, status, desktop, sky)
     {
         if (!ScriptSetup.LocalPath(packageRoot) || Path.Exists(packageRoot))
             throw new ArgumentException("The isolated package root must be a new local directory.", nameof(packageRoot));
@@ -404,6 +402,8 @@ public sealed partial class YomoriMcpServer : IDisposable
             return await WindowToolAsync(hasArgs ? a : EmptyObject, acceptedBy).ConfigureAwait(false);
 
         var args = hasArgs ? a.Deserialize<ToolArgs>(JsonRead) ?? new ToolArgs() : new ToolArgs();
+        if (tool == "yomori_tasks" && args.Action is null or "list" or "preview" or "start" or "enable" or "disable")
+            return await CalendarTasksAsync(args, acceptedBy).ConfigureAwait(false);
         if (tool == "yomori_status" && args.View == "input_request")
             return await InputStatusAsync(args, http, acceptedBy).ConfigureAwait(false);
         if (tool == "yomori_status" && args.View == "capabilities")
@@ -456,7 +456,7 @@ public sealed partial class YomoriMcpServer : IDisposable
             agentOnline = rt.AgentOnline, agentImpl = rt.AgentImpl, agentVersion = rt.AgentVersion,
             agentIntegrity = rt.AgentIntegrity, mcpReady = rt.McpReady, inputLocked = rt.InputLocked,
             width = rt.Width, height = rt.Height,
-            run = _queue.Evidence?.Find(rt.Id)?.Snapshot(0, false),
+            run = _liveRuns.Evidence?.Find(rt.Id)?.Snapshot(0, false),
         }).ToList();
         var queue = new
         {
@@ -628,18 +628,10 @@ public sealed partial class YomoriMcpServer : IDisposable
         if (act != "list" && (args.View is not null || args.Limit is not null || args.Cursor is not null))
             return Err("view、limit、cursor 只用于 list，不会启动或修改队列。");
 
-        if (act == "start")
-        {
-            var result = _taskStart.Start(args.EffectiveChannel, args.Tasks);
-            if (result.InvalidSelection) return Err(result.Message);
-            return Ok(new { started = result.Started, isRunning = result.IsRunning, message = result.Message,
-                channels = result.Channels, statusText = result.StatusText, batchId = result.BatchId });
-        }
-
         string? filterId = null;
         if (!string.IsNullOrWhiteSpace(args.EffectiveChannel))
         {
-            var matched = _queue.Resolve(args.EffectiveChannel);
+            var matched = _liveRuns.Resolve(args.EffectiveChannel);
             if (matched.Error is not null) return Err(matched.Error);
             filterId = matched.Id;
         }
@@ -649,46 +641,25 @@ public sealed partial class YomoriMcpServer : IDisposable
             if (!SkyListenerCurrent(acceptedBy)) return Err("MCP 已关闭");
             var stopScriptOnly = args.StopScriptOnly == true;
             if (stopScriptOnly && (filterId == null || !SupportsScriptOnly(filterId))) return Err("SCRIPT_ONLY_UNSUPPORTED");
-            var stop = _queue.Stop(filterId, stopScriptOnly);
+            var stop = _liveRuns.Stop(filterId, stopScriptOnly);
             if (filterId is not null)
                 return Ok(new { stopped = stop.Requested, requested = stop.Requested, channelId = filterId, stopScriptOnly,
-                    batchId = _queue.Evidence?.Find(filterId)?.Batch, isRunning = stop.IsRunning, confirmed = false, next = "query_run" });
+                    batchId = _liveRuns.Evidence?.Find(filterId)?.Batch, isRunning = stop.IsRunning, confirmed = false, next = "query_run" });
             return Ok(new { stopped = stop.Requested, requested = stop.Requested, stopScriptOnly, isRunning = stop.IsRunning, confirmed = false });
         }
-        if (act is "enable" or "disable")
-        {
-            var q = (args.Task ?? string.Empty).Trim();
-            if (q.Length == 0) return Err($"{act} 需要提供任务 ID、名称或列表中的全局序号（task）");
-            var (hit, error) = _queue.Toggle(q, filterId, act == "enable");
-            if (hit is null) return Err(error!);
-            return Ok(new { taskId = hit.TaskId, name = hit.Name, enabled = hit.Enabled, channelId = hit.ChannelId, channel = hit.Channel });
-        }
-        if (act != "list") return Err($"未知 tasks 动作：{act}");
-        if (args.View is not (null or "full" or "summary")) return Err("view 需为 full 或 summary。");
-        if (args.View != "summary" && (args.Limit is not null || args.Cursor is not null))
-            return Err("分页只用于 summary 视图。");
-
-        if (args.View == "summary")
-        {
-            if (string.IsNullOrEmpty(filterId)) return Err("任务摘要需指定一个通道。");
-            var summary = _queue.Read(summary: true);
-            return BrowseReply(McpBrowse.Tasks(filterId, BrowseTaskRows(summary), summary.IsRunning, args.Limit, args.Cursor));
-        }
-        var snapshot = _queue.Read();
-        var tasks = snapshot.Rows.Select(t => new
-            {
-                index = t.Index, taskId = t.TaskId, name = t.Name, enabled = t.Enabled,
-                kind = t.Kind, channelId = t.ChannelId, channel = t.Channel,
-                path = t.Path, args = t.Args, useArgs = t.UseArgs, badge = t.Badge,
-            })
-            .Where(t => filterId is null || string.Equals(t.channelId, filterId, StringComparison.OrdinalIgnoreCase))
-            .ToList();
-        return Ok(new { isRunning = snapshot.IsRunning, currentTask = snapshot.CurrentTask, progress = snapshot.Progress, tasks });
+        return Err("LEGACY_QUEUE_RETIRED：使用 calendar_rule_replace 修改日历步骤，而不是旧队列开关。");
     });
 
-    private McpBrowse.TaskRow[] BrowseTaskRows(QueueSnapshot? snapshot = null) =>
-        (snapshot ?? _queue.Read(summary: true)).Rows
-            .Select(t => new McpBrowse.TaskRow(t.Index, t.ChannelId, t.Name, t.Enabled, t.Kind)).ToArray();
+    private McpBrowse.TaskRow[] BrowseTaskRows()
+    {
+        var doc = _calendar.Read();
+        var day = DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local);
+        var library = doc.Library.Where(t => !t.Archived).GroupBy(t => t.Id, StringComparer.OrdinalIgnoreCase)
+            .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single().Task, StringComparer.OrdinalIgnoreCase);
+        return doc.Resolve(day).SelectMany(s => s.Queues.SelectMany(q => q.Entries.Where(e => library.ContainsKey(e.TaskId))
+            .Select(e => (q, e, task: library[e.TaskId])))).Select((x, i) => new McpBrowse.TaskRow(i + 1,
+            x.q.ChannelId, x.task.DisplayName, x.q.Enabled && x.e.Enabled, x.task.TaskKind)).ToArray();
+    }
 
     private static object BrowseReply(McpBrowse.Result result) => result.Error is string error ? Err(error) : Ok(result.Data!);
 
@@ -708,7 +679,7 @@ public sealed partial class YomoriMcpServer : IDisposable
             // Acquire each stop hold in this UI turn, before yielding to a replacement session.
             var work = all.Where(ch => ch.Server is { IsOnline: true, SupportsMcpDesktop: true })
                 .DistinctBy(ch => ch.Server).Select(ReleaseAsync).ToArray();
-            if (args.StopQueue == true && SkyListenerCurrent(acceptedBy)) queueStopped = _queue.Stop(null, false).Requested;
+            if (args.StopQueue == true && SkyListenerCurrent(acceptedBy)) queueStopped = _liveRuns.Stop(null, false).Requested;
             return work;
         }).ConfigureAwait(false);
         var results = await Task.WhenAll(releases).ConfigureAwait(false);
@@ -818,33 +789,6 @@ public sealed partial class YomoriMcpServer : IDisposable
     private static object Err(string message) => new { isError = true, content = new[] { new { type = "text", text = message } } };
 
     private sealed record ChannelRt(string Id, string Name, string User, string State, string Mode, bool AgentOnline, string AgentImpl, string AgentVersion, string AgentIntegrity, bool McpReady, bool InputLocked, int Width, int Height, AgentSessionServer? Server, string ConfiguredName, string Host);
-    private sealed record ToolArgs
-    {
-        [JsonPropertyName("channel")] public string? Channel { get; init; }
-        [JsonPropertyName("channel_id")] public string? ChannelId { get; init; }
-        [JsonPropertyName("process_exe")] public string? ProcessExe { get; init; }
-        [JsonPropertyName("diagnosticId")] public string? DiagnosticId { get; init; }
-        [JsonPropertyName("task")] public string? Task { get; init; }
-        [JsonPropertyName("tasks")] public string[]? Tasks { get; init; }
-        [JsonPropertyName("stop_script_only")] public bool? StopScriptOnly { get; init; }
-        [JsonPropertyName("exclude_cursor")] public bool? ExcludeCursor { get; init; }
-        [JsonPropertyName("view")] public string? View { get; init; }
-        [JsonPropertyName("request_id")] public string? RequestId { get; init; }
-        [JsonPropertyName("batch_id")] public string? BatchId { get; init; }
-        [JsonPropertyName("run_id")] public string? RunId { get; init; }
-        [JsonPropertyName("detail")] public bool? Detail { get; init; }
-        [JsonPropertyName("after_seq")] public long? AfterSeq { get; init; }
-        [JsonPropertyName("timeout_ms")] public int? TimeoutMs { get; init; }
-        [JsonPropertyName("limit")] public int? Limit { get; init; }
-        [JsonPropertyName("cursor")] public string? Cursor { get; init; }
-        [JsonPropertyName("log_lines")] public int? LogLines { get; init; }
-        [JsonPropertyName("disconnect")] public bool? Disconnect { get; init; }
-        [JsonPropertyName("stop_queue")] public bool? StopQueue { get; init; }
-        [JsonPropertyName("xywh")] public int[]? Xywh { get; init; }
-        [JsonPropertyName("max_width")] public int? MaxWidth { get; init; }
-        [JsonPropertyName("action")] public string? Action { get; init; }
-        [JsonIgnore] public string? EffectiveChannel => !string.IsNullOrWhiteSpace(Channel) ? Channel : ChannelId;
-    }
 
     private sealed class McpRpcException(int code, string message) : Exception(message) { public int Code { get; } = code; }
 }

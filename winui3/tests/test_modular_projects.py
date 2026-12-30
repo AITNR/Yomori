@@ -74,8 +74,8 @@ class ModularProjects(unittest.TestCase):
 
     def test_runner_links_each_edit_and_dispatch_source_once(self):
         files = compiled(RUNNER)
-        for name in ("Application/Configuration/ConfigSaveCoordinator.cs", "Application/Editing/ApplyTaskToggles.cs",
-                     "Application/Editing/TaskMoves.cs", "Services/RunBatch.cs"):
+        for name in ("Application/Configuration/ConfigSaveCoordinator.cs", "Application/Editing/TaskEditHistory.cs",
+                     "Models/CalendarEntryRules.cs", "Services/RunBatch.cs"):
             self.assertEqual(files[APP.parent / name], 1, name)
         for name in ("Program.cs", "TaskEditingChecks.cs", "TaskMoveChecks.cs", "DispatchObservationChecks.cs"):
             self.assertEqual(files[RUNNER.parent / name], 1, name)

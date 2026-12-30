@@ -15,6 +15,7 @@
 
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="LegacyQueueRetirementChecks.cs" />
     <Compile Include="SkydiveConfigChecks.cs" />
     <Compile Include="SkyAgentLoopbackChecks.cs" />
     <Compile Include="../../src/Yomori.App/Services/McpInputBatch.cs" />
@@ -42,6 +43,9 @@
     <Compile Include="McpConfigurationChecks.cs" />
     <Compile Include="McpConfigurationRpcChecks.cs" />
     <Compile Include="McpOrchestrationChecks.cs" />
+    <Compile Include="McpCalendarTaskRpcChecks.cs" />
+    <Compile Include="../../src/Yomori.App/Services/YomoriMcpServer.CalendarTasks.cs" />
+    <Compile Include="../../src/Yomori.App/Services/YomoriMcpServer.ToolArgs.cs" />
     <Compile Include="../../src/Yomori.App/Services/LocalMcpAccess.cs" />
     <Compile Include="McpChannelAgentRpcChecks.cs" />
     <Compile Include="..\\..\\src\\Yomori.App\\Services\\YomoriMcpServer.ChannelAgent.cs" />
@@ -55,7 +59,10 @@
     <Compile Include="..\..\src\Yomori.App\Services\McpOrchestrationConfiguration.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\OrchestrationBackup.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\CalendarStore.cs" Link="Production\Services\CalendarStore.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\CalendarEditor.cs" Link="Production\Services\CalendarEditor.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\CalendarPlan.cs" Link="Production\Models\CalendarPlan.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\CalendarEntryRules.cs" Link="Production\Models\CalendarEntryRules.cs" />
+    <Compile Include="..\..\src\Yomori.App\Models\CalendarStepSelection.cs" Link="Production\Models\CalendarStepSelection.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\DailyOrchestration.cs" Link="Production\Models\DailyOrchestration.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ScriptSetup.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ScriptTransferGate.cs" />
@@ -80,11 +87,9 @@
     <Compile Include="..\..\src\Yomori.App\Services\FreezeBlur.cs" Link="Production\Services\FreezeBlur.cs" />
     <Compile Include="DispatchObservationChecks.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Configuration\ConfigSaveCoordinator.cs" Link="Production\Application\Configuration\ConfigSaveCoordinator.cs" />
-    <Compile Include="..\..\src\Yomori.App\Application\Editing\ApplyTaskToggles.cs" Link="Production\Application\Editing\ApplyTaskToggles.cs" />
-    <Compile Include="..\..\src\Yomori.App\Application\Editing\TaskMoves.cs" Link="Production\Application\Editing\TaskMoves.cs" />
-    <Compile Include="..\..\src\Yomori.App\Application\Editing\TaskListEdits.cs" Link="Production\Application\Editing\TaskListEdits.cs" />
+    <Compile Include="..\..\src\Yomori.App\Application\Editing\TaskEditHistory.cs" Link="Production\Application\Editing\TaskEditHistory.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Editing\ChannelRemovalPlan.cs" Link="Production\Application\Editing\ChannelRemovalPlan.cs" />
-    <Compile Include="..\..\src\Yomori.App\Application\Runs\McpTaskStart.cs" Link="Production\Application\Runs\McpTaskStart.cs" />
+    <Compile Include="..\..\src\Yomori.App\Application\Runs\McpLiveRuns.cs" Link="Production\Application\Runs\McpLiveRuns.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Runs\RunLifecycle.cs" Link="Production\Application\Runs\RunLifecycle.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Runs\RunSessionOwner.cs" Link="Production\Application\Runs\RunSessionOwner.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Runs\RemoteDispatch.cs" Link="Production\Application\Runs\RemoteDispatch.cs" />
@@ -99,15 +104,19 @@
     <Compile Include="../../src/Yomori.App/Services/GitHubTokenFormat.cs" />
     <Compile Include="../../src/Yomori.App/Services/GitHubTokenProbe.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\CalendarImport.cs" Link="Production\Services\CalendarImport.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\DailyPlanStore.cs" Link="Production\Services\DailyPlanStore.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\LegacyQueueSource.cs" Link="Production\Services\LegacyQueueSource.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\LegacyQueueIdentity.cs" Link="Production\Services\LegacyQueueIdentity.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\ChannelRemovalFiles.cs" Link="Production\Services\ChannelRemovalFiles.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\HistoricalQueue.cs" Link="Production\Services\HistoricalQueue.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\LegacyQueueRetirement.cs" Link="Production\Services\LegacyQueueRetirement.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Configuration\MirrorCredentialCommands.cs" Link="Production\Application\Configuration\MirrorCredentialCommands.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Runs\AgentPreflight.cs" Link="Production\Application\Runs\AgentPreflight.cs" />
     <Compile Include="AgentPreflightChecks.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Scheduling\Calendar*.cs" Link="Production\Application\Scheduling\%(Filename)%(Extension)" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentStartGate.Contracts.cs;..\..\src\Yomori.App\Services\CalendarCoordinator.cs;..\..\src\Yomori.App\Services\CalendarDispatchBindings.cs;..\..\src\Yomori.App\Services\CalendarChannelPreparation.cs" Link="Production\Services\%(Filename)%(Extension)" />
     <Compile Include="..\..\src\Yomori.App\Models\CalendarLaunchContext.cs;..\..\src\Yomori.App\Models\CalendarDispatchBinding.cs;..\..\src\Yomori.App\Models\ChannelLaunchPolicy.cs" Link="Production\Models\%(Filename)%(Extension)" />
-    <Compile Include="..\..\src\Yomori.App\Application\Runs\McpRunPort.cs" Link="Production\Application\Runs\McpRunPort.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Runs\RunEvidence.cs" Link="Production\Application\Runs\RunEvidence.cs" />
-    <Compile Include="..\..\src\Yomori.App\Application\Runs\McpQueue.cs" Link="Production\Application\Runs\McpQueue.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LaunchPreset.cs" Link="Production\Models\LaunchPreset.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LaunchPresetResolver.cs" Link="Production\Models\LaunchPresetResolver.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LauncherProfile.cs" Link="Production\Models\LauncherProfile.cs" />

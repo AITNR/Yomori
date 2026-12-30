@@ -20,14 +20,22 @@ public sealed partial class YomoriMcpServer
     private readonly McpEditPort _edits;
     private readonly McpScriptPort _scripts;
     private readonly McpCalendarPort _calendar;
+    private McpCalendarAdmission _calendarAdmission = new("测试未接纳", [], []);
+    private int _calendarStarts;
+    private IReadOnlyList<int>? _lastCalendarSteps;
     private YomoriMcpServer()
     {
-        _edits = new(() => _vm.Config, () => _vm.Tasks, () => _vm.CanEditMcpConfiguration,
+        _edits = new(() => _vm.Config, () => _vm.CanEditMcpConfiguration,
             _vm.SaveMcpConfiguration, _vm.RefreshMcpDisplayPreferences, _vm.RefreshMcpAppearance,
-            () => _vm.ChannelRemovalBusy, _vm.RemoveAssociatedChannel,
-            (parent, next) => _vm.TrySaveSubtasks(parent, next, fromMcp: true));
-        _scripts = new(() => _vm.Config, () => _vm.ScriptEditBlocker, _vm.SaveScriptEdit, _vm.SaveMcpConfiguration);
-        _calendar = new(() => _vm.CalendarPlans, () => _vm.CalendarModeActive, _vm.RefreshCalendarClock);
+            () => _vm.ChannelRemovalBusy, _vm.RemoveAssociatedChannel);
+        _scripts = new(() => _vm.Config, () => _vm.ScriptEditBlocker, _vm.SaveMcpConfiguration);
+        _calendar = new(() => _vm.CalendarPlans, () => _vm.CalendarModeActive, _vm.RefreshCalendarClock,
+            start: (day, slot, revision, channel, scope, indices, cancellation) =>
+            {
+                _calendarStarts++;
+                _lastCalendarSteps = indices;
+                return Task.FromResult(_calendarAdmission);
+            }, preview: (_, _, _, _) => "fixture", writable: () => _vm.CanEditMcpConfiguration);
     }
     private static void _log(string text) => Console.WriteLine(text);
     private static object Ok(object data) => new { structuredContent = data };
@@ -38,7 +46,8 @@ public sealed partial class YomoriMcpServer
     {
         internal AppConfig Config { get; } = new();
         internal RdpConfig RdpSettings => Config.Rdp;
-        internal List<TaskConfig> Tasks => Config.Tasks;
+        // Sentinel represents an unrelated historical source; protocol handlers never receive it.
+        internal List<TaskConfig> HistoricalSource { get; } = new();
         internal bool CanEditScripts = true;
         internal string? ScriptEditBlocker => CanEditScripts ? null : "editor_dirty";
         internal bool SaveOk = true;
@@ -55,10 +64,12 @@ public sealed partial class YomoriMcpServer
         }
         internal bool RemoveAssociatedChannel(RdpChannel channel, out int removed)
         {
-            var plan = ChannelRemovalPlan.Prepare(channel, Tasks, Config.Rdp.Channels, 1)!;
-            removed = plan.AssociatedTaskCount;
-            return plan.Commit(TaskScopePlanner.KeepOrphan, Tasks, Config.Rdp.Channels, 1, ChannelRemovalBusy,
-                new ConfigSaveCoordinator(this), () => { }, deleteAssociated: true) == ChannelRemovalResult.Applied;
+            removed = 0;
+            if (ChannelRemovalBusy || !SaveOk) return false;
+            var plan = ChannelRemovalPlan.Prepare(channel, Config.Rdp.Channels, CalendarPlans.Read(), DateOnly.FromDateTime(DateTime.Today));
+            if (plan is null || plan.Prompt.References.Count != 0) return false;
+            var index = Config.Rdp.Channels.IndexOf(channel);
+            return SaveMcpConfiguration(() => Config.Rdp.Channels.RemoveAt(index), () => Config.Rdp.Channels.Insert(index, channel));
         }
         internal ConfigManager? ConfigStore;
         internal int RefreshDisplayCalls;
@@ -74,29 +85,12 @@ public sealed partial class YomoriMcpServer
         }
         internal void RefreshMcpDisplayPreferences(bool clientModeChanged) => RefreshDisplayCalls++;
         internal void RefreshMcpAppearance() => RefreshAppearanceCalls++;
-        internal bool TrySaveSubtasks(TaskConfig parent, List<SubtaskConfig> draft, bool fromMcp)
+        internal bool SaveMcpConfiguration(Action apply, Action rollback, bool channelsChanged = false)
         {
-            if (!fromMcp || parent.IsFinishTask || !Tasks.Contains(parent)) return false;
-            var before = parent.Subtasks;
-            return SaveMcpConfiguration(() => parent.Subtasks = draft, () => parent.Subtasks = before, tasksChanged: true);
-        }
-        internal bool SaveMcpConfiguration(Action apply, Action rollback, bool channelsChanged = false, bool tasksChanged = false)
-        {
-            var orders = Tasks.Select(t => (t, t.Order)).ToArray();
             apply();
-            TaskScopePlanner.NormalizeOrdersByChannel(Tasks, Config.Rdp.Channels);
-            if (SaveOk)
-            {
-                ConfigStore?.Save(Config, "fixture");
-                return true;
-            }
-            rollback();
-            foreach (var (task, order) in orders) task.Order = order;
-            return false;
+            if (SaveOk) { ConfigStore?.Save(Config, "fixture"); return true; }
+            rollback(); return false;
         }
-        internal Func<bool> Undo = () => false;
-        internal bool SaveScriptEdit(TaskConfig? current, TaskConfig draft, string diagnosticId) => ScriptSetup.SaveEdit(
-            Tasks, Config.Rdp.Channels, current, draft, () => SaveOk, out Undo);
     }
 
     private readonly HashSet<string> _syntheticOnline = new(StringComparer.Ordinal);
@@ -157,12 +151,12 @@ public sealed partial class YomoriMcpServer
         _vm.RdpSettings.Enabled = true;
         _vm.RdpSettings.Channels = [new RdpChannel { Id = channelId, User = "fixture", Enabled = true },
             new RdpChannel { Id = "other", User = "another", Enabled = true }];
-        _vm.Tasks.Add(new TaskConfig { Name = "other", ChannelId = "other", ScriptPath = "legacy.cmd" });
+        _vm.HistoricalSource.Add(new TaskConfig { Name = "other", ChannelId = "other", ScriptPath = "legacy.cmd" });
 
         var catalog = await Call(new { action = "catalog", projectId });
         Check(catalog.GetProperty("projects").GetArrayLength() == 1, "catalog");
         Status(await Call(new { action = "unknown_op" }), "invalid_arguments");
-        Status(await Call(new { action = "task_create", projectId, channelId = "missing", entryId = "x" }), "invalid_channel");
+        Status(await Call(new { action = "task_create", projectId, channelId = "missing", entryId = "x" }), "legacy_queue_retired");
         using (ScriptTransferGate.TryEnter()) Status(await Call(new { action = "download", projectId }), "busy");
 
         // Foreign asset still rejected; missing SHA-256 is now allowed directly.
@@ -198,26 +192,12 @@ public sealed partial class YomoriMcpServer
         var entryId = Prop(entry, "entryId");
         var presetId = Prop(entry.GetProperty("presets")[0], "presetId");
 
-        // Save failure rolls back; direct task_create creates enabled task with optional custom args.
-        _vm.SaveOk = false;
-        Status(await Call(new { action = "task_create", projectId, channelId, entryId, presetId }), "save_failed");
-        Check(_vm.Tasks.Count == 1, "failed save left partial tasks");
-        _vm.SaveOk = true;
-
-        var created = await Call(new { action = "task_create", projectId, channelId, entryId, presetId, args = "--custom", enabled = true });
-        Status(created, "saved");
-        var added = _vm.Tasks.Single(t => t.ChannelId == channelId && t.IsScriptTask);
-        Check(added.Enabled && added.LaunchPresetId == presetId && added.Args == "--custom" && File.Exists(added.ScriptPath),
-            "one-step enabled task creation with custom args");
-        var undoCreate = _vm.Undo;
-
-        // Direct update on an already enabled task works without confirmation.
-        var updated = await Call(new { action = "task_update", projectId, channelId, taskId = added.McpTaskId, entryId, presetId, name = "ZZZ-Auto" });
-        Status(updated, "saved");
-        Check(added.Name == "ZZZ-Auto", "direct update of enabled task");
-        Check(_vm.Undo() && undoCreate() && _vm.Tasks.Count == 1, "undo scope");
-        Check(File.Exists(added.ScriptPath), "undo keeps installed files");
-
+        var revision = _vm.CalendarPlans.Read().Revision;
+        var original = _vm.HistoricalSource.Single();
+        Status(await Call(new { action = "task_create", projectId, channelId, entryId, presetId }), "legacy_queue_retired");
+        Status(await Call(new { action = "task_update", projectId, channelId, taskId = "other", entryId }), "legacy_queue_retired");
+        Check(_vm.HistoricalSource.Count == 1 && ReferenceEquals(original, _vm.HistoricalSource[0]) &&
+            _vm.CalendarPlans.Read().Revision == revision, "retired script endpoints do not edit historical inputs or calendar");
         // Direct one-step update.
         UpdateService.Version = "v2.0.0";
         var updJob = await Call(new { action = "update", projectId, entryId });

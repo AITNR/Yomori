@@ -40,7 +40,6 @@ public sealed partial class MainViewModel
         }
     }
 
-    internal IDisposable WatchHomeScopeTasks(Action changed) => new PageCollectionSubscription(ScopeTasks, changed);
     internal IDisposable WatchHomeChannels(Action changed) => new PageCollectionSubscription(Channels, changed);
     internal bool HasHomeChannels => Channels.Count != 0;
 
@@ -78,15 +77,10 @@ public sealed partial class MainViewModel
         var channel = ResolveStatsTimelineChannel(rdp, source, errorChannel, screenshotPath);
         if (channel is null) return new(null, null);
 
-        var paths = Config.Tasks.Where(task =>
-                string.Equals(task.DisplayName, taskName, StringComparison.OrdinalIgnoreCase) &&
-                (channel == ExternalLogStore.LocalChannelTag
-                    ? !rdp.Enabled || string.IsNullOrEmpty(task.ChannelId)
-                    : rdp.Channels.Any(configured => configured.Id == task.ChannelId &&
-                        string.Equals(Path.GetFileName(RdpChannelPaths.AgentBridgeDir(configured.User)),
-                            channel, StringComparison.OrdinalIgnoreCase))))
-            .Select(task => task.ScriptPath).Where(path => !string.IsNullOrWhiteSpace(path))
-            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var paths = ReadHistoricalScriptPaths().Where(item =>
+                string.Equals(item.Channel, channel, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(item.Name, taskName, StringComparison.OrdinalIgnoreCase))
+            .Select(item => item.Path).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         return new(channel, paths.Length == 1 ? paths[0] : null);
     }
 
@@ -110,16 +104,53 @@ public sealed partial class MainViewModel
         return Path.GetFileName(bridge ?? (bridgePaths.Length == 1 ? bridgePaths[0] : null));
     }
 
+    private IReadOnlyList<(string Channel, string Name, string Path)> ReadHistoricalScriptPaths()
+    {
+        var actual = DispatchedScriptSources.Snapshot().Where(i => !string.IsNullOrWhiteSpace(i.Path))
+            .Select(i => (i.Channel, i.Name, i.Path)).Distinct().ToList();
+        var known = actual.Select(i => i.Channel + "\u001f" + i.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        CalendarDocument doc;
+        try { doc = CalendarPlans.Read(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+        { FailureLog.Write("stats.calendar-source-unavailable", error, localOnly: true); return actual; }
+        var allSlots = doc.Daily.Concat(doc.Week.Values.SelectMany(s => s)).Concat(doc.Days.Values.SelectMany(s => s));
+        var candidates = new List<(string Channel, string Name, string Path, string Scope, string Definition)>();
+        foreach (var queue in allSlots.SelectMany(slot => slot.Queues))
+        {
+            var id = queue.ChannelId;
+            var remote = Config.Rdp.Channels.Where(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (id.Length != 0 && remote.Count != 1) continue;
+            var channel = id.Length == 0 ? ExternalLogStore.LocalChannelTag : ExternalLogStore.SanitizeTag(RdpChannelPaths.Slug(remote[0].User));
+            foreach (var entry in queue.Entries.Where(e => !string.IsNullOrWhiteSpace(e.TaskId)))
+            {
+                var defs = doc.Library.Where(d => string.Equals(d.Id, entry.TaskId, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (defs.Count != 1 || defs[0].Archived) continue;
+                var task = defs[0].Task;
+                var bindings = doc.Bindings.Where(b => string.Equals(b.TaskId, entry.TaskId, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(b.ChannelId, id, StringComparison.OrdinalIgnoreCase)).ToList();
+                if (bindings.Count > 1 || (bindings.Count == 1 && bindings[0].TargetKey != _calendar.CalendarTargetKey(id))) continue;
+                var path = bindings.FirstOrDefault()?.ScriptPath ?? task.ScriptPath;
+                if (!string.IsNullOrWhiteSpace(path) && !known.Contains(channel + "\u001f" + task.DisplayName))
+                    candidates.Add((channel, task.DisplayName, path, id, defs[0].Id));
+            }
+        }
+        foreach (var group in candidates.GroupBy(i => i.Channel + "\u001f" + i.Name, StringComparer.OrdinalIgnoreCase))
+        {
+            // Multiple source definitions or accounts with the same displayed name are not a historical identity.
+            if (group.Select(i => i.Scope + "\u001f" + i.Definition).Distinct(StringComparer.OrdinalIgnoreCase).Count() != 1 ||
+                group.Select(i => i.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count() != 1) continue;
+            var one = group.First();
+            actual.Add((one.Channel, one.Name, one.Path));
+        }
+        return actual;
+    }
+
     // Freeze the existing archive source and unambiguous script-path projection before background analysis.
     internal TaskLogArchiveReplay.Source[] CaptureStatsTimelineArchiveSources()
     {
         var local = ExternalLogStore.LocalChannelTag;
         var rdp = Config.Rdp;
-        var channels = rdp.Channels;
-        string TaskChannel(TaskConfig task) => !rdp.Enabled || string.IsNullOrEmpty(task.ChannelId)
-            ? local : ExternalLogStore.SanitizeTag(RdpChannelPaths.Slug(channels.FirstOrDefault(channel => channel.Id == task.ChannelId)?.User));
-        var scripts = Config.Tasks.Where(task => !string.IsNullOrWhiteSpace(task.ScriptPath))
-            .ToLookup(TaskChannel, StringComparer.OrdinalIgnoreCase);
+        var scripts = ReadHistoricalScriptPaths().ToLookup(item => item.Channel, StringComparer.OrdinalIgnoreCase);
         var sources = StatsSourcePlanner.Plan(rdp, null).Where(source => source.Kind == StatsSourceKind.Bridge)
             .Select(source => (Channel: ExternalLogStore.SanitizeTag(Path.GetFileName(source.TimelineBridgePath)),
                 Label: source.Label, Directory: source.TimelineBridgePath ?? source.Path))
@@ -127,9 +158,9 @@ public sealed partial class MainViewModel
         return sources.DistinctBy(source => source.Channel, StringComparer.OrdinalIgnoreCase)
             .Select(source => new TaskLogArchiveReplay.Source(source.Channel, source.Label,
                 Path.Combine(source.Directory, AgentArtifactSink.ShotDirName), scripts[source.Channel]
-                    .GroupBy(task => task.DisplayName, StringComparer.OrdinalIgnoreCase)
-                    .Where(group => group.Select(task => task.ScriptPath).Distinct(StringComparer.OrdinalIgnoreCase).Count() == 1)
-                    .ToDictionary(group => group.Key, group => group.First().ScriptPath, StringComparer.OrdinalIgnoreCase)))
+                    .GroupBy(task => task.Name, StringComparer.OrdinalIgnoreCase)
+                    .Where(group => group.Select(task => task.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count() == 1)
+                    .ToDictionary(group => group.Key, group => group.First().Path, StringComparer.OrdinalIgnoreCase)))
             .ToArray();
     }
 }

@@ -24,7 +24,6 @@ class HomeDrawerSettingsChecks(unittest.TestCase):
         self.assertNotIn("VM.SettingsSnapshot", body)
         for control, handler, key in [
             ("DrawerShutdownSwitch", "OnDrawerShutdownToggled", "ShutdownAfterDone"),
-            ("DrawerAutoStartSwitch", "OnDrawerAutoStartToggled", "AutoStartTasks"),
             ("DrawerTrimRamSwitch", "OnDrawerTrimRamToggled", "TrimWorkingSetOnIdle"),
         ]:
             named = [e for e in self.xaml.iter()
@@ -55,33 +54,25 @@ class HomeDrawerSettingsChecks(unittest.TestCase):
         sync = method(self.code, "SyncDrawerSwitches")
         self.assertIn("var snapshot = VM.SettingsSnapshot;", sync)
         self.assertIn("_drawerDisplayedSettings = snapshot;", sync)
-        self.assertIn("DrawerAutoStartSwitch.IsOn = !calendar && _drawerPendingSettings.GetValueOrDefault("
-                      "SettingKey.AutoStartTasks, snapshot.AutoStartTasks);", sync)
+        self.assertNotIn("DrawerAutoStartSwitch", sync)
+        self.assertIn("DrawerShutdownSwitch.IsOn =", sync)
+        self.assertIn("DrawerTrimRamSwitch.IsOn =", sync)
         self.assertIn("finally { _syncingDrawerSwitches = wasSyncing; }", sync)
         self.assertNotIn("SetSettingsBoolean(", sync)
         self.assertIn("_drawerPendingSettings.ContainsKey(key)", method(self.code, "RequestDrawerSetting"))
-        self.assertIn("if (command.Key == SettingKey.AutoStartTasks && VM.CalendarModeActive) return; "
-                      "var result = VM.SetSettingsBoolean(command);", method(self.code, "SubmitDrawerSetting"))
+        self.assertIn("var result = VM.SetSettingsBoolean(command);", method(self.code, "SubmitDrawerSetting"))
         notify = method(self.code, "OnVmPropertyChanged")
         self.assertIn("nameof(HomePageModel.SettingsSnapshot)", notify)
         self.assertIn("if (_isPageActive && generation == _drawerNavigationGeneration) SyncDrawerSwitches();", notify)
 
     def test_home_quick_queue_contains_values_and_uses_rollback_command(self):
         vm = read_csharp(VIEWS.parent / "ViewModels/MainViewModel.HomeQueue.cs")
-        capture = method(vm, "CaptureHomeQuickTasks")
-        self.assertIn("_homeQuickTargets.Clear();", capture)
-        self.assertIn("task.CanToggleEnabled && Tasks.Contains(task)", capture)
-        self.assertIn("result.Add(new(token, task.DisplayName, task.Enabled, editable));", capture)
-        command = method(vm, "SetHomeQuickTaskEnabled")
-        self.assertIn("_homeQuickTargets.TryGetValue(token, out var task)", command)
-        self.assertIn("!Tasks.Contains(task) || !task.CanToggleEnabled || task.Enabled != expected", command)
-        self.assertIn("return TaskToggleApplier.Apply([new TaskToggleChange(task, desired, expected)], correlation).Succeeded;", command)
-        self.assertNotIn("TrySaveTaskToggles(", read_csharp(VIEWS.parent / "ViewModels/MainViewModel.cs"))
-        row = method(self.code, "BuildQuickTaskRow")
-        self.assertIn("VM.SetHomeQuickTaskEnabled(task.Token, task.Enabled, desired,", row)
-        self.assertIn("if (!_isPageActive || generation != _drawerNavigationGeneration) return;", row)
-        self.assertIn("RefreshTaskListsAndCta();", row)
-        self.assertNotIn("targetTask.Enabled =", row)
-        self.assertIn("VM.ReleaseHomeQuickTasks();", method(self.code.replace("protected override void OnNavigatedFrom", "private void OnNavigatedFrom"), "OnNavigatedFrom"))
+        capture = method(vm, "CaptureHomeCalendar")
+        self.assertIn("CalendarPlans.Read()", capture)
+        self.assertIn("doc.Resolve(today)", capture)
+        self.assertIn("e.Enabled && e.TaskId.Length != 0", capture)
+        self.assertIn("!t.Archived", capture)
+        self.assertIn("return new(count, rows);", capture)
+        self.assertNotIn("SetHomeQuickTaskEnabled", self.code + vm)
         self.assertNotIn("VM.Config.", self.code)
         self.assertIn("VM.CaptureHomeCalendar()", method(self.code, "ShowCalendarTasks"))

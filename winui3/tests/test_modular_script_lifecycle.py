@@ -2768,9 +2768,10 @@ class RemoteStallLifecycle(unittest.TestCase):
 
     def test_controller_keeps_the_surface_when_stall_cleanup_is_unconfirmed(self):
         host = source(APP / "ViewModels/MainViewModel.cs")
-        ordered(method(host, "PublishSessionCompletion"), "var finishMode = SessionFinishModes.Keep;",
-                "if (!session.PreserveStallSession) RunCompletionStep(", "finishMode = TaskTypeResolver.ResolveSessionFinish(",
-                "ScheduleSurfaceReleaseAfterFinish(session, finishMode, commandId)")
+        self.assertIn("snapshot is not null && !session.PreserveStallSession && !result.Stopped && !result.Abnormal", host)
+        self.assertIn("PublishSessionCompletion(session, result.Summary, correlation, finishMode)", host)
+        publish = method(host, "PublishSessionCompletion")
+        ordered(publish, "ScheduleSurfaceReleaseAfterFinish(session, finishMode, commandId)")
         release = method(host, "ScheduleSurfaceReleaseAfterFinish")
         ordered(branch(release, "(mode == SessionFinishModes.Keep)"), "return;")
 

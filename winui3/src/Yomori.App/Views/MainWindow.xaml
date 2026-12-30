@@ -456,12 +456,6 @@
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
 
-                <NavigationViewItem Tag="tasks" Content="旧版任务" ToolTipService.ToolTip="旧版任务脚本队列">
-                    <NavigationViewItem.Icon>
-                        <FontIcon Glyph="&#xE81C;" />
-                    </NavigationViewItem.Icon>
-                </NavigationViewItem>
-
                 <NavigationViewItem Tag="channel-mgmt" Content="通道" ToolTipService.ToolTip="后台通道与账户">
                     <NavigationViewItem.Icon>
                         <FontIcon Glyph="&#xE77B;" />
