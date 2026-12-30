@@ -1,5 +1,7 @@
 # Yomori · 多会话通道并行执行 计划书
 
+> 本文记录早期多通道方案。现行菜单与窗口归还见[画面租约](../../llmdoc/desktop/surface.mdx)，执行状态见[运行批次](../../llmdoc/execution/lifecycle.mdx)。旧文件桥和“执行中的通道”入口不是当前访问方式。
+
 - **版本**：草案 v1（2026-09-26）
 - **状态**：⚠️ 仅为规划文档，未动工。所有代码改动以本计划书评审通过为前提。
 - **适用范围**：`repo/winui3/` 下的 WinUI 3 工程（`Yomori.App`），含原生工程 `Yomori.RdpNative`

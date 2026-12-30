@@ -1,5 +1,7 @@
 # 从 Python / PySide6 版移植过来的那些事
 
+> 本文是移植对照资料。查当前入口请直接读[四层九域](../../llmdoc/architecture.mdx)，查历史会话字段请读[旧版会话手册](../USER_GUIDE.md)。
+
 > **归档文档**。仓库已于 2026-09-28 移除 Python + PySide6 版（`main.py` / `core/` / `ui/`），
 > 本文只作为移植记录保留，不再随代码更新。需要旧代码可从移除前的 Git 历史取回
 > （`git checkout <移除前的提交> -- main.py core ui`）。

@@ -7,6 +7,7 @@ code:
     - winui3/src/Yomori.App/Services/ChannelControlTarget.cs
     - winui3/src/Yomori.App/Services/SkyPendingMarker.cs
     - winui3/src/Yomori.App/Services/YomoriMcpServer.Input.cs
+    - winui3/src/Yomori.App/Services/YomoriMcpServer.Handoff.cs
     - winui3/src/Yomori.Core/Domain/Skydive/ControlPolicy.cs
     - winui3/tests/DiagnosticChecks/CodexChannelChecks.cs
 ---
@@ -18,6 +19,12 @@ code:
 ## 如何判断同一目标
 
 `ChannelControlCoordinator.Gate` 保护观察者和写入者的登记。检查 `ChannelControlTarget` 与 `CodexObservationGuard.Target` 的匹配逻辑，不能只比显示名。通道、服务实例、Windows 会话或账户别名可能指向同一目标。只读预览可让位，已经在控制的目标不能直接抢占；不要因一条通道忙就默认所有独立通道都忙。
+
+## 为什么任务交接不能只匹配通道名？
+
+`YomoriMcpServer.Handoff.cs` 调用 `BeginHandoff` 借用原派发持有者。`Register` 要求它仍在登记、未取消、允许该目标，且通道 ID、服务实例和本机会话一致。其他冲突占用、目标锁、未决释放仍能阻止交接。
+
+同通道未锁定时，脚本运行期间的人工操作有独立准入规则，不能据此外借控制权。
 
 ## 如何判断已释放
 

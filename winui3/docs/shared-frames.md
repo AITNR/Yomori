@@ -1,5 +1,7 @@
 # 本机应用读取直连显存帧
 
+> 新接入先看[统一帧工具](window-mcp.md)与[接口发现](../../llmdoc/execution/mcp.mdx)。当前主控公开 `yomori_frames`，单槽使用 `open/acquire/release/close`，连续管道使用 `pipe_open/pipe_status/pipe_close`。下文的 `yomori_window_frames_open` 和 `yomori_frame_stream` 是旧调用兼容入口，不要求 `tools/list` 列出它们。不可直接互换新旧参数。
+
 ## 独立窗口 v2（本地试装）
 
 按下文准备连接及硬件 LUID。在 `yomori_frame_stream.open` 的 `window` 对象中添加 `access:"observe"`，可另传 `window_ref`；仅支持只读 D3D11。单槽 `yomori_window_frames_open` 在顶层添加 `access`（observe 或 control）、可选 `window_ref` 和 `format`（d3d11 或 bgra8）。两种模式均不依赖查看器纹理。仅 control 在前台帧归还确认后可申请租约。操作前核对 `forInput`。

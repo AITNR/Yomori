@@ -1,5 +1,7 @@
 # Skydive 融入模块化架构：四层九域接入计划
 
+> **历史集成记录**。以下状态指当时工作树，不是当前合并或交付状态。现在从[会话授权](../llmdoc/skydive/session.mdx)、[共享占用](../llmdoc/skydive/ownership.mdx)、[媒体](../llmdoc/skydive/media.mdx)和[回执核验](../llmdoc/skydive/input-evidence.mdx)进入；分支及交付状态另按 Git 与 CI 查询。
+
 状态：已确认，架构工作树已完成 S1–S5 本地实施及非编译回归。合并未提交，云端构建及真机验收待授权。下文基线和预演为实施前记录。提交、推送、云端构建和设备操作分别授权。
 
 ## 1. 决策与范围

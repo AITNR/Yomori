@@ -1,0 +1,47 @@
+---
+description: 远程桌面停图与黑屏定位，Direct GPU 重绑定、FreeRDP 解码恢复和原生运行时来源。
+kind: guide
+relations:
+  requires: [desktop/capture.mdx]
+code:
+  paths:
+    - winui3/agent-rs/src/gpu_direct_capture.rs
+    - winui3/agent-rs/src/wgc_capture.rs
+    - winui3/src/Yomori.App/Services/RdpEmbeddedClient.cs
+    - winui3/src/Yomori.App/Services/RdpHostMain.cs
+    - winui3/src/Yomori.App/Services/MstscaxSurface.cs
+    - winui3/tests/DecodeChecks/Program.cs
+    - winui3/src/Yomori.App/Services/DirectGpuRecovery.cs
+    - winui3/src/Yomori.App/Services/DirectGpuReadiness.cs
+    - winui3/src/Yomori.App/Services/DirectGpuPresentation.cs
+    - winui3/src/Yomori.App/Services/DirectGpuDesktopWait.cs
+    - winui3/src/Yomori.RdpNative/ycn_rdp.c
+    - winui3/src/Yomori.RdpNative/ycn_rdp.h
+    - winui3/src/Yomori.RdpNative/ycn_avc444_gpu.cpp
+    - winui3/native-deps/rdp-runtime.lock.json
+    - winui3/tools/stage_shared_rdp.ps1
+    - docs/rdp-runtime-release.md
+    - winui3/tests/test_modular_surface_lifecycle.py
+---
+
+# 心跳还在，为什么画面不动？
+
+依次查连接身份、采集源、实际发布序号、当前挂载和呈现。静止画面可能没有像素变化，黑色也可能是有效像素。不要只看 FPS，更不能为验证而自动重连或注销。
+
+## 共享显存恢复
+
+`DirectGpuRecovery.TryBegin` 只在需要重新绑定、未过期且允许再试时开始。总窗口 12 秒，单次预算 6 秒，最多两次。回包不确定时 `CanRetry` 不成立，不能盲目重新绑定。
+
+`CanPresent` 要求绑定当前、目标确认、显卡 LUID 有效、服务对象和代次仍与原连接一致，而且序号严格晚于绑定前。隐藏前记录的就绪状态也只能由原绑定取用。若窗口已切走，先排查[挂载令牌](surface.mdx)，不要复用上一通道残留纹理。
+
+## FreeRDP 与 ActiveX 是另外两条路径
+
+- 对照 `rdp-runtime.lock.json`、`stage_shared_rdp.ps1` 与实际装载的 DLL。仓库包含原生源码并不能证明本次构建重编或加载了它。比对协议协商、实际解码帧、呈现和回退，区分 AVC420、AVC444 和软件路径。
+- ActiveX 控件直接显示与隐藏宿主的 WGC 纹理不是一种模式。窗口遮挡、缩放、切换宿主时分别验证客户区、输入焦点和首帧，不能套用共享显存恢复计数器。
+- 性能对照固定可见通道、分辨率、预热和工作负载；分别记录进程私有内存、共享及专用显存。旧报告中单段解码成本降低不是整个进程 CPU 降幅。以当前版本真机证据为准。
+
+## 容易误判的恢复证据
+
+- 锁屏、UAC 安全桌面和显示拓扑变化要与真正离线区分。保留代理侧的错误码、阶段、重复次数和首个恢复帧；不采集安全桌面，不把普通心跳当作新帧。写入超时后隔离旧槽再换绑。共享纹理设置高优先级也不证明始终驻留显存。
+- FreeRDP 的 GFX 状态不是 codec；创建硬件设备也不证明输出硬解帧。检查实际协商、软件渲染优先项、桥接 ABI 和 D3D11 帧去向。AVC444 直显对输入表面有限制，GPU 内复制到可采样纹理不等于 CPU 回读。不要把诊断探针的重试当作产品自动降级。
+- 传统 ActiveX 可以按通道隔离宿主，窗口创建时即指定父窗。验证真实动态内容、遮挡与最小化，不能用 `Connected`、单张截图或叠在上方的原窗口证明嵌入成功。

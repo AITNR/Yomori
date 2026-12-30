@@ -1,5 +1,9 @@
 # 雪乃酱 WinUI 3 版 — 完成报告
 
+> **历史索引：Python → WinUI 3 的早期迁移**。旧仓库名、路径、工具链、测试数字及待办只对应当时的阶段。请勿按文末命令构建当前版本。
+>
+> 现在要查：[总览与九域](../llmdoc/architecture.mdx) · [代理部署](../llmdoc/environment/preflight.mdx) · [远程桌面](../llmdoc/desktop/capture.mdx) · [云端验证](../llmdoc/development/checks.mdx) · [移植语义对照](../winui3/docs/migration-from-python.md)。
+
 **目标仓库**：https://github.com/AITNR/Anigame-script-manager
 **阶段一**：把 Python + PySide6 的界面与核心逻辑，完整重写为 C# + WinUI 3
 **阶段二**：新增「远程会话执行」—— 通过 RDP 登录另一个 Windows 账户跑任务，每完成一个任务发通知

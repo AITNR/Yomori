@@ -144,7 +144,7 @@ Hide 之后弹窗可能跟着不可见。App 接线里去掉 `MainWindow.AppWind
 | `Services/RdpSystemIntegrity.cs` | 不变（精简检测） |
 | `Views/InitWizardController.cs` | 不变（异步编排）—— 它不依赖宿主是 Window 还是 Dialog |
 | `_smoke/InitWizardCheck.cs` | 形状断言更新：`InitWizardWindow` → `InitWizardDialog`；XAML 根断言改 ContentDialog；两处入口断言改走 `DialogHelper.ShowAsync`；新增「不出现独立 Window / AppWindow.Closing」断言，保留「首次启动关弹窗走 Closing + Exit」断言 |
-| `winui3/docs/init-wizard-plan-2026-12-03.md` | 追加实现记录（§10） |
+| [向导生命周期](../../llmdoc/application/onboarding.mdx) | 首次与重看的完成标记、退出语义和用户选择。早期独立窗口方案已由主窗口内对话框替代。 |
 
 **重要**：`Views/InitWizardWindow.xaml(.cs)` 用 `git mv` 改名，保留历史。
 

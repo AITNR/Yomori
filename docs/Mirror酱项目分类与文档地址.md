@@ -1,5 +1,7 @@
 # Mirror酱项目分类与文档地址
 
+> 这里记录旧版目录调研，不是当前支持列表。维护入口见[脚本适配库](../script-adaptations/README.md)与[热更新和兼容性](../llmdoc/scripts/adaptations.mdx)。[启动资料](Mirror酱自动化项目命令行启动能力.xlsx)与[日志路径资料](Mirror酱项目日志位置速查.xlsx)中的未核实项目不能当作已适配。
+
 - 数据源：<https://mirrorchyan.com/zh/projects> 页面内嵌数据（共 **93** 个项目，平台自带分类只有 `GameTools` 86 / `Dependencies` 7）
 - 抓取时间：2026-10-28
 - 判定依据：项目简介 + 官方仓库/站点内容。平台**不区分"是否自动化"**，下表为人工判定结果

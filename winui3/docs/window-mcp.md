@@ -41,6 +41,12 @@
 
 `yomori_status`、`yomori_connect`、`yomori_screenshot`、`yomori_frames`、`yomori_input`、`yomori_window`、`yomori_tasks`、`yomori_stop`、`yomori_scripts`、`yomori_config`。
 
+## 显式激活窗口
+
+先通过 `yomori_window` 的 `list` 在目标通道核对进程和窗口，遇到同名或结果不唯一时停止，不猜测对象。只有明确授权切换前台后才使用 `activate`，字段以当前主控返回的工具定义为准。主控与代理之间的能力检查见[通信协议](agent-protocol.md)。
+
+激活改变的是窗口焦点，不是输入授权。目标变化时重新检查前台和当前窗口引用，重新取帧，不把旧图上的位置或旧租约用于新窗口。调用失败或结果未知时不重复提交。参见[输入与释放证据](../../llmdoc/skydive/input-evidence.mdx)。
+
 ## 1. 自适应显存直连截图（`yomori_screenshot`）
 
 适合大模型及常规 AI 看图：

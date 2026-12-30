@@ -3,6 +3,11 @@ description: 日历到点、同一时段的去重与认领、多通道计划的�
 kind: architecture
 code:
   paths:
+    - winui3/src/Yomori.App/Application/Scheduling/CalendarImportCommands.cs
+    - winui3/src/Yomori.App/Models/CalendarPlan.cs
+    - winui3/src/Yomori.App/Views/MainWindow.CalendarHeader.cs
+    - winui3/src/Yomori.App/ViewModels/MainViewModel.CalendarAutoConnect.cs
+    - winui3/tests/CalendarV2Checks/Program.cs
     - winui3/src/Yomori.App/Application/Scheduling/CalendarScheduler.cs
     - winui3/src/Yomori.App/Application/Scheduling/CalendarSchedule.cs
     - winui3/src/Yomori.App/Application/Scheduling/CalendarDispatch.cs
@@ -27,3 +32,9 @@ code:
 自动和手动路径也要分开测：`CalendarCoordinator.TryClaimMany` 传入 `allowHistoricalRepeat: !automatic`，手动允许历史重复并不代表能抢占正在运行的队列。
 
 验证入口：`winui3/tests/CalendarV2Checks/`。分别覆盖跨日、重复到点、配置改版和预检中取消；检查真实派发时还要对齐令牌和会话实例。
+
+## 顶栏手动启动与自动到点有什么区别？
+
+指定日期、星期、每日依次匹配，按整天覆盖，显式空列表表示休息。任务定义和排期同存于 V2 文档；运行登记不推进编辑修订。保存定义不自动派发。`CalendarImportCommands` 在预览和确认间复核编辑者、空闲状态与修订；仅空库导入和合并导入不可混用，备份成功后再写。
+
+顶栏显式 `CalendarConnect` 可以把离线通道列入候选。保存草稿后重查日期、时段和修订，只有已认领的目标才能进入批次。排队等待连接入口与等待实际代理上线是不同阶段；复用已有连接，不在此处擅自修复、注销或重发。普通自动派发仍按 `OnlineOnly`。核对 `CalendarV2Checks` 的冷热通道、修订冲突与跨日用例。

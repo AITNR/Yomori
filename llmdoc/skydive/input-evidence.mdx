@@ -1,0 +1,35 @@
+---
+description: 输入部分投递、释放回执与同源新帧如何核对；中断后禁止重放未知操作。
+kind: reference
+relations:
+  requires: [skydive/ownership.mdx]
+code:
+  paths:
+    - winui3/src/Yomori.App/Services/BoundControlExecutor.cs
+    - winui3/src/Yomori.App/Services/SkyCommandGroup.cs
+    - winui3/src/Yomori.App/Services/FreeRdpChannelInput.cs
+    - winui3/tests/WindowInputProbe/SkyTarget.cs
+    - winui3/src/Yomori.App/Services/UnifiedInputSession.cs
+    - winui3/src/Yomori.App/Services/SkySampleGate.cs
+    - winui3/src/Yomori.App/Services/McpInputBatch.cs
+    - winui3/skydive-rs/src/opendive/executor.rs
+    - winui3/tests/AgentWindowChecks/UnifiedInputChecks.cs
+    - winui3/tests/WindowInputProbe/Skydive.md
+---
+
+# 一批动作只有前两步成功，可以从第三步重试吗？
+
+不能仅凭完成数重试。先检查监听器、会话、目标、命令和回执身份；目标变化后旧结果不再授权当前窗口。窗口客户区坐标、桌面物理坐标和相对鼠标增量也不是同一单位。
+
+1. **提交与投递**：排队不证明远端执行。`UnifiedInputSession` 的报告交给 Core `ControlPolicy.MatchedPrefix`，按动作成本核对投递数，不按行数猜测。可信部分结果是连续成功前缀、一个中断项、之后全部跳过；中断原因、持有数和顺序必须一致。无法匹配就保持未知。
+2. **释放**：`Released` 同时检查已预留、没有未决结果、持有数为零和有效的释放时间下限。停止按钮返回、收到一帧或单独归零都不足以解除[目标隔离](ownership.mdx)。
+3. **观察**：`SkySampleGate.PublishedEvidence` 排除临时采样和不晚于下限的帧，并检查绑定种类及观察是否稳定。画面仍来自原显示器不代表输入目标没有变化；切窗后不能继续原批次的后缀。
+4. **业务效果**：拿到了合格新帧也只是观察进展。点击落点、文字生效、窗口变化或游戏视角都需要独立、已授权的场景验证。没有效果证据不补发动作。
+
+回归对照完整成功、首项中断、部分成功后失联、过期释放凭证和迟到帧。`UnifiedInputChecks` 的报告检查不能代替真实应用效果验证。
+
+## 竞态和验证反例
+
+`BoundControlExecutor` 先登记派发，再等完整写入，不能让后台读者抢先清除绑定。只在同一请求和绑定可证实时承认零投递；历史未决记录不能靠断开连接清除。`CanSample` 受持有、预留、未决和目标过渡约束。输入后要求的帧序号栅栏只保证顺序，不保证应用已经响应。
+
+`yomori_input` 单步也使用动作数组。相对位移要求有方向的增量，不把绝对点猜成转向；文字分段与指针策略分别判断。由策略拒绝、部分投递和结果未知是三种情况。普通控制、FreeRDP 入队、固定步骤靶窗和随机挑战的证据不可互换。用 `SkyTarget` 核对目标自身事件、窗口变化和释放，不把本机回调当远端送达。

@@ -4,7 +4,7 @@
 > 原先仓库根目录的 Python + PySide6 版（`main.py` / `core/` / `ui/`）已于 2026-09-28 从仓库移除，
 > 需要的话可以从 Git 历史（移除前的提交）里取回。
 
-开发基线：**v2.0 WinUI 3**（原 Python 版基线 v31.17.1）
+> **阅读范围**：下文保留 v2.0 WinUI 3 的迁移、依赖和排障记录，包含已替代的组件、命令及目录，不是当前构建指令。当前架构、入口与测试见[工程知识地图](../llmdoc/architecture.mdx)和[文档导航](../docs/README.md)。仓库内编译一律使用 [GitHub Actions](../.github/workflows/ci.yml)，不要照搬历史本地构建示例。
 
 > **v2.0 相对 Python 版新增的能力**：
 > 远程会话从「单通道 + 系统 mstsc 窗口」升级为 **多条「会话通道」并行执行** ——
@@ -101,7 +101,7 @@ dotnet run --project winui3/tests/DecodeChecks/DecodeChecks.csproj -c Release
 python winui3/tests/h264_decode_probe.py --dll winui3/src/Yomori.RdpNative/build/Release/freerdp3.dll --hardware --backend dxva2
 ```
 
-计划和验收范围见 [硬解实施计划](docs/rdp-hardware-decode-plan-2026-10-31.md)。真实会话仍使用 Progressive 时的协商修正、GFX 对照与 CPU 采样说明见 [CPU 反馈后续记录](docs/rdp-cpu-followup-2026-10-31.md)。
+当前硬解验收见[取帧与呈现](../llmdoc/desktop/capture.mdx)和[恢复与运行时](../llmdoc/desktop/recovery.mdx)。历史协商与 CPU 采样条件见 [CPU 反馈后续记录](docs/rdp-cpu-followup-2026-10-31.md)。
 
 ### GitHub Actions：自动编译 / 测试版 / 正式版
 

@@ -60,6 +60,30 @@
     "tasks/edit.mdx": {
       "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
       "verifiedAt": "2026-12-30T07:12:25.663Z"
+    },
+    "application/updates.mdx": {
+      "validatedRevision": null
+    },
+    "application/onboarding.mdx": {
+      "validatedRevision": null
+    },
+    "execution/mcp.mdx": {
+      "validatedRevision": null
+    },
+    "scripts/adaptations.mdx": {
+      "validatedRevision": null
+    },
+    "desktop/recovery.mdx": {
+      "validatedRevision": null
+    },
+    "skydive/media.mdx": {
+      "validatedRevision": null
+    },
+    "skydive/input-evidence.mdx": {
+      "validatedRevision": null
+    },
+    "feedback/model.mdx": {
+      "validatedRevision": null
     }
   },
   "convergence": {

@@ -1,8 +1,8 @@
 # Yomori WinUI 3 版 · 使用手册（会话通道）
 
-适用版本：**v2.0 WinUI 3**（`winui3/` 目录下的版本）
-适用范围：本文只讲 WinUI 3 版的界面与「会话通道」相关操作。
-任务配置、超时机制、自动关机等通用功能见仓库根的 [USER_GUIDE.md](../USER_GUIDE.md)。
+> **历史手册：v2.0 WinUI 3。** 以下截图、选项、指令桥和部署方式对应早期版本。使用当前版本请从[快速上手](../README.md#快速上手)和[通道与任务编排](../README.md#通道与任务编排)开始，请勿按旧路径覆盖当前配置。
+>
+> 连接故障先查[代理预检](../llmdoc/environment/preflight.mdx)，停止与超时请区分[命令回执](../llmdoc/execution/remote.mdx)和[任务结束](../llmdoc/execution/lifecycle.mdx)。
 
 ---
 
@@ -13,7 +13,7 @@
 3. [界面地图](#3-界面地图)
 4. [配置一条会话通道](#4-配置一条会话通道)
 5. [部署会话代理](#5-部署会话代理)
-6. [把任务分配给通道](#6-把任务分配给通道)
+6. [按通道编排任务](#6-按通道编排任务)
 7. [执行、监控与停止](#7-执行监控与停止)
 8. [画面：多画面 / 单通道 / 全屏](#8-画面多画面--单通道--全屏)
 9. [几种典型配置](#9-几种典型配置)
@@ -741,5 +741,5 @@
 | [docs/rdp-embed-freerdp-plan.md](docs/rdp-embed-freerdp-plan.md) | 内嵌画面（FreeRDP）的设计与实施记录 |
 | [docs/channel-menu-multiview-plan.md](docs/channel-menu-multiview-plan.md) | 菜单层级重构（父项 = 多画面，子项 = 各通道画面）的计划与实施记录 |
 | [docs/rdp-unlock-review-2026-10-26.md](docs/rdp-unlock-review-2026-10-26.md) | RDP 一键解锁的实现检查记录（解锁 / 卸载 / 还原 / 事务） |
-| [../USER_GUIDE.md](../USER_GUIDE.md) | 通用功能手册（任务、超时、自动关机等） |
+| [当前文档导航](../docs/README.md) | 现行操作入口、通信协议与排障资料 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更记录 |

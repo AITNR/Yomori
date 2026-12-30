@@ -387,8 +387,5 @@ public bool MetaOnly { get; private init; }             // 结构/元数据行�
 
 ## 附录 B：既有结论引用
 
-- `repo/winui3/docs/external-log-adapter-guide.md` §10（March7th 参考实现）、§11（待适配脚本表：BetterGI「丢一次性初始化行，任务行原样」）、§12（检查清单）。
-- `整合/外部脚本实时日志降噪计划书.md` §3.6：BetterGI 形态 `[INF] 模块名` + 中文，混 `[ONNX]` 初始化与 `[Primary:S…]` 标签。
-- `整合/外部脚本实时日志深度适配计划书-March7th.md` §3 / §4 / §12：首个适配器的规则表、识别优先级、待裁定项格式。
-- 技能 `references/contracts.md`（精确 API 与构建命令）、`references/march7th-example.md`（规则与已知偏离）、`references/pitfalls.md`（`AgentVersion`、冒烟假通过、fail-open、`strings` 假信号）。
-- 长期笔记：Models 层不引 WinUI；改 `Services/` 后必须单独发布代理工程；冒烟不带 `-p:Platform=x64`；程序开着 build 必失败。
+- [现行适配指南](../winui3/docs/external-log-adapter-guide.md) §10–11：三月七与 BetterGI 的识别、前后对照和参考实现。历史样本包含 `[INF]` 模块名、初始化信息及来源标签，不能把启动诊断误判为任务节点。
+- [BetterGI 适配器](../winui3/src/Yomori.App/Models/BetterGILogAdapter.cs) 与[日志语法](../winui3/src/Yomori.App/Models/ExternalLogGrammar.cs)是当前实现依据；本记录不再规定编译或提交方式。

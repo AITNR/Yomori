@@ -1,6 +1,6 @@
 # 设置页问号说明：缩短悬停等待
 
-状态：已确认并在工作树实现，本地非编译检查通过。基线 `codex/modular-architecture-20261228` / `497a4e8`，已安装的 `2.6.6-dev.49` 不含本次调整。
+历史基线 `497a4e8`。现行行为见 [HelpTip](../winui3/src/Yomori.App/Views/Controls/HelpTip.xaml.cs) 和[回归用例](../winui3/tests/test_modular_help_tip.py)。以下为该阶段的实施与验收记录，不代表当前安装版本。
 
 ## 问题与范围
 
@@ -24,4 +24,4 @@
 - `HelpTip.xaml` 给原问号文字命名 `PreviewOwner`。仅在悬停模式下取消按钮的自动提示，将 `_tip` 注册到不接收指针命中的文字上，由 `OnPreviewTick` 手动打开，定位到 `TriggerButton`。关闭悬停模式时恢复默认提示和点击卡片。
 - `HelpTip.xaml.cs` 按每次鼠标进入创建一次性 `DispatcherQueueTimer`，用计时器实例排除过期回调。`SettingsPage.ShowSection` 通过折叠父面板切换分类，因此仅在等待和预览期间监听按钮及祖先的 `Visibility`，由 `ClosePreview` 统一取消计时、移除监听并关闭提示。
 - 新增 `winui3/tests/test_modular_help_tip.py` 5 项源码和 XAML 检查。完整模块化回归 445/445（含新增 5 项），脚本设置检查 19/19；Roslyn 仅解析改动的 1 个 C# 文件，0 个语法错误；21 个视图 XAML 均通过 XML 解析。
-- 尚未推送、构建或安装。WinUI 编译、日志覆盖门禁和实际鼠标、键盘及触屏验收待后续验证；250 毫秒是计时目标，不是实测耗时。
+- 当时尚未推送、构建或安装；实际鼠标、键盘与触屏体验需单独确认，250 毫秒是计时目标，不是实测耗时。

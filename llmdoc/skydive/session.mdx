@@ -5,12 +5,17 @@ relations:
   requires: [skydive/ownership.mdx]
 code:
   paths:
+    - winui3/src/Yomori.App/Models/SkydiveConfig.cs
+    - winui3/src/Yomori.App/Views/MainWindow.SkydiveHeader.cs
+    - winui3/src/Yomori.App/Views/SettingsPage.Skydive.cs
+    - winui3/tests/RunnerMemoryChecks/SkydiveConfigChecks.cs
     - winui3/src/Yomori.App/Application/Skydive/CodexSessionCoordinator.cs
     - winui3/src/Yomori.App/Application/Skydive/HeaderSession.cs
     - winui3/src/Yomori.App/Application/Skydive/SkyDelegation.cs
     - winui3/src/Yomori.App/Application/Skydive/SkyTargetSelection.cs
     - winui3/src/Yomori.App/Application/Skydive/SkyWindowChoices.cs
     - winui3/src/Yomori.App/Services/CodexWindow.cs
+    - winui3/src/Yomori.App/Services/SkyAgentRequest.cs
     - winui3/tests/RunnerMemoryChecks/SkyAgentLoopbackChecks.cs
 ---
 
@@ -24,8 +29,18 @@ code:
 
 `SkyWindowChoices.MayStart` 要求外部委派已开启、目标可控制且不是本机显示器，还要检查其他工作和引用时效。副会话桌面候选与本机整屏不同；`Candidates` 只在允许时为前台普通目标追加桌面候选，控制范围仍受目标约束。
 
+## 重复委派会再弹一次确认吗？
+
+`SkyDelegation` 只查当前监听器的历史。`SkyAgentProgress.Replay` 命中同一调用者和请求号时返回已有状态，不重复确认或新建会话。新请求还须复核配置对象、调用者、目标及范围。断开连接只撤销仍属于该请求的操作，不能误停新会话。
+
+一次指令结束不等于结束共享。分别核实指令状态、共享是否仍活动，以及[输入是否已释放](ownership.mdx)，不能用脚本队列空闲代替其中任何一项。
+
 ## 窗口列表过期怎么办？
 
 `CodexWindow.ReferenceLifetimeMs` 是 27 秒。过期的外部选择要重新枚举并确认，不能拿窗口标题补配；这不是已启动会话的运行时限。顶栏的本机受控路径有独立准入条件，不要套用外部请求的全部判断。
 
 检查 `PrepareHeaderAsync` 在设备选择、预览和接管后的身份复核。用 `RunnerMemoryChecks/SkyAgentLoopbackChecks.cs` 核对委派边界；真实媒体和授权撤回仍需单独验证。
+
+## 旧设置与顶栏入口
+
+配置迁移核对 `SkydiveConfig` 与旧路由别名，不能因为旧页还能打开就恢复已替代的订阅目录检查。账户复核、显式实时测试、实际媒体会话分开验证。专用账号目录、工作区、同名窗口和保存模板不互相推断；输入法组字中不能误发指令。顶栏检查真实目标和设备，线路输入需核对手选结果；实际通信见[媒体与多轮指令](media.mdx)。

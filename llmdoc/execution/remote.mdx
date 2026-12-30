@@ -5,6 +5,7 @@ relations:
   requires: [execution/lifecycle.mdx]
 code:
   paths:
+    - winui3/docs/agent-protocol.md
     - winui3/src/Yomori.App/Application/Runs/RemoteDispatch.cs
     - winui3/src/Yomori.App/Services/RdpChannelSession.cs
     - winui3/src/Yomori.App/Services/RunHostActions.cs
@@ -27,5 +28,11 @@ code:
 | `Unknown` | 不支持 ACK、读取异常或等待超时，继续观察，不重发启动 |
 
 支持 ACK 时，初始观察窗口为 1500 毫秒，未取得结果时约每 100 毫秒再查。这个窗口不是脚本执行超时。`RetryStop` 只按既有停止模式补发停止请求，不是启动重试入口。
+
+## 等待 ACK 时点了停止，迟到回包会影响新会话吗？
+
+在 `MainViewModel.RunChannelCoreAsync` 中，明确拒收走启动失败；已接受和未知结果继续跟踪原指令。回到 UI 线程先检查会话是否仍待结算，日历任务还要匹配原绑定和命令。`ResetStatusIfOwned` 返回 `false` 时直接退出，不能让旧回包清空新连接的状态。
+
+会话 `Begin` 后，`RunSessionOwner.ApplyDeferredStop` 只在原批次、会话仍待结算、已有命令且保留停止意图时，用 `DeferredStopScriptOnly` 指定的模式请求停止。旧代理的停止确认只表示已受理，不代表进程退出。回执语义见 `winui3/docs/agent-protocol.md`，停止确认与真实终态的区别见 `CheckRemoteMonitor`。
 
 `ApplyRemoteStatus` 先取得状态变化；只要已经出现真实终态，即使展示回调异常，仍在 `finally` 中触发完成处理。查看 `RunSessionOwnerChecks` 中的 `CheckRemoteDispatchAsync` 和 `CheckRemoteMonitor`，核对撤权、缺少条件写入能力、拒收和迟到状态。

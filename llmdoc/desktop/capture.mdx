@@ -3,6 +3,12 @@ description: 区分 WGC、FreeRDP 与 GPU 直显，验证回读路径和窗口�
 kind: guide
 code:
   paths:
+    - winui3/src/Yomori.App/Services/WindowVideoRun.cs
+    - winui3/src/Yomori.App/Services/WindowActivation.cs
+    - winui3/agent-rs/src/window_publisher.rs
+    - winui3/tests/AgentWindowChecks/WindowVideoRunChecks.cs
+    - winui3/tests/AgentWindowChecks/WindowFrameFanoutChecks.cs
+    - winui3/docs/shared-frames.md
     - winui3/src/Yomori.App/Models/RdpModels.cs
     - winui3/src/Yomori.App/Services/WindowGpuCapture.cs
     - winui3/src/Yomori.App/Services/DirectGpuBridge.cs
@@ -30,3 +36,7 @@ code:
 取消时仍可能收到绑定。建槽失败要对已取得、需关闭的原绑定调用 `CloseSourceAsync`，并在失败路径归还配额。成功转交后，远端关闭与本地 `Dispose` 是两件事；不能用释放本地槽代替远端确认。清理不确定时查[目标隔离](../skydive/ownership.mdx)。
 
 `AgentWindowChecks/Program.cs` 验证迟到绑定和帧校验，不证明物理显卡路径。共享纹理约定见 `winui3/docs/shared-frames.md`。
+
+## 连续窗口流和激活
+
+`WindowVideoRun` 的只读连续流与逐帧请求分开。首次借帧才启动发布，按真实源时钟区分新帧，双槽都忙就跳过，最后一位活跃读者离开后停止。启动回执只说明资源已打开，不能当作首帧已到。窗口激活前后只有原绑定和窗口身份仍可核实时才保留流；视频继续不意味着输入租约继续。对照快慢读者、迟到回包、停止及无订阅开销，另验实际帧率与像素。

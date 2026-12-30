@@ -1,5 +1,7 @@
 # RDP Wrapper 源码集成计划书
 
+> 此处保留组件来源和集成决策，不是当前用户操作指南。分发来源见[第三方说明](../winui3/third_party/rdpwrap/README.md)，当前构建和归档核验见[开发验证](../llmdoc/development/checks.mdx)。
+
 日期 2026-12-12 · 已确认 · 核对基线 `b50b65ac618cfadbf1be0dd206d8148a19f652b9`
 
 ## 实施进度

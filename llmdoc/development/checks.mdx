@@ -1,8 +1,18 @@
 ---
-description: 如何选择本地源码回归、GitHub Actions 云端编译和真机验证，核实 PR 安装包来源。
+description: 开发流程与计划书入口、llmdoc 知识迁移和复核、本地检查、云端编译与 PR 安装包验收。
 kind: guide
 code:
   paths:
+    - .github/workflows/site.yml
+    - winui3/tools/Test-WinUiLogCoverage.ps1
+    - winui3/tools/winui-catch-review.json
+    - winui3/src/Yomori.App/Services/FailureLog.cs
+    - winui3/src/Yomori.App/Services/DiagnosticBundle.cs
+    - winui3/tests/test_ci_validation_reuse.py
+    - winui3/tests/DiagnosticChecks/Program.cs
+    - winui3/tests/test_modular_reduction.py
+    - AGENTS.md
+    - docs/README.md
     - .github/workflows/ci.yml
     - .github/workflows/build.yml
     - winui3/tools/ci_checks.ps1
@@ -11,9 +21,19 @@ code:
     - winui3/tests/DiagnosticChecks/DiagnosticChecks.csproj
 ---
 
-# 改动后用什么证据验收？
+# 从开发请求到验证
 
-先读根目录 `AGENTS.md`。同一条调用链通常需要几种证据，不能把“找到了调用点”写成“行为测试通过”。
+## 哪些改动需要计划书和确认？
+
+查当前工作树 `AGENTS.md` 的“工作流程”，按用户意图和变更风险判断。旧计划不是执行许可。
+
+## 旧文档如何迁移到 llmdoc？
+
+从 `docs/README.md` 找历史问题，用 `context --files` 或 `search` 定位现行知识。核对源码和测试后只补有效约束，例如保留[回执丢失不能重发的原因](../execution/remote.mdx)，不复制旧版统计。
+
+用 `status`、`delta` 对照差异；改知识页后运行 `validate`、`eval` 并抽查映射。`fingerprint` 只记录当前提交，不能提前确认未提交的实现。
+
+## 改动后用什么证据验收？
 
 | 问题 | 入口与边界 |
 | --- | --- |
@@ -27,3 +47,15 @@ code:
 先匹配 PR 源分支的提交与运行 `headSha`，再看实际 checkout 日志。PR 可能检出临时合并提交，需核对双亲与源码树，不能只认版本标签。记录运行 ID、作业结果及 `app-package` 标识，从对应成功运行取包，核对文件大小、SHA-256 和产品版本。构建、归档、安装和运行是不同结果。
 
 只有知识页变化时，先按 `docs/README.md` 运行结构校验和检索评测，不为生成文档编译产品。
+
+## 如何避免把旧测试结果当成本次验证？
+
+- CI 的精确复用限脚本适配验证，在满足同仓、主线首次推送、证明完整且未过期等条件时才命中。证明有效期 7 天，命中不续期；证据缺失回到正常验证。不能用旧 MAS 缓存数据推算全仓构建。发布说明区分独立归档、滚动测试版与正式版；站点另由 `site.yml` 部署 `site/`，下载资产不是站点源码。
+- 日志审核按阶段、错误码、关联号和命中次数检查，区分取消、无数据和失败。WinUI 的 catch 指纹与计数不能外推到 Rust 或原生层。诊断包只收允许项，日志不可用也不能阻断任务结算。保留原始证据时不得将凭据、输入、账户和运行路径复制到知识页。
+- 代码量、重复覆盖与执行性能分别统计。保持同一文件范围与基线，不把减少重复片段当作源码同比减少。页面契约隔离不等于已有完整无窗口宿主；核对实际链接的用例以及测试替换了哪些系统能力。
+
+## 试点与当前检测如何比较？
+
+首轮 CLI 3.9.0 试点有 14 页、47 个探针，其中 30 个中文问题首位命中 29 个，前三命中 30 个。`index` 列元数据，`search` 按需建立缓存；没有 `index build` 这一步。新增主题后分别比较原题和新增题，`eval` 总数还包含文件归属与反向断言。不能把命中率写成问答准确率或 Token 节省比例。
+
+官网的发布内容限定为 `site/`。改动页面后分别检查无脚本、减弱动画、移动端与图片打开；站点部署成功不保证下载链接已经可用。独立归档、测试版滚动标签和正式发布的说明分别检查镜像入口，不能靠标签反推包来源。

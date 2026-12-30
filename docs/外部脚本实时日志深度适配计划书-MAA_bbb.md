@@ -1,5 +1,7 @@
 # 外部脚本实时日志深度适配计划书 — MAA_bbb（识宝小助手，实现版）
 
+> 本文保留样本统计和章节编号。当前识别以[前端适配器](../winui3/src/Yomori.App/Models/MaaBbbLogAdapter.cs)与[适配指南](../winui3/docs/external-log-adapter-guide.md)为准，不能凭通用文件名识别全部同框架项目。
+
 文档版本：2026-11-10
 状态：方向已定，按主推值实施；改完自测后汇报，等待提交指示
 适配对象：`D:\Program Files\bh\MAA_bbb（修改完成_1023_0301）`（MFW-PyQt6 v4.10.2 / MaaFramework v5.14.0 / 资源 v1.13.13）

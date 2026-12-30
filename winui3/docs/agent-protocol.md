@@ -48,7 +48,7 @@
 
 - 适用对象：`Yomori.exe`（主控端）与 `Yomori.Agent.exe`（目标会话代理，.NET 2.x 或 Rust 3.x）
 - 状态：**v1 冻结**，批次 P0 产物
-- 上位规范：《Yomori-代理Rust重写计划书-2026-11-30.md》第三章
+- 对照入口：[主控协议类型](../src/Yomori.App/Services/AgentProtocol.cs) · [Rust 协议类型](../agent-rs/src/proto.rs) · [预检与兼容](../../llmdoc/environment/preflight.mdx)。下方迁移记录中的版本和验证进度只对应当时阶段。
 - 样本目录：`tests/fixtures/agent/`
 
 ---

@@ -1,0 +1,40 @@
+---
+description: 脚本适配库与图标热更新、来源登记、缓存回退，以及旧 MAS 插件任务和普通 AUTO-MAS 的区别。
+kind: guide
+code:
+  paths:
+    - winui3/src/Yomori.App/Models/LaunchPresetResolver.cs
+    - winui3/src/Yomori.App/Services/LaunchPresetStore.cs
+    - script-adaptations/frontends.json
+    - script-adaptations/logs-by-entry.json
+    - script-adaptations/README.md
+    - script-adaptations/build.py
+    - script-adaptations/icons/SOURCES.md
+    - winui3/src/Yomori.App/Services/ScriptAdaptationUpdates.cs
+    - winui3/src/Yomori.App/Services/ScriptAdaptationPackage.cs
+    - winui3/src/Yomori.App/Services/ScriptAdaptationIconPackage.cs
+    - winui3/src/Yomori.App/Services/ScriptInstalledVersion.cs
+    - winui3/src/Yomori.App/Models/TaskCompatibilityGuard.cs
+    - winui3/tests/RunnerMemoryChecks/ScriptAdaptationChecks.cs
+    - .github/workflows/script-adaptation-release.yml
+---
+
+# 改适配库，还是更新脚本本体？
+
+适配数据描述项目、入口、启动预设和日志路径，不含用户安装的脚本。先核对 `script-adaptations/README.md`、项目定义与入口样本，分别说明启动、下载、日志支持。看到目录条目不能推定支持深度日志适配；看到日志路径也不证明入口可启动。
+
+- 目录与图标分别校验。`build.py` 会检查 `icons/SOURCES.md` 的登记，不能只换图片。平台或地区存在多个候选时先查版本与入口，不按文件名猜测包。
+- `ScriptAdaptationUpdates.CheckAsync` 复用在途检查；未配置公钥的构建使用内置数据。库与图标分开获取，条件请求的 ETag 要与对应载荷一致。缓存更新由 `LockCacheAsync` 串行化，在锁内重读磁盘，再由 `WriteCacheAsync` 写入。旧版本、同修订不同内容、损坏缓存与网络失败要分别测试，不能发布半份结果。
+- [安装和绑定](catalog.mdx)另查 `ScriptInstalledVersion` 及已有安装目录。不要混用适配库修订号、脚本版本和[应用更新渠道](../application/updates.mdx)。
+
+## 为什么普通 AUTO-MAS 仍能进入目录？
+
+移除的是插件中心及其专用宿主，不是普通脚本支持。`TaskCompatibilityGuard` 依据旧任务专属兼容字段识别，不能用显示名、目录或 `AUTO-MAS.exe` 判定。保留旧数据读取和执行拦截；不能复活已撤的后台、安装或缓存流程。测试时并列准备普通预设、带旧字段任务和同名无关脚本，确认加载不丢数据、执行不串类。
+
+旧插件兼容判断只查 `MasPlugin`、`MasCommunityHash` 和 `MasProfileJson` 三个原值，不解密，不清历史。启用且在执行范围内的旧任务应明确拒绝；停用旧项不阻止普通任务。浏览快照不授予安装权，不能用旧插件市场元数据推断当前可安装。
+
+## 推荐值和运行快照
+
+项目规则优先于精确入口，再回退到前端。日志推荐尊重用户手改，目录可以由可信的唯一入口拼接；不要用 `ExecutionRecords` 或运行状态 JSONL 冒充业务日志。发布新快照不重写已有任务，本轮执行沿用已选规则。选择器配置更新后按 ID 恢复选择，只有图标变化无需重建列表。
+
+三月七只对 `m7a:main` 核对默认退出预设，不覆盖显式 `None`。`okap` 按项目优先解析参数和嵌套日志目录；镜像国服安装包不能替代其他区服或便携版。蔚蓝助手的每日结果查实际日志，启动器退出不等于业务成功。查 `ScriptAdaptationChecks`、实际项目 JSON 及样本，不用历史支持数量判断当前覆盖。

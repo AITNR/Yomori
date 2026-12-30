@@ -1,5 +1,7 @@
 # 外部脚本实时日志深度适配计划书 — MaaEnd（实现版）
 
+> 保留原始统计和 §5.1 的识别依据。现行[内核事件适配器](../winui3/src/Yomori.App/Models/MaaEndLogAdapter.cs)与[适配指南](../winui3/docs/external-log-adapter-guide.md)区分项目线索与共享的日志格式。
+
 文档版本：2026-11-10（方向裁定后修订，取代调研版）
 状态：方向已裁定为「MaaEnd 专属深度适配」，待确认后实施
 适配对象：`D:\Program Files\MaaEnd`（MaaEnd v3.1.0-beta.2，MaaFramework v5.16.0-beta.2）

@@ -3,6 +3,11 @@ description: 任务管理中的新增、排序、跨通道移动、撤销与运�
 kind: guide
 code:
   paths:
+    - winui3/src/Yomori.App/Application/Editing/ChannelRemovalPlan.cs
+    - winui3/src/Yomori.App/Application/Editing/ApplyTaskToggles.cs
+    - winui3/src/Yomori.App/ViewModels/MainViewModel.ChannelRemoval.cs
+    - winui3/tests/RunnerMemoryChecks/ChannelRemovalChecks.cs
+    - winui3/tests/RunnerMemoryChecks/TaskMoveChecks.cs
     - winui3/src/Yomori.App/Application/Editing/TaskListEdits.cs
     - winui3/src/Yomori.App/Application/Editing/TaskMoves.cs
     - winui3/src/Yomori.App/Models/TaskScopePlanner.cs
@@ -22,3 +27,9 @@ code:
 - `TaskMoves.cs` 将编排撤销限制为最近 20 步。回归时检查任务和子任务的位置、跨通道返回后的原通道和原顺序；不要把多画面布局写入这份历史。
 
 运行中修改启用状态，要分别走专用开关和通用配置补丁的准入判断，不能因两者最终都写布尔值就默认许可相同。写盘失败时还要检查[配置回滚](../application/save.mdx)。
+
+## 删除通道后，为什么要等保存成功再释放连接？
+
+`ChannelRemovalPlan.Prepare` 只读。以前如果先移除收尾再问普通任务的去向，取消也可能触发自动保存。现在先选策略，取消不写；`Commit` 复核目标，提交失败恢复对象和顺序，成功后只释放原实例。日历文件不在这笔事务中。界面改派与 MCP 级联策略不同，不能互换。
+
+对照 `ChannelRemovalChecks` 的取消、重复确认和文件锁用例。验证拖动时，指针移动只预览，松手才提交；丢失捕获取消，关闭动画也不能禁用排序。

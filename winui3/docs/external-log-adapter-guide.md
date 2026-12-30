@@ -20,7 +20,7 @@ P1b 模块化迁移：四族选择描述和工厂均登记于 `Modules/ScriptAda
 6. 输出必须幂等。主控端会对老代理发来的行再投一次，已精简文本不得被二次加工。
 7. 先取得真实日志样本并完成行形状统计，再编写规则。每条规则须能指向样本中的实测行。
 8. 修改代理链接复用的 `Models/`、`Services/`、`Helpers/` 后，先按当前载荷身份逻辑核对部署结果。`RdpSessionService.IsAgentPayloadCurrent()` 通过 `FindCurrentAgentPayload()` 筛选 Rust 代理，再由 `AgentPayloadIdentity.Matches()` 比较随包与已部署同名 EXE 的文件长度和 SHA-256；任一文件缺失或读失败都判为不一致并触发替换。当前这条路径不以 `<AgentVersion> +1` 作为判定条件。
-9. 实现类需求先提交计划书；改完先按云端 Actions 入口验证再汇报；本地禁止编译，未有 Actions 运行证据不得写成已通过，等待指示后才提交。
+9. 实施范围与是否需要计划书按[项目规则](../../AGENTS.md#工作流程)判断。常规适配在既有文档或用例保留脱敏证据。需要编译的验证仅在 GitHub Actions 完成，区分本地源码检查、云端测试和真机结果；提交与推送另需授权。
 
 ## 1. 术语与边界
 
@@ -190,8 +190,8 @@ ExternalLogAdapterHint 有 PresetId、EntryName、LogPath、LogPattern 四个字
 ## 5. 新脚本接入步骤
 
 1. **采集样本**。取得真实运行日志，记录脚本版本、入口、日志路径、文件模式和本地与远端两种调用方式。不要用归档前缀代替脚本原文。
-2. **统计形状**。执行技能 scripts/profile_log.py 加日志文件，得到形状、级别和高频正文分布，把统计和样本行写进计划书。
-3. **编写计划书并等待确认**。给出前后对照、规则表、验收判据和待裁定项。未获确认前不改实现。
+2. **统计形状**。按脚本版本统计行形状、级别与高频正文，记录脱敏后的代表行和异常反例，不把原始日志放进仓库。
+3. **确定边界**。给出前后对照、规则表和验收判据。复用现有管线；若要改动跨域职责、协议或隐私边界，先按项目规则确认。
 4. **实现 Models 适配器**。在 Models/<Script>LogAdapter.cs 写纯逻辑适配器，文法常量放入 Models/ExternalLogGrammar.cs 的独立类型。适配器必须按实例保存状态，Reset 清空状态，未知行走 Pass。
 5. **创建内置描述**。模块化族在 Modules/ScriptAdapters/BuiltIns/<Family>/<Family>AdapterDescriptor.cs 提供 AdapterDescriptor。描述至少有 AdapterId、族内 MatchRule 和 Create 工厂，Probe 是可选能力。需要按日志模式复用另一现有适配器时，登记到实际返回该适配器 ID 的描述中，保持实例 ID 校验。MatchRule 的 LegacyOrder 必须保留旧族内顺序，Create 每次返回独立实例，不在描述或目录中缓存日志状态。
 6. **只在一个目录登记**。把描述放入 BuiltInCatalog.Default 的列表。四族各有一个生产描述登记，MAA_bbb 的 MaaFW 内核分支登记在 MaaEnd 描述中以复用旧工厂。不要再向 ExternalLogAdapterRegistry.Select 添加重复的生产分支。目录初始化失败的兼容旧入口只保留为回退路径，并由测试覆盖。
@@ -206,7 +206,7 @@ ExternalLogAdapterHint 有 PresetId、EntryName、LogPath、LogPattern 四个字
 
 ### 6.1 从统计到规则
 
-形状分布决定规则优先级。以 March7th 为例，纯分隔线占 17.3%、过程类重复行约占三分之一，因此先处理结构行与节流，再处理正文清洗。每条规则须在计划书里标注对应的实测行。
+形状分布决定规则优先级。以 March7th 的既有样本为例，纯分隔线占 17.3%、过程类重复行约占三分之一，因此先处理结构行与节流，再处理正文清洗。每条规则须能追溯到脱敏样本或回归用例。
 
 ### 6.2 规则优先级
 
@@ -363,7 +363,7 @@ Services、Helpers、Models 与 Modules/ScriptAdapters 改动是否进入代理�
 
 ### 10.4 已知偏离
 
-续行在该版本带时间戳，故 `INFO` + 列表形状也并入合并组；框内标题保留原题；WARNING 仅对识别失败折叠；`Tick` 合成行无原始行，`NodeText` 用摘要本身；颜色绑定未启用，语义由符号承载；首期未引入专用心跳。完整偏离清单与待裁定项见计划书 §12 与技能 `references/march7th-example.md`。
+续行在该版本带时间戳，故 `INFO` + 列表形状也并入合并组；框内标题保留原题；WARNING 仅对识别失败折叠；`Tick` 合成行无原始行，`NodeText` 用摘要本身。颜色和心跳的首期做法是历史选择，现行判断请对照 [March7thLogAdapter](../src/Yomori.App/Models/March7thLogAdapter.cs)。
 
 ## 11. 参考实现：BetterGI（`bgi`，2026-11-10 第二期）
 
@@ -394,7 +394,7 @@ BetterGI 的日志是 Serilog 风格的**三行一组**：头行 `[11:54:39.123]
 | `------------------------------` / `==== … ====` | 丢弃 |
 | 不认识的孤立行（无 pending 头、不在组内） | `Pass` 原样放行 |
 
-完整规则表、实测统计、前后对照与待裁定项见 `整合/外部脚本实时日志深度适配计划书-BetterGI.md`。专项断言以 `Yomori.LogChecks/Program.cs` 当前源码为准。
+规则依据与旧样本统计见 [BetterGI 适配记录](../../docs/外部脚本实时日志深度适配计划书-BetterGI.md)。专项断言以 `Yomori.LogChecks/Program.cs` 当前源码为准。
 
 ### 11.4 已知偏离与实现取舍
 
@@ -405,7 +405,7 @@ BetterGI 的日志是 Serilog 风格的**三行一组**：头行 `[11:54:39.123]
 
 ## 12. 待适配脚本
 
-《外部脚本实时日志降噪计划书》§3.6 调研了五个非 MaaFramework 族；三月七（第一期）与 BetterGI（第二期）已适配，其余三族的结论可直接作为规则起点：
+下列为早期非 MaaFramework 日志调研起点，不是当前覆盖清单。判断是否已有专用适配器，请核对 [注册与识别规则](../src/Yomori.App/Models/ExternalLogAdapter.cs) 及实际入口。
 
 | 族 | 现状与处理要点 |
 |---|---|
@@ -429,7 +429,7 @@ MaaEnd 是 MaaFramework 系里唯一走专属适配的项目：`debug\maafw.log`
 2. **内容探针不启用**：MaaFW 内核日志跨项目同形，探针一命中会把 45+ 项目一起劫持。只认 `maaend:*` / `MaaEnd.exe` / 日志路径含 `MaaEnd` 三类显式线索；线索缺失时退回原投影器（fail-open）。`maafw.log` 是通用文件名，不能当独立信号。
 3. **专属改进**：`MaafwDetails.SingleFocus()` 补回「focus 是单键对象且键不等于当前事件」的中文提示；WRN 首条必出、同类每满 100 条再出一条，其余只进归档（用 `CompactLine("", 原文, …)` 而非 `Drop`，否则已适配分支会按 Warn 级别强制原样放行）；心跳与日志中断由适配器 `Tick` 自补。
 
-`ExternalLogProjector` 的投影逻辑、`ExternalLogFilter`、桥协议（仍为 1）与界面模板均未改动。完整规则表、前后对照与实测统计见 `整合/外部脚本实时日志深度适配计划书-MaaEnd.md`。
+本阶段没有改变投影逻辑、过滤器、桥协议及界面模板。规则和实测统计见 [MaaEnd 适配记录](../../docs/外部脚本实时日志深度适配计划书-MaaEnd.md)。
 
 ### 12.2 参考实现：MAA_bbb（`maabbb`，2026-11-10 第四期）
 
@@ -444,11 +444,11 @@ MaaEnd 是 MaaFramework 系里唯一走专属适配的项目：`debug\maafw.log`
 3. **内容探针不启用**：MFW 前端的 Python logger 行、`gui.log` 与 `logoutput_widget.py` 跨项目同形；只认 `maabbb:*` / `mab.exe` / `Maa_bbb.exe` / 路径含 `Maa_bbb` 三类显式线索，`MFW.exe` 不作为独立信号。
 4. **按文件名分流**：同一项目显式跟 `maafw.log` / `maa.log` 时，日志属于 MaaFW 内核事件族，注册表直接返回 `MaaEndLogAdapter` 复用 §12.1 的实现，不另写一套规则；混合模式（`gui.log;maafw.log`）不算内核。
 
-去重只做「紧邻完全相同正文」（如连续两条 `设备连接成功`），不做跨轮次强节流，避免丢掉不同任务轮次里的同名提示。心跳与「日志中断」由适配器 `Tick` 自补。`ExternalLogProjector`、`ExternalLogFilter`、桥协议与界面模板均未改动。完整规则表、统计与前后对照见 `整合/外部脚本实时日志深度适配计划书-MAA_bbb.md`。
+去重只做「紧邻完全相同正文」，不做跨轮次强节流，避免丢掉不同任务轮次里的同名提示。心跳与「日志中断」由适配器 `Tick` 自补。统计与前后对照见 [MAA_bbb 适配记录](../../docs/外部脚本实时日志深度适配计划书-MAA_bbb.md)。
 
 ## 13. 检查清单（提交前逐项确认）
 
-- [ ] 计划书已给出深度适配后的日志形式与前后对照
+- [ ] 现有指南或回归用例包含脱敏样本、预期展示和前后对照
 - [ ] 真实样本统计表已附
 - [ ] 适配器在 `Models/` 层、无 WinUI 依赖、状态按实例、fail-open、幂等
 - [ ] 注册表为白名单，未登记脚本返回 `null`
@@ -494,10 +494,8 @@ MaaEnd 是 MaaFramework 系里唯一走专属适配的项目：`debug\maafw.log`
 
 | 资源 | 位置 |
 |---|---|
-| 首期计划书 | `整合/外部脚本实时日志深度适配计划书-March7th.md`（仓库外） |
-| 第二期计划书 | `整合/外部脚本实时日志深度适配计划书-BetterGI.md`（仓库外） |
-| 第三期计划书 | `整合/外部脚本实时日志深度适配计划书-MaaEnd.md`（仓库外） |
-| 第四期计划书 | `整合/外部脚本实时日志深度适配计划书-MAA_bbb.md`（仓库外） |
-| 降噪计划书（含各族调研） | `整合/外部脚本实时日志降噪计划书.md`（仓库外） |
+| 现行流程 | [展示、文本归档、原始字节](../../llmdoc/feedback/logs.mdx) · [模型与历史重放](../../llmdoc/feedback/model.mdx) |
+| 脚本实现 | [三月七](../src/Yomori.App/Models/March7thLogAdapter.cs) · [BetterGI](../src/Yomori.App/Models/BetterGILogAdapter.cs) · [MaaEnd](../src/Yomori.App/Models/MaaEndLogAdapter.cs) · [MAA_bbb](../src/Yomori.App/Models/MaaBbbLogAdapter.cs) |
+| 识别与验收 | [日志语法](../src/Yomori.App/Models/ExternalLogGrammar.cs) · [专项回归](../tests/Yomori.LogChecks/Program.cs) |
 | 用户向功能文档 | `repo/winui3/docs/live-script-logs.md` |
 | WorkBuddy 技能 | `~/.workbuddy/skills/yomori-external-log-adapter/`（SKILL.md、契约、踩坑、参考实现、代码模板、统计脚本） |

@@ -1,0 +1,43 @@
+---
+description: GPU 日志模型何时加载和释放显存，历史异常详情如何复用缓存或降级到规则行。
+kind: guide
+relations:
+  requires: [feedback/logs.mdx]
+code:
+  paths:
+    - winui3/src/Yomori.App/Views/StatsPage.LogAnalysis.cs
+    - winui3/tools/task_log_model_manifest.json
+    - winui3/tests/test_modular_log_lifecycle.py
+    - winui3/src/Yomori.App/Services/TaskLogModel.cs
+    - winui3/src/Yomori.App/Services/TaskLogModelPackage.cs
+    - winui3/src/Yomori.App/Services/TaskLogModelProcess.cs
+    - winui3/src/Yomori.App/Services/TaskLogGpu/TaskLogModelWorker.cs
+    - winui3/src/Yomori.App/Services/TaskLogArchiveReplay.cs
+    - winui3/src/Yomori.App/Services/ExternalLogPipeline.cs
+    - winui3/src/Yomori.App/Services/TaskLogPanel.cs
+    - winui3/src/Yomori.App/Views/StatsPage.ErrorLog.cs
+    - winui3/tests/RunnerMemoryChecks/TaskLogModelChecks.cs
+    - winui3/tests/Yomori.LogChecks/Program.cs
+---
+
+# 打开统计页就会常驻 GPU 模型吗？
+
+不会因为页面存在就认定工作进程已启动。检查面板是否有待整理日志，或历史异常详情是否确实缺少可复用结果。模型只改善展示，不负责任务终态、通知或创建新的截图证据。
+
+## 谁持有模型？
+
+`TaskLogModel.Acquire` 增加使用计数，实际会话在访问 `ActiveSession` 时按需取得。同一模型身份共享工作进程，清单身份变化会停止旧会话。最后一个使用方释放时停止；仍有引用但没有推理活动时，`IdleState` 另有 120 秒空闲窗口。迟到的计时回调不能停止新会话。
+
+## 一行日志为什么没出现在异常详情？
+
+先核对[面板、文本档与字节档](logs.mdx)。规则已能确定的行与待分类行路径不同。模型不可用、处理失败或结果过期时保留规则依据，不能把“没算出异常”解释为任务正常。历史页面应先核对模型和标签身份、原片段与缓存，再由 `TaskLogArchiveReplay` 补查文本档；不要把 `.rawlog` 送入模型。
+
+验证分三层：包体与清单、共享会话与空闲释放、真实脱敏日志回放。对比后端时固定样本、负载和预热，分别记录任务事件误判、技术诊断漏滤、耗时、系统内存及显存。离线实验的候选模型和量化指标不能直接当作当前安装包配置。
+
+## 模型包与异常时间线
+
+当前打包检查排除随应用携带的旧模型目录。用户单独导入时，`TaskLogModelPackage` 用允许清单、包和文件摘要及 200,000,000 字节限制核对候选，先验证再替换。导入、选用模型整理和模型辅助异常分析是不同步骤；旧版内置模型开关不是新导入授权。
+
+`StatsPage.LogAnalysis` 根据模式选择异常来源，画面卡死点单独追加。重试成功不抹掉此前异常，截图只是附件。选择时间线模式不切换为模型触发抓图。历史回放要核对原片段、模型身份和取消状态，区分没有可展示结果与未完成；密集技术诊断可能挤掉邻近业务行，不能仅据空详情判无异常。
+
+调试 INT8 分词需保留 Unicode 码点、ASCII 续字符和非原地逆序语义。`TaskLogModelChecks` 的金标和模型身份检查并非真实脚本准确率；不把历史双模型实验目标当作当前质量承诺。

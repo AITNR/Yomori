@@ -82,7 +82,9 @@ MaaFramework 系（MFAAvalonia / MXU / MFW / MaaPiCli，40 余个项目）默认
 - 节点名 30 秒内只出一条，避免同一节点反复触发刷屏；任务长时间没有输出时补一条心跳，
   日志出现 5 分钟以上空档时补一条「日志中断」。
 
-「逐脚本深度适配」按脚本逐个接入：三月七小助手 / March7th Launcher、BetterGI 把阶段框、正文自带的日期与级别、机制噪声压成「时间 + 一句话」的单行形态；BetterGI 还会把「元数据头行 + 中文正文 + 空行」的三行组合成一条。**MaaEnd 与 MAA_bbb 是两个单独适配的项目**：MaaEnd 的 `debug\maafw.log` 走 MaaFW 内核事件族专属适配器，任务名与节点中文仍取自项目资源；MAA_bbb（识宝小助手）的 `debug\gui.log` 走 MFW 前端混合单行族专属适配器，把 `logoutput_widget.py` 转发的中文业务短句压成单行、滤掉启动与回调期的框架噪声，任务结束时一次性写入的通知正文块不上面板、原文仍在「节点」与归档里可查。MAA_bbb 显式把模式改成 `maafw.log` 时复用 MaaEnd 的内核事件族适配器。其余 MaaFW 项目继续用上一节的通用投影（两行形态），尚未适配的脚本仍走粗略适配、原样显示；识别不到已适配脚本时一律退回原样显示，不会丢行；归档与「原文」视图始终保留脚本写入的原始行。
+三月七与 BetterGI 将阶段框、级别和多行正文整理成短句。MaaEnd 的 `debug\maafw.log` 走内核事件适配，MAA_bbb 的 `debug\gui.log` 走前端混合日志适配；后者显式选择内核日志时复用内核适配器。具体识别依据见[适配指南](external-log-adapter-guide.md)。
+
+**“原文”视图和文本归档都不等于无损字节备份。** 未匹配时按通用规则回退；元数据、过滤和截断仍可能影响文本。要确认原始字节范围，另查[代理协议](agent-protocol.md)的 `rawLogV1` 与归档完整性标记。详见[三条数据流](../../llmdoc/feedback/logs.mdx)。
 
 MaaEnd 的专属识别只认三类显式线索（预设 `maaend:*`、入口 `MaaEnd.exe`、日志路径含 `MaaEnd`）：MaaFW 内核日志跨项目同形，不启用内容探针，避免把其它项目一起切到专属形态。若三个线索都缺失（例如手写日志路径），MaaEnd 会退回通用投影，显示仍正常、只是回到两行形态。中文任务名依赖安装目录里的 `interface.json`、`tasks/`、`locales/`、`resource/pipeline/`；缺了会退化成英文条目名，但不会丢行。
 
