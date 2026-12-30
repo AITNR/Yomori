@@ -201,7 +201,7 @@ public static class RdpDecodePolicy
 
 /// <summary>RDP 会话在任务全部结束后的处理方式。</summary>
 // SessionFinishModes 已迁到 Models/TaskTypeModels.cs —— 收尾从通道级搬到了任务级
-// （见《任务类型与收尾计划书》§3）。这里保留位置说明，避免以后有人在本文件重定义一份。
+// （见 llmdoc/tasks/edit.mdx）。这里保留位置说明，避免以后有人在本文件重定义一份。
 
 /// <summary>远程桌面分辨率档位。0 表示“自适应”，即按Yomori窗口里的画面区域大小来定。</summary>
 public static class RdpResolutions
@@ -782,6 +782,8 @@ public sealed class RdpConfig : ObservableObject, ICloneable
     private bool _autoReturnToControllerSession;
     private bool _uuSessionFixEnabled;
     private bool _channelPasswordNeverExpires = true;
+    internal const int MinConnectTimeout = 15;
+    internal const int MaxConnectTimeout = 600;
     private int _connectTimeoutSeconds = 120;
     private bool _credentialSaved;
     private bool _embedRemoteDesktop;
@@ -971,7 +973,7 @@ public sealed class RdpConfig : ObservableObject, ICloneable
     public int ConnectTimeoutSeconds
     {
         get => _connectTimeoutSeconds;
-        set => SetProperty(ref _connectTimeoutSeconds, Math.Clamp(value, 15, 600));
+        set => SetProperty(ref _connectTimeoutSeconds, Math.Clamp(value, MinConnectTimeout, MaxConnectTimeout));
     }
 
     /// <summary>
@@ -1079,8 +1081,17 @@ public sealed class RdpConfig : ObservableObject, ICloneable
     public List<RdpChannel> Channels
     {
         get => _channels;
-        set => SetProperty(ref _channels, value ?? new List<RdpChannel>());
+        set
+        {
+            HasExplicitChannels = value is not null;
+            SetProperty(ref _channels, value ?? new List<RdpChannel>());
+        }
     }
+
+    // A persisted empty array is a deliberate choice, not a pre-channel configuration.
+    internal bool HasExplicitChannels { get; private set; }
+
+    internal void MarkChannelsInitialized() => HasExplicitChannels = true;
 
     /// <summary>
     /// 早期版本把这一节写成了 PascalCase（"TargetUser"、"SessionFinish"…）。
@@ -1104,7 +1115,7 @@ public sealed class RdpConfig : ObservableObject, ICloneable
         ClientMode = ClientModes.Normalize(ClientMode);
         DecodeBackend = DecodeBackends.Normalize(DecodeBackend);
         RenderBackend = RenderBackends.Normalize(RenderBackend);
-        ConnectTimeoutSeconds = Math.Clamp(ConnectTimeoutSeconds, 15, 600);
+        ConnectTimeoutSeconds = Math.Clamp(ConnectTimeoutSeconds, MinConnectTimeout, MaxConnectTimeout);
         DesktopWidth = RdpResolutions.Normalize(DesktopWidth, RdpResolutions.MinWidth, RdpResolutions.MaxWidth);
         DesktopHeight = RdpResolutions.Normalize(DesktopHeight, RdpResolutions.MinHeight, RdpResolutions.MaxHeight);
 
@@ -1378,6 +1389,10 @@ public sealed class RdpTaskEvent
     public int Total { get; set; }
     public int ElapsedSeconds { get; set; }
     public bool IsAbnormal { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? ScriptExited { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? GameAlive { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? ExitCode { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public long? ObservedAtMs { get; set; }
 
     [JsonIgnore]
     internal (string Stage, string? Code, string? Reason) Result

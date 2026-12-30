@@ -143,7 +143,7 @@ public sealed class TaskConfig : ObservableObject, ICloneable
 
     private bool _enabled = true;
 
-    // ---------- 任务类型（见《任务类型与收尾计划书》§3） ----------
+    // ---------- 任务类型（见 llmdoc/tasks/edit.mdx） ----------
     // 三种类型共用这一张表，由 task_kind 决定"看哪些字段、跑什么行为"：
     //   script —— 起外部程序（原有全部字段）
     //   wait   —— 只等一段时间（wait_seconds / wait_timing）
@@ -953,6 +953,18 @@ public sealed class TaskConfig : ObservableObject, ICloneable
 
     [JsonIgnore]
     public bool HasEnabledSubtasks => !IsFinishTask && Subtasks?.Exists(step => step?.Enabled == true) == true;
+
+    // Only the detached legacy editor calls this when it replays a list-valued snapshot.
+    // Preserve the original text setter's single-notification contract for TwoWay bindings.
+    internal void NotifyDetachedKeywordText(string listProperty)
+    {
+        switch (listProperty)
+        {
+            case nameof(ProcessKeywords): OnPropertyChanged(nameof(ProcessKeywordsText)); break;
+            case nameof(WindowKeywords): OnPropertyChanged(nameof(WindowKeywordsText)); break;
+            case nameof(ExternalLogKeywords): OnPropertyChanged(nameof(ExternalLogKeywordsText)); break;
+        }
+    }
 
     public TaskConfig Clone()
     {

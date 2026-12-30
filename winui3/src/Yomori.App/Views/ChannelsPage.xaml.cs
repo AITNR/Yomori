@@ -18,7 +18,7 @@ using Yomori.ViewModels;
 namespace Yomori.Views;
 
 /// <summary>
-/// 通道管理 · 配置页（计划书 §8.3 / D4；菜单位置见 docs/channel-menu-multiview-plan.md，
+/// 通道管理 · 配置页（菜单和画面归属见 llmdoc/desktop/surface.mdx，
 /// 由原 <c>RdpPage</c> 改造）。
 ///
 /// 本页负责<b>配</b>：左边选通道（增删改），右边编辑该通道的名称 / 主机 / 账户 /
@@ -50,7 +50,7 @@ public sealed partial class ChannelsPage : Page
 
         _selfCheckEmbed = Program.EmbedVmArgs is not null;
 
-        // 会话处理（收尾动作）已迁到任务的收尾行 —— 本页不再有那个下拉框（见《任务类型与收尾计划书》§6.6）。
+        // 会话处理由任务的收尾行决定，本页不再提供该下拉框（见 llmdoc/tasks/edit.mdx）。
         // 渲染后端 / 解码方式两个下拉连同「执行与通知」卡一起迁到设置页（SettingsPage），
         // 它们的 ItemsSource 初始化与选中值同步也在那边，本页不再碰。
 
@@ -65,7 +65,7 @@ public sealed partial class ChannelsPage : Page
         VM.EmbedClientChanged += OnEmbedClientChanged;
     }
 
-    public MainViewModel VM => App.ViewModel;
+    internal IChannelsPage VM => App.Channels;
 
     // ---------------- 生命周期 ----------------
 
@@ -93,10 +93,7 @@ public sealed partial class ChannelsPage : Page
         if (autoVm is { Length: 3 })
         {
             CollapseNonEmbedSections();
-            VM.RdpSettings.TargetHost = autoVm[0];
-            VM.RdpSettings.TargetUser = autoVm[1];
-            VM.RdpSettings.ClientMode = ClientModes.Embedded;
-            RdpCredentialStore.Write(autoVm[0], autoVm[1], autoVm[2]);
+            VM.PrepareEmbeddedProbe(autoVm[0], autoVm[1], autoVm[2]);
             _ = DispatcherQueue.TryEnqueue(() => VM.ConnectSurface());
         }
     }
@@ -139,7 +136,7 @@ public sealed partial class ChannelsPage : Page
     {
         switch (e.PropertyName)
         {
-            case nameof(MainViewModel.SelectedChannel):
+            case nameof(IChannelsPage.SelectedChannel):
                 if (!ReferenceEquals(_resolutionChannel, VM.SelectedChannel))
                 {
                     SyncChannelResolution();
@@ -151,9 +148,9 @@ public sealed partial class ChannelsPage : Page
                 // 只有真正换选中通道才播；Channels / ActiveSession 那些 1Hz 刷新别反复闪
                 PlayChannelEditorEntrance();
                 break;
-            case nameof(MainViewModel.Channels):
-            case nameof(MainViewModel.ChannelCredentialText):
-            case nameof(MainViewModel.ActiveSession):
+            case nameof(IChannelsPage.Channels):
+            case nameof(IChannelsPage.ChannelCredentialText):
+            case nameof(PageChange.ActiveSession):
                 SyncChannelChrome();
                 break;
         }
@@ -394,7 +391,7 @@ public sealed partial class ChannelsPage : Page
         // 所以这里按"那条将要出现的通道"判断能不能存凭据，而不是只看当前有没有选中通道。
         var canAutoSave = VM.SelectedChannel is { } selected
             ? RdpTargets.IsLocal(selected.Host)
-            : RdpTargets.IsLocal(VM.RdpSettings.TargetHost);
+            : VM.RdpTargetIsLocal;
 
         var dialog = new CreateLocalUserDialog(canAutoSave) { XamlRoot = App.MainWindow.Content.XamlRoot };
         var result = await DialogHelper.ShowAsync(dialog);
@@ -411,7 +408,7 @@ public sealed partial class ChannelsPage : Page
             request.Value.Password,
             "由 Yomori 创建",
             request.Value.MakeAdmin,
-            VM.Config.Rdp.ChannelPasswordNeverExpires,
+            VM.ChannelPasswordNeverExpires,
             request.Value.HideFromLogon);
 
         VM.AppendLog($"[会话通道] 新建本机用户「{request.Value.Name}」：{created.Message}（{created.Detail}）");

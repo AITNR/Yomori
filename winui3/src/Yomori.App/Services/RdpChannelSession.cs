@@ -3,6 +3,8 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using Yomori.Domain.Runs;
 using Yomori.Helpers;
 using Yomori.Models;
 
@@ -20,6 +22,10 @@ public sealed class RdpChannelTick
 
     /// <summary>本拍新出现的事件（按序号去重后）。</summary>
     public List<RdpTaskEvent> NewEvents { get; } = new();
+
+    // Older agents report acknowledgement only in a new event, not in the phase.
+    internal bool AcknowledgesStop => string.Equals(Status?.Phase, "stopping", StringComparison.OrdinalIgnoreCase) ||
+        NewEvents.Any(ev => ev.Message.Contains("收到停止请求") || ev.Message.Contains("收到紧急停止请求"));
 
     /// <summary>本拍收到了本指令的 Finished 事件。</summary>
     public bool SawFinished { get; set; }
@@ -49,10 +55,11 @@ public sealed class RdpChannelTick
     /// 若直接采信它的相位，新指令会在下发瞬间被判"已完成"（收尾、停轮询、刷统计全被误触发）。</para>
     /// </summary>
     public bool CompletionSignaled =>
-        !AwaitingAgent && (SawFinished || Status?.Phase is "done" or "stopped" or "error");
+        DispatchCompletion.CompletionSignaled(AwaitingAgent, SawFinished, Status?.Phase);
 
     /// <summary>本次是否异常收尾（同样只在归属匹配时才作数）。</summary>
-    public bool Abnormal => !AwaitingAgent && (FinishedAbnormal || Status?.Phase == "error");
+    public bool Abnormal =>
+        DispatchCompletion.Abnormal(AwaitingAgent, FinishedAbnormal, Status?.Phase);
 
 }
 
@@ -91,10 +98,30 @@ public sealed class RdpChannelSession
     private readonly int _externalLogLineLimit = MaxExternalLogLines;
     private bool _staleReported;
     private bool _awaitingLogged;
-    internal System.IDisposable? InputOwner { get; set; }
-    private bool _completionReported;
+    private volatile bool _completionReported;
+    private volatile bool _stopBeforeCommand;
+    private IDisposable? _inputOwner;
+    internal IDisposable? DispatchOwner { get { lock (_endpointLeaseGate) return _inputOwner; } }
+
+    internal bool TryAttachInputOwner(IDisposable writer)
+    {
+        lock (_endpointLeaseGate)
+        {
+            if (_completionReported || _endpointLeaseEnded || _inputOwner != null) return false;
+            _inputOwner = writer;
+            return true;
+        }
+    }
     private DateTimeOffset? _statusGapSince;
     private readonly FailureLog.RepeatedStatus _invalidChannelEvents = new("dispatch.invalid-channel-events");
+    private static readonly ConditionalWeakTable<IRdpChannelGateway, GatewayDispatchOwnership> GatewayOwnership = new();
+
+    private sealed class GatewayDispatchOwnership
+    {
+        internal object SyncRoot { get; } = new();
+        internal RdpChannelSession? Session { get; set; }
+        internal string CommandId { get; set; } = string.Empty;
+    }
 
     /// <param name="channel">
     /// 通道配置快照；本地执行（未分配通道）传 null —— 那种情况下本对象只用于承载
@@ -109,6 +136,12 @@ public sealed class RdpChannelSession
 
     // ---------------- 身份 ----------------
 
+    /// <summary>本次会话对象的实例身份。同一通道被替换后必须生成新的值。</summary>
+    internal string InstanceId { get; } = Guid.NewGuid().ToString("N");
+    internal Action<RdpTaskEvent>? ObserveRunEvent { get; set; }
+    internal Action<RdpLiveLog>? ObserveRunLog { get; set; }
+    internal string? EvidenceGeneration { get; private set; }
+
     public RdpChannel? Channel { get; }
 
     public string ChannelId => Channel?.Id ?? string.Empty;
@@ -121,6 +154,115 @@ public sealed class RdpChannelSession
     public string TargetUser => Channel?.User ?? string.Empty;
 
     public IRdpChannelGateway Gateway => _gateway;
+
+    // Lease ownership follows this run instance, not the channel ID or the UI selection.
+    private readonly object _endpointLeaseGate = new();
+    private IDisposable? _endpointLease;
+    private bool _endpointLeaseEnded;
+
+    internal bool TryAttachEndpointLease(IDisposable lease)
+    {
+        lock (_endpointLeaseGate)
+        {
+            if (_endpointLeaseEnded || _endpointLease is not null) return false;
+            _endpointLease = lease;
+            return true;
+        }
+    }
+
+    internal void ReleaseEndpointLease()
+    {
+        IDisposable? lease;
+        lock (_endpointLeaseGate)
+        {
+            _endpointLeaseEnded = true;
+            lease = _endpointLease;
+            _endpointLease = null;
+        }
+        lease?.Dispose();
+    }
+
+    private GatewayDispatchOwnership Ownership => GatewayOwnership.GetValue(_gateway, static _ => new());
+
+    /// <summary>
+    /// 把实际成功写出的会话实例和命令绑定到共享网关，供迟到的回执回调核对归属。
+    /// 写入和复位共用网关级锁，避免旧会话在替换后把新会话的网关状态清掉。
+    /// </summary>
+    internal bool TryWriteCommand(string commandId, Func<bool> write) =>
+        TryWriteCommand(commandId, _ => write(), out _);
+
+    internal bool TryWriteCommand(string commandId, Func<Action, bool> write) =>
+        TryWriteCommand(commandId, write, out _);
+
+    internal bool TryWriteCommand(string commandId, Func<Action, bool> write, Func<bool> stillOwned) =>
+        TryWriteCommand(commandId, write, out _, stillOwned);
+
+    internal bool TryWriteCommand(string commandId, Func<Action, bool> write, out bool transportWritten,
+        Func<bool>? stillOwned = null)
+    {
+        ArgumentNullException.ThrowIfNull(write);
+        var ownership = Ownership;
+        lock (ownership.SyncRoot)
+        {
+            var confirmed = false;
+            transportWritten = false;
+            if (stillOwned is not null && !stillOwned()) return false;
+            try
+            {
+                var sent = write(() => { confirmed = true; });
+                if (!sent && !confirmed) return false;
+                ownership.Session = this;
+                ownership.CommandId = commandId ?? string.Empty;
+                transportWritten = true;
+                return sent;
+            }
+            catch
+            {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.forwarded.rdp-channel-session.try-write-command.f91a8f80", handledRoute: true);
+                if (!confirmed) throw;
+                ownership.Session = this;
+                ownership.CommandId = commandId ?? string.Empty;
+                throw;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 仅在本次会话仍是共享网关最后成功写出的所有者时复位状态。
+    /// </summary>
+    internal bool ResetStatusIfOwned(string commandId)
+    {
+        var ownership = Ownership;
+        lock (ownership.SyncRoot)
+        {
+            if (!ReferenceEquals(ownership.Session, this) ||
+                !string.Equals(ownership.CommandId, commandId, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            _gateway.ResetStatus(commandId);
+            return true;
+        }
+    }
+
+    /// <summary>只清除属于本次会话和该命令的写出归属，不能影响替换后的命令。</summary>
+    internal void ReleaseGatewayOwnership(string commandId)
+    {
+        var ownership = Ownership;
+        lock (ownership.SyncRoot)
+        {
+            if (!ReferenceEquals(ownership.Session, this) ||
+                !string.Equals(ownership.CommandId, commandId, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            ownership.Session = null;
+            ownership.CommandId = string.Empty;
+        }
+    }
 
     internal bool CaptureModelErrors { get; private set; }
 
@@ -191,12 +333,17 @@ public sealed class RdpChannelSession
     public bool IsActive => Phase is "running";
 
     public bool PausedByController { get; set; }
-    public bool StopBeforeCommand { get; set; }
+    public bool StopBeforeCommand { get => _stopBeforeCommand; set => _stopBeforeCommand = value; }
+    // 在 Begin 重置投递状态之前收到的停止意图，不能与已投递的 StopScriptOnly 混用。
+    internal bool DeferredStopScriptOnly { get; set; }
+    internal bool AwaitingCalendarFailureRecord { get; set; }
 
     public bool HasCommand => !string.IsNullOrEmpty(CommandId);
 
     /// <summary>"跑完了"这件事是否已经收尾（保证一轮指令只收尾一次）。</summary>
     public bool CompletionReported => _completionReported;
+    internal bool LocalRunnerStarted { get; private set; }
+    internal void MarkLocalRunnerStarted() => LocalRunnerStarted = true;
 
     // ---------------- 停止请求的投递状态 ----------------
 
@@ -278,6 +425,7 @@ public sealed class RdpChannelSession
     /// </summary>
     public void BeginLocal(int total)
     {
+        LocalRunnerStarted = false;
         _invalidChannelEvents.End();
         Total = total;
         Progress = 0;
@@ -406,6 +554,7 @@ public sealed class RdpChannelSession
 
         if (string.IsNullOrWhiteSpace(log.Message)) return false;
         ExternalLogs.Add(log);
+        ObserveRunLog?.Invoke(log);
         while (ExternalLogs.Count > _externalLogLineLimit)
         {
             ExternalLogs.RemoveAt(0);
@@ -429,7 +578,7 @@ public sealed class RdpChannelSession
     public void ApplyLiveLogs(string commandId, long byteOffset, IEnumerable<RdpLiveLog> logs)
     {
         if (!string.Equals(commandId, _liveLogCommandId, StringComparison.Ordinal)) return;
-        _liveLogByteOffset = byteOffset;
+        if (byteOffset > _liveLogByteOffset) _liveLogByteOffset = byteOffset;
         // Only the visible tail enters ObservableCollection; the complete stream stays on disk.
         foreach (var log in logs.Where(log => !string.IsNullOrWhiteSpace(log.Message)).TakeLast(_externalLogLineLimit)) AddLiveLog(log);
     }
@@ -477,9 +626,15 @@ public sealed class RdpChannelSession
     public void MarkCompletionReported()
     {
         if (_completionReported) return;
-        _completionReported = true;
-        InputOwner?.Dispose();
-        InputOwner = null;
+        IDisposable? input;
+        lock (_endpointLeaseGate)
+        {
+            if (_completionReported) return;
+            _completionReported = true;
+            input = _inputOwner;
+            _inputOwner = null;
+        }
+        input?.Dispose();
         var commandId = CommandId;
         CommandId = null;
         ResetStopTracking();
@@ -487,6 +642,7 @@ public sealed class RdpChannelSession
         if (commandId is null) return;
         try { _gateway.EndLogAnalysis(commandId); }
         catch (Exception error) { FailureLog.Write("dispatch.release-command-log-analysis", error, commandId); }
+        finally { ReleaseGatewayOwnership(commandId); }
     }
 
     // ---------------- 轮询 ----------------
@@ -617,6 +773,7 @@ public sealed class RdpChannelSession
                 : string.IsNullOrWhiteSpace(status.LiveLogError) ? "正在接收本通道日志。" : status.LiveLogError;
         // ② 归属一致 → 应用进度
         Phase = status.Phase;
+        if (!string.IsNullOrEmpty(status.SourceGeneration)) EvidenceGeneration ??= status.SourceGeneration;
         Progress = status.Progress;
         Total = status.Total;
         ElapsedSeconds = status.ElapsedSeconds;
@@ -655,6 +812,7 @@ public sealed class RdpChannelSession
             }
 
             tick.NewEvents.Add(ev);
+            ObserveRunEvent?.Invoke(ev);
             if (ev.Kind==RdpEventKinds.TaskDone && ev.Result.Code is "preview_stall" or "preview_stall_cleanup_unconfirmed")
             {
                 PreserveStallSession |= ev.Result.Code=="preview_stall_cleanup_unconfirmed";

@@ -1,0 +1,39 @@
+---
+description: 远程桌面弹出独立窗口后的画面归还，移除视图、断开连接和渲染资源释放的区别。
+kind: architecture
+code:
+  paths:
+    - winui3/src/Yomori.App/Models/SurfaceSwap.cs
+    - winui3/src/Yomori.App/Models/SurfaceToolbarLayout.cs
+    - winui3/src/Yomori.App/Services/RelativeMouseController.cs
+    - winui3/src/Yomori.App/Views/RdpMultiViewPage.Swap.cs
+    - winui3/tests/RunnerMemoryChecks/SurfaceSwapChecks.cs
+    - winui3/tests/RunnerMemoryChecks/SurfaceToolbarLayoutChecks.cs
+    - winui3/src/Yomori.App/Views/SurfacePopOut.cs
+    - winui3/src/Yomori.App/Views/RdpChannelWindow.cs
+    - winui3/src/Yomori.App/Views/RdpView.xaml.cs
+    - winui3/src/Yomori.App/Services/SurfaceWindowLease.cs
+    - winui3/src/Yomori.App/Services/SurfaceCoordinator.cs
+    - winui3/src/Yomori.App/Services/SurfaceMountLease.cs
+    - winui3/tests/RunnerMemoryChecks/SurfaceMountChecks.cs
+---
+
+# 关闭弹窗，画面怎样回到原页面？
+
+移除视图不等于断开远程桌面。单通道和多画面的普通 `RdpView` 弹窗复用同一连接，不把旧控件搬到新窗口。
+
+1. `SurfacePopOut.Open` 取原 client，按通道、连接实例及窗口目标取得 `SurfaceWindowLease`。标记 `PoppedOut` 并刷新原格，使旧视图先解挂，随后新窗口创建自己的视图。
+2. 关窗与创建失败都经过 `ReturnSurface`。先尝试解挂，再以原窗口目标和持有者归还租约。重复回调不能重复归还；旧连接的关窗事件不能释放新连接。
+3. 只有仍是原连接且没有其他窗口持有时才清除弹出标记。原页面仍有效且代次一致才刷新，不能唤醒已经离开的页面。
+
+## 弹窗已关，为什么还要看渲染日志？
+
+`DetachClient` 解除消费者绑定，不调用 `Disconnect`。`SurfaceCoordinator` 管的是挂载令牌：新挂载会使旧令牌失效。首帧要由当前挂载提交正帧序号；退休不能证明资源已释放，还要看旧令牌报告的 `Released` 或 `ReleaseFailed`。
+
+全屏由 `RdpFullScreenCoordinator` 管理，ActiveX 捕获弹窗另走 `MstscaxCaptureWindow`，不能照搬普通弹窗的补偿规则。参见[五种模式与取帧](capture.mdx)。`SurfaceMountChecks` 验证旧回调、重复关窗和释放失败；实际窗口切换与画面连续性仍需真机复测。
+
+## 多画面交换和输入
+
+拖动交换以指针直接命中优先；没有直接目标时，重叠面积至少达到较小格的 30% 才参与候选。松手按当前可见目标重算，丢捕获只取消，首格决定主通道。工具栏以 280、500 DIP 分档，不要因动作进入菜单就放宽权限。改变分辨率时宽高一起保存，分开核对草稿、实际连接尺寸和缩放后的命中点。
+
+失焦要释放相对鼠标和持有键，不等于视图已经隐藏。最小化、托盘隐藏、切页和恢复需要各验订阅及首帧；静态背景不能充当动态画面。`SurfaceSwapChecks` 和 `SurfaceToolbarLayoutChecks` 不证明真实跨 DPI 命中、拖动和资源回收。

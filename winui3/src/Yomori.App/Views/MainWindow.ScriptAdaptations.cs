@@ -27,7 +27,7 @@ public sealed partial class MainWindow
             var correlation = Guid.NewGuid().ToString("N")[..12];
             try
             {
-                var check = ScriptAdaptationUpdates.CheckAsync(UpdateNetworkSettings.FromConfig(VM.Config), correlation);
+                var check = VM.CheckScriptAdaptations(correlation);
                 correlation = check.Correlation;
                 var result = await check.Result;
                 if (!queue.TryEnqueue(() =>

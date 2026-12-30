@@ -7,6 +7,7 @@ using System.Linq;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Threading;
+using Yomori.Domain.Calendar;
 using Yomori.Models;
 
 namespace Yomori.Services;
@@ -128,22 +129,15 @@ public sealed class CalendarStore
         var data = Read();
         if (data.Revision != expectedRevision) return new List<CalendarRun>();
 
+        // The file lock/revision is the host transaction. The Core planner receives only
+        // identity copies; return the original accepted requests, not normalized file objects.
+        var decisions = CalendarRunRules.PlanStoredClaims(data.Runs.Select(ToStoredRun).ToArray(),
+            pending.Select(item => ToStoredRun(item.Candidate)).ToArray(), allowHistoricalRepeat);
         var claimed = new List<CalendarRun>();
-        var claimedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var claimedTokens = new HashSet<string>(data.Runs.Select(run => run.Token), StringComparer.Ordinal);
-        foreach (var (request, candidate) in pending)
+        for (var index = 0; index < pending.Count; index++)
         {
-            if (allowHistoricalRepeat)
-            {
-                var key = Key(candidate);
-                if (claimedKeys.Contains(key) || claimedTokens.Contains(candidate.Token)) continue;
-                claimedKeys.Add(key);
-                claimedTokens.Add(candidate.Token);
-            }
-            else if (IsOccupied(data.Runs, candidate))
-            {
-                continue;
-            }
+            if (!decisions[index].Accepted) continue;
+            var (request, candidate) = pending[index];
             data.Runs.Add(candidate);
             request.Token = candidate.Token;
             claimed.Add(request);
@@ -153,16 +147,24 @@ public sealed class CalendarStore
         return claimed;
     }
 
-    public void NoteBatch(string token, string batchId, string status, bool preserveDispatchFailure = false)
+    public bool NoteBatch(string token, string batchId, string status, bool preserveDispatchFailure = false)
     {
         using var held = AcquireLock();
         var data = Read();
-        var run = data.Runs.FirstOrDefault(item => string.Equals(item.Token, token, StringComparison.Ordinal))
-            ?? throw new InvalidDataException("未找到本轮的编排占用记录。");
-        if (preserveDispatchFailure && run.Status == "dispatch_failed") return;
-        run.BatchId = string.IsNullOrWhiteSpace(batchId) ? null : batchId.Trim();
-        run.Status = (status ?? string.Empty).Trim();
+        var matches = data.Runs.Where(item =>
+            string.Equals(item.Token, (token ?? string.Empty).Trim(), StringComparison.Ordinal)).ToList();
+        if (matches.Count == 0) throw new InvalidDataException("未找到本轮的编排占用记录。");
+        if (matches.Count > 1) throw new InvalidDataException("本轮的编排占用令牌不唯一；未写入批次关联。");
+
+        var run = matches[0];
+        var decision = CalendarRunRules.DecideBatchBinding(
+            new CalendarRunBatchState(run.BatchId, run.Status), batchId, status, preserveDispatchFailure);
+        if (!decision.Accepted) return false;
+        if (!decision.ShouldWrite) return true;
+        run.BatchId = decision.State.BatchId;
+        run.Status = decision.State.Status;
         Write(data);
+        return true;
     }
 
     private static bool TryParseDay(string? day) =>
@@ -170,28 +172,16 @@ public sealed class CalendarStore
         DateOnly.TryParseExact(day, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date) &&
         date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) == day;
 
-    private static string Key(CalendarRun run) =>
-        (run.Day ?? string.Empty) + "\u001f" +
-        (run.SlotId ?? string.Empty) + "\u001f" +
-        (run.ChannelId ?? string.Empty);
+    private static CalendarStoredRun ToStoredRun(CalendarRun run) =>
+        new(run.Day, run.SlotId, run.ChannelId, run.Token);
+
+    private static string Key(CalendarRun run) => ToStoredRun(run).Key;
 
     private static bool IsLegacyDayRun(CalendarRun run) =>
         run.SlotId == "*" && run.ChannelId == "*";
 
-    internal static bool IsOccupied(IEnumerable<CalendarRun> existingRuns, CalendarRun candidate)
-    {
-        foreach (var existing in existingRuns)
-        {
-            if (!string.Equals(existing.Day, candidate.Day, StringComparison.Ordinal)) continue;
-            if (existing.SlotId == "*" || existing.ChannelId == "*" ||
-                candidate.SlotId == "*" || candidate.ChannelId == "*")
-                return true;
-            if (string.Equals(existing.SlotId, candidate.SlotId, StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(existing.ChannelId, candidate.ChannelId, StringComparison.OrdinalIgnoreCase))
-                return true;
-        }
-        return false;
-    }
+    internal static bool IsOccupied(IEnumerable<CalendarRun> existingRuns, CalendarRun candidate) =>
+        CalendarRunRules.IsStoredOccupied(existingRuns.Select(ToStoredRun), ToStoredRun(candidate));
 
     private FileStream AcquireLock()
     {

@@ -1,0 +1,38 @@
+---
+description: 首次启动初始化向导、重看引导、隐私同意与使用数据开关；区分用户选择、配置写入与上传状态。
+kind: guide
+code:
+  paths:
+    - winui3/src/Yomori.App/Models/InitWizardFailureReport.cs
+    - winui3/src/Yomori.App/Models/AppConfig.cs
+    - winui3/src/Yomori.App/Views/InitWizardController.cs
+    - winui3/src/Yomori.App/Views/InitWizardDialog.xaml.cs
+    - winui3/src/Yomori.App/Services/InitWizardState.cs
+    - winui3/src/Yomori.App/Models/InitWizardPlan.cs
+    - winui3/src/Yomori.App/Services/TelemetryService.cs
+    - winui3/src/Yomori.App/Services/TelemetryService.Daily.cs
+    - winui3/src/Yomori.App/Services/TelemetryScriptLogs.cs
+    - winui3/src/Yomori.App/Services/TelemetryDiagnostics.cs
+    - winui3/src/Yomori.App/Views/PrivacyPolicyView.cs
+    - PRIVACY.md
+---
+
+# 关闭引导后，哪些选择会保留？
+
+`InitWizardDialog` 是主窗口中的对话框。首次引导和设置页重看共用界面，但只有首次实际完成才写完成标记；首次中途关窗走退出处理，重看时可以跳步并回到设置页。不要把“弹窗消失”当作初始化完成。
+
+`InitWizardController.RunAsync` 负责步骤、取消与重试。失败页不能用完成按钮跳过。诊断要区分窗口是否可见、步骤是否成功、状态是否已保存。复测首次打开、关闭后重启、失败重试和已完成用户重看；不要用真实用户配置模拟全新安装。
+
+## 隐私同意不是上传开关
+
+- 根目录 `PRIVACY.md` 由应用工程作为资源嵌入。加载失败、用户没有同意、保存失败应分别核对，不能用默认界面状态补造成功记录。
+- `TelemetryUploadChoice` 是可空选择。尚未选择时，首次向导和重看界面的开关初值不同；`TelemetryUploadEnabled` 仅在保存值为真时成立。`ConfigManager.NormalizeLegacyKeys` 保留显式布尔值和空值，非空错误类型关闭。缺新键但有旧字段时，统计、日志和同意三项须同时成立。新旧键均缺时，应用加载路径按向导完成状态传入默认值，不能覆盖用户已有选择。
+- `TelemetryService.Start` 先检查生效设置；停用与清理有独立生命周期。`TelemetryScriptLogs` 的来源筛选和压缩限额与[本机原始字节归档](../feedback/logs.mdx)不同。数据范围以隐私原文和当前实现逐项核对，不在知识页记录用户日志或路径。
+
+变更配置时同时检查[写盘失败回拨](save.mdx)，确认重开页面与下次启动读取一致。
+
+## 首次启动和升级分别测什么？
+
+有效旧配置已经完成初始化且四个相关字段全部缺失时，应用加载才为这条迁移路径传入开启值。首次引导在欢迎页确认并保存前不以开关外观授权。停用时取消并清理待发内容，快速重开等待旧任务退出。使用统计与日志附件分别核对提交结果。附件筛选跳过变化文件和重解析点，每批最多 12 个文件、源文件合计 200 MiB、压缩包 50 MiB。不能把客户端排队当作服务端已收到。
+
+旧坐标跨屏时按当前工作区修正窗口位置，再处理最大化。首次退出不能再激活已关闭窗口。失败页看 `InitWizardFailureReport` 的步骤、原因、关键值和建议；未知状态不能写成监听器缺失。验收时分别检查拒绝同意、保存失败、取消、负屏幕坐标与托盘恢复。

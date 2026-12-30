@@ -17,7 +17,7 @@ namespace Yomori.Models;
 ///
 /// <para>状态全部按实例持有：多个通道同时跟同一份 BetterGI 日志时，pending 头、
 /// 组续行与折叠计数不能互相污染。规则表与实测统计见
-/// 《外部脚本实时日志深度适配计划书-BetterGI.md》§3.3 / §3.4 / §3.5。</para>
+/// <c>winui3/docs/external-log-adapter-guide.md</c> §11。</para>
 /// </summary>
 public sealed class BetterGILogAdapter : IExternalLogAdapter, IExternalLogDiagnosticSource
 {

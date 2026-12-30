@@ -39,8 +39,15 @@ public sealed partial class MainViewModel
         internal bool? Available;
         internal PreviewStallDetector Detector = new();
 
+        internal void ReportObservation(SurfaceStallState state)
+        {
+            if (Source is MstscaxCaptureSession mstsc) mstsc.ReportPreviewStallState(Revision, state);
+            if (Source is RdpEmbeddedClient embedded) embedded.ReportPreviewStallState(Revision, state);
+        }
+
         internal void Interrupt()
         {
+            ReportObservation(SurfaceStallState.Unknown);
             if (Source is MstscaxCaptureSession mstsc) mstsc.CancelStallSample(this);
             if (Source is RdpEmbeddedClient embedded) embedded.CancelStallSample(this);
             Interlocked.Increment(ref Epoch);
@@ -192,18 +199,11 @@ public sealed partial class MainViewModel
                     if (run.Available != true)
                         AppendChannelLog(session, "卡关提醒：正在使用此通道的新预览帧。");
                     run.Available = true;
-                    if (run.Detector.Observe(sample))
-                    {
-                        if (auto && run.Attempt.Length > 0)
-                            _ = ConfirmStallAsync(session, run, task, sample, status.AgentUser);
-                        else
-                        {
-                            var message = $"任务「{task.DisplayName}」的通道预览连续 {task.Seconds} 秒变化很小，疑似卡死。";
-                            AppendChannelLog(session, message);
-                            if (!NotificationService.Show($"Yomori：{session.DisplayName} 疑似卡死", message, run.CommandId, index))
-                                WarnNotificationOnce();
-                        }
-                    }
+                    var alert = run.Detector.Observe(sample);
+                    run.ReportObservation(!run.Detector.HasObservation ? SurfaceStallState.Unknown :
+                        run.Detector.IsStalled ? SurfaceStallState.Stalled : SurfaceStallState.Healthy);
+                    if (alert)
+                        HandleStallAlert(session, run, task, sample, status.AgentUser, auto);
                 }
             }
             else if (now - started >= PreviewStallDetector.RequestTimeoutMs)
@@ -218,6 +218,22 @@ public sealed partial class MainViewModel
             if (requested) run.PendingSinceMs = now;
             else MarkStallPreviewUnavailable(session, run);
         }
+    }
+
+    // Presentation observation alone never stops a process. Only this task-policy
+    // boundary may offer the existing generation/attempt/ticket-authorized stop.
+    private void HandleStallAlert(RdpChannelSession session, PreviewStallRun run, PreviewStallTask task,
+        PreviewStallSample sample, string agentUser, bool autoAuthorized)
+    {
+        if (autoAuthorized && task.Auto && run.Attempt.Length > 0)
+        {
+            _ = ConfirmStallAsync(session, run, task, sample, agentUser);
+            return;
+        }
+        var message = $"任务「{task.DisplayName}」的通道预览连续 {task.Seconds} 秒变化很小，疑似卡死。";
+        AppendChannelLog(session, message);
+        if (!NotificationService.Show($"Yomori：{session.DisplayName} 疑似卡死", message, run.CommandId, run.ActiveIndex))
+            WarnNotificationOnce();
     }
 
     private bool SameStallRun(RdpChannelSession session, PreviewStallRun run, int index) =>
@@ -275,7 +291,7 @@ public sealed partial class MainViewModel
     private async Task ConfirmStallAsync(RdpChannelSession session, PreviewStallRun run, PreviewStallTask task,
         PreviewStallSample sample, string agentUser)
     {
-        if (run.Querying || run.Request.Length > 0 || run.Generation is not { } gen ||
+        if (!task.Auto || !run.Detector.IsStalled || run.Querying || run.Request.Length > 0 || run.Generation is not { } gen ||
             session.Gateway is not AgentSessionGateway gateway) return;
         int index = run.ActiveIndex, epoch = run.Epoch;
         var attempt = run.Attempt; var observed = run.Detector.ObservedMs; var stable = run.Detector.StableTiles;
@@ -288,7 +304,8 @@ public sealed partial class MainViewModel
             Task<string>? pending = null;
             await RunOnUiThreadAsync(() =>
             {
-                if (!SameStallRun(session, run, index) || run.Epoch != epoch || !reply.Ok || session.StopRequested ||
+                if (!task.Auto || !run.Detector.IsStalled ||
+                    !SameStallRun(session, run, index) || run.Epoch != epoch || !reply.Ok || session.StopRequested ||
                     session.PausedByController || session.IsStale || run.Attempt != attempt || gateway.Server.CurrentGeneration != gen ||
                     gateway.TryReadStatus() is not { IsRunning: true } current ||
                     current.CommandId != run.CommandId || current.SourceGeneration != gen || current.Progress != index ||

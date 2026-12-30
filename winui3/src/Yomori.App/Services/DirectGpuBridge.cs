@@ -31,6 +31,13 @@ public readonly record struct DirectGpuAgentWakeResult(
     string TaskName,
     string? Error);
 
+internal enum PublisherStopStatus
+{
+    Pending, WorkerJoined, NoPublisher, DifferentPublisher, UnverifiedAck, Rejected, Unconfirmed,
+}
+
+internal readonly record struct PublisherStopEvidence(string Generation, string StartRequest, PublisherStopStatus Status);
+
 public sealed class DirectGpuBridge : IDisposable
 {
     private const long StartupTimeoutMs = 25_000;
@@ -60,6 +67,9 @@ public sealed class DirectGpuBridge : IDisposable
     private WeakReference<RdpD3DRenderer>? _boundRenderer;
     private static long _nextGpuSharedGeneration;
     private long _gpuSharedGeneration;
+    internal long TextureGeneration => Interlocked.Read(ref _gpuSharedGeneration);
+    internal int EffectivePreviewCap => _previewActive ? Volatile.Read(ref _lastLoggedFpsCap) : 0;
+    internal Action<string>? CadenceLog => _log;
     private bool _agentStarted;
     private long _startupDeadline;
     private long _waitAgentSinceTick;
@@ -88,8 +98,17 @@ public sealed class DirectGpuBridge : IDisposable
     private readonly DirectGpuDesktopWait _desktopWait = new();
     private Task<(bool IsWaiting, bool SecureDesktop)>? _legacyDesktopWaitProbe;
     private bool _hasPresented;
+    private long _lastPresentedSequence = -1;
     private (AgentSessionServer Server, string Generation, string StartRequest)? _publisher;
+    private PublisherStopEvidence? _publisherStopEvidence;
     private int _disposed;
+
+    // Independent of the view's local GPU resource state. A joined worker is not
+    // a claim that the graphics driver has synchronously reclaimed all memory.
+    internal PublisherStopEvidence? PublisherStopSnapshot
+    {
+        get { lock (_gate) return _publisherStopEvidence; }
+    }
 
     public DirectGpuBridge(
         string channelSlug,
@@ -114,6 +133,14 @@ public sealed class DirectGpuBridge : IDisposable
     }
 
     public bool IsSuppressed => Volatile.Read(ref _suppressed);
+    internal long? LastPresentedSequence
+    {
+        get
+        {
+            var sequence = Interlocked.Read(ref _lastPresentedSequence);
+            return sequence < 0 ? null : sequence;
+        }
+    }
     public uint Width => _width;
     public uint Height => _height;
     public long PreferredAdapterLuid
@@ -1094,6 +1121,7 @@ public sealed class DirectGpuBridge : IDisposable
         stall?.NoteDirectPresent();
         _hasPresented = true;
         var presentedSeq = Math.Max(publishedSeq, ctrl.PublishedSeq);
+        Interlocked.Exchange(ref _lastPresentedSequence, (long)Math.Min(presentedSeq, (ulong)long.MaxValue));
         bool desktopWaitCompleted;
         long desktopWaitMs;
         ulong desktopWaitSeq;
@@ -1288,10 +1316,13 @@ public sealed class DirectGpuBridge : IDisposable
             publisher = _publisher;
             if (publisher is { } owner && onlyScoped && !AgentVersionInfo.IsAtLeast(owner.Server.AgentVersion, RecoveryAgentVersion)) return;
             _publisher = null;
+            if (publisher is { } pending)
+                _publisherStopEvidence = new(pending.Generation, pending.StartRequest, PublisherStopStatus.Pending);
         }
         if (publisher is not { } active) return;
         if (!active.Server.IsCurrentGeneration(active.Generation))
         {
+            RecordPublisherStop(active.Generation, active.StartRequest, PublisherStopStatus.Unconfirmed);
             FailureLog.Write("direct-gpu.stop-connection-retired", correlation: active.StartRequest, level: FailureLog.Level.Info);
             return;
         }
@@ -1303,14 +1334,45 @@ public sealed class DirectGpuBridge : IDisposable
             {
                 var reply = await active.Server.CallMcpAsync(active.Generation, call,
                     TimeSpan.FromSeconds(2), CancellationToken.None).ConfigureAwait(false);
+                var status = reply.DeliveryUncertain ? PublisherStopStatus.Unconfirmed :
+                    !reply.Ok ? PublisherStopStatus.Rejected :
+                    reply.Data switch
+                    {
+                        "worker_joined" => PublisherStopStatus.WorkerJoined,
+                        "no_publisher" => PublisherStopStatus.NoPublisher,
+                        "different_publisher" => PublisherStopStatus.DifferentPublisher,
+                        _ => PublisherStopStatus.UnverifiedAck,
+                    };
+                RecordPublisherStop(active.Generation, active.StartRequest, status);
                 if (!reply.Ok)
                     FailureLog.Write(reply.DeliveryUncertain ? "direct-gpu.stop-unconfirmed" : "direct-gpu.stop-rejected",
                         correlation: call.Id, elapsedMs: Environment.TickCount64 - started);
+                else
+                    FailureLog.Write(status switch
+                    {
+                        PublisherStopStatus.WorkerJoined => "direct-gpu.stop-worker-joined",
+                        PublisherStopStatus.NoPublisher => "direct-gpu.stop-no-publisher",
+                        PublisherStopStatus.DifferentPublisher => "direct-gpu.stop-different-publisher",
+                        _ => "direct-gpu.stop-unverified-ack",
+                    }, correlation: active.StartRequest, elapsedMs: Environment.TickCount64 - started,
+                        level: FailureLog.Level.Info);
             }
             catch (Exception error)
             {
+                RecordPublisherStop(active.Generation, active.StartRequest, PublisherStopStatus.Unconfirmed);
                 FailureLog.Write("direct-gpu.stop-background", error, call.Id, elapsedMs: Environment.TickCount64 - started);
             }
         });
     }
+
+    private void RecordPublisherStop(string generation, string startRequest, PublisherStopStatus status)
+    {
+        lock (_gate)
+        {
+            if (_publisherStopEvidence is not { Status: PublisherStopStatus.Pending } pending ||
+                pending.Generation != generation || pending.StartRequest != startRequest) return;
+            _publisherStopEvidence = pending with { Status = status };
+        }
+    }
+
 }

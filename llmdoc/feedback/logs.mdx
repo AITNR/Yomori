@@ -1,0 +1,47 @@
+---
+description: 面板过滤与原始日志归档、GPU 日志模型的职责，以及任务完成通知由谁发送。
+kind: architecture
+code:
+  paths:
+    - winui3/src/Yomori.App/Services/ExternalLogTail.cs
+    - winui3/src/Yomori.App/Services/NotificationCenter.cs
+    - winui3/src/Yomori.App/Models/ExternalLogProjector.cs
+    - winui3/tests/NotificationChecks/Program.cs
+    - winui3/docs/external-log-adapter-guide.md
+    - winui3/src/Yomori.App/Application/Feedback/RunLogFeedback.cs
+    - winui3/src/Yomori.App/Services/ExternalLogFilter.cs
+    - winui3/src/Yomori.App/Services/RawLogArchive.cs
+    - winui3/src/Yomori.App/Models/ExternalLogAdapter.cs
+    - winui3/src/Yomori.App/Models/ExternalLogGrammar.cs
+    - winui3/docs/live-script-logs.md
+    - winui3/tests/RunnerMemoryChecks/RunLogFeedbackChecks.cs
+    - winui3/tests/Yomori.LogChecks/RawLogArchiveChecks.cs
+---
+
+# 面板过滤后，原始日志还在吗？
+
+先分清三条数据流。面板没显示，不代表没有归档；归档里有一行文字，也不证明拿到了完整原始字节。
+
+- **面板**：`RunLogFeedback.OnExternalLogLine` 先尝试文本归档，再检查 `PanelText`。本地待展示队列保留最近 4000 条，每次 `Drain` 最多处理 500 条。这不是文件容量限制。
+- **文本归档**：`ExternalLogFilter.ShouldArchive` 默认过滤 TRACE、DEBUG，保留未知级别。远端 `ArchiveChannelLog` 优先使用 `ArchiveMessage`。历史异常详情优先复用有效结果，需要补分析时读文本档。
+- **原始字节**：`RawLogArchive` 保存已采集的字节范围，`.rawlog` 缺少完成证据时不能认定完整。它不是面板、模型、通知或截图的输入。
+
+## 新脚本的外部日志适配从哪里开始？
+
+查 `winui3/docs/external-log-adapter-guide.md` 的识别机制、接入步骤和验证章节。先用实际脚本版本与日志入口核对本地、代理两条路径，统计原始行的形状，再为规则保留脱敏的正例、反例和展示前后对照。不要拿主控追加前缀的归档文本冒充脚本原文。是否另写计划书按[开发流程](../development/checks.mdx)查项目规则。
+
+## 日志模型能决定任务成功吗？
+
+不能。[GPU 模型](model.mdx)按需共享，用于整理面板和历史异常；过期结果不能接管当前任务。截图另看 `CanClaimCapture` 等规则及原有截图 ID；模型不能新造截图证据。真实结束看[批次结算](../execution/lifecycle.mdx)。
+
+## 任务完成通知由主控还是代理发送？
+
+主控处理实际任务事件和通道终态，代理保持静默。`ApplyChannelTick` 中的任务事件受 `NotifyOnTaskDone` 控制，通道汇总看 `NotifyOnChannelDone`。`FinalizeRunSummary` 在结果分部多于一个时才考虑 `NotifyOnAllDone`。Windows 接受通知提交不代表用户看到了横幅。
+
+验证：`RunLogFeedbackChecks` 检查排队、过滤和异常隔离；`RawLogArchiveChecks` 检查字节与缺口。通知中心持久化测试不能替代真实横幅验证。
+
+## 适配与截图的回归顺序
+
+定位文件先查推荐入口和用户覆盖，再按日志族选择适配器。不要只用带归档前缀的文本测试：实时行也要直接送入同一投影链。三月七与 BetterGI 可以探测，MaaFW 共享格式不能据此识别单个项目。未知行回退；终端回车覆盖保留最后进度段，不按每个回车拆成独立任务。
+
+截图资格在投影前基于新增字节与错误规则判断；相邻不超过 5 秒的错误属于同组。远端 `TryRequestRuleErrorCaptureLocked` 核对活动命令、序号、来源与已有 ID，终态不补拍。模型确认不能创建截图 ID。通知中心按渠道与版本等身份去重，下载进度不应反复排列正文；渲染详情不自动执行链接。

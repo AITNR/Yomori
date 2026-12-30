@@ -94,7 +94,7 @@ public sealed partial class NotificationDetailsView : UserControl
         void OnRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => Resize();
 
         Resize();
-        dialog.Opened += (_, _) => App.ViewModel.Notifications.MarkRead(item);
+        dialog.Opened += (_, _) => App.NotificationDetails.MarkRead(item);
         root.Changed += OnRootChanged;
         try
         {
@@ -160,7 +160,7 @@ public sealed partial class NotificationDetailsView : UserControl
         catch (Exception ex)
         {
             FailureLog.Write("release-notes.render-markdown", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
-            App.ViewModel.AppendLog($"[更新检查] Markdown 显示失败：{ex.Message}");
+            App.NotificationDetails.AppendLog($"[更新检查] Markdown 显示失败：{ex.Message}");
             BodyContent.Content = ReleaseNotesRenderer.PlainText(notes);
         }
     }
@@ -190,7 +190,7 @@ public sealed partial class NotificationDetailsView : UserControl
     {
         if (item?.DownloadedFile is { Length: > 0 } file)
         {
-            return MainViewModel.IsInstaller(file) ? "退出并安装" : "打开所在文件夹";
+            return App.IsInstaller(file) ? "退出并安装" : "打开所在文件夹";
         }
 
         if (item?.Update is { DownloadUrl.Length: > 0 } update)
@@ -206,7 +206,7 @@ public sealed partial class NotificationDetailsView : UserControl
     {
         if (_item is { HasProgress: false } item)
         {
-            _ = App.ViewModel.ExecuteNotificationActionAsync(item);
+            _ = App.NotificationDetails.ExecuteNotificationActionAsync(item);
             RefreshActions();
         }
     }
@@ -215,7 +215,7 @@ public sealed partial class NotificationDetailsView : UserControl
     {
         if (_item is { Update: { } update } item)
         {
-            App.ViewModel.OpenNotificationPage(item, update.PageUrl);
+            App.NotificationDetails.OpenNotificationPage(item, update.PageUrl);
         }
     }
 }

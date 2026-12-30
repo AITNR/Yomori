@@ -190,8 +190,65 @@ def _copy_tree(
 
 # ---------------------------------------------------------------- 收尾裁剪
 
+def _deps_active_target(data: dict) -> dict:
+    """返回 `runtimeTarget.name` 指向的 targets 项。
+
+    一个 deps 文件可能同时记录多个 RID。只读取当前运行时目标，避免把
+    win-arm64 或其它候选资产误当成当前包的运行依赖。缺少或不匹配
+    `runtimeTarget` 时返回空项，调用方会按缺少依赖处理。
+    """
+    runtime_target = data.get("runtimeTarget")
+    target_name = runtime_target.get("name") if isinstance(runtime_target, dict) else None
+    targets = data.get("targets")
+    if not isinstance(target_name, str) or not target_name or not isinstance(targets, dict):
+        return {}
+    target = targets.get(target_name)
+    return target if isinstance(target, dict) else {}
+
+
+def _deps_root_asset_names(
+    data: dict,
+    *,
+    library_prefix: str | None = None,
+    sections: tuple[str, ...] = ("runtime", "native", "runtimeTargets"),
+) -> set[str]:
+    """从当前 runtime target 取同目录的 runtime 资产文件名。
+
+    `resources` 里的卫星资源与其它目录中的同名 DLL 不代表宿主根目录
+    的依赖，因此只接受相对路径没有父目录的 `runtime`、`native` 和
+    `runtimeTargets` 资产。传入 `library_prefix` 时还会限定库 ID，例如
+    `Yomori.Core/`，用于检查项目程序集的真实运行记录。
+    """
+    names: set[str] = set()
+    for library_id, entry in _deps_active_target(data).items():
+        if not isinstance(library_id, str) or not isinstance(entry, dict):
+            continue
+        if library_prefix is not None and not library_id.lower().startswith(library_prefix.lower()):
+            continue
+        for section in sections:
+            assets = entry.get(section)
+            if not isinstance(assets, dict):
+                continue
+            for relative in assets:
+                if not isinstance(relative, str):
+                    continue
+                path = Path(relative)
+                if path.parent == Path("."):
+                    names.add(path.name.lower())
+    return names
+
+
+def _read_deps(app_dir: Path) -> dict:
+    """读取宿主 deps 清单，损坏时让打包流程硬失败。"""
+    deps = app_dir / "Yomori.deps.json"
+    if not deps.exists():
+        return {}
+    data = json.loads(deps.read_text(encoding="utf-8"))
+    return data if isinstance(data, dict) else {}
+
+
 def _deps_listed_names(app_dir: Path) -> set[str]:
-    """`Yomori.deps.json` 里登记过的文件名（全小写）。
+    """`Yomori.deps.json` 中所有登记过的文件名（全小写）。
 
     ⚠️ 这是裁剪的**护栏**，别去掉：宿主启动时按 deps.json 里的相对路径去找程序集，
        登记了却不在磁盘上会直接抛
@@ -206,14 +263,50 @@ def _deps_listed_names(app_dir: Path) -> set[str]:
     if not deps.exists():
         return set()
 
-    data = json.loads(deps.read_text(encoding="utf-8"))
+    data = _read_deps(app_dir)
     names: set[str] = set()
     for library in (data.get("targets") or {}).values():
-        for entry in (library or {}).values():
+        if not isinstance(library, dict):
+            continue
+        for entry in library.values():
+            if not isinstance(entry, dict):
+                continue
             for section in ("runtime", "native", "resources", "runtimeTargets"):
-                for rel in (entry.get(section) or {}):
-                    names.add(Path(rel).name.lower())
+                assets = entry.get(section)
+                if not isinstance(assets, dict):
+                    continue
+                for relative in assets:
+                    if isinstance(relative, str):
+                        names.add(Path(relative).name.lower())
     return names
+
+
+def _deps_project_runtime_names(app_dir: Path, project_name: str) -> set[str]:
+    """返回当前目标中指定项目库登记的宿主同目录程序集。"""
+    return _deps_root_asset_names(
+        _read_deps(app_dir),
+        library_prefix=f"{project_name}/",
+        sections=("runtime",),
+    )
+
+
+def _deps_project_depends_on(app_dir: Path, project_name: str, dependency_name: str) -> bool:
+    """当前 runtime target 是否记录项目对另一个项目的依赖。"""
+    data = _read_deps(app_dir)
+    prefix = f"{project_name}/".lower()
+    wanted = dependency_name.lower()
+    for library_id, entry in _deps_active_target(data).items():
+        if not isinstance(library_id, str) or not library_id.lower().startswith(prefix):
+            continue
+        dependencies = entry.get("dependencies") if isinstance(entry, dict) else None
+        if not isinstance(dependencies, dict):
+            return False
+        return any(
+            isinstance(name, str)
+            and (name.lower() == wanted or name.lower().startswith(wanted + "/"))
+            for name in dependencies
+        )
+    return False
 
 
 def _prune_unused(app_dir: Path) -> tuple[int, int]:
@@ -281,6 +374,14 @@ def _verify(
     need("Yomori.exe", "主程序")
     need("Yomori.TaskLogWorker.exe", "GPU 日志模型原生 worker")
     need("Yomori.dll", "主程序集")
+    need("Yomori.Core.dll", "派发规则和编辑结果")
+    core_path = app_dir / "Yomori.Core.dll"
+    if core_path.is_file() and core_path.stat().st_size == 0:
+        problems.append("Yomori.Core.dll（文件为空，核心程序集未实际生成）")
+    if "yomori.core.dll" not in _deps_project_runtime_names(app_dir, "Yomori.Core"):
+        problems.append("Yomori.deps.json（缺少 Yomori.Core.dll 依赖记录）")
+    if not _deps_project_depends_on(app_dir, "Yomori", "Yomori.Core"):
+        problems.append("Yomori.deps.json（Yomori 主项目未依赖 Yomori.Core）")
     need("Yomori.pri", "XAML 资源索引 —— 缺了界面打不开")
     need("Yomori.runtimeconfig.json", ".NET 运行时配置")
     need("ycn_rdp.dll", "内嵌 RDP 原生层")
