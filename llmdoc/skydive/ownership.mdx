@@ -1,0 +1,35 @@
+---
+description: AI 操控、脚本和人工输入如何共享目标占用；停止后的释放、隔离和接管条件。
+kind: architecture
+code:
+  paths:
+    - winui3/src/Yomori.App/Services/CodexObservationGuard.cs
+    - winui3/src/Yomori.App/Services/ChannelControlTarget.cs
+    - winui3/src/Yomori.App/Services/SkyPendingMarker.cs
+    - winui3/src/Yomori.App/Services/YomoriMcpServer.Input.cs
+    - winui3/src/Yomori.App/Services/YomoriMcpServer.Handoff.cs
+    - winui3/src/Yomori.Core/Domain/Skydive/ControlPolicy.cs
+    - winui3/tests/DiagnosticChecks/CodexChannelChecks.cs
+---
+
+# 停止后为什么还不能接管？
+
+停止意图不等于输入已释放。先区分只读观察、正在控制、正在释放和释放未确认。AI 操控与脚本不能同时写同一目标；共享占用记录并不共享授权。
+
+## 如何判断同一目标
+
+`ChannelControlCoordinator.Gate` 保护观察者和写入者的登记。检查 `ChannelControlTarget` 与 `CodexObservationGuard.Target` 的匹配逻辑，不能只比显示名。通道、服务实例、Windows 会话或账户别名可能指向同一目标。只读预览可让位，已经在控制的目标不能直接抢占；不要因一条通道忙就默认所有独立通道都忙。
+
+## 为什么任务交接不能只匹配通道名？
+
+`YomoriMcpServer.Handoff.cs` 调用 `BeginHandoff` 借用原派发持有者。`Register` 要求它仍在登记、未取消、允许该目标，且通道 ID、服务实例和本机会话一致。其他冲突占用、目标锁、未决释放仍能阻止交接。
+
+同通道未锁定时，脚本运行期间的人工操作有独立准入规则，不能据此外借控制权。
+
+## 如何判断已释放
+
+1. `BeginStop` 在撤销采集时保留目标占用，直到结束释放操作。对原连接发送 `release_all` 时要核对监听器与连接代次；断线后不要对新会话重放旧输入。
+2. 清理结果不明确时查 `Quarantine`。`IdleProofFor` 取的是当次隔离凭证，`VerifiedIdle` 只消费同一目标的同一凭证。旧异步查询即使返回空闲，也不能清掉后来建立的隔离。
+3. 未决输入标记与采集源清理不是同一份证据。不能手删 `SkyPendingMarker` 来恢复接管，也不能用一帧画面证明所有按键已抬起。
+
+复核 `DiagnosticChecks/CodexChannelChecks.cs` 中的竞争与过期证明，并对照[窗口取帧清理](../desktop/capture.mdx)。

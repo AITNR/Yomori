@@ -5,6 +5,7 @@ using System.IO;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Threading.Tasks;
 
 namespace Yomori.Services;
 
@@ -104,7 +105,37 @@ public static class UpdatePackageCleanup
         }
     }
 
-    private static (int Deleted, int Remaining) RunPendingCleanupLocked(string directory)
+    // 安装器可以在自身退出前拉起主控。只重试首轮遇到占用的原文件，不在等待时持有清单锁。
+    private readonly record struct RetryTarget(string Path, string InstallId);
+
+    internal static async Task<(int Deleted, int Remaining)> RunPendingCleanupAsync(
+        string directory, Func<TimeSpan, Task>? delay = null)
+    {
+        if (string.IsNullOrWhiteSpace(directory)) return (0, 0);
+        delay ??= Task.Delay;
+        Dictionary<RetryTarget, DateTime>? targets = null;
+        var deleted = 0;
+        for (var seconds = 1; ; seconds *= 2)
+        {
+            var retry = seconds <= 4 ? new Dictionary<RetryTarget, DateTime>() : null;
+            (int Deleted, int Remaining) pass;
+            lock (MarkerGate)
+            {
+                pass = RunPendingCleanupLocked(directory, targets, retry);
+            }
+            deleted += pass.Deleted;
+            if (retry is not { Count: > 0 }) return (deleted, pass.Remaining);
+            targets = retry;
+            await delay(TimeSpan.FromSeconds(seconds)).ConfigureAwait(false);
+        }
+    }
+
+    private static bool MayStillBeInUse(Exception error) => error is UnauthorizedAccessException ||
+        error is IOException && (error.HResult == unchecked((int)0x80070020) ||  // ERROR_SHARING_VIOLATION
+                                 error.HResult == unchecked((int)0x80070021));  // ERROR_LOCK_VIOLATION
+
+    private static (int Deleted, int Remaining) RunPendingCleanupLocked(string directory,
+        Dictionary<RetryTarget, DateTime>? targets = null, Dictionary<RetryTarget, DateTime>? retry = null)
     {
         var correlation = Guid.NewGuid().ToString("N");
         string folder;
@@ -119,7 +150,7 @@ public static class UpdatePackageCleanup
         catch (Exception error)
         {
             FailureLog.Write("update.cleanup-read-marker", error, correlation, level: FailureLog.Level.Warning);
-            return (0, 0);
+            return (0, targets?.Count ?? 0);
         }
         if (marker is null) return (0, 0);
         var remaining = new List<string>();
@@ -129,7 +160,10 @@ public static class UpdatePackageCleanup
 
         foreach (var path in marker.Paths)
         {
-            var id = path is not null && marker.InstallIds.TryGetValue(path, out var installId) ? installId : correlation;
+            if (string.IsNullOrWhiteSpace(path)) { rejected++; continue; }
+            var id = marker.InstallIds.GetValueOrDefault(path) ?? correlation;
+            var target = new RetryTarget(path, id);
+            DateTime? lastWrite = null;
             try
             {
                 var fullPath = ResolvePackagePath(folder, path);
@@ -139,6 +173,24 @@ public static class UpdatePackageCleanup
                     continue;
                 }
 
+                if (targets is not null && !targets.ContainsKey(target))
+                {
+                    // 等待期间新增或重新登记的包留给下次启动。
+                    remaining.Add(path);
+                    remainingIds[path] = id;
+                    continue;
+                }
+                if (targets is not null || retry is not null)
+                {
+                    lastWrite = File.GetLastWriteTimeUtc(fullPath);
+                    if (targets is not null && targets[target] != lastWrite)
+                    {
+                        // 同名文件已变更或消失。旧登记不能延续到下一次启动。
+                        FailureLog.Write("update.cleanup-target-changed", correlation: id, level: FailureLog.Level.Info);
+                        continue;
+                    }
+                }
+
                 // File.Delete succeeds if another process has already removed the package.
                 File.Delete(fullPath);
                 deleted++;
@@ -146,7 +198,16 @@ public static class UpdatePackageCleanup
             }
             catch (Exception error)
             {
-                FailureLog.Write("update.cleanup-delete-package", error, id, level: FailureLog.Level.Warning);
+                if (retry is not null && lastWrite is { } stamp && MayStillBeInUse(error))
+                {
+                    retry[target] = stamp;
+                    if (targets is null)
+                        FailureLog.Write("update.cleanup-retry-scheduled", error, id, level: FailureLog.Level.Info);
+                }
+                else
+                {
+                    FailureLog.Write("update.cleanup-delete-package", error, id, level: FailureLog.Level.Warning);
+                }
                 remaining.Add(path);
                 remainingIds[path] = id;
             }
@@ -160,7 +221,7 @@ public static class UpdatePackageCleanup
             {
                 File.Delete(markerPath);
             }
-            else
+            else if (remaining.Count != marker.Paths.Count || remaining.Exists(path => !marker.InstallIds.ContainsKey(path)))
             {
                 WriteMarker(markerPath, new MarkerFile { Paths = remaining, InstallIds = remainingIds }, correlation);
             }

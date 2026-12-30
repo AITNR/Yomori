@@ -26,7 +26,7 @@ internal sealed class LocalMcpAccess
     }
 
     internal bool AuthorizesSkydive(string? authorization, string? header, bool hasQuery) =>
-        TokenRequired && !hasQuery && Authorized(authorization, header);
+        !hasQuery && Authorized(authorization, header);
 
     internal bool Authorized(string? authorization, string? legacyToken = null)
     {

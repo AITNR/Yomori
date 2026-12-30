@@ -8,9 +8,10 @@ using Yomori.Services;
 
 namespace Yomori.ViewModels;
 
+internal sealed record ConnectedSurfaceTarget(string Host, string User, object Connection, long ConnectStartedAt);
+
 public sealed partial class MainViewModel
 {
-    internal sealed record ConnectedSurfaceTarget(string Host, string User, object Connection, long ConnectStartedAt);
 
     private readonly ConcurrentDictionary<string, ConnectedSurfaceTarget> _mstscaxTargets =
         new(StringComparer.OrdinalIgnoreCase);

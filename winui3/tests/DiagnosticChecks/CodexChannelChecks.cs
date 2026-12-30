@@ -56,10 +56,28 @@ internal static class CodexChannelChecks
             Check(!batch.Allows("b") && batch.Allows("c"));
         }
         CodexObservationGuard.Quarantine(a);
-        Check(CodexObservationGuard.NeedsIdleProof(a) && CodexObservationGuard.InControl(alias));
-        CodexObservationGuard.VerifiedIdle(c);
-        Check(CodexObservationGuard.InControl(alias));
-        CodexObservationGuard.VerifiedIdle(a);
+        var firstProof = CodexObservationGuard.IdleProofFor(a)!;
+        var delayedProof = CodexObservationGuard.IdleProofFor(a)!;
+        Check(firstProof != null && ReferenceEquals(firstProof, delayedProof) && CodexObservationGuard.InControl(alias));
+        Check(!CodexObservationGuard.VerifiedIdle(c, firstProof!) && !CodexObservationGuard.VerifiedIdle(alias, firstProof!));
+        Check(CodexObservationGuard.InControl(alias) && CodexObservationGuard.VerifiedIdle(a, firstProof!));
+        using (var retry = CodexObservationGuard.BeginMcp(a))
+        {
+            Check(!retry.Blocked);
+            CodexObservationGuard.Quarantine(a);
+        }
+        Check(!CodexObservationGuard.VerifiedIdle(a, delayedProof) && CodexObservationGuard.InControl(alias));
+        using (var denied = CodexObservationGuard.BeginMcp(alias)) Check(denied.Blocked);
+        Check(CodexObservationGuard.VerifiedIdle(a, CodexObservationGuard.IdleProofFor(a)!));
+        using (var live = CodexObservationGuard.BeginMcp(a))
+        {
+            Check(CodexObservationGuard.BeginStop(alias, () => false) == null && !live.Token.IsCancellationRequested);
+            using var hold = CodexObservationGuard.BeginStop(alias, () => true);
+            Check(hold != null && live.Token.IsCancellationRequested);
+            live.Dispose();
+            using var blocked = CodexObservationGuard.BeginMcp(a);
+            Check(blocked.Blocked && CodexObservationGuard.TryObserve(a) == null);
+        }
         Check(!CodexObservationGuard.InControl(alias));
         foreach (bool locked in new[] { true, false, true })
         {

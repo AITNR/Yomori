@@ -47,7 +47,7 @@ public static class CommandLine
     }
 
     /// <summary>判断参数栏写的是“完整命令”还是单纯参数。</summary>
-    public static bool LooksLikeFullCommand(string commandText)
+    public static bool LooksLikeFullCommand(string? commandText)
     {
         var text = (commandText ?? string.Empty).Trim();
         if (text.Length == 0)

@@ -6,7 +6,7 @@ using System.Linq;
 namespace Yomori.Models;
 
 /// <summary>
-/// 「按执行通道编排任务」的纯函数集合（计划书 <c>docs/tasks-by-channel-plan.md</c> §3）。
+/// 「按执行通道编排任务」的纯函数集合（见 <c>llmdoc/tasks/edit.mdx</c>）。
 ///
 /// 为什么单独抽一层：**任务仍然只有一份扁平表**（<c>config.tasks[]</c> + <c>channel_id</c>），
 /// "通道 → 任务"只是它的一种读法。放到不碰界面、不碰文件的静态类里，

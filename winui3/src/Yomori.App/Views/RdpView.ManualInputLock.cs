@@ -8,7 +8,7 @@ namespace Yomori.Views
         // 不复制布局锁；它只限制多画面里的缩略格。
         internal Action FollowManualInputLock(string? channelId, Action? beforeLock = null)
         {
-            var vm = App.ViewModel;
+            var vm = App.Renderer;
             void Refresh()
             {
                 var locked = vm.IsSurfaceInputLocked(channelId);

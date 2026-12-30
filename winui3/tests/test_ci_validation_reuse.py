@@ -167,6 +167,54 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             keys()
 
+    def test_recursive_adapter_glob_includes_files_directly_under_builtins(self):
+        runner = self.work / v.PROJECT
+        runner.parent.mkdir(parents=True)
+        runner.write_text(
+            '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
+            '<EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup>'
+            r'<ItemGroup><Compile Include="BuiltIns\**\*AdapterDescriptor.cs;Contracts\*.cs" />'
+            '</ItemGroup></Project>', encoding="utf8")
+        expected = {(v.PROJECT.parent / name).as_posix() for name in (
+            "BuiltIns/FlatAdapterDescriptor.cs", "BuiltIns/A/AAdapterDescriptor.cs",
+            "BuiltIns/A/B/BAdapterDescriptor.cs", "Contracts/Api.cs")}
+        unrelated = {(v.PROJECT.parent / name).as_posix() for name in (
+            "BuiltIns/A/Other.cs", "Contracts/Child/Other.cs")}
+        self.assertEqual(v.project_inputs(self.work, expected | unrelated), expected)
+
+    def test_only_reviewed_core_project_and_all_its_sources_are_inputs(self):
+        runner = self.work / v.PROJECT
+        core = self.work / v.CORE
+        runner.parent.mkdir(parents=True)
+        core.parent.mkdir(parents=True)
+        ref = "../../src/Yomori.Core/Yomori.Core.csproj"
+        project = ('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>'
+                   '<EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup>'
+                   f'<ItemGroup><ProjectReference Include="{ref}" /></ItemGroup></Project>')
+        runner.write_text(project, encoding="utf8")
+        core.write_text((ROOT / v.CORE).read_text("utf8"), encoding="utf8")
+        files = {v.CORE.as_posix(), (v.CORE.parent / "Domain/Runs/FutureRule.cs").as_posix()}
+        self.assertEqual(v.project_inputs(self.work, files), files)
+        with self.assertRaises(ValueError):
+            v.project_inputs(self.work, files | {"winui3/src/Directory.Build.targets"})
+        runner.write_text(project.replace(ref, "../../src/Other/Other.csproj"), encoding="utf8")
+        with self.assertRaises(ValueError):
+            v.project_inputs(self.work, files)
+        runner.write_text(project, encoding="utf8")
+        core.write_text('<Project Sdk="Microsoft.NET.Sdk"><Import Project="extra.targets"/></Project>', encoding="utf8")
+        with self.assertRaises(ValueError):
+            v.project_inputs(self.work, files)
+
+    def test_nuget_only_allows_core_in_addition_to_hashed_packages(self):
+        self.assertTrue(v.has_library_identity({"type": "package", "sha512": "fixture"}))
+        self.assertFalse(v.has_library_identity({"type": "package"}))
+        self.assertTrue(v.has_library_identity({"type": "project",
+                                                "msbuildProject": "../../src/Yomori.Core/Yomori.Core.csproj"}))
+        self.assertTrue(v.has_library_identity({"type": "project",
+                                                "msbuildProject": r"..\..\src\Yomori.Core\Yomori.Core.csproj"}))
+        self.assertFalse(v.has_library_identity({"type": "project", "msbuildProject": "../../src/Other/Other.csproj"}))
+        self.assertFalse(v.has_library_identity({"type": "project"}))
+
     def test_seed_record_binds_attempt(self):
         env=dict(self.env,VALIDATION_KEY=KEY,GITHUB_OUTPUT=str(self.tmp/"outputs"))
         with patch.dict(os.environ,env,clear=True),patch.object(sys,"argv",["run","record","adaptations"]):
@@ -208,6 +256,14 @@ class Tests(unittest.TestCase):
         self.assertIn("steps.probe.outputs.key != '' && steps.probe.outputs.hit != 'true'",adapt)
         self.assertIn("ci_validation_reuse.py probe adaptations",adapt)
         self.assertIn("ci_validation_reuse.py record adaptations",adapt)
+        unconditional = adapt.split("        id: resolve", 1)[0].split("\n      - ")
+        for command in ("python winui3/tests/test_extension_manifest.py",
+                        "python winui3/tests/test_modular_package.py",
+                        'python -m unittest discover -s winui3/tests -p "test_modular_*.py"'):
+            steps = [step for step in unconditional if f"        run: {command}" in step.splitlines()]
+            self.assertEqual(len(steps), 1, command)
+            self.assertNotIn("if:", steps[0])
+            self.assertNotIn("continue-on-error:", steps[0])
         self.assertIn("steps.changes.outputs.data_only",ci)
         self.assertIn("needs: [adaptations, calendar-v2]",ci)
         actions=v.re.findall(r"uses: (actions/[^@\s]+)@(\S+)",adapt)

@@ -5,7 +5,7 @@ namespace Yomori.Models;
 
 /// <summary>
 /// 任务执行页左侧「执行通道」列表的一项 —— **编排任务的组织单位**
-/// （计划书 <c>docs/tasks-by-channel-plan.md</c> §3.1）。
+/// （见 <c>llmdoc/tasks/edit.mdx</c>）。
 ///
 /// 三种来源：
 ///   · <see cref="IsLocal"/>      → 本地执行（<c>Id = ""</c>），恒为第一项，永远可用；

@@ -1,5 +1,25 @@
 # Yomori 主控端与会话代理通讯协议 v1
 
+## 远程单项交接（配套代理 3.2.31）
+
+验收预约与已冻结的交接分别判断。尚未生效的预约在断线或到期后丢弃；已受理的即时交接与停止并发时，仍须执行一次定向清理，不能仅凭存在票据跳过。每项离开监控时在发送门内撤销延迟回车，只有所有启动器已确认退出，工作进程才能独立满足交接条件。释放回执不明时，决策入口在申请写权前先按原连接、代次和原隔离记录核实空闲。
+
+`task_handoff_v1` 使用现有认证连接。`key` 绑定正在执行的命令，`x` 与 `delta` 分别是执行位置和本次 `task_started` 序号，`text` 是仅留在主控与代理之间的随机票据。`button=handoff|review|restart|skip|continue`。仅在监控等待点接受申请，`review` 只等本次直接进程退出。票据不续期，120 秒到期；任务变更、断线、总锁或所有权失效后不得转移。`accepted` 不是交接完成，等待匹配的 `handoff` 事件。
+
+交接不清除执行器的 busy。仅 `handoff_input_v1` 能以原连接、原票据和前台窗口短引用创建受限输入所有者，之后按原统一输入批次及释放协议执行。每批和每次派发重新检查授权，原代理通过输入空闲检查后才接收下一步决定。`handoff_end` 明确记录决定，重启时同一队列位置以新开始序号重新登记。交接异常不放行后续派发，不切换成整树清理或正常退出关游戏。
+
+## 任务执行证据（代理 3.2.29）
+
+`events` 增量包含 `task_started`、`task_done`、`finished`。可选 `ObservedAtMs` 为事件观察时的 Unix 毫秒；`ScriptExited`、`GameAlive` 和 `ExitCode` 分别反映登记进程退出、保护对象存活和实际退出码。按原指令、序号和执行列表中的位置关联，非零退出码不能解释为业务结论。旧代理缺失证据时保持未知。
+
+常规 `stopScriptOnly=true` 按原命令 ID 传递，不能隐式升级为正常停止。只停止持有进程对象且同一会话的登记脚本；不对同名、未证实后代或受保护目标整树清理。`finished` 不作为释放输入的依据。仅停模式保留会话；独立的显式紧急停止仍可中断该模式。
+
+## 窗口身份与普通输入证据（代理 3.2.28）
+
+- `window_v2_action` 的内部 `button=verify_foreground_v1` 只核验指定引用，返回 `current` 或 `switch`。仅后者允许进入原激活事务，派发前仍核验同一目标。成功切前台只保留同一窗口生命周期内尚未到期的引用，不复制旧控制权、帧绑定或输入栅栏。断线、停止、销毁、授权失效仍清退引用。
+- 普通输入协商 `window_input_capabilities(text=mcp-receipt-v1)`，应答精确匹配后沿用 `input_open_v1`，在 `input_batch_v1.button` 标记同一能力。只允许未创建作业的预检拒绝返回 `mcp_zero_v1:<serial>:<枚举原因>`。主控核对调用 ID、批次、写出、代次和负载，不认识的原因或不确定交付均不能证明未派发。旧版不发标记。
+- 执行报告增加 `reason` 和 `attempted`（中断项是否尝试有副作用的 API）；7 表示在已成功的调用之间中断，8 表示尚未尝试当前项时引用到期。`dispatched` 是完整成功项累计动作数，不是失败项中已执行的系统调用次数。释放由 `input_end_v1` 或同代次 `input_idle_v1` 另证，不能由停止请求推导。
+
 ## 连续只读窗口视频（代理 3.2.25）
 
 仅用于连续模式及其关闭清理，沿用 `mcp_call` / `mcp_reply` 的 ID 关联和本机 `window_pipe_v1`，不改变旧操作。以下操作均须指定 `processExe`，不接受 `windowInput`、`afterInputSequence`、诊断或输入租约。开流探测失败不自动降级。
@@ -26,9 +46,9 @@
 
 > 可选窗口激活扩展：不变更 v1 握手。每次先以 `mcp_call` 的 `window_activate_capabilities` 查询同一连接，须收到 `window_activate_v1`，再以 `window_activate` 携带 `processExe`。不携带输入租约或帧。成功 `mcp_reply.data` 仅为 `activated` 或 `already_foreground`，失败不得重放。见[调用条件及旧帧撤销](window-mcp.md#显式激活窗口)。
 
-- 适用对象：`Yomori.exe`（主控端）与 `Yomori.Agent.exe`（目标会话代理，.NET 2.x 或 Rust 3.x）
-- 状态：**v1 冻结**，批次 P0 产物
-- 上位规范：《Yomori-代理Rust重写计划书-2026-11-30.md》第三章
+- 适用对象：`Yomori.exe` 主控与 `Yomori.Agent.exe` 会话代理。当前随包交付 Rust 代理；.NET 2.x 仅作旧版兼容说明。
+- v1 是基础信封，扩展按实际连接协商。下表列常用消息，不是公开 MCP 工具清单。
+- 对照入口：[主控协议类型](../src/Yomori.App/Services/AgentProtocol.cs) · [Rust 协议类型](../agent-rs/src/proto.rs) · [预检与兼容](../../llmdoc/environment/preflight.mdx)。下方迁移记录中的版本和验证进度只对应当时阶段。
 - 样本目录：`tests/fixtures/agent/`
 
 ---
@@ -43,7 +63,7 @@
 
 1.4 认证采用挑战应答。协议中传输的是 HMAC 结果，不传输密码原文。
 
-1.5 无请求-应答语义。除握手阶段外，消息按类型分派，不等待对端回复。
+1.5 状态、日志和运行事件由代理主动推送。`command` 有 `ack`，`mcp_call` 按调用 ID 匹配 `mcp_reply`。主控未及时取得 ACK 时继续观察原命令，不据此重发。受理、实际执行和终态是不同证据。
 
 ---
 
@@ -58,8 +78,8 @@
 | 项 | 规定 |
 |---|---|
 | 绑定地址 | 仅 `127.0.0.1`。禁止 `0.0.0.0` 与 `::` |
-| 端口分配 | 每账户一个，写入 `config.json` 通道字段 `agent_port`，通道创建时分配一次，此后不重算 |
-| 端口取值 | 从 `23200` 起找空位；`23100` 已被主控端 MCP 服务占用 |
+| 端口分配 | 使用通道字段 `agent_port`。配置规整先处理默认目标，再按顺序保留合法且未重复的端口；缺失、越界或重复时尝试重新分配 |
+| 端口取值 | `23200`–`23999`，从低到高查找配置未占用的端口。实际监听另行验证。`23100` 是可选本机 MCP 的默认端口 |
 | 端口传入代理 | 写进计划任务命令行：`--agent --connect:127.0.0.1:<port>` |
 | 端口冲突 | 监听失败必须报错并指出被占用的端口，不得静默降级 |
 | 单账户并发 | 一条连接对应一个账户。同一账户同时只允许一个通道处于执行中 |
@@ -74,13 +94,13 @@
 
 3.2 JSON 采用紧凑格式（无缩进）。中文不转义，与现有 `JavaScriptEncoder.UnsafeRelaxedJsonEscaping` 行为一致。
 
-3.3 单行长度上限为 1 MB。`shot` 与 `mcp_reply` 消息单独放宽到 12 MB。超限即断开连接，不做"尽量解析"。
+3.3 主控按字节限制单行：一般为 1 MiB，`shot` 与 `mcp_reply` 为 12 MiB。不能把大帧限额用于普通命令或日志。
 
 3.4 接收方按换行分帧。允许粘包（一次读取含多行）与拆包（一条消息分多次到达）；只处理以换行结尾的完整行，残余字节缓存到下一次读取。
 
-3.5 所有消息必须携带 `type` 字段。`id` 字段在握手阶段（`challenge` / `auth` / `hello` / `hello_ok` / `hello_reject`）为空串，其余阶段为指令 ID。
+3.5 所有消息带 `type`。握手阶段 `id` 为空串；任务消息使用命令 ID，`mcp_call` 与 `mcp_reply` 使用调用 ID。心跳和连接控制消息不代表任务。
 
-3.6 字段顺序固定：`type`、`id` 必须位于行首且按此顺序，其余字段按第 5 章表格顺序排列。顺序是逐字节比对的组成部分，实现方不得依赖序列化框架的默认属性顺序。C# 侧使用显式有序字典输出，因为 `System.Text.Json` 序列化继承类型时会把派生类字段排在基类字段之前。
+3.6 基础信封从 `type`、`id` 开始。下表用于查字段含义，序列化顺序与可选字段省略条件按对应方向核对 `AgentProtocol.cs` 的显式写入、Rust `proto.rs` 的序列化声明及黄金样本，不按表格自行重排。
 
 ---
 
@@ -140,28 +160,31 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 |---|---|---|
 | `challenge` | 主控 → 代理 | `type`、`id`、`nonce` |
 | `auth` | 代理 → 主控 | `type`、`id`、`mac`、`agentNonce` |
-| `hello` | 代理 → 主控 | `type`、`id`、`agentVersion`、`impl`（`rust` / `dotnet`）、`user`、`sessionId`、`integrity`（`high` / `medium`）、`pid`、`lastCommandId`、`lastPhase` |
+| `hello` | 代理 → 主控 | `type`、`id`、`agentVersion`、`impl`、`user`、`sessionId`、`integrity`、`pid`、`lastCommandId`、`lastPhase`；按版本另有 `activeCommandId`、`supportsPause`、`conditionalQueueTerminal`、`rawLogV1` |
 | `hello_ok` | 主控 → 代理 | `type`、`id`、`serverVersion`、`heartbeatSeconds` |
 | `hello_reject` | 主控 → 代理 | `type`、`id`、`reason` |
 
-`lastCommandId` / `lastPhase` 为空串表示没有历史指令。非空时用于检测用户重复下发同一批次。
+`lastCommandId` / `lastPhase` 描述代理记住的最近终态；当前活动命令另看 `activeCommandId`。握手字段不是持久去重凭据，代理能力也不代表主控公开同名工具。
 
 ### 5.2 指令与执行
 
 | 消息 | 方向 | 字段 |
 |---|---|---|
-| `command` | 主控 → 代理 | `type`、`id`、`createdAt`、`controllerUser`、`tasks[]`、`shutdownAfterDone`、`shutdownDelaySeconds`、`enableTimeoutScreenshot`、`enableLogErrorScreenshot`（可选）、`enableModelLogErrorScreenshot`（可选）、`preWaitDoneForOrder`、`notifyOnTaskDone`、`notifyOnAllDone` |
+| `command` | 主控 → 代理 | `type`、`id`、`createdAt`、`controllerUser`、`tasks[]`、`shutdownAfterDone`、`shutdownDelaySeconds`、`enableTimeoutScreenshot`、`preWaitDoneForOrder`、`notifyOnTaskDone`、`notifyOnAllDone`；可选 `rawLogV1`、`enableLogErrorScreenshot`、`enableModelLogErrorScreenshot`、`includeStatsRuns`、`stallGuards` |
 | `ack` | 代理 → 主控 | `type`、`id`、`ok` |
-| `stop` | 主控 → 代理 | `type`、`id`、`emergency` |
-| `status` | 代理 → 主控 | `type`、`id`、`agentUser`、`agentVersion`、`phase`、`statusText`、`currentTask`、`progress`、`total`、`elapsedSeconds`、`updatedAt`、`machine`、`events[]`、`liveLogProtocol`、`liveLogError`、`candidateProcesses[]` |
+| `stop` | 主控 → 代理 | `type`、`id`、`emergency`、可选 `stopScriptOnly` |
+| `set_paused` | 主控 → 代理 | `type`、`id`、`paused`，先核对 `supportsPause` |
+| `status` | 代理 → 主控 | `type`、`id`、`agentUser`、`agentVersion`、`phase`、`statusText`、`currentTask`、`progress`、`total`、`elapsedSeconds`、`updatedAt`、`machine`、`events[]`、`liveLogProtocol`、`liveLogError`、`candidateProcesses[]`、可选 `terminalOutcome` |
 | `log` | 代理 → 主控 | `type`、`id`、`seq`、`time`、`taskName`、`message`、`level`、`isAbnormal`、`compact`、`kind`、`captureTail` 和 `rawCaptureId`（可选） |
 | `capture_log_error` | 主控 → 代理 | `type`、`id`、`taskName`、`captureId`、`tailToken` |
-| `stats` | 代理 → 主控 | `type`、`id`、`records[]` |
-| `shot` | 代理 → 主控 | `type`、`id`、`taskName`、`stage`（`before_kill` / `after_kill`）、`mime`（`image/png`）、`width`、`height`、`data`（base64） |
+| `stats` | 代理 → 主控 | `type`、`id`、`records[]`，按命令和实际记录可附 `runs[]` |
+| `shot` | 代理 → 主控 | `type`、`id`、`taskName`、`stage`（`before_kill` / `after_kill` / `log_error`）、可选 `captureId`、`mime`（`image/png`）、`width`、`height`、`data`（base64） |
 | `ping` / `pong` | 双向 | `type`、`id`、`t` |
 | `bye` | 双向 | `type`、`id`、`reason` |
 | `mcp_call` | 主控 → 代理 | `type`、`id`、`op`、`x`、`y`、`endX`、`endY`、`width`、`height`、`maxWidth`、`delta`、`scancode`、`extended`、`holdMs`、`button`、`key`、`text`（Rust 3.1.0+） |
 | `mcp_reply` | 代理 → 主控 | `type`、`id`、`ok`、`error`、`width`、`height`、`sourceWidth`、`sourceHeight`、`frameSeq`、`capturedAtMs`、`data` |
+
+按操作及能力，`mcp_call` 还可带 `processExe`、`windowInput`、`afterInputSequence`、`diagnostics`、`frameTiming`、`excludeCursor`，`mcp_reply` 可附 `windowBinding`、`frameTimingUs`。这些是主控和代理间的字段，不能直接作为外部工具参数。
 
 **独立窗口只读。** `gpu_window_info` 必须带 `processExe`，`key` 是显式硬件 LUID 的规范有符号十进制字符串，成功返回 `data`（同一 LUID）、原生客户区尺寸和独立绑定。`gpu_window_read` 的 `key` 改为该绑定，`text` 为目标写槽，尺寸与进程名必须匹配。不依赖显示器生产者，不接受租约，不生成 `gpu_confirm` 所需的待确认帧。旧代理拒绝时终止，不改发其他操作。采样启用时该读取与 `gpu_read` 同属只读窗口身份统计。
 
@@ -177,15 +200,15 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 
 ### 5.3 嵌套结构
 
-`command.tasks[]` 元素为现有 `TaskConfig` 模型，共 40 个键，全部为 snake_case。完整键名见 `tests/fixtures/agent/command-minimal.ndjson`。任务类型由 `task_kind` 决定（`script` / `wait` / `finish`）。
+`command.tasks[]` 按 `TaskConfig` 的序列化名称和 Rust 任务读取逻辑核对。`task_kind` 区分 `script` / `wait` / `finish`。`tests/fixtures/agent/command-minimal.ndjson` 是兼容样本，不是完整字段清单；可选字段不能按固定键数判定。
 
-`enableLogErrorScreenshot` 授权代理按原始日志错误触发截图，命中的日志可附带 `rawCaptureId`。Rust 代理 3.2.8 起支持 `enableModelLogErrorScreenshot`。这个字段设为 `true` 时，只有主控可以请求报错截图，代理在本轮新增且关联活动任务进程的日志上附带 `captureTail`，包括原始级别为错误的行。主控分析确认任务错误后，以原指令 ID、任务名和 `tailToken` 请求截图。代理核对任务仍在执行，沿用截图限频，并以 `shot` 帧回传 `stage: "log_error"` 和对应 `captureId`。缺少 `enableModelLogErrorScreenshot` 的指令按原协议处理。
+`enableLogErrorScreenshot` 授权代理只按原始日志错误规则截图，命中的日志可附带 `rawCaptureId`。`enableModelLogErrorScreenshot` 仅为兼容既有协议字段保留，不再授权模型触发或决定截图。新版 Rust 代理将这两个字段任一为 `true` 视为原始规则截图授权：仅在本轮新增、关联活动任务进程且命中原始规则的日志上生成 `rawCaptureId`，沿用截图限频并直接抓图；`captureTail` 固定为 `0`。为兼容仍发送 `captureTail` 的旧代理，主控收到 `log` 后也只在原始消息命中规则时发送 `capture_log_error`，代理核对任务仍在执行后以 `shot` 帧回传 `stage: "log_error"` 和对应 `captureId`。主控遇到不支持模型截图协议（Rust 3.2.8 之前或非会话代理）的通道时，回退为下发 `enableLogErrorScreenshot` 的原始规则截图；低于 3.2.1 的代理不启用日志报错截图。模型只用于日志摘要、异常点和详情展示，不参与截图授权、请求或判定，也不改变任务状态或通知。
 
-`status.events[]` 元素字段：`seq`、`kind`、`time`、`taskName`、`message`、`index`、`total`、`elapsedSeconds`、`isAbnormal`。`kind` 取值包含 `task_started`、`task_done`、`finished`、`ext_log`。
+`status.events[]` 使用 PascalCase：`Seq`、`Kind`、`Time`、`TaskName`、`Message`、`Index`、`Total`、`ElapsedSeconds`、`IsAbnormal`。常见 `Kind` 有 `task_started`、`task_done`、`finished`。可选 `ScriptExited`、`GameAlive`、`ExitCode`、`ObservedAtMs` 缺失时不得推断退出成功。
 
 `stats.records[]` 元素字段：`Name`、`Count`、`TotalSeconds`、`AverageSeconds`、`AverageText`、`LastSeconds`、`LastText`、`LastTime`。`Name` 为脚本名（空任务名由发送方兜底为 `未命名`）；P5 之前没有这一栏，整批记录压进数组后脚本名会丢，主控落盘只能并成一条。`LastTime` 的口径是 `yyyy-MM-dd HH:mm:ss`（本地时间），不是 ISO 8601。
 
-`stats` 一轮只发一次（跑完一次性发全量），`shot` 每张图一帧（超时前后各一张）。
+`stats` 在本轮收尾时汇总发送。`shot` 每张图一帧，超时前后截图与日志错误截图分别判断，不保证一定收到两张图。
 
 ### 5.4 键名风格
 
@@ -203,8 +226,8 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 2. `agentVersion` 为空串表示版本未知，不得当作正常版本。
 3. `events[]` 上限 500 条，超出由发送方丢弃最旧。
 4. 迟到的消息按 `id` 丢弃，不按到达顺序推断。
-5. 连接中断不中断代理侧任务。重连后代理立即补发当前 `status`，不补发历史 `log`。
-6. **心跳由代理发起**：空闲时也必须按 `hello_ok.heartbeatSeconds` 发 `ping`（主控回 `pong`）。两侧都按"收到消息"刷新在线时间，所以代理一旦静默，主控 20 秒后就会判掉线 —— 用户看到的是「代理明明开着，开跑却说未连接」。主控不需要主动发 `ping`。
+5. 连接中断不等于脚本终止。重连后仅在已有缓存时补发最近 `status`，不补发历史 `log`。输入清理、交接及未决状态另按对应扩展处理。
+6. **心跳由代理发起**：按 `hello_ok.heartbeatSeconds` 发 `ping`，主控回 `pong`。主控按最近收到消息的时间判断连接是否新鲜，不以任务事件更新频率判断。
 
 ---
 
@@ -220,12 +243,11 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 |---|---|
 | 建连后握手时限 | 5 秒总时长 |
 | 认证失败冷却 | 3 次 / 30 秒 |
-| `ping` 间隔 | 10 秒，**代理发、主控回 `pong`**：周期取 `hello_ok.heartbeatSeconds`，缺省 10 秒、下限 3 秒 |
+| `ping` 间隔 | 主控下发 10 秒；Rust 对正值限制为 3–60 秒，非正值按 10 秒处理 |
 | 判失联 | 20 秒无任何消息 |
-| 代理重连退避 | 3 秒起，退避到 10 秒；仅前 5 次写日志 |
+| 代理重连退避 | 3 秒起，逐次翻倍，最多 10 秒。正常会话结束时重置退避；失败走代理诊断日志 |
 | 任务脉搏事件 | 60 秒 |
-| 启动后等桌面 | 5 秒 |
-| 收尾释放画面延迟 | 1.5 秒 |
+| 主控初次等待命令 ACK | 支持时观察 1500 毫秒，约每 100 毫秒复查；不是执行超时 |
 
 ---
 
@@ -235,9 +257,9 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 
 7.2 主控状态：`监听 → accept → challenge → 验 auth → 等 hello → 会话建立 ⇄ 收发 → 断开 → 标离线`。
 
-7.3 主控端同一账户只保留一条会话。新连接替换旧连接，旧连接收到 `bye`，理由为"被新连接替换"。
+7.3 每个 `AgentSessionServer` 在对应端口只保留一个当前连接。新连接接管后异步关闭旧连接并尝试发送 `bye`。这与同一目标能否并行执行是两项检查。
 
-7.4 代理只记录最近一次接受的指令 ID 及其终态，不建立历史表。主控端不自动重发 `command`；用户再次下发相同 ID 且终态已存在时，应提示确认。
+7.4 Rust 代理在进程内记录最近结束的命令和阶段，不提供跨进程的历史去重表。主控不自动重发 `command`。结果未知时查原批次、命令和运行实例，不能假设重复提交必然被拒绝。
 
 7.5 离线投递不在协议内。代理未连接时主控阻止开跑并提示原因。
 
@@ -257,9 +279,9 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 
 ---
 
-## 9 未实现项清单（Rust 3.0.0）
+## 9 Rust 3.0.0 迁移兼容记录（历史）
 
-本清单在每批验收时与差分测试结果一并确认，P7 结项时共 16 条（其中 12 条已关闭）。每一条**未实现**或**有意差异化**的行为都必须在此登记，并说明用户可见差异；缺少登记的差异化行为视为协议破裂。「Rust 现状」列写「**已实现**」的行表示该条已关闭，保留在表里是为了留下"当初为什么这么定"的记录。
+下表的“现状”和计划仅对应迁移阶段，不是当前能力表。例如当前同一通道顺序执行，并发组字段只为兼容旧配置保留。登录自启按第 11 节区分部署入口。
 
 | # | 行为 | C# 现状 | Rust 现状 | 用户可见差异 | 计划 |
 |---|---|---|---|---|---|
@@ -281,7 +303,7 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 | 16 | 登录自启的落地方式 | 公共启动目录 `.lnk`（**不提权**） | 计划任务 `YomoriAgent_<账户>`，`HighestAvailable` + `InteractiveToken`（**提权**） | 通道内脚本、子进程、游戏客户端一律继承管理员令牌；部分游戏对管理员运行有异常行为（存档目录、反作弊、拖放） | 已随 P6 落地（用户已确认"全部用管理员权限"）；部署时会核对账户是否在 Administrators 组，不满足则退回 `.lnk` 并在结果里**明说降级**，不静默 |
 
 > 第 16 条是**有意差异**，不是缺口：它的目的就是让代理拿到高完整性，从而既起得来
-> requireAdministrator 的目标程序、也不会被 UIPI 静默丢弃输入。影响面已在提权计划书 §1.3 列明。
+> requireAdministrator 的目标程序。提权还会影响子进程、拖放和凭据上下文，不能保证输入生效。部署与实际登录需分别[核验目标及权限](../../llmdoc/environment/preflight.mdx)。
 > 三条降级路径（没分配端口 / 账户非管理员 / `schtasks` 注册失败或被策略拦）**都必须**在
 > 部署结果里说出口 —— 静默降级会变成"部署看起来成功、目标程序照样弹 UAC"这种最难查的形态。
 
@@ -307,12 +329,14 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 
 ### 10.2 生成与验证
 
+以下路径相对 `winui3/`。生成样本涉及编译和写入，只在 GitHub Actions 的隔离环境执行；仅校验已有样本可单独运行 Python 命令。
+
 ```
 dotnet run --project tools/agent-fixtures/AgentFixtures.csproj -- tests/fixtures/agent
 python tools/agent-fixtures/verify_fixtures.py tests/fixtures/agent
 ```
 
-`payload` 由现有 C# 模型直接序列化产出。信封在 P0 阶段按本文件手写；P0.5 完成后应抓取真实连接消息流替换手写信封，作为 Rust 实现的唯一基准。
+生成器以 C# 模型序列化常规载荷，信封和旧配置样本保留指定形状。先核对固定样本，再对照两端当前实现和 `agent-rs/tests/golden.rs`。样本通过不证明所有扩展可用，不把真实会话数据写入夹具。
 
 接近 12 MB 上限的截图样本由 `tools/agent-fixtures/gen_large_shot.py` 生成到临时目录，不入库。
 
@@ -359,39 +383,15 @@ YomoriAgent_<账户名>_<通道 id>
 
 三条配套纪律：
 
-1. **部署一次 = 配置里每条启用通道各注册一条**（`DeployAgent` / `EnableAgentAutoStart` /
-   安装期 `AutoDeployForInstall` 三个入口共用 `RegisterAutoStartForAllChannels`）。
-   以前只给"当前选中的通道"注册，切到另一条通道后它永远没有自启。
-2. **迁移**：注册完成后删掉不带通道后缀的旧任务（`YomoriAgent_<账户名>`）。它带着旧端口，
-   留着会在每次登录时再拉起一个代理抢同一路通道 —— `IgnoreNew` 只挡同名任务，挡不住另一条。
-   配置里已经删掉的通道，其任务按前缀枚举后逐个删除。
-3. **判据**：`IsAgentAutoStartReady()` 逐条 `schtasks /query /tn` 核对（5 秒缓存）。
-   不能用「本机有没有任何 `YomoriAgent_` 任务」—— 那在"只注册了一条通道"的旧部署上
-   会给出假阳性，切到另一条通道就报「未开启登录自启」。
+1. **注册范围**：`RegisterAutoStartForAllChannels` 按入口选出的目标注册。安装时只选择符合条件的本机目标，没有目标就不创建任务。注册后可尝试立即拉起已登录会话的代理；未登录账户等待下次登录。
+2. **兼容入口**：旧式手动部署或补自启在一条任务也没建成时可能走 `.lnk` 兼容分支。不能由此推断安装器、定向修复或 MCP 会自动降级；快捷方式不能证明已提权。
+3. **就绪检查**：`IsAgentAutoStartReady()` 的摘要判断有 5 秒缓存。连接和派发前还要复核目标账户、端口、实际载荷、任务 XML、登录触发器及在线连接。读取失败保留未知，不能当作未注册。
 
-### 11.3 实时日志：代理侧真的去读了吗（2026-12-01，P8.8）
+### 11.3 实时日志与代理采集
 
-`logtail.rs` 在 P3 就移植完了（文件发现 / 增量读 / 编码探测 / 降噪闸门 / 单元测试），
-`TaskSpec` 的 `external_log_*` 字段也一直解析着 —— 但**运行期从来没人调用它**，
-代理一行 `log` 帧都不发。主控面板的「实时日志」于是永远是空的，而任务其实在跑。
-这类"写了但没接上"的缺口，源码形状断言会全绿，只有端到端跑一次才看得见
-（P8 把默认实现切成 Rust 之后才在真机上暴露）。
+`runner.rs` 按任务配置建立 `logtail.rs` 跟踪器，用 `tail_token` 区分来源。`run()` 启动本轮日志线程，约每 250 毫秒检查一次，结束时通知线程做最后一次展示日志处理并等待退出。该节拍不代表每行都能在 250 毫秒内显示。
 
-现在的接法（`runner.rs`）：
-
-- **一条任务一个抽水器**：日志路径 / 通配符 / 编码 / 关键字都是任务级的，并发组里
-  同时有好几个，所以用令牌（`tail_token`）精确摘除，不按任务名删。
-- **抽水线程与本轮同生命周期**：`run()` 里起、`run_inner()` 返回后置位并 join，
-  收尾再抽一次（最后几行往往就是"为什么结束"的答案）。
-  节拍 250 ms，与 C# 代理的 `_liveLogTimer` 一致。
-- **只发原始行**：`message` 必须是代理读到的原文（含 `[INFO]` 这类前缀），
-  级别前缀 / 关键字命中 / 逐脚本适配器统一由主控的 `AgentLogProjector` 做 ——
-  代理里再加工一遍，两边口径必然分叉。
-- **降噪闸门与 C# 同源**：TRACE / DEBUG 默认不发（`YOMORI_EXTERNAL_LOG_VERBOSE=1` 打开），
-  与 `ExternalLogFilter.ShouldArchive` 一致。
-- **陷阱**：新加一条跑脚本的冒烟用例时，别把它插在按秒计时的用例中间 ——
-  任务的监控静默期是 15 秒，会把后面的"进入 running / 终态"断言全推歪。
-  放在整组最后，并等它回到 `done` 再结束。
+代理发出 `log` 帧，主控通过 `AgentSessionGateway`、`AgentLogProjector` 处理适配和展示。TRACE / DEBUG 默认过滤。文本投影与 `rawLogV1` 字节采集各有生命周期，展示行的收尾读取不适用于原始字节。参见[实时日志](live-script-logs.md)与[适配指南](external-log-adapter-guide.md)。
 
 ### 11.4 GUI 操作录制 / 回放（`tools/GuiRecord.ps1` / `tools/GuiReplay.ps1`）
 
@@ -470,17 +470,51 @@ YomoriAgent_<账户名>_<通道 id>
 在当前已认证 TCP 会话代次中先以 `mcp_call.op=task_stall_capabilities` 探测精确值 `task_stall_v1`。未知版本不发送新字段/新帧。主控仅在同一代次的 command 附带 `"stallGuards":[{"index":2,"seconds":180}]`，序号是已启用及排序后的队列，从 1 起，不按名称定位。主控设置不进入普通任务 JSON。
 
 `task_stall_target` 查询指令 ID 和序号对应的当前尝试及状态；`task_stall_confirm` 带回相同尝试，返回有效期三秒的单次票据。确认后重新检查预览帧、连接、用户、任务、暂停及代次。传输只接受当前任务的证据，不提供 PID/进程名或通用停止入口：
-```json
+以下为两条独立消息的结构示例。`command` 和 `opaque` 仅作占位，命令、尝试标识及票据必须取自同一执行实例。
+
+```jsonl
 {"type":"task_stall_fail","id":"command","requestId":"0123456789abcdef0123456789abcdef","index":2,"attemptId":"opaque","ticket":"opaque","observedMs":180000,"stableTiles":13}
 {"type":"task_stall_reply","id":"command","requestId":"0123456789abcdef0123456789abcdef","index":2,"attemptId":"opaque","result":"pending"}
 ```
 `pending` 不是退出确认；代理执行线程在自然完成/停止等检查之后独立核验并裁决。写出后回执丢失仅查询、不盲重发；最终结果只取该序号的 `task_done`。只提醒的旧主控/旧代理继续使用原有协议。
 
+
+## 原始外部日志归档扩展 rawLogV1（独立于展示 log）
+
+该功能只适用于已启用外部实时日志且已配置日志路径的任务。现有 `log` 帧、状态、通知、截图及模型分析链路原样保留。原字节帧只能进入本机 external_logs 原始归档队列，禁止进入展示投影、错误识别、模型输入、MCP 或远程排障上传。原始文件保留条件与外部日志目录相同；它可能包含脚本写入的敏感信息。
+
+握手 hello 可选布尔字段 `rawLogV1`。新主控只在对端已认证、声明支持并为启用外部日志的命令写入 `command.rawLogV1=true` 后接收此扩展。旧主控不发该字段，所以新代理不发送扩展帧。新主控遇到旧代理在原字节归档写入 `unavailable_old_agent`，决不把既有展示行补作原文。重连不会续接原字节归档：旧命令的发送端被固定在原连接 epoch，主控按真实连接代次和命令归档，断线默认不完整。
+
+`raw_log_v1` 独立 NDJSON 帧：
+
+| 字段 | 含义 |
+|---|---|
+| id | 原 command.id |
+| tail / seq | 本命令中的采集令牌、每 tail 从 1 开始连续递增；缺帧、重复、乱序不可标完整 |
+| kind | tail_begin、file_begin、data、file_end、tail_end；另有 command_end（tail/seq/file/offset 均为 0） |
+| file | 捕获内独立数字文件代号，轮转/截断后新代号，不取远端路径作为本机文件名 |
+| offset | 原文件绝对字节偏移；file_begin 是 baseline，data 按字节推进，file_end 为最终偏移 |
+| name | file_begin 的文件名提示（最多 256 UTF-16 码元）；仅供识别，不作路径 |
+| data | data 帧标准 Base64，解码后至多 16KiB；其余帧为空 |
+| complete | file_end / tail_end 对所属观察范围的完成声明；command_end 上为本命令未观测到原始发送失败；其他帧 false |
+
+采集原字节保持 BOM、NUL、CR、CRLF、非 UTF-8、长行等原样，不通过逐行解码及筛选。follow-tail 只保存启动 baseline 之后的字节；没有配置跟尾时才自零读取现有匹配文件。文件句柄身份用 Windows volume+file-index 去重；轮转时保留旧句柄进行有界排空，已观察的缺失、短读、截断、重写和超限皆不能标作完整；未观察到的瞬时创建删除、采集启动前字节以及文件系统无法提供的历史不是可证范围。每次读取至多 64KiB、最多 32 打开文件/500 代、16MiB 原始字节/采集。停止后的原字节捕获不再读取。代理同一连接最多 64 个尚未写出的原始帧，主控每次归档有界队列最多 64 帧；达到限额停止扩展采集或标不完整，绝不等待原字节归档而改变任务成败。
+
+归档格式 `external_logs/<channel>/raw-v1-<guid>.rawlog`，每行 JSON，版本头、原始数据块、独立 per-tail 收尾、可选 command 末尾。接收端重新检查序号、绝对偏移、合法 Base64 和限额。仅归档头/无完整尾标、`archive_partial`、非 capture_ended 结尾或任一 tail 未完成均非完整；`allObservedRangesComplete` 仅证明当前实际观察范围的首尾与连续性，不声明所有计划任务均启动。归档没有模型读取路由。与外部日志设置共用本机目录的访问权限和占用/清理入口，原字节保留份数与每日展示日志分组计数；32MiB/归档、512MiB/根（为活动归档预留）和 2048 份上限；活动文件原句柄独占写入，清理不得移走活动文件。
+
+
+### 生命周期补充
+
+原字节读源、观察范围封存以及归档落盘均由独立的有界采集/归档 worker 执行。Rust 和本机路径分别限制同时最多 8 个采集 worker；启动只转交既有展示读取器已建立的文件位置、创建时间及锚点，不把迟到的文件末尾当作原 baseline。不能证明该 baseline 时标记不完整。任务停止仅同步置停止标志并发消息，不等待原字节 I/O 或磁盘写入。原字节 worker 不在 stop 后做迟到的 64 轮排空：下一任务可能已写入同一文件，不能把迟到字节归旧任务。因为真实任务路径没有可证明的停止水位，只封存停止前已完成的读取，跨停止完成的读取不提交 offset；正常停止的 tail 标记为部分观察范围，不宣称完整任务全窗口。终态、显式结束分析或本机取消之后给原 pump 5 秒接收尾标宽限；原 pump 已正常收尾则不变；宽限耗尽按不完整关闭，不查询新会话或新的命令。真实命令发送失败及拒收 ACK 关闭相应 pump。存储/序号/限额失败立即退役 pump 并释放其文件配额。
+
+原归档保留文件名 `raw-v1-<32位十六进制GUID>.rawlog` 在本机与代理的原显示及原字节文件发现中均专门排除；直接指向该保留名（含文件链接指向它）的配置不作为脚本日志源，不能造成自馈或将 Base64 存档送入既有模型投影。普通文件名的日志不因该扩展被排除。单次系统文件 I/O 可能因故障设备或网络路径阻塞而无法立即取消，但与真实任务关键路径隔离；worker 上限和独立接收退役限制其资源影响。旧显示读取路径的既有磁盘延迟不在此次原字节改动的保证范围内。
+
 ## 自动化输入 `unified_input_v1`
 
 新主控仅在 `window_input_capabilities` 原样回显 `unified_input_v1` 后使用新执行器。直连 MCP 和 Skydive 普通目标共享 `winui3/shared/input_commands.rs` 的规范化动作以及副会话内的计划与派发。公开 MCP 参数见 [window-mcp.md](window-mcp.md)，不向调用方暴露控制令牌。
 
-- `input_open_v1` 以主控随机生成的控制者标识 `key`、来源和范围 `button`（window/desktop；监督输入为 sky-r2/sky-desktop-r2，兼容旧主控的 r1 与无后缀范围）、短期窗口引用或私有 GPU 来源 `text` 绑定当前代理。直接桌面请求没有窗口引用，执行前仍须核实单屏和合格前台。`input_pulse_v1` 每秒续期，5 秒无有效续期、断线、目标失效、超过保持时限或收到 `input_end_v1` 都释放自有输入。停止和续期不进入普通取帧队列。旧控制者不能结束新控制会话。结束回执丢失时只允许 `input_idle_v1` 在原连接复核无持有状态；不重放动作。F9 鼠标尚未松开时不接受自动化申请。
+- `input_open_v1` 以主控随机生成的控制者标识 `key`、来源和范围 `button`、短期窗口引用或私有 GPU 来源 `text` 绑定当前代理。普通 MCP 的 `desktop` 不传窗口引用。仅由 `move`、`click`、`drag`、`scroll` 和 `wait` 组成的组走 `desktop_pointer_batch`，核实单屏桌面和坐标，不要求应用客户区。其他桌面组仍核验前台目标。此规则不扩大 Skydive 授权。
+- `input_pulse_v1` 每秒续期，5 秒无有效续期、断线、目标失效、超过保持时限或收到 `input_end_v1` 都释放自有输入。停止和续期不进入普通取帧队列。旧控制者不能结束新控制会话。结束回执丢失时只允许 `input_idle_v1` 在原连接复核无持有状态；不重放动作。F9 鼠标尚未松开时不接受自动化申请。
 - `input_batch_v1` 的 `delta` 为从 1 开始的组序号，`text` 为有序命令数组。Skydive 另带已发布的 `button` 窗口绑定、视频宽高、原图宽高 `endX/endY`、模式及剩余预算。按组预检后在独立工作线程投递；同一时刻只接受一组。只有已授权的 Skydive 控制者可跨组持键，最长 6 秒，MCP 要求组内配平。`release` 只作用于本控制者，按反序清理。按住超时不靠下一次模型消息触发。
 - 回执含 `serial/statuses/dispatched/held/ticks/first_us/elapsed_us`。`ticks` 单位为 QPC 100ns，后续视频必须是同源、严格更晚的帧；持键期间不冒充最终释放。本人顶栏交互不累计限制操作次数或任务时长，`y` 传当前提交成本；单批执行和持键仍有失联保护。外部委派保留原有预算。专用挑战窗仍为原五步，保持独立测试边界。普通 MCP 指令结果不等于目标应用已采纳。
 
@@ -552,11 +586,19 @@ YomoriAgent_<账户名>_<通道 id>
 
 普通命令不需要 `label` 画面码；配套测试窗保留独立挑战。按 `command_id` 匹配结果，等待和 inspect 不产生键鼠，`confirm` 是协议节奏回执而非替用户确认操作。窗口前台、租约、边界、动作时效和释放验证保留；投递不代表应用采纳。开始即共享，单轮收尾不停止本机实时传输；未收到有效文字或已授权语音证据时不派发控制。暂停停传，恢复保持静音，不自动重发。
 
+### 独立桌面拉帧与显存诊断（Rust 3.2.27）
+
+同一已连接的本机 `direct_gpu` 副会话内，`gpu_desktop_snapshot_info` 仅探测硬件 LUID 和尺寸；窗口使用原 `gpu_v2_info` 绑定。默认通道流以 `gpu_desktop_stream_info_v1` 协商，探测无帧、无窗口绑定。`gpu_desktop_stream_read_v1` 传 `text=私有槽名`、`key=规范十进制 LUID`、原宽高和 `excludeCursor`。只在读取时启用 WGC，同显示器、显卡和光标策略共用源。仅候选等待超时且未写槽可尝试独立新采样。`gpu_desktop_stream_close_v1` 只传槽名，按槽幂等移除；最后一个槽关闭、空闲 3 秒、换代或断线释放采集源。无输入租约或确认权限，不改变 MCP 客户端协议。
+
+按通道与纹理 `generation` 对齐 `gpu_cadence`（回调、空池、取出、丢旧、双槽忙、发布、补绘、休眠拍数）和 `ui_cadence`（请求/生效上限、无就绪、两槽待归还、提交）。`gpu_us` 为 GPU 复制提交至完成检查结束，`gap_us` 为发布间隔，`tick_us`、`submit_us`、`return_us` 分别为 UI 拍间隔、提交间隔、单槽提交至 UI 观察到可归还并归还的耗时，均按 `数量/P50/P95/最大值/超过250ms次数/超过500ms次数/超过1000ms次数` 汇总，时间值为微秒。静止无新帧、补绘、显示器扫描和 RTC 接收不可混算。
+
 ### Skydive 取帧空闲与静态复采 `sky-sample-v1`
 
 普通监督目标在原连接用 `window_input_capabilities` 查询 `sky-sample-v1`，必须原样返回，旧代理需更新并重连。`gpu_v2_png` 的 `button=sky-frame-v1` 读取原来源，`sky-reopen-v1` 只在已收到空闲且无输入未决时重建该来源的 WGC 对象。常驻源帧确认时 `button` 为空。`sky_idle_v1` 携带 `button=sky-frame-v1` 只复核目标、前台与连接，不销毁采集源，不发放输入许可。专用测试窗和其他 MCP 客户端不使用此分支。`x=1` 为预检，`x=2` 为已建立控制会话的实时读取，后者持续核对控制会话来源。`sky_close_v1` 在同一串行工作线程按来源令牌回收该源，不清除其他订阅。
 
 普通实时段允许 `gpu_v2_png` 使用 `button=sky-sample-v1,x=2`，`y=0` 常规、`y=1` 首帧或交互加速。先读常驻源，未写槽才可从同目标临时 WGC 源取得真帧。只有临时帧返回 `data=sky_sample_v1:<frameSeq>`；主控核对请求与字段后以纯数字 `key`、原槽 `text`、`button=sky-sample-v1` 确认。代理核对所有权、临时源、适配器、前台代次，确认后释放临时源。临时帧不能结算动作。两路均空闲时，发现过旧候选返回 `sky_frame_stale_v1`，按无写入空闲处理，不能作为真帧。
+
+3.2.27 起，活跃期同代次已稳定的 `x=2,y=1,button=sky-sample-v1,delta=0` 可用 `endX=1` 请求短等待。仅在未写槽、无过旧候选且重新核实原前台与权限后返回 `sky_poll_unwritten_v1`，无尺寸、序号或绑定。它只结束本次读取，不推进帧、证据、空闲次数或截止时间。强制刷新、首帧、输入未决和重建不使用该回执。主控在同一实时段只合并 RPC 发出前的账号核验，不缓存已发出或已完成的结果。`sky.*-p50us` / `-p95us` 的 code 为微秒，count 为样本数，elapsed_ms 为最大耗时。`rtc-local-ack` 仅代表本地回执。
 
 只有等待候选帧超时且未写入纹理、再次核实同一目标后才可返回 `ok=true,data=sky_frame_idle_v1`。尺寸与序号为 0，无绑定、无输入屏障。此状态不消费显存槽、不推进时钟、不允许输入。复制前后、时钟、确认、源失效或连接换代不可改判空闲。`agent_sky_capture` 按请求标识记录普通/重建及数字原因；主控 `sky.frame-idle`、`sky.frame-reopened`、`sky.frame-source`、`sky.frame-confirm` 仅使用关联编号、阶段和耗时。
 
@@ -577,6 +619,14 @@ RTC 回调记录本机单调时间。Rust 仅一次聚合 `begin/delta/ready/can
 本机 `sky.command-refused` 数值为类别 × 100 + 原因，类别 0–11 依次为未知、移动、点击、滚动、拖拽、键钮、目标文字、注记、等待、检查、完成、无效参数。原因 1–12 依次为不支持、格式、授权、光标、模式、落点、预算、时效、被新指令替代、保持边界、冲突、语音。只记录数字，不记录原始命令、文字或位置。
 
 ## 本机桌面操作与开发者开关
+
+`yomori_skydive` 的发现、目标票据、待确认请求和进度查询均绑定接收请求的原 MCP 监听器。`start` 仅进入本机待确认状态，不发送任务或媒体；监听器换代后，旧请求不能借用新监听器继续执行。普通 `yomori_input` 批量输入、窗口操作、截图和帧订阅不继承 AI 授权。终止或重连不是输入已释放的证明，不得重放未确认指令。
+
+`yomori_stop` 在原监听器上解析目标，按原代理连接及采集代次撤权。`release_all` 只能投递到该连接撤权后的对应代次，不向替代连接重发。释放期间保留同目标占用。普通输入的空闲回执仅能解除开始核验时的那一次隔离，不能解除后续隔离或 Skydive 未决标记。受控 `gpu_v2_info` 成功后若取消或本地槽创建失败，主控按原连接与原绑定发出 `sky_close_v1`；清理未确认时阻止继续共享。
+
+`yomori_tasks` 的 `stop` 返回 `stopped` 表示宿主受理请求，不表示进程已经退出。首次队列预检时，按通道停止仅移除该次计划中的对应目标，不建立会话、不补派。未找到待启动或运行中的指定目标时返回 `stopped=false`；整轮停止仍使旧预检失效。
+
+脚本、日历、普通 MCP 和 AI 按同一目标协调占用。只读预览可以让位；已获控制或输入释放未确认时，同一目标及其本机账户、WTS 或代理别名不能借另一通道继续写入。脚本命令已写出但仍在等待回执时，停止请求不提前释放该目标。以上为主控内的准入与清理规则，不新增代理消息。
 
 `skydive.enabled` 缺省为 false，旧 `skydrive` 段同样处理。本人开启后仍须按入口分别核验许可。关闭时撤销旧配置对象、目标票据和会话代次；不把关闭或重开视作未决输入证明。MCP 发现及调用同时检查总开关、普通控制和外部许可。
 

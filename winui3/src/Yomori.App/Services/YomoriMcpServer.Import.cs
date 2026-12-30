@@ -8,8 +8,8 @@ public sealed partial class YomoriMcpServer
 {
     private async Task<object> ImportScriptAsync(ScriptRequest request, LaunchProject project, LaunchPresetLibrary library, CancellationToken token)
     {
-        var before = _vm.Config.LocalScriptEntries;
-        if (!_vm.CanEditMcpConfiguration) return ScriptError("busy", "请先完成当前配置保存。");
+        var before = _scripts.Entries;
+        if (!_edits.CanEdit) return ScriptError("busy", "请先完成当前配置保存。");
         using var lease = ScriptTransferGate.TryEnter(fromMcp: true);
         if (lease is null) return ScriptError("busy", "脚本传输中。", "transfer_active");
         var path = request.Path ?? await PickLocalScriptAsync(project.Name);
@@ -62,7 +62,7 @@ public sealed partial class YomoriMcpServer
             if (registered is null) return ScriptError("stale", "入口复核失败。");
             var updated = before is null ? new Dictionary<string, List<string>>() : new Dictionary<string, List<string>>(before);
             updated[project.Id] = [.. (before?.GetValueOrDefault(project.Id) ?? []), final];
-            if (!_vm.SaveMcpConfiguration(() => _vm.Config.LocalScriptEntries = updated, () => _vm.Config.LocalScriptEntries = before))
+            if (!_scripts.Register(before, updated))
                 return ScriptError("save_failed", "登记失败，未覆盖原安装。");
             owned = null;
             return Ok(new { status = "registered", projectId = project.Id, source = "local", entryId = registered.Id, entry = registered.Describe() });

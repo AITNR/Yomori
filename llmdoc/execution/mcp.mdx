@@ -1,0 +1,52 @@
+---
+description: MCP 工具发现、回环访问与日历写入权限，旧工具替代关系和任务选择边界。
+kind: guide
+code:
+  paths:
+    - winui3/src/Yomori.App/Services/McpBrowse.cs
+    - winui3/src/Yomori.App/Services/YomoriMcpServer.DesktopSnapshot.cs
+    - winui3/src/Yomori.App/Services/YomoriMcpServer.Scripts.cs
+    - winui3/tests/RunnerMemoryChecks/McpBrowseChecks.cs
+    - winui3/src/Yomori.App/Services/YomoriMcpServer.cs
+    - winui3/src/Yomori.App/Services/YomoriMcpServer.ChannelAgent.cs
+    - winui3/src/Yomori.App/Services/YomoriMcpServer.Frames.cs
+    - winui3/src/Yomori.App/Services/YomoriMcpServer.FramePipe.cs
+    - winui3/src/Yomori.App/Services/WindowFrameOpen.cs
+    - winui3/src/Yomori.App/Services/YomoriMcpServer.Configuration.cs
+    - winui3/src/Yomori.App/Services/YomoriMcpServer.Skydive.cs
+    - winui3/src/Yomori.App/Services/LocalMcpAccess.cs
+    - winui3/src/Yomori.App/Application/Runs/McpTaskStart.cs
+    - winui3/src/Yomori.App/Application/Runs/McpQueue.cs
+    - winui3/tests/RunnerMemoryChecks/McpTaskStartChecks.cs
+    - winui3/tests/RunnerMemoryChecks/McpConfigurationRpcChecks.cs
+    - winui3/docs/mcp-scripts.md
+    - winui3/docs/window-mcp.md
+---
+
+# 旧客户端找不到工具时先查什么？
+
+从 `YomoriMcpServer.cs` 的工具表、`tools/list` 和实际分派三处核对。MCP 初始化协商的日期、主控产品版本、会话代理能力版本不是同一个版本号。某个历史名称能兼容调用，也不等于它仍在发现列表中。
+
+## 接口边界
+
+| 问题 | 现行入口 |
+| --- | --- |
+| 当前通道和运行 | `yomori_status`；启动响应丢失查[运行证据](lifecycle.mdx)，不用旧条件队列回执。 |
+| 旧版队列 | `yomori_tasks`。指定任务先按全局普通任务序号解析，再限制通道；不能按筛选后的下标重排。无效选择不扩大成整队。 |
+| 脚本安装和任务配置 | `yomori_scripts`；安装、绑定和首次配置是不同结果。详见 `winui3/docs/mcp-scripts.md`。 |
+| 日历任务库和排期 | `yomori_config` 中的相应分区与动作。与旧队列不同，写入检查 `MCP_CALENDAR_WRITE_REQUIRES_TOKEN`，不会替用户切换模式。 |
+| 桌面 | 区分连接、窗口、截图、帧流、输入与紧急停止。按 `winui3/docs/window-mcp.md` 核对本次能力，旧逐步输入示例不能当批输入使用。 |
+
+## 为什么能查询但不能执行指定动作？
+
+`LocalMcpAccess` 检查回环与配置令牌。未设令牌并非只读，不能把本机端点当成可对外开放的服务。用当前工具 schema 核对字段，另查占用、写入策略与授权。`DiscoverSkyToolsAsync` 还检查原监听器和[外部委派](../skydive/session.mdx)是否可用。工具可见不是用户授权。
+
+复核时先跑只读发现、分页和版本差异测试，再用隔离用例检查失效监听器、旧任务 ID、同名任务、拒绝写入和空闲停止。对外示例统一维护在 `docs/mcp-agent-integration.md`。
+
+## 从旧工具迁移
+
+- 通道摘要不读取日志，任务摘要必须指定一个通道，不返回完整参数和路径。默认每页 10 项、上限 50；身份或顺序变化就丢弃游标。普通项全局从 1 编号，禁用项占位，收尾不编号。操作前重查，不凭旧页序号重放。
+- `RunEvidence` 是内存运行证据，不能替代旧持久回执库的人工结案流程。缺失脚本的跳过、访问失败与成功是不同结果。重启后无法证明原运行状态时保留未知。
+- 直接桌面截图在共享源不可用时可能走 `agent_fallback`，不能将此保证推广到指定窗口。旧全屏票据、`action/steps` 与专用包装器设置不是通用输入或脚本更新契约。窗口身份用当前引用，不猜句柄。配置令牌、调用方、访问来源和预期修订分别核对。
+- 帧工具只发现 `yomori_frames`。单槽 `open` 与双槽 `pipe_open` 的窗口字段层级不同，旧分派名不是发现条件。普通桌面鼠标组与包含键盘、文字或原始相对位移的组分开核验；帧回执不能授权输入。
+- `agent_check` 返回检查快照。`agent_deploy` 只在 `can_register` 时尝试注册登录任务，不安装载荷，不证明代理已在线。继续按[代理预检](../environment/preflight.mdx)核对原目标。

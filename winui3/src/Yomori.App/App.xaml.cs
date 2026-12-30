@@ -1,7 +1,10 @@
 // -*- coding: utf-8 -*-
 using System.Threading;
 using Microsoft.UI.Xaml;
+using ConfigSaveCoordinator = Yomori.UseCases.Configuration.ConfigSaveCoordinator;
+using ApplyTaskToggles = Yomori.UseCases.Editing.ApplyTaskToggles;
 using Yomori.Services;
+using Yomori.UseCases.Runs;
 
 namespace Yomori;
 
@@ -12,6 +15,28 @@ public partial class App : Application
 
     /// <summary>全局共享视图模型，必须在 UI 线程上创建（内部会捕获 DispatcherQueue）。</summary>
     public static ViewModels.MainViewModel ViewModel { get; private set; } = null!;
+
+    internal static ViewModels.HomePageModel Home { get; private set; } = null!;
+    internal static ViewModels.BooleanSettingsModel BooleanSettings { get; private set; } = null!;
+    internal static UseCases.Configuration.MirrorCredentialCommands MirrorCredentials { get; } = new(
+        () => !string.IsNullOrEmpty(MirrorChyanUpdate.ReadCdk()), MirrorChyanUpdate.SaveCdk, MirrorChyanUpdate.ClearCdk);
+    internal static ViewModels.ILegacyTaskSession CreateLegacyTaskSession() => new ViewModels.MainViewModel.LegacyTaskPageSession(ViewModel);
+    internal static ViewModels.ITaskPage TaskPage => ViewModel;
+    internal static ViewModels.ITaskPersistenceProbe TaskProbe => ViewModel;
+    internal static ViewModels.ISettingsPage Settings => ViewModel;
+    internal static ViewModels.IChannelsPage Channels => ViewModel;
+    internal static ViewModels.ICalendarPage Calendar => ViewModel;
+    internal static ViewModels.ILogsPage Logs => ViewModel;
+    internal static ViewModels.IStatsPage Stats => ViewModel;
+    internal static ViewModels.IWizardPage Wizard => ViewModel;
+    internal static ViewModels.INotificationDetails NotificationDetails => ViewModel;
+    internal static ViewModels.IWindowShell Shell => ViewModel;
+    internal static ViewModels.IRenderView Renderer => ViewModel;
+    internal static ViewModels.ICaptureView Capture => ViewModel;
+    internal static ViewModels.ISurfaceCell SurfaceCell => ViewModel;
+    internal static ViewModels.IRdpChannelPage RemoteChannel => ViewModel;
+    internal static ViewModels.IMultiViewPage MultiView => ViewModel;
+    internal static bool IsInstaller(string path) => ViewModels.MainViewModel.IsInstaller(path);
 
     public App()
     {
@@ -38,7 +63,20 @@ public partial class App : Application
         // 安装部署可能先生成 config.json，向导是否需要显示由独立的完成标记决定。
         var wizardState = new InitWizardState(System.IO.Path.Combine(AppPaths.BaseDir, "init-wizard.json"));
         var needsInitialization = wizardState.IsPending();
-        ViewModel = new ViewModels.MainViewModel(initializationCompleted: !needsInitialization);
+        var skydive = new UseCases.Skydive.CodexSessionCoordinator(new UseCases.Skydive.SkyMediaPort(
+            WindowGpuCapture.ListAsync, WindowGpuCapture.OpenAsync, CodexAppServerClient.StartAsync,
+            SkydiveBackend.OpenAsync, SkydiveLive.RunAsync));
+        ViewModel = new ViewModels.MainViewModel(initializationCompleted: !needsInitialization, skydive: skydive);
+        var configSaveCoordinator = new ConfigSaveCoordinator(ViewModel);
+        var taskToggleApplier = new ApplyTaskToggles(ViewModel, configSaveCoordinator);
+        ViewModel.AttachApplicationEditors(configSaveCoordinator, taskToggleApplier);
+        RelativeMouseController.Instance.Attach(new RelativeMousePort(ViewModel.ChannelDisplayName,
+            ViewModel.IsSurfaceInputLocked, ViewModel.TryGetAgentServer, (id, server) =>
+                ViewModel.Config.Rdp.Channels.FirstOrDefault(c => c != null && string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase)) is { } channel
+                    ? ChannelControlTarget.Resolve(id, channel.User, Models.RdpTargets.IsLocal(channel.Host), server) : null,
+            ViewModel.AppendLog));
+        BooleanSettings = new(() => ViewModel.SettingsSnapshot, () => ViewModel.CalendarModeActive, ViewModel.SetSettingsBoolean);
+        Home = new(ViewModel, BooleanSettings);
         MainWindow = new MainWindow(needsInitialization);
         // 主窗口必须先 Activate：HWND 在这里创建，下面的 UI 看门狗 / 诊断转储都依赖它。
         MainWindow.Activate();
@@ -62,7 +100,30 @@ public partial class App : Application
 
         ViewModel.Initialize();
 
-        McpServer = new YomoriMcpServer(ViewModel, MainWindow.DispatcherQueue, ViewModel.AppendLog);
+        var owner = ViewModel;
+        var queueHost = new McpRunPort(owner.Runs, () => owner.Config, () => owner.Tasks,
+            () => ScriptTransferGate.BlocksStart, () => owner.SaveConfig(),
+            issue => owner.LogCompatibilityRejection("mcp-start", issue),
+            () => owner.PanelStatusText, () => owner.PanelCurrentTask, () => owner.PanelProgressText);
+        var edits = new McpEditPort(() => owner.Config, () => owner.Tasks, () => owner.CanEditMcpConfiguration,
+            owner.SaveMcpConfiguration, owner.RefreshMcpDisplayPreferences, owner.RefreshMcpAppearance,
+            () => owner.ChannelRemovalBusy, owner.RemoveAssociatedChannel,
+            (parent, next) => owner.TrySaveSubtasks(parent, next, fromMcp: true));
+        var calendar = new McpCalendarPort(() => owner.CalendarPlans, () => owner.CalendarModeActive, owner.RefreshCalendarClock);
+        var scripts = new McpScriptPort(() => owner.Config, () => owner.ScriptEditBlocker, owner.SaveScriptEdit, owner.SaveMcpConfiguration);
+        var status = new McpStatusPort(summary => new(owner.IsRunning, owner.PanelHasAbnormal,
+            summary ? "" : owner.PanelStatusText, summary ? "" : owner.PanelCurrentTask,
+            summary ? "" : owner.PanelProgressText, summary ? "" : owner.PanelElapsedText,
+            summary ? "" : owner.PanelAbnormalReason), count => owner.LogLines.TakeLast(count).ToList());
+        var desktop = new McpDesktopPort(() => owner.RdpSettings, owner.FindExistingAgentServer,
+            owner.MstscaxState, owner.GetSurfaceClient, owner.IsMstscaxInputLocked, owner.IsSurfaceInputLocked,
+            owner.ConnectChannelFromMcpAsync, id => { owner.CloseMstscaxChannel(id); owner.DisposeSurface(id); },
+            handler => owner.EmbedClientChanged += handler, handler => owner.EmbedClientChanged -= handler,
+            owner.RefreshAutomationGates);
+        var delegation = MainWindow.Delegation;
+        var sky = new McpSkyPort(() => delegation.Enabled, delegation.ExecuteAsync);
+        McpServer = new YomoriMcpServer(MainWindow.DispatcherQueue, owner.AppendLog,
+            new McpTaskStart(queueHost), new McpQueue(queueHost, taskToggleApplier), edits, calendar, scripts, status, desktop, sky);
         McpServer.Start();
 
         // 配置读完之后才能拿到真正的「窗口背景」取值，所以背景在这里落一次

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 多画面页（计划书 docs/channel-menu-multiview-plan.md §4.2）：
+<!-- 多画面页（见 llmdoc/desktop/surface.mdx）：
      左侧菜单点「会话通道」父项（或它的「多画面（全部通道）」子项）就到这里 ——
      一眼看到**全部通道**的画面，这才是"多窗口"该在的位置。
 

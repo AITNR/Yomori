@@ -17,9 +17,9 @@ public sealed partial class TasksPage
 
     internal TaskWorkspacePage? LibraryOwner { get; private set; }
     internal string LibraryEnvironment { get; set; } = "";
-    private TaskConfig? EditorTask => LibraryOwner is null ? VM.SelectedTask : LibraryOwner.Draft;
+    private TaskConfig? EditorTask => LibraryOwner is null ? LegacyTasks.SelectedTask : LibraryOwner.Draft;
     private bool IsEditorTarget(TaskConfig task) => LibraryOwner is null
-        ? VM.Tasks.Contains(task) : ReferenceEquals(task, EditorTask);
+        ? LegacyTasks.Tasks.Contains(task) : ReferenceEquals(task, EditorTask);
     internal bool LibraryBusy => _changingSettings || _scriptCatalogOpen || _scriptTransfer != null || _scriptFolderTask != null;
     internal bool EditingLibraryGroup => _settingsGroup != null;
     internal bool EditingStep => _editingSubtaskDraft != null;
