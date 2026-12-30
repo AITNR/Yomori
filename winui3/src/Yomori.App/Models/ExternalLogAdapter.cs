@@ -3,6 +3,9 @@ using System;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
 using System.Text.Json;
+using System.Threading;
+using Yomori.Modules.ScriptAdapters;
+using Yomori.Modules.ScriptAdapters.Contracts;
 using Yomori.Services;
 
 namespace Yomori.Models;
@@ -32,7 +35,7 @@ public sealed class ExternalLogAdapterHint
 /// <summary>
 /// 单个脚本的日志适配器。
 ///
-/// <para>三层职责（见《外部脚本实时日志深度适配计划书》§4.1）：注册表负责"是谁"，
+/// <para>三层职责（见 <c>winui3/docs/external-log-adapter-guide.md</c>）：注册表负责"是谁"，
 /// 适配器负责"这一行在这个脚本里是什么意思"，采集端负责把结果落成 <see cref="ExternalLogLine"/>。
 /// 适配器一律不碰文件 IO、不碰界面。</para>
 ///
@@ -148,35 +151,34 @@ public static class ExternalLogAdapterRegistry
         "Maa_bbb.exe",
     };
 
+    private static readonly Lazy<BuiltInCatalog?> DefaultCatalog = CreateCatalogSource(static () => BuiltInCatalog.Default);
+
+    // CLR 会记住静态初始化失败。两个入口共享一次加载和诊断，失败后直接使用原有兼容路径。
+    internal static Lazy<BuiltInCatalog?> CreateCatalogSource(Func<BuiltInCatalog> load) => new(() =>
+    {
+        try
+        {
+            return load();
+        }
+        catch (TypeInitializationException error)
+        {
+            FailureLog.Write("external-log-adapter.catalog-init", code: error.GetBaseException().HResult,
+                level: FailureLog.Level.Warning, localOnly: true);
+            return null;
+        }
+    }, LazyThreadSafetyMode.ExecutionAndPublication);
+
     /// <summary>按线索选适配器；都不命中返回 null（调用方走粗略兜底）。</summary>
-    public static IExternalLogAdapter? Select(ExternalLogAdapterHint? hint)
+    public static IExternalLogAdapter? Select(ExternalLogAdapterHint? hint) => Select(hint, DefaultCatalog);
+
+    internal static IExternalLogAdapter? Select(ExternalLogAdapterHint? hint, Lazy<BuiltInCatalog?> catalogSource)
     {
         if (hint is null) { return null; }
 
-        if (LooksLikeMarch7thPreset(hint.PresetId)) { return new March7thLogAdapter(); }
-        if (LooksLikeMarch7thEntry(hint.EntryName)) { return new March7thLogAdapter(); }
-        if (LooksLikeMarch7thLogPath(hint.LogPath, hint.LogPattern)) { return new March7thLogAdapter(); }
-
-        if (LooksLikeBetterGIPreset(hint.PresetId)) { return new BetterGILogAdapter(); }
-        if (LooksLikeBetterGIEntry(hint.EntryName)) { return new BetterGILogAdapter(); }
-        if (LooksLikeBetterGILogPath(hint.LogPath, hint.LogPattern)) { return new BetterGILogAdapter(); }
-
-        if (LooksLikeMaaEndPreset(hint.PresetId)) { return new MaaEndLogAdapter(); }
-        if (LooksLikeMaaEndEntry(hint.EntryName)) { return new MaaEndLogAdapter(); }
-        if (LooksLikeMaaEndLogPath(hint.LogPath)) { return new MaaEndLogAdapter(); }
-
-        // 识宝小助手：默认跟 mfw 前端的 debug/gui.log（第四族）；用户把模式改成
-        // maafw.log / maa.log 时，日志属于 MaaFW 内核事件族，复用第三期实现，不另写一套规则。
-        if (LooksLikeMaaBbbPreset(hint.PresetId) ||
-            LooksLikeMaaBbbEntry(hint.EntryName) ||
-            LooksLikeMaaBbbLogPath(hint.LogPath))
-        {
-            return PrefersMaafwKernel(hint.LogPath, hint.LogPattern)
-                ? new MaaEndLogAdapter()
-                : new MaaBbbLogAdapter();
-        }
-
-        return null;
+        var catalog = catalogSource.Value;
+        if (catalog is null) return LegacySelect(hint);
+        var input = new MatchInput(hint.PresetId, hint.EntryName, hint.LogPath, new[] { hint.LogPattern });
+        return catalog.Select(input, out var selection) ? CreateAdapter(catalog, selection) : null;
     }
 
     /// <summary>
@@ -192,18 +194,35 @@ public static class ExternalLogAdapterRegistry
     /// <para>**MaaEnd 故意不接入内容探针**：MaaFW 内核日志跨项目同形（45+ 个项目共用一套
     /// `[msg=…]` / `[details=…]` 事件格式），没有 MaaEnd 专属标记；探针一命中就会把
     /// 其它 MaaFW 项目一起劫持到单行形态。它只靠三类显式线索（见
-    /// 《外部脚本实时日志深度适配计划书-MaaEnd.md》§5.1）。探针里的 MaaFW 外族标记
+    /// <c>winui3/docs/external-log-adapter-guide.md</c> §12.1）。探针里的 MaaFW 外族标记
     /// 已使内核日志天然不会命中前两族，这里保持白名单为加法，不新增分支。</para>
     ///
     /// <para>**MAA_bbb 同样不接入内容探针**：MFW-PyQt6 的 Python logger 行形状与
     /// `logoutput_widget.py` 模块名是所有 MFW 项目共用的，没有项目专属标记；命中即绑定
     /// 会把其它项目一起劫持。它只认 `maabbb:*` / `mab.exe` / `Maa_bbb.exe` / 路径含
-    /// `Maa_bbb` 三类显式线索（见《外部脚本实时日志深度适配计划书-MAA_bbb.md》§5.1）。</para>
+    /// `Maa_bbb` 三类显式线索（见 <c>winui3/docs/external-log-adapter-guide.md</c> §12.2）。</para>
     /// </summary>
-    public static IExternalLogAdapter? DetectByContent(IReadOnlyList<string> lines)
+    public static IExternalLogAdapter? DetectByContent(IReadOnlyList<string> lines) => DetectByContent(lines, DefaultCatalog);
+
+    internal static IExternalLogAdapter? DetectByContent(IReadOnlyList<string> lines, Lazy<BuiltInCatalog?> catalogSource)
     {
         if (lines is null || lines.Count == 0) { return null; }
 
+        var catalog = catalogSource.Value;
+        if (catalog is null) return LegacyDetectByContent(lines);
+        return catalog.Probe(lines, out var selection) ? CreateAdapter(catalog, selection) : null;
+    }
+
+    private static IExternalLogAdapter CreateAdapter(BuiltInCatalog catalog, Selection selection)
+    {
+        if (!catalog.Create(selection, out var adapter) || adapter is null)
+            throw new InvalidOperationException($"内置适配器工厂未找到：{selection.AdapterId}");
+        return adapter;
+    }
+
+    // 仅在目录静态初始化失败时使用。不能再访问可能初始化失败的目录或描述类型。
+    private static IExternalLogAdapter? LegacyDetectByContent(IReadOnlyList<string> lines)
+    {
         var hasStandard = false;
         var hasFrame = false;
         var bgiHeaders = 0;
@@ -237,6 +256,32 @@ public static class ExternalLogAdapterRegistry
 
         if (bgiHeaders >= 2 && bgiBodies >= 1 && !hasStandard) { return new BetterGILogAdapter(); }
         return hasStandard && hasFrame ? new March7thLogAdapter() : null;
+    }
+
+    private static IExternalLogAdapter? LegacySelect(ExternalLogAdapterHint hint)
+    {
+        if (LooksLikeMarch7thPreset(hint.PresetId)) return new March7thLogAdapter();
+        if (LooksLikeMarch7thEntry(hint.EntryName)) return new March7thLogAdapter();
+        if (LooksLikeMarch7thLogPath(hint.LogPath, hint.LogPattern)) return new March7thLogAdapter();
+
+        if (LooksLikeBetterGIPreset(hint.PresetId)) return new BetterGILogAdapter();
+        if (LooksLikeBetterGIEntry(hint.EntryName)) return new BetterGILogAdapter();
+        if (LooksLikeBetterGILogPath(hint.LogPath, hint.LogPattern)) return new BetterGILogAdapter();
+
+        if (LooksLikeMaaEndPreset(hint.PresetId)) return new MaaEndLogAdapter();
+        if (LooksLikeMaaEndEntry(hint.EntryName)) return new MaaEndLogAdapter();
+        if (LooksLikeMaaEndLogPath(hint.LogPath)) return new MaaEndLogAdapter();
+
+        if (LooksLikeMaaBbbPreset(hint.PresetId) ||
+            LooksLikeMaaBbbEntry(hint.EntryName) ||
+            LooksLikeMaaBbbLogPath(hint.LogPath))
+        {
+            return PrefersMaafwKernel(hint.LogPath, hint.LogPattern)
+                ? new MaaEndLogAdapter()
+                : new MaaBbbLogAdapter();
+        }
+
+        return null;
     }
 
     /// <summary>`m7a:main` → 前段是 `m7a`。</summary>

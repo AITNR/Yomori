@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 首次启动初始化向导（2026-12-03，计划书 winui3/docs/init-wizard-dialog-plan-2026-12-03.md）。
+<!-- 首次启动初始化向导（见 llmdoc/application/onboarding.mdx）。
 
      程序内弹窗（ContentDialog），首次启动弹出，不可跳过。
      5 个步骤页按 Visibility 切换：欢迎 → 杀软提醒 → 检测/解锁 → 补充 INI → 完成。

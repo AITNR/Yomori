@@ -1,0 +1,103 @@
+{
+  "schema": "llmdoc.meta/v3",
+  "baseline": {
+    "revision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+    "verifiedAt": "2026-12-30T07:12:25Z"
+  },
+  "documents": {
+    "application/save.mdx": {
+      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+      "verifiedAt": "2026-12-30T07:12:25.663Z"
+    },
+    "architecture.mdx": {
+      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+      "verifiedAt": "2026-12-30T07:12:25.663Z"
+    },
+    "desktop/capture.mdx": {
+      "validatedRevision": "814083bb6ddca7e016bd6ffa1b7295efb47633ca",
+      "verifiedAt": "2026-12-30T09:41:07.561Z"
+    },
+    "desktop/surface.mdx": {
+      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+      "verifiedAt": "2026-12-30T07:12:25.663Z"
+    },
+    "development/checks.mdx": {
+      "validatedRevision": "8c63cb62ca6f9e053c160c3aebeac2220ac377ae",
+      "verifiedAt": "2026-12-30T08:27:45.398Z"
+    },
+    "environment/preflight.mdx": {
+      "validatedRevision": "8c63cb62ca6f9e053c160c3aebeac2220ac377ae",
+      "verifiedAt": "2026-12-30T08:27:45.398Z"
+    },
+    "execution/lifecycle.mdx": {
+      "validatedRevision": "8c63cb62ca6f9e053c160c3aebeac2220ac377ae",
+      "verifiedAt": "2026-12-30T08:27:45.398Z"
+    },
+    "execution/remote.mdx": {
+      "validatedRevision": "63d61d39385d2eb5c36b2f8cc140ed749f04be37",
+      "verifiedAt": "2026-12-30T08:54:52.951Z"
+    },
+    "feedback/logs.mdx": {
+      "validatedRevision": "63d61d39385d2eb5c36b2f8cc140ed749f04be37",
+      "verifiedAt": "2026-12-30T08:54:52.951Z"
+    },
+    "scheduling/calendar.mdx": {
+      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+      "verifiedAt": "2026-12-30T07:12:25.663Z"
+    },
+    "scripts/catalog.mdx": {
+      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+      "verifiedAt": "2026-12-30T07:12:25.663Z"
+    },
+    "skydive/ownership.mdx": {
+      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+      "verifiedAt": "2026-12-30T07:12:25.663Z"
+    },
+    "skydive/session.mdx": {
+      "validatedRevision": "87bf74824cbf6ebac06824910eeba13aa33b3f4d",
+      "verifiedAt": "2026-12-30T07:12:25.663Z"
+    },
+    "tasks/edit.mdx": {
+      "validatedRevision": "8c63cb62ca6f9e053c160c3aebeac2220ac377ae",
+      "verifiedAt": "2026-12-30T08:27:45.398Z"
+    },
+    "application/updates.mdx": {
+      "validatedRevision": "814083bb6ddca7e016bd6ffa1b7295efb47633ca",
+      "verifiedAt": "2026-12-30T09:41:07.561Z"
+    },
+    "application/onboarding.mdx": {
+      "validatedRevision": "63d61d39385d2eb5c36b2f8cc140ed749f04be37",
+      "verifiedAt": "2026-12-30T08:54:52.951Z"
+    },
+    "execution/mcp.mdx": {
+      "validatedRevision": "63d61d39385d2eb5c36b2f8cc140ed749f04be37",
+      "verifiedAt": "2026-12-30T08:54:52.951Z"
+    },
+    "scripts/adaptations.mdx": {
+      "validatedRevision": "b200aeb0071b50dbbf2347384aa47fd52c0e2120",
+      "verifiedAt": "2026-12-30T08:03:30.893Z"
+    },
+    "desktop/recovery.mdx": {
+      "validatedRevision": "814083bb6ddca7e016bd6ffa1b7295efb47633ca",
+      "verifiedAt": "2026-12-30T09:41:07.561Z"
+    },
+    "skydive/media.mdx": {
+      "validatedRevision": "8c63cb62ca6f9e053c160c3aebeac2220ac377ae",
+      "verifiedAt": "2026-12-30T08:27:45.398Z"
+    },
+    "skydive/input-evidence.mdx": {
+      "validatedRevision": "b200aeb0071b50dbbf2347384aa47fd52c0e2120",
+      "verifiedAt": "2026-12-30T08:03:30.893Z"
+    },
+    "feedback/model.mdx": {
+      "validatedRevision": "8c63cb62ca6f9e053c160c3aebeac2220ac377ae",
+      "verifiedAt": "2026-12-30T08:27:45.398Z"
+    }
+  },
+  "convergence": {
+    "capturedAt": "2026-12-30T07:12:25Z",
+    "source": "init",
+    "documentCount": 14,
+    "totalEstimatedTokens": 2689
+  }
+}

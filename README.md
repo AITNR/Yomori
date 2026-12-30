@@ -27,7 +27,7 @@ _✨ 二游脚本统合管理器 ✨_
 
 Yomori 是面向 Windows 的二游脚本统合管理器。它把脚本配置、任务队列、远程桌面和执行记录集中到同一个 WinUI 3 应用里。可以在当前桌面运行任务，也可以把任务分配给其他 Windows 账户或电脑。每条会话通道使用独立的桌面和输入焦点，多个通道可以并行执行。
 
-本文适用于 **v2.6.0**。完整变更见 [v2.6.0 发布说明](https://github.com/AITNR/Yomori/releases/tag/v2.6.0)。
+下方固定下载链接和[发布说明](https://github.com/AITNR/Yomori/releases/tag/v2.6.0)对应 **v2.6.0**。当前分支的功能可能与该发行版不同，请按所用版本核对[更新日志](winui3/CHANGELOG.md)。
 
 ![画面页：主画面与侧栏缩略画面](docs/images/screenshot-multiview.png)
 
@@ -57,7 +57,7 @@ Yomori 是面向 Windows 的二游脚本统合管理器。它把脚本配置、�
 ![通道页：目标主机、账户与凭据](docs/images/screenshot-channels.png)
 
 - **会话通道。** 一条通道对应目标主机上的一个 Windows 账户。Rust 代理随目标账户登录启动，在该会话中运行任务并回传事件与进度。本机通道可选已有账户，也可新建账户并选择是否在 Windows 登录界面显示。
-- **独立控制。** 各通道并行，同一通道按队列顺序执行。每条通道可以独立开始、暂停、继续和停止。脚本任务支持并发组、超时处理及按进程或窗口判断完成。
+- **独立控制。** 不同通道可以并行，同一通道按队列顺序执行。每条通道可以独立开始、暂停、继续和停止。脚本任务支持超时处理及按进程或窗口判断完成。
 - **凭据与收尾。** 运行配置中的账户密码保存在 Windows 凭据管理器，日常使用的 `config.json` 不含明文密码。导出配置时若勾选「一并导出密码」，导出文件会包含明文密码。队列收尾可按配置保持会话、断开、注销或关机。
 
 ![任务页：按通道管理任务队列和脚本详情](docs/images/screenshot-tasks.png)
@@ -84,10 +84,8 @@ Yomori 是面向 Windows 的二游脚本统合管理器。它把脚本配置、�
 
 - **统计**包含近 60 天耗时趋势、近 30 天执行热力图和按日明细。卡片可拖拽排序和调整大小。执行时间线支持缩放与筛查，同一时段的错误会聚合，悬停可查看关联日志和截图。手动停止的任务也会写入执行历史。
 - **日志**可查看主控、通道及已适配脚本的运行信息。排障时可从设置导出本地诊断包。
-- **新装授权**：可勾选「允许本机 AI 助手协助配置 Yomori」（默认不勾选）。主控启动后开启本机 MCP 并允许控制，其他本机应用也可能查看画面、发送输入和管理任务。升级不改变已有选择。可在「设置 → 开发者」关闭或改为只读。
-- **外部 Agent 接入**：参见 [MCP 接入指南](docs/mcp-agent-integration.md)，按通道发现脚本、核对配置、选择任务、预检并恢复执行回执。
-- **开发者设置**可启用仅监听本机回环地址的 MCP 服务，选择只读观察或授权控制。参见 [MCP 窗口取帧与输入](winui3/docs/window-mcp.md)、[显式激活副会话窗口](winui3/docs/window-mcp.md#显式激活窗口) 和 [脚本下载与任务配置](winui3/docs/mcp-scripts.md)。
-- 选择 `direct_gpu` 后，通道与窗口截图使用对应的硬件显存源。配套更新主控和会话代理后，本机应用可用[共享帧接口](winui3/docs/shared-frames.md)读取只读 D3D11 纹理。默认无需令牌。开启控制后，能访问该回环端口的本机进程也可请求控制；需要限制时使用只读模式或显式配置令牌。
+- **本机 MCP**：在「设置 → 开发者」查看实际开关和地址。未配置令牌时，能访问回环端口的本机进程也可能管理任务、查看画面和发送输入。**未设令牌不等于只读**。不需要时关闭服务；需要限制访问时配置令牌，不要对外转发端口。
+- **外部 Agent 接入**：先读 [MCP 接入指南](docs/mcp-agent-integration.md)，核对当前主控实际提供的工具和目标范围。参见[窗口取帧与输入](winui3/docs/window-mcp.md)、[共享帧接口](winui3/docs/shared-frames.md)和[脚本下载与任务配置](winui3/docs/mcp-scripts.md)。
 - **完成通知**可分别开启单个任务和单条通道的完成提醒。
 
 窗口支持云母或亚克力背景。收进系统托盘后任务继续运行，可通过托盘图标恢复窗口。`F8` 可停止执行，`Ctrl+Alt+F8` 可紧急停止。
@@ -106,14 +104,16 @@ Yomori 是面向 Windows 的二游脚本统合管理器。它把脚本配置、�
 
 | 文档 | 内容 |
 |---|---|
-| [v2.6.0 更新日志](winui3/CHANGELOG.md#v260-更新日志) | 本版功能、默认值与升级变更 |
-| [旧版会话手册](winui3/USER_GUIDE.md) | 通道字段和指令桥配置参考 |
+| [文档导航](docs/README.md) | 按使用场景选择手册、协议和工程知识 |
+| [四层九域](llmdoc/architecture.mdx) | 开发者从业务问题定位源码与验证入口，无需安装工具 |
+| [更新日志](winui3/CHANGELOG.md) | 各版本功能、默认值与升级变更 |
+| [会话与任务手册](winui3/USER_GUIDE.md) | 配置通道、编排任务、查看画面和排障 |
 | [技术与构建说明](winui3/README.md) | 构建依赖、发布包及内部实现 |
-| [协议与设计文档](winui3/docs/) | 会话代理协议、RDP 与任务编排设计 |
+| [专项规范](winui3/docs/) | 会话代理协议、MCP、共享帧和日志适配 |
 
 主程序位于 `winui3/src/Yomori.App/`，Rust 会话代理位于 `winui3/agent-rs/`，FreeRDP 原生桥接位于 `winui3/src/Yomori.RdpNative/`。构建和打包由 GitHub Actions 执行，入口见 [构建工作流](.github/workflows/build.yml) 和 [正式发布工作流](.github/workflows/release.yml)。
 
-主控端的 `config.json`、`logs/` 和 `runtime_stats/` 默认位于程序目录。仓库提供 [示例配置](config.example.json)。项目的早期 Python / PySide6 实现可查阅 [迁移记录](winui3/docs/migration-from-python.md)。
+主控端的 `config.json`、`logs/` 和 `runtime_stats/` 默认位于程序目录。仓库提供 [示例配置](config.example.json)。查找业务实现和回归入口请从[工程知识地图](llmdoc/architecture.mdx)开始。
 
 ## 反馈与交流
 

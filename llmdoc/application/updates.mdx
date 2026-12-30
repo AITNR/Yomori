@@ -1,0 +1,39 @@
+---
+description: 应用更新与安装升级，正式版和测试版的镜像回退、安装目录与更新包清理。
+kind: guide
+code:
+  paths:
+    - winui3/tools/installer.iss
+    - winui3/src/Yomori.App/Services/AgentPayloadIdentity.cs
+    - winui3/src/Yomori.App/Services/UpdateService.cs
+    - winui3/src/Yomori.App/Services/MirrorChyanUpdate.cs
+    - winui3/src/Yomori.App/Services/UpdatePackageCleanup.cs
+    - winui3/src/Yomori.App/Services/UpdateProxySecretStore.cs
+    - winui3/tools/package_release.py
+    - winui3/tests/verify_packaging.py
+    - .github/workflows/release.yml
+---
+
+# 应用更新：先确认谁在更新什么
+
+排查“提示更新但重启还是旧版”时，分别记录运行进程的实际位置、安装版或绿色版、产品版本、选择的渠道。不要根据下载目录名判断生效版本。
+
+## 查询和下载
+
+- `AppConfig` 初始渠道为正式版，未知值归一化回正式版。`UpdateService.CheckAsync` 把所选渠道传给 `MirrorChyanUpdate.QueryAsync`；没有可用镜像结果时用应用的网络设置查 GitHub。查询成功但没有更新与查询失败是两件事。
+- 版本查询、安装包下载与[脚本适配数据更新](../scripts/adaptations.mdx)是三条链。脚本下载面板的镜像勾选不控制应用更新。不要为修复更新修改 RDP、代理或其他工具的下载设置。
+- 核对版本、平台、资产类型和下载校验。安装器与绿色 ZIP 分开比较；临时下载文件不算已发布的包。版本一致也不能代替[构建来源验证](../development/checks.mdx)。
+
+## 安装成功与清理失败可以同时发生
+
+覆盖升级前区分运行目录和已登记安装路径，确认旧代理进程已退出、部署副本不再占用。不要把“文件相同”当成代理已部署、配置生效或会话在线的证明。安装和设备操作另行授权。
+
+`UpdatePackageCleanup.RunPendingCleanupAsync` 在后台处理 `pending-cleanup.json`。安装器可能先拉起主控再退出。删除遇到拒绝访问、共享或锁冲突时，分别等待 1、2、4 秒，每次在锁外等待、锁内重读。仅重试原路径与安装 ID，写入时间变化时撤销旧登记，不删替换文件。应用内新下载等清理结束，主窗口与版本查询不等待。
+
+`update.cleanup-retry-scheduled` 只表示已安排重试；耗尽后仍失败则记录 `update.cleanup-delete-package` 并保留待清理项。清理告警不能证明更新失败。对照 `RunnerMemoryChecks` 的 `TestUpdatePackageCleanup`、`TestUpdateCleanupRetry`，复测占用、重新登记、同名替换和损坏清单。七天超期清理仍单独执行。
+
+## 覆盖安装的三种判断
+
+1. `installer.iss` 按同一 AppId 的安装记录查找原目录。显式目录参数优先；旧默认目录迁移不应改写自选目录。记录异常时区分交互选择和静默安装阻断。
+2. `AgentPayloadIdentity` 比对实际 Rust 代理长度和 SHA-256，不能沿用旧 .NET 版本号作为唯一判断。UU 修正组件另有按内容跳过和锁定重启替换逻辑，不能把代理停机策略套给其他服务。
+3. 更新只选择应用资产。旧 MAS 宿主已不再随包部署，这不授权清除用户旧目录。`verify_packaging.py` 的打包检查和工作流的覆盖验证不能替代安装器浅深色、权限及重启后的实际路径检查。

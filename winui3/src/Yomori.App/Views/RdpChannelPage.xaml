@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 会话通道页（计划书 §8.2 / D3；多画面已搬到 RdpMultiViewPage，见
-     docs/channel-menu-multiview-plan.md）：
+<!-- 会话通道页（多画面由 RdpMultiViewPage 承载，见
+     llmdoc/desktop/surface.mdx）：
      左侧菜单「会话通道」下面的每一条子项对应一个本页面 —— 这里只显示**本通道**的画面、
      进度、心跳与事件；"一眼看到全部通道"是父项（会话通道）那页的事。
 

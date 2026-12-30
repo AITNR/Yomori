@@ -1,0 +1,54 @@
+---
+description: 整轮任务从登记到一次结算；区分停止请求受理、脚本退出和实际收尾。
+kind: architecture
+code:
+  paths:
+    - winui3/src/Yomori.App/Services/Scripting/ScriptTaskExitCleanup.cs
+    - winui3/src/Yomori.App/Models/TaskStallGuard.cs
+    - winui3/src/Yomori.App/Services/PreviewStallDetector.cs
+    - winui3/tests/RunnerMemoryChecks/ScriptCleanupChecks.cs
+    - winui3/tests/AgentWindowChecks/PreviewStallChecks.cs
+    - docs/visual-stall-monitor.md
+    - docs/mcp-agent-integration.md
+    - winui3/src/Yomori.App/Services/YomoriMcpServer.Runs.cs
+    - winui3/src/Yomori.App/Application/Runs/RunEvidence.cs
+    - winui3/src/Yomori.App/Application/Runs/RunSessionOwner.cs
+    - winui3/src/Yomori.App/Application/Runs/RunLifecycle.cs
+    - winui3/src/Yomori.App/Application/Runs/McpRunPort.cs
+    - winui3/src/Yomori.App/Services/RunBatch.cs
+    - winui3/src/Yomori.App/Services/ScriptRunner.cs
+    - winui3/src/Yomori.Core/Domain/Runs/RunHostSettlementLedger.cs
+---
+
+# 谁能结束一次运行？
+
+不同通道可以并行；同一通道按顺序执行。`ScriptRunner` 读取旧配置不等于启用了并发组，`concurrent_group`、`concurrent_policy` 只保留兼容性。
+
+`RunSessionOwner` 管当前批次。页面和 MCP 共用这一份运行状态，日历把已认领的计划交给同一宿主。`RunBatch` 登记本机及各远程会话；启动前的观察记录不能取代真实宿主结果。
+
+## MCP 启动响应丢失，怎样查回原操作？
+
+先按 `docs/mcp-agent-integration.md` 查询 `tools/list`。当前 `YomoriMcpServer.cs` 未注册旧 `yomori_conditional_queue`，不要照搬 `receipt` 参数。工具与授权边界见 [MCP 接入](mcp.mdx)。
+
+`RunStatusAsync` 从 `RunEvidence` 读取运行状态，区别于[代理 ACK](remote.mdx)。用 `yomori_status` 的 `view=run` 查询，或用 `yomori_tasks` 的 `action=wait` 等待事件。优先核对原 `run_id`；没有它时，等待需同时指定 `channel` 和 `batch_id`。单凭通道可能查到其他运行。`RUN_NOT_FOUND` 或超时不证明未执行，不重发、不扩大为整队启动。
+
+## 停止请求受理不等于脚本退出
+
+- 预检期间可以撤回待启动的目标。已登记、尚未发命令的通道，符合条件时通过 `Fail` 和 `StartupFailure.Cancelled` 走正常结算路径，不再启动。
+- 已有命令时要区分仅停脚本、整轮停止和紧急停止。等待回执时保留延迟停止意图，不能先释放占用；继续执行前要确认还是原批次、原会话。空闲、目标未命中或写出被拒绝，不应向 MCP 报告已受理。
+- 本机查看 `ScriptRunner.CompletionReason`，区分完成、停止、失败和清理未确认。远程查看[回执与轮询](remote.mdx)。不要根据状态栏里是否包含“停止”推断结果。
+
+## 避免重复结算
+
+启动失败和正常结束都回到 `RunSessionOwner.Complete`，由 `RunLifecycle.CompletePart` 在两个阶段分别判断：
+
+1. **当前会话是否首次结算？** `RunBatch.TryCompleteAndRetire` 先让 `TryAcceptHostResult` 接纳宿主结果。只有接纳后才标记完成、释放日历绑定、通知观察者并结束停滞监控，端点租约在 `finally` 中释放。重复终态不会再次清理，观察结果也不能补造宿主终态。
+2. **整轮是否可以结束？** 发布结果或刷新界面可能同步触发其他操作，要重新核对批次身份。只有 `TryFinalizeAndRetire` 成功且仍是当前批次时才进入整轮收尾。`CompletePart` 返回 `false` 不一定表示单通道结算失败，其他通道仍在运行时也不能结束整轮。
+
+核对 `winui3/tests/RunnerMemoryChecks/RunSessionOwnerChecks.cs` 时，至少区分重复终态、下发前失败、旧回调和单通道停止。验证结果看结算次数与余下通道，不只看按钮颜色。
+
+## 卡关提醒、清理和失败重试
+
+预览静止只是排查线索；先分清没有新帧、日志停止和脚本确实无进展。`ScriptTaskExitCleanup.CloseGamesAfterScriptExit` 只处理本次任务范围内、归属可证明的目标。进程名只是候选，不能用模糊名称扩展到其他会话、任务开始前就运行的程序或上一项留下的进程。无法确认清理时，不继续后续任务或自动关机。对照 `ScriptCleanupChecks` 的隔离和失败用例。
+
+不要从面板的聚合异常直接拼重试队列。重试必须能对齐当时的通道、任务稳定标识、运行实例和逐项终态；还要重核当前配置、前序依赖及清理证据。单项交接与重启后的持久断点不是一回事。没有可靠证据时不能推断成功、自动续跑或重复已完成动作。

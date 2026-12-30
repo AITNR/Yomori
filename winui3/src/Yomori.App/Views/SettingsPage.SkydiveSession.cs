@@ -212,7 +212,7 @@ public sealed partial class SettingsPage
                 var target = SkyTarget ?? throw new CodexFailure("通道未就绪，请检查显存直连和代理。");
                 if (action == SkyAction.List)
                 {
-                    var windows = await Task.Run(() => WindowGpuCapture.ListAsync(target, ct), ct);
+                    var windows = await SkySession.ListAsync(target, ct);
                     ct.ThrowIfCancellationRequested();
                     if (epoch != _skyEpoch || SkyTarget != target) throw new CodexFailure("通道已切换，请刷新窗口。");
                     _skyListedTarget = target;

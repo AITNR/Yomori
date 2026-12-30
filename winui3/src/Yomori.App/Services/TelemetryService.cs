@@ -13,7 +13,7 @@ using Yomori.Models;
 namespace Yomori.Services;
 
 /// <summary>
-/// 使用数据遥测（计划书 docs/用户数据采集与上报计划书.md）。
+/// 使用数据遥测（见 PRIVACY.md 和 llmdoc/application/onboarding.mdx）。
 ///
 /// <para>只在主控端运行。代理模式、自检会话完全不上报也不写文件。
 /// 所有入口包 try/catch，遥测自身失败不得影响主程序。</para>

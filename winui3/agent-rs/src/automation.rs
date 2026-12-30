@@ -29,6 +29,81 @@ struct Plan {
     cursor: Option<[i32; 2]>,
     edit: Option<isize>,
 }
+impl Plan {
+    fn budget(&self, hold_ms: i32, local: bool) -> Check<Duration> {
+        if hold_ms <= 0 || !local && hold_ms > 16000 {
+            return Err("INPUT_DURATION");
+        }
+        if local { return Ok(Duration::MAX); }
+        let delay: u64 = self.rows.iter().flat_map(|r| &r.events)
+            .map(|e| if let Event::Wait(n) = e { *n } else { 0 }).sum();
+        if delay > hold_ms as u64 { return Err("INPUT_DURATION"); }
+        Ok(Duration::from_millis(hold_ms as u64))
+    }
+}
+
+// Select the route for the whole batch. A keyboard or camera command must
+// never inherit desktop mouse semantics, even after a successful click.
+fn desktop_pointer_batch(scope: &str, rows: &[Value]) -> bool {
+    scope == "desktop" && !rows.is_empty() && rows.iter().all(|row| {
+        matches!(row["type"].as_str(), Some("move" | "click" | "drag" | "scroll" | "wait"))
+    })
+}
+
+#[derive(Clone, Copy)]
+struct DesktopPointer {
+    origin: [i32; 2],
+    size: [i32; 2],
+}
+
+impl DesktopPointer {
+    fn prepare(self, o: &mut Owner, rows: &[Value], cursor: Option<[i32; 2]>, hold_ms: i32) -> Result<Job, String> {
+        // The plan is in screenshot pixels. Apply the virtual screen offset
+        // only at the native boundary, never a foreground client offset.
+        let geo = Geometry { origin: [0, 0], size: self.size, scale: [1.0; 2], relative: false };
+        let plan = plan_for(rows, false, geo, cursor, &o.held.0, None, false)?;
+        let budget = plan.budget(hold_ms, false)?;
+        o.target = None;
+        o.running = true;
+        // A drag has no window for the watchdog to verify. The owner lease,
+        // held-button deadline, disconnect and cancellation still apply.
+        o.point_job = true;
+        Ok(Job {
+            id: o.id.clone(), serial: o.serial, plan, budget,
+            target: JobTarget::Desktop(self), sky: false, relative: false,
+            gesture: None, navigation: None, screen: None, shell_v2: false,
+        })
+    }
+}
+
+enum JobTarget {
+    Window(BoundWindow),
+    Desktop(DesktopPointer),
+}
+
+impl JobTarget {
+    fn window(&self) -> Check<&BoundWindow> {
+        match self {
+            Self::Window(t) => Ok(t),
+            Self::Desktop(_) => Err("INPUT_TARGET"),
+        }
+    }
+
+    fn pointer(&self, x: i32, y: i32, action: WindowPointer) -> Result<(), String> {
+        match self {
+            Self::Window(t) => t.pointer(x, y, action),
+            Self::Desktop(d) => WindowFrames::mcp_desktop_pointer(d.origin, [x, y], action),
+        }
+    }
+
+    fn click_position(&self, x: i32, y: i32) -> Result<Option<[i32; 2]>, String> {
+        match self {
+            Self::Window(t) => t.click_position(x, y),
+            Self::Desktop(d) => Ok(WindowFrames::mcp_desktop_cursor(d.origin)),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Geometry {
     origin: [i32; 2],
@@ -431,6 +506,9 @@ pub(super) struct Owner {
     id: String,
     scope: String,
     reference: String,
+    mcp_receipt: bool,
+    delegated: bool,
+    reference_deadline: Option<Instant>,
     expires: Instant,
     cut: bool,
     last_step: Instant,
@@ -498,7 +576,7 @@ pub(crate) struct Job {
     id: String,
     serial: i32,
     plan: Plan,
-    target: BoundWindow,
+    target: JobTarget,
     sky: bool,
     relative: bool,
     budget: Duration,
@@ -509,6 +587,14 @@ impl InputState {
     }
     pub(crate) fn can_reopen_capture(&self)->bool {
         self.lease.is_none() && self.click.is_none() && self.automation.as_ref().is_none_or(|o|o.sky() && !o.running && o.held.0.is_empty() && !o.expired(Instant::now()))
+    }
+    pub(crate) fn open_transfer(&mut self, key: &str, reference: &str) -> bool {
+        if self.open_automation(key, "window", reference).is_err() { return false; }
+        if let Some(o) = self.automation.as_mut() { o.delegated = true; return true; }
+        false
+    }
+    pub(crate) fn transfer_owner(&self, key: &str) -> bool {
+        self.automation.as_ref().is_some_and(|o| o.id == key && o.delegated)
     }
     pub(crate) fn automation_busy(&self) -> bool {
         self.automation.is_some()
@@ -549,6 +635,9 @@ impl InputState {
             id: key.to_owned(),
             scope: button.to_owned(),
             reference: text.to_owned(),
+            mcp_receipt: false,
+            delegated: false,
+            reference_deadline: None,
             expires: Instant::now() + LEASE_TERM,
             cut: false,
             last_step: Instant::now(),
@@ -696,6 +785,7 @@ impl InputState {
             .filter(|o| o.id == c.key && !o.running && o.serial.checked_add(1) == Some(c.delta))
             .ok_or("INPUT_RETIRED")?;
         o.serial = c.delta;
+        o.mcp_receipt = !o.sky() && c.button == "mcp-receipt-v1";
         o.cut = false;
         o.last_step = Instant::now();
         o.refused_read=None;
@@ -708,10 +798,18 @@ impl InputState {
             o.running = true;
             o.point_job = true;
             return Ok(Job { shell_v2:false,screen:None,gesture:None,navigation:None, id:o.id.clone(),serial:o.serial,
-                plan,target:o.target.clone().unwrap(),sky:true,relative:false,budget:LEASE_TERM });
+                plan,target:JobTarget::Window(o.target.clone().unwrap()),sky:true,relative:false,budget:LEASE_TERM });
+        }
+        if c.text.len() > 65536 { return Err("INPUT_COUNT".into()); }
+        let rows: Vec<Value> = serde_json::from_str(&c.text).map_err(|_| "INPUT_SHAPE")?;
+        if desktop_pointer_batch(&o.scope, &rows) {
+            let (origin, size) = WindowFrames::mcp_desktop_layout()?;
+            let cursor = WindowFrames::mcp_desktop_cursor(origin);
+            return DesktopPointer { origin, size }.prepare(o, &rows, cursor, c.hold_ms);
         }
         let scene = if o.monitor() {Some(frames.desk_scene(&o.reference,&c.button,None)?)} else {None};
         let target = if let Some(s)=&scene {s.target().clone()} else {frames.automation_target(source, &o.reference, &c.button)?};
+        if source == "window" { o.reference_deadline = Some(frames.input_reference_deadline(&o.reference)?); }
         if o.target.as_ref().is_some_and(|t| t != &target) && (!o.held.0.is_empty() || !o.desktop())
         {
             return Err("INPUT_TARGET".into());
@@ -725,11 +823,9 @@ impl InputState {
             let events = o.held.0.iter().copied().rev().map(Event::Up).collect();
             let plan = Plan { rows: vec![Row { events, cost: 0 }], cursor: None, edit: None };
             o.running = true;
-            return Ok(Job { shell_v2:false,screen:None,gesture:None,navigation:None, id: o.id.clone(), serial: o.serial, plan, target, sky: true,
+            return Ok(Job { shell_v2:false,screen:None,gesture:None,navigation:None, id: o.id.clone(), serial: o.serial, plan, target: JobTarget::Window(target), sky: true,
                 relative: false, budget: Duration::from_millis(c.hold_ms as u64) });
         }
-        if c.text.len() > 65536 { return Err("INPUT_COUNT".into()); }
-        let rows: Vec<Value> = serde_json::from_str(&c.text).map_err(|_| "INPUT_SHAPE")?;
         if o.sky() && !o.detailed() && rows.iter().any(|row| {
             let keys = row["keys"].as_array().into_iter().flatten().filter_map(Value::as_str);
             let mods = row["modifiers"].as_array().into_iter().flatten().filter_map(Value::as_str);
@@ -811,19 +907,7 @@ impl InputState {
             }
             None
         };
-        if c.hold_ms <= 0 || !o.local() && c.hold_ms > 16000 {
-            return Err("INPUT_DURATION".into());
-        }
-        let budget = if o.local() { Duration::MAX } else { Duration::from_millis(c.hold_ms as u64) };
-        let delay: u64 = plan
-            .rows
-            .iter()
-            .flat_map(|r| r.events.iter())
-            .map(|e| if let Event::Wait(n) = e { *n } else { 0 })
-            .sum();
-        if !o.local() && delay > c.hold_ms as u64 {
-            return Err("INPUT_DURATION".into());
-        }
+        let budget = plan.budget(c.hold_ms, o.local())?;
         if o.scope == "sky-r3" {
             let snapshot = frames.pinned_clock(&o.reference)?;
             if !o.held.0.is_empty() && o.switched() { return Err("INPUT_TARGET".into()); }
@@ -840,14 +924,14 @@ impl InputState {
             id: o.id.clone(),
             serial: o.serial,
             plan,
-            target,
+            target: JobTarget::Window(target),
             sky: o.sky(),
             relative: geo.relative,
             budget,
         })
     }
 }
-fn apply(o: &mut Owner, t: &BoundWindow, e: &Event, edit: Option<isize>) -> Result<(), String> {
+fn apply(o: &mut Owner, t: &JobTarget, e: &Event, edit: Option<isize>) -> Result<(), String> {
     match *e {
         Event::Down(k) => {
             if o.held.0.is_empty() {
@@ -874,6 +958,7 @@ fn apply(o: &mut Owner, t: &BoundWindow, e: &Event, edit: Option<isize>) -> Resu
         Event::Relative(x, y) if o.local() => desktop::live_relative(x, y)?,
         Event::Relative(x, y) => desktop::window_relative(x, y)?,
         Event::Text(ch) => {
+            let t = t.window()?;
             if edit.is_none() || (if o.local() { t.live_edit() } else { t.edit_target(o.detailed()) }) != edit {
                 return Err("INPUT_FOCUS".into());
             }
@@ -932,7 +1017,7 @@ impl Job {
                     }
                     let focused = if self.budget==Duration::MAX && navigation.is_none() && gesture.is_none() &&
                         matches!(e,Event::Down(Held::Key(..))|Event::Text(_)) {
-                        Some(self.target.accessible_focus(matches!(e,Event::Text(_))).ok_or("INPUT_FOCUS")?)
+                        Some(self.target.window()?.accessible_focus(matches!(e,Event::Text(_))).ok_or("INPUT_FOCUS")?)
                     } else { None };
                     let wait = if let Event::Wait(ms) = *e {
                         Some(Instant::now() + Duration::from_millis(ms))
@@ -956,6 +1041,9 @@ impl Job {
                         o.last_step = Instant::now();
                         if (o.cut || o.switched()) && !matches!(e,Event::Up(_)) {return Err("INPUT_INTERRUPTED".into());}
                         if let Some(until) = wait {
+                            if o.reference_deadline.is_some_and(|at| Instant::now() >= at) {
+                                return Err("INPUT_REF_EXPIRED".into());
+                            }
                             if o.local() && !o.held.0.is_empty() {
                                 if let Some(s) = self.screen.as_ref() {
                                     if s.generation_current().is_err() {
@@ -965,7 +1053,7 @@ impl Job {
                                         return Err("INPUT_INTERRUPTED".into());
                                     }
                                 }
-                                if !o.point_job && !self.target.sky_focus_safe() { return Err("INPUT_FOCUS".into()); }
+                                if !o.point_job && !self.target.window()?.sky_focus_safe() { return Err("INPUT_FOCUS".into()); }
                             }
                             drop(guard);
                             let left = until.saturating_duration_since(Instant::now());
@@ -988,7 +1076,21 @@ impl Job {
                         if gesture.is_none() && !matches!(e,Event::Up(_)) {
                             if let Some(s)=self.screen.as_ref(){s.generation_current()?;}
                         }
-                        if let Some(n)=navigation.as_ref().filter(|_|!matches!(e,Event::Up(_))) {
+                        if let JobTarget::Desktop(d) = &self.target {
+                            // Switching applications or opening Start is normal. Only the
+                            // desktop itself matters. Never gate a pending button release.
+                            if !matches!(e, Event::Up(_)) {
+                                if WindowFrames::mcp_desktop_layout()? != (d.origin, d.size) {
+                                    return Err("INPUT_POSITION".into());
+                                }
+                                if !WindowFrames::modifiers_current(o.modifiers()) {
+                                    return Err("INPUT_MODIFIERS".into());
+                                }
+                                if cursor.take().is_some_and(|p| WindowFrames::mcp_desktop_cursor(d.origin) != Some(p)) {
+                                    return Err("INPUT_CURSOR".into());
+                                }
+                            }
+                        } else if let Some(n)=navigation.as_ref().filter(|_|!matches!(e,Event::Up(_))) {
                             if started.elapsed()>=self.budget || cancel(){return Err("INPUT_INTERRUPTED".into());}
                             n.verify(o.modifiers())?;
                         } else if let Some(g)=gesture.as_ref().filter(|_|!matches!(e,Event::Up(_))) {
@@ -997,12 +1099,12 @@ impl Job {
                             if let Some(p)=cursor.take(){if !g.cursor_matches(p){return Err("INPUT_CURSOR".into());}}
                         } else if self.sky && o.detailed() && matches!(e, Event::Down(Held::Key(..)) | Event::Text(_)) {
                             if let Some(focus)=focused {
-                                if self.target.live_focus()!=Some(focus) {return Err("INPUT_FOCUS".into());}
+                                if self.target.window()?.live_focus()!=Some(focus) {return Err("INPUT_FOCUS".into());}
                             }
-                            WindowFrames::verify_keyboard_target(&self.target, o.desktop(), o.modifiers(), o.local())?;
+                            WindowFrames::verify_keyboard_target(self.target.window()?, o.desktop(), o.modifiers(), o.local())?;
                         } else if !matches!(e, Event::Up(_)) {
                             let (mode, _, _, _, _) = WindowFrames::automation_geometry(
-                                &self.target,
+                                self.target.window()?,
                                 o.desktop(),
                                 o.dragging(),
                                 o.modifiers(), o.local(),
@@ -1013,10 +1115,13 @@ impl Job {
                                 return Err("INPUT_MODE".into());
                             }
                             if let Some(point) = cursor.take() {
-                                if self.target.pointer_position() != Some(point) {
+                                if self.target.window()?.pointer_position() != Some(point) {
                                     return Err("INPUT_CURSOR".into());
                                 }
                             }
+                        }
+                        if !matches!(e, Event::Up(_)) && o.reference_deadline.is_some_and(|at| Instant::now() >= at) {
+                            return Err("INPUT_REF_EXPIRED".into());
                         }
                         if cancel() || o.expired(Instant::now()) {
                             return Err("INPUT_INTERRUPTED".into());
@@ -1073,7 +1178,8 @@ impl Job {
                         _ => i64::from(failure_code(&error)),
                     });
                 }
-                let code=if self.budget==Duration::MAX && attempted && !in_api { 7 } else { failure_code(&error) };
+                let code=if (self.budget==Duration::MAX || !self.sky) && attempted && !in_api { 7 }
+                    else if !self.sky && error == "INPUT_REF_EXPIRED" { 8 } else { failure_code(&error) };
                 failure = Some((code, attempted));
                 statuses.push("interrupted");
             } else {
@@ -1102,7 +1208,7 @@ impl Job {
         let floor = ticks()?;
         crate::gpu_direct_capture::notify_input_activity();
         let mut report = json!({"serial":self.serial,"statuses":statuses,"dispatched":sent,"held":o.held.0.len(),"ticks":floor,"first_us":first,"elapsed_us":started.elapsed().as_micros() as u64});
-        if o.detailed() {
+        if o.detailed() || o.mcp_receipt {
             let (reason, attempted) = failure.unwrap_or((0, false));
             report["reason"] = json!(reason);
             report["attempted"] = json!(attempted);
@@ -1142,6 +1248,90 @@ mod tests {
         assert!(held.0.is_empty());
         (events, now)
     }
+    #[test]
+    fn mcp_desktop_route_is_exclusive_to_screen_pointer_batches() {
+        let mouse = json!({"type":"move","x":1024,"y":576});
+        let rows = [mouse.clone(), json!({"type":"wait","ms":40}), json!({"type":"click"})];
+        assert!(desktop_pointer_batch("desktop", &rows));
+        assert!(!desktop_pointer_batch("desktop", &[]));
+        for scope in ["window", "sky", "sky-desktop-r2", "sky-monitor-r5"] {
+            assert!(!desktop_pointer_batch(scope, &rows));
+        }
+        for kind in ["move_relative", "press", "hold", "release", "text", "unknown"] {
+            assert!(!desktop_pointer_batch("desktop", &[mouse.clone(), json!({"type":kind})]));
+        }
+    }
+
+    #[test]
+    fn mcp_shell_mouse_uses_screen_pixels_without_window_or_capture() {
+        let mut state = InputState::default();
+        let id = "d".repeat(32);
+        state.open_automation(&id, "desktop", "").unwrap();
+        let desktop = DesktopPointer { origin: [-800, 0], size: [1920, 1080] };
+        let rows = [
+            json!({"type":"move","x":1024,"y":576}),
+            json!({"type":"click","x":1073,"y":1056}),
+            json!({"type":"wait","ms":150}),
+            json!({"type":"move","x":{"relative":-177},"y":504}),
+            json!({"type":"click","count":2}),
+            json!({"type":"scroll","dx":120,"dy":-240}),
+            json!({"type":"drag","points":[{"x":800,"y":400},{"x":1919,"y":1079}]}),
+        ];
+        assert!(desktop_pointer_batch("desktop", &rows));
+        let o = state.automation.as_mut().unwrap();
+        let job = desktop.prepare(o, &rows, None, 16000).unwrap();
+        assert!(matches!(&job.target, JobTarget::Desktop(_)) && !job.supervised());
+        assert!(o.target.is_none() && o.point_job && o.running);
+        let r = &job.plan.rows;
+        assert_eq!(r[0].events[0], Event::Move([1024, 576]));
+        assert_eq!(r[1].events[0], Event::Move([1073, 1056]));
+        assert_eq!(r[3].events[0], Event::Move([896, 504]));
+        assert_eq!(r[4].cost, 2);
+        assert!(r[5].events.contains(&Event::Wheel([896, 504], -240, false)));
+        assert!(r[5].events.contains(&Event::Wheel([896, 504], 120, true)));
+        assert_eq!(r[6].events.last(), Some(&Event::Hit([1919, 1079])));
+        let (edges, _) = trace(&job.plan);
+        assert_eq!(edges.len(), 8);
+        // Simulate a watchdog tick between drag down and up. No native input.
+        let button = Held::Button(WindowButton::Left);
+        o.held.press(button, |_, _| Ok(())).unwrap();
+        o.held_since = Some(Instant::now());
+        state.watch_automation().unwrap();
+        let o = state.automation.as_mut().unwrap();
+        assert!(o.dragging() && !o.cut);
+        o.held.release(button, |_, up| { assert!(up); Ok(()) }).unwrap();
+        o.held_since = None;
+        state.stop_automation(Some(&id)).unwrap();
+        assert!(state.recovery_clear());
+    }
+
+    #[test]
+    fn desktop_pointer_rejects_bad_geometry_before_start_and_cancels_without_replay() {
+        let mut state = InputState::default();
+        state.open_automation(&"e".repeat(32), "desktop", "").unwrap();
+        let o = state.automation.as_mut().unwrap();
+        let d = DesktopPointer { origin: [0, 0], size: [1920, 1080] };
+        let click = json!({"type":"click","button":"right"});
+        let p = [click.clone(), json!({"type":"move","x":1920,"y":200})];
+        assert_eq!(d.prepare(o, &p, Some([0, 0]), 16000).err().as_deref(), Some("INPUT_POSITION"));
+        assert_eq!(d.prepare(o, &p[..1], None, 16000).err().as_deref(), Some("INPUT_CURSOR"));
+        assert_eq!(d.prepare(o, &p[..1], Some([2, 1]), 1).err().as_deref(), Some("INPUT_DURATION"));
+        assert!(!o.running && !o.point_job);
+        let rows = [click, json!({"type":"wait","ms":10})];
+        let job = d.prepare(o, &rows, Some([896, 504]), 16000).unwrap();
+        assert_eq!(job.plan.cursor, Some([896, 504]));
+        let state = Mutex::new(state);
+        let interrupted = AtomicBool::new(true);
+        let raw = job.run(&state, || interrupted.swap(false, Ordering::Relaxed)).unwrap();
+        let report: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(report["statuses"], json!(["interrupted", "skipped"]));
+        assert_eq!(report["dispatched"], 0);
+        assert_eq!(report["held"], 0);
+        let guard = state.lock().unwrap();
+        let owner = guard.automation.as_ref().unwrap();
+        assert!(!owner.running && !owner.point_job);
+    }
+
     #[test]
     fn local_plan_preserves_axes_holds_and_release() {
         let button = Held::Button(WindowButton::Left);
@@ -1377,7 +1567,7 @@ mod tests {
         let state = Mutex::new(state);
         // No native events: the synthetic empty row completes before the second
         // row encounters a zero budget. The third row must not be started.
-        let job = Job { shell_v2:false,screen:None,gesture:None,navigation:None,id, serial: 1, target: BoundWindow::fixture(), sky: true, relative: false,
+        let job = Job { shell_v2:false,screen:None,gesture:None,navigation:None,id, serial: 1, target: JobTarget::Window(BoundWindow::fixture()), sky: true, relative: false,
             budget: Duration::ZERO, plan: Plan { cursor: None, edit: None, rows: vec![
                 Row { cost: 1, events: vec![] },
                 Row { cost: 1, events: vec![Event::Wait(1)] },

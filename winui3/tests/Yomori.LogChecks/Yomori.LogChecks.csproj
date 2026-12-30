@@ -11,9 +11,18 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\Yomori.Core\Yomori.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="AgentSessionGatewayFaultOrderingChecks.cs" />
+    <Compile Include="TaskLogPanelRuleChecks.cs" />
     <Compile Include="PerformanceRegressionChecks.cs" />
     <Compile Include="WorkingSetTrimChecks.cs" />
+    <Compile Include="ExtensionManifestChecks.cs" />
+    <Compile Include="RawLogArchiveChecks.cs" />
+    <Compile Include="..\..\src\Yomori.App\Modules\Extensions\*.cs" />
     <Compile Include="WorkingSetTrimDispatchStubs.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\WorkingSetTrimScheduler.cs;..\..\src\Yomori.App\Services\WorkingSetTrimmer.cs" />
     <Compile Include="AgentTestStubs.cs" />
@@ -31,6 +40,7 @@
     <Compile Include="..\..\src\Yomori.App\Models\TaskCompatibilityGuard.cs" Link="Production\Models\TaskCompatibilityGuard.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\TaskTypeModels.cs" Link="Production\Models\TaskTypeModels.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\*LogAdapter.cs" />
+    <Compile Include="..\..\src\Yomori.App\Modules\ScriptAdapters\Contracts\*.cs;..\..\src\Yomori.App\Modules\ScriptAdapters\BuiltInCatalog.cs;..\..\src\Yomori.App\Modules\ScriptAdapters\BuiltIns\**\*AdapterDescriptor.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\ExternalLogModels.cs" Link="Production\Models\ExternalLogModels.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LogDisplayRule.cs" Link="Production\Models\LogDisplayRule.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\ExternalLogGrammar.cs" Link="Production\Models\ExternalLogGrammar.cs" />
@@ -46,7 +56,7 @@
     <Compile Include="..\..\src\Yomori.App\Services\AgentProtocol.cs" Link="Production\Services\AgentProtocol.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\MstscaxHostIpc.cs" Link="Production\Services\MstscaxHostIpc.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentKeyStore.cs;..\..\src\Yomori.App\Services\AgentSessionServer.cs" />
-    <Compile Include="..\..\src\Yomori.App\Services\AgentSessionManager.cs;..\..\src\Yomori.App\Services\AgentSessionGateway.cs;..\..\src\Yomori.App\Services\AgentLogProjector.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\AgentSessionManager.cs;..\..\src\Yomori.App\Services\ChannelSessionRegistry.cs;..\..\src\Yomori.App\Services\ChannelGatewayFactory.cs;..\..\src\Yomori.App\Services\ChannelSessionRelease.cs;..\..\src\Yomori.App\Services\AgentSessionGateway.cs;..\..\src\Yomori.App\Services\AgentLogProjector.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentArtifactSink.cs;..\..\src\Yomori.App\Services\ArtifactFileWriter.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\LaunchPresetStore.cs;..\..\src\Yomori.App\Services\OneDragonInstallation.cs;..\..\src\Yomori.App\Services\AppPaths.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\IRdpChannelGateway.cs" Link="Production\Services\IRdpChannelGateway.cs" />
@@ -54,7 +64,7 @@
     <Compile Include="..\..\src\Yomori.App\Services\RuntimeStatsManager.cs" Link="Production\Services\RuntimeStatsManager.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\RuntimeStatsTimeline.cs;..\..\src\Yomori.App\Services\StatsSourcePlanner.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ExternalLogPipeline.cs" Link="Production\Services\ExternalLogPipeline.cs" />
-    <Compile Include="..\..\src\Yomori.App\Services\ExternalLogStore.cs;..\..\src\Yomori.App\Services\TaskLogFindings.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\ExternalLogStore.cs;..\..\src\Yomori.App\Services\RawLogArchive.cs;..\..\src\Yomori.App\Services\LogAnalysisIdentity.cs;..\..\src\Yomori.App\Services\TaskLogFindings.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\TaskLogModel.cs" Link="Production\Services\TaskLogModel.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\TaskLogModelInput.cs;..\..\src\Yomori.App\Services\TaskLogModelProcess.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\TaskLogGpu\TaskLogModelJudgment.cs" Link="Production\Services\TaskLogGpu\TaskLogModelJudgment.cs" />

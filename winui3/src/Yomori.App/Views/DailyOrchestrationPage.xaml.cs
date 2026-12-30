@@ -21,7 +21,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
 {
     private enum PlanScope { Date, Weekly, Daily }
 
-    private static MainViewModel VM => App.ViewModel;
+    private static ICalendarPage VM => App.Calendar;
     private static readonly StringComparer Ids = StringComparer.OrdinalIgnoreCase;
     private static DateOnly Today => DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local);
     private static Visibility Show(bool visible) => visible ? Visibility.Visible : Visibility.Collapsed;
@@ -194,7 +194,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
         CancelDrag();
         try
         {
-            var editor = new CalendarEditor(VM.CalendarPlans);
+            var editor = VM.CreateCalendarEditor();
             var saved = editor.Document;
             _ready = true;
             _conflict = keepDraft && _editor is not null && saved.Revision != _document.Revision;
@@ -542,7 +542,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
     private async void OnPreview(object sender, RoutedEventArgs args) => await WithDialog(async () =>
     {
         if (!Single || _day != Today || Dirty || !Editable) return;
-        var saved = VM.CalendarPlans.Read();
+        var saved = VM.ReadCalendar();
         if (_editor is null || saved.Revision != _editor.Document.Revision) { ReportConflict(); return; }
         var selected = SelectedSlot();
         if (selected is null)

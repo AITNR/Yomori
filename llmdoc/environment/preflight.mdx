@@ -1,0 +1,59 @@
+---
+description: 代理在线与派发就绪的区别，预检时取消单个通道、本机修复与远程只读边界。
+kind: guide
+code:
+  paths:
+    - winui3/src/Yomori.App/Services/RdpSessionService.cs
+    - winui3/src/Yomori.App/Services/LocalUserDirectory.cs
+    - winui3/src/Yomori.App/Services/LocalGroupMembershipService.cs
+    - winui3/src/Yomori.App/Services/LocalUserPasswordPolicy.cs
+    - winui3/src/Yomori.App/Services/RdpBundledWrapper.cs
+    - winui3/src/Yomori.App/Services/RdpUnlockService.cs
+    - winui3/agent-rs/tests/golden.rs
+    - winui3/src/Yomori.App/Application/Runs/AgentPreflight.cs
+    - winui3/src/Yomori.App/Services/AgentStartGate.cs
+    - winui3/src/Yomori.App/Services/AgentSessionServer.cs
+    - winui3/src/Yomori.App/Services/AgentProtocol.cs
+    - winui3/src/Yomori.App/Services/AgentAutoStartTask.cs
+    - winui3/src/Yomori.App/Services/ChannelAgentDeployment.cs
+    - winui3/src/Yomori.App/Services/AgentAutoDeploy.cs
+    - winui3/agent-rs/src/proto.rs
+    - winui3/agent-rs/src/session.rs
+    - winui3/tests/ProcessHelperChecks/Program.cs
+    - winui3/tests/RunnerMemoryChecks/AgentPreflightChecks.cs
+---
+
+# 代理在线仍不能派发，先检查什么？
+
+在线只说明有连接。先确认连接属于预期账户和会话，再核对代理载荷、登录自启任务及触发器、启动配置和当前连接。准备就绪之后仍要核对[命令回执](../execution/remote.mdx)和任务进度。远程桌面是否正在展示画面不能替代这些证据。
+
+## 沿预检调用链定位
+
+1. `RunSessionOwner.StartCheckedAsync` 在等待前登记待启动范围。预检时只取消一个通道，会移除该目标；本机和其他未取消的任务仍可继续。整轮停止则使原请求失效。
+2. `AgentPreflight.EnsureAsync` 捕获原目标，经过串行入口后并行检查各通道。等待、弹窗返回和修复前后均需验证有效性；同名但已替换的目标不能继承旧检查结果。
+3. 禁止交互时，有缺口就返回 `Missing`。远程检查只读；选择修复只处理仍在本次范围中的本机缺口，之后重新检查，而非把修复结束当作在线证明。
+4. 区分用户取消 `Cancelled`、目标过期 `Stale` 与未就绪。不要弹出旧目标的修复提示，也不要把预检阶段的取消变成一次实际启动。
+
+验证：`RunnerMemoryChecks` 中的 `AgentPreflightChecks` 与 `RunSessionOwnerChecks`。协议细节见 `winui3/docs/agent-protocol.md`。
+
+## 登录自启任务不存在，还是查询失败？
+
+`AgentAutoStartTask` 区分存在、确定缺失与未知。首次登录没有任务可以是正常情况；命令行退出码 1 加乱码不能证明不存在。对无法解释且非明确拒绝访问的根目录查询，只读复核同名任务，`GetTask` 的 `0x80070002` 才是该回退路径的缺失证据。已有任务仍需核对 XML 与归属。读超时、服务异常、无效 XML 都不能当作覆盖许可。参见 `ProcessHelperChecks`。
+
+## Rust 代理与主控如何对齐？
+
+先比对 `AgentProtocol.cs` 和 `agent-rs/src/proto.rs` 中的字段、缺省值与能力声明，再查 `AgentSessionServer` 和 `session.rs` 的握手、代次及断线处理。旧版本缺事件是未知，不是退出成功。区分打包副本、部署目录、登录任务实际启动的文件和在线进程；文件哈希相同也不能替代当前登录会话与命令回执。
+
+## 部署、登录与任务权限
+
+目标用户交互会话中的登录任务使用 `InteractiveToken` 和 `HighestAvailable`，不是以 SYSTEM 代替用户。注册后重读触发器、身份和入口；定向修复失败不偷偷改为快捷方式。任务与网络读写分开，断线不等于脚本终止，不能向离线目标积压启动命令。协议用 `agent-rs/tests/golden.rs` 和主控夹具对照。
+
+本机候选列表排除主控账户，不据此清除已有选择或拒绝远程同名用户。授权前重核目标和 SID，已存在的组关系不算本次新增。密码标记、组成员关系、重新登录后的令牌和实际登录是不同状态。对本机已添加账户恢复密码策略时，若会导致立即过期，应在批量写入前停止。
+
+服务端准备状态不等于登录成功。随包 DLL 和 INI 来源分别核实，不按单一版本段归因。查 `RdpUnlockService` 的手选、本机、随包与在线配置分支；RDP 的下载策略不跟随脚本镜像开关。
+
+## 系统检查与补偿边界
+
+只读检测、用户确认、实际修改和登录复验分开。系统版本不能单独决定能否连接；服务状态、监听器、版本和 INI 覆盖也不等于目标账号能登录。配置版本段相同而 DLL 或 INI 整体不同，不能据此认定故障根因。来源和固定版本查 `winui3/third_party/rdpwrap/README.md`。
+
+排查变更失败时，先核对原操作记录、备份、实际状态和仍在运行的工具。读取失败保留未知，已有第三方接管、状态冲突或结果未明时停下，不能覆盖或并行回滚。还原只针对本轮确认改变的项目；账户授权、服务、程序部署和会话登录各自取证。涉及真实机器的验证需另行授权。

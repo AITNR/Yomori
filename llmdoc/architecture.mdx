@@ -1,0 +1,43 @@
+---
+description: Yomori 四层九域的依赖方向；从 WinUI 页面或 MCP 定位用例、领域规则与真实执行宿主。
+kind: architecture
+code:
+  paths:
+    - winui3/src/Yomori.App/App.xaml.cs
+    - winui3/src/Yomori.App/ViewModels/PageContracts.cs
+    - winui3/src/Yomori.App/Yomori.App.csproj
+    - winui3/src/Yomori.Core/Yomori.Core.csproj
+---
+
+# 新功能放在哪一层？
+
+Yomori 在进程内分离界面和业务。`Yomori.App` 引用 `Yomori.Core`，依赖方向不能倒转。四层是职责划分，不是四个服务；Rust 会话代理仍在目标会话执行，原生图形路径也没有搬进 Core。
+
+以“开始任务”为例，先看 `winui3/src/Yomori.App/App.xaml.cs` 怎样组装对象，再追这一条链：
+
+1. **调用入口**：页面通过页面契约接收交互；MCP 将请求交给 `McpTaskStart` 或 `McpQueue`。不要从页面或协议处理器反查全局主 VM。
+2. **业务**：`Yomori.App/Application` 中的用例持有跨步骤状态。`McpRunPort` 使用已有的 `owner.Runs`，并不另建队列。可独立计算的规则放到 Core，如 `Domain/Runs` 下的派发与结算判断。
+3. **能力接口**：用例只请求检查、写命令、发布等必要能力。先看调用方实际需要什么，再决定是否扩展接口。
+4. **适配实现**：主 VM 仍负责界面投影和真实宿主接线；`RunChannelCoreAsync`、代理网关及本机脚本运行器提供实际执行能力。新业务分支不要仅为复用这些能力而写回主 VM。
+
+## 按业务问题选入口
+
+| 要改什么 | 先读 | 不要混淆 |
+| --- | --- | --- |
+| 任务管理 | [草稿与撤销](tasks/edit.mdx) | 集合位置和执行顺序 |
+| 计划调度 | [日历认领](scheduling/calendar.mdx) | 到点和获得执行权 |
+| 脚本管理 | [目录与安装](scripts/catalog.mdx)、[适配热更新](scripts/adaptations.mdx) | 安装结果和任务引用 |
+| 执行环境 | [代理预检](environment/preflight.mdx) | 在线和可派发 |
+| 任务执行 | [批次](execution/lifecycle.mdx)、[远程回执](execution/remote.mdx)、[MCP](execution/mcp.mdx) | 停止受理和结算 |
+| 远程桌面 | [画面租约](desktop/surface.mdx)、[取帧](desktop/capture.mdx)、[恢复](desktop/recovery.mdx) | 窗口和连接 |
+| 日志与反馈 | [展示与归档](feedback/logs.mdx)、[模型生命周期](feedback/model.mdx) | 文案和终态 |
+| 应用管理 | [配置保存](application/save.mdx)、[应用更新](application/updates.mdx)、[向导和隐私](application/onboarding.mdx) | 写盘、刷新和实际生效 |
+| AI 操控 | [会话](skydive/session.mdx)、[占用](skydive/ownership.mdx)、[媒体](skydive/media.mdx)、[输入证据](skydive/input-evidence.mdx) | 能看、能控制和操作生效 |
+
+修改前对照实际调用方和[验证入口](development/checks.mdx)。若旧计划与当前分支不一致，以源码和可复现的行为为准。
+
+## 哪些边界必须保留？
+
+生产宿主只登记一次。对照观察可以记录派发、送达和执行的差异，不能发命令、推测终态或另行结算。页面渲染和测试替身不拥有任务；扩展目录的只读预检也不是加载或执行插件。以业务规则的实际调用者和独立回归为准，不能用主 VM 行数代替边界验收。
+
+界面更新先检查线程与页面代次。主动切换可以播放过渡；后台日志、统计刷新和每一帧视频不应反复触发入场动画。关动画不能破坏拖放或键盘操作。

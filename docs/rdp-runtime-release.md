@@ -1,5 +1,7 @@
 # 接入已发布的 FreeRDP 运行时
 
+> 使用的是哪个运行时，先查[依赖锁](../winui3/native-deps/rdp-runtime.lock.json)与本次构建日志。区分打包、协商与真实呈现的验证方法见[桌面恢复](../llmdoc/desktop/recovery.mdx)。
+
 Yomori 的 Windows x64 构建默认使用 [Yomori-core/rdp-runtime v0.1.0-rc.2](https://github.com/Yomori-core/rdp-runtime/releases/tag/v0.1.0-rc.2) 中的原生桥接和运行时。安装版和便携版仍在应用目录携带相同的原生 DLL，不写系统 DLL，也不需要额外安装依赖。
 
 - `winui3/native-deps/rdp-runtime.lock.json` 同时锁定 Windows x64 发布包、验证工具提交和发布包和验证文件的 SHA-256；更新时一起修改锁并做同样的包体验证。

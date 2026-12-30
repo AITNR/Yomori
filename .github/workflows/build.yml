@@ -113,6 +113,7 @@ jobs:
       - name: 校验 CI 与打包静态约定
         shell: pwsh
         run: |
+          ./winui3/tests/verify_skydive_payloads.ps1
           python winui3/tests/verify_packaging.py
           if ($LASTEXITCODE -ne 0) { throw 'CI 与打包静态回归失败' }
           python winui3/tests/test_ci_parallel.py
@@ -254,7 +255,9 @@ jobs:
           rustup toolchain install 1.95.0 --profile minimal --no-self-update
           if ($LASTEXITCODE) { throw 'Skydive toolchain' }
           $manifest = 'winui3/skydive-rs/Cargo.toml'
-          cargo +1.95.0 test --locked --release --manifest-path $manifest | Tee-Object -Variable skydiveTests
+          $target = 'x86_64-pc-windows-msvc'
+          $peer = "winui3/skydive-rs/target/$target/release/yomori-skydive.exe"
+          cargo +1.95.0 test --locked --release --target $target --manifest-path $manifest | Tee-Object -Variable skydiveTests
           if ($LASTEXITCODE -or ($skydiveTests -join "`n") -notmatch 'test result: ok\. [1-9][0-9]* passed' -or
               -not ($skydiveTests -match 'first_fragment_and_batch_stop_survive_native_aggregation ... ok') -or
               -not ($skydiveTests -match 'disconnect_fences_video_even_without_data_messages ... ok') -or
@@ -264,13 +267,22 @@ jobs:
               -not ($skydiveTests -match 'native_session_and_steering ... ok') -or
               -not ($skydiveTests -match 'upstream_bootstrap_contract ... ok') -or
               -not ($skydiveTests -match 'mute_stale_and_epoch_fences ... ok')) { throw 'Skydive offline protocol checks' }
-          cargo +1.95.0 build --release --locked --manifest-path $manifest
+          cargo +1.95.0 build --release --locked --target $target --manifest-path $manifest
           if ($LASTEXITCODE) { throw 'Skydive peer build' }
-          python winui3/tests/skydive_sandbox_smoke.py sky-native/Release/YomoriSkydive.dll winui3/skydive-rs/target/release/yomori-skydive.exe
+          foreach ($path in @($peer, 'sky-native/Release/YomoriSkydive.dll')) {
+            $image = [System.Reflection.PortableExecutable.PEReader]::new([IO.File]::OpenRead((Resolve-Path $path).Path))
+            try {
+              if ($image.PEHeaders.CoffHeader.Machine -ne [System.Reflection.PortableExecutable.Machine]::Amd64) {
+                throw "Skydive requires an x64 image: $path"
+              }
+            } finally { $image.Dispose() }
+          }
+          python winui3/tests/skydive_sandbox_smoke.py sky-native/Release/YomoriSkydive.dll $peer
           if ($LASTEXITCODE) { throw 'Skydive AppContainer runtime gate failed' }
           python winui3/tools/skydive_notices.py Skydive-NOTICES.txt
           if ($LASTEXITCODE) { throw 'Skydive dependencies' }
-          "YOMORI_SKY_PEER_SHA256=$((Get-FileHash winui3/skydive-rs/target/release/yomori-skydive.exe).Hash)" >> $env:GITHUB_ENV
+          "YOMORI_SKY_PEER_SHA256=$((Get-FileHash -LiteralPath $peer).Hash)" >> $env:GITHUB_ENV
+          "YOMORI_SKY_PEER_PATH=$peer" >> $env:GITHUB_ENV
           "YOMORI_SKY_NATIVE_SHA256=$((Get-FileHash sky-native/Release/YomoriSkydive.dll).Hash)" >> $env:GITHUB_ENV
 
       - name: 验证受控窗口绘制对照（不发送输入）
@@ -302,8 +314,12 @@ jobs:
         shell: pwsh
         run: |
           cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --lib window_capture::gpu::sky_probe:: -- --include-ignored | Tee-Object -Variable skyTests
-          if ($LASTEXITCODE -ne 0 -or -not ($skyTests -match 'test result: ok\. 2 passed')) { throw 'Skydive 观察绑定或配套回执检查失败或未执行' }
-          Copy-Item winui3/skydive-rs/target/release/yomori-skydive.exe, sky-native/Release/YomoriSkydive.dll, Skydive-NOTICES.txt -Destination ci-build -ErrorAction Stop
+          if ($LASTEXITCODE -ne 0 -or -not ($skyTests -match '^test result: ok\. 2 passed; 0 failed; 0 ignored;') -or
+              -not ($skyTests -match '^test window_capture::gpu::sky_probe::sky_frame_requires_current_epoch_and_exact_observation \.\.\. ok$') -or
+              -not ($skyTests -match '^test window_capture::gpu::sky_probe::paired_probe_hash_and_pipe \.\.\. ok$')) {
+            throw 'Skydive 观察绑定或配套回执检查失败或未执行'
+          }
+          Copy-Item -LiteralPath $env:YOMORI_SKY_PEER_PATH, 'sky-native/Release/YomoriSkydive.dll', 'Skydive-NOTICES.txt' -Destination ci-build -ErrorAction Stop
 
       - name: 验证 RDP Wrapper 首次部署目录权限
         shell: pwsh
@@ -690,6 +706,8 @@ jobs:
             if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "安装验证 $case 找不到 $exe" }
             if (Test-Path -LiteralPath $model) { throw "安装验证 $case 发现随包模型目录" }
             ./winui3/tools/stage_shared_rdp.ps1 -VerifyDir $app -Manifest 'winui3/src/Yomori.RdpNative/build/Release/shared-rdp-files.json'
+            Write-Host "安装验证 $case：核对核心程序集和依赖清单"
+            ./winui3/tools/verify_modular_artifacts.ps1 -SourceDir 'dist/app' -VerifyDir $app
           }
 
           if (Test-Path -LiteralPath $defaultExe) { throw '安装验证需要干净的默认目录' }
@@ -728,10 +746,21 @@ jobs:
           }
           if (Test-Path -LiteralPath $defaultExe) { throw '覆盖安装在默认目录产生了第二份程序' }
 
-      - name: 验证便携包内的 13 个共享 FreeRDP DLL
+      - name: 验证便携包内的 13 个共享 FreeRDP DLL、核心程序集和依赖清单
         shell: pwsh
         run: |
           ./winui3/tools/stage_shared_rdp.ps1 -VerifyZip 'dist/${{ steps.pack.outputs.zip_name }}' -Manifest 'winui3/src/Yomori.RdpNative/build/Release/shared-rdp-files.json'
+          ./winui3/tools/verify_modular_artifacts.ps1 -SourceDir 'dist/app' -VerifyZip 'dist/${{ steps.pack.outputs.zip_name }}'
+
+      - name: 比对代理绑定和归档测试窗
+        shell: pwsh
+        run: |
+          $bound = Join-Path $env:ProgramFiles 'Yomori-SkyProbe/WindowInputProbe.exe'
+          if ($env:YOMORI_SKY_TARGET_SHA256 -notmatch '^[0-9A-F]{64}$' -or
+              (Get-FileHash -LiteralPath $bound -Algorithm SHA256).Hash -ne $env:YOMORI_SKY_TARGET_SHA256 -or
+              (Get-FileHash -LiteralPath 'sky-target/WindowInputProbe.exe' -Algorithm SHA256).Hash -ne $env:YOMORI_SKY_TARGET_SHA256) {
+            throw '归档测试窗与代理构建绑定不一致'
+          }
 
       - name: 上传发布包
         uses: actions/upload-artifact@v4

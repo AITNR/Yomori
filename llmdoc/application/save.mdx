@@ -1,0 +1,37 @@
+---
+description: 应用配置保存、写盘失败回滚和刷新失败的处理；区分旧队列与任务库草稿。
+kind: architecture
+code:
+  paths:
+    - winui3/src/Yomori.App/Services/ConfigAutoSaver.cs
+    - winui3/src/Yomori.App/Application/Configuration/MirrorCredentialCommands.cs
+    - winui3/src/Yomori.App/Application/Configuration/SettingsMaintenanceCommands.cs
+    - winui3/src/Yomori.App/Application/Configuration/SettingsNetworkCommands.cs
+    - winui3/tests/RunnerMemoryChecks/PageCommandChecks.cs
+    - winui3/src/Yomori.App/Application/Configuration/ConfigSaveCoordinator.cs
+    - winui3/src/Yomori.App/Services/ConfigManager.cs
+    - winui3/src/Yomori.App/Services/TaskLibrarySession.cs
+    - winui3/src/Yomori.App/ViewModels/MainViewModel.LegacyTasks.cs
+---
+
+# 写盘成功但界面刷新失败，需要重试保存吗？
+
+不需要。先定位失败发生在发布文件之前还是之后。`ConfigSaveCoordinator.TrySaveEdit` 在所有者线程串行执行，拒绝重入。`ConfigManager` 处理快照，写独立临时文件，再以 `File.Move` 发布。
+
+| 失败点 | 应当检查 |
+| --- | --- |
+| 应用编辑或写盘失败 | 回拨本次改动，检查原任务清单和顺序是否恢复。不要把这笔失败编辑自动重试成下一次成功保存。 |
+| 回滚自身抛错 | 按 `Rollback` 阶段检查当前内存和已保存值，不能宣称恢复完成。 |
+| 发布后刷新或订阅者失败 | 配置已经生效；处理显示或通知错误，不回滚已发布内容，也不重复写盘。 |
+
+## 先分清哪一份草稿
+
+旧队列的 `SaveListEdit` 保存列表；`CommitLegacyDrafts` 只提交变化字段。任务库的 `TaskLibrarySession.Save` 则向 `CalendarStore.Save` 提交文档和预期修订，不走普通 `config.json`。任务定义冲突时保留草稿，不能用过期快照覆盖共享任务。
+
+`TrySavePreferences` 和普通编辑共享串行入口，但职责不同。例如脚本下载镜像勾选走 `TrySetScriptPreferMirrorChyan` 与普通编辑，失败后应同时恢复配置值和控件状态。
+
+测试入口：`RunnerMemoryChecks/TaskEditingChecks.cs` 的重入、锁文件及刷新异常；`CalendarV2Checks/Program.cs` 的任务库并发冲突。核对磁盘、对象和草稿三者，不只看提示。
+
+## 自动保存与偏好写入
+
+`ConfigAutoSaver` 默认去抖 600 毫秒。完成回调检查版本和尝试身份，旧回调不能清除后来的编辑。正常关闭要刷新待写状态；进程被强制结束时不承诺持久化。完整保存按通道顺序整理快照，使用独立临时文件。轻量偏好保存不能代替任务快照确认，凭据命令只向页面返回配置状态。

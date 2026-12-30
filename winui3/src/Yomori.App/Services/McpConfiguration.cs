@@ -169,7 +169,7 @@ internal static partial class McpConfiguration
             || !Exact(patch, "decode_backend", DecodeBackends.Software, DecodeBackends.Auto, ref decode)
             || !Exact(patch, "render_backend", RenderBackends.Software, RenderBackends.Auto, ref render)
             || !Boolean(patch, "audio_enabled", ref audio)
-            || !Number(patch, "connect_timeout_seconds", 15, 600, ref timeout)
+            || !Number(patch, "connect_timeout_seconds", RdpConfig.MinConnectTimeout, RdpConfig.MaxConnectTimeout, ref timeout)
             || !Boolean(patch, "gfx_enabled", ref gfx) || !Boolean(patch, "low_chroma_avc444", ref lowChroma)
             || !Boolean(patch, "auto_exit_after_done", ref autoExit) || !Boolean(patch, "shutdown_after_done", ref shutdown)
             || !Number(patch, "shutdown_delay_seconds", 0, 3600, ref shutdownDelay)

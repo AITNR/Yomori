@@ -78,7 +78,7 @@ public static class ExternalLogViews
 /// 都不成立），散落到投影器里就没法单独断言，也没法一眼看出哪些是实测得来的。</para>
 ///
 /// <para>每一条都来自 `bh3-2026-10-29.log`（5.x）与 `zdh-2026-10-29.log`（4.x）的真实行，
-/// 出处见《外部脚本实时日志降噪计划书》§3.7。</para>
+/// 投影和归档边界见 <c>llmdoc/feedback/logs.mdx</c>。</para>
 /// </summary>
 public static class ExternalLogGrammar
 {
@@ -243,7 +243,7 @@ public static class ExternalLogGrammar
 ///
 /// <para>每条正则都注明了出处行（`2026-11-05.log` / `2026-10-29.log`，
 /// 位于 `C:\Program Files\March7thAssistant_v2.7.0\logs\`），
-/// 统计口径见《外部脚本实时日志深度适配计划书》§1.4。</para>
+/// 统计口径见 <c>winui3/docs/external-log-adapter-guide.md</c> §10。</para>
 /// </summary>
 public static class March7thGrammar
 {
@@ -305,9 +305,7 @@ public static class March7thGrammar
     /// Windows 绝对路径（允许路径段里有空格 —— 实测 `D:\mhy\Star Rail Game\` 就带空格）。
     /// 其它正文里的路径压成文件名，避免窄栏折成 2～3 行。
     /// </summary>
-    public static readonly Regex WinPath = new(
-        @"[A-Za-z]:\\(?:[^\\/:*?""<>|\r\n]*\\)*(?<path>[^\\/:*?""<>|\r\n]*)",
-        RegexOptions.Compiled);
+    public static readonly Regex WinPath = CompactLogText.WinPath;
 
     /// <summary>新版本提示：`GitHub 发现新版本: v2026.10.31`（`2026-11-05.log:1`）。</summary>
     public static readonly Regex NewVersion = new(
@@ -367,16 +365,7 @@ public static class March7thGrammar
     };
 
     /// <summary>是不是内部机制噪声（按前缀判定，前缀之后可能带参数）。</summary>
-    public static bool IsNoiseBody(string body)
-    {
-        if (body.Length == 0) { return false; }
-        foreach (var prefix in NoisePrefixes)
-        {
-            if (body.StartsWith(prefix, StringComparison.Ordinal)) { return true; }
-        }
-
-        return false;
-    }
+    public static bool IsNoiseBody(string body) => CompactLogText.HasPrefix(body, NoisePrefixes);
 
     /// <summary>这一行是不是别的脚本族（MaaFramework）的标记行。</summary>
     public static bool IsForeignFamily(string line)
@@ -411,19 +400,7 @@ public static class March7thGrammar
             return false;
         }
 
-        if (line.StartsWith("  ", StringComparison.Ordinal)) { return true; }
-
-        var text = line.TrimStart();
-        if (text.Length == 0 || text.Length != line.Length) { return false; }
-        return text.StartsWith("▶", StringComparison.Ordinal) ||
-               text.StartsWith("✔", StringComparison.Ordinal) ||
-               text.StartsWith("✘", StringComparison.Ordinal) ||
-               text.StartsWith("■", StringComparison.Ordinal) ||
-               text.StartsWith("▸", StringComparison.Ordinal) ||
-               text.StartsWith("⚠", StringComparison.Ordinal) ||
-               text.StartsWith("✗", StringComparison.Ordinal) ||
-               text.StartsWith("⋯", StringComparison.Ordinal) ||
-               text.StartsWith("✓", StringComparison.Ordinal);
+        return CompactLogText.HasMarker(line, allowDeeperIndent: true);
     }
 }
 
@@ -437,7 +414,7 @@ public static class March7thGrammar
 ///
 /// <para>每条规则都来自 `C:\Program Files\BetterGI\log\better-genshin-impact20261110.log`
 /// （BetterGI 0.66.0，固定前 9,726 行快照）与 11-08 / 11-09 / 10-21 交叉样本的真实行；
-/// 统计口径见《外部脚本实时日志深度适配计划书-BetterGI.md》§1.3。</para>
+/// 统计口径见 <c>winui3/docs/external-log-adapter-guide.md</c> §11。</para>
 /// </summary>
 public static class BetterGIGrammar
 {
@@ -498,9 +475,7 @@ public static class BetterGIGrammar
     /// <summary>
     /// Windows 绝对路径（允许路径段里有空格）。ERR 正文里的资源路径在窄栏会折三行，压成文件名。
     /// </summary>
-    public static readonly Regex WinPath = new(
-        @"[A-Za-z]:\\(?:[^\\/:*?""<>|\r\n]*\\)*(?<path>[^\\/:*?""<>|\r\n]*)",
-        RegexOptions.Compiled);
+    public static readonly Regex WinPath = CompactLogText.WinPath;
 
     /// <summary>
     /// 一次性启动期噪声：ONNX 初始化、GPU 探测、窗口与配置加载、JS 步骤处理器注册。
@@ -565,16 +540,7 @@ public static class BetterGIGrammar
     }
 
     /// <summary>一次性启动期噪声（按前缀判定，前缀之后可能带参数）。</summary>
-    public static bool IsNoiseBody(string body)
-    {
-        if (body.Length == 0) { return false; }
-        foreach (var prefix in NoisePrefixes)
-        {
-            if (body.StartsWith(prefix, StringComparison.Ordinal)) { return true; }
-        }
-
-        return false;
-    }
+    public static bool IsNoiseBody(string body) => CompactLogText.HasPrefix(body, NoisePrefixes);
 
     /// <summary>把正文归入一个折叠类；空串表示「不是过程行」。</summary>
     public static string ProcedureClassOf(string body)
@@ -623,33 +589,12 @@ public static class BetterGIGrammar
         if (HeaderLine.IsMatch(line)) { return false; }
         // 只认「恰好两空格 + 非空白字符」：异常堆栈的续行常以 3～4 个空格缩进
         // （`   at Fischless...`），它们必须留在组内进归档，不能被当成已精简文本短路。
-        if (line.Length >= 3 && line[0] == ' ' && line[1] == ' ' && line[2] != ' ') { return true; }
-
-        var text = line.TrimStart();
-        if (text.Length == 0 || text.Length != line.Length) { return false; }
-        return text.StartsWith("▶", StringComparison.Ordinal) ||
-               text.StartsWith("✔", StringComparison.Ordinal) ||
-               text.StartsWith("✘", StringComparison.Ordinal) ||
-               text.StartsWith("■", StringComparison.Ordinal) ||
-               text.StartsWith("▸", StringComparison.Ordinal) ||
-               text.StartsWith("⚠", StringComparison.Ordinal) ||
-               text.StartsWith("✗", StringComparison.Ordinal) ||
-               text.StartsWith("⋯", StringComparison.Ordinal) ||
-               text.StartsWith("✓", StringComparison.Ordinal);
+        return CompactLogText.HasMarker(line);
     }
 
     /// <summary>路径压成文件名（窄栏一条 `C:\Program Files\BetterGI\…\x.json` 要折三行）。</summary>
-    public static string CompressPaths(string body) =>
-        WinPath.Replace(body, match => FileNameOf(match.Groups["path"].Value));
-
-    /// <summary>取文件名（同时认 `\` 与 `/`）。</summary>
-    public static string FileNameOf(string path)
-    {
-        var text = path.Trim().Trim('"');
-        if (text.Length == 0) { return string.Empty; }
-        var cut = text.LastIndexOfAny(new[] { '\\', '/' });
-        return cut >= 0 ? text[(cut + 1)..].Trim() : text;
-    }
+    public static string CompressPaths(string body) => CompactLogText.CompressPaths(body);
+    public static string FileNameOf(string path) => CompactLogText.FileNameOf(path);
 }
 
 /// <summary>
@@ -659,7 +604,7 @@ public static class BetterGIGrammar
 /// 这一族是「时间戳 + 级别 + 源文件 + 函数 + 事件正文」，语义在 <c>[details={…}]</c> 的 JSON 里，
 /// 没有任何一条判据能复用。每条形状都来自 <c>D:\Program Files\MaaEnd\debug\maafw.log</c>
 /// （v3.1.0-beta.2 / MaaFW v5.16.0-beta.2）的前 30,000 行固定快照，统计口径见
-/// 《外部脚本实时日志深度适配计划书-MaaEnd.md》§2。</para>
+/// <c>winui3/docs/external-log-adapter-guide.md</c> §12.1。</para>
 ///
 /// <para>解析层（<c>EventName</c> / <c>DetailsStart</c> / <c>Noise</c> / <c>InternalFiles</c> /
 /// <c>NoiseFiles</c>）仍复用 <see cref="ExternalLogGrammar"/>：那些是 MaaFramework 的格式事实，
@@ -684,9 +629,7 @@ public static class MaaEndGrammar
     public static readonly Regex AgentForward = new(@"\[message=", RegexOptions.Compiled);
 
     /// <summary>Windows 绝对路径（允许路径段里有空格），压成文件名避免窄栏折行。</summary>
-    public static readonly Regex WinPath = new(
-        @"[A-Za-z]:\\(?:[^\\/:*?""<>|\r\n]*\\)*(?<path>[^\\/:*?""<>|\r\n]*)",
-        RegexOptions.Compiled);
+    public static readonly Regex WinPath = CompactLogText.WinPath;
 
     /// <summary>内核三字母级别 → Yomori 级别枚举（供「只看错误」筛选器与归档闸使用）。</summary>
     public static ExternalLogLevel LevelOf(string level) => level switch
@@ -707,38 +650,17 @@ public static class MaaEndGrammar
     {
         if (line.Length == 0) { return false; }
         if (KernelLine.IsMatch(line)) { return false; }
-        if (line.Length >= 3 && line[0] == ' ' && line[1] == ' ' && line[2] != ' ') { return true; }
-
-        var text = line.TrimStart();
-        if (text.Length == 0 || text.Length != line.Length) { return false; }
-        return text.StartsWith("▶", StringComparison.Ordinal) ||
-               text.StartsWith("✔", StringComparison.Ordinal) ||
-               text.StartsWith("✘", StringComparison.Ordinal) ||
-               text.StartsWith("■", StringComparison.Ordinal) ||
-               text.StartsWith("▸", StringComparison.Ordinal) ||
-               text.StartsWith("⚠", StringComparison.Ordinal) ||
-               text.StartsWith("✗", StringComparison.Ordinal) ||
-               text.StartsWith("⋯", StringComparison.Ordinal) ||
-               text.StartsWith("✓", StringComparison.Ordinal);
+        return CompactLogText.HasMarker(line);
     }
 
     /// <summary>路径压成文件名。</summary>
-    public static string CompressPaths(string body) =>
-        WinPath.Replace(body, match => FileNameOf(match.Groups["path"].Value));
-
-    /// <summary>取文件名（同时认 `\` 与 `/`）。</summary>
-    public static string FileNameOf(string path)
-    {
-        var text = path.Trim().Trim('"');
-        if (text.Length == 0) { return string.Empty; }
-        var cut = text.LastIndexOfAny(new[] { '\\', '/' });
-        return cut >= 0 ? text[(cut + 1)..].Trim() : text;
-    }
+    public static string CompressPaths(string body) => CompactLogText.CompressPaths(body);
+    public static string FileNameOf(string path) => CompactLogText.FileNameOf(path);
 }
 
 /// <summary>
 /// MAA_bbb（识宝小助手，MFW-PyQt6 前端）<c>debug/gui.log</c> 的行文法 ——
-/// 第四族「MFW Python 侧混合单行族」（2026-11-10，见《外部脚本实时日志深度适配计划书-MAA_bbb.md》）。
+/// 第四族「MFW Python 侧混合单行族」（见 <c>winui3/docs/external-log-adapter-guide.md</c> §12.2）。
 ///
 /// <para>一条日志自带完整日期、毫秒、大写级别、源文件、行号、函数名与正文；
 /// 业务行集中在 <c>logoutput_widget.py</c>，正文再套一层 <c>[INFO] </c> / <c>[WARNING] </c>
@@ -790,9 +712,7 @@ public static class MaaBbbGrammar
     public static readonly Regex LogImageFrame = new(@"^\[LogImage\]", RegexOptions.Compiled);
 
     /// <summary>Windows 绝对路径（允许路径段里有空格），压成文件名避免窄栏折行。</summary>
-    public static readonly Regex WinPath = new(
-        @"[A-Za-z]:\\(?:[^\\/:*?""<>|\r\n]*\\)*(?<path>[^\\/:*?""<>|\r\n]*)",
-        RegexOptions.Compiled);
+    public static readonly Regex WinPath = CompactLogText.WinPath;
 
     /// <summary>Python 大写级别 → Yomori 级别枚举（供「只看错误」筛选器与归档闸使用）。</summary>
     public static ExternalLogLevel LevelOf(string level) => level switch
@@ -820,31 +740,41 @@ public static class MaaBbbGrammar
     {
         if (line.Length == 0) { return false; }
         if (PyLine.IsMatch(line) || NoticeBlockLine.IsMatch(line)) { return false; }
-        if (line.Length >= 3 && line[0] == ' ' && line[1] == ' ' && line[2] != ' ') { return true; }
-
-        var text = line.TrimStart();
-        if (text.Length == 0 || text.Length != line.Length) { return false; }
-        return text.StartsWith("▶", StringComparison.Ordinal) ||
-               text.StartsWith("✔", StringComparison.Ordinal) ||
-               text.StartsWith("✘", StringComparison.Ordinal) ||
-               text.StartsWith("■", StringComparison.Ordinal) ||
-               text.StartsWith("▸", StringComparison.Ordinal) ||
-               text.StartsWith("⚠", StringComparison.Ordinal) ||
-               text.StartsWith("✗", StringComparison.Ordinal) ||
-               text.StartsWith("⋯", StringComparison.Ordinal) ||
-               text.StartsWith("✓", StringComparison.Ordinal);
+        return CompactLogText.HasMarker(line);
     }
 
     /// <summary>路径压成文件名。</summary>
-    public static string CompressPaths(string body) =>
+    public static string CompressPaths(string body) => CompactLogText.CompressPaths(body);
+    public static string FileNameOf(string path) => CompactLogText.FileNameOf(path);
+}
+
+// Each adapter must reject its own raw-line formats before testing shared panel markers.
+internal static class CompactLogText
+{
+    internal static readonly Regex WinPath = new(
+        @"[A-Za-z]:\\(?:[^\\/:*?""<>|\r\n]*\\)*(?<path>[^\\/:*?""<>|\r\n]*)",
+        RegexOptions.Compiled);
+
+    internal static bool HasMarker(string line, bool allowDeeperIndent = false) =>
+        line.StartsWith("  ", StringComparison.Ordinal)
+            ? allowDeeperIndent || line.Length >= 3 && line[2] != ' '
+            : line.Length != 0 && "▶✔✘■▸⚠✗⋯✓".Contains(line[0]);
+
+    internal static bool HasPrefix(string body, string[] prefixes)
+    {
+        if (body.Length == 0) return false;
+        foreach (var prefix in prefixes)
+            if (body.StartsWith(prefix, StringComparison.Ordinal)) return true;
+        return false;
+    }
+
+    internal static string CompressPaths(string body) =>
         WinPath.Replace(body, match => FileNameOf(match.Groups["path"].Value));
 
-    /// <summary>取文件名（同时认 `\` 与 `/`）。</summary>
-    public static string FileNameOf(string path)
+    internal static string FileNameOf(string path)
     {
         var text = path.Trim().Trim('"');
-        if (text.Length == 0) { return string.Empty; }
-        var cut = text.LastIndexOfAny(new[] { '\\', '/' });
+        var cut = text.AsSpan().LastIndexOfAny('\\', '/');
         return cut >= 0 ? text[(cut + 1)..].Trim() : text;
     }
 }
