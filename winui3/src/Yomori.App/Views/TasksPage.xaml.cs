@@ -15,7 +15,11 @@ using Microsoft.UI.Xaml.Navigation;
 using Yomori.Helpers;
 using Yomori.Models;
 using Yomori.Services;
+using Yomori.UseCases.Editing;
 using Yomori.ViewModels;
+using TaskMoveSource = Yomori.ViewModels.MoveSource;
+using SubtaskMoveSource = Yomori.ViewModels.SubMoveSource;
+using SubtaskEditToken = Yomori.ViewModels.SubtaskEditToken;
 
 namespace Yomori.Views;
 
@@ -26,12 +30,13 @@ namespace Yomori.Views;
 /// 排序、改归属、重编序号这些逻辑全在 <see cref="TaskScopePlanner"/>（纯函数，可脱离 WinUI 测）——
 /// 塞进页面里就没法写冒烟了。
 /// </summary>
-public sealed partial class TasksPage : Page, ITaskDraftPage
+public sealed partial class TasksPage : Page, ITaskDraftPage, IScriptEditObserver
 {
-    private const int MaxUndoSteps = 20;
-    private readonly List<(string Operation, int Revision, Func<string, bool> Undo)> _undoActions = new(MaxUndoSteps);
+    private IDisposable? _editorLease;
+    private readonly TaskEditHistory _undoActions = new();
     private bool _syncing;
     private bool _isPageLoaded;
+    private long _loadGeneration;
     private bool _syncingExpander;
     private TaskConfig? _expanderTask;
     private readonly Dictionary<TaskConfig, DetailExpandState> _expanderMemory = new();
@@ -69,6 +74,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
         Loaded += (_, _) =>
         {
+            _loadGeneration++;
             if (LibraryOwner is not null)
             {
                 _isPageLoaded = true;
@@ -87,27 +93,43 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
             // 确保 x:Bind 的 ScopeList.ItemsSource / TaskList.ItemsSource 已绑定完成再对齐选中项，
             // 杜绝构造期 ItemsSource 为 null 导致切页返回后通道与任务选中态被重置。
+            StartLegacyProjection();
             Bindings.Update();
             App.MainWindow?.EnsureInitialLegacyScopeSelection(this);
+            LegacyTasks.Refresh();
             if (VM.SelectedScope is null && VM.ChannelScopes.Count > 0)
             {
                 VM.SelectedScope = VM.ChannelScopes[0];
+                LegacyTasks.Refresh();
             }
-            if ((VM.SelectedTask is null || !VM.ScopeTasks.Contains(VM.SelectedTask)) && VM.ScopeTasks.Count > 0)
+            if ((LegacyTasks.SelectedTask is null || !LegacyTasks.ScopeTasks.Contains(LegacyTasks.SelectedTask)) && LegacyTasks.ScopeTasks.Count > 0)
             {
-                VM.SelectedTask = VM.ScopeTasks[0];
+                LegacyTasks.SelectedTask = LegacyTasks.ScopeTasks[0];
             }
 
             SyncScopeSelection();
             SyncTaskSelection();
             SyncForm();
+            if (_editingSubtaskDraft is { } retainedDraft && _editingSubtaskParent is { } retainedParent &&
+                _editingSubtaskSource is { } retainedSource && LegacyTasks.Tasks.Contains(retainedParent) &&
+                retainedParent.Subtasks.Contains(retainedSource))
+            {
+                _syncing = true;
+                try { SubtaskFormHost.DataContext = retainedDraft; }
+                finally { _syncing = false; }
+            }
+            else if (_editingSubtaskDraft is not null)
+            {
+                FailureLog.Write("task-edit.detached-subtask-draft-owner-lost", level: FailureLog.Level.Warning);
+                ClearSubtaskEditState();
+            }
             SyncRunFocus();
             _isPageLoaded = true;
+            if (LegacyTasks.HasPendingDrafts) QueueLegacyDraftCommit();
             ObserveLegacyScopeSelection();
             RefreshLegacyStartControls();
-            VM.ScriptEditor = this;
-            foreach (var undo in VM.PendingScriptUndo) RecordUndo("script-setup", _ => undo());
-            VM.PendingScriptUndo.Clear();
+            _editorLease?.Dispose();
+            _editorLease = VM.AttachEditor(this, undo => RecordUndo("script-setup", _ => undo()));
         };
         Unloaded += (_, _) =>
         {
@@ -127,15 +149,44 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         base.OnNavigatedFrom(e);
     }
 
+    private bool IsCurrentPage(long generation) =>
+        generation == _loadGeneration && _isPageLoaded;
+
     private void OnViewModelConfigSaved()
     {
+        var generation = _loadGeneration;
         if (!DispatcherQueue.HasThreadAccess)
         {
-            if (!DispatcherQueue.TryEnqueue(OnViewModelConfigSaved))
+            if (!DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (generation == _loadGeneration) OnViewModelConfigSaved();
+                }))
                 FailureLog.Write("task-edit.saved-status-dispatch-rejected");
             return;
         }
 
+        if (!IsCurrentPage(generation)) return;
+        if (LibraryOwner is null)
+        {
+            // ConfigSaved is also raised by unrelated settings writes, and may run before the
+            // detached command has refreshed its baseline. Read the actual editor after that command.
+            if (LegacyTasks.IsSynchronizing)
+            {
+                if (!DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (IsCurrentPage(generation)) OnViewModelConfigSaved();
+                    }))
+                    FailureLog.Write("task-edit.saved-status-dispatch-rejected");
+                return;
+            }
+            OnLegacyProjectionChanged();
+            if (LegacyTasks.HasPendingDrafts || _detailDirty || _editingSubtaskDraft is not null ||
+                _pendingTaskToggles.Count != 0 || _pendingScopeToggles.Count != 0)
+            {
+                ShowLegacyUnsavedStatus();
+                return;
+            }
+        }
         if (SaveStatusText is not null)
         {
             SaveStatusText.Text = $"✓ 已保存 {DateTime.Now:HH:mm:ss}";
@@ -149,8 +200,10 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
     private async void OnManualSaveClicked(object sender, RoutedEventArgs e)
     {
         if (LibraryOwner is not null) { await LibraryOwner.SaveLibraryAsync(); return; }
+        var generation = _loadGeneration;
         if (!await SaveScriptSettingsDraftAsync()) return;
         if (VM.SaveConfig()) return;
+        if (!IsCurrentPage(generation)) return;
         SaveStatusText.Text = "保存失败";
         SaveStatusText.ClearValue(TextBlock.ForegroundProperty);
     }
@@ -160,17 +213,44 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
     /// </summary>
     public void CommitAndFlushBeforeLeaving()
     {
-        CommitPendingFormEdits();
-        FlushScopeToggles();
-        FlushTaskToggles();
+        TryCommitAndFlushBeforeLeaving();
+    }
+
+    private bool TryCommitAndFlushBeforeLeaving()
+    {
+        if (!_isPageLoaded) return true;
+        var draftsSaved = CommitPendingFormEdits();
+        var scopesSaved = FlushScopeToggles();
+        var tasksSaved = FlushTaskToggles();
         VM.FlushAutoSave();
+        return draftsSaved && scopesSaved && tasksSaved;
     }
 
     private void CommitAndDetachBeforeUnload()
     {
-        CommitAndFlushBeforeLeaving();
+        if (_dragTask is not null) EndDrag(null);
+        if (_dragSubtaskParent is not null) EndSubtaskDrag(null);
+        if (!_isPageLoaded) return;
+        var saved = TryCommitAndFlushBeforeLeaving();
+        if (!saved) FailureLog.Write("task-edit.detached-unload-uncommitted", level: FailureLog.Level.Warning);
+        StopLegacyProjection();
         _isPageLoaded = false;
-        if (ReferenceEquals(VM.ScriptEditor, this)) VM.ScriptEditor = null;
+        _loadGeneration++;
+        _toggleNoticeAction = null;
+        _capturingSubtaskScreenshot = false;
+        _scriptFolderTask = null;
+        _scriptFolderGeneration = 0;
+        if (saved)
+        {
+            _editingSubtaskParent = null;
+            _editingSubtaskDraft = null;
+            _editingSubtaskSource = null;
+            _editingSubtaskExpected = null;
+            _editingSubtaskToken = null;
+            _editingSubtaskIndex = -1;
+        }
+        _editorLease?.Dispose();
+        _editorLease = null;
         _scriptTransfer?.Cancel();
         _syncing = true;
         try
@@ -232,9 +312,9 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
                 box.GetBindingExpression(TextBox.TextProperty)?.UpdateSource();
             }
             CommitNumberBoxText(SubtaskDelayBox, v => _editingSubtaskDraft.DelaySeconds = (int)Math.Clamp(Math.Round(v), 0, 3600));
-            return TryCommitSubtaskEditor();
+            if (!TryCommitSubtaskEditor()) return false;
         }
-        return true;
+        return LibraryOwner is not null || CommitLegacyDrafts();
     }
 
     private static bool IsInsideNumberBox(DependencyObject element)
@@ -274,14 +354,25 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
     private void OnViewModelPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
     {
+        var generation = _loadGeneration;
+        if (!DispatcherQueue.HasThreadAccess)
+        {
+            if (!DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (generation == _loadGeneration) OnViewModelPropertyChanged(sender, args);
+                }))
+                FailureLog.Write("task-edit.property-dispatch-rejected");
+            return;
+        }
+        if (!IsCurrentPage(generation)) return;
         switch (args.PropertyName)
         {
-            case nameof(MainViewModel.SelectedTask):
+            case nameof(PageChange.SelectedTask):
                 SyncTaskSelection();
                 SyncForm();
                 break;
 
-            case nameof(MainViewModel.SelectedScope):
+            case nameof(ITaskPage.SelectedScope):
                 ObserveLegacyScopeSelection();
                 RefreshLegacyStartControls();
                 SyncScopeSelection();
@@ -290,7 +381,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
                 break;
 
             // 任务视图被重建（增删 / 排序 / 改派）后要把列表选中态对回去
-            case nameof(MainViewModel.ScopeTasks):
+            case nameof(PageChange.ScopeTasks):
                 SyncTaskSelection();
                 if (_settingsTask is { } current)
                 {
@@ -303,16 +394,16 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
                 }
                 break;
 
-            case nameof(MainViewModel.IsRunning):
+            case nameof(ITaskPage.IsRunning):
                 SyncForm();
                 break;
 
-            case nameof(MainViewModel.IsRunFocus):
-            case nameof(MainViewModel.CurrentTaskDisplay):
+            case nameof(ITaskPage.IsRunFocus):
+            case nameof(ITaskPage.CurrentTaskDisplay):
                 SyncRunFocus();
                 break;
 
-            case nameof(MainViewModel.PanelHasAbnormal):
+            case nameof(ITaskPage.PanelHasAbnormal):
                 if (VM.PanelHasAbnormal && !_failureNoticeShown)
                 {
                     _failureNoticeShown = true;
@@ -334,7 +425,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         }
     }
 
-    public MainViewModel VM => App.ViewModel;
+    internal ITaskPage VM => App.TaskPage;
 
     /// <summary>P1-A：窄窗时通道栏收进顶栏 Flyout，主区队列 40% + 详情 60%。</summary>
     public void SetNarrowLayout(bool narrow)
@@ -360,16 +451,17 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
     private void OnScopeSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (LibraryOwner is not null || _syncing || !_isPageLoaded || _settingsTask is not null || ScopeList.SelectedItem is not ChannelScope scope)
+        if (LibraryOwner is not null || _syncing || LegacyTasks.IsSynchronizing || !_isPageLoaded || VM.IsUpdatingMoveSelection || _settingsTask is not null || ScopeList.SelectedItem is not ChannelScope scope)
         {
             return;
         }
 
-        CommitPendingFormEdits();
+        if (!CommitPendingFormEdits()) { SyncScopeSelection(); return; }
         VM.SelectedScope = scope;
+        LegacyTasks.Refresh();
 
         // 切通道后默认看这条通道的第一个任务 —— 沿用上一条通道的选中项会指向别的通道，看着像串台
-        VM.SelectedTask = VM.ScopeTasks.FirstOrDefault();
+        LegacyTasks.SelectedTask = LegacyTasks.ScopeTasks.FirstOrDefault();
     }
 
     /// <summary>
@@ -413,7 +505,8 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         }
 
         _scopeToggleFlushQueued = true;
-        if (!DispatcherQueue.TryEnqueue(() => FlushScopeToggles()))
+        var generation = _loadGeneration;
+        if (!DispatcherQueue.TryEnqueue(() => { if (IsCurrentPage(generation)) FlushScopeToggles(); }))
         {
             FailToggleDispatch(_pendingScopeToggles, "scope-toggle", scope => scope.Enabled);
             _scopeToggleFlushQueued = false;
@@ -479,22 +572,24 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             return;
         }
 
-        var created = LibraryOwner is null ? VM.AddSubtaskToSelectedParent() : AddLibraryStep(parent);
+        if (!CommitPendingFormEdits()) return;
+        var previous = parent.Subtasks.ToList();
+        var created = LibraryOwner is null ? LegacyTasks.AddSubtaskToSelectedParent() : AddLibraryStep(parent);
         if (created is null)
         {
             ShowToggleNotice("子任务未能保存，请检查是否正在执行。", "知道了", null);
             return;
         }
 
-        if (LibraryOwner is null) RecordUndo("subtask-add", correlation => VM.TrySaveSubtasks(parent,
-            parent.Subtasks.Where(step => step.Id != created.Id).ToList(), correlation));
-        var index = parent.Subtasks.FindIndex(step => string.Equals(step.Id, created.Id, StringComparison.Ordinal));
+        if (LibraryOwner is null) RecordSubtaskUndo("subtask-add", parent, previous);
+        var index = parent.Subtasks.IndexOf(created);
         BeginSubtaskEdit(parent, created, index);
     }
 
     private void AddTaskAndFocus(string kind)
     {
-        var task = VM.AddTaskRelativeToSelection(kind);
+        if (!CommitPendingFormEdits()) return;
+        var task = LegacyTasks.AddTaskRelativeToSelection(kind);
         if (task is null)
         {
             return;
@@ -507,20 +602,20 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
     private void RecordAddedTask(TaskConfig task)
     {
-        RecordUndo("task-add", _ =>
+        RecordUndo("task-add", correlation =>
         {
-            VM.RemoveTaskForUndo(task);
-            return !VM.Tasks.Contains(task);
+            return LegacyTasks.RemoveTaskForUndo(task, correlation);
         });
     }
 
     private void FocusTaskName()
     {
-        if (VM.SelectedTask is { IsScriptTask: true } script && !TaskCompatibilityGuard.IsLegacyMasTask(script))
+        if (LegacyTasks.SelectedTask is { IsScriptTask: true } script && !TaskCompatibilityGuard.IsLegacyMasTask(script))
             OpenScriptSettings(script, "script");
+        var generation = _loadGeneration;
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (!_isPageLoaded)
+            if (!IsCurrentPage(generation))
             {
                 return;
             }
@@ -557,12 +652,19 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
     private TaskConfig? _editingSubtaskParent;
     private SubtaskConfig? _editingSubtaskDraft;
+    private SubtaskConfig? _editingSubtaskSource;
+    private SubtaskConfig? _editingSubtaskExpected;
+    private SubtaskEditToken? _editingSubtaskToken;
     private int _editingSubtaskIndex = -1;
 
     private void BeginSubtaskEdit(TaskConfig parent, SubtaskConfig source, int index)
     {
+        if (index < 0 || index >= parent.Subtasks.Count || !ReferenceEquals(parent.Subtasks[index], source)) return;
         SubtaskKindBox.SelectedIndex = -1;
         _editingSubtaskParent = parent;
+        _editingSubtaskSource = source;
+        _editingSubtaskExpected = source.Clone();
+        _editingSubtaskToken = LibraryOwner is null ? LegacyTasks.CaptureSubtaskEdit(parent) : null;
         _editingSubtaskDraft = source.Clone();
         _editingSubtaskIndex = index;
 
@@ -582,9 +684,10 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
     private void FocusSubtaskName()
     {
+        var generation = _loadGeneration;
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (!_isPageLoaded || _editingSubtaskDraft is null)
+            if (!IsCurrentPage(generation) || _editingSubtaskDraft is null)
             {
                 return;
             }
@@ -601,10 +704,13 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
     {
         if (commit && _editingSubtaskParent is not null && _editingSubtaskDraft is not null)
         {
-            CommitSubtaskEditor();
+            if (!TryCommitSubtaskEditor()) return;
         }
         _editingSubtaskParent = null;
         _editingSubtaskDraft = null;
+        _editingSubtaskSource = null;
+        _editingSubtaskExpected = null;
+        _editingSubtaskToken = null;
         _editingSubtaskIndex = -1;
         SubtaskImageEditorHost.Content = null;
         SubtaskFormHost.DataContext = null;
@@ -625,12 +731,12 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         }
 
         draft.Sanitize();
-        return SaveSubtaskDraft(parent, draft, expected: null);
+        return _editingSubtaskSource is { } source && SaveSubtaskDraft(parent, source, draft, expected: _editingSubtaskExpected, token: _editingSubtaskToken);
     }
 
-    private bool SaveSubtaskDraft(TaskConfig parent, SubtaskConfig draft, SubtaskConfig? expected)
+    private bool SaveSubtaskDraft(TaskConfig parent, SubtaskConfig source, SubtaskConfig draft, SubtaskConfig? expected, SubtaskEditToken? token)
     {
-        var index = parent.Subtasks.FindIndex(step => string.Equals(step.Id, draft.Id, StringComparison.Ordinal));
+        var index = parent.Subtasks.IndexOf(source);
         var correlation = NewEditId();
         if (!IsEditorTarget(parent) || index < 0)
         {
@@ -649,39 +755,56 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         }
         var updated = parent.Subtasks.ToList();
         updated[index] = draft.Clone();
-        if (!SaveSubtasksWithUndo(parent, updated, correlation))
+        // Freeze the exact displayed base before the command can refresh the projection on failure.
+        var retryDraft = draft.Clone();
+        var retryBase = (expected ?? current).Clone();
+        var generation = _loadGeneration;
+        if (!SaveSubtasksWithUndo(parent, updated, correlation, token))
         {
-            var retryDraft = draft.Clone();
-            var retryBase = current.Clone();
             ShowToggleNotice($"子任务未能保存。诊断编号 {correlation}", "重试",
-                () => SaveSubtaskDraft(parent, retryDraft, retryBase));
+                () =>
+                {
+                    if (IsCurrentPage(generation) && ReferenceEquals(parent, _editingSubtaskParent) &&
+                        ReferenceEquals(source, _editingSubtaskSource) && ReferenceEquals(draft, _editingSubtaskDraft))
+                        SaveSubtaskDraft(parent, source, retryDraft, retryBase, token);
+                });
             return false;
         }
         return true;
     }
 
-    private static bool SameSubtask(SubtaskConfig left, SubtaskConfig right)
-        => left.Id == right.Id && left.Name == right.Name && left.Enabled == right.Enabled
-           && left.Kind == right.Kind && left.DelaySeconds == right.DelaySeconds
-           && left.Locator == right.Locator && left.ProfilePath == right.ProfilePath
-           && left.ScriptPath == right.ScriptPath && left.Args == right.Args;
+    private static bool SameSubtask(SubtaskConfig left, SubtaskConfig right) => TaskEditHistory.SameSubtask(left, right);
 
-    private bool SaveSubtasksWithUndo(TaskConfig parent, List<SubtaskConfig> updated, string? correlation = null)
+    private bool SaveSubtasksWithUndo(TaskConfig parent, List<SubtaskConfig> updated, string? correlation = null, SubtaskEditToken? token = null)
     {
-        if (LibraryOwner != null)
+        if (!IsEditorTarget(parent)) return false;
+        var previous = parent.Subtasks.ToList();
+        if (LibraryOwner is not null) parent.Subtasks = updated;
+        else
         {
-            if (!IsEditorTarget(parent)) return false;
-            parent.Subtasks = updated;
-            return true;
-        }
-        var previous = parent.Subtasks.Select(step => step.Clone()).ToList();
-        if (!VM.TrySaveSubtasks(parent, updated, correlation))
-        {
-            return false;
+            if (token is null || !LegacyTasks.TrySaveSubtasks(parent, updated, correlation, token)) return false;
+            RecordSubtaskUndo("subtask-edit", parent, previous);
         }
 
-        RecordUndo("subtask-edit", id => VM.TrySaveSubtasks(parent, previous, id));
+        // 表单和截图保存会用草稿副本替换这一行。只跟进本次已确认的替换。
+        if (ReferenceEquals(_editingSubtaskParent, parent) && _editingSubtaskSource is { } source)
+        {
+            var index = previous.IndexOf(source);
+            if (index >= 0 && index < updated.Count && updated.Count == previous.Count && updated[index].Id == source.Id)
+            {
+                _editingSubtaskSource = updated[index];
+                _editingSubtaskExpected = updated[index].Clone();
+                _editingSubtaskToken = LibraryOwner is null ? LegacyTasks.CaptureSubtaskEdit(parent) : null;
+            }
+        }
         return true;
+    }
+
+    private void RecordSubtaskUndo(string operation, TaskConfig parent, List<SubtaskConfig> previous)
+    {
+        var expected = LegacyTasks.CaptureSubtaskEdit(parent);
+        _undoActions.RecordSubtaskEdit(operation, VM.TaskListRevision, parent, previous,
+            (items, id) => LegacyTasks.TrySaveSubtasks(parent, items, id, expected));
     }
 
     private void OnSubtaskEditorChanged(object sender, RoutedEventArgs e) => CommitSubtaskEditor();
@@ -754,10 +877,13 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             return;
         }
 
+        var generation = _loadGeneration;
         var locator = draft.Locator;
+        var token = _editingSubtaskToken;
         var path = await DialogHelper.PickOpenFileAsync(("定位配置", ".json"));
-        if (string.IsNullOrEmpty(path) || !ReferenceEquals(_editingSubtaskDraft, draft)
-            || draft.Kind != SubtaskConfig.GuiClickKind || draft.Locator != locator)
+        if (App.MainWindow is not { } window || !await DialogHelper.ToUiThreadAsync(window)) return;
+        if (string.IsNullOrEmpty(path) || !IsCurrentPage(generation) || !ReferenceEquals(_editingSubtaskDraft, draft)
+            || draft.Kind != SubtaskConfig.GuiClickKind || draft.Locator != locator || !ReferenceEquals(token, _editingSubtaskToken))
         {
             return;
         }
@@ -773,17 +899,20 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             return;
         }
 
+        var generation = _loadGeneration;
+        var token = _editingSubtaskToken;
         var path = await DialogHelper.PickOpenFileAsync(
             ("脚本文件", ".exe"),
             ("脚本文件", ".bat"),
             ("脚本文件", ".cmd"),
             ("脚本文件", ".py"),
             ("所有文件", "."));
+        if (App.MainWindow is not { } window || !await DialogHelper.ToUiThreadAsync(window)) return;
 
         // 选文件期间草稿可能已被关闭、或换成了另一条子任务：认准同一个对象再写。
         // 跨 await 直接读字段会把路径写到别的子任务上（也可能撞空引用）。
-        if (string.IsNullOrEmpty(path) || !ReferenceEquals(_editingSubtaskDraft, draft)
-            || draft.Kind != SubtaskConfig.ScriptKind)
+        if (string.IsNullOrEmpty(path) || !IsCurrentPage(generation) || !ReferenceEquals(_editingSubtaskDraft, draft)
+            || draft.Kind != SubtaskConfig.ScriptKind || !ReferenceEquals(token, _editingSubtaskToken))
         {
             return;
         }
@@ -803,18 +932,19 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             return;
         }
 
-        var parent = LibraryOwner is not null ? EditorTask : VM.Tasks.FirstOrDefault(task =>
-            task.Subtasks.Any(item => string.Equals(item.Id, step.Id, StringComparison.Ordinal)));
+        var parent = LibraryOwner is not null ? EditorTask : TaskMoves.FindParent(LegacyTasks.Tasks, step);
         if (parent is null)
         {
             FailureLog.Write("task-edit.subtask-open-missing-parent", level: FailureLog.Level.Warning);
             return;
         }
 
-        var index = parent.Subtasks.FindIndex(item => string.Equals(item.Id, step.Id, StringComparison.Ordinal));
-        if (LibraryOwner is null && !ReferenceEquals(VM.SelectedTask, parent))
+        if (!CommitPendingFormEdits()) return;
+        var index = parent.Subtasks.IndexOf(step);
+        if (index < 0) return;
+        if (LibraryOwner is null && !ReferenceEquals(LegacyTasks.SelectedTask, parent))
         {
-            VM.SelectedTask = parent;
+            LegacyTasks.SelectedTask = parent;
         }
         BeginSubtaskEdit(parent, step, index);
     }
@@ -822,7 +952,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
     private void OnSubtaskEnabledToggled(object sender, RoutedEventArgs e)
     {
         if (LibraryOwner is not null) return;
-        if (!_isPageLoaded
+        if (!_isPageLoaded || LegacyTasks.IsSynchronizing
             || sender is not ToggleSwitch toggle
             || Controls.SafeToggle.GetIsSyncing(toggle)
             || Controls.SafeToggle.ResolveModel<SubtaskConfig>(toggle) is not { } step)
@@ -830,8 +960,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             return;
         }
 
-        var parent = VM.Tasks.FirstOrDefault(task =>
-            task.Subtasks.Any(item => string.Equals(item.Id, step.Id, StringComparison.Ordinal)));
+        var parent = TaskMoves.FindParent(LegacyTasks.Tasks, step);
         if (parent is null)
         {
             var id = NewEditId();
@@ -841,19 +970,21 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             return;
         }
 
-        var index = parent.Subtasks.FindIndex(item => string.Equals(item.Id, step.Id, StringComparison.Ordinal));
+        var index = parent.Subtasks.IndexOf(step);
         if (index < 0 || parent.Subtasks[index].Enabled == toggle.IsOn)
         {
             return;
         }
 
         var enabled = toggle.IsOn;
-        var draft = parent.Subtasks.Select(item => item.Clone()).ToList();
+        var token = LegacyTasks.CaptureSubtaskEdit(parent);
+        var draft = parent.Subtasks.ToList();
+        draft[index] = step.Clone();
         draft[index].Enabled = enabled;
         var correlation = NewEditId();
-        if (SaveSubtasksWithUndo(parent, draft, correlation))
+        if (SaveSubtasksWithUndo(parent, draft, correlation, token))
         {
-            if (ReferenceEquals(_editingSubtaskParent, parent) && _editingSubtaskDraft?.Id == step.Id)
+            if (ReferenceEquals(_editingSubtaskSource, draft[index]) && _editingSubtaskDraft is not null)
             {
                 _editingSubtaskDraft.Enabled = enabled;
             }
@@ -867,12 +998,8 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
     private void OnDeleteSubtaskClick(object sender, RoutedEventArgs e)
     {
-        if (_editingSubtaskParent is not { } parent || _editingSubtaskDraft is not { } draft)
-        {
-            return;
-        }
-
-        var index = parent.Subtasks.FindIndex(step => string.Equals(step.Id, draft.Id, StringComparison.Ordinal));
+        if (_editingSubtaskParent is not { } parent || _editingSubtaskSource is not { } source) return;
+        var index = parent.Subtasks.IndexOf(source);
         if (index < 0)
         {
             return;
@@ -880,7 +1007,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
         var updated = parent.Subtasks.ToList();
         updated.RemoveAt(index);
-        if (!SaveSubtasksWithUndo(parent, updated))
+        if (!SaveSubtasksWithUndo(parent, updated, token: _editingSubtaskToken))
         {
             ShowToggleNotice("子任务未能删除，请停止执行后重试。", "知道了", null);
             return;
@@ -895,12 +1022,17 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
     private void OnTasksPagePreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (LibraryOwner is not null || _settingsTask is not null || e.Key != Windows.System.VirtualKey.Z)
+        if (LibraryOwner is not null || _settingsTask is not null || !_isPageLoaded) return;
+        const Windows.UI.Core.CoreVirtualKeyStates down = Windows.UI.Core.CoreVirtualKeyStates.Down;
+        // 先于 TextBox / NumberBox 处理 Alt+方向键，编辑器未失焦时也能提交草稿。
+        if (_editingSubtaskDraft is not null && (e.Key == Windows.System.VirtualKey.Up || e.Key == Windows.System.VirtualKey.Down)
+            && Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Menu).HasFlag(down))
         {
+            e.Handled = true;
+            MoveEditingSubtask(e.Key == Windows.System.VirtualKey.Up ? -1 : 1);
             return;
         }
-
-        const Windows.UI.Core.CoreVirtualKeyStates down = Windows.UI.Core.CoreVirtualKeyStates.Down;
+        if (e.Key != Windows.System.VirtualKey.Z) return;
         if (!Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Control).HasFlag(down)
             || Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Shift).HasFlag(down)
             || Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Menu).HasFlag(down))
@@ -982,25 +1114,14 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
         if (!textEntry && e.Key == Windows.System.VirtualKey.Space
             && (focused is ListViewItem || ReferenceEquals(focused, TaskList))
-            && VM.SelectedTask is { IsFinishTask: false } selected)
+            && LegacyTasks.SelectedTask is { IsFinishTask: false } selected)
         {
             ApplyTaskToggles(new[] { (selected, !selected.Enabled, selected.Enabled) }, NewEditId());
             e.Handled = true;
             return;
         }
 
-        if (_editingSubtaskDraft is not null)
-        {
-            var alt = Microsoft.UI.Input.InputKeyboardSource
-                .GetKeyStateForCurrentThread(Windows.System.VirtualKey.Menu)
-                .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
-            if (alt && (e.Key == Windows.System.VirtualKey.Up || e.Key == Windows.System.VirtualKey.Down))
-            {
-                MoveEditingSubtask(e.Key == Windows.System.VirtualKey.Up ? -1 : 1);
-                e.Handled = true;
-            }
-            return;
-        }
+        if (_editingSubtaskDraft is not null) return;
 
         var ctrl = Microsoft.UI.Input.InputKeyboardSource
             .GetKeyStateForCurrentThread(Windows.System.VirtualKey.Control)
@@ -1014,32 +1135,53 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
     private void MoveEditingSubtask(int delta)
     {
-        if (_editingSubtaskParent is not { } parent || _editingSubtaskDraft is not { } draft)
-        {
-            return;
-        }
-
-        var index = parent.Subtasks.FindIndex(step => string.Equals(step.Id, draft.Id, StringComparison.Ordinal));
+        // Alt+方向键不触发失焦。先取回输入框、数字框和草稿，再获取保存后的行实例。
+        if (LibraryOwner is null && (!CanMoveHere || !PrepareTaskMove())) return;
+        if (_editingSubtaskParent is not { } parent || _editingSubtaskSource is not { } item) return;
+        var index = parent.Subtasks.IndexOf(item);
         var target = index + delta;
-        if (index < 0 || target < 0 || target >= parent.Subtasks.Count)
+        if (index < 0 || target < 0 || target >= parent.Subtasks.Count) return;
+        if (LibraryOwner is not null)
         {
+            // 任务库按钮只更新工作副本，交给任务库自己的保存入口。
+            if (!IsEditorTarget(parent)) return;
+            var updated = parent.Subtasks.ToList();
+            updated.RemoveAt(index);
+            updated.Insert(target, item);
+            parent.Subtasks = updated;
+            BeginSubtaskEdit(parent, item, target);
             return;
         }
+        MoveSubtaskWithUndo(LegacyTasks.Capture(parent, item), target);
+    }
 
-        var updated = parent.Subtasks.ToList();
-        var moved = updated[index];
-        updated.RemoveAt(index);
-        updated.Insert(target, moved);
-        if (!SaveSubtasksWithUndo(parent, updated))
+    private void MoveSubtaskWithUndo(SubtaskMoveSource source, int target)
+    {
+        var correlation = NewEditId();
+        var result = LegacyTasks.ReorderSubtask(source, target, correlation);
+        if (!result.Succeeded) ShowEditFailure("子任务未能移动", correlation);
+        else if (result.Undo is { } undo)
         {
-            ShowToggleNotice("子任务未能移动，请停止执行后重试。", "知道了", null);
-            return;
+            RecordUndo("subtask-move", undo);
+            SyncSubtaskPosition();
         }
+    }
 
-        var refreshed = parent.Subtasks.FirstOrDefault(step => string.Equals(step.Id, draft.Id, StringComparison.Ordinal));
-        if (refreshed is not null)
+    private void SyncSubtaskPosition()
+    {
+        if (!_isPageLoaded || _editingSubtaskParent is not { } parent || _editingSubtaskSource is not { } source) return;
+        var index = parent.Subtasks.IndexOf(source);
+        if (index < 0 || !ReferenceEquals(LegacyTasks.SelectedTask, parent)) EndSubtaskEdit(commit: false);
+        else
         {
-            BeginSubtaskEdit(parent, refreshed, target);
+            _editingSubtaskIndex = index;
+            BreadcrumbSubtaskText.Text = $"子任务 {index + 1}";
+            BreadcrumbParentButton.Content = parent.DisplayName;
+            if (_editingSubtaskDraft is { } draft && SameSubtask(source, draft))
+            {
+                _editingSubtaskExpected = source.Clone();
+                _editingSubtaskToken = LegacyTasks.CaptureSubtaskEdit(parent);
+            }
         }
     }
 
@@ -1049,6 +1191,17 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
     private void ShowToggleNotice(string message, string actionText, Action? action)
     {
+        var generation = _loadGeneration;
+        if (!DispatcherQueue.HasThreadAccess)
+        {
+            if (!DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (generation == _loadGeneration) ShowToggleNotice(message, actionText, action);
+                }))
+                FailureLog.Write("task-edit.notice-dispatch-rejected");
+            return;
+        }
+        if (!IsCurrentPage(generation)) return;
         _toggleNoticeAction = action;
         ToggleNoticeBar.Message = message;
         if (ToggleNoticeBar.ActionButton is Button button)
@@ -1066,36 +1219,48 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
     private void OnStopNoticeRequested(object? sender, string message)
     {
+        var generation = _loadGeneration;
         if (!DispatcherQueue.HasThreadAccess)
         {
-            DispatcherQueue.TryEnqueue(() => OnStopNoticeRequested(sender, message));
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (generation == _loadGeneration) OnStopNoticeRequested(sender, message);
+            });
             return;
         }
 
+        if (!IsCurrentPage(generation)) return;
         ShowToggleNotice(message, "知道了", null);
     }
 
     private void OnStopFallbackRequested(object? sender, EventArgs e)
     {
+        var generation = _loadGeneration;
         if (!DispatcherQueue.HasThreadAccess)
         {
-            DispatcherQueue.TryEnqueue(() => OnStopFallbackRequested(sender, e));
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (generation == _loadGeneration) OnStopFallbackRequested(sender, e);
+            });
             return;
         }
 
+        if (!IsCurrentPage(generation)) return;
         ShowToggleNotice("停止未在 3 秒内完成。", "重试停止", () => App.MainWindow?.RetryStop());
     }
 
-    internal string? ScriptEditBlocker => _changingSettings ? "editor_dirty"
+    string? IScriptEditObserver.ScriptEditBlocker => _changingSettings ? "editor_dirty"
         : _editingSubtaskDraft is not null ? "subtask_draft"
         : _dragTask is not null || _dragSubtaskParent is not null ? "drag_active"
         : _scriptFolderTask is not null ? "folder_picker"
         : _pendingTaskToggles.Count != 0 || _pendingScopeToggles.Count != 0 ? "toggle_pending"
-        : _detailDirty ? "editor_dirty" : null;
+        : _detailDirty || LegacyTasks.HasPendingDrafts ? "editor_dirty" : null;
 
-    internal void ScriptEditSaved(Func<bool>? undo)
+    void IScriptEditObserver.ScriptEditSaved(Func<bool>? undo)
     {
         if (undo is not null) RecordUndo("script-setup", _ => undo());
+        LegacyTasks.Refresh();
+        SyncTaskSelection();
         SyncForm();
     }
 
@@ -1104,125 +1269,76 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
     private void ShowEditFailure(string message, string correlation) =>
         ShowToggleNotice($"{message}。诊断编号 {correlation}", "查看日志", () => VM.Navigate("logs"));
 
-    private void RecordUndo(string operation, Func<string, bool> undo)
-    {
-        if (_undoActions.Count == MaxUndoSteps)
-        {
-            _undoActions.RemoveAt(0);
-        }
-        _undoActions.Add((operation, VM.TaskListRevision, undo));
-    }
+    private void RecordUndo(string operation, Func<string, bool> undo) =>
+        _undoActions.Record(operation, VM.TaskListRevision, undo);
+
+    private bool CanMoveHere => DispatcherQueue.HasThreadAccess && _isPageLoaded && LibraryOwner is null
+        && _settingsTask is null && !VM.IsRunning && !VM.IsUpdatingMoveSelection;
+
+    private bool PrepareTaskMove() => FlushTaskToggles() && FlushScopeToggles() && CommitPendingFormEdits();
 
     private void UndoLastTaskEdit()
     {
-        if (VM.IsRunning || _dragTask is not null || _dragSubtaskParent is not null)
+        if (!CanMoveHere || _dragTask is not null || _dragSubtaskParent is not null)
         {
-            FailureLog.Write(VM.IsRunning ? "task-edit.undo-running" : "task-edit.undo-drag-in-progress",
-                level: FailureLog.Level.Warning);
+            FailureLog.Write(VM.IsRunning ? "task-edit.undo-running" : "task-edit.undo-unavailable", level: FailureLog.Level.Warning);
             return;
         }
-
-        FlushTaskToggles();
-        if (_editingSubtaskDraft is not null)
-        {
-            if (!TryCommitSubtaskEditor()) return;
-            EndSubtaskEdit(commit: false);
-        }
-        if (_undoActions.Count == 0)
-        {
-            return;
-        }
-
-        var index = _undoActions.Count - 1;
-        var (operation, revision, undo) = _undoActions[index];
+        if (!FlushTaskToggles()) return;
+        if (!FlushScopeToggles() || !CommitPendingFormEdits() || _undoActions.Count == 0) return;
+        LegacyTasks.Refresh();
         var correlation = NewEditId();
-        if (revision != VM.TaskListRevision)
-        {
-            FailureLog.Write("task-edit.undo-replaced-task-list", correlation: correlation, observations: _undoActions.Count,
-                level: FailureLog.Level.Warning);
-            _undoActions.Clear();
-            ShowEditFailure("任务清单已替换，旧改动无法撤回", correlation);
-            return;
-        }
+        var operation = "edit";
+        var undone = false;
         try
         {
-            if (undo(correlation))
-            {
-                _undoActions.RemoveAt(index);
-                return;
-            }
-            FailureLog.Write("task-edit.undo-" + operation + "-rejected", correlation: correlation, level: FailureLog.Level.Warning);
+            undone = _undoActions.TryUndo(VM.TaskListRevision, correlation, out operation);
+            if (!undone) FailureLog.Write("task-edit.undo-" + operation + "-rejected", correlation: correlation,
+                level: FailureLog.Level.Warning);
         }
         catch (Exception error) { FailureLog.Write("task-edit.undo-" + operation, error, correlation); }
-        ShowEditFailure("未能撤回任务改动，按 Ctrl+Z 可重试", correlation);
+        if (undone)
+        {
+            SyncTaskSelection();
+            SyncSubtaskPosition();
+            return;
+        }
+        ShowEditFailure(operation == "replaced-task-list" ? "任务清单已替换，旧改动无法撤回" : "未能撤回任务改动，按 Ctrl+Z 可重试", correlation);
     }
 
     private void MoveSelectedTaskWithUndo(int delta)
     {
-        if (VM.SelectedTask is { } task)
-        {
-            RecordTaskMove(task, () => VM.MoveSelectedTaskInScope(delta));
-        }
+        if (!CanMoveHere || LegacyTasks.SelectedTask is not { IsFinishTask: false } task) return;
+        var source = LegacyTasks.Capture(task);
+        RecordTaskMove(source, id => LegacyTasks.ByOffset(source, delta, id));
     }
 
-    private void RecordTaskMove(TaskConfig task, Action move)
+    private bool CurrentQueue(TaskMoveSource source) => CanMoveHere && LegacyTasks.IsCurrent(source)
+        && LegacyTasks.MatchesVisibleQueue(source);
+
+    private void RecordTaskMove(TaskMoveSource source, Func<string, TaskMoveResult> move)
     {
-        var scopeId = TaskScopePlanner.NormalizeId(task.ChannelId);
-        var previousIndex = TaskScopePlanner.TasksForScope(VM.Tasks, scopeId).IndexOf(task);
-        if (previousIndex < 0)
+        if (!CurrentQueue(source) || !PrepareTaskMove() || !CurrentQueue(source)) return;
+        var correlation = NewEditId();
+        var result = move(correlation);
+        if (!result.Succeeded) ShowEditFailure("任务移动未能保存", correlation);
+        else if (result.Undo is { } undo)
         {
-            return;
+            RecordUndo("task-move", undo);
+            SyncSubtaskPosition();
         }
-
-        move();
-        if (!string.Equals(scopeId, TaskScopePlanner.NormalizeId(task.ChannelId), StringComparison.OrdinalIgnoreCase)
-            || TaskScopePlanner.TasksForScope(VM.Tasks, scopeId).IndexOf(task) != previousIndex)
-        {
-            RecordUndo("task-move", correlation => RestoreTaskPosition(task, scopeId, previousIndex, correlation));
-        }
-    }
-
-    private bool RestoreTaskPosition(TaskConfig task, string scopeId, int index, string correlation)
-    {
-        if (!VM.Tasks.Contains(task))
-        {
-            FailureLog.Write("task-edit.undo-position-missing-task", correlation: correlation);
-            return false;
-        }
-
-        if (!VM.TryMoveTaskToScope(task, scopeId, correlation, restoreMissingScope: true))
-        {
-            return false;
-        }
-
-        var scope = VM.ChannelScopes.FirstOrDefault(item => string.Equals(item.Id, scopeId, StringComparison.OrdinalIgnoreCase));
-        if (scope is null)
-        {
-            FailureLog.Write("task-edit.undo-position-missing-channel", correlation: correlation);
-            return false;
-        }
-        VM.SelectedScope = scope;
-        var expected = TaskScopePlanner.ClampInsertIndex(VM.ScopeTasks, Math.Clamp(index, 0, Math.Max(0, VM.ScopeTasks.Count - 1)));
-        VM.MoveTaskInScopeTo(task, expected);
-        if (!string.Equals(TaskScopePlanner.NormalizeId(task.ChannelId), scopeId, StringComparison.OrdinalIgnoreCase)
-            || TaskScopePlanner.TasksForScope(VM.Tasks, scopeId).IndexOf(task) != expected)
-        {
-            FailureLog.Write("task-edit.undo-position-mismatch", correlation: correlation);
-            return false;
-        }
-        VM.SelectedTask = task;
-        return true;
     }
 
     // ---------------- 队列行内开关：UI 线程合并落盘（与通道开关一致，绝不跨线程改绑定属性） ----------------
 
     private readonly Dictionary<TaskConfig, (bool Enabled, ToggleSwitch Control)> _pendingTaskToggles = new();
+    private readonly Dictionary<TaskConfig, bool> _pendingTaskTogglePrevious = new();
     private bool _taskToggleFlushQueued;
 
     private void OnTaskEnabledToggled(object sender, RoutedEventArgs e)
     {
         if (LibraryOwner is not null) return;
-        if (!_isPageLoaded
+        if (!_isPageLoaded || LegacyTasks.IsSynchronizing
             || sender is not ToggleSwitch toggle
             || Controls.SafeToggle.GetIsSyncing(toggle)
             || Controls.SafeToggle.ResolveModel<TaskConfig>(toggle) is not { } task)
@@ -1245,6 +1361,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         }
 
         Controls.SafeToggle.SyncFromControl(toggle);
+        _pendingTaskTogglePrevious.TryAdd(task, task.Enabled);
         _pendingTaskToggles[task] = (toggle.IsOn, toggle);
         if (_taskToggleFlushQueued)
         {
@@ -1252,9 +1369,11 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         }
 
         _taskToggleFlushQueued = true;
-        if (!DispatcherQueue.TryEnqueue(() => FlushTaskToggles()))
+        var generation = _loadGeneration;
+        if (!DispatcherQueue.TryEnqueue(() => { if (IsCurrentPage(generation)) FlushTaskToggles(); }))
         {
             FailToggleDispatch(_pendingTaskToggles, "task-toggle", task => task.Enabled);
+            _pendingTaskTogglePrevious.Clear();
             _taskToggleFlushQueued = false;
         }
     }
@@ -1271,15 +1390,25 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         _pendingTaskToggles.Clear();
 
         var correlation = NewEditId();
-        var changes = batch.Where(item => item.Key.Enabled != item.Value.Enabled)
-            .Select(item => (Task: item.Key, Enabled: item.Value.Enabled, Previous: item.Key.Enabled)).ToArray();
+        var baselineMissing = batch.Any(item => !_pendingTaskTogglePrevious.ContainsKey(item.Key));
+        var changes = baselineMissing ? Array.Empty<(TaskConfig Task, bool Enabled, bool Previous)>() :
+            batch.Select(item => (Task: item.Key, Enabled: item.Value.Enabled,
+                Previous: _pendingTaskTogglePrevious[item.Key]))
+            .Where(item => item.Previous != item.Enabled).ToArray();
+        _pendingTaskTogglePrevious.Clear();
+        LegacyTasks.Refresh();
         var saved = false;
-        try { saved = ApplyTaskToggles(changes, correlation); }
+        try
+        {
+            if (baselineMissing)
+                FailureLog.Write("task-edit.detached-toggle-missing-baseline", correlation: correlation);
+            else saved = ApplyTaskToggles(changes, correlation);
+        }
         finally
         {
             foreach (var (task, (_, control)) in batch)
             {
-                if (!saved) RestoreToggle(control, task, task.Enabled, correlation);
+                RestoreToggle(control, task, task.Enabled, correlation);
                 try { task.TogglePending = false; }
                 catch (Exception error) { FailureLog.Write("task-edit.task-toggle-clear-pending", error, correlation); }
             }
@@ -1289,13 +1418,16 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
     private bool ApplyTaskToggles(IReadOnlyList<(TaskConfig Task, bool Enabled, bool Previous)> changes, string correlation)
     {
-        if (!VM.TrySaveTaskToggles(changes, correlation))
+        ILegacyTaskToggleEditor editor = LegacyTasks;
+        var result = editor.ApplyRows(changes, correlation, out var appliedRows);
+        if (!result.Succeeded)
         {
-            ShowEditFailure(VM.IsRunning ? "执行中不能修改任务开关，请先停止执行" : "任务开关未能保存", correlation);
+            ShowEditFailure(result.FailureReason == TaskToggleFailureReason.Running
+                ? "执行中不能修改任务开关，请先停止执行" : "任务开关未能保存", correlation);
             return false;
         }
-        foreach (var (task, _, previous) in changes)
-            RecordUndo("task-toggle", id => VM.TrySaveTaskToggles(new[] { (task, previous, task.Enabled) }, id));
+        foreach (var (task, enabled, previous) in changes.Where(item => appliedRows.Contains(item.Task)))
+            RecordUndo("task-toggle", id => editor.ApplyRows([(task, previous, enabled)], id, out _).Succeeded);
         return true;
     }
 
@@ -1393,7 +1525,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
     private static Task RunOnUiThreadAsync(Action action) =>
         RunOnUiThreadAsync(() => { action(); return true; });
 
-    private static Expander BuildGuiImageEditor(bool annotated, Action<Expander, string> applyProfile)
+    private Expander BuildGuiImageEditor(bool annotated, Action<Expander, string> applyProfile)
     {
         var editor = new StackPanel { Spacing = 8 };
         var expander = new Expander
@@ -1692,11 +1824,9 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
                     feedback.Text = "请选择不同于原图的 .json 文件。";
                     return;
                 }
-                object steps = annotated
-                    ? marks.Select((p, i) => new { kind = "annotated", xRel = p[0], yRel = p[1], ms = i * 400, label = $"标记 {i + 1}" }).ToArray()
-                    : new[] { new { kind = "template", imageFile = Path.GetRelativePath(Path.GetDirectoryName(output)!, selected), ms = 0 } };
-                var payload = new { version = 2, window = new { process = target, titleContains = windowTitle }, imageSize = new { w = width, h = height }, steps };
-                await File.WriteAllTextAsync(output, System.Text.Json.JsonSerializer.Serialize(payload, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+                var profileMarks = marks.Select(p => new GuiProfileArtifactStore.Marker(p[0], p[1])).ToArray();
+                await VM.ExportGuiImageProfileAsync(output, selected, target, windowTitle, width, height, annotated,
+                    profileMarks, Guid.NewGuid().ToString("N")[..12]);
 
                 DispatchToUi(() =>
                 {
@@ -1725,27 +1855,25 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             return;
         }
 
-        var task = VM.SelectedTask;
+        var task = LegacyTasks.SelectedTask;
         if (task is null || task.IsFinishTask)
         {
             return;
         }
 
-        var index = VM.Tasks.IndexOf(task);
+        var index = LegacyTasks.Tasks.IndexOf(task);
         if (index < 0)
         {
             return;
         }
 
         var scopeId = TaskScopePlanner.NormalizeId(task.ChannelId);
-        var scopeIndex = TaskScopePlanner.TasksForScope(VM.Tasks, scopeId).IndexOf(task);
-        VM.DeleteSelectedTask();
-        if (VM.Tasks.Contains(task)) return;
+        var scopeIndex = TaskScopePlanner.TasksForScope(LegacyTasks.Tasks, scopeId).IndexOf(task);
+        if (!CommitPendingFormEdits() || !LegacyTasks.DeleteTask(task, NewEditId())) return;
         RecordUndo("task-delete", correlation =>
         {
             // 恢复原实例，让更早的排序、开关和子任务记录仍能找到这条任务。
-            VM.RestoreTask(task, index);
-            return RestoreTaskPosition(task, scopeId, scopeIndex, correlation);
+            return LegacyTasks.RestoreTaskPosition(task, index, scopeId, scopeIndex, correlation);
         });
     }
 
@@ -1761,6 +1889,8 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
     /// 之后所有落点计算都是纯算术，不用再反复测量（测量还会被位移干扰）。
     /// </summary>
     private TaskConfig? _dragTask;
+    private TaskMoveSource? _dragSource;
+    private ChannelScope[] _dragChannels = Array.Empty<ChannelScope>();
     private FrameworkElement? _dragContainer;
     private TranslateTransform? _dragTranslate;
     private uint _dragPointerId;
@@ -1778,6 +1908,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
     // 子任务拖拽会话（与顶层共用 TaskList 的指针捕获与 4px 阈值）
     private TaskConfig? _dragSubtaskParent;
+    private SubtaskMoveSource? _dragSubtaskSource;
     private int _dragSubtaskIndex = -1;
     private int _subDropIndex = -1;
     private FrameworkElement? _dragSubtaskRow;
@@ -1846,14 +1977,12 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             return;
         }
 
-        var parent = VM.Tasks.FirstOrDefault(task =>
-            task.Subtasks.Any(step => string.Equals(step.Id, item.Id, StringComparison.Ordinal)));
-        if (parent is null || parent.IsFinishTask || VM.IsRunning)
-        {
-            return;
-        }
-
-        var index = parent.Subtasks.FindIndex(step => string.Equals(step.Id, item.Id, StringComparison.Ordinal));
+        if (!CanMoveHere || _dragTask is not null || _dragSubtaskParent is not null || !PrepareTaskMove()) return;
+        var parent = TaskMoves.FindParent(LegacyTasks.Tasks, item);
+        if (parent is null) return;
+        var source = LegacyTasks.Capture(parent, item);
+        if (!CurrentQueue(source.Parent) || !LegacyTasks.IsCurrent(source)) return;
+        var index = source.Index;
         var row = FindAncestorByTag(grip, "SubtaskRow");
         var container = TaskList.ContainerFromItem(parent) as FrameworkElement;
         if (index < 0 || row is null || container is null)
@@ -1861,6 +1990,9 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             return;
         }
 
+        BuildSubRows(container);
+        if (!_subRows.Select(entry => entry.Item).SequenceEqual(source.Siblings)) return;
+        _dragSubtaskSource = source;
         _dragSubtaskParent = parent;
         _dragSubtaskIndex = index;
         _subDropIndex = index;
@@ -1868,9 +2000,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         _dragTaskContainer = container;
         _subDragStartY = e.GetCurrentPoint(TaskList).Position.Y;
         _subDragStartTime = DateTimeOffset.Now;
-        _dragTask = null;
         _dragActive = false;
-        _dragSubtaskRow = row;
         _dragTranslate = new TranslateTransform();
         row.RenderTransform = _dragTranslate;
         Canvas.SetZIndex(row, 100);
@@ -1878,14 +2008,12 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         _dragGrabOffset = _subDragStartY - _dragSlotTop;
         _rowHeight = row.ActualHeight;
         _shiftedTarget = -1;
-        BuildSubRows(parent, container);
-
-        TaskList.CapturePointer(e.Pointer);
         _dragPointerId = e.Pointer.PointerId;
+        if (!TaskList.CapturePointer(e.Pointer)) { EndSubtaskDrag(null); return; }
         e.Handled = true;
     }
 
-    private void BuildSubRows(TaskConfig parent, FrameworkElement container)
+    private void BuildSubRows(FrameworkElement container)
     {
         _subRows = new List<(SubtaskConfig, FrameworkElement, double, double)>();
         foreach (var element in FindDescendants<FrameworkElement>(container))
@@ -2038,6 +2166,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         _dragTranslate = null;
         _shiftedTarget = -1;
         _dragSubtaskParent = null;
+        _dragSubtaskSource = null;
         _dragSubtaskIndex = -1;
         _subDropIndex = -1;
         _dragSubtaskRow = null;
@@ -2072,6 +2201,11 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             return;
         }
 
+        if (!CanMoveHere || _dragTask is not null || _dragSubtaskParent is not null) return;
+        var source = LegacyTasks.Capture(task);
+        if (!CurrentQueue(source)) return;
+        _dragSource = source;
+        _dragChannels = VM.ChannelScopes.ToArray();
         _dragTask = task;
         _dragSubtaskParent = null;
         _dragSubtaskIndex = -1;
@@ -2080,11 +2214,11 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         _dragStartY = e.GetCurrentPoint(TaskList).Position.Y;
         _dragStartTime = DateTimeOffset.Now;
         _lastPointerY = _dragStartY;
-        _dragFrom = VM.ScopeTasks.IndexOf(task);
+        _dragFrom = source.Index;
         _dropTarget = _dragFrom;
         _dragActive = false;
 
-        TaskList.CapturePointer(e.Pointer);
+        if (!TaskList.CapturePointer(e.Pointer)) { EndDrag(null); return; }
         e.Handled = true;
     }
 
@@ -2132,54 +2266,32 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
     private void HandleSubtaskDragRelease(PointerRoutedEventArgs e)
     {
-        if (_dragSubtaskParent is not { } parent || _dragSubtaskIndex < 0 || _dragSubtaskIndex >= parent.Subtasks.Count)
-        {
-            EndSubtaskDrag(e);
-            return;
-        }
-
-        var index = _dragSubtaskIndex;
-        var target = _subDropIndex;
+        var source = _dragSubtaskSource;
         var moved = _dragActive;
+        var point = e.GetCurrentPoint(TaskList).Position;
+        // 松手可能比最后一次 PointerMoved 更远。只能落到原父项的可见范围内。
+        if (moved && source is not null && CurrentQueue(source.Parent) && LegacyTasks.IsCurrent(source)
+            && point.X >= 0 && point.X <= TaskList.ActualWidth && point.Y >= 0 && point.Y <= TaskList.ActualHeight
+            && ReferenceEquals(_dragTaskContainer, TaskList.ContainerFromItem(source.Parent.Task)))
+            UpdateSubtaskDropTarget(point.Y);
+        else _subDropIndex = -1;
+        var target = _subDropIndex;
         var elapsed = DateTimeOffset.Now - _subDragStartTime;
-        var item = parent.Subtasks[index];
-
         EndSubtaskDrag(e);
-
+        if (source is null || !CurrentQueue(source.Parent) || !LegacyTasks.IsCurrent(source)) return;
         if (!moved)
         {
             if (elapsed < TimeSpan.FromMilliseconds(300))
             {
-                if (!ReferenceEquals(VM.SelectedTask, parent))
-                {
-                    VM.SelectedTask = parent;
-                }
-                BeginSubtaskEdit(parent, item, index);
+                if (!CommitPendingFormEdits() || !CurrentQueue(source.Parent) || !LegacyTasks.IsCurrent(source)) return;
+                LegacyTasks.SelectedTask = source.Parent.Task;
+                BeginSubtaskEdit(source.Parent.Task, source.Item, source.Index);
             }
             return;
         }
-
-        // target < 0 = 非法落点（跨父 / 顶层 / 列表外）：回弹，不改集合。
-        if (target < 0 || target == index)
-        {
-            return;
-        }
-
-        var updated = parent.Subtasks.ToList();
-        updated.RemoveAt(index);
-        updated.Insert(Math.Clamp(target, 0, updated.Count), item);
-        if (!SaveSubtasksWithUndo(parent, updated))
-        {
-            ShowToggleNotice("子任务未能移动，请停止执行后重试。", "知道了", null);
-            return;
-        }
-
-        var refreshed = parent.Subtasks.FirstOrDefault(step =>
-            string.Equals(step.Id, item.Id, StringComparison.Ordinal));
-        if (refreshed is not null && _editingSubtaskDraft is not null)
-        {
-            BeginSubtaskEdit(parent, refreshed, target);
-        }
+        // 仅允许按下时的同一父项和同一组兄弟。越界、跨父及已过期的落点全部回弹。
+        if (target < 0 || target == source.Index || !PrepareTaskMove()) return;
+        MoveSubtaskWithUndo(source, target);
     }
 
     private void OnTaskGripPointerReleased(object sender, PointerRoutedEventArgs e)
@@ -2197,31 +2309,27 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
         var task = _dragTask;
         var moved = _dragActive;
-        var target = _dropTarget;
+        var point = e.GetCurrentPoint(TaskList).Position;
+        var target = point.X >= 0 && point.X <= TaskList.ActualWidth ? _dropTarget : -1;
         var elapsed = DateTimeOffset.Now - _dragStartTime;
         var channel = moved ? HitTestChannelScope(e) : null;
-        var sourceScopeId = task.ChannelId;
-
+        var source = _dragSource;
+        var channels = _dragChannels;
         EndDrag(e);
-
-        // 松手才排序：一整段拖动只改一次集合
+        if (source is null || !CurrentQueue(source) || !VM.ChannelScopes.SequenceEqual(channels)) return;
         if (moved)
         {
-            if (channel is not null && !VM.IsRunning
-                && !string.Equals(channel.Id, sourceScopeId, StringComparison.OrdinalIgnoreCase))
-            {
-                RecordTaskMove(task, () => VM.MoveTaskToScope(task, channel.Id));
-            }
-            else
-            {
-                RecordTaskMove(task, () => VM.MoveTaskInScopeTo(task, target));
-            }
+            if (channel is { IsMissing: false })
+                RecordTaskMove(source, id => LegacyTasks.AcrossScopes(source, channel.Id, id));
+            else if (channel is null && target >= 0)
+                RecordTaskMove(source, id => LegacyTasks.ToIndex(source, target, id));
         }
         else if (elapsed < TimeSpan.FromMilliseconds(300))
         {
             // 手柄内短按 = 点击选中（<4px 且 <300ms），不重排。
-            TaskList.SelectedItem = task;
-            VM.SelectedTask = task;
+            if (!CommitPendingFormEdits() || !CurrentQueue(source)) return;
+            LegacyTasks.SelectedTask = task;
+            SyncTaskSelection();
         }
     }
 
@@ -2258,6 +2366,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
     /// </summary>
     private void OnDragCaptureLost(object sender, PointerRoutedEventArgs e)
     {
+        if (e.Pointer.PointerId != _dragPointerId) return;
         if (_dragSubtaskParent is not null)
         {
             EndSubtaskDrag(null);
@@ -2273,10 +2382,8 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
     /// <summary>起拖：挂位移变换、压暗、抬到兄弟之上，并把此刻的行布局缓存下来。</summary>
     private bool BeginDragVisual()
     {
-        if (_dragTask is null)
-        {
-            return false;
-        }
+        if (_dragTask is null || _dragSource is null || !CurrentQueue(_dragSource)
+            || TaskList.Items.Count != _dragSource.Rows.Length) return false;
 
         _dragContainer = TaskList.ContainerFromItem(_dragTask) as FrameworkElement;
         if (_dragContainer is null)
@@ -2353,6 +2460,8 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             }
         }
 
+        if (_dragSource is not { } source || source.Rows.Length != count) return;
+        insertBefore = TaskScopePlanner.ClampInsertIndex(source.Rows, insertBefore);
         // 「插到第 i 行之前」抽走被拖项之后要减一，否则往后拖永远差一位
         _dropTarget = insertBefore >= count
             ? count - 1
@@ -2370,6 +2479,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             ? _rowTops[count - 1] + _rowHeight
             : _rowTops[insertBefore];
 
+        if (double.IsNaN(y)) { DropLine.Visibility = Visibility.Collapsed; return; }
         DropLine.Margin = new Thickness(1, Math.Max(0, y), 1, 0);
         DropLine.Visibility = Visibility.Visible;
     }
@@ -2496,6 +2606,8 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         // 先清状态再放捕获：ReleasePointerCapture 会同步抛 PointerCaptureLost，
         // 那时若 _dragTask 还在，就会又走一遍 EndDrag。
         _dragTask = null;
+        _dragSource = null;
+        _dragChannels = Array.Empty<ChannelScope>();
         _dragContainer = null;
         _dragTranslate = null;
         _dragActive = false;
@@ -2514,15 +2626,15 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
     private void OnSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (LibraryOwner is not null || _syncing || !_isPageLoaded || _settingsTask is not null)
+        if (LibraryOwner is not null || _syncing || LegacyTasks.IsSynchronizing || !_isPageLoaded || VM.IsUpdatingMoveSelection || _settingsTask is not null)
         {
             return;
         }
 
-        CommitPendingFormEdits();
+        if (!CommitPendingFormEdits()) { SyncTaskSelection(); return; }
         // 换选中项即离开子任务编辑态（同一个父任务下也退出，避免表单串台）。
         ClearSubtaskEditState();
-        VM.SelectedTask = TaskList.SelectedItem as TaskConfig;
+        LegacyTasks.SelectedTask = TaskList.SelectedItem as TaskConfig;
         PlayDetailTransition();
     }
 
@@ -2565,13 +2677,20 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         _detailStoryboard = storyboard;
         storyboard.Begin();
 
-        DispatcherQueue.TryEnqueue(() => DetailScrollViewer.ChangeView(0, 0, null));
+        var generation = _loadGeneration;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (IsCurrentPage(generation)) DetailScrollViewer.ChangeView(0, 0, null);
+        });
     }
 
     private void ClearSubtaskEditState()
     {
         _editingSubtaskParent = null;
         _editingSubtaskDraft = null;
+        _editingSubtaskSource = null;
+        _editingSubtaskExpected = null;
+        _editingSubtaskToken = null;
         _editingSubtaskIndex = -1;
         if (SubtaskFormHost is not null)
         {
@@ -2594,6 +2713,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
     /// </summary>
     private void OnMoveToChannelClick(object sender, RoutedEventArgs e)
     {
+        if (!_isPageLoaded || LibraryOwner is not null || _settingsTask is not null) return;
         if (VM.IsRunning)
         {
             ShowToggleNotice("执行中不可移动任务，请先停止。", "知道了", null);
@@ -2601,12 +2721,13 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         }
 
         // 收尾任务与通道绑定（"这条通道跑完做什么"），换通道没有意义
-        if (VM.SelectedTask is not { } task || task.IsFinishTask)
+        if (LegacyTasks.SelectedTask is not { } task || task.IsFinishTask)
         {
             ShowToggleNotice("收尾任务固定属于它所在的那条通道。", "知道了", null);
             return;
         }
 
+        var source = LegacyTasks.Capture(task);
         var flyout = new Flyout();
         var list = new ListView
         {
@@ -2645,23 +2766,17 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             list.Items.Add(new ListViewItem
             {
                 Content = panel,
-                Tag = scope.Id,
-                IsEnabled = !isCurrent,
+                Tag = scope,
+                IsEnabled = !isCurrent && !scope.IsMissing,
             });
         }
 
         list.SelectionChanged += (_, _) =>
         {
-            if (list.SelectedItem is not ListViewItem { Tag: string id })
-            {
-                return;
-            }
-
+            if (list.SelectedItem is not ListViewItem { Tag: ChannelScope target }) return;
             flyout.Hide();
-            if (!VM.IsRunning)
-            {
-                RecordTaskMove(task, () => VM.MoveTaskToScope(task, id));
-            }
+            if (CanMoveHere && ReferenceEquals(LegacyTasks.SelectedTask, task) && VM.ChannelScopes.Contains(target) && !target.IsMissing)
+                RecordTaskMove(source, id => LegacyTasks.AcrossScopes(source, target.Id, id));
         };
 
         flyout.Content = new StackPanel
@@ -2703,21 +2818,22 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
     private void SyncTaskSelection()
     {
-        PruneExpanderMemory();
         _syncing = true;
         try
         {
+            LegacyTasks.Refresh();
+            PruneExpanderMemory();
             // ⚠️ 赋一个「不在 ItemsSource 里」的对象给 ListView.SelectedItem，
             //    WinUI 会反复测量/布局失效把 UI 线程拖进死循环（2026-10-04 导入配置后卡死）。
             //    集合刚被整体替换（增删 / 排序 / 改派 / 导入）时旧引用必然已失效，
             //    所以这里先置空再设 —— 让列表始终回到一个自洽的选中态。
-            var selected = VM.SelectedTask;
-            foreach (var item in VM.Tasks)
+            var selected = LegacyTasks.SelectedTask;
+            foreach (var item in LegacyTasks.Tasks)
             {
                 item.IsSelected = ReferenceEquals(item, selected);
             }
 
-            if (selected is null || !VM.ScopeTasks.Contains(selected))
+            if (selected is null || !LegacyTasks.ScopeTasks.Contains(selected))
             {
                 TaskList.SelectedItem = null;
             }
@@ -2731,7 +2847,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             _syncing = false;
         }
 
-        ScopeEmptyState.Visibility = VM.ScopeTasks.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        ScopeEmptyState.Visibility = LegacyTasks.ScopeTasks.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private bool _followCurrentItem = true;
@@ -2808,7 +2924,11 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         }
     }
 
-    private void OnDetailLostFocus(object sender, RoutedEventArgs e) => _detailDirty = false;
+    private void OnDetailLostFocus(object sender, RoutedEventArgs e)
+    {
+        _detailDirty = false;
+        if (LibraryOwner is null && _isPageLoaded) QueueLegacyDraftCommit();
+    }
 
     private void OnFollowChipChanged(object sender, RoutedEventArgs e)
     {
@@ -2827,11 +2947,16 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             return;
         }
 
-        var current = VM.ScopeTasks.FirstOrDefault(task =>
+        var current = LegacyTasks.ScopeTasks.FirstOrDefault(task =>
             string.Equals(task.DisplayName, name, StringComparison.Ordinal));
         if (current is not null)
         {
-            DispatcherQueue.TryEnqueue(() => TaskList.ScrollIntoView(current));
+            var generation = _loadGeneration;
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (IsCurrentPage(generation) && LegacyTasks.ScopeTasks.Contains(current) &&
+                    string.Equals(VM.CurrentTaskDisplay, name, StringComparison.Ordinal)) TaskList.ScrollIntoView(current);
+            });
         }
     }
 
@@ -2843,7 +2968,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
     {
         var currentName = VM.CurrentTaskDisplay;
         TaskConfig? current = null;
-        foreach (var task in VM.Tasks)
+        foreach (var task in LegacyTasks.Tasks)
         {
             var isCurrent = VM.IsRunFocus
                             && !string.IsNullOrWhiteSpace(currentName)
@@ -2873,13 +2998,16 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             return;
         }
 
+        var generation = _loadGeneration;
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (_settingsTask is not null) return;
+            if (!IsCurrentPage(generation) || LibraryOwner is not null || _settingsTask is not null ||
+                !LegacyTasks.ScopeTasks.Contains(current) || !string.Equals(VM.CurrentTaskDisplay, currentName, StringComparison.Ordinal) ||
+                _detailDirty || LegacyTasks.HasPendingDrafts || FocusManager.GetFocusedElement() is TextBox or ComboBox or NumberBox) return;
             TaskList.ScrollIntoView(current);
-            if (!ReferenceEquals(VM.SelectedTask, current) && _followCurrentItem)
+            if (!ReferenceEquals(LegacyTasks.SelectedTask, current) && _followCurrentItem)
             {
-                VM.SelectedTask = current;
+                LegacyTasks.SelectedTask = current;
             }
         });
     }
@@ -3095,12 +3223,12 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
     private void PruneExpanderMemory()
     {
-        foreach (var task in _expanderMemory.Keys.Where(task => !VM.Tasks.Contains(task)).ToArray())
+        foreach (var task in _expanderMemory.Keys.Where(task => !LegacyTasks.Tasks.Contains(task)).ToArray())
         {
             _expanderMemory.Remove(task);
         }
 
-        if (_expanderTask is not null && !VM.Tasks.Contains(_expanderTask))
+        if (_expanderTask is not null && !LegacyTasks.Tasks.Contains(_expanderTask))
         {
             _expanderTask = null;
         }
@@ -3136,7 +3264,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             if (task is null)
             {
                 DetailTitle.Text = "快捷设置";
-                if (VM.ScopeTasks.Count == 0)
+                if (LegacyTasks.ScopeTasks.Count == 0)
                 {
                     EmptyTitle.Text = "此通道还没有任务";
                     EmptyHint.Text = "添加一个任务开始编排";
@@ -3438,8 +3566,10 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
     /// </summary>
     private void OnScriptAdaptationLibraryChanged(string correlation)
     {
+        var generation = _loadGeneration;
         if (!DispatcherQueue.TryEnqueue(() =>
         {
+            if (!IsCurrentPage(generation)) return;
             try { RefreshScriptAdaptationLibrary(); }
             catch (Exception error) { FailureLog.Write("task-edit.refresh-adaptation-library", error, correlation); }
         })) FailureLog.Write("task-edit.enqueue-adaptation-library", correlation: correlation, level: FailureLog.Level.Warning);
@@ -4207,16 +4337,21 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             return;
         }
 
+        var generation = _loadGeneration;
+        if (LibraryOwner is null && !CommitPendingFormEdits()) return;
+        var intent = LibraryOwner is null ? LegacyTasks.CaptureDraftIntent(task) : null;
         var path = await DialogHelper.PickOpenFileAsync(
             ("脚本文件", ".exe"),
             ("脚本文件", ".bat"),
             ("脚本文件", ".cmd"),
             ("脚本文件", ".py"),
             ("所有文件", "."));
+        if (App.MainWindow is not { } window || !await DialogHelper.ToUiThreadAsync(window)) return;
 
         // 选文件期间用户可能切走、删掉或新建了任务：认准同一个对象再写，
         // 否则脚本路径与自动生成的任务名会落到相邻那一条上。
-        if (string.IsNullOrEmpty(path) || !ReferenceEquals(EditorTask, task))
+        if (string.IsNullOrEmpty(path) || !IsCurrentPage(generation) || !ReferenceEquals(EditorTask, task) ||
+            (intent is not null && !LegacyTasks.IsDraftIntentCurrent(task, intent)))
         {
             return;
         }
@@ -4231,6 +4366,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
         // 选了新脚本 = 候选集可能整个换掉：重新识别、换 ItemsSource、回填文本，
         // 并在参数为空时预填主推项（"选完脚本就能跑"）。
         ReloadArgsForCurrentTask(autoFillPrimary: true);
+        if (LibraryOwner is null) CommitLegacyDrafts();
     }
 
     /// <summary>
@@ -4258,7 +4394,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
     internal static async Task<string> RunPersistenceSelfTestAsync()
     {
-        var vm = App.ViewModel;
+        var vm = App.TaskProbe;
         var win = App.MainWindow!;
 
         return await RunOnUiThreadAsync(() =>
@@ -4286,11 +4422,14 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
                 }
 
                 vm.SelectedTask = task;
+                page1.SyncTaskSelection();
                 page1.SyncForm();
+                if (page1.LegacyTasks.SelectedTask is not { } row || ReferenceEquals(row, task))
+                    return "FAIL: legacy task row must be detached";
 
                 if (page1.TaskTiming.Visibility != Visibility.Visible || page1.BasicSection.Visibility != Visibility.Collapsed)
                     return "FAIL: quick settings did not isolate launch settings";
-                page1.OpenScriptSettings(task);
+                page1.OpenScriptSettings(row);
                 if (page1.SettingsOverview.Visibility != Visibility.Visible || page1.QueuePane.Visibility != Visibility.Collapsed)
                     return "FAIL: missing script settings overview";
                 page1.EnterSettingsGroup("script");
@@ -4299,7 +4438,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
 
                 page1.TaskNameBox.Text = "星铁日常验证项";
                 page1.ScriptPathBox.Text = @"C:\Games\March7thAssistant\March7th Assistant.exe";
-                task.UseArgs = true;
+                row.UseArgs = true;
                 page1.ArgsBox.Text = "--verify-persist";
                 page1.TimeoutBox.Value = 47;
                 SelectByKey(page1.WaitModeBox, WaitModes.WindowTitle);
@@ -4326,19 +4465,37 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
                 page1.CloseSettingsView();
 
                 // 添加一条子任务并通过行内开关关闭它（验证 Mode=OneWay 修复后子任务开关落盘）
-                var sub = vm.AddSubtaskToSelectedParent();
+                var sub = page1.LegacyTasks.AddSubtaskToSelectedParent();
                 if (sub is null)
                 {
                     return "FAIL: AddSubtaskToSelectedParent returned null";
                 }
                 page1.EndSubtaskEdit();
 
-                var subDraft = task.Subtasks.Select(s => s.Clone()).ToList();
+                var subDraft = row.Subtasks.Select(s => s.Clone()).ToList();
                 subDraft[0].Name = "前置点击自检";
                 subDraft[0].DelaySeconds = 15;
-                vm.TrySaveSubtasks(task, subDraft);
+                var reorderProbe = new SubtaskConfig { Kind = SubtaskConfig.ScriptKind, Name = "未失焦排序验证" };
+                subDraft.Insert(1, reorderProbe);
+                if (!page1.LegacyTasks.TrySaveSubtasks(row, subDraft, null, page1.LegacyTasks.CaptureSubtaskEdit(row))) return "FAIL: prepare subtask reorder";
+                page1.BeginSubtaskEdit(row, reorderProbe, 1);
+                page1.UpdateLayout();
+                page1.SubtaskArgsBox.Focus(FocusState.Programmatic);
+                page1.SubtaskArgsBox.Text = "--unfocused-subtask";
+                page1.MoveEditingSubtask(-1);
+                if (task.Subtasks[0].Id != reorderProbe.Id || task.Subtasks[0].Args != "--unfocused-subtask"
+                    || page1._editingSubtaskIndex != 0 || vm.SelectedTask != task)
+                    return "FAIL: subtask move lost the focused draft or selection";
+                page1.UndoLastTaskEdit();
+                if (task.Subtasks[1].Id != reorderProbe.Id || task.Subtasks[1].Args != "--unfocused-subtask"
+                    || page1._editingSubtaskIndex != 1 || vm.SelectedTask != task)
+                    return "FAIL: subtask undo did not retain the committed draft";
+                page1.EndSubtaskEdit();
+                var withoutProbe = row.Subtasks.ToList();
+                withoutProbe.RemoveAt(1);
+                if (!page1.LegacyTasks.TrySaveSubtasks(row, withoutProbe, null, page1.LegacyTasks.CaptureSubtaskEdit(row))) return "FAIL: remove subtask reorder probe";
 
-                var subToggle = new ToggleSwitch { DataContext = task.Subtasks[0], IsOn = false };
+                var subToggle = new ToggleSwitch { DataContext = row.Subtasks[0], IsOn = false };
                 page1.OnSubtaskEnabledToggled(subToggle, new RoutedEventArgs());
 
                 // 模拟同一拍连续拨动 2 条父任务开关（并再次拨关），验证绝不跨线程抛 0x8001010E 或锁死在 TogglePending
@@ -4347,21 +4504,26 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
                 {
                     return "FAIL: unable to create second script task for toggle burst test";
                 }
-                task2.Name = "绝区零连拨验证项";
+                page1.SyncTaskSelection();
+                if (page1.LegacyTasks.SelectedTask is not { } row2 || ReferenceEquals(row2, task2))
+                    return "FAIL: second legacy task row must be detached";
+                row2.Name = "绝区零连拨验证项";
+                if (!page1.CommitLegacyDrafts()) return "FAIL: save second detached row";
                 vm.SelectedTask = task;
+                page1.SyncTaskSelection();
                 page1.SyncForm();
 
-                page1.OnTaskEnabledToggled(new ToggleSwitch { DataContext = task, IsOn = false }, new RoutedEventArgs());
-                page1.OnTaskEnabledToggled(new ToggleSwitch { DataContext = task2, IsOn = false }, new RoutedEventArgs());
+                page1.OnTaskEnabledToggled(new ToggleSwitch { DataContext = row, IsOn = false }, new RoutedEventArgs());
+                page1.OnTaskEnabledToggled(new ToggleSwitch { DataContext = row2, IsOn = false }, new RoutedEventArgs());
                 page1.FlushTaskToggles();
-                if (task.TogglePending || task2.TogglePending || task.Enabled || task2.Enabled)
+                if (row.TogglePending || row2.TogglePending || task.Enabled || task2.Enabled)
                 {
                     return $"FAIL: toggle burst failed pending=({task.TogglePending},{task2.TogglePending}) enabled=({task.Enabled},{task2.Enabled})";
                 }
                 // 再把主验证项重新打开，确认不会弹回锁死
-                page1.OnTaskEnabledToggled(new ToggleSwitch { DataContext = task, IsOn = true }, new RoutedEventArgs());
+                page1.OnTaskEnabledToggled(new ToggleSwitch { DataContext = row, IsOn = true }, new RoutedEventArgs());
                 page1.FlushTaskToggles();
-                if (!task.Enabled || task.TogglePending)
+                if (!task.Enabled || row.TogglePending)
                 {
                     return "FAIL: task could not be toggled back on";
                 }
@@ -4371,13 +4533,15 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
                 page1.UpdateLayout();
                 vm.SelectedTask = task2;
                 page1.SyncForm();
-                vm.MoveSelectedTaskInScope(-1);
+                page1.MoveSelectedTaskWithUndo(-1);
                 page1.UpdateLayout();
-                vm.MoveSelectedTaskInScope(1);
+                page1.MoveSelectedTaskWithUndo(1);
                 page1.UpdateLayout();
-                vm.MoveTaskInScopeTo(task2, 0);
+                var firstMove = page1.LegacyTasks.Capture(row2);
+                page1.RecordTaskMove(firstMove, id => page1.LegacyTasks.ToIndex(firstMove, 0, id));
                 page1.UpdateLayout();
-                vm.MoveTaskInScopeTo(task2, Math.Max(0, vm.ScopeTasks.Count - 2));
+                var lastMove = page1.LegacyTasks.Capture(row2);
+                page1.RecordTaskMove(lastMove, id => page1.LegacyTasks.ToIndex(lastMove, Math.Max(0, page1.LegacyTasks.ScopeTasks.Count - 2), id));
                 page1.UpdateLayout();
                 page1.FlushTaskToggles();
                 if (task2.Enabled)
@@ -4388,7 +4552,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
                 // 切回主验证项并重新写入未失焦的 LostFocus 文本框，覆盖跨页前未失焦自动提交
                 vm.SelectedTask = task;
                 page1.SyncForm();
-                page1.OpenScriptSettings(task, "host");
+                page1.OpenScriptSettings(row, "host");
                 page1.AdvancedRoot.IsExpanded = true;
                 page1.AdvancedSection.IsExpanded = true;
                 page1.UpdateLayout();
@@ -4410,7 +4574,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
             await DelayOnUiAsync(180);
             return await RunOnUiThreadAsync(() =>
             {
-                var movedDisabled = vm.Tasks.FirstOrDefault(t => t.Name == "绝区零连拨验证项");
+                var movedDisabled = vm.FindProbeTask("绝区零连拨验证项");
                 if (movedDisabled is null || movedDisabled.Enabled)
                 {
                     return $"FAIL: disabled task2 turned ON after async layout tick (exists={movedDisabled is not null}, enabled={movedDisabled?.Enabled})";
@@ -4463,9 +4627,9 @@ public sealed partial class TasksPage : Page, ITaskDraftPage
                     return $"FAIL: ExternalLogEncodingBox reverted to '{(page2.ExternalLogEncodingBox.SelectedItem as ComboBoxItem)?.Tag}'";
                 }
 
-                var diskCfg = new ConfigManager(Path.Combine(AppPaths.BaseDir, AppPaths.ConfigFileName)).Load();
-                var diskTask = diskCfg.Tasks.FirstOrDefault(t => t.Name == "星铁日常验证项");
-                var diskDisabledTask = diskCfg.Tasks.FirstOrDefault(t => t.Name == "绝区零连拨验证项");
+                var diskTasks = vm.ReadPersistedTaskSnapshotForSelfTest();
+                var diskTask = diskTasks.FirstOrDefault(t => t.Name == "星铁日常验证项");
+                var diskDisabledTask = diskTasks.FirstOrDefault(t => t.Name == "绝区零连拨验证项");
                 if (diskTask is null || diskDisabledTask is null)
                 {
                     return $"FAIL: disk config.json missing edited tasks (main={diskTask is not null}, disabled={diskDisabledTask is not null})";

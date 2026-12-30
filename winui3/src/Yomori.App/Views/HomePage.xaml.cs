@@ -1,6 +1,6 @@
 // -*- coding: utf-8 -*-
 using System;
-using System.Collections.Specialized;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
 using System.Threading.Tasks;
@@ -18,6 +18,7 @@ using Yomori.Helpers;
 using Yomori.Models;
 using Yomori.Services;
 using Yomori.ViewModels;
+using SettingKey = Yomori.ViewModels.SettingKey;
 
 namespace Yomori.Views;
 
@@ -33,9 +34,14 @@ public sealed partial class HomePage : Page
     public void OpenQuickDrawerForPreview() => SetQuickDrawerOpen(true, animate: false);
 
     private bool _isPageActive;
+    private IDisposable? _homeChannelsSubscription;
+    private IDisposable? _homeScopeTasksSubscription;
     private bool _showingQueueTab;
     private readonly ViewMotion _hudMotion = new();
     private bool _syncingDrawerSwitches;
+    private long _drawerNavigationGeneration;
+    private SettingsReadOnlySnapshot? _drawerDisplayedSettings;
+    private readonly Dictionary<SettingKey, bool> _drawerPendingSettings = new();
     private DispatcherQueueTimer? _bannerNoticeTimer;
     private Storyboard? _drawerBoard;
 
@@ -44,17 +50,19 @@ public sealed partial class HomePage : Page
         InitializeComponent();
     }
 
-    public MainViewModel VM => App.ViewModel;
+    public HomePageModel VM => App.Home;
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
     {
         base.OnNavigatedTo(e);
+        if (_isPageActive) return;
         _isPageActive = true;
+        _drawerNavigationGeneration++;
 
         VM.PropertyChanged += OnVmPropertyChanged;
         VM.ChannelMenuChanged += OnChannelsOrScopeChanged;
-        VM.Channels.CollectionChanged += OnChannelsCollectionChanged;
-        VM.ScopeTasks.CollectionChanged += OnScopeTasksCollectionChanged;
+        _homeChannelsSubscription = VM.WatchHomeChannels(OnChannelsCollectionChanged);
+        _homeScopeTasksSubscription = VM.WatchHomeScopeTasks(OnScopeTasksCollectionChanged);
         if (App.MainWindow is not null)
         {
             App.MainWindow.WallpaperStateChanged += OnWindowWallpaperStateChanged;
@@ -74,14 +82,20 @@ public sealed partial class HomePage : Page
     protected override void OnNavigatedFrom(NavigationEventArgs e)
     {
         _isPageActive = false;
+        _drawerNavigationGeneration++;
+        _drawerDisplayedSettings = null;
+        _drawerPendingSettings.Clear();
+        VM.ReleaseHomeQuickTasks();
         _bannerNoticeTimer?.Stop();
         _drawerBoard?.Stop();
         _drawerBoard = null;
 
         VM.PropertyChanged -= OnVmPropertyChanged;
         VM.ChannelMenuChanged -= OnChannelsOrScopeChanged;
-        VM.Channels.CollectionChanged -= OnChannelsCollectionChanged;
-        VM.ScopeTasks.CollectionChanged -= OnScopeTasksCollectionChanged;
+        _homeChannelsSubscription?.Dispose();
+        _homeChannelsSubscription = null;
+        _homeScopeTasksSubscription?.Dispose();
+        _homeScopeTasksSubscription = null;
         if (App.MainWindow is not null)
         {
             App.MainWindow.WallpaperStateChanged -= OnWindowWallpaperStateChanged;
@@ -99,21 +113,33 @@ public sealed partial class HomePage : Page
             return;
         }
 
-        if (e.PropertyName is nameof(MainViewModel.Channels))
+        if (e.PropertyName is nameof(HomePageModel.SettingsSnapshot) or nameof(HomePageModel.CalendarModeActive))
         {
-            VM.Channels.CollectionChanged -= OnChannelsCollectionChanged;
-            VM.Channels.CollectionChanged += OnChannelsCollectionChanged;
+            var generation = _drawerNavigationGeneration;
+            if (DispatcherQueue.HasThreadAccess) SyncDrawerSwitches();
+            else if (!DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_isPageActive && generation == _drawerNavigationGeneration) SyncDrawerSwitches();
+            }))
+                FailureLog.Write("home.drawer-settings-refresh", level: FailureLog.Level.Warning);
+            return;
+        }
+
+        if (e.PropertyName is nameof(PageChange.Channels))
+        {
+            _homeChannelsSubscription?.Dispose();
+            _homeChannelsSubscription = VM.WatchHomeChannels(OnChannelsCollectionChanged);
             RefreshAllStageWidgets();
             return;
         }
 
-        if (e.PropertyName is nameof(MainViewModel.SelectedScope)
-            or nameof(MainViewModel.ScopeOwnerText)
-            or nameof(MainViewModel.StatsAverageText)
-            or nameof(MainViewModel.IsRunning)
-            or nameof(MainViewModel.CanPause)
-            or nameof(MainViewModel.PanelCurrentTask)
-            or nameof(MainViewModel.PanelProgressText))
+        if (e.PropertyName is nameof(PageChange.SelectedScope)
+            or nameof(HomePageModel.ScopeOwnerText)
+            or nameof(HomePageModel.StatsAverageText)
+            or nameof(HomePageModel.IsRunning)
+            or nameof(HomePageModel.CanPause)
+            or nameof(HomePageModel.PanelCurrentTask)
+            or nameof(HomePageModel.PanelProgressText))
         {
             RefreshAllStageWidgets();
         }
@@ -127,7 +153,7 @@ public sealed partial class HomePage : Page
         }
     }
 
-    private void OnChannelsCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    private void OnChannelsCollectionChanged()
     {
         if (_isPageActive)
         {
@@ -135,7 +161,7 @@ public sealed partial class HomePage : Page
         }
     }
 
-    private void OnScopeTasksCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    private void OnScopeTasksCollectionChanged()
     {
         if (_isPageActive)
         {
@@ -223,7 +249,8 @@ public sealed partial class HomePage : Page
         RightAvatarStrip.Children.Clear();
         var resources = Application.Current.Resources;
 
-        if (VM.Channels.Count == 0)
+        var channels = VM.CaptureHomeChannels();
+        if (channels.Count == 0)
         {
             var addBtn = new Button
             {
@@ -240,15 +267,12 @@ public sealed partial class HomePage : Page
 
         RightChannelDock.Visibility = Visibility.Visible;
 
-        foreach (var ch in VM.Channels)
+        foreach (var ch in channels)
         {
-            var embedClient = VM.GetSurfaceClient(ch.Id);
-            var mstscaxState = VM.MstscaxState(ch.Id);
-            var mstscaxLoggedIn = VM.GetMstscaxSurface(ch.Id)?.IsLoginComplete == true;
-            var connected = embedClient?.State == RdpClientState.Connected || mstscaxLoggedIn;
-            var loginPending = mstscaxState == MstscaxSurfaceState.Connected && !mstscaxLoggedIn;
-            var connecting = embedClient?.State == RdpClientState.Connecting
-                             || mstscaxState == MstscaxSurfaceState.Connecting;
+            var mstscaxLoggedIn = ch.MstscaxLoggedIn;
+            var connected = ch.Connected;
+            var loginPending = ch.LoginPending;
+            var connecting = ch.Connecting;
 
             var dotBrush = (Brush)resources[connected
                 ? "YomoriSuccessBrush"
@@ -395,11 +419,7 @@ public sealed partial class HomePage : Page
         DrawerTasksLabel.Text = "完整任务编排";
         ToolTipService.SetToolTip(HeroLaunchButton, "按已启用通道与脚本队列在后台开始执行");
         var resources = Application.Current.Resources;
-        var tasks = VM.ScopeTasks.Where(t => !t.IsFinishTask).ToList();
-        if (tasks.Count == 0)
-        {
-            tasks = VM.Config.Tasks.Where(t => !t.IsFinishTask).ToList();
-        }
+        var tasks = VM.CaptureHomeQuickTasks();
 
         var enabledCount = tasks.Count(t => t.Enabled);
         HeroTaskCountText.Text = tasks.Count == 0 ? "待添加" : $"{enabledCount} 项就绪";
@@ -431,25 +451,9 @@ public sealed partial class HomePage : Page
         ToolTipService.SetToolTip(HeroLaunchButton, "查看今天的时段与通道，确认后再启动");
         try
         {
-            var doc = VM.CalendarPlans.Read();
-            var today = DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local);
-            var slots = doc.Resolve(today);
-            var count = 0;
-            foreach (var slot in slots)
-            {
-                foreach (var queue in slot.Queues.Where(q => q.Enabled))
-                {
-                    var channel = queue.ChannelId.Length == 0 ? "本地执行" :
-                        VM.Config.Rdp.Channels.FirstOrDefault(x => x.Id == queue.ChannelId)?.DisplayName ?? "通道已移除";
-                    var tasks = queue.Entries.Where(e => e.Enabled && e.TaskId.Length != 0)
-                        .Select(e => doc.Library.FirstOrDefault(t => t.Id == e.TaskId && !t.Archived))
-                        .Where(t => t != null).Select(t => t!.Task.DisplayName).ToArray();
-                    if (tasks.Length == 0) continue;
-                    count += tasks.Length;
-                    var caption = $"{slot.Time ?? "手动"} · {channel}　{string.Join(" → ", tasks)}";
-                    AddRow(caption);
-                }
-            }
+            var today = VM.CaptureHomeCalendar();
+            var count = today.Count;
+            foreach (var caption in today.Rows) AddRow(caption);
             HeroTaskCountText.Text = DrawerScopeCountText.Text = $"{count} 项安排";
             if (count == 0) AddRow("今日暂无安排，点击编排");
         }
@@ -489,7 +493,7 @@ public sealed partial class HomePage : Page
         return btn;
     }
 
-    private UIElement BuildQuickTaskRow(TaskConfig task, ResourceDictionary resources, bool compact)
+    private UIElement BuildQuickTaskRow(HomeQuickTaskView task, ResourceDictionary resources, bool compact)
     {
         var row = new Grid
         {
@@ -507,7 +511,7 @@ public sealed partial class HomePage : Page
             IsEnabled = !VM.IsRunning && task.CanToggleEnabled,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        var targetTask = task;
+        var generation = _drawerNavigationGeneration;
         check.Click += (s, _) =>
         {
             if (s is not CheckBox cb)
@@ -515,14 +519,15 @@ public sealed partial class HomePage : Page
                 return;
             }
             var desired = cb.IsChecked == true;
-            DispatcherQueue.TryEnqueue(() =>
+            if (!DispatcherQueue.TryEnqueue(() =>
             {
-                if (!VM.IsRunning && targetTask.CanToggleEnabled && targetTask.Enabled != desired)
-                {
-                    targetTask.Enabled = desired;
-                    RefreshTaskListsAndCta();
-                }
-            });
+                if (!_isPageActive || generation != _drawerNavigationGeneration) return;
+                var saved = VM.SetHomeQuickTaskEnabled(task.Token, task.Enabled, desired, Guid.NewGuid().ToString("N"));
+                if (!_isPageActive || generation != _drawerNavigationGeneration) return;
+                if (!saved) ShowWallpaperToast(DispatcherQueue, "任务开关未保存，已恢复当前值。");
+                RefreshTaskListsAndCta();
+            }))
+                RefreshTaskListsAndCta();
         };
         Grid.SetColumn(check, 0);
         row.Children.Add(check);
@@ -560,14 +565,7 @@ public sealed partial class HomePage : Page
             : current;
         HeroRunningProgressText.Text = VM.PanelProgressText;
 
-        var done = 0;
-        var total = 0;
-        foreach (var s in VM.Sessions)
-        {
-            done += s.Progress;
-            total += s.Total;
-        }
-        HeroRunningProgressBar.Value = total > 0 ? Math.Clamp((double)done / total, 0d, 1d) : 0d;
+        HeroRunningProgressBar.Value = VM.ProgressFraction;
 
         var paused = !VM.CanPause;
         HeroPauseResumeGlyph.Glyph = paused ? "\uE768" : "\uE769";
@@ -628,7 +626,7 @@ public sealed partial class HomePage : Page
             HomeQuickDrawer.Visibility = Visibility.Collapsed;
             HomeQuickDrawer.Opacity = 1;
             HomeQuickDrawer.RenderTransform = null;
-            RightChannelDock.Visibility = VM.Channels.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            RightChannelDock.Visibility = VM.HasHomeChannels ? Visibility.Visible : Visibility.Collapsed;
             return;
         }
 
@@ -684,40 +682,94 @@ public sealed partial class HomePage : Page
 
     private void SyncDrawerSwitches()
     {
+        if (!_isPageActive) return;
+        var snapshot = VM.SettingsSnapshot;
+        var calendar = VM.CalendarModeActive;
+        var wasSyncing = _syncingDrawerSwitches;
         _syncingDrawerSwitches = true;
         try
         {
-            DrawerShutdownSwitch.IsOn = VM.Config.ShutdownAfterDone;
-            DrawerAutoStartSwitch.IsEnabled = !VM.CalendarModeActive;
-            DrawerAutoStartLabel.Text = VM.CalendarModeActive ? "日历模式下停用旧版自启" : "启动软件后自动开跑";
-            DrawerAutoStartSwitch.IsOn = !VM.CalendarModeActive && VM.Config.AutoStartTasks;
-            DrawerTrimRamSwitch.IsOn = VM.Config.TrimWorkingSetOnIdle;
+            _drawerDisplayedSettings = snapshot;
+            DrawerShutdownSwitch.IsOn = _drawerPendingSettings.GetValueOrDefault(SettingKey.ShutdownAfterDone, snapshot.ShutdownAfterDone);
+            DrawerAutoStartSwitch.IsEnabled = !calendar;
+            DrawerAutoStartLabel.Text = calendar ? "日历模式下停用旧版自启" : "启动软件后自动开跑";
+            DrawerAutoStartSwitch.IsOn = !calendar && _drawerPendingSettings.GetValueOrDefault(SettingKey.AutoStartTasks, snapshot.AutoStartTasks);
+            DrawerTrimRamSwitch.IsOn = _drawerPendingSettings.GetValueOrDefault(SettingKey.TrimWorkingSetOnIdle, snapshot.TrimWorkingSetOnIdle);
         }
         finally
         {
-            _syncingDrawerSwitches = false;
+            _syncingDrawerSwitches = wasSyncing;
         }
     }
 
-    private void OnDrawerShutdownToggled(object sender, RoutedEventArgs e)
+    private void OnDrawerShutdownToggled(object sender, RoutedEventArgs e) =>
+        RequestDrawerSetting(SettingKey.ShutdownAfterDone, sender);
+
+    private void OnDrawerAutoStartToggled(object sender, RoutedEventArgs e) =>
+        RequestDrawerSetting(SettingKey.AutoStartTasks, sender);
+
+    private void OnDrawerTrimRamToggled(object sender, RoutedEventArgs e) =>
+        RequestDrawerSetting(SettingKey.TrimWorkingSetOnIdle, sender);
+
+    private void RequestDrawerSetting(SettingKey key, object sender)
     {
-        if (_syncingDrawerSwitches || sender is not ToggleSwitch sw) return;
-        var val = sw.IsOn;
-        DispatcherQueue.TryEnqueue(() => VM.Config.ShutdownAfterDone = val);
+        if (!_isPageActive || _syncingDrawerSwitches || sender is not ToggleSwitch toggle ||
+            _drawerDisplayedSettings is not { } displayed) return;
+        if (_drawerPendingSettings.ContainsKey(key) ||
+            (key == SettingKey.AutoStartTasks && VM.CalendarModeActive))
+        {
+            SyncDrawerSwitches();
+            return;
+        }
+
+        var (actual, revision) = key switch
+        {
+            SettingKey.ShutdownAfterDone => (displayed.ShutdownAfterDone, displayed.ShutdownAfterDoneRevision),
+            SettingKey.AutoStartTasks => (displayed.AutoStartTasks, displayed.AutoStartTasksRevision),
+            SettingKey.TrimWorkingSetOnIdle => (displayed.TrimWorkingSetOnIdle, displayed.TrimWorkingSetOnIdleRevision),
+            _ => throw new ArgumentOutOfRangeException(nameof(key)),
+        };
+        var requested = toggle.IsOn;
+        if (requested == actual) return;
+        var generation = _drawerNavigationGeneration;
+        var command = new SetSettingsBooleanCommand(key, requested, revision, Guid.NewGuid().ToString("N"));
+        _drawerPendingSettings.Add(key, requested);
+        // Trim 必须立即取消待执行回收，不得排在已到期的 Tick 后。
+        if (key == SettingKey.TrimWorkingSetOnIdle)
+        {
+            SubmitDrawerSetting(command, generation);
+            return;
+        }
+        if (!DispatcherQueue.TryEnqueue(() => SubmitDrawerSetting(command, generation)))
+        {
+            _drawerPendingSettings.Remove(key);
+            SyncDrawerSwitches();
+            FailureLog.Write("home.drawer-settings-dispatch", correlation: command.RequestId, level: FailureLog.Level.Warning);
+        }
     }
 
-    private void OnDrawerAutoStartToggled(object sender, RoutedEventArgs e)
+    private void SubmitDrawerSetting(SetSettingsBooleanCommand command, long generation)
     {
-        if (_syncingDrawerSwitches || sender is not ToggleSwitch sw) return;
-        var val = sw.IsOn;
-        DispatcherQueue.TryEnqueue(() => VM.Config.AutoStartTasks = val);
-    }
-
-    private void OnDrawerTrimRamToggled(object sender, RoutedEventArgs e)
-    {
-        if (_syncingDrawerSwitches || sender is not ToggleSwitch sw) return;
-        // Toggled 已经在 UI 线程：先取消待执行回收，不把开关变更排到可能已到期的 Tick 后面。
-        VM.Config.TrimWorkingSetOnIdle = sw.IsOn;
+        if (!_isPageActive || generation != _drawerNavigationGeneration) return;
+        try
+        {
+            if (command.Key == SettingKey.AutoStartTasks && VM.CalendarModeActive) return;
+            var result = VM.SetSettingsBoolean(command);
+            if (!result.Saved && _isPageActive && generation == _drawerNavigationGeneration)
+                ShowWallpaperToast(DispatcherQueue, result.Error);
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("home.drawer-settings", error, command.RequestId);
+        }
+        finally
+        {
+            if (_isPageActive && generation == _drawerNavigationGeneration)
+            {
+                _drawerPendingSettings.Remove(command.Key);
+                SyncDrawerSwitches(); // 重新读取实际值和修订号，而不是显示请求值。
+            }
+        }
     }
 
     // ---------------- 页面导航与壁纸右键菜单 ----------------
@@ -734,7 +786,7 @@ public sealed partial class HomePage : Page
 
     private void OnStageContextMenuOpening(object sender, object e)
     {
-        var pinned = (VM.Config.HomeBannerPath ?? string.Empty).Trim().Length > 0;
+        var pinned = VM.WindowWallpaperPath.Length > 0;
         StageShuffleItem.IsEnabled = !pinned;
         StageRestoreRandomItem.IsEnabled = pinned;
     }

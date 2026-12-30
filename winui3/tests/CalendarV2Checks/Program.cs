@@ -1601,6 +1601,105 @@ var claimedAt = new DateTimeOffset(2026, 12, 28, 8, 0, 0, TimeSpan.FromHours(8))
 
 }
 
+// Admission uses the exact original request returned by CalendarStore, not an equal token.
+{
+    var admitted = new CalendarRun { Token = "same" };
+    var refused = new CalendarRun { Token = "same" };
+    var candidates = new (string Plan, CalendarRun Run)[] { ("wrong", refused), ("ok", admitted), ("repeat", admitted) };
+    var select = CalendarCoordinator.MatchAccepted(candidates, new[] { admitted }, plan => plan);
+    Check(select.Claims.Count == 1 && select.Claims[0].Plan == "ok" &&
+        select.Occupied.SequenceEqual(new[] { "wrong", "repeat" }), "match exact accepted request only once");
+    var ambiguous = CalendarCoordinator.MatchAccepted(candidates, new[] { admitted, refused }, plan => plan);
+    Check(ambiguous.Claims.Count == 0 && ambiguous.Occupied.Count == candidates.Length,
+        "ambiguous receipts with equal tokens cannot dispatch");
+}
+
+// 日历派发绑定：首次绑定、异批次、无变化不写盘与 dispatch_failed 终态。
+{
+    var directory = NewTempDir("dispatch-bindings");
+    try
+    {
+        var path = Path.Combine(directory, "daily_orchestration.v2.json");
+        var store = new CalendarStore(path);
+        var day = new DateOnly(2026, 12, 28);
+        var run = new CalendarRun
+        {
+            Day = "2026-12-28",
+            SlotId = "slot-a",
+            ChannelId = "Remote",
+            Token = "token-bind",
+            Status = "claimed",
+            ClaimedAt = DateTimeOffset.Now,
+        };
+        Check(store.TryClaim(run, 0), "绑定测试先占用派发令牌");
+        var bindings = new CalendarDispatchBindings();
+        var session = new object();
+        Check(CalendarDispatchBinding.TryCreate(" batch-a ", " session-1 ", " remote ", "token-bind",
+                day, " slot-a ", 0, CalendarExecutionScope.Date, out var first) && first is not null,
+            "绑定配置规范化批次、会话、渠道、令牌和时段");
+        Check(first!.BatchId == "batch-a" && first.SessionId == "session-1"
+            && first.ChannelId == "remote" && first.Day == "2026-12-28"
+            && first.SlotId == "slot-a", "绑定配置按要求规范化字段");
+        Check(bindings.TryBind(session, first), "会话首次登记日历令牌绑定");
+        Check(bindings.TryBind(session, first), "同一绑定重复登记保持幂等");
+        Check(bindings.TryResolve(session, "batch-a", "REMOTE", "session-1", out var resolved)
+            && ReferenceEquals(resolved, first), "仅按原批次、渠道与会话解析绑定");
+        Check(!bindings.TryResolve(session, "batch-b", "Remote", "session-1", out var foreignBatch)
+            && foreignBatch is null, "异批次不能解析原会话绑定");
+        Check(!bindings.TryResolve(session, "batch-a", "Other", "session-1", out var foreignChannel)
+            && foreignChannel is null, "异渠道不能解析原会话绑定");
+        Check(CalendarDispatchBinding.TryCreate("batch-b", "session-2", "Remote", "token-other",
+                day, "slot-b", 0, CalendarExecutionScope.Date, out var second) && second is not null,
+            "异批次绑定可独立构造");
+        Check(!bindings.TryBind(session, second!), "同一会话不能改绑到另一批次或令牌");
+        Check(!bindings.TryResolve(session, "batch-b", "Remote", "session-2", out _),
+            "改绑失败后仍只解析首次绑定");
+
+        // Keep both evidence and original owner alive; a weak handle is not revocation.
+        foreach (var releaseBatch in new[] { false, true })
+        {
+            var registry = new CalendarDispatchBindings();
+            var owner = new object();
+            var replacement = new object();
+            Check(registry.TryRecordAttempt(owner, first), "record startup evidence");
+            Check(registry.TryGetAttempt(replacement, "batch-a", "Remote", "token-bind", out var retained)
+                && retained is not null, "resolve replacement before release");
+            if (releaseBatch) registry.ReleaseBatch("batch-a");
+            else registry.Release(owner);
+            Check(!registry.TryGetAttempt(replacement, "batch-a", "Remote", "token-bind", out _),
+                "released attempt is immediately unavailable without collection");
+            GC.KeepAlive(owner);
+            GC.KeepAlive(retained);
+        }
+
+        store.NoteBatch("token-bind", "batch-a", "dispatched");
+        Check(new CalendarStore(path).Read().Runs.Single(item => item.Token == "token-bind").BatchId == "batch-a",
+            "真实日历存储首次写入批次与 dispatched 状态");
+        var dispatchedBytes = File.ReadAllBytes(path);
+        Check(store.NoteBatch("token-bind", " batch-a ", "dispatched"), "相同批次与状态重复登记返回成功");
+        Check(File.ReadAllBytes(path).SequenceEqual(dispatchedBytes), "无变化重复登记不重写磁盘");
+        Check(!store.NoteBatch("token-bind", "batch-b", "dispatched"), "异批次不能覆盖已绑定批次");
+        Check(!store.NoteBatch("token-bind", string.Empty, "dispatch_failed"), "空批次不能改写已绑定占用");
+        var dispatched = new CalendarStore(path).Read().Runs.Single(item => item.Token == "token-bind");
+        Check(dispatched.BatchId == "batch-a" && dispatched.Status == "dispatched"
+            && File.ReadAllBytes(path).SequenceEqual(dispatchedBytes), "拒绝的异批次登记不改变状态与文件");
+        Check(store.NoteBatch("token-bind", "batch-a", "dispatch_failed", preserveDispatchFailure: true),
+            "已派发占用可记为 dispatch_failed");
+        var failed = new CalendarStore(path).Read().Runs.Single(item => item.Token == "token-bind");
+        Check(failed.Status == "dispatch_failed" && failed.BatchId == "batch-a",
+            "dispatch_failed 保留首次批次与失败占用");
+        var failedBytes = File.ReadAllBytes(path);
+        Check(!store.NoteBatch("token-bind", "batch-a", "dispatched", preserveDispatchFailure: true),
+            "dispatch_failed 终态不被迟到的 dispatched 覆盖");
+        Check(!store.NoteBatch("token-bind", "batch-a", "dispatch_failed", preserveDispatchFailure: true)
+            && File.ReadAllBytes(path).SequenceEqual(failedBytes),
+            "dispatch_failed 重复写入被拒绝且不写盘");
+        Check(CalendarStore.IsOccupied(new CalendarStore(path).Read().Runs, failed),
+            "dispatch_failed 仍保留派发占用");
+    }
+    finally { Directory.Delete(directory, recursive: true); }
+}
+
 // Unequal-height queue rows, including identical scripts/waits: drag semantics use entry positions, not names.
 {
     var rows = new[] { new CalendarDragGeometry.Slot(0, 44), new CalendarDragGeometry.Slot(44, 80),
@@ -1624,5 +1723,78 @@ var claimedAt = new DateTimeOffset(2026, 12, 28, 8, 0, 0, TimeSpan.FromHours(8))
     Check(CalendarDragGeometry.Offset(rows, 2, 2, 0) == 0 &&
         CalendarDragGeometry.Offset(rows, 2, -1, 0) == 0, "回原位和越界恢复位移");
 }
+
+// File-compatible Core admission preserves the original claim transaction even with malformed history.
+{
+    var directory = NewTempDir("stored-claim-compatibility");
+    try
+    {
+        var path = Path.Combine(directory, "daily_orchestration.v2.json");
+        var store = new CalendarStore(path);
+        var boundFailure = Run("bad-date", "old-bound", "Remote", "bound-failure", claimedAt, "dispatch_failed");
+        boundFailure.BatchId = "bound-batch";
+        Check(store.Save(new CalendarDocument
+        {
+            Migrated = true,
+            Runs =
+            {
+                Run("bad-date", "*", "*", "invalid-date", claimedAt),
+                Run("2026-12-29", "", "Remote", "invalid-slot", claimedAt),
+                Run("2026-12-28", "occupied", "Remote", "existing", claimedAt),
+                Run("2026-12-28", "legacy-one", "Remote", "duplicate-history", claimedAt),
+                Run("2026-12-28", "legacy-two", "Remote", "duplicate-history", claimedAt),
+                boundFailure,
+            },
+        }, 0), "legacy history is preserved for store compatibility");
+        var revision = store.Read().Revision;
+        var existingRuns = store.Read().Runs;
+        Check(existingRuns.Count == 6 && CalendarStore.IsOccupied(existingRuns,
+                Run("bad-date", "any", "any", "other", claimedAt)) &&
+            !CalendarStore.IsOccupied(existingRuns,
+                Run("2026-12-29", "valid", "Remote", "other", claimedAt)),
+            "legacy history wildcard matches the same original day only; malformed slots do not block unrelated claims");
+
+        var blocked = Run("2026-12-28", "OCCUPIED", "remote", "attempt-shared", claimedAt);
+        var sameTokenFree = Run("2026-12-29", "valid", "Remote", "attempt-shared", claimedAt);
+        var accepted = Run("2026-12-29", "valid", "Remote", "accepted", claimedAt);
+        var claims = store.TryClaimMany([blocked, sameTokenFree, accepted], revision);
+        Check(claims.Count == 1 && ReferenceEquals(claims[0], accepted) && store.Read().Revision == revision &&
+            store.Read().Runs.Any(run => run.Token == "accepted") &&
+            !store.Read().Runs.Any(run => run.Token == "attempt-shared"),
+            "the first automatic attempt consumes its token even if occupied; only actual accepted request survives disk commit");
+        var strict = Yomori.Domain.Calendar.CalendarRunRules.PlanClaims(
+            [new Yomori.Domain.Calendar.CalendarRunClaim(new DateOnly(2026, 12, 28), "occupied", "Remote", "existing")],
+            [
+                new Yomori.Domain.Calendar.CalendarRunClaim(new DateOnly(2026, 12, 28), "OCCUPIED", "remote", "shared"),
+                new Yomori.Domain.Calendar.CalendarRunClaim(new DateOnly(2026, 12, 29), "valid", "Remote", "shared"),
+            ]);
+        Check(!strict[0].Accepted && strict[1].Accepted,
+            "the strict independent API still only consumes tokens for accepted claims");
+
+        var manual = Run("2026-12-28", "occupied", "Remote", "manual-new", claimedAt);
+        var manualDuplicate = Run("2026-12-28", "OCCUPIED", "remote", "manual-shared", claimedAt);
+        var laterManual = Run("2026-12-28", "next", "Remote", "manual-shared", claimedAt);
+        var manualFree = Run("2026-12-28", "next", "Remote", "manual-free", claimedAt);
+        claims = store.TryClaimMany([manual, manualDuplicate, laterManual, manualFree], revision, allowHistoricalRepeat: true);
+        Check(claims.Count == 2 && ReferenceEquals(claims[0], manual) && ReferenceEquals(claims[1], manualFree) &&
+            !store.Read().Runs.Any(run => run.Token == "manual-shared"),
+            "manual rerun accepts historical overlap but reserves rejected duplicate-request tokens within the batch");
+
+        var before = File.ReadAllText(path);
+        Expect<InvalidDataException>(() => store.NoteBatch("duplicate-history", "batch", "dispatched"),
+            "ambiguous legacy token cannot bind a batch");
+        Check(File.ReadAllText(path) == before &&
+            !store.NoteBatch("bound-failure", "bound-batch", "dispatched", preserveDispatchFailure: true) &&
+            File.ReadAllText(path) == before, "legacy duplicate and preserve-failure rejection never write the file");
+        Check(store.NoteBatch("bound-failure", "bound-batch", "dispatched") &&
+            store.Read().Runs.Single(run => run.Token == "bound-failure").Status == "dispatched",
+            "legacy NoteBatch default still allows explicit update of the same batch when failure preservation is off");
+    }
+    finally { DeleteTempDir(directory); }
+}
+
+CalendarDomainRulesChecks.Run(Check);
+CalendarClockCoordinatorChecks.Run(Check);
+await CalendarPreparationCoordinatorChecks.RunAsync(Check);
 
 Console.WriteLine($"全部通过：{assertions} 项回归检查");

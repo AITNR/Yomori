@@ -180,10 +180,7 @@ public sealed partial class MainWindow
     {
         if (_didInitialRemoteScopeSelect || !IsIndependentLegacyPage(page)) return;
         _didInitialRemoteScopeSelect = true;
-        if (VM.SelectedScope is { Id.Length: > 0 } || VM.Channels.Count == 0 || VM.ChannelScopes.Count <= 1) return;
-        if (VM.Config.Tasks.Any(t => !t.IsFinishTask && string.IsNullOrEmpty(t.ChannelId))) return;
-        if (VM.ChannelScopes.FirstOrDefault(s => !string.IsNullOrEmpty(s.Id) && s.Enabled && s.CanAddTask) is { } firstRemote)
-            VM.SelectedScope = firstRemote;
+        VM.EnsureInitialLegacyRemoteScope();
     }
 
     // Only the explicit controls inside the independent legacy page can call this.
@@ -193,10 +190,7 @@ public sealed partial class MainWindow
         bool SamePage() => ReferenceEquals(ContentFrame.Content, page) && IsIndependentLegacyPage(page) &&
             page.HeaderStartAvailable && !_headerStarting && !_stopPending && !_scriptSettingsTransitionActive && !_exiting;
         bool TargetReady() => scopeId is null ? VM.CanStart :
-            selectionVersion == page.LegacyScopeSelectionVersion && VM.SelectedScope is { Enabled: true, CanAddTask: true } current &&
-            string.Equals(current.Id, scopeId, StringComparison.OrdinalIgnoreCase) &&
-            VM.ChannelScopes.Contains(current) &&
-            VM.GetChannelRunControls(scopeId) is { Action: ChannelRunAction.Start, CanAct: true };
+            selectionVersion == page.LegacyScopeSelectionVersion && VM.CanStartCurrentLegacyScope(scopeId);
 
         if (_legacyPageStarting || !SamePage() || !TargetReady()) return;
         _legacyPageStarting = true;
