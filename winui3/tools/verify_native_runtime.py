@@ -104,9 +104,11 @@ class PEImage:
         if self.data[self.pe_off:self.pe_off + 4] != b"PE\0\0":
             raise PEError("missing PE signature")
         coff = self.pe_off + 4
+        self.machine = self._u16(coff)
         self.number_of_sections = self._u16(coff + 2)
         optional_size = self._u16(coff + 16)
         opt = coff + 20
+        self.linker_version = struct.unpack_from("<BB", self.data, opt + 2)
         magic = self._u16(opt)
         if magic == 0x20B:
             self.pe32_plus = True

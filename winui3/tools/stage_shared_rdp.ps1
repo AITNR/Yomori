@@ -5,7 +5,9 @@ param(
   [Parameter(Mandatory, ParameterSetName='VerifyDir')] [string] $VerifyDir,
   [Parameter(Mandatory, ParameterSetName='VerifyZip')] [string] $VerifyZip,
   [Parameter(Mandatory, ParameterSetName='VerifyDir')]
-  [Parameter(Mandatory, ParameterSetName='VerifyZip')] [string] $Manifest
+  [Parameter(Mandatory, ParameterSetName='VerifyZip')] [string] $Manifest,
+  [Parameter(ParameterSetName='VerifyDir')]
+  [Parameter(ParameterSetName='VerifyZip')] [switch] $VerifyVcRuntime
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -41,8 +43,23 @@ if ($PSCmdlet.ParameterSetName -ne 'Stage') {
       $expected.files.Count -ne $names.Count -or (Compare-Object $names @($expected.files.Keys))) {
     throw '共享 FreeRDP 文件清单与发布锁不符'
   }
+  # 共享包保持原始 13 个 DLL，只有 Yomori 最终交付物需要额外核对本地 CRT。
+  if ($VerifyVcRuntime) {
+    $crt = Get-Content -LiteralPath (Join-Path $repo 'winui3/native-deps/vc-runtime.lock.json') -Raw | ConvertFrom-Json -AsHashtable
+    foreach ($name in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
+      $names += $name
+      $expected.files[$name] = $crt.files[$name]
+    }
+  }
   if ($PSCmdlet.ParameterSetName -eq 'VerifyDir') {
     foreach ($name in $names) { Assert-Sha (Join-Path $VerifyDir $name) $expected.files[$name] }
+    if ($VerifyVcRuntime) {
+      foreach ($name in $crt.files.Keys) {
+        $path = (Resolve-Path -LiteralPath (Join-Path $VerifyDir $name)).Path
+        $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($path).FileVersionRaw
+        if ($version -ne [version]$crt.version) { throw "VC++ 运行库版本不符：$path ($version)" }
+      }
+    }
   } else {
     $zip = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $VerifyZip).Path)
     try {
@@ -62,7 +79,7 @@ if ($PSCmdlet.ParameterSetName -ne 'Stage') {
       }
     } finally { $zip.Dispose() }
   }
-  Write-Host "已验证全部 $($names.Count) 个共享 FreeRDP DLL：$($lock.version)"
+  Write-Host "已验证 $($names.Count) 个运行库 DLL，FreeRDP $($lock.version)"
   return
 }
 

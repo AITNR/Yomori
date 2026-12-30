@@ -40,3 +40,9 @@ $reader = Join-Path $env:RUNNER_TEMP 'window_video_reader.exe'
 if ($LASTEXITCODE -ne 0) { throw '窗口视频像素读者编译失败' }
 & $reader --self-test
 if ($LASTEXITCODE -ne 0) { throw '窗口视频像素标记回归失败' }
+
+# 用动态 CRT 复现发布包的加载顺序。只在解压后的测试副本里运行。
+$crtProbe = Join-Path $env:RUNNER_TEMP 'vc_runtime_smoke.exe'
+$crtObject = Join-Path $scratch 'vc_runtime_smoke.obj'
+& cl.exe /nologo /std:c++17 /EHsc /W4 /O2 /MD "/Fo$crtObject" "/Fe$crtProbe" winui3/tests/vc_runtime_smoke.cpp
+if ($LASTEXITCODE -ne 0) { throw 'VC++ 运行库加锁测试编译失败' }

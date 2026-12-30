@@ -569,7 +569,7 @@ def _verify_native_runtime(
         expect_hwaccel=True,
         expect_ycn_h264_api=clean_load,
         forbid_system_gpu=True,
-        allow_vc_runtime=True,
+        allow_vc_runtime=False,
         clean_load=clean_load,
         capabilities_path=capabilities_path,
         lock_path=lock_path,
@@ -695,6 +695,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="收拢 WinUI 3 发布包")
     parser.add_argument("--build-dir", required=True, help="dotnet build 的输出目录")
     parser.add_argument("--publish-dir", help="dotnet publish 的输出目录（自包含时给）")
+    parser.add_argument("--vc-redist", type=Path, help="离线提供发布锁指定的微软 x64 CRT VSIX，默认从微软下载")
     parser.add_argument("--assets", required=True, help="仓库根的 assets 目录")
     parser.add_argument(
         "--agent-rust-dir",
@@ -846,6 +847,9 @@ def main(argv: list[str] | None = None) -> int:
 
     # 收尾裁剪：AI/ML/Widgets 载荷 + 用不到的语言目录（必须在 build / publish 都铺完之后）
     pruned_files, pruned_dirs = _prune_unused(app_dir)
+    # 两份输出合并完再铺 CRT，防止构建环境中的旧版 DLL 覆盖锁定版本。
+    import vc_runtime
+    crt_version = vc_runtime.stage(app_dir, args.vc_redist)
     import datetime
 
     built_at = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -857,6 +861,10 @@ def main(argv: list[str] | None = None) -> int:
     _write_help(app_dir, args.version, package_kind, built_at)
     _write_license(app_dir, license_src)
     _write_third_party_notices(app_dir, args.version, args.vcpkg_inst)
+    with (app_dir / "THIRD-PARTY-NOTICES.txt").open("a", encoding="utf-8") as notices:
+        notices.write("\nMicrosoft Visual C++ Redistributable (x64) " + crt_version + "\n"
+                      "Copyright (c) Microsoft Corporation. All rights reserved.\n"
+                      "https://learn.microsoft.com/visualstudio/releases/2026/redistribution\n")
 
     capability_dst = app_dir / "ycn_rdp.capabilities.json"
     shutil.copyfile(capabilities_src, capability_dst)

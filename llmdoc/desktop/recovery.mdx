@@ -23,6 +23,11 @@ code:
     - winui3/src/Yomori.RdpNative/ycn_rdp.h
     - winui3/src/Yomori.RdpNative/ycn_avc444_gpu.cpp
     - winui3/native-deps/rdp-runtime.lock.json
+    - winui3/native-deps/vc-runtime.lock.json
+    - winui3/tools/vc_runtime.py
+    - winui3/tools/verify_native_runtime.py
+    - winui3/tests/test_vc_runtime.py
+    - winui3/tests/vc_runtime_smoke.cpp
     - winui3/tools/stage_shared_rdp.ps1
     - docs/rdp-runtime-release.md
     - winui3/tests/test_modular_surface_lifecycle.py
@@ -41,6 +46,7 @@ code:
 ## FreeRDP 与 ActiveX 是另外两条路径
 
 - 对照 `rdp-runtime.lock.json`、`stage_shared_rdp.ps1` 与实际装载的 DLL。仓库包含原生源码并不能证明本次构建重编或加载了它。比对协议协商、实际解码帧、呈现和回退，区分 AVC420、AVC444 和软件路径。
+- 内嵌连接后在 `_Mtx_lock` 闪退时，核对实际加载的 MSVCP140 和 VCRUNTIME140 系列 DLL 的路径与版本。安装版和绿色版在应用根目录另带 `vc-runtime.lock.json` 锁定的三个 x64 文件。最终交付用 `-VerifyVcRuntime` 校验，绿色包副本用 `vc_runtime_smoke.cpp` 验证加载路径、加锁和尝试加锁。共享包的 13 个 DLL 单独验证。
 - ActiveX 控件直接显示与隐藏宿主的 WGC 纹理不是一种模式。窗口遮挡、缩放、切换宿主时分别验证客户区、输入焦点和首帧，不能套用共享显存恢复计数器。
 - 性能对照固定可见通道、分辨率、预热和工作负载；分别记录进程私有内存、共享及专用显存。旧报告中单段解码成本降低不是整个进程 CPU 降幅。以当前版本真机证据为准。
 

@@ -116,6 +116,8 @@ jobs:
           ./winui3/tests/verify_skydive_payloads.ps1
           python winui3/tests/verify_packaging.py
           if ($LASTEXITCODE -ne 0) { throw 'CI 与打包静态回归失败' }
+          python winui3/tests/test_vc_runtime.py
+          if ($LASTEXITCODE -ne 0) { throw 'VC++ 运行库打包回归失败' }
           python winui3/tests/test_ci_parallel.py
           if ($LASTEXITCODE -ne 0) { throw '并行构建门禁回归失败' }
 
@@ -705,7 +707,7 @@ jobs:
             }
             if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "安装验证 $case 找不到 $exe" }
             if (Test-Path -LiteralPath $model) { throw "安装验证 $case 发现随包模型目录" }
-            ./winui3/tools/stage_shared_rdp.ps1 -VerifyDir $app -Manifest 'winui3/src/Yomori.RdpNative/build/Release/shared-rdp-files.json'
+            ./winui3/tools/stage_shared_rdp.ps1 -VerifyDir $app -Manifest 'winui3/src/Yomori.RdpNative/build/Release/shared-rdp-files.json' -VerifyVcRuntime
             Write-Host "安装验证 $case：核对核心程序集和依赖清单"
             ./winui3/tools/verify_modular_artifacts.ps1 -SourceDir 'dist/app' -VerifyDir $app
           }
@@ -746,10 +748,10 @@ jobs:
           }
           if (Test-Path -LiteralPath $defaultExe) { throw '覆盖安装在默认目录产生了第二份程序' }
 
-      - name: 验证便携包内的 13 个共享 FreeRDP DLL、核心程序集和依赖清单
+      - name: 验证便携包内的 FreeRDP、VC++ 运行库、核心程序集和依赖清单
         shell: pwsh
         run: |
-          ./winui3/tools/stage_shared_rdp.ps1 -VerifyZip 'dist/${{ steps.pack.outputs.zip_name }}' -Manifest 'winui3/src/Yomori.RdpNative/build/Release/shared-rdp-files.json'
+          ./winui3/tools/stage_shared_rdp.ps1 -VerifyZip 'dist/${{ steps.pack.outputs.zip_name }}' -Manifest 'winui3/src/Yomori.RdpNative/build/Release/shared-rdp-files.json' -VerifyVcRuntime
           ./winui3/tools/verify_modular_artifacts.ps1 -SourceDir 'dist/app' -VerifyZip 'dist/${{ steps.pack.outputs.zip_name }}'
 
       - name: 比对代理绑定和归档测试窗
@@ -761,6 +763,19 @@ jobs:
               (Get-FileHash -LiteralPath 'sky-target/WindowInputProbe.exe' -Algorithm SHA256).Hash -ne $env:YOMORI_SKY_TARGET_SHA256) {
             throw '归档测试窗与代理构建绑定不一致'
           }
+
+      - name: 在绿色包副本中核对 VC++ 实际加载路径与加锁行为
+        shell: pwsh
+        run: |
+          $scratch = Join-Path $env:RUNNER_TEMP ('vc-check-' + [guid]::NewGuid().ToString('N'))
+          Expand-Archive -LiteralPath 'dist/${{ steps.pack.outputs.zip_name }}' -DestinationPath $scratch
+          $hosts = @(Get-ChildItem -LiteralPath $scratch -Recurse -File -Filter 'Yomori.exe')
+          if ($hosts.Count -ne 1) { throw '无法定位唯一的测试程序目录' }
+          $root = $hosts[0].DirectoryName
+          $probe = Join-Path $root 'vc_runtime_smoke.exe'
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'vc_runtime_smoke.exe') -Destination $probe -ErrorAction Stop
+          & $probe $root
+          if ($LASTEXITCODE -ne 0) { throw "VC++ 运行库路径或锁测试失败，退出码 $LASTEXITCODE" }
 
       - name: 上传发布包
         uses: actions/upload-artifact@v4
