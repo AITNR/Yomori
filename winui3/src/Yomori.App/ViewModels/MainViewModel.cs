@@ -1558,8 +1558,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost
 
     public async Task ExportConfigAsync()
     {
-        TaskScopePlanner.NormalizeOrdersByChannel(Tasks, Config.Rdp.Channels);
-
         // 先问要带走什么，别一把梭全导 —— 分享文件时最容易出事的就是把本机的
         // 开机自启、窗口大小、密码一起发出去。
         var dialog = new ExportOptionsDialog();
@@ -1580,11 +1578,14 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost
 
         try
         {
-            File.WriteAllText(path, JsonSerializer.Serialize(BuildExport(options), new JsonSerializerOptions
+            var jsonOptions = new JsonSerializerOptions
             {
                 WriteIndented = true,
                 Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
-            }), new System.Text.UTF8Encoding(false));
+            };
+            var exported = JsonSerializer.SerializeToNode(BuildExport(options), jsonOptions)!.AsObject();
+            LegacyQueueRetirement.RemoveRetiredProperties(exported);
+            File.WriteAllText(path, exported.ToJsonString(jsonOptions), new System.Text.UTF8Encoding(false));
 
             AppendLog($"配置已导出：{path}（{options.BuildNote()}）");
         }
@@ -1733,6 +1734,14 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost
         try
         {
             var text = File.ReadAllText(path);
+            using var source = JsonDocument.Parse(text, new JsonDocumentOptions
+            {
+                AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip,
+            });
+            if (source.RootElement.ValueKind == JsonValueKind.Object &&
+                source.RootElement.EnumerateObject().Any(p => string.Equals(p.Name, "tasks", StringComparison.OrdinalIgnoreCase) &&
+                    (p.Value.ValueKind != JsonValueKind.Array || p.Value.GetArrayLength() != 0)))
+                throw new InvalidDataException("所选文件含旧版脚本队列，请先到任务库「从旧版导入」备份并确认；设置导入不会改写排期。");
             var imported = JsonSerializer.Deserialize<AppConfig>(text, new JsonSerializerOptions
             {
                 PropertyNameCaseInsensitive = true,
@@ -1752,19 +1761,14 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost
             {
                 if (IsRunning || StartPending || ScriptTransferGate.BlocksStart)
                     throw new InvalidOperationException("当前有任务启动、运行或传输，未导入。");
-                var migrated = LegacyQueueRetirement.ImportSelected(path, _configManager.ConfigPath, CalendarPlans,
-                    CaptureImportScopes().ToArray(), DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local));
-                if (!migrated.Complete) throw new InvalidDataException(string.Join("\n", migrated.Problems));
-                if (migrated.Backup != null) RefreshCalendarClock();
-
                 // 远程用户设置：导出时勾了才带，才导入。
                 // 开机自启动永远不导入（分享文件里也永远是关的，兜个底）。
                 if (imported.ExportOptions?.IncludeRemoteAccounts == true)
                 {
+                    EnsureImportedChannelsPreserveCalendarTargets(imported.Rdp);
                     ApplyImportedRdp(imported.Rdp);
                 }
 
-                TaskScopePlanner.NormalizeOrdersByChannel(Tasks, Config.Rdp.Channels);
                 RefreshChannelScopes();
                 ReloadChannels(refreshReadiness: false);
 
@@ -1805,6 +1809,29 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost
     /// 把导入文件里的远程用户设置搬进 <see cref="Config"/>。
     /// 必须在 UI 线程调用（会动 Channels 集合与相关绑定）。
     /// </summary>
+    private void EnsureImportedChannelsPreserveCalendarTargets(RdpConfig source)
+    {
+        if (source.Channels.Count == 0) return;
+        var document = CalendarPlans.Read();
+        var today = DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local);
+        var referenced = document.Daily.Concat(document.Week.Values.SelectMany(s => s)).Concat(document.Days.Values.SelectMany(s => s))
+            .SelectMany(slot => slot.Queues).Select(q => q.ChannelId).Concat(document.Bindings.Select(b => b.ChannelId))
+            .Where(id => !string.IsNullOrWhiteSpace(id)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var imported in source.Channels)
+            if (referenced.Contains(imported.Id) && !Config.Rdp.Channels.Any(c => string.Equals(c.Id, imported.Id, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidDataException("导入会把已失效引用自动关联到新账户，请先在任务编排中显式改派。");
+        foreach (var existing in Config.Rdp.Channels)
+        {
+            var plan = ChannelRemovalPlan.Prepare(existing, Config.Rdp.Channels, document, today);
+            if (plan is null) throw new InvalidDataException("通道标识不唯一，未导入设置。");
+            if (plan.Prompt.References.Count == 0) continue;
+            var targets = source.Channels.Where(channel => string.Equals(channel.Id, existing.Id, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (targets.Length != 1 || !string.Equals(targets[0].Host, existing.Host, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(targets[0].User, existing.User, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("导入将移除或替换仍有编排引用的通道「" + existing.DisplayName + "」。请先在通道界面处理引用，未写入设置或凭据。");
+        }
+    }
+
     private void ApplyImportedRdp(RdpConfig? source)
     {
         if (source is null)
@@ -1818,7 +1845,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost
         rdp.TargetHost = source.TargetHost;
         rdp.BridgePath = source.BridgePath;
         rdp.TargetUser = source.TargetUser;
-        rdp.SessionFinish = source.SessionFinish;
         rdp.NotifyOnTaskDone = source.NotifyOnTaskDone;
         rdp.NotifyOnChannelDone = source.NotifyOnChannelDone;
         rdp.NotifyOnAllDone = source.NotifyOnAllDone;
@@ -1849,7 +1875,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost
                     Host = c.Host,
                     User = c.User,
                     BridgePath = c.BridgePath,
-                    SessionFinish = c.SessionFinish,
                     DesktopWidth = c.DesktopWidth,
                     DesktopHeight = c.DesktopHeight,
                     Enabled = c.Enabled,

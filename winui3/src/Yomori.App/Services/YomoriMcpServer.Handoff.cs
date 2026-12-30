@@ -68,7 +68,7 @@ public sealed partial class YomoriMcpServer
             var ch = ListRuntimesUnsafe().SingleOrDefault(x => x.Id == channel);
             if (!SkyListenerCurrent(listener) || ch is not { State: "Connected", AgentOnline: true, Server: { } server } ||
                 !RdpTargets.IsLocal(ch.Host) || !Version.TryParse(ch.AgentVersion, out var v) || v < new Version(3, 2, 31) ||
-                server.CurrentGeneration is not string gen || _queue.Evidence?.Find(channel, args.BatchId, args.RunId) is not { } scope ||
+                server.CurrentGeneration is not string gen || _liveRuns.Evidence?.Find(channel, args.BatchId, args.RunId) is not { } scope ||
                 scope.End != null || scope.Gap || scope.Current is not { Kind: "script", Attempt: > 0 } item || item.Id != args.RunId ||
                 scope.Live == null || !scope.Live.TryGetTarget(out var run) || run.InstanceId != scope.Instance || run.CompletionReported ||
                 run.StopRequested || run.PausedByController || run.CommandId is not string command || run.ChannelId != channel ||

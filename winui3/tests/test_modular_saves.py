@@ -131,6 +131,21 @@ class ModularSaveChecks(unittest.TestCase):
         self.assertIn("catch (Exception error)", flush)
         self.assertIn('"config.flush-on-window-transition"', flush)
 
+    def test_preferences_import_and_export_cannot_rebuild_queue_or_swap_referenced_account(self):
+        vm = read(VM)
+        upload = vm.split("public async Task ImportConfigAsync()", 1)[1].split("private void EnsureImportedChannelsPreserveCalendarTargets",1)[0]
+        self.assertIn('string.Equals(p.Name, "tasks", StringComparison.OrdinalIgnoreCase)', upload)
+        self.assertNotIn("LegacyQueueRetirement.ImportSelected(", upload)
+        self.assertLess(upload.index("EnsureImportedChannelsPreserveCalendarTargets(imported.Rdp)"),
+                        upload.index("ApplyImportedRdp(imported.Rdp)"))
+        guard = vm.split("private void EnsureImportedChannelsPreserveCalendarTargets",1)[1].split("private void ApplyImportedRdp",1)[0]
+        self.assertIn("referenced.Contains(imported.Id)", guard)
+        self.assertIn("plan.Prompt.References.Count == 0", guard)
+        self.assertIn("targets.Length != 1", guard)
+        self.assertIn("targets[0].Host, existing.Host", guard)
+        self.assertIn("targets[0].User, existing.User", guard)
+        self.assertIn("LegacyQueueRetirement.RemoveRetiredProperties(exported)", vm)
+
     def test_round_trip_fixture_exercises_actual_migrations_and_missing_fields(self):
         program = read(RUNNER / "Program.cs")
         sample = program.split('const string legacyWithComments = """', 1)[1].split('""";', 1)[0]

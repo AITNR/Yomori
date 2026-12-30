@@ -2378,7 +2378,7 @@ static Task TestTelemetryUploadChoice()
     var reopened = manager.LoadForStartup(initializationCompleted: false);
     Assert(reopened.TelemetryUploadChoice is null && !reopened.TelemetryUploadEnabled, "unconfirmed choice survives restart without authorizing upload");
 
-    const string configWithoutUploadChoice = """{"tasks":[]}""";
+    const string configWithoutUploadChoice = "{}";
     File.WriteAllText(path, configWithoutUploadChoice);
     Assert(manager.LoadForStartup(initializationCompleted: false).TelemetryUploadChoice is null,
         "a config without upload fields and without completed onboarding still awaits confirmation");
@@ -2472,9 +2472,16 @@ static Task TestConfigWriteRecovery()
         var config = manager.Load();
         Equal("previous backup", File.ReadAllText(backup), "recovery keeps an earlier broken configuration");
         var currentBackup = Directory.GetFiles(fixture.Path, "config.broken-*.json").Single();
-        Equal(invalid, File.ReadAllText(currentBackup), "default config is published after saving the damaged original");
+        Equal(invalid, File.ReadAllText(currentBackup), "fallback is available only after saving the damaged original");
         Assert(File.ReadAllBytes(currentBackup).SequenceEqual(exactBytes), "recovery keeps the exact bytes including the original encoding marker");
-        var before = File.ReadAllText(path);
+        Assert(File.ReadAllBytes(path).SequenceEqual(exactBytes), "an invalid file may contain the only historical queue: load must not replace it");
+        try
+        {
+            manager.Save(config);
+            throw new InvalidOperationException("Unresolved corrupt source was overwritten.");
+        }
+        catch (System.Text.Json.JsonException) { }
+        Assert(File.ReadAllBytes(path).SequenceEqual(exactBytes), "normal save cannot erase malformed historical source");
 
         var partialDir = Directory.CreateDirectory(Path.Combine(fixture.Path, "locked-invalid")).FullName;
         var partialPath = Path.Combine(partialDir, "config.json");
@@ -2483,16 +2490,22 @@ static Task TestConfigWriteRecovery()
         {
             try
             {
-                _ = new ConfigManager(partialPath).Load();
+                var partial = new ConfigManager(partialPath);
+                var defaults = partial.Load();
+                partial.Save(defaults);
                 throw new InvalidOperationException("A locked invalid configuration was unexpectedly replaced.");
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+            catch (System.Text.Json.JsonException) { }
             Assert(File.ReadAllBytes(partialPath).SequenceEqual(exactBytes), "failed recovery leaves the original bytes in place");
             Assert(File.ReadAllBytes(Path.ChangeExtension(partialPath, ".broken.json")).SequenceEqual(exactBytes),
                 "a finished backup survives a failed replacement");
             Assert(Directory.GetFiles(partialDir, "*.tmp").Length == 0, "failed recovery removes its temporary configuration");
         }
 
+        // The fixture owner supplies a known valid replacement explicitly; the application
+        // was not allowed to infer that the old file had no recoverable tasks.
+        File.WriteAllText(path, "{}");
+        var before = File.ReadAllText(path);
         const string correlation = "faca1234bead";
         var autoSave = new ConfigAutoSaver();
         config.Backdrop = WindowBackdrops.Mica;

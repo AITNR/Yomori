@@ -16,6 +16,7 @@ internal static class LegacyQueueRetirementChecks
             ResolveIdentity();
             PreserveV1OnlyHistory();
             UnknownV2IsNotOverwritten();
+            EmptyLegacyQueue();
         }
         finally { Directory.Delete(root, true); }
 
@@ -104,6 +105,22 @@ internal static class LegacyQueueRetirementChecks
             var migrated = store.Read().Runs.Single();
             Require(migrated.ChannelId == "*" && migrated.SlotId == "*" && migrated.Token == "historic-token", "V1-only 日期全局占用仍有效");
             Require(File.ReadAllBytes(old).SequenceEqual(original), "旧历史源不改写");
+        }
+
+        void EmptyLegacyQueue()
+        {
+            var dir = Path.Combine(root, "empty-legacy");
+            Directory.CreateDirectory(dir);
+            var path = Path.Combine(dir, "config.json");
+            File.WriteAllText(path, """{"tasks":[],"auto_start_tasks":false,"other_pref":123}""");
+            var result = LegacyQueueRetirement.Upgrade(path, new DateOnly(2026, 12, 30));
+            Require(result.Complete && result.Backup != null, "空旧字段可清理");
+            using var config = JsonDocument.Parse(File.ReadAllText(path));
+            Require(!config.RootElement.TryGetProperty("tasks", out _) &&
+                !config.RootElement.TryGetProperty("auto_start_tasks", out _) &&
+                config.RootElement.GetProperty("other_pref").GetInt32() == 123, "空旧队列退役不清空偏好");
+            var doc = new CalendarStore(Path.Combine(dir, CalendarImport.CalendarFileName)).Read();
+            Require(doc.Library.Count == 0 && doc.Daily.Count == 0 && doc.Runs.Count == 0, "空队列不生成任务、时段或派发");
         }
 
         void UnknownV2IsNotOverwritten()

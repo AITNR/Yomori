@@ -25,7 +25,7 @@ public sealed partial class YomoriMcpServer
             // block the UI or switch to a replacement run while awaiting changes.
             var snapshot = await OnUiAsync(() =>
             {
-                var scope = _queue.Evidence?.Find(channel, args.BatchId, args.RunId);
+                var scope = _liveRuns.Evidence?.Find(channel, args.BatchId, args.RunId);
                 return (scope, signal: wait && scope != null && scope.End == null && scope.Seq == after &&
                     (args.RunId == null || scope.Items.Any(x => x.Id == args.RunId && !x.Terminal)) ? scope.Changed.Task : null);
             }).ConfigureAwait(false);
@@ -42,7 +42,7 @@ public sealed partial class YomoriMcpServer
                 string? generation = scope.TerminalGeneration;
                 if (scope.State == "handoff" && scope.Live != null && scope.Live.TryGetTarget(out var live)) generation = live.EvidenceGeneration;
                 var server = generation != null && scope.Current?.ScriptExited == true &&
-                    ReferenceEquals(_queue.Evidence?.Find(scope.Channel), scope) && SkyListenerCurrent(listener)
+                    ReferenceEquals(_liveRuns.Evidence?.Find(scope.Channel), scope) && SkyListenerCurrent(listener)
                     ? ListRuntimesUnsafe().SingleOrDefault(c => c.Id == scope.Channel && c.State == "Connected")?.Server : null;
                 return (server, generation, epoch: server?.CaptureEpoch(generation!), seq: scope.Seq);
             }).ConfigureAwait(false);
@@ -51,7 +51,7 @@ public sealed partial class YomoriMcpServer
             return await OnUiAsync(() =>
             {
                 if (!SkyListenerCurrent(listener)) return Err("RUN_RETIRED");
-                var verified = idle && probe.seq == scope.Seq && ReferenceEquals(_queue.Evidence?.Find(scope.Channel), scope) &&
+                var verified = idle && probe.seq == scope.Seq && ReferenceEquals(_liveRuns.Evidence?.Find(scope.Channel), scope) &&
                     probe.server!.CaptureEpoch(probe.generation!) == probe.epoch;
                 return Ok(scope.Snapshot(after, args.Detail ?? wait, args.RunId, verified ? true : null));
             }).ConfigureAwait(false);

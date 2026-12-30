@@ -103,7 +103,7 @@ public partial class App : Application
             owner.SaveMcpConfiguration, owner.RefreshMcpDisplayPreferences, owner.RefreshMcpAppearance,
             () => owner.ChannelRemovalBusy, owner.RemoveAssociatedChannel);
         var calendar = new McpCalendarPort(() => owner.CalendarPlans, () => owner.CalendarModeActive, owner.RefreshCalendarClock,
-            owner.StartMcpCalendarAsync, owner.PreviewMcpCalendar, () => !owner.ChannelRemovalBusy, ((ICalendarPage)owner).CalendarTargetKey);
+            owner.StartMcpCalendarAsync, owner.PreviewMcpCalendar, () => !owner.ChannelRemovalBusy, ((ViewModels.ICalendarPage)owner).CalendarTargetKey);
         var scripts = new McpScriptPort(() => owner.Config, () => owner.ScriptEditBlocker, owner.SaveMcpConfiguration);
         var status = new McpStatusPort(summary => new(owner.IsRunning, owner.PanelHasAbnormal,
             summary ? "" : owner.PanelStatusText, summary ? "" : owner.PanelCurrentTask,
