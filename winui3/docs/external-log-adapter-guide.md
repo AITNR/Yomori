@@ -394,7 +394,7 @@ BetterGI 的日志是 Serilog 风格的**三行一组**：头行 `[11:54:39.123]
 | `------------------------------` / `==== … ====` | 丢弃 |
 | 不认识的孤立行（无 pending 头、不在组内） | `Pass` 原样放行 |
 
-规则依据与旧样本统计见 [BetterGI 适配记录](../../docs/外部脚本实时日志深度适配计划书-BetterGI.md)。专项断言以 `Yomori.LogChecks/Program.cs` 当前源码为准。
+核对 [BetterGI 适配器](../src/Yomori.App/Models/BetterGILogAdapter.cs)与 `Yomori.LogChecks/Program.cs`。旧版 0.66.0 语法依据为 9,726 行固定前缀与交叉样本；不要把历史频率当作新版本阈值。
 
 ### 11.4 已知偏离与实现取舍
 
@@ -429,7 +429,7 @@ MaaEnd 是 MaaFramework 系里唯一走专属适配的项目：`debug\maafw.log`
 2. **内容探针不启用**：MaaFW 内核日志跨项目同形，探针一命中会把 45+ 项目一起劫持。只认 `maaend:*` / `MaaEnd.exe` / 日志路径含 `MaaEnd` 三类显式线索；线索缺失时退回原投影器（fail-open）。`maafw.log` 是通用文件名，不能当独立信号。
 3. **专属改进**：`MaafwDetails.SingleFocus()` 补回「focus 是单键对象且键不等于当前事件」的中文提示；WRN 首条必出、同类每满 100 条再出一条，其余只进归档（用 `CompactLine("", 原文, …)` 而非 `Drop`，否则已适配分支会按 Warn 级别强制原样放行）；心跳与日志中断由适配器 `Tick` 自补。
 
-本阶段没有改变投影逻辑、过滤器、桥协议及界面模板。规则和实测统计见 [MaaEnd 适配记录](../../docs/外部脚本实时日志深度适配计划书-MaaEnd.md)。
+规则见 [MaaEnd 适配器](../src/Yomori.App/Models/MaaEndLogAdapter.cs)与 `ExternalLogGrammar`。旧版 v3.1.0-beta.2 的 30,000 行快照用于识别语法，不能据此把其他 MaaFW 项目判作 MaaEnd。
 
 ### 12.2 参考实现：MAA_bbb（`maabbb`，2026-11-10 第四期）
 
@@ -444,7 +444,7 @@ MaaEnd 是 MaaFramework 系里唯一走专属适配的项目：`debug\maafw.log`
 3. **内容探针不启用**：MFW 前端的 Python logger 行、`gui.log` 与 `logoutput_widget.py` 跨项目同形；只认 `maabbb:*` / `mab.exe` / `Maa_bbb.exe` / 路径含 `Maa_bbb` 三类显式线索，`MFW.exe` 不作为独立信号。
 4. **按文件名分流**：同一项目显式跟 `maafw.log` / `maa.log` 时，日志属于 MaaFW 内核事件族，注册表直接返回 `MaaEndLogAdapter` 复用 §12.1 的实现，不另写一套规则；混合模式（`gui.log;maafw.log`）不算内核。
 
-去重只做「紧邻完全相同正文」，不做跨轮次强节流，避免丢掉不同任务轮次里的同名提示。心跳与「日志中断」由适配器 `Tick` 自补。统计与前后对照见 [MAA_bbb 适配记录](../../docs/外部脚本实时日志深度适配计划书-MAA_bbb.md)。
+去重只做「紧邻完全相同正文」，不做跨轮次强节流，避免丢掉不同任务轮次里的同名提示。心跳与「日志中断」由适配器 `Tick` 自补。现行实现见 [MaaBbbLogAdapter](../src/Yomori.App/Models/MaaBbbLogAdapter.cs)。
 
 ## 13. 检查清单（提交前逐项确认）
 
@@ -497,5 +497,4 @@ MaaEnd 是 MaaFramework 系里唯一走专属适配的项目：`debug\maafw.log`
 | 现行流程 | [展示、文本归档、原始字节](../../llmdoc/feedback/logs.mdx) · [模型与历史重放](../../llmdoc/feedback/model.mdx) |
 | 脚本实现 | [三月七](../src/Yomori.App/Models/March7thLogAdapter.cs) · [BetterGI](../src/Yomori.App/Models/BetterGILogAdapter.cs) · [MaaEnd](../src/Yomori.App/Models/MaaEndLogAdapter.cs) · [MAA_bbb](../src/Yomori.App/Models/MaaBbbLogAdapter.cs) |
 | 识别与验收 | [日志语法](../src/Yomori.App/Models/ExternalLogGrammar.cs) · [专项回归](../tests/Yomori.LogChecks/Program.cs) |
-| 用户向功能文档 | `repo/winui3/docs/live-script-logs.md` |
-| WorkBuddy 技能 | `~/.workbuddy/skills/yomori-external-log-adapter/`（SKILL.md、契约、踩坑、参考实现、代码模板、统计脚本） |
+| 用户操作 | [外部脚本实时日志](live-script-logs.md) |

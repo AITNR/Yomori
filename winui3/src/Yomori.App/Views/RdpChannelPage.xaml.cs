@@ -105,8 +105,8 @@ public sealed class RdpLogRow
 ///
 /// 画面：本通道一格（占满，可全屏、键盘一并接管、可弹成独立窗口）。
 /// 「一眼看到全部通道」的网格在 <see cref="RdpMultiViewPage"/>（左侧菜单的「会话通道」父项）——
-/// 原先它挤在本页的「单画面 / 多画面」开关后面，概念上就是拧的（详见
-/// docs/channel-menu-multiview-plan.md）。
+/// 画面挂载和窗口归还见
+/// <c>llmdoc/desktop/surface.mdx</c>。
 /// </summary>
 public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotifyPropertyChanged
 {

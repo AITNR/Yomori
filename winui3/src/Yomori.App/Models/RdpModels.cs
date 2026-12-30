@@ -201,7 +201,7 @@ public static class RdpDecodePolicy
 
 /// <summary>RDP 会话在任务全部结束后的处理方式。</summary>
 // SessionFinishModes 已迁到 Models/TaskTypeModels.cs —— 收尾从通道级搬到了任务级
-// （见《任务类型与收尾计划书》§3）。这里保留位置说明，避免以后有人在本文件重定义一份。
+// （见 llmdoc/tasks/edit.mdx）。这里保留位置说明，避免以后有人在本文件重定义一份。
 
 /// <summary>远程桌面分辨率档位。0 表示“自适应”，即按Yomori窗口里的画面区域大小来定。</summary>
 public static class RdpResolutions

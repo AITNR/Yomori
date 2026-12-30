@@ -1,12 +1,12 @@
 # Yomori 文档导航
 
-**开发从[四层九域知识地图](../llmdoc/architecture.mdx)开始，使用软件从[快速上手](../README.md#快速上手)开始。** 所有页面均可直接阅读。计划书解释当时的取舍，不代替当前源码、测试或[项目规则](../AGENTS.md#工作流程)。
+**开发从[四层九域知识地图](../llmdoc/architecture.mdx)开始，使用软件从[快速上手](../README.md#快速上手)开始。** 不用安装工具也能直接阅读。
 
 ## 现行指南和专项规范
 
 | 要做的事 | 从这里开始 |
 | --- | --- |
-| 安装或使用 | [项目介绍](../README.md) · [旧版会话手册](../winui3/USER_GUIDE.md) · [版本变更](../winui3/CHANGELOG.md) · [隐私政策](../PRIVACY.md) |
+| 安装或使用 | [项目介绍](../README.md) · [会话手册](../winui3/USER_GUIDE.md) · [版本变更](../winui3/CHANGELOG.md) · [隐私政策](../PRIVACY.md) |
 | 接入代理或日志 | [代理协议](../winui3/docs/agent-protocol.md) · [共享帧](../winui3/docs/shared-frames.md) · [日志适配](../winui3/docs/external-log-adapter-guide.md) |
 | 接入 MCP | [接入示例](mcp-agent-integration.md) · [工具与权限](../llmdoc/execution/mcp.mdx) · [窗口操作](../winui3/docs/window-mcp.md) · [脚本和任务](../winui3/docs/mcp-scripts.md) |
 | 开发与验收 | [项目规则](../AGENTS.md) · [源码检查、云端回归与真机验证](../llmdoc/development/checks.mdx) |
@@ -23,7 +23,7 @@
 | 向导、使用数据或更新渠道 | [向导与隐私](../llmdoc/application/onboarding.mdx) · [检查更新](../llmdoc/application/updates.mdx) | [构建与交付](../llmdoc/development/checks.mdx) |
 | AI 能看到画面却不能控制 | [会话](../llmdoc/skydive/session.mdx) · [媒体](../llmdoc/skydive/media.mdx) | [目标占用](../llmdoc/skydive/ownership.mdx) · [输入证据](../llmdoc/skydive/input-evidence.mdx) |
 
-追溯历史时查[早期迁移](overview.md)、[Skydive 融合记录](skydive-domain-integration-plan.md)或 Git 历史。实测数字要带版本、负载和验证范围。未实施的设计、独立实验和历史审批不属于现行规则。
+工程规则只维护在对应的 llmdoc 主题，参数、协议字段和兼容表以专项规范为准。旧设计与实验记录通过 `git log --all -- <原路径>` 定位，再用 `git show <提交>:<原路径>` 阅读删除前版本。历史数据不能替代当前版本的实测。
 
 ## 检索工程知识
 

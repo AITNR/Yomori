@@ -451,7 +451,7 @@ public sealed class AppConfig : ObservableObject
         if (!Rdp.HasExplicitChannels) MigrateLegacyChannel();
         Rdp.MarkChannelsInitialized();
 
-        // 收尾从通道搬到任务（见《任务类型与收尾计划书》§3 D4/D8）：
+        // 收尾从通道迁入任务，兼容规则见 llmdoc/tasks/edit.mdx：
         //   1) 每个执行单元补齐那条固定的收尾任务（空通道跳过）；
         //   2) 把通道上的旧 session_finish 写进它；
         //   3) 垫片归位，下次读盘即幂等。

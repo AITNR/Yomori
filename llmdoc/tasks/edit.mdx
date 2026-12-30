@@ -3,6 +3,12 @@ description: 任务管理中的新增、排序、跨通道移动、撤销与运�
 kind: guide
 code:
   paths:
+    - winui3/src/Yomori.App/Models/TaskTypeModels.cs
+    - winui3/src/Yomori.App/Models/TaskConfig.cs
+    - winui3/src/Yomori.App/Models/ChannelScope.cs
+    - winui3/src/Yomori.App/Services/Scripting/ScriptSubtaskService.cs
+    - winui3/src/Yomori.App/Services/SubtaskWindowCapture.cs
+    - winui3/src/Yomori.App/Views/TasksPage.SubtaskScreenshot.cs
     - winui3/src/Yomori.App/Application/Editing/ChannelRemovalPlan.cs
     - winui3/src/Yomori.App/Application/Editing/ApplyTaskToggles.cs
     - winui3/src/Yomori.App/ViewModels/MainViewModel.ChannelRemoval.cs
@@ -33,3 +39,9 @@ code:
 `ChannelRemovalPlan.Prepare` 只读。以前如果先移除收尾再问普通任务的去向，取消也可能触发自动保存。现在先选策略，取消不写；`Commit` 复核目标，提交失败恢复对象和顺序，成功后只释放原实例。日历文件不在这笔事务中。界面改派与 MCP 级联策略不同，不能互换。
 
 对照 `ChannelRemovalChecks` 的取消、重复确认和文件锁用例。验证拖动时，指针移动只预览，松手才提交；丢失捕获取消，关闭动画也不能禁用排序。
+
+## 脚本、等待和收尾怎样排序？
+
+`TaskTypeModels.cs` 区分 `script`、`wait` 和 `finish`。收尾动作属于任务，不再由通道下拉框或全局默认值决定。`TaskScopePlanner.EnsureFinishTask` 对空通道不补行，非空通道缺收尾时补到末尾；重复时保留 `Order` 最大的一条。`ResolveSessionFinish` 没找到收尾时按无操作处理。回归要同时检查旧配置迁移、普通行重排、删除通道和取消编辑。
+
+子任务按父任务起点计算延迟，不把每步延迟累加。相同时间按列表顺序执行，前一步没结束就等待。复测时分开检查标注坐标、模板和 UIA 控件；跨分辨率、DPI 或窗口大小时重新确认实际命中。识别失败不能拿上次坐标替代。

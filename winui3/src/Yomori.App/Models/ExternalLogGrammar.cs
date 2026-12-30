@@ -78,7 +78,7 @@ public static class ExternalLogViews
 /// 都不成立），散落到投影器里就没法单独断言，也没法一眼看出哪些是实测得来的。</para>
 ///
 /// <para>每一条都来自 `bh3-2026-10-29.log`（5.x）与 `zdh-2026-10-29.log`（4.x）的真实行，
-/// 出处见《外部脚本实时日志降噪计划书》§3.7。</para>
+/// 投影和归档边界见 <c>llmdoc/feedback/logs.mdx</c>。</para>
 /// </summary>
 public static class ExternalLogGrammar
 {
@@ -243,7 +243,7 @@ public static class ExternalLogGrammar
 ///
 /// <para>每条正则都注明了出处行（`2026-11-05.log` / `2026-10-29.log`，
 /// 位于 `C:\Program Files\March7thAssistant_v2.7.0\logs\`），
-/// 统计口径见《外部脚本实时日志深度适配计划书》§1.4。</para>
+/// 统计口径见 <c>winui3/docs/external-log-adapter-guide.md</c> §10。</para>
 /// </summary>
 public static class March7thGrammar
 {
@@ -414,7 +414,7 @@ public static class March7thGrammar
 ///
 /// <para>每条规则都来自 `C:\Program Files\BetterGI\log\better-genshin-impact20261110.log`
 /// （BetterGI 0.66.0，固定前 9,726 行快照）与 11-08 / 11-09 / 10-21 交叉样本的真实行；
-/// 统计口径见《外部脚本实时日志深度适配计划书-BetterGI.md》§1.3。</para>
+/// 统计口径见 <c>winui3/docs/external-log-adapter-guide.md</c> §11。</para>
 /// </summary>
 public static class BetterGIGrammar
 {
@@ -604,7 +604,7 @@ public static class BetterGIGrammar
 /// 这一族是「时间戳 + 级别 + 源文件 + 函数 + 事件正文」，语义在 <c>[details={…}]</c> 的 JSON 里，
 /// 没有任何一条判据能复用。每条形状都来自 <c>D:\Program Files\MaaEnd\debug\maafw.log</c>
 /// （v3.1.0-beta.2 / MaaFW v5.16.0-beta.2）的前 30,000 行固定快照，统计口径见
-/// 《外部脚本实时日志深度适配计划书-MaaEnd.md》§2。</para>
+/// <c>winui3/docs/external-log-adapter-guide.md</c> §12.1。</para>
 ///
 /// <para>解析层（<c>EventName</c> / <c>DetailsStart</c> / <c>Noise</c> / <c>InternalFiles</c> /
 /// <c>NoiseFiles</c>）仍复用 <see cref="ExternalLogGrammar"/>：那些是 MaaFramework 的格式事实，
@@ -660,7 +660,7 @@ public static class MaaEndGrammar
 
 /// <summary>
 /// MAA_bbb（识宝小助手，MFW-PyQt6 前端）<c>debug/gui.log</c> 的行文法 ——
-/// 第四族「MFW Python 侧混合单行族」（2026-11-10，见《外部脚本实时日志深度适配计划书-MAA_bbb.md》）。
+/// 第四族「MFW Python 侧混合单行族」（见 <c>winui3/docs/external-log-adapter-guide.md</c> §12.2）。
 ///
 /// <para>一条日志自带完整日期、毫秒、大写级别、源文件、行号、函数名与正文；
 /// 业务行集中在 <c>logoutput_widget.py</c>，正文再套一层 <c>[INFO] </c> / <c>[WARNING] </c>

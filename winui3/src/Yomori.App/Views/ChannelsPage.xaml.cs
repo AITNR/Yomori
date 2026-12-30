@@ -18,7 +18,7 @@ using Yomori.ViewModels;
 namespace Yomori.Views;
 
 /// <summary>
-/// 通道管理 · 配置页（计划书 §8.3 / D4；菜单位置见 docs/channel-menu-multiview-plan.md，
+/// 通道管理 · 配置页（菜单和画面归属见 llmdoc/desktop/surface.mdx，
 /// 由原 <c>RdpPage</c> 改造）。
 ///
 /// 本页负责<b>配</b>：左边选通道（增删改），右边编辑该通道的名称 / 主机 / 账户 /
@@ -50,7 +50,7 @@ public sealed partial class ChannelsPage : Page
 
         _selfCheckEmbed = Program.EmbedVmArgs is not null;
 
-        // 会话处理（收尾动作）已迁到任务的收尾行 —— 本页不再有那个下拉框（见《任务类型与收尾计划书》§6.6）。
+        // 会话处理由任务的收尾行决定，本页不再提供该下拉框（见 llmdoc/tasks/edit.mdx）。
         // 渲染后端 / 解码方式两个下拉连同「执行与通知」卡一起迁到设置页（SettingsPage），
         // 它们的 ItemsSource 初始化与选中值同步也在那边，本页不再碰。
 

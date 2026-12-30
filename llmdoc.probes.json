@@ -97,8 +97,8 @@
     {"path":"winui3/src/Yomori.App/Application/Runs/RemoteDispatch.cs", "forbidOwner":"scheduling/calendar.mdx"},
     {"path":"winui3/src/Yomori.App/Services/WindowGpuCapture.cs", "forbidOwner":"desktop/surface.mdx"},
     {"path":"winui3/src/Yomori.App/Application/Feedback/RunLogFeedback.cs", "forbidOwner":"execution/lifecycle.mdx"},
-    {"path":"docs/overview.md", "forbidOwner":"architecture.mdx"},
-    {"path":"docs/helptip-hover-delay-plan.md", "forbidOwner":"development/checks.mdx"},
-    {"path":"docs/skydive-domain-integration-plan.md", "forbidOwner":"skydive/session.mdx"}
+    {"path":"docs/README.md", "forbidOwner":"architecture.mdx"},
+    {"path":"winui3/src/Yomori.App/Views/Controls/HelpTip.xaml.cs", "forbidOwner":"development/checks.mdx"},
+    {"path":"winui3/tests/SkydiveProbe/README.md", "forbidOwner":"skydive/session.mdx"}
   ]
 }

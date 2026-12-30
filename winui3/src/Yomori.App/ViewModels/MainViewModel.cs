@@ -97,7 +97,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     private Task? _runTask;
     private DispatcherQueueTimer? _memorySampleTimer;
 
-    // ---------------- 自动保存（见《配置自动保存计划书》） ----------------
+    // ---------------- 自动保存（见 llmdoc/application/save.mdx） ----------------
 
     /// <summary>去抖 / 防重入状态机。纯逻辑，计时器在 <see cref="_autoSaveTimer"/>。</summary>
     private readonly ConfigAutoSaver _autoSaver = new();
@@ -756,7 +756,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
     /// <summary>
     /// 选中的任务能不能删。收尾任务恒为 false —— 每通道恰好一条、由系统维护
-    /// （见《任务类型与收尾计划书》§3 D4）。界面据此置灰，方法里再拒一次。
+    /// （见 <c>llmdoc/tasks/edit.mdx</c>）。界面据此置灰，方法里再拒一次。
     /// </summary>
     public bool CanDeleteSelected => SelectedTask is not null && !TaskTypeResolver.IsFinish(SelectedTask);
 
@@ -3447,7 +3447,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
     private void RaiseChannelMenuChanged() => ChannelMenuChanged?.Invoke(this, EventArgs.Empty);
 
-    // ================= 任务编排：按执行通道（docs/tasks-by-channel-plan.md） =================
+    // ================= 任务编排：按执行通道（llmdoc/tasks/edit.mdx） =================
 
     /// <summary>
     /// 左侧「执行通道」列表：本地执行（恒第一项）→ 各会话通道（配置顺序）→ 未知通道（孤儿）。
@@ -4032,7 +4032,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             // 跟着画面区域变，同一套任务换台显示器就全错位，所以回落到固定的 1920 × 1080。
             Host = RdpSettings.TargetHost,
             BridgePath = RdpSettings.BridgePath,
-            // 收尾不再继承全局值：它已经归任务的收尾行所有（见《任务类型与收尾计划书》§3）
+            // 收尾不再继承全局值：它已经归任务的收尾行所有（见 llmdoc/tasks/edit.mdx）
             DesktopWidth = RdpSettings.DesktopWidth > 0
                 ? RdpSettings.DesktopWidth
                 : RdpResolutions.DefaultWidth,

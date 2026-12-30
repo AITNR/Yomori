@@ -968,7 +968,7 @@ public sealed class ScriptRunner
     /// 出现在候选里只会误导用户的进程名：系统/公共宿主、以及本程序自己。
     ///
     /// <para>判据是"杀掉它或把它登记进清理名单，会波及与本任务无关的东西"。
-    /// 与既有《进程清理登记自动适配计划书》§2.3 的黑名单同源，另加 Yomori 自身与
+    /// 与进程清理的排除规则同源（见 llmdoc/execution/lifecycle.mdx），另加 Yomori 自身与
     /// 几个每次跑自动化都必然出现的壳（`conhost` / `WerFault` / `SearchApp`）。</para>
     /// </summary>
     private static readonly HashSet<string> CandidateProcessBlocklist = new(StringComparer.OrdinalIgnoreCase)

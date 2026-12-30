@@ -3,6 +3,12 @@ description: 整轮任务从登记到一次结算；区分停止请求受理、�
 kind: architecture
 code:
   paths:
+    - winui3/src/Yomori.App/Services/Scripting/ScriptTaskExitCleanup.cs
+    - winui3/src/Yomori.App/Models/TaskStallGuard.cs
+    - winui3/src/Yomori.App/Services/PreviewStallDetector.cs
+    - winui3/tests/RunnerMemoryChecks/ScriptCleanupChecks.cs
+    - winui3/tests/AgentWindowChecks/PreviewStallChecks.cs
+    - docs/visual-stall-monitor.md
     - docs/mcp-agent-integration.md
     - winui3/src/Yomori.App/Services/YomoriMcpServer.Runs.cs
     - winui3/src/Yomori.App/Application/Runs/RunEvidence.cs
@@ -15,6 +21,8 @@ code:
 ---
 
 # 谁能结束一次运行？
+
+不同通道可以并行；同一通道按顺序执行。`ScriptRunner` 读取旧配置不等于启用了并发组，`concurrent_group`、`concurrent_policy` 只保留兼容性。
 
 `RunSessionOwner` 管当前批次。页面和 MCP 共用这一份运行状态，日历把已认领的计划交给同一宿主。`RunBatch` 登记本机及各远程会话；启动前的观察记录不能取代真实宿主结果。
 
@@ -38,3 +46,9 @@ code:
 2. **整轮是否可以结束？** 发布结果或刷新界面可能同步触发其他操作，要重新核对批次身份。只有 `TryFinalizeAndRetire` 成功且仍是当前批次时才进入整轮收尾。`CompletePart` 返回 `false` 不一定表示单通道结算失败，其他通道仍在运行时也不能结束整轮。
 
 核对 `winui3/tests/RunnerMemoryChecks/RunSessionOwnerChecks.cs` 时，至少区分重复终态、下发前失败、旧回调和单通道停止。验证结果看结算次数与余下通道，不只看按钮颜色。
+
+## 卡关提醒、清理和失败重试
+
+预览静止只是排查线索；先分清没有新帧、日志停止和脚本确实无进展。`ScriptTaskExitCleanup.CloseGamesAfterScriptExit` 只处理本次任务范围内、归属可证明的目标。进程名只是候选，不能用模糊名称扩展到其他会话、任务开始前就运行的程序或上一项留下的进程。无法确认清理时，不继续后续任务或自动关机。对照 `ScriptCleanupChecks` 的隔离和失败用例。
+
+不要从面板的聚合异常直接拼重试队列。重试必须能对齐当时的通道、任务稳定标识、运行实例和逐项终态；还要重核当前配置、前序依赖及清理证据。单项交接与重启后的持久断点不是一回事。没有可靠证据时不能推断成功、自动续跑或重复已完成动作。

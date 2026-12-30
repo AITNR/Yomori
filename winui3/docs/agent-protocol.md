@@ -301,7 +301,7 @@ mac  = HMAC-SHA256(key, rawBytes(nonce) || rawBytes(agentNonce))
 | 16 | 登录自启的落地方式 | 公共启动目录 `.lnk`（**不提权**） | 计划任务 `YomoriAgent_<账户>`，`HighestAvailable` + `InteractiveToken`（**提权**） | 通道内脚本、子进程、游戏客户端一律继承管理员令牌；部分游戏对管理员运行有异常行为（存档目录、反作弊、拖放） | 已随 P6 落地（用户已确认"全部用管理员权限"）；部署时会核对账户是否在 Administrators 组，不满足则退回 `.lnk` 并在结果里**明说降级**，不静默 |
 
 > 第 16 条是**有意差异**，不是缺口：它的目的就是让代理拿到高完整性，从而既起得来
-> requireAdministrator 的目标程序、也不会被 UIPI 静默丢弃输入。影响面已在提权计划书 §1.3 列明。
+> requireAdministrator 的目标程序。提权还会影响子进程、拖放和凭据上下文，不能保证输入生效。部署与实际登录需分别[核验目标及权限](../../llmdoc/environment/preflight.mdx)。
 > 三条降级路径（没分配端口 / 账户非管理员 / `schtasks` 注册失败或被策略拦）**都必须**在
 > 部署结果里说出口 —— 静默降级会变成"部署看起来成功、目标程序照样弹 UAC"这种最难查的形态。
 

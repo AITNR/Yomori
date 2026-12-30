@@ -14,7 +14,7 @@
  *     请投递回自己的调度线程再调。
  *
  * 构建：vcpkg FreeRDP 3.32.0（C:\Users\AITNR\WorkBuddy\_tools\vcpkg），
- * 详见 rdp-embed-freerdp-plan.md 附录 C。
+ * 运行时来源和编解码路径的核验见 llmdoc/desktop/recovery.mdx。
  * ============================================================ */
 #ifndef YCN_RDP_H
 #define YCN_RDP_H

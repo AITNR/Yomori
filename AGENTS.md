@@ -38,7 +38,7 @@
 
 - Yomori 原名雪乃酱 / YukinoChan，是 GPL-3.0 的 Windows 桌面应用，负责按通道编排、监控和收尾多个 Windows 账户的自动化任务。主程序为 C#、WinUI 3 和 Windows App SDK。
 - 主程序在 [`winui3/src/Yomori.App/`](winui3/src/Yomori.App/)，当前交付的会话代理在 [`winui3/agent-rs/`](winui3/agent-rs/)，FreeRDP 原生桥接在 [`winui3/src/Yomori.RdpNative/`](winui3/src/Yomori.RdpNative/)，工具在 [`winui3/tools/`](winui3/tools/)，测试在 [`winui3/tests/`](winui3/tests/)。内嵌画面涉及 FreeRDP GFX、mstscax ActiveX 和 WGC。排查构建时从当前工作流核实各工程及其引用范围。
-- [文档导航](docs/README.md) 面向读者；[llmdoc](llmdoc/architecture.mdx) 维护当前工程知识，按业务问题复用主题页，不逐版本复制。公开指南、[专项规范](winui3/docs/)和法务、构建、测试依赖保留原址。必要的实施计划留在 `docs/`，结项时提炼生效规则、决策理由和验证入口；历史原件默认保留。只有按已确认的清单核实无独有证据、无未决事项、无有效引用且可恢复时，才清理对应旧件。用户入口见 [README](README.md)。
+- [文档导航](docs/README.md) 面向读者，[llmdoc](llmdoc/architecture.mdx) 是工程知识入口。只长期维护现行知识、用户指南、正式协议和必要规范，保护许可、构建和测试依赖。按业务主题更新已有页面，不新增版本副本、历史索引或清理清单。结项时把生效规则、决策理由、未决边界和验证入口写回对应主题；过程记录从 Git 追溯。按授权清理前核对引用、已提交版本和可恢复性，不清理未提交的工作。
 
 ## 配置、任务编排与脚本
 

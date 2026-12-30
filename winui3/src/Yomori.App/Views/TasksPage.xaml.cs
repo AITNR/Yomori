@@ -24,7 +24,7 @@ using SubtaskEditToken = Yomori.ViewModels.SubtaskEditToken;
 namespace Yomori.Views;
 
 /// <summary>
-/// 任务执行页 —— **按执行通道编排任务**（计划书 <c>docs/tasks-by-channel-plan.md</c>）。
+/// 任务执行页：按执行通道编排任务（见 <c>llmdoc/tasks/edit.mdx</c>）。
 ///
 /// 页面只做三件事：把 VM 的「通道 / 通道内任务」视图显示出来、把按钮转发给 VM、同步选中态。
 /// 排序、改归属、重编序号这些逻辑全在 <see cref="TaskScopePlanner"/>（纯函数，可脱离 WinUI 测）——

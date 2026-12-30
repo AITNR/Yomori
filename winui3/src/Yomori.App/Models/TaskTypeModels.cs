@@ -6,7 +6,7 @@ using System.Linq;
 namespace Yomori.Models;
 
 /// <summary>
-/// 任务类型（写进 config.json 的 <c>task_kind</c>，见《任务类型与收尾计划书》§3 D2）。
+/// 任务类型（写进 config.json 的 <c>task_kind</c>，见 <c>llmdoc/tasks/edit.mdx</c>）。
 ///
 /// <para>三种类型共用同一张 <see cref="TaskConfig"/> 表，由这个字段决定"看哪些列、跑什么行为"：
 /// <c>script</c> 起一个外部程序并等它结束；<c>wait</c> 只是等一段时间；

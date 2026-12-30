@@ -5,6 +5,10 @@ relations:
   requires: [desktop/capture.mdx]
 code:
   paths:
+    - winui3/src/Yomori.Watchdog/Program.cs
+    - winui3/src/Yomori.Watchdog/HangProbe.cs
+    - winui3/src/Yomori.App/Services/UiHangWatchdog.cs
+    - winui3/tests/Yomori.LogChecks/WorkingSetTrimChecks.cs
     - winui3/agent-rs/src/gpu_direct_capture.rs
     - winui3/agent-rs/src/wgc_capture.rs
     - winui3/src/Yomori.App/Services/RdpEmbeddedClient.cs
@@ -45,3 +49,9 @@ code:
 - 锁屏、UAC 安全桌面和显示拓扑变化要与真正离线区分。保留代理侧的错误码、阶段、重复次数和首个恢复帧；不采集安全桌面，不把普通心跳当作新帧。写入超时后隔离旧槽再换绑。共享纹理设置高优先级也不证明始终驻留显存。
 - FreeRDP 的 GFX 状态不是 codec；创建硬件设备也不证明输出硬解帧。检查实际协商、软件渲染优先项、桥接 ABI 和 D3D11 帧去向。AVC444 直显对输入表面有限制，GPU 内复制到可采样纹理不等于 CPU 回读。不要把诊断探针的重试当作产品自动降级。
 - 传统 ActiveX 可以按通道隔离宿主，窗口创建时即指定父窗。验证真实动态内容、遮挡与最小化，不能用 `Connected`、单张截图或叠在上方的原窗口证明嵌入成功。
+
+## 如何重做多画面与故障对照？
+
+同一画面先做可见、遮挡、最小化、恢复和宿主交接，再分开测单路、多路、跨屏与桌面切换。采集端、解码端、发布端、显示端分别记录首帧、持续帧和错误，恢复应看到原目标的实际新像素。临时无帧不等于断连；裁剪显示区域也不能证明服务器已完全停止图形传输。
+
+复测 AVC444 低色度选项时，交替采样相同 codec、相同场景和近似帧率，分别报告编解码耗时、整进程 CPU、帧间隔 P95 和显存。工作集回收不能证明私有提交减少。窗口挂载、共享槽、编码器和最后一位读者退出时分别核实释放；假死要区分进程内心跳和 `Yomori.Watchdog` 外置探测，不能由单次堆栈直接断定根因。

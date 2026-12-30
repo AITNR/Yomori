@@ -130,7 +130,7 @@ public sealed class RdpChannel : ObservableObject, ICloneable
     /// 【迁移垫片，不参与执行】该通道是否曾被设置过"跑完注销 / 断开"。
     ///
     /// <para>收尾已迁到**任务的收尾行**（<see cref="TaskConfig.PostTaskAction"/>，
-    /// 见《任务类型与收尾计划书》§3 D5/D8）。这个字段保留只为读得懂老配置：
+    /// 见 <c>llmdoc/tasks/edit.mdx</c>）。这个字段保留只为读得懂老配置：
     /// <c>AppConfig.Sanitize</c> 会把非 <c>keep</c> 的值搬进该通道的收尾任务，然后把这里归位成
     /// <c>keep</c> —— 所以正常运行时它恒为 <c>keep</c>。</para>
     ///

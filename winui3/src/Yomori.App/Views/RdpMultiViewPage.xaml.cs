@@ -26,7 +26,7 @@ using Yomori.ViewModels;
 namespace Yomori.Views;
 
 /// <summary>
-/// 「会话通道」的多画面页（计划书 docs/channel-menu-multiview-plan.md §4.2）：
+/// 「会话通道」的多画面页（见 <c>llmdoc/desktop/surface.mdx</c>）：
 /// 左侧菜单点父项「会话通道」或子项「多画面（全部通道）」进来的**全部通道同屏**页面。
 ///
 /// 网格逻辑原先长在 <see cref="RdpChannelPage"/> 里、还要靠一个「单画面 / 多画面」开关切换 ——

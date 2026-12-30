@@ -35,7 +35,7 @@ public sealed class ExternalLogAdapterHint
 /// <summary>
 /// 单个脚本的日志适配器。
 ///
-/// <para>三层职责（见《外部脚本实时日志深度适配计划书》§4.1）：注册表负责"是谁"，
+/// <para>三层职责（见 <c>winui3/docs/external-log-adapter-guide.md</c>）：注册表负责"是谁"，
 /// 适配器负责"这一行在这个脚本里是什么意思"，采集端负责把结果落成 <see cref="ExternalLogLine"/>。
 /// 适配器一律不碰文件 IO、不碰界面。</para>
 ///
@@ -194,13 +194,13 @@ public static class ExternalLogAdapterRegistry
     /// <para>**MaaEnd 故意不接入内容探针**：MaaFW 内核日志跨项目同形（45+ 个项目共用一套
     /// `[msg=…]` / `[details=…]` 事件格式），没有 MaaEnd 专属标记；探针一命中就会把
     /// 其它 MaaFW 项目一起劫持到单行形态。它只靠三类显式线索（见
-    /// 《外部脚本实时日志深度适配计划书-MaaEnd.md》§5.1）。探针里的 MaaFW 外族标记
+    /// <c>winui3/docs/external-log-adapter-guide.md</c> §12.1）。探针里的 MaaFW 外族标记
     /// 已使内核日志天然不会命中前两族，这里保持白名单为加法，不新增分支。</para>
     ///
     /// <para>**MAA_bbb 同样不接入内容探针**：MFW-PyQt6 的 Python logger 行形状与
     /// `logoutput_widget.py` 模块名是所有 MFW 项目共用的，没有项目专属标记；命中即绑定
     /// 会把其它项目一起劫持。它只认 `maabbb:*` / `mab.exe` / `Maa_bbb.exe` / 路径含
-    /// `Maa_bbb` 三类显式线索（见《外部脚本实时日志深度适配计划书-MAA_bbb.md》§5.1）。</para>
+    /// `Maa_bbb` 三类显式线索（见 <c>winui3/docs/external-log-adapter-guide.md</c> §12.2）。</para>
     /// </summary>
     public static IExternalLogAdapter? DetectByContent(IReadOnlyList<string> lines) => DetectByContent(lines, DefaultCatalog);
 

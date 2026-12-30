@@ -57,7 +57,7 @@ Yomori 是面向 Windows 的二游脚本统合管理器。它把脚本配置、�
 ![通道页：目标主机、账户与凭据](docs/images/screenshot-channels.png)
 
 - **会话通道。** 一条通道对应目标主机上的一个 Windows 账户。Rust 代理随目标账户登录启动，在该会话中运行任务并回传事件与进度。本机通道可选已有账户，也可新建账户并选择是否在 Windows 登录界面显示。
-- **独立控制。** 各通道并行，同一通道按队列顺序执行。每条通道可以独立开始、暂停、继续和停止。脚本任务支持并发组、超时处理及按进程或窗口判断完成。
+- **独立控制。** 不同通道可以并行，同一通道按队列顺序执行。每条通道可以独立开始、暂停、继续和停止。脚本任务支持超时处理及按进程或窗口判断完成。
 - **凭据与收尾。** 运行配置中的账户密码保存在 Windows 凭据管理器，日常使用的 `config.json` 不含明文密码。导出配置时若勾选「一并导出密码」，导出文件会包含明文密码。队列收尾可按配置保持会话、断开、注销或关机。
 
 ![任务页：按通道管理任务队列和脚本详情](docs/images/screenshot-tasks.png)
@@ -107,13 +107,13 @@ Yomori 是面向 Windows 的二游脚本统合管理器。它把脚本配置、�
 | [文档导航](docs/README.md) | 按使用场景选择手册、协议和工程知识 |
 | [四层九域](llmdoc/architecture.mdx) | 开发者从业务问题定位源码与验证入口，无需安装工具 |
 | [更新日志](winui3/CHANGELOG.md) | 各版本功能、默认值与升级变更 |
-| [旧版会话手册](winui3/USER_GUIDE.md) | 早期通道字段和指令桥参考，不作为当前版本配置说明 |
+| [会话与任务手册](winui3/USER_GUIDE.md) | 配置通道、编排任务、查看画面和排障 |
 | [技术与构建说明](winui3/README.md) | 构建依赖、发布包及内部实现 |
-| [协议与设计文档](winui3/docs/) | 会话代理协议、RDP 与任务编排设计 |
+| [专项规范](winui3/docs/) | 会话代理协议、MCP、共享帧和日志适配 |
 
 主程序位于 `winui3/src/Yomori.App/`，Rust 会话代理位于 `winui3/agent-rs/`，FreeRDP 原生桥接位于 `winui3/src/Yomori.RdpNative/`。构建和打包由 GitHub Actions 执行，入口见 [构建工作流](.github/workflows/build.yml) 和 [正式发布工作流](.github/workflows/release.yml)。
 
-主控端的 `config.json`、`logs/` 和 `runtime_stats/` 默认位于程序目录。仓库提供 [示例配置](config.example.json)。项目的早期 Python / PySide6 实现可查阅 [迁移记录](winui3/docs/migration-from-python.md)。
+主控端的 `config.json`、`logs/` 和 `runtime_stats/` 默认位于程序目录。仓库提供 [示例配置](config.example.json)。查找业务实现和回归入口请从[工程知识地图](llmdoc/architecture.mdx)开始。
 
 ## 反馈与交流
 
