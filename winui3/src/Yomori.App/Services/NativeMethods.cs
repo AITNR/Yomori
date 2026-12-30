@@ -386,7 +386,7 @@ internal static class NativeMethods
     /// 取当前附着在物理控制台（显示器/键盘/鼠标）上的会话 ID。
     /// 无控制台附着时返回 <see cref="WtsNoActiveConsoleSession"/>，调用方不得把它当成有效目标。
     /// </summary>
-    [DllImport("wtsapi32.dll")]
+    [DllImport("kernel32.dll")]
     public static extern uint WTSGetActiveConsoleSessionId();
 
 

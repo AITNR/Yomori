@@ -24,6 +24,7 @@ if (args is ["--marker-child", var markerDirectory])
 
 var checks = new (string Name, Action Run)[]
 {
+    ("Console session query binds to Windows and handles an unattached console", DiagnosticChecks.ConsoleSessionQuery),
     ("Single-channel input probe: mapping, stop, timing and failed enqueue", InputProbeChecks.Run),
     ("Codex channel: isolated login, workspace, logout and revocation", CodexChannelChecks.Run),
     ("Skydive: local input evidence and cancellation", () => SkyTestChecks.RunAsync().GetAwaiter().GetResult()),
@@ -80,6 +81,27 @@ return passed == checks.Length ? 0 : 1;
 
 internal static class DiagnosticChecks
 {
+    internal static void ConsoleSessionQuery()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        // A read-only call through the production P/Invoke must resolve, even when no console is attached.
+        _ = NativeMethods.WTSGetActiveConsoleSessionId();
+        var known = new ControllerSessionReturnService().TryGetConsoleSessionId(out var sessionId);
+        if (known && sessionId == NativeMethods.WtsNoActiveConsoleSession)
+            throw new Exception("An unattached console cannot be a valid session.");
+        if (!known && sessionId != 0)
+            throw new Exception("An unavailable console must not return a target session.");
+
+        var absent = ControllerSessionReturnService.WaitForConsoleAsync(
+            () => NativeMethods.WtsNoActiveConsoleSession, 9, TimeSpan.Zero,
+            CancellationToken.None, "console-test").GetAwaiter().GetResult();
+        if (absent.Verified || absent.SessionId is not null)
+            throw new Exception("An unattached console cannot verify a return.");
+        if (Yomori.Models.ControllerSessionReturnPolicy.Decide(true, true, 9, false, 0)
+            != Yomori.Models.ControllerSessionReturnOutcome.QueryFailed)
+            throw new Exception("An unknown console must not authorize a return.");
+    }
+
     private static readonly DateTimeOffset Now = new(2026, 12, 2, 19, 0, 0, TimeSpan.Zero);
     private static readonly XNamespace Event = "http://schemas.microsoft.com/win/2004/08/events/event";
     private static readonly DiagnosticBundle.SystemEvidence NoEvents = new("测试：无记录", []);
