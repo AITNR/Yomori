@@ -11,6 +11,8 @@ internal sealed class McpRunPort(RunSessionOwner runs, Func<AppConfig> config,
 {
     public IReadOnlyList<RdpChannel> Channels => config().Rdp.Channels;
     public IReadOnlyList<TaskConfig> ConfiguredTasks => config().Tasks;
+    public RunEvidence Evidence => runs.Evidence;
+    public string? AcceptedBatchId => runs.AcceptedBatchId;
     public IReadOnlyList<TaskConfig> Queue => queue();
     public bool RdpEnabled => config().Rdp.Enabled;
     public bool LocalEnabled => config().LocalExecutionEnabled;

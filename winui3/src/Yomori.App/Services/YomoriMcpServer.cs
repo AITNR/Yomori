@@ -34,7 +34,7 @@ public sealed partial class YomoriMcpServer : IDisposable
     {
         Tool("yomori_status", "查询全局与通道状态",
             "查看日常任务队列进度、各远程通道连接/会话代理状态、运行能力以及最新运行日志；传 diagnosticId 可查单条脚本诊断。",
-            """{"type":"object","properties":{"channel":{"type":"string","description":"通道名或 ID；查输入回执时必须是原 ID"},"log_lines":{"type":"integer","minimum":0,"maximum":100},"diagnosticId":{"type":"string","maxLength":64},"view":{"enum":["full","summary","capabilities","input_request"]},"request_id":{"type":"string","pattern":"^[0-9a-f]{32}$","description":"只读查询，需原 X-Yomori-Input-Client"},"limit":{"type":"integer","minimum":1,"maximum":50},"cursor":{"type":"string","minLength":1,"maxLength":96}},"additionalProperties":false}""",
+            """{"type":"object","properties":{"channel":{"type":"string","description":"通道名或 ID；运行和输入查询用确切 ID"},"log_lines":{"type":"integer","minimum":0,"maximum":100},"diagnosticId":{"type":"string","maxLength":64},"view":{"enum":["full","summary","capabilities","input_request","run"]},"request_id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"batch_id":{"type":"string"},"run_id":{"type":"string"},"detail":{"type":"boolean"},"after_seq":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":50},"cursor":{"type":"string","minLength":1,"maxLength":96}},"additionalProperties":false}""",
             readOnly: true, destructive: false, idempotent: true),
         Tool("yomori_connect", "连接或断开远程通道",
             "发起或断开指定通道的远程桌面会话，连接后自动等待会话代理就绪。",
@@ -55,9 +55,9 @@ public sealed partial class YomoriMcpServer : IDisposable
             "list 枚举副会话可见窗口（可选按 process_exe 筛选）；activate 置前指定进程窗口；restore 恢复最小化窗口；close 向目标窗口发送 WM_CLOSE 优雅关闭窗口。",
             """{"type":"object","properties":{"action":{"enum":["list","activate","restore","close"],"description":"默认 list"},"channel":{"type":"string","description":"通道名、用户名或 ID；单通道在线时可省略"},"channel_id":{"type":"string"},"process_exe":{"type":"string","description":"目标进程文件名（如 game.exe），activate/restore/close 必填"},"window_ref":{"type":"string","description":"可选窗口引用"}},"additionalProperties":false}""",
             readOnly: false, destructive: false, idempotent: false),
-        Tool("yomori_tasks", "查询或控制旧版任务队列",
-            "只操作 config.json 中的旧版任务队列，不读取或改写日历任务库 daily_orchestration.v2.json。list 查看任务；start 启动全部、指定 channel 或指定 tasks 列表；stop 停止全部或指定 channel（可选 stop_script_only=true 仅停止脚本并保留游戏进程）；enable/disable 开关单个任务。",
-            """{"type":"object","properties":{"action":{"type":"string","enum":["list","start","stop","enable","disable"],"description":"默认 list 查看任务；start 启动队列；stop 停止队列；enable/disable 开关单个任务"},"channel":{"type":"string","description":"可选按通道名、用户名或 ID 筛选/指定启动或停止目标，不重新编号"},"task":{"type":"string","description":"enable/disable 时的任务 ID、名称或 list 返回的全局 index（从 1 开始）"},"tasks":{"type":"array","items":{"type":"string"},"description":"start 时可选仅运行这些任务（传任务 ID、名称或 list 返回的全局 index，从 1 开始，不改动原启用开关）"},"stop_script_only":{"type":"boolean","description":"stop 时为 true 仅停止脚本与监控，保留已启动的游戏进程"},"view":{"enum":["full","summary"],"description":"默认 full；summary 只读摘要"},"limit":{"type":"integer","minimum":1,"maximum":50,"description":"summary 每页条数，默认 10"},"cursor":{"type":"string","minLength":1,"maxLength":96,"description":"仅传上页返回的 nextCursor"}},"additionalProperties":false}""",
+        Tool("yomori_tasks", "查询或控制任务队列",
+            "list/start/enable/disable 用于旧版任务；stop 只确认停止请求，stop_script_only 只限指定的配套远程通道。wait 按实际批次或任务实例等待事件，不改写日历。",
+            """{"type":"object","properties":{"action":{"enum":["list","start","stop","enable","disable","wait"]},"channel":{"type":"string"},"task":{"type":"string"},"tasks":{"type":"array","items":{"type":"string"}},"stop_script_only":{"type":"boolean"},"view":{"enum":["full","summary"]},"limit":{"type":"integer","minimum":1,"maximum":50},"cursor":{"type":"string","minLength":1,"maxLength":96},"batch_id":{"type":"string"},"run_id":{"type":"string"},"after_seq":{"type":"integer","minimum":0},"timeout_ms":{"type":"integer","minimum":1,"maximum":15000},"detail":{"type":"boolean"}},"additionalProperties":false}""",
             readOnly: false, destructive: false, idempotent: false),
         Tool("yomori_stop", "紧急停止输入与队列",
             "立即中断目标通道正在执行的按住/拖拽动作并释放全部鼠标与修饰键，可选同时停止日常任务队列。",
@@ -408,8 +408,13 @@ public sealed partial class YomoriMcpServer : IDisposable
             return await InputStatusAsync(args, http, acceptedBy).ConfigureAwait(false);
         if (tool == "yomori_status" && args.View == "capabilities")
             return Ok(new { input_protocol = "commands", input_request = true, input_client_header = "X-Yomori-Input-Client",
+                run_status = true, wait_events = true, script_stop_evidence_min_agent = "3.2.29",
                 window_identity_min_agent = "3.2.28", input_evidence_min_agent = "3.2.28", window_ref_ttl_ms = 30000 });
         if (args.RequestId != null) return Err("INPUT_QUERY_INVALID");
+        if (tool == "yomori_status" && args.View == "run" || tool == "yomori_tasks" && args.Action == "wait")
+            return await RunStatusAsync(args, acceptedBy, tool == "yomori_tasks").ConfigureAwait(false);
+        if (args.BatchId != null || args.RunId != null || args.AfterSeq != null || args.TimeoutMs != null || args.Detail != null)
+            return Err("RUN_ARGUMENTS_INVALID");
         return tool switch
         {
             "yomori_status" => await StatusAsync(args).ConfigureAwait(false),
@@ -448,6 +453,7 @@ public sealed partial class YomoriMcpServer : IDisposable
             agentOnline = rt.AgentOnline, agentImpl = rt.AgentImpl, agentVersion = rt.AgentVersion,
             agentIntegrity = rt.AgentIntegrity, mcpReady = rt.McpReady, inputLocked = rt.InputLocked,
             width = rt.Width, height = rt.Height,
+            run = _queue.Evidence?.Find(rt.Id)?.Snapshot(0, false),
         }).ToList();
         var queue = new
         {
@@ -624,7 +630,7 @@ public sealed partial class YomoriMcpServer : IDisposable
             var result = _taskStart.Start(args.EffectiveChannel, args.Tasks);
             if (result.InvalidSelection) return Err(result.Message);
             return Ok(new { started = result.Started, isRunning = result.IsRunning, message = result.Message,
-                channels = result.Channels, statusText = result.StatusText });
+                channels = result.Channels, statusText = result.StatusText, batchId = result.BatchId });
         }
 
         string? filterId = null;
@@ -639,10 +645,12 @@ public sealed partial class YomoriMcpServer : IDisposable
         {
             if (!SkyListenerCurrent(acceptedBy)) return Err("MCP 已关闭");
             var stopScriptOnly = args.StopScriptOnly == true;
+            if (stopScriptOnly && (filterId == null || !SupportsScriptOnly(filterId))) return Err("SCRIPT_ONLY_UNSUPPORTED");
             var stop = _queue.Stop(filterId, stopScriptOnly);
             if (filterId is not null)
-                return Ok(new { stopped = stop.Requested, channelId = filterId, stopScriptOnly, isRunning = stop.IsRunning });
-            return Ok(new { stopped = stop.Requested, stopScriptOnly, isRunning = stop.IsRunning });
+                return Ok(new { stopped = stop.Requested, requested = stop.Requested, channelId = filterId, stopScriptOnly,
+                    batchId = _queue.Evidence?.Find(filterId)?.Batch, isRunning = stop.IsRunning, confirmed = false, next = "query_run" });
+            return Ok(new { stopped = stop.Requested, requested = stop.Requested, stopScriptOnly, isRunning = stop.IsRunning, confirmed = false });
         }
         if (act is "enable" or "disable")
         {
@@ -819,6 +827,11 @@ public sealed partial class YomoriMcpServer : IDisposable
         [JsonPropertyName("exclude_cursor")] public bool? ExcludeCursor { get; init; }
         [JsonPropertyName("view")] public string? View { get; init; }
         [JsonPropertyName("request_id")] public string? RequestId { get; init; }
+        [JsonPropertyName("batch_id")] public string? BatchId { get; init; }
+        [JsonPropertyName("run_id")] public string? RunId { get; init; }
+        [JsonPropertyName("detail")] public bool? Detail { get; init; }
+        [JsonPropertyName("after_seq")] public long? AfterSeq { get; init; }
+        [JsonPropertyName("timeout_ms")] public int? TimeoutMs { get; init; }
         [JsonPropertyName("limit")] public int? Limit { get; init; }
         [JsonPropertyName("cursor")] public string? Cursor { get; init; }
         [JsonPropertyName("log_lines")] public int? LogLines { get; init; }

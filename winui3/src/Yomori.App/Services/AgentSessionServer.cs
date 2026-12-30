@@ -622,6 +622,8 @@ public sealed partial class AgentSessionServer : IDisposable
 
     private bool SendStopTo(AgentSession session, string id, bool emergency, bool stopScriptOnly = false)
     {
+        if (stopScriptOnly && !emergency && (session.Implementation != "rust" ||
+            !Version.TryParse(session.Version, out var agent) || agent < new Version(3, 2, 29))) return false;
         try { session.Send(new StopFrame { Id = id, Emergency = emergency, StopScriptOnly = stopScriptOnly && !emergency }); }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException)
         {

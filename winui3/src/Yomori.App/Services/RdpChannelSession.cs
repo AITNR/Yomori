@@ -133,6 +133,7 @@ public sealed class RdpChannelSession
 
     /// <summary>本次会话对象的实例身份。同一通道被替换后必须生成新的值。</summary>
     internal string InstanceId { get; } = Guid.NewGuid().ToString("N");
+    internal Action<RdpTaskEvent>? ObserveRunEvent { get; set; }
 
     public RdpChannel? Channel { get; }
 
@@ -802,6 +803,7 @@ public sealed class RdpChannelSession
             }
 
             tick.NewEvents.Add(ev);
+            ObserveRunEvent?.Invoke(ev);
             if (ev.Kind==RdpEventKinds.TaskDone && ev.Result.Code is "preview_stall" or "preview_stall_cleanup_unconfirmed")
             {
                 PreserveStallSession |= ev.Result.Code=="preview_stall_cleanup_unconfirmed";

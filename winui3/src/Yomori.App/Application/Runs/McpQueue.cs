@@ -12,6 +12,7 @@ internal interface IMcpQueueHost
     IReadOnlyList<TaskConfig> ConfiguredTasks { get; }
     bool IsRunning { get; }
     bool StartPending { get; }
+    RunEvidence? Evidence => null;
     string CurrentTask { get; }
     string Progress { get; }
     bool RequestStop(string? channel, bool scriptOnly);
@@ -24,6 +25,7 @@ internal sealed record QueueEdit(string? TaskId, string Name, bool Enabled, stri
 
 internal interface IMcpQueue
 {
+    RunEvidence? Evidence { get; }
     (string? Id, string? Error) Resolve(string query);
     QueueSnapshot Read(bool summary = false);
     (QueueEdit? Value, string? Error) Toggle(string query, string? channel, bool enabled);
@@ -35,6 +37,7 @@ internal sealed class McpQueue(IMcpQueueHost host, ApplyTaskToggles editor) : IM
 {
     public (string? Id, string? Error) Resolve(string query) => McpChannelQuery.Resolve(host.Channels, query);
 
+    public RunEvidence? Evidence => host.Evidence;
     public QueueSnapshot Read(bool summary = false)
     {
         var rows = LegacyQueueQuery.Ordinary(host.ConfiguredTasks).Select((t, i) =>

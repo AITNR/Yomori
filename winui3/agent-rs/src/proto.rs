@@ -34,6 +34,14 @@ pub struct TaskEvent {
     pub elapsed_seconds: i32,
     #[serde(default)]
     pub is_abnormal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_exited: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_alive: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

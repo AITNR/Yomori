@@ -14,7 +14,7 @@ internal interface IMcpTaskStart
 
 // Selection errors are RPC errors; a valid request may still be refused by the execution host.
 internal sealed record McpStartResult(bool Started, string Message, IReadOnlyList<string> Channels,
-    bool IsRunning, string StatusText, bool InvalidSelection = false);
+    bool IsRunning, string StatusText, bool InvalidSelection = false, string? BatchId = null);
 
 internal interface IMcpStartHost : IChannelControlAccess
 {
@@ -25,6 +25,7 @@ internal interface IMcpStartHost : IChannelControlAccess
     bool LocalEnabled { get; }
     bool TransferBusy { get; }
     bool StartPending { get; }
+    string? AcceptedBatchId => null;
     bool IsRunning { get; }
     bool Stopping { get; }
     string StatusText { get; }
@@ -91,7 +92,8 @@ internal sealed class McpTaskStart(IMcpStartHost host) : IMcpTaskStart
     {
         McpStartResult Invalid(string message) => new(false, message, [], false, "", InvalidSelection: true);
         McpStartResult Reply(bool started, string message, params string[] channels) =>
-            new(started, message, Array.AsReadOnly(channels), host.IsRunning, host.StatusText);
+            new(started, message, Array.AsReadOnly(channels), host.IsRunning, host.StatusText,
+                BatchId: started ? host.AcceptedBatchId : null);
 
         string? channelId = null;
         if (!string.IsNullOrWhiteSpace(channel))

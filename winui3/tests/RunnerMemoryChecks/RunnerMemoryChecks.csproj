@@ -92,6 +92,7 @@
     <Compile Include="..\..\src\Yomori.App\Services\AgentStartGate.Contracts.cs;..\..\src\Yomori.App\Services\CalendarCoordinator.cs;..\..\src\Yomori.App\Services\CalendarDispatchBindings.cs;..\..\src\Yomori.App\Services\CalendarChannelPreparation.cs" Link="Production\Services\%(Filename)%(Extension)" />
     <Compile Include="..\..\src\Yomori.App\Models\CalendarLaunchContext.cs;..\..\src\Yomori.App\Models\CalendarDispatchBinding.cs;..\..\src\Yomori.App\Models\ChannelLaunchPolicy.cs" Link="Production\Models\%(Filename)%(Extension)" />
     <Compile Include="..\..\src\Yomori.App\Application\Runs\McpRunPort.cs" Link="Production\Application\Runs\McpRunPort.cs" />
+    <Compile Include="..\..\src\Yomori.App\Application\Runs\RunEvidence.cs" Link="Production\Application\Runs\RunEvidence.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Runs\McpQueue.cs" Link="Production\Application\Runs\McpQueue.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LaunchPreset.cs" Link="Production\Models\LaunchPreset.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\LaunchPresetResolver.cs" Link="Production\Models\LaunchPresetResolver.cs" />

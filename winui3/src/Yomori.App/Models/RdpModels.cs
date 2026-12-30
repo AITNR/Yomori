@@ -1387,6 +1387,10 @@ public sealed class RdpTaskEvent
     public int Total { get; set; }
     public int ElapsedSeconds { get; set; }
     public bool IsAbnormal { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? ScriptExited { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? GameAlive { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? ExitCode { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public long? ObservedAtMs { get; set; }
 
     [JsonIgnore]
     internal (string Stage, string? Code, string? Reason) Result

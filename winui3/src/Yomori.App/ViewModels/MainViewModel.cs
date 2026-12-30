@@ -3058,6 +3058,8 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     private void OnRunnerTaskStarted(object? sender, (string Name, int Index, int Total) info) => PostLocalRunner(sender, () =>
     {
         CurrentTaskName = info.Name;
+        LocalGroup?.ObserveRunEvent?.Invoke(new RdpTaskEvent { Kind = RdpEventKinds.TaskStarted,
+            Index = info.Index, Total = info.Total, TaskName = info.Name });
         ElapsedText = "00:00";
         ProgressText = $"{info.Index} / {info.Total}";
         LocalGroup?.UpdateLocal(
@@ -9425,7 +9427,9 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     {
         if (!ReferenceEquals(_runner, sender)) return;
         var done = new RdpTaskEvent { Kind = RdpEventKinds.TaskDone, TaskName = info.Name, Message = info.Status ?? "",
+            Index = info.Index, Total = info.Total,
             IsAbnormal = info.IsAbnormal, ElapsedSeconds = info.ElapsedSeconds };
+        LocalGroup?.ObserveRunEvent?.Invoke(done);
         AppendLog(info.IsAbnormal ? done.Headline : $"任务完成：{info.Name}（{FormatHelper.FormatSeconds(info.ElapsedSeconds)}）{info.Status}");
 
         // 异常任务的结束原因就地留一份：本地组收尾时并进整轮汇总，

@@ -1254,6 +1254,8 @@ internal sealed class CalendarDispatch(CalendarScheduler scheduler, CalendarStor
 
             var label = string.IsNullOrWhiteSpace(configured.DisplayName) ? taskId : configured.DisplayName;
             var task = configured.Clone();
+            // Only the execution copy carries the library identity. Never mutate the definition.
+            task.McpTaskId = definition.Id;
             if (TaskCompatibilityGuard.IsLegacyMasTask(task))
             {
                 var issue = new TaskCompatibilityIssue(task, taskId, TaskCompatibilityGuard.ReasonFor(task));

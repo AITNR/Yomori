@@ -461,6 +461,10 @@ impl Drop for MonitorDiagnostics<'_> {
 struct ExecState {
     status: StatusState,
     tracked: Vec<TrackedProcess>,
+    script_exited: Option<bool>,
+    game_alive: Option<bool>,
+    exit_code: Option<i32>,
+    subtask_unconfirmed: bool,
     descendants: Vec<SnapshotEntry>,
     /// 监控实际命中的真实镜像名（配置里常写中文窗口标题，按名字杀不掉）。
     learned_images: HashSet<String>,
@@ -1051,6 +1055,7 @@ impl Runner {
     fn raise_task_started(&self, name: &str, index: i32, total: i32) {
         self.push_status(|state| {
             state.status.current_task = name.to_string();
+            push_event(state, "task_started", "", name, index, total, 0, false);
             state.status.progress = index;
             state.status.total = total;
             state.status.elapsed_seconds = 0;
@@ -1212,6 +1217,13 @@ impl Runner {
             // 并发组已停用：concurrent_group / concurrent_policy 字段只为兼容旧配置保留，
             // 执行器一律顺序执行，旧配置里填了组名也不会再并行。
             self.raise_progress(index as i32 + 1, total);
+            {
+                let mut state = self.state.lock().unwrap();
+                state.script_exited = None;
+                state.game_alive = None;
+                state.exit_code = None;
+                state.subtask_unconfirmed = false;
+            }
             self.raise_task_started(&task.display_name(), index as i32 + 1, total);
             self.raise_status("运行中");
             self.raise_elapsed(0);
@@ -1432,8 +1444,12 @@ impl Runner {
                         // A stall is settled once by the owning runner. Do not use the old blind subtree kill here.
                         if cancelled && cancel.load(Ordering::Acquire) && self.stall.lock().unwrap().consumed {return Err("已取消".into());}
                         let status = self.observe_subtask(&mut child, &mut poll_error);
-                        if !matches!(status, ProcessStatus::Exited(_)) && !child.terminate_tree_with(&mut |failure|
-                            self.record_process_failure(failure)).ok {
+                        let failed = !matches!(status, ProcessStatus::Exited(_)) && if self.stop.is_script_only() {
+                            let stopped = child.stop_owned_script(&mut |failure| self.record_process_failure(failure));
+                            if stopped != Some(true) { self.state.lock().unwrap().subtask_unconfirmed = true; }
+                            stopped != Some(true)
+                        } else { !child.terminate_tree_with(&mut |failure| self.record_process_failure(failure)).ok };
+                        if failed {
                             let (stage, id) = replay_id.as_deref().map_or(
                                 ("agent_subtask_terminate_failed", self.config.command_id.as_str()),
                                 |id| ("agent_gui_replay_terminate_failed", id));
@@ -1741,7 +1757,6 @@ impl Runner {
             if self.stop.wait_while_paused() {
                 self.log(&format!("任务「{name}」执行中收到停止请求，正在按统一清理顺序收尾。"));
                 self.stats.add(&self.config.command_id, &name, self.stop.elapsed(started).as_secs() as i64, "已停止", &task.wait_mode);
-                self.cleanup_for_stop();
                 return RunOutcome::StopRequested;
             }
 
@@ -1851,6 +1866,11 @@ impl Runner {
                 monitor::MonitorKind::Direct => {
                     if let ProcessStatus::Exited(code) = status {
                         *script_exited = task.uses_script_exit_cleanup();
+                        {
+                            let mut state = self.state.lock().unwrap();
+                            state.script_exited = Some(true);
+                            state.exit_code = code;
+                        }
                         let Some(code) = code else {
                             let message = "进程已退出，无法读取退出码";
                             self.log.trace("script_exit_unreadable", &self.config.command_id, index, i64::from(pid), elapsed.as_millis() as u64);
@@ -2395,13 +2415,12 @@ impl Runner {
     }
 
     fn cleanup_script_only(&self, scope: &str) {
-        let tasks: Vec<TaskSpec> = self.state.lock().unwrap().tasks.clone();
-        let tracked_pids: Vec<u32> = self.state.lock().unwrap().tracked.iter().map(|item| item.pid).collect();
-        if !tracked_pids.is_empty() {
-            self.learn_script_descendants(&tracked_pids);
-        }
-
-        let (snapshot, _) = self.observe_process_snapshot();
+        let (tasks, mut tracked, previous, incomplete) = {
+            let mut state = self.state.lock().unwrap();
+            state.session_finish = finish_mode::KEEP;
+            (state.tasks.clone(), std::mem::take(&mut state.tracked), state.script_exited, state.subtask_unconfirmed)
+        };
+        let (snapshot, complete) = self.observe_process_snapshot();
         let mut protected_names = collect_protected_game_names(&tasks);
         let mut protected_pids: HashSet<u32> = HashSet::new();
         for task in &tasks {
@@ -2427,114 +2446,45 @@ impl Runner {
             }
         }
 
-        let subtree_has_protected = |root: u32, snap: &[SnapshotEntry]| -> bool {
-            if protected_pids.contains(&root) {
-                return true;
-            }
-            proc::descendants_of(root, snap).iter().any(|child| {
-                protected_pids.contains(&child.pid)
-                    || protected_names.contains(&proc::bare_image_name(&child.name).to_lowercase())
-            })
-        };
-
-        for pid in tracked_pids {
-            if protected_pids.contains(&pid) {
-                self.untrack(pid);
-                continue;
-            }
-            let result = if subtree_has_protected(pid, &snapshot) {
-                proc::terminate_single_pid_with(pid, &mut |failure| self.record_process_failure(failure))
-            } else {
-                self.terminate_process_tree(pid)
-            };
-            self.untrack(pid);
-            self.log(&format!("{scope}：已处理脚本进程 PID {pid}：{}", result.detail));
-        }
-
-        let leftovers: Vec<SnapshotEntry> = self.state.lock().unwrap().descendants.clone();
-        let mut killed = 0usize;
-        for item in &leftovers {
-            let bare = proc::bare_image_name(&item.name).to_lowercase();
-            if is_shared_host(&item.name) || protected_pids.contains(&item.pid) || protected_names.contains(&bare) {
-                continue;
-            }
-            let result = if subtree_has_protected(item.pid, &snapshot) {
-                proc::terminate_single_pid_with(item.pid, &mut |failure| self.record_process_failure(failure))
-            } else {
-                self.terminate_process_tree(item.pid)
-            };
-            if result.ok {
-                killed += 1;
-            } else {
-                self.log(&format!("{scope}：非游戏后代 {} 未能清干净：{}", item.display(), result.detail));
-            }
-        }
-        if !leftovers.is_empty() {
-            self.state.lock().unwrap().descendants.clear();
-        }
-        if killed > 0 {
-            self.log(&format!("{scope}：已清理脚本非游戏后代 {killed} 个。"));
-        }
-
-        let mut killed_keys: HashSet<String> = HashSet::new();
-        for task in &tasks {
-            let task_name = task.display_name();
-            let script_path = if task.script_path.trim().is_empty() {
+        // Only process owners captured at launch (or a verified launcher handoff)
+        // may be terminated. A descendant or a name match is never authority.
+        let session = crate::wts::query_process_session_id(std::process::id()).ok();
+        let pins = session.and_then(|sid| {
+            let observed = proc::file_time_now();
+            snapshot.iter().filter(|item| protected_pids.contains(&item.pid)
+                && crate::wts::query_process_session_id(item.pid).ok() == Some(sid))
+                .map(|p| proc::pin_process(p, sid, 0, observed, &mut |f| self.record_process_failure(f))
+                    .map(|handle| (p.pid, handle)))
+                .collect::<Option<Vec<_>>>()
+        });
+        let mut proof = if tracked.is_empty() { previous } else { Some(true) };
+        for item in &mut tracked {
+            let confirmed = if !complete || session.is_none() || protected_pids.contains(&item.pid) {
                 None
             } else {
-                expand_path(&task.script_path)
+                item.owner.stop_owned_script(&mut |failure| self.record_process_failure(failure))
             };
-            for (stage, raw_names) in build_cleanup_plan(task, script_path.as_deref()) {
-                if stage == "游戏/扩展进程" || raw_names.is_empty() {
-                    continue;
-                }
-                let mut stage_ran = false;
-                for raw in &raw_names {
-                    let key = raw.trim().to_string();
-                    if key.is_empty() || !killed_keys.insert(key.to_lowercase()) {
-                        continue;
-                    }
-                    let names: Vec<String> = process_name_candidates(&key)
-                        .into_iter()
-                        .map(|value| proc::bare_image_name(&value))
-                        .filter(|value| !value.is_empty() && !protected_names.contains(&value.to_lowercase()))
-                        .collect();
-                    if names.is_empty() {
-                        continue;
-                    }
-                    let (current_snap, _) = self.observe_process_snapshot();
-                    let mut seen = HashSet::new();
-                    for name in &names {
-                        for item in &current_snap {
-                            let bare = proc::bare_image_name(&item.name);
-                            if bare.eq_ignore_ascii_case(name)
-                                && !protected_pids.contains(&item.pid)
-                                && !protected_names.contains(&bare.to_lowercase())
-                                && seen.insert(item.pid)
-                            {
-                                let result = if subtree_has_protected(item.pid, &current_snap) {
-                                    proc::terminate_single_pid_with(
-                                        item.pid,
-                                        &mut |failure| self.record_process_failure(failure),
-                                    )
-                                } else {
-                                    self.terminate_process_tree(item.pid)
-                                };
-                                stage_ran = true;
-                                self.log(&format!(
-                                    "{scope}：任务「{task_name}」清理{stage}「{key}」（PID {}）：{}",
-                                    item.pid, result.detail
-                                ));
-                            }
-                        }
-                    }
-                }
-                if stage_ran {
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-            }
+            proof = match (proof, confirmed) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            };
         }
-        self.log(&format!("{scope}：已完成脚本清理并保留游戏进程。"));
+        if incomplete && proof == Some(true) { proof = None; }
+        let (after, verified) = self.observe_process_snapshot();
+        let alive = pins.and_then(|pins| {
+            if !complete || !verified || pins.is_empty() { return None; }
+            let count = pins.iter().filter(|(pid, _)| after.iter().any(|p| p.pid == *pid)).count();
+            if count == pins.len() { Some(true) } else if count == 0 { Some(false) } else { None }
+        });
+        {
+            let mut state = self.state.lock().unwrap();
+            state.script_exited = proof;
+            state.game_alive = alive;
+            state.tracked = tracked;
+        }
+        let label = |value| match value { Some(true) => "是", Some(false) => "否", None => "未确认" };
+        self.log(&format!("{scope}：登记脚本已退出={}，受保护目标仍存活={}；不清理未核实的后代。", label(proof), label(alive)));
     }
 
     fn close_games_after_script_exit(&self, task: &TaskSpec, game_tracker: Option<&ScriptGameTracker<'_>>) {
@@ -3012,6 +2962,10 @@ fn push_event(
         total,
         elapsed_seconds,
         is_abnormal: abnormal,
+        script_exited: if matches!(kind, "task_done" | "finished" | "handoff") { state.script_exited } else { None },
+        game_alive: if matches!(kind, "task_done" | "finished" | "handoff") { state.game_alive } else { None },
+        exit_code: if kind == "task_done" { state.exit_code } else { None },
+        observed_at_ms: Some(crate::desktop::now_ms()),
     });
 
     if state.status.events.len() > EVENT_LIMIT {

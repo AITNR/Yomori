@@ -1,5 +1,13 @@
 # 本机 MCP：自适应显存截图、显存帧流与键鼠控制
 
+## 按通道查询执行证据（代理 3.2.29 起）
+
+`yomori_tasks {"action":"start","channel":"example","tasks":["<持久任务ID>"]}` 返回的 `batchId` 表示受理批次，预检仍可能失败。旧队列和日历的执行记录均可查；查询不启动任务、不改配置。用 `yomori_status {"view":"run","channel":"example","batch_id":"<批次>","detail":true}` 读取状态和每一项 `runId`；本机组用 `local`。`taskId` 来自执行快照，未配置的等待或收尾项不虚构持久 ID。`kind=finish` 是收尾。按 `run_id` 选择历史项，`currentRunId` 始终指向该执行组最后观察到的项。
+
+`yomori_tasks {"action":"wait","run_id":"<实例>","after_seq":7,"timeout_ms":5000}` 只等待该执行组有新事件或结束，传上次的 `next_seq`；超时 `changed=false`，游标落后且 `gap=true` 时重读快照。最多同时等待 16 个请求，每次最多 15 秒。按执行组保留最近 128 条脱敏事件，单次最多 64 条。重启或记录淘汰后 `RUN_NOT_FOUND` 不表示任务未执行。事件只包含类别、时间、序号、原因和实例关联，不返回原始脚本输出。
+
+`stop_script_only=true` 仅支持明确指定配套代理通道。`stopped` 兼容旧字段，仅等于 `requested`，不是退出证明。通过 `view=run` 查询 `scriptExited`（已登记脚本）、`gameAlive`（可核验的受保护目标）、`inputReleased` 和 `exitCode`。缺字段或 null 表示未知，第三方脚本仍可能自行退出或关闭子进程。`ended` 表示执行结束，不证明每日目标完成；心跳与耗时不是进度，`businessOutcome` 无验收证据时为 `unknown`。
+
 ## 窗口与输入回执（配套代理 3.2.28 起）
 
 用 `yomori_status {"view":"capabilities"}` 检查能力。列窗的 `window_id` 和 `window_generation` 用于同一连接内核对匿名身份，不是操作凭据。`window_ref` 是短期引用，`expires_in_ms` 为剩余时间，最长 30 秒；重复枚举可能返回同一引用或新引用。激活同一窗口不续期。窗口销毁、重建、DPI 变化、停止或换代后重新核对；不能按进程名或坐标替代原引用。过期中止后续输入，仍释放已按下的键。显式 `window_ref` 即使省略 `adapter_luid` 也要核验；`access` 与 `for_input` 不得冲突。

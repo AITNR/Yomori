@@ -6,6 +6,7 @@ internal static class McpTaskStartChecks
     public static Task Run()
     {
         CheckGlobalIndexes();
+        CheckRunEvidence();
         using (var grant = Yomori.Services.CodexObservationGuard.TryObserve(new("alias", "user-b")))
         {
             var denied = new Host();
@@ -73,6 +74,36 @@ internal static class McpTaskStartChecks
         Check(start.Start(null, null).Started && !ReferenceEquals(h.Batch, running)
             && h.Batch!.LocalTasks.Any(t => t.ChannelId == ""), "legacy full queue");
         return Task.CompletedTask;
+    }
+
+    private static void CheckRunEvidence()
+    {
+        var history = new RunEvidence();
+        var first = TaskConfig.CreateWait("a", 1);
+        var second = TaskConfig.CreateWait("a", 2);
+        first.Enabled = second.Enabled = true;
+        first.McpTaskId = "first";
+        second.McpTaskId = "second";
+        history.Reserve("batch", "a", [first, second]);
+        history.Reserve("batch", "b", [first]);
+        var a = history.Find("a", "batch")!;
+        var b = history.Find("b", "batch")!;
+        Check(a.Items.Count == 2 && b.Items.Count == 1 && a.Items[0].Id != b.Items[0].Id, "run IDs must be independent");
+        Check(history.Find("b", "batch", a.Items[0].Id) == null, "no cross-channel lookup");
+        var signal = a.Changed.Task;
+        a.Observe(new() { Seq = 1, Kind = RdpEventKinds.TaskStarted, Index = 1, Total = 2 });
+        Check(signal.IsCompleted && a.Current?.TaskId == "first" && b.Current == null, "running identity");
+        var after = a.Seq;
+        a.Observe(new() { Seq = 2, Kind = "log", Index = 1, Total = 2, ElapsedSeconds = 90 });
+        Check(a.Seq == after && a.Current?.Progress == null, "heartbeat is not progress");
+        a.Observe(new() { Seq = 3, Kind = RdpEventKinds.TaskDone, Index = 1, Total = 2, ExitCode = 7, ScriptExited = true });
+        a.Observe(new() { Seq = 3, Kind = RdpEventKinds.TaskStarted, Index = 2, Total = 2 });
+        Check(a.Current?.ExitCode == 7 && a.Current.ScriptExited == true && a.Current.Progress != null, "retain original exit evidence");
+        a.Observe(new() { Seq = 4, Kind = RdpEventKinds.TaskStarted, Index = 2, Total = 2 });
+        Check(a.Current?.TaskId == "second" && a.Items[0].Terminal, "ordered next item");
+        a.Finish("stopped");
+        a.Finish("ended");
+        Check(a.State == "stopped" && a.Current?.State == "stopped" && b.End == null, "terminal is per session and final");
     }
 
     private static void CheckGlobalIndexes()

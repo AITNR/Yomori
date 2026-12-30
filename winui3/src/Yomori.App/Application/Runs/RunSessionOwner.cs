@@ -62,6 +62,9 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
     private volatile RunBatch _batch = new();
     private int _preparing;
     private HashSet<string>? _preflight;
+    internal RunEvidence Evidence { get; } = new();
+    internal string? AcceptedBatchId { get; private set; }
+    private RunBatch? _admitted;
     private long _stopGeneration;
     internal long StopGeneration => Interlocked.Read(ref _stopGeneration);
     internal RunBatch Batch => _batch;
@@ -112,6 +115,10 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
         var pending = plan.ToLaunch.Select(p => p.Channel.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (plan.LocalTasks.Count != 0) pending.Add("");
         _preflight = pending;
+        var admitted = new RunBatch { StartedAt = DateTimeOffset.Now };
+        AcceptedBatchId = admitted.Id;
+        if (plan.LocalTasks.Count > 0) Evidence.Reserve(admitted.Id, "local", plan.LocalTasks);
+        foreach (var entry in plan.ToLaunch) Evidence.Reserve(admitted.Id, entry.Channel.Id, entry.Tasks);
         bool Current() => generation == StopGeneration && ReferenceEquals(original, _batch) && !IsRunning && !effects.TransferBusy &&
             !sharing.Token.IsCancellationRequested && plan.ToLaunch.All(p => sharing.Allows(p.Channel.Id));
         BeginPreparation();
@@ -123,16 +130,20 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
                 if (!Current() || !ReferenceEquals(_preflight, pending)) return;
                 _preflight = null;
                 if (pending.Count == 0 && (plan.ToLaunch.Count != 0 || plan.LocalTasks.Count != 0)) return;
+                _admitted = admitted;
+                try {
                 Start(plan with
                 {
                     LocalTasks = pending.Contains("") ? plan.LocalTasks : [],
                     ToLaunch = plan.ToLaunch.Where(p => pending.Contains(p.Channel.Id)).ToArray()
                 });
+                } finally { _admitted = null; }
             });
         }
         finally
         {
             if (ReferenceEquals(_preflight, pending)) _preflight = null;
+            Evidence.RejectUnbound(admitted.Id, generation != StopGeneration || ReferenceEquals(admitted, _batch));
             EndPreparation();
         }
     }
@@ -140,6 +151,13 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
     private void BeginBatch()
     {
         effects.Reset();
+        if (_admitted is { } reserved)
+        {
+            _admitted = null;
+            _observer.Release(_batch.Id);
+            _batch = reserved;
+            return;
+        }
         _observer.Release(_batch.Id);
         _batch = new RunBatch { StartedAt = DateTimeOffset.Now };
     }
@@ -154,6 +172,12 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
         BeginBatch();
         _sessions.Clear();
         _sessions.AddRange(next);
+        AcceptedBatchId = _batch.Id;
+        for (int i = 0; i < next.Count; i++)
+        {
+            if (!next[i].IsRemote) Evidence.Bind(_batch.Id, next[i], plan.LocalTasks);
+            else Evidence.Bind(_batch.Id, next[i], plan.ToLaunch[i - (plan.LocalTasks.Count > 0 ? 1 : 0)].Tasks);
+        }
         if (source == "legacy") RunLifecycle.RegisterLegacy(_batch, _observer, _sessions);
         else foreach (var session in _sessions) _observer.Register(_batch, session, source);
         var first = _sessions.FirstOrDefault(s => s.IsRemote) ?? _sessions.FirstOrDefault();
@@ -223,6 +247,8 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
         var registered = new List<(ChannelPlan Plan, RdpChannelSession Session)>();
         foreach (var entry in plan.ToLaunch)
             if (RegisterAdditional(entry.Channel, entry.Tasks.Count, "daily") is { } run) registered.Add((entry, run));
+        if (local != null) Evidence.Bind(batch.Id, local, plan.LocalTasks);
+        foreach (var pair in registered) Evidence.Bind(batch.Id, pair.Session, pair.Plan.Tasks);
         var remote = registered.Where(pair => bind(pair.Plan, pair.Session)).Select(pair => pair.Plan).ToList();
         if (local is not null && batch.IsPending(local)) StartLocal(local, plan.LocalTasks);
         if (remote.Count > 0 && ReferenceEquals(batch, _batch)) launch(remote);
@@ -251,6 +277,12 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
             }
             if (run is null) return;
             batch = _batch;
+            AcceptedBatchId = batch.Id;
+            if (Evidence.Find(run.IsRemote ? run.ChannelId : "local", batch.Id)?.Instance != run.InstanceId)
+            {
+                if (remote != null) Evidence.Bind(batch.Id, run, remote.Tasks);
+                else Evidence.Bind(batch.Id, run, plan.LocalTasks);
+            }
             SetRunning(true);
             Step("run.publish-start", effects.Refresh);
         }
@@ -309,6 +341,9 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
     internal bool Stop(string? id, bool scriptOnly)
     {
         var batch = _batch;
+        // The local runner has no script-only termination guarantee. Never turn
+        // a scoped request into normal full cleanup, including a mixed batch.
+        if (scriptOnly && (id == null || id.Length == 0) && (Active("") != null || _preflight?.Contains("") == true)) return false;
         bool accepted = id is null;
         if (id is null)
         {
@@ -348,6 +383,7 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
         var batch = _batch;
         if (!_batch.RequestScopeStop(run, scriptOnly, () => Observe(run, DispatchFactKind.StopRequested),
             effects.StopLocal, () => effects.StopRejected(run))) return false;
+        Evidence.Stopping(run);
         if (run.AwaitingCalendarFailureRecord && !run.HasCommand && !batch.IsLaunchReserved(run) &&
             ReferenceEquals(batch, _batch) && batch.IsPending(run))
             Fail(run, "已停止", batch.Id, null);
@@ -384,7 +420,7 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
         var batch = _batch;
         if (!RunLifecycle.CompletePart(batch, _observer, session, result, correlation,
             () => ReferenceEquals(batch, _batch), () => effects.ReleaseCalendar(session),
-            () => effects.EndStall(session), publish, effects.Refresh,
+            () => effects.EndStall(session), () => { Evidence.Complete(session, result); publish?.Invoke(); }, effects.Refresh,
             session.IsRemote ? () => effects.SelectNext(session) : null,
             () => effects.CancelCalendar("dispatch.calendar-convergence-complete", batch.Id))) return;
         var mayExit = effects.AutoExit && !batch.StoppedOrError;
