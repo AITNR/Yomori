@@ -66,8 +66,35 @@ internal static class TaskLogModel
     {
         if (_current is not { } session) return;
         _current = null;
+        session.CancelIdleTimerLocked();
         Interlocked.Increment(ref _generation);
         _stopping = session.StopAsync();
+    }
+
+    // Monotonic, no worker or timer dependency: can be exercised without a model.
+    // All production transitions are under SessionLock.
+    internal sealed class IdleState
+    {
+        internal const int DelayMs = 120_000;
+        private int _active;
+        private long? _idleSince;
+
+        internal void Enter()
+        {
+            _active++;
+            _idleSince = null;
+        }
+
+        internal bool Leave(long now)
+        {
+            if (--_active != 0) return false;
+            _idleSince = now;
+            return true;
+        }
+
+        // -1 = no idle window; 0 = expired; otherwise rearm a previously queued callback.
+        internal int Remaining(long now) => _active != 0 || _idleSince is not { } since
+            ? -1 : (int)Math.Clamp(DelayMs - (now - since), 0L, (long)DelayMs);
     }
 
     internal sealed class Usage : IDisposable
@@ -107,6 +134,8 @@ internal static class TaskLogModel
         private Task? _previousStop = previousStop;
         private Task<TaskLogModelProcess?>? _worker;
         private Task? _shutdown;
+        private readonly IdleState _idle = new();
+        private System.Threading.Timer? _idleTimer;
         private int _queued;
         private int _queueFull;
         private int _workerUnavailable;
@@ -144,8 +173,50 @@ internal static class TaskLogModel
             }
         }
 
-        public async Task<bool> CheckReadyAsync(CancellationToken cancellation) =>
-            await GetWorkerAsync().WaitAsync(cancellation).ConfigureAwait(false) is { IsAlive: true } && !_stop.IsCancellationRequested;
+        private void BeginActivity()
+        {
+            lock (SessionLock) _idle.Enter();
+        }
+
+        private void EndActivity()
+        {
+            lock (SessionLock)
+            {
+                if (!_idle.Leave(Environment.TickCount64) || !ReferenceEquals(_current, this)) return;
+                _idleTimer ??= new System.Threading.Timer(static state => ((Session)state!).ExpireIdle(),
+                    this, Timeout.Infinite, Timeout.Infinite);
+                _idleTimer.Change(IdleState.DelayMs, Timeout.Infinite);
+            }
+        }
+
+        private void ExpireIdle()
+        {
+            lock (SessionLock)
+            {
+                if (!ReferenceEquals(_current, this) || _idleTimer is null) return;
+                var remaining = _idle.Remaining(Environment.TickCount64);
+                if (remaining < 0) return;
+                if (remaining > 0) _idleTimer.Change(remaining, Timeout.Infinite);
+                else StopSession();
+            }
+        }
+
+        internal void CancelIdleTimerLocked()
+        {
+            _idleTimer?.Dispose();
+            _idleTimer = null;
+        }
+
+        public async Task<bool> CheckReadyAsync(CancellationToken cancellation)
+        {
+            BeginActivity();
+            try
+            {
+                return await GetWorkerAsync().WaitAsync(cancellation).ConfigureAwait(false) is { IsAlive: true } &&
+                    !_stop.IsCancellationRequested;
+            }
+            finally { EndActivity(); }
+        }
 
         public Task StopAsync()
         {
@@ -173,6 +244,7 @@ internal static class TaskLogModel
         public async Task<TaskLogModelJudgment?> ClassifyAsync(TaskLogModelInput input, CancellationToken cancellation = default)
         {
             if (_stop.IsCancellationRequested || cancellation.IsCancellationRequested) return null;
+            BeginActivity();
             var queued = Interlocked.Increment(ref _queued);
             var stage = "log-model.worker-wait";
             try
@@ -231,6 +303,7 @@ internal static class TaskLogModel
             }
             finally
             {
+                EndActivity();
                 if (Interlocked.Decrement(ref _queued) == 0 && _stop.IsCancellationRequested) ReportMissTotals();
             }
         }

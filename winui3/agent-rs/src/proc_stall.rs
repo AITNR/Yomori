@@ -20,6 +20,7 @@ extern "system" {
     fn CreateJobObjectW(attr: usize, name: usize) -> isize;
     fn TerminateJobObject(job: isize, exit_code: u32) -> i32;
     fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+    fn IsProcessInJob(process: isize, job: isize, result: *mut i32) -> i32;
     fn QueryInformationJobObject(
         job: isize,
         kind: u32,
@@ -70,10 +71,33 @@ fn primary_thread(pid: u32) -> std::io::Result<OwnedHandle> {
         found.ok_or_else(|| std::io::Error::other("missing suspended thread"))
     }
 }
+// The job membership query is bounded to 1024. Keep at most that many observed
+// non-root process objects for this attempt, never recycle a pin before retirement.
+const MAX_MEMBER_PINS: usize = 1024;
+
+fn exit_signals_ready(remaining_empty: bool, roots_exited: bool, members_exited: bool) -> bool {
+    remaining_empty && roots_exited && members_exited
+}
+
+// Every zero-wait result must be consumed; an unknown handle status is not an exit.
+fn summarize_pin_waits(waits: impl IntoIterator<Item = u32>) -> (bool, bool) {
+    let mut all_exited = true;
+    let mut known = true;
+    for wait in waits {
+        match wait {
+            WAIT_OBJECT_0 => {},
+            WAIT_TIMEOUT => { all_exited = false; }
+            _ => { all_exited = false; known = false; }
+        }
+    }
+    (all_exited, known)
+}
+
 pub(crate) struct StallJob {
     handle: OwnedHandle,
     mode: StallJobMode,
     roots: Mutex<HashMap<u32, OwnedHandle>>,
+    member_pins: Mutex<HashMap<u32, OwnedHandle>>,
     incomplete: AtomicBool,
     sealed: AtomicBool,
     launching: Mutex<()>,
@@ -95,6 +119,7 @@ impl StallJob {
             handle: handle(unsafe { CreateJobObjectW(0, 0) })?,
             mode,
             roots: Default::default(),
+            member_pins: Default::default(),
             incomplete: AtomicBool::new(false),
             sealed: AtomicBool::new(false),
             launching: Default::default(),
@@ -190,8 +215,90 @@ impl StallJob {
             unsafe { std::slice::from_raw_parts(header.add(2).cast::<usize>(), actual as usize) };
         Ok(ids.iter().map(|i| *i as u32).collect())
     }
+    // Pin a member only through the exact anonymous job and a query/synchronize
+    // handle. The PID is an index, not a termination authority. Hold the handle
+    // so a previously observed process object cannot be confused with a reused PID.
+    fn pin_member(&self, pid: u32, observed_at: u64) -> std::io::Result<OwnedHandle> {
+        let process = handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) })?;
+        let process_handle = raw(&process);
+        if unsafe { GetProcessId(process_handle) } != pid {
+            return Err(std::io::Error::other("job member process identity changed"));
+        }
+        let mut in_job = 0i32;
+        if unsafe { IsProcessInJob(process_handle, raw(&self.handle), &mut in_job) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if in_job == 0 {
+            return Err(std::io::Error::other("observed process is not in this job"));
+        }
+        let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
+        if unsafe { GetProcessTimes(process_handle, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if created == 0 || created > observed_at {
+            return Err(std::io::Error::other("job member was created after observation"));
+        }
+        Ok(process)
+    }
+
+    // The caller may continue terminating the actual job after an observation
+    // error. Missing evidence is sticky, never treated as a confirmed exit.
+    fn capture_members(&self, deadline: Option<Instant>) -> Result<Vec<u32>, String> {
+        let ids = match self.list() {
+            Ok(ids) => ids,
+            Err(error) => {
+                // A plain read-only recheck can retry a transient enumeration
+                // failure. Missing membership during termination is a proof gap.
+                if deadline.is_some() { self.invalidate(); }
+                return Err(format!("枚举本次任务失败：{error}"));
+            }
+        };
+        let observed_at = file_time_now();
+        let roots = self.roots.lock().unwrap();
+        let mut members = self.member_pins.lock().unwrap();
+        let mut first_error = None;
+        for pid in ids.iter().copied() {
+            // A root already has its original owned handle, which is checked independently.
+            if roots.contains_key(&pid) || members.contains_key(&pid) {
+                continue;
+            }
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                first_error.get_or_insert_with(|| "任务成员身份核验超时".to_string());
+                break;
+            }
+            if members.len() >= MAX_MEMBER_PINS {
+                first_error.get_or_insert_with(|| "本次任务成员句柄达到保留上限".to_string());
+                break;
+            }
+            match self.pin_member(pid, observed_at) {
+                Ok(process) => { members.insert(pid, process); }
+                Err(error) => { first_error.get_or_insert_with(|| format!("无法确认任务成员 {pid}：{error}")); }
+            }
+        }
+        if let Some(error) = first_error {
+            self.invalidate();
+            Err(error)
+        } else {
+            Ok(ids)
+        }
+    }
+
+    fn pins_signaled(&self, pins: &HashMap<u32, OwnedHandle>) -> bool {
+        let (all_exited, known) = summarize_pin_waits(pins.values().map(|process| unsafe {
+            WaitForSingleObject(raw(process), 0)
+        }));
+        if !known { self.invalidate(); }
+        all_exited
+    }
+
+    // Rechecking an unresolved attempt is read-only: even if the job list is
+    // already empty, every previously observed process object must be signaled.
     pub(crate) fn empty(&self) -> bool {
-        self.complete() && self.list().is_ok_and(|v| v.is_empty())
+        if !self.complete() { return false; }
+        let Ok(remaining) = self.capture_members(None) else { return false; };
+        let roots_exited = self.pins_signaled(&self.roots.lock().unwrap());
+        let members_exited = self.pins_signaled(&self.member_pins.lock().unwrap());
+        self.complete() && exit_signals_ready(remaining.is_empty(), roots_exited, members_exited)
     }
     pub(crate) fn contains(&self, pid: u32) -> bool {
         self.complete() && self.list().is_ok_and(|ids| ids.contains(&pid))
@@ -199,43 +306,53 @@ impl StallJob {
     pub(crate) fn cleanup(&self) -> Result<(), String> {
         self.seal();
         let _launch = self.launching.lock().unwrap();
-        let complete = self.complete();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // Job PID accounting can reach zero before a terminating member's
+        // process handle signals. Pin the observed members before termination,
+        // and keep those same handles across a failed cleanup and later recheck.
+        let mut evidence_error = self.capture_members(Some(deadline)).err();
         // Every process in this job was launched during this task attempt.
         // Terminate the whole job instead of classifying children by name or role.
-        if unsafe { TerminateJobObject(raw(&self.handle), 1) } == 0 {
-            return Err(format!(
-                "终止本次任务进程失败：{}",
-                std::io::Error::last_os_error()
-            ));
-        }
+        let termination_error = if unsafe { TerminateJobObject(raw(&self.handle), 1) } == 0 {
+            Some(format!("终止本次任务进程失败：{}", std::io::Error::last_os_error()))
+        } else {
+            None
+        };
         // A failed assignment leaves its root outside the job. It is still a process
         // launched by this attempt, so terminate it through the owned handle as well.
+        // Never terminate through the query/synchronize-only member pins.
         for root in self.roots.lock().unwrap().values() {
             unsafe { TerminateProcess(raw(root), 1) };
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
+        if let Some(error) = termination_error { return Err(error); }
         loop {
-            let remaining = self.list().map_err(|e| format!("枚举本次任务失败：{e}"))?;
-            let roots_live = self
-                .roots
-                .lock()
-                .unwrap()
-                .values()
-                .any(|root| unsafe { WaitForSingleObject(raw(root), 0) } != WAIT_OBJECT_0);
-            if remaining.is_empty() && !roots_live {
-                return if complete {
+            let remaining = match self.capture_members(Some(deadline)) {
+                Ok(ids) => Some(ids),
+                Err(error) => {
+                    evidence_error.get_or_insert(error);
+                    None
+                }
+            };
+            let roots_exited = self.pins_signaled(&self.roots.lock().unwrap());
+            let members_exited = self.pins_signaled(&self.member_pins.lock().unwrap());
+            if exit_signals_ready(remaining.as_ref().is_some_and(|ids| ids.is_empty()), roots_exited, members_exited)
+                && Instant::now() < deadline
+            {
+                return if self.complete() {
                     Ok(())
                 } else {
-                    Err("本次任务存在无法确认归属的启动，已终止记录中可确认的进程".into())
+                    Err(evidence_error.unwrap_or_else(|| "本次任务存在无法确认归属的启动或退出状态".into()))
                 };
             }
             if Instant::now() >= deadline {
                 return Err(format!(
-                    "退出核验超时：Job 剩余 {remaining:?}，根进程{}退出",
-                    if roots_live { "未" } else { "已" }
+                    "退出核验超时：Job 剩余 {remaining:?}，根进程{}退出，已观察成员{}退出{}",
+                    if roots_exited { "已" } else { "未" },
+                    if members_exited { "已" } else { "未" },
+                    evidence_error.as_ref().map_or(String::new(), |error| format!("；{error}"))
                 ));
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now())));
         }
     }
 }
@@ -341,8 +458,26 @@ mod tests {
         }
         assert!(result.is_ok(), "{result:?}");
         assert!(root.try_wait().unwrap().is_some());
+        assert!(job.member_pins.lock().unwrap().contains_key(&child_pid),
+            "cleanup must retain its own proven descendant handle, independent of this fixture");
         assert_eq!(unsafe { WaitForSingleObject(raw(&child), 0) }, WAIT_OBJECT_0);
         assert!(job.empty());
+    }
+    #[test]
+    fn empty_job_accounting_is_not_process_exit_evidence() {
+        let (pending, known) = summarize_pin_waits([WAIT_OBJECT_0, WAIT_TIMEOUT]);
+        assert!(!pending && known);
+        assert!(!exit_signals_ready(true, true, pending), "a retained known member keeps the barrier after a timeout");
+        let (later, known) = summarize_pin_waits([WAIT_OBJECT_0, WAIT_OBJECT_0]);
+        assert!(later && known && exit_signals_ready(true, true, later));
+        let (unknown, known) = summarize_pin_waits([WAIT_OBJECT_0, WAIT_FAILED]);
+        assert!(!unknown && !known);
+        assert!(!exit_signals_ready(true, false, true));
+        assert!(!exit_signals_ready(false, true, true));
+        let job = StallJob::strict().unwrap();
+        assert!(job.empty());
+        job.invalidate();
+        assert!(!job.empty(), "unknown ownership must keep a later empty-job recheck blocked");
     }
     #[test]
     fn strict_and_best_effort_jobs_have_distinct_assignment_failure_behavior() {

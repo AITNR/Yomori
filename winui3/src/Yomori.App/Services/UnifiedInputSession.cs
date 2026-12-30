@@ -5,18 +5,8 @@ namespace Yomori.Services;
 internal sealed record InputReport(string[] Statuses, int Dispatched, int Held, long Ticks, long? FirstUs, long ElapsedUs,
     int Reason, bool Attempted, bool Handoff = false)
 {
-    // Only a contiguous success prefix, at most one interrupted row and a skipped
-    // suffix are representable. The interrupted row never contributes to cost.
-    internal int MatchedPrefix(int[] costs)
-    {
-        if (costs.Length == 0 || costs.Length != Statuses.Length) return -1;
-        int completed = 0, sent = 0;
-        while (completed < costs.Length && Statuses[completed] == "succeeded") sent += costs[completed++];
-        if (sent != Dispatched) return -1;
-        if (completed == costs.Length) return Reason == 0 && !Attempted ? completed : -1;
-        return Held == 0 && Reason is >= 1 and <= 7 && Statuses[completed] == "interrupted" &&
-            Statuses.Skip(completed + 1).All(s => s == "skipped") ? completed : -1;
-    }
+    internal int MatchedPrefix(int[] costs) =>
+        Yomori.Domain.Skydive.ControlPolicy.MatchedPrefix(costs, Statuses, Dispatched, Held, Reason, Attempted);
 }
 
 // No authority comes from a model message. One anonymous owner token per authenticated connection.
@@ -50,13 +40,38 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
     internal bool Current => !_stop.IsCancellationRequested && server.CaptureEpoch(generation) == epoch;
     private Task<McpReplyFrame> Send(McpCallFrame frame, int timeout, CancellationToken ct, AgentWriteProgress? progress = null, Func<bool>? stillAllowed = null) =>
         server.CallMcpAsync(generation, frame, timeout < 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(timeout), ct, () => Current && !ct.IsCancellationRequested && (stillAllowed?.Invoke() ?? true), progress);
+    internal const string McpEvidence = "mcp-receipt-v1";
+    internal bool Evidence { get; init; }
+    internal bool ReleaseRequested => _requested;
+    internal string? Rejection { get; private set; }
+    internal string OpenError { get; private set; } = "INPUT_CAPABILITY_UNAVAILABLE";
+    internal static string? McpRejection(McpReplyFrame reply, string id, int serial)
+    {
+        if (serial < 1 || !reply.Ok || reply.Error != "" || reply.Id != id || reply.DeliveryUncertain ||
+            reply.WindowBinding != null || reply.FrameSeq != 0 || reply.Width != 0 || reply.Height != 0 ||
+            reply.SourceWidth != 0 || reply.SourceHeight != 0 || reply.FrameTimingUs != null || reply.CapturedAtMs < 0) return null;
+        string prefix = FormattableString.Invariant($"mcp_zero_v1:{serial}:");
+        if (reply.Data?.StartsWith(prefix, StringComparison.Ordinal) != true) return null;
+        var reason = reply.Data[prefix.Length..];
+        return reason is "reference_expired" or "foreground" or "window_changed" or "target_validation" or "retired" or "busy" or
+            "INPUT_POLICY" or "INPUT_KEYS" or "INPUT_POSITION" or "INPUT_CURSOR" or "INPUT_RELEASE_REQUIRED" or "INPUT_DURATION" or
+            "INPUT_DUPLICATE_DOWN" or "INPUT_RELATIVE" or "INPUT_WHEEL" or "INPUT_SHAPE" or "INPUT_PATH" or "INPUT_MODE" or
+            "INPUT_SCHEMA_CHANGED" ? reason : null;
+    }
     internal async Task<bool> OpenAsync()
     {
-        var cap = await Send(new() { Op = "window_input_capabilities", Text = Capability }, 3, _stop.Token).ConfigureAwait(false);
-        if (!cap.Ok || cap.DeliveryUncertain || cap.Data != Capability || !Current) return false;
+        var probe = Evidence ? McpEvidence : Capability;
+        var cap = await Send(new() { Op = "window_input_capabilities", Text = probe }, 3, _stop.Token).ConfigureAwait(false);
+        if (!cap.Ok || cap.DeliveryUncertain || !Current) return false;
+        if (cap.Data != probe) { OpenError = "INPUT_UPDATE_AGENT"; return false; }
+        OpenError = "INPUT_OPEN_UNCONFIRMED";
         _requested = true;
         var reply = await Send(new() { Op = "input_open_v1", Key = _owner, Button = scope == "sky-monitor" ? (LocalConsole ? "sky-monitor-r5" : "sky-monitor-r4") : LocalConsole && scope == "sky" ? "sky-r3" : _supervised ? scope + "-r2" : scope, Text = reference }, 3, _stop.Token).ConfigureAwait(false);
-        if (!reply.Ok && !reply.DeliveryUncertain) _requested = false;
+        if (!reply.Ok && !reply.DeliveryUncertain)
+        {
+            _requested = false;
+            if (reply.Error == "INPUT_BUSY") OpenError = "INPUT_BUSY";
+        }
         if (!reply.Ok || reply.DeliveryUncertain || reply.Data != Capability || !Current) return false;
         _pulse = RenewAsync();
         return true;
@@ -89,7 +104,7 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
         if (!Current || _pulse == null) return (null, "INPUT_RETIRED");
         int serial = Interlocked.Increment(ref _serial);
         var call = new McpCallFrame { Op = "input_batch_v1", Id = Guid.NewGuid().ToString("N")[..12], Key = _owner,
-            Button = binding, Delta = serial, Text = commands, Width = width, Height = height, EndX = sourceWidth,
+            Button = Evidence ? McpEvidence : binding, Delta = serial, Text = commands, Width = width, Height = height, EndX = sourceWidth,
             EndY = sourceHeight, X = relative ? 1 : 0, Y = remaining, HoldMs = LocalConsole ? int.MaxValue : Math.Min(16000, remainingMs) };
         LastRequest = call.Id;
         long started = Environment.TickCount64;
@@ -97,6 +112,18 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
         if (LocalConsole) Volatile.Write(ref _activeBatch, new ActiveBatch(serial, voiceCurrent));
         try { reply = await Send(call, LocalConsole ? -1 : 20, _stop.Token, progress, voiceCurrent).ConfigureAwait(false); }
         finally { if (LocalConsole) Volatile.Write(ref _activeBatch, null); }
+        if (Evidence)
+        {
+            Rejection = null;
+            if (!Current || reply.DeliveryUncertain || reply.Id != call.Id || progress?.Flushed != true) return (null, "INPUT_UNKNOWN");
+            if (reply.Data?.StartsWith("mcp_zero_v1:", StringComparison.Ordinal) == true)
+            {
+                Rejection = McpRejection(reply, call.Id, serial);
+                return (null, Rejection switch { null => "INPUT_UNKNOWN", "busy" => "INPUT_BUSY", "retired" => "INPUT_RETIRED",
+                    string code when code.StartsWith("INPUT_", StringComparison.Ordinal) => code, _ => "INPUT_TARGET" });
+            }
+            if (!reply.Ok || !string.IsNullOrEmpty(reply.Error)) return (null, "INPUT_UNKNOWN");
+        }
         if (_supervised)
         {
             if (progress?.Started != true)
@@ -141,8 +168,8 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
         long ticks = root.GetProperty("ticks").GetInt64();
         if (root.GetProperty("serial").GetInt32() != serial || rows.Length != count || rows.Any(x => x is not ("succeeded" or "interrupted" or "failed" or "skipped")) ||
             sent < 0 || held < 0 || (!LocalConsole && (sent > count * 5 || held > 8)) || ticks <= 0) return (null, "INPUT_UNKNOWN");
-        int reason = _supervised ? root.GetProperty("reason").GetInt32() : 0;
-        bool attempted = _supervised && root.GetProperty("attempted").GetBoolean();
+        int reason = _supervised || Evidence ? root.GetProperty("reason").GetInt32() : 0;
+        bool attempted = (_supervised || Evidence) && root.GetProperty("attempted").GetBoolean();
         var first = root.GetProperty("first_us");
         long? firstUs = first.ValueKind == JsonValueKind.Number ? first.GetInt64() : null;
         long elapsed = root.GetProperty("elapsed_us").GetInt64();
@@ -153,6 +180,16 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
             first.ValueKind is not (JsonValueKind.Null or JsonValueKind.Number) || elapsed < 0 ||
             firstUs is < 0 || firstUs > elapsed || (sent > 0 || attempted) && firstUs == null ||
             reason == 5 && !attempted)) return (null, "INPUT_UNKNOWN");
+        if (Evidence)
+        {
+            int failed = Array.FindIndex(rows, x => x != "succeeded");
+            if (root.EnumerateObject().Count() != 9 || held != 0 || reason is < 0 or > 8 ||
+                first.ValueKind is not (JsonValueKind.Null or JsonValueKind.Number) || elapsed < 0 || firstUs is < 0 ||
+                firstUs > elapsed || attempted && firstUs == null || reason is 5 or 7 && !attempted ||
+                (failed < 0) != (reason == 0) || reason == 0 && attempted ||
+                failed >= 0 && (rows[failed] != "interrupted" || rows.Skip(failed + 1).Any(x => x != "skipped")))
+                return (null, "INPUT_UNKNOWN");
+        }
         bool handoff = scope == "sky-monitor" && root.GetProperty("handoff").GetBoolean();
         if (handoff && (held != 0 || attempted || reason != 0 || sent is < 1 or > 2 || rows is not ["succeeded"]))
             return (null, "INPUT_UNKNOWN");

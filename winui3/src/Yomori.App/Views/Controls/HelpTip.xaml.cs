@@ -1,9 +1,12 @@
 // -*- coding: utf-8 -*-
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Media;
+using Yomori.Services;
 
 namespace Yomori.Views.Controls;
 
@@ -27,6 +30,8 @@ public sealed partial class HelpTip : UserControl
 
     private readonly FlyoutBase _details;
     private ToolTip? _tip;
+    private DispatcherQueueTimer? _previewTimer;
+    private readonly List<(UIElement Element, long Token)> _visibilityWatch = new();
     private bool _mouseClick;
 
     public HelpTip()
@@ -36,6 +41,10 @@ public sealed partial class HelpTip : UserControl
         TriggerButton.AddHandler(PointerPressedEvent, new PointerEventHandler((_, e) =>
             _mouseClick = e.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse), true);
         TriggerButton.PreviewKeyDown += (_, _) => _mouseClick = false;
+        TriggerButton.AddHandler(PointerCanceledEvent, new PointerEventHandler((sender, e) =>
+        {
+            if (ShowOnHover) OnPointerExited(sender, e);
+        }), true);
         SyncText();
     }
 
@@ -45,11 +54,15 @@ public sealed partial class HelpTip : UserControl
         set
         {
             if (value == ShowOnHover) return;
+            _mouseClick = false;
             if (value)
             {
                 TriggerButton.Flyout = null;
-                _tip = new ToolTip { MaxWidth = 340 };
-                ToolTipService.SetToolTip(TriggerButton, _tip);
+                // WinUI 手动打开 ToolTip 也需要宿主。问号文字不参与命中，避免系统再计时。
+                ToolTipService.SetToolTip(TriggerButton, null);
+                PreviewOwner.IsHitTestVisible = false;
+                _tip = new ToolTip { MaxWidth = 340, PlacementTarget = TriggerButton };
+                ToolTipService.SetToolTip(PreviewOwner, _tip);
                 TriggerButton.Click += OnActivateHelp;
                 Unloaded += OnHelpUnloaded;
             }
@@ -58,6 +71,8 @@ public sealed partial class HelpTip : UserControl
                 ClosePreview();
                 TriggerButton.Click -= OnActivateHelp;
                 Unloaded -= OnHelpUnloaded;
+                ToolTipService.SetToolTip(PreviewOwner, null);
+                PreviewOwner.IsHitTestVisible = true;
                 _tip = null;
                 ToolTipService.SetToolTip(TriggerButton, "点击查看说明");
                 TriggerButton.Flyout = _details;
@@ -80,14 +95,54 @@ public sealed partial class HelpTip : UserControl
 
     private void OnHelpUnloaded(object sender, RoutedEventArgs e)
     {
+        _mouseClick = false;
         ClosePreview();
         _details.Hide();
     }
 
     private void ClosePreview()
     {
-        _mouseClick = false;
-        if (_tip is not null) _tip.IsOpen = false;
+        if (_previewTimer is { } timer)
+        {
+            _previewTimer = null;
+            timer.Tick -= OnPreviewTick;
+            timer.Stop();
+        }
+        foreach (var (element, token) in _visibilityWatch)
+            element.UnregisterPropertyChangedCallback(VisibilityProperty, token);
+        _visibilityWatch.Clear();
+        if (_tip is { IsOpen: true }) _tip.IsOpen = false;
+    }
+
+    private void OnPreviewVisibilityChanged(DependencyObject sender, DependencyProperty property)
+    {
+        if (sender is UIElement { Visibility: Visibility.Collapsed }) ClosePreview();
+    }
+
+    private void OnPreviewTick(DispatcherQueueTimer timer, object args)
+    {
+        if (!ReferenceEquals(timer, _previewTimer)) return;
+        _previewTimer = null;
+        timer.Tick -= OnPreviewTick;
+        if (_tip is not { } tip || _details.IsOpen || !TriggerButton.IsLoaded ||
+            !TriggerButton.IsPointerOver || TriggerButton.XamlRoot is not { } root ||
+            _visibilityWatch.Any(w => w.Element.Visibility != Visibility.Visible) ||
+            (string.IsNullOrWhiteSpace(Title) && string.IsNullOrWhiteSpace(Body)))
+        {
+            ClosePreview();
+            return;
+        }
+
+        try
+        {
+            tip.XamlRoot ??= root;
+            tip.IsOpen = true;
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("help-tip.open-preview", error, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            ClosePreview();
+        }
     }
 
     public string Title
@@ -130,6 +185,7 @@ public sealed partial class HelpTip : UserControl
                 MaxWidth = 308,
             };
             AutomationProperties.SetHelpText(TriggerButton, Body ?? string.Empty);
+            if (!hasTitle && string.IsNullOrWhiteSpace(Body)) ClosePreview();
         }
         if (TriggerButton is not null && hasTitle)
         {
@@ -140,6 +196,23 @@ public sealed partial class HelpTip : UserControl
     private void OnPointerEntered(object sender, PointerRoutedEventArgs e)
     {
         TriggerButton.Opacity = 1.0;
+        if (_tip is null || e.Pointer.PointerDeviceType != Microsoft.UI.Input.PointerDeviceType.Mouse ||
+            _details.IsOpen || _previewTimer is not null || _tip.IsOpen) return;
+
+        // 设置分类只折叠父面板，不一定触发 Unloaded。仅在等待或显示时监听祖先。
+        for (DependencyObject? node = TriggerButton; node is not null; node = VisualTreeHelper.GetParent(node))
+        {
+            if (node is UIElement element)
+            {
+                var token = element.RegisterPropertyChangedCallback(VisibilityProperty, OnPreviewVisibilityChanged);
+                _visibilityWatch.Add((element, token));
+            }
+        }
+        _previewTimer = DispatcherQueue.CreateTimer();
+        _previewTimer.Interval = TimeSpan.FromMilliseconds(250);
+        _previewTimer.IsRepeating = false;
+        _previewTimer.Tick += OnPreviewTick;
+        _previewTimer.Start();
     }
 
     private void OnPointerExited(object sender, PointerRoutedEventArgs e)

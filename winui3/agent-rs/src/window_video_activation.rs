@@ -153,9 +153,9 @@ impl WindowFrames {
                 state.retire_for_foreground()?;
                 state.epoch()
             };
-            // Drop all old control evidence outside the input lock, including
-            // cached exports. Preserve only the hook watching the video HWNDs.
-            self.selection.clear_references();
+            // Retire capture evidence immediately. The serial worker will keep
+            // only verified selectors for the explicitly activated lifetime.
+            if call.key.is_empty() { self.selection.clear_references(); }
             *self = Self {
                 selection: std::mem::take(&mut self.selection),
                 epoch: next,
@@ -187,11 +187,13 @@ impl WindowFrames {
             let mask = sources.retain_matching(&keys, &target, video_epoch, target.window.hwnd)?;
             target.verify_mode(false)?;
             check(&input.lock().unwrap(), next)?;
+            if !call.key.is_empty() { self.selection.retain_activation(&call.key, &target)?; }
             Ok(format!("{status}:{mask}"))
         };
         let result = run();
         if result.is_err() {
             sources.revoke_all();
+            self.selection.clear_references();
         }
         result
     }

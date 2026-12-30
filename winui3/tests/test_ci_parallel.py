@@ -100,6 +100,32 @@ class ParallelTests(unittest.TestCase):
         self.assertLess(after.index('conditional_queue_wire_smoke.py'), after.index('id: pack'))
         self.assertIn('yomori-stall-evidence.json\') --stall', after)
 
+    def test_skydive_payloads_and_probe_match_the_build(self):
+        build = (ROOT / '.github/workflows/build.yml').read_text(encoding='utf-8')
+        before, after = build.split('python winui3/tools/ci_parallel.py')
+        project = (ROOT / 'winui3/src/Yomori.App/Yomori.App.csproj').read_text(encoding='utf-8-sig')
+        probe = (ROOT / 'winui3/agent-rs/src/sky_probe.rs').read_text(encoding='utf-8')
+        self.assertIn('option_env!("YOMORI_SKY_TARGET_SHA256")', probe)
+        self.assertIn('YOMORI_SKY_TARGET_SHA256=$sha', before)
+        self.assertIn('verify_skydive_payloads.ps1', before)
+        self.assertIn("$target = 'x86_64-pc-windows-msvc'", before)
+        self.assertEqual(before.count('--target $target --manifest-path $manifest'), 2)
+        self.assertIn('PortableExecutable.Machine]::Amd64', before)
+        self.assertIn('$env:YOMORI_SKY_PEER_PATH', after)
+        for test in ('sky_frame_requires_current_epoch_and_exact_observation', 'paired_probe_hash_and_pipe'):
+            self.assertIn(f'fn {test}()', probe)
+            self.assertIn(f'sky_probe::{test} ' + r'\.\.\. ok$', after)
+        self.assertIn('2 passed; 0 failed; 0 ignored;', after)
+        for kind in ('NATIVE', 'PEER'):
+            var = 'YOMORI_SKY_' + kind + '_SHA256'
+            self.assertIn(var + '=', before)
+            self.assertIn(f'$({var})', project)
+            self.assertLess(after.index('$env:' + var), after.index('name: app-package'))
+        gate = after.index("(Get-FileHash -LiteralPath 'sky-target/WindowInputProbe.exe' -Algorithm SHA256).Hash -ne $env:YOMORI_SKY_TARGET_SHA256")
+        self.assertLess(gate, after.index('name: app-package'))
+        self.assertLess(gate, after.index('name: window-input-probe'))
+        self.assertIn('path: sky-target/WindowInputProbe.exe', after)
+
     def test_workflow_barrier_precedes_all_distributables(self):
         workflow = (ROOT / '.github/workflows/build.yml').read_text(encoding='utf-8')
         build = workflow.split('\n  package:\n', 1)[1]

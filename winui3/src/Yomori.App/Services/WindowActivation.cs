@@ -98,6 +98,19 @@ public sealed partial class AgentSessionServer
                     var output = await CallMcpAsync(s, command, TimeSpan.FromSeconds(3), lifetime, Valid).ConfigureAwait(false);
                     return Valid() ? output : Reject("WINDOW_CANCELLED");
                 }
+                // A verified no-op is not an input stop. Never infer foreground from a cached list.
+                if (command is { Op: "window_v2_action", Button: "foreground", Key.Length: > 0 } &&
+                    Version.TryParse(s.Version, out var agent) && agent >= new Version(3, 2, 28))
+                {
+                    var check = await CallMcpAsync(s, new McpCallFrame { Op = "window_v2_action", Key = command.Key,
+                        Button = "verify_foreground_v1", ProcessExe = exe }, TimeSpan.FromSeconds(3), lifetime, Valid).ConfigureAwait(false);
+                    if (!Valid() || check.DeliveryUncertain) return Reject("WINDOW_ACTIVATION_UNCERTAIN");
+                    if (!check.Ok) return check;
+                    if (check.Data == "current") return new McpReplyFrame { Ok = true, Data = JsonSerializer.Serialize(new {
+                        status = "foreground", foreground = true, restored = false, dispatched = false,
+                        released = false, requiresObservation = true }) };
+                    if (check.Data != "switch") return Reject("WINDOW_ACTIVATION_UNAVAILABLE");
+                }
                 int next = unchecked(epoch + 1);
                 bool advanced;
                 lock (_gate) advanced = Interlocked.CompareExchange(ref s.WindowInputStopEpoch, next, epoch) == epoch;

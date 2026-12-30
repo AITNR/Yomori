@@ -22,7 +22,7 @@ namespace Yomori.Views;
 
 public sealed partial class StatsPage : Page
 {
-    public MainViewModel VM => App.ViewModel;
+    internal IStatsPage VM => App.Stats;
 
     private RuntimeStatsTrend _trend = new(Array.Empty<RuntimeStatsRun>());
     private DateTime _selectedDate = DateTime.Today;
@@ -127,7 +127,7 @@ public sealed partial class StatsPage : Page
 
         var selected = SourcePicker.SelectedItem as string;
         var sources = VM.StatsRuns.Select(run => run.Source)
-            .Concat(StatsSourcePlanner.Plan(VM.Config.Rdp, null).Select(source => source.Label))
+            .Concat(VM.CaptureStatsPageSourceLabels())
             .Append(StatsSourcePlanner.LocalLabel)
             .Distinct(StringComparer.Ordinal)
             .OrderBy(source => source, StringComparer.CurrentCulture).Prepend(AllSources).ToArray();
