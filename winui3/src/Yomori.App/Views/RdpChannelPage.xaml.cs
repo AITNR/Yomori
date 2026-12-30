@@ -128,14 +128,12 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
     /// <summary>本页是否还挂在可视树里（弹出窗口关闭回调据此决定要不要立即刷界面）。</summary>
     private bool _pageAlive;
+    private int _pageGeneration;
 
     // ---------------- 拖动冻结（单通道版） ----------------
 
-    /// <summary>清晰缓存帧（拖动过渡的第一帧）。</summary>
-    private ImageSource? _sharpSource;
-
-    /// <summary>模糊缓存帧（过渡后显示的就是它）。</summary>
-    private ImageSource? _blurredSource;
+    /// <summary>当前铺在页面上的静态帧及其真实连接身份。</summary>
+    private SurfaceFreezeCache.Frame? _displayedFreeze;
 
     /// <summary>缓存刷新定时器（750ms）。</summary>
     private DispatcherQueueTimer? _freezeCacheTimer;
@@ -237,8 +235,9 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
             StopMstscaxBoundsTimer();
 
         // 离开前把「离开前那一帧」留在原位：新页面盖上来之前能看到一眼，而不是瞬间变黑
-        if (VM.IsMstscaxMode && VM.SurfaceFreezeCache.TryGetValue(_channelId, out var leaving))
+        if (VM.IsMstscaxMode && VM.TryReadSurfaceFreeze(_channelId, out var leaving))
         {
+            _displayedFreeze = leaving;
             MstscaxSharpFrame.Source = leaving.Sharp;
             MstscaxSharpFrame.Opacity = 1;
             MstscaxSharpFrame.Visibility = Visibility.Visible;
@@ -269,13 +268,13 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         // 画面诊断日志（D3D 初始化成功/失败、渲染路径、Present 失败）接进运行日志。
         // 不接的话通道页——也就是用户真正看画面的地方——这些关键信息全被丢掉，
         // 出撕裂时根本分不清走的是 D3D 还是软渲染回退。
-        Cell0.View.DiagnosticLog = App.ViewModel.AppendLog;
+        Cell0.View.DiagnosticLog = App.RemoteChannel.AppendLog;
 
         // 画面上的 F11 也走同一条全屏路径（浮层按钮只是显式入口）
-        _fullScreen = new RdpFullScreenCoordinator(Cell0.View, App.ViewModel.AppendLog, OnFullScreenStateChanged);
+        _fullScreen = new RdpFullScreenCoordinator(Cell0.View, App.RemoteChannel.AppendLog, OnFullScreenStateChanged);
 
         // mstscax 全屏走主窗口 presenter（画面宿主离不开主窗口），与上面那条独立窗口路径互不干扰
-        _mstscaxFullScreen = new MstscaxFullScreenCoordinator(App.ViewModel.AppendLog, OnMstscaxFullScreenChanged);
+        _mstscaxFullScreen = new MstscaxFullScreenCoordinator(App.RemoteChannel.AppendLog, OnMstscaxFullScreenChanged);
 
         // 本页只有一格，全屏按钮常开
         Cell0.ShowFullScreenButton = true;
@@ -340,8 +339,13 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
             return;
         }
 
-        if (!VM.SurfaceFreezeCache.TryGetValue(_channelId, out var frames) || frames.Blurred is null)
+        if (!VM.TryReadSurfaceFreeze(_channelId, out var frames))
         {
+            _dialogBlurFade?.Stop();
+            _dialogBlurSource = null;
+            MstscaxDialogBlur.Visibility = Visibility.Collapsed;
+            MstscaxDialogBlur.Opacity = 0;
+            MstscaxDialogBlur.Source = null;
             return;
         }
 
@@ -373,15 +377,12 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
     private void RaiseAllChanged() =>
         PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(null));
 
-    private MainViewModel VM => App.ViewModel;
+    private IRdpChannelPage VM => App.RemoteChannel;
 
     // ---------------- 绑定属性（1Hz 由 Bindings.Update() 推送） ----------------
 
     /// <summary>本页对应的通道配置（<c>_sessions</c> 里没有时回退到配置）。</summary>
-    private RdpChannel? Channel =>
-        _session?.Channel
-        ?? VM.Config.Rdp.Channels.FirstOrDefault(c =>
-            string.Equals(c.Id, _channelId, StringComparison.OrdinalIgnoreCase));
+    private RdpChannelPageSnapshot? Channel => VM.CaptureRdpChannelPage(_session, _channelId);
 
     public string ChannelName =>
         _session?.DisplayName
@@ -401,7 +402,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
             var host = string.IsNullOrWhiteSpace(channel.Host) ? "本机" : channel.Host;
             var user = string.IsNullOrWhiteSpace(channel.User) ? "（未配账户）" : channel.User;
-            var bridgeDir = RdpChannelPaths.Resolve(channel.BridgePath, channel.User);
+            var bridgeDir = channel.BridgeDirectory;
             return $"{host}  /  {user}      桥目录：{bridgeDir}";
         }
     }
@@ -423,8 +424,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         base.OnNavigatedTo(e);
 
         _channelId = e.Parameter as string ?? string.Empty;
-        _session = VM.Sessions.FirstOrDefault(s =>
-            s.IsRemote && string.Equals(s.ChannelId, _channelId, StringComparison.OrdinalIgnoreCase));
+        _session = VM.FindRemoteSession(_channelId);
 
         // 通道存在就以其 id 为准（大小写 / 空白归一）
         if (_session is not null)
@@ -432,6 +432,8 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
             _channelId = _session.ChannelId;
         }
 
+        HideFreezeTransition();
+        var pageGeneration = Interlocked.Increment(ref _pageGeneration);
         _pageAlive = true;
         // 与 OnNavigatedFrom 成对订阅，避免建连后等 1Hz 才挂画面导致首帧被误暂停丢弃。
         VM.SurfaceRefreshRequested -= OnSurfaceRefreshRequested;
@@ -445,10 +447,10 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
             StartMstscaxBoundsTimer();
             MstscaxAnchor.SizeChanged -= OnMstscaxAnchorSizeChanged;
             MstscaxAnchor.SizeChanged += OnMstscaxAnchorSizeChanged;
-            StartFreezeCacheTimer();
+            StartFreezeCacheTimer(pageGeneration);
 
             // 回来时先用「离开前那一帧」顶上，再渐变到真实画面
-            BeginReturnTransition();
+            BeginReturnTransition(pageGeneration);
         }
         else if (VM.IsMstscaxCaptureMode)
         {
@@ -467,13 +469,12 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
             // 页面已经离开（或正在被销毁）时不要再碰可视树：
             // 定时器的 Tick 可能排在 OnNavigatedFrom 之后，那时再改 ToolTip / 文本
             // 就是在已脱离的页面上做 XAML 操作（2026-10-27 21:47 就是这样崩的）。
-            if (!_pageAlive || !IsLoaded)
+            if (!_pageAlive || pageGeneration != Volatile.Read(ref _pageGeneration) || !IsLoaded)
             {
                 return;
             }
 
-            _session = VM.Sessions.FirstOrDefault(s =>
-                s.IsRemote && string.Equals(s.ChannelId, _channelId, StringComparison.OrdinalIgnoreCase));
+            _session = VM.FindRemoteSession(_channelId);
             SyncExternalLogs();
             RefreshSurface();
             RaiseAllChanged();
@@ -484,6 +485,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
     protected override void OnNavigatedFrom(NavigationEventArgs e)
     {
         _pageAlive = false;
+        Interlocked.Increment(ref _pageGeneration);
         RelativeMouseController.Instance.Exit(null);
 
         // 主窗口不能带着全屏状态被导航走 —— 页面上已经没有退出全屏的入口了
@@ -528,11 +530,16 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
     /// </summary>
     private void RefreshSurface()
     {
+        if (_displayedFreeze is { } frame && !VM.IsCurrentSurfaceFreeze(_channelId, frame))
+        {
+            if (_hostsFrozen) UnfreezeHosts();
+            else HideFreezeTransition();
+        }
         // 两种 mstscax 共用连接与工具条，但呈现方式不同：
         //  · mstscax        → 原生子窗口，按锚点摆位置；
         //  · mstscax_capture→ WinUI 里的纹理视图（SwapChainPanel），宿主窗口隐身。
-        var showCapture = VM.IsMstscaxCaptureMode && PreviewChannel is not null;
-        var showNative = VM.IsMstscaxMode && PreviewChannel is not null;
+        var showCapture = VM.IsMstscaxCaptureMode && HasPreviewChannel;
+        var showNative = VM.IsMstscaxMode && HasPreviewChannel;
         var showMstscax = showCapture || showNative;
 
         MstscaxAnchor.Visibility = showNative ? Visibility.Visible : Visibility.Collapsed;
@@ -604,14 +611,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
     private DispatcherQueueTimer? _mstscaxBoundsTimer;
 
-    private RdpChannel? MstscChannel => VM.Config.Rdp.Channels.FirstOrDefault(c =>
-        string.Equals(c.Id, _channelId, StringComparison.OrdinalIgnoreCase));
-
-    private RdpChannel? PreviewChannel => MstscChannel ?? (_channelId == "__settings__"
-        ? new RdpChannel { Id = _channelId, Host = VM.RdpSettings.TargetHost, User = VM.RdpSettings.TargetUser }
-        : _session is { Channel: { } sessionChannel }
-            ? new RdpChannel { Id = _channelId, Host = sessionChannel.Host, User = sessionChannel.User }
-            : null);
+    private bool HasPreviewChannel => VM.HasRdpPagePreview(_session, _channelId);
 
     private void StopMstscaxBoundsTimer()
     {
@@ -646,7 +646,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         }
 
         var surface = VM.GetMstscaxSurface(_channelId);
-        if (!_pageAlive || !IsLoaded || !VM.IsMstscaxMode || PreviewChannel is null ||
+        if (!_pageAlive || !IsLoaded || !VM.IsMstscaxMode || !HasPreviewChannel ||
             XamlRoot is not { } root || App.MainWindow is not { } window || surface is null)
         {
             if (!string.IsNullOrEmpty(_channelId))
@@ -889,13 +889,17 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
     // ---------------- 拖动冻结实现（单通道） ----------------
 
     /// <summary>750ms 刷新一次静态帧缓存（清晰 + 模糊两份）。</summary>
-    private void StartFreezeCacheTimer()
+    private void StartFreezeCacheTimer(int pageGeneration)
     {
         _freezeCacheTimer?.Stop();
         _freezeCacheTimer = DispatcherQueue.CreateTimer();
         _freezeCacheTimer.Interval = TimeSpan.FromMilliseconds(750);
         _freezeCacheTimer.IsRepeating = true;
-        _freezeCacheTimer.Tick += (_, _) => RefreshFreezeCache();
+        _freezeCacheTimer.Tick += (_, _) =>
+        {
+            if (_pageAlive && pageGeneration == Volatile.Read(ref _pageGeneration))
+                RefreshFreezeCache();
+        };
         _freezeCacheTimer.Start();
     }
 
@@ -924,15 +928,18 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
         try
         {
-            var surface = VM.GetMstscaxSurface(_channelId);
-            if (surface is null || surface.ControlHwnd == IntPtr.Zero)
+            var channelId = _channelId;
+            var pageGeneration = Volatile.Read(ref _pageGeneration);
+            var capture = VM.BeginSurfaceFreezeCapture(channelId);
+            if (capture is null)
             {
                 Interlocked.Exchange(ref _cacheBusy, 0);
                 return;
             }
 
-            // 只抓画面本身（控件窗口矩形）
-            if (!NativeMethods.GetWindowRect(surface.ControlHwnd, out var windowRect))
+            // 只抓本次连接的控件窗口；异步解码后再核对同一来源。
+            var controlHwnd = capture.Source.ControlHwnd;
+            if (!NativeMethods.GetWindowRect(controlHwnd, out var windowRect))
             {
                 Interlocked.Exchange(ref _cacheBusy, 0);
                 return;
@@ -949,7 +956,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
             var rect = new Rectangle(windowRect.Left, windowRect.Top, width, height);
 
             // ① UI 线程抓图（独立位图：复用缓冲会和后台读者打架）
-            var screen = CaptureScreenSnapshot(rect, surface.ControlHwnd);
+            var screen = CaptureScreenSnapshot(rect, controlHwnd);
             if (screen is null)
             {
                 Interlocked.Exchange(ref _cacheBusy, 0);
@@ -971,7 +978,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
                 {
                     FailureLog.Write("rdp-freeze.encode-cache-background", ex,
                         level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
-                    App.ViewModel.AppendLog($"[缓存] 后台编码异常 {ex.GetType().Name}: {ex.Message}");
+                    App.RemoteChannel.AppendLog($"[缓存] 后台编码异常 {ex.GetType().Name}: {ex.Message}");
                     pair = null;
                 }
                 finally
@@ -993,25 +1000,22 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
                         var blurred = await DecodeFreezeImageAsync(pair.Value.Blurred);
                         if (sharp is null || blurred is null)
                         {
-                            App.ViewModel.AppendLog($"[缓存] 解码失败 sharp={sharp is not null} blurred={blurred is not null}");
+                            App.RemoteChannel.AppendLog($"[缓存] 解码失败 sharp={sharp is not null} blurred={blurred is not null}");
                             return;
                         }
 
-                        if (!_pageAlive || _hostsFrozen)
-                        {
+                        if (!_pageAlive || _hostsFrozen || pageGeneration != Volatile.Read(ref _pageGeneration) ||
+                            !string.Equals(_channelId, channelId, StringComparison.OrdinalIgnoreCase) ||
+                            !VM.IsMstscaxMode || MstscaxVisibilityGate.IsSuspended)
                             return;
-                        }
 
-                        _sharpSource = sharp;
-                        _blurredSource = blurred;
-                        // 存到 VM：页面重建后还能做「回来时模糊 → 清晰」的渐变
-                        VM.SurfaceFreezeCache[_channelId] = (sharp, blurred);
+                        VM.TryPublishSurfaceFreeze(capture, sharp, blurred);
                     }
                     catch (Exception ex)
                     {
                         FailureLog.Write("rdp-freeze.apply-cache", ex,
                             level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
-                        App.ViewModel.AppendLog($"[缓存] UI 段异常 {ex.GetType().Name}: {ex.Message}");
+                        App.RemoteChannel.AppendLog($"[缓存] UI 段异常 {ex.GetType().Name}: {ex.Message}");
                     }
                     finally
                     {
@@ -1028,7 +1032,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         catch (Exception ex)
         {
             FailureLog.Write("rdp-freeze.refresh-cache", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
-            App.ViewModel.AppendLog($"[缓存] 刷新异常 {ex.GetType().Name}: {ex.Message}");
+            App.RemoteChannel.AppendLog($"[缓存] 刷新异常 {ex.GetType().Name}: {ex.Message}");
             Interlocked.Exchange(ref _cacheBusy, 0);
         }
     }
@@ -1089,14 +1093,12 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
     /// <summary>进冻结：立刻藏宿主 + 显示缓存（清晰 → 淡入模糊）。全是同步操作，零延迟。</summary>
     private void FreezeWithCache()
     {
-        if (_sharpSource is null || _blurredSource is null)
-        {
-            return;
-        }
+        if (!VM.TryReadSurfaceFreeze(_channelId, out var frame)) return;
 
         _hostsFrozen = true;
+        _displayedFreeze = frame;
 
-        ShowFreezeTransition(_sharpSource, _blurredSource);
+        ShowFreezeTransition(frame.Sharp, frame.Blurred);
 
         // ⚠️ 必须走 VM 的 SetMstscaxBounds(visible:false)，不能自己调 ShowWindow：
         // MstscaxSurface 内部用 _hostHidden 记录「我隐藏过」，解冻时靠它决定要不要 ShowWindow。
@@ -1107,7 +1109,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
             0, 0, 0, 0,
             visible: false);
 
-        App.ViewModel.AppendLog("[冻结] 进入冻结，宿主已隐藏（走状态机）");
+        App.RemoteChannel.AppendLog("[冻结] 进入冻结，宿主已隐藏（走状态机）");
 
         StartFreezeKeyWatcher();
     }
@@ -1116,16 +1118,14 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
     /// 回到页面时的过渡：先铺「模糊 + 清晰」两层缓存，再让模糊层淡出（800ms），
     /// 露出清晰缓存；完成后把画面交给真实宿主（两者内容一致，看不出切换）。
     /// </summary>
-    private void BeginReturnTransition()
+    private void BeginReturnTransition(int pageGeneration)
     {
-        if (!VM.SurfaceFreezeCache.TryGetValue(_channelId, out var cache))
+        if (!VM.TryReadSurfaceFreeze(_channelId, out var cache))
         {
             return;
         }
 
-        _sharpSource = cache.Sharp;
-        _blurredSource = cache.Blurred;
-
+        _displayedFreeze = cache;
         MstscaxSharpFrame.Source = cache.Sharp;
         MstscaxSharpFrame.Opacity = 1;
         MstscaxSharpFrame.Visibility = Visibility.Visible;
@@ -1155,7 +1155,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         board.Children.Add(fade);
         board.Completed += (_, _) =>
         {
-            if (!_pageAlive)
+            if (!_pageAlive || pageGeneration != Volatile.Read(ref _pageGeneration) || !ReferenceEquals(_freezeTransition, board))
             {
                 return;
             }
@@ -1179,7 +1179,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
         // 先置位：下面任何一步抛异常都不会让状态卡在「冻结中」
         _hostsFrozen = false;
-        App.ViewModel.AppendLog("[冻结] 解冻开始");
+        App.RemoteChannel.AppendLog("[冻结] 解冻开始");
 
         // 撤静态帧与恢复宿主**分开兜**：动画 Stop() 在页面卸载 / 动画已完成时可能抛，
         // 一次异常就会跳过后面的 SyncMstscaxBounds —— 表现就是画面永久黑着不回来。
@@ -1190,7 +1190,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         catch (Exception ex)
         {
             FailureLog.Write("rdp-freeze.clear-still", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
-            App.ViewModel.AppendLog($"[冻结] 撤静态帧异常：{ex.GetType().Name}: {ex.Message}");
+            App.RemoteChannel.AppendLog($"[冻结] 撤静态帧异常：{ex.GetType().Name}: {ex.Message}");
         }
 
         try
@@ -1198,12 +1198,12 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
             // 宿主是在隐藏状态下被挪过的，位置缓存不可信
             VM.GetMstscaxSurface(_channelId)?.InvalidateBoundsCache();
             SyncMstscaxBounds();
-            App.ViewModel.AppendLog($"[冻结] 解冻完成，宿主 0x{VM.GetMstscaxSurface(_channelId)?.HostHwnd.ToInt64():X}");
+            App.RemoteChannel.AppendLog($"[冻结] 解冻完成，宿主 0x{VM.GetMstscaxSurface(_channelId)?.HostHwnd.ToInt64():X}");
         }
         catch (Exception ex)
         {
             FailureLog.Write("rdp-freeze.resume-host", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
-            App.ViewModel.AppendLog($"[冻结] 恢复宿主异常：{ex.GetType().Name}: {ex.Message}");
+            App.RemoteChannel.AppendLog($"[冻结] 恢复宿主异常：{ex.GetType().Name}: {ex.Message}");
         }
     }
 
@@ -1221,6 +1221,12 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
     private void OnFreezeKeyTick(DispatcherQueueTimer sender, object args)
     {
+        if (!_pageAlive || !ReferenceEquals(sender, _freezeKeyWatcher))
+        {
+            sender.Stop();
+            return;
+        }
+
         var stillDown = (GetAsyncKeyState(VkLeftButton) & 0x8000) != 0;
         if (stillDown && Environment.TickCount64 - _freezeWatchStart < 8000)
         {
@@ -1263,10 +1269,16 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         Storyboard.SetTarget(fade, MstscaxFreezeFrame);
         Storyboard.SetTargetProperty(fade, "Opacity");
 
+        var pageGeneration = Volatile.Read(ref _pageGeneration);
         var board = new Storyboard();
         board.Children.Add(fade);
         board.Completed += (_, _) =>
         {
+            if (!_pageAlive || pageGeneration != Volatile.Read(ref _pageGeneration) || !ReferenceEquals(_freezeTransition, board))
+            {
+                return;
+            }
+
             MstscaxSharpFrame.Visibility = Visibility.Collapsed;
             MstscaxSharpFrame.Source = null;
         };
@@ -1277,6 +1289,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
     private void HideFreezeTransition()
     {
+        _displayedFreeze = null;
         _freezeTransition?.Stop();
         _freezeTransition = null;
 
@@ -1496,11 +1509,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
     private void OnOpenBridgeClicked(object sender, RoutedEventArgs e)
     {
-        var dir = RdpChannelPaths.Resolve(Channel?.BridgePath, Channel?.User);
-
-        var bridge = RdpBridge.For(dir);
-        bridge.EnsureDirectory();
-        bridge.OpenBridgeFolder();
+        VM.OpenRdpPageBridge(_session, _channelId);
     }
 
     private void OnCellConnect(object? sender, string channelId)
@@ -1528,33 +1537,77 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
             return;
         }
 
-        if (VM.IsSurfacePoppedOut(channelId))
+        var windowTarget = SurfaceIdentity.NewWindowTarget();
+        if (!SurfaceWindowLease.Shared.TryAcquire(channelId, client.ConnectionInstance, windowTarget,
+                out var leaseOwner))
         {
             VM.AppendLog($"[通道：{VM.ChannelDisplayName(channelId)}] 这路画面已经在独立窗口里了。");
             return;
         }
 
-        // 顺序要紧：先把本格让出来（解挂），再让新窗口接管同一个 client，
-        // 否则两个渲染器会同时挂在一条会话上互相打架。
-        VM.MarkSurfacePoppedOut(channelId, true);
-        RefreshSurface();
-
-        var window = new RdpChannelWindow(client, channelId);
-
-        window.Closed += (_, _) =>
+        var pageGeneration = Volatile.Read(ref _pageGeneration);
+        RdpChannelWindow? window = null;
+        try
         {
-            // 同样先解挂、再归还，页面才会重新接管
-            window.DetachView();
+            // 顺序要紧：先把本格让出来（解挂），再让新窗口接管同一个 client，
+            // 否则两个渲染器会同时挂在一条会话上互相打架。
+            VM.MarkSurfacePoppedOut(channelId, true);
+            RefreshSurface();
+
+            var createdWindow = new RdpChannelWindow(client, channelId, windowTarget);
+            window = createdWindow;
+            createdWindow.Closed += (_, _) => OnPopOutWindowClosed(
+                channelId, client.ConnectionInstance, windowTarget, leaseOwner, createdWindow, pageGeneration);
+            createdWindow.Activate();
+            VM.AppendLog($"[通道：{VM.ChannelDisplayName(channelId)}] 画面已弹出到独立窗口。");
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("surface-popout.open", error, channelId);
+            try { window?.Close(); }
+            catch (Exception closeError)
+            {
+                FailureLog.Write("surface-popout.close-failed-open", closeError, channelId);
+            }
+            FinishPopOutWindowClosed(channelId, client.ConnectionInstance, windowTarget, leaseOwner,
+                window, pageGeneration);
+        }
+    }
+
+    private void OnPopOutWindowClosed(string channelId, long connectionInstance, string windowTarget,
+        object leaseOwner, RdpChannelWindow window, int pageGeneration)
+    {
+        FinishPopOutWindowClosed(channelId, connectionInstance, windowTarget, leaseOwner, window, pageGeneration);
+    }
+
+    private void FinishPopOutWindowClosed(string channelId, long connectionInstance, string windowTarget,
+        object leaseOwner, RdpChannelWindow? window, int pageGeneration)
+    {
+        if (window is not null)
+        {
+            try { window.DetachView(); }
+            catch (Exception error)
+            {
+                FailureLog.Write("surface-popout.detach-view", error, channelId);
+            }
+        }
+
+        var releasedTarget = window?.WindowTarget ?? windowTarget;
+        SurfaceWindowLease.Shared.Release(
+            channelId, connectionInstance, releasedTarget, leaseOwner, out var connectionStillOwned);
+
+        var currentClient = VM.GetSurfaceClient(channelId);
+        if (currentClient?.ConnectionInstance == connectionInstance && !connectionStillOwned)
             VM.MarkSurfacePoppedOut(channelId, false);
 
-            if (_pageAlive)
+        if (_pageAlive && pageGeneration == Volatile.Read(ref _pageGeneration))
+        {
+            try { RefreshSurface(); }
+            catch (Exception error)
             {
-                RefreshSurface();
+                FailureLog.Write("surface-popout.refresh-after-close", error, channelId);
             }
-        };
-
-        window.Activate();
-        VM.AppendLog($"[通道：{VM.ChannelDisplayName(channelId)}] 画面已弹出到独立窗口。");
+        }
     }
 
     /// <summary>
@@ -1594,7 +1647,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
     /// <summary>展开态的目标宽度：用户拖过的值优先，否则按页面宽度取约 1/3。</summary>
     private double ExpandedEventsTargetWidth()
     {
-        var saved = VM.Config.Window.ChannelEventsWidth;
+        var saved = VM.RdpChannelEventsWidth;
         return saved > 0 ? saved : ActualWidth * 0.34;
     }
 
@@ -1788,13 +1841,8 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
         // 松手才落盘：拖动过程中每一帧都写 config.json 是不可接受的（每帧一次磁盘 IO）
         var width = (int)Math.Round(EventsColumn.Width.Value);
-        if (VM.Config.Window.ChannelEventsWidth == width)
-        {
-            return;
-        }
-
-        VM.Config.Window.ChannelEventsWidth = width;
-        VM.SaveConfig();
+        if (!VM.TrySaveRdpChannelEventsWidth(width))
+            SetEventsColumnWidth(ExpandedEventsTargetWidth());
     }
 
     private void OnClearExternalLogsClicked(object sender, RoutedEventArgs e)

@@ -136,6 +136,8 @@ internal static class SkydiveLive
             bool metrics = drive?.Bound != null;
             long firstAcceptance = -1, firstCommand = -1, firstTelemetry = -1;
             var flow = new SkyFlow();
+            using var stages = drive == null ? null : new SkyStageTimings(drive.StopTrace.Id);
+            if (drive?.Bound is { } timedExecutor) timedExecutor.Timings = stages;
             var textStart = new SkyTextStart();
             bool VideoReadyForText() => textStart.Ready(flow, Environment.TickCount64, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             int receivedGroups = 0, deliveredGroups = 0, rejectedGroups = 0;
@@ -297,6 +299,15 @@ internal static class SkydiveLive
                     return;
                 }
                 var capture = drive.Capture;
+                var accounts = new SkyAccountBatch(async cancellation =>
+                {
+                    check();
+                    long began = SkyStageTimings.Start();
+                    try { await requireAccount(cancellation); }
+                    finally { stages!.End("account-rpc", began); }
+                }, token);
+                bool canPoll = Version.TryParse(capture.Window.Target.Server.AgentVersion, out var agentVersion) &&
+                    agentVersion >= new Version(3, 2, 27);
                 status("会话已创建，正在核验首帧…");
                 var round = new SkyConsoleRound(() => Environment.TickCount64);
                 var commands = new SkydiveCommands { Continuous = console };
@@ -459,11 +470,17 @@ internal static class SkydiveLive
                 int forceAttempts = 0, forceFailures = 0;
                 async Task Commit(char kind, byte[] payload, char expected, long requestVersion = 0)
                 {
-                    await requireAccount(token);
+                    long began = SkyStageTimings.Start();
+                    await accounts.CheckAsync();
+                    stages!.End(kind == 'V' ? "video-account" : "result-account", began);
                     check();
                     token.ThrowIfCancellationRequested();
+                    began = SkyStageTimings.Start();
                     await Send(kind, payload);
+                    stages.End(kind == 'V' ? "video-write" : "result-write", began);
+                    began = SkyStageTimings.Start();
                     char ack = await (kind == 'V' ? videoReceipts : receipts).Reader.ReadAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(3), token);
+                    stages.End(kind == 'V' ? "rtc-local-ack" : "result-ack", began);
                     if (kind == 'V' && ack is 'f' or 'F' or 'J') keyframes.Observed(ack, requestVersion, Environment.TickCount64);
                     else if (ack != expected) throw SkydiveCommands.Invalid();
                     check();
@@ -523,11 +540,15 @@ internal static class SkydiveLive
                             encoded = stamp;
                         }
                         var stage = count == 0 ? CodexIssue.FirstVideo : CodexIssue.VideoIdle;
+                        long gateStart = SkyStageTimings.Start();
                         using var sample = drive.Bound == null ? null : await drive.Bound.ReadAsync(token);
+                        stages!.End("read-gate", gateStart);
                         token.ThrowIfCancellationRequested();
                         check();
                         long started = Environment.TickCount64;
-                        bool safe = drive.Bound?.CanSample == true;
+                        var blockedBy = drive.Bound?.SampleBlock;
+                        bool safe = drive.Bound != null && blockedBy == null;
+                        if (blockedBy != null) stages.Blocked(blockedBy);
                         if (!safe) reopen = false;
                         bool adaptive = safe && !reopen;
                         bool active = drive.Bound != null && (drive.Control.Sending ||
@@ -537,7 +558,15 @@ internal static class SkydiveLive
                         bool urgent = adaptive && (active || drive.Bound!.NeedsRefresh || keyframes.Pending || sample!.Urgent || count < 2 || drive.Control.WantFastFrame());
                         var pendingRead = drive.Bound?.InFlight;
                         int serial = pendingRead?.Serial ?? 0;
-                        var received = await Task.Run(() => capture.ReadVideoAsync(slot, EncodeTexture, reopen, stage, token, adaptive, urgent, serial), token);
+                        bool shortPoll = canPoll && adaptive && active && urgent && serial == 0 && count >= 2 &&
+                            sample?.Urgent == false && !drive.Bound!.NeedsRefresh && frames.IdleCount == 0 && frames.Age(started) < 850;
+                        var received = await Task.Run(() => capture.ReadVideoAsync(slot, EncodeTexture, reopen, stage, token,
+                            adaptive, urgent, serial, shortPoll, stages), token);
+                        if (shortPoll && received == -1)
+                        {
+                            check(); token.ThrowIfCancellationRequested();
+                            return; // release the turn; no publication, deadline extension or evidence
+                        }
                         if (received == 0)
                         {
                             if (pendingRead == null || !await pendingRead.VerifiedAsync(serial, token) || drive.Bound?.CanSample != true)
@@ -616,6 +645,8 @@ internal static class SkydiveLive
                         lastVideo = Environment.TickCount64;
                         textStart.Published(lastVideo, stamp);
                         if (firstVideoAt == long.MaxValue) firstVideoAt = lastVideo;
+                        if (count != 0) stages.Add(active ? "active-gap" : "standby-gap", frames.Age(lastVideo) * 1000);
+                        else stages.Add("warmup", (lastVideo - segmentStart) * 1000);
                         frames.Published(lastVideo, capture.Sampled);
                         if (firstCapture == 0) firstCapture = stamp;
                         if (lastCapture != 0) maxInterval = Math.Max(maxInterval, (int)Math.Min(int.MaxValue, stamp - lastCapture));
@@ -882,17 +913,25 @@ internal static class SkydiveLive
                                         }
                                         else
                                         {
-                                            await requireAccount(token);
+                                            stages!.Add("command-age", (Environment.TickCount64 - command.Received) * 1000);
+                                            var accountStart = SkyStageTimings.Start();
+                                            await accounts.CheckAsync();
+                                            stages.End("input-account", accountStart);
                                             check();
                                             bool allowText = console ? round.HasText : externalText;
                                             var voiceGate = drive.Control.Voice;
                                             long voiceEpoch = console ? micEpoch : voiceGate.ActiveEpoch;
                                             if (!allowText && !voiceGate.Authorized(voiceEpoch, command.Received)) throw new SkyRefusal(SkyDeny.Voice);
                                             if (console && !allowText) voiceGate.AcceptCommand(voiceEpoch, command.Received);
-                                            int span = await executor.DispatchAsync(batch,
-                                                at => Authorized(at) && (allowText || voiceGate.Authorized(voiceEpoch, at)), token,
-                                                () => !InterruptedTurn() && !Replaced(batch) && (!console || !drive.Control.HasInstruction) &&
-                                                    (allowText || voiceGate.Authorized(voiceEpoch, command.Received)));
+                                            int span;
+                                            try
+                                            {
+                                                span = await executor.DispatchAsync(batch,
+                                                    at => Authorized(at) && (allowText || voiceGate.Authorized(voiceEpoch, at)), token,
+                                                    () => !InterruptedTurn() && !Replaced(batch) && (!console || !drive.Control.HasInstruction) &&
+                                                        (allowText || voiceGate.Authorized(voiceEpoch, command.Received)));
+                                            }
+                                            finally { stages.Batch(batch.Number, accountStart); }
                                             check();
                                             externalRefusals = 0;
                                             drive.Control.StepReleased?.Invoke(executor.Confirmed);

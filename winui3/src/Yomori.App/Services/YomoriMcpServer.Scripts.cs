@@ -109,7 +109,7 @@ public sealed partial class YomoriMcpServer
         var library = LaunchPresetStore.Library;
         var projects = library.Projects.Where(p => request.ProjectId is null || p.Id == request.ProjectId).ToArray();
         if (request.ProjectId is not null && projects.Length != 1) return ScriptError("not_found", "项目 ID 不存在或不唯一。");
-        var mirror = _vm.Config.PreferMirrorChyanForScripts;
+        var mirror = _scripts.Mirror;
         if (request.Action == "catalog") return Ok(new
         {
             revision = library.Rev,
@@ -121,10 +121,10 @@ public sealed partial class YomoriMcpServer
         });
 
         var read = request.Action == "installed";
-        if (!read && (_vm.ScriptEditBlocker ?? (ScriptTransferGate.Busy ? "transfer_active" : null)) is { } busy)
+        if (!read && (_scripts.Blocker ?? (ScriptTransferGate.Busy ? "transfer_active" : null)) is { } busy)
             return ScriptFailure(diagnosticId, "busy", busy, "edit", "脚本操作暂不可用");
 
-        var channels = _vm.Config.Rdp.Channels.Where(c => c is not null && c.Id.Length > 0).ToArray();
+        var channels = _edits.Channels.Where(c => c is not null && c.Id.Length > 0).ToArray();
         var channel = request.ChannelId is null ? null : channels.FirstOrDefault(c =>
             string.Equals(c.Id, request.ChannelId, StringComparison.OrdinalIgnoreCase)
             || string.Equals(c.Name, request.ChannelId, StringComparison.OrdinalIgnoreCase)
@@ -132,12 +132,12 @@ public sealed partial class YomoriMcpServer
         if (request.ChannelId is not null && channel is null)
             return ScriptError("invalid_channel", $"找不到通道「{request.ChannelId}」。");
 
-        var refs = _vm.Tasks.Select((task, index) => (task, index))
+        var refs = _edits.Tasks.Select((task, index) => (task, index))
             .Where(r => r.task.IsScriptTask && (channel is null || string.Equals(r.task.ChannelId, channel.Id, StringComparison.OrdinalIgnoreCase)))
             .Select(r => new { r.task, id = ScriptSetup.LegacyTaskRef(r.index, r.task) }).ToArray();
-        var paths = _vm.Tasks.Where(t => t.IsScriptTask && t.ScriptProjectId is not null)
+        var paths = _edits.Tasks.Where(t => t.IsScriptTask && t.ScriptProjectId is not null)
             .ToLookup(t => t.ScriptProjectId!, t => t.ScriptPath);
-        var registrations = _vm.Config.LocalScriptEntries;
+        var registrations = _scripts.Entries;
         IEnumerable<string> Known(string id) => paths[id].Concat(registrations?.GetValueOrDefault(id) ?? []);
 
         if (request.Action == "import")
@@ -210,7 +210,7 @@ public sealed partial class YomoriMcpServer
             }
             if (request.Enabled is { } enabled) draft.Enabled = enabled;
 
-            return _vm.SaveScriptEdit(current, draft, diagnosticId)
+            return _scripts.Save(current, draft, diagnosticId)
                 ? Ok(new { status = "saved", taskId = draft.McpTaskId, channelId = draft.ChannelId, name = draft.Name,
                     path = draft.ScriptPath, presetId = draft.LaunchPresetId, useArgs = draft.UseArgs, args = draft.Args, enabled = draft.Enabled })
                 : ScriptError("save_failed", $"保存失败，未应用任务修改。诊断编号 {diagnosticId}");
@@ -220,7 +220,7 @@ public sealed partial class YomoriMcpServer
         if (entry is null && (entries.Count != 0 || Directory.Exists(ScriptSetup.Folder(PackageRoot, project))))
             return ScriptFailure(diagnosticId, "conflict", "directory_conflict", "destination", "已有安装，请查询 installed 或使用 action=update 更新");
 
-        var network = UpdateNetworkSettings.FromConfig(_vm.Config);
+        var network = _scripts.Network;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
         timeout.CancelAfter(TimeSpan.FromSeconds(45));
         var failure = "manual_setup_required";

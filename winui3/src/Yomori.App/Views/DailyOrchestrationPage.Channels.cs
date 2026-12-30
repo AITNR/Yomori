@@ -169,7 +169,7 @@ public sealed partial class DailyOrchestrationPage
         IndexScripts();
         _channels.Clear();
         _channels.Add("", "本地执行");
-        foreach (var channel in VM.Config.Rdp.Channels)
+        foreach (var channel in VM.CaptureCalendarPageChannels())
             if (channel is not null && !string.IsNullOrWhiteSpace(channel.Id))
                 _channels.TryAdd(channel.Id.Trim(), channel.DisplayName);
         var slot = SelectedSlot();
@@ -487,7 +487,7 @@ public sealed partial class DailyOrchestrationPage
             var chosen = candidates.Select(definition => definition.Id.Trim())
                 .Where(taskId => boxes.TryGetValue(taskId, out var box) && box.IsChecked == true).ToList();
             if (chosen.Any(task => !allowed.Contains(task)) ||
-                id.Length != 0 && !VM.Config.Rdp.Channels.Any(c => Ids.Equals(id, c.Id)))
+                id.Length != 0 && !VM.CaptureCalendarPageChannels().Any(c => Ids.Equals(id, c.Id)))
             {
                 Inform("候选脚本已变化", "没有添加任何脚本，请重新读取后再选择。");
                 return;

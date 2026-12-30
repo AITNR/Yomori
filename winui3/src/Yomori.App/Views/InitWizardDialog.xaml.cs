@@ -337,7 +337,7 @@ public sealed partial class InitWizardDialog : ContentDialog
         {
             if (PrivacyConsentCheckBox.IsChecked != true) return;
             var upload = _privacyPolicyLoaded && TelemetrySwitch.IsOn;
-            if (App.ViewModel?.TrySetTelemetryUpload(upload, uploadOnStartup: !_replay,
+            if (App.Wizard?.TrySetTelemetryUpload(upload, uploadOnStartup: !_replay,
                     correlation: _state.DiagnosticId) != true)
             {
                 TelemetrySwitch.IsOn = _privacyPolicyLoaded && (_config?.TelemetryUploadChoice ?? !_replay);
@@ -415,7 +415,7 @@ public sealed partial class InitWizardDialog : ContentDialog
         if (!_state.MarkCompleted(DateTimeOffset.Now))
         {
             // 写失败不阻塞导航 —— 下次启动会再弹，但用户这次能用
-            App.ViewModel.AppendLog($"[初始化向导] 未能保存完成标记，下次启动会再次显示向导。诊断编号 {_state.DiagnosticId}。");
+            App.Wizard.AppendLog($"[初始化向导] 未能保存完成标记，下次启动会再次显示向导。诊断编号 {_state.DiagnosticId}。");
         }
 
         Hide();

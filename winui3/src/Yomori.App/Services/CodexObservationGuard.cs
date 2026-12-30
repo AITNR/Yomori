@@ -68,10 +68,28 @@ internal sealed class CodexObservationGuard : IDisposable
     private static object Gate => ChannelControlCoordinator.Gate;
     private static readonly HashSet<Writer> Writers = new();
     private static CodexObservationGuard? _reading;
-    private static readonly HashSet<Target> Quarantined = new();
-    internal static void Quarantine(Target target) { lock (Gate) Quarantined.Add(target); }
-    internal static bool NeedsIdleProof(Target target) { lock (Gate) return Quarantined.Contains(target); }
-    internal static void VerifiedIdle(Target target) { lock (Gate) Quarantined.Remove(target); }
+    private static readonly Dictionary<Target, object> Quarantined = new();
+    internal static void Quarantine(Target target) { lock (Gate) Quarantined[target] = new object(); }
+    internal static object? IdleProofFor(Target target) { lock (Gate) return Quarantined.GetValueOrDefault(target); }
+    internal static bool VerifiedIdle(Target target, object proof)
+    {
+        lock (Gate) return Quarantined.TryGetValue(target, out var current) &&
+            ReferenceEquals(current, proof) && Quarantined.Remove(target);
+    }
+
+    // Pin the target until release_all settles. The predicate only compares and advances
+    // the agent epoch, never dispatches work or runs callbacks under the ownership lock.
+    internal static Writer? BeginStop(Target target, Func<bool> revokeCaptures)
+    {
+        lock (Gate)
+        {
+            if (!revokeCaptures()) return null;
+            StopAutomation(target);
+            var hold = new Writer([target], new(StringComparer.OrdinalIgnoreCase), ChannelControlCoordinator.Owner.Mcp);
+            Writers.Add(hold);
+            return hold;
+        }
+    }
     internal static bool StopAutomation(Target? target = null)
     {
         lock (Gate)
@@ -95,7 +113,7 @@ internal sealed class CodexObservationGuard : IDisposable
             _unknownLocal = pending == null;
         }
     }
-    private static bool PendingMatches(Target target) => Quarantined.Any(target.Matches) || _unconfirmed?.Matches(target) == true ||
+    private static bool PendingMatches(Target target) => Quarantined.Keys.Any(target.Matches) || _unconfirmed?.Matches(target) == true ||
         _unknownLocal && (target.LocalAccount.Length != 0 || target.LocalSession > 0);
     internal void HoldUnconfirmed()
     {
@@ -110,7 +128,7 @@ internal sealed class CodexObservationGuard : IDisposable
     {
         lock (Gate)
         {
-            if (ChannelControlCoordinator.Locked(_target) || Quarantined.Any(_target.Matches) || _unknownLocal || _unconfirmed != null || !ReferenceEquals(this, _reading) || Token.IsCancellationRequested || _controlling ||
+            if (ChannelControlCoordinator.Locked(_target) || Quarantined.Keys.Any(_target.Matches) || _unknownLocal || _unconfirmed != null || !ReferenceEquals(this, _reading) || Token.IsCancellationRequested || _controlling ||
                 Writers.Any(w => w.Targets.Any(_target.Matches))) return false;
             return _controlling = true;
         }
@@ -165,7 +183,12 @@ internal sealed class CodexObservationGuard : IDisposable
     internal static Writer BeginRelative(Target target) => Register(ChannelControlCoordinator.Owner.Relative, [target]);
     internal static Writer BeginManual(Target target) => Register(ChannelControlCoordinator.Owner.Manual, [target]);
 
-    private static Writer Register(ChannelControlCoordinator.Owner owner, Target[] targets)
+    // A transfer borrows exactly one live dispatch writer. All other owners,
+    // aliases, manual input, locks and outstanding release proofs still veto it.
+    internal static Writer BeginHandoff(Target target, Writer parent) =>
+        Register(ChannelControlCoordinator.Owner.Mcp, [target], parent);
+
+    private static Writer Register(ChannelControlCoordinator.Owner owner, Target[] targets, Writer? parent = null)
     {
         lock (Gate)
         {
@@ -174,12 +197,16 @@ internal sealed class CodexObservationGuard : IDisposable
             var admittedTargets = new List<Target>();
             foreach (var t in targets)
             {
-                if (ChannelControlCoordinator.Locked(t) || PendingMatches(t) || admittedTargets.Any(t.Matches))
+                if (parent != null && (owner != ChannelControlCoordinator.Owner.Mcp || !Writers.Contains(parent) ||
+                    parent.Owner != ChannelControlCoordinator.Owner.Dispatch || parent.Token.IsCancellationRequested ||
+                    !parent.Allows(t.Id) || !parent.Targets.Any(p => p.Id == t.Id && p.Server == t.Server && p.LocalSession == t.LocalSession)) ||
+                    ChannelControlCoordinator.Locked(t) || PendingMatches(t) || admittedTargets.Any(t.Matches))
                 { denied.Add(t.Id); continue; }
                 foreach (var writer in Writers)
                 {
                     // Planning and dispatch re-enter for the same channel, not a second alias.
                     if (!writer.Targets.Any(t.Matches)) continue;
+                    if (ReferenceEquals(writer, parent)) continue;
                     if (owner == writer.Owner && (owner is ChannelControlCoordinator.Owner.Dispatch or ChannelControlCoordinator.Owner.Manual) &&
                         writer.Targets.Any(other => string.Equals(other.Id, t.Id, StringComparison.OrdinalIgnoreCase))) continue;
                     // The user can operate an unlocked view while its script is running.

@@ -21,7 +21,7 @@ public sealed partial class YomoriMcpServer
         finally { _pipes.TryRemove(pipe.Id, out _); }
     }
 
-    private async Task<object> FramePipeAsync(JsonElement args)
+    private async Task<object> FramePipeAsync(JsonElement args, CancellationToken lifetime)
     {
         var diagnosticId = Guid.NewGuid().ToString("N")[..12];
         object Reject(string operation, string message)
@@ -82,10 +82,9 @@ public sealed partial class YomoriMcpServer
         bool serving = false;
         try
         {
-            CancellationToken lifetime;
-            lock (_lifecycleGate) lifetime = _listenerCts?.Token ?? throw new InvalidOperationException("MCP 已关闭");
+            if (!SkyListenerCurrent(lifetime)) throw new InvalidOperationException("MCP 已关闭");
             stage = "open-source";
-            (pump, first, second) = await OpenBufferedWindowAsync(request, diagnosticId).ConfigureAwait(false);
+            (pump, first, second) = await OpenBufferedWindowAsync(request, diagnosticId, lifetime).ConfigureAwait(false);
             stage = "open-bind-source";
             var source = pump.Source;
             lifetime.ThrowIfCancellationRequested();

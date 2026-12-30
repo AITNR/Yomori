@@ -62,6 +62,12 @@ impl WindowFrames {
         let b = self.selection.select(exe, &c.key)?;
         let h = b.window.hwnd;
         let method = c.button.as_str();
+        if method == "verify_foreground_v1" && !c.key.is_empty() {
+            b.verify_mode(true)?;
+            check(&input.lock().unwrap())?;
+            if unsafe { GetForegroundWindow() } != focus { return Err("WINDOW_CHANGED".into()); }
+            return Ok(if focus == h { "current" } else { "switch" }.into());
+        }
         let target = if method == "restore" || method == "close" {
             if method == "restore" && unsafe { IsIconic(h) } == 0 {
                 return Err("WINDOW_NOT_MINIMIZED".into());
@@ -210,6 +216,16 @@ impl WindowFrames {
                             "WINDOW_CHANGED_AFTER_DISPATCH"
                         }
                     })?;
+                }
+                if method == "foreground" && !c.key.is_empty() {
+                    target.verify_mode(false)?;
+                    let state = input.lock().unwrap();
+                    if !valid() || state.epoch() != next || unsafe { GetForegroundWindow() } != h {
+                        return Err("WINDOW_CHANGED_AFTER_DISPATCH".into());
+                    }
+                    self.selection.retain_activation(&c.key, &target)?;
+                    *self = Self { selection: std::mem::take(&mut self.selection), epoch: next,
+                        capture_report: self.capture_report.take(), ..Self::default() };
                 }
                 return Ok(json!({"status":method,"foreground":foreground,"restored":method=="restore"&&restored,"dispatched":method!="foreground"||focus!=h,"released":method=="pointer","requiresObservation":true}).to_string());
             }

@@ -9,6 +9,7 @@ using Microsoft.UI.Xaml.Controls.Primitives;
 using Yomori.Helpers;
 using Yomori.Models;
 using Yomori.Services;
+using Yomori.UseCases.Scheduling;
 
 namespace Yomori.Views;
 
@@ -454,24 +455,36 @@ public sealed partial class TaskWorkspacePage
             Inform("暂时无法导入", "请先保存排期并等待执行结束。");
             return;
         }
-        if (!VM.HasLegacyImportData())
+        if (!VM.Imports.HasLegacyImportData())
         {
             Inform("没有可导入的旧版数据", "未检测到旧版任务或日历规则，未修改任何文件。");
             return;
         }
         if (!await LeaveLibraryAsync()) return;
+        var editor = _calendar;
+        var library = _library;
+        bool EditorCurrent() => IsLoaded && _ready && ReferenceEquals(editor, _calendar) && ReferenceEquals(library, _library) &&
+            !editor.IsDirty && !library.IsDirty && !library.IsNew && !_form.LibraryBusy && !_form.PendingLibraryInput;
         var include = new ToggleSwitch { Header = "同时将旧队列转为手动安排", IsOn = false };
         if (!Yes(await Ask("导入旧任务与日历", Stack(include, Label("关闭时只导入任务定义与旧日历。", 12, true)), "预览"))) return;
-        var current = VM.CalendarPlans.Read();
-        var preview = VM.PreviewCalendarImport(current, include.IsOn);
-        if (!Yes(await Ask("确认导入", new TextBlock { Text = preview.Summary, TextWrapping = TextWrapping.Wrap }, "备份并导入"))) return;
-        VM.BackupCalendarImport();
-        if (!VM.CalendarPlans.SaveImport(preview.Document, current.Revision))
-            throw new InvalidOperationException("配置已变化，请重新预览导入。");
-        VM.RefreshCalendarClock();
-        _calendar.Reload();
-        _library.Reload();
-        RenderPage();
+        if (!EditorCurrent()) return;
+        var preview = VM.Imports.Preview(ImportPolicy.Merge, include.IsOn);
+        var accepted = Yes(await Ask("确认导入", new TextBlock { Text = preview.Summary, TextWrapping = TextWrapping.Wrap }, "备份并导入"));
+        var result = preview.Confirm(accepted, EditorCurrent, () =>
+        {
+            _calendar.Reload();
+            _library.Reload();
+            RenderPage();
+            return _ready;
+        });
+        if (!IsLoaded || result == ImportResult.Cancelled) return;
+        if (result == ImportResult.Stale)
+            throw new InvalidOperationException("运行状态或配置已变化，请重新预览导入。");
+        if (result == ImportResult.RefreshFailed)
+        {
+            Inform("导入已保存，刷新失败", "请重新读取排期并核对日历调度，不要重复导入。", InfoBarSeverity.Warning);
+            return;
+        }
         Inform("导入完成", "已保留旧版队列与配置备份。", InfoBarSeverity.Success);
     }
 

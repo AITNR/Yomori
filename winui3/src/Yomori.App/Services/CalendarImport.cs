@@ -923,7 +923,7 @@ internal static class CalendarImport
         return result;
     }
 
-    private static bool HasAnyRules(CalendarDocument document) =>
+    internal static bool HasAnyRules(CalendarDocument document) =>
         document.Daily.Count > 0 || document.Week.Count > 0 || document.Days.Count > 0;
 
     private static void EnsureCollections(CalendarDocument document)

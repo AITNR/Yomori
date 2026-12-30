@@ -8,18 +8,17 @@ namespace Yomori.Services;
 
 internal static class TaskLogFindings
 {
-    private const int Version = 1;
     private static readonly object WriteLock = new();
     private static readonly UTF8Encoding Utf8 = new(false);
 
     internal sealed record Finding(long Offset, DateTime Time, string Task, string Error, string CaptureId = "", string RunId = "", int Index = 0);
     internal sealed record ArchiveLine(long Offset, long End, DateTime Time, string Task, string Message, string Signature = "");
     internal sealed record Scan(long Creation, long Offset, ArchiveLine[] Context, Finding[] Errors, string Rules, string Anchor = "");
-    internal sealed record LiveRow(long Offset, long End, bool Complete, string Signature, Finding[] Errors, string? Model = null);
+    internal sealed record LiveRow(long Offset, long End, bool Complete, string Signature, Finding[] Errors, string? Model = null, string? Identity = null);
 
     internal static event Action<DateTime>? NewFinding;
 
-    internal static string RulesFor(string modelIdentity) => $"{Version}-{modelIdentity}";
+    internal static string RulesFor(string modelIdentity) => LogAnalysisIdentity.For(modelIdentity).Key;
     private static string Rules => RulesFor(TaskLogModel.Identity);
     private static string LivePath(string path, long creation) => $"{path}.errors-{creation}.ndjson";
     private static string ScanPath(string path) => $"{path}.analysis.json";
@@ -57,7 +56,8 @@ internal static class TaskLogFindings
                     var ledger = LivePath(path, File.GetCreationTimeUtc(path).Ticks);
                     using var events = new FileStream(ledger, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
                     var entry = new LiveRow(offset, offset + bytes.Length, analyzed, RowSignature(row),
-                        findings.Select(finding => finding with { Offset = offset }).ToArray(), model);
+                        findings.Select(finding => finding with { Offset = offset }).ToArray(), model,
+                        LogAnalysisIdentity.For(model).Key);
                     events.Write(Utf8.GetBytes(JsonSerializer.Serialize(entry) + "\n"));
                 }
             }
@@ -191,7 +191,7 @@ internal static class TaskLogFindings
         {
             using var file = File.OpenRead(ScanPath(path));
             var scan = JsonSerializer.Deserialize<Scan>(file);
-            if (scan is not { Offset: >= 0, Context: not null, Errors: not null })
+            if (scan is not { Offset: >= 0, Context: not null, Errors: not null, Rules: not null })
                 FailureLog.Write("task-log-findings.invalid-cache", correlation: correlation, level: FailureLog.Level.Warning);
             else if (scan.Creation == creation && scan.Offset <= length && scan.Rules == Rules)
             {
@@ -222,6 +222,12 @@ internal static class TaskLogFindings
         {
             lock (WriteLock)
             {
+                if (string.IsNullOrEmpty(scan.Rules) || scan.Rules != Rules)
+                {
+                    FailureLog.Write("task-log-findings.scan-identity-mismatch", correlation: correlation,
+                        level: FailureLog.Level.Warning);
+                    return;
+                }
                 var length = new FileInfo(path).Length;
                 if (File.GetCreationTimeUtc(path).Ticks != scan.Creation || length < scan.Offset)
                 {
@@ -271,6 +277,7 @@ internal static class TaskLogFindings
         using var archive = OpenArchive(path, "task-log-findings.open-archive", correlation);
         if (archive is null) yield break;
         using var reader = new StreamReader(ledger);
+        var expectedIdentity = model is null ? null : LogAnalysisIdentity.For(model).Key;
         JsonException? firstParseError = null;
         var malformedRows = 0;
         var mismatchedRows = 0;
@@ -309,8 +316,9 @@ internal static class TaskLogFindings
                     malformedRows++;
                     entry = entry with { Errors = entry.Errors.Where(error => error is not null).ToArray() };
                 }
-                if (model is not null && entry.Model != model)
-                    entry = entry with { Complete = false, Errors = entry.Errors.Where(error => error.CaptureId.Length > 0).ToArray() };
+                if (expectedIdentity is not null && (entry.Model != model ||
+                    !string.Equals(entry.Identity, expectedIdentity, StringComparison.Ordinal)))
+                    entry = entry with { Complete = false, Errors = Array.Empty<Finding>() };
                 if ((errorsOnly || !entry.Complete) && entry.Errors.Length == 0) continue;
                 if ((entry.Errors.Length > 0 || historicalErrors.Contains(entry.Offset)) && !MatchesArchiveRow(archive, entry, correlation))
                 {
