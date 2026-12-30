@@ -31,6 +31,13 @@ internal sealed class SkyStopTrace
 }
 
 // Lock state and ownership share one gate: no gap between checking an alias and registering a writer.
+internal interface IChannelControlLease : IDisposable
+{
+    CancellationToken Token { get; }
+    bool Blocked { get; }
+    bool Allows(string id);
+}
+
 internal static class ChannelControlCoordinator
 {
     internal enum Owner { Dispatch, Mcp, Manual, Relative }
@@ -165,15 +172,15 @@ internal sealed class CodexObservationGuard : IDisposable
         }
     }
 
-    internal sealed class Writer(Target[] targets, HashSet<string> denied, ChannelControlCoordinator.Owner owner) : IDisposable
+    internal sealed class Writer(Target[] targets, HashSet<string> denied, ChannelControlCoordinator.Owner owner) : IChannelControlLease
     {
         internal readonly Target[] Targets = targets;
         internal readonly ChannelControlCoordinator.Owner Owner = owner;
         private readonly CancellationTokenSource _stop = new();
-        internal CancellationToken Token => _stop.Token;
+        public CancellationToken Token => _stop.Token;
         internal void Revoke() => _ = _stop.CancelAsync();
-        internal bool Blocked => denied.Count != 0;
-        internal bool Allows(string id) => !denied.Contains(id) && Targets.Any(t =>
+        public bool Blocked => denied.Count != 0;
+        public bool Allows(string id) => !denied.Contains(id) && Targets.Any(t =>
             string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase) && !ChannelControlCoordinator.Locked(t));
         public void Dispose() { lock (Gate) Writers.Remove(this); }
     }

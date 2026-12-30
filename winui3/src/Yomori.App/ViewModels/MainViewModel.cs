@@ -22,6 +22,7 @@ using Yomori.Domain.Runs;
 using Yomori.UseCases.Configuration;
 using Yomori.UseCases.Editing;
 using Yomori.UseCases.Runs;
+using static Yomori.UseCases.Runs.RemoteDispatch;
 using Yomori.UseCases.Feedback;
 using Yomori.Helpers;
 using Yomori.Models;
@@ -1124,39 +1125,8 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     /// <summary>在当前执行通道下新建一个任务（默认「本地执行」，免得忘了选通道就悄悄跑远程）。</summary>
     public void AddTaskToScope()
     {
-        var scope = _selectedScope;
-        if (scope is null || !scope.CanAddTask)
-        {
-            return;
-        }
-
-        var task = new TaskConfig
-        {
-            Enabled = true,
-            TaskKind = TaskKinds.Script,
-            Name = $"新任务{Tasks.Count + 1}",
-            ScriptPath = string.Empty,
-            Order = Tasks.Count + 1,
-            TimeoutMinutes = 30,
-            TimeoutAction = TimeoutActions.KillAndContinue,
-            WaitMode = WaitModes.DirectProcess,
-            ConcurrentPolicy = ConcurrentPolicies.WaitAll,
-            ChannelId = scope.Id,
-        };
-
-        task.McpTaskId = Guid.NewGuid().ToString("N");
-        Tasks.Add(task);
-
-        // 这条通道第一次有任务 → 同时补上那条固定的收尾任务（每通道恰好一条，见 §3 D4）
-        var created = TaskScopePlanner.EnsureFinishTask(Tasks, scope.Id, Config.Rdp.Channels);
-        if (created is not null)
-        {
-            AppendLog($"[任务] 已为「{scope.Name}」补上收尾任务（默认无操作），可随时在最后一行选择收尾动作。");
-        }
-
-        TaskScopePlanner.NormalizeOrdersByChannel(Tasks, Config.Rdp.Channels);
-        RefreshChannelScopes();
-        SelectedTask = task;
+        if (_selectedScope is { CanAddTask: true } scope)
+            AddDraft(scope, TaskKinds.Script, null, null, "，可随时在最后一行选择收尾动作。");
     }
 
     /// <summary>
@@ -1165,48 +1135,14 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     /// </summary>
     public TaskConfig? AddTaskRelativeToSelection(string kind, LaunchProject? project = null, bool append = false)
     {
-        var scope = _selectedScope;
-        if (scope is null || !scope.CanAddTask || !CanEdit)
-        {
-            return null;
-        }
+        if (_selectedScope is not { CanAddTask: true } scope || !CanEdit) return null;
+        return AddDraft(scope, kind, project, append ? null : SelectedTask, "。");
+    }
 
-        var normalized = TaskKinds.Normalize(kind);
-        var task = new TaskConfig
-        {
-            Enabled = true,
-            TaskKind = normalized,
-            Name = project?.Name ?? (normalized == TaskKinds.Wait ? $"新等待{Tasks.Count + 1}" : $"新任务{Tasks.Count + 1}"),
-            ScriptProjectId = project?.Id,
-            ScriptPath = string.Empty,
-            Order = Tasks.Count + 1,
-            TimeoutMinutes = 30,
-            TimeoutAction = TimeoutActions.KillAndContinue,
-            WaitMode = WaitModes.DirectProcess,
-            ConcurrentPolicy = ConcurrentPolicies.WaitAll,
-            ChannelId = scope.Id,
-        };
-
-        var insertAt = Tasks.Count;
-        if (!append && SelectedTask is { } anchor
-            && string.Equals(TaskScopePlanner.NormalizeId(anchor.ChannelId), scope.Id, StringComparison.OrdinalIgnoreCase))
-        {
-            var anchorIndex = Tasks.IndexOf(anchor);
-            if (anchorIndex >= 0)
-            {
-                insertAt = Math.Clamp(anchorIndex + 1, 0, Tasks.Count);
-            }
-        }
-
-        if (task.IsScriptTask) task.McpTaskId = Guid.NewGuid().ToString("N");
-        Tasks.Insert(insertAt, task);
-
-        var created = TaskScopePlanner.EnsureFinishTask(Tasks, scope.Id, Config.Rdp.Channels);
-        if (created is not null)
-        {
-            AppendLog($"[任务] 已为「{scope.Name}」补上收尾任务（默认无操作）。");
-        }
-
+    private TaskConfig AddDraft(ChannelScope scope, string kind, LaunchProject? project, TaskConfig? anchor, string finishHint)
+    {
+        var task = TaskListEdits.InsertDraft(Tasks, Config.Rdp.Channels, scope.Id, kind, project, anchor, out var created);
+        if (created) AppendLog($"[任务] 已为「{scope.Name}」补上收尾任务（默认无操作）{finishHint}");
         TaskScopePlanner.NormalizeOrdersByChannel(Tasks, Config.Rdp.Channels);
         RefreshChannelScopes();
         SelectedTask = task;
@@ -2592,14 +2528,14 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     public void StopScope(string id, bool stopScriptOnly = false) => Runs.Stop(id, stopScriptOnly);
 
     // 批次号只用于诊断。预检（含 MCP 追加通道）尚未预留命令，不能用它绑定派发尝试。
-    private async Task FinishStartupOnUiAsync(RdpChannelSession session, string status, string correlation,
+    private async Task FinishStartupOnUiAsync(RdpChannelSession session, StartupFailure status, string correlation,
         string? commandId = null)
     {
         try { await RunOnUiThreadAsync(() => FinishScopeStartup(session, status, correlation, commandId), correlation); }
         catch (Exception error) { FailureLog.Write("run.publish-startup-failure", error, correlation); }
     }
 
-    private void FinishScopeStartup(RdpChannelSession session, string status, string correlation, string? commandId)
+    private void FinishScopeStartup(RdpChannelSession session, StartupFailure status, string correlation, string? commandId)
         => Runs.Fail(session, status, correlation, commandId);
 
     private int _pendingScriptStarts => Runs.PendingStarts;
@@ -2744,7 +2680,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         if (!ReferenceEquals(batch, _runBatch) || !batch.IsPending(session)) return;
         if (!RunLifecycle.CanLaunchLocal(batch, session))
         {
-            if (!session.LocalRunnerStarted) FinishScopeStartup(session, "已停止", batchId, commandId: null);
+            if (!session.LocalRunnerStarted) FinishScopeStartup(session, StartupFailure.Cancelled, batchId, commandId: null);
             return;
         }
 
@@ -3126,7 +3062,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         if (!ReferenceEquals(_runner, sender) || LocalGroup is not { } session || !_runBatch.IsPending(session)) return;
         _runner = null;
         _runTask = null;
-        var stopped = stoppedOrError && (session.StopBeforeCommand || StatusText.Contains("停止"));
+        var stopped = stoppedOrError && (session.StopBeforeCommand || sender is ScriptRunner { CompletionReason: ScriptRunner.EndReason.Stopped });
         var abnormal = stoppedOrError && !stopped;
         var finalText = stopped ? "已停止" : abnormal ? "已完成（有异常）" : "已完成";
         var localReasons = _localAbnormalReasons.ToList();
@@ -8023,75 +7959,14 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         return session.StopBeforeCommand;
     }
 
-    /// <summary>
-    /// 下发后等代理回 ack（最多 1.5 秒）。
-    ///
-    /// <para>三条边界：</para>
-    /// <para>① 等不到 **不算失败**。代理可能只是慢，或 ack 帧在断线上丢了；此时照常等状态推送，
-    /// 与改动前一致 —— 不能因为没回执就把一条正常通道掐掉。</para>
-    /// <para>② 收到 <c>ok=false</c> 必须当场终止这条通道。代理明确说了"这条指令我没接"，
-    /// 界面还显示"运行中"的话，用户看到的是"点了没反应"，之后的事件也全对不上。</para>
-    /// <para>③ 文案要说清是"上一批还在跑"，不是笼统的"下发失败" —— 用户该做的是等它跑完
-    /// 或点停止，而不是去查网络。</para>
-    ///
-    /// <para>矩阵 8.4 的「ack 丢失后重复开跑」正是这个场景：第一次的 ack 丢了，界面像没跑，
-    /// 用户又点一次，代理按 busy 整条拒收。</para>
-    /// </summary>
-    private enum CommandAcceptance
+    // A busy rejection is not a network failure; keep the explanation in the desktop adapter.
+    private void ShowCommandRejected(string tag, string commandId)
     {
-        Accepted,
-        Rejected,
-        Unknown,
-    }
-
-    private readonly record struct CommandAcceptanceObservation(CommandAcceptance Result, string FailureStage);
-
-    private async Task<CommandAcceptanceObservation> ConfirmCommandAcceptedAsync(
-        IRdpChannelGateway gateway, string tag, string commandId)
-    {
-        if (!gateway.SupportsAck)
-        {
-            FailureLog.Write("dispatch.ack-unsupported-continue", correlation: commandId,
-                level: FailureLog.Level.Warning);
-            return new(CommandAcceptance.Unknown, "ack-unsupported");
-        }
-
-        AckFrame? ack = null;
-        var deadline = DateTime.UtcNow.AddMilliseconds(1500);
-        while (DateTime.UtcNow < deadline)
-        {
-            try { ack = gateway.TryReadAck(commandId); }
-            catch (Exception error)
-            {
-                FailureLog.Write("dispatch.ack-read-continue", error, commandId, level: FailureLog.Level.Warning);
-                return new(CommandAcceptance.Unknown, "ack-read-error");
-            }
-            if (ack is not null)
-            {
-                break;
-            }
-
-            await Task.Delay(100).ConfigureAwait(true);
-        }
-
-        if (ack is null)
-        {
-            FailureLog.Write("dispatch.ack-timeout-continue", correlation: commandId);
-            return new(CommandAcceptance.Unknown, "ack-timeout");
-        }
-
-        if (ack.Ok)
-        {
-            return new(CommandAcceptance.Accepted, string.Empty);
-        }
-
-        FailureLog.Write("dispatch.ack-rejected", correlation: commandId);
         AppendLog($"[通道：{tag}] ✗ 代理拒收了本批指令：上一轮任务还没结束（{commandId}）。");
         _ = DialogHelper.ShowMessageAsync("指令被拒收",
             $"通道「{tag}」的代理正在执行上一批任务，本批指令没有被接受。\n\n"
             + "常见成因是上一次点「开始」时回执丢失、界面看起来像没跑起来，于是又点了一次。\n\n"
             + "请等上一批结束，或先点「停止」再重新开始。");
-        return new(CommandAcceptance.Rejected, "ack-rejected");
     }
 
     /// <summary>
@@ -8244,7 +8119,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             if (await WaitAbortableAsync(session, seconds))
             {
                 AppendLog($"[通道：{tag}] [等待] 连接前等待被停止请求打断，本条通道不下发。");
-                await FinishStartupOnUiAsync(session, "已停止", commandId, commandId: commandId);
+                await FinishStartupOnUiAsync(session, StartupFailure.Cancelled, commandId, commandId: commandId);
                 return;
             }
 
@@ -8255,7 +8130,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
                         snapshot: true))) || session.StopBeforeCommand)
             {
                 if (!session.StopBeforeCommand) FailureLog.Write("dispatch.agent-preflight-failed", correlation: commandId);
-                await FinishStartupOnUiAsync(session, session.StopBeforeCommand ? "已停止" : "通道代理未就绪", commandId, commandId: commandId);
+                await FinishStartupOnUiAsync(session, session.StopBeforeCommand ? StartupFailure.Cancelled : "通道代理未就绪", commandId, commandId: commandId);
                 return;
             }
 
@@ -8269,9 +8144,9 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         var preConnected = false;
         if (calendar is not null)
         {
-            Func<Task<string?>> connect = policy == ChannelLaunchPolicy.CalendarConnect
+            Func<Task<StartupFailure?>> connect = policy == ChannelLaunchPolicy.CalendarConnect
                 ? () => BeginCalendarConnectionAsync(session, calendar, commandId)
-                : () => Task.FromResult<string?>("跳过：会话代理已离线");
+                : () => Task.FromResult<StartupFailure?>("跳过：会话代理已离线");
             var failure = await CalendarChannelPreparation.PrepareAsync(
                 () => CalendarLaunchIssue(session, calendar),
                 () => _agentSessions.IsOnline(channel),
@@ -8282,7 +8157,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             {
                 FailureLog.Write("calendar.connect-not-sent", correlation: commandId);
                 AppendLog($"[通道：{tag}] {failure}；本轮未下发指令。");
-                await FinishStartupOnUiAsync(session, session.StopBeforeCommand ? "已停止" : failure, commandId, commandId: commandId);
+                await FinishStartupOnUiAsync(session, session.StopBeforeCommand ? StartupFailure.Cancelled : failure, commandId, commandId: commandId);
                 return;
             }
         }
@@ -8310,7 +8185,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             {
                 if (session.StopBeforeCommand)
                 {
-                    await FinishStartupOnUiAsync(session, "已停止", commandId, commandId: commandId);
+                    await FinishStartupOnUiAsync(session, StartupFailure.Cancelled, commandId, commandId: commandId);
                     return;
                 }
                 FailureLog.Write("dispatch.agent-online-timeout", correlation: commandId, code: AgentOnlineTimeoutSeconds);
@@ -8336,7 +8211,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
         if (session.StopBeforeCommand)
         {
-            await FinishStartupOnUiAsync(session, "已停止", commandId, commandId: commandId);
+            await FinishStartupOnUiAsync(session, StartupFailure.Cancelled, commandId, commandId: commandId);
             return;
         }
 
@@ -8480,10 +8355,10 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
                 await FinishStartupOnUiAsync(session, dispatchIssue, commandId, commandId: commandId);
                 return;
             }
-            if (session.StopBeforeCommand) { await FinishStartupOnUiAsync(session, "已停止", commandId, commandId: commandId); return; }
+            if (session.StopBeforeCommand) { await FinishStartupOnUiAsync(session, StartupFailure.Cancelled, commandId, commandId: commandId); return; }
             if (!Runs.AuthorizeRemote(batch, session, command.Id))
             {
-                await FinishStartupOnUiAsync(session, session.StopBeforeCommand ? "已停止" : "通道启动授权失败，未下发",
+                await FinishStartupOnUiAsync(session, session.StopBeforeCommand ? StartupFailure.Cancelled : "通道启动授权失败，未下发",
                     commandId, commandId: commandId);
                 return;
             }
@@ -8493,7 +8368,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             var lateIssue = calendar is null ? null : CalendarLaunchIssue(session, calendar, requireOnline: true);
             if (session.StopBeforeCommand || lateIssue is not null)
             {
-                await FinishStartupOnUiAsync(session, session.StopBeforeCommand ? "已停止" : lateIssue!,
+                await FinishStartupOnUiAsync(session, session.StopBeforeCommand ? StartupFailure.Cancelled : lateIssue!,
                     commandId, commandId: commandId);
                 return;
             }
@@ -8508,7 +8383,6 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
             if (calendar is not null) calendar.MayHaveSent = true; // exception/unknown result: do not resend
             // null 表示网关未正常返回。只观察一次写入失败，原异常交给 RunChannelAsync 记录。
             var blockedAtTransport = false;
-            var transportWritten = false;
             bool TransportStillOwned()
             {
                 var owned = Runs.CanWrite(batch, session) && !controlRevoked.IsCancellationRequested &&
@@ -8518,15 +8392,10 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
                 blockedAtTransport = !owned;
                 return owned;
             }
-            string? conditionalFailure = null;
-            var sent = RunHostActions.AttemptCommandWrite(
-                () => session.TryWriteCommand(command.Id, onTransportWritten =>
-                    (calendarGeneration ?? stallGeneration) is { } dispatchGeneration
-                        ? gateway.WriteConditionalCommand(command, dispatchGeneration, onTransportWritten, out conditionalFailure)
-                        : gateway.WriteCommand(command, onTransportWritten), out transportWritten, TransportStillOwned),
-                receipt => ObserveDispatchFact(session, DispatchFactKind.WriteFailed, mayHaveBeenWritten: true,
-                    failureStage: transportWritten ? "gateway-post-transport-setup" :
-                        receipt is null ? "gateway-write-exception" : "gateway-write", commandId: command.Id));
+            var (sent, transportWritten, conditionalFailure) = WriteRemoteCommand(session, command,
+                calendarGeneration ?? stallGeneration, TransportStillOwned,
+                stage => ObserveDispatchFact(session, DispatchFactKind.WriteFailed, mayHaveBeenWritten: true,
+                    failureStage: stage, commandId: command.Id));
             if (!RunHostActions.ShouldAwaitCommandReceipt(sent, transportWritten))
             {
                 await RunOnUiThreadAsync(() =>
@@ -8543,7 +8412,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
                 if (blockedAtTransport)
                 {
                     if (ReferenceEquals(batch, _runBatch) && batch.IsPending(session))
-                        await FinishStartupOnUiAsync(session, session.StopBeforeCommand ? "已停止" : "通道启动失败",
+                        await FinishStartupOnUiAsync(session, session.StopBeforeCommand ? StartupFailure.Cancelled : "通道启动失败",
                             commandId, commandId: commandId);
                     return;
                 }
@@ -8568,9 +8437,10 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
             // 等代理回 ack：明确拒收要停止本条派发，缺能力、超时和读取错误只记为未知，
             // 继续沿用原状态轮询，不把未知伪装成已接收。
-            var acceptance = await ConfirmCommandAcceptedAsync(gateway, tag, command.Id);
+            var acceptance = await ConfirmCommandAcceptedAsync(gateway, command.Id);
             if (acceptance.Result == CommandAcceptance.Rejected)
             {
+                ShowCommandRejected(tag, command.Id);
                 ObserveDispatchFact(session, DispatchFactKind.Rejected, failureStage: "ack-rejected", commandId: command.Id);
                 await RunOnUiThreadAsync(() =>
                 {
@@ -8981,20 +8851,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
                 FailureLog.Write(observation.Operation, correlation: commandId, elapsedMs: observation.ElapsedMs,
                     level: observation.Recovered ? FailureLog.Level.Info : FailureLog.Level.Warning);
             }
-            if (snapshot.Status is { } status)
-            {
-                var tick = session.Tick(status, now, timeout);
-                try
-                {
-                    ApplyChannelTick(session, tick);
-                    UpdateStallPreview(session, tick);
-                }
-                finally { if (tick.CompletionSignaled) ReportSessionCompletion(session, tick); }
-            }
-            else
-            {
-                UpdateStallPreview(session, null);
-            }
+            ApplyRemoteStatus(session, snapshot.Status, now, timeout, ApplyChannelTick, UpdateStallPreview, ReportSessionCompletion);
         });
     }
 
@@ -9128,7 +8985,7 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
 
         // ⑤ 停止请求的回执：代理把相位切成 stopping，或回了"收到停止请求"的日志事件。
         //    拿到回执就不再重发，界面文案也跟着切成"正在收尾"。
-        if (session.StopPending && !session.StopAcked && StopAckedBy(tick))
+        if (session.StopPending && !session.StopAcked && tick.AcknowledgesStop)
         {
             session.MarkStopAcked();
             ObserveDispatchFact(session, DispatchFactKind.StopAcknowledged, failureStage: "stop-acknowledged");
@@ -9146,47 +9003,13 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
     }
 
     /// <summary>
-    /// 本拍是否表明目标代理已经收到停止请求。
-    /// 相位 stopping 是代理的显式回执；日志事件是兜底（老一点的实现只写事件不改相位）。
-    /// </summary>
-    private static bool StopAckedBy(RdpChannelTick tick)
-    {
-        if (string.Equals(tick.Status?.Phase, "stopping", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        foreach (var ev in tick.NewEvents)
-        {
-            if (ev.Message.Contains("收到停止请求") || ev.Message.Contains("收到紧急停止请求"))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /// <summary>
     /// 停止请求没回执就补发 —— 之前只写一次 stop.json，之后完全不管：
     /// 代理漏读（正卡在清理里）、或还是旧副本（不认识 stop.json）时，
     /// 用户点完「停止执行」就再也等不到任何反馈，只能干看着任务继续跑。
     /// </summary>
     private void ServiceStopRequest(RdpChannelSession session, DateTimeOffset now)
     {
-        if (!session.NeedsStopResend(now))
-        {
-            return;
-        }
-
-        if (!session.WriteStop(session.StopEmergency, out var error, session.StopScriptOnly))
-        {
-            FailureLog.Write("dispatch.resend-stop-write-failed", correlation: session.CommandId, code: session.StopSendCount);
-            AppendChannelLog(session, $"⚠ 重发停止请求失败：{error}");
-            return;
-        }
-
-        session.MarkStopResent(now);
+        if (!RetryStop(session, now, error => AppendChannelLog(session, $"⚠ 重发停止请求失败：{error}"))) return;
         var tag = session.DisplayName;
         var times = session.StopSendCount;
 
@@ -9223,24 +9046,13 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost, I
         ObserveDispatchFact(session, DispatchFactKind.Completed, result: completion,
             failureStage: completion == DispatchExecutionResult.Failed ? "agent-reported-abnormal" : null,
             commandId: commandId);
-        var stopped = completion == DispatchExecutionResult.Stopped;
-        var abnormal = tick.Abnormal && !stopped;
-        var result = new RunPartResult(session.DisplayName, true, abnormal, "代理已报告结束，生成通道汇总时失败", null, stopped);
-        try
-        {
-            if (abnormal) FailureLog.Write("dispatch.agent-reported-abnormal", correlation: correlation);
-            result = BuildSessionCompletion(session, tick, stopped, abnormal);
-        }
-        catch (Exception error) { FailureLog.Write("dispatch.compose-channel-completion", error, correlation); }
+        var result = BuildSessionCompletion(session, tick, completion == DispatchExecutionResult.Stopped, correlation);
         FinishRunPart(session, result, correlation, () =>
         {
-            session.UpdateLocal(phase: stopped ? "stopped" : abnormal ? "error" : "done", statusText: result.Summary);
+            session.UpdateLocal(phase: result.Stopped ? "stopped" : result.Abnormal ? "error" : "done", statusText: result.Summary);
             PublishSessionCompletion(session, result.Summary, correlation);
         });
     }
-
-    private static RunPartResult BuildSessionCompletion(RdpChannelSession session, RdpChannelTick tick, bool stopped, bool abnormal) =>
-        RunHostActions.BuildRemoteCompletion(session.DisplayName, tick.Status, session.Events, session.StallReasons, stopped, abnormal);
 
     private void PublishSessionCompletion(RdpChannelSession session, string summary, string commandId)
     {

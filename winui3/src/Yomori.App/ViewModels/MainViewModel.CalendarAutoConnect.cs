@@ -16,10 +16,10 @@ public sealed partial class MainViewModel
 
     // Only the admitted batch owns this session. Recheck on UI thread after each asynchronous
     // boundary, including inside any deferred FreeRDP teardown continuation.
-    private string? CalendarLaunchIssue(RdpChannelSession session, CalendarLaunchContext context, bool requireOnline = false, bool checkPlan = true)
+    private StartupFailure? CalendarLaunchIssue(RdpChannelSession session, CalendarLaunchContext context, bool requireOnline = false, bool checkPlan = true)
     {
         if (session.StopBeforeCommand || _runAbortRequested || !_runBatch.IsPending(session) ||
-            _runBatch.Id != context.BatchId) return "已停止";
+            _runBatch.Id != context.BatchId) return StartupFailure.Cancelled;
         if (!context.MatchesSession(session.InstanceId)) return "会话归属已变化";
         if (context.BatchId.Length > 0 && context.SessionId.Length == 0 &&
             !BindCalendarSession(session, context, context.BatchId))
@@ -110,7 +110,7 @@ public sealed partial class MainViewModel
 
     // A queue is for connection initiation only. Online channels do not wait on it, and
     // the 45-second online wait is outside the gate. Do not repair or log off accounts.
-    private async Task<string?> BeginCalendarConnectionAsync(RdpChannelSession session, CalendarLaunchContext context,
+    private async Task<StartupFailure?> BeginCalendarConnectionAsync(RdpChannelSession session, CalendarLaunchContext context,
         string commandId)
     {
         if (context.BatchId.Length == 0 || _runBatch.Id != context.BatchId)

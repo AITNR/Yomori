@@ -1621,9 +1621,11 @@ class SurfaceLifecycleChecks(unittest.TestCase):
             self.assertEqual(method_compact(VIEW, method).count("UnhookClient(oldClient)"), 1)
         check(VIEW, "DetachClient", "StallPreview?.Invalidate(this)", "UnhookClient(oldClient)", "RemoveFrameConsumer()",
               "Increment(ref _renderGeneration)", "ReleaseAvc444Presenter(", "ReleaseRenderer(releasingMount, retired: true)",
-              "RetireSoftRenderState()", "_presentTimer?.Stop()",
+              "ResetRetiredView()",
               absent=("oldClient.Dispose(", "_client.Dispose(", "Disconnect("))
-        check(VIEW, "Disconnect", "UnhookClient(oldClient)", "oldClient.Dispose()")
+        check(VIEW, "Disconnect", "UnhookClient(oldClient)", "oldClient.Dispose()", "ReleaseRenderer(", "ResetRetiredView()")
+        check(VIEW, 'ResetRetiredView', 'RetireSoftRenderState()', '_presentTimer?.Stop()', '_presentTimer = null',
+              '_frameSeq = 0', 'PartFrame.Source = null', 'KeysForwarded = 0', absent=('Dispose(', 'Disconnect('))
         check(CLIENT, "AddFrameConsumer", "Increment(ref _frameConsumers)", "ApplyDecodePause()")
         check(CLIENT, "RemoveFrameConsumer", "Decrement(ref _frameConsumers)", "ApplyDecodePause()")
 
@@ -2614,38 +2616,23 @@ class SurfaceLifecycleChecks(unittest.TestCase):
               "Interlocked.Increment(ref _pageGeneration)", "_returnTimer?.Stop()",
               "_returnTimer.Tick -= _returnTimerTick", "_returnTimer = null", "_returnTimerTick = null",
               "UnfreezeHosts()", "cell.CaptureView.Detach()", "cell.SetClient(null)")
-        check(PAGE, "PopOutSurface", "var windowTarget = SurfaceIdentity.NewWindowTarget()",
-              "SurfaceWindowLease.Shared.TryAcquire(channelId, client.ConnectionInstance,",
-              "windowTarget, out var leaseOwner)",
-              "VM.MarkSurfacePoppedOut(channelId, true)", "LayoutSurfaces()",
-              "new RdpChannelWindow(client, channelId, windowTarget)",
-              "createdWindow.Closed +=", "OnPopOutWindowClosed(", "createdWindow.Activate()")
-        check(PAGE, "PopOutSurface", "catch (Exception error)", "window?.Close()",
-              "FinishPopOutWindowClosed(")
-        check(PAGE, "FinishPopOutWindowClosed", "window.DetachView()",
-              "var releasedTarget = window?.WindowTarget ?? windowTarget",
-              "SurfaceWindowLease.Shared.Release(channelId, connectionInstance, releasedTarget, leaseOwner, out var connectionStillOwned)",
-              "currentClient?.ConnectionInstance == connectionInstance", "!connectionStillOwned",
-              "VM.MarkSurfacePoppedOut(channelId, false)",
-              "_pageAlive && pageGeneration == Volatile.Read(ref _pageGeneration)", "LayoutSurfaces()")
+        for page, refresh in ((PAGE, 'LayoutSurfaces'), (CHANNEL_PAGE, 'RefreshSurface')):
+            check(page, 'OnCellPopOut', 'SurfacePopOut.Open(VM, channelId, Volatile.Read(ref _pageGeneration),',
+                  'generation => _pageAlive && generation == Volatile.Read(ref _pageGeneration),', refresh)
+            self.assertNotIn('new RdpChannelWindow(', source(page))
+        check(PAGE, 'OnCellPopOut', 'VM.IsMstscaxCaptureMode', 'MstscaxCaptureWindow.Show(', 'return;', 'SurfacePopOut.Open(')
+        check('Views/SurfacePopOut.cs', 'Open', 'var connectionInstance = client.ConnectionInstance;',
+              'var windowTarget = SurfaceIdentity.NewWindowTarget()',
+              'SurfaceWindowLease.Shared.TryAcquire(channelId, connectionInstance, windowTarget, out var leaseOwner)',
+              'page.MarkSurfacePoppedOut(channelId, true)', 'refresh()',
+              'new RdpChannelWindow(client, channelId, windowTarget)',
+              'window.Closed +=', 'ReturnSurface()', 'window.Activate()')
         check(CHANNEL_PAGE, "BeginReturnTransition", "if (!_pageAlive || pageGeneration != Volatile.Read(ref _pageGeneration) || !ReferenceEquals(_freezeTransition, board))",
               "return;", "_hostsFrozen = false", "HideFreezeTransition()")
         check(CHANNEL_PAGE, "StartFreezeCacheTimer", "pageGeneration == Volatile.Read(ref _pageGeneration)",
               "RefreshFreezeCache()")
         check(CHANNEL_PAGE, "OnFreezeKeyTick", "if (!_pageAlive || !ReferenceEquals(sender, _freezeKeyWatcher))",
               "sender.Stop()", "return;")
-        check(CHANNEL_PAGE, "PopOutSurface", "var windowTarget = SurfaceIdentity.NewWindowTarget()",
-              "SurfaceWindowLease.Shared.TryAcquire(channelId, client.ConnectionInstance,",
-              "windowTarget, out var leaseOwner)",
-              "VM.MarkSurfacePoppedOut(channelId, true)", "RefreshSurface()",
-              "new RdpChannelWindow(client, channelId, windowTarget)",
-              "createdWindow.Closed +=", "OnPopOutWindowClosed(", "createdWindow.Activate()")
-        check(CHANNEL_PAGE, "FinishPopOutWindowClosed", "window.DetachView()",
-              "var releasedTarget = window?.WindowTarget ?? windowTarget",
-              "SurfaceWindowLease.Shared.Release(channelId, connectionInstance, releasedTarget, leaseOwner, out var connectionStillOwned)",
-              "currentClient?.ConnectionInstance == connectionInstance", "!connectionStillOwned",
-              "VM.MarkSurfacePoppedOut(channelId, false)",
-              "_pageAlive && pageGeneration == Volatile.Read(ref _pageGeneration)", "RefreshSurface()")
         check(CHANNEL_PAGE, "ShowFreezeTransition", "pageGeneration = Volatile.Read(ref _pageGeneration)",
               "if (!_pageAlive || pageGeneration != Volatile.Read(ref _pageGeneration) || !ReferenceEquals(_freezeTransition, board))", "return;",
               "MstscaxSharpFrame.Visibility = Visibility.Collapsed")
@@ -2733,17 +2720,14 @@ class SurfaceLifecycleChecks(unittest.TestCase):
             "View.DetachClient",
             where="Views/RdpChannelWindow.cs / Closed",
         )
-        for page, refresh in ((PAGE, "LayoutSurfaces()"), (CHANNEL_PAGE, "RefreshSurface()")):
-            with self.subTest(page=page):
-                check(page, "PopOutSurface", "VM.MarkSurfacePoppedOut(channelId, true)", refresh,
-                      "new RdpChannelWindow(client, channelId, windowTarget)",
-                      "createdWindow.Closed +=", "createdWindow.Activate()", "catch (Exception error)",
-                      "window?.Close()", "FinishPopOutWindowClosed(")
-                check(page, "FinishPopOutWindowClosed",
-                      "try { window.DetachView(); }", "catch (Exception error)",
-                      "SurfaceWindowLease.Shared.Release(",
-                      "currentClient?.ConnectionInstance == connectionInstance", "!connectionStillOwned",
-                      "VM.MarkSurfacePoppedOut(channelId, false)", refresh)
+        check('Views/SurfacePopOut.cs', 'Open', 'page.MarkSurfacePoppedOut(channelId, true)', 'refresh()',
+              'new RdpChannelWindow(client, channelId, windowTarget)', 'window.Closed +=', 'window.Activate()',
+              'catch (Exception error)', 'window?.Close()', 'catch (Exception closeError)', 'ReturnSurface()',
+              'void ReturnSurface()', 'try { window?.DetachView(); }', 'catch (Exception error)',
+              'var releasedTarget = window?.WindowTarget ?? windowTarget;',
+              'if (!SurfaceWindowLease.Shared.Release(channelId, connectionInstance, releasedTarget, leaseOwner, out var connectionStillOwned)) return;',
+              'page.GetSurfaceClient(channelId)?.ConnectionInstance == connectionInstance', '!connectionStillOwned',
+              'page.MarkSurfacePoppedOut(channelId, false)', 'if (!current(pageGeneration)) return;', 'refresh()')
         check(VIEW, "DetachClient", "try", "oldClient.StallPreview?.Invalidate(this)",
               "finally", "UnhookClient(oldClient)",
               "oldClient.RemoveFrameConsumer()", "oldClient.SurfaceLifecycle?.Invoke(false)", "_client = null",

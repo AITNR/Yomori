@@ -341,7 +341,7 @@ class LogLifecycleChecks(unittest.TestCase):
             "_pipeline.Append(line, raw,",
             "var claimed = false;",
             "var canonical = !claimed && captureId.Length > 0",
-            "ExternalLogFilter.ShouldArchive(projected.Level)",
+            "ExternalLogFilter.CanClaimCapture(projected, projected.Text)",
             "projected.ErrorCaptureId = canonical ? captureId : string.Empty;",
             "if (canonical) claimed = true;",
         )
@@ -363,10 +363,11 @@ class LogLifecycleChecks(unittest.TestCase):
         self.assertNotIn("RawCaptureId = template.RawCaptureId", shape)
         self.assert_ordered(shape, "ClaimRuleCapture(template, line)", "RawCaptureId = rawCaptureId")
         claim = member("AgentLogProjector", "ClaimRuleCapture")
+        self.assertIn('ShouldArchive(line.Level) && (text.Length > 0 || line.ArchiveText.Length > 0)', source('ExternalLogFilter'))
         self.assert_ordered(
             claim,
             "template.RawCaptureId.Length == 0",
-            "ExternalLogFilter.ShouldArchive(line.Level)",
+            "!ExternalLogFilter.CanClaimCapture(line, line.PanelText)",
             "return _capturedSources.TryAdd(template, CapturedSourceMarker);",
         )
         self.assertIn("ConditionalWeakTable<LogFrame, object> _capturedSources", projector)

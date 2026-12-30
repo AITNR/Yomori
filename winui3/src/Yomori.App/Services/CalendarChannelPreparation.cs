@@ -41,9 +41,9 @@ internal static class CalendarChannelPreparation
 
     // Serialize only real connection initiation. Online fast-path and the later authenticated
     // agent wait remain with PrepareAsync. A gate timeout does not cancel the current owner's work.
-    internal static async Task<string?> WithConnectionGateAsync(SemaphoreSlim connectionGate,
-        TimeSpan deadline, Func<bool, string?> issue, Func<bool> online, Func<Task<bool>> readPolicyProven,
-        Func<bool, Stopwatch, TimeSpan, Task<string?>> initiate, Action<Exception> reportFailure)
+    internal static async Task<StartupFailure?> WithConnectionGateAsync(SemaphoreSlim connectionGate,
+        TimeSpan deadline, Func<bool, StartupFailure?> issue, Func<bool> online, Func<Task<bool>> readPolicyProven,
+        Func<bool, Stopwatch, TimeSpan, Task<StartupFailure?>> initiate, Action<Exception> reportFailure)
     {
         var elapsed = Stopwatch.StartNew();
         while (!await connectionGate.WaitAsync(250))
@@ -70,8 +70,8 @@ internal static class CalendarChannelPreparation
         finally { connectionGate.Release(); }
     }
 
-    internal static async Task<string?> PrepareAsync(Func<string?> issue, Func<bool> online,
-        Func<Task<string?>> connect, Func<Task<bool>> waitOnline)
+    internal static async Task<StartupFailure?> PrepareAsync(Func<StartupFailure?> issue, Func<bool> online,
+        Func<Task<StartupFailure?>> connect, Func<Task<bool>> waitOnline)
     {
         if (issue() is { } before) return before;
         if (online()) return issue();

@@ -10,6 +10,15 @@ namespace Yomori.UseCases.Editing;
 /// <summary>任务开关的一次目标值和回滚值。</summary>
 public readonly record struct TaskToggleChange(TaskConfig Task, bool Enabled, bool Previous);
 
+internal static class TaskEditPolicy
+{
+    // Configuration patches edit saved settings; live queue operations also require an idle runner.
+    internal static bool CanPatch(bool applying) => !applying;
+    internal static TaskToggleFailureReason Live(bool running, bool applying) =>
+        running ? TaskToggleFailureReason.Running : !CanPatch(applying)
+            ? TaskToggleFailureReason.ConfigInProgress : TaskToggleFailureReason.None;
+}
+
 /// <summary>任务开关协调器需要的宿主能力，由主视图模型提供。</summary>
 public interface ITaskToggleHost
 {
@@ -78,13 +87,10 @@ public sealed class ApplyTaskToggles
             return TaskToggleApplyResult.Success;
         }
 
-        var rejected = _host.IsRunning
-            ? TaskToggleFailureReason.Running
-            : _host.IsApplyingConfig
-                ? TaskToggleFailureReason.ConfigInProgress
-                : changes.Any(change => !_host.ContainsTask(change.Task) || _host.IsFinishTask(change.Task))
-                    ? TaskToggleFailureReason.InvalidTask
-                    : TaskToggleFailureReason.None;
+        var rejected = TaskEditPolicy.Live(_host.IsRunning, _host.IsApplyingConfig);
+        if (rejected == TaskToggleFailureReason.None &&
+            changes.Any(change => !_host.ContainsTask(change.Task) || _host.IsFinishTask(change.Task)))
+            rejected = TaskToggleFailureReason.InvalidTask;
         if (rejected != TaskToggleFailureReason.None)
         {
             _host.WriteValidationFailure("task-edit.task-toggle-" + RejectionName(rejected), correlation, changes.Count);

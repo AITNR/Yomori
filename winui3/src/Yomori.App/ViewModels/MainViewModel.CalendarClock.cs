@@ -407,32 +407,8 @@ public sealed partial class MainViewModel
         return _calendarSlots;
     }
 
-    private bool CalendarSlotFullyRun(DateOnly day, CalendarSlot slot)
-    {
-        if (_calendarDocument?.Runs is not { } runs) return false;
-        var dayKey = DailyCalendar.Key(day);
-        var slotId = slot.Id.Trim();
-        var dayRuns = runs.Where(run => run is not null &&
-            string.Equals(run.Day, dayKey, StringComparison.Ordinal)).ToList();
-        if (dayRuns.Any(run => run.SlotId == "*" || run.ChannelId == "*")) return true;
-
-        var required = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var queue in slot.Queues ?? new List<CalendarQueue>())
-        {
-            if (queue is not { Enabled: true }) continue;
-            if (queue.Entries is not { } entries || !entries.Any(entry => entry is { Enabled: true })) continue;
-            required.Add(TaskScopePlanner.NormalizeId(queue.ChannelId));
-        }
-        if (required.Count == 0) return false;
-
-        var ran = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var run in dayRuns)
-        {
-            if (!string.Equals(run.SlotId, slotId, StringComparison.OrdinalIgnoreCase)) continue;
-            ran.Add(TaskScopePlanner.NormalizeId(run.ChannelId));
-        }
-        return required.IsSubsetOf(ran);
-    }
+    private bool CalendarSlotFullyRun(DateOnly day, CalendarSlot slot) =>
+        CalendarSchedule.FullyRun(day, slot, _calendarDocument?.Runs);
 
     private void RequestCalendarStart()
     {

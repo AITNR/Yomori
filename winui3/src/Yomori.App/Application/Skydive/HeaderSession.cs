@@ -16,9 +16,7 @@ internal sealed partial class CodexSessionCoordinator
     internal int? TryBeginHeader(CodexWindow window, SkydiveConfig config, bool external, bool otherWork)
     {
         if (HeaderOwns || HeaderStopping || Busy || Blocked || Preview != null || InputUncertain ||
-            !config.Enabled || window.Controlled && !config.ControlEnabled || !window.Target.Current ||
-            (external || !window.Controlled) && (otherWork || window.ReferenceExpired) ||
-            external && (!config.ExternalEnabled || !window.Controlled || window.Monitor)) return null;
+            !SkyWindowChoices.MayStart(window, config, external, otherWork)) return null;
         HeaderTarget = window;
         HeaderConfig = config;
         return ++HeaderGeneration;
@@ -28,6 +26,25 @@ internal sealed partial class CodexSessionCoordinator
         !HeaderStopping && ReferenceEquals(window, HeaderTarget) && ReferenceEquals(config, HeaderConfig) &&
         ControlPolicy.CanContinue(config.Enabled, window.Controlled, config.ControlEnabled, manualLock, totalLock) &&
         window.Target.Current;
+
+    internal async Task<(CodexAccount Owner, SkyRunControl Control)> PrepareHeaderAsync(int generation,
+        CodexWindow window, SkydiveConfig config, bool console, Action validate, Func<bool> locked,
+        Func<Task<SkyAudioInput?>> device, Func<CodexFrame, CancellationToken, Task> show, CancellationToken ct)
+    {
+        validate();
+        if (SkyWindowChoices.Restriction(window, locked()) is string reason) throw new CodexFailure(reason, CodexIssue.Target);
+        SkydiveEngine.Validate(config.RealtimeModel, config.ReasoningEffort);
+        var owner = await RequireWorkspaceAsync(ct);
+        validate();
+        var selected = await device();
+        validate();
+        await PreviewAsync(window, validate, show, ct, desktopControl: console && window.Monitor, localConsole: console);
+        validate();
+        if (!CanDrive) throw new CodexFailure(InputUncertain ? FreeRdpChannelInput.UncertainMessage :
+            "请确认目标在前台且使用同构建代理。", CodexIssue.Target);
+        return (owner, AttachControl(generation, new SkyRunControl(selected?.Id)
+            { LineInput = selected?.Line == true, LocalConsole = console }));
+    }
 
     internal SkyRunControl AttachControl(int generation, SkyRunControl control)
     {

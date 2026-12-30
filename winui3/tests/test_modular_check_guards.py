@@ -294,10 +294,10 @@ class OfflineGuardTests(unittest.TestCase):
         with self.subTest(change="online-only-auto-connects"):
             self.calendar_check(
                 "host", "test_only_calendar_connect_policy_may_start_automatic_connection",
-                "            Func<Task<string?>> connect = policy == ChannelLaunchPolicy.CalendarConnect\n"
+                "            Func<Task<StartupFailure?>> connect = policy == ChannelLaunchPolicy.CalendarConnect\n"
                 "                ? () => BeginCalendarConnectionAsync(session, calendar, commandId)\n"
-                "                : () => Task.FromResult<string?>(\"跳过：会话代理已离线\");",
-                "            Func<Task<string?>> connect = "
+                "                : () => Task.FromResult<StartupFailure?>(\"跳过：会话代理已离线\");",
+                "            Func<Task<StartupFailure?>> connect = "
                 "() => BeginCalendarConnectionAsync(session, calendar, commandId);")
         with self.subTest(change="non-calendar-connect-skips-context-binding"):
             self.calendar_check(

@@ -36,18 +36,6 @@ internal sealed record CodexTarget(string Channel, string Name, string Host, str
     }
 }
 
-internal enum SkyScope { Preview, Window, SessionDesktop }
-
-internal sealed record CodexWindow(CodexTarget Target, string Exe, string Reference, string Label, long ListedAt, SkyScope Scope = SkyScope.Preview, bool Foreground = false)
-{
-    internal bool Controlled => Scope != SkyScope.Preview;
-    internal bool Monitor => Scope == SkyScope.SessionDesktop && Exe == "Yomori.SessionDesktop" && Reference.Length == 0;
-    internal static CodexWindow Desktop(CodexTarget target) => new(target, "Yomori.SessionDesktop", "", "整个副会话桌面", Environment.TickCount64, SkyScope.SessionDesktop, true);
-    // Agent references last 30 s. Leave room for capability checks and the capture gate.
-    internal bool ReferenceExpired => Environment.TickCount64 - ListedAt >= 27_000;
-    public override string ToString() => Label;
-}
-
 // A private, explicitly scoped GPU slot, not an MCP subscription. Lives from local preview to end of consent.
 internal sealed partial class WindowGpuCapture : IDisposable
 {
@@ -261,7 +249,7 @@ internal sealed partial class WindowGpuCapture : IDisposable
         }
     }
 
-    internal bool IsTestWindow => Window.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase);
+    internal bool IsTestWindow => Window.IsProbe;
 
     internal async Task<SkyReceipt> CheckProbeAsync(CancellationToken ct)
     {

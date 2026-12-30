@@ -22,7 +22,7 @@ public sealed partial class SettingsPage
         {
             new NumberField(ShutdownDelayBox, 0, 86400, () => VM.CaptureSettingsUiSnapshot().ShutdownDelaySeconds,
                 value => VM.SetShutdownDelaySeconds(value)),
-            new NumberField(ConnectTimeoutBox, 15, 600, () => VM.CaptureSettingsUiSnapshot().ConnectTimeoutSeconds,
+            new NumberField(ConnectTimeoutBox, Models.RdpConfig.MinConnectTimeout, Models.RdpConfig.MaxConnectTimeout, () => VM.CaptureSettingsUiSnapshot().ConnectTimeoutSeconds,
                 value => VM.SetConnectTimeoutSeconds(value)),
             new NumberField(ExternalLogKeepBox, 1, 365, () => VM.CaptureSettingsUiSnapshot().ExternalLogKeepFiles,
                 SaveExternalLogKeep),

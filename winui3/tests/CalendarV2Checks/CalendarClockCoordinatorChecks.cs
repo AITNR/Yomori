@@ -26,6 +26,15 @@ internal static class CalendarClockCoordinatorChecks
     private static void CheckClaimRevalidation(Action<bool, string> check)
     {
         var day = new DateOnly(2026, 12, 28);
+        var reminder = Slot(" daily ", "08:00");
+        var one = new CalendarRun { Day = DailyCalendar.Key(day), SlotId = "DAILY", ChannelId = " X " };
+        check(CalendarSchedule.FullyRun(day, reminder, [one]) && !CalendarSchedule.FullyRun(day.AddDays(1), reminder, [one]),
+            "Missed-slot checks normalize channel ids and reject previous dates");
+        reminder.Queues.Add(new CalendarQueue { ChannelId = "y", Entries = [new CalendarEntry { Enabled = true }] });
+        check(!CalendarSchedule.FullyRun(day, reminder, [one]), "A partial claim cannot suppress the reminder");
+        one.ChannelId = "*";
+        check(CalendarSchedule.FullyRun(day, reminder, [one]) && !CalendarSchedule.FullyRun(day, reminder, null),
+            "Whole-day claims and missing records are distinct");
         var handledDay = day.AddDays(-1);
         var handled = new HashSet<string> { "old" };
         var announced = new HashSet<string> { "old" };

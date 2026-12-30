@@ -15,9 +15,15 @@ using Microsoft.UI.Xaml;
 
 namespace Yomori.Services;
 
+internal sealed record RelativeMousePort(Func<string, string> Name, Func<string, bool> Locked,
+    Func<string, AgentSessionServer?> Server, Func<string, AgentSessionServer, CodexObservationGuard.Target?> Target,
+    Action<string> Log);
+
 internal sealed class RelativeMouseController : IDisposable
 {
     public static RelativeMouseController Instance { get; } = new();
+    private RelativeMousePort? _port;
+    internal void Attach(RelativeMousePort port) => _port ??= port;
 
     private const int WhMouseLl = 14;
     private const int WmInput = 0x00FF;
@@ -112,26 +118,27 @@ internal sealed class RelativeMouseController : IDisposable
             return false;
         }
 
-        var vm = App.ViewModel;
-        var displayName = vm.ChannelDisplayName(channelId);
-        if (vm.IsSurfaceInputLocked(channelId))
+        if (_port is not { } port) return false;
+        var displayName = port.Name(channelId);
+        void Log(string message) => port.Log($"[通道：{displayName}] {message}");
+        if (port.Locked(channelId))
         {
-            vm.AppendLog($"[通道：{displayName}] 画面输入已锁定，请先解锁再开启相对鼠标模式。");
+            Log("画面输入已锁定，请先解锁再开启相对鼠标模式。");
             return false;
         }
         if (MstscaxVisibilityGate.IsSuspended)
         {
             return false;
         }
-        var server = vm.TryGetAgentServer(channelId);
+        var server = port.Server(channelId);
         if (server is not { IsOnline: true })
         {
-            vm.AppendLog($"[通道：{displayName}] 会话代理离线，无法开启相对鼠标模式。");
+            Log("会话代理离线，无法开启相对鼠标模式。");
             return false;
         }
         if (!server.SupportsRelativeMouse)
         {
-            vm.AppendLog($"[通道：{displayName}] 相对鼠标模式需要 Rust {AgentSessionServer.MinimumRelativeMouseVersion}+ 会话代理（当前 {server.Implementation} {server.AgentVersion}），请在设置页重新部署代理并重连。");
+            Log($"相对鼠标模式需要 Rust {AgentSessionServer.MinimumRelativeMouseVersion}+ 会话代理（当前 {server.Implementation} {server.AgentVersion}），请在设置页重新部署代理并重连。");
             return false;
         }
         if (canStayActive is not null && !canStayActive())
@@ -144,14 +151,12 @@ internal sealed class RelativeMouseController : IDisposable
             Exit(null);
         }
 
-        var channel = vm.Config.Rdp.Channels.FirstOrDefault(c => c != null && string.Equals(c.Id, channelId, StringComparison.OrdinalIgnoreCase));
-        if (channel == null) return false;
-        var sharing = CodexObservationGuard.BeginRelative(ChannelControlTarget.Resolve(
-            channelId, channel.User, Models.RdpTargets.IsLocal(channel.Host), server));
+        if (port.Target(channelId, server) is not { } target) return false;
+        var sharing = CodexObservationGuard.BeginRelative(target);
         if (sharing.Blocked)
         {
             sharing.Dispose();
-            vm.AppendLog($"[通道：{displayName}] {CodexObservationGuard.BusyReason}");
+            Log(CodexObservationGuard.BusyReason);
             return false;
         }
         try { beforeEnter?.Invoke(); }
@@ -175,7 +180,7 @@ internal sealed class RelativeMouseController : IDisposable
         if (!EnsureRawInputWindow(channelId) || !RegisterRawMouse(channelId))
         {
             CleanupHandles(releaseRemote: false);
-            vm.AppendLog($"[通道：{displayName}] 无法注册 Raw Input 相对鼠标采集。");
+            Log("无法注册 Raw Input 相对鼠标采集。");
             return false;
         }
 
@@ -184,7 +189,7 @@ internal sealed class RelativeMouseController : IDisposable
         {
             FailureLog.Write("rel-mouse.get-module", correlation: channelId, code: Marshal.GetLastPInvokeError());
             CleanupHandles(releaseRemote: false);
-            vm.AppendLog($"[通道：{displayName}] 无法获取模块句柄，未能开启相对鼠标模式。");
+            Log("无法获取模块句柄，未能开启相对鼠标模式。");
             return false;
         }
 
@@ -193,7 +198,7 @@ internal sealed class RelativeMouseController : IDisposable
         {
             FailureLog.Write("rel-mouse.install-mouse-hook", correlation: channelId, code: Marshal.GetLastPInvokeError());
             CleanupHandles(releaseRemote: false);
-            vm.AppendLog($"[通道：{displayName}] 鼠标锁定钩子挂载失败。");
+            Log("鼠标锁定钩子挂载失败。");
             return false;
         }
 
@@ -203,7 +208,7 @@ internal sealed class RelativeMouseController : IDisposable
         {
             FailureLog.Write("rel-mouse.install-escape-hook", correlation: channelId);
             CleanupHandles(releaseRemote: false);
-            vm.AppendLog($"[通道：{displayName}] 退出快捷键监听挂载失败，已取消锁定光标以防无法退出。");
+            Log("退出快捷键监听挂载失败，已取消锁定光标以防无法退出。");
             return false;
         }
 
@@ -238,7 +243,7 @@ internal sealed class RelativeMouseController : IDisposable
 
         _active = true;
         onEntered?.Invoke();
-        vm.AppendLog($"[通道：{displayName}] 已开启相对鼠标模式（按 F9 或 Ctrl+Alt 退出，失焦自动解除）。");
+        Log("已开启相对鼠标模式（按 F9 或 Ctrl+Alt 退出，失焦自动解除）。");
         ActiveChannelChanged?.Invoke(this, channelId);
         return true;
     }
@@ -271,8 +276,7 @@ internal sealed class RelativeMouseController : IDisposable
 
         if (!string.IsNullOrEmpty(reason) && !string.IsNullOrEmpty(prevChannel))
         {
-            var displayName = App.ViewModel.ChannelDisplayName(prevChannel);
-            App.ViewModel.AppendLog($"[通道：{displayName}] {reason}");
+            if (_port is { } port) port.Log($"[通道：{port.Name(prevChannel)}] {reason}");
         }
 
         ActiveChannelChanged?.Invoke(this, null);
@@ -454,7 +458,7 @@ internal sealed class RelativeMouseController : IDisposable
             Exit("应用弹窗已打开，已自动退出相对鼠标模式");
             return;
         }
-        if (_relativeOwner?.Token.IsCancellationRequested == true || App.ViewModel.IsSurfaceInputLocked(_channelId))
+        if (_relativeOwner?.Token.IsCancellationRequested == true || _port is not { } port || port.Locked(_channelId))
         {
             Exit("画面输入已锁定，已自动退出相对鼠标模式");
             return;
@@ -464,7 +468,7 @@ internal sealed class RelativeMouseController : IDisposable
             Exit("画面状态变化，已自动退出相对鼠标模式");
             return;
         }
-        var server = App.ViewModel.TryGetAgentServer(_channelId);
+        var server = port.Server(_channelId);
         if (server is not { IsOnline: true, SupportsRelativeMouse: true } || !ReferenceEquals(server, _activeServer))
         {
             Exit("通道会话代理已断开或重连，已自动退出相对鼠标模式");

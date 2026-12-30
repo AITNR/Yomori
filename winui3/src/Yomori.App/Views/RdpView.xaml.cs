@@ -528,37 +528,7 @@ namespace Yomori.Views
             _occlusionLogged = false;
             ReleaseAvc444Presenter(oldClient?.DiagnosticChannelId, releasingMount, retired: true);
             ReleaseRenderer(releasingMount, retired: true);
-            _initQueued = false;
-            System.Threading.Interlocked.Exchange(ref _initQueueRejected, 0);
-            _d3dFailed = false;
-            _avc444Failed = false;
-            _lastDirectOverlay = null;
-            _renderPathLogged = false;
-            _statsWindowStart = 0;
-            System.Threading.Interlocked.Exchange(ref _frameArrivals, 0);
-            System.Threading.Interlocked.Exchange(ref _maxArrivalGapMs, 0);
-            _phaseStats.Reset();
-            RetireSoftRenderState();
-            _presentTimer?.Stop();
-            _presentTimer = null;
-            _pendingFirstFrame = false;
-            _pendingFirstFrameTries = 0;
-            _endingOverlayShown = false;
-            _lastFrameArrivedTick = 0;
-            _frameSeq = 0;
-            _stallPaintSeq = 0;
-            _presentedSeq = 0;
-            _windowStartFrames = 0;
-            _directFramesInWindow = 0;
-            _lastGfxState = -1;
-            _lastDvcCount = 0;
-            PartFrame.Source = null;
-            PartFrame.Visibility = Visibility.Collapsed;
-            PartPanel.Visibility = Visibility.Collapsed;
-            PartViewbox.Visibility = Visibility.Collapsed;
-            FramesRendered = 0;
-            KeysForwarded = 0;
-            ShowOverlay("未连接", progress: false);
+            ResetRetiredView();
         }
 
         /// <summary>断开会话并复位画面。幂等。</summary>
@@ -586,6 +556,11 @@ namespace Yomori.Views
             _occlusionLogged = false;
             ReleaseAvc444Presenter(oldClient.DiagnosticChannelId, releasingMount, retired: true);
             ReleaseRenderer(releasingMount, retired: true);
+            ResetRetiredView();
+        }
+
+        private void ResetRetiredView()
+        {
             _initQueued = false;
             System.Threading.Interlocked.Exchange(ref _initQueueRejected, 0);
             _d3dFailed = false;

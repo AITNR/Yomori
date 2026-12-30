@@ -162,7 +162,7 @@ internal static class McpTaskStartChecks
 
     private sealed class Host : IMcpStartHost
     {
-        public Yomori.Services.CodexObservationGuard.Writer BeforeChannelWork(IEnumerable<RdpChannel> channels) =>
+        public Yomori.Services.IChannelControlLease BeforeChannelWork(IEnumerable<RdpChannel> channels) =>
             Yomori.Services.CodexObservationGuard.BeginWrite(channels.Select(c =>
                 new Yomori.Services.CodexObservationGuard.Target(c.Id, c.User)).ToArray());
         public IReadOnlyList<RdpChannel> Channels { get; } =

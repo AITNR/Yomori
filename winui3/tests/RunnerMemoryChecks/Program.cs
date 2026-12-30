@@ -1751,6 +1751,7 @@ static async Task TestLegacyMasRunnerCompatibility()
     await runner.RunAsync().WaitAsync(TimeSpan.FromSeconds(15));
 
     Assert(finishedCount == 1, "runner settles the batch once");
+    Assert(runner.CompletionReason == ScriptRunner.EndReason.Failed, "Legacy task errors are not user stops");
     List<TaskCompletedInfo> snapshot;
     lock (completed) snapshot = completed.ToList();
     Equal(3, snapshot.Count, "runner reports each effective task once");
@@ -2566,6 +2567,9 @@ sealed class PollFailureGateway : IRdpChannelGateway
     public void ResetStatus(string commandId) { }
     public RdpStatus? TryReadStatus() => StatusError ? throw new IOException("status is temporarily unreadable") : Status;
     internal bool AcceptStop { get; set; } = true;
+    internal Func<string, AckFrame?>? ReadAck { get; set; }
+    public bool SupportsAck => ReadAck != null;
+    public AckFrame? TryReadAck(string commandId) => ReadAck?.Invoke(commandId);
     public bool WriteStop(string commandId, bool emergency) => AcceptStop;
     internal List<(string Command, bool ScriptOnly)> Stops { get; } = [];
     public bool WriteStop(string commandId, bool emergency, bool stopScriptOnly)

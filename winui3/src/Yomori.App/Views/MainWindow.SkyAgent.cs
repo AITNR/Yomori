@@ -50,8 +50,8 @@ public sealed partial class MainWindow : ISkyDelegationHost
             var rows = await DriveSession.ListAsync(target, token);
             token.ThrowIfCancellationRequested();
             if (!Allowed()) return [];
-            var choices = DriveTargets(rows, true).Where(w => w.Controlled &&
-                DriveRestriction(w, null, VM.IsSurfaceInputLocked(target.Channel)) == null).ToList();
+            var choices = SkyWindowChoices.Candidates(rows, true, includeDesktop: true).Where(w => w.Controlled &&
+                SkyWindowChoices.Restriction(w, VM.IsSurfaceInputLocked(target.Channel)) == null).ToList();
             if (choices.Count == 0) FailureLog.Write("sky.target-no-foreground", correlation: target.Channel,
                 level: FailureLog.Level.Info, localOnly: true, coalesce: true);
             return choices;

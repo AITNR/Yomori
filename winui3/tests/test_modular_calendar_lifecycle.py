@@ -1373,11 +1373,9 @@ class CalendarLifecycleTests(unittest.TestCase):
                     "var calendarGeneration = calendar is not null ? conditionalWriter?.CurrentGeneration : null;",
                     "if (calendar is not null && calendarGeneration is null)",
                     "await probe.ProbeTaskStallAsync(g)",
-                    "calendar.MayHaveSent = true;", "var sent = RunHostActions.AttemptCommandWrite(",
-                    "() => session.TryWriteCommand(command.Id, onTransportWritten =>",
-                    "(calendarGeneration ?? stallGeneration) is { } dispatchGeneration",
-                    "gateway.WriteConditionalCommand(command, dispatchGeneration, onTransportWritten, out conditionalFailure)",
-                    "receipt => ObserveDispatchFact(session, DispatchFactKind.WriteFailed",
+                    'calendar.MayHaveSent = true;', 'WriteRemoteCommand(session, command,',
+                    'calendarGeneration ?? stallGeneration, TransportStillOwned,',
+                    'stage => ObserveDispatchFact(session, DispatchFactKind.WriteFailed',
                     "if (!RunHostActions.ShouldAwaitCommandReceipt(sent, transportWritten)) { await RunOnUiThreadAsync(() => { "
                     "if (calendar is not null && _runBatch.IsPending(session) && "
                     "CalendarSessionOwnedBy(session, calendar, _runBatch.Id) && "
@@ -1390,6 +1388,11 @@ class CalendarLifecycleTests(unittest.TestCase):
                     "calendar.Rejected = true; calendar.MayHaveSent = false; } }, commandId, \"calendar-ack-rejected\");",
                     "DispatchFactKind.TimedOut")
         self.assertEqual(re.findall(r"calendar\.MayHaveSent\s*=\s*(\w+)", core), ["true", "false", "false"])
+        transport = cs.collapse_ws(cs.read_text(cs.APP / 'Application/Runs/RemoteDispatch.cs'))
+        self.assertIn('var sent = RunHostActions.AttemptCommandWrite( () => session.TryWriteCommand(command.Id, '
+                      'onTransportWritten => generation is { } dispatchGeneration ? '
+                      'gateway.WriteConditionalCommand(command, dispatchGeneration, onTransportWritten, out conditionalFailure) '
+                      ': gateway.WriteCommand(command, onTransportWritten), out transportWritten, stillOwned)', transport)
 
     def test_clock_jump_power_and_stale_callbacks_invalidate_old_generation(self):
         flow(self.clock, "OnCalendarPowerModeChanged",
@@ -1514,7 +1517,7 @@ class CalendarLifecycleTests(unittest.TestCase):
         ):
             self.assertIn(token, cs.collapse_ws(context))
         flow(self.connect, "CalendarLaunchIssue",
-             "_runBatch.Id != context.BatchId) return \"已停止\";",
+             "_runBatch.Id != context.BatchId) return StartupFailure.Cancelled;",
              "if (session.HasCommand && (context.CommandId.Length == 0 || "
              "!string.Equals(session.CommandId, context.CommandId, StringComparison.Ordinal))) "
              "return \"指令归属已变化\";",
@@ -1557,9 +1560,9 @@ class CalendarLifecycleTests(unittest.TestCase):
     def test_only_calendar_connect_policy_may_start_automatic_connection(self):
         core = cs.method_code(self.host, "RunChannelCoreAsync")
         flow(self.host, "RunChannelCoreAsync",
-             "Func<Task<string?>> connect = policy == ChannelLaunchPolicy.CalendarConnect",
+             "Func<Task<StartupFailure?>> connect = policy == ChannelLaunchPolicy.CalendarConnect",
              "? () => BeginCalendarConnectionAsync(session, calendar, commandId)",
-             ": () => Task.FromResult<string?>(\"跳过：会话代理已离线\")",
+             ": () => Task.FromResult<StartupFailure?>(\"跳过：会话代理已离线\")",
              "var failure = await CalendarChannelPreparation.PrepareAsync(",
              "() => CalendarLaunchIssue(session, calendar),",
              "() => _agentSessions.IsOnline(channel),",
@@ -1582,8 +1585,8 @@ class CalendarLifecycleTests(unittest.TestCase):
                     "var lateIssue = calendar is null ? null : CalendarLaunchIssue(session, calendar, requireOnline: true);",
                     "if (session.StopBeforeCommand || lateIssue is not null)",
                     "if (calendar is not null) calendar.MayHaveSent = true;",
-                    "RunHostActions.AttemptCommandWrite(",
-                    "() => session.TryWriteCommand(command.Id, onTransportWritten =>")
+                    'WriteRemoteCommand(session, command,',
+                    'calendarGeneration ?? stallGeneration, TransportStillOwned,')
         self.assertLess(core.index("!calendar.TryBindCommand(commandId)"),
                         core.index("calendar.MayHaveSent = true;"))
         self.assertNotIn("TryBindCommand", core[core.index("DispatchFactKind.WriteStarted"):])

@@ -3,7 +3,6 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Threading.Tasks;
@@ -2026,7 +2025,7 @@ public sealed partial class RdpMultiViewPage : Page
                     content.Offset(-bounds.X, -bounds.Y);
                     try
                     {
-                        encoded[i] = CropAndEncodeFreezePair(screen, content);
+                        encoded[i] = FreezeFrameEncoder.Encode(screen, content);
                         if (encoded[i] is not null) EndFreezeFailure("encode", attempt, cell.Slot);
                     }
                     catch (Exception error) {
@@ -2445,143 +2444,6 @@ public sealed partial class RdpMultiViewPage : Page
         }
     }
 
-    /// <summary>
-    /// 从大图里裁出一格，缩到 1/2 后生成两张 PNG：一张清晰、一张高斯近似模糊。
-    ///
-    /// <para>为什么要两张：拖动过渡需要「先清晰、再慢慢模糊」。只有模糊版的话，
-    /// 一进去就是糊的，没有过渡感。</para>
-    /// </summary>
-    private static (byte[] Sharp, byte[] Blurred)? CropAndEncodeFreezePair(Bitmap source, Rectangle rect)
-    {
-        var sourceRect = Rectangle.Intersect(rect, new Rectangle(0, 0, source.Width, source.Height));
-        if (sourceRect.Width < 8 || sourceRect.Height < 8)
-        {
-            return null;
-        }
-
-        var width = Math.Max(8, sourceRect.Width / 2);
-        var height = Math.Max(8, sourceRect.Height / 2);
-
-        using var small = new Bitmap(width, height, PixelFormat.Format32bppArgb);
-        using (var graphics = Graphics.FromImage(small))
-        {
-            graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            graphics.DrawImage(source, new Rectangle(0, 0, width, height), sourceRect, GraphicsUnit.Pixel);
-        }
-
-        byte[] sharp;
-        using (var stream = new MemoryStream())
-        {
-            small.Save(stream, ImageFormat.Png);
-            sharp = stream.ToArray();
-        }
-
-        BoxBlur(small, radius: 6, passes: 3);
-        using var blurred = new MemoryStream();
-        small.Save(blurred, ImageFormat.Png);
-        return (sharp, blurred.ToArray());
-    }
-
-    /// <summary>
-    /// 三次箱式模糊近似高斯（原地）。每次「水平一遍 + 垂直一遍」是一遍，
-    /// 三遍的卷积核已经非常接近高斯分布，但比真高斯快得多。
-    /// </summary>
-    private static void BoxBlur(Bitmap bitmap, int radius, int passes)
-    {
-        var width = bitmap.Width;
-        var height = bitmap.Height;
-        if (width <= 1 || height <= 1 || radius <= 0)
-        {
-            return;
-        }
-
-        radius = Math.Min(radius, Math.Min(width, height) / 2);
-        if (radius <= 0)
-        {
-            return;
-        }
-
-        var rect = new Rectangle(0, 0, width, height);
-        var data = bitmap.LockBits(rect, ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
-        try
-        {
-            var stride = data.Stride;
-            var buffer = new byte[stride * height];
-            Marshal.Copy(data.Scan0, buffer, 0, buffer.Length);
-
-            var scratch = new byte[buffer.Length];
-            for (var pass = 0; pass < passes; pass++)
-            {
-                BlurAxis(buffer, scratch, width, height, stride, radius, horizontal: true);
-                BlurAxis(scratch, buffer, width, height, stride, radius, horizontal: false);
-            }
-
-            Marshal.Copy(buffer, 0, data.Scan0, buffer.Length);
-        }
-        finally
-        {
-            bitmap.UnlockBits(data);
-        }
-    }
-
-    /// <summary>沿一个方向做滑动窗口均值（可分离卷积的一半）。</summary>
-    private static void BlurAxis(byte[] source, byte[] destination, int width, int height, int stride, int radius, bool horizontal)
-    {
-        var window = radius * 2 + 1;
-
-        if (horizontal)
-        {
-            for (var y = 0; y < height; y++)
-            {
-                var rowStart = y * stride;
-                for (var channel = 0; channel < 4; channel++)
-                {
-                    var sum = 0;
-                    // 初始化窗口（边界按最左像素延展）
-                    for (var k = -radius; k <= radius; k++)
-                    {
-                        var x = Math.Clamp(k, 0, width - 1);
-                        sum += source[rowStart + x * 4 + channel];
-                    }
-
-                    for (var x = 0; x < width; x++)
-                    {
-                        destination[rowStart + x * 4 + channel] = (byte)(sum / window);
-
-                        var outX = Math.Clamp(x - radius, 0, width - 1);
-                        var inX = Math.Clamp(x + radius + 1, 0, width - 1);
-                        sum += source[rowStart + inX * 4 + channel] - source[rowStart + outX * 4 + channel];
-                    }
-                }
-            }
-        }
-        else
-        {
-            for (var x = 0; x < width; x++)
-            {
-                for (var channel = 0; channel < 4; channel++)
-                {
-                    var sum = 0;
-                    for (var k = -radius; k <= radius; k++)
-                    {
-                        var y = Math.Clamp(k, 0, height - 1);
-                        sum += source[y * stride + x * 4 + channel];
-                    }
-
-                    for (var y = 0; y < height; y++)
-                    {
-                        destination[y * stride + x * 4 + channel] = (byte)(sum / window);
-
-                        var outY = Math.Clamp(y - radius, 0, height - 1);
-                        var inY = Math.Clamp(y + radius + 1, 0, height - 1);
-                        sum += source[inY * stride + x * 4 + channel] - source[outY * stride + x * 4 + channel];
-                    }
-                }
-            }
-        }
-    }
-
     private sealed class FreezeDispatchException() : InvalidOperationException("静止帧缓存的 UI 操作已结束。") { }
 
     private Task<T> DispatchFreezeCacheAsync<T>(DispatcherQueue dispatcher, FreezeAttempt attempt, int slot, Func<T> action)
@@ -2675,88 +2537,7 @@ public sealed partial class RdpMultiViewPage : Page
             MstscaxCaptureWindow.Show(channelId, cell.CaptureView, fullScreen: false, OnSurfaceRefreshRequested);
             return;
         }
-        PopOutSurface(channelId);
-    }
-
-    private void PopOutSurface(string channelId)
-    {
-        var client = VM.GetSurfaceClient(channelId);
-        if (client is null)
-        {
-            return;
-        }
-
-        var windowTarget = SurfaceIdentity.NewWindowTarget();
-        if (!SurfaceWindowLease.Shared.TryAcquire(channelId, client.ConnectionInstance, windowTarget,
-                out var leaseOwner))
-        {
-            VM.AppendLog($"[通道：{VM.ChannelDisplayName(channelId)}] 这路画面已经在独立窗口里了。");
-            return;
-        }
-
-        var pageGeneration = Volatile.Read(ref _pageGeneration);
-        RdpChannelWindow? window = null;
-        try
-        {
-            // 顺序要紧：先把本格让出来（解挂），再让新窗口接管同一个 client，
-            // 否则两个渲染器会同时挂在一条会话上互相打架。
-            VM.MarkSurfacePoppedOut(channelId, true);
-            LayoutSurfaces();
-
-            var createdWindow = new RdpChannelWindow(client, channelId, windowTarget);
-            window = createdWindow;
-            createdWindow.Closed += (_, _) => OnPopOutWindowClosed(
-                channelId, client.ConnectionInstance, windowTarget, leaseOwner, createdWindow, pageGeneration);
-            createdWindow.Activate();
-            VM.AppendLog($"[通道：{VM.ChannelDisplayName(channelId)}] 画面已弹出到独立窗口。");
-        }
-        catch (Exception error)
-        {
-            FailureLog.Write("surface-popout.open", error, channelId);
-            try { window?.Close(); }
-            catch (Exception closeError)
-            {
-                FailureLog.Write("surface-popout.close-failed-open", closeError, channelId);
-            }
-            FinishPopOutWindowClosed(channelId, client.ConnectionInstance, windowTarget, leaseOwner,
-                window, pageGeneration);
-        }
-    }
-
-    private void OnPopOutWindowClosed(string channelId, long connectionInstance, string windowTarget,
-        object leaseOwner, RdpChannelWindow window, int pageGeneration)
-    {
-        FinishPopOutWindowClosed(channelId, connectionInstance, windowTarget, leaseOwner, window, pageGeneration);
-    }
-
-    private void FinishPopOutWindowClosed(string channelId, long connectionInstance, string windowTarget,
-        object leaseOwner, RdpChannelWindow? window, int pageGeneration)
-    {
-        if (window is not null)
-        {
-            // 旧窗口只能归还它自己；不能把后来窗口的占用状态或当前页面的布局清掉。
-            try { window.DetachView(); }
-            catch (Exception error)
-            {
-                FailureLog.Write("surface-popout.detach-view", error, channelId);
-            }
-        }
-
-        var releasedTarget = window?.WindowTarget ?? windowTarget;
-        SurfaceWindowLease.Shared.Release(
-            channelId, connectionInstance, releasedTarget, leaseOwner, out var connectionStillOwned);
-
-        var currentClient = VM.GetSurfaceClient(channelId);
-        if (currentClient?.ConnectionInstance == connectionInstance && !connectionStillOwned)
-            VM.MarkSurfacePoppedOut(channelId, false);
-
-        if (_pageAlive && pageGeneration == Volatile.Read(ref _pageGeneration))
-        {
-            try { LayoutSurfaces(); }
-            catch (Exception error)
-            {
-                FailureLog.Write("surface-popout.refresh-after-close", error, channelId);
-            }
-        }
+        SurfacePopOut.Open(VM, channelId, Volatile.Read(ref _pageGeneration),
+            generation => _pageAlive && generation == Volatile.Read(ref _pageGeneration), LayoutSurfaces);
     }
 }

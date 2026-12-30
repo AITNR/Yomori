@@ -18,7 +18,7 @@ public sealed partial class MainViewModel : ISkyTargetFacts
         RdpTargets.IsLocal(channel.Host) && FindExistingAgentServer(channel) is { } server
             ? ChannelControlTarget.Resolve(channel.Id, channel.User, true, server) : SharingTarget(channel);
 
-    private CodexObservationGuard.Writer BeforeChannelWork(IEnumerable<RdpChannel> channels) =>
+    private IChannelControlLease BeforeChannelWork(IEnumerable<RdpChannel> channels) =>
         CodexObservationGuard.BeginWrite(channels.Select(WorkTarget).ToArray());
 
 

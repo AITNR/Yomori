@@ -7,12 +7,12 @@ namespace Yomori.UseCases.Runs;
 // Same admission for UI, MCP and calendar. Only the adapter resolves existing agent identities.
 internal interface IChannelControlAccess
 {
-    CodexObservationGuard.Writer BeforeChannelWork(IEnumerable<RdpChannel> channels);
+    IChannelControlLease BeforeChannelWork(IEnumerable<RdpChannel> channels);
 }
 
 internal static class ChannelAdmission
 {
-    internal static ExecutionPlan Filter(ExecutionPlan plan, CodexObservationGuard.Writer writer)
+    internal static ExecutionPlan Filter(ExecutionPlan plan, IChannelControlLease writer)
     {
         if (!writer.Blocked) return plan;
         var allowed = new List<ChannelPlan>();
@@ -92,7 +92,7 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
         catch (Exception error) { FailureLog.Write(operation, error, id); }
     }
 
-    internal CodexObservationGuard.Writer BeforeChannelWork(IEnumerable<RdpChannel> channels) =>
+    internal IChannelControlLease BeforeChannelWork(IEnumerable<RdpChannel> channels) =>
         effects.BeforeChannelWork(channels);
 
     internal async Task StartCheckedAsync(ExecutionPlan plan)
@@ -296,7 +296,7 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
             await effects.OnOwner(() =>
             {
                 if (!ReferenceEquals(batch, _batch) || !batch.IsPending(run)) return;
-                if (!ready || !Current()) Fail(run, run.StopBeforeCommand ? "已停止" : "通道代理未就绪或控制权已变化", batch.Id, null);
+                if (!ready || !Current()) Fail(run, run.StopBeforeCommand ? StartupFailure.Cancelled : "通道代理未就绪或控制权已变化", batch.Id, null);
                 else launch = effects.StartRemote(plan.ToLaunch, validated: !appendOnly);
             });
             await launch;
@@ -322,12 +322,12 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
         if (!batch.TryReserveLaunch(session, commandId: null))
         {
             if (batch.IsPending(session) && !batch.IsLaunchReserved(session))
-                Fail(session, session.StopBeforeCommand ? "已停止" : "本地执行启动失败", batch.Id, null);
+                Fail(session, session.StopBeforeCommand ? StartupFailure.Cancelled : "本地执行启动失败", batch.Id, null);
             return;
         }
         if (batch.TakeWriteDirective(session, commandId: null) is not { Kind: RunDirectiveKind.WriteCommand })
         {
-            Fail(session, session.StopBeforeCommand ? "已停止" : "本地执行启动失败", batch.Id, null);
+            Fail(session, session.StopBeforeCommand ? StartupFailure.Cancelled : "本地执行启动失败", batch.Id, null);
             return;
         }
         try { effects.StartLocal(session, tasks, batch); }
@@ -386,7 +386,7 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
         Evidence.Stopping(run);
         if (run.AwaitingCalendarFailureRecord && !run.HasCommand && !batch.IsLaunchReserved(run) &&
             ReferenceEquals(batch, _batch) && batch.IsPending(run))
-            Fail(run, "已停止", batch.Id, null);
+            Fail(run, StartupFailure.Cancelled, batch.Id, null);
         return true;
     }
 
@@ -398,10 +398,10 @@ internal sealed class RunSessionOwner(IRunSessionEffects effects)
             maybeWritten, failureStage, commandId);
     }
 
-    internal void Fail(RdpChannelSession session, string status, string correlation, string? commandId)
+    internal void Fail(RdpChannelSession session, StartupFailure failure, string correlation, string? commandId)
     {
         if (!_batch.IsPending(session)) return;
-        var stopped = status == "已停止";
+        var (status, stopped) = failure;
         if (session.IsRemote) Step("dispatch.readonly-preparation", () =>
         {
             var observed = _batch.ObservedAttempt(session);

@@ -6,6 +6,15 @@ internal static class RunLogFeedbackChecks
 {
     public static Task Run()
     {
+        foreach (var compact in new Func<string, bool>[] { BetterGIGrammar.LooksCompact, MaaEndGrammar.LooksCompact, MaaBbbGrammar.LooksCompact })
+        {
+            if (compact("   at stack") || compact("  ") || compact(" ▶x") || !compact("  detail") || !compact("✔ done"))
+                throw new InvalidOperationException("Stack continuations must not look like panel entries");
+        }
+        if (!March7thGrammar.LooksCompact("   detail") || BetterGIGrammar.FileNameOf("  \"a/b\\c.txt\"  ") != "c.txt" ||
+            MaaEndGrammar.CompressPaths(@"C:\Demo Folder\file.txt") != "file.txt" || MaaBbbGrammar.FileNameOf("a/b") != "b")
+            throw new InvalidOperationException("Preserve adapter indentation and both path separators");
+
         var session = new RdpChannelSession(null, new PollFailureGateway());
         var pending = new Queue<Action>();
         var shown = new List<string>();

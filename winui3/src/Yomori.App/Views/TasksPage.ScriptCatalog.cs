@@ -405,8 +405,13 @@ public sealed partial class TasksPage
 
     private bool ScriptRunsOnRemoteHost(string channelId) => VM.IsRemoteRdpChannel(channelId);
 
-    private bool CanSetScriptPath(TaskConfig task, string channelId) =>
-        _isPageLoaded && VM.CanEdit && IsEditorTarget(task) && task.IsScriptTask && task.ChannelId == channelId;
+    private bool TryCaptureScriptIntent(TaskConfig task, out Yomori.ViewModels.DraftIntent? intent)
+    {
+        intent = null;
+        if (LibraryOwner is null && !CommitPendingFormEdits()) return false;
+        if (LibraryOwner is null) intent = LegacyTasks.CaptureDraftIntent(task);
+        return true;
+    }
 
     private bool CanSetScriptPath(TaskConfig task, string channelId, long generation) =>
         IsCurrentPage(generation) && VM.CanEdit && IsEditorTarget(task) && task.IsScriptTask && task.ChannelId == channelId;
@@ -422,8 +427,7 @@ public sealed partial class TasksPage
             || App.MainWindow is not { } window || EditorTask is not { } task
             || FindScriptProject(task, library) is not { } project || !VM.CanEdit) return;
 
-        if (LibraryOwner is null && !CommitPendingFormEdits()) return;
-        var intent = LibraryOwner is null ? LegacyTasks.CaptureDraftIntent(task) : null;
+        if (!TryCaptureScriptIntent(task, out var intent)) return;
         var channelId = task.ChannelId;
         var originalPath = task.ScriptPath;
         var remote = ScriptRunsOnRemoteHost(task);
@@ -659,8 +663,7 @@ public sealed partial class TasksPage
             || !VM.CanEdit || _scriptTransfer is not null || _scriptFolderTask is not null) return;
 
         var generation = _loadGeneration;
-        if (LibraryOwner is null && !CommitPendingFormEdits()) return;
-        var intent = LibraryOwner is null ? LegacyTasks.CaptureDraftIntent(task) : null;
+        if (!TryCaptureScriptIntent(task, out var intent)) return;
         using var packageLease = ScriptTransferGate.TryEnter();
         if (packageLease is null)
         {

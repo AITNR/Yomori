@@ -70,6 +70,11 @@ public partial class App : Application
         var configSaveCoordinator = new ConfigSaveCoordinator(ViewModel);
         var taskToggleApplier = new ApplyTaskToggles(ViewModel, configSaveCoordinator);
         ViewModel.AttachApplicationEditors(configSaveCoordinator, taskToggleApplier);
+        RelativeMouseController.Instance.Attach(new RelativeMousePort(ViewModel.ChannelDisplayName,
+            ViewModel.IsSurfaceInputLocked, ViewModel.TryGetAgentServer, (id, server) =>
+                ViewModel.Config.Rdp.Channels.FirstOrDefault(c => c != null && string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase)) is { } channel
+                    ? ChannelControlTarget.Resolve(id, channel.User, Models.RdpTargets.IsLocal(channel.Host), server) : null,
+            ViewModel.AppendLog));
         BooleanSettings = new(() => ViewModel.SettingsSnapshot, () => ViewModel.CalendarModeActive, ViewModel.SetSettingsBoolean);
         Home = new(ViewModel, BooleanSettings);
         MainWindow = new MainWindow(needsInitialization);

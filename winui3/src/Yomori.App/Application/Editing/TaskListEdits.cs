@@ -40,6 +40,34 @@ internal sealed class TaskListEdits(IList<TaskConfig> tasks, IReadOnlyList<RdpCh
     private bool Owns(RdpChannel source, TaskConfig task) => Current(source) && !task.IsFinishTask &&
         Same(task.ChannelId, source.Id) && tasks.Count(t => ReferenceEquals(t, task)) == 1;
 
+    // Both UI entry points use the same defaults. Only a live anchor in this scope can affect insertion.
+    internal static TaskConfig InsertDraft(IList<TaskConfig> rows, IReadOnlyList<RdpChannel> scopes, string scopeId,
+        string kind, LaunchProject? project, TaskConfig? anchor, out bool createdFinish)
+    {
+        var order = rows.Count + 1;
+        var normalized = TaskKinds.Normalize(kind);
+        var task = new TaskConfig
+        {
+            Enabled = true,
+            TaskKind = normalized,
+            Name = project?.Name ?? (normalized == TaskKinds.Wait ? $"新等待{order}" : $"新任务{order}"),
+            ScriptProjectId = project?.Id,
+            ScriptPath = string.Empty,
+            Order = order,
+            TimeoutMinutes = 30,
+            TimeoutAction = TimeoutActions.KillAndContinue,
+            WaitMode = WaitModes.DirectProcess,
+            ConcurrentPolicy = ConcurrentPolicies.WaitAll,
+            ChannelId = scopeId,
+        };
+        if (task.IsScriptTask) task.McpTaskId = Guid.NewGuid().ToString("N");
+        int index = anchor != null && Same(TaskScopePlanner.NormalizeId(anchor.ChannelId), scopeId) ? rows.IndexOf(anchor) : -1;
+        if (index < 0) rows.Add(task);
+        else rows.Insert(index + 1, task);
+        createdFinish = TaskScopePlanner.EnsureFinishTask(rows, scopeId, scopes) != null;
+        return task;
+    }
+
     internal bool Create(RdpChannel channel, TaskConfig task)
     {
         if (!Current(channel) || task.IsFinishTask || !Same(channel.Id, task.ChannelId) || tasks.Contains(task)) return false;

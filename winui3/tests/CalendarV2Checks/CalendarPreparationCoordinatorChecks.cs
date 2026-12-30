@@ -100,7 +100,7 @@ internal static class CalendarPreparationCoordinatorChecks
                     trace.Add("initiate");
                     check(proven && connectionGate.CurrentCount == 0 && deadline == TimeSpan.FromSeconds(1),
                         "connection callback receives policy evidence under the acquired gate");
-                    return Task.FromResult<string?>(null);
+                    return Task.FromResult<StartupFailure?>(null);
                 },
                 error => throw new InvalidOperationException("unexpected gate error", error));
             check(issue is null && connectionGate.CurrentCount == 1 &&
@@ -119,7 +119,7 @@ internal static class CalendarPreparationCoordinatorChecks
                 TimeSpan.FromSeconds(1), _ => generation ? null : "stale", () => false,
                 () => { generation = false; return Task.FromResult(true); },
                 (_, _, _) => throw new InvalidOperationException("unexpected initiation"), _ => { });
-            check(stale == "stale" && connectionGate.CurrentCount == 1,
+            check(stale is { Stopped: false, Message: "stale" } && connectionGate.CurrentCount == 1,
                 "old identity after policy probe cannot initiate connection");
 
             var reported = false;
@@ -128,7 +128,7 @@ internal static class CalendarPreparationCoordinatorChecks
                 () => throw new IOException("fixture policy failure"),
                 (_, _, _) => throw new InvalidOperationException("unexpected initiation"),
                 error => { reported = error is IOException; });
-            check(failed == "连接准备失败或超时" && reported && connectionGate.CurrentCount == 1,
+            check(failed is { Stopped: false, Message: "连接准备失败或超时" } && reported && connectionGate.CurrentCount == 1,
                 "policy error reports its original failure and releases the gate");
         }
 
@@ -138,14 +138,14 @@ internal static class CalendarPreparationCoordinatorChecks
                 TimeSpan.Zero, _ => null, () => throw new InvalidOperationException("unexpected online"),
                 () => throw new InvalidOperationException("unexpected policy"),
                 (_, _, _) => throw new InvalidOperationException("unexpected initiation"), _ => { });
-            check(timeout == "等待连接入口超时" && busyGate.CurrentCount == 0,
+            check(timeout is { Stopped: false, Message: "等待连接入口超时" } && busyGate.CurrentCount == 0,
                 "unacquired timeout never releases another connection owner's gate");
             var cancelledWhileQueued = await CalendarChannelPreparation.WithConnectionGateAsync(busyGate,
-                TimeSpan.FromSeconds(1), checkPlan => checkPlan ? "wrong check" : "stopped",
+                TimeSpan.FromSeconds(1), checkPlan => checkPlan ? "wrong check" : new StartupFailure("stopped", true),
                 () => throw new InvalidOperationException("unexpected online"),
                 () => throw new InvalidOperationException("unexpected policy"),
                 (_, _, _) => throw new InvalidOperationException("unexpected initiation"), _ => { });
-            check(cancelledWhileQueued == "stopped" && busyGate.CurrentCount == 0,
+            check(cancelledWhileQueued is { Stopped: true, Message: "stopped" } && busyGate.CurrentCount == 0,
                 "queued obsolete request stops before acquiring, probing or releasing the gate");
         }
 

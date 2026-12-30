@@ -2626,7 +2626,7 @@ class LocalScriptLifecycle(unittest.TestCase):
         run = method(self.runner, "RunCore")
         ordered(branch(run, "(outcome != RunOutcome.Continue)"), "stopped = true;", "break;")
         stopped = branch(run, "(stopped)")
-        ordered(stopped, "_stopCancellation.Cancel()", "if (_stopRequested)", "CleanupForStop()", "RaiseFinished(true)", "return;")
+        ordered(stopped, "_stopCancellation.Cancel()", "if (_stopRequested)", "CleanupForStop()", "RaiseFinished(EndReason.Stopped)", "return;")
         self.assertEqual(stopped.count("CleanupForStop("), 1)
         ordered(branch(stopped, "(_stopRequested)"), "var stopCleanup = CleanupForStop()", "if (!stopCleanup.Confirmed)",
                 "SessionFinishOverride = SessionFinishModes.Keep", "MarkTaskError(")
@@ -2677,7 +2677,7 @@ class LocalScriptLifecycle(unittest.TestCase):
         ordered(failed, "step.Cleanup.Failure!", "step.Completion?.ElapsedSeconds", "SessionFinishOverride = SessionFinishModes.Keep;",
                 "_stopCancellation.Cancel()", "MarkTaskError(message, task.DisplayName)", "RaiseStatus(status)",
                 "_stats.AddRecord(task.DisplayName, elapsed, status,", "RaiseTaskCompleted(task.DisplayName, index + 1, total, elapsed, status, abnormal: true)",
-                "SaveAbnormalReport()", "SaveStatsQuietly(", "RaiseFinished(true)", "return;")
+                "SaveAbnormalReport()", "SaveStatsQuietly(", "RaiseFinished(EndReason.CleanupUnconfirmed)", "return;")
         for forbidden in ("_stopRequested=", "RequestStop(", "CleanupForStop", "ShutdownPrompt", "index++", "RaiseProgress("):
             self.assertNotIn(forbidden, failed)
         for call in ("MarkTaskError(", "_stats.AddRecord(", "RaiseTaskCompleted(", "RaiseFinished("):

@@ -533,6 +533,9 @@ public sealed class ScriptRunner
     public event EventHandler<string>? TaskError;
     public event EventHandler<int>? ShutdownPrompt;
     public event EventHandler<bool>? Finished;
+    // Snapshot the terminal branch before raising the legacy bool event; a later stop cannot rewrite it.
+    internal enum EndReason { Completed, Stopped, Failed, CleanupUnconfirmed }
+    internal EndReason CompletionReason { get; private set; }
 
     /// <summary>
     /// 外部脚本实时日志的一行（**全部**行都会触发，不抽样、不丢弃）。
@@ -710,7 +713,7 @@ public sealed class ScriptRunner
                 Log("没有启用的任务，执行结束。");
                 RaiseStatus("已完成");
                 RaiseProgress(0, 0);
-                RaiseFinished(false);
+                RaiseFinished(EndReason.Completed);
                 return;
             }
 
@@ -787,7 +790,7 @@ public sealed class ScriptRunner
                     RaiseTaskCompleted(task.DisplayName, index + 1, total, elapsed, status, abnormal: true);
                     SaveAbnormalReport();
                     SaveStatsQuietly("清理未确认");
-                    RaiseFinished(true);
+                    RaiseFinished(EndReason.CleanupUnconfirmed);
                     return;
                 }
 
@@ -827,7 +830,7 @@ public sealed class ScriptRunner
                 Log("任务队列已停止。");
                 SaveAbnormalReport();
                 SaveStatsQuietly("本次运行");
-                RaiseFinished(true);
+                RaiseFinished(EndReason.Stopped);
                 return;
             }
 
@@ -867,7 +870,7 @@ public sealed class ScriptRunner
 
             SaveStatsQuietly("本次运行");
 
-            RaiseFinished(HadTaskError);
+            RaiseFinished(HadTaskError ? EndReason.Failed : EndReason.Completed);
         }
         catch (Exception ex)
         {
@@ -878,7 +881,7 @@ public sealed class ScriptRunner
             SaveAbnormalReport();
             SaveStatsQuietly("异常前");
 
-            RaiseFinished(true);
+            RaiseFinished(EndReason.Failed);
         }
         finally
         {
@@ -2857,10 +2860,11 @@ public sealed class ScriptRunner
         }, nameof(TaskCompleted));
     }
 
-    private void RaiseFinished(bool stoppedOrError)
+    private void RaiseFinished(EndReason reason)
     {
         StopAllExternalLogTails();
-        InvokeSafely(Finished, stoppedOrError, nameof(Finished));
+        CompletionReason = reason;
+        InvokeSafely(Finished, reason != EndReason.Completed, nameof(Finished));
     }
 
     /// <summary>隔离订阅者异常，避免后台任务线程因事件回调抛出而退出进程。</summary>
@@ -2883,24 +2887,7 @@ public sealed class ScriptRunner
         }
     }
 
-    private static void AddUnique(List<string> target, string? value)
-    {
-        var text = (value ?? string.Empty).Trim();
-        if (text.Length == 0)
-        {
-            return;
-        }
-
-        foreach (var item in target)
-        {
-            if (string.Equals(item, text, StringComparison.OrdinalIgnoreCase))
-            {
-                return;
-            }
-        }
-
-        target.Add(text);
-    }
+    private static void AddUnique(List<string> target, string? value) => ProcessHelper.AddUnique(target, value);
 
     internal enum RunOutcome
     {

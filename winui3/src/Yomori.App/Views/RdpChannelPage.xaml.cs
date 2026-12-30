@@ -2,13 +2,11 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.Drawing.Drawing2D;
 using Bitmap = System.Drawing.Bitmap;
 using Graphics = System.Drawing.Graphics;
 using Rectangle = System.Drawing.Rectangle;
 using Size = System.Drawing.Size;
 using CopyPixelOperation = System.Drawing.CopyPixelOperation;
-using GraphicsUnit = System.Drawing.GraphicsUnit;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -1335,137 +1333,11 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
     /// <summary>裁 + 缩到 1/2，生成清晰与模糊两张 PNG。</summary>
     private static (byte[] Sharp, byte[] Blurred)? CropAndEncodeFreezePair(Bitmap source, Rectangle rect)
     {
-        try
-        {
-            var sourceRect = Rectangle.Intersect(rect, new Rectangle(0, 0, source.Width, source.Height));
-            if (sourceRect.Width < 8 || sourceRect.Height < 8)
-            {
-                return null;
-            }
-
-            var width = Math.Max(8, sourceRect.Width / 2);
-            var height = Math.Max(8, sourceRect.Height / 2);
-
-            using var small = new Bitmap(width, height, PixelFormat.Format32bppArgb);
-            using (var graphics = Graphics.FromImage(small))
-            {
-                graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                graphics.DrawImage(source, new Rectangle(0, 0, width, height), sourceRect, GraphicsUnit.Pixel);
-            }
-
-            byte[] sharp;
-            using (var stream = new MemoryStream())
-            {
-                small.Save(stream, ImageFormat.Png);
-                sharp = stream.ToArray();
-            }
-
-            BoxBlur(small, radius: 6, passes: 3);
-            using (var stream = new MemoryStream())
-            {
-                small.Save(stream, ImageFormat.Png);
-                return (sharp, stream.ToArray());
-            }
-        }
+        try { return FreezeFrameEncoder.Encode(source, rect); }
         catch (Exception error)
         {
             FailureLog.Write("rdp-freeze.crop-encode", error, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
             return null;
-        }
-    }
-
-    /// <summary>三次箱式模糊近似高斯（原地，滑动窗口 O(1)/像素）。</summary>
-    private static void BoxBlur(Bitmap bitmap, int radius, int passes)
-    {
-        var width = bitmap.Width;
-        var height = bitmap.Height;
-        if (width <= 1 || height <= 1 || radius <= 0)
-        {
-            return;
-        }
-
-        radius = Math.Min(radius, Math.Min(width, height) / 2);
-        if (radius <= 0)
-        {
-            return;
-        }
-
-        var rect = new Rectangle(0, 0, width, height);
-        var data = bitmap.LockBits(rect, ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
-        try
-        {
-            var stride = data.Stride;
-            var buffer = new byte[stride * height];
-            Marshal.Copy(data.Scan0, buffer, 0, buffer.Length);
-
-            var scratch = new byte[buffer.Length];
-            for (var pass = 0; pass < passes; pass++)
-            {
-                BlurAxis(buffer, scratch, width, height, stride, radius, horizontal: true);
-                BlurAxis(scratch, buffer, width, height, stride, radius, horizontal: false);
-            }
-
-            Marshal.Copy(buffer, 0, data.Scan0, buffer.Length);
-        }
-        finally
-        {
-            bitmap.UnlockBits(data);
-        }
-    }
-
-    private static void BlurAxis(byte[] source, byte[] destination, int width, int height, int stride, int radius, bool horizontal)
-    {
-        var window = radius * 2 + 1;
-
-        if (horizontal)
-        {
-            for (var y = 0; y < height; y++)
-            {
-                var rowStart = y * stride;
-                for (var channel = 0; channel < 4; channel++)
-                {
-                    var sum = 0;
-                    for (var k = -radius; k <= radius; k++)
-                    {
-                        var x = Math.Clamp(k, 0, width - 1);
-                        sum += source[rowStart + x * 4 + channel];
-                    }
-
-                    for (var x = 0; x < width; x++)
-                    {
-                        destination[rowStart + x * 4 + channel] = (byte)(sum / window);
-
-                        var outX = Math.Clamp(x - radius, 0, width - 1);
-                        var inX = Math.Clamp(x + radius + 1, 0, width - 1);
-                        sum += source[rowStart + inX * 4 + channel] - source[rowStart + outX * 4 + channel];
-                    }
-                }
-            }
-        }
-        else
-        {
-            for (var x = 0; x < width; x++)
-            {
-                for (var channel = 0; channel < 4; channel++)
-                {
-                    var sum = 0;
-                    for (var k = -radius; k <= radius; k++)
-                    {
-                        var y = Math.Clamp(k, 0, height - 1);
-                        sum += source[y * stride + x * 4 + channel];
-                    }
-
-                    for (var y = 0; y < height; y++)
-                    {
-                        destination[y * stride + x * 4 + channel] = (byte)(sum / window);
-
-                        var outY = Math.Clamp(y - radius, 0, height - 1);
-                        var inY = Math.Clamp(y + radius + 1, 0, height - 1);
-                        sum += source[inY * stride + x * 4 + channel] - source[outY * stride + x * 4 + channel];
-                    }
-                }
-            }
         }
     }
 
@@ -1527,87 +1399,10 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
     private void OnCellFullScreen(object? sender, string channelId) => _fullScreen?.Toggle();
 
     /// <summary>「弹出窗口」：把这路画面交到一个普通独立窗口，用户自己摆放。</summary>
-    private void OnCellPopOut(object? sender, string channelId) => PopOutSurface(channelId);
-
-    private void PopOutSurface(string channelId)
+    private void OnCellPopOut(object? sender, string channelId)
     {
-        var client = VM.GetSurfaceClient(channelId);
-        if (client is null)
-        {
-            return;
-        }
-
-        var windowTarget = SurfaceIdentity.NewWindowTarget();
-        if (!SurfaceWindowLease.Shared.TryAcquire(channelId, client.ConnectionInstance, windowTarget,
-                out var leaseOwner))
-        {
-            VM.AppendLog($"[通道：{VM.ChannelDisplayName(channelId)}] 这路画面已经在独立窗口里了。");
-            return;
-        }
-
-        var pageGeneration = Volatile.Read(ref _pageGeneration);
-        RdpChannelWindow? window = null;
-        try
-        {
-            // 顺序要紧：先把本格让出来（解挂），再让新窗口接管同一个 client，
-            // 否则两个渲染器会同时挂在一条会话上互相打架。
-            VM.MarkSurfacePoppedOut(channelId, true);
-            RefreshSurface();
-
-            var createdWindow = new RdpChannelWindow(client, channelId, windowTarget);
-            window = createdWindow;
-            createdWindow.Closed += (_, _) => OnPopOutWindowClosed(
-                channelId, client.ConnectionInstance, windowTarget, leaseOwner, createdWindow, pageGeneration);
-            createdWindow.Activate();
-            VM.AppendLog($"[通道：{VM.ChannelDisplayName(channelId)}] 画面已弹出到独立窗口。");
-        }
-        catch (Exception error)
-        {
-            FailureLog.Write("surface-popout.open", error, channelId);
-            try { window?.Close(); }
-            catch (Exception closeError)
-            {
-                FailureLog.Write("surface-popout.close-failed-open", closeError, channelId);
-            }
-            FinishPopOutWindowClosed(channelId, client.ConnectionInstance, windowTarget, leaseOwner,
-                window, pageGeneration);
-        }
-    }
-
-    private void OnPopOutWindowClosed(string channelId, long connectionInstance, string windowTarget,
-        object leaseOwner, RdpChannelWindow window, int pageGeneration)
-    {
-        FinishPopOutWindowClosed(channelId, connectionInstance, windowTarget, leaseOwner, window, pageGeneration);
-    }
-
-    private void FinishPopOutWindowClosed(string channelId, long connectionInstance, string windowTarget,
-        object leaseOwner, RdpChannelWindow? window, int pageGeneration)
-    {
-        if (window is not null)
-        {
-            try { window.DetachView(); }
-            catch (Exception error)
-            {
-                FailureLog.Write("surface-popout.detach-view", error, channelId);
-            }
-        }
-
-        var releasedTarget = window?.WindowTarget ?? windowTarget;
-        SurfaceWindowLease.Shared.Release(
-            channelId, connectionInstance, releasedTarget, leaseOwner, out var connectionStillOwned);
-
-        var currentClient = VM.GetSurfaceClient(channelId);
-        if (currentClient?.ConnectionInstance == connectionInstance && !connectionStillOwned)
-            VM.MarkSurfacePoppedOut(channelId, false);
-
-        if (_pageAlive && pageGeneration == Volatile.Read(ref _pageGeneration))
-        {
-            try { RefreshSurface(); }
-            catch (Exception error)
-            {
-                FailureLog.Write("surface-popout.refresh-after-close", error, channelId);
-            }
-        }
+        SurfacePopOut.Open(VM, channelId, Volatile.Read(ref _pageGeneration),
+            generation => _pageAlive && generation == Volatile.Read(ref _pageGeneration), RefreshSurface);
     }
 
     /// <summary>

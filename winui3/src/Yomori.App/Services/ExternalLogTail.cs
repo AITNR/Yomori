@@ -752,8 +752,7 @@ public sealed class ExternalLogTail : IDisposable
         for (var index = first; index < result.Count; index++)
         {
             var projected = result[index];
-            var canonical = !claimed && captureId.Length > 0 && ExternalLogFilter.ShouldArchive(projected.Level) &&
-                (projected.Text.Length > 0 || projected.ArchiveText.Length > 0);
+            var canonical = !claimed && captureId.Length > 0 && ExternalLogFilter.CanClaimCapture(projected, projected.Text);
             projected.CanCaptureError = canonical;
             projected.ErrorCaptureId = canonical ? captureId : string.Empty;
             if (canonical) claimed = true;

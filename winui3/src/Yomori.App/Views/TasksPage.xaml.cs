@@ -4338,8 +4338,7 @@ public sealed partial class TasksPage : Page, ITaskDraftPage, IScriptEditObserve
         }
 
         var generation = _loadGeneration;
-        if (LibraryOwner is null && !CommitPendingFormEdits()) return;
-        var intent = LibraryOwner is null ? LegacyTasks.CaptureDraftIntent(task) : null;
+        if (!TryCaptureScriptIntent(task, out var intent)) return;
         var path = await DialogHelper.PickOpenFileAsync(
             ("脚本文件", ".exe"),
             ("脚本文件", ".bat"),

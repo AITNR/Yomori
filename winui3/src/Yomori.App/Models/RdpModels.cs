@@ -782,6 +782,8 @@ public sealed class RdpConfig : ObservableObject, ICloneable
     private bool _autoReturnToControllerSession;
     private bool _uuSessionFixEnabled;
     private bool _channelPasswordNeverExpires = true;
+    internal const int MinConnectTimeout = 15;
+    internal const int MaxConnectTimeout = 600;
     private int _connectTimeoutSeconds = 120;
     private bool _credentialSaved;
     private bool _embedRemoteDesktop;
@@ -971,7 +973,7 @@ public sealed class RdpConfig : ObservableObject, ICloneable
     public int ConnectTimeoutSeconds
     {
         get => _connectTimeoutSeconds;
-        set => SetProperty(ref _connectTimeoutSeconds, Math.Clamp(value, 15, 600));
+        set => SetProperty(ref _connectTimeoutSeconds, Math.Clamp(value, MinConnectTimeout, MaxConnectTimeout));
     }
 
     /// <summary>
@@ -1113,7 +1115,7 @@ public sealed class RdpConfig : ObservableObject, ICloneable
         ClientMode = ClientModes.Normalize(ClientMode);
         DecodeBackend = DecodeBackends.Normalize(DecodeBackend);
         RenderBackend = RenderBackends.Normalize(RenderBackend);
-        ConnectTimeoutSeconds = Math.Clamp(ConnectTimeoutSeconds, 15, 600);
+        ConnectTimeoutSeconds = Math.Clamp(ConnectTimeoutSeconds, MinConnectTimeout, MaxConnectTimeout);
         DesktopWidth = RdpResolutions.Normalize(DesktopWidth, RdpResolutions.MinWidth, RdpResolutions.MaxWidth);
         DesktopHeight = RdpResolutions.Normalize(DesktopHeight, RdpResolutions.MinHeight, RdpResolutions.MaxHeight);
 

@@ -61,12 +61,41 @@ namespace Yomori
 
 namespace Yomori.Services
 {
-    internal enum SkyScope { Window, SessionDesktop }
-    internal sealed record CodexTarget(string Channel) { internal bool Current { get; set; } = true; }
-    internal sealed record CodexWindow(CodexTarget Target, SkyScope Scope, long ListedAt)
+    // Connection facts only. Production SkyTargetSelection decides identity and eligibility.
+    internal sealed record CodexTarget(string Channel, string Name = "", string Host = "", string User = "",
+        RdpEmbeddedClient? Client = null, int NativeSession = 0, DirectGpuBridge? Bridge = null,
+        AgentSessionServer? Server = null, string Generation = "", int Epoch = 0, int WindowsSession = 0)
     {
-        internal bool Controlled => true;
-        internal bool ReferenceExpired => Environment.TickCount64 - ListedAt >= 27000;
+        internal bool Current { get; set; } = true;
+    }
+    internal sealed class DirectGpuBridge { internal bool WindowSessionActive { get; set; } = true; }
+    internal sealed class RdpEmbeddedClient
+    {
+        internal RdpClientState State { get; set; } = RdpClientState.Connected;
+        internal int Session => 11;
+        internal DirectGpuBridge DirectBridge { get; } = new();
+    }
+    internal sealed class AgentSessionServer
+    {
+        internal string? CurrentGeneration { get; set; } = "first";
+        internal int? CurrentWindowsSession(string? generation) => generation == CurrentGeneration ? 7 : null;
+        internal int? CaptureEpoch(string generation) => generation == CurrentGeneration ? 3 : null;
+        internal bool MatchesWindowSession(uint id) => id == 7;
+    }
+    internal sealed class SelectionFacts : ISkyTargetFacts
+    {
+        internal readonly RdpChannel Primary = new() { Id = "one", Host = "localhost", User = "alpha" };
+        internal readonly RdpEmbeddedClient Surface = new();
+        internal readonly AgentSessionServer Agent = new();
+        internal RdpChannel? Alias;
+        public bool Available => true;
+        public int ControllerSession { get; set; } = 1;
+        public IReadOnlyList<RdpChannel> Channels => Alias is { } other ? [Primary, other] : [Primary];
+        public bool Occupied(RdpChannel channel) => ReferenceEquals(channel, Alias);
+        public bool RunningAlias(CodexObservationGuard.Target target) => false;
+        public AgentSessionServer? Server(RdpChannel channel) => ReferenceEquals(channel, Primary) ? Agent : null;
+        public RdpEmbeddedClient? Client(string id) => id == Primary.Id ? Surface : null;
+        internal CodexTarget? Resolve() => SkyTargetSelection.Resolve(this, Primary.Id);
     }
     internal static class WindowGpuCapture
     {
@@ -74,7 +103,7 @@ namespace Yomori.Services
         internal static Task<List<CodexWindow>> ListAsync(CodexTarget target, CancellationToken ct)
         {
             BeforeReply?.Invoke(); // A late response can race listener shutdown even when a token was passed.
-            return Task.FromResult(new List<CodexWindow> { new(target, SkyScope.Window, Environment.TickCount64) });
+            return Task.FromResult(new List<CodexWindow> { new(target, "demo.exe", "ref", "Demo", Environment.TickCount64, SkyScope.Window, true) });
         }
     }
 
@@ -105,6 +134,41 @@ namespace Yomori.Services
 
         private async Task ExerciseSkyAgentAsync(DelegationFixture window)
         {
+            var facts = new SelectionFacts();
+            Check(facts.Resolve() is { Generation: "first", WindowsSession: 7, Epoch: 3, NativeSession: 11 }, "Original session facts");
+            facts.Alias = new RdpChannel { Id = "ONE", User = "other" };
+            Check(facts.Resolve() == null, "Ambiguous channel id");
+            facts.Alias = new RdpChannel { Id = "alias", Host = "localhost", User = @"host\ALPHA" };
+            Check(facts.Resolve() == null, "Occupied local account alias");
+            facts.Alias = null;
+            facts.ControllerSession = 7;
+            Check(facts.Resolve() == null, "Cannot select the controller");
+            facts.ControllerSession = 1;
+            facts.Primary.AllInputLocked = true;
+            Check(facts.Resolve() == null, "All input lock");
+            facts.Primary.AllInputLocked = false;
+            facts.Surface.DirectBridge.WindowSessionActive = false;
+            Check(facts.Resolve() == null, "Window session retired");
+            facts.Surface.DirectBridge.WindowSessionActive = true;
+            facts.Agent.CurrentGeneration = null;
+            Check(facts.Resolve() == null, "Agent retired");
+            var original = new CodexTarget("choice");
+            var front = new CodexWindow(original, "demo.exe", "ref", "Demo", Environment.TickCount64, Foreground: true);
+            var probe = front with { Exe = "WindowInputProbe.exe" };
+            var rows = SkyWindowChoices.Candidates([front with { Foreground = false }, front, probe], true, true).ToArray();
+            Check(rows.Length == 4 && rows[0].Scope == SkyScope.Window && rows[1].Scope == SkyScope.SessionDesktop &&
+                !rows[1].Monitor && rows[2] == probe && !rows[3].Foreground, "Window scope and stable foreground ordering");
+            Check(SkyWindowChoices.Restriction(rows[3], false) != null && SkyWindowChoices.Restriction(probe, true) != null &&
+                SkyWindowChoices.Restriction(rows[0], true) == null, "Control and probe locks are independent");
+            var gates = new SkydiveConfig { Enabled = true, ControlEnabled = true, ExternalEnabled = true };
+            Check(SkyWindowChoices.MayStart(rows[0], gates, true, false) && !SkyWindowChoices.MayStart(probe, gates, true, false) &&
+                !SkyWindowChoices.MayStart(CodexWindow.Desktop(original), gates, true, false) &&
+                !SkyWindowChoices.MayStart(rows[0], gates, true, true) && SkyWindowChoices.MayStart(rows[0], gates, false, true),
+                "External consent does not inherit the local desktop or concurrent work exception");
+            Check(!SkyWindowChoices.MayStart(rows[0] with { ListedAt = Environment.TickCount64 - CodexWindow.ReferenceLifetimeMs },
+                gates, true, false), "Expired reference rejected");
+            original.Current = false;
+            Check(!SkyWindowChoices.MayStart(rows[0], gates, false, false), "Retired target rejected");
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             var ct = timeout.Token;
             using var reservation = new TcpListener(IPAddress.Loopback, 0);

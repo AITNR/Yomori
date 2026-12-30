@@ -3,6 +3,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Yomori.Models;
 using Yomori.Services;
+using Yomori.UseCases.Editing;
 using Yomori.UseCases.Runs;
 
 namespace Yomori.ViewModels;
@@ -132,7 +133,7 @@ internal readonly record struct ChannelPasswordPolicyApplyResult(
 
 public sealed partial class MainViewModel
 {
-    internal bool CanEditMcpConfiguration => !_applyingConfig;
+    internal bool CanEditMcpConfiguration => TaskEditPolicy.CanPatch(_applyingConfig);
 
     internal event Action? McpDisplayPreferencesChanged;
 

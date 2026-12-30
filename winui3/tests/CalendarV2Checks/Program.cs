@@ -1556,11 +1556,11 @@ var claimedAt = new DateTimeOffset(2026, 12, 28, 8, 0, 0, TimeSpan.FromHours(8))
         CalendarChannelPreparation.CanPrepare(ChannelLaunchPolicy.OnlineOnly, true),
         "仅显式顶栏策略将离线通道计入候选");
     var online = false;
-    string? issue = null;
+    StartupFailure? issue = null;
     var connects = 0;
     var waits = 0;
     var writes = 0;
-    async Task<string?> Launch(Func<Task<string?>> start, Func<Task<bool>> wait)
+    async Task<StartupFailure?> Launch(Func<Task<string?>> start, Func<Task<bool>> wait)
     {
         var failure = await CalendarChannelPreparation.PrepareAsync(() => issue, () => online,
             async () => { connects++; return await start(); },
@@ -1573,25 +1573,25 @@ var claimedAt = new DateTimeOffset(2026, 12, 28, 8, 0, 0, TimeSpan.FromHours(8))
         connects == 1 && waits == 1 && writes == 1, "离线通道仅建连一次、上线以后允许下发");
     Check(await Launch(() => Task.FromResult<string?>("不应调用"), () => Task.FromResult(false)) is null &&
         connects == 1 && waits == 1 && writes == 2, "在线通道复用，无额外连接");
-    online = false; issue = "已停止"; writes = 0;
-    Check(await Launch(() => Task.FromResult<string?>(null), () => Task.FromResult(true)) == "已停止" &&
+    online = false; issue = StartupFailure.Cancelled; writes = 0;
+    Check(await Launch(() => Task.FromResult<string?>(null), () => Task.FromResult(true)) is { Stopped: true, Message: "已停止" } &&
         connects == 1 && writes == 0, "取消前阻断连接");
     issue = null;
-    Check(await Launch(() => Task.FromResult<string?>("连接失败"), () => Task.FromResult(true)) == "连接失败" &&
+    Check(await Launch(() => Task.FromResult<string?>("连接失败"), () => Task.FromResult(true)) is { Stopped: false, Message: "连接失败" } &&
         connects == 2 && waits == 1 && writes == 0, "明确连接失败不等待、不下发");
     Check(await Launch(() => Task.FromResult<string?>(null), () => Task.FromResult(false)) is not null &&
         connects == 3 && waits == 2 && writes == 0, "握手超时不下发");
-    Check(await Launch(() => Task.FromResult<string?>(null), () => { issue = "目标已变化"; online = true; return Task.FromResult(true); }) == "目标已变化" &&
+    Check(await Launch(() => Task.FromResult<string?>(null), () => { issue = "目标已变化"; online = true; return Task.FromResult(true); }) is { Stopped: false, Message: "目标已变化" } &&
         writes == 0, "迟到握手时目标变化不下发");
     issue = null; online = false;
-    Check(await Launch(() => { issue = "已停止"; return Task.FromResult<string?>(null); }, () => Task.FromResult(true)) == "已停止" &&
+    Check(await Launch(() => { issue = StartupFailure.Cancelled; return Task.FromResult<string?>(null); }, () => Task.FromResult(true)) is { Stopped: true, Message: "已停止" } &&
         waits == 3 && writes == 0, "连接后停止不进入代理等待");
 
     var coldOnline = false;
     var ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
     var coldConnects = 0;
     var cold = CalendarChannelPreparation.PrepareAsync(() => null, () => coldOnline,
-        () => { coldConnects++; return Task.FromResult<string?>(null); }, () => ready.Task);
+        () => { coldConnects++; return Task.FromResult<StartupFailure?>(null); }, () => ready.Task);
     var warm = await CalendarChannelPreparation.PrepareAsync(() => null, () => true,
         () => throw new InvalidOperationException("在线通道不能重连"), () => throw new InvalidOperationException("在线通道不能等待"));
     Check(warm is null && !cold.IsCompleted && coldConnects == 1, "在线 A 不等离线 B，未安排的 C 没有准备请求");

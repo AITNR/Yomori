@@ -209,8 +209,7 @@ public sealed class AgentLogProjector
     private bool ClaimRuleCapture(LogFrame template, ExternalLogLine line)
     {
         if (template.RawCaptureId.Length == 0) return false;
-        if (!ExternalLogFilter.ShouldArchive(line.Level) ||
-            (line.PanelText.Length == 0 && line.ArchiveText.Length == 0)) return false;
+        if (!ExternalLogFilter.CanClaimCapture(line, line.PanelText)) return false;
         return _capturedSources.TryAdd(template, CapturedSourceMarker);
     }
 

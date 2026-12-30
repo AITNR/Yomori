@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Yomori.Domain.Calendar;
 using Yomori.Models;
 using Yomori.Services;
@@ -8,6 +9,29 @@ namespace Yomori.UseCases.Scheduling;
 
 internal static class CalendarSchedule
 {
+    // Used only for missed-slot reminders. A stored claim is not an agent acknowledgement.
+    internal static bool FullyRun(DateOnly day, CalendarSlot slot, IReadOnlyList<CalendarRun>? runs)
+    {
+        if (runs == null) return false;
+        var dayKey = DailyCalendar.Key(day);
+        var slotId = slot.Id.Trim();
+        var ran = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var run in runs)
+        {
+            if (run == null || run.Day != dayKey) continue;
+            if (run.SlotId == CalendarRunRules.Wildcard || run.ChannelId == CalendarRunRules.Wildcard) return true;
+            if (string.Equals(run.SlotId, slotId, StringComparison.OrdinalIgnoreCase)) ran.Add((run.ChannelId ?? "").Trim());
+        }
+        bool active = false;
+        foreach (var queue in slot.Queues ?? [])
+        {
+            if (queue is not { Enabled: true } || queue.Entries?.Any(e => e is { Enabled: true }) != true) continue;
+            if (!ran.Contains((queue.ChannelId ?? "").Trim())) return false;
+            active = true;
+        }
+        return active;
+    }
+
     // Clock sampling, UI dispatch and missed-slot notifications stay outside this operation.
     internal static (CalendarTickKind Kind, List<CalendarCoordinator.TimedSlot> Due,
         List<CalendarCoordinator.TimedSlot> Missed) Advance(CalendarTimeSnapshot previous,

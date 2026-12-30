@@ -1137,7 +1137,10 @@ class ChannelLifecycleChecks(unittest.TestCase):
         poll = block(source("MainViewModel"), "Task PollChannelAsync(")
         self.ordered(poll, "session.ReadPollSnapshot(commandId,", "await RunOnUiThreadAsync(",
                      "if (!_sessions.Contains(session) || session.CommandId != commandId) return;",
-                     "session.ApplyLiveLogs(", "session.Tick(", "ApplyChannelTick(")
+                     "session.ApplyLiveLogs(", "ApplyRemoteStatus(session, snapshot.Status, now, timeout, ApplyChannelTick, UpdateStallPreview, ReportSessionCompletion)")
+        dispatch = (APP / 'Application/Runs/RemoteDispatch.cs').read_text(encoding='utf-8-sig')
+        self.ordered(block(dispatch, 'void ApplyRemoteStatus('), 'session.Tick(status, now, timeout)',
+                     'display(session, tick)', 'preview(session, tick)', 'finally', 'CompletionSignaled: true', 'complete(session, tick)')
 
     def test_post_transport_fault_fixture_injects_and_observes_actual_callbacks(self):
         fixture = (APP.parents[1] / "tests/Yomori.LogChecks/AgentSessionGatewayFaultOrderingChecks.cs").read_text(encoding="utf-8-sig")

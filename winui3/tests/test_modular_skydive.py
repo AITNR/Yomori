@@ -97,7 +97,9 @@ class SkydiveIntegration(unittest.TestCase):
                  'Runs.CanWrite(batch, session) && !controlRevoked.IsCancellationRequested',
                  '!owner.Token.IsCancellationRequested && owner.Allows(channel.Id)',
                  'CalendarSessionOwnedBy(session, calendar, batch.Id)', 'calendar.CommandId == command.Id',
-                 'RunHostActions.AttemptCommandWrite(', 'out transportWritten, TransportStillOwned)')
+                 'WriteRemoteCommand(session, command,', 'calendarGeneration ?? stallGeneration, TransportStillOwned,')
+        transport = read('Application/Runs/RemoteDispatch.cs')
+        self.assertLess(transport.index('RunHostActions.AttemptCommandWrite('), transport.index('out transportWritten, stillOwned)'))
         def verify(text):
             pos = 0
             for part in chain:
@@ -137,7 +139,13 @@ class SkydiveIntegration(unittest.TestCase):
         session = read('Application/Skydive/HeaderSession.cs')
         self.assertLess(session.index('if (generation != HeaderGeneration) return false;'), session.index('HeaderTarget = null;'))
         self.assertIn('ReferenceEquals(window, HeaderTarget) && ReferenceEquals(config, HeaderConfig)', session)
-        self.assertIn('external && (!config.ExternalEnabled || !window.Controlled || window.Monitor)', session)
+        self.assertIn('!SkyWindowChoices.MayStart(window, config, external, otherWork)', session)
+        choices = read('Application/Skydive/SkyWindowChoices.cs')
+        self.assertIn('!external || config.ExternalEnabled && window.Controlled && !window.Monitor', choices)
+        self.assertIn('!external && window.Controlled || !otherWork && !window.ReferenceExpired', choices)
+        self.assertIn('config.Enabled && (!window.Controlled || config.ControlEnabled) && window.Target.Current', choices)
+        self.assertIn('SkyWindowChoices.Candidates(rows, enabled, includeDesktop: false)', read('Views/MainWindow.SkydiveHeader.cs'))
+        self.assertIn('SkyWindowChoices.Candidates(rows, true, includeDesktop: true)', read('Views/MainWindow.SkyAgent.cs'))
         self.assertEqual(read('App.xaml.cs').count('new UseCases.Skydive.CodexSessionCoordinator('), 1)
         target = read('Application/Skydive/SkyTargetSelection.cs')
         for token in ('matches.Length != 1', 'session == facts.ControllerSession', 'facts.RunningAlias(key)',

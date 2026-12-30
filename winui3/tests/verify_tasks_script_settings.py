@@ -1450,7 +1450,7 @@ def test_header_auto_connect_policy() -> None:
                      where="claim before connection, both batch paths")
     require_in_order(method_code(core, "RunChannelCoreAsync"), "WaitAbortableAsync", "CalendarChannelPreparation.PrepareAsync",
                      "CurrentGeneration", "CalendarLaunchIssue(session, calendar, requireOnline: true)",
-                     "WriteConditionalCommand", "ConfirmCommandAcceptedAsync", "policy != ChannelLaunchPolicy.Normal",
+                     "calendar.MayHaveSent = true", "WriteRemoteCommand", "ConfirmCommandAcceptedAsync", "policy != ChannelLaunchPolicy.Normal",
                      where="wait, online, generation, command, no extra preview")
     require("PromptLogoffAndReconnectAsync" not in connect and "EnsureChannelAgentsAsync" not in connect,
             "manual calendar startup must not repair or log off accounts")
@@ -1539,12 +1539,17 @@ def test_plan_header_and_flyout() -> None:
     require(all(x not in header_xml for x in ('x:Name="DriveChannel"', 'x:Name="DriveModel"')) and
             'x:Name="DriveChoices"' in header_xml and 'x:Name="SkyRealtimeModel"' in settings_xml and 'x:Name="SkyTask"' in settings_xml,
             "window picker stays flat, settings own templates and model")
-    require("ReadCatalogAsync" not in drive and "DriveRestriction(" in drive and "DriveSession.CanDrive" in drive,
+    header_session = read_text(APP / 'Application/Skydive/HeaderSession.cs')
+    require_in_order(header_session, 'PrepareHeaderAsync(', 'validate();', 'SkyWindowChoices.Restriction(',
+                     'SkydiveEngine.Validate(', 'await RequireWorkspaceAsync(ct)', 'validate();', 'await device()',
+                     'validate();', 'await PreviewAsync(', 'validate();', 'if (!CanDrive)', 'AttachControl(generation,',
+                     where='authorization and identity rechecks before control transfer')
+    require("ReadCatalogAsync" not in drive and "SkyWindowChoices.Restriction(" in drive and "DriveSession.PrepareHeaderAsync(" in drive,
             "picker must not require a model catalog and must reject unpaired input")
-    require('CodexWindow.Desktop(t)' in drive and 'VM.SkyMainChannel' in drive and 'DriveSession.CanDrive' in drive
+    require('CodexWindow.Desktop(t)' in drive and 'VM.SkyMainChannel' in drive and 'if (!CanDrive)' in header_session
             and 'SkyControlEnabled' in settings_xml and 'SkyExternalEnabled' in settings_xml
             and 'if (_external != null || !config.VoiceEnabled) return null' in drive
-            and 'new SkyRunControl(selected?.Id)' in drive and 'SkyRefreshInputs' in settings_xml
+            and 'new SkyRunControl(selected?.Id)' in header_session and 'SkyRefreshInputs' in settings_xml
             and 'devices.Length == 1' not in drive, 'default desktop, explicit microphone and no external microphone')
     require_in_order(drive, 'OrderByDescending', 'VM.SkyMainChannel', 'VM.CodexTargetFor(c.Id)',
                      'MonitorAvailableAsync(t,', 'if (!Eligible()', 'VM.CodexTargetFor(c.Id) != t', 'CodexWindow.Desktop(t)',
@@ -1599,7 +1604,7 @@ def test_plan_header_and_flyout() -> None:
                      "if (_headerExecutionScope == scope) return;", where="same calendar choice must exit Drive")
     require_in_order(method_code(window, "OnStartClicked"), "if (_headerDrive || VM.CodexSessions.HeaderOwns) return;",
                      "StartTodayFromHeaderAsync();", where="stale calendar click blocked in Drive")
-    require("DriveSession.DriveAsync(" in drive and "DriveSession.PreviewAsync(" in drive and
+    require("DriveSession.DriveAsync(" in drive and "DriveSession.PrepareHeaderAsync(" in drive and 'await PreviewAsync(' in session and
             "DriveSession.StopAsync(cause)" in drive and 'DriveSession.HeaderCurrent(window, VM.SkySettings' in drive and
             'ControlPolicy.CanContinue(config.Enabled, window.Controlled, config.ControlEnabled, manualLock, totalLock)' in session and
             'enabled && !totalLock && (controlled ? controlEnabled : !manualLock)' in policy and

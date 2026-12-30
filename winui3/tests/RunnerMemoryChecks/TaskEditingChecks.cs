@@ -22,6 +22,7 @@ internal static class TaskEditingChecks
     private static void RunCases()
     {
         McpQueueUsesOwnerTransaction();
+        DraftInsertionAndAccess();
         PreferenceWritesPreservePendingTasks();
         SuccessfulToggleClearsPendingSave();
         ProjectedTogglesAreAtomicAndUndoOnlyOwnWrites();
@@ -38,6 +39,37 @@ internal static class TaskEditingChecks
         LockedFileAndLegacyConfigRoundTrip();
         UpdateRestoresAfterThrowingSubscriber();
         LastChannelRoundTrip();
+    }
+
+    private static void DraftInsertionAndAccess()
+    {
+        var tasks = new List<TaskConfig>();
+        RdpChannel[] channels = [new() { Id = "a" }, new() { Id = "b" }];
+        var first = TaskListEdits.InsertDraft(tasks, channels, "a", TaskKinds.Script, null, null, out var created);
+        Assert(created && first.Name == "新任务1" && first.Enabled && first.McpTaskId?.Length == 32 &&
+            first.TimeoutMinutes == 30 && first.WaitMode == WaitModes.DirectProcess && tasks.Single(t => t.IsFinishTask).ChannelId == "a",
+            "Script defaults and exactly one finish task");
+        var wait = TaskListEdits.InsertDraft(tasks, channels, "a", TaskKinds.Wait, null, first, out created);
+        Assert(!created && wait.Name == "新等待3" && wait.McpTaskId is null && tasks[1] == wait,
+            "Insert after selection, without duplicating the finish task");
+        var project = new LaunchProject { Id = "demo", Name = "Demo" };
+        var other = TaskListEdits.InsertDraft(tasks, channels, "b", TaskKinds.Script, project, first, out created);
+        Assert(created && tasks[3] == other && other.Name == project.Name && other.ScriptProjectId == project.Id,
+            "An anchor in another channel is ignored");
+        var last = TaskListEdits.InsertDraft(tasks, channels, "a", TaskKinds.Script, null, null, out created);
+        Assert(!created && tasks[^1] == last && tasks.Count(t => t.IsFinishTask) == 2, "Manual append");
+        // Baseline: the anchor governs collection position, not the independent Order projection.
+        TaskScopePlanner.NormalizeOrdersByChannel(tasks, channels);
+        var inserted = TaskListEdits.InsertDraft(tasks, channels, "a", TaskKinds.Wait, null, first, out created);
+        TaskScopePlanner.NormalizeOrdersByChannel(tasks, channels);
+        var projected = TaskScopePlanner.TasksForScope(tasks, "a");
+        Assert(tasks[1] == inserted && !created && projected[^1].IsFinishTask &&
+            projected.Take(4).SequenceEqual(new[] { first, wait, last, inserted }),
+            "Relative insertion preserves the established collection and execution ordering separately");
+        Assert(TaskEditPolicy.Live(true, true) == TaskToggleFailureReason.Running &&
+            TaskEditPolicy.Live(false, true) == TaskToggleFailureReason.ConfigInProgress &&
+            TaskEditPolicy.Live(false, false) == TaskToggleFailureReason.None &&
+            TaskEditPolicy.CanPatch(false) && !TaskEditPolicy.CanPatch(true), "Keep distinct edit contracts");
     }
 
     private static void PreferenceWritesPreservePendingTasks()

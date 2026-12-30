@@ -23,6 +23,10 @@ public sealed class RdpChannelTick
     /// <summary>本拍新出现的事件（按序号去重后）。</summary>
     public List<RdpTaskEvent> NewEvents { get; } = new();
 
+    // Older agents report acknowledgement only in a new event, not in the phase.
+    internal bool AcknowledgesStop => string.Equals(Status?.Phase, "stopping", StringComparison.OrdinalIgnoreCase) ||
+        NewEvents.Any(ev => ev.Message.Contains("收到停止请求") || ev.Message.Contains("收到紧急停止请求"));
+
     /// <summary>本拍收到了本指令的 Finished 事件。</summary>
     public bool SawFinished { get; set; }
 

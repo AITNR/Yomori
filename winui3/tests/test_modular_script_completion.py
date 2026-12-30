@@ -161,14 +161,14 @@ class LocalCompletion(unittest.TestCase):
         entry, zero, _ = split_block(self.before, "if(total==0)")
         final = split_block(self.after, "finally")[1]
         self.assertEqual(trace(entry + zero + final), ["RaiseFinished("])
-        self.assertEqual(zero.count("RaiseFinished(false);"), 1)
+        self.assertEqual(zero.count("RaiseFinished(EndReason.Completed);"), 1)
         self.assertTrue(zero.endswith("return;"))
         self.assertNotIn("RaiseTaskCompleted(", zero)
 
     def test_cleanup_reports_one_error_then_completes_before_queue_end(self):
         failed = self.failure
         for statement in ("MarkTaskError(message,task.DisplayName);", "_stats.AddRecord(",
-                          "RaiseTaskCompleted(", "RaiseFinished(true);", "return;"):
+                          "RaiseTaskCompleted(", "RaiseFinished(EndReason.CleanupUnconfirmed);", "return;"):
             before_statement(failed, statement)
         self.assertIn("SessionFinishOverride=SessionFinishModes.Keep;", failed)
         self.assertIn("_stopCancellation.Cancel();", failed)

@@ -396,24 +396,6 @@ public sealed partial class MainWindow
         }
     }
 
-    private static string? DriveRestriction(CodexWindow w, SkydiveProfile? profile, bool locked)
-    {
-        if (w.Controlled && !w.Foreground) return "请先将目标切到副会话前台";
-        if (!w.Controlled && !w.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase)) return "请在设置中允许普通目标";
-        if (SkyStopTrace.Blocked(w.Controlled, locked, false)) return "专用探针要求解除人工输入锁";
-        return null;
-    }
-
-    private static IEnumerable<CodexWindow> DriveTargets(List<CodexWindow> rows, bool enabled)
-    {
-        foreach (var row in rows.OrderByDescending(w => w.Foreground))
-        {
-            if (!enabled || row.Exe.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase)) { yield return row; continue; }
-            yield return row with { Scope = SkyScope.Window };
-            if (row.Foreground) yield return row with { Scope = SkyScope.SessionDesktop, Label = $"整屏 · 仅控制 {row.Exe}" };
-        }
-    }
-
     private static async Task ForgetSelectionAsync(CodexWindow? old)
     {
         if (old?.Scope != SkyScope.Window || !old.Target.Current) return;
@@ -428,7 +410,7 @@ public sealed partial class MainWindow
         bool Current() => generation == _pickerGeneration && _headerDrive && DriveTargetFlyout.IsOpen && !_driveBusy && _external == null;
         void Add(CodexWindow row)
         {
-            string? reason = DriveRestriction(row, null, VM.IsSurfaceInputLocked(row.Target.Channel));
+            string? reason = SkyWindowChoices.Restriction(row, VM.IsSurfaceInputLocked(row.Target.Channel));
             var item = new Button { HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left,
                 IsEnabled = reason == null, Content = new TextBlock { Text = row.Target.Name + " · " + row.Label, TextWrapping = TextWrapping.Wrap } };
             if (reason != null) ToolTipService.SetToolTip(item, reason);
@@ -475,7 +457,7 @@ public sealed partial class MainWindow
                 }
                 var rows = await DriveSession.ListAsync(target, timeout.Token);
                 if (!Current()) return;
-                foreach (var row in DriveTargets(rows, enabled).Where(w => w.Scope != SkyScope.SessionDesktop)) Add(row);
+                foreach (var row in SkyWindowChoices.Candidates(rows, enabled, includeDesktop: false)) Add(row);
             }
             catch (Exception ex)
             {
@@ -542,19 +524,10 @@ public sealed partial class MainWindow
                 VM.Notifications.Add("Skydive", "后台 F8 不可用，请使用托盘菜单或顶栏停止 Skydive。", AppNotificationKinds.Info);
             await DriveSession.ExecuteAsync(async ct =>
             {
+                var (owner, control) = await DriveSession.PrepareHeaderAsync(generation, window, config, console, Validate,
+                    () => VM.IsSurfaceInputLocked(window.Target.Channel), () => DriveDeviceAsync(config), Show, ct);
                 Validate();
-                if (DriveRestriction(window, null, VM.IsSurfaceInputLocked(window.Target.Channel)) is string reason) throw new CodexFailure(reason, CodexIssue.Target);
-                SkydiveEngine.Validate(config.RealtimeModel, config.ReasoningEffort);
-                var owner = await DriveSession.RequireWorkspaceAsync(ct);
-                Validate();
-                var selected = await DriveDeviceAsync(config);
-                Validate();
-                await DriveSession.PreviewAsync(window, Validate, Show, ct, desktopControl: console && window.Monitor, localConsole: console);
-                Validate();
-                if (!DriveSession.CanDrive) throw new CodexFailure(DriveSession.InputUncertain ? FreeRdpChannelInput.UncertainMessage :
-                    "请确认目标在前台且使用同构建代理。", CodexIssue.Target);
-                var control = DriveSession.AttachControl(generation, new SkyRunControl(selected?.Id)
-                    { LineInput = selected?.Line == true, LocalConsole = console });
+                if (!ReferenceEquals(control, _driveControl)) throw SkyReceipt.Invalid();
                 if (console)
                 {
                     _driveSendId = null;

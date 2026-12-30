@@ -23,6 +23,11 @@
     <Compile Include="../../src/Yomori.App/Services/SkydiveVoice.cs" />
     <Compile Include="../../src/Yomori.App/Services/YomoriMcpServer.Skydive.cs" />
     <Compile Include="../../src/Yomori.App/Application/Skydive/SkyDelegation.cs" />
+    <Compile Include="../../src/Yomori.App/Application/Skydive/SkyWindowChoices.cs" />
+    <Compile Include="../../src/Yomori.App/Application/Skydive/SkyTargetSelection.cs" />
+    <Compile Include="../../src/Yomori.App/Services/ChannelControlTarget.cs" />
+    <Compile Include="../../src/Yomori.App/Models/RdpClientStateMachine.cs" />
+    <Compile Include="../../src/Yomori.App/Services/CodexWindow.cs" />
     <Compile Include="SurfaceSwapChecks.cs" />
     <Compile Include="../../src/Yomori.App/Models/SurfaceSwap.cs" Link="Production/Models/SurfaceSwap.cs" />
     <Compile Include="SurfaceToolbarLayoutChecks.cs" />
@@ -71,6 +76,8 @@
     <Compile Include="..\..\src\Yomori.App\Services\SurfaceCoordinator.cs" Link="Production\Services\SurfaceCoordinator.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\SurfaceCapabilities.cs" Link="Production\Services\SurfaceCapabilities.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\SurfaceMountLease.cs" Link="Production\Services\SurfaceMountLease.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\SurfaceWindowLease.cs" Link="Production\Services\SurfaceWindowLease.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\FreezeBlur.cs" Link="Production\Services\FreezeBlur.cs" />
     <Compile Include="DispatchObservationChecks.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Configuration\ConfigSaveCoordinator.cs" Link="Production\Application\Configuration\ConfigSaveCoordinator.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Editing\ApplyTaskToggles.cs" Link="Production\Application\Editing\ApplyTaskToggles.cs" />
@@ -80,10 +87,17 @@
     <Compile Include="..\..\src\Yomori.App\Application\Runs\McpTaskStart.cs" Link="Production\Application\Runs\McpTaskStart.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Runs\RunLifecycle.cs" Link="Production\Application\Runs\RunLifecycle.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Runs\RunSessionOwner.cs" Link="Production\Application\Runs\RunSessionOwner.cs" />
+    <Compile Include="..\..\src\Yomori.App\Application\Runs\RemoteDispatch.cs" Link="Production\Application\Runs\RemoteDispatch.cs" />
     <Compile Include="RunSessionOwnerChecks.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Feedback\RunLogFeedback.cs" Link="Production\Application\Feedback\RunLogFeedback.cs" />
     <Compile Include="RunLogFeedbackChecks.cs" />
     <Compile Include="PageCommandChecks.cs" />
+    <Compile Include="../../src/Yomori.App/Application/Configuration/SettingsMaintenanceCommands.cs" />
+    <Compile Include="../../src/Yomori.App/Application/Configuration/SettingsNetworkCommands.cs" />
+    <Compile Include="../../src/Yomori.App/Services/UpdateProxySecretStore.cs" />
+    <Compile Include="../../src/Yomori.App/Services/GitHubTokenStore.cs" />
+    <Compile Include="../../src/Yomori.App/Services/GitHubTokenFormat.cs" />
+    <Compile Include="../../src/Yomori.App/Services/GitHubTokenProbe.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\CalendarImport.cs" Link="Production\Services\CalendarImport.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Configuration\MirrorCredentialCommands.cs" Link="Production\Application\Configuration\MirrorCredentialCommands.cs" />
     <Compile Include="..\..\src\Yomori.App\Application\Runs\AgentPreflight.cs" Link="Production\Application\Runs\AgentPreflight.cs" />

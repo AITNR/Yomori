@@ -15,6 +15,8 @@ internal static class RunSessionOwnerChecks
     {
         await CheckControlAsync();
         await CheckScopedStopAsync();
+        await CheckRemoteDispatchAsync();
+        CheckRemoteMonitor();
         await CheckCalendarAsync();
         await AgentPreflightChecks.Run();
         var effects = new Effects();
@@ -69,8 +71,65 @@ internal static class RunSessionOwnerChecks
             !owner.AuthorizeRemote(active, pending, "cmd"), "A reserved command has one write authorization");
         owner.Stop(null, false);
         Check(!owner.CanWrite(active, pending), "Stop after authorization still fences transport");
-        owner.Fail(pending, "已停止", active.Id, "cmd");
+        owner.Fail(pending, new StartupFailure("cancelled", true), active.Id, "cmd");
+        Check(active.Results.Single() is { Stopped: true, Abnormal: false }, "Cancellation is independent of language");
+        StartupFailure messageOnly = "已停止";
+        Check(!messageOnly.Stopped, "A message cannot impersonate cancellation");
         Check(!owner.IsRunning && effects.Final == 3 && effects.Released == 4, "Stop before transport retires once");
+    }
+
+    private static async Task CheckRemoteDispatchAsync()
+    {
+        var gateway = new PollFailureGateway();
+        var session = new RdpChannelSession(new RdpChannel { Id = "remote" }, gateway);
+        var command = new RdpCommand { Id = "dispatch" };
+        var failures = new List<string>();
+        var blocked = RemoteDispatch.WriteRemoteCommand(session, command, null, () => false, failures.Add);
+        Check(!blocked.Sent && !blocked.Written && failures.Single() == "gateway-write", "Revocation prevents transport");
+        var pinned = RemoteDispatch.WriteRemoteCommand(session, command, "old", () => true, failures.Add);
+        Check(!pinned.Sent && !pinned.Written && pinned.Failure != null && failures.Count == 2,
+            "A gateway without the generation capability cannot fall back to its successful plain writer");
+        var plain = RemoteDispatch.WriteRemoteCommand(session, command, null, () => true, failures.Add);
+        Check(plain.Sent && plain.Written && failures.Count == 2, "Normal write completed once");
+        Task<CommandAcceptanceObservation> Read() => RemoteDispatch.ConfirmCommandAcceptedAsync(gateway, command.Id);
+        Check(await Read() is { Result: CommandAcceptance.Unknown, FailureStage: "ack-unsupported" }, "No ACK capability");
+        gateway.ReadAck = id => new AckFrame { Ok = id == command.Id };
+        Check((await Read()).Result == CommandAcceptance.Accepted, "Same command acknowledged");
+        gateway.ReadAck = _ => new AckFrame { Ok = false };
+        Check((await Read()).Result == CommandAcceptance.Rejected, "Explicit refusal");
+        gateway.ReadAck = _ => throw new IOException();
+        Check(await Read() is { Result: CommandAcceptance.Unknown, FailureStage: "ack-read-error" }, "Read failure is unknown");
+        gateway.ReadAck = _ => null;
+        Check(await Read() is { Result: CommandAcceptance.Unknown, FailureStage: "ack-timeout" }, "Timeout is unknown");
+    }
+
+    private static void CheckRemoteMonitor()
+    {
+        var gateway = new PollFailureGateway();
+        var session = new RdpChannelSession(new RdpChannel { Id = "monitor" }, gateway);
+        var now = DateTimeOffset.Now;
+        session.Begin("current", 1, now);
+        session.MarkStopping(false, now, stopScriptOnly: true);
+        Check(!RemoteDispatch.RetryStop(session, now, _ => throw new Exception()) && gateway.Stops.Count == 0,
+            "No early resend");
+        Check(RemoteDispatch.RetryStop(session, now.AddMinutes(1), _ => throw new Exception()) &&
+            gateway.Stops.Single() == ("current", true), "Retry preserves stop mode and command");
+        session.MarkStopAcked();
+        Check(!RemoteDispatch.RetryStop(session, now.AddMinutes(2), _ => throw new Exception()), "ACK ends retries");
+        var legacy = new RdpChannelTick();
+        legacy.NewEvents.Add(new RdpTaskEvent { Message = "收到紧急停止请求" });
+        Check(legacy.AcknowledgesStop && !legacy.CompletionSignaled, "Legacy stop ACK is not completion");
+        var completed = 0;
+        void Complete(RdpChannelSession current, RdpChannelTick tick) => completed++;
+        RemoteDispatch.ApplyRemoteStatus(session, null, now, 60, (_, _) => throw new Exception(),
+            (_, tick) => Check(tick == null, "No status, no synthesized tick"), Complete);
+        try
+        {
+            RemoteDispatch.ApplyRemoteStatus(session, new RdpStatus { CommandId = "current", Phase = "done" }, now, 60,
+                (_, _) => throw new IOException("display"), (_, _) => throw new Exception(), Complete);
+            throw new InvalidOperationException("Display exception suppressed");
+        }
+        catch (IOException) { Check(completed == 1, "A display exception cannot drop the terminal tick"); }
     }
 
     private static async Task CheckScopedStopAsync()
@@ -295,7 +354,7 @@ internal static class RunSessionOwnerChecks
 
     private sealed class Effects : IRunSessionEffects
     {
-        public CodexObservationGuard.Writer BeforeChannelWork(IEnumerable<RdpChannel> channels) =>
+        public IChannelControlLease BeforeChannelWork(IEnumerable<RdpChannel> channels) =>
             CodexObservationGuard.BeginWrite(channels.Select(c => new CodexObservationGuard.Target(c.Id, c.User)).ToArray());
         public void RejectControl() => ControlRejected++;
         internal int Local, Remote, Final, Released, ControlRejected;

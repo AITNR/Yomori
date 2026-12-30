@@ -1,6 +1,8 @@
 using Yomori.Models;
 using Yomori.UseCases.Configuration;
 using Yomori.UseCases.Scheduling;
+using Yomori.Services;
+using ActionKind = Yomori.UseCases.Configuration.SettingsMaintenanceCommands.MaintenanceAction;
 
 internal static class PageCommandChecks
 {
@@ -8,7 +10,44 @@ internal static class PageCommandChecks
     {
         CheckImport();
         CheckCredentials();
+        CheckMaintenance();
+        CheckNetworkPlan();
         return Task.CompletedTask;
+    }
+
+    private static void CheckMaintenance()
+    {
+        using var first = SettingsMaintenanceCommands.TryBegin(ActionKind.Watchdog)!;
+        using var parallel = SettingsMaintenanceCommands.TryBegin(ActionKind.DiagnosticExport)!;
+        Require(first.IsLatest && parallel.IsLatest && SettingsMaintenanceCommands.TryBegin(ActionKind.Watchdog) == null,
+            "Only distinct maintenance operations may overlap");
+        first.Dispose();
+        using var next = SettingsMaintenanceCommands.TryBegin(ActionKind.Watchdog)!;
+        first.Dispose();
+        Require(!first.IsLatest && next.IsLatest && SettingsMaintenanceCommands.IsBusy(ActionKind.Watchdog),
+            "A retired lease cannot release the new owner");
+        try { _ = SettingsMaintenanceCommands.SetWatchdogEnabledAsync(first, false, IntPtr.Zero); }
+        catch (InvalidOperationException) { return; }
+        throw new InvalidOperationException("A stale lease reached the watchdog");
+    }
+
+    private static void CheckNetworkPlan()
+    {
+        RdpCredentialStore.Writes = RdpCredentialStore.Deletes = 0;
+        RdpCredentialStore.AllowWrite = false;
+        var plan = SettingsNetworkCommands.PrepareProxyAddress("http://demo:fixture@localhost:8080", "test");
+        Require(plan.Stored == "http://demo@localhost:8080" && RdpCredentialStore.Writes == 0, "Plan is sanitized and read-only");
+        var failed = plan.ApplyCredential("test");
+        Require(failed.SecretTouched && failed.CredentialConfirmed == false && !failed.Status.Contains("fixture") &&
+            RdpCredentialStore.Writes == 1, "A failed store cannot be reported as confirmed");
+        RdpCredentialStore.Presence = CredentialReadStatus.Failed;
+        var clear = SettingsNetworkCommands.PrepareProxyAddress("", "test");
+        Require(clear.ApplyCredential("test").CredentialConfirmed == false && RdpCredentialStore.Deletes == 0,
+            "Unknown presence is not permission to delete");
+        RdpCredentialStore.Presence = CredentialReadStatus.Found;
+        Require(clear.ApplyCredential("test").CredentialConfirmed == true && RdpCredentialStore.Deletes == 1,
+            "Confirmed presence permits a single clear");
+        RdpCredentialStore.Presence = CredentialReadStatus.Missing;
     }
 
     private static void Require(bool value, string message)

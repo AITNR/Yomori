@@ -81,7 +81,8 @@ internal sealed class TaskMoves
         return parent;
     }
 
-    public bool IsCurrent(TaskMoveSource source) => _host.HasEditAccess && !_host.IsRunning && !_host.IsApplyingConfig
+    public bool IsCurrent(TaskMoveSource source) => _host.HasEditAccess
+        && TaskEditPolicy.Live(_host.IsRunning, _host.IsApplyingConfig) == TaskToggleFailureReason.None
         && source.Revision == _host.TaskListRevision && !TaskTypeResolver.IsFinish(source.Task)
         && SameScope(source.Task.ChannelId, source.ScopeId) && source.Index >= 0
         && Tasks.Count(t => ReferenceEquals(t, source.Task)) == 1

@@ -934,7 +934,7 @@ class RunCoordinatorChecks(unittest.TestCase):
         self.assertLess(core.index("!ReferenceEquals(batch, _runBatch) || !batch.IsPending(session)"),
                         core.index("Runs.AuthorizeRemote(batch, session, command.Id)"))
         self.assertLess(core.index("Runs.AuthorizeRemote(batch, session, command.Id)"),
-                        core.index("RunHostActions.AttemptCommandWrite("))
+                        core.index("WriteRemoteCommand(session, command,"))
         self.assertEqual(core.count('Runs.AuthorizeRemote(batch, session, command.Id)'), 1)
         self.assertEqual(self.owner.count('batch.TakeWriteDirective(session, commandId)'), 1)
         self.assertIn('session.IsRemote && CanWrite(batch, session) &&', self.owner)
@@ -946,16 +946,19 @@ class RunCoordinatorChecks(unittest.TestCase):
         self.assertIn("stopped.Accepted && !stopped.HasInstructions", cancel)
         after_observation = core[core.index("ObserveDispatchFact(session, DispatchFactKind.WriteStarted"):]
         self.assertLess(after_observation.index("!ReferenceEquals(batch, _runBatch) || !batch.IsPending(session)"),
-                        after_observation.index("RunHostActions.AttemptCommandWrite("))
+                        after_observation.index("WriteRemoteCommand(session, command,"))
         self.assertLess(after_observation.index("session.StopBeforeCommand || lateIssue is not null"),
-                        after_observation.index("RunHostActions.AttemptCommandWrite("))
+                        after_observation.index("WriteRemoteCommand(session, command,"))
         self.assertLess(after_observation.index("CalendarLaunchIssue(session, calendar, requireOnline: true)"),
                         after_observation.index("calendar.MayHaveSent = true"))
         self.assertIn('var owned = Runs.CanWrite(batch, session) &&', after_observation)
         self.assertIn('ReferenceEquals(batch, _batch) && batch.IsPending(session) && !batch.AbortRequested', self.owner)
         self.assertIn('!session.StopBeforeCommand && !session.CompletionReported', self.owner)
         self.assertIn("CalendarSessionOwnedBy(session, calendar, batch.Id)", after_observation)
-        self.assertIn("gateway.WriteCommand(command, onTransportWritten), out transportWritten, TransportStillOwned)", after_observation)
+        self.assertIn('calendarGeneration ?? stallGeneration, TransportStillOwned,', after_observation)
+        dispatch = source(APP / 'Application/Runs/RemoteDispatch.cs')
+        self.assertEqual(dispatch.count('RunHostActions.AttemptCommandWrite('), 1)
+        self.assertIn('gateway.WriteCommand(command, onTransportWritten), out transportWritten, stillOwned)', dispatch)
         self.assertIn("if (!RunHostActions.ShouldAwaitCommandReceipt(sent, transportWritten))", after_observation)
         self.assertIn("internal static bool ShouldAwaitCommandReceipt(bool sent, bool transportWritten) => sent || transportWritten;",
                       source(APP / "Services/RunHostActions.cs"))
@@ -979,7 +982,10 @@ class RunCoordinatorChecks(unittest.TestCase):
 
     def test_remote_completion_composition_uses_host_evidence_without_owning_settlement(self):
         actions = source(APP / "Services/RunHostActions.cs")
-        self.assertIn("RunHostActions.BuildRemoteCompletion(session.DisplayName, tick.Status, session.Events, session.StallReasons, stopped, abnormal)", self.vm)
+        self.assertIn('BuildSessionCompletion(session, tick, completion == DispatchExecutionResult.Stopped, correlation)', self.vm)
+        aggregation = method(source(APP / 'Application/Runs/RemoteDispatch.cs'), 'BuildSessionCompletion')
+        self.assertIn('RunHostActions.BuildRemoteCompletion(session.DisplayName, tick.Status, session.Events, session.StallReasons, stopped, abnormal)', aggregation)
+        self.assertNotRegex(aggregation, r'\b(?:TryComplete|TryFinalize|WriteStop|NotificationService)\b')
         self.assertNotIn("CollectSessionAbnormalReasons", self.vm)
         compose = method(actions, "BuildRemoteCompletion")
         self.assertLess(compose.index("status?.Events.LastOrDefault(e => e.Kind == RdpEventKinds.Finished)?.Message"),

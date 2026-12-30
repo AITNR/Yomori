@@ -372,8 +372,8 @@ public sealed partial class MainViewModel
             state.CurrentSubtaskValues = state.CurrentLiveSubtasks.Select(s => s.Clone()).ToArray();
         }
 
-        private bool AllowedEdit() => _active && _vm._dispatcher.HasThreadAccess && !_vm.IsRunning
-            && !_vm._applyingConfig && _revision == _vm.TaskListRevision;
+        private bool AllowedEdit() => _active && _vm._dispatcher.HasThreadAccess &&
+            TaskEditPolicy.Live(_vm.IsRunning, _vm._applyingConfig) == TaskToggleFailureReason.None && _revision == _vm.TaskListRevision;
 
         public bool CommitDrafts(string correlation)
         {

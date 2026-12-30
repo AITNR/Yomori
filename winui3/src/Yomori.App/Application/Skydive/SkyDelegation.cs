@@ -98,7 +98,7 @@ internal sealed class SkyDelegation(ISkyDelegationHost host, Func<long> clock)
                     var key = Guid.NewGuid().ToString("N");
                     _choices.Add(key, new(caller, window, config, lifetime));
                     result.Add(new { channel, target = key, scope = window.Scope == SkyScope.Window ? "window" : "desktop",
-                        expiresInMs = Math.Max(0, 27000 - (clock() - window.ListedAt)) });
+                        expiresInMs = Math.Max(0, CodexWindow.ReferenceLifetimeMs - (clock() - window.ListedAt)) });
                     if (result.Count >= 32 || _choices.Count >= 96) return new { targets = result };
                 }
             }
