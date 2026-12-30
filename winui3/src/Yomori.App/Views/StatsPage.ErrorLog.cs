@@ -21,7 +21,8 @@ public sealed partial class StatsPage
         public static TimelineErrorLog Unavailable(string message) => new(message, Array.Empty<TimelineLogLine>());
     }
 
-    private sealed record TimelineLogAnalysis(string CachePath, string? Projection, string Model);
+    private sealed record TimelineLogAnalysis(string CachePath, string? Projection, string Model, string Identity,
+        string LabelIdentity);
 
     private static TimelineLogAnalysis? ReadTimelineLogAnalysis(TimelineErrorLog log, string taskName)
     {
@@ -29,9 +30,12 @@ public sealed partial class StatsPage
 
         // The excerpt can grow while late log lines are still arriving.
         var model = TaskLogModel.Identity;
+        var identity = LogAnalysisIdentity.For(model);
+        var labelIdentity = LogAnalysisIdentity.LabelIdentity(log.ScriptPath);
         var hash = SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
         {
-            Version = 2, model, taskName, log.ScriptPath, log.Original,
+            Version = identity.StructureVersion, Identity = identity.Key, LabelIdentity = labelIdentity,
+            taskName, log.ScriptPath, log.Original,
         }));
         var path = Path.Combine(AppPaths.StatsDir, "log-analysis", Convert.ToHexString(hash) + ".txt");
         string? projection = null;
@@ -48,7 +52,7 @@ public sealed partial class StatsPage
         {
             FailureLog.Write("stats-page.read-projection", error);
         }
-        return new TimelineLogAnalysis(path, projection, model);
+        return new TimelineLogAnalysis(path, projection, model, identity.Key, labelIdentity);
     }
 
     private static void SaveTimelineLogAnalysis(string path, string projection)
@@ -81,39 +85,11 @@ public sealed partial class StatsPage
 
     private Task<TimelineErrorLog> LoadTimelineErrorLogAsync(TimelineEvent item)
     {
-        var channel = GetTimelineLogChannel(item);
+        var source = VM.CaptureStatsTimelineLogSource(item.Source, item.Task, item.Error.Channel, item.Error.ScreenshotPath);
+        var channel = source.Channel;
         if (channel is null)
             return Task.FromResult(TimelineErrorLog.Unavailable("无法确定这次异常对应的日志通道。"));
-
-        var paths = VM.Config.Tasks.Where(task =>
-                string.Equals(task.DisplayName, item.Task, StringComparison.OrdinalIgnoreCase) &&
-                (channel == ExternalLogStore.LocalChannelTag
-                    ? !VM.Config.Rdp.Enabled || string.IsNullOrEmpty(task.ChannelId)
-                    : VM.Config.Rdp.Channels.Any(configured => configured.Id == task.ChannelId &&
-                        string.Equals(Path.GetFileName(RdpChannelPaths.AgentBridgeDir(configured.User)),
-                            channel, StringComparison.OrdinalIgnoreCase))))
-            .Select(task => task.ScriptPath).Where(path => !string.IsNullOrWhiteSpace(path))
-            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        return Task.Run(() => ReadTimelineErrorLog(item, channel) with { ScriptPath = paths.Length == 1 ? paths[0] : null });
-    }
-
-    private string? GetTimelineLogChannel(TimelineEvent item)
-    {
-        if (item.Error.Channel.Length > 0) return item.Error.Channel;
-        if (item.Source == StatsSourcePlanner.LocalLabel)
-            return ExternalLogStore.LocalChannelTag;
-
-        var bridgePaths = StatsSourcePlanner.Plan(VM.Config.Rdp, null)
-            .Where(source => source.Kind == StatsSourceKind.Bridge && source.Label == item.Source)
-            .Select(source => source.TimelineBridgePath)
-            .OfType<string>()
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-        var screenshotDirectory = Path.GetDirectoryName(item.Error.ScreenshotPath);
-        var screenshotBridge = Path.GetDirectoryName(screenshotDirectory);
-        var bridge = bridgePaths.FirstOrDefault(path =>
-            string.Equals(path, screenshotBridge, StringComparison.OrdinalIgnoreCase));
-        return Path.GetFileName(bridge ?? (bridgePaths.Length == 1 ? bridgePaths[0] : null));
+        return Task.Run(() => ReadTimelineErrorLog(item, channel) with { ScriptPath = source.ScriptPath });
     }
 
     private static TimelineErrorLog ReadTimelineErrorLog(TimelineEvent item, string channel)
@@ -198,6 +174,7 @@ public sealed partial class StatsPage
         cancellation.ThrowIfCancellationRequested();
         using var usage = TaskLogModel.Acquire();
         if (usage.ActiveSession is not { } session || analysis.Model != session.Identity) return null;
+        if (analysis.Identity != LogAnalysisIdentity.For(session.Identity).Key) return null;
 
         var pipeline = new ExternalLogPipeline(ExternalLogViews.Panel, null, null);
         bool? ready = null;
@@ -243,7 +220,9 @@ public sealed partial class StatsPage
         if (ready is false || !ReferenceEquals(usage.ActiveSession, session)) return null;
 
         var projection = string.Join(Environment.NewLine, output);
-        if (completed) SaveTimelineLogAnalysis(analysis.CachePath, projection);
+        if (completed && analysis.Identity == LogAnalysisIdentity.For(session.Identity).Key &&
+            analysis.LabelIdentity == LogAnalysisIdentity.LabelIdentity(log.ScriptPath))
+            SaveTimelineLogAnalysis(analysis.CachePath, projection);
 
         // The dialog already switches to the original excerpt when formatting is unavailable.
         return projection.Length == 0 ? null : projection;

@@ -765,6 +765,37 @@ internal static class SkydiveChecks
         Require(control.Connected && !control.Voice.Enabled && control.SubmitLocal("text-only"));
         control.DiscardQueued();
         Console.WriteLine("PASS Skydive persistent console: microphone off, round idle, device error and next text");
+        Require(DirectGpuCadence.Summary([1000001, 500000, 1, 250000]) == "4/250000/1000001/1000001/2/1/1");
+        var cadence = new DirectGpuCadence();
+        var summaries = new List<string>();
+        cadence.Tick(System.Diagnostics.Stopwatch.GetTimestamp(), 11, 30, 60, summaries.Add);
+        cadence.Empty(true);
+        cadence.Returned(cadence.Submitted());
+        cadence.Pause();
+        Require(summaries.Count == 1 && summaries[0].Contains("generation=11") && summaries[0].Contains("requested=30 cap=60") &&
+            summaries[0].Contains("no_ready=1 both_held=1 submitted=1") && summaries[0].Contains("return_us=1/"));
+        using (var accountScope = new CancellationTokenSource())
+        {
+            var enteredRpc = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var leaveRpc = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int reads = 0;
+            var accountBatch = new SkyAccountBatch(async cancellation =>
+            {
+                if (Interlocked.Increment(ref reads) != 1) throw new InvalidOperationException("workspace changed");
+                enteredRpc.SetResult();
+                await leaveRpc.Task.WaitAsync(cancellation);
+            }, accountScope.Token);
+            var earlierCheck = accountBatch.CheckAsync();
+            await enteredRpc.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            try { await accountBatch.CheckAsync(); throw new Exception("reused an earlier account check"); }
+            catch (InvalidOperationException e) when (e.Message == "workspace changed") { }
+            leaveRpc.SetResult();
+            await earlierCheck;
+            accountScope.Cancel();
+            try { await accountBatch.CheckAsync(); throw new Exception("verified after revoke"); }
+            catch (OperationCanceledException) { }
+            Require(reads == 2);
+        }
         var gate = new SkySampleGate();
         using var read = await gate.ReadAsync(segment.Token);
         var request = gate.DispatchAsync(segment.Token);

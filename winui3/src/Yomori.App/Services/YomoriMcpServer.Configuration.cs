@@ -90,7 +90,7 @@ public sealed partial class YomoriMcpServer
         var revision = McpConfiguration.Text(args, "expected_revision");
         if (args.TryGetProperty("expected_revision", out _) && revision is not { Length: 64 })
             return Err("MCP_CONFIG_INVALID_ARGUMENTS");
-        if (!_vm.CanEditMcpConfiguration) return Err("MCP_CONFIG_BUSY");
+        if (!_edits.CanEdit) return Err("MCP_CONFIG_BUSY");
         args.TryGetProperty("patch", out var patch);
         if (action.StartsWith("calendar_", StringComparison.Ordinal))
         {
@@ -119,83 +119,82 @@ public sealed partial class YomoriMcpServer
 
     private object PublicSettings()
     {
-        var settings = McpConfiguration.Options.Capture(_vm.Config);
+        var settings = _edits.Options;
         return Ok(new { section = "settings", revision = McpConfiguration.Digest(settings), settings });
     }
 
     private object EditPublicSettings(string? revision, JsonElement patch)
     {
-        var before = McpConfiguration.Options.Capture(_vm.Config);
+        var before = _edits.Options;
         if (revision is not null && revision != McpConfiguration.Digest(before)) return Err("MCP_CONFIG_STALE");
         var after = McpConfiguration.PatchOptions(before, patch);
         if (after is null) return Err("MCP_CONFIG_INVALID_SETTING");
         var modeChanged = before.client_mode != after.client_mode;
-        if (before != after && !_vm.SaveMcpConfiguration(() => after.ApplyTo(_vm.Config), () => before.ApplyTo(_vm.Config)))
+        if (before != after && !_edits.Save(before, after))
             return Err("MCP_CONFIG_SAVE_FAILED");
-        if (before != after) _vm.RefreshMcpDisplayPreferences(clientModeChanged: modeChanged);
+        if (before != after) _edits.RefreshDisplay(modeChanged);
         return PublicSettings();
     }
 
     private object PublicLayout()
     {
-        var layout = McpConfiguration.Layout.Capture(_vm.Config.Window);
+        var layout = _edits.Layout;
         return Ok(new { section = "layout", revision = McpConfiguration.Digest(layout), layout });
     }
 
     private object EditPublicLayout(string? revision, JsonElement patch)
     {
-        var window = _vm.Config.Window;
-        var before = McpConfiguration.Layout.Capture(window);
+        var before = _edits.Layout;
         if (revision is not null && revision != McpConfiguration.Digest(before)) return Err("MCP_CONFIG_STALE");
-        var after = McpConfiguration.PatchLayout(before, patch, _vm.Config.Rdp.Channels);
+        var after = McpConfiguration.PatchLayout(before, patch, _edits.Channels);
         if (after is null) return Err("MCP_CONFIG_INVALID_LAYOUT");
         if (McpConfiguration.Digest(before) == McpConfiguration.Digest(after)) return PublicLayout();
-        if (!_vm.SaveMcpConfiguration(() => after.ApplyTo(window), () => before.ApplyTo(window)))
+        if (!_edits.Save(before, after))
             return Err("MCP_CONFIG_SAVE_FAILED");
-        _vm.RefreshMcpDisplayPreferences(clientModeChanged: false);
+        _edits.RefreshDisplay(false);
         return PublicLayout();
     }
 
     private object PublicAppearance()
     {
-        var appearance = McpConfiguration.Appearance.Capture(_vm.Config);
+        var appearance = _edits.Appearance;
         return Ok(new { section = "appearance", revision = McpConfiguration.Digest(appearance), appearance });
     }
 
     private object EditPublicAppearance(string? revision, JsonElement patch)
     {
-        var before = McpConfiguration.Appearance.Capture(_vm.Config);
+        var before = _edits.Appearance;
         if (revision is not null && revision != McpConfiguration.Digest(before)) return Err("MCP_CONFIG_STALE");
         var after = McpConfiguration.PatchAppearance(before, patch);
         if (after is null) return Err("MCP_CONFIG_INVALID_APPEARANCE");
         if (before != after)
         {
-            if (!_vm.SaveMcpConfiguration(() => after.ApplyTo(_vm.Config), () => before.ApplyTo(_vm.Config)))
+            if (!_edits.Save(before, after))
                 return Err("MCP_CONFIG_SAVE_FAILED");
-            _vm.RefreshMcpAppearance();
+            _edits.RefreshAppearance();
         }
         return PublicAppearance();
     }
 
     private object PublicNotifications()
     {
-        var notifications = McpConfiguration.Notifications.Capture(_vm.Config.Rdp);
+        var notifications = _edits.Notifications;
         return Ok(new { section = "notifications", revision = McpConfiguration.Digest(notifications), notifications });
     }
 
     private object EditPublicNotifications(string? revision, JsonElement patch)
     {
-        var before = McpConfiguration.Notifications.Capture(_vm.Config.Rdp);
+        var before = _edits.Notifications;
         if (revision is not null && revision != McpConfiguration.Digest(before)) return Err("MCP_CONFIG_STALE");
         var after = McpConfiguration.PatchNotifications(before, patch);
         if (after is null) return Err("MCP_CONFIG_INVALID_NOTIFICATIONS");
-        if (before != after && !_vm.SaveMcpConfiguration(() => after.ApplyTo(_vm.Config.Rdp), () => before.ApplyTo(_vm.Config.Rdp)))
+        if (before != after && !_edits.Save(before, after))
             return Err("MCP_CONFIG_SAVE_FAILED");
         return PublicNotifications();
     }
 
     private RdpChannel? FindConfigChannel(string? id)
-        => McpConfiguration.FindExact(_vm.Config.Rdp.Channels, id, c => c.Id);
+        => McpConfiguration.FindExact(_edits.Channels, id, c => c.Id);
 
     private TaskConfig? FindConfigTask(string channelId, string? id)
     {
@@ -205,7 +204,7 @@ public sealed partial class YomoriMcpServer
                 || string.Equals(t.Name, id, StringComparison.OrdinalIgnoreCase));
     }
 
-    private McpConfiguration.Channel[] ChannelRows() => _vm.Config.Rdp.Channels.Select(McpConfiguration.Channel.Capture).ToArray();
+    private McpConfiguration.Channel[] ChannelRows() => _edits.Channels.Select(McpConfiguration.Channel.Capture).ToArray();
     private object ChannelPage(int? limit, string? cursor) => ConfigPage(ChannelRows(), "config-channels", limit, cursor, "channels", null);
 
     private static object PublicChannel(RdpChannel channel)
@@ -226,8 +225,7 @@ public sealed partial class YomoriMcpServer
         var after = McpConfiguration.PatchChannel(McpConfiguration.Channel.Capture(fresh), patch, creating: true);
         if (after is null) return Err("MCP_CONFIG_INVALID_CHANNEL_FIELDS");
         after.ApplyTo(fresh);
-        var list = _vm.Config.Rdp.Channels;
-        return _vm.SaveMcpConfiguration(() => list.Add(fresh), () => list.Remove(fresh), channelsChanged: true)
+        return _edits.Add(fresh)
             ? PublicChannel(fresh) : Err("MCP_CONFIG_SAVE_FAILED");
     }
 
@@ -238,7 +236,7 @@ public sealed partial class YomoriMcpServer
         if (revision is not null && revision != McpConfiguration.Digest(before)) return Err("MCP_CONFIG_STALE");
         var after = McpConfiguration.PatchChannel(before, patch, creating: false);
         if (after is null) return Err("MCP_CONFIG_INVALID_CHANNEL_FIELDS");
-        if (before != after && !_vm.SaveMcpConfiguration(() => after.ApplyTo(channel), () => before.ApplyTo(channel), channelsChanged: true))
+        if (before != after && !_edits.Save(channel, before, after))
             return Err("MCP_CONFIG_SAVE_FAILED");
         return PublicChannel(channel);
     }
@@ -248,26 +246,14 @@ public sealed partial class YomoriMcpServer
         if (channel.AllInputLocked) return Err("CHANNEL_CONTROL_LOCKED");
         var before = McpConfiguration.Channel.Capture(channel);
         if (revision is not null && revision != McpConfiguration.Digest(before)) return Err("MCP_CONFIG_STALE");
-        var list = _vm.Config.Rdp.Channels;
-        var index = list.IndexOf(channel);
-        var removedTasks = _vm.Tasks.Select((t, i) => (Task: t, Index: i))
-            .Where(x => string.Equals(x.Task.ChannelId, channel.Id, StringComparison.OrdinalIgnoreCase))
-            .ToArray();
-        var saved = _vm.SaveMcpConfiguration(() =>
-        {
-            list.RemoveAt(index);
-            for (var i = removedTasks.Length - 1; i >= 0; i--) _vm.Tasks.Remove(removedTasks[i].Task);
-        }, () =>
-        {
-            list.Insert(index, channel);
-            foreach (var item in removedTasks)
-                _vm.Tasks.Insert(Math.Min(item.Index, _vm.Tasks.Count), item.Task);
-        }, channelsChanged: true, tasksChanged: removedTasks.Length > 0);
-        return saved ? Ok(new { status = "removed", channel_id = channel.Id, removed_tasks = removedTasks.Length })
+        if (_edits.RemovalBusy) return Err("MCP_CONFIG_BUSY");
+        var id = channel.Id;
+        return _edits.Remove(channel, out var count)
+            ? Ok(new { status = "removed", channel_id = id, removed_tasks = count })
             : Err("MCP_CONFIG_SAVE_FAILED");
     }
 
-    private IEnumerable<TaskConfig> FullConfigScope(string id) => _vm.Tasks.Where(t =>
+    private IEnumerable<TaskConfig> FullConfigScope(string id) => _edits.Tasks.Where(t =>
         string.Equals(t.ChannelId, id, StringComparison.OrdinalIgnoreCase)).OrderBy(t => t.Order);
     private TaskConfig[] ScopedConfigTasks(string id) => FullConfigScope(id).Where(t => !t.IsFinishTask).ToArray();
     private string TaskRevision(RdpChannel channel) => McpConfiguration.ScopeRevision(channel, FullConfigScope(channel.Id));
@@ -300,17 +286,7 @@ public sealed partial class YomoriMcpServer
         {
             var fresh = McpConfiguration.PatchTask(null, channel.Id, patch);
             if (fresh is null) return Err("MCP_CONFIG_INVALID_TASK_FIELDS");
-            TaskConfig? addedFinish = null;
-            var saved = _vm.SaveMcpConfiguration(() =>
-            {
-                fresh.Order = _vm.Tasks.Count + 1;
-                _vm.Tasks.Add(fresh);
-                addedFinish = TaskScopePlanner.EnsureFinishTask(_vm.Tasks, channel.Id, _vm.Config.Rdp.Channels);
-            }, () =>
-            {
-                _vm.Tasks.Remove(fresh);
-                if (addedFinish is not null) _vm.Tasks.Remove(addedFinish);
-            }, tasksChanged: true);
+            var saved = _edits.Queue.Create(channel, fresh);
             return saved ? Ok(new { status = "created", channel_id = channel.Id, revision = TaskRevision(channel),
                 details = McpConfiguration.PublicTaskDetail(fresh) }) : Err("MCP_CONFIG_SAVE_FAILED");
         }
@@ -318,8 +294,7 @@ public sealed partial class YomoriMcpServer
         {
             if (!args.TryGetProperty("task_ids", out var ids) || McpConfiguration.ValidateTaskOrder(scoped, ids) is not { } ordered)
                 return Err("MCP_CONFIG_INVALID_TASK_ORDER");
-            return scoped.SequenceEqual(ordered) ||
-                _vm.SaveMcpConfiguration(() => TaskScopePlanner.ApplyScopeSequence(ordered), () => { }, tasksChanged: true)
+            return _edits.Queue.Reorder(channel, ordered)
                 ? Page() : Err("MCP_CONFIG_SAVE_FAILED");
         }
         var task = FindConfigTask(channel.Id, McpConfiguration.Text(args, "task_id"));
@@ -329,28 +304,12 @@ public sealed partial class YomoriMcpServer
         {
             var after = McpConfiguration.PatchTask(task, channel.Id, patch);
             if (after is null) return Err("MCP_CONFIG_INVALID_TASK_FIELDS");
-            var before = task.Clone();
-            var saved = _vm.SaveMcpConfiguration(() => ApplyTaskFields(after, task), () => ApplyTaskFields(before, task), tasksChanged: true);
+            var saved = _edits.Queue.Update(channel, task, after);
             return saved ? Ok(new { status = "updated", channel_id = channel.Id, revision = TaskRevision(channel),
                 details = McpConfiguration.PublicTaskDetail(task) }) : Err("MCP_CONFIG_SAVE_FAILED");
         }
-        var taskIndex = _vm.Tasks.IndexOf(task);
-        return _vm.SaveMcpConfiguration(() => _vm.Tasks.RemoveAt(taskIndex), () => _vm.Tasks.Insert(taskIndex, task), tasksChanged: true)
+        return _edits.Queue.Remove(channel, task)
             ? Page() : Err("MCP_CONFIG_SAVE_FAILED");
-    }
-
-    private static void ApplyTaskFields(TaskConfig from, TaskConfig to)
-    {
-        to.Name = from.Name;
-        to.Enabled = from.Enabled;
-        to.ScriptPath = from.ScriptPath;
-        to.UseArgs = from.UseArgs;
-        to.Args = from.Args;
-        to.TimeoutMinutes = from.TimeoutMinutes;
-        to.WaitMode = from.WaitMode;
-        to.TimeoutAction = from.TimeoutAction;
-        to.CloseGameOnScriptExit = from.CloseGameOnScriptExit;
-        to.ScriptProjectId = from.ScriptProjectId;
     }
 
     private object MovePublicTask(RdpChannel source, TaskConfig task, JsonElement args)
@@ -360,19 +319,7 @@ public sealed partial class YomoriMcpServer
             return Err("MCP_CONFIG_INVALID_CHANNEL");
         var targetRevision = McpConfiguration.Text(args, "target_revision");
         if (targetRevision is not null && targetRevision != TaskRevision(target)) return Err("MCP_CONFIG_TARGET_STALE");
-        var targetTasks = FullConfigScope(target.Id).ToArray();
-        var previousChannelId = task.ChannelId;
-        TaskConfig? addedFinish = null;
-        var saved = _vm.SaveMcpConfiguration(() =>
-        {
-            TaskScopePlanner.MoveToScope(_vm.Tasks, task, target.Id, _vm.Config.Rdp.Channels);
-            if (!targetTasks.Any(t => t.IsFinishTask))
-                addedFinish = TaskScopePlanner.EnsureFinishTask(_vm.Tasks, target.Id, _vm.Config.Rdp.Channels);
-        }, () =>
-        {
-            task.ChannelId = previousChannelId;
-            if (addedFinish is not null) _vm.Tasks.Remove(addedFinish);
-        }, tasksChanged: true);
+        var saved = _edits.Queue.Move(source, target, task);
         return saved ? Ok(new { status = "moved", channel_id = target.Id, source_revision = TaskRevision(source),
             revision = TaskRevision(target), details = McpConfiguration.PublicTaskDetail(task) }) : Err("MCP_CONFIG_SAVE_FAILED");
     }
@@ -424,7 +371,7 @@ public sealed partial class YomoriMcpServer
                 next = current.Where(step => !ReferenceEquals(step, child)).ToList();
             }
         }
-        return _vm.TrySaveSubtasks(parent, next, fromMcp: true)
+        return _edits.SaveSubtasks(parent, next)
             ? SubtaskPage(channel, parent) : Err("MCP_CONFIG_SAVE_FAILED");
     }
 }

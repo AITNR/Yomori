@@ -447,6 +447,7 @@ pub(crate) struct WindowFrames {
     selection: selection::Registry,
     sources: Vec<gpu::GpuWindow>,
     monitor_stream: Option<gpu::SkyMonitor>,
+    desktop_readers: Vec<gpu::DesktopReader>,
     epoch: u64,
     pick: Option<activation::Pick>,
     input_source: String,

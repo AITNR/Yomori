@@ -1349,22 +1349,12 @@ public static class ProcessHelper
         }
     }
 
-    private static void AddUnique(List<string> target, string? value)
+    internal static void AddUnique(List<string> target, string? value)
     {
-        var text = (value ?? string.Empty).Trim();
-        if (text.Length == 0)
-        {
-            return;
-        }
-
+        var text = value?.Trim();
+        if (string.IsNullOrEmpty(text)) return;
         foreach (var item in target)
-        {
-            if (string.Equals(item, text, StringComparison.OrdinalIgnoreCase))
-            {
-                return;
-            }
-        }
-
+            if (string.Equals(item, text, StringComparison.OrdinalIgnoreCase)) return;
         target.Add(text);
     }
 }

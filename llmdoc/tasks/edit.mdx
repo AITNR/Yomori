@@ -1,0 +1,47 @@
+---
+description: 任务管理中的新增、排序、跨通道移动、撤销与运行态编辑限制。
+kind: guide
+code:
+  paths:
+    - winui3/src/Yomori.App/Models/TaskTypeModels.cs
+    - winui3/src/Yomori.App/Models/TaskConfig.cs
+    - winui3/src/Yomori.App/Models/ChannelScope.cs
+    - winui3/src/Yomori.App/Services/Scripting/ScriptSubtaskService.cs
+    - winui3/src/Yomori.App/Services/SubtaskWindowCapture.cs
+    - winui3/src/Yomori.App/Views/TasksPage.SubtaskScreenshot.cs
+    - winui3/src/Yomori.App/Application/Editing/ChannelRemovalPlan.cs
+    - winui3/src/Yomori.App/Application/Editing/ApplyTaskToggles.cs
+    - winui3/src/Yomori.App/ViewModels/MainViewModel.ChannelRemoval.cs
+    - winui3/tests/RunnerMemoryChecks/ChannelRemovalChecks.cs
+    - winui3/tests/RunnerMemoryChecks/TaskMoveChecks.cs
+    - winui3/src/Yomori.App/Application/Editing/TaskListEdits.cs
+    - winui3/src/Yomori.App/Application/Editing/TaskMoves.cs
+    - winui3/src/Yomori.App/Models/TaskScopePlanner.cs
+    - winui3/tests/RunnerMemoryChecks/TaskEditingChecks.cs
+---
+
+# 新加的任务为什么显示在最后？
+
+先看 `TaskListEdits.InsertDraft`。它按任务总数给草稿分配新的 `Order`，再用当前通道里仍有效的选中项决定集合插入位置。这两件事并不相同。
+
+例如已有 A、B，选中 A 新增 X，底层集合可以是 **A、X、B**，按 `Order` 展示和执行仍是 **A、B、X**。这是兼容行为，不能用集合下标代替执行序号。修改排序需求时同时检查 `TaskEditingChecks.DraftInsertionAndAccess` 和 `TaskScopePlanner`，不要只改列表显示。
+
+## 跨通道移动与撤销
+
+- `Reorder` 只接受当前通道普通任务的完整排列。多一个副本、缺一项或混入收尾任务，都不能按这份顺序写回。
+- `Move` 核对原通道的归属，再通过 `MoveToScope` 调整。`CaptureRestore` 为失败回滚保留原对象、顺序和通道信息。保存失败后的恢复不是一次新的用户撤销。
+- `TaskMoves.cs` 将编排撤销限制为最近 20 步。回归时检查任务和子任务的位置、跨通道返回后的原通道和原顺序；不要把多画面布局写入这份历史。
+
+运行中修改启用状态，要分别走专用开关和通用配置补丁的准入判断，不能因两者最终都写布尔值就默认许可相同。写盘失败时还要检查[配置回滚](../application/save.mdx)。
+
+## 删除通道后，为什么要等保存成功再释放连接？
+
+`ChannelRemovalPlan.Prepare` 只读。以前如果先移除收尾再问普通任务的去向，取消也可能触发自动保存。现在先选策略，取消不写；`Commit` 复核目标，提交失败恢复对象和顺序，成功后只释放原实例。日历文件不在这笔事务中。界面改派与 MCP 级联策略不同，不能互换。
+
+对照 `ChannelRemovalChecks` 的取消、重复确认和文件锁用例。验证拖动时，指针移动只预览，松手才提交；丢失捕获取消，关闭动画也不能禁用排序。
+
+## 脚本、等待和收尾怎样排序？
+
+`TaskTypeModels.cs` 区分 `script`、`wait` 和 `finish`。收尾动作属于任务，不再由通道下拉框或全局默认值决定。`TaskScopePlanner.EnsureFinishTask` 对空通道不补行，非空通道缺收尾时补到末尾；重复时保留 `Order` 最大的一条。`ResolveSessionFinish` 没找到收尾时按无操作处理。回归要同时检查旧配置迁移、普通行重排、删除通道和取消编辑。
+
+子任务按父任务起点计算延迟，不把每步延迟累加。相同时间按列表顺序执行，前一步没结束就等待。复测时分开检查标注坐标、模板和 UIA 控件；跨分辨率、DPI 或窗口大小时重新确认实际命中。识别失败不能拿上次坐标替代。

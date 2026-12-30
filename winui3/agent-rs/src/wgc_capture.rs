@@ -461,6 +461,7 @@ struct FrameArrivedHandler {
     vtbl: *const FrameArrivedVtbl,
     ref_count: AtomicU32,
     active: AtomicBool,
+    callbacks: AtomicU32,
     wake: Arc<(Mutex<u64>, Condvar)>,
 }
 
@@ -514,6 +515,7 @@ unsafe extern "system" fn handler_invoke(
     if let Ok(mut generation) = handler.wake.0.lock() {
         if handler.active.load(Ordering::Relaxed) {
             *generation = generation.wrapping_add(1);
+            handler.callbacks.fetch_add(1, Ordering::Relaxed);
             handler.wake.1.notify_all();
         }
     }
@@ -526,6 +528,7 @@ impl FrameArrivedHandler {
             vtbl: &FRAME_ARRIVED_VTBL,
             ref_count: AtomicU32::new(1),
             active: AtomicBool::new(true),
+            callbacks: AtomicU32::new(0),
             wake,
         }))
     }
@@ -549,6 +552,11 @@ pub(crate) struct FramePoolResults {
     pub content_size: Option<i32>,
     pub recreate: Option<i32>,
     pub frame_closed: bool,
+    pub dequeued: u32,
+    pub discarded: u32,
+    pub empty: bool,
+    pub busy: bool,
+    pub gpu_us: Option<u64>,
     pub frame_close_errors: Vec<i32>,
 }
 
@@ -604,7 +612,8 @@ impl Drop for PresentationSlots {
 }
 
 impl PresentationSlots {
-    fn publish(&mut self, context: *mut c_void, frame: *mut c_void, cache: *mut c_void) -> Result<WgcCaptureStatus, String> {
+    fn publish(&mut self, context: *mut c_void, frame: *mut c_void, cache: *mut c_void,
+        stats: &mut FramePoolResults) -> Result<WgcCaptureStatus, String> {
         let mut selected = None;
         for offset in 0..self.slots.len() {
             let index = (self.next + offset) % self.slots.len();
@@ -620,7 +629,10 @@ impl PresentationSlots {
                 _ => return Err(format!("WaitForSingleObject(writable): unexpected wait result {result}")),
             }
         }
-        let Some(index) = selected else { return Ok(WgcCaptureStatus::NoNewFrame) };
+        let Some(index) = selected else {
+            stats.busy = true;
+            return Ok(WgcCaptureStatus::NoNewFrame);
+        };
         let slot = &self.slots[index];
         self.next = (index + 1) % self.slots.len();
         unsafe {
@@ -632,13 +644,16 @@ impl PresentationSlots {
                 std::mem::transmute(*com_vtbl(context).add(29));
             let flush: unsafe extern "system" fn(*mut c_void) =
                 std::mem::transmute(*com_vtbl(context).add(111));
+            let submitted = std::time::Instant::now();
             copy(context, slot.texture, frame);
             if !cache.is_null() { copy(context, cache, frame); }
             end(context, self.completion);
             flush(context);
             let completion = wait_for_shared_write(std::time::Duration::from_millis(150), || {
                 get_data(context, self.completion, std::ptr::null_mut(), 0, 1)
-            })?;
+            });
+            stats.gpu_us = Some(submitted.elapsed().as_micros() as u64);
+            let completion = completion?;
             if !matches!(&completion, WgcCaptureStatus::FramePublished(_)) { return Ok(completion); }
             if SetEvent(slot.ready) == 0 {
                 let code = GetLastError();
@@ -1262,7 +1277,7 @@ impl WgcCapturer {
             return Ok(WgcCaptureStatus::NoNewFrame);
         }
         if let Some(slots) = &mut self.presentation_slots {
-            return slots.publish(self.context, self.last_gpu_tex, std::ptr::null_mut());
+            return slots.publish(self.context, self.last_gpu_tex, std::ptr::null_mut(), &mut FramePoolResults::default());
         }
         let hr_acq = unsafe {
             let acq: unsafe extern "system" fn(*mut c_void, u64, u32) -> i32 =
@@ -1314,12 +1329,15 @@ impl WgcCapturer {
             if next_frame.is_null() {
                 break;
             }
+            frame_pool.dequeued += 1;
             if !latest_frame.is_null() {
+                frame_pool.discarded += 1;
                 unsafe { frame_pool.close_frame(latest_frame) };
             }
             latest_frame = next_frame;
         }
         if latest_frame.is_null() {
+            frame_pool.empty = true;
             if let Some(request) = export.as_ref() {
                 let result = request.try_cached_frame(self);
                 if !matches!(result, Ok(None)) {
@@ -1419,7 +1437,7 @@ impl WgcCapturer {
             }
             if self.presentation_slots.is_some() {
                 let cache = if self.ensure_last_gpu_tex(&desc) { self.last_gpu_tex } else { std::ptr::null_mut() };
-                let result = self.presentation_slots.as_mut().unwrap().publish(self.context, tex, cache);
+                let result = self.presentation_slots.as_mut().unwrap().publish(self.context, tex, cache, frame_pool);
                 unsafe { com_release(tex) };
                 if matches!(&result, Ok(WgcCaptureStatus::FramePublished(_))) {
                     self.has_last_gpu_frame = !cache.is_null();
@@ -1724,5 +1742,12 @@ fn hardware_adapter_roundtrip() {
         assert_ne!(luid, 0);
         verify_hardware_adapter(luid).unwrap();
         assert!(verify_hardware_adapter(0).is_err());
+    }
+}
+
+impl WgcCapturer {
+    pub(crate) fn take_callbacks(&self) -> u32 {
+        // The capturer owns a COM reference until teardown on this thread.
+        unsafe { self.handler.as_ref() }.map_or(0, |h| h.callbacks.swap(0, Ordering::Relaxed))
     }
 }

@@ -115,6 +115,82 @@ static class Handler
     try { Inspect -Verify | Out-Null } catch { $blocked = $_.Exception.Message -like 'WinUI catch review failed*' }
     Assert-Case $blocked 'route calls must not carry arbitrary metadata'
 
+
+    # The typed extension observer needs the actual reviewed production binding, not just
+    # a call that looks like a source-defined route. Copy only the six proof source files.
+    $extensionRoot = Join-Path $fixture 'scoped-extension-proof'
+    $extensionApp = Join-Path $extensionRoot 'winui3/src/Yomori.App'
+    $extensionTools = Join-Path $extensionRoot 'winui3/tools'
+    New-Item -ItemType Directory -Path $extensionApp,$extensionTools | Out-Null
+    $realApp = Join-Path $PSScriptRoot '../src/Yomori.App'
+    $proofFiles = @(
+        'Modules/Extensions/ExtensionFileSystem.cs',
+        'Modules/Extensions/ExtensionManifestValidator.cs',
+        'Modules/Extensions/ExtensionPackageReader.cs',
+        'Modules/Extensions/ExtensionCandidateRegistry.cs',
+        'Modules/Extensions/ExtensionTraceSink.cs',
+        'Views/SettingsPage.Extensions.cs'
+    )
+    foreach ($relative in $proofFiles) {
+        $destination = Join-Path $extensionApp $relative
+        New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $realApp $relative) -Destination $destination
+    }
+    $actualReview = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'winui-catch-review.json') | ConvertFrom-Json
+    $proofPaths = @($proofFiles | ForEach-Object { "winui3/src/Yomori.App/$_" })
+    $proofCatches = @($actualReview.catches | Where-Object { $_.file -cin $proofPaths })
+    $extensionLedger = [ordered]@{
+        minimumObservedPercent=98; directTargetPercent=98; directBaseline=@{count=0;total=1}
+        groups=@($actualReview.groups | Where-Object { $_.id -cin $proofCatches.group })
+        catches=$proofCatches
+        routes=@($actualReview.routes | Where-Object { $_.original -cin $proofCatches.hash })
+    }
+    $extensionCatalog = Join-Path $extensionTools 'winui-catch-review.json'
+    $extensionReport = Join-Path $extensionRoot 'audit.json'
+    $extensionLedger | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $extensionCatalog -Encoding utf8NoBOM
+    function Inspect-ExtensionProof {
+        & $gate -Root $extensionRoot -JsonReport $extensionReport @checks 3>$null
+        Get-Content -Raw -Encoding UTF8 -LiteralPath $extensionReport | ConvertFrom-Json
+    }
+    $verifiedScoped = Inspect-ExtensionProof
+    Assert-Case ($verifiedScoped.counts.unknown -eq 0 -and $verifiedScoped.invalidRoutes -eq 0 -and
+        $verifiedScoped.mismatchedReviews -eq 0 -and $verifiedScoped.scopedTraceOnly -eq 8 -and
+        $verifiedScoped.traceOnly -eq 9 -and $verifiedScoped.counts.direct -eq 2 -and
+        $verifiedScoped.legacyDirect -eq 3) 'real scoped sink credits exactly eight catches, not eight UI switch calls or default direct writes'
+    function Reject-ScopedMutation([string] $Relative, [string] $Before, [string] $After, [string] $Description) {
+        $path = Join-Path $extensionApp $Relative
+        $source = [IO.File]::ReadAllText($path)
+        Assert-Case ($source.Contains($Before, [StringComparison]::Ordinal)) "mutation is real: $Description"
+        try {
+            [IO.File]::WriteAllText($path, $source.Replace($Before, $After), [Text.UTF8Encoding]::new($false))
+            $badScoped = Inspect-ExtensionProof
+            Assert-Case ($badScoped.invalidRoutes -gt 0 -and $badScoped.scopedTraceOnly -lt 8) $Description
+        } finally { [IO.File]::WriteAllText($path, $source, [Text.UTF8Encoding]::new($false)) }
+    }
+    Reject-ScopedMutation 'Views/SettingsPage.Extensions.cs' 'FailureLog.HandledRouteTraceEnabled ? new ExtensionTraceSink(WriteExtensionTrace) : null' 'true ? new ExtensionTraceSink(WriteExtensionTrace) : null' 'always-on observer is rejected'
+    Reject-ScopedMutation 'Views/SettingsPage.Extensions.cs' 'new ExtensionTraceSink(WriteExtensionTrace)' 'new ExtensionTraceSink(_ => { })' 'fake no-op callback is rejected'
+    Reject-ScopedMutation 'Views/SettingsPage.Extensions.cs' 'FailureLog.Write("catch-route.forwarded.extension-fs.open.afce6fcd", handledRoute: true)' 'FailureLog.Write("catch-route.forwarded.extension-fs.open.afce6fcd", handledRoute: false)' 'default error logging is not a route'
+    Reject-ScopedMutation 'Views/SettingsPage.Extensions.cs' 'catch-route.forwarded.extension-fs.open.afce6fcd' 'catch-route.forwarded.extension-fs.open-directory.b976f52e' 'wrong fixed host operation is rejected'
+    Reject-ScopedMutation 'Modules/Extensions/ExtensionFileSystem.cs' 'if (trace is not null)' 'if (true)' 'unguarded call is rejected'
+    Reject-ScopedMutation 'Modules/Extensions/ExtensionFileSystem.cs' 'trace.Report(ExtensionTraceStage.OpenRoot);' 'trace.Report((ExtensionTraceStage)0);' 'dynamic or cast stage is rejected'
+    Reject-ScopedMutation 'Modules/Extensions/ExtensionFileSystem.cs' 'trace.Report(ExtensionTraceStage.OpenRoot);' 'trace.Report(ExtensionTraceStage.OpenRoot); trace.Report(ExtensionTraceStage.OpenRoot);' 'duplicate scoped route is rejected'
+    Reject-ScopedMutation 'Modules/Extensions/ExtensionFileSystem.cs' '_trace = trace;' '_trace = null;' 'lost child-directory trace is rejected'
+    Reject-ScopedMutation 'Modules/Extensions/ExtensionManifestValidator.cs' 'CaptureIdentifier(root, captureId, trace);' 'CaptureIdentifier(root, captureId, null);' 'lost validator trace is rejected'
+    Reject-ScopedMutation 'Modules/Extensions/ExtensionCandidateRegistry.cs' 'var discovery = reader.Discover(scanToken);' '/* var discovery = reader.Discover(scanToken); */ var discovery = new ExtensionDiscoveryResult([], null);' 'commented-out production registry dispatch is rejected'
+    Reject-ScopedMutation 'Modules/Extensions/ExtensionTraceSink.cs' 'try { notify(stage); }' 'try { notify(stage); notify(stage); }' 'duplicate sink dispatch is rejected'
+
+    # An alternate production factory is invalid even if the original six source files remain byte-identical.
+    $alternate = Join-Path $extensionApp 'UnexpectedFactory.cs'
+    [IO.File]::WriteAllText($alternate, 'class UnexpectedFactory { object New() => new ExtensionTraceSink(_ => {}); }')
+    $extra = Inspect-ExtensionProof
+    Assert-Case ($extra.invalidRoutes -gt 0) 'alternate scoped observer construction is rejected'
+    [IO.File]::WriteAllText($alternate, 'class UnexpectedFactory { object New() => new ExtensionPackageReader("x", null); }')
+    $extraReader = Inspect-ExtensionProof
+    Assert-Case ($extraReader.invalidRoutes -gt 0) 'alternate unbound production reader is rejected'
+    [IO.File]::Delete($alternate)
+    $restoredScoped = Inspect-ExtensionProof
+    Assert-Case ($restoredScoped.invalidRoutes -eq 0 -and $restoredScoped.scopedTraceOnly -eq 8) 'restored actual scoped trace proof passes'
+
     Write-Host 'WinUI catch gate fixtures passed.'
 } finally {
     if (Test-Path -LiteralPath $fixture -PathType Container) {

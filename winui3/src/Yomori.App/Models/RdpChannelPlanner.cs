@@ -21,6 +21,8 @@ public sealed record ChannelPlan(RdpChannel Channel, IReadOnlyList<TaskConfig> T
 /// <summary>本轮没有启动的任务及其原因（通道停用 / 没配账户 / 超过并发上限 / 引用了不存在的通道）。</summary>
 public sealed record SkippedChannelPlan(RdpChannel? Channel, string Reason, IReadOnlyList<TaskConfig> Tasks)
 {
+    public bool ExceedsParallelLimit { get; init; }
+
     /// <summary>给运行日志用的一行说明。</summary>
     public string Describe()
     {
@@ -202,7 +204,7 @@ public static class RdpChannelPlanner
                 skipped.Add(new SkippedChannelPlan(
                     candidate.Channel,
                     $"超过并发上限 {limit}",
-                    candidate.Tasks));
+                    candidate.Tasks) { ExceedsParallelLimit = true });
                 continue;
             }
 

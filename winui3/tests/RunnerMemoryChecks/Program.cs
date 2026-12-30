@@ -4,8 +4,11 @@ using System.Net.Sockets;
 using System.Reflection;
 using System.Text.Json;
 using System.Text;
+using Yomori.Domain.Runs;
 using Yomori.Models;
 using Yomori.Services;
+using Yomori.UseCases.Configuration;
+using Yomori.UseCases.Editing;
 
 if (args.Length is 2 or 3 && args[0] == "--adaptations")
 {
@@ -68,13 +71,27 @@ var tests = new (string Name, Func<Task> Run)[]
     }),
     ("Channel status survives a failed live-log drain and cleanup", TestChannelPollFailure),
     ("Run batch records failed startup and finishes once despite broken UI observers", TestRunBatchCompletion),
+    ("Dispatch rules and edit results come from one independent core assembly", TestCoreAssemblyBoundary),
+    ("Dispatch attempt facts preserve delivery evidence and terminal idempotence", TestDispatchAttemptFactMatrix),
+    ("Channel completion flags and stop precedence match the original polling rules", TestDispatchCompletion),
+    ("Dispatch observations stay isolated from live batch settlement", () =>
+    {
+        DispatchObservationChecks.Run();
+        return Task.CompletedTask;
+    }),
+    ("Run coordinator preserves host ownership, action counts, outcomes and bounded retention", () =>
+    {
+        RunCoordinatorChecks.Run();
+        return Task.CompletedTask;
+    }),
     ("Legacy concurrent-group tasks finish sequentially", TestLegacyConcurrentGroupSequential),
     ("TaskCompleted event exceptions do not hang and release workers", TestTaskCompletedExceptionReleasesSlots),
     ("Delayed Enter is cancellable without a dedicated sleeper", TestDelayedEnterCancellation),
     ("Task slot cap and stop-time slot return", TestTaskSlotCapAndStopReturn),
-    ("Subtask starts before a long parent finishes", () => TestSubtaskTiming(4, true)),
-    ("Subtask still runs after a short parent finishes", () => TestSubtaskTiming(0, false)),
-    ("Stop cancels a pending subtask", TestSubtaskCancellation),
+    ("Subtask starts during a long parent wait and joins before completion", () => TestSubtaskTiming(4, true)),
+    ("Subtask runs after a zero-length parent wait and joins before completion", () => TestSubtaskTiming(0, false)),
+    ("Stop cancels a delayed subtask before parent completion", TestSubtaskCancellation),
+    ("Subtask exit evidence and first cleanup failure determine the local outcome", ScriptCleanupChecks.Run),
     ("Subtask startup errors and exit codes retain their run and process identifiers", TestSubtaskFailureLogs),
     ("Concurrent PowerShell stderr is bounded, correlated and redacted", TestGuiReplayErrorCapture),
     ("Screenshot import locates circles without treating solid red as marks", TestRedMarks),
@@ -93,6 +110,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("RDP probes distinguish missing files from unreadable data and TCP query failure", TestRdpProbeReadFailures),
     ("TaskConfig.Clone detaches listeners and deep copies subtasks", () => { TestTaskConfigClone(); return Task.CompletedTask; }),
     ("Unconfigured catalog tasks survive reload and do not start a channel", () => { TestCatalogTaskPlanning(); return Task.CompletedTask; }),
+    ("Script preparation failure cannot start a process", TestScriptPreparationBoundary),
     ("Legacy MAS tasks fail once locally and the queue continues", TestLegacyMasRunnerCompatibility),
     ("Client modes preserve legacy routing and recognize direct_gpu", () => { TestClientModes(); return Task.CompletedTask; }),
     ("Script MCP catalog, direct transfer, import, save and undo", YomoriMcpServer.CheckAsync),
@@ -113,6 +131,23 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Batch launch preserves spaced arguments and identifies its detached worker", TestBatchLaunchRelay),
     ("Process waits distinguish unavailable handles from a real exit code", TestProcessWaitEvidence),
     ("Script adaptation signing, schema, snapshot and display-only rules", ScriptAdaptationChecks.Run),
+    ("Task editing and config save coordination preserves apply, rollback and rejection order", () =>
+    {
+        TaskEditingChecks.Run();
+        return Task.CompletedTask;
+    }),
+    ("Moving tasks preserves ordering and undo across channels", () =>
+    {
+        TaskMoveChecks.Run();
+        return Task.CompletedTask;
+    }),
+    ("Channel removal preserves cancelled queues and rejects stale decisions", ChannelRemovalChecks.Run),
+    ("MCP start resolves detached selections and admits only idle single-channel appends", McpTaskStartChecks.Run),
+    ("One run owner registers before publication and retires only accepted sessions", RunSessionOwnerChecks.Run),
+    ("Run feedback isolates archive and bounded display", RunLogFeedbackChecks.Run),
+    ("Calendar import commits once and settings expose credential presence only", PageCommandChecks.Run),
+    ("Script workspace retains failed downloads and rejects stale cleanup", WorkspaceChecks.Run),
+    ("Surface leases isolate remounts, frame evidence and retired GPU cleanup", SurfaceMountChecks.Run),
     ("OneDragon binds and updates the installed launcher family and runs source checkouts", OneDragonInstallationChecks.Run),
     ("GPU log panel preserves order, archive and explicit early end", TestTaskLogPanel),
     ("Projection and failed asynchronous analysis preserve archives and diagnostic evidence", TestLogProjectionFailures),
@@ -467,6 +502,25 @@ static Task TestChannelPollFailure()
     return Task.CompletedTask;
 }
 
+static Task TestCoreAssemblyBoundary()
+{
+    var core = typeof(DispatchAttempt).Assembly;
+    Assert(core.GetName().Name == "Yomori.Core" && core != Assembly.GetExecutingAssembly(),
+        "Dispatch rules must be consumed through the core project reference.");
+    Assert(typeof(DispatchAttemptState).Assembly == core && typeof(DispatchCompletion).Assembly == core &&
+        typeof(RunPlanSnapshot).Assembly == core && typeof(RunCommandRequest).Assembly == core &&
+        typeof(RunFact).Assembly == core && typeof(RunOutcome).Assembly == core &&
+        typeof(ConfigEditResult).Assembly == core &&
+        typeof(TaskToggleApplyResult).Assembly == core && typeof(ConfigEditFailureStage).Assembly == core &&
+        typeof(TaskToggleFailureReason).Assembly == core,
+        "The runner must not compile its own copy of the dispatch state or edit results.");
+    Assert(typeof(RunBatch).Assembly != core && typeof(RunCoordinator).Assembly != core &&
+        typeof(RunCoordinatorObserver).Assembly != core && typeof(TaskToggleChange).Assembly != core &&
+        typeof(ConfigSaveCoordinator).Assembly != core && typeof(ApplyTaskToggles).Assembly != core,
+        "Live sessions, mutable tasks and persistence belong to the host.");
+    return Task.CompletedTask;
+}
+
 static Task TestRunBatchCompletion()
 {
     const string commandId = "e2a0b3ef741c";
@@ -484,18 +538,94 @@ static Task TestRunBatchCompletion()
     {
         Assert(batch.Register(remote) && batch.Register(failedStartup) && batch.Register(local) && !batch.Register(remote),
             "Each registered session counts once.");
+        Assert(remote.InstanceId.Length == 32 && retired.InstanceId.Length == 32 &&
+            remote.InstanceId != retired.InstanceId,
+            "Separate session objects have separate instance identities even for one channel.");
         var failed = new RunPartResult("启动失败组", true, true, "任务配置准备失败", ["任务配置准备失败"]);
         Assert(batch.TryComplete(failedStartup, failed) && !batch.TryComplete(failedStartup, failed),
             "A failure without a dispatched command still settles its own slot once.");
         Assert(!batch.TryComplete(retired, failed) && batch.PendingCount == 2 && !batch.TryFinalize(),
             "A previous session with the same channel ID cannot consume a live slot.");
 
+        var queued = batch.DescribeAttempt(remote);
+        Assert(queued.Delivery == DispatchDeliveryEvidence.Registered &&
+            queued.Execution == DispatchExecutionResult.NotStarted && !queued.Settled,
+            "A registered RunBatch session remains undelivered until a command is tracked.");
+
         remote.Events.CollectionChanged += (_, _) => throw new IOException(sensitive);
         remote.ExternalLogs.CollectionChanged += (_, _) => throw new IOException(sensitive);
         var now = DateTimeOffset.Now;
         remote.Begin(commandId, 1, now);
         Assert(remote.CommandId == commandId && remote.Events.Count == 0 && remote.ExternalLogs.Count == 0,
-            "An observer exception while clearing the panel cannot break tracking of an accepted command.");
+            "An observer exception while clearing the panel cannot break command tracking.");
+
+        var tracked = batch.DescribeAttempt(remote);
+        Assert(tracked.Identity.BatchId == batch.Id && tracked.Identity.ChannelId == remote.ChannelId &&
+            tracked.Identity.SessionId == remote.InstanceId && tracked.Identity.CommandId == commandId &&
+            tracked.Delivery == DispatchDeliveryEvidence.Unknown &&
+            tracked.Execution == DispatchExecutionResult.NotStarted && !tracked.Settled,
+            "Tracking a command without an ACK cannot prove delivery.");
+
+        var observedProgress = batch.Observe(remote,
+            new DispatchAttemptFact(DispatchFactKind.Progress, tracked.Identity, EventSequence: 1));
+        Assert(!observedProgress.Ignored && observedProgress.State.Execution == DispatchExecutionResult.Running &&
+            observedProgress.State.Delivery == DispatchDeliveryEvidence.Unknown &&
+            batch.ObservedAttempt(remote)?.Execution == DispatchExecutionResult.Running,
+            "RunBatch records a production progress observation without changing the session itself.");
+
+        var progress = DispatchAttempt.Decide(tracked,
+            new DispatchAttemptFact(DispatchFactKind.Progress, tracked.Identity, EventSequence: 1));
+        Assert(!progress.Ignored && progress.State.HasExecutionEvidence &&
+            progress.State.Execution == DispatchExecutionResult.Running &&
+            progress.Actions.SequenceEqual([DispatchNextAction.AwaitCompletion]),
+            "Progress creates execution evidence without requiring an ACK to be replayed.");
+        Assert(!tracked.HasExecutionEvidence && tracked.Execution == DispatchExecutionResult.NotStarted &&
+            !tracked.Settled && tracked == batch.DescribeAttempt(remote),
+            "Observing progress leaves both the previous snapshot and the live session unchanged.");
+
+        var stale = DispatchAttempt.Decide(progress.State,
+            new DispatchAttemptFact(DispatchFactKind.Completed,
+                tracked.Identity with { CommandId = "old-command" }, EventSequence: 2,
+                Result: DispatchExecutionResult.Succeeded));
+        Assert(stale.IgnoreReason == DispatchIgnoreReason.StaleCommand &&
+            ReferenceEquals(stale.State, progress.State) && stale.Actions.Count == 0,
+            "An old command callback is ignored without changing the current attempt.");
+
+        var replaced = DispatchAttempt.Decide(progress.State,
+            new DispatchAttemptFact(DispatchFactKind.Completed,
+                tracked.Identity with { SessionId = retired.InstanceId }, EventSequence: 2,
+                Result: DispatchExecutionResult.Succeeded));
+        Assert(replaced.IgnoreReason == DispatchIgnoreReason.ReplacedSession &&
+            ReferenceEquals(replaced.State, progress.State) && replaced.Actions.Count == 0,
+            "A callback from a replaced session has no action or state effect.");
+
+        var unowned = DispatchAttempt.Decide(progress.State,
+            new DispatchAttemptFact(DispatchFactKind.TaskEvent, null, EventSequence: 2));
+        Assert(unowned.IgnoreReason == DispatchIgnoreReason.UnownedEvent &&
+            ReferenceEquals(unowned.State, progress.State) && unowned.Actions.Count == 0,
+            "An event without ownership cannot settle a live attempt.");
+
+        var terminalDecision = DispatchAttempt.Decide(progress.State,
+            new DispatchAttemptFact(DispatchFactKind.Completed, tracked.Identity, EventSequence: 2,
+                Result: DispatchExecutionResult.Succeeded));
+        Assert(!terminalDecision.Ignored && terminalDecision.State.Settled &&
+            terminalDecision.State.Execution == DispatchExecutionResult.Succeeded &&
+            terminalDecision.Actions.SequenceEqual([DispatchNextAction.Settle]),
+            "A matching completion becomes a single settlement candidate.");
+
+        var duplicateTerminal = DispatchAttempt.Decide(terminalDecision.State,
+            new DispatchAttemptFact(DispatchFactKind.Completed, tracked.Identity, EventSequence: 3,
+                Result: DispatchExecutionResult.Failed));
+        Assert(duplicateTerminal.IgnoreReason == DispatchIgnoreReason.DuplicateTerminal &&
+            ReferenceEquals(duplicateTerminal.State, terminalDecision.State) && duplicateTerminal.Actions.Count == 0,
+            "A repeated terminal fact cannot overwrite the first terminal result.");
+
+        var rejectedAfterProgress = DispatchAttempt.Decide(progress.State,
+            new DispatchAttemptFact(DispatchFactKind.Rejected, tracked.Identity, EventSequence: 2));
+        Assert(rejectedAfterProgress.IgnoreReason == DispatchIgnoreReason.ConflictingExecutionEvidence &&
+            ReferenceEquals(rejectedAfterProgress.State, progress.State),
+            "A late rejection cannot erase already observed execution evidence.");
+
         var terminal = remote.Tick(new RdpStatus
         {
             CommandId = commandId,
@@ -508,6 +638,9 @@ static Task TestRunBatchCompletion()
         var succeeded = new RunPartResult("远程执行", true, false, "代理确认完成");
         Assert(batch.TryComplete(remote, succeeded) && !batch.TryComplete(remote, succeeded) && gateway.ReleaseCalls == 1 && !remote.HasCommand,
             "One terminal result removes the command and runs cleanup once even when cleanup throws.");
+        var settled = batch.DescribeAttempt(remote);
+        Assert(settled.Settled && settled.Execution == DispatchExecutionResult.Unknown,
+            "The RunBatch completion gate is reflected as a settled attempt without inventing a result.");
 
         Assert(batch.TryComplete(local, new RunPartResult("本地执行", false, false, "已手动停止", Stopped: true)),
             "A stopped local run consumes its own slot.");
@@ -524,6 +657,272 @@ static Task TestRunBatchCompletion()
         Assert(journal.All(line => !line.Contains(sensitive, StringComparison.Ordinal)), "Failure messages remain out of structured logs.");
     }
     finally { FailureLog.Configure(null); }
+    return Task.CompletedTask;
+}
+
+static Task TestDispatchCompletion()
+{
+    string?[] phases = [null, "", "idle", "running", "stopping", "done", "stopped", "error",
+        "DONE", "Stopped", "ERROR", " stopped ", "error ", "unknown"];
+    bool[] flags = [false, true];
+    foreach (var phase in phases)
+    foreach (var awaiting in flags)
+    foreach (var finished in flags)
+    foreach (var abnormal in flags)
+    foreach (var stopRequested in flags)
+    {
+        var tick = new RdpChannelTick
+        {
+            Status = phase is null ? null : new RdpStatus { Phase = phase },
+            AwaitingAgent = awaiting,
+            SawFinished = finished,
+            FinishedAbnormal = abnormal,
+        };
+        var expectedSignal = !awaiting && (finished || phase is "done" or "stopped" or "error");
+        var expectedAbnormal = !awaiting && (abnormal || phase == "error");
+        var inputs = $"phase={phase ?? "<null>"}, awaiting={awaiting}, finished={finished}, abnormal={abnormal}, stop={stopRequested}";
+        Assert(DispatchCompletion.CompletionSignaled(awaiting, finished, phase) == expectedSignal &&
+            tick.CompletionSignaled == expectedSignal, $"Completion signal changed for {inputs}.");
+        Assert(DispatchCompletion.Abnormal(awaiting, abnormal, phase) == expectedAbnormal &&
+            tick.Abnormal == expectedAbnormal, $"Abnormal flag changed for {inputs}.");
+
+        var stopped = stopRequested || phase == "stopped";
+        var failed = expectedAbnormal && !stopped;
+        var result = DispatchCompletion.Classify(stopRequested, phase, tick.Abnormal);
+        Assert((result == DispatchExecutionResult.Stopped) == stopped &&
+            (result == DispatchExecutionResult.Failed) == failed &&
+            (result == DispatchExecutionResult.Succeeded) == (!stopped && !failed),
+            $"Channel result changed for {inputs}.");
+    }
+    return Task.CompletedTask;
+}
+
+static Task TestDispatchAttemptFactMatrix()
+{
+    var identity = new DispatchAttemptIdentity("batch-1", "channel-1", "session-1", "command-1");
+
+    var snapshot = new RunBatchAttemptSnapshot(identity.BatchId, identity.ChannelId, identity.SessionId,
+        identity.CommandId, "stopping", StopRequested: true, CompletionReported: false);
+    var stopping = DispatchAttemptAdapter.FromRunBatch(snapshot);
+    Assert(stopping.Delivery == DispatchDeliveryEvidence.Unknown && stopping.HasExecutionEvidence &&
+        stopping.Execution == DispatchExecutionResult.Running && !stopping.Settled && !stopping.StopAcknowledged,
+        "A stopping phase is progress. The snapshot contains neither command nor stop acknowledgements.");
+    var reported = DispatchAttemptAdapter.FromRunBatch(snapshot with { Phase = "idle", CompletionReported = true });
+    Assert(reported.Settled && reported.Delivery == DispatchDeliveryEvidence.Unknown &&
+        reported.Execution == DispatchExecutionResult.Unknown && !reported.HasExecutionEvidence,
+        "A host completion flag alone proves neither execution nor command acceptance.");
+
+    var registered = DispatchAttempt.Decide(null,
+        new DispatchAttemptFact(DispatchFactKind.Registered, identity));
+    Assert(!registered.Ignored && registered.State.Delivery == DispatchDeliveryEvidence.Registered &&
+        registered.State.Execution == DispatchExecutionResult.NotStarted && !registered.State.Settled &&
+        registered.Actions.SequenceEqual([DispatchNextAction.Observe]),
+        "Registration only records queue ownership and does not claim delivery.");
+
+    var unbound = identity with { CommandId = " " };
+    var queued = DispatchAttempt.Decide(null, new DispatchAttemptFact(DispatchFactKind.Registered, unbound));
+    foreach (var kind in new[] { DispatchFactKind.Acknowledged, DispatchFactKind.Rejected,
+        DispatchFactKind.TaskEvent, DispatchFactKind.Progress, DispatchFactKind.StopAcknowledged,
+        DispatchFactKind.Completed, DispatchFactKind.StopObserved })
+    {
+        var missing = DispatchAttempt.Decide(queued.State, new DispatchAttemptFact(kind, unbound, 1));
+        Assert(missing.IgnoreReason == DispatchIgnoreReason.UnownedEvent && missing.Actions.Count == 0 &&
+            ReferenceEquals(missing.State, queued.State), $"{kind} needs a nonblank command ID.");
+    }
+    var stopBeforeWrite = DispatchAttempt.Decide(queued.State, new DispatchAttemptFact(DispatchFactKind.StopRequested, unbound));
+    Assert(stopBeforeWrite.State.StopRequested && !stopBeforeWrite.State.StopAcknowledged && !stopBeforeWrite.State.Settled,
+        "The controller can request a stop before the command is bound.");
+
+    var preparationFailed = DispatchAttempt.Decide(null,
+        new DispatchAttemptFact(DispatchFactKind.PreparationFailed, identity, FailureStage: "preflight"));
+    Assert(preparationFailed.State.Delivery == DispatchDeliveryEvidence.None &&
+        preparationFailed.State.Execution == DispatchExecutionResult.Failed &&
+        preparationFailed.State.Settled && preparationFailed.State.FailureStage == "preflight" &&
+        preparationFailed.Actions.SequenceEqual([DispatchNextAction.Settle]),
+        "A failure before writing is settled as not sent.");
+
+    var writeStarted = DispatchAttempt.Decide(registered.State,
+        new DispatchAttemptFact(DispatchFactKind.WriteStarted, identity));
+    var repeatedStart = DispatchAttempt.Decide(writeStarted.State,
+        new DispatchAttemptFact(DispatchFactKind.WriteStarted, identity));
+    Assert(repeatedStart.IgnoreReason == DispatchIgnoreReason.DuplicateEvent &&
+        ReferenceEquals(repeatedStart.State, writeStarted.State) && repeatedStart.Actions.Count == 0,
+        "A duplicate write start cannot schedule another action.");
+    var uncertainWrite = DispatchAttempt.Decide(writeStarted.State,
+        new DispatchAttemptFact(DispatchFactKind.WriteFailed, identity, MayHaveBeenWritten: true,
+            FailureStage: "bridge-write"));
+    Assert(writeStarted.State.Delivery == DispatchDeliveryEvidence.MayHaveBeenWritten &&
+        uncertainWrite.State.Delivery == DispatchDeliveryEvidence.Unknown &&
+        !uncertainWrite.State.Settled &&
+        uncertainWrite.Actions.SequenceEqual([DispatchNextAction.ObserveTimeout]),
+        "A write failure after the possible-write boundary remains delivery-unknown and is not resent.");
+
+    var registeredTimeout = DispatchAttempt.Decide(registered.State,
+        new DispatchAttemptFact(DispatchFactKind.TimedOut, identity, FailureStage: "pre-write-timeout"));
+    Assert(registeredTimeout.State.Delivery == DispatchDeliveryEvidence.Registered &&
+        registeredTimeout.State.Execution == DispatchExecutionResult.NotStarted &&
+        !registeredTimeout.State.Settled,
+        "A timeout before the possible-write boundary does not imply that a command was sent.");
+
+    var latePreparation = DispatchAttempt.Decide(uncertainWrite.State,
+        new DispatchAttemptFact(DispatchFactKind.PreparationFailed, identity, FailureStage: "late-preflight"));
+    Assert(latePreparation.IgnoreReason == DispatchIgnoreReason.ConflictingDeliveryEvidence &&
+        ReferenceEquals(latePreparation.State, uncertainWrite.State) && latePreparation.Actions.Count == 0,
+        "A late preparation failure cannot rewrite an uncertain delivery.");
+
+    var repeatedWriteFailure = DispatchAttempt.Decide(uncertainWrite.State,
+        new DispatchAttemptFact(DispatchFactKind.WriteFailed, identity, FailureStage: "repeated-write"));
+    Assert(repeatedWriteFailure.State.Delivery == DispatchDeliveryEvidence.Unknown &&
+        !repeatedWriteFailure.State.Settled &&
+        repeatedWriteFailure.Actions.SequenceEqual([DispatchNextAction.ObserveTimeout]),
+        "A repeated write failure keeps an already unknown delivery unresolved.");
+
+    var acknowledged = DispatchAttempt.Decide(registered.State,
+        new DispatchAttemptFact(DispatchFactKind.Acknowledged, identity));
+    Assert(acknowledged.State.Delivery == DispatchDeliveryEvidence.Accepted &&
+        acknowledged.State.Execution == DispatchExecutionResult.NotStarted &&
+        acknowledged.Actions.SequenceEqual([DispatchNextAction.AwaitProgress]),
+        "A matching positive ACK proves receipt but not execution.");
+
+    var lateWriteFailure = DispatchAttempt.Decide(acknowledged.State,
+        new DispatchAttemptFact(DispatchFactKind.WriteFailed, identity, FailureStage: "late-write"));
+    Assert(lateWriteFailure.IgnoreReason == DispatchIgnoreReason.ConflictingDeliveryEvidence &&
+        ReferenceEquals(lateWriteFailure.State, acknowledged.State),
+        "A late write failure cannot downgrade an acknowledged delivery.");
+
+    var rejected = DispatchAttempt.Decide(registered.State,
+        new DispatchAttemptFact(DispatchFactKind.Rejected, identity, FailureStage: "busy"));
+    Assert(rejected.State.Delivery == DispatchDeliveryEvidence.Rejected &&
+        rejected.State.Execution == DispatchExecutionResult.Failed && rejected.State.Settled,
+        "A matching negative ACK settles a not-started attempt.");
+
+    var progress = DispatchAttempt.Decide(acknowledged.State,
+        new DispatchAttemptFact(DispatchFactKind.Progress, identity, EventSequence: 7));
+    Assert(progress.State.HasExecutionEvidence && progress.State.Execution == DispatchExecutionResult.Running &&
+        progress.State.Delivery == DispatchDeliveryEvidence.Accepted && progress.State.LastEventSequence == 7 &&
+        !progress.State.Settled, "Progress preserves the positive ACK and records the event cursor.");
+
+    var noAck = DispatchAttempt.Decide(writeStarted.State,
+        new DispatchAttemptFact(DispatchFactKind.Progress, identity, EventSequence: 7));
+    Assert(noAck.State.HasExecutionEvidence && noAck.State.Execution == DispatchExecutionResult.Running &&
+        noAck.State.Delivery == DispatchDeliveryEvidence.Unknown && !noAck.State.Settled,
+        "Progress without a positive ACK never claims acknowledged delivery.");
+    var lateAck = DispatchAttempt.Decide(noAck.State, new DispatchAttemptFact(DispatchFactKind.Acknowledged, identity));
+    Assert(lateAck.State == progress.State && lateAck.Actions.SequenceEqual([DispatchNextAction.AwaitCompletion]),
+        "An ACK arriving after progress preserves the running state and event cursor.");
+
+    foreach (var state in new[] { acknowledged.State, progress.State, noAck.State })
+    foreach (var kind in new[] { DispatchFactKind.WriteStarted, DispatchFactKind.WriteFailed,
+        DispatchFactKind.TimedOut, DispatchFactKind.Rejected, DispatchFactKind.PreparationFailed })
+    {
+        var late = DispatchAttempt.Decide(state, new DispatchAttemptFact(kind, identity, EventSequence: 8,
+            Result: DispatchExecutionResult.Failed, MayHaveBeenWritten: true, FailureStage: "stale"));
+        Assert(late.Ignored && ReferenceEquals(late.State, state) && late.Actions.Count == 0,
+            $"Late {kind} cannot erase {state.Delivery}/{state.Execution} or consume the next sequence.");
+    }
+
+    foreach (var result in Enum.GetValues<DispatchExecutionResult>())
+    {
+        var task = new DispatchAttemptFact(DispatchFactKind.TaskEvent, identity, EventSequence: 8,
+            Result: result, FailureStage: "task-only");
+        var taskDone = DispatchAttempt.Decide(noAck.State, task);
+        Assert(!taskDone.Ignored && !taskDone.State.Settled && taskDone.State.Execution == DispatchExecutionResult.Running &&
+            taskDone.State.LastEventSequence == 8 && taskDone.State.Delivery == DispatchDeliveryEvidence.Unknown &&
+            taskDone.State.FailureStage is null && taskDone.Actions.SequenceEqual([DispatchNextAction.AwaitCompletion]),
+            $"A task result of {result} neither settles the channel nor supplies an ACK.");
+        var duplicate = DispatchAttempt.Decide(taskDone.State, task);
+        Assert(duplicate.IgnoreReason == DispatchIgnoreReason.DuplicateEvent &&
+            ReferenceEquals(duplicate.State, taskDone.State) && duplicate.Actions.Count == 0,
+            "A duplicate task event cannot advance the cursor or request another action.");
+        var completed = DispatchAttempt.Decide(taskDone.State,
+            new DispatchAttemptFact(DispatchFactKind.Completed, identity, EventSequence: 8,
+                Result: DispatchExecutionResult.Succeeded));
+        Assert(completed.State.Settled && completed.State.Execution == DispatchExecutionResult.Succeeded &&
+            completed.Actions.SequenceEqual([DispatchNextAction.Settle]),
+            "The completion snapshot may refer to the last consumed event in the same poll.");
+    }
+
+    var unknownCompletion = DispatchAttempt.Decide(progress.State,
+        new DispatchAttemptFact(DispatchFactKind.Completed, identity, EventSequence: 8));
+    Assert(unknownCompletion.State.Settled && unknownCompletion.State.Execution == DispatchExecutionResult.Unknown &&
+        unknownCompletion.Actions.SequenceEqual([DispatchNextAction.Settle]),
+        "A terminal snapshot with insufficient result evidence settles as unknown, never as success.");
+
+    var oldSequence = DispatchAttempt.Decide(progress.State,
+        new DispatchAttemptFact(DispatchFactKind.Progress, identity, EventSequence: 7));
+    Assert(oldSequence.IgnoreReason == DispatchIgnoreReason.DuplicateEvent &&
+        ReferenceEquals(oldSequence.State, progress.State) && oldSequence.Actions.Count == 0,
+        "An already-consumed sequence has no side effect.");
+
+    foreach (var kind in new[] { DispatchFactKind.Progress, DispatchFactKind.TaskEvent,
+        DispatchFactKind.Completed, DispatchFactKind.StopObserved })
+    {
+        var lateSequence = DispatchAttempt.Decide(progress.State, new DispatchAttemptFact(kind, identity, EventSequence: 6));
+        Assert(lateSequence.IgnoreReason == DispatchIgnoreReason.OutOfOrderEvent &&
+            ReferenceEquals(lateSequence.State, progress.State) && lateSequence.Actions.Count == 0,
+            $"An older {kind} cannot move the attempt backwards or settle it.");
+    }
+
+    var foreignBatch = DispatchAttempt.Decide(progress.State,
+        new DispatchAttemptFact(DispatchFactKind.Completed,
+            identity with { BatchId = "batch-2" }, EventSequence: 8,
+            Result: DispatchExecutionResult.Succeeded));
+    var foreignChannel = DispatchAttempt.Decide(progress.State,
+        new DispatchAttemptFact(DispatchFactKind.Completed,
+            identity with { ChannelId = "channel-2" }, EventSequence: 8,
+            Result: DispatchExecutionResult.Succeeded));
+    Assert(foreignBatch.IgnoreReason == DispatchIgnoreReason.UnownedEvent &&
+        foreignChannel.IgnoreReason == DispatchIgnoreReason.UnownedEvent &&
+        ReferenceEquals(foreignBatch.State, progress.State) &&
+        ReferenceEquals(foreignChannel.State, progress.State),
+        "A fact from another batch or channel cannot settle this attempt.");
+
+    var timeout = DispatchAttempt.Decide(uncertainWrite.State,
+        new DispatchAttemptFact(DispatchFactKind.TimedOut, identity, Result: DispatchExecutionResult.Failed,
+            FailureStage: "ack-timeout"));
+    Assert(timeout.State.Delivery == DispatchDeliveryEvidence.Unknown &&
+        timeout.State.Execution == DispatchExecutionResult.Unknown && !timeout.State.Settled &&
+        timeout.Actions.SequenceEqual([DispatchNextAction.ObserveTimeout]),
+        "A timeout without a terminal execution fact remains observable and unresolved.");
+    var staleStart = DispatchAttempt.Decide(timeout.State, new DispatchAttemptFact(DispatchFactKind.WriteStarted, identity));
+    Assert(staleStart.Ignored && ReferenceEquals(staleStart.State, timeout.State) && staleStart.Actions.Count == 0,
+        "A late write start cannot reset an unresolved timeout.");
+
+    var stopRequested = DispatchAttempt.Decide(progress.State,
+        new DispatchAttemptFact(DispatchFactKind.StopRequested, identity, EventSequence: 9));
+    foreach (var kind in new[] { DispatchFactKind.StopAcknowledged, DispatchFactKind.StopObserved })
+    {
+        var stale = DispatchAttempt.Decide(stopRequested.State, new DispatchAttemptFact(kind,
+            identity with { CommandId = "previous" }, EventSequence: 10));
+        var retired = DispatchAttempt.Decide(stopRequested.State, new DispatchAttemptFact(kind,
+            identity with { SessionId = "previous" }, EventSequence: 10));
+        Assert(stale.IgnoreReason == DispatchIgnoreReason.StaleCommand && retired.IgnoreReason == DispatchIgnoreReason.ReplacedSession &&
+            ReferenceEquals(stale.State, stopRequested.State) && ReferenceEquals(retired.State, stopRequested.State) &&
+            stale.Actions.Count == 0 && retired.Actions.Count == 0, $"Only the pending command's session can supply {kind}.");
+    }
+    var stopAck = DispatchAttempt.Decide(stopRequested.State,
+        new DispatchAttemptFact(DispatchFactKind.StopAcknowledged, identity));
+    Assert(stopRequested.State.StopRequested && !stopRequested.State.StopAcknowledged && !stopRequested.State.Settled &&
+        stopAck.State.StopAcknowledged && stopAck.State.StopRequested && !stopAck.State.Settled &&
+        stopAck.State.Execution == DispatchExecutionResult.Running && stopAck.State.LastEventSequence == 9 &&
+        stopAck.Actions.SequenceEqual([DispatchNextAction.AwaitCompletion]),
+        "A stop ACK confirms the request while execution and settlement are still pending.");
+    var stopOnly = DispatchAttempt.Decide(registered.State, new DispatchAttemptFact(DispatchFactKind.StopAcknowledged, identity));
+    Assert(stopOnly.State.StopAcknowledged && !stopOnly.State.HasExecutionEvidence && !stopOnly.State.Settled &&
+        stopOnly.State.Delivery == registered.State.Delivery, "A stop ACK cannot stand in for the dispatch ACK or progress.");
+    var stopped = DispatchAttempt.Decide(stopAck.State,
+        new DispatchAttemptFact(DispatchFactKind.StopObserved, identity, EventSequence: 10));
+    Assert(stopped.State.StopRequested && stopped.State.StopAcknowledged &&
+        stopped.State.Execution == DispatchExecutionResult.Stopped && stopped.State.Settled &&
+        stopped.Actions.SequenceEqual([DispatchNextAction.Settle]), "Only the observed stop settles this command.");
+    foreach (var kind in Enum.GetValues<DispatchFactKind>())
+    {
+        var afterStop = DispatchAttempt.Decide(stopped.State, new DispatchAttemptFact(kind, identity, EventSequence: 11));
+        Assert(afterStop.IgnoreReason == DispatchIgnoreReason.DuplicateTerminal &&
+            ReferenceEquals(afterStop.State, stopped.State) && afterStop.Actions.Count == 0,
+            $"Late {kind} cannot replace the stopped result.");
+    }
+
     return Task.CompletedTask;
 }
 
@@ -640,6 +1039,44 @@ static Task TestMonitorObservationFailure()
     Assert(ScriptRunner.ConfirmedMonitorAbsence(ref since, false, true, 32), "15 seconds of observed absence should complete");
     Assert(!ScriptRunner.ConfirmedMonitorAbsence(ref since, true, true, 33) && since is null,
         "a match resets the absence window again");
+
+    // Pure monitor transition checks: no files, script, OS process or UI calls.
+    var progress = new Yomori.Services.Scripting.ScriptMonitorPolicy.Progress();
+    Assert(progress.Observe(true, false, false, false, 1, 0).FirstPresent,
+        "A present match remains enough to appear even when other probes were incomplete.");
+    Assert(!progress.Observe(true, true, false, false, 2, 0).FirstPresent,
+        "Repeated presence must not notify twice.");
+    Assert(progress.Observe(false, true, false, false, 3, 0).AbsenceStarted,
+        "Known absence starts the grace window.");
+    Assert(!progress.Observe(false, false, false, false, 18, 0).AbsenceConfirmed,
+        "An unknown sample at the deadline cannot confirm absence.");
+    Assert(progress.Observe(false, true, false, false, 19, 0).AbsenceStarted,
+        "The next reliable absence starts over.");
+    Assert(!progress.Observe(false, true, false, false, 33.999, 0).AbsenceConfirmed,
+        "A fractional second before the 15-second boundary is insufficient.");
+    Assert(progress.Observe(false, true, false, false, 34, 0).AbsenceConfirmed,
+        "A fresh 15-second absence confirms completion.");
+    Assert(!progress.Observe(true, true, false, false, 35, 0).FirstPresent &&
+           progress.Observe(false, true, false, false, 36, 0).AbsenceStarted,
+        "Renewed presence resets absence, not the first-appearance notification.");
+
+    var standard = new Yomori.Services.Scripting.ScriptMonitorPolicy.Progress();
+    var first = standard.Observe(false, false, true, false, 180, 180);
+    Assert(first.FirstLauncherExit && first.AppearanceDeadline,
+        "Standard monitor's elapsed-from-start deadline and first exit can share a poll.");
+    var repeat = standard.Observe(false, true, true, false, 181, 180);
+    Assert(!repeat.FirstLauncherExit && repeat.AppearanceDeadline,
+        "First exit is reported once.");
+
+    var ok = new Yomori.Services.Scripting.ScriptMonitorPolicy.Progress();
+    Assert(ok.Observe(false, true, true, true, 100, 0).FirstLauncherExit,
+        "OK's appearance clock starts at first launcher exit.");
+    Assert(!ok.Observe(false, true, true, true, 279.999, 0).AppearanceDeadline,
+        "OK uses elapsed-after-exit, not total task elapsed.");
+    Assert(!ok.Observe(false, true, true, true, 280, 280).AppearanceDeadline,
+        "At equal OK task timeout the existing timeout path wins.");
+    Assert(ok.Observe(false, false, true, true, 280, 281).AppearanceDeadline,
+        "Before the task timeout, the appearance deadline remains independent of query completeness.");
     return Task.CompletedTask;
 }
 
@@ -828,6 +1265,17 @@ static async Task TestLogProjectionFailures()
 
 static async Task TestTaskLogModelShutdown()
 {
+    var idle = new TaskLogModel.IdleState();
+    var timeout = TaskLogModel.IdleState.DelayMs;
+    Assert(idle.Remaining(100) < 0, "An unused model must not create an idle timer.");
+    idle.Enter();
+    idle.Enter();
+    Assert(!idle.Leave(100) && idle.Remaining(timeout + 200) < 0, "A busy worker must not expire.");
+    Assert(idle.Leave(200) && idle.Remaining(timeout + 199) == 1, "Idle time begins at the last operation.");
+    idle.Enter();
+    Assert(idle.Remaining(timeout + 200) < 0, "An old callback cannot close a newly active model.");
+    Assert(idle.Leave(400) && idle.Remaining(timeout + 200) == 200, "An old callback must honor the new deadline.");
+    Assert(idle.Remaining(timeout + 400) == 0, "Expiry requires a complete idle window.");
     var previousStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     var unused = new TaskLogModel.Session(previousStop.Task);
     Assert(ReferenceEquals(previousStop.Task, unused.StopAsync()), "Stopping an unused session should not enqueue startup.");
@@ -1234,6 +1682,33 @@ static void TestCatalogTaskPlanning()
         "unsanitized disabled finish legacy task still reaches local execution");
 }
 
+static async Task TestScriptPreparationBoundary()
+{
+    using var fixture = new RunnerFixture();
+    var task = new TaskConfig { Enabled = true, TaskKind = TaskKinds.Script, Order = 1,
+        Name = "prepare-only", ScriptPath = Path.Combine(fixture.Path, "missing.cmd") };
+    var prepared = 0;
+    var launched = 0;
+    var completed = 0;
+    var runner = new ScriptRunner(new[] { task }, false, 0, new FileLogger(fixture.LogDir),
+        new RuntimeStatsManager(fixture.StatsDir), false)
+    {
+        PrepareScript = (_, _, _) =>
+        {
+            Interlocked.Increment(ref prepared);
+            return new(Yomori.Services.Scripting.ScriptLaunchService.PreparationStatus.ScriptNotFound);
+        },
+        StartScript = (_, _, _, _) =>
+        {
+            Interlocked.Increment(ref launched);
+            throw new InvalidOperationException("unexpected process launch");
+        },
+    };
+    runner.TaskCompleted += (_, _) => Interlocked.Increment(ref completed);
+    await runner.RunAsync().WaitAsync(TimeSpan.FromSeconds(15));
+    Assert(prepared == 1 && launched == 0 && completed == 1, "preparation failure must settle once without launching");
+}
+
 static async Task TestLegacyMasRunnerCompatibility()
 {
     using var fixture = new RunnerFixture();
@@ -1276,6 +1751,7 @@ static async Task TestLegacyMasRunnerCompatibility()
     await runner.RunAsync().WaitAsync(TimeSpan.FromSeconds(15));
 
     Assert(finishedCount == 1, "runner settles the batch once");
+    Assert(runner.CompletionReason == ScriptRunner.EndReason.Failed, "Legacy task errors are not user stops");
     List<TaskCompletedInfo> snapshot;
     lock (completed) snapshot = completed.ToList();
     Equal(3, snapshot.Count, "runner reports each effective task once");
@@ -1350,7 +1826,7 @@ static async Task TestDelayedEnterCancellation()
     Assert(method is not null, "delayed Enter scheduler exists");
 
     var started = Stopwatch.StartNew();
-    var scheduled = (Task?)method!.Invoke(runner, new object[] { 30, "cancelled-enter" });
+    var scheduled = (Task?)method!.Invoke(runner, new object[] { 30, "cancelled-enter", new ScriptRunner.TaskCleanup() });
     Assert(scheduled is not null, "delayed Enter returns an awaitable task");
     Assert(!scheduled!.IsCompleted, "delayed Enter remains pending before its delay expires");
     Assert(started.Elapsed < TimeSpan.FromSeconds(1), "scheduling delayed Enter returns promptly");
@@ -1401,7 +1877,7 @@ static TaskConfig[] MakeInvalidConcurrentTasks(string root, int count, string gr
     }).ToArray();
 }
 
-static async Task TestSubtaskTiming(int parentSeconds, bool whileParentRuns)
+static async Task TestSubtaskTiming(int parentSeconds, bool duringParentWait)
 {
     using var fixture = new RunnerFixture();
     var child = Path.Combine(fixture.Path, "child.cmd");
@@ -1410,42 +1886,133 @@ static async Task TestSubtaskTiming(int parentSeconds, bool whileParentRuns)
     var parent = new TaskConfig { Name = "parent", TaskKind = TaskKinds.Wait, WaitSeconds = parentSeconds };
     parent.Subtasks.Add(new SubtaskConfig { Name = "child", Kind = SubtaskConfig.ScriptKind, ScriptPath = child, DelaySeconds = 1 });
     var runner = fixture.CreateRunner(new[] { parent });
-    var started = Stopwatch.StartNew();
+    const int waiting = 1, waitEnded = 2;
+    var waitPhase = 0;
+    var phaseAtChildStart = 0;
+    const string childStart = "[子任务] parent / child 开始（父任务已运行 ";
+    const string elapsedSuffix = " 秒）。";
+    var started = new Stopwatch();
     TimeSpan? childAt = null;
-    bool? parentDoneAtChild = null;
-    var parentDone = false;
-    runner.TaskCompleted += (_, _) => Volatile.Write(ref parentDone, true);
+    var reportedSeconds = 0d;
+    var childFinished = false;
+    var completions = 0;
+    var completedAfterJoin = false;
+    runner.TaskStarted += (_, _) => started.Start();
     runner.Logged += (_, line) =>
     {
-        if (!line.Contains("[子任务] parent / child 开始", StringComparison.Ordinal)) return;
-        childAt = started.Elapsed;
-        parentDoneAtChild = Volatile.Read(ref parentDone);
+        var offset = line.IndexOf(childStart, StringComparison.Ordinal);
+        if (line.Contains($"[等待] 等待 {parentSeconds} 秒。", StringComparison.Ordinal))
+            Volatile.Write(ref waitPhase, waiting);
+        else if (line.Contains(parentSeconds == 0 ? "[等待] 时长为 0，不等待。" : "[等待] 等待结束，用时 ", StringComparison.Ordinal))
+            Volatile.Write(ref waitPhase, waitEnded);
+        else if (offset >= 0 && line.EndsWith(elapsedSuffix, StringComparison.Ordinal))
+        {
+            phaseAtChildStart = Volatile.Read(ref waitPhase);
+            childAt = started.Elapsed;
+            // TaskStarted 早于任务槽和进程快照，日志中的 F1 秒数才来自调度子任务的计时器。
+            double.TryParse(line[(offset + childStart.Length)..^elapsedSuffix.Length], out reportedSeconds);
+        }
+        else if (line.Contains("[子任务] parent / child 已完成。", StringComparison.Ordinal))
+            Volatile.Write(ref childFinished, true);
+    };
+    runner.TaskCompleted += (_, info) =>
+    {
+        Interlocked.Increment(ref completions);
+        completedAfterJoin = info.Name == parent.DisplayName && !info.IsAbnormal &&
+            Volatile.Read(ref waitPhase) == waitEnded && Volatile.Read(ref childFinished) && ScriptRunner.LiveTaskWorkers == 0;
     };
     await runner.RunAsync().WaitAsync(TimeSpan.FromSeconds(15));
     Assert(File.Exists(marker), "child script created its marker before the run returned");
-    Assert(childAt >= TimeSpan.FromSeconds(0.95), "child respected its delay");
-    Equal(!whileParentRuns, parentDoneAtChild ?? throw new InvalidOperationException("child event missing"), "child deadline is relative to parent start");
+    Assert(childAt >= TimeSpan.FromSeconds(0.95), "child respected its delay from parent start");
+    Assert(reportedSeconds >= 1.0, "the parent clock reached the one-second child deadline");
+    Equal(duringParentWait ? waiting : waitEnded, phaseAtChildStart, "child starts in the expected parent wait phase");
+    Equal(1, completions, "parent completed exactly once");
+    Assert(completedAfterJoin, "parent completed successfully after both the wait and the child worker finished");
 }
 
 static async Task TestSubtaskCancellation()
 {
     using var fixture = new RunnerFixture();
-    var child = Path.Combine(fixture.Path, "cancel-child.cmd");
-    File.WriteAllText(child, "@echo off\r\necho ran>cancel-ran.txt\r\n");
-    var parent = new TaskConfig { TaskKind = TaskKinds.Wait, WaitSeconds = 0 };
-    parent.Subtasks.Add(new SubtaskConfig { Kind = SubtaskConfig.ScriptKind, ScriptPath = child, DelaySeconds = 30 });
+    var parent = new TaskConfig
+    {
+        Name = "Cancellation parent", TaskKind = TaskKinds.Wait, WaitSeconds = 0, CloseGameOnScriptExit = false,
+    };
+    var child = new SubtaskConfig
+    {
+        Name = "Delayed child", Kind = SubtaskConfig.ScriptKind, DelaySeconds = 30,
+        ScriptPath = Path.Combine(fixture.Path, "cancel child.cmd"),
+    };
+    parent.Subtasks.Add(child);
+
+    // RequestStop 会按整轮配置清理，连等待任务的名称也可能成为模糊匹配的进程名。
+    Assert(parent.IsWaitTask && !parent.CloseGameOnScriptExit && string.IsNullOrWhiteSpace(parent.ScriptPath) &&
+        string.IsNullOrWhiteSpace(parent.LauncherProcess) && string.IsNullOrWhiteSpace(parent.WaitProcessName) &&
+        string.IsNullOrWhiteSpace(parent.MainProcess) && string.IsNullOrWhiteSpace(parent.GameProcess) &&
+        parent.ProcessKeywords.Count == 0, "the wait task must not target any process");
+    Assert(parent.WindowKeywords.Count == 0 && string.IsNullOrWhiteSpace(parent.WindowProcessKeyword),
+        "the wait task must not target any window");
+    Assert(!ProcessHelper.LooksLikeImageName(parent.Name) && !ProcessHelper.LooksLikeImageName(parent.DisplayName) &&
+        !string.IsNullOrWhiteSpace(child.Name) && !ProcessHelper.LooksLikeImageName(child.Name),
+        "cancellation labels must not double as process names");
+    Assert(child.Kind == SubtaskConfig.ScriptKind && string.IsNullOrWhiteSpace(child.Args) &&
+        Path.GetExtension(child.ScriptPath).Equals(".cmd", StringComparison.OrdinalIgnoreCase) &&
+        !ProcessHelper.LooksLikeImageName(Path.GetFileName(child.ScriptPath)) &&
+        !ProcessHelper.LooksLikeImageName(Path.GetFileNameWithoutExtension(child.ScriptPath)),
+        "the delayed script must be a batch file without an image-like name");
+    var buildPlan = typeof(ScriptRunner).GetMethod("BuildCleanupPlan", BindingFlags.Static | BindingFlags.NonPublic);
+    Assert(buildPlan?.Invoke(null, new object?[] { parent, null }) is List<(string, List<string>)> { Count: 0 },
+        "the runner must derive an empty stop cleanup plan before this test can run");
+
+    File.WriteAllText(child.ScriptPath, "@echo off\r\necho ran>cancel-ran.txt\r\n");
+    var cancellationLog = $"[子任务] {parent.DisplayName} / {child.Name} 已取消。";
     const string id = "bf93426061b7";
     var runner = fixture.CreateRunner(new[] { parent }, id);
-    var parentDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-    runner.TaskCompleted += (_, _) => parentDone.TrySetResult();
+    var waitEnded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var childYielded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    // 0 秒日志仅证明 Task.Run 已登记。此用例只派发一个子任务，首次让出执行权的地方是 30 秒延迟。
+    // 标记随 Task.Run 流到子线程，等它退出该执行上下文，排除父线程自身的上下文切换。
+    var dispatchThread = new AsyncLocal<int>(change =>
+    {
+        if (change.ThreadContextChanged && change.CurrentValue == 0 && change.PreviousValue != 0 &&
+            change.PreviousValue != Environment.CurrentManagedThreadId)
+            childYielded.TrySetResult();
+    });
+    var childCancelled = false;
+    var completions = 0;
+    var completedAfterJoin = false;
+    runner.TaskStarted += (_, _) => dispatchThread.Value = Environment.CurrentManagedThreadId;
+    runner.Logged += (_, line) =>
+    {
+        if (line.Contains("[等待] 时长为 0，不等待。", StringComparison.Ordinal))
+        {
+            dispatchThread.Value = 0;
+            waitEnded.TrySetResult();
+        }
+        else if (line.Contains(cancellationLog, StringComparison.Ordinal))
+            Volatile.Write(ref childCancelled, true);
+    };
+    runner.TaskCompleted += (_, info) =>
+    {
+        Interlocked.Increment(ref completions);
+        completedAfterJoin = info.Name == parent.DisplayName && Volatile.Read(ref childCancelled) && ScriptRunner.LiveTaskWorkers == 0;
+    };
     FailureLog.Configure(fixture.LogDir, fixture.LogDir);
     try
     {
         var run = runner.RunAsync();
-        await parentDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert(!run.IsCompleted, "run remains active during a pending subtask");
-        runner.RequestStop();
-        await run.WaitAsync(TimeSpan.FromSeconds(3));
+        try
+        {
+            await Task.WhenAll(waitEnded.Task, childYielded.Task).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert(!run.IsCompleted, "run remains active during a pending subtask");
+            Equal(0, Volatile.Read(ref completions), "parent completion is pending while the child is delayed");
+        }
+        finally
+        {
+            runner.RequestStop();
+            await run.WaitAsync(TimeSpan.FromSeconds(3));
+        }
+        Equal(1, completions, "stopped parent completed exactly once");
+        Assert(completedAfterJoin, "parent completed after the child acknowledged cancellation and joined");
         Assert(runner.WasStopped && !File.Exists(Path.Combine(fixture.Path, "cancel-ran.txt")), "stopping skipped the pending action");
         var rows = Directory.EnumerateFiles(Path.Combine(fixture.LogDir, "failures"), "failures-*.log").SelectMany(File.ReadAllLines);
         Assert(rows.Any(row => row.Contains(" script-runner.subtask-delay-cancelled ") && row.Contains($" {id} ") &&
@@ -1999,7 +2566,17 @@ sealed class PollFailureGateway : IRdpChannelGateway
     public bool WriteCommand(RdpCommand command) => true;
     public void ResetStatus(string commandId) { }
     public RdpStatus? TryReadStatus() => StatusError ? throw new IOException("status is temporarily unreadable") : Status;
-    public bool WriteStop(string commandId, bool emergency) => true;
+    internal bool AcceptStop { get; set; } = true;
+    internal Func<string, AckFrame?>? ReadAck { get; set; }
+    public bool SupportsAck => ReadAck != null;
+    public AckFrame? TryReadAck(string commandId) => ReadAck?.Invoke(commandId);
+    public bool WriteStop(string commandId, bool emergency) => AcceptStop;
+    internal List<(string Command, bool ScriptOnly)> Stops { get; } = [];
+    public bool WriteStop(string commandId, bool emergency, bool stopScriptOnly)
+    {
+        Stops.Add((commandId, stopScriptOnly));
+        return AcceptStop;
+    }
 
     public void EndLogAnalysis(string commandId)
     {
