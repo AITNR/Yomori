@@ -36,8 +36,25 @@ public sealed partial class YomoriMcpServer
                 await Task.WhenAny(snapshot.signal, Task.Delay(args.TimeoutMs ?? 5000, timer.Token)).ConfigureAwait(false);
                 timer.Cancel();
             }
-            return await OnUiAsync(() => SkyListenerCurrent(listener) ?
-                Ok(snapshot.scope.Snapshot(after, args.Detail ?? wait, args.RunId)) : Err("RUN_RETIRED")).ConfigureAwait(false);
+            var scope = snapshot.scope;
+            var probe = await OnUiAsync(() =>
+            {
+                string? generation = scope.TerminalGeneration;
+                if (scope.State == "handoff" && scope.Live != null && scope.Live.TryGetTarget(out var live)) generation = live.EvidenceGeneration;
+                var server = generation != null && scope.Current?.ScriptExited == true &&
+                    ReferenceEquals(_queue.Evidence?.Find(scope.Channel), scope) && SkyListenerCurrent(listener)
+                    ? ListRuntimesUnsafe().SingleOrDefault(c => c.Id == scope.Channel && c.State == "Connected")?.Server : null;
+                return (server, generation, epoch: server?.CaptureEpoch(generation!), seq: scope.Seq);
+            }).ConfigureAwait(false);
+            bool idle = probe.server != null && probe.generation != null && probe.epoch is int epoch &&
+                await UnifiedInputSession.VerifyIdleAsync(probe.server, probe.generation, epoch).ConfigureAwait(false);
+            return await OnUiAsync(() =>
+            {
+                if (!SkyListenerCurrent(listener)) return Err("RUN_RETIRED");
+                var verified = idle && probe.seq == scope.Seq && ReferenceEquals(_queue.Evidence?.Find(scope.Channel), scope) &&
+                    probe.server!.CaptureEpoch(probe.generation!) == probe.epoch;
+                return Ok(scope.Snapshot(after, args.Detail ?? wait, args.RunId, verified ? true : null));
+            }).ConfigureAwait(false);
         }
         finally { if (wait) _runWaiters.Release(); }
     }

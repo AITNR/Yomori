@@ -64,7 +64,7 @@ public sealed partial class YomoriMcpServer
         if (caller.Length is <= 7 or > 135 || caller.Any(char.IsControl)) return Refused("INPUT_CLIENT");
         return await _inputRequests.OnceAsync(batch, caller, acceptedBy, generation, epoch, async () =>
         {
-            try { return await DispatchInputAsync(batch, ch, server, generation, epoch, local, acceptedBy).ConfigureAwait(false); }
+            try { return await DispatchInputAsync(batch, ch, server, generation, epoch, local, acceptedBy, caller).ConfigureAwait(false); }
             catch (Exception error)
             {
                 string id = Guid.NewGuid().ToString("N")[..12];
@@ -75,7 +75,7 @@ public sealed partial class YomoriMcpServer
     }
 
     private async Task<object> DispatchInputAsync(McpInputBatch batch, ChannelRt ch, AgentSessionServer server,
-        string generation, int epoch, bool local, CancellationToken acceptedBy)
+        string generation, int epoch, bool local, CancellationToken acceptedBy, string caller)
     {
         var target = ChannelControlTarget.Resolve(ch.Id, ch.User, local, server);
         if (CodexObservationGuard.IdleProofFor(target) is { } proof)
@@ -87,11 +87,14 @@ public sealed partial class YomoriMcpServer
         }
         if (!SkyListenerCurrent(acceptedBy) || server.CaptureEpoch(generation) != epoch)
             return InputFailure(batch, "INPUT_RETIRED", "admission", "session_changed");
-        var grant = CodexObservationGuard.BeginMcp(target);
+        var lease = await OnUiAsync(() => CurrentTransfer(ch.Id, caller, server, generation, acceptedBy)).ConfigureAwait(false);
+        if (lease != null && batch.Scope != "window") return InputFailure(batch, "INPUT_POLICY", "admission", "handoff_window_only");
+        var grant = lease == null ? CodexObservationGuard.BeginMcp(target) : CodexObservationGuard.BeginHandoff(target, lease.Parent);
         if (grant.Blocked) { grant.Dispose(); return InputFailure(batch, "INPUT_BUSY", "admission", "busy"); }
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(acceptedBy, grant.Token);
         stop.CancelAfter(TimeSpan.FromSeconds(24));
         var control = new UnifiedInputSession(server, generation, epoch, batch.Scope, batch.Reference, stop.Token) {
+            Handoff = lease?.Ticket,
             Evidence = Version.TryParse(ch.AgentVersion, out var version) && version >= new Version(3, 2, 28) };
         var progress = new AgentWriteProgress(static () => { });
         InputReport? report = null;

@@ -104,6 +104,29 @@ internal static class McpTaskStartChecks
         a.Finish("stopped");
         a.Finish("ended");
         Check(a.State == "stopped" && a.Current?.State == "stopped" && b.End == null, "terminal is per session and final");
+        b.Observe(new() { Seq = 1, Kind = RdpEventKinds.TaskStarted, Index = 1, Total = 1 });
+        string original = b.Current!.Id;
+        b.Observe(new() { Seq = 2, Kind = "handoff", Index = 1, Total = 1, ScriptExited = true });
+        Check(b.State == "handoff" && b.InputReleased == null, "handoff alone is not a release receipt");
+        b.Observe(new() { Seq = 3, Kind = "handoff_end", Index = 1, Total = 1, Message = "restart" });
+        b.Observe(new() { Seq = 4, Kind = RdpEventKinds.TaskStarted, Index = 1, Total = 1 });
+        Check(b.Current.Id != original && b.Current.TaskId == "first" && b.FindItem(original)?.State == "restarted" &&
+            history.Find("b", "batch", original) == b && b.Current.Attempt == 4, "restart must not erase old attempt");
+        var beforeLog = b.Seq;
+        b.ObserveLog(new() { Kind = "Heartbeat", Message = "private sample" });
+        Check(b.Seq == beforeLog, "heartbeat must not wake a waiter");
+        b.ObserveLog(new() { Kind = "TaskFail", Message = "private sample" });
+        var json = System.Text.Json.JsonSerializer.Serialize(b.Snapshot(beforeLog, true));
+        Check(json.Contains("TaskFail") && !json.Contains("private sample") && b.Current.Progress == null,
+            "unattributed log stays channel-level and does not leak raw data");
+        var target = new Yomori.Services.CodexObservationGuard.Target("transfer-fixture", "", 17);
+        var owner = Yomori.Services.CodexObservationGuard.BeginWrite(target);
+        using (var grant = Yomori.Services.CodexObservationGuard.BeginHandoff(target, owner))
+        using (var duplicate = Yomori.Services.CodexObservationGuard.BeginHandoff(target, owner))
+            Check(!grant.Blocked && duplicate.Blocked, "only one delegated writer");
+        owner.Dispose();
+        using var stale = Yomori.Services.CodexObservationGuard.BeginHandoff(target, owner);
+        Check(stale.Blocked, "retired writer must not authorize a handoff");
     }
 
     private static void CheckGlobalIndexes()

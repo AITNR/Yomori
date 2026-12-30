@@ -507,6 +507,7 @@ pub(super) struct Owner {
     scope: String,
     reference: String,
     mcp_receipt: bool,
+    delegated: bool,
     reference_deadline: Option<Instant>,
     expires: Instant,
     cut: bool,
@@ -587,6 +588,14 @@ impl InputState {
     pub(crate) fn can_reopen_capture(&self)->bool {
         self.lease.is_none() && self.click.is_none() && self.automation.as_ref().is_none_or(|o|o.sky() && !o.running && o.held.0.is_empty() && !o.expired(Instant::now()))
     }
+    pub(crate) fn open_transfer(&mut self, key: &str, reference: &str) -> bool {
+        if self.open_automation(key, "window", reference).is_err() { return false; }
+        if let Some(o) = self.automation.as_mut() { o.delegated = true; return true; }
+        false
+    }
+    pub(crate) fn transfer_owner(&self, key: &str) -> bool {
+        self.automation.as_ref().is_some_and(|o| o.id == key && o.delegated)
+    }
     pub(crate) fn automation_busy(&self) -> bool {
         self.automation.is_some()
     }
@@ -627,6 +636,7 @@ impl InputState {
             scope: button.to_owned(),
             reference: text.to_owned(),
             mcp_receipt: false,
+            delegated: false,
             reference_deadline: None,
             expires: Instant::now() + LEASE_TERM,
             cut: false,

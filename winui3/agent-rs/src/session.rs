@@ -121,6 +121,10 @@ const HEARTBEAT_FALLBACK_SECONDS: u64 = 10;
 
 /// 跨重连保留的运行态：最近一次指令的归属与终态（协议 3.12.1），
 /// 以及当前是否有一轮任务在跑、停止信号在哪。
+fn active_flag(shared: &Shared) -> Option<Arc<StopFlag>> {
+    shared.stop.lock().ok()?.as_ref().map(|(_, flag)| Arc::clone(flag))
+}
+
 struct Shared {
     log: Arc<AgentLog>,
     last_command: Mutex<(String, String)>,
@@ -638,8 +642,14 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         let mut state=owner.window_input.lock().unwrap();
                         let eligible=state.zero_candidate(&call.key,call.delta);
                         let expired=queued.is_some_and(|(_,at)| at.elapsed()>=Duration::from_secs(2));
+                        let transfer = state.transfer_owner(&call.key);
+                        let delegated = if transfer { active_flag(&owner) } else { None };
+                        let admitted = if transfer {
+                            delegated.as_ref().is_some_and(|f| f.owns_transfer_input(&call.key))
+                        } else { !owner.busy.load(Ordering::SeqCst) };
                         let current=queued.is_some_and(|(epoch,_)| epoch==state.epoch()) && !closed.load(Ordering::Acquire)
-                            && !owner.busy.load(Ordering::SeqCst) && !owner.legacy_uncertain.load(Ordering::Acquire);
+                            && admitted
+                            && !owner.legacy_uncertain.load(Ordering::Acquire);
                         if !current || expired {
                             let age=queued.map_or(0,|(_,at)|at.elapsed().as_millis() as u64);
                             owner.log.trace("agent_input_reject",&call.id,1,if expired {9}else{10},age);
@@ -677,12 +687,16 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                                 Ok(job)=>{
                                     drop(state);
                                     let supervised = job.supervised();
+                                    let input_owner = call.key.clone();
                                     let shared=Arc::clone(&owner);let dead=Arc::clone(&closed);let replies=tx_mcp.clone();let id=call.id.clone();
                                     if thread::Builder::new().name("unified-input".into()).spawn(move ||{
                                         let _request = WindowWgcRequest::enter(&id);
                                         WINDOW_PROBE_LOG.with(|slot| { slot.get_or_init(|| Arc::clone(&shared.log)); });
                                         if supervised { shared.log.trace("agent_sky_job",&id,1,0,request_started.elapsed().as_millis() as u64); }
-                                        let result=job.run(&shared.window_input,||dead.load(Ordering::Acquire)||shared.busy.load(Ordering::SeqCst));
+                                        let result=job.run(&shared.window_input,||dead.load(Ordering::Acquire) || match &delegated {
+                                            Some(flag) => !flag.owns_transfer_input(&input_owner),
+                                            None => shared.busy.load(Ordering::SeqCst),
+                                        });
                                         if supervised { shared.log.trace("agent_sky_job",&id,2,if result.is_ok(){1}else{0},request_started.elapsed().as_millis() as u64); }
                                         let reply=match result{Ok(data)=>desktop::reply_data(id,data),Err(_)=>{
                                             shared.log.trace("agent_input_reject",&id,3,11,request_started.elapsed().as_millis() as u64);
@@ -1106,6 +1120,7 @@ fn read_loop<R: std::io::Read>(
         fn drop(&mut self) {
             let active=self.0.runner.lock().ok().and_then(|r|r.as_ref().and_then(std::sync::Weak::upgrade));
             if let Some(r)=active {r.stall_disconnect(&self.1);}
+            if let Some(flag) = active_flag(self.0) { flag.revoke_transfer(&self.1); }
         }
     }
     let stall_generation = crate::stall::token();
@@ -1246,6 +1261,28 @@ fn read_loop<R: std::io::Read>(
                 if invalid != 0 {
                     shared.log.trace("agent_mcp_invalid_parameters", &id, 0, invalid, 0);
                     send_mcp_reply(tx, desktop::fail_reply(&id, "窗口参数与操作不匹配"), &shared.log, "回复窗口参数校验")?;
+                } else if op == "task_handoff_v1" {
+                    let state = shared.window_input.lock().unwrap();
+                    let result = if rel_buttons.held == 0 && !shared.legacy_uncertain.load(Ordering::Acquire) && state.recovery_clear() {
+                        command_control(shared, &key).and_then(|flag| flag.transfer_action(&stall_generation, (x, delta), &text, &button))
+                    } else { None };
+                    drop(state);
+                    let reply = match result {
+                        Some(status) => desktop::reply_data(id, status.into()),
+                        None => desktop::fail_reply(&id, "HANDOFF_NOT_READY"),
+                    };
+                    send_mcp_reply(tx, reply, &shared.log, "task handoff")?;
+                } else if op == "handoff_input_v1" {
+                    let mut state = shared.window_input.lock().unwrap();
+                    let accepted = text.split_once(':').is_some_and(|(ticket, reference)| {
+                        button == "window" && reference.len() == 32 && rel_buttons.held == 0 && state.recovery_clear() &&
+                        shared.busy.load(Ordering::SeqCst) && !shared.legacy_uncertain.load(Ordering::Acquire) &&
+                        active_flag(shared).is_some_and(|f| f.transfer_input(&stall_generation, ticket, &key)) &&
+                        state.open_transfer(&key, reference)
+                    });
+                    drop(state);
+                    let reply = if accepted { desktop::reply_data(id,"unified_input_v1".into()) } else { desktop::fail_reply(&id,"INPUT_BUSY") };
+                    send_mcp_reply(tx, reply, &shared.log, "handoff input")?;
                 } else if op=="input_idle_v1" {
                     let idle = rel_buttons.held==0 && !shared.legacy_uncertain.load(Ordering::Acquire)
                         && shared.window_input.lock().unwrap().recovery_clear();

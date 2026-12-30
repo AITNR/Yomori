@@ -97,6 +97,7 @@ public sealed class RdpChannelSession
     private volatile bool _completionReported;
     private volatile bool _stopBeforeCommand;
     private IDisposable? _inputOwner;
+    internal IDisposable? DispatchOwner { get { lock (_endpointLeaseGate) return _inputOwner; } }
 
     internal bool TryAttachInputOwner(IDisposable writer)
     {
@@ -134,6 +135,8 @@ public sealed class RdpChannelSession
     /// <summary>本次会话对象的实例身份。同一通道被替换后必须生成新的值。</summary>
     internal string InstanceId { get; } = Guid.NewGuid().ToString("N");
     internal Action<RdpTaskEvent>? ObserveRunEvent { get; set; }
+    internal Action<RdpLiveLog>? ObserveRunLog { get; set; }
+    internal string? EvidenceGeneration { get; private set; }
 
     public RdpChannel? Channel { get; }
 
@@ -547,6 +550,7 @@ public sealed class RdpChannelSession
 
         if (string.IsNullOrWhiteSpace(log.Message)) return false;
         ExternalLogs.Add(log);
+        ObserveRunLog?.Invoke(log);
         while (ExternalLogs.Count > _externalLogLineLimit)
         {
             ExternalLogs.RemoveAt(0);
@@ -765,6 +769,7 @@ public sealed class RdpChannelSession
                 : string.IsNullOrWhiteSpace(status.LiveLogError) ? "正在接收本通道日志。" : status.LiveLogError;
         // ② 归属一致 → 应用进度
         Phase = status.Phase;
+        if (!string.IsNullOrEmpty(status.SourceGeneration)) EvidenceGeneration ??= status.SourceGeneration;
         Progress = status.Progress;
         Total = status.Total;
         ElapsedSeconds = status.ElapsedSeconds;

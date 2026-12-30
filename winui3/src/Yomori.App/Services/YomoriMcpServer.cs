@@ -56,8 +56,8 @@ public sealed partial class YomoriMcpServer : IDisposable
             """{"type":"object","properties":{"action":{"enum":["list","activate","restore","close"],"description":"默认 list"},"channel":{"type":"string","description":"通道名、用户名或 ID；单通道在线时可省略"},"channel_id":{"type":"string"},"process_exe":{"type":"string","description":"目标进程文件名（如 game.exe），activate/restore/close 必填"},"window_ref":{"type":"string","description":"可选窗口引用"}},"additionalProperties":false}""",
             readOnly: false, destructive: false, idempotent: false),
         Tool("yomori_tasks", "查询或控制任务队列",
-            "list/start/enable/disable 用于旧版任务；stop 只确认停止请求，stop_script_only 只限指定的配套远程通道。wait 按实际批次或任务实例等待事件，不改写日历。",
-            """{"type":"object","properties":{"action":{"enum":["list","start","stop","enable","disable","wait"]},"channel":{"type":"string"},"task":{"type":"string"},"tasks":{"type":"array","items":{"type":"string"}},"stop_script_only":{"type":"boolean"},"view":{"enum":["full","summary"]},"limit":{"type":"integer","minimum":1,"maximum":50},"cursor":{"type":"string","minLength":1,"maxLength":96},"batch_id":{"type":"string"},"run_id":{"type":"string"},"after_seq":{"type":"integer","minimum":0},"timeout_ms":{"type":"integer","minimum":1,"maximum":15000},"detail":{"type":"boolean"}},"additionalProperties":false}""",
+            "list/start/enable/disable 用于旧版任务；stop 仅确认停止请求。wait 等待事件；handoff 申请交接，review 预约退出后验收，restart 重启当前项，skip/continue 进入下一项。交接需通道、批次、实例、请求编号和调用方标识。",
+            """{"type":"object","properties":{"action":{"enum":["list","start","stop","enable","disable","wait","handoff","review","restart","skip","continue"]},"channel":{"type":"string"},"task":{"type":"string"},"tasks":{"type":"array","items":{"type":"string"}},"stop_script_only":{"type":"boolean"},"view":{"enum":["full","summary"]},"limit":{"type":"integer","minimum":1,"maximum":50},"cursor":{"type":"string","minLength":1,"maxLength":96},"batch_id":{"type":"string"},"run_id":{"type":"string"},"request_id":{"type":"string","pattern":"^[0-9a-f]{32}$"},"after_seq":{"type":"integer","minimum":0},"timeout_ms":{"type":"integer","minimum":1,"maximum":15000},"detail":{"type":"boolean"}},"additionalProperties":false}""",
             readOnly: false, destructive: false, idempotent: false),
         Tool("yomori_stop", "紧急停止输入与队列",
             "立即中断目标通道正在执行的按住/拖拽动作并释放全部鼠标与修饰键，可选同时停止日常任务队列。",
@@ -409,7 +409,10 @@ public sealed partial class YomoriMcpServer : IDisposable
         if (tool == "yomori_status" && args.View == "capabilities")
             return Ok(new { input_protocol = "commands", input_request = true, input_client_header = "X-Yomori-Input-Client",
                 run_status = true, wait_events = true, script_stop_evidence_min_agent = "3.2.29",
+                handoff_min_agent = "3.2.30", handoff_timeout_ms = 120000, checkpoint_resume = false,
                 window_identity_min_agent = "3.2.28", input_evidence_min_agent = "3.2.28", window_ref_ttl_ms = 30000 });
+        if (tool == "yomori_tasks" && args.Action is "handoff" or "review" or "restart" or "skip" or "continue" or "resume")
+            return await HandoffAsync(args, http, acceptedBy).ConfigureAwait(false);
         if (args.RequestId != null) return Err("INPUT_QUERY_INVALID");
         if (tool == "yomori_status" && args.View == "run" || tool == "yomori_tasks" && args.Action == "wait")
             return await RunStatusAsync(args, acceptedBy, tool == "yomori_tasks").ConfigureAwait(false);

@@ -183,7 +183,12 @@ internal sealed class CodexObservationGuard : IDisposable
     internal static Writer BeginRelative(Target target) => Register(ChannelControlCoordinator.Owner.Relative, [target]);
     internal static Writer BeginManual(Target target) => Register(ChannelControlCoordinator.Owner.Manual, [target]);
 
-    private static Writer Register(ChannelControlCoordinator.Owner owner, Target[] targets)
+    // A transfer borrows exactly one live dispatch writer. All other owners,
+    // aliases, manual input, locks and outstanding release proofs still veto it.
+    internal static Writer BeginHandoff(Target target, Writer parent) =>
+        Register(ChannelControlCoordinator.Owner.Mcp, [target], parent);
+
+    private static Writer Register(ChannelControlCoordinator.Owner owner, Target[] targets, Writer? parent = null)
     {
         lock (Gate)
         {
@@ -192,12 +197,16 @@ internal sealed class CodexObservationGuard : IDisposable
             var admittedTargets = new List<Target>();
             foreach (var t in targets)
             {
-                if (ChannelControlCoordinator.Locked(t) || PendingMatches(t) || admittedTargets.Any(t.Matches))
+                if (parent != null && (owner != ChannelControlCoordinator.Owner.Mcp || !Writers.Contains(parent) ||
+                    parent.Owner != ChannelControlCoordinator.Owner.Dispatch || parent.Token.IsCancellationRequested ||
+                    !parent.Allows(t.Id) || !parent.Targets.Any(p => p.Id == t.Id && p.Server == t.Server && p.LocalSession == t.LocalSession)) ||
+                    ChannelControlCoordinator.Locked(t) || PendingMatches(t) || admittedTargets.Any(t.Matches))
                 { denied.Add(t.Id); continue; }
                 foreach (var writer in Writers)
                 {
                     // Planning and dispatch re-enter for the same channel, not a second alias.
                     if (!writer.Targets.Any(t.Matches)) continue;
+                    if (ReferenceEquals(writer, parent)) continue;
                     if (owner == writer.Owner && (owner is ChannelControlCoordinator.Owner.Dispatch or ChannelControlCoordinator.Owner.Manual) &&
                         writer.Targets.Any(other => string.Equals(other.Id, t.Id, StringComparison.OrdinalIgnoreCase))) continue;
                     // The user can operate an unlocked view while its script is running.

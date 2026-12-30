@@ -37,6 +37,7 @@ foreach ($filter in @(
     'proto::tests::window_mcp_wire_contract', 'gpu_direct_capture::tests::', 'wgc_capture::tests::',
     'log::tests::', 'logtail::tests::', 'winfs::tests::', 'proc::tests::', 'integrity::tests::',
     'stats::tests::', 'monitor::tests::', 'wts::tests::', 'desktop::tests::', 'gui_replay::tests::',
+    'runner::handoff::', 'runner::tests::script_only_stop_tracks_mode_and_escalates_on_full_stop',
     'shot::tests::', 'session::tests::', 'runner::tests::log_pump_', 'runner::tests::process_poll_'
 )) {
     if ($filter -eq 'window_capture::shell_surface::') {

@@ -42,6 +42,7 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
         server.CallMcpAsync(generation, frame, timeout < 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(timeout), ct, () => Current && !ct.IsCancellationRequested && (stillAllowed?.Invoke() ?? true), progress);
     internal const string McpEvidence = "mcp-receipt-v1";
     internal bool Evidence { get; init; }
+    internal string? Handoff { get; init; }
     internal bool ReleaseRequested => _requested;
     internal string? Rejection { get; private set; }
     internal string OpenError { get; private set; } = "INPUT_CAPABILITY_UNAVAILABLE";
@@ -66,7 +67,10 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
         if (cap.Data != probe) { OpenError = "INPUT_UPDATE_AGENT"; return false; }
         OpenError = "INPUT_OPEN_UNCONFIRMED";
         _requested = true;
-        var reply = await Send(new() { Op = "input_open_v1", Key = _owner, Button = scope == "sky-monitor" ? (LocalConsole ? "sky-monitor-r5" : "sky-monitor-r4") : LocalConsole && scope == "sky" ? "sky-r3" : _supervised ? scope + "-r2" : scope, Text = reference }, 3, _stop.Token).ConfigureAwait(false);
+        if (Handoff != null && (scope != "window" || !Evidence)) { _requested = false; return false; }
+        var reply = await Send(new() { Op = Handoff == null ? "input_open_v1" : "handoff_input_v1", Key = _owner,
+            Button = scope == "sky-monitor" ? (LocalConsole ? "sky-monitor-r5" : "sky-monitor-r4") : LocalConsole && scope == "sky" ? "sky-r3" : _supervised ? scope + "-r2" : scope,
+            Text = Handoff == null ? reference : Handoff + ":" + reference }, 3, _stop.Token).ConfigureAwait(false);
         if (!reply.Ok && !reply.DeliveryUncertain)
         {
             _requested = false;

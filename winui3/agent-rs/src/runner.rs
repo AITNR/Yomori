@@ -97,6 +97,7 @@ struct RunControl {
     script_only: bool,
     paused_at: Option<Instant>,
     paused_duration: Duration,
+    transfer: handoff::Transfer,
 }
 
 impl StopFlag {
@@ -216,6 +217,7 @@ pub enum RunOutcome {
     StopAll,
     StallClaimed,
     CleanupUnconfirmed,
+    Handoff,
 }
 
 pub struct RunSummary {
@@ -462,6 +464,9 @@ struct ExecState {
     status: StatusState,
     tracked: Vec<TrackedProcess>,
     script_exited: Option<bool>,
+    attempt_seq: i32,
+    unverified_descendants: bool,
+    prior_unmanaged: bool,
     game_alive: Option<bool>,
     exit_code: Option<i32>,
     subtask_unconfirmed: bool,
@@ -1056,6 +1061,7 @@ impl Runner {
         self.push_status(|state| {
             state.status.current_task = name.to_string();
             push_event(state, "task_started", "", name, index, total, 0, false);
+            state.attempt_seq = state.status.events.last().and_then(|e| i32::try_from(e.seq).ok()).unwrap_or(0);
             state.status.progress = index;
             state.status.total = total;
             state.status.elapsed_seconds = 0;
@@ -1235,6 +1241,17 @@ impl Runner {
                 self.state.lock().unwrap().session_finish=finish_mode::KEEP;
                 return self.finish(false,"画面卡死，未确认脚本退出；后续任务未启动，请先检查残留脚本。");
             }
+            if outcome == RunOutcome::Handoff {
+                match self.freeze_item(index as i32 + 1, total) {
+                    Some("restart") => continue,
+                    Some("skip" | "continue") => { index += 1; continue; }
+                    _ => {
+                        self.log("交接中断或脚本退出未确认，未启动后续任务。");
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
             index += 1;
 
             if outcome != RunOutcome::Continue {
@@ -1391,6 +1408,8 @@ impl Runner {
             self.retained.lock().unwrap().push(job);
         }
         self.record_candidates(task, &before);
+        if leave_running { self.state.lock().unwrap().prior_unmanaged = true; }
+        self.stop.clear_review();
         if script_exited && close_games && !self.stop.is_stopped() {
             self.close_games_after_script_exit(task, game_tracker.as_ref());
         }
@@ -1444,7 +1463,7 @@ impl Runner {
                         // A stall is settled once by the owning runner. Do not use the old blind subtree kill here.
                         if cancelled && cancel.load(Ordering::Acquire) && self.stall.lock().unwrap().consumed {return Err("已取消".into());}
                         let status = self.observe_subtask(&mut child, &mut poll_error);
-                        let failed = !matches!(status, ProcessStatus::Exited(_)) && if self.stop.is_script_only() {
+                        let failed = !matches!(status, ProcessStatus::Exited(_)) && if self.stop.is_script_only() || self.stop.transfer_pending() {
                             let stopped = child.stop_owned_script(&mut |failure| self.record_process_failure(failure));
                             if stopped != Some(true) { self.state.lock().unwrap().subtask_unconfirmed = true; }
                             stopped != Some(true)
@@ -1870,6 +1889,10 @@ impl Runner {
                             let mut state = self.state.lock().unwrap();
                             state.script_exited = Some(true);
                             state.exit_code = code;
+                            if self.stop.take_review(index) {
+                                *script_exited = false; // the explicit review replaces normal close-on-exit
+                                return RunOutcome::Handoff;
+                            }
                         }
                         let Some(code) = code else {
                             let message = "进程已退出，无法读取退出码";
@@ -1946,7 +1969,13 @@ impl Runner {
                 return outcome;
             }
 
-            self.stop.wait(Duration::from_millis(POLL_MILLIS));
+            let offer = if matches!(status, ProcessStatus::Running) && confirmation == LaunchConfirmation::Confirmed &&
+                (monitor_spec.is_direct() || monitor_ok_window) && job.is_none() && !task.subtasks.iter().any(|step| step.enabled) {
+                let state = self.state.lock().unwrap();
+                (!state.prior_unmanaged && state.tracked.len() == 1 && state.tracked[0].pid == pid)
+                    .then_some((index, state.attempt_seq))
+            } else { None };
+            if self.stop.monitor_wait(offer, monitor_spec.is_direct()) { return RunOutcome::Handoff; }
         }
     }
 
@@ -2405,8 +2434,9 @@ impl Runner {
     }
 
     /// 停止路径的统一收尾：脚本进程 → 后代 → 监控命中的真实镜像名 → 配置登记的清理名单。
-    /// 若收到 `stopScriptOnly=true`，仅停止脚本与非游戏后代，保留已启动的游戏进程。
+    /// 仅停模式只处理有原始句柄的脚本。交接中断时已做过一次定向清理，不能扩大范围。
     fn cleanup_for_stop(&self) {
+        if self.stop.transfer_pending() { return; }
         if self.stop.is_script_only() {
             self.cleanup_script_only("仅停止脚本");
         } else {
@@ -2481,6 +2511,9 @@ impl Runner {
             let mut state = self.state.lock().unwrap();
             state.script_exited = proof;
             state.game_alive = alive;
+            state.unverified_descendants = !complete || !verified || tracked.iter().any(|t|
+                proc::descendants_of(t.pid, &after).iter().any(|p| !protected_pids.contains(&p.pid))) ||
+                state.descendants.iter().any(|old| after.iter().any(|p| p.pid == old.pid && !protected_pids.contains(&p.pid)));
             state.tracked = tracked;
         }
         let label = |value| match value { Some(true) => "是", Some(false) => "否", None => "未确认" };
@@ -2964,7 +2997,7 @@ fn push_event(
         is_abnormal: abnormal,
         script_exited: if matches!(kind, "task_done" | "finished" | "handoff") { state.script_exited } else { None },
         game_alive: if matches!(kind, "task_done" | "finished" | "handoff") { state.game_alive } else { None },
-        exit_code: if kind == "task_done" { state.exit_code } else { None },
+        exit_code: if matches!(kind, "task_done" | "handoff") { state.exit_code } else { None },
         observed_at_ms: Some(crate::desktop::now_ms()),
     });
 
@@ -3623,3 +3656,6 @@ fn missing_entry_is_not_access_denied_or_a_successful_task() {
     assert!(state.status.events[0].is_abnormal && !state.status.events[1].is_abnormal);
     assert_eq!(state.status.events[0].message, "脚本不存在，已跳过（00:00）");
 }
+
+#[path = "runner_handoff.rs"]
+mod handoff;

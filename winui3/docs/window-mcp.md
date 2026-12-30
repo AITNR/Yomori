@@ -1,5 +1,19 @@
 # 本机 MCP：自适应显存截图、显存帧流与键鼠控制
 
+## 单任务交接与退出验收（代理 3.2.30 起）
+
+仅对已连接的本机副会话，在 `view=run` 得到 `state=running`、`batchId`、`currentRunId` 后使用。全部请求固定同一个随机保密 `X-Yomori-Input-Client`，每个新决定使用不同的随机 `request_id`（均为 32 位小写十六进制 UUID）。下列示例为 `yomori_tasks` 参数，标识替换成真实返回值：
+
+```json
+{"action":"handoff","channel":"example","batch_id":"aabbccddeeff","run_id":"0123456789abcdef0123456789abcdef","request_id":"fedcba9876543210fedcba9876543210"}
+```
+
+- `handoff` 在安全监控点停止本项登记脚本；`review` 仅适用于直接进程监控，预约本次脚本自然退出后、关游戏前验收，不写入任务配置。两者互斥。只允许已确认启动、单一已登记脚本、无并行子任务、无卡死监督作业且没有此前留运行项的场景。不满足时返回 `HANDOFF_NOT_READY` 或 `HANDOFF_UNAVAILABLE`，不降级到全停。
+- `{"requested":true,"confirmed":false,"next":"wait"}` 只是受理（节选）。通过 `wait`/`view=run` 等待 `state=handoff`，核实 `scriptExited`、`gameAlive` 和 `inputReleased`。`inputReleased` 的按需复查仅代表同一代次的代理输入空闲，不证明外部进程退出或业务完成。交接期间只允许申请方使用 `yomori_input` 和**原副会话前台窗口**的新鲜 `window_ref`；不允许桌面输入，其他通道独立运行。
+- `continue` 记录人工处理后继续，`skip` 记录跳过，`restart` 从头重新启动本项并产生新 `runId`。调用参数同上，替换 action 和请求编号。旧尝试在 `previousAttempts`，不会重跑已结束项。当前没有通用检查点恢复，`resume` 不会冒充恢复。重复的同一请求返回原受理结果，不能代替状态查询。
+- 有效期从申请开始计时，最多 120 秒，含等待脚本自然退出的时间。验收仅建议在预期即将退出时预约。不能核实退出、原连接失效或超时，不自动接着派发；需要人工核对。`HANDOFF_UNCONFIRMED` 不得盲目重发。不会给任意调用方开放输入，也不会根据退出码或继续决定判定业务成功。
+- `detail=true` 的增量事件中，`script_log` 仅提供已识别的通道日志类别，`runId` 为空，不按任务名关联。原始文本仍保留在本机。心跳不推进有效进度，真实任务事件注明 `progressSource`、`progressConfidence` 和 `progressAgeMs`。缺少业务证据时显示未知。
+
 ## 按通道查询执行证据（代理 3.2.29 起）
 
 `yomori_tasks {"action":"start","channel":"example","tasks":["<持久任务ID>"]}` 返回的 `batchId` 表示受理批次，预检仍可能失败。旧队列和日历的执行记录均可查；查询不启动任务、不改配置。用 `yomori_status {"view":"run","channel":"example","batch_id":"<批次>","detail":true}` 读取状态和每一项 `runId`；本机组用 `local`。`taskId` 来自执行快照，未配置的等待或收尾项不虚构持久 ID。`kind=finish` 是收尾。按 `run_id` 选择历史项，`currentRunId` 始终指向该执行组最后观察到的项。
