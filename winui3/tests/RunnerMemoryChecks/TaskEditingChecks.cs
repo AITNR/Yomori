@@ -36,6 +36,7 @@ internal static class TaskEditingChecks
         CommitAndRollbackRunOnOwnerThread();
         DeferredEditSurvivesRejectedDispatchAndExit();
         AnnouncedEditPreservesRollbackAndStartupPolicy();
+        NewChannelPortsFollowFileCommit();
         LockedFileAndLegacyConfigRoundTrip();
         UpdateRestoresAfterThrowingSubscriber();
         LastChannelRoundTrip();
@@ -104,6 +105,82 @@ internal static class TaskEditingChecks
         host.OnPreference = _ => writer.ApplyPending(flush: true);
         Assert(writer.TrySavePreferences("exit", "id").Succeeded && host.SavedCount == 1 && notifications == 1 &&
             !state.HasPending, "reentrant exit flushes pending edits once");
+    }
+
+    private static void NewChannelPortsFollowFileCommit()
+    {
+        using var fixture = new RunnerFixture();
+        var path = Path.Combine(fixture.Path, "config.json");
+        var manager = new ConfigManager(path);
+        var config = new AppConfig();
+        var channels = config.Rdp.Channels;
+        var state = new ConfigAutoSaver();
+        var host = new SaveHost { AutoSaver = state, SaveResult = true };
+        host.OnSave = () => ConfigFileCommit.Write(config, config.Tasks, manager, host.LastCorrelation!, null, out _);
+        var writer = new ConfigSaveCoordinator(host);
+        bool Save() => writer.SaveNow(announce: true, syncStartup: false);
+        // LoadExisting would allocate missing ports again and hide an incomplete file.
+        RdpConfig Saved() => System.Text.Json.JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(path))!.Rdp;
+
+        var first = new RdpChannel { Id = "a0000001" };
+        first.Sanitize(1);
+        channels.Add(first);
+        var notifiedPort = -1;
+        host.ConfigSavedHandlers = () => notifiedPort = first.AgentPort;
+        Assert(Save(), "Save a new channel");
+        var port = Saved().Channels.Single().AgentPort;
+        Assert(port == RdpConfig.AgentPortStart + 1 && first.AgentPort == port && notifiedPort == port &&
+            ReferenceEquals(first, config.Rdp.Channels.Single()),
+            $"New channel agent port: live={first.AgentPort}, saved={port}, notified={notifiedPort}");
+
+        first.User = "fixture";
+        var next = new RdpChannel { Id = "b0000002" };
+        var last = new RdpChannel { Id = "c0000003" };
+        channels.AddRange([next, last]);
+        var changes = 0;
+        next.PropertyChanged += (_, change) =>
+        {
+            if (change.PropertyName != nameof(RdpChannel.AgentPort)) return;
+            changes++;
+            state.MarkDirty();
+            throw new InvalidOperationException("port refresh");
+        };
+        var before = File.ReadAllText(path);
+        using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            Assert(!Save() && state.HasPending && changes == 0 && next.AgentPort == 0 && last.AgentPort == 0 &&
+                File.ReadAllText(path) == before, "A failed replacement cannot publish new agent ports");
+        Assert(writer.ApplyPending() && !state.HasPending && changes == 1 && first.AgentPort == port &&
+            next.AgentPort == port + 1 && last.AgentPort == port + 2 &&
+            Saved().Channels.Select(c => c.AgentPort).SequenceEqual(channels.Select(c => c.AgentPort)),
+            "Retry publishes distinct ports even if one property subscriber throws");
+
+        channels.Remove(first);
+        var added = new RdpChannel { Id = "d0000004" };
+        channels.Add(added);
+        Assert(Save() && added.AgentPort == port && next.AgentPort == port + 1 && last.AgentPort == port + 2 &&
+            changes == 1 && Saved().Channels.Select(c => (c.Id, c.AgentPort)).SequenceEqual(
+                channels.Select(c => (c.Id, c.AgentPort))), "Reuse a free port without moving existing endpoints");
+
+        var duplicate = new RdpChannel { Id = "D0000004" };
+        channels.Add(duplicate);
+        Assert(Save() && duplicate.AgentPort == 0 && added.AgentPort == port && duplicate.Id == "D0000004",
+            "A regenerated snapshot ID cannot donate its port to an ambiguous channel");
+
+        channels.Clear();
+        config.Rdp.TargetAgentPort = port;
+        var pending = new RdpChannel { Id = "e0000005" };
+        var stale = new RdpChannel { Id = "f0000006" };
+        var replacement = new RdpChannel { Id = stale.Id };
+        var existing = new RdpChannel { Id = "a0000007", AgentPort = RdpConfig.AgentPortStart };
+        channels.AddRange([pending, stale, existing]);
+        pending.PropertyChanged += (_, change) =>
+        {
+            if (change.PropertyName == nameof(RdpChannel.AgentPort)) channels[1] = replacement;
+        };
+        Assert(Save() && pending.AgentPort == port + 1 && Saved().TargetAgentPort == port &&
+            Saved().Channels.Last().AgentPort == existing.AgentPort && ReferenceEquals(channels[1], replacement) &&
+            stale.AgentPort == 0 && replacement.AgentPort == 0,
+            "Reserve settings and existing ports and skip targets replaced during notification");
     }
 
     private static void LastChannelRoundTrip()
