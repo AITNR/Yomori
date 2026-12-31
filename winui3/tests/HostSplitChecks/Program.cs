@@ -43,6 +43,7 @@ try
     await using var media = new MediaProbe();
     await media.ConnectAsync(ct);
     var host = new ProbeHost(calendar, media);
+    var notices = new NoticeProbe(root, "notifications.json");
     // The first tick and the claim happen before a client process exists.
     var execution = calendar.TickAsync(replay: false, ct);
     try
@@ -51,7 +52,6 @@ try
         await first;
         await TrayProbe.RunAsync(tray =>
         {
-            var notices = new NoticeProbe(root, "notifications.json");
             var initial = notices.Read(0);
             tray.Wait(host.VisitAsync("wrong-version", initial, ct));
             var running = Visit("detach", initial);
@@ -94,7 +94,17 @@ try
         }
     }
     await media.VerifyShutdownAsync(ct);
-    await MediaProbe.CheckEarlyExitAsync(ct);
+    await using (var failingMedia = new MediaProbe())
+    {
+        await failingMedia.ConnectAsync(ct);
+        var failedHost = new ProbeHost(calendar, failingMedia);
+        var original = calendar.ReadRun();
+        var settled = notices.Read(3);
+        await failedHost.VisitAsync("media-exit", settled, ct);
+        await failedHost.VisitAsync("blocked", settled, ct);
+        if (calendar.ReadRun() != original || notices.Read(3) != settled)
+            throw new InvalidOperationException("Failed media release changed settlement");
+    }
     DisplayProbe.CheckReleaseBarriers();
     await CalendarProbe.CheckRepeatedTicksAsync(root, ct);
     if (AppDomain.CurrentDomain.GetAssemblies().Any(a => a.GetName().Name is "Microsoft.WinUI" or "Yomori.App" or "Yomori"))

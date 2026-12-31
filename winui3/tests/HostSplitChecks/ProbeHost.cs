@@ -11,7 +11,7 @@ internal sealed class ProbeHost(CalendarProbe calendar, MediaProbe media)
 
     internal async Task<Snapshot?> VisitAsync(string scenario, NoticeHistory history, CancellationToken ct)
     {
-        _display.AssertDetached();
+        if (!_display.ReleaseFailed) _display.AssertDetached();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(20));
         var token = timeout.Token;
@@ -45,6 +45,11 @@ internal sealed class ProbeHost(CalendarProbe calendar, MediaProbe media)
             {
                 await ProbeWire.WriteAsync(pipe, new Hello(ProbeWire.Version, "incompatible"), token);
             }
+            else if (_display.ReleaseFailed)
+            {
+                _display.AssertFailedRelease();
+                await ProbeWire.WriteAsync(pipe, new Hello(ProbeWire.Version, "release-pending"), token);
+            }
             else
             {
                 if (hello.Action != "attach") throw new InvalidDataException("Unsupported request");
@@ -56,7 +61,7 @@ internal sealed class ProbeHost(CalendarProbe calendar, MediaProbe media)
                 {
                     sent = calendar.Read(_epoch, mount.Token, mount.Frame, history);
                     await ProbeWire.WriteAsync(pipe, sent, token);
-                    var frame = await media.PublishAsync(sent.Mount, token);
+                    var frame = await media.PublishAsync(sent.SimulatedFrame, token);
                     var pixel = frame.Frame switch
                     {
                         1 => "FFFF0000", 2 => "FF00FF00", 3 => "FFFFFF00", 4 => "FF0000FF",
@@ -92,26 +97,38 @@ internal sealed class ProbeHost(CalendarProbe calendar, MediaProbe media)
                         if (observed)
                         {
                             if (!detached) await client.WaitForExitAsync(token);
-                            await media.ReleaseSimulatedInputAsync(token);
-                            if (!_display.ConfirmInputRelease(mount.Token))
-                                throw new InvalidOperationException("Wrong input release owner");
-                            await media.RetireAsync(!detached, token);
-                            released = true;
+                            bool lost = false;
+                            try { await media.ReleaseSimulatedInputAsync(scenario == "media-exit", token); }
+                            catch (EndOfStreamException) when (scenario == "media-exit")
+                            {
+                                await media.CheckEarlyExitAsync(token);
+                                lost = true;
+                            }
+                            if (!lost)
+                            {
+                                if (!_display.ConfirmInputRelease(mount.Token))
+                                    throw new InvalidOperationException("Wrong input release owner");
+                                await media.RetireAsync(!detached, token);
+                                released = true;
+                            }
                         }
                     }
                     finally { _display.CompleteRelease(mount.Token, released); }
                 }
-                if (detached != (scenario == "detach")) throw new InvalidOperationException("Wrong exit path");
-                if (detached) await ProbeWire.WriteAsync(pipe, new Hello(ProbeWire.Version, "released"), token);
+                if (detached != (scenario is "detach" or "media-exit")) throw new InvalidOperationException("Wrong exit path");
+                if (detached) await ProbeWire.WriteAsync(pipe,
+                    new Hello(ProbeWire.Version, _display.ReleaseFailed ? "release-failed" : "released"), token);
             }
             await client.WaitForExitAsync(token);
-            _display.AssertDetached();
+            if (scenario is "media-exit" or "blocked") _display.AssertFailedRelease();
+            else _display.AssertDetached();
             string received = (await output).Trim();
             if (client.ExitCode != (scenario == "drop" ? 17 : 0) ||
-                (scenario == "wrong-version") != (sent is null) ||
+                (scenario is "wrong-version" or "blocked") != (sent is null) ||
                 (expected is null ? received.Length != 0 : JsonSerializer.Deserialize<Observation>(received) != expected))
                 throw new InvalidOperationException($"Invalid {scenario} response, exit={client.ExitCode}");
             Console.WriteLine($"{scenario} client={client.Id} {received}");
+            if (scenario == "blocked") Console.WriteLine("PASS reattach denied after media exit, input pending, GPU ReleaseFailed");
             return sent;
         }
         finally

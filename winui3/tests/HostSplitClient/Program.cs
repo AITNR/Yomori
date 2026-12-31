@@ -5,7 +5,7 @@ using System.Security.Principal;
 using System.Text.Json;
 
 if (args.Length != 3 || !int.TryParse(args[1], out int hostPid) ||
-    args[2] is not ("detach" or "drop" or "wrong-version")) return 2;
+    args[2] is not ("detach" or "drop" or "wrong-version" or "media-exit" or "blocked")) return 2;
 
 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
 var ct = timeout.Token;
@@ -19,6 +19,7 @@ await ProbeWire.WriteAsync(pipe, new Hello(incompatible ? 0 : ProbeWire.Version,
 var reply = await ProbeWire.ReadAsync<Hello>(pipe, ct);
 if (reply.Version != ProbeWire.Version) return 3;
 if (incompatible) return reply.Action == "incompatible" ? 0 : 4;
+if (args[2] == "blocked") return reply.Action == "release-pending" ? 0 : 11;
 if (reply.Action != "ready") return 5;
 var snapshot = await ProbeWire.ReadAsync<Snapshot>(pipe, ct);
 if (snapshot.HostPid != hostPid || snapshot.Epoch == Guid.Empty || snapshot.Mount <= 0 ||
@@ -29,7 +30,7 @@ if (history is null || string.IsNullOrEmpty(history.PreviousId) ||
         ? history is not { Unread: 3, TaskId: not null, ChannelId: not null, BatchId: not null }
         : history is not { Unread: 0, TaskId: null, ChannelId: null, BatchId: null })) return 8;
 var frame = await ProbeWire.ReadAsync<FrameOffer>(pipe, ct);
-if (frame.Producer <= 0 || frame.Producer == hostPid || frame.Resource == Guid.Empty || frame.Frame != snapshot.Mount)
+if (frame.Producer <= 0 || frame.Producer == hostPid || frame.Resource == Guid.Empty || frame.Frame != snapshot.SimulatedFrame)
     return 9;
 FrameOffer.Check(inspect_frame(frame.Name(), frame.Software ? 1 : 0, frame.Luid, frame.Frame,
     args[2] == "drop" ? 1 : 0, out uint pixel), "sample");
@@ -44,7 +45,8 @@ if (args[2] == "drop")
     Environment.Exit(17);
 }
 await ProbeWire.WriteAsync(pipe, new Hello(ProbeWire.Version, "detach"), ct);
-return await ProbeWire.ReadAsync<Hello>(pipe, ct) == new Hello(ProbeWire.Version, "released") ? 0 : 7;
+var expected = args[2] == "media-exit" ? "release-failed" : "released";
+return await ProbeWire.ReadAsync<Hello>(pipe, ct) == new Hello(ProbeWire.Version, expected) ? 0 : 7;
 
 [DllImport("HostSplitTexture.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
 [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory | DllImportSearchPath.System32)]

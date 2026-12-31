@@ -40,13 +40,14 @@ internal sealed class MediaProbe : IAsyncDisposable
         await ExpectAsync("media-ready", ct);
     }
 
-    internal async Task<FrameOffer> PublishAsync(long mount, CancellationToken ct)
+    internal async Task<FrameOffer> PublishAsync(long sequence, CancellationToken ct)
     {
-        if (_current != null || mount != ++_sequence) throw new InvalidDataException("Wrong viewer generation");
+        if (_current != null || sequence != _sequence + 1) throw new InvalidDataException("Wrong frame sequence");
         await ProbeWire.WriteAsync(_pipe, new Hello(ProbeWire.Version, "publish"), ct);
         var offer = await ProbeWire.ReadAsync<FrameOffer>(_pipe, ct);
-        if (offer.Producer != _child.Id || offer.Frame != mount || offer.Resource == Guid.Empty || !_issued.Add(offer.Resource))
+        if (offer.Producer != _child.Id || offer.Frame != sequence || offer.Resource == Guid.Empty || !_issued.Add(offer.Resource))
             throw new InvalidDataException("Stale or foreign media grant");
+        _sequence++;
         return _current = offer;
     }
 
@@ -58,7 +59,8 @@ internal sealed class MediaProbe : IAsyncDisposable
         _current = null;
     }
 
-    internal Task ReleaseSimulatedInputAsync(CancellationToken ct) => ExchangeAsync("release", "input-released", ct);
+    internal Task ReleaseSimulatedInputAsync(bool injectExit, CancellationToken ct) =>
+        ExchangeAsync(injectExit ? "exit-before-release" : "release", "input-released", ct);
 
     private async Task ExchangeAsync(string action, string reply, CancellationToken ct)
     {
@@ -70,21 +72,11 @@ internal sealed class MediaProbe : IAsyncDisposable
             throw new InvalidDataException("Wrong resource or media response");
     }
 
-    internal static async Task CheckEarlyExitAsync(CancellationToken ct)
+    internal async Task CheckEarlyExitAsync(CancellationToken ct)
     {
-        await using var child = new MediaProbe();
-        await child.ConnectAsync(ct);
-        await child.PublishAsync(1, ct);
-        await child.HoldSimulatedInputAsync(ct);
-        try
-        {
-            await child.ExchangeAsync("exit-before-release", "input-released", ct);
-            throw new InvalidOperationException("Credited release after the media child exited");
-        }
-        catch (EndOfStreamException) { }
-        await child._child.WaitForExitAsync(ct);
-        if (child._child.ExitCode != 0) throw new InvalidOperationException("Unexpected child failure");
-        Console.WriteLine($"PASS media pid={child._child.Id} exited before release, no receipt credited");
+        await _child.WaitForExitAsync(ct);
+        if (_child.ExitCode != 0 || _current is null) throw new InvalidOperationException("Unexpected child failure");
+        Console.WriteLine($"PASS media pid={_child.Id} exited before release, no receipt credited");
     }
 
     private async Task ExpectAsync(string action, CancellationToken ct)

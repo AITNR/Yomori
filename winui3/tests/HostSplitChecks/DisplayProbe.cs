@@ -14,6 +14,15 @@ internal sealed class DisplayProbe
 
     internal DisplayProbe() => _lease = new(_coordinator);
 
+    internal bool ReleaseFailed => _coordinator.Snapshot.GpuResourceState == SurfaceGpuResourceState.ReleaseFailed;
+
+    internal void AssertFailedRelease()
+    {
+        if (!ReleaseFailed || _previous.IsEmpty || _pendingInputRelease != _previous ||
+            !_lease.Current.IsEmpty || !_input.IsEmpty || CanInput(_previous) || _coordinator.IsCurrent(_previous))
+            throw new InvalidOperationException("Lost failed release evidence or retained input authority");
+    }
+
     internal (SurfaceMountToken Token, long Frame) Attach(int pid)
     {
         AssertDetached();

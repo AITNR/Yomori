@@ -114,7 +114,7 @@ class HostSplitChecks(unittest.TestCase):
     def test_missing_receipts_and_repeated_calendar_claims_run_in_the_fixture(self):
         host = TESTS / "HostSplitChecks"
         main = read_csharp(host / "Program.cs", keep_literals=False)
-        for check in ("MediaProbe.CheckEarlyExitAsync(ct)", "DisplayProbe.CheckReleaseBarriers()",
+        for check in ("DisplayProbe.CheckReleaseBarriers()",
                       "CalendarProbe.CheckRepeatedTicksAsync(root, ct)"):
             self.assertIn(check, main)
         child = read_csharp(host / "MediaProbe.cs", keep_literals=False)
@@ -128,6 +128,18 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn("i < 100", calendar)
         self.assertIn("await probe.TickAsync(replay: true, ct)", calendar)
         self.assertIn("history.Read(3) != first", calendar)
+
+    def test_media_exit_blocks_a_new_process_before_any_offer(self):
+        host = TESTS / "HostSplitChecks"
+        main = read_csharp(host / "Program.cs", keep_literals=True)
+        self.assertLess(main.index('failedHost.VisitAsync("media-exit"'), main.index('failedHost.VisitAsync("blocked"'))
+        visit = read_csharp(host / "ProbeHost.cs", keep_literals=True)
+        self.assertLess(visit.index('"release-pending"'), visit.index('_display.Attach'))
+        self.assertIn('catch (EndOfStreamException) when (scenario == "media-exit")', visit)
+        self.assertIn('await media.CheckEarlyExitAsync(token)', visit)
+        self.assertIn('if (!lost)', visit)
+        self.assertIn('_display.AssertFailedRelease()', visit)
+        self.assertIn('await _child.WaitForExitAsync(ct)', read_csharp(host / "MediaProbe.cs", keep_literals=False))
 
     def test_wgc_uses_only_the_owned_fixture_and_checks_new_pixels(self):
         native = (TESTS / "host_split_wgc.cpp").read_text(encoding="utf-8-sig")
