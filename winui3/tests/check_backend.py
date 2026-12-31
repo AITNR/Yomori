@@ -1087,7 +1087,8 @@ try:
             selected = dict(Target=mixed, Scope=snap()["TodayKey"], Channel="test", Version=snap()["Profile"]["Version"])
             write("start", revision, **dict(selected, Version="old"), error="revision")
             write("start", revision, **dict(selected, Scope="2000-01-01"), error="rejected")
-            for outcome in ("completed", "stopped", "uncertain"):
+            previous = packet["id"]
+            for outcome in ("failed", "completed", "stopped", "uncertain"):
                 op = uuid.uuid4().hex
                 criteria = selected if outcome == "completed" else dict(Target=remote)
                 remote_run = write("start", revision, **criteria, op=op)["Run"]
@@ -1097,8 +1098,13 @@ try:
                 assert remote_run["Channel"] == "test" and remote_run["Generation"]
                 if outcome == "uncertain":
                     peer.shutdown(socket.SHUT_RDWR)
+                elif outcome == "failed":
+                    send("ack", ident, ok=False)
+                    send("ack", previous, ok=True)
+                    status(previous, "done", "completed")
                 else:
                     send("ack", ident, ok=True)
+                    send("ack", previous, ok=False)
                     status("other", "done", "completed")
                     assert write("start", revision, **criteria, op=op)["Run"] == remote_run
                     if outcome == "stopped":
@@ -1119,7 +1125,12 @@ try:
                         status(ident, "stopped", "cancelled")
                     else:
                         status(ident, "done", "completed")
-                until(lambda: call("history")["History"][0], lambda r: r["State"] == outcome)
+                    status(previous, "error", "failed")
+                until(lambda: call("history")["History"][0], lambda r: r["Batch"] == remote_run["Batch"] and r["State"] == outcome)
+                assert sum(row["Batch"] == remote_run["Batch"] for row in call("history")["History"]) == 1
+                previous = ident
+                if outcome == "failed":
+                    print("PASS rejected command survives stale ACK and terminal, one history row", flush=True)
                 if outcome == "completed":
                     assert [c["Channel"] for c in remote_run["Channels"]] == ["test"] and not receipt.exists()
                     print("PASS daily channel-only dispatch, stale date and profile rejected, no local start", flush=True)

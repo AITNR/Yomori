@@ -330,6 +330,11 @@ public sealed partial class AgentSessionServer : IDisposable
                         case StatusFrame status:
                             status.SourceGeneration = session.Generation;
                             session.LastStatus = status;
+                            if (session.ConditionalId != null && session.ConditionalId == status.Id &&
+                                string.IsNullOrEmpty(session.ConditionalStatus?.TerminalOutcome) &&
+                                string.Equals(status.AgentUser, _slug, StringComparison.OrdinalIgnoreCase) &&
+                                string.Equals(status.Machine, Environment.MachineName, StringComparison.OrdinalIgnoreCase))
+                                session.ConditionalStatus = status;
                             if (!string.IsNullOrEmpty(status.TerminalOutcome) &&
                                 session.RawArchive is { } statusArchive && statusArchive.Command == status.Id &&
                                 statusArchive.Generation == session.Generation)
@@ -369,6 +374,8 @@ public sealed partial class AgentSessionServer : IDisposable
                             break;
                         case AckFrame ack:
                             session.LastAck = ack;
+                            if (session.ConditionalId != null && session.ConditionalId == ack.Id)
+                                session.ConditionalAck ??= ack;
                             if (!ack.Ok && session.RawArchive is { } rejectedArchive &&
                                 rejectedArchive.Command == ack.Id && rejectedArchive.Generation == session.Generation)
                                 rejectedArchive.Close("command_rejected");
@@ -525,6 +532,21 @@ public sealed partial class AgentSessionServer : IDisposable
                 if (session.RawArchive is { } selected && selected.Command == command.Id &&
                     selected.Generation == session.Generation)
                     commandArchive = selected;
+            }
+        }
+        if (expectedGeneration != null)
+        {
+            lock (_gate)
+            {
+                if (!ReferenceEquals(_session, session) || !session.IsFresh || session.IsRetired)
+                {
+                    error = "目标代理连接已改变。";
+                    return false;
+                }
+                // Register before the write. A fast reply may arrive before Send returns.
+                session.ConditionalId = command.Id;
+                session.ConditionalAck = null;
+                session.ConditionalStatus = null;
             }
         }
         try { session.Send(command); }
@@ -796,6 +818,16 @@ public sealed partial class AgentSessionServer : IDisposable
         if (session is not { IsFresh: true, ConditionalQueueTerminal: true } || session.Generation != generation)
             return null;
         return session.LastAck is { } ack && ack.Id == id ? ack : null;
+    }
+
+    internal (AckFrame? Ack, StatusFrame? Status) ReadConditionalResult(string generation, string id)
+    {
+        lock (_gate)
+        {
+            if (_session is not { IsFresh: true, ConditionalQueueTerminal: true } session ||
+                session.Generation != generation || session.ConditionalId != id) return default;
+            return (session.ConditionalAck, session.ConditionalStatus);
+        }
     }
 
     internal string? CurrentGeneration => _session is { IsFresh: true } session ? session.Generation : null;
@@ -1440,6 +1472,10 @@ public sealed partial class AgentSessionServer : IDisposable
         public string Generation { get; } = Guid.NewGuid().ToString("N");
         public int WindowsSession { get; }
         public SemaphoreSlim WindowCaptureGate { get; } = new(1, 1);
+        // Access under _gate. Keep at most one workspace command per connection.
+        public string? ConditionalId;
+        public AckFrame? ConditionalAck;
+        public StatusFrame? ConditionalStatus;
         public bool ConditionalQueueTerminal { get; }
         public bool RawLogV1 { get; }
         public RawLogArchivePump? RawArchive { get; set; }

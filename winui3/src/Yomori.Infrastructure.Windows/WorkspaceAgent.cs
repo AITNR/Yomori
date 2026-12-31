@@ -194,6 +194,7 @@ public sealed class WorkspaceAgent : IDisposable
     private async Task<Completion> DispatchAsync(CommandFrame command, string generation, Work work, CancellationToken stop, ExecutionLog log, Func<bool> scriptOnly)
     {
         var id = command.Id;
+        if (Readiness(generation) != "ready") return new("failed", null, "派发前代理状态已改变，未发送命令。");
         if (!_server.SendCommand(command, out _, generation)) return Unknown("代理写入未确认。");
         var sent = Stopwatch.GetTimestamp();
         long? stopped = null;
@@ -202,9 +203,8 @@ public sealed class WorkspaceAgent : IDisposable
         while (true)
         {
             if (!_server.IsCurrentGeneration(generation)) return Unknown("派发后代理连接已改变。");
-            var ack = _server.ReadConditionalAck(generation, id);
+            var (ack, status) = _server.ReadConditionalResult(generation, id);
             if (ack is { Ok: false }) return new("failed", null, "代理拒绝命令。");
-            var status = _server.LastStatus;
             if (status?.SourceGeneration == generation && status.Id == id && _server.IsCurrentGeneration(generation) &&
                 string.Equals(status.AgentUser, _target.Account, StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(status.Machine, Environment.MachineName, StringComparison.OrdinalIgnoreCase))
