@@ -9,6 +9,8 @@ public sealed class WorkspaceAgent : IDisposable
 {
     internal sealed record Target(string Channel, string Account, int Session, int Port);
     private readonly Target _target;
+    private readonly string _alternateManifest;
+    private bool ConflictingTarget => File.Exists(_alternateManifest) || Directory.Exists(_alternateManifest);
     private readonly AgentSessionServer _server;
     private readonly FileStream _key;
     private readonly CancellationTokenSource _closed = new();
@@ -26,6 +28,7 @@ public sealed class WorkspaceAgent : IDisposable
     {
         _workspace = workspace;
         _target = target;
+        _alternateManifest = Path.Combine(workspace.Root, multiple ? "agent-target.json" : "agent-targets.json");
         if (string.IsNullOrWhiteSpace(Channel) || Channel.Length > 64 || Channel.Equals("local", StringComparison.OrdinalIgnoreCase) ||
             Channel.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_')) || _target.Session <= 0 ||
             _target.Port is < 1024 or > 65535 || string.IsNullOrWhiteSpace(_target.Account))
@@ -84,7 +87,7 @@ public sealed class WorkspaceAgent : IDisposable
     private bool GpuCurrent(string generation)
     {
         var status = _server.LastStatus;
-        return _server.Implementation == "rust" && _server.Integrity == "high" &&
+        return !ConflictingTarget && _server.Implementation == "rust" && _server.Integrity == "high" &&
             DirectGpuDesktopWait.SupportsNativeFlags(_server.AgentVersion) &&
             _server.CurrentWindowsSession(generation) == _target.Session &&
             (status == null ? _server.IsUnusedSession(generation) :
@@ -96,6 +99,7 @@ public sealed class WorkspaceAgent : IDisposable
     internal string Readiness() => Readiness(_server.CurrentGeneration);
     private string Readiness(string? generation)
     {
+        if (ConflictingTarget) return "manifest";
         if (generation == null || !_server.IsOnline) return "offline";
         if (_server.Implementation != "rust" || !_server.SupportsConditionalTerminal) return "incompatible";
         if (_server.Integrity != "high") return "privilege";
@@ -111,6 +115,7 @@ public sealed class WorkspaceAgent : IDisposable
     public string Check(string channel)
     {
         var generation = _server.CurrentGeneration;
+        if (ConflictingTarget) throw new InvalidOperationException("存在两套代理通道配置，请退出后台并仅保留一套。");
         if (Channel != channel || generation == null || Readiness(generation) != "ready")
             throw new InvalidOperationException("目标代理离线、忙碌或会话和能力不匹配，请核对独立通道。");
         return generation;

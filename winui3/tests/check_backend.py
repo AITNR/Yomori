@@ -1217,6 +1217,21 @@ try:
             # A fresh Rust agent does not send a synthetic idle frame.
             until(lambda: call("snapshot")["Snapshot"]["AgentOnline"], bool)
             assert snap()["Agents"][0]["Readiness"] == "ready"
+            target_manifest = imported / "agent-target.json"
+            with target_manifest.open("rb") as source:
+                assert json.load(source)["Session"] == 42
+            try:
+                with target_manifest.open("r+b"):
+                    raise AssertionError("active target not pinned")
+            except PermissionError:
+                pass
+            alternate = imported / "agent-targets.json"
+            alternate.write_text("[]")
+            assert snap()["Agents"][0]["Readiness"] == "manifest"
+            write("start", revision, Target=remote, error="rejected")
+            alternate.unlink()
+            assert snap()["Agents"][0]["Readiness"] == "ready"
+            print("PASS pinned listener target and second manifest blocks admission", flush=True)
             # The local worker holds until stopped. The remote peer remains in flight.
             mixed_op = uuid.uuid4().hex
             before_dispatch = time.monotonic()
@@ -1364,6 +1379,9 @@ try:
         targets.write_text(json.dumps([target, other]))
         boot(False)
         assert [a["Channel"] for a in snap()["Agents"]] == ["test", "other"]
+        target_path.write_text(json.dumps(target))
+        assert [a["Readiness"] for a in snap()["Agents"]] == ["manifest", "manifest"]
+        target_path.unlink()
         call("shots", Target=parallel["Batch"], error="denied")
         close()
         targets.unlink()

@@ -84,6 +84,7 @@ public sealed partial class ChannelsPage
         static TextBlock Note(string text) => new() { Text = text, TextWrapping = TextWrapping.Wrap };
         static string Readiness(AgentInfo? agent) => agent?.Readiness switch
         {
+            "manifest" => "存在两套代理配置，请退出后台并只保留 agent-target.json 或 agent-targets.json。",
             "offline" => "未连接。请检查目标会话和代理是否运行。",
             "ready" => "代理可接收任务。派发时将重新检查通道和脚本。",
             "busy" => "正在处理任务，请等待当前任务结束。",
