@@ -19,7 +19,9 @@ internal sealed partial class WorkspaceWindow : Window
     private readonly TextBlock _message = Text(14);
     private readonly TextBlock _history = Text(14);
     private readonly TextBlock _notices = Text(14);
-    private readonly StackPanel _online = new() { Spacing = 12, IsEnabled = false };
+    private readonly StackPanel _online = new() { Spacing = 12 };
+    private readonly ContentControl _commands = new() { IsEnabled = false, HorizontalContentAlignment = HorizontalAlignment.Stretch };
+    private readonly ContentControl _startup = new() { HorizontalContentAlignment = HorizontalAlignment.Stretch };
     private readonly StackPanel _launch = new() { Spacing = 8 };
     private readonly ComboBox _scripts = new() { Header = "工作区脚本", Width = 260 };
     private readonly ComboBox _tasks = new() { Header = "任务库", Width = 260 };
@@ -52,17 +54,21 @@ internal sealed partial class WorkspaceWindow : Window
         body.Children.Add(_message);
         body.Children.Add(Row(ButtonFor("重新接入", RefreshAsync), ButtonFor("查询上次操作", QueryAsync),
             ButtonFor("仅退出界面", CloseAsync)));
-        body.Children.Add(_launch);
+        _startup.Content = _launch;
+        body.Children.Add(_startup);
         _launch.Children.Add(_allow);
         _launch.Children.Add(Text(13, "仅授权后端启动时 scripts 中已有的程序。请先确认整个目录可信，添加或更新程序后需重新启动后端并授权。"));
         _launch.Children.Add(ButtonFor("启动独立后端", LaunchAsync));
-        body.Children.Add(_online);
+        _commands.Content = _online;
+        body.Children.Add(_commands);
         _online.Children.Add(Text(20, "任务与日历"));
         _online.Children.Add(Row(_name, _scripts));
         _online.Children.Add(Row(ButtonFor("添加任务", () => SaveTaskAsync(false)), ButtonFor("保存所选任务", () => SaveTaskAsync(true)),
             ButtonFor("放弃草稿", DiscardAsync)));
         _online.Children.Add(Row(_tasks, _time, ButtonFor("添加时段", AddSlotAsync)));
         _online.Children.Add(Row(_slots, ButtonFor("启动所选时段", StartAsync), ButtonFor("停止当前批次", StopAsync)));
+        _online.Children.Add(Row(ButtonFor("撤销上次编排", UndoAsync), ButtonFor("删除所选任务", () => DeleteAsync(true)),
+            ButtonFor("删除每日时段", () => DeleteAsync(false)), ButtonFor("导入 V2 副本", ImportAsync)));
         _online.Children.Add(_automatic);
         _online.Children.Add(Text(13, "启用后，后端按本机时间检查今天的安排。错过的时段不会自动补跑。"));
         _online.Children.Add(_notifications);
@@ -84,7 +90,7 @@ internal sealed partial class WorkspaceWindow : Window
         {
             if (!_rendering) await GuardAsync(() => SendAsync(new("settings", Guid.NewGuid(), View.Settings.Revision, Enabled: _notifications.IsOn)));
         };
-        _timer.Tick += async (_, _) => { if (_connected && !_busy) await GuardAsync(PollAsync); };
+        _timer.Tick += async (_, _) => { if (_connected && !_busy) await GuardAsync(PollAsync, polling: true); };
         AppWindow.Closing += async (_, e) =>
         {
             if (_allowClose || (!_dirty && !_busy && !_unconfirmed.HasValue)) return;
@@ -119,11 +125,11 @@ internal sealed partial class WorkspaceWindow : Window
         button.Click += async (_, _) => await GuardAsync(action);
         return button;
     }
-    private async Task GuardAsync(Func<Task> action)
+    private async Task GuardAsync(Func<Task> action, bool polling = false)
     {
         if (_busy || _closed.IsCancellationRequested) return;
         _busy = true;
-        _online.IsEnabled = _launch.IsEnabled = false;
+        if (!polling) _commands.IsEnabled = _startup.IsEnabled = false;
         try { await action(); }
         catch (Exception ex) when (!_closed.IsCancellationRequested)
         {
@@ -145,8 +151,8 @@ internal sealed partial class WorkspaceWindow : Window
             _busy = false;
             if (!_closed.IsCancellationRequested)
             {
-                _launch.IsEnabled = true;
-                _online.IsEnabled = _connected && !_unconfirmed.HasValue;
+                _startup.IsEnabled = true;
+                _commands.IsEnabled = _connected && !_unconfirmed.HasValue;
                 _rendering = true;
                 _automatic.IsOn = _view?.Automatic ?? false;
                 _notifications.IsOn = _view?.Settings.Notifications ?? false;
@@ -183,6 +189,7 @@ internal sealed partial class WorkspaceWindow : Window
             _connected = true;
             _launch.Visibility = Visibility.Collapsed;
             _state.Text = $"日历修订 {view.Revision}  ·  " + (view.Active is { } run ? $"正在执行 {run.Batch}" : "空闲") +
+                (view.TrayInstalled == false ? "  ·  托盘不可用，请保留工作区标识以便重连。" : "") +
                 (view.CanRunLocal ? "  ·  已授权本机执行" : "") + (view.Maintenance ? "  ·  维护中" : "") + (view.Warning == null ? "" : "  ·  " + view.Warning) +
                 (response.More ? "  ·  仅显示前 50 项" : "");
             _scripts.ItemsSource = scripts;
@@ -257,6 +264,7 @@ internal sealed partial class WorkspaceWindow : Window
         if (!File.Exists(file)) throw new InvalidOperationException("缺少配套后端，请使用完整试用包。");
         var start = new ProcessStartInfo(file) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = _server,
             ArgumentList = { "--workspace", _id.ToString("N") } };
+        start.ArgumentList.Add("--tray");
         if (_allow.IsOn) start.ArgumentList.Add("--allow-local");
         using var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动后端。");
         await RefreshAsync();
@@ -280,6 +288,37 @@ internal sealed partial class WorkspaceWindow : Window
         if (_taskRevision == revision) _taskRevision = reply.Revision;
         ClearDrafts(task: false, slot: true);
         _slots.SelectedIndex = Array.FindIndex(View.Today, s => s.Id == reply.ObjectId);
+    }
+    private void RequireClean()
+    {
+        if (_dirty) throw new InvalidOperationException("请先保存或放弃草稿。");
+    }
+    private Task UndoAsync()
+    {
+        RequireClean();
+        var op = View.LastEdit ?? throw new InvalidOperationException("暂无可撤销的编排。");
+        return SendAsync(new("undo", Guid.NewGuid(), View.Revision, op.ToString("N")));
+    }
+    private async Task DeleteAsync(bool task)
+    {
+        RequireClean();
+        var target = task ? SelectedTask?.Id : View.Today.ElementAtOrDefault(_slots.SelectedIndex)?.Id;
+        if (target == null) throw new InvalidOperationException("请先选择要删除的对象。");
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = task ? "删除所选任务？" : "删除所选每日时段？",
+            Content = (task ? _tasks : _slots).SelectedItem?.ToString(), PrimaryButtonText = "删除", CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close };
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+            await SendAsync(new(task ? "delete-task" : "delete-slot", Guid.NewGuid(), View.Revision, target));
+    }
+    private async Task ImportAsync()
+    {
+        RequireClean();
+        var preview = (await ReadAsync(new("preview-import"), View.Position.Epoch)).Preview!;
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "导入到空工作区？",
+            Content = $"将导入 {preview.Tasks} 个任务和 {preview.Slots} 个时段。请核对副本中的程序。不会导入认领记录或自动开启调度。\nSHA-256 {preview.Digest}",
+            PrimaryButtonText = "确认导入", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+            await SendAsync(new("import-calendar", Guid.NewGuid(), View.Revision, preview.Digest));
     }
     private Task StartAsync()
     {

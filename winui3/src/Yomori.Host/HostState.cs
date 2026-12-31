@@ -29,6 +29,18 @@ internal sealed class HostState
     private string? _warning;
     internal Guid Epoch { get; } = Guid.NewGuid();
     internal bool ShuttingDown { get; private set; }
+    internal bool? TrayInstalled { get; set; }
+    internal bool TryExitWhenIdle()
+    {
+        if (!_gate.Wait(0)) return false;
+        try
+        {
+            if (_owner.ActiveBatch != null || _active.HasValue || ShuttingDown) return false;
+            _maintenance = ShuttingDown = true;
+            return true;
+        }
+        finally { _gate.Release(); }
+    }
     private Cursor Position => new(Epoch, _sequence);
     private bool Unresolved(Entry entry) => entry.State is "pending" or "uncertain" ||
         (entry.State == "running" && _active != entry.Intent.Operation);
@@ -131,6 +143,14 @@ internal sealed class HostState
                     return new(id, Position, History: page.Take(Protocol.PageSize).ToArray(), More: page.Length > Protocol.PageSize);
                 case "notices":
                     return new(id, Position, Notices: _inbox.Center.Items.Select(n => new Notice(n.Id, n.Title, n.Body, n.IsRead)).ToArray());
+                case "preview-import":
+                    try
+                    {
+                        var preview = _calendar.PreviewImport();
+                        return new(id, Position, Preview: new(preview.Digest, preview.Tasks, preview.Slots));
+                    }
+                    catch (InvalidOperationException ex)
+                    { return Failure(id, "invalid-import", "preview", ex.Message, "请核对工作区内的 import.v2.json。"); }
                 case "scripts":
                     Workspace.CheckPath(_workspace.Scripts);
                     var files = Directory.EnumerateFiles(_workspace.Scripts, "*.exe").Where(p => !File.GetAttributes(p).HasFlag(FileAttributes.ReparsePoint))
@@ -150,6 +170,7 @@ internal sealed class HostState
                         return Failure(id, "stale", "stop", "该批次未运行。", "请刷新后核对批次。");
                     Changed("stop-requested", c.Target);
                     return new(id, Position, ObjectId: c.Target);
+                case "undo": case "delete-task": case "delete-slot": case "import-calendar":
                 case "save-task": case "save-slot": case "automatic": case "settings": case "read-notice": case "start":
                     return Write(id, c, false);
                 default: return Failure(id, "unsupported", "request", "不支持此操作。", "请检查后端能力。");
@@ -168,7 +189,7 @@ internal sealed class HostState
             slots.Skip(offset).Take(Protocol.PageSize).Select(s => new SlotInfo(s.Id, s.Time,
                 s.Queues.SelectMany(q => q.Entries).Select(e => e.TaskId).ToArray(), s.Queues.Select(q => q.ChannelId).ToArray())).ToArray(),
             _active is Guid active ? _entries[active].Run : null, Runs.FirstOrDefault(), _inbox.Center.UnreadCount,
-            _maintenance, _warning ?? (_allowLocal ? null : "未授权运行本机程序。"), FirstUnresolved, _allowLocal);
+            _maintenance, _warning ?? (_allowLocal ? null : "未授权运行本机程序。"), FirstUnresolved, _allowLocal, TrayInstalled, _calendar.LastEdit(doc.Revision));
         return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);
     }
     private Reply Busy(Guid id) => Failure(id, "busy", "admission", "当前有任务或处于维护状态。", "请先核对当前批次及维护状态。");
@@ -194,9 +215,10 @@ internal sealed class HostState
             string? key = c.Target;
             switch (c.Method)
             {
-                case "save-task": key = _calendar.SaveTask(revision, c.Target, c.Name, c.Executable); break;
-                case "save-slot": key = _calendar.SaveSlot(revision, c.Target, c.Name, c.Time, c.Enabled); break;
-                case "automatic": _calendar.SetAutomatic(revision, c.Enabled ?? throw new InvalidOperationException("缺少开关值。")); break;
+                case "save-task": case "save-slot": case "automatic": case "undo":
+                case "delete-task": case "delete-slot": case "import-calendar":
+                    key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled);
+                    break;
                 case "settings":
                     var settings = new Settings(checked(revision + 1), c.Enabled ?? throw new InvalidOperationException("缺少开关值。"));
                     Workspace.Save(_settingsPath, settings);

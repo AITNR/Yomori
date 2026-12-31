@@ -4,19 +4,26 @@ using Yomori.Contracts;
 using Yomori.Host;
 using Yomori.Transport;
 
-if (args.Length is not (2 or 3) || args[0] != "--workspace" || !Guid.TryParse(args[1], out var workspaceId) ||
-    workspaceId == Guid.Empty || (args.Length == 3 && args[2] != "--allow-local"))
+if (args.Length is < 2 or > 4 || args[0] != "--workspace" || !Guid.TryParse(args[1], out var workspaceId) ||
+    workspaceId == Guid.Empty || args.Skip(2).Any(a => a is not ("--allow-local" or "--tray")) || args.Skip(2).Distinct().Count() != args.Length - 2)
 {
-    Console.Error.WriteLine("Yomori.Host --workspace <GUID> [--allow-local]");
+    Console.Error.WriteLine("Yomori.Host --workspace <GUID> [--allow-local] [--tray]");
     return 2;
 }
 try
 {
     using var installation = new FileStream(Environment.ProcessPath!, FileMode.Open, FileAccess.Read, FileShare.Read);
     using var workspace = new Workspace(workspaceId);
-    var state = new HostState(workspace, args.Length == 3, TimeProvider.System);
+    var state = new HostState(workspace, args.Contains("--allow-local"), TimeProvider.System);
     var name = LocalPipe.Name(workspaceId, AppContext.BaseDirectory);
     using var closing = new CancellationTokenSource();
+    using var tray = args.Contains("--tray") ? new WorkspaceTray(workspaceId, () =>
+    {
+        if (!state.TryExitWhenIdle()) return false;
+        closing.Cancel();
+        return true;
+    }) : null;
+    if (tray != null) state.TrayInstalled = await tray.Ready;
     await state.TickAsync(closing.Token);
     Console.WriteLine($"ready pid={Environment.ProcessId} workspace={workspaceId:N} epoch={state.Epoch:N}");
     var clock = TickAsync();

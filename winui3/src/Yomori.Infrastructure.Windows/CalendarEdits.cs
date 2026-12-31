@@ -1,0 +1,128 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using Yomori.Models;
+using Yomori.Services;
+
+namespace Yomori.Backend.Windows;
+
+// Only scheduling edits enter this stack. Claims, notification state, the automatic
+// switch and machine settings are never restored from an editing snapshot.
+public sealed partial class LocalCalendar
+{
+    private sealed record UndoItem(Guid Operation, CalendarDocument Before);
+    private sealed record UndoState(long Revision, List<UndoItem> Steps);
+    private string UndoPath => Path.Combine(_directory, "calendar-undo.json");
+    private string ImportPath => Path.Combine(_directory, "import.v2.json");
+    private UndoState UndoAt(long revision)
+    {
+        if (File.Exists(UndoPath))
+        {
+            var state = Workspace.Load<UndoState>(UndoPath);
+            if (state.Revision == revision && state.Steps.Count <= 20) return state;
+        }
+        return new(revision, []);
+    }
+    public Guid? LastEdit(long revision) => UndoAt(revision).Steps.LastOrDefault()?.Operation;
+    public string? Edit(Guid operation, long revision, string method, string? target, string? name,
+        string? executable, string? time, bool? enabled)
+    {
+        var before = Read();
+        if (before.Revision != revision) throw new InvalidOperationException("编排已改变，请刷新。");
+        var undo = UndoAt(revision);
+        before.Runs.Clear();
+        string? result = target;
+        switch (method)
+        {
+            case "save-task": result = SaveTask(revision, target, name, executable); break;
+            case "save-slot": result = SaveSlot(revision, target, name, time, enabled); break;
+            case "delete-task":
+                var library = new TaskLibrarySession(_store);
+                if (library.Document.Revision != revision) throw new InvalidOperationException("任务库已改变。");
+                library.Delete(target ?? "");
+                break;
+            case "delete-slot":
+                var next = before.Copy();
+                if (next.Daily.RemoveAll(s => s.Id == target) != 1) throw new InvalidOperationException("每日时段不存在或不唯一。");
+                Persist(next, revision);
+                break;
+            case "import-calendar": Import(before, target); break;
+            case "automatic": SetAutomatic(revision, enabled ?? throw new InvalidOperationException("缺少开关值。")); break;
+            case "undo":
+                var last = undo.Steps.LastOrDefault();
+                if (last == null || last.Operation.ToString("N") != target)
+                    throw new InvalidOperationException("可撤销的编辑已改变，请重新确认。");
+                var previous = last.Before.Copy();
+                previous.Revision = revision;
+                previous.CalendarMode = before.CalendarMode;
+                previous.Migrated = before.Migrated;
+                previous.Runs.Clear();
+                foreach (var item in previous.Library)
+                {
+                    var current = before.Library.SingleOrDefault(t => t.Id == item.Id);
+                    if (current == null || current.Version != item.Version)
+                        item.Version = checked(Math.Max(item.Version, current?.Version ?? 0) + 1);
+                }
+                Persist(previous, revision);
+                undo.Steps.RemoveAt(undo.Steps.Count - 1);
+                break;
+            default: throw new InvalidOperationException("无法识别编辑操作。");
+        }
+        if (method is not ("undo" or "automatic"))
+        {
+            undo.Steps.Add(new(operation, before));
+            if (undo.Steps.Count > 20) undo.Steps.RemoveAt(0);
+        }
+        // If interrupted here, a mismatched stack cannot overwrite the newer calendar.
+        Workspace.Save(UndoPath, new UndoState(checked(revision + 1), undo.Steps));
+        return result;
+    }
+    public (string Digest, int Tasks, int Slots) PreviewImport()
+    {
+        var (digest, doc) = ReadImport();
+        return (digest, doc.Library.Count, AllSlots(doc).Count());
+    }
+    private static IEnumerable<CalendarSlot> AllSlots(CalendarDocument doc) =>
+        doc.Daily.Concat(doc.Week.Values.SelectMany(x => x)).Concat(doc.Days.Values.SelectMany(x => x));
+    private (string, CalendarDocument) ReadImport()
+    {
+        Workspace.CheckPath(ImportPath);
+        if (!File.Exists(ImportPath)) throw new InvalidOperationException("请先将 V2 副本放入工作区，命名为 import.v2.json。");
+        using var source = new FileStream(ImportPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (source.Length is < 2 or > 4194304) throw new InvalidOperationException("导入副本大小无效，最多支持 4 MiB。");
+        var digest = Convert.ToHexString(SHA256.HashData(source));
+        CalendarDocument doc;
+        try { doc = new CalendarStore(ImportPath).Read(); }
+        catch (Exception e) when (e is InvalidDataException or JsonException)
+        { throw new InvalidOperationException("不是有效的 V2 日历，未写入工作区。", e); }
+        var ids = doc.Library.Select(t => t.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (ids.Count != doc.Library.Count || ids.Count == 0 || doc.Bindings.Count != 0 ||
+            doc.Library.Any(t => t.Id.Length > 160 || t.Task.Name.Length > 120) ||
+            AllSlots(doc).Any(s => s.Id.Length > 160 || s.Queues.Count != 1 || s.Queues[0].ChannelId != "" ||
+                s.Queues[0].Finish != "keep" || s.Queues[0].Entries.Any(e => !ids.Contains(e.TaskId))) ||
+            doc.Week.Values.Concat(doc.Days.Values).Append(doc.Daily).Any(group =>
+                group.Select(s => s.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != group.Count))
+            throw new InvalidOperationException("仅接受任务引用完整、没有远程通道或绑定的本机 V2 副本。");
+        foreach (var definition in doc.Library)
+        {
+            var path = definition.Task.ScriptPath;
+            var installed = _workspace.ProgramPath(Path.GetFileName(path));
+            if (path != Path.GetFileName(path) && !string.Equals(path, installed, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("导入前请在副本内明确指定工作区程序文件名，不自动替换原路径。");
+            definition.Task.ScriptPath = installed;
+        }
+        return (digest, doc);
+    }
+    private void Import(CalendarDocument before, string? expected)
+    {
+        if (before.Library.Count != 0 || before.Daily.Count != 0 || before.Week.Count != 0 || before.Days.Count != 0 ||
+            before.Bindings.Count != 0 || before.CalendarMode || Read().Runs.Count > 0)
+            throw new InvalidOperationException("仅允许导入到未启用日历的空工作区。");
+        var (digest, doc) = ReadImport();
+        if (digest != expected) throw new InvalidOperationException("副本已更改，请重新预览。");
+        doc.CalendarMode = false;
+        doc.Migrated = before.Migrated;
+        doc.Runs.Clear();
+        doc.Revision = before.Revision;
+        Persist(doc, before.Revision);
+    }
+}

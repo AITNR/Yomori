@@ -6,8 +6,10 @@ using Yomori.UseCases.Scheduling;
 
 namespace Yomori.Backend.Windows;
 
-public sealed class LocalCalendar(Workspace workspace) : ICalendar
+public sealed partial class LocalCalendar(Workspace workspace) : ICalendar
 {
+    private readonly Workspace _workspace = workspace;
+    private readonly string _directory = workspace.Root;
     private readonly CalendarStore _store = new(Path.Combine(workspace.Root, "daily_orchestration.v2.json"));
     private readonly CalendarScheduler _scheduler = new();
     private bool _running;
@@ -21,14 +23,14 @@ public sealed class LocalCalendar(Workspace workspace) : ICalendar
         if (library.Document.Revision != revision) throw new InvalidOperationException("任务库已改变。");
         if (id == null)
         {
-            library.Create(new TaskConfig { Name = name.Trim(), ScriptPath = workspace.ProgramPath(executable),
+            library.Create(new TaskConfig { Name = name.Trim(), ScriptPath = _workspace.ProgramPath(executable),
                 CloseGameOnScriptExit = false, WaitSeconds = 0 });
         }
         else
         {
             library.Select(id);
             library.Draft!.Name = name.Trim();
-            if (executable != null) library.Draft.ScriptPath = workspace.ProgramPath(executable);
+            if (executable != null) library.Draft.ScriptPath = _workspace.ProgramPath(executable);
         }
         library.Save();
         return library.SelectedId ?? throw new InvalidDataException("任务未保存。");
@@ -87,7 +89,7 @@ public sealed class LocalCalendar(Workspace workspace) : ICalendar
                 task.PreviewStallEnabled || task.CloseGameOnScriptExit || task.TimeoutMinutes is < 0 or > 10080 ||
                 doc.Bindings.Any(b => b.TaskId == item.Id))
                 throw new InvalidOperationException("此任务需要尚未接入的执行能力，未启动。");
-            var path = workspace.ApprovedPath(Path.GetFileName(task.ScriptPath));
+            var path = _workspace.ApprovedPath(Path.GetFileName(task.ScriptPath));
             if (!string.Equals(task.ScriptPath, path, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("脚本不在当前工作区。");
             steps.Add(new(path, task.TimeoutMinutes, entry.WaitSeconds));

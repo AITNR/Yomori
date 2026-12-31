@@ -78,6 +78,8 @@ public sealed class TrayIcon : IDisposable
     /// <summary>菜单是否正开着（<c>TrackPopupMenu</c> 模态期间 WndProc 会重入）。</summary>
     private bool _menuOpen;
 
+    internal bool WorkspaceMenu { get; init; }
+
     public TrayIcon(string iconPath)
     {
         _iconPath = iconPath;
@@ -455,13 +457,16 @@ public sealed class TrayIcon : IDisposable
 
         try
         {
-            AppendMenuItem(menu, CommandShow, "显示主界面", enabled: true);
+            AppendMenuItem(menu, CommandShow, WorkspaceMenu ? "打开工作区" : "显示主界面", enabled: true);
             AppendSeparator(menu);
             if (_skydive) AppendMenuItem(menu, CommandStopSkydive, _skyKey ? "停止 Skydive  F8" : "停止 Skydive（后台 F8 不可用）", enabled: true);
-            AppendMenuItem(menu, CommandStartStop, _startStopLabel, enabled: true);
-            AppendMenuItem(menu, CommandCloseBehavior, "关闭行为设置…", enabled: true);
-            AppendSeparator(menu);
-            AppendMenuItem(menu, CommandExit, "退出", enabled: true);
+            if (!WorkspaceMenu)
+            {
+                AppendMenuItem(menu, CommandStartStop, _startStopLabel, enabled: true);
+                AppendMenuItem(menu, CommandCloseBehavior, "关闭行为设置…", enabled: true);
+                AppendSeparator(menu);
+            }
+            AppendMenuItem(menu, CommandExit, WorkspaceMenu ? "退出后台（仅空闲时）" : "退出", enabled: true);
 
             if (!TrayNative.GetCursorPos(out var point))
             {

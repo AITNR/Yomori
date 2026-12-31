@@ -4,7 +4,7 @@ public static class Protocol
 {
     public const int Major = 1, Minor = 1, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
-    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery"];
+    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2"];
 }
 
 public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required);
@@ -18,7 +18,8 @@ public sealed record RunInfo(Guid Operation, string Batch, string Slot, string S
     DateTimeOffset? Finished = null, int? ExitCode = null, string? Reason = null, string? Claim = null);
 public sealed record Snapshot(Cursor Position, long Revision, bool Automatic, Settings Settings,
     TaskInfo[] Tasks, SlotInfo[] Today, RunInfo? Active, RunInfo? Latest, int Unread, bool Maintenance, string? Warning,
-    Guid? Unresolved = null, bool CanRunLocal = false);
+    Guid? Unresolved = null, bool CanRunLocal = false, bool? TrayInstalled = null, Guid? LastEdit = null);
+public sealed record ImportPreview(string Digest, int Tasks, int Slots);
 public sealed record Change(long Sequence, string Kind, string? Id);
 public sealed record Fault(string Code, string Stage, string Message, string Action, bool MayHaveApplied = false);
 
@@ -29,4 +30,4 @@ public sealed record Command(string Method, Guid Operation = default, long Revis
 public sealed record Request(Guid Id, Guid Epoch, Command Command);
 public sealed record Reply(Guid Id, Cursor Position, Fault? Error = null, Snapshot? Snapshot = null,
     Change[]? Changes = null, RunInfo? Run = null, RunInfo[]? History = null, Notice[]? Notices = null,
-    string? ObjectId = null, long? Revision = null, string[]? Scripts = null, bool More = false);
+    string? ObjectId = null, long? Revision = null, string[]? Scripts = null, bool More = false, ImportPreview? Preview = null);

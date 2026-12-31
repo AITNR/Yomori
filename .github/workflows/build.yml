@@ -740,6 +740,30 @@ jobs:
             $before[$path] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
           }
 
+          $workspaceId = [guid]::NewGuid().ToString('N')
+          $control = Join-Path $app 'client/Yomori.Control.exe'
+          $backend = Start-Process -FilePath (Join-Path $app 'server/Yomori.Host.exe') -WindowStyle Hidden -PassThru -ArgumentList @('--workspace', $workspaceId, '--tray')
+          try {
+            $snapshot = $null
+            foreach ($attempt in 1..5) {
+              if ($backend.HasExited) { throw "安装目录后端提前退出 $($backend.ExitCode)" }
+              $payload = & $control $workspaceId snapshot
+              if ($LASTEXITCODE -eq 0) { $snapshot = ($payload | ConvertFrom-Json).Snapshot; break }
+            }
+            if (!$snapshot -or $snapshot.CanRunLocal -or $snapshot.Revision -ne 0 -or $null -eq $snapshot.TrayInstalled) {
+              throw '工作区未按默认权限独立启动'
+            }
+            Write-Host "安装目录独立后端 PID=$($backend.Id) tray=$($snapshot.TrayInstalled)"
+            Install-AndVerify 'busy-host' -expectedExitCode 7
+            foreach ($method in 'prepare-shutdown', 'shutdown') {
+              & $control $workspaceId $method
+              if ($LASTEXITCODE) { throw "后端命令失败 $method" }
+            }
+            if (!$backend.WaitForExit(15000) -or $backend.ExitCode -ne 0) { throw '后端退出失败' }
+          } finally {
+            if (!$backend.HasExited) { $backend.Kill(); $backend.WaitForExit() }
+            $backend.Dispose()
+          }
           Install-AndVerify 'overwrite'
 
           $missing = Join-Path $env:RUNNER_TEMP 'Yomori 未连接的安装目录'

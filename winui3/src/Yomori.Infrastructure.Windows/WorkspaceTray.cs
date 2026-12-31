@@ -1,0 +1,84 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Yomori.Services;
+
+namespace Yomori.Backend.Windows;
+
+// Own the HWND, tray registration and release on the same STA. Losing Explorer
+// must never cancel an accepted batch or make the control pipe unavailable.
+public sealed class WorkspaceTray : IDisposable
+{
+    private readonly Thread _thread;
+    private readonly ManualResetEvent _stop = new(false);
+    private readonly TaskCompletionSource<bool> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public Task<bool> Ready => _ready.Task;
+
+    public WorkspaceTray(Guid id, Func<bool> exitWhenIdle)
+    {
+        _thread = new Thread(() => Run(id, exitWhenIdle)) { Name = "Workspace tray", IsBackground = true };
+        _thread.SetApartmentState(ApartmentState.STA);
+        _thread.Start();
+    }
+    private void Run(Guid id, Func<bool> exitWhenIdle)
+    {
+        try
+        {
+            var app = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, ".."));
+            var title = $"Yomori · 工作区 {id:N}";
+            using var tray = new TrayIcon(Path.Combine(app, "assets", "icon.ico")) { WorkspaceMenu = true, Tip = title };
+            tray.ShowRequested += (_, _) =>
+            {
+                try
+                {
+                    using var window = Process.Start(new ProcessStartInfo(Path.Combine(app, "Yomori.exe"))
+                    {
+                        UseShellExecute = false, WorkingDirectory = app, ArgumentList = { "--host-workspace", id.ToString("N") }
+                    });
+                }
+                catch (Exception e)
+                {
+                    FailureLog.Write("workspace.tray-open", e, localOnly: true);
+                    MessageBoxW(0, "无法打开配套界面。请检查安装目录，并使用命令行客户端核对后台状态。", title, 0x30);
+                }
+            };
+            tray.ExitRequested += (_, _) =>
+            {
+                if (!exitWhenIdle()) MessageBoxW(0, "后台仍忙，请打开工作区，等待或停止当前批次后重试。", title, 0x30);
+            };
+            tray.RegistrationLost += (_, _) => FailureLog.Write("workspace.tray-lost", localOnly: true);
+            var installed = tray.TryInstall();
+            _ready.TrySetResult(installed);
+            if (!installed) return;
+            var handles = new[] { _stop.SafeWaitHandle.DangerousGetHandle() };
+            while (true)
+            {
+                var wait = MsgWaitForMultipleObjectsEx(1, handles, uint.MaxValue, 0x04ff, 4);
+                if (wait == 0) return;
+                if (wait != 1) throw new InvalidOperationException("等待托盘消息失败。");
+                while (PeekMessageW(out var msg, 0, 0, 0, 1)) DispatchMessageW(ref msg);
+            }
+        }
+        catch (Exception e) { FailureLog.Write("workspace.tray", e, localOnly: true); }
+        finally { _ready.TrySetResult(false); }
+    }
+    public void Dispose()
+    {
+        _stop.Set();
+        if (_thread.Join(TimeSpan.FromSeconds(2))) _stop.Dispose();
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Message
+    {
+        public nint Window;
+        public uint Id;
+        public nuint WParam;
+        public nint LParam;
+        public uint Time;
+        public TrayNative.POINT Point;
+        public uint Private;
+    }
+    [DllImport("user32.dll")] private static extern bool PeekMessageW(out Message msg, nint hwnd, uint min, uint max, uint remove);
+    [DllImport("user32.dll")] private static extern nint DispatchMessageW(ref Message msg);
+    [DllImport("user32.dll")] private static extern uint MsgWaitForMultipleObjectsEx(uint count, nint[] handles, uint timeout, uint mask, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)] private static extern int MessageBoxW(nint hwnd, string text, string title, uint type);
+}

@@ -174,7 +174,62 @@ try:
     write("start", 3, op=op, Target=slot, error="interrupted")
     assert count() == 3
     close()
-    print("PASS unresolved journal blocks relaunch; backend integration complete", flush=True)
+    print("PASS unresolved journal blocks relaunch and manual recovery", flush=True)
+    boot(False)
+    original = call("snapshot")["Snapshot"]
+    write("undo", 5, Target="old", error="rejected")
+    write("undo", 5, Target=uuid.UUID(original["LastEdit"]).hex)
+    updated = call("snapshot")["Snapshot"]
+    assert len(updated["Today"]) == 1 and updated["Automatic"] and len(call("history")["History"]) == 3
+    write("delete-task", 6, Target=task, error="rejected")
+    write("delete-slot", 6, Target=slot)
+    write("delete-task", 7, Target=task)
+    assert not call("snapshot")["Snapshot"]["Tasks"]
+    close()
+    calendar = "daily_orchestration.v2.json"
+    assert len(json.loads((root / calendar).read_text(encoding="utf-8-sig"))["Runs"]) == 3
+    workspace = uuid.uuid4().hex
+    imported = base / workspace
+    assert not imported.exists()
+    command = [str(server), "--workspace", workspace]
+    try:
+        shutil.copytree(worker, imported / "scripts")
+        source = imported / "import.v2.json"
+        source.write_text(json.dumps(doc))
+        boot(False)
+        call("preview-import", error="invalid-import")
+        data = doc["Library"][0]["Task"]
+        key = next(k for k, v in data.items() if isinstance(v, str) and v.endswith("HostWorker.exe"))
+        data[key] = "HostWorker.exe"
+        source.write_text(json.dumps(doc))
+        preview = call("preview-import")["Preview"]
+        assert preview["Tasks"] == 1 and preview["Slots"] == 2
+        source.write_text(json.dumps(doc) + " ")
+        write("import-calendar", Target=preview["Digest"], error="rejected")
+        digest = call("preview-import")["Preview"]["Digest"]
+        write("import-calendar", Target=digest)
+        write("import-calendar", 1, Target=digest, error="rejected")
+        restored = call("snapshot")["Snapshot"]
+        assert not restored["Automatic"] and len(restored["Today"]) == 2 and restored["Tasks"][0]["Id"] == task
+        assert json.loads((imported / calendar).read_text(encoding="utf-8-sig"))["Runs"] == []
+        for n in range(21):
+            write("save-task", n + 1, Target=task, Name=f"edit-{n}")
+        close()
+        boot(False)
+        for n in range(20):
+            latest = call("snapshot")["Snapshot"]["LastEdit"]
+            write("undo", 22 + n, Target=uuid.UUID(latest).hex)
+        edited = call("snapshot")["Snapshot"]
+        assert edited["LastEdit"] is None and edited["Tasks"][0]["Name"] == "edit-0"
+        close()
+        print("PASS V2 preview, stale import, undo limit, restart, deletion and preserved claims", flush=True)
+    finally:
+        if process and process.poll() is None:
+            process.kill()
+            process.wait(10)
+        if imported.resolve() == base.resolve() / workspace and imported.parent == base:
+            shutil.rmtree(imported)
+        workspace = root.name
 finally:
     if process and process.poll() is None:
         process.kill()
