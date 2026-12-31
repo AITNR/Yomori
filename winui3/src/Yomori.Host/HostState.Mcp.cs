@@ -35,10 +35,10 @@ internal sealed partial class HostState
             fields["expected_profile"] = new { type = "string", pattern = "^[0-9A-F]{64}$" };
             fields["all_channels"] = new { type = "boolean" };
         }
-        return [Tool("yomori_status", "按批次与通道查询工作区运行记录，空通道 ID 对应本机。",
-            new { channel = id, batch_id = batch, limit, cursor }, true),
+        return [Tool("yomori_status", "按批次与通道查询工作区运行记录，空通道 ID 对应本机。view=stats 需要 batch_id，分页查询脚本耗时和结果，不含任务名称或原始日志。",
+            new { channel = id, batch_id = batch, limit, cursor, view = new { @enum = new[] { "runs", "stats" } } }, true),
             Tool("yomori_tasks", "按 day 与 rule 查看安排，preview 指定 slot_id。" + (write ?
-            "preflight 对今天的 date 规则逐通道只读预检，需提供时段和预览的版本。启停队列需明确规则、通道、时段和请求 ID，并将预览的 revision 和 profile_version 原样传入 expected_revision 和 expected_profile。启动还需指定今天及 channel_id 或 all_channels。stop 指定 batch_id 和通道范围，只确认停止受理。" : ""),
+            "preflight 对今天的 date 规则逐通道只读预检，需提供时段和预览的版本。启停队列需明确规则、通道、时段和请求 ID，并将预览的 revision 和 profile_version 原样传入 expected_revision 和 expected_profile。启动还需指定今天及 channel_id 或 all_channels。含断开或注销收尾的队列请在受信任前端启动。stop 指定 batch_id 和通道范围，只确认停止受理。" : ""),
             fields, !write, "action"),
             Tool("yomori_scripts", "分页读取工作区脚本目录或当前传输状态。",
                 new { action = new { @enum = new[] { "catalog", "inspect" } }, projectId = id, limit, cursor }, true, "action")];
@@ -87,11 +87,22 @@ internal sealed partial class HostState
             write = write && McpMode == "write";
             if (tool == "yomori_status")
             {
-                Only("channel", "batch_id", "limit", "cursor");
+                Only("channel", "batch_id", "limit", "cursor", "view");
                 var selected = Field("channel");
                 string? batch = Has("batch_id") ? Id("batch_id").ToString("N") : null;
                 var runs = Runs.Where(r => (batch == null || r.Batch == batch) &&
                     (selected == null || r.Channels?.Any(c => c.Channel == selected) == true));
+                var view = Field("view") ?? "runs";
+                if (view == "stats")
+                {
+                    if (batch == null) throw new ArgumentException();
+                    if (!runs.Any()) return Fail("unknown");
+                    var rows = _activity.ReadStats(batch).Where(row => selected == null || row.Channel == selected)
+                        .Select(row => new { channel_id = row.Channel, index = row.Index, state = row.State,
+                            duration_ms = row.DurationMs, exit_code = row.ExitCode });
+                    return (new { batch_id = batch, stats = Page(rows) }, false);
+                }
+                if (view != "runs") throw new ArgumentException();
                 return (new { epoch = Epoch, sequence = _sequence, maintenance = _maintenance, blocked = _blocked,
                     runs = Page(runs.Select(r => Run(r, selected))) }, false);
             }
@@ -143,7 +154,7 @@ internal sealed partial class HostState
                 var slots = doc.ResolveForExecution(day, scope).Where(s => slot == null || s.Id == slot)
                     .SelectMany(s => s.Queues.Where(q => channel == null || q.ChannelId == channel).Select(q => new
                     {
-                        slot_id = s.Id, time = s.Time, channel_id = q.ChannelId, enabled = q.Enabled,
+                        slot_id = s.Id, time = s.Time, channel_id = q.ChannelId, enabled = q.Enabled, finish = q.Finish,
                         steps = q.Entries.Select(e => new { task_id = e.TaskId, enabled = e.Enabled, wait_seconds = e.WaitSeconds, wait_timing = e.WaitTiming }).ToArray()
                     }));
                 var resolved = rule == "date" && doc.Days.ContainsKey(Field("day")!) ? "date" :
@@ -167,6 +178,12 @@ internal sealed partial class HostState
             if (revision < 0 || (action != "start" && (channel == null || Has("all_channels")))) throw new ArgumentException();
             var key = rule switch { "daily" => "daily", "weekly" => "week-" + (((int)day.DayOfWeek + 6) % 7), _ => Field("day") };
             var operation = Id("request_id");
+            // A workspace approval to end a session does not grant the HTTP client that permission.
+            // Replays must still reach the original durable result even after subsequent edits.
+            if (action == "start" && !_entries.ContainsKey(operation) && revision == _calendar.Revision && profile == _config.Version &&
+                _calendar.Read().ResolveForExecution(day, scope).Where(s => s.Id == slot).SelectMany(s => s.Queues)
+                    .Any(q => q.Enabled && (channel == null || q.ChannelId == channel) && q.Finish != SessionFinishModes.Keep))
+                return Fail("session-finish-denied");
             var command = action == "start"
                 ? new Command("start", operation, revision, slot, Name: rule, Channel: channel, Scope: Field("day"), Version: profile)
                 : new Command("toggle-queue", operation, revision, slot, Channel: channel, Scope: key, Enabled: action == "enable", Version: profile);

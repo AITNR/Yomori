@@ -97,7 +97,7 @@ code:
 | 页面是否绕过契约、引用是否仍存在？ | 本地检查差异和 `winui3/tests/test_modular_*.py` 等不依赖编译的源码断言。不能据此断言 WinUI 能启动。 |
 | 预检、回执和结算规则对吗？ | 云端运行 `RunnerMemoryChecks`，先确认工程链接了目标生产用例。日历看 `CalendarV2Checks`，控制与诊断看 `DiagnosticChecks`。 |
 | 如何验证无界面调度和客户端断开重接？ | 实施分支 `codex/host-split-*` 推送时由 `verify-host-split.yml` 独立验证。常规 CI 在 `calendar-v2` 调用同一测试。查找 `HostSplitChecks` 和 `HostSplitClient` 的独立归档。测试使用临时 V2 数据、可控时钟、真实进程和命名管道。执行器与输入为模拟对象。 |
-| 如何核对 MCP 权限、预览版本和撤权？ | 检查回环限制、分页、版本、去重和按批次停止。对照 HostState.Mcp.cs 和 LocalCalendar.Claim 核实通道。check_backend.py 的 delayed 在 revoke-mcp 后完成传输，写入必须被拒绝且未落盘。检查只读工具表及关闭监听后管道仍可查询原批次。 check_backend.py 的 MCP stale profile 检查配置过期后拒绝启动及启停队列，操作账本和进程计数保持不变。精确停止仍按原批次。 |
+| 如何核对 MCP 权限、预览版本和撤权？ | 检查回环限制、分页、版本、去重和按批次停止。对照 HostState.Mcp.cs 和 LocalCalendar.Claim 核实通道。check_backend.py 的 delayed 在 revoke-mcp 后完成传输，写入必须被拒绝且未落盘。检查只读工具表、分页统计字段、单路及整轮会话收尾拒绝和关闭监听后管道仍可查询原批次。 check_backend.py 的 MCP stale profile 检查配置过期后拒绝启动及启停队列，操作账本和进程计数保持不变。精确停止仍按原批次。 |
 | 如何核对引导、授权和登录启动？ | 用 check_backend.py 核对未完成引导、保留并撤销原选择、无实际上传、后端 PID、待核实操作优先。检查随机工作区的启动项路径、同名冲突、参数和关闭后的回读。实际登录另测。 工作区引导完成后还需明确授权并开启日历。选择稍后核对时，手动、自动和 MCP 启动都应被拒绝。重看引导后原隐私选择及完成时间保持不变。 |
 | 如何验证工作区历史异常与覆盖升级？ | check_backend.py 检查运行中拒绝、关闭模型时的筛选、54 行分页、通知和统计不变。安装日志按 install.host-lock 核对 Windows 错误码与独占打开结果，busy-host 必须被拦截，退出后 overwrite 必须成功。 |
 | 如何检查多画面与两个视图？ | TestWorkspaceTiles 验证布局。WorkspaceDisplay 切换主画面，WorkspaceWindow.Graphics 跨窗等待释放。核对 GraphicsSession 的两种角色、独立续约和 HostState.Graphics 的进程身份。check_backend.py 验证两种释放顺序与过期请求，真实像素另验。 |

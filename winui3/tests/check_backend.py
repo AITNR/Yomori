@@ -418,6 +418,15 @@ try:
     inputs = dict(day=datetime.now().date().isoformat(), rule="date", channel_id="", slot_id=slot)
     preview = invoke("yomori_tasks", action="preview", **inputs)
     assert preview["revision"] == 3 and preview["resolved_rule"] == "daily"
+    assert preview["queues"]["items"][0]["finish"] == "keep"
+    stats_request = dict(view="stats", batch_id=done["Batch"], channel="", limit=1)
+    stats_page = invoke("yomori_status", **stats_request)["stats"]
+    row, = stats_page["items"]
+    assert set(row) == {"channel_id", "index", "state", "duration_ms", "exit_code"} and row["state"] == "completed"
+    assert row["duration_ms"] >= 0 and row["exit_code"] == 0 and stats_page["next_cursor"] is None
+    assert not invoke("yomori_status", cursor="1", **stats_request)["stats"]["items"]
+    assert invoke("yomori_status", fail=True, **dict(stats_request, channel="foreign"))["error"] == "unknown"
+    assert rpc("tools/call", dict(name="yomori_status", arguments=dict(view="stats")))["error"]["code"] == -32602
     assert preview["queues"]["items"][0]["steps"][0]["task_id"] == task
     verify = dict(inputs, action="preflight", expected_revision=3, expected_profile=preview["profile_version"])
     assert invoke("yomori_tasks", **verify)["items"] == [dict(channel_id="", steps=1, ready=True)]
@@ -474,6 +483,8 @@ try:
     tools = {t["name"]: t for t in rpc("tools/list")["result"]["tools"]}
     assert tools["yomori_tasks"]["inputSchema"]["properties"]["action"]["enum"] == ["list", "preview"]
     assert "expected_profile" not in tools["yomori_tasks"]["inputSchema"]["properties"]
+    assert invoke("yomori_status", **stats_request)["stats"] == stats_page
+    print("PASS redacted MCP task timings after restart and write permission downgrade", flush=True)
     assert not invoke("yomori_tasks", action="preview", day=inputs["day"], rule="date", slot_id=slot).get("profile_version")
     assert invoke("yomori_status", batch_id=second["batch_id"])["runs"]["items"][0]["state"] == "stopped"
     assert call("revoke-mcp", epoch=mode_epoch, Target="all", Enabled=False)["ObjectId"] == "off"
@@ -1408,6 +1419,12 @@ try:
                 change = uuid.uuid4().hex
                 edit("queue-finish", **finish_args, Name=action, op=change)
                 assert next(s for s in rule("daily")["Slots"] if s["Id"] == remote)["Queues"][0]["Finish"] == action
+                for selection in (dict(channel_id="test"), dict(all_channels=True)):
+                    denied = uuid.uuid4().hex
+                    rejected = invoke("yomori_tasks", fail=True, action="start", rule="daily", day=snap()["TodayKey"],
+                                      slot_id=remote, request_id=denied, expected_revision=snap()["Revision"],
+                                      expected_profile=finish_args["Version"], **selection)
+                    assert rejected["error"] == "session-finish-denied" and not (imported / "operations" / (denied + ".json")).exists()
                 test_run = edit("start", Target=remote)["Run"]
                 test_packet = json.loads(reader.readline())
                 assert test_packet["id"] == test_run["CommandId"] and len(test_packet["tasks"]) == 2

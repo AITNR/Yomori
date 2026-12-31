@@ -76,4 +76,6 @@ $id
 
 具有任务操作权限时，使用 yomori_tasks 的 preflight 检查当天安排。传入 day、rule=date、slot_id、expected_revision 和 expected_profile，可指定 channel_id。返回每个通道的 ready 和 steps，不会认领或启动任务。启动时仍会重新检查。
 
+使用 yomori_status 的 view=stats 并传 batch_id 可分页读取任务顺序、通道、耗时、结果及退出码。可用 channel 筛选。列表不包含脚本名称、命令行和日志正文。yomori_tasks 预览的 finish 为 disconnect 或 logoff 时，MCP 发起该队列会返回 session-finish-denied。请在工作区内核对后启动。
+
 仅显式授权的后台提供本机 MCP。用 tools/list 核实当前权限。写权限下，先用 yomori_tasks 的 preview 核对当天规则、时段和通道。start、enable、disable 要把 revision 和 profile_version 分别原样传为 expected_revision 和 expected_profile。旧客户端缺少字段会被拒绝。版本冲突时重新预览并让操作者核对，切勿自动重试。相同意图查询结果时保留原 request_id 和原参数。stop 仍用 batch_id 和通道范围，随后用 yomori_status 查看实际终态。不要分享令牌或代理密钥。
