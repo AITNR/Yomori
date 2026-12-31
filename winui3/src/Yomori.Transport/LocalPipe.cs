@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
@@ -32,8 +33,6 @@ public static class LocalPipe
     private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint pid);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint pid);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool GetNamedPipeClientComputerNameW(SafePipeHandle pipe, StringBuilder computer, uint length);
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out SafeAccessTokenHandle token);
     [DllImport("advapi32.dll", SetLastError = true)]
@@ -52,20 +51,28 @@ public static class LocalPipe
         finally { Marshal.FreeHGlobal(buffer); }
     }
 
+    public static NamedPipeServerStream Listen(string name)
+    {
+        // Deny network logons at open time. A local connection has no remote computer
+        // name to resolve. Keep the owner explicit even for an elevated token.
+        using var user = WindowsIdentity.GetCurrent();
+        var acl = new PipeSecurity();
+        acl.SetAccessRuleProtection(true, false);
+        acl.SetOwner(user.User!);
+        acl.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
+            PipeAccessRights.FullControl, AccessControlType.Deny));
+        acl.AddAccessRule(new PipeAccessRule(user.User!, PipeAccessRights.FullControl, AccessControlType.Allow));
+        return NamedPipeServerStreamAcl.Create(name, PipeDirection.InOut, 8, PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous, 0, 0, acl);
+    }
+
     public static int Verify(PipeStream pipe, params string[] images)
     {
         uint pid;
         bool server = pipe is NamedPipeServerStream;
         bool found = server ? GetNamedPipeClientProcessId(pipe.SafePipeHandle, out pid)
                             : GetNamedPipeServerProcessId(pipe.SafePipeHandle, out pid);
-        if (!found || pid == 0) throw new UnauthorizedAccessException();
-        if (server)
-        {
-            var machine = new StringBuilder(256);
-            if (!GetNamedPipeClientComputerNameW(pipe.SafePipeHandle, machine, 256) ||
-                !string.Equals(machine.ToString().TrimStart((char)92), Environment.MachineName, StringComparison.OrdinalIgnoreCase))
-                throw new UnauthorizedAccessException("仅接受本机连接。");
-        }
+        if (!found || pid == 0) throw new UnauthorizedAccessException("peer-pid");
         using var peer = Process.GetProcessById(checked((int)pid));
         using var self = Process.GetCurrentProcess();
         using var identity = WindowsIdentity.GetCurrent();
@@ -73,11 +80,11 @@ public static class LocalPipe
         if (peer.HasExited || peer.SessionId != self.SessionId || image == null ||
             !images.Any(p => string.Equals(Path.GetFullPath(p), image, StringComparison.OrdinalIgnoreCase)) ||
             File.GetAttributes(image).HasFlag(FileAttributes.ReparsePoint) ||
-            !OpenProcessToken(peer.SafeHandle, 8, out var token)) throw new UnauthorizedAccessException("进程身份不匹配。");
+            !OpenProcessToken(peer.SafeHandle, 8, out var token)) throw new UnauthorizedAccessException("peer-process");
         using (token)
         using (var user = new WindowsIdentity(token.DangerousGetHandle()))
             if (user.User != identity.User || Integrity(token) != Integrity(identity.AccessToken) || peer.HasExited)
-                throw new UnauthorizedAccessException("用户或完整性级别不匹配。");
+                throw new UnauthorizedAccessException("peer-token");
         return peer.Id;
     }
 

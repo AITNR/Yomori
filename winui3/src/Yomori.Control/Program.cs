@@ -4,6 +4,7 @@ using Yomori.Client;
 using Yomori.Contracts;
 
 Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+Console.InputEncoding = new System.Text.UTF8Encoding(false);
 if (args.Length is not (2 or 3) || !Guid.TryParse(args[0], out var workspace) || workspace == Guid.Empty)
 {
     Console.Error.WriteLine("Yomori.Control <GUID> <snapshot|history|notices|scripts|watch|request> [epoch]");

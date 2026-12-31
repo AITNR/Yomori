@@ -34,8 +34,7 @@ try
     {
         while (!closing.IsCancellationRequested)
         {
-            using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 8, PipeTransmissionMode.Byte,
-                PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
+            using var pipe = LocalPipe.Listen(name);
             try
             {
                 await pipe.WaitForConnectionAsync(closing.Token);
@@ -61,6 +60,11 @@ try
                 finally { if (state.ShuttingDown && request.Command.Method == "shutdown" && reply.Error == null) closing.Cancel(); }
             }
             catch (OperationCanceledException) { }
+            catch (UnauthorizedAccessException ex)
+            {
+                string reason = ex.Message is "peer-pid" or "peer-token" or "peer-process" ? ex.Message : "denied";
+                Console.Error.WriteLine($"pipe rejected: {reason}");
+            }
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"pipe rejected: {ex.GetType().Name} 0x{ex.HResult:X8}");
