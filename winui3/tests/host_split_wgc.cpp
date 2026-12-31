@@ -88,6 +88,66 @@ struct Fixture {
     }
 };
 
+// Verify the z-order at the sample positions without reading desktop pixels.
+struct Cover {
+    HWND hwnd{};
+    ~Cover() { if (hwnd) DestroyWindow(hwnd); }
+
+    void show(const Fixture& window) {
+        stage = "cover";
+        window.verify();
+        RECT rect{};
+        winrt::check_bool(GetWindowRect(window.hwnd, &rect));
+        // STATIC controls can be transparent to WindowFromPoint. Use an opaque popup instead.
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+        wc.lpszClassName = L"YomoriWgcCover";
+        winrt::check_bool(RegisterClassW(&wc));
+        hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"",
+            WS_POPUP, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+            nullptr, nullptr, wc.hInstance, nullptr);
+        winrt::check_bool(hwnd != nullptr);
+        winrt::check_bool(SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE));
+        winrt::check_bool(RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW));
+        check_hresult(DwmFlush());
+        verify(window);
+    }
+
+    void verify(const Fixture& window) const {
+        DWORD pid = 0, state = 0;
+        RECT target{}, mask{};
+        winrt::check_bool(GetWindowRect(window.hwnd, &target));
+        winrt::check_bool(GetWindowRect(hwnd, &mask));
+        check_hresult(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &state, sizeof(state)));
+        if (GetWindowThreadProcessId(hwnd, &pid) != GetCurrentThreadId() || pid != GetCurrentProcessId() ||
+            hwnd == window.hwnd || !IsWindowVisible(hwnd) || state || !EqualRect(&target, &mask))
+            throw std::runtime_error("cover is not the visible test window");
+        checkPoints(target, hwnd);
+    }
+
+    static void checkPoints(const RECT& rect, HWND expected) {
+        for (LONG i = 1; i <= 3; ++i) {
+            POINT point{rect.left + (rect.right - rect.left) * i / 4, rect.top + (rect.bottom - rect.top) / 2};
+            if (WindowFromPoint(point) != expected) throw std::runtime_error("unexpected window at sample point");
+        }
+    }
+
+    void remove(const Fixture& window) {
+        stage = "remove-cover";
+        verify(window);
+        winrt::check_bool(DestroyWindow(hwnd));
+        hwnd = nullptr;
+        check_hresult(DwmFlush());
+        window.verify();
+        RECT rect{};
+        winrt::check_bool(GetWindowRect(window.hwnd, &rect));
+        checkPoints(rect, window.hwnd);
+    }
+};
+
 struct Probe {
     com_ptr<ID3D11Device> device;
     com_ptr<ID3D11DeviceContext> context;
@@ -121,7 +181,8 @@ struct Probe {
     }
 
     void expect(const Fixture& window, const Direct3D11CaptureFramePool& pool, SizeInt32& size,
-                int width, int height, COLORREF fill, unsigned expected, const char* phase) {
+                int width, int height, COLORREF fill, unsigned expected, const char* phase,
+                const Cover* cover = nullptr) {
         stage = phase;
         ULONGLONG start = GetTickCount64(), repaint = 0;
         unsigned rejected = 0;
@@ -129,6 +190,7 @@ struct Probe {
             MSG msg{};
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
             window.verify();
+            if (cover) cover->verify(window);
             if (GetTickCount64() >= repaint) {
                 window.draw(fill);
                 repaint = GetTickCount64() + 80;
@@ -167,6 +229,7 @@ struct Probe {
             source = nullptr;
             frame.Close();
             if (matches >= 2) {
+                if (cover) cover->verify(window);
                 lastTime = stamp;
                 std::printf("WGC %s %dx%d rgb=%06X stamp=%lld matches=%u rejected=%u elapsed_ms=%llu\n",
                     phase, width, height, expected, static_cast<long long>(stamp), matches, rejected, GetTickCount64() - start);
@@ -196,6 +259,13 @@ struct Probe {
                     winrt::check_bool(SetWindowPos(window.child, nullptr, 0, 0, 480, 270,
                         SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER));
                 expect(window, pool, size, 480, 270, RGB(0, 255, 0), 0x00ff00, "resized");
+                if (!window.cloaked) {
+                    Cover cover;
+                    cover.show(window);
+                    expect(window, pool, size, 480, 270, RGB(0, 255, 255), 0x00ffff, "covered", &cover);
+                    cover.remove(window);
+                    expect(window, pool, size, 480, 270, RGB(255, 0, 255), 0xff00ff, "uncovered");
+                }
             } else {
                 expect(window, pool, size, 480, 270, RGB(0, 0, 255), 0x0000ff, "reattached");
             }
@@ -242,7 +312,7 @@ int main(int argc, char**) {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         exercise(false);
         exercise(true);
-        std::puts("PASS WGC fixture: visible and cloaked, first, resize, stop, reattach, release");
+        std::puts("PASS WGC fixture: visible and cloaked, first, resize, cover, uncover, stop, reattach, release");
         return 0;
     } catch (winrt::hresult_error const& error) {
         const auto code = error.code();

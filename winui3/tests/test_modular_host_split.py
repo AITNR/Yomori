@@ -184,6 +184,18 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn("session.Close();\n        pool.Close();", native)
         self.assertLess(native.index("probe.attach(window, false)"), native.index("probe.attach(window, true)"))
 
+    def test_occlusion_uses_a_separate_opaque_window_without_capturing_it(self):
+        native = (TESTS / "host_split_wgc.cpp").read_text(encoding="utf-8-sig")
+        self.assertEqual(native.count("interop->CreateForWindow("), 1)
+        cover = native.split("struct Cover {", 1)[1].split("struct Probe {", 1)[0]
+        for check in ("GetStockObject(BLACK_BRUSH)", "!EqualRect(&target, &mask)", "WindowFromPoint(point) != expected",
+                      "checkPoints(target, hwnd)", "checkPoints(rect, window.hwnd)", "DwmFlush()"):
+            self.assertIn(check, cover)
+        self.assertNotRegex(cover, r"CreateForWindow|CreateForMonitor|GraphicsCaptureItem")
+        order = [native.index(step) for step in ('"resized"', 'cover.show(window)', '"covered", &cover',
+                                                'cover.remove(window)', '"uncovered"', '"reattached"')]
+        self.assertEqual(order, sorted(order))
+
     def test_cloaked_capture_keeps_the_child_hidden_and_checks_ownership(self):
         native = (TESTS / "host_split_wgc.cpp").read_text(encoding="utf-8-sig")
         self.assertIn("exercise(false);", native)
