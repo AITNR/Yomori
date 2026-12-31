@@ -93,7 +93,7 @@ internal sealed partial class WorkspaceWindow : Window
         _online.Children.Add(Row(ButtonFor("添加任务", () => SaveTaskAsync(false)), ButtonFor("保存所选任务", () => SaveTaskAsync(true)),
             ButtonFor("放弃草稿", DiscardAsync)));
         AddRuleControls();
-        _online.Children.Add(Row(_tasks, _time));
+        _online.Children.Add(Row(_tasks, _time, ButtonFor("复制所选任务", CopyTaskAsync)));
         _online.Children.Add(Row(_channel, ButtonFor("添加时段", AddSlotAsync), ButtonFor("追加到所选时段", () => EditEntryAsync("append-entry"))));
         AddStepControls();
         AddQueueControls();
@@ -396,6 +396,14 @@ internal sealed partial class WorkspaceWindow : Window
         ClearDrafts(task: true, slot: false);
         if (!_slotRevision.HasValue) _tasks.SelectedIndex = Array.FindIndex(View.Tasks, t => t.Id == reply.ObjectId);
         LoadTaskFields();
+    }
+    private async Task CopyTaskAsync()
+    {
+        RequireClean();
+        var task = SelectedTask ?? throw new InvalidOperationException("请先选择任务。");
+        var reply = await SendAsync(new("copy-task", Guid.NewGuid(), View.Revision, task.Id));
+        _tasks.SelectedIndex = Array.FindIndex(View.Tasks, t => t.Id == reply.ObjectId);
+        _message.Text = "已复制到任务库，未添加到任何时段。副本的启动参数需单独授权。";
     }
     private async Task AddSlotAsync()
     {

@@ -23,7 +23,7 @@ internal sealed partial class WorkspaceWindow
         panel.Children.Add(Row(ButtonFor("设置脚本日志", EditLogAsync), ButtonFor("主任务参数", () => ArgumentsAsync(false)),
             ButtonFor("子任务参数", () => ArgumentsAsync(true))));
         panel.Children.Add(Row(ButtonFor("向目标通道追加等待", () => DurationAsync(true)),
-            ButtonFor("设置所选任务超时", () => DurationAsync(false))));
+            ButtonFor("修改已有等待", () => DurationAsync(true, true)), ButtonFor("设置所选任务超时", () => DurationAsync(false))));
         panel.Children.Add(Text(13, "脚本子任务从父任务启动时计时。同一秒到期时按列表顺序执行，父任务结束后取消尚未完成的子任务。"));
         panel.Children.Add(Row(_children, ButtonFor("添加", () => ChildDialogAsync(false)), ButtonFor("编辑", () => ChildDialogAsync(true))));
         panel.Children.Add(Row(ButtonFor("子任务上移", () => ChangeChildAsync(-1)), ButtonFor("子任务下移", () => ChangeChildAsync(1)),
@@ -66,20 +66,26 @@ internal sealed partial class WorkspaceWindow
             _message.Text = reply.Arguments?.Approved == true ? "已授权本次使用此程序和参数。" : "已撤销参数授权。";
         }
     }
-    private async Task DurationAsync(bool wait)
+    private async Task DurationAsync(bool wait, bool edit = false)
     {
         RequireClean();
         var id = (wait ? EditingSlot?.Id : SelectedTask?.Id) ?? throw new InvalidOperationException("请选择时段或任务。");
-        var channel = wait ? TargetChannel : null;
+        var entry = edit ? SelectedEntry : null;
+        if (edit && entry?.Id != "") throw new InvalidOperationException("请先在队列中选择等待项。");
+        var channel = entry?.Channel ?? (wait ? TargetChannel : null);
+        var revision = View.Revision;
+        var scope = wait ? _scope : null;
         var value = new TextBox { Header = wait ? "等待秒数（1 至 3600）" : "超时分钟数（0 为不限时，最多 10080）",
-            Text = wait ? "30" : SelectedTask!.TimeoutMinutes.ToString() };
-        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = wait ? "追加等待" : "设置任务超时",
+            Text = wait ? (entry?.Seconds ?? 30).ToString() : SelectedTask!.TimeoutMinutes.ToString() };
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = entry != null ? $"{ChannelName(entry.Channel)} · 修改第 {entry.Index + 1} 步等待" : wait ? "追加等待" : "设置任务超时",
             Content = value, PrimaryButtonText = "保存", CloseButtonText = "取消" };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
         if (!int.TryParse(value.Text, out int number) || number < (wait ? 1 : 0) || number > (wait ? 3600 : 10080))
             throw new InvalidOperationException("请填写范围内的整数。");
-        await SendAsync(new(wait ? "append-wait" : "timeout", Guid.NewGuid(), View.Revision, id,
-            Channel: channel, Scope: wait ? _scope : null, Seconds: wait ? number : 60 * number));
+        if (entry?.Seconds == number) return;
+        await SendAsync(new(edit ? "edit-wait" : wait ? "append-wait" : "timeout", Guid.NewGuid(), revision, id, entry?.Id,
+            FromChannel: entry?.Channel, Index: entry?.Index,
+            Channel: channel, Scope: scope, Seconds: wait ? number : 60 * number));
     }
     private async Task ChildDialogAsync(bool edit)
     {

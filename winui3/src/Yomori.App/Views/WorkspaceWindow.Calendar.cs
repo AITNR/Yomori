@@ -40,7 +40,7 @@ internal sealed partial class WorkspaceWindow
             ButtonFor("恢复继承", () => OverrideAsync(false))));
         _ruleSlots.SelectionChanged += (_, _) => { if (!_rendering) RenderEntries(); };
         _online.Children.Add(Row(ButtonFor("修改时刻", RetimeSlotAsync), ButtonFor("时段上移", () => MoveSlotAsync(-1)),
-            ButtonFor("时段下移", () => MoveSlotAsync(1))));
+            ButtonFor("时段下移", () => MoveSlotAsync(1)), ButtonFor("复制时段", CopySlotAsync)));
     }
     private Task MoveSlotAsync(int delta)
     {
@@ -106,10 +106,43 @@ internal sealed partial class WorkspaceWindow
             if (!response.More) return rule with { Slots = slots.ToArray() };
         }
     }
+    private static string ChosenScope(int index, string date) => index switch
+    {
+        0 => "daily", 8 => date.Trim(), >= 1 and <= 7 => $"week-{index - 1}",
+        _ => throw new InvalidOperationException("请选择规则类型。")
+    };
+    private async Task CopySlotAsync()
+    {
+        RequireClean();
+        var slot = EditingSlot ?? throw new InvalidOperationException("请先载入规则并选择时段。");
+        var revision = View.Revision;
+        var source = _scope;
+        var basis = new ComboBox { Header = "复制到", ItemsSource = _basis.ItemsSource };
+        basis.SelectedIndex = source == "daily" ? 0 : source.StartsWith("week-", StringComparison.Ordinal) ? source[5] - '0' + 1 : 8;
+        var date = new TextBox { Header = "指定日期（yyyy-MM-dd）", MaxLength = 10,
+            Text = basis.SelectedIndex == 8 ? source : View.TodayKey ?? "", IsEnabled = basis.SelectedIndex == 8 };
+        basis.SelectionChanged += (_, _) => date.IsEnabled = basis.SelectedIndex == 8;
+        var time = new TextBox { Header = "副本时刻（HH:mm，留空仅手动启动）", MaxLength = 5 };
+        var form = new StackPanel { Spacing = 8 };
+        form.Children.Add(Text(14, SlotLabel(slot)));
+        form.Children.Add(basis); form.Children.Add(date); form.Children.Add(time);
+        form.Children.Add(Text(13, "保留队列和任务引用。若目标沿用上级安排，复制后仅使用新时段。若目标是休息日，复制后将恢复安排。"));
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "复制整个时段", Content = form,
+            PrimaryButtonText = "确认复制", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        var scope = ChosenScope(basis.SelectedIndex, date.Text);
+        var reply = await SendAsync(new("copy-slot", Guid.NewGuid(), revision, slot.Id, scope,
+            Time: string.IsNullOrWhiteSpace(time.Text) ? null : time.Text.Trim(), Enabled: true, Scope: source));
+        var target = await ReadRuleAsync(View, scope);
+        _basis.SelectedIndex = basis.SelectedIndex;
+        if (basis.SelectedIndex == 8) _date.Text = date.Text;
+        RenderRule(target);
+        _ruleSlots.SelectedIndex = Array.FindIndex(_editing, s => s.Id == reply.ObjectId);
+    }
     private async Task LoadRuleAsync()
     {
         RequireClean();
-        var scope = _basis.SelectedIndex switch { 0 => "daily", 8 => _date.Text.Trim(), _ => $"week-{_basis.SelectedIndex - 1}" };
+        var scope = ChosenScope(_basis.SelectedIndex, _date.Text);
         RenderRule(await ReadRuleAsync(View, scope));
     }
     private void RenderRule(RuleView rule)

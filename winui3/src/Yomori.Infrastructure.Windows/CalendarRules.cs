@@ -76,6 +76,15 @@ public sealed partial class LocalCalendar
                     if (source == null || index is not int position || position < 0 || position >= source.Entries.Count ||
                         source.Entries[position].TaskId != task) throw new InvalidOperationException("原通道、任务或顺序已改变。");
                     entry = source.Entries[position];
+                    if (method == "edit-wait")
+                    {
+                        if (entry.TaskId.Length != 0 || channel != fromChannel || seconds is not (>= 1 and <= 3600))
+                            throw new InvalidOperationException("请选择原通道的等待项，填写 1 至 3600 秒。");
+                        if (entry.WaitSeconds == seconds.Value) throw new InvalidOperationException("等待时长没有改变。");
+                        entry.WaitSeconds = seconds.Value;
+                        Persist(doc, before.Revision);
+                        return;
+                    }
                     if (method == "toggle-entry")
                     {
                         if (enabled == null || !CalendarEntryRules.CanSetEnabled(source.Entries, position, enabled.Value))

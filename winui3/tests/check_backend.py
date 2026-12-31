@@ -339,11 +339,32 @@ try:
     assert children() == [first]
     local_edit("undo", Target=deleted)
     assert children() == [last, first]
+    clone_op = uuid.uuid4().hex
+    clone_revision = call("snapshot")["Snapshot"]["Revision"]
+    clone = local_edit("copy-task", Target=parent, op=clone_op)["ObjectId"]
+    assert clone != parent and write("copy-task", clone_revision, op=clone_op, Target=parent)["ObjectId"] == clone
+    copied = next(t for t in call("snapshot")["Snapshot"]["Tasks"] if t["Id"] == clone)
+    assert [c["Name"] for c in copied["Children"]] == [last["Name"], first["Name"]]
+    assert {c["Id"] for c in copied["Children"]}.isdisjoint({last["Id"], first["Id"]})
+    local_edit("undo", Target=clone_op)
+    assert children() == [last, first] and all(t["Id"] != clone for t in call("snapshot")["Snapshot"]["Tasks"])
     queue = local_edit("save-slot", Name=parent)["ObjectId"]
     local_edit("append-wait", Target=queue, Seconds=3601, error="rejected")
     local_edit("append-wait", Target=queue, Seconds=1, Destination=0)
     local_edit("append-wait", Target=queue, Seconds=120, Destination=1)
     local_edit("toggle-entry", Target=queue, Name="", FromChannel="", Index=1, Enabled=False)
+    def local_queue():
+        slots = call("calendar-rule", Scope="daily")["Calendar"]["Slots"]
+        return next(s for s in slots if s["Id"] == queue)["Queues"][0]
+    saved = local_queue()
+    wait_edit = uuid.uuid4().hex
+    local_edit("edit-wait", Target=queue, Name=parent, FromChannel="", Index=2, Seconds=10, error="rejected")
+    local_edit("edit-wait", Target=queue, Name="", FromChannel="", Index=1, Seconds=0, error="rejected")
+    local_edit("edit-wait", Target=queue, Name="", FromChannel="", Index=1, Seconds=3600, op=wait_edit)
+    assert local_queue() == dict(saved, Waits=[1, 3600, 0])
+    local_edit("undo", Target=wait_edit)
+    assert local_queue() == saved
+    print("PASS task copy with distinct child IDs, replay, disabled wait edit and undo", flush=True)
     profile = call("snapshot")["Snapshot"]["Profile"]
     assert not profile["TaskNotices"]
     local_edit("profile", Version=profile["Version"], Target="task-notices", Enabled=True)
@@ -738,6 +759,19 @@ try:
         edit("undo", Target=retime)
         assert rule("daily")["Slots"] == prior_slots
         print("PASS retime and move a multi-channel slot, reject conflicts and undo both edits", flush=True)
+        edit("copy-slot", Target=mixed, Scope="daily", Name=day, error="rejected")
+        edit("copy-slot", Target=mixed, Scope="daily", Name="daily", Time=taken, Enabled=True, error="rejected")
+        assert not rule(day)["Defined"]
+        duplicate_op = uuid.uuid4().hex
+        duplicate = edit("copy-slot", Target=mixed, Scope="daily", Name=day, Enabled=True, op=duplicate_op)["ObjectId"]
+        assert duplicate != mixed and snap()["Today"] == [dict(next(s for s in prior_slots if s["Id"] == mixed), Id=duplicate)]
+        order_copy = uuid.uuid4().hex
+        edit("toggle-queue", Target=duplicate, Scope=day, Channel="test", Enabled=False, op=order_copy)
+        assert not snap()["Today"][0]["Queues"][1]["Enabled"] and queues() == original
+        edit("undo", Target=order_copy)
+        edit("undo", Target=duplicate_op)
+        assert not rule(day)["Defined"] and rule("daily")["Slots"] == prior_slots
+        print("PASS copy multi-channel slot into date override, independent queues and undo to inheritance", flush=True)
         edit("move-entry", Target=mixed, FromChannel="", Index=0, Name=alt, Channel="test", error="rejected")
         move = uuid.uuid4().hex
         edit("move-entry", op=move, Target=mixed, FromChannel="", Index=1, Name=alt, Channel="test", Destination=0)

@@ -35,6 +35,28 @@ public sealed partial class LocalCalendar
         {
             case "save-task": result = SaveTask(revision, target, name, executable); break;
             case "save-slot": result = SaveSlot(revision, target, name, time, enabled, channel, scope); break;
+            case "copy-task":
+                var copy = new TaskLibrarySession(_store);
+                if (copy.Document.Revision != revision) throw new InvalidOperationException("任务库已改变。");
+                copy.Select(target ?? "");
+                copy.Duplicate();
+                copy.Save();
+                result = copy.SelectedId ?? throw new InvalidDataException("未取得副本标识。");
+                break;
+            case "copy-slot":
+                if (enabled != true || string.IsNullOrWhiteSpace(name))
+                    throw new InvalidOperationException("请确认复制到哪条规则。");
+                var copied = before.Copy();
+                var source = Rule(copied, scope) ?? throw new InvalidOperationException("原规则已改变。");
+                var duplicate = RequireSlot(source, target).Copy();
+                var destinationSlots = Rule(copied, name, create: true)!;
+                ValidateTime(destinationSlots, null, time);
+                duplicate.Id = Guid.NewGuid().ToString("N");
+                duplicate.Time = time;
+                destinationSlots.Add(duplicate);
+                Persist(copied, revision);
+                result = duplicate.Id;
+                break;
             case "retime-slot": case "move-slot":
                 var doc = before.Copy();
                 var slots = Rule(doc, scope) ?? throw new InvalidOperationException("该规则尚未设置。");
@@ -64,7 +86,7 @@ public sealed partial class LocalCalendar
                 library.Delete(target ?? "");
                 break;
             case "delete-slot": case "rest-day": case "reset-rule": case "append-entry":
-            case "remove-entry": case "move-entry": case "toggle-queue": case "append-wait": case "toggle-entry":
+            case "remove-entry": case "move-entry": case "toggle-queue": case "append-wait": case "edit-wait": case "toggle-entry":
                 ChangeRule(before, scope, method, target, name, channel, fromChannel, index, destination, enabled, seconds);
                 break;
             case "import-calendar": Import(before, target); break;

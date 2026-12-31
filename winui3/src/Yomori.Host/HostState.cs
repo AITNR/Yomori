@@ -347,6 +347,7 @@ internal sealed partial class HostState : IDisposable
                     return SurfaceControl(id, c, peer);
                 case "surface-prepare": case "surface-connect":
                 case "complete-wizard": case "profile": case "remove-channel": case "open-desktop":
+                case "copy-slot": case "copy-task": case "edit-wait":
                 case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
                 case "undo": case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
@@ -440,6 +441,7 @@ internal sealed partial class HostState : IDisposable
                     Changed("desktop-open", entry.ObjectId);
                     return Describe(id, entry);
                 case "save-task": case "save-slot": case "automatic": case "undo":
+                case "copy-slot": case "copy-task": case "edit-wait":
                 case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
                 case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
