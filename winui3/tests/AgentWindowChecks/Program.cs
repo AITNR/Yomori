@@ -897,6 +897,7 @@ try
         "Relative mouse call payload changed in flight");
     fourth.Reply(sentRelative, true, "");
     Require((await relativeTask).Ok, "Relative mouse reply failed");
+    Require(!server.SendRelativeMouse(12, 13, expectedGeneration: "stale"), "Relative movement accepted obsolete generation");
     Require(server.SendRelativeMouse(-25, 14, downMask: RelativeMouseButtons.Left, wheel: -120), "Agent 3.2.20+ rejected relative mouse stream");
     Require(fourth.Read() is RelMouseFrame { Dx: -25, Dy: 14, Down: RelativeMouseButtons.Left, Up: 0, Wheel: -120, ReleaseAll: false },
         "Relative mouse stream frame changed in flight");

@@ -694,9 +694,11 @@ public sealed partial class AgentSessionServer : IDisposable
         string.Equals(session.Implementation, "rust", StringComparison.OrdinalIgnoreCase) &&
         AgentVersionInfo.IsAtLeast(session.Version, MinimumRelativeMouseVersion);
 
-    public bool SendRelativeMouse(int dx, int dy, int downMask = 0, int upMask = 0, int wheel = 0, bool releaseAll = false)
+    public bool SendRelativeMouse(int dx, int dy, int downMask = 0, int upMask = 0, int wheel = 0, bool releaseAll = false,
+        string? expectedGeneration = null)
     {
         if (_session is not { IsFresh: true } session ||
+            (expectedGeneration != null && session.Generation != expectedGeneration) ||
             !string.Equals(session.Implementation, "rust", StringComparison.OrdinalIgnoreCase) ||
             !AgentVersionInfo.IsAtLeast(session.Version, MinimumRelativeMouseVersion))
         {

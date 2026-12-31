@@ -172,7 +172,7 @@ public static class GraphicsWorker
         public string? Gesture(GraphicsControl message)
         {
             if (target.InputLocked || !Created || message.Gesture is not { } input || message.Lease == Guid.Empty || _lease != message.Lease ||
-                Environment.TickCount64 - _renewed >= 6000 || input.Kind == "claim" || !ManualInput.Current(input, message.Peer)) return "rejected";
+                Environment.TickCount64 - _renewed >= 6000 || input.Kind is "claim" or "claim-relative" or "relative" || !ManualInput.Current(input, message.Peer)) return "rejected";
             if (_hold != null || input.Kind is "track" or "release") return "rejected";
             bool Current() => _lease == message.Lease && Environment.TickCount64 - _renewed < 6000 &&
                 ManualInput.Focused(input.Window, message.Peer) &&

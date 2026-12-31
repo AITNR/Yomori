@@ -46,17 +46,40 @@ internal sealed partial class HostState
             };
             if (!ready || view.Error != null) return Failure(id, "stale", "input", "没有可操作的画面。", "请确认当前连接和首帧。");
             ExpireManualGrant();
-            if (gesture.Kind == "claim")
+            if (gesture.Kind is "claim" or "claim-relative")
             {
                 if (_manualGrant != null) return Failure(id, "busy", "input", "已有窗口持有手动输入授权。", "请先在原窗口关闭输入或等待授权到期。");
                 try { _config.CheckCurrent(); }
                 catch (InvalidOperationException) { return Failure(id, "stale", "input", "通道配置已变化。", "请重新核对通道。"); }
+                string? motion = null;
+                if (gesture.Kind == "claim-relative")
+                {
+                    var agent = _agent?.All.FirstOrDefault(a => a.Channel == c.Channel);
+                    if (agent == null || _config.AgentReadiness(agent) != "ready" ||
+                        (motion = agent.MotionGeneration(session.Target)) == null)
+                        return Failure(id, "denied", "input", "相对移动需要本机目标会话的空闲 Rust 代理。", "请核对账户、端口、会话、版本及代理授权。");
+                }
                 var token = Guid.NewGuid();
-                _manualGrant = new(token, peer, gesture.Window, c.Instance, c.Lease, c.Binding, Environment.TickCount64);
+                _manualGrant = new(token, peer, gesture.Window, c.Instance, c.Lease, c.Binding, Environment.TickCount64, motion);
                 return new(id, Position, ObjectId: token.ToString("N"));
             }
             if (_manualGrant?.Matches(c.Target, peer, gesture.Window, c.Instance, c.Lease, c.Binding, Environment.TickCount64) != true)
                 return Failure(id, "denied", "input", "手动输入授权已过期或已移交。", "请重新核对画面并开启输入。");
+            if (gesture.Kind == "relative" || _manualGrant.MotionGeneration != null)
+            {
+                var grant = _manualGrant;
+                if (gesture.Kind != "relative" || !grant.AcceptMotion(c.Index, gesture.X, gesture.Y))
+                    return Failure(id, "stale", "input", "移动序号或控制方式已变化。", "请重新开启输入。");
+                _manualGrant = null;
+                try { _config.CheckCurrent(); }
+                catch (InvalidOperationException) { return Failure(id, "stale", "input", "通道配置已变化。", "请重新核对通道。"); }
+                var agent = _agent?.All.FirstOrDefault(a => a.Channel == c.Channel);
+                if (agent == null || !ManualInput.Current(gesture, peer) || !agent.MoveRelative(session.Target,
+                    grant.MotionGeneration!, (int)gesture.X, (int)gesture.Y))
+                    return Failure(id, "stale", "input", "无法确认相对移动投递，已停止授权。", "请核对代理会话，勿重复发送。");
+                _manualGrant = grant with { Sequence = grant.Sequence + 1 };
+                return new(id, Position);
+            }
             if (follow)
             {
                 if (_inputOperation != c.Operation || _pointer is not { } pointer || pointer.Window != gesture.Window ||

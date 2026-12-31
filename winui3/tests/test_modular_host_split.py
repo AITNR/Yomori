@@ -292,6 +292,20 @@ class HostSplitChecks(unittest.TestCase):
         for forbidden in ("Save(", "Write(", "Start(", "Dispatch(", "Changed("):
             self.assertNotIn(forbidden, read)
 
+    def test_relative_motion_is_scoped_to_the_original_agent_and_never_sends_buttons(self):
+        src = WINUI / "src"
+        gate = (src / "Yomori.Host/HostState.Input.cs").read_text("utf8")
+        self.assertLess(gate.index("grant.AcceptMotion"), gate.index("agent.MoveRelative"))
+        self.assertLess(gate.index("_manualGrant?.Matches"), gate.index("agent.MoveRelative"))
+        agent = (src / "Yomori.Infrastructure.Windows/WorkspaceAgent.cs").read_text("utf8")
+        for check in ("RdpTargets.IsLocal(target.Host)", "MotionGeneration(target) == generation",
+                      "_server.SendRelativeMouse(dx, dy, expectedGeneration: generation)"):
+            self.assertIn(check, agent)
+        server = (src / "Yomori.App/Services/AgentSessionServer.cs").read_text("utf8").split("public bool SendRelativeMouse", 1)[1]
+        self.assertLess(server.index("session.Generation != expectedGeneration"), server.index("session.Send("))
+        rollback = (TESTS / "check_workspace_rollback.py").read_text("utf8")
+        self.assertLess(rollback.index("uninstall blocked with locked host"), rollback.index("restore-ancestor"))
+
     def test_manual_grant_is_ephemeral_and_tasks_take_priority(self):
         src = WINUI / "src"
         host = (src / "Yomori.Host/HostState.cs").read_text("utf8")

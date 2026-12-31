@@ -116,6 +116,7 @@ code:
 | 如何复核无前端时的日历优先级和慢订阅？ | check_backend.py 的 competing_rules 用同一到期分钟核对四个独立后台。slow watch 检查命令行订阅暂停读取后，跨代次恢复完整快照。 |
 | 如何区分仅停脚本与停止通道？ | check_backend.py 核对目标命令、stopScriptOnly 和 emergency 帧，检查重复请求与明确升级。Rust 代理用例核对相同命令的终态。 |
 | 如何验证工作区只读预检？ | 复查 LocalCalendar.SelectQueues 和 Prepare 共用路径。check_backend.py 比较日历字节，分别验证离线队列、本机队列、旧版本和忙碌状态。 |
+| 如何复查单路相对移动？ | 核对 ManualGrant.AcceptMotion 及 WorkspaceAgent.MotionGeneration，确认序号与目标绑定。HeldGestureProbe 检查边界，AgentWindowChecks 的假代理检查旧代次拒绝。 |
 | 如何核实输入到期与卸载保护？ | HeldGestureProbe 检查 60 秒边界、进程、窗口和挂载身份。check_workspace_rollback.py 核对候选卸载器在后台文件锁定时拒绝，解锁后复查工作区与配置摘要。 |
 | 工作区更新失败后怎么核对文件？ | 后台归档的 package-recovery.log 记录本地临时包下载中断、摘要不符、预览失效、取消、版本标记锁定回滚与重试。真实镜像故障另验。 |
 | 如何核对同一工作区的并发编辑？ | check_workspace_ui.py 同时打开两个候选前端，检查保存冲突后草稿、任务与后台代次。check_backend.py 检查 TodayScope、ExpectedDay、配置版本和跨通道移动撤销。 |

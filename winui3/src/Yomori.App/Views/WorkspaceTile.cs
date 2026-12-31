@@ -29,12 +29,12 @@ internal sealed class WorkspaceTile
     internal SwapChainPanel Picture => _panel;
     internal bool CanInput => !_observer && !_closed && !_failed && _mounted && _panel.IsLoaded && _panel.Visibility == Visibility.Visible &&
         (_target.Mode == "direct_gpu" ? _verified : _capture?.PresentedFrames > 0);
-    internal async Task<string> ClaimAsync(long window)
+    internal async Task<string> ClaimAsync(long window, bool relative)
     {
         if (!CanInput) throw new InvalidOperationException("请等待当前画面就绪。");
         var command = new Command("manual-input", Guid.NewGuid(), Enabled: true, Channel: _target.Channel,
             Instance: _target.Instance, Lease: _lease, Binding: _binding,
-            Gesture: new(window, Environment.TickCount64, "claim", 0, 0));
+            Gesture: new(window, Environment.TickCount64, relative ? "claim-relative" : "claim", 0, 0));
         var reply = await _client.SendAsync(command, Epoch);
         if (reply.Error is { } error) throw new InvalidOperationException(error.Message + " " + error.Action);
         return reply.ObjectId ?? throw new InvalidOperationException("未取得输入授权。");

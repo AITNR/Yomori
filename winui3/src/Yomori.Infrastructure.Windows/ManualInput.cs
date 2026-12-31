@@ -19,7 +19,8 @@ public static class ManualInput
         if (!Focused(gesture.Window, peer) || unchecked(Environment.TickCount64 - gesture.Issued) is < 0 or > 350) return false;
         return gesture.Kind switch
         {
-            "claim" => gesture.Key == 0 && gesture.X == 0 && gesture.Y == 0,
+            "relative" => gesture.Key == 0,
+            "claim" or "claim-relative" => gesture.Key == 0 && gesture.X == 0 && gesture.Y == 0,
             "left" or "right" or "hold-left" or "hold-right" or "track" or "release" => gesture.Key == 0 && gesture.X is >= 0 and <= 1 && gesture.Y is >= 0 and <= 1,
             "key" or "hold-key" or "ctrl-key" or "shift-key" => gesture.X == 0 && gesture.Y == 0 &&
                 gesture.Key is 8 or 9 or 13 or 32 or (>= 37 and <= 40) or (>= 48 and <= 57) or (>= 65 and <= 90),

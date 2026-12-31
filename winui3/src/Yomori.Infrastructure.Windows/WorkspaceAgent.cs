@@ -110,6 +110,15 @@ public sealed class WorkspaceAgent : IDisposable
             throw new InvalidOperationException("目标代理离线、忙碌或会话和能力不匹配，请核对独立通道。");
         return generation;
     }
+    public string? MotionGeneration(GraphicsTarget target)
+    {
+        var generation = _server.CurrentGeneration;
+        return generation != null && target.Channel == Channel && !target.InputLocked && RdpTargets.IsLocal(target.Host) &&
+            string.Equals(target.User, _target.Account, StringComparison.OrdinalIgnoreCase) && _server.SupportsRelativeMouse &&
+            Readiness(generation) == "ready" ? generation : null;
+    }
+    public bool MoveRelative(GraphicsTarget target, string generation, int dx, int dy) =>
+        MotionGeneration(target) == generation && _server.SendRelativeMouse(dx, dy, expectedGeneration: generation);
     public bool CanStopScript(string generation) => _server.Implementation == "rust" &&
         Version.TryParse(_server.AgentVersion, out var version) && version >= new Version(3, 2, 29) &&
         _server.SupportsConditionalTerminal && _server.IsCurrentGeneration(generation);

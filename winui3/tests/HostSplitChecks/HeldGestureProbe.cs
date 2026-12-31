@@ -29,6 +29,12 @@ internal static class HeldGestureProbe
         Require(!Valid(grant with { Lease = Guid.NewGuid() }) && !Valid(grant with { Instance = Guid.NewGuid() }));
         Require(!Valid(grant with { Binding = Guid.NewGuid() }) && !Valid(grant with { Token = Guid.NewGuid() }));
         Console.WriteLine("PASS manual grant expiry, peer, window, binding, instance and lease");
+        var motion = grant with { MotionGeneration = "agent", Sequence = 3 };
+        Require(!grant.AcceptMotion(1, 1, 2) && motion.AcceptMotion(4, -2048, 2048));
+        Require(!motion.AcceptMotion(3, 1, 2) && !motion.AcceptMotion(5, 1, 2));
+        Require(!motion.AcceptMotion(4, double.NaN, 0) && !motion.AcceptMotion(4, 2049, 0));
+        Require(!motion.AcceptMotion(4, .5, 1) && !motion.AcceptMotion(4, 0, 0));
+        Console.WriteLine("PASS relative movement sequence, bounds and grant isolation");
         var held = Start();
         Require(held.Begin() == null && held.Update(40, 40, .5, .6, false) == null);
         Require(held.Update(50, 10, 0, 0, false) == null && events.Count == 2);

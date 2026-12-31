@@ -197,6 +197,13 @@ def exercise(scratch, old, new, installed):
         assert sentinel.read_bytes() == b'{"sentinel":"latest"}'
         assert kept == {file.relative_to(data): digest(file) for file in data.rglob('*') if file.is_file()}
         print('PASS candidate uninstall blocked with locked host, retry preserved workspace and config', flush=True)
+        # The later interrupted-run exercise needs the installed ancestor alongside the portable one.
+        install(old[1], target, 'restore-ancestor')
+        for relative, expected in old[2].items():
+            assert digest(target / relative) == expected, ('restored ancestor', relative)
+        assert not [p for p in new[2].keys() - old[2].keys() if (target / p).exists()]
+        assert sentinel.read_bytes() == b'{"sentinel":"latest"}' and protected() == before
+        print('PASS restored verified installed ancestor for interrupted rollback', flush=True)
 
 
 if __name__ == '__main__':
