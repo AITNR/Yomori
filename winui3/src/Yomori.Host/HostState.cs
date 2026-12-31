@@ -402,6 +402,13 @@ internal sealed partial class HostState : IDisposable
                     ShuttingDown = c.Method == "shutdown";
                     Changed(c.Method, null);
                     return new(id, Position);
+                case "stop-script":
+                    if (c.Target == null || string.IsNullOrEmpty(c.Channel) || string.IsNullOrEmpty(c.Name) || c.Enabled != true ||
+                        _agent?.All.FirstOrDefault(a => a.Channel == c.Channel) is not { } endpoint ||
+                        !_owner.StopScript(c.Target, c.Channel, c.Name, endpoint.CanStopScript))
+                        return Failure(id, "stale", "stop", "当前命令已变化或代理不支持仅停脚本。", "请刷新并确认使用 Rust 3.2.29 或更新的代理。");
+                    Changed("script-stop-requested", c.Target);
+                    return new(id, Position, ObjectId: c.Target);
                 case "stop":
                     if (c.Target == null || !_owner.Stop(c.Target, c.Channel))
                         return Failure(id, "stale", "stop", "该批次或通道未运行。", "请刷新后核对批次。");

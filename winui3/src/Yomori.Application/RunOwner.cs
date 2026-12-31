@@ -8,7 +8,7 @@ public sealed record Work(string Batch, string Slot, string Claim, IReadOnlyList
 public sealed record Completion(string State, int? ExitCode, string? Reason);
 public interface IExecutor
 {
-    Task<Completion> ExecuteAsync(Work work, CancellationToken stop);
+    Task<Completion> ExecuteAsync(Work work, CancellationToken stop, Func<bool> scriptOnly);
 }
 public interface ICalendar
 {
@@ -26,7 +26,10 @@ public interface INoticeSink
 // part of that queue. Only the matching session can publish its terminal result.
 public sealed class RunOwner(ICalendar calendar, IExecutor executor, TimeProvider clock)
 {
-    private sealed record Session(Work Work, RunCommandRequest Command, CancellationTokenSource Stop);
+    private sealed record Session(Work Work, RunCommandRequest Command, CancellationTokenSource Stop)
+    {
+        public volatile bool ScriptOnly;
+    }
     private sealed class Batch(string id)
     {
         public string Id { get; } = id;
@@ -35,14 +38,23 @@ public sealed class RunOwner(ICalendar calendar, IExecutor executor, TimeProvide
     }
     private Batch? _current;
     public string? ActiveBatch => _current?.Id;
+    public bool StopScript(string batch, string channel, string command, Func<string, bool> supports)
+    {
+        if (_current is not { } active || active.Id != batch || !active.Pending.TryGetValue(channel, out var session) ||
+            session.Work.Command != command || session.Work.Generation is not { } generation || !supports(generation)) return false;
+        if (session.Stop.IsCancellationRequested) return session.ScriptOnly;
+        session.ScriptOnly = true;
+        session.Stop.Cancel();
+        return true;
+    }
     public bool Stop(string batch, string? channel)
     {
         if (_current is not { } active || active.Id != batch) return false;
         if (channel == null)
         {
-            foreach (var session in active.Pending.Values) session.Stop.Cancel();
+            foreach (var session in active.Pending.Values) { session.ScriptOnly = false; session.Stop.Cancel(); }
         }
-        else if (active.Pending.TryGetValue(channel, out var selected)) selected.Stop.Cancel();
+        else if (active.Pending.TryGetValue(channel, out var selected)) { selected.ScriptOnly = false; selected.Stop.Cancel(); }
         else return false;
         return true;
     }
@@ -80,7 +92,7 @@ public sealed class RunOwner(ICalendar calendar, IExecutor executor, TimeProvide
             _ = Task.Run(async () =>
             {
                 Completion result;
-                try { result = await executor.ExecuteAsync(session.Work, session.Stop.Token); }
+                try { result = await executor.ExecuteAsync(session.Work, session.Stop.Token, () => session.ScriptOnly); }
                 catch (OperationCanceledException) when (session.Stop.IsCancellationRequested) { result = new("stopped", null, null); }
                 catch (Exception) { result = new("uncertain", null, "无法确认执行进程状态，请核对后再启动。"); }
                 returnToOwner(session.Work, result);

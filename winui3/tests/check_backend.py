@@ -1010,9 +1010,20 @@ try:
                     status("other", "done", "completed")
                     assert write("start", revision, **criteria, op=op)["Run"] == remote_run
                     if outcome == "stopped":
+                        stop_args = dict(Target=remote_run["Batch"], Channel="test", Name=ident, Enabled=True)
+                        call("stop-script", **dict(stop_args, Name="stale"), error="stale")
+                        call("stop-script", **dict(stop_args, Channel=""), error="stale")
+                        call("stop-script", **dict(stop_args, Enabled=False), error="stale")
+                        call("stop-script", **stop_args)
+                        script_frame = json.loads(reader.readline())
+                        assert script_frame["id"] == ident and script_frame["type"] == "stop"
+                        assert script_frame["stopScriptOnly"] and not script_frame["emergency"]
+                        call("stop-script", **stop_args)
+                        assert snap()["Active"]["Batch"] == remote_run["Batch"]
                         call("stop", Target=remote_run["Batch"])
                         stop = json.loads(reader.readline())
-                        assert stop["type"] == "stop" and stop["id"] == ident
+                        assert stop["type"] == "stop" and stop["id"] == ident and stop["emergency"] and not stop.get("stopScriptOnly")
+                        print("PASS targeted script-only stop, replay, explicit escalation and terminal wait", flush=True)
                         status(ident, "stopped", "cancelled")
                     else:
                         status(ident, "done", "completed")
@@ -1099,6 +1110,17 @@ try:
             assert final["State"] == "completed" and final["CommandId"] == started["CommandId"], final
             assert len(receipt.read_text().splitlines()) == 1 and agent.poll() is None
             print(f"PASS Rust agent PID={agent.pid} session={session.value} worker={receipt.read_text().strip()} starts=1 results=1", flush=True)
+            (sandbox / "finish.flag").unlink()
+            separate = write("start", revision, Target=remote)["Run"]
+            until(lambda: len(receipt.read_text().splitlines()), lambda n: n == 2, 25)
+            time.sleep(3)
+            request = dict(Target=separate["Batch"], Channel="test", Name=separate["CommandId"], Enabled=True)
+            call("stop-script", **request)
+            terminal = until(lambda: call("history")["History"][0], lambda r: r["State"] != "running", 35)
+            assert terminal["State"] == "stopped" and terminal["CommandId"] == separate["CommandId"], terminal
+            assert len(receipt.read_text().splitlines()) == 2 and agent.poll() is None
+            call("stop-script", **request, error="stale")
+            print("PASS Rust agent script-only stop and stale replay after settlement", flush=True)
         finally:
             (sandbox / "finish.flag").touch()
             if agent.poll() is None:

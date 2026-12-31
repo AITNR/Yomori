@@ -110,7 +110,10 @@ public sealed class WorkspaceAgent : IDisposable
             throw new InvalidOperationException("目标代理离线、忙碌或会话和能力不匹配，请核对独立通道。");
         return generation;
     }
-    public async Task<Completion> ExecuteAsync(Work work, CancellationToken stop, ExecutionLog log)
+    public bool CanStopScript(string generation) => _server.Implementation == "rust" &&
+        Version.TryParse(_server.AgentVersion, out var version) && version >= new Version(3, 2, 29) &&
+        _server.SupportsConditionalTerminal && _server.IsCurrentGeneration(generation);
+    public async Task<Completion> ExecuteAsync(Work work, CancellationToken stop, ExecutionLog log, Func<bool> scriptOnly)
     {
         var id = work.Command!;
         var generation = work.Generation!;
@@ -150,7 +153,7 @@ public sealed class WorkspaceAgent : IDisposable
         catch (InvalidOperationException e) { return new("failed", null, e.Message); }
         stop.ThrowIfCancellationRequested();
         lock (_logGate) _remote = new(log.Panel, work, command);
-        try { return await DispatchAsync(command, generation, work, stop, log); }
+        try { return await DispatchAsync(command, generation, work, stop, log, scriptOnly); }
         finally
         {
             try
@@ -167,12 +170,13 @@ public sealed class WorkspaceAgent : IDisposable
             catch (Exception error) { FailureLog.Write("workspace.agent-log-close", error, id, localOnly: true); }
         }
     }
-    private async Task<Completion> DispatchAsync(CommandFrame command, string generation, Work work, CancellationToken stop, ExecutionLog log)
+    private async Task<Completion> DispatchAsync(CommandFrame command, string generation, Work work, CancellationToken stop, ExecutionLog log, Func<bool> scriptOnly)
     {
         var id = command.Id;
         if (!_server.SendCommand(command, out _, generation)) return Unknown("代理写入未确认。");
         var sent = Stopwatch.GetTimestamp();
         long? stopped = null;
+        bool sentScriptOnly = false;
         var recorded = new HashSet<(int Index, string Kind)>();
         while (true)
         {
@@ -195,9 +199,10 @@ public sealed class WorkspaceAgent : IDisposable
                 if ((status.Phase, status.TerminalOutcome) == ("stopped", "cancelled")) return new("stopped", null, null);
                 if ((status.Phase, status.TerminalOutcome) == ("error", "failed")) return new("failed", null, "代理报告执行失败。");
             }
-            if (stop.IsCancellationRequested && stopped == null)
+            if (stop.IsCancellationRequested && (stopped == null || (sentScriptOnly && !scriptOnly())))
             {
-                if (!_server.SendConditionalStop(generation, id)) return Unknown("停止请求未确认。");
+                sentScriptOnly = scriptOnly();
+                if (!_server.SendConditionalStop(generation, id, sentScriptOnly)) return Unknown("停止请求未确认。");
                 stopped = Stopwatch.GetTimestamp();
             }
             if (stopped is long at && Stopwatch.GetElapsedTime(at).TotalSeconds > 15) return Unknown("未收到停止终态。");

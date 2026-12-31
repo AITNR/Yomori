@@ -84,7 +84,7 @@ internal sealed partial class WorkspaceWindow
             ButtonFor("移至目标通道末尾", () => EditEntryAsync("move-entry")),
             ButtonFor("移除任务", () => EditEntryAsync("remove-entry"))));
         _online.Children.Add(Text(20, "今天的执行安排"));
-        _online.Children.Add(Row(_running, ButtonFor("停止所选通道", StopChannelAsync)));
+        _online.Children.Add(Row(_running, ButtonFor("仅停脚本", StopScriptAsync), ButtonFor("停止所选通道", StopChannelAsync)));
         _entries.SelectionChanged += (_, _) => { if (!_rendering) RenderQueue(); };
         _queueEnabled.Toggled += async (_, _) =>
         {
@@ -209,6 +209,20 @@ internal sealed partial class WorkspaceWindow
         _runningChannels = (run?.Channels ?? []).Where(c => c.State == "running").Select(c => c.Channel).ToArray();
         _running.ItemsSource = _runningChannels.Select(ChannelName).ToArray();
         _running.SelectedIndex = Array.IndexOf(_runningChannels, old);
+    }
+    private async Task StopScriptAsync()
+    {
+        var channel = _runningChannels.ElementAtOrDefault(_running.SelectedIndex);
+        var run = View.Active;
+        var command = run?.Channels?.SingleOrDefault(c => c.Channel == channel && c.State == "running")?.CommandId;
+        if (string.IsNullOrEmpty(channel) || run == null || command == null)
+            throw new InvalidOperationException("请选择正在运行的远程代理通道。本机队列不支持仅停脚本。");
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "仅停止所选通道的脚本？",
+            Content = $"{ChannelName(channel)} · 停止当前脚本并取消该通道后续步骤，保留游戏进程。其他通道继续运行。需要 Rust 3.2.29 或更新的代理。",
+            PrimaryButtonText = "仅停脚本", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        await SendAsync(new("stop-script", Target: run.Batch, Channel: channel, Name: command, Enabled: true));
+        _message.Text = "已请求仅停脚本，请等待代理返回通道终态。";
     }
     private Task StopChannelAsync()
     {

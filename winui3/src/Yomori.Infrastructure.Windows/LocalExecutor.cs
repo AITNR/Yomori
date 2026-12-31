@@ -6,10 +6,10 @@ namespace Yomori.Backend.Windows;
 
 public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, ExecutionLog log) : IExecutor
 {
-    public async Task<Completion> ExecuteAsync(Work work, CancellationToken stop)
+    public async Task<Completion> ExecuteAsync(Work work, CancellationToken stop, Func<bool> scriptOnly)
     {
         if (work.Channel.Length != 0)
-            return agent == null ? new("failed", null, "代理入口未启用。") : await agent.Require(work.Channel).ExecuteAsync(work, stop, log);
+            return agent == null ? new("failed", null, "代理入口未启用。") : await agent.Require(work.Channel).ExecuteAsync(work, stop, log, scriptOnly);
         for (int i = 0; i < work.Steps.Count; i++)
         {
             stop.ThrowIfCancellationRequested();

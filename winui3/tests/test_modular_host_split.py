@@ -265,6 +265,19 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn('StopMcp?.Invoke()', revocation)
         self.assertIn('else if (McpMode == "write")', revocation)
 
+    def test_remote_script_stop_pins_the_command_and_requires_explicit_escalation(self):
+        src = WINUI / "src"
+        owner = (src / "Yomori.Application/RunOwner.cs").read_text("utf8")
+        stop = owner.split("public bool StopScript(", 1)[1].split("public bool Stop(", 1)[0]
+        for token in ("active.Id != batch", "TryGetValue(channel", "session.Work.Command != command", "!supports(generation)"):
+            self.assertLess(stop.index(token), stop.index("session.Stop.Cancel()"))
+        server = (src / "Yomori.App/Services/AgentSessionServer.cs").read_text("utf8")
+        self.assertIn("scriptOnly && session.Generation != generation", server)
+        self.assertIn("emergency: !scriptOnly, stopScriptOnly: scriptOnly", server)
+        agent = (src / "Yomori.Infrastructure.Windows/WorkspaceAgent.cs").read_text("utf8")
+        self.assertIn("sentScriptOnly && !scriptOnly()", agent)
+        self.assertIn("version >= new Version(3, 2, 29)", agent)
+
     def test_preflight_uses_real_checks_without_claiming_or_dispatching(self):
         src = WINUI / "src"
         calendar = (src / "Yomori.Infrastructure.Windows/LocalCalendar.cs").read_text("utf8")
