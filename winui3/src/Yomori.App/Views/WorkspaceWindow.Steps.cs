@@ -101,19 +101,30 @@ internal sealed partial class WorkspaceWindow
     {
         RequireClean();
         var task = SelectedTask ?? throw new InvalidOperationException("请先选择任务。");
-        if (task.WaitMode is not ("direct_process" or "fire_and_continue"))
+        if (task.WaitMode is not ("direct_process" or "fire_and_continue" or "process_name"))
             throw new InvalidOperationException("此任务使用目标监控，请在原任务编辑器中调整。");
         var revision = View.Revision;
         var detach = new ToggleSwitch { Header = "确认启动后立即继续", IsOn = task.WaitMode == "fire_and_continue" };
         var content = new StackPanel { Spacing = 8 };
         content.Children.Add(detach);
+        var programs = new List<string> { "不额外监控" };
+        if (_scripts.ItemsSource is IEnumerable<string> scripts)
+            programs.AddRange(scripts.Where(s => System.IO.Path.GetFileName(s) == s));
+        if (task.MonitorProgram != null && !programs.Contains(task.MonitorProgram)) programs.Add(task.MonitorProgram);
+        var monitor = new ComboBox { Header = "本机目标进程", ItemsSource = programs, IsEnabled = !detach.IsOn,
+            SelectedIndex = task.MonitorProgram == null ? 0 : programs.IndexOf(task.MonitorProgram) };
+        detach.Toggled += (_, _) => monitor.IsEnabled = !detach.IsOn;
+        content.Children.Add(monitor);
+        content.Children.Add(Text(13, "选择后只支持无子任务的本机任务。目标须先出现再连续消失 15 秒，启动程序也须退出。不会按名称关闭目标。"));
         content.Children.Add(new TextBlock { TextWrapping = TextWrapping.Wrap,
             Text = "开启后只确认启动，不等待执行结果。脚本可能与后续任务同时运行，之后停止队列不会结束该脚本。请先停用子任务。关闭后等待脚本退出。" });
         var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = task.Name, Content = content,
             PrimaryButtonText = "确认保存", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary || detach.IsOn == (task.WaitMode == "fire_and_continue")) return;
-        await SendAsync(new("wait-mode", Guid.NewGuid(), revision, task.Id,
-            detach.IsOn ? "fire_and_continue" : "direct_process", Enabled: detach.IsOn));
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary || monitor.SelectedIndex < 0) return;
+        var program = detach.IsOn || monitor.SelectedIndex == 0 ? null : programs[monitor.SelectedIndex];
+        var mode = detach.IsOn ? "fire_and_continue" : program != null ? "process_name" : "direct_process";
+        if (mode == task.WaitMode && program == task.MonitorProgram) return;
+        await SendAsync(new("wait-mode", Guid.NewGuid(), revision, task.Id, mode, Executable: program, Enabled: true));
     }
     private async Task DurationAsync(bool wait, bool edit = false)
     {

@@ -857,6 +857,32 @@ try:
     close()
     print("PASS real timeout cleanup and continuation, timeout policy undo", flush=True)
     boot()
+    watch = dict(Target=timed_task, Name="process_name", Executable="HostWorker.exe")
+    local_edit("wait-mode", **watch, error="rejected")
+    local_edit("wait-mode", **dict(watch, Executable="../HostWorker.exe"), Enabled=True, error="rejected")
+    local_edit("wait-mode", **dict(watch, Target=parent), Enabled=True, error="rejected")
+    watch_op = uuid.uuid4().hex
+    local_edit("wait-mode", **watch, Enabled=True, op=watch_op)
+    close()
+    boot()
+    watched = next(t for t in call("snapshot")["Snapshot"]["Tasks"] if t["Id"] == timed_task)
+    assert watched["WaitMode"] == "process_name" and watched["MonitorProgram"] == "HostWorker.exe"
+    previous_count = count()
+    finish.unlink(missing_ok=True)
+    try:
+        monitoring = local_edit("start", Target=timeout_slot)["Run"]
+        until(count, lambda n: n == previous_count + 1)
+        time.sleep(1)
+        finish.touch()
+        terminal = until(lambda: call("operation", Operation=monitoring["Operation"])["Run"],
+                         lambda r: r["State"] != "running", 40)
+        assert terminal["State"] == "completed" and count() == previous_count + 1, terminal
+        stats = call("stats-page", Target=monitoring["Batch"])["Activity"]
+        assert len(stats) == 2 and stats[0]["DurationMs"] >= 15000 and stats[1]["Index"] == 2, stats
+        local_edit("undo", Target=watch_op)
+        print("PASS approved process monitor restart, 15 second absence, continuation and undo", flush=True)
+    finally:
+        finish.touch()
     local_edit("wait-mode", Target=parent, Name="fire_and_continue", Enabled=True, error="rejected")
     local_edit("wait-mode", Target=timed_task, Name="fire_and_continue", error="rejected")
     detach_op = uuid.uuid4().hex

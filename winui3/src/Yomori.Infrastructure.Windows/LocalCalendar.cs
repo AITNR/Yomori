@@ -167,13 +167,22 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             item = ResolvePaths(doc, item, channel);
             var task = item.Task;
             if (!task.Enabled || !task.IsScriptTask || task.IsLegacyMasTask ||
-                task.WaitMode is not (WaitModes.DirectProcess or WaitModes.FireAndContinue) || task.EnableWatchdog ||
+                task.WaitMode is not (WaitModes.DirectProcess or WaitModes.FireAndContinue or WaitModes.ProcessName) || task.EnableWatchdog ||
+                task.ProcessKeywords.Count != 0 || task.WindowKeywords.Count != 0 || task.WindowProcessKeyword != null ||
                 (task.WaitMode == WaitModes.FireAndContinue && task.HasEnabledSubtasks) ||
                 task.PreviewStallEnabled || task.CloseGameOnScriptExit || task.TimeoutMinutes is < 0 or > 10080)
                 throw new InvalidOperationException("此任务需要尚未接入的执行能力，未启动。");
             var path = _workspace.ApprovedPath(_workspace.ProgramKey(task.ScriptPath));
             if (!string.Equals(task.ScriptPath, path, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("脚本不在当前工作区。");
+            string? monitor = null;
+            if (task.WaitMode == WaitModes.ProcessName)
+            {
+                if (channel.Length != 0 || task.HasEnabledSubtasks || string.IsNullOrWhiteSpace(task.WaitProcessName) ||
+                    Path.GetFileName(task.WaitProcessName) != task.WaitProcessName)
+                    throw new InvalidOperationException("目标进程监控仅支持本机、无子任务且明确指定工作区程序的任务。");
+                monitor = _workspace.ApprovedPath(task.WaitProcessName);
+            }
             var children = new List<Child>();
             foreach (var child in task.Subtasks.Where(c => c.Enabled))
             {
@@ -195,7 +204,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             }
             steps.Add(new(path, task.TimeoutMinutes, 0, task.Name, children, log, ApprovedArguments(item, null, channel),
                 log == null ? null : new LogSource(task.ExternalLogEncoding, task.ExternalLogView, task.ExternalLogKeywords.ToArray(),
-                    task.ExternalLogFollowTail, task.LaunchPresetId, task.ExternalLogPattern), task.TimeoutAction, task.WaitMode));
+                    task.ExternalLogFollowTail, task.LaunchPresetId, task.ExternalLogPattern), task.TimeoutAction, task.WaitMode, monitor));
         }
         if (steps.Count == 0) throw new InvalidOperationException("没有启用的任务。");
         return new(batch, slot, "", steps, channel, generation, generation == null ? null : Guid.NewGuid().ToString("N"),

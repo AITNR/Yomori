@@ -45,7 +45,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
                     result = new("completed", null, null);
                 }
                 else result = await log.Panel.FollowAsync(work, i + 1, step, () => RunProcessAsync(step.File, step.Args, step.TimeoutMinutes, stop,
-                    (process, token) => ChildrenAsync(work, i + 1, step, process, token), step.TimeoutAction, step.WaitMode));
+                    (process, token) => ChildrenAsync(work, i + 1, step, process, token), step.TimeoutAction, step.WaitMode, step.MonitorPath));
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { result = new("stopped", null, null); }
             catch (Exception) { result = new("uncertain", null, "请核实程序退出和子任务清理结果。"); }
@@ -82,13 +82,71 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
             if (result.State == "uncertain") throw new InvalidOperationException("无法确认子任务清理结果。");
         }
     }
+    // An observation is never a grant to stop the matching process. Only the launcher
+    // returned by Start and its ordinary cancellation path are owned by this executor.
+    private static bool? ObserveTarget(string path)
+    {
+        using var current = Process.GetCurrentProcess();
+        var candidates = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(path));
+        bool complete = true;
+        try
+        {
+            foreach (var candidate in candidates)
+            {
+                try
+                {
+                    if (candidate.SessionId != current.SessionId || candidate.HasExited) continue;
+                    if (candidate.MainModule?.FileName is not string image) complete = false;
+                    else if (string.Equals(image, path, StringComparison.OrdinalIgnoreCase)) return true;
+                }
+                catch (InvalidOperationException) { complete = false; }
+                catch (System.ComponentModel.Win32Exception) { complete = false; }
+            }
+            return complete ? false : null;
+        }
+        finally { foreach (var candidate in candidates) candidate.Dispose(); }
+    }
+
+    private static async Task<Completion> MonitorAsync(Process launcher, string path, CancellationToken stop)
+    {
+        var progress = new Yomori.Services.Scripting.ScriptMonitorPolicy.Progress();
+        var timer = Stopwatch.StartNew();
+        double? unknownSince = null;
+        while (true)
+        {
+            stop.ThrowIfCancellationRequested();
+            var present = ObserveTarget(path);
+            var now = timer.Elapsed.TotalSeconds;
+            if (present.HasValue) unknownSince = null;
+            else if (now - (unknownSince ??= now) >= 180)
+                return new("uncertain", null, "连续 180 秒无法核实目标进程，请检查运行状态。");
+            var observation = progress.Observe(present == true, present.HasValue, launcher.HasExited, false, now, 0);
+            stop.ThrowIfCancellationRequested();
+            if (observation.AppearanceDeadline)
+                return new("uncertain", launcher.ExitCode, "脚本已退出，未确认目标进程出现。");
+            if (observation.AbsenceConfirmed)
+            {
+                if (!launcher.HasExited) return new("uncertain", null, "目标已消失，但启动程序仍在运行。");
+                return launcher.ExitCode == 0 ? new("completed", 0, null) : new("failed", launcher.ExitCode, "启动程序返回非零退出码。");
+            }
+            await Task.Delay(500, stop);
+        }
+    }
+
     private async Task<Completion> RunProcessAsync(string file, string arguments, int timeout, CancellationToken stop,
         Func<Process, CancellationToken, Task>? children = null, string timeoutAction = TimeoutActions.StopAll,
-        string waitMode = WaitModes.DirectProcess)
+        string waitMode = WaitModes.DirectProcess, string? monitorPath = null)
     {
         var path = workspace.ApprovedPath(workspace.ProgramKey(file));
         if (!string.Equals(path, file, StringComparison.OrdinalIgnoreCase)) return new("failed", null, "任务目标已改变。");
         stop.ThrowIfCancellationRequested();
+        if (waitMode == WaitModes.ProcessName)
+        {
+            if (monitorPath == null || workspace.ApprovedPath(Path.GetFileName(monitorPath)) != monitorPath ||
+                ObserveTarget(monitorPath) != false)
+                return new("failed", null, "目标程序已在运行或无法确认其身份，未启动脚本。");
+            stop.ThrowIfCancellationRequested();
+        }
         using var process = new Process { StartInfo = new ProcessStartInfo(path)
         {
             UseShellExecute = false, Arguments = arguments, WorkingDirectory = Path.GetDirectoryName(path)!
@@ -106,6 +164,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
         var worker = children?.Invoke(process, limit.Token) ?? Task.CompletedTask;
         try
         {
+            if (monitorPath != null) return await MonitorAsync(process, monitorPath, limit.Token);
             if (waitMode == WaitModes.FireAndContinue)
             {
                 // Keep ownership through launch confirmation. Only a live, confirmed worker is detached.

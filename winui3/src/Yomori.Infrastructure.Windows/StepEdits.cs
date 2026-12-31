@@ -45,11 +45,20 @@ public sealed partial class LocalCalendar
         }
         else if (method == "wait-mode")
         {
-            if (name is not (WaitModes.DirectProcess or WaitModes.FireAndContinue) ||
-                parent.WaitMode is not (WaitModes.DirectProcess or WaitModes.FireAndContinue))
+            if (name is not (WaitModes.DirectProcess or WaitModes.FireAndContinue or WaitModes.ProcessName) ||
+                parent.WaitMode is not (WaitModes.DirectProcess or WaitModes.FireAndContinue or WaitModes.ProcessName) ||
+                parent.ProcessKeywords.Count != 0 || parent.WindowKeywords.Count != 0 || parent.WindowProcessKeyword != null)
                 throw new InvalidOperationException("请保留已有的目标监控方式，在原任务编辑器中调整。");
             if (name == WaitModes.FireAndContinue && (enabled != true || parent.HasEnabledSubtasks))
                 throw new InvalidOperationException("请停用子任务，并确认启动后不再跟踪脚本。");
+            if (name == WaitModes.ProcessName)
+            {
+                if (enabled != true || parent.HasEnabledSubtasks || string.IsNullOrWhiteSpace(executable) ||
+                    Path.GetFileName(executable) != executable)
+                    throw new InvalidOperationException("请停用子任务，并确认要观察的本机程序。");
+                parent.WaitProcessName = Path.GetFileName(_workspace.ProgramPath(executable));
+            }
+            else parent.WaitProcessName = "";
             parent.WaitMode = name;
         }
         else if (method == "timeout")
@@ -82,7 +91,7 @@ public sealed partial class LocalCalendar
                 if (child == null) items.Add(step);
             }
         }
-        if (parent.WaitMode == WaitModes.FireAndContinue && parent.HasEnabledSubtasks)
+        if ((parent.WaitMode is WaitModes.FireAndContinue or WaitModes.ProcessName) && parent.HasEnabledSubtasks)
             throw new InvalidOperationException("请先改为等待脚本退出，再启用子任务。");
         library.Save();
     }

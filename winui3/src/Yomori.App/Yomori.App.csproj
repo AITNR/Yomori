@@ -58,6 +58,8 @@
     <Compile Remove="Models/CalendarPlan.cs" />
     <Compile Remove="Models/DailyOrchestration.cs" />
     <Compile Remove="Models/ChannelLaunchPolicy.cs" />
+    <Compile Remove="Models/MonitorSpec.cs" />
+    <Compile Remove="Services/Scripting/ScriptMonitorPolicy.cs" />
     <Compile Remove="Models/TaskConfig.cs" />
     <Compile Remove="Models/TaskCompatibilityGuard.cs" />
     <Compile Remove="Models/Enums.cs" />

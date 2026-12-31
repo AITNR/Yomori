@@ -24,6 +24,8 @@
     <Compile Include="../Yomori.App/Services/FrameTimings.cs" Link="Production/Services/FrameTimings.cs" />
     <Compile Include="../Yomori.App/Services/WindowActivation.cs" Link="Production/Services/WindowActivation.cs" />
     <Compile Include="../Yomori.App/Services/McpInputBatch.cs" Link="Production/Services/McpInputBatch.cs" />
+    <Compile Include="../Yomori.App/Models/MonitorSpec.cs" Link="Production/Models/MonitorSpec.cs" />
+    <Compile Include="../Yomori.App/Services/Scripting/ScriptMonitorPolicy.cs" Link="Production/Services/Scripting/ScriptMonitorPolicy.cs" />
     <Compile Include="../Yomori.App/Models/TaskStallGuard.cs" Link="Production/Models/TaskStallGuard.cs" />
     <Compile Include="../Yomori.App/Models/AgentVersionInfo.cs" Link="Production/Models/AgentVersionInfo.cs" />
     <Compile Include="../Yomori.App/Services/SkySampleGate.cs" Link="Production/Services/SkySampleGate.cs" />
