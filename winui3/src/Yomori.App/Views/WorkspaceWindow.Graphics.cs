@@ -12,6 +12,7 @@ internal sealed partial class WorkspaceWindow
     private readonly ComboBox _mode = new() { Header = "显示方式", Width = 240 };
     private readonly TextBlock _displayState = Text(14);
     private readonly Dictionary<Guid, WorkspaceDisplay> _displays = new();
+    private WorkspaceDisplay? _board;
     private ProfileChannel[] _displayTargets = [];
     private ProfileChannel DisplayTarget => _displayTargets.ElementAtOrDefault(_displayChannel.SelectedIndex)
         ?? throw new InvalidOperationException("请从工作区配置中选择已启用的通道。");
@@ -22,6 +23,8 @@ internal sealed partial class WorkspaceWindow
         _online.Children.Add(Row(_displayChannel, _mode));
         _online.Children.Add(Row(ButtonFor("连接画面", ConnectGraphicsAsync), ButtonFor("接回画面", ReattachAsync),
             ButtonFor("隐藏画面", HideGraphicsAsync), ButtonFor("断开连接", DisconnectGraphicsAsync)));
+        _online.Children.Add(Row(ButtonFor("加入多画面", JoinBoardAsync), ButtonFor("弹出单路", PopOutAsync)));
+        _online.Children.Add(Text(13, "多画面支持最多四路只读纹理。点击小画面切换主画面。跨窗口切换时会先释放原显示，后台连接继续保留。"));
         _online.Children.Add(_displayState);
     }
     private void RenderGraphics(Snapshot view)
@@ -31,6 +34,10 @@ internal sealed partial class WorkspaceWindow
         _displayChannel.ItemsSource = _displayTargets.Select(c => c.Name + " · " + c.Id).ToArray();
         _displayChannel.SelectedIndex = Array.FindIndex(_displayTargets, c => c.Id == old);
         var surfaces = view.Surfaces ?? [];
+        if (_board is { } board)
+        {
+            if (board.Epoch == view.Position.Epoch) board.Reconcile(surfaces); else board.Close();
+        }
         foreach (var (id, display) in _displays.ToArray())
             if (surfaces.All(s => s.Instance != id) || display.Epoch != view.Position.Epoch) display.Close();
         _displayState.Text = !view.AllowGraphics ? "图形宿主未授权" : surfaces.Length == 0 ? "暂无图形连接" :
@@ -47,6 +54,7 @@ internal sealed partial class WorkspaceWindow
     });
     private void ReleaseDisplays()
     {
+        _board?.Close();
         foreach (var display in _displays.Values.ToArray()) display.Close();
     }
     private async Task<bool> ConfirmGraphicsAsync(string title, string content)
@@ -92,8 +100,44 @@ internal sealed partial class WorkspaceWindow
     private Task ReattachAsync() { ShowDisplay(ExistingSurface()); return Task.CompletedTask; }
     private Task HideGraphicsAsync()
     {
-        if (_displays.TryGetValue(ExistingSurface().Instance, out var display)) display.Close();
-        return Task.CompletedTask;
+        var id = ExistingSurface().Instance;
+        if (_board?.Has(id) == true) return _board.RemoveAsync(id);
+        return _displays.TryGetValue(id, out var display) ? display.RemoveAsync(id) : Task.CompletedTask;
+    }
+    private async Task<SurfaceView> TransferAsync(SurfaceView target, WorkspaceDisplay from)
+    {
+        var epoch = View.Position.Epoch;
+        await from.RemoveAsync(target.Instance);
+        await RefreshAsync();
+        var current = View.Surfaces?.SingleOrDefault(s => s.Instance == target.Instance);
+        if (View.Position.Epoch != epoch || current == null || current.Pid != target.Pid || current.Channel != target.Channel ||
+            current.Mounted || current.State is "closing" or "disconnected" or "failed")
+            throw new InvalidOperationException("原画面尚未释放或连接已改变，请核对后重新接回。");
+        return current;
+    }
+    private async Task JoinBoardAsync()
+    {
+        var target = ExistingSurface();
+        if (target.Mode is not ("mstscax_capture" or "embedded" or "direct_gpu"))
+            throw new InvalidOperationException("此模式使用原生窗口，无法加入只读多画面。");
+        if (_board?.Has(target.Instance) == true) { _board.Activate(); return; }
+        if (_board?.Count >= 4) throw new InvalidOperationException("多画面已有四路，请先隐藏或弹出一路。");
+        if (_displays.TryGetValue(target.Instance, out var popup)) target = await TransferAsync(target, popup);
+        else if (target.Mounted) throw new InvalidOperationException("此画面已在其他窗口中打开。");
+        if (_board == null)
+        {
+            var board = new WorkspaceDisplay(_client, View.Position.Epoch, target, multi: true);
+            _board = board;
+            board.Closed += (_, _) => { if (_board == board) _board = null; };
+        }
+        else _board.Add(target);
+        _board.Activate();
+    }
+    private async Task PopOutAsync()
+    {
+        var target = ExistingSurface();
+        if (_board?.Has(target.Instance) == true) target = await TransferAsync(target, _board);
+        ShowDisplay(target);
     }
     private async Task DisconnectGraphicsAsync()
     {
@@ -103,11 +147,15 @@ internal sealed partial class WorkspaceWindow
     }
     private void ShowDisplay(SurfaceView surface)
     {
+        if (_board?.Has(surface.Instance) == true) { _board.Activate(); return; }
         if (!_displays.TryGetValue(surface.Instance, out var window))
         {
             window = new WorkspaceDisplay(_client, View.Position.Epoch, surface);
             _displays.Add(surface.Instance, window);
-            window.Closed += (_, _) => _displays.Remove(surface.Instance);
+            window.Closed += (_, _) =>
+            {
+                if (_displays.GetValueOrDefault(surface.Instance) == window) _displays.Remove(surface.Instance);
+            };
         }
         window.Activate();
     }
