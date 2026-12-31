@@ -49,11 +49,14 @@ jobs:
           if ($LASTEXITCODE) { throw '客户端构建失败' }
           dotnet publish winui3/tests/HostWorker/HostWorker.csproj -c Release --no-self-contained -o "$env:RUNNER_TEMP/worker"
           if ($LASTEXITCODE) { throw '无害测试进程构建失败' }
+          cargo build --locked --manifest-path winui3/agent-rs/Cargo.toml --target-dir "$env:RUNNER_TEMP/ci-agent"
+          if ($LASTEXITCODE) { throw '独立测试代理构建失败' }
       - name: 独立进程启动、重连、实际计时与故障恢复
         shell: pwsh
         run: |
           $out = Join-Path $env:RUNNER_TEMP 'backend'
-          python -u winui3/tests/check_backend.py "$out" "$env:RUNNER_TEMP/worker" 2>&1 | Tee-Object -FilePath "$out/backend.log"
+          $env:PYTHONUTF8 = '1'
+          python -u winui3/tests/check_backend.py "$out" "$env:RUNNER_TEMP/worker" "$env:RUNNER_TEMP/ci-agent/debug/yomori-agent.exe" 2>&1 | Tee-Object -FilePath "$out/backend.log"
           if ($LASTEXITCODE) { throw '后端联调失败' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ !cancelled() }}

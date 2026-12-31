@@ -12,7 +12,7 @@ import uuid
 if os.getenv("GITHUB_ACTIONS") != "true" or sys.platform != "win32":
     raise SystemExit("This test is for Windows Actions only")
 
-package, worker = map(lambda p: Path(p).resolve(), sys.argv[1:])
+package, worker, agent_program = map(lambda p: Path(p).resolve(), sys.argv[1:])
 server = package / "server" / "Yomori.Host.exe"
 client = package / "client" / "Yomori.Control.exe"
 assert server.is_file() and client.is_file()
@@ -291,8 +291,56 @@ try:
                         status(ident, "done", "completed")
                 until(lambda: call("history")["History"][0], lambda r: r["State"] == outcome)
             write("start", revision, Target=remote, error="busy")
+        interrupted = call("history")["History"][0]
+        call("acknowledge-interruption", Operation=op, Target=interrupted["Batch"], Enabled=True)
+        call("resume")
         close()
         print("PASS agent loopback: offline before claim, ACK, stale terminal, conditional stop, lost connection", flush=True)
+
+        # The actual Rust binary and its unmodified Windows session and integrity checks run
+        # on the disposable runner. Only the child's ProgramData points at the temporary copy.
+        import ctypes
+        import re
+        session = ctypes.c_ulong()
+        assert ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(session))
+        assert session.value > 0 and "YOMORI_AGENT_INTEGRITY" not in os.environ
+        username = os.environ["USERNAME"]
+        slug = re.sub(r"[^a-z0-9_-]+", "_", username.lower()).strip("_")[:32].strip("_")
+        private_data = imported / "agent-data"
+        key_dir = private_data / "Yomori" / "rdp" / slug
+        key_dir.mkdir(parents=True)
+        key_bytes = os.urandom(32)
+        for directory in [key_dir, imported]:
+            (directory / "agent.key").write_text(to64(key_bytes))
+        with socket.socket() as reserve:
+            reserve.bind(("127.0.0.1", 0))
+            port = reserve.getsockname()[1]
+        (imported / "agent-target.json").write_text(json.dumps(dict(Channel="test", Account=username, Session=session.value, Port=port)))
+        sandbox = imported / "scripts"
+        (sandbox / "fixture.flag").touch()
+        boot(False)
+        child_env = {k: v for k, v in os.environ.items() if k.upper() != "PROGRAMDATA"}
+        child_env["ProgramData"] = str(private_data)
+        agent = subprocess.Popen([agent_program, "--agent", f"--connect:127.0.0.1:{port}"], cwd=imported, env=child_env)
+        try:
+            until(lambda: call("snapshot")["Snapshot"]["AgentOnline"], bool, 30)
+            op = uuid.uuid4().hex
+            started = write("start", revision, Target=remote, op=op)["Run"]
+            receipt = sandbox / "starts.txt"
+            until(lambda: call("history")["History"][0], lambda r: receipt.exists() or r["State"] != "running", 25)
+            assert receipt.exists(), call("history")["History"][0]
+            assert write("start", revision, Target=remote, op=op)["Run"]["Batch"] == started["Batch"]
+            (sandbox / "finish.flag").touch()
+            final = until(lambda: call("history")["History"][0], lambda r: r["State"] != "running", 35)
+            assert final["State"] == "completed" and final["CommandId"] == started["CommandId"], final
+            assert len(receipt.read_text().splitlines()) == 1 and agent.poll() is None
+            print(f"PASS Rust agent PID={agent.pid} session={session.value} worker={receipt.read_text().strip()} starts=1 results=1", flush=True)
+        finally:
+            (sandbox / "finish.flag").touch()
+            if agent.poll() is None:
+                agent.terminate()
+            agent.wait(10)
+        close()
     finally:
         if process and process.poll() is None:
             process.kill()
