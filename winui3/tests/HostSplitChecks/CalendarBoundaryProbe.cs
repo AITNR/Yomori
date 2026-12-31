@@ -78,6 +78,29 @@ internal static class CalendarBoundaryProbe
         await Drain();
         Require(offers.Count == 3, "stale plan");
 
+        // Keep one scheduler alive across the complete 8-day period. Include duplicate
+        // clock samples, a rest day, a year boundary and the next weekly override.
+        var continuous = new CalendarScheduler();
+        continuous.Reset(At(midnight.AddSeconds(-1)));
+        var seen = new List<(DateOnly Day, string Id)>();
+        for (var wall = midnight; wall <= midnight.AddDays(7); wall = wall.AddSeconds(15))
+        {
+            var sample = At(wall);
+            var tick = continuous.Advance(sample, doc.Resolve);
+            Require(tick.Kind == CalendarTickKind.Normal && tick.Missed.Count == 0, "continuous clock");
+            continuous.Advance(sample, doc.Resolve);
+            await continuous.DrainAsync(a => { a(); return Task.CompletedTask; }, () => true,
+                (date, id, current, token) =>
+                {
+                    if (current() && !token.IsCancellationRequested) seen.Add((date, id));
+                    return Task.FromResult("");
+                }, _ => seen.Add((default, "diagnostic")));
+        }
+        Require(seen.SequenceEqual(new[] { (day, "date"), (day.AddDays(2), "daily"), (day.AddDays(3), "daily"),
+            (day.AddDays(4), "daily"), (day.AddDays(5), "daily"), (day.AddDays(6), "daily"), (day.AddDays(7), "weekly") }),
+            "continuous daily offers");
+        Console.WriteLine("PASS continuous calendar eight dates, seven offers, duplicate ticks, year rollover");
+
         var store = new CalendarStore(Path.Combine(root, "clock-boundaries.json"));
         Require(store.Save(doc, 0), "save");
         var plan = store.Read();
@@ -85,6 +108,33 @@ internal static class CalendarBoundaryProbe
         int Claim(bool automatic) => CalendarCoordinator.TryClaimMany(store,
             CalendarCoordinator.CreateCandidates<CalendarQueue>(slot.Queues, day, slot, At(midnight).Instant,
                 q => q.ChannelId, q => q.Entries.Select(e => e.TaskId)), plan.Revision, automatic).Count;
+        // Suspend an already dequeued start. Persist a different rule before its
+        // preflight returns, then check both the cancellation and the durable guard.
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool entered = false, retired = false, leaked = false;
+        scheduler.Reset(At(midnight.AddSeconds(-1)));
+        scheduler.Advance(At(midnight), doc.Resolve);
+        var pending = scheduler.DrainAsync(a => { a(); return Task.CompletedTask; }, () => true,
+            async (date, id, current, token) =>
+            {
+                entered = date == day && id == slot.Id && current() && !token.IsCancellationRequested;
+                await release.Task;
+                retired = !current() && token.IsCancellationRequested;
+                return "old generation";
+            }, _ => leaked = true);
+        Require(entered && !pending.IsCompleted, "preflight not suspended");
+        var revised = store.Read();
+        revised.Days["2026-12-28"] = [];
+        Require(store.Save(revised, plan.Revision), "replace pending day");
+        scheduler.AdvanceCalendarGeneration(reload: true);
+        release.SetResult(true);
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Require(retired && !leaked && Claim(true) == 0 && store.Read().Runs.Count == 0, "retired preflight");
+        revised = store.Read();
+        revised.Days["2026-12-28"] = [slot.Copy()];
+        Require(store.Save(revised, revised.Revision), "restore day");
+        plan = store.Read();
+        Console.WriteLine("PASS calendar edit while preflight suspended, stale offer and late diagnostics suppressed");
         Require(Claim(true) == 1 && Claim(true) == 0 && Claim(false) == 1 && Claim(true) == 0, "manual rerun");
         Require(store.Read().Runs.Select(r => r.Token).Distinct().Count() == 2, "claim count");
         Console.WriteLine("PASS calendar midnight, daily/weekly/date/rest, 20s vs 21s, sleep, zone, DST gap/fold, stale generation, manual rerun");
