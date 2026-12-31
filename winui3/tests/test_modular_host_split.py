@@ -113,7 +113,8 @@ class HostSplitChecks(unittest.TestCase):
     def test_wgc_uses_only_the_owned_fixture_and_checks_new_pixels(self):
         native = (TESTS / "host_split_wgc.cpp").read_text(encoding="utf-8-sig")
         self.assertIn("if (argc != 1) return 1;", native)
-        self.assertIn("hwnd = CreateWindowExW(", native)
+        self.assertIn("hwnd = CreateWindowExW(0,", native)
+        self.assertIn("ShowWindow(hwnd, SW_SHOWNOACTIVATE)", native)
         self.assertIn("GetWindowThreadProcessId(hwnd, &pid) != GetCurrentThreadId()", native)
         self.assertIn("pid != GetCurrentProcessId()", native)
         self.assertIn("verify();\n        check_hresult(interop->CreateForWindow(hwnd,", native)

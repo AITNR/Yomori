@@ -40,7 +40,8 @@ struct Fixture {
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.lpszClassName = L"YomoriIsolatedWgc";
         winrt::check_bool(RegisterClassW(&wc));
-        hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName, L"WGC test",
+        // Some WGC versions reject tool/no-activate styles. Use SW_SHOWNOACTIVATE at show time.
+        hwnd = CreateWindowExW(0, wc.lpszClassName, L"WGC test",
             WS_POPUP, 32, 32, 320, 180, nullptr, nullptr, wc.hInstance, nullptr);
         winrt::check_bool(hwnd != nullptr);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
