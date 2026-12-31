@@ -39,6 +39,33 @@ internal sealed partial class WorkspaceWindow
         _online.Children.Add(Row(_ruleSlots, ButtonFor("设为休息日", () => OverrideAsync(true)),
             ButtonFor("恢复继承", () => OverrideAsync(false))));
         _ruleSlots.SelectionChanged += (_, _) => { if (!_rendering) RenderEntries(); };
+        _online.Children.Add(Row(ButtonFor("修改时刻", RetimeSlotAsync), ButtonFor("时段上移", () => MoveSlotAsync(-1)),
+            ButtonFor("时段下移", () => MoveSlotAsync(1))));
+    }
+    private Task MoveSlotAsync(int delta)
+    {
+        RequireClean();
+        var slot = EditingSlot ?? throw new InvalidOperationException("请先选择时段。");
+        int index = _ruleSlots.SelectedIndex + delta;
+        if (index < 0 || index >= _editing.Length) throw new InvalidOperationException("已在时段列表边界。");
+        return SendAsync(new("move-slot", Guid.NewGuid(), View.Revision, slot.Id, Scope: _scope, Destination: index));
+    }
+    private async Task RetimeSlotAsync()
+    {
+        RequireClean();
+        var slot = EditingSlot ?? throw new InvalidOperationException("请先选择时段。");
+        var time = new TextBox { Header = "新时刻（HH:mm，留空改为手动启动）", MaxLength = 5, Text = slot.Time ?? "" };
+        var panel = new StackPanel { Spacing = 12 };
+        panel.Children.Add(Text(14, _ruleState.Text));
+        panel.Children.Add(Text(14, SlotLabel(slot)));
+        panel.Children.Add(time);
+        panel.Children.Add(Text(13, "所有通道一起改时，保留队列顺序。已过的时刻不会自动补跑。"));
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "修改所选时段", Content = panel,
+            PrimaryButtonText = "保存时刻", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        string? value = string.IsNullOrWhiteSpace(time.Text) ? null : time.Text.Trim();
+        if (value != slot.Time)
+            await SendAsync(new("retime-slot", Guid.NewGuid(), View.Revision, slot.Id, Time: value, Enabled: true, Scope: _scope));
     }
     private void AddQueueControls()
     {

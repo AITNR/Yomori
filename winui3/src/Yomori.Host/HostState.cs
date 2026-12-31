@@ -344,7 +344,7 @@ internal sealed partial class HostState : IDisposable
                 case "complete-wizard": case "profile": case "remove-channel": case "open-desktop":
                 case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
-                case "undo": case "delete-task": case "delete-slot": case "import-calendar":
+                case "undo": case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
                 case "save-task": case "save-slot": case "automatic": case "settings": case "read-notice": case "start":
                     return Write(id, c, false);
                 default: return Failure(id, "unsupported", "request", "不支持此操作。", "请检查后端能力。");
@@ -437,7 +437,7 @@ internal sealed partial class HostState : IDisposable
                 case "save-task": case "save-slot": case "automatic": case "undo":
                 case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
-                case "delete-task": case "delete-slot": case "import-calendar":
+                case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
                     key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled,
                         c.Channel ?? "", c.Scope, c.FromChannel, c.Index, c.Destination, c.Seconds, c.Child);
                     break;

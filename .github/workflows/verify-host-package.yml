@@ -7,6 +7,7 @@ on:
       - 'winui3/tools/**'
       - 'winui3/tests/check_workspace_rollback.py'
       - 'winui3/tests/check_workspace_ui.*'
+      - 'winui3/tests/HostWorker/**'
       - 'winui3/tests/verify_skydive_payloads.ps1'
       - '.github/workflows/build.yml'
       - '.github/workflows/verify-host-package.yml'
@@ -38,5 +39,11 @@ jobs:
         run: python -X utf8 winui3/tests/check_workspace_rollback.py fetch
       - name: 绿色版与安装版分别升级并冷启动恢复上一版
         run: python -X utf8 winui3/tests/check_workspace_rollback.py verify
-      - name: 核对已验证绿色版的实际窗口、仅退出界面与前端异常退出后重接
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: 在交付包外构建无害测试进程
+        shell: pwsh
+        run: dotnet publish winui3/tests/HostWorker/HostWorker.csproj -c Release --no-self-contained -o "$env:RUNNER_TEMP/ui-worker"
+      - name: 核对已验证绿色版的实际窗口、空闲与执行中退出和重接
         run: python -X utf8 winui3/tests/check_workspace_ui.py

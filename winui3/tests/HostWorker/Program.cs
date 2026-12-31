@@ -14,7 +14,8 @@ if (Path.GetFileNameWithoutExtension(Environment.ProcessPath) is "FirstStep" or 
     return 0;
 }
 File.AppendAllText("starts.txt", Environment.ProcessId + Environment.NewLine);
-for (int i = 0; i < 300; ++i)
+int ticks = File.Exists("ui-lifecycle.flag") ? 1800 : 300;
+for (int i = 0; i < ticks; ++i)
 {
     if (File.Exists("finish.flag")) return 0;
     await Task.Delay(100);

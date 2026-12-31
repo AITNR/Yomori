@@ -35,6 +35,26 @@ public sealed partial class LocalCalendar
         {
             case "save-task": result = SaveTask(revision, target, name, executable); break;
             case "save-slot": result = SaveSlot(revision, target, name, time, enabled, channel, scope); break;
+            case "retime-slot": case "move-slot":
+                var doc = before.Copy();
+                var slots = Rule(doc, scope) ?? throw new InvalidOperationException("该规则尚未设置。");
+                var slot = RequireSlot(slots, target);
+                if (method == "retime-slot")
+                {
+                    if (enabled != true) throw new InvalidOperationException("请确认新的时段安排。");
+                    ValidateTime(slots, slot.Id, time);
+                    if (slot.Time == time) throw new InvalidOperationException("时刻没有改变。");
+                    slot.Time = time;
+                }
+                else
+                {
+                    if (destination is not int to || to < 0 || to >= slots.Count || slots.IndexOf(slot) == to)
+                        throw new InvalidOperationException("请选择不同的有效位置。");
+                    slots.Remove(slot);
+                    slots.Insert(to, slot);
+                }
+                Persist(doc, revision);
+                break;
             case "save-child": case "delete-child": case "move-child": case "timeout": case "task-log": case "arguments":
                 EditStep(revision, method, target, child, name, executable, seconds, enabled, destination);
                 break;

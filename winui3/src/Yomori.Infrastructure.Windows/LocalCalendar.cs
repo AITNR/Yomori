@@ -41,12 +41,9 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
         var doc = Read();
         if (doc.Revision != revision || !doc.Library.Any(t => t.Id == taskId && !t.Archived))
             throw new InvalidOperationException("任务不存在或修订已改变。");
-        if (time != null && !TimeOnly.TryParseExact(time, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out _))
-            throw new InvalidOperationException("时段必须使用 HH:mm。");
         CheckChannel(channel);
         var slots = Rule(doc, scope, create: true)!;
-        if (time != null && slots.Any(s => s.Id != slotId && s.Time == time))
-            throw new InvalidOperationException("该时刻已有安排，请追加到已有时段。");
+        ValidateTime(slots, slotId, time);
         var slot = slotId == null ? new CalendarSlot() : RequireSlot(slots, slotId);
         if (slotId != null && (slot.Queues.Count != 1 || slot.Queues[0].ChannelId != channel || slot.Queues[0].Entries.Count != 1))
             throw new InvalidOperationException("无法用单任务修改覆盖多通道或多任务时段。");
@@ -60,6 +57,14 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
         if (enabled.HasValue) slot.Queues[0].Enabled = enabled.Value;
         Persist(doc, revision);
         return slot.Id;
+    }
+    private static void ValidateTime(List<CalendarSlot> slots, string? slotId, string? time)
+    {
+        if (time == null) return;
+        if (!TimeOnly.TryParseExact(time, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out _))
+            throw new InvalidOperationException("时段必须使用 HH:mm。");
+        if (slots.Any(s => s.Id != slotId && s.Time == time))
+            throw new InvalidOperationException("该时刻已有安排，请追加到已有时段。");
     }
     public void RemoveConfiguredChannel(long revision, string? id, string? destination, DateOnly today)
     {

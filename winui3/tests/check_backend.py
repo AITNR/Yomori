@@ -722,6 +722,22 @@ try:
 
         original = queues()
         assert [q["Tasks"] for q in original] == [[task, alt], [task]]
+        prior_slots = rule("daily")["Slots"]
+        taken = next(s["Time"] for s in prior_slots if s["Time"])
+        changed = "19:00" if taken != "19:00" else "19:01"
+        edit("retime-slot", Target=mixed, Enabled=True, Time=taken, error="rejected")
+        edit("retime-slot", Target=mixed, Time=changed, error="rejected")
+        edit("retime-slot", Target=mixed, Time="25:42", Enabled=True, error="rejected")
+        edit("move-slot", Target=mixed, Destination=len(prior_slots), error="rejected")
+        retime, order = uuid.uuid4().hex, uuid.uuid4().hex
+        edit("retime-slot", Target=mixed, Time=changed, Enabled=True, op=retime)
+        edit("move-slot", Target=mixed, Destination=0, op=order)
+        front = rule("daily")["Slots"][0]
+        assert front["Time"] == changed and front["Id"] == mixed and front["Queues"] == original
+        edit("undo", Target=order)
+        edit("undo", Target=retime)
+        assert rule("daily")["Slots"] == prior_slots
+        print("PASS retime and move a multi-channel slot, reject conflicts and undo both edits", flush=True)
         edit("move-entry", Target=mixed, FromChannel="", Index=0, Name=alt, Channel="test", error="rejected")
         move = uuid.uuid4().hex
         edit("move-entry", op=move, Target=mixed, FromChannel="", Index=1, Name=alt, Channel="test", Destination=0)

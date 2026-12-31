@@ -9,12 +9,21 @@ import time
 import uuid
 
 
-def exercise(root):
+def exercise(root, worker=None):
     workspace = uuid.uuid4().hex
     directory = Path(os.environ['LOCALAPPDATA']) / 'Yomori' / 'HostWorkspaces' / workspace
     assert not directory.exists()
-    server = subprocess.Popen([str(root / 'server/Yomori.Host.exe'), '--workspace', workspace],
-                              cwd=root / 'server', creationflags=subprocess.CREATE_NO_WINDOW)
+    scripts = directory / 'scripts'
+    starts = scripts / 'starts.txt'
+    finish = scripts / 'finish.flag'
+    command = [str(root / 'server/Yomori.Host.exe'), '--workspace', workspace]
+    if worker is not None:
+        assert sorted(f.name for f in worker.glob('*.exe')) == ['HostWorker.exe']
+        shutil.copytree(worker, scripts)
+        (scripts / 'fixture.flag').touch()
+        (scripts / 'ui-lifecycle.flag').touch()
+        command.append('--allow-local')
+    server = subprocess.Popen(command, cwd=root / 'server', creationflags=subprocess.CREATE_NO_WINDOW)
 
     def call(method, **fields):
         result = subprocess.run([str(root / 'client/Yomori.Control.exe'), workspace, 'request'],
@@ -33,12 +42,30 @@ def exercise(root):
                 if error.returncode != 5 or attempt == 3 or server.poll() is not None:
                     raise
                 time.sleep(.25)
-        assert not state['Automatic'] and state['Profile']['Policy']['WizardPending'] and not state['CanRunLocal']
+        assert not state['Automatic'] and state['Profile']['Policy']['WizardPending']
+        assert state['CanRunLocal'] == (worker is not None)
         call('complete-wizard', Revision=state['Revision'], Operation=str(uuid.uuid4()), Enabled=True,
              Name='manual', Version=state['Profile']['Version'])
-        shutil.copyfile(root / 'client/Yomori.Control.exe', directory / 'scripts/never-run.exe')
-        task = call('save-task', Revision=state['Revision'], Operation=str(uuid.uuid4()),
-                    Name='界面重接测试', Executable='never-run.exe')['ObjectId']
+        if worker is None:
+            shutil.copyfile(root / 'client/Yomori.Control.exe', scripts / 'never-run.exe')
+        saved = call('save-task', Revision=state['Revision'], Operation=str(uuid.uuid4()), Name='界面重接测试',
+                     Executable='never-run.exe' if worker is None else 'HostWorker.exe')
+        task = saved['ObjectId']
+        running = None
+        if worker is not None:
+            slot = call('save-slot', Revision=saved['Revision'], Operation=str(uuid.uuid4()), Name=task)
+            for option in ('task-notices', 'channel-notices'):
+                profile = call('snapshot')['Snapshot']['Profile']
+                call('profile', Revision=slot['Revision'], Operation=str(uuid.uuid4()), Target=option,
+                     Version=profile['Version'], Enabled=True)
+            intent = dict(Revision=slot['Revision'], Operation=str(uuid.uuid4()), Target=slot['ObjectId'])
+            running = call('start', **intent)['Run']
+            deadline = time.monotonic() + 15
+            while not starts.exists() or not starts.stat().st_size:
+                assert time.monotonic() < deadline, 'worker did not start'
+                time.sleep(.1)
+            receipt = starts.read_text().splitlines()
+            assert len(receipt) == 1 and running['State'] == 'running'
         before = call('snapshot')['Snapshot']
         assert not before['Profile']['Policy']['WizardPending'] and before['Tasks'][0]['Id'] == task
         for mode in ('normal', 'crash', 'reopen'):
@@ -59,14 +86,35 @@ def exercise(root):
                     ui.wait(timeout=15)
             after = call('snapshot')['Snapshot']
             assert server.poll() is None and after['Profile']['Policy']['HostPid'] == server.pid
-            assert after['Position']['Epoch'] == before['Position']['Epoch'] and not after['Active']
+            assert after['Position']['Epoch'] == before['Position']['Epoch'] and after['Active'] == running
             assert after['Revision'] == before['Revision'] and after['Tasks'] == before['Tasks']
-            assert not call('history')['History'] and not call('notices')['Notices']
+            assert call('history')['History'] == ([] if running is None else [running])
+            assert not call('notices')['Notices']
+            if running is not None:
+                assert call('start', **intent)['Run'] == running and starts.read_text().splitlines() == receipt
             print('PASS reconnect', mode, 'server', server.pid, 'epoch', after['Position']['Epoch'], flush=True)
+        if running is not None:
+            finish.touch()
+            deadline = time.monotonic() + 20
+            while call('snapshot')['Snapshot']['Active'] is not None:
+                assert time.monotonic() < deadline, 'worker did not settle'
+                time.sleep(.2)
+            result, = call('history')['History']
+            assert result['Batch'] == running['Batch'] and result['State'] == 'completed'
+            assert call('start', **intent)['Run'] == result and starts.read_text().splitlines() == receipt
+            stats, = call('stats-page', Target=result['Batch'])['Activity']
+            assert stats['State'] == 'completed' and stats['DurationMs'] > 0
+            notices = call('notices')['Notices']
+            assert sorted(n['Title'] for n in notices) == sorted(['批次已完成', '通道已完成', '任务已完成'])
+            assert all(n['Batch'] == result['Batch'] for n in notices)
+            print('PASS live frontend lifecycle', 'worker', receipt[0], 'batch', result['Batch'],
+                  'starts=1 settlements=1 task-stats=1 notices=3', flush=True)
         call('prepare-shutdown')
         call('shutdown')
         assert server.wait(timeout=20) == 0
     finally:
+        if worker is not None:
+            finish.touch(exist_ok=True)
         if server.poll() is None:
             server.kill()
             server.wait(timeout=15)
@@ -80,3 +128,4 @@ if __name__ == '__main__':
     app, = (scratch / 'candidate').glob('*/Yomori.exe')
     assert app.resolve().is_relative_to(scratch / 'candidate')
     exercise(app.parent)
+    exercise(app.parent, scratch.parent / 'ui-worker')
