@@ -1,0 +1,241 @@
+using Yomori.Backend;
+using Yomori.Backend.Windows;
+using Yomori.Contracts;
+
+namespace Yomori.Host;
+
+internal sealed record Entry(Command Intent, string State, RunInfo? Run = null, string? ObjectId = null,
+    long? Revision = null, Fault? Error = null);
+
+// Exactly one serialization point for edits, admission, timer ticks and settlement. Pipe I/O,
+// process waits and client timeouts never run under the gate.
+internal sealed class HostState
+{
+    private const int MaxChanges = 128;
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly Workspace _workspace;
+    private readonly LocalCalendar _calendar;
+    private readonly RunOwner _owner;
+    private readonly Inbox _inbox;
+    private readonly TimeProvider _clock;
+    private readonly Dictionary<Guid, Entry> _entries = new();
+    private readonly Queue<Change> _tail = new();
+    private readonly bool _allowLocal;
+    private readonly string _settingsPath;
+    private Settings _settings;
+    private long _sequence;
+    private Guid? _active;
+    private bool _maintenance, _blocked;
+    private string? _warning;
+    internal Guid Epoch { get; } = Guid.NewGuid();
+    internal bool ShuttingDown { get; private set; }
+    private Cursor Position => new(Epoch, _sequence);
+    private IEnumerable<RunInfo> Runs => _entries.Values.Select(e => e.Run).OfType<RunInfo>().OrderByDescending(r => r.Started);
+
+    internal HostState(Workspace workspace, bool allowLocal, TimeProvider clock)
+    {
+        _workspace = workspace;
+        _clock = clock;
+        _allowLocal = allowLocal;
+        _calendar = new(workspace);
+        _owner = new(_calendar, new LocalExecutor(workspace), clock);
+        _inbox = new(workspace);
+        _settingsPath = Path.Combine(workspace.Root, "host-settings.json");
+        _settings = File.Exists(_settingsPath) ? Workspace.Load<Settings>(_settingsPath) : new(0, true);
+        foreach (var path in Directory.EnumerateFiles(workspace.Operations, "*.json"))
+        {
+            var entry = Workspace.Load<Entry>(path);
+            if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id) ||
+                entry.Intent.Operation != id || !_entries.TryAdd(id, entry)) throw new InvalidDataException("操作记录身份冲突。");
+            if (entry.State is "pending" or "running" or "uncertain") Block();
+        }
+        _ = _calendar.Read();
+    }
+    private void Block()
+    {
+        _blocked = true;
+        Warn("存在未确认的操作，已暂停启动和编辑。请按操作 ID 核对工作区中的执行记录。");
+    }
+    private void Warn(string message) { _warning = message; Changed("warning", null); }
+    private void Changed(string kind, string? id)
+    {
+        if (_tail.Count == MaxChanges) _tail.Dequeue();
+        _tail.Enqueue(new(++_sequence, kind, id));
+    }
+    private void Save(Entry entry)
+    {
+        var id = entry.Intent.Operation;
+        Workspace.Save(Path.Combine(_workspace.Operations, id.ToString("N") + ".json"), entry);
+        _entries[id] = entry;
+    }
+    private Reply Failure(Guid id, string code, string stage, string message, string action, bool uncertain = false) =>
+        new(id, Position, new(code, stage, message, action, uncertain));
+    private Reply Describe(Guid id, Entry entry)
+    {
+        bool uncertain = entry.State is "pending" or "uncertain" ||
+            (entry.State == "running" && _active != entry.Intent.Operation);
+        var error = uncertain ? new Fault("uncertain", "recovery", "操作已记录，执行结果待核实。", "请核实原进程，不要重复启动。", true) : entry.Error;
+        var run = uncertain && entry.Run is { } previous ? previous with { State = "uncertain" } : entry.Run;
+        return new(id, Position, error, Run: run, ObjectId: entry.ObjectId, Revision: entry.Revision);
+    }
+    internal async Task<Reply> DispatchAsync(Request request, CancellationToken wait)
+    {
+        await _gate.WaitAsync(wait);
+        try
+        {
+            var id = request.Id;
+            var c = request.Command;
+            if (request.Epoch != Epoch) return Failure(id, "resync", "identity", "后端已重启。", "请重新读取快照。");
+            if (ShuttingDown) return Failure(id, "closing", "admission", "后端正在退出。", "请稍后重连。");
+            if (id == Guid.Empty || c == null || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
+                c.Target?.Length > 160 || c.Name?.Length > 120 || c.Executable?.Length > 180 || c.Time?.Length > 5)
+                return Failure(id, "invalid", "request", "无效请求。", "请核对参数。");
+            switch (c.Method)
+            {
+                case "health": case "snapshot": return Project(id, c.Offset);
+                case "changes":
+                    if (c.After is not { } cursor || cursor.Epoch != Epoch || cursor.Sequence > _sequence ||
+                        cursor.Sequence < _sequence - _tail.Count)
+                        return Failure(id, "resync", "subscription", "游标失效。", "请重取完整快照。");
+                    return new(id, Position, Changes: _tail.Where(x => x.Sequence > cursor.Sequence).ToArray());
+                case "operation":
+                    return _entries.TryGetValue(c.Operation, out var record) ? Describe(id, record) :
+                        Failure(id, "unknown", "lookup", "没有找到操作记录。", "请核对原操作 ID，不能据此推断未执行。");
+                case "history":
+                    var page = Runs.Skip(c.Offset).Take(Protocol.PageSize + 1).ToArray();
+                    return new(id, Position, History: page.Take(Protocol.PageSize).ToArray(), More: page.Length > Protocol.PageSize);
+                case "notices":
+                    return new(id, Position, Notices: _inbox.Center.Items.Select(n => new Notice(n.Id, n.Title, n.Body, n.IsRead)).ToArray());
+                case "scripts":
+                    Workspace.CheckPath(_workspace.Scripts);
+                    var files = Directory.EnumerateFiles(_workspace.Scripts, "*.exe").Where(p => !File.GetAttributes(p).HasFlag(FileAttributes.ReparsePoint))
+                        .Select(p => Path.GetFileName(p)!).Order(StringComparer.OrdinalIgnoreCase).Skip(c.Offset).Take(Protocol.PageSize + 1).ToArray();
+                    return new(id, Position, Scripts: files.Take(Protocol.PageSize).ToArray(), More: files.Length > Protocol.PageSize);
+                case "prepare-shutdown": case "resume": case "shutdown":
+                    if (_owner.ActiveBatch != null && c.Method != "resume") return Busy(id);
+                    if (c.Method == "shutdown" && !_maintenance)
+                        return Failure(id, "prepare-first", "shutdown", "请先进入维护状态。", "先发送 prepare-shutdown。");
+                    _maintenance = c.Method != "resume";
+                    ShuttingDown = c.Method == "shutdown";
+                    Changed(c.Method, null);
+                    return new(id, Position);
+                case "stop":
+                    if (c.Target == null || !_owner.Stop(c.Target))
+                        return Failure(id, "stale", "stop", "该批次未运行。", "请刷新后核对批次。");
+                    Changed("stop-requested", c.Target);
+                    return new(id, Position, ObjectId: c.Target);
+                case "save-task": case "save-slot": case "automatic": case "settings": case "read-notice": case "start":
+                    return Write(id, c, false);
+                default: return Failure(id, "unsupported", "request", "不支持此操作。", "请检查后端能力。");
+            }
+        }
+        finally { _gate.Release(); }
+    }
+    private Reply Project(Guid id, int offset)
+    {
+        var doc = _calendar.Read();
+        var slots = doc.Resolve(DateOnly.FromDateTime(_clock.GetLocalNow().LocalDateTime));
+        var tasks = doc.Library.Where(t => !t.Archived).ToList();
+        var view = new Snapshot(Position, doc.Revision, doc.CalendarMode, _settings,
+            tasks.Skip(offset).Take(Protocol.PageSize).Select(t => new TaskInfo(t.Id, t.Task.Name, t.Task.Enabled,
+                t.Version, Path.GetFileName(t.Task.ScriptPath))).ToArray(),
+            slots.Skip(offset).Take(Protocol.PageSize).Select(s => new SlotInfo(s.Id, s.Time,
+                s.Queues.SelectMany(q => q.Entries).Select(e => e.TaskId).ToArray(), s.Queues.Select(q => q.ChannelId).ToArray())).ToArray(),
+            _active is Guid active ? _entries[active].Run : null, Runs.FirstOrDefault(), _inbox.Center.UnreadCount,
+            _maintenance, _warning ?? (_allowLocal ? null : "未授权运行本机程序。"));
+        return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);
+    }
+    private Reply Busy(Guid id) => Failure(id, "busy", "admission", "当前有任务或处于维护状态。", "请先核对当前批次及维护状态。");
+    private Reply Write(Guid id, Command c, bool automatic)
+    {
+        if (c.Operation == Guid.Empty) return Failure(id, "missing-operation", "admission", "缺少操作 ID。", "请为本次意图生成唯一 ID。");
+        if (_entries.TryGetValue(c.Operation, out var prior))
+            return prior.Intent == c ? Describe(id, prior) : Failure(id, "conflict", "admission", "操作 ID 与原参数冲突。", "请先查询原操作。");
+        if (_maintenance || _blocked || (_active != null && c.Method != "read-notice")) return Busy(id);
+        if (c.Method == "start" && !_allowLocal)
+            return Failure(id, "denied", "preflight", "此实例禁止启动程序。", "请核对工作区和脚本后显式授权本机执行。");
+        long revision = c.Method == "settings" ? _settings.Revision : _calendar.Revision;
+        if (c.Method != "read-notice" && c.Revision != revision)
+            return Failure(id, "revision", "admission", "数据已改变，草稿未覆盖。", "请重新获取当前修订。") with { Revision = revision };
+        var entry = new Entry(c, "pending");
+        Save(entry); // Must be durable before any side effect.
+        try
+        {
+            string? key = c.Target;
+            switch (c.Method)
+            {
+                case "save-task": key = _calendar.SaveTask(revision, c.Target, c.Name, c.Executable); break;
+                case "save-slot": key = _calendar.SaveSlot(revision, c.Target, c.Name, c.Time, c.Enabled); break;
+                case "automatic": _calendar.SetAutomatic(revision, c.Enabled ?? throw new InvalidOperationException("缺少开关值。")); break;
+                case "settings":
+                    var settings = new Settings(checked(revision + 1), c.Enabled ?? throw new InvalidOperationException("缺少开关值。"));
+                    Workspace.Save(_settingsPath, settings);
+                    _settings = settings;
+                    break;
+                case "read-notice":
+                    var notice = _inbox.Center.Items.SingleOrDefault(n => n.Id == c.Target) ?? throw new InvalidOperationException("通知不存在。");
+                    _inbox.Center.MarkRead(notice);
+                    _inbox.Center.Flush();
+                    break;
+                case "start":
+                    var batch = Guid.NewGuid().ToString("N");
+                    _owner.Start(batch, c.Target ?? "", revision, automatic, work =>
+                    {
+                        entry = entry with { Run = new(c.Operation, batch, work.Slot, "running", _clock.GetUtcNow(), Claim: work.Claim),
+                            State = "running", ObjectId = batch, Revision = revision };
+                        Save(entry);
+                    }, (b, result) => _ = FinishAsync(b, result));
+                    _active = c.Operation;
+                    Changed("started", batch);
+                    return Describe(id, entry);
+            }
+            entry = entry with { State = "completed", ObjectId = key, Revision = c.Method == "settings" ? _settings.Revision : _calendar.Revision };
+            Save(entry);
+            Changed(c.Method, key);
+            return Describe(id, entry);
+        }
+        catch (InvalidOperationException error) when (entry.Run == null)
+        {
+            entry = entry with { State = "rejected", Error = new Fault("rejected", c.Method, error.Message, "请检查目标、日历和能力后重试。") };
+            Save(entry);
+            return Describe(id, entry);
+        }
+        catch
+        {
+            Block();
+            return Failure(id, "uncertain", c.Method, "操作中断，结果待核实。", "请先查询原操作。", true);
+        }
+    }
+    private async Task FinishAsync(string batch, Completion result)
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            if (_active is not Guid operation || !_owner.Settle(batch, result)) return;
+            var entry = _entries[operation];
+            var run = entry.Run! with { State = result.State, Finished = _clock.GetUtcNow(), ExitCode = result.ExitCode, Reason = result.Reason };
+            _active = null;
+            Save(entry with { Run = run, State = result.State });
+            if (result.State == "uncertain") Block();
+            Changed("settled", batch);
+            if (_settings.Notifications) _inbox.Completed(batch, result);
+        }
+        catch (Exception) { Block(); }
+        finally { _gate.Release(); }
+    }
+    internal async Task TickAsync(CancellationToken ct)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            if (!_maintenance && !_blocked && !ShuttingDown && _allowLocal)
+                await _calendar.AdvanceAsync(_clock.GetLocalNow(), (slot, revision) =>
+                {
+                    var reply = Write(Guid.NewGuid(), new Command("start", Guid.NewGuid(), revision, slot), true);
+                    if (reply.Error != null) Warn(reply.Error.Message);
+                }, Warn);
+        }
+        catch (Exception) { Block(); }
+        finally { _gate.Release(); }
+    }
+}

@@ -1,0 +1,31 @@
+namespace Yomori.Contracts;
+
+public static class Protocol
+{
+    public const int Major = 1, Minor = 0, MaxBytes = 1024 * 1024;
+    public const int PageSize = 50;
+    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown"];
+}
+
+public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required);
+public sealed record Welcome(Guid Workspace, int Major, int Minor, Guid Epoch, int Pid, string[] Capabilities, string? Error);
+public sealed record Cursor(Guid Epoch, long Sequence);
+public sealed record TaskInfo(string Id, string Name, bool Enabled, long Version, string? Executable);
+public sealed record SlotInfo(string Id, string? Time, string[] Tasks, string[] Channels);
+public sealed record Settings(long Revision, bool Notifications);
+public sealed record Notice(string Id, string Title, string Message, bool Read);
+public sealed record RunInfo(Guid Operation, string Batch, string Slot, string State, DateTimeOffset Started,
+    DateTimeOffset? Finished = null, int? ExitCode = null, string? Reason = null, string? Claim = null);
+public sealed record Snapshot(Cursor Position, long Revision, bool Automatic, Settings Settings,
+    TaskInfo[] Tasks, SlotInfo[] Today, RunInfo? Active, RunInfo? Latest, int Unread, bool Maintenance, string? Warning);
+public sealed record Change(long Sequence, string Kind, string? Id);
+public sealed record Fault(string Code, string Stage, string Message, string Action, bool MayHaveApplied = false);
+
+// A request ID correlates a single reply. A write keeps its operation ID across connections.
+public sealed record Command(string Method, Guid Operation = default, long Revision = -1, string? Target = null,
+    string? Name = null, string? Executable = null, string? Time = null, bool? Enabled = null,
+    Cursor? After = null, int Offset = 0);
+public sealed record Request(Guid Id, Guid Epoch, Command Command);
+public sealed record Reply(Guid Id, Cursor Position, Fault? Error = null, Snapshot? Snapshot = null,
+    Change[]? Changes = null, RunInfo? Run = null, RunInfo[]? History = null, Notice[]? Notices = null,
+    string? ObjectId = null, long? Revision = null, string[]? Scripts = null, bool More = false);

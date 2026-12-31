@@ -1,0 +1,9 @@
+// Only the CI-created directory contains this marker. No network or child processes.
+if (args.Length != 0 || !File.Exists("fixture.flag")) return 2;
+File.AppendAllText("starts.txt", Environment.ProcessId + Environment.NewLine);
+for (int i = 0; i < 300; ++i)
+{
+    if (File.Exists("finish.flag")) return 0;
+    await Task.Delay(100);
+}
+return 3;

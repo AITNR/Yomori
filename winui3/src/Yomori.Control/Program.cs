@@ -1,0 +1,31 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Yomori.Client;
+using Yomori.Contracts;
+
+Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+if (args.Length is not (2 or 3) || !Guid.TryParse(args[0], out var workspace) || workspace == Guid.Empty)
+{
+    Console.Error.WriteLine("Yomori.Control <GUID> <snapshot|history|notices|scripts|watch|request> [epoch]");
+    return 2;
+}
+var client = new HostClient(workspace, Path.Combine(AppContext.BaseDirectory, "..", "server"));
+var json = new JsonSerializerOptions { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
+try
+{
+    if (args[1] == "watch")
+    {
+        await foreach (var snapshot in client.WatchAsync()) Console.WriteLine(JsonSerializer.Serialize(snapshot));
+        return 0;
+    }
+    var command = args[1] == "request" ? JsonSerializer.Deserialize<Command>(Console.ReadLine() ?? "", json)
+        ?? throw new InvalidDataException() : new Command(args[1]);
+    var response = await client.SendAsync(command, args.Length == 3 ? Guid.Parse(args[2]) : default);
+    Console.WriteLine(JsonSerializer.Serialize(response));
+    return response.Error == null ? 0 : 3;
+}
+catch (Exception ex)
+{
+    Console.Error.WriteLine($"请求未确认 {ex.GetType().Name}，写操作请按原操作 ID 查询，勿直接重试。");
+    return 5;
+}
