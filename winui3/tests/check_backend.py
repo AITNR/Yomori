@@ -1185,7 +1185,7 @@ try:
         to64 = lambda b: base64.b64encode(b).decode("ascii")
         (imported / "agent.key").write_text(to64(key_bytes))
         (imported / "agent-target.json").write_text(json.dumps(dict(Channel="test", Account="fixture", Session=42, Port=port)))
-        command.extend(["--allow-agent", "--allow-shots"])
+        command.extend(["--allow-agent", "--allow-shots", "--allow-session-finish"])
         (imported / "scripts" / "fixture.flag").touch()
         boot(mcp="write")
 
@@ -1399,6 +1399,25 @@ try:
             selected = dict(Target=mixed, Scope=snap()["TodayKey"], Channel="test", Version=snap()["Profile"]["Version"])
             write("start", revision, **dict(selected, Version="old"), error="revision")
             write("start", revision, **dict(selected, Scope="2000-01-01"), error="rejected")
+            finish_args = dict(Channel="test", Target=remote, Version=snap()["Profile"]["Version"],
+                               FinishGeneration=snap()["Agents"][0]["FinishGeneration"], Enabled=True)
+            assert finish_args["FinishGeneration"] and "fixture" in snap()["Agents"][0]["FinishTarget"]
+            for bad in (dict(Enabled=False), dict(FinishGeneration="stale"), dict(Channel="")):
+                edit("queue-finish", **dict(finish_args, **bad), Name="logoff", error="rejected")
+            for action in ("disconnect", "logoff"):
+                change = uuid.uuid4().hex
+                edit("queue-finish", **finish_args, Name=action, op=change)
+                assert next(s for s in rule("daily")["Slots"] if s["Id"] == remote)["Queues"][0]["Finish"] == action
+                test_run = edit("start", Target=remote)["Run"]
+                test_packet = json.loads(reader.readline())
+                assert test_packet["id"] == test_run["CommandId"] and len(test_packet["tasks"]) == 2
+                assert test_packet["tasks"][-1]["post_task_action"] == action
+                send("ack", test_packet["id"], ok=True)
+                status(test_packet["id"], "done", "completed")
+                until(snap, lambda s: s["Active"] is None)
+                edit("undo", Target=change)
+            revision = snap()["Revision"]
+            print("PASS simulated agent finish registration only, stale and unconfirmed actions blocked", flush=True)
             previous = packet["id"]
             for outcome in ("failed", "completed", "stopped", "uncertain"):
                 op = uuid.uuid4().hex
@@ -1472,6 +1491,7 @@ try:
         close()
         target_path = imported / "agent-target.json"
         command.remove("--allow-shots")
+        command.remove("--allow-session-finish")
         target = json.loads(target_path.read_text())
         target_path.unlink()
         targets = imported / "agent-targets.json"

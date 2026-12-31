@@ -69,7 +69,7 @@ internal sealed partial class WorkspaceWindow
     }
     private void AddQueueControls()
     {
-        _online.Children.Add(Row(_entries, _queueEnabled));
+        _online.Children.Add(Row(_entries, _queueEnabled, ButtonFor("通道收尾", QueueFinishAsync)));
         _online.Children.Add(_stepEnabled);
         _online.Children.Add(Text(13, "关闭后只跳过选中的这一步，其他时段引用的任务仍按原安排运行。"));
         _stepEnabled.Toggled += async (_, _) =>
@@ -187,6 +187,31 @@ internal sealed partial class WorkspaceWindow
             Content = _ruleState.Text, PrimaryButtonText = "确认", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
         if (await dialog.ShowAsync() == ContentDialogResult.Primary)
             await SendAsync(new(rest ? "rest-day" : "reset-rule", Guid.NewGuid(), View.Revision, Enabled: true, Scope: _scope));
+    }
+    private async Task QueueFinishAsync()
+    {
+        RequireClean();
+        var channel = SelectedEntry?.Channel;
+        if (string.IsNullOrEmpty(channel)) throw new InvalidOperationException("请选择代理通道中的任务。");
+        var slot = EditingSlot ?? throw new InvalidOperationException("请先选择时段。");
+        var queue = slot.Queues?.SingleOrDefault(q => q.Channel == channel) ?? throw new InvalidOperationException("请先刷新队列。");
+        var basis = View;
+        var scope = _scope;
+        var agent = basis.Agents?.FirstOrDefault(a => a.Channel == channel);
+        string[] choices = ["keep", "disconnect", "logoff"];
+        var mode = new ComboBox { Header = "队列结束后", ItemsSource = new[] { "保留连接", "断开，保留会话", "注销，结束会话及其程序" },
+            SelectedIndex = Array.IndexOf(choices, queue.Finish) };
+        var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(Text(14, $"{slot.Time} · {channel} · {agent?.FinishTarget ?? "未授权会话收尾"}"));
+        panel.Children.Add(mode);
+        panel.Children.Add(Text(13, "断开或注销将用于本时段的手动和自动执行。注销会丢失未保存的工作。更改编排、代理重连或后台重启后需重新确认。任务完成不代表 Windows 已执行收尾。"));
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "确认通道收尾", Content = panel,
+            PrimaryButtonText = "确认并保存", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary || mode.SelectedIndex < 0) return;
+        if (basis.Position.Epoch != View.Position.Epoch || scope != _scope || slot.Id != EditingSlot?.Id || SelectedEntry?.Channel != channel)
+            throw new InvalidOperationException("请重新核对时段和通道。");
+        await SendAsync(new("queue-finish", Guid.NewGuid(), basis.Revision, slot.Id, choices[mode.SelectedIndex],
+            FinishGeneration: agent?.FinishGeneration, Channel: channel, Scope: scope, Enabled: true, Version: basis.Profile?.Version));
     }
     private async Task EditEntryAsync(string method, int? delta = null)
     {

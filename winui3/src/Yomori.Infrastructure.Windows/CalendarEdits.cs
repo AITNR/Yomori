@@ -24,7 +24,7 @@ public sealed partial class LocalCalendar
     }
     public Guid? LastEdit(long revision) => UndoAt(revision).Steps.LastOrDefault()?.Operation;
     public string? Edit(Guid operation, long revision, string method, string? target, string? name,
-        string? executable, string? time, bool? enabled, string channel, string? scope, string? fromChannel, int? index, int? destination, int? seconds, string? child, Yomori.Contracts.LogSettings? logOptions = null, string? configVersion = null)
+        string? executable, string? time, bool? enabled, string channel, string? scope, string? fromChannel, int? index, int? destination, int? seconds, string? child, Yomori.Contracts.LogSettings? logOptions = null, string? configVersion = null, string? finishGeneration = null)
     {
         var before = Read();
         if (before.Revision != revision) throw new InvalidOperationException("编排已改变，请刷新。");
@@ -89,6 +89,9 @@ public sealed partial class LocalCalendar
             case "remove-entry": case "move-entry": case "toggle-queue": case "append-wait": case "edit-wait": case "toggle-entry":
                 ChangeRule(before, scope, method, target, name, channel, fromChannel, index, destination, enabled, seconds);
                 break;
+            case "queue-finish":
+                SetFinish(before, target, scope, channel, name, enabled, configVersion, finishGeneration);
+                break;
             case "task-paths": SetPaths(before, target, channel, executable, name, configVersion, enabled); break;
             case "import-calendar": Import(before, target, enabled, configVersion); break;
             case "automatic": SetAutomatic(revision, enabled ?? throw new InvalidOperationException("缺少开关值。")); break;
@@ -112,6 +115,7 @@ public sealed partial class LocalCalendar
                 break;
             default: throw new InvalidOperationException("无法识别编辑操作。");
         }
+        if (method != "queue-finish") _finishGrants.Clear();
         if (method is not ("undo" or "automatic"))
         {
             undo.Steps.Add(new(operation, before));

@@ -63,7 +63,8 @@ internal sealed partial class HostState : IDisposable
     private DesktopView? Desktop => (_window?.Target ?? _target) is { } t
         ? new(t.Host, t.Port, t.User, t.Width, t.Height, _window?.Pid, _window?.Created) : null;
     private readonly Dictionary<string, AgentInfo> _online = new();
-    private AgentInfo InspectAgent(WorkspaceAgent agent) => new(agent.Channel, agent.Online, _config.AgentReadiness(agent));
+    private AgentInfo InspectAgent(WorkspaceAgent agent) => new(agent.Channel, agent.Online, _config.AgentReadiness(agent),
+        _agent?.AllowFinish == true ? agent.FinishGeneration : null, _agent?.AllowFinish == true ? agent.FinishTarget : null);
     private string? _today;
     private string DayKey => _clock.GetLocalNow().ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
     private readonly string _settingsPath, _holdPath;
@@ -267,7 +268,7 @@ internal sealed partial class HostState : IDisposable
             if (id == Guid.Empty || c == null || c.Gesture != null || (c.LogOptions != null && c.Method != "task-log") || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
                 (c.Endpoint != null) != (c.Method == "channel-target") || c.Endpoint?.Account?.Length > 128 || c.Endpoint?.Host?.Length > 160 ||
                 c.Channel?.Length > 64 || c.FromChannel?.Length > 64 || c.Scope?.Length > 10 || c.Version?.Length > 64 || c.Child?.Length > 64 ||
-                c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > (c.Method is "arguments" or "grant-arguments" ? 2048 : 120) || c.Executable?.Length > 180 || c.Time?.Length > 5)
+                c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > (c.Method is "arguments" or "grant-arguments" ? 2048 : 120) || c.FinishGeneration?.Length > 180 || c.Executable?.Length > 180 || c.Time?.Length > 5)
                 return Failure(id, "invalid", "request", "无效请求。", "请核对参数。");
             switch (c.Method)
             {
@@ -517,7 +518,7 @@ internal sealed partial class HostState : IDisposable
                 case "complete-wizard": case "profile": case "configure-channel": case "channel-target": case "remove-channel": case "open-desktop":
                 case "copy-slot": case "copy-task": case "edit-wait":
                 case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "task-paths": case "task-log": case "arguments":
-                case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
+                case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue": case "queue-finish":
                 case "undo": case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
                 case "save-task": case "save-slot": case "automatic": case "settings": case "read-notice": case "start":
                     return Write(id, c, false, peer);
@@ -530,7 +531,7 @@ internal sealed partial class HostState : IDisposable
         slot.Queues.SelectMany(q => q.Entries).Select(e => e.TaskId).ToArray(), slot.Queues.Select(q => q.ChannelId).ToArray(),
         slot.Queues.Select(q => new QueueInfo(q.ChannelId, q.Enabled, q.Entries.Select(e => e.TaskId).ToArray(),
             q.Entries.Select(e => e.TaskId.Length == 0 ? e.WaitSeconds : 0).ToArray(), q.Entries.Select(e => e.Enabled).ToArray(),
-            q.Entries.Select(e => e.TaskId.Length == 0 && e.WaitTiming == "before_connect").ToArray())).ToArray());
+            q.Entries.Select(e => e.TaskId.Length == 0 && e.WaitTiming == "before_connect").ToArray(), q.Finish)).ToArray());
     private Reply Project(Guid id, int offset)
     {
         var doc = _calendar.Read();
@@ -642,10 +643,10 @@ internal sealed partial class HostState : IDisposable
                 case "save-task": case "save-slot": case "automatic": case "undo":
                 case "copy-slot": case "copy-task": case "edit-wait":
                 case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "task-paths": case "task-log": case "arguments":
-                case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
+                case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue": case "queue-finish":
                 case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
                     key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled,
-                        c.Channel ?? "", c.Scope, c.FromChannel, c.Index, c.Destination, c.Seconds, c.Child, c.LogOptions, c.Version);
+                        c.Channel ?? "", c.Scope, c.FromChannel, c.Index, c.Destination, c.Seconds, c.Child, c.LogOptions, c.Version, c.FinishGeneration);
                     break;
                 case "complete-wizard":
                     if (c.Enabled != true || c.Name != (_calendar.Read().CalendarMode ? "automatic" : "manual"))

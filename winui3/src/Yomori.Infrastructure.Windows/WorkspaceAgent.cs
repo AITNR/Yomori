@@ -22,6 +22,16 @@ public sealed partial class WorkspaceAgent : IDisposable
     public string Channel => _target.Channel;
     internal int Port => _target.Port;
     public bool Online => _server.IsOnline;
+    public string? FinishGeneration
+    {
+        get
+        {
+            using var host = Process.GetCurrentProcess();
+            return _target.Session == host.SessionId || string.Equals(_target.Account, Environment.UserName, StringComparison.OrdinalIgnoreCase)
+                ? null : _server.CurrentGeneration;
+        }
+    }
+    public string FinishTarget => $"{_target.Account} · 会话 {_target.Session}";
     internal bool Matches(RdpChannel config) => config.Id == Channel && RdpTargets.IsLocal(config.Host) &&
         config.AgentPort == _target.Port && string.Equals(config.User, _target.Account, StringComparison.OrdinalIgnoreCase);
     internal WorkspaceAgent(Workspace workspace, Target target, bool multiple)
@@ -172,6 +182,15 @@ public sealed partial class WorkspaceAgent : IDisposable
                     WaitSeconds = step.WaitSeconds, CloseGameOnScriptExit = false, TimeoutMinutes = step.TimeoutMinutes, TimeoutAction = step.TimeoutAction, WaitMode = step.WaitMode,
                     Order = command.Tasks.Count + 1 });
             }
+            if (work.Finish != SessionFinishModes.Keep)
+            {
+                if (work.Finish is not (SessionFinishModes.Disconnect or SessionFinishModes.Logoff) ||
+                    generation != FinishGeneration || !command.Tasks.Any(t => t.IsScriptTask))
+                    return new("failed", null, "无法确认收尾目标，未派发。");
+                var finish = TaskConfig.CreateFinish(Channel, command.Tasks.Count + 1);
+                finish.PostTaskAction = work.Finish;
+                command.Tasks.Add(finish);
+            }
         }
         catch (InvalidOperationException e) { return new("failed", null, e.Message); }
         stop.ThrowIfCancellationRequested();
@@ -222,6 +241,7 @@ public sealed partial class WorkspaceAgent : IDisposable
                     if (e == null || e.Index < 1 || e.Index > command.Tasks.Count || e.Kind is not ("task_started" or "task_done") ||
                         !recorded.Add((e.Index, e.Kind))) continue;
                     var index = e.Index + (work.Before == null ? 0 : 1);
+                    if (index > work.Steps.Count) continue; // Finish registration is not a script result.
                     if (e.Kind == "task_started") log.Record(work, index, "started");
                     else log.Record(work, index, e.IsAbnormal ? "failed" : "completed", Math.Max(0, e.ElapsedSeconds) * 1000L, e.ExitCode);
                 }

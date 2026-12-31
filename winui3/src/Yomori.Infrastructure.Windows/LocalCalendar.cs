@@ -105,9 +105,9 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             scope, out var selected);
         if (error != null || selected == null) throw new InvalidOperationException(error ?? "时段无效。");
         var queues = selected.Queues.Where(q => q.Enabled && (channel == null || q.ChannelId == channel)).ToList();
-        if (queues.Count == 0 || queues.Any(q => q.Finish != "keep") ||
+        if (queues.Count == 0 ||
             queues.Select(q => q.ChannelId).Distinct(StringComparer.OrdinalIgnoreCase).Count() != queues.Count)
-            throw new InvalidOperationException("请启用至少一条队列，核对重复通道和保留连接设置。");
+            throw new InvalidOperationException("请启用至少一条队列，核对重复通道。");
         return (doc, today, selected, queues);
     }
     public QueueCheck[] Preflight(string slot, long revision, DateTimeOffset now, string? channel, string day)
@@ -144,6 +144,30 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             return pair.Plan with { Claim = pair.Run.Token };
         }).ToArray();
     }
+    private readonly Dictionary<(string Slot, string Channel), (string Action, string Version, string Generation)> _finishGrants = new();
+    private void SetFinish(CalendarDocument before, string? target, string? scope, string channel, string? action,
+        bool? confirmed, string? version, string? generation)
+    {
+        if (confirmed != true || version != config.Version || channel.Length == 0 ||
+            action is not (SessionFinishModes.Keep or SessionFinishModes.Disconnect or SessionFinishModes.Logoff))
+            throw new InvalidOperationException("请核对通道和收尾方式。");
+        var doc = before.Copy();
+        var slot = RequireSlot(Rule(doc, scope) ?? throw new InvalidOperationException("规则已变化。"), target);
+        var queue = slot.Queues.SingleOrDefault(q => q.ChannelId == channel) ?? throw new InvalidOperationException("队列已改变。");
+        if (action != SessionFinishModes.Keep)
+        {
+            config.CheckCurrent();
+            config.CheckChannel(channel);
+            if (_agents?.AllowFinish != true || generation == null || generation != _agents.Require(channel).Check(channel) ||
+                generation != _agents.Require(channel).FinishGeneration || !queue.Entries.Any(e => e.Enabled && e.TaskId.Length > 0))
+                throw new InvalidOperationException("请启用独立会话收尾授权，核对非主控代理和脚本。");
+        }
+        queue.Finish = action;
+        Persist(doc, before.Revision);
+        _finishGrants.Remove((slot.Id, channel));
+        if (generation != null && action != SessionFinishModes.Keep)
+            _finishGrants[(slot.Id, channel)] = (action, version!, generation);
+    }
     private Work Prepare(CalendarQueue queue, CalendarDocument doc, string batch, string slot, DateOnly today = default)
     {
         var channel = queue.ChannelId;
@@ -151,6 +175,12 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
         if (channel.Length == 0 && !allowLocal) throw new InvalidOperationException("未授权本机运行。");
         string? generation = channel.Length == 0 ? null : _agents?.Require(channel).Check(channel)
             ?? throw new InvalidOperationException("独立通道未启用。");
+        if (queue.Finish != SessionFinishModes.Keep &&
+            (channel.Length == 0 || _agents?.AllowFinish != true ||
+             !_finishGrants.TryGetValue((slot, channel), out var grant) || grant.Action != queue.Finish ||
+             grant.Version != config.Version || grant.Generation != generation || grant.Generation != _agents.Require(channel).FinishGeneration ||
+             !queue.Entries.Any(e => e.Enabled && e.TaskId.Length > 0)))
+            throw new InvalidOperationException("请重新确认通道收尾、目标代理和启用的脚本。");
         if (CalendarEntryRules.InvalidBeforeConnectWaitCount(queue.Entries) != 0)
             throw new InvalidOperationException("连接前等待只能放在第一条启用的步骤，时长为 1 至 3600 秒。");
         var steps = new List<Launch>();
@@ -211,7 +241,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             generation != null && _agents?.AllowShots == true && config.TimeoutShots,
             generation != null && _agents?.AllowShots == true && config.ErrorShots,
             CalendarEntryRules.IsBeforeConnectWait(queue.Entries.First(x => x.Enabled))
-                ? new WaitGuard(doc.Revision, today, config.Version) : null);
+                ? new WaitGuard(doc.Revision, today, config.Version) : null, queue.Finish);
     }
     public bool CanResume(Work work, DateOnly today)
     {
