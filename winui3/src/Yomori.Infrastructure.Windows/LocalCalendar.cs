@@ -1,5 +1,6 @@
 using System.Globalization;
 using Yomori.Domain.Calendar;
+using QueueCheck = Yomori.Contracts.QueueCheck;
 using Yomori.Models;
 using Yomori.Services;
 using Yomori.UseCases.Scheduling;
@@ -85,8 +86,8 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
         if (document.Revision != revision || !_store.Save(document, revision)) throw new InvalidOperationException("日历已改变，请刷新。");
         _scheduler.AdvanceCalendarGeneration(reload: true);
     }
-    public IReadOnlyList<Work> Claim(string batch, string slot, long revision, bool automatic, DateTimeOffset now,
-        string? channel, string? day, string? rule)
+    private (CalendarDocument Document, DateOnly Day, CalendarSlot Slot, List<CalendarQueue> Queues) SelectQueues(
+        string slot, long revision, bool automatic, DateTimeOffset now, string? channel, string? day, string? rule)
     {
         var doc = Read();
         config.CheckCurrent();
@@ -107,6 +108,27 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
         if (queues.Count == 0 || queues.Any(q => q.Finish != "keep") ||
             queues.Select(q => q.ChannelId).Distinct(StringComparer.OrdinalIgnoreCase).Count() != queues.Count)
             throw new InvalidOperationException("请启用至少一条队列，核对重复通道和保留连接设置。");
+        return (doc, today, selected, queues);
+    }
+    public QueueCheck[] Preflight(string slot, long revision, DateTimeOffset now, string? channel, string day)
+    {
+        var (doc, _, _, queues) = SelectQueues(slot, revision, false, now, channel, day, null);
+        return queues.Select(queue =>
+        {
+            try
+            {
+                var work = Prepare(queue, doc, "", slot);
+                return new QueueCheck(queue.ChannelId, work.Steps.Count, null);
+            }
+            catch (InvalidOperationException error) { return new QueueCheck(queue.ChannelId, 0, error.Message); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            { return new QueueCheck(queue.ChannelId, 0, "无法读取程序或日志，请核对工作区文件和权限。"); }
+        }).ToArray();
+    }
+    public IReadOnlyList<Work> Claim(string batch, string slot, long revision, bool automatic, DateTimeOffset now,
+        string? channel, string? day, string? rule)
+    {
+        var (doc, today, selected, queues) = SelectQueues(slot, revision, automatic, now, channel, day, rule);
         // Validate every program and agent before the first durable claim.
         var plans = queues.Select(queue => Prepare(queue, doc, batch, slot)).ToArray();
         var claims = CalendarSchedule.Claim<Work>(plans, today, selected, now, w => w.Channel,

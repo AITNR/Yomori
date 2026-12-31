@@ -102,7 +102,7 @@ internal sealed partial class WorkspaceWindow : Window
         _online.Children.Add(Row(_channel, ButtonFor("添加时段", AddSlotAsync), ButtonFor("追加到所选时段", () => EditEntryAsync("append-entry"))));
         AddStepControls();
         AddQueueControls();
-        _online.Children.Add(Row(_slots, ButtonFor("启动所选时段", StartAsync), ButtonFor("停止当前批次", StopAsync)));
+        _online.Children.Add(Row(_slots, ButtonFor("检查所选时段", CheckSlotAsync), ButtonFor("启动所选时段", StartAsync), ButtonFor("停止当前批次", StopAsync)));
         _online.Children.Add(Row(ButtonFor("撤销上次编排", UndoAsync), ButtonFor("删除所选任务", () => DeleteAsync(true)),
             ButtonFor("删除规则时段", () => DeleteAsync(false)), ButtonFor("导入 V2 副本", ImportAsync)));
         _online.Children.Add(_automatic);
@@ -508,10 +508,36 @@ internal sealed partial class WorkspaceWindow : Window
         if (await dialog.ShowAsync() == ContentDialogResult.Primary)
             await SendAsync(new("import-calendar", Guid.NewGuid(), View.Revision, preview.Digest));
     }
-    private Task StartAsync()
+    private async Task<(bool Ready, string Text)> CheckQueuesAsync(Snapshot basis, string slot, string? channel)
     {
-        if (_slots.SelectedIndex < 0) throw new InvalidOperationException("请先选择时段。");
-        return SendAsync(new("start", Guid.NewGuid(), View.Revision, View.Today[_slots.SelectedIndex].Id, Scope: View.TodayKey, Version: View.Profile?.Version));
+        var result = await ReadAsync(new("preflight", Revision: basis.Revision, Target: slot, Channel: channel,
+            Scope: basis.TodayKey, Version: basis.Profile?.Version), basis.Position.Epoch);
+        if (result.Checks is not { Length: > 0 } rows) throw new InvalidOperationException("没有可检查的队列。");
+        var lines = rows.Select(row =>
+        {
+            var name = basis.Profile?.Channels.FirstOrDefault(c => c.Id == row.Channel)?.Name ?? ChannelName(row.Channel);
+            return $"{name} · " + (row.Problem ?? $"{row.Steps} 步，检查通过");
+        });
+        return (rows.All(row => row.Problem == null), string.Join(Environment.NewLine, lines));
+    }
+    private async Task CheckSlotAsync()
+    {
+        RequireClean();
+        var slot = View.Today.ElementAtOrDefault(_slots.SelectedIndex) ?? throw new InvalidOperationException("请先选择时段。");
+        var check = await CheckQueuesAsync(View, slot.Id, null);
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = check.Ready ? "所选时段检查通过" : "以下队列需要处理",
+            Content = new ScrollViewer { MaxHeight = 340, Content = Text(14, check.Text + Environment.NewLine +
+                "仅检查已启用的队列，未启动任务或修改配置。启动时将重新检查。") }, CloseButtonText = "关闭" };
+        await dialog.ShowAsync();
+    }
+    private async Task StartAsync()
+    {
+        RequireClean();
+        var basis = View;
+        var slot = basis.Today.ElementAtOrDefault(_slots.SelectedIndex) ?? throw new InvalidOperationException("请先选择时段。");
+        var check = await CheckQueuesAsync(basis, slot.Id, null);
+        if (!check.Ready) throw new InvalidOperationException(check.Text);
+        await SendAsync(new("start", Guid.NewGuid(), basis.Revision, slot.Id, Scope: basis.TodayKey, Version: basis.Profile?.Version));
     }
     private Task StopAsync() => SendAsync(new("stop", Target: View.Active?.Batch ?? throw new InvalidOperationException("当前没有活动批次。")));
     private async Task ShowRunAsync(Guid epoch)

@@ -114,8 +114,16 @@ internal sealed partial class WorkspaceWindow
             var page = _taskPage ?? throw new InvalidOperationException("请重新打开任务页。");
             await GuardAsync(async () =>
             {
+                var check = await CheckQueuesAsync(basis, id, channel);
+                if (_taskPage != page || _closed.IsCancellationRequested) return;
+                if (!check.Ready)
+                {
+                    await new ContentDialog { XamlRoot = page.XamlRoot, Title = "通道尚未就绪", Content = check.Text,
+                        CloseButtonText = "关闭" }.ShowAsync();
+                    return;
+                }
                 var dialog = new ContentDialog { XamlRoot = page.XamlRoot, Title = "仅启动所选通道？",
-                    Content = $"{basis.TodayKey} · {slot.Time ?? "手动"} · {ChannelName(channel)}\n这会立即执行该通道的已启用步骤，其他通道不会启动。",
+                    Content = $"{basis.TodayKey} · {slot.Time ?? "手动"} · {check.Text}\n这会立即执行该通道的已启用步骤，其他通道不会启动。",
                     PrimaryButtonText = "启动", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
                 if (await dialog.ShowAsync() != ContentDialogResult.Primary || _taskPage != page || _closed.IsCancellationRequested) return;
                 Activate();

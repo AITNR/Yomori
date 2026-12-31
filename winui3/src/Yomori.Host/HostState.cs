@@ -225,6 +225,14 @@ internal sealed partial class HostState : IDisposable
             switch (c.Method)
             {
                 case "health": case "snapshot": return Project(id, c.Offset);
+                case "preflight":
+                    if (c.Operation != Guid.Empty || c.Target == null || c.Scope == null || c.Version != _config.Version)
+                        return Failure(id, "invalid", "preflight", "缺少时段或工作区已改变。", "请刷新安排后重试。");
+                    if (_config.WizardPending) return Failure(id, "setup-required", "preflight", "未完成工作区引导。", "请先完成引导。");
+                    if (_blocked || _maintenance || _active.HasValue || _inputOperation.HasValue || _packages.Busy) return Busy(id);
+                    try { return new(id, Position, Checks: _calendar.Preflight(c.Target, c.Revision, _clock.GetLocalNow(), c.Channel, c.Scope)); }
+                    catch (InvalidOperationException error)
+                    { return Failure(id, "stale", "preflight", error.Message, "请重新核对所选时段。"); }
                 case "calendar-rule":
                     try
                     {

@@ -225,7 +225,15 @@ try:
         raise AssertionError("authorized program was replaceable")
     call("changes", After={"Epoch": call("snapshot")["Position"]["Epoch"], "Sequence": 999}, error="resync")
     op = uuid.uuid4().hex
+    pre = call("snapshot")["Snapshot"]
+    inspection = dict(Revision=pre["Revision"], Version=pre["Profile"]["Version"], Target=slot, Scope=pre["TodayKey"])
+    call("preflight", **dict(inspection, Revision=-1), error="stale")
+    call("preflight", **dict(inspection, Version="stale"), error="invalid")
+    checks = call("preflight", **inspection)["Checks"]
+    assert len(checks) == 1 and checks[0]["Channel"] == "" and checks[0]["Steps"] > 0 and checks[0]["Problem"] is None
+    assert not call("history")["History"] and count() == 0 and call("snapshot")["Snapshot"]["Revision"] == pre["Revision"]
     running = write("start", 3, op=op, Target=slot)["Run"]
+    call("preflight", **inspection, error="busy")
     until(count, lambda n: n == 1)
     assert call("snapshot")["Snapshot"]["Active"] == running
     assert write("start", 3, op=op, Target=slot)["Run"] == running
@@ -916,6 +924,14 @@ try:
         edit("toggle-queue", Target=mixed, Channel="test", Enabled=False)
         assert not queues()[1]["Enabled"]
         edit("toggle-queue", Target=mixed, Channel="test", Enabled=True)
+        current = snap()
+        inspection = dict(Revision=current["Revision"], Version=current["Profile"]["Version"], Target=mixed, Scope=day)
+        original_bytes = (imported / calendar).read_bytes()
+        checks = call("preflight", **inspection)["Checks"]
+        assert [(q["Channel"], bool(q["Problem"])) for q in checks] == [("", False), ("test", True)]
+        assert call("preflight", **inspection, Channel="")["Checks"] == checks[:1]
+        assert (imported / calendar).read_bytes() == original_bytes
+        print("PASS read-only preflight separates offline agent from local queue without claiming", flush=True)
         edit("start", Target=mixed, error="rejected")
         assert not (imported / "scripts" / "starts.txt").exists()
         print("PASS weekly and date overrides, rest, inheritance, conflicts, ordered cross-channel undo and offline preflight", flush=True)

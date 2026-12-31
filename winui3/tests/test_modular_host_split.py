@@ -265,6 +265,20 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn('StopMcp?.Invoke()', revocation)
         self.assertIn('else if (McpMode == "write")', revocation)
 
+    def test_preflight_uses_real_checks_without_claiming_or_dispatching(self):
+        src = WINUI / "src"
+        calendar = (src / "Yomori.Infrastructure.Windows/LocalCalendar.cs").read_text("utf8")
+        preview, claim = calendar.split("public QueueCheck[] Preflight", 1)[1].split("public IReadOnlyList<Work> Claim", 1)
+        for token in ("SelectQueues(", "Prepare(queue, doc,"):
+            self.assertIn(token, preview)
+            self.assertIn(token, claim)
+        self.assertNotIn("TryClaimMany", preview)
+        self.assertIn("TryClaimMany", claim)
+        host = (src / "Yomori.Host/HostState.cs").read_text("utf8")
+        read = host.split('case "preflight":', 1)[1].split('case "calendar-rule":', 1)[0]
+        for forbidden in ("Save(", "Write(", "Start(", "Dispatch(", "Changed("):
+            self.assertNotIn(forbidden, read)
+
     def test_manual_grant_is_ephemeral_and_tasks_take_priority(self):
         src = WINUI / "src"
         host = (src / "Yomori.Host/HostState.cs").read_text("utf8")
