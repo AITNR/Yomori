@@ -303,7 +303,7 @@ try:
         version = call("snapshot")["Snapshot"]["Profile"]["Version"]
         def surfaces():
             return call("snapshot")["Snapshot"]["Surfaces"]
-        for mode in ("mstscax", "mstscax_capture"):
+        for mode in ("mstscax", "mstscax_capture", "embedded"):
             instance = uuid.uuid4()
             params = dict(Name=mode, Channel="archived", Version=version, Enabled=True)
             assert write("surface-prepare", rev, op=instance.hex, **params)["ObjectId"] == instance.hex

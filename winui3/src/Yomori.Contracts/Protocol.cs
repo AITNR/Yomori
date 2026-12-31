@@ -2,9 +2,9 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 5, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 6, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
-    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host"];
+    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host"];
 }
 
 public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required);

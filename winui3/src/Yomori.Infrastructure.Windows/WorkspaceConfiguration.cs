@@ -81,7 +81,7 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
     {
         CheckCurrent();
         var item = _value.Rdp.Channels.SingleOrDefault(c => c.Id == channel && c.Enabled);
-        if (item == null || mode is not (ClientModes.Mstscax or ClientModes.MstscaxCapture) ||
+        if (item == null || mode is not (ClientModes.Mstscax or ClientModes.MstscaxCapture or ClientModes.Embedded) ||
             string.IsNullOrWhiteSpace(item.User) || item.User.Length > 128 || item.User.Any(char.IsControl) ||
             string.IsNullOrWhiteSpace(item.Id) || item.Id.Length > 64 || item.Id.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_')))
             throw new InvalidOperationException("请核对已启用通道、账户和画面模式。");

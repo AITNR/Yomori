@@ -23,7 +23,7 @@ internal sealed partial class WorkspaceDisplay : Window
         _client = client;
         Epoch = epoch;
         _target = target;
-        var texture = target.Mode == "mstscax_capture";
+        var texture = target.Mode is "mstscax_capture" or "embedded";
         Title = "Yomori · " + target.Channel + (texture ? " · 只读纹理画面" : " · 原生窗口管理");
         var body = new Grid();
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -75,7 +75,12 @@ internal sealed partial class WorkspaceDisplay : Window
                 _status.Text = label + "。请在原生远程桌面窗口中操作。关闭此管理窗口可隐藏画面并保留连接。";
                 return;
             }
-            if (view.Capture is not long handle || handle == 0) { _status.Text = label + " · 等待图形宿主"; return; }
+            if (view.Capture is not long handle || handle == 0)
+            {
+                if (_capture != null) throw new InvalidOperationException("图形宿主已停止呈现。");
+                _status.Text = label + " · 等待图形宿主";
+                return;
+            }
             var source = new IntPtr(handle);
             if (!NativeMethods.IsWindow(source) || NativeMethods.GetWindowThreadProcessId(source, out var pid) == 0 ||
                 pid != view.Pid || (_source != 0 && _source != handle)) throw new InvalidOperationException("捕获窗口已失效。");

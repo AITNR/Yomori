@@ -9,7 +9,7 @@ public sealed record GraphicsTarget(Guid Workspace, string Channel, string Mode,
     int Port, string User, int Width, int Height, string Version);
 internal sealed record GraphicsHello(Guid Instance, GraphicsTarget Target);
 internal sealed record GraphicsControl(string Kind, Guid Lease = default, long Issued = 0);
-internal sealed record GraphicsStatus(string State, long? Capture = null, bool LoggedIn = false, string? Error = null);
+internal sealed record GraphicsStatus(string State, long? Capture = null, bool LoggedIn = false, string? Error = null, Guid DisplayLease = default);
 
 // One process and one private pipe per connection. The ordered host is the only lease writer.
 // Neither a UI lease expiry nor a request timeout may initiate a second connection.
@@ -32,6 +32,8 @@ public sealed class GraphicsSession : IDisposable
         get
         {
             var status = _status;
+            if (Target.Mode == "embedded" && status.DisplayLease != _lease && status.State is "presenting" or "display-error")
+                status = new(_lease == Guid.Empty ? "connected" : "waiting-frame");
             return new(Instance, Target.Channel, Target.Mode, _closing ? "closing" : status.State, _pid,
                 status.Capture, _lease != Guid.Empty, status.LoggedIn, status.Error);
         }
@@ -96,10 +98,20 @@ public sealed class GraphicsSession : IDisposable
             finally
             {
                 pipe.Dispose();
-                if (!_child.HasExited)
+                _send.Writer.TryComplete();
+                try
                 {
                     try { await _child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3)); }
-                    catch (TimeoutException) { if (!_child.HasExited) _child.Kill(); }
+                    catch (TimeoutException)
+                    {
+                        if (!_child.HasExited) _child.Kill();
+                        await _child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(2));
+                    }
+                }
+                catch (Exception error)
+                {
+                    Yomori.Services.FailureLog.Write("workspace.graphics-exit", error, Instance.ToString("N"), localOnly: true);
+                    _status = new("failed", Error: "未能确认图形宿主退出，请检查进程状态。");
                 }
             }
         }

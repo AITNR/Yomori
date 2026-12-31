@@ -95,6 +95,15 @@
     <Compile Remove="Services/MstscaxSurface.cs" />
     <Compile Remove="Services/MstscaxFrameProbe.cs" />
     <Compile Remove="Services/NativeMethods.cs" />
+    <Compile Remove="Services/RdpEmbeddedClient.cs" />
+    <Compile Remove="Services/RdpEmbeddedClient.PreviewStall.cs" />
+    <Compile Remove="Services/RdpNativeInterop.cs" />
+    <Compile Remove="Services/RdpDirtyPathStats.cs" />
+    <Compile Remove="Services/RdpPreviewStallTap.cs" />
+    <Compile Remove="Services/PreviewStallDetector.cs" />
+    <Compile Remove="Services/PreviewStallTextureProbe.cs" />
+    <Compile Remove="Models/KeyboardToggleState.cs" />
+    <Compile Remove="Models/RdpClientStateMachine.cs" />
     <Compile Remove="Services/CalendarStore.cs" />
     <Compile Remove="Services/CalendarCoordinator.cs" />
     <Compile Remove="Application/Scheduling/CalendarSchedule.cs" />

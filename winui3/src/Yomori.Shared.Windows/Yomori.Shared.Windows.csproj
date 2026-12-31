@@ -67,6 +67,17 @@
     <Compile Include="../Yomori.App/Services/MstscaxSurface.cs" Link="Production/Services/MstscaxSurface.cs" />
     <Compile Include="../Yomori.App/Services/MstscaxFrameProbe.cs" Link="Production/Services/MstscaxFrameProbe.cs" />
     <Compile Include="../Yomori.App/Services/NativeMethods.cs" Link="Production/Services/NativeMethods.cs" />
+    <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+    <PackageReference Include="Vortice.DXGI" Version="3.8.3" />
+    <Compile Include="../Yomori.App/Services/RdpEmbeddedClient.cs" Link="Production/Services/RdpEmbeddedClient.cs" />
+    <Compile Include="../Yomori.App/Services/RdpEmbeddedClient.PreviewStall.cs" Link="Production/Services/RdpEmbeddedClient.PreviewStall.cs" />
+    <Compile Include="../Yomori.App/Services/RdpNativeInterop.cs" Link="Production/Services/RdpNativeInterop.cs" />
+    <Compile Include="../Yomori.App/Services/RdpDirtyPathStats.cs" Link="Production/Services/RdpDirtyPathStats.cs" />
+    <Compile Include="../Yomori.App/Services/RdpPreviewStallTap.cs" Link="Production/Services/RdpPreviewStallTap.cs" />
+    <Compile Include="../Yomori.App/Services/PreviewStallDetector.cs" Link="Production/Services/PreviewStallDetector.cs" />
+    <Compile Include="../Yomori.App/Services/PreviewStallTextureProbe.cs" Link="Production/Services/PreviewStallTextureProbe.cs" />
+    <Compile Include="../Yomori.App/Models/KeyboardToggleState.cs" Link="Production/Models/KeyboardToggleState.cs" />
+    <Compile Include="../Yomori.App/Models/RdpClientStateMachine.cs" Link="Production/Models/RdpClientStateMachine.cs" />
     <Compile Include="../Yomori.App/Services/CalendarStore.cs" Link="Production/Services/CalendarStore.cs" />
     <Compile Include="../Yomori.App/Services/CalendarCoordinator.cs" Link="Production/Services/CalendarCoordinator.cs" />
     <Compile Include="../Yomori.App/Application/Scheduling/CalendarSchedule.cs" Link="Production/Application/Scheduling/CalendarSchedule.cs" />

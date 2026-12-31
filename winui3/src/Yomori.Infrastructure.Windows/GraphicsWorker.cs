@@ -19,7 +19,12 @@ public static class GraphicsWorker
         int exit = 5;
         var thread = new Thread(() =>
         {
-            try { exit = Serve(nonce, pid); }
+            try
+            {
+                Marshal.ThrowExceptionForHR(CoInitializeEx(0, 2));
+                try { exit = Serve(nonce, pid); }
+                finally { CoUninitialize(); }
+            }
             catch (Exception ex) { Console.Error.WriteLine($"图形宿主退出 {ex.GetType().Name} 0x{ex.HResult:X8}"); }
         });
         thread.SetApartmentState(ApartmentState.STA);
@@ -37,7 +42,7 @@ public static class GraphicsWorker
         if (LocalPipe.Verify(pipe, Environment.ProcessPath!) != pid || owner.HasExited) return 4;
         var hello = LocalPipe.ReadAsync<GraphicsHello>(pipe, timeout.Token).GetAwaiter().GetResult();
         var target = hello.Target;
-        if (hello.Instance == Guid.Empty || target.Workspace == Guid.Empty || target.Mode is not (ClientModes.Mstscax or ClientModes.MstscaxCapture)) return 2;
+        if (hello.Instance == Guid.Empty || target.Workspace == Guid.Empty || target.Mode is not (ClientModes.Mstscax or ClientModes.MstscaxCapture or ClientModes.Embedded)) return 2;
         var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Yomori", "HostWorkspaces", target.Workspace.ToString("N"));
         Workspace.CheckPath(root);
         var logs = Path.Combine(root, "logs");
@@ -46,7 +51,7 @@ public static class GraphicsWorker
         owner.EnableRaisingEvents = true;
         owner.Exited += (_, _) => Environment.Exit(4);
         if (owner.HasExited) return 4;
-        using var desktop = new AxDesktop(target);
+        using var desktop = new GraphicsDesktop(target);
         GraphicsStatus? last = null;
         void Report(GraphicsStatus state)
         {
@@ -88,10 +93,11 @@ public static class GraphicsWorker
         return 0;
     }
 
-    private sealed class AxDesktop(GraphicsTarget target) : IDisposable
+    private sealed class GraphicsDesktop(GraphicsTarget target) : IDisposable
     {
         private readonly MstscaxSurface _surface = new(target.Channel);
         private readonly bool _capture = target.Mode == ClientModes.MstscaxCapture;
+        private EmbeddedDesktop? _embedded;
         private IntPtr _window;
         private Guid _lease;
         private long _renewed, _lastPoll;
@@ -103,8 +109,15 @@ public static class GraphicsWorker
             Workspace.CheckPath(path);
             var source = LegacyQueueSource.Capture(path);
             if (source.Digest != target.Version) throw new InvalidOperationException("配置已改变，请重新核对目标。");
-            string password = ResolvePassword(target);
+            string password = ResolvePassword(target, source);
             if (!source.IsCurrent()) throw new InvalidOperationException("确认期间目标已改变，本次未连接。");
+            if (target.Mode == ClientModes.Embedded)
+            {
+                _embedded = new EmbeddedDesktop();
+                _embedded.Start(target, password);
+                Created = true;
+                return;
+            }
             if (!_capture)
             {
                 // The native child never changes parents, even across multiple UI lifetimes.
@@ -149,6 +162,7 @@ public static class GraphicsWorker
             if (!Created) return null;
             var now = Environment.TickCount64;
             if (now - _renewed >= 6500) _lease = Guid.Empty;
+            if (_embedded != null) return _embedded.Pump(_lease);
             if (!_capture)
             {
                 if (!NativeMethods.IsWindow(_window)) throw new InvalidOperationException("原生画面窗口已关闭。");
@@ -164,11 +178,12 @@ public static class GraphicsWorker
         }
         public void Dispose()
         {
+            _embedded?.Dispose();
             _surface.Dispose();
             if (_window != IntPtr.Zero && NativeMethods.IsWindow(_window)) NativeMethods.DestroyWindow(_window);
         }
     }
-    private static string ResolvePassword(GraphicsTarget target)
+    private static string ResolvePassword(GraphicsTarget target, LegacyQueueSource source)
     {
         var key = RdpCredentialStore.WorkspaceKey(target.Workspace, target.Host, target.User);
         var stored = RdpCredentialStore.ReadSecretWithStatus(key);
@@ -181,10 +196,19 @@ public static class GraphicsWorker
         bool save = false;
         uint code = CredUIPromptForCredentialsW(ref info, key, IntPtr.Zero, 0, account, account.Capacity,
             password, password.Capacity, ref save, 0x40000 | 0x80 | 0x2 | 0x40 | 0x100000);
-        if (code != 0 || account.ToString() != target.User || password.Length == 0)
-            throw new InvalidOperationException("登录已取消或账户不符，未发起远程连接。");
-        var secret = password.ToString();
-        password.Clear();
+        string secret;
+        try
+        {
+            if (code != 0 || account.ToString() != target.User || password.Length == 0)
+                throw new InvalidOperationException("登录已取消或账户不符，未发起远程连接。");
+            secret = password.ToString();
+        }
+        finally
+        {
+            for (int i = 0; i < password.Length; i++) password[i] = (char)0;
+            password.Clear();
+        }
+        if (!source.IsCurrent()) throw new InvalidOperationException("确认期间目标已改变，本次未保存凭据或连接。");
         if (save && !RdpCredentialStore.WriteSecret(key, target.User, secret)) throw new InvalidOperationException("工作区凭据保存失败。");
         return secret;
     }
@@ -195,6 +219,8 @@ public static class GraphicsWorker
     [DllImport("user32.dll")] private static extern bool PeekMessageW(out Message msg, IntPtr hwnd, uint min, uint max, uint remove);
     [DllImport("user32.dll")] private static extern bool TranslateMessage(ref Message msg);
     [DllImport("user32.dll")] private static extern IntPtr DispatchMessageW(ref Message msg);
+    [DllImport("ole32.dll")] private static extern int CoInitializeEx(nint reserved, uint apartment);
+    [DllImport("ole32.dll")] private static extern void CoUninitialize();
     [DllImport("credui.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern uint CredUIPromptForCredentialsW(ref Prompt info, string target, IntPtr reserved, int error,
         StringBuilder username, int userLength, StringBuilder password, int passwordLength, ref bool save, int flags);
