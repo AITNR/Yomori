@@ -31,8 +31,9 @@ internal sealed partial class WorkspacePreviewWindow : Window
         if (_closed || Content.XamlRoot == null) return;
         var source = MstscWindowPreview.FindWindow(_identity, "workspace");
         var destination = WinRT.Interop.WindowNative.GetWindowHandle(this);
-        var size = AppWindow.ClientSize;
-        var shown = _thumbnail.Update(destination, source, 0, 0, size.Width, size.Height);
+        var size = Content.XamlRoot.Size;
+        var scale = Content.XamlRoot.RasterizationScale;
+        var shown = _thumbnail.Update(destination, source, 0, 0, size.Width * scale, size.Height * scale);
         _placeholder.Visibility = shown ? Visibility.Collapsed : Visibility.Visible;
     }
 }

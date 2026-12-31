@@ -194,6 +194,7 @@ internal sealed partial class WorkspaceWindow : Window
         _rendering = true;
         try
         {
+            bool first = _view == null;
             var selectedTask = SelectedTask?.Id;
             var selectedScript = _scripts.SelectedItem as string;
             var channelIndex = _channel.SelectedIndex;
@@ -201,7 +202,6 @@ internal sealed partial class WorkspaceWindow : Window
             _channel.ItemsSource = view.AgentChannel is string remote ? new[] { "本机", remote } : new[] { "本机" };
             _channel.SelectedIndex = first ? 0 : channel == null ? channelIndex : channel == view.AgentChannel ? 1 : -1;
             var selectedSlot = _slots.SelectedIndex >= 0 ? _view?.Today.ElementAtOrDefault(_slots.SelectedIndex)?.Id : null;
-            bool first = _view == null;
             _view = view;
             if (_preview != null && !_preview.Matches(view.Desktop)) _preview.Close();
             _desktopState.Text = view.Desktop is { } d
@@ -307,7 +307,8 @@ internal sealed partial class WorkspaceWindow : Window
     private async Task AddSlotAsync()
     {
         var task = SelectedTask ?? throw new InvalidOperationException("请先选择任务。");
-        if (_channel.SelectedIndex < 0) throw new InvalidOperationException("执行通道已改变，请重新选择。");
+        if (_channel.SelectedIndex < 0 || (_channel.SelectedIndex == 1 && View.AgentChannel == null))
+            throw new InvalidOperationException("执行通道已改变，请重新选择。");
         var channel = _channel.SelectedIndex == 1 ? View.AgentChannel : null;
         var revision = _slotRevision ?? View.Revision;
         var reply = await SendAsync(new("save-slot", Guid.NewGuid(), revision, Name: task.Id,
