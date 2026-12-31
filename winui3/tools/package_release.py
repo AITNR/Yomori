@@ -856,7 +856,7 @@ def main(argv: list[str] | None = None) -> int:
             (app_dir / folder).mkdir(exist_ok=True)
             shutil.copyfile(source, app_dir / folder / binary)
             copied += 1
-        for assembly in ("Yomori.Client.dll", "Yomori.Contracts.dll", "Yomori.Transport.dll"):
+        for assembly in ("Yomori.Client.dll", "Yomori.Contracts.dll", "Yomori.Transport.dll", "Yomori.Shared.Windows.dll"):
             if not (app_dir / assembly).is_file():
                 raise SystemExit(f"前端缺少配套客户端依赖：{assembly}")
     # 两份输出合并完再铺 CRT，防止构建环境中的旧版 DLL 覆盖锁定版本。

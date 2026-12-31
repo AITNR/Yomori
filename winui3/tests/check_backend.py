@@ -109,6 +109,13 @@ try:
     close()
     boot()
     call("snapshot", epoch=epoch, error="resync")
+    try:
+        (scripts / "HostWorker.exe").rename(scripts / "replaced.exe")
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("authorized program was replaceable")
+    call("changes", After={"Epoch": call("snapshot")["Position"]["Epoch"], "Sequence": 999}, error="resync")
     op = uuid.uuid4().hex
     running = write("start", 3, op=op, Target=slot)["Run"]
     until(count, lambda n: n == 1)
@@ -150,8 +157,21 @@ try:
     pending["State"] = "running"
     ledger.write_text(json.dumps(pending))
     boot()
-    call("operation", Operation=op, error="uncertain")
+    unresolved = call("operation", Operation=op, error="uncertain")["Run"]
+    assert unresolved["State"] == "uncertain" and unresolved["ExitCode"] is None
+    assert call("history")["History"][-1] == unresolved
+    assert uuid.UUID(call("snapshot")["Snapshot"]["Unresolved"]).hex == op
     write("start", 5, Target=slot, error="busy")
+    call("acknowledge-interruption", Operation=op, Target="other", Enabled=True, error="invalid")
+    call("acknowledge-interruption", Operation=op, Target=running["Batch"], error="invalid")
+    for _ in range(2):
+        assert call("acknowledge-interruption", Operation=op, Target=running["Batch"], Enabled=True)["Run"]["State"] == "acknowledged"
+    close()
+    boot()
+    assert call("snapshot")["Snapshot"]["Maintenance"]
+    write("start", 5, Target=slot, error="busy")
+    call("resume")
+    write("start", 3, op=op, Target=slot, error="interrupted")
     assert count() == 3
     close()
     print("PASS unresolved journal blocks relaunch; backend integration complete", flush=True)

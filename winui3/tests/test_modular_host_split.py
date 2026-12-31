@@ -15,6 +15,41 @@ from host_split_inventory import inventory
 
 
 class HostSplitChecks(unittest.TestCase):
+    def test_product_sources_have_one_owner_and_backend_never_loads_the_app(self):
+        from graphlib import TopologicalSorter
+        src = WINUI / "src"
+        projects = {p.stem: p for p in src.glob("Yomori.*/*.csproj")}
+        graph, owners = {}, {}
+        for name, project in projects.items():
+            xml = ET.parse(project)
+            graph[name] = {Path(n.attrib["Include"].replace("\\", "/")).stem for n in xml.iter("ProjectReference")}
+            self.assertFalse(graph[name] - projects.keys(), name)
+            if name != "Yomori.App":
+                self.assertNotIn("Yomori.App", graph[name])
+            sources = {p.resolve() for p in project.parent.rglob("*.cs") if not {"bin", "obj"}.intersection(p.parts)}
+            for item in xml.iter("Compile"):
+                if "Include" in item.attrib:
+                    linked = (project.parent / item.attrib["Include"].replace("\\", "/")).resolve()
+                    self.assertTrue(linked.is_file(), linked)
+                    self.assertNotIn(linked, sources)
+                    sources.add(linked)
+                if "Remove" in item.attrib:
+                    sources.difference_update(p.resolve() for p in project.parent.glob(item.attrib["Remove"].replace("\\", "/")))
+            for path in sources:
+                # Standalone Watchdog embeds three existing diagnostic sources independently.
+                if path in owners and "Yomori.Watchdog" in (owners[path], name):
+                    self.assertIn(path.relative_to(src).as_posix(), {
+                        "Yomori.Watchdog/HangProbe.cs", "Yomori.App/Services/FailureLog.cs",
+                        "Yomori.App/Services/ArtifactFileWriter.cs"})
+                    continue
+                self.assertFalse(path in owners, f"{path} also belongs to {owners.get(path)}")
+                owners[path] = name
+        self.assertEqual(len(tuple(TopologicalSorter(graph).static_order())), len(projects))
+        self.assertEqual(owners[(src / "Yomori.App/Services/CalendarStore.cs").resolve()], "Yomori.Shared.Windows")
+        self.assertEqual(graph["Yomori.Shared.Windows"], {"Yomori.Core"})
+        self.assertFalse(graph["Yomori.Contracts"])
+        self.assertLessEqual(graph["Yomori.Client"], {"Yomori.Contracts", "Yomori.Transport"})
+        self.assertNotIn("Yomori.Infrastructure.Windows", graph["Yomori.App"])
     def test_index_uses_relative_locations_and_ignores_outputs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Yomori.Core/Yomori.Core.csproj" />
+    <InternalsVisibleTo Include="Yomori" />
+    <InternalsVisibleTo Include="Yomori.Infrastructure.Windows" />
+    <Compile Include="../Yomori.App/Models/CalendarPlan.cs" Link="Production/Models/CalendarPlan.cs" />
+    <Compile Include="../Yomori.App/Models/DailyOrchestration.cs" Link="Production/Models/DailyOrchestration.cs" />
+    <Compile Include="../Yomori.App/Models/ChannelLaunchPolicy.cs" Link="Production/Models/ChannelLaunchPolicy.cs" />
+    <Compile Include="../Yomori.App/Models/TaskConfig.cs" Link="Production/Models/TaskConfig.cs" />
+    <Compile Include="../Yomori.App/Models/TaskCompatibilityGuard.cs" Link="Production/Models/TaskCompatibilityGuard.cs" />
+    <Compile Include="../Yomori.App/Models/Enums.cs" Link="Production/Models/Enums.cs" />
+    <Compile Include="../Yomori.App/Models/TaskTypeModels.cs" Link="Production/Models/TaskTypeModels.cs" />
+    <Compile Include="../Yomori.App/Models/ExternalLogModels.cs" Link="Production/Models/ExternalLogModels.cs" />
+    <Compile Include="../Yomori.App/Models/ExternalLogGrammar.cs" Link="Production/Models/ExternalLogGrammar.cs" />
+    <Compile Include="../Yomori.App/Helpers/ObservableObject.cs" Link="Production/Helpers/ObservableObject.cs" />
+    <Compile Include="../Yomori.App/Helpers/KeywordHelper.cs" Link="Production/Helpers/KeywordHelper.cs" />
+    <Compile Include="../Yomori.App/Services/FailureLog.cs" Link="Production/Services/FailureLog.cs" />
+    <Compile Include="../Yomori.App/Models/AppNotification.cs" Link="Production/Models/AppNotification.cs" />
+    <Compile Include="../Yomori.App/Services/ArtifactFileWriter.cs" Link="Production/Services/ArtifactFileWriter.cs" />
+    <Compile Include="../Yomori.App/Services/NotificationCenter.cs" Link="Production/Services/NotificationCenter.cs" />
+    <Compile Include="../Yomori.App/Services/TrayIcon.cs" Link="Production/Services/TrayIcon.cs" />
+    <Compile Include="../Yomori.App/Services/TrayNative.cs" Link="Production/Services/TrayNative.cs" />
+    <Compile Include="../Yomori.App/Services/CalendarStore.cs" Link="Production/Services/CalendarStore.cs" />
+    <Compile Include="../Yomori.App/Services/CalendarCoordinator.cs" Link="Production/Services/CalendarCoordinator.cs" />
+    <Compile Include="../Yomori.App/Application/Scheduling/CalendarSchedule.cs" Link="Production/Application/Scheduling/CalendarSchedule.cs" />
+    <Compile Include="../Yomori.App/Application/Scheduling/CalendarScheduler.cs" Link="Production/Application/Scheduling/CalendarScheduler.cs" />
+    <Compile Include="../Yomori.App/Services/SurfaceState.cs" Link="Production/Services/SurfaceState.cs" />
+    <Compile Include="../Yomori.App/Services/SurfaceCoordinator.cs" Link="Production/Services/SurfaceCoordinator.cs" />
+    <Compile Include="../Yomori.App/Services/SurfaceMountLease.cs" Link="Production/Services/SurfaceMountLease.cs" />
+    <Compile Include="../Yomori.App/Services/SurfaceCapabilities.cs" Link="Production/Services/SurfaceCapabilities.cs" />
+    <Compile Include="../Yomori.App/Services/AppPaths.cs" Link="Production/Services/AppPaths.cs" />
+    <Compile Include="../Yomori.App/Services/TaskLibrarySession.cs" Link="Production/Services/TaskLibrarySession.cs" />
+  </ItemGroup>
+</Project>

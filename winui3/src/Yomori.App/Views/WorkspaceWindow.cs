@@ -54,7 +54,7 @@ internal sealed partial class WorkspaceWindow : Window
             ButtonFor("仅退出界面", CloseAsync)));
         body.Children.Add(_launch);
         _launch.Children.Add(_allow);
-        _launch.Children.Add(Text(13, "开启后，后台可按日历启动此工作区 scripts 中的程序。只放入你确认可信的文件。关闭开关后下次启动不授权。"));
+        _launch.Children.Add(Text(13, "仅授权后端启动时 scripts 中已有的程序。请先确认整个目录可信，添加或更新程序后需重新启动后端并授权。"));
         _launch.Children.Add(ButtonFor("启动独立后端", LaunchAsync));
         body.Children.Add(_online);
         _online.Children.Add(Text(20, "任务与日历"));
@@ -67,6 +67,7 @@ internal sealed partial class WorkspaceWindow : Window
         _online.Children.Add(Text(13, "启用后，后端按本机时间检查今天的安排。错过的时段不会自动补跑。"));
         _online.Children.Add(_notifications);
         _online.Children.Add(Text(13, "开启后，批次结束会写入此工作区的通知历史。"));
+        body.Children.Add(ButtonFor("核实中断记录", ResolveAsync));
         _online.Children.Add(Text(20, "近期运行"));
         _online.Children.Add(_history);
         _online.Children.Add(Text(20, "工作区通知"));
@@ -182,7 +183,7 @@ internal sealed partial class WorkspaceWindow : Window
             _connected = true;
             _launch.Visibility = Visibility.Collapsed;
             _state.Text = $"日历修订 {view.Revision}  ·  " + (view.Active is { } run ? $"正在执行 {run.Batch}" : "空闲") +
-                (view.Maintenance ? "  ·  维护中" : "") + (view.Warning == null ? "" : "  ·  " + view.Warning) +
+                (view.CanRunLocal ? "  ·  已授权本机执行" : "") + (view.Maintenance ? "  ·  维护中" : "") + (view.Warning == null ? "" : "  ·  " + view.Warning) +
                 (response.More ? "  ·  仅显示前 50 项" : "");
             _scripts.ItemsSource = scripts;
             _scripts.SelectedItem = selectedScript;
@@ -201,7 +202,7 @@ internal sealed partial class WorkspaceWindow : Window
     private static string Label(string state) => state switch
     {
         "completed" => "已完成", "running" => "运行中", "stopped" => "已停止", "failed" => "失败",
-        "timeout" => "已超时", _ => "待核实"
+        "timeout" => "已超时", "acknowledged" => "中断已核实", _ => "待核实"
     };
     private async Task<Reply> SendAsync(Command c)
     {
@@ -218,10 +219,34 @@ internal sealed partial class WorkspaceWindow : Window
         await RefreshAsync();
         return reply;
     }
+    private async Task ResolveAsync()
+    {
+        await RefreshAsync();
+        if (View.Unresolved is not Guid op) { _message.Text = "没有待核实的中断记录。"; return; }
+        var epoch = View.Position.Epoch;
+        var record = await _client.SendAsync(new("operation", op), epoch, _closed.Token);
+        if (record.Error?.Code != "uncertain") throw new InvalidOperationException("记录已改变，请刷新。");
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "确认已核实工作区和原进程",
+            Content = $"操作 {op}\n批次 {record.Run?.Batch ?? "未记录"}\n请先确认原进程已退出并检查保存的数据。原结果仍记为未知，不会重新启动。核实后需手动结束维护。",
+            PrimaryButtonText = "已核实且原进程已退出", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        var response = await _client.SendAsync(new("acknowledge-interruption", op, Target: record.Run?.Batch, Enabled: true), epoch, _closed.Token);
+        if (response.Error is { } error) throw new InvalidOperationException(error.Message);
+        if (_unconfirmed == op) _unconfirmed = null;
+        await RefreshAsync();
+        _message.Text = "已保留中断记录。请核对日历后结束维护。";
+    }
     private async Task QueryAsync()
     {
         if (_unconfirmed is not Guid op) { _message.Text = "没有等待确认的操作。"; return; }
-        var reply = await ReadAsync(new("operation", op));
+        var reply = await _client.SendAsync(new("operation", op), ct: _closed.Token);
+        if (reply.Error is { } error)
+        {
+            if (error.Code is "rejected" or "interrupted") _unconfirmed = null;
+            _message.Text = error.Message + " " + error.Action;
+            await RefreshAsync();
+            return;
+        }
         _unconfirmed = null;
         _message.Text = "已找到原操作。" + (reply.Run == null ? "" : Label(reply.Run.State));
         await RefreshAsync();

@@ -11,7 +11,7 @@ public sealed class LocalExecutor(Workspace workspace) : IExecutor
         foreach (var step in work.Steps)
         {
             await Task.Delay(TimeSpan.FromSeconds(step.WaitSeconds), stop);
-            var path = workspace.ProgramPath(Path.GetFileName(step.File));
+            var path = workspace.ApprovedPath(Path.GetFileName(step.File));
             if (!string.Equals(path, step.File, StringComparison.OrdinalIgnoreCase))
                 return new("failed", null, "任务目标已改变。");
             stop.ThrowIfCancellationRequested();

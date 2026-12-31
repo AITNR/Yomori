@@ -87,7 +87,7 @@ public sealed class LocalCalendar(Workspace workspace) : ICalendar
                 task.PreviewStallEnabled || task.CloseGameOnScriptExit || task.TimeoutMinutes is < 0 or > 10080 ||
                 doc.Bindings.Any(b => b.TaskId == item.Id))
                 throw new InvalidOperationException("此任务需要尚未接入的执行能力，未启动。");
-            var path = workspace.ProgramPath(Path.GetFileName(task.ScriptPath));
+            var path = workspace.ApprovedPath(Path.GetFileName(task.ScriptPath));
             if (!string.Equals(task.ScriptPath, path, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("脚本不在当前工作区。");
             steps.Add(new(path, task.TimeoutMinutes, entry.WaitSeconds));

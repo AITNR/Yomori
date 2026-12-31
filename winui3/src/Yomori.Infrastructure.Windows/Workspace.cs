@@ -8,6 +8,7 @@ namespace Yomori.Backend.Windows;
 public sealed class Workspace : IDisposable
 {
     private readonly FileStream _lock;
+    private readonly Dictionary<string, FileStream> _authorized = new(StringComparer.OrdinalIgnoreCase);
     public string Root { get; }
     public string Scripts => Path.Combine(Root, "scripts");
     public string Operations => Path.Combine(Root, "operations");
@@ -36,6 +37,42 @@ public sealed class Workspace : IDisposable
             FailureLog.Configure(Path.Combine(Root, "logs"), Path.Combine(Root, "logs"));
         }
         catch { _lock.Dispose(); throw; }
+    }
+    // Hold the images approved at startup against replacement until shutdown. New files
+    // may be edited into the plan, but require another explicit launch before execution.
+    public void AuthorizeInstalledPrograms()
+    {
+        CheckPath(Scripts);
+        foreach (var file in Directory.EnumerateFiles(Scripts, "*.exe"))
+        {
+            CheckPath(file);
+            var image = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (!_authorized.TryAdd(file, image)) image.Dispose();
+        }
+    }
+    public string ApprovedPath(string? name)
+    {
+        var path = ProgramPath(name);
+        if (!_authorized.TryGetValue(path, out var image))
+            throw new InvalidOperationException("此程序未在本次启动时授权，请核对脚本后重启后端。");
+        using var current = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (Identity(image) != Identity(current)) throw new InvalidOperationException("任务程序已改变，请核对后重启后端。");
+        return path;
+    }
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle handle,
+        out FileInformation result);
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct FileInformation
+    {
+        internal uint Attributes, CreatedLow, CreatedHigh, AccessLow, AccessHigh, WriteLow, WriteHigh,
+            Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+    private static (uint, uint, uint) Identity(FileStream file)
+    {
+        if (!GetFileInformationByHandle(file.SafeFileHandle, out var info) || info.Links != 1)
+            throw new InvalidOperationException("无法核实独立程序文件身份或存在硬链接。");
+        return (info.Volume, info.IndexHigh, info.IndexLow);
     }
     public static void CheckPath(string path)
     {
@@ -74,5 +111,9 @@ public sealed class Workspace : IDisposable
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
     }
-    public void Dispose() => _lock.Dispose();
+    public void Dispose()
+    {
+        foreach (var image in _authorized.Values) image.Dispose();
+        _lock.Dispose();
+    }
 }

@@ -21,7 +21,7 @@ internal sealed class HostState
     private readonly Dictionary<Guid, Entry> _entries = new();
     private readonly Queue<Change> _tail = new();
     private readonly bool _allowLocal;
-    private readonly string _settingsPath;
+    private readonly string _settingsPath, _holdPath;
     private Settings _settings;
     private long _sequence;
     private Guid? _active;
@@ -30,17 +30,25 @@ internal sealed class HostState
     internal Guid Epoch { get; } = Guid.NewGuid();
     internal bool ShuttingDown { get; private set; }
     private Cursor Position => new(Epoch, _sequence);
-    private IEnumerable<RunInfo> Runs => _entries.Values.Select(e => e.Run).OfType<RunInfo>().OrderByDescending(r => r.Started);
+    private bool Unresolved(Entry entry) => entry.State is "pending" or "uncertain" ||
+        (entry.State == "running" && _active != entry.Intent.Operation);
+    private Guid? FirstUnresolved => _entries.Values.Where(Unresolved).Select(e => (Guid?)e.Intent.Operation).Order().FirstOrDefault();
+    private IEnumerable<RunInfo> Runs => _entries.Values.Where(e => e.Run != null)
+        .Select(e => Unresolved(e) ? e.Run! with { State = "uncertain", Finished = null, ExitCode = null } : e.Run!)
+        .OrderByDescending(r => r.Started);
 
     internal HostState(Workspace workspace, bool allowLocal, TimeProvider clock)
     {
         _workspace = workspace;
         _clock = clock;
         _allowLocal = allowLocal;
+        if (allowLocal) workspace.AuthorizeInstalledPrograms();
         _calendar = new(workspace);
         _owner = new(_calendar, new LocalExecutor(workspace), clock);
         _inbox = new(workspace);
         _settingsPath = Path.Combine(workspace.Root, "host-settings.json");
+        _holdPath = Path.Combine(workspace.Root, "recovery-hold.json");
+        _maintenance = File.Exists(_holdPath);
         _settings = File.Exists(_settingsPath) ? Workspace.Load<Settings>(_settingsPath) : new(0, true);
         foreach (var path in Directory.EnumerateFiles(workspace.Operations, "*.json"))
         {
@@ -72,10 +80,9 @@ internal sealed class HostState
         new(id, Position, new(code, stage, message, action, uncertain));
     private Reply Describe(Guid id, Entry entry)
     {
-        bool uncertain = entry.State is "pending" or "uncertain" ||
-            (entry.State == "running" && _active != entry.Intent.Operation);
+        bool uncertain = Unresolved(entry);
         var error = uncertain ? new Fault("uncertain", "recovery", "操作已记录，执行结果待核实。", "请核实原进程，不要重复启动。", true) : entry.Error;
-        var run = uncertain && entry.Run is { } previous ? previous with { State = "uncertain" } : entry.Run;
+        var run = uncertain && entry.Run is { } previous ? previous with { State = "uncertain", Finished = null, ExitCode = null } : entry.Run;
         return new(id, Position, error, Run: run, ObjectId: entry.ObjectId, Revision: entry.Revision);
     }
     internal async Task<Reply> DispatchAsync(Request request, CancellationToken wait)
@@ -101,6 +108,24 @@ internal sealed class HostState
                 case "operation":
                     return _entries.TryGetValue(c.Operation, out var record) ? Describe(id, record) :
                         Failure(id, "unknown", "lookup", "没有找到操作记录。", "请核对原操作 ID，不能据此推断未执行。");
+                case "acknowledge-interruption":
+                    if (!_entries.TryGetValue(c.Operation, out var prior) || c.Enabled != true ||
+                        c.Target != prior.Run?.Batch || _active.HasValue || _owner.ActiveBatch != null)
+                        return Failure(id, "invalid", "recovery", "记录或批次不匹配。", "请先核实原操作和进程。");
+                    if (prior.State == "acknowledged") return new(id, Position, Run: prior.Run);
+                    if (!Unresolved(prior)) return Failure(id, "stale", "recovery", "记录无需处置。", "请刷新。");
+                    // Never manufacture a successful settlement, retry the write, or free a calendar claim.
+                    var acknowledged = prior with { State = "acknowledged",
+                        Run = prior.Run == null ? null : prior.Run with { State = "acknowledged", Finished = null,
+                            ExitCode = null, Reason = "已人工核实中断，原结果未知。" },
+                        Error = new Fault("interrupted", "recovery", "原操作结果未知，已人工核实。", "请检查工作区当前数据。") };
+                    Workspace.Save(_holdPath, c.Operation);
+                    Save(acknowledged);
+                    _blocked = FirstUnresolved.HasValue;
+                    _warning = _blocked ? "仍有待核实记录。" : null;
+                    _maintenance = true;
+                    Changed("acknowledged", c.Operation.ToString("N"));
+                    return new(id, Position, Run: acknowledged.Run);
                 case "history":
                     var page = Runs.Skip(c.Offset).Take(Protocol.PageSize + 1).ToArray();
                     return new(id, Position, History: page.Take(Protocol.PageSize).ToArray(), More: page.Length > Protocol.PageSize);
@@ -112,9 +137,10 @@ internal sealed class HostState
                         .Select(p => Path.GetFileName(p)!).Order(StringComparer.OrdinalIgnoreCase).Skip(c.Offset).Take(Protocol.PageSize + 1).ToArray();
                     return new(id, Position, Scripts: files.Take(Protocol.PageSize).ToArray(), More: files.Length > Protocol.PageSize);
                 case "prepare-shutdown": case "resume": case "shutdown":
-                    if (_owner.ActiveBatch != null && c.Method != "resume") return Busy(id);
+                    if ((_owner.ActiveBatch != null && c.Method != "resume") || (_blocked && c.Method == "resume")) return Busy(id);
                     if (c.Method == "shutdown" && !_maintenance)
                         return Failure(id, "prepare-first", "shutdown", "请先进入维护状态。", "先发送 prepare-shutdown。");
+                    if (c.Method == "resume") File.Delete(_holdPath);
                     _maintenance = c.Method != "resume";
                     ShuttingDown = c.Method == "shutdown";
                     Changed(c.Method, null);
@@ -142,7 +168,7 @@ internal sealed class HostState
             slots.Skip(offset).Take(Protocol.PageSize).Select(s => new SlotInfo(s.Id, s.Time,
                 s.Queues.SelectMany(q => q.Entries).Select(e => e.TaskId).ToArray(), s.Queues.Select(q => q.ChannelId).ToArray())).ToArray(),
             _active is Guid active ? _entries[active].Run : null, Runs.FirstOrDefault(), _inbox.Center.UnreadCount,
-            _maintenance, _warning ?? (_allowLocal ? null : "未授权运行本机程序。"));
+            _maintenance, _warning ?? (_allowLocal ? null : "未授权运行本机程序。"), FirstUnresolved, _allowLocal);
         return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);
     }
     private Reply Busy(Guid id) => Failure(id, "busy", "admission", "当前有任务或处于维护状态。", "请先核对当前批次及维护状态。");
@@ -158,7 +184,11 @@ internal sealed class HostState
         if (c.Method != "read-notice" && c.Revision != revision)
             return Failure(id, "revision", "admission", "数据已改变，草稿未覆盖。", "请重新获取当前修订。") with { Revision = revision };
         var entry = new Entry(c, "pending");
-        Save(entry); // Must be durable before any side effect.
+        try { Save(entry); } // Must be durable before any side effect.
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return Failure(id, "storage", "journal", "无法写入操作记录，未执行。", "检查磁盘和工作区权限。");
+        }
         try
         {
             string? key = c.Target;

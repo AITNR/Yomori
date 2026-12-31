@@ -22,6 +22,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Yomori.Infrastructure.Windo
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Yomori.Host", "src\Yomori.Host\Yomori.Host.csproj", "{9AB6E87B-31AD-42EA-9347-AB3C298F8AE6}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Yomori.Shared.Windows", "src\Yomori.Shared.Windows\Yomori.Shared.Windows.csproj", "{9AB6E87B-31AD-42EA-9347-AB3C298F8AE8}"
+EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Yomori.Control", "src\Yomori.Control\Yomori.Control.csproj", "{9AB6E87B-31AD-42EA-9347-AB3C298F8AE7}"
 EndProject
 Global
@@ -33,9 +35,13 @@ Global
 		HideSolutionNode = FALSE
 	EndGlobalSection
 	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{9AB6E87B-31AD-42EA-9347-AB3C298F8AE8}.Debug|x64.ActiveCfg = Debug|Any CPU
 		{9AB6E87B-31AD-42EA-9347-AB3C298F8AE7}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{9AB6E87B-31AD-42EA-9347-AB3C298F8AE8}.Debug|x64.Build.0 = Debug|Any CPU
 		{9AB6E87B-31AD-42EA-9347-AB3C298F8AE7}.Debug|x64.Build.0 = Debug|Any CPU
+		{9AB6E87B-31AD-42EA-9347-AB3C298F8AE8}.Release|x64.ActiveCfg = Release|Any CPU
 		{9AB6E87B-31AD-42EA-9347-AB3C298F8AE7}.Release|x64.ActiveCfg = Release|Any CPU
+		{9AB6E87B-31AD-42EA-9347-AB3C298F8AE8}.Release|x64.Build.0 = Release|Any CPU
 		{9AB6E87B-31AD-42EA-9347-AB3C298F8AE7}.Release|x64.Build.0 = Release|Any CPU
 		{9AB6E87B-31AD-42EA-9347-AB3C298F8AE6}.Debug|x64.ActiveCfg = Debug|Any CPU
 		{9AB6E87B-31AD-42EA-9347-AB3C298F8AE6}.Debug|x64.Build.0 = Debug|Any CPU
@@ -75,6 +81,7 @@ Global
 		{7C3E9A21-5B48-4D6F-9E0A-1F2B3C4D5E6F}.Release|x64.Build.0 = Release|x64
 	EndGlobalSection
 	GlobalSection(NestedProjects) = preSolution
+		{9AB6E87B-31AD-42EA-9347-AB3C298F8AE8} = {16526B3F-4BBB-4BD3-B93A-FC1049BB3D12}
 		{9AB6E87B-31AD-42EA-9347-AB3C298F8AE7} = {16526B3F-4BBB-4BD3-B93A-FC1049BB3D12}
 		{9AB6E87B-31AD-42EA-9347-AB3C298F8AE6} = {16526B3F-4BBB-4BD3-B93A-FC1049BB3D12}
 		{9AB6E87B-31AD-42EA-9347-AB3C298F8AE5} = {16526B3F-4BBB-4BD3-B93A-FC1049BB3D12}

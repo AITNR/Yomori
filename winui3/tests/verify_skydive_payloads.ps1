@@ -7,7 +7,7 @@ $source = Join-Path $root 'app'
 $install = Join-Path $root 'installed'
 $archive = Join-Path $root 'portable.zip'
 $sky = 'yomori-skydive.exe', 'YomoriSkydive.dll', 'Skydive-NOTICES.txt'
-$backend = 'Yomori.Client.dll', 'Yomori.Contracts.dll', 'Yomori.Transport.dll', 'server/Yomori.Host.exe', 'client/Yomori.Control.exe'
+$backend = 'Yomori.Client.dll', 'Yomori.Contracts.dll', 'Yomori.Transport.dll', 'Yomori.Shared.Windows.dll', 'server/Yomori.Host.exe', 'client/Yomori.Control.exe'
 function Assert-Pair([bool] $Valid, [string] $Case) {
     [IO.Compression.ZipFile]::CreateFromDirectory($install, $archive, [IO.Compression.CompressionLevel]::Fastest, $true)
     foreach ($params in @(@{VerifyDir=$install}, @{VerifyZip=$archive})) {
@@ -41,7 +41,7 @@ try {
     Assert-Pair $true 'restored'
     [IO.File]::WriteAllText((Join-Path $nested 'WindowInputProbe.exe'), 'probe')
     Assert-Pair $false 'probe'
-    Write-Host 'PASS 54 install/portable payload checks'
+    Write-Host 'PASS 60 install/portable payload checks'
 } finally {
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }

@@ -2,9 +2,9 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 0, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 1, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
-    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown"];
+    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery"];
 }
 
 public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required);
@@ -17,7 +17,8 @@ public sealed record Notice(string Id, string Title, string Message, bool Read);
 public sealed record RunInfo(Guid Operation, string Batch, string Slot, string State, DateTimeOffset Started,
     DateTimeOffset? Finished = null, int? ExitCode = null, string? Reason = null, string? Claim = null);
 public sealed record Snapshot(Cursor Position, long Revision, bool Automatic, Settings Settings,
-    TaskInfo[] Tasks, SlotInfo[] Today, RunInfo? Active, RunInfo? Latest, int Unread, bool Maintenance, string? Warning);
+    TaskInfo[] Tasks, SlotInfo[] Today, RunInfo? Active, RunInfo? Latest, int Unread, bool Maintenance, string? Warning,
+    Guid? Unresolved = null, bool CanRunLocal = false);
 public sealed record Change(long Sequence, string Kind, string? Id);
 public sealed record Fault(string Code, string Stage, string Message, string Action, bool MayHaveApplied = false);
 
