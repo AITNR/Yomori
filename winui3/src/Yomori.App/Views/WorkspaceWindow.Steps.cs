@@ -20,7 +20,8 @@ internal sealed partial class WorkspaceWindow
         var panel = new StackPanel { Spacing = 10 };
         _online.Children.Add(new Expander { Header = "等待、超时和脚本子任务", Content = panel,
             HorizontalAlignment = HorizontalAlignment.Stretch });
-        panel.Children.Add(ButtonFor("设置脚本日志", EditLogAsync));
+        panel.Children.Add(Row(ButtonFor("设置脚本日志", EditLogAsync), ButtonFor("主任务参数", () => ArgumentsAsync(false)),
+            ButtonFor("子任务参数", () => ArgumentsAsync(true))));
         panel.Children.Add(Row(ButtonFor("向目标通道追加等待", () => DurationAsync(true)),
             ButtonFor("设置所选任务超时", () => DurationAsync(false))));
         panel.Children.Add(Text(13, "脚本子任务从父任务启动时计时。同一秒到期时按列表顺序执行，父任务结束后取消尚未完成的子任务。"));
@@ -35,6 +36,35 @@ internal sealed partial class WorkspaceWindow
         _childRows = SelectedTask?.Children ?? [];
         _children.ItemsSource = _childRows.Select(c => $"{c.DelaySeconds} 秒 · {c.Name}{(c.Enabled ? "" : "（停用）")}").ToArray();
         _children.SelectedIndex = Array.FindIndex(_childRows, c => c.Id == old);
+    }
+    private async Task ArgumentsAsync(bool child)
+    {
+        RequireClean();
+        var task = SelectedTask ?? throw new InvalidOperationException("请先选择任务。");
+        string? sub = child ? SelectedChild.Id : null;
+        var channel = TargetChannel;
+        var request = new Command("read-arguments", Revision: View.Revision, Target: task.Id, Child: sub, Channel: channel);
+        var args = (await ReadAsync(request, View.Position.Epoch)).Arguments ?? throw new InvalidOperationException("未取得启动参数。");
+        var field = new TextBox { Header = "启动参数（留空清除）", MaxLength = 2048, Text = args.Text, TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap };
+        var form = new StackPanel { Spacing = 10 };
+        form.Children.Add(Text(14, $"{ChannelName(channel)} · {args.Program}"));
+        form.Children.Add(field);
+        form.Children.Add(Text(13, "参数保存在日历与撤销记录中，脚本和代理可能记录参数。请勿填写密码或令牌。保存后请再次打开核对并授权。修改任务或重启后台后需重新授权。"));
+        var confirm = new ContentDialog { XamlRoot = Content.XamlRoot, Title = child ? SelectedChild.Name : task.Name, Content = form,
+            PrimaryButtonText = "保存参数", CloseButtonText = "取消", SecondaryButtonText = args.Text.Length == 0 ? "" :
+                args.Approved ? "撤销此通道授权" : "授权此通道本次使用", DefaultButton = ContentDialogButton.Close };
+        var result = await confirm.ShowAsync();
+        if (result == ContentDialogResult.Primary)
+        {
+            if (field.Text != args.Text) await SendAsync(request with { Method = "arguments", Operation = Guid.NewGuid(), Name = field.Text });
+        }
+        else if (result == ContentDialogResult.Secondary)
+        {
+            if (field.Text != args.Text) throw new InvalidOperationException("请先保存修改，再核对授权。");
+            var reply = await ReadAsync(request with { Method = "grant-arguments", Name = args.Text,
+                Executable = args.Program, Enabled = !args.Approved }, View.Position.Epoch);
+            _message.Text = reply.Arguments?.Approved == true ? "已授权本次使用此程序和参数。" : "已撤销参数授权。";
+        }
     }
     private async Task DurationAsync(bool wait)
     {

@@ -397,6 +397,45 @@ try:
     assert inspected() == item
     close()
     print("PASS local catalog, managed program discovery, stale confirmation, update channel and restart", flush=True)
+    boot()
+    argument_task = local_edit("save-task", Name="arguments", Executable="HostWorker.exe")["ObjectId"]
+    argument_slot = local_edit("save-slot", Name=argument_task)["ObjectId"]
+    local_edit("save-child", Target=argument_task, Name="helper", Executable="FirstStep.exe", Seconds=0)
+    def argument_state():
+        state = call("snapshot")["Snapshot"]
+        row = next(t for t in state["Tasks"] if t["Id"] == argument_task)
+        return state["Revision"], row["Children"][0]["Id"]
+    arg_child = argument_state()[1]
+    arg_text = '--workspace-fixture "two words"'
+    arg_files = [scripts / ("arguments-" + name + ".txt") for name in ("HostWorker", "FirstStep")]
+    local_edit("arguments", Target=argument_task, Name='"other.exe" --test', error="rejected")
+    local_edit("arguments", Target=argument_task, Name='--invalid "', error="rejected")
+    for child_id in [None, arg_child]:
+        edit_key = uuid.uuid4().hex
+        local_edit("arguments", op=edit_key, Target=argument_task, Child=child_id, Name=arg_text)
+        assert "workspace-fixture" not in (root / "operations" / (edit_key + ".json")).read_text()
+    def grant(child_id, allow=True):
+        fields = dict(Target=argument_task, Child=child_id, Channel="", Revision=argument_state()[0])
+        value = call("read-arguments", **fields)["Arguments"]
+        assert value["Text"] == arg_text and value["Approved"] != allow
+        call("grant-arguments", **fields, Name="other", Executable=value["Program"], Enabled=allow, error="invalid")
+        assert call("grant-arguments", **fields, Name=arg_text, Executable=value["Program"], Enabled=allow)["Arguments"]["Approved"] == allow
+    grant(None)
+    local_edit("start", Target=argument_slot, error="rejected")
+    grant(arg_child)
+    grant(None, False)
+    local_edit("start", Target=argument_slot, error="rejected")
+    assert not any(path.exists() for path in arg_files)
+    grant(None)
+    run = local_edit("start", Target=argument_slot)["Run"]
+    result = until(lambda: call("operation", Operation=run["Operation"])["Run"], lambda r: r["State"] == "completed")
+    assert all(path.read_text().splitlines() == ["ok"] for path in arg_files)
+    close()
+    boot()
+    local_edit("start", Target=argument_slot, error="rejected")
+    assert all(path.read_text().splitlines() == ["ok"] for path in arg_files)
+    close()
+    print("PASS paired program and channel argument grants, quoting, redacted journal, child and restart", flush=True)
     # Real migration and cross-file recovery in a fresh disposable workspace.
     import hashlib
     workspace = uuid.uuid4().hex

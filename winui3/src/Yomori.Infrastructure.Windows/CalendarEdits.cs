@@ -35,7 +35,7 @@ public sealed partial class LocalCalendar
         {
             case "save-task": result = SaveTask(revision, target, name, executable); break;
             case "save-slot": result = SaveSlot(revision, target, name, time, enabled, channel, scope); break;
-            case "save-child": case "delete-child": case "move-child": case "timeout": case "task-log":
+            case "save-child": case "delete-child": case "move-child": case "timeout": case "task-log": case "arguments":
                 EditStep(revision, method, target, child, name, executable, seconds, enabled, destination);
                 break;
             case "delete-task":
@@ -74,6 +74,9 @@ public sealed partial class LocalCalendar
             undo.Steps.Add(new(operation, before));
             if (undo.Steps.Count > 20) undo.Steps.RemoveAt(0);
         }
+        if (method is "undo" or "import-calendar") _grants.Clear();
+        else if (method is "arguments" or "save-task" or "delete-task" or "save-child" or "delete-child" or "move-child" or "timeout" or "task-log")
+            _grants.RemoveWhere(g => g.Task == target);
         // If interrupted here, a mismatched stack cannot overwrite the newer calendar.
         Workspace.Save(UndoPath, new UndoState(checked(revision + 1), undo.Steps));
         return result;

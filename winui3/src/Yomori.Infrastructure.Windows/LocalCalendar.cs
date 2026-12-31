@@ -138,7 +138,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             if (item == null) throw new InvalidOperationException("缺少任务定义。");
             var task = item.Task;
             if (!task.Enabled || !task.IsScriptTask || task.IsLegacyMasTask ||
-                task.WaitMode != WaitModes.DirectProcess || task.UseArgs || task.EnableWatchdog ||
+                task.WaitMode != WaitModes.DirectProcess || task.EnableWatchdog ||
                 task.PreviewStallEnabled || task.CloseGameOnScriptExit || task.TimeoutMinutes is < 0 or > 10080 ||
                 doc.Bindings.Any(b => b.TaskId == item.Id))
                 throw new InvalidOperationException("此任务需要尚未接入的执行能力，未启动。");
@@ -148,13 +148,13 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             var children = new List<Child>();
             foreach (var child in task.Subtasks.Where(c => c.Enabled))
             {
-                if (child.Kind != SubtaskConfig.ScriptKind || !string.IsNullOrEmpty(child.Args) ||
+                if (child.Kind != SubtaskConfig.ScriptKind ||
                     children.Any(c => c.Id == child.Id) || child.Name.Length > 120 || child.Id.Length > 64)
-                    throw new InvalidOperationException("子任务仅支持有唯一标识的无参数脚本。");
+                    throw new InvalidOperationException("子任务仅支持有唯一标识的脚本。");
                 var file = _workspace.ApprovedPath(_workspace.ProgramKey(child.ScriptPath));
                 if (!string.Equals(file, child.ScriptPath, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("子任务程序不在当前工作区。");
-                children.Add(new(child.Id, child.Name, file, child.DelaySeconds));
+                children.Add(new(child.Id, child.Name, file, child.DelaySeconds, ApprovedArguments(item, child, channel)));
             }
             // WaitSeconds on an ordinary entry is a V2 default, not a delay before the script.
             string? log = null;
@@ -165,7 +165,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
                     !task.ExternalLogFollowTail || task.ExternalLogView != ExternalLogViews.Panel)
                     throw new InvalidOperationException("仅支持当前工作区中从末尾跟随的面板日志文件。");
             }
-            steps.Add(new(path, task.TimeoutMinutes, 0, task.Name, children, log));
+            steps.Add(new(path, task.TimeoutMinutes, 0, task.Name, children, log, ApprovedArguments(item, null, channel)));
         }
         if (steps.Count == 0) throw new InvalidOperationException("没有启用的任务。");
         return new(batch, slot, "", steps, channel, generation, generation == null ? null : Guid.NewGuid().ToString("N"));

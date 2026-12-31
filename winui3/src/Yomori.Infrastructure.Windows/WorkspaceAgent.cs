@@ -128,11 +128,12 @@ public sealed class WorkspaceAgent : IDisposable
                     var sub = _workspace.ApprovedPath(_workspace.ProgramKey(child.File));
                     if (sub != child.File) return new("failed", null, "子任务身份已改变，未派发。");
                     children.Add(new SubtaskConfig { Id = child.Id, Kind = SubtaskConfig.ScriptKind, Name = child.Name,
-                        ScriptPath = sub, DelaySeconds = child.DelaySeconds });
+                        ScriptPath = sub, Args = child.Args, DelaySeconds = child.DelaySeconds });
                 }
                 if (step.Log != null && _workspace.LogPath(Path.GetFileName(step.Log)) != step.Log)
                     return new("failed", null, "日志位置已改变，未派发。");
                 command.Tasks.Add(new TaskConfig { ScriptPath = file, Name = step.Name, ChannelId = Channel, Subtasks = children,
+                    UseArgs = step.Args.Length != 0, Args = step.Args,
                     ExternalLogEnabled = step.Log != null, ExternalLogPath = step.Log ?? "", ExternalLogFollowTail = true,
                     WaitSeconds = step.WaitSeconds, CloseGameOnScriptExit = false, TimeoutMinutes = step.TimeoutMinutes,
                     Order = command.Tasks.Count + 1 });

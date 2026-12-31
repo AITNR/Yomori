@@ -14,7 +14,18 @@ public sealed partial class LocalCalendar
         var parent = library.Draft!;
         if (!parent.IsScriptTask || parent.IsLegacyMasTask) throw new InvalidOperationException("请先选择可编辑的脚本。");
         var items = parent.Subtasks;
-        if (method == "task-log")
+        if (method == "arguments")
+        {
+            var args = NormalizeArguments(name);
+            if (child == null) { parent.Args = args; parent.UseArgs = args.Length > 0; }
+            else
+            {
+                var target = items.SingleOrDefault(x => x.Id == child && x.Kind == SubtaskConfig.ScriptKind)
+                    ?? throw new InvalidOperationException("脚本子任务已改变。");
+                target.Args = args;
+            }
+        }
+        else if (method == "task-log")
         {
             if (enabled == null) throw new InvalidOperationException("请选择是否读取日志。");
             parent.ExternalLogPath = enabled.Value ? _workspace.LogPath(name) : "";
@@ -42,7 +53,7 @@ public sealed partial class LocalCalendar
             }
             else
             {
-                if (step.Kind != SubtaskConfig.ScriptKind || step.Args.Length != 0 || seconds is not (>= 0 and <= 3600) ||
+                if (step.Kind != SubtaskConfig.ScriptKind || seconds is not (>= 0 and <= 3600) ||
                     string.IsNullOrWhiteSpace(name) || name.Any(char.IsControl)) throw new InvalidOperationException("请核对子任务、名称和延时。");
                 step.Name = name.Trim();
                 step.DelaySeconds = seconds.Value;

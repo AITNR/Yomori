@@ -24,7 +24,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
                     await Task.Delay(TimeSpan.FromSeconds(step.WaitSeconds), stop);
                     result = new("completed", null, null);
                 }
-                else result = await log.Panel.FollowAsync(work, i + 1, step, () => RunProcessAsync(step.File, step.TimeoutMinutes, stop,
+                else result = await log.Panel.FollowAsync(work, i + 1, step, () => RunProcessAsync(step.File, step.Args, step.TimeoutMinutes, stop,
                     (process, token) => ChildrenAsync(work, i + 1, step, process, token)));
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { result = new("stopped", null, null); }
@@ -50,14 +50,14 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
             var timer = Stopwatch.StartNew();
             log.Record(work, index, "started", child: child);
             Completion result;
-            try { result = await RunProcessAsync(child.File, 2, stop); }
+            try { result = await RunProcessAsync(child.File, child.Args, 2, stop); }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { result = new("stopped", null, null); }
             catch (Exception) { log.Record(work, index, "uncertain", timer.ElapsedMilliseconds, child: child); throw; }
             log.Record(work, index, result.State, timer.ElapsedMilliseconds, result.ExitCode, child);
             if (result.State == "uncertain") throw new InvalidOperationException("无法确认子任务清理结果。");
         }
     }
-    private async Task<Completion> RunProcessAsync(string file, int timeout, CancellationToken stop,
+    private async Task<Completion> RunProcessAsync(string file, string arguments, int timeout, CancellationToken stop,
         Func<Process, CancellationToken, Task>? children = null)
     {
         var path = workspace.ApprovedPath(workspace.ProgramKey(file));
@@ -65,7 +65,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
         stop.ThrowIfCancellationRequested();
         using var process = new Process { StartInfo = new ProcessStartInfo(path)
         {
-            UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(path)!
+            UseShellExecute = false, Arguments = arguments, WorkingDirectory = Path.GetDirectoryName(path)!
         }};
         try
         {

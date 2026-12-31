@@ -184,7 +184,7 @@ internal sealed partial class HostState : IDisposable
             if (ShuttingDown) return Failure(id, "closing", "admission", "后端正在退出。", "请稍后重连。");
             if (id == Guid.Empty || c == null || c.Gesture != null || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
                 c.Channel?.Length > 64 || c.FromChannel?.Length > 64 || c.Scope?.Length > 10 || c.Version?.Length > 64 || c.Child?.Length > 64 ||
-                c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > 120 || c.Executable?.Length > 180 || c.Time?.Length > 5)
+                c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > (c.Method is "arguments" or "grant-arguments" ? 2048 : 120) || c.Executable?.Length > 180 || c.Time?.Length > 5)
                 return Failure(id, "invalid", "request", "无效请求。", "请核对参数。");
             switch (c.Method)
             {
@@ -304,6 +304,18 @@ internal sealed partial class HostState : IDisposable
                     return new(id, Position, Package: _packages.View);
                 case "update-check": case "package-inspect": case "package-check": case "package-install":
                     return Write(id, c, false);
+                case "read-arguments": case "grant-arguments":
+                    try
+                    {
+                        var grant = c.Method == "grant-arguments";
+                        if (grant && (_maintenance || _blocked || _active != null || _packages.Busy)) return Busy(id);
+                        if (grant && c.Enabled == true && (c.Channel == "" ? !_allowLocal : _agent == null))
+                            return Failure(id, "denied", "arguments", "此实例未授权该执行环境。", "请重新核对启动权限。");
+                        var arguments = _calendar.Arguments(c, grant);
+                        if (grant) Changed("arguments-grant", c.Target);
+                        return new(id, Position, Arguments: arguments);
+                    }
+                    catch (InvalidOperationException ex) { return Failure(id, "invalid", "arguments", ex.Message, "请核对脚本和启动参数。"); }
                 case "scripts":
                     Workspace.CheckPath(_workspace.Scripts);
                     var files = _workspace.Programs().Order(StringComparer.OrdinalIgnoreCase).Skip(c.Offset).Take(Protocol.PageSize + 1).ToArray();
@@ -326,7 +338,7 @@ internal sealed partial class HostState : IDisposable
                     return SurfaceControl(id, c, peer);
                 case "surface-prepare": case "surface-connect":
                 case "profile": case "remove-channel": case "open-desktop":
-                case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout": case "task-log":
+                case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
                 case "undo": case "delete-task": case "delete-slot": case "import-calendar":
                 case "save-task": case "save-slot": case "automatic": case "settings": case "read-notice": case "start":
@@ -369,8 +381,10 @@ internal sealed partial class HostState : IDisposable
     private Reply Write(Guid id, Command c, bool automatic)
     {
         if (c.Operation == Guid.Empty) return Failure(id, "missing-operation", "admission", "缺少操作 ID。", "请为本次意图生成唯一 ID。");
+        var intent = c.Method == "arguments" ? c with { Name = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(c.Name ?? ""))) } : c;
         if (_entries.TryGetValue(c.Operation, out var prior))
-            return prior.Intent == c ? Describe(id, prior) : Failure(id, "conflict", "admission", "操作 ID 与原参数冲突。", "请先查询原操作。");
+            return prior.Intent == intent ? Describe(id, prior) : Failure(id, "conflict", "admission", "操作 ID 与原参数冲突。", "请先查询原操作。");
         if (_inputOperation.HasValue || _maintenance || _blocked || (_active != null && c.Method != "read-notice")) return Busy(id);
         if (_packages.Busy && c.Method is "profile" or "remove-channel" or "package-inspect" or "package-check" or "package-install" or "update-check") return Busy(id);
         if (c.Method is "package-inspect" or "package-check" or "package-install" or "update-check" && (c.Version != _config.Version || c.Enabled != true))
@@ -387,7 +401,7 @@ internal sealed partial class HostState : IDisposable
         long revision = c.Method == "settings" ? _settings.Revision : _calendar.Revision;
         if (c.Method != "read-notice" && c.Revision != revision)
             return Failure(id, "revision", "admission", "数据已改变，草稿未覆盖。", "请重新获取当前修订。") with { Revision = revision };
-        var entry = new Entry(c, "pending");
+        var entry = new Entry(intent, "pending");
         try { Save(entry); } // Must be durable before any side effect.
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -414,7 +428,7 @@ internal sealed partial class HostState : IDisposable
                     Changed("desktop-open", entry.ObjectId);
                     return Describe(id, entry);
                 case "save-task": case "save-slot": case "automatic": case "undo":
-                case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout": case "task-log":
+                case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
                 case "delete-task": case "delete-slot": case "import-calendar":
                     key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled,

@@ -2,8 +2,8 @@ using Yomori.Domain.Runs;
 
 namespace Yomori.Backend;
 
-public sealed record Child(string Id, string Name, string File, int DelaySeconds);
-public sealed record Launch(string? File, int TimeoutMinutes, int WaitSeconds, string Name, IReadOnlyList<Child> Children, string? Log = null);
+public sealed record Child(string Id, string Name, string File, int DelaySeconds, string Args = "");
+public sealed record Launch(string? File, int TimeoutMinutes, int WaitSeconds, string Name, IReadOnlyList<Child> Children, string? Log = null, string Args = "");
 public sealed record Work(string Batch, string Slot, string Claim, IReadOnlyList<Launch> Steps, string Channel, string? Generation, string? Command);
 public sealed record Completion(string State, int? ExitCode, string? Reason);
 public interface IExecutor
