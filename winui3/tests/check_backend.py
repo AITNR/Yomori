@@ -154,6 +154,20 @@ try:
     call("manual-input", Operation=uuid.uuid4().hex, Gesture=fake_gesture, Enabled=True, error="denied")
     call("settings", Operation=uuid.uuid4().hex, Gesture=fake_gesture, Enabled=True, error="invalid")
     assert initial["Revision"] == 0 and initial["Active"] is None
+    # Inspect only this test's live host after its first client request. The package scan
+    # alone cannot detect an accidentally loaded framework from the shared runtime.
+    probe = ("$ErrorActionPreference='Stop'; $hostProcess=Get-Process -Id " + str(process.pid) +
+             "; if ($hostProcess.ProcessName -ne 'Yomori.Host') {throw 'host identity'}; "
+             "$windows=@(Get-Process -Id $hostProcess.Id | Where-Object { $_.MainWindowHandle -ne 0 }); "
+             "[pscustomobject]@{Windows=$windows.Count;Modules=@($hostProcess.Modules | "
+             "ForEach-Object { $_.ModuleName.ToLowerInvariant() })} | ConvertTo-Json -Compress")
+    observed = json.loads(subprocess.check_output(['pwsh', '-NoProfile', '-NonInteractive', '-Command', probe],
+                                                  encoding='utf8', timeout=25))
+    loaded = set(observed['Modules'])
+    assert 'yomori.host.exe' in loaded and 'coreclr.dll' in loaded and observed['Windows'] == 0
+    assert not loaded.intersection({'yomori.dll', 'yomori.app.dll', 'microsoft.ui.xaml.dll',
+                                    'microsoft.winui.dll', 'microsoft.windowsappruntime.dll'})
+    print('PASS live headless host PID', process.pid, 'modules', len(loaded), 'no frontend or main window', flush=True)
     # An exact copy with the wrong image path cannot borrow the real client's privilege.
     alternate = package / "foreign"
     shutil.copytree(client.parent, alternate)
