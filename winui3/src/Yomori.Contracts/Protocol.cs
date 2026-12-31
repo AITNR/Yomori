@@ -2,7 +2,7 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 39, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 40, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
     public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp", "today-edit", "manual-grant", "queue-preflight", "stop-script", "relative-motion", "agent-shots", "update-download", "desktop-prompt", "surface-prompt"];
 }
@@ -25,6 +25,7 @@ public sealed record QueueCheck(string Channel, int Steps, string? Problem);
 public sealed record QueueInfo(string Channel, bool Enabled, string[] Tasks, int[]? Waits = null, bool[]? EnabledEntries = null, bool[]? BeforeConnect = null);
 public sealed record SlotInfo(string Id, string? Time, string[] Tasks, string[] Channels, QueueInfo[]? Queues = null);
 public sealed record CalendarView(string Scope, bool Defined, long Revision, SlotInfo[] Slots);
+public sealed record AgentInspection(string Channel, string Payload, string Logon, string Readiness);
 public sealed record AgentInfo(string Channel, bool Online, string Readiness = "unknown");
 public sealed record ChannelRun(string Channel, string? Claim, string? CommandId, string? Generation, string State,
     int? ExitCode = null, string? Reason = null, DateTimeOffset? Finished = null);
@@ -72,4 +73,4 @@ public sealed record Request(Guid Id, Guid Epoch, Command Command);
 public sealed record Reply(Guid Id, Cursor Position, Fault? Error = null, Snapshot? Snapshot = null,
     Change[]? Changes = null, RunInfo? Run = null, RunInfo[]? History = null, Notice[]? Notices = null,
     string? ObjectId = null, long? Revision = null, string[]? Scripts = null, bool More = false, ImportPreview? Preview = null, CalendarView? Calendar = null, RemovalView? Removal = null,
-    ActivityInfo[]? Activity = null, ChannelTotals[]? Totals = null, SurfaceView? Surface = null, GpuView? Gpu = null, ScriptLine[]? Lines = null, CatalogItem[]? Catalog = null, PackageView? Package = null, OperationInfo[]? Operations = null, FindingView? Findings = null, ArgumentView? Arguments = null, QueueCheck[]? Checks = null, ShotInfo[]? Shots = null, byte[]? ImageChunk = null);
+    ActivityInfo[]? Activity = null, ChannelTotals[]? Totals = null, SurfaceView? Surface = null, GpuView? Gpu = null, ScriptLine[]? Lines = null, CatalogItem[]? Catalog = null, PackageView? Package = null, OperationInfo[]? Operations = null, FindingView? Findings = null, ArgumentView? Arguments = null, QueueCheck[]? Checks = null, ShotInfo[]? Shots = null, byte[]? ImageChunk = null, AgentInspection? Inspection = null);

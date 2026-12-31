@@ -30,18 +30,18 @@ internal static class ChannelReadinessProbe
         var deployed = local && RdpSessionService.FindDeployedAgentExeIn(RdpSessionService.AgentPayloadRoot) is not null;
         var taskName = AgentAutoStartTask.TaskName(target.User, target.TaskChannelId);
         var task = ReadTask(taskName);
-        if (task.Status != AgentAutoStartTask.TaskXmlQueryStatus.Found && target.AllowLegacyTask)
+        if (task.Status != AgentTaskInspection.TaskXmlQueryStatus.Found && target.AllowLegacyTask)
         {
             var legacyName = AgentAutoStartTask.TaskName(target.User);
             var legacy = ReadTask(legacyName);
-            if (legacy.Status == AgentAutoStartTask.TaskXmlQueryStatus.Found)
+            if (legacy.Status == AgentTaskInspection.TaskXmlQueryStatus.Found)
             {
                 task = legacy;
                 taskName = legacyName;
                 FailureLog.Write("agent-preflight.legacy-task-found", correlation: target.TaskChannelId,
                     code: target.AgentPort, level: FailureLog.Level.Info);
             }
-            else if (task.Status == AgentAutoStartTask.TaskXmlQueryStatus.NotFound)
+            else if (task.Status == AgentTaskInspection.TaskXmlQueryStatus.NotFound)
             {
                 task = legacy;
             }
@@ -69,14 +69,14 @@ internal static class ChannelReadinessProbe
 
         (string? operation, string? issue) = (task.Status, task.Definition.Problem) switch
         {
-            (AgentAutoStartTask.TaskXmlQueryStatus.NotFound, _) => ("agent-preflight.task-not-found", "未找到登录自启计划"),
-            (AgentAutoStartTask.TaskXmlQueryStatus.Error, _) => (null, "无法读取登录自启计划"),
-            (_, AgentAutoStartTask.LogonTaskProblem.InvalidXml) => ("agent-preflight.task-invalid-xml", "登录自启计划 XML 无效"),
-            (_, AgentAutoStartTask.LogonTaskProblem.TaskDisabled) => ("agent-preflight.task-disabled", "登录自启计划已禁用"),
-            (_, AgentAutoStartTask.LogonTaskProblem.LogonTriggerMissing) => ("agent-preflight.task-no-logon-trigger", "登录自启计划缺少登录触发器"),
-            (_, AgentAutoStartTask.LogonTaskProblem.LogonTriggerDisabled) => ("agent-preflight.task-logon-trigger-disabled", "登录自启计划的登录触发器已禁用"),
-            (_, AgentAutoStartTask.LogonTaskProblem.EndpointMismatch) => ("agent-preflight.task-endpoint-mismatch", "登录自启计划的连接参数不匹配"),
-            (_, AgentAutoStartTask.LogonTaskProblem.CommandMissing) => ("agent-preflight.task-command-missing", "登录自启计划缺少启动命令"),
+            (AgentTaskInspection.TaskXmlQueryStatus.NotFound, _) => ("agent-preflight.task-not-found", "未找到登录自启计划"),
+            (AgentTaskInspection.TaskXmlQueryStatus.Error, _) => (null, "无法读取登录自启计划"),
+            (_, AgentTaskInspection.LogonTaskProblem.InvalidXml) => ("agent-preflight.task-invalid-xml", "登录自启计划 XML 无效"),
+            (_, AgentTaskInspection.LogonTaskProblem.TaskDisabled) => ("agent-preflight.task-disabled", "登录自启计划已禁用"),
+            (_, AgentTaskInspection.LogonTaskProblem.LogonTriggerMissing) => ("agent-preflight.task-no-logon-trigger", "登录自启计划缺少登录触发器"),
+            (_, AgentTaskInspection.LogonTaskProblem.LogonTriggerDisabled) => ("agent-preflight.task-logon-trigger-disabled", "登录自启计划的登录触发器已禁用"),
+            (_, AgentTaskInspection.LogonTaskProblem.EndpointMismatch) => ("agent-preflight.task-endpoint-mismatch", "登录自启计划的连接参数不匹配"),
+            (_, AgentTaskInspection.LogonTaskProblem.CommandMissing) => ("agent-preflight.task-command-missing", "登录自启计划缺少启动命令"),
             _ => validPath ? (null, null) : ("agent-preflight.task-payload-unavailable", "登录自启计划未指向可用的代理副本"),
         };
         if (operation is not null)
@@ -88,22 +88,22 @@ internal static class ChannelReadinessProbe
         return new Check(target, local, deployed ? null : local ? "代理未部署" : "无法确认目标机已部署代理",
             issue is null ? null : $"{issue}（{taskName}）");
 
-        (AgentAutoStartTask.TaskXmlQueryStatus Status, AgentAutoStartTask.LogonTaskCheck Definition) ReadTask(string name)
+        (AgentTaskInspection.TaskXmlQueryStatus Status, AgentTaskInspection.LogonTaskCheck Definition) ReadTask(string name)
         {
             if (local)
             {
                 var localStatus = AgentAutoStartTask.QueryTaskXml(name, out var xml, out _, target.TaskChannelId, timeoutMs: 8000);
-                return (localStatus, localStatus == AgentAutoStartTask.TaskXmlQueryStatus.Found
-                    ? AgentAutoStartTask.ReadLogonTask(xml, target.AgentPort, RdpSessionService.AgentConnectHost)
+                return (localStatus, localStatus == AgentTaskInspection.TaskXmlQueryStatus.Found
+                    ? AgentTaskInspection.ReadLogonTask(xml, target.AgentPort, RdpSessionService.AgentConnectHost)
                     : default);
             }
             var result = ProcessHelper.RunCommand("schtasks", $"/query{remoteOption} /tn \"{name}\" /xml",
                 8000, preserveOutput: true, correlation: target.TaskChannelId);
             var status = AgentAutoStartTask.ClassifyTaskXmlQuery(result.Ok, result.ExitCode, result.Detail);
-            if (status == AgentAutoStartTask.TaskXmlQueryStatus.Error)
+            if (status == AgentTaskInspection.TaskXmlQueryStatus.Error)
                 FailureLog.Write("agent-preflight.task-query", correlation: target.TaskChannelId, code: result.ExitCode);
-            return (status, status == AgentAutoStartTask.TaskXmlQueryStatus.Found
-                ? AgentAutoStartTask.ReadLogonTask(result.Detail, target.AgentPort,
+            return (status, status == AgentTaskInspection.TaskXmlQueryStatus.Found
+                ? AgentTaskInspection.ReadLogonTask(result.Detail, target.AgentPort,
                     local ? RdpSessionService.AgentConnectHost : null)
                 : default);
         }

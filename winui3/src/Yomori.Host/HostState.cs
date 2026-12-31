@@ -212,6 +212,28 @@ internal sealed partial class HostState : IDisposable
         return new(id, Position, error, Run: run, ObjectId: entry.ObjectId, Revision: entry.Revision,
             Package: _packages.View?.Operation == entry.Intent.Operation ? _packages.View : entry.Package);
     }
+    private async Task<Reply> InspectInstallationAsync(Guid id, Command c, CancellationToken wait)
+    {
+        if (_agent == null || c.Enabled != true || c.Operation != Guid.Empty || string.IsNullOrEmpty(c.Channel))
+            return Failure(id, "denied", "agent", "请选择已启用的本机代理通道。", "请先检查后台启动权限。");
+        var agent = _agent.All.SingleOrDefault(a => a.Channel == c.Channel);
+        bool Current()
+        {
+            if (agent == null || _maintenance || ShuttingDown || _blocked || _config.WizardPending ||
+                _config.Version != c.Version || _config.AgentReadiness(agent) is "disabled" or "target" or "manifest") return false;
+            try { _config.CheckCurrent(); return true; }
+            catch (InvalidOperationException) { return false; }
+        }
+        Reply Stale() => Failure(id, "stale", "agent", "通道不可用或配置已改变。", "请重新核对目标通道。");
+        if (!Current()) return Stale();
+        // DispatchAsync owns the gate. Always restore that ownership before unwinding.
+        (string Payload, string Logon) result;
+        _gate.Release();
+        try { result = await Task.Run(agent!.InspectInstallation, wait); }
+        finally { await _gate.WaitAsync(); }
+        if (!Current()) return Stale();
+        return new(id, Position, Inspection: new(agent!.Channel, result.Payload, result.Logon, _config.AgentReadiness(agent)));
+    }
     private Reply Preflight(Guid id, Command c)
     {
         if (c.Operation != Guid.Empty || c.Target == null || c.Scope == null || c.Version != _config.Version)
@@ -240,6 +262,7 @@ internal sealed partial class HostState : IDisposable
             switch (c.Method)
             {
                 case "health": case "snapshot": return Project(id, c.Offset);
+                case "inspect-agent": return await InspectInstallationAsync(id, c, wait);
                 case "preflight":
                     return Preflight(id, c);
                 case "calendar-rule":

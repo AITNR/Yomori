@@ -31,8 +31,8 @@ public sealed partial class YomoriMcpServer
         var owner = AgentAutoStartTask.OwnerTagForConfigPath(AppPaths.ConfigPath);
         var name = AgentAutoStartTask.TaskName(target.User, target.Id);
         var state = AgentAutoStartTask.QueryTaskXml(name, out var xml, out _, target.Id);
-        if (state == AgentAutoStartTask.TaskXmlQueryStatus.Error) return Result("ownership_unverified", payload, digest);
-        if (state == AgentAutoStartTask.TaskXmlQueryStatus.Found)
+        if (state == AgentTaskInspection.TaskXmlQueryStatus.Error) return Result("ownership_unverified", payload, digest);
+        if (state == AgentTaskInspection.TaskXmlQueryStatus.Found)
         {
             return Result(IsRegisteredProduct(xml, target, owner, payload, arguments)
                 ? "registered" : "existing_task_requires_ui", payload, digest, arguments);
@@ -43,7 +43,7 @@ public sealed partial class YomoriMcpServer
     private static bool IsRegisteredProduct(string xml, AgentTarget target, string owner, string payload, string arguments)
     {
         if (!AgentAutoStartTask.IsOwnedByConfig(xml, owner) ||
-            !AgentAutoStartTask.ReadLogonTask(xml, target.Port, "127.0.0.1").Enabled) return false;
+            !AgentTaskInspection.ReadLogonTask(xml, target.Port, "127.0.0.1").Enabled) return false;
         var root = XDocument.Parse(xml.TrimStart('\uFEFF')).Root!;
         var ns = root.Name.Namespace;
         var actions = root.Element(ns + "Actions")?.Elements().ToArray();

@@ -43,6 +43,7 @@
     <Compile Remove="Services/RuntimeStatsManager.cs" />
     <Compile Remove="Helpers/FormatHelper.cs" />
     <Compile Remove="Services/AgentProtocol.cs" />
+    <Compile Remove="Services/AgentTaskInspection.cs" />
     <Compile Remove="Services/AgentSessionServer.cs" />
     <Compile Remove="Services/AgentKeyStore.cs" />
     <Compile Remove="Services/RawLogArchive.cs" />

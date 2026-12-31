@@ -110,6 +110,7 @@ internal sealed partial class WorkspaceWindow : Window
         AddRuleControls();
         _online.Children.Add(Row(_tasks, _time, ButtonFor("复制所选任务", CopyTaskAsync)));
         _online.Children.Add(Row(_channel, ButtonFor("添加时段", AddSlotAsync), ButtonFor("追加到所选时段", () => EditEntryAsync("append-entry"))));
+        _online.Children.Add(ButtonFor("检查所选通道的代理和登录任务", InspectAgentAsync));
         AddStepControls();
         AddQueueControls();
         _online.Children.Add(Row(_slots, ButtonFor("检查所选时段", CheckSlotAsync), ButtonFor("启动所选时段", StartAsync), ButtonFor("停止当前批次", StopAsync)));
@@ -584,6 +585,21 @@ internal sealed partial class WorkspaceWindow : Window
             return $"{name} · " + (row.Problem ?? $"{row.Steps} 步，检查通过");
         });
         return (rows.All(row => row.Problem == null), string.Join(Environment.NewLine, lines));
+    }
+    private async Task InspectAgentAsync()
+    {
+        var channel = TargetChannel;
+        var basis = View;
+        if (channel.Length == 0 || basis.Agents?.Any(a => a.Channel == channel) != true)
+            throw new InvalidOperationException("请选择已启用独立监听的本机代理通道。");
+        var result = await ReadAsync(new("inspect-agent", Channel: channel, Version: basis.Profile?.Version, Enabled: true), basis.Position.Epoch);
+        if (result.Inspection is not { } check || check.Channel != channel || View.Position.Epoch != basis.Position.Epoch ||
+            TargetChannel != channel || View.Profile?.Version != basis.Profile?.Version)
+            throw new InvalidOperationException("所选通道或配置已改变，请重新检查。");
+        var status = check.Readiness == "ready" ? "当前代理可以接收任务" : "当前代理暂不可派发，请在通道页检查状态";
+        await new ContentDialog { XamlRoot = Content.XamlRoot, Title = ChannelName(channel) + " · 代理检查",
+            Content = $"{check.Payload}\n{check.Logon}\n{status}\n\n仅检查本机部署和此通道的登录任务，不会更改配置或启动代理。",
+            CloseButtonText = "关闭" }.ShowAsync();
     }
     private async Task CheckSlotAsync()
     {

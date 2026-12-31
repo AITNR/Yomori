@@ -15,8 +15,8 @@ if (OperatingSystem.IsWindows() && args is ["--hold-output", var unique] && Guid
 if (args is ["--task-scheduler-readonly"])
 {
     var name = "YomoriAgent_DiagnosticAbsent_" + Guid.NewGuid().ToString("N");
-    var check = AgentAutoStartTask.ReadLocalTaskXml(name);
-    Equal(AgentAutoStartTask.TaskXmlQueryStatus.NotFound, check.Status, $"Win32 GetTask: {check.Error}");
+    var check = AgentTaskInspection.ReadLocalTaskXml(name);
+    Equal(AgentTaskInspection.TaskXmlQueryStatus.NotFound, check.Status, $"Win32 GetTask: {check.Error}");
     Console.WriteLine("PASS Task Scheduler read-only probe for an inert random name");
     return 0;
 }
@@ -799,46 +799,46 @@ static Task TestLocalAutostartQueryFallback()
     var foreignXml = AgentAutoStartTask.BuildXml("synthetic", @"C:\\synthetic\\agent.exe", "", @"C:\\synthetic",
         "test", other);
 
-    AgentAutoStartTask.TaskXmlQueryResult Probe(string n)
+    AgentTaskInspection.TaskXmlQueryResult Probe(string n)
     {
         Equal(name, n, "fallback must query the exact root task");
         reads++;
-        return new(AgentAutoStartTask.TaskXmlQueryStatus.NotFound);
+        return new(AgentTaskInspection.TaskXmlQueryStatus.NotFound);
     }
 
-    Equal(AgentAutoStartTask.TaskXmlQueryStatus.Error, AgentAutoStartTask.ClassifyTaskXmlQuery(false, 1, brokenChinese),
+    Equal(AgentTaskInspection.TaskXmlQueryStatus.Error, AgentAutoStartTask.ClassifyTaskXmlQuery(false, 1, brokenChinese),
         "old OEM mismatch is ambiguous");
-    Equal(AgentAutoStartTask.TaskXmlQueryStatus.NotFound, AgentAutoStartTask.ResolveLocalTaskXmlQuery(name, reply, Probe).Status,
+    Equal(AgentTaskInspection.TaskXmlQueryStatus.NotFound, AgentAutoStartTask.ResolveLocalTaskXmlQuery(name, reply, Probe).Status,
         "an explicit scheduler absence resolves the mixed-codepage clean-install case");
     Equal(1, reads, "read exact task once");
     var exists = AgentAutoStartTask.ResolveLocalTaskXmlQuery(name, reply,
-        _ => new(AgentAutoStartTask.TaskXmlQueryStatus.Found, foreignXml));
-    Assert(exists.Status == AgentAutoStartTask.TaskXmlQueryStatus.Found
+        _ => new(AgentTaskInspection.TaskXmlQueryStatus.Found, foreignXml));
+    Assert(exists.Status == AgentTaskInspection.TaskXmlQueryStatus.Found
         && AgentAutoStartTask.HasConflictingOwner(exists.Xml, owner, out _), "foreign owned task remains protected");
 
     foreach (var error in new[] { "0x80070005", "0x800706BA", "timeout" })
     {
         var state = AgentAutoStartTask.ResolveLocalTaskXmlQuery(name, reply,
-            _ => new(AgentAutoStartTask.TaskXmlQueryStatus.Error, Error: error));
-        Assert(state.Status == AgentAutoStartTask.TaskXmlQueryStatus.Error && state.Error.Contains(error),
+            _ => new(AgentTaskInspection.TaskXmlQueryStatus.Error, Error: error));
+        Assert(state.Status == AgentTaskInspection.TaskXmlQueryStatus.Error && state.Error.Contains(error),
             "no confirmed absence on denied, unavailable, or timeout");
     }
 
     foreach (var bad in new[] { "", "<", "<Task/>", "<Injected/>" })
     {
-        Equal(AgentAutoStartTask.TaskXmlQueryStatus.Error,
+        Equal(AgentTaskInspection.TaskXmlQueryStatus.Error,
             AgentAutoStartTask.ResolveLocalTaskXmlQuery(name, reply,
-                _ => new(AgentAutoStartTask.TaskXmlQueryStatus.Found, bad)).Status,
+                _ => new(AgentTaskInspection.TaskXmlQueryStatus.Found, bad)).Status,
             "a malformed fallback reply must never permit update");
     }
 
-    Equal(AgentAutoStartTask.TaskXmlQueryStatus.Error,
+    Equal(AgentTaskInspection.TaskXmlQueryStatus.Error,
         AgentAutoStartTask.ResolveLocalTaskXmlQuery(@"\\Other\\YomoriAgent_X", reply, Probe).Status,
         "no nested or non-root fallback");
-    Equal(AgentAutoStartTask.TaskXmlQueryStatus.Error,
+    Equal(AgentTaskInspection.TaskXmlQueryStatus.Error,
         AgentAutoStartTask.ResolveLocalTaskXmlQuery(name, (false, -1, "timed out"), Probe).Status,
         "no fallback after a process timeout");
-    Equal(AgentAutoStartTask.TaskXmlQueryStatus.Error,
+    Equal(AgentTaskInspection.TaskXmlQueryStatus.Error,
         AgentAutoStartTask.ResolveLocalTaskXmlQuery(name, (false, 1, "ERROR: Access is denied."), Probe).Status,
         "known permission denial must not enter the fallback");
     Equal(1, reads, "all invalid examples did zero extra scheduler reads");
@@ -887,26 +887,26 @@ static Task TestAutoStartTaskParsingAndScoping()
     Assert(!AgentAutoStartTask.IsOwnedByConfig(xmlLegacy, ownerA), "legacy task without owner tag must be preserved");
     Assert(AgentAutoStartTask.TryReadOwnerTag(xmlLegacy) is null, "legacy XML has no owner tag");
 
-    var logon = AgentAutoStartTask.ReadLogonTask(xmlA, 23201, "127.0.0.1");
+    var logon = AgentTaskInspection.ReadLogonTask(xmlA, 23201, "127.0.0.1");
     Assert(logon.Enabled && logon.Command == @"C:\ProgramData\Yomori\agent\Yomori.Agent.exe", "owner-tagged XML remains readable by ReadLogonTask");
-    Equal(AgentAutoStartTask.LogonTaskProblem.EndpointMismatch,
-        AgentAutoStartTask.ReadLogonTask(xmlA, 23299, "127.0.0.1").Problem,
+    Equal(AgentTaskInspection.LogonTaskProblem.EndpointMismatch,
+        AgentTaskInspection.ReadLogonTask(xmlA, 23299, "127.0.0.1").Problem,
         "a wrong port is different from a missing or disabled scheduled task");
     var taskDocument = System.Xml.Linq.XDocument.Parse(xmlA);
     var taskNamespace = taskDocument.Root!.Name.Namespace;
     var logonTrigger = taskDocument.Root.Element(taskNamespace + "Triggers")!.Element(taskNamespace + "LogonTrigger")!;
     logonTrigger.SetElementValue(taskNamespace + "Enabled", "false");
-    var disabledTrigger = AgentAutoStartTask.ReadLogonTask(taskDocument.ToString(), 23201, "127.0.0.1");
-    Equal(AgentAutoStartTask.LogonTaskProblem.LogonTriggerDisabled, disabledTrigger.Problem, "disabled logon trigger reports its own reason");
+    var disabledTrigger = AgentTaskInspection.ReadLogonTask(taskDocument.ToString(), 23201, "127.0.0.1");
+    Equal(AgentTaskInspection.LogonTaskProblem.LogonTriggerDisabled, disabledTrigger.Problem, "disabled logon trigger reports its own reason");
     Equal(logon.Command, disabledTrigger.Command, "payload identity still remains available for the independent deployment check");
     logonTrigger.Remove();
-    Equal(AgentAutoStartTask.LogonTaskProblem.LogonTriggerMissing,
-        AgentAutoStartTask.ReadLogonTask(taskDocument.ToString(), 23201, "127.0.0.1").Problem, "missing logon trigger reports its own reason");
+    Equal(AgentTaskInspection.LogonTaskProblem.LogonTriggerMissing,
+        AgentTaskInspection.ReadLogonTask(taskDocument.ToString(), 23201, "127.0.0.1").Problem, "missing logon trigger reports its own reason");
     taskDocument.Root.Element(taskNamespace + "Settings")!.SetElementValue(taskNamespace + "Enabled", "false");
-    Equal(AgentAutoStartTask.LogonTaskProblem.TaskDisabled,
-        AgentAutoStartTask.ReadLogonTask(taskDocument.ToString(), 23201, "127.0.0.1").Problem, "disabled scheduled task reports its own reason");
-    var malformed = AgentAutoStartTask.ReadLogonTask("<Task>", 23201, "127.0.0.1");
-    Assert(malformed.Problem == AgentAutoStartTask.LogonTaskProblem.InvalidXml && malformed.Error is System.Xml.XmlException,
+    Equal(AgentTaskInspection.LogonTaskProblem.TaskDisabled,
+        AgentTaskInspection.ReadLogonTask(taskDocument.ToString(), 23201, "127.0.0.1").Problem, "disabled scheduled task reports its own reason");
+    var malformed = AgentTaskInspection.ReadLogonTask("<Task>", 23201, "127.0.0.1");
+    Assert(malformed.Problem == AgentTaskInspection.LogonTaskProblem.InvalidXml && malformed.Error is System.Xml.XmlException,
         "damaged task XML retains the original parser exception for diagnostics");
 
     // 同名异主保护：两份配置共用 Gamer + default 通道时拒绝覆盖，升级前无标记任务允许原位更新。
@@ -930,19 +930,19 @@ static Task TestAutoStartTaskParsingAndScoping()
     Assert(!AgentAutoStartTask.IsOwnedByConfig(unsuffixedLegacy, ownerA), "untagged unsuffixed legacy task must not be silently deleted");
 
     // XML 查询三态分类：确认不存在才允许新建；超时/拒绝访问/空输出一律判 Error 阻止盲目覆盖。
-    Equal(AgentAutoStartTask.TaskXmlQueryStatus.Found,
+    Equal(AgentTaskInspection.TaskXmlQueryStatus.Found,
         AgentAutoStartTask.ClassifyTaskXmlQuery(true, 0, defaultOwnedByA), "non-empty exit-0 query is Found");
-    Equal(AgentAutoStartTask.TaskXmlQueryStatus.Error,
+    Equal(AgentTaskInspection.TaskXmlQueryStatus.Error,
         AgentAutoStartTask.ClassifyTaskXmlQuery(true, 0, "   "), "empty exit-0 query must fail closed as Error");
-    Equal(AgentAutoStartTask.TaskXmlQueryStatus.NotFound,
+    Equal(AgentTaskInspection.TaskXmlQueryStatus.NotFound,
         AgentAutoStartTask.ClassifyTaskXmlQuery(false, 1, "ERROR: The system cannot find the file specified."), "EN file-not-found is NotFound");
-    Equal(AgentAutoStartTask.TaskXmlQueryStatus.NotFound,
+    Equal(AgentTaskInspection.TaskXmlQueryStatus.NotFound,
         AgentAutoStartTask.ClassifyTaskXmlQuery(false, 1, "错误: 系统找不到指定的文件。"), "ZH-CN file-not-found is NotFound");
-    Equal(AgentAutoStartTask.TaskXmlQueryStatus.Error,
+    Equal(AgentTaskInspection.TaskXmlQueryStatus.Error,
         AgentAutoStartTask.ClassifyTaskXmlQuery(false, -1, "schtasks 超时（>15000ms）"), "timeout must fail closed as Error");
-    Equal(AgentAutoStartTask.TaskXmlQueryStatus.Error,
+    Equal(AgentTaskInspection.TaskXmlQueryStatus.Error,
         AgentAutoStartTask.ClassifyTaskXmlQuery(false, 1, "ERROR: Access is denied."), "access denied must fail closed as Error");
-    Equal(AgentAutoStartTask.TaskXmlQueryStatus.Error,
+    Equal(AgentTaskInspection.TaskXmlQueryStatus.Error,
         AgentAutoStartTask.ClassifyTaskXmlQuery(false, 1, ""), "empty error text must fail closed as Error");
 
     // 按需拉起计划任务缺失判定：兼容中/繁/英与 HRESULT，拒绝访问等权限错误不得误判为缺失。

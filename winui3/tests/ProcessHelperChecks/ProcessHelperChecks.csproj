@@ -11,6 +11,7 @@
   <ItemGroup>
     <Compile Include="Program.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentAutoStartTask.cs" Link="Production\Services\AgentAutoStartTask.cs" />
+    <Compile Include="..\..\src\Yomori.App\Services\AgentTaskInspection.cs" Link="Production\Services\AgentTaskInspection.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\AgentKeyStore.cs" Link="Production\Services\AgentKeyStore.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ProcessHelper.cs" Link="Production\Services\ProcessHelper.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\MonitoredProcess.cs" Link="Production\Services\MonitoredProcess.cs" />

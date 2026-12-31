@@ -1217,6 +1217,13 @@ try:
             # A fresh Rust agent does not send a synthetic idle frame.
             until(lambda: call("snapshot")["Snapshot"]["AgentOnline"], bool)
             assert snap()["Agents"][0]["Readiness"] == "ready"
+            probe = dict(Channel="test", Version=snap()["Profile"]["Version"], Enabled=True)
+            call("inspect-agent", **dict(probe, Version="stale"), error="stale")
+            call("inspect-agent", **dict(probe, Enabled=False), error="denied")
+            probe_result = call("inspect-agent", **probe)["Inspection"]
+            assert probe_result["Channel"] == "test" and probe_result["Readiness"] == "ready"
+            assert probe_result["Logon"] and probe_result["Payload"] and snap()["Revision"] == revision
+            assert not (imported / "scripts" / "starts.txt").exists()
             target_manifest = imported / "agent-target.json"
             with target_manifest.open("rb") as source:
                 assert json.load(source)["Session"] == 42
