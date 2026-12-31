@@ -58,6 +58,7 @@ internal sealed partial class HostState : IDisposable
     private readonly WorkspaceDesktop _desktop;
     private readonly DesktopTarget? _target;
     private DesktopInstance? _window;
+    private DesktopPrompt? _desktopPrompt;
     private DesktopView? Desktop => (_window?.Target ?? _target) is { } t
         ? new(t.Host, t.Port, t.User, t.Width, t.Height, _window?.Pid, _window?.Created) : null;
     private readonly Dictionary<string, AgentInfo> _online = new();
@@ -244,6 +245,20 @@ internal sealed partial class HostState : IDisposable
                     }
                     catch (InvalidOperationException ex)
                     { return Failure(id, "invalid", "calendar-rule", ex.Message, "请检查日期或每周规则。"); }
+                case "desktop-prompt":
+                    if (_target == null || _window != null || c.Operation != Guid.Empty || peer <= 0 || _config.WizardPending)
+                        return Failure(id, "denied", "desktop", "目标尚未授权或已有窗口。", "请核对引导、权限和目标。");
+                    if (_active.HasValue || _inputOperation.HasValue || _blocked || _maintenance) return Busy(id);
+                    if (c.Revision != _calendar.Revision || !_desktop.IsCurrent(_target))
+                        return Failure(id, "stale", "desktop", "日历或远程目标已改变。", "请刷新日历，修改远程目标后需重启后台。");
+                    if (_desktopPrompt is { } waiting && waiting.Current(Environment.TickCount64) && waiting.Peer != peer)
+                        return Failure(id, "busy", "desktop", "另一界面正在确认目标。", "请在原窗口取消或等待一分钟。");
+                    _desktopPrompt = new(Guid.NewGuid(), peer, c.Revision, Environment.TickCount64);
+                    return new(id, Position, ObjectId: _desktopPrompt.Operation.ToString("N"));
+                case "dismiss-desktop":
+                    if (_desktopPrompt is { } pending && pending.Operation == c.Instance && pending.Peer == peer)
+                        _desktopPrompt = null;
+                    return new(id, Position);
                 case "revoke-mcp":
                     // The pipe epoch scopes this one-way reduction. Never wait for HTTP workers under _gate.
                     if (c.Enabled != false || c.Target is not ("write" or "all"))
@@ -434,7 +449,7 @@ internal sealed partial class HostState : IDisposable
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
                 case "undo": case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
                 case "save-task": case "save-slot": case "automatic": case "settings": case "read-notice": case "start":
-                    return Write(id, c, false);
+                    return Write(id, c, false, peer);
                 default: return Failure(id, "unsupported", "request", "不支持此操作。", "请检查后端能力。");
             }
         }
@@ -471,7 +486,7 @@ internal sealed partial class HostState : IDisposable
         return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);
     }
     private Reply Busy(Guid id) => Failure(id, "busy", "admission", "当前有任务或处于维护状态。", "请先核对当前批次及维护状态。");
-    private Reply Write(Guid id, Command c, bool automatic)
+    private Reply Write(Guid id, Command c, bool automatic, int peer = 0)
     {
         if (c.Operation == Guid.Empty) return Failure(id, "missing-operation", "admission", "缺少操作 ID。", "请为本次意图生成唯一 ID。");
         var intent = c.Method == "arguments" ? c with { Name = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
@@ -494,6 +509,12 @@ internal sealed partial class HostState : IDisposable
             return Failure(id, "denied", "desktop", "目标未授权或已有窗口。", "请核对目标和客户端状态。");
         if (c.Method == "start" && !_allowLocal && _agent == null)
             return Failure(id, "denied", "preflight", "此实例禁止启动程序。", "请核对工作区和脚本后显式授权本机执行。");
+        if (c.Method == "open-desktop")
+        {
+            if (_desktopPrompt is not { } prompt || !prompt.Matches(c.Operation, peer, c.Revision, Environment.TickCount64))
+                return Failure(id, "stale", "desktop", "远程桌面确认已失效。", "请在原界面重新核对目标。");
+            _desktopPrompt = null;
+        }
         if (c.Method is "surface-prepare" or "surface-connect" && (!_allowGraphics || c.Enabled != true))
             return Failure(id, "denied", "graphics", "独立图形宿主未获授权。", "请核对工作区和图形授权。");
         if (c.Method is "configure-channel" or "channel-target" or "remove-channel" && _surfaces.Values.Any(s => s.Target.Channel == c.Channel)) return Busy(id);
@@ -580,6 +601,7 @@ internal sealed partial class HostState : IDisposable
                     _inbox.Center.Flush();
                     break;
                 case "start":
+                    _desktopPrompt = null;
                     _manualGrant = null;
                     var batch = Guid.NewGuid().ToString("N");
                     _owner.Start(batch, c.Target ?? "", revision, automatic, plans =>
@@ -664,6 +686,8 @@ internal sealed partial class HostState : IDisposable
                 Changed("tray", null);
             }
             TickSurfaces();
+            if (_desktopPrompt is { } pendingDesktop && (!pendingDesktop.Current(Environment.TickCount64) || _maintenance || _blocked))
+                _desktopPrompt = null;
             ExpireManualGrant();
             if (_window is { } window && !_desktop.IsAlive(window)) RetireDesktop(window);
             var observed = _activity.Sequence;

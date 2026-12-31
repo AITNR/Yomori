@@ -464,11 +464,30 @@ internal sealed partial class WorkspaceWindow : Window
     {
         var target = View.Desktop ?? throw new InvalidOperationException("请在启动后端时授权系统远程桌面。");
         if (target.Pid != null) throw new InvalidOperationException("已有系统客户端，请在系统窗口操作。");
+        var epoch = View.Position.Epoch;
+        var revision = View.Revision;
+        var prompt = await _client.SendAsync(new("desktop-prompt", Revision: revision), epoch, _closed.Token);
+        if (prompt.Error is { } error) throw new InvalidOperationException(error.Message + " " + error.Action);
+        if (!Guid.TryParseExact(prompt.ObjectId, "N", out var operation) || operation == Guid.Empty)
+            throw new InvalidOperationException("未收到远程桌面确认编号，请重新接入。");
         var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "打开系统远程桌面？",
-            Content = $"{target.Host}:{target.Port}  ·  {target.User}  ·  {target.Width} × {target.Height}\n请在系统客户端核对身份。此操作可能切换现有会话。",
+            Content = $"{target.Host}:{target.Port}  ·  {target.User}  ·  {target.Width} × {target.Height}\n请在 60 秒内确认，并在系统客户端核对身份。此操作可能切换现有会话。",
             PrimaryButtonText = "打开", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
-            await SendAsync(new("open-desktop", Guid.NewGuid(), View.Revision, Enabled: true));
+        var expiry = new DispatcherTimer { Interval = TimeSpan.FromSeconds(60) };
+        bool expired = false;
+        expiry.Tick += (_, _) => { expired = true; expiry.Stop(); dialog.Hide(); };
+        ContentDialogResult decision;
+        expiry.Start();
+        try { decision = await dialog.ShowAsync(); }
+        finally { expiry.Stop(); }
+        if (expired || decision != ContentDialogResult.Primary)
+        {
+            await _client.SendAsync(new("dismiss-desktop", Instance: operation), epoch, _closed.Token);
+            if (expired) _message.Text = "确认已超时，未打开远程桌面。请重新核对目标。";
+            return;
+        }
+        if (View.Position.Epoch != epoch) throw new InvalidOperationException("后台已重启，请重新核对目标。");
+        await SendAsync(new("open-desktop", operation, revision, Enabled: true));
     }
     private Task PreviewAsync()
     {

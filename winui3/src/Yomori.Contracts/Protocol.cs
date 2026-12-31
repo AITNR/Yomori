@@ -2,9 +2,9 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 33, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 34, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
-    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp", "today-edit", "manual-grant", "queue-preflight", "stop-script", "relative-motion", "agent-shots", "update-download"];
+    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp", "today-edit", "manual-grant", "queue-preflight", "stop-script", "relative-motion", "agent-shots", "update-download", "desktop-prompt"];
 }
 
 public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required, string? Build = null);

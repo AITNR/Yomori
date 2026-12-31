@@ -8,6 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Yomori.Core/Yomori.Core.csproj" />
+    <Compile Include="../../src/Yomori.Host/DesktopPrompt.cs" Link="Production/DesktopPrompt.cs" />
     <Compile Include="../../src/Yomori.Host/ManualGrant.cs" Link="Production/ManualGrant.cs" />
     <Compile Include="../HostSplitClient/ProbeWire.cs" Link="ProbeWire.cs" />
     <Compile Include="../../src/Yomori.Infrastructure.Windows/HeldGesture.cs" Link="Production/HeldGesture.cs" />

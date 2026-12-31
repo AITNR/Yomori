@@ -26,9 +26,15 @@ public sealed class WorkspaceDesktop(Workspace workspace)
             throw new InvalidDataException("系统远程桌面目标无效。");
         return target with { Host = RdpTargets.ForMstscClient(target.Host) };
     }
+    public bool IsCurrent(DesktopTarget approved)
+    {
+        try { return approved == ReadTarget(); }
+        catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        { return false; }
+    }
     public DesktopInstance Open(Guid operation, DesktopTarget approved)
     {
-        if (approved != ReadTarget()) throw new InvalidOperationException("目标已改变，请退出后端后重读配置。");
+        if (!IsCurrent(approved)) throw new InvalidOperationException("目标已改变，请退出后端后重读配置。");
         string profile = Profile(operation);
         var content = MstscProfile.BuildSessionContent(approved.Host, approved.Port, approved.Width, approved.Height,
             approved.User, hasSavedCredential: false);

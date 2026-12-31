@@ -461,8 +461,17 @@ try:
     original = call("snapshot")["Snapshot"]
     assert original["Desktop"]["Host"] == "127.0.0.2" and original["Desktop"]["Pid"] is None
     write("open-desktop", 5, Enabled=False, error="denied")
+    call("desktop-prompt", Revision=4, error="stale")
+    ticket = call("desktop-prompt", Revision=5)["ObjectId"]
+    # Each Control invocation has its own authenticated PID. Change the target as an
+    # independent guard against actually opening mstsc even if peer checks regress.
     target_file.write_text(json.dumps(dict(target, Port=3390)))
-    write("open-desktop", 5, Enabled=True, error="rejected")
+    write("open-desktop", 5, Enabled=True, error="stale")
+    write("open-desktop", 5, op=ticket, Enabled=True, error="stale")
+    assert not (root / "operations" / (ticket + ".json")).exists()
+    call("desktop-prompt", Revision=5, error="stale")
+    target_file.write_text("{}")
+    call("desktop-prompt", Revision=5, error="stale")
     assert not list(root.glob("*.rdp"))
     print("PASS mstsc opt-in, loopback normalization and target change before launch", flush=True)
     write("undo", 5, Target="old", error="rejected")
