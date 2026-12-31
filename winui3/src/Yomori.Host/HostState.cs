@@ -9,7 +9,7 @@ internal sealed record Entry(Command Intent, string State, RunInfo? Run = null, 
 
 // Exactly one serialization point for edits, admission, timer ticks and settlement. Pipe I/O,
 // process waits and client timeouts never run under the gate.
-internal sealed class HostState
+internal sealed partial class HostState : IDisposable
 {
     private const int MaxChanges = 128;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -48,7 +48,7 @@ internal sealed class HostState
         if (!_gate.Wait(0)) return false;
         try
         {
-            if (_owner.ActiveBatch != null || _active.HasValue || ShuttingDown) return false;
+            if (_owner.ActiveBatch != null || _active.HasValue || ShuttingDown || _surfaces.Count > 0) return false;
             _maintenance = ShuttingDown = true;
             return true;
         }
@@ -67,13 +67,14 @@ internal sealed class HostState
         .Select(e => Unresolved(e) ? Interrupted(e.Run!) : e.Run!)
         .OrderByDescending(r => r.Started);
 
-    internal HostState(Workspace workspace, bool allowLocal, TimeProvider clock, WorkspaceAgents? agent, bool allowDesktop)
+    internal HostState(Workspace workspace, bool allowLocal, TimeProvider clock, WorkspaceAgents? agent, bool allowDesktop, bool allowGraphics)
     {
         _workspace = workspace;
         _desktop = new WorkspaceDesktop(workspace);
         _target = allowDesktop ? _desktop.ReadTarget() : null;
         _clock = clock;
         _allowLocal = allowLocal;
+        _allowGraphics = allowGraphics;
         _agent = agent;
         if (allowLocal || agent != null) workspace.AuthorizeInstalledPrograms();
         _config = new(workspace, agent);
@@ -137,7 +138,7 @@ internal sealed class HostState
         var run = uncertain && entry.Run is { } previous ? Interrupted(previous) : entry.Run;
         return new(id, Position, error, Run: run, ObjectId: entry.ObjectId, Revision: entry.Revision);
     }
-    internal async Task<Reply> DispatchAsync(Request request, CancellationToken wait)
+    internal async Task<Reply> DispatchAsync(Request request, int peer, CancellationToken wait)
     {
         await _gate.WaitAsync(wait);
         try
@@ -249,6 +250,9 @@ internal sealed class HostState
                         return Failure(id, "stale", "stop", "该批次或通道未运行。", "请刷新后核对批次。");
                     Changed("stop-requested", c.Target);
                     return new(id, Position, ObjectId: c.Target);
+                case "surface-mount": case "surface-renew": case "surface-unmount": case "surface-close":
+                    return SurfaceControl(id, c, peer);
+                case "surface-prepare": case "surface-connect":
                 case "profile": case "remove-channel": case "open-desktop":
                 case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
@@ -283,7 +287,8 @@ internal sealed class HostState
             TrayInstalled, _calendar.LastEdit(doc.Revision), first?.Channel, first?.Online == true, Desktop,
             agents, now.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
             new(_config.Version, _config.Theme, _config.Local, _config.ChannelNotices, _config.Migrated,
-                _config.Channels().Select(c => new ProfileChannel(c.Id, c.Name, c.Enabled, c.Credential)).ToArray()));
+                _config.Channels().Select(c => new ProfileChannel(c.Id, c.Name, c.Enabled, c.Credential, c.Host, c.Account, c.Width, c.Height)).ToArray()),
+            _surfaces.Values.Select(s => s.View).ToArray(), _allowGraphics);
         return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);
     }
     private Reply Busy(Guid id) => Failure(id, "busy", "admission", "当前有任务或处于维护状态。", "请先核对当前批次及维护状态。");
@@ -297,7 +302,10 @@ internal sealed class HostState
             return Failure(id, "denied", "desktop", "目标未授权或已有窗口。", "请核对目标和客户端状态。");
         if (c.Method == "start" && !_allowLocal && _agent == null)
             return Failure(id, "denied", "preflight", "此实例禁止启动程序。", "请核对工作区和脚本后显式授权本机执行。");
-        if (c.Method is "profile" or "remove-channel" && c.Version != _config.Version)
+        if (c.Method is "surface-prepare" or "surface-connect" && (!_allowGraphics || c.Enabled != true))
+            return Failure(id, "denied", "graphics", "独立图形宿主未获授权。", "请核对工作区和图形授权。");
+        if (c.Method == "remove-channel" && _surfaces.Values.Any(s => s.Target.Channel == c.Channel)) return Busy(id);
+        if (c.Method is "profile" or "remove-channel" or "surface-prepare" or "surface-connect" && c.Version != _config.Version)
             return Failure(id, "revision", "profile", "工作区设置已经改变。", "请刷新后再操作。");
         long revision = c.Method == "settings" ? _settings.Revision : _calendar.Revision;
         if (c.Method != "read-notice" && c.Revision != revision)
@@ -313,6 +321,9 @@ internal sealed class HostState
             string? key = c.Target;
             switch (c.Method)
             {
+                case "surface-prepare": case "surface-connect":
+                    key = StartSurface(c);
+                    break;
                 case "open-desktop":
                     _window = _desktop.Open(c.Operation, _target!);
                     entry = entry with { Desktop = _window, State = "desktop-open", ObjectId = c.Operation.ToString("N") };
@@ -417,6 +428,7 @@ internal sealed class HostState
         await _gate.WaitAsync(ct);
         try
         {
+            TickSurfaces();
             if (_window is { } window && !_desktop.IsAlive(window)) RetireDesktop(window);
             var observed = _activity.Sequence;
             if (_observed != observed) { _observed = observed; Changed("activity", _owner.ActiveBatch); }

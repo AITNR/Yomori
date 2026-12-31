@@ -3,6 +3,7 @@
     <TargetFramework>net8.0-windows</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Yomori.Core/Yomori.Core.csproj" />
@@ -60,6 +61,12 @@
     <Compile Include="../Yomori.App/Models/TaskScopePlanner.cs" Link="Production/Models/TaskScopePlanner.cs" />
     <Compile Include="../Yomori.App/Models/ChannelScope.cs" Link="Production/Models/ChannelScope.cs" />
     <Compile Include="../Yomori.App/Models/CalendarEntryRules.cs" Link="Production/Models/CalendarEntryRules.cs" />
+    <PackageReference Include="System.Drawing.Common" Version="8.0.0" />
+    <Compile Include="../Yomori.App/Services/IMstscaxSurface.cs" Link="Production/Services/IMstscaxSurface.cs" />
+    <Compile Include="../Yomori.App/Services/MstscaxInterop.cs" Link="Production/Services/MstscaxInterop.cs" />
+    <Compile Include="../Yomori.App/Services/MstscaxSurface.cs" Link="Production/Services/MstscaxSurface.cs" />
+    <Compile Include="../Yomori.App/Services/MstscaxFrameProbe.cs" Link="Production/Services/MstscaxFrameProbe.cs" />
+    <Compile Include="../Yomori.App/Services/NativeMethods.cs" Link="Production/Services/NativeMethods.cs" />
     <Compile Include="../Yomori.App/Services/CalendarStore.cs" Link="Production/Services/CalendarStore.cs" />
     <Compile Include="../Yomori.App/Services/CalendarCoordinator.cs" Link="Production/Services/CalendarCoordinator.cs" />
     <Compile Include="../Yomori.App/Application/Scheduling/CalendarSchedule.cs" Link="Production/Application/Scheduling/CalendarSchedule.cs" />

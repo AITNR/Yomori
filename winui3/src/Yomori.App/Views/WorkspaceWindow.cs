@@ -65,6 +65,8 @@ internal sealed partial class WorkspaceWindow : Window
         _launch.Children.Add(Text(13, "仅授权后端启动时 scripts 中已有的程序。请先确认整个目录可信，添加或更新程序后需重新启动后端并授权。"));
         _launch.Children.Add(_agent);
         _launch.Children.Add(Text(13, "单通道需配置 agent-target.json 和 agent.key，多通道使用 agent-targets.json 和各自的 agent-通道名.key。启用后可以向指定的本机 Windows 会话派发程序，不会部署代理或建立桌面连接。"));
+        _launch.Children.Add(_graphics);
+        _launch.Children.Add(Text(13, "允许手动启动独立的 ActiveX 图形进程。连接前核对目标，工作区没有凭据时由 Windows 询问。关闭界面只解除显示。"));
         _launch.Children.Add(_desktop);
         _launch.Children.Add(Text(13, "读取工作区 desktop-target.json。连接前显示目标，登录由系统客户端确认，关闭界面或退出后端均保留系统窗口。"));
         _launch.Children.Add(ButtonFor("启动独立后端", LaunchAsync));
@@ -89,6 +91,7 @@ internal sealed partial class WorkspaceWindow : Window
         _online.Children.Add(Text(13, "开启后，批次结束会写入此工作区的通知历史。"));
         body.Children.Add(ButtonFor("核实中断记录", ResolveAsync));
         _online.Children.Add(Text(20, "近期运行"));
+        AddGraphicsControls();
         _online.Children.Add(_desktopState);
         _online.Children.Add(Row(ButtonFor("打开系统远程桌面", OpenDesktopAsync), ButtonFor("只读预览", PreviewAsync)));
         _online.Children.Add(_totals);
@@ -115,7 +118,7 @@ internal sealed partial class WorkspaceWindow : Window
             e.Cancel = true;
             if (!_busy) await GuardAsync(CloseAsync);
         };
-        Closed += (_, _) => { _timer.Stop(); _closed.Cancel(); _preview?.Close(); };
+        Closed += (_, _) => { _timer.Stop(); _closed.Cancel(); _preview?.Close(); ReleaseDisplays(); };
         _timer.Start();
         _ = GuardAsync(RefreshAsync);
     }
@@ -214,6 +217,7 @@ internal sealed partial class WorkspaceWindow : Window
             var selectedSlot = _slots.SelectedIndex >= 0 ? _view?.Today.ElementAtOrDefault(_slots.SelectedIndex)?.Id : null;
             _view = view;
             if (view.Profile != null) RenderProfile(view.Profile);
+            RenderGraphics(view);
             RenderRule(rule);
             RenderRunning(view.Active);
             if (_preview != null && !_preview.Matches(view.Desktop)) _preview.Close();
@@ -306,6 +310,7 @@ internal sealed partial class WorkspaceWindow : Window
         start.ArgumentList.Add("--tray");
         if (_allow.IsOn) start.ArgumentList.Add("--allow-local");
         if (_agent.IsOn) start.ArgumentList.Add("--allow-agent");
+        if (_graphics.IsOn) start.ArgumentList.Add("--allow-graphics");
         if (_desktop.IsOn) start.ArgumentList.Add("--allow-desktop");
         using var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动后端。");
         await RefreshAsync();
@@ -429,6 +434,8 @@ internal sealed partial class WorkspaceWindow : Window
     {
         if (!await ConfirmAsync()) return;
         var epoch = View.Position.Epoch;
+        if (View.Surfaces is { Length: > 0 } && !await ConfirmGraphicsAsync("退出并断开工作区的图形连接？",
+            "这会关闭所有工作区 ActiveX 图形进程。选择仅退出界面可以保留连接。")) return;
         await SendAsync(new("prepare-shutdown"));
         var reply = await _client.SendAsync(new("shutdown"), epoch, _closed.Token);
         if (reply.Error != null) throw new InvalidOperationException(reply.Error.Message);

@@ -4,10 +4,11 @@ using Yomori.Contracts;
 using Yomori.Host;
 using Yomori.Transport;
 
-if (args.Length is < 2 or > 6 || args[0] != "--workspace" || !Guid.TryParse(args[1], out var workspaceId) ||
-    workspaceId == Guid.Empty || args.Skip(2).Any(a => a is not ("--allow-local" or "--tray" or "--allow-agent" or "--allow-desktop")) || args.Skip(2).Distinct().Count() != args.Length - 2)
+if (args is ["--graphics-worker", var nonce, var parent]) return GraphicsWorker.Run(nonce, parent);
+if (args.Length is < 2 or > 7 || args[0] != "--workspace" || !Guid.TryParse(args[1], out var workspaceId) ||
+    workspaceId == Guid.Empty || args.Skip(2).Any(a => a is not ("--allow-local" or "--tray" or "--allow-agent" or "--allow-desktop" or "--allow-graphics")) || args.Skip(2).Distinct().Count() != args.Length - 2)
 {
-    Console.Error.WriteLine("Yomori.Host --workspace <GUID> [--allow-local] [--tray] [--allow-agent] [--allow-desktop]");
+    Console.Error.WriteLine("Yomori.Host --workspace <GUID> [--allow-local] [--tray] [--allow-agent] [--allow-desktop] [--allow-graphics]");
     return 2;
 }
 try
@@ -15,7 +16,7 @@ try
     using var installation = new FileStream(Environment.ProcessPath!, FileMode.Open, FileAccess.Read, FileShare.Read);
     using var workspace = new Workspace(workspaceId);
     using var agent = args.Contains("--allow-agent") ? new WorkspaceAgents(workspace) : null;
-    var state = new HostState(workspace, args.Contains("--allow-local"), TimeProvider.System, agent, args.Contains("--allow-desktop"));
+    using var state = new HostState(workspace, args.Contains("--allow-local"), TimeProvider.System, agent, args.Contains("--allow-desktop"), args.Contains("--allow-graphics"));
     var name = LocalPipe.Name(workspaceId, AppContext.BaseDirectory);
     using var closing = new CancellationTokenSource();
     using var tray = args.Contains("--tray") ? new WorkspaceTray(workspaceId, () =>
@@ -50,7 +51,7 @@ try
                 using var wait = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
                 wait.CancelAfter(TimeSpan.FromSeconds(10));
                 var token = wait.Token;
-                LocalPipe.Verify(pipe, Path.Combine(AppContext.BaseDirectory, "..", "client", "Yomori.Control.exe"),
+                var peer = LocalPipe.Verify(pipe, Path.Combine(AppContext.BaseDirectory, "..", "client", "Yomori.Control.exe"),
                     Path.Combine(AppContext.BaseDirectory, "..", "Yomori.exe"));
                 var hello = await LocalPipe.ReadAsync<Hello>(pipe, token);
                 var error = hello.Workspace != workspaceId || hello.Major != Protocol.Major || hello.Minor < 0 ? "version" :
@@ -60,7 +61,7 @@ try
                 if (error != null) continue;
                 var request = await LocalPipe.ReadAsync<Request>(pipe, token);
                 Reply reply;
-                try { reply = await state.DispatchAsync(request, token); }
+                try { reply = await state.DispatchAsync(request, peer, token); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
                 {
                     reply = new(request.Id, new(state.Epoch, 0), new Fault("storage", "data", "数据读写失败。", "检查磁盘、目录权限和操作记录。", true));

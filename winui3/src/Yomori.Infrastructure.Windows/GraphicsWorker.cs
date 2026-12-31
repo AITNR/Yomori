@@ -1,0 +1,201 @@
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text;
+using Yomori.Models;
+using Yomori.Services;
+using Yomori.Transport;
+
+namespace Yomori.Backend.Windows;
+
+// This process has no workspace write lock and no timer or task owner. The one verified parent
+// supplies an immutable target. Only an explicit second message may access credentials or connect.
+public static class GraphicsWorker
+{
+    public static int Run(string nonce, string parent)
+    {
+        if (!Guid.TryParseExact(nonce, "N", out var token) || token == Guid.Empty || !int.TryParse(parent, out var pid) || pid <= 0) return 2;
+        int exit = 5;
+        var thread = new Thread(() =>
+        {
+            try { exit = Serve(nonce, pid); }
+            catch (Exception ex) { Console.Error.WriteLine($"图形宿主退出 {ex.GetType().Name} 0x{ex.HResult:X8}"); }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        return exit;
+    }
+    private static int Serve(string nonce, int pid)
+    {
+        using var pipe = new NamedPipeClientStream(".", "yomori-surface-" + nonce, PipeDirection.InOut,
+            PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var owner = Process.GetProcessById(pid);
+        pipe.Connect(5000);
+        if (LocalPipe.Verify(pipe, Environment.ProcessPath!) != pid || owner.HasExited) return 4;
+        var hello = LocalPipe.ReadAsync<GraphicsHello>(pipe, timeout.Token).GetAwaiter().GetResult();
+        var target = hello.Target;
+        if (hello.Instance == Guid.Empty || target.Workspace == Guid.Empty || target.Mode is not (ClientModes.Mstscax or ClientModes.MstscaxCapture)) return 2;
+        var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Yomori", "HostWorkspaces", target.Workspace.ToString("N"));
+        Workspace.CheckPath(root);
+        var logs = Path.Combine(root, "logs");
+        Workspace.CheckPath(logs);
+        FailureLog.Configure(logs, logs);
+        owner.EnableRaisingEvents = true;
+        owner.Exited += (_, _) => Environment.Exit(4);
+        if (owner.HasExited) return 4;
+        using var desktop = new AxDesktop(target);
+        GraphicsStatus? last = null;
+        void Report(GraphicsStatus state)
+        {
+            if (state == last) return;
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            LocalPipe.WriteAsync(pipe, state, deadline.Token).GetAwaiter().GetResult();
+            last = state;
+        }
+        Report(new("ready"));
+        var next = LocalPipe.ReadAsync<GraphicsControl>(pipe, CancellationToken.None);
+        long started = Environment.TickCount64;
+        try
+        {
+            while (!owner.HasExited)
+            {
+                if (next.IsCompleted)
+                {
+                    var command = next.GetAwaiter().GetResult();
+                    next = LocalPipe.ReadAsync<GraphicsControl>(pipe, CancellationToken.None);
+                    if (command.Kind == "connect")
+                    {
+                        Report(new("authorizing"));
+                        desktop.Connect(root);
+                    }
+                    else desktop.Apply(command);
+                }
+                if (!desktop.Created && Environment.TickCount64 - started >= 60000) return 0;
+                if (desktop.Pump() is { } status) Report(status);
+                Thread.Sleep(desktop.Created ? 16 : 50);
+            }
+        }
+        catch (EndOfStreamException) { return 0; }
+        catch (Exception ex)
+        {
+            FailureLog.Write("workspace.graphics-worker", ex, hello.Instance.ToString("N"), localOnly: true);
+            if (pipe.IsConnected) Report(new("failed", Error: ex is InvalidOperationException ? ex.Message : "图形宿主发生异常，请检查工作区日志。"));
+            return 5;
+        }
+        return 0;
+    }
+
+    private sealed class AxDesktop(GraphicsTarget target) : IDisposable
+    {
+        private readonly MstscaxSurface _surface = new(target.Channel);
+        private readonly bool _capture = target.Mode == ClientModes.MstscaxCapture;
+        private IntPtr _window;
+        private Guid _lease;
+        private long _renewed, _lastPoll;
+        public bool Created { get; private set; }
+        public void Connect(string root)
+        {
+            if (Created) throw new InvalidOperationException("该进程已有连接。");
+            var path = Path.Combine(root, "config.json");
+            Workspace.CheckPath(path);
+            var source = LegacyQueueSource.Capture(path);
+            if (source.Digest != target.Version) throw new InvalidOperationException("配置已改变，请重新核对目标。");
+            string password = ResolvePassword(target);
+            if (!source.IsCurrent()) throw new InvalidOperationException("确认期间目标已改变，本次未连接。");
+            if (!_capture)
+            {
+                // The native child never changes parents, even across multiple UI lifetimes.
+                _window = NativeMethods.CreateWindowExW(0, "STATIC", "Yomori · " + target.Channel,
+                    0x02CF0000, unchecked((int)0x80000000), 0, Math.Min(target.Width + 16, 1350), Math.Min(target.Height + 40, 840),
+                    IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                if (_window == IntPtr.Zero) throw new InvalidOperationException("无法创建远程画面的独立父窗口。");
+            }
+            var presentation = _capture ? MstscaxPresentation.CaptureTopLevel : MstscaxPresentation.ChildWindow;
+            if (!_surface.CreateHost(target.Width, target.Height, _window, presentation, null) || (_capture && !_surface.IsCloaked))
+                throw new InvalidOperationException("远程桌面控件创建或隐藏失败，已停止连接。");
+            int slash = target.User.LastIndexOf('\\');
+            var options = new MstscaxConnectOptions
+            {
+                Server = target.Address, Port = target.Port, DesktopWidth = target.Width, DesktopHeight = target.Height,
+                Domain = slash > 0 ? target.User[..slash] : "", UserName = slash > 0 ? target.User[(slash + 1)..] : target.User,
+                Password = password, SmartSizing = true
+            };
+            if (!_surface.Configure(options, null)) throw new InvalidOperationException("无法配置远程桌面控件。");
+            options.Password = "";
+            if (!_capture) _surface.PrepareHiddenConnect();
+            if (!_surface.Connect(null)) throw new InvalidOperationException("远程桌面控件拒绝连接。");
+            Created = true;
+        }
+        public void Apply(GraphicsControl message)
+        {
+            if (message.Lease == Guid.Empty) return;
+            if (message.Kind != "unmount" && Environment.TickCount64 - message.Issued >= 6000) return;
+            if (message.Kind is "mount" or "renew" && _lease == Guid.Empty) _lease = message.Lease;
+            if (message.Lease != _lease) return;
+            if (message.Kind == "unmount") _lease = Guid.Empty;
+            else if (message.Kind is "renew" or "mount") _renewed = message.Issued;
+        }
+        public GraphicsStatus? Pump()
+        {
+            for (int i = 0; i < 128 && PeekMessageW(out var msg, IntPtr.Zero, 0, 0, 1); i++)
+            {
+                if (msg.Id == 0x12) throw new InvalidOperationException("图形线程已结束。");
+                TranslateMessage(ref msg);
+                DispatchMessageW(ref msg);
+            }
+            if (!Created) return null;
+            var now = Environment.TickCount64;
+            if (now - _renewed >= 6500) _lease = Guid.Empty;
+            if (!_capture)
+            {
+                if (!NativeMethods.IsWindow(_window)) throw new InvalidOperationException("原生画面窗口已关闭。");
+                bool visible = _lease != Guid.Empty;
+                if (visible != NativeMethods.IsWindowVisible(_window)) NativeMethods.ShowWindow(_window, visible ? 4 : 0);
+                if (visible && NativeMethods.GetClientRect(_window, out var area) && area.Right > 0 && area.Bottom > 0)
+                    _surface.SetWindowBounds(0, 0, area.Right, area.Bottom, true);
+            }
+            if (now - _lastPoll >= 1000) { _surface.Poll(); _lastPoll = now; }
+            var state = _surface.State.ToString().ToLowerInvariant();
+            return new(state, _capture ? _surface.CaptureHwnd.ToInt64() : null, _surface.IsLoginComplete,
+                state is "failed" or "disconnected" ? "远程连接已中断，请核对目标和登录状态。" : null);
+        }
+        public void Dispose()
+        {
+            _surface.Dispose();
+            if (_window != IntPtr.Zero && NativeMethods.IsWindow(_window)) NativeMethods.DestroyWindow(_window);
+        }
+    }
+    private static string ResolvePassword(GraphicsTarget target)
+    {
+        var key = RdpCredentialStore.WorkspaceKey(target.Workspace, target.Host, target.User);
+        var stored = RdpCredentialStore.ReadSecretWithStatus(key);
+        if (stored.Status == CredentialReadStatus.Found && !string.IsNullOrEmpty(stored.Secret)) return stored.Secret;
+        if (stored.Status == CredentialReadStatus.Failed) throw new InvalidOperationException("无法访问工作区凭据。");
+        var info = new Prompt { Size = Marshal.SizeOf<Prompt>(), Title = "Yomori 独立工作区",
+            Message = $"远程桌面 {target.Host} · {target.User}。仅用于此工作区。" };
+        var account = new StringBuilder(target.User, 514);
+        var password = new StringBuilder(257);
+        bool save = false;
+        uint code = CredUIPromptForCredentialsW(ref info, key, IntPtr.Zero, 0, account, account.Capacity,
+            password, password.Capacity, ref save, 0x40000 | 0x80 | 0x2 | 0x40 | 0x100000);
+        if (code != 0 || account.ToString() != target.User || password.Length == 0)
+            throw new InvalidOperationException("登录已取消或账户不符，未发起远程连接。");
+        var secret = password.ToString();
+        password.Clear();
+        if (save && !RdpCredentialStore.WriteSecret(key, target.User, secret)) throw new InvalidOperationException("工作区凭据保存失败。");
+        return secret;
+    }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct Prompt { public int Size; public IntPtr Parent; public string Message, Title; public IntPtr Banner; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Message { public IntPtr Window; public uint Id; public UIntPtr WParam; public IntPtr LParam; public uint Time; public int X, Y; public uint Private; }
+    [DllImport("user32.dll")] private static extern bool PeekMessageW(out Message msg, IntPtr hwnd, uint min, uint max, uint remove);
+    [DllImport("user32.dll")] private static extern bool TranslateMessage(ref Message msg);
+    [DllImport("user32.dll")] private static extern IntPtr DispatchMessageW(ref Message msg);
+    [DllImport("credui.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint CredUIPromptForCredentialsW(ref Prompt info, string target, IntPtr reserved, int error,
+        StringBuilder username, int userLength, StringBuilder password, int passwordLength, ref bool save, int flags);
+}

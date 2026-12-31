@@ -107,11 +107,14 @@ internal static class RdpCredentialStore
     public static bool Exists(string host, string? userName) => Read(host, userName) is not null;
 
     // Never materialize the credential blob when only its presence was requested.
+    internal static string WorkspaceKey(Guid workspace, string host, string user) =>
+        $"Yomori/HostWorkspaces/{workspace:N}/RDP/{Uri.EscapeDataString(host)}|{Uri.EscapeDataString(user)}";
+
     internal static CredentialReadStatus WorkspaceStatus(Guid workspace, string host, string user)
     {
         if (workspace == Guid.Empty || string.IsNullOrWhiteSpace(host) || string.IsNullOrWhiteSpace(user))
             return CredentialReadStatus.Missing;
-        var target = $"Yomori/HostWorkspaces/{workspace:N}/{BuildTarget(host, user)}";
+        var target = WorkspaceKey(workspace, host, user);
         if (!CredReadW(target, CredTypeGeneric, 0, out var handle))
             return IsNotFound ? CredentialReadStatus.Missing : CredentialReadStatus.Failed;
         if (handle == IntPtr.Zero) return CredentialReadStatus.Failed;

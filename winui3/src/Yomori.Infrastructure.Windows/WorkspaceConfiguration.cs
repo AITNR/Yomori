@@ -5,7 +5,7 @@ using Yomori.UseCases.Editing;
 
 namespace Yomori.Backend.Windows;
 
-public sealed record ConfiguredChannel(string Id, string Name, bool Enabled, string Credential);
+public sealed record ConfiguredChannel(string Id, string Name, bool Enabled, string Credential, string Host, string Account, int Width, int Height);
 public sealed record Removal(string Id, string Name, int References, int EnabledToday, string[] Targets);
 
 // The host serializes edits. A version is always bound to the complete file, including fields
@@ -76,7 +76,24 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         new ConfiguredChannel(c.Id, c.DisplayName, c.Enabled, RdpCredentialStore.WorkspaceStatus(_id, c.Host, c.User) switch
         {
             CredentialReadStatus.Found => "found", CredentialReadStatus.Missing => "missing", _ => "failed"
-        })).ToArray();
+        }, c.Host, c.User, c.DesktopWidth, c.DesktopHeight)).ToArray();
+    public GraphicsTarget Target(string? channel, string? mode)
+    {
+        CheckCurrent();
+        var item = _value.Rdp.Channels.SingleOrDefault(c => c.Id == channel && c.Enabled);
+        if (item == null || mode is not (ClientModes.Mstscax or ClientModes.MstscaxCapture) ||
+            string.IsNullOrWhiteSpace(item.User) || item.User.Length > 128 || item.User.Any(char.IsControl) ||
+            string.IsNullOrWhiteSpace(item.Id) || item.Id.Length > 64 || item.Id.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_')))
+            throw new InvalidOperationException("请核对已启用通道、账户和画面模式。");
+        var parts = item.Host.Split(':');
+        int port = 3389;
+        if (parts.Length > 2 || (parts.Length == 2 && (!int.TryParse(parts[1], out port) || port is < 1 or > 65535)) ||
+            Uri.CheckHostName(parts[0]) is not (UriHostNameType.IPv4 or UriHostNameType.Dns) ||
+            parts[0].Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('.' or '-')))
+            throw new InvalidOperationException("请核对目标地址和端口。");
+        return new(_id, item.Id, mode, item.Host, RdpTargets.ForMstscClient(parts[0]), port, item.User,
+            item.DesktopWidth, item.DesktopHeight, Version);
+    }
     public void CheckChannel(string id)
     {
         if (id.Length == 0)

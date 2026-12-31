@@ -296,6 +296,36 @@ try:
         projected.write_text(json.dumps(migrated_doc))
         boot(False)
         assert not call("snapshot")["Snapshot"]["Profile"]["Local"]
+        write("surface-prepare", rev, Name="mstscax", Channel="archived", Enabled=True, error="denied")
+        close()
+        command.append("--allow-graphics")
+        boot(False)
+        version = call("snapshot")["Snapshot"]["Profile"]["Version"]
+        def surfaces():
+            return call("snapshot")["Snapshot"]["Surfaces"]
+        for mode in ("mstscax", "mstscax_capture"):
+            instance = uuid.uuid4()
+            params = dict(Name=mode, Channel="archived", Version=version, Enabled=True)
+            assert write("surface-prepare", rev, op=instance.hex, **params)["ObjectId"] == instance.hex
+            view = until(surfaces, lambda values: values and values[0]["State"] == "ready", 18)[0]
+            assert view["Pid"] != process.pid and view["Capture"] is None and not view["LoggedIn"]
+            assert write("surface-prepare", rev, op=instance.hex, **params)["ObjectId"] == instance.hex
+            write("surface-prepare", rev, **params, error="rejected")
+            write("surface-connect", rev, **dict(params, Enabled=False), Instance=str(instance), error="denied")
+            write("surface-connect", rev, **params, Instance=str(uuid.uuid4()), error="rejected")
+            lease = dict(Channel="archived", Instance=str(instance), Lease=str(uuid.uuid4()))
+            assert call("surface-mount", **lease)["Surface"]["Mounted"]
+            call("surface-mount", **dict(lease, Lease=str(uuid.uuid4())), error="stale")
+            # A new CLI process cannot renew, unmount or replace its predecessor's lease.
+            call("surface-renew", **lease, error="stale")
+            call("surface-unmount", **lease, error="stale")
+            renewed = until(surfaces, lambda values: values and not values[0]["Mounted"], 12)[0]
+            assert renewed["Pid"] == view["Pid"] and renewed["State"] == "ready"
+            call("surface-mount", **dict(lease, Lease=str(uuid.uuid4())))
+            call("surface-close", Channel="archived", Instance=str(instance), Enabled=True)
+            until(surfaces, lambda values: not values)
+            call("surface-mount", **lease, error="stale")
+            print(f"PASS {mode} worker PID={view['Pid']} lifecycle, viewer expiry, stale identity, no login or capture", flush=True)
         removal = call("preview-removal", Channel="archived")["Removal"]
         assert removal["References"] >= 1 and "" in removal["Targets"]
         write("remove-channel", rev, Version=removal["Version"], Channel="archived", Target="", Enabled=False, error="rejected")

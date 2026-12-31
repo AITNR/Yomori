@@ -90,6 +90,11 @@
     <Compile Remove="Models/TaskScopePlanner.cs" />
     <Compile Remove="Models/ChannelScope.cs" />
     <Compile Remove="Models/CalendarEntryRules.cs" />
+    <Compile Remove="Services/IMstscaxSurface.cs" />
+    <Compile Remove="Services/MstscaxInterop.cs" />
+    <Compile Remove="Services/MstscaxSurface.cs" />
+    <Compile Remove="Services/MstscaxFrameProbe.cs" />
+    <Compile Remove="Services/NativeMethods.cs" />
     <Compile Remove="Services/CalendarStore.cs" />
     <Compile Remove="Services/CalendarCoordinator.cs" />
     <Compile Remove="Application/Scheduling/CalendarSchedule.cs" />

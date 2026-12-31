@@ -1,0 +1,151 @@
+using System.Diagnostics;
+using System.Threading.Channels;
+using Yomori.Contracts;
+using Yomori.Transport;
+
+namespace Yomori.Backend.Windows;
+
+public sealed record GraphicsTarget(Guid Workspace, string Channel, string Mode, string Host, string Address,
+    int Port, string User, int Width, int Height, string Version);
+internal sealed record GraphicsHello(Guid Instance, GraphicsTarget Target);
+internal sealed record GraphicsControl(string Kind, Guid Lease = default, long Issued = 0);
+internal sealed record GraphicsStatus(string State, long? Capture = null, bool LoggedIn = false, string? Error = null);
+
+// One process and one private pipe per connection. The ordered host is the only lease writer.
+// Neither a UI lease expiry nor a request timeout may initiate a second connection.
+public sealed class GraphicsSession : IDisposable
+{
+    private readonly Process _child;
+    private readonly CancellationTokenSource _closed = new();
+    private readonly Channel<GraphicsControl> _send = Channel.CreateBounded<GraphicsControl>(16);
+    private readonly Task _pump;
+    private volatile GraphicsStatus _status = new("starting");
+    private Guid _lease;
+    private long _renewed;
+    private bool _requested, _closing;
+    private readonly int _pid;
+    public GraphicsTarget Target { get; }
+    public Guid Instance { get; }
+    public bool Ended => _pump.IsCompleted && _child.HasExited;
+    public SurfaceView View
+    {
+        get
+        {
+            var status = _status;
+            return new(Instance, Target.Channel, Target.Mode, _closing ? "closing" : status.State, _pid,
+                status.Capture, _lease != Guid.Empty, status.LoggedIn, status.Error);
+        }
+    }
+    public GraphicsSession(Guid instance, GraphicsTarget target)
+    {
+        Target = target;
+        Instance = instance;
+        var nonce = Guid.NewGuid().ToString("N");
+        var pipe = LocalPipe.Listen("yomori-surface-" + nonce);
+        try
+        {
+            var image = Environment.ProcessPath!;
+            _child = Process.Start(new ProcessStartInfo(image) { UseShellExecute = false, CreateNoWindow = true,
+                WorkingDirectory = AppContext.BaseDirectory,
+                ArgumentList = { "--graphics-worker", nonce, Environment.ProcessId.ToString() } })
+                ?? throw new IOException("图形宿主启动失败。");
+            _pid = _child.Id;
+            _pump = PumpAsync(pipe, image);
+        }
+        catch { pipe.Dispose(); throw; }
+    }
+    private async Task PumpAsync(System.IO.Pipes.NamedPipeServerStream pipe, string image)
+    {
+        using (pipe)
+        using (var stop = CancellationTokenSource.CreateLinkedTokenSource(_closed.Token))
+        {
+            try
+            {
+                stop.CancelAfter(TimeSpan.FromSeconds(12));
+                await pipe.WaitForConnectionAsync(stop.Token);
+                if (LocalPipe.Verify(pipe, image) != _pid || _child.HasExited) throw new UnauthorizedAccessException();
+                await LocalPipe.WriteAsync(pipe, new GraphicsHello(Instance, Target), stop.Token);
+                var ready = await LocalPipe.ReadAsync<GraphicsStatus>(pipe, stop.Token);
+                if (ready.State != "ready") throw new InvalidDataException("图形宿主握手异常。");
+                _status = ready;
+                stop.CancelAfter(Timeout.Infinite);
+                var reader = ReadAsync();
+                var writer = WriteAsync();
+                await Task.WhenAny(reader, writer);
+                stop.Cancel();
+                await Task.WhenAll(reader, writer);
+
+                async Task ReadAsync()
+                {
+                    while (!stop.IsCancellationRequested) _status = await LocalPipe.ReadAsync<GraphicsStatus>(pipe, stop.Token);
+                }
+                async Task WriteAsync()
+                {
+                    await foreach (var command in _send.Reader.ReadAllAsync(stop.Token))
+                        await LocalPipe.WriteAsync(pipe, command, stop.Token);
+                }
+            }
+            catch (Exception e)
+            {
+                if (!_closed.IsCancellationRequested && !_closing)
+                {
+                    if (_status.Error == null) _status = new("failed", Error: "图形宿主连接已断开，请检查工作区日志。");
+                    Yomori.Services.FailureLog.Write("workspace.graphics", e, Instance.ToString("N"), localOnly: true);
+                }
+            }
+            finally
+            {
+                pipe.Dispose();
+                if (!_child.HasExited)
+                {
+                    try { await _child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(3)); }
+                    catch (TimeoutException) { if (!_child.HasExited) _child.Kill(); }
+                }
+            }
+        }
+    }
+    public void Confirm()
+    {
+        if (_requested || _closing || _status.State != "ready") throw new InvalidOperationException("该宿主尚未就绪或已收到连接请求。");
+        Post(new("connect"));
+        _requested = true;
+    }
+    public void Mount(Guid lease, bool renew)
+    {
+        Expire();
+        if (lease == Guid.Empty || _closing || _status.State is "failed" or "disconnected" or "starting" ||
+            (renew ? _lease != lease : _lease != Guid.Empty)) throw new InvalidOperationException("画面已被占用或租约失效。");
+        Post(new(renew ? "renew" : "mount", lease, Environment.TickCount64));
+        _lease = lease;
+        _renewed = Environment.TickCount64;
+    }
+    public void Unmount(Guid lease)
+    {
+        if (lease == Guid.Empty || _lease != lease) throw new InvalidOperationException("此显示租约已失效。");
+        Post(new("unmount", lease));
+        _lease = Guid.Empty;
+    }
+    public void Expire()
+    {
+        if (_lease == Guid.Empty || Environment.TickCount64 - _renewed < 6000) return;
+        _send.Writer.TryWrite(new("unmount", _lease));
+        _lease = Guid.Empty;
+    }
+    private void Post(GraphicsControl command)
+    {
+        if (_pump.IsCompleted || !_send.Writer.TryWrite(command)) throw new InvalidOperationException("图形宿主暂不可用。");
+    }
+    public void Close()
+    {
+        _closing = true;
+        _lease = Guid.Empty;
+        _closed.Cancel();
+    }
+    public void Dispose()
+    {
+        Close();
+        _pump.GetAwaiter().GetResult();
+        _child.Dispose();
+        _closed.Dispose();
+    }
+}

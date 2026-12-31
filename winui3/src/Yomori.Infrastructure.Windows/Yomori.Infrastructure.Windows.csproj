@@ -6,6 +6,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Yomori.Core/Yomori.Core.csproj" />
+    <ProjectReference Include="../Yomori.Transport/Yomori.Transport.csproj" />
     <ProjectReference Include="../Yomori.Application/Yomori.Application.csproj" />
     <ProjectReference Include="../Yomori.Shared.Windows/Yomori.Shared.Windows.csproj" />
   </ItemGroup>
