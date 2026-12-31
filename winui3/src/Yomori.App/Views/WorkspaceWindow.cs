@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.IO;
+using Yomori.Services;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Yomori.Client;
@@ -30,9 +32,10 @@ internal sealed partial class WorkspaceWindow : Window
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(2) };
     private readonly string _server = Path.Combine(AppContext.BaseDirectory, "server");
     private Snapshot? _view;
-    private bool _busy, _rendering, _dirty, _allowClose;
+    private bool _busy, _rendering, _connected, _allowClose;
+    private bool _dirty => _taskRevision.HasValue || _slotRevision.HasValue;
     private Guid? _unconfirmed;
-    private long? _draftRevision;
+    private long? _taskRevision, _slotRevision;
 
     internal WorkspaceWindow(Guid id)
     {
@@ -70,7 +73,7 @@ internal sealed partial class WorkspaceWindow : Window
         _online.Children.Add(_notices);
         _online.Children.Add(Row(ButtonFor("标记最早的未读通知", ReadNoticeAsync), ButtonFor("结束维护", () => SendAsync(new("resume"))), ButtonFor("退出全部", ShutdownAsync)));
         _name.TextChanged += (_, _) => MarkDirty();
-        _time.TextChanged += (_, _) => MarkDirty();
+        _time.TextChanged += (_, _) => { if (!_rendering && _view != null) _slotRevision ??= _view.Revision; };
         _scripts.SelectionChanged += (_, _) => MarkDirty();
         _automatic.Toggled += async (_, _) =>
         {
@@ -80,7 +83,7 @@ internal sealed partial class WorkspaceWindow : Window
         {
             if (!_rendering) await GuardAsync(() => SendAsync(new("settings", Guid.NewGuid(), View.Settings.Revision, Enabled: _notifications.IsOn)));
         };
-        _timer.Tick += async (_, _) => { if (_view != null && !_busy) await GuardAsync(PollAsync); };
+        _timer.Tick += async (_, _) => { if (_connected && !_busy) await GuardAsync(PollAsync); };
         AppWindow.Closing += async (_, e) =>
         {
             if (_allowClose || (!_dirty && !_busy && !_unconfirmed.HasValue)) return;
@@ -97,8 +100,7 @@ internal sealed partial class WorkspaceWindow : Window
     private void MarkDirty()
     {
         if (_rendering || _view == null) return;
-        _dirty = true;
-        _draftRevision ??= _view.Revision;
+        _taskRevision ??= _view.Revision;
     }
     private static TextBlock Text(double size, string value = "") => new()
     {
@@ -120,24 +122,30 @@ internal sealed partial class WorkspaceWindow : Window
     {
         if (_busy || _closed.IsCancellationRequested) return;
         _busy = true;
+        _online.IsEnabled = _launch.IsEnabled = false;
         try { await action(); }
         catch (Exception ex) when (!_closed.IsCancellationRequested)
         {
-            if (ex is IOException or TimeoutException or OperationCanceledException or UnauthorizedAccessException)
+            FailureLog.Write("workspace.command", ex, localOnly: true);
+            if (ex is IOException or TimeoutException or OperationCanceledException or UnauthorizedAccessException or InvalidDataException)
             {
-                _view = null;
+                _connected = false;
                 _state.Text = "无法确认后台连接。请核对目录、权限和版本后重新接入。";
                 _launch.Visibility = Visibility.Visible;
             }
             _message.Text = _unconfirmed.HasValue ? $"操作 {_unconfirmed} 未确认，请先查询，勿重复提交。" : ex.Message;
         }
-        catch (Exception) when (_closed.IsCancellationRequested) { }
+        catch (Exception ex) when (_closed.IsCancellationRequested)
+        {
+            FailureLog.Write("workspace.closing", ex, level: FailureLog.Level.Info, localOnly: true);
+        }
         finally
         {
             _busy = false;
             if (!_closed.IsCancellationRequested)
             {
-                _online.IsEnabled = _view != null && !_unconfirmed.HasValue;
+                _launch.IsEnabled = true;
+                _online.IsEnabled = _connected && !_unconfirmed.HasValue;
                 _rendering = true;
                 _automatic.IsOn = _view?.Automatic ?? false;
                 _notifications.IsOn = _view?.Settings.Notifications ?? false;
@@ -145,9 +153,9 @@ internal sealed partial class WorkspaceWindow : Window
             }
         }
     }
-    private async Task<Reply> ReadAsync(Command c)
+    private async Task<Reply> ReadAsync(Command c, Guid epoch = default)
     {
-        var r = await _client.SendAsync(c, ct: _closed.Token);
+        var r = await _client.SendAsync(c, epoch, _closed.Token);
         if (r.Error is { } f) throw new InvalidOperationException(f.Message + " " + f.Action);
         return r;
     }
@@ -160,16 +168,18 @@ internal sealed partial class WorkspaceWindow : Window
     {
         var response = await ReadAsync(new("snapshot"));
         var view = response.Snapshot ?? throw new InvalidDataException("缺少快照。");
-        var scripts = (await ReadAsync(new("scripts"))).Scripts!;
-        var history = (await ReadAsync(new("history"))).History!;
-        var notices = (await ReadAsync(new("notices"))).Notices!;
+        var scripts = (await ReadAsync(new("scripts"), view.Position.Epoch)).Scripts!;
+        var history = (await ReadAsync(new("history"), view.Position.Epoch)).History!;
+        var notices = (await ReadAsync(new("notices"), view.Position.Epoch)).Notices!;
         _rendering = true;
         try
         {
             var selectedTask = SelectedTask?.Id;
             var selectedScript = _scripts.SelectedItem as string;
             var selectedSlot = _slots.SelectedIndex >= 0 ? _view?.Today.ElementAtOrDefault(_slots.SelectedIndex)?.Id : null;
+            bool first = _view == null;
             _view = view;
+            _connected = true;
             _launch.Visibility = Visibility.Collapsed;
             _state.Text = $"日历修订 {view.Revision}  ·  " + (view.Active is { } run ? $"正在执行 {run.Batch}" : "空闲") +
                 (view.Maintenance ? "  ·  维护中" : "") + (view.Warning == null ? "" : "  ·  " + view.Warning) +
@@ -177,10 +187,10 @@ internal sealed partial class WorkspaceWindow : Window
             _scripts.ItemsSource = scripts;
             _scripts.SelectedItem = selectedScript;
             _tasks.ItemsSource = view.Tasks.Select(t => t.Name).ToArray();
-            _tasks.SelectedIndex = view.Tasks.Length == 0 ? -1 : Math.Max(0, Array.FindIndex(view.Tasks, t => t.Id == selectedTask));
+            _tasks.SelectedIndex = first && view.Tasks.Length > 0 ? 0 : Array.FindIndex(view.Tasks, t => t.Id == selectedTask);
             _slots.ItemsSource = view.Today.Select(s => (s.Time ?? "手动") + " · " + string.Join("、",
                 s.Tasks.Select(id => view.Tasks.FirstOrDefault(t => t.Id == id)?.Name ?? id))).ToArray();
-            _slots.SelectedIndex = view.Today.Length == 0 ? -1 : Math.Max(0, Array.FindIndex(view.Today, s => s.Id == selectedSlot));
+            _slots.SelectedIndex = first && view.Today.Length > 0 ? 0 : Array.FindIndex(view.Today, s => s.Id == selectedSlot);
             _history.Text = history.Length == 0 ? "暂无运行记录" : string.Join(Environment.NewLine, history.Take(8).Select(r =>
                 $"{r.Started.ToLocalTime():MM-dd HH:mm:ss}  {Label(r.State)}  {r.Batch}  {r.Reason}"));
             _notices.Text = notices.Length == 0 ? "暂无通知" : string.Join(Environment.NewLine, notices.Take(6).Select(n =>
@@ -193,7 +203,7 @@ internal sealed partial class WorkspaceWindow : Window
         "completed" => "已完成", "running" => "运行中", "stopped" => "已停止", "failed" => "失败",
         "timeout" => "已超时", _ => "待核实"
     };
-    private async Task SendAsync(Command c)
+    private async Task<Reply> SendAsync(Command c)
     {
         if (_unconfirmed != null) throw new InvalidOperationException("请先查询上次操作。");
         if (c.Operation != Guid.Empty) _unconfirmed = c.Operation;
@@ -206,6 +216,7 @@ internal sealed partial class WorkspaceWindow : Window
         }
         _message.Text = "后台已接收操作。";
         await RefreshAsync();
+        return reply;
     }
     private async Task QueryAsync()
     {
@@ -229,15 +240,21 @@ internal sealed partial class WorkspaceWindow : Window
     private async Task SaveTaskAsync(bool edit)
     {
         string? id = edit ? SelectedTask?.Id ?? throw new InvalidOperationException("请先选择任务。") : null;
-        await SendAsync(new("save-task", Guid.NewGuid(), _draftRevision ?? View.Revision, id, _name.Text, _scripts.SelectedItem as string));
-        await DiscardAsync();
+        var revision = _taskRevision ?? View.Revision;
+        var reply = await SendAsync(new("save-task", Guid.NewGuid(), revision, id, _name.Text, _scripts.SelectedItem as string));
+        if (_slotRevision == revision) _slotRevision = reply.Revision;
+        ClearDrafts(task: true, slot: false);
+        if (!_slotRevision.HasValue) _tasks.SelectedIndex = Array.FindIndex(View.Tasks, t => t.Id == reply.ObjectId);
     }
     private async Task AddSlotAsync()
     {
         var task = SelectedTask ?? throw new InvalidOperationException("请先选择任务。");
-        await SendAsync(new("save-slot", Guid.NewGuid(), _draftRevision ?? View.Revision, Name: task.Id,
+        var revision = _slotRevision ?? View.Revision;
+        var reply = await SendAsync(new("save-slot", Guid.NewGuid(), revision, Name: task.Id,
             Time: string.IsNullOrWhiteSpace(_time.Text) ? null : _time.Text.Trim()));
-        await DiscardAsync();
+        if (_taskRevision == revision) _taskRevision = reply.Revision;
+        ClearDrafts(task: false, slot: true);
+        _slots.SelectedIndex = Array.FindIndex(View.Today, s => s.Id == reply.ObjectId);
     }
     private Task StartAsync()
     {
@@ -250,13 +267,19 @@ internal sealed partial class WorkspaceWindow : Window
         var notice = (await ReadAsync(new("notices"))).Notices!.LastOrDefault(n => !n.Read);
         if (notice != null) await SendAsync(new("read-notice", Guid.NewGuid(), Target: notice.Id));
     }
-    private Task DiscardAsync()
+    private void ClearDrafts(bool task, bool slot)
     {
         _rendering = true;
-        _name.Text = _time.Text = "";
-        _scripts.SelectedIndex = -1;
-        _rendering = _dirty = false;
-        _draftRevision = null;
+        try
+        {
+            if (task) { _name.Text = ""; _scripts.SelectedIndex = -1; _taskRevision = null; }
+            if (slot) { _time.Text = ""; _slotRevision = null; }
+        }
+        finally { _rendering = false; }
+    }
+    private Task DiscardAsync()
+    {
+        ClearDrafts(true, true);
         return Task.CompletedTask;
     }
     private async Task<bool> ConfirmAsync()
