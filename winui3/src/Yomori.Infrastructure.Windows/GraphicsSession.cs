@@ -6,7 +6,7 @@ using Yomori.Transport;
 namespace Yomori.Backend.Windows;
 
 public sealed record GraphicsTarget(Guid Workspace, string Channel, string Mode, string Host, string Address,
-    int Port, string User, int Width, int Height, string Version);
+    int Port, string User, int Width, int Height, string Version, bool InputLocked);
 internal sealed record GraphicsHello(Guid Instance, GraphicsTarget Target);
 internal sealed record GraphicsControl(string Kind, Guid Lease = default, long Issued = 0,
     Guid Operation = default, int Peer = 0, ManualGesture? Gesture = null);

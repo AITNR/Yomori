@@ -5,6 +5,23 @@ namespace Yomori.Backend.Windows;
 internal sealed class HeldGesture(Guid operation, long start, double x, double y,
     Func<bool> current, Func<string, double, double, bool> send)
 {
+    // An attempted press always gets one matching release. Never press the main key
+    // after a failed modifier or a focus change. Release in reverse order.
+    internal static string Chord(Func<bool> current, Func<bool, bool> modifier, Func<bool, bool> key)
+    {
+        if (!current()) return "rejected";
+        bool sent = false, keyUp = false, modifierUp = false;
+        try
+        {
+            if (modifier(true) && current())
+            {
+                try { sent = key(true); }
+                finally { keyUp = key(false); }
+            }
+        }
+        finally { modifierUp = modifier(false); }
+        return sent && keyUp && modifierUp ? "queued" : "unknown";
+    }
     internal Guid Operation { get; } = operation;
     private long _last = start;
     private double _x = x, _y = y;

@@ -12,10 +12,12 @@ internal sealed partial class WorkspaceDisplay
     private void AttachManualControl(StackPanel bar, Grid root, WorkspaceTile tile)
     {
         var enable = new ToggleSwitch { Header = "手动输入", OffContent = "只读", OnContent = "已允许" };
-        var drag = new ToggleSwitch { Header = "拖动和长按", IsEnabled = false };
-        var feedback = new TextBlock { VerticalAlignment = VerticalAlignment.Center, MaxWidth = 560, TextWrapping = TextWrapping.Wrap };
+        var drag = new ToggleSwitch { Header = "鼠标拖动", IsEnabled = false };
+        var keyboard = new ToggleSwitch { Header = "键盘长按与组合键", IsEnabled = false };
+        var feedback = new TextBlock { VerticalAlignment = VerticalAlignment.Center, MaxWidth = 405, TextWrapping = TextWrapping.Wrap };
         bar.Children.Add(enable);
         bar.Children.Add(drag);
+        bar.Children.Add(keyboard);
         bar.Children.Add(feedback);
         bool busy = false, focused = false;
         long generation = 0;
@@ -27,8 +29,8 @@ internal sealed partial class WorkspaceDisplay
         enable.Toggled += (_, _) =>
         {
             generation++;
-            drag.IsEnabled = enable.IsOn;
-            if (!enable.IsOn) drag.IsOn = false;
+            keyboard.IsEnabled = drag.IsEnabled = enable.IsOn;
+            if (!enable.IsOn) keyboard.IsOn = drag.IsOn = false;
             if (enable.IsOn && (!focused || !tile.CanInput))
             {
                 enable.IsOn = false;
@@ -40,8 +42,14 @@ internal sealed partial class WorkspaceDisplay
         drag.Toggled += (_, _) =>
         {
             generation++;
-            feedback.Text = drag.IsOn ? "按住鼠标左右键可拖动，最多 6 秒。失焦、离开画面或停更时自动松开。" : "仅点击和单键";
+            feedback.Text = drag.IsOn ? "按住鼠标左右键可拖动，最多 6 秒。失焦、离开画面或停更时自动松开。" : "鼠标仅发送单次点击。";
         };
+        keyboard.Toggled += (_, _) =>
+        {
+            generation++;
+            feedback.Text = keyboard.IsOn ? "单键可按住最多 6 秒。Ctrl 或 Shift 加单键只发送一次，Esc 停止手动输入。" : "键盘仅发送单次按键。";
+        };
+        int heldKey = 0;
         uint? pointerId = null;
         double latestX = 0, latestY = 0;
         bool released = false;
@@ -70,7 +78,7 @@ internal sealed partial class WorkspaceDisplay
             {
                 var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
                 var completion = tile.SendAsync(op, new ManualGesture(hwnd.ToInt64(), Environment.TickCount64, kind, x, y, key));
-                if (kind is "hold-left" or "hold-right")
+                if (kind is "hold-left" or "hold-right" or "hold-key")
                 {
                     int sequence = 0;
                     try
@@ -79,7 +87,7 @@ internal sealed partial class WorkspaceDisplay
                         {
                             if (await Task.WhenAny(completion, Task.Delay(40)) == completion || _closed || !focused ||
                                 generation != issued || !tile.CanInput) break;
-                            bool end = released;
+                            bool end = released || (kind == "hold-key" && !Modified((VirtualKey)key));
                             await tile.SendAsync(op, new ManualGesture(hwnd.ToInt64(), Environment.TickCount64,
                                 end ? "release" : "track", latestX, latestY), ++sequence);
                             if (end) break;
@@ -123,16 +131,31 @@ internal sealed partial class WorkspaceDisplay
                 if (!_closed && panel.IsLoaded) panel.ReleasePointerCapture(pointer);
             }
         };
+        root.PreviewKeyUp += (_, e) =>
+        {
+            if (heldKey == 0 || (int)e.Key != heldKey) return;
+            e.Handled = true;
+            released = true;
+        };
         root.PreviewKeyDown += async (_, e) =>
         {
             if (!enable.IsOn || !focused) return;
             if (e.Key == VirtualKey.Escape) { enable.IsOn = false; return; }
             var key = (int)e.Key;
             if (key is not (8 or 9 or 13 or 32 or (>= 37 and <= 40) or (>= 48 and <= 57) or (>= 65 and <= 90))) return;
-            if (Modified(VirtualKey.Control) || Modified(VirtualKey.Menu) || Modified(VirtualKey.Shift) ||
+            bool ctrl = Modified(VirtualKey.Control), shift = Modified(VirtualKey.Shift);
+            if (Modified(VirtualKey.Menu) || (ctrl && shift) || (!keyboard.IsOn && (ctrl || shift)) ||
                 Modified(VirtualKey.LeftWindows) || Modified(VirtualKey.RightWindows)) return;
             e.Handled = true;
-            if (!e.KeyStatus.WasKeyDown) await SendAsync("key", 0, 0, key);
+            if (busy || e.KeyStatus.WasKeyDown) return;
+            if (!keyboard.IsOn || ctrl || shift)
+            {
+                await SendAsync(ctrl ? "ctrl-key" : shift ? "shift-key" : "key", 0, 0, key);
+                return;
+            }
+            (heldKey, latestX, latestY, released) = (key, 0, 0, false);
+            try { await SendAsync("hold-key", 0, 0, key); }
+            finally { heldKey = 0; }
         };
         static bool Modified(VirtualKey key) => (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(key) &
             Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;

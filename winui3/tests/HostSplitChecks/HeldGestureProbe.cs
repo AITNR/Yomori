@@ -45,5 +45,24 @@ internal static class HeldGestureProbe
             Require(events.Count(e => e.Kind == "up") == 1);
         }
         Console.WriteLine("PASS pointer drag, final coordinates, stale move, focus loss, expiry, hard limit, failed down/move/up");
+        held = Start();
+        Require(held.Begin() == null && held.Update(40, 40, 0, 0, false) == null);
+        Require(held.Update(60, 60, 0, 0, true) == "queued" && held.Finish() == null);
+        Require(events.Select(e => e.Kind).SequenceEqual(new[] { "down", "up" }));
+        var keys = new List<string>();
+        string Chord(string? fault = null)
+        {
+            keys.Clear();
+            bool Send(string action) { keys.Add(action); return action != fault; }
+            return HeldGesture.Chord(() => fault != "unfocused" && (keys.Count == 0 || fault != "blur"),
+                down => Send(down ? "mod+" : "mod-"), down => Send(down ? "key+" : "key-"));
+        }
+        Require(Chord("unfocused") == "rejected" && keys.Count == 0);
+        foreach (var fault in new[] { "mod+", "blur" })
+            Require(Chord(fault) == "unknown" && keys.SequenceEqual(new[] { "mod+", "mod-" }));
+        foreach (var fault in new string?[] { null, "key+", "key-", "mod-" })
+            Require(Chord(fault) == (fault == null ? "queued" : "unknown") &&
+                keys.SequenceEqual(new[] { "mod+", "key+", "key-", "mod-" }));
+        Console.WriteLine("PASS held key, modifier order, focus change, partial delivery, reverse release");
     }
 }

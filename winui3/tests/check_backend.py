@@ -607,6 +607,25 @@ try:
         write("surface-prepare", rev, Name="mstscax", Channel="archived", Enabled=True, error="denied")
         close()
         command.extend(["--allow-graphics", "--allow-input"])
+        original_channels = cfg.read_bytes()
+        for lock in ("input_locked", "all_input_locked", "alias"):
+            locked_config = json.loads(original_channels)
+            records = locked_config["rdp"]["channels"]
+            if lock == "alias":
+                records.append(dict(id="alternate", name="alias", host="127.0.0.2", user=".\\FIXTURE",
+                                    agent_port=23355, enabled=False, all_input_locked=True))
+            else:
+                records[0][lock] = True
+            cfg.write_text(json.dumps(locked_config), encoding="utf8")
+            boot(False)
+            locked_profile = call("snapshot")["Snapshot"]["Profile"]
+            assert locked_profile["Channels"][0]["InputLocked"], lock
+            write("surface-prepare", rev, Name="mstscax", Channel="archived", Version=locked_profile["Version"],
+                  Enabled=True, error="rejected")
+            assert not call("snapshot")["Snapshot"]["Surfaces"]
+            close()
+        cfg.write_bytes(original_channels)
+        print("PASS saved input locks and same-account alias block native window before creation", flush=True)
         boot(False)
         version = call("snapshot")["Snapshot"]["Profile"]["Version"]
         def surfaces():

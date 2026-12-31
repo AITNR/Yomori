@@ -211,6 +211,25 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn("allowInput && !multi", read("Yomori.App/Views/WorkspaceDisplay.cs"))
         self.assertNotIn("manual-input", read("Yomori.Host/HostState.Mcp.cs"))
 
+    def test_hold_and_shortcuts_share_the_scoped_keyboard_path(self):
+        src = WINUI / "src"
+        read = lambda path: (src / path).read_text(encoding="utf-8")
+        ui = read("Yomori.App/Views/WorkspaceDisplay.Input.cs")
+        worker = read("Yomori.Infrastructure.Windows/GraphicsWorker.cs")
+        gate = read("Yomori.Infrastructure.Windows/ManualInput.cs")
+        for kind in ('"ctrl-key"', '"shift-key"', '"hold-key"'):
+            for source in (ui, worker, gate):
+                self.assertIn(kind, source)
+        for check in ("root.PreviewKeyUp", "heldKey == 0", "e.KeyStatus.WasKeyDown", "Modified(VirtualKey.Menu)",
+                      "Modified(VirtualKey.RightWindows)", "generation != issued", "!Modified((VirtualKey)key)"):
+            self.assertIn(check, ui)
+        self.assertIn("HeldGesture.Chord(Current", worker)
+        self.assertIn("target.InputLocked || !Created", worker)
+        self.assertIn("session.Target.InputLocked", read("Yomori.Host/HostState.Input.cs"))
+        self.assertIn("?.InputLocked == false", read("Yomori.App/Views/WorkspaceWindow.Graphics.cs"))
+        self.assertIn('action != "move" && Key(action == "down")', worker)
+        self.assertNotIn("SendInput(", worker)
+
     def test_workspace_gpu_requires_current_target_and_never_replaces_a_publisher(self):
         impl = WINUI / "src/Yomori.Infrastructure.Windows"
         gpu = (impl / "WorkspaceGpu.cs").read_text(encoding="utf-8")

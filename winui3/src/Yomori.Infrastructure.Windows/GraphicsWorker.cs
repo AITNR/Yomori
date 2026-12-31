@@ -171,9 +171,32 @@ public static class GraphicsWorker
         }
         public string? Gesture(GraphicsControl message)
         {
-            if (!Created || message.Gesture is not { } input || message.Lease == Guid.Empty || _lease != message.Lease ||
+            if (target.InputLocked || !Created || message.Gesture is not { } input || message.Lease == Guid.Empty || _lease != message.Lease ||
                 Environment.TickCount64 - _renewed >= 6000 || !ManualInput.Current(input, message.Peer)) return "rejected";
             if (_hold != null || input.Kind is "track" or "release") return "rejected";
+            bool Current() => _lease == message.Lease && Environment.TickCount64 - _renewed < 6000 &&
+                ManualInput.Focused(input.Window, message.Peer) &&
+                (_embedded?.CanSendKey(message.Lease) ?? (_capture && _surface.IsLoginComplete && _surface.InputEnabled));
+            if (input.Kind is "hold-key" or "ctrl-key" or "shift-key")
+            {
+                uint keyScan = ManualInput.MapVirtualKeyW((uint)input.Key, 4);
+                if ((keyScan & 255) == 0) return "rejected";
+                bool Send(int key, uint code, bool down) => _embedded != null
+                    ? _embedded.Key(message.Lease, code, down) : _surface.SendKey(key, (int)code, down, 0, null);
+                bool Key(bool down) => Send(input.Key, keyScan, down);
+                if (input.Kind != "hold-key")
+                {
+                    int modifier = input.Kind == "ctrl-key" ? 17 : 16;
+                    uint code = ManualInput.MapVirtualKeyW((uint)modifier, 4);
+                    if ((code & 255) == 0) return "rejected";
+                    return HeldGesture.Chord(Current, down => Send(modifier, code, down), Key);
+                }
+                _hold = new(message.Operation, input.Issued, 0, 0, Current,
+                    (action, _, _) => action != "move" && Key(action == "down"));
+                var result = _hold.Begin();
+                if (result != null) _hold = null;
+                return result;
+            }
             if (input.Kind is "hold-left" or "hold-right")
             {
                 string button = input.Kind[5..];

@@ -70,6 +70,7 @@ public sealed partial class ChannelsPage
                 edit.IsEnabled = enabled.IsEnabled = surface == null && view.Active == null && !view.Unresolved.HasValue && !view.Maintenance;
                 panel.Children.Add(new TextBlock { Text = channel.Name + " · " + channel.Id, FontSize = 18, TextWrapping = TextWrapping.Wrap });
                 panel.Children.Add(Note($"{channel.Host} · {channel.Account} · {channel.Width} × {channel.Height}"));
+                if (channel.InputLocked) panel.Children.Add(Note("输入已锁定。请选择纹理预览，原生窗口不可用。"));
                 panel.Children.Add(enabled);
                 panel.Children.Add(Note("停用后保留原队列，包含该通道的启用队列会阻止整段启动。重新启用前请核对自动安排。"));
                 panel.Children.Add(Note(channel.Credential switch { "found" => "已有工作区凭据", "missing" => "没有工作区凭据，连接时需手动输入。", _ => "无法读取工作区凭据，请核对权限。" }));

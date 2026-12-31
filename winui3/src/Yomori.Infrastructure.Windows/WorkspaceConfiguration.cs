@@ -5,7 +5,7 @@ using Yomori.UseCases.Editing;
 
 namespace Yomori.Backend.Windows;
 
-public sealed record ConfiguredChannel(string Id, string Name, bool Enabled, string Credential, string Host, string Account, int Width, int Height);
+public sealed record ConfiguredChannel(string Id, string Name, bool Enabled, string Credential, string Host, string Account, int Width, int Height, bool InputLocked);
 public sealed record Removal(string Id, string Name, int References, int EnabledToday, string[] Targets);
 
 // The host serializes edits. A version is always bound to the complete file, including fields
@@ -105,11 +105,19 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         if (Capture().Digest != Version || ChannelRemovalFiles.Pending(_manager.ConfigPath))
             throw new InvalidOperationException("工作区配置已由外部修改，请退出后台后重新接入。");
     }
+    private bool InputLocked(RdpChannel item)
+    {
+        static string Account(string user) => user[(user.LastIndexOf('\\') + 1)..].Split('@')[0];
+        return item.InputLocked || item.AllInputLocked || _value.Rdp.Channels.Any(other => other.AllInputLocked &&
+            ((RdpTargets.IsLocal(item.Host) && RdpTargets.IsLocal(other.Host)) ||
+              string.Equals(item.Host, other.Host, StringComparison.OrdinalIgnoreCase)) &&
+            string.Equals(Account(item.User), Account(other.User), StringComparison.OrdinalIgnoreCase));
+    }
     public ConfiguredChannel[] Channels() => _value.Rdp.Channels.Select(c =>
         new ConfiguredChannel(c.Id, c.DisplayName, c.Enabled, RdpCredentialStore.WorkspaceStatus(_id, c.Host, c.User) switch
         {
             CredentialReadStatus.Found => "found", CredentialReadStatus.Missing => "missing", _ => "failed"
-        }, c.Host, c.User, c.DesktopWidth, c.DesktopHeight)).ToArray();
+        }, c.Host, c.User, c.DesktopWidth, c.DesktopHeight, InputLocked(c))).ToArray();
     public GraphicsTarget Target(string? channel, string? mode)
     {
         CheckCurrent();
@@ -122,6 +130,9 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
             throw new InvalidOperationException("工作区远程画面尺寸无效。");
         if (mode == ClientModes.DirectGpu && _listeners?.Require(item.Id).Matches(item) != true)
             throw new InvalidOperationException("显存直传需要已授权且与本机通道配置匹配的独立代理。");
+        bool locked = InputLocked(item);
+        if (locked && mode == ClientModes.Mstscax)
+            throw new InvalidOperationException("该通道已锁定输入，请使用纹理只读预览。");
         var parts = item.Host.Split(':');
         int port = 3389;
         if (parts.Length > 2 || (parts.Length == 2 && (!int.TryParse(parts[1], out port) || port is < 1 or > 65535)) ||
@@ -129,7 +140,7 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
             parts[0].Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('.' or '-')))
             throw new InvalidOperationException("请核对目标地址和端口。");
         return new(_id, item.Id, mode, item.Host, RdpTargets.ForMstscClient(parts[0]), port, item.User,
-            item.DesktopWidth, item.DesktopHeight, Version);
+            item.DesktopWidth, item.DesktopHeight, Version, locked);
     }
     public string AgentReadiness(WorkspaceAgent agent)
     {

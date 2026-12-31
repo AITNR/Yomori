@@ -20,7 +20,7 @@ internal sealed partial class HostState
             if (id == Guid.Empty || request.Epoch != Epoch || c.Operation == Guid.Empty || c.Gesture is not { } gesture ||
                 !AllowInput || c.Enabled != true || _viewers.GetValueOrDefault(c.Instance) != peer ||
                 !_surfaces.TryGetValue(c.Instance, out var session) || !session.Owns(c.Lease) || session.Target.Channel != c.Channel ||
-                session.Target.Version != _config.Version || !ManualInput.Current(gesture, peer))
+                session.Target.InputLocked || session.Target.Version != _config.Version || !ManualInput.Current(gesture, peer))
                 return Failure(id, "denied", "input", "当前窗口、授权或目标已经变化。", "请重新核对画面。");
             bool follow = gesture.Kind is "track" or "release";
             if (ShuttingDown || _blocked || _maintenance || (!follow && _inputOperation.HasValue) || _active.HasValue || _packages.Busy) return Busy(id);
@@ -40,7 +40,7 @@ internal sealed partial class HostState
                 if (_inputOperation != c.Operation || _pointer is not { } pointer || pointer.Window != gesture.Window ||
                     pointer.Lease != c.Lease || pointer.Instance != c.Instance || pointer.Binding != c.Binding ||
                     c.Index != pointer.Sequence + 1 || !session.TrackGesture(c.Operation, c.Lease, peer, gesture))
-                    return Failure(id, "stale", "input", "拖动已经结束或序号失效。", "请松开按键后核对画面。");
+                    return Failure(id, "stale", "input", "长按已经结束或序号失效。", "请松开按键后核对画面。");
                 _pointer = gesture.Kind == "release" ? null : (c.Lease, c.Instance, c.Binding, gesture.Window, pointer.Sequence + 1);
                 return new(id, Position);
             }
@@ -52,7 +52,7 @@ internal sealed partial class HostState
                 Save(entry);
                 receipt = session.DispatchGesture(c.Operation, c.Lease, peer, gesture);
                 _inputOperation = c.Operation;
-                if (gesture.Kind is "hold-left" or "hold-right") _pointer = (c.Lease, c.Instance, c.Binding, gesture.Window, 0);
+                if (gesture.Kind is "hold-left" or "hold-right" or "hold-key") _pointer = (c.Lease, c.Instance, c.Binding, gesture.Window, 0);
             }
             catch (InvalidOperationException)
             {
@@ -63,7 +63,7 @@ internal sealed partial class HostState
         finally { _gate.Release(); }
         // A disconnected caller cannot cancel recording the outcome or start a second gesture.
         string delivery;
-        try { delivery = await receipt.WaitAsync(TimeSpan.FromSeconds(c.Gesture?.Kind is "hold-left" or "hold-right" ? 8 : 2)); }
+        try { delivery = await receipt.WaitAsync(TimeSpan.FromSeconds(c.Gesture?.Kind is "hold-left" or "hold-right" or "hold-key" ? 8 : 2)); }
         catch (TimeoutException) { delivery = "unknown"; }
         await _gate.WaitAsync();
         try
@@ -73,7 +73,7 @@ internal sealed partial class HostState
             var result = delivery switch
             {
                 "queued" => entry with { State = "queued" },
-                "cancelled" => entry with { State = "cancelled", Error = new Fault("cancelled", "input", "已中止拖动并投递松开操作。", "请核对远程画面。") },
+                "cancelled" => entry with { State = "cancelled", Error = new Fault("cancelled", "input", "已中止长按并投递松开操作。", "请核对远程画面。") },
                 "rejected" => entry with { State = "rejected", Error = new Fault("stale", "input", "焦点或画面已变化。", "请核对原窗口。") },
                 _ => entry with { State = "uncertain" }
             };

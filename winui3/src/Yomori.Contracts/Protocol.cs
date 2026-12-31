@@ -2,9 +2,9 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 23, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 24, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
-    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit"];
+    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold"];
 }
 
 public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required, string? Build = null);
@@ -26,7 +26,7 @@ public sealed record AgentInfo(string Channel, bool Online, string Readiness = "
 public sealed record ChannelRun(string Channel, string? Claim, string? CommandId, string? Generation, string State,
     int? ExitCode = null, string? Reason = null, DateTimeOffset? Finished = null);
 public sealed record ProfileChannel(string Id, string Name, bool Enabled, string Credential, string? Host = null,
-    string? Account = null, int Width = 0, int Height = 0);
+    string? Account = null, int Width = 0, int Height = 0, bool InputLocked = false);
 public sealed record GpuView(Guid Binding, string Texture, string Sid, uint Width, uint Height,
     string Phase, ulong Sequence = 0, string? Error = null);
 public sealed record ManualGesture(long Window, long Issued, string Kind, double X, double Y, int Key = 0);

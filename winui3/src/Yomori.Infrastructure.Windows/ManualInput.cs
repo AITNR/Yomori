@@ -20,7 +20,8 @@ public static class ManualInput
         return gesture.Kind switch
         {
             "left" or "right" or "hold-left" or "hold-right" or "track" or "release" => gesture.Key == 0 && gesture.X is >= 0 and <= 1 && gesture.Y is >= 0 and <= 1,
-            "key" => gesture.Key is 8 or 9 or 13 or 32 or (>= 37 and <= 40) or (>= 48 and <= 57) or (>= 65 and <= 90),
+            "key" or "hold-key" or "ctrl-key" or "shift-key" => gesture.X == 0 && gesture.Y == 0 &&
+                gesture.Key is 8 or 9 or 13 or 32 or (>= 37 and <= 40) or (>= 48 and <= 57) or (>= 65 and <= 90),
             _ => false
         };
     }
