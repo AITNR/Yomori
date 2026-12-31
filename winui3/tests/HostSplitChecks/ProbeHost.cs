@@ -9,7 +9,7 @@ internal sealed class ProbeHost(CalendarProbe calendar)
     private readonly string _client = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
         "..", "client", "HostSplitClient.exe"));
 
-    internal async Task<Snapshot?> VisitAsync(string scenario, CancellationToken ct)
+    internal async Task<Snapshot?> VisitAsync(string scenario, NoticeHistory history, CancellationToken ct)
     {
         _display.AssertDetached();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -52,7 +52,7 @@ internal sealed class ProbeHost(CalendarProbe calendar)
                 bool detached = false;
                 try
                 {
-                    sent = calendar.Read(_epoch, mount.Token, mount.Frame);
+                    sent = calendar.Read(_epoch, mount.Token, mount.Frame, history);
                     await ProbeWire.WriteAsync(pipe, sent, token);
                     try
                     {

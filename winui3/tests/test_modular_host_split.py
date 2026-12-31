@@ -48,15 +48,40 @@ class HostSplitChecks(unittest.TestCase):
                 production = {p.relative_to(app).as_posix() for p in links if p.is_relative_to(app)}
                 self.assertEqual({p for p in production if not p.startswith(("Models/", "Helpers/"))}, {
                     "Services/CalendarStore.cs", "Services/CalendarCoordinator.cs", "Services/FailureLog.cs",
+                    "Services/NotificationCenter.cs", "Services/ArtifactFileWriter.cs",
+                    "Services/TrayIcon.cs", "Services/TrayNative.cs",
                     "Application/Scheduling/CalendarSchedule.cs", "Application/Scheduling/CalendarScheduler.cs",
                     "Services/SurfaceState.cs", "Services/SurfaceMountLease.cs", "Services/SurfaceCoordinator.cs",
                     "Services/SurfaceCapabilities.cs"})
             for path in [*links, *directory.glob("*.cs")]:
                 source = read_csharp(path, keep_literals=False)
-                self.assertNotRegex(source, r"\b(?:Microsoft\.UI|AppPaths|ConfigManager|AgentSessionServer|"
+                if path.name == "NoticeProbe.cs":
+                    self.assertIn("string BaseDir => throw new InvalidOperationException", source)
+                    self.assertEqual(source.count("AppPaths"), 1)
+                elif path.name == "NotificationCenter.cs":
+                    self.assertEqual(source.count("AppPaths"), 1)
+                    self.assertIn("AppPaths.BaseDir", source)
+                else:
+                    self.assertNotRegex(source, r"\bAppPaths\b")
+                self.assertNotRegex(source, r"\b(?:Microsoft\.UI|NotificationService|Registry|ConfigManager|AgentSessionServer|"
                                     r"ScriptRunner|RdpEmbeddedClient|YomoriMcpServer|TcpListener)\b", str(path))
                 if name == "HostSplitClient":
                     self.assertNotRegex(source, r"\b(?:File|FileStream|Directory|CalendarStore|RunHostSettlementLedger)\b")
+
+    def test_tray_and_notices_have_no_external_delivery_or_desktop_control(self):
+        host = TESTS / "HostSplitChecks"
+        tray = read_csharp(host / "TrayProbe.cs", keep_literals=False)
+        self.assertIn("GetWindowThreadProcessId(_window", tray)
+        self.assertIn("pid != Environment.ProcessId", tray)
+        self.assertIn("ApartmentState.STA", tray)
+        self.assertIn("PostMessageW(_window", tray)
+        self.assertNotRegex(tray, r"\b(?:HWND_BROADCAST|SendInput|Process|SetSkydive)\b")
+        notice = read_csharp(host / "NoticeProbe.cs", keep_literals=False)
+        self.assertIn("new NotificationCenter(Path.Combine(root, name))", notice)
+        self.assertEqual(notice.count("ResetOnStartup("), 1)
+        self.assertNotIn("new NotificationCenter()", notice)
+        for name in ("Program.cs", "ProbeHost.cs"):
+            self.assertNotIn("ResetOnStartup", read_csharp(host / name, keep_literals=False))
 
     def test_ci_executes_both_isolated_outputs_before_packaging(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8-sig")

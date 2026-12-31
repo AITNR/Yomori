@@ -39,18 +39,41 @@ try
     {
         var first = await Task.WhenAny(calendar.Started, execution).WaitAsync(ct);
         await first;
-        await host.VisitAsync("wrong-version", ct);
-        var running = await host.VisitAsync("detach", ct) ?? throw new InvalidDataException();
-        var resumed = await host.VisitAsync("drop", ct) ?? throw new InvalidDataException();
-        if (running is not { Status: "dispatched", Starts: 1, Finishes: 0 } ||
-            string.IsNullOrEmpty(running.Claim) || execution.IsCompleted)
-            throw new InvalidOperationException("The simulated executor did not survive client exit");
-        CheckReattach(running, resumed, finished: false);
-        calendar.CompleteExecutor(); // No client is connected when the task finishes.
-        await execution.WaitAsync(ct);
-        await calendar.TickAsync(replay: true, ct);
-        var finished = await host.VisitAsync("detach", ct) ?? throw new InvalidDataException();
-        CheckReattach(resumed, finished, finished: true);
+        await TrayProbe.RunAsync(tray =>
+        {
+            var notices = new NoticeProbe(root, "notifications.json");
+            var initial = notices.Read(0);
+            tray.Wait(host.VisitAsync("wrong-version", initial, ct));
+            var running = Visit("detach", initial);
+            tray.CheckCallback();
+            var resumed = Visit("drop", initial);
+            if (running is not { Status: "dispatched", Starts: 1, Finishes: 0 } ||
+                string.IsNullOrEmpty(running.Claim) || execution.IsCompleted)
+                throw new InvalidOperationException("The simulated executor did not survive client exit");
+            CheckReattach(running, resumed, initial, finished: false);
+            tray.CheckCallback(recreate: true);
+            calendar.CompleteExecutor(); // No client is connected when the task finishes.
+            tray.Wait(execution);
+            notices.Complete(running.Batch, running.Claim);
+            var settled = notices.Read(3);
+            if (settled.PreviousId != initial.PreviousId) throw new InvalidOperationException("Lost read history");
+            tray.Wait(calendar.TickAsync(replay: true, ct));
+            var finished = Visit("drop", settled);
+            CheckReattach(resumed, finished, settled, finished: true);
+            notices.Complete(running.Batch, running.Claim); // Delayed duplicate after client loss.
+            CheckReattach(finished, Visit("detach", settled), settled, finished: true);
+            NoticeProbe.CheckSwitches(root);
+
+            Snapshot Visit(string action, NoticeHistory expected)
+            {
+                var history = notices.Read(expected.Unread);
+                if (history != expected) throw new InvalidOperationException("Notification IDs changed");
+                var visit = host.VisitAsync(action, history, ct);
+                tray.Wait(visit);
+                if (notices.Read(expected.Unread) != history) throw new InvalidOperationException("Client mutated history");
+                return visit.GetAwaiter().GetResult() ?? throw new InvalidDataException();
+            }
+        }, ct);
     }
     finally
     {
@@ -67,12 +90,12 @@ try
 }
 finally { Directory.Delete(root, recursive: true); }
 
-static void CheckReattach(Snapshot before, Snapshot after, bool finished)
+static void CheckReattach(Snapshot before, Snapshot after, NoticeHistory history, bool finished)
 {
     var expected = before with
     {
         Status = finished ? "completed" : "dispatched", Finishes = finished ? 1 : 0,
-        Mount = after.Mount, SimulatedFrame = after.SimulatedFrame
+        Mount = after.Mount, SimulatedFrame = after.SimulatedFrame, History = history
     };
     if (after != expected || after.Mount <= before.Mount || after.SimulatedFrame <= before.SimulatedFrame)
         throw new InvalidOperationException("Reattach did not preserve the run and replace its display lease");

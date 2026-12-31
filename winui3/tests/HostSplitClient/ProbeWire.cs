@@ -7,12 +7,13 @@ using Microsoft.Win32.SafeHandles;
 
 // Only the two isolated test executables share these messages. No production commands.
 internal sealed record Hello(int Version, string Action);
+internal sealed record NoticeHistory(string PreviousId, string? TaskId, string? ChannelId, string? BatchId, int Unread);
 internal sealed record Snapshot(int HostPid, Guid Epoch, string Batch, string Claim,
-    string Status, int Starts, int Finishes, long Connection, long Mount, long SimulatedFrame);
+    string Status, int Starts, int Finishes, long Connection, long Mount, long SimulatedFrame, NoticeHistory History);
 
 internal static class ProbeWire
 {
-    internal const int Version = 1;
+    internal const int Version = 2;
     internal const int MaxBytes = 4096;
 
     [DllImport("kernel32.dll", SetLastError = true)]

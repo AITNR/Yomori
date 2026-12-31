@@ -33,7 +33,7 @@ internal sealed class CalendarProbe
     internal Task Started => _started.Task;
     internal void CompleteExecutor() => _finish.SetResult();
 
-    internal Snapshot Read(Guid epoch, SurfaceMountToken mount, long frame)
+    internal Snapshot Read(Guid epoch, SurfaceMountToken mount, long frame, NoticeHistory history)
     {
         var run = _store.Read().Runs.Single();
         if (run.BatchId != _batch || run.ChannelId != "isolated" || run.SlotId != "slot")
@@ -41,7 +41,7 @@ internal sealed class CalendarProbe
         if (run.Status != "dispatched") throw new InvalidDataException("Expected dispatch evidence");
         var status = _ledger.IsFinalized ? _ledger.Results.Single() : run.Status;
         return new(Environment.ProcessId, epoch, _batch, run.Token, status, _starts, _ledger.Results.Count,
-            mount.ConnectionInstance, mount.MountGeneration, frame);
+            mount.ConnectionInstance, mount.MountGeneration, frame, history);
     }
 
     // Replaying the same interval with a fresh scheduler also exercises durable deduplication.

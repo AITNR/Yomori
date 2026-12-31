@@ -22,6 +22,11 @@ if (reply.Action != "ready") return 5;
 var snapshot = await ProbeWire.ReadAsync<Snapshot>(pipe, ct);
 if (snapshot.HostPid != hostPid || snapshot.Epoch == Guid.Empty || snapshot.Mount <= 0 ||
     snapshot.Connection <= 0 || snapshot.SimulatedFrame <= 0) return 6;
+var history = snapshot.History;
+if (history is null || string.IsNullOrEmpty(history.PreviousId) ||
+    (snapshot.Status == "completed"
+        ? history is not { Unread: 3, TaskId: not null, ChannelId: not null, BatchId: not null }
+        : history is not { Unread: 0, TaskId: null, ChannelId: null, BatchId: null })) return 8;
 Console.WriteLine(JsonSerializer.Serialize(snapshot));
 Console.Out.Flush();
 if (args[2] == "drop")

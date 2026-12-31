@@ -20,6 +20,11 @@
     <Compile Include="../../src/Yomori.App/Helpers/ObservableObject.cs" Link="Production/Helpers/ObservableObject.cs" />
     <Compile Include="../../src/Yomori.App/Helpers/KeywordHelper.cs" Link="Production/Helpers/KeywordHelper.cs" />
     <Compile Include="../../src/Yomori.App/Services/FailureLog.cs" Link="Production/Services/FailureLog.cs" />
+    <Compile Include="../../src/Yomori.App/Models/AppNotification.cs" Link="Production/Models/AppNotification.cs" />
+    <Compile Include="../../src/Yomori.App/Services/ArtifactFileWriter.cs" Link="Production/Services/ArtifactFileWriter.cs" />
+    <Compile Include="../../src/Yomori.App/Services/NotificationCenter.cs" Link="Production/Services/NotificationCenter.cs" />
+    <Compile Include="../../src/Yomori.App/Services/TrayIcon.cs" Link="Production/Services/TrayIcon.cs" />
+    <Compile Include="../../src/Yomori.App/Services/TrayNative.cs" Link="Production/Services/TrayNative.cs" />
     <Compile Include="../../src/Yomori.App/Services/CalendarStore.cs" Link="Production/Services/CalendarStore.cs" />
     <Compile Include="../../src/Yomori.App/Services/CalendarCoordinator.cs" Link="Production/Services/CalendarCoordinator.cs" />
     <Compile Include="../../src/Yomori.App/Application/Scheduling/CalendarSchedule.cs" Link="Production/Application/Scheduling/CalendarSchedule.cs" />
