@@ -81,6 +81,9 @@ internal sealed partial class HostState
         try
         {
             if (ShuttingDown) return Fail("closing");
+            // A request may have authenticated or waited for this gate before revocation.
+            if (McpMode == "off") return Fail("revoked");
+            write = write && McpMode == "write";
             if (tool == "yomori_status")
             {
                 Only("channel", "batch_id", "limit", "cursor");

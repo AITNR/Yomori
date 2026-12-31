@@ -38,10 +38,16 @@ internal sealed class WorkspaceMcp : IAsyncDisposable
         _listener.Start();
         _workers = Enumerable.Range(0, 4).Select(_ => ServeAsync()).ToArray();
     }
+    internal void Stop()
+    {
+        if (_cancel.IsCancellationRequested) return;
+        try { _cancel.Cancel(); }
+        finally { _listener.Close(); }
+    }
     public async ValueTask DisposeAsync()
     {
-        _cancel.Cancel();
-        _listener.Close();
+        Stop();
+
         await Task.WhenAll(_workers);
         _cancel.Dispose();
     }
@@ -59,7 +65,7 @@ internal sealed class WorkspaceMcp : IAsyncDisposable
                 var request = context.Request;
                 if (request.RawUrl != "/mcp/" || !LocalMcpAccess.Accept(request.LocalEndPoint, request.RemoteEndPoint,
                     _port, request.Headers["Host"], request.Headers["Origin"])) { response.StatusCode = 403; continue; }
-                if (!_access.Authorized(request.Headers["Authorization"])) { response.StatusCode = 401; continue; }
+                if (_state.McpMode == "off" || !_access.Authorized(request.Headers["Authorization"])) { response.StatusCode = 401; continue; }
                 if (request.HttpMethod != "POST") { response.StatusCode = 405; continue; }
                 if (!string.Equals(request.ContentType?.Split(';')[0].Trim(), "application/json", StringComparison.OrdinalIgnoreCase))
                     { response.StatusCode = 415; continue; }
@@ -104,7 +110,7 @@ internal sealed class WorkspaceMcp : IAsyncDisposable
                 return Ok(new { protocolVersion = v is "2025-03-26" or "2024-11-05" ? v : "2025-06-18",
                     capabilities = new { tools = new { listChanged = false } }, serverInfo = new { name = "Yomori.Host", version = "1.0" } });
             case "ping": return Ok(new { });
-            case "tools/list": return Ok(new { tools = HostState.McpTools(_write) });
+            case "tools/list": return Ok(new { tools = HostState.McpTools(_write && _state.McpMode == "write") });
             case "tools/call":
                 if (!Unique(p) || !p.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String)
                     return Error(id, -32602, "Invalid tool");

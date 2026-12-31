@@ -7,6 +7,8 @@ internal sealed partial class WorkspaceWindow
 {
     private readonly ToggleSwitch _loginTray = new() { Header = "登录 Windows 时启动此工作区托盘" };
     private readonly TextBlock _runtime = Text(13);
+    private readonly Button _revokeMcpWrites = new() { Content = "撤销 MCP 写权限", IsEnabled = false };
+    private readonly Button _closeMcp = new() { Content = "关闭本次 MCP 访问", IsEnabled = false };
     private readonly TextBlock _privacy = Text(13);
     private readonly TextBlock _operations = Text(13);
     private int _operationOffset;
@@ -22,6 +24,10 @@ internal sealed partial class WorkspaceWindow
                 await SavePreferenceAsync("revoke-upload", false);
         }));
         privacy.Children.Add(_runtime);
+        privacy.Children.Add(Row(_revokeMcpWrites, _closeMcp));
+        privacy.Children.Add(Text(13, "撤销后，已受理的任务继续运行。恢复权限需要重新启动后台并明确授权。"));
+        _revokeMcpWrites.Click += async (_, _) => await GuardAsync(() => RevokeMcpAsync(false));
+        _closeMcp.Click += async (_, _) => await GuardAsync(() => RevokeMcpAsync(true));
         privacy.Children.Add(Row(ButtonFor("查看操作记录", () => OperationsAsync(0)),
             ButtonFor("下一页", () => OperationsAsync(_operationOffset)),
             ButtonFor("收起", () => { _operations.Text = ""; _operationOffset = 0; return Task.CompletedTask; })));
@@ -31,8 +37,19 @@ internal sealed partial class WorkspaceWindow
             if (!_rendering) await GuardAsync(() => SavePreferenceAsync("startup", _loginTray.IsOn, View.Profile!.Policy!.Startup));
         };
     }
+    private async Task RevokeMcpAsync(bool all)
+    {
+        var epoch = View.Position.Epoch;
+        var action = all ? "关闭 MCP 访问" : "将 MCP 改为只读";
+        if (!await ConfirmGraphicsAsync(action + "？", "仅影响本次启动的工作区后台，已受理任务不会停止。恢复权限需要重启后台并重新授权。")) return;
+        await ReadAsync(new("revoke-mcp", Target: all ? "all" : "write", Enabled: false), epoch);
+        await RefreshAsync();
+        _message.Text = View.Position.Epoch == epoch ? "已" + action + "。" : "后台已重启，请检查当前权限。";
+    }
     private void RenderPolicy(WorkspacePolicy? policy)
     {
+        _revokeMcpWrites.IsEnabled = policy?.Mcp == "write";
+        _closeMcp.IsEnabled = policy?.Mcp is "read" or "write";
         _loginTray.IsEnabled = policy?.Startup is "on" or "off";
         _loginTray.IsOn = policy?.Startup == "on";
         if (policy == null) { _privacy.Text = _runtime.Text = "请使用配套版本的后端。"; return; }

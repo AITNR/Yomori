@@ -224,6 +224,19 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn("allowInput && !multi", read("Yomori.App/Views/WorkspaceDisplay.cs"))
         self.assertNotIn("manual-input", read("Yomori.Host/HostState.Mcp.cs"))
 
+    def test_mcp_revocation_is_one_way_and_rechecked_after_admission(self):
+        src = WINUI / "src/Yomori.Host"
+        api = (src / "HostState.Mcp.cs").read_text("utf8")
+        body = api.split("await _gate.WaitAsync(ct);", 1)[1]
+        self.assertLess(body.index('if (McpMode == "off")'), body.index('if (tool == "yomori_status")'))
+        self.assertLess(body.index('write = write && McpMode == "write"'), body.index('_owner.Stop('))
+        self.assertNotIn('"revoke-mcp"', api)
+        host = (src / "HostState.cs").read_text("utf8")
+        revocation = host.split('case "revoke-mcp":', 1)[1].split('case "cancel-auto-exit":', 1)[0]
+        self.assertNotIn('McpMode = "write"', revocation)
+        self.assertIn('StopMcp?.Invoke()', revocation)
+        self.assertIn('else if (McpMode == "write")', revocation)
+
     def test_hold_and_shortcuts_share_the_scoped_keyboard_path(self):
         src = WINUI / "src"
         read = lambda path: (src / path).read_text(encoding="utf-8")

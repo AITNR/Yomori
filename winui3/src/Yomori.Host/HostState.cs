@@ -100,7 +100,9 @@ internal sealed partial class HostState : IDisposable
         _autoClosing = _clock.GetTimestamp();
     }
     private readonly DateTimeOffset _started = DateTimeOffset.UtcNow;
-    internal string McpMode { get; set; } = "off";
+    private volatile string _mcpMode = "off";
+    internal string McpMode { get => _mcpMode; set => _mcpMode = value; }
+    internal Action? StopMcp { private get; set; }
     internal bool DesktopAllowed { get; private set; }
     internal bool? TrayInstalled { get; set; }
     internal bool TryExitWhenIdle()
@@ -234,6 +236,21 @@ internal sealed partial class HostState : IDisposable
                     }
                     catch (InvalidOperationException ex)
                     { return Failure(id, "invalid", "calendar-rule", ex.Message, "请检查日期或每周规则。"); }
+                case "revoke-mcp":
+                    // The pipe epoch scopes this one-way reduction. Never wait for HTTP workers under _gate.
+                    if (c.Enabled != false || c.Target is not ("write" or "all"))
+                        return Failure(id, "invalid", "mcp", "只能撤销已有授权。", "请选择撤销写权限或关闭访问。");
+                    if (c.Target == "all")
+                    {
+                        if (McpMode != "off") { McpMode = "off"; Changed("mcp-revoked", null); }
+                        StopMcp?.Invoke();
+                    }
+                    else if (McpMode == "write")
+                    {
+                        McpMode = "read";
+                        Changed("mcp-read-only", null);
+                    }
+                    return new(id, Position, ObjectId: McpMode);
                 case "cancel-auto-exit":
                     if (_autoExit is not { } pendingExit || _entries[pendingExit.Operation].Run?.Batch != c.Target)
                         return Failure(id, "stale", "exit", "此次自动退出已失效。", "请刷新工作区。");

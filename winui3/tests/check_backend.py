@@ -261,6 +261,47 @@ try:
     print("PASS MCP loopback, scoped permissions, preview, duplicate start, shared history and exact stop", flush=True)
     until(lambda: call("history")["History"][0], lambda r: r["State"] == "stopped")
     print("PASS real process, disconnect, persisted deduplication, history, notices and batch-scoped stop", flush=True)
+    # Begin a write while authorized. Complete its body only after the trusted client downgraded MCP.
+    state = call("snapshot")["Snapshot"]
+    mode_epoch = state["Position"]["Epoch"]
+    assert state["Profile"]["Policy"]["Mcp"] == "write"
+    call("revoke-mcp", epoch=str(uuid.uuid4()), Target="all", Enabled=False, error="resync")
+    call("revoke-mcp", Target="write", Enabled=True, error="invalid")
+    assert call("snapshot")["Snapshot"]["Profile"]["Policy"]["Mcp"] == "write"
+    delayed = http.client.HTTPConnection("127.0.0.1", mcp_port, timeout=10)
+    late_id = uuid.uuid4().hex
+    mutation = dict(inputs, action="disable", request_id=late_id, rule="daily")
+    payload = json.dumps(dict(jsonrpc="2.0", id=21, method="tools/call",
+                              params=dict(name="yomori_tasks", arguments=mutation))).encode()
+    try:
+        delayed.putrequest("POST", "/mcp/")
+        delayed.putheader("Content-Type", "application/json")
+        delayed.putheader("Authorization", "Bearer " + mcp_token)
+        delayed.putheader("Content-Length", str(len(payload)))
+        delayed.endheaders(payload[:-1])
+        assert call("revoke-mcp", epoch=mode_epoch, Target="write", Enabled=False)["ObjectId"] == "read"
+        delayed.send(payload[-1:])
+        denied = json.loads(delayed.getresponse().read())
+        assert denied["error"]["code"] == -32602 and not (root / "operations" / (late_id + ".json")).exists()
+    finally:
+        delayed.close()
+    assert call("snapshot")["Snapshot"]["Revision"] == state["Revision"]
+    tools = {t["name"]: t for t in rpc("tools/list")["result"]["tools"]}
+    assert tools["yomori_tasks"]["inputSchema"]["properties"]["action"]["enum"] == ["list", "preview"]
+    assert invoke("yomori_status", batch_id=second["batch_id"])["runs"]["items"][0]["state"] == "stopped"
+    assert call("revoke-mcp", epoch=mode_epoch, Target="all", Enabled=False)["ObjectId"] == "off"
+    assert call("revoke-mcp", epoch=mode_epoch, Target="write", Enabled=False)["ObjectId"] == "off"
+    # HTTP.sys can still serve a different registered prefix on that port. Never send the old token here.
+    probe = http.client.HTTPConnection("127.0.0.1", mcp_port, timeout=4)
+    try:
+        probe.request("POST", "/mcp/", "{}", {"Content-Type": "application/json"})
+        assert probe.getresponse().status in (400, 404, 503)
+    except (ConnectionRefusedError, ConnectionResetError, http.client.RemoteDisconnected):
+        pass
+    finally:
+        probe.close()
+    assert call("snapshot")["Snapshot"]["Profile"]["Policy"]["Mcp"] == "off"
+    print("PASS live MCP downgrade during pending request, read-only access, listener closed, original host retained", flush=True)
     finish.touch()
     now = datetime.now()
     due = now.replace(second=0, microsecond=0) + timedelta(minutes=1 if now.second < 55 else 2)

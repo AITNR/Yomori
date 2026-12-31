@@ -25,6 +25,7 @@ try
     state.AllowInput = args.Contains("--allow-input");
     state.McpMode = access == null ? "off" : args.Contains("--allow-mcp-write") ? "write" : "read";
     await using var mcp = access?.Start(state);
+    if (mcp != null) state.StopMcp = mcp.Stop;
     using var tray = args.Contains("--tray") ? new WorkspaceTray(workspaceId, () =>
     {
         if (!state.TryExitWhenIdle()) return false;
