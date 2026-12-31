@@ -44,7 +44,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
                     await Task.Delay(TimeSpan.FromSeconds(step.WaitSeconds), stop);
                     result = new("completed", null, null);
                 }
-                else result = await log.Panel.FollowAsync(work, i + 1, step, () => RunProcessAsync(step.File, step.Args, step.TimeoutMinutes, stop,
+                else result = await log.Panel.FollowAsync(work, i + 1, step, () => RunProcessAsync(work.Batch, step.File, step.Args, step.TimeoutMinutes, stop,
                     (process, token) => ChildrenAsync(work, i + 1, step, process, token), step.TimeoutAction, step.WaitMode, step.MonitorPath));
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { result = new("stopped", null, null); }
@@ -75,7 +75,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
             var timer = Stopwatch.StartNew();
             log.Record(work, index, "started", child: child);
             Completion result;
-            try { result = await RunProcessAsync(child.File, child.Args, 2, stop); }
+            try { result = await RunProcessAsync(work.Batch, child.File, child.Args, 2, stop); }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { result = new("stopped", null, null); }
             catch (Exception) { log.Record(work, index, "uncertain", timer.ElapsedMilliseconds, child: child); throw; }
             log.Record(work, index, result.State, timer.ElapsedMilliseconds, result.ExitCode, child);
@@ -133,7 +133,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
         }
     }
 
-    private async Task<Completion> RunProcessAsync(string file, string arguments, int timeout, CancellationToken stop,
+    private async Task<Completion> RunProcessAsync(string batch, string file, string arguments, int timeout, CancellationToken stop,
         Func<Process, CancellationToken, Task>? children = null, string timeoutAction = TimeoutActions.StopAll,
         string waitMode = WaitModes.DirectProcess, string? monitorPath = null)
     {
@@ -158,6 +158,13 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
         catch (System.ComponentModel.Win32Exception e)
         {
             return new("failed", null, $"启动本机程序失败，系统错误 {e.NativeErrorCode}。");
+        }
+        try { log.Remember(batch, process); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or
+            System.ComponentModel.Win32Exception or System.Text.Json.JsonException)
+        {
+            // Failure to add recovery evidence must not abandon ownership of a live launcher.
+            FailureLog.Write("workspace.recovery-stamp", error, batch, localOnly: true);
         }
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(stop);
         if (timeout > 0) limit.CancelAfter(TimeSpan.FromMinutes(timeout));

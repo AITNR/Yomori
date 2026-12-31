@@ -418,6 +418,7 @@ internal sealed partial class WorkspaceWindow : Window
         var epoch = View.Position.Epoch;
         var record = await _client.SendAsync(new("operation", op), epoch, _closed.Token);
         if (record.Error?.Code != "uncertain") throw new InvalidOperationException("记录已改变，请刷新。");
+        if (record.Error.Stage == "process-observation") throw new InvalidOperationException(record.Error.Message);
         var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "确认已核实工作区和原进程",
             Content = $"操作 {op}\n批次 {record.Run?.Batch ?? "未记录"}\n请先确认原进程已退出并检查保存的数据。原结果仍记为未知，不会重新启动。核实后需手动结束维护。",
             PrimaryButtonText = "已核实且原进程已退出", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };

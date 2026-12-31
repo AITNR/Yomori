@@ -219,6 +219,8 @@ internal sealed partial class HostState : IDisposable
         bool uncertain = Unresolved(entry);
         var error = uncertain ? new Fault("uncertain", "recovery", "操作已记录，执行结果待核实。", "请核实原进程，不要重复启动。", true) : entry.Error;
         var run = uncertain && entry.Run is { } previous ? Interrupted(previous) : entry.Run;
+        if (uncertain && run != null && _activity.RecoveryHold(run.Batch) is { } hold)
+            error = new Fault("uncertain", "process-observation", hold, "请保留维护状态并稍后重试。", true);
         return new(id, Position, error, Run: run, ObjectId: entry.ObjectId, Revision: entry.Revision,
             Package: _packages.View?.Operation == entry.Intent.Operation ? _packages.View : entry.Package);
     }
@@ -268,7 +270,7 @@ internal sealed partial class HostState : IDisposable
             if (id == Guid.Empty || c == null || c.Gesture != null || (c.LogOptions != null && c.Method != "task-log") || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
                 (c.Endpoint != null) != (c.Method == "channel-target") || c.Endpoint?.Account?.Length > 128 || c.Endpoint?.Host?.Length > 160 ||
                 c.Channel?.Length > 64 || c.FromChannel?.Length > 64 || c.Scope?.Length > 10 || c.Version?.Length > 64 || c.Child?.Length > 64 ||
-                c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > (c.Method is "arguments" or "grant-arguments" ? 2048 : 120) || c.FinishGeneration?.Length > 180 || c.Executable?.Length > 180 || c.Time?.Length > 5)
+                c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > (c.Method is "arguments" or "grant-arguments" ? 2048 : 120) || (c.FinishGeneration != null && c.Method != "queue-finish") || c.FinishGeneration?.Length > 180 || c.Executable?.Length > 180 || c.Time?.Length > 5)
                 return Failure(id, "invalid", "request", "无效请求。", "请核对参数。");
             switch (c.Method)
             {
@@ -369,6 +371,8 @@ internal sealed partial class HostState : IDisposable
                         return Failure(id, "busy", "input", "原输入的释放结果未知。", "请先断开该工作区画面并核实远端按键状态。");
                     if (prior.State == "acknowledged") return new(id, Position, Run: prior.Run);
                     if (!Unresolved(prior)) return Failure(id, "stale", "recovery", "记录无需处置。", "请刷新。");
+                    if (prior.Run is { } interrupted && _activity.RecoveryHold(interrupted.Batch) is { } reason)
+                        return Failure(id, "busy", "recovery", reason, "保留维护状态，核实后重试。", true);
                     // Never manufacture a successful settlement, retry the write, or free a calendar claim.
                     var acknowledged = prior with { State = "acknowledged",
                         Run = prior.Run == null ? null : Interrupted(prior.Run) with { State = "acknowledged", Finished = null,

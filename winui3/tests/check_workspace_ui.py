@@ -397,6 +397,12 @@ def interrupted_rollback(candidate, scratch, worker):
                 pid, = starts.read_text().splitlines()
                 child = _winapi.OpenProcess(0x00101000, False, int(pid))  # synchronize + query only
                 assert _winapi.WaitForSingleObject(child, 0) == 258 and running['State'] == 'running'
+                evidence = data / 'logs' / (running['Batch'] + '.steps.processes.json')
+                while not evidence.exists():
+                    assert time.monotonic() < limit, 'worker stamp missing'
+                    time.sleep(.1)
+                stamp, = json.loads(evidence.read_text())
+                assert stamp['Pid'] == int(pid) and stamp['Batch'] == running['Batch'] and stamp['StartedUtc'] > 0
                 server.kill()
                 server.wait(timeout=15)
                 before = protected()
@@ -411,6 +417,11 @@ def interrupted_rollback(candidate, scratch, worker):
             request('resume', error='busy')
             assert protected() == before and starts.read_text().splitlines() == [pid]
             if stage == 'restored':
+                denied = request('acknowledge-interruption', Operation=intent['Operation'],
+                                 Target=running['Batch'], Enabled=True, error='busy')
+                assert pid in denied['Error']['Message'] and protected() == before
+                assert _winapi.WaitForSingleObject(child, 0) == 258 and starts.read_text().splitlines() == [pid]
+                print('PASS live original PID blocked acknowledgement after rollback', pid, flush=True)
                 finish.touch()
                 assert _winapi.WaitForSingleObject(child, 15000) == 0 and _winapi.GetExitCodeProcess(child) == 0
                 acknowledgement = request('acknowledge-interruption', Operation=intent['Operation'],

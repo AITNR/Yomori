@@ -23,6 +23,53 @@ public sealed class ExecutionLog(Workspace workspace, TimeProvider clock)
     private readonly List<ActivityRow> _stats = [];
     private string? _batch;
     private long _sequence;
+    // Recovery evidence is read-only. A PID by itself never confers control of a process.
+    private sealed record ProcessStamp(string Batch, int Pid, long StartedUtc, int Session);
+    private readonly object _processGate = new();
+    private string ProcessPath(string batch) => Path.ChangeExtension(PathFor(batch), "processes.json");
+    public void Remember(string batch, System.Diagnostics.Process process)
+    {
+        if (process.HasExited) return;
+        using var controller = System.Diagnostics.Process.GetCurrentProcess();
+        var stamp = new ProcessStamp(batch, process.Id, process.StartTime.ToUniversalTime().Ticks, controller.SessionId);
+        lock (_processGate)
+        {
+            var file = ProcessPath(batch);
+            var records = File.Exists(file) ? Workspace.Load<List<ProcessStamp>>(file) : new List<ProcessStamp>();
+            records.Add(stamp);
+            Workspace.Save(file, records);
+        }
+    }
+    public string? RecoveryHold(string batch)
+    {
+        var path = ProcessPath(batch);
+        try
+        {
+            if (!File.Exists(path)) return null;
+            var records = Workspace.Load<ProcessStamp[]>(path);
+            if (records.Length == 0) return "原进程记录为空，请检查工作区记录。";
+            foreach (var stamp in records)
+            {
+                if (stamp == null || stamp.Batch != batch || stamp.Pid <= 0 || stamp.StartedUtc <= 0 || stamp.Session < 0)
+                    return "原进程记录不完整，请检查工作区记录。";
+                try
+                {
+                    using var process = System.Diagnostics.Process.GetProcessById(stamp.Pid);
+                    if (!process.HasExited && process.StartTime.ToUniversalTime().Ticks == stamp.StartedUtc &&
+                        process.SessionId == stamp.Session && !process.HasExited)
+                        return $"原批次的本机进程 {stamp.Pid} 仍在运行，请等待它退出后再次核实。";
+                }
+                catch (ArgumentException) { continue; } // PID no longer present
+            }
+            return null;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or
+            System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            FailureLog.Write("workspace.recovery-observe", error, batch, localOnly: true);
+            return "暂时无法核对原批次进程，请检查读取权限和记录后重试。";
+        }
+    }
     public WorkspaceLogs Panel { get; } = new(workspace);
     public long Sequence => Interlocked.Read(ref _sequence) + Panel.Sequence;
     private string PathFor(string batch) => Path.Combine(workspace.Root, "logs", Guid.ParseExact(batch, "N").ToString("N") + ".steps.json");

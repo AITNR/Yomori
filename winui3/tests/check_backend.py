@@ -526,6 +526,19 @@ try:
     write("start", 5, Target=slot, error="busy")
     call("acknowledge-interruption", Operation=op, Target="other", Enabled=True, error="invalid")
     call("acknowledge-interruption", Operation=op, Target=running["Batch"], error="invalid")
+    stamp_file = root / "logs" / (running["Batch"] + ".steps.processes.json")
+    original_stamps = stamp_file.read_bytes()
+    original_stamp, = json.loads(original_stamps)
+    assert original_stamp["Batch"] == running["Batch"] and original_stamp["Pid"] > 0
+    stamp_file.write_text("[")
+    call("acknowledge-interruption", Operation=op, Target=running["Batch"], Enabled=True, error="busy")
+    stamp_file.write_text(json.dumps([dict(original_stamp, Batch=uuid.uuid4().hex)]))
+    call("acknowledge-interruption", Operation=op, Target=running["Batch"], Enabled=True, error="busy")
+    stamp_file.write_text(json.dumps([dict(original_stamp, Pid=process.pid, StartedUtc=1)]))
+    assert call("operation", Operation=op, error="uncertain")["Error"]["Stage"] == "recovery"
+    assert process.poll() is None and count() == 3
+    stamp_file.write_bytes(original_stamps)
+    print("PASS malformed and wrong batch evidence blocked, reused PID ignored", flush=True)
     for _ in range(2):
         assert call("acknowledge-interruption", Operation=op, Target=running["Batch"], Enabled=True)["Run"]["State"] == "acknowledged"
     close()
