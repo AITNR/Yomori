@@ -21,13 +21,15 @@ internal sealed class HostState
     private readonly Dictionary<Guid, Entry> _entries = new();
     private readonly Queue<Change> _tail = new();
     private readonly bool _allowLocal;
-    private readonly WorkspaceAgent? _agent;
+    private readonly WorkspaceAgents? _agent;
     private readonly WorkspaceDesktop _desktop;
     private readonly DesktopTarget? _target;
     private DesktopInstance? _window;
     private DesktopView? Desktop => (_window?.Target ?? _target) is { } t
         ? new(t.Host, t.Port, t.User, t.Width, t.Height, _window?.Pid, _window?.Created) : null;
-    private bool _online;
+    private readonly Dictionary<string, bool> _online = new();
+    private string? _today;
+    private string DayKey => _clock.GetLocalNow().ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
     private readonly string _settingsPath, _holdPath;
     private Settings _settings;
     private long _sequence;
@@ -52,11 +54,16 @@ internal sealed class HostState
     private bool Unresolved(Entry entry) => entry.State is "pending" or "uncertain" ||
         (entry.State == "running" && _active != entry.Intent.Operation);
     private Guid? FirstUnresolved => _entries.Values.Where(Unresolved).Select(e => (Guid?)e.Intent.Operation).Order().FirstOrDefault();
+    private static RunInfo Interrupted(RunInfo run) => run with
+    {
+        State = "uncertain", Finished = null, ExitCode = null,
+        Channels = run.Channels?.Select(c => c.State == "running" ? c with { State = "uncertain" } : c).ToArray()
+    };
     private IEnumerable<RunInfo> Runs => _entries.Values.Where(e => e.Run != null)
-        .Select(e => Unresolved(e) ? e.Run! with { State = "uncertain", Finished = null, ExitCode = null } : e.Run!)
+        .Select(e => Unresolved(e) ? Interrupted(e.Run!) : e.Run!)
         .OrderByDescending(r => r.Started);
 
-    internal HostState(Workspace workspace, bool allowLocal, TimeProvider clock, WorkspaceAgent? agent, bool allowDesktop)
+    internal HostState(Workspace workspace, bool allowLocal, TimeProvider clock, WorkspaceAgents? agent, bool allowDesktop)
     {
         _workspace = workspace;
         _desktop = new WorkspaceDesktop(workspace);
@@ -121,7 +128,7 @@ internal sealed class HostState
     {
         bool uncertain = Unresolved(entry);
         var error = uncertain ? new Fault("uncertain", "recovery", "操作已记录，执行结果待核实。", "请核实原进程，不要重复启动。", true) : entry.Error;
-        var run = uncertain && entry.Run is { } previous ? previous with { State = "uncertain", Finished = null, ExitCode = null } : entry.Run;
+        var run = uncertain && entry.Run is { } previous ? Interrupted(previous) : entry.Run;
         return new(id, Position, error, Run: run, ObjectId: entry.ObjectId, Revision: entry.Revision);
     }
     internal async Task<Reply> DispatchAsync(Request request, CancellationToken wait)
@@ -134,11 +141,23 @@ internal sealed class HostState
             if (request.Epoch != Epoch) return Failure(id, "resync", "identity", "后端已重启。", "请重新读取快照。");
             if (ShuttingDown) return Failure(id, "closing", "admission", "后端正在退出。", "请稍后重连。");
             if (id == Guid.Empty || c == null || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
-                c.Channel?.Length > 64 || c.Target?.Length > 160 || c.Name?.Length > 120 || c.Executable?.Length > 180 || c.Time?.Length > 5)
+                c.Channel?.Length > 64 || c.FromChannel?.Length > 64 || c.Scope?.Length > 10 ||
+                c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > 120 || c.Executable?.Length > 180 || c.Time?.Length > 5)
                 return Failure(id, "invalid", "request", "无效请求。", "请核对参数。");
             switch (c.Method)
             {
                 case "health": case "snapshot": return Project(id, c.Offset);
+                case "calendar-rule":
+                    try
+                    {
+                        var doc = _calendar.Read();
+                        var slots = LocalCalendar.Rule(doc, c.Scope);
+                        return new(id, Position, Calendar: new(c.Scope ?? "daily", slots != null, doc.Revision,
+                            slots?.Skip(c.Offset).Take(Protocol.PageSize).Select(ProjectSlot).ToArray() ?? []),
+                            More: slots?.Count - c.Offset > Protocol.PageSize);
+                    }
+                    catch (InvalidOperationException ex)
+                    { return Failure(id, "invalid", "calendar-rule", ex.Message, "请检查日期或每周规则。"); }
                 case "changes":
                     if (c.After is not { } cursor || cursor.Epoch != Epoch || cursor.Sequence > _sequence ||
                         cursor.Sequence < _sequence - _tail.Count)
@@ -155,7 +174,7 @@ internal sealed class HostState
                     if (!Unresolved(prior)) return Failure(id, "stale", "recovery", "记录无需处置。", "请刷新。");
                     // Never manufacture a successful settlement, retry the write, or free a calendar claim.
                     var acknowledged = prior with { State = "acknowledged",
-                        Run = prior.Run == null ? null : prior.Run with { State = "acknowledged", Finished = null,
+                        Run = prior.Run == null ? null : Interrupted(prior.Run) with { State = "acknowledged", Finished = null,
                             ExitCode = null, Reason = "已人工核实中断，原结果未知。" },
                         Error = new Fault("interrupted", "recovery", "原操作结果未知，已人工核实。", "请检查工作区当前数据。") };
                     Workspace.Save(_holdPath, c.Operation);
@@ -193,11 +212,12 @@ internal sealed class HostState
                     Changed(c.Method, null);
                     return new(id, Position);
                 case "stop":
-                    if (c.Target == null || !_owner.Stop(c.Target))
-                        return Failure(id, "stale", "stop", "该批次未运行。", "请刷新后核对批次。");
+                    if (c.Target == null || !_owner.Stop(c.Target, c.Channel))
+                        return Failure(id, "stale", "stop", "该批次或通道未运行。", "请刷新后核对批次。");
                     Changed("stop-requested", c.Target);
                     return new(id, Position, ObjectId: c.Target);
                 case "open-desktop":
+                case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
                 case "undo": case "delete-task": case "delete-slot": case "import-calendar":
                 case "save-task": case "save-slot": case "automatic": case "settings": case "read-notice": case "start":
                     return Write(id, c, false);
@@ -206,19 +226,25 @@ internal sealed class HostState
         }
         finally { _gate.Release(); }
     }
+    private static SlotInfo ProjectSlot(Yomori.Models.CalendarSlot slot) => new(slot.Id, slot.Time,
+        slot.Queues.SelectMany(q => q.Entries).Select(e => e.TaskId).ToArray(), slot.Queues.Select(q => q.ChannelId).ToArray(),
+        slot.Queues.Select(q => new QueueInfo(q.ChannelId, q.Enabled, q.Entries.Select(e => e.TaskId).ToArray())).ToArray());
     private Reply Project(Guid id, int offset)
     {
         var doc = _calendar.Read();
-        var slots = doc.Resolve(DateOnly.FromDateTime(_clock.GetLocalNow().LocalDateTime));
+        var now = _clock.GetLocalNow();
+        var slots = doc.Resolve(DateOnly.FromDateTime(now.DateTime));
+        var agents = _agent?.All.Select(a => new AgentInfo(a.Channel, a.Online)).ToArray() ?? [];
+        var first = agents.FirstOrDefault();
         var tasks = doc.Library.Where(t => !t.Archived).ToList();
         var view = new Snapshot(Position, doc.Revision, doc.CalendarMode, _settings,
             tasks.Skip(offset).Take(Protocol.PageSize).Select(t => new TaskInfo(t.Id, t.Task.Name, t.Task.Enabled,
                 t.Version, Path.GetFileName(t.Task.ScriptPath))).ToArray(),
-            slots.Skip(offset).Take(Protocol.PageSize).Select(s => new SlotInfo(s.Id, s.Time,
-                s.Queues.SelectMany(q => q.Entries).Select(e => e.TaskId).ToArray(), s.Queues.Select(q => q.ChannelId).ToArray())).ToArray(),
+            slots.Skip(offset).Take(Protocol.PageSize).Select(ProjectSlot).ToArray(),
             _active is Guid active ? _entries[active].Run : null, Runs.FirstOrDefault(), _inbox.Center.UnreadCount,
             _maintenance, _warning ?? (_allowLocal ? null : "未授权运行本机程序。"), FirstUnresolved, _allowLocal,
-            TrayInstalled, _calendar.LastEdit(doc.Revision), _agent?.Channel, _agent?.Online == true, Desktop);
+            TrayInstalled, _calendar.LastEdit(doc.Revision), first?.Channel, first?.Online == true, Desktop,
+            agents, now.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture));
         return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);
     }
     private Reply Busy(Guid id) => Failure(id, "busy", "admission", "当前有任务或处于维护状态。", "请先核对当前批次及维护状态。");
@@ -253,8 +279,10 @@ internal sealed class HostState
                     Changed("desktop-open", entry.ObjectId);
                     return Describe(id, entry);
                 case "save-task": case "save-slot": case "automatic": case "undo":
+                case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
                 case "delete-task": case "delete-slot": case "import-calendar":
-                    key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled, c.Channel ?? "");
+                    key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled,
+                        c.Channel ?? "", c.Scope, c.FromChannel, c.Index, c.Destination);
                     break;
                 case "settings":
                     var settings = new Settings(checked(revision + 1), c.Enabled ?? throw new InvalidOperationException("缺少开关值。"));
@@ -268,10 +296,13 @@ internal sealed class HostState
                     break;
                 case "start":
                     var batch = Guid.NewGuid().ToString("N");
-                    _owner.Start(batch, c.Target ?? "", revision, automatic, work =>
+                    _owner.Start(batch, c.Target ?? "", revision, automatic, plans =>
                     {
-                        entry = entry with { Run = new(c.Operation, batch, work.Slot, "running", _clock.GetUtcNow(), Claim: work.Claim,
-                            Channel: work.Channel, CommandId: work.Command, Generation: work.Generation),
+                        var work = plans[0];
+                        var channels = plans.Select(w => new ChannelRun(w.Channel, w.Claim, w.Command, w.Generation, "running")).ToArray();
+                        entry = entry with { Run = new(c.Operation, batch, work.Slot, "running", _clock.GetUtcNow(), Claim: plans.Count == 1 ? work.Claim : null,
+                            Channel: plans.Count == 1 ? work.Channel : "", CommandId: plans.Count == 1 ? work.Command : null,
+                            Generation: plans.Count == 1 ? work.Generation : null, Channels: channels),
                             State = "running", ObjectId = batch, Revision = revision };
                         Save(entry);
                     }, (b, result) => _ = FinishAsync(b, result));
@@ -296,19 +327,35 @@ internal sealed class HostState
             return Failure(id, "uncertain", c.Method, "操作中断，结果待核实。", "请先查询原操作。", true);
         }
     }
-    private async Task FinishAsync(string batch, Completion result)
+    private static int Severity(ChannelRun channel) => channel.State switch
+    {
+        "completed" => 0, "stopped" => 1, "timeout" => 2, "failed" => 3, _ => 4
+    };
+    private async Task FinishAsync(Work work, Completion result)
     {
         await _gate.WaitAsync();
         try
         {
-            if (_active is not Guid operation || !_owner.Settle(batch, result)) return;
+            if (_active is not Guid operation || !_owner.Settle(work, result, out var final)) return;
             var entry = _entries[operation];
-            var run = entry.Run! with { State = result.State, Finished = _clock.GetUtcNow(), ExitCode = result.ExitCode, Reason = result.Reason };
+            var now = _clock.GetUtcNow();
+            var channels = entry.Run!.Channels!.Select(c => c.Channel == work.Channel && c.Claim == work.Claim
+                ? c with { State = result.State, Finished = now, ExitCode = result.ExitCode, Reason = result.Reason } : c).ToArray();
+            var run = entry.Run with { Channels = channels };
+            if (!final)
+            {
+                Save(entry with { Run = run });
+                Changed("channel-settled", work.Channel);
+                return;
+            }
             _active = null;
-            Save(entry with { Run = run, State = result.State });
-            if (result.State == "uncertain") Block();
-            Changed("settled", batch);
-            if (_settings.Notifications) _inbox.Completed(batch, result);
+            if (channels.Any(c => c.State == "running")) throw new InvalidDataException("通道结果缺失。");
+            var worst = channels.MaxBy(Severity)!;
+            run = run with { State = worst.State, Finished = now, ExitCode = worst.ExitCode, Reason = worst.Reason };
+            Save(entry with { Run = run, State = run.State });
+            if (run.State == "uncertain") Block();
+            Changed("settled", work.Batch);
+            if (_settings.Notifications) _inbox.Completed(work.Batch, new(run.State, run.ExitCode, run.Reason));
         }
         catch (Exception) { Block(); }
         finally { _gate.Release(); }
@@ -319,7 +366,16 @@ internal sealed class HostState
         try
         {
             if (_window is { } window && !_desktop.IsAlive(window)) RetireDesktop(window);
-            if (_agent != null && _online != _agent.Online) { _online = _agent.Online; Changed("agent", _agent.Channel); }
+            var today = DayKey;
+            if (_today != today) { if (_today != null) Changed("day", today); _today = today; }
+            if (_agent != null)
+                foreach (var agent in _agent.All)
+                {
+                    var online = agent.Online;
+                    if (_online.GetValueOrDefault(agent.Channel) == online) continue;
+                    _online[agent.Channel] = online;
+                    Changed("agent", agent.Channel);
+                }
             if (!_maintenance && !_blocked && !ShuttingDown && (_allowLocal || _agent != null))
                 await _calendar.AdvanceAsync(_clock.GetLocalNow(), (slot, revision) =>
                 {

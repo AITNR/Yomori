@@ -7,7 +7,7 @@ namespace Yomori.Backend.Windows;
 // This opt-in listener never deploys an agent, opens a desktop, or reads the ordinary installation's keys.
 public sealed class WorkspaceAgent : IDisposable
 {
-    private sealed record Target(string Channel, string Account, int Session, int Port);
+    internal sealed record Target(string Channel, string Account, int Session, int Port);
     private readonly Target _target;
     private readonly AgentSessionServer _server;
     private readonly FileStream _key;
@@ -16,15 +16,15 @@ public sealed class WorkspaceAgent : IDisposable
     private readonly Task _drain;
     public string Channel => _target.Channel;
     public bool Online => _server.IsOnline;
-    public WorkspaceAgent(Workspace workspace)
+    internal WorkspaceAgent(Workspace workspace, Target target, bool multiple)
     {
         _workspace = workspace;
-        _target = Workspace.Load<Target>(Path.Combine(workspace.Root, "agent-target.json"));
-        if (string.IsNullOrWhiteSpace(Channel) || Channel.Length > 64 || Channel == "local" ||
+        _target = target;
+        if (string.IsNullOrWhiteSpace(Channel) || Channel.Length > 64 || Channel.Equals("local", StringComparison.OrdinalIgnoreCase) ||
             Channel.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_')) || _target.Session <= 0 ||
             _target.Port is < 1024 or > 65535 || string.IsNullOrWhiteSpace(_target.Account))
             throw new InvalidDataException("独立通道配置不完整。");
-        var key = Path.Combine(workspace.Root, "agent.key");
+        var key = Path.Combine(workspace.Root, multiple ? $"agent-{Channel}.key" : "agent.key");
         Workspace.CheckPath(key);
         _key = File.Open(key, FileMode.Open, FileAccess.Read, FileShare.Read);
         try

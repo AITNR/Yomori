@@ -1,0 +1,148 @@
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Yomori.Contracts;
+using RuleView = Yomori.Contracts.CalendarView;
+
+namespace Yomori;
+
+internal sealed partial class WorkspaceWindow
+{
+    private readonly ComboBox _basis = new() { Header = "规则类型", Width = 140 };
+    private readonly TextBox _date = new() { Header = "指定日期", PlaceholderText = "yyyy-MM-dd", Width = 160, MaxLength = 10 };
+    private readonly TextBlock _ruleState = Text(14);
+    private readonly ComboBox _ruleSlots = new() { Header = "正在编辑的时段", Width = 350 };
+    private readonly ComboBox _entries = new() { Header = "队列中的任务", Width = 350 };
+    private readonly ComboBox _running = new() { Header = "正在运行的通道", Width = 260 };
+    private readonly ToggleSwitch _queueEnabled = new() { Header = "选中任务所在的队列" };
+    private string[] _channels = [], _runningChannels = [];
+    private string _scope = "daily";
+    private SlotInfo[] _editing = [];
+    private sealed record Item(string Channel, int Index, string Id, bool Enabled);
+    private Item[] _items = [];
+    private SlotInfo? EditingSlot => _editing.ElementAtOrDefault(_ruleSlots.SelectedIndex);
+    private Item? SelectedEntry => _items.ElementAtOrDefault(_entries.SelectedIndex);
+    private string TargetChannel => _channels.ElementAtOrDefault(_channel.SelectedIndex)
+        ?? throw new InvalidOperationException("请重新选择目标通道。");
+    private static string ChannelName(string id) => id.Length == 0 ? "本机" : id;
+    private string TaskName(string id) => View.Tasks.FirstOrDefault(t => t.Id == id)?.Name ?? id;
+    private string SlotLabel(SlotInfo slot) => (slot.Time ?? "手动") + " · " + string.Join(" / ",
+        (slot.Queues ?? []).Select(q => ChannelName(q.Channel) + (q.Enabled ? " " : "（禁用）") + string.Join("、", q.Tasks.Select(TaskName))));
+
+    private void AddRuleControls()
+    {
+        _basis.ItemsSource = new[] { "每日", "每周一", "每周二", "每周三", "每周四", "每周五", "每周六", "每周日", "指定日期" };
+        _basis.SelectedIndex = 0;
+        _date.IsEnabled = false;
+        _basis.SelectionChanged += (_, _) => _date.IsEnabled = _basis.SelectedIndex == 8;
+        _online.Children.Add(Row(_basis, _date, ButtonFor("载入规则", LoadRuleAsync)));
+        _online.Children.Add(_ruleState);
+        _online.Children.Add(Row(_ruleSlots, ButtonFor("设为休息日", () => OverrideAsync(true)),
+            ButtonFor("恢复继承", () => OverrideAsync(false))));
+        _ruleSlots.SelectionChanged += (_, _) => { if (!_rendering) RenderEntries(); };
+    }
+    private void AddQueueControls()
+    {
+        _online.Children.Add(Row(_entries, _queueEnabled));
+        _online.Children.Add(Text(13, "关闭后，该通道不参加所选时段。其他通道的任务不受影响。"));
+        _online.Children.Add(Row(ButtonFor("上移", () => EditEntryAsync("move-entry", -1)),
+            ButtonFor("下移", () => EditEntryAsync("move-entry", 1)),
+            ButtonFor("移至目标通道末尾", () => EditEntryAsync("move-entry")),
+            ButtonFor("移除任务", () => EditEntryAsync("remove-entry"))));
+        _online.Children.Add(Text(20, "今天的执行安排"));
+        _online.Children.Add(Row(_running, ButtonFor("停止所选通道", StopChannelAsync)));
+        _entries.SelectionChanged += (_, _) => { if (!_rendering) RenderQueue(); };
+        _queueEnabled.Toggled += async (_, _) =>
+        {
+            if (_rendering) return;
+            await GuardAsync(() => EditEntryAsync("toggle-queue"));
+            RenderQueue();
+        };
+    }
+    private async Task<RuleView> ReadRuleAsync(Snapshot view, string scope)
+    {
+        var slots = new List<SlotInfo>();
+        while (true)
+        {
+            var response = await ReadAsync(new("calendar-rule", Scope: scope, Offset: slots.Count), view.Position.Epoch);
+            var rule = response.Calendar;
+            if (rule == null || rule.Revision != view.Revision || rule.Scope != scope || (response.More && rule.Slots.Length == 0))
+                throw new InvalidOperationException("规则已改变，请刷新后重试。");
+            slots.AddRange(rule.Slots);
+            if (!response.More) return rule with { Slots = slots.ToArray() };
+        }
+    }
+    private async Task LoadRuleAsync()
+    {
+        RequireClean();
+        var scope = _basis.SelectedIndex switch { 0 => "daily", 8 => _date.Text.Trim(), _ => $"week-{_basis.SelectedIndex - 1}" };
+        RenderRule(await ReadRuleAsync(View, scope));
+    }
+    private void RenderRule(RuleView rule)
+    {
+        var old = EditingSlot?.Id;
+        var initial = _scope != rule.Scope || _editing.Length == 0;
+        _scope = rule.Scope;
+        string name = _scope == "daily" ? "每日" : _scope.StartsWith("week-", StringComparison.Ordinal)
+            ? "每周" + "一二三四五六日"[_scope[5] - '0'] : _scope;
+        _ruleState.Text = $"正在编辑 {name} · " + (!rule.Defined ? "沿用上层安排，添加时段将单独设置该规则" :
+            rule.Slots.Length == 0 ? (_scope == "daily" ? "暂无时段" : "休息日") : $"{rule.Slots.Length} 个时段");
+        _editing = rule.Slots;
+        _ruleSlots.ItemsSource = _editing.Select(SlotLabel).ToArray();
+        _ruleSlots.SelectedIndex = initial && _editing.Length > 0 ? 0 : Array.FindIndex(_editing, s => s.Id == old);
+        RenderEntries();
+    }
+    private void RenderEntries()
+    {
+        var old = SelectedEntry;
+        _items = (EditingSlot?.Queues ?? []).SelectMany(q => q.Tasks.Select((id, i) => new Item(q.Channel, i, id, q.Enabled))).ToArray();
+        _entries.ItemsSource = _items.Select(e => $"{ChannelName(e.Channel)} · {e.Index + 1}. {TaskName(e.Id)}").ToArray();
+        _entries.SelectedIndex = old == null && _items.Length > 0 ? 0 :
+            Array.FindIndex(_items, e => e.Channel == old?.Channel && e.Id == old.Id && e.Index == old.Index);
+        RenderQueue();
+    }
+    private void RenderQueue()
+    {
+        var prior = _rendering;
+        _rendering = true;
+        _queueEnabled.IsEnabled = SelectedEntry != null;
+        _queueEnabled.IsOn = SelectedEntry?.Enabled == true;
+        _rendering = prior;
+    }
+    private async Task OverrideAsync(bool rest)
+    {
+        RequireClean();
+        if (_scope == "daily") throw new InvalidOperationException("请先载入每周或指定日期规则。");
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = rest ? "清空这条规则并设为休息日？" : "删除这条规则并恢复继承？",
+            Content = _ruleState.Text, PrimaryButtonText = "确认", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+            await SendAsync(new(rest ? "rest-day" : "reset-rule", Guid.NewGuid(), View.Revision, Enabled: true, Scope: _scope));
+    }
+    private async Task EditEntryAsync(string method, int? delta = null)
+    {
+        RequireClean();
+        var slot = EditingSlot ?? throw new InvalidOperationException("请先选择要编辑的时段。");
+        var source = method == "append-entry" ? null : SelectedEntry ?? throw new InvalidOperationException("请先选择队列中的任务。");
+        var task = source?.Id ?? SelectedTask?.Id ?? throw new InvalidOperationException("请先从任务库选择任务。");
+        var channel = delta.HasValue || method is "remove-entry" or "toggle-queue" ? source!.Channel : TargetChannel;
+        int? position = source?.Index + delta;
+        if (position < 0 || position >= _items.Count(i => i.Channel == channel)) throw new InvalidOperationException("已在队列边界。");
+        await SendAsync(new(method, Guid.NewGuid(), View.Revision, slot.Id, task,
+            Enabled: method == "toggle-queue" ? _queueEnabled.IsOn : null, Channel: channel, Scope: _scope,
+            FromChannel: source?.Channel, Index: source?.Index, Destination: position));
+        if (method is "move-entry" or "append-entry")
+            _entries.SelectedIndex = Array.FindLastIndex(_items, e => e.Channel == channel && e.Id == task && (position == null || e.Index == position));
+    }
+    private void RenderRunning(RunInfo? run)
+    {
+        var old = _runningChannels.ElementAtOrDefault(_running.SelectedIndex);
+        _runningChannels = (run?.Channels ?? []).Where(c => c.State == "running").Select(c => c.Channel).ToArray();
+        _running.ItemsSource = _runningChannels.Select(ChannelName).ToArray();
+        _running.SelectedIndex = Array.IndexOf(_runningChannels, old);
+    }
+    private Task StopChannelAsync()
+    {
+        var channel = _runningChannels.ElementAtOrDefault(_running.SelectedIndex) ?? throw new InvalidOperationException("请选择正在运行的通道。");
+        var batch = View.Active?.Batch ?? throw new InvalidOperationException("批次已结束。");
+        return SendAsync(new("stop", Target: batch, Channel: channel));
+    }
+}

@@ -6,9 +6,10 @@ using Yomori.UseCases.Scheduling;
 
 namespace Yomori.Backend.Windows;
 
-public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, WorkspaceAgent? agent) : ICalendar
+public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, WorkspaceAgents? agent) : ICalendar
 {
     private readonly Workspace _workspace = workspace;
+    private readonly WorkspaceAgents? _agents = agent;
     private readonly string _directory = workspace.Root;
     private readonly CalendarStore _store = new(Path.Combine(workspace.Root, "daily_orchestration.v2.json"));
     private readonly CalendarScheduler _scheduler = new();
@@ -35,21 +36,24 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
         library.Save();
         return library.SelectedId ?? throw new InvalidDataException("任务未保存。");
     }
-    public string SaveSlot(long revision, string? slotId, string? taskId, string? time, bool? enabled, string channel)
+    public string SaveSlot(long revision, string? slotId, string? taskId, string? time, bool? enabled, string channel, string? scope)
     {
         var doc = Read();
         if (doc.Revision != revision || !doc.Library.Any(t => t.Id == taskId && !t.Archived))
             throw new InvalidOperationException("任务不存在或修订已改变。");
         if (time != null && !TimeOnly.TryParseExact(time, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out _))
             throw new InvalidOperationException("时段必须使用 HH:mm。");
-        if (channel.Length != 0 && channel != agent?.Channel) throw new InvalidOperationException("未启用此独立通道。");
-        var slot = slotId == null ? new CalendarSlot() : doc.Daily.Single(s => s.Id == slotId);
+        CheckChannel(channel);
+        var slots = Rule(doc, scope, create: true)!;
+        if (time != null && slots.Any(s => s.Id != slotId && s.Time == time))
+            throw new InvalidOperationException("该时刻已有安排，请追加到已有时段。");
+        var slot = slotId == null ? new CalendarSlot() : RequireSlot(slots, slotId);
         if (slotId != null && (slot.Queues.Count != 1 || slot.Queues[0].ChannelId != channel || slot.Queues[0].Entries.Count != 1))
             throw new InvalidOperationException("无法用单任务修改覆盖多通道或多任务时段。");
         if (slotId == null)
         {
             slot.Queues.Add(new CalendarQueue { ChannelId = channel, Entries = [new CalendarEntry { WaitSeconds = 0 }] });
-            doc.Daily.Add(slot);
+            slots.Add(slot);
         }
         slot.Time = time;
         slot.Queues[0].Entries[0].TaskId = taskId!;
@@ -69,7 +73,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
         if (document.Revision != revision || !_store.Save(document, revision)) throw new InvalidOperationException("日历已改变，请刷新。");
         _scheduler.AdvanceCalendarGeneration(reload: true);
     }
-    public Work Claim(string batch, string slot, long revision, bool automatic, DateTimeOffset now)
+    public IReadOnlyList<Work> Claim(string batch, string slot, long revision, bool automatic, DateTimeOffset now)
     {
         var doc = Read();
         var today = DateOnly.FromDateTime(now.LocalDateTime);
@@ -77,14 +81,32 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             CalendarExecutionScope.Date, out var selected);
         if (error != null || selected == null) throw new InvalidOperationException(error ?? "时段无效。");
         var queues = selected.Queues.Where(q => q.Enabled).ToList();
-        if (queues.Count != 1 || queues[0].Finish != "keep")
-            throw new InvalidOperationException("一次只支持一条保留连接的队列。");
-        var channel = queues[0].ChannelId;
+        if (queues.Count == 0 || queues.Any(q => q.Finish != "keep") ||
+            queues.Select(q => q.ChannelId).Distinct(StringComparer.OrdinalIgnoreCase).Count() != queues.Count)
+            throw new InvalidOperationException("请启用至少一条队列，核对重复通道和保留连接设置。");
+        // Validate every program and agent before the first durable claim.
+        var plans = queues.Select(queue => Prepare(queue, doc, batch, slot)).ToArray();
+        var claims = CalendarSchedule.Claim<Work>(plans, today, selected, now, w => w.Channel,
+            w => w.Steps.Select(step => step.Name), w => w.Channel.Length == 0 ? "本机" : w.Channel,
+            pending => _store.TryClaimMany(pending.Select(p => p.Run).ToArray(), revision,
+                allowHistoricalRepeat: !automatic, requireAll: true));
+        if (claims.Claims.Count != plans.Length) throw new InvalidOperationException("本时段已认领或计划已改变。");
+        var persisted = Read();
+        return claims.Claims.Select(pair =>
+        {
+            if (!CalendarCoordinator.CanContinueClaim(persisted, revision, pair.Run.Token, today, slot, pair.Plan.Channel, batch))
+                throw new InvalidDataException("认领已失效。");
+            return pair.Plan with { Claim = pair.Run.Token };
+        }).ToArray();
+    }
+    private Work Prepare(CalendarQueue queue, CalendarDocument doc, string batch, string slot)
+    {
+        var channel = queue.ChannelId;
         if (channel.Length == 0 && !allowLocal) throw new InvalidOperationException("未授权本机运行。");
-        string? generation = channel.Length == 0 ? null : agent?.Check(channel)
+        string? generation = channel.Length == 0 ? null : _agents?.Require(channel).Check(channel)
             ?? throw new InvalidOperationException("独立通道未启用。");
         var steps = new List<Launch>();
-        foreach (var entry in queues[0].Entries.Where(x => x.Enabled))
+        foreach (var entry in queue.Entries.Where(x => x.Enabled))
         {
             var item = doc.Library.SingleOrDefault(t => t.Id == entry.TaskId && !t.Archived);
             if (item == null) throw new InvalidOperationException("缺少任务定义。");
@@ -100,14 +122,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             steps.Add(new(path, task.TimeoutMinutes, entry.WaitSeconds, task.Name));
         }
         if (steps.Count == 0) throw new InvalidOperationException("没有启用的任务。");
-        var claims = CalendarSchedule.Claim<CalendarQueue>(queues, today, selected, now, q => q.ChannelId,
-            q => q.Entries.Where(e => e.Enabled).Select(e => e.TaskId), _ => channel.Length == 0 ? "本机" : channel,
-            pending => CalendarCoordinator.TryClaimMany(_store, pending, revision, automatic));
-        if (claims.Claims.Count != 1) throw new InvalidOperationException("本时段已认领或计划已改变。");
-        var run = claims.Claims[0].Run;
-        if (!CalendarCoordinator.CanContinueClaim(Read(), revision, run.Token, today, slot, channel, batch))
-            throw new InvalidDataException("认领已失效。");
-        return new(batch, slot, run.Token, steps, channel, generation, generation == null ? null : Guid.NewGuid().ToString("N"));
+        return new(batch, slot, "", steps, channel, generation, generation == null ? null : Guid.NewGuid().ToString("N"));
     }
     public void Bind(Work work)
     {

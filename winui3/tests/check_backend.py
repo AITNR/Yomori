@@ -248,8 +248,60 @@ try:
         (imported / "agent.key").write_text(to64(key_bytes))
         (imported / "agent-target.json").write_text(json.dumps(dict(Channel="test", Account="fixture", Session=42, Port=port)))
         command.append("--allow-agent")
-        boot(False)
-        remote = write("save-slot", edited["Revision"], Name=task, Channel="test")["ObjectId"]
+        (imported / "scripts" / "fixture.flag").touch()
+        boot()
+
+        def snap():
+            return call("snapshot")["Snapshot"]
+
+        def edit(method, **fields):
+            return write(method, snap()["Revision"], **fields)
+
+        def rule(scope):
+            return call("calendar-rule", Scope=scope)["Calendar"]
+
+        day = snap()["TodayKey"]
+        week = f"week-{datetime.fromisoformat(day).weekday()}"
+        assert not rule(day)["Defined"] and not rule(week)["Defined"]
+        call("calendar-rule", Scope="2025-02-29", error="invalid")
+        edit("rest-day", Scope=day, error="rejected")
+        edit("rest-day", Scope="daily", Enabled=True, error="rejected")
+        weekly = edit("save-slot", Name=task, Scope=week, Time="10:00")["ObjectId"]
+        assert [s["Id"] for s in snap()["Today"]] == [weekly]
+        edit("save-slot", Name=task, Scope=week, Time="10:00", error="rejected")
+        edit("rest-day", Scope=day, Enabled=True)
+        assert rule(day)["Defined"] and not snap()["Today"]
+        write("reset-rule", edited["Revision"], Scope=day, error="revision")
+        custom = edit("save-slot", Name=task, Scope=day)["ObjectId"]
+        assert [s["Id"] for s in snap()["Today"]] == [custom]
+        edit("reset-rule", Scope=day)
+        assert not rule(day)["Defined"] and snap()["Today"][0]["Id"] == weekly
+        edit("reset-rule", Scope=week)
+        assert len(snap()["Today"]) == 2
+        alt = edit("save-task", Name="alternate", Executable="HostWorker.exe")["ObjectId"]
+        mixed = edit("save-slot", Name=task)["ObjectId"]
+        edit("append-entry", Target=mixed, Name=alt)
+        edit("append-entry", Target=mixed, Name=task, Channel="test")
+
+        def queues():
+            return next(s for s in rule("daily")["Slots"] if s["Id"] == mixed)["Queues"]
+
+        original = queues()
+        assert [q["Tasks"] for q in original] == [[task, alt], [task]]
+        edit("move-entry", Target=mixed, FromChannel="", Index=0, Name=alt, Channel="test", error="rejected")
+        move = uuid.uuid4().hex
+        edit("move-entry", op=move, Target=mixed, FromChannel="", Index=1, Name=alt, Channel="test", Destination=0)
+        assert [q["Tasks"] for q in queues()] == [[task], [alt, task]]
+        edit("undo", Target=move)
+        assert queues() == original
+        edit("remove-entry", Target=mixed, Name=alt, FromChannel="", Index=1)
+        edit("toggle-queue", Target=mixed, Channel="test", Enabled=False)
+        assert not queues()[1]["Enabled"]
+        edit("toggle-queue", Target=mixed, Channel="test", Enabled=True)
+        edit("start", Target=mixed, error="rejected")
+        assert not (imported / "scripts" / "starts.txt").exists()
+        print("PASS weekly and date overrides, rest, inheritance, conflicts, ordered cross-channel undo and offline preflight", flush=True)
+        remote = edit("save-slot", Name=task, Channel="test")["ObjectId"]
         revision = call("snapshot")["Snapshot"]["Revision"]
         write("start", revision, Target=remote, error="rejected")
         assert not json.loads((imported / calendar).read_text(encoding="utf-8-sig"))["Runs"]
@@ -269,6 +321,32 @@ try:
             assert json.loads(reader.readline())["type"] == "hello_ok"
             # A fresh Rust agent does not send a synthetic idle frame.
             until(lambda: call("snapshot")["Snapshot"]["AgentOnline"], bool)
+            # The local worker holds until stopped. The remote peer remains in flight.
+            mixed_op = uuid.uuid4().hex
+            parallel = write("start", revision, Target=mixed, op=mixed_op)["Run"]
+            packet = json.loads(reader.readline())
+            local, remote_channel = parallel["Channels"]
+            assert local["Channel"] == "" and remote_channel["Channel"] == "test"
+            assert local["Claim"] != remote_channel["Claim"] and remote_channel["CommandId"] == packet["id"]
+            send("ack", packet["id"], ok=True)
+            receipt = imported / "scripts" / "starts.txt"
+            until(receipt.exists, bool)
+            assert write("start", revision, Target=mixed, op=mixed_op)["Run"] == parallel
+            call("stop", Target=parallel["Batch"], Channel="missing", error="stale")
+            assert not call("notices")["Notices"]
+            call("stop", Target=parallel["Batch"], Channel="")
+            partial = until(lambda: snap()["Active"], lambda r: r["Channels"][0]["State"] == "stopped")
+            assert partial["State"] == "running" and partial["Channels"][1]["State"] == "running"
+            call("stop", Target=parallel["Batch"], Channel="", error="stale")
+            assert not call("notices")["Notices"]
+            status(packet["id"], "done", "completed")
+            final = until(lambda: call("history")["History"][0], lambda r: r["State"] == "stopped")
+            assert [c["State"] for c in final["Channels"]] == ["stopped", "completed"]
+            assert len(call("notices")["Notices"]) == 1 and len(receipt.read_text().splitlines()) == 1
+            receipt.unlink()
+            runs = json.loads((imported / calendar).read_text(encoding="utf-8-sig"))["Runs"]
+            assert len(runs) == 2 and all(r["BatchId"] == parallel["Batch"] and r["Status"] == "dispatched" for r in runs)
+            print("PASS two claims, local stop while remote pending, one final, one notice", flush=True)
             for outcome in ("completed", "stopped", "uncertain"):
                 op = uuid.uuid4().hex
                 remote_run = write("start", revision, Target=remote, op=op)["Run"]
@@ -296,6 +374,35 @@ try:
         call("resume")
         close()
         print("PASS agent loopback: offline before claim, ACK, stale terminal, conditional stop, lost connection", flush=True)
+
+        ledger = imported / "operations" / (mixed_op + ".json")
+        interrupted = json.loads(ledger.read_text())
+        interrupted.update(State="running", Run=partial)
+        ledger.write_text(json.dumps(interrupted))
+        boot(False)
+        restored = call("operation", Operation=mixed_op, error="uncertain")["Run"]
+        assert [c["State"] for c in restored["Channels"]] == ["stopped", "uncertain"]
+        call("acknowledge-interruption", Operation=mixed_op, Target=parallel["Batch"], Enabled=True)
+        call("resume")
+        close()
+        target_path = imported / "agent-target.json"
+        target = json.loads(target_path.read_text())
+        target_path.unlink()
+        targets = imported / "agent-targets.json"
+        (imported / "agent-test.key").write_text(to64(key_bytes))
+        (imported / "agent-other.key").write_text(to64(os.urandom(32)))
+        with socket.socket() as reserve:
+            reserve.bind(("127.0.0.1", 0))
+            other = dict(target, Channel="other", Port=reserve.getsockname()[1], Session=43)
+        for duplicate in (dict(other, Session=42), dict(other, Port=port), dict(other, Channel="TEST")):
+            targets.write_text(json.dumps([target, duplicate]))
+            assert subprocess.run(command, timeout=12).returncode == 5
+        targets.write_text(json.dumps([target, other]))
+        boot(False)
+        assert [a["Channel"] for a in snap()["Agents"]] == ["test", "other"]
+        close()
+        targets.unlink()
+        print("PASS partial restart, duplicate target rejection and multiple listeners", flush=True)
 
         # The actual Rust binary and its unmodified Windows session and integrity checks run
         # on the disposable runner. Only the child's ProgramData points at the temporary copy.

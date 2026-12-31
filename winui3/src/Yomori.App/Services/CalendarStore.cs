@@ -111,7 +111,7 @@ public sealed class CalendarStore
     }
 
     public List<CalendarRun> TryClaimMany(IReadOnlyList<CalendarRun> runs, long expectedRevision,
-        bool allowHistoricalRepeat = false)
+        bool allowHistoricalRepeat = false, bool requireAll = false)
     {
         if (runs is null) throw new ArgumentNullException(nameof(runs));
         if (runs.Count == 0) return new List<CalendarRun>();
@@ -138,6 +138,7 @@ public sealed class CalendarStore
         // identity copies; return the original accepted requests, not normalized file objects.
         var decisions = CalendarRunRules.PlanStoredClaims(data.Runs.Select(ToStoredRun).ToArray(),
             pending.Select(item => ToStoredRun(item.Candidate)).ToArray(), allowHistoricalRepeat);
+        if (requireAll && (pending.Count != runs.Count || decisions.Any(d => !d.Accepted))) return [];
         var claimed = new List<CalendarRun>();
         for (var index = 0; index < pending.Count; index++)
         {

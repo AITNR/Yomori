@@ -14,7 +14,7 @@ try
 {
     using var installation = new FileStream(Environment.ProcessPath!, FileMode.Open, FileAccess.Read, FileShare.Read);
     using var workspace = new Workspace(workspaceId);
-    using var agent = args.Contains("--allow-agent") ? new WorkspaceAgent(workspace) : null;
+    using var agent = args.Contains("--allow-agent") ? new WorkspaceAgents(workspace) : null;
     var state = new HostState(workspace, args.Contains("--allow-local"), TimeProvider.System, agent, args.Contains("--allow-desktop"));
     var name = LocalPipe.Name(workspaceId, AppContext.BaseDirectory);
     using var closing = new CancellationTokenSource();

@@ -4,12 +4,12 @@ using Yomori.Services;
 
 namespace Yomori.Backend.Windows;
 
-public sealed class LocalExecutor(Workspace workspace, WorkspaceAgent? agent) : IExecutor
+public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent) : IExecutor
 {
     public async Task<Completion> ExecuteAsync(Work work, CancellationToken stop)
     {
         if (work.Channel.Length != 0)
-            return agent == null ? new("failed", null, "代理入口未启用。") : await agent.ExecuteAsync(work, stop);
+            return agent == null ? new("failed", null, "代理入口未启用。") : await agent.Require(work.Channel).ExecuteAsync(work, stop);
         foreach (var step in work.Steps)
         {
             await Task.Delay(TimeSpan.FromSeconds(step.WaitSeconds), stop);

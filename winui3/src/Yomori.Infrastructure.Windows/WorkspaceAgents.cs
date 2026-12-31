@@ -1,0 +1,33 @@
+namespace Yomori.Backend.Windows;
+
+public sealed class WorkspaceAgents : IDisposable
+{
+    private readonly Dictionary<string, WorkspaceAgent> _byId = new(StringComparer.Ordinal);
+    public IEnumerable<WorkspaceAgent> All => _byId.Values;
+    public WorkspaceAgent Require(string id) => _byId.TryGetValue(id, out var agent) ? agent :
+        throw new InvalidOperationException("未启用指定的独立通道。");
+    public WorkspaceAgents(Workspace workspace)
+    {
+        var path = Path.Combine(workspace.Root, "agent-targets.json");
+        var legacy = Path.Combine(workspace.Root, "agent-target.json");
+        var multiple = File.Exists(path);
+        if (multiple && File.Exists(legacy)) throw new InvalidDataException("请仅保留一套通道配置。");
+        WorkspaceAgent.Target[] targets = multiple ? Workspace.Load<WorkspaceAgent.Target[]>(path) :
+            [Workspace.Load<WorkspaceAgent.Target>(legacy)];
+        if (targets.Length is < 1 or > 32 || targets.Any(t => t == null) ||
+            targets.Select(t => t.Channel).Distinct(StringComparer.OrdinalIgnoreCase).Count() != targets.Length ||
+            targets.Select(t => t.Session).Distinct().Count() != targets.Length ||
+            targets.Select(t => t.Port).Distinct().Count() != targets.Length)
+            throw new InvalidDataException("通道列表为空、数量过多，或通道名、目标会话、监听端口重复。");
+        try
+        {
+            foreach (var target in targets) _byId.Add(target.Channel, new WorkspaceAgent(workspace, target, multiple));
+        }
+        catch { Dispose(); throw; }
+    }
+    public void Dispose()
+    {
+        foreach (var agent in All) agent.Dispose();
+        _byId.Clear();
+    }
+}
