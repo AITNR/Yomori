@@ -25,7 +25,7 @@ runs:
         "sha=$env:GITHUB_SHA run=$env:GITHUB_RUN_ID attempt=$env:GITHUB_RUN_ATTEMPT" | Set-Content "$probe/source.txt"
         & "$probe/host/HostSplitChecks.exe" | Tee-Object -FilePath "$probe/probe.log"
         if ($LASTEXITCODE -ne 0) { throw '无界面调度和重新接入验证失败' }
-        & cl.exe /nologo /std:c++20 /permissive- /EHsc /W4 /O2 /MT "/Fo$scratch/wgc.obj" "/Fe$probe/HostSplitWgc.exe" winui3/tests/host_split_wgc.cpp /link windowsapp.lib d3d11.lib user32.lib gdi32.lib
+        & cl.exe /nologo /std:c++20 /permissive- /EHsc /W4 /O2 /MT "/Fo$scratch/wgc.obj" "/Fe$probe/HostSplitWgc.exe" winui3/tests/host_split_wgc.cpp /link windowsapp.lib d3d11.lib user32.lib gdi32.lib dwmapi.lib
         if ($LASTEXITCODE -ne 0) { throw 'WGC 隔离测试构建失败' }
         & "$probe/HostSplitWgc.exe" | Tee-Object -FilePath "$probe/wgc.log"
         $wgcExit = $LASTEXITCODE

@@ -1,7 +1,8 @@
-// This executable owns its only capture target. No user-supplied window or desktop capture.
+// Each capture targets a window created here. No user-supplied window or desktop capture.
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11.h>
+#include <dwmapi.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
@@ -34,23 +35,44 @@ static LRESULT CALLBACK paint(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
 
 struct Fixture {
     HWND hwnd{};
-    Fixture() {
+    HWND child{};
+    const bool cloaked;
+    explicit Fixture(bool hidden) : cloaked(hidden) {
         WNDCLASSW wc{};
         wc.lpfnWndProc = paint;
         wc.hInstance = GetModuleHandleW(nullptr);
-        wc.lpszClassName = L"YomoriIsolatedWgc";
+        wc.lpszClassName = hidden ? L"YomoriCloakedWgc" : L"YomoriIsolatedWgc";
         winrt::check_bool(RegisterClassW(&wc));
         // Some WGC versions reject tool/no-activate styles. Use SW_SHOWNOACTIVATE at show time.
-        hwnd = CreateWindowExW(0, wc.lpszClassName, L"WGC test",
-            WS_POPUP, 32, 32, 320, 180, nullptr, nullptr, wc.hInstance, nullptr);
+        hwnd = CreateWindowExW(0, hidden ? L"STATIC" : wc.lpszClassName, L"WGC test",
+            WS_POPUP | WS_CLIPCHILDREN, 32, 32, 320, 180, nullptr, nullptr, wc.hInstance, nullptr);
         winrt::check_bool(hwnd != nullptr);
+    }
+    void show() {
+        if (cloaked) {
+            stage = "create-child";
+            child = CreateWindowExW(0, L"YomoriCloakedWgc", L"", WS_CHILD | WS_VISIBLE,
+                0, 0, 320, 180, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+            winrt::check_bool(child != nullptr);
+            stage = "cloak-before-show";
+            const BOOL cloak = TRUE;
+            check_hresult(DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak)));
+        }
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        verify();
     }
     ~Fixture() { if (hwnd) DestroyWindow(hwnd); }
     void verify() const {
         DWORD pid = 0;
         if (GetWindowThreadProcessId(hwnd, &pid) != GetCurrentThreadId() || pid != GetCurrentProcessId() ||
             !IsWindowVisible(hwnd)) throw std::runtime_error("not the original fixture window");
+        if (cloaked) {
+            DWORD state = 0;
+            check_hresult(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &state, sizeof(state)));
+            if (!(state & DWM_CLOAKED_APP) || GetParent(child) != hwnd ||
+                GetWindowThreadProcessId(child, &pid) != GetCurrentThreadId() || pid != GetCurrentProcessId())
+                throw std::runtime_error("lost DWM cloak or original child");
+        }
     }
     GraphicsCaptureItem target() const {
         auto interop = winrt::get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
@@ -62,7 +84,7 @@ struct Fixture {
     void draw(COLORREF next) const {
         verify();
         color = next;
-        winrt::check_bool(RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW));
+        winrt::check_bool(RedrawWindow(cloaked ? child : hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW));
     }
 };
 
@@ -170,6 +192,9 @@ struct Probe {
                 window.verify();
                 winrt::check_bool(SetWindowPos(window.hwnd, nullptr, 0, 0, 480, 270,
                     SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER));
+                if (window.cloaked)
+                    winrt::check_bool(SetWindowPos(window.child, nullptr, 0, 0, 480, 270,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER));
                 expect(window, pool, size, 480, 270, RGB(0, 255, 0), 0x00ff00, "resized");
             } else {
                 expect(window, pool, size, 480, 270, RGB(0, 0, 255), 0x0000ff, "reattached");
@@ -187,6 +212,25 @@ struct Probe {
     }
 };
 
+static void exercise(bool cloaked) {
+    stage = "window";
+    Fixture window(cloaked);
+    window.show();
+    window.draw(RGB(255, 0, 0));
+    std::printf("WGC fixture pid=%lu hwnd=%p child=%p cloaked=%d\n", GetCurrentProcessId(),
+        static_cast<void*>(window.hwnd), static_cast<void*>(window.child), int(cloaked));
+    Probe probe;
+    probe.attach(window, false);
+    window.draw(RGB(255, 255, 0));
+    probe.attach(window, true);
+    probe.bridge.Close();
+    window.verify();
+    winrt::check_bool(DestroyWindow(window.hwnd));
+    window.hwnd = nullptr;
+    if (window.child && IsWindow(window.child)) throw std::runtime_error("child window survived teardown");
+    std::printf("WGC released cloaked=%d\n", int(cloaked));
+}
+
 int main(int argc, char**) {
     if (argc != 1) return 1;
     try {
@@ -196,19 +240,9 @@ int main(int argc, char**) {
             return 2;
         }
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        stage = "window";
-        Fixture window;
-        window.draw(RGB(255, 0, 0));
-        std::printf("WGC fixture pid=%lu hwnd=%p\n", GetCurrentProcessId(), static_cast<void*>(window.hwnd));
-        Probe probe;
-        probe.attach(window, false);
-        window.draw(RGB(255, 255, 0));
-        probe.attach(window, true);
-        probe.bridge.Close();
-        window.verify();
-        winrt::check_bool(DestroyWindow(window.hwnd));
-        window.hwnd = nullptr;
-        std::puts("PASS WGC fixture: first, resize, stop, reattach, release");
+        exercise(false);
+        exercise(true);
+        std::puts("PASS WGC fixture: visible and cloaked, first, resize, stop, reattach, release");
         return 0;
     } catch (winrt::hresult_error const& error) {
         const auto code = error.code();

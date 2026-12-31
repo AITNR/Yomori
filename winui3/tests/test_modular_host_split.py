@@ -146,6 +146,17 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn("session.Close();\n        pool.Close();", native)
         self.assertLess(native.index("probe.attach(window, false)"), native.index("probe.attach(window, true)"))
 
+    def test_cloaked_capture_keeps_the_child_hidden_and_checks_ownership(self):
+        native = (TESTS / "host_split_wgc.cpp").read_text(encoding="utf-8-sig")
+        self.assertIn("exercise(false);", native)
+        self.assertIn("exercise(true);", native)
+        self.assertLess(native.index("DwmSetWindowAttribute(hwnd, DWMWA_CLOAK,"),
+                        native.index("ShowWindow(hwnd, SW_SHOWNOACTIVATE)"))
+        for evidence in ("WS_CHILD | WS_VISIBLE", "DWMWA_CLOAKED", "DWM_CLOAKED_APP",
+                         "GetParent(child) != hwnd", "GetWindowThreadProcessId(child, &pid)",
+                         "RedrawWindow(cloaked ? child : hwnd", "IsWindow(window.child)"):
+            self.assertIn(evidence, native)
+
     def test_ci_executes_both_isolated_outputs_before_packaging(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8-sig")
         job = ci.split("\n  calendar-v2:", 1)[1].split("\n  diagnostics:", 1)[0]
