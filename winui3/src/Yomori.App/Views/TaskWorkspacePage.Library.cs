@@ -59,6 +59,7 @@ public sealed partial class TaskWorkspacePage
 
     private void OnSearch(object sender, TextChangedEventArgs e)
     {
+        if (_workspaceView != null) { RenderWorkspaceList(); return; }
         if (_ready) RenderList();
     }
 

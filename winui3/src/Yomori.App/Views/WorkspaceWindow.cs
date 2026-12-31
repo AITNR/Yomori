@@ -88,7 +88,7 @@ internal sealed partial class WorkspaceWindow : Window
         _online.Children.Add(_setupStatus);
         AddProfileControls();
         AddPackageControls();
-        _online.Children.Add(Text(20, "任务与日历"));
+        _online.Children.Add(Row(Text(20, "任务与日历"), ButtonFor("任务库与今日安排", () => OpenTasksAsync(false))));
         _online.Children.Add(Row(_name, _scripts));
         _online.Children.Add(Row(ButtonFor("添加任务", () => SaveTaskAsync(false)), ButtonFor("保存所选任务", () => SaveTaskAsync(true)),
             ButtonFor("放弃草稿", DiscardAsync)));
@@ -295,6 +295,7 @@ internal sealed partial class WorkspaceWindow : Window
             var captions = view.Today.Select(SlotLabel).ToArray();
             _slots.ItemsSource = captions;
             _homeSource.Update(view, captions, history, activities);
+            _taskPage?.UpdateWorkspace(view);
             _slots.SelectedIndex = first && view.Today.Length > 0 ? 0 : Array.FindIndex(view.Today, s => s.Id == selectedSlot);
             var selectedRun = _runIds.ElementAtOrDefault(_runs.SelectedIndex) ?? _selectedRun;
             _runIds = history.Select(r => r.Batch).ToArray();
@@ -474,7 +475,7 @@ internal sealed partial class WorkspaceWindow : Window
     private Task StartAsync()
     {
         if (_slots.SelectedIndex < 0) throw new InvalidOperationException("请先选择时段。");
-        return SendAsync(new("start", Guid.NewGuid(), View.Revision, View.Today[_slots.SelectedIndex].Id));
+        return SendAsync(new("start", Guid.NewGuid(), View.Revision, View.Today[_slots.SelectedIndex].Id, Scope: View.TodayKey, Version: View.Profile?.Version));
     }
     private Task StopAsync() => SendAsync(new("stop", Target: View.Active?.Batch ?? throw new InvalidOperationException("当前没有活动批次。")));
     private async Task ShowRunAsync(Guid epoch)

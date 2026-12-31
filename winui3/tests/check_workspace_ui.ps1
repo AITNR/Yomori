@@ -36,9 +36,18 @@ function Invoke-WorkspaceButton([string]$Label) {
 }
 $null = Wait-WorkspaceElement $main '工作区首页'
 if ($Mode -eq 'normal') {
-    foreach ($pair in @(@('工作区首页','首页'), @('日志页','日志'), @('耗时统计','耗时统计'))) {
+    foreach ($pair in @(@('工作区首页','首页'), @('任务库与今日安排','任务与日历'), @('日志页','日志'), @('耗时统计','耗时统计'))) {
         Invoke-WorkspaceButton $pair[0]
         $window = Wait-WorkspaceElement ("Yomori · 工作区 " + $Workspace + ' · ' + $pair[1])
+        if ($pair[1] -eq '任务与日历') {
+            $title = $window.Current.Name
+            $null = Wait-WorkspaceElement $title '在工作区编辑'
+            $today = Wait-WorkspaceElement $title '今日安排'
+            $today.GetCurrentPattern([InvokePattern]::Pattern).Invoke()
+            $library = Wait-WorkspaceElement $title '工作区任务库'
+            $library.GetCurrentPattern([InvokePattern]::Pattern).Invoke()
+            $null = Wait-WorkspaceElement $title '复制到任务库'
+        }
         Write-Host "PASS page $($pair[1]) pid $Frontend"
     }
 }

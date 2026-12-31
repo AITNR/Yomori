@@ -26,7 +26,8 @@ internal interface ITaskDraftPage
 public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
 {
     private ICalendarPage VM => App.Calendar;
-    private readonly TaskEditorControl _form = new();
+    private readonly TaskEditorControl? _localForm;
+    private TaskEditorControl _form => _localForm ?? throw new InvalidOperationException("工作区使用独立任务编辑入口。");
     private readonly ViewMotion _workspaceMotion = new();
     private TaskLibrarySession _library = null!;
     private CalendarEditor _calendar = null!;
@@ -45,6 +46,7 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
 
     public TaskWorkspacePage()
     {
+        _localForm = new();
         InitializeComponent();
         _form.AttachLibrary(this);
         FormSlot.Content = _form;
@@ -99,6 +101,7 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
     protected override void OnNavigatedTo(NavigationEventArgs e)
     {
         base.OnNavigatedTo(e);
+        if (_workspaceAction != null) return;
         _page = e.Parameter as string ?? LibraryTag;
         LoadWorkspace();
     }
@@ -134,6 +137,7 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
 
     internal async Task<bool> SwitchPageAsync(string tag)
     {
+        if (_workspaceAction != null) return false;
         if (!_ready) { _page = tag; LoadWorkspace(); return true; }
         if (_page == tag) return true;
         if (_busy || _form.LibraryBusy) return false;
@@ -196,6 +200,7 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
 
     async Task<bool> ITaskDraftPage.SaveScriptSettingsDraftAsync()
     {
+        if (_workspaceAction != null) return true;
         if (_busy || _form.LibraryBusy) return false;
         if (_page == LibraryTag && Draft != null && !await SaveLibraryAsync()) return false;
         return !_calendar.IsDirty || await SaveCalendarAsync();
@@ -203,6 +208,7 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
 
     async Task<bool> ITaskDraftPage.TryLeaveScriptSettingsAsync()
     {
+        if (_workspaceAction != null) return true;
         if (_busy || _form.LibraryBusy) return false;
         if (_page == LibraryTag && !await LeaveLibraryAsync()) return false;
         if (!_calendar.IsDirty) return true;

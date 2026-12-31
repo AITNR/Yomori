@@ -15,6 +15,21 @@ from host_split_inventory import inventory
 
 
 class HostSplitChecks(unittest.TestCase):
+    def test_workspace_task_page_reuses_only_the_view_and_checks_current_identity(self):
+        views = WINUI / "src/Yomori.App/Views"
+        page = (views / "TaskWorkspacePage.Workspace.cs").read_text("utf8")
+        for forbidden in ("VM.", "App.Calendar", "TaskEditorControl", "TaskLibrarySession", "CalendarEditor", "MainViewModel"):
+            self.assertNotIn(forbidden, page)
+        self.assertIn("LocalNavigation.IsEnabled = LocalFilter.IsEnabled = LocalImport.IsEnabled = false", page)
+        constructor = (views / "TaskWorkspacePage.xaml.cs").read_text("utf8")
+        self.assertGreater(constructor.index("_localForm = new();"), constructor.index("public TaskWorkspacePage()"))
+        window = (views / "WorkspaceWindow.Pages.cs").read_text("utf8")
+        action = window.split("private async Task WorkspaceTaskActionAsync", 1)[1]
+        for check in ("RequireClean()", "basis.Position.Epoch", "basis.Revision != View.Revision", "basis.TodayKey != View.TodayKey",
+                      "basis.Profile?.Version", "q.Channel == channel && q.Enabled", "_taskPage != page"):
+            self.assertLess(action.index(check), action.index('SendAsync(new("start"'))
+        self.assertIn("Channel: channel, Scope: basis.TodayKey", action)
+
     def test_workspace_joins_only_matching_calendar_pages_and_pins_the_edit_target(self):
         src = WINUI / "src"
         client = (src / "Yomori.Client/HostClient.cs").read_text("utf8")

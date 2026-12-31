@@ -9,6 +9,72 @@ internal sealed partial class WorkspaceWindow
 {
     private readonly Dictionary<string, Window> _pages = [];
 
+    private Views.TaskWorkspacePage? _taskPage;
+
+    private Task OpenTasksAsync(bool today)
+    {
+        if (_pages.TryGetValue("tasks", out var existing))
+        {
+            _taskPage!.ShowWorkspaceTab(today);
+            existing.Activate();
+            return Task.CompletedTask;
+        }
+        var page = new Views.TaskWorkspacePage(View, today, WorkspaceTaskActionAsync)
+        {
+            RequestedTheme = ((FrameworkElement)Content).RequestedTheme
+        };
+        var window = new Window { Title = $"Yomori · 工作区 {_id:N} · 任务与日历", Content = page };
+        window.Closed += (_, _) => { _pages.Remove("tasks"); _taskPage = null; };
+        try
+        {
+            window.AppWindow.Resize(new Windows.Graphics.SizeInt32(1050, 780));
+            _pages.Add("tasks", window);
+            _taskPage = page;
+            window.Activate();
+        }
+        catch (Exception ex)
+        {
+            FailureLog.Write("workspace.task-page", ex, localOnly: true);
+            window.Close();
+            throw;
+        }
+        return Task.CompletedTask;
+    }
+
+    private async Task WorkspaceTaskActionAsync(Yomori.Contracts.Snapshot basis, string action, string id, string? channel)
+    {
+        if (_busy || !_connected || _unconfirmed.HasValue || _closed.IsCancellationRequested)
+            throw new InvalidOperationException("请先回工作区核对连接和待确认操作，之后再试。");
+        RequireClean();
+        if (basis.Position.Epoch != View.Position.Epoch || basis.Revision != View.Revision ||
+            basis.TodayKey != View.TodayKey || basis.Profile?.Version != View.Profile?.Version)
+            throw new InvalidOperationException("工作区安排已变化，请重新选择。");
+        if (action == "start" && channel != null && basis.TodayKey != null)
+        {
+            var slot = basis.Today.Single(s => s.Id == id);
+            if (slot.Queues?.Any(q => q.Channel == channel && q.Enabled) != true)
+                throw new InvalidOperationException("当前通道已停用或不在此时段。");
+            var page = _taskPage ?? throw new InvalidOperationException("请重新打开任务页。");
+            await GuardAsync(async () =>
+            {
+                var dialog = new ContentDialog { XamlRoot = page.XamlRoot, Title = "仅启动所选通道？",
+                    Content = $"{basis.TodayKey} · {slot.Time ?? "手动"} · {ChannelName(channel)}\n这会立即执行该通道的已启用步骤，其他通道不会启动。",
+                    PrimaryButtonText = "启动", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+                if (await dialog.ShowAsync() != ContentDialogResult.Primary || _taskPage != page || _closed.IsCancellationRequested) return;
+                Activate();
+                await SendAsync(new("start", Guid.NewGuid(), basis.Revision, id, Channel: channel, Scope: basis.TodayKey, Version: basis.Profile?.Version));
+            });
+            return;
+        }
+        int index = Array.FindIndex(View.Tasks, t => t.Id == id);
+        if (index < 0 || action is not ("copy" or "edit")) throw new InvalidOperationException("请重新选择任务。");
+        Activate();
+        _tasks.SelectedIndex = index;
+        if (action == "copy") await GuardAsync(CopyTaskAsync);
+        _name.StartBringIntoView(new BringIntoViewOptions { VerticalAlignmentRatio = 0.25 });
+        _name.Focus(FocusState.Programmatic);
+    }
+
     private Task OpenWorkspacePageAsync(bool stats)
     {
         string? batch = stats ? null : _selectedRun;

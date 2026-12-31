@@ -40,6 +40,7 @@ internal sealed partial class WorkspaceWindow
     {
         if (_closed.IsCancellationRequested || !_connected || !_pages.ContainsKey("home")) return;
         if (target == "stats") { _ = GuardAsync(() => OpenWorkspacePageAsync(true)); return; }
+        if (target is "date-orchestration" or "task-library") { _ = GuardAsync(() => OpenTasksAsync(target == "date-orchestration")); return; }
         if (target == "channels" && _board != null) { _board.Activate(); return; }
         Activate();
         FrameworkElement section = _slots;

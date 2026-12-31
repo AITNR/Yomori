@@ -409,7 +409,8 @@ internal sealed partial class HostState : IDisposable
         if (_config.WizardPending && (c.Method is "start" or "surface-prepare" or "surface-connect" or "open-desktop" or "package-install" ||
             c.Method == "automatic" && c.Enabled == true))
             return Failure(id, "setup-required", "admission", "工作区尚未完成引导。", "请先在界面核对工作区权限、隐私和自动运行状态。");
-        if (c.Method is "complete-wizard" or "profile" or "remove-channel" or "surface-prepare" or "surface-connect" && c.Version != _config.Version)
+        if ((c.Method is "complete-wizard" or "profile" or "remove-channel" or "surface-prepare" or "surface-connect" ||
+            c.Method == "start" && c.Version != null) && c.Version != _config.Version)
             return Failure(id, "revision", "profile", "工作区设置已经改变。", "请刷新后再操作。");
         long revision = c.Method == "settings" ? _settings.Revision : _calendar.Revision;
         if (c.Method != "read-notice" && c.Revision != revision)

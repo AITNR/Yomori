@@ -841,9 +841,13 @@ try:
             runs = json.loads((imported / calendar).read_text(encoding="utf-8-sig"))["Runs"]
             assert len(runs) == 2 and all(r["BatchId"] == parallel["Batch"] and r["Status"] == "dispatched" for r in runs)
             print("PASS two claims, local stop while remote pending, one final, one notice", flush=True)
+            selected = dict(Target=mixed, Scope=snap()["TodayKey"], Channel="test", Version=snap()["Profile"]["Version"])
+            write("start", revision, **dict(selected, Version="old"), error="revision")
+            write("start", revision, **dict(selected, Scope="2000-01-01"), error="rejected")
             for outcome in ("completed", "stopped", "uncertain"):
                 op = uuid.uuid4().hex
-                remote_run = write("start", revision, Target=remote, op=op)["Run"]
+                criteria = selected if outcome == "completed" else dict(Target=remote)
+                remote_run = write("start", revision, **criteria, op=op)["Run"]
                 packet = json.loads(reader.readline())
                 ident = remote_run["CommandId"]
                 assert packet["type"] == "command" and packet["id"] == ident and len(packet["tasks"]) == 1
@@ -853,7 +857,7 @@ try:
                 else:
                     send("ack", ident, ok=True)
                     status("other", "done", "completed")
-                    assert write("start", revision, Target=remote, op=op)["Run"] == remote_run
+                    assert write("start", revision, **criteria, op=op)["Run"] == remote_run
                     if outcome == "stopped":
                         call("stop", Target=remote_run["Batch"])
                         stop = json.loads(reader.readline())
@@ -862,6 +866,9 @@ try:
                     else:
                         status(ident, "done", "completed")
                 until(lambda: call("history")["History"][0], lambda r: r["State"] == outcome)
+                if outcome == "completed":
+                    assert [c["Channel"] for c in remote_run["Channels"]] == ["test"] and not receipt.exists()
+                    print("PASS daily channel-only dispatch, stale date and profile rejected, no local start", flush=True)
             write("start", revision, Target=remote, error="busy")
         interrupted = call("history")["History"][0]
         call("acknowledge-interruption", Operation=op, Target=interrupted["Batch"], Enabled=True)
