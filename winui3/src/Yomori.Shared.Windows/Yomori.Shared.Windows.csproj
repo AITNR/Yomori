@@ -8,6 +8,7 @@
   <ItemGroup>
     <ProjectReference Include="../Yomori.Core/Yomori.Core.csproj" />
     <InternalsVisibleTo Include="Yomori" />
+    <InternalsVisibleTo Include="PackageRecoveryChecks" Condition="'$(PackageRecoveryProbe)' == 'true'" />
     <InternalsVisibleTo Include="Yomori.Host" />
     <InternalsVisibleTo Include="Yomori.Infrastructure.Windows" />
     <Compile Include="../Yomori.App/Models/RdpModels.cs" Link="Production/Models/RdpModels.cs" />

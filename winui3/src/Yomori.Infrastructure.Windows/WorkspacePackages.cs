@@ -79,6 +79,7 @@ public sealed class WorkspacePackages(Workspace workspace, WorkspaceConfiguratio
         _view = basis;
         _worker = Task.Run(async () =>
         {
+            bool published = false;
             try
             {
                 if (project == null)
@@ -138,8 +139,9 @@ public sealed class WorkspacePackages(Workspace workspace, WorkspaceConfiguratio
                     async file => (await ScriptPackageTransfer.DownloadAsync(package, file, network, hash, progress, token,
                         command.Operation.ToString("N"), preview.Candidate.MirrorPlatform != null)).Ok,
                     () => Task.FromResult(Valid()), token, command.Operation.ToString("N"), preview.Candidate.MirrorPlatform != null);
-                if (resultCode is "installed" or "updated") workspace.RefreshManaged();
-                var done = resultCode is "installed" or "updated";
+                published = resultCode is "installed" or "updated";
+                if (published) workspace.RefreshManaged();
+                var done = published;
                 _view = download with { Phase = done ? resultCode : resultCode == "manual_required" ? "manual" : "failed",
                     Programs = done ? Installed(workspace, project).Select(e => Workspace.Key(project.Id, workspace.Packages, e.Path)).ToArray() : programs,
                     Message = resultCode switch
@@ -156,6 +158,11 @@ public sealed class WorkspacePackages(Workspace workspace, WorkspaceConfiguratio
             catch (Exception error)
             {
                 FailureLog.Write("workspace.package", error, command.Operation.ToString("N"), localOnly: true);
+                if (published)
+                {
+                    _view = basis with { Phase = "uncertain", Message = "脚本文件已写入，但刷新目录失败。请检查已安装版本和任务路径，勿重复安装。" };
+                    return;
+                }
                 _view = basis with { Phase = error is ScriptPackageService.UpdateRollbackException ? "uncertain" : "failed",
                     Message = error is ScriptPackageService.UpdateRollbackException ? "更新回滚未完成，请保留暂存目录并核对原文件。" : "操作失败，请核对网络、目录和工作区日志。" };
             }

@@ -48,6 +48,7 @@ internal sealed partial class WorkspaceWindow : Window
     private bool _busy, _rendering, _connected, _allowClose;
     private bool _dirty => _taskRevision.HasValue || _slotRevision.HasValue;
     private Guid? _unconfirmed;
+    private bool _acceptedAwaitingRefresh;
     private long? _taskRevision, _slotRevision;
     private string? _draftTask;
 
@@ -204,7 +205,9 @@ internal sealed partial class WorkspaceWindow : Window
                 _state.Text = "无法确认后台连接。请核对目录、权限和版本后重新接入。";
                 _launch.Visibility = Visibility.Visible;
             }
-            _message.Text = _unconfirmed.HasValue ? $"操作 {_unconfirmed} 未确认，请先查询，勿重复提交。" : ex.Message;
+            _message.Text = _acceptedAwaitingRefresh
+                ? $"后台已受理操作 {_unconfirmed}，界面刷新失败。请查询上次操作，勿重复提交。"
+                : _unconfirmed.HasValue ? $"操作 {_unconfirmed} 未确认，请先查询，勿重复提交。" : ex.Message;
         }
         catch (Exception ex) when (_closed.IsCancellationRequested)
         {
@@ -355,14 +358,17 @@ internal sealed partial class WorkspaceWindow : Window
         if (_unconfirmed != null) throw new InvalidOperationException("请先查询上次操作。");
         if (c.Operation != Guid.Empty) _unconfirmed = c.Operation;
         var reply = await _client.SendAsync(c, View.Position.Epoch, _closed.Token);
-        if (reply.Error?.MayHaveApplied != true) _unconfirmed = null;
         if (reply.Error is { } failure)
         {
+            if (!failure.MayHaveApplied) _unconfirmed = null;
             await RefreshAsync();
             throw new InvalidOperationException(failure.Message + " " + failure.Action);
         }
+        _acceptedAwaitingRefresh = _unconfirmed.HasValue;
         _message.Text = "后台已接收操作。";
         await RefreshAsync();
+        _acceptedAwaitingRefresh = false;
+        _unconfirmed = null;
         return reply;
     }
     private async Task ResolveAsync()
@@ -378,7 +384,7 @@ internal sealed partial class WorkspaceWindow : Window
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
         var response = await _client.SendAsync(new("acknowledge-interruption", op, Target: record.Run?.Batch, Enabled: true), epoch, _closed.Token);
         if (response.Error is { } error) throw new InvalidOperationException(error.Message);
-        if (_unconfirmed == op) _unconfirmed = null;
+        if (_unconfirmed == op) { _unconfirmed = null; _acceptedAwaitingRefresh = false; }
         await RefreshAsync();
         _message.Text = "已保留中断记录。请核对日历后结束维护。";
     }
@@ -388,14 +394,17 @@ internal sealed partial class WorkspaceWindow : Window
         var reply = await _client.SendAsync(new("operation", op), ct: _closed.Token);
         if (reply.Error is { } error)
         {
-            if (error.Code is "rejected" or "interrupted") _unconfirmed = null;
-            _message.Text = error.Message + " " + error.Action;
             await RefreshAsync();
+            if (error.Code is "rejected" or "interrupted") { _unconfirmed = null; _acceptedAwaitingRefresh = false; }
+            _message.Text = error.Message + " " + error.Action;
             return;
         }
-        _unconfirmed = null;
-        _message.Text = "已找到原操作。" + (reply.Run == null ? "" : Label(reply.Run.State));
+        _acceptedAwaitingRefresh = true;
         await RefreshAsync();
+        _acceptedAwaitingRefresh = false;
+        _unconfirmed = null;
+        _message.Text = $"已找到原操作 {op}。" + (reply.Run == null ? "" : Label(reply.Run.State)) +
+            (_dirty ? "已保留草稿，请与最新结果核对后再编辑。" : "");
     }
     private async Task LaunchAsync()
     {

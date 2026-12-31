@@ -97,6 +97,20 @@ class HostSplitChecks(unittest.TestCase):
             self.assertLess(action.index(check), action.index('SendAsync(new("start"'))
         self.assertIn("Channel: channel, Scope: basis.TodayKey", action)
 
+    def test_published_edits_and_package_updates_survive_projection_failures(self):
+        src = WINUI / "src"
+        ui = (src / "Yomori.App/Views/WorkspaceWindow.cs").read_text("utf8")
+        for boundary in ("_acceptedAwaitingRefresh = _unconfirmed.HasValue;", "_acceptedAwaitingRefresh = true;"):
+            pending = ui.split(boundary, 1)[1]
+            self.assertLess(pending.index("await RefreshAsync();"), pending.index("_unconfirmed = null;"))
+        packages = (src / "Yomori.Infrastructure.Windows/WorkspacePackages.cs").read_text("utf8")
+        self.assertLess(packages.index('published = resultCode is "installed"'), packages.index('workspace.RefreshManaged()'))
+        self.assertIn('if (published)', packages.split('catch (Exception error)', 1)[1])
+        fixture = (TESTS / "PackageRecoveryChecks/Program.cs").read_text("utf8")
+        for stage in ('"interrupted"', '"mismatch"', '"cancel"', '"locked"', '"retry"', 'FileShare.Read'):
+            self.assertIn(stage, fixture)
+        self.assertNotIn("Process.Start", fixture)
+
     def test_today_edits_pin_the_resolved_rule_and_reject_stale_drags(self):
         src = WINUI / "src"
         page = (src / "Yomori.App/Views/TaskWorkspacePage.Workspace.cs").read_text("utf8")

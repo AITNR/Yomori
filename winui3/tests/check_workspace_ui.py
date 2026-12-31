@@ -160,6 +160,23 @@ def exercise(root, worker=None):
                 subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
                                 '-File', str(Path(__file__).with_suffix('.ps1')), str(ui.pid), workspace, 'ready'],
                                check=True, timeout=60)
+                editor = subprocess.Popen([str(root / 'Yomori.exe'), '--host-workspace', workspace], cwd=root)
+                try:
+                    probe(editor, 'draft')
+                    protected = call('start', **dict(intent, Operation=str(uuid.uuid4())))['Run']
+                    probe(editor, 'veto')
+                    protected_view = call('snapshot')['Snapshot']
+                    assert protected_view['Latest']['Batch'] == protected['Batch']
+                    assert protected_view['Latest']['State'] == 'completed' and protected_view['AutoExitBatch'] is None
+                    assert protected_view['Profile']['Policy']['HostPid'] == server.pid and ui.poll() is None
+                    assert protected_view['Tasks'] == before['Tasks'] and len(starts.read_text().splitlines()) == 2
+                    probe(editor, 'reopen')
+                    assert editor.wait(timeout=25) == 0
+                    print('PASS second frontend draft vetoed auto-exit', protected['Batch'], flush=True)
+                finally:
+                    if editor.poll() is None:
+                        editor.kill()
+                        editor.wait(timeout=15)
                 final = call('start', **dict(intent, Operation=str(uuid.uuid4())))['Run']
                 assert final['Batch'] != result['Batch']
                 deadline = time.monotonic() + 20
@@ -169,7 +186,7 @@ def exercise(root, worker=None):
                         break
                     assert time.monotonic() < deadline, 'auto-exit was not armed'
                     time.sleep(.15)
-                assert view['Latest']['State'] == 'completed' and len(starts.read_text().splitlines()) == 2
+                assert view['Latest']['State'] == 'completed' and len(starts.read_text().splitlines()) == 3
                 assert ui.wait(timeout=25) == 0 and server.wait(timeout=15) == 0
                 print('PASS successful batch closed owned UI and host', ui.pid, server.pid, final['Batch'], flush=True)
             finally:

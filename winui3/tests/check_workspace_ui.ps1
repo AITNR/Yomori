@@ -3,7 +3,7 @@ param([int]$Frontend, [string]$Workspace, [string]$Mode)
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true' -or
     $env:GITHUB_REF_NAME -notlike 'codex/host-split-*' -or $env:GH_TOKEN -or $Frontend -le 0 -or
-    $Workspace -notmatch '^[a-f0-9]{32}$' -or $Mode -notin @('normal', 'crash', 'reopen', 'ready', 'draft', 'winner', 'conflict')) { throw 'Requires the isolated UI workflow' }
+    $Workspace -notmatch '^[a-f0-9]{32}$' -or $Mode -notin @('normal', 'crash', 'reopen', 'ready', 'draft', 'winner', 'conflict', 'veto')) { throw 'Requires the isolated UI workflow' }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $process = Get-Process -Id $Frontend
 $expectedRoot = Join-Path $env:RUNNER_TEMP ("rollback-" + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT + '\candidate\')
@@ -49,6 +49,12 @@ if ($Mode -in @('draft', 'winner', 'conflict')) {
         if ($Mode -eq 'draft') { $value.SetValue('保留的草稿') }
         else { $value.SetValue('已保存的任务'); Invoke-WorkspaceButton '保存所选任务' }
     }
+}
+if ($Mode -eq 'veto') {
+    $null = Wait-WorkspaceElement $main '已取消本次自动退出。'
+    $field = Wait-WorkspaceElement $main '工作区任务名称'
+    if ($field.GetCurrentPattern([ValuePattern]::Pattern).Current.Value -ne '保留的草稿') { throw 'Auto-exit lost draft' }
+    Invoke-WorkspaceButton '放弃草稿'
 }
 if ($Mode -eq 'normal') {
     foreach ($pair in @(@('工作区首页','首页'), @('任务库与今日安排','任务与日历'), @('通道管理','通道管理'), @('日志页','日志'), @('耗时统计','耗时统计'))) {
