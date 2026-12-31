@@ -62,6 +62,32 @@ def invoke(tool, fail=False, **args):
     return json.loads(result["content"][0]["text"])
 
 
+@contextmanager
+def held_mcp_reads(total):
+    # Leave the final byte unsent until after the stop is accepted on another transport.
+    connections = []
+    body = json.dumps(dict(jsonrpc="2.0", id=47, method="tools/call",
+                           params=dict(name="yomori_status", arguments={}))).encode()
+    try:
+        for _ in range(total):
+            conn = http.client.HTTPConnection("127.0.0.1", mcp_port, timeout=12)
+            connections.append(conn)
+            conn.putrequest("POST", "/mcp/")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Authorization", "Bearer " + mcp_token)
+            conn.putheader("Content-Length", str(len(body)))
+            conn.endheaders(body[:-1])
+        yield
+        for conn in connections:
+            conn.send(body[-1:])
+        for conn in connections:
+            reply = json.loads(conn.getresponse().read())
+            assert reply["id"] == 47 and not reply["result"]["isError"]
+    finally:
+        for conn in connections:
+            conn.close()
+
+
 def boot(allow=True, mcp=None):
     global process
     flags = ["--allow-local"] if allow else []
@@ -342,7 +368,8 @@ try:
     until(count, lambda n: n == 2)
     call("stop", Target=running["Batch"], error="stale")
     assert invoke("yomori_tasks", fail=True, action="stop", batch_id=second["batch_id"], channel_id="foreign")["error"] == "stale"
-    assert invoke("yomori_tasks", action="stop", batch_id=second["batch_id"], channel_id="")["stop_requested"]
+    with held_mcp_reads(3):
+        assert invoke("yomori_tasks", action="stop", batch_id=second["batch_id"], channel_id="")["stop_requested"]
     print("PASS MCP loopback, scoped permissions, preview, duplicate start, shared history and exact stop", flush=True)
     until(lambda: call("history")["History"][0], lambda r: r["State"] == "stopped")
     print("PASS real process, disconnect, persisted deduplication, history, notices and batch-scoped stop", flush=True)
@@ -915,7 +942,7 @@ try:
         (imported / "agent-target.json").write_text(json.dumps(dict(Channel="test", Account="fixture", Session=42, Port=port)))
         command.extend(["--allow-agent", "--allow-shots"])
         (imported / "scripts" / "fixture.flag").touch()
-        boot()
+        boot(mcp="write")
 
         def snap():
             return call("snapshot")["Snapshot"]
@@ -1128,8 +1155,15 @@ try:
                         assert script_frame["stopScriptOnly"] and not script_frame["emergency"]
                         call("stop-script", **stop_args)
                         assert snap()["Active"]["Batch"] == remote_run["Batch"]
-                        call("stop", Target=remote_run["Batch"])
-                        stop = json.loads(reader.readline())
+                        with held_mcp_reads(4):
+                            call("stop", Target=remote_run["Batch"])
+                            stop = json.loads(reader.readline())
+                        # The agent has not reported a terminal yet. A second caller may request
+                        # stop again, but escalation must not send a second emergency frame.
+                        assert invoke("yomori_tasks", action="stop", batch_id=remote_run["Batch"], channel_id="test")["stop_requested"]
+                        call("stop-script", **stop_args, error="stale")
+                        assert snap()["Active"]["Batch"] == remote_run["Batch"]
+                        print("PASS pipe emergency with four held HTTP reads, MCP replay and downgrade refused", flush=True)
                         assert stop["type"] == "stop" and stop["id"] == ident and stop["emergency"] and not stop.get("stopScriptOnly")
                         print("PASS targeted script-only stop, replay, explicit escalation and terminal wait", flush=True)
                         status(ident, "stopped", "cancelled")
