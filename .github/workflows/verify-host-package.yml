@@ -5,6 +5,7 @@ on:
     paths:
       - 'winui3/src/**'
       - 'winui3/tools/**'
+      - 'winui3/tests/check_workspace_rollback.py'
       - 'winui3/tests/verify_skydive_payloads.ps1'
       - '.github/workflows/build.yml'
       - '.github/workflows/verify-host-package.yml'
@@ -16,3 +17,23 @@ jobs:
     with:
       self_contained: true
       retention_days: 14
+  rollback:
+    needs: desktop
+    runs-on: windows-latest
+    timeout-minutes: 18
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.11'
+      - name: 核对同分支成功祖先、当前构建及两个归档摘要
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -X utf8 winui3/tests/check_workspace_rollback.py fetch
+      - name: 绿色版与安装版分别升级并冷启动恢复上一版
+        run: python -X utf8 winui3/tests/check_workspace_rollback.py verify

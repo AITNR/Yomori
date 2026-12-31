@@ -1,0 +1,180 @@
+"""Cold downgrade exercise on a fresh Windows Actions runner, without a user session or live tasks."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+import zipfile
+
+
+def digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def api(route):
+    repo = os.environ['GITHUB_REPOSITORY']
+    return json.loads(subprocess.check_output(['gh', 'api', f'repos/{repo}/{route}']))
+
+
+def retrieve(folder):
+    run_id = int(os.environ['GITHUB_RUN_ID'])
+    sha, branch = os.environ['GITHUB_SHA'], os.environ['GITHUB_REF_NAME']
+    current = api(f'actions/runs/{run_id}')
+    assert current['head_sha'] == sha and current['head_branch'] == branch and current['event'] == 'push'
+    history = api(f"actions/workflows/{current['workflow_id']}/runs?event=push&status=success&branch={branch}&per_page=30")
+    def package(run):
+        artifacts = api(f"actions/runs/{run['id']}/artifacts")['artifacts']
+        return next((a for a in artifacts if a['name'] == 'app-package' and not a['expired'] and
+                     a['workflow_run']['id'] == run['id'] and a['workflow_run']['head_sha'] == run['head_sha']), None)
+    for prior in history['workflow_runs']:
+        if (prior['run_number'] >= current['run_number'] or prior['head_branch'] != branch or
+                prior['head_sha'] == sha or prior['conclusion'] != 'success' or prior['event'] != 'push' or
+                prior['head_repository']['id'] != current['repository']['id']):
+            continue
+        old = package(prior)
+        if old and api(f"compare/{prior['head_sha']}...{sha}?per_page=1")['status'] == 'ahead':
+            break
+    else:
+        raise RuntimeError('No retained successful ancestor package from this branch')
+    for name, run, artifact in [('previous', prior, old), ('candidate', current, package(current))]:
+        assert artifact and artifact['digest'].startswith('sha256:')
+        target = folder / name
+        target.mkdir()
+        archive = target / 'app-package.zip'
+        with archive.open('xb') as output:
+            subprocess.run(['gh', 'api', f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts/{artifact['id']}/zip",
+                            '--allow-escape-sequences'], stdout=output, check=True, timeout=240)
+        assert archive.stat().st_size == artifact['size_in_bytes'] and 'sha256:' + digest(archive) == artifact['digest']
+        print(name, run['id'], run['head_sha'], artifact['id'], artifact['digest'], flush=True)
+        with zipfile.ZipFile(archive) as z:
+            assert z.testzip() is None
+            for ext in ('-setup.exe', '-x64.zip'):
+                entry, = [n for n in z.namelist() if n.endswith(ext)]
+                assert Path(entry).name == entry
+                z.extract(entry, target)
+
+
+def unpack(folder):
+    portable, = folder.glob('*-x64.zip')
+    setup, = folder.glob('*-setup.exe')
+    with zipfile.ZipFile(portable) as archive:
+        assert archive.testzip() is None
+        assert all((folder / n).resolve().is_relative_to(folder) for n in archive.namelist())
+        archive.extractall(folder)
+    root, = [p.parent for p in folder.glob('*/Yomori.exe')]
+    files = {p.relative_to(root): digest(p) for p in root.rglob('*') if p.is_file()}
+    assert all(Path(p) in files for p in ('Yomori.exe', 'server/Yomori.Host.exe', 'client/Yomori.Control.exe'))
+    return root, setup, files
+
+
+def install(setup, target, stage):
+    import winreg
+    log = target.parent / (stage + '.log')
+    subprocess.run([str(setup), '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS',
+                    '/NOCLOSEAPPLICATIONS', f'/DIR={target}', f'/LOG={log}'], check=True, timeout=150)
+    uninstall = r'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{D7A2C45E-9F3B-4A61-8C2D-1E5B7F0A93C6}_is1'
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, uninstall, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+        assert Path(winreg.QueryValueEx(key, 'InstallLocation')[0]).resolve() == target.resolve()
+
+
+def exercise(scratch, old, new, installed):
+    mode = 'installed' if installed else 'portable'
+    target = scratch / ('工作区 ' + mode)
+    workspace = uuid.uuid4().hex
+    data = Path(os.environ['LOCALAPPDATA']) / 'Yomori' / 'HostWorkspaces' / workspace
+    assert not target.exists() and not data.exists()
+    data.mkdir(parents=True)
+    scripts = data / 'scripts'
+    scripts.mkdir()
+    shutil.copyfile(old[0] / 'client/Yomori.Control.exe', scripts / 'never-run.exe')
+    operation = str(uuid.uuid4())
+    epochs = set()
+    def protected():
+        return {file.relative_to(data): digest(file) for file in data.rglob('*.json') if file.is_file()}
+    for stage, (source, setup, files) in [('baseline', old), ('upgrade', new), ('rollback', old)]:
+        if stage == 'rollback':
+            # Preserve the latest state. Never copy the pre-upgrade workspace over it.
+            shutil.copytree(data, scratch / (mode + '-latest'))
+            before = protected()
+        if installed:
+            install(setup, target, stage)
+        else:
+            if target.exists():
+                target.rename(scratch / ('retired-' + stage))
+            shutil.copytree(source, target)
+        if stage == 'baseline':
+            (target / 'config.json').write_bytes(b'{"sentinel":"original"}')
+        elif stage == 'upgrade':
+            if installed:
+                assert (target / 'config.json').read_bytes() == b'{"sentinel":"original"}'
+            (target / 'config.json').write_bytes(b'{"sentinel":"latest"}')
+        elif not installed:
+            shutil.copyfile(scratch / 'retired-rollback/config.json', target / 'config.json')
+        for relative, expected in files.items():
+            assert digest(target / relative) == expected, (mode, stage, relative)
+        if stage == 'rollback':
+            assert (target / 'config.json').read_bytes() == b'{"sentinel":"latest"}'
+            assert not [p for p in new[2].keys() - files.keys() if (target / p).exists()], 'mixed package files'
+        proc = subprocess.Popen([str(target / 'server/Yomori.Host.exe'), '--workspace', workspace],
+                                cwd=target / 'server', creationflags=subprocess.CREATE_NO_WINDOW)
+        def call(method, **values):
+            reply = subprocess.run([str(target / 'client/Yomori.Control.exe'), workspace, 'request'],
+                                   input=json.dumps(dict(Method=method, **values)) + '\n', stdout=subprocess.PIPE,
+                                   text=True, encoding='utf-8', timeout=18, check=True)
+            result = json.loads(reply.stdout)
+            assert not result['Error']
+            return result
+        try:
+            for attempt in range(4):
+                try:
+                    state = call('snapshot')['Snapshot']
+                    break
+                except subprocess.CalledProcessError as err:
+                    if err.returncode != 5 or proc.poll() is not None or attempt == 3:
+                        raise
+                    time.sleep(.25)
+            epoch = state['Position']['Epoch']
+            assert epoch not in epochs and not state['Active'] and not state['Unresolved'] and not state['CanRunLocal']
+            epochs.add(epoch)
+            if stage == 'baseline':
+                task = call('save-task', Operation=str(uuid.uuid4()), Revision=state['Revision'], Name='旧版任务', Executable='never-run.exe')['ObjectId']
+            elif stage == 'upgrade':
+                assert [t['Id'] for t in state['Tasks']] == [task]
+                call('save-task', Operation=operation, Revision=state['Revision'], Target=task, Name='新版已保存')
+                call('settings', Operation=str(uuid.uuid4()), Revision=state['Settings']['Revision'], Enabled=False)
+            else:
+                assert [(t['Id'], t['Name']) for t in state['Tasks']] == [(task, '新版已保存')]
+                assert not state['Settings']['Notifications'] and not call('history')['History']
+                assert call('operation', Operation=operation)['ObjectId'] == task
+            call('prepare-shutdown')
+            call('shutdown')
+            assert proc.wait(timeout=20) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=15)
+        if stage == 'rollback':
+            assert before == protected(), 'rollback altered current workspace data'
+        print('PASS', mode, stage, 'files', len(files), 'pid', proc.pid, 'epoch', epoch, flush=True)
+
+
+if __name__ == '__main__':
+    if (sys.platform != 'win32' or os.getenv('GITHUB_ACTIONS') != 'true' or os.getenv('RUNNER_ENVIRONMENT') != 'github-hosted' or
+            not os.environ['GITHUB_REF_NAME'].startswith('codex/host-split-') or not __debug__):
+        raise SystemExit('Requires a disposable GitHub-hosted Windows runner')
+    scratch = Path(os.environ['RUNNER_TEMP']).resolve() / ('rollback-' + os.environ['GITHUB_RUN_ID'] + '-' + os.environ['GITHUB_RUN_ATTEMPT'])
+    if sys.argv[1:] == ['fetch']:
+        scratch.mkdir()
+        retrieve(scratch)
+    elif sys.argv[1:] == ['verify'] and not os.getenv('GH_TOKEN'):
+        previous, candidate = (unpack(scratch / name) for name in ('previous', 'candidate'))
+        assert previous[2] != candidate[2]
+        for installed in (False, True):
+            exercise(scratch, previous, candidate, installed)
+    else:
+        raise SystemExit('Use fetch, then verify without a token')

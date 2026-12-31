@@ -17,6 +17,7 @@ code:
     - .github/workflows/verify-host-split.yml
     - .github/workflows/verify-host-package.yml
     - winui3/src/Yomori.Host/HostState.cs
+    - winui3/tests/check_workspace_rollback.py
     - winui3/src/Yomori.App/Views/WorkspaceDisplay.cs
     - winui3/src/Yomori.App/Views/WorkspaceTile.cs
     - winui3/src/Yomori.App/Views/WorkspaceLayout.cs
@@ -81,6 +82,7 @@ code:
 | 如何核对工作区授权和登录启动？ | 用 check_backend.py 核对未完成引导、保留并撤销原选择、无实际上传、后端 PID、待核实操作优先。检查随机工作区的启动项路径、同名冲突、参数和关闭后的回读。实际登录另测。 |
 | 如何验证工作区历史异常与覆盖升级？ | check_backend.py 检查运行中拒绝、关闭模型时的筛选、54 行分页、通知和统计不变。安装日志按 install.host-lock 核对 Windows 错误码与独占打开结果，busy-host 必须被拦截，退出后 overwrite 必须成功。 |
 | 如何检查多画面？ | RunnerMemoryChecks 的 TestWorkspaceTiles 验证 WorkspaceLayout 几何。WorkspaceTile 按实例持有查看租约，WorkspaceDisplay 在同窗内切换，WorkspaceWindow.Graphics 跨窗前等待释放并复核后端代次、进程和通道。实际纹理和输入另验。 |
+| 如何核对工作区跨版本回退？ | 在 verify-host-package 的 rollback 作业核对两份归档来源和 SHA、安装版与绿色版各三次独立代次、程序文件数量、当前数据摘要与操作号。上一版必须读到升级后写入的选择和任务。 |
 | 如何核实独立后端的真实执行证据？ | 核对同一提交的 backend 归档，查看 source.txt 与 backend.log。check_backend.py 在临时用户目录启动 Host、Control 和无害程序，分别验证受理、计时、重启、导入和撤销。检查等待步骤、同刻子任务顺序、禁用项、三类通知分别去重以及重启后批次定位、活动与统计。另查本机脚本日志起点、原始归档和持久化，回环代理相同序号只投影一次。目录测试仅复制临时无害 PE 核对识别、过期确认拒绝及重启，未联网下载第三方脚本。核对每周和指定日期、休息继承、跨通道移动撤销及中断恢复。混合批次使用本机进程和仅收发帧的回环对端，逐路停止后检查两条认领与一次批次通知。工作区配置用例核对旧队列与 V1 占用、备份内容、设置冲突、删除通道及中断恢复。ActiveX 和 FreeRDP 模式的图形子进程只做准备、显示租约回收和退出检查，不读取密码或登录。检查共享程序集时，WGC 帧时间戳由前端提供。显存直传检查未授权代理和错模式绑定被拒，另核对 gpu_direct_acquire 不替换已有发布器、停止带原请求编号。真实 Rust 代理用单独的子进程数据目录，另查代理与目标程序的 PID。 |
 | 如何核实安装和维护？ | verify-host-package.yml 调用 build.yml。核对 app-package 摘要、安装文件和绿色包。自选目录安装后启动配套后端，确认占用时安装器拒绝覆盖，正常关闭后覆盖升级，核对用户文件未变。 |
 | 共享纹理验证了什么？ | `MediaProbe` 子进程持有未连接的 mstscax 控件，用 `HostSplitTexture.dll` 发布合成色块。核对设备类型、LUID、四次换进程的像素和关闭证据。WARP 是软件渲染。实际 FreeRDP 解码、远程连接、WGC、呈现与按键释放均须另测。 |
