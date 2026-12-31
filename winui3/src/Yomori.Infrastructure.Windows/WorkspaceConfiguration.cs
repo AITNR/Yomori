@@ -150,6 +150,13 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
             throw new InvalidOperationException("请核对目标地址和端口。");
         return (parts[0], port);
     }
+    public bool AmbiguousLogonTask(WorkspaceAgent agent)
+    {
+        var name = agent.LogonTaskName;
+        return _value.Rdp.Channels.Any(c => c.Id != agent.Channel &&
+            string.Equals(AgentTaskInspection.TaskName(c.User, c.Id), name, StringComparison.OrdinalIgnoreCase)) ||
+            _listeners?.All.Any(other => other != agent && string.Equals(other.LogonTaskName, name, StringComparison.OrdinalIgnoreCase)) == true;
+    }
     public string AgentReadiness(WorkspaceAgent agent)
     {
         var matches = _value.Rdp.Channels.Where(c => string.Equals(c.Id, agent.Channel, StringComparison.OrdinalIgnoreCase)).ToArray();
@@ -254,6 +261,15 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
             LegacyQueueSource.AtomicWrite(_manager.ConfigPath, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(root), source.IsCurrent);
         }
         Reload();
+    }
+    public string BindingTarget(string id)
+    {
+        CheckCurrent();
+        if (id.Length == 0) return "本机/" + RdpChannelPaths.Slug(Environment.UserName);
+        if (!IsConfiguredChannel(id)) throw new InvalidOperationException("通道尚未配置，不能确认路径覆盖目标。");
+        var channel = _value.Rdp.Channels.Single(c => c.Id == id);
+        var host = RdpTargets.Normalize(channel.Host);
+        return (RdpTargets.IsLocal(host) ? "本机" : host) + "/" + RdpChannelPaths.Slug(channel.User);
     }
     public bool IsConfiguredChannel(string id) => !_orphans.Contains(id) && _value.Rdp.Channels.Count(c => c.Id == id) == 1;
     public void CheckChannel(string id)

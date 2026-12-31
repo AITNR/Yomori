@@ -13,6 +13,7 @@
     <InternalsVisibleTo Include="Yomori.Infrastructure.Windows" />
     <Compile Include="../Yomori.App/Models/RdpModels.cs" Link="Production/Models/RdpModels.cs" />
     <Compile Include="../Yomori.App/Models/RdpChannel.cs" Link="Production/Models/RdpChannel.cs" />
+    <Compile Include="../Yomori.App/Models/RdpChannelPaths.cs" Link="Production/Models/RdpChannelPaths.cs" />
     <Compile Include="../Yomori.App/Services/RuntimeStatsManager.cs" Link="Production/Services/RuntimeStatsManager.cs" />
     <Compile Include="../Yomori.App/Helpers/FormatHelper.cs" Link="Production/Helpers/FormatHelper.cs" />
     <Compile Include="../Yomori.App/Services/AgentProtocol.cs" Link="Production/Services/AgentProtocol.cs" />

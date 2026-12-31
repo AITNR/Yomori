@@ -793,6 +793,19 @@ try:
     local_edit("start", Target=argument_slot, error="rejected")
     assert not any(path.exists() for path in arg_files)
     grant(None)
+    # A path change must not transfer an existing argument grant to a different file.
+    path_op = uuid.uuid4().hex
+    paths = dict(Target=argument_task, Channel="", Version=call("snapshot")["Snapshot"]["Profile"]["Version"])
+    local_edit("task-paths", **paths, Executable="../SecondStep.exe", Enabled=True, error="rejected")
+    local_edit("task-paths", **paths, Executable="SecondStep.exe", Name=test_log.name, Enabled=True, op=path_op)
+    assert call("read-task-paths", **paths, Revision=argument_state()[0])["Paths"] == dict(Program="SecondStep.exe", Log=test_log.name, Changed=False)
+    bound = call("read-arguments", Target=argument_task, Channel="", Revision=argument_state()[0])["Arguments"]
+    assert bound["Program"] == "SecondStep.exe" and not bound["Approved"]
+    local_edit("start", Target=argument_slot, error="rejected")
+    local_edit("undo", Target=path_op)
+    assert call("read-task-paths", **paths, Revision=argument_state()[0])["Paths"]["Program"] is None
+    grant(None)
+    grant(arg_child)
     run = local_edit("start", Target=argument_slot)["Run"]
     result = until(lambda: call("operation", Operation=run["Operation"])["Run"], lambda r: r["State"] == "completed")
     assert all(path.read_text().splitlines() == ["ok"] for path in arg_files)
@@ -1445,6 +1458,19 @@ try:
         call("shots", Target=parallel["Batch"], error="denied")
         close()
         targets.unlink()
+        prefix = "0123456789abcdef"
+        for suffix in ("-1", "-2"):
+            (imported / ("agent-" + prefix + suffix + ".key")).write_text(to64(os.urandom(32)))
+        targets.write_text(json.dumps([dict(target, Channel=prefix + "-1"), dict(other, Channel=prefix + "-2", Account=target["Account"])]))
+        boot(False)
+        probe = dict(Channel=prefix + "-1", Enabled=True, Version=snap()["Profile"]["Version"])
+        assert "同名登录任务" in call("inspect-agent", **probe)["Inspection"]["Logon"]
+        close()
+        targets.write_text(json.dumps([dict(target, Channel=prefix + "-1")]))
+        boot(False)
+        assert "同名登录任务" not in call("inspect-agent", **probe)["Inspection"]["Logon"]
+        close()
+        targets.unlink()
         print("PASS partial restart, duplicate target rejection and multiple listeners", flush=True)
 
         # The actual Rust binary and its unmodified Windows session and integrity checks run
@@ -1628,6 +1654,12 @@ try:
         edit("import-calendar", **dict(confirm, Version="stale"), error="rejected")
         copy_op = uuid.uuid4().hex
         edit("import-calendar", op=copy_op, **confirm)
+        script_id = doc["Library"][0]["Id"]
+        path_fields = dict(Target=script_id, Channel=created, Version=preview["Version"])
+        edit("task-paths", **path_fields, Enabled=True, Executable="HostWorker.exe")
+        assert not call("read-task-paths", **path_fields, Revision=snap()["Revision"])["Paths"]["Changed"]
+        assert call("read-task-paths", **dict(path_fields, Channel=second_id), Revision=snap()["Revision"])["Paths"]["Program"] is None
+        edit("undo", Target=uuid.UUID(snap()["LastEdit"]).hex)
         close()
         boot(False)
         imported_view = snap()

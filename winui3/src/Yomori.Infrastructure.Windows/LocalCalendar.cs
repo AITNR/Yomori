@@ -164,12 +164,12 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             }
             var item = doc.Library.SingleOrDefault(t => t.Id == entry.TaskId && !t.Archived);
             if (item == null) throw new InvalidOperationException("缺少任务定义。");
+            item = ResolvePaths(doc, item, channel);
             var task = item.Task;
             if (!task.Enabled || !task.IsScriptTask || task.IsLegacyMasTask ||
                 task.WaitMode is not (WaitModes.DirectProcess or WaitModes.FireAndContinue) || task.EnableWatchdog ||
                 (task.WaitMode == WaitModes.FireAndContinue && task.HasEnabledSubtasks) ||
-                task.PreviewStallEnabled || task.CloseGameOnScriptExit || task.TimeoutMinutes is < 0 or > 10080 ||
-                doc.Bindings.Any(b => b.TaskId == item.Id))
+                task.PreviewStallEnabled || task.CloseGameOnScriptExit || task.TimeoutMinutes is < 0 or > 10080)
                 throw new InvalidOperationException("此任务需要尚未接入的执行能力，未启动。");
             var path = _workspace.ApprovedPath(_workspace.ProgramKey(task.ScriptPath));
             if (!string.Equals(task.ScriptPath, path, StringComparison.OrdinalIgnoreCase))

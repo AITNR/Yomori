@@ -89,6 +89,7 @@ public sealed partial class LocalCalendar
             case "remove-entry": case "move-entry": case "toggle-queue": case "append-wait": case "edit-wait": case "toggle-entry":
                 ChangeRule(before, scope, method, target, name, channel, fromChannel, index, destination, enabled, seconds);
                 break;
+            case "task-paths": SetPaths(before, target, channel, executable, name, configVersion, enabled); break;
             case "import-calendar": Import(before, target, enabled, configVersion); break;
             case "automatic": SetAutomatic(revision, enabled ?? throw new InvalidOperationException("缺少开关值。")); break;
             case "undo":
@@ -117,7 +118,7 @@ public sealed partial class LocalCalendar
             if (undo.Steps.Count > 20) undo.Steps.RemoveAt(0);
         }
         if (method is "undo" or "import-calendar") _grants.Clear();
-        else if (method is "arguments" or "save-task" or "delete-task" or "save-child" or "delete-child" or "move-child" or "timeout" or "wait-mode" or "task-log")
+        else if (method is "arguments" or "save-task" or "delete-task" or "save-child" or "delete-child" or "move-child" or "task-paths" or "timeout" or "wait-mode" or "task-log")
             _grants.RemoveWhere(g => g.Task == target);
         // If interrupted here, a mismatched stack cannot overwrite the newer calendar.
         Workspace.Save(UndoPath, new UndoState(checked(revision + 1), undo.Steps));

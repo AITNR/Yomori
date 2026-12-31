@@ -37,6 +37,7 @@ public sealed partial class LocalCalendar
         if (doc.Revision != command.Revision || command.Channel == null) throw new InvalidOperationException("请重新选择通道并刷新任务。");
         var item = doc.Library.SingleOrDefault(t => t.Id == command.Target && !t.Archived && t.Task.IsScriptTask)
             ?? throw new InvalidOperationException("任务已移除或不是脚本。");
+        item = ResolvePaths(doc, item, command.Channel);
         var child = command.Child == null ? null : item.Task.Subtasks.SingleOrDefault(s => s.Id == command.Child && s.Kind == SubtaskConfig.ScriptKind)
             ?? throw new InvalidOperationException("子任务已改变。");
         var grant = DescribeArguments(item, child, command.Channel);

@@ -2,7 +2,7 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 42, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 43, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
     public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp", "today-edit", "manual-grant", "queue-preflight", "stop-script", "relative-motion", "agent-shots", "update-download", "desktop-prompt", "surface-prompt"];
 }
@@ -10,6 +10,7 @@ public static class Protocol
 public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required, string? Build = null);
 public sealed record Welcome(Guid Workspace, int Major, int Minor, Guid Epoch, int Pid, string[] Capabilities, string? Error, string? Build = null);
 public sealed record Cursor(Guid Epoch, long Sequence);
+public sealed record TaskPaths(string? Program, string? Log, bool Changed);
 public sealed record ArgumentView(string Program, string Text, bool Approved);
 public sealed record ChildInfo(string Id, string Name, bool Enabled, string Kind, int DelaySeconds, string? Executable);
 public sealed record LogSettings(string Encoding, string View, string Keywords, bool FollowTail);
@@ -73,4 +74,4 @@ public sealed record Request(Guid Id, Guid Epoch, Command Command);
 public sealed record Reply(Guid Id, Cursor Position, Fault? Error = null, Snapshot? Snapshot = null,
     Change[]? Changes = null, RunInfo? Run = null, RunInfo[]? History = null, Notice[]? Notices = null,
     string? ObjectId = null, long? Revision = null, string[]? Scripts = null, bool More = false, ImportPreview? Preview = null, CalendarView? Calendar = null, RemovalView? Removal = null,
-    ActivityInfo[]? Activity = null, ChannelTotals[]? Totals = null, SurfaceView? Surface = null, GpuView? Gpu = null, ScriptLine[]? Lines = null, CatalogItem[]? Catalog = null, PackageView? Package = null, OperationInfo[]? Operations = null, FindingView? Findings = null, ArgumentView? Arguments = null, QueueCheck[]? Checks = null, ShotInfo[]? Shots = null, byte[]? ImageChunk = null, AgentInspection? Inspection = null);
+    ActivityInfo[]? Activity = null, ChannelTotals[]? Totals = null, SurfaceView? Surface = null, GpuView? Gpu = null, ScriptLine[]? Lines = null, CatalogItem[]? Catalog = null, PackageView? Package = null, OperationInfo[]? Operations = null, FindingView? Findings = null, ArgumentView? Arguments = null, QueueCheck[]? Checks = null, ShotInfo[]? Shots = null, byte[]? ImageChunk = null, AgentInspection? Inspection = null, TaskPaths? Paths = null);

@@ -40,6 +40,7 @@
     <ProjectReference Include="../Yomori.Shared.Windows/Yomori.Shared.Windows.csproj" />
     <Compile Remove="Models/RdpModels.cs" />
     <Compile Remove="Models/RdpChannel.cs" />
+    <Compile Remove="Models/RdpChannelPaths.cs" />
     <Compile Remove="Services/RuntimeStatsManager.cs" />
     <Compile Remove="Helpers/FormatHelper.cs" />
     <Compile Remove="Services/AgentProtocol.cs" />

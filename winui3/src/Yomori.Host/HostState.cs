@@ -237,8 +237,9 @@ internal sealed partial class HostState : IDisposable
         if (!Current()) return Stale();
         // DispatchAsync owns the gate. Always restore that ownership before unwinding.
         (string Payload, string Logon) result;
+        var ambiguous = _config.AmbiguousLogonTask(agent!);
         _gate.Release();
-        try { result = await Task.Run(agent!.InspectInstallation, wait); }
+        try { result = await Task.Run(() => agent!.InspectInstallation(ambiguous), wait); }
         finally { await _gate.WaitAsync(); }
         if (!Current()) return Stale();
         return new(id, Position, Inspection: new(agent!.Channel, result.Payload, result.Logon, _config.AgentReadiness(agent)));
@@ -467,6 +468,9 @@ internal sealed partial class HostState : IDisposable
                     return new(id, Position, Package: _packages.View);
                 case "update-download": case "update-check": case "package-inspect": case "package-check": case "package-install":
                     return Write(id, c, false);
+                case "read-task-paths":
+                    try { return new(id, Position, Paths: _calendar.Paths(c)); }
+                    catch (InvalidOperationException ex) { return Failure(id, "stale", "paths", ex.Message, "请刷新并重新选择通道。"); }
                 case "read-arguments": case "grant-arguments":
                     try
                     {
@@ -512,7 +516,7 @@ internal sealed partial class HostState : IDisposable
                 case "surface-prepare": case "surface-connect":
                 case "complete-wizard": case "profile": case "configure-channel": case "channel-target": case "remove-channel": case "open-desktop":
                 case "copy-slot": case "copy-task": case "edit-wait":
-                case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "task-log": case "arguments":
+                case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "task-paths": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
                 case "undo": case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
                 case "save-task": case "save-slot": case "automatic": case "settings": case "read-notice": case "start":
@@ -636,7 +640,7 @@ internal sealed partial class HostState : IDisposable
                     return Describe(id, entry);
                 case "save-task": case "save-slot": case "automatic": case "undo":
                 case "copy-slot": case "copy-task": case "edit-wait":
-                case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "task-log": case "arguments":
+                case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "task-paths": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
                 case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
                     key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled,

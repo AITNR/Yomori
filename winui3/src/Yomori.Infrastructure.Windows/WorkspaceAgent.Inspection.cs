@@ -10,14 +10,15 @@ public sealed partial class WorkspaceAgent
 {
     // Observe the product slots and the exact logon task. A manually connected
     // listener can be ready even if there is no permanent installation.
-    public (string Payload, string Logon) InspectInstallation()
+    internal string LogonTaskName => TaskName(_target.Account, Channel);
+    public (string Payload, string Logon) InspectInstallation(bool ambiguous)
     {
         var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Yomori");
         var paths = new[] { "agent", "agent_b" }.Select(slot => Path.Combine(root, slot, "Yomori.Agent.exe"));
         var usable = paths.Where(ValidSlot).ToArray();
         var payload = usable.Length > 0 ? "已找到 Rust 代理副本" : "未找到可读取的 Rust 代理副本或标记";
-        if (Channel.Length > 16) return (payload, "通道标识过长，无法唯一匹配登录任务");
-        var task = ReadLocalTaskXml(TaskName(_target.Account, Channel));
+        if (ambiguous) return (payload, "多个通道对应同名登录任务，请核对账户和通道标识");
+        var task = ReadLocalTaskXml(LogonTaskName);
         if (task.Status == TaskXmlQueryStatus.NotFound) return (payload, "未找到此通道的登录任务");
         if (task.Status != TaskXmlQueryStatus.Found) return (payload, "无法读取任务计划，请检查权限和计划服务");
         var check = ReadLogonTask(task.Xml, Port, RdpTargets.AgentLoopbackHost);

@@ -24,7 +24,7 @@ internal sealed partial class WorkspaceWindow
             ButtonFor("子任务参数", () => ArgumentsAsync(true))));
         panel.Children.Add(Row(ButtonFor("向目标通道追加等待", () => DurationAsync(true)),
             ButtonFor("修改已有等待", () => DurationAsync(true, true)), ButtonFor("设置所选任务超时", () => DurationAsync(false))));
-        panel.Children.Add(ButtonFor("设置脚本等待方式", WaitModeAsync));
+        panel.Children.Add(Row(ButtonFor("设置脚本等待方式", WaitModeAsync), ButtonFor("设置通道路径", TaskPathsAsync)));
         panel.Children.Add(Text(13, "脚本子任务从父任务启动时计时。同一秒到期时按列表顺序执行，父任务结束后取消尚未完成的子任务。"));
         panel.Children.Add(Row(_children, ButtonFor("添加", () => ChildDialogAsync(false)), ButtonFor("编辑", () => ChildDialogAsync(true))));
         panel.Children.Add(Row(ButtonFor("子任务上移", () => ChangeChildAsync(-1)), ButtonFor("子任务下移", () => ChangeChildAsync(1)),
@@ -66,6 +66,36 @@ internal sealed partial class WorkspaceWindow
                 Executable = args.Program, Enabled = !args.Approved }, View.Position.Epoch);
             _message.Text = reply.Arguments?.Approved == true ? "已授权本次使用此程序和参数。" : "已撤销参数授权。";
         }
+    }
+    private async Task TaskPathsAsync()
+    {
+        RequireClean();
+        var task = SelectedTask ?? throw new InvalidOperationException("请先选择任务。");
+        var channel = TargetChannel;
+        var basis = View;
+        var request = new Command("read-task-paths", Target: task.Id, Channel: channel,
+            Revision: basis.Revision, Version: basis.Profile?.Version);
+        var paths = (await ReadAsync(request, basis.Position.Epoch)).Paths ?? throw new InvalidOperationException("未取得通道路径。");
+        var programs = new List<string> { "使用任务默认程序" };
+        if (_scripts.ItemsSource is IEnumerable<string> scripts) programs.AddRange(scripts);
+        if (paths.Program != null && !programs.Contains(paths.Program)) programs.Add(paths.Program);
+        var program = new ComboBox { Header = "程序", ItemsSource = programs,
+            SelectedIndex = paths.Program == null ? 0 : programs.IndexOf(paths.Program) };
+        var log = new TextBox { Header = "日志文件名（留空使用默认值）", Text = paths.Log ?? "", MaxLength = 120 };
+        var panel = new StackPanel { Spacing = 8 };
+        var endpoint = basis.Profile?.Channels.FirstOrDefault(c => c.Id == channel);
+        panel.Children.Add(Text(13, endpoint == null ? "本机" : $"{endpoint.Name} · {endpoint.Host} · {endpoint.Account}"));
+        panel.Children.Add(Text(13, "影响此通道中引用该任务的全部时段。日志路径仅在任务启用日志时生效。保存后请重新核对参数授权。"));
+        if (paths.Changed) panel.Children.Add(Text(13, "原目标已改变或旧设置无法使用。保存会替换此通道的原路径设置。"));
+        panel.Children.Add(program);
+        panel.Children.Add(log);
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = task.Name + " · 通道路径", Content = panel,
+            PrimaryButtonText = "确认保存", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        if (View.Position.Epoch != basis.Position.Epoch || TargetChannel != channel || program.SelectedIndex < 0)
+            throw new InvalidOperationException("通道或后台已改变，请重新核对。");
+        await SendAsync(request with { Method = "task-paths", Operation = Guid.NewGuid(), Enabled = true,
+            Executable = program.SelectedIndex == 0 ? null : programs[program.SelectedIndex], Name = log.Text.Trim() });
     }
     private async Task WaitModeAsync()
     {
