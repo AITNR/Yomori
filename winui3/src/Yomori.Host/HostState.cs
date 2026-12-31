@@ -147,7 +147,7 @@ internal sealed partial class HostState : IDisposable
         _calendar = new(workspace, allowLocal, agent, _config);
         _activity = new(workspace, clock);
         _findings = new(workspace);
-        _owner = new(_calendar, new LocalExecutor(workspace, agent, _activity), clock);
+        _owner = new(_calendar, new LocalExecutor(workspace, agent, _activity, ResumeAsync), clock);
         _inbox = new(workspace);
         _settingsPath = Path.Combine(workspace.Root, "host-settings.json");
         _holdPath = Path.Combine(workspace.Root, "recovery-hold.json");
@@ -474,7 +474,8 @@ internal sealed partial class HostState : IDisposable
     private static SlotInfo ProjectSlot(Yomori.Models.CalendarSlot slot) => new(slot.Id, slot.Time,
         slot.Queues.SelectMany(q => q.Entries).Select(e => e.TaskId).ToArray(), slot.Queues.Select(q => q.ChannelId).ToArray(),
         slot.Queues.Select(q => new QueueInfo(q.ChannelId, q.Enabled, q.Entries.Select(e => e.TaskId).ToArray(),
-            q.Entries.Select(e => e.TaskId.Length == 0 ? e.WaitSeconds : 0).ToArray(), q.Entries.Select(e => e.Enabled).ToArray())).ToArray());
+            q.Entries.Select(e => e.TaskId.Length == 0 ? e.WaitSeconds : 0).ToArray(), q.Entries.Select(e => e.Enabled).ToArray(),
+            q.Entries.Select(e => e.TaskId.Length == 0 && e.WaitTiming == "before_connect").ToArray())).ToArray());
     private Reply Project(Guid id, int offset)
     {
         var doc = _calendar.Read();
@@ -658,6 +659,12 @@ internal sealed partial class HostState : IDisposable
     {
         "completed" => 0, "stopped" => 1, "timeout" => 2, "failed" => 3, _ => 4
     };
+    private async Task<bool> ResumeAsync(Work work, CancellationToken stop)
+    {
+        await _gate.WaitAsync(stop);
+        try { return _owner.ActiveBatch == work.Batch && _calendar.CanResume(work, Today); }
+        finally { _gate.Release(); }
+    }
     private async Task FinishAsync(Work work, Completion result)
     {
         await _gate.WaitAsync();

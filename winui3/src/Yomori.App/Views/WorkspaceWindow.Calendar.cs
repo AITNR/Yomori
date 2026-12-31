@@ -17,7 +17,7 @@ internal sealed partial class WorkspaceWindow
     private string[] _channels = [], _runningChannels = [];
     private string _scope = "daily";
     private SlotInfo[] _editing = [];
-    private sealed record Item(string Channel, int Index, string Id, bool Enabled, int Seconds, bool Active);
+    private sealed record Item(string Channel, int Index, string Id, bool Enabled, int Seconds, bool Active, bool Before);
     private Item[] _items = [];
     private SlotInfo? EditingSlot => _editing.ElementAtOrDefault(_ruleSlots.SelectedIndex);
     private Item? SelectedEntry => _items.ElementAtOrDefault(_entries.SelectedIndex);
@@ -26,7 +26,7 @@ internal sealed partial class WorkspaceWindow
     private static string ChannelName(string id) => id.Length == 0 ? "本机" : id;
     private string TaskName(string id) => View.Tasks.FirstOrDefault(t => t.Id == id)?.Name ?? id;
     private string SlotLabel(SlotInfo slot) => (slot.Time ?? "手动") + " · " + string.Join(" / ",
-        (slot.Queues ?? []).Select(q => ChannelName(q.Channel) + (q.Enabled ? " " : "（禁用）") + string.Join("、", q.Tasks.Select((id, i) => EntryName(id, q.Waits?[i] ?? 0)))));
+        (slot.Queues ?? []).Select(q => ChannelName(q.Channel) + (q.Enabled ? " " : "（禁用）") + string.Join("、", q.Tasks.Select((id, i) => EntryName(id, q.Waits?[i] ?? 0, q.BeforeConnect?[i] == true)))));
 
     private void AddRuleControls()
     {
@@ -163,8 +163,8 @@ internal sealed partial class WorkspaceWindow
     {
         var old = SelectedEntry;
         _items = (EditingSlot?.Queues ?? []).SelectMany(q => q.Tasks.Select((id, i) => new Item(q.Channel, i, id, q.Enabled,
-            q.Waits?[i] ?? 0, q.EnabledEntries?[i] ?? true))).ToArray();
-        _entries.ItemsSource = _items.Select(e => $"{ChannelName(e.Channel)} · {e.Index + 1}. {EntryName(e.Id, e.Seconds)}{(e.Active ? "" : "（已停用）")}").ToArray();
+            q.Waits?[i] ?? 0, q.EnabledEntries?[i] ?? true, q.BeforeConnect?[i] == true))).ToArray();
+        _entries.ItemsSource = _items.Select(e => $"{ChannelName(e.Channel)} · {e.Index + 1}. {EntryName(e.Id, e.Seconds, e.Before)}{(e.Active ? "" : "（已停用）")}").ToArray();
         _entries.SelectedIndex = old == null && _items.Length > 0 ? 0 :
             Array.FindIndex(_items, e => e.Channel == old?.Channel && e.Id == old.Id && e.Index == old.Index);
         RenderQueue();

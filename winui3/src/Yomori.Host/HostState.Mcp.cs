@@ -144,7 +144,7 @@ internal sealed partial class HostState
                     .SelectMany(s => s.Queues.Where(q => channel == null || q.ChannelId == channel).Select(q => new
                     {
                         slot_id = s.Id, time = s.Time, channel_id = q.ChannelId, enabled = q.Enabled,
-                        steps = q.Entries.Select(e => new { task_id = e.TaskId, enabled = e.Enabled, wait_seconds = e.WaitSeconds }).ToArray()
+                        steps = q.Entries.Select(e => new { task_id = e.TaskId, enabled = e.Enabled, wait_seconds = e.WaitSeconds, wait_timing = e.WaitTiming }).ToArray()
                     }));
                 var resolved = rule == "date" && doc.Days.ContainsKey(Field("day")!) ? "date" :
                     rule != "daily" && doc.Week.ContainsKey(((int)day.DayOfWeek + 6) % 7) ? "weekly" : "daily";

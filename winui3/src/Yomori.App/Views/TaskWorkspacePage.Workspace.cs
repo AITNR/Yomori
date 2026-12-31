@@ -145,7 +145,7 @@ public sealed partial class TaskWorkspacePage
                 for (int i = 0; i < queue.Tasks.Length; i++)
                 {
                     var id = queue.Tasks[i];
-                    var name = id.Length == 0 ? $"等待 {queue.Waits?[i]} 秒" : names.GetValueOrDefault(id, "任务已移除");
+                    var name = id.Length == 0 ? $"{(queue.BeforeConnect?[i] == true ? "连接前" : "")}等待 {queue.Waits?[i]} 秒" : names.GetValueOrDefault(id, "任务已移除");
                     var off = queue.EnabledEntries?[i] == false;
                     var title = Label($"{i + 1}. {name}{(off ? "（停用）" : "")}", muted: off);
                     if (!editable) { steps.Children.Add(title); continue; }

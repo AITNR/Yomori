@@ -593,7 +593,18 @@ try:
     def local_queue():
         slots = call("calendar-rule", Scope="daily")["Calendar"]["Slots"]
         return next(s for s in slots if s["Id"] == queue)["Queues"][0]
+    local_edit("append-wait", Target=queue, Seconds=5, Enabled=True, Destination=2, error="rejected")
+    local_edit("edit-wait", Target=queue, Name="", FromChannel="", Index=0, Seconds=60, Enabled=True)
+    assert local_queue()["BeforeConnect"] == [True, False, False]
+    previous_count = count()
+    waiting = local_edit("start", Target=queue)["ObjectId"]
+    until(lambda: call("activity", Target=waiting)["Activity"], lambda rows: rows and rows[0]["State"] == "started")
+    call("stop", Target=waiting, Channel="")
+    until(lambda: call("history")["History"][0], lambda r: r["State"] == "stopped")
+    assert count() == previous_count and call("activity", Target=waiting)["Activity"][0]["State"] == "stopped"
+    local_edit("edit-wait", Target=queue, Name="", FromChannel="", Index=0, Seconds=1)
     saved = local_queue()
+    assert saved["BeforeConnect"] == [True, False, False]
     wait_edit = uuid.uuid4().hex
     local_edit("edit-wait", Target=queue, Name=parent, FromChannel="", Index=2, Seconds=10, error="rejected")
     local_edit("edit-wait", Target=queue, Name="", FromChannel="", Index=1, Seconds=0, error="rejected")
@@ -615,6 +626,7 @@ try:
     rows = until(activity, lambda rows: sum(bool(r["Child"]) and r["State"] == "completed" for r in rows) == 2, 20)
     assert (scripts / "children.txt").read_text().splitlines() == ["SecondStep", "FirstStep"]
     assert count() == 4 and rows[-2]["Index"] == 1 and rows[-2]["DurationMs"] >= 900
+    assert rows[-2]["Name"] == "连接前等待 1 秒" and rows[-3]["Index"] == 2
     with test_log.open("a", encoding="utf8") as stream:
         stream.write("工作区正在执行测试步骤 12345\n")
     def panel():

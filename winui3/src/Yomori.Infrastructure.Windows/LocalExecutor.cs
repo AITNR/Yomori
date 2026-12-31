@@ -4,13 +4,32 @@ using Yomori.Services;
 
 namespace Yomori.Backend.Windows;
 
-public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, ExecutionLog log) : IExecutor
+public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, ExecutionLog log,
+    Func<Work, CancellationToken, Task<bool>> resume) : IExecutor
 {
     public async Task<Completion> ExecuteAsync(Work work, CancellationToken stop, Func<bool> scriptOnly)
     {
+        if (work.Before != null)
+        {
+            var timer = Stopwatch.StartNew();
+            log.Record(work, 1, "started");
+            var state = "failed";
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(work.Steps[0].WaitSeconds), stop);
+                if (!await resume(work, stop)) return new("failed", null, "等待后日期、计划、通道或代理已变化，未启动。");
+                stop.ThrowIfCancellationRequested();
+                state = "completed";
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { state = "stopped"; throw; }
+            catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException or InvalidDataException)
+            { return new("failed", null, "等待后无法核实计划或目标，请重新预检。"); }
+            finally { log.Record(work, 1, state, timer.ElapsedMilliseconds); }
+            if (work.Steps.Count == 1) return new("completed", 0, null);
+        }
         if (work.Channel.Length != 0)
             return agent == null ? new("failed", null, "代理入口未启用。") : await agent.Require(work.Channel).ExecuteAsync(work, stop, log, scriptOnly);
-        for (int i = 0; i < work.Steps.Count; i++)
+        for (int i = work.Before == null ? 0 : 1; i < work.Steps.Count; i++)
         {
             stop.ThrowIfCancellationRequested();
             var step = work.Steps[i];

@@ -70,7 +70,8 @@ public sealed partial class LocalCalendar
                 if (method == "append-wait")
                 {
                     if (seconds is not (>= 1 and <= 3600)) throw new InvalidOperationException("等待时长须为 1 至 3600 秒。");
-                    entry = new CalendarEntry { WaitSeconds = seconds.Value };
+                    entry = new CalendarEntry { WaitSeconds = seconds.Value,
+                        WaitTiming = enabled == true ? WaitTimings.BeforeConnect : WaitTimings.AfterConnect };
                 }
                 else if (method == "append-entry")
                 {
@@ -87,7 +88,11 @@ public sealed partial class LocalCalendar
                     {
                         if (entry.TaskId.Length != 0 || channel != fromChannel || seconds is not (>= 1 and <= 3600))
                             throw new InvalidOperationException("请选择原通道的等待项，填写 1 至 3600 秒。");
-                        if (entry.WaitSeconds == seconds.Value) throw new InvalidOperationException("等待时长没有改变。");
+                        var timing = enabled switch { true => WaitTimings.BeforeConnect, false => WaitTimings.AfterConnect, null => entry.WaitTiming };
+                        if (entry.WaitSeconds == seconds.Value && timing == entry.WaitTiming) throw new InvalidOperationException("等待设置没有改变。");
+                        entry.WaitTiming = timing;
+                        if (CalendarEntryRules.InvalidBeforeConnectWaitCount(source.Entries) != 0)
+                            throw new InvalidOperationException("连接前等待只能放在第一条启用的步骤。");
                         entry.WaitSeconds = seconds.Value;
                         Persist(doc, before.Revision);
                         return;

@@ -130,7 +130,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
     {
         var (doc, today, selected, queues) = SelectQueues(slot, revision, automatic, now, channel, day, rule);
         // Validate every program and agent before the first durable claim.
-        var plans = queues.Select(queue => Prepare(queue, doc, batch, slot)).ToArray();
+        var plans = queues.Select(queue => Prepare(queue, doc, batch, slot, today)).ToArray();
         var claims = CalendarSchedule.Claim<Work>(plans, today, selected, now, w => w.Channel,
             w => w.Steps.Select(step => step.Name), w => w.Channel.Length == 0 ? "本机" : w.Channel,
             pending => _store.TryClaimMany(pending.Select(p => p.Run).ToArray(), revision,
@@ -144,21 +144,22 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             return pair.Plan with { Claim = pair.Run.Token };
         }).ToArray();
     }
-    private Work Prepare(CalendarQueue queue, CalendarDocument doc, string batch, string slot)
+    private Work Prepare(CalendarQueue queue, CalendarDocument doc, string batch, string slot, DateOnly today = default)
     {
         var channel = queue.ChannelId;
         config.CheckChannel(channel);
         if (channel.Length == 0 && !allowLocal) throw new InvalidOperationException("未授权本机运行。");
         string? generation = channel.Length == 0 ? null : _agents?.Require(channel).Check(channel)
             ?? throw new InvalidOperationException("独立通道未启用。");
+        if (CalendarEntryRules.InvalidBeforeConnectWaitCount(queue.Entries) != 0)
+            throw new InvalidOperationException("连接前等待只能放在第一条启用的步骤，时长为 1 至 3600 秒。");
         var steps = new List<Launch>();
         foreach (var entry in queue.Entries.Where(x => x.Enabled))
         {
             if (entry.TaskId.Length == 0)
             {
-                if (CalendarEntryRules.IsBeforeConnectWait(entry))
-                    throw new InvalidOperationException("此队列含连接前等待，请先改为连接后等待。");
-                steps.Add(new(null, 0, entry.WaitSeconds, $"等待 {entry.WaitSeconds} 秒", []));
+                var prefix = CalendarEntryRules.IsBeforeConnectWait(entry) ? "连接前等待" : "等待";
+                steps.Add(new(null, 0, entry.WaitSeconds, $"{prefix} {entry.WaitSeconds} 秒", []));
                 continue;
             }
             var item = doc.Library.SingleOrDefault(t => t.Id == entry.TaskId && !t.Archived);
@@ -197,7 +198,17 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
         if (steps.Count == 0) throw new InvalidOperationException("没有启用的任务。");
         return new(batch, slot, "", steps, channel, generation, generation == null ? null : Guid.NewGuid().ToString("N"),
             generation != null && _agents?.AllowShots == true && config.TimeoutShots,
-            generation != null && _agents?.AllowShots == true && config.ErrorShots);
+            generation != null && _agents?.AllowShots == true && config.ErrorShots,
+            CalendarEntryRules.IsBeforeConnectWait(queue.Entries.First(x => x.Enabled))
+                ? new WaitGuard(doc.Revision, today, config.Version) : null);
+    }
+    public bool CanResume(Work work, DateOnly today)
+    {
+        if (work.Before is not { } guard || guard.Day != today || config.Version != guard.ConfigVersion) return false;
+        config.CheckCurrent();
+        config.CheckChannel(work.Channel);
+        return CalendarCoordinator.CanContinueClaim(Read(), guard.Revision, work.Claim, today, work.Slot, work.Channel, work.Batch)
+            && (work.Channel.Length == 0 || _agents?.Require(work.Channel).Check(work.Channel) == work.Generation);
     }
     public void Bind(Work work)
     {

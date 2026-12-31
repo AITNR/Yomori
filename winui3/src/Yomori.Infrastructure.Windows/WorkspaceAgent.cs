@@ -137,7 +137,7 @@ public sealed class WorkspaceAgent : IDisposable
         try
         {
             if (Check(work.Channel) != generation) return new("failed", null, "目标会话已改变，未派发。");
-            foreach (var step in work.Steps)
+            foreach (var step in work.Steps.Skip(work.Before == null ? 0 : 1))
             {
                 if (step.File == null)
                 {
@@ -211,10 +211,11 @@ public sealed class WorkspaceAgent : IDisposable
             {
                 foreach (var e in status.Events ?? [])
                 {
-                    if (e == null || e.Index < 1 || e.Index > work.Steps.Count || e.Kind is not ("task_started" or "task_done") ||
+                    if (e == null || e.Index < 1 || e.Index > command.Tasks.Count || e.Kind is not ("task_started" or "task_done") ||
                         !recorded.Add((e.Index, e.Kind))) continue;
-                    if (e.Kind == "task_started") log.Record(work, e.Index, "started");
-                    else log.Record(work, e.Index, e.IsAbnormal ? "failed" : "completed", Math.Max(0, e.ElapsedSeconds) * 1000L, e.ExitCode);
+                    var index = e.Index + (work.Before == null ? 0 : 1);
+                    if (e.Kind == "task_started") log.Record(work, index, "started");
+                    else log.Record(work, index, e.IsAbnormal ? "failed" : "completed", Math.Max(0, e.ElapsedSeconds) * 1000L, e.ExitCode);
                 }
                 if ((status.Phase, status.TerminalOutcome) == ("done", "completed")) return new("completed", null, null);
                 if ((status.Phase, status.TerminalOutcome) == ("stopped", "cancelled")) return new("stopped", null, null);

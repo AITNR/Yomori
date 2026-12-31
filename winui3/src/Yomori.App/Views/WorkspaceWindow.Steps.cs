@@ -12,7 +12,7 @@ internal sealed partial class WorkspaceWindow
     private readonly TextBlock _totals = Text(14);
     private readonly ComboBox _children = new() { Header = "脚本子任务", Width = 330 };
     private ChildInfo[] _childRows = [];
-    private string EntryName(string id, int seconds) => id.Length == 0 ? $"等待 {seconds} 秒" : TaskName(id);
+    private string EntryName(string id, int seconds, bool before) => id.Length == 0 ? $"{(before ? "连接前" : "")}等待 {seconds} 秒" : TaskName(id);
     private ChildInfo SelectedChild => _childRows.ElementAtOrDefault(_children.SelectedIndex)
         ?? throw new InvalidOperationException("请选择子任务。");
     private void AddStepControls()
@@ -77,15 +77,25 @@ internal sealed partial class WorkspaceWindow
         var scope = wait ? _scope : null;
         var value = new TextBox { Header = wait ? "等待秒数（1 至 3600）" : "超时分钟数（0 为不限时，最多 10080）",
             Text = wait ? (entry?.Seconds ?? 30).ToString() : SelectedTask!.TimeoutMinutes.ToString() };
+        var before = new ToggleSwitch { Header = "连接前等待", IsOn = entry?.Before == true };
+        var fields = new StackPanel { Spacing = 8 };
+        fields.Children.Add(value);
+        if (wait)
+        {
+            fields.Children.Add(before);
+            fields.Children.Add(new TextBlock { TextWrapping = TextWrapping.Wrap,
+                Text = "开启后放在首个启用位置，后台等待结束再核对目标。已有代理须保持在线，不会自动建立连接。" });
+        }
         var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = entry != null ? $"{ChannelName(entry.Channel)} · 修改第 {entry.Index + 1} 步等待" : wait ? "追加等待" : "设置任务超时",
-            Content = value, PrimaryButtonText = "保存", CloseButtonText = "取消" };
+            Content = fields, PrimaryButtonText = "保存", CloseButtonText = "取消" };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
         if (!int.TryParse(value.Text, out int number) || number < (wait ? 1 : 0) || number > (wait ? 3600 : 10080))
             throw new InvalidOperationException("请填写范围内的整数。");
-        if (entry?.Seconds == number) return;
+        if (entry?.Seconds == number && entry.Before == before.IsOn) return;
         await SendAsync(new(edit ? "edit-wait" : wait ? "append-wait" : "timeout", Guid.NewGuid(), revision, id, entry?.Id,
             FromChannel: entry?.Channel, Index: entry?.Index,
-            Channel: channel, Scope: scope, Seconds: wait ? number : 60 * number));
+            Channel: channel, Scope: scope, Seconds: wait ? number : 60 * number,
+            Enabled: wait ? before.IsOn : null, Destination: wait && !edit && before.IsOn ? 0 : null));
     }
     private async Task ChildDialogAsync(bool edit)
     {
