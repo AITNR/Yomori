@@ -404,7 +404,7 @@ public static class UpdateService
     {
         try
         {
-            var assembly = typeof(UpdateService).Assembly;
+            var assembly = Assembly.GetEntryAssembly() ?? typeof(UpdateService).Assembly;
             var informational = assembly
                 .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
 

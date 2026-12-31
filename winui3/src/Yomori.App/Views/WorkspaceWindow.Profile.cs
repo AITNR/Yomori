@@ -64,6 +64,8 @@ internal sealed partial class WorkspaceWindow
             "light" => ElementTheme.Light, "dark" => ElementTheme.Dark, _ => ElementTheme.Default
         };
         _localQueue.IsOn = profile.Local;
+        _scriptMirror.IsOn = profile.ScriptMirror;
+        _releaseChannel.SelectedIndex = profile.UpdateChannel == "beta" ? 1 : 0;
         _model.IsOn = profile.LogModel;
         _modelState.Text = (profile.ModelInstalled ? "已检测到模型。" : "未检测到可用模型，使用原有日志规则。") +
             "仅在有脚本面板日志时使用显卡，不改变任务结果或通知。";

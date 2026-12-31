@@ -274,6 +274,36 @@ try:
     print("PASS projected panel, baseline filtering, raw archive and restart", flush=True)
     close()
     print("PASS timed wait, disabled step, child identity/order/undo, per-channel notification, activity and totals after restart", flush=True)
+    # Local-only catalog discovery. Use the already built inert PE as an entry fixture.
+    import hashlib
+    folder = scripts / "packages" / hashlib.sha256(json.dumps("bgi").encode()).hexdigest().upper()
+    folder.mkdir(parents=True)
+    shutil.copyfile(scripts / "HostWorker.exe", folder / "BetterGI.exe")
+    boot(False)
+    catalog = call("catalog", Name="BetterGI")["Catalog"]
+    assert any(p["Id"] == "bgi" and "BetterGI.exe" in p["Entries"] for p in catalog)
+    assert not call("catalog", Name="no-such-project-391652")["Catalog"]
+    current = call("snapshot")["Snapshot"]
+    version = current["Profile"]["Version"]
+    assert not current["Profile"]["ScriptMirror"] and current["Profile"]["UpdateChannel"] == "stable"
+    local_edit("package-check", Version=version, Target="bgi", Enabled=False, error="denied")
+    local_edit("package-install", Version=version, Target="bgi", Enabled=True, Instance=str(uuid.uuid4()), error="rejected")
+    lookup = uuid.uuid4().hex
+    local_edit("package-inspect", op=lookup, Version=version, Target="bgi", Enabled=True)
+    def inspected():
+        return call("operation", Operation=lookup)["Package"]
+    item = until(inspected, lambda p: p["Phase"] != "checking")
+    assert item["Phase"] == "installed-check" and len(item["Programs"]) == 1, item
+    assert item["Programs"][0] in call("scripts")["Scripts"]
+    # Wait for the job to be journaled before issuing another edit.
+    until(lambda: call("changes", After=current["Position"])["Changes"], lambda items: sum(e["Kind"] == "package" for e in items) >= 2)
+    local_edit("profile", Version=version, Target="update-channel", Name="beta")
+    assert call("snapshot")["Snapshot"]["Profile"]["UpdateChannel"] == "beta"
+    close()
+    boot(False)
+    assert inspected() == item
+    close()
+    print("PASS local catalog, managed program discovery, stale confirmation, update channel and restart", flush=True)
     # Real migration and cross-file recovery in a fresh disposable workspace.
     import hashlib
     workspace = uuid.uuid4().hex

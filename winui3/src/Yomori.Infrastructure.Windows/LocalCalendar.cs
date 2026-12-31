@@ -132,7 +132,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
                 task.PreviewStallEnabled || task.CloseGameOnScriptExit || task.TimeoutMinutes is < 0 or > 10080 ||
                 doc.Bindings.Any(b => b.TaskId == item.Id))
                 throw new InvalidOperationException("此任务需要尚未接入的执行能力，未启动。");
-            var path = _workspace.ApprovedPath(Path.GetFileName(task.ScriptPath));
+            var path = _workspace.ApprovedPath(_workspace.ProgramKey(task.ScriptPath));
             if (!string.Equals(task.ScriptPath, path, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("脚本不在当前工作区。");
             var children = new List<Child>();
@@ -141,7 +141,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
                 if (child.Kind != SubtaskConfig.ScriptKind || !string.IsNullOrEmpty(child.Args) ||
                     children.Any(c => c.Id == child.Id) || child.Name.Length > 120 || child.Id.Length > 64)
                     throw new InvalidOperationException("子任务仅支持有唯一标识的无参数脚本。");
-                var file = _workspace.ApprovedPath(Path.GetFileName(child.ScriptPath));
+                var file = _workspace.ApprovedPath(_workspace.ProgramKey(child.ScriptPath));
                 if (!string.Equals(file, child.ScriptPath, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("子任务程序不在当前工作区。");
                 children.Add(new(child.Id, child.Name, file, child.DelaySeconds));

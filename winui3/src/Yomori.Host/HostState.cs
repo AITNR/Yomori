@@ -5,7 +5,7 @@ using Yomori.Contracts;
 namespace Yomori.Host;
 
 internal sealed record Entry(Command Intent, string State, RunInfo? Run = null, string? ObjectId = null,
-    long? Revision = null, Fault? Error = null, DesktopInstance? Desktop = null);
+    long? Revision = null, Fault? Error = null, DesktopInstance? Desktop = null, PackageView? Package = null);
 
 // Exactly one serialization point for edits, admission, timer ticks and settlement. Pipe I/O,
 // process waits and client timeouts never run under the gate.
@@ -16,6 +16,23 @@ internal sealed partial class HostState : IDisposable
     private readonly Workspace _workspace;
     private readonly LocalCalendar _calendar;
     private readonly WorkspaceConfiguration _config;
+    private readonly WorkspacePackages _packages;
+    private PackageView? _seenPackage;
+    private void TickPackages()
+    {
+        if (!_packages.Busy) return;
+        var done = _packages.Finished;
+        var view = _packages.View!;
+        if (done)
+        {
+            var entry = _entries[view.Operation];
+            bool uncertain = view.Phase == "uncertain";
+            Save(entry with { Package = view, State = uncertain ? "uncertain" : "completed" });
+            _packages.Collect();
+            if (uncertain) Block();
+        }
+        if (done || _seenPackage != view) { _seenPackage = view; Changed("package", view.Operation.ToString("N")); }
+    }
     private DateOnly Today => DateOnly.FromDateTime(_clock.GetLocalNow().DateTime);
     private readonly RunOwner _owner;
     private readonly Inbox _inbox;
@@ -54,7 +71,7 @@ internal sealed partial class HostState : IDisposable
         if (!_gate.Wait(0)) return false;
         try
         {
-            if (_owner.ActiveBatch != null || _active.HasValue || ShuttingDown || _surfaces.Count > 0) return false;
+            if (_packages.Busy || _owner.ActiveBatch != null || _active.HasValue || ShuttingDown || _surfaces.Count > 0) return false;
             _maintenance = ShuttingDown = true;
             return true;
         }
@@ -62,6 +79,7 @@ internal sealed partial class HostState : IDisposable
     }
     private Cursor Position => new(Epoch, _sequence);
     private bool Unresolved(Entry entry) => entry.State is "pending" or "uncertain" ||
+        (entry.State == "transferring" && (!_packages.Busy || _packages.View?.Operation != entry.Intent.Operation)) ||
         (entry.State == "running" && _active != entry.Intent.Operation);
     private Guid? FirstUnresolved => _entries.Values.Where(Unresolved).Select(e => (Guid?)e.Intent.Operation).Order().FirstOrDefault();
     private static RunInfo Interrupted(RunInfo run) => run with
@@ -84,6 +102,7 @@ internal sealed partial class HostState : IDisposable
         _agent = agent;
         if (allowLocal || agent != null) workspace.AuthorizeInstalledPrograms();
         _config = new(workspace, agent);
+        _packages = new(workspace, _config);
         _calendar = new(workspace, allowLocal, agent, _config);
         _activity = new(workspace, clock);
         _owner = new(_calendar, new LocalExecutor(workspace, agent, _activity), clock);
@@ -97,7 +116,9 @@ internal sealed partial class HostState : IDisposable
             var entry = Workspace.Load<Entry>(path);
             if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id) ||
                 entry.Intent.Operation != id || !_entries.TryAdd(id, entry)) throw new InvalidDataException("操作记录身份冲突。");
-            if (entry.State is "pending" or "running" or "uncertain") Block();
+            if (entry.State == "transferring" && entry.Intent.Method != "package-install")
+                Save(entry with { State = "interrupted", Package = entry.Package! with { Phase = "cancelled", Message = "查询中断，请重新检查。" } });
+            else if (entry.State is "pending" or "running" or "uncertain" or "transferring") Block();
             if (entry.Desktop is { } window && entry.State == "desktop-open")
             {
                 if (id != window.Operation) throw new InvalidDataException("窗口操作记录不匹配。");
@@ -142,7 +163,8 @@ internal sealed partial class HostState : IDisposable
         bool uncertain = Unresolved(entry);
         var error = uncertain ? new Fault("uncertain", "recovery", "操作已记录，执行结果待核实。", "请核实原进程，不要重复启动。", true) : entry.Error;
         var run = uncertain && entry.Run is { } previous ? Interrupted(previous) : entry.Run;
-        return new(id, Position, error, Run: run, ObjectId: entry.ObjectId, Revision: entry.Revision);
+        return new(id, Position, error, Run: run, ObjectId: entry.ObjectId, Revision: entry.Revision,
+            Package: _packages.View?.Operation == entry.Intent.Operation ? _packages.View : entry.Package);
     }
     internal async Task<Reply> DispatchAsync(Request request, int peer, CancellationToken wait)
     {
@@ -243,13 +265,21 @@ internal sealed partial class HostState : IDisposable
                     }
                     catch (InvalidOperationException ex)
                     { return Failure(id, "invalid-import", "preview", ex.Message, "请核对工作区内的 import.v2.json。"); }
+                case "catalog":
+                    var found = WorkspacePackages.Catalog(c.Name);
+                    return new(id, Position, Catalog: found.Skip(c.Offset).Take(Protocol.PageSize).ToArray(), More: found.Length - c.Offset > Protocol.PageSize);
+                case "package-cancel":
+                    if (!_packages.Busy || c.Enabled != true || _packages.View?.Operation != c.Instance) return Busy(id);
+                    _packages.Cancel(c.Instance);
+                    return new(id, Position, Package: _packages.View);
+                case "update-check": case "package-inspect": case "package-check": case "package-install":
+                    return Write(id, c, false);
                 case "scripts":
                     Workspace.CheckPath(_workspace.Scripts);
-                    var files = Directory.EnumerateFiles(_workspace.Scripts, "*.exe").Where(p => !File.GetAttributes(p).HasFlag(FileAttributes.ReparsePoint))
-                        .Select(p => Path.GetFileName(p)!).Order(StringComparer.OrdinalIgnoreCase).Skip(c.Offset).Take(Protocol.PageSize + 1).ToArray();
+                    var files = _workspace.Programs().Order(StringComparer.OrdinalIgnoreCase).Skip(c.Offset).Take(Protocol.PageSize + 1).ToArray();
                     return new(id, Position, Scripts: files.Take(Protocol.PageSize).ToArray(), More: files.Length > Protocol.PageSize);
                 case "prepare-shutdown": case "resume": case "shutdown":
-                    if ((_owner.ActiveBatch != null && c.Method != "resume") || (_blocked && c.Method == "resume")) return Busy(id);
+                    if (_packages.Busy || (_owner.ActiveBatch != null && c.Method != "resume") || (_blocked && c.Method == "resume")) return Busy(id);
                     if (c.Method == "shutdown" && !_maintenance)
                         return Failure(id, "prepare-first", "shutdown", "请先进入维护状态。", "先发送 prepare-shutdown。");
                     if (c.Method == "resume") File.Delete(_holdPath);
@@ -290,8 +320,8 @@ internal sealed partial class HostState : IDisposable
         var tasks = doc.Library.Where(t => !t.Archived).ToList();
         var view = new Snapshot(Position, doc.Revision, doc.CalendarMode, _settings,
             tasks.Skip(offset).Take(Protocol.PageSize).Select(t => new TaskInfo(t.Id, t.Task.Name, t.Task.Enabled,
-                t.Version, Path.GetFileName(t.Task.ScriptPath), t.Task.Subtasks.Select(child =>
-                    new ChildInfo(child.Id, child.Name, child.Enabled, child.Kind, child.DelaySeconds, Path.GetFileName(child.ScriptPath))).ToArray(),
+                t.Version, _workspace.ProgramKey(t.Task.ScriptPath), t.Task.Subtasks.Select(child =>
+                    new ChildInfo(child.Id, child.Name, child.Enabled, child.Kind, child.DelaySeconds, _workspace.ProgramKey(child.ScriptPath))).ToArray(),
                 t.Task.TimeoutMinutes, t.Task.ExternalLogActive ? Path.GetFileName(t.Task.ExternalLogPath) : null)).ToArray(),
             slots.Skip(offset).Take(Protocol.PageSize).Select(ProjectSlot).ToArray(),
             _active is Guid active ? _entries[active].Run : null, Runs.FirstOrDefault(), _inbox.Center.UnreadCount,
@@ -299,8 +329,8 @@ internal sealed partial class HostState : IDisposable
             TrayInstalled, _calendar.LastEdit(doc.Revision), first?.Channel, first?.Online == true, Desktop,
             agents, now.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
             new(_config.Version, _config.Theme, _config.Local, _config.ChannelNotices, _config.Migrated,
-                _config.Channels().Select(c => new ProfileChannel(c.Id, c.Name, c.Enabled, c.Credential, c.Host, c.Account, c.Width, c.Height)).ToArray(), _config.TaskNotices, _config.AnalyzeLogs, _config.ModelInstalled),
-            _surfaces.Values.Select(s => s.View).ToArray(), _allowGraphics);
+                _config.Channels().Select(c => new ProfileChannel(c.Id, c.Name, c.Enabled, c.Credential, c.Host, c.Account, c.Width, c.Height)).ToArray(), _config.TaskNotices, _config.AnalyzeLogs, _config.ModelInstalled, _config.UpdateChannel, _config.ScriptMirror),
+            _surfaces.Values.Select(s => s.View).ToArray(), _allowGraphics, _packages.View);
         return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);
     }
     private Reply Busy(Guid id) => Failure(id, "busy", "admission", "当前有任务或处于维护状态。", "请先核对当前批次及维护状态。");
@@ -310,6 +340,9 @@ internal sealed partial class HostState : IDisposable
         if (_entries.TryGetValue(c.Operation, out var prior))
             return prior.Intent == c ? Describe(id, prior) : Failure(id, "conflict", "admission", "操作 ID 与原参数冲突。", "请先查询原操作。");
         if (_maintenance || _blocked || (_active != null && c.Method != "read-notice")) return Busy(id);
+        if (_packages.Busy && c.Method is "profile" or "remove-channel" or "package-inspect" or "package-check" or "package-install" or "update-check") return Busy(id);
+        if (c.Method is "package-inspect" or "package-check" or "package-install" or "update-check" && (c.Version != _config.Version || c.Enabled != true))
+            return Failure(id, "denied", "package", "配置已改变或操作尚未确认。", "请刷新并核对项目。");
         if (c.Method == "open-desktop" && (_target == null || _window != null || c.Enabled != true))
             return Failure(id, "denied", "desktop", "目标未授权或已有窗口。", "请核对目标和客户端状态。");
         if (c.Method == "start" && !_allowLocal && _agent == null)
@@ -333,6 +366,12 @@ internal sealed partial class HostState : IDisposable
             string? key = c.Target;
             switch (c.Method)
             {
+                case "update-check": case "package-inspect": case "package-check": case "package-install":
+                    _packages.Start(c, !_allowLocal && _agent == null);
+                    entry = entry with { State = "transferring", ObjectId = c.Operation.ToString("N"), Package = _packages.View };
+                    Save(entry);
+                    Changed("package", entry.ObjectId);
+                    return Describe(id, entry);
                 case "surface-prepare": case "surface-connect":
                     key = StartSurface(c);
                     break;
@@ -441,6 +480,7 @@ internal sealed partial class HostState : IDisposable
         await _gate.WaitAsync(ct);
         try
         {
+            TickPackages();
             TickSurfaces();
             if (_window is { } window && !_desktop.IsAlive(window)) RetireDesktop(window);
             var observed = _activity.Sequence;

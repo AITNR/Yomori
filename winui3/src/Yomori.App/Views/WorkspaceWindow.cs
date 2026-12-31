@@ -79,6 +79,7 @@ internal sealed partial class WorkspaceWindow : Window
         _commands.Content = _online;
         body.Children.Add(_commands);
         AddProfileControls();
+        AddPackageControls();
         _online.Children.Add(Text(20, "任务与日历"));
         _online.Children.Add(Row(_name, _scripts));
         _online.Children.Add(Row(ButtonFor("添加任务", () => SaveTaskAsync(false)), ButtonFor("保存所选任务", () => SaveTaskAsync(true)),
@@ -210,7 +211,13 @@ internal sealed partial class WorkspaceWindow : Window
     {
         var response = await ReadAsync(new("snapshot"));
         var view = response.Snapshot ?? throw new InvalidDataException("缺少快照。");
-        var scripts = (await ReadAsync(new("scripts"), view.Position.Epoch)).Scripts!;
+        var scripts = new List<string>();
+        Reply scriptPage;
+        do
+        {
+            scriptPage = await ReadAsync(new("scripts", Offset: scripts.Count), view.Position.Epoch);
+            scripts.AddRange(scriptPage.Scripts!);
+        } while (scriptPage.More && scriptPage.Scripts!.Length != 0);
         var totals = (await ReadAsync(new("totals"), view.Position.Epoch)).Totals!;
         var activities = (await ReadAsync(new("activity", Target: view.Latest?.Batch), view.Position.Epoch)).Activity!;
         var lines = (await ReadAsync(new("script-lines", Target: view.Latest?.Batch), view.Position.Epoch)).Lines!;
@@ -252,6 +259,7 @@ internal sealed partial class WorkspaceWindow : Window
             _tasks.SelectedIndex = first && view.Tasks.Length > 0 ? 0 : Array.FindIndex(view.Tasks, t => t.Id == selectedTask);
             RenderChildren();
             RenderActivity(totals, activities);
+            RenderPackage(view.Package);
             _panelLines.Text = lines.Length == 0 ? "" : "最近批次的脚本日志" + Environment.NewLine +
                 string.Join(Environment.NewLine, lines.Take(12).Reverse().Select(r => $"{r.Time}  {ChannelName(r.Channel)} · {r.Task}  {r.Text}"));
             _slots.Header = $"今天可执行的时段 · {view.TodayKey}";

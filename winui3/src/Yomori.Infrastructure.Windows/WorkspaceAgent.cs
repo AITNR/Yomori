@@ -120,12 +120,12 @@ public sealed class WorkspaceAgent : IDisposable
                     command.Tasks.Add(wait);
                     continue;
                 }
-                var file = _workspace.ApprovedPath(Path.GetFileName(step.File));
+                var file = _workspace.ApprovedPath(_workspace.ProgramKey(step.File));
                 if (file != step.File) return new("failed", null, "程序身份已改变，未派发。");
                 var children = new List<SubtaskConfig>();
                 foreach (var child in step.Children)
                 {
-                    var sub = _workspace.ApprovedPath(Path.GetFileName(child.File));
+                    var sub = _workspace.ApprovedPath(_workspace.ProgramKey(child.File));
                     if (sub != child.File) return new("failed", null, "子任务身份已改变，未派发。");
                     children.Add(new SubtaskConfig { Id = child.Id, Kind = SubtaskConfig.ScriptKind, Name = child.Name,
                         ScriptPath = sub, DelaySeconds = child.DelaySeconds });

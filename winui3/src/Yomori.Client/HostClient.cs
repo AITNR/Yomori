@@ -21,12 +21,12 @@ public sealed class HostClient(Guid workspace, string serverDirectory)
         // process may have Administrators as its default object owner instead of its user SID.
         await pipe.ConnectAsync(2500, token).ConfigureAwait(false);
         var pid = LocalPipe.Verify(pipe, _host);
-        await LocalPipe.WriteAsync(pipe, new Hello(workspace, Protocol.Major, Protocol.Minor, ["snapshot", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs"]), token).ConfigureAwait(false);
+        await LocalPipe.WriteAsync(pipe, new Hello(workspace, Protocol.Major, Protocol.Minor, ["snapshot", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages"]), token).ConfigureAwait(false);
         var hello = await LocalPipe.ReadAsync<Welcome>(pipe, token).ConfigureAwait(false);
         if (hello.Workspace != workspace || hello.Pid != pid || hello.Major != Protocol.Major ||
             hello.Epoch == Guid.Empty || hello.Error != null || !hello.Capabilities.Contains("snapshot") ||
             !hello.Capabilities.Contains("calendar-rules") || !hello.Capabilities.Contains("parallel-queues") ||
-            !hello.Capabilities.Contains("workspace-config") || !hello.Capabilities.Contains("steps") || !hello.Capabilities.Contains("activity") || !hello.Capabilities.Contains("ax-host") || !hello.Capabilities.Contains("embedded-host") || !hello.Capabilities.Contains("gpu-view") || !hello.Capabilities.Contains("run-notices") || !hello.Capabilities.Contains("script-logs"))
+            !hello.Capabilities.Contains("workspace-config") || !hello.Capabilities.Contains("steps") || !hello.Capabilities.Contains("activity") || !hello.Capabilities.Contains("ax-host") || !hello.Capabilities.Contains("embedded-host") || !hello.Capabilities.Contains("gpu-view") || !hello.Capabilities.Contains("run-notices") || !hello.Capabilities.Contains("script-logs") || !hello.Capabilities.Contains("packages"))
             throw new InvalidDataException("后端身份或协议不匹配，请使用同一套程序。");
         var request = new Request(Guid.NewGuid(), expectedEpoch == default ? hello.Epoch : expectedEpoch, command);
         // Deliberately no automatic replay. A write without a reply must be queried by Operation.

@@ -8,7 +8,8 @@ namespace Yomori.Services;
 
 internal static class MirrorChyanUpdate
 {
-    private const string CredentialTarget = "Yomori/MirrorChyan/CDK";
+    internal static Guid? WorkspaceId { private get; set; }
+    private static string CredentialTarget => WorkspaceId is Guid id ? $"Yomori/HostWorkspaces/{id:N}/MirrorChyan/CDK" : "Yomori/MirrorChyan/CDK";
     private const string LatestUrl = "https://mirrorchyan.com/api/resources";
     internal const string WindowsX64 = "&os=win&arch=x64";
     internal const string WindowsArm64 = "&os=win&arch=arm64";

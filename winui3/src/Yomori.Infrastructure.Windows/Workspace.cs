@@ -11,6 +11,23 @@ public sealed class Workspace : IDisposable
     private readonly Dictionary<string, FileStream> _authorized = new(StringComparer.OrdinalIgnoreCase);
     public string Root { get; }
     public string Scripts => Path.Combine(Root, "scripts");
+    internal string Packages => Path.Combine(Scripts, "packages");
+    private volatile Dictionary<string, string> _managed = new(StringComparer.OrdinalIgnoreCase);
+    internal static string Key(string project, string folder, string path) =>
+        $"{project} / {Path.GetFileName(path)} · {Yomori.Services.ScriptSetup.Digest(Path.GetRelativePath(folder, path))[..12]}";
+    public string ProgramKey(string path) => _managed.FirstOrDefault(item => string.Equals(item.Value, path, StringComparison.OrdinalIgnoreCase)).Key
+        ?? Path.GetFileName(path);
+    public IEnumerable<string> Programs() => Directory.EnumerateFiles(Scripts, "*.exe")
+        .Where(p => !File.GetAttributes(p).HasFlag(FileAttributes.ReparsePoint)).Select(p => Path.GetFileName(p)!).Concat(_managed.Keys);
+    internal void RefreshManaged()
+    {
+        var entries = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (Directory.Exists(Packages))
+            foreach (var project in Yomori.Services.LaunchPresetStore.Library.Projects)
+                foreach (var entry in WorkspacePackages.Installed(this, project))
+                    entries.Add(Key(project.Id, Packages, entry.Path), entry.Path);
+        _managed = entries;
+    }
     public string Operations => Path.Combine(Root, "operations");
     public Workspace(Guid id)
     {
@@ -35,6 +52,7 @@ public sealed class Workspace : IDisposable
             }
             foreach (var file in Directory.EnumerateFileSystemEntries(Root)) CheckPath(file);
             FailureLog.Configure(Path.Combine(Root, "logs"), Path.Combine(Root, "logs"));
+            RefreshManaged();
         }
         catch { _lock.Dispose(); throw; }
     }
@@ -43,7 +61,7 @@ public sealed class Workspace : IDisposable
     public void AuthorizeInstalledPrograms()
     {
         CheckPath(Scripts);
-        foreach (var file in Directory.EnumerateFiles(Scripts, "*.exe"))
+        foreach (var file in Programs().Select(ProgramPath))
         {
             CheckPath(file);
             var image = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -93,6 +111,12 @@ public sealed class Workspace : IDisposable
     public string ProgramPath(string? name)
     {
         CheckPath(Scripts);
+        if (name != null && _managed.TryGetValue(name, out var managed))
+        {
+            if (!Yomori.Services.ScriptSetup.LocalPath(managed) || !File.Exists(managed))
+                throw new InvalidOperationException("已安装脚本已改变，请重新核对目录。");
+            return managed;
+        }
         if (string.IsNullOrWhiteSpace(name) || name.Length > 180 || name != Path.GetFileName(name) ||
             name.IndexOfAny(Path.GetInvalidFileNameChars()) != -1 || !name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("请选择工作区 scripts 目录内的可执行文件。");

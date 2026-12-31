@@ -21,6 +21,9 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
     private readonly HashSet<string> _orphans = new(StringComparer.OrdinalIgnoreCase);
     public string Version { get; private set; } = "";
     public bool Local => _value.LocalExecutionEnabled;
+    public string UpdateChannel => _value.UpdateChannel;
+    public bool ScriptMirror => _value.PreferMirrorChyanForScripts;
+    internal UpdateNetworkSettings Network => UpdateNetworkSettings.FromConfig(_value);
     public bool AnalyzeLogs => _value.UseTaskLogModel;
     public bool ModelInstalled => TaskLogModel.Installed;
     public bool TaskNotices => _value.Rdp.NotifyOnTaskDone;
@@ -35,6 +38,7 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
     {
         _listeners = listeners;
         _id = Guid.ParseExact(Path.GetFileName(workspace.Root), "N");
+        GitHubTokenStore.WorkspaceId = UpdateProxySecretStore.WorkspaceId = MirrorChyanUpdate.WorkspaceId = _id;
         var backups = Path.Combine(workspace.Root, "backups");
         if (Directory.Exists(backups)) CheckBackupTree(backups);
         _manager = new(Path.Combine(workspace.Root, "config.json"));
@@ -130,6 +134,8 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         {
             case "theme" when name is "system" or "dark" or "light": next.Theme = name; break;
             case "local" when enabled.HasValue: next.LocalExecutionEnabled = enabled.Value; break;
+            case "script-mirror" when enabled.HasValue: next.PreferMirrorChyanForScripts = enabled.Value; break;
+            case "update-channel" when name is UpdateChannels.Stable or UpdateChannels.Beta: next.UpdateChannel = name; break;
             case "log-model" when enabled.HasValue:
                 if (enabled.Value && !ModelInstalled) throw new InvalidOperationException("未找到受支持的已导入 GPU 模型，请先导入模型组件。");
                 next.UseTaskLogModel = enabled.Value;

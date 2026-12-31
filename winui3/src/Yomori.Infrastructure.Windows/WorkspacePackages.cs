@@ -1,0 +1,174 @@
+using Yomori.Contracts;
+using Yomori.Models;
+using Yomori.Services;
+
+namespace Yomori.Backend.Windows;
+
+// All project, source, directory and filename choices are made from the installed catalog.
+// Network work is independent of the host command gate and survives a viewer disconnect.
+public sealed class WorkspacePackages(Workspace workspace, WorkspaceConfiguration config) : IDisposable
+{
+    private sealed record Preview(Guid Id, string Version, LaunchProject Project, ScriptSetup.Entry? Installed,
+        ScriptPackageTransfer.Candidate Candidate, long Created);
+    private Preview? _preview;
+    private CancellationTokenSource? _cancel;
+    private Task? _worker;
+    private volatile PackageView? _view;
+    public PackageView? View => _view;
+    public bool Busy => _worker != null;
+    public bool Finished => _worker?.IsCompleted == true;
+    public void Collect()
+    {
+        if (!Finished) return;
+        _worker!.GetAwaiter().GetResult();
+        _worker = null;
+        _cancel?.Dispose();
+        _cancel = null;
+    }
+    public static CatalogItem[] Catalog(string? query)
+    {
+        var text = query?.Trim() ?? "";
+        return LaunchPresetStore.Library.Projects.Where(p => new[] { p.Id, p.Name, p.Game }.Concat(p.Entries)
+            .Any(value => value.Contains(text, StringComparison.OrdinalIgnoreCase)))
+            .Select(p => new CatalogItem(p.Id, p.Name, p.Game, ScriptPackageService.GetSource(p) != null,
+                p.MirrorChyanRid.Length > 0, p.Entries.ToArray())).ToArray();
+    }
+    internal static ScriptSetup.Entry[] Installed(Workspace root, LaunchProject project)
+    {
+        var folder = ScriptSetup.Folder(root.Packages, project);
+        if (!Directory.Exists(folder)) return [];
+        if (!ScriptSetup.LocalPath(folder)) throw new InvalidOperationException("脚本目录无效。");
+        CheckTree(folder);
+        return ScriptSetup.Entries(LaunchPresetStore.Library, project, root.Packages, []).ToArray();
+    }
+    private static void CheckTree(string folder)
+    {
+        var pending = new Stack<string>();
+        pending.Push(folder);
+        while (pending.TryPop(out var sub))
+            foreach (var entry in Directory.EnumerateFileSystemEntries(sub))
+            {
+                Workspace.CheckPath(entry);
+                if (Directory.Exists(entry)) pending.Push(entry);
+            }
+    }
+    public void Cancel(Guid id)
+    {
+        if (_view?.Operation != id || !Busy) throw new InvalidOperationException("该传输已结束。");
+        _cancel!.Cancel();
+    }
+    public void Start(Command command, bool canReplace)
+    {
+        if (Busy || command.Enabled != true) throw new InvalidOperationException("请确认操作并等待前一项完成。");
+        config.CheckCurrent();
+        var install = command.Method == "package-install";
+        var project = command.Method == "update-check" ? null : LaunchPresetStore.Library.Projects.SingleOrDefault(p => p.Id == command.Target)
+            ?? throw new InvalidOperationException("请选择目录中的脚本。");
+        var preview = _preview;
+        if (install && (preview == null || command.Instance != preview.Id || preview.Project != project ||
+            command.Version != preview.Version || Environment.TickCount64 - preview.Created > 600000))
+            throw new InvalidOperationException("安装预览已过期，请重新检查版本。");
+        if (install && !canReplace) throw new InvalidOperationException("请在未授权本机执行和代理派发的后台中安装或更新，完成后重新核对并授权程序。");
+        var network = config.Network;
+        var mirror = config.ScriptMirror;
+        var channel = config.UpdateChannel;
+        _preview = null;
+        _cancel = new CancellationTokenSource(TimeSpan.FromMinutes(60));
+        var token = _cancel.Token;
+        var basis = new PackageView(command.Operation, project?.Id, "checking", install ? "正在准备下载" : "正在检查版本");
+        _view = basis;
+        _worker = Task.Run(async () =>
+        {
+            try
+            {
+                if (project == null)
+                {
+                    var result = await UpdateService.CheckAsync(channel, network, token);
+                    _view = basis with { Phase = result.Status == UpdateCheckStatus.Failed ? "failed" : "checked",
+                        Message = result.Message, Version = result.Latest?.Version, Installed = UpdateService.CurrentVersion };
+                    return;
+                }
+                var entries = Installed(workspace, project);
+                var installed = entries.FirstOrDefault();
+                var programs = entries.Select(e => Workspace.Key(project.Id, workspace.Packages, e.Path)).ToArray();
+                if (command.Method == "package-inspect")
+                {
+                    _view = basis with { Phase = "installed-check", Installed = installed?.Version, Programs = programs,
+                        Message = installed == null ? "未找到工作区安装入口。" : "已找到工作区安装入口。" };
+                    return;
+                }
+                if (!install)
+                {
+                    var candidate = await ScriptPackageTransfer.ResolveAsync(project, network, mirror, installed?.Path, token);
+                    token.ThrowIfCancellationRequested();
+                    var result = basis with { Installed = installed?.Version, Version = candidate?.Package.Version,
+                        Source = candidate?.Source, Programs = programs, Phase = "checked" };
+                    if (candidate == null) { _view = result with { Message = "未找到匹配的下载，请检查网络或手动添加。" }; return; }
+                    if (installed != null)
+                    {
+                        var prior = ScriptInstalledVersion.Read(project, installed.Path);
+                        var release = ScriptInstalledVersion.NormalizeRelease(project, candidate.Package.Version);
+                        if (prior is not { CanCompare: true } || release == null || entries.Length > 1)
+                        { _view = result with { Message = "现有入口或版本无法唯一核实，未覆盖。" }; return; }
+                        if (UpdateService.CompareVersions(release, prior.Value) <= 0)
+                        { _view = result with { Message = "已安装版本无需更新。" }; return; }
+                    }
+                    _preview = new(command.Operation, command.Version!, project, installed, candidate, Environment.TickCount64);
+                    _view = result with { Phase = "preview", Message = installed == null ? "可下载，等待确认。" : "可在原目录更新，等待确认。" };
+                    return;
+                }
+                bool Valid()
+                {
+                    config.CheckCurrent();
+                    var current = Installed(workspace, project);
+                    return !token.IsCancellationRequested && config.Version == preview!.Version &&
+                        (preview.Installed == null ? current.Length == 0 : current.Length == 1 && current[0].Id == preview.Installed.Id);
+                }
+                if (!Valid()) throw new InvalidOperationException("安装目标已改变。");
+                var delivery = await ScriptPackageTransfer.DeliveryAsync(preview!.Candidate, project, network, token);
+                if (delivery == null) { _view = basis with { Phase = "failed", Message = "下载授权或版本已改变，请核对工作区 Mirror 酱凭据并重新检查。" }; return; }
+                var (package, hash) = delivery.Value;
+                if (!Uri.TryCreate(package.Url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
+                    (preview.Candidate.MirrorPlatform != null && hash == null)) throw new InvalidDataException("无效的交付信息。");
+                var download = basis with { Phase = "downloading", Version = package.Version, Source = preview.Candidate.Source, Message = "下载与校验中" };
+                _view = download;
+                var progress = new ProgressSink(p => _view = download with { Percent = (int)Math.Clamp(p * 100, 0, 100) });
+                var resultCode = await ScriptPackageInstall.StageAsync(LaunchPresetStore.Library, project, workspace.Packages,
+                    package, installed?.Path, hash,
+                    async file => (await ScriptPackageTransfer.DownloadAsync(package, file, network, hash, progress, token,
+                        command.Operation.ToString("N"), preview.Candidate.MirrorPlatform != null)).Ok,
+                    () => Task.FromResult(Valid()), token, command.Operation.ToString("N"), preview.Candidate.MirrorPlatform != null);
+                if (resultCode is "installed" or "updated") workspace.RefreshManaged();
+                var done = resultCode is "installed" or "updated";
+                _view = download with { Phase = done ? resultCode : resultCode == "manual_required" ? "manual" : "failed",
+                    Programs = done ? Installed(workspace, project).Select(e => Workspace.Key(project.Id, workspace.Packages, e.Path)).ToArray() : programs,
+                    Message = resultCode switch
+                    {
+                        "installed" => "安装完成。请核对程序并重新启动后台授权执行。",
+                        "updated" => "已在原目录更新。请核对程序并重新启动后台授权执行。",
+                        "manual_required" => "安装文件已存入 scripts\\packages\\Installers，请核实后手动安装。",
+                        "hash_mismatch" => "文件摘要不匹配，未安装。", "stale" => "目标已改变，未安装。",
+                        _ => "未安装，请核对下载来源、包格式和本机权限。"
+                    } };
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            { _view = basis with { Phase = "cancelled", Message = "已取消或超时，请核对实际安装状态。" }; }
+            catch (Exception error)
+            {
+                FailureLog.Write("workspace.package", error, command.Operation.ToString("N"), localOnly: true);
+                _view = basis with { Phase = error is ScriptPackageService.UpdateRollbackException ? "uncertain" : "failed",
+                    Message = error is ScriptPackageService.UpdateRollbackException ? "更新回滚未完成，请保留暂存目录并核对原文件。" : "操作失败，请核对网络、目录和工作区日志。" };
+            }
+        });
+    }
+    private sealed class ProgressSink(Action<double> update) : IProgress<double>
+    {
+        void IProgress<double>.Report(double value) => update(value);
+    }
+    public void Dispose()
+    {
+        _cancel?.Cancel();
+        _worker?.GetAwaiter().GetResult();
+        _cancel?.Dispose();
+    }
+}

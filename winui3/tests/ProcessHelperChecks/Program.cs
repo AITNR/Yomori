@@ -2,6 +2,16 @@ using System.Net;
 using System.Runtime.InteropServices;
 using Yomori.Services;
 
+// Keep inherited stdout/stderr open until the observing test has returned. A fixed ping
+// duration races heavily loaded runners and can finish before the reader observes timeout.
+if (OperatingSystem.IsWindows() && args is ["--hold-output", var unique] && Guid.TryParseExact(unique, "N", out _))
+{
+    using var release = EventWaitHandle.OpenExisting("Yomori-test-pipes-" + unique);
+    Console.WriteLine("fixture-private-pipe-output");
+    release.WaitOne(TimeSpan.FromSeconds(45));
+    return 0;
+}
+
 if (args is ["--task-scheduler-readonly"])
 {
     var name = "YomoriAgent_DiagnosticAbsent_" + Guid.NewGuid().ToString("N");
@@ -242,6 +252,16 @@ static Task TestTasklistImageResults()
     return Task.CompletedTask;
 }
 
+static (EventWaitHandle Gate, string Command) HoldOutput()
+{
+    var id = Guid.NewGuid().ToString("N");
+    var image = Environment.ProcessPath ?? throw new InvalidOperationException("Missing test process image");
+    var entry = Path.GetFileNameWithoutExtension(image).Equals("dotnet", StringComparison.OrdinalIgnoreCase)
+        ? $" \"{System.Reflection.Assembly.GetExecutingAssembly().Location}\"" : "";
+    return (new EventWaitHandle(false, EventResetMode.ManualReset, "Yomori-test-pipes-" + id),
+        $"start \"\" /b \"{image}\"{entry} --hold-output {id}");
+}
+
 static Task TestCommandPipeTimeout()
 {
     if (!OperatingSystem.IsWindows()) return Task.CompletedTask;
@@ -251,14 +271,18 @@ static Task TestCommandPipeTimeout()
     try
     {
         var command = Path.Combine(Environment.SystemDirectory, "cmd.exe");
-        var result = ProcessHelper.RunCommand(command, "/d /q /c start \"\" /b ping.exe -n 6 127.0.0.1",
-            timeoutMs: 2000, preserveOutput: true, correlation: id);
+        var hold = HoldOutput();
+        using var release = hold.Gate;
+        (bool Ok, int ExitCode, string Detail) result;
+        try { result = ProcessHelper.RunCommand(command, "/d /q /c " + hold.Command + " & exit /b 0",
+            timeoutMs: 3000, preserveOutput: true, correlation: id); }
+        finally { release.Set(); }
         Assert(!result.Ok && result.ExitCode == 0, "the command exited successfully but its descendant retained the output pipe");
         var journal = Directory.GetFiles(Path.Combine(directory.FullName, "failures"), "failures-*.log")
             .SelectMany(File.ReadAllLines).ToArray();
         Assert(journal.Any(row => row.Contains("[failure-v1] process.command-pipes-timeout ", StringComparison.Ordinal) &&
             row.Contains($" {id} 0 error", StringComparison.Ordinal)), "pipe timeout retains the actual exit code and operation ID");
-        Assert(journal.All(row => !row.Contains("127.0.0.1", StringComparison.Ordinal)), "command arguments and pipe content stay out of logs");
+        Assert(journal.All(row => !row.Contains("--hold-output") && !row.Contains("fixture-private-pipe-output")), "command arguments and pipe content stay out of logs");
     }
     finally
     {
@@ -330,10 +354,13 @@ static async Task TestRdpToolInheritedPipes()
     try
     {
         var command = Path.Combine(Environment.SystemDirectory, "cmd.exe");
-        var timeout = TimeSpan.FromSeconds(2);
-        var result = await RdpToolRunner.RunAsync(command,
-            $"/d /q /c echo {privateText} & start \"\" /b ping.exe -n 6 127.0.0.1 & exit /b 17",
-            timeout, CancellationToken.None, id);
+        var timeout = TimeSpan.FromSeconds(3);
+        var hold = HoldOutput();
+        using var release = hold.Gate;
+        RdpToolRunResult result;
+        try { result = await RdpToolRunner.RunAsync(command, $"/d /q /c echo {privateText} & {hold.Command} & exit /b 17",
+            timeout, CancellationToken.None, id); }
+        finally { release.Set(); }
         Assert(result.ExitCodeObserved && result.ExitCode == 17 && result.OutputDrainInterrupted && !result.TimedOut && !result.Cancelled,
             "the real root exit code survives inherited-pipe timeout");
         Assert(result.DescribeIncompleteWait(timeout)?.Contains("退出码 17", StringComparison.Ordinal) == true,
@@ -343,7 +370,7 @@ static async Task TestRdpToolInheritedPipes()
         var exit = Array.FindIndex(journal, line => line.Contains("[failure-v1] rdp-tool.exit ") && line.Contains($" {id} 17 error"));
         var drain = Array.FindIndex(journal, line => line.Contains("[failure-v1] rdp-tool.output-drain-timeout ") &&
             line.Contains($" {id} 17 warning") && line.Contains(" count="));
-        Assert(exit >= 0 && drain > exit && journal.All(line => !line.Contains(privateText) && !line.Contains("127.0.0.1")),
+        Assert(exit >= 0 && drain > exit && journal.All(line => !line.Contains(privateText) && !line.Contains("fixture-private-pipe-output")),
             "the journal records the known exit before the redacted pipe timeout");
     }
     finally

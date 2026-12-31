@@ -60,12 +60,12 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
     private async Task<Completion> RunProcessAsync(string file, int timeout, CancellationToken stop,
         Func<Process, CancellationToken, Task>? children = null)
     {
-        var path = workspace.ApprovedPath(Path.GetFileName(file));
+        var path = workspace.ApprovedPath(workspace.ProgramKey(file));
         if (!string.Equals(path, file, StringComparison.OrdinalIgnoreCase)) return new("failed", null, "任务目标已改变。");
         stop.ThrowIfCancellationRequested();
         using var process = new Process { StartInfo = new ProcessStartInfo(path)
         {
-            UseShellExecute = false, WorkingDirectory = workspace.Scripts
+            UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(path)!
         }};
         try
         {

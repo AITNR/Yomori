@@ -124,6 +124,18 @@
     <Compile Include="../Yomori.App/Services/TaskLogModelProcess.cs" Link="Production/Services/TaskLogModelProcess.cs" />
     <Compile Include="../Yomori.App/Services/TaskLogPanel.cs" Link="Production/Services/TaskLogPanel.cs" />
     <Compile Include="../Yomori.App/Services/TaskLogTokenizer.cs" Link="Production/Services/TaskLogTokenizer.cs" />
+    <Compile Include="../Yomori.App/Services/ScriptPackageService.cs" Link="Production/Services/ScriptPackageService.cs" />
+    <Compile Include="../Yomori.App/Services/ScriptPackageInstall.cs" Link="Production/Services/ScriptPackageInstall.cs" />
+    <Compile Include="../Yomori.App/Services/ScriptPackageTransfer.cs" Link="Production/Services/ScriptPackageTransfer.cs" />
+    <Compile Include="../Yomori.App/Services/ScriptInstalledVersion.cs" Link="Production/Services/ScriptInstalledVersion.cs" />
+    <Compile Include="../Yomori.App/Services/UpdateService.cs" Link="Production/Services/UpdateService.cs" />
+    <Compile Include="../Yomori.App/Services/ScriptSetup.cs" Link="Production/Services/ScriptSetup.cs" />
+    <Compile Include="../Yomori.App/Services/GitHubTokenStore.cs" Link="Production/Services/GitHubTokenStore.cs" />
+    <Compile Include="../Yomori.App/Services/UpdateProxySecretStore.cs" Link="Production/Services/UpdateProxySecretStore.cs" />
+    <Compile Include="../Yomori.App/Services/MirrorChyanUpdate.cs" Link="Production/Services/MirrorChyanUpdate.cs" />
+    <Compile Include="../Yomori.App/Services/ScriptAdaptationPackage.cs" Link="Production/Services/ScriptAdaptationPackage.cs" />
+    <Compile Include="../Yomori.App/Services/GitHubTokenFormat.cs" Link="Production/Services/GitHubTokenFormat.cs" />
+    <Compile Include="../Yomori.App/Services/CommandLine.cs" Link="Production/Services/CommandLine.cs" />
     <Compile Include="../Yomori.App/Services/CalendarStore.cs" Link="Production/Services/CalendarStore.cs" />
     <Compile Include="../Yomori.App/Services/CalendarCoordinator.cs" Link="Production/Services/CalendarCoordinator.cs" />
     <Compile Include="../Yomori.App/Application/Scheduling/CalendarSchedule.cs" Link="Production/Application/Scheduling/CalendarSchedule.cs" />

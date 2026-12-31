@@ -107,13 +107,13 @@ public sealed partial class LocalCalendar
         foreach (var definition in doc.Library)
         {
             var path = definition.Task.ScriptPath;
-            var installed = _workspace.ProgramPath(Path.GetFileName(path));
+            var installed = _workspace.ProgramPath(_workspace.ProgramKey(path));
             if (path != Path.GetFileName(path) && !string.Equals(path, installed, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("导入前请在副本内明确指定工作区程序文件名，不自动替换原路径。");
             definition.Task.ScriptPath = installed;
             foreach (var child in definition.Task.Subtasks.Where(c => c.Kind == SubtaskConfig.ScriptKind))
             {
-                var file = _workspace.ProgramPath(Path.GetFileName(child.ScriptPath));
+                var file = _workspace.ProgramPath(_workspace.ProgramKey(child.ScriptPath));
                 if (child.ScriptPath != Path.GetFileName(child.ScriptPath) && !string.Equals(file, child.ScriptPath, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("请在副本中核对工作区子任务程序路径。");
                 child.ScriptPath = file;
