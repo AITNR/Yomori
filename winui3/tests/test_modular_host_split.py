@@ -15,6 +15,23 @@ from host_split_inventory import inventory
 
 
 class HostSplitChecks(unittest.TestCase):
+    def test_workspace_pages_are_instance_scoped_and_close_on_epoch_change(self):
+        app = WINUI / "src/Yomori.App"
+        source = (app / "ViewModels/WorkspacePageSource.cs").read_text("utf8")
+        for api in ('"stats-page"', '"script-lines"', '"findings"', '"release-findings"', 'client.SendAsync(command, epoch, ct)'):
+            self.assertIn(api, source)
+        for forbidden in ("AppPaths.", "MainViewModel", "File.Read", "TaskLogModel.", "App.ViewModel"):
+            self.assertNotIn(forbidden, source)
+        window = (app / "Views/WorkspaceWindow.cs").read_text("utf8")
+        self.assertIn("_view.Position.Epoch != view.Position.Epoch) CloseWorkspacePages()", window)
+        pages = (app / "Views/WorkspaceWindow.Pages.cs").read_text("utf8")
+        for name in ("Logs", "Stats"):
+            self.assertIn(f"new Views.{name}Page(source)", pages)
+            code = (app / f"Views/{name}Page.xaml.cs").read_text("utf8")
+            self.assertLess(code.index("_workspaceSource = source;"), code.index("InitializeComponent();"))
+            self.assertIn(f"_workspaceSource ?? App.{name}", code)
+        self.assertIn("source.Dispose()", pages)
+
     def test_manual_gestures_are_scoped_to_a_live_foreground_viewer(self):
         src = WINUI / "src"
         read = lambda path: (src / path).read_text(encoding="utf-8")

@@ -20,6 +20,7 @@ public sealed class ExecutionLog(Workspace workspace, TimeProvider clock)
             return tasks;
         }
     }
+    private readonly List<ActivityRow> _stats = [];
     private string? _batch;
     private long _sequence;
     public WorkspaceLogs Panel { get; } = new(workspace);
@@ -34,17 +35,36 @@ public sealed class ExecutionLog(Workspace workspace, TimeProvider clock)
             return File.Exists(file) ? Workspace.Load<ActivityRow[]>(file) : [];
         }
     }
+    // Keep the existing steps schema readable by the previous package. Old activities
+    // do not distinguish waits, so only confirmed task results enter this separate file.
+    private string StatsPath(string batch) => Path.ChangeExtension(PathFor(batch), "stats.json");
+    public ActivityRow[] ReadStats(string batch)
+    {
+        lock (_gate)
+        {
+            if (batch == _batch) return _stats.ToArray();
+            var file = StatsPath(batch);
+            return File.Exists(file) ? Workspace.Load<ActivityRow[]>(file) : [];
+        }
+    }
     public void Record(Work work, int index, string state, long? ms = null, int? exit = null, Child? child = null)
     {
         lock (_gate)
         {
-            if (_batch != work.Batch) { _tail.Clear(); _batch = work.Batch; }
+            if (_batch != work.Batch) { _tail.Clear(); _stats.Clear(); _batch = work.Batch; }
             if (_tail.Count == 500) _tail.Dequeue();
             var step = work.Steps[index - 1];
             var row = new ActivityRow(work.Channel, index, child?.Name ?? step.Name, state, clock.GetUtcNow(), ms, exit, child?.Id);
             _tail.Enqueue(row);
             if (child == null && step.File != null && state is "completed" or "failed" or "timeout" or "stopped")
                 _terminal.Enqueue((work.Batch, row));
+            if (child == null && step.File != null && ms.HasValue && state is "completed" or "failed" or "timeout" or "stopped" or "uncertain")
+            {
+                _stats.Add(row);
+                try { Workspace.Save(StatsPath(work.Batch), _stats.ToArray()); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                { FailureLog.Write("workspace.stats", error, localOnly: true); }
+            }
             Interlocked.Increment(ref _sequence);
             try { Workspace.Save(PathFor(work.Batch), _tail.ToArray()); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)

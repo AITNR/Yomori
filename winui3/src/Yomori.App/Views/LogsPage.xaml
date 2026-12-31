@@ -35,7 +35,7 @@
                         <Run x:Name="DisplayCount" Text="{x:Bind VM.FilteredLogLines.Count, Mode=OneWay}" />
                     </TextBlock>
                 </Border>
-                <yc:HelpTip Title="日志与诊断说明"
+                <yc:HelpTip x:Name="PageHelp" Title="日志与诊断说明"
                             Body="数字表示当前筛选结果的行数。“警告”包含错误。高频 [embed] 与 [memory] 诊断行默认隐藏以保持清爽（磁盘日志完整保留，可在「设置 → 开发者」开启显示）。" />
             </StackPanel>
 
@@ -57,7 +57,7 @@
                     <ToggleSwitch x:Name="FollowTailSwitch" AutomationProperties.Name="自动滚动" ToolTipService.ToolTip="自动滚动到最新日志" IsOn="True" MinWidth="0" OnContent="" OffContent="" VerticalAlignment="Center" />
                 </StackPanel>
                 <Button Width="32" Height="32" Padding="0" Style="{StaticResource YomoriIconButtonStyle}"
-                        Click="OnOpenFolder" AutomationProperties.Name="打开日志目录" ToolTipService.ToolTip="打开日志目录">
+                        x:Name="LogFolderAction" Click="OnOpenFolder" AutomationProperties.Name="打开日志目录" ToolTipService.ToolTip="打开日志目录">
                     <FontIcon Glyph="&#xE838;" FontSize="14" />
                 </Button>
                 <Button Content="清空" CornerRadius="14" Click="OnClear"

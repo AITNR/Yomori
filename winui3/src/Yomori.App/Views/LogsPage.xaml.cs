@@ -20,9 +20,13 @@ public sealed partial class LogsPage : Page
     private bool _compactHeader;
     private readonly ViewMotion _logMotion = new();
 
-    public LogsPage()
+    private readonly ILogsPage? _workspaceSource;
+    public LogsPage() : this(null) { }
+    internal LogsPage(ILogsPage? source)
     {
+        _workspaceSource = source;
         InitializeComponent();
+        if (source != null) PageHelp.Visibility = LogFolderAction.Visibility = Visibility.Collapsed;
         Loaded += (_, _) =>
         {
             if (_active) return;
@@ -44,7 +48,7 @@ public sealed partial class LogsPage : Page
         };
     }
 
-    internal ILogsPage VM => App.Logs;
+    internal ILogsPage VM => _workspaceSource ?? App.Logs;
 
     private void OnHeaderSizeChanged(object sender, SizeChangedEventArgs e)
     {

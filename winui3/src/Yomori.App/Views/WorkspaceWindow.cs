@@ -101,6 +101,7 @@ internal sealed partial class WorkspaceWindow : Window
         _online.Children.Add(Text(13, "开启后，批次结束会写入此工作区的通知历史。"));
         body.Children.Add(ButtonFor("核实中断记录", ResolveAsync));
         _online.Children.Add(Text(20, "近期运行"));
+        _online.Children.Add(Row(ButtonFor("日志页", () => OpenWorkspacePageAsync(false)), ButtonFor("耗时统计", () => OpenWorkspacePageAsync(true))));
         AddGraphicsControls();
         _online.Children.Add(_desktopState);
         _online.Children.Add(Row(ButtonFor("打开系统远程桌面", OpenDesktopAsync), ButtonFor("只读预览", PreviewAsync)));
@@ -136,7 +137,7 @@ internal sealed partial class WorkspaceWindow : Window
             e.Cancel = true;
             if (!_busy) await GuardAsync(CloseAsync);
         };
-        Closed += async (_, _) => { _timer.Stop(); _closed.Cancel(); _preview?.Close(); ReleaseDisplays(); await ReleaseFindingsAsync(); };
+        Closed += async (_, _) => { _timer.Stop(); _closed.Cancel(); CloseWorkspacePages(); _preview?.Close(); ReleaseDisplays(); await ReleaseFindingsAsync(); };
         _timer.Start();
         _ = GuardAsync(RefreshAsync);
     }
@@ -217,6 +218,7 @@ internal sealed partial class WorkspaceWindow : Window
     {
         var response = await ReadAsync(new("snapshot"));
         var view = response.Snapshot ?? throw new InvalidDataException("缺少快照。");
+        if (_view != null && _view.Position.Epoch != view.Position.Epoch) CloseWorkspacePages();
         var scripts = new List<string>();
         Reply scriptPage;
         do

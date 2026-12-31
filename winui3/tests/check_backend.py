@@ -340,8 +340,13 @@ try:
     totals = call("totals")["Totals"][0]
     assert totals["Completed"] >= 2 and totals["Stopped"] == 1 and totals["DurationMs"] >= 1800, totals
     trace = activity()
+    stats = call("stats-page", Target=batch)["Activity"]
+    assert len(stats) == 1 and stats[0]["Name"] == "parent" and stats[0]["Child"] is None
+    assert stats[0]["DurationMs"] > 0 and stats[0]["State"] == "completed"
+    call("stats-page", Target=uuid.uuid4().hex, error="unknown")
     close()
     boot(False)
+    assert call("stats-page", Target=batch)["Activity"] == stats
     assert activity() == trace and call("totals")["Totals"][0] == totals
     assert call("notices")["Notices"] == inbox and call("snapshot")["Snapshot"]["Profile"]["TaskNotices"]
     assert sum("12345" in row["Text"] for row in panel()) == 1

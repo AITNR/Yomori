@@ -42,7 +42,7 @@
 
             <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                 <TextBlock Text="统计" Style="{StaticResource YomoriPageTitleStyle}" VerticalAlignment="Center" />
-                <yc:HelpTip Title="耗时统计说明"
+                <yc:HelpTip x:Name="PageHelp" Title="耗时统计说明"
                             Body="趋势按完成日期汇总耗时。时间线按通道显示脚本起止和异常，点击黄点查看错误截图。" />
             </StackPanel>
 
@@ -60,11 +60,11 @@
                     </StackPanel>
                 </Button>
                 <Button Width="32" Height="32" Padding="0" Style="{StaticResource YomoriIconButtonStyle}"
-                        Click="OnOpenFolder" AutomationProperties.Name="打开本机统计目录" ToolTipService.ToolTip="本机统计目录">
+                        x:Name="StatsFolderAction" Click="OnOpenFolder" AutomationProperties.Name="打开本机统计目录" ToolTipService.ToolTip="本机统计目录">
                     <FontIcon Glyph="&#xE838;" FontSize="14" />
                 </Button>
                 <Button Width="32" Height="32" Padding="0" Style="{StaticResource YomoriIconButtonStyle}"
-                        Click="OnOpenBridgeFolder" AutomationProperties.Name="打开远程指令桥目录" ToolTipService.ToolTip="远程指令桥目录">
+                        x:Name="BridgeFolderAction" Click="OnOpenBridgeFolder" AutomationProperties.Name="打开远程指令桥目录" ToolTipService.ToolTip="远程指令桥目录">
                     <FontIcon Glyph="&#xE8A5;" FontSize="14" />
                 </Button>
             </StackPanel>

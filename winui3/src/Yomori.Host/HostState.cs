@@ -249,11 +249,13 @@ internal sealed partial class HostState : IDisposable
                     var lines = sourceRun == null ? Array.Empty<ScriptLine>() : _activity.Panel.Read(sourceRun.Batch);
                     return new(id, Position, Lines: lines.Reverse().Skip(c.Offset).Take(Protocol.PageSize).ToArray(),
                         More: lines.Length - c.Offset > Protocol.PageSize, ObjectId: sourceRun?.Batch);
-                case "activity":
+                case "stats-page": case "activity":
                     var selected = c.Target == null ? Runs.FirstOrDefault() : Runs.FirstOrDefault(r => r.Batch == c.Target);
                     if (selected == null && c.Target != null) return Failure(id, "unknown", "activity", "批次不存在。", "请核对批次。");
-                    var rows = selected == null ? Array.Empty<ActivityRow>() : _activity.Read(selected.Batch);
-                    return new(id, Position, Activity: rows.Reverse().Skip(c.Offset).Take(Protocol.PageSize)
+                    var stats = c.Method == "stats-page";
+                    var rows = selected == null ? Array.Empty<ActivityRow>() : stats ? _activity.ReadStats(selected.Batch) : _activity.Read(selected.Batch);
+                    // Stats are append-only within a batch, so earlier pages remain stable during execution.
+                    return new(id, Position, Activity: (stats ? rows.AsEnumerable() : rows.Reverse()).Skip(c.Offset).Take(Protocol.PageSize)
                         .Select(a => new ActivityInfo(a.Channel, a.Index, a.Name, a.State, a.At, a.DurationMs, a.ExitCode, a.Child)).ToArray(),
                         More: rows.Length - c.Offset > Protocol.PageSize, ObjectId: selected?.Batch, Run: selected);
                 case "totals":

@@ -22,7 +22,8 @@ namespace Yomori.Views;
 
 public sealed partial class StatsPage : Page
 {
-    internal IStatsPage VM => App.Stats;
+    private readonly IStatsPage? _workspaceSource;
+    internal IStatsPage VM => _workspaceSource ?? App.Stats;
 
     private RuntimeStatsTrend _trend = new(Array.Empty<RuntimeStatsRun>());
     private DateTime _selectedDate = DateTime.Today;
@@ -40,9 +41,12 @@ public sealed partial class StatsPage : Page
     private bool _manualRefresh;
     private bool _showingErrorScreenshot;
 
-    public StatsPage()
+    public StatsPage() : this(null) { }
+    internal StatsPage(IStatsPage? source)
     {
+        _workspaceSource = source;
         InitializeComponent();
+        if (source != null) PageHelp.Visibility = StatsFolderAction.Visibility = BridgeFolderAction.Visibility = Visibility.Collapsed;
         var wheelHandler = new PointerEventHandler(OnTimelinePointerWheelChanged);
         TimelineLanes.AddHandler(UIElement.PointerWheelChangedEvent, wheelHandler, true);
         TimelineLanes.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler(OnTimelinePointerMoved), true);
@@ -56,7 +60,7 @@ public sealed partial class StatsPage : Page
         _active = true;
         VM.StatsUpdated += OnStatsUpdated;
         VM.StatsRefreshFailed += OnStatsRefreshFailed;
-        StartTimelineAnalysis();
+        if (_workspaceSource == null) StartTimelineAnalysis();
         if (VM.HasStatsTimeline) OnStatsUpdated();
         else
         {
@@ -78,7 +82,7 @@ public sealed partial class StatsPage : Page
         VM.ReleaseUnusedTimeline();
         LoadStatusText.Visibility = Visibility.Collapsed;
         _active = false;
-        StopTimelineAnalysis();
+        if (_workspaceSource == null) StopTimelineAnalysis();
         StopAllStatsMotion();
         _statsRefreshDeferred = false;
         _manualRefresh = false;
@@ -181,6 +185,11 @@ public sealed partial class StatsPage : Page
     private async Task ShowTimelineErrorAsync(TimelineEvent item)
     {
         if (_showingErrorScreenshot || XamlRoot is not { } root) return;
+        if (_workspaceSource is WorkspacePageSource source && item.Run != null)
+        {
+            await source.ShowErrorsAsync(root, item.Run);
+            return;
+        }
 
         _showingErrorScreenshot = true;
         try
@@ -476,7 +485,10 @@ public sealed partial class StatsPage : Page
     private void UpdateSelectedDate(bool animateTimeline = false)
     {
         UpdateTrendSelection();
-        RefreshTimelineFindings();
+        if (_workspaceSource == null) RefreshTimelineFindings();
+        else _findings = VM.StatsRuns.Where(r => r.Status is "失败" or "已超时" or "待核实")
+            .Select(r => new TimelineEvent(r.Source, r.TaskName, r, new RuntimeStatsError(r.CompletedAt, r.Status, null)
+            { Channel = r.Channel, AnalysisId = r.Record.SessionId + "/" + r.Channel + "/" + r.Record.TaskIndex })).ToArray();
         RenderTimeline(animateTimeline);
     }
     private static SolidColorBrush Rgb(byte red, byte green, byte blue, byte alpha = 255) =>

@@ -54,7 +54,7 @@ public sealed partial class StatsPage
         _dayRuns = _trend.Runs.Where(run => run.CompletedAt >= _timelineDay && run.StartedAt < tomorrow)
             .OrderBy(run => run.StartedAt).ThenBy(run => run.CompletedAt).ToArray();
         var source = SourcePicker.SelectedIndex > 0 ? SourcePicker.SelectedItem as string : null;
-        var events = _modelFindingsEnabled == TaskLogModel.ErrorsEnabled ? _findings : Array.Empty<TimelineEvent>();
+        var events = _workspaceSource != null || _modelFindingsEnabled == TaskLogModel.ErrorsEnabled ? _findings : Array.Empty<TimelineEvent>();
         var attached = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         _dayEvents = events.Where(item => item.Error.Time.Date == _timelineDay && (source is null || item.Source == source))
             .Where(item => item.Error.ScreenshotPath is not { } path || attached.Add(path))
