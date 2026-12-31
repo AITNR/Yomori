@@ -29,10 +29,29 @@ internal sealed class WorkspaceTile
     internal SwapChainPanel Picture => _panel;
     internal bool CanInput => !_observer && !_closed && !_failed && _mounted && _panel.IsLoaded && _panel.Visibility == Visibility.Visible &&
         (_target.Mode == "direct_gpu" ? _verified : _capture?.PresentedFrames > 0);
-    internal async Task SendAsync(Guid operation, ManualGesture gesture, int? sequence = null)
+    internal async Task<string> ClaimAsync(long window)
+    {
+        if (!CanInput) throw new InvalidOperationException("请等待当前画面就绪。");
+        var command = new Command("manual-input", Guid.NewGuid(), Enabled: true, Channel: _target.Channel,
+            Instance: _target.Instance, Lease: _lease, Binding: _binding,
+            Gesture: new(window, Environment.TickCount64, "claim", 0, 0));
+        var reply = await _client.SendAsync(command, Epoch);
+        if (reply.Error is { } error) throw new InvalidOperationException(error.Message + " " + error.Action);
+        return reply.ObjectId ?? throw new InvalidOperationException("未取得输入授权。");
+    }
+    internal async Task ReleaseControlAsync(string token)
+    {
+        try
+        {
+            await _client.SendAsync(new("release-manual", Target: token, Instance: _target.Instance,
+                Lease: _lease, Binding: _binding), Epoch);
+        }
+        catch (Exception error) { FailureLog.Write("workspace.control-release", error, localOnly: true); }
+    }
+    internal async Task SendAsync(string token, Guid operation, ManualGesture gesture, int? sequence = null)
     {
         if (!CanInput) throw new InvalidOperationException("当前窗口还没有可操作的画面。");
-        var command = new Command("manual-input", operation, Enabled: true, Channel: _target.Channel,
+        var command = new Command("manual-input", operation, Target: token, Enabled: true, Channel: _target.Channel,
             Instance: _target.Instance, Lease: _lease, Binding: _binding, Gesture: gesture, Index: sequence);
         var reply = await _client.SendAsync(command, Epoch);
         if (reply.Error is { } error) throw new InvalidOperationException(error.Message + " " + error.Action);

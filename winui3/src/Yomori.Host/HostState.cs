@@ -251,6 +251,10 @@ internal sealed partial class HostState : IDisposable
                         Changed("mcp-read-only", null);
                     }
                     return new(id, Position, ObjectId: McpMode);
+                case "release-manual":
+                    if (_manualGrant is { } manual && manual.Matches(c.Target, peer, manual.Window, c.Instance,
+                            c.Lease, c.Binding, Environment.TickCount64)) _manualGrant = null;
+                    return new(id, Position);
                 case "cancel-auto-exit":
                     if (_autoExit is not { } pendingExit || _entries[pendingExit.Operation].Run?.Batch != c.Target)
                         return Failure(id, "stale", "exit", "此次自动退出已失效。", "请刷新工作区。");
@@ -550,6 +554,7 @@ internal sealed partial class HostState : IDisposable
                     _inbox.Center.Flush();
                     break;
                 case "start":
+                    _manualGrant = null;
                     var batch = Guid.NewGuid().ToString("N");
                     _owner.Start(batch, c.Target ?? "", revision, automatic, plans =>
                     {
@@ -633,6 +638,7 @@ internal sealed partial class HostState : IDisposable
                 Changed("tray", null);
             }
             TickSurfaces();
+            ExpireManualGrant();
             if (_window is { } window && !_desktop.IsAlive(window)) RetireDesktop(window);
             var observed = _activity.Sequence;
             DrainTasks();

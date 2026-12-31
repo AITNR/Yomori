@@ -177,6 +177,26 @@ def exercise(scratch, old, new, installed):
         if stage == 'rollback':
             assert before == protected(), 'rollback altered current workspace data'
         print('PASS', mode, stage, 'files', len(files), 'pid', proc.pid, 'epoch', epoch, flush=True)
+    if installed:
+        # Exercise the candidate uninstaller, not the one restored by the cold downgrade.
+        install(new[1], target, 'before-uninstall')
+        uninstall, = target.glob('unins*.exe')
+        assert uninstall.resolve().parent == target.resolve() and target.resolve().parent == scratch
+        command = [str(uninstall), '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART']
+        host = target / 'server/Yomori.Host.exe'
+        sentinel = target / 'config.json'
+        kept = {file.relative_to(data): digest(file) for file in data.rglob('*') if file.is_file()}
+        assert protected() == before and kept and sentinel.read_bytes() == b'{"sentinel":"latest"}'
+        with host.open('rb'):
+            refused = subprocess.run(command + [f'/LOG={scratch / "locked-uninstall.log"}'], timeout=100)
+            assert refused.returncode != 0 and uninstall.exists(), 'locked uninstall was not blocked'
+            for relative, expected in new[2].items():
+                assert digest(target / relative) == expected, ('locked uninstall', relative)
+        subprocess.run(command + [f'/LOG={scratch / "uninstall.log"}'], check=True, timeout=150)
+        assert not any((target / f).exists() for f in ('Yomori.exe', 'server/Yomori.Host.exe', 'client/Yomori.Control.exe'))
+        assert sentinel.read_bytes() == b'{"sentinel":"latest"}'
+        assert kept == {file.relative_to(data): digest(file) for file in data.rglob('*') if file.is_file()}
+        print('PASS candidate uninstall blocked with locked host, retry preserved workspace and config', flush=True)
 
 
 if __name__ == '__main__':

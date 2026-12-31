@@ -704,6 +704,8 @@ try:
             assert call("snapshot")["Snapshot"]["AllowInput"]
             rejected_input = uuid.uuid4().hex
             call("manual-input", **lease, Operation=rejected_input, Gesture=fake_gesture, Enabled=True, error="denied")
+            call("manual-input", **lease, Operation=rejected_input, Gesture=dict(fake_gesture, Kind="claim"), Enabled=True, error="denied")
+            call("release-manual", **lease, Target=uuid.uuid4().hex)
             assert not (legacy / "operations" / (rejected_input + ".json")).exists()
             call("surface-mount", **dict(lease, Lease=str(uuid.uuid4())), error="stale")
             # A new CLI process cannot renew, unmount or replace its predecessor's lease.

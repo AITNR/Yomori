@@ -7,6 +7,16 @@ internal sealed partial class HostState
 {
     internal bool AllowInput { get; set; }
     private Guid? _inputOperation;
+    private ManualGrant? _manualGrant;
+    private void ExpireManualGrant()
+    {
+        if (_manualGrant is not { } grant) return;
+        if (!AllowInput || _active.HasValue || _maintenance || _blocked || ShuttingDown ||
+            !grant.Current(Environment.TickCount64) || !ManualInput.Focused(grant.Window, grant.Peer) ||
+            !_surfaces.TryGetValue(grant.Instance, out var surface) || !surface.Owns(grant.Lease) ||
+            surface.Target.Version != _config.Version || _viewers.GetValueOrDefault(grant.Instance) != grant.Peer)
+            _manualGrant = null;
+    }
     private (Guid Lease, Guid Instance, Guid Binding, long Window, int Sequence)? _pointer;
     private async Task<Reply> ManualAsync(Request request, int peer, CancellationToken wait)
     {
@@ -35,6 +45,18 @@ internal sealed partial class HostState
                 _ => false
             };
             if (!ready || view.Error != null) return Failure(id, "stale", "input", "没有可操作的画面。", "请确认当前连接和首帧。");
+            ExpireManualGrant();
+            if (gesture.Kind == "claim")
+            {
+                if (_manualGrant != null) return Failure(id, "busy", "input", "已有窗口持有手动输入授权。", "请先在原窗口关闭输入或等待授权到期。");
+                try { _config.CheckCurrent(); }
+                catch (InvalidOperationException) { return Failure(id, "stale", "input", "通道配置已变化。", "请重新核对通道。"); }
+                var token = Guid.NewGuid();
+                _manualGrant = new(token, peer, gesture.Window, c.Instance, c.Lease, c.Binding, Environment.TickCount64);
+                return new(id, Position, ObjectId: token.ToString("N"));
+            }
+            if (_manualGrant?.Matches(c.Target, peer, gesture.Window, c.Instance, c.Lease, c.Binding, Environment.TickCount64) != true)
+                return Failure(id, "denied", "input", "手动输入授权已过期或已移交。", "请重新核对画面并开启输入。");
             if (follow)
             {
                 if (_inputOperation != c.Operation || _pointer is not { } pointer || pointer.Window != gesture.Window ||

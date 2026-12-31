@@ -20,6 +20,15 @@ internal static class HeldGestureProbe
         {
             if (!success) throw new InvalidOperationException("Unexpected pointer sequence: " + string.Join(",", events));
         }
+        var grant = new Yomori.Host.ManualGrant(Guid.NewGuid(), 12, 34, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 100);
+        var token = grant.Token.ToString("N");
+        bool Valid(Yomori.Host.ManualGrant candidate, long now = 60099) =>
+            candidate.Matches(token, 12, 34, grant.Instance, grant.Lease, grant.Binding, now);
+        Require(Valid(grant) && !Valid(grant, 99) && !Valid(grant, 60100));
+        Require(!Valid(grant with { Peer = 45 }) && !Valid(grant with { Window = 67 }));
+        Require(!Valid(grant with { Lease = Guid.NewGuid() }) && !Valid(grant with { Instance = Guid.NewGuid() }));
+        Require(!Valid(grant with { Binding = Guid.NewGuid() }) && !Valid(grant with { Token = Guid.NewGuid() }));
+        Console.WriteLine("PASS manual grant expiry, peer, window, binding, instance and lease");
         var held = Start();
         Require(held.Begin() == null && held.Update(40, 40, .5, .6, false) == null);
         Require(held.Update(50, 10, 0, 0, false) == null && events.Count == 2);

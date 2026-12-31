@@ -21,23 +21,62 @@ internal sealed partial class WorkspaceDisplay
         bar.Children.Add(feedback);
         bool busy = false, focused = false;
         long generation = 0;
+        string? grant = null;
+        var expiry = new DispatcherTimer { Interval = TimeSpan.FromSeconds(60) };
+        expiry.Tick += (_, _) =>
+        {
+            expiry.Stop();
+            enable.IsOn = false;
+            feedback.Text = "手动输入已到期，请核对画面后重新开启。";
+        };
+        Closed += (_, _) => { expiry.Stop(); enable.IsOn = false; };
         Activated += (_, args) =>
         {
             focused = args.WindowActivationState != WindowActivationState.Deactivated;
             if (!focused) { enable.IsOn = false; generation++; }
         };
-        enable.Toggled += (_, _) =>
+        enable.Toggled += async (_, _) =>
         {
-            generation++;
-            keyboard.IsEnabled = drag.IsEnabled = enable.IsOn;
-            if (!enable.IsOn) keyboard.IsOn = drag.IsOn = false;
-            if (enable.IsOn && (!focused || !tile.CanInput))
+            long request = ++generation;
+            keyboard.IsEnabled = drag.IsEnabled = false;
+            if (!enable.IsOn)
+            {
+                expiry.Stop();
+                keyboard.IsOn = drag.IsOn = false;
+                var prior = grant;
+                grant = null;
+                feedback.Text = "只读";
+                if (prior != null) await tile.ReleaseControlAsync(prior);
+                return;
+            }
+            if (!focused || !tile.CanInput)
             {
                 enable.IsOn = false;
                 feedback.Text = "请等待当前窗口获得焦点并呈现首帧。";
                 return;
             }
-            feedback.Text = enable.IsOn ? "仅发送鼠标左右点击、字母、数字、方向键、回车、空格、Tab 和退格。" : "只读";
+            feedback.Text = "正在申请手动输入…";
+            try
+            {
+                var token = await tile.ClaimAsync(WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64());
+                if (_closed || !focused || generation != request || !enable.IsOn || !tile.CanInput)
+                {
+                    if (!_closed && generation == request) enable.IsOn = false;
+                    await tile.ReleaseControlAsync(token);
+                    return;
+                }
+                grant = token;
+                expiry.Start();
+                keyboard.IsEnabled = drag.IsEnabled = true;
+                feedback.Text = "本次输入授权 60 秒，失焦或启动任务后失效。Esc 返回只读。";
+            }
+            catch (Exception error)
+            {
+                FailureLog.Write("workspace.control-claim", error, localOnly: true);
+                if (_closed || request != generation) return;
+                enable.IsOn = false;
+                feedback.Text = error is InvalidOperationException ? error.Message : "未取得授权，请核对后台和画面。";
+            }
         };
         drag.Toggled += (_, _) =>
         {
@@ -70,14 +109,14 @@ internal sealed partial class WorkspaceDisplay
         tile.Picture.PointerCaptureLost += (_, e) => { if (pointerId == e.Pointer.PointerId) released = true; };
         async Task SendAsync(string kind, double x, double y, int key)
         {
-            if (busy || _closed || !enable.IsOn || !focused) return;
+            if (busy || _closed || !enable.IsOn || !focused || grant is not { } token) return;
             busy = true;
             var op = Guid.NewGuid();
             var issued = generation;
             try
             {
                 var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-                var completion = tile.SendAsync(op, new ManualGesture(hwnd.ToInt64(), Environment.TickCount64, kind, x, y, key));
+                var completion = tile.SendAsync(token, op, new ManualGesture(hwnd.ToInt64(), Environment.TickCount64, kind, x, y, key));
                 if (kind is "hold-left" or "hold-right" or "hold-key")
                 {
                     int sequence = 0;
@@ -88,7 +127,7 @@ internal sealed partial class WorkspaceDisplay
                             if (await Task.WhenAny(completion, Task.Delay(40)) == completion || _closed || !focused ||
                                 generation != issued || !tile.CanInput) break;
                             bool end = released || (kind == "hold-key" && !Modified((VirtualKey)key));
-                            await tile.SendAsync(op, new ManualGesture(hwnd.ToInt64(), Environment.TickCount64,
+                            await tile.SendAsync(token, op, new ManualGesture(hwnd.ToInt64(), Environment.TickCount64,
                                 end ? "release" : "track", latestX, latestY), ++sequence);
                             if (end) break;
                         }
@@ -111,7 +150,7 @@ internal sealed partial class WorkspaceDisplay
         }
         tile.Picture.PointerPressed += async (_, e) =>
         {
-            if (!enable.IsOn || !focused || busy || e.KeyModifiers != VirtualKeyModifiers.None) return;
+            if (grant == null || !enable.IsOn || !focused || busy || e.KeyModifiers != VirtualKeyModifiers.None) return;
             var panel = tile.Picture;
             var point = e.GetCurrentPoint(panel);
             var left = point.Properties.IsLeftButtonPressed;
@@ -139,7 +178,7 @@ internal sealed partial class WorkspaceDisplay
         };
         root.PreviewKeyDown += async (_, e) =>
         {
-            if (!enable.IsOn || !focused) return;
+            if (!enable.IsOn || !focused || grant == null) return;
             if (e.Key == VirtualKey.Escape) { enable.IsOn = false; return; }
             var key = (int)e.Key;
             if (key is not (8 or 9 or 13 or 32 or (>= 37 and <= 40) or (>= 48 and <= 57) or (>= 65 and <= 90))) return;

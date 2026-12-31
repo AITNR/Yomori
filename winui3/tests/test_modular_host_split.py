@@ -265,6 +265,17 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn('StopMcp?.Invoke()', revocation)
         self.assertIn('else if (McpMode == "write")', revocation)
 
+    def test_manual_grant_is_ephemeral_and_tasks_take_priority(self):
+        src = WINUI / "src"
+        host = (src / "Yomori.Host/HostState.cs").read_text("utf8")
+        gate = (src / "Yomori.Host/HostState.Input.cs").read_text("utf8")
+        self.assertLess(gate.index("_manualGrant?.Matches"), gate.index("session.DispatchGesture"))
+        self.assertLess(gate.index("_manualGrant?.Matches"), gate.index("session.TrackGesture"))
+        self.assertNotIn("c.Target", gate.split("// Never persist", 1)[1])
+        self.assertIn("ManualInput.Focused(grant.Window, grant.Peer)", gate)
+        self.assertLess(host.index("_manualGrant = null;", host.index('case "start":', host.index("private Reply Write"))), host.index("_owner.Start("))
+        self.assertNotIn("release-manual", (src / "Yomori.Host/HostState.Mcp.cs").read_text("utf8"))
+
     def test_hold_and_shortcuts_share_the_scoped_keyboard_path(self):
         src = WINUI / "src"
         read = lambda path: (src / path).read_text(encoding="utf-8")
