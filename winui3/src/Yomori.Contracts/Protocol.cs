@@ -2,9 +2,9 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 31, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 32, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
-    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp", "today-edit", "manual-grant", "queue-preflight", "stop-script", "relative-motion"];
+    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp", "today-edit", "manual-grant", "queue-preflight", "stop-script", "relative-motion", "agent-shots"];
 }
 
 public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required, string? Build = null);
@@ -19,6 +19,7 @@ public sealed record ScriptLine(string Channel, string Task, string Text, string
 public sealed record ActivityInfo(string Channel, int Index, string Name, string State, DateTimeOffset At,
     long? DurationMs, int? ExitCode, string? Child);
 public sealed record ChannelTotals(string Channel, int Completed, int Failed, int Stopped, int Uncertain, long DurationMs);
+public sealed record ShotInfo(string Channel, string Stage, long Size);
 public sealed record QueueCheck(string Channel, int Steps, string? Problem);
 public sealed record QueueInfo(string Channel, bool Enabled, string[] Tasks, int[]? Waits = null, bool[]? EnabledEntries = null);
 public sealed record SlotInfo(string Id, string? Time, string[] Tasks, string[] Channels, QueueInfo[]? Queues = null);
@@ -69,4 +70,4 @@ public sealed record Request(Guid Id, Guid Epoch, Command Command);
 public sealed record Reply(Guid Id, Cursor Position, Fault? Error = null, Snapshot? Snapshot = null,
     Change[]? Changes = null, RunInfo? Run = null, RunInfo[]? History = null, Notice[]? Notices = null,
     string? ObjectId = null, long? Revision = null, string[]? Scripts = null, bool More = false, ImportPreview? Preview = null, CalendarView? Calendar = null, RemovalView? Removal = null,
-    ActivityInfo[]? Activity = null, ChannelTotals[]? Totals = null, SurfaceView? Surface = null, GpuView? Gpu = null, ScriptLine[]? Lines = null, CatalogItem[]? Catalog = null, PackageView? Package = null, OperationInfo[]? Operations = null, FindingView? Findings = null, ArgumentView? Arguments = null, QueueCheck[]? Checks = null);
+    ActivityInfo[]? Activity = null, ChannelTotals[]? Totals = null, SurfaceView? Surface = null, GpuView? Gpu = null, ScriptLine[]? Lines = null, CatalogItem[]? Catalog = null, PackageView? Package = null, OperationInfo[]? Operations = null, FindingView? Findings = null, ArgumentView? Arguments = null, QueueCheck[]? Checks = null, ShotInfo[]? Shots = null, byte[]? ImageChunk = null);

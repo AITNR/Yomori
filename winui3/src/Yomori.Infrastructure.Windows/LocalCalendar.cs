@@ -195,7 +195,9 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             steps.Add(new(path, task.TimeoutMinutes, 0, task.Name, children, log, ApprovedArguments(item, null, channel)));
         }
         if (steps.Count == 0) throw new InvalidOperationException("没有启用的任务。");
-        return new(batch, slot, "", steps, channel, generation, generation == null ? null : Guid.NewGuid().ToString("N"));
+        return new(batch, slot, "", steps, channel, generation, generation == null ? null : Guid.NewGuid().ToString("N"),
+            generation != null && _agents?.AllowShots == true && config.TimeoutShots,
+            generation != null && _agents?.AllowShots == true && config.ErrorShots);
     }
     public void Bind(Work work)
     {

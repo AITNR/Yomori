@@ -356,6 +356,7 @@ public sealed partial class AgentSessionServer : IDisposable
                             routed = _stats.Writer.TryWrite(stats);
                             break;
                         case ShotFrame shot:
+                            shot.WorkspaceSource = session.Generation;
                             routed = _shots.Writer.TryWrite(shot);
                             break;
                         case McpReplyFrame reply:

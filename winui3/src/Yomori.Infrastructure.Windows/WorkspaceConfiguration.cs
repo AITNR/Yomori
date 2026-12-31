@@ -36,6 +36,8 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
     }
     public WorkspaceStartup Startup { get; }
     public bool Local => _value.LocalExecutionEnabled;
+    internal bool TimeoutShots => _value.EnableTimeoutScreenshot;
+    internal bool ErrorShots => _value.EnableLogErrorScreenshot;
     public bool AutoExit => _value.AutoExitAfterDone;
     public string UpdateChannel => _value.UpdateChannel;
     public bool ScriptMirror => _value.PreferMirrorChyanForScripts;

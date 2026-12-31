@@ -16,6 +16,7 @@ public sealed class WorkspaceAgent : IDisposable
     private readonly Task _drain;
     private readonly object _logGate = new();
     private WorkspaceLogs.Remote? _remote;
+    private Work? _shotOwner;
     public string Channel => _target.Channel;
     internal int Port => _target.Port;
     public bool Online => _server.IsOnline;
@@ -53,11 +54,15 @@ public sealed class WorkspaceAgent : IDisposable
             {
                 while (_server.Statuses.TryRead(out _)) { }
                 while (_server.Stats.TryRead(out _)) { }
-                while (_server.Shots.TryRead(out _)) { }
-                lock (_logGate) DrainLogs(false);
+                lock (_logGate) { DrainShots(); DrainLogs(false); }
             }
         }
         catch (OperationCanceledException) when (_closed.IsCancellationRequested) { }
+    }
+    private void DrainShots()
+    {
+        while (_server.Shots.TryRead(out var shot))
+            if (_shotOwner is { } work) WorkspaceShots.Save(_workspace, work, shot);
     }
     private void DrainLogs(bool final)
     {
@@ -127,7 +132,8 @@ public sealed class WorkspaceAgent : IDisposable
         var id = work.Command!;
         var generation = work.Generation!;
         var command = new CommandFrame { Id = id, CreatedAt = DateTimeOffset.Now.ToString("O"),
-            ControllerUser = Environment.UserName, EnableTimeoutScreenshot = false };
+            ControllerUser = Environment.UserName, EnableTimeoutScreenshot = work.TimeoutShots,
+            EnableLogErrorScreenshot = work.ErrorShots };
         try
         {
             if (Check(work.Channel) != generation) return new("failed", null, "目标会话已改变，未派发。");
@@ -161,7 +167,11 @@ public sealed class WorkspaceAgent : IDisposable
         }
         catch (InvalidOperationException e) { return new("failed", null, e.Message); }
         stop.ThrowIfCancellationRequested();
-        lock (_logGate) _remote = new(log.Panel, work, command);
+        lock (_logGate)
+        {
+            _remote = new(log.Panel, work, command);
+            _shotOwner = work.TimeoutShots || work.ErrorShots ? work : null;
+        }
         try { return await DispatchAsync(command, generation, work, stop, log, scriptOnly); }
         finally
         {
@@ -170,6 +180,8 @@ public sealed class WorkspaceAgent : IDisposable
                 _server.EndRawLogArchive(id);
                 lock (_logGate)
                 {
+                    DrainShots();
+                    _shotOwner = null;
                     DrainLogs(true);
                     var remote = _remote;
                     _remote = null;

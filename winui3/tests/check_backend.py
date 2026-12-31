@@ -199,6 +199,7 @@ def close():
 
 try:
     assert subprocess.run(command + ["--allow-input"], timeout=12).returncode == 2
+    assert subprocess.run(command + ["--allow-shots"], timeout=12).returncode == 2
     assert subprocess.run(command + ["--allow-mcp-write"], timeout=12).returncode == 5
     boot(False, "read")
     rpc("ping", Authorization="Bearer missing", status=401)
@@ -899,7 +900,7 @@ try:
         to64 = lambda b: base64.b64encode(b).decode("ascii")
         (imported / "agent.key").write_text(to64(key_bytes))
         (imported / "agent-target.json").write_text(json.dumps(dict(Channel="test", Account="fixture", Session=42, Port=port)))
-        command.append("--allow-agent")
+        command.extend(["--allow-agent", "--allow-shots"])
         (imported / "scripts" / "fixture.flag").touch()
         boot()
 
@@ -1036,6 +1037,16 @@ try:
             assert local["Channel"] == "" and remote_channel["Channel"] == "test"
             assert local["Claim"] != remote_channel["Claim"] and remote_channel["CommandId"] == packet["id"]
             send("ack", packet["id"], ok=True)
+            # Synthetic 1x1 PNG. The real-agent exercise below starts with screenshots disabled.
+            pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            assert packet["enableTimeoutScreenshot"] and not packet.get("enableLogErrorScreenshot")
+            photo = dict(taskName=task_name, stage="before_kill", width=1, height=1, mime="image/png", data=pixel)
+            send("shot", "other", **photo)
+            for change in (dict(stage="log_error"), dict(taskName="other"), dict(data="invalid"), dict(width=2), dict(stage="../outside")):
+                send("shot", packet["id"], **(photo | change))
+            send("shot", packet["id"], **photo)
+            send("shot", packet["id"], **photo)
+            call("shots", Target=parallel["Batch"], error="busy")
             send("log", "other", seq=100, taskName=task_name, message="wrong-batch")
             for message in ("正在处理代理日志 67890", "duplicate-frame"):
                 send("log", packet["id"], seq=1, taskName=task_name, message=message)
@@ -1057,6 +1068,15 @@ try:
             final = until(lambda: call("history")["History"][0], lambda r: r["State"] == "stopped")
             assert [c["State"] for c in final["Channels"]] == ["stopped", "completed"]
             assert len(call("notices")["Notices"]) == 1 and len(receipt.read_text().splitlines()) == 1
+            shots = call("shots", Target=parallel["Batch"])["Shots"]
+            assert shots == [dict(Channel="test", Stage="before_kill", Size=len(base64.b64decode(pixel)))], shots
+            part = dict(Target=parallel["Batch"], Channel="test", Name="before_kill")
+            assert call("shot-part", **part)["ImageChunk"] == pixel
+            call("shot-part", **dict(part, Name="../outside"), error="invalid")
+            call("shot-part", **dict(part, Channel=""), error="invalid")
+            call("shot-part", **part, Offset=999999, error="stale")
+            assert len(list((imported / "screenshots").iterdir())) == 1 and pixel not in json.dumps(snap())
+            print("PASS scoped synthetic screenshot, invalid ownership, stage, dimensions and offset rejected", flush=True)
             receipt.unlink()
             runs = json.loads((imported / calendar).read_text(encoding="utf-8-sig"))["Runs"]
             assert len(runs) == 2 and all(r["BatchId"] == parallel["Batch"] and r["Status"] == "dispatched" for r in runs)
@@ -1118,6 +1138,7 @@ try:
         call("resume")
         close()
         target_path = imported / "agent-target.json"
+        command.remove("--allow-shots")
         target = json.loads(target_path.read_text())
         target_path.unlink()
         targets = imported / "agent-targets.json"
@@ -1132,6 +1153,7 @@ try:
         targets.write_text(json.dumps([target, other]))
         boot(False)
         assert [a["Channel"] for a in snap()["Agents"]] == ["test", "other"]
+        call("shots", Target=parallel["Batch"], error="denied")
         close()
         targets.unlink()
         print("PASS partial restart, duplicate target rejection and multiple listeners", flush=True)

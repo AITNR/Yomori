@@ -292,6 +292,21 @@ class HostSplitChecks(unittest.TestCase):
         for forbidden in ("Save(", "Write(", "Start(", "Dispatch(", "Changed("):
             self.assertNotIn(forbidden, read)
 
+    def test_agent_screenshots_require_opt_in_and_match_the_original_command(self):
+        src = WINUI / "src"
+        read = lambda path: (src / path).read_text("utf8")
+        self.assertIn('args.Contains("--allow-shots") && !args.Contains("--allow-agent")', read("Yomori.Host/Program.cs"))
+        shots = read("Yomori.Infrastructure.Windows/WorkspaceShots.cs")
+        for token in ("frame.Id != work.Command", "frame.WorkspaceSource != work.Generation", "frame.TaskName",
+                      "work.ErrorShots : work.TimeoutShots", "Workspace.CheckPath(folder)", "Guid.TryParseExact(command",
+                      "BinaryPrimitives.ReadInt32BigEndian", "FileMode.CreateNew"):
+            self.assertIn(token, shots)
+        self.assertNotIn("frame.CaptureId", shots)
+        host = read("Yomori.Host/HostState.cs").split('case "shots":', 1)[1].split('case "script-lines":', 1)[0]
+        self.assertLess(host.index("AllowShots"), host.index("WorkspaceShots.Read"))
+        self.assertLess(host.index("shotRun?.Finished"), host.index("WorkspaceShots.List"))
+        self.assertNotIn('"shot-part"', read("Yomori.Host/HostState.Mcp.cs"))
+
     def test_relative_motion_is_scoped_to_the_original_agent_and_never_sends_buttons(self):
         src = WINUI / "src"
         gate = (src / "Yomori.Host/HostState.Input.cs").read_text("utf8")

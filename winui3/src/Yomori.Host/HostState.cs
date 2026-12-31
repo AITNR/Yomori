@@ -311,6 +311,17 @@ internal sealed partial class HostState : IDisposable
                     var findings = _findings.Read(c.Target, peer, c.Lease, _activity.Panel.Read(c.Target));
                     return new(id, Position, Findings: findings with { Rows = findings.Rows.Reverse().Skip(c.Offset).Take(Protocol.PageSize).ToArray() },
                         ObjectId: c.Target, More: findings.Rows.Length - c.Offset > Protocol.PageSize);
+                case "shots": case "shot-part":
+                    if (_agent?.AllowShots != true) return Failure(id, "denied", "shots", "本次后台未授权异常截图。", "请核对启动授权。");
+                    var shotRun = Runs.FirstOrDefault(r => r.Batch == c.Target);
+                    if (shotRun?.Finished == null || _maintenance || _blocked) return Busy(id);
+                    if (c.Method == "shots") return new(id, Position, Shots: WorkspaceShots.List(_workspace, shotRun).ToArray());
+                    var shotCommand = shotRun.Channels?.SingleOrDefault(ch => ch.Channel == c.Channel)?.CommandId;
+                    if (shotCommand == null || c.Name is not ("before_kill" or "after_kill" or "log_error"))
+                        return Failure(id, "invalid", "shots", "选中的截图来源无效。", "请重新选择批次和通道。");
+                    try { return new(id, Position, ImageChunk: WorkspaceShots.Read(_workspace, shotCommand, c.Name, c.Offset)); }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+                    { return Failure(id, "stale", "shots", "图片已改变或无法读取。", "请刷新并检查工作区权限。"); }
                 case "script-lines":
                     var sourceRun = c.Target == null ? Runs.FirstOrDefault() : Runs.FirstOrDefault(r => r.Batch == c.Target);
                     if (sourceRun == null && c.Target != null) return Failure(id, "unknown", "script-lines", "批次不存在。", "请核对批次。");

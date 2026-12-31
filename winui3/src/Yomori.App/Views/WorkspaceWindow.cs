@@ -30,6 +30,7 @@ internal sealed partial class WorkspaceWindow : Window
     private readonly ContentControl _startup = new() { HorizontalContentAlignment = HorizontalAlignment.Stretch };
     private readonly StackPanel _launch = new() { Spacing = 8 };
     private readonly ComboBox _channel = new() { Header = "目标通道", Width = 240 };
+    private readonly ToggleSwitch _shots = new() { Header = "本次允许代理异常截图及历史查看", IsEnabled = false };
     private readonly ToggleSwitch _agent = new() { Header = "启用独立会话代理通道" };
     private readonly ToggleSwitch _desktop = new() { Header = "允许手动打开系统远程桌面" };
     private readonly TextBlock _desktopState = Text(14);
@@ -78,6 +79,9 @@ internal sealed partial class WorkspaceWindow : Window
         _launch.Children.Add(_allow);
         _launch.Children.Add(Text(13, "仅授权后端启动时 scripts 中已有的程序。请先确认整个目录可信，添加或更新程序后需重新启动后端并授权。"));
         _launch.Children.Add(_agent);
+        _agent.Toggled += (_, _) => { _shots.IsEnabled = _agent.IsOn; if (!_agent.IsOn) _shots.IsOn = false; };
+        _launch.Children.Add(_shots);
+        _launch.Children.Add(Text(13, "仍按工作区配置决定超时或日志异常时是否截图。截图可能包含桌面隐私，保存在代理会话和工作区，本次重启后需重新授权。"));
         _launch.Children.Add(Text(13, "单通道需配置 agent-target.json 和 agent.key，多通道使用 agent-targets.json 和各自的 agent-通道名.key。启用后可以向指定的本机 Windows 会话派发程序，不会部署代理或建立桌面连接。"));
         _launch.Children.Add(_graphics);
         _launch.Children.Add(Text(13, "允许手动启动独立的 ActiveX 或 FreeRDP 图形进程。连接前核对目标，工作区没有凭据时由 Windows 询问。关闭界面只解除显示。"));
@@ -123,7 +127,7 @@ internal sealed partial class WorkspaceWindow : Window
             await ShowRunAsync(View.Position.Epoch);
         }), ButtonFor("收起记录", async () => { _selectedRun = null; _detail.Text = ""; await ReleaseFindingsAsync(); })));
         _online.Children.Add(Row(ButtonFor("查看异常与警告", () => ReadFindingsAsync(0)),
-            ButtonFor("下一页异常", () => ReadFindingsAsync(_nextFinding)), ButtonFor("收起异常", ReleaseFindingsAsync)));
+            ButtonFor("下一页异常", () => ReadFindingsAsync(_nextFinding)), ButtonFor("收起异常", ReleaseFindingsAsync), ButtonFor("查看异常截图", ShowShotsAsync)));
         _online.Children.Add(Text(20, "工作区通知"));
         _online.Children.Add(_notices);
         _online.Children.Add(Row(ButtonFor("标记最早的未读通知", ReadNoticeAsync), ButtonFor("结束维护", () => SendAsync(new("resume"))), ButtonFor("退出全部", ShutdownAsync)));
@@ -415,6 +419,7 @@ internal sealed partial class WorkspaceWindow : Window
         start.ArgumentList.Add("--tray");
         if (_allow.IsOn) start.ArgumentList.Add("--allow-local");
         if (_agent.IsOn) start.ArgumentList.Add("--allow-agent");
+        if (_agent.IsOn && _shots.IsOn) start.ArgumentList.Add("--allow-shots");
         if (_graphics.IsOn) start.ArgumentList.Add("--allow-graphics");
         if (_manualAccess.IsOn && !_graphics.IsOn) throw new InvalidOperationException("请先允许图形宿主，或关闭手动输入授权。");
         if (_manualAccess.IsOn) start.ArgumentList.Add("--allow-input");

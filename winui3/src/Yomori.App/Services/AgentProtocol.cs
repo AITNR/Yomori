@@ -381,6 +381,7 @@ public sealed class StatsFrame : AgentFrame
 
 public sealed class ShotFrame : AgentFrame
 {
+    [JsonIgnore] internal string? WorkspaceSource { get; set; }
     [JsonPropertyName("taskName")]
     public string TaskName { get; set; } = "";
 
