@@ -99,7 +99,12 @@ extern "C" __declspec(dllexport) HRESULT inspect_frame(const wchar_t* name, int 
         ((frame & 2) ? 0xff00u : 0) | ((frame & 4) ? 0xffu : 0);
     if (*pixel != expected) return E_FAIL;
     // The abnormal client exits without explicitly returning the keyed mutex.
-    if (!drop) { REQUIRE_OK(mutex->ReleaseSync(0)); }
+    if (!drop) {
+        REQUIRE_OK(mutex->ReleaseSync(0));
+        mutex.Reset();
+        texture.Reset();
+        context->Flush();
+    }
     return device->GetDeviceRemovedReason();
 }
 

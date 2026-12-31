@@ -12,6 +12,7 @@ internal sealed record Snapshot(int HostPid, Guid Epoch, string Batch, string Cl
     string Status, int Starts, int Finishes, long Connection, long Mount, long SimulatedFrame, NoticeHistory History);
 
 internal sealed record Observation(Snapshot Snapshot, int Producer, string Pixel);
+internal sealed record SampleReceipt(Guid Resource, int Frame, string Pixel);
 internal sealed record FrameOffer(int Producer, Guid Resource, int Frame, bool Software, ulong Luid)
 {
     internal string Name() => $@"Local\YomoriFixture_{Resource:N}";
@@ -23,7 +24,7 @@ internal sealed record FrameOffer(int Producer, Guid Resource, int Frame, bool S
 
 internal static class ProbeWire
 {
-    internal const int Version = 3;
+    internal const int Version = 4;
     internal const int MaxBytes = 4096;
 
     [DllImport("kernel32.dll", SetLastError = true)]

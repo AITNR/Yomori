@@ -33,6 +33,9 @@ if (frame.Producer <= 0 || frame.Producer == hostPid || frame.Resource == Guid.E
     return 9;
 FrameOffer.Check(inspect_frame(frame.Name(), frame.Software ? 1 : 0, frame.Luid, frame.Frame,
     args[2] == "drop" ? 1 : 0, out uint pixel), "sample");
+await ProbeWire.WriteAsync(pipe, new SampleReceipt(frame.Resource, frame.Frame, pixel.ToString("X8")), ct);
+await ProbeWire.WriteAsync(pipe, new Hello(ProbeWire.Version, "simulate-input"), ct);
+if (await ProbeWire.ReadAsync<Hello>(pipe, ct) != new Hello(ProbeWire.Version, "simulated")) return 10;
 Console.WriteLine(JsonSerializer.Serialize(new Observation(snapshot, frame.Producer, pixel.ToString("X8"))));
 Console.Out.Flush();
 if (args[2] == "drop")

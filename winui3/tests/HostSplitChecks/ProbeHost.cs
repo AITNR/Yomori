@@ -51,6 +51,7 @@ internal sealed class ProbeHost(CalendarProbe calendar, MediaProbe media)
                 await ProbeWire.WriteAsync(pipe, new Hello(ProbeWire.Version, "ready"), token);
                 var mount = _display.Attach(client.Id);
                 bool detached = false;
+                bool observed = false;
                 try
                 {
                     sent = calendar.Read(_epoch, mount.Token, mount.Frame, history);
@@ -63,6 +64,15 @@ internal sealed class ProbeHost(CalendarProbe calendar, MediaProbe media)
                     };
                     expected = new Observation(sent, frame.Producer, pixel);
                     await ProbeWire.WriteAsync(pipe, frame, token);
+                    var sample = await ProbeWire.ReadAsync<SampleReceipt>(pipe, token);
+                    if (sample != new SampleReceipt(frame.Resource, frame.Frame, pixel))
+                        throw new InvalidDataException("Wrong texture or pixel");
+                    _display.ObserveSample(mount.Token, sample.Frame);
+                    if (await ProbeWire.ReadAsync<Hello>(pipe, token) != new Hello(ProbeWire.Version, "simulate-input"))
+                        throw new InvalidDataException("Missing separate input request");
+                    _display.GrantSimulatedInput(mount.Token);
+                    await ProbeWire.WriteAsync(pipe, new Hello(ProbeWire.Version, "simulated"), token);
+                    observed = true;
                     try
                     {
                         var request = await ProbeWire.ReadAsync<Hello>(pipe, token);
@@ -72,12 +82,25 @@ internal sealed class ProbeHost(CalendarProbe calendar, MediaProbe media)
                     }
                     catch (EndOfStreamException) when (scenario == "drop") { }
                 }
-                finally { _display.Detach(mount.Token); }
+                finally
+                {
+                    _display.Detach(mount.Token);
+                    bool released = false;
+                    try
+                    {
+                        if (observed)
+                        {
+                            if (!detached) await client.WaitForExitAsync(token);
+                            await media.RetireAsync(!detached, token);
+                            released = true;
+                        }
+                    }
+                    finally { _display.CompleteRelease(mount.Token, released); }
+                }
                 if (detached != (scenario == "detach")) throw new InvalidOperationException("Wrong exit path");
                 if (detached) await ProbeWire.WriteAsync(pipe, new Hello(ProbeWire.Version, "released"), token);
             }
             await client.WaitForExitAsync(token);
-            if (sent != null) await media.RetireAsync(scenario == "drop", token);
             _display.AssertDetached();
             string received = (await output).Trim();
             if (client.ExitCode != (scenario == "drop" ? 17 : 0) ||

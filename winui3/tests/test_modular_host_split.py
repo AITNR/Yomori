@@ -102,6 +102,14 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn("AcquireSync(2, 0) != WAIT_TIMEOUT", native)
         self.assertNotRegex(native, r"DuplicateOutput|BitBlt|SendInput|OpenProcess|GetDesktopWindow")
 
+    def test_media_evidence_precedes_input_and_release_ack(self):
+        visit = read_csharp(TESTS / "HostSplitChecks/ProbeHost.cs", keep_literals=True)
+        order = [visit.index(step) for step in (
+            "media.PublishAsync", "ReadAsync<SampleReceipt>", "sample != new SampleReceipt",
+            "_display.ObserveSample", '"simulate-input"', "_display.GrantSimulatedInput", "_display.Detach",
+            "if (!detached) await client.WaitForExitAsync", "media.RetireAsync", "_display.CompleteRelease", '"released"')]
+        self.assertEqual(order, sorted(order))
+
     def test_ci_executes_both_isolated_outputs_before_packaging(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8-sig")
         job = ci.split("\n  calendar-v2:", 1)[1].split("\n  diagnostics:", 1)[0]

@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using Yomori.Services;
 
+Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+
 // A competing process can only open an existing fixture lock. Never accept a data path.
 static string Root(Guid id) => Path.Combine(Path.GetTempPath(), $"yomori-host-probe-{id:N}");
 static FileStream Claim(Guid id, FileMode mode) => new(Path.Combine(Root(id), ".host.lock"),
