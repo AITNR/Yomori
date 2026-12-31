@@ -78,6 +78,14 @@ try:
     initial = call("snapshot")["Snapshot"]
     epoch = initial["Position"]["Epoch"]
     assert initial["Revision"] == 0 and initial["Active"] is None
+    # An exact copy with the wrong image path cannot borrow the real client's privilege.
+    alternate = package / "foreign"
+    shutil.copytree(client.parent, alternate)
+    try:
+        assert subprocess.run([str(alternate / client.name), workspace, "snapshot"], timeout=15).returncode == 5
+    finally:
+        shutil.rmtree(alternate)
+    assert call("snapshot")["Snapshot"] == initial
     assert subprocess.run(command, timeout=10).returncode == 4
     call("not-a-method", error="unsupported")
     call("changes", After={"Epoch": uuid.uuid4().hex, "Sequence": 0}, error="resync")

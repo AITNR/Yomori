@@ -27,6 +27,8 @@ try
 }
 catch (Exception ex)
 {
+    if (ex is UnauthorizedAccessException && ex.Message.StartsWith("peer-", StringComparison.Ordinal))
+        Console.Error.WriteLine(ex.Message);
     Console.Error.WriteLine($"请求未确认 {ex.GetType().Name}，写操作请按原操作 ID 查询，勿直接重试。");
     return 5;
 }

@@ -62,7 +62,7 @@ try
             catch (OperationCanceledException) { }
             catch (UnauthorizedAccessException ex)
             {
-                string reason = ex.Message is "peer-pid" or "peer-token" or "peer-process" ? ex.Message : "denied";
+                string reason = ex.Message.StartsWith("peer-", StringComparison.Ordinal) ? ex.Message : "denied";
                 Console.Error.WriteLine($"pipe rejected: {reason}");
             }
             catch (Exception ex)

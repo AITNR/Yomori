@@ -38,15 +38,18 @@ public static class LocalPipe
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool GetTokenInformation(SafeAccessTokenHandle token, int kind, IntPtr data, int size, out int needed);
 
-    private static string Integrity(SafeAccessTokenHandle token)
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, uint pid);
+
+    private static SecurityIdentifier TokenSid(SafeAccessTokenHandle token, int kind)
     {
-        GetTokenInformation(token, 25, IntPtr.Zero, 0, out int size); // TokenIntegrityLevel
-        if (size is <= 0 or > 4096) throw new UnauthorizedAccessException();
+        GetTokenInformation(token, kind, IntPtr.Zero, 0, out int size);
+        if (size is <= 0 or > 4096) throw new UnauthorizedAccessException("peer-token-size");
         var buffer = Marshal.AllocHGlobal(size);
         try
         {
-            if (!GetTokenInformation(token, 25, buffer, size, out _)) throw new UnauthorizedAccessException();
-            return new SecurityIdentifier(Marshal.ReadIntPtr(buffer)).Value;
+            if (!GetTokenInformation(token, kind, buffer, size, out _)) throw new UnauthorizedAccessException("peer-token-info");
+            return new SecurityIdentifier(Marshal.ReadIntPtr(buffer));
         }
         finally { Marshal.FreeHGlobal(buffer); }
     }
@@ -73,17 +76,18 @@ public static class LocalPipe
         bool found = server ? GetNamedPipeClientProcessId(pipe.SafePipeHandle, out pid)
                             : GetNamedPipeServerProcessId(pipe.SafePipeHandle, out pid);
         if (!found || pid == 0) throw new UnauthorizedAccessException("peer-pid");
+        using var handle = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (handle.IsInvalid) throw new UnauthorizedAccessException("peer-handle");
         using var peer = Process.GetProcessById(checked((int)pid));
         using var self = Process.GetCurrentProcess();
         using var identity = WindowsIdentity.GetCurrent();
         var image = peer.MainModule?.FileName;
-        if (peer.HasExited || peer.SessionId != self.SessionId || image == null ||
-            !images.Any(p => string.Equals(Path.GetFullPath(p), image, StringComparison.OrdinalIgnoreCase)) ||
-            File.GetAttributes(image).HasFlag(FileAttributes.ReparsePoint) ||
-            !OpenProcessToken(peer.SafeHandle, 8, out var token)) throw new UnauthorizedAccessException("peer-process");
+        if (peer.HasExited || peer.SessionId != self.SessionId) throw new UnauthorizedAccessException("peer-session");
+        if (image == null || !images.Any(p => string.Equals(Path.GetFullPath(p), image, StringComparison.OrdinalIgnoreCase)) ||
+            File.GetAttributes(image).HasFlag(FileAttributes.ReparsePoint)) throw new UnauthorizedAccessException("peer-image");
+        if (!OpenProcessToken(handle, 8, out var token)) throw new UnauthorizedAccessException("peer-open-token");
         using (token)
-        using (var user = new WindowsIdentity(token.DangerousGetHandle()))
-            if (user.User != identity.User || Integrity(token) != Integrity(identity.AccessToken) || peer.HasExited)
+            if (TokenSid(token, 1) != identity.User || TokenSid(token, 25) != TokenSid(identity.AccessToken, 25) || peer.HasExited)
                 throw new UnauthorizedAccessException("peer-token");
         return peer.Id;
     }

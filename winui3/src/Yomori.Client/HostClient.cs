@@ -16,7 +16,9 @@ public sealed class HostClient(Guid workspace, string serverDirectory)
         deadline.CancelAfter(TimeSpan.FromSeconds(12));
         var token = deadline.Token;
         using var pipe = new NamedPipeClientStream(".", _pipe, PipeDirection.InOut,
-            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly, TokenImpersonationLevel.Identification);
+            PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
+        // Verify the actual token user and integrity before sending even the hello. An elevated
+        // process may have Administrators as its default object owner instead of its user SID.
         await pipe.ConnectAsync(2500, token).ConfigureAwait(false);
         var pid = LocalPipe.Verify(pipe, _host);
         await LocalPipe.WriteAsync(pipe, new Hello(workspace, Protocol.Major, Protocol.Minor, ["snapshot"]), token).ConfigureAwait(false);
