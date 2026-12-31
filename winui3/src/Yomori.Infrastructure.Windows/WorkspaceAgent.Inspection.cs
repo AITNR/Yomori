@@ -15,8 +15,15 @@ public sealed partial class WorkspaceAgent
     {
         var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Yomori");
         var paths = new[] { "agent", "agent_b" }.Select(slot => Path.Combine(root, slot, "Yomori.Agent.exe"));
-        var usable = paths.Where(ValidSlot).ToArray();
-        var payload = usable.Length > 0 ? "已找到 Rust 代理副本" : "未找到可读取的 Rust 代理副本或标记";
+        var shipped = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "agent-rust", "Yomori.Agent.exe"));
+        var candidates = paths.Where(ValidSlot).ToArray();
+        var canCompare = AgentPayloadIdentity.CompleteRustBundle(shipped);
+        var usable = candidates.Where(exe => canCompare && AgentPayloadIdentity.CompleteRustBundle(exe) &&
+            AgentPayloadIdentity.Matches(shipped, exe, Channel)).ToArray();
+        var payload = !canCompare ? "随包 Rust 代理或回放组件不完整，无法核对已部署版本" :
+            candidates.Length == 0 ? "未找到可读取的 Rust 代理副本或标记" :
+            usable.Length == 0 ? "已部署代理或回放组件与随包文件不一致，请核对部署" :
+            $"与随包代理及回放组件一致的副本有 {usable.Length} 个";
         if (ambiguous) return (payload, "多个通道对应同名登录任务，请核对账户和通道标识");
         var task = ReadLocalTaskXml(LogonTaskName);
         if (task.Status == TaskXmlQueryStatus.NotFound) return (payload, "未找到此通道的登录任务");
@@ -32,7 +39,7 @@ public sealed partial class WorkspaceAgent
             _ => "无法解析登录任务"
         });
         if (!usable.Contains(check.Command!, StringComparer.OrdinalIgnoreCase))
-            return (payload, "登录任务没有指向可用的代理副本");
+            return (payload, "登录任务指向的副本未通过随包核验，请检查该通道的部署");
         var definition = XDocument.Parse(task.Xml.Trim().TrimStart('\uFEFF')).Root!;
         var ns = definition.Name.Namespace;
         var principal = definition.Element(ns + "Principals")?.Elements().ToArray() ?? [];

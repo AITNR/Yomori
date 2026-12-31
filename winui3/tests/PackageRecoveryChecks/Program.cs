@@ -32,6 +32,31 @@ void Check(bool ok, string stage)
 {
     if (!ok) throw new InvalidOperationException(stage);
 }
+string AgentFixture(string slot)
+{
+    var dir = Directory.CreateDirectory(Path.Combine(root, slot)).FullName;
+    var gui = Directory.CreateDirectory(Path.Combine(dir, "gui")).FullName;
+    foreach (var file in new[] { "GuiReplay.ps1", "GuiLocatorMath.cs", "GuiTemplateMatch.cs" })
+        File.WriteAllText(Path.Combine(gui, file), "fixture");
+    var exe = Path.Combine(dir, "Yomori.Agent.exe");
+    File.WriteAllText(exe, "payload");
+    return exe;
+}
+var shippedAgent = AgentFixture("agent-rust");
+var deployedAgent = AgentFixture("agent");
+var alternateAgent = AgentFixture("agent_b");
+Check(AgentPayloadIdentity.CompleteRustBundle(shippedAgent) && AgentPayloadIdentity.CompleteRustBundle(deployedAgent) &&
+    AgentPayloadIdentity.Matches(shippedAgent, deployedAgent), "matching Rust agent");
+File.WriteAllText(deployedAgent, "changed");
+Check(!AgentPayloadIdentity.Matches(shippedAgent, deployedAgent), "same-size differing Rust agent");
+var replay = Path.Combine(root, "agent_b", "gui", "GuiReplay.ps1");
+File.WriteAllText(replay, "altered");
+Check(!AgentPayloadIdentity.Matches(shippedAgent, alternateAgent), "changed replay");
+File.Delete(replay);
+Check(!AgentPayloadIdentity.CompleteRustBundle(alternateAgent), "missing replay");
+File.WriteAllText(Path.ChangeExtension(shippedAgent, ".dll"), "unexpected");
+Check(!AgentPayloadIdentity.CompleteRustBundle(shippedAgent), "mixed payload");
+Console.WriteLine("PASS Rust agent and replay identity, same-size mismatch, missing and mixed bundles");
 async Task<string> Stage(string mode)
 {
     using var cancel = new CancellationTokenSource();

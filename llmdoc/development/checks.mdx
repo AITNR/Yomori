@@ -113,7 +113,7 @@ code:
 | 如何验证通知定位与气泡恢复？ | 对照 WorkspaceTray 的超时重试和 TrayProbe 的新旧图标点击检查。无系统外壳时缺少此项证据，不能认定实际气泡已经展示。 check_workspace_ui.py 的 notice 用例检查 --show-run、收起后再次打开同批次、仅一条已读和单次执行。等待已读回显及退出按钮恢复可用后关闭，详情标题只证明定位成功。 |
 | 如何复核时钟跳变、日历优先级和慢订阅？ | check_backend.py 的 competing_rules 用同一到期分钟核对四个独立后台。slow watch 检查命令行订阅暂停读取后，跨代次恢复完整快照。 CalendarBoundaryProbe 用连续八个日期的快照和独立 V2 文件检查到期、漏跑、重复认领及预检途中休息日修改。check_backend.py 检查启动后的后台模块和主窗口，完整证据与缺口见计划书第 12.2 节。 |
 | 如何验证停止升级与迟到回执？ | check_backend.py 核对目标命令、stopScriptOnly 和 emergency 帧，检查重复请求与明确升级。Rust 代理用例核对相同命令的终态。 held_mcp_reads 保留未结束的查询，检查其他入口停止及升级后的重复请求。check_backend.py 的 rejected command 检查拒绝后旧 ACK、终态交错以及每批唯一历史。WorkspaceAgent 按代次和命令编号读取 ReadConditionalResult。 |
-| 如何复核代理预检与就绪状态？ | 复查 LocalCalendar.SelectQueues 和 Prepare 共用路径。check_backend.py 比较日历字节，分别验证离线队列、本机队列、旧版本和忙碌状态。 核对 WorkspaceAgent.Readiness 和实际派发的目标、权限与代次。check_backend.py 核对编辑冲突、占用、端口和标识稳定、更换后停用、重复请求及离线排期。另查 RevokeChannelGrants 清除旧授权。 |
+| 如何复核代理预检与就绪状态？ | PackageRecoveryChecks 检查同长度不同内容、缺失回放与混合代理目录。 复查 LocalCalendar.SelectQueues 和 Prepare 共用路径。check_backend.py 比较日历字节，分别验证离线队列、本机队列、旧版本和忙碌状态。 核对 WorkspaceAgent.Readiness 和实际派发的目标、权限与代次。check_backend.py 核对编辑冲突、占用、端口和标识稳定、更换后停用、重复请求及离线排期。另查 RevokeChannelGrants 清除旧授权。 |
 | 如何核对代理截图权限与来源？ | 核对 --allow-shots、原配置、WorkspaceShots 的命令和代次检查。check_backend.py 仅通过回环发送合成 PNG，确认未授权、错误来源和运行中的读取被拦截。 |
 | 如何核实输入到期与卸载保护？ | HeldGestureProbe 检查 60 秒边界、进程、窗口和挂载身份。check_workspace_rollback.py 核对候选卸载器在后台文件锁定时拒绝，解锁后复查工作区与配置摘要。 |
 | 系统远程桌面确认何时失效？ | DesktopPrompt 仅允许原进程在 60 秒内确认同一操作和修订。画面还绑定通道、模式、配置版本和宿主实例。HeldGestureProbe 覆盖时限，check_backend.py 检查其他进程和目标变化，不启动实际连接。 |

@@ -17,6 +17,7 @@
     <Compile Include="../Yomori.App/Services/RuntimeStatsManager.cs" Link="Production/Services/RuntimeStatsManager.cs" />
     <Compile Include="../Yomori.App/Helpers/FormatHelper.cs" Link="Production/Helpers/FormatHelper.cs" />
     <Compile Include="../Yomori.App/Services/AgentProtocol.cs" Link="Production/Services/AgentProtocol.cs" />
+    <Compile Include="../Yomori.App/Services/AgentPayloadIdentity.cs" Link="Production/Services/AgentPayloadIdentity.cs" />
     <Compile Include="../Yomori.App/Services/AgentTaskInspection.cs" Link="Production/Services/AgentTaskInspection.cs" />
     <Compile Include="../Yomori.App/Services/AgentSessionServer.cs" Link="Production/Services/AgentSessionServer.cs" />
     <Compile Include="../Yomori.App/Services/AgentKeyStore.cs" Link="Production/Services/AgentKeyStore.cs" />
