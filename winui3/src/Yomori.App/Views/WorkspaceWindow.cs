@@ -271,6 +271,7 @@ internal sealed partial class WorkspaceWindow : Window
         {
             if (!_closed.IsCancellationRequested && _connected && !_busy && ReferenceEquals(_view, basis))
                 await GuardAsync(() => Task.FromException(error));
+            else FailureLog.Write("workspace.poll-retired", error, level: FailureLog.Level.Info, localOnly: true);
             return;
         }
         finally { _checkingChanges = false; }
