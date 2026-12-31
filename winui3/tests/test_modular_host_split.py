@@ -317,7 +317,9 @@ class HostSplitChecks(unittest.TestCase):
         self.assertNotIn("TryClaimMany", preview)
         self.assertIn("TryClaimMany", claim)
         host = (src / "Yomori.Host/HostState.cs").read_text("utf8")
-        read = host.split('case "preflight":', 1)[1].split('case "calendar-rule":', 1)[0]
+        self.assertIn("return Preflight(id, c);", host)
+        read = host.split("private Reply Preflight(", 1)[1].split("internal async Task<Reply> DispatchAsync", 1)[0]
+        self.assertIn("_calendar.Preflight(", read)
         for forbidden in ("Save(", "Write(", "Start(", "Dispatch(", "Changed("):
             self.assertNotIn(forbidden, read)
 

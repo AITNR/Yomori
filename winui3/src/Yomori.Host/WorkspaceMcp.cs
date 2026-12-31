@@ -72,6 +72,7 @@ internal sealed class WorkspaceMcp : IAsyncDisposable
                 if (request.ContentLength64 is < 1 or > MaxBytes) { response.StatusCode = 413; continue; }
                 var bytes = new byte[(int)request.ContentLength64];
                 await request.InputStream.ReadExactlyAsync(bytes.AsMemory(), timeout.Token);
+                if (_state.McpMode == "off") { response.StatusCode = 401; continue; }
                 object? result;
                 try
                 {

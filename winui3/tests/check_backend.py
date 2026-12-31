@@ -348,6 +348,15 @@ try:
     slot = write("save-slot", 2, Name=task)["ObjectId"]
     assert call("snapshot")["Snapshot"]["Tasks"][0]["Name"] == "重连测试"
     assert len(call("changes", After=initial["Position"])["Changes"]) == 3
+    call("limit-mcp", Seconds=0, error="invalid")
+    call("limit-mcp", Seconds=86401, error="invalid")
+    assert call("limit-mcp", Seconds=60)["ObjectId"] == "read"
+    call("limit-mcp", Seconds=120, error="stale")
+    assert call("snapshot")["Snapshot"]["Profile"]["Policy"]["McpUntil"]
+    call("limit-mcp", Seconds=2)
+    until(lambda: call("snapshot")["Snapshot"]["Profile"]["Policy"], lambda p: p["Mcp"] == "off" and not p.get("McpUntil"))
+    call("limit-mcp", Seconds=60, error="invalid")
+    print("PASS MCP expiry, shorter limit only, same host remains responsive", flush=True)
     write("settings", Enabled=False)
     write("settings", 1, Enabled=True)
     print("PASS handshake, exclusive owner, local authorization, revisions, settings and V2 edits", flush=True)
@@ -410,6 +419,10 @@ try:
     preview = invoke("yomori_tasks", action="preview", **inputs)
     assert preview["revision"] == 3 and preview["resolved_rule"] == "daily"
     assert preview["queues"]["items"][0]["steps"][0]["task_id"] == task
+    verify = dict(inputs, action="preflight", expected_revision=3, expected_profile=preview["profile_version"])
+    assert invoke("yomori_tasks", **verify)["items"] == [dict(channel_id="", steps=1, ready=True)]
+    assert invoke("yomori_tasks", fail=True, **dict(verify, expected_revision=2))["error"] == "stale"
+    assert count() == 1
     inputs.update(action="start", request_id=uuid.uuid4().hex, expected_revision=3)
     assert rpc("tools/call", dict(name="yomori_tasks", arguments=inputs))["error"]["code"] == -32602
     inputs["expected_profile"] = preview["profile_version"]

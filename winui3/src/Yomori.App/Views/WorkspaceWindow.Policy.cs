@@ -8,6 +8,7 @@ internal sealed partial class WorkspaceWindow
     private readonly ToggleSwitch _loginTray = new() { Header = "登录 Windows 时启动此工作区托盘" };
     private readonly TextBlock _runtime = Text(13);
     private readonly Button _revokeMcpWrites = new() { Content = "撤销 MCP 写权限", IsEnabled = false };
+    private readonly Button _limitMcp = new() { Content = "限时访问", IsEnabled = false };
     private readonly Button _closeMcp = new() { Content = "关闭本次 MCP 访问", IsEnabled = false };
     private readonly TextBlock _privacy = Text(13);
     private readonly TextBlock _operations = Text(13);
@@ -24,7 +25,8 @@ internal sealed partial class WorkspaceWindow
                 await SavePreferenceAsync("revoke-upload", false);
         }));
         privacy.Children.Add(_runtime);
-        privacy.Children.Add(Row(_revokeMcpWrites, _closeMcp));
+        privacy.Children.Add(Row(_revokeMcpWrites, _closeMcp, _limitMcp));
+        _limitMcp.Click += async (_, _) => await GuardAsync(LimitMcpAsync);
         privacy.Children.Add(Text(13, "撤销后，已受理的任务继续运行。恢复权限需要重新启动后台并明确授权。"));
         _revokeMcpWrites.Click += async (_, _) => await GuardAsync(() => RevokeMcpAsync(false));
         _closeMcp.Click += async (_, _) => await GuardAsync(() => RevokeMcpAsync(true));
@@ -36,6 +38,21 @@ internal sealed partial class WorkspaceWindow
         {
             if (!_rendering) await GuardAsync(() => SavePreferenceAsync("startup", _loginTray.IsOn, View.Profile!.Policy!.Startup));
         };
+    }
+    private async Task LimitMcpAsync()
+    {
+        var epoch = View.Position.Epoch;
+        var minutes = new TextBox { Header = "多少分钟后关闭 MCP（1 至 1440）", Text = "15" };
+        var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(minutes);
+        panel.Children.Add(Text(13, "只能缩短本次访问时间。关闭界面后仍会到期，已受理的任务继续执行。"));
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "限时访问", Content = panel,
+            PrimaryButtonText = "设置", CloseButtonText = "取消" };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        if (!int.TryParse(minutes.Text, out var value) || value is < 1 or > 1440)
+            throw new InvalidOperationException("请输入 1 至 1440 之间的整数。");
+        await ReadAsync(new("limit-mcp", Seconds: value * 60), epoch);
+        await RefreshAsync();
     }
     private async Task RevokeMcpAsync(bool all)
     {
@@ -49,7 +66,7 @@ internal sealed partial class WorkspaceWindow
     private void RenderPolicy(WorkspacePolicy? policy)
     {
         _revokeMcpWrites.IsEnabled = policy?.Mcp == "write";
-        _closeMcp.IsEnabled = policy?.Mcp is "read" or "write";
+        _limitMcp.IsEnabled = _closeMcp.IsEnabled = policy?.Mcp is "read" or "write";
         _loginTray.IsEnabled = policy?.Startup is "on" or "off";
         _loginTray.IsOn = policy?.Startup == "on";
         if (policy == null) { _privacy.Text = _runtime.Text = "请使用配套版本的后端。"; return; }
@@ -58,6 +75,7 @@ internal sealed partial class WorkspaceWindow
         _privacy.Text = $"配置副本{wizard}，上传选择为{choice}。独立工作区不上传统计或日志。";
         var mcp = policy.Mcp switch { "write" => "可操作队列", "read" => "只读", _ => "关闭" };
         var startup = policy.Startup switch { "unavailable" => "无法读取启动项。", "conflict" => "同名启动项属于其他路径，已阻止修改。", _ => "" };
+        if (policy.McpUntil is { } until) mcp += $"（{until.ToLocalTime():MM-dd HH:mm:ss} 关闭）";
         _runtime.Text = $"{startup}后端 PID {policy.HostPid} · {policy.Started.ToLocalTime():yyyy-MM-dd HH:mm:ss} 启动 · MCP {mcp}" +
             $" · 画面租约 {policy.Viewers} · 待核实 {policy.Pending} · 代理{(policy.AgentEnabled ? "已启用" : "关闭")} · 系统远程桌面{(policy.DesktopEnabled ? "已授权" : "未授权")}";
     }

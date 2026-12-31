@@ -20,7 +20,7 @@ internal sealed partial class HostState
         var limit = new { type = "integer", minimum = 1, maximum = 50 };
         var cursor = new { type = "string", pattern = "^[0-9]{1,9}$" };
         var actions = new List<string> { "list", "preview" };
-        if (write) actions.AddRange(["enable", "disable", "start", "stop"]);
+        if (write) actions.AddRange(["preflight", "enable", "disable", "start", "stop"]);
         var fields = new Dictionary<string, object>
         {
             ["action"] = new { @enum = actions }, ["day"] = new { type = "string", format = "date" },
@@ -38,7 +38,7 @@ internal sealed partial class HostState
         return [Tool("yomori_status", "按批次与通道查询工作区运行记录，空通道 ID 对应本机。",
             new { channel = id, batch_id = batch, limit, cursor }, true),
             Tool("yomori_tasks", "按 day 与 rule 查看安排，preview 指定 slot_id。" + (write ?
-            "启停队列需明确规则、通道、时段和请求 ID，并将预览的 revision 和 profile_version 原样传入 expected_revision 和 expected_profile。启动还需指定今天及 channel_id 或 all_channels。stop 指定 batch_id 和通道范围，只确认停止受理。" : ""),
+            "preflight 对今天的 date 规则逐通道只读预检，需提供时段和预览的版本。启停队列需明确规则、通道、时段和请求 ID，并将预览的 revision 和 profile_version 原样传入 expected_revision 和 expected_profile。启动还需指定今天及 channel_id 或 all_channels。stop 指定 batch_id 和通道范围，只确认停止受理。" : ""),
             fields, !write, "action"),
             Tool("yomori_scripts", "分页读取工作区脚本目录或当前传输状态。",
                 new { action = new { @enum = new[] { "catalog", "inspect" } }, projectId = id, limit, cursor }, true, "action")];
@@ -149,6 +149,15 @@ internal sealed partial class HostState
                 var resolved = rule == "date" && doc.Days.ContainsKey(Field("day")!) ? "date" :
                     rule != "daily" && doc.Week.ContainsKey(((int)day.DayOfWeek + 6) % 7) ? "weekly" : "daily";
                 return (new { revision = doc.Revision, profile_version = write ? _config.Version : null, resolved_rule = resolved, automatic = doc.CalendarMode, queues = Page(slots) }, false);
+            }
+            if (action == "preflight" && write)
+            {
+                Only("action", "day", "rule", "slot_id", "channel_id", "expected_revision", "expected_profile", "limit", "cursor");
+                if (rule != "date" || string.IsNullOrWhiteSpace(slot)) throw new ArgumentException();
+                var check = Preflight(Guid.NewGuid(), new Command("preflight", Revision: Number("expected_revision", -1),
+                    Target: slot, Channel: channel, Scope: Field("day"), Version: Field("expected_profile")));
+                if (check.Error is { } problem) return Fail(problem.Code);
+                return (Page(check.Checks!.Select(row => new { channel_id = row.Channel, steps = row.Steps, ready = row.Problem == null })), false);
             }
             if (!write || action is not ("start" or "disable" or "enable") || string.IsNullOrWhiteSpace(slot)) throw new ArgumentException();
             Only("action", "day", "rule", "channel_id", "all_channels", "slot_id", "request_id", "expected_revision", "expected_profile");

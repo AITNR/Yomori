@@ -46,4 +46,8 @@ $id
 
 ## MCP 客户端更新
 
+在工作区隐私页点击「限时访问」，可将已开启的 MCP 访问限制为 1 至 1440 分钟。到期自动关闭访问，已受理任务继续执行。已有期限只能缩短。关闭后需要重新启动后台并明确授权才能恢复。
+
+具有任务操作权限时，使用 yomori_tasks 的 preflight 检查当天安排。传入 day、rule=date、slot_id、expected_revision 和 expected_profile，可指定 channel_id。返回每个通道的 ready 和 steps，不会认领或启动任务。启动时仍会重新检查。
+
 仅显式授权的后台提供本机 MCP。用 tools/list 核实当前权限。写权限下，先用 yomori_tasks 的 preview 核对当天规则、时段和通道。start、enable、disable 要把 revision 和 profile_version 分别原样传为 expected_revision 和 expected_profile。旧客户端缺少字段会被拒绝。版本冲突时重新预览并让操作者核对，切勿自动重试。相同意图查询结果时保留原 request_id 和原参数。stop 仍用 batch_id 和通道范围，随后用 yomori_status 查看实际终态。不要分享令牌或代理密钥。

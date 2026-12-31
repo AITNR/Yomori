@@ -102,7 +102,11 @@ internal sealed partial class HostState : IDisposable
     }
     private readonly DateTimeOffset _started = DateTimeOffset.UtcNow;
     private volatile string _mcpMode = "off";
-    internal string McpMode { get => _mcpMode; set => _mcpMode = value; }
+    private sealed record McpLimit(long Start, TimeSpan Lifetime, DateTimeOffset Until);
+    private volatile McpLimit? _mcpLimit;
+    private bool McpExpired => _mcpLimit is { } deadline &&
+        (_clock.GetElapsedTime(deadline.Start) >= deadline.Lifetime || _clock.GetUtcNow() >= deadline.Until);
+    internal string McpMode { get => McpExpired ? "off" : _mcpMode; set => _mcpMode = value; }
     internal Action? StopMcp { private get; set; }
     internal bool DesktopAllowed { get; private set; }
     internal bool? TrayInstalled { get; set; }
@@ -208,6 +212,16 @@ internal sealed partial class HostState : IDisposable
         return new(id, Position, error, Run: run, ObjectId: entry.ObjectId, Revision: entry.Revision,
             Package: _packages.View?.Operation == entry.Intent.Operation ? _packages.View : entry.Package);
     }
+    private Reply Preflight(Guid id, Command c)
+    {
+        if (c.Operation != Guid.Empty || c.Target == null || c.Scope == null || c.Version != _config.Version)
+            return Failure(id, "invalid", "preflight", "缺少时段或工作区已改变。", "请刷新安排后重试。");
+        if (_config.WizardPending) return Failure(id, "setup-required", "preflight", "未完成工作区引导。", "请先完成引导。");
+        if (_blocked || _maintenance || _active.HasValue || _inputOperation.HasValue || _packages.Busy) return Busy(id);
+        try { return new(id, Position, Checks: _calendar.Preflight(c.Target, c.Revision, _clock.GetLocalNow(), c.Channel, c.Scope)); }
+        catch (InvalidOperationException error)
+        { return Failure(id, "stale", "preflight", error.Message, "请重新核对所选时段。"); }
+    }
     internal async Task<Reply> DispatchAsync(Request request, int peer, CancellationToken wait)
     {
         if (request.Command?.Method == "manual-input") return await ManualAsync(request, peer, wait);
@@ -218,7 +232,7 @@ internal sealed partial class HostState : IDisposable
             var c = request.Command;
             if (request.Epoch != Epoch) return Failure(id, "resync", "identity", "后端已重启。", "请重新读取快照。");
             if (ShuttingDown) return Failure(id, _autoClosing.HasValue ? "auto-exit" : "closing", "admission", "后端正在退出。", "请稍后重连。");
-            if (id == Guid.Empty || c == null || c.Gesture != null || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
+            if (id == Guid.Empty || c == null || c.Gesture != null || (c.LogOptions != null && c.Method != "task-log") || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
                 (c.Endpoint != null) != (c.Method == "channel-target") || c.Endpoint?.Account?.Length > 128 || c.Endpoint?.Host?.Length > 160 ||
                 c.Channel?.Length > 64 || c.FromChannel?.Length > 64 || c.Scope?.Length > 10 || c.Version?.Length > 64 || c.Child?.Length > 64 ||
                 c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > (c.Method is "arguments" or "grant-arguments" ? 2048 : 120) || c.Executable?.Length > 180 || c.Time?.Length > 5)
@@ -227,13 +241,7 @@ internal sealed partial class HostState : IDisposable
             {
                 case "health": case "snapshot": return Project(id, c.Offset);
                 case "preflight":
-                    if (c.Operation != Guid.Empty || c.Target == null || c.Scope == null || c.Version != _config.Version)
-                        return Failure(id, "invalid", "preflight", "缺少时段或工作区已改变。", "请刷新安排后重试。");
-                    if (_config.WizardPending) return Failure(id, "setup-required", "preflight", "未完成工作区引导。", "请先完成引导。");
-                    if (_blocked || _maintenance || _active.HasValue || _inputOperation.HasValue || _packages.Busy) return Busy(id);
-                    try { return new(id, Position, Checks: _calendar.Preflight(c.Target, c.Revision, _clock.GetLocalNow(), c.Channel, c.Scope)); }
-                    catch (InvalidOperationException error)
-                    { return Failure(id, "stale", "preflight", error.Message, "请重新核对所选时段。"); }
+                    return Preflight(id, c);
                 case "calendar-rule":
                     try
                     {
@@ -275,6 +283,17 @@ internal sealed partial class HostState : IDisposable
                     if (_desktopPrompt is { } pending && pending.Operation == c.Instance && pending.Peer == peer)
                         _desktopPrompt = null;
                     return new(id, Position);
+                case "limit-mcp":
+                    if (c.Seconds is not (>= 1 and <= 86400) || McpMode == "off")
+                        return Failure(id, "invalid", "mcp", "请核对本次 MCP 访问和剩余时间。", "只能缩短已开启的访问时间。");
+                    var lifetime = TimeSpan.FromSeconds(c.Seconds.Value);
+                    var deadline = new McpLimit(_clock.GetTimestamp(), lifetime, _clock.GetUtcNow() + lifetime);
+                    if (_mcpLimit is { } previousLimit && (deadline.Until >= previousLimit.Until ||
+                        _clock.GetElapsedTime(previousLimit.Start, deadline.Start) + lifetime >= previousLimit.Lifetime))
+                        return Failure(id, "stale", "mcp", "已有更早的关闭时间。", "请刷新后核对剩余时间。");
+                    _mcpLimit = deadline;
+                    Changed("mcp-limited", null);
+                    return new(id, Position, ObjectId: McpMode);
                 case "revoke-mcp":
                     // The pipe epoch scopes this one-way reduction. Never wait for HTTP workers under _gate.
                     if (c.Enabled != false || c.Target is not ("write" or "all"))
@@ -499,7 +518,7 @@ internal sealed partial class HostState : IDisposable
             new(_config.Version, _config.Theme, _config.Local, _config.ChannelNotices, _config.Migrated,
                 _config.Channels().Select(c => new ProfileChannel(c.Id, c.Name, c.Enabled, c.Credential, c.Host, c.Account, c.Width, c.Height, c.InputLocked, c.AgentPort)).ToArray(), _config.TaskNotices, _config.AnalyzeLogs, _config.ModelInstalled, _config.UpdateChannel, _config.ScriptMirror,
                 new(_config.Startup.Status(), _config.WizardPending, _config.UploadChoice, false, McpMode, Environment.ProcessId,
-                    _started, _entries.Values.Count(Unresolved), _surfaces.Values.Sum(s => s.View.Viewers), _agent != null, DesktopAllowed), _config.AnalyzeHistory, _config.AutoExit),
+                    _started, _entries.Values.Count(Unresolved), _surfaces.Values.Sum(s => s.View.Viewers), _agent != null, DesktopAllowed, McpMode == "off" ? null : _mcpLimit?.Until), _config.AnalyzeHistory, _config.AutoExit),
             _surfaces.Values.Select(s => s.View).ToArray(), _allowGraphics, _packages.View, AllowInput,
             _autoExit is { } pending ? _entries[pending.Operation].Run?.Batch : null, doc.EffectiveScope(DateOnly.FromDateTime(now.DateTime)));
         return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);
@@ -706,6 +725,12 @@ internal sealed partial class HostState : IDisposable
         await _gate.WaitAsync(ct);
         try
         {
+            if (_mcpMode != "off" && McpExpired)
+            {
+                McpMode = "off";
+                Changed("mcp-expired", null);
+                StopMcp?.Invoke();
+            }
             TickPackages();
             _findings.Sweep(_maintenance || _blocked);
             if (_tray?.Available is bool available && TrayInstalled != available)
