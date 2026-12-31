@@ -8,6 +8,7 @@ internal sealed class DisplayProbe
     private readonly long _connection = SurfaceIdentity.NextConnectionInstance();
     private SurfaceMountToken _previous;
     private SurfaceMountToken _input;
+    private SurfaceMountToken _pendingInputRelease;
     private long _frame;
     private const SurfacePresentationMode Mode = SurfacePresentationMode.EmbeddedD3D;
 
@@ -46,10 +47,18 @@ internal sealed class DisplayProbe
     {
         if (!_lease.IsCurrent(token) || (!_input.IsEmpty && _input != token))
             throw new InvalidOperationException("Unexpected detach");
+        _pendingInputRelease = _input;
         _input = default;
         _previous = _lease.Retire(token);
         if (_previous != token || _coordinator.Snapshot.GpuResourceState != SurfaceGpuResourceState.Releasing)
             throw new InvalidOperationException("Retirement lost pending native cleanup");
+    }
+
+    internal bool ConfirmInputRelease(SurfaceMountToken token)
+    {
+        if (token.IsEmpty || token != _pendingInputRelease || token != _previous) return false;
+        _pendingInputRelease = default;
+        return true;
     }
 
     internal void CompleteRelease(SurfaceMountToken token, bool released)
@@ -57,15 +66,55 @@ internal sealed class DisplayProbe
         var expected = released ? SurfaceGpuResourceState.Released : SurfaceGpuResourceState.ReleaseFailed;
         if (!_lease.CompleteGpuRelease(token, released) || _coordinator.Snapshot.GpuResourceState != expected)
             throw new InvalidOperationException("Incorrect native teardown state");
-        if (!released) return;
-        AssertDetached();
+        if (released && _pendingInputRelease.IsEmpty) AssertDetached();
     }
 
     internal void AssertDetached()
     {
-        if (!_lease.Current.IsEmpty || !_input.IsEmpty || CanInput(_previous) || _coordinator.IsCurrent(_previous) ||
+        if (!_lease.Current.IsEmpty || !_input.IsEmpty || !_pendingInputRelease.IsEmpty ||
+            CanInput(_previous) || _coordinator.IsCurrent(_previous) ||
             (!_previous.IsEmpty && _coordinator.Snapshot.GpuResourceState != SurfaceGpuResourceState.Released))
             throw new InvalidOperationException("Leaked a display or input lease");
+    }
+
+    // Rule-only cases. Run after real media tests so the global mount counter can advance independently.
+    internal static void CheckReleaseBarriers()
+    {
+        var display = new DisplayProbe();
+        var first = display.Attach(11);
+        Reject(() => display.GrantSimulatedInput(first.Token));
+        display.ObserveSample(first.Token, first.Frame);
+        display.GrantSimulatedInput(first.Token);
+        display.Detach(first.Token);
+        if (display.CanInput(first.Token)) throw new InvalidOperationException("Retired input still enabled");
+        display.CompleteRelease(first.Token, true);
+        Reject(() => display.Attach(12)); // GPU success alone cannot confirm an input release.
+        if (display.ConfirmInputRelease(first.Token with { ConnectionInstance = first.Token.ConnectionInstance + 1 }) ||
+            !display.ConfirmInputRelease(first.Token) || display.ConfirmInputRelease(first.Token))
+            throw new InvalidOperationException("Incorrect input acknowledgement identity");
+
+        var next = display.Attach(12);
+        Reject(() => display.ObserveSample(first.Token, next.Frame));
+        Reject(() => display.ObserveSample(next.Token, first.Frame));
+        display.ObserveSample(next.Token, next.Frame);
+        display.GrantSimulatedInput(next.Token);
+        display.Detach(next.Token);
+        if (display.ConfirmInputRelease(first.Token) || display._lease.CompleteGpuRelease(first.Token, true) ||
+            !display.ConfirmInputRelease(next.Token))
+            throw new InvalidOperationException("Late receipt changed another mount");
+        Reject(() => display.Attach(13));
+        display.CompleteRelease(next.Token, false);
+        if (display._lease.CompleteGpuRelease(next.Token, true))
+            throw new InvalidOperationException("A late success rewrote failed cleanup");
+        Reject(() => display.Attach(13));
+        Console.WriteLine("PASS simulated input pending blocks reattach, stale receipts rejected, failed cleanup retained");
+
+        static void Reject(Action action)
+        {
+            try { action(); }
+            catch (InvalidOperationException) { return; }
+            throw new InvalidOperationException("Expected the operation to be blocked");
+        }
     }
 
     private bool CanInput(SurfaceMountToken token) => _lease.IsCurrent(token) && _input == token &&

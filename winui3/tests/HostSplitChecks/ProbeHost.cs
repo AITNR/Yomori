@@ -70,6 +70,7 @@ internal sealed class ProbeHost(CalendarProbe calendar, MediaProbe media)
                     _display.ObserveSample(mount.Token, sample.Frame);
                     if (await ProbeWire.ReadAsync<Hello>(pipe, token) != new Hello(ProbeWire.Version, "simulate-input"))
                         throw new InvalidDataException("Missing separate input request");
+                    await media.HoldSimulatedInputAsync(token);
                     _display.GrantSimulatedInput(mount.Token);
                     await ProbeWire.WriteAsync(pipe, new Hello(ProbeWire.Version, "simulated"), token);
                     observed = true;
@@ -91,6 +92,9 @@ internal sealed class ProbeHost(CalendarProbe calendar, MediaProbe media)
                         if (observed)
                         {
                             if (!detached) await client.WaitForExitAsync(token);
+                            await media.ReleaseSimulatedInputAsync(token);
+                            if (!_display.ConfirmInputRelease(mount.Token))
+                                throw new InvalidOperationException("Wrong input release owner");
                             await media.RetireAsync(!detached, token);
                             released = true;
                         }

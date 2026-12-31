@@ -106,9 +106,28 @@ class HostSplitChecks(unittest.TestCase):
         visit = read_csharp(TESTS / "HostSplitChecks/ProbeHost.cs", keep_literals=True)
         order = [visit.index(step) for step in (
             "media.PublishAsync", "ReadAsync<SampleReceipt>", "sample != new SampleReceipt",
-            "_display.ObserveSample", '"simulate-input"', "_display.GrantSimulatedInput", "_display.Detach",
-            "if (!detached) await client.WaitForExitAsync", "media.RetireAsync", "_display.CompleteRelease", '"released"')]
+            "_display.ObserveSample", '"simulate-input"', "media.HoldSimulatedInputAsync", "_display.GrantSimulatedInput",
+            "_display.Detach", "if (!detached) await client.WaitForExitAsync", "media.ReleaseSimulatedInputAsync",
+            "_display.ConfirmInputRelease", "media.RetireAsync", "_display.CompleteRelease", '"released"')]
         self.assertEqual(order, sorted(order))
+
+    def test_missing_receipts_and_repeated_calendar_claims_run_in_the_fixture(self):
+        host = TESTS / "HostSplitChecks"
+        main = read_csharp(host / "Program.cs", keep_literals=False)
+        for check in ("MediaProbe.CheckEarlyExitAsync(ct)", "DisplayProbe.CheckReleaseBarriers()",
+                      "CalendarProbe.CheckRepeatedTicksAsync(root, ct)"):
+            self.assertIn(check, main)
+        child = read_csharp(host / "MediaProbe.cs", keep_literals=False)
+        self.assertIn("message.Resource != offer.Resource", child)
+        self.assertIn("message.Frame != frame", child)
+        self.assertIn("receipt != (message with { Action = reply })", child)
+        display = read_csharp(host / "DisplayProbe.cs", keep_literals=False)
+        self.assertIn("!_pendingInputRelease.IsEmpty", display)
+        self.assertIn("token != _pendingInputRelease", display)
+        calendar = read_csharp(host / "CalendarProbe.cs", keep_literals=False)
+        self.assertIn("i < 100", calendar)
+        self.assertIn("await probe.TickAsync(replay: true, ct)", calendar)
+        self.assertIn("history.Read(3) != first", calendar)
 
     def test_wgc_uses_only_the_owned_fixture_and_checks_new_pixels(self):
         native = (TESTS / "host_split_wgc.cpp").read_text(encoding="utf-8-sig")

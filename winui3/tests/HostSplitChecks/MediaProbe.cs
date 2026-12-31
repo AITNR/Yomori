@@ -11,6 +11,8 @@ internal sealed class MediaProbe : IAsyncDisposable
     private readonly NamedPipeServerStream _pipe;
     private readonly Process _child;
     private int _sequence;
+    private FrameOffer? _current;
+    private sealed record MediaEvent(int Version, string Action, Guid Resource, int Frame);
     private readonly HashSet<Guid> _issued = new();
 
     internal MediaProbe()
@@ -40,18 +42,49 @@ internal sealed class MediaProbe : IAsyncDisposable
 
     internal async Task<FrameOffer> PublishAsync(long mount, CancellationToken ct)
     {
-        if (mount != ++_sequence) throw new InvalidDataException("Wrong viewer generation");
+        if (_current != null || mount != ++_sequence) throw new InvalidDataException("Wrong viewer generation");
         await ProbeWire.WriteAsync(_pipe, new Hello(ProbeWire.Version, "publish"), ct);
         var offer = await ProbeWire.ReadAsync<FrameOffer>(_pipe, ct);
         if (offer.Producer != _child.Id || offer.Frame != mount || offer.Resource == Guid.Empty || !_issued.Add(offer.Resource))
             throw new InvalidDataException("Stale or foreign media grant");
-        return offer;
+        return _current = offer;
     }
+
+    internal Task HoldSimulatedInputAsync(CancellationToken ct) => ExchangeAsync("hold", "held", ct);
 
     internal async Task RetireAsync(bool dropped, CancellationToken ct)
     {
-        await ProbeWire.WriteAsync(_pipe, new Hello(ProbeWire.Version, dropped ? "discard" : "return"), ct);
-        await ExpectAsync("retired", ct);
+        await ExchangeAsync(dropped ? "discard" : "return", "retired", ct);
+        _current = null;
+    }
+
+    internal Task ReleaseSimulatedInputAsync(CancellationToken ct) => ExchangeAsync("release", "input-released", ct);
+
+    private async Task ExchangeAsync(string action, string reply, CancellationToken ct)
+    {
+        var offer = _current ?? throw new InvalidOperationException("No current resource");
+        var message = new MediaEvent(ProbeWire.Version, action, offer.Resource, offer.Frame);
+        await ProbeWire.WriteAsync(_pipe, message, ct);
+        var receipt = await ProbeWire.ReadAsync<MediaEvent>(_pipe, ct);
+        if (receipt != (message with { Action = reply }))
+            throw new InvalidDataException("Wrong resource or media response");
+    }
+
+    internal static async Task CheckEarlyExitAsync(CancellationToken ct)
+    {
+        await using var child = new MediaProbe();
+        await child.ConnectAsync(ct);
+        await child.PublishAsync(1, ct);
+        await child.HoldSimulatedInputAsync(ct);
+        try
+        {
+            await child.ExchangeAsync("exit-before-release", "input-released", ct);
+            throw new InvalidOperationException("Credited release after the media child exited");
+        }
+        catch (EndOfStreamException) { }
+        await child._child.WaitForExitAsync(ct);
+        if (child._child.ExitCode != 0) throw new InvalidOperationException("Unexpected child failure");
+        Console.WriteLine($"PASS media pid={child._child.Id} exited before release, no receipt credited");
     }
 
     private async Task ExpectAsync(string action, CancellationToken ct)
@@ -117,12 +150,36 @@ internal sealed class MediaProbe : IAsyncDisposable
                 var offer = new FrameOffer(Environment.ProcessId, Guid.NewGuid(), frame, software, luid);
                 FrameOffer.Check(publish_frame(offer.Name(), frame), "publish");
                 pump.Wait(ProbeWire.WriteAsync(pipe, offer, ct));
-                var action = Receive();
+                var hold = Request();
+                if (hold.Action != "hold") throw new InvalidDataException("Simulated input was not requested");
+                Reply(hold, "held");
+                var release = Request();
+                if (release.Action == "exit-before-release")
+                {
+                    Console.WriteLine("media test child closing without an input or texture release receipt");
+                    return; // Test child exits with its resource still owned and no release acknowledgement.
+                }
+                if (release.Action != "release") throw new InvalidDataException("Expected input release");
+                Reply(release, "input-released");
+                var retirement = Request();
+                string action = retirement.Action;
                 if (action is not ("return" or "discard")) throw new InvalidDataException("Expected retirement");
                 FrameOffer.Check(retire_frame(action == "discard" ? 1 : 0), "retire");
                 CheckDisconnected();
                 Console.WriteLine($"media frame={frame} {action} device healthy, mstscax disconnected");
-                pump.Wait(ProbeWire.WriteAsync(pipe, new Hello(ProbeWire.Version, "retired"), ct));
+                Reply(retirement, "retired");
+
+                MediaEvent Request()
+                {
+                    var task = ProbeWire.ReadAsync<MediaEvent>(pipe, ct);
+                    pump.Wait(task);
+                    var message = task.GetAwaiter().GetResult();
+                    if (message.Version != ProbeWire.Version || message.Resource != offer.Resource || message.Frame != frame)
+                        throw new InvalidDataException("Stale media command");
+                    return message;
+                }
+                void Reply(MediaEvent request, string response) =>
+                    pump.Wait(ProbeWire.WriteAsync(pipe, request with { Action = response }, ct));
             }
             try { Receive(); throw new InvalidDataException("Expected owner pipe close"); }
             catch (EndOfStreamException) { }

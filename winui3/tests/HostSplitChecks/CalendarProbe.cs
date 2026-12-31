@@ -33,6 +33,38 @@ internal sealed class CalendarProbe
     internal Task Started => _started.Task;
     internal void CompleteExecutor() => _finish.SetResult();
 
+    internal static async Task CheckRepeatedTicksAsync(string root, CancellationToken ct)
+    {
+        var batches = new HashSet<string>();
+        var claims = new HashSet<string>();
+        int starts = 0, results = 0, notices = 0;
+        for (int i = 0; i < 100; ++i)
+        {
+            ct.ThrowIfCancellationRequested();
+            string path = Directory.CreateDirectory(Path.Combine(root, $"repeat-{i}")).FullName;
+            var probe = new CalendarProbe(path);
+            var history = new NoticeProbe(path, "notifications.json");
+            probe.CompleteExecutor(); // Fast completion, before any viewer has attached.
+            await probe.TickAsync(replay: false, ct);
+            var claim = probe._store.Read().Runs.Single();
+            if (!batches.Add(probe._batch) || !claims.Add(claim.Token) || claim.BatchId != probe._batch ||
+                claim.Status != "dispatched" || probe._ledger.Results.Single() != "completed")
+                throw new InvalidOperationException($"Missing or reused identity in iteration {i}");
+            history.Complete(probe._batch, claim.Token);
+            var first = history.Read(3);
+            await probe.TickAsync(replay: true, ct);
+            history.Complete(probe._batch, claim.Token);
+            if (probe._store.Read().Runs.Single().Token != claim.Token || history.Read(3) != first)
+                throw new InvalidOperationException($"Replay changed evidence in iteration {i}");
+            starts += probe._starts;
+            results += probe._ledger.Results.Count;
+            notices += first.Unread;
+        }
+        if (starts != 100 || results != 100 || notices != 300)
+            throw new InvalidOperationException("Unexpected totals after controlled replay");
+        Console.WriteLine($"PASS controlled calendars={batches.Count} claims={claims.Count} replays=100 starts={starts} results={results} simulated-notices={notices}");
+    }
+
     internal Snapshot Read(Guid epoch, SurfaceMountToken mount, long frame, NoticeHistory history)
     {
         var run = _store.Read().Runs.Single();

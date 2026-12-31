@@ -24,7 +24,7 @@ internal sealed record FrameOffer(int Producer, Guid Resource, int Frame, bool S
 
 internal static class ProbeWire
 {
-    internal const int Version = 4;
+    internal const int Version = 5;
     internal const int MaxBytes = 4096;
 
     [DllImport("kernel32.dll", SetLastError = true)]
