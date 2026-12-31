@@ -216,6 +216,7 @@ internal sealed partial class HostState : IDisposable
             if (request.Epoch != Epoch) return Failure(id, "resync", "identity", "后端已重启。", "请重新读取快照。");
             if (ShuttingDown) return Failure(id, _autoClosing.HasValue ? "auto-exit" : "closing", "admission", "后端正在退出。", "请稍后重连。");
             if (id == Guid.Empty || c == null || c.Gesture != null || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
+                (c.Endpoint != null) != (c.Method == "channel-target") || c.Endpoint?.Account?.Length > 128 || c.Endpoint?.Host?.Length > 160 ||
                 c.Channel?.Length > 64 || c.FromChannel?.Length > 64 || c.Scope?.Length > 10 || c.Version?.Length > 64 || c.Child?.Length > 64 ||
                 c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > (c.Method is "arguments" or "grant-arguments" ? 2048 : 120) || c.Executable?.Length > 180 || c.Time?.Length > 5)
                 return Failure(id, "invalid", "request", "无效请求。", "请核对参数。");
@@ -380,7 +381,7 @@ internal sealed partial class HostState : IDisposable
                 case "surface-mount": case "surface-renew": case "surface-unmount": case "surface-close": case "surface-released":
                     return SurfaceControl(id, c, peer);
                 case "surface-prepare": case "surface-connect":
-                case "complete-wizard": case "profile": case "configure-channel": case "remove-channel": case "open-desktop":
+                case "complete-wizard": case "profile": case "configure-channel": case "channel-target": case "remove-channel": case "open-desktop":
                 case "copy-slot": case "copy-task": case "edit-wait":
                 case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
@@ -415,7 +416,7 @@ internal sealed partial class HostState : IDisposable
             TrayInstalled, _calendar.LastEdit(doc.Revision), first?.Channel, first?.Online == true, Desktop,
             agents, now.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
             new(_config.Version, _config.Theme, _config.Local, _config.ChannelNotices, _config.Migrated,
-                _config.Channels().Select(c => new ProfileChannel(c.Id, c.Name, c.Enabled, c.Credential, c.Host, c.Account, c.Width, c.Height, c.InputLocked)).ToArray(), _config.TaskNotices, _config.AnalyzeLogs, _config.ModelInstalled, _config.UpdateChannel, _config.ScriptMirror,
+                _config.Channels().Select(c => new ProfileChannel(c.Id, c.Name, c.Enabled, c.Credential, c.Host, c.Account, c.Width, c.Height, c.InputLocked, c.AgentPort)).ToArray(), _config.TaskNotices, _config.AnalyzeLogs, _config.ModelInstalled, _config.UpdateChannel, _config.ScriptMirror,
                 new(_config.Startup.Status(), _config.WizardPending, _config.UploadChoice, false, McpMode, Environment.ProcessId,
                     _started, _entries.Values.Count(Unresolved), _surfaces.Values.Sum(s => s.View.Viewers), _agent != null, DesktopAllowed), _config.AnalyzeHistory, _config.AutoExit),
             _surfaces.Values.Select(s => s.View).ToArray(), _allowGraphics, _packages.View, AllowInput,
@@ -428,10 +429,18 @@ internal sealed partial class HostState : IDisposable
         if (c.Operation == Guid.Empty) return Failure(id, "missing-operation", "admission", "缺少操作 ID。", "请为本次意图生成唯一 ID。");
         var intent = c.Method == "arguments" ? c with { Name = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
             System.Text.Encoding.UTF8.GetBytes(c.Name ?? ""))) } : c;
+        if (c.Method == "channel-target")
+        {
+            if (c.Target != null || c.Endpoint == null || c.Enabled != true)
+                return Failure(id, "denied", "channel", "尚未确认目标。", "请重新核对主机与账户。");
+            // Keep the operation comparable across restarts without duplicating account details in the journal.
+            intent = c with { Endpoint = null, Target = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(c.Endpoint))) };
+        }
         if (_entries.TryGetValue(c.Operation, out var prior))
             return prior.Intent == intent ? Describe(id, prior) : Failure(id, "conflict", "admission", "操作 ID 与原参数冲突。", "请先查询原操作。");
         if (_inputOperation.HasValue || _maintenance || _blocked || (_active != null && c.Method != "read-notice")) return Busy(id);
-        if (_packages.Busy && c.Method is "profile" or "configure-channel" or "remove-channel" or "package-inspect" or "package-check" or "package-install" or "update-check") return Busy(id);
+        if (_packages.Busy && c.Method is "profile" or "configure-channel" or "channel-target" or "remove-channel" or "package-inspect" or "package-check" or "package-install" or "update-check") return Busy(id);
         if (c.Method is "package-inspect" or "package-check" or "package-install" or "update-check" && (c.Version != _config.Version || c.Enabled != true))
             return Failure(id, "denied", "package", "配置已改变或操作尚未确认。", "请刷新并核对项目。");
         if (c.Method == "open-desktop" && (_target == null || _window != null || c.Enabled != true))
@@ -440,11 +449,11 @@ internal sealed partial class HostState : IDisposable
             return Failure(id, "denied", "preflight", "此实例禁止启动程序。", "请核对工作区和脚本后显式授权本机执行。");
         if (c.Method is "surface-prepare" or "surface-connect" && (!_allowGraphics || c.Enabled != true))
             return Failure(id, "denied", "graphics", "独立图形宿主未获授权。", "请核对工作区和图形授权。");
-        if (c.Method is "configure-channel" or "remove-channel" && _surfaces.Values.Any(s => s.Target.Channel == c.Channel)) return Busy(id);
+        if (c.Method is "configure-channel" or "channel-target" or "remove-channel" && _surfaces.Values.Any(s => s.Target.Channel == c.Channel)) return Busy(id);
         if (_config.WizardPending && (c.Method is "start" or "surface-prepare" or "surface-connect" or "open-desktop" or "package-install" ||
             c.Method == "automatic" && c.Enabled == true))
             return Failure(id, "setup-required", "admission", "工作区尚未完成引导。", "请先在界面核对工作区权限、隐私和自动运行状态。");
-        if ((c.Method is "complete-wizard" or "profile" or "configure-channel" or "remove-channel" or "surface-prepare" or "surface-connect" ||
+        if ((c.Method is "complete-wizard" or "profile" or "configure-channel" or "channel-target" or "remove-channel" or "surface-prepare" or "surface-connect" ||
             c.Method == "start" && c.Version != null) && c.Version != _config.Version)
             return Failure(id, "revision", "profile", "工作区设置已经改变。", "请刷新后再操作。");
         long revision = c.Method == "settings" ? _settings.Revision : _calendar.Revision;
@@ -492,6 +501,10 @@ internal sealed partial class HostState : IDisposable
                     break;
                 case "profile":
                     _config.Edit(c.Operation, c.Target, c.Name, c.Enabled);
+                    break;
+                case "channel-target":
+                    key = _config.SaveChannelTarget(c.Channel, c.Name, c.Endpoint!);
+                    _calendar.RevokeChannelGrants(key);
                     break;
                 case "configure-channel":
                     _config.ConfigureChannel(c.Channel, c.Name, c.Target, c.Enabled);

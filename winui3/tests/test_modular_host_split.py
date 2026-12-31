@@ -41,6 +41,19 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn("AssemblyInformationalVersionAttribute", (src / "Yomori.Transport/LocalPipe.cs").read_text("utf8"))
         self.assertLess(host.index("if (error != null) continue;"), host.index("LocalPipe.ReadAsync<Request>"))
 
+    def test_channel_target_edits_stay_disabled_and_do_not_retain_old_grants(self):
+        src = WINUI / "src"
+        config = (src / "Yomori.Infrastructure.Windows/WorkspaceConfiguration.cs").read_text("utf8")
+        target = config.split("public string SaveChannelTarget", 1)[1].split("public void ConfigureChannel", 1)[0]
+        for guard in ("original.Enabled", "original.AllInputLocked", "_listeners?.All.Any", "ChannelRemovalFiles.LockSettings",
+                      "source.Digest != Version", 'row["enabled"] = false', 'row["credential_saved"] = false', "row.Remove(field)"):
+            self.assertLess(target.index(guard), target.index("LegacyQueueSource.AtomicWrite"))
+        self.assertNotIn("RdpCredentialStore", target)
+        host = (src / "Yomori.Host/HostState.cs").read_text("utf8")
+        self.assertIn("Endpoint = null, Target = Convert.ToHexString", host)
+        self.assertIn("_calendar.RevokeChannelGrants(key)", host)
+        self.assertIn('"channel-target" or "remove-channel" && _surfaces.Values.Any', host)
+
     def test_workspace_channel_management_is_scoped_to_the_configuration_copy(self):
         src = WINUI / "src"
         ui = read_csharp(src / "Yomori.App/Views/ChannelsPage.Workspace.cs")

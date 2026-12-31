@@ -9,6 +9,7 @@ public sealed partial class LocalCalendar
     // The grants are intentionally process-local. Never replay an old grant from an operation file.
     private sealed record Grant(string Task, long Version, string? Child, string File, string Arguments, string Channel);
     private readonly HashSet<Grant> _grants = [];
+    public void RevokeChannelGrants(string id) => _grants.RemoveWhere(g => string.Equals(g.Channel, id, StringComparison.OrdinalIgnoreCase));
     private static string NormalizeArguments(string? input)
     {
         var value = input?.Trim() ?? "";

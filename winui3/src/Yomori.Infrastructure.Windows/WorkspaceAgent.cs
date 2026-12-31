@@ -17,6 +17,7 @@ public sealed class WorkspaceAgent : IDisposable
     private readonly object _logGate = new();
     private WorkspaceLogs.Remote? _remote;
     public string Channel => _target.Channel;
+    internal int Port => _target.Port;
     public bool Online => _server.IsOnline;
     internal bool Matches(RdpChannel config) => config.Id == Channel && RdpTargets.IsLocal(config.Host) &&
         config.AgentPort == _target.Port && string.Equals(config.User, _target.Account, StringComparison.OrdinalIgnoreCase);

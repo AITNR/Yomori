@@ -41,7 +41,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
         var doc = Read();
         if (doc.Revision != revision || !doc.Library.Any(t => t.Id == taskId && !t.Archived))
             throw new InvalidOperationException("任务不存在或修订已改变。");
-        CheckChannel(channel);
+        CheckPlanChannel(channel);
         var slots = Rule(doc, scope, create: true)!;
         ValidateTime(slots, slotId, time);
         var slot = slotId == null ? new CalendarSlot() : RequireSlot(slots, slotId);

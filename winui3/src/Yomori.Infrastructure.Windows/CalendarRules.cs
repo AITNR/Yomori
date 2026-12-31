@@ -27,6 +27,13 @@ public sealed partial class LocalCalendar
             return rules[key] = [];
         }
     }
+    // Offline planning is allowed for a configured queue. Argument grants and dispatch
+    // still require the original listener and runtime target checks.
+    private void CheckPlanChannel(string id)
+    {
+        config.CheckCurrent();
+        if (!config.IsConfiguredChannel(id)) CheckChannel(id);
+    }
     private void CheckChannel(string id)
     {
         if (id.Length == 0) return;
@@ -98,7 +105,7 @@ public sealed partial class LocalCalendar
                 }
                 if (method != "remove-entry")
                 {
-                    CheckChannel(channel);
+                    CheckPlanChannel(channel);
                     var queue = slot.Queues.SingleOrDefault(q => q.ChannelId == channel);
                     if (queue == null) slot.Queues.Add(queue = new CalendarQueue { ChannelId = channel });
                     int insert = destination ?? queue.Entries.Count;

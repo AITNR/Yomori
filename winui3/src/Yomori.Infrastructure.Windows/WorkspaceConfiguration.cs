@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Yomori.Models;
 using Yomori.Services;
 using Yomori.UseCases.Configuration;
@@ -5,7 +6,7 @@ using Yomori.UseCases.Editing;
 
 namespace Yomori.Backend.Windows;
 
-public sealed record ConfiguredChannel(string Id, string Name, bool Enabled, string Credential, string Host, string Account, int Width, int Height, bool InputLocked);
+public sealed record ConfiguredChannel(string Id, string Name, bool Enabled, string Credential, string Host, string Account, int Width, int Height, bool InputLocked, int AgentPort);
 public sealed record Removal(string Id, string Name, int References, int EnabledToday, string[] Targets);
 
 // The host serializes edits. A version is always bound to the complete file, including fields
@@ -117,7 +118,7 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         new ConfiguredChannel(c.Id, c.DisplayName, c.Enabled, RdpCredentialStore.WorkspaceStatus(_id, c.Host, c.User) switch
         {
             CredentialReadStatus.Found => "found", CredentialReadStatus.Missing => "missing", _ => "failed"
-        }, c.Host, c.User, c.DesktopWidth, c.DesktopHeight, InputLocked(c))).ToArray();
+        }, c.Host, c.User, c.DesktopWidth, c.DesktopHeight, InputLocked(c), c.AgentPort)).ToArray();
     public GraphicsTarget Target(string? channel, string? mode)
     {
         CheckCurrent();
@@ -133,14 +134,19 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         bool locked = InputLocked(item);
         if (locked && mode == ClientModes.Mstscax)
             throw new InvalidOperationException("该通道已锁定输入，请使用纹理只读预览。");
-        var parts = item.Host.Split(':');
+        var (address, port) = ParseHost(item.Host);
+        return new(_id, item.Id, mode, item.Host, RdpTargets.ForMstscClient(address), port, item.User,
+            item.DesktopWidth, item.DesktopHeight, Version, locked);
+    }
+    private static (string Address, int Port) ParseHost(string host)
+    {
+        var parts = host.Split(':');
         int port = 3389;
         if (parts.Length > 2 || (parts.Length == 2 && (!int.TryParse(parts[1], out port) || port is < 1 or > 65535)) ||
             Uri.CheckHostName(parts[0]) is not (UriHostNameType.IPv4 or UriHostNameType.Dns) ||
             parts[0].Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('.' or '-')))
             throw new InvalidOperationException("请核对目标地址和端口。");
-        return new(_id, item.Id, mode, item.Host, RdpTargets.ForMstscClient(parts[0]), port, item.User,
-            item.DesktopWidth, item.DesktopHeight, Version, locked);
+        return (parts[0], port);
     }
     public string AgentReadiness(WorkspaceAgent agent)
     {
@@ -148,6 +154,72 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         if (_orphans.Contains(agent.Channel) || matches.Length > 1 || (matches.Length == 1 && !agent.Matches(matches[0]))) return "target";
         if (matches.Length == 1 && !matches[0].Enabled) return "disabled";
         return agent.Readiness();
+    }
+    public string SaveChannelTarget(string? id, string? name, Yomori.Contracts.ChannelEndpoint endpoint)
+    {
+        CheckCurrent();
+        if (string.IsNullOrWhiteSpace(endpoint.Host) || endpoint.Host.Any(char.IsWhiteSpace) || endpoint.Host.Any(char.IsControl) ||
+            string.IsNullOrWhiteSpace(endpoint.Account) || endpoint.Account.Any(char.IsControl) || endpoint.Account.Contains('|') ||
+            string.IsNullOrWhiteSpace(name) || name.Length > 80 || name.Any(char.IsControl))
+            throw new InvalidOperationException("请填写通道名称、主机和 Windows 账户。");
+        ParseHost(endpoint.Host);
+        var host = RdpTargets.Normalize(endpoint.Host);
+        var user = endpoint.Account.Trim();
+        var channels = _value.Rdp.Channels;
+        if (channels.Any(c => c.Id != id && string.Equals(c.Host, host, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(c.User, user, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("已有通道使用该主机和账户，请核对现有通道。");
+        var original = id == null ? null : channels.SingleOrDefault(c => c.Id == id);
+        if (id != null && (original == null || original.Enabled || original.AllInputLocked || original.BridgePath.Length > 0 ||
+            _listeners?.All.Any(a => string.Equals(a.Channel, id, StringComparison.OrdinalIgnoreCase)) == true))
+            throw new InvalidOperationException("请先停用通道并关闭对应代理监听。已锁定全部输入或指定桥目录的通道请另建目标。");
+        using (ChannelRemovalFiles.LockSettings(_manager.ConfigPath))
+        {
+            var source = Capture();
+            if (source.Digest != Version || ChannelRemovalFiles.Pending(_manager.ConfigPath))
+                throw new InvalidOperationException("通道配置已变化，请刷新后再试。");
+            var root = source.ParseObject();
+            root["rdp"] ??= new JsonObject();
+            var rdp = root["rdp"]!.AsObject();
+            rdp["channels"] ??= new JsonArray();
+            var rows = rdp["channels"]!.AsArray();
+            if (rows.Count != channels.Count || rows.Any(r => r is not JsonObject))
+                throw new InvalidOperationException("通道列表与当前配置不一致，请检查配置副本。");
+            JsonObject row;
+            if (id == null)
+            {
+                var reserved = channels.Select(c => c.AgentPort).ToHashSet();
+                reserved.Add(_value.Rdp.TargetAgentPort);
+                if (_listeners != null) foreach (var agent in _listeners.All) reserved.Add(agent.Port);
+                int port = Enumerable.Range(RdpConfig.AgentPortStart, RdpConfig.AgentPortEnd - RdpConfig.AgentPortStart + 1)
+                    .FirstOrDefault(p => !reserved.Contains(p));
+                if (port == 0) throw new InvalidOperationException("没有可用的通道代理端口。");
+                id = Guid.NewGuid().ToString("N");
+                if (_orphans.Contains(id) || channels.Any(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase)) ||
+                    _listeners?.All.Any(a => string.Equals(a.Channel, id, StringComparison.OrdinalIgnoreCase)) == true)
+                    throw new InvalidOperationException("新通道标识已存在，请重新添加。");
+                row = new JsonObject { ["id"] = id, ["agent_port"] = port, ["desktop_width"] = RdpResolutions.DefaultWidth,
+                    ["desktop_height"] = RdpResolutions.DefaultHeight };
+                rows.Add(row);
+            }
+            else
+            {
+                var matches = rows.OfType<JsonObject>().Where(r => string.Equals(r["id"]?.GetValue<string>(), id, StringComparison.OrdinalIgnoreCase)).ToArray();
+                if (matches.Length != 1 || matches[0]["id"]?.GetValue<string>() != id || matches[0]["enabled"]?.GetValue<bool>() != false)
+                    throw new InvalidOperationException("通道身份或停用状态已变化，请重新核对。");
+                row = matches[0];
+                foreach (var field in row.Select(p => p.Key).Where(k => k.Equals("password", StringComparison.OrdinalIgnoreCase)).ToArray())
+                    row.Remove(field);
+            }
+            row["name"] = name.Trim();
+            row["host"] = host;
+            row["user"] = user;
+            row["enabled"] = false;
+            row["credential_saved"] = false;
+            LegacyQueueSource.AtomicWrite(_manager.ConfigPath, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(root), source.IsCurrent);
+        }
+        Reload();
+        return id;
     }
     public void ConfigureChannel(string? id, string? name, string? resolution, bool? enabled)
     {
@@ -181,6 +253,7 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         }
         Reload();
     }
+    public bool IsConfiguredChannel(string id) => !_orphans.Contains(id) && _value.Rdp.Channels.Count(c => c.Id == id) == 1;
     public void CheckChannel(string id)
     {
         if (id.Length == 0)

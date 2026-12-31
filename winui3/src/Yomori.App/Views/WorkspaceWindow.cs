@@ -282,8 +282,10 @@ internal sealed partial class WorkspaceWindow : Window
             var selectedTask = SelectedTask?.Id;
             var selectedScript = _scripts.SelectedItem as string;
             var channel = _channels.ElementAtOrDefault(_channel.SelectedIndex);
-            _channels = ["", .. (view.Agents ?? []).Select(a => a.Channel)];
-            _channel.ItemsSource = _channels.Select(ChannelName).ToArray();
+            var configured = view.Profile?.Channels ?? [];
+            _channels = ["", .. configured.Select(c => c.Id).Concat((view.Agents ?? []).Select(a => a.Channel)).Distinct(StringComparer.Ordinal)];
+            _channel.ItemsSource = _channels.Select(id => configured.FirstOrDefault(c => c.Id == id) is { } row
+                ? $"{row.Name} · {id}{(row.Enabled ? "" : "（已停用）")}" : ChannelName(id)).ToArray();
             _channel.SelectedIndex = first ? 0 : Array.IndexOf(_channels, channel);
             var selectedSlot = _slots.SelectedIndex >= 0 ? _view?.Today.ElementAtOrDefault(_slots.SelectedIndex)?.Id : null;
             _view = view;

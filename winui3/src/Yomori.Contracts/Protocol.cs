@@ -2,9 +2,9 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 24, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 25, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
-    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold"];
+    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target"];
 }
 
 public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required, string? Build = null);
@@ -26,7 +26,7 @@ public sealed record AgentInfo(string Channel, bool Online, string Readiness = "
 public sealed record ChannelRun(string Channel, string? Claim, string? CommandId, string? Generation, string State,
     int? ExitCode = null, string? Reason = null, DateTimeOffset? Finished = null);
 public sealed record ProfileChannel(string Id, string Name, bool Enabled, string Credential, string? Host = null,
-    string? Account = null, int Width = 0, int Height = 0, bool InputLocked = false);
+    string? Account = null, int Width = 0, int Height = 0, bool InputLocked = false, int AgentPort = 0);
 public sealed record GpuView(Guid Binding, string Texture, string Sid, uint Width, uint Height,
     string Phase, ulong Sequence = 0, string? Error = null);
 public sealed record ManualGesture(long Window, long Issued, string Kind, double X, double Y, int Key = 0);
@@ -56,11 +56,13 @@ public sealed record Change(long Sequence, string Kind, string? Id);
 public sealed record Fault(string Code, string Stage, string Message, string Action, bool MayHaveApplied = false);
 
 // A request ID correlates a single reply. A write keeps its operation ID across connections.
+public sealed record ChannelEndpoint(string Host, string Account);
 public sealed record Command(string Method, Guid Operation = default, long Revision = -1, string? Target = null,
     string? Name = null, string? Executable = null, string? Time = null, bool? Enabled = null,
     Cursor? After = null, int Offset = 0, string? Channel = null, string? Scope = null,
     string? FromChannel = null, int? Index = null, int? Destination = null, string? Version = null, int? Seconds = null, string? Child = null, Guid Instance = default, Guid Lease = default, Guid Binding = default, long Adapter = 0,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] ManualGesture? Gesture = null);
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] ManualGesture? Gesture = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] ChannelEndpoint? Endpoint = null);
 public sealed record Request(Guid Id, Guid Epoch, Command Command);
 public sealed record Reply(Guid Id, Cursor Position, Fault? Error = null, Snapshot? Snapshot = null,
     Change[]? Changes = null, RunInfo? Run = null, RunInfo[]? History = null, Notice[]? Notices = null,

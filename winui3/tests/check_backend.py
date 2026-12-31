@@ -1070,6 +1070,68 @@ try:
             shutil.rmtree(exiting)
         workspace = root.name
     workspace = uuid.uuid4().hex
+    target_data = base / workspace
+    assert not target_data.exists()
+    shutil.copytree(worker, target_data / "scripts")
+    try:
+        command = [str(server), "--workspace", workspace]
+        boot(False)
+        finish_wizard()
+        offline_task = edit("save-task", Name="离线编排", Executable="HostWorker.exe")["ObjectId"]
+        original = snap()
+        cfg = target_data / "config.json"
+        initial_config = cfg.read_bytes()
+        create_args = dict(Name="测试通道", Enabled=True, Version=original["Profile"]["Version"],
+                           Endpoint=dict(Host="localhost", Account="fixture-alpha"))
+        edit("channel-target", **dict(create_args, Enabled=False), error="denied")
+        for host in ("127.0.0.2:65536", "rdp://other", "pc:0", "bad host"):
+            edit("channel-target", **dict(create_args, Endpoint=dict(Host=host, Account="fixture-alpha")), error="rejected")
+        assert cfg.read_bytes() == initial_config
+        op = uuid.uuid4().hex
+        created = edit("channel-target", op=op, **create_args)["ObjectId"]
+        assert created and edit("channel-target", op=op, **create_args)["ObjectId"] == created
+        assert "fixture-alpha" not in (target_data / "operations" / (op + ".json")).read_text()
+        edit("channel-target", op=op, **dict(create_args, Endpoint=dict(Host="localhost", Account="other")), error="conflict")
+        edit("channel-target", **create_args, error="revision")
+        first_profile = snap()["Profile"]
+        one, = first_profile["Channels"]
+        assert one["Id"] == created and one["Host"] == "127.0.0.2" and not one["Enabled"]
+        assert 23200 <= one["AgentPort"] <= 23999 and one["Account"] == "fixture-alpha"
+        edit("channel-target", **dict(create_args, Version=first_profile["Version"]), error="rejected")
+        second_args = dict(create_args, Version=first_profile["Version"], Endpoint=dict(Host="localhost", Account="fixture-beta"))
+        second_id = edit("channel-target", **second_args)["ObjectId"]
+        one_again, two = snap()["Profile"]["Channels"]
+        assert one == one_again and second_id == two["Id"] and two["AgentPort"] != one["AgentPort"]
+        def toggle_created(enabled):
+            edit("configure-channel", Channel=created, Version=snap()["Profile"]["Version"], Enabled=enabled)
+        toggle_created(True)
+        change = dict(create_args, Channel=created, Endpoint=dict(Host="example.invalid:3390", Account="fixture-new"))
+        edit("channel-target", **dict(change, Version=snap()["Profile"]["Version"]), error="rejected")
+        toggle_created(False)
+        edit("channel-target", **dict(change, Version=snap()["Profile"]["Version"]))
+        close()
+        boot(False)
+        assert edit("channel-target", op=op, **create_args)["ObjectId"] == created
+        latest = snap()
+        changed, other = latest["Profile"]["Channels"]
+        assert changed == dict(one, Host="example.invalid:3390", Account="fixture-new") and other == two
+        assert latest["Revision"] == original["Revision"] and not latest["Surfaces"] and not latest["Agents"]
+        row = json.loads(cfg.read_bytes())["rdp"]["channels"][0]
+        assert not row["credential_saved"] and "password" not in row
+        offline_slot = edit("save-slot", Name=offline_task, Channel=created)["ObjectId"]
+        assert snap()["Today"][0]["Queues"][0]["Channel"] == created
+        edit("start", Target=offline_slot, error="denied")
+        assert not call("history")["History"] and not (target_data / "scripts/starts.txt").exists()
+        close()
+        print("PASS disabled channel creation, stable agent ports, target replacement, conflicts and redacted replay", flush=True)
+    finally:
+        if process and process.poll() is None:
+            process.kill()
+            process.wait(10)
+        if target_data.resolve() == base.resolve() / workspace and target_data.parent == base and target_data.exists():
+            shutil.rmtree(target_data)
+        workspace = root.name
+    workspace = uuid.uuid4().hex
     paged = base / workspace
     paged.mkdir()
     try:
