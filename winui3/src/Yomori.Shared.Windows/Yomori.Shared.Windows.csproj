@@ -78,6 +78,9 @@
     <Compile Include="../Yomori.App/Services/PreviewStallTextureProbe.cs" Link="Production/Services/PreviewStallTextureProbe.cs" />
     <Compile Include="../Yomori.App/Models/KeyboardToggleState.cs" Link="Production/Models/KeyboardToggleState.cs" />
     <Compile Include="../Yomori.App/Models/RdpClientStateMachine.cs" Link="Production/Models/RdpClientStateMachine.cs" />
+    <Compile Include="../Yomori.App/Services/DirectGpuControlBlock.cs" Link="Production/Services/DirectGpuControlBlock.cs" />
+    <Compile Include="../Yomori.App/Services/DirectGpuReadiness.cs" Link="Production/Services/DirectGpuReadiness.cs" />
+    <Compile Include="../Yomori.App/Services/DirectGpuDesktopWait.cs" Link="Production/Services/DirectGpuDesktopWait.cs" />
     <Compile Include="../Yomori.App/Services/CalendarStore.cs" Link="Production/Services/CalendarStore.cs" />
     <Compile Include="../Yomori.App/Services/CalendarCoordinator.cs" Link="Production/Services/CalendarCoordinator.cs" />
     <Compile Include="../Yomori.App/Application/Scheduling/CalendarSchedule.cs" Link="Production/Application/Scheduling/CalendarSchedule.cs" />

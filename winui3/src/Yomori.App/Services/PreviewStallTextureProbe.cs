@@ -32,13 +32,13 @@ internal sealed class PreviewStallTextureProbe(string channelId) : IDisposable
         if (ReferenceEquals(owner, _owner)) Dispose();
     }
 
-    internal void QueueForPresent(Windows.Graphics.Capture.Direct3D11CaptureFrame frame,
+    internal void QueueForPresent<TFrame>(TFrame frame, Func<TFrame, TimeSpan> timestamp,
         ID3D11Device device, ID3D11DeviceContext context, ID3D11Texture2D source, int revision)
     {
         if (_owner is null || _revision != revision || _staging is not null || _failed) return;
         try
         {
-            QueueTexture(device, context, source, frame.SystemRelativeTime.Ticks / TimeSpan.TicksPerMillisecond, revision);
+            QueueTexture(device, context, source, timestamp(frame).Ticks / TimeSpan.TicksPerMillisecond, revision);
         }
         catch (Exception error)
         {

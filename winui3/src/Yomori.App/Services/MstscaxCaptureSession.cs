@@ -545,7 +545,7 @@ public sealed class MstscaxCaptureSession : IDisposable
             // Stage the actual frame going to the swap chain. A failed Present goes through
             // Fault/StopCapture and drops the pending sample before the UI can consume it.
             if (_stallProbe is { } probe && _device is { } device)
-                probe.QueueForPresent(frame, device, _context, source, revision);
+                probe.QueueForPresent(frame, static value => value.SystemRelativeTime, device, _context, source, revision);
 
             // 不等待 vsync：UI 线程在这里阻塞会拖慢整个 XAML 树；
             // 帧节奏本来就由捕获源决定，合成器自己会在下一次合成时取最新内容。

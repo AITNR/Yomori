@@ -104,6 +104,9 @@
     <Compile Remove="Services/PreviewStallTextureProbe.cs" />
     <Compile Remove="Models/KeyboardToggleState.cs" />
     <Compile Remove="Models/RdpClientStateMachine.cs" />
+    <Compile Remove="Services/DirectGpuControlBlock.cs" />
+    <Compile Remove="Services/DirectGpuReadiness.cs" />
+    <Compile Remove="Services/DirectGpuDesktopWait.cs" />
     <Compile Remove="Services/CalendarStore.cs" />
     <Compile Remove="Services/CalendarCoordinator.cs" />
     <Compile Remove="Application/Scheduling/CalendarSchedule.cs" />
