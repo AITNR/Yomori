@@ -22,6 +22,7 @@ internal sealed partial class WorkspaceWindow
         panel.Children.Add(Row(_filter, ButtonFor("搜索", SearchAsync), ButtonFor("手动添加", () =>
         {
             RequireClean();
+            _tasks.SelectedIndex = -1;
             _name.Text = "";
             _scripts.SelectedIndex = -1;
             _name.Focus(FocusState.Programmatic);
@@ -112,6 +113,7 @@ internal sealed partial class WorkspaceWindow
         var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "选择已核实的程序", Content = select,
             PrimaryButtonText = "填入任务", CloseButtonText = "取消" };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary || select.SelectedItem is not string key) return;
+        _tasks.SelectedIndex = -1;
         _scripts.SelectedItem = key;
         if (_scripts.SelectedIndex < 0) throw new InvalidOperationException("入口已改变，请刷新。");
         _name.Text = project.Name;

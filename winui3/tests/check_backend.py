@@ -904,6 +904,34 @@ try:
         if imported.resolve() == base.resolve() / workspace and imported.parent == base:
             shutil.rmtree(imported)
         workspace = root.name
+    workspace = uuid.uuid4().hex
+    paged = base / workspace
+    paged.mkdir()
+    try:
+        command = [str(server), "--workspace", workspace]
+        many = dict(doc, CalendarMode=False, Runs=[], Week={}, Days={},
+                    Library=[dict(doc["Library"][0], Id=f"task-{n}") for n in range(53)],
+                    Daily=[dict(Id=f"slot-{n}", Queues=[dict(ChannelId="", Entries=[dict(TaskId=f"task-{n % 53}")])])
+                           for n in range(103)])
+        (paged / calendar).write_text(json.dumps(many), encoding="utf8")
+        boot(False)
+        page = call("snapshot")
+        assert page["More"] and len(page["Snapshot"]["Tasks"]) == 50 and len(page["Snapshot"]["Today"]) == 50
+        last = call("snapshot", Offset=100)
+        assert not last["More"] and not last["Snapshot"]["Tasks"] and len(last["Snapshot"]["Today"]) == 3
+        full = json.loads(subprocess.check_output([str(client), workspace, "calendar-snapshot"], timeout=20))
+        assert [t["Id"] for t in full["Tasks"]] == [t["Id"] for t in many["Library"]]
+        assert [s["Id"] for s in full["Today"]] == [s["Id"] for s in many["Daily"]]
+        assert full["Revision"] == page["Snapshot"]["Revision"] and not call("history")["History"]
+        print("PASS full calendar snapshot: 53 tasks, 103 slots, three ordered pages", flush=True)
+        close()
+    finally:
+        if process and process.poll() is None:
+            process.kill()
+            process.wait(10)
+        if paged.resolve() == base.resolve() / workspace and paged.parent == base:
+            shutil.rmtree(paged)
+        workspace = root.name
 finally:
     if process and process.poll() is None:
         process.kill()

@@ -48,6 +48,7 @@ internal sealed partial class WorkspaceWindow : Window
     private bool _dirty => _taskRevision.HasValue || _slotRevision.HasValue;
     private Guid? _unconfirmed;
     private long? _taskRevision, _slotRevision;
+    private string? _draftTask;
 
     internal WorkspaceWindow(Guid id)
     {
@@ -121,8 +122,8 @@ internal sealed partial class WorkspaceWindow : Window
         _online.Children.Add(Text(20, "工作区通知"));
         _online.Children.Add(_notices);
         _online.Children.Add(Row(ButtonFor("标记最早的未读通知", ReadNoticeAsync), ButtonFor("结束维护", () => SendAsync(new("resume"))), ButtonFor("退出全部", ShutdownAsync)));
-        _name.TextChanged += (_, _) => MarkDirty();
-        _time.TextChanged += (_, _) => { if (!_rendering && _view != null) _slotRevision ??= _view.Revision; };
+        _name.TextChanging += (_, _) => MarkDirty();
+        _time.TextChanging += (_, _) => { if (!_rendering && _view != null) _slotRevision ??= _view.Revision; };
         _scripts.SelectionChanged += (_, _) => MarkDirty();
         _automatic.Toggled += async (_, _) =>
         {
@@ -149,7 +150,22 @@ internal sealed partial class WorkspaceWindow : Window
     private void MarkDirty()
     {
         if (_rendering || _view == null) return;
-        _taskRevision ??= _view.Revision;
+        if (_taskRevision.HasValue) return;
+        _draftTask = SelectedTask?.Id;
+        _taskRevision = _view.Revision;
+        _tasks.IsEnabled = false;
+    }
+    private void LoadTaskFields()
+    {
+        if (_taskRevision.HasValue) return;
+        bool prior = _rendering;
+        _rendering = true;
+        try
+        {
+            _name.Text = SelectedTask?.Name ?? "";
+            _scripts.SelectedItem = SelectedTask?.Executable;
+        }
+        finally { _rendering = prior; }
     }
     private static TextBlock Text(double size, string value = "") => new()
     {
@@ -219,8 +235,7 @@ internal sealed partial class WorkspaceWindow : Window
     }
     private async Task RefreshAsync()
     {
-        var response = await ReadAsync(new("snapshot"));
-        var view = response.Snapshot ?? throw new InvalidDataException("缺少快照。");
+        var view = await _client.ReadSnapshotAsync(_closed.Token);
         if (_view != null && _view.Position.Epoch != view.Position.Epoch) CloseWorkspacePages();
         var scripts = new List<string>();
         Reply scriptPage;
@@ -265,11 +280,12 @@ internal sealed partial class WorkspaceWindow : Window
                 string.Concat((view.Agents ?? []).Select(a => $"  ·  {a.Channel} 代理{(a.Online ? "在线" : "离线")}")) +
                 (view.TrayInstalled == false ? "  ·  托盘不可用，请保留工作区标识以便重连。" : "") +
                 (view.CanRunLocal ? "  ·  已授权本机执行" : "") + (view.Maintenance ? "  ·  维护中" : "") + (view.Warning == null ? "" : "  ·  " + view.Warning) +
-                (response.More ? "  ·  仅显示前 50 项" : "");
+                $"  ·  {view.Tasks.Length} 个任务，今日 {view.Today.Length} 个时段";
             _scripts.ItemsSource = scripts;
             _scripts.SelectedItem = selectedScript;
             _tasks.ItemsSource = view.Tasks.Select(t => t.Name).ToArray();
             _tasks.SelectedIndex = first && view.Tasks.Length > 0 ? 0 : Array.FindIndex(view.Tasks, t => t.Id == selectedTask);
+            LoadTaskFields();
             RenderChildren();
             RenderActivity(totals, activities);
             RenderPackage(view.Package);
@@ -373,11 +389,13 @@ internal sealed partial class WorkspaceWindow : Window
     private async Task SaveTaskAsync(bool edit)
     {
         string? id = edit ? SelectedTask?.Id ?? throw new InvalidOperationException("请先选择任务。") : null;
+        if (edit && _taskRevision.HasValue && id != _draftTask) throw new InvalidOperationException("原任务已改变，请先放弃草稿再重新选择。");
         var revision = _taskRevision ?? View.Revision;
         var reply = await SendAsync(new("save-task", Guid.NewGuid(), revision, id, _name.Text, _scripts.SelectedItem as string));
         if (_slotRevision == revision) _slotRevision = reply.Revision;
         ClearDrafts(task: true, slot: false);
         if (!_slotRevision.HasValue) _tasks.SelectedIndex = Array.FindIndex(View.Tasks, t => t.Id == reply.ObjectId);
+        LoadTaskFields();
     }
     private async Task AddSlotAsync()
     {
@@ -482,7 +500,7 @@ internal sealed partial class WorkspaceWindow : Window
         _rendering = true;
         try
         {
-            if (task) { _name.Text = ""; _scripts.SelectedIndex = -1; _taskRevision = null; }
+            if (task) { _draftTask = null; _taskRevision = null; _tasks.IsEnabled = true; LoadTaskFields(); }
             if (slot) { _time.Text = ""; _slotRevision = null; }
         }
         finally { _rendering = false; }

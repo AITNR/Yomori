@@ -39,23 +39,51 @@ public sealed class HostClient(Guid workspace, string serverDirectory)
         return reply;
     }
 
+    // Both lists use the same offset but can have different lengths. A running task can
+    // advance the event cursor without changing the calendar. Preserve the first cursor
+    // so watch/changes still sees those events after the remaining pages arrive.
+    public async Task<Snapshot> ReadSnapshotAsync(CancellationToken ct = default)
+    {
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            var reply = await SendAsync(new("snapshot"), ct: ct);
+            var basis = reply.Snapshot ?? throw new InvalidDataException(reply.Error?.Message ?? "缺少快照。");
+            if (!reply.More) return basis;
+            var tasks = new List<TaskInfo>(basis.Tasks);
+            var slots = new List<SlotInfo>(basis.Today);
+            for (int offset = Protocol.PageSize; ; offset = checked(offset + Protocol.PageSize))
+            {
+                reply = await SendAsync(new("snapshot", Offset: offset), basis.Position.Epoch, ct);
+                var page = reply.Snapshot ?? throw new InvalidDataException(reply.Error?.Message ?? "缺少快照分页。");
+                if (page.Revision != basis.Revision || page.TodayKey != basis.TodayKey) break;
+                if (page.Tasks.Length == 0 && page.Today.Length == 0) throw new InvalidDataException("快照分页没有数据。");
+                tasks.AddRange(page.Tasks);
+                slots.AddRange(page.Today);
+                if (!reply.More) return basis with { Tasks = tasks.ToArray(), Today = slots.ToArray() };
+            }
+        }
+        throw new InvalidDataException("读取时日历多次改变，请重新接入。");
+    }
+
     public async IAsyncEnumerable<Snapshot> WatchAsync([EnumeratorCancellation] CancellationToken ct = default)
     {
         Cursor? after = null;
         while (!ct.IsCancellationRequested)
         {
-            var reply = await SendAsync(after == null ? new("snapshot") : new("changes", After: after), ct: ct);
+            if (after == null)
+            {
+                var view = await ReadSnapshotAsync(ct);
+                after = view.Position;
+                yield return view;
+                continue;
+            }
+            var reply = await SendAsync(new("changes", After: after), ct: ct);
             if (reply.Error?.Code == "resync" || reply.Changes is { Length: > 0 })
             {
                 after = null; // Refresh one consistent projection for the whole batch of changes.
                 continue;
             }
             if (reply.Error != null) throw new InvalidDataException(reply.Error.Message);
-            if (reply.Snapshot != null)
-            {
-                after = reply.Snapshot.Position;
-                yield return reply.Snapshot;
-            }
             await Task.Delay(750, ct);
         }
     }

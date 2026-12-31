@@ -7,7 +7,7 @@ Console.OutputEncoding = new System.Text.UTF8Encoding(false);
 Console.InputEncoding = new System.Text.UTF8Encoding(false);
 if (args.Length is not (2 or 3) || !Guid.TryParse(args[0], out var workspace) || workspace == Guid.Empty)
 {
-    Console.Error.WriteLine("Yomori.Control <GUID> <snapshot|history|notices|scripts|watch|request> [epoch]");
+    Console.Error.WriteLine("Yomori.Control <GUID> <snapshot|calendar-snapshot|history|notices|scripts|watch|request> [epoch]");
     return 2;
 }
 var client = new HostClient(workspace, Path.Combine(AppContext.BaseDirectory, "..", "server"));
@@ -17,6 +17,11 @@ try
     if (args[1] == "watch")
     {
         await foreach (var snapshot in client.WatchAsync()) Console.WriteLine(JsonSerializer.Serialize(snapshot));
+        return 0;
+    }
+    if (args is [_, "calendar-snapshot"])
+    {
+        Console.WriteLine(JsonSerializer.Serialize(await client.ReadSnapshotAsync()));
         return 0;
     }
     Command command;

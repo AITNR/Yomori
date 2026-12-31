@@ -28,7 +28,7 @@ internal sealed partial class WorkspaceWindow
         panel.Children.Add(Row(_children, ButtonFor("添加", () => ChildDialogAsync(false)), ButtonFor("编辑", () => ChildDialogAsync(true))));
         panel.Children.Add(Row(ButtonFor("子任务上移", () => ChangeChildAsync(-1)), ButtonFor("子任务下移", () => ChangeChildAsync(1)),
             ButtonFor("移除子任务", () => ChangeChildAsync(null))));
-        _tasks.SelectionChanged += (_, _) => { if (!_rendering) RenderChildren(); };
+        _tasks.SelectionChanged += (_, _) => { if (!_rendering) { LoadTaskFields(); RenderChildren(); } };
     }
     private void RenderChildren()
     {

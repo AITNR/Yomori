@@ -15,6 +15,21 @@ from host_split_inventory import inventory
 
 
 class HostSplitChecks(unittest.TestCase):
+    def test_workspace_joins_only_matching_calendar_pages_and_pins_the_edit_target(self):
+        src = WINUI / "src"
+        client = (src / "Yomori.Client/HostClient.cs").read_text("utf8")
+        collector = client.split("Task<Snapshot> ReadSnapshotAsync", 1)[1].split("public async IAsyncEnumerable", 1)[0]
+        self.assertIn("basis.Position.Epoch, ct", collector)
+        self.assertIn("page.Revision != basis.Revision || page.TodayKey != basis.TodayKey", collector)
+        self.assertLess(collector.index("page.Revision != basis.Revision"), collector.index("tasks.AddRange(page.Tasks)"))
+        self.assertIn("return basis with { Tasks = tasks.ToArray(), Today = slots.ToArray() }", collector)
+        ui = (src / "Yomori.App/Views/WorkspaceWindow.cs").read_text("utf8")
+        self.assertIn("await _client.ReadSnapshotAsync(_closed.Token)", ui)
+        self.assertIn("_draftTask = SelectedTask?.Id;", ui)
+        self.assertLess(ui.index("id != _draftTask"), ui.index('new("save-task"'))
+        self.assertIn("_tasks.IsEnabled = false;", ui)
+        self.assertIn("_tasks.IsEnabled = true; LoadTaskFields();", ui)
+
     def test_incomplete_setup_blocks_dispatch_and_review_cannot_rewrite_the_marker(self):
         src = WINUI / "src"
         host = (src / "Yomori.Host/HostState.cs").read_text("utf8")
