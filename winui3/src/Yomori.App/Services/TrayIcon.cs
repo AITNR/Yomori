@@ -26,7 +26,7 @@ namespace Yomori.Services;
 /// </summary>
 public sealed class TrayIcon : IDisposable
 {
-    private const uint TrayIconId = 1;
+    private uint _trayIconId = 1;
 
     private const int CommandShow = 1;
     private const int CommandStartStop = 2;
@@ -80,6 +80,17 @@ public sealed class TrayIcon : IDisposable
 
     internal bool WorkspaceMenu { get; init; }
     internal event Action<bool>? BalloonClosed;
+    // Balloon callbacks only identify the tray icon. Retire it before reusing this
+    // window for another batch after a lost callback. A late click keeps the old ID.
+    internal bool RetireWorkspaceBalloon()
+    {
+        if (!WorkspaceMenu || !_installed || _disposed) return false;
+        var data = NewData();
+        if (!TrayNative.Shell_NotifyIconW(TrayNative.NIM_DELETE, ref data)) return false;
+        _installed = false;
+        _trayIconId++;
+        return TryInstall();
+    }
     internal bool NotifyWorkspace(string title, string message)
     {
         if (!WorkspaceMenu || !_installed || title.Length >= 64 || message.Length >= 256) return false;
@@ -359,7 +370,7 @@ public sealed class TrayIcon : IDisposable
     {
         cbSize = Marshal.SizeOf<TrayNative.NOTIFYICONDATAW>(),
         hWnd = _hwnd,
-        uID = TrayIconId,
+        uID = _trayIconId,
         uCallbackMessage = TrayNative.TrayCallbackMessage,
         hIcon = _hIcon,
         szTip = _tip,
@@ -392,7 +403,9 @@ public sealed class TrayIcon : IDisposable
             if (_taskbarCreatedMessage != 0 && msg == _taskbarCreatedMessage)
             {
                 // explorer 重启：旧图标已随通知区域消失，重新挂一次
+                if (WorkspaceMenu) _trayIconId++;
                 _installed = AddIcon("tray.readd-icon");
+                if (WorkspaceMenu) BalloonClosed?.Invoke(false);
                 if (!_installed) RegistrationLost?.Invoke(this, EventArgs.Empty);
 
                 return IntPtr.Zero;
@@ -405,6 +418,7 @@ public sealed class TrayIcon : IDisposable
                     return IntPtr.Zero;
                 case TrayNative.TrayCallbackMessage:
                 {
+                    if (WorkspaceMenu && unchecked((uint)wParam.ToInt64()) != _trayIconId) return IntPtr.Zero;
                     // 未启用 NOTIFYICON_VERSION_4，lParam 低 16 位就是鼠标消息
                     var mouseMessage = (uint)(lParam.ToInt64() & 0xFFFF);
 

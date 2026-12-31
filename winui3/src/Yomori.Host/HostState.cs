@@ -36,7 +36,12 @@ internal sealed partial class HostState : IDisposable
     private DateOnly Today => DateOnly.FromDateTime(_clock.GetLocalNow().DateTime);
     private readonly RunOwner _owner;
     private readonly Inbox _inbox;
-    internal void AttachNotifications(WorkspaceTray tray) => _inbox.Deliver = tray.Post;
+    private WorkspaceTray? _tray;
+    internal void AttachNotifications(WorkspaceTray tray)
+    {
+        _tray = tray;
+        _inbox.Deliver = tray.Post;
+    }
     private void DrainTasks()
     {
         foreach (var (batch, row) in _activity.TakeTaskResults())
@@ -540,6 +545,11 @@ internal sealed partial class HostState : IDisposable
         {
             TickPackages();
             _findings.Sweep(_maintenance || _blocked);
+            if (_tray?.Available is bool available && TrayInstalled != available)
+            {
+                TrayInstalled = available;
+                Changed("tray", null);
+            }
             TickSurfaces();
             if (_window is { } window && !_desktop.IsAlive(window)) RetireDesktop(window);
             var observed = _activity.Sequence;

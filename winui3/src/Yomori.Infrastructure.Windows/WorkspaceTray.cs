@@ -12,11 +12,13 @@ public sealed class WorkspaceTray : IDisposable
     private readonly ManualResetEvent _stop = new(false);
     private readonly TaskCompletionSource<bool> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public Task<bool> Ready => _ready.Task;
+    private volatile bool _available;
+    public bool Available => _available;
     private readonly AutoResetEvent _pending = new(false);
     private readonly System.Collections.Concurrent.ConcurrentQueue<(string Batch, string Title)> _notices = new();
     public void Post(string batch, string title)
     {
-        if (!_thread.IsAlive || _notices.Count >= NotificationCenter.MaxItems)
+        if (!Available || _notices.Count >= NotificationCenter.MaxItems)
         {
             FailureLog.Write("workspace.tray-notify-unavailable", correlation: batch, localOnly: true);
             return;
@@ -60,6 +62,7 @@ public sealed class WorkspaceTray : IDisposable
                 }
             }
             string? displayed = null;
+            long deadline = 0;
             tray.ShowRequested += (_, _) => Open(null);
             tray.BalloonClosed += clicked =>
             {
@@ -72,30 +75,58 @@ public sealed class WorkspaceTray : IDisposable
             {
                 if (!exitWhenIdle()) MessageBoxW(0, "后台仍忙，请打开工作区，等待或停止当前批次后重试。", title, 0x30);
             };
-            tray.RegistrationLost += (_, _) => FailureLog.Write("workspace.tray-lost", localOnly: true);
-            var installed = tray.TryInstall();
+            tray.RegistrationLost += (_, _) =>
+            {
+                _available = false;
+                deadline = Environment.TickCount64 + 15000;
+                FailureLog.Write("workspace.tray-lost", localOnly: true);
+            };
+            var installed = _available = tray.TryInstall();
             _ready.TrySetResult(installed);
-            if (!installed) return;
+            if (!installed) deadline = Environment.TickCount64 + 15000;
             var handles = new[] { _stop.SafeWaitHandle.DangerousGetHandle(), _pending.SafeWaitHandle.DangerousGetHandle() };
             while (true)
             {
-                var wait = MsgWaitForMultipleObjectsEx(2, handles, uint.MaxValue, 0x04ff, 4);
+                // On a lost close event, retire the old shell identity before reusing
+                // the batch slot. Never route a late click to the next notification.
+                bool needsTimer = displayed != null || !tray.IsInstalled;
+                if (needsTimer && Environment.TickCount64 >= deadline)
+                {
+                    if (displayed != null && tray.IsInstalled)
+                        FailureLog.Write("workspace.tray-timeout", correlation: displayed, localOnly: true);
+                    _available = tray.IsInstalled ? tray.RetireWorkspaceBalloon() : tray.TryInstall();
+                    if (_available)
+                    {
+                        displayed = null;
+                        needsTimer = false;
+                        _pending.Set();
+                    }
+                    else deadline = Environment.TickCount64 + 15000;
+                }
+                var timeout = needsTimer ? (uint)Math.Clamp(deadline - Environment.TickCount64, 0L, 60000L) : uint.MaxValue;
+                var wait = MsgWaitForMultipleObjectsEx(2, handles, timeout, 0x04ff, 4);
                 if (wait == 0) return;
+                if (wait == 258) continue; // WAIT_TIMEOUT
                 if (wait == 1)
                 {
-                    while (displayed == null && _notices.TryDequeue(out var notice))
+                    while (_available && displayed == null && _notices.TryDequeue(out var notice))
                     {
-                        if (tray.NotifyWorkspace("Yomori · " + notice.Title, "点击查看此工作区的运行记录。")) displayed = notice.Batch;
+                        if (tray.NotifyWorkspace("Yomori · " + notice.Title, "点击查看此工作区的运行记录。"))
+                        {
+                            displayed = notice.Batch;
+                            deadline = Environment.TickCount64 + 60000;
+                        }
                         else FailureLog.Write("workspace.tray-notify", correlation: notice.Batch, localOnly: true);
                     }
                     continue;
                 }
                 if (wait != 2) throw new InvalidOperationException("等待托盘消息失败。");
                 while (PeekMessageW(out var msg, 0, 0, 0, 1)) DispatchMessageW(ref msg);
+                if (displayed == null) _available = tray.IsInstalled;
             }
         }
         catch (Exception e) { FailureLog.Write("workspace.tray", e, localOnly: true); }
-        finally { _ready.TrySetResult(false); }
+        finally { _available = false; _ready.TrySetResult(false); }
     }
     public void Dispose()
     {

@@ -38,7 +38,30 @@ internal sealed class TrayProbe(StaPump pump)
             CheckCallback();
         }
         if (_tray.IsInstalled || IsWindow(_window)) throw new InvalidOperationException("Tray window leaked");
+        if (_registered) CheckWorkspaceRetirement();
         Console.WriteLine($"tray hidden-window released callbacks={_shows} registrationLost={_lost} ExplorerRestart=untested");
+    }
+
+    private void CheckWorkspaceRetirement()
+    {
+        // Only the private test HWND receives simulated callbacks. Never show a balloon.
+        using var workspace = new TrayIcon("") { WorkspaceMenu = true, Tip = "Yomori isolated retirement test" };
+        if (!workspace.TryInstall()) throw new InvalidOperationException(workspace.LastError);
+        var handle = FindWindowW("YomoriTrayWindow-" + workspace.DiagnosticId, "YomoriTray");
+        if (handle == 0 || GetWindowThreadProcessId(handle, out uint pid) != GetCurrentThreadId() ||
+            pid != Environment.ProcessId || IsWindowVisible(handle)) throw new InvalidOperationException("Unexpected tray owner");
+        int clicks = 0;
+        workspace.BalloonClosed += clicked => { if (clicked) clicks++; };
+        if (!workspace.RetireWorkspaceBalloon() || !workspace.IsInstalled)
+            throw new InvalidOperationException("Workspace icon did not re-register");
+        foreach (int id in new[] { 1, 2 })
+        {
+            if (!TrayNative.PostMessageW(handle, TrayNative.TrayCallbackMessage, (nint)id, (nint)0x405))
+                throw new InvalidOperationException("Cannot post workspace callback");
+            pump.Drain();
+            if (clicks != id - 1) throw new InvalidOperationException("Wrong workspace notification identity");
+        }
+        Console.WriteLine("PASS tray missing close recovery, stale click rejected, current click accepted");
     }
 
     internal void CheckCallback(bool recreate = false)
