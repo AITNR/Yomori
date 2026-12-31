@@ -31,9 +31,46 @@ command = [str(server), "--workspace", workspace]
 process = None
 
 
-def boot(allow=True):
+import http.client
+import socket
+
+with socket.socket() as reserve:
+    reserve.bind(("127.0.0.1", 0))
+    mcp_port = reserve.getsockname()[1]
+mcp_token = uuid.uuid4().hex + uuid.uuid4().hex
+
+
+def rpc(method, params=None, status=200, path="/mcp/", **headers):
+    conn = http.client.HTTPConnection("127.0.0.1", mcp_port, timeout=15)
+    try:
+        conn.request("POST", path, json.dumps(dict(jsonrpc="2.0", id=17, method=method, params=params or {})),
+                     {"Content-Type": "application/json", "Authorization": "Bearer " + mcp_token, **headers})
+        reply = conn.getresponse()
+        assert reply.status == status, (reply.status, method)
+        if status == 200:
+            result = json.loads(reply.read())
+            assert result["id"] == 17 and mcp_token not in str(result)
+            return result
+    finally:
+        conn.close()
+
+
+def invoke(tool, fail=False, **args):
+    result = rpc("tools/call", dict(name=tool, arguments=args))["result"]
+    assert result["isError"] is fail, result
+    return json.loads(result["content"][0]["text"])
+
+
+def boot(allow=True, mcp=None):
     global process
-    process = subprocess.Popen(command + (["--allow-local"] if allow else []), stdout=subprocess.PIPE, encoding="utf-8")
+    flags = ["--allow-local"] if allow else []
+    env = os.environ.copy()
+    if mcp:
+        flags.append("--allow-mcp")
+        if mcp == "write":
+            flags.append("--allow-mcp-write")
+        env.update(YOMORI_WORKSPACE_MCP_PORT=str(mcp_port), YOMORI_WORKSPACE_MCP_TOKEN=mcp_token)
+    process = subprocess.Popen(command + flags, stdout=subprocess.PIPE, encoding="utf-8", env=env)
     line = process.stdout.readline().strip()
     print(line, flush=True)
     assert line.startswith("ready pid="), (line, process.poll())
@@ -76,7 +113,19 @@ def close():
 
 
 try:
-    boot(False)
+    assert subprocess.run(command + ["--allow-mcp-write"], timeout=12).returncode == 5
+    boot(False, "read")
+    rpc("ping", Authorization="Bearer missing", status=401)
+    rpc("ping", Origin="https://example.invalid", status=403)
+    rpc("ping", path="/mcp/?token=wrong", status=403)
+    assert rpc("initialize", dict(protocolVersion="2025-03-26"))["result"]["protocolVersion"] == "2025-03-26"
+    tools = {t["name"]: t for t in rpc("tools/list")["result"]["tools"]}
+    assert set(tools) == {"yomori_status", "yomori_tasks", "yomori_scripts"}
+    assert tools["yomori_tasks"]["inputSchema"]["properties"]["action"]["enum"] == ["list", "preview"]
+    assert rpc("tools/call", dict(name="yomori_tasks", arguments=dict(action="stop", all_channels=True,
+               batch_id=uuid.uuid4().hex)))["error"]["code"] == -32602
+    assert rpc("tools/call", dict(name="shutdown"))["error"]["code"] == -32602
+    assert invoke("yomori_scripts", action="catalog", limit=1)["next_cursor"] == "1"
     initial = call("snapshot")["Snapshot"]
     epoch = initial["Position"]["Epoch"]
     assert initial["Revision"] == 0 and initial["Active"] is None
@@ -133,14 +182,26 @@ try:
     assert call("activity", Target=notices[0]["Batch"])["Run"]["State"] == "completed"
     write("read-notice", Target=notices[0]["Id"])
     close()
-    boot()
+    boot(mcp="write")
     assert call("snapshot")["Snapshot"]["Unread"] == 0
     assert write("start", 3, op=op, Target=slot)["Run"] == done and count() == 1
     finish.unlink()
-    second = write("start", 3, Target=slot)["Run"]
+    inputs = dict(day=datetime.now().date().isoformat(), rule="date", channel_id="", slot_id=slot)
+    preview = invoke("yomori_tasks", action="preview", **inputs)
+    assert preview["revision"] == 3 and preview["resolved_rule"] == "daily"
+    assert preview["queues"]["items"][0]["steps"][0]["task_id"] == task
+    inputs.update(action="start", request_id=uuid.uuid4().hex, expected_revision=3)
+    assert invoke("yomori_tasks", fail=True, **dict(inputs, expected_revision=2))["error"] == "revision"
+    assert rpc("tools/call", dict(name="yomori_tasks", arguments=dict(inputs, all_channels=True)))["error"]["code"] == -32602
+    second = invoke("yomori_tasks", **inputs)["run"]
+    assert invoke("yomori_tasks", **inputs)["run"] == second
+    assert invoke("yomori_status", batch_id=second["batch_id"])["runs"]["items"] == [second]
+    assert call("snapshot")["Snapshot"]["Active"]["Batch"] == second["batch_id"]
     until(count, lambda n: n == 2)
     call("stop", Target=running["Batch"], error="stale")
-    call("stop", Target=second["Batch"])
+    assert invoke("yomori_tasks", fail=True, action="stop", batch_id=second["batch_id"], channel_id="foreign")["error"] == "stale"
+    assert invoke("yomori_tasks", action="stop", batch_id=second["batch_id"], channel_id="")["stop_requested"]
+    print("PASS MCP loopback, scoped permissions, preview, duplicate start, shared history and exact stop", flush=True)
     until(lambda: call("history")["History"][0], lambda r: r["State"] == "stopped")
     print("PASS real process, disconnect, persisted deduplication, history, notices and batch-scoped stop", flush=True)
     finish.touch()

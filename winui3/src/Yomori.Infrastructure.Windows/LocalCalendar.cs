@@ -80,15 +80,25 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
         if (document.Revision != revision || !_store.Save(document, revision)) throw new InvalidOperationException("日历已改变，请刷新。");
         _scheduler.AdvanceCalendarGeneration(reload: true);
     }
-    public IReadOnlyList<Work> Claim(string batch, string slot, long revision, bool automatic, DateTimeOffset now)
+    public IReadOnlyList<Work> Claim(string batch, string slot, long revision, bool automatic, DateTimeOffset now,
+        string? channel, string? day, string? rule)
     {
         var doc = Read();
         config.CheckCurrent();
         var today = DateOnly.FromDateTime(now.LocalDateTime);
+        if (day != null && day != today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture))
+            throw new InvalidOperationException("日期已变化，请重新预览。");
+        var scope = rule switch
+        {
+            null or "date" => CalendarExecutionScope.Date,
+            "weekly" when !automatic => CalendarExecutionScope.Weekly,
+            "daily" when !automatic => CalendarExecutionScope.Daily,
+            _ => throw new InvalidOperationException("不支持此执行规则。")
+        };
         var error = CalendarCoordinator.ValidateCalendarStart(doc, today, slot, revision, automatic, now,
-            CalendarExecutionScope.Date, out var selected);
+            scope, out var selected);
         if (error != null || selected == null) throw new InvalidOperationException(error ?? "时段无效。");
-        var queues = selected.Queues.Where(q => q.Enabled).ToList();
+        var queues = selected.Queues.Where(q => q.Enabled && (channel == null || q.ChannelId == channel)).ToList();
         if (queues.Count == 0 || queues.Any(q => q.Finish != "keep") ||
             queues.Select(q => q.ChannelId).Distinct(StringComparer.OrdinalIgnoreCase).Count() != queues.Count)
             throw new InvalidOperationException("请启用至少一条队列，核对重复通道和保留连接设置。");

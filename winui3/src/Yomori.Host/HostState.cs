@@ -417,7 +417,7 @@ internal sealed partial class HostState : IDisposable
                             Generation: plans.Count == 1 ? work.Generation : null, Channels: channels),
                             State = "running", ObjectId = batch, Revision = revision };
                         Save(entry);
-                    }, (b, result) => _ = FinishAsync(b, result));
+                    }, (b, result) => _ = FinishAsync(b, result), c.Channel, c.Scope, c.Name);
                     _active = c.Operation;
                     Changed("started", batch);
                     return Describe(id, entry);

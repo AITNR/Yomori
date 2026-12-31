@@ -368,7 +368,8 @@ static async Task TestGuiReplayErrorCapture()
     const string parserId = "3e0a0c043f96";
     const string permissionId = "719e25f6c588";
     const string marker = "synthetic-private-replay-text";
-    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+    // Both Windows PowerShell cold starts compete with the native build in Actions.
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
     try
     {
         var parser = ObserveAsync(parserId, "if (1 + ) { } # " + marker);

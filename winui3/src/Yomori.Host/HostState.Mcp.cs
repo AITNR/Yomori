@@ -1,0 +1,164 @@
+using System.Globalization;
+using System.Text.Json;
+using Yomori.Backend.Windows;
+using Yomori.Contracts;
+using Yomori.Models;
+
+namespace Yomori.Host;
+
+internal sealed partial class HostState
+{
+    internal static object[] McpTools(bool write)
+    {
+        object Tool(string name, string description, object properties, bool readOnly, params string[] required) => new
+        {
+            name, description, inputSchema = new { type = "object", properties, required, additionalProperties = false },
+            annotations = new { readOnlyHint = readOnly, destructiveHint = !readOnly, openWorldHint = false }
+        };
+        var id = new { type = "string", maxLength = 64 };
+        var batch = new { type = "string", pattern = "^[0-9a-f]{32}$" };
+        var limit = new { type = "integer", minimum = 1, maximum = 50 };
+        var cursor = new { type = "string", pattern = "^[0-9]{1,9}$" };
+        var actions = new List<string> { "list", "preview" };
+        if (write) actions.AddRange(["enable", "disable", "start", "stop"]);
+        var fields = new Dictionary<string, object>
+        {
+            ["action"] = new { @enum = actions }, ["day"] = new { type = "string", format = "date" },
+            ["rule"] = new { @enum = new[] { "date", "weekly", "daily" } },
+            ["slot_id"] = new { type = "string", maxLength = 128 }, ["channel_id"] = id,
+            ["limit"] = limit, ["cursor"] = cursor
+        };
+        if (write)
+        {
+            fields["batch_id"] = fields["request_id"] = batch;
+            fields["expected_revision"] = new { type = "integer", minimum = 0 };
+            fields["all_channels"] = new { type = "boolean" };
+        }
+        return [Tool("yomori_status", "按批次与通道查询工作区运行记录，空通道 ID 对应本机。",
+            new { channel = id, batch_id = batch, limit, cursor }, true),
+            Tool("yomori_tasks", "按 day 与 rule 查看安排，preview 指定 slot_id。" + (write ?
+            "启停队列需明确规则、通道、时段、修订号和请求 ID。启动还需指定今天及 channel_id 或 all_channels。stop 指定 batch_id 和通道范围，只确认停止受理。" : ""),
+            fields, !write, "action"),
+            Tool("yomori_scripts", "分页读取工作区脚本目录或当前传输状态。",
+                new { action = new { @enum = new[] { "catalog", "inspect" } }, projectId = id, limit, cursor }, true, "action")];
+    }
+
+    internal async Task<(object Result, bool Failed)> McpAsync(string tool, JsonElement args, bool write, CancellationToken ct)
+    {
+        void Only(params string[] allowed)
+        {
+            if (args.EnumerateObject().Any(p => !allowed.Contains(p.Name))) throw new ArgumentException();
+        }
+        string? Field(string name, int max = 64)
+        {
+            if (!args.TryGetProperty(name, out var value)) return null;
+            if (value.ValueKind != JsonValueKind.String || value.GetString() is not string s || s.Length > max || s.Any(char.IsControl))
+                throw new ArgumentException();
+            return s;
+        }
+        long Number(string name, long fallback) => !args.TryGetProperty(name, out var value) ? fallback :
+            value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out long result) && result >= 0 ? result : throw new ArgumentException();
+        Guid Id(string name) => Guid.TryParseExact(Field(name), "N", out var id) && id != Guid.Empty && id.ToString("N") == Field(name)
+            ? id : throw new ArgumentException();
+        bool Has(string name) => args.TryGetProperty(name, out _);
+        var cursor = Field("cursor", 9) ?? "0";
+        if (!int.TryParse(cursor, NumberStyles.None, CultureInfo.InvariantCulture, out int offset) || Number("limit", 50) is < 1 or > 50)
+            throw new ArgumentException();
+        int limit = (int)Number("limit", 50);
+        object Page<T>(IEnumerable<T> source)
+        {
+            var page = source.Skip(offset).Take(limit + 1).ToArray();
+            return new { items = page.Take(limit).ToArray(), next_cursor = page.Length > limit ? (offset + limit).ToString(CultureInfo.InvariantCulture) : null };
+        }
+        static object? Run(RunInfo? run, string? channel) => run == null ? null : new
+        {
+            batch_id = run.Batch, slot_id = run.Slot, state = run.State, started = run.Started, finished = run.Finished,
+            channels = run.Channels?.Where(c => channel == null || c.Channel == channel).Select(c => new
+                { channel_id = c.Channel, state = c.State, exit_code = c.ExitCode, finished = c.Finished }).ToArray()
+        };
+        static (object, bool) Fail(string error) => (new { error }, true);
+        await _gate.WaitAsync(ct);
+        try
+        {
+            if (ShuttingDown) return Fail("closing");
+            if (tool == "yomori_status")
+            {
+                Only("channel", "batch_id", "limit", "cursor");
+                var selected = Field("channel");
+                string? batch = Has("batch_id") ? Id("batch_id").ToString("N") : null;
+                var runs = Runs.Where(r => (batch == null || r.Batch == batch) &&
+                    (selected == null || r.Channels?.Any(c => c.Channel == selected) == true));
+                return (new { epoch = Epoch, sequence = _sequence, maintenance = _maintenance, blocked = _blocked,
+                    runs = Page(runs.Select(r => Run(r, selected))) }, false);
+            }
+            var action = Field("action");
+            if (tool == "yomori_scripts")
+            {
+                if (action == "inspect")
+                {
+                    Only("action");
+                    var transfer = _packages.View;
+                    return (new { projectId = transfer?.Project, phase = transfer?.Phase, percent = transfer?.Percent }, false);
+                }
+                Only("action", "projectId", "limit", "cursor");
+                if (action != "catalog") throw new ArgumentException();
+                var project = Field("projectId");
+                return (Page(WorkspacePackages.Catalog(null).Where(p => project == null || p.Id == project)
+                    .Select(p => new { projectId = p.Id, name = p.Name, game = p.Game, download = p.Download, mirror = p.Mirror })), false);
+            }
+            if (tool != "yomori_tasks") throw new ArgumentException();
+            var channel = Field("channel_id");
+            var slot = Field("slot_id", 128);
+            if (action is "start" or "stop")
+            {
+                if (args.TryGetProperty("all_channels", out var all) && all.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                    throw new ArgumentException();
+                if ((channel == null) != (all.ValueKind == JsonValueKind.True)) throw new ArgumentException();
+            }
+            if (action == "stop" && write)
+            {
+                Only("action", "batch_id", "all_channels", "channel_id");
+                var batch = Id("batch_id").ToString("N");
+                if (!_owner.Stop(batch, channel)) return Fail("stale");
+                Changed("stop-requested", batch);
+                return (new { batch_id = batch, stop_requested = true }, false);
+            }
+            if (!DateOnly.TryParseExact(Field("day"), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day))
+                throw new ArgumentException();
+            var rule = Field("rule");
+            var scope = rule switch
+            {
+                "date" => CalendarExecutionScope.Date, "daily" => CalendarExecutionScope.Daily,
+                "weekly" => CalendarExecutionScope.Weekly, _ => throw new ArgumentException()
+            };
+            if (action is "list" or "preview")
+            {
+                Only("action", "day", "rule", "slot_id", "channel_id", "limit", "cursor");
+                if (action == "preview" && string.IsNullOrWhiteSpace(slot)) throw new ArgumentException();
+                var doc = _calendar.Read();
+                var slots = doc.ResolveForExecution(day, scope).Where(s => slot == null || s.Id == slot)
+                    .SelectMany(s => s.Queues.Where(q => channel == null || q.ChannelId == channel).Select(q => new
+                    {
+                        slot_id = s.Id, time = s.Time, channel_id = q.ChannelId, enabled = q.Enabled,
+                        steps = q.Entries.Select(e => new { task_id = e.TaskId, enabled = e.Enabled, wait_seconds = e.WaitSeconds }).ToArray()
+                    }));
+                var resolved = rule == "date" && doc.Days.ContainsKey(Field("day")!) ? "date" :
+                    rule != "daily" && doc.Week.ContainsKey(((int)day.DayOfWeek + 6) % 7) ? "weekly" : "daily";
+                return (new { revision = doc.Revision, resolved_rule = resolved, automatic = doc.CalendarMode, queues = Page(slots) }, false);
+            }
+            if (!write || action is not ("start" or "disable" or "enable") || string.IsNullOrWhiteSpace(slot)) throw new ArgumentException();
+            Only("action", "day", "rule", "channel_id", "all_channels", "slot_id", "request_id", "expected_revision");
+            long revision = Number("expected_revision", -1);
+            if (revision < 0 || (action != "start" && (channel == null || Has("all_channels")))) throw new ArgumentException();
+            var key = rule switch { "daily" => "daily", "weekly" => "week-" + (((int)day.DayOfWeek + 6) % 7), _ => Field("day") };
+            var operation = Id("request_id");
+            var command = action == "start"
+                ? new Command("start", operation, revision, slot, Name: rule, Channel: channel, Scope: Field("day"))
+                : new Command("toggle-queue", operation, revision, slot, Channel: channel, Scope: key, Enabled: action == "enable");
+            var reply = Write(Guid.NewGuid(), command, false);
+            if (reply.Error is { } fault) return (new { error = fault.Code, uncertain = fault.MayHaveApplied, revision = reply.Revision }, true);
+            return (new { revision = reply.Revision, run = Run(reply.Run, channel) }, false);
+        }
+        finally { _gate.Release(); }
+    }
+}

@@ -140,7 +140,7 @@ internal static class TaskLogModelChecks
                 using var unexpected = await TaskLogModelProcess.StartAsync(manifest, earlyExit, default, _ =>
                 {
                     var child = LaunchStubWorker($"[Console]::Error.WriteLine('{privateText}'); exit 17", out earlyPid);
-                    if (child.WaitForExit(5000)) return child;
+                    if (child.WaitForExit(60000)) return child;
                     using (child) child.Kill();
                     throw new TimeoutException("The synthetic worker did not exit.");
                 });

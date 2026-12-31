@@ -13,7 +13,7 @@ public interface IExecutor
 public interface ICalendar
 {
     long Revision { get; }
-    IReadOnlyList<Work> Claim(string batch, string slot, long revision, bool automatic, DateTimeOffset now);
+    IReadOnlyList<Work> Claim(string batch, string slot, long revision, bool automatic, DateTimeOffset now, string? channel, string? day, string? rule);
     void Bind(Work work);
     Task AdvanceAsync(DateTimeOffset now, Action<string, long> due, Action<string> diagnostic);
 }
@@ -47,10 +47,11 @@ public sealed class RunOwner(ICalendar calendar, IExecutor executor, TimeProvide
         return true;
     }
     public void Start(string batch, string slot, long revision, bool automatic,
-        Action<IReadOnlyList<Work>> beforeLaunch, Action<Work, Completion> returnToOwner)
+        Action<IReadOnlyList<Work>> beforeLaunch, Action<Work, Completion> returnToOwner,
+        string? channel = null, string? day = null, string? rule = null)
     {
         if (_current != null) throw new InvalidOperationException("已有运行中的批次。");
-        var plans = calendar.Claim(batch, slot, revision, automatic, clock.GetLocalNow());
+        var plans = calendar.Claim(batch, slot, revision, automatic, clock.GetLocalNow(), channel, day, rule);
         var active = new Batch(batch);
         var ledger = active.Ledger;
         try
