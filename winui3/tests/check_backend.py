@@ -119,6 +119,66 @@ def write(method, revision=0, op=None, **fields):
     return call(method, Operation=op or uuid.uuid4().hex, Revision=revision, **fields)
 
 
+def sample_control_latency(view, lease):
+    # Include Control's stdio framing and each fresh authenticated Host pipe. Avoid
+    # measuring Python JSON parsing or confusing renew admission with frame delivery.
+    import threading
+    viewer = subprocess.Popen([str(client), workspace, "view-requests"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, encoding="utf8")
+    watchdog = threading.Timer(70, viewer.kill)
+    watchdog.start()
+    try:
+        epoch = None
+        def exchange(method):
+            nonlocal epoch
+            payload = dict(Method=method) if method == "snapshot" else dict(lease, Method=method)
+            line = json.dumps(payload) + "\n"
+            start = time.perf_counter_ns()
+            viewer.stdin.write(line)
+            viewer.stdin.flush()
+            response = viewer.stdout.readline()
+            elapsed = time.perf_counter_ns() - start
+            assert response, (method, viewer.poll())
+            result = json.loads(response)
+            assert not result["Error"], result["Error"]
+            epoch = epoch or result["Position"]["Epoch"]
+            assert result["Position"]["Epoch"] == epoch
+            if method == "snapshot":
+                state = result["Snapshot"]
+                assert state["Profile"]["Policy"]["HostPid"] == process.pid and state["Active"] is None
+                surface, = state["Surfaces"]
+            else:
+                surface = result["Surface"]
+            assert surface["Pid"] == view["Pid"] and surface["Instance"] == view["Instance"]
+            assert surface["State"] == "ready" and surface["Viewers"] == int(method != "surface-unmount")
+            return elapsed
+        exchange("surface-mount")
+        for run in range(1, 4):
+            samples = {"snapshot": [], "surface-renew": []}
+            for index in range(210):
+                for method, values in samples.items():
+                    elapsed = exchange(method)
+                    if index >= 10:
+                        values.append(elapsed)
+                time.sleep(.015)
+            for method, values in samples.items():
+                ordered = sorted(values)
+                assert len(ordered) == 200
+                print("CONTROL_TIMING", json.dumps(dict(round=run, method=method, host=process.pid,
+                      client=viewer.pid, worker=view["Pid"], p50_ns=ordered[99], p95_ns=ordered[189],
+                      max_ns=ordered[-1], samples_ns=values), separators=(",", ":")), flush=True)
+        exchange("surface-unmount")
+        viewer.stdin.close()
+        assert viewer.wait(8) == 0
+    finally:
+        watchdog.cancel()
+        if viewer.poll() is None:
+            viewer.kill()
+            viewer.wait(8)
+        viewer.stdin.close()
+        viewer.stdout.close()
+
+
 def finish_wizard():
     view = call("snapshot")["Snapshot"]
     profile = view["Profile"]
@@ -869,6 +929,8 @@ try:
                     assert projected_view["Pid"] == view["Pid"] and projected_view["Viewers"] == count
                     assert projected_view["Mounted"] == (count > 0)
                 print("PASS dual view", mode, "one worker, either window can leave first, stale detach rejected", flush=True)
+                if mode == "mstscax_capture":
+                    sample_control_latency(view, dict(lease, Lease=str(uuid.uuid4())))
             else:
                 call("surface-mount", **lease, Name="observer", error="stale")
             call("surface-mount", **dict(lease, Lease=str(uuid.uuid4())))
