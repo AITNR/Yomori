@@ -2,9 +2,9 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 7, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 8, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
-    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view"];
+    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices"];
 }
 
 public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required);
@@ -29,11 +29,11 @@ public sealed record GpuView(Guid Binding, string Texture, string Sid, uint Widt
 public sealed record SurfaceView(Guid Instance, string Channel, string Mode, string State, int Pid,
     long? Capture, bool Mounted, bool LoggedIn, string? Error);
 public sealed record ProfileView(string Version, string Theme, bool Local, bool ChannelNotices, bool Migrated,
-    ProfileChannel[] Channels);
+    ProfileChannel[] Channels, bool TaskNotices = false);
 public sealed record RemovalView(string Version, long Revision, string Id, string Name, int References, int EnabledToday,
     string[] Targets);
 public sealed record Settings(long Revision, bool Notifications);
-public sealed record Notice(string Id, string Title, string Message, bool Read);
+public sealed record Notice(string Id, string Title, string Message, bool Read, string? Batch = null);
 public sealed record RunInfo(Guid Operation, string Batch, string Slot, string State, DateTimeOffset Started,
     DateTimeOffset? Finished = null, int? ExitCode = null, string? Reason = null, string? Claim = null, string Channel = "", string? CommandId = null, string? Generation = null, ChannelRun[]? Channels = null);
 public sealed record Snapshot(Cursor Position, long Revision, bool Automatic, Settings Settings,

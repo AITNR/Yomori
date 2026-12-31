@@ -109,7 +109,28 @@ public sealed class Inbox : INoticeSink
         Center = new NotificationCenter(Path.Combine(workspace.Root, "notifications.json"));
         Center.Load();
     }
-    public void ChannelCompleted(string channel, Completion result)
+    public Action<string, string>? Deliver { get; set; }
+    public static string? RunOf(AppNotification notice) => notice.ActionKind == "workspace-run" &&
+        notice.ActionTarget?.Split('/')[0] is { } id && Guid.TryParseExact(id, "N", out _) ? id : null;
+    private void Publish(string batch, string identity, string title, string body)
+    {
+        var key = batch + "/" + identity;
+        if (Center.Items.Any(n => n.ActionKind == "workspace-run" && n.ActionTarget == key)) return;
+        Center.Add(title, body, AppNotificationKinds.Info, "workspace-run", key);
+        Center.Flush();
+        try { Deliver?.Invoke(batch, title); }
+        catch (Exception error) { FailureLog.Write("workspace.notice-delivery", error, batch, localOnly: true); }
+    }
+    public void TaskCompleted(string batch, ActivityRow row)
+    {
+        var name = row.Channel.Length == 0 ? "本机" : row.Channel;
+        var title = row.State switch
+        {
+            "completed" => "任务已完成", "timeout" => "任务已超时", "stopped" => "任务已停止", _ => "任务执行失败"
+        };
+        Publish(batch, $"task/{row.Channel}/{row.Index}", title, $"{name} · {row.Name}");
+    }
+    public void ChannelCompleted(string batch, string channel, Completion result)
     {
         var name = channel.Length == 0 ? "本机" : channel;
         var state = result.State switch
@@ -117,8 +138,7 @@ public sealed class Inbox : INoticeSink
             "completed" => "已完成", "stopped" => "已停止", "timeout" => "已超时",
             "uncertain" => "结果待核实", _ => "执行失败"
         };
-        Center.Add("通道" + state, name, AppNotificationKinds.Info);
-        Center.Flush();
+        Publish(batch, "channel/" + channel, "通道" + state, name);
     }
     public void Completed(string batch, Completion result)
     {
@@ -127,7 +147,6 @@ public sealed class Inbox : INoticeSink
             "completed" => "批次已完成", "stopped" => "批次已停止", "timeout" => "批次超时",
             "uncertain" => "批次结果待核实", _ => "批次执行失败"
         };
-        Center.Add(title, batch, AppNotificationKinds.Info);
-        Center.Flush();
+        Publish(batch, "batch", title, batch);
     }
 }

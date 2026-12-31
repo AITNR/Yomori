@@ -79,6 +79,17 @@ public sealed class TrayIcon : IDisposable
     private bool _menuOpen;
 
     internal bool WorkspaceMenu { get; init; }
+    internal event Action<bool>? BalloonClosed;
+    internal bool NotifyWorkspace(string title, string message)
+    {
+        if (!WorkspaceMenu || !_installed || title.Length >= 64 || message.Length >= 256) return false;
+        var data = NewData();
+        data.uFlags = 0x10; // NIF_INFO
+        data.dwInfoFlags = 1; // NIIF_INFO
+        data.szInfoTitle = title;
+        data.szInfo = message;
+        return TrayNative.Shell_NotifyIconW(TrayNative.NIM_MODIFY, ref data);
+    }
 
     public TrayIcon(string iconPath)
     {
@@ -397,6 +408,12 @@ public sealed class TrayIcon : IDisposable
                     // 未启用 NOTIFYICON_VERSION_4，lParam 低 16 位就是鼠标消息
                     var mouseMessage = (uint)(lParam.ToInt64() & 0xFFFF);
 
+                    // NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK
+                    if (WorkspaceMenu && mouseMessage is 0x403 or 0x404 or 0x405)
+                    {
+                        BalloonClosed?.Invoke(mouseMessage == 0x405);
+                        return IntPtr.Zero;
+                    }
                     if (mouseMessage is TrayNative.WM_LBUTTONUP or TrayNative.WM_LBUTTONDBLCLK)
                     {
                         ShowRequested?.Invoke(this, EventArgs.Empty);

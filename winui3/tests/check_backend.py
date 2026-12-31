@@ -129,7 +129,8 @@ try:
     done = until(lambda: call("operation", Operation=op)["Run"], lambda r: r["State"] == "completed")
     assert done["Batch"] == running["Batch"] and done["ExitCode"] == 0 and count() == 1
     notices = call("notices")["Notices"]
-    assert len(notices) == 1
+    assert len(notices) == 1 and notices[0]["Batch"] == done["Batch"]
+    assert call("activity", Target=notices[0]["Batch"])["Run"]["State"] == "completed"
     write("read-notice", Target=notices[0]["Id"])
     close()
     boot()
@@ -232,6 +233,10 @@ try:
     local_edit("append-wait", Target=queue, Seconds=120, Destination=1)
     local_edit("toggle-entry", Target=queue, Name="", FromChannel="", Index=1, Enabled=False)
     profile = call("snapshot")["Snapshot"]["Profile"]
+    assert not profile["TaskNotices"]
+    local_edit("profile", Version=profile["Version"], Target="task-notices", Enabled=True)
+    profile = call("snapshot")["Snapshot"]["Profile"]
+    assert profile["TaskNotices"] and not profile["ChannelNotices"]
     local_edit("profile", Version=profile["Version"], Target="channel-notices", Enabled=True)
     notices_before = len(call("notices")["Notices"])
     batch = local_edit("start", Target=queue)["ObjectId"]
@@ -242,13 +247,17 @@ try:
     assert count() == 4 and rows[-2]["Index"] == 1 and rows[-2]["DurationMs"] >= 900
     finish.touch()
     until(lambda: call("history")["History"][0], lambda r: r["State"] == "completed")
-    assert len(call("notices")["Notices"]) == notices_before + 2
+    inbox = call("notices")["Notices"]
+    assert len(inbox) == notices_before + 3
+    assert [n["Title"] for n in inbox[:3]] == ["批次已完成", "通道已完成", "任务已完成"]
+    assert all(n["Batch"] == batch for n in inbox[:3]) and "parent" in inbox[2]["Message"]
     totals = call("totals")["Totals"][0]
     assert totals["Completed"] >= 2 and totals["Stopped"] == 1 and totals["DurationMs"] >= 1800, totals
     trace = activity()
     close()
     boot(False)
     assert activity() == trace and call("totals")["Totals"][0] == totals
+    assert call("notices")["Notices"] == inbox and call("snapshot")["Snapshot"]["Profile"]["TaskNotices"]
     close()
     print("PASS timed wait, disabled step, child identity/order/undo, per-channel notification, activity and totals after restart", flush=True)
     # Real migration and cross-file recovery in a fresh disposable workspace.

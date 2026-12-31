@@ -57,6 +57,7 @@ public sealed class ConfigManager
         {
             var defaults = CreateDefaultConfig();
             defaults.LocalExecutionEnabled = true;
+            defaults.Rdp.NotifyOnTaskDone = false;
             defaults.Rdp.NotifyOnChannelDone = false;
             SaveCore(defaults, null, overwrite: false);
         }
@@ -243,6 +244,10 @@ public sealed class ConfigManager
         {
             case "theme": root["theme"] = value.Theme; break;
             case "local": root["local_execution_enabled"] = value.LocalExecutionEnabled; break;
+            case "task-notices":
+                root["rdp"] ??= new JsonObject();
+                root["rdp"]!["notify_on_task_done"] = value.Rdp.NotifyOnTaskDone;
+                break;
             case "channel-notices":
                 root["rdp"] ??= new JsonObject();
                 root["rdp"]!["notify_on_channel_done"] = value.Rdp.NotifyOnChannelDone;

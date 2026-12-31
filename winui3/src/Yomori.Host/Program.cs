@@ -25,7 +25,11 @@ try
         closing.Cancel();
         return true;
     }) : null;
-    if (tray != null) state.TrayInstalled = await tray.Ready;
+    if (tray != null)
+    {
+        state.TrayInstalled = await tray.Ready;
+        state.AttachNotifications(tray);
+    }
     await state.TickAsync(closing.Token);
     Console.WriteLine($"ready pid={Environment.ProcessId} workspace={workspaceId:N} epoch={state.Epoch:N}");
     var clock = TickAsync();

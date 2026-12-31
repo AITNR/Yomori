@@ -21,6 +21,7 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
     private readonly HashSet<string> _orphans = new(StringComparer.OrdinalIgnoreCase);
     public string Version { get; private set; } = "";
     public bool Local => _value.LocalExecutionEnabled;
+    public bool TaskNotices => _value.Rdp.NotifyOnTaskDone;
     public bool ChannelNotices => _value.Rdp.NotifyOnChannelDone;
     public bool Migrated => _manager.StartupQueueUpgrade?.Backup != null;
     public string Theme => _value.Theme;
@@ -125,6 +126,7 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         {
             case "theme" when name is "system" or "dark" or "light": next.Theme = name; break;
             case "local" when enabled.HasValue: next.LocalExecutionEnabled = enabled.Value; break;
+            case "task-notices" when enabled.HasValue: next.Rdp.NotifyOnTaskDone = enabled.Value; break;
             case "channel-notices" when enabled.HasValue: next.Rdp.NotifyOnChannelDone = enabled.Value; break;
             default: throw new InvalidOperationException("设置名称或值无效。");
         }

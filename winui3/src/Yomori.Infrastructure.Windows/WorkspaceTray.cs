@@ -12,6 +12,18 @@ public sealed class WorkspaceTray : IDisposable
     private readonly ManualResetEvent _stop = new(false);
     private readonly TaskCompletionSource<bool> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public Task<bool> Ready => _ready.Task;
+    private readonly AutoResetEvent _pending = new(false);
+    private readonly System.Collections.Concurrent.ConcurrentQueue<(string Batch, string Title)> _notices = new();
+    public void Post(string batch, string title)
+    {
+        if (!_thread.IsAlive || _notices.Count >= NotificationCenter.MaxItems)
+        {
+            FailureLog.Write("workspace.tray-notify-unavailable", correlation: batch, localOnly: true);
+            return;
+        }
+        _notices.Enqueue((batch, title));
+        _pending.Set();
+    }
 
     public WorkspaceTray(Guid id, Func<bool> exitWhenIdle)
     {
@@ -26,20 +38,35 @@ public sealed class WorkspaceTray : IDisposable
             var app = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, ".."));
             var title = $"Yomori · 工作区 {id:N}";
             using var tray = new TrayIcon(Path.Combine(app, "assets", "icon.ico")) { WorkspaceMenu = true, Tip = title };
-            tray.ShowRequested += (_, _) =>
+            void Open(string? batch)
             {
                 try
                 {
-                    using var window = Process.Start(new ProcessStartInfo(Path.Combine(app, "Yomori.exe"))
+                    var info = new ProcessStartInfo(Path.Combine(app, "Yomori.exe"))
                     {
                         UseShellExecute = false, WorkingDirectory = app, ArgumentList = { "--host-workspace", id.ToString("N") }
-                    });
+                    };
+                    if (batch != null)
+                    {
+                        info.ArgumentList.Add("--show-run");
+                        info.ArgumentList.Add(batch);
+                    }
+                    using var window = Process.Start(info);
                 }
                 catch (Exception e)
                 {
                     FailureLog.Write("workspace.tray-open", e, localOnly: true);
                     MessageBoxW(0, "无法打开配套界面。请检查安装目录，并使用命令行客户端核对后台状态。", title, 0x30);
                 }
+            }
+            string? displayed = null;
+            tray.ShowRequested += (_, _) => Open(null);
+            tray.BalloonClosed += clicked =>
+            {
+                var batch = displayed;
+                displayed = null;
+                if (clicked && batch != null) Open(batch);
+                _pending.Set();
             };
             tray.ExitRequested += (_, _) =>
             {
@@ -49,12 +76,21 @@ public sealed class WorkspaceTray : IDisposable
             var installed = tray.TryInstall();
             _ready.TrySetResult(installed);
             if (!installed) return;
-            var handles = new[] { _stop.SafeWaitHandle.DangerousGetHandle() };
+            var handles = new[] { _stop.SafeWaitHandle.DangerousGetHandle(), _pending.SafeWaitHandle.DangerousGetHandle() };
             while (true)
             {
-                var wait = MsgWaitForMultipleObjectsEx(1, handles, uint.MaxValue, 0x04ff, 4);
+                var wait = MsgWaitForMultipleObjectsEx(2, handles, uint.MaxValue, 0x04ff, 4);
                 if (wait == 0) return;
-                if (wait != 1) throw new InvalidOperationException("等待托盘消息失败。");
+                if (wait == 1)
+                {
+                    while (displayed == null && _notices.TryDequeue(out var notice))
+                    {
+                        if (tray.NotifyWorkspace("Yomori · " + notice.Title, "点击查看此工作区的运行记录。")) displayed = notice.Batch;
+                        else FailureLog.Write("workspace.tray-notify", correlation: notice.Batch, localOnly: true);
+                    }
+                    continue;
+                }
+                if (wait != 2) throw new InvalidOperationException("等待托盘消息失败。");
                 while (PeekMessageW(out var msg, 0, 0, 0, 1)) DispatchMessageW(ref msg);
             }
         }
@@ -64,7 +100,7 @@ public sealed class WorkspaceTray : IDisposable
     public void Dispose()
     {
         _stop.Set();
-        if (_thread.Join(TimeSpan.FromSeconds(2))) _stop.Dispose();
+        if (_thread.Join(TimeSpan.FromSeconds(2))) { _stop.Dispose(); _pending.Dispose(); }
     }
     [StructLayout(LayoutKind.Sequential)]
     private struct Message

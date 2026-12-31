@@ -19,6 +19,12 @@ internal sealed partial class HostState : IDisposable
     private DateOnly Today => DateOnly.FromDateTime(_clock.GetLocalNow().DateTime);
     private readonly RunOwner _owner;
     private readonly Inbox _inbox;
+    internal void AttachNotifications(WorkspaceTray tray) => _inbox.Deliver = tray.Post;
+    private void DrainTasks()
+    {
+        foreach (var (batch, row) in _activity.TakeTaskResults())
+            if (_config.TaskNotices) _inbox.TaskCompleted(batch, row);
+    }
     private readonly ExecutionLog _activity;
     private long _observed;
     private readonly TimeProvider _clock;
@@ -197,7 +203,7 @@ internal sealed partial class HostState : IDisposable
                     var rows = selected == null ? Array.Empty<ActivityRow>() : _activity.Read(selected.Batch);
                     return new(id, Position, Activity: rows.Reverse().Skip(c.Offset).Take(Protocol.PageSize)
                         .Select(a => new ActivityInfo(a.Channel, a.Index, a.Name, a.State, a.At, a.DurationMs, a.ExitCode, a.Child)).ToArray(),
-                        More: rows.Length - c.Offset > Protocol.PageSize, ObjectId: selected?.Batch);
+                        More: rows.Length - c.Offset > Protocol.PageSize, ObjectId: selected?.Batch, Run: selected);
                 case "totals":
                     var totals = Runs.SelectMany(r => (r.Channels ?? [new ChannelRun(r.Channel, r.Claim, r.CommandId, r.Generation,
                         r.State, r.ExitCode, r.Reason, r.Finished)]).Select(c => (Channel: c, r.Started)))
@@ -212,7 +218,7 @@ internal sealed partial class HostState : IDisposable
                     var page = Runs.Skip(c.Offset).Take(Protocol.PageSize + 1).ToArray();
                     return new(id, Position, History: page.Take(Protocol.PageSize).ToArray(), More: page.Length > Protocol.PageSize);
                 case "notices":
-                    return new(id, Position, Notices: _inbox.Center.Items.Select(n => new Notice(n.Id, n.Title, n.Body, n.IsRead)).ToArray());
+                    return new(id, Position, Notices: _inbox.Center.Items.Select(n => new Notice(n.Id, n.Title, n.Body, n.IsRead, Inbox.RunOf(n))).ToArray());
                 case "preview-removal":
                     try
                     {
@@ -287,7 +293,7 @@ internal sealed partial class HostState : IDisposable
             TrayInstalled, _calendar.LastEdit(doc.Revision), first?.Channel, first?.Online == true, Desktop,
             agents, now.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
             new(_config.Version, _config.Theme, _config.Local, _config.ChannelNotices, _config.Migrated,
-                _config.Channels().Select(c => new ProfileChannel(c.Id, c.Name, c.Enabled, c.Credential, c.Host, c.Account, c.Width, c.Height)).ToArray()),
+                _config.Channels().Select(c => new ProfileChannel(c.Id, c.Name, c.Enabled, c.Credential, c.Host, c.Account, c.Width, c.Height)).ToArray(), _config.TaskNotices),
             _surfaces.Values.Select(s => s.View).ToArray(), _allowGraphics);
         return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);
     }
@@ -403,11 +409,12 @@ internal sealed partial class HostState : IDisposable
             var channels = entry.Run!.Channels!.Select(c => c.Channel == work.Channel && c.Claim == work.Claim
                 ? c with { State = result.State, Finished = now, ExitCode = result.ExitCode, Reason = result.Reason } : c).ToArray();
             var run = entry.Run with { Channels = channels };
+            DrainTasks();
             if (!final)
             {
                 Save(entry with { Run = run });
                 Changed("channel-settled", work.Channel);
-                if (_config.ChannelNotices) _inbox.ChannelCompleted(work.Channel, result);
+                if (_config.ChannelNotices) _inbox.ChannelCompleted(work.Batch, work.Channel, result);
                 return;
             }
             _active = null;
@@ -417,7 +424,7 @@ internal sealed partial class HostState : IDisposable
             Save(entry with { Run = run, State = run.State });
             if (run.State == "uncertain") Block();
             Changed("settled", work.Batch);
-            if (_config.ChannelNotices) _inbox.ChannelCompleted(work.Channel, result);
+            if (_config.ChannelNotices) _inbox.ChannelCompleted(work.Batch, work.Channel, result);
             if (_settings.Notifications) _inbox.Completed(work.Batch, new(run.State, run.ExitCode, run.Reason));
         }
         catch (Exception) { Block(); }
@@ -431,6 +438,7 @@ internal sealed partial class HostState : IDisposable
             TickSurfaces();
             if (_window is { } window && !_desktop.IsAlive(window)) RetireDesktop(window);
             var observed = _activity.Sequence;
+            DrainTasks();
             if (_observed != observed) { _observed = observed; Changed("activity", _owner.ActiveBatch); }
             var today = DayKey;
             if (_today != today) { if (_today != null) Changed("day", today); _today = today; }

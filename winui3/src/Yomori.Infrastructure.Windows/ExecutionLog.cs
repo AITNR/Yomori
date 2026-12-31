@@ -10,6 +10,16 @@ public sealed class ExecutionLog(Workspace workspace, TimeProvider clock)
 {
     private readonly object _gate = new();
     private readonly Queue<ActivityRow> _tail = new();
+    private readonly Queue<(string Batch, ActivityRow Row)> _terminal = new();
+    public (string Batch, ActivityRow Row)[] TakeTaskResults()
+    {
+        lock (_gate)
+        {
+            var tasks = _terminal.ToArray();
+            _terminal.Clear();
+            return tasks;
+        }
+    }
     private string? _batch;
     private long _sequence;
     public long Sequence => Interlocked.Read(ref _sequence);
@@ -29,8 +39,11 @@ public sealed class ExecutionLog(Workspace workspace, TimeProvider clock)
         {
             if (_batch != work.Batch) { _tail.Clear(); _batch = work.Batch; }
             if (_tail.Count == 500) _tail.Dequeue();
-            _tail.Enqueue(new(work.Channel, index, child?.Name ?? work.Steps[index - 1].Name, state,
-                clock.GetUtcNow(), ms, exit, child?.Id));
+            var step = work.Steps[index - 1];
+            var row = new ActivityRow(work.Channel, index, child?.Name ?? step.Name, state, clock.GetUtcNow(), ms, exit, child?.Id);
+            _tail.Enqueue(row);
+            if (child == null && step.File != null && state is "completed" or "failed" or "timeout" or "stopped")
+                _terminal.Enqueue((work.Batch, row));
             Interlocked.Increment(ref _sequence);
             try { Workspace.Save(PathFor(work.Batch), _tail.ToArray()); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)

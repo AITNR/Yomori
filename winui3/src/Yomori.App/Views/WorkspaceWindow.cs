@@ -18,6 +18,11 @@ internal sealed partial class WorkspaceWindow : Window
     private readonly TextBlock _state = Text(14);
     private readonly TextBlock _message = Text(14);
     private readonly TextBlock _history = Text(14);
+    private readonly TextBlock _detail = Text(14);
+    private readonly ComboBox _runs = new() { Header = "选择运行记录", Width = 410 };
+    private string[] _runIds = [];
+    private string? _selectedRun = Program.WorkspaceRun;
+    private string? _shownRun;
     private readonly TextBlock _notices = Text(14);
     private readonly StackPanel _online = new() { Spacing = 12 };
     private readonly ContentControl _commands = new() { IsEnabled = false, HorizontalContentAlignment = HorizontalAlignment.Stretch };
@@ -57,6 +62,7 @@ internal sealed partial class WorkspaceWindow : Window
         body.Children.Add(Text(13, $"{id:N}  ·  使用单独的任务和日历。关闭此窗口后，后台仍会继续运行。"));
         body.Children.Add(_state);
         body.Children.Add(_message);
+        body.Children.Add(_detail);
         body.Children.Add(Row(ButtonFor("重新接入", RefreshAsync), ButtonFor("查询上次操作", QueryAsync),
             ButtonFor("仅退出界面", CloseAsync)));
         _startup.Content = _launch;
@@ -97,6 +103,11 @@ internal sealed partial class WorkspaceWindow : Window
         _online.Children.Add(_totals);
         _online.Children.Add(_steps);
         _online.Children.Add(_history);
+        _online.Children.Add(Row(_runs, ButtonFor("查看记录", async () =>
+        {
+            _selectedRun = _runIds.ElementAtOrDefault(_runs.SelectedIndex) ?? throw new InvalidOperationException("请先选择批次。");
+            await ShowRunAsync(View.Position.Epoch);
+        }), ButtonFor("收起记录", () => { _selectedRun = null; _detail.Text = ""; return Task.CompletedTask; })));
         _online.Children.Add(Text(20, "工作区通知"));
         _online.Children.Add(_notices);
         _online.Children.Add(Row(ButtonFor("标记最早的未读通知", ReadNoticeAsync), ButtonFor("结束维护", () => SendAsync(new("resume"))), ButtonFor("退出全部", ShutdownAsync)));
@@ -203,6 +214,7 @@ internal sealed partial class WorkspaceWindow : Window
         var activities = (await ReadAsync(new("activity", Target: view.Latest?.Batch), view.Position.Epoch)).Activity!;
         var history = (await ReadAsync(new("history"), view.Position.Epoch)).History!;
         var notices = (await ReadAsync(new("notices"), view.Position.Epoch)).Notices!;
+        if (_selectedRun != null) await ShowRunAsync(view.Position.Epoch);
         var rule = await ReadRuleAsync(view, _scope);
         _rendering = true;
         try
@@ -241,6 +253,10 @@ internal sealed partial class WorkspaceWindow : Window
             _slots.Header = $"今天可执行的时段 · {view.TodayKey}";
             _slots.ItemsSource = view.Today.Select(SlotLabel).ToArray();
             _slots.SelectedIndex = first && view.Today.Length > 0 ? 0 : Array.FindIndex(view.Today, s => s.Id == selectedSlot);
+            var selectedRun = _runIds.ElementAtOrDefault(_runs.SelectedIndex) ?? _selectedRun;
+            _runIds = history.Select(r => r.Batch).ToArray();
+            _runs.ItemsSource = history.Select(r => $"{r.Started.ToLocalTime():MM-dd HH:mm:ss} · {Label(r.State)} · {r.Batch}").ToArray();
+            _runs.SelectedIndex = Array.IndexOf(_runIds, selectedRun);
             _history.Text = history.Length == 0 ? "暂无运行记录" : string.Join(Environment.NewLine, history.Take(8).Select(r =>
                 $"{r.Started.ToLocalTime():MM-dd HH:mm:ss}  {Label(r.State)}  {r.Batch}  {r.Reason}" +
                 string.Concat((r.Channels ?? []).Select(c => $"\n    {ChannelName(c.Channel)} · {Label(c.State)} {c.Reason}"))));
@@ -397,10 +413,28 @@ internal sealed partial class WorkspaceWindow : Window
         return SendAsync(new("start", Guid.NewGuid(), View.Revision, View.Today[_slots.SelectedIndex].Id));
     }
     private Task StopAsync() => SendAsync(new("stop", Target: View.Active?.Batch ?? throw new InvalidOperationException("当前没有活动批次。")));
+    private async Task ShowRunAsync(Guid epoch)
+    {
+        if (_selectedRun == null) return;
+        var response = await _client.SendAsync(new("activity", Target: _selectedRun), epoch, _closed.Token);
+        if (response.Run is not { } run || run.Batch != _selectedRun)
+        {
+            _detail.Text = response.Error?.Message ?? "未找到通知对应的运行记录。";
+            return;
+        }
+        var rows = response.Activity ?? [];
+        _detail.Text = $"批次 {run.Batch} · {run.Started.ToLocalTime():yyyy-MM-dd HH:mm:ss} · {Label(run.State)} {run.Reason}" +
+            string.Concat((run.Channels ?? []).Select(s => $"\n{ChannelName(s.Channel)} · {Label(s.State)} {s.Reason}")) +
+            string.Concat(rows.Take(12).Select(r => $"\n{r.At.ToLocalTime():HH:mm:ss} · {ChannelName(r.Channel)} · {r.Name} · {Label(r.State)}"));
+        if (_shownRun != _selectedRun) _detail.StartBringIntoView();
+        _shownRun = _selectedRun;
+    }
     private async Task ReadNoticeAsync()
     {
         var notice = (await ReadAsync(new("notices"))).Notices!.LastOrDefault(n => !n.Read);
-        if (notice != null) await SendAsync(new("read-notice", Guid.NewGuid(), Target: notice.Id));
+        if (notice == null) return;
+        _selectedRun = notice.Batch;
+        await SendAsync(new("read-notice", Guid.NewGuid(), Target: notice.Id));
     }
     private void ClearDrafts(bool task, bool slot)
     {
