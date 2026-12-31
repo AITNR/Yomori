@@ -1002,12 +1002,17 @@ pub fn parse_start_payload(payload: &str) -> Result<(String, String), String> {
     Ok((ctrl.to_string(), tex.to_string()))
 }
 
-pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, request_id: &str) -> Result<String, String> {
+pub fn start_publisher(payload: String, target_fps: u32, log: Arc<AgentLog>, request_id: &str, replace: bool) -> Result<String, String> {
     let (ctrl_name, initial_tex_name) = parse_start_payload(&payload).map_err(|error| {
         log.trace("agent_gpu_start_invalid_payload", request_id, 0, 0, 0);
         error
     })?;
-    stop_matching_publisher("", &log, Some(request_id))?;
+    // Workspace views may acquire only an empty slot. The locked check below also covers concurrent starts.
+    if replace {
+        stop_matching_publisher("", &log, Some(request_id))?;
+    } else if publisher_running() {
+        return Err("此桌面已有显存发布器，未替换现有订阅".to_string());
+    }
 
     let ctrl = Arc::new(DirectGpuControlBlock::open(&ctrl_name, Some((Arc::clone(&log), request_id.to_owned())))?);
     let fps = target_fps.clamp(1, 60);

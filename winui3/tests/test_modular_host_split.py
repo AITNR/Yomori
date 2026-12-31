@@ -15,6 +15,26 @@ from host_split_inventory import inventory
 
 
 class HostSplitChecks(unittest.TestCase):
+    def test_workspace_gpu_requires_current_target_and_never_replaces_a_publisher(self):
+        impl = WINUI / "src/Yomori.Infrastructure.Windows"
+        gpu = (impl / "WorkspaceGpu.cs").read_text(encoding="utf-8")
+        for guard in ('Op = "gpu_direct_acquire"', 'Op = "gpu_direct_stop", Text = _request',
+                      'probe.TargetConfirmed', 'probe.AdapterLuid == _adapter', 'sequence > baseline',
+                      'control.IsWgcActive', 'control.IsGpuSharedActive', 'result.Data is "worker_joined" or "no_publisher"'):
+            self.assertIn(guard, gpu)
+        self.assertNotIn('Op = "gpu_direct_start"', gpu)
+        self.assertEqual(gpu.count('CallMcpAsync('), gpu.count('CallMcpAsync(_generation,'))
+        worker = (impl / "EmbeddedDesktop.cs").read_text(encoding="utf-8")
+        self.assertIn('DirectGpuGfx = _direct', worker)
+        self.assertNotIn('TryGrabFrame', worker)
+        rust = (WINUI / 'agent-rs/src/gpu_direct_capture.rs').read_text(encoding="utf-8")
+        start = rust.split('pub fn start_publisher(', 1)[1].split('let worker = thread::Builder', 1)[0]
+        self.assertIn('if replace {\n        stop_matching_publisher("",', start)
+        self.assertIn('if publisher.is_some()', start)
+        rpc = (WINUI / 'agent-rs/src/desktop.rs').read_text(encoding="utf-8")
+        self.assertIn('"gpu_direct_start" | "gpu_direct_acquire"', rpc)
+        self.assertIn('&call.id, op == "gpu_direct_start"', rpc)
+
     def test_product_sources_have_one_owner_and_backend_never_loads_the_app(self):
         from graphlib import TopologicalSorter
         src = WINUI / "src"

@@ -9,6 +9,45 @@ internal sealed partial class HostState
     private readonly Dictionary<Guid, GraphicsSession> _surfaces = new();
     private readonly Dictionary<Guid, SurfaceView> _seen = new();
     private readonly Dictionary<Guid, int> _viewers = new();
+    private readonly Dictionary<string, WorkspaceGpu> _gpu = new(StringComparer.Ordinal);
+    private void RetireGpu(GraphicsSession session)
+    {
+        if (session.Target.Mode == "direct_gpu" && _gpu.TryGetValue(session.Target.Channel, out var current)) current.Retire();
+    }
+    private void CollectGpu()
+    {
+        foreach (var (channel, subscription) in _gpu.ToArray())
+        {
+            if (!subscription.Done) continue;
+            if (!subscription.Confirmed)
+            {
+                if (_unconfirmed.Add(channel)) Warn(channel + " · 未确认上次显存发布器退出，已限制重新订阅。请核实代理和原会话。");
+                continue;
+            }
+            subscription.Dispose();
+            _gpu.Remove(channel);
+        }
+    }
+    private readonly HashSet<string> _unconfirmed = new(StringComparer.Ordinal);
+    private GpuView? GpuForViewer(GraphicsSession session, Command command)
+    {
+        var target = session.Target;
+        if (target.Mode != "direct_gpu" || session.View.State != "connected") return null;
+        if (_maintenance || _blocked || _config.Target(target.Channel, target.Mode) != target)
+            throw new InvalidOperationException("通道配置或后台状态已改变，已停止订阅。");
+        CollectGpu();
+        if (!_gpu.TryGetValue(target.Channel, out var subscription))
+        {
+            if (command.Adapter != 0 || command.Binding != Guid.Empty || _agent == null)
+                throw new InvalidOperationException("直传请求已失效。");
+            subscription = _agent.Require(target.Channel).OpenGpu(target, command.Lease);
+            _gpu.Add(target.Channel, subscription);
+        }
+        if (subscription.Lease != command.Lease || subscription.Retiring)
+            throw new InvalidOperationException("原订阅尚未完成释放，请核对原会话。");
+        if (command.Adapter != 0 || command.Binding != Guid.Empty) subscription.Bind(command.Binding, command.Adapter);
+        return subscription.View;
+    }
 
     private string StartSurface(Command command)
     {
@@ -29,19 +68,38 @@ internal sealed partial class HostState
     }
     private Reply SurfaceControl(Guid id, Command c, int peer)
     {
+        if (c.Method == "surface-released")
+        {
+            CollectGpu();
+            if (c.Binding == Guid.Empty || c.Channel == null || c.Lease == Guid.Empty) return Busy(id);
+            if (_gpu.TryGetValue(c.Channel, out var pending) && pending.View.Binding == c.Binding)
+            {
+                if (pending.Lease != c.Lease || !pending.Retiring) return Busy(id);
+                return new(id, Position, ObjectId: pending.Done ? "unknown" : "retiring");
+            }
+            return new(id, Position, ObjectId: "released");
+        }
         if (!_surfaces.TryGetValue(c.Instance, out var session) || session.Target.Channel != c.Channel)
             return Failure(id, "stale", "graphics", "原图形进程已退出或通道已改变。", "请刷新。");
         try
         {
             session.Expire();
+            var direct = session.Target.Mode == "direct_gpu";
+            if (!session.View.Mounted) RetireGpu(session);
+            if (!direct && (c.Adapter != 0 || c.Binding != Guid.Empty))
+                throw new InvalidOperationException("当前画面不接受直传绑定。");
             if (c.Method == "surface-close")
             {
                 if (c.Enabled != true || _active.HasValue) return Busy(id);
+                RetireGpu(session);
                 session.Close();
             }
             else if (c.Method == "surface-mount")
             {
                 if (_maintenance || _blocked) return Busy(id);
+                CollectGpu();
+                if (direct && (_gpu.ContainsKey(session.Target.Channel) || c.Adapter != 0 || c.Binding != Guid.Empty))
+                    throw new InvalidOperationException("上次直传尚未释放或绑定已过期。");
                 session.Mount(c.Lease, false);
                 _viewers[c.Instance] = peer;
             }
@@ -49,20 +107,36 @@ internal sealed partial class HostState
             {
                 if (_viewers.GetValueOrDefault(c.Instance) != peer) throw new InvalidOperationException("此窗口不再拥有画面。");
                 if (c.Method == "surface-renew") session.Mount(c.Lease, true);
-                else { session.Unmount(c.Lease); _viewers.Remove(c.Instance); }
+                else { session.Unmount(c.Lease); RetireGpu(session); _viewers.Remove(c.Instance); }
             }
             if (c.Method != "surface-renew") Changed(c.Method, c.Channel);
-            return new(id, Position, Surface: session.View);
+            GpuView? gpu = null;
+            if (direct && c.Method is "surface-mount" or "surface-renew")
+            {
+                try { gpu = GpuForViewer(session, c); }
+                catch
+                {
+                    RetireGpu(session);
+                    session.Unmount(c.Lease);
+                    _viewers.Remove(c.Instance);
+                    throw;
+                }
+            }
+            if (direct && c.Method == "surface-unmount" && _gpu.TryGetValue(session.Target.Channel, out var ending))
+                gpu = ending.View with { Phase = "retiring" };
+            return new(id, Position, Surface: session.View, Gpu: gpu);
         }
         catch (InvalidOperationException ex)
         { return Failure(id, "stale", "graphics", ex.Message, "请核对显示窗口和通道后重新接入。"); }
     }
     private void TickSurfaces()
     {
+        CollectGpu();
         foreach (var (id, session) in _surfaces.ToArray())
         {
             session.Expire();
             var current = session.View;
+            if (!current.Mounted || current.State != "connected" || _maintenance || _blocked) RetireGpu(session);
             if (session.Ended)
             {
                 _surfaces.Remove(id);
@@ -81,6 +155,8 @@ internal sealed partial class HostState
     }
     public void Dispose()
     {
+        foreach (var gpu in _gpu.Values) gpu.Retire();
+        foreach (var gpu in _gpu.Values) gpu.Dispose();
         foreach (var session in _surfaces.Values) session.Close();
         foreach (var session in _surfaces.Values) session.Dispose();
     }

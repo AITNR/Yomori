@@ -42,7 +42,7 @@ public static class GraphicsWorker
         if (LocalPipe.Verify(pipe, Environment.ProcessPath!) != pid || owner.HasExited) return 4;
         var hello = LocalPipe.ReadAsync<GraphicsHello>(pipe, timeout.Token).GetAwaiter().GetResult();
         var target = hello.Target;
-        if (hello.Instance == Guid.Empty || target.Workspace == Guid.Empty || target.Mode is not (ClientModes.Mstscax or ClientModes.MstscaxCapture or ClientModes.Embedded)) return 2;
+        if (hello.Instance == Guid.Empty || target.Workspace == Guid.Empty || target.Mode is not (ClientModes.Mstscax or ClientModes.MstscaxCapture or ClientModes.Embedded or ClientModes.DirectGpu)) return 2;
         var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Yomori", "HostWorkspaces", target.Workspace.ToString("N"));
         Workspace.CheckPath(root);
         var logs = Path.Combine(root, "logs");
@@ -111,7 +111,7 @@ public static class GraphicsWorker
             if (source.Digest != target.Version) throw new InvalidOperationException("配置已改变，请重新核对目标。");
             string password = ResolvePassword(target, source);
             if (!source.IsCurrent()) throw new InvalidOperationException("确认期间目标已改变，本次未连接。");
-            if (target.Mode == ClientModes.Embedded)
+            if (target.Mode is ClientModes.Embedded or ClientModes.DirectGpu)
             {
                 _embedded = new EmbeddedDesktop();
                 _embedded.Start(target, password);

@@ -11,7 +11,7 @@ internal sealed class EmbeddedDesktop : IDisposable
     private CompositionWindow? _window;
     private nint _presenter;
     private long _arrived, _presented, _waitingSince;
-    private bool _consumer;
+    private bool _consumer, _direct;
     private Guid _lease;
     private string? _displayError;
     public void Start(GraphicsTarget target, string password)
@@ -27,15 +27,16 @@ internal sealed class EmbeddedDesktop : IDisposable
         // One pinned native module per worker. Native callback teardown may outlive Disconnect.
         NativeLibrary.SetDllImportResolver(typeof(RdpNativeInterop).Assembly, (name, _, _) => name == "ycn_rdp" ? module : 0);
         int slash = target.User.LastIndexOf((char)92);
-        _client.FrameArrived += OnFrame;
+        _direct = target.Mode == ClientModes.DirectGpu;
+        if (!_direct) _client.FrameArrived += OnFrame;
         if (!_client.Connect(new RdpConnectInfo
         {
             Host = target.Address, Port = checked((ushort)target.Port), Password = password,
             Username = slash > 0 ? target.User[(slash + 1)..] : target.User, Domain = slash > 0 ? target.User[..slash] : "",
             DesktopWidth = checked((uint)target.Width), DesktopHeight = checked((uint)target.Height),
-            UseGfx = true, AllowSelfsigned = false
+            UseGfx = true, DirectGpuGfx = _direct, AllowSelfsigned = false
         })) throw new InvalidOperationException("FreeRDP 未能启动，请检查配套组件与目标证书。");
-        if (!_client.Avc444DirectRequested) throw new InvalidOperationException("原生组件未提供 AVC444 GPU 直显能力，未切换为软件复制。");
+        if (!_direct && !_client.Avc444DirectRequested) throw new InvalidOperationException("原生组件未提供 AVC444 GPU 直显能力，未切换为软件复制。");
     }
     private void OnFrame(object? sender, RdpFrameEventArgs args) => Interlocked.Increment(ref _arrived);
     public GraphicsStatus Pump(Guid lease)
@@ -43,6 +44,8 @@ internal sealed class EmbeddedDesktop : IDisposable
         var state = _client.State;
         if (state is RdpClientState.Disconnected or RdpClientState.Failed)
             throw new InvalidOperationException("FreeRDP 连接已结束，请核对凭据、证书和远程服务。");
+        // A base connection is never frame evidence for a direct publisher.
+        if (_direct) return new(state == RdpClientState.Connected ? "connected" : "connecting");
         if (_lease != lease)
         {
             StopViewing();
@@ -100,7 +103,7 @@ internal sealed class EmbeddedDesktop : IDisposable
     }
     public void Dispose()
     {
-        _client.FrameArrived -= OnFrame;
+        if (!_direct) _client.FrameArrived -= OnFrame;
         StopViewing();
         _client.Dispose();
     }

@@ -81,10 +81,14 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
     {
         CheckCurrent();
         var item = _value.Rdp.Channels.SingleOrDefault(c => c.Id == channel && c.Enabled);
-        if (item == null || mode is not (ClientModes.Mstscax or ClientModes.MstscaxCapture or ClientModes.Embedded) ||
+        if (item == null || mode is not (ClientModes.Mstscax or ClientModes.MstscaxCapture or ClientModes.Embedded or ClientModes.DirectGpu) ||
             string.IsNullOrWhiteSpace(item.User) || item.User.Length > 128 || item.User.Any(char.IsControl) ||
             string.IsNullOrWhiteSpace(item.Id) || item.Id.Length > 64 || item.Id.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_')))
             throw new InvalidOperationException("请核对已启用通道、账户和画面模式。");
+        if (item.DesktopWidth is < 200 or > 8192 || item.DesktopHeight is < 200 or > 8192)
+            throw new InvalidOperationException("工作区远程画面尺寸无效。");
+        if (mode == ClientModes.DirectGpu && _listeners?.Require(item.Id).Matches(item) != true)
+            throw new InvalidOperationException("显存直传需要已授权且与本机通道配置匹配的独立代理。");
         var parts = item.Host.Split(':');
         int port = 3389;
         if (parts.Length > 2 || (parts.Length == 2 && (!int.TryParse(parts[1], out port) || port is < 1 or > 65535)) ||

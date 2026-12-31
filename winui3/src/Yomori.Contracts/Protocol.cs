@@ -2,9 +2,9 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 6, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 7, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
-    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host"];
+    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view"];
 }
 
 public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required);
@@ -24,6 +24,8 @@ public sealed record ChannelRun(string Channel, string? Claim, string? CommandId
     int? ExitCode = null, string? Reason = null, DateTimeOffset? Finished = null);
 public sealed record ProfileChannel(string Id, string Name, bool Enabled, string Credential, string? Host = null,
     string? Account = null, int Width = 0, int Height = 0);
+public sealed record GpuView(Guid Binding, string Texture, string Sid, uint Width, uint Height,
+    string Phase, ulong Sequence = 0, string? Error = null);
 public sealed record SurfaceView(Guid Instance, string Channel, string Mode, string State, int Pid,
     long? Capture, bool Mounted, bool LoggedIn, string? Error);
 public sealed record ProfileView(string Version, string Theme, bool Local, bool ChannelNotices, bool Migrated,
@@ -47,9 +49,9 @@ public sealed record Fault(string Code, string Stage, string Message, string Act
 public sealed record Command(string Method, Guid Operation = default, long Revision = -1, string? Target = null,
     string? Name = null, string? Executable = null, string? Time = null, bool? Enabled = null,
     Cursor? After = null, int Offset = 0, string? Channel = null, string? Scope = null,
-    string? FromChannel = null, int? Index = null, int? Destination = null, string? Version = null, int? Seconds = null, string? Child = null, Guid Instance = default, Guid Lease = default);
+    string? FromChannel = null, int? Index = null, int? Destination = null, string? Version = null, int? Seconds = null, string? Child = null, Guid Instance = default, Guid Lease = default, Guid Binding = default, long Adapter = 0);
 public sealed record Request(Guid Id, Guid Epoch, Command Command);
 public sealed record Reply(Guid Id, Cursor Position, Fault? Error = null, Snapshot? Snapshot = null,
     Change[]? Changes = null, RunInfo? Run = null, RunInfo[]? History = null, Notice[]? Notices = null,
     string? ObjectId = null, long? Revision = null, string[]? Scripts = null, bool More = false, ImportPreview? Preview = null, CalendarView? Calendar = null, RemovalView? Removal = null,
-    ActivityInfo[]? Activity = null, ChannelTotals[]? Totals = null, SurfaceView? Surface = null);
+    ActivityInfo[]? Activity = null, ChannelTotals[]? Totals = null, SurfaceView? Surface = null, GpuView? Gpu = null);

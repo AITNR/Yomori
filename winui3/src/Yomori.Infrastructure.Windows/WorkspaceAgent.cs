@@ -56,6 +56,26 @@ public sealed class WorkspaceAgent : IDisposable
         }
         catch (OperationCanceledException) when (_closed.IsCancellationRequested) { }
     }
+    public WorkspaceGpu OpenGpu(GraphicsTarget target, Guid lease)
+    {
+        var generation = _server.CurrentGeneration;
+        if (generation == null || target.Channel != Channel || target.Mode != ClientModes.DirectGpu ||
+            !string.Equals(_target.Account, target.User, StringComparison.OrdinalIgnoreCase) || !GpuCurrent(generation))
+            throw new InvalidOperationException("直传需要本机目标会话的同版本高权限 Rust 代理，请核对通道和连接。");
+        return new WorkspaceGpu(_server, generation, target, lease, () => GpuCurrent(generation));
+    }
+    private bool GpuCurrent(string generation)
+    {
+        var status = _server.LastStatus;
+        return _server.Implementation == "rust" && _server.Integrity == "high" &&
+            DirectGpuDesktopWait.SupportsNativeFlags(_server.AgentVersion) &&
+            _server.CurrentWindowsSession(generation) == _target.Session &&
+            (status == null ? _server.IsUnusedSession(generation) :
+                status.SourceGeneration == generation &&
+                string.Equals(status.AgentUser, _target.Account, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(status.Machine, Environment.MachineName, StringComparison.OrdinalIgnoreCase)) &&
+            _server.IsCurrentGeneration(generation);
+    }
     public string Check(string channel)
     {
         var generation = _server.CurrentGeneration;

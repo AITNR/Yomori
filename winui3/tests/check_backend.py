@@ -303,6 +303,8 @@ try:
         version = call("snapshot")["Snapshot"]["Profile"]["Version"]
         def surfaces():
             return call("snapshot")["Snapshot"]["Surfaces"]
+        write("surface-prepare", rev, Name="direct_gpu", Channel="archived", Version=version, Enabled=True, error="rejected")
+        assert not surfaces()
         for mode in ("mstscax", "mstscax_capture", "embedded"):
             instance = uuid.uuid4()
             params = dict(Name=mode, Channel="archived", Version=version, Enabled=True)
@@ -314,6 +316,7 @@ try:
             write("surface-connect", rev, **dict(params, Enabled=False), Instance=str(instance), error="denied")
             write("surface-connect", rev, **params, Instance=str(uuid.uuid4()), error="rejected")
             lease = dict(Channel="archived", Instance=str(instance), Lease=str(uuid.uuid4()))
+            call("surface-mount", **lease, Adapter=12, Binding=str(uuid.uuid4()), error="stale")
             assert call("surface-mount", **lease)["Surface"]["Mounted"]
             call("surface-mount", **dict(lease, Lease=str(uuid.uuid4())), error="stale")
             # A new CLI process cannot renew, unmount or replace its predecessor's lease.

@@ -17,7 +17,7 @@ internal sealed partial class WorkspaceWindow
         ?? throw new InvalidOperationException("请从工作区配置中选择已启用的通道。");
     private void AddGraphicsControls()
     {
-        _mode.ItemsSource = new[] { "ActiveX 原生窗口", "ActiveX 纹理只读预览", "FreeRDP AVC444 只读预览" };
+        _mode.ItemsSource = new[] { "ActiveX 原生窗口", "ActiveX 纹理只读预览", "FreeRDP AVC444 只读预览", "显存直传只读预览" };
         _mode.SelectedIndex = 1;
         _online.Children.Add(Row(_displayChannel, _mode));
         _online.Children.Add(Row(ButtonFor("连接画面", ConnectGraphicsAsync), ButtonFor("接回画面", ReattachAsync),
@@ -40,7 +40,9 @@ internal sealed partial class WorkspaceWindow
     {
         "starting" => "正在启动", "ready" => "已准备，尚未连接", "authorizing" => "正在核对凭据",
         "waiting-frame" => "等待 AVC444 直显首帧", "presenting" => "AVC444 GPU 已呈现",
-        "connecting" => "正在连接", "connected" => surface.LoggedIn ? "已登录" : "已连接，等待登录确认",
+        "connecting" => "正在连接", "connected" when surface.Mode == "direct_gpu" => "基础连接已建立，直传状态请查看画面窗口",
+        "connected" when surface.Mode == "embedded" => "已连接，等待查看",
+        "connected" => surface.LoggedIn ? "已登录" : "已连接，等待登录确认",
         "closing" => "正在断开", "disconnected" => "已断开", _ => "连接状态待核实"
     });
     private void ReleaseDisplays()
@@ -57,13 +59,13 @@ internal sealed partial class WorkspaceWindow
     {
         if (!View.AllowGraphics) throw new InvalidOperationException("请在后端启动时允许工作区图形宿主。");
         var target = DisplayTarget;
-        var mode = _mode.SelectedIndex switch { 0 => "mstscax", 1 => "mstscax_capture", 2 => "embedded", _ => throw new InvalidOperationException("请选择画面模式。") };
+        var mode = _mode.SelectedIndex switch { 0 => "mstscax", 1 => "mstscax_capture", 2 => "embedded", 3 => "direct_gpu", _ => throw new InvalidOperationException("请选择画面模式。") };
         var epoch = View.Position.Epoch;
         var version = View.Profile!.Version;
         var current = View.Surfaces?.SingleOrDefault(s => s.Channel == target.Id);
         if (current != null && (current.State != "ready" || current.Mode != mode))
             throw new InvalidOperationException("已有连接，请接回原画面或先断开。");
-        var note = mode == "embedded" ? " FreeRDP 需要受信任的服务器证书和 AVC444 GPU 直显支持。" : "";
+        var note = mode == "direct_gpu" ? " 仅限配置匹配的本机通道，需要可信证书和配套独立代理。接回画面时将启动该会话的桌面采集。" : mode == "embedded" ? " FreeRDP 需要受信任的服务器证书和 AVC444 GPU 直显支持。" : "";
         if (!await ConfirmGraphicsAsync("连接到所选工作区通道？", $"{target.Host} · {target.Account} · {target.Width} × {target.Height}\n{_mode.SelectedItem}。连接可能切换现有会话。{note}")) return;
         var instance = current?.Instance ?? Guid.NewGuid();
         if (current == null)
