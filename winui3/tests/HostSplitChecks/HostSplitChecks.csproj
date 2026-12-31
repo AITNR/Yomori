@@ -4,6 +4,7 @@
     <TargetFramework>net8.0-windows</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Yomori.Core/Yomori.Core.csproj" />
@@ -25,6 +26,7 @@
     <Compile Include="../../src/Yomori.App/Services/NotificationCenter.cs" Link="Production/Services/NotificationCenter.cs" />
     <Compile Include="../../src/Yomori.App/Services/TrayIcon.cs" Link="Production/Services/TrayIcon.cs" />
     <Compile Include="../../src/Yomori.App/Services/TrayNative.cs" Link="Production/Services/TrayNative.cs" />
+    <Compile Include="../../src/Yomori.App/Services/MstscaxInterop.cs" Link="Production/Services/MstscaxInterop.cs" />
     <Compile Include="../../src/Yomori.App/Services/CalendarStore.cs" Link="Production/Services/CalendarStore.cs" />
     <Compile Include="../../src/Yomori.App/Services/CalendarCoordinator.cs" Link="Production/Services/CalendarCoordinator.cs" />
     <Compile Include="../../src/Yomori.App/Application/Scheduling/CalendarSchedule.cs" Link="Production/Application/Scheduling/CalendarSchedule.cs" />

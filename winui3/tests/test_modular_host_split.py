@@ -49,7 +49,7 @@ class HostSplitChecks(unittest.TestCase):
                 self.assertEqual({p for p in production if not p.startswith(("Models/", "Helpers/"))}, {
                     "Services/CalendarStore.cs", "Services/CalendarCoordinator.cs", "Services/FailureLog.cs",
                     "Services/NotificationCenter.cs", "Services/ArtifactFileWriter.cs",
-                    "Services/TrayIcon.cs", "Services/TrayNative.cs",
+                    "Services/TrayIcon.cs", "Services/TrayNative.cs", "Services/MstscaxInterop.cs",
                     "Application/Scheduling/CalendarSchedule.cs", "Application/Scheduling/CalendarScheduler.cs",
                     "Services/SurfaceState.cs", "Services/SurfaceMountLease.cs", "Services/SurfaceCoordinator.cs",
                     "Services/SurfaceCapabilities.cs"})
@@ -73,7 +73,8 @@ class HostSplitChecks(unittest.TestCase):
         tray = read_csharp(host / "TrayProbe.cs", keep_literals=False)
         self.assertIn("GetWindowThreadProcessId(_window", tray)
         self.assertIn("pid != Environment.ProcessId", tray)
-        self.assertIn("ApartmentState.STA", tray)
+        self.assertIn("StaPump.RunAsync", tray)
+        self.assertIn("ApartmentState.STA", read_csharp(host / "StaPump.cs", keep_literals=False))
         self.assertIn("PostMessageW(_window", tray)
         self.assertNotRegex(tray, r"\b(?:HWND_BROADCAST|SendInput|Process|SetSkydive)\b")
         notice = read_csharp(host / "NoticeProbe.cs", keep_literals=False)
@@ -82,6 +83,24 @@ class HostSplitChecks(unittest.TestCase):
         self.assertNotIn("new NotificationCenter()", notice)
         for name in ("Program.cs", "ProbeHost.cs"):
             self.assertNotIn("ResetOnStartup", read_csharp(host / name, keep_literals=False))
+
+    def test_media_child_only_probes_a_disconnected_control_and_synthetic_texture(self):
+        host = TESTS / "HostSplitChecks"
+        child = read_csharp(host / "MediaProbe.cs", keep_literals=False)
+        self.assertIn("ProbeWire.CheckPeer(pipe, owner", child)
+        self.assertIn("ProbeWire.CheckPeer(_pipe, _child", child)
+        self.assertIn("owner.Exited", child)
+        self.assertIn("StaPump.RunAsync", child)
+        self.assertIn("MstscaxInterop.CreateControl", child)
+        for path in host.glob("*.cs"):
+            source = read_csharp(path, keep_literals=False)
+            self.assertNotRegex(source, r"MstscaxInterop\.(?!CreateControl|TryGet)|\b(?:SendInput|RdpHostMain)\b")
+        native = (TESTS / "host_split_texture.cpp").read_text(encoding="utf-8-sig")
+        self.assertIn("DXGI_SHARED_RESOURCE_READ, name", native)
+        self.assertNotIn("DXGI_SHARED_RESOURCE_WRITE", native)
+        self.assertIn("desc.Width = desc.Height = 1", native)
+        self.assertIn("AcquireSync(2, 0) != WAIT_TIMEOUT", native)
+        self.assertNotRegex(native, r"DuplicateOutput|BitBlt|SendInput|OpenProcess|GetDesktopWindow")
 
     def test_ci_executes_both_isolated_outputs_before_packaging(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8-sig")
@@ -93,7 +112,9 @@ class HostSplitChecks(unittest.TestCase):
             self.assertIn(f'dotnet publish winui3/tests/{name}/{name}.csproj '
                           f'-c Release --no-self-contained -o "$probe/{folder}"', probe)
         self.assertIn('& "$probe/host/HostSplitChecks.exe" | Tee-Object', probe)
-        self.assertEqual(probe.count('if ($LASTEXITCODE -ne 0)'), 3)
+        self.assertEqual(probe.count('if ($LASTEXITCODE -ne 0)'), 4)
+        self.assertIn('winui3/tests/host_split_texture.cpp', probe)
+        self.assertIn('"$probe/client/HostSplitTexture.dll"', probe)
         branch = (ROOT / ".github/workflows/verify-host-split.yml").read_text(encoding="utf-8-sig")
         self.assertIn(f"uses: ./{action}", branch)
         self.assertIn("contents: read", branch)

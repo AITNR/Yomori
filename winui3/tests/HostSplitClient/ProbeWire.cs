@@ -11,9 +11,19 @@ internal sealed record NoticeHistory(string PreviousId, string? TaskId, string? 
 internal sealed record Snapshot(int HostPid, Guid Epoch, string Batch, string Claim,
     string Status, int Starts, int Finishes, long Connection, long Mount, long SimulatedFrame, NoticeHistory History);
 
+internal sealed record Observation(Snapshot Snapshot, int Producer, string Pixel);
+internal sealed record FrameOffer(int Producer, Guid Resource, int Frame, bool Software, ulong Luid)
+{
+    internal string Name() => $@"Local\YomoriFixture_{Resource:N}";
+    internal static void Check(int hr, string phase)
+    {
+        if (hr != 0) throw new InvalidOperationException($"D3D11 {phase} failed: 0x{hr:X8}");
+    }
+}
+
 internal static class ProbeWire
 {
-    internal const int Version = 2;
+    internal const int Version = 3;
     internal const int MaxBytes = 4096;
 
     [DllImport("kernel32.dll", SetLastError = true)]

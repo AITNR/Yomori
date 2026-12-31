@@ -2,20 +2,8 @@ using System.Runtime.InteropServices;
 using Yomori.Services;
 
 // Exercise only our own hidden window. Never broadcast or restart Explorer.
-internal sealed class TrayProbe(CancellationToken ct)
+internal sealed class TrayProbe(StaPump pump)
 {
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Message
-    {
-        public nint Window;
-        public uint Id;
-        public nuint WParam;
-        public nint LParam;
-        public uint Time;
-        public TrayNative.POINT Point;
-        public uint Private;
-    }
-
     [DllImport("user32.dll")] private static extern nint GetShellWindow();
     [DllImport("user32.dll")] private static extern bool IsWindow(nint window);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(nint window);
@@ -23,28 +11,14 @@ internal sealed class TrayProbe(CancellationToken ct)
     [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern nint FindWindowW(string className, string? name);
-    [DllImport("user32.dll")] private static extern bool PeekMessageW(out Message msg, nint hwnd, uint min, uint max, uint remove);
-    [DllImport("user32.dll")] private static extern nint DispatchMessageW(ref Message msg);
-    [DllImport("user32.dll")] private static extern uint MsgWaitForMultipleObjectsEx(uint count, nint handles,
-        uint timeout, uint mask, uint flags);
 
     private readonly TrayIcon _tray = new("") { Tip = "Yomori isolated test" };
     private nint _window;
     private int _shows, _lost;
     private bool _registered;
 
-    internal static Task RunAsync(Action<TrayProbe> exercise, CancellationToken ct)
-    {
-        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var thread = new Thread(() =>
-        {
-            try { new TrayProbe(ct).Run(exercise); done.SetResult(); }
-            catch (Exception error) { done.SetException(error); }
-        }) { IsBackground = true };
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
-        return done.Task;
-    }
+    internal static Task RunAsync(Action<TrayProbe> exercise, CancellationToken ct) =>
+        StaPump.RunAsync(pump => new TrayProbe(pump).Run(exercise), ct);
 
     private void Run(Action<TrayProbe> exercise)
     {
@@ -85,7 +59,7 @@ internal sealed class TrayProbe(CancellationToken ct)
         }
         int before = _shows;
         Post(TrayNative.TrayCallbackMessage, (nint)TrayNative.WM_LBUTTONUP);
-        Drain();
+        pump.Drain();
         data.uFlags = TrayNative.NIF_TIP;
         if (_registered && !TrayNative.Shell_NotifyIconW(TrayNative.NIM_MODIFY, ref data))
             throw new InvalidOperationException("Shell lost the test icon");
@@ -108,25 +82,5 @@ internal sealed class TrayProbe(CancellationToken ct)
             throw new InvalidOperationException("Cannot post to fixture window");
     }
 
-    private void Drain()
-    {
-        while (PeekMessageW(out var msg, 0, 0, 0, 1))
-        {
-            ct.ThrowIfCancellationRequested();
-            DispatchMessageW(ref msg);
-        }
-    }
-
-    // Keep pumping the STA while asynchronous pipe I/O runs on the thread pool.
-    internal void Wait(Task work)
-    {
-        while (!work.IsCompleted)
-        {
-            ct.ThrowIfCancellationRequested();
-            Drain();
-            if (MsgWaitForMultipleObjectsEx(0, 0, 10, 0x04ff, 4) == uint.MaxValue)
-                throw new InvalidOperationException("Waiting for window messages failed");
-        }
-        work.GetAwaiter().GetResult();
-    }
+    internal void Wait(Task work) => pump.Wait(work);
 }

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text.Json;
 
@@ -27,7 +28,12 @@ if (history is null || string.IsNullOrEmpty(history.PreviousId) ||
     (snapshot.Status == "completed"
         ? history is not { Unread: 3, TaskId: not null, ChannelId: not null, BatchId: not null }
         : history is not { Unread: 0, TaskId: null, ChannelId: null, BatchId: null })) return 8;
-Console.WriteLine(JsonSerializer.Serialize(snapshot));
+var frame = await ProbeWire.ReadAsync<FrameOffer>(pipe, ct);
+if (frame.Producer <= 0 || frame.Producer == hostPid || frame.Resource == Guid.Empty || frame.Frame != snapshot.Mount)
+    return 9;
+FrameOffer.Check(inspect_frame(frame.Name(), frame.Software ? 1 : 0, frame.Luid, frame.Frame,
+    args[2] == "drop" ? 1 : 0, out uint pixel), "sample");
+Console.WriteLine(JsonSerializer.Serialize(new Observation(snapshot, frame.Producer, pixel.ToString("X8"))));
 Console.Out.Flush();
 if (args[2] == "drop")
 {
@@ -36,3 +42,7 @@ if (args[2] == "drop")
 }
 await ProbeWire.WriteAsync(pipe, new Hello(ProbeWire.Version, "detach"), ct);
 return await ProbeWire.ReadAsync<Hello>(pipe, ct) == new Hello(ProbeWire.Version, "released") ? 0 : 7;
+
+[DllImport("HostSplitTexture.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+[DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory | DllImportSearchPath.System32)]
+static extern int inspect_frame(string name, int software, ulong luid, int frame, int drop, out uint pixel);

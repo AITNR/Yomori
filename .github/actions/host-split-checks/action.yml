@@ -12,6 +12,15 @@ runs:
         if ($LASTEXITCODE -ne 0) { throw '独立测试客户端构建失败' }
         dotnet publish winui3/tests/HostSplitChecks/HostSplitChecks.csproj -c Release --no-self-contained -o "$probe/host"
         if ($LASTEXITCODE -ne 0) { throw '隔离测试宿主构建失败' }
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if ($LASTEXITCODE -ne 0 -or !$vs) { throw '找不到测试用 Visual C++ 工具链' }
+        & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+        $scratch = Join-Path $env:RUNNER_TEMP "texture-$([guid]::NewGuid())"
+        New-Item -ItemType Directory -Path $scratch | Out-Null
+        & cl.exe /nologo /std:c++17 /EHsc /W4 /O2 /MT /LD "/Fo$scratch/texture.obj" "/Fe$probe/host/HostSplitTexture.dll" winui3/tests/host_split_texture.cpp /link "/IMPLIB:$scratch/texture.lib" dxgi.lib d3d11.lib
+        if ($LASTEXITCODE -ne 0) { throw '隔离共享纹理验证库构建失败' }
+        Copy-Item -LiteralPath "$probe/host/HostSplitTexture.dll" -Destination "$probe/client/HostSplitTexture.dll"
         "directory=$probe" >> $env:GITHUB_OUTPUT
         "sha=$env:GITHUB_SHA run=$env:GITHUB_RUN_ID attempt=$env:GITHUB_RUN_ATTEMPT" | Set-Content "$probe/source.txt"
         & "$probe/host/HostSplitChecks.exe" | Tee-Object -FilePath "$probe/probe.log"

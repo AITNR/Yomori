@@ -11,6 +11,12 @@ if (args is ["--contend", var raw] && Guid.TryParseExact(raw, "N", out var other
     try { using var unexpected = Claim(other, FileMode.Open); return 2; }
     catch (IOException error) when ((error.HResult & 0xffff) == 32) { return 0; } // ERROR_SHARING_VIOLATION
 }
+if (args is ["--media", var name, var pid] && Guid.TryParseExact(name, "N", out var mediaId) &&
+    int.TryParse(pid, out var ownerPid) && ownerPid > 0)
+{
+    await MediaProbe.RunChildAsync(mediaId, ownerPid);
+    return 0;
+}
 if (args.Length != 0) return 3;
 
 var id = Guid.NewGuid();
@@ -32,7 +38,9 @@ try
         if (rival.ExitCode != 0) throw new InvalidOperationException("Concurrent owner was not rejected");
     }
     var calendar = new CalendarProbe(root);
-    var host = new ProbeHost(calendar);
+    await using var media = new MediaProbe();
+    await media.ConnectAsync(ct);
+    var host = new ProbeHost(calendar, media);
     // The first tick and the claim happen before a client process exists.
     var execution = calendar.TickAsync(replay: false, ct);
     try
@@ -83,6 +91,7 @@ try
             try { await execution; } catch (Exception error) { Console.Error.WriteLine(error); }
         }
     }
+    await media.VerifyShutdownAsync(ct);
     if (AppDomain.CurrentDomain.GetAssemblies().Any(a => a.GetName().Name is "Microsoft.WinUI" or "Yomori.App" or "Yomori"))
         throw new InvalidOperationException("Probe loaded the production frontend");
     Console.WriteLine("PASS isolated owner, timer, V2 claim, simulated execution, detach, drop, replay and reattach");

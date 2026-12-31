@@ -2,7 +2,7 @@ using System.Diagnostics;
 using System.IO.Pipes;
 using System.Text.Json;
 
-internal sealed class ProbeHost(CalendarProbe calendar)
+internal sealed class ProbeHost(CalendarProbe calendar, MediaProbe media)
 {
     private readonly Guid _epoch = Guid.NewGuid();
     private readonly DisplayProbe _display = new();
@@ -40,6 +40,7 @@ internal sealed class ProbeHost(CalendarProbe calendar)
             }
             var hello = await ProbeWire.ReadAsync<Hello>(pipe, token);
             Snapshot? sent = null;
+            Observation? expected = null;
             if (hello.Version != ProbeWire.Version)
             {
                 await ProbeWire.WriteAsync(pipe, new Hello(ProbeWire.Version, "incompatible"), token);
@@ -54,6 +55,14 @@ internal sealed class ProbeHost(CalendarProbe calendar)
                 {
                     sent = calendar.Read(_epoch, mount.Token, mount.Frame, history);
                     await ProbeWire.WriteAsync(pipe, sent, token);
+                    var frame = await media.PublishAsync(sent.Mount, token);
+                    var pixel = frame.Frame switch
+                    {
+                        1 => "FFFF0000", 2 => "FF00FF00", 3 => "FFFFFF00", 4 => "FF0000FF",
+                        _ => throw new InvalidDataException("Unexpected frame sequence")
+                    };
+                    expected = new Observation(sent, frame.Producer, pixel);
+                    await ProbeWire.WriteAsync(pipe, frame, token);
                     try
                     {
                         var request = await ProbeWire.ReadAsync<Hello>(pipe, token);
@@ -68,11 +77,12 @@ internal sealed class ProbeHost(CalendarProbe calendar)
                 if (detached) await ProbeWire.WriteAsync(pipe, new Hello(ProbeWire.Version, "released"), token);
             }
             await client.WaitForExitAsync(token);
+            if (sent != null) await media.RetireAsync(scenario == "drop", token);
             _display.AssertDetached();
             string received = (await output).Trim();
             if (client.ExitCode != (scenario == "drop" ? 17 : 0) ||
                 (scenario == "wrong-version") != (sent is null) ||
-                (sent is null ? received.Length != 0 : JsonSerializer.Deserialize<Snapshot>(received) != sent))
+                (expected is null ? received.Length != 0 : JsonSerializer.Deserialize<Observation>(received) != expected))
                 throw new InvalidOperationException($"Invalid {scenario} response, exit={client.ExitCode}");
             Console.WriteLine($"{scenario} client={client.Id} {received}");
             return sent;
