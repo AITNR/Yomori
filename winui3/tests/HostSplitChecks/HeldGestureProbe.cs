@@ -1,0 +1,49 @@
+using Yomori.Backend.Windows;
+
+internal static class HeldGestureProbe
+{
+    public static void Run()
+    {
+        // Only a fake clock and a list of events. Never post input to Windows.
+        var events = new List<(string Kind, double X, double Y)>();
+        bool current = true;
+        HeldGesture Start(string? fail = null)
+        {
+            events.Clear();
+            return new(Guid.NewGuid(), 0, 0, 0, () => current, (action, x, y) =>
+            {
+                events.Add((action, x, y));
+                return action != fail;
+            });
+        }
+        void Require(bool success)
+        {
+            if (!success) throw new InvalidOperationException("Unexpected pointer sequence: " + string.Join(",", events));
+        }
+        var held = Start();
+        Require(held.Begin() == null && held.Update(40, 40, .5, .6, false) == null);
+        Require(held.Update(50, 10, 0, 0, false) == null && events.Count == 2);
+        Require(held.Update(90, 80, 1, .8, true) == "queued" && held.Finish() == null);
+        Require(events.SequenceEqual(new[] { ("down", 0d, 0d), ("move", .5, .6), ("move", 1d, .8), ("up", 1d, .8) }));
+        held = Start();
+        Require(held.Begin() == null && held.Check(399) == null && held.Check(400) == "cancelled");
+        Require(held.Update(401, 401, 1, 1, true) == null && events.Count == 2 && events[^1].Kind == "up");
+        held = Start();
+        Require(held.Begin() == null);
+        current = false;
+        Require(held.Check(1) == "cancelled" && events[^1].Kind == "up");
+        Require(Start().Begin() == "rejected" && events.Count == 0);
+        current = true;
+        held = Start();
+        Require(held.Begin() == null);
+        for (int i = 100; i < 6000; i += 100) Require(held.Update(i, i, 0, 0, false) == null);
+        Require(held.Check(6000) == "cancelled" && events.Count == 2);
+        foreach (var fault in new[] { "down", "move", "up" })
+        {
+            held = Start(fault);
+            Require((held.Begin() ?? held.Update(30, 30, 1, 1, true)) == "unknown" && held.Finish() == null);
+            Require(events.Count(e => e.Kind == "up") == 1);
+        }
+        Console.WriteLine("PASS pointer drag, final coordinates, stale move, focus loss, expiry, hard limit, failed down/move/up");
+    }
+}

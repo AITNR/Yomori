@@ -24,6 +24,13 @@ internal sealed class EmbeddedDesktop : IDisposable
         uint button = input.Kind == "left" ? 0x1000u : 0x2000u;
         return ManualInput.Pair(down => _client.SendMouse(button | (down ? 0x8000u : 0u), x, y));
     }
+    internal bool Pointer(Guid lease, string button, string action, double x, double y)
+    {
+        if (_client.State != RdpClientState.Connected || _width is 0 or > 65535 || _height is 0 or > 65535 ||
+            (action != "up" && !_direct && (_lease != lease || _window == null))) return false;
+        uint flags = action == "move" ? 0x0800u : (button == "left" ? 0x1000u : 0x2000u) | (action == "down" ? 0x8000u : 0u);
+        return _client.SendMouse(flags, (ushort)Math.Round(x * (_width - 1)), (ushort)Math.Round(y * (_height - 1)));
+    }
     private string? _displayError;
     public void Start(GraphicsTarget target, string password)
     {

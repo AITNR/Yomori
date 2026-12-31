@@ -39,6 +39,11 @@ public sealed class GraphicsSession : IDisposable
         catch { Interlocked.CompareExchange(ref _pending, null, pending); throw; }
         return pending.Completion.Task;
     }
+    public bool TrackGesture(Guid operation, Guid lease, int peer, ManualGesture gesture)
+    {
+        if (!Owns(lease) || Volatile.Read(ref _pending)?.Id != operation || _pump.IsCompleted) return false;
+        return _send.Writer.TryWrite(new("track", _lease, gesture.Issued, operation, peer, gesture));
+    }
     private bool _requested, _closing;
     private readonly int _pid;
     public GraphicsTarget Target { get; }

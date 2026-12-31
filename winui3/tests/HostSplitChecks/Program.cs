@@ -39,6 +39,7 @@ try
         await rival.WaitForExitAsync(ct);
         if (rival.ExitCode != 0) throw new InvalidOperationException("Concurrent owner was not rejected");
     }
+    HeldGestureProbe.Run();
     var calendar = new CalendarProbe(root);
     await using var media = new MediaProbe();
     await media.ConnectAsync(ct);

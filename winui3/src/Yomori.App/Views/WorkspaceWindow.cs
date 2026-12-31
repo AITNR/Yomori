@@ -78,7 +78,7 @@ internal sealed partial class WorkspaceWindow : Window
         _launch.Children.Add(_graphics);
         _launch.Children.Add(Text(13, "允许手动启动独立的 ActiveX 或 FreeRDP 图形进程。连接前核对目标，工作区没有凭据时由 Windows 询问。关闭界面只解除显示。"));
         _launch.Children.Add(_manualAccess);
-        _launch.Children.Add(Text(13, "仅在单路纹理窗口中手动开启后才能发送点击和单键。多画面保持只读，失焦后需重新开启。"));
+        _launch.Children.Add(Text(13, "在单路纹理窗口中手动开启后才能发送点击和单键，可另外开启鼠标拖动和长按。多画面保持只读，失焦后需重新开启。"));
         _launch.Children.Add(_desktop);
         _launch.Children.Add(Text(13, "读取工作区 desktop-target.json。连接前显示目标，登录由系统客户端确认，关闭界面或退出后端均保留系统窗口。"));
         _launch.Children.Add(ButtonFor("启动独立后端", LaunchAsync));

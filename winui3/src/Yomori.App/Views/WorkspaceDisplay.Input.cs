@@ -11,9 +11,11 @@ internal sealed partial class WorkspaceDisplay
 {
     private void AttachManualControl(StackPanel bar, Grid root, WorkspaceTile tile)
     {
-        var enable = new ToggleSwitch { Header = "手动输入", OffContent = "只读", OnContent = "点击和单键" };
+        var enable = new ToggleSwitch { Header = "手动输入", OffContent = "只读", OnContent = "已允许" };
+        var drag = new ToggleSwitch { Header = "拖动和长按", IsEnabled = false };
         var feedback = new TextBlock { VerticalAlignment = VerticalAlignment.Center, MaxWidth = 560, TextWrapping = TextWrapping.Wrap };
         bar.Children.Add(enable);
+        bar.Children.Add(drag);
         bar.Children.Add(feedback);
         bool busy = false, focused = false;
         long generation = 0;
@@ -25,6 +27,8 @@ internal sealed partial class WorkspaceDisplay
         enable.Toggled += (_, _) =>
         {
             generation++;
+            drag.IsEnabled = enable.IsOn;
+            if (!enable.IsOn) drag.IsOn = false;
             if (enable.IsOn && (!focused || !tile.CanInput))
             {
                 enable.IsOn = false;
@@ -33,6 +37,29 @@ internal sealed partial class WorkspaceDisplay
             }
             feedback.Text = enable.IsOn ? "仅发送鼠标左右点击、字母、数字、方向键、回车、空格、Tab 和退格。" : "只读";
         };
+        drag.Toggled += (_, _) =>
+        {
+            generation++;
+            feedback.Text = drag.IsOn ? "按住鼠标左右键可拖动，最多 6 秒。失焦、离开画面或停更时自动松开。" : "仅点击和单键";
+        };
+        uint? pointerId = null;
+        double latestX = 0, latestY = 0;
+        bool released = false;
+        void Track(PointerRoutedEventArgs e, bool end)
+        {
+            if (pointerId != e.Pointer.PointerId || released) return;
+            var panel = tile.Picture;
+            var position = e.GetCurrentPoint(panel).Position;
+            double x = position.X / panel.ActualWidth, y = position.Y / panel.ActualHeight;
+            if (x is >= 0 and <= 1 && y is >= 0 and <= 1) (latestX, latestY) = (x, y);
+            else end = true;
+            released = end;
+            e.Handled = true;
+        }
+        tile.Picture.PointerMoved += (_, e) => Track(e, false);
+        tile.Picture.PointerReleased += (_, e) => Track(e, true);
+        tile.Picture.PointerCanceled += (_, e) => { if (pointerId == e.Pointer.PointerId) released = true; };
+        tile.Picture.PointerCaptureLost += (_, e) => { if (pointerId == e.Pointer.PointerId) released = true; };
         async Task SendAsync(string kind, double x, double y, int key)
         {
             if (busy || _closed || !enable.IsOn || !focused) return;
@@ -42,7 +69,25 @@ internal sealed partial class WorkspaceDisplay
             try
             {
                 var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-                await tile.SendAsync(op, new ManualGesture(hwnd.ToInt64(), Environment.TickCount64, kind, x, y, key));
+                var completion = tile.SendAsync(op, new ManualGesture(hwnd.ToInt64(), Environment.TickCount64, kind, x, y, key));
+                if (kind is "hold-left" or "hold-right")
+                {
+                    int sequence = 0;
+                    try
+                    {
+                        while (!completion.IsCompleted && !_closed && focused && generation == issued && tile.CanInput)
+                        {
+                            if (await Task.WhenAny(completion, Task.Delay(40)) == completion || _closed || !focused ||
+                                generation != issued || !tile.CanInput) break;
+                            bool end = released;
+                            await tile.SendAsync(op, new ManualGesture(hwnd.ToInt64(), Environment.TickCount64,
+                                end ? "release" : "track", latestX, latestY), ++sequence);
+                            if (end) break;
+                        }
+                    }
+                    finally { await completion; }
+                }
+                else await completion;
                 if (!_closed && generation == issued) feedback.Text = "按下和释放已投递，请查看远程画面确认效果。";
             }
             catch (Exception ex)
@@ -58,7 +103,7 @@ internal sealed partial class WorkspaceDisplay
         }
         tile.Picture.PointerPressed += async (_, e) =>
         {
-            if (!enable.IsOn || !focused || e.KeyModifiers != VirtualKeyModifiers.None) return;
+            if (!enable.IsOn || !focused || busy || e.KeyModifiers != VirtualKeyModifiers.None) return;
             var panel = tile.Picture;
             var point = e.GetCurrentPoint(panel);
             var left = point.Properties.IsLeftButtonPressed;
@@ -66,7 +111,17 @@ internal sealed partial class WorkspaceDisplay
             double x = point.Position.X / panel.ActualWidth, y = point.Position.Y / panel.ActualHeight;
             if (x is < 0 or > 1 || y is < 0 or > 1) return;
             e.Handled = true;
-            await SendAsync(left ? "left" : "right", x, y, 0);
+            if (!drag.IsOn) { await SendAsync(left ? "left" : "right", x, y, 0); return; }
+            var pointer = e.Pointer;
+            if (!panel.CapturePointer(pointer)) { feedback.Text = "无法捕获指针，未发送操作。"; return; }
+            pointerId = pointer.PointerId;
+            (latestX, latestY, released) = (x, y, false);
+            try { await SendAsync(left ? "hold-left" : "hold-right", x, y, 0); }
+            finally
+            {
+                pointerId = null;
+                if (!_closed && panel.IsLoaded) panel.ReleasePointerCapture(pointer);
+            }
         };
         root.PreviewKeyDown += async (_, e) =>
         {

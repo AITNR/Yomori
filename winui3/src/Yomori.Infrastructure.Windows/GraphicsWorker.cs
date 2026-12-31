@@ -49,7 +49,9 @@ public static class GraphicsWorker
         Workspace.CheckPath(logs);
         FailureLog.Configure(logs, logs);
         owner.EnableRaisingEvents = true;
-        owner.Exited += (_, _) => Environment.Exit(4);
+        // Let the STA release a held button and drain its final messages first.
+        // A blocked credential prompt still needs an independent exit deadline.
+        owner.Exited += async (_, _) => { await Task.Delay(1000).ConfigureAwait(false); Environment.Exit(4); };
         if (owner.HasExited) return 4;
         using var desktop = new GraphicsDesktop(target);
         GraphicsStatus? last = null;
@@ -77,9 +79,17 @@ public static class GraphicsWorker
                         desktop.Connect(root);
                     }
                     else if (command.Kind == "gesture")
-                        Report(new("receipt", Receipt: command.Operation, Delivery: desktop.Gesture(command)));
+                    {
+                        if (desktop.Gesture(command) is { } outcome)
+                            Report(new("receipt", Receipt: command.Operation, Delivery: outcome));
+                    }
+                    else if (command.Kind == "track")
+                    {
+                        if (desktop.Track(command) is { } receipt) Report(receipt);
+                    }
                     else desktop.Apply(command);
                 }
+                if (desktop.CheckHold() is { } completed) Report(completed);
                 if (!desktop.Created && Environment.TickCount64 - started >= 60000) return 0;
                 if (desktop.Pump() is { } status) Report(status);
                 Thread.Sleep(desktop.Created ? 16 : 50);
@@ -144,10 +154,39 @@ public static class GraphicsWorker
             if (!_surface.Connect(null)) throw new InvalidOperationException("远程桌面控件拒绝连接。");
             Created = true;
         }
-        public string Gesture(GraphicsControl message)
+        private HeldGesture? _hold;
+        private GraphicsStatus? EndHold(string? delivery)
+        {
+            if (_hold == null || delivery == null) return null;
+            var id = _hold.Operation;
+            _hold = null;
+            return new("receipt", Receipt: id, Delivery: delivery);
+        }
+        public GraphicsStatus? CheckHold() => EndHold(_hold?.Check(Environment.TickCount64));
+        public GraphicsStatus? Track(GraphicsControl message)
+        {
+            if (_hold == null || _hold.Operation != message.Operation || message.Lease != _lease ||
+                message.Gesture is not { Kind: "track" or "release" } update || !ManualInput.Current(update, message.Peer)) return null;
+            return EndHold(_hold.Update(Environment.TickCount64, update.Issued, update.X, update.Y, update.Kind == "release"));
+        }
+        public string? Gesture(GraphicsControl message)
         {
             if (!Created || message.Gesture is not { } input || message.Lease == Guid.Empty || _lease != message.Lease ||
                 Environment.TickCount64 - _renewed >= 6000 || !ManualInput.Current(input, message.Peer)) return "rejected";
+            if (_hold != null || input.Kind is "track" or "release") return "rejected";
+            if (input.Kind is "hold-left" or "hold-right")
+            {
+                string button = input.Kind[5..];
+                _hold = new(message.Operation, input.Issued, input.X, input.Y,
+                    () => _lease == message.Lease && Environment.TickCount64 - _renewed < 6000 &&
+                        ManualInput.Focused(input.Window, message.Peer) &&
+                        (_embedded != null || (_capture && _surface.IsLoginComplete && _surface.InputEnabled)),
+                    (action, x, y) => _embedded != null ? _embedded.Pointer(message.Lease, button, action, x, y) :
+                        _surface.SendPointer(action, button, x, y, 0, null));
+                var result = _hold.Begin();
+                if (result != null) _hold = null;
+                return result;
+            }
             uint scan = input.Kind == "key" ? ManualInput.MapVirtualKeyW((uint)input.Key, 4) : 0;
             if (input.Kind == "key" && (scan & 0xff) == 0) return "rejected";
             if (_embedded != null) return _embedded.Gesture(input, scan, _lease);
@@ -192,6 +231,7 @@ public static class GraphicsWorker
         }
         public void Dispose()
         {
+            _hold?.Finish();
             _embedded?.Dispose();
             _surface.Dispose();
             if (_window != IntPtr.Zero && NativeMethods.IsWindow(_window)) NativeMethods.DestroyWindow(_window);

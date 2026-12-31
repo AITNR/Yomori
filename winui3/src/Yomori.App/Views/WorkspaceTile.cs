@@ -29,11 +29,11 @@ internal sealed class WorkspaceTile
     internal SwapChainPanel Picture => _panel;
     internal bool CanInput => !_observer && !_closed && !_failed && _mounted && _panel.IsLoaded && _panel.Visibility == Visibility.Visible &&
         (_target.Mode == "direct_gpu" ? _verified : _capture?.PresentedFrames > 0);
-    internal async Task SendAsync(Guid operation, ManualGesture gesture)
+    internal async Task SendAsync(Guid operation, ManualGesture gesture, int? sequence = null)
     {
         if (!CanInput) throw new InvalidOperationException("当前窗口还没有可操作的画面。");
         var command = new Command("manual-input", operation, Enabled: true, Channel: _target.Channel,
-            Instance: _target.Instance, Lease: _lease, Binding: _binding, Gesture: gesture);
+            Instance: _target.Instance, Lease: _lease, Binding: _binding, Gesture: gesture, Index: sequence);
         var reply = await _client.SendAsync(command, Epoch);
         if (reply.Error is { } error) throw new InvalidOperationException(error.Message + " " + error.Action);
     }
