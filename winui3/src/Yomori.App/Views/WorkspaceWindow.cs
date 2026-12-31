@@ -15,6 +15,7 @@ internal sealed partial class WorkspaceWindow : Window
     private readonly Guid _id;
     private readonly HostClient _client;
     private readonly CancellationTokenSource _closed = new();
+    private readonly ContentControl _sessionActions = new();
     private readonly TextBlock _state = Text(14);
     private readonly TextBlock _message = Text(14);
     private readonly WinButton _cancelExit = new() { Content = "任务全部成功，即将退出工作区 · 取消本次自动退出", Visibility = Visibility.Collapsed };
@@ -76,8 +77,9 @@ internal sealed partial class WorkspaceWindow : Window
         body.Children.Add(_detailTitle);
         body.Children.Add(_detail);
         body.Children.Add(_findingText);
-        body.Children.Add(Row(ButtonFor("重新接入", RefreshAsync), ButtonFor("查询上次操作", QueryAsync),
-            ButtonFor("仅退出界面", CloseAsync)));
+        _sessionActions.Content = Row(ButtonFor("重新接入", RefreshAsync), ButtonFor("查询上次操作", QueryAsync),
+            ButtonFor("仅退出界面", CloseAsync));
+        body.Children.Add(_sessionActions);
         _startup.Content = _launch;
         body.Children.Add(_startup);
         _launch.Children.Add(_allow);
@@ -201,6 +203,7 @@ internal sealed partial class WorkspaceWindow : Window
     {
         if (_busy || _closed.IsCancellationRequested) return;
         _busy = true;
+        _sessionActions.IsEnabled = false;
         if (!polling) _commands.IsEnabled = _startup.IsEnabled = false;
         try { await action(); }
         catch (Exception ex) when (!_closed.IsCancellationRequested)
@@ -227,7 +230,7 @@ internal sealed partial class WorkspaceWindow : Window
             _busy = false;
             if (!_closed.IsCancellationRequested)
             {
-                _startup.IsEnabled = true;
+                _sessionActions.IsEnabled = _startup.IsEnabled = true;
                 _commands.IsEnabled = _connected && !_unconfirmed.HasValue;
                 _rendering = true;
                 _automatic.IsOn = _view?.Automatic ?? false;
@@ -604,7 +607,10 @@ internal sealed partial class WorkspaceWindow : Window
         _runs.SelectedIndex = Array.IndexOf(_runIds, batch);
         await ShowRunAsync(View.Position.Epoch);
         if (_shownRun == batch && !selected.Read)
+        {
             await SendAsync(new("read-notice", Guid.NewGuid(), Target: selected.Id));
+            if (_noticeRows.Any(n => n.Id == selected.Id && n.Read)) _message.Text = "已将所选通知标记为已读。";
+        }
     }
     private async Task ReadNoticeAsync()
     {

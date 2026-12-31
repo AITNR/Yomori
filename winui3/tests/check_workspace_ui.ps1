@@ -91,6 +91,7 @@ if ($Mode -eq 'notice') {
     $null = Wait-WorkspaceElement $main ("批次详情 · " + $Batch)
     Invoke-WorkspaceButton '收起记录'
     Invoke-WorkspaceButton '查看通知对应批次'
+    $null = Wait-WorkspaceElement $main '已将所选通知标记为已读。'
     $null = Wait-WorkspaceElement $main ("批次详情 · " + $Batch)
 }
 if ($Mode -in @('normal', 'reopen', 'notice')) { Invoke-WorkspaceButton '仅退出界面' }

@@ -8,34 +8,29 @@ code:
     - winui3/src/Yomori.App/Models/ChannelScope.cs
     - winui3/src/Yomori.App/Services/Scripting/ScriptSubtaskService.cs
     - winui3/src/Yomori.App/Services/SubtaskWindowCapture.cs
-    - winui3/src/Yomori.App/Views/TasksPage.SubtaskScreenshot.cs
+    - winui3/src/Yomori.App/Views/TaskEditorControl.SubtaskScreenshot.cs
     - winui3/src/Yomori.App/Application/Editing/ChannelRemovalPlan.cs
-    - winui3/src/Yomori.App/Application/Editing/ApplyTaskToggles.cs
+    - winui3/src/Yomori.App/Views/TaskWorkspacePage.Library.cs
     - winui3/src/Yomori.App/ViewModels/MainViewModel.ChannelRemoval.cs
     - winui3/tests/RunnerMemoryChecks/ChannelRemovalChecks.cs
     - winui3/tests/RunnerMemoryChecks/TaskMoveChecks.cs
-    - winui3/src/Yomori.App/Application/Editing/TaskListEdits.cs
-    - winui3/src/Yomori.App/Application/Editing/TaskMoves.cs
+    - winui3/src/Yomori.App/Views/TaskWorkspacePage.Queues.cs
+    - winui3/src/Yomori.App/Application/Editing/TaskEditHistory.cs
     - winui3/src/Yomori.App/Models/TaskScopePlanner.cs
     - winui3/tests/RunnerMemoryChecks/TaskEditingChecks.cs
 ---
 
 # 新加的任务为什么显示在最后？
 
-先看 `TaskListEdits.InsertDraft`。它按任务总数给草稿分配新的 `Order`，再用当前通道里仍有效的选中项决定集合插入位置。这两件事并不相同。
+普通入口的任务库和时段队列分别追加。保存新定义时，TaskLibrarySession.Save 调用 Library.Add。向时段添加已有任务时，AddEntriesAsync 按勾选顺序调用 Entries.AddRange。选中原有任务不会改变追加位置。需要调整某次执行顺序时，在相应时段的通道队列中移动条目。
 
-例如已有 A、B，选中 A 新增 X，底层集合可以是 **A、X、B**，按 `Order` 展示和执行仍是 **A、B、X**。这是兼容行为，不能用集合下标代替执行序号。修改排序需求时同时检查 `TaskEditingChecks.DraftInsertionAndAccess` 和 `TaskScopePlanner`，不要只改列表显示。
-
-
-任务定义使用独立表单，草稿只在明确保存时写入任务库。子任务支持添加、编辑、删除、排序及最近 20 步撤销。布局切换不占撤销记录。
+先检查任务定义，再看对应日期、时段和通道。普通入口由 `TaskLibrarySession.Create` 建草稿，确认保存后写入任务库。时段中的队列通过任务编号引用定义。新增定义后，还需要把它加入要执行的通道队列。队列里的等待项没有任务编号。
 
 ## 跨通道移动与撤销
 
-- `Reorder` 只接受当前通道普通任务的完整排列。多一个副本、缺一项或混入收尾任务，都不能按这份顺序写回。
-- `Move` 核对原通道的归属，再通过 `MoveToScope` 调整。`CaptureRestore` 为失败回滚保留原对象、顺序和通道信息。保存失败后的恢复不是一次新的用户撤销。
-- `TaskMoves.cs` 将编排撤销限制为最近 20 步。回归时检查任务和子任务的位置、跨通道返回后的原通道和原顺序；不要把多画面布局写入这份历史。
-
-运行中修改启用状态，要分别走专用开关和通用配置补丁的准入判断，不能因两者最终都写布尔值就默认许可相同。写盘失败时还要检查[配置回滚](../application/save.mdx)。
+- 普通入口从 `TaskWorkspacePage.Queues.cs` 追踪添加、拖放和上下移动，通过 `CalendarEditor` 检查当前编辑的规则和保存修订。日历撤销与 `TaskEditHistory` 分别保留最近 20 步。
+- 独立工作区从 `TaskWorkspacePage.Workspace.cs` 和 `WorkspaceWindow.Calendar.cs` 检查入口。后台通过 `CalendarEdits.cs` 复核修订和上一次编辑编号。撤销恢复原任务、通道和顺序，保留当前自动运行设置。多画面布局不占任务撤销记录。
+- 用两个窗口编辑同一任务，确认较早的草稿不会覆盖新修订。写入已受理但界面刷新失败时，先按原操作编号查询。另见[配置回滚](../application/save.mdx)。
 
 ## 删除通道后，为什么要等保存成功再释放连接？
 

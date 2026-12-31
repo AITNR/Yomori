@@ -15,8 +15,8 @@ Yomori 在进程内分离界面和业务。`Yomori.App` 引用 `Yomori.Core`，�
 
 以“开始任务”为例，先看 `winui3/src/Yomori.App/App.xaml.cs` 怎样组装对象，再追这一条链：
 
-1. **调用入口**：页面通过页面契约接收交互；MCP 将请求交给 `McpTaskStart` 或 `McpQueue`。不要从页面或协议处理器反查全局主 VM。
-2. **业务**：`Yomori.App/Application` 中的用例持有跨步骤状态。`McpRunPort` 使用已有的 `owner.Runs`，并不另建队列。可独立计算的规则放到 Core，如 `Domain/Runs` 下的派发与结算判断。
+1. **调用入口**。普通入口的 MCP 通过 `McpCalendarPort` 预览和启动时段，使用 `McpLiveRuns` 查询运行证据并请求停止。独立工作区仅在授权时通过 `WorkspaceMcp` 接收本机请求。
+2. **业务**。普通入口保留原有运行所有者。独立工作区的 `HostState` 统一处理管道、日历和 MCP 请求，`RunOwner` 管理运行批次。两者使用隔离的数据目录和各自的操作记录。
 3. **能力接口**：用例只请求检查、写命令、发布等必要能力。先看调用方实际需要什么，再决定是否扩展接口。
 4. **适配实现**：主 VM 仍负责界面投影和真实宿主接线；`RunChannelCoreAsync`、代理网关及本机脚本运行器提供实际执行能力。新业务分支不要仅为复用这些能力而写回主 VM。
 
