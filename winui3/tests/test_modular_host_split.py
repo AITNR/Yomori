@@ -141,6 +141,32 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn('_display.AssertFailedRelease()', visit)
         self.assertIn('await _child.WaitForExitAsync(ct)', read_csharp(host / "MediaProbe.cs", keep_literals=False))
 
+    def test_response_loss_and_restart_share_the_verified_pipe_without_media(self):
+        host = TESTS / "HostSplitChecks"
+        session = read_csharp(host / "ClientSession.cs", keep_literals=True)
+        self.assertIn('PipeOptions.CurrentUserOnly', session)
+        self.assertLess(session.index('ProbeWire.CheckPeer(pipe, client'), session.index('await exercise('))
+        self.assertIn('ControlProbe.CheckAsync(root, ct)', read_csharp(host / "Program.cs", keep_literals=False))
+        probe = read_csharp(host / "ControlProbe.cs", keep_literals=True)
+        self.assertLess(probe.index('await HandleAsync(request, ct)'), probe.index('pipe.Dispose()'))
+        self.assertLess(probe.index('request.Epoch != _epoch'), probe.index('_accepted.Add(id, request)'))
+        self.assertLess(probe.index('previous != request'), probe.index('calendar.TickAsync(replay: false, owner)'))
+        self.assertEqual(probe.count('calendar.TickAsync('), 1)
+        self.assertNotRegex(probe, r'\b(?:MediaProbe|DisplayProbe|FrameOffer|SurfaceMountToken)\b')
+        client = read_csharp(TESTS / "HostSplitClient/ControlClient.cs", keep_literals=True)
+        self.assertIn('await pipe.ReadAsync(first, ct) == 0', client)
+        self.assertLess(client.index('await Exchange(query, "found")'), client.index('await Exchange(start, "duplicate")'))
+
+    def test_control_timing_is_client_measured_and_excludes_warmup(self):
+        probe = read_csharp(TESTS / "HostSplitChecks/ControlProbe.cs", keep_literals=True)
+        client = read_csharp(TESTS / "HostSplitClient/ControlClient.cs", keep_literals=True)
+        self.assertIn('attempt <= 50', probe)
+        self.assertIn('attempt is 2 or 3 or 4', probe)
+        self.assertIn('i = -10; i < 200;', client)
+        self.assertIn('if (i >= 0)', client)
+        self.assertIn('Stopwatch.GetElapsedTime(connected)', client)
+        self.assertIn('p50 = Rank(.50), p95 = Rank(.95), max = sorted[^1], values', probe)
+
     def test_wgc_uses_only_the_owned_fixture_and_checks_new_pixels(self):
         native = (TESTS / "host_split_wgc.cpp").read_text(encoding="utf-8-sig")
         self.assertIn("if (argc != 1) return 1;", native)

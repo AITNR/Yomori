@@ -8,6 +8,11 @@ using Microsoft.Win32.SafeHandles;
 // Only the two isolated test executables share these messages. No production commands.
 internal sealed record Hello(int Version, string Action);
 internal sealed record RunState(string Batch, string Claim, string Status, int Starts, int Finishes);
+internal sealed record ControlHello(int Version, int HostPid, Guid Epoch);
+internal sealed record ControlRequest(Guid Epoch, Guid Operation, string Action, string Target);
+internal sealed record ControlReply(Guid Operation, string Outcome, RunState? Run = null, int Index = 0);
+internal sealed record ControlReport(Guid Epoch, Guid Operation, RunState Run, double RestoreMs,
+    double[] Queries, double[] Bookmarks);
 internal sealed record NoticeHistory(string PreviousId, string? TaskId, string? ChannelId, string? BatchId, int Unread);
 internal sealed record Snapshot(int HostPid, Guid Epoch, string Batch, string Claim,
     string Status, int Starts, int Finishes, long Connection, long Mount, long SimulatedFrame, NoticeHistory History);
@@ -25,7 +30,7 @@ internal sealed record FrameOffer(int Producer, Guid Resource, int Frame, bool S
 
 internal static class ProbeWire
 {
-    internal const int Version = 6;
+    internal const int Version = 7;
     internal const int MaxBytes = 4096;
 
     [DllImport("kernel32.dll", SetLastError = true)]

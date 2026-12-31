@@ -1,43 +1,15 @@
-using System.Diagnostics;
-using System.IO.Pipes;
 using System.Text.Json;
 
 internal sealed class ProbeHost(CalendarProbe calendar, MediaProbe media)
 {
     private readonly Guid _epoch = Guid.NewGuid();
     private readonly DisplayProbe _display = new();
-    private readonly string _client = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
-        "..", "client", "HostSplitClient.exe"));
 
     internal async Task<Snapshot?> VisitAsync(string scenario, NoticeHistory history, CancellationToken ct)
     {
         if (!_display.ReleaseFailed) _display.AssertDetached();
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(20));
-        var token = timeout.Token;
-        string name = $"yomori-test-{Guid.NewGuid():N}";
-        using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
-            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-        using var client = Process.Start(new ProcessStartInfo(_client)
+        return await ClientSession.RunAsync<Snapshot?>(scenario, ct, async (client, pipe, output, token) =>
         {
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            ArgumentList = { name, Environment.ProcessId.ToString(), scenario }
-        }) ?? throw new InvalidOperationException("Cannot start test client");
-        try
-        {
-            var output = client.StandardOutput.ReadToEndAsync(token);
-            await pipe.WaitForConnectionAsync(token);
-            ProbeWire.CheckPeer(pipe, client, _client);
-            using (var wrongPeer = Process.GetCurrentProcess())
-            {
-                try
-                {
-                    ProbeWire.CheckPeer(pipe, wrongPeer, Environment.ProcessPath!);
-                    throw new InvalidOperationException("Accepted an unrelated process as the client");
-                }
-                catch (UnauthorizedAccessException) { }
-            }
             var hello = await ProbeWire.ReadAsync<Hello>(pipe, token);
             Snapshot? sent = null;
             Observation? expected = null;
@@ -130,10 +102,6 @@ internal sealed class ProbeHost(CalendarProbe calendar, MediaProbe media)
             Console.WriteLine($"{scenario} client={client.Id} {received}");
             if (scenario == "blocked") Console.WriteLine("PASS reattach denied after media exit, input pending, GPU ReleaseFailed");
             return sent;
-        }
-        finally
-        {
-            if (!client.HasExited) client.Kill();
-        }
+        });
     }
 }

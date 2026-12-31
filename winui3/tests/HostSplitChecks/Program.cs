@@ -107,6 +107,7 @@ try
     }
     DisplayProbe.CheckReleaseBarriers();
     await CalendarProbe.CheckRepeatedTicksAsync(root, ct);
+    await ControlProbe.CheckAsync(root, ct);
     if (AppDomain.CurrentDomain.GetAssemblies().Any(a => a.GetName().Name is "Microsoft.WinUI" or "Yomori.App" or "Yomori"))
         throw new InvalidOperationException("Probe loaded the production frontend");
     Console.WriteLine("PASS isolated owner, timer, V2 claim, simulated execution, detach, drop, replay and reattach");
