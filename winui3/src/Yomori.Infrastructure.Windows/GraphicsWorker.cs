@@ -76,6 +76,8 @@ public static class GraphicsWorker
                         Report(new("authorizing"));
                         desktop.Connect(root);
                     }
+                    else if (command.Kind == "gesture")
+                        Report(new("receipt", Receipt: command.Operation, Delivery: desktop.Gesture(command)));
                     else desktop.Apply(command);
                 }
                 if (!desktop.Created && Environment.TickCount64 - started >= 60000) return 0;
@@ -141,6 +143,18 @@ public static class GraphicsWorker
             if (!_capture) _surface.PrepareHiddenConnect();
             if (!_surface.Connect(null)) throw new InvalidOperationException("远程桌面控件拒绝连接。");
             Created = true;
+        }
+        public string Gesture(GraphicsControl message)
+        {
+            if (!Created || message.Gesture is not { } input || message.Lease == Guid.Empty || _lease != message.Lease ||
+                Environment.TickCount64 - _renewed >= 6000 || !ManualInput.Current(input, message.Peer)) return "rejected";
+            uint scan = input.Kind == "key" ? ManualInput.MapVirtualKeyW((uint)input.Key, 4) : 0;
+            if (input.Kind == "key" && (scan & 0xff) == 0) return "rejected";
+            if (_embedded != null) return _embedded.Gesture(input, scan, _lease);
+            if (!_capture || !_surface.IsLoginComplete || !_surface.InputEnabled) return "rejected";
+            return ManualInput.Pair(down => input.Kind == "key"
+                ? _surface.SendKey(input.Key, (int)scan, down, 0, null)
+                : _surface.SendPointer(down ? "down" : "up", input.Kind, input.X, input.Y, 0, null));
         }
         public void Apply(GraphicsControl message)
         {

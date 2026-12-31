@@ -75,14 +75,14 @@ internal sealed partial class HostState : IDisposable
         if (!_gate.Wait(0)) return false;
         try
         {
-            if (_packages.Busy || _owner.ActiveBatch != null || _active.HasValue || ShuttingDown || _surfaces.Count > 0) return false;
+            if (_inputOperation.HasValue || _packages.Busy || _owner.ActiveBatch != null || _active.HasValue || ShuttingDown || _surfaces.Count > 0) return false;
             _maintenance = ShuttingDown = true;
             return true;
         }
         finally { _gate.Release(); }
     }
     private Cursor Position => new(Epoch, _sequence);
-    private bool Unresolved(Entry entry) => entry.State is "pending" or "uncertain" ||
+    private bool Unresolved(Entry entry) => (entry.State == "pending" && _inputOperation != entry.Intent.Operation) || entry.State == "uncertain" ||
         (entry.State == "transferring" && (!_packages.Busy || _packages.View?.Operation != entry.Intent.Operation)) ||
         (entry.State == "running" && _active != entry.Intent.Operation);
     private Guid? FirstUnresolved => _entries.Values.Where(Unresolved).Select(e => (Guid?)e.Intent.Operation).Order().FirstOrDefault();
@@ -174,6 +174,7 @@ internal sealed partial class HostState : IDisposable
     }
     internal async Task<Reply> DispatchAsync(Request request, int peer, CancellationToken wait)
     {
+        if (request.Command?.Method == "manual-input") return await ManualAsync(request, peer, wait);
         await _gate.WaitAsync(wait);
         try
         {
@@ -181,7 +182,7 @@ internal sealed partial class HostState : IDisposable
             var c = request.Command;
             if (request.Epoch != Epoch) return Failure(id, "resync", "identity", "后端已重启。", "请重新读取快照。");
             if (ShuttingDown) return Failure(id, "closing", "admission", "后端正在退出。", "请稍后重连。");
-            if (id == Guid.Empty || c == null || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
+            if (id == Guid.Empty || c == null || c.Gesture != null || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
                 c.Channel?.Length > 64 || c.FromChannel?.Length > 64 || c.Scope?.Length > 10 || c.Version?.Length > 64 || c.Child?.Length > 64 ||
                 c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > 120 || c.Executable?.Length > 180 || c.Time?.Length > 5)
                 return Failure(id, "invalid", "request", "无效请求。", "请核对参数。");
@@ -208,9 +209,12 @@ internal sealed partial class HostState : IDisposable
                     return _entries.TryGetValue(c.Operation, out var record) ? Describe(id, record) :
                         Failure(id, "unknown", "lookup", "没有找到操作记录。", "请核对原操作 ID，不能据此推断未执行。");
                 case "acknowledge-interruption":
+                    if (_inputOperation.HasValue) return Busy(id);
                     if (!_entries.TryGetValue(c.Operation, out var prior) || c.Enabled != true ||
                         c.Target != prior.Run?.Batch || _active.HasValue || _owner.ActiveBatch != null)
                         return Failure(id, "invalid", "recovery", "记录或批次不匹配。", "请先核实原操作和进程。");
+                    if (prior.Intent.Method == "manual-input" && _surfaces.ContainsKey(prior.Intent.Instance))
+                        return Failure(id, "busy", "input", "原输入的释放结果未知。", "请先断开该工作区画面并核实远端按键状态。");
                     if (prior.State == "acknowledged") return new(id, Position, Run: prior.Run);
                     if (!Unresolved(prior)) return Failure(id, "stale", "recovery", "记录无需处置。", "请刷新。");
                     // Never manufacture a successful settlement, retry the write, or free a calendar claim.
@@ -305,7 +309,7 @@ internal sealed partial class HostState : IDisposable
                     var files = _workspace.Programs().Order(StringComparer.OrdinalIgnoreCase).Skip(c.Offset).Take(Protocol.PageSize + 1).ToArray();
                     return new(id, Position, Scripts: files.Take(Protocol.PageSize).ToArray(), More: files.Length > Protocol.PageSize);
                 case "prepare-shutdown": case "resume": case "shutdown":
-                    if (_packages.Busy || (_owner.ActiveBatch != null && c.Method != "resume") || (_blocked && c.Method == "resume")) return Busy(id);
+                    if (_inputOperation.HasValue || _packages.Busy || (_owner.ActiveBatch != null && c.Method != "resume") || (_blocked && c.Method == "resume")) return Busy(id);
                     if (c.Method == "shutdown" && !_maintenance)
                         return Failure(id, "prepare-first", "shutdown", "请先进入维护状态。", "先发送 prepare-shutdown。");
                     if (c.Method == "resume") File.Delete(_holdPath);
@@ -358,7 +362,7 @@ internal sealed partial class HostState : IDisposable
                 _config.Channels().Select(c => new ProfileChannel(c.Id, c.Name, c.Enabled, c.Credential, c.Host, c.Account, c.Width, c.Height)).ToArray(), _config.TaskNotices, _config.AnalyzeLogs, _config.ModelInstalled, _config.UpdateChannel, _config.ScriptMirror,
                 new(_config.Startup.Status(), _config.WizardPending, _config.UploadChoice, false, McpMode, Environment.ProcessId,
                     _started, _entries.Values.Count(Unresolved), _surfaces.Values.Count(s => s.View.Mounted), _agent != null, DesktopAllowed), _config.AnalyzeHistory),
-            _surfaces.Values.Select(s => s.View).ToArray(), _allowGraphics, _packages.View);
+            _surfaces.Values.Select(s => s.View).ToArray(), _allowGraphics, _packages.View, AllowInput);
         return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);
     }
     private Reply Busy(Guid id) => Failure(id, "busy", "admission", "当前有任务或处于维护状态。", "请先核对当前批次及维护状态。");
@@ -367,7 +371,7 @@ internal sealed partial class HostState : IDisposable
         if (c.Operation == Guid.Empty) return Failure(id, "missing-operation", "admission", "缺少操作 ID。", "请为本次意图生成唯一 ID。");
         if (_entries.TryGetValue(c.Operation, out var prior))
             return prior.Intent == c ? Describe(id, prior) : Failure(id, "conflict", "admission", "操作 ID 与原参数冲突。", "请先查询原操作。");
-        if (_maintenance || _blocked || (_active != null && c.Method != "read-notice")) return Busy(id);
+        if (_inputOperation.HasValue || _maintenance || _blocked || (_active != null && c.Method != "read-notice")) return Busy(id);
         if (_packages.Busy && c.Method is "profile" or "remove-channel" or "package-inspect" or "package-check" or "package-install" or "update-check") return Busy(id);
         if (c.Method is "package-inspect" or "package-check" or "package-install" or "update-check" && (c.Version != _config.Version || c.Enabled != true))
             return Failure(id, "denied", "package", "配置已改变或操作尚未确认。", "请刷新并核对项目。");
@@ -525,7 +529,7 @@ internal sealed partial class HostState : IDisposable
                     _online[agent.Channel] = online;
                     Changed("agent", agent.Channel);
                 }
-            if (!_maintenance && !_blocked && !ShuttingDown && (_allowLocal || _agent != null))
+            if (!_inputOperation.HasValue && !_maintenance && !_blocked && !ShuttingDown && (_allowLocal || _agent != null))
                 await _calendar.AdvanceAsync(_clock.GetLocalNow(), (slot, revision) =>
                 {
                     var reply = Write(Guid.NewGuid(), new Command("start", Guid.NewGuid(), revision, slot), true);

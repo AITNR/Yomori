@@ -74,6 +74,8 @@ internal sealed partial class WorkspaceWindow : Window
         _launch.Children.Add(Text(13, "单通道需配置 agent-target.json 和 agent.key，多通道使用 agent-targets.json 和各自的 agent-通道名.key。启用后可以向指定的本机 Windows 会话派发程序，不会部署代理或建立桌面连接。"));
         _launch.Children.Add(_graphics);
         _launch.Children.Add(Text(13, "允许手动启动独立的 ActiveX 或 FreeRDP 图形进程。连接前核对目标，工作区没有凭据时由 Windows 询问。关闭界面只解除显示。"));
+        _launch.Children.Add(_manualAccess);
+        _launch.Children.Add(Text(13, "仅在单路纹理窗口中手动开启后才能发送点击和单键。多画面保持只读，失焦后需重新开启。"));
         _launch.Children.Add(_desktop);
         _launch.Children.Add(Text(13, "读取工作区 desktop-target.json。连接前显示目标，登录由系统客户端确认，关闭界面或退出后端均保留系统窗口。"));
         _launch.Children.Add(ButtonFor("启动独立后端", LaunchAsync));
@@ -286,7 +288,7 @@ internal sealed partial class WorkspaceWindow : Window
     private static string Label(string state) => state switch
     {
         "started" => "已开始", "completed" => "已完成", "running" => "运行中", "stopped" => "已停止", "failed" => "失败",
-        "rejected" => "已拒绝", "pending" => "待处理", "desktop-open" => "已打开", "desktop-exited" => "已关闭",
+        "queued" => "已投递", "rejected" => "已拒绝", "pending" => "待处理", "desktop-open" => "已打开", "desktop-exited" => "已关闭",
         "transferring" => "传输中", "interrupted" => "已中断", "timeout" => "已超时", "acknowledged" => "中断已核实", _ => "待核实"
     };
     private async Task<Reply> SendAsync(Command c)
@@ -346,6 +348,8 @@ internal sealed partial class WorkspaceWindow : Window
         if (_allow.IsOn) start.ArgumentList.Add("--allow-local");
         if (_agent.IsOn) start.ArgumentList.Add("--allow-agent");
         if (_graphics.IsOn) start.ArgumentList.Add("--allow-graphics");
+        if (_manualAccess.IsOn && !_graphics.IsOn) throw new InvalidOperationException("请先允许图形宿主，或关闭手动输入授权。");
+        if (_manualAccess.IsOn) start.ArgumentList.Add("--allow-input");
         if (_desktop.IsOn) start.ArgumentList.Add("--allow-desktop");
         using var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动后端。");
         await RefreshAsync();

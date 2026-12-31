@@ -19,7 +19,7 @@ internal sealed partial class WorkspaceDisplay : Window
     internal Guid Epoch { get; }
     internal bool Has(Guid id) => _tiles.Any(t => t.Target.Instance == id);
     internal int Count => _tiles.Count;
-    internal WorkspaceDisplay(HostClient client, Guid epoch, SurfaceView target, bool multi = false)
+    internal WorkspaceDisplay(HostClient client, Guid epoch, SurfaceView target, bool multi = false, bool allowInput = false)
     {
         (_client, Epoch, _multi) = (client, epoch, multi);
         var root = new Grid();
@@ -52,6 +52,8 @@ internal sealed partial class WorkspaceDisplay : Window
         Content = root;
         AppWindow.Resize(target.Mode == "mstscax" ? new Windows.Graphics.SizeInt32(540, 220) : new Windows.Graphics.SizeInt32(1120, 760));
         Add(target);
+        if (allowInput && !multi && target.Mode is "mstscax_capture" or "embedded" or "direct_gpu")
+            AttachManualControl(bar, root, _tiles[0]);
         Closed += (_, _) =>
         {
             _closed = true;

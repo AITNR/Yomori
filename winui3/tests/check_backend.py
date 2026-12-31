@@ -113,6 +113,7 @@ def close():
 
 
 try:
+    assert subprocess.run(command + ["--allow-input"], timeout=12).returncode == 2
     assert subprocess.run(command + ["--allow-mcp-write"], timeout=12).returncode == 5
     boot(False, "read")
     rpc("ping", Authorization="Bearer missing", status=401)
@@ -131,6 +132,10 @@ try:
     policy = initial["Profile"]["Policy"]
     assert policy["HostPid"] == process.pid and policy["WizardPending"] and policy["Mcp"] == "read"
     assert policy["Startup"] == "off" and not policy["UploadActive"] and policy["UploadChoice"] is not True
+    assert not initial["AllowInput"]
+    fake_gesture = dict(Window=0, Issued=0, Kind="left", X=.5, Y=.5)
+    call("manual-input", Operation=uuid.uuid4().hex, Gesture=fake_gesture, Enabled=True, error="denied")
+    call("settings", Operation=uuid.uuid4().hex, Gesture=fake_gesture, Enabled=True, error="invalid")
     assert initial["Revision"] == 0 and initial["Active"] is None
     # An exact copy with the wrong image path cannot borrow the real client's privilege.
     alternate = package / "foreign"
@@ -469,7 +474,7 @@ try:
         assert not call("snapshot")["Snapshot"]["Profile"]["Local"]
         write("surface-prepare", rev, Name="mstscax", Channel="archived", Enabled=True, error="denied")
         close()
-        command.append("--allow-graphics")
+        command.extend(["--allow-graphics", "--allow-input"])
         boot(False)
         version = call("snapshot")["Snapshot"]["Profile"]["Version"]
         def surfaces():
@@ -489,6 +494,10 @@ try:
             lease = dict(Channel="archived", Instance=str(instance), Lease=str(uuid.uuid4()))
             call("surface-mount", **lease, Adapter=12, Binding=str(uuid.uuid4()), error="stale")
             assert call("surface-mount", **lease)["Surface"]["Mounted"]
+            assert call("snapshot")["Snapshot"]["AllowInput"]
+            rejected_input = uuid.uuid4().hex
+            call("manual-input", **lease, Operation=rejected_input, Gesture=fake_gesture, Enabled=True, error="denied")
+            assert not (legacy / "operations" / (rejected_input + ".json")).exists()
             call("surface-mount", **dict(lease, Lease=str(uuid.uuid4())), error="stale")
             # A new CLI process cannot renew, unmount or replace its predecessor's lease.
             call("surface-renew", **lease, error="stale")

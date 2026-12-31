@@ -15,6 +15,23 @@ from host_split_inventory import inventory
 
 
 class HostSplitChecks(unittest.TestCase):
+    def test_manual_gestures_are_scoped_to_a_live_foreground_viewer(self):
+        src = WINUI / "src"
+        read = lambda path: (src / path).read_text(encoding="utf-8")
+        host = read("Yomori.Host/HostState.Input.cs")
+        for guard in ("request.Epoch != Epoch", "!AllowInput", "_viewers.GetValueOrDefault(c.Instance) != peer",
+                      "!session.Owns(c.Lease)", "_active.HasValue", "_config.CheckCurrent()", "ManualInput.Current(gesture, peer)",
+                      "frame.Binding == c.Binding", "_entries.ContainsKey(c.Operation)", "Block()"):
+            self.assertIn(guard, host)
+        self.assertLess(host.index("Save(entry);"), host.index("session.DispatchGesture("))
+        self.assertNotIn("gesture", host.split("entry = new Entry(", 1)[1].split(";", 1)[0].lower())
+        guard = read("Yomori.Infrastructure.Windows/ManualInput.cs")
+        self.assertIn("GetForegroundWindow() != hwnd", guard)
+        self.assertIn("finally { up = send(false); }", guard)
+        self.assertIn("ManualInput.Current(input, message.Peer)", read("Yomori.Infrastructure.Windows/GraphicsWorker.cs"))
+        self.assertIn("allowInput && !multi", read("Yomori.App/Views/WorkspaceDisplay.cs"))
+        self.assertNotIn("manual-input", read("Yomori.Host/HostState.Mcp.cs"))
+
     def test_workspace_gpu_requires_current_target_and_never_replaces_a_publisher(self):
         impl = WINUI / "src/Yomori.Infrastructure.Windows"
         gpu = (impl / "WorkspaceGpu.cs").read_text(encoding="utf-8")

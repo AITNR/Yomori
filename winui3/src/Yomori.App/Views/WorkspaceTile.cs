@@ -25,6 +25,17 @@ internal sealed class WorkspaceTile
     private bool _verified;
     internal Grid Body { get; } = new();
     internal SurfaceView Target => _target;
+    internal SwapChainPanel Picture => _panel;
+    internal bool CanInput => !_closed && !_failed && _mounted && _panel.IsLoaded && _panel.Visibility == Visibility.Visible &&
+        (_target.Mode == "direct_gpu" ? _verified : _capture?.PresentedFrames > 0);
+    internal async Task SendAsync(Guid operation, ManualGesture gesture)
+    {
+        if (!CanInput) throw new InvalidOperationException("当前窗口还没有可操作的画面。");
+        var command = new Command("manual-input", operation, Enabled: true, Channel: _target.Channel,
+            Instance: _target.Instance, Lease: _lease, Binding: _binding, Gesture: gesture);
+        var reply = await _client.SendAsync(command, Epoch);
+        if (reply.Error is { } error) throw new InvalidOperationException(error.Message + " " + error.Action);
+    }
     private readonly Grid _viewport = new();
     private double _ratio = 16d / 9;
     private Task _renewing = Task.CompletedTask;

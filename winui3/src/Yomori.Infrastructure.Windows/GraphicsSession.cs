@@ -8,8 +8,10 @@ namespace Yomori.Backend.Windows;
 public sealed record GraphicsTarget(Guid Workspace, string Channel, string Mode, string Host, string Address,
     int Port, string User, int Width, int Height, string Version);
 internal sealed record GraphicsHello(Guid Instance, GraphicsTarget Target);
-internal sealed record GraphicsControl(string Kind, Guid Lease = default, long Issued = 0);
-internal sealed record GraphicsStatus(string State, long? Capture = null, bool LoggedIn = false, string? Error = null, Guid DisplayLease = default);
+internal sealed record GraphicsControl(string Kind, Guid Lease = default, long Issued = 0,
+    Guid Operation = default, int Peer = 0, ManualGesture? Gesture = null);
+internal sealed record GraphicsStatus(string State, long? Capture = null, bool LoggedIn = false, string? Error = null, Guid DisplayLease = default,
+    Guid Receipt = default, string? Delivery = null);
 
 // One process and one private pipe per connection. The ordered host is the only lease writer.
 // Neither a UI lease expiry nor a request timeout may initiate a second connection.
@@ -21,6 +23,18 @@ public sealed class GraphicsSession : IDisposable
     private readonly Task _pump;
     private volatile GraphicsStatus _status = new("starting");
     private Guid _lease;
+    private sealed record Pending(Guid Id, TaskCompletionSource<string> Completion);
+    private Pending? _pending;
+    public bool Owns(Guid lease) => !_closing && lease != Guid.Empty && lease == _lease && Environment.TickCount64 - _renewed < 6000;
+    public Task<string> DispatchGesture(Guid operation, Guid lease, int peer, ManualGesture gesture)
+    {
+        if (!Owns(lease)) throw new InvalidOperationException("查看租约已失效。");
+        var pending = new Pending(operation, new(TaskCreationOptions.RunContinuationsAsynchronously));
+        if (Interlocked.CompareExchange(ref _pending, pending, null) != null) throw new InvalidOperationException("上次输入尚未确认。");
+        try { Post(new("gesture", lease, gesture.Issued, operation, peer, gesture)); }
+        catch { Interlocked.CompareExchange(ref _pending, null, pending); throw; }
+        return pending.Completion.Task;
+    }
     private long _renewed;
     private bool _requested, _closing;
     private readonly int _pid;
@@ -79,7 +93,14 @@ public sealed class GraphicsSession : IDisposable
 
                 async Task ReadAsync()
                 {
-                    while (!stop.IsCancellationRequested) _status = await LocalPipe.ReadAsync<GraphicsStatus>(pipe, stop.Token);
+                    while (!stop.IsCancellationRequested)
+                    {
+                        var frame = await LocalPipe.ReadAsync<GraphicsStatus>(pipe, stop.Token);
+                        if (frame.Receipt == Guid.Empty) { _status = frame; continue; }
+                        var pending = Volatile.Read(ref _pending);
+                        if (pending != null && pending.Id == frame.Receipt && Interlocked.CompareExchange(ref _pending, null, pending) == pending)
+                            pending.Completion.TrySetResult(frame.Delivery ?? "unknown");
+                    }
                 }
                 async Task WriteAsync()
                 {

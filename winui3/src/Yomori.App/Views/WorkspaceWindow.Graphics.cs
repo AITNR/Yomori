@@ -7,6 +7,7 @@ namespace Yomori;
 
 internal sealed partial class WorkspaceWindow
 {
+    private readonly ToggleSwitch _manualAccess = new() { Header = "允许单路窗口手动输入" };
     private readonly ToggleSwitch _graphics = new() { Header = "允许工作区图形宿主" };
     private readonly ComboBox _displayChannel = new() { Header = "远程画面通道", Width = 250 };
     private readonly ComboBox _mode = new() { Header = "显示方式", Width = 240 };
@@ -150,7 +151,7 @@ internal sealed partial class WorkspaceWindow
         if (_board?.Has(surface.Instance) == true) { _board.Activate(); return; }
         if (!_displays.TryGetValue(surface.Instance, out var window))
         {
-            window = new WorkspaceDisplay(_client, View.Position.Epoch, surface);
+            window = new WorkspaceDisplay(_client, View.Position.Epoch, surface, allowInput: View.AllowInput);
             _displays.Add(surface.Instance, window);
             window.Closed += (_, _) =>
             {

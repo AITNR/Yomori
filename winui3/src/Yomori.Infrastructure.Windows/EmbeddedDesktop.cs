@@ -13,6 +13,17 @@ internal sealed class EmbeddedDesktop : IDisposable
     private long _arrived, _presented, _waitingSince;
     private bool _consumer, _direct;
     private Guid _lease;
+    private uint _width, _height;
+    public string Gesture(Yomori.Contracts.ManualGesture input, uint scan, Guid lease)
+    {
+        if (_client.State != RdpClientState.Connected || (!_direct && (_lease != lease || _window == null)) ||
+            _width is 0 or > 65535 || _height is 0 or > 65535) return "rejected";
+        if (input.Kind == "key")
+            return ManualInput.Pair(down => _client.SendKey(down, (scan & 0xff00) == 0xe000, (ushort)(scan & 255)));
+        ushort x = (ushort)Math.Round(input.X * (_width - 1)), y = (ushort)Math.Round(input.Y * (_height - 1));
+        uint button = input.Kind == "left" ? 0x1000u : 0x2000u;
+        return ManualInput.Pair(down => _client.SendMouse(button | (down ? 0x8000u : 0u), x, y));
+    }
     private string? _displayError;
     public void Start(GraphicsTarget target, string password)
     {
@@ -28,6 +39,8 @@ internal sealed class EmbeddedDesktop : IDisposable
         NativeLibrary.SetDllImportResolver(typeof(RdpNativeInterop).Assembly, (name, _, _) => name == "ycn_rdp" ? module : 0);
         int slash = target.User.LastIndexOf((char)92);
         _direct = target.Mode == ClientModes.DirectGpu;
+        _width = (uint)target.Width;
+        _height = (uint)target.Height;
         if (!_direct) _client.FrameArrived += OnFrame;
         if (!_client.Connect(new RdpConnectInfo
         {
@@ -84,6 +97,7 @@ internal sealed class EmbeddedDesktop : IDisposable
             {
                 _window ??= new CompositionWindow(checked((int)width), checked((int)height));
                 _window.Bind(chain, width, height);
+                (_width, _height) = (width, height);
                 _presented = sequence;
             }
         }
