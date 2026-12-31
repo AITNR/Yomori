@@ -1,4 +1,5 @@
 """Windows CI integration test of the shipped binaries in a disposable data root."""
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 import json
@@ -76,11 +77,11 @@ def boot(allow=True, mcp=None):
     assert line.startswith("ready pid="), (line, process.poll())
 
 
-def call(method, error=None, epoch=None, **fields):
+def call(method, error=None, epoch=None, *, workspace_id=None, **fields):
     if "Operation" in fields:
         fields["Operation"] = str(uuid.UUID(fields["Operation"]))
     payload = json.dumps(dict(Method=method, **fields)) + "\n"
-    result = subprocess.run([str(client), workspace, "request"] + ([epoch] if epoch else []),
+    result = subprocess.run([str(client), workspace_id or workspace, "request"] + ([epoch] if epoch else []),
                             input=payload, encoding="utf-8", stdout=subprocess.PIPE, timeout=18)
     assert result.returncode == (3 if error else 0), (method, result.returncode, result.stdout[:700])
     reply = json.loads(result.stdout)
@@ -117,6 +118,73 @@ def until(read, ok, seconds=12):
             return value
         assert time.monotonic() < end, value
         time.sleep(.15)
+
+
+@contextmanager
+def competing_rules():
+    # Run real hosts concurrently at the same wall-clock boundary. None has a UI or a live client at the tick.
+    fixtures = []
+    try:
+        for mode in ("weekly", "date", "rest"):
+            ident = uuid.uuid4().hex
+            folder = base / ident / "scripts"
+            assert not folder.parent.exists()
+            shutil.copytree(worker, folder)
+            (folder / "fixture.flag").touch()
+            (folder / "finish.flag").touch()
+            host = subprocess.Popen([str(server), "--workspace", ident, "--allow-local"], stdout=subprocess.PIPE, encoding="utf8")
+            fixtures.append((mode, ident, folder, host))
+            assert host.stdout.readline().startswith("ready pid=")
+            initial = call("snapshot", workspace_id=ident)["Snapshot"]
+            write("complete-wizard", initial["Revision"], workspace_id=ident, Name="manual", Enabled=True,
+                  Version=initial["Profile"]["Version"])
+        due = (datetime.now() + timedelta(seconds=90)).replace(second=0, microsecond=0)
+        day, week = due.date().isoformat(), f"week-{due.weekday()}"
+        expected = {}
+        for mode, ident, folder, host in fixtures:
+            saved = write("save-task", workspace_id=ident, Name="rule-" + mode, Executable="HostWorker.exe")
+            revision = saved["Revision"]
+            for scope in ("daily", week, day):
+                if scope == day and mode == "weekly":
+                    break
+                if scope == day and mode == "rest":
+                    result = write("rest-day", revision, workspace_id=ident, Scope=scope, Enabled=True)
+                    expected[ident] = None
+                else:
+                    result = write("save-slot", revision, workspace_id=ident, Name=saved["ObjectId"],
+                                   Scope=scope, Time=due.strftime("%H:%M"))
+                    expected[ident] = result["ObjectId"]
+                revision = result["Revision"]
+            write("automatic", revision, workspace_id=ident, Enabled=True)
+        assert (due - datetime.now()).total_seconds() > 3
+        yield due
+        for mode, ident, folder, host in fixtures:
+            receipt = folder / "starts.txt"
+            if mode != "rest":
+                until(lambda: receipt.exists() and receipt.stat().st_size > 0, bool, 15)
+                until(lambda: call("snapshot", workspace_id=ident)["Snapshot"]["Active"], lambda active: active is None)
+            view = call("snapshot", workspace_id=ident)["Snapshot"]
+            assert view["Profile"]["Policy"]["HostPid"] == host.pid and view["Automatic"]
+            assert view["TodayScope"] == (week if mode == "weekly" else day)
+            runs = call("history", workspace_id=ident)["History"]
+            if mode == "rest":
+                assert not receipt.exists() and not view["Today"] and not runs
+            else:
+                run, = runs
+                assert run["Slot"] == expected[ident] and run["Claim"] and run["State"] == "completed"
+                assert len(receipt.read_text().splitlines()) == 1
+            call("prepare-shutdown", workspace_id=ident)
+            call("shutdown", workspace_id=ident)
+            assert host.wait(15) == 0
+            print("PASS unattended wall clock", mode, due.isoformat(), "claims", len(runs), flush=True)
+    finally:
+        for _, ident, folder, host in fixtures:
+            if host.poll() is None:
+                host.kill()
+                host.wait(15)
+            host.stdout.close()
+            if folder.parent.resolve() == base.resolve() / ident:
+                shutil.rmtree(folder.parent)
 
 
 def count():
@@ -311,11 +379,10 @@ try:
     assert call("snapshot")["Snapshot"]["Profile"]["Policy"]["Mcp"] == "off"
     print("PASS live MCP downgrade during pending request, read-only access, listener closed, original host retained", flush=True)
     finish.touch()
-    now = datetime.now()
-    due = now.replace(second=0, microsecond=0) + timedelta(minutes=1 if now.second < 55 else 2)
-    timed = write("save-slot", 3, Name=task, Time=due.strftime("%H:%M"))["ObjectId"]
-    write("automatic", 4, Enabled=True)
-    until(count, lambda n: n == 3, 80)  # No client is connected while the timer fires.
+    with competing_rules() as due:
+        timed = write("save-slot", 3, Name=task, Time=due.strftime("%H:%M"))["ObjectId"]
+        write("automatic", 4, Enabled=True)
+        until(count, lambda n: n == 3, 105)  # No client is connected while the timer fires.
     result = until(lambda: call("history")["History"][0], lambda r: r["State"] == "completed")
     assert result["Slot"] == timed and result["Claim"]
     close()
@@ -1260,6 +1327,36 @@ try:
         assert [s["Id"] for s in full["Today"]] == [s["Id"] for s in many["Daily"]]
         assert full["Revision"] == page["Snapshot"]["Revision"] and not call("history")["History"]
         print("PASS full calendar snapshot: 53 tasks, 103 slots, three ordered pages", flush=True)
+        # Stop draining an actual client's stdout mid-snapshot. Its backpressure must not pin the host.
+        from concurrent.futures import ThreadPoolExecutor
+        watcher = subprocess.Popen([str(client), workspace, "watch"], stdout=subprocess.PIPE)
+        with ThreadPoolExecutor(max_workers=1) as reads:
+            try:
+                first_byte = reads.submit(watcher.stdout.read, 1).result(timeout=15)
+                assert first_byte == b"{" and watcher.poll() is None
+                old_epoch = full["Position"]["Epoch"]
+                settings = full["Settings"]
+                write("settings", settings["Revision"], Enabled=not settings["Notifications"])
+                assert call("snapshot")["Snapshot"]["Settings"]["Revision"] == settings["Revision"] + 1
+                close()
+                boot(False)
+                fresh = call("snapshot")["Snapshot"]
+                assert fresh["Position"]["Epoch"] != old_epoch and watcher.poll() is None
+                original = json.loads(first_byte + reads.submit(watcher.stdout.readline).result(timeout=15))
+                assert original["Position"]["Epoch"] == old_epoch and original["Settings"] == settings
+                for _ in range(5):
+                    resumed = json.loads(reads.submit(watcher.stdout.readline).result(timeout=15))
+                    if resumed["Position"]["Epoch"] == fresh["Position"]["Epoch"]:
+                        break
+                assert resumed["Position"]["Epoch"] == fresh["Position"]["Epoch"]
+                assert resumed["Settings"] == fresh["Settings"] and resumed["Tasks"] == full["Tasks"]
+                assert resumed["Today"] == full["Today"] and not call("history")["History"]
+                print("PASS slow watch across host restart, full replacement snapshot and no write replay", flush=True)
+            finally:
+                if watcher.poll() is None:
+                    watcher.kill()
+                watcher.wait(10)
+                watcher.stdout.close()
         close()
     finally:
         if process and process.poll() is None:
