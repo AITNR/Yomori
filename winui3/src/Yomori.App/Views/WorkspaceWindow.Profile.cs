@@ -1,0 +1,89 @@
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Yomori.Contracts;
+
+namespace Yomori;
+
+internal sealed partial class WorkspaceWindow
+{
+    private readonly ComboBox _theme = new() { Header = "工作区主题", Width = 180 };
+    private readonly ToggleSwitch _localQueue = new() { Header = "允许编排使用本机队列" };
+    private readonly ToggleSwitch _channelNotices = new() { Header = "通道结束通知" };
+    private readonly ComboBox _configured = new() { Header = "配置副本中的通道", Width = 360 };
+    private readonly TextBlock _configState = Text(13);
+    private ProfileChannel[] _configuredRows = [];
+    private static readonly string[] Themes = ["system", "light", "dark"];
+    private void AddProfileControls()
+    {
+        var panel = new StackPanel { Spacing = 10 };
+        _online.Children.Add(new Expander { Header = "工作区设置与通道", Content = panel, HorizontalAlignment = HorizontalAlignment.Stretch });
+        _theme.ItemsSource = new[] { "跟随系统", "浅色", "深色" };
+        panel.Children.Add(_theme);
+        panel.Children.Add(_localQueue);
+        panel.Children.Add(Text(13, "关闭后，含启用中本机队列的时段将无法启动。打开后仍需在启动后端时授权本机执行。"));
+        panel.Children.Add(_channelNotices);
+        panel.Children.Add(Text(13, "每条通道结束后写入一条工作区通知。整批通知可单独设置。"));
+        panel.Children.Add(Row(_configured, ButtonFor("预览删除影响", RemoveConfiguredAsync)));
+        panel.Children.Add(_configState);
+        _theme.SelectionChanged += async (_, _) =>
+        {
+            if (!_rendering && _theme.SelectedIndex >= 0)
+                await GuardAsync(() => SavePreferenceAsync("theme", name: Themes[_theme.SelectedIndex]));
+        };
+        _localQueue.Toggled += async (_, _) =>
+        {
+            if (!_rendering) await GuardAsync(() => SavePreferenceAsync("local", _localQueue.IsOn));
+        };
+        _channelNotices.Toggled += async (_, _) =>
+        {
+            if (!_rendering) await GuardAsync(() => SavePreferenceAsync("channel-notices", _channelNotices.IsOn));
+        };
+    }
+    private Task SavePreferenceAsync(string key, bool? enabled = null, string? name = null) =>
+        SendAsync(new("profile", Guid.NewGuid(), View.Revision, key, name, Enabled: enabled, Version: View.Profile!.Version));
+    private void RenderPreferences(ProfileView profile)
+    {
+        _theme.SelectedIndex = Math.Max(0, Array.IndexOf(Themes, profile.Theme));
+        ((FrameworkElement)Content).RequestedTheme = profile.Theme switch
+        {
+            "light" => ElementTheme.Light, "dark" => ElementTheme.Dark, _ => ElementTheme.Default
+        };
+        _localQueue.IsOn = profile.Local;
+        _channelNotices.IsOn = profile.ChannelNotices;
+    }
+    private void RenderProfile(ProfileView profile)
+    {
+        RenderPreferences(profile);
+        var previous = _configuredRows.ElementAtOrDefault(_configured.SelectedIndex)?.Id;
+        _configuredRows = profile.Channels;
+        _configured.ItemsSource = profile.Channels.Select(c => c.Name + (c.Enabled ? "" : "（已停用）") + " · " +
+            (c.Credential switch { "found" => "已有工作区凭据", "missing" => "无工作区凭据", _ => "凭据状态未知" })).ToArray();
+        _configured.SelectedIndex = Array.FindIndex(_configuredRows, row => row.Id == previous);
+        _configState.Text = (profile.Migrated ? "旧队列已迁移，原文件保存在工作区 backups 目录。" : "") +
+            "仅显示此工作区的凭据状态。删除配置不会删除系统凭据，也不会自动更改独立代理配置。";
+    }
+    private async Task RemoveConfiguredAsync()
+    {
+        RequireClean();
+        var selected = _configuredRows.ElementAtOrDefault(_configured.SelectedIndex)
+            ?? throw new InvalidOperationException("请先选择配置通道。");
+        var preview = (await ReadAsync(new("preview-removal", Channel: selected.Id), View.Position.Epoch)).Removal!;
+        if (preview.Revision != View.Revision || preview.Version != View.Profile!.Version)
+            throw new InvalidOperationException("数据已改变，请重新载入再预览。");
+        var choices = new ComboBox { Header = "原任务引用", Width = 320 };
+        choices.ItemsSource = preview.Targets.Select(target => target switch
+        {
+            "__keep__" => "保留原引用，不自动改派", "" => "改派到本机",
+            _ => "改派到 " + (_configuredRows.FirstOrDefault(c => c.Id == target)?.Name ?? target)
+        }).ToArray();
+        choices.SelectedIndex = 0;
+        var content = new StackPanel { Spacing = 12 };
+        content.Children.Add(Text(14, $"共有 {preview.References} 处引用，今天有 {preview.EnabledToday} 项已启用任务。改派会清除该通道的环境绑定。"));
+        content.Children.Add(choices);
+        var confirm = new ContentDialog { XamlRoot = Content.XamlRoot, Title = $"删除通道 {preview.Name}？", Content = content,
+            PrimaryButtonText = "确认删除", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+        if (await confirm.ShowAsync() == ContentDialogResult.Primary && choices.SelectedIndex >= 0)
+            await SendAsync(new("remove-channel", Guid.NewGuid(), preview.Revision, preview.Targets[choices.SelectedIndex],
+                Enabled: true, Channel: preview.Id, Version: preview.Version));
+    }
+}

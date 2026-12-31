@@ -1,0 +1,140 @@
+using Yomori.Models;
+using Yomori.Services;
+using Yomori.UseCases.Configuration;
+using Yomori.UseCases.Editing;
+
+namespace Yomori.Backend.Windows;
+
+public sealed record ConfiguredChannel(string Id, string Name, bool Enabled, string Credential);
+public sealed record Removal(string Id, string Name, int References, int EnabledToday, string[] Targets);
+
+// The host serializes edits. A version is always bound to the complete file, including fields
+// the current UI does not project. Neither passwords nor configuration documents cross the pipe.
+public sealed class WorkspaceConfiguration : IConfigSaveHost
+{
+    private readonly Guid _id;
+    private readonly ConfigManager _manager;
+    private readonly ConfigSaveCoordinator _saves;
+    private readonly WorkspaceAgents? _listeners;
+    private AppConfig _value;
+    private string? _preference;
+    private readonly HashSet<string> _orphans = new(StringComparer.OrdinalIgnoreCase);
+    public string Version { get; private set; } = "";
+    public bool Local => _value.LocalExecutionEnabled;
+    public bool ChannelNotices => _value.Rdp.NotifyOnChannelDone;
+    public bool Migrated => _manager.StartupQueueUpgrade?.Backup != null;
+    public string Theme => _value.Theme;
+    public bool IsApplyingConfig { get; private set; }
+    public void SetApplyingConfig(bool applying) => IsApplyingConfig = applying;
+    public void WriteFailure(string operation, Exception? error, string? correlation, bool warning) =>
+        FailureLog.Write(operation, error, correlation, localOnly: true);
+    public WorkspaceConfiguration(Workspace workspace, WorkspaceAgents? listeners)
+    {
+        _listeners = listeners;
+        _id = Guid.ParseExact(Path.GetFileName(workspace.Root), "N");
+        var backups = Path.Combine(workspace.Root, "backups");
+        if (Directory.Exists(backups)) CheckBackupTree(backups);
+        _manager = new(Path.Combine(workspace.Root, "config.json"));
+        _saves = new(this);
+        _value = _manager.LoadForWorkspace();
+        Reload();
+    }
+    private static void CheckBackupTree(string root)
+    {
+        Workspace.CheckPath(root);
+        foreach (var path in Directory.EnumerateFileSystemEntries(root))
+        {
+            Workspace.CheckPath(path);
+            if (Directory.Exists(path)) CheckBackupTree(path);
+        }
+    }
+    private LegacyQueueSource Capture()
+    {
+        Workspace.CheckPath(_manager.ConfigPath);
+        return LegacyQueueSource.Capture(_manager.ConfigPath);
+    }
+    private void Reload()
+    {
+        var source = Capture();
+        var data = source.ParseObject();
+        if (LegacyQueueRetirement.HasLegacy(data) || ChannelRemovalFiles.Pending(_manager.ConfigPath))
+            throw new InvalidDataException("工作区配置需要恢复。");
+        var current = _manager.LoadExisting();
+        if (!source.IsCurrent()) throw new IOException("读取过程中配置改变。");
+        _orphans.Clear();
+        if (data["workspace_orphans"] is { } orphaned)
+            foreach (var id in orphaned.AsArray()) _orphans.Add(id!.GetValue<string>());
+        _value = current;
+        Version = source.Digest!;
+    }
+    public void CheckCurrent()
+    {
+        if (Capture().Digest != Version || ChannelRemovalFiles.Pending(_manager.ConfigPath))
+            throw new InvalidOperationException("工作区配置已由外部修改，请退出后台后重新接入。");
+    }
+    public ConfiguredChannel[] Channels() => _value.Rdp.Channels.Select(c =>
+        new ConfiguredChannel(c.Id, c.DisplayName, c.Enabled, RdpCredentialStore.WorkspaceStatus(_id, c.Host, c.User) switch
+        {
+            CredentialReadStatus.Found => "found", CredentialReadStatus.Missing => "missing", _ => "failed"
+        })).ToArray();
+    public void CheckChannel(string id)
+    {
+        if (id.Length == 0)
+        {
+            if (!Local) throw new InvalidOperationException("本机队列已在工作区设置中停用。");
+            return;
+        }
+        if (_orphans.Contains(id)) throw new InvalidOperationException("原通道已删除，请明确移动队列到有效通道。");
+        var channels = _value.Rdp.Channels.Where(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (channels.Length > 1 || (channels.Length == 1 && (!channels[0].Enabled ||
+            _listeners?.Require(id).Matches(channels[0]) != true)))
+            throw new InvalidOperationException("通道已禁用、重复或与独立代理目标不符。");
+    }
+    public bool SaveConfigNow(bool announce, string? correlation, bool syncStartup)
+    {
+        _manager.SaveWorkspacePreference(Version, _preference!, _value);
+        return true;
+    }
+    public void Edit(Guid operation, string? preference, string? name, bool? enabled)
+    {
+        CheckCurrent();
+        var before = _value;
+        var next = ConfigManager.SnapshotForSave(before);
+        switch (preference)
+        {
+            case "theme" when name is "system" or "dark" or "light": next.Theme = name; break;
+            case "local" when enabled.HasValue: next.LocalExecutionEnabled = enabled.Value; break;
+            case "channel-notices" when enabled.HasValue: next.Rdp.NotifyOnChannelDone = enabled.Value; break;
+            default: throw new InvalidOperationException("设置名称或值无效。");
+        }
+        _preference = preference;
+        var result = _saves.TrySaveEdit("workspace.preferences", operation.ToString("N"),
+            () => _value = next, () => _value = before, syncStartup: false);
+        _preference = null;
+        if (!result.Succeeded) throw new InvalidOperationException("设置未保存，请核对配置版本和文件权限。");
+        Reload();
+    }
+    private (ChannelRemovalPlan Plan, RdpChannel Channel) Prepare(string? id, CalendarDocument doc, DateOnly today)
+    {
+        CheckCurrent();
+        if (_listeners?.All.Any(a => string.Equals(a.Channel, id, StringComparison.OrdinalIgnoreCase)) == true)
+            throw new InvalidOperationException("请先关闭该通道的独立监听并重新启动后端。");
+        var channels = _value.Rdp.Channels;
+        var channel = channels.SingleOrDefault(c => c.Id == id) ?? throw new InvalidOperationException("找不到配置通道。");
+        var plan = ChannelRemovalPlan.Prepare(channel, channels, doc, today) ?? throw new InvalidOperationException("通道身份不唯一。");
+        return (plan, channel);
+    }
+    public Removal Preview(string? id, CalendarDocument doc, DateOnly today)
+    {
+        var (plan, channel) = Prepare(id, doc, today);
+        return new(channel.Id, plan.Prompt.ChannelName, plan.Prompt.References.Count, plan.Prompt.EnabledToday,
+            plan.Prompt.Targets.Select(t => t.Key).ToArray());
+    }
+    public void Remove(string? id, string? destination, CalendarDocument doc, DateOnly today)
+    {
+        var (plan, channel) = Prepare(id, doc, today);
+        if (!plan.Prompt.Targets.Any(t => t.Key == destination)) throw new InvalidOperationException("请选择原引用的处理方式。");
+        ChannelRemovalFiles.Commit(_manager.ConfigPath, plan, channel, destination!, _value.Rdp.Channels, expectedConfig: Version);
+        Reload();
+    }
+}

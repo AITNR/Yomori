@@ -56,6 +56,17 @@ public sealed class Inbox : INoticeSink
         Center = new NotificationCenter(Path.Combine(workspace.Root, "notifications.json"));
         Center.Load();
     }
+    public void ChannelCompleted(string channel, Completion result)
+    {
+        var name = channel.Length == 0 ? "本机" : channel;
+        var state = result.State switch
+        {
+            "completed" => "已完成", "stopped" => "已停止", "timeout" => "已超时",
+            "uncertain" => "结果待核实", _ => "执行失败"
+        };
+        Center.Add("通道" + state, name, AppNotificationKinds.Info);
+        Center.Flush();
+    }
     public void Completed(string batch, Completion result)
     {
         var title = result.State switch

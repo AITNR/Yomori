@@ -16,6 +16,8 @@ public sealed class WorkspaceAgent : IDisposable
     private readonly Task _drain;
     public string Channel => _target.Channel;
     public bool Online => _server.IsOnline;
+    internal bool Matches(RdpChannel config) => config.Id == Channel && RdpTargets.IsLocal(config.Host) &&
+        config.AgentPort == _target.Port && string.Equals(config.User, _target.Account, StringComparison.OrdinalIgnoreCase);
     internal WorkspaceAgent(Workspace workspace, Target target, bool multiple)
     {
         _workspace = workspace;

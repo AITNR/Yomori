@@ -200,6 +200,84 @@ try:
     close()
     calendar = "daily_orchestration.v2.json"
     assert len(json.loads((root / calendar).read_text(encoding="utf-8-sig"))["Runs"]) == 3
+    # Real migration and cross-file recovery in a fresh disposable workspace.
+    import hashlib
+    workspace = uuid.uuid4().hex
+    legacy = base / workspace
+    assert not legacy.exists()
+    legacy.mkdir()
+    command = [str(server), "--workspace", workspace]
+    try:
+        cfg = legacy / "config.json"
+        cfg.write_bytes(b'{invalid')
+        assert subprocess.run(command, timeout=12).returncode == 5 and cfg.read_bytes() == b'{invalid'
+        prior = dict(theme="light", local_execution_enabled=True, auto_start_tasks=True,
+                     tasks=[dict(daily_plan_id="one", task_kind="script", name="One", order=1)],
+                     other_pref={"v": 7}, rdp=dict(notify_on_channel_done=False, channels=[
+                         dict(id="archived", name="legacy", host="127.0.0.2", user="fixture", agent_port=23354,
+                              enabled=True, credential_saved=True)]))
+        original_bytes = json.dumps(prior).encode()
+        cfg.write_bytes(original_bytes)
+        old_day = (datetime.now() - timedelta(days=1)).date().isoformat()
+        v1 = legacy / "daily_orchestration.json"
+        v1.write_text(json.dumps(dict(SchemaVersion=1, Runs={old_day: dict(Token="historic-token", BatchId="historic-batch")})))
+        boot(False)
+        upgraded = call("snapshot")["Snapshot"]
+        profile = upgraded["Profile"]
+        assert profile["Migrated"] and profile["Theme"] == "light" and profile["Channels"][0]["Credential"] == "missing", profile
+        assert upgraded["Active"] is None and not upgraded["Automatic"] and len(upgraded["Tasks"]) == 1
+        assert "tasks" not in json.loads(cfg.read_text())
+        backup = next((legacy / "backups" / "calendar-import").glob("*/config.v1.json"))
+        assert backup.read_bytes() == original_bytes
+        projected = legacy / calendar
+        migrated_doc = json.loads(projected.read_text(encoding="utf-8-sig"))
+        assert any(r["Day"] == old_day and r["SlotId"] == "*" for r in migrated_doc["Runs"])
+        rev = upgraded["Revision"]
+        write("profile", rev, Target="theme", Name="dark", Version=profile["Version"])
+        write("profile", rev, Target="local", Enabled=False, Version=profile["Version"], error="revision")
+        updated = call("snapshot")["Snapshot"]["Profile"]
+        assert updated["Theme"] == "dark" and updated["Local"]
+        write("profile", rev, Target="local", Enabled=False, Version=updated["Version"])
+        assert json.loads(cfg.read_text())["other_pref"] == {"v": 7}
+        close()
+        # Add a reference and confirm a removal against the actual persisted revision.
+        migrated_doc["Daily"].append(dict(Id="old-slot", Queues=[dict(ChannelId="archived", Entries=[dict(TaskId=upgraded["Tasks"][0]["Id"])])]))
+        projected.write_text(json.dumps(migrated_doc))
+        boot(False)
+        assert not call("snapshot")["Snapshot"]["Profile"]["Local"]
+        removal = call("preview-removal", Channel="archived")["Removal"]
+        assert removal["References"] >= 1 and "" in removal["Targets"]
+        write("remove-channel", rev, Version=removal["Version"], Channel="archived", Target="", Enabled=False, error="rejected")
+        write("remove-channel", rev, Version=removal["Version"], Channel="archived", Target="", Enabled=True)
+        changed = call("snapshot")["Snapshot"]
+        assert not changed["Profile"]["Channels"] and changed["Revision"] == rev + 1
+        assert next(s for s in changed["Today"] if s["Id"] == "old-slot")["Channels"] == [""]
+        close()
+        # Recreate a power loss after publishing config but before publishing the calendar.
+        folder = next((legacy / "backups" / "channel-removal").glob("*/config.after.json")).parent
+        def digest_of(file):
+            return hashlib.sha256((folder / file).read_bytes()).hexdigest().upper()
+        pointer = dict(Folder=folder.name, ConfigBefore=digest_of("config.v1.json"), ConfigAfter=digest_of("config.after.json"),
+                       CalendarBefore=digest_of(calendar), CalendarAfter=digest_of("calendar.after.json"))
+        marker = folder.parent / "pending.json"
+        marker.write_text(json.dumps(pointer))
+        projected.write_bytes((folder / calendar).read_bytes())
+        after = cfg.read_bytes()
+        cfg.write_bytes(after + b' ')
+        assert subprocess.run(command, timeout=12).returncode == 5 and marker.exists() and cfg.read_bytes() == after + b' '
+        cfg.write_bytes(after)
+        boot(False)
+        assert not marker.exists() and projected.read_bytes() == (folder / "calendar.after.json").read_bytes()
+        assert call("snapshot")["Snapshot"]["Revision"] == rev + 1
+        close()
+        print("PASS profile, credential status, old queues, V1 historical claim, backup, conflict and two-file recovery", flush=True)
+    finally:
+        if process and process.poll() is None:
+            process.kill()
+            process.wait(10)
+        if legacy.resolve() == base.resolve() / workspace and legacy.parent == base:
+            shutil.rmtree(legacy)
+        workspace = root.name
     workspace = uuid.uuid4().hex
     imported = base / workspace
     assert not imported.exists()

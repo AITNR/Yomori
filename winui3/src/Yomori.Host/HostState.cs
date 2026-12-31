@@ -15,6 +15,8 @@ internal sealed class HostState
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Workspace _workspace;
     private readonly LocalCalendar _calendar;
+    private readonly WorkspaceConfiguration _config;
+    private DateOnly Today => DateOnly.FromDateTime(_clock.GetLocalNow().DateTime);
     private readonly RunOwner _owner;
     private readonly Inbox _inbox;
     private readonly TimeProvider _clock;
@@ -72,7 +74,8 @@ internal sealed class HostState
         _allowLocal = allowLocal;
         _agent = agent;
         if (allowLocal || agent != null) workspace.AuthorizeInstalledPrograms();
-        _calendar = new(workspace, allowLocal, agent);
+        _config = new(workspace, agent);
+        _calendar = new(workspace, allowLocal, agent, _config);
         _owner = new(_calendar, new LocalExecutor(workspace, agent), clock);
         _inbox = new(workspace);
         _settingsPath = Path.Combine(workspace.Root, "host-settings.json");
@@ -141,7 +144,7 @@ internal sealed class HostState
             if (request.Epoch != Epoch) return Failure(id, "resync", "identity", "后端已重启。", "请重新读取快照。");
             if (ShuttingDown) return Failure(id, "closing", "admission", "后端正在退出。", "请稍后重连。");
             if (id == Guid.Empty || c == null || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
-                c.Channel?.Length > 64 || c.FromChannel?.Length > 64 || c.Scope?.Length > 10 ||
+                c.Channel?.Length > 64 || c.FromChannel?.Length > 64 || c.Scope?.Length > 10 || c.Version?.Length > 64 ||
                 c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > 120 || c.Executable?.Length > 180 || c.Time?.Length > 5)
                 return Failure(id, "invalid", "request", "无效请求。", "请核对参数。");
             switch (c.Method)
@@ -189,6 +192,16 @@ internal sealed class HostState
                     return new(id, Position, History: page.Take(Protocol.PageSize).ToArray(), More: page.Length > Protocol.PageSize);
                 case "notices":
                     return new(id, Position, Notices: _inbox.Center.Items.Select(n => new Notice(n.Id, n.Title, n.Body, n.IsRead)).ToArray());
+                case "preview-removal":
+                    try
+                    {
+                        var calendar = _calendar.Read();
+                        var removal = _config.Preview(c.Channel, calendar, Today);
+                        return new(id, Position, Removal: new(_config.Version, calendar.Revision, removal.Id,
+                            removal.Name, removal.References, removal.EnabledToday, removal.Targets));
+                    }
+                    catch (InvalidOperationException ex)
+                    { return Failure(id, "invalid", "preview-removal", ex.Message, "请核对通道和配置。"); }
                 case "preview-import":
                     try
                     {
@@ -216,7 +229,7 @@ internal sealed class HostState
                         return Failure(id, "stale", "stop", "该批次或通道未运行。", "请刷新后核对批次。");
                     Changed("stop-requested", c.Target);
                     return new(id, Position, ObjectId: c.Target);
-                case "open-desktop":
+                case "profile": case "remove-channel": case "open-desktop":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
                 case "undo": case "delete-task": case "delete-slot": case "import-calendar":
                 case "save-task": case "save-slot": case "automatic": case "settings": case "read-notice": case "start":
@@ -244,7 +257,9 @@ internal sealed class HostState
             _active is Guid active ? _entries[active].Run : null, Runs.FirstOrDefault(), _inbox.Center.UnreadCount,
             _maintenance, _warning ?? (_allowLocal ? null : "未授权运行本机程序。"), FirstUnresolved, _allowLocal,
             TrayInstalled, _calendar.LastEdit(doc.Revision), first?.Channel, first?.Online == true, Desktop,
-            agents, now.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture));
+            agents, now.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+            new(_config.Version, _config.Theme, _config.Local, _config.ChannelNotices, _config.Migrated,
+                _config.Channels().Select(c => new ProfileChannel(c.Id, c.Name, c.Enabled, c.Credential)).ToArray()));
         return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);
     }
     private Reply Busy(Guid id) => Failure(id, "busy", "admission", "当前有任务或处于维护状态。", "请先核对当前批次及维护状态。");
@@ -258,6 +273,8 @@ internal sealed class HostState
             return Failure(id, "denied", "desktop", "目标未授权或已有窗口。", "请核对目标和客户端状态。");
         if (c.Method == "start" && !_allowLocal && _agent == null)
             return Failure(id, "denied", "preflight", "此实例禁止启动程序。", "请核对工作区和脚本后显式授权本机执行。");
+        if (c.Method is "profile" or "remove-channel" && c.Version != _config.Version)
+            return Failure(id, "revision", "profile", "工作区设置已经改变。", "请刷新后再操作。");
         long revision = c.Method == "settings" ? _settings.Revision : _calendar.Revision;
         if (c.Method != "read-notice" && c.Revision != revision)
             return Failure(id, "revision", "admission", "数据已改变，草稿未覆盖。", "请重新获取当前修订。") with { Revision = revision };
@@ -283,6 +300,14 @@ internal sealed class HostState
                 case "delete-task": case "delete-slot": case "import-calendar":
                     key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled,
                         c.Channel ?? "", c.Scope, c.FromChannel, c.Index, c.Destination);
+                    break;
+                case "profile":
+                    _config.Edit(c.Operation, c.Target, c.Name, c.Enabled);
+                    break;
+                case "remove-channel":
+                    if (c.Enabled != true) throw new InvalidOperationException("请先核对删除影响。");
+                    _calendar.RemoveConfiguredChannel(revision, c.Channel, c.Target, Today);
+                    key = c.Channel;
                     break;
                 case "settings":
                     var settings = new Settings(checked(revision + 1), c.Enabled ?? throw new InvalidOperationException("缺少开关值。"));
@@ -346,6 +371,7 @@ internal sealed class HostState
             {
                 Save(entry with { Run = run });
                 Changed("channel-settled", work.Channel);
+                if (_config.ChannelNotices) _inbox.ChannelCompleted(work.Channel, result);
                 return;
             }
             _active = null;
@@ -355,6 +381,7 @@ internal sealed class HostState
             Save(entry with { Run = run, State = run.State });
             if (run.State == "uncertain") Block();
             Changed("settled", work.Batch);
+            if (_config.ChannelNotices) _inbox.ChannelCompleted(work.Channel, result);
             if (_settings.Notifications) _inbox.Completed(work.Batch, new(run.State, run.ExitCode, run.Reason));
         }
         catch (Exception) { Block(); }

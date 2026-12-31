@@ -48,6 +48,21 @@ public sealed class ConfigManager
         return result;
     }
 
+    internal AppConfig LoadForWorkspace()
+    {
+        ChannelRemovalFiles.Recover(ConfigPath);
+        StartupQueueUpgrade = LegacyQueueRetirement.Upgrade(ConfigPath, DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local));
+        if (!StartupQueueUpgrade.Complete) throw new InvalidDataException("旧队列迁移未完成，已保留备份并停止工作区启动。");
+        if (!File.Exists(ConfigPath))
+        {
+            var defaults = CreateDefaultConfig();
+            defaults.LocalExecutionEnabled = true;
+            defaults.Rdp.NotifyOnChannelDone = false;
+            SaveCore(defaults, null, overwrite: false);
+        }
+        return LoadExisting();
+    }
+
     internal AppConfig LoadForStartup(bool initializationCompleted)
     {
         // Only the actual controller startup upgrades. Installer/RDP helper loads remain read-only.
@@ -215,6 +230,27 @@ public sealed class ConfigManager
     }
 
     public void Save(AppConfig config, string? correlation = null) => SaveCore(config, correlation);
+
+    // An isolated UI edits only these preferences. Keep unknown fields from newer versions intact.
+    internal void SaveWorkspacePreference(string version, string preference, AppConfig value)
+    {
+        using var held = ChannelRemovalFiles.LockSettings(ConfigPath);
+        var source = LegacyQueueSource.Capture(ConfigPath);
+        if (source.Digest != version || ChannelRemovalFiles.Pending(ConfigPath)) throw new IOException("工作区设置已改变。");
+        var root = source.ParseObject();
+        if (LegacyQueueRetirement.HasLegacy(root)) throw new IOException("旧队列尚未迁移。");
+        switch (preference)
+        {
+            case "theme": root["theme"] = value.Theme; break;
+            case "local": root["local_execution_enabled"] = value.LocalExecutionEnabled; break;
+            case "channel-notices":
+                root["rdp"] ??= new JsonObject();
+                root["rdp"]!["notify_on_channel_done"] = value.Rdp.NotifyOnChannelDone;
+                break;
+            default: throw new ArgumentException(nameof(preference));
+        }
+        LegacyQueueSource.AtomicWrite(ConfigPath, JsonSerializer.SerializeToUtf8Bytes(root, SerializeOptions), source.IsCurrent);
+    }
 
     // Sanitize rewrites nested collections. Isolate it from live editing references until publish.
     internal static AppConfig SnapshotForSave(AppConfig config) =>

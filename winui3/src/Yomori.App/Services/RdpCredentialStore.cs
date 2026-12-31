@@ -106,6 +106,24 @@ internal static class RdpCredentialStore
     /// <summary>判断凭据是不是真的存在（比解析 cmdkey 的输出可靠）。</summary>
     public static bool Exists(string host, string? userName) => Read(host, userName) is not null;
 
+    // Never materialize the credential blob when only its presence was requested.
+    internal static CredentialReadStatus WorkspaceStatus(Guid workspace, string host, string user)
+    {
+        if (workspace == Guid.Empty || string.IsNullOrWhiteSpace(host) || string.IsNullOrWhiteSpace(user))
+            return CredentialReadStatus.Missing;
+        var target = $"Yomori/HostWorkspaces/{workspace:N}/{BuildTarget(host, user)}";
+        if (!CredReadW(target, CredTypeGeneric, 0, out var handle))
+            return IsNotFound ? CredentialReadStatus.Missing : CredentialReadStatus.Failed;
+        if (handle == IntPtr.Zero) return CredentialReadStatus.Failed;
+        try
+        {
+            var credential = Marshal.PtrToStructure<NativeCredential>(handle);
+            return credential.CredentialBlob != IntPtr.Zero && credential.CredentialBlobSize > 0
+                ? CredentialReadStatus.Found : CredentialReadStatus.Failed;
+        }
+        finally { CredFree(handle); }
+    }
+
     /// <summary>
     /// 写一条自定义 target 的秘密（例如 GitHub 访问令牌），复用同一套 CredWrite。
     /// </summary>

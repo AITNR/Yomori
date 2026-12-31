@@ -6,7 +6,7 @@ using Yomori.UseCases.Scheduling;
 
 namespace Yomori.Backend.Windows;
 
-public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, WorkspaceAgents? agent) : ICalendar
+public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, WorkspaceAgents? agent, WorkspaceConfiguration config) : ICalendar
 {
     private readonly Workspace _workspace = workspace;
     private readonly WorkspaceAgents? _agents = agent;
@@ -61,6 +61,13 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
         Persist(doc, revision);
         return slot.Id;
     }
+    public void RemoveConfiguredChannel(long revision, string? id, string? destination, DateOnly today)
+    {
+        var doc = Read();
+        if (doc.Revision != revision) throw new InvalidOperationException("日历已改变，请重新预览。");
+        config.Remove(id, destination, doc, today);
+        _scheduler.AdvanceCalendarGeneration(reload: true);
+    }
     public void SetAutomatic(long revision, bool enabled)
     {
         var doc = Read();
@@ -76,6 +83,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
     public IReadOnlyList<Work> Claim(string batch, string slot, long revision, bool automatic, DateTimeOffset now)
     {
         var doc = Read();
+        config.CheckCurrent();
         var today = DateOnly.FromDateTime(now.LocalDateTime);
         var error = CalendarCoordinator.ValidateCalendarStart(doc, today, slot, revision, automatic, now,
             CalendarExecutionScope.Date, out var selected);
@@ -102,6 +110,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
     private Work Prepare(CalendarQueue queue, CalendarDocument doc, string batch, string slot)
     {
         var channel = queue.ChannelId;
+        config.CheckChannel(channel);
         if (channel.Length == 0 && !allowLocal) throw new InvalidOperationException("未授权本机运行。");
         string? generation = channel.Length == 0 ? null : _agents?.Require(channel).Check(channel)
             ?? throw new InvalidOperationException("独立通道未启用。");

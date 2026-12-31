@@ -40,6 +40,26 @@
     <Compile Include="../Yomori.App/Services/NotificationCenter.cs" Link="Production/Services/NotificationCenter.cs" />
     <Compile Include="../Yomori.App/Services/TrayIcon.cs" Link="Production/Services/TrayIcon.cs" />
     <Compile Include="../Yomori.App/Services/TrayNative.cs" Link="Production/Services/TrayNative.cs" />
+    <Compile Include="../Yomori.App/Application/Configuration/ConfigSaveCoordinator.cs" Link="Production/Application/Configuration/ConfigSaveCoordinator.cs" />
+    <Compile Include="../Yomori.App/Application/Editing/ChannelRemovalPlan.cs" Link="Production/Application/Editing/ChannelRemovalPlan.cs" />
+    <Compile Include="../Yomori.App/Services/LegacyQueueRetirement.cs" Link="Production/Services/LegacyQueueRetirement.cs" />
+    <Compile Include="../Yomori.App/Services/LegacyQueueSource.cs" Link="Production/Services/LegacyQueueSource.cs" />
+    <Compile Include="../Yomori.App/Services/LegacyQueueIdentity.cs" Link="Production/Services/LegacyQueueIdentity.cs" />
+    <Compile Include="../Yomori.App/Services/ChannelRemovalFiles.cs" Link="Production/Services/ChannelRemovalFiles.cs" />
+    <Compile Include="../Yomori.App/Services/ConfigManager.cs" Link="Production/Services/ConfigManager.cs" />
+    <Compile Include="../Yomori.App/Services/ConfigAutoSaver.cs" Link="Production/Services/ConfigAutoSaver.cs" />
+    <Compile Include="../Yomori.App/Services/HistoricalQueue.cs" Link="Production/Services/HistoricalQueue.cs" />
+    <Compile Include="../Yomori.App/Services/CalendarImport.cs" Link="Production/Services/CalendarImport.cs" />
+    <Compile Include="../Yomori.App/Services/DailyPlanStore.cs" Link="Production/Services/DailyPlanStore.cs" />
+    <Compile Include="../Yomori.App/Services/RdpCredentialStore.cs" Link="Production/Services/RdpCredentialStore.cs" />
+    <Compile Include="../Yomori.App/Models/AppConfig.cs" Link="Production/Models/AppConfig.cs" />
+    <Compile Include="../Yomori.App/Models/WindowConfig.cs" Link="Production/Models/WindowConfig.cs" />
+    <Compile Include="../Yomori.App/Models/WindowBackdrops.cs" Link="Production/Models/WindowBackdrops.cs" />
+    <Compile Include="../Yomori.App/Models/ExportOptions.cs" Link="Production/Models/ExportOptions.cs" />
+    <Compile Include="../Yomori.App/Models/SkydiveConfig.cs" Link="Production/Models/SkydiveConfig.cs" />
+    <Compile Include="../Yomori.App/Models/TaskScopePlanner.cs" Link="Production/Models/TaskScopePlanner.cs" />
+    <Compile Include="../Yomori.App/Models/ChannelScope.cs" Link="Production/Models/ChannelScope.cs" />
+    <Compile Include="../Yomori.App/Models/CalendarEntryRules.cs" Link="Production/Models/CalendarEntryRules.cs" />
     <Compile Include="../Yomori.App/Services/CalendarStore.cs" Link="Production/Services/CalendarStore.cs" />
     <Compile Include="../Yomori.App/Services/CalendarCoordinator.cs" Link="Production/Services/CalendarCoordinator.cs" />
     <Compile Include="../Yomori.App/Application/Scheduling/CalendarSchedule.cs" Link="Production/Application/Scheduling/CalendarSchedule.cs" />

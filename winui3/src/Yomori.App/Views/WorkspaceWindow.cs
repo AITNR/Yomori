@@ -70,6 +70,7 @@ internal sealed partial class WorkspaceWindow : Window
         _launch.Children.Add(ButtonFor("启动独立后端", LaunchAsync));
         _commands.Content = _online;
         body.Children.Add(_commands);
+        AddProfileControls();
         _online.Children.Add(Text(20, "任务与日历"));
         _online.Children.Add(Row(_name, _scripts));
         _online.Children.Add(Row(ButtonFor("添加任务", () => SaveTaskAsync(false)), ButtonFor("保存所选任务", () => SaveTaskAsync(true)),
@@ -171,6 +172,7 @@ internal sealed partial class WorkspaceWindow : Window
                 _rendering = true;
                 _automatic.IsOn = _view?.Automatic ?? false;
                 _notifications.IsOn = _view?.Settings.Notifications ?? false;
+                if (_view?.Profile is { } profile) RenderPreferences(profile);
                 _rendering = false;
             }
         }
@@ -206,6 +208,7 @@ internal sealed partial class WorkspaceWindow : Window
             _channel.SelectedIndex = first ? 0 : Array.IndexOf(_channels, channel);
             var selectedSlot = _slots.SelectedIndex >= 0 ? _view?.Today.ElementAtOrDefault(_slots.SelectedIndex)?.Id : null;
             _view = view;
+            if (view.Profile != null) RenderProfile(view.Profile);
             RenderRule(rule);
             RenderRunning(view.Active);
             if (_preview != null && !_preview.Matches(view.Desktop)) _preview.Close();

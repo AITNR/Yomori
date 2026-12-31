@@ -34,13 +34,14 @@ internal static class ChannelRemovalFiles
     }
 
     internal static void Commit(string path, ChannelRemovalPlan plan, RdpChannel channel, string target,
-        System.Collections.Generic.IReadOnlyList<RdpChannel> channels, Action<string>? checkpoint = null)
+        System.Collections.Generic.IReadOnlyList<RdpChannel> channels, Action<string>? checkpoint = null, string? expectedConfig = null)
     {
         using var settings = LockSettings(path);
         var store = new CalendarStore(V2(path));
         using var calendar = store.HoldTransactionLock();
         if (Pending(path)) throw new IOException("上一次通道变更尚未完成，请重启恢复。");
         var original = LegacyQueueSource.Capture(path);
+        if (expectedConfig != null && original.Digest != expectedConfig) throw new InvalidOperationException("工作区配置已改变。");
         var originalV2 = LegacyQueueSource.Capture(V2(path));
         var current = store.Read();
         if (!plan.TryProject(target, channels, current.Revision, out var candidate, out var reason))
@@ -56,6 +57,11 @@ internal static class ChannelRemovalFiles
             disk.BridgePath != channel.BridgePath || disk.Enabled != channel.Enabled)
             throw new InvalidOperationException("磁盘上的通道已改变；未删除。");
         rows.Remove(matches[0]);
+        if (expectedConfig != null && target == TaskScopePlanner.KeepOrphan)
+        {
+            root["workspace_orphans"] ??= new JsonArray();
+            root["workspace_orphans"]!.AsArray().Add(channel.Id);
+        }
         var proposedCfg = JsonSerializer.SerializeToUtf8Bytes(root, Options);
         var proposedV2 = originalV2.Bytes;
         if (candidate is not null && originalV2.Bytes is not null)
