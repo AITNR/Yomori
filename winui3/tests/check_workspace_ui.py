@@ -120,6 +120,161 @@ def exercise(root, worker=None):
             server.wait(timeout=15)
 
 
+def reject_mixed_package(candidate, scratch):
+    # Compare complete, self-contained clients in disposable copies, never installed files.
+    from check_workspace_rollback import retire_portable
+    previous = scratch / '工作区 portable'
+    for name, host, other in [('old-client', candidate, previous), ('new-client', previous, candidate)]:
+        root = scratch / ('mixed-' + name)
+        workspace = uuid.uuid4().hex
+        data = Path(os.environ['LOCALAPPDATA']) / 'Yomori' / 'HostWorkspaces' / workspace
+        assert not root.exists() and not data.exists()
+        shutil.copytree(host / 'server', root / 'server')
+        shutil.copytree(host / 'client', root / 'client')
+        launcher = root / 'client/Yomori.Control.exe'
+        def run(method, **fields):
+            return subprocess.run([str(launcher), workspace, 'request'], encoding='utf8', timeout=18,
+                                  input=json.dumps(dict(Method=method, **fields)) + '\n', capture_output=True)
+        process = subprocess.Popen([str(root / 'server/Yomori.Host.exe'), '--workspace', workspace],
+                                   cwd=root / 'server', creationflags=subprocess.CREATE_NO_WINDOW)
+        try:
+            for attempt in range(4):
+                ready = run('snapshot')
+                if ready.returncode != 5 or process.poll() is not None:
+                    break
+                time.sleep(.25)
+            ready.check_returncode()
+            state = json.loads(ready.stdout)['Snapshot']
+            assert state['Profile']['Policy']['HostPid'] == process.pid
+            operation = uuid.uuid4()
+            # The client process above has already exited. Preserve the matched directory.
+            matched = root / 'matched'
+            retire_portable(root / 'client', matched)
+            shutil.copytree(other / 'client', root / 'client')
+            rejected = run('settings', Revision=state['Settings']['Revision'], Operation=str(operation),
+                           Enabled=not state['Settings']['Notifications'])
+            assert rejected.returncode == 5 and not rejected.stdout.strip(), (name, rejected.returncode)
+            assert not (data / 'operations' / (operation.hex + '.json')).exists()
+            retire_portable(root / 'client', root / 'different')
+            retire_portable(matched, root / 'client')
+            checked = run('snapshot')
+            checked.check_returncode()
+            after = json.loads(checked.stdout)['Snapshot']
+            assert after['Settings'] == state['Settings'] and after['Position']['Epoch'] == state['Position']['Epoch']
+            run('prepare-shutdown').check_returncode()
+            run('shutdown').check_returncode()
+            assert process.wait(timeout=15) == 0
+            print('PASS mismatched package rejected before write', name, flush=True)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=15)
+
+
+def interrupted_rollback(candidate, scratch, worker):
+    """Only kill the candidate we own. Leave the worker running through both old hosts."""
+    import _winapi
+    import hashlib
+
+    workspace = uuid.uuid4().hex
+    data = Path(os.environ['LOCALAPPDATA']) / 'Yomori' / 'HostWorkspaces' / workspace
+    assert not data.exists() and sorted(p.name for p in worker.glob('*.exe')) == ['HostWorker.exe']
+    scripts = data / 'scripts'
+    shutil.copytree(worker, scripts)
+    (scripts / 'fixture.flag').touch()
+    (scripts / 'ui-lifecycle.flag').touch()
+    starts, finish = scripts / 'starts.txt', scripts / 'finish.flag'
+    epochs = set()
+    child = None
+    launcher = None
+
+    def protected():
+        return {p.relative_to(data): hashlib.sha256(p.read_bytes()).digest() for p in data.rglob('*.json')}
+
+    def request(method, error=None, **fields):
+        result = subprocess.run([str(launcher), workspace, 'request'],
+                                input=json.dumps(dict(Method=method, **fields)) + '\n', encoding='utf8',
+                                stdout=subprocess.PIPE, timeout=18)
+        if result.returncode == 5:
+            raise ConnectionError(method)
+        assert result.returncode == (3 if error else 0), (method, result.returncode)
+        reply = json.loads(result.stdout)
+        assert (reply['Error'] or {}).get('Code') == error, (method, reply['Error'])
+        return reply
+
+    server = None
+    try:
+        for stage, folder in [('current', candidate), ('portable', scratch / '工作区 portable'),
+                              ('installed', scratch / '工作区 installed'), ('restored', candidate)]:
+            assert folder.resolve().is_relative_to(scratch) and not os.getenv('GH_TOKEN')
+            launcher = folder / 'client/Yomori.Control.exe'
+            server = subprocess.Popen([str(folder / 'server/Yomori.Host.exe'), '--workspace', workspace, '--allow-local'],
+                                      cwd=folder / 'server', creationflags=subprocess.CREATE_NO_WINDOW)
+            for attempt in range(4):
+                try:
+                    view = request('snapshot')['Snapshot']
+                    break
+                except ConnectionError:
+                    if attempt == 3 or server.poll() is not None:
+                        raise
+                    time.sleep(.25)
+            epoch = view['Position']['Epoch']
+            assert epoch not in epochs and view['Profile']['Policy']['HostPid'] == server.pid
+            epochs.add(epoch)
+            assert view['CanRunLocal'] and view['Active'] is None and not view['Automatic']
+            if stage == 'current':
+                request('complete-wizard', Revision=view['Revision'], Operation=str(uuid.uuid4()), Enabled=True,
+                        Name='manual', Version=view['Profile']['Version'])
+                task = request('save-task', Revision=view['Revision'], Operation=str(uuid.uuid4()),
+                               Name='中断回退', Executable='HostWorker.exe')
+                slot = request('save-slot', Revision=task['Revision'], Name=task['ObjectId'], Operation=str(uuid.uuid4()))
+                intent = dict(Revision=slot['Revision'], Operation=str(uuid.uuid4()), Target=slot['ObjectId'])
+                running = request('start', **intent)['Run']
+                limit = time.monotonic() + 15
+                while not starts.exists() or not starts.stat().st_size:
+                    assert time.monotonic() < limit, 'test process did not start'
+                    time.sleep(.1)
+                pid, = starts.read_text().splitlines()
+                child = _winapi.OpenProcess(0x00101000, False, int(pid))  # synchronize + query only
+                assert _winapi.WaitForSingleObject(child, 0) == 258 and running['State'] == 'running'
+                server.kill()
+                server.wait(timeout=15)
+                before = protected()
+                continue
+            assert view['Unresolved'] == intent['Operation'] and view['Revision'] == intent['Revision']
+            assert _winapi.WaitForSingleObject(child, 0) == 258
+            uncertain = request('start', error='uncertain', **intent)['Run']
+            assert uncertain['State'] == 'uncertain' and uncertain['Batch'] == running['Batch']
+            assert uncertain['Claim'] == running['Claim'] and uncertain['Finished'] is None
+            assert request('history')['History'] == [uncertain] and not request('notices')['Notices']
+            request('start', **dict(intent, Operation=str(uuid.uuid4())), error='busy')
+            request('resume', error='busy')
+            assert protected() == before and starts.read_text().splitlines() == [pid]
+            if stage == 'restored':
+                finish.touch()
+                assert _winapi.WaitForSingleObject(child, 15000) == 0 and _winapi.GetExitCodeProcess(child) == 0
+                acknowledgement = request('acknowledge-interruption', Operation=intent['Operation'],
+                                          Target=running['Batch'], Enabled=True)['Run']
+                assert acknowledgement['State'] == 'acknowledged' and acknowledgement['ExitCode'] is None
+                request('resume')
+                request('start', error='interrupted', **intent)
+                assert starts.read_text().splitlines() == [pid] and not request('notices')['Notices']
+            request('prepare-shutdown')
+            request('shutdown')
+            assert server.wait(timeout=20) == 0
+            if stage != 'restored':
+                assert protected() == before
+            print('PASS interrupted rollback', stage, 'epoch', epoch, 'claim', running['Claim'],
+                  'worker', pid, 'starts=1 no synthetic completion', flush=True)
+    finally:
+        finish.touch(exist_ok=True)
+        if child is not None:
+            _winapi.CloseHandle(child)
+        if server is not None and server.poll() is None:
+            server.kill()
+            server.wait(timeout=15)
+
+
 if __name__ == '__main__':
     if (sys.platform != 'win32' or os.getenv('GITHUB_ACTIONS') != 'true' or os.getenv('RUNNER_ENVIRONMENT') != 'github-hosted'
             or not os.environ['GITHUB_REF_NAME'].startswith('codex/host-split-') or os.getenv('GH_TOKEN') or not __debug__):
@@ -129,3 +284,5 @@ if __name__ == '__main__':
     assert app.resolve().is_relative_to(scratch / 'candidate')
     exercise(app.parent)
     exercise(app.parent, scratch.parent / 'ui-worker')
+    reject_mixed_package(app.parent, scratch)
+    interrupted_rollback(app.parent, scratch, scratch.parent / 'ui-worker')

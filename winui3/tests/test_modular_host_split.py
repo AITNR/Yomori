@@ -15,6 +15,16 @@ from host_split_inventory import inventory
 
 
 class HostSplitChecks(unittest.TestCase):
+    def test_workspace_handshake_checks_paired_build_before_sending_commands(self):
+        src = WINUI / "src"
+        client = (src / "Yomori.Client/HostClient.cs").read_text("utf8")
+        host = (src / "Yomori.Host/Program.cs").read_text("utf8")
+        for text, boundary in ((client, "var request = new Request"), (host, "LocalPipe.ReadAsync<Request>")):
+            self.assertLess(text.index("hello.Build != LocalPipe.Build"), text.index(boundary))
+            self.assertLess(text.index("hello.Minor != Protocol.Minor"), text.index(boundary))
+        self.assertIn("AssemblyInformationalVersionAttribute", (src / "Yomori.Transport/LocalPipe.cs").read_text("utf8"))
+        self.assertLess(host.index("if (error != null) continue;"), host.index("LocalPipe.ReadAsync<Request>"))
+
     def test_workspace_channel_management_is_scoped_to_the_configuration_copy(self):
         src = WINUI / "src"
         ui = read_csharp(src / "Yomori.App/Views/ChannelsPage.Workspace.cs")

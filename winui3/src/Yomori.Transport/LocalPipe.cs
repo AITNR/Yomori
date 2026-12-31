@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
@@ -15,6 +16,9 @@ namespace Yomori.Transport;
 
 public static class LocalPipe
 {
+    // Include prerelease version and source revision. AssemblyVersion alone collapses dev builds.
+    public static string Build { get; } = Assembly.GetEntryAssembly()?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+        ?? throw new InvalidDataException("无法核对配套程序的构建版本。");
     private static readonly JsonSerializerOptions Json = new()
     {
         MaxDepth = 16, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow

@@ -64,10 +64,11 @@ try
                 var peer = LocalPipe.Verify(pipe, Path.Combine(AppContext.BaseDirectory, "..", "client", "Yomori.Control.exe"),
                     Path.Combine(AppContext.BaseDirectory, "..", "Yomori.exe"));
                 var hello = await LocalPipe.ReadAsync<Hello>(pipe, token);
-                var error = hello.Workspace != workspaceId || hello.Major != Protocol.Major || hello.Minor < 0 ? "version" :
+                var error = hello.Workspace != workspaceId || hello.Major != Protocol.Major || hello.Minor != Protocol.Minor ||
+                    string.IsNullOrWhiteSpace(hello.Build) || hello.Build != LocalPipe.Build ? "version" :
                     hello.Required == null || !hello.Required.All(Protocol.Capabilities.Contains) ? "capability" : null;
                 await LocalPipe.WriteAsync(pipe, new Welcome(workspaceId, Protocol.Major, Protocol.Minor, state.Epoch,
-                    Environment.ProcessId, Protocol.Capabilities, error), token);
+                    Environment.ProcessId, Protocol.Capabilities, error, LocalPipe.Build), token);
                 if (error != null) continue;
                 var request = await LocalPipe.ReadAsync<Request>(pipe, token);
                 Reply reply;
