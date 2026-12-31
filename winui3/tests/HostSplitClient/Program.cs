@@ -7,7 +7,8 @@ using System.Text.Json;
 if (args.Length is not (3 or 4) || !int.TryParse(args[1], out int hostPid)) return 2;
 bool recovery = args[2] is "recover" or "measure";
 if (recovery ? args.Length != 4 : args.Length != 3 ||
-    args[2] is not ("detach" or "drop" or "wrong-version" or "media-exit" or "blocked" or "lose-response")) return 2;
+    args[2] is not ("detach" or "drop" or "wrong-version" or "media-exit" or "blocked" or "lose-response"
+        or "slow" or "fast")) return 2;
 
 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
 var ct = timeout.Token;
@@ -16,6 +17,7 @@ using var pipe = new NamedPipeClientStream(".", args[0], PipeDirection.InOut,
     PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly, TokenImpersonationLevel.Identification);
 await pipe.ConnectAsync(ct);
 ProbeWire.CheckPeer(pipe, host, Path.Combine(AppContext.BaseDirectory, "..", "host", "HostSplitChecks.exe"));
+if (args[2] is "slow" or "fast") return await SubscriptionClient.RunAsync(pipe, args[2], ct);
 if (recovery || args[2] == "lose-response")
     return await ControlClient.RunAsync(pipe, hostPid, args[2], recovery ? Guid.ParseExact(args[3], "N") : Guid.NewGuid(), ct);
 var incompatible = args[2] == "wrong-version";

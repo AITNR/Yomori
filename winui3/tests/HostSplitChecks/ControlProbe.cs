@@ -49,8 +49,7 @@ internal sealed class ControlProbe(CalendarProbe calendar)
         {
             if (attempt == 26)
             {
-                calendar.CompleteExecutor();
-                await _execution!.WaitAsync(ct);
+                await new SubscriptionProbe(calendar, _epoch).CheckAsync(_execution!, ct);
             }
             var expected = attempt <= 25 ? original : original with { Status = "completed", Finishes = 1 };
             bool measure = attempt is 2 or 3 or 4;

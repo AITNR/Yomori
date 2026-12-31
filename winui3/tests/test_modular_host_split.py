@@ -167,6 +167,23 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn('Stopwatch.GetElapsedTime(connected)', client)
         self.assertIn('p50 = Rank(.50), p95 = Rank(.95), max = sorted[^1], values', probe)
 
+    def test_subscription_gap_invalidates_state_and_slow_ack_does_not_gate_settlement(self):
+        host = TESTS / "HostSplitChecks"
+        self.assertIn('new SubscriptionProbe(calendar, _epoch).CheckAsync',
+                      read_csharp(host / "ControlProbe.cs", keep_literals=False))
+        probe = read_csharp(host / "SubscriptionProbe.cs", keep_literals=True)
+        order = [probe.index(step) for step in ('"slow"', '"waiting"', 'var pending =', '"fast"',
+                 'calendar.CompleteExecutor()', 'await execution.WaitAsync', 'await other.WaitForExitAsync',
+                 'pending.IsCompleted', '"resume"', 'await pending')]
+        self.assertEqual(order, sorted(order))
+        self.assertIn('if (_tail.Count == Capacity) _tail.Dequeue()', probe)
+        client = read_csharp(TESTS / "HostSplitClient/SubscriptionClient.cs", keep_literals=True)
+        for reason in ('range', 'epoch', 'gap'):
+            self.assertIn(f'await RestoreAsync("{reason}")', client)
+        self.assertLess(client.index('_current = null'), client.index('foreach (var update'))
+        self.assertLess(client.index('candidate.Position != replay.Watermark'), client.index('_current = candidate'))
+        self.assertNotRegex(client, r'\b(?:ControlRequest|FrameOffer|NoticeHistory|SampleReceipt)\b')
+
     def test_wgc_uses_only_the_owned_fixture_and_checks_new_pixels(self):
         native = (TESTS / "host_split_wgc.cpp").read_text(encoding="utf-8-sig")
         self.assertIn("if (argc != 1) return 1;", native)
