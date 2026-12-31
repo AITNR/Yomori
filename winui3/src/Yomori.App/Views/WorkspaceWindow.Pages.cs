@@ -58,7 +58,7 @@ internal sealed partial class WorkspaceWindow
             existing.Activate();
             return Task.CompletedTask;
         }
-        var page = new Views.TaskWorkspacePage(View, today, WorkspaceTaskActionAsync)
+        var page = new Views.TaskWorkspacePage(View, today, WorkspaceTaskActionAsync, WorkspaceDayEditAsync)
         {
             RequestedTheme = ((FrameworkElement)Content).RequestedTheme
         };
@@ -78,6 +78,24 @@ internal sealed partial class WorkspaceWindow
             throw;
         }
         return Task.CompletedTask;
+    }
+
+    private async Task WorkspaceDayEditAsync(Yomori.Contracts.Snapshot basis, Yomori.Contracts.Command command)
+    {
+        RequireClean();
+        if (_busy || !_connected || _closed.IsCancellationRequested || _unconfirmed.HasValue ||
+            basis.Position.Epoch != View.Position.Epoch || basis.Revision != View.Revision ||
+            basis.TodayKey == null || basis.TodayKey != View.TodayKey || basis.TodayScope == null ||
+            basis.TodayScope != View.TodayScope || basis.Profile == null || basis.Profile.Version != View.Profile?.Version)
+            throw new InvalidOperationException("工作区繁忙或安排已变化，请核对后重试。");
+        bool applied = false;
+        await GuardAsync(async () =>
+        {
+            await SendAsync(command with { Operation = Guid.NewGuid(), Revision = basis.Revision,
+                ExpectedDay = basis.TodayKey, Scope = basis.TodayScope, Version = basis.Profile.Version });
+            applied = true;
+        });
+        if (!applied) throw new InvalidOperationException(_message.Text);
     }
 
     private async Task WorkspaceTaskActionAsync(Yomori.Contracts.Snapshot basis, string action, string id, string? channel)

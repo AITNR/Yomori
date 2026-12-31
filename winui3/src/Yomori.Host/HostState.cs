@@ -437,7 +437,7 @@ internal sealed partial class HostState : IDisposable
                 new(_config.Startup.Status(), _config.WizardPending, _config.UploadChoice, false, McpMode, Environment.ProcessId,
                     _started, _entries.Values.Count(Unresolved), _surfaces.Values.Sum(s => s.View.Viewers), _agent != null, DesktopAllowed), _config.AnalyzeHistory, _config.AutoExit),
             _surfaces.Values.Select(s => s.View).ToArray(), _allowGraphics, _packages.View, AllowInput,
-            _autoExit is { } pending ? _entries[pending.Operation].Run?.Batch : null);
+            _autoExit is { } pending ? _entries[pending.Operation].Run?.Batch : null, doc.EffectiveScope(DateOnly.FromDateTime(now.DateTime)));
         return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);
     }
     private Reply Busy(Guid id) => Failure(id, "busy", "admission", "当前有任务或处于维护状态。", "请先核对当前批次及维护状态。");
@@ -476,6 +476,13 @@ internal sealed partial class HostState : IDisposable
         long revision = c.Method == "settings" ? _settings.Revision : _calendar.Revision;
         if (c.Method != "read-notice" && c.Revision != revision)
             return Failure(id, "revision", "admission", "数据已改变，草稿未覆盖。", "请重新获取当前修订。") with { Revision = revision };
+        if (c.ExpectedDay != null)
+        {
+            var today = DateOnly.FromDateTime(_clock.GetLocalNow().DateTime);
+            if (c.ExpectedDay != today.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) ||
+                c.Version != _config.Version || c.Scope != _calendar.Read().EffectiveScope(today))
+                return Failure(id, "revision", "calendar", "今天的日期、规则或通道已改变。", "请重新核对今日安排。");
+        }
         CancelAutoExit();
         var entry = new Entry(intent, "pending");
         try { Save(entry); } // Must be durable before any side effect.

@@ -97,6 +97,20 @@ class HostSplitChecks(unittest.TestCase):
             self.assertLess(action.index(check), action.index('SendAsync(new("start"'))
         self.assertIn("Channel: channel, Scope: basis.TodayKey", action)
 
+    def test_today_edits_pin_the_resolved_rule_and_reject_stale_drags(self):
+        src = WINUI / "src"
+        page = (src / "Yomori.App/Views/TaskWorkspacePage.Workspace.cs").read_text("utf8")
+        for token in ("source.Slot != slot", "source.Index < before ? before - 1", "source.Basis",
+                      "FromChannel: source.Channel", "previous.Position.Epoch", "_dayDrag = null"):
+            self.assertIn(token, page)
+        self.assertNotIn("GetTextAsync", page)
+        host = (src / "Yomori.Host/HostState.cs").read_text("utf8").split("private Reply Write(", 1)[1]
+        for guard in ("c.ExpectedDay != today", "c.Scope != _calendar.Read().EffectiveScope(today)"):
+            self.assertLess(host.index(guard), host.index("Save(entry)"))
+        probe = (TESTS / "check_workspace_ui.py").read_text("utf8")
+        self.assertLess(probe.index("probe(first, 'draft')"), probe.index("probe(second, 'winner')"))
+        self.assertLess(probe.index("probe(first, 'conflict')"), probe.index("second.kill()"))
+
     def test_workspace_joins_only_matching_calendar_pages_and_pins_the_edit_target(self):
         src = WINUI / "src"
         client = (src / "Yomori.Client/HostClient.cs").read_text("utf8")

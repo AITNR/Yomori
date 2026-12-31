@@ -3,7 +3,7 @@ param([int]$Frontend, [string]$Workspace, [string]$Mode)
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true' -or
     $env:GITHUB_REF_NAME -notlike 'codex/host-split-*' -or $env:GH_TOKEN -or $Frontend -le 0 -or
-    $Workspace -notmatch '^[a-f0-9]{32}$' -or $Mode -notin @('normal', 'crash', 'reopen', 'ready')) { throw 'Requires the isolated UI workflow' }
+    $Workspace -notmatch '^[a-f0-9]{32}$' -or $Mode -notin @('normal', 'crash', 'reopen', 'ready', 'draft', 'winner', 'conflict')) { throw 'Requires the isolated UI workflow' }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $process = Get-Process -Id $Frontend
 $expectedRoot = Join-Path $env:RUNNER_TEMP ("rollback-" + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT + '\candidate\')
@@ -35,6 +35,21 @@ function Invoke-WorkspaceButton([string]$Label) {
     $control.GetCurrentPattern([InvokePattern]::Pattern).Invoke()
 }
 $null = Wait-WorkspaceElement $main '工作区首页'
+if ($Mode -in @('draft', 'winner', 'conflict')) {
+    $field = Wait-WorkspaceElement $main '工作区任务名称'
+    $value = $field.GetCurrentPattern([ValuePattern]::Pattern)
+    if ($Mode -eq 'conflict') {
+        if ($value.Current.Value -ne '保留的草稿') { throw 'Draft lost before save' }
+        Invoke-WorkspaceButton '保存所选任务'
+        $null = Wait-WorkspaceElement $main '数据已改变，草稿未覆盖。 请重新获取当前修订。'
+        if ($value.Current.Value -ne '保留的草稿') { throw 'Draft lost after conflict' }
+        Invoke-WorkspaceButton '放弃草稿'
+    } else {
+        if ($value.Current.Value -ne '界面重接测试') { throw 'Wrong initial selection' }
+        if ($Mode -eq 'draft') { $value.SetValue('保留的草稿') }
+        else { $value.SetValue('已保存的任务'); Invoke-WorkspaceButton '保存所选任务' }
+    }
+}
 if ($Mode -eq 'normal') {
     foreach ($pair in @(@('工作区首页','首页'), @('任务库与今日安排','任务与日历'), @('通道管理','通道管理'), @('日志页','日志'), @('耗时统计','耗时统计'))) {
         Invoke-WorkspaceButton $pair[0]

@@ -26,6 +26,9 @@ public sealed class CalendarDocument
     public List<CalendarRun> Runs { get; set; } = new();
     public List<CalendarBinding> Bindings { get; set; } = new();
 
+    public string EffectiveScope(DateOnly day) => Days?.ContainsKey(Key(day)) == true ? Key(day) :
+        Week?.ContainsKey(Weekday(day)) == true ? $"week-{Weekday(day)}" : "daily";
+
     public List<CalendarSlot> Resolve(DateOnly day)
     {
         if (Days is not null && Days.TryGetValue(Key(day), out var byDay))

@@ -53,7 +53,8 @@ public sealed class HostClient(Guid workspace, string serverDirectory)
             {
                 reply = await SendAsync(new("snapshot", Offset: offset), basis.Position.Epoch, ct);
                 var page = reply.Snapshot ?? throw new InvalidDataException(reply.Error?.Message ?? "缺少快照分页。");
-                if (page.Revision != basis.Revision || page.TodayKey != basis.TodayKey) break;
+                if (page.Revision != basis.Revision || page.TodayKey != basis.TodayKey ||
+                    page.TodayScope != basis.TodayScope || page.Profile?.Version != basis.Profile?.Version) break;
                 if (page.Tasks.Length == 0 && page.Today.Length == 0) throw new InvalidDataException("快照分页没有数据。");
                 tasks.AddRange(page.Tasks);
                 slots.AddRange(page.Today);

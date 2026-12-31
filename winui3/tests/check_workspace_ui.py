@@ -68,6 +68,47 @@ def exercise(root, worker=None):
             assert len(receipt) == 1 and running['State'] == 'running'
         before = call('snapshot')['Snapshot']
         assert not before['Profile']['Policy']['WizardPending'] and before['Tasks'][0]['Id'] == task
+        def probe(process, mode):
+            subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                            '-File', str(Path(__file__).with_suffix('.ps1')), str(process.pid), workspace, mode],
+                           check=True, timeout=65)
+
+        pair = []
+        try:
+            for _ in range(2):
+                pair.append(subprocess.Popen([str(root / 'Yomori.exe'), '--host-workspace', workspace], cwd=root))
+            first, second = pair
+            probe(first, 'ready')
+            probe(second, 'ready')
+            assert first.pid != second.pid and all(p.poll() is None for p in pair)
+            if running is None:
+                probe(first, 'draft')
+                probe(second, 'winner')
+                deadline = time.monotonic() + 15
+                while call('snapshot')['Snapshot']['Revision'] == before['Revision']:
+                    assert time.monotonic() < deadline, 'second frontend did not save'
+                    time.sleep(.2)
+                probe(first, 'conflict')
+                saved_view = call('snapshot')['Snapshot']
+                assert saved_view['Revision'] == before['Revision'] + 1
+                assert saved_view['Tasks'][0]['Name'] == '已保存的任务' and saved_view['Tasks'][0]['Id'] == task
+                assert saved_view['Position']['Epoch'] == before['Position']['Epoch']
+                before = saved_view
+            second.kill()
+            second.wait(timeout=15)
+            probe(first, 'reopen')
+            assert first.wait(timeout=25) == 0
+            shared = call('snapshot')['Snapshot']
+            assert shared['Profile']['Policy']['HostPid'] == server.pid and shared['Active'] == running
+            assert shared['Position']['Epoch'] == before['Position']['Epoch']
+            if running is not None:
+                assert starts.read_text().splitlines() == receipt and call('history')['History'] == [running]
+            print('PASS concurrent frontends', first.pid, second.pid, 'draft conflict' if running is None else 'single dispatch', flush=True)
+        finally:
+            for process in pair:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=15)
         for mode in ('normal', 'crash', 'reopen'):
             ui = subprocess.Popen([str(root / 'Yomori.exe'), '--host-workspace', workspace], cwd=root)
             try:

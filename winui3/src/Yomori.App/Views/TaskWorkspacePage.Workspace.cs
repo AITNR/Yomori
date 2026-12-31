@@ -1,5 +1,7 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Windows.ApplicationModel.DataTransfer;
+using HostCommand = Yomori.Contracts.Command;
 using HostSnapshot = Yomori.Contracts.Snapshot;
 using HostTask = Yomori.Contracts.TaskInfo;
 
@@ -9,13 +11,17 @@ public sealed partial class TaskWorkspacePage
 {
     // This constructor never creates the local task editor, sessions or calendar store.
     private readonly Func<HostSnapshot, string, string, string?, Task>? _workspaceAction;
+    private readonly Func<HostSnapshot, HostCommand, Task>? _editDay;
+    private sealed record DayDrag(HostSnapshot Basis, string Slot, string Channel, int Index, string Id);
+    private DayDrag? _dayDrag;
     private HostSnapshot? _workspaceView;
     private string? _workspaceSelection;
     private bool _showToday;
 
-    internal TaskWorkspacePage(HostSnapshot view, bool today, Func<HostSnapshot, string, string, string?, Task> action)
+    internal TaskWorkspacePage(HostSnapshot view, bool today, Func<HostSnapshot, string, string, string?, Task> action, Func<HostSnapshot, HostCommand, Task> editDay)
     {
         _workspaceAction = action;
+        _editDay = editDay;
         InitializeComponent();
         LocalNavigation.Visibility = LocalFilter.Visibility = LocalImport.Visibility = Visibility.Collapsed;
         LocalNavigation.IsEnabled = LocalFilter.IsEnabled = LocalImport.IsEnabled = false;
@@ -29,7 +35,7 @@ public sealed partial class TaskWorkspacePage
     {
         var previous = _workspaceView;
         _workspaceView = view;
-        if (previous != null && previous.Revision == view.Revision && previous.TodayKey == view.TodayKey &&
+        if (previous != null && previous.Position.Epoch == view.Position.Epoch && previous.Revision == view.Revision && previous.TodayKey == view.TodayKey &&
             previous.Active?.Batch == view.Active?.Batch && previous.Maintenance == view.Maintenance &&
             previous.Unresolved == view.Unresolved && previous.Profile?.Version == view.Profile?.Version) return;
         ShowWorkspaceTab(_showToday);
@@ -37,6 +43,7 @@ public sealed partial class TaskWorkspacePage
 
     internal void ShowWorkspaceTab(bool today)
     {
+        _dayDrag = null;
         _showToday = today;
         Heading.Text = today ? $"今日安排 · {_workspaceView!.TodayKey}" : "任务设置";
         LibraryArea.Visibility = Show(!today);
@@ -96,11 +103,36 @@ public sealed partial class TaskWorkspacePage
     private static string WorkspaceChannel(HostSnapshot view, string id) => id.Length == 0 ? "本机" :
         view.Profile?.Channels.FirstOrDefault(c => c.Id == id)?.Name ?? id;
 
+    private void AcceptDayDrop(FrameworkElement target, string slot, string channel, int before)
+    {
+        target.AllowDrop = true;
+        target.DragOver += (_, args) =>
+        {
+            if (_dayDrag?.Slot != slot) return;
+            args.AcceptedOperation = DataPackageOperation.Move;
+            args.Handled = true;
+        };
+        target.Drop += (_, args) =>
+        {
+            if (_dayDrag is not { } source || source.Slot != slot) return;
+            args.Handled = true;
+            _dayDrag = null;
+            int destination = source.Channel == channel && source.Index < before ? before - 1 : before;
+            if (source.Channel == channel && source.Index == destination) return;
+            _ = RunAsync(() => _editDay!(source.Basis, new("move-entry", Target: slot, Name: source.Id,
+                FromChannel: source.Channel, Index: source.Index, Channel: channel, Destination: destination)));
+        };
+    }
+
     private void RenderWorkspaceDay()
     {
         var view = _workspaceView!;
         Board.Children.Clear();
         if (view.Today.Length == 0) Board.Children.Add(Label("今天没有安排。可在工作区设置日历规则。"));
+        bool editable = view.Active == null && !view.Maintenance && !view.Unresolved.HasValue && view.TodayScope != null;
+        var scope = view.TodayScope switch { "daily" => "每日规则", null => "只读", var key when key.StartsWith("week-") => "每周规则", _ => "指定日期规则" };
+        if (view.Today.Length > 0)
+            Board.Children.Add(Label($"修改范围 · {scope}。拖动步骤到同一时段的另一行前，或拖到通道标题放在末尾。", muted: true));
         var names = view.Tasks.ToDictionary(t => t.Id, t => t.Name);
         foreach (var slot in view.Today)
         {
@@ -109,12 +141,30 @@ public sealed partial class TaskWorkspacePage
             foreach (var queue in slot.Queues ?? [])
             {
                 var steps = Stack(Label(WorkspaceChannel(view, queue.Channel) + (queue.Enabled ? "" : "（队列停用）"), bold: true));
+                if (editable) AcceptDayDrop((FrameworkElement)steps.Children[0], slot.Id, queue.Channel, queue.Tasks.Length);
                 for (int i = 0; i < queue.Tasks.Length; i++)
                 {
                     var id = queue.Tasks[i];
                     var name = id.Length == 0 ? $"等待 {queue.Waits?[i]} 秒" : names.GetValueOrDefault(id, "任务已移除");
                     var off = queue.EnabledEntries?[i] == false;
-                    steps.Children.Add(Label($"{i + 1}. {name}{(off ? "（停用）" : "")}", muted: off));
+                    var title = Label($"{i + 1}. {name}{(off ? "（停用）" : "")}", muted: off);
+                    if (!editable) { steps.Children.Add(title); continue; }
+                    int index = i;
+                    var drag = Glyph((char)0xE700 + "", 14);
+                    drag.CanDrag = true;
+                    drag.DragStarting += (_, args) =>
+                    {
+                        _dayDrag = new(view, slot.Id, queue.Channel, index, id);
+                        args.Data.RequestedOperation = DataPackageOperation.Move;
+                        args.Data.SetText("Yomori.WorkspaceStep");
+                    };
+                    drag.DropCompleted += (_, _) => _dayDrag = null;
+                    var toggle = ActionButton(off ? "启用步骤" : "停用步骤", () => _editDay!(view,
+                        new("toggle-entry", Target: slot.Id, Name: id, Channel: queue.Channel,
+                            FromChannel: queue.Channel, Index: index, Enabled: off)), subtle: true);
+                    var row = Line(drag, title, toggle);
+                    AcceptDayDrop(row, slot.Id, queue.Channel, index);
+                    steps.Children.Add(row);
                 }
                 var run = ActionButton("仅启动此通道", () => _workspaceAction!(view, "start", slot.Id, queue.Channel));
                 run.IsEnabled = queue.Enabled && view.Active == null && !view.Maintenance && !view.Unresolved.HasValue;

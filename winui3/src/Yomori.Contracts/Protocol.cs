@@ -2,9 +2,9 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 26, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 27, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
-    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp"];
+    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp", "today-edit"];
 }
 
 public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required, string? Build = null);
@@ -49,7 +49,7 @@ public sealed record RunInfo(Guid Operation, string Batch, string Slot, string S
 public sealed record Snapshot(Cursor Position, long Revision, bool Automatic, Settings Settings,
     TaskInfo[] Tasks, SlotInfo[] Today, RunInfo? Active, RunInfo? Latest, int Unread, bool Maintenance, string? Warning,
     Guid? Unresolved = null, bool CanRunLocal = false, bool? TrayInstalled = null, Guid? LastEdit = null, string? AgentChannel = null, bool AgentOnline = false,
-    DesktopView? Desktop = null, AgentInfo[]? Agents = null, string? TodayKey = null, ProfileView? Profile = null, SurfaceView[]? Surfaces = null, bool AllowGraphics = false, PackageView? Package = null, bool AllowInput = false, string? AutoExitBatch = null);
+    DesktopView? Desktop = null, AgentInfo[]? Agents = null, string? TodayKey = null, ProfileView? Profile = null, SurfaceView[]? Surfaces = null, bool AllowGraphics = false, PackageView? Package = null, bool AllowInput = false, string? AutoExitBatch = null, string? TodayScope = null);
 public sealed record DesktopView(string Host, int Port, string User, int Width, int Height, int? Pid, long? Created);
 public sealed record ImportPreview(string Digest, int Tasks, int Slots);
 public sealed record Change(long Sequence, string Kind, string? Id);
@@ -62,7 +62,8 @@ public sealed record Command(string Method, Guid Operation = default, long Revis
     Cursor? After = null, int Offset = 0, string? Channel = null, string? Scope = null,
     string? FromChannel = null, int? Index = null, int? Destination = null, string? Version = null, int? Seconds = null, string? Child = null, Guid Instance = default, Guid Lease = default, Guid Binding = default, long Adapter = 0,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] ManualGesture? Gesture = null,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] ChannelEndpoint? Endpoint = null);
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] ChannelEndpoint? Endpoint = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? ExpectedDay = null);
 public sealed record Request(Guid Id, Guid Epoch, Command Command);
 public sealed record Reply(Guid Id, Cursor Position, Fault? Error = null, Snapshot? Snapshot = null,
     Change[]? Changes = null, RunInfo? Run = null, RunInfo[]? History = null, Notice[]? Notices = null,

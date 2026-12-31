@@ -840,10 +840,10 @@ try:
         edit("rest-day", Scope=day, error="rejected")
         edit("rest-day", Scope="daily", Enabled=True, error="rejected")
         weekly = edit("save-slot", Name=task, Scope=week, Time="10:00")["ObjectId"]
-        assert [s["Id"] for s in snap()["Today"]] == [weekly]
+        assert snap()["TodayScope"] == week and [s["Id"] for s in snap()["Today"]] == [weekly]
         edit("save-slot", Name=task, Scope=week, Time="10:00", error="rejected")
         edit("rest-day", Scope=day, Enabled=True)
-        assert rule(day)["Defined"] and not snap()["Today"]
+        assert rule(day)["Defined"] and not snap()["Today"] and snap()["TodayScope"] == day
         write("reset-rule", edited["Revision"], Scope=day, error="revision")
         custom = edit("save-slot", Name=task, Scope=day)["ObjectId"]
         assert [s["Id"] for s in snap()["Today"]] == [custom]
@@ -861,6 +861,20 @@ try:
 
         original = queues()
         assert [q["Tasks"] for q in original] == [[task, alt], [task]]
+        basis = snap()
+        assert basis["TodayScope"] == "daily"
+        guarded = dict(ExpectedDay=day, Version=basis["Profile"]["Version"], Scope="daily", Target=mixed,
+                       FromChannel="", Index=1, Name=alt, Channel="test", Destination=0)
+        for change in (dict(ExpectedDay="2001-01-01"), dict(Version="stale"), dict(Scope=week)):
+            edit("move-entry", **(guarded | change), error="revision")
+        assert snap()["Revision"] == basis["Revision"] and queues() == original
+        moved = uuid.uuid4().hex
+        edit("move-entry", op=moved, **guarded)
+        write("move-entry", basis["Revision"], **guarded, error="revision")
+        assert [q["Tasks"] for q in queues()] == [[task], [alt, task]]
+        edit("undo", Target=moved)
+        assert queues() == original
+        print("PASS today edit guards, cross-channel move, stale revision and undo", flush=True)
         prior_slots = rule("daily")["Slots"]
         taken = next(s["Time"] for s in prior_slots if s["Time"])
         changed = "19:00" if taken != "19:00" else "19:01"
