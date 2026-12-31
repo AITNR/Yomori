@@ -6,6 +6,7 @@ on:
       - 'winui3/src/**'
       - 'winui3/tools/**'
       - 'winui3/tests/check_workspace_rollback.py'
+      - 'winui3/tests/check_workspace_ui.*'
       - 'winui3/tests/verify_skydive_payloads.ps1'
       - '.github/workflows/build.yml'
       - '.github/workflows/verify-host-package.yml'
@@ -37,3 +38,5 @@ jobs:
         run: python -X utf8 winui3/tests/check_workspace_rollback.py fetch
       - name: 绿色版与安装版分别升级并冷启动恢复上一版
         run: python -X utf8 winui3/tests/check_workspace_rollback.py verify
+      - name: 核对已验证绿色版的实际窗口、仅退出界面与前端异常退出后重接
+        run: python -X utf8 winui3/tests/check_workspace_ui.py

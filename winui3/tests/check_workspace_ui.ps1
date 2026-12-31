@@ -1,0 +1,46 @@
+﻿using namespace System.Windows.Automation
+param([int]$Frontend, [string]$Workspace, [string]$Mode)
+$ErrorActionPreference = 'Stop'
+if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true' -or
+    $env:GITHUB_REF_NAME -notlike 'codex/host-split-*' -or $env:GH_TOKEN -or $Frontend -le 0 -or
+    $Workspace -notmatch '^[a-f0-9]{32}$' -or $Mode -notin @('normal', 'crash', 'reopen')) { throw 'Requires the isolated UI workflow' }
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$process = Get-Process -Id $Frontend
+$expectedRoot = Join-Path $env:RUNNER_TEMP ("rollback-" + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT + '\candidate\')
+if (!$process.Path.StartsWith($expectedRoot, [StringComparison]::OrdinalIgnoreCase) -or $process.ProcessName -ne 'Yomori') { throw 'Wrong UI executable' }
+$owned = [PropertyCondition]::new([AutomationElement]::ProcessIdProperty, $Frontend)
+function Wait-WorkspaceElement([string]$Title, [string]$Button = '') {
+    $end = [DateTime]::UtcNow.AddSeconds(30)
+    do {
+        if ($process.HasExited) { throw "UI exited $($process.ExitCode) waiting for $Title $Button" }
+        $windows = [AutomationElement]::RootElement.FindAll([TreeScope]::Children, $owned)
+        $titles = @()
+        foreach ($window in $windows) {
+            try {
+                $titles += $window.Current.Name
+                if ($window.Current.Name -ne $Title) { continue }
+                if (!$Button) { return $window }
+                $name = [PropertyCondition]::new([AutomationElement]::NameProperty, $Button)
+                $control = $window.FindFirst([TreeScope]::Descendants, $name)
+                if ($control -and $control.Current.IsEnabled -and $control.Current.ProcessId -eq $Frontend) { return $control }
+            } catch [ElementNotAvailableException] { continue }
+        }
+        Start-Sleep -Milliseconds 180
+    } while ([DateTime]::UtcNow -lt $end)
+    throw "Missing owned UI element [$Title] [$Button]. Windows: $($titles -join ', ')"
+}
+$main = 'Yomori · 独立工作区'
+function Invoke-WorkspaceButton([string]$Label) {
+    $control = Wait-WorkspaceElement $main $Label
+    $control.GetCurrentPattern([InvokePattern]::Pattern).Invoke()
+}
+$null = Wait-WorkspaceElement $main '工作区首页'
+if ($Mode -eq 'normal') {
+    foreach ($pair in @(@('工作区首页','首页'), @('日志页','日志'), @('耗时统计','耗时统计'))) {
+        Invoke-WorkspaceButton $pair[0]
+        $window = Wait-WorkspaceElement ("Yomori · 工作区 " + $Workspace + ' · ' + $pair[1])
+        Write-Host "PASS page $($pair[1]) pid $Frontend"
+    }
+}
+if ($Mode -ne 'crash') { Invoke-WorkspaceButton '仅退出界面' }
+Write-Host "PASS owned frontend $Mode pid $Frontend"
