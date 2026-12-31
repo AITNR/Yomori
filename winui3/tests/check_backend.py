@@ -40,6 +40,8 @@ def boot(allow=True):
 
 
 def call(method, error=None, epoch=None, **fields):
+    if "Operation" in fields:
+        fields["Operation"] = str(uuid.UUID(fields["Operation"]))
     payload = json.dumps(dict(Method=method, **fields)) + "\n"
     result = subprocess.run([str(client), workspace, "request"] + ([epoch] if epoch else []),
                             input=payload, encoding="utf-8", stdout=subprocess.PIPE, timeout=18)
@@ -88,7 +90,7 @@ try:
     assert call("snapshot")["Snapshot"] == initial
     assert subprocess.run(command, timeout=10).returncode == 4
     call("not-a-method", error="unsupported")
-    call("changes", After={"Epoch": uuid.uuid4().hex, "Sequence": 0}, error="resync")
+    call("changes", After={"Epoch": str(uuid.uuid4()), "Sequence": 0}, error="resync")
     write("start", Target="none", error="denied")
     write("save-task", Name="outside", Executable="../HostWorker.exe", error="rejected")
     assert "HostWorker.exe" in call("scripts")["Scripts"]

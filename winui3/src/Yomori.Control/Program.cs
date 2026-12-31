@@ -19,8 +19,17 @@ try
         await foreach (var snapshot in client.WatchAsync()) Console.WriteLine(JsonSerializer.Serialize(snapshot));
         return 0;
     }
-    var command = args[1] == "request" ? JsonSerializer.Deserialize<Command>(Console.ReadLine() ?? "", json)
-        ?? throw new InvalidDataException() : new Command(args[1]);
+    Command command;
+    try
+    {
+        command = args[1] == "request" ? JsonSerializer.Deserialize<Command>(Console.ReadLine() ?? "", json)
+            ?? throw new JsonException() : new Command(args[1]);
+    }
+    catch (JsonException error)
+    {
+        Console.Error.WriteLine($"请求格式错误，尚未发送。请检查 {error.Path}，操作 ID 和代次使用带连字符的 GUID。");
+        return 2;
+    }
     var response = await client.SendAsync(command, args.Length == 3 ? Guid.Parse(args[2]) : default);
     Console.WriteLine(JsonSerializer.Serialize(response));
     return response.Error == null ? 0 : 3;
