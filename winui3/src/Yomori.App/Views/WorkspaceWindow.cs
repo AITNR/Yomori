@@ -52,6 +52,8 @@ internal sealed partial class WorkspaceWindow : Window
     internal WorkspaceWindow(Guid id)
     {
         _id = id;
+        _homeSource = new(NavigateHome);
+        Home = new(_homeSource, null);
         _client = new(id, _server);
         Title = "Yomori · 独立工作区";
         AppWindow.Resize(new Windows.Graphics.SizeInt32(880, 820));
@@ -81,6 +83,7 @@ internal sealed partial class WorkspaceWindow : Window
         _launch.Children.Add(ButtonFor("启动独立后端", LaunchAsync));
         _commands.Content = _online;
         body.Children.Add(_commands);
+        _online.Children.Add(ButtonFor("工作区首页", OpenHomeAsync));
         AddProfileControls();
         AddPackageControls();
         _online.Children.Add(Text(20, "任务与日历"));
@@ -177,6 +180,7 @@ internal sealed partial class WorkspaceWindow : Window
             if (ex is IOException or TimeoutException or OperationCanceledException or UnauthorizedAccessException or InvalidDataException)
             {
                 _connected = false;
+                CloseWorkspacePages();
                 _preview?.Close();
                 _state.Text = "无法确认后台连接。请核对目录、权限和版本后重新接入。";
                 _launch.Visibility = Visibility.Visible;
@@ -273,7 +277,9 @@ internal sealed partial class WorkspaceWindow : Window
             _panelLines.Text = lines.Length == 0 ? "" : "最近批次的脚本日志" + Environment.NewLine +
                 string.Join(Environment.NewLine, lines.Take(12).Reverse().Select(r => $"{r.Time}  {ChannelName(r.Channel)} · {r.Task}  {r.Text}"));
             _slots.Header = $"今天可执行的时段 · {view.TodayKey}";
-            _slots.ItemsSource = view.Today.Select(SlotLabel).ToArray();
+            var captions = view.Today.Select(SlotLabel).ToArray();
+            _slots.ItemsSource = captions;
+            _homeSource.Update(view, captions, history, activities);
             _slots.SelectedIndex = first && view.Today.Length > 0 ? 0 : Array.FindIndex(view.Today, s => s.Id == selectedSlot);
             var selectedRun = _runIds.ElementAtOrDefault(_runs.SelectedIndex) ?? _selectedRun;
             _runIds = history.Select(r => r.Batch).ToArray();

@@ -17,10 +17,12 @@ internal sealed partial class WorkspaceWindow
     private readonly TextBlock _configState = Text(13);
     private ProfileChannel[] _configuredRows = [];
     private static readonly string[] Themes = ["system", "light", "dark"];
+    private readonly Expander _profileSection = new() { Header = "工作区设置与通道", HorizontalAlignment = HorizontalAlignment.Stretch };
     private void AddProfileControls()
     {
         var panel = new StackPanel { Spacing = 10 };
-        _online.Children.Add(new Expander { Header = "工作区设置与通道", Content = panel, HorizontalAlignment = HorizontalAlignment.Stretch });
+        _profileSection.Content = panel;
+        _online.Children.Add(_profileSection);
         _theme.ItemsSource = new[] { "跟随系统", "浅色", "深色" };
         panel.Children.Add(_theme);
         AddPolicyControls(panel);

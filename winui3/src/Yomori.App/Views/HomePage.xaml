@@ -293,15 +293,15 @@
                                 <TextBlock x:Name="HeroPauseResumeText" Text="暂停" FontSize="12.5" />
                             </StackPanel>
                         </Button>
-                        <Button Grid.Column="1"
+                        <Button x:Name="HeroStopButton" Grid.Column="1"
                                 Height="34"
                                 CornerRadius="17"
                                 HorizontalAlignment="Stretch"
                                 Style="{StaticResource YomoriDangerOutlineButtonStyle}"
                                 Click="OnHeroStopClicked">
                             <StackPanel Orientation="Horizontal" Spacing="6">
-                                <FontIcon Glyph="&#xE71A;" FontSize="10" />
-                                <TextBlock Text="停止 · F8" FontSize="12.5" />
+                                <FontIcon x:Name="HeroStopIcon" Glyph="&#xE71A;" FontSize="10" />
+                                <TextBlock x:Name="HeroStopLabel" Text="停止 · F8" FontSize="12.5" />
                             </StackPanel>
                         </Button>
                     </Grid>

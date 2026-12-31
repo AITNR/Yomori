@@ -15,6 +15,21 @@ from host_split_inventory import inventory
 
 
 class HostSplitChecks(unittest.TestCase):
+    def test_home_uses_workspace_snapshot_without_local_execution_or_preferences(self):
+        app = WINUI / "src/Yomori.App"
+        launch = (app / "App.xaml.cs").read_text("utf8").split("if (Program.HostWorkspace is Guid workspace)", 1)[1].split("return;", 1)[0]
+        self.assertIn("Home = _workspaceWindow.Home;", launch)
+        self.assertNotIn("MainViewModel", launch)
+        source = (app / "ViewModels/WorkspaceHomeSource.cs").read_text("utf8")
+        self.assertIn('Start() => navigate("date-orchestration")', source)
+        for forbidden in ("SendAsync(", "Process.Start", "AppPaths.", "MainViewModel", "File.Read", "App.ViewModel"):
+            self.assertNotIn(forbidden, source)
+        page = (app / "Views/HomePage.xaml.cs").read_text("utf8")
+        self.assertIn("Unloaded += OnWorkspaceUnloaded;", page)
+        self.assertIn("if (VM.IsWorkspace) return;", page.split("private void SyncDrawerSwitches()", 1)[1].split("VM.SettingsSnapshot", 1)[0])
+        self.assertIn("StageRoot.ContextFlyout = null;", page)
+        self.assertIn("DeactivateHome();", page.split("private void OnWorkspaceUnloaded", 1)[1].split("protected override", 1)[0])
+
     def test_workspace_pages_are_instance_scoped_and_close_on_epoch_change(self):
         app = WINUI / "src/Yomori.App"
         source = (app / "ViewModels/WorkspacePageSource.cs").read_text("utf8")

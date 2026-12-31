@@ -16,9 +16,11 @@ internal sealed class BooleanSettingsModel(Func<SettingsReadOnlySnapshot> read,
 public sealed class HomePageModel : INotifyPropertyChanged
 {
     private readonly IHomePageSource _host;
-    private readonly BooleanSettingsModel _settings;
+    private readonly BooleanSettingsModel? _preferences;
+    internal bool IsWorkspace => _preferences == null;
+    private BooleanSettingsModel Preferences => _preferences ?? throw new InvalidOperationException("请通过工作区设置修改选项。");
 
-    internal HomePageModel(IHomePageSource host, BooleanSettingsModel settings) => (_host, _settings) = (host, settings);
+    internal HomePageModel(IHomePageSource host, BooleanSettingsModel? settings) => (_host, _preferences) = (host, settings);
 
     public event PropertyChangedEventHandler? PropertyChanged
     {
@@ -50,10 +52,10 @@ public sealed class HomePageModel : INotifyPropertyChanged
     internal IDisposable WatchHomeChannels(Action changed) => _host.WatchHomeChannels(changed);
     internal IReadOnlyList<HomeChannelView> CaptureHomeChannels() => _host.CaptureHomeChannels();
     internal HomeCalendarView CaptureHomeCalendar() => _host.CaptureHomeCalendar();
-    internal bool CalendarModeActive => _settings.CalendarModeActive;
-    internal SettingsReadOnlySnapshot SettingsSnapshot => _settings.SettingsSnapshot;
+    internal bool CalendarModeActive => IsWorkspace || Preferences.CalendarModeActive;
+    internal SettingsReadOnlySnapshot SettingsSnapshot => Preferences.SettingsSnapshot;
     internal SetSettingsBooleanResult SetSettingsBoolean(SetSettingsBooleanCommand command) =>
-        _settings.SetSettingsBoolean(command);
+        Preferences.SetSettingsBoolean(command);
     internal void Navigate(string target) => _host.Navigate(target);
     internal void Start() => _host.Start();
     internal void Pause() => _host.Pause();

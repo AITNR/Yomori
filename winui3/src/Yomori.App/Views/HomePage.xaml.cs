@@ -47,9 +47,26 @@ public sealed partial class HomePage : Page
     public HomePage()
     {
         InitializeComponent();
+        if (Program.HostWorkspace.HasValue)
+        {
+            StageRoot.ContextFlyout = null;
+            HeroQuickGearButton.Visibility = BottomQuickDrawerChip.Visibility = HeroPauseResumeBtn.Visibility = Visibility.Collapsed;
+            HeroStopLabel.Text = "查看运行";
+            HeroStopIcon.Glyph = "";
+            HeroStopButton.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
+            Grid.SetColumn(HeroStopButton, 0);
+            Grid.SetColumnSpan(HeroStopButton, 2);
+            Unloaded += OnWorkspaceUnloaded;
+        }
     }
 
     public HomePageModel VM => App.Home;
+
+    private void OnWorkspaceUnloaded(object sender, RoutedEventArgs e)
+    {
+        // Closing a secondary window does not navigate away from its root Frame.
+        DeactivateHome();
+    }
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
     {
@@ -70,7 +87,7 @@ public sealed partial class HomePage : Page
         RefreshAllStageWidgets();
         SyncWallpaperEmptyState();
 
-        if (AutoOpenDrawerOnPreview)
+        if (!VM.IsWorkspace && AutoOpenDrawerOnPreview)
         {
             AutoOpenDrawerOnPreview = false;
             SetQuickDrawerOpen(true, animate: false);
@@ -79,7 +96,15 @@ public sealed partial class HomePage : Page
 
     protected override void OnNavigatedFrom(NavigationEventArgs e)
     {
+        DeactivateHome();
+        base.OnNavigatedFrom(e);
+    }
+
+    private void DeactivateHome()
+    {
+        if (!_isPageActive) return;
         _isPageActive = false;
+        _hudMotion.Stop();
         _drawerNavigationGeneration++;
         _drawerDisplayedSettings = null;
         _drawerPendingSettings.Clear();
@@ -95,8 +120,6 @@ public sealed partial class HomePage : Page
         {
             App.MainWindow.WallpaperStateChanged -= OnWindowWallpaperStateChanged;
         }
-
-        base.OnNavigatedFrom(e);
     }
 
     // ---------------- 状态监听与刷新 ----------------
@@ -341,7 +364,7 @@ public sealed partial class HomePage : Page
                     VerticalAlignment = VerticalAlignment.Center,
                 },
             };
-            ToolTipService.SetToolTip(avatarBtn, $"{ch.DisplayName} · {stateWord}（点击进入单通道实时画面）");
+            ToolTipService.SetToolTip(avatarBtn, VM.IsWorkspace ? $"{ch.DisplayName} · {stateWord}（查看画面选项）" : $"{ch.DisplayName} · {stateWord}（点击进入单通道实时画面）");
             avatarBtn.Click += (_, _) => VM.Navigate("ch:" + channelId);
             avatarHost.Children.Add(avatarBtn);
 
@@ -402,10 +425,10 @@ public sealed partial class HomePage : Page
 
     private void ShowCalendarTasks()
     {
-        HeroStartLabel.Text = "执行今日安排";
+        HeroStartLabel.Text = VM.IsWorkspace ? "选择今日时段" : "执行今日安排";
         DrawerTasksLabel.Text = "查看今日安排";
         DrawerScopeHeaderText.Text = "今日日历";
-        ToolTipService.SetToolTip(HeroLaunchButton, "按今天所选编排执行；只启动通过预检的通道");
+        ToolTipService.SetToolTip(HeroLaunchButton, VM.IsWorkspace ? "回到工作区选择时段，确认后再启动" : "按今天所选编排执行；只启动通过预检的通道");
         try
         {
             var today = VM.CaptureHomeCalendar();
@@ -503,7 +526,8 @@ public sealed partial class HomePage : Page
 
     private void OnHeroStopClicked(object sender, RoutedEventArgs e)
     {
-        App.MainWindow?.RetryStop();
+        if (VM.IsWorkspace) VM.Navigate("running");
+        else App.MainWindow?.RetryStop();
     }
 
     // ---------------- 右侧滑出式毛玻璃快捷抽屉 ----------------
@@ -585,6 +609,7 @@ public sealed partial class HomePage : Page
     private void SyncDrawerSwitches()
     {
         if (!_isPageActive) return;
+        if (VM.IsWorkspace) return;
         var snapshot = VM.SettingsSnapshot;
         var wasSyncing = _syncingDrawerSwitches;
         _syncingDrawerSwitches = true;

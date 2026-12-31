@@ -62,6 +62,7 @@ public partial class App : Application
         if (Program.HostWorkspace is Guid workspace)
         {
             _workspaceWindow = new WorkspaceWindow(workspace);
+            Home = _workspaceWindow.Home;
             _workspaceWindow.Activate();
             return;
         }

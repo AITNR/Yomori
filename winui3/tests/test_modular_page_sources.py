@@ -83,8 +83,12 @@ class ReadOnlyPageSources(unittest.TestCase):
                 "_homeChannelsSubscription = VM.WatchHomeChannels(OnChannelsCollectionChanged);",
                 "RefreshAllStageWidgets();")
         leave = body(files[HOME], "OnNavigatedFrom(NavigationEventArgs e)")
-        ordered(leave, "_isPageActive = false;", "_homeChannelsSubscription?.Dispose();", "_homeChannelsSubscription = null;",
-                "base.OnNavigatedFrom(e);")
+        ordered(leave, "DeactivateHome();", "base.OnNavigatedFrom(e);")
+        self.assertIn("DeactivateHome();", body(files[HOME], "OnWorkspaceUnloaded(object sender, RoutedEventArgs e)"))
+        cleanup = body(files[HOME], "private void DeactivateHome()")
+        ordered(cleanup, "_isPageActive = false;", "VM.PropertyChanged -= OnVmPropertyChanged;",
+                "VM.ChannelMenuChanged -= OnChannelsOrScopeChanged;", "_homeChannelsSubscription?.Dispose();",
+                "_homeChannelsSubscription = null;")
         change = body(files[HOME], "OnVmPropertyChanged(object? sender, PropertyChangedEventArgs e)")
         ordered(change, "if (e.PropertyName is nameof(PageChange.Channels)) {", "_homeChannelsSubscription?.Dispose();",
                 "_homeChannelsSubscription = VM.WatchHomeChannels(OnChannelsCollectionChanged);", "RefreshAllStageWidgets();", "return;")
