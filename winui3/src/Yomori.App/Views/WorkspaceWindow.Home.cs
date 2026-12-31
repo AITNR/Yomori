@@ -20,12 +20,18 @@ internal sealed partial class WorkspaceWindow
         var grid = new Grid { Padding = new Thickness(16), RowSpacing = 8 };
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        grid.RequestedTheme = ((FrameworkElement)Content).RequestedTheme;
         grid.Children.Add(Text(14, "今日时段与画面状态跟随后台。均耗取最近 50 个批次中已完成批次的平均时长。启动、停止和连接请回到工作区确认。"));
         Grid.SetRow(frame, 1);
         grid.Children.Add(frame);
         var window = new Window { Title = $"Yomori · 工作区 {_id:N} · 首页", Content = grid };
         window.AppWindow.Resize(new Windows.Graphics.SizeInt32(1180, 810));
-        window.Closed += (_, _) => _pages.Remove("home");
+        // A theme change can unload a visual without closing its window.
+        window.Closed += (_, _) =>
+        {
+            if (frame.Content is Views.HomePage home) home.DeactivateHome();
+            _pages.Remove("home");
+        };
         _pages.Add("home", window);
         window.Activate();
         return Task.CompletedTask;
@@ -39,7 +45,7 @@ internal sealed partial class WorkspaceWindow
         FrameworkElement section = _slots;
         if (target is "settings" or "channel-mgmt")
         {
-            _profileSection.IsExpanded = true;
+            ShowProfileSection(target == "settings" ? "general" : "channels");
             section = _profileSection;
         }
         else if (target == "running") section = _running;
@@ -54,7 +60,7 @@ internal sealed partial class WorkspaceWindow
             }
             else
             {
-                _profileSection.IsExpanded = true;
+                ShowProfileSection("channels");
                 section = _profileSection;
             }
         }

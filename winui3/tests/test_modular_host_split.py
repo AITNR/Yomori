@@ -15,6 +15,50 @@ from host_split_inventory import inventory
 
 
 class HostSplitChecks(unittest.TestCase):
+    def test_portable_retirement_retries_only_transient_windows_failures(self):
+        from unittest.mock import Mock, patch
+        from check_workspace_rollback import retire_portable
+        target, retired = Mock(), Mock()
+        retired.exists.return_value = False
+        locked = PermissionError("locked")
+        locked.winerror = 5
+        with patch("check_workspace_rollback.time.sleep") as wait:
+            target.rename.side_effect = [locked, None]
+            retire_portable(target, retired)
+            self.assertEqual(target.rename.call_count, 2)
+            wait.assert_called_once_with(.1)
+            target.rename.reset_mock()
+            target.rename.side_effect = locked
+            with self.assertRaises(PermissionError):
+                retire_portable(target, retired)
+            self.assertEqual(target.rename.call_count, 9)
+            target.rename.reset_mock()
+            target.rename.side_effect = FileNotFoundError()
+            with self.assertRaises(FileNotFoundError):
+                retire_portable(target, retired)
+            target.rename.assert_called_once_with(retired)
+            retired.exists.return_value = True
+            with self.assertRaises(FileExistsError):
+                retire_portable(target, retired)
+            target.rename.assert_called_once_with(retired)
+
+    def test_settings_sections_share_controls_without_production_checks(self):
+        views = WINUI / "src/Yomori.App/Views"
+        settings = (views / "SettingsPage.Workspace.cs").read_text("utf8")
+        for forbidden in ("InitializeComponent(", "VM.", "App.Settings", "OnPageLoaded", "InitializeSkydive(", "AppPaths."):
+            self.assertNotIn(forbidden, settings)
+        self.assertIn("CancelSectionAnimation();", settings)
+        self.assertIn("StartSectionEntranceAnimation(selected)", settings)
+        profile = (views / "WorkspaceWindow.Profile.cs").read_text("utf8")
+        self.assertIn("new Views.SettingsPage(sections)", profile)
+        self.assertIn("Version: View.Profile!.Version", profile)
+        controls = "".join(f.read_text("utf8") for f in views.glob("WorkspaceWindow*.cs"))
+        for key in ("general", "updates", "logs", "privacy", "channels", "notifications"):
+            self.assertIn(f'Section("{key}",', profile)
+        for toggle in ("_scriptMirror", "_notifications", "_taskNotices", "_channelNotices", "_historyModel", "_loginTray"):
+            self.assertEqual(controls.count(f"Children.Add({toggle});"), 1)
+            self.assertEqual(controls.count(f"{toggle}.Toggled +="), 1)
+
     def test_home_uses_workspace_snapshot_without_local_execution_or_preferences(self):
         app = WINUI / "src/Yomori.App"
         launch = (app / "App.xaml.cs").read_text("utf8").split("if (Program.HostWorkspace is Guid workspace)", 1)[1].split("return;", 1)[0]
@@ -25,10 +69,11 @@ class HostSplitChecks(unittest.TestCase):
         for forbidden in ("SendAsync(", "Process.Start", "AppPaths.", "MainViewModel", "File.Read", "App.ViewModel"):
             self.assertNotIn(forbidden, source)
         page = (app / "Views/HomePage.xaml.cs").read_text("utf8")
-        self.assertIn("Unloaded += OnWorkspaceUnloaded;", page)
+        window = (app / "Views/WorkspaceWindow.Home.cs").read_text("utf8")
+        self.assertIn("home.DeactivateHome();", window.split("window.Closed +=", 1)[1].split('_pages.Remove("home")', 1)[0])
         self.assertIn("if (VM.IsWorkspace) return;", page.split("private void SyncDrawerSwitches()", 1)[1].split("VM.SettingsSnapshot", 1)[0])
         self.assertIn("StageRoot.ContextFlyout = null;", page)
-        self.assertIn("DeactivateHome();", page.split("private void OnWorkspaceUnloaded", 1)[1].split("protected override", 1)[0])
+        self.assertNotIn("Unloaded += OnWorkspaceUnloaded;", page)
 
     def test_workspace_pages_are_instance_scoped_and_close_on_epoch_change(self):
         app = WINUI / "src/Yomori.App"

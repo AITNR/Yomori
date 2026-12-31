@@ -37,10 +37,13 @@ internal sealed partial class WorkspaceWindow
         panel.Children.Add(_projectInfo);
         panel.Children.Add(Row(ButtonFor("查找已安装入口", () => RequestPackageAsync("package-inspect")),
             ButtonFor("检查脚本版本", () => RequestPackageAsync("package-check")), ButtonFor("下载或更新", InstallAsync)));
-        panel.Children.Add(_scriptMirror);
-        panel.Children.Add(Text(13, "仅用于脚本下载。检查版本不会申请付费下载地址。安装或更新前请先以未启用执行与代理的方式启动后台。"));
-        panel.Children.Add(ButtonFor("工作区 Mirror 酱凭据", EditMirrorAsync));
-        panel.Children.Add(Row(_releaseChannel, ButtonFor("检查应用更新", () => RequestPackageAsync("update-check"))));
+        panel.Children.Add(Row(ButtonFor("更新与下载设置", () =>
+        {
+            ShowProfileSection("updates");
+            _profileSection.StartBringIntoView();
+            return Task.CompletedTask;
+        }), ButtonFor("检查应用更新", () => RequestPackageAsync("update-check"))));
+        panel.Children.Add(Text(13, "检查版本不会申请付费下载地址。安装或更新前请先以未启用执行与代理的方式启动后台。"));
         panel.Children.Add(_transfer);
         panel.Children.Add(Row(ButtonFor("使用已安装入口", UseEntryAsync), ButtonFor("取消传输", CancelTransferAsync)));
         _scriptMirror.Toggled += async (_, _) =>

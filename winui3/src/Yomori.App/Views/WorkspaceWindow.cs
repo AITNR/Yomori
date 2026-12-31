@@ -100,8 +100,6 @@ internal sealed partial class WorkspaceWindow : Window
             ButtonFor("删除规则时段", () => DeleteAsync(false)), ButtonFor("导入 V2 副本", ImportAsync)));
         _online.Children.Add(_automatic);
         _online.Children.Add(Text(13, "启用后，后端按本机时间检查今天的安排。错过的时段不会自动补跑。"));
-        _online.Children.Add(_notifications);
-        _online.Children.Add(Text(13, "开启后，批次结束会写入此工作区的通知历史。"));
         body.Children.Add(ButtonFor("核实中断记录", ResolveAsync));
         _online.Children.Add(Text(20, "近期运行"));
         _online.Children.Add(Row(ButtonFor("日志页", () => OpenWorkspacePageAsync(false)), ButtonFor("耗时统计", () => OpenWorkspacePageAsync(true))));

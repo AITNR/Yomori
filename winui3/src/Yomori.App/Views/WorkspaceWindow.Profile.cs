@@ -18,16 +18,29 @@ internal sealed partial class WorkspaceWindow
     private ProfileChannel[] _configuredRows = [];
     private static readonly string[] Themes = ["system", "light", "dark"];
     private readonly Expander _profileSection = new() { Header = "工作区设置与通道", HorizontalAlignment = HorizontalAlignment.Stretch };
+    private void ShowProfileSection(string key)
+    {
+        _profileSection.IsExpanded = true;
+        if (_profileSection.Content is Views.SettingsPage page) page.SelectWorkspaceSection(key);
+    }
     private void AddProfileControls()
     {
-        var panel = new StackPanel { Spacing = 10 };
-        _profileSection.Content = panel;
+        var sections = new List<(string Key, string Title, StackPanel Panel)>();
+        StackPanel Section(string key, string title)
+        {
+            var section = new StackPanel { Spacing = 10 };
+            section.Children.Add(Text(20, title));
+            sections.Add((key, title, section));
+            return section;
+        }
+        var panel = Section("general", "常规");
         _online.Children.Add(_profileSection);
         _theme.ItemsSource = new[] { "跟随系统", "浅色", "深色" };
         panel.Children.Add(_theme);
-        AddPolicyControls(panel);
+        AddPolicyControls(panel, Section("privacy", "隐私与诊断"));
         panel.Children.Add(_localQueue);
         panel.Children.Add(Text(13, "关闭后，含启用中本机队列的时段将无法启动。打开后仍需在启动后端时授权本机执行。"));
+        panel = Section("logs", "日志模型");
         panel.Children.Add(_model);
         panel.Children.Add(_modelState);
         panel.Children.Add(_historyModel);
@@ -36,12 +49,24 @@ internal sealed partial class WorkspaceWindow
         {
             if (!_rendering) await GuardAsync(() => SavePreferenceAsync("history-model", _historyModel.IsOn));
         };
+        panel = Section("notifications", "通知");
         panel.Children.Add(_taskNotices);
         panel.Children.Add(Text(13, "每个脚本任务结束后通知一次。等待步骤和子任务只记入运行记录。开启托盘后，系统提醒可打开对应批次。"));
         panel.Children.Add(_channelNotices);
         panel.Children.Add(Text(13, "每条通道结束后写入一条工作区通知。整批通知可单独设置。"));
+        panel.Children.Add(_notifications);
+        panel.Children.Add(Text(13, "开启后，批次结束会写入此工作区的通知历史。"));
+        panel = Section("updates", "更新与下载");
+        panel.Children.Add(_releaseChannel);
+        panel.Children.Add(Text(13, "仅影响此工作区检查应用更新的渠道。在脚本目录与更新中发起检查。"));
+        panel.Children.Add(_scriptMirror);
+        panel.Children.Add(Text(13, "只影响脚本下载。应用检查更新仍优先查询 Mirror 酱。"));
+        panel.Children.Add(ButtonFor("工作区 Mirror 酱凭据", EditMirrorAsync));
+        panel = Section("channels", "通道");
+        _configured.Width = 290;
         panel.Children.Add(Row(_configured, ButtonFor("预览删除影响", RemoveConfiguredAsync)));
         panel.Children.Add(_configState);
+        _profileSection.Content = new Views.SettingsPage(sections);
         _theme.SelectionChanged += async (_, _) =>
         {
             if (!_rendering && _theme.SelectedIndex >= 0)
@@ -69,10 +94,13 @@ internal sealed partial class WorkspaceWindow
     private void RenderPreferences(ProfileView profile)
     {
         _theme.SelectedIndex = Math.Max(0, Array.IndexOf(Themes, profile.Theme));
-        ((FrameworkElement)Content).RequestedTheme = profile.Theme switch
+        var theme = profile.Theme switch
         {
             "light" => ElementTheme.Light, "dark" => ElementTheme.Dark, _ => ElementTheme.Default
         };
+        ((FrameworkElement)Content).RequestedTheme = theme;
+        foreach (var page in _pages.Values.ToArray())
+            if (page.Content is FrameworkElement root) root.RequestedTheme = theme;
         RenderPolicy(profile.Policy);
         _localQueue.IsOn = profile.Local;
         _scriptMirror.IsOn = profile.ScriptMirror;

@@ -82,6 +82,22 @@ def install(setup, target, stage):
         assert Path(winreg.QueryValueEx(key, 'InstallLocation')[0]).resolve() == target.resolve()
 
 
+def retire_portable(target, retired):
+    # Both clients have exited. Windows can still refuse a directory rename briefly.
+    # Never remove, merge with or overwrite an existing rollback source.
+    for attempt in range(9):
+        if retired.exists():
+            raise FileExistsError(retired)
+        try:
+            target.rename(retired)
+            return
+        except OSError as error:
+            if getattr(error, 'winerror', None) not in (5, 32, 33) or attempt == 8:
+                raise
+            print('portable rename retry', attempt + 1, error, flush=True)
+            time.sleep(min(.1 * (2 ** attempt), 1))
+
+
 def exercise(scratch, old, new, installed):
     mode = 'installed' if installed else 'portable'
     target = scratch / ('工作区 ' + mode)
@@ -105,7 +121,7 @@ def exercise(scratch, old, new, installed):
             install(setup, target, stage)
         else:
             if target.exists():
-                target.rename(scratch / ('retired-' + stage))
+                retire_portable(target, scratch / ('retired-' + stage))
             shutil.copytree(source, target)
         if stage == 'baseline':
             (target / 'config.json').write_bytes(b'{"sentinel":"original"}')

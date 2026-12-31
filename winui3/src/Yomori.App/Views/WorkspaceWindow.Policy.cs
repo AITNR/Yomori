@@ -10,22 +10,22 @@ internal sealed partial class WorkspaceWindow
     private readonly TextBlock _privacy = Text(13);
     private readonly TextBlock _operations = Text(13);
     private int _operationOffset;
-    private void AddPolicyControls(StackPanel panel)
+    private void AddPolicyControls(StackPanel panel, StackPanel privacy)
     {
         panel.Children.Add(_loginTray);
         panel.Children.Add(Text(13, "仅登记当前用户的启动项。登录后不会自动执行脚本、连接会话或打开 MCP。移动或卸载程序前请先关闭。"));
-        panel.Children.Add(_privacy);
-        panel.Children.Add(ButtonFor("撤销副本中的上传许可", async () =>
+        privacy.Children.Add(_privacy);
+        privacy.Children.Add(ButtonFor("撤销副本中的上传许可", async () =>
         {
             if (View.Profile?.Policy?.UploadChoice != true) { _message.Text = "此副本没有已开启的上传许可。"; return; }
             if (await ConfirmGraphicsAsync("撤销工作区配置副本中的上传许可？", "只修改此工作区。原程序配置和已保留在本机的日志不变。"))
                 await SavePreferenceAsync("revoke-upload", false);
         }));
-        panel.Children.Add(_runtime);
-        panel.Children.Add(Row(ButtonFor("查看操作记录", () => OperationsAsync(0)),
+        privacy.Children.Add(_runtime);
+        privacy.Children.Add(Row(ButtonFor("查看操作记录", () => OperationsAsync(0)),
             ButtonFor("下一页", () => OperationsAsync(_operationOffset)),
             ButtonFor("收起", () => { _operations.Text = ""; _operationOffset = 0; return Task.CompletedTask; })));
-        panel.Children.Add(_operations);
+        privacy.Children.Add(_operations);
         _loginTray.Toggled += async (_, _) =>
         {
             if (!_rendering) await GuardAsync(() => SavePreferenceAsync("startup", _loginTray.IsOn, View.Profile!.Policy!.Startup));

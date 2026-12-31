@@ -36,6 +36,7 @@ internal sealed partial class WorkspaceWindow
             Page page = stats ? new Views.StatsPage(source) : new Views.LogsPage(source);
             Grid.SetRow(page, 1);
             layout.Children.Add(page);
+            layout.RequestedTheme = ((FrameworkElement)Content).RequestedTheme;
             window.Content = layout;
             window.AppWindow.Resize(new Windows.Graphics.SizeInt32(1150, 820));
             _pages.Add(key, window);

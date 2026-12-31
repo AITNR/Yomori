@@ -56,17 +56,10 @@ public sealed partial class HomePage : Page
             HeroStopButton.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
             Grid.SetColumn(HeroStopButton, 0);
             Grid.SetColumnSpan(HeroStopButton, 2);
-            Unloaded += OnWorkspaceUnloaded;
         }
     }
 
     public HomePageModel VM => App.Home;
-
-    private void OnWorkspaceUnloaded(object sender, RoutedEventArgs e)
-    {
-        // Closing a secondary window does not navigate away from its root Frame.
-        DeactivateHome();
-    }
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
     {
@@ -100,7 +93,7 @@ public sealed partial class HomePage : Page
         base.OnNavigatedFrom(e);
     }
 
-    private void DeactivateHome()
+    internal void DeactivateHome()
     {
         if (!_isPageActive) return;
         _isPageActive = false;

@@ -484,6 +484,17 @@ try:
         def policy_edit(target, enabled, **fields):
             current = call("snapshot")["Snapshot"]["Profile"]
             return write("profile", rev, Target=target, Enabled=enabled, Version=current["Version"], **fields)
+        # The settings categories share a configuration revision, except for batch notices.
+        before = call("snapshot")["Snapshot"]
+        policy_edit("script-mirror", True)
+        mirror = call("snapshot")["Snapshot"]
+        assert mirror["Profile"]["ScriptMirror"] and mirror["Settings"] == before["Settings"]
+        assert mirror["Profile"]["UpdateChannel"] == before["Profile"]["UpdateChannel"]
+        policy_edit("script-mirror", False)
+        policy_edit("history-model", True, error="rejected")
+        after = call("snapshot")["Snapshot"]
+        assert not after["Profile"]["ScriptMirror"] and not after["Profile"]["AnalyzeHistory"]
+        assert after["Profile"]["Theme"] == "dark" and not after["Profile"]["Local"]
         policy_edit("revoke-upload", True, error="rejected")
         assert json.loads(cfg.read_text())["telemetry_upload_enabled"]
         policy_edit("revoke-upload", False)

@@ -84,8 +84,7 @@ class ReadOnlyPageSources(unittest.TestCase):
                 "RefreshAllStageWidgets();")
         leave = body(files[HOME], "OnNavigatedFrom(NavigationEventArgs e)")
         ordered(leave, "DeactivateHome();", "base.OnNavigatedFrom(e);")
-        self.assertIn("DeactivateHome();", body(files[HOME], "OnWorkspaceUnloaded(object sender, RoutedEventArgs e)"))
-        cleanup = body(files[HOME], "private void DeactivateHome()")
+        cleanup = body(files[HOME], "internal void DeactivateHome()")
         ordered(cleanup, "_isPageActive = false;", "VM.PropertyChanged -= OnVmPropertyChanged;",
                 "VM.ChannelMenuChanged -= OnChannelsOrScopeChanged;", "_homeChannelsSubscription?.Dispose();",
                 "_homeChannelsSubscription = null;")
