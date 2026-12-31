@@ -25,6 +25,17 @@ runs:
         "sha=$env:GITHUB_SHA run=$env:GITHUB_RUN_ID attempt=$env:GITHUB_RUN_ATTEMPT" | Set-Content "$probe/source.txt"
         & "$probe/host/HostSplitChecks.exe" | Tee-Object -FilePath "$probe/probe.log"
         if ($LASTEXITCODE -ne 0) { throw '无界面调度和重新接入验证失败' }
+        & cl.exe /nologo /std:c++20 /permissive- /EHsc /W4 /O2 /MT "/Fo$scratch/wgc.obj" "/Fe$probe/HostSplitWgc.exe" winui3/tests/host_split_wgc.cpp /link windowsapp.lib d3d11.lib user32.lib gdi32.lib
+        if ($LASTEXITCODE -ne 0) { throw 'WGC 隔离测试构建失败' }
+        & "$probe/HostSplitWgc.exe" | Tee-Object -FilePath "$probe/wgc.log"
+        $wgcExit = $LASTEXITCODE
+        $evidence = Get-Content -LiteralPath "$probe/wgc.log" -Raw
+        if ($wgcExit -eq 2 -and $evidence -match '(?m)^LIMITED WGC ') {
+          Write-Output '::warning::当前环境不支持 WGC 或拒绝捕获，未验收。请核对 wgc.log。'
+          'WGC 受限，本次没有通过窗口捕获验收。' >> $env:GITHUB_STEP_SUMMARY
+          exit 0
+        }
+        if ($wgcExit -ne 0 -or $evidence -notmatch '(?m)^PASS WGC fixture:') { throw 'WGC 隔离窗口验证失败' }
     - name: 保留本次测试程序和证据
       if: ${{ !cancelled() && steps.probe.outputs.directory != '' }}
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

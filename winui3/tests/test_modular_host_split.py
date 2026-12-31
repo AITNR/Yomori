@@ -110,6 +110,22 @@ class HostSplitChecks(unittest.TestCase):
             "if (!detached) await client.WaitForExitAsync", "media.RetireAsync", "_display.CompleteRelease", '"released"')]
         self.assertEqual(order, sorted(order))
 
+    def test_wgc_uses_only_the_owned_fixture_and_checks_new_pixels(self):
+        native = (TESTS / "host_split_wgc.cpp").read_text(encoding="utf-8-sig")
+        self.assertIn("if (argc != 1) return 1;", native)
+        self.assertIn("hwnd = CreateWindowExW(", native)
+        self.assertIn("GetWindowThreadProcessId(hwnd, &pid) != GetCurrentThreadId()", native)
+        self.assertIn("pid != GetCurrentProcessId()", native)
+        self.assertIn("verify();\n        check_hresult(interop->CreateForWindow(hwnd,", native)
+        self.assertNotRegex(native, r"CreateForMonitor|GetDesktopWindow|GetForegroundWindow|FindWindow|"
+                                    r"EnumWindows|PrintWindow|GetDC\(|BitBlt|DuplicateOutput|SendInput")
+        self.assertIn("frame.Close();\n                pool.Recreate(", native)
+        self.assertIn("stamp > lastTime", native)
+        self.assertIn("d.Width == UINT(width) && d.Height == UINT(height)", native)
+        self.assertIn("matches >= 2", native)
+        self.assertIn("session.Close();\n        pool.Close();", native)
+        self.assertLess(native.index("probe.attach(window, false)"), native.index("probe.attach(window, true)"))
+
     def test_ci_executes_both_isolated_outputs_before_packaging(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8-sig")
         job = ci.split("\n  calendar-v2:", 1)[1].split("\n  diagnostics:", 1)[0]
@@ -120,7 +136,11 @@ class HostSplitChecks(unittest.TestCase):
             self.assertIn(f'dotnet publish winui3/tests/{name}/{name}.csproj '
                           f'-c Release --no-self-contained -o "$probe/{folder}"', probe)
         self.assertIn('& "$probe/host/HostSplitChecks.exe" | Tee-Object', probe)
-        self.assertEqual(probe.count('if ($LASTEXITCODE -ne 0)'), 4)
+        self.assertEqual(probe.count('if ($LASTEXITCODE -ne 0)'), 5)
+        self.assertIn('winui3/tests/host_split_wgc.cpp', probe)
+        self.assertIn('& "$probe/HostSplitWgc.exe" | Tee-Object -FilePath "$probe/wgc.log"', probe)
+        self.assertIn("$wgcExit -eq 2 -and $evidence -match", probe)
+        self.assertIn("$wgcExit -ne 0 -or $evidence -notmatch", probe)
         self.assertIn('winui3/tests/host_split_texture.cpp', probe)
         self.assertIn('"$probe/client/HostSplitTexture.dll"', probe)
         branch = (ROOT / ".github/workflows/verify-host-split.yml").read_text(encoding="utf-8-sig")
