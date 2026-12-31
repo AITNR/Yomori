@@ -5,6 +5,7 @@ on:
     paths:
       - 'winui3/src/**'
       - 'winui3/tools/**'
+      - 'winui3/tests/verify_skydive_payloads.ps1'
       - '.github/workflows/build.yml'
       - '.github/workflows/verify-host-package.yml'
 permissions:

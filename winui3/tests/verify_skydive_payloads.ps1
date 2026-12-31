@@ -7,6 +7,7 @@ $source = Join-Path $root 'app'
 $install = Join-Path $root 'installed'
 $archive = Join-Path $root 'portable.zip'
 $sky = 'yomori-skydive.exe', 'YomoriSkydive.dll', 'Skydive-NOTICES.txt'
+$backend = 'Yomori.Client.dll', 'Yomori.Contracts.dll', 'Yomori.Transport.dll', 'server/Yomori.Host.exe', 'client/Yomori.Control.exe'
 function Assert-Pair([bool] $Valid, [string] $Case) {
     [IO.Compression.ZipFile]::CreateFromDirectory($install, $archive, [IO.Compression.CompressionLevel]::Fastest, $true)
     foreach ($params in @(@{VerifyDir=$install}, @{VerifyZip=$archive})) {
@@ -19,13 +20,14 @@ function Assert-Pair([bool] $Valid, [string] $Case) {
 }
 try {
     [void][IO.Directory]::CreateDirectory($source)
-    foreach ($name in (@('Yomori.exe','Yomori.Core.dll','Yomori.deps.json') + $sky)) {
+    foreach ($name in (@('Yomori.exe','Yomori.Core.dll','Yomori.deps.json') + $sky + $backend)) {
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent (Join-Path $source $name)))
         [IO.File]::WriteAllText((Join-Path $source $name), $name)
     }
     Copy-Item -LiteralPath $source -Destination $install -Recurse
     Assert-Pair $true 'baseline'
     $nested = [IO.Directory]::CreateDirectory((Join-Path $install 'nested')).FullName
-    foreach ($name in $sky) {
+    foreach ($name in ($sky + $backend)) {
         $file = Join-Path $install $name
         Remove-Item -LiteralPath $file
         Assert-Pair $false "missing $name"
@@ -34,12 +36,12 @@ try {
         Copy-Item -LiteralPath (Join-Path $source $name) -Destination $file -Force
         Copy-Item -LiteralPath $file -Destination $nested
         Assert-Pair $false "duplicate $name"
-        Remove-Item -LiteralPath (Join-Path $nested $name)
+        Remove-Item -LiteralPath (Join-Path $nested ([IO.Path]::GetFileName($name)))
     }
     Assert-Pair $true 'restored'
     [IO.File]::WriteAllText((Join-Path $nested 'WindowInputProbe.exe'), 'probe')
     Assert-Pair $false 'probe'
-    Write-Host 'PASS 24 install/portable payload checks'
+    Write-Host 'PASS 54 install/portable payload checks'
 } finally {
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }
