@@ -69,7 +69,9 @@ public static class GraphicsWorker
         {
             while (!owner.HasExited)
             {
-                if (next.IsCompleted)
+                // Drain queued lease heartbeats without delaying the next message pump.
+                // Preserve a pump boundary after every input or lifecycle command.
+                for (int i = 0; i < 8 && next.IsCompleted; i++)
                 {
                     var command = next.GetAwaiter().GetResult();
                     next = LocalPipe.ReadAsync<GraphicsControl>(pipe, CancellationToken.None);
@@ -88,11 +90,18 @@ public static class GraphicsWorker
                         if (desktop.Track(command) is { } receipt) Report(receipt);
                     }
                     else desktop.Apply(command);
+                    if (command.Kind != "renew") break;
                 }
                 if (desktop.CheckHold() is { } completed) Report(completed);
                 if (!desktop.Created && Environment.TickCount64 - started >= 60000) return 0;
                 if (desktop.Pump() is { } status) Report(status);
-                Thread.Sleep(desktop.Created ? 16 : 50);
+                if (desktop.Created) Thread.Sleep(16);
+                else if (!next.IsCompleted)
+                {
+                    // A prepared worker has no frames to pace. Wake on the next command
+                    // instead of limiting the pipe to one message every 50 ms.
+                    Task.WhenAny(next, Task.Delay(50)).GetAwaiter().GetResult();
+                }
             }
         }
         catch (EndOfStreamException) { return 0; }

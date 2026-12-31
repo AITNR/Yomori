@@ -97,6 +97,14 @@ class HostSplitChecks(unittest.TestCase):
             self.assertLess(action.index(check), action.index('SendAsync(new("start"'))
         self.assertIn("Channel: channel, Scope: basis.TodayKey", action)
 
+    def test_prepared_graphics_worker_wakes_for_renewals_without_starving_the_pump(self):
+        worker = (WINUI / "src/Yomori.Infrastructure.Windows/GraphicsWorker.cs").read_text("utf8")
+        self.assertIn("i < 8 && next.IsCompleted", worker)
+        self.assertLess(worker.index('if (command.Kind != "renew") break;'), worker.index('desktop.CheckHold()'))
+        self.assertIn('if (desktop.Created) Thread.Sleep(16);', worker)
+        self.assertIn('Task.WhenAny(next, Task.Delay(50))', worker)
+        self.assertIn('message.Issued >= 6000', worker)
+
     def test_idle_poll_does_not_block_actions_or_replace_a_newer_snapshot(self):
         ui = (WINUI / "src/Yomori.App/Views/WorkspaceWindow.cs").read_text("utf8")
         poll = ui.split("private async Task PollAsync()", 1)[1].split("private async Task RefreshAsync()", 1)[0]

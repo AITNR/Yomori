@@ -125,7 +125,7 @@ code:
 | 托盘与通知能验证到哪一步？ | 在归档的 `probe.log` 核对隐藏窗口回调、图标注册结果和通知 ID。测试宿主独占消息线程和临时通知文件，模拟 TaskbarCreated 与三类完成事件。无桌面外壳时明确记录受限。真实 Explorer 重启、横幅投递和生产通知策略仍需单独验收。 |
 | 能否打包、包含哪些组件？ | 对照 `.github/workflows/ci.yml` 与同目录的 `build.yml`。WinUI、原生桥、Rust 代理及需要编译的回归全部在 GitHub Actions 执行。 |
 | 怎样检查重放与回收失败？ | 在 `probe.log` 查 `PASS controlled calendars`、`exited before release`、`PASS reattach denied` 和 `stale receipts rejected`。100 份独立日历各重放一次。图形进程提前退出后，新客户端应在取得纹理前被拒绝。输入回执是模拟的。 |
-| 如何核对受理后丢失响应？ | 实际后台快照与续租的三轮热态采样另见 backend.log 的 CONTROL_TIMING。 在 `probe.log` 查 `control lost-response` 和 `PASS control`。按原操作 ID 先查询，复核 50 次重接时的批次、认领及结算。三轮热态查询和内存书签操作的原始毫秒值在 `timing`。只覆盖同一宿主生命周期和独立测试客户端。 |
+| 如何核对受理后丢失响应？ | 实际后台快照与续租的三轮热态采样见 backend.log 的 CONTROL_TIMING。检查准备状态收到管道消息即唤醒，续租每轮最多连续处理 8 条。 在 `probe.log` 查 `control lost-response` 和 `PASS control`。按原操作 ID 先查询，复核 50 次重接时的批次、认领及结算。三轮热态查询和内存书签操作的原始毫秒值在 `timing`。只覆盖同一宿主生命周期和独立测试客户端。 |
 | 延迟确认或丢失更新会怎样？ | 在 `probe.log` 查 `subscription fast=` 与 `PASS subscription`。快客户端须在慢客户端确认前拿到结算。中间缺号、游标过期或超过三条缓存时重新获取快照。未重启真实宿主或模拟操作系统管道写满。 |
 | WGC 重新挂载时如何排除旧画面？ | 查看独立归档的 `wgc.log`。测试程序只捕获自己创建的普通窗口和 DWM 隐藏容器，核对帧时间、内容和纹理尺寸、三个采样点中至少两个匹配。普通窗口另查 covered 青色帧和 uncovered 品红帧，两者须来自遮挡前的同一捕获项。两组分别有首帧、调整大小、重新捕获及两次关闭记录，最后为 PASS 才通过该隔离场景。LIMITED 表示环境受限，不能作为实际 RDP 捕获证据。 |
 
