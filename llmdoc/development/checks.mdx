@@ -97,12 +97,12 @@ code:
 | 页面是否绕过契约、引用是否仍存在？ | 本地检查差异和 `winui3/tests/test_modular_*.py` 等不依赖编译的源码断言。不能据此断言 WinUI 能启动。 |
 | 预检、回执和结算规则对吗？ | 云端运行 `RunnerMemoryChecks`，先确认工程链接了目标生产用例。日历看 `CalendarV2Checks`，控制与诊断看 `DiagnosticChecks`。 |
 | 如何验证无界面调度和客户端断开重接？ | 实施分支 `codex/host-split-*` 推送时由 `verify-host-split.yml` 独立验证。常规 CI 在 `calendar-v2` 调用同一测试。查找 `HostSplitChecks` 和 `HostSplitClient` 的独立归档。测试使用临时 V2 数据、可控时钟、真实进程和命名管道。执行器与输入为模拟对象。 |
-| 如何核对工作区 MCP？ | 检查 check_backend.py 的回环拒绝、只读工具表、分页、过期修订、重复请求和批次停止。对照 HostState.Mcp.cs 和 LocalCalendar.Claim 中的通道过滤，核对管道和 HTTP 查询到同一批次。 |
+| 如何核对工作区 MCP？ | 检查回环限制、分页、版本、去重和按批次停止。对照 HostState.Mcp.cs 和 LocalCalendar.Claim 核实通道。check_backend.py 的 delayed 在 revoke-mcp 后完成传输，写入必须被拒绝且未落盘。检查只读工具表及关闭监听后管道仍可查询原批次。 |
 | 如何核对工作区授权和登录启动？ | 用 check_backend.py 核对未完成引导、保留并撤销原选择、无实际上传、后端 PID、待核实操作优先。检查随机工作区的启动项路径、同名冲突、参数和关闭后的回读。实际登录另测。 |
 | 如何验证工作区历史异常与覆盖升级？ | check_backend.py 检查运行中拒绝、关闭模型时的筛选、54 行分页、通知和统计不变。安装日志按 install.host-lock 核对 Windows 错误码与独占打开结果，busy-host 必须被拦截，退出后 overwrite 必须成功。 |
-| 如何检查多画面？ | RunnerMemoryChecks 的 TestWorkspaceTiles 验证 WorkspaceLayout 几何。WorkspaceTile 按实例持有查看租约，WorkspaceDisplay 在同窗内切换，WorkspaceWindow.Graphics 跨窗前等待释放并复核后端代次、进程和通道。实际纹理和输入另验。 |
-| 如何核对工作区跨版本回退？ | 在 verify-host-package 的 rollback 作业核对两份归档来源和 SHA、安装版与绿色版各三次独立代次、程序文件数量、当前数据摘要与操作号。上一版必须读到升级后写入的选择和任务。 |
-| 如何核对手动输入？ | 先核对 HostState.Input、ManualInput 和 GraphicsWorker 的前台身份、时限、租约、拒绝路径和投递回执，检查操作日志不含按键或位置。check_backend.py 只验证拒绝。真实目标的焦点、落点及释放需另测。 |
+| 如何检查多画面与两个视图？ | TestWorkspaceTiles 验证布局。WorkspaceDisplay 切换主画面，WorkspaceWindow.Graphics 跨窗等待释放。核对 GraphicsSession 的两种角色、独立续约和 HostState.Graphics 的进程身份。check_backend.py 验证两种释放顺序与过期请求，真实像素另验。 |
+| 如何核对工作区跨版本回退？ | 在 rollback 作业核对两份归档与 SHA、安装版和绿色版各三次代次、文件数、配置、任务与操作号。check_workspace_ui.py 的 reject_mixed_package 不得留下操作记录，interrupted_rollback 须保留原运行待核实，测试程序只启动一次。 |
+| 如何核对手动输入？ | 检查 HostState.Input、ManualInput、GraphicsWorker 的焦点、时限、租约、回执和脱敏记录。HeldGestureProbe 模拟长按、失焦、超时、部分失败和逆序释放。check_backend.py 核对两种输入锁和同账户别名。实际落点与键态另测。 |
 | 如何验证工作区传参？ | 对照 ScriptArguments.cs 的授权与 LocalCalendar 认领前检查。check_backend.py 使用 HostWorker 和副本分别写入回执，检查带空格参数、未授权拒绝、撤销、重启及日志脱敏。 |
 | 如何检查工作区原日志与统计页面？ | 在近期运行打开日志页，核对跟随最新与固定批次、清空和撤销。耗时统计只计有记录的主任务，包含等待和子任务的批次重启前后结果相同。后台换代后重新打开页面。 |
 | 工作区首页会直接开始或停止任务吗？ | 首页仅定位到工作区的时段或当前运行。核对选择后再启动或停止。关闭并重开首页应只保留一份订阅，断线时关闭旧窗口。 |
@@ -110,19 +110,12 @@ code:
 | 独立工作区何时允许自动执行？ | 工作区引导完成后还需明确授权并开启日历。选择稍后核对时，手动、自动和 MCP 启动都应被拒绝。重看引导后原隐私选择及完成时间保持不变。 |
 | 如何核实整包 WinUI 关闭和重开？ | 查看 verify-host-package 的 rollback 作业末步。只在 GitHub 托管的临时 Windows 上执行，按当前候选包路径与 PID 限定 UI Automation。核查三个子窗、正常退出、异常退出和重新接入后的后台身份与任务。 |
 | 如何核对独立工作区超过 50 个任务的情况？ | 在同一工作区运行 Yomori.Control GUID calendar-snapshot，核对末页任务和时段。切换不同任务应正确回填，编辑中不能换到其他任务，放弃后恢复选择。 |
-| 多通道时段如何改时和恢复？ | 载入对应规则，选择时段后修改时刻或上移、下移。重复时刻应被拒绝。连续撤销应还原原来的时刻、位置和每条通道的任务顺序。 |
+| 多通道时段如何改时和恢复？ | 载入规则，修改时刻或移动时段，拒绝重复时刻。check_backend.py 核对任务和子任务副本、重复操作、禁用等待改时及跨规则队列独立。连续撤销应还原原顺序、时刻和继承关系。 |
 | 如何核实工作区气泡关闭消息丢失后的恢复？ | 对照 WorkspaceTray 的超时重试和 TrayProbe 的新旧图标点击检查。无系统外壳时缺少此项证据，不能认定实际气泡已经展示。 |
-| 如何检查工作区复制与等待编辑？ | check_backend.py 核对复制任务及子任务标识、重复操作、禁用等待改时、跨规则队列独立和撤销后恢复继承。 |
 | 如何检查独立工作区任务页？ | 核对 TaskWorkspacePage 的工作区专用构造、任务与日历切换、按标识定位、日期与配置版本冲突，以及混合队列只派发所选通道。 |
-| 如何核实同一路纹理的两个视图？ | 查看 GraphicsSession 的两种查看角色和独立续约、HostState.Graphics 的进程核对、check_backend.py 的两种释放顺序和过期请求。未登录测试不覆盖实际像素。 |
-| 如何验证鼠标长按释放？ | HeldGestureProbe 用假时钟和内存事件检查失焦、超时、部分投递和单次释放。真实鼠标落点与远程按键状态另验。 |
-| 如何区分工作区代理在线与可以接收任务？ | WorkspaceAgent.Readiness 和实际派发复用同一检查，通道页另外核对配置目标。check_backend.py 检查版本冲突、编辑、占用和其他配置保留。 |
-| 如何核实整包混装和异常退出后的回退？ | 查看 check_workspace_ui.py 中 reject_mixed_package 与 interrupted_rollback。混装写入不得生成操作记录，回退后原运行保持待核实且测试程序只启动一次。 |
+| 如何区分工作区代理在线与可以接收任务？ | 核对 WorkspaceAgent.Readiness 和实际派发的目标、权限与代次。check_backend.py 核对编辑冲突、占用、端口和标识稳定、更换后停用、重复请求及离线排期。另查 RevokeChannelGrants 清除旧授权。 |
 | 如何核实任务完成后的自动退出？ | 查看 check_backend.py 的 auto-exit 用例及 check_workspace_ui.py 的最后一批任务。核对停止不退出、旧批次不能取消新批次、重新启动不重放，以及界面和后台均正常退出。 |
-| 如何核对工作区的键盘释放和通道输入锁？ | 在 HeldGestureProbe 中核对按键顺序、部分失败和失焦释放。check_backend.py 逐项核对两种旧输入锁与同账户别名，拒绝原生窗口。实际按键仍由设备验收。 |
-| 如何核对新建通道与更换目标？ | 在 check_backend.py 查找 disabled channel creation，核对保存后停用、端口与通道标识稳定、重复操作不增加通道、旧授权撤销和离线编排时未启动程序。 |
 | 如何复查工作区时钟跳变和无前端运行？ | CalendarBoundaryProbe 使用时间快照和独立 V2 文件核对到期、漏跑和重复认领。check_backend.py 检查启动后的后台模块和主窗口，完整证据与缺口见计划书第 12.2 节。 |
-| 如何检查 MCP 撤权时已经开始传输的请求？ | 查看 check_backend.py 中的 delayed 和 revoke-mcp，核对写入被拒绝、原操作号未落盘、读权限可用、关闭监听后仍能经原管道读取。 |
 | 如何核实独立后端的真实执行证据？ | 核对同一提交的 backend 归档，查看 source.txt 与 backend.log。check_backend.py 在临时用户目录启动 Host、Control 和无害程序，分别验证受理、计时、重启、导入和撤销。检查等待步骤、同刻子任务顺序、禁用项、三类通知分别去重以及重启后批次定位、活动与统计。另查本机脚本日志起点、原始归档和持久化，回环代理相同序号只投影一次。目录测试仅复制临时无害 PE 核对识别、过期确认拒绝及重启，未联网下载第三方脚本。核对每周和指定日期、休息继承、跨通道移动撤销及中断恢复。混合批次使用本机进程和仅收发帧的回环对端，逐路停止后检查两条认领与一次批次通知。工作区配置用例核对旧队列与 V1 占用、备份内容、设置冲突、删除通道及中断恢复。ActiveX 和 FreeRDP 模式的图形子进程只做准备、显示租约回收和退出检查，不读取密码或登录。检查共享程序集时，WGC 帧时间戳由前端提供。显存直传检查未授权代理和错模式绑定被拒，另核对 gpu_direct_acquire 不替换已有发布器、停止带原请求编号。真实 Rust 代理用单独的子进程数据目录，另查代理与目标程序的 PID。 |
 | 如何核实安装和维护？ | verify-host-package.yml 调用 build.yml。核对 app-package 摘要、安装文件和绿色包。自选目录安装后启动配套后端，确认占用时安装器拒绝覆盖，正常关闭后覆盖升级，核对用户文件未变。 |
 | 共享纹理验证了什么？ | `MediaProbe` 子进程持有未连接的 mstscax 控件，用 `HostSplitTexture.dll` 发布合成色块。核对设备类型、LUID、四次换进程的像素和关闭证据。WARP 是软件渲染。实际 FreeRDP 解码、远程连接、WGC、呈现与按键释放均须另测。 |
