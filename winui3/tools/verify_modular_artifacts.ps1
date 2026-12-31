@@ -29,8 +29,10 @@ try {
     $zip.Entries | ForEach-Object { $_.FullName.Replace('\','/').Split('/')[-1] }
   }
   if ($names -icontains 'WindowInputProbe.exe') { throw 'WindowInputProbe.exe must not be included in the application' }
-  foreach ($name in 'Yomori.Core.dll', 'Yomori.deps.json', 'yomori-skydive.exe', 'YomoriSkydive.dll', 'Skydive-NOTICES.txt') {
-    if (@($names | Where-Object { $_ -ieq $name }).Count -ne 1) { throw "交付文件缺失或重复：$name" }
+  foreach ($name in 'Yomori.Core.dll', 'Yomori.deps.json', 'yomori-skydive.exe', 'YomoriSkydive.dll', 'Skydive-NOTICES.txt',
+      'Yomori.Client.dll', 'Yomori.Contracts.dll', 'Yomori.Transport.dll', 'server/Yomori.Host.exe', 'client/Yomori.Control.exe') {
+    $leaf = [System.IO.Path]::GetFileName($name)
+    if (@($names | Where-Object { $_ -ieq $leaf }).Count -ne 1) { throw "交付文件缺失或重复：$name" }
     $source = Join-Path $SourceDir $name
     $expected = Get-RequiredFileHash $source
     if ($null -eq $zip) {

@@ -694,6 +694,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(description="收拢 WinUI 3 发布包")
     parser.add_argument("--build-dir", required=True, help="dotnet build 的输出目录")
+    parser.add_argument("--backend-dir", type=Path, help="同版本独立工作区后端与客户端发布目录")
     parser.add_argument("--publish-dir", help="dotnet publish 的输出目录（自包含时给）")
     parser.add_argument("--vc-redist", type=Path, help="离线提供发布锁指定的微软 x64 CRT VSIX，默认从微软下载")
     parser.add_argument("--assets", required=True, help="仓库根的 assets 目录")
@@ -847,6 +848,17 @@ def main(argv: list[str] | None = None) -> int:
 
     # 收尾裁剪：AI/ML/Widgets 载荷 + 用不到的语言目录（必须在 build / publish 都铺完之后）
     pruned_files, pruned_dirs = _prune_unused(app_dir)
+    if args.backend_dir:
+        for folder, binary in (("server", "Yomori.Host.exe"), ("client", "Yomori.Control.exe")):
+            source = args.backend_dir / folder / binary
+            if not source.is_file() or source.stat().st_size < 1024:
+                raise SystemExit(f"独立工作区组件缺失或无效：{source}")
+            (app_dir / folder).mkdir(exist_ok=True)
+            shutil.copyfile(source, app_dir / folder / binary)
+            copied += 1
+        for assembly in ("Yomori.Client.dll", "Yomori.Contracts.dll", "Yomori.Transport.dll"):
+            if not (app_dir / assembly).is_file():
+                raise SystemExit(f"前端缺少配套客户端依赖：{assembly}")
     # 两份输出合并完再铺 CRT，防止构建环境中的旧版 DLL 覆盖锁定版本。
     import vc_runtime
     crt_version = vc_runtime.stage(app_dir, args.vc_redist)

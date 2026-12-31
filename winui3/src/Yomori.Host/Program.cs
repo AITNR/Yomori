@@ -12,6 +12,7 @@ if (args.Length is not (2 or 3) || args[0] != "--workspace" || !Guid.TryParse(ar
 }
 try
 {
+    using var installation = new FileStream(Environment.ProcessPath!, FileMode.Open, FileAccess.Read, FileShare.Read);
     using var workspace = new Workspace(workspaceId);
     var state = new HostState(workspace, args.Length == 3, TimeProvider.System);
     var name = LocalPipe.Name(workspaceId, AppContext.BaseDirectory);

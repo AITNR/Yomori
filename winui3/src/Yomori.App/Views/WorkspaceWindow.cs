@@ -1,0 +1,285 @@
+using System.Diagnostics;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Yomori.Client;
+using Yomori.Contracts;
+using WinButton = Microsoft.UI.Xaml.Controls.Button;
+
+namespace Yomori;
+
+// Explicit isolated entry. Consumes projections only.
+internal sealed partial class WorkspaceWindow : Window
+{
+    private readonly Guid _id;
+    private readonly HostClient _client;
+    private readonly CancellationTokenSource _closed = new();
+    private readonly TextBlock _state = Text(14);
+    private readonly TextBlock _message = Text(14);
+    private readonly TextBlock _history = Text(14);
+    private readonly TextBlock _notices = Text(14);
+    private readonly StackPanel _online = new() { Spacing = 12, IsEnabled = false };
+    private readonly StackPanel _launch = new() { Spacing = 8 };
+    private readonly ComboBox _scripts = new() { Header = "工作区脚本", Width = 260 };
+    private readonly ComboBox _tasks = new() { Header = "任务库", Width = 260 };
+    private readonly ComboBox _slots = new() { Header = "今天的时段", Width = 260 };
+    private readonly TextBox _name = new() { Header = "任务名称", Width = 260, MaxLength = 120 };
+    private readonly TextBox _time = new() { Header = "每日时刻", PlaceholderText = "HH:mm，留空仅手动启动", Width = 260 };
+    private readonly ToggleSwitch _automatic = new() { Header = "日历自动运行" };
+    private readonly ToggleSwitch _notifications = new() { Header = "批次完成通知" };
+    private readonly ToggleSwitch _allow = new() { Header = "允许此工作区执行本机程序" };
+    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(2) };
+    private readonly string _server = Path.Combine(AppContext.BaseDirectory, "server");
+    private Snapshot? _view;
+    private bool _busy, _rendering, _dirty, _allowClose;
+    private Guid? _unconfirmed;
+    private long? _draftRevision;
+
+    internal WorkspaceWindow(Guid id)
+    {
+        _id = id;
+        _client = new(id, _server);
+        Title = "Yomori · 独立工作区";
+        AppWindow.Resize(new Windows.Graphics.SizeInt32(880, 820));
+        var body = new StackPanel { Spacing = 14, Padding = new Thickness(28), MaxWidth = 920,
+            HorizontalAlignment = HorizontalAlignment.Stretch };
+        Content = new ScrollViewer { Content = body };
+        body.Children.Add(Text(26, "独立工作区"));
+        body.Children.Add(Text(13, $"{id:N}  ·  使用单独的任务和日历。关闭此窗口后，后台仍会继续运行。"));
+        body.Children.Add(_state);
+        body.Children.Add(_message);
+        body.Children.Add(Row(ButtonFor("重新接入", RefreshAsync), ButtonFor("查询上次操作", QueryAsync),
+            ButtonFor("仅退出界面", CloseAsync)));
+        body.Children.Add(_launch);
+        _launch.Children.Add(_allow);
+        _launch.Children.Add(Text(13, "开启后，后台可按日历启动此工作区 scripts 中的程序。只放入你确认可信的文件。关闭开关后下次启动不授权。"));
+        _launch.Children.Add(ButtonFor("启动独立后端", LaunchAsync));
+        body.Children.Add(_online);
+        _online.Children.Add(Text(20, "任务与日历"));
+        _online.Children.Add(Row(_name, _scripts));
+        _online.Children.Add(Row(ButtonFor("添加任务", () => SaveTaskAsync(false)), ButtonFor("保存所选任务", () => SaveTaskAsync(true)),
+            ButtonFor("放弃草稿", DiscardAsync)));
+        _online.Children.Add(Row(_tasks, _time, ButtonFor("添加时段", AddSlotAsync)));
+        _online.Children.Add(Row(_slots, ButtonFor("启动所选时段", StartAsync), ButtonFor("停止当前批次", StopAsync)));
+        _online.Children.Add(_automatic);
+        _online.Children.Add(Text(13, "启用后，后端按本机时间检查今天的安排。错过的时段不会自动补跑。"));
+        _online.Children.Add(_notifications);
+        _online.Children.Add(Text(13, "开启后，批次结束会写入此工作区的通知历史。"));
+        _online.Children.Add(Text(20, "近期运行"));
+        _online.Children.Add(_history);
+        _online.Children.Add(Text(20, "工作区通知"));
+        _online.Children.Add(_notices);
+        _online.Children.Add(Row(ButtonFor("标记最早的未读通知", ReadNoticeAsync), ButtonFor("结束维护", () => SendAsync(new("resume"))), ButtonFor("退出全部", ShutdownAsync)));
+        _name.TextChanged += (_, _) => MarkDirty();
+        _time.TextChanged += (_, _) => MarkDirty();
+        _scripts.SelectionChanged += (_, _) => MarkDirty();
+        _automatic.Toggled += async (_, _) =>
+        {
+            if (!_rendering) await GuardAsync(() => SendAsync(new("automatic", Guid.NewGuid(), View.Revision, Enabled: _automatic.IsOn)));
+        };
+        _notifications.Toggled += async (_, _) =>
+        {
+            if (!_rendering) await GuardAsync(() => SendAsync(new("settings", Guid.NewGuid(), View.Settings.Revision, Enabled: _notifications.IsOn)));
+        };
+        _timer.Tick += async (_, _) => { if (_view != null && !_busy) await GuardAsync(PollAsync); };
+        AppWindow.Closing += async (_, e) =>
+        {
+            if (_allowClose || (!_dirty && !_busy && !_unconfirmed.HasValue)) return;
+            e.Cancel = true;
+            if (!_busy) await GuardAsync(CloseAsync);
+        };
+        Closed += (_, _) => { _timer.Stop(); _closed.Cancel(); };
+        _timer.Start();
+        _ = GuardAsync(RefreshAsync);
+    }
+
+    private Snapshot View => _view ?? throw new InvalidOperationException("请先接入后台。");
+    private TaskInfo? SelectedTask => _tasks.SelectedIndex < 0 ? null : _view?.Tasks.ElementAtOrDefault(_tasks.SelectedIndex);
+    private void MarkDirty()
+    {
+        if (_rendering || _view == null) return;
+        _dirty = true;
+        _draftRevision ??= _view.Revision;
+    }
+    private static TextBlock Text(double size, string value = "") => new()
+    {
+        Text = value, FontSize = size, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true
+    };
+    private static StackPanel Row(params UIElement[] elements)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
+        foreach (var item in elements) row.Children.Add(item);
+        return row;
+    }
+    private WinButton ButtonFor(string label, Func<Task> action)
+    {
+        var button = new WinButton { Content = label, VerticalAlignment = VerticalAlignment.Bottom };
+        button.Click += async (_, _) => await GuardAsync(action);
+        return button;
+    }
+    private async Task GuardAsync(Func<Task> action)
+    {
+        if (_busy || _closed.IsCancellationRequested) return;
+        _busy = true;
+        try { await action(); }
+        catch (Exception ex) when (!_closed.IsCancellationRequested)
+        {
+            if (ex is IOException or TimeoutException or OperationCanceledException or UnauthorizedAccessException)
+            {
+                _view = null;
+                _state.Text = "无法确认后台连接。请核对目录、权限和版本后重新接入。";
+                _launch.Visibility = Visibility.Visible;
+            }
+            _message.Text = _unconfirmed.HasValue ? $"操作 {_unconfirmed} 未确认，请先查询，勿重复提交。" : ex.Message;
+        }
+        catch (Exception) when (_closed.IsCancellationRequested) { }
+        finally
+        {
+            _busy = false;
+            if (!_closed.IsCancellationRequested)
+            {
+                _online.IsEnabled = _view != null && !_unconfirmed.HasValue;
+                _rendering = true;
+                _automatic.IsOn = _view?.Automatic ?? false;
+                _notifications.IsOn = _view?.Settings.Notifications ?? false;
+                _rendering = false;
+            }
+        }
+    }
+    private async Task<Reply> ReadAsync(Command c)
+    {
+        var r = await _client.SendAsync(c, ct: _closed.Token);
+        if (r.Error is { } f) throw new InvalidOperationException(f.Message + " " + f.Action);
+        return r;
+    }
+    private async Task PollAsync()
+    {
+        var r = await _client.SendAsync(new("changes", After: View.Position), ct: _closed.Token);
+        if (r.Error != null || r.Changes is { Length: > 0 }) await RefreshAsync();
+    }
+    private async Task RefreshAsync()
+    {
+        var response = await ReadAsync(new("snapshot"));
+        var view = response.Snapshot ?? throw new InvalidDataException("缺少快照。");
+        var scripts = (await ReadAsync(new("scripts"))).Scripts!;
+        var history = (await ReadAsync(new("history"))).History!;
+        var notices = (await ReadAsync(new("notices"))).Notices!;
+        _rendering = true;
+        try
+        {
+            var selectedTask = SelectedTask?.Id;
+            var selectedScript = _scripts.SelectedItem as string;
+            var selectedSlot = _slots.SelectedIndex >= 0 ? _view?.Today.ElementAtOrDefault(_slots.SelectedIndex)?.Id : null;
+            _view = view;
+            _launch.Visibility = Visibility.Collapsed;
+            _state.Text = $"日历修订 {view.Revision}  ·  " + (view.Active is { } run ? $"正在执行 {run.Batch}" : "空闲") +
+                (view.Maintenance ? "  ·  维护中" : "") + (view.Warning == null ? "" : "  ·  " + view.Warning) +
+                (response.More ? "  ·  仅显示前 50 项" : "");
+            _scripts.ItemsSource = scripts;
+            _scripts.SelectedItem = selectedScript;
+            _tasks.ItemsSource = view.Tasks.Select(t => t.Name).ToArray();
+            _tasks.SelectedIndex = view.Tasks.Length == 0 ? -1 : Math.Max(0, Array.FindIndex(view.Tasks, t => t.Id == selectedTask));
+            _slots.ItemsSource = view.Today.Select(s => (s.Time ?? "手动") + " · " + string.Join("、",
+                s.Tasks.Select(id => view.Tasks.FirstOrDefault(t => t.Id == id)?.Name ?? id))).ToArray();
+            _slots.SelectedIndex = view.Today.Length == 0 ? -1 : Math.Max(0, Array.FindIndex(view.Today, s => s.Id == selectedSlot));
+            _history.Text = history.Length == 0 ? "暂无运行记录" : string.Join(Environment.NewLine, history.Take(8).Select(r =>
+                $"{r.Started.ToLocalTime():MM-dd HH:mm:ss}  {Label(r.State)}  {r.Batch}  {r.Reason}"));
+            _notices.Text = notices.Length == 0 ? "暂无通知" : string.Join(Environment.NewLine, notices.Take(6).Select(n =>
+                (n.Read ? "" : "●  ") + n.Title + "  " + n.Message));
+        }
+        finally { _rendering = false; }
+    }
+    private static string Label(string state) => state switch
+    {
+        "completed" => "已完成", "running" => "运行中", "stopped" => "已停止", "failed" => "失败",
+        "timeout" => "已超时", _ => "待核实"
+    };
+    private async Task SendAsync(Command c)
+    {
+        if (_unconfirmed != null) throw new InvalidOperationException("请先查询上次操作。");
+        if (c.Operation != Guid.Empty) _unconfirmed = c.Operation;
+        var reply = await _client.SendAsync(c, View.Position.Epoch, _closed.Token);
+        if (reply.Error?.MayHaveApplied != true) _unconfirmed = null;
+        if (reply.Error is { } failure)
+        {
+            await RefreshAsync();
+            throw new InvalidOperationException(failure.Message + " " + failure.Action);
+        }
+        _message.Text = "后台已接收操作。";
+        await RefreshAsync();
+    }
+    private async Task QueryAsync()
+    {
+        if (_unconfirmed is not Guid op) { _message.Text = "没有等待确认的操作。"; return; }
+        var reply = await ReadAsync(new("operation", op));
+        _unconfirmed = null;
+        _message.Text = "已找到原操作。" + (reply.Run == null ? "" : Label(reply.Run.State));
+        await RefreshAsync();
+    }
+    private async Task LaunchAsync()
+    {
+        var file = Path.Combine(_server, "Yomori.Host.exe");
+        if (!File.Exists(file)) throw new InvalidOperationException("缺少配套后端，请使用完整试用包。");
+        var start = new ProcessStartInfo(file) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = _server,
+            ArgumentList = { "--workspace", _id.ToString("N") } };
+        if (_allow.IsOn) start.ArgumentList.Add("--allow-local");
+        using var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动后端。");
+        await RefreshAsync();
+        _message.Text = "已接入独立后端。";
+    }
+    private async Task SaveTaskAsync(bool edit)
+    {
+        string? id = edit ? SelectedTask?.Id ?? throw new InvalidOperationException("请先选择任务。") : null;
+        await SendAsync(new("save-task", Guid.NewGuid(), _draftRevision ?? View.Revision, id, _name.Text, _scripts.SelectedItem as string));
+        await DiscardAsync();
+    }
+    private async Task AddSlotAsync()
+    {
+        var task = SelectedTask ?? throw new InvalidOperationException("请先选择任务。");
+        await SendAsync(new("save-slot", Guid.NewGuid(), _draftRevision ?? View.Revision, Name: task.Id,
+            Time: string.IsNullOrWhiteSpace(_time.Text) ? null : _time.Text.Trim()));
+        await DiscardAsync();
+    }
+    private Task StartAsync()
+    {
+        if (_slots.SelectedIndex < 0) throw new InvalidOperationException("请先选择时段。");
+        return SendAsync(new("start", Guid.NewGuid(), View.Revision, View.Today[_slots.SelectedIndex].Id));
+    }
+    private Task StopAsync() => SendAsync(new("stop", Target: View.Active?.Batch ?? throw new InvalidOperationException("当前没有活动批次。")));
+    private async Task ReadNoticeAsync()
+    {
+        var notice = (await ReadAsync(new("notices"))).Notices!.LastOrDefault(n => !n.Read);
+        if (notice != null) await SendAsync(new("read-notice", Guid.NewGuid(), Target: notice.Id));
+    }
+    private Task DiscardAsync()
+    {
+        _rendering = true;
+        _name.Text = _time.Text = "";
+        _scripts.SelectedIndex = -1;
+        _rendering = _dirty = false;
+        _draftRevision = null;
+        return Task.CompletedTask;
+    }
+    private async Task<bool> ConfirmAsync()
+    {
+        if (!_dirty && !_unconfirmed.HasValue) return true;
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "仍有未保存的草稿或未确认的操作",
+            Content = "退出会丢弃当前草稿。已受理的任务仍由后台管理。", PrimaryButtonText = "继续退出", CloseButtonText = "取消" };
+        return await dialog.ShowAsync() == ContentDialogResult.Primary;
+    }
+    private async Task CloseAsync()
+    {
+        if (!await ConfirmAsync()) return;
+        _allowClose = true;
+        Close();
+    }
+    private async Task ShutdownAsync()
+    {
+        if (!await ConfirmAsync()) return;
+        var epoch = View.Position.Epoch;
+        await SendAsync(new("prepare-shutdown"));
+        var reply = await _client.SendAsync(new("shutdown"), epoch, _closed.Token);
+        if (reply.Error != null) throw new InvalidOperationException(reply.Error.Message);
+        _allowClose = true;
+        Close();
+    }
+}

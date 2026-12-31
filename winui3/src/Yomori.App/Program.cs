@@ -24,6 +24,7 @@ namespace Yomori;
 /// </summary>
 public static class Program
 {
+    internal static Guid? HostWorkspace { get; private set; }
     /// <summary>M4 自检通道：--embed-auto <host> <user> <password> 启动时自动连接内嵌预览。
     /// 状态全走 VM.AppendLog（日志文件），供外部无人值守验收。</summary>
     /// <summary>M5/M6 自检：--embed-vm host user password 走正式 VM 连接路径（client_mode=embedded）。</summary>
@@ -118,6 +119,23 @@ public static class Program
 
     private static void Run(string[] args, ref string stage)
     {
+        if (args is ["--host-workspace", ..])
+        {
+            if (args.Length != 2 || !Guid.TryParse(args[1], out var workspace) || workspace == Guid.Empty)
+            {
+                Environment.ExitCode = 2;
+                return;
+            }
+            HostWorkspace = workspace;
+            stage = "app.workspace-xaml";
+            Application.Start(_ =>
+            {
+                var queue = DispatcherQueue.GetForCurrentThread();
+                SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(queue));
+                new App();
+            });
+            return;
+        }
         FailureLog.Configure(AppPaths.LogDir);
         if (args is [TaskLogModelWire.WorkerArgument, ..])
         {

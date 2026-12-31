@@ -9,6 +9,7 @@ namespace Yomori;
 
 public partial class App : Application
 {
+    private WorkspaceWindow? _workspaceWindow;
     public static MainWindow? MainWindow { get; private set; }
     public static YomoriMcpServer? McpServer { get; private set; }
 
@@ -38,6 +39,7 @@ public partial class App : Application
     public App()
     {
         InitializeComponent();
+        if (Program.HostWorkspace.HasValue) return;
         UnhandledException += OnUnhandledException;
 
         // 崩溃落盘必须在构造时就装：App 的构造是 XAML 启动之后第一批跑的代码，
@@ -57,6 +59,12 @@ public partial class App : Application
     /// </summary>
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
+        if (Program.HostWorkspace is Guid workspace)
+        {
+            _workspaceWindow = new WorkspaceWindow(workspace);
+            _workspaceWindow.Activate();
+            return;
+        }
         // 安装部署可能先生成 config.json，向导是否需要显示由独立的完成标记决定。
         var wizardState = new InitWizardState(System.IO.Path.Combine(AppPaths.BaseDir, "init-wizard.json"));
         var needsInitialization = wizardState.IsPending();

@@ -220,6 +220,10 @@ function GetMaintenanceFileAttributes(Path: String): DWORD;
   external 'GetFileAttributesW@kernel32.dll stdcall';
 function GetMaintenanceProcessID(): DWORD;
   external 'GetCurrentProcessId@kernel32.dll stdcall';
+function OpenHostFile(Name: String; Access, Share, Security, Creation, Flags, Template: DWORD): Integer;
+  external 'CreateFileW@kernel32.dll stdcall';
+function CloseHostFile(Handle: Integer): LongBool;
+  external 'CloseHandle@kernel32.dll stdcall';
 procedure OutputMaintenanceDebugString(Text: String);
   external 'OutputDebugStringW@kernel32.dll stdcall';
 
@@ -453,13 +457,36 @@ begin
   if PageID = AiPage.ID then Result := not FreshInstall;
 end;
 
+function HostCanBeReplaced(Directory: String): Boolean;
+var
+  Filename: String;
+  Handle: Integer;
+begin
+  Filename := AddBackslash(Directory) + 'server\Yomori.Host.exe';
+  Result := not FileExists(Filename);
+  if Result then Exit;
+  { Existing hosts hold a read handle. An exclusive open must succeed before replacement. }
+  Handle := OpenHostFile(Filename, $80000000, 0, 0, 3, 0, 0);
+  Result := Handle <> -1;
+  if Result then CloseHostFile(Handle);
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := HostCanBeReplaced(ExpandConstant('{app}'));
+  if not Result then
+    SuppressibleMsgBox('独立后端仍在运行或文件不可访问。请在工作区选择「退出全部」后重试。', mbError, MB_OK, IDOK);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Target: String;
 begin
   Result := '';
   Target := WizardDirValue;
-  if WizardSilent and (InstallDirProblem <> '') and not HasExplicitInstallDir then
+  if not HostCanBeReplaced(Target) then
+    Result := '独立后端仍在运行或文件不可访问。请先在对应工作区选择「退出全部」，然后重试。'
+  else if WizardSilent and (InstallDirProblem <> '') and not HasExplicitInstallDir then
     Result := InstallDirProblem + ' 请在安装向导中确认目录，或使用 /DIR 明确指定目标目录。'
   else if (RegisteredInstallDir <> '') and (CompareText(Target, RegisteredInstallDir) = 0) and
           not DirExists(Target) then

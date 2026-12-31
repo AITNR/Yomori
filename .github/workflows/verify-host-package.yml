@@ -1,0 +1,17 @@
+name: 验证独立工作区整包
+on:
+  push:
+    branches: ['codex/host-split-*']
+    paths:
+      - 'winui3/src/**'
+      - 'winui3/tools/**'
+      - '.github/workflows/build.yml'
+      - '.github/workflows/verify-host-package.yml'
+permissions:
+  contents: read
+jobs:
+  desktop:
+    uses: ./.github/workflows/build.yml
+    with:
+      self_contained: true
+      retention_days: 14

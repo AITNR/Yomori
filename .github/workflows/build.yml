@@ -485,6 +485,17 @@ jobs:
           }
           Get-ChildItem $targets | Select-Object FullName, Length
 
+      - name: 构建同版本工作区后端与命令行客户端
+        shell: pwsh
+        run: |
+          $self = '${{ inputs.self_contained }}'
+          foreach ($item in @(@('Host', 'server'), @('Control', 'client'))) {
+            $project = "Yomori.$($item[0])"
+            $out = "ci-backend/$($item[1])"
+            dotnet publish "winui3/src/$project/$project.csproj" -c Release -r win-x64 --self-contained $self -o $out `
+              -p:Version=${{ steps.ver.outputs.version }} -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path "$out/$project.exe")) { throw "$project 构建失败" }
+          }
       - name: 打包主控和会话代理
         id: pack
         shell: pwsh
@@ -497,6 +508,7 @@ jobs:
           $argv = @(
             'winui3/tools/package_release.py',
             '--build-dir', 'ci-build',
+            '--backend-dir', 'ci-backend',
             '--assets', 'assets',
             # Rust 代理是默认实现，必需（package_release.py 把 --agent-rust-dir 定为 required）
             '--agent-rust-dir', 'winui3/agent-rs/target/release',

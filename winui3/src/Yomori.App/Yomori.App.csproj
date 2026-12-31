@@ -38,6 +38,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Yomori.Core\Yomori.Core.csproj" />
+    <ProjectReference Include="..\Yomori.Client\Yomori.Client.csproj" />
+    <ProjectReference Include="..\Yomori.Contracts\Yomori.Contracts.csproj" />
   </ItemGroup>
 
   <ItemGroup>
