@@ -8,6 +8,7 @@ internal sealed partial class WorkspaceWindow
 {
     private readonly ComboBox _theme = new() { Header = "工作区主题", Width = 180 };
     private readonly ToggleSwitch _localQueue = new() { Header = "允许编排使用本机队列" };
+    private readonly ToggleSwitch _historyModel = new() { Header = "查看历史异常时使用 GPU 日志模型" };
     private readonly ToggleSwitch _model = new() { Header = "使用已导入的 GPU 日志模型" };
     private readonly TextBlock _modelState = Text(13);
     private readonly ToggleSwitch _taskNotices = new() { Header = "任务结束通知" };
@@ -27,6 +28,12 @@ internal sealed partial class WorkspaceWindow
         panel.Children.Add(Text(13, "关闭后，含启用中本机队列的时段将无法启动。打开后仍需在启动后端时授权本机执行。"));
         panel.Children.Add(_model);
         panel.Children.Add(_modelState);
+        panel.Children.Add(_historyModel);
+        panel.Children.Add(Text(13, "仅在查看已结束批次的异常时补充分析最近 500 行面板记录。优先复用已整理结果，不改变运行状态。"));
+        _historyModel.Toggled += async (_, _) =>
+        {
+            if (!_rendering) await GuardAsync(() => SavePreferenceAsync("history-model", _historyModel.IsOn));
+        };
         panel.Children.Add(_taskNotices);
         panel.Children.Add(Text(13, "每个脚本任务结束后通知一次。等待步骤和子任务只记入运行记录。开启托盘后，系统提醒可打开对应批次。"));
         panel.Children.Add(_channelNotices);
@@ -69,6 +76,8 @@ internal sealed partial class WorkspaceWindow
         _scriptMirror.IsOn = profile.ScriptMirror;
         _releaseChannel.SelectedIndex = profile.UpdateChannel == "beta" ? 1 : 0;
         _model.IsOn = profile.LogModel;
+        _historyModel.IsEnabled = profile.LogModel && profile.ModelInstalled;
+        _historyModel.IsOn = profile.AnalyzeHistory && _historyModel.IsEnabled;
         _modelState.Text = (profile.ModelInstalled ? "已检测到模型。" : "未检测到可用模型，使用原有日志规则。") +
             "仅在有脚本面板日志时使用显卡，不改变任务结果或通知。";
         _taskNotices.IsOn = profile.TaskNotices;

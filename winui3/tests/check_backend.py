@@ -322,6 +322,9 @@ try:
     def panel():
         return call("script-lines", Target=batch)["Lines"]
     projected_lines = until(panel, lambda output: any("12345" in line["Text"] for line in output))
+    reading = dict(Target=batch, Lease=str(uuid.uuid4()))
+    call("findings", Target=batch, error="invalid")
+    call("findings", error="busy", **reading)
     assert all("before-start" not in row["Text"] and row["Task"] == "parent" for row in projected_lines)
     finish.touch()
     until(lambda: call("history")["History"][0], lambda r: r["State"] == "completed")
@@ -338,7 +341,25 @@ try:
     assert call("notices")["Notices"] == inbox and call("snapshot")["Snapshot"]["Profile"]["TaskNotices"]
     assert sum("12345" in row["Text"] for row in panel()) == 1
     assert list((root / "logs").rglob("*.rawlog"))
-    print("PASS projected panel, baseline filtering, raw archive and restart", flush=True)
+    assert call("findings", **reading)["Findings"]["Phase"] == "rules"
+    call("release-findings", **reading)
+    call("findings", Lease=str(uuid.uuid4()), Target=uuid.uuid4().hex, error="unknown")
+    assert call("notices")["Notices"] == inbox and call("totals")["Totals"][0] == totals
+    close()
+    # Synthetic display archive only. Do not use raw journals as inference input.
+    history_path = root / "logs" / (batch + ".panel.json")
+    saved_history = history_path.read_bytes()
+    history_path.write_text(json.dumps([dict(Channel="", Task="parent", Text=str(i), Kind="TaskFail" if i % 2 else "Warn", Time="")
+                                        for i in range(54)]))
+    boot(False)
+    first_page = call("findings", **reading)
+    assert first_page["More"] and len(first_page["Findings"]["Rows"]) == 50
+    assert [r["Text"] for r in call("findings", Offset=50, **reading)["Findings"]["Rows"]] == ["3", "2", "1", "0"]
+    assert not (root / "logs" / (batch + ".findings.json")).exists()
+    close()
+    history_path.write_bytes(saved_history)
+    boot(False)
+    print("PASS projected panel, baseline filtering, raw archive, independent history paging and restart", flush=True)
     close()
     print("PASS timed wait, disabled step, child identity/order/undo, per-channel notification, activity and totals after restart", flush=True)
     # Local-only catalog discovery. Use the already built inert PE as an entry fixture.

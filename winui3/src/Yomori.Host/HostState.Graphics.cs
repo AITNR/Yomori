@@ -155,6 +155,7 @@ internal sealed partial class HostState
     }
     public void Dispose()
     {
+        _findings.Dispose();
         _packages.Dispose();
         foreach (var gpu in _gpu.Values) gpu.Retire();
         foreach (var gpu in _gpu.Values) gpu.Dispose();

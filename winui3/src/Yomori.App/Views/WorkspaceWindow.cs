@@ -63,6 +63,7 @@ internal sealed partial class WorkspaceWindow : Window
         body.Children.Add(_state);
         body.Children.Add(_message);
         body.Children.Add(_detail);
+        body.Children.Add(_findingText);
         body.Children.Add(Row(ButtonFor("重新接入", RefreshAsync), ButtonFor("查询上次操作", QueryAsync),
             ButtonFor("仅退出界面", CloseAsync)));
         _startup.Content = _launch;
@@ -109,7 +110,9 @@ internal sealed partial class WorkspaceWindow : Window
         {
             _selectedRun = _runIds.ElementAtOrDefault(_runs.SelectedIndex) ?? throw new InvalidOperationException("请先选择批次。");
             await ShowRunAsync(View.Position.Epoch);
-        }), ButtonFor("收起记录", () => { _selectedRun = null; _detail.Text = ""; return Task.CompletedTask; })));
+        }), ButtonFor("收起记录", async () => { _selectedRun = null; _detail.Text = ""; await ReleaseFindingsAsync(); })));
+        _online.Children.Add(Row(ButtonFor("查看异常与警告", () => ReadFindingsAsync(0)),
+            ButtonFor("下一页异常", () => ReadFindingsAsync(_nextFinding)), ButtonFor("收起异常", ReleaseFindingsAsync)));
         _online.Children.Add(Text(20, "工作区通知"));
         _online.Children.Add(_notices);
         _online.Children.Add(Row(ButtonFor("标记最早的未读通知", ReadNoticeAsync), ButtonFor("结束维护", () => SendAsync(new("resume"))), ButtonFor("退出全部", ShutdownAsync)));
@@ -131,7 +134,7 @@ internal sealed partial class WorkspaceWindow : Window
             e.Cancel = true;
             if (!_busy) await GuardAsync(CloseAsync);
         };
-        Closed += (_, _) => { _timer.Stop(); _closed.Cancel(); _preview?.Close(); ReleaseDisplays(); };
+        Closed += async (_, _) => { _timer.Stop(); _closed.Cancel(); _preview?.Close(); ReleaseDisplays(); await ReleaseFindingsAsync(); };
         _timer.Start();
         _ = GuardAsync(RefreshAsync);
     }
@@ -206,6 +209,7 @@ internal sealed partial class WorkspaceWindow : Window
     {
         var r = await _client.SendAsync(new("changes", After: View.Position), ct: _closed.Token);
         if (r.Error != null || r.Changes is { Length: > 0 }) await RefreshAsync();
+        if (_findingPending && _findingBatch == _selectedRun) await ReadFindingsAsync(0);
     }
     private async Task RefreshAsync()
     {
@@ -223,6 +227,8 @@ internal sealed partial class WorkspaceWindow : Window
         var lines = (await ReadAsync(new("script-lines", Target: view.Latest?.Batch), view.Position.Epoch)).Lines!;
         var history = (await ReadAsync(new("history"), view.Position.Epoch)).History!;
         var notices = (await ReadAsync(new("notices"), view.Position.Epoch)).Notices!;
+        if (_findingBatch != null && (_findingEpoch != view.Position.Epoch || view.Maintenance || view.Unresolved.HasValue ||
+            _view?.Profile?.AnalyzeHistory != view.Profile?.AnalyzeHistory || _view?.Profile?.LogModel != view.Profile?.LogModel)) await ReleaseFindingsAsync();
         if (_selectedRun != null) await ShowRunAsync(view.Position.Epoch);
         var rule = await ReadRuleAsync(view, _scope);
         _rendering = true;
@@ -428,6 +434,7 @@ internal sealed partial class WorkspaceWindow : Window
     private Task StopAsync() => SendAsync(new("stop", Target: View.Active?.Batch ?? throw new InvalidOperationException("当前没有活动批次。")));
     private async Task ShowRunAsync(Guid epoch)
     {
+        if (_findingBatch != null && _findingBatch != _selectedRun) await ReleaseFindingsAsync();
         if (_selectedRun == null) return;
         var response = await _client.SendAsync(new("activity", Target: _selectedRun), epoch, _closed.Token);
         if (response.Run is not { } run || run.Batch != _selectedRun)

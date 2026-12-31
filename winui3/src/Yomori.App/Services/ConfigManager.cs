@@ -252,6 +252,7 @@ public sealed class ConfigManager
             case "local": root["local_execution_enabled"] = value.LocalExecutionEnabled; break;
             case "script-mirror": root["prefer_mirrorchyan_for_scripts"] = value.PreferMirrorChyanForScripts; break;
             case "update-channel": root["update_channel"] = value.UpdateChannel; break;
+            case "history-model": root["use_task_log_model_for_errors"] = value.UseTaskLogModelForErrors; break;
             case "log-model": root["use_imported_task_log_model"] = value.UseTaskLogModel; break;
             case "task-notices":
                 root["rdp"] ??= new JsonObject();

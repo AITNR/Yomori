@@ -27,6 +27,7 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
     public string UpdateChannel => _value.UpdateChannel;
     public bool ScriptMirror => _value.PreferMirrorChyanForScripts;
     internal UpdateNetworkSettings Network => UpdateNetworkSettings.FromConfig(_value);
+    public bool AnalyzeHistory => _value.UseTaskLogModelForErrors;
     public bool AnalyzeLogs => _value.UseTaskLogModel;
     public bool ModelInstalled => TaskLogModel.Installed;
     public bool TaskNotices => _value.Rdp.NotifyOnTaskDone;
@@ -83,7 +84,7 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
             p.Key.Equals("telemetry_enabled", StringComparison.OrdinalIgnoreCase) || p.Key.Equals("telemetry_script_logs", StringComparison.OrdinalIgnoreCase) ||
             p.Key.Equals("telemetry_consented", StringComparison.OrdinalIgnoreCase)) ? current.TelemetryUploadChoice : null;
         TaskLogModelProcess.InWorkspaceHost = true;
-        TaskLogModel.SetEnabled(_value.UseTaskLogModel);
+        TaskLogModel.SetEnabled(_value.UseTaskLogModel, _value.UseTaskLogModelForErrors);
         Version = source.Digest!;
     }
     public void CheckCurrent()
@@ -148,6 +149,10 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
             case "local" when enabled.HasValue: next.LocalExecutionEnabled = enabled.Value; break;
             case "script-mirror" when enabled.HasValue: next.PreferMirrorChyanForScripts = enabled.Value; break;
             case "update-channel" when name is UpdateChannels.Stable or UpdateChannels.Beta: next.UpdateChannel = name; break;
+            case "history-model" when enabled.HasValue:
+                if (enabled.Value && (!AnalyzeLogs || !ModelInstalled)) throw new InvalidOperationException("请先开启可用的 GPU 日志模型。");
+                next.UseTaskLogModelForErrors = enabled.Value;
+                break;
             case "log-model" when enabled.HasValue:
                 if (enabled.Value && !ModelInstalled) throw new InvalidOperationException("未找到受支持的已导入 GPU 模型，请先导入模型组件。");
                 next.UseTaskLogModel = enabled.Value;

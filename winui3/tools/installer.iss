@@ -460,15 +460,31 @@ end;
 function HostCanBeReplaced(Directory: String): Boolean;
 var
   Filename: String;
-  Handle: Integer;
+  Handle, Attempt, ErrorCode: Integer;
 begin
   Filename := AddBackslash(Directory) + 'server\Yomori.Host.exe';
-  Result := not FileExists(Filename);
-  if Result then Exit;
-  { Existing hosts hold a read handle. An exclusive open must succeed before replacement. }
-  Handle := OpenHostFile(Filename, $80000000, 0, 0, 3, 0, 0);
-  Result := Handle <> -1;
-  if Result then CloseHostFile(Handle);
+  Result := False;
+  { A process exit can precede the last file handle release. Never proceed on a timeout. }
+  for Attempt := 1 to 21 do
+  begin
+    Handle := OpenHostFile(Filename, $80000000, 0, 0, 3, 0, 0);
+    if Handle <> -1 then
+    begin
+      Result := CloseHostFile(Handle);
+      if Attempt > 1 then MaintenanceLog('install.host-lock', 'retry=' + IntToStr(Attempt - 1) + ' exclusive-open');
+      Exit;
+    end;
+    ErrorCode := DLLGetLastError;
+    if (ErrorCode = 2) or (ErrorCode = 3) then
+    begin
+      Result := True;
+      Exit;
+    end;
+    if (Attempt = 1) or (Attempt = 21) then
+      MaintenanceLog('install.host-lock', 'attempt=' + IntToStr(Attempt) + ' win32=' + IntToStr(ErrorCode));
+    if (ErrorCode <> 32) and (ErrorCode <> 33) then Exit;
+    if Attempt < 21 then Sleep(250);
+  end;
 end;
 
 function InitializeUninstall(): Boolean;

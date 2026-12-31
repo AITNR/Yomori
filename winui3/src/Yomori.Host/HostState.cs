@@ -42,6 +42,7 @@ internal sealed partial class HostState : IDisposable
         foreach (var (batch, row) in _activity.TakeTaskResults())
             if (_config.TaskNotices) _inbox.TaskCompleted(batch, row);
     }
+    private readonly WorkspaceFindings _findings;
     private readonly ExecutionLog _activity;
     private long _observed;
     private readonly TimeProvider _clock;
@@ -109,6 +110,7 @@ internal sealed partial class HostState : IDisposable
         _packages = new(workspace, _config);
         _calendar = new(workspace, allowLocal, agent, _config);
         _activity = new(workspace, clock);
+        _findings = new(workspace);
         _owner = new(_calendar, new LocalExecutor(workspace, agent, _activity), clock);
         _inbox = new(workspace);
         _settingsPath = Path.Combine(workspace.Root, "host-settings.json");
@@ -223,6 +225,20 @@ internal sealed partial class HostState : IDisposable
                     _maintenance = true;
                     Changed("acknowledged", c.Operation.ToString("N"));
                     return new(id, Position, Run: acknowledged.Run);
+                case "findings": case "release-findings":
+                    if (c.Lease == Guid.Empty || c.Target == null || !Guid.TryParseExact(c.Target, "N", out _))
+                        return Failure(id, "invalid", "history", "缺少批次或查看编号。", "请重新打开运行记录。");
+                    if (c.Method == "release-findings")
+                    {
+                        _findings.Release(c.Target, peer, c.Lease);
+                        return new(id, Position);
+                    }
+                    var historyRun = Runs.FirstOrDefault(r => r.Batch == c.Target);
+                    if (historyRun == null) return Failure(id, "unknown", "history", "批次不存在。", "请刷新历史。");
+                    if (historyRun.Finished == null || _maintenance || _blocked) return Busy(id);
+                    var findings = _findings.Read(c.Target, peer, c.Lease, _activity.Panel.Read(c.Target));
+                    return new(id, Position, Findings: findings with { Rows = findings.Rows.Reverse().Skip(c.Offset).Take(Protocol.PageSize).ToArray() },
+                        ObjectId: c.Target, More: findings.Rows.Length - c.Offset > Protocol.PageSize);
                 case "script-lines":
                     var sourceRun = c.Target == null ? Runs.FirstOrDefault() : Runs.FirstOrDefault(r => r.Batch == c.Target);
                     if (sourceRun == null && c.Target != null) return Failure(id, "unknown", "script-lines", "批次不存在。", "请核对批次。");
@@ -341,7 +357,7 @@ internal sealed partial class HostState : IDisposable
             new(_config.Version, _config.Theme, _config.Local, _config.ChannelNotices, _config.Migrated,
                 _config.Channels().Select(c => new ProfileChannel(c.Id, c.Name, c.Enabled, c.Credential, c.Host, c.Account, c.Width, c.Height)).ToArray(), _config.TaskNotices, _config.AnalyzeLogs, _config.ModelInstalled, _config.UpdateChannel, _config.ScriptMirror,
                 new(_config.Startup.Status(), _config.WizardPending, _config.UploadChoice, false, McpMode, Environment.ProcessId,
-                    _started, _entries.Values.Count(Unresolved), _surfaces.Values.Count(s => s.View.Mounted), _agent != null, DesktopAllowed)),
+                    _started, _entries.Values.Count(Unresolved), _surfaces.Values.Count(s => s.View.Mounted), _agent != null, DesktopAllowed), _config.AnalyzeHistory),
             _surfaces.Values.Select(s => s.View).ToArray(), _allowGraphics, _packages.View);
         return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);
     }
@@ -493,6 +509,7 @@ internal sealed partial class HostState : IDisposable
         try
         {
             TickPackages();
+            _findings.Sweep(_maintenance || _blocked);
             TickSurfaces();
             if (_window is { } window && !_desktop.IsAlive(window)) RetireDesktop(window);
             var observed = _activity.Sequence;
