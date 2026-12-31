@@ -78,6 +78,7 @@ internal sealed partial class WorkspaceWindow : Window
         AddRuleControls();
         _online.Children.Add(Row(_tasks, _time));
         _online.Children.Add(Row(_channel, ButtonFor("添加时段", AddSlotAsync), ButtonFor("追加到所选时段", () => EditEntryAsync("append-entry"))));
+        AddStepControls();
         AddQueueControls();
         _online.Children.Add(Row(_slots, ButtonFor("启动所选时段", StartAsync), ButtonFor("停止当前批次", StopAsync)));
         _online.Children.Add(Row(ButtonFor("撤销上次编排", UndoAsync), ButtonFor("删除所选任务", () => DeleteAsync(true)),
@@ -90,6 +91,8 @@ internal sealed partial class WorkspaceWindow : Window
         _online.Children.Add(Text(20, "近期运行"));
         _online.Children.Add(_desktopState);
         _online.Children.Add(Row(ButtonFor("打开系统远程桌面", OpenDesktopAsync), ButtonFor("只读预览", PreviewAsync)));
+        _online.Children.Add(_totals);
+        _online.Children.Add(_steps);
         _online.Children.Add(_history);
         _online.Children.Add(Text(20, "工作区通知"));
         _online.Children.Add(_notices);
@@ -193,6 +196,8 @@ internal sealed partial class WorkspaceWindow : Window
         var response = await ReadAsync(new("snapshot"));
         var view = response.Snapshot ?? throw new InvalidDataException("缺少快照。");
         var scripts = (await ReadAsync(new("scripts"), view.Position.Epoch)).Scripts!;
+        var totals = (await ReadAsync(new("totals"), view.Position.Epoch)).Totals!;
+        var activities = (await ReadAsync(new("activity", Target: view.Latest?.Batch), view.Position.Epoch)).Activity!;
         var history = (await ReadAsync(new("history"), view.Position.Epoch)).History!;
         var notices = (await ReadAsync(new("notices"), view.Position.Epoch)).Notices!;
         var rule = await ReadRuleAsync(view, _scope);
@@ -227,6 +232,8 @@ internal sealed partial class WorkspaceWindow : Window
             _scripts.SelectedItem = selectedScript;
             _tasks.ItemsSource = view.Tasks.Select(t => t.Name).ToArray();
             _tasks.SelectedIndex = first && view.Tasks.Length > 0 ? 0 : Array.FindIndex(view.Tasks, t => t.Id == selectedTask);
+            RenderChildren();
+            RenderActivity(totals, activities);
             _slots.Header = $"今天可执行的时段 · {view.TodayKey}";
             _slots.ItemsSource = view.Today.Select(SlotLabel).ToArray();
             _slots.SelectedIndex = first && view.Today.Length > 0 ? 0 : Array.FindIndex(view.Today, s => s.Id == selectedSlot);
@@ -240,7 +247,7 @@ internal sealed partial class WorkspaceWindow : Window
     }
     private static string Label(string state) => state switch
     {
-        "completed" => "已完成", "running" => "运行中", "stopped" => "已停止", "failed" => "失败",
+        "started" => "已开始", "completed" => "已完成", "running" => "运行中", "stopped" => "已停止", "failed" => "失败",
         "timeout" => "已超时", "acknowledged" => "中断已核实", _ => "待核实"
     };
     private async Task<Reply> SendAsync(Command c)

@@ -19,6 +19,8 @@ internal sealed class HostState
     private DateOnly Today => DateOnly.FromDateTime(_clock.GetLocalNow().DateTime);
     private readonly RunOwner _owner;
     private readonly Inbox _inbox;
+    private readonly ExecutionLog _activity;
+    private long _observed;
     private readonly TimeProvider _clock;
     private readonly Dictionary<Guid, Entry> _entries = new();
     private readonly Queue<Change> _tail = new();
@@ -76,7 +78,8 @@ internal sealed class HostState
         if (allowLocal || agent != null) workspace.AuthorizeInstalledPrograms();
         _config = new(workspace, agent);
         _calendar = new(workspace, allowLocal, agent, _config);
-        _owner = new(_calendar, new LocalExecutor(workspace, agent), clock);
+        _activity = new(workspace, clock);
+        _owner = new(_calendar, new LocalExecutor(workspace, agent, _activity), clock);
         _inbox = new(workspace);
         _settingsPath = Path.Combine(workspace.Root, "host-settings.json");
         _holdPath = Path.Combine(workspace.Root, "recovery-hold.json");
@@ -144,7 +147,7 @@ internal sealed class HostState
             if (request.Epoch != Epoch) return Failure(id, "resync", "identity", "后端已重启。", "请重新读取快照。");
             if (ShuttingDown) return Failure(id, "closing", "admission", "后端正在退出。", "请稍后重连。");
             if (id == Guid.Empty || c == null || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
-                c.Channel?.Length > 64 || c.FromChannel?.Length > 64 || c.Scope?.Length > 10 || c.Version?.Length > 64 ||
+                c.Channel?.Length > 64 || c.FromChannel?.Length > 64 || c.Scope?.Length > 10 || c.Version?.Length > 64 || c.Child?.Length > 64 ||
                 c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > 120 || c.Executable?.Length > 180 || c.Time?.Length > 5)
                 return Failure(id, "invalid", "request", "无效请求。", "请核对参数。");
             switch (c.Method)
@@ -187,6 +190,23 @@ internal sealed class HostState
                     _maintenance = true;
                     Changed("acknowledged", c.Operation.ToString("N"));
                     return new(id, Position, Run: acknowledged.Run);
+                case "activity":
+                    var selected = c.Target == null ? Runs.FirstOrDefault() : Runs.FirstOrDefault(r => r.Batch == c.Target);
+                    if (selected == null && c.Target != null) return Failure(id, "unknown", "activity", "批次不存在。", "请核对批次。");
+                    var rows = selected == null ? Array.Empty<ActivityRow>() : _activity.Read(selected.Batch);
+                    return new(id, Position, Activity: rows.Reverse().Skip(c.Offset).Take(Protocol.PageSize)
+                        .Select(a => new ActivityInfo(a.Channel, a.Index, a.Name, a.State, a.At, a.DurationMs, a.ExitCode, a.Child)).ToArray(),
+                        More: rows.Length - c.Offset > Protocol.PageSize, ObjectId: selected?.Batch);
+                case "totals":
+                    var totals = Runs.SelectMany(r => (r.Channels ?? [new ChannelRun(r.Channel, r.Claim, r.CommandId, r.Generation,
+                        r.State, r.ExitCode, r.Reason, r.Finished)]).Select(c => (Channel: c, r.Started)))
+                        .Where(t => t.Channel.State != "running").GroupBy(t => t.Channel.Channel, StringComparer.Ordinal)
+                        .OrderBy(g => g.Key, StringComparer.Ordinal).Skip(c.Offset).Take(Protocol.PageSize + 1)
+                        .Select(g => new ChannelTotals(g.Key, g.Count(t => t.Channel.State == "completed"),
+                            g.Count(t => t.Channel.State is "timeout" or "failed"), g.Count(t => t.Channel.State == "stopped"),
+                            g.Count(t => t.Channel.State is "uncertain" or "acknowledged"),
+                            g.Sum(t => t.Channel.Finished is { } end ? Math.Max(0L, (long)(end - t.Started).TotalMilliseconds) : 0L))).ToArray();
+                    return new(id, Position, Totals: totals.Take(Protocol.PageSize).ToArray(), More: totals.Length > Protocol.PageSize);
                 case "history":
                     var page = Runs.Skip(c.Offset).Take(Protocol.PageSize + 1).ToArray();
                     return new(id, Position, History: page.Take(Protocol.PageSize).ToArray(), More: page.Length > Protocol.PageSize);
@@ -230,6 +250,7 @@ internal sealed class HostState
                     Changed("stop-requested", c.Target);
                     return new(id, Position, ObjectId: c.Target);
                 case "profile": case "remove-channel": case "open-desktop":
+                case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
                 case "undo": case "delete-task": case "delete-slot": case "import-calendar":
                 case "save-task": case "save-slot": case "automatic": case "settings": case "read-notice": case "start":
@@ -241,7 +262,8 @@ internal sealed class HostState
     }
     private static SlotInfo ProjectSlot(Yomori.Models.CalendarSlot slot) => new(slot.Id, slot.Time,
         slot.Queues.SelectMany(q => q.Entries).Select(e => e.TaskId).ToArray(), slot.Queues.Select(q => q.ChannelId).ToArray(),
-        slot.Queues.Select(q => new QueueInfo(q.ChannelId, q.Enabled, q.Entries.Select(e => e.TaskId).ToArray())).ToArray());
+        slot.Queues.Select(q => new QueueInfo(q.ChannelId, q.Enabled, q.Entries.Select(e => e.TaskId).ToArray(),
+            q.Entries.Select(e => e.TaskId.Length == 0 ? e.WaitSeconds : 0).ToArray(), q.Entries.Select(e => e.Enabled).ToArray())).ToArray());
     private Reply Project(Guid id, int offset)
     {
         var doc = _calendar.Read();
@@ -252,7 +274,9 @@ internal sealed class HostState
         var tasks = doc.Library.Where(t => !t.Archived).ToList();
         var view = new Snapshot(Position, doc.Revision, doc.CalendarMode, _settings,
             tasks.Skip(offset).Take(Protocol.PageSize).Select(t => new TaskInfo(t.Id, t.Task.Name, t.Task.Enabled,
-                t.Version, Path.GetFileName(t.Task.ScriptPath))).ToArray(),
+                t.Version, Path.GetFileName(t.Task.ScriptPath), t.Task.Subtasks.Select(child =>
+                    new ChildInfo(child.Id, child.Name, child.Enabled, child.Kind, child.DelaySeconds, Path.GetFileName(child.ScriptPath))).ToArray(),
+                t.Task.TimeoutMinutes)).ToArray(),
             slots.Skip(offset).Take(Protocol.PageSize).Select(ProjectSlot).ToArray(),
             _active is Guid active ? _entries[active].Run : null, Runs.FirstOrDefault(), _inbox.Center.UnreadCount,
             _maintenance, _warning ?? (_allowLocal ? null : "未授权运行本机程序。"), FirstUnresolved, _allowLocal,
@@ -296,10 +320,11 @@ internal sealed class HostState
                     Changed("desktop-open", entry.ObjectId);
                     return Describe(id, entry);
                 case "save-task": case "save-slot": case "automatic": case "undo":
+                case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
                 case "delete-task": case "delete-slot": case "import-calendar":
                     key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled,
-                        c.Channel ?? "", c.Scope, c.FromChannel, c.Index, c.Destination);
+                        c.Channel ?? "", c.Scope, c.FromChannel, c.Index, c.Destination, c.Seconds, c.Child);
                     break;
                 case "profile":
                     _config.Edit(c.Operation, c.Target, c.Name, c.Enabled);
@@ -393,6 +418,8 @@ internal sealed class HostState
         try
         {
             if (_window is { } window && !_desktop.IsAlive(window)) RetireDesktop(window);
+            var observed = _activity.Sequence;
+            if (_observed != observed) { _observed = observed; Changed("activity", _owner.ActiveBatch); }
             var today = DayKey;
             if (_today != today) { if (_today != null) Changed("day", today); _today = today; }
             if (_agent != null)

@@ -17,7 +17,7 @@ internal sealed partial class WorkspaceWindow
     private string[] _channels = [], _runningChannels = [];
     private string _scope = "daily";
     private SlotInfo[] _editing = [];
-    private sealed record Item(string Channel, int Index, string Id, bool Enabled);
+    private sealed record Item(string Channel, int Index, string Id, bool Enabled, int Seconds, bool Active);
     private Item[] _items = [];
     private SlotInfo? EditingSlot => _editing.ElementAtOrDefault(_ruleSlots.SelectedIndex);
     private Item? SelectedEntry => _items.ElementAtOrDefault(_entries.SelectedIndex);
@@ -26,7 +26,7 @@ internal sealed partial class WorkspaceWindow
     private static string ChannelName(string id) => id.Length == 0 ? "本机" : id;
     private string TaskName(string id) => View.Tasks.FirstOrDefault(t => t.Id == id)?.Name ?? id;
     private string SlotLabel(SlotInfo slot) => (slot.Time ?? "手动") + " · " + string.Join(" / ",
-        (slot.Queues ?? []).Select(q => ChannelName(q.Channel) + (q.Enabled ? " " : "（禁用）") + string.Join("、", q.Tasks.Select(TaskName))));
+        (slot.Queues ?? []).Select(q => ChannelName(q.Channel) + (q.Enabled ? " " : "（禁用）") + string.Join("、", q.Tasks.Select((id, i) => EntryName(id, q.Waits?[i] ?? 0)))));
 
     private void AddRuleControls()
     {
@@ -43,6 +43,14 @@ internal sealed partial class WorkspaceWindow
     private void AddQueueControls()
     {
         _online.Children.Add(Row(_entries, _queueEnabled));
+        _online.Children.Add(_stepEnabled);
+        _online.Children.Add(Text(13, "关闭后只跳过选中的这一步，其他时段引用的任务仍按原安排运行。"));
+        _stepEnabled.Toggled += async (_, _) =>
+        {
+            if (_rendering) return;
+            await GuardAsync(() => EditEntryAsync("toggle-entry"));
+            RenderQueue();
+        };
         _online.Children.Add(Text(13, "关闭后，该通道不参加所选时段。其他通道的任务不受影响。"));
         _online.Children.Add(Row(ButtonFor("上移", () => EditEntryAsync("move-entry", -1)),
             ButtonFor("下移", () => EditEntryAsync("move-entry", 1)),
@@ -94,8 +102,9 @@ internal sealed partial class WorkspaceWindow
     private void RenderEntries()
     {
         var old = SelectedEntry;
-        _items = (EditingSlot?.Queues ?? []).SelectMany(q => q.Tasks.Select((id, i) => new Item(q.Channel, i, id, q.Enabled))).ToArray();
-        _entries.ItemsSource = _items.Select(e => $"{ChannelName(e.Channel)} · {e.Index + 1}. {TaskName(e.Id)}").ToArray();
+        _items = (EditingSlot?.Queues ?? []).SelectMany(q => q.Tasks.Select((id, i) => new Item(q.Channel, i, id, q.Enabled,
+            q.Waits?[i] ?? 0, q.EnabledEntries?[i] ?? true))).ToArray();
+        _entries.ItemsSource = _items.Select(e => $"{ChannelName(e.Channel)} · {e.Index + 1}. {EntryName(e.Id, e.Seconds)}{(e.Active ? "" : "（已停用）")}").ToArray();
         _entries.SelectedIndex = old == null && _items.Length > 0 ? 0 :
             Array.FindIndex(_items, e => e.Channel == old?.Channel && e.Id == old.Id && e.Index == old.Index);
         RenderQueue();
@@ -104,6 +113,8 @@ internal sealed partial class WorkspaceWindow
     {
         var prior = _rendering;
         _rendering = true;
+        _stepEnabled.IsEnabled = SelectedEntry != null;
+        _stepEnabled.IsOn = SelectedEntry?.Active == true;
         _queueEnabled.IsEnabled = SelectedEntry != null;
         _queueEnabled.IsOn = SelectedEntry?.Enabled == true;
         _rendering = prior;
@@ -123,11 +134,11 @@ internal sealed partial class WorkspaceWindow
         var slot = EditingSlot ?? throw new InvalidOperationException("请先选择要编辑的时段。");
         var source = method == "append-entry" ? null : SelectedEntry ?? throw new InvalidOperationException("请先选择队列中的任务。");
         var task = source?.Id ?? SelectedTask?.Id ?? throw new InvalidOperationException("请先从任务库选择任务。");
-        var channel = delta.HasValue || method is "remove-entry" or "toggle-queue" ? source!.Channel : TargetChannel;
+        var channel = delta.HasValue || method is "remove-entry" or "toggle-queue" or "toggle-entry" ? source!.Channel : TargetChannel;
         int? position = source?.Index + delta;
         if (position < 0 || position >= _items.Count(i => i.Channel == channel)) throw new InvalidOperationException("已在队列边界。");
         await SendAsync(new(method, Guid.NewGuid(), View.Revision, slot.Id, task,
-            Enabled: method == "toggle-queue" ? _queueEnabled.IsOn : null, Channel: channel, Scope: _scope,
+            Enabled: method == "toggle-queue" ? _queueEnabled.IsOn : method == "toggle-entry" ? _stepEnabled.IsOn : null, Channel: channel, Scope: _scope,
             FromChannel: source?.Channel, Index: source?.Index, Destination: position));
         if (method is "move-entry" or "append-entry")
             _entries.SelectedIndex = Array.FindLastIndex(_items, e => e.Channel == channel && e.Id == task && (position == null || e.Index == position));

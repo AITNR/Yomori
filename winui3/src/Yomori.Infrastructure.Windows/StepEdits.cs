@@ -1,0 +1,47 @@
+using Yomori.Models;
+using Yomori.Services;
+
+namespace Yomori.Backend.Windows;
+
+public sealed partial class LocalCalendar
+{
+    private void EditStep(long revision, string method, string? task, string? child, string? name, string? executable,
+        int? seconds, bool? enabled, int? destination)
+    {
+        var library = new TaskLibrarySession(_store);
+        if (library.Document.Revision != revision) throw new InvalidOperationException("任务库已改变。");
+        library.Select(task ?? "");
+        var parent = library.Draft!;
+        if (!parent.IsScriptTask || parent.IsLegacyMasTask) throw new InvalidOperationException("请先选择可编辑的脚本。");
+        var items = parent.Subtasks;
+        if (method == "timeout")
+        {
+            if (seconds is not (>= 0 and <= 604800) || seconds % 60 != 0)
+                throw new InvalidOperationException("超时须为 0 至 10080 整分钟。");
+            parent.TimeoutMinutes = seconds.Value / 60;
+        }
+        else
+        {
+            var step = child == null && method == "save-child" ? new SubtaskConfig { Kind = SubtaskConfig.ScriptKind } :
+                items.SingleOrDefault(s => s.Id == child) ?? throw new InvalidOperationException("子任务已改变。");
+            if (method == "delete-child") items.Remove(step);
+            else if (method == "move-child")
+            {
+                if (destination is not int to || to < 0 || to >= items.Count) throw new InvalidOperationException("已到子任务列表边界。");
+                items.Remove(step);
+                items.Insert(to, step);
+            }
+            else
+            {
+                if (step.Kind != SubtaskConfig.ScriptKind || step.Args.Length != 0 || seconds is not (>= 0 and <= 3600) ||
+                    string.IsNullOrWhiteSpace(name) || name.Any(char.IsControl)) throw new InvalidOperationException("请核对子任务、名称和延时。");
+                step.Name = name.Trim();
+                step.DelaySeconds = seconds.Value;
+                step.ScriptPath = _workspace.ProgramPath(executable);
+                step.Enabled = enabled ?? step.Enabled;
+                if (child == null) items.Add(step);
+            }
+        }
+        library.Save();
+    }
+}

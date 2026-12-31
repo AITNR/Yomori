@@ -37,7 +37,7 @@ public sealed partial class LocalCalendar
         slots.SingleOrDefault(s => s.Id == target) ?? throw new InvalidOperationException("此规则中找不到选中的时段。");
 
     private void ChangeRule(CalendarDocument before, string? scope, string method, string? target,
-        string? task, string channel, string? fromChannel, int? index, int? destination, bool? enabled)
+        string? task, string channel, string? fromChannel, int? index, int? destination, bool? enabled, int? seconds)
     {
         var doc = before.Copy();
         if (method == "reset-rule") Rule(doc, scope, reset: true);
@@ -60,7 +60,12 @@ public sealed partial class LocalCalendar
             else
             {
                 CalendarEntry entry;
-                if (method == "append-entry")
+                if (method == "append-wait")
+                {
+                    if (seconds is not (>= 1 and <= 3600)) throw new InvalidOperationException("等待时长须为 1 至 3600 秒。");
+                    entry = new CalendarEntry { WaitSeconds = seconds.Value };
+                }
+                else if (method == "append-entry")
                 {
                     if (!doc.Library.Any(t => t.Id == task && !t.Archived)) throw new InvalidOperationException("任务已移除。");
                     entry = new CalendarEntry { TaskId = task!, WaitSeconds = 0 };
@@ -71,6 +76,14 @@ public sealed partial class LocalCalendar
                     if (source == null || index is not int position || position < 0 || position >= source.Entries.Count ||
                         source.Entries[position].TaskId != task) throw new InvalidOperationException("原通道、任务或顺序已改变。");
                     entry = source.Entries[position];
+                    if (method == "toggle-entry")
+                    {
+                        if (enabled == null || !CalendarEntryRules.CanSetEnabled(source.Entries, position, enabled.Value))
+                            throw new InvalidOperationException("请核对连接前等待的位置。");
+                        entry.Enabled = enabled.Value;
+                        Persist(doc, before.Revision);
+                        return;
+                    }
                     source.Entries.RemoveAt(position);
                     if (source.Entries.Count == 0 && (method == "remove-entry" || fromChannel != channel)) slot.Queues.Remove(source);
                 }
@@ -83,6 +96,8 @@ public sealed partial class LocalCalendar
                     if (insert < 0 || insert > queue.Entries.Count) throw new InvalidOperationException("目标位置不在队列内。");
                     queue.Entries.Insert(insert, entry);
                 }
+                if (slot.Queues.Any(q => CalendarEntryRules.InvalidBeforeConnectWaitCount(q.Entries) != 0))
+                    throw new InvalidOperationException("连接前等待只能出现在队列首项。");
                 if (slot.Queues.Count == 0) throw new InvalidOperationException("这是最后一个任务，请删除整个时段。");
             }
         }

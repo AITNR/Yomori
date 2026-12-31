@@ -24,7 +24,7 @@ public sealed partial class LocalCalendar
     }
     public Guid? LastEdit(long revision) => UndoAt(revision).Steps.LastOrDefault()?.Operation;
     public string? Edit(Guid operation, long revision, string method, string? target, string? name,
-        string? executable, string? time, bool? enabled, string channel, string? scope, string? fromChannel, int? index, int? destination)
+        string? executable, string? time, bool? enabled, string channel, string? scope, string? fromChannel, int? index, int? destination, int? seconds, string? child)
     {
         var before = Read();
         if (before.Revision != revision) throw new InvalidOperationException("编排已改变，请刷新。");
@@ -35,14 +35,17 @@ public sealed partial class LocalCalendar
         {
             case "save-task": result = SaveTask(revision, target, name, executable); break;
             case "save-slot": result = SaveSlot(revision, target, name, time, enabled, channel, scope); break;
+            case "save-child": case "delete-child": case "move-child": case "timeout":
+                EditStep(revision, method, target, child, name, executable, seconds, enabled, destination);
+                break;
             case "delete-task":
                 var library = new TaskLibrarySession(_store);
                 if (library.Document.Revision != revision) throw new InvalidOperationException("任务库已改变。");
                 library.Delete(target ?? "");
                 break;
             case "delete-slot": case "rest-day": case "reset-rule": case "append-entry":
-            case "remove-entry": case "move-entry": case "toggle-queue":
-                ChangeRule(before, scope, method, target, name, channel, fromChannel, index, destination, enabled);
+            case "remove-entry": case "move-entry": case "toggle-queue": case "append-wait": case "toggle-entry":
+                ChangeRule(before, scope, method, target, name, channel, fromChannel, index, destination, enabled, seconds);
                 break;
             case "import-calendar": Import(before, target); break;
             case "automatic": SetAutomatic(revision, enabled ?? throw new InvalidOperationException("缺少开关值。")); break;
@@ -97,7 +100,7 @@ public sealed partial class LocalCalendar
         if (ids.Count != doc.Library.Count || ids.Count == 0 || doc.Bindings.Count != 0 ||
             doc.Library.Any(t => t.Id.Length > 160 || t.Task.Name.Length > 120) ||
             AllSlots(doc).Any(s => s.Id.Length > 160 || s.Queues.Count != 1 || s.Queues[0].ChannelId != "" ||
-                s.Queues[0].Finish != "keep" || s.Queues[0].Entries.Any(e => !ids.Contains(e.TaskId))) ||
+                s.Queues[0].Finish != "keep" || s.Queues[0].Entries.Any(e => e.TaskId.Length != 0 && !ids.Contains(e.TaskId))) ||
             doc.Week.Values.Concat(doc.Days.Values).Append(doc.Daily).Any(group =>
                 group.Select(s => s.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != group.Count))
             throw new InvalidOperationException("仅接受任务引用完整、没有远程通道或绑定的本机 V2 副本。");
@@ -108,6 +111,13 @@ public sealed partial class LocalCalendar
             if (path != Path.GetFileName(path) && !string.Equals(path, installed, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("导入前请在副本内明确指定工作区程序文件名，不自动替换原路径。");
             definition.Task.ScriptPath = installed;
+            foreach (var child in definition.Task.Subtasks.Where(c => c.Kind == SubtaskConfig.ScriptKind))
+            {
+                var file = _workspace.ProgramPath(Path.GetFileName(child.ScriptPath));
+                if (child.ScriptPath != Path.GetFileName(child.ScriptPath) && !string.Equals(file, child.ScriptPath, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("请在副本中核对工作区子任务程序路径。");
+                child.ScriptPath = file;
+            }
         }
         return (digest, doc);
     }

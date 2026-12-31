@@ -117,10 +117,17 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
         var steps = new List<Launch>();
         foreach (var entry in queue.Entries.Where(x => x.Enabled))
         {
+            if (entry.TaskId.Length == 0)
+            {
+                if (CalendarEntryRules.IsBeforeConnectWait(entry))
+                    throw new InvalidOperationException("此队列含连接前等待，请先改为连接后等待。");
+                steps.Add(new(null, 0, entry.WaitSeconds, $"等待 {entry.WaitSeconds} 秒", []));
+                continue;
+            }
             var item = doc.Library.SingleOrDefault(t => t.Id == entry.TaskId && !t.Archived);
             if (item == null) throw new InvalidOperationException("缺少任务定义。");
             var task = item.Task;
-            if (!task.Enabled || !task.IsScriptTask || task.IsLegacyMasTask || task.HasEnabledSubtasks ||
+            if (!task.Enabled || !task.IsScriptTask || task.IsLegacyMasTask ||
                 task.WaitMode != WaitModes.DirectProcess || task.UseArgs || task.EnableWatchdog || task.ExternalLogEnabled ||
                 task.PreviewStallEnabled || task.CloseGameOnScriptExit || task.TimeoutMinutes is < 0 or > 10080 ||
                 doc.Bindings.Any(b => b.TaskId == item.Id))
@@ -128,7 +135,19 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             var path = _workspace.ApprovedPath(Path.GetFileName(task.ScriptPath));
             if (!string.Equals(task.ScriptPath, path, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("脚本不在当前工作区。");
-            steps.Add(new(path, task.TimeoutMinutes, entry.WaitSeconds, task.Name));
+            var children = new List<Child>();
+            foreach (var child in task.Subtasks.Where(c => c.Enabled))
+            {
+                if (child.Kind != SubtaskConfig.ScriptKind || !string.IsNullOrEmpty(child.Args) ||
+                    children.Any(c => c.Id == child.Id) || child.Name.Length > 120 || child.Id.Length > 64)
+                    throw new InvalidOperationException("子任务仅支持有唯一标识的无参数脚本。");
+                var file = _workspace.ApprovedPath(Path.GetFileName(child.ScriptPath));
+                if (!string.Equals(file, child.ScriptPath, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("子任务程序不在当前工作区。");
+                children.Add(new(child.Id, child.Name, file, child.DelaySeconds));
+            }
+            // WaitSeconds on an ordinary entry is a V2 default, not a delay before the script.
+            steps.Add(new(path, task.TimeoutMinutes, 0, task.Name, children));
         }
         if (steps.Count == 0) throw new InvalidOperationException("没有启用的任务。");
         return new(batch, slot, "", steps, channel, generation, generation == null ? null : Guid.NewGuid().ToString("N"));

@@ -1,0 +1,90 @@
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Yomori.Contracts;
+
+namespace Yomori;
+
+internal sealed partial class WorkspaceWindow
+{
+    private readonly ToggleSwitch _stepEnabled = new() { Header = "在所选时段执行这一步" };
+    private readonly TextBlock _steps = Text(14);
+    private readonly TextBlock _totals = Text(14);
+    private readonly ComboBox _children = new() { Header = "脚本子任务", Width = 330 };
+    private ChildInfo[] _childRows = [];
+    private string EntryName(string id, int seconds) => id.Length == 0 ? $"等待 {seconds} 秒" : TaskName(id);
+    private ChildInfo SelectedChild => _childRows.ElementAtOrDefault(_children.SelectedIndex)
+        ?? throw new InvalidOperationException("请选择子任务。");
+    private void AddStepControls()
+    {
+        var panel = new StackPanel { Spacing = 10 };
+        _online.Children.Add(new Expander { Header = "等待、超时和脚本子任务", Content = panel,
+            HorizontalAlignment = HorizontalAlignment.Stretch });
+        panel.Children.Add(Row(ButtonFor("向目标通道追加等待", () => DurationAsync(true)),
+            ButtonFor("设置所选任务超时", () => DurationAsync(false))));
+        panel.Children.Add(Text(13, "脚本子任务从父任务启动时计时。同一秒到期时按列表顺序执行，父任务结束后取消尚未完成的子任务。"));
+        panel.Children.Add(Row(_children, ButtonFor("添加", () => ChildDialogAsync(false)), ButtonFor("编辑", () => ChildDialogAsync(true))));
+        panel.Children.Add(Row(ButtonFor("子任务上移", () => ChangeChildAsync(-1)), ButtonFor("子任务下移", () => ChangeChildAsync(1)),
+            ButtonFor("移除子任务", () => ChangeChildAsync(null))));
+        _tasks.SelectionChanged += (_, _) => { if (!_rendering) RenderChildren(); };
+    }
+    private void RenderChildren()
+    {
+        var old = _childRows.ElementAtOrDefault(_children.SelectedIndex)?.Id;
+        _childRows = SelectedTask?.Children ?? [];
+        _children.ItemsSource = _childRows.Select(c => $"{c.DelaySeconds} 秒 · {c.Name}{(c.Enabled ? "" : "（停用）")}").ToArray();
+        _children.SelectedIndex = Array.FindIndex(_childRows, c => c.Id == old);
+    }
+    private async Task DurationAsync(bool wait)
+    {
+        RequireClean();
+        var id = (wait ? EditingSlot?.Id : SelectedTask?.Id) ?? throw new InvalidOperationException("请选择时段或任务。");
+        var channel = wait ? TargetChannel : null;
+        var value = new TextBox { Header = wait ? "等待秒数（1 至 3600）" : "超时分钟数（0 为不限时，最多 10080）",
+            Text = wait ? "30" : SelectedTask!.TimeoutMinutes.ToString() };
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = wait ? "追加等待" : "设置任务超时",
+            Content = value, PrimaryButtonText = "保存", CloseButtonText = "取消" };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        if (!int.TryParse(value.Text, out int number) || number < (wait ? 1 : 0) || number > (wait ? 3600 : 10080))
+            throw new InvalidOperationException("请填写范围内的整数。");
+        await SendAsync(new(wait ? "append-wait" : "timeout", Guid.NewGuid(), View.Revision, id,
+            Channel: channel, Scope: wait ? _scope : null, Seconds: wait ? number : 60 * number));
+    }
+    private async Task ChildDialogAsync(bool edit)
+    {
+        RequireClean();
+        var parent = SelectedTask ?? throw new InvalidOperationException("请先选择任务。");
+        var child = edit ? SelectedChild : null;
+        var name = new TextBox { Header = "子任务名称", MaxLength = 120, Text = child?.Name ?? "" };
+        var delay = new TextBox { Header = "父任务开始后的秒数（0 至 3600）", Text = (child?.DelaySeconds ?? 0).ToString() };
+        var file = new ComboBox { Header = "工作区程序", ItemsSource = _scripts.ItemsSource, SelectedItem = child?.Executable };
+        var enabled = new ToggleSwitch { Header = "启用子任务", IsOn = child?.Enabled ?? true };
+        var form = new StackPanel { Spacing = 8 };
+        form.Children.Add(name); form.Children.Add(file); form.Children.Add(delay); form.Children.Add(enabled);
+        form.Children.Add(Text(13, "关闭后保留此项，运行父任务时跳过。"));
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = $"{parent.Name} · 子任务", Content = form,
+            PrimaryButtonText = "保存", CloseButtonText = "取消" };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        if (!int.TryParse(delay.Text, out int seconds) || seconds is < 0 or > 3600 || file.SelectedItem is not string program)
+            throw new InvalidOperationException("请核对延时并选择程序。");
+        await SendAsync(new("save-child", Guid.NewGuid(), View.Revision, parent.Id, name.Text, program,
+            Enabled: enabled.IsOn, Seconds: seconds, Child: child?.Id));
+    }
+    private Task ChangeChildAsync(int? move)
+    {
+        RequireClean();
+        var child = SelectedChild;
+        var destination = _children.SelectedIndex + move;
+        if (destination < 0 || destination >= _childRows.Length) throw new InvalidOperationException("已在列表边界。");
+        return SendAsync(new(move == null ? "delete-child" : "move-child", Guid.NewGuid(), View.Revision,
+            SelectedTask!.Id, Child: child.Id, Destination: destination));
+    }
+    private void RenderActivity(ChannelTotals[] totals, ActivityInfo[] rows)
+    {
+        _totals.Text = string.Join(Environment.NewLine, totals.Select(t =>
+            $"{ChannelName(t.Channel)} · 完成 {t.Completed} · 异常 {t.Failed} · 停止 {t.Stopped} · 待核实 {t.Uncertain} · 累计 {t.DurationMs / 1000.0:F1} 秒"));
+        _steps.Text = rows.Length == 0 ? "暂无步骤记录" : "最近批次的步骤" + Environment.NewLine +
+            string.Join(Environment.NewLine, rows.Take(12).Select(r =>
+                $"{r.At.ToLocalTime():HH:mm:ss}  {ChannelName(r.Channel)} · {r.Index}  {(r.Child != null ? "子任务 · " : "")}{r.Name}  {Label(r.State)}" +
+                (r.DurationMs is long duration ? $" · {duration / 1000.0:F1} 秒" : "") + (r.ExitCode is int code ? $" · 退出码 {code}" : "")));
+    }
+}

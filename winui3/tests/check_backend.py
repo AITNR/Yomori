@@ -200,6 +200,57 @@ try:
     close()
     calendar = "daily_orchestration.v2.json"
     assert len(json.loads((root / calendar).read_text(encoding="utf-8-sig"))["Runs"]) == 3
+    # A real parent, two small child executables, a disabled entry and a timed wait.
+    for program in ("FirstStep", "SecondStep"):
+        shutil.copyfile(scripts / "HostWorker.exe", scripts / (program + ".exe"))
+    finish.unlink()
+    command = [str(server), "--workspace", workspace]
+    boot()
+    def local_edit(method, **fields):
+        return write(method, call("snapshot")["Snapshot"]["Revision"], **fields)
+
+    def children():
+        return call("snapshot")["Snapshot"]["Tasks"][0]["Children"]
+
+    local_edit("automatic", Enabled=False)
+    parent = local_edit("save-task", Name="parent", Executable="HostWorker.exe")["ObjectId"]
+    local_edit("timeout", Target=parent, Seconds=59, error="rejected")
+    local_edit("timeout", Target=parent, Seconds=60)
+    assert call("snapshot")["Snapshot"]["Tasks"][0]["TimeoutMinutes"] == 1
+    for program in ("FirstStep", "SecondStep"):
+        local_edit("save-child", Target=parent, Name=program, Executable=program + ".exe", Seconds=1)
+    first, last = children()
+    local_edit("move-child", Target=parent, Child=last["Id"], Destination=0)
+    deleted = uuid.uuid4().hex
+    local_edit("delete-child", Target=parent, Child=last["Id"], op=deleted)
+    assert children() == [first]
+    local_edit("undo", Target=deleted)
+    assert children() == [last, first]
+    queue = local_edit("save-slot", Name=parent)["ObjectId"]
+    local_edit("append-wait", Target=queue, Seconds=3601, error="rejected")
+    local_edit("append-wait", Target=queue, Seconds=1, Destination=0)
+    local_edit("append-wait", Target=queue, Seconds=120, Destination=1)
+    local_edit("toggle-entry", Target=queue, Name="", FromChannel="", Index=1, Enabled=False)
+    profile = call("snapshot")["Snapshot"]["Profile"]
+    local_edit("profile", Version=profile["Version"], Target="channel-notices", Enabled=True)
+    notices_before = len(call("notices")["Notices"])
+    batch = local_edit("start", Target=queue)["ObjectId"]
+    def activity():
+        return call("activity", Target=batch)["Activity"]
+    rows = until(activity, lambda rows: sum(bool(r["Child"]) and r["State"] == "completed" for r in rows) == 2, 20)
+    assert (scripts / "children.txt").read_text().splitlines() == ["SecondStep", "FirstStep"]
+    assert count() == 4 and rows[-2]["Index"] == 1 and rows[-2]["DurationMs"] >= 900
+    finish.touch()
+    until(lambda: call("history")["History"][0], lambda r: r["State"] == "completed")
+    assert len(call("notices")["Notices"]) == notices_before + 2
+    totals = call("totals")["Totals"][0]
+    assert totals["Completed"] >= 2 and totals["Stopped"] == 1 and totals["DurationMs"] >= 1800, totals
+    trace = activity()
+    close()
+    boot(False)
+    assert activity() == trace and call("totals")["Totals"][0] == totals
+    close()
+    print("PASS timed wait, disabled step, child identity/order/undo, per-channel notification, activity and totals after restart", flush=True)
     # Real migration and cross-file recovery in a fresh disposable workspace.
     import hashlib
     workspace = uuid.uuid4().hex

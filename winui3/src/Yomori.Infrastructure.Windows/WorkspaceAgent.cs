@@ -71,7 +71,7 @@ public sealed class WorkspaceAgent : IDisposable
             throw new InvalidOperationException("目标代理离线、忙碌或会话和能力不匹配，请核对独立通道。");
         return generation;
     }
-    public async Task<Completion> ExecuteAsync(Work work, CancellationToken stop)
+    public async Task<Completion> ExecuteAsync(Work work, CancellationToken stop, ExecutionLog log)
     {
         var id = work.Command!;
         var generation = work.Generation!;
@@ -82,9 +82,24 @@ public sealed class WorkspaceAgent : IDisposable
             if (Check(work.Channel) != generation) return new("failed", null, "目标会话已改变，未派发。");
             foreach (var step in work.Steps)
             {
+                if (step.File == null)
+                {
+                    var wait = TaskConfig.CreateWait(Channel, command.Tasks.Count + 1);
+                    wait.WaitSeconds = step.WaitSeconds;
+                    command.Tasks.Add(wait);
+                    continue;
+                }
                 var file = _workspace.ApprovedPath(Path.GetFileName(step.File));
                 if (file != step.File) return new("failed", null, "程序身份已改变，未派发。");
-                command.Tasks.Add(new TaskConfig { ScriptPath = file, Name = step.Name, ChannelId = Channel,
+                var children = new List<SubtaskConfig>();
+                foreach (var child in step.Children)
+                {
+                    var sub = _workspace.ApprovedPath(Path.GetFileName(child.File));
+                    if (sub != child.File) return new("failed", null, "子任务身份已改变，未派发。");
+                    children.Add(new SubtaskConfig { Id = child.Id, Kind = SubtaskConfig.ScriptKind, Name = child.Name,
+                        ScriptPath = sub, DelaySeconds = child.DelaySeconds });
+                }
+                command.Tasks.Add(new TaskConfig { ScriptPath = file, Name = step.Name, ChannelId = Channel, Subtasks = children,
                     WaitSeconds = step.WaitSeconds, CloseGameOnScriptExit = false, TimeoutMinutes = step.TimeoutMinutes,
                     Order = command.Tasks.Count + 1 });
             }
@@ -94,6 +109,7 @@ public sealed class WorkspaceAgent : IDisposable
         if (!_server.SendCommand(command, out _, generation)) return Unknown("代理写入未确认。");
         var sent = Stopwatch.GetTimestamp();
         long? stopped = null;
+        var recorded = new HashSet<(int Index, string Kind)>();
         while (true)
         {
             if (!_server.IsCurrentGeneration(generation)) return Unknown("派发后代理连接已改变。");
@@ -104,6 +120,13 @@ public sealed class WorkspaceAgent : IDisposable
                 string.Equals(status.AgentUser, _target.Account, StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(status.Machine, Environment.MachineName, StringComparison.OrdinalIgnoreCase))
             {
+                foreach (var e in status.Events ?? [])
+                {
+                    if (e == null || e.Index < 1 || e.Index > work.Steps.Count || e.Kind is not ("task_started" or "task_done") ||
+                        !recorded.Add((e.Index, e.Kind))) continue;
+                    if (e.Kind == "task_started") log.Record(work, e.Index, "started");
+                    else log.Record(work, e.Index, e.IsAbnormal ? "failed" : "completed", Math.Max(0, e.ElapsedSeconds) * 1000L, e.ExitCode);
+                }
                 if ((status.Phase, status.TerminalOutcome) == ("done", "completed")) return new("completed", null, null);
                 if ((status.Phase, status.TerminalOutcome) == ("stopped", "cancelled")) return new("stopped", null, null);
                 if ((status.Phase, status.TerminalOutcome) == ("error", "failed")) return new("failed", null, "代理报告执行失败。");
