@@ -22,20 +22,23 @@ public sealed class GraphicsSession : IDisposable
     private readonly Channel<GraphicsControl> _send = Channel.CreateBounded<GraphicsControl>(16);
     private readonly Task _pump;
     private volatile GraphicsStatus _status = new("starting");
+    // The child owns a single presentation. Its lease outlives either UI subscription.
     private Guid _lease;
+    private readonly record struct Viewer(bool Observer, long Renewed);
+    private readonly Dictionary<Guid, Viewer> _windows = new();
     private sealed record Pending(Guid Id, TaskCompletionSource<string> Completion);
     private Pending? _pending;
-    public bool Owns(Guid lease) => !_closing && lease != Guid.Empty && lease == _lease && Environment.TickCount64 - _renewed < 6000;
+    public bool Owns(Guid lease) => !_closing && _windows.TryGetValue(lease, out var viewer) &&
+        !viewer.Observer && Environment.TickCount64 - viewer.Renewed < 6000;
     public Task<string> DispatchGesture(Guid operation, Guid lease, int peer, ManualGesture gesture)
     {
         if (!Owns(lease)) throw new InvalidOperationException("查看租约已失效。");
         var pending = new Pending(operation, new(TaskCreationOptions.RunContinuationsAsynchronously));
         if (Interlocked.CompareExchange(ref _pending, pending, null) != null) throw new InvalidOperationException("上次输入尚未确认。");
-        try { Post(new("gesture", lease, gesture.Issued, operation, peer, gesture)); }
+        try { Post(new("gesture", _lease, gesture.Issued, operation, peer, gesture)); }
         catch { Interlocked.CompareExchange(ref _pending, null, pending); throw; }
         return pending.Completion.Task;
     }
-    private long _renewed;
     private bool _requested, _closing;
     private readonly int _pid;
     public GraphicsTarget Target { get; }
@@ -49,7 +52,7 @@ public sealed class GraphicsSession : IDisposable
             if (Target.Mode == "embedded" && status.DisplayLease != _lease && status.State is "presenting" or "display-error")
                 status = new(_lease == Guid.Empty ? "connected" : "waiting-frame");
             return new(Instance, Target.Channel, Target.Mode, _closing ? "closing" : status.State, _pid,
-                status.Capture, _lease != Guid.Empty, status.LoggedIn, status.Error);
+                status.Capture, _windows.Count != 0, status.LoggedIn, status.Error, _windows.Count);
         }
     }
     public GraphicsSession(Guid instance, GraphicsTarget target)
@@ -143,24 +146,43 @@ public sealed class GraphicsSession : IDisposable
         Post(new("connect"));
         _requested = true;
     }
-    public void Mount(Guid lease, bool renew)
+    public void Mount(Guid lease, bool renew, bool observer = false)
     {
         Expire();
-        if (lease == Guid.Empty || _closing || _status.State is "failed" or "disconnected" or "starting" ||
-            (renew ? _lease != lease : _lease != Guid.Empty)) throw new InvalidOperationException("画面已被占用或租约失效。");
-        Post(new(renew ? "renew" : "mount", lease, Environment.TickCount64));
-        _lease = lease;
-        _renewed = Environment.TickCount64;
+        if (lease == Guid.Empty || _closing || _status.State is "failed" or "disconnected" or "starting")
+            throw new InvalidOperationException("图形宿主或租约不可用。");
+        if (renew)
+        {
+            if (!_windows.TryGetValue(lease, out var viewer)) throw new InvalidOperationException("查看租约已失效。");
+            observer = viewer.Observer;
+        }
+        else if ((observer && Target.Mode is not ("mstscax_capture" or "embedded")) ||
+            _windows.ContainsKey(lease) || _windows.Values.Any(v => v.Observer == observer))
+            throw new InvalidOperationException("此模式不支持额外观察窗口或同类窗口已打开。");
+        var now = Environment.TickCount64;
+        var first = _windows.Count == 0;
+        var display = first ? Guid.NewGuid() : _lease;
+        Post(new(first ? "mount" : "renew", display, now));
+        _lease = display;
+        _windows[lease] = new(observer, now);
     }
     public void Unmount(Guid lease)
     {
-        if (lease == Guid.Empty || _lease != lease) throw new InvalidOperationException("此显示租约已失效。");
-        Post(new("unmount", lease));
-        _lease = Guid.Empty;
+        if (!_windows.ContainsKey(lease)) throw new InvalidOperationException("此显示租约已失效。");
+        if (_windows.Count == 1)
+        {
+            Post(new("unmount", _lease));
+            _lease = Guid.Empty;
+        }
+        _windows.Remove(lease);
     }
     public void Expire()
     {
-        if (_lease == Guid.Empty || Environment.TickCount64 - _renewed < 6000) return;
+        if (_windows.Count == 0) return;
+        var now = Environment.TickCount64;
+        foreach (var (key, viewer) in _windows)
+            if (now - viewer.Renewed >= 6000) _windows.Remove(key);
+        if (_windows.Count > 0) return;
         _send.Writer.TryWrite(new("unmount", _lease));
         _lease = Guid.Empty;
     }
@@ -171,6 +193,7 @@ public sealed class GraphicsSession : IDisposable
     public void Close()
     {
         _closing = true;
+        _windows.Clear();
         _lease = Guid.Empty;
         _closed.Cancel();
     }

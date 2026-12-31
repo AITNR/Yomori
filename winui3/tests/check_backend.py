@@ -616,6 +616,29 @@ try:
             call("surface-unmount", **lease, error="stale")
             renewed = until(surfaces, lambda values: values and not values[0]["Mounted"], 12)[0]
             assert renewed["Pid"] == view["Pid"] and renewed["State"] == "ready"
+            if mode in ("mstscax_capture", "embedded"):
+                owner, observer, replacement = [dict(lease, Lease=str(uuid.uuid4())) for _ in range(3)]
+                requests = [dict(observer, Method="surface-mount", Name="observer"),
+                            dict(owner, Method="surface-mount"), dict(Method="snapshot"),
+                            dict(replacement, Method="surface-mount", Name="observer"),
+                            dict(owner, Method="surface-unmount"), dict(observer, Method="surface-renew"),
+                            dict(replacement, Method="surface-mount"), dict(owner, Method="surface-unmount"),
+                            dict(observer, Method="surface-unmount"), dict(replacement, Method="surface-renew"),
+                            dict(replacement, Method="surface-unmount")]
+                responses = subprocess.run([str(client), workspace, "view-requests"],
+                    input="".join(json.dumps(r) + "\n" for r in requests), encoding="utf8", check=True,
+                    stdout=subprocess.PIPE, timeout=20)
+                replies = [json.loads(line) for line in responses.stdout.splitlines()]
+                assert len(replies) == len(requests) and replies[2]["Snapshot"]["Profile"]["Policy"]["Viewers"] == 2
+                for idx in (3, 7):
+                    assert replies[idx]["Error"]["Code"] == "stale"
+                for idx, count in ((0, 1), (1, 2), (4, 1), (5, 1), (6, 2), (8, 1), (9, 1), (10, 0)):
+                    projected_view = replies[idx]["Surface"]
+                    assert projected_view["Pid"] == view["Pid"] and projected_view["Viewers"] == count
+                    assert projected_view["Mounted"] == (count > 0)
+                print("PASS dual view", mode, "one worker, either window can leave first, stale detach rejected", flush=True)
+            else:
+                call("surface-mount", **lease, Name="observer", error="stale")
             call("surface-mount", **dict(lease, Lease=str(uuid.uuid4())))
             call("surface-close", Channel="archived", Instance=str(instance), Enabled=True)
             until(surfaces, lambda values: not values)

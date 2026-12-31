@@ -383,7 +383,7 @@ internal sealed partial class HostState : IDisposable
             new(_config.Version, _config.Theme, _config.Local, _config.ChannelNotices, _config.Migrated,
                 _config.Channels().Select(c => new ProfileChannel(c.Id, c.Name, c.Enabled, c.Credential, c.Host, c.Account, c.Width, c.Height)).ToArray(), _config.TaskNotices, _config.AnalyzeLogs, _config.ModelInstalled, _config.UpdateChannel, _config.ScriptMirror,
                 new(_config.Startup.Status(), _config.WizardPending, _config.UploadChoice, false, McpMode, Environment.ProcessId,
-                    _started, _entries.Values.Count(Unresolved), _surfaces.Values.Count(s => s.View.Mounted), _agent != null, DesktopAllowed), _config.AnalyzeHistory),
+                    _started, _entries.Values.Count(Unresolved), _surfaces.Values.Sum(s => s.View.Viewers), _agent != null, DesktopAllowed), _config.AnalyzeHistory),
             _surfaces.Values.Select(s => s.View).ToArray(), _allowGraphics, _packages.View, AllowInput);
         return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);
     }

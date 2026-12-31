@@ -15,6 +15,21 @@ from host_split_inventory import inventory
 
 
 class HostSplitChecks(unittest.TestCase):
+    def test_observer_cannot_control_or_displace_the_primary_viewer(self):
+        src = WINUI / "src"
+        session = (src / "Yomori.Infrastructure.Windows/GraphicsSession.cs").read_text("utf8")
+        self.assertIn("!viewer.Observer && Environment.TickCount64 - viewer.Renewed < 6000", session)
+        self.assertIn('observer && Target.Mode is not ("mstscax_capture" or "embedded")', session)
+        self.assertIn("_windows.Values.Any(v => v.Observer == observer)", session)
+        self.assertIn("observer = viewer.Observer;", session)
+        self.assertIn("if (_windows.Count == 1)", session)
+        self.assertIn("if (_windows.Count > 0) return;", session)
+        host = (src / "Yomori.Host/HostState.Graphics.cs").read_text("utf8")
+        self.assertLess(host.index("session.View.Mounted && _viewers.GetValueOrDefault(c.Instance) != peer"),
+                        host.index("session.Mount(c.Lease, false"))
+        tile = (src / "Yomori.App/Views/WorkspaceTile.cs").read_text("utf8")
+        self.assertIn("CanInput => !_observer", tile)
+
     def test_workspace_task_page_reuses_only_the_view_and_checks_current_identity(self):
         views = WINUI / "src/Yomori.App/Views"
         page = (views / "TaskWorkspacePage.Workspace.cs").read_text("utf8")

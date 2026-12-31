@@ -2,9 +2,9 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 18, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 19, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
-    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy"];
+    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view"];
 }
 
 public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required);
@@ -31,7 +31,7 @@ public sealed record GpuView(Guid Binding, string Texture, string Sid, uint Widt
     string Phase, ulong Sequence = 0, string? Error = null);
 public sealed record ManualGesture(long Window, long Issued, string Kind, double X, double Y, int Key = 0);
 public sealed record SurfaceView(Guid Instance, string Channel, string Mode, string State, int Pid,
-    long? Capture, bool Mounted, bool LoggedIn, string? Error);
+    long? Capture, bool Mounted, bool LoggedIn, string? Error, int Viewers = 0);
 public sealed record WorkspacePolicy(string Startup, bool WizardPending, bool? UploadChoice, bool UploadActive,
     string Mcp, int HostPid, DateTimeOffset Started, int Pending, int Viewers, bool AgentEnabled, bool DesktopEnabled);
 public sealed record OperationInfo(Guid Id, string Method, string State, string? Batch, string? Error);

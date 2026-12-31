@@ -64,7 +64,7 @@ internal sealed partial class WorkspaceDisplay : Window
     internal void Add(SurfaceView target)
     {
         if (_closed || Has(target.Instance) || _tiles.Count >= (_multi ? WorkspaceLayout.Limit : 1)) throw new InvalidOperationException("请核对现有画面。");
-        var tile = new WorkspaceTile(_client, Epoch, target);
+        var tile = new WorkspaceTile(_client, Epoch, target, _multi);
         _tiles.Add(tile);
         _canvas.Children.Add(tile.Body);
         tile.Body.Tapped += (_, e) =>

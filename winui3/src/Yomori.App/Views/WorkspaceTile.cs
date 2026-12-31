@@ -10,6 +10,7 @@ internal sealed class WorkspaceTile
 {
     internal Guid Epoch { get; }
     private readonly Guid _lease = Guid.NewGuid();
+    private readonly bool _observer;
     private readonly HostClient _client;
     private readonly SurfaceView _target;
     private readonly TextBlock _status = new() { Margin = new Thickness(10), TextWrapping = TextWrapping.Wrap };
@@ -26,7 +27,7 @@ internal sealed class WorkspaceTile
     internal Grid Body { get; } = new();
     internal SurfaceView Target => _target;
     internal SwapChainPanel Picture => _panel;
-    internal bool CanInput => !_closed && !_failed && _mounted && _panel.IsLoaded && _panel.Visibility == Visibility.Visible &&
+    internal bool CanInput => !_observer && !_closed && !_failed && _mounted && _panel.IsLoaded && _panel.Visibility == Visibility.Visible &&
         (_target.Mode == "direct_gpu" ? _verified : _capture?.PresentedFrames > 0);
     internal async Task SendAsync(Guid operation, ManualGesture gesture)
     {
@@ -40,11 +41,12 @@ internal sealed class WorkspaceTile
     private double _ratio = 16d / 9;
     private Task _renewing = Task.CompletedTask;
     private Task _releasing = Task.CompletedTask;
-    internal WorkspaceTile(HostClient client, Guid epoch, SurfaceView target)
+    internal WorkspaceTile(HostClient client, Guid epoch, SurfaceView target, bool multi)
     {
         _client = client;
         Epoch = epoch;
         _target = target;
+        _observer = multi && target.Mode is "mstscax_capture" or "embedded";
         var texture = target.Mode is "mstscax_capture" or "embedded" or "direct_gpu";
         var body = Body;
         body.Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Black);
@@ -87,7 +89,7 @@ internal sealed class WorkspaceTile
         await _renewing;
         await ReleaseAsync();
     }
-    private Command Intent(string method) => new(method, Channel: _target.Channel, Instance: _target.Instance, Lease: _lease,
+    private Command Intent(string method) => new(method, Name: _observer && method == "surface-mount" ? "observer" : null, Channel: _target.Channel, Instance: _target.Instance, Lease: _lease,
         Binding: _binding, Adapter: method == "surface-renew" ? _renderer?.AdapterLuid ?? 0 : 0);
     private void UpdateDirect(GpuView? gpu)
     {

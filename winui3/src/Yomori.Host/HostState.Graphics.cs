@@ -100,14 +100,21 @@ internal sealed partial class HostState
                 CollectGpu();
                 if (direct && (_gpu.ContainsKey(session.Target.Channel) || c.Adapter != 0 || c.Binding != Guid.Empty))
                     throw new InvalidOperationException("上次直传尚未释放或绑定已过期。");
-                session.Mount(c.Lease, false);
+                if (session.View.Mounted && _viewers.GetValueOrDefault(c.Instance) != peer)
+                    throw new InvalidOperationException("此画面已在其他客户端中打开。");
+                if (c.Name is not (null or "observer")) throw new InvalidOperationException("查看方式无效。");
+                session.Mount(c.Lease, false, c.Name == "observer");
                 _viewers[c.Instance] = peer;
             }
             else
             {
                 if (_viewers.GetValueOrDefault(c.Instance) != peer) throw new InvalidOperationException("此窗口不再拥有画面。");
                 if (c.Method == "surface-renew") session.Mount(c.Lease, true);
-                else { session.Unmount(c.Lease); RetireGpu(session); _viewers.Remove(c.Instance); }
+                else
+                {
+                    session.Unmount(c.Lease);
+                    if (!session.View.Mounted) { RetireGpu(session); _viewers.Remove(c.Instance); }
+                }
             }
             if (c.Method != "surface-renew") Changed(c.Method, c.Channel);
             GpuView? gpu = null;
@@ -136,6 +143,7 @@ internal sealed partial class HostState
         {
             session.Expire();
             var current = session.View;
+            if (!current.Mounted) _viewers.Remove(id);
             if (!current.Mounted || current.State != "connected" || _maintenance || _blocked) RetireGpu(session);
             if (session.Ended)
             {

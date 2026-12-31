@@ -25,7 +25,7 @@ internal sealed partial class WorkspaceWindow
         _online.Children.Add(Row(ButtonFor("连接画面", ConnectGraphicsAsync), ButtonFor("接回画面", ReattachAsync),
             ButtonFor("隐藏画面", HideGraphicsAsync), ButtonFor("断开连接", DisconnectGraphicsAsync)));
         _online.Children.Add(Row(ButtonFor("加入多画面", JoinBoardAsync), ButtonFor("弹出单路", PopOutAsync)));
-        _online.Children.Add(Text(13, "多画面支持最多四路只读纹理。点击小画面切换主画面。跨窗口切换时会先释放原显示，后台连接继续保留。"));
+        _online.Children.Add(Text(13, "多画面最多四路，点击小画面切换主画面。ActiveX 纹理和 FreeRDP 可同时在多画面和单路显示。显存直传切换前会先释放原显示。"));
         _online.Children.Add(_displayState);
     }
     private void RenderGraphics(Snapshot view)
@@ -42,7 +42,7 @@ internal sealed partial class WorkspaceWindow
         foreach (var (id, display) in _displays.ToArray())
             if (surfaces.All(s => s.Instance != id) || display.Epoch != view.Position.Epoch) display.Close();
         _displayState.Text = !view.AllowGraphics ? "图形宿主未授权" : surfaces.Length == 0 ? "暂无图形连接" :
-            string.Join(Environment.NewLine, surfaces.Select(s => $"{s.Channel} · PID {s.Pid} · {SurfaceLabel(s)}"));
+            string.Join(Environment.NewLine, surfaces.Select(s => $"{s.Channel} · PID {s.Pid} · {s.Viewers} 个视图 · {SurfaceLabel(s)}"));
     }
     internal static string SurfaceLabel(SurfaceView surface) => surface.Error ?? (surface.State switch
     {
@@ -99,11 +99,11 @@ internal sealed partial class WorkspaceWindow
         return View.Surfaces?.SingleOrDefault(s => s.Channel == target.Id) ?? throw new InvalidOperationException("此通道没有图形进程。");
     }
     private Task ReattachAsync() { ShowDisplay(ExistingSurface()); return Task.CompletedTask; }
-    private Task HideGraphicsAsync()
+    private async Task HideGraphicsAsync()
     {
         var id = ExistingSurface().Instance;
-        if (_board?.Has(id) == true) return _board.RemoveAsync(id);
-        return _displays.TryGetValue(id, out var display) ? display.RemoveAsync(id) : Task.CompletedTask;
+        if (_board?.Has(id) == true) await _board.RemoveAsync(id);
+        if (_displays.TryGetValue(id, out var display)) await display.RemoveAsync(id);
     }
     private async Task<SurfaceView> TransferAsync(SurfaceView target, WorkspaceDisplay from)
     {
@@ -123,7 +123,10 @@ internal sealed partial class WorkspaceWindow
             throw new InvalidOperationException("此模式使用原生窗口，无法加入只读多画面。");
         if (_board?.Has(target.Instance) == true) { _board.Activate(); return; }
         if (_board?.Count >= 4) throw new InvalidOperationException("多画面已有四路，请先隐藏或弹出一路。");
-        if (_displays.TryGetValue(target.Instance, out var popup)) target = await TransferAsync(target, popup);
+        if (_displays.TryGetValue(target.Instance, out var popup))
+        {
+            if (target.Mode == "direct_gpu") target = await TransferAsync(target, popup);
+        }
         else if (target.Mounted) throw new InvalidOperationException("此画面已在其他窗口中打开。");
         if (_board == null)
         {
@@ -137,7 +140,7 @@ internal sealed partial class WorkspaceWindow
     private async Task PopOutAsync()
     {
         var target = ExistingSurface();
-        if (_board?.Has(target.Instance) == true) target = await TransferAsync(target, _board);
+        if (target.Mode == "direct_gpu" && _board?.Has(target.Instance) == true) target = await TransferAsync(target, _board);
         ShowDisplay(target);
     }
     private async Task DisconnectGraphicsAsync()
@@ -148,7 +151,7 @@ internal sealed partial class WorkspaceWindow
     }
     private void ShowDisplay(SurfaceView surface)
     {
-        if (_board?.Has(surface.Instance) == true) { _board.Activate(); return; }
+        if (surface.Mode == "direct_gpu" && _board?.Has(surface.Instance) == true) { _board.Activate(); return; }
         if (!_displays.TryGetValue(surface.Instance, out var window))
         {
             window = new WorkspaceDisplay(_client, View.Position.Epoch, surface, allowInput: View.AllowInput);
