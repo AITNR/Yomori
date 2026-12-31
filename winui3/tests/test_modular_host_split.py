@@ -292,6 +292,18 @@ class HostSplitChecks(unittest.TestCase):
         for forbidden in ("Save(", "Write(", "Start(", "Dispatch(", "Changed("):
             self.assertNotIn(forbidden, read)
 
+    def test_update_download_binds_the_checked_release_without_launching_it(self):
+        src = WINUI / "src"
+        packages = (src / "Yomori.Infrastructure.Windows/WorkspacePackages.cs").read_text("utf8")
+        self.assertIn("update.Id != command.Instance", packages)
+        self.assertIn("update.Config != config.Version", packages)
+        self.assertIn("MirrorChyanUpdate.MatchInstaller", packages)
+        download = packages.split("private async Task DownloadUpdateAsync", 1)[1].split("private sealed class ProgressSink", 1)[0]
+        self.assertLess(download.index("MirrorChyanUpdate.QueryAsync"), download.index("Fetch(preview.Url"))
+        self.assertLess(download.index("config.CheckCurrent()"), download.index("File.Move(part, target"))
+        for forbidden in ("Process.Start", "config.ScriptMirror", "command.Target", "command.Name"):
+            self.assertNotIn(forbidden, download)
+
     def test_agent_screenshots_require_opt_in_and_match_the_original_command(self):
         src = WINUI / "src"
         read = lambda path: (src / path).read_text("utf8")

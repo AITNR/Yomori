@@ -11,6 +11,8 @@ public sealed class WorkspacePackages(Workspace workspace, WorkspaceConfiguratio
     private sealed record Preview(Guid Id, string Version, LaunchProject Project, ScriptSetup.Entry? Installed,
         ScriptPackageTransfer.Candidate Candidate, long Created);
     private Preview? _preview;
+    private sealed record UpdatePreview(Guid Id, string Config, string Version, string Url, long Created);
+    private UpdatePreview? _update;
     private CancellationTokenSource? _cancel;
     private Task? _worker;
     private volatile PackageView? _view;
@@ -62,7 +64,12 @@ public sealed class WorkspacePackages(Workspace workspace, WorkspaceConfiguratio
         if (Busy || command.Enabled != true) throw new InvalidOperationException("请确认操作并等待前一项完成。");
         config.CheckCurrent();
         var install = command.Method == "package-install";
-        var project = command.Method == "update-check" ? null : LaunchPresetStore.Library.Projects.SingleOrDefault(p => p.Id == command.Target)
+        var downloadUpdate = command.Method == "update-download";
+        var update = _update;
+        if (downloadUpdate && (update == null || command.Target != null || update.Id != command.Instance ||
+            update.Config != config.Version || Environment.TickCount64 - update.Created > 600000))
+            throw new InvalidOperationException("更新信息已过期，请重新检查应用更新。");
+        var project = command.Method is "update-check" or "update-download" ? null : LaunchPresetStore.Library.Projects.SingleOrDefault(p => p.Id == command.Target)
             ?? throw new InvalidOperationException("请选择目录中的脚本。");
         var preview = _preview;
         if (install && (preview == null || command.Instance != preview.Id || preview.Project != project ||
@@ -73,6 +80,7 @@ public sealed class WorkspacePackages(Workspace workspace, WorkspaceConfiguratio
         var mirror = config.ScriptMirror;
         var channel = config.UpdateChannel;
         _preview = null;
+        _update = null;
         _cancel = new CancellationTokenSource(TimeSpan.FromMinutes(60));
         var token = _cancel.Token;
         var basis = new PackageView(command.Operation, project?.Id, "checking", install ? "正在准备下载" : "正在检查版本");
@@ -84,8 +92,18 @@ public sealed class WorkspacePackages(Workspace workspace, WorkspaceConfiguratio
             {
                 if (project == null)
                 {
+                    if (downloadUpdate)
+                    {
+                        await DownloadUpdateAsync(update!, network, basis, token);
+                        return;
+                    }
                     var result = await UpdateService.CheckAsync(channel, network, token);
-                    _view = basis with { Phase = result.Status == UpdateCheckStatus.Failed ? "failed" : "checked",
+                    token.ThrowIfCancellationRequested();
+                    if (result.Status == UpdateCheckStatus.UpdateAvailable && result.Latest is { SetupUrl: { } url } latest &&
+                        MirrorChyanUpdate.MatchInstaller(url, MirrorChyanUpdate.InstallerName(latest.Version)) is { } matched &&
+                        matched.Channel == UpdateChannels.Normalize(channel) && matched.Version == latest.Version)
+                        _update = new(command.Operation, command.Version!, latest.Version, url, Environment.TickCount64);
+                    _view = basis with { Phase = _update != null ? "update-ready" : result.Status == UpdateCheckStatus.Failed ? "failed" : "checked",
                         Message = result.Message, Version = result.Latest?.Version, Installed = UpdateService.CurrentVersion };
                     return;
                 }
@@ -167,6 +185,62 @@ public sealed class WorkspacePackages(Workspace workspace, WorkspaceConfiguratio
                     Message = error is ScriptPackageService.UpdateRollbackException ? "更新回滚未完成，请保留暂存目录并核对原文件。" : "操作失败，请核对网络、目录和工作区日志。" };
             }
         });
+    }
+    private async Task DownloadUpdateAsync(UpdatePreview preview, UpdateNetworkSettings network, PackageView basis, CancellationToken token)
+    {
+        var directory = Path.Combine(workspace.Root, "updates");
+        Workspace.CheckPath(directory);
+        Directory.CreateDirectory(directory);
+        var file = MirrorChyanUpdate.InstallerName(preview.Version);
+        var target = Path.Combine(directory, file);
+        Workspace.CheckPath(target);
+        var operation = basis.Operation.ToString("N");
+        var part = Path.Combine(directory, operation + ".download");
+        Workspace.CheckPath(part);
+        var progress = basis with { Phase = "downloading", Version = preview.Version, Installed = UpdateService.CurrentVersion };
+        async Task<bool> Fetch(string url, string source, CancellationToken ct, string? hash = null)
+        {
+            var attempt = progress with { Message = "正在下载应用更新 · " + source, Source = source };
+            _view = attempt;
+            var report = new ProgressSink(value => _view = attempt with { Percent = (int)Math.Clamp(value * 100, 0, 100) });
+            var result = await UpdateService.DownloadAsync(url, part, network, report, ct,
+                expectedSha256: hash, correlation: operation, readIdleTimeout: TimeSpan.FromSeconds(45));
+            return result.Ok;
+        }
+        try
+        {
+            bool downloaded = false;
+            if (MirrorChyanUpdate.ReadCdk() is { Length: > 0 } cdk)
+            {
+                using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+                budget.CancelAfter(TimeSpan.FromMinutes(5));
+                try
+                {
+                    var (mirror, _) = await MirrorChyanUpdate.QueryAsync(network, config.UpdateChannel, cdk, budget.Token, operation);
+                    if (mirror is { Url: { } url, Sha256: { } hash } && mirror.Version == preview.Version)
+                        downloaded = await Fetch(url, "Mirror 酱", budget.Token, hash) && ScriptPackageService.IsWindowsExecutable(part);
+                }
+                catch (OperationCanceledException) when (budget.IsCancellationRequested && !token.IsCancellationRequested)
+                { FailureLog.Write("workspace.update-mirror-timeout", correlation: operation, level: FailureLog.Level.Warning); }
+            }
+            token.ThrowIfCancellationRequested();
+            if (!downloaded) downloaded = await Fetch(preview.Url, "GitHub", token);
+            token.ThrowIfCancellationRequested();
+            if (!downloaded || !ScriptPackageService.IsWindowsExecutable(part))
+                throw new InvalidDataException("未取得可用的更新安装包。");
+            config.CheckCurrent();
+            if (config.Version != preview.Config) throw new InvalidOperationException("请重新检查更新。");
+            Workspace.CheckPath(directory);
+            Workspace.CheckPath(target);
+            token.ThrowIfCancellationRequested();
+            File.Move(part, target, overwrite: true);
+            _view = progress with { Phase = "downloaded", Percent = 100,
+                Message = $"安装包已保存到工作区 updates/{file}。请核对后退出全部工作区，再手动安装。" };
+        }
+        finally
+        {
+            if (File.Exists(part)) File.Delete(part);
+        }
     }
     private sealed class ProgressSink(Action<double> update) : IProgress<double>
     {

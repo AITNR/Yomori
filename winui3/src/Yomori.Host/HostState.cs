@@ -383,7 +383,7 @@ internal sealed partial class HostState : IDisposable
                     if (!_packages.Busy || c.Enabled != true || _packages.View?.Operation != c.Instance) return Busy(id);
                     _packages.Cancel(c.Instance);
                     return new(id, Position, Package: _packages.View);
-                case "update-check": case "package-inspect": case "package-check": case "package-install":
+                case "update-download": case "update-check": case "package-inspect": case "package-check": case "package-install":
                     return Write(id, c, false);
                 case "read-arguments": case "grant-arguments":
                     try
@@ -487,8 +487,8 @@ internal sealed partial class HostState : IDisposable
         if (_entries.TryGetValue(c.Operation, out var prior))
             return prior.Intent == intent ? Describe(id, prior) : Failure(id, "conflict", "admission", "操作 ID 与原参数冲突。", "请先查询原操作。");
         if (_inputOperation.HasValue || _maintenance || _blocked || (_active != null && c.Method != "read-notice")) return Busy(id);
-        if (_packages.Busy && c.Method is "profile" or "configure-channel" or "channel-target" or "remove-channel" or "package-inspect" or "package-check" or "package-install" or "update-check") return Busy(id);
-        if (c.Method is "package-inspect" or "package-check" or "package-install" or "update-check" && (c.Version != _config.Version || c.Enabled != true))
+        if (_packages.Busy && c.Method is "profile" or "configure-channel" or "channel-target" or "remove-channel" or "package-inspect" or "package-check" or "package-install" or "update-check" or "update-download") return Busy(id);
+        if (c.Method is "package-inspect" or "package-check" or "package-install" or "update-check" or "update-download" && (c.Version != _config.Version || c.Enabled != true))
             return Failure(id, "denied", "package", "配置已改变或操作尚未确认。", "请刷新并核对项目。");
         if (c.Method == "open-desktop" && (_target == null || _window != null || c.Enabled != true))
             return Failure(id, "denied", "desktop", "目标未授权或已有窗口。", "请核对目标和客户端状态。");
@@ -497,7 +497,7 @@ internal sealed partial class HostState : IDisposable
         if (c.Method is "surface-prepare" or "surface-connect" && (!_allowGraphics || c.Enabled != true))
             return Failure(id, "denied", "graphics", "独立图形宿主未获授权。", "请核对工作区和图形授权。");
         if (c.Method is "configure-channel" or "channel-target" or "remove-channel" && _surfaces.Values.Any(s => s.Target.Channel == c.Channel)) return Busy(id);
-        if (_config.WizardPending && (c.Method is "start" or "surface-prepare" or "surface-connect" or "open-desktop" or "package-install" ||
+        if (_config.WizardPending && (c.Method is "start" or "surface-prepare" or "surface-connect" or "open-desktop" or "package-install" or "update-download" ||
             c.Method == "automatic" && c.Enabled == true))
             return Failure(id, "setup-required", "admission", "工作区尚未完成引导。", "请先在界面核对工作区权限、隐私和自动运行状态。");
         if ((c.Method is "complete-wizard" or "profile" or "configure-channel" or "channel-target" or "remove-channel" or "surface-prepare" or "surface-connect" ||
@@ -525,7 +525,7 @@ internal sealed partial class HostState : IDisposable
             string? key = c.Target;
             switch (c.Method)
             {
-                case "update-check": case "package-inspect": case "package-check": case "package-install":
+                case "update-download": case "update-check": case "package-inspect": case "package-check": case "package-install":
                     _packages.Start(c, !_allowLocal && _agent == null);
                     entry = entry with { State = "transferring", ObjectId = c.Operation.ToString("N"), Package = _packages.View };
                     Save(entry);

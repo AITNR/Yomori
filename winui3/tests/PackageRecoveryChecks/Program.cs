@@ -1,4 +1,7 @@
 using System.IO.Compression;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
 using System.Security.Cryptography;
 using Yomori.Models;
 using Yomori.Services;
@@ -70,4 +73,42 @@ Check(await Stage("retry") == "updated" && ScriptPackageService.IsWindowsExecuta
     File.ReadAllText(user) == "user settings" && File.ReadAllText(Path.Combine(folder, "added", "file.txt")) == "new file" &&
     !Directory.EnumerateDirectories(root, ".staging-*").Any(), "retry");
 Console.WriteLine("PASS package recovery retry");
+// Only a loopback peer, no requests to an external service. Exercise the production streaming downloader.
+var destination = Path.Combine(root, "download.bin");
+File.WriteAllText(destination, "previous");
+var content = Encoding.ASCII.GetBytes("fixture payload");
+foreach (var mode in new[] { "truncated", "hash", "cancel", "locked", "success" })
+{
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    using var transfer = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+    var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+    var response = Task.Run(async () =>
+    {
+        using var peer = await listener.AcceptTcpClientAsync(deadline.Token);
+        using var stream = peer.GetStream();
+        using var reader = new StreamReader(stream, Encoding.ASCII, false, 1024, true);
+        while (await reader.ReadLineAsync(deadline.Token) is { Length: > 0 }) { }
+        var length = mode is "truncated" or "cancel" ? content.Length + 10 : content.Length;
+        var crlf = string.Concat((char)13, (char)10);
+        var header = $"HTTP/1.1 200 OK{crlf}Content-Length: {length}{crlf}Connection: close{crlf}{crlf}";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(header), deadline.Token);
+        await stream.WriteAsync(content, deadline.Token);
+        if (mode == "cancel")
+        {
+            while (!Directory.EnumerateFiles(root, "download.bin.*.part").Any()) await Task.Delay(10, deadline.Token);
+            transfer.Cancel();
+        }
+    });
+    using var locked = mode == "locked" ? File.Open(destination, FileMode.Open, FileAccess.Read, FileShare.Read) : null;
+    var expected = mode == "hash" ? new string('0', 64) : Convert.ToHexString(SHA256.HashData(content));
+    var outcome = await UpdateService.DownloadAsync($"http://127.0.0.1:{port}/fixture", destination, new("none", ""),
+        cancellationToken: transfer.Token, expectedSha256: expected, correlation: Guid.NewGuid().ToString("N"),
+        readIdleTimeout: TimeSpan.FromSeconds(5), mirrorDelivery: false);
+    await response;
+    Check(outcome.Ok == (mode == "success") && File.ReadAllText(destination) == (outcome.Ok ? "fixture payload" : "previous") &&
+        !Directory.EnumerateFiles(root, "*.part").Any(), mode);
+    Console.WriteLine("PASS application download " + mode);
+}
 return 0;

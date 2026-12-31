@@ -573,6 +573,9 @@ try:
     assert not current["Profile"]["ScriptMirror"] and current["Profile"]["UpdateChannel"] == "stable"
     local_edit("package-check", Version=version, Target="bgi", Enabled=False, error="denied")
     local_edit("package-install", Version=version, Target="bgi", Enabled=True, Instance=str(uuid.uuid4()), error="rejected")
+    local_edit("update-download", Version=version, Enabled=True, Instance=str(uuid.uuid4()), error="rejected")
+    local_edit("update-download", Version=version, Enabled=False, Instance=str(uuid.uuid4()), error="denied")
+    assert not (root / "updates").exists()
     lookup = uuid.uuid4().hex
     local_edit("package-inspect", op=lookup, Version=version, Target="bgi", Enabled=True)
     def inspected():

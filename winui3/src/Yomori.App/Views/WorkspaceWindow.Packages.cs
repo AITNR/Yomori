@@ -43,7 +43,7 @@ internal sealed partial class WorkspaceWindow
             ShowProfileSection("updates");
             _profileSection.StartBringIntoView();
             return Task.CompletedTask;
-        }), ButtonFor("检查应用更新", () => RequestPackageAsync("update-check"))));
+        }), ButtonFor("检查应用更新", () => RequestPackageAsync("update-check")), ButtonFor("下载应用安装包", DownloadUpdateAsync)));
         panel.Children.Add(Text(13, "检查版本不会申请付费下载地址。安装或更新前请先以未启用执行与代理的方式启动后台。"));
         panel.Children.Add(_transfer);
         panel.Children.Add(Row(ButtonFor("使用已安装入口", UseEntryAsync), ButtonFor("取消传输", CancelTransferAsync)));
@@ -92,8 +92,15 @@ internal sealed partial class WorkspaceWindow
     }
     private Task RequestPackageAsync(string method, Guid preview = default)
     {
-        var project = method == "update-check" ? null : SelectedProject?.Id ?? throw new InvalidOperationException("请先搜索并选择脚本。");
+        var project = method is "update-check" or "update-download" ? null : SelectedProject?.Id ?? throw new InvalidOperationException("请先搜索并选择脚本。");
         return SendAsync(new(method, Guid.NewGuid(), View.Revision, project, Enabled: true, Version: View.Profile!.Version, Instance: preview));
+    }
+    private async Task DownloadUpdateAsync()
+    {
+        if (View.Package is not { Phase: "update-ready", Project: null } preview)
+            throw new InvalidOperationException("请先检查应用更新，并确认有可用的新版安装包。");
+        if (await ConfirmGraphicsAsync("下载应用安装包？", $"Yomori {preview.Version} · 将保存到工作区 updates 目录。已配置凭据时优先使用 Mirror 酱，失败后尝试 GitHub。不会自动安装。"))
+            await RequestPackageAsync("update-download", preview.Operation);
     }
     private async Task InstallAsync()
     {
