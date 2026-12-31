@@ -119,6 +119,7 @@ code:
 | 如何核对代理截图权限与来源？ | 核对 --allow-shots、原配置、WorkspaceShots 的命令和代次检查。check_backend.py 仅通过回环发送合成 PNG，确认未授权、错误来源和运行中的读取被拦截。 |
 | 如何复查单路相对移动？ | 核对 ManualGrant.AcceptMotion 及 WorkspaceAgent.MotionGeneration，确认序号与目标绑定。HeldGestureProbe 检查边界，AgentWindowChecks 的假代理检查旧代次拒绝。 |
 | 如何核实输入到期与卸载保护？ | HeldGestureProbe 检查 60 秒边界、进程、窗口和挂载身份。check_workspace_rollback.py 核对候选卸载器在后台文件锁定时拒绝，解锁后复查工作区与配置摘要。 |
+| 怎样检查 MCP 预览失效？ | check_backend.py 的 MCP stale profile 检查配置过期后拒绝启动及启停队列，操作账本和进程计数保持不变。精确停止仍按原批次。 |
 | 如何复核迟到回执？ | check_backend.py 的 rejected command 检查拒绝后旧 ACK、终态交错以及每批唯一历史。WorkspaceAgent 按代次和命令编号读取 ReadConditionalResult。 |
 | 如何复核应用更新下载？ | WorkspacePackages 校验原检查操作和渠道，PackageRecoveryChecks 用回环 HTTP 核对截断、取消、错误摘要、文件占用和成功替换。查看 package-recovery.log 的 application download 记录。 |
 | 工作区更新失败后怎么核对文件？ | 后台归档的 package-recovery.log 记录本地临时包下载中断、摘要不符、预览失效、取消、版本标记锁定回滚与重试。真实镜像故障另验。 |

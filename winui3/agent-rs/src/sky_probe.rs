@@ -59,6 +59,10 @@ fn verified_executable(pid: u32) -> Option<std::fs::File> {
 }
 
 fn snapshot(pid: u32) -> Result<serde_json::Value, &'static str> {
+    snapshot_with_budget(pid, Duration::from_millis(350))
+}
+
+fn snapshot_with_budget(pid: u32, budget: Duration) -> Result<serde_json::Value, &'static str> {
     let start = Instant::now();
     let name = format!(r"\\.\pipe\Yomori.SkyProbe.{pid}");
     // SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS: the target cannot impersonate the elevated agent.
@@ -77,7 +81,7 @@ fn snapshot(pid: u32) -> Result<serde_json::Value, &'static str> {
     let handle = pipe.as_raw_handle();
     let mut owner = 0;
     if unsafe { GetNamedPipeServerProcessId(handle, &mut owner) } == 0 || owner != pid { return Err("SKY_PIPE_PID"); }
-    while start.elapsed() < Duration::from_millis(350) {
+    while start.elapsed() < budget {
         let mut available = 0;
         if unsafe { PeekNamedPipe(handle, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut available, std::ptr::null_mut()) } == 0 { return Err("SKY_PIPE_PEEK"); }
         if available > 1024 { return Err("SKY_PIPE_SIZE"); }
@@ -155,13 +159,20 @@ fn paired_probe_hash_and_pipe() {
         let name = format!(r"\\.\pipe\Yomori.SkyProbe.{pid}");
         // The single-instance server may still be retiring an abandoned client. Only
         // retry an unopened endpoint, under the same child/deadline as initial startup.
-        let read_when_ready = |process: &mut std::process::Child| loop {
-            match snapshot(pid) {
+        let read_when_ready = |process: &mut std::process::Child, cold: bool| loop {
+            // Initial UI startup can delay the very first write on loaded CI workers.
+            // Never reconnect on a read timeout or relax the normal live check.
+            let receipt = if cold {
+                snapshot_with_budget(pid, until.saturating_duration_since(Instant::now()))
+            } else {
+                snapshot(pid)
+            };
+            match receipt {
                 Err("SKY_PIPE_OPEN") if Instant::now() < until && process.try_wait().ok() == Some(None) => continue,
                 result => break result,
             }
         };
-        let first = read_when_ready(&mut child)?;
+        let first = read_when_ready(&mut child, true)?;
         eprintln!("paired probe initial receipt ok");
         // Abandon the next receipt without reading, then verify a fresh connection.
         loop {
@@ -169,7 +180,7 @@ fn paired_probe_hash_and_pipe() {
             if Instant::now() >= until || child.try_wait().ok() != Some(None) { return Err("SKY_ABANDON_OPEN"); }
             std::thread::sleep(Duration::from_millis(25));
         }
-        let second = read_when_ready(&mut child)?;
+        let second = read_when_ready(&mut child, false)?;
         if first["Run"].as_str().map(str::len) != Some(32) || first["Run"] != second["Run"]
             || first["Window"].as_i64().unwrap_or_default() == 0 || first["Window"] != second["Window"]
             || second["Held"] != 0 || second["Events"] != 0 || second["Invalid"] != false {

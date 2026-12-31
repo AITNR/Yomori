@@ -32,12 +32,13 @@ internal sealed partial class HostState
         {
             fields["batch_id"] = fields["request_id"] = batch;
             fields["expected_revision"] = new { type = "integer", minimum = 0 };
+            fields["expected_profile"] = new { type = "string", pattern = "^[0-9A-F]{64}$" };
             fields["all_channels"] = new { type = "boolean" };
         }
         return [Tool("yomori_status", "按批次与通道查询工作区运行记录，空通道 ID 对应本机。",
             new { channel = id, batch_id = batch, limit, cursor }, true),
             Tool("yomori_tasks", "按 day 与 rule 查看安排，preview 指定 slot_id。" + (write ?
-            "启停队列需明确规则、通道、时段、修订号和请求 ID。启动还需指定今天及 channel_id 或 all_channels。stop 指定 batch_id 和通道范围，只确认停止受理。" : ""),
+            "启停队列需明确规则、通道、时段和请求 ID，并将预览的 revision 和 profile_version 原样传入 expected_revision 和 expected_profile。启动还需指定今天及 channel_id 或 all_channels。stop 指定 batch_id 和通道范围，只确认停止受理。" : ""),
             fields, !write, "action"),
             Tool("yomori_scripts", "分页读取工作区脚本目录或当前传输状态。",
                 new { action = new { @enum = new[] { "catalog", "inspect" } }, projectId = id, limit, cursor }, true, "action")];
@@ -147,17 +148,19 @@ internal sealed partial class HostState
                     }));
                 var resolved = rule == "date" && doc.Days.ContainsKey(Field("day")!) ? "date" :
                     rule != "daily" && doc.Week.ContainsKey(((int)day.DayOfWeek + 6) % 7) ? "weekly" : "daily";
-                return (new { revision = doc.Revision, resolved_rule = resolved, automatic = doc.CalendarMode, queues = Page(slots) }, false);
+                return (new { revision = doc.Revision, profile_version = write ? _config.Version : null, resolved_rule = resolved, automatic = doc.CalendarMode, queues = Page(slots) }, false);
             }
             if (!write || action is not ("start" or "disable" or "enable") || string.IsNullOrWhiteSpace(slot)) throw new ArgumentException();
-            Only("action", "day", "rule", "channel_id", "all_channels", "slot_id", "request_id", "expected_revision");
+            Only("action", "day", "rule", "channel_id", "all_channels", "slot_id", "request_id", "expected_revision", "expected_profile");
+            var profile = Field("expected_profile");
+            if (profile is not { Length: 64 } || !profile.All(char.IsAsciiHexDigitUpper)) throw new ArgumentException();
             long revision = Number("expected_revision", -1);
             if (revision < 0 || (action != "start" && (channel == null || Has("all_channels")))) throw new ArgumentException();
             var key = rule switch { "daily" => "daily", "weekly" => "week-" + (((int)day.DayOfWeek + 6) % 7), _ => Field("day") };
             var operation = Id("request_id");
             var command = action == "start"
-                ? new Command("start", operation, revision, slot, Name: rule, Channel: channel, Scope: Field("day"))
-                : new Command("toggle-queue", operation, revision, slot, Channel: channel, Scope: key, Enabled: action == "enable");
+                ? new Command("start", operation, revision, slot, Name: rule, Channel: channel, Scope: Field("day"), Version: profile)
+                : new Command("toggle-queue", operation, revision, slot, Channel: channel, Scope: key, Enabled: action == "enable", Version: profile);
             var reply = Write(Guid.NewGuid(), command, false);
             if (reply.Error is { } fault) return (new { error = fault.Code, uncertain = fault.MayHaveApplied, revision = reply.Revision }, true);
             return (new { revision = reply.Revision, run = Run(reply.Run, channel) }, false);

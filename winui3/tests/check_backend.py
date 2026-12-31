@@ -325,6 +325,14 @@ try:
     assert preview["revision"] == 3 and preview["resolved_rule"] == "daily"
     assert preview["queues"]["items"][0]["steps"][0]["task_id"] == task
     inputs.update(action="start", request_id=uuid.uuid4().hex, expected_revision=3)
+    assert rpc("tools/call", dict(name="yomori_tasks", arguments=inputs))["error"]["code"] == -32602
+    inputs["expected_profile"] = preview["profile_version"]
+    assert inputs["expected_profile"] == call("snapshot")["Snapshot"]["Profile"]["Version"]
+    stale = dict(inputs, expected_profile="0" * 64)
+    for action in ("start", "enable", "disable"):
+        assert invoke("yomori_tasks", fail=True, **dict(stale, action=action))["error"] == "revision"
+    assert not (root / "operations" / (inputs["request_id"] + ".json")).exists() and count() == 1
+    print("PASS MCP stale profile blocked before start and queue writes", flush=True)
     assert invoke("yomori_tasks", fail=True, **dict(inputs, expected_revision=2))["error"] == "revision"
     assert rpc("tools/call", dict(name="yomori_tasks", arguments=dict(inputs, all_channels=True)))["error"]["code"] == -32602
     second = invoke("yomori_tasks", **inputs)["run"]
@@ -365,6 +373,8 @@ try:
     assert call("snapshot")["Snapshot"]["Revision"] == state["Revision"]
     tools = {t["name"]: t for t in rpc("tools/list")["result"]["tools"]}
     assert tools["yomori_tasks"]["inputSchema"]["properties"]["action"]["enum"] == ["list", "preview"]
+    assert "expected_profile" not in tools["yomori_tasks"]["inputSchema"]["properties"]
+    assert not invoke("yomori_tasks", action="preview", day=inputs["day"], rule="date", slot_id=slot).get("profile_version")
     assert invoke("yomori_status", batch_id=second["batch_id"])["runs"]["items"][0]["state"] == "stopped"
     assert call("revoke-mcp", epoch=mode_epoch, Target="all", Enabled=False)["ObjectId"] == "off"
     assert call("revoke-mcp", epoch=mode_epoch, Target="write", Enabled=False)["ObjectId"] == "off"

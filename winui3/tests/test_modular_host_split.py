@@ -252,6 +252,18 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn("allowInput && !multi", read("Yomori.App/Views/WorkspaceDisplay.cs"))
         self.assertNotIn("manual-input", read("Yomori.Host/HostState.Mcp.cs"))
 
+    def test_mcp_preview_version_and_conditional_result(self):
+        src = WINUI / "src"
+        api = (src / "Yomori.Host/HostState.Mcp.cs").read_text("utf8")
+        self.assertIn("profile_version = write ? _config.Version : null", api)
+        self.assertEqual(2, api.count("Version: profile"))
+        self.assertLess(api.index('_owner.Stop('), api.index('Field("expected_profile")'))
+        server = (src / "Yomori.App/Services/AgentSessionServer.cs").read_text("utf8")
+        self.assertLess(server.index('session.ConditionalId = command.Id'), server.index('session.Send(command)'))
+        self.assertIn('session.ConditionalId == ack.Id', server)
+        self.assertIn('session.ConditionalId == status.Id', server)
+        self.assertIn('session.Generation != generation || session.ConditionalId != id', server)
+
     def test_mcp_revocation_is_one_way_and_rechecked_after_admission(self):
         src = WINUI / "src/Yomori.Host"
         api = (src / "HostState.Mcp.cs").read_text("utf8")
