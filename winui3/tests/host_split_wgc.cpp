@@ -11,12 +11,14 @@
 #include <cstring>
 #include <stdexcept>
 
-using namespace winrt::Windows::Graphics;
+using winrt::Windows::Graphics::SizeInt32;
+using winrt::Windows::Graphics::DirectX::DirectXPixelFormat;
+using winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 using namespace winrt::Windows::Graphics::Capture;
 using winrt::check_hresult;
 using winrt::com_ptr;
 using Access = ::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess;
-constexpr auto format = DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized;
+constexpr auto format = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 static const char* stage = "initialize";
 static COLORREF color = RGB(255, 0, 0);
 
@@ -67,7 +69,7 @@ struct Probe {
     com_ptr<ID3D11Device> device;
     com_ptr<ID3D11DeviceContext> context;
     com_ptr<ID3D11Texture2D> pixel;
-    DirectX::Direct3D11::IDirect3DDevice bridge{nullptr};
+    IDirect3DDevice bridge{nullptr};
     int64_t lastTime = -1;
     Probe() {
         stage = "device";
@@ -76,7 +78,7 @@ struct Probe {
         auto dxgi = device.as<IDXGIDevice>();
         com_ptr<::IInspectable> inspectable;
         check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgi.get(), inspectable.put()));
-        bridge = inspectable.as<DirectX::Direct3D11::IDirect3DDevice>();
+        bridge = inspectable.as<IDirect3DDevice>();
         D3D11_TEXTURE2D_DESC d{};
         d.Width = d.Height = d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
         d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
