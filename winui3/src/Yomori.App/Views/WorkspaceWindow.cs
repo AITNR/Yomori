@@ -25,6 +25,9 @@ internal sealed partial class WorkspaceWindow : Window
     private readonly StackPanel _launch = new() { Spacing = 8 };
     private readonly ComboBox _channel = new() { Header = "新增时段的执行通道", Width = 240 };
     private readonly ToggleSwitch _agent = new() { Header = "启用独立会话代理通道" };
+    private readonly ToggleSwitch _desktop = new() { Header = "允许手动打开系统远程桌面" };
+    private readonly TextBlock _desktopState = Text(14);
+    private WorkspacePreviewWindow? _preview;
     private readonly ComboBox _scripts = new() { Header = "工作区脚本", Width = 260 };
     private readonly ComboBox _tasks = new() { Header = "任务库", Width = 260 };
     private readonly ComboBox _slots = new() { Header = "今天的时段", Width = 260 };
@@ -62,6 +65,8 @@ internal sealed partial class WorkspaceWindow : Window
         _launch.Children.Add(Text(13, "仅授权后端启动时 scripts 中已有的程序。请先确认整个目录可信，添加或更新程序后需重新启动后端并授权。"));
         _launch.Children.Add(_agent);
         _launch.Children.Add(Text(13, "仅适用于已单独配置 agent-target.json 和 agent.key 的工作区。启用后可以向指定的本机 Windows 会话派发程序，不会部署代理或建立桌面连接。"));
+        _launch.Children.Add(_desktop);
+        _launch.Children.Add(Text(13, "读取工作区 desktop-target.json。连接前显示目标，登录由系统客户端确认，关闭界面或退出后端均保留系统窗口。"));
         _launch.Children.Add(ButtonFor("启动独立后端", LaunchAsync));
         _commands.Content = _online;
         body.Children.Add(_commands);
@@ -80,6 +85,8 @@ internal sealed partial class WorkspaceWindow : Window
         _online.Children.Add(Text(13, "开启后，批次结束会写入此工作区的通知历史。"));
         body.Children.Add(ButtonFor("核实中断记录", ResolveAsync));
         _online.Children.Add(Text(20, "近期运行"));
+        _online.Children.Add(_desktopState);
+        _online.Children.Add(Row(ButtonFor("打开系统远程桌面", OpenDesktopAsync), ButtonFor("只读预览", PreviewAsync)));
         _online.Children.Add(_history);
         _online.Children.Add(Text(20, "工作区通知"));
         _online.Children.Add(_notices);
@@ -102,7 +109,7 @@ internal sealed partial class WorkspaceWindow : Window
             e.Cancel = true;
             if (!_busy) await GuardAsync(CloseAsync);
         };
-        Closed += (_, _) => { _timer.Stop(); _closed.Cancel(); };
+        Closed += (_, _) => { _timer.Stop(); _closed.Cancel(); _preview?.Close(); };
         _timer.Start();
         _ = GuardAsync(RefreshAsync);
     }
@@ -142,6 +149,7 @@ internal sealed partial class WorkspaceWindow : Window
             if (ex is IOException or TimeoutException or OperationCanceledException or UnauthorizedAccessException or InvalidDataException)
             {
                 _connected = false;
+                _preview?.Close();
                 _state.Text = "无法确认后台连接。请核对目录、权限和版本后重新接入。";
                 _launch.Visibility = Visibility.Visible;
             }
@@ -195,6 +203,11 @@ internal sealed partial class WorkspaceWindow : Window
             var selectedSlot = _slots.SelectedIndex >= 0 ? _view?.Today.ElementAtOrDefault(_slots.SelectedIndex)?.Id : null;
             bool first = _view == null;
             _view = view;
+            if (_preview != null && !_preview.Matches(view.Desktop)) _preview.Close();
+            _desktopState.Text = view.Desktop is { } d
+                ? $"系统远程桌面  ·  {d.Host}:{d.Port}  ·  {d.User}  ·  " +
+                  (d.Pid is int pid ? $"客户端 PID {pid}，登录状态请在系统窗口确认" : "尚未打开")
+                : "系统远程桌面未启用";
             _connected = true;
             _launch.Visibility = Visibility.Collapsed;
             _state.Text = $"日历修订 {view.Revision}  ·  " + (view.Active is { } run ? $"正在执行 {run.Batch}" : "空闲") +
@@ -277,6 +290,7 @@ internal sealed partial class WorkspaceWindow : Window
         start.ArgumentList.Add("--tray");
         if (_allow.IsOn) start.ArgumentList.Add("--allow-local");
         if (_agent.IsOn) start.ArgumentList.Add("--allow-agent");
+        if (_desktop.IsOn) start.ArgumentList.Add("--allow-desktop");
         using var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动后端。");
         await RefreshAsync();
         _message.Text = "已接入独立后端。";
@@ -301,6 +315,28 @@ internal sealed partial class WorkspaceWindow : Window
         if (_taskRevision == revision) _taskRevision = reply.Revision;
         ClearDrafts(task: false, slot: true);
         _slots.SelectedIndex = Array.FindIndex(View.Today, s => s.Id == reply.ObjectId);
+    }
+    private async Task OpenDesktopAsync()
+    {
+        var target = View.Desktop ?? throw new InvalidOperationException("请在启动后端时授权系统远程桌面。");
+        if (target.Pid != null) throw new InvalidOperationException("已有系统客户端，请在系统窗口操作。");
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "打开系统远程桌面？",
+            Content = $"{target.Host}:{target.Port}  ·  {target.User}  ·  {target.Width} × {target.Height}\n请在系统客户端核对身份。此操作可能切换现有会话。",
+            PrimaryButtonText = "打开", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+            await SendAsync(new("open-desktop", Guid.NewGuid(), View.Revision, Enabled: true));
+    }
+    private Task PreviewAsync()
+    {
+        if (View.Desktop is not { Pid: int pid, Created: long created }) throw new InvalidOperationException("没有可预览的系统客户端。");
+        if (_preview == null)
+        {
+            var window = new WorkspacePreviewWindow(new(pid, created));
+            _preview = window;
+            window.Closed += (_, _) => { if (ReferenceEquals(window, _preview)) _preview = null; };
+        }
+        _preview.Activate();
+        return Task.CompletedTask;
     }
     private void RequireClean()
     {

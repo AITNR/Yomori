@@ -90,6 +90,8 @@ try:
     assert call("snapshot")["Snapshot"] == initial
     assert subprocess.run(command, timeout=10).returncode == 4
     call("not-a-method", error="unsupported")
+    assert initial["Desktop"] is None
+    write("open-desktop", Enabled=True, error="denied")
     call("changes", After={"Epoch": str(uuid.uuid4()), "Sequence": 0}, error="resync")
     write("start", Target="none", error="denied")
     write("save-task", Name="outside", Executable="../HostWorker.exe", error="rejected")
@@ -175,8 +177,18 @@ try:
     assert count() == 3
     close()
     print("PASS unresolved journal blocks relaunch and manual recovery", flush=True)
+    target_file = root / "desktop-target.json"
+    target = dict(Host="127.0.0.1", Port=3389, User="desktop-fixture", Width=1280, Height=720)
+    target_file.write_text(json.dumps(target))
+    command.append("--allow-desktop")
     boot(False)
     original = call("snapshot")["Snapshot"]
+    assert original["Desktop"]["Host"] == "127.0.0.2" and original["Desktop"]["Pid"] is None
+    write("open-desktop", 5, Enabled=False, error="denied")
+    target_file.write_text(json.dumps(dict(target, Port=3390)))
+    write("open-desktop", 5, Enabled=True, error="rejected")
+    assert not list(root.glob("*.rdp"))
+    print("PASS mstsc opt-in, loopback normalization and target change before launch", flush=True)
     write("undo", 5, Target="old", error="rejected")
     write("undo", 5, Target=uuid.UUID(original["LastEdit"]).hex)
     updated = call("snapshot")["Snapshot"]

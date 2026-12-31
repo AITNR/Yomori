@@ -5,7 +5,7 @@ using Yomori.Contracts;
 namespace Yomori.Host;
 
 internal sealed record Entry(Command Intent, string State, RunInfo? Run = null, string? ObjectId = null,
-    long? Revision = null, Fault? Error = null);
+    long? Revision = null, Fault? Error = null, DesktopInstance? Desktop = null);
 
 // Exactly one serialization point for edits, admission, timer ticks and settlement. Pipe I/O,
 // process waits and client timeouts never run under the gate.
@@ -22,6 +22,11 @@ internal sealed class HostState
     private readonly Queue<Change> _tail = new();
     private readonly bool _allowLocal;
     private readonly WorkspaceAgent? _agent;
+    private readonly WorkspaceDesktop _desktop;
+    private readonly DesktopTarget? _target;
+    private DesktopInstance? _window;
+    private DesktopView? Desktop => (_window?.Target ?? _target) is { } t
+        ? new(t.Host, t.Port, t.User, t.Width, t.Height, _window?.Pid, _window?.Created) : null;
     private bool _online;
     private readonly string _settingsPath, _holdPath;
     private Settings _settings;
@@ -51,9 +56,11 @@ internal sealed class HostState
         .Select(e => Unresolved(e) ? e.Run! with { State = "uncertain", Finished = null, ExitCode = null } : e.Run!)
         .OrderByDescending(r => r.Started);
 
-    internal HostState(Workspace workspace, bool allowLocal, TimeProvider clock, WorkspaceAgent? agent)
+    internal HostState(Workspace workspace, bool allowLocal, TimeProvider clock, WorkspaceAgent? agent, bool allowDesktop)
     {
         _workspace = workspace;
+        _desktop = new WorkspaceDesktop(workspace);
+        _target = allowDesktop ? _desktop.ReadTarget() : null;
         _clock = clock;
         _allowLocal = allowLocal;
         _agent = agent;
@@ -71,8 +78,25 @@ internal sealed class HostState
             if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id) ||
                 entry.Intent.Operation != id || !_entries.TryAdd(id, entry)) throw new InvalidDataException("操作记录身份冲突。");
             if (entry.State is "pending" or "running" or "uncertain") Block();
+            if (entry.Desktop is { } window && entry.State == "desktop-open")
+            {
+                if (id != window.Operation) throw new InvalidDataException("窗口操作记录不匹配。");
+                if (_desktop.IsAlive(window))
+                {
+                    if (_window != null) throw new InvalidDataException("存在多个未关闭的系统客户端。");
+                    _window = window;
+                }
+                else RetireDesktop(window);
+            }
         }
         _ = _calendar.Read();
+    }
+    private void RetireDesktop(DesktopInstance window)
+    {
+        Save(_entries[window.Operation] with { State = "desktop-exited" });
+        _desktop.Release(window);
+        _window = null;
+        Changed("desktop-exited", window.Operation.ToString("N"));
     }
     private void Block()
     {
@@ -173,6 +197,7 @@ internal sealed class HostState
                         return Failure(id, "stale", "stop", "该批次未运行。", "请刷新后核对批次。");
                     Changed("stop-requested", c.Target);
                     return new(id, Position, ObjectId: c.Target);
+                case "open-desktop":
                 case "undo": case "delete-task": case "delete-slot": case "import-calendar":
                 case "save-task": case "save-slot": case "automatic": case "settings": case "read-notice": case "start":
                     return Write(id, c, false);
@@ -192,7 +217,8 @@ internal sealed class HostState
             slots.Skip(offset).Take(Protocol.PageSize).Select(s => new SlotInfo(s.Id, s.Time,
                 s.Queues.SelectMany(q => q.Entries).Select(e => e.TaskId).ToArray(), s.Queues.Select(q => q.ChannelId).ToArray())).ToArray(),
             _active is Guid active ? _entries[active].Run : null, Runs.FirstOrDefault(), _inbox.Center.UnreadCount,
-            _maintenance, _warning ?? (_allowLocal ? null : "未授权运行本机程序。"), FirstUnresolved, _allowLocal, TrayInstalled, _calendar.LastEdit(doc.Revision), _agent?.Channel, _agent?.Online == true);
+            _maintenance, _warning ?? (_allowLocal ? null : "未授权运行本机程序。"), FirstUnresolved, _allowLocal,
+            TrayInstalled, _calendar.LastEdit(doc.Revision), _agent?.Channel, _agent?.Online == true, Desktop);
         return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);
     }
     private Reply Busy(Guid id) => Failure(id, "busy", "admission", "当前有任务或处于维护状态。", "请先核对当前批次及维护状态。");
@@ -202,6 +228,8 @@ internal sealed class HostState
         if (_entries.TryGetValue(c.Operation, out var prior))
             return prior.Intent == c ? Describe(id, prior) : Failure(id, "conflict", "admission", "操作 ID 与原参数冲突。", "请先查询原操作。");
         if (_maintenance || _blocked || (_active != null && c.Method != "read-notice")) return Busy(id);
+        if (c.Method == "open-desktop" && (_target == null || _window != null || c.Enabled != true))
+            return Failure(id, "denied", "desktop", "目标未授权或已有窗口。", "请核对目标和客户端状态。");
         if (c.Method == "start" && !_allowLocal && _agent == null)
             return Failure(id, "denied", "preflight", "此实例禁止启动程序。", "请核对工作区和脚本后显式授权本机执行。");
         long revision = c.Method == "settings" ? _settings.Revision : _calendar.Revision;
@@ -218,6 +246,12 @@ internal sealed class HostState
             string? key = c.Target;
             switch (c.Method)
             {
+                case "open-desktop":
+                    _window = _desktop.Open(c.Operation, _target!);
+                    entry = entry with { Desktop = _window, State = "desktop-open", ObjectId = c.Operation.ToString("N") };
+                    Save(entry);
+                    Changed("desktop-open", entry.ObjectId);
+                    return Describe(id, entry);
                 case "save-task": case "save-slot": case "automatic": case "undo":
                 case "delete-task": case "delete-slot": case "import-calendar":
                     key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled, c.Channel ?? "");
@@ -284,6 +318,7 @@ internal sealed class HostState
         await _gate.WaitAsync(ct);
         try
         {
+            if (_window is { } window && !_desktop.IsAlive(window)) RetireDesktop(window);
             if (_agent != null && _online != _agent.Online) { _online = _agent.Online; Changed("agent", _agent.Channel); }
             if (!_maintenance && !_blocked && !ShuttingDown && (_allowLocal || _agent != null))
                 await _calendar.AdvanceAsync(_clock.GetLocalNow(), (slot, revision) =>
