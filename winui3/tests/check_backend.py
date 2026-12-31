@@ -330,6 +330,11 @@ try:
             until(lambda: call("history")["History"][0], lambda r: receipt.exists() or r["State"] != "running", 25)
             assert receipt.exists(), call("history")["History"][0]
             assert write("start", revision, Target=remote, op=op)["Run"]["Batch"] == started["Batch"]
+            # runner.rs treats a direct process exiting within LAUNCH_CONFIRM_SECONDS
+            # (2 s) as a failed launch even on exit code zero. Keep this worker alive
+            # through that interval with no control client connected.
+            time.sleep(3)
+            assert call("snapshot")["Snapshot"]["Active"]["CommandId"] == started["CommandId"]
             (sandbox / "finish.flag").touch()
             final = until(lambda: call("history")["History"][0], lambda r: r["State"] != "running", 35)
             assert final["State"] == "completed" and final["CommandId"] == started["CommandId"], final
