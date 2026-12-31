@@ -169,7 +169,7 @@ public sealed partial class WorkspaceAgent : IDisposable
                     ExternalLogView = step.Source?.View ?? ExternalLogViews.Panel, ExternalLogEncoding = step.Source?.Encoding ?? ExternalLogEncodings.Auto,
                     ExternalLogKeywords = step.Source?.Keywords.ToList() ?? [], LaunchPresetId = step.Source?.Preset ?? "",
                     ExternalLogPattern = step.Source?.Pattern ?? ExternalLogDefaults.Pattern,
-                    WaitSeconds = step.WaitSeconds, CloseGameOnScriptExit = false, TimeoutMinutes = step.TimeoutMinutes, TimeoutAction = step.TimeoutAction,
+                    WaitSeconds = step.WaitSeconds, CloseGameOnScriptExit = false, TimeoutMinutes = step.TimeoutMinutes, TimeoutAction = step.TimeoutAction, WaitMode = step.WaitMode,
                     Order = command.Tasks.Count + 1 });
             }
         }

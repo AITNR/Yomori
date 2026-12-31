@@ -389,7 +389,7 @@ internal sealed partial class WorkspaceWindow : Window
     }
     private static string Label(string state) => state switch
     {
-        "started" => "已开始", "completed" => "已完成", "running" => "运行中", "stopped" => "已停止", "failed" => "失败",
+        "launched" => "已启动，未等待退出", "started" => "已开始", "completed" => "已完成", "running" => "运行中", "stopped" => "已停止", "failed" => "失败",
         "queued" => "已投递", "rejected" => "已拒绝", "pending" => "待处理", "desktop-open" => "已打开", "desktop-exited" => "已关闭",
         "transferring" => "传输中", "interrupted" => "已中断", "timeout" => "已超时", "acknowledged" => "中断已核实", _ => "待核实"
     };

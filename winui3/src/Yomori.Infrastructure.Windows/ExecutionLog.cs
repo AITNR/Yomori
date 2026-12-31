@@ -54,11 +54,12 @@ public sealed class ExecutionLog(Workspace workspace, TimeProvider clock)
             if (_batch != work.Batch) { _tail.Clear(); _stats.Clear(); _batch = work.Batch; }
             if (_tail.Count == 500) _tail.Dequeue();
             var step = work.Steps[index - 1];
+            if (state == "completed" && child == null && step.WaitMode == "fire_and_continue") state = "launched";
             var row = new ActivityRow(work.Channel, index, child?.Name ?? step.Name, state, clock.GetUtcNow(), ms, exit, child?.Id);
             _tail.Enqueue(row);
-            if (child == null && step.File != null && state is "completed" or "failed" or "timeout" or "stopped")
+            if (child == null && step.File != null && state is "completed" or "launched" or "failed" or "timeout" or "stopped")
                 _terminal.Enqueue((work.Batch, row));
-            if (child == null && step.File != null && ms.HasValue && state is "completed" or "failed" or "timeout" or "stopped" or "uncertain")
+            if (child == null && step.File != null && ms.HasValue && state is "completed" or "launched" or "failed" or "timeout" or "stopped" or "uncertain")
             {
                 _stats.Add(row);
                 try { Workspace.Save(StatsPath(work.Batch), _stats.ToArray()); }

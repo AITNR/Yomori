@@ -166,7 +166,8 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             if (item == null) throw new InvalidOperationException("缺少任务定义。");
             var task = item.Task;
             if (!task.Enabled || !task.IsScriptTask || task.IsLegacyMasTask ||
-                task.WaitMode != WaitModes.DirectProcess || task.EnableWatchdog ||
+                task.WaitMode is not (WaitModes.DirectProcess or WaitModes.FireAndContinue) || task.EnableWatchdog ||
+                (task.WaitMode == WaitModes.FireAndContinue && task.HasEnabledSubtasks) ||
                 task.PreviewStallEnabled || task.CloseGameOnScriptExit || task.TimeoutMinutes is < 0 or > 10080 ||
                 doc.Bindings.Any(b => b.TaskId == item.Id))
                 throw new InvalidOperationException("此任务需要尚未接入的执行能力，未启动。");
@@ -194,7 +195,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             }
             steps.Add(new(path, task.TimeoutMinutes, 0, task.Name, children, log, ApprovedArguments(item, null, channel),
                 log == null ? null : new LogSource(task.ExternalLogEncoding, task.ExternalLogView, task.ExternalLogKeywords.ToArray(),
-                    task.ExternalLogFollowTail, task.LaunchPresetId, task.ExternalLogPattern), task.TimeoutAction));
+                    task.ExternalLogFollowTail, task.LaunchPresetId, task.ExternalLogPattern), task.TimeoutAction, task.WaitMode));
         }
         if (steps.Count == 0) throw new InvalidOperationException("没有启用的任务。");
         return new(batch, slot, "", steps, channel, generation, generation == null ? null : Guid.NewGuid().ToString("N"),

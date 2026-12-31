@@ -24,6 +24,7 @@ internal sealed partial class WorkspaceWindow
             ButtonFor("子任务参数", () => ArgumentsAsync(true))));
         panel.Children.Add(Row(ButtonFor("向目标通道追加等待", () => DurationAsync(true)),
             ButtonFor("修改已有等待", () => DurationAsync(true, true)), ButtonFor("设置所选任务超时", () => DurationAsync(false))));
+        panel.Children.Add(ButtonFor("设置脚本等待方式", WaitModeAsync));
         panel.Children.Add(Text(13, "脚本子任务从父任务启动时计时。同一秒到期时按列表顺序执行，父任务结束后取消尚未完成的子任务。"));
         panel.Children.Add(Row(_children, ButtonFor("添加", () => ChildDialogAsync(false)), ButtonFor("编辑", () => ChildDialogAsync(true))));
         panel.Children.Add(Row(ButtonFor("子任务上移", () => ChangeChildAsync(-1)), ButtonFor("子任务下移", () => ChangeChildAsync(1)),
@@ -65,6 +66,24 @@ internal sealed partial class WorkspaceWindow
                 Executable = args.Program, Enabled = !args.Approved }, View.Position.Epoch);
             _message.Text = reply.Arguments?.Approved == true ? "已授权本次使用此程序和参数。" : "已撤销参数授权。";
         }
+    }
+    private async Task WaitModeAsync()
+    {
+        RequireClean();
+        var task = SelectedTask ?? throw new InvalidOperationException("请先选择任务。");
+        if (task.WaitMode is not ("direct_process" or "fire_and_continue"))
+            throw new InvalidOperationException("此任务使用目标监控，请在原任务编辑器中调整。");
+        var revision = View.Revision;
+        var detach = new ToggleSwitch { Header = "确认启动后立即继续", IsOn = task.WaitMode == "fire_and_continue" };
+        var content = new StackPanel { Spacing = 8 };
+        content.Children.Add(detach);
+        content.Children.Add(new TextBlock { TextWrapping = TextWrapping.Wrap,
+            Text = "开启后只确认启动，不等待执行结果。脚本可能与后续任务同时运行，之后停止队列不会结束该脚本。请先停用子任务。关闭后等待脚本退出。" });
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = task.Name, Content = content,
+            PrimaryButtonText = "确认保存", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary || detach.IsOn == (task.WaitMode == "fire_and_continue")) return;
+        await SendAsync(new("wait-mode", Guid.NewGuid(), revision, task.Id,
+            detach.IsOn ? "fire_and_continue" : "direct_process", Enabled: detach.IsOn));
     }
     private async Task DurationAsync(bool wait, bool edit = false)
     {

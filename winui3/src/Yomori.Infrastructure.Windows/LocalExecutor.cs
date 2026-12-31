@@ -45,7 +45,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
                     result = new("completed", null, null);
                 }
                 else result = await log.Panel.FollowAsync(work, i + 1, step, () => RunProcessAsync(step.File, step.Args, step.TimeoutMinutes, stop,
-                    (process, token) => ChildrenAsync(work, i + 1, step, process, token), step.TimeoutAction));
+                    (process, token) => ChildrenAsync(work, i + 1, step, process, token), step.TimeoutAction, step.WaitMode));
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { result = new("stopped", null, null); }
             catch (Exception) { result = new("uncertain", null, "请核实程序退出和子任务清理结果。"); }
@@ -83,7 +83,8 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
         }
     }
     private async Task<Completion> RunProcessAsync(string file, string arguments, int timeout, CancellationToken stop,
-        Func<Process, CancellationToken, Task>? children = null, string timeoutAction = TimeoutActions.StopAll)
+        Func<Process, CancellationToken, Task>? children = null, string timeoutAction = TimeoutActions.StopAll,
+        string waitMode = WaitModes.DirectProcess)
     {
         var path = workspace.ApprovedPath(workspace.ProgramKey(file));
         if (!string.Equals(path, file, StringComparison.OrdinalIgnoreCase)) return new("failed", null, "任务目标已改变。");
@@ -105,6 +106,16 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
         var worker = children?.Invoke(process, limit.Token) ?? Task.CompletedTask;
         try
         {
+            if (waitMode == WaitModes.FireAndContinue)
+            {
+                // Keep ownership through launch confirmation. Only a live, confirmed worker is detached.
+                var exited = process.WaitForExitAsync(limit.Token);
+                await Task.WhenAny(exited, Task.Delay(TimeSpan.FromSeconds(2), limit.Token));
+                limit.Token.ThrowIfCancellationRequested();
+                if (exited.IsCompleted) await exited;
+                if (process.HasExited) return new("failed", process.ExitCode, "脚本在启动确认期间提前退出。");
+                return new("completed", null, "已确认启动，不等待脚本退出。");
+            }
             await process.WaitForExitAsync(limit.Token);
             return process.ExitCode == 0 ? new("completed", 0, null) : new("failed", process.ExitCode, "本机程序返回非零退出码。");
         }
@@ -153,7 +164,7 @@ public sealed class Inbox : INoticeSink
         var name = row.Channel.Length == 0 ? "本机" : row.Channel;
         var title = row.State switch
         {
-            "completed" => "任务已完成", "timeout" => "任务已超时", "stopped" => "任务已停止", _ => "任务执行失败"
+            "launched" => "脚本已启动，未等待退出", "completed" => "任务已完成", "timeout" => "任务已超时", "stopped" => "任务已停止", _ => "任务执行失败"
         };
         Publish(batch, $"task/{row.Channel}/{row.Index}", title, $"{name} · {row.Name}");
     }

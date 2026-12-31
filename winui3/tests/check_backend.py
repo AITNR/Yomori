@@ -835,6 +835,27 @@ try:
         marker.unlink(missing_ok=True)
     close()
     print("PASS real timeout cleanup and continuation, timeout policy undo", flush=True)
+    boot()
+    local_edit("wait-mode", Target=parent, Name="fire_and_continue", Enabled=True, error="rejected")
+    local_edit("wait-mode", Target=timed_task, Name="fire_and_continue", error="rejected")
+    detach_op = uuid.uuid4().hex
+    local_edit("wait-mode", Target=timed_task, Name="fire_and_continue", Enabled=True, op=detach_op)
+    local_edit("save-child", Target=timed_task, Name="blocked", Executable="FirstStep.exe", Seconds=0, error="rejected")
+    finish.unlink()
+    baseline_starts = count()
+    try:
+        detached = local_edit("start", Target=timeout_slot)["Run"]
+        terminal = until(lambda: call("operation", Operation=detached["Operation"])["Run"], lambda r: r["State"] != "running")
+        assert terminal["State"] == "completed" and count() == baseline_starts + 1
+        events = call("activity", Target=detached["Batch"])["Activity"]
+        assert events[2]["State"] == "launched" and events[2]["ExitCode"] is None and events[0]["Index"] == 2
+        assert any("未等待退出" in n["Title"] for n in call("notices")["Notices"] if n["Batch"] == detached["Batch"])
+        local_edit("undo", Target=detach_op)
+        assert next(t for t in call("snapshot")["Snapshot"]["Tasks"] if t["Id"] == timed_task)["WaitMode"] == "direct_process"
+    finally:
+        finish.touch()
+    close()
+    print("PASS launch-only confirmation, next step, separate notice, child rejection and undo", flush=True)
     # Real migration and cross-file recovery in a fresh disposable workspace.
     import hashlib
     workspace = uuid.uuid4().hex

@@ -43,6 +43,15 @@ public sealed partial class LocalCalendar
                 parent.ExternalLogFollowTail = logOptions.FollowTail;
             }
         }
+        else if (method == "wait-mode")
+        {
+            if (name is not (WaitModes.DirectProcess or WaitModes.FireAndContinue) ||
+                parent.WaitMode is not (WaitModes.DirectProcess or WaitModes.FireAndContinue))
+                throw new InvalidOperationException("请保留已有的目标监控方式，在原任务编辑器中调整。");
+            if (name == WaitModes.FireAndContinue && (enabled != true || parent.HasEnabledSubtasks))
+                throw new InvalidOperationException("请停用子任务，并确认启动后不再跟踪脚本。");
+            parent.WaitMode = name;
+        }
         else if (method == "timeout")
         {
             if (seconds is not (>= 0 and <= 604800) || seconds % 60 != 0)
@@ -73,6 +82,8 @@ public sealed partial class LocalCalendar
                 if (child == null) items.Add(step);
             }
         }
+        if (parent.WaitMode == WaitModes.FireAndContinue && parent.HasEnabledSubtasks)
+            throw new InvalidOperationException("请先改为等待脚本退出，再启用子任务。");
         library.Save();
     }
 }
