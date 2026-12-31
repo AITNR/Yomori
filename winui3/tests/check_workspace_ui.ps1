@@ -1,9 +1,9 @@
 ﻿using namespace System.Windows.Automation
-param([int]$Frontend, [string]$Workspace, [string]$Mode)
+param([int]$Frontend, [string]$Workspace, [string]$Mode, [string]$Batch)
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true' -or
     $env:GITHUB_REF_NAME -notlike 'codex/host-split-*' -or $env:GH_TOKEN -or $Frontend -le 0 -or
-    $Workspace -notmatch '^[a-f0-9]{32}$' -or $Mode -notin @('normal', 'crash', 'reopen', 'ready', 'draft', 'winner', 'conflict', 'veto')) { throw 'Requires the isolated UI workflow' }
+    $Workspace -notmatch '^[a-f0-9]{32}$' -or $Mode -notin @('normal', 'crash', 'reopen', 'ready', 'draft', 'winner', 'conflict', 'veto', 'notice')) { throw 'Requires the isolated UI workflow' }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $process = Get-Process -Id $Frontend
 $expectedRoot = Join-Path $env:RUNNER_TEMP ("rollback-" + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT + '\candidate\')
@@ -73,5 +73,12 @@ if ($Mode -eq 'normal') {
         Write-Host "PASS page $($pair[1]) pid $Frontend"
     }
 }
-if ($Mode -in @('normal', 'reopen')) { Invoke-WorkspaceButton '仅退出界面' }
+if ($Mode -eq 'notice') {
+    if ($Batch -notmatch '^[a-f0-9]{32}$') { throw 'Missing notification batch' }
+    $null = Wait-WorkspaceElement $main ("批次详情 · " + $Batch)
+    Invoke-WorkspaceButton '收起记录'
+    Invoke-WorkspaceButton '查看通知对应批次'
+    $null = Wait-WorkspaceElement $main ("批次详情 · " + $Batch)
+}
+if ($Mode -in @('normal', 'reopen', 'notice')) { Invoke-WorkspaceButton '仅退出界面' }
 Write-Host "PASS owned frontend $Mode pid $Frontend"

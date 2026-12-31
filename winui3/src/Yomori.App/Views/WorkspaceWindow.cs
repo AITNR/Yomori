@@ -19,7 +19,10 @@ internal sealed partial class WorkspaceWindow : Window
     private readonly TextBlock _message = Text(14);
     private readonly WinButton _cancelExit = new() { Content = "任务全部成功，即将退出工作区 · 取消本次自动退出", Visibility = Visibility.Collapsed };
     private readonly TextBlock _history = Text(14);
+    private readonly TextBlock _detailTitle = Text(16);
     private readonly TextBlock _detail = Text(14);
+    private readonly ComboBox _noticePicker = new() { Header = "工作区通知", Width = 410 };
+    private Yomori.Contracts.Notice[] _noticeRows = [];
     private readonly ComboBox _runs = new() { Header = "选择运行记录", Width = 410 };
     private string[] _runIds = [];
     private string? _selectedRun = Program.WorkspaceRun;
@@ -70,6 +73,7 @@ internal sealed partial class WorkspaceWindow : Window
         body.Children.Add(_message);
         body.Children.Add(_cancelExit);
         _cancelExit.Click += async (_, _) => await GuardAsync(CancelAutoExitAsync);
+        body.Children.Add(_detailTitle);
         body.Children.Add(_detail);
         body.Children.Add(_findingText);
         body.Children.Add(Row(ButtonFor("重新接入", RefreshAsync), ButtonFor("查询上次操作", QueryAsync),
@@ -125,11 +129,12 @@ internal sealed partial class WorkspaceWindow : Window
         {
             _selectedRun = _runIds.ElementAtOrDefault(_runs.SelectedIndex) ?? throw new InvalidOperationException("请先选择批次。");
             await ShowRunAsync(View.Position.Epoch);
-        }), ButtonFor("收起记录", async () => { _selectedRun = null; _detail.Text = ""; await ReleaseFindingsAsync(); })));
+        }), ButtonFor("收起记录", async () => { _selectedRun = _shownRun = null; _detailTitle.Text = _detail.Text = ""; await ReleaseFindingsAsync(); })));
         _online.Children.Add(Row(ButtonFor("查看异常与警告", () => ReadFindingsAsync(0)),
             ButtonFor("下一页异常", () => ReadFindingsAsync(_nextFinding)), ButtonFor("收起异常", ReleaseFindingsAsync), ButtonFor("查看异常截图", ShowShotsAsync)));
         _online.Children.Add(Text(20, "工作区通知"));
         _online.Children.Add(_notices);
+        _online.Children.Add(Row(_noticePicker, ButtonFor("查看通知对应批次", OpenNoticeAsync)));
         _online.Children.Add(Row(ButtonFor("标记最早的未读通知", ReadNoticeAsync), ButtonFor("结束维护", () => SendAsync(new("resume"))), ButtonFor("退出全部", ShutdownAsync)));
         _name.TextChanging += (_, _) => MarkDirty();
         _time.TextChanging += (_, _) => { if (!_rendering && _view != null) _slotRevision ??= _view.Revision; };
@@ -338,6 +343,11 @@ internal sealed partial class WorkspaceWindow : Window
             _history.Text = history.Length == 0 ? "暂无运行记录" : string.Join(Environment.NewLine, history.Take(8).Select(r =>
                 $"{r.Started.ToLocalTime():MM-dd HH:mm:ss}  {Label(r.State)}  {r.Batch}  {r.Reason}" +
                 string.Concat((r.Channels ?? []).Select(c => $"\n    {ChannelName(c.Channel)} · {Label(c.State)} {c.Reason}"))));
+            var selectedNotice = _noticeRows.ElementAtOrDefault(_noticePicker.SelectedIndex)?.Id;
+            _noticeRows = notices;
+            _noticePicker.ItemsSource = notices.Select(n => (n.Read ? "" : "●  ") + n.Title + " · " + n.Message).ToArray();
+            int previousNotice = Array.FindIndex(notices, n => n.Id == selectedNotice);
+            _noticePicker.SelectedIndex = previousNotice >= 0 ? previousNotice : notices.Length == 0 ? -1 : 0;
             _notices.Text = notices.Length == 0 ? "暂无通知" : string.Join(Environment.NewLine, notices.Take(6).Select(n =>
                 (n.Read ? "" : "●  ") + n.Title + "  " + n.Message));
         }
@@ -571,23 +581,37 @@ internal sealed partial class WorkspaceWindow : Window
         var response = await _client.SendAsync(new("activity", Target: _selectedRun), epoch, _closed.Token);
         if (response.Run is not { } run || run.Batch != _selectedRun)
         {
+            _detailTitle.Text = "";
+            _shownRun = null;
             _detail.Text = response.Error?.Message ?? "未找到通知对应的运行记录。";
             return;
         }
         var rows = response.Activity ?? [];
         var logs = (await ReadAsync(new("script-lines", Target: run.Batch), epoch)).Lines ?? [];
-        _detail.Text = $"批次 {run.Batch} · {run.Started.ToLocalTime():yyyy-MM-dd HH:mm:ss} · {Label(run.State)} {run.Reason}" +
+        _detailTitle.Text = $"批次详情 · {run.Batch}";
+        _detail.Text = $"{run.Started.ToLocalTime():yyyy-MM-dd HH:mm:ss} · {Label(run.State)} {run.Reason}" +
             string.Concat((run.Channels ?? []).Select(s => $"\n{ChannelName(s.Channel)} · {Label(s.State)} {s.Reason}")) +
             string.Concat(rows.Take(12).Select(r => $"\n{r.At.ToLocalTime():HH:mm:ss} · {ChannelName(r.Channel)} · {r.Name} · {Label(r.State)}")) +
             string.Concat(logs.Take(10).Select(r => $"\n{r.Time} · {r.Task} · {r.Text}"));
-        if (_shownRun != _selectedRun) _detail.StartBringIntoView();
+        if (_shownRun != _selectedRun) _detailTitle.StartBringIntoView();
         _shownRun = _selectedRun;
+    }
+    private async Task OpenNoticeAsync()
+    {
+        var selected = _noticeRows.ElementAtOrDefault(_noticePicker.SelectedIndex);
+        if (selected?.Batch is not string batch) throw new InvalidOperationException("请先选择有关联批次的通知。");
+        _selectedRun = batch;
+        _runs.SelectedIndex = Array.IndexOf(_runIds, batch);
+        await ShowRunAsync(View.Position.Epoch);
+        if (_shownRun == batch && !selected.Read)
+            await SendAsync(new("read-notice", Guid.NewGuid(), Target: selected.Id));
     }
     private async Task ReadNoticeAsync()
     {
         var notice = (await ReadAsync(new("notices"))).Notices!.LastOrDefault(n => !n.Read);
         if (notice == null) return;
         _selectedRun = notice.Batch;
+        _runs.SelectedIndex = Array.IndexOf(_runIds, notice.Batch);
         await SendAsync(new("read-notice", Guid.NewGuid(), Target: notice.Id));
     }
     private void ClearDrafts(bool task, bool slot)

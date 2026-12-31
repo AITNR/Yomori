@@ -150,6 +150,22 @@ def exercise(root, worker=None):
             assert all(n['Batch'] == result['Batch'] for n in notices)
             print('PASS live frontend lifecycle', 'worker', receipt[0], 'batch', result['Batch'],
                   'starts=1 settlements=1 task-stats=1 notices=3', flush=True)
+            notice_ui = subprocess.Popen([str(root / 'Yomori.exe'), '--host-workspace', workspace,
+                                          '--show-run', result['Batch']], cwd=root)
+            try:
+                subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                                '-File', str(Path(__file__).with_suffix('.ps1')), str(notice_ui.pid), workspace,
+                                'notice', result['Batch']], check=True, timeout=115)
+                assert notice_ui.wait(timeout=25) == 0
+                after_read = call('notices')['Notices']
+                assert [n['Id'] for n in after_read] == [n['Id'] for n in notices]
+                assert [n['Read'] for n in after_read] == [True, False, False]
+                assert starts.read_text().splitlines() == receipt and call('history')['History'] == [result]
+                print('PASS notification launch and selected read, original batch, no duplicate execution', flush=True)
+            finally:
+                if notice_ui.poll() is None:
+                    notice_ui.kill()
+                    notice_ui.wait(timeout=15)
             # Open the actual window before the final job, then leave it unattended.
             profile = call('snapshot')['Snapshot']['Profile']
             assert not profile['AutoExit']
