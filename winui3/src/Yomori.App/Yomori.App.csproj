@@ -159,6 +159,7 @@
     <Compile Remove="Services/GitHubTokenFormat.cs" />
     <Compile Remove="Services/CommandLine.cs" />
     <Compile Remove="Services/LocalMcpAccess.cs" />
+    <Compile Remove="Services/InitWizardState.cs" />
     <Compile Remove="Services/CalendarStore.cs" />
     <Compile Remove="Services/CalendarCoordinator.cs" />
     <Compile Remove="Application/Scheduling/CalendarSchedule.cs" />

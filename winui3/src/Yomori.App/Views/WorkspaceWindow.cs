@@ -280,7 +280,8 @@ internal sealed partial class WorkspaceWindow : Window
     private static string Label(string state) => state switch
     {
         "started" => "已开始", "completed" => "已完成", "running" => "运行中", "stopped" => "已停止", "failed" => "失败",
-        "timeout" => "已超时", "acknowledged" => "中断已核实", _ => "待核实"
+        "rejected" => "已拒绝", "pending" => "待处理", "desktop-open" => "已打开", "desktop-exited" => "已关闭",
+        "transferring" => "传输中", "interrupted" => "已中断", "timeout" => "已超时", "acknowledged" => "中断已核实", _ => "待核实"
     };
     private async Task<Reply> SendAsync(Command c)
     {

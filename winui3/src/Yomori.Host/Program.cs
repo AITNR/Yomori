@@ -21,6 +21,7 @@ try
     using var state = new HostState(workspace, args.Contains("--allow-local"), TimeProvider.System, agent, args.Contains("--allow-desktop"), args.Contains("--allow-graphics"));
     var name = LocalPipe.Name(workspaceId, AppContext.BaseDirectory);
     using var closing = new CancellationTokenSource();
+    state.McpMode = access == null ? "off" : args.Contains("--allow-mcp-write") ? "write" : "read";
     await using var mcp = access?.Start(state);
     using var tray = args.Contains("--tray") ? new WorkspaceTray(workspaceId, () =>
     {

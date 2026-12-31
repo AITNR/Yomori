@@ -22,6 +22,7 @@ internal sealed partial class WorkspaceWindow
         _online.Children.Add(new Expander { Header = "工作区设置与通道", Content = panel, HorizontalAlignment = HorizontalAlignment.Stretch });
         _theme.ItemsSource = new[] { "跟随系统", "浅色", "深色" };
         panel.Children.Add(_theme);
+        AddPolicyControls(panel);
         panel.Children.Add(_localQueue);
         panel.Children.Add(Text(13, "关闭后，含启用中本机队列的时段将无法启动。打开后仍需在启动后端时授权本机执行。"));
         panel.Children.Add(_model);
@@ -63,6 +64,7 @@ internal sealed partial class WorkspaceWindow
         {
             "light" => ElementTheme.Light, "dark" => ElementTheme.Dark, _ => ElementTheme.Default
         };
+        RenderPolicy(profile.Policy);
         _localQueue.IsOn = profile.Local;
         _scriptMirror.IsOn = profile.ScriptMirror;
         _releaseChannel.SelectedIndex = profile.UpdateChannel == "beta" ? 1 : 0;

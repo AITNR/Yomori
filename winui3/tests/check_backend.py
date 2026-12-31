@@ -128,6 +128,9 @@ try:
     assert invoke("yomori_scripts", action="catalog", limit=1)["next_cursor"] == "1"
     initial = call("snapshot")["Snapshot"]
     epoch = initial["Position"]["Epoch"]
+    policy = initial["Profile"]["Policy"]
+    assert policy["HostPid"] == process.pid and policy["WizardPending"] and policy["Mcp"] == "read"
+    assert policy["Startup"] == "off" and not policy["UploadActive"] and policy["UploadChoice"] is not True
     assert initial["Revision"] == 0 and initial["Active"] is None
     # An exact copy with the wrong image path cannot borrow the real client's privilege.
     alternate = package / "foreign"
@@ -222,6 +225,9 @@ try:
     ledger.write_text(json.dumps(pending))
     boot()
     unresolved = call("operation", Operation=op, error="uncertain")["Run"]
+    diagnostic = call("diagnostics")["Operations"][0]
+    assert diagnostic["State"] == "uncertain" and uuid.UUID(diagnostic["Id"]).hex == op
+    assert diagnostic["Batch"] == running["Batch"] and "HostWorker" not in str(diagnostic)
     assert unresolved["State"] == "uncertain" and unresolved["ExitCode"] is None
     assert call("history")["History"][-1] == unresolved
     assert uuid.UUID(call("snapshot")["Snapshot"]["Unresolved"]).hex == op
@@ -376,7 +382,7 @@ try:
         cfg = legacy / "config.json"
         cfg.write_bytes(b'{invalid')
         assert subprocess.run(command, timeout=12).returncode == 5 and cfg.read_bytes() == b'{invalid'
-        prior = dict(theme="light", local_execution_enabled=True, auto_start_tasks=True,
+        prior = dict(theme="light", telemetry_upload_enabled=True, local_execution_enabled=True, auto_start_tasks=True,
                      tasks=[dict(daily_plan_id="one", task_kind="script", name="One", order=1)],
                      other_pref={"v": 7}, rdp=dict(notify_on_channel_done=False, channels=[
                          dict(id="archived", name="legacy", host="127.0.0.2", user="fixture", agent_port=23354,
@@ -389,6 +395,8 @@ try:
         boot(False)
         upgraded = call("snapshot")["Snapshot"]
         profile = upgraded["Profile"]
+        assert profile["Policy"]["UploadChoice"] and not profile["Policy"]["UploadActive"]
+        assert profile["Policy"]["WizardPending"] and profile["Policy"]["Mcp"] == "off"
         assert profile["Migrated"] and profile["Theme"] == "light" and profile["Channels"][0]["Credential"] == "missing", profile
         assert upgraded["Active"] is None and not upgraded["Automatic"] and len(upgraded["Tasks"]) == 1
         assert "tasks" not in json.loads(cfg.read_text())
@@ -403,6 +411,34 @@ try:
         updated = call("snapshot")["Snapshot"]["Profile"]
         assert updated["Theme"] == "dark" and updated["Local"]
         write("profile", rev, Target="local", Enabled=False, Version=updated["Version"])
+        def policy_edit(target, enabled, **fields):
+            current = call("snapshot")["Snapshot"]["Profile"]
+            return write("profile", rev, Target=target, Enabled=enabled, Version=current["Version"], **fields)
+        policy_edit("revoke-upload", True, error="rejected")
+        assert json.loads(cfg.read_text())["telemetry_upload_enabled"]
+        policy_edit("revoke-upload", False)
+        assert json.loads(cfg.read_text())["telemetry_upload_enabled"] is False
+        # Disposable Actions runner only. Never overwrite an existing startup value.
+        import winreg
+        run_key = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        value_name = "Yomori.Workspace." + workspace
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, run_key, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+            assert call("snapshot")["Snapshot"]["Profile"]["Policy"]["Startup"] == "off"
+            try:
+                winreg.SetValueEx(key, value_name, 0, winreg.REG_SZ, "fixture-other")
+                policy_edit("startup", True, Name="off", error="rejected")
+                assert winreg.QueryValueEx(key, value_name)[0] == "fixture-other"
+                winreg.DeleteValue(key, value_name)
+                policy_edit("startup", True, Name="off")
+                assert winreg.QueryValueEx(key, value_name)[0].lower() == f'"{server}" --workspace {workspace} --tray'.lower()
+                policy_edit("startup", False, Name="on")
+                assert call("snapshot")["Snapshot"]["Profile"]["Policy"]["Startup"] == "off"
+            finally:
+                try:
+                    winreg.DeleteValue(key, value_name)
+                except FileNotFoundError:
+                    pass
+        print("PASS local diagnostics, privacy revocation, conflicting and minimal sign-in commands", flush=True)
         assert json.loads(cfg.read_text())["other_pref"] == {"v": 7}
         close()
         # Add a reference and confirm a removal against the actual persisted revision.

@@ -20,6 +20,9 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
     private string? _preference;
     private readonly HashSet<string> _orphans = new(StringComparer.OrdinalIgnoreCase);
     public string Version { get; private set; } = "";
+    public bool? UploadChoice { get; private set; }
+    public bool WizardPending { get; }
+    public WorkspaceStartup Startup { get; }
     public bool Local => _value.LocalExecutionEnabled;
     public string UpdateChannel => _value.UpdateChannel;
     public bool ScriptMirror => _value.PreferMirrorChyanForScripts;
@@ -39,6 +42,10 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         _listeners = listeners;
         _id = Guid.ParseExact(Path.GetFileName(workspace.Root), "N");
         GitHubTokenStore.WorkspaceId = UpdateProxySecretStore.WorkspaceId = MirrorChyanUpdate.WorkspaceId = _id;
+        Startup = new(_id);
+        var marker = Path.Combine(workspace.Root, "init-wizard.json");
+        Workspace.CheckPath(marker);
+        WizardPending = new InitWizardState(marker).IsPending();
         var backups = Path.Combine(workspace.Root, "backups");
         if (Directory.Exists(backups)) CheckBackupTree(backups);
         _manager = new(Path.Combine(workspace.Root, "config.json"));
@@ -72,6 +79,9 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         if (data["workspace_orphans"] is { } orphaned)
             foreach (var id in orphaned.AsArray()) _orphans.Add(id!.GetValue<string>());
         _value = current;
+        UploadChoice = data.Any(p => p.Key.Equals("telemetry_upload_enabled", StringComparison.OrdinalIgnoreCase) ||
+            p.Key.Equals("telemetry_enabled", StringComparison.OrdinalIgnoreCase) || p.Key.Equals("telemetry_script_logs", StringComparison.OrdinalIgnoreCase) ||
+            p.Key.Equals("telemetry_consented", StringComparison.OrdinalIgnoreCase)) ? current.TelemetryUploadChoice : null;
         TaskLogModelProcess.InWorkspaceHost = true;
         TaskLogModel.SetEnabled(_value.UseTaskLogModel);
         Version = source.Digest!;
@@ -132,6 +142,8 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         var next = ConfigManager.SnapshotForSave(before);
         switch (preference)
         {
+            case "revoke-upload" when enabled == false: next.TelemetryUploadChoice = false; break;
+            case "startup" when enabled.HasValue: Startup.Set(enabled.Value, name); return;
             case "theme" when name is "system" or "dark" or "light": next.Theme = name; break;
             case "local" when enabled.HasValue: next.LocalExecutionEnabled = enabled.Value; break;
             case "script-mirror" when enabled.HasValue: next.PreferMirrorChyanForScripts = enabled.Value; break;

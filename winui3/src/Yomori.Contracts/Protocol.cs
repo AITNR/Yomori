@@ -2,9 +2,9 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 10, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 11, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
-    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages"];
+    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy"];
 }
 
 public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required);
@@ -29,8 +29,11 @@ public sealed record GpuView(Guid Binding, string Texture, string Sid, uint Widt
     string Phase, ulong Sequence = 0, string? Error = null);
 public sealed record SurfaceView(Guid Instance, string Channel, string Mode, string State, int Pid,
     long? Capture, bool Mounted, bool LoggedIn, string? Error);
+public sealed record WorkspacePolicy(string Startup, bool WizardPending, bool? UploadChoice, bool UploadActive,
+    string Mcp, int HostPid, DateTimeOffset Started, int Pending, int Viewers, bool AgentEnabled, bool DesktopEnabled);
+public sealed record OperationInfo(Guid Id, string Method, string State, string? Batch, string? Error);
 public sealed record ProfileView(string Version, string Theme, bool Local, bool ChannelNotices, bool Migrated,
-    ProfileChannel[] Channels, bool TaskNotices = false, bool LogModel = false, bool ModelInstalled = false, string UpdateChannel = "stable", bool ScriptMirror = false);
+    ProfileChannel[] Channels, bool TaskNotices = false, bool LogModel = false, bool ModelInstalled = false, string UpdateChannel = "stable", bool ScriptMirror = false, WorkspacePolicy? Policy = null);
 public sealed record CatalogItem(string Id, string Name, string Game, bool Download, bool Mirror, string[] Entries);
 public sealed record PackageView(Guid Operation, string? Project, string Phase, string Message, string? Version = null,
     string? Installed = null, string? Source = null, string[]? Programs = null, int Percent = 0);
@@ -58,4 +61,4 @@ public sealed record Request(Guid Id, Guid Epoch, Command Command);
 public sealed record Reply(Guid Id, Cursor Position, Fault? Error = null, Snapshot? Snapshot = null,
     Change[]? Changes = null, RunInfo? Run = null, RunInfo[]? History = null, Notice[]? Notices = null,
     string? ObjectId = null, long? Revision = null, string[]? Scripts = null, bool More = false, ImportPreview? Preview = null, CalendarView? Calendar = null, RemovalView? Removal = null,
-    ActivityInfo[]? Activity = null, ChannelTotals[]? Totals = null, SurfaceView? Surface = null, GpuView? Gpu = null, ScriptLine[]? Lines = null, CatalogItem[]? Catalog = null, PackageView? Package = null);
+    ActivityInfo[]? Activity = null, ChannelTotals[]? Totals = null, SurfaceView? Surface = null, GpuView? Gpu = null, ScriptLine[]? Lines = null, CatalogItem[]? Catalog = null, PackageView? Package = null, OperationInfo[]? Operations = null);

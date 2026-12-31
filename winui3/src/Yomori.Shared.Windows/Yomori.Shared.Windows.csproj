@@ -138,6 +138,7 @@
     <Compile Include="../Yomori.App/Services/GitHubTokenFormat.cs" Link="Production/Services/GitHubTokenFormat.cs" />
     <Compile Include="../Yomori.App/Services/CommandLine.cs" Link="Production/Services/CommandLine.cs" />
     <Compile Include="../Yomori.App/Services/LocalMcpAccess.cs" Link="Production/Services/LocalMcpAccess.cs" />
+    <Compile Include="../Yomori.App/Services/InitWizardState.cs" Link="Production/Services/InitWizardState.cs" />
     <Compile Include="../Yomori.App/Services/CalendarStore.cs" Link="Production/Services/CalendarStore.cs" />
     <Compile Include="../Yomori.App/Services/CalendarCoordinator.cs" Link="Production/Services/CalendarCoordinator.cs" />
     <Compile Include="../Yomori.App/Application/Scheduling/CalendarSchedule.cs" Link="Production/Application/Scheduling/CalendarSchedule.cs" />

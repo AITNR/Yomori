@@ -65,6 +65,9 @@ internal sealed partial class HostState : IDisposable
     private string? _warning;
     internal Guid Epoch { get; } = Guid.NewGuid();
     internal bool ShuttingDown { get; private set; }
+    private readonly DateTimeOffset _started = DateTimeOffset.UtcNow;
+    internal string McpMode { get; set; } = "off";
+    internal bool DesktopAllowed { get; private set; }
     internal bool? TrayInstalled { get; set; }
     internal bool TryExitWhenIdle()
     {
@@ -95,6 +98,7 @@ internal sealed partial class HostState : IDisposable
     {
         _workspace = workspace;
         _desktop = new WorkspaceDesktop(workspace);
+        DesktopAllowed = allowDesktop;
         _target = allowDesktop ? _desktop.ReadTarget() : null;
         _clock = clock;
         _allowLocal = allowLocal;
@@ -245,6 +249,12 @@ internal sealed partial class HostState : IDisposable
                 case "history":
                     var page = Runs.Skip(c.Offset).Take(Protocol.PageSize + 1).ToArray();
                     return new(id, Position, History: page.Take(Protocol.PageSize).ToArray(), More: page.Length > Protocol.PageSize);
+                case "diagnostics":
+                    var operations = _entries.Values.OrderByDescending(Unresolved).ThenBy(e => e.Intent.Operation)
+                        .Skip(c.Offset).Take(Protocol.PageSize + 1).ToArray();
+                    return new(id, Position, Operations: operations.Take(Protocol.PageSize).Select(e =>
+                        new OperationInfo(e.Intent.Operation, e.Intent.Method, Unresolved(e) ? "uncertain" : e.State,
+                            e.Run?.Batch, e.Error?.Code)).ToArray(), More: operations.Length > Protocol.PageSize);
                 case "notices":
                     return new(id, Position, Notices: _inbox.Center.Items.Select(n => new Notice(n.Id, n.Title, n.Body, n.IsRead, Inbox.RunOf(n))).ToArray());
                 case "preview-removal":
@@ -329,7 +339,9 @@ internal sealed partial class HostState : IDisposable
             TrayInstalled, _calendar.LastEdit(doc.Revision), first?.Channel, first?.Online == true, Desktop,
             agents, now.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
             new(_config.Version, _config.Theme, _config.Local, _config.ChannelNotices, _config.Migrated,
-                _config.Channels().Select(c => new ProfileChannel(c.Id, c.Name, c.Enabled, c.Credential, c.Host, c.Account, c.Width, c.Height)).ToArray(), _config.TaskNotices, _config.AnalyzeLogs, _config.ModelInstalled, _config.UpdateChannel, _config.ScriptMirror),
+                _config.Channels().Select(c => new ProfileChannel(c.Id, c.Name, c.Enabled, c.Credential, c.Host, c.Account, c.Width, c.Height)).ToArray(), _config.TaskNotices, _config.AnalyzeLogs, _config.ModelInstalled, _config.UpdateChannel, _config.ScriptMirror,
+                new(_config.Startup.Status(), _config.WizardPending, _config.UploadChoice, false, McpMode, Environment.ProcessId,
+                    _started, _entries.Values.Count(Unresolved), _surfaces.Values.Count(s => s.View.Mounted), _agent != null, DesktopAllowed)),
             _surfaces.Values.Select(s => s.View).ToArray(), _allowGraphics, _packages.View);
         return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);
     }
