@@ -4,10 +4,12 @@ using Yomori.Services;
 
 namespace Yomori.Backend.Windows;
 
-public sealed class LocalExecutor(Workspace workspace) : IExecutor
+public sealed class LocalExecutor(Workspace workspace, WorkspaceAgent? agent) : IExecutor
 {
     public async Task<Completion> ExecuteAsync(Work work, CancellationToken stop)
     {
+        if (work.Channel.Length != 0)
+            return agent == null ? new("failed", null, "代理入口未启用。") : await agent.ExecuteAsync(work, stop);
         foreach (var step in work.Steps)
         {
             await Task.Delay(TimeSpan.FromSeconds(step.WaitSeconds), stop);
@@ -58,8 +60,8 @@ public sealed class Inbox : INoticeSink
     {
         var title = result.State switch
         {
-            "completed" => "本机批次已完成", "stopped" => "本机批次已停止", "timeout" => "本机批次超时",
-            "uncertain" => "本机批次结果待核实", _ => "本机批次执行失败"
+            "completed" => "批次已完成", "stopped" => "批次已停止", "timeout" => "批次超时",
+            "uncertain" => "批次结果待核实", _ => "批次执行失败"
         };
         Center.Add(title, batch, AppNotificationKinds.Info);
         Center.Flush();

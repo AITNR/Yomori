@@ -2,8 +2,8 @@ using Yomori.Domain.Runs;
 
 namespace Yomori.Backend;
 
-public sealed record Launch(string File, int TimeoutMinutes, int WaitSeconds);
-public sealed record Work(string Batch, string Slot, string Claim, IReadOnlyList<Launch> Steps);
+public sealed record Launch(string File, int TimeoutMinutes, int WaitSeconds, string Name);
+public sealed record Work(string Batch, string Slot, string Claim, IReadOnlyList<Launch> Steps, string Channel, string? Generation, string? Command);
 public sealed record Completion(string State, int? ExitCode, string? Reason);
 public interface IExecutor
 {
@@ -40,11 +40,11 @@ public sealed class RunOwner(ICalendar calendar, IExecutor executor, TimeProvide
     {
         if (_current != null) throw new InvalidOperationException("已有运行中的批次。");
         var work = calendar.Claim(batch, slot, revision, automatic, clock.GetLocalNow());
-        var command = new RunCommandRequest(batch, "local", Guid.NewGuid().ToString("N"), null, false, work.Steps.Count);
+        var command = new RunCommandRequest(batch, work.Channel, work.Generation ?? Guid.NewGuid().ToString("N"), work.Command, work.Generation != null, work.Steps.Count);
         var ledger = new RunHostSettlementLedger<RunCommandRequest, Completion>(batch);
-        if (!ledger.TryRegister(command, command) || !ledger.TryReserveLaunch(command, "local", command.SessionId, null) ||
-            ledger.TakeWriteDirective(command, "local", command.SessionId, null) == null)
-            throw new InvalidOperationException("本机批次未取得派发许可。");
+        if (!ledger.TryRegister(command, command) || !ledger.TryReserveLaunch(command, work.Channel, command.SessionId, work.Command) ||
+            ledger.TakeWriteDirective(command, work.Channel, command.SessionId, work.Command) == null)
+            throw new InvalidOperationException("批次未取得派发许可。");
         beforeLaunch(work);
         calendar.Bind(work);
         var session = new Session(work, command, ledger, new CancellationTokenSource());
@@ -54,7 +54,7 @@ public sealed class RunOwner(ICalendar calendar, IExecutor executor, TimeProvide
             Completion result;
             try { result = await executor.ExecuteAsync(work, session.Stop.Token); }
             catch (OperationCanceledException) when (session.Stop.IsCancellationRequested) { result = new("stopped", null, null); }
-            catch (Exception) { result = new("uncertain", null, "无法确认本机进程状态，请核对后再启动。"); }
+            catch (Exception) { result = new("uncertain", null, "无法确认执行进程状态，请核对后再启动。"); }
             returnToOwner(batch, result);
         });
         return work;

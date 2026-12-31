@@ -8,6 +8,21 @@
     <ProjectReference Include="../Yomori.Core/Yomori.Core.csproj" />
     <InternalsVisibleTo Include="Yomori" />
     <InternalsVisibleTo Include="Yomori.Infrastructure.Windows" />
+    <Compile Include="../Yomori.App/Models/RdpModels.cs" Link="Production/Models/RdpModels.cs" />
+    <Compile Include="../Yomori.App/Models/RdpChannel.cs" Link="Production/Models/RdpChannel.cs" />
+    <Compile Include="../Yomori.App/Services/RuntimeStatsManager.cs" Link="Production/Services/RuntimeStatsManager.cs" />
+    <Compile Include="../Yomori.App/Helpers/FormatHelper.cs" Link="Production/Helpers/FormatHelper.cs" />
+    <Compile Include="../Yomori.App/Services/AgentProtocol.cs" Link="Production/Services/AgentProtocol.cs" />
+    <Compile Include="../Yomori.App/Services/AgentSessionServer.cs" Link="Production/Services/AgentSessionServer.cs" />
+    <Compile Include="../Yomori.App/Services/AgentKeyStore.cs" Link="Production/Services/AgentKeyStore.cs" />
+    <Compile Include="../Yomori.App/Services/RawLogArchive.cs" Link="Production/Services/RawLogArchive.cs" />
+    <Compile Include="../Yomori.App/Services/FrameTimings.cs" Link="Production/Services/FrameTimings.cs" />
+    <Compile Include="../Yomori.App/Services/WindowActivation.cs" Link="Production/Services/WindowActivation.cs" />
+    <Compile Include="../Yomori.App/Services/McpInputBatch.cs" Link="Production/Services/McpInputBatch.cs" />
+    <Compile Include="../Yomori.App/Models/TaskStallGuard.cs" Link="Production/Models/TaskStallGuard.cs" />
+    <Compile Include="../Yomori.App/Models/AgentVersionInfo.cs" Link="Production/Models/AgentVersionInfo.cs" />
+    <Compile Include="../Yomori.App/Services/SkySampleGate.cs" Link="Production/Services/SkySampleGate.cs" />
+    <Compile Include="../Yomori.App/Services/CodexObservationGuard.cs" Link="Production/Services/CodexObservationGuard.cs" />
     <Compile Include="../Yomori.App/Models/CalendarPlan.cs" Link="Production/Models/CalendarPlan.cs" />
     <Compile Include="../Yomori.App/Models/DailyOrchestration.cs" Link="Production/Models/DailyOrchestration.cs" />
     <Compile Include="../Yomori.App/Models/ChannelLaunchPolicy.cs" Link="Production/Models/ChannelLaunchPolicy.cs" />

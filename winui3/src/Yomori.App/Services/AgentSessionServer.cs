@@ -777,6 +777,12 @@ public sealed partial class AgentSessionServer : IDisposable
         }
     }
 
+    // A newly started Rust agent has no cached status before its first command.
+    internal bool IsUnusedSession(string generation) => _session is { IsFresh: true } session &&
+        session.Generation == generation && session.LastStatus == null && session.LastAck == null &&
+        string.IsNullOrEmpty(session.ActiveCommandId) && string.IsNullOrEmpty(session.LastCommandId) &&
+        string.IsNullOrEmpty(session.LastPhase);
+
     internal bool SupportsConditionalTerminal => _session is { IsFresh: true, ConditionalQueueTerminal: true };
 
     internal AckFrame? ReadConditionalAck(string generation, string id)

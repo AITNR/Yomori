@@ -223,6 +223,64 @@ try:
         assert edited["LastEdit"] is None and edited["Tasks"][0]["Name"] == "edit-0"
         close()
         print("PASS V2 preview, stale import, undo limit, restart, deletion and preserved claims", flush=True)
+        # Exercise the production agent server on loopback. The peer only inspects frames, never runs commands.
+        import base64
+        import hashlib
+        import hmac
+        import socket
+        with socket.socket() as reserve:
+            reserve.bind(("127.0.0.1", 0))
+            port = reserve.getsockname()[1]
+        key_bytes = os.urandom(32)
+        to64 = lambda b: base64.b64encode(b).decode("ascii")
+        (imported / "agent.key").write_text(to64(key_bytes))
+        (imported / "agent-target.json").write_text(json.dumps(dict(Channel="test", Account="fixture", Session=42, Port=port)))
+        command.append("--allow-agent")
+        boot(False)
+        remote = write("save-slot", edited["Revision"], Name=task, Channel="test")["ObjectId"]
+        revision = call("snapshot")["Snapshot"]["Revision"]
+        write("start", revision, Target=remote, error="rejected")
+        assert not json.loads((imported / calendar).read_text(encoding="utf-8-sig"))["Runs"]
+        with socket.create_connection(("127.0.0.1", port), 5) as peer, peer.makefile("rb") as reader:
+            def send(kind, ident="", **data):
+                peer.sendall((json.dumps(dict(type=kind, id=ident, **data)) + "\n").encode())
+
+            def status(ident, phase, outcome=""):
+                send("status", ident, agentUser="fixture", machine=os.environ["COMPUTERNAME"], phase=phase, terminalOutcome=outcome)
+
+            challenge = json.loads(reader.readline())
+            nonce = os.urandom(32)
+            mac = hmac.new(key_bytes, base64.b64decode(challenge["nonce"]) + nonce, hashlib.sha256).digest()
+            send("auth", mac=to64(mac), agentNonce=to64(nonce))
+            send("hello", impl="rust", agentVersion="3.2.29", user="fixture", sessionId=42, integrity="high",
+                 pid=os.getpid(), conditionalQueueTerminal=True)
+            assert json.loads(reader.readline())["type"] == "hello_ok"
+            # A fresh Rust agent does not send a synthetic idle frame.
+            until(lambda: call("snapshot")["Snapshot"]["AgentOnline"], bool)
+            for outcome in ("completed", "stopped", "uncertain"):
+                op = uuid.uuid4().hex
+                remote_run = write("start", revision, Target=remote, op=op)["Run"]
+                packet = json.loads(reader.readline())
+                ident = remote_run["CommandId"]
+                assert packet["type"] == "command" and packet["id"] == ident and len(packet["tasks"]) == 1
+                assert remote_run["Channel"] == "test" and remote_run["Generation"]
+                if outcome == "uncertain":
+                    peer.shutdown(socket.SHUT_RDWR)
+                else:
+                    send("ack", ident, ok=True)
+                    status("other", "done", "completed")
+                    assert write("start", revision, Target=remote, op=op)["Run"] == remote_run
+                    if outcome == "stopped":
+                        call("stop", Target=remote_run["Batch"])
+                        stop = json.loads(reader.readline())
+                        assert stop["type"] == "stop" and stop["id"] == ident
+                        status(ident, "stopped", "cancelled")
+                    else:
+                        status(ident, "done", "completed")
+                until(lambda: call("history")["History"][0], lambda r: r["State"] == outcome)
+            write("start", revision, Target=remote, error="busy")
+        close()
+        print("PASS agent loopback: offline before claim, ACK, stale terminal, conditional stop, lost connection", flush=True)
     finally:
         if process and process.poll() is None:
             process.kill()

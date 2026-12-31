@@ -38,6 +38,21 @@
 
   <ItemGroup>
     <ProjectReference Include="../Yomori.Shared.Windows/Yomori.Shared.Windows.csproj" />
+    <Compile Remove="Models/RdpModels.cs" />
+    <Compile Remove="Models/RdpChannel.cs" />
+    <Compile Remove="Services/RuntimeStatsManager.cs" />
+    <Compile Remove="Helpers/FormatHelper.cs" />
+    <Compile Remove="Services/AgentProtocol.cs" />
+    <Compile Remove="Services/AgentSessionServer.cs" />
+    <Compile Remove="Services/AgentKeyStore.cs" />
+    <Compile Remove="Services/RawLogArchive.cs" />
+    <Compile Remove="Services/FrameTimings.cs" />
+    <Compile Remove="Services/WindowActivation.cs" />
+    <Compile Remove="Services/McpInputBatch.cs" />
+    <Compile Remove="Models/TaskStallGuard.cs" />
+    <Compile Remove="Models/AgentVersionInfo.cs" />
+    <Compile Remove="Services/SkySampleGate.cs" />
+    <Compile Remove="Services/CodexObservationGuard.cs" />
     <Compile Remove="Models/CalendarPlan.cs" />
     <Compile Remove="Models/DailyOrchestration.cs" />
     <Compile Remove="Models/ChannelLaunchPolicy.cs" />

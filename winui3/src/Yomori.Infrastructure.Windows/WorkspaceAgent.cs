@@ -1,0 +1,128 @@
+using System.Diagnostics;
+using Yomori.Models;
+using Yomori.Services;
+
+namespace Yomori.Backend.Windows;
+
+// This opt-in listener never deploys an agent, opens a desktop, or reads the ordinary installation's keys.
+public sealed class WorkspaceAgent : IDisposable
+{
+    private sealed record Target(string Channel, string Account, int Session, int Port);
+    private readonly Target _target;
+    private readonly AgentSessionServer _server;
+    private readonly FileStream _key;
+    private readonly CancellationTokenSource _closed = new();
+    private readonly Workspace _workspace;
+    private readonly Task _drain;
+    public string Channel => _target.Channel;
+    public bool Online => _server.IsOnline;
+    public WorkspaceAgent(Workspace workspace)
+    {
+        _workspace = workspace;
+        _target = Workspace.Load<Target>(Path.Combine(workspace.Root, "agent-target.json"));
+        if (string.IsNullOrWhiteSpace(Channel) || Channel.Length > 64 || Channel == "local" ||
+            Channel.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_')) || _target.Session <= 0 ||
+            _target.Port is < 1024 or > 65535 || string.IsNullOrWhiteSpace(_target.Account))
+            throw new InvalidDataException("独立通道配置不完整。");
+        var key = Path.Combine(workspace.Root, "agent.key");
+        Workspace.CheckPath(key);
+        _key = File.Open(key, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            var material = AgentKeyStore.ReadKey(key);
+            if (material == null || Convert.FromBase64String(material).Length != 32)
+                throw new InvalidDataException("独立通道密钥无效。");
+            _server = new AgentSessionServer(_target.Port, _target.Account, key, _ => { }, Channel);
+            _server.Start();
+            _drain = DrainAsync();
+        }
+        catch { _key.Dispose(); throw; }
+    }
+    // Snapshot-based control uses the latest status. Drain the legacy channels even when no UI is attached.
+    private async Task DrainAsync()
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(100));
+            while (await timer.WaitForNextTickAsync(_closed.Token))
+            {
+                while (_server.Statuses.TryRead(out _)) { }
+                while (_server.Stats.TryRead(out _)) { }
+                while (_server.Shots.TryRead(out _)) { }
+                while (_server.Logs.TryRead(out _)) { }
+            }
+        }
+        catch (OperationCanceledException) when (_closed.IsCancellationRequested) { }
+    }
+    public string Check(string channel)
+    {
+        var generation = _server.CurrentGeneration;
+        var status = _server.LastStatus;
+        var ready = status == null ? generation != null && _server.IsUnusedSession(generation) :
+            status.SourceGeneration == generation && status.Phase is ("idle" or "done" or "stopped" or "error") &&
+            string.Equals(status.AgentUser, _target.Account, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(status.Machine, Environment.MachineName, StringComparison.OrdinalIgnoreCase);
+        if (Channel != channel || generation == null || !_server.SupportsConditionalTerminal ||
+            _server.Implementation != "rust" || _server.Integrity != "high" ||
+            _server.CurrentWindowsSession(generation) != _target.Session || !ready ||
+            !_server.IsCurrentGeneration(generation))
+            throw new InvalidOperationException("目标代理离线、忙碌或会话和能力不匹配，请核对独立通道。");
+        return generation;
+    }
+    public async Task<Completion> ExecuteAsync(Work work, CancellationToken stop)
+    {
+        var id = work.Command!;
+        var generation = work.Generation!;
+        var command = new CommandFrame { Id = id, CreatedAt = DateTimeOffset.Now.ToString("O"),
+            ControllerUser = Environment.UserName, EnableTimeoutScreenshot = false };
+        try
+        {
+            if (Check(work.Channel) != generation) return new("failed", null, "目标会话已改变，未派发。");
+            foreach (var step in work.Steps)
+            {
+                var file = _workspace.ApprovedPath(Path.GetFileName(step.File));
+                if (file != step.File) return new("failed", null, "程序身份已改变，未派发。");
+                command.Tasks.Add(new TaskConfig { ScriptPath = file, Name = step.Name, ChannelId = Channel,
+                    WaitSeconds = step.WaitSeconds, CloseGameOnScriptExit = false, TimeoutMinutes = step.TimeoutMinutes,
+                    Order = command.Tasks.Count + 1 });
+            }
+        }
+        catch (InvalidOperationException e) { return new("failed", null, e.Message); }
+        stop.ThrowIfCancellationRequested();
+        if (!_server.SendCommand(command, out _, generation)) return Unknown("代理写入未确认。");
+        var sent = Stopwatch.GetTimestamp();
+        long? stopped = null;
+        while (true)
+        {
+            if (!_server.IsCurrentGeneration(generation)) return Unknown("派发后代理连接已改变。");
+            var ack = _server.ReadConditionalAck(generation, id);
+            if (ack is { Ok: false }) return new("failed", null, "代理拒绝命令。");
+            var status = _server.LastStatus;
+            if (status?.SourceGeneration == generation && status.Id == id && _server.IsCurrentGeneration(generation) &&
+                string.Equals(status.AgentUser, _target.Account, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(status.Machine, Environment.MachineName, StringComparison.OrdinalIgnoreCase))
+            {
+                if ((status.Phase, status.TerminalOutcome) == ("done", "completed")) return new("completed", null, null);
+                if ((status.Phase, status.TerminalOutcome) == ("stopped", "cancelled")) return new("stopped", null, null);
+                if ((status.Phase, status.TerminalOutcome) == ("error", "failed")) return new("failed", null, "代理报告执行失败。");
+            }
+            if (stop.IsCancellationRequested && stopped == null)
+            {
+                if (!_server.SendConditionalStop(generation, id)) return Unknown("停止请求未确认。");
+                stopped = Stopwatch.GetTimestamp();
+            }
+            if (stopped is long at && Stopwatch.GetElapsedTime(at).TotalSeconds > 15) return Unknown("未收到停止终态。");
+            if (stopped == null && ack == null && Stopwatch.GetElapsedTime(sent).TotalSeconds > 15) return Unknown("未收到命令回执。");
+            await Task.Delay(100);
+        }
+        static Completion Unknown(string reason) => new("uncertain", null, reason + "请核实原进程，不要重新派发。");
+    }
+    public void Dispose()
+    {
+        _closed.Cancel();
+        _server.Dispose();
+        _drain.GetAwaiter().GetResult();
+        _closed.Dispose();
+        _key.Dispose();
+    }
+}

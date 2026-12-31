@@ -4,17 +4,18 @@ using Yomori.Contracts;
 using Yomori.Host;
 using Yomori.Transport;
 
-if (args.Length is < 2 or > 4 || args[0] != "--workspace" || !Guid.TryParse(args[1], out var workspaceId) ||
-    workspaceId == Guid.Empty || args.Skip(2).Any(a => a is not ("--allow-local" or "--tray")) || args.Skip(2).Distinct().Count() != args.Length - 2)
+if (args.Length is < 2 or > 5 || args[0] != "--workspace" || !Guid.TryParse(args[1], out var workspaceId) ||
+    workspaceId == Guid.Empty || args.Skip(2).Any(a => a is not ("--allow-local" or "--tray" or "--allow-agent")) || args.Skip(2).Distinct().Count() != args.Length - 2)
 {
-    Console.Error.WriteLine("Yomori.Host --workspace <GUID> [--allow-local] [--tray]");
+    Console.Error.WriteLine("Yomori.Host --workspace <GUID> [--allow-local] [--tray] [--allow-agent]");
     return 2;
 }
 try
 {
     using var installation = new FileStream(Environment.ProcessPath!, FileMode.Open, FileAccess.Read, FileShare.Read);
     using var workspace = new Workspace(workspaceId);
-    var state = new HostState(workspace, args.Contains("--allow-local"), TimeProvider.System);
+    using var agent = args.Contains("--allow-agent") ? new WorkspaceAgent(workspace) : null;
+    var state = new HostState(workspace, args.Contains("--allow-local"), TimeProvider.System, agent);
     var name = LocalPipe.Name(workspaceId, AppContext.BaseDirectory);
     using var closing = new CancellationTokenSource();
     using var tray = args.Contains("--tray") ? new WorkspaceTray(workspaceId, () =>

@@ -4,7 +4,7 @@ public static class Protocol
 {
     public const int Major = 1, Minor = 1, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
-    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2"];
+    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1"];
 }
 
 public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required);
@@ -15,10 +15,10 @@ public sealed record SlotInfo(string Id, string? Time, string[] Tasks, string[] 
 public sealed record Settings(long Revision, bool Notifications);
 public sealed record Notice(string Id, string Title, string Message, bool Read);
 public sealed record RunInfo(Guid Operation, string Batch, string Slot, string State, DateTimeOffset Started,
-    DateTimeOffset? Finished = null, int? ExitCode = null, string? Reason = null, string? Claim = null);
+    DateTimeOffset? Finished = null, int? ExitCode = null, string? Reason = null, string? Claim = null, string Channel = "", string? CommandId = null, string? Generation = null);
 public sealed record Snapshot(Cursor Position, long Revision, bool Automatic, Settings Settings,
     TaskInfo[] Tasks, SlotInfo[] Today, RunInfo? Active, RunInfo? Latest, int Unread, bool Maintenance, string? Warning,
-    Guid? Unresolved = null, bool CanRunLocal = false, bool? TrayInstalled = null, Guid? LastEdit = null);
+    Guid? Unresolved = null, bool CanRunLocal = false, bool? TrayInstalled = null, Guid? LastEdit = null, string? AgentChannel = null, bool AgentOnline = false);
 public sealed record ImportPreview(string Digest, int Tasks, int Slots);
 public sealed record Change(long Sequence, string Kind, string? Id);
 public sealed record Fault(string Code, string Stage, string Message, string Action, bool MayHaveApplied = false);
@@ -26,7 +26,7 @@ public sealed record Fault(string Code, string Stage, string Message, string Act
 // A request ID correlates a single reply. A write keeps its operation ID across connections.
 public sealed record Command(string Method, Guid Operation = default, long Revision = -1, string? Target = null,
     string? Name = null, string? Executable = null, string? Time = null, bool? Enabled = null,
-    Cursor? After = null, int Offset = 0);
+    Cursor? After = null, int Offset = 0, string? Channel = null);
 public sealed record Request(Guid Id, Guid Epoch, Command Command);
 public sealed record Reply(Guid Id, Cursor Position, Fault? Error = null, Snapshot? Snapshot = null,
     Change[]? Changes = null, RunInfo? Run = null, RunInfo[]? History = null, Notice[]? Notices = null,

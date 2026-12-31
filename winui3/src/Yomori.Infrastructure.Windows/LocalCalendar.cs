@@ -6,7 +6,7 @@ using Yomori.UseCases.Scheduling;
 
 namespace Yomori.Backend.Windows;
 
-public sealed partial class LocalCalendar(Workspace workspace) : ICalendar
+public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, WorkspaceAgent? agent) : ICalendar
 {
     private readonly Workspace _workspace = workspace;
     private readonly string _directory = workspace.Root;
@@ -35,19 +35,20 @@ public sealed partial class LocalCalendar(Workspace workspace) : ICalendar
         library.Save();
         return library.SelectedId ?? throw new InvalidDataException("任务未保存。");
     }
-    public string SaveSlot(long revision, string? slotId, string? taskId, string? time, bool? enabled)
+    public string SaveSlot(long revision, string? slotId, string? taskId, string? time, bool? enabled, string channel)
     {
         var doc = Read();
         if (doc.Revision != revision || !doc.Library.Any(t => t.Id == taskId && !t.Archived))
             throw new InvalidOperationException("任务不存在或修订已改变。");
         if (time != null && !TimeOnly.TryParseExact(time, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out _))
             throw new InvalidOperationException("时段必须使用 HH:mm。");
+        if (channel.Length != 0 && channel != agent?.Channel) throw new InvalidOperationException("未启用此独立通道。");
         var slot = slotId == null ? new CalendarSlot() : doc.Daily.Single(s => s.Id == slotId);
-        if (slotId != null && (slot.Queues.Count != 1 || slot.Queues[0].ChannelId != "" || slot.Queues[0].Entries.Count != 1))
+        if (slotId != null && (slot.Queues.Count != 1 || slot.Queues[0].ChannelId != channel || slot.Queues[0].Entries.Count != 1))
             throw new InvalidOperationException("无法用单任务修改覆盖多通道或多任务时段。");
         if (slotId == null)
         {
-            slot.Queues.Add(new CalendarQueue { Entries = [new CalendarEntry { WaitSeconds = 0 }] });
+            slot.Queues.Add(new CalendarQueue { ChannelId = channel, Entries = [new CalendarEntry { WaitSeconds = 0 }] });
             doc.Daily.Add(slot);
         }
         slot.Time = time;
@@ -76,8 +77,12 @@ public sealed partial class LocalCalendar(Workspace workspace) : ICalendar
             CalendarExecutionScope.Date, out var selected);
         if (error != null || selected == null) throw new InvalidOperationException(error ?? "时段无效。");
         var queues = selected.Queues.Where(q => q.Enabled).ToList();
-        if (queues.Count != 1 || queues[0].ChannelId != "" || queues[0].Finish != "keep")
-            throw new InvalidOperationException("此运行入口仅支持本机队列，未派发其他通道。");
+        if (queues.Count != 1 || queues[0].Finish != "keep")
+            throw new InvalidOperationException("一次只支持一条保留连接的队列。");
+        var channel = queues[0].ChannelId;
+        if (channel.Length == 0 && !allowLocal) throw new InvalidOperationException("未授权本机运行。");
+        string? generation = channel.Length == 0 ? null : agent?.Check(channel)
+            ?? throw new InvalidOperationException("独立通道未启用。");
         var steps = new List<Launch>();
         foreach (var entry in queues[0].Entries.Where(x => x.Enabled))
         {
@@ -92,17 +97,17 @@ public sealed partial class LocalCalendar(Workspace workspace) : ICalendar
             var path = _workspace.ApprovedPath(Path.GetFileName(task.ScriptPath));
             if (!string.Equals(task.ScriptPath, path, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("脚本不在当前工作区。");
-            steps.Add(new(path, task.TimeoutMinutes, entry.WaitSeconds));
+            steps.Add(new(path, task.TimeoutMinutes, entry.WaitSeconds, task.Name));
         }
         if (steps.Count == 0) throw new InvalidOperationException("没有启用的任务。");
         var claims = CalendarSchedule.Claim<CalendarQueue>(queues, today, selected, now, q => q.ChannelId,
-            q => q.Entries.Where(e => e.Enabled).Select(e => e.TaskId), _ => "本机",
+            q => q.Entries.Where(e => e.Enabled).Select(e => e.TaskId), _ => channel.Length == 0 ? "本机" : channel,
             pending => CalendarCoordinator.TryClaimMany(_store, pending, revision, automatic));
         if (claims.Claims.Count != 1) throw new InvalidOperationException("本时段已认领或计划已改变。");
         var run = claims.Claims[0].Run;
-        if (!CalendarCoordinator.CanContinueClaim(Read(), revision, run.Token, today, slot, "", batch))
+        if (!CalendarCoordinator.CanContinueClaim(Read(), revision, run.Token, today, slot, channel, batch))
             throw new InvalidDataException("认领已失效。");
-        return new(batch, slot, run.Token, steps);
+        return new(batch, slot, run.Token, steps, channel, generation, generation == null ? null : Guid.NewGuid().ToString("N"));
     }
     public void Bind(Work work)
     {

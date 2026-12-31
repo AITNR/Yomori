@@ -23,6 +23,8 @@ internal sealed partial class WorkspaceWindow : Window
     private readonly ContentControl _commands = new() { IsEnabled = false, HorizontalContentAlignment = HorizontalAlignment.Stretch };
     private readonly ContentControl _startup = new() { HorizontalContentAlignment = HorizontalAlignment.Stretch };
     private readonly StackPanel _launch = new() { Spacing = 8 };
+    private readonly ComboBox _channel = new() { Header = "新增时段的执行通道", Width = 240 };
+    private readonly ToggleSwitch _agent = new() { Header = "启用独立会话代理通道" };
     private readonly ComboBox _scripts = new() { Header = "工作区脚本", Width = 260 };
     private readonly ComboBox _tasks = new() { Header = "任务库", Width = 260 };
     private readonly ComboBox _slots = new() { Header = "今天的时段", Width = 260 };
@@ -58,6 +60,8 @@ internal sealed partial class WorkspaceWindow : Window
         body.Children.Add(_startup);
         _launch.Children.Add(_allow);
         _launch.Children.Add(Text(13, "仅授权后端启动时 scripts 中已有的程序。请先确认整个目录可信，添加或更新程序后需重新启动后端并授权。"));
+        _launch.Children.Add(_agent);
+        _launch.Children.Add(Text(13, "仅适用于已单独配置 agent-target.json 和 agent.key 的工作区。启用后可以向指定的本机 Windows 会话派发程序，不会部署代理或建立桌面连接。"));
         _launch.Children.Add(ButtonFor("启动独立后端", LaunchAsync));
         _commands.Content = _online;
         body.Children.Add(_commands);
@@ -65,7 +69,8 @@ internal sealed partial class WorkspaceWindow : Window
         _online.Children.Add(Row(_name, _scripts));
         _online.Children.Add(Row(ButtonFor("添加任务", () => SaveTaskAsync(false)), ButtonFor("保存所选任务", () => SaveTaskAsync(true)),
             ButtonFor("放弃草稿", DiscardAsync)));
-        _online.Children.Add(Row(_tasks, _time, ButtonFor("添加时段", AddSlotAsync)));
+        _online.Children.Add(Row(_tasks, _time));
+        _online.Children.Add(Row(_channel, ButtonFor("添加时段", AddSlotAsync)));
         _online.Children.Add(Row(_slots, ButtonFor("启动所选时段", StartAsync), ButtonFor("停止当前批次", StopAsync)));
         _online.Children.Add(Row(ButtonFor("撤销上次编排", UndoAsync), ButtonFor("删除所选任务", () => DeleteAsync(true)),
             ButtonFor("删除每日时段", () => DeleteAsync(false)), ButtonFor("导入 V2 副本", ImportAsync)));
@@ -183,12 +188,17 @@ internal sealed partial class WorkspaceWindow : Window
         {
             var selectedTask = SelectedTask?.Id;
             var selectedScript = _scripts.SelectedItem as string;
+            var channelIndex = _channel.SelectedIndex;
+            var channel = channelIndex == 1 ? _view?.AgentChannel : null;
+            _channel.ItemsSource = view.AgentChannel is string remote ? new[] { "本机", remote } : new[] { "本机" };
+            _channel.SelectedIndex = first ? 0 : channel == null ? channelIndex : channel == view.AgentChannel ? 1 : -1;
             var selectedSlot = _slots.SelectedIndex >= 0 ? _view?.Today.ElementAtOrDefault(_slots.SelectedIndex)?.Id : null;
             bool first = _view == null;
             _view = view;
             _connected = true;
             _launch.Visibility = Visibility.Collapsed;
             _state.Text = $"日历修订 {view.Revision}  ·  " + (view.Active is { } run ? $"正在执行 {run.Batch}" : "空闲") +
+                (view.AgentChannel is string target ? $"  ·  {target} 代理{(view.AgentOnline ? "在线" : "离线")}" : "") +
                 (view.TrayInstalled == false ? "  ·  托盘不可用，请保留工作区标识以便重连。" : "") +
                 (view.CanRunLocal ? "  ·  已授权本机执行" : "") + (view.Maintenance ? "  ·  维护中" : "") + (view.Warning == null ? "" : "  ·  " + view.Warning) +
                 (response.More ? "  ·  仅显示前 50 项" : "");
@@ -196,7 +206,7 @@ internal sealed partial class WorkspaceWindow : Window
             _scripts.SelectedItem = selectedScript;
             _tasks.ItemsSource = view.Tasks.Select(t => t.Name).ToArray();
             _tasks.SelectedIndex = first && view.Tasks.Length > 0 ? 0 : Array.FindIndex(view.Tasks, t => t.Id == selectedTask);
-            _slots.ItemsSource = view.Today.Select(s => (s.Time ?? "手动") + " · " + string.Join("、",
+            _slots.ItemsSource = view.Today.Select(s => (s.Channels.FirstOrDefault() is { Length: > 0 } ch ? ch : "本机") + " · " + (s.Time ?? "手动") + " · " + string.Join("、",
                 s.Tasks.Select(id => view.Tasks.FirstOrDefault(t => t.Id == id)?.Name ?? id))).ToArray();
             _slots.SelectedIndex = first && view.Today.Length > 0 ? 0 : Array.FindIndex(view.Today, s => s.Id == selectedSlot);
             _history.Text = history.Length == 0 ? "暂无运行记录" : string.Join(Environment.NewLine, history.Take(8).Select(r =>
@@ -266,6 +276,7 @@ internal sealed partial class WorkspaceWindow : Window
             ArgumentList = { "--workspace", _id.ToString("N") } };
         start.ArgumentList.Add("--tray");
         if (_allow.IsOn) start.ArgumentList.Add("--allow-local");
+        if (_agent.IsOn) start.ArgumentList.Add("--allow-agent");
         using var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动后端。");
         await RefreshAsync();
         _message.Text = "已接入独立后端。";
@@ -282,9 +293,11 @@ internal sealed partial class WorkspaceWindow : Window
     private async Task AddSlotAsync()
     {
         var task = SelectedTask ?? throw new InvalidOperationException("请先选择任务。");
+        if (_channel.SelectedIndex < 0) throw new InvalidOperationException("执行通道已改变，请重新选择。");
+        var channel = _channel.SelectedIndex == 1 ? View.AgentChannel : null;
         var revision = _slotRevision ?? View.Revision;
         var reply = await SendAsync(new("save-slot", Guid.NewGuid(), revision, Name: task.Id,
-            Time: string.IsNullOrWhiteSpace(_time.Text) ? null : _time.Text.Trim()));
+            Time: string.IsNullOrWhiteSpace(_time.Text) ? null : _time.Text.Trim(), Channel: channel));
         if (_taskRevision == revision) _taskRevision = reply.Revision;
         ClearDrafts(task: false, slot: true);
         _slots.SelectedIndex = Array.FindIndex(View.Today, s => s.Id == reply.ObjectId);

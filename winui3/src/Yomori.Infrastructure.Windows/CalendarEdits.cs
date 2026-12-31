@@ -24,7 +24,7 @@ public sealed partial class LocalCalendar
     }
     public Guid? LastEdit(long revision) => UndoAt(revision).Steps.LastOrDefault()?.Operation;
     public string? Edit(Guid operation, long revision, string method, string? target, string? name,
-        string? executable, string? time, bool? enabled)
+        string? executable, string? time, bool? enabled, string channel)
     {
         var before = Read();
         if (before.Revision != revision) throw new InvalidOperationException("编排已改变，请刷新。");
@@ -34,7 +34,7 @@ public sealed partial class LocalCalendar
         switch (method)
         {
             case "save-task": result = SaveTask(revision, target, name, executable); break;
-            case "save-slot": result = SaveSlot(revision, target, name, time, enabled); break;
+            case "save-slot": result = SaveSlot(revision, target, name, time, enabled, channel); break;
             case "delete-task":
                 var library = new TaskLibrarySession(_store);
                 if (library.Document.Revision != revision) throw new InvalidOperationException("任务库已改变。");

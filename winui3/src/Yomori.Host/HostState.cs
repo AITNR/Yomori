@@ -21,6 +21,8 @@ internal sealed class HostState
     private readonly Dictionary<Guid, Entry> _entries = new();
     private readonly Queue<Change> _tail = new();
     private readonly bool _allowLocal;
+    private readonly WorkspaceAgent? _agent;
+    private bool _online;
     private readonly string _settingsPath, _holdPath;
     private Settings _settings;
     private long _sequence;
@@ -49,14 +51,15 @@ internal sealed class HostState
         .Select(e => Unresolved(e) ? e.Run! with { State = "uncertain", Finished = null, ExitCode = null } : e.Run!)
         .OrderByDescending(r => r.Started);
 
-    internal HostState(Workspace workspace, bool allowLocal, TimeProvider clock)
+    internal HostState(Workspace workspace, bool allowLocal, TimeProvider clock, WorkspaceAgent? agent)
     {
         _workspace = workspace;
         _clock = clock;
         _allowLocal = allowLocal;
-        if (allowLocal) workspace.AuthorizeInstalledPrograms();
-        _calendar = new(workspace);
-        _owner = new(_calendar, new LocalExecutor(workspace), clock);
+        _agent = agent;
+        if (allowLocal || agent != null) workspace.AuthorizeInstalledPrograms();
+        _calendar = new(workspace, allowLocal, agent);
+        _owner = new(_calendar, new LocalExecutor(workspace, agent), clock);
         _inbox = new(workspace);
         _settingsPath = Path.Combine(workspace.Root, "host-settings.json");
         _holdPath = Path.Combine(workspace.Root, "recovery-hold.json");
@@ -107,7 +110,7 @@ internal sealed class HostState
             if (request.Epoch != Epoch) return Failure(id, "resync", "identity", "后端已重启。", "请重新读取快照。");
             if (ShuttingDown) return Failure(id, "closing", "admission", "后端正在退出。", "请稍后重连。");
             if (id == Guid.Empty || c == null || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
-                c.Target?.Length > 160 || c.Name?.Length > 120 || c.Executable?.Length > 180 || c.Time?.Length > 5)
+                c.Channel?.Length > 64 || c.Target?.Length > 160 || c.Name?.Length > 120 || c.Executable?.Length > 180 || c.Time?.Length > 5)
                 return Failure(id, "invalid", "request", "无效请求。", "请核对参数。");
             switch (c.Method)
             {
@@ -189,7 +192,7 @@ internal sealed class HostState
             slots.Skip(offset).Take(Protocol.PageSize).Select(s => new SlotInfo(s.Id, s.Time,
                 s.Queues.SelectMany(q => q.Entries).Select(e => e.TaskId).ToArray(), s.Queues.Select(q => q.ChannelId).ToArray())).ToArray(),
             _active is Guid active ? _entries[active].Run : null, Runs.FirstOrDefault(), _inbox.Center.UnreadCount,
-            _maintenance, _warning ?? (_allowLocal ? null : "未授权运行本机程序。"), FirstUnresolved, _allowLocal, TrayInstalled, _calendar.LastEdit(doc.Revision));
+            _maintenance, _warning ?? (_allowLocal ? null : "未授权运行本机程序。"), FirstUnresolved, _allowLocal, TrayInstalled, _calendar.LastEdit(doc.Revision), _agent?.Channel, _agent?.Online == true);
         return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);
     }
     private Reply Busy(Guid id) => Failure(id, "busy", "admission", "当前有任务或处于维护状态。", "请先核对当前批次及维护状态。");
@@ -199,7 +202,7 @@ internal sealed class HostState
         if (_entries.TryGetValue(c.Operation, out var prior))
             return prior.Intent == c ? Describe(id, prior) : Failure(id, "conflict", "admission", "操作 ID 与原参数冲突。", "请先查询原操作。");
         if (_maintenance || _blocked || (_active != null && c.Method != "read-notice")) return Busy(id);
-        if (c.Method == "start" && !_allowLocal)
+        if (c.Method == "start" && !_allowLocal && _agent == null)
             return Failure(id, "denied", "preflight", "此实例禁止启动程序。", "请核对工作区和脚本后显式授权本机执行。");
         long revision = c.Method == "settings" ? _settings.Revision : _calendar.Revision;
         if (c.Method != "read-notice" && c.Revision != revision)
@@ -217,7 +220,7 @@ internal sealed class HostState
             {
                 case "save-task": case "save-slot": case "automatic": case "undo":
                 case "delete-task": case "delete-slot": case "import-calendar":
-                    key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled);
+                    key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled, c.Channel ?? "");
                     break;
                 case "settings":
                     var settings = new Settings(checked(revision + 1), c.Enabled ?? throw new InvalidOperationException("缺少开关值。"));
@@ -233,7 +236,8 @@ internal sealed class HostState
                     var batch = Guid.NewGuid().ToString("N");
                     _owner.Start(batch, c.Target ?? "", revision, automatic, work =>
                     {
-                        entry = entry with { Run = new(c.Operation, batch, work.Slot, "running", _clock.GetUtcNow(), Claim: work.Claim),
+                        entry = entry with { Run = new(c.Operation, batch, work.Slot, "running", _clock.GetUtcNow(), Claim: work.Claim,
+                            Channel: work.Channel, CommandId: work.Command, Generation: work.Generation),
                             State = "running", ObjectId = batch, Revision = revision };
                         Save(entry);
                     }, (b, result) => _ = FinishAsync(b, result));
@@ -280,7 +284,8 @@ internal sealed class HostState
         await _gate.WaitAsync(ct);
         try
         {
-            if (!_maintenance && !_blocked && !ShuttingDown && _allowLocal)
+            if (_agent != null && _online != _agent.Online) { _online = _agent.Online; Changed("agent", _agent.Channel); }
+            if (!_maintenance && !_blocked && !ShuttingDown && (_allowLocal || _agent != null))
                 await _calendar.AdvanceAsync(_clock.GetLocalNow(), (slot, revision) =>
                 {
                     var reply = Write(Guid.NewGuid(), new Command("start", Guid.NewGuid(), revision, slot), true);
