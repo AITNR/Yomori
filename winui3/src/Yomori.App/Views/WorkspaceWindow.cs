@@ -83,7 +83,8 @@ internal sealed partial class WorkspaceWindow : Window
         _launch.Children.Add(ButtonFor("启动独立后端", LaunchAsync));
         _commands.Content = _online;
         body.Children.Add(_commands);
-        _online.Children.Add(ButtonFor("工作区首页", OpenHomeAsync));
+        _online.Children.Add(Row(ButtonFor("工作区首页", OpenHomeAsync), ButtonFor("工作区引导", ShowWorkspaceWizardAsync)));
+        _online.Children.Add(_setupStatus);
         AddProfileControls();
         AddPackageControls();
         _online.Children.Add(Text(20, "任务与日历"));
@@ -290,6 +291,14 @@ internal sealed partial class WorkspaceWindow : Window
                 (n.Read ? "" : "●  ") + n.Title + "  " + n.Message));
         }
         finally { _rendering = false; }
+        bool pending = view.Profile?.Policy?.WizardPending == true;
+        _setupStatus.Text = pending ? "尚未完成引导。可查看和编辑安排，后台不会执行任务、连接画面或安装脚本。" : "";
+        _setupStatus.Visibility = pending ? Visibility.Visible : Visibility.Collapsed;
+        if (pending && !view.Maintenance && !view.Unresolved.HasValue && _offeredWizard != view.Position.Epoch && Content.XamlRoot != null)
+        {
+            _offeredWizard = view.Position.Epoch;
+            await ShowWorkspaceWizardAsync();
+        }
     }
     private static string Label(string state) => state switch
     {

@@ -310,6 +310,8 @@ internal sealed partial class HostState : IDisposable
                     try
                     {
                         var grant = c.Method == "grant-arguments";
+                        if (grant && c.Enabled == true && _config.WizardPending)
+                            return Failure(id, "setup-required", "arguments", "工作区引导未完成。", "请先核对工作区授权。");
                         if (grant && (_maintenance || _blocked || _active != null || _packages.Busy)) return Busy(id);
                         if (grant && c.Enabled == true && (c.Channel == "" ? !_allowLocal : _agent == null))
                             return Failure(id, "denied", "arguments", "此实例未授权该执行环境。", "请重新核对启动权限。");
@@ -339,7 +341,7 @@ internal sealed partial class HostState : IDisposable
                 case "surface-mount": case "surface-renew": case "surface-unmount": case "surface-close": case "surface-released":
                     return SurfaceControl(id, c, peer);
                 case "surface-prepare": case "surface-connect":
-                case "profile": case "remove-channel": case "open-desktop":
+                case "complete-wizard": case "profile": case "remove-channel": case "open-desktop":
                 case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
                 case "undo": case "delete-task": case "delete-slot": case "import-calendar":
@@ -398,7 +400,10 @@ internal sealed partial class HostState : IDisposable
         if (c.Method is "surface-prepare" or "surface-connect" && (!_allowGraphics || c.Enabled != true))
             return Failure(id, "denied", "graphics", "独立图形宿主未获授权。", "请核对工作区和图形授权。");
         if (c.Method == "remove-channel" && _surfaces.Values.Any(s => s.Target.Channel == c.Channel)) return Busy(id);
-        if (c.Method is "profile" or "remove-channel" or "surface-prepare" or "surface-connect" && c.Version != _config.Version)
+        if (_config.WizardPending && (c.Method is "start" or "surface-prepare" or "surface-connect" or "open-desktop" or "package-install" ||
+            c.Method == "automatic" && c.Enabled == true))
+            return Failure(id, "setup-required", "admission", "工作区尚未完成引导。", "请先在界面核对工作区权限、隐私和自动运行状态。");
+        if (c.Method is "complete-wizard" or "profile" or "remove-channel" or "surface-prepare" or "surface-connect" && c.Version != _config.Version)
             return Failure(id, "revision", "profile", "工作区设置已经改变。", "请刷新后再操作。");
         long revision = c.Method == "settings" ? _settings.Revision : _calendar.Revision;
         if (c.Method != "read-notice" && c.Revision != revision)
@@ -435,6 +440,11 @@ internal sealed partial class HostState : IDisposable
                 case "delete-task": case "delete-slot": case "import-calendar":
                     key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled,
                         c.Channel ?? "", c.Scope, c.FromChannel, c.Index, c.Destination, c.Seconds, c.Child);
+                    break;
+                case "complete-wizard":
+                    if (c.Enabled != true || c.Name != (_calendar.Read().CalendarMode ? "automatic" : "manual"))
+                        throw new InvalidOperationException("请明确确认当前日历自动运行状态。");
+                    _config.CompleteWizard(_clock.GetUtcNow());
                     break;
                 case "profile":
                     _config.Edit(c.Operation, c.Target, c.Name, c.Enabled);
@@ -545,7 +555,7 @@ internal sealed partial class HostState : IDisposable
                     _online[agent.Channel] = online;
                     Changed("agent", agent.Channel);
                 }
-            if (!_inputOperation.HasValue && !_maintenance && !_blocked && !ShuttingDown && (_allowLocal || _agent != null))
+            if (!_config.WizardPending && !_inputOperation.HasValue && !_maintenance && !_blocked && !ShuttingDown && (_allowLocal || _agent != null))
                 await _calendar.AdvanceAsync(_clock.GetLocalNow(), (slot, revision) =>
                 {
                     var reply = Write(Guid.NewGuid(), new Command("start", Guid.NewGuid(), revision, slot), true);

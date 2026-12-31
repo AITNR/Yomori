@@ -21,7 +21,18 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
     private readonly HashSet<string> _orphans = new(StringComparer.OrdinalIgnoreCase);
     public string Version { get; private set; } = "";
     public bool? UploadChoice { get; private set; }
-    public bool WizardPending { get; }
+    private readonly InitWizardState _wizard;
+    public bool WizardPending { get; private set; }
+    public void CompleteWizard(DateTimeOffset now)
+    {
+        CheckCurrent();
+        Workspace.CheckPath(_wizard.StatePath);
+        if (!WizardPending || !_wizard.IsPending())
+            throw new InvalidOperationException("工作区引导已完成，请刷新当前状态。");
+        if (!_wizard.MarkCompleted(now) || _wizard.IsPending())
+            throw new InvalidOperationException("无法保存工作区引导标记，请检查数据目录后重试。");
+        WizardPending = false;
+    }
     public WorkspaceStartup Startup { get; }
     public bool Local => _value.LocalExecutionEnabled;
     public string UpdateChannel => _value.UpdateChannel;
@@ -46,7 +57,8 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         Startup = new(_id);
         var marker = Path.Combine(workspace.Root, "init-wizard.json");
         Workspace.CheckPath(marker);
-        WizardPending = new InitWizardState(marker).IsPending();
+        _wizard = new InitWizardState(marker);
+        WizardPending = _wizard.IsPending();
         var backups = Path.Combine(workspace.Root, "backups");
         if (Directory.Exists(backups)) CheckBackupTree(backups);
         _manager = new(Path.Combine(workspace.Root, "config.json"));

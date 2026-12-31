@@ -15,6 +15,20 @@ from host_split_inventory import inventory
 
 
 class HostSplitChecks(unittest.TestCase):
+    def test_incomplete_setup_blocks_dispatch_and_review_cannot_rewrite_the_marker(self):
+        src = WINUI / "src"
+        host = (src / "Yomori.Host/HostState.cs").read_text("utf8")
+        self.assertIn("if (!_config.WizardPending && !_inputOperation.HasValue", host)
+        write = host.split("private Reply Write(", 1)[1]
+        self.assertLess(write.index("_config.WizardPending"), write.index("_owner.Start("))
+        self.assertIn('c.Method is "start" or "surface-prepare" or "surface-connect" or "open-desktop" or "package-install"', write)
+        self.assertIn('c.Name != (_calendar.Read().CalendarMode ? "automatic" : "manual")', write)
+        self.assertNotIn('"complete-wizard"', (src / "Yomori.Host/HostState.Mcp.cs").read_text("utf8"))
+        wizard = (src / "Yomori.App/Views/WorkspaceWindow.Wizard.cs").read_text("utf8")
+        self.assertLess(wizard.index("if (!pending) return;"), wizard.index('new Command("complete-wizard"'))
+        for forbidden in ("MarkCompleted(", "AppPaths.", "TrySetTelemetryUpload", "Process.Start("):
+            self.assertNotIn(forbidden, wizard)
+
     def test_portable_retirement_retries_only_transient_windows_failures(self):
         from unittest.mock import Mock, patch
         from check_workspace_rollback import retire_portable

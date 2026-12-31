@@ -92,6 +92,23 @@ def write(method, revision=0, op=None, **fields):
     return call(method, Operation=op or uuid.uuid4().hex, Revision=revision, **fields)
 
 
+def finish_wizard():
+    view = call("snapshot")["Snapshot"]
+    profile = view["Profile"]
+    policy = profile["Policy"]
+    assert policy["WizardPending"] and not policy["UploadActive"]
+    revision = view["Revision"]
+    name = "automatic" if view["Automatic"] else "manual"
+    operation = uuid.uuid4().hex
+    args = dict(Name=name, Version=profile["Version"], Enabled=True)
+    write("complete-wizard", revision, op=operation, **args)
+    state = call("snapshot")["Snapshot"]
+    assert not state["Profile"]["Policy"]["WizardPending"]
+    assert state["Profile"]["Policy"]["UploadChoice"] == policy["UploadChoice"]
+    assert state["Revision"] == revision and state["Automatic"] == view["Automatic"]
+    return revision, operation, args
+
+
 def until(read, ok, seconds=12):
     end = time.monotonic() + seconds
     while True:
@@ -168,6 +185,24 @@ try:
     close()
     boot()
     call("snapshot", epoch=epoch, error="resync")
+    marker = root / "init-wizard.json"
+    assert not marker.exists()
+    write("start", 3, Target=slot, error="setup-required")
+    write("automatic", 3, Enabled=True, error="setup-required")
+    version = call("snapshot")["Snapshot"]["Profile"]["Version"]
+    write("complete-wizard", 3, Version="stale", Enabled=True, Name="manual", error="revision")
+    write("complete-wizard", 3, Version=version, Enabled=False, Name="manual", error="rejected")
+    write("complete-wizard", 3, Version=version, Enabled=True, Name="invalid", error="rejected")
+    assert not marker.exists() and not call("history")["History"]
+    wizard_rev, wizard_id, wizard_args = finish_wizard()
+    completed_marker = marker.read_bytes()
+    close()
+    boot()
+    assert not call("snapshot")["Snapshot"]["Profile"]["Policy"]["WizardPending"]
+    write("complete-wizard", wizard_rev, op=wizard_id, **wizard_args)
+    write("complete-wizard", wizard_rev, **wizard_args, error="rejected")
+    assert marker.read_bytes() == completed_marker
+    print("PASS setup gates, explicit completion, privacy, restart and read-only replay", flush=True)
     try:
         (scripts / "HostWorker.exe").rename(scripts / "replaced.exe")
     except PermissionError:
@@ -519,6 +554,7 @@ try:
                     winreg.DeleteValue(key, value_name)
                 except FileNotFoundError:
                     pass
+        finish_wizard()
         print("PASS local diagnostics, privacy revocation, conflicting and minimal sign-in commands", flush=True)
         assert json.loads(cfg.read_text())["other_pref"] == {"v": 7}
         close()
@@ -630,6 +666,7 @@ try:
             write("undo", 22 + n, Target=uuid.UUID(latest).hex)
         edited = call("snapshot")["Snapshot"]
         assert edited["LastEdit"] is None and edited["Tasks"][0]["Name"] == "edit-0"
+        finish_wizard()
         close()
         print("PASS V2 preview, stale import, undo limit, restart, deletion and preserved claims", flush=True)
         # Exercise the production agent server on loopback. The peer only inspects frames, never runs commands.
