@@ -35,7 +35,7 @@ public sealed partial class LocalCalendar
         {
             case "save-task": result = SaveTask(revision, target, name, executable); break;
             case "save-slot": result = SaveSlot(revision, target, name, time, enabled, channel, scope); break;
-            case "save-child": case "delete-child": case "move-child": case "timeout":
+            case "save-child": case "delete-child": case "move-child": case "timeout": case "task-log":
                 EditStep(revision, method, target, child, name, executable, seconds, enabled, destination);
                 break;
             case "delete-task":

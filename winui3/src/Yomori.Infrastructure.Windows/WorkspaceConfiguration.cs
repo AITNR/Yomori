@@ -21,6 +21,8 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
     private readonly HashSet<string> _orphans = new(StringComparer.OrdinalIgnoreCase);
     public string Version { get; private set; } = "";
     public bool Local => _value.LocalExecutionEnabled;
+    public bool AnalyzeLogs => _value.UseTaskLogModel;
+    public bool ModelInstalled => TaskLogModel.Installed;
     public bool TaskNotices => _value.Rdp.NotifyOnTaskDone;
     public bool ChannelNotices => _value.Rdp.NotifyOnChannelDone;
     public bool Migrated => _manager.StartupQueueUpgrade?.Backup != null;
@@ -66,6 +68,8 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         if (data["workspace_orphans"] is { } orphaned)
             foreach (var id in orphaned.AsArray()) _orphans.Add(id!.GetValue<string>());
         _value = current;
+        TaskLogModelProcess.InWorkspaceHost = true;
+        TaskLogModel.SetEnabled(_value.UseTaskLogModel);
         Version = source.Digest!;
     }
     public void CheckCurrent()
@@ -126,6 +130,10 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         {
             case "theme" when name is "system" or "dark" or "light": next.Theme = name; break;
             case "local" when enabled.HasValue: next.LocalExecutionEnabled = enabled.Value; break;
+            case "log-model" when enabled.HasValue:
+                if (enabled.Value && !ModelInstalled) throw new InvalidOperationException("未找到受支持的已导入 GPU 模型，请先导入模型组件。");
+                next.UseTaskLogModel = enabled.Value;
+                break;
             case "task-notices" when enabled.HasValue: next.Rdp.NotifyOnTaskDone = enabled.Value; break;
             case "channel-notices" when enabled.HasValue: next.Rdp.NotifyOnChannelDone = enabled.Value; break;
             default: throw new InvalidOperationException("设置名称或值无效。");

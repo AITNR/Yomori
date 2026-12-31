@@ -22,7 +22,8 @@ public sealed class ExecutionLog(Workspace workspace, TimeProvider clock)
     }
     private string? _batch;
     private long _sequence;
-    public long Sequence => Interlocked.Read(ref _sequence);
+    public WorkspaceLogs Panel { get; } = new(workspace);
+    public long Sequence => Interlocked.Read(ref _sequence) + Panel.Sequence;
     private string PathFor(string batch) => Path.Combine(workspace.Root, "logs", Guid.ParseExact(batch, "N").ToString("N") + ".steps.json");
     public ActivityRow[] Read(string batch)
     {

@@ -128,7 +128,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             if (item == null) throw new InvalidOperationException("缺少任务定义。");
             var task = item.Task;
             if (!task.Enabled || !task.IsScriptTask || task.IsLegacyMasTask ||
-                task.WaitMode != WaitModes.DirectProcess || task.UseArgs || task.EnableWatchdog || task.ExternalLogEnabled ||
+                task.WaitMode != WaitModes.DirectProcess || task.UseArgs || task.EnableWatchdog ||
                 task.PreviewStallEnabled || task.CloseGameOnScriptExit || task.TimeoutMinutes is < 0 or > 10080 ||
                 doc.Bindings.Any(b => b.TaskId == item.Id))
                 throw new InvalidOperationException("此任务需要尚未接入的执行能力，未启动。");
@@ -147,7 +147,15 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
                 children.Add(new(child.Id, child.Name, file, child.DelaySeconds));
             }
             // WaitSeconds on an ordinary entry is a V2 default, not a delay before the script.
-            steps.Add(new(path, task.TimeoutMinutes, 0, task.Name, children));
+            string? log = null;
+            if (task.ExternalLogEnabled)
+            {
+                log = _workspace.LogPath(Path.GetFileName(task.ExternalLogPath));
+                if (!string.Equals(log, task.ExternalLogPath, StringComparison.OrdinalIgnoreCase) || task.ExternalLogRecursive ||
+                    !task.ExternalLogFollowTail || task.ExternalLogView != ExternalLogViews.Panel)
+                    throw new InvalidOperationException("仅支持当前工作区中从末尾跟随的面板日志文件。");
+            }
+            steps.Add(new(path, task.TimeoutMinutes, 0, task.Name, children, log));
         }
         if (steps.Count == 0) throw new InvalidOperationException("没有启用的任务。");
         return new(batch, slot, "", steps, channel, generation, generation == null ? null : Guid.NewGuid().ToString("N"));

@@ -244,6 +244,7 @@ public sealed class ConfigManager
         {
             case "theme": root["theme"] = value.Theme; break;
             case "local": root["local_execution_enabled"] = value.LocalExecutionEnabled; break;
+            case "log-model": root["use_imported_task_log_model"] = value.UseTaskLogModel; break;
             case "task-notices":
                 root["rdp"] ??= new JsonObject();
                 root["rdp"]!["notify_on_task_done"] = value.Rdp.NotifyOnTaskDone;

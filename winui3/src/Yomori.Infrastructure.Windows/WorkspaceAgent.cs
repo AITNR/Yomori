@@ -14,6 +14,8 @@ public sealed class WorkspaceAgent : IDisposable
     private readonly CancellationTokenSource _closed = new();
     private readonly Workspace _workspace;
     private readonly Task _drain;
+    private readonly object _logGate = new();
+    private WorkspaceLogs.Remote? _remote;
     public string Channel => _target.Channel;
     public bool Online => _server.IsOnline;
     internal bool Matches(RdpChannel config) => config.Id == Channel && RdpTargets.IsLocal(config.Host) &&
@@ -34,7 +36,7 @@ public sealed class WorkspaceAgent : IDisposable
             var material = AgentKeyStore.ReadKey(key);
             if (material == null || Convert.FromBase64String(material).Length != 32)
                 throw new InvalidDataException("独立通道密钥无效。");
-            _server = new AgentSessionServer(_target.Port, _target.Account, key, _ => { }, Channel);
+            _server = new AgentSessionServer(_target.Port, _target.Account, key, _ => { }, Channel, Path.Combine(workspace.Root, "logs"), "agent-" + _target.Port);
             _server.Start();
             _drain = DrainAsync();
         }
@@ -51,10 +53,19 @@ public sealed class WorkspaceAgent : IDisposable
                 while (_server.Statuses.TryRead(out _)) { }
                 while (_server.Stats.TryRead(out _)) { }
                 while (_server.Shots.TryRead(out _)) { }
-                while (_server.Logs.TryRead(out _)) { }
+                lock (_logGate) DrainLogs(false);
             }
         }
         catch (OperationCanceledException) when (_closed.IsCancellationRequested) { }
+    }
+    private void DrainLogs(bool final)
+    {
+        try
+        {
+            for (int i = 0; i < (final ? 8192 : 256) && _server.Logs.TryRead(out var frame); i++) _remote?.Offer(frame);
+            _remote?.Tick(final);
+        }
+        catch (Exception error) { FailureLog.Write("workspace.agent-log", error, Channel, localOnly: true); }
     }
     public WorkspaceGpu OpenGpu(GraphicsTarget target, Guid lease)
     {
@@ -119,13 +130,37 @@ public sealed class WorkspaceAgent : IDisposable
                     children.Add(new SubtaskConfig { Id = child.Id, Kind = SubtaskConfig.ScriptKind, Name = child.Name,
                         ScriptPath = sub, DelaySeconds = child.DelaySeconds });
                 }
+                if (step.Log != null && _workspace.LogPath(Path.GetFileName(step.Log)) != step.Log)
+                    return new("failed", null, "日志位置已改变，未派发。");
                 command.Tasks.Add(new TaskConfig { ScriptPath = file, Name = step.Name, ChannelId = Channel, Subtasks = children,
+                    ExternalLogEnabled = step.Log != null, ExternalLogPath = step.Log ?? "", ExternalLogFollowTail = true,
                     WaitSeconds = step.WaitSeconds, CloseGameOnScriptExit = false, TimeoutMinutes = step.TimeoutMinutes,
                     Order = command.Tasks.Count + 1 });
             }
         }
         catch (InvalidOperationException e) { return new("failed", null, e.Message); }
         stop.ThrowIfCancellationRequested();
+        lock (_logGate) _remote = new(log.Panel, work, command);
+        try { return await DispatchAsync(command, generation, work, stop, log); }
+        finally
+        {
+            try
+            {
+                _server.EndRawLogArchive(id);
+                lock (_logGate)
+                {
+                    DrainLogs(true);
+                    var remote = _remote;
+                    _remote = null;
+                    remote?.Dispose();
+                }
+            }
+            catch (Exception error) { FailureLog.Write("workspace.agent-log-close", error, id, localOnly: true); }
+        }
+    }
+    private async Task<Completion> DispatchAsync(CommandFrame command, string generation, Work work, CancellationToken stop, ExecutionLog log)
+    {
+        var id = command.Id;
         if (!_server.SendCommand(command, out _, generation)) return Unknown("代理写入未确认。");
         var sent = Stopwatch.GetTimestamp();
         long? stopped = null;

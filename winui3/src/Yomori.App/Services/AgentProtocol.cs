@@ -270,6 +270,7 @@ public sealed class LogFrame : AgentFrame
 {
     [JsonIgnore]
     internal IReadOnlyList<AnalyzedTaskError> AnalysisErrors { get; set; } = Array.Empty<AnalyzedTaskError>();
+    [JsonIgnore] internal string? WorkspaceSource { get; set; }
     internal bool AnalysisComplete { get; set; }
     internal string AnalysisModelIdentity { get; set; } = string.Empty;
     internal long AnalysisModelGeneration { get; set; }

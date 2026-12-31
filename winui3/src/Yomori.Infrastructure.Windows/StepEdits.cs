@@ -14,7 +14,16 @@ public sealed partial class LocalCalendar
         var parent = library.Draft!;
         if (!parent.IsScriptTask || parent.IsLegacyMasTask) throw new InvalidOperationException("请先选择可编辑的脚本。");
         var items = parent.Subtasks;
-        if (method == "timeout")
+        if (method == "task-log")
+        {
+            if (enabled == null) throw new InvalidOperationException("请选择是否读取日志。");
+            parent.ExternalLogPath = enabled.Value ? _workspace.LogPath(name) : "";
+            parent.ExternalLogEnabled = enabled.Value;
+            parent.ExternalLogFollowTail = true;
+            parent.ExternalLogRecursive = false;
+            parent.ExternalLogView = ExternalLogViews.Panel;
+        }
+        else if (method == "timeout")
         {
             if (seconds is not (>= 0 and <= 604800) || seconds % 60 != 0)
                 throw new InvalidOperationException("超时须为 0 至 10080 整分钟。");

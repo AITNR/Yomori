@@ -215,6 +215,11 @@ try:
 
     local_edit("automatic", Enabled=False)
     parent = local_edit("save-task", Name="parent", Executable="HostWorker.exe")["ObjectId"]
+    test_log = scripts / "fixture.log"
+    test_log.write_text("before-start\n", encoding="utf8")
+    local_edit("task-log", Target=parent, Name="../fixture.log", Enabled=True, error="rejected")
+    local_edit("task-log", Target=parent, Name=test_log.name, Enabled=True)
+    assert call("snapshot")["Snapshot"]["Tasks"][0]["Log"] == test_log.name
     local_edit("timeout", Target=parent, Seconds=59, error="rejected")
     local_edit("timeout", Target=parent, Seconds=60)
     assert call("snapshot")["Snapshot"]["Tasks"][0]["TimeoutMinutes"] == 1
@@ -245,6 +250,12 @@ try:
     rows = until(activity, lambda rows: sum(bool(r["Child"]) and r["State"] == "completed" for r in rows) == 2, 20)
     assert (scripts / "children.txt").read_text().splitlines() == ["SecondStep", "FirstStep"]
     assert count() == 4 and rows[-2]["Index"] == 1 and rows[-2]["DurationMs"] >= 900
+    with test_log.open("a", encoding="utf8") as stream:
+        stream.write("工作区正在执行测试步骤 12345\n")
+    def panel():
+        return call("script-lines", Target=batch)["Lines"]
+    projected_lines = until(panel, lambda output: any("12345" in line["Text"] for line in output))
+    assert all("before-start" not in row["Text"] and row["Task"] == "parent" for row in projected_lines)
     finish.touch()
     until(lambda: call("history")["History"][0], lambda r: r["State"] == "completed")
     inbox = call("notices")["Notices"]
@@ -258,6 +269,9 @@ try:
     boot(False)
     assert activity() == trace and call("totals")["Totals"][0] == totals
     assert call("notices")["Notices"] == inbox and call("snapshot")["Snapshot"]["Profile"]["TaskNotices"]
+    assert sum("12345" in row["Text"] for row in panel()) == 1
+    assert list((root / "logs").rglob("*.rawlog"))
+    print("PASS projected panel, baseline filtering, raw archive and restart", flush=True)
     close()
     print("PASS timed wait, disabled step, child identity/order/undo, per-channel notification, activity and totals after restart", flush=True)
     # Real migration and cross-file recovery in a fresh disposable workspace.
@@ -472,6 +486,9 @@ try:
         edit("start", Target=mixed, error="rejected")
         assert not (imported / "scripts" / "starts.txt").exists()
         print("PASS weekly and date overrides, rest, inheritance, conflicts, ordered cross-channel undo and offline preflight", flush=True)
+        (imported / "scripts" / "remote.log").write_text("", encoding="utf8")
+        edit("task-log", Target=task, Name="remote.log", Enabled=True)
+        task_name = next(row["Name"] for row in snap()["Tasks"] if row["Id"] == task)
         remote = edit("save-slot", Name=task, Channel="test")["ObjectId"]
         revision = call("snapshot")["Snapshot"]["Revision"]
         write("start", revision, Target=remote, error="rejected")
@@ -500,6 +517,13 @@ try:
             assert local["Channel"] == "" and remote_channel["Channel"] == "test"
             assert local["Claim"] != remote_channel["Claim"] and remote_channel["CommandId"] == packet["id"]
             send("ack", packet["id"], ok=True)
+            send("log", "other", seq=100, taskName=task_name, message="wrong-batch")
+            for message in ("正在处理代理日志 67890", "duplicate-frame"):
+                send("log", packet["id"], seq=1, taskName=task_name, message=message)
+            def remote_lines():
+                return call("script-lines", Target=parallel["Batch"])["Lines"]
+            projected_lines = until(remote_lines, lambda output: any("67890" in line["Text"] for line in output))
+            assert all(row["Channel"] == "test" and row["Text"] not in ("duplicate-frame", "wrong-batch") for row in projected_lines)
             receipt = imported / "scripts" / "starts.txt"
             until(receipt.exists, bool)
             assert write("start", revision, Target=mixed, op=mixed_op)["Run"] == parallel

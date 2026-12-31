@@ -348,6 +348,7 @@ public sealed partial class AgentSessionServer : IDisposable
                             }
                             break;
                         case LogFrame log:
+                            log.WorkspaceSource = session.Generation;
                             if (log.CaptureTail != 0) log.CaptureConnectionGeneration = session.Generation;
                             routed = _logs.Writer.TryWrite(log);
                             break;

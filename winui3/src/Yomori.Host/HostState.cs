@@ -197,6 +197,12 @@ internal sealed partial class HostState : IDisposable
                     _maintenance = true;
                     Changed("acknowledged", c.Operation.ToString("N"));
                     return new(id, Position, Run: acknowledged.Run);
+                case "script-lines":
+                    var sourceRun = c.Target == null ? Runs.FirstOrDefault() : Runs.FirstOrDefault(r => r.Batch == c.Target);
+                    if (sourceRun == null && c.Target != null) return Failure(id, "unknown", "script-lines", "批次不存在。", "请核对批次。");
+                    var lines = sourceRun == null ? Array.Empty<ScriptLine>() : _activity.Panel.Read(sourceRun.Batch);
+                    return new(id, Position, Lines: lines.Reverse().Skip(c.Offset).Take(Protocol.PageSize).ToArray(),
+                        More: lines.Length - c.Offset > Protocol.PageSize, ObjectId: sourceRun?.Batch);
                 case "activity":
                     var selected = c.Target == null ? Runs.FirstOrDefault() : Runs.FirstOrDefault(r => r.Batch == c.Target);
                     if (selected == null && c.Target != null) return Failure(id, "unknown", "activity", "批次不存在。", "请核对批次。");
@@ -260,7 +266,7 @@ internal sealed partial class HostState : IDisposable
                     return SurfaceControl(id, c, peer);
                 case "surface-prepare": case "surface-connect":
                 case "profile": case "remove-channel": case "open-desktop":
-                case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout":
+                case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout": case "task-log":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
                 case "undo": case "delete-task": case "delete-slot": case "import-calendar":
                 case "save-task": case "save-slot": case "automatic": case "settings": case "read-notice": case "start":
@@ -286,14 +292,14 @@ internal sealed partial class HostState : IDisposable
             tasks.Skip(offset).Take(Protocol.PageSize).Select(t => new TaskInfo(t.Id, t.Task.Name, t.Task.Enabled,
                 t.Version, Path.GetFileName(t.Task.ScriptPath), t.Task.Subtasks.Select(child =>
                     new ChildInfo(child.Id, child.Name, child.Enabled, child.Kind, child.DelaySeconds, Path.GetFileName(child.ScriptPath))).ToArray(),
-                t.Task.TimeoutMinutes)).ToArray(),
+                t.Task.TimeoutMinutes, t.Task.ExternalLogActive ? Path.GetFileName(t.Task.ExternalLogPath) : null)).ToArray(),
             slots.Skip(offset).Take(Protocol.PageSize).Select(ProjectSlot).ToArray(),
             _active is Guid active ? _entries[active].Run : null, Runs.FirstOrDefault(), _inbox.Center.UnreadCount,
             _maintenance, _warning ?? (_allowLocal ? null : "未授权运行本机程序。"), FirstUnresolved, _allowLocal,
             TrayInstalled, _calendar.LastEdit(doc.Revision), first?.Channel, first?.Online == true, Desktop,
             agents, now.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
             new(_config.Version, _config.Theme, _config.Local, _config.ChannelNotices, _config.Migrated,
-                _config.Channels().Select(c => new ProfileChannel(c.Id, c.Name, c.Enabled, c.Credential, c.Host, c.Account, c.Width, c.Height)).ToArray(), _config.TaskNotices),
+                _config.Channels().Select(c => new ProfileChannel(c.Id, c.Name, c.Enabled, c.Credential, c.Host, c.Account, c.Width, c.Height)).ToArray(), _config.TaskNotices, _config.AnalyzeLogs, _config.ModelInstalled),
             _surfaces.Values.Select(s => s.View).ToArray(), _allowGraphics);
         return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);
     }
@@ -337,7 +343,7 @@ internal sealed partial class HostState : IDisposable
                     Changed("desktop-open", entry.ObjectId);
                     return Describe(id, entry);
                 case "save-task": case "save-slot": case "automatic": case "undo":
-                case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout":
+                case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout": case "task-log":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
                 case "delete-task": case "delete-slot": case "import-calendar":
                     key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled,

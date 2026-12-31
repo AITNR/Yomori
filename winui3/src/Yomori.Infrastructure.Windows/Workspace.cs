@@ -79,6 +79,17 @@ public sealed class Workspace : IDisposable
         if ((File.Exists(path) || Directory.Exists(path)) && File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))
             throw new UnauthorizedAccessException("工作区不允许重解析点。");
     }
+    public string LogPath(string? name)
+    {
+        CheckPath(Scripts);
+        if (string.IsNullOrWhiteSpace(name) || name.Length > 120 || name != Path.GetFileName(name) ||
+            name.IndexOfAny(Path.GetInvalidFileNameChars()) != -1 || !name.EndsWith(".log", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("请填写 scripts 内的单个 .log 文件名。");
+        var path = Path.Combine(Scripts, name);
+        CheckPath(path);
+        if (!File.Exists(path)) throw new InvalidOperationException("请先确认工作区日志文件存在。");
+        return path;
+    }
     public string ProgramPath(string? name)
     {
         CheckPath(Scripts);

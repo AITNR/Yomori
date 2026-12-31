@@ -81,6 +81,49 @@
     <Compile Include="../Yomori.App/Services/DirectGpuControlBlock.cs" Link="Production/Services/DirectGpuControlBlock.cs" />
     <Compile Include="../Yomori.App/Services/DirectGpuReadiness.cs" Link="Production/Services/DirectGpuReadiness.cs" />
     <Compile Include="../Yomori.App/Services/DirectGpuDesktopWait.cs" Link="Production/Services/DirectGpuDesktopWait.cs" />
+    <PackageReference Include="Silk.NET.Vulkan" Version="2.22.0" />
+    <EmbeddedResource Include="../Yomori.App/Presets/launch_presets.json" LogicalName="Yomori.Presets.launch_presets.json" />
+    <EmbeddedResource Include="../../tools/task_log_model_manifest.json" LogicalName="Yomori.TaskLogModelManifest.json" />
+    <EmbeddedResource Include="../Yomori.App/Services/TaskLogGpu/casefold-15.1.txt" LogicalName="Yomori.TaskLogCasefold15.1" />
+    <Compile Include="../Yomori.App/Models/BetterGILogAdapter.cs" Link="Production/Models/BetterGILogAdapter.cs" />
+    <Compile Include="../Yomori.App/Models/ExternalLogAdapter.cs" Link="Production/Models/ExternalLogAdapter.cs" />
+    <Compile Include="../Yomori.App/Models/ExternalLogProjector.cs" Link="Production/Models/ExternalLogProjector.cs" />
+    <Compile Include="../Yomori.App/Models/LaunchPreset.cs" Link="Production/Models/LaunchPreset.cs" />
+    <Compile Include="../Yomori.App/Models/LaunchPresetResolver.cs" Link="Production/Models/LaunchPresetResolver.cs" />
+    <Compile Include="../Yomori.App/Models/LauncherProfile.cs" Link="Production/Models/LauncherProfile.cs" />
+    <Compile Include="../Yomori.App/Models/LogDisplayRule.cs" Link="Production/Models/LogDisplayRule.cs" />
+    <Compile Include="../Yomori.App/Models/LogLabelMap.cs" Link="Production/Models/LogLabelMap.cs" />
+    <Compile Include="../Yomori.App/Models/MaaBbbLogAdapter.cs" Link="Production/Models/MaaBbbLogAdapter.cs" />
+    <Compile Include="../Yomori.App/Models/MaaEndLogAdapter.cs" Link="Production/Models/MaaEndLogAdapter.cs" />
+    <Compile Include="../Yomori.App/Models/March7thLogAdapter.cs" Link="Production/Models/March7thLogAdapter.cs" />
+    <Compile Include="../Yomori.App/Modules/ScriptAdapters/BuiltInCatalog.cs" Link="Production/Modules/ScriptAdapters/BuiltInCatalog.cs" />
+    <Compile Include="../Yomori.App/Modules/ScriptAdapters/BuiltIns/BetterGI/BetterGIAdapterDescriptor.cs" Link="Production/Modules/ScriptAdapters/BuiltIns/BetterGI/BetterGIAdapterDescriptor.cs" />
+    <Compile Include="../Yomori.App/Modules/ScriptAdapters/BuiltIns/MaaBbb/MaaBbbAdapterDescriptor.cs" Link="Production/Modules/ScriptAdapters/BuiltIns/MaaBbb/MaaBbbAdapterDescriptor.cs" />
+    <Compile Include="../Yomori.App/Modules/ScriptAdapters/BuiltIns/MaaEnd/MaaEndAdapterDescriptor.cs" Link="Production/Modules/ScriptAdapters/BuiltIns/MaaEnd/MaaEndAdapterDescriptor.cs" />
+    <Compile Include="../Yomori.App/Modules/ScriptAdapters/BuiltIns/March7th/March7thAdapterDescriptor.cs" Link="Production/Modules/ScriptAdapters/BuiltIns/March7th/March7thAdapterDescriptor.cs" />
+    <Compile Include="../Yomori.App/Modules/ScriptAdapters/Contracts/ScriptAdapterContracts.cs" Link="Production/Modules/ScriptAdapters/Contracts/ScriptAdapterContracts.cs" />
+    <Compile Include="../Yomori.App/Services/AgentLogProjector.cs" Link="Production/Services/AgentLogProjector.cs" />
+    <Compile Include="../Yomori.App/Services/ExternalLogFilter.cs" Link="Production/Services/ExternalLogFilter.cs" />
+    <Compile Include="../Yomori.App/Services/ExternalLogPipeline.cs" Link="Production/Services/ExternalLogPipeline.cs" />
+    <Compile Include="../Yomori.App/Services/ExternalLogTail.cs" Link="Production/Services/ExternalLogTail.cs" />
+    <Compile Include="../Yomori.App/Services/LaunchPresetStore.cs" Link="Production/Services/LaunchPresetStore.cs" />
+    <Compile Include="../Yomori.App/Services/LogLabelStore.cs" Link="Production/Services/LogLabelStore.cs" />
+    <Compile Include="../Yomori.App/Services/OneDragonInstallation.cs" Link="Production/Services/OneDragonInstallation.cs" />
+    <Compile Include="../Yomori.App/Services/TaskLogGpu/MiniMindTaskLogRuntime.cs" Link="Production/Services/TaskLogGpu/MiniMindTaskLogRuntime.cs" />
+    <Compile Include="../Yomori.App/Services/TaskLogGpu/MiniYuanYuanTaskLogOutput.cs" Link="Production/Services/TaskLogGpu/MiniYuanYuanTaskLogOutput.cs" />
+    <Compile Include="../Yomori.App/Services/TaskLogGpu/MiniYuanYuanTaskLogPrompt.cs" Link="Production/Services/TaskLogGpu/MiniYuanYuanTaskLogPrompt.cs" />
+    <Compile Include="../Yomori.App/Services/TaskLogGpu/MiniYuanYuanTaskLogRuntime.cs" Link="Production/Services/TaskLogGpu/MiniYuanYuanTaskLogRuntime.cs" />
+    <Compile Include="../Yomori.App/Services/TaskLogGpu/TaskLogInt8Features.cs" Link="Production/Services/TaskLogGpu/TaskLogInt8Features.cs" />
+    <Compile Include="../Yomori.App/Services/TaskLogGpu/TaskLogInt8Patterns.cs" Link="Production/Services/TaskLogGpu/TaskLogInt8Patterns.cs" />
+    <Compile Include="../Yomori.App/Services/TaskLogGpu/TaskLogModelJudgment.cs" Link="Production/Services/TaskLogGpu/TaskLogModelJudgment.cs" />
+    <Compile Include="../Yomori.App/Services/TaskLogGpu/TaskLogModelWorker.cs" Link="Production/Services/TaskLogGpu/TaskLogModelWorker.cs" />
+    <Compile Include="../Yomori.App/Services/TaskLogGpu/VulkanInt8TaskLogRuntime.cs" Link="Production/Services/TaskLogGpu/VulkanInt8TaskLogRuntime.cs" />
+    <Compile Include="../Yomori.App/Services/TaskLogModel.cs" Link="Production/Services/TaskLogModel.cs" />
+    <Compile Include="../Yomori.App/Services/TaskLogModelInput.cs" Link="Production/Services/TaskLogModelInput.cs" />
+    <Compile Include="../Yomori.App/Services/TaskLogModelPackage.cs" Link="Production/Services/TaskLogModelPackage.cs" />
+    <Compile Include="../Yomori.App/Services/TaskLogModelProcess.cs" Link="Production/Services/TaskLogModelProcess.cs" />
+    <Compile Include="../Yomori.App/Services/TaskLogPanel.cs" Link="Production/Services/TaskLogPanel.cs" />
+    <Compile Include="../Yomori.App/Services/TaskLogTokenizer.cs" Link="Production/Services/TaskLogTokenizer.cs" />
     <Compile Include="../Yomori.App/Services/CalendarStore.cs" Link="Production/Services/CalendarStore.cs" />
     <Compile Include="../Yomori.App/Services/CalendarCoordinator.cs" Link="Production/Services/CalendarCoordinator.cs" />
     <Compile Include="../Yomori.App/Application/Scheduling/CalendarSchedule.cs" Link="Production/Application/Scheduling/CalendarSchedule.cs" />

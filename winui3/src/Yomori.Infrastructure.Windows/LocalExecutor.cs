@@ -24,8 +24,8 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
                     await Task.Delay(TimeSpan.FromSeconds(step.WaitSeconds), stop);
                     result = new("completed", null, null);
                 }
-                else result = await RunProcessAsync(step.File, step.TimeoutMinutes, stop,
-                    (process, token) => ChildrenAsync(work, i + 1, step, process, token));
+                else result = await log.Panel.FollowAsync(work, i + 1, step, () => RunProcessAsync(step.File, step.TimeoutMinutes, stop,
+                    (process, token) => ChildrenAsync(work, i + 1, step, process, token)));
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { result = new("stopped", null, null); }
             catch (Exception) { result = new("uncertain", null, "请核实程序退出和子任务清理结果。"); }

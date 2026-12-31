@@ -7,6 +7,7 @@ namespace Yomori;
 internal sealed partial class WorkspaceWindow
 {
     private readonly ToggleSwitch _stepEnabled = new() { Header = "在所选时段执行这一步" };
+    private readonly TextBlock _panelLines = Text(14);
     private readonly TextBlock _steps = Text(14);
     private readonly TextBlock _totals = Text(14);
     private readonly ComboBox _children = new() { Header = "脚本子任务", Width = 330 };
@@ -19,6 +20,7 @@ internal sealed partial class WorkspaceWindow
         var panel = new StackPanel { Spacing = 10 };
         _online.Children.Add(new Expander { Header = "等待、超时和脚本子任务", Content = panel,
             HorizontalAlignment = HorizontalAlignment.Stretch });
+        panel.Children.Add(ButtonFor("设置脚本日志", EditLogAsync));
         panel.Children.Add(Row(ButtonFor("向目标通道追加等待", () => DurationAsync(true)),
             ButtonFor("设置所选任务超时", () => DurationAsync(false))));
         panel.Children.Add(Text(13, "脚本子任务从父任务启动时计时。同一秒到期时按列表顺序执行，父任务结束后取消尚未完成的子任务。"));
@@ -77,6 +79,22 @@ internal sealed partial class WorkspaceWindow
         if (destination < 0 || destination >= _childRows.Length) throw new InvalidOperationException("已在列表边界。");
         return SendAsync(new(move == null ? "delete-child" : "move-child", Guid.NewGuid(), View.Revision,
             SelectedTask!.Id, Child: child.Id, Destination: destination));
+    }
+    private async Task EditLogAsync()
+    {
+        RequireClean();
+        var task = SelectedTask ?? throw new InvalidOperationException("请先选择任务。");
+        var revision = View.Revision;
+        var enabled = new ToggleSwitch { Header = "读取脚本日志", IsOn = task.Log != null };
+        var filename = new TextBox { Header = "日志文件名", Text = task.Log ?? "", PlaceholderText = "example.log", MaxLength = 120 };
+        var content = new StackPanel { Spacing = 10 };
+        content.Children.Add(enabled);
+        content.Children.Add(Text(13, "跟随工作区 scripts 中已有的单个 .log 文件，只读本次新增内容。原始归档保留在工作区。"));
+        content.Children.Add(filename);
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = task.Name, Content = content,
+            PrimaryButtonText = "保存", CloseButtonText = "取消" };
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+            await SendAsync(new("task-log", Guid.NewGuid(), revision, task.Id, filename.Text.Trim(), Enabled: enabled.IsOn));
     }
     private void RenderActivity(ChannelTotals[] totals, ActivityInfo[] rows)
     {

@@ -4,6 +4,7 @@ using Yomori.Contracts;
 using Yomori.Host;
 using Yomori.Transport;
 
+if (args is ["--task-log-model-worker", ..]) return WorkspaceLogs.RunModelWorker(args);
 if (args is ["--graphics-worker", var nonce, var parent]) return GraphicsWorker.Run(nonce, parent);
 if (args.Length is < 2 or > 7 || args[0] != "--workspace" || !Guid.TryParse(args[1], out var workspaceId) ||
     workspaceId == Guid.Empty || args.Skip(2).Any(a => a is not ("--allow-local" or "--tray" or "--allow-agent" or "--allow-desktop" or "--allow-graphics")) || args.Skip(2).Distinct().Count() != args.Length - 2)

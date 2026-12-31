@@ -107,6 +107,45 @@
     <Compile Remove="Services/DirectGpuControlBlock.cs" />
     <Compile Remove="Services/DirectGpuReadiness.cs" />
     <Compile Remove="Services/DirectGpuDesktopWait.cs" />
+    <Compile Remove="Models/BetterGILogAdapter.cs" />
+    <Compile Remove="Models/ExternalLogAdapter.cs" />
+    <Compile Remove="Models/ExternalLogProjector.cs" />
+    <Compile Remove="Models/LaunchPreset.cs" />
+    <Compile Remove="Models/LaunchPresetResolver.cs" />
+    <Compile Remove="Models/LauncherProfile.cs" />
+    <Compile Remove="Models/LogDisplayRule.cs" />
+    <Compile Remove="Models/LogLabelMap.cs" />
+    <Compile Remove="Models/MaaBbbLogAdapter.cs" />
+    <Compile Remove="Models/MaaEndLogAdapter.cs" />
+    <Compile Remove="Models/March7thLogAdapter.cs" />
+    <Compile Remove="Modules/ScriptAdapters/BuiltInCatalog.cs" />
+    <Compile Remove="Modules/ScriptAdapters/BuiltIns/BetterGI/BetterGIAdapterDescriptor.cs" />
+    <Compile Remove="Modules/ScriptAdapters/BuiltIns/MaaBbb/MaaBbbAdapterDescriptor.cs" />
+    <Compile Remove="Modules/ScriptAdapters/BuiltIns/MaaEnd/MaaEndAdapterDescriptor.cs" />
+    <Compile Remove="Modules/ScriptAdapters/BuiltIns/March7th/March7thAdapterDescriptor.cs" />
+    <Compile Remove="Modules/ScriptAdapters/Contracts/ScriptAdapterContracts.cs" />
+    <Compile Remove="Services/AgentLogProjector.cs" />
+    <Compile Remove="Services/ExternalLogFilter.cs" />
+    <Compile Remove="Services/ExternalLogPipeline.cs" />
+    <Compile Remove="Services/ExternalLogTail.cs" />
+    <Compile Remove="Services/LaunchPresetStore.cs" />
+    <Compile Remove="Services/LogLabelStore.cs" />
+    <Compile Remove="Services/OneDragonInstallation.cs" />
+    <Compile Remove="Services/TaskLogGpu/MiniMindTaskLogRuntime.cs" />
+    <Compile Remove="Services/TaskLogGpu/MiniYuanYuanTaskLogOutput.cs" />
+    <Compile Remove="Services/TaskLogGpu/MiniYuanYuanTaskLogPrompt.cs" />
+    <Compile Remove="Services/TaskLogGpu/MiniYuanYuanTaskLogRuntime.cs" />
+    <Compile Remove="Services/TaskLogGpu/TaskLogInt8Features.cs" />
+    <Compile Remove="Services/TaskLogGpu/TaskLogInt8Patterns.cs" />
+    <Compile Remove="Services/TaskLogGpu/TaskLogModelJudgment.cs" />
+    <Compile Remove="Services/TaskLogGpu/TaskLogModelWorker.cs" />
+    <Compile Remove="Services/TaskLogGpu/VulkanInt8TaskLogRuntime.cs" />
+    <Compile Remove="Services/TaskLogModel.cs" />
+    <Compile Remove="Services/TaskLogModelInput.cs" />
+    <Compile Remove="Services/TaskLogModelPackage.cs" />
+    <Compile Remove="Services/TaskLogModelProcess.cs" />
+    <Compile Remove="Services/TaskLogPanel.cs" />
+    <Compile Remove="Services/TaskLogTokenizer.cs" />
     <Compile Remove="Services/CalendarStore.cs" />
     <Compile Remove="Services/CalendarCoordinator.cs" />
     <Compile Remove="Application/Scheduling/CalendarSchedule.cs" />
@@ -168,13 +207,8 @@
                       LogicalName="Yomori.ThirdParty.components.json" />
   </ItemGroup>
 
-  <!-- 启动方式预设库（任务页「启动命令 / 参数」下拉的数据源）。
-       ⚠️ LogicalName 被 Services/LaunchPresetStore.cs 的 ResourceName 常量硬引用 ——
-          改名必须两边一起改，否则会静默退化成空库（界面表现为"什么都没识别出来"）。
-       离线基线由仓库的 script-adaptations/build.py 生成。 -->
+  <!-- Presets and GPU model resources are embedded with their readers in Shared.Windows. -->
   <ItemGroup>
-    <EmbeddedResource Include="Presets\launch_presets.json"
-                      LogicalName="Yomori.Presets.launch_presets.json" />
     <AssemblyMetadata Include="SkydivePeerHash" Value="$(YOMORI_SKY_PEER_SHA256)" />
     <AssemblyMetadata Include="SkydiveNativeHash" Value="$(YOMORI_SKY_NATIVE_SHA256)" />
     <AssemblyMetadata Include="YomoriAdaptationPublicKey" Value="$(YomoriAdaptationPublicKey)"
@@ -227,8 +261,6 @@
        唯一出口，bin 目录里留着那些文件无害。清单依据：grep 全源码零引用
        Windows.AI / OnnxRuntime / DirectML / Widgets。 -->
   <ItemGroup>
-    <EmbeddedResource Include="..\..\tools\task_log_model_manifest.json" LogicalName="Yomori.TaskLogModelManifest.json" />
-    <EmbeddedResource Include="Services\TaskLogGpu\casefold-15.1.txt" LogicalName="Yomori.TaskLogCasefold15.1" />
     <None Update="Services\TaskLogGpu\LICENSE-Unicode.txt" TargetPath="LICENSE-Unicode.txt" CopyToPublishDirectory="PreserveNewest" />
     <None Update="Services\TaskLogGpu\LICENSE-Silk.NET.txt" TargetPath="LICENSE-Silk.NET.txt" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>

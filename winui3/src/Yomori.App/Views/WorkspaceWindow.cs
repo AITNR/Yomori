@@ -102,6 +102,7 @@ internal sealed partial class WorkspaceWindow : Window
         _online.Children.Add(Row(ButtonFor("打开系统远程桌面", OpenDesktopAsync), ButtonFor("只读预览", PreviewAsync)));
         _online.Children.Add(_totals);
         _online.Children.Add(_steps);
+        _online.Children.Add(_panelLines);
         _online.Children.Add(_history);
         _online.Children.Add(Row(_runs, ButtonFor("查看记录", async () =>
         {
@@ -212,6 +213,7 @@ internal sealed partial class WorkspaceWindow : Window
         var scripts = (await ReadAsync(new("scripts"), view.Position.Epoch)).Scripts!;
         var totals = (await ReadAsync(new("totals"), view.Position.Epoch)).Totals!;
         var activities = (await ReadAsync(new("activity", Target: view.Latest?.Batch), view.Position.Epoch)).Activity!;
+        var lines = (await ReadAsync(new("script-lines", Target: view.Latest?.Batch), view.Position.Epoch)).Lines!;
         var history = (await ReadAsync(new("history"), view.Position.Epoch)).History!;
         var notices = (await ReadAsync(new("notices"), view.Position.Epoch)).Notices!;
         if (_selectedRun != null) await ShowRunAsync(view.Position.Epoch);
@@ -250,6 +252,8 @@ internal sealed partial class WorkspaceWindow : Window
             _tasks.SelectedIndex = first && view.Tasks.Length > 0 ? 0 : Array.FindIndex(view.Tasks, t => t.Id == selectedTask);
             RenderChildren();
             RenderActivity(totals, activities);
+            _panelLines.Text = lines.Length == 0 ? "" : "最近批次的脚本日志" + Environment.NewLine +
+                string.Join(Environment.NewLine, lines.Take(12).Reverse().Select(r => $"{r.Time}  {ChannelName(r.Channel)} · {r.Task}  {r.Text}"));
             _slots.Header = $"今天可执行的时段 · {view.TodayKey}";
             _slots.ItemsSource = view.Today.Select(SlotLabel).ToArray();
             _slots.SelectedIndex = first && view.Today.Length > 0 ? 0 : Array.FindIndex(view.Today, s => s.Id == selectedSlot);
@@ -423,9 +427,11 @@ internal sealed partial class WorkspaceWindow : Window
             return;
         }
         var rows = response.Activity ?? [];
+        var logs = (await ReadAsync(new("script-lines", Target: run.Batch), epoch)).Lines ?? [];
         _detail.Text = $"批次 {run.Batch} · {run.Started.ToLocalTime():yyyy-MM-dd HH:mm:ss} · {Label(run.State)} {run.Reason}" +
             string.Concat((run.Channels ?? []).Select(s => $"\n{ChannelName(s.Channel)} · {Label(s.State)} {s.Reason}")) +
-            string.Concat(rows.Take(12).Select(r => $"\n{r.At.ToLocalTime():HH:mm:ss} · {ChannelName(r.Channel)} · {r.Name} · {Label(r.State)}"));
+            string.Concat(rows.Take(12).Select(r => $"\n{r.At.ToLocalTime():HH:mm:ss} · {ChannelName(r.Channel)} · {r.Name} · {Label(r.State)}")) +
+            string.Concat(logs.Take(10).Select(r => $"\n{r.Time} · {r.Task} · {r.Text}"));
         if (_shownRun != _selectedRun) _detail.StartBringIntoView();
         _shownRun = _selectedRun;
     }

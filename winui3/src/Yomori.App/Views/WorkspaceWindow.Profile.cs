@@ -8,6 +8,8 @@ internal sealed partial class WorkspaceWindow
 {
     private readonly ComboBox _theme = new() { Header = "工作区主题", Width = 180 };
     private readonly ToggleSwitch _localQueue = new() { Header = "允许编排使用本机队列" };
+    private readonly ToggleSwitch _model = new() { Header = "使用已导入的 GPU 日志模型" };
+    private readonly TextBlock _modelState = Text(13);
     private readonly ToggleSwitch _taskNotices = new() { Header = "任务结束通知" };
     private readonly ToggleSwitch _channelNotices = new() { Header = "通道结束通知" };
     private readonly ComboBox _configured = new() { Header = "配置副本中的通道", Width = 360 };
@@ -22,6 +24,8 @@ internal sealed partial class WorkspaceWindow
         panel.Children.Add(_theme);
         panel.Children.Add(_localQueue);
         panel.Children.Add(Text(13, "关闭后，含启用中本机队列的时段将无法启动。打开后仍需在启动后端时授权本机执行。"));
+        panel.Children.Add(_model);
+        panel.Children.Add(_modelState);
         panel.Children.Add(_taskNotices);
         panel.Children.Add(Text(13, "每个脚本任务结束后通知一次。等待步骤和子任务只记入运行记录。开启托盘后，系统提醒可打开对应批次。"));
         panel.Children.Add(_channelNotices);
@@ -36,6 +40,10 @@ internal sealed partial class WorkspaceWindow
         _localQueue.Toggled += async (_, _) =>
         {
             if (!_rendering) await GuardAsync(() => SavePreferenceAsync("local", _localQueue.IsOn));
+        };
+        _model.Toggled += async (_, _) =>
+        {
+            if (!_rendering) await GuardAsync(() => SavePreferenceAsync("log-model", _model.IsOn));
         };
         _taskNotices.Toggled += async (_, _) =>
         {
@@ -56,6 +64,9 @@ internal sealed partial class WorkspaceWindow
             "light" => ElementTheme.Light, "dark" => ElementTheme.Dark, _ => ElementTheme.Default
         };
         _localQueue.IsOn = profile.Local;
+        _model.IsOn = profile.LogModel;
+        _modelState.Text = (profile.ModelInstalled ? "已检测到模型。" : "未检测到可用模型，使用原有日志规则。") +
+            "仅在有脚本面板日志时使用显卡，不改变任务结果或通知。";
         _taskNotices.IsOn = profile.TaskNotices;
         _channelNotices.IsOn = profile.ChannelNotices;
     }
