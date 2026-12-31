@@ -68,9 +68,9 @@ def exercise(root, worker=None):
             assert len(receipt) == 1 and running['State'] == 'running'
         before = call('snapshot')['Snapshot']
         assert not before['Profile']['Policy']['WizardPending'] and before['Tasks'][0]['Id'] == task
-        def probe(process, mode):
+        def probe(process, mode, *args):
             subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-                            '-File', str(Path(__file__).with_suffix('.ps1')), str(process.pid), workspace, mode],
+                            '-File', str(Path(__file__).with_suffix('.ps1')), str(process.pid), workspace, mode, *args],
                            check=True, timeout=65)
 
         pair = []
@@ -96,6 +96,33 @@ def exercise(root, worker=None):
                 before = saved_view
             second.kill()
             second.wait(timeout=15)
+            if running is None:
+                # This fixture has no authorized script handles. Undo writes the calendar
+                # without reading programs. Only the subsequent scripts page will fail.
+                parked = directory / 'parked-scripts'
+                original_ops = set((directory / 'operations').glob('*.json'))
+                scripts.rename(parked)
+                try:
+                    probe(first, 'undo-fault')
+                    deadline = time.monotonic() + 15
+                    while True:
+                        changed = set((directory / 'operations').glob('*.json')) - original_ops
+                        if changed and call('snapshot')['Snapshot']['Revision'] == before['Revision'] + 1:
+                            break
+                        assert time.monotonic() < deadline, 'no acknowledged undo'
+                        time.sleep(.2)
+                    record, = changed
+                    operation = str(uuid.UUID(record.stem))
+                    assert call('operation', Operation=operation)['Revision'] == before['Revision'] + 1
+                    probe(first, 'refresh-failed', operation)
+                finally:
+                    parked.rename(scripts)
+                probe(first, 'query-undo', operation)
+                before = call('snapshot')['Snapshot']
+                assert before['Tasks'][0]['Id'] == task and before['Tasks'][0]['Name'] == '界面重接测试'
+                assert before['Revision'] == saved_view['Revision'] + 1
+                assert set((directory / 'operations').glob('*.json')) == original_ops | {record}
+                print('PASS durable undo, refresh fault and original operation recovery', operation, flush=True)
             probe(first, 'reopen')
             assert first.wait(timeout=25) == 0
             shared = call('snapshot')['Snapshot']

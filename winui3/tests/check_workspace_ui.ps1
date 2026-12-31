@@ -3,7 +3,7 @@ param([int]$Frontend, [string]$Workspace, [string]$Mode, [string]$Batch)
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true' -or
     $env:GITHUB_REF_NAME -notlike 'codex/host-split-*' -or $env:GH_TOKEN -or $Frontend -le 0 -or
-    $Workspace -notmatch '^[a-f0-9]{32}$' -or $Mode -notin @('normal', 'crash', 'reopen', 'ready', 'draft', 'winner', 'conflict', 'veto', 'notice')) { throw 'Requires the isolated UI workflow' }
+    $Workspace -notmatch '^[a-f0-9]{32}$' -or $Mode -notin @('normal', 'crash', 'reopen', 'ready', 'draft', 'winner', 'conflict', 'veto', 'notice', 'undo-fault', 'refresh-failed', 'query-undo')) { throw 'Requires the isolated UI workflow' }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $process = Get-Process -Id $Frontend
 $expectedRoot = Join-Path $env:RUNNER_TEMP ("rollback-" + $env:GITHUB_RUN_ID + '-' + $env:GITHUB_RUN_ATTEMPT + '\candidate\')
@@ -34,7 +34,7 @@ function Invoke-WorkspaceButton([string]$Label) {
     $control = Wait-WorkspaceElement $main $Label
     $control.GetCurrentPattern([InvokePattern]::Pattern).Invoke()
 }
-$null = Wait-WorkspaceElement $main '工作区首页'
+if ($Mode -notin @('refresh-failed', 'query-undo')) { $null = Wait-WorkspaceElement $main '工作区首页' }
 if ($Mode -in @('draft', 'winner', 'conflict')) {
     $field = Wait-WorkspaceElement $main '工作区任务名称'
     $value = $field.GetCurrentPattern([ValuePattern]::Pattern)
@@ -71,6 +71,19 @@ if ($Mode -eq 'normal') {
             $null = Wait-WorkspaceElement $title '复制到任务库'
         }
         Write-Host "PASS page $($pair[1]) pid $Frontend"
+    }
+}
+if ($Mode -eq 'undo-fault') { Invoke-WorkspaceButton '撤销上次编排' }
+if ($Mode -in @('refresh-failed', 'query-undo')) {
+    $operation = [guid]::ParseExact($Batch, 'D').ToString('D')
+    if ($Mode -eq 'refresh-failed') {
+        # Commands are disabled while the original write is unresolved. The query
+        # and the status text are outside the disabled commands panel.
+        $null = Wait-WorkspaceElement $main ("后台已受理操作 " + $operation + "，界面刷新失败。请查询上次操作，勿重复提交。")
+    } else {
+        Invoke-WorkspaceButton '查询上次操作'
+        $null = Wait-WorkspaceElement $main ("已找到原操作 " + $operation + "。")
+        $null = Wait-WorkspaceElement $main '撤销上次编排'
     }
 }
 if ($Mode -eq 'notice') {
