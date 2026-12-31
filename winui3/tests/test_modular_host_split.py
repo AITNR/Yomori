@@ -1,0 +1,79 @@
+"""Offline boundaries for the S1 fixture. Process behavior is checked only on Windows CI."""
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+
+from _csharp_checks import read_csharp
+
+TESTS = Path(__file__).resolve().parent
+WINUI = TESTS.parent
+ROOT = WINUI.parent
+sys.path.insert(0, str(WINUI / "tools"))
+from host_split_inventory import inventory
+
+
+class HostSplitChecks(unittest.TestCase):
+    def test_index_uses_relative_locations_and_ignores_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for folder in ("obj", "bin", "Services"):
+                (root / folder).mkdir()
+                (root / folder / "Fixture.cs").write_text(
+                    '// File.Delete(secret);\nApp.MainWindow.DispatcherQueue;\n'
+                    'using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);\n'
+                    'Process.Start(info);\n', encoding="utf-8")
+            self.assertCountEqual(list(inventory(root)), [
+                (tag, "Services/Fixture.cs", line) for tag, line in
+                [("window", 2), ("dispatch", 2), ("files", 3), ("locks", 3), ("processes", 4)]])
+
+    def test_projects_do_not_load_the_frontend_or_an_execution_adapter(self):
+        for name in ("HostSplitChecks", "HostSplitClient"):
+            directory = TESTS / name
+            project = ET.parse(directory / f"{name}.csproj")
+            self.assertEqual(project.findtext(".//TargetFramework"), "net8.0-windows")
+            for kind in ("Import", "PackageReference", "Reference", "UseWinUI", "UseWPF"):
+                self.assertFalse(project.findall(f".//{kind}"), (name, kind))
+            references = [(directory / ref.attrib["Include"]).resolve()
+                          for ref in project.iter("ProjectReference")]
+            links = [(directory / item.attrib["Include"]).resolve() for item in project.iter("Compile")]
+            if name == "HostSplitClient":
+                self.assertEqual((references, links), ([], []))
+            else:
+                self.assertEqual(references, [WINUI / "src/Yomori.Core/Yomori.Core.csproj"])
+                self.assertEqual(len(links), len(set(links)))
+                self.assertIn(TESTS / "HostSplitClient/ProbeWire.cs", links)
+                app = WINUI / "src/Yomori.App"
+                production = {p.relative_to(app).as_posix() for p in links if p.is_relative_to(app)}
+                self.assertEqual({p for p in production if not p.startswith(("Models/", "Helpers/"))}, {
+                    "Services/CalendarStore.cs", "Services/CalendarCoordinator.cs", "Services/FailureLog.cs",
+                    "Application/Scheduling/CalendarSchedule.cs", "Application/Scheduling/CalendarScheduler.cs",
+                    "Services/SurfaceState.cs", "Services/SurfaceMountLease.cs", "Services/SurfaceCoordinator.cs",
+                    "Services/SurfaceCapabilities.cs"})
+            for path in [*links, *directory.glob("*.cs")]:
+                source = read_csharp(path, keep_literals=False)
+                self.assertNotRegex(source, r"\b(?:Microsoft\.UI|AppPaths|ConfigManager|AgentSessionServer|"
+                                    r"ScriptRunner|RdpEmbeddedClient|YomoriMcpServer|TcpListener)\b", str(path))
+                if name == "HostSplitClient":
+                    self.assertNotRegex(source, r"\b(?:File|FileStream|Directory|CalendarStore|RunHostSettlementLedger)\b")
+
+    def test_ci_executes_both_isolated_outputs_before_packaging(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8-sig")
+        job = ci.split("\n  calendar-v2:", 1)[1].split("\n  diagnostics:", 1)[0]
+        action = ".github/actions/host-split-checks"
+        self.assertIn(f"uses: ./{action}", job)
+        probe = (ROOT / action / "action.yml").read_text(encoding="utf-8-sig")
+        for name, folder in (("HostSplitClient", "client"), ("HostSplitChecks", "host")):
+            self.assertIn(f'dotnet publish winui3/tests/{name}/{name}.csproj '
+                          f'-c Release --no-self-contained -o "$probe/{folder}"', probe)
+        self.assertIn('& "$probe/host/HostSplitChecks.exe" | Tee-Object', probe)
+        self.assertEqual(probe.count('if ($LASTEXITCODE -ne 0)'), 3)
+        branch = (ROOT / ".github/workflows/verify-host-split.yml").read_text(encoding="utf-8-sig")
+        self.assertIn(f"uses: ./{action}", branch)
+        self.assertIn("contents: read", branch)
+        self.assertNotRegex(branch + probe, r"contents: write|gh release|workflows/(?:build|release)[.]yml")
+        self.assertIn("needs: [adaptations, calendar-v2]", ci.split("\n  build:", 1)[1])
+        for path in (WINUI / "Yomori.sln", WINUI / "tools/package_release.py",
+                     WINUI / "src/Yomori.App/Yomori.App.csproj"):
+            self.assertNotIn("HostSplit", path.read_text(encoding="utf-8-sig"))

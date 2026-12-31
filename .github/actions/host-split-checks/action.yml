@@ -1,0 +1,25 @@
+name: Host split checks
+description: Publish isolated test executables, exercise the calendar and reconnect, and retain the exact test outputs.
+runs:
+  using: composite
+  steps:
+    - name: 验证无界面日历调度和跨进程重新接入
+      id: probe
+      shell: pwsh
+      run: |
+        $probe = Join-Path $env:RUNNER_TEMP "host-split-$([guid]::NewGuid())"
+        dotnet publish winui3/tests/HostSplitClient/HostSplitClient.csproj -c Release --no-self-contained -o "$probe/client"
+        if ($LASTEXITCODE -ne 0) { throw '独立测试客户端构建失败' }
+        dotnet publish winui3/tests/HostSplitChecks/HostSplitChecks.csproj -c Release --no-self-contained -o "$probe/host"
+        if ($LASTEXITCODE -ne 0) { throw '隔离测试宿主构建失败' }
+        "directory=$probe" >> $env:GITHUB_OUTPUT
+        "sha=$env:GITHUB_SHA run=$env:GITHUB_RUN_ID attempt=$env:GITHUB_RUN_ATTEMPT" | Set-Content "$probe/source.txt"
+        & "$probe/host/HostSplitChecks.exe" | Tee-Object -FilePath "$probe/probe.log"
+        if ($LASTEXITCODE -ne 0) { throw '无界面调度和重新接入验证失败' }
+    - name: 保留本次测试程序和证据
+      if: ${{ !cancelled() && steps.probe.outputs.directory != '' }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: host-split-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+        path: ${{ steps.probe.outputs.directory }}
+        if-no-files-found: error

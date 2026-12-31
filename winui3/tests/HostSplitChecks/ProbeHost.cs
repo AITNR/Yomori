@@ -1,0 +1,85 @@
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Text.Json;
+
+internal sealed class ProbeHost(CalendarProbe calendar)
+{
+    private readonly Guid _epoch = Guid.NewGuid();
+    private readonly DisplayProbe _display = new();
+    private readonly string _client = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory,
+        "..", "client", "HostSplitClient.exe"));
+
+    internal async Task<Snapshot?> VisitAsync(string scenario, CancellationToken ct)
+    {
+        _display.AssertDetached();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(20));
+        var token = timeout.Token;
+        string name = $"yomori-test-{Guid.NewGuid():N}";
+        using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        using var client = Process.Start(new ProcessStartInfo(_client)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            ArgumentList = { name, Environment.ProcessId.ToString(), scenario }
+        }) ?? throw new InvalidOperationException("Cannot start test client");
+        try
+        {
+            var output = client.StandardOutput.ReadToEndAsync(token);
+            await pipe.WaitForConnectionAsync(token);
+            ProbeWire.CheckPeer(pipe, client, _client);
+            using (var wrongPeer = Process.GetCurrentProcess())
+            {
+                try
+                {
+                    ProbeWire.CheckPeer(pipe, wrongPeer, Environment.ProcessPath!);
+                    throw new InvalidOperationException("Accepted an unrelated process as the client");
+                }
+                catch (UnauthorizedAccessException) { }
+            }
+            var hello = await ProbeWire.ReadAsync<Hello>(pipe, token);
+            Snapshot? sent = null;
+            if (hello.Version != ProbeWire.Version)
+            {
+                await ProbeWire.WriteAsync(pipe, new Hello(ProbeWire.Version, "incompatible"), token);
+            }
+            else
+            {
+                if (hello.Action != "attach") throw new InvalidDataException("Unsupported request");
+                await ProbeWire.WriteAsync(pipe, new Hello(ProbeWire.Version, "ready"), token);
+                var mount = _display.Attach(client.Id);
+                bool detached = false;
+                try
+                {
+                    sent = calendar.Read(_epoch, mount.Token, mount.Frame);
+                    await ProbeWire.WriteAsync(pipe, sent, token);
+                    try
+                    {
+                        var request = await ProbeWire.ReadAsync<Hello>(pipe, token);
+                        if (request != new Hello(ProbeWire.Version, "detach"))
+                            throw new InvalidDataException("Expected an explicit detach");
+                        detached = true;
+                    }
+                    catch (EndOfStreamException) when (scenario == "drop") { }
+                }
+                finally { _display.Detach(mount.Token); }
+                if (detached != (scenario == "detach")) throw new InvalidOperationException("Wrong exit path");
+                if (detached) await ProbeWire.WriteAsync(pipe, new Hello(ProbeWire.Version, "released"), token);
+            }
+            await client.WaitForExitAsync(token);
+            _display.AssertDetached();
+            string received = (await output).Trim();
+            if (client.ExitCode != (scenario == "drop" ? 17 : 0) ||
+                (scenario == "wrong-version") != (sent is null) ||
+                (sent is null ? received.Length != 0 : JsonSerializer.Deserialize<Snapshot>(received) != sent))
+                throw new InvalidOperationException($"Invalid {scenario} response, exit={client.ExitCode}");
+            Console.WriteLine($"{scenario} client={client.Id} {received}");
+            return sent;
+        }
+        finally
+        {
+            if (!client.HasExited) client.Kill();
+        }
+    }
+}

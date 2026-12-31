@@ -167,6 +167,10 @@ jobs:
           dotnet run --project winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj --configuration Release -- --calendar-v2
           if ($LASTEXITCODE -ne 0) { throw '任务库 MCP 与备份恢复回归未通过' }
 
+      - name: 验证无界面日历调度和跨进程重新接入（隔离数据）
+        timeout-minutes: 5
+        uses: ./.github/actions/host-split-checks
+
   diagnostics:
     name: 校验远程输入与诊断
     runs-on: windows-latest

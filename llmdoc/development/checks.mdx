@@ -14,10 +14,22 @@ code:
     - AGENTS.md
     - docs/README.md
     - .github/workflows/ci.yml
+    - .github/workflows/verify-host-split.yml
+    - .github/actions/host-split-checks/action.yml
     - .github/workflows/build.yml
     - winui3/tools/ci_checks.ps1
     - winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj
     - winui3/tests/CalendarV2Checks/CalendarV2Checks.csproj
+    - winui3/tests/HostSplitChecks/Program.cs
+    - winui3/tests/HostSplitChecks/CalendarProbe.cs
+    - winui3/tests/HostSplitChecks/ProbeHost.cs
+    - winui3/tests/HostSplitChecks/DisplayProbe.cs
+    - winui3/tests/HostSplitChecks/HostSplitChecks.csproj
+    - winui3/tests/HostSplitClient/Program.cs
+    - winui3/tests/HostSplitClient/ProbeWire.cs
+    - winui3/tests/HostSplitClient/HostSplitClient.csproj
+    - winui3/tests/test_modular_host_split.py
+    - winui3/tools/host_split_inventory.py
     - winui3/tests/DiagnosticChecks/DiagnosticChecks.csproj
 ---
 
@@ -39,6 +51,8 @@ code:
 | --- | --- |
 | 页面是否绕过契约、引用是否仍存在？ | 本地检查差异和 `winui3/tests/test_modular_*.py` 等不依赖编译的源码断言。不能据此断言 WinUI 能启动。 |
 | 预检、回执和结算规则对吗？ | 云端运行 `RunnerMemoryChecks`，先确认工程链接了目标生产用例。日历看 `CalendarV2Checks`，控制与诊断看 `DiagnosticChecks`。 |
+| 如何验证无界面调度和客户端断开重接？ | 实施分支 `codex/host-split-*` 推送时由 `verify-host-split.yml` 独立验证。常规 CI 在 `calendar-v2` 调用同一测试。查找 `HostSplitChecks` 和 `HostSplitClient` 的独立归档。测试使用临时 V2 数据、可控时钟、真实进程和命名管道。执行器、帧与输入为模拟对象，产品后台、真实 RDP 和 GPU 需单独验收。 |
+| 如何查找依赖窗口或直接写文件的位置？ | 使用 Python 3.11 以上运行 `winui3/tools/host_split_inventory.py`，按相对路径和行号逐项核实调用方。文本命中可能包含注释、示例或未启用的分支。 |
 | 能否打包、包含哪些组件？ | 对照 `.github/workflows/ci.yml` 与同目录的 `build.yml`。WinUI、原生桥、Rust 代理及需要编译的回归全部在 GitHub Actions 执行。 |
 | 实际帧是否变化，按键是否释放？ | 取得设备和目标授权后单独实测。模拟回执、心跳和绿色构建都不能代替这一步。 |
 

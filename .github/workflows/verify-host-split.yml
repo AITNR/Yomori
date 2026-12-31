@@ -1,0 +1,25 @@
+name: 验证前后端分离试验
+on:
+  push:
+    branches: ['codex/host-split-*']
+
+permissions:
+  contents: read
+
+jobs:
+  isolated:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.11'
+      - name: 校验隔离边界与测试工程引用
+        run: python -m unittest discover -s winui3/tests -p "test_modular_host_split.py"
+      - uses: ./.github/actions/host-split-checks
