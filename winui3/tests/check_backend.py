@@ -730,6 +730,38 @@ try:
     boot(False)
     assert inspected() == item
     close()
+    # Simulate interruption on both sides of the atomic installer rename. Never launch the PE.
+    updates = root / "updates"
+    updates.mkdir()
+    recovered_downloads = {}
+    image = (scripts / "HostWorker.exe").read_bytes()
+    for number, case in enumerate(("published", "pending", "partial", "mismatch", "preview", "malformed"), 1):
+        ident, preview_id = uuid.uuid4(), uuid.uuid4()
+        version_name = f"1.2.{number}"
+        target = updates / f"Yomori-{version_name}-setup.exe"
+        target.write_bytes(image)
+        intent = dict(Method="update-download", Operation=str(ident), Instance=str(preview_id), Enabled=True)
+        entry = dict(Intent=intent, State="pending" if case == "pending" else "transferring")
+        (root / "operations" / (ident.hex + ".json")).write_text(json.dumps(entry))
+        stamp = dict(Operation=str(ident), Preview=str(preview_id), Version=version_name,
+                     Length=len(image), Digest=hashlib.sha256(image).hexdigest().upper())
+        if case == "mismatch":
+            stamp["Digest"] = "0" * 64
+        if case == "partial":
+            (updates / (ident.hex + ".download")).write_bytes(image[:128])
+        if case == "preview":
+            stamp["Preview"] = str(uuid.uuid4())
+        (updates / (ident.hex + ".receipt")).write_text("{" if case == "malformed" else json.dumps(stamp))
+        recovered_downloads[ident.hex] = "downloaded" if case in ("published", "pending") else "cancelled"
+    initial_count = count()
+    for _ in range(2):
+        boot(False)
+        for ident, phase in recovered_downloads.items():
+            assert call("operation", Operation=ident)["Package"]["Phase"] == phase
+        assert not call("snapshot")["Snapshot"]["Maintenance"] and count() == initial_count
+        close()
+    assert not list(updates.glob("*.receipt")) and len(list(updates.glob("*.exe"))) == 6
+    print("PASS interrupted download journal, digest, preview binding, staged file, two restarts", flush=True)
     print("PASS local catalog, managed program discovery, stale confirmation, update channel and restart", flush=True)
     boot()
     argument_task = local_edit("save-task", Name="arguments", Executable="HostWorker.exe")["ObjectId"]

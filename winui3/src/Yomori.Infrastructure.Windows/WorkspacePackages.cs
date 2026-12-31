@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using Yomori.Contracts;
 using Yomori.Models;
 using Yomori.Services;
@@ -186,6 +187,53 @@ public sealed class WorkspacePackages(Workspace workspace, WorkspaceConfiguratio
             }
         });
     }
+    private sealed record DownloadReceipt(Guid Operation, Guid Preview, string Version, long Length, string Digest);
+    private string ReceiptPath(Guid operation) => Path.Combine(workspace.Root, "updates", operation.ToString("N") + ".receipt");
+    public PackageView RecoverDownload(Command intent)
+    {
+        var id = intent.Operation;
+        var interrupted = new PackageView(id, null, "cancelled", "下载中断，未确认完整安装包。请重新检查更新。");
+        try
+        {
+            var folder = Path.Combine(workspace.Root, "updates");
+            Workspace.CheckPath(folder);
+            var path = ReceiptPath(id);
+            Workspace.CheckPath(path);
+            if (intent.Enabled != true || intent.Instance == Guid.Empty || !File.Exists(path) || new FileInfo(path).Length > 4096 ||
+                File.Exists(Path.Combine(folder, id.ToString("N") + ".download"))) return interrupted;
+            var receipt = Workspace.Load<DownloadReceipt>(path);
+            if (receipt.Operation != id || receipt.Preview != intent.Instance || receipt.Version is not { Length: > 0 and <= 64 } version ||
+                version.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('.' or '-'))) return interrupted;
+            var file = MirrorChyanUpdate.InstallerName(version);
+            var url = MirrorChyanUpdate.InstallerUrl("v" + version, version);
+            var beta = MirrorChyanUpdate.InstallerUrl("test-build", version);
+            if (MirrorChyanUpdate.MatchInstaller(url, file) == null && MirrorChyanUpdate.MatchInstaller(beta, file) == null) return interrupted;
+            var target = Path.Combine(folder, file);
+            Workspace.CheckPath(target);
+            using var stream = File.OpenRead(target);
+            if (stream.Length != receipt.Length || !ScriptPackageService.IsWindowsExecutable(target) ||
+                Convert.ToHexString(SHA256.HashData(stream)) != receipt.Digest) return interrupted;
+            return new PackageView(id, null, "downloaded", $"已核对中断前保存的 updates/{file}，未自动安装。", version,
+                UpdateService.CurrentVersion, Percent: 100);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+        {
+            FailureLog.Write("workspace.update-recovery", error, id.ToString("N"), localOnly: true);
+            return interrupted;
+        }
+    }
+    public void ForgetDownload(Guid operation)
+    {
+        try
+        {
+            var path = ReceiptPath(operation);
+            Workspace.CheckPath(Path.GetDirectoryName(path)!);
+            Workspace.CheckPath(path);
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        { FailureLog.Write("workspace.update-receipt", error, operation.ToString("N"), localOnly: true); }
+    }
     private async Task DownloadUpdateAsync(UpdatePreview preview, UpdateNetworkSettings network, PackageView basis, CancellationToken token)
     {
         var directory = Path.Combine(workspace.Root, "updates");
@@ -232,6 +280,13 @@ public sealed class WorkspacePackages(Workspace workspace, WorkspaceConfiguratio
             if (config.Version != preview.Config) throw new InvalidOperationException("请重新检查更新。");
             Workspace.CheckPath(directory);
             Workspace.CheckPath(target);
+            Workspace.CheckPath(part);
+            await using (var staged = File.OpenRead(part))
+            {
+                var digest = Convert.ToHexString(await SHA256.HashDataAsync(staged, token));
+                Workspace.Save(ReceiptPath(basis.Operation), new DownloadReceipt(basis.Operation, preview.Id, preview.Version, staged.Length, digest));
+            }
+            config.CheckCurrent();
             token.ThrowIfCancellationRequested();
             File.Move(part, target, overwrite: true);
             _view = progress with { Phase = "downloaded", Percent = 100,

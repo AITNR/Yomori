@@ -28,6 +28,7 @@ internal sealed partial class HostState : IDisposable
             var entry = _entries[view.Operation];
             bool uncertain = view.Phase == "uncertain";
             Save(entry with { Package = view, State = uncertain ? "uncertain" : "completed" });
+            if (entry.Intent.Method == "update-download") _packages.ForgetDownload(view.Operation);
             _packages.Collect();
             if (uncertain) Block();
         }
@@ -162,7 +163,15 @@ internal sealed partial class HostState : IDisposable
             var entry = Workspace.Load<Entry>(path);
             if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id) ||
                 entry.Intent.Operation != id || !_entries.TryAdd(id, entry)) throw new InvalidDataException("操作记录身份冲突。");
-            if (entry.State == "transferring" && entry.Intent.Method != "package-install")
+            if (entry.Intent.Method == "update-download" && entry.State is "pending" or "transferring")
+            {
+                var recovered = _packages.RecoverDownload(entry.Intent);
+                Save(entry with { State = recovered.Phase == "downloaded" ? "completed" : "interrupted",
+                    ObjectId = id.ToString("N"), Package = recovered });
+                _packages.ForgetDownload(id);
+                _warning = recovered.Message;
+            }
+            else if (entry.State == "transferring" && entry.Intent.Method != "package-install")
                 Save(entry with { State = "interrupted", Package = entry.Package! with { Phase = "cancelled", Message = "查询中断，请重新检查。" } });
             else if (entry.State is "pending" or "running" or "uncertain" or "transferring") Block();
             if (entry.Desktop is { } window && entry.State == "desktop-open")
