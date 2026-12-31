@@ -135,12 +135,26 @@ internal sealed partial class WorkspaceWindow
         var filename = new TextBox { Header = "日志文件名", Text = task.Log ?? "", PlaceholderText = "example.log", MaxLength = 120 };
         var content = new StackPanel { Spacing = 10 };
         content.Children.Add(enabled);
-        content.Children.Add(Text(13, "跟随工作区 scripts 中已有的单个 .log 文件，只读本次新增内容。原始归档保留在工作区。"));
+        content.Children.Add(Text(13, "读取工作区 scripts 中已有的单个 .log 文件。原始归档保留在工作区。"));
         content.Children.Add(filename);
+        var options = task.LogOptions;
+        var encoding = new ComboBox { Header = "编码", ItemsSource = new[] { "自动识别", "UTF-8", "GBK" },
+            SelectedIndex = options?.Encoding switch { "utf8" => 1, "gbk" => 2, _ => 0 } };
+        var mode = new ComboBox { Header = "显示内容", ItemsSource = new[] { "面板", "节点", "原文" },
+            SelectedIndex = options?.View switch { "node" => 1, "raw" => 2, _ => 0 } };
+        var words = new TextBox { Header = "关键词（用逗号分隔）", MaxLength = 1024, Text = options?.Keywords ?? "" };
+        var follow = new ToggleSwitch { Header = "只读新增内容", IsOn = options?.FollowTail ?? true };
+        content.Children.Add(encoding);
+        content.Children.Add(mode);
+        content.Children.Add(words);
+        content.Children.Add(follow);
+        content.Children.Add(Text(13, "关闭后也会读取已有日志，可能显示上一次任务的内容。"));
         var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = task.Name, Content = content,
             PrimaryButtonText = "保存", CloseButtonText = "取消" };
         if (await dialog.ShowAsync() == ContentDialogResult.Primary)
-            await SendAsync(new("task-log", Guid.NewGuid(), revision, task.Id, filename.Text.Trim(), Enabled: enabled.IsOn));
+            await SendAsync(new("task-log", Guid.NewGuid(), revision, task.Id, filename.Text.Trim(), Enabled: enabled.IsOn,
+                LogOptions: new LogSettings(encoding.SelectedIndex switch { 1 => "utf8", 2 => "gbk", _ => "auto" },
+                    mode.SelectedIndex switch { 1 => "node", 2 => "raw", _ => "panel" }, words.Text, follow.IsOn)));
     }
     private void RenderActivity(ChannelTotals[] totals, ActivityInfo[] rows)
     {

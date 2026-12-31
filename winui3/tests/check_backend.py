@@ -562,7 +562,15 @@ try:
     test_log = scripts / "fixture.log"
     test_log.write_text("before-start\n", encoding="utf8")
     local_edit("task-log", Target=parent, Name="../fixture.log", Enabled=True, error="rejected")
-    local_edit("task-log", Target=parent, Name=test_log.name, Enabled=True)
+    log_options = dict(Encoding="gbk", View="raw", Keywords="日志,日志", FollowTail=False)
+    local_edit("task-log", Target=parent, Name=test_log.name, Enabled=True, LogOptions=dict(log_options, Encoding="unknown"), error="rejected")
+    log_op = uuid.uuid4().hex
+    local_edit("task-log", Target=parent, Name=test_log.name, Enabled=True, LogOptions=log_options, op=log_op)
+    assert call("snapshot")["Snapshot"]["Tasks"][0]["LogOptions"] == dict(log_options, Keywords="日志")
+    local_edit("undo", Target=log_op)
+    assert call("snapshot")["Snapshot"]["Tasks"][0]["Log"] is None
+    local_edit("task-log", Target=parent, Name=test_log.name, Enabled=True,
+               LogOptions=dict(Encoding="gbk", View="panel", Keywords="", FollowTail=True))
     assert call("snapshot")["Snapshot"]["Tasks"][0]["Log"] == test_log.name
     local_edit("timeout", Target=parent, Seconds=59, error="rejected")
     local_edit("timeout", Target=parent, Seconds=60)
@@ -627,11 +635,11 @@ try:
     assert (scripts / "children.txt").read_text().splitlines() == ["SecondStep", "FirstStep"]
     assert count() == 4 and rows[-2]["Index"] == 1 and rows[-2]["DurationMs"] >= 900
     assert rows[-2]["Name"] == "连接前等待 1 秒" and rows[-3]["Index"] == 2
-    with test_log.open("a", encoding="utf8") as stream:
+    with test_log.open("a", encoding="gbk") as stream:
         stream.write("工作区正在执行测试步骤 12345\n")
     def panel():
         return call("script-lines", Target=batch)["Lines"]
-    projected_lines = until(panel, lambda output: any("12345" in line["Text"] for line in output))
+    projected_lines = until(panel, lambda output: any("测试步骤 12345" in line["Text"] for line in output))
     reading = dict(Target=batch, Lease=str(uuid.uuid4()))
     call("findings", Target=batch, error="invalid")
     call("findings", error="busy", **reading)
@@ -643,7 +651,7 @@ try:
     assert [n["Title"] for n in inbox[:3]] == ["批次已完成", "通道已完成", "任务已完成"]
     assert all(n["Batch"] == batch for n in inbox[:3]) and "parent" in inbox[2]["Message"]
     totals = call("totals")["Totals"][0]
-    assert totals["Completed"] >= 2 and totals["Stopped"] == 1 and totals["DurationMs"] >= 1800, totals
+    assert totals["Completed"] >= 2 and totals["Stopped"] == 2 and totals["DurationMs"] >= 1800, totals
     trace = activity()
     stats = call("stats-page", Target=batch)["Activity"]
     assert len(stats) == 1 and stats[0]["Name"] == "parent" and stats[0]["Child"] is None
@@ -1137,7 +1145,9 @@ try:
         assert not (imported / "scripts" / "starts.txt").exists()
         print("PASS weekly and date overrides, rest, inheritance, conflicts, ordered cross-channel undo and offline preflight", flush=True)
         (imported / "scripts" / "remote.log").write_text("", encoding="utf8")
-        edit("task-log", Target=task, Name="remote.log", Enabled=True)
+        edit("task-log", Target=task, Name="remote.log", Enabled=True,
+             LogOptions=dict(Encoding="utf8", View="panel", Keywords="67890", FollowTail=True))
+        edit("append-wait", Target=mixed, Channel="test", Seconds=1, Destination=0, Enabled=True)
         task_name = next(row["Name"] for row in snap()["Tasks"] if row["Id"] == task)
         remote = edit("save-slot", Name=task, Channel="test")["ObjectId"]
         revision = call("snapshot")["Snapshot"]["Revision"]
@@ -1162,8 +1172,12 @@ try:
             assert snap()["Agents"][0]["Readiness"] == "ready"
             # The local worker holds until stopped. The remote peer remains in flight.
             mixed_op = uuid.uuid4().hex
+            before_dispatch = time.monotonic()
             parallel = write("start", revision, Target=mixed, op=mixed_op)["Run"]
             packet = json.loads(reader.readline())
+            assert time.monotonic() - before_dispatch >= 0.9 and len(packet["tasks"]) == 1
+            assert packet["tasks"][0]["external_log_encoding"] == "utf8"
+            assert packet["tasks"][0]["external_log_keywords"] == ["67890"]
             local, remote_channel = parallel["Channels"]
             assert local["Channel"] == "" and remote_channel["Channel"] == "test"
             assert local["Claim"] != remote_channel["Claim"] and remote_channel["CommandId"] == packet["id"]

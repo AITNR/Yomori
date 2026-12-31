@@ -24,7 +24,7 @@ public sealed partial class LocalCalendar
     }
     public Guid? LastEdit(long revision) => UndoAt(revision).Steps.LastOrDefault()?.Operation;
     public string? Edit(Guid operation, long revision, string method, string? target, string? name,
-        string? executable, string? time, bool? enabled, string channel, string? scope, string? fromChannel, int? index, int? destination, int? seconds, string? child)
+        string? executable, string? time, bool? enabled, string channel, string? scope, string? fromChannel, int? index, int? destination, int? seconds, string? child, Yomori.Contracts.LogSettings? logOptions = null)
     {
         var before = Read();
         if (before.Revision != revision) throw new InvalidOperationException("编排已改变，请刷新。");
@@ -78,7 +78,7 @@ public sealed partial class LocalCalendar
                 Persist(doc, revision);
                 break;
             case "save-child": case "delete-child": case "move-child": case "timeout": case "task-log": case "arguments":
-                EditStep(revision, method, target, child, name, executable, seconds, enabled, destination);
+                EditStep(revision, method, target, child, name, executable, seconds, enabled, destination, logOptions);
                 break;
             case "delete-task":
                 var library = new TaskLibrarySession(_store);

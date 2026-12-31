@@ -2,7 +2,7 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 36, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 37, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
     public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp", "today-edit", "manual-grant", "queue-preflight", "stop-script", "relative-motion", "agent-shots", "update-download", "desktop-prompt", "surface-prompt"];
 }
@@ -12,8 +12,9 @@ public sealed record Welcome(Guid Workspace, int Major, int Minor, Guid Epoch, i
 public sealed record Cursor(Guid Epoch, long Sequence);
 public sealed record ArgumentView(string Program, string Text, bool Approved);
 public sealed record ChildInfo(string Id, string Name, bool Enabled, string Kind, int DelaySeconds, string? Executable);
+public sealed record LogSettings(string Encoding, string View, string Keywords, bool FollowTail);
 public sealed record TaskInfo(string Id, string Name, bool Enabled, long Version, string? Executable,
-    ChildInfo[]? Children = null, int TimeoutMinutes = 0, string? Log = null);
+    ChildInfo[]? Children = null, int TimeoutMinutes = 0, string? Log = null, LogSettings? LogOptions = null);
 public sealed record FindingView(string Phase, ScriptLine[] Rows);
 public sealed record ScriptLine(string Channel, string Task, string Text, string Kind, string Time);
 public sealed record ActivityInfo(string Channel, int Index, string Name, string State, DateTimeOffset At,
@@ -65,7 +66,8 @@ public sealed record Command(string Method, Guid Operation = default, long Revis
     string? FromChannel = null, int? Index = null, int? Destination = null, string? Version = null, int? Seconds = null, string? Child = null, Guid Instance = default, Guid Lease = default, Guid Binding = default, long Adapter = 0,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] ManualGesture? Gesture = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] ChannelEndpoint? Endpoint = null,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? ExpectedDay = null);
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? ExpectedDay = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] LogSettings? LogOptions = null);
 public sealed record Request(Guid Id, Guid Epoch, Command Command);
 public sealed record Reply(Guid Id, Cursor Position, Fault? Error = null, Snapshot? Snapshot = null,
     Change[]? Changes = null, RunInfo? Run = null, RunInfo[]? History = null, Notice[]? Notices = null,

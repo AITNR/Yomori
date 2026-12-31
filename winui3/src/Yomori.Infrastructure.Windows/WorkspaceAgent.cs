@@ -160,7 +160,10 @@ public sealed class WorkspaceAgent : IDisposable
                     return new("failed", null, "日志位置已改变，未派发。");
                 command.Tasks.Add(new TaskConfig { ScriptPath = file, Name = step.Name, ChannelId = Channel, Subtasks = children,
                     UseArgs = step.Args.Length != 0, Args = step.Args,
-                    ExternalLogEnabled = step.Log != null, ExternalLogPath = step.Log ?? "", ExternalLogFollowTail = true,
+                    ExternalLogEnabled = step.Log != null, ExternalLogPath = step.Log ?? "", ExternalLogFollowTail = step.Source?.FollowTail ?? true,
+                    ExternalLogView = step.Source?.View ?? ExternalLogViews.Panel, ExternalLogEncoding = step.Source?.Encoding ?? ExternalLogEncodings.Auto,
+                    ExternalLogKeywords = step.Source?.Keywords.ToList() ?? [], LaunchPresetId = step.Source?.Preset ?? "",
+                    ExternalLogPattern = step.Source?.Pattern ?? ExternalLogDefaults.Pattern,
                     WaitSeconds = step.WaitSeconds, CloseGameOnScriptExit = false, TimeoutMinutes = step.TimeoutMinutes,
                     Order = command.Tasks.Count + 1 });
             }

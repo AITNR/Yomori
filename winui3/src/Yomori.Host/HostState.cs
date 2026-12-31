@@ -488,7 +488,9 @@ internal sealed partial class HostState : IDisposable
             tasks.Skip(offset).Take(Protocol.PageSize).Select(t => new TaskInfo(t.Id, t.Task.Name, t.Task.Enabled,
                 t.Version, _workspace.ProgramKey(t.Task.ScriptPath), t.Task.Subtasks.Select(child =>
                     new ChildInfo(child.Id, child.Name, child.Enabled, child.Kind, child.DelaySeconds, _workspace.ProgramKey(child.ScriptPath))).ToArray(),
-                t.Task.TimeoutMinutes, t.Task.ExternalLogActive ? Path.GetFileName(t.Task.ExternalLogPath) : null)).ToArray(),
+                t.Task.TimeoutMinutes, t.Task.ExternalLogActive ? Path.GetFileName(t.Task.ExternalLogPath) : null,
+                new LogSettings(t.Task.ExternalLogEncoding, t.Task.ExternalLogView, t.Task.ExternalLogKeywordsText,
+                    t.Task.ExternalLogFollowTail))).ToArray(),
             slots.Skip(offset).Take(Protocol.PageSize).Select(ProjectSlot).ToArray(),
             _active is Guid active ? _entries[active].Run : null, Runs.FirstOrDefault(), _inbox.Center.UnreadCount,
             _maintenance, _warning ?? (_allowLocal ? null : "未授权运行本机程序。"), FirstUnresolved, _allowLocal,
@@ -587,7 +589,7 @@ internal sealed partial class HostState : IDisposable
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
                 case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
                     key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled,
-                        c.Channel ?? "", c.Scope, c.FromChannel, c.Index, c.Destination, c.Seconds, c.Child);
+                        c.Channel ?? "", c.Scope, c.FromChannel, c.Index, c.Destination, c.Seconds, c.Child, c.LogOptions);
                     break;
                 case "complete-wizard":
                     if (c.Enabled != true || c.Name != (_calendar.Read().CalendarMode ? "automatic" : "manual"))

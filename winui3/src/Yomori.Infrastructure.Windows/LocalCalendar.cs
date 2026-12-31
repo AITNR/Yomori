@@ -189,11 +189,12 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             if (task.ExternalLogEnabled)
             {
                 log = _workspace.LogPath(Path.GetFileName(task.ExternalLogPath));
-                if (!string.Equals(log, task.ExternalLogPath, StringComparison.OrdinalIgnoreCase) || task.ExternalLogRecursive ||
-                    !task.ExternalLogFollowTail || task.ExternalLogView != ExternalLogViews.Panel)
-                    throw new InvalidOperationException("仅支持当前工作区中从末尾跟随的面板日志文件。");
+                if (!string.Equals(log, task.ExternalLogPath, StringComparison.OrdinalIgnoreCase) || task.ExternalLogRecursive)
+                    throw new InvalidOperationException("仅支持当前工作区中的单个日志文件。");
             }
-            steps.Add(new(path, task.TimeoutMinutes, 0, task.Name, children, log, ApprovedArguments(item, null, channel)));
+            steps.Add(new(path, task.TimeoutMinutes, 0, task.Name, children, log, ApprovedArguments(item, null, channel),
+                log == null ? null : new LogSource(task.ExternalLogEncoding, task.ExternalLogView, task.ExternalLogKeywords.ToArray(),
+                    task.ExternalLogFollowTail, task.LaunchPresetId, task.ExternalLogPattern)));
         }
         if (steps.Count == 0) throw new InvalidOperationException("没有启用的任务。");
         return new(batch, slot, "", steps, channel, generation, generation == null ? null : Guid.NewGuid().ToString("N"),

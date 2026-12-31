@@ -50,8 +50,11 @@ public sealed class WorkspaceLogs(Workspace workspace)
         ExternalLogTail? tail = null;
         try
         {
-            tail = new ExternalLogTail(path, null, null, true, workspace.Scripts, view: ExternalLogViews.Panel,
-                adapterHint: new ExternalLogAdapterHint { LogPath = path }, analyzePanel: TaskLogModel.Enabled,
+            var source = step.Source;
+            tail = new ExternalLogTail(path, source?.Pattern, source?.Encoding, source?.FollowTail ?? true, workspace.Scripts,
+                view: source?.View ?? ExternalLogViews.Panel,
+                adapterHint: new ExternalLogAdapterHint { LogPath = path, EntryName = Path.GetFileName(step.File) ?? "",
+                    PresetId = source?.Preset ?? "", LogPattern = source?.Pattern ?? "" }, analyzePanel: TaskLogModel.Enabled,
                 rawArchiveRoot: Path.Combine(workspace.Root, "logs"), rawArchiveTag: "local", rawCommand: work.Batch + "-" + index)
                 { ModelTaskName = step.Name };
         }
@@ -67,7 +70,7 @@ public sealed class WorkspaceLogs(Workspace workspace)
                     {
                         var done = process.IsCompleted;
                         Workspace.CheckPath(path);
-                        var lines = done ? tail.Drain(null) : tail.Poll(null);
+                        var lines = done ? tail.Drain(step.Source?.Keywords) : tail.Poll(step.Source?.Keywords);
                         Append(work, lines.Select(line => new ScriptLine(work.Channel, step.Name, line.PanelText, line.PanelKind.ToString(), line.SourceTime)));
                         if (done) break;
                         await Task.WhenAny(process, Task.Delay(300));

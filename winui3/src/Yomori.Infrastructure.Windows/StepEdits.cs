@@ -6,7 +6,7 @@ namespace Yomori.Backend.Windows;
 public sealed partial class LocalCalendar
 {
     private void EditStep(long revision, string method, string? task, string? child, string? name, string? executable,
-        int? seconds, bool? enabled, int? destination)
+        int? seconds, bool? enabled, int? destination, Yomori.Contracts.LogSettings? logOptions)
     {
         var library = new TaskLibrarySession(_store);
         if (library.Document.Revision != revision) throw new InvalidOperationException("任务库已改变。");
@@ -30,9 +30,18 @@ public sealed partial class LocalCalendar
             if (enabled == null) throw new InvalidOperationException("请选择是否读取日志。");
             parent.ExternalLogPath = enabled.Value ? _workspace.LogPath(name) : "";
             parent.ExternalLogEnabled = enabled.Value;
-            parent.ExternalLogFollowTail = true;
             parent.ExternalLogRecursive = false;
-            parent.ExternalLogView = ExternalLogViews.Panel;
+            if (logOptions != null)
+            {
+                if (logOptions.Encoding is not ("auto" or "utf8" or "gbk") || logOptions.View is not ("panel" or "node" or "raw") ||
+                    logOptions.Keywords == null || logOptions.Keywords.Length > 1024 || logOptions.Keywords.Any(char.IsControl))
+                    throw new InvalidOperationException("请核对日志编码、视图和单行关键词。");
+                parent.ExternalLogEncoding = logOptions.Encoding;
+                parent.ExternalLogView = logOptions.View;
+                parent.ExternalLogKeywordsText = logOptions.Keywords;
+                if (parent.ExternalLogKeywordsText.Length > 1024) throw new InvalidOperationException("日志关键词过长。");
+                parent.ExternalLogFollowTail = logOptions.FollowTail;
+            }
         }
         else if (method == "timeout")
         {
