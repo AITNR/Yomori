@@ -50,7 +50,7 @@ internal sealed partial class WorkspaceWindow : Window
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(2) };
     private readonly string _server = Path.Combine(AppContext.BaseDirectory, "server");
     private Snapshot? _view;
-    private bool _busy, _rendering, _connected, _allowClose;
+    private bool _busy, _checkingChanges, _rendering, _connected, _allowClose;
     private bool _dirty => _taskRevision.HasValue || _slotRevision.HasValue;
     private Guid? _unconfirmed;
     private bool _acceptedAwaitingRefresh;
@@ -149,7 +149,7 @@ internal sealed partial class WorkspaceWindow : Window
         {
             if (!_rendering) await GuardAsync(() => SendAsync(new("settings", Guid.NewGuid(), View.Settings.Revision, Enabled: _notifications.IsOn)));
         };
-        _timer.Tick += async (_, _) => { if (_connected && !_busy) await GuardAsync(PollAsync, polling: true); };
+        _timer.Tick += async (_, _) => await PollAsync();
         AppWindow.Closing += async (_, e) =>
         {
             if (_allowClose || (!_dirty && !_busy && !_unconfirmed.HasValue)) return;
@@ -199,12 +199,12 @@ internal sealed partial class WorkspaceWindow : Window
         button.Click += async (_, _) => await GuardAsync(action);
         return button;
     }
-    private async Task GuardAsync(Func<Task> action, bool polling = false)
+    private async Task GuardAsync(Func<Task> action)
     {
         if (_busy || _closed.IsCancellationRequested) return;
         _busy = true;
         _sessionActions.IsEnabled = false;
-        if (!polling) _commands.IsEnabled = _startup.IsEnabled = false;
+        _commands.IsEnabled = _startup.IsEnabled = false;
         try { await action(); }
         catch (Exception ex) when (!_closed.IsCancellationRequested)
         {
@@ -257,7 +257,24 @@ internal sealed partial class WorkspaceWindow : Window
     private async Task PollAsync()
     {
         bool CanExit() => !_dirty && !_unconfirmed.HasValue && _channelPage?.EditingChannel != true && !_findingPending;
-        var r = await _client.SendAsync(new("changes", After: View.Position), View.Position.Epoch, _closed.Token);
+        if (!_connected || _busy || _checkingChanges || _closed.IsCancellationRequested) return;
+        // An idle cursor read must not swallow a button press or overwrite the result
+        // of a newer action. Apply only to the exact snapshot that started the read.
+        var basis = View;
+        Reply r;
+        _checkingChanges = true;
+        try
+        {
+            r = await _client.SendAsync(new("changes", After: basis.Position), basis.Position.Epoch, _closed.Token);
+        }
+        catch (Exception error)
+        {
+            if (!_closed.IsCancellationRequested && _connected && !_busy && ReferenceEquals(_view, basis))
+                await GuardAsync(() => Task.FromException(error));
+            return;
+        }
+        finally { _checkingChanges = false; }
+        if (_closed.IsCancellationRequested || !_connected || _busy || !ReferenceEquals(_view, basis)) return;
         if (r.Error?.Code == "auto-exit")
         {
             if (CanExit()) { _allowClose = true; Close(); }
@@ -266,10 +283,14 @@ internal sealed partial class WorkspaceWindow : Window
         }
         if (r.Changes?.Any(c => c.Kind == "auto-exit-cancelled") == true)
             _message.Text = "本次自动退出已取消。";
-        if (r.Error != null || r.Changes is { Length: > 0 }) await RefreshAsync();
-        if (View.AutoExitBatch != null && !CanExit())
-            await CancelAutoExitAsync();
-        if (_findingPending && _findingBatch == _selectedRun) await ReadFindingsAsync(0);
+        bool refresh = r.Error != null || r.Changes is { Length: > 0 };
+        if (!refresh && (View.AutoExitBatch == null || CanExit()) && !_findingPending) return;
+        await GuardAsync(async () =>
+        {
+            if (refresh) await RefreshAsync();
+            if (View.AutoExitBatch != null && !CanExit()) await CancelAutoExitAsync();
+            if (_findingPending && _findingBatch == _selectedRun) await ReadFindingsAsync(0);
+        });
     }
     private async Task RefreshAsync()
     {
@@ -451,6 +472,7 @@ internal sealed partial class WorkspaceWindow : Window
         ClearDrafts(task: true, slot: false);
         if (!_slotRevision.HasValue) _tasks.SelectedIndex = Array.FindIndex(View.Tasks, t => t.Id == reply.ObjectId);
         LoadTaskFields();
+        _message.Text = edit ? "已保存所选任务。" : "已添加任务。";
     }
     private async Task CopyTaskAsync()
     {

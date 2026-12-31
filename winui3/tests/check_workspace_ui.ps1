@@ -47,7 +47,11 @@ if ($Mode -in @('draft', 'winner', 'conflict')) {
     } else {
         if ($value.Current.Value -ne '界面重接测试') { throw 'Wrong initial selection' }
         if ($Mode -eq 'draft') { $value.SetValue('保留的草稿') }
-        else { $value.SetValue('已保存的任务'); Invoke-WorkspaceButton '保存所选任务' }
+        else {
+            $value.SetValue('已保存的任务')
+            Invoke-WorkspaceButton '保存所选任务'
+            $null = Wait-WorkspaceElement $main '已保存所选任务。'
+        }
     }
 }
 if ($Mode -eq 'veto') {

@@ -97,6 +97,15 @@ class HostSplitChecks(unittest.TestCase):
             self.assertLess(action.index(check), action.index('SendAsync(new("start"'))
         self.assertIn("Channel: channel, Scope: basis.TodayKey", action)
 
+    def test_idle_poll_does_not_block_actions_or_replace_a_newer_snapshot(self):
+        ui = (WINUI / "src/Yomori.App/Views/WorkspaceWindow.cs").read_text("utf8")
+        poll = ui.split("private async Task PollAsync()", 1)[1].split("private async Task RefreshAsync()", 1)[0]
+        self.assertNotIn("GuardAsync(PollAsync", ui)
+        self.assertLess(poll.index('_checkingChanges = true'), poll.index('new("changes"'))
+        self.assertLess(poll.index('!ReferenceEquals(_view, basis)'), poll.index('if (r.Error?.Code'))
+        self.assertLess(poll.index('if (!refresh'), poll.index('await GuardAsync(async'))
+        self.assertIn('finally { _checkingChanges = false; }', poll)
+
     def test_published_edits_and_package_updates_survive_projection_failures(self):
         src = WINUI / "src"
         ui = (src / "Yomori.App/Views/WorkspaceWindow.cs").read_text("utf8")
