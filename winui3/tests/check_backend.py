@@ -540,6 +540,26 @@ try:
         def policy_edit(target, enabled, **fields):
             current = call("snapshot")["Snapshot"]["Profile"]
             return write("profile", rev, Target=target, Enabled=enabled, Version=current["Version"], **fields)
+        # Keep the full original channel and unrelated configuration, including unknown fields.
+        original_config = json.loads(cfg.read_text())
+        frozen = call("snapshot")["Snapshot"]["Profile"]["Version"]
+        configured = dict(Channel="archived", Target="1440x900", Name="测试通道", Version=frozen)
+        write("configure-channel", rev, **dict(configured, Target="9999x900"), error="rejected")
+        write("configure-channel", rev, **dict(configured, Channel="absent"), error="rejected")
+        assert json.loads(cfg.read_text()) == original_config
+        configure_op = uuid.uuid4().hex
+        write("configure-channel", rev, **configured, op=configure_op)
+        write("configure-channel", rev, **configured, op=configure_op)
+        write("configure-channel", rev, **configured, error="revision")
+        original_config["rdp"]["channels"][0].update(name="测试通道", desktop_width=1440, desktop_height=900)
+        assert json.loads(cfg.read_text()) == original_config
+        for toggle in (False, True):
+            current_profile = call("snapshot")["Snapshot"]["Profile"]
+            item = current_profile["Channels"][0]
+            assert (item["Name"], item["Width"], item["Height"]) == ("测试通道", 1440, 900)
+            write("configure-channel", rev, Channel="archived", Enabled=toggle, Version=current_profile["Version"])
+            assert call("snapshot")["Snapshot"]["Profile"]["Channels"][0]["Enabled"] == toggle
+        print("PASS channel name, resolution, version conflicts, enable switch and unrelated fields", flush=True)
         # The settings categories share a configuration revision, except for batch notices.
         before = call("snapshot")["Snapshot"]
         policy_edit("script-mirror", True)
@@ -599,6 +619,7 @@ try:
             assert write("surface-prepare", rev, op=instance.hex, **params)["ObjectId"] == instance.hex
             view = until(surfaces, lambda values: values and values[0]["State"] == "ready", 18)[0]
             assert view["Pid"] != process.pid and view["Capture"] is None and not view["LoggedIn"]
+            write("configure-channel", rev, Channel="archived", Version=version, Enabled=False, error="busy")
             assert write("surface-prepare", rev, op=instance.hex, **params)["ObjectId"] == instance.hex
             write("surface-prepare", rev, **params, error="rejected")
             write("surface-connect", rev, **dict(params, Enabled=False), Instance=str(instance), error="denied")
@@ -831,6 +852,7 @@ try:
             assert json.loads(reader.readline())["type"] == "hello_ok"
             # A fresh Rust agent does not send a synthetic idle frame.
             until(lambda: call("snapshot")["Snapshot"]["AgentOnline"], bool)
+            assert snap()["Agents"][0]["Readiness"] == "ready"
             # The local worker holds until stopped. The remote peer remains in flight.
             mixed_op = uuid.uuid4().hex
             parallel = write("start", revision, Target=mixed, op=mixed_op)["Run"]

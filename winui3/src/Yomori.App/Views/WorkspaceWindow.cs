@@ -84,7 +84,7 @@ internal sealed partial class WorkspaceWindow : Window
         _launch.Children.Add(ButtonFor("启动独立后端", LaunchAsync));
         _commands.Content = _online;
         body.Children.Add(_commands);
-        _online.Children.Add(Row(ButtonFor("工作区首页", OpenHomeAsync), ButtonFor("工作区引导", ShowWorkspaceWizardAsync)));
+        _online.Children.Add(Row(ButtonFor("工作区首页", OpenHomeAsync), ButtonFor("通道管理", OpenChannelsAsync), ButtonFor("工作区引导", ShowWorkspaceWizardAsync)));
         _online.Children.Add(_setupStatus);
         AddProfileControls();
         AddPackageControls();
@@ -296,6 +296,7 @@ internal sealed partial class WorkspaceWindow : Window
             _slots.ItemsSource = captions;
             _homeSource.Update(view, captions, history, activities);
             _taskPage?.UpdateWorkspace(view);
+            _channelPage?.UpdateWorkspace(view);
             _slots.SelectedIndex = first && view.Today.Length > 0 ? 0 : Array.FindIndex(view.Today, s => s.Id == selectedSlot);
             var selectedRun = _runIds.ElementAtOrDefault(_runs.SelectedIndex) ?? _selectedRun;
             _runIds = history.Select(r => r.Batch).ToArray();

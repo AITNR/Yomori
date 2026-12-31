@@ -36,9 +36,10 @@ function Invoke-WorkspaceButton([string]$Label) {
 }
 $null = Wait-WorkspaceElement $main '工作区首页'
 if ($Mode -eq 'normal') {
-    foreach ($pair in @(@('工作区首页','首页'), @('任务库与今日安排','任务与日历'), @('日志页','日志'), @('耗时统计','耗时统计'))) {
+    foreach ($pair in @(@('工作区首页','首页'), @('任务库与今日安排','任务与日历'), @('通道管理','通道管理'), @('日志页','日志'), @('耗时统计','耗时统计'))) {
         Invoke-WorkspaceButton $pair[0]
         $window = Wait-WorkspaceElement ("Yomori · 工作区 " + $Workspace + ' · ' + $pair[1])
+        if ($pair[1] -eq '通道管理') { $null = Wait-WorkspaceElement $window.Current.Name '刷新通道状态' }
         if ($pair[1] -eq '任务与日历') {
             $title = $window.Current.Name
             $null = Wait-WorkspaceElement $title '在工作区编辑'

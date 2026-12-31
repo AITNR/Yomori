@@ -87,18 +87,25 @@ public sealed class WorkspaceAgent : IDisposable
                 string.Equals(status.Machine, Environment.MachineName, StringComparison.OrdinalIgnoreCase)) &&
             _server.IsCurrentGeneration(generation);
     }
+    internal string Readiness() => Readiness(_server.CurrentGeneration);
+    private string Readiness(string? generation)
+    {
+        if (generation == null || !_server.IsOnline) return "offline";
+        if (_server.Implementation != "rust" || !_server.SupportsConditionalTerminal) return "incompatible";
+        if (_server.Integrity != "high") return "privilege";
+        if (_server.CurrentWindowsSession(generation) != _target.Session) return "session";
+        var status = _server.LastStatus;
+        if (status != null && (status.SourceGeneration != generation ||
+            !string.Equals(status.AgentUser, _target.Account, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(status.Machine, Environment.MachineName, StringComparison.OrdinalIgnoreCase))) return "identity";
+        if (!_server.IsCurrentGeneration(generation)) return "offline";
+        if (status == null) return _server.IsUnusedSession(generation) ? "ready" : "pending";
+        return status.Phase is "idle" or "done" or "stopped" or "error" ? "ready" : "busy";
+    }
     public string Check(string channel)
     {
         var generation = _server.CurrentGeneration;
-        var status = _server.LastStatus;
-        var ready = status == null ? generation != null && _server.IsUnusedSession(generation) :
-            status.SourceGeneration == generation && status.Phase is ("idle" or "done" or "stopped" or "error") &&
-            string.Equals(status.AgentUser, _target.Account, StringComparison.OrdinalIgnoreCase) &&
-            string.Equals(status.Machine, Environment.MachineName, StringComparison.OrdinalIgnoreCase);
-        if (Channel != channel || generation == null || !_server.SupportsConditionalTerminal ||
-            _server.Implementation != "rust" || _server.Integrity != "high" ||
-            _server.CurrentWindowsSession(generation) != _target.Session || !ready ||
-            !_server.IsCurrentGeneration(generation))
+        if (Channel != channel || generation == null || Readiness(generation) != "ready")
             throw new InvalidOperationException("目标代理离线、忙碌或会话和能力不匹配，请核对独立通道。");
         return generation;
     }

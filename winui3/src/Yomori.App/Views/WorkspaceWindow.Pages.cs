@@ -9,6 +9,45 @@ internal sealed partial class WorkspaceWindow
 {
     private readonly Dictionary<string, Window> _pages = [];
 
+    private Views.ChannelsPage? _channelPage;
+    private Task OpenChannelsAsync()
+    {
+        if (_pages.TryGetValue("channels", out var existing))
+        {
+            existing.Activate();
+            return Task.CompletedTask;
+        }
+        var epoch = View.Position.Epoch;
+        var page = new Views.ChannelsPage(View, async command =>
+        {
+            if (_busy || !_connected || _unconfirmed.HasValue || _closed.IsCancellationRequested || epoch != View.Position.Epoch)
+                return "当前后台不可用或有待确认操作。请回工作区核对后再试。";
+            await GuardAsync(async () =>
+            {
+                if (command.Method == "snapshot") await RefreshAsync();
+                else await SendAsync(command);
+                _message.Text = command.Method == "snapshot" ? "已刷新通道状态。" : "已保存工作区通道设置。";
+            });
+            return _message.Text;
+        }) { RequestedTheme = ((FrameworkElement)Content).RequestedTheme };
+        var window = new Window { Title = $"Yomori · 工作区 {_id:N} · 通道管理", Content = page };
+        window.Closed += (_, _) => { _pages.Remove("channels"); _channelPage = null; };
+        try
+        {
+            window.AppWindow.Resize(new Windows.Graphics.SizeInt32(890, 780));
+            _pages.Add("channels", window);
+            _channelPage = page;
+            window.Activate();
+        }
+        catch (Exception ex)
+        {
+            FailureLog.Write("workspace.channels-page", ex, localOnly: true);
+            window.Close();
+            throw;
+        }
+        return Task.CompletedTask;
+    }
+
     private Views.TaskWorkspacePage? _taskPage;
 
     private Task OpenTasksAsync(bool today)

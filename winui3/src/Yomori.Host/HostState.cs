@@ -60,7 +60,8 @@ internal sealed partial class HostState : IDisposable
     private DesktopInstance? _window;
     private DesktopView? Desktop => (_window?.Target ?? _target) is { } t
         ? new(t.Host, t.Port, t.User, t.Width, t.Height, _window?.Pid, _window?.Created) : null;
-    private readonly Dictionary<string, bool> _online = new();
+    private readonly Dictionary<string, AgentInfo> _online = new();
+    private AgentInfo InspectAgent(WorkspaceAgent agent) => new(agent.Channel, agent.Online, _config.AgentReadiness(agent));
     private string? _today;
     private string DayKey => _clock.GetLocalNow().ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
     private readonly string _settingsPath, _holdPath;
@@ -346,7 +347,7 @@ internal sealed partial class HostState : IDisposable
                 case "surface-mount": case "surface-renew": case "surface-unmount": case "surface-close": case "surface-released":
                     return SurfaceControl(id, c, peer);
                 case "surface-prepare": case "surface-connect":
-                case "complete-wizard": case "profile": case "remove-channel": case "open-desktop":
+                case "complete-wizard": case "profile": case "configure-channel": case "remove-channel": case "open-desktop":
                 case "copy-slot": case "copy-task": case "edit-wait":
                 case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
@@ -367,7 +368,7 @@ internal sealed partial class HostState : IDisposable
         var doc = _calendar.Read();
         var now = _clock.GetLocalNow();
         var slots = doc.Resolve(DateOnly.FromDateTime(now.DateTime));
-        var agents = _agent?.All.Select(a => new AgentInfo(a.Channel, a.Online)).ToArray() ?? [];
+        var agents = _agent?.All.Select(InspectAgent).ToArray() ?? [];
         var first = agents.FirstOrDefault();
         var tasks = doc.Library.Where(t => !t.Archived).ToList();
         var view = new Snapshot(Position, doc.Revision, doc.CalendarMode, _settings,
@@ -396,7 +397,7 @@ internal sealed partial class HostState : IDisposable
         if (_entries.TryGetValue(c.Operation, out var prior))
             return prior.Intent == intent ? Describe(id, prior) : Failure(id, "conflict", "admission", "操作 ID 与原参数冲突。", "请先查询原操作。");
         if (_inputOperation.HasValue || _maintenance || _blocked || (_active != null && c.Method != "read-notice")) return Busy(id);
-        if (_packages.Busy && c.Method is "profile" or "remove-channel" or "package-inspect" or "package-check" or "package-install" or "update-check") return Busy(id);
+        if (_packages.Busy && c.Method is "profile" or "configure-channel" or "remove-channel" or "package-inspect" or "package-check" or "package-install" or "update-check") return Busy(id);
         if (c.Method is "package-inspect" or "package-check" or "package-install" or "update-check" && (c.Version != _config.Version || c.Enabled != true))
             return Failure(id, "denied", "package", "配置已改变或操作尚未确认。", "请刷新并核对项目。");
         if (c.Method == "open-desktop" && (_target == null || _window != null || c.Enabled != true))
@@ -405,11 +406,11 @@ internal sealed partial class HostState : IDisposable
             return Failure(id, "denied", "preflight", "此实例禁止启动程序。", "请核对工作区和脚本后显式授权本机执行。");
         if (c.Method is "surface-prepare" or "surface-connect" && (!_allowGraphics || c.Enabled != true))
             return Failure(id, "denied", "graphics", "独立图形宿主未获授权。", "请核对工作区和图形授权。");
-        if (c.Method == "remove-channel" && _surfaces.Values.Any(s => s.Target.Channel == c.Channel)) return Busy(id);
+        if (c.Method is "configure-channel" or "remove-channel" && _surfaces.Values.Any(s => s.Target.Channel == c.Channel)) return Busy(id);
         if (_config.WizardPending && (c.Method is "start" or "surface-prepare" or "surface-connect" or "open-desktop" or "package-install" ||
             c.Method == "automatic" && c.Enabled == true))
             return Failure(id, "setup-required", "admission", "工作区尚未完成引导。", "请先在界面核对工作区权限、隐私和自动运行状态。");
-        if ((c.Method is "complete-wizard" or "profile" or "remove-channel" or "surface-prepare" or "surface-connect" ||
+        if ((c.Method is "complete-wizard" or "profile" or "configure-channel" or "remove-channel" or "surface-prepare" or "surface-connect" ||
             c.Method == "start" && c.Version != null) && c.Version != _config.Version)
             return Failure(id, "revision", "profile", "工作区设置已经改变。", "请刷新后再操作。");
         long revision = c.Method == "settings" ? _settings.Revision : _calendar.Revision;
@@ -456,6 +457,10 @@ internal sealed partial class HostState : IDisposable
                     break;
                 case "profile":
                     _config.Edit(c.Operation, c.Target, c.Name, c.Enabled);
+                    break;
+                case "configure-channel":
+                    _config.ConfigureChannel(c.Channel, c.Name, c.Target, c.Enabled);
+                    key = c.Channel;
                     break;
                 case "remove-channel":
                     if (c.Enabled != true) throw new InvalidOperationException("请先核对删除影响。");
@@ -563,7 +568,7 @@ internal sealed partial class HostState : IDisposable
             if (_agent != null)
                 foreach (var agent in _agent.All)
                 {
-                    var online = agent.Online;
+                    var online = InspectAgent(agent);
                     if (_online.GetValueOrDefault(agent.Channel) == online) continue;
                     _online[agent.Channel] = online;
                     Changed("agent", agent.Channel);

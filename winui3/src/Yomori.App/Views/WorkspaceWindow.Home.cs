@@ -44,9 +44,10 @@ internal sealed partial class WorkspaceWindow
         if (target == "channels" && _board != null) { _board.Activate(); return; }
         Activate();
         FrameworkElement section = _slots;
-        if (target is "settings" or "channel-mgmt")
+        if (target == "channel-mgmt") { _ = GuardAsync(OpenChannelsAsync); return; }
+        if (target == "settings")
         {
-            ShowProfileSection(target == "settings" ? "general" : "channels");
+            ShowProfileSection("general");
             section = _profileSection;
         }
         else if (target == "running") section = _running;

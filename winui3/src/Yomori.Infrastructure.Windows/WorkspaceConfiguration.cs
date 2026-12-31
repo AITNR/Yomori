@@ -130,6 +130,45 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         return new(_id, item.Id, mode, item.Host, RdpTargets.ForMstscClient(parts[0]), port, item.User,
             item.DesktopWidth, item.DesktopHeight, Version);
     }
+    public string AgentReadiness(WorkspaceAgent agent)
+    {
+        var matches = _value.Rdp.Channels.Where(c => string.Equals(c.Id, agent.Channel, StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (_orphans.Contains(agent.Channel) || matches.Length > 1 || (matches.Length == 1 && !agent.Matches(matches[0]))) return "target";
+        if (matches.Length == 1 && !matches[0].Enabled) return "disabled";
+        return agent.Readiness();
+    }
+    public void ConfigureChannel(string? id, string? name, string? resolution, bool? enabled)
+    {
+        CheckCurrent();
+        if (string.IsNullOrWhiteSpace(id) || _value.Rdp.Channels.Count(c => string.Equals(id, c.Id, StringComparison.OrdinalIgnoreCase)) != 1)
+            throw new InvalidOperationException("请核对原通道标识。");
+        using (ChannelRemovalFiles.LockSettings(_manager.ConfigPath))
+        {
+            var source = Capture();
+            if (source.Digest != Version || ChannelRemovalFiles.Pending(_manager.ConfigPath))
+                throw new InvalidOperationException("通道配置已变化，请刷新后再试。");
+            var root = source.ParseObject();
+            if (root["rdp"]?["channels"] is not System.Text.Json.Nodes.JsonArray list)
+                throw new InvalidOperationException("工作区没有可编辑的通道列表。");
+            var rows = list.OfType<System.Text.Json.Nodes.JsonObject>().Where(row => row["id"]?.GetValue<string>() == id).ToArray();
+            if (rows.Length != 1) throw new InvalidOperationException("通道标识已改变，请重新载入。");
+            var row = rows[0];
+            if (enabled.HasValue && name == null && resolution == null) row["enabled"] = enabled.Value;
+            else
+            {
+                var dimensions = resolution?.Split('x');
+                if (enabled.HasValue || string.IsNullOrWhiteSpace(name) || name.Any(char.IsControl) || name.Length > 80 ||
+                    dimensions is not { Length: 2 } || !int.TryParse(dimensions[0], out int width) || !int.TryParse(dimensions[1], out int height) ||
+                    width is < RdpResolutions.MinWidth or > RdpResolutions.MaxWidth || height is < RdpResolutions.MinHeight or > RdpResolutions.MaxHeight)
+                    throw new InvalidOperationException("请输入有效名称、640 至 4096 的宽度和 480 至 4096 的高度。");
+                row["name"] = name.Trim();
+                row["desktop_width"] = width;
+                row["desktop_height"] = height;
+            }
+            LegacyQueueSource.AtomicWrite(_manager.ConfigPath, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(root), source.IsCurrent);
+        }
+        Reload();
+    }
     public void CheckChannel(string id)
     {
         if (id.Length == 0)

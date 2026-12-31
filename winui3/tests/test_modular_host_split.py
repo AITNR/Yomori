@@ -15,6 +15,19 @@ from host_split_inventory import inventory
 
 
 class HostSplitChecks(unittest.TestCase):
+    def test_workspace_channel_management_is_scoped_to_the_configuration_copy(self):
+        src = WINUI / "src"
+        ui = read_csharp(src / "Yomori.App/Views/ChannelsPage.Workspace.cs")
+        for forbidden in ("InitializeComponent(", "App.Channels", "VM.", "CreateLocalUserDialog", "AgentAutoStartTask", "RdpCredentialStore"):
+            self.assertNotIn(forbidden, ui)
+        config = (src / "Yomori.Infrastructure.Windows/WorkspaceConfiguration.cs").read_text("utf8")
+        edit = config.split("public void ConfigureChannel", 1)[1].split("public void CheckChannel", 1)[0]
+        for check in ("CheckCurrent()", "ChannelRemovalFiles.LockSettings", "source.Digest != Version", "rows.Length != 1"):
+            self.assertLess(edit.index(check), edit.index("LegacyQueueSource.AtomicWrite"))
+        self.assertIn("source.IsCurrent", edit)
+        self.assertNotIn('row["password"]', edit)
+        self.assertIn('Version: profile.Version', ui)
+
     def test_observer_cannot_control_or_displace_the_primary_viewer(self):
         src = WINUI / "src"
         session = (src / "Yomori.Infrastructure.Windows/GraphicsSession.cs").read_text("utf8")
