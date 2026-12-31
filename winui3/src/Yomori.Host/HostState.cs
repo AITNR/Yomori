@@ -72,6 +72,33 @@ internal sealed partial class HostState : IDisposable
     private string? _warning;
     internal Guid Epoch { get; } = Guid.NewGuid();
     internal bool ShuttingDown { get; private set; }
+    private (Guid Operation, long Started)? _autoExit;
+    private long? _autoClosing;
+    internal bool AutoExitReady => _autoClosing is long since && _clock.GetElapsedTime(since) >= TimeSpan.FromSeconds(4);
+    private void CancelAutoExit()
+    {
+        if (_autoExit is not { } pending) return;
+        _autoExit = null;
+        Changed("auto-exit-cancelled", _entries[pending.Operation].Run?.Batch);
+    }
+    private void CheckAutoExit()
+    {
+        if (_autoExit is not { } pending) return;
+        if (!_config.AutoExit || _maintenance || _blocked || ShuttingDown || _inputOperation.HasValue ||
+            _owner.ActiveBatch != null || _active.HasValue || _packages.Busy || _surfaces.Count != 0 || _window != null ||
+            !_entries.TryGetValue(pending.Operation, out var entry) || entry.Run?.State != "completed")
+        {
+            CancelAutoExit();
+            return;
+        }
+        // Allow two frontend poll intervals for a draft veto. A missed or late
+        // closing message must never discard a draft in a disconnected client.
+        if (_clock.GetElapsedTime(pending.Started) < TimeSpan.FromSeconds(5)) return;
+        _config.CheckCurrent();
+        _autoExit = null;
+        _maintenance = ShuttingDown = true;
+        _autoClosing = _clock.GetTimestamp();
+    }
     private readonly DateTimeOffset _started = DateTimeOffset.UtcNow;
     internal string McpMode { get; set; } = "off";
     internal bool DesktopAllowed { get; private set; }
@@ -187,7 +214,7 @@ internal sealed partial class HostState : IDisposable
             var id = request.Id;
             var c = request.Command;
             if (request.Epoch != Epoch) return Failure(id, "resync", "identity", "后端已重启。", "请重新读取快照。");
-            if (ShuttingDown) return Failure(id, "closing", "admission", "后端正在退出。", "请稍后重连。");
+            if (ShuttingDown) return Failure(id, _autoClosing.HasValue ? "auto-exit" : "closing", "admission", "后端正在退出。", "请稍后重连。");
             if (id == Guid.Empty || c == null || c.Gesture != null || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
                 c.Channel?.Length > 64 || c.FromChannel?.Length > 64 || c.Scope?.Length > 10 || c.Version?.Length > 64 || c.Child?.Length > 64 ||
                 c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > (c.Method is "arguments" or "grant-arguments" ? 2048 : 120) || c.Executable?.Length > 180 || c.Time?.Length > 5)
@@ -206,6 +233,11 @@ internal sealed partial class HostState : IDisposable
                     }
                     catch (InvalidOperationException ex)
                     { return Failure(id, "invalid", "calendar-rule", ex.Message, "请检查日期或每周规则。"); }
+                case "cancel-auto-exit":
+                    if (_autoExit is not { } pendingExit || _entries[pendingExit.Operation].Run?.Batch != c.Target)
+                        return Failure(id, "stale", "exit", "此次自动退出已失效。", "请刷新工作区。");
+                    CancelAutoExit();
+                    return new(id, Position);
                 case "changes":
                     if (c.After is not { } cursor || cursor.Epoch != Epoch || cursor.Sequence > _sequence ||
                         cursor.Sequence < _sequence - _tail.Count)
@@ -335,6 +367,7 @@ internal sealed partial class HostState : IDisposable
                     if (c.Method == "shutdown" && !_maintenance)
                         return Failure(id, "prepare-first", "shutdown", "请先进入维护状态。", "先发送 prepare-shutdown。");
                     if (c.Method == "resume") File.Delete(_holdPath);
+                    CancelAutoExit();
                     _maintenance = c.Method != "resume";
                     ShuttingDown = c.Method == "shutdown";
                     Changed(c.Method, null);
@@ -384,8 +417,9 @@ internal sealed partial class HostState : IDisposable
             new(_config.Version, _config.Theme, _config.Local, _config.ChannelNotices, _config.Migrated,
                 _config.Channels().Select(c => new ProfileChannel(c.Id, c.Name, c.Enabled, c.Credential, c.Host, c.Account, c.Width, c.Height)).ToArray(), _config.TaskNotices, _config.AnalyzeLogs, _config.ModelInstalled, _config.UpdateChannel, _config.ScriptMirror,
                 new(_config.Startup.Status(), _config.WizardPending, _config.UploadChoice, false, McpMode, Environment.ProcessId,
-                    _started, _entries.Values.Count(Unresolved), _surfaces.Values.Sum(s => s.View.Viewers), _agent != null, DesktopAllowed), _config.AnalyzeHistory),
-            _surfaces.Values.Select(s => s.View).ToArray(), _allowGraphics, _packages.View, AllowInput);
+                    _started, _entries.Values.Count(Unresolved), _surfaces.Values.Sum(s => s.View.Viewers), _agent != null, DesktopAllowed), _config.AnalyzeHistory, _config.AutoExit),
+            _surfaces.Values.Select(s => s.View).ToArray(), _allowGraphics, _packages.View, AllowInput,
+            _autoExit is { } pending ? _entries[pending.Operation].Run?.Batch : null);
         return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);
     }
     private Reply Busy(Guid id) => Failure(id, "busy", "admission", "当前有任务或处于维护状态。", "请先核对当前批次及维护状态。");
@@ -416,6 +450,7 @@ internal sealed partial class HostState : IDisposable
         long revision = c.Method == "settings" ? _settings.Revision : _calendar.Revision;
         if (c.Method != "read-notice" && c.Revision != revision)
             return Failure(id, "revision", "admission", "数据已改变，草稿未覆盖。", "请重新获取当前修订。") with { Revision = revision };
+        CancelAutoExit();
         var entry = new Entry(intent, "pending");
         try { Save(entry); } // Must be durable before any side effect.
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -542,6 +577,8 @@ internal sealed partial class HostState : IDisposable
             Changed("settled", work.Batch);
             if (_config.ChannelNotices) _inbox.ChannelCompleted(work.Batch, work.Channel, result);
             if (_settings.Notifications) _inbox.Completed(work.Batch, new(run.State, run.ExitCode, run.Reason));
+            if (_config.AutoExit && run.State == "completed" && _surfaces.Count == 0 && _window == null)
+                _autoExit = (operation, _clock.GetTimestamp());
         }
         catch (Exception) { Block(); }
         finally { _gate.Release(); }
@@ -579,6 +616,7 @@ internal sealed partial class HostState : IDisposable
                     var reply = Write(Guid.NewGuid(), new Command("start", Guid.NewGuid(), revision, slot), true);
                     if (reply.Error != null) Warn(reply.Error.Message);
                 }, Warn);
+            CheckAutoExit();
         }
         catch (Exception) { Block(); }
         finally { _gate.Release(); }

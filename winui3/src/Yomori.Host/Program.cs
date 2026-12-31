@@ -46,7 +46,14 @@ try
     async Task TickAsync()
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
-        try { while (await timer.WaitForNextTickAsync(closing.Token)) await state.TickAsync(closing.Token); }
+        try
+        {
+            while (await timer.WaitForNextTickAsync(closing.Token))
+            {
+                await state.TickAsync(closing.Token);
+                if (state.AutoExitReady) { closing.Cancel(); break; }
+            }
+        }
         catch (OperationCanceledException) when (closing.IsCancellationRequested) { }
     }
 

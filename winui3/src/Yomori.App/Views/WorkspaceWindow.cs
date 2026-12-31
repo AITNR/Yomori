@@ -17,6 +17,7 @@ internal sealed partial class WorkspaceWindow : Window
     private readonly CancellationTokenSource _closed = new();
     private readonly TextBlock _state = Text(14);
     private readonly TextBlock _message = Text(14);
+    private readonly WinButton _cancelExit = new() { Content = "任务全部成功，即将退出工作区 · 取消本次自动退出", Visibility = Visibility.Collapsed };
     private readonly TextBlock _history = Text(14);
     private readonly TextBlock _detail = Text(14);
     private readonly ComboBox _runs = new() { Header = "选择运行记录", Width = 410 };
@@ -65,6 +66,8 @@ internal sealed partial class WorkspaceWindow : Window
         body.Children.Add(Text(13, $"{id:N}  ·  使用单独的任务和日历。关闭此窗口后，后台仍会继续运行。"));
         body.Children.Add(_state);
         body.Children.Add(_message);
+        body.Children.Add(_cancelExit);
+        _cancelExit.Click += async (_, _) => await GuardAsync(CancelAutoExitAsync);
         body.Children.Add(_detail);
         body.Children.Add(_findingText);
         body.Children.Add(Row(ButtonFor("重新接入", RefreshAsync), ButtonFor("查询上次操作", QueryAsync),
@@ -227,10 +230,29 @@ internal sealed partial class WorkspaceWindow : Window
         if (r.Error is { } f) throw new InvalidOperationException(f.Message + " " + f.Action);
         return r;
     }
+    private async Task CancelAutoExitAsync()
+    {
+        if (View.AutoExitBatch is not { } batch) return;
+        var result = await _client.SendAsync(new("cancel-auto-exit", Target: batch), View.Position.Epoch, _closed.Token);
+        _cancelExit.Visibility = Visibility.Collapsed;
+        _message.Text = result.Error?.Message ?? "已取消本次自动退出。";
+        if (result.Error?.Code != "auto-exit") await RefreshAsync();
+    }
     private async Task PollAsync()
     {
-        var r = await _client.SendAsync(new("changes", After: View.Position), ct: _closed.Token);
+        bool CanExit() => !_dirty && !_unconfirmed.HasValue && _channelPage?.EditingChannel != true && !_findingPending;
+        var r = await _client.SendAsync(new("changes", After: View.Position), View.Position.Epoch, _closed.Token);
+        if (r.Error?.Code == "auto-exit")
+        {
+            if (CanExit()) { _allowClose = true; Close(); }
+            else _message.Text = "后台已按完成策略退出。界面仍保留，请检查草稿后重新接入。";
+            return;
+        }
+        if (r.Changes?.Any(c => c.Kind == "auto-exit-cancelled") == true)
+            _message.Text = "本次自动退出已取消。";
         if (r.Error != null || r.Changes is { Length: > 0 }) await RefreshAsync();
+        if (View.AutoExitBatch != null && !CanExit())
+            await CancelAutoExitAsync();
         if (_findingPending && _findingBatch == _selectedRun) await ReadFindingsAsync(0);
     }
     private async Task RefreshAsync()
@@ -265,6 +287,7 @@ internal sealed partial class WorkspaceWindow : Window
             _channel.SelectedIndex = first ? 0 : Array.IndexOf(_channels, channel);
             var selectedSlot = _slots.SelectedIndex >= 0 ? _view?.Today.ElementAtOrDefault(_slots.SelectedIndex)?.Id : null;
             _view = view;
+            _cancelExit.Visibility = view.AutoExitBatch == null ? Visibility.Collapsed : Visibility.Visible;
             if (view.Profile != null) RenderProfile(view.Profile);
             RenderGraphics(view);
             RenderRule(rule);

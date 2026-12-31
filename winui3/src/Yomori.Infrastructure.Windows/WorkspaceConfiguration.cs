@@ -35,6 +35,7 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
     }
     public WorkspaceStartup Startup { get; }
     public bool Local => _value.LocalExecutionEnabled;
+    public bool AutoExit => _value.AutoExitAfterDone;
     public string UpdateChannel => _value.UpdateChannel;
     public bool ScriptMirror => _value.PreferMirrorChyanForScripts;
     internal UpdateNetworkSettings Network => UpdateNetworkSettings.FromConfig(_value);
@@ -198,6 +199,7 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
             case "startup" when enabled.HasValue: Startup.Set(enabled.Value, name); return;
             case "theme" when name is "system" or "dark" or "light": next.Theme = name; break;
             case "local" when enabled.HasValue: next.LocalExecutionEnabled = enabled.Value; break;
+            case "auto-exit" when enabled.HasValue: next.AutoExitAfterDone = enabled.Value; break;
             case "script-mirror" when enabled.HasValue: next.PreferMirrorChyanForScripts = enabled.Value; break;
             case "update-channel" when name is UpdateChannels.Stable or UpdateChannels.Beta: next.UpdateChannel = name; break;
             case "history-model" when enabled.HasValue:

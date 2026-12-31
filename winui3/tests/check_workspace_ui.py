@@ -109,6 +109,33 @@ def exercise(root, worker=None):
             assert all(n['Batch'] == result['Batch'] for n in notices)
             print('PASS live frontend lifecycle', 'worker', receipt[0], 'batch', result['Batch'],
                   'starts=1 settlements=1 task-stats=1 notices=3', flush=True)
+            # Open the actual window before the final job, then leave it unattended.
+            profile = call('snapshot')['Snapshot']['Profile']
+            assert not profile['AutoExit']
+            call('profile', Revision=slot['Revision'], Operation=str(uuid.uuid4()), Target='auto-exit',
+                 Version=profile['Version'], Enabled=True)
+            ui = subprocess.Popen([str(root / 'Yomori.exe'), '--host-workspace', workspace], cwd=root)
+            try:
+                subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                                '-File', str(Path(__file__).with_suffix('.ps1')), str(ui.pid), workspace, 'ready'],
+                               check=True, timeout=60)
+                final = call('start', **dict(intent, Operation=str(uuid.uuid4())))['Run']
+                assert final['Batch'] != result['Batch']
+                deadline = time.monotonic() + 20
+                while True:
+                    view = call('snapshot')['Snapshot']
+                    if view['AutoExitBatch'] == final['Batch']:
+                        break
+                    assert time.monotonic() < deadline, 'auto-exit was not armed'
+                    time.sleep(.15)
+                assert view['Latest']['State'] == 'completed' and len(starts.read_text().splitlines()) == 2
+                assert ui.wait(timeout=25) == 0 and server.wait(timeout=15) == 0
+                print('PASS successful batch closed owned UI and host', ui.pid, server.pid, final['Batch'], flush=True)
+            finally:
+                if ui.poll() is None:
+                    ui.kill()
+                    ui.wait(timeout=15)
+            return
         call('prepare-shutdown')
         call('shutdown')
         assert server.wait(timeout=20) == 0

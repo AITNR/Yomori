@@ -7,6 +7,7 @@ namespace Yomori;
 internal sealed partial class WorkspaceWindow
 {
     private readonly ComboBox _theme = new() { Header = "工作区主题", Width = 180 };
+    private readonly ToggleSwitch _autoExit = new() { Header = "任务全部成功后退出工作区" };
     private readonly ToggleSwitch _localQueue = new() { Header = "允许编排使用本机队列" };
     private readonly ToggleSwitch _historyModel = new() { Header = "查看历史异常时使用 GPU 日志模型" };
     private readonly ToggleSwitch _model = new() { Header = "使用已导入的 GPU 日志模型" };
@@ -38,6 +39,19 @@ internal sealed partial class WorkspaceWindow
         _theme.ItemsSource = new[] { "跟随系统", "浅色", "深色" };
         panel.Children.Add(_theme);
         AddPolicyControls(panel, Section("privacy", "隐私与诊断"));
+        panel.Children.Add(_autoExit);
+        panel.Children.Add(Text(13, "整批成功且空闲时退出界面和后台，后续日历不再运行。有未保存草稿、图形连接或未决操作时取消本次自动退出。"));
+        _autoExit.Toggled += async (_, _) =>
+        {
+            if (_rendering) return;
+            await GuardAsync(() => SavePreferenceAsync("auto-exit", _autoExit.IsOn));
+            if (!_closed.IsCancellationRequested && _view?.Profile is { } current)
+            {
+                _rendering = true;
+                try { _autoExit.IsOn = current.AutoExit; }
+                finally { _rendering = false; }
+            }
+        };
         panel.Children.Add(_localQueue);
         panel.Children.Add(Text(13, "关闭后，含启用中本机队列的时段将无法启动。打开后仍需在启动后端时授权本机执行。"));
         panel = Section("logs", "日志模型");
@@ -102,6 +116,7 @@ internal sealed partial class WorkspaceWindow
         foreach (var page in _pages.Values.ToArray())
             if (page.Content is FrameworkElement root) root.RequestedTheme = theme;
         RenderPolicy(profile.Policy);
+        _autoExit.IsOn = profile.AutoExit;
         _localQueue.IsOn = profile.Local;
         _scriptMirror.IsOn = profile.ScriptMirror;
         _releaseChannel.SelectedIndex = profile.UpdateChannel == "beta" ? 1 : 0;

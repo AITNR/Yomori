@@ -1007,6 +1007,50 @@ try:
             shutil.rmtree(imported)
         workspace = root.name
     workspace = uuid.uuid4().hex
+    exiting = base / workspace
+    exit_scripts = exiting / "scripts"
+    shutil.copytree(worker, exit_scripts)
+    try:
+        (exit_scripts / "fixture.flag").touch()
+        command = [str(server), "--workspace", workspace]
+        boot()
+        finish_wizard()
+        profile = snap()["Profile"]
+        assert not profile["AutoExit"] and snap()["AutoExitBatch"] is None
+        edit("profile", Target="auto-exit", Version=profile["Version"], Enabled=True)
+        exit_task = edit("save-task", Name="正常完成后退出", Executable="HostWorker.exe")["ObjectId"]
+        exit_slot = edit("save-slot", Name=exit_task)["ObjectId"]
+        stopped = edit("start", Target=exit_slot)["Run"]
+        until(lambda: (exit_scripts / "starts.txt").exists(), bool)
+        call("stop", Target=stopped["Batch"])
+        idle = until(snap, lambda v: not v["Active"])
+        assert idle["Latest"]["State"] == "stopped" and idle["AutoExitBatch"] is None
+        (exit_scripts / "finish.flag").touch()
+        first = edit("start", Target=exit_slot)["Run"]
+        pending = until(snap, lambda v: v["AutoExitBatch"] == first["Batch"])
+        call("cancel-auto-exit", Target=stopped["Batch"], error="stale")
+        call("cancel-auto-exit", Target=first["Batch"], epoch=str(uuid.uuid4()), error="resync")
+        call("cancel-auto-exit", Target=first["Batch"], epoch=pending["Position"]["Epoch"])
+        time.sleep(6)
+        assert snap()["AutoExitBatch"] is None and process.poll() is None
+        last = edit("start", Target=exit_slot)["Run"]
+        until(snap, lambda v: v["AutoExitBatch"] == last["Batch"])
+        assert process.wait(18) == 0
+        boot()
+        recovered = snap()
+        assert recovered["Profile"]["AutoExit"] and recovered["AutoExitBatch"] is None
+        assert recovered["Latest"]["Batch"] == last["Batch"] and recovered["Latest"]["State"] == "completed"
+        assert len((exit_scripts / "starts.txt").read_text().splitlines()) == len(call("history")["History"]) == 3
+        close()
+        print("PASS auto-exit: stop, stale batch and epoch, cancel, clean exit, restart without replay", flush=True)
+    finally:
+        if process and process.poll() is None:
+            process.kill()
+            process.wait(10)
+        if exiting.resolve() == base.resolve() / workspace and exiting.parent == base:
+            shutil.rmtree(exiting)
+        workspace = root.name
+    workspace = uuid.uuid4().hex
     paged = base / workspace
     paged.mkdir()
     try:

@@ -15,6 +15,22 @@ from host_split_inventory import inventory
 
 
 class HostSplitChecks(unittest.TestCase):
+    def test_workspace_auto_exit_requires_a_settled_batch_and_respects_drafts(self):
+        src = WINUI / "src"
+        host = (src / "Yomori.Host/HostState.cs").read_text("utf8")
+        finish = host.split("private async Task FinishAsync", 1)[1].split("internal async Task TickAsync", 1)[0]
+        self.assertLess(finish.index("if (!final)"), finish.index('_config.AutoExit && run.State == "completed"'))
+        self.assertLess(finish.index("Save(entry with { Run = run, State = run.State })"), finish.index("_autoExit ="))
+        check = host.split("private void CheckAutoExit()", 1)[1].split("_autoClosing =", 1)[0]
+        for guard in ("_blocked", "_active.HasValue", "_packages.Busy", "_surfaces.Count", "_window != null",
+                      "_inputOperation.HasValue", "_config.CheckCurrent()", "_clock.GetElapsedTime(pending.Started)"):
+            self.assertIn(guard, check)
+        self.assertIn("_entries[pendingExit.Operation].Run?.Batch != c.Target", host)
+        ui = (src / "Yomori.App/Views/WorkspaceWindow.cs").read_text("utf8")
+        self.assertIn("!_dirty && !_unconfirmed.HasValue && _channelPage?.EditingChannel != true", ui)
+        self.assertIn('new("cancel-auto-exit", Target: batch), View.Position.Epoch', ui)
+        self.assertIn("if (CanExit()) { _allowClose = true; Close(); }", ui)
+
     def test_workspace_handshake_checks_paired_build_before_sending_commands(self):
         src = WINUI / "src"
         client = (src / "Yomori.Client/HostClient.cs").read_text("utf8")

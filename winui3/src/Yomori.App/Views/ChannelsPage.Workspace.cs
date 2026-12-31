@@ -1,6 +1,7 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Yomori.Contracts;
+using Yomori.Services;
 
 namespace Yomori.Views;
 
@@ -8,6 +9,7 @@ public sealed partial class ChannelsPage
 {
     // Do not start ordinary account scans, the embedded viewer or the main VM.
     private Action<Snapshot>? _renderWorkspaceChannels;
+    internal bool EditingChannel { get; private set; }
     internal void UpdateWorkspace(Snapshot view) => _renderWorkspaceChannels?.Invoke(view);
 
     internal ChannelsPage(Snapshot initial, Func<Command, Task<string>> apply)
@@ -100,9 +102,19 @@ public sealed partial class ChannelsPage
                             args.Cancel = true;
                         }
                     };
-                    if (await dialog.ShowAsync() == ContentDialogResult.Primary && IsLoaded)
-                        await SaveAsync(new("configure-channel", Guid.NewGuid(), view.Revision, width.Text + "x" + height.Text,
-                            name.Text, Channel: channel.Id, Version: profile.Version));
+                    EditingChannel = true;
+                    try
+                    {
+                        if (await dialog.ShowAsync() == ContentDialogResult.Primary && IsLoaded)
+                            await SaveAsync(new("configure-channel", Guid.NewGuid(), view.Revision, width.Text + "x" + height.Text,
+                                name.Text, Channel: channel.Id, Version: profile.Version));
+                    }
+                    catch (Exception error)
+                    {
+                        FailureLog.Write("workspace.channel-editor", error, localOnly: true);
+                        message.Text = "未确认通道修改，请刷新后核对。";
+                    }
+                    finally { EditingChannel = false; }
                 };
             }
             foreach (var agent in view.Agents ?? [])

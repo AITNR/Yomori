@@ -2,9 +2,9 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 22, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 23, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
-    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build"];
+    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit"];
 }
 
 public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required, string? Build = null);
@@ -36,7 +36,7 @@ public sealed record WorkspacePolicy(string Startup, bool WizardPending, bool? U
     string Mcp, int HostPid, DateTimeOffset Started, int Pending, int Viewers, bool AgentEnabled, bool DesktopEnabled);
 public sealed record OperationInfo(Guid Id, string Method, string State, string? Batch, string? Error);
 public sealed record ProfileView(string Version, string Theme, bool Local, bool ChannelNotices, bool Migrated,
-    ProfileChannel[] Channels, bool TaskNotices = false, bool LogModel = false, bool ModelInstalled = false, string UpdateChannel = "stable", bool ScriptMirror = false, WorkspacePolicy? Policy = null, bool AnalyzeHistory = false);
+    ProfileChannel[] Channels, bool TaskNotices = false, bool LogModel = false, bool ModelInstalled = false, string UpdateChannel = "stable", bool ScriptMirror = false, WorkspacePolicy? Policy = null, bool AnalyzeHistory = false, bool AutoExit = false);
 public sealed record CatalogItem(string Id, string Name, string Game, bool Download, bool Mirror, string[] Entries);
 public sealed record PackageView(Guid Operation, string? Project, string Phase, string Message, string? Version = null,
     string? Installed = null, string? Source = null, string[]? Programs = null, int Percent = 0);
@@ -49,7 +49,7 @@ public sealed record RunInfo(Guid Operation, string Batch, string Slot, string S
 public sealed record Snapshot(Cursor Position, long Revision, bool Automatic, Settings Settings,
     TaskInfo[] Tasks, SlotInfo[] Today, RunInfo? Active, RunInfo? Latest, int Unread, bool Maintenance, string? Warning,
     Guid? Unresolved = null, bool CanRunLocal = false, bool? TrayInstalled = null, Guid? LastEdit = null, string? AgentChannel = null, bool AgentOnline = false,
-    DesktopView? Desktop = null, AgentInfo[]? Agents = null, string? TodayKey = null, ProfileView? Profile = null, SurfaceView[]? Surfaces = null, bool AllowGraphics = false, PackageView? Package = null, bool AllowInput = false);
+    DesktopView? Desktop = null, AgentInfo[]? Agents = null, string? TodayKey = null, ProfileView? Profile = null, SurfaceView[]? Surfaces = null, bool AllowGraphics = false, PackageView? Package = null, bool AllowInput = false, string? AutoExitBatch = null);
 public sealed record DesktopView(string Host, int Port, string User, int Width, int Height, int? Pid, long? Created);
 public sealed record ImportPreview(string Digest, int Tasks, int Slots);
 public sealed record Change(long Sequence, string Kind, string? Id);
