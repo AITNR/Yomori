@@ -2,7 +2,7 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 40, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 41, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
     public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp", "today-edit", "manual-grant", "queue-preflight", "stop-script", "relative-motion", "agent-shots", "update-download", "desktop-prompt", "surface-prompt"];
 }
@@ -55,7 +55,7 @@ public sealed record Snapshot(Cursor Position, long Revision, bool Automatic, Se
     Guid? Unresolved = null, bool CanRunLocal = false, bool? TrayInstalled = null, Guid? LastEdit = null, string? AgentChannel = null, bool AgentOnline = false,
     DesktopView? Desktop = null, AgentInfo[]? Agents = null, string? TodayKey = null, ProfileView? Profile = null, SurfaceView[]? Surfaces = null, bool AllowGraphics = false, PackageView? Package = null, bool AllowInput = false, string? AutoExitBatch = null, string? TodayScope = null);
 public sealed record DesktopView(string Host, int Port, string User, int Width, int Height, int? Pid, long? Created);
-public sealed record ImportPreview(string Digest, int Tasks, int Slots);
+public sealed record ImportPreview(string Digest, int Tasks, int Slots, string[] Channels, string Version);
 public sealed record Change(long Sequence, string Kind, string? Id);
 public sealed record Fault(string Code, string Stage, string Message, string Action, bool MayHaveApplied = false);
 

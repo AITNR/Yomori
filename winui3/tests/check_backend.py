@@ -1590,6 +1590,32 @@ try:
         assert snap()["Today"][0]["Queues"][0]["Channel"] == created
         edit("start", Target=offline_slot, error="denied")
         assert not call("history")["History"] and not (target_data / "scripts/starts.txt").exists()
+        for _ in range(2):
+            edit("undo", Target=uuid.UUID(snap()["LastEdit"]).hex)
+        assert not snap()["Tasks"] and not snap()["Today"]
+        source = target_data / "import.v2.json"
+        def write_import(channels):
+            queues = [dict(ChannelId=c, Entries=[dict(TaskId=doc["Library"][0]["Id"])]) for c in channels]
+            source.write_text(json.dumps(dict(doc, Week={}, Days={}, Daily=[dict(Id="multi", Queues=queues)])))
+        write_import(["", "unconfigured"])
+        call("preview-import", error="invalid-import")
+        write_import([created, "", second_id])
+        preview = call("preview-import")["Preview"]
+        assert preview["Channels"] == [created, second_id] and preview["Version"] == latest["Profile"]["Version"]
+        confirm = dict(Target=preview["Digest"], Enabled=True, Version=preview["Version"])
+        edit("import-calendar", **dict(confirm, Enabled=False), error="rejected")
+        edit("import-calendar", **dict(confirm, Version="stale"), error="rejected")
+        copy_op = uuid.uuid4().hex
+        edit("import-calendar", op=copy_op, **confirm)
+        close()
+        boot(False)
+        imported_view = snap()
+        assert not imported_view["Automatic"] and not call("history")["History"]
+        assert [q["Channel"] for q in imported_view["Today"][0]["Queues"]] == [created, "", second_id]
+        assert imported_view["Profile"]["Channels"] == latest["Profile"]["Channels"]
+        edit("undo", Target=copy_op)
+        assert not snap()["Tasks"] and not snap()["Today"] and not (target_data / "scripts/starts.txt").exists()
+        print("PASS multi-channel V2 import, unknown target, confirmation, revision, restart and undo", flush=True)
         close()
         print("PASS disabled channel creation, stable agent ports, target replacement, conflicts and redacted replay", flush=True)
     finally:

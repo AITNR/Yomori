@@ -24,7 +24,7 @@ public sealed partial class LocalCalendar
     }
     public Guid? LastEdit(long revision) => UndoAt(revision).Steps.LastOrDefault()?.Operation;
     public string? Edit(Guid operation, long revision, string method, string? target, string? name,
-        string? executable, string? time, bool? enabled, string channel, string? scope, string? fromChannel, int? index, int? destination, int? seconds, string? child, Yomori.Contracts.LogSettings? logOptions = null)
+        string? executable, string? time, bool? enabled, string channel, string? scope, string? fromChannel, int? index, int? destination, int? seconds, string? child, Yomori.Contracts.LogSettings? logOptions = null, string? configVersion = null)
     {
         var before = Read();
         if (before.Revision != revision) throw new InvalidOperationException("编排已改变，请刷新。");
@@ -89,7 +89,7 @@ public sealed partial class LocalCalendar
             case "remove-entry": case "move-entry": case "toggle-queue": case "append-wait": case "edit-wait": case "toggle-entry":
                 ChangeRule(before, scope, method, target, name, channel, fromChannel, index, destination, enabled, seconds);
                 break;
-            case "import-calendar": Import(before, target); break;
+            case "import-calendar": Import(before, target, enabled, configVersion); break;
             case "automatic": SetAutomatic(revision, enabled ?? throw new InvalidOperationException("缺少开关值。")); break;
             case "undo":
                 var last = undo.Steps.LastOrDefault();
@@ -123,13 +123,15 @@ public sealed partial class LocalCalendar
         Workspace.Save(UndoPath, new UndoState(checked(revision + 1), undo.Steps));
         return result;
     }
-    public (string Digest, int Tasks, int Slots) PreviewImport()
+    public (string Digest, int Tasks, int Slots, string[] Channels) PreviewImport()
     {
         var (digest, doc) = ReadImport();
-        return (digest, doc.Library.Count, AllSlots(doc).Count());
+        return (digest, doc.Library.Count, AllSlots(doc).Count(), ImportChannels(doc));
     }
     private static IEnumerable<CalendarSlot> AllSlots(CalendarDocument doc) =>
         doc.Daily.Concat(doc.Week.Values.SelectMany(x => x)).Concat(doc.Days.Values.SelectMany(x => x));
+    private static string[] ImportChannels(CalendarDocument doc) => AllSlots(doc).SelectMany(s => s.Queues)
+        .Select(q => q.ChannelId).Where(id => id.Length > 0).Distinct(StringComparer.Ordinal).ToArray();
     private (string, CalendarDocument) ReadImport()
     {
         Workspace.CheckPath(ImportPath);
@@ -144,11 +146,17 @@ public sealed partial class LocalCalendar
         var ids = doc.Library.Select(t => t.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (ids.Count != doc.Library.Count || ids.Count == 0 || doc.Bindings.Count != 0 ||
             doc.Library.Any(t => t.Id.Length > 160 || t.Task.Name.Length > 120) ||
-            AllSlots(doc).Any(s => s.Id.Length > 160 || s.Queues.Count != 1 || s.Queues[0].ChannelId != "" ||
-                s.Queues[0].Finish != "keep" || s.Queues[0].Entries.Any(e => e.TaskId.Length != 0 && !ids.Contains(e.TaskId))) ||
+            AllSlots(doc).Any(s => s.Id.Length > 160 || s.Queues.Count == 0 ||
+                s.Queues.Select(q => q.ChannelId).Distinct(StringComparer.OrdinalIgnoreCase).Count() != s.Queues.Count ||
+                s.Queues.Any(q => q.Finish != "keep" || CalendarEntryRules.InvalidBeforeConnectWaitCount(q.Entries) != 0 ||
+                    q.Entries.Any(e => e.TaskId.Length != 0 && !ids.Contains(e.TaskId)))) ||
             doc.Week.Values.Concat(doc.Days.Values).Append(doc.Daily).Any(group =>
                 group.Select(s => s.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != group.Count))
-            throw new InvalidOperationException("仅接受任务引用完整、没有远程通道或绑定的本机 V2 副本。");
+            throw new InvalidOperationException("请核对 V2 任务引用、等待位置和重复通道。只支持保留连接且没有绑定的副本。");
+        config.CheckCurrent();
+        foreach (var channel in ImportChannels(doc))
+            if (channel.Length > 64 || !config.IsConfiguredChannel(channel))
+                throw new InvalidOperationException("副本中的通道未配置或标识不唯一，请核对当前工作区通道，不会自动匹配账户。");
         foreach (var definition in doc.Library)
         {
             var path = definition.Task.ScriptPath;
@@ -166,13 +174,15 @@ public sealed partial class LocalCalendar
         }
         return (digest, doc);
     }
-    private void Import(CalendarDocument before, string? expected)
+    private void Import(CalendarDocument before, string? expected, bool? confirmed, string? version)
     {
         if (before.Library.Count != 0 || before.Daily.Count != 0 || before.Week.Count != 0 || before.Days.Count != 0 ||
             before.Bindings.Count != 0 || before.CalendarMode || Read().Runs.Count > 0)
             throw new InvalidOperationException("仅允许导入到未启用日历的空工作区。");
         var (digest, doc) = ReadImport();
         if (digest != expected) throw new InvalidOperationException("副本已更改，请重新预览。");
+        if (ImportChannels(doc).Length > 0 && (confirmed != true || version != config.Version))
+            throw new InvalidOperationException("通道配置已改变或未确认，请重新预览目标。");
         doc.CalendarMode = false;
         doc.Migrated = before.Migrated;
         doc.Runs.Clear();

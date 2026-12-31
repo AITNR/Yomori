@@ -567,12 +567,24 @@ internal sealed partial class WorkspaceWindow : Window
     private async Task ImportAsync()
     {
         RequireClean();
-        var preview = (await ReadAsync(new("preview-import"), View.Position.Epoch)).Preview!;
+        var basis = View;
+        var preview = (await ReadAsync(new("preview-import"), basis.Position.Epoch)).Preview!;
+        if (basis.Profile == null || preview.Version != basis.Profile.Version)
+            throw new InvalidOperationException("通道配置已改变，请刷新后重新预览。");
+        var targets = string.Join(Environment.NewLine, preview.Channels.Select(id =>
+        {
+            var target = basis.Profile.Channels.SingleOrDefault(c => c.Id == id)
+                ?? throw new InvalidOperationException("未找到导入通道，请刷新后核对。");
+            return $"{target.Name}（{id}） · {target.Host} · {target.Account}" + (target.Enabled ? "" : " · 已停用");
+        }));
         var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "导入到空工作区？",
-            Content = $"将导入 {preview.Tasks} 个任务和 {preview.Slots} 个时段。请核对副本中的程序。不会导入认领记录或自动开启调度。\nSHA-256 {preview.Digest}",
+            Content = $"将导入 {preview.Tasks} 个任务和 {preview.Slots} 个时段。请核对程序和下列目标。不会导入认领记录或自动开启调度。\n{targets}\nSHA-256 {preview.Digest}",
             PrimaryButtonText = "确认导入", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
         if (await dialog.ShowAsync() == ContentDialogResult.Primary)
-            await SendAsync(new("import-calendar", Guid.NewGuid(), View.Revision, preview.Digest));
+        {
+            if (basis.Position.Epoch != View.Position.Epoch) throw new InvalidOperationException("后台已重启，请重新预览。");
+            await SendAsync(new("import-calendar", Guid.NewGuid(), basis.Revision, preview.Digest, Enabled: true, Version: preview.Version));
+        }
     }
     private async Task<(bool Ready, string Text)> CheckQueuesAsync(Snapshot basis, string slot, string? channel)
     {

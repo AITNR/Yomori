@@ -454,7 +454,7 @@ internal sealed partial class HostState : IDisposable
                     try
                     {
                         var preview = _calendar.PreviewImport();
-                        return new(id, Position, Preview: new(preview.Digest, preview.Tasks, preview.Slots));
+                        return new(id, Position, Preview: new(preview.Digest, preview.Tasks, preview.Slots, preview.Channels, _config.Version));
                     }
                     catch (InvalidOperationException ex)
                     { return Failure(id, "invalid-import", "preview", ex.Message, "请核对工作区内的 import.v2.json。"); }
@@ -640,7 +640,7 @@ internal sealed partial class HostState : IDisposable
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue":
                 case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
                     key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled,
-                        c.Channel ?? "", c.Scope, c.FromChannel, c.Index, c.Destination, c.Seconds, c.Child, c.LogOptions);
+                        c.Channel ?? "", c.Scope, c.FromChannel, c.Index, c.Destination, c.Seconds, c.Child, c.LogOptions, c.Version);
                     break;
                 case "complete-wizard":
                     if (c.Enabled != true || c.Name != (_calendar.Read().CalendarMode ? "automatic" : "manual"))
