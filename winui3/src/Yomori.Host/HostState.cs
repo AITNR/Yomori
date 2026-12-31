@@ -509,7 +509,7 @@ internal sealed partial class HostState : IDisposable
                     new ChildInfo(child.Id, child.Name, child.Enabled, child.Kind, child.DelaySeconds, _workspace.ProgramKey(child.ScriptPath))).ToArray(),
                 t.Task.TimeoutMinutes, t.Task.ExternalLogActive ? Path.GetFileName(t.Task.ExternalLogPath) : null,
                 new LogSettings(t.Task.ExternalLogEncoding, t.Task.ExternalLogView, t.Task.ExternalLogKeywordsText,
-                    t.Task.ExternalLogFollowTail))).ToArray(),
+                    t.Task.ExternalLogFollowTail), t.Task.TimeoutAction)).ToArray(),
             slots.Skip(offset).Take(Protocol.PageSize).Select(ProjectSlot).ToArray(),
             _active is Guid active ? _entries[active].Run : null, Runs.FirstOrDefault(), _inbox.Center.UnreadCount,
             _maintenance, _warning ?? (_allowLocal ? null : "未授权运行本机程序。"), FirstUnresolved, _allowLocal,

@@ -770,6 +770,39 @@ try:
     assert all(path.read_text().splitlines() == ["ok"] for path in arg_files)
     close()
     print("PASS paired program and channel argument grants, quoting, redacted journal, child and restart", flush=True)
+    # The marked worker stays alive longer than the real one-minute timeout.
+    boot()
+    timed_task = local_edit("save-task", Name="timeout fixture", Executable="HostWorker.exe")["ObjectId"]
+    local_edit("timeout", Target=timed_task, Seconds=60, Name="invalid", error="rejected")
+    local_edit("timeout", Target=timed_task, Seconds=60, Name="kill_and_continue")
+    def policy_of():
+        return next(t for t in call("snapshot")["Snapshot"]["Tasks"] if t["Id"] == timed_task)["TimeoutAction"]
+    for policy in ("skip_and_continue", "stop_all"):
+        change = uuid.uuid4().hex
+        local_edit("timeout", Target=timed_task, Seconds=60, Name=policy, op=change)
+        assert policy_of() == policy
+        local_edit("undo", Target=change)
+        assert policy_of() == "kill_and_continue"
+    next_task = local_edit("save-task", Name="after timeout", Executable="FirstStep.exe")["ObjectId"]
+    timeout_slot = local_edit("save-slot", Name=timed_task)["ObjectId"]
+    local_edit("append-entry", Target=timeout_slot, Name=next_task)
+    finish.unlink(missing_ok=True)
+    marker = scripts / "ui-lifecycle.flag"
+    marker.touch()
+    try:
+        timed_run = local_edit("start", Target=timeout_slot)["Run"]
+        timed_result = until(lambda: call("operation", Operation=timed_run["Operation"])["Run"],
+                             lambda r: r["State"] != "running", 90)
+        assert timed_result["State"] == "timeout", timed_result
+        events = call("activity", Target=timed_run["Batch"])["Activity"]
+        assert [(r["Index"], r["State"]) for r in reversed(events)] == [
+            (1, "started"), (1, "timeout"), (2, "started"), (2, "completed")], events
+        assert events[2]["DurationMs"] >= 59000
+    finally:
+        finish.touch()
+        marker.unlink(missing_ok=True)
+    close()
+    print("PASS real timeout cleanup and continuation, timeout policy undo", flush=True)
     # Real migration and cross-file recovery in a fresh disposable workspace.
     import hashlib
     workspace = uuid.uuid4().hex
@@ -1160,6 +1193,7 @@ try:
         (imported / "scripts" / "remote.log").write_text("", encoding="utf8")
         edit("task-log", Target=task, Name="remote.log", Enabled=True,
              LogOptions=dict(Encoding="utf8", View="panel", Keywords="67890", FollowTail=True))
+        edit("timeout", Target=task, Seconds=0, Name="stop_all")
         edit("append-wait", Target=mixed, Channel="test", Seconds=1, Destination=0, Enabled=True)
         task_name = next(row["Name"] for row in snap()["Tasks"] if row["Id"] == task)
         remote = edit("save-slot", Name=task, Channel="test")["ObjectId"]
@@ -1189,6 +1223,7 @@ try:
             parallel = write("start", revision, Target=mixed, op=mixed_op)["Run"]
             packet = json.loads(reader.readline())
             assert time.monotonic() - before_dispatch >= 0.9 and len(packet["tasks"]) == 1
+            assert packet["tasks"][0]["timeout_action"] == "stop_all"
             assert packet["tasks"][0]["external_log_encoding"] == "utf8"
             assert packet["tasks"][0]["external_log_keywords"] == ["67890"]
             local, remote_channel = parallel["Channels"]

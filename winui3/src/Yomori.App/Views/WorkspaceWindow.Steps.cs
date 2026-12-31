@@ -78,6 +78,8 @@ internal sealed partial class WorkspaceWindow
         var value = new TextBox { Header = wait ? "等待秒数（1 至 3600）" : "超时分钟数（0 为不限时，最多 10080）",
             Text = wait ? (entry?.Seconds ?? 30).ToString() : SelectedTask!.TimeoutMinutes.ToString() };
         var before = new ToggleSwitch { Header = "连接前等待", IsOn = entry?.Before == true };
+        var timeout = new ComboBox { Header = "超时处理", ItemsSource = new[] { "结束脚本并继续", "保留脚本并继续", "结束脚本并停止本通道队列" },
+            SelectedIndex = SelectedTask?.TimeoutAction switch { "skip_and_continue" => 1, "stop_all" => 2, _ => 0 } };
         var fields = new StackPanel { Spacing = 8 };
         fields.Children.Add(value);
         if (wait)
@@ -86,13 +88,20 @@ internal sealed partial class WorkspaceWindow
             fields.Children.Add(new TextBlock { TextWrapping = TextWrapping.Wrap,
                 Text = "开启后放在首个启用位置，后台等待结束再核对目标。已有代理须保持在线，不会自动建立连接。" });
         }
+        else
+        {
+            fields.Children.Add(timeout);
+            fields.Children.Add(new TextBlock { TextWrapping = TextWrapping.Wrap,
+                Text = "保留脚本会让它在队列之外继续运行，可能与下一任务同时运行。之后停止队列不会结束已跳过的脚本。" });
+        }
         var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = entry != null ? $"{ChannelName(entry.Channel)} · 修改第 {entry.Index + 1} 步等待" : wait ? "追加等待" : "设置任务超时",
             Content = fields, PrimaryButtonText = "保存", CloseButtonText = "取消" };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
         if (!int.TryParse(value.Text, out int number) || number < (wait ? 1 : 0) || number > (wait ? 3600 : 10080))
             throw new InvalidOperationException("请填写范围内的整数。");
         if (entry?.Seconds == number && entry.Before == before.IsOn) return;
-        await SendAsync(new(edit ? "edit-wait" : wait ? "append-wait" : "timeout", Guid.NewGuid(), revision, id, entry?.Id,
+        var policy = timeout.SelectedIndex switch { 1 => "skip_and_continue", 2 => "stop_all", _ => "kill_and_continue" };
+        await SendAsync(new(edit ? "edit-wait" : wait ? "append-wait" : "timeout", Guid.NewGuid(), revision, id, wait ? entry?.Id : policy,
             FromChannel: entry?.Channel, Index: entry?.Index,
             Channel: channel, Scope: scope, Seconds: wait ? number : 60 * number,
             Enabled: wait ? before.IsOn : null, Destination: wait && !edit && before.IsOn ? 0 : null));

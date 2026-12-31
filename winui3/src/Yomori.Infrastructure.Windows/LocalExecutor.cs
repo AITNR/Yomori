@@ -29,6 +29,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
         }
         if (work.Channel.Length != 0)
             return agent == null ? new("failed", null, "代理入口未启用。") : await agent.Require(work.Channel).ExecuteAsync(work, stop, log, scriptOnly);
+        Completion? timedOut = null;
         for (int i = work.Before == null ? 0 : 1; i < work.Steps.Count; i++)
         {
             stop.ThrowIfCancellationRequested();
@@ -44,14 +45,19 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
                     result = new("completed", null, null);
                 }
                 else result = await log.Panel.FollowAsync(work, i + 1, step, () => RunProcessAsync(step.File, step.Args, step.TimeoutMinutes, stop,
-                    (process, token) => ChildrenAsync(work, i + 1, step, process, token)));
+                    (process, token) => ChildrenAsync(work, i + 1, step, process, token), step.TimeoutAction));
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { result = new("stopped", null, null); }
             catch (Exception) { result = new("uncertain", null, "请核实程序退出和子任务清理结果。"); }
             log.Record(work, i + 1, result.State, clock.ElapsedMilliseconds, result.ExitCode);
+            if (result.State == "timeout" && step.TimeoutAction != TimeoutActions.StopAll)
+            {
+                timedOut ??= result;
+                continue;
+            }
             if (result.State != "completed") return result;
         }
-        return new("completed", 0, null);
+        return timedOut ?? new Completion("completed", 0, null);
     }
     private async Task ChildrenAsync(Work work, int index, Launch step, Process parent, CancellationToken stop)
     {
@@ -77,7 +83,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
         }
     }
     private async Task<Completion> RunProcessAsync(string file, string arguments, int timeout, CancellationToken stop,
-        Func<Process, CancellationToken, Task>? children = null)
+        Func<Process, CancellationToken, Task>? children = null, string timeoutAction = TimeoutActions.StopAll)
     {
         var path = workspace.ApprovedPath(workspace.ProgramKey(file));
         if (!string.Equals(path, file, StringComparison.OrdinalIgnoreCase)) return new("failed", null, "任务目标已改变。");
@@ -104,6 +110,8 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
         }
         catch (OperationCanceledException) when (limit.IsCancellationRequested)
         {
+            if (!stop.IsCancellationRequested && timeoutAction == TimeoutActions.SkipAndContinue)
+                return new("timeout", null, "任务超时，已按设置跳过，原脚本可能仍在运行。");
             if (!process.HasExited)
             {
                 try { process.Kill(entireProcessTree: true); }

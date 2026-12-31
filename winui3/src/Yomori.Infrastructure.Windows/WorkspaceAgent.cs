@@ -164,7 +164,7 @@ public sealed class WorkspaceAgent : IDisposable
                     ExternalLogView = step.Source?.View ?? ExternalLogViews.Panel, ExternalLogEncoding = step.Source?.Encoding ?? ExternalLogEncodings.Auto,
                     ExternalLogKeywords = step.Source?.Keywords.ToList() ?? [], LaunchPresetId = step.Source?.Preset ?? "",
                     ExternalLogPattern = step.Source?.Pattern ?? ExternalLogDefaults.Pattern,
-                    WaitSeconds = step.WaitSeconds, CloseGameOnScriptExit = false, TimeoutMinutes = step.TimeoutMinutes,
+                    WaitSeconds = step.WaitSeconds, CloseGameOnScriptExit = false, TimeoutMinutes = step.TimeoutMinutes, TimeoutAction = step.TimeoutAction,
                     Order = command.Tasks.Count + 1 });
             }
         }

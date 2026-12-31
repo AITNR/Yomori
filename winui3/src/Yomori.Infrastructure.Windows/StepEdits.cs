@@ -47,7 +47,9 @@ public sealed partial class LocalCalendar
         {
             if (seconds is not (>= 0 and <= 604800) || seconds % 60 != 0)
                 throw new InvalidOperationException("超时须为 0 至 10080 整分钟。");
+            if (name != null && name != TimeoutActions.Normalize(name)) throw new InvalidOperationException("不支持的超时处理方式。");
             parent.TimeoutMinutes = seconds.Value / 60;
+            if (name != null) parent.TimeoutAction = name;
         }
         else
         {
