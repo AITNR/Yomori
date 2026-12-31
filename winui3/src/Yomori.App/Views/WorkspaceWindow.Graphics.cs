@@ -75,8 +75,16 @@ internal sealed partial class WorkspaceWindow
         if (current != null && (current.State != "ready" || current.Mode != mode))
             throw new InvalidOperationException("已有连接，请接回原画面或先断开。");
         var note = mode == "direct_gpu" ? " 仅限配置匹配的本机通道，需要可信证书和配套独立代理。接回画面时将启动该会话的桌面采集。" : mode == "embedded" ? " FreeRDP 需要受信任的服务器证书和 AVC444 GPU 直显支持。" : "";
-        if (!await ConfirmGraphicsAsync("连接到所选工作区通道？", $"{target.Host} · {target.Account} · {target.Width} × {target.Height}\n{_mode.SelectedItem}。连接可能切换现有会话。{note}")) return;
         var instance = current?.Instance ?? Guid.NewGuid();
+        var revision = View.Revision;
+        var prompt = await ReadAsync(new("surface-prompt", Revision: revision, Instance: instance, Channel: target.Id,
+            Name: mode, Version: version), epoch);
+        if (!Guid.TryParseExact(prompt.ObjectId, "N", out var operation) || operation == Guid.Empty)
+            throw new InvalidOperationException("未收到画面确认编号，请重新接入。");
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "连接到所选工作区通道？",
+            Content = $"{target.Host} · {target.Account} · {target.Width} × {target.Height}\n{_mode.SelectedItem}。请在 60 秒内确认。连接可能切换现有会话。{note}",
+            PrimaryButtonText = "确认", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+        if (!await ConfirmConnectionAsync(dialog, operation, epoch)) return;
         if (current == null)
             await SendAsync(new("surface-prepare", instance, View.Revision, Name: mode, Channel: target.Id, Version: version, Enabled: true));
         for (int i = 0; i < 25; i++)
@@ -89,7 +97,7 @@ internal sealed partial class WorkspaceWindow
         }
         var ready = View.Surfaces?.SingleOrDefault(s => s.Instance == instance && s.State == "ready");
         if (ready == null || View.Position.Epoch != epoch) throw new InvalidOperationException("图形进程尚未就绪，请查看工作区状态。");
-        await SendAsync(new("surface-connect", Guid.NewGuid(), View.Revision, Name: mode, Channel: target.Id,
+        await SendAsync(new("surface-connect", operation, revision, Name: mode, Channel: target.Id,
             Version: version, Instance: instance, Enabled: true));
         ShowDisplay(ready);
     }

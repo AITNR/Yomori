@@ -486,6 +486,11 @@ internal sealed partial class WorkspaceWindow : Window
         var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "打开系统远程桌面？",
             Content = $"{target.Host}:{target.Port}  ·  {target.User}  ·  {target.Width} × {target.Height}\n请在 60 秒内确认，并在系统客户端核对身份。此操作可能切换现有会话。",
             PrimaryButtonText = "打开", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+        if (!await ConfirmConnectionAsync(dialog, operation, epoch)) return;
+        await SendAsync(new("open-desktop", operation, revision, Enabled: true));
+    }
+    private async Task<bool> ConfirmConnectionAsync(ContentDialog dialog, Guid operation, Guid epoch)
+    {
         var expiry = new DispatcherTimer { Interval = TimeSpan.FromSeconds(60) };
         bool expired = false;
         expiry.Tick += (_, _) => { expired = true; expiry.Stop(); dialog.Hide(); };
@@ -497,10 +502,10 @@ internal sealed partial class WorkspaceWindow : Window
         {
             await _client.SendAsync(new("dismiss-desktop", Instance: operation), epoch, _closed.Token);
             if (expired) _message.Text = "确认已超时，未打开远程桌面。请重新核对目标。";
-            return;
+            return false;
         }
         if (View.Position.Epoch != epoch) throw new InvalidOperationException("后台已重启，请重新核对目标。");
-        await SendAsync(new("open-desktop", operation, revision, Enabled: true));
+        return true;
     }
     private Task PreviewAsync()
     {

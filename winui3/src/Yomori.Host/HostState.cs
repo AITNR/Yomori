@@ -245,15 +245,31 @@ internal sealed partial class HostState : IDisposable
                     }
                     catch (InvalidOperationException ex)
                     { return Failure(id, "invalid", "calendar-rule", ex.Message, "请检查日期或每周规则。"); }
+                case "surface-prompt":
                 case "desktop-prompt":
-                    if (_target == null || _window != null || c.Operation != Guid.Empty || peer <= 0 || _config.WizardPending)
+                    bool graphics = c.Method == "surface-prompt";
+                    if (c.Operation != Guid.Empty || peer <= 0 || _config.WizardPending ||
+                        (graphics ? !_allowGraphics || c.Instance == Guid.Empty : _target == null || _window != null))
                         return Failure(id, "denied", "desktop", "目标尚未授权或已有窗口。", "请核对引导、权限和目标。");
                     if (_active.HasValue || _inputOperation.HasValue || _blocked || _maintenance) return Busy(id);
-                    if (c.Revision != _calendar.Revision || !_desktop.IsCurrent(_target))
+                    if (graphics)
+                    {
+                        try
+                        {
+                            var promptTarget = _config.Target(c.Channel, c.Name);
+                            if (c.Version != promptTarget.Version || (_surfaces.TryGetValue(c.Instance, out var prepared) &&
+                                (prepared.Target != promptTarget || prepared.View.State != "ready")))
+                                return Failure(id, "stale", "graphics", "通道或图形进程已改变。", "请重新核对画面。");
+                        }
+                        catch (InvalidOperationException ex) { return Failure(id, "stale", "graphics", ex.Message, "请刷新工作区。"); }
+                    }
+                    if (c.Revision != _calendar.Revision || (!graphics && !_desktop.IsCurrent(_target!)))
                         return Failure(id, "stale", "desktop", "日历或远程目标已改变。", "请刷新日历，修改远程目标后需重启后台。");
                     if (_desktopPrompt is { } waiting && waiting.Current(Environment.TickCount64) && waiting.Peer != peer)
                         return Failure(id, "busy", "desktop", "另一界面正在确认目标。", "请在原窗口取消或等待一分钟。");
-                    _desktopPrompt = new(Guid.NewGuid(), peer, c.Revision, Environment.TickCount64);
+                    _desktopPrompt = graphics
+                        ? new(Guid.NewGuid(), peer, c.Revision, Environment.TickCount64, c.Instance, c.Channel, c.Name, c.Version)
+                        : new(Guid.NewGuid(), peer, c.Revision, Environment.TickCount64);
                     return new(id, Position, ObjectId: _desktopPrompt.Operation.ToString("N"));
                 case "dismiss-desktop":
                     if (_desktopPrompt is { } pending && pending.Operation == c.Instance && pending.Peer == peer)
@@ -509,9 +525,12 @@ internal sealed partial class HostState : IDisposable
             return Failure(id, "denied", "desktop", "目标未授权或已有窗口。", "请核对目标和客户端状态。");
         if (c.Method == "start" && !_allowLocal && _agent == null)
             return Failure(id, "denied", "preflight", "此实例禁止启动程序。", "请核对工作区和脚本后显式授权本机执行。");
-        if (c.Method == "open-desktop")
+        if (c.Method == "open-desktop" || (c.Method == "surface-connect" && _allowGraphics && c.Enabled == true))
         {
-            if (_desktopPrompt is not { } prompt || !prompt.Matches(c.Operation, peer, c.Revision, Environment.TickCount64))
+            if (_desktopPrompt is not { } prompt || (c.Method == "open-desktop"
+                ? !prompt.Matches(c.Operation, peer, c.Revision, Environment.TickCount64)
+                : c.Instance == Guid.Empty || !prompt.Matches(c.Operation, peer, c.Revision, Environment.TickCount64,
+                    c.Instance, c.Channel, c.Name, c.Version)))
                 return Failure(id, "stale", "desktop", "远程桌面确认已失效。", "请在原界面重新核对目标。");
             _desktopPrompt = null;
         }

@@ -822,7 +822,15 @@ try:
             assert write("surface-prepare", rev, op=instance.hex, **params)["ObjectId"] == instance.hex
             write("surface-prepare", rev, **params, error="rejected")
             write("surface-connect", rev, **dict(params, Enabled=False), Instance=str(instance), error="denied")
-            write("surface-connect", rev, **params, Instance=str(uuid.uuid4()), error="rejected")
+            write("surface-connect", rev, **params, Instance=str(uuid.uuid4()), error="stale")
+            call("surface-prompt", Revision=rev, **dict(params, Version="old"), Instance=str(instance), error="stale")
+            if mode == "embedded":
+                token = call("surface-prompt", Revision=rev, **params, Instance=str(instance))["ObjectId"]
+                # Never send a real connect to this fixture, even on a regression.
+                write("surface-connect", rev, op=token, **params, Instance=str(uuid.uuid4()), error="stale")
+                assert not (legacy / "operations" / (token + ".json")).exists()
+                assert surfaces()[0]["State"] == "ready"
+                print("PASS graphics confirmation cannot move to another process or instance", flush=True)
             lease = dict(Channel="archived", Instance=str(instance), Lease=str(uuid.uuid4()))
             call("surface-mount", **lease, Adapter=12, Binding=str(uuid.uuid4()), error="stale")
             assert call("surface-mount", **lease)["Surface"]["Mounted"]

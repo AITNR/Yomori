@@ -26,6 +26,13 @@ internal static class HeldGestureProbe
         Require(!desktop.Matches(desktop.Operation, 24, 4, 101) && !desktop.Matches(desktop.Operation, 23, 5, 101));
         Require(!desktop.Matches(Guid.NewGuid(), 23, 4, 101));
         Console.WriteLine("PASS desktop prompt expiry, owner, revision and operation");
+        var surface = desktop with { Instance = Guid.NewGuid(), Channel = "test", Mode = "embedded", Version = "version" };
+        bool Accept(Yomori.Host.DesktopPrompt value) => value.Matches(desktop.Operation, 23, 4, 101,
+            surface.Instance, "test", "embedded", "version");
+        Require(Accept(surface) && !Accept(desktop) && !surface.Matches(desktop.Operation, 23, 4, 101));
+        Require(!Accept(surface with { Instance = Guid.NewGuid() }) && !Accept(surface with { Version = "other" }));
+        Require(!Accept(surface with { Channel = "other" }) && !Accept(surface with { Mode = "mstscax" }));
+        Console.WriteLine("PASS surface prompt instance, channel, mode, version and desktop separation");
         var grant = new Yomori.Host.ManualGrant(Guid.NewGuid(), 12, 34, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 100);
         var token = grant.Token.ToString("N");
         bool Valid(Yomori.Host.ManualGrant candidate, long now = 60099) =>
