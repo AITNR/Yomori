@@ -51,6 +51,11 @@ def exercise(root, worker=None):
         saved = call('save-task', Revision=state['Revision'], Operation=str(uuid.uuid4()), Name='界面重接测试',
                      Executable='never-run.exe' if worker is None else 'HostWorker.exe')
         task = saved['ObjectId']
+        def probe(process, mode, *args):
+            subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                            '-File', str(Path(__file__).with_suffix('.ps1')), str(process.pid), workspace, mode, *args],
+                           check=True, timeout=65)
+
         running = None
         if worker is not None:
             slot = call('save-slot', Revision=saved['Revision'], Operation=str(uuid.uuid4()), Name=task)
@@ -58,21 +63,46 @@ def exercise(root, worker=None):
                 profile = call('snapshot')['Snapshot']['Profile']
                 call('profile', Revision=slot['Revision'], Operation=str(uuid.uuid4()), Target=option,
                      Version=profile['Version'], Enabled=True)
-            intent = dict(Revision=slot['Revision'], Operation=str(uuid.uuid4()), Target=slot['ObjectId'])
-            running = call('start', **intent)['Run']
-            deadline = time.monotonic() + 15
+            wait_op = uuid.uuid4().hex
+            change = call('append-wait', Revision=slot['Revision'], Operation=str(uuid.UUID(wait_op)),
+                          Target=slot['ObjectId'], Seconds=20, Enabled=True, Destination=0)
+            intent = dict(Revision=change['Revision'], Operation=str(uuid.uuid4()), Target=slot['ObjectId'])
+            waiting_views = []
+            try:
+                for _ in range(2):
+                    view = subprocess.Popen([str(root / 'Yomori.exe'), '--host-workspace', workspace], cwd=root)
+                    waiting_views.append(view)
+                    probe(view, 'ready')
+                running = call('start', **intent)['Run']
+                deadline = time.monotonic() + 10
+                while not (rows := call('activity', Target=running['Batch'])['Activity']):
+                    assert time.monotonic() < deadline
+                    time.sleep(.1)
+                assert len(rows) == 1 and rows[0]['State'] == 'started' and rows[0]['Name'] == '连接前等待 20 秒'
+                normal, crashed = waiting_views
+                probe(normal, 'reopen')
+                assert normal.wait(timeout=12) == 0 and crashed.poll() is None
+                crashed.kill()
+                crashed.wait(timeout=5)
+                pending = call('snapshot')['Snapshot']
+                assert pending['Active'] == running and pending['Position']['Epoch'] == state['Position']['Epoch']
+                assert pending['Profile']['Policy']['HostPid'] == server.pid and not starts.exists()
+                assert call('activity', Target=running['Batch'])['Activity'] == rows
+            finally:
+                for view in waiting_views:
+                    if view.poll() is None:
+                        view.kill()
+                        view.wait(timeout=15)
+            deadline = time.monotonic() + 35
             while not starts.exists() or not starts.stat().st_size:
                 assert time.monotonic() < deadline, 'worker did not start'
                 time.sleep(.1)
             receipt = starts.read_text().splitlines()
             assert len(receipt) == 1 and running['State'] == 'running'
+            assert call('history')['History'] == [running]
+            print('PASS pre-connect UI exit and crash before dispatch', server.pid, running['Batch'], receipt, flush=True)
         before = call('snapshot')['Snapshot']
         assert not before['Profile']['Policy']['WizardPending'] and before['Tasks'][0]['Id'] == task
-        def probe(process, mode, *args):
-            subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-                            '-File', str(Path(__file__).with_suffix('.ps1')), str(process.pid), workspace, mode, *args],
-                           check=True, timeout=65)
-
         pair = []
         try:
             for _ in range(2):
@@ -196,6 +226,8 @@ def exercise(root, worker=None):
             # Open the actual window before the final job, then leave it unattended.
             profile = call('snapshot')['Snapshot']['Profile']
             assert not profile['AutoExit']
+            restored = call('undo', Revision=change['Revision'], Operation=str(uuid.uuid4()), Target=wait_op)
+            slot['Revision'] = intent['Revision'] = restored['Revision']
             call('profile', Revision=slot['Revision'], Operation=str(uuid.uuid4()), Target='auto-exit',
                  Version=profile['Version'], Enabled=True)
             ui = subprocess.Popen([str(root / 'Yomori.exe'), '--host-workspace', workspace], cwd=root)

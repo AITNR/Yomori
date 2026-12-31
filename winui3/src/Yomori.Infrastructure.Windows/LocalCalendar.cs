@@ -189,7 +189,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             string? log = null;
             if (task.ExternalLogEnabled)
             {
-                log = _workspace.LogPath(Path.GetFileName(task.ExternalLogPath));
+                log = _workspace.LogPath(_workspace.LogKey(task.ExternalLogPath));
                 if (!string.Equals(log, task.ExternalLogPath, StringComparison.OrdinalIgnoreCase) || task.ExternalLogRecursive)
                     throw new InvalidOperationException("仅支持当前工作区中的单个日志文件。");
             }

@@ -26,7 +26,7 @@ public sealed partial class LocalCalendar
             return new(null, null, true);
         var row = rows[0];
         return new(row.ScriptPath == null ? null : _workspace.ProgramKey(row.ScriptPath),
-            row.LogPath == null ? null : Path.GetFileName(row.LogPath), false);
+            row.LogPath == null ? null : _workspace.LogKey(row.LogPath), false);
     }
 
     private void SetPaths(CalendarDocument before, string? target, string channel, string? program, string? log,

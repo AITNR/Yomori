@@ -81,7 +81,7 @@ internal sealed partial class WorkspaceWindow
         if (paths.Program != null && !programs.Contains(paths.Program)) programs.Add(paths.Program);
         var program = new ComboBox { Header = "程序", ItemsSource = programs,
             SelectedIndex = paths.Program == null ? 0 : programs.IndexOf(paths.Program) };
-        var log = new TextBox { Header = "日志文件名（留空使用默认值）", Text = paths.Log ?? "", MaxLength = 120 };
+        var log = new TextBox { Header = "日志相对路径（留空使用默认值）", Text = paths.Log ?? "", MaxLength = 120 };
         var panel = new StackPanel { Spacing = 8 };
         var endpoint = basis.Profile?.Channels.FirstOrDefault(c => c.Id == channel);
         panel.Children.Add(Text(13, endpoint == null ? "本机" : $"{endpoint.Name} · {endpoint.Host} · {endpoint.Account}"));
@@ -190,7 +190,7 @@ internal sealed partial class WorkspaceWindow
         var task = SelectedTask ?? throw new InvalidOperationException("请先选择任务。");
         var revision = View.Revision;
         var enabled = new ToggleSwitch { Header = "读取脚本日志", IsOn = task.Log != null };
-        var filename = new TextBox { Header = "日志文件名", Text = task.Log ?? "", PlaceholderText = "example.log", MaxLength = 120 };
+        var filename = new TextBox { Header = "日志相对路径", Text = task.Log ?? "", PlaceholderText = "logs/example.log", MaxLength = 120 };
         var content = new StackPanel { Spacing = 10 };
         content.Children.Add(enabled);
         content.Children.Add(Text(13, "读取工作区 scripts 中已有的单个 .log 文件。原始归档保留在工作区。"));

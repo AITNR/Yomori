@@ -161,7 +161,7 @@ public sealed partial class WorkspaceAgent : IDisposable
                     children.Add(new SubtaskConfig { Id = child.Id, Kind = SubtaskConfig.ScriptKind, Name = child.Name,
                         ScriptPath = sub, Args = child.Args, DelaySeconds = child.DelaySeconds });
                 }
-                if (step.Log != null && _workspace.LogPath(Path.GetFileName(step.Log)) != step.Log)
+                if (step.Log != null && _workspace.LogPath(_workspace.LogKey(step.Log)) != step.Log)
                     return new("failed", null, "日志位置已改变，未派发。");
                 command.Tasks.Add(new TaskConfig { ScriptPath = file, Name = step.Name, ChannelId = Channel, Subtasks = children,
                     UseArgs = step.Args.Length != 0, Args = step.Args,

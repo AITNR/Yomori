@@ -45,7 +45,7 @@ public sealed class WorkspaceLogs(Workspace workspace)
     internal async Task<Completion> FollowAsync(Work work, int index, Launch step, Func<Task<Completion>> launch)
     {
         if (step.Log == null) return await launch();
-        var path = workspace.LogPath(Path.GetFileName(step.Log));
+        var path = workspace.LogPath(workspace.LogKey(step.Log));
         if (path != step.Log) return new("failed", null, "脚本日志位置已改变。");
         ExternalLogTail? tail = null;
         try
@@ -69,7 +69,7 @@ public sealed class WorkspaceLogs(Workspace workspace)
                     while (true)
                     {
                         var done = process.IsCompleted;
-                        Workspace.CheckPath(path);
+                        if (workspace.LogPath(workspace.LogKey(path)) != path) break;
                         var lines = done ? tail.Drain(step.Source?.Keywords) : tail.Poll(step.Source?.Keywords);
                         Append(work, lines.Select(line => new ScriptLine(work.Channel, step.Name, line.PanelText, line.PanelKind.ToString(), line.SourceTime)));
                         if (done) break;

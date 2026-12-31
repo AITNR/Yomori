@@ -543,7 +543,7 @@ internal sealed partial class HostState : IDisposable
             tasks.Skip(offset).Take(Protocol.PageSize).Select(t => new TaskInfo(t.Id, t.Task.Name, t.Task.Enabled,
                 t.Version, _workspace.ProgramKey(t.Task.ScriptPath), t.Task.Subtasks.Select(child =>
                     new ChildInfo(child.Id, child.Name, child.Enabled, child.Kind, child.DelaySeconds, _workspace.ProgramKey(child.ScriptPath))).ToArray(),
-                t.Task.TimeoutMinutes, t.Task.ExternalLogActive ? Path.GetFileName(t.Task.ExternalLogPath) : null,
+                t.Task.TimeoutMinutes, t.Task.ExternalLogActive ? _workspace.LogKey(t.Task.ExternalLogPath) : null,
                 new LogSettings(t.Task.ExternalLogEncoding, t.Task.ExternalLogView, t.Task.ExternalLogKeywordsText,
                     t.Task.ExternalLogFollowTail), t.Task.TimeoutAction, t.Task.WaitMode)).ToArray(),
             slots.Skip(offset).Take(Protocol.PageSize).Select(ProjectSlot).ToArray(),

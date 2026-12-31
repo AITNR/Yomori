@@ -572,19 +572,27 @@ try:
 
     local_edit("automatic", Enabled=False)
     parent = local_edit("save-task", Name="parent", Executable="HostWorker.exe")["ObjectId"]
-    test_log = scripts / "fixture.log"
+    log_key = "测试 日志/fixture.log"
+    test_log = scripts / log_key
+    test_log.parent.mkdir()
     test_log.write_text("before-start\n", encoding="utf8")
-    local_edit("task-log", Target=parent, Name="../fixture.log", Enabled=True, error="rejected")
+    alias = scripts / "alias.log"
+    alias.hardlink_to(test_log)
+    for bad in ("../fixture.log", "测试 日志/../测试 日志/fixture.log", str(test_log), "alias.log", log_key):
+        local_edit("task-log", Target=parent, Name=bad, Enabled=True, error="rejected")
+    alias.unlink()
+    for bad in ("测试 日志/../测试 日志/fixture.log", str(test_log), "测试 日志//fixture.log"):
+        local_edit("task-log", Target=parent, Name=bad, Enabled=True, error="rejected")
     log_options = dict(Encoding="gbk", View="raw", Keywords="日志,日志", FollowTail=False)
-    local_edit("task-log", Target=parent, Name=test_log.name, Enabled=True, LogOptions=dict(log_options, Encoding="unknown"), error="rejected")
+    local_edit("task-log", Target=parent, Name=log_key, Enabled=True, LogOptions=dict(log_options, Encoding="unknown"), error="rejected")
     log_op = uuid.uuid4().hex
-    local_edit("task-log", Target=parent, Name=test_log.name, Enabled=True, LogOptions=log_options, op=log_op)
+    local_edit("task-log", Target=parent, Name=log_key, Enabled=True, LogOptions=log_options, op=log_op)
     assert call("snapshot")["Snapshot"]["Tasks"][0]["LogOptions"] == dict(log_options, Keywords="日志")
     local_edit("undo", Target=log_op)
     assert call("snapshot")["Snapshot"]["Tasks"][0]["Log"] is None
-    local_edit("task-log", Target=parent, Name=test_log.name, Enabled=True,
+    local_edit("task-log", Target=parent, Name=log_key, Enabled=True,
                LogOptions=dict(Encoding="gbk", View="panel", Keywords="", FollowTail=True))
-    assert call("snapshot")["Snapshot"]["Tasks"][0]["Log"] == test_log.name
+    assert call("snapshot")["Snapshot"]["Tasks"][0]["Log"] == log_key
     local_edit("timeout", Target=parent, Seconds=59, error="rejected")
     local_edit("timeout", Target=parent, Seconds=60)
     assert call("snapshot")["Snapshot"]["Tasks"][0]["TimeoutMinutes"] == 1
@@ -797,8 +805,8 @@ try:
     path_op = uuid.uuid4().hex
     paths = dict(Target=argument_task, Channel="", Version=call("snapshot")["Snapshot"]["Profile"]["Version"])
     local_edit("task-paths", **paths, Executable="../SecondStep.exe", Enabled=True, error="rejected")
-    local_edit("task-paths", **paths, Executable="SecondStep.exe", Name=test_log.name, Enabled=True, op=path_op)
-    assert call("read-task-paths", **paths, Revision=argument_state()[0])["Paths"] == dict(Program="SecondStep.exe", Log=test_log.name, Changed=False)
+    local_edit("task-paths", **paths, Executable="SecondStep.exe", Name=log_key, Enabled=True, op=path_op)
+    assert call("read-task-paths", **paths, Revision=argument_state()[0])["Paths"] == dict(Program="SecondStep.exe", Log=log_key, Changed=False)
     bound = call("read-arguments", Target=argument_task, Channel="", Revision=argument_state()[0])["Arguments"]
     assert bound["Program"] == "SecondStep.exe" and not bound["Approved"]
     local_edit("start", Target=argument_slot, error="rejected")

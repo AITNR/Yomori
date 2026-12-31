@@ -97,15 +97,29 @@ public sealed class Workspace : IDisposable
         if ((File.Exists(path) || Directory.Exists(path)) && File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))
             throw new UnauthorizedAccessException("工作区不允许重解析点。");
     }
+    public string LogKey(string path) => Path.IsPathFullyQualified(path) &&
+        path.StartsWith(Scripts + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+        ? path[(Scripts.Length + 1)..].Replace('\\', '/') : Path.GetFileName(path);
+
     public string LogPath(string? name)
     {
         CheckPath(Scripts);
-        if (string.IsNullOrWhiteSpace(name) || name.Length > 120 || name != Path.GetFileName(name) ||
-            name.IndexOfAny(Path.GetInvalidFileNameChars()) != -1 || !name.EndsWith(".log", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("请填写 scripts 内的单个 .log 文件名。");
-        var path = Path.Combine(Scripts, name);
-        CheckPath(path);
+        if (string.IsNullOrWhiteSpace(name) || name.Length > 120 || !name.EndsWith(".log", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("请填写 scripts 内已有的 .log 相对路径。");
+        var path = Scripts;
+        foreach (var part in name.Replace('\\', '/').Split('/'))
+        {
+            if (part.Length == 0 || part.EndsWith('.') || part.EndsWith(' ') ||
+                part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+                System.Text.RegularExpressions.Regex.IsMatch(part, @"^(CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]) *(\.|$)",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant))
+                throw new InvalidOperationException("日志路径含无效目录或文件名。");
+            path = Path.Combine(path, part);
+            CheckPath(path);
+        }
         if (!File.Exists(path)) throw new InvalidOperationException("请先确认工作区日志文件存在。");
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        _ = Identity(file);
         return path;
     }
     public string ProgramPath(string? name)
