@@ -685,6 +685,31 @@ def legacy_cleanup_checks(task, slot):
     print("PASS dormant cleanup preserved, explicit conversion and undo, no game process touched", flush=True)
 
 
+def undo_head_check():
+    path = root / "calendar-undo.json"
+    original = path.read_bytes()
+    stat = path.stat()
+    current = call("snapshot")["Snapshot"]["LastEdit"]
+    assert current and current == json.loads(original)["Steps"][-1]["Operation"]
+    replacement = str(uuid.uuid4())
+    changed = original.replace(current.encode(), replacement.encode())
+    assert len(changed) == len(original) and changed != original
+    try:
+        path.write_bytes(changed)
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        assert call("snapshot")["Snapshot"]["LastEdit"] == replacement
+        stale = json.loads(changed)
+        stale["Revision"] -= 1
+        path.write_bytes(json.dumps(stale).encode())
+        assert call("snapshot")["Snapshot"]["LastEdit"] is None
+        path.unlink()
+        assert call("snapshot")["Snapshot"]["LastEdit"] is None
+    finally:
+        path.write_bytes(original)
+    assert call("snapshot")["Snapshot"]["LastEdit"] == current
+    print("PASS undo head reloads equal length and timestamp replacement, stale revision, missing and restored stack", flush=True)
+
+
 def concurrent_control_checks():
     from concurrent.futures import ThreadPoolExecutor
     import threading
@@ -1040,6 +1065,7 @@ try:
         slot = local_edit("save-slot", Name=task)["ObjectId"]
         archive_checks(task, slot)
         legacy_cleanup_checks(task, slot)
+        undo_head_check()
         concurrent_control_checks()
         close()
         replay_checks(task, slot, scripts / "ui-lifecycle.flag")

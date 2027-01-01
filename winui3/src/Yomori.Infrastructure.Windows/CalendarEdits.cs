@@ -22,7 +22,26 @@ public sealed partial class LocalCalendar
         }
         return new(revision, []);
     }
-    public Guid? LastEdit(long revision) => UndoAt(revision).Steps.LastOrDefault()?.Operation;
+    // Snapshot polling only needs the newest operation. Compare the actual bytes, including
+    // same-length replacements with preserved timestamps. Edits still load the full stack.
+    private (byte[] Digest, long Revision, Guid? Operation)? _undoHead;
+    public Guid? LastEdit(long revision)
+    {
+        var path = UndoPath;
+        if (!File.Exists(path)) return null;
+        Workspace.CheckPath(path);
+        using var stream = File.OpenRead(path);
+        Span<byte> digest = stackalloc byte[32];
+        SHA256.HashData(stream, digest);
+        if (_undoHead is not { } head || !digest.SequenceEqual(head.Digest))
+        {
+            stream.Position = 0;
+            var state = JsonSerializer.Deserialize<UndoState>(stream) ?? throw new InvalidDataException("撤销记录为空。");
+            head = (digest.ToArray(), state.Revision, state.Steps.Count <= 20 ? state.Steps.LastOrDefault()?.Operation : null);
+            _undoHead = head;
+        }
+        return head.Revision == revision ? head.Operation : null;
+    }
     public string? Edit(Guid operation, long revision, string method, string? target, string? name,
         string? executable, string? time, bool? enabled, string channel, string? scope, string? fromChannel, int? index, int? destination, int? seconds, string? child, Yomori.Contracts.LogSettings? logOptions = null, string? configVersion = null, string? finishGeneration = null)
     {
