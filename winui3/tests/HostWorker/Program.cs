@@ -1,4 +1,4 @@
-// Only the CI-created directory contains this marker. No network or child processes.
+// Only the isolated test directory has this marker. The cleanup fixture starts an identical copy.
 if (!File.Exists("fixture.flag")) return 2;
 if (args is ["--workspace-fixture", "two words"])
 {
@@ -8,6 +8,27 @@ if (args is ["--workspace-fixture", "two words"])
     return 0;
 }
 if (args.Length != 0) return 2;
+if (File.Exists("cleanup.fixture"))
+{
+    var image = Path.GetFileNameWithoutExtension(Environment.ProcessPath);
+    if (image == "CleanupLauncher")
+    {
+        string target = Path.Combine(AppContext.BaseDirectory, "CleanupGame.exe");
+        if (!File.ReadAllBytes(Environment.ProcessPath!).AsSpan().SequenceEqual(File.ReadAllBytes(target))) return 2;
+        using var child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(target) { UseShellExecute = false });
+        if (child == null) return 3;
+        File.WriteAllText("cleanup-child.pid", child.Id.ToString());
+        for (int i = 0; i < 100 && !File.Exists($"ready-{child.Id}"); ++i) await Task.Delay(50);
+        return File.Exists($"ready-{child.Id}") ? 0 : 4;
+    }
+    if (image == "CleanupGame")
+    {
+        File.WriteAllText($"ready-{Environment.ProcessId}", "");
+        for (int i = 0; i < 600 && !File.Exists("cleanup-finish.flag"); ++i) await Task.Delay(100);
+        File.WriteAllText($"natural-{Environment.ProcessId}", "");
+        return 0;
+    }
+}
 if (Path.GetFileNameWithoutExtension(Environment.ProcessPath) is "FirstStep" or "SecondStep")
 {
     File.AppendAllText("children.txt", Path.GetFileNameWithoutExtension(Environment.ProcessPath) + Environment.NewLine);

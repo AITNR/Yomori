@@ -587,7 +587,7 @@ internal sealed partial class HostState : IDisposable
                 case "surface-prepare": case "surface-connect":
                 case "complete-wizard": case "profile": case "configure-channel": case "channel-target": case "remove-channel": case "open-desktop":
                 case "copy-slot": case "copy-task": case "edit-wait":
-                case "append-wait": case "toggle-entry": case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "wait-keep-game": case "remove-watchdog": case "task-picture": case "task-paths": case "task-log": case "arguments":
+                case "append-wait": case "toggle-entry": case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "wait-keep-game": case "task-game": case "remove-watchdog": case "task-picture": case "task-paths": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue": case "queue-finish":
                 case "undo": case "archive-task": case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
                 case "save-task": case "save-slot": case "automatic": case "settings": case "read-notice": case "start":
@@ -724,9 +724,12 @@ internal sealed partial class HostState : IDisposable
                     return Describe(id, entry);
                 case "save-task": case "save-slot": case "automatic": case "undo":
                 case "copy-slot": case "copy-task": case "edit-wait":
-                case "append-wait": case "toggle-entry": case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "wait-keep-game": case "remove-watchdog": case "task-picture": case "task-paths": case "task-log": case "arguments":
+                case "append-wait": case "toggle-entry": case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "wait-keep-game": case "task-game": case "remove-watchdog": case "task-picture": case "task-paths": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue": case "queue-finish":
                 case "archive-task": case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
+                    if (c.Method == "task-game" && (!_allowLocal || _config.WizardPending || c.Channel != "" ||
+                        McpMode == "write" || c.Child != null || _packages.Busy))
+                        throw new InvalidOperationException("请完成引导、授权本机运行并关闭外部写入，选择本机脚本后重试。");
                     key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled,
                         c.Channel ?? "", c.Scope, c.FromChannel, c.Index, c.Destination, c.Seconds, c.Child, c.LogOptions, c.Version, c.FinishGeneration);
                     break;

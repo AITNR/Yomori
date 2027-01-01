@@ -15,6 +15,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
     private readonly CalendarStore _store = new(Path.Combine(workspace.Root, "daily_orchestration.v2.json"));
     private readonly CalendarScheduler _scheduler = new();
     private bool _running;
+    private readonly Dictionary<string, (long Version, string Script, string Game)> _gameGrants = [];
     public CalendarDocument Read() => _store.Read();
     public long Revision => Read().Revision;
     public string SaveTask(long revision, string? id, string? name, string? executable)
@@ -234,8 +235,16 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
                     throw new InvalidOperationException("请连接同一通道的 FreeRDP AVC444 画面并开启后台画面静止提醒，再预检。");
                 pictureSeconds = task.PreviewStallSeconds is >= 60 and <= 3600 ? task.PreviewStallSeconds.Value : 60;
             }
+            string? cleanup = null;
             if (task.UsesScriptExitCleanup)
-                throw new InvalidOperationException("此任务要求脚本退出后关闭游戏。请在原入口运行，或在「设置脚本等待方式」中确认保留游戏。");
+            {
+                if (channel.Length != 0 || !_gameGrants.TryGetValue(item.Id, out var gameGrant) ||
+                    gameGrant != (item.Version, task.ScriptPath, task.GameProcess))
+                    throw new InvalidOperationException("请在「本机退出清理」核对本次运行的游戏程序。通道任务请使用原入口，或在「设置脚本等待方式」中确认保留游戏。");
+                cleanup = _workspace.ApprovedPath(gameGrant.Game);
+                if (string.Equals(cleanup, task.ScriptPath, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("清理目标不能是脚本本身。");
+            }
             var path = _workspace.ApprovedPath(_workspace.ProgramKey(task.ScriptPath));
             if (!string.Equals(task.ScriptPath, path, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("脚本不在当前工作区。");
@@ -294,7 +303,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
                 throw new InvalidOperationException("已授权的启动命令不含指定关键词，请核对程序路径和参数。");
             steps.Add(new(path, task.TimeoutMinutes, 0, task.Name, children, log, arguments,
                 log == null ? null : new LogSource(task.ExternalLogEncoding, task.ExternalLogView, task.ExternalLogKeywords.ToArray(),
-                    task.ExternalLogFollowTail, task.LaunchPresetId, task.ExternalLogPattern), task.TimeoutAction, task.WaitMode, monitor, keyword, pictureSeconds));
+                    task.ExternalLogFollowTail, task.LaunchPresetId, task.ExternalLogPattern), task.TimeoutAction, task.WaitMode, monitor, keyword, pictureSeconds, cleanup));
         }
         if (steps.Count == 0) throw new InvalidOperationException("没有启用的任务。");
         return new(batch, slot, "", steps, channel, generation, channel.Length == 0 ? null : Guid.NewGuid().ToString("N"),

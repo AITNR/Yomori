@@ -739,6 +739,64 @@ def concurrent_control_checks():
           "max_ms", timings[-1] / 1e6, flush=True)
 
 
+def owned_cleanup_check():
+    import ctypes
+    from ctypes import wintypes
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.OpenProcess.restype = wintypes.HANDLE
+    api.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    api.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    api.CloseHandle.argtypes = (wintypes.HANDLE,)
+    def exited(pid):
+        handle = api.OpenProcess(0x100000, False, pid)
+        if not handle:
+            assert ctypes.get_last_error() == 87
+            return True
+        try:
+            return api.WaitForSingleObject(handle, 0) == 0
+        finally:
+            api.CloseHandle(handle)
+    launcher, game = "CleanupLauncher.exe", "CleanupGame.exe"
+    for name in (launcher, game):
+        shutil.copyfile(scripts / "HostWorker.exe", scripts / name)
+    (scripts / "cleanup.fixture").touch()
+    boot()
+    task = local_edit("save-task", Name="job fixture", Executable=launcher)["ObjectId"]
+    slot = local_edit("save-slot", Name=task)["ObjectId"]
+    grant = dict(Target=task, Name="confirm-owned-game", Enabled=True, Executable=game, Channel="")
+    for bad in (dict(Enabled=False), dict(Executable=launcher), dict(Channel="test"), dict(Executable="../bad.exe")):
+        local_edit("task-game", **dict(grant, **bad), error="rejected")
+    local_edit("task-game", **grant)
+    with subprocess.Popen([str(scripts / game)], cwd=scripts) as other:
+        try:
+            until(lambda: (scripts / f"ready-{other.pid}").exists(), bool)
+            run = local_edit("start", Target=slot)["Run"]
+            result = until(lambda: call("operation", Operation=run["Operation"])["Run"], lambda r: r["State"] != "running")
+            assert result["State"] == "completed", result
+            pid = int((scripts / "cleanup-child.pid").read_text())
+            assert pid != other.pid and exited(pid) and not (scripts / f"natural-{pid}").exists()
+            assert other.poll() is None
+        finally:
+            (scripts / "cleanup-finish.flag").touch()
+            other.wait(10)
+    assert other.returncode == 0 and (scripts / f"natural-{other.pid}").exists()
+    close()
+    boot()
+    def blocked():
+        view = call("snapshot")["Snapshot"]
+        row, = call("preflight", Target=slot, Revision=view["Revision"], Scope=view["TodayKey"], Version=view["Profile"]["Version"])["Checks"]
+        assert "本机退出清理" in row["Problem"], row
+    blocked()
+    local_edit("task-game", **grant)
+    change = uuid.uuid4().hex
+    local_edit("timeout", Target=task, Seconds=60, op=change)
+    blocked()
+    local_edit("undo", Target=change)
+    blocked()
+    close()
+    print("PASS job cleanup owned child only, same image outside job survives, restart and edit revoke", flush=True)
+
+
 def locked_terminal_check():
     # Windows open without delete sharing prevents atomic replacement of only this journal.
     boot()
@@ -988,6 +1046,7 @@ try:
         close()
         local_dispatch_checks(task)
         sky_checks(root)
+        owned_cleanup_check()
         locked_terminal_check()
         raise SystemExit(0)
     assert subprocess.run(command + ["--allow-input"], timeout=12).returncode == 2

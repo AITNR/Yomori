@@ -56,7 +56,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
                     result = new("completed", null, null);
                 }
                 else result = await log.Panel.FollowAsync(work, i + 1, step, () => RunProcessAsync(work.Batch, step.File, step.Args, step.TimeoutMinutes, stop,
-                    (process, token) => ChildrenAsync(work, i + 1, step, process, token), step.TimeoutAction, step.WaitMode, step.MonitorPath, step.MonitorKeyword, step.Children));
+                    (process, token) => ChildrenAsync(work, i + 1, step, process, token), step.TimeoutAction, step.WaitMode, step.MonitorPath, step.MonitorKeyword, step.Children, step.CleanupTarget));
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { result = new("stopped", null, null); }
             catch (Exception) { result = new("uncertain", null, "请核实程序退出和子任务清理结果。"); }
@@ -198,7 +198,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
 
     private async Task<Completion> RunProcessAsync(string batch, string file, string arguments, int timeout, CancellationToken stop,
         Func<Process, CancellationToken, Task<Completion?>>? children = null, string timeoutAction = TimeoutActions.StopAll,
-        string waitMode = WaitModes.DirectProcess, string? monitorPath = null, string? keyword = null, IReadOnlyList<Child>? steps = null)
+        string waitMode = WaitModes.DirectProcess, string? monitorPath = null, string? keyword = null, IReadOnlyList<Child>? steps = null, string? cleanup = null)
     {
         var path = workspace.ApprovedPath(workspace.ProgramKey(file));
         if (!string.Equals(path, file, StringComparison.OrdinalIgnoreCase)) return new("failed", null, "任务目标已改变。");
@@ -213,10 +213,14 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
                 return new("failed", null, "目标程序已在运行或无法确认其身份，未启动脚本。");
             stop.ThrowIfCancellationRequested();
         }
-        using var process = new Process { StartInfo = new ProcessStartInfo(path)
+        if (cleanup != null && (waitMode != WaitModes.DirectProcess || workspace.ApprovedPath(Path.GetFileName(cleanup)) != cleanup))
+            return new("failed", null, "退出清理目标发生变化，未启动脚本。");
+        using var job = cleanup == null ? null : new ScriptProcessJob();
+        var info = new ProcessStartInfo(path)
         {
             UseShellExecute = false, Arguments = arguments, WorkingDirectory = Path.GetDirectoryName(path)!
-        }};
+        };
+        Process process;
         // A prior script or wait can outlive preflight. Hold the approved inputs through
         // process creation, then independently pin them again when each replay fires.
         List<Workspace.ReplayFiles>? pins = null;
@@ -237,7 +241,8 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
                 }
             }
             stop.ThrowIfCancellationRequested();
-            if (!process.Start()) return new("failed", null, "无法启动目标。");
+            process = job == null ? Process.Start(info)! : job.Start(info);
+            if (process == null) return new("failed", null, "无法启动目标。");
         }
         catch (System.ComponentModel.Win32Exception e)
         {
@@ -247,6 +252,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
         {
             if (pins != null) foreach (var pin in pins) pin.Dispose();
         }
+        using var ownedProcess = process;
         try { log.Remember(batch, process); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or
             System.ComponentModel.Win32Exception or System.Text.Json.JsonException)
@@ -305,6 +311,8 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
                 return failure;
             }
             await parentExit;
+            if (job != null && !stop.IsCancellationRequested && !job.CloseTarget(cleanup!, stop))
+                return new("uncertain", process.ExitCode, "脚本已退出，无法确认本次启动的游戏进程已关闭。请核对后再继续。");
             return process.ExitCode == 0 ? new("completed", 0, null) : new("failed", process.ExitCode, "本机程序返回非零退出码。");
         }
         catch (OperationCanceledException) when (limit.IsCancellationRequested)

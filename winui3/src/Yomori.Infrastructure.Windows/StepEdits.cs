@@ -91,6 +91,14 @@ public sealed partial class LocalCalendar
             else parent.WaitProcessName = "";
             parent.WaitMode = name;
         }
+        else if (method == "task-game")
+        {
+            if (name != "confirm-owned-game" || enabled != true || parent.WaitMode != WaitModes.DirectProcess ||
+                string.IsNullOrWhiteSpace(executable) || Path.GetFileName(executable) != executable)
+                throw new InvalidOperationException("请选择等待脚本退出的任务，并确认另一个工作区游戏程序。");
+            parent.GameProcess = executable;
+            parent.CloseGameOnScriptExit = true;
+        }
         else if (method == "remove-watchdog")
         {
             if (!parent.EnableWatchdog || enabled != false || name != "confirm-remove" || child != null)

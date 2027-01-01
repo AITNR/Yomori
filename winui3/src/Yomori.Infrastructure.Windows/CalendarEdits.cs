@@ -28,6 +28,15 @@ public sealed partial class LocalCalendar
     {
         var before = Read();
         if (before.Revision != revision) throw new InvalidOperationException("编排已改变，请刷新。");
+        if (method == "task-game")
+        {
+            var selected = ResolvePaths(before, ScriptDefinition(before, target), "");
+            var script = _workspace.ApprovedPath(_workspace.ProgramKey(selected.Task.ScriptPath));
+            if (!string.Equals(script, selected.Task.ScriptPath, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(script, _workspace.ApprovedPath(executable), StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrEmpty(executable) || executable.Trim() != executable || executable.IndexOfAny([',', ';', '，', '；', '|']) >= 0)
+                throw new InvalidOperationException("请重新核对本机脚本和游戏程序，仅可选择另一个独立程序。");
+        }
         var undo = UndoAt(revision);
         before.Runs.Clear();
         string? result = target;
@@ -77,7 +86,7 @@ public sealed partial class LocalCalendar
                 }
                 Persist(doc, revision);
                 break;
-            case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "wait-keep-game": case "remove-watchdog": case "task-picture": case "task-log": case "arguments":
+            case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "wait-keep-game": case "task-game": case "remove-watchdog": case "task-picture": case "task-log": case "arguments":
                 EditStep(revision, method, target, child, name, executable, seconds, enabled, destination, logOptions);
                 break;
             case "archive-task":
@@ -132,10 +141,20 @@ public sealed partial class LocalCalendar
         if (method is "undo" or "import-calendar") _replays.Clear();
         else _replays.RemoveWhere(g => g.Task == target);
         if (method is "undo" or "import-calendar") _grants.Clear();
-        else if (method is "arguments" or "save-task" or "archive-task" or "delete-task" or "save-child" or "save-replay" or "delete-child" or "move-child" or "task-paths" or "timeout" or "wait-mode" or "wait-keep-game" or "remove-watchdog" or "task-picture" or "task-log")
+        else if (method is "arguments" or "save-task" or "archive-task" or "delete-task" or "save-child" or "save-replay" or "delete-child" or "move-child" or "task-paths" or "timeout" or "wait-mode" or "wait-keep-game" or "task-game" or "remove-watchdog" or "task-picture" or "task-log")
             _grants.RemoveWhere(g => g.Task == target);
         // If interrupted here, a mismatched stack cannot overwrite the newer calendar.
         Workspace.Save(UndoPath, new UndoState(checked(revision + 1), undo.Steps));
+        if (method is "undo" or "import-calendar") _gameGrants.Clear();
+        else if (target != null && method == "task-paths") _gameGrants.Remove(target);
+        if (method == "task-game")
+        {
+            var saved = Read();
+            var item = ResolvePaths(saved, saved.Library.Single(t => t.Id == target), "");
+            if (saved.Revision != revision + 1 || item.Task.GameProcess != executable || !item.Task.UsesScriptExitCleanup)
+                throw new InvalidDataException("目标配置已变化，请重新核对。");
+            _gameGrants[item.Id] = (item.Version, item.Task.ScriptPath, executable!);
+        }
         return result;
     }
     public (string Digest, int Tasks, int Slots, string[] Channels) PreviewImport()
