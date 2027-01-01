@@ -685,7 +685,6 @@ internal sealed partial class HostState : IDisposable
                 c.Version != _config.Version || c.Scope != _calendar.Read().EffectiveScope(today))
                 return Failure(id, "revision", "calendar", "今天的日期、规则或通道已改变。", "请重新核对今日安排。");
         }
-        CancelAutoExit();
         var entry = new Entry(intent, "pending");
         try { Save(entry); } // Must be durable before any side effect.
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -694,6 +693,7 @@ internal sealed partial class HostState : IDisposable
         }
         try
         {
+            CancelAutoExit();
             string? key = c.Target;
             switch (c.Method)
             {

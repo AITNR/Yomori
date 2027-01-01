@@ -694,9 +694,27 @@ def locked_terminal_check():
     boot()
     task = local_edit("save-task", Name="journal fixture", Executable="HostWorker.exe")["ObjectId"]
     slot = local_edit("save-slot", Name=task)["ObjectId"]
-    revision = call("snapshot")["Snapshot"]["Revision"]
+    profile = call("snapshot")["Snapshot"]["Profile"]
+    local_edit("profile", Target="auto-exit", Version=profile["Version"], Enabled=True)
+    finish.touch()
+    first = local_edit("start", Target=slot)["Run"]
+    pending = until(lambda: call("snapshot")["Snapshot"], lambda v: v["AutoExitBatch"] == first["Batch"])
     prior, op = count(), uuid.uuid4().hex
     journal = root / "operations" / (op + ".json")
+    # An existing directory prevents publication without changing ACLs or filling a disk.
+    journal.mkdir()
+    try:
+        fault = write("start", pending["Revision"], Target=slot, op=op, error="storage")["Error"]
+        assert fault["Stage"] == "journal" and not list(journal.parent.glob(journal.name + ".*.tmp"))
+        assert call("snapshot")["Snapshot"]["AutoExitBatch"] == first["Batch"]
+        call("operation", Operation=op, error="unknown")
+        assert count() == prior
+    finally:
+        journal.rmdir()
+    call("cancel-auto-exit", Target=first["Batch"], epoch=pending["Position"]["Epoch"])
+    local_edit("profile", Target="auto-exit", Version=pending["Profile"]["Version"], Enabled=False)
+    revision = call("snapshot")["Snapshot"]["Revision"]
+    print("PASS failed admission journal preserves auto-exit, no launch or temporary file", flush=True)
     finish.unlink(missing_ok=True)
     try:
         run = write("start", revision, Target=slot, op=op)["Run"]
