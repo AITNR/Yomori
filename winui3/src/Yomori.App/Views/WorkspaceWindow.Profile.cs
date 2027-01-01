@@ -70,6 +70,7 @@ internal sealed partial class WorkspaceWindow
         panel.Children.Add(Text(13, "每条通道结束后写入一条工作区通知。整批通知可单独设置。"));
         panel.Children.Add(_notifications);
         panel.Children.Add(Text(13, "开启后，批次结束会写入此工作区的通知历史。"));
+        AddSkyPreferences(Section("skydive", "Skydive"));
         panel = Section("updates", "更新与下载");
         panel.Children.Add(_releaseChannel);
         panel.Children.Add(Text(13, "仅影响此工作区检查应用更新的渠道。在脚本目录与更新中发起检查。"));
@@ -116,6 +117,7 @@ internal sealed partial class WorkspaceWindow
         foreach (var page in _pages.Values.ToArray())
             if (page.Content is FrameworkElement root) root.RequestedTheme = theme;
         RenderPolicy(profile.Policy);
+        RenderSkyPreferences(profile.Sky);
         _autoExit.IsOn = profile.AutoExit;
         _localQueue.IsOn = profile.Local;
         _scriptMirror.IsOn = profile.ScriptMirror;

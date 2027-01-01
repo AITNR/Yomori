@@ -1455,8 +1455,14 @@ def isolated_catalog():
     command.extend(["--allow-agent", "--allow-graphics"])
     config = root / "config.json"
     settings = json.loads(config.read_text(encoding="utf-8-sig"))
-    settings["skydive"] = dict(enabled=True, control_enabled=True, external_enabled=True)
+    settings.pop("skydive", None)
+    settings["skydrive"] = dict(enabled=False, control_enabled=True, external_enabled=True, voice_enabled=True, future=42)
     config.write_text(json.dumps(settings))
+
+    def sky_edit(key, **args):
+        data = call("snapshot")["Snapshot"]
+        write("profile", data["Revision"], Version=data["Profile"]["Version"], Target="sky-" + key, **args)
+        return call("snapshot")["Snapshot"]["Profile"]["Sky"]
     header = {"X-Yomori-Skydive-Client": uuid.uuid4().hex}
 
     def check_tools(expected, **headers):
@@ -1475,6 +1481,25 @@ def isolated_catalog():
         if allow_input:
             command.append("--allow-input")
         boot(False, mcp=mode)
+        if mode == "read":
+            import hashlib
+            check_tools(common, **header)
+            sky_edit("external", Enabled=True, error="rejected")
+            state = sky_edit("enabled", Enabled=True)
+            assert state["Enabled"] and not any(state[k] for k in ("Control", "External", "Voice"))
+            sky_edit("control", Enabled=True)
+            sky_edit("external", Enabled=True)
+            sky_edit("voice", Enabled=True)
+            device = "fixture-microphone-" + "a" * 260
+            state = sky_edit("device", Name=device)
+            assert state["DeviceHash"] == hashlib.sha256(device.encode()).hexdigest().upper()
+            assert device not in json.dumps(call("snapshot"))
+            sky_edit("device", Name="bad\ninput", error="rejected")
+            saved = json.loads(config.read_text(encoding="utf-8-sig"))
+            assert "skydrive" not in saved and saved["skydive"]["future"] == 42 and saved["skydive"]["microphone_id"] == device
+            assert sky_edit("device", Name="")["DeviceHash"] == ""
+            assert not sky_edit("voice", Enabled=False)["Voice"]
+            print("PASS workspace sky preferences, legacy fields, device hash and explicit grants", flush=True)
         check_tools(common | ({"stop"} if mode == "write" else set()))
         visible = read | ({"stop", "connect"} if mode == "write" else set())
         check_tools(visible | ({"input"} if allow_input else set()), **header)
@@ -1510,6 +1535,14 @@ def isolated_catalog():
         assert video(action="open", request=subscribe["request"])["result"]["isError"]
         assert not call("snapshot")["Snapshot"]["Surfaces"]
         print("PASS video reader identity, isolated preview, no pipe secret before review, idempotent close", flush=True)
+        live = frame_result(**dict(subscribe, request=uuid.uuid4().hex))["stream"]
+        state = sky_edit("control", Enabled=False)
+        assert not state["External"]
+        check_tools(common | ({"stop"} if mode == "write" else set()), **header)
+        assert not sky_edit("control", Enabled=True)["External"]
+        sky_edit("external", Enabled=True)
+        assert frame_result(action="pipe_status", stream=live) == dict(phase="revoked", stream=live, closed=True)
+        print("PASS live sky preference revokes pending reader across re-enable", flush=True)
         if allow_input:
             def pointer(**args):
                 return rpc("tools/call", dict(name="yomori_input", arguments=args), **header)

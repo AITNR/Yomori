@@ -286,7 +286,7 @@ internal sealed partial class HostState : IDisposable
             if (id == Guid.Empty || c == null || c.Gesture != null || (c.ViewerWindow != null && c.Method is not ("sky-inspect" or "sky-review" or "sky-progress")) || (c.LogOptions != null && c.Method != "task-log") || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
                 (c.Endpoint != null) != (c.Method == "channel-target") || c.Endpoint?.Account?.Length > 128 || c.Endpoint?.Host?.Length > 160 ||
                 c.Channel?.Length > 64 || c.FromChannel?.Length > 64 || c.Scope?.Length > 10 || c.Version?.Length > 64 || c.Child?.Length > 64 ||
-                c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > (c.Method is "arguments" or "grant-arguments" ? 2048 : 120) || (c.CleanupGeneration != null && (c.Method is not ("task-game" or "task-stall") || c.CleanupGeneration.Length > 180)) || (c.FinishGeneration != null && c.Method != "queue-finish") || c.FinishGeneration?.Length > 180 || c.Executable?.Length > 180 || c.Time?.Length > 5)
+                c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > (c.Method is "arguments" or "grant-arguments" ? 2048 : c is { Method: "profile", Target: "sky-device" } ? 512 : 120) || (c.CleanupGeneration != null && (c.Method is not ("task-game" or "task-stall") || c.CleanupGeneration.Length > 180)) || (c.FinishGeneration != null && c.Method != "queue-finish") || c.FinishGeneration?.Length > 180 || c.Executable?.Length > 180 || c.Time?.Length > 5)
                 return Failure(id, "invalid", "request", "无效请求。", "请核对参数。");
             if (_repairOperation.HasValue && c.Method is not ("health" or "snapshot" or "operation" or "changes" or "repair-agent" or "history" or "revoke-mcp"))
                 return Busy(id);
@@ -650,7 +650,7 @@ internal sealed partial class HostState : IDisposable
                 new(_config.Startup.Status(), _config.WizardPending, _config.UploadChoice, false, McpMode, Environment.ProcessId,
                     _started, _entries.Values.Count(Unresolved), _surfaces.Values.Sum(s => s.View.Viewers), _agent != null, DesktopAllowed, McpMode == "off" ? null : _mcpLimit?.Until,
                     _workspace.AllowReplay, _agent?.AllowRepair == true, _agent?.AllowAutoConnect == true,
-                    _agent?.AllowFinish == true, _agent?.AllowShots == true, _workspace.AllowAgentReplay), _config.AnalyzeHistory, _config.AutoExit),
+                    _agent?.AllowFinish == true, _agent?.AllowShots == true, _workspace.AllowAgentReplay), _config.AnalyzeHistory, _config.AutoExit, _config.SkyPreferences),
             _surfaces.Values.Select(PictureView).ToArray(), _allowGraphics, _packages.View, AllowInput,
             _autoExit is { } pending ? _entries[pending.Operation].Run?.Batch : null, doc.EffectiveScope(DateOnly.FromDateTime(now.DateTime)),
             archived.Skip(offset).Take(Protocol.PageSize).Select(t => new ArchivedTask(t.Id, t.Task.Name)).ToArray());
@@ -660,7 +660,7 @@ internal sealed partial class HostState : IDisposable
     private Reply Write(Guid id, Command c, bool automatic, int peer = 0)
     {
         if (c.Operation == Guid.Empty) return Failure(id, "missing-operation", "admission", "缺少操作 ID。", "请为本次意图生成唯一 ID。");
-        var intent = c.Method == "arguments" ? c with { Name = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+        var intent = c.Method == "arguments" || c is { Method: "profile", Target: "sky-device" } ? c with { Name = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
             System.Text.Encoding.UTF8.GetBytes(c.Name ?? ""))) } : c;
         if (c.Method == "wait-mode" && c.Name is "window_title" or "cmdline_keyword" && c.Executable != null)
             intent = c with { Executable = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
@@ -766,6 +766,11 @@ internal sealed partial class HostState : IDisposable
                     break;
                 case "profile":
                     _config.Edit(c.Operation, c.Target, c.Name, c.Enabled);
+                    if (c.Target?.StartsWith("sky-", StringComparison.Ordinal) == true)
+                    {
+                        ExpireSkyReview();
+                        CheckInvitation();
+                    }
                     break;
                 case "channel-target":
                     key = _config.SaveChannelTarget(c.Channel, c.Name, c.Endpoint!);

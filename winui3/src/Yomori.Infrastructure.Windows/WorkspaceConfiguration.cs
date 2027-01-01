@@ -47,6 +47,16 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
     public bool ModelInstalled => TaskLogModel.Installed;
     public bool TaskNotices => _value.Rdp.NotifyOnTaskDone;
     public bool ChannelNotices => _value.Rdp.NotifyOnChannelDone;
+    public Yomori.Contracts.SkyPreferences SkyPreferences
+    {
+        get
+        {
+            var sky = _value.Skydive;
+            return new(sky.Enabled, sky.ControlEnabled, sky.ExternalEnabled, sky.VoiceEnabled,
+                sky.MicrophoneId.Length == 0 ? "" : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                    System.Text.Encoding.UTF8.GetBytes(sky.MicrophoneId))));
+        }
+    }
     public bool ExternalSky => _value.Skydive is { Enabled: true, ControlEnabled: true, ExternalEnabled: true };
     public bool Migrated => _manager.StartupQueueUpgrade?.Backup != null;
     public string Theme => _value.Theme;
@@ -323,6 +333,23 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
             case "auto-exit" when enabled.HasValue: next.AutoExitAfterDone = enabled.Value; break;
             case "script-mirror" when enabled.HasValue: next.PreferMirrorChyanForScripts = enabled.Value; break;
             case "update-channel" when name is UpdateChannels.Stable or UpdateChannels.Beta: next.UpdateChannel = name; break;
+            case "sky-enabled" when enabled.HasValue:
+                if (next.Skydive.Enabled != enabled.Value || !enabled.Value) next.Skydive.ControlEnabled = next.Skydive.ExternalEnabled = next.Skydive.VoiceEnabled = false;
+                next.Skydive.Enabled = enabled.Value;
+                break;
+            case "sky-control" when enabled.HasValue && (!enabled.Value || next.Skydive.Enabled):
+                if (next.Skydive.ControlEnabled != enabled.Value || !enabled.Value) next.Skydive.ExternalEnabled = false;
+                next.Skydive.ControlEnabled = enabled.Value;
+                break;
+            case "sky-external" when enabled.HasValue && (!enabled.Value || next.Skydive is { Enabled: true, ControlEnabled: true }):
+                next.Skydive.ExternalEnabled = enabled.Value;
+                break;
+            case "sky-voice" when enabled.HasValue && (!enabled.Value || next.Skydive.Enabled):
+                next.Skydive.VoiceEnabled = enabled.Value;
+                break;
+            case "sky-device" when enabled == null && name is { Length: <= 512 } && !name.Any(char.IsControl):
+                next.Skydive.MicrophoneId = name;
+                break;
             case "history-model" when enabled.HasValue:
                 if (enabled.Value && (!AnalyzeLogs || !ModelInstalled)) throw new InvalidOperationException("请先开启可用的 GPU 日志模型。");
                 next.UseTaskLogModelForErrors = enabled.Value;
