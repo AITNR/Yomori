@@ -1479,6 +1479,18 @@ def isolated_catalog():
         visible = read | ({"stop", "connect"} if mode == "write" else set())
         check_tools(visible | ({"input"} if allow_input else set()), **header)
         if allow_input:
+            def pointer(**args):
+                return rpc("tools/call", dict(name="yomori_input", arguments=args), **header)
+
+            point = dict(action="start", request=uuid.uuid4().hex, width=1920, height=1080, x=960, y=540)
+            for invalid in (dict(width=3840, x=0), dict(width=8193), dict(x=-1), dict(y=1080), dict(key="up")):
+                assert pointer(**dict(point, **invalid))["error"]["code"] == -32602
+            pending = json.loads(pointer(**point)["result"]["content"][0]["text"])
+            assert pending["scope"] == "foreground_click" and pending["phase"] == "pending_local_preview"
+            assert pointer(action="execute", review=pending["review"])["result"]["isError"]
+            cancelled = pointer(action="stop", review=pending["review"])["result"]
+            assert json.loads(cancelled["content"][0]["text"])["phase"] == "cancelled"
+            print("PASS 1080p click admission, unrepresentable 4K edge and no unapproved execution", flush=True)
             snap = call("snapshot")["Snapshot"]
             invite = dict(action="request", request=uuid.uuid4().hex, channel="test", mode="mstscax_capture", disconnect=False)
             entry = connect(**invite)
