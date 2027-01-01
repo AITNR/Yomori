@@ -17,15 +17,29 @@ try {
     Copy-Item -LiteralPath $PSCommandPath,'winui3/tests/conditional_queue_wire_smoke.py','winui3/tests/check_backend.py','winui3/tests/host_split_texture.cpp' -Destination $out
     $env:TEMP = $env:TMP = (New-Item -ItemType Directory -Path "$out/temp").FullName
     $env:http_proxy = $env:https_proxy = 'http://127.0.0.1:7897'
+    # LocalPipe compares the full entry assembly version, including the Git revision.
+    $version = dotnet msbuild winui3/src/Yomori.App/Yomori.App.csproj -nologo -p:Configuration=Release -p:RuntimeIdentifier=win-x64 -getProperty:Version
+    if (!$version -or $version -is [array]) { throw 'Cannot resolve the local WinUI version.' }
     foreach ($item in @(@('src/Yomori.Host','backend/server'), @('src/Yomori.Control','backend/client'),
                         @('tests/HostWorker','worker'), @('tests/PackageRecoveryChecks','package'),
                         @('tests/HostSplitChecks','probe/host'), @('tests/HostSplitClient','probe/client'))) {
         $project, $folder = $item
-        dotnet publish "winui3/$project" -c Release --no-self-contained -o "$out/$folder" *> "$out/$(Split-Path $project -Leaf).log"
+        $properties = @(if ($folder.StartsWith('backend/')) { "-p:Version=$version" })
+        dotnet publish "winui3/$project" -c Release @properties --no-self-contained -o "$out/$folder" *> "$out/$(Split-Path $project -Leaf).log"
         Write-Output "Built $project"
     }
     dotnet build winui3/src/Yomori.App/Yomori.App.csproj -c Release -r win-x64 -p:PlatformTarget=x64 *> "$out/winui.log"
     Copy-Item -LiteralPath 'winui3/src/Yomori.App/bin/Release/net8.0-windows10.0.19041.0/win-x64' -Destination "$out/ui" -Recurse
+    $entryPoints = Get-Item -LiteralPath "$out/ui/Yomori.dll", "$out/backend/server/Yomori.Host.dll", "$out/backend/client/Yomori.Control.dll"
+    $versions = @($entryPoints.VersionInfo.ProductVersion | Sort-Object -Unique)
+    if ($versions.Count -ne 1 -or !$versions[0].EndsWith("+$sha")) {
+        throw "Unpaired workspace builds: $versions"
+    }
+    foreach ($folder in 'server','client') {
+        if (Test-Path -LiteralPath "$out/ui/$folder") { throw "Unexpected pre-existing $folder in WinUI output" }
+        Copy-Item -Recurse -LiteralPath "$out/backend/$folder" -Destination "$out/ui/$folder"
+    }
+    Write-Output "Paired workspace $versions"
     cargo build --locked --manifest-path winui3/agent-rs/Cargo.toml --target-dir "$out/rust" *> "$out/cargo.log"
     cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --target-dir "$out/rust" --lib -- session::tests proto::tests task::tests stall::tests proc::stall_job::tests *> "$out/agent-unit.log"
     cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --target-dir "$out/rust" --test golden *> "$out/agent-golden.log"
@@ -44,5 +58,13 @@ try {
     & "$out/probe/host/HostSplitChecks.exe" > "$out/probe.log"
     Get-Content "$out/probe.log" -Tail 2
     Get-FileHash -Algorithm SHA256 -LiteralPath $agent,"$out/ui/Yomori.dll","$out/backend/server/Yomori.Host.dll","$out/backend/client/Yomori.Control.dll" | Export-Csv "$out/hashes.csv" -NoTypeInformation
+    # Reopening this shortcut reuses only the isolated workspace for this archive.
+    $id = [guid]::NewGuid().ToString('N')
+    @('@echo off', ('start "" "%~dp0ui\Yomori.exe" --host-workspace ' + $id)) |
+        Set-Content "$out/Open-Workspace.cmd" -Encoding ascii
+    Get-FileHash -Algorithm SHA256 -LiteralPath "$out/ui/Yomori.exe", "$out/ui/Yomori.dll",
+        "$out/ui/server/Yomori.Host.exe", "$out/ui/server/Yomori.Host.dll",
+        "$out/ui/client/Yomori.Control.exe", "$out/ui/client/Yomori.Control.dll", "$out/Open-Workspace.cmd" |
+        Export-Csv "$out/workspace-hashes.csv" -NoTypeInformation
     Write-Output "PASS $out"
 } finally { Pop-Location }
