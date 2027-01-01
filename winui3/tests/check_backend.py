@@ -1831,6 +1831,20 @@ try:
             assert ask_sky(caller, action=action, review=code)["result"]["isError"]
         assert sky_reply("poll", fresh)["review"] == fresh
         assert sky_reply("cancel", fresh)["phase"] == "cancelled"
+        observation = ask_sky(caller, action="observe")["result"]
+        assert not observation["isError"]
+        token = json.loads(observation["content"][0]["text"])["review"]
+        assert token not in (fresh, code)
+        assert ask_sky(caller, action="targets")["result"]["isError"]
+        assert ask_sky(caller, action="observe", review=token)["error"]["code"] == -32602
+        assert ask_sky(uuid.uuid4().hex, action="poll", review=token)["result"]["isError"]
+        call("sky-review", Target=fresh, Enabled=False)
+        call("sky-review", Target=token, Enabled=True, error="denied")
+        status = sky_reply("poll", token)
+        assert status["phase"] == "pending_local_preview" and set(status) == {"phase", "review", "expires_in_ms"}
+        assert sky_reply("cancel", token)["phase"] == "cancelled"
+        assert ask_sky(caller, action="poll", review=token)["result"]["isError"]
+        print("PASS Sky bounded observation separated from one-shot approval and stale local stop", flush=True)
         print("PASS Sky poll and cancellation isolated by caller and review", flush=True)
         close()
         command.remove("--allow-graphics")

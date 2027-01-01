@@ -6,9 +6,9 @@ namespace Yomori.Host;
 
 internal sealed partial class HostState
 {
-    // A caller may ask for one metadata response. Never serialize the agent reference,
+    // A caller may ask for bounded metadata responses. Never serialize the agent reference,
     // persist a decision, or turn a preview into an input or media grant.
-    private sealed record SkyReview(Guid Caller, Guid Code, long Started, Command? Viewer = null,
+    private sealed record SkyReview(Guid Caller, Guid Code, long Started, bool Observe, int Remaining = 5, long Last = 0, Command? Viewer = null,
         int Peer = 0, string? Generation = null, string? Reference = null, SkyInspection? View = null, bool Approved = false);
     private SkyReview? _skyReview;
     private bool SkyAvailable => McpMode != "off" && SkyConfigured && !ShuttingDown && !_blocked && !_maintenance &&
@@ -29,7 +29,8 @@ internal sealed partial class HostState
             action.ValueKind != JsonValueKind.String) throw new ArgumentException();
         var count = args.EnumerateObject().Count();
         var code = Guid.Empty;
-        if (action.ValueEquals("targets"))
+        var observe = action.ValueEquals("observe");
+        if (action.ValueEquals("targets") || observe)
         {
             if (count != 1) throw new ArgumentException();
         }
@@ -54,17 +55,27 @@ internal sealed partial class HostState
                 }
             }
             _config.CheckCurrent();
-            var review = _skyReview ??= new(caller, Guid.NewGuid(), Environment.TickCount64);
-            if (review.Caller != caller) return Denied();
-            if (!review.Approved || review.Viewer == null)
+            var review = _skyReview ??= new(caller, Guid.NewGuid(), Environment.TickCount64, observe);
+            if (review.Caller != caller || (code == Guid.Empty && review.Observe != observe)) return Denied();
+            if (!review.Approved || review.Viewer == null || (review.Observe && code == Guid.Empty))
                 return (new { phase = "pending_local_preview", review = review.Code.ToString("N"), expires_in_ms =
                     Math.Max(0, 30000 - (Environment.TickCount64 - review.Started)) }, false);
-            // _inspecting excludes concurrent reads. Consume on either outcome, including cancellation.
+            // A repeat observation requires the original code. Refuse concurrent reads and
+            // never extend the initial deadline. Revoke on any failed inspection.
+            if (review.Observe && review.Last != 0 && Environment.TickCount64 - review.Last < 1000)
+                return (new { phase = "wait", review = review.Code.ToString("N") }, false);
             if (_inspecting.Contains(review.Viewer.Instance)) return Denied();
             try
             {
                 var reply = await InspectSkyAsync(Guid.NewGuid(), review.Viewer, review.Peer, ct, review);
                 if (reply.Sky is not { } view || !ReferenceEquals(_skyReview, review)) return Denied();
+                if (review.Observe)
+                {
+                    var remaining = review.Remaining - 1;
+                    if (remaining > 0) _skyReview = review with { Remaining = remaining, Last = Environment.TickCount64 };
+                    return (new { phase = "observed", review = review.Code.ToString("N"), program = view.Program,
+                        width = view.Width, height = view.Height, remaining }, false);
+                }
                 return (new { phase = "inspected", review = review.Code.ToString("N"), program = view.Program,
                     width = view.Width, height = view.Height }, false);
             }
@@ -119,7 +130,7 @@ internal sealed partial class HostState
         else if (pending is { Viewer: null } && ReferenceEquals(pending, _skyReview))
         {
             _skyReview = pending with { Viewer = c, Peer = peer, Generation = generation, Reference = reference, View = result };
-            result = result with { Review = pending.Code };
+            result = result with { Review = pending.Code, Observe = pending.Observe };
         }
         return new(id, Position, Sky: result);
     }

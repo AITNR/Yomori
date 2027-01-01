@@ -63,20 +63,45 @@ internal sealed partial class WorkspaceDisplay : Window
             var inspect = new Button { Content = "检查 Skydive 目标" };
             ToolTipService.SetToolTip(inspect, "只检查副会话前台程序和窗口尺寸，不共享画面或控制权。");
             bar.Children.Add(inspect);
+            Guid? observation = null;
             int focus = 0;
-            Activated += (_, args) => { if (args.WindowActivationState == WindowActivationState.Deactivated) focus++; };
+            async Task RevokeAsync(Guid ticket)
+            {
+                try { await _tiles[0].ReviewSkyAsync(WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64(), ticket, false); }
+                catch (Exception error)
+                {
+                    FailureLog.Write("workspace.sky-revoke", code: error.HResult, localOnly: true);
+                    if (!_closed && observation == ticket) inspect.Content = "重试停止核对";
+                    return;
+                }
+                if (!_closed && observation == ticket) { observation = null; inspect.Content = "检查 Skydive 目标"; }
+            }
+            async Task ResetAsync(Guid ticket)
+            {
+                await Task.Delay(30000);
+                if (!_closed && observation == ticket) { observation = null; inspect.Content = "检查 Skydive 目标"; }
+            }
+            Activated += (_, args) =>
+            {
+                if (args.WindowActivationState != WindowActivationState.Deactivated) return;
+                focus++;
+                if (observation is Guid ticket) _ = RevokeAsync(ticket);
+            };
             inspect.Click += async (_, _) =>
             {
                 var basis = focus;
                 inspect.IsEnabled = false;
                 try
                 {
+                    if (observation is Guid current) { await RevokeAsync(current); return; }
+                    bool observe = false;
                     string text;
                     Guid? review = null;
                     try
                     {
                         var view = await _tiles[0].InspectSkyAsync(WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64());
                         review = view.Review;
+                        observe = view.Observe;
                         text = $"{view.Program} · {view.Width} × {view.Height}\n仅显示检查时的前台程序和客户区尺寸。未开启 AI 会话或授予控制权。";
                     }
                     catch (Exception error)
@@ -89,15 +114,24 @@ internal sealed partial class WorkspaceDisplay : Window
                         CloseButtonText = "关闭", DefaultButton = ContentDialogButton.Close };
                     if (review is Guid code)
                     {
-                        prompt.Content = $"{text}\n\nMCP 确认码 {code:N}\n请与发起方核对完整确认码。允许后仅返回一次上面的程序名和尺寸。请保持窗口在前台，请求发起 30 秒后失效。";
-                        prompt.PrimaryButtonText = "允许读取一次";
+                        prompt.Content = $"{text}\n\nMCP 确认码 {code:N}\n请与发起方核对完整确认码。{(observe ? "允许后可核对同一程序名和尺寸最多五次，点「停止限时核对」撤回。" : "允许后仅返回一次上面的程序名和尺寸。")}请保持窗口在前台，请求发起 30 秒后失效。";
+                        prompt.PrimaryButtonText = observe ? "允许限时核对" : "允许读取一次";
                         prompt.CloseButtonText = "拒绝";
                     }
                     var decision = await prompt.ShowAsync();
                     if (review is Guid ticket && !_closed && focus == basis)
                     {
-                        try { await _tiles[0].ReviewSkyAsync(WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64(), ticket,
-                            decision == ContentDialogResult.Primary); }
+                        try
+                        {
+                            if (observe && decision == ContentDialogResult.Primary)
+                            {
+                                observation = ticket;
+                                inspect.Content = "停止限时核对";
+                                _ = ResetAsync(ticket);
+                            }
+                            await _tiles[0].ReviewSkyAsync(WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64(), ticket,
+                                decision == ContentDialogResult.Primary);
+                        }
                         catch (InvalidOperationException error)
                         {
                             FailureLog.Write("workspace.sky-review", code: error.HResult, localOnly: true);

@@ -294,7 +294,10 @@ internal sealed partial class HostState : IDisposable
                 case "sky-inspect": return await InspectSkyAsync(id, c, peer, wait);
                 case "sky-review":
                     ExpireSkyReview();
-                    if (_skyReview is not { Viewer: { } viewer, Approved: false } review || review.Peer != peer ||
+                    // A stale local stop is harmless after automatic expiry or the last poll.
+                    if (c.Enabled == false && c.Operation == Guid.Empty && Guid.TryParseExact(c.Target, "N", out var stopCode) &&
+                        stopCode != Guid.Empty && _skyReview?.Code != stopCode) return new(id, Position);
+                    if (_skyReview is not { Viewer: { } viewer } review || review.Peer != peer || (review.Approved && c.Enabled != false) ||
                         c.Operation != Guid.Empty || c.Enabled == null || c.Target != review.Code.ToString("N") ||
                         viewer.Instance != c.Instance || viewer.Lease != c.Lease || viewer.Channel != c.Channel ||
                         viewer.Binding != c.Binding || viewer.ViewerWindow != c.ViewerWindow)
