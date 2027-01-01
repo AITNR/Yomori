@@ -327,6 +327,17 @@ $parent = Get-Process -Id $WorkspaceProcess
 $agent = Get-Process -Id $WorkspaceHost
 if ($parent.StartTime.ToUniversalTime().Ticks -ne [long]$WorkspaceStarted -or
     $agent.StartTime.ToUniversalTime().Ticks -ne [long]$WorkspaceHostStarted) { exit 8 }
+# A process handle exists before the .NET fixture enters Main. Do not signal the
+# intentional failure (which stops the parent) until that exact PID has logged.
+$receipt = Join-Path (Split-Path $InputFile) 'starts.txt'
+$timer = [Diagnostics.Stopwatch]::StartNew()
+while ($true) {
+    if ($parent.HasExited -or $timer.ElapsedMilliseconds -ge 8000) { exit 9 }
+    try {
+        if ([IO.File]::Exists($receipt) -and [IO.File]::ReadAllText($receipt).Trim() -ceq "$WorkspaceProcess") { break }
+    } catch [IO.IOException] { }
+    Start-Sleep -Milliseconds 50
+}
 [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'checked.txt'), "$WorkspaceProcess $WorkspaceHost")
 if ($Mode -eq 'template') {
     [IO.File]::WriteAllText((Join-Path (Split-Path $InputFile) 'finish.flag'), 'ok')
