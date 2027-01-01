@@ -47,6 +47,7 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
     public bool ModelInstalled => TaskLogModel.Installed;
     public bool TaskNotices => _value.Rdp.NotifyOnTaskDone;
     public bool ChannelNotices => _value.Rdp.NotifyOnChannelDone;
+    public bool ExternalSky => _value.Skydive is { Enabled: true, ControlEnabled: true, ExternalEnabled: true };
     public bool Migrated => _manager.StartupQueueUpgrade?.Backup != null;
     public string Theme => _value.Theme;
     public bool IsApplyingConfig { get; private set; }

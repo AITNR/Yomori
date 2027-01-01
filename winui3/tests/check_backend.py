@@ -1732,6 +1732,34 @@ try:
             targets.write_text(json.dumps([target, duplicate]))
             assert subprocess.run(command, timeout=12).returncode == 5
         targets.write_text(json.dumps([target, other]))
+        sky_config = imported / "config.json"
+        before_review = sky_config.read_bytes()
+        preferences = json.loads(before_review.decode("utf-8-sig"))
+        preferences["skydive"] = dict(enabled=True, control_enabled=True, external_enabled=True)
+        sky_config.write_text(json.dumps(preferences))
+        command.append("--allow-graphics")
+        boot(False, mcp="read")
+        header = "X-Yomori-Skydive-Client"
+        caller = uuid.uuid4().hex
+        def available_for(who):
+            return {t["name"] for t in rpc("tools/list", **{header: who})["result"]["tools"]}
+        assert "yomori_skydive" not in available_for("invalid") and "yomori_skydive" in available_for(caller)
+        def ask_sky(who, **args):
+            return rpc("tools/call", dict(name="yomori_skydive", arguments=args), **{header: who})
+        for args in [dict(action="start"), dict(action="targets", channel="test")]:
+            assert ask_sky(caller, **args)["error"]["code"] == -32602
+        pending = ask_sky(caller, action="targets")["result"]
+        review = json.loads(pending["content"][0]["text"])
+        assert not pending["isError"] and set(review) == {"phase", "review", "expires_in_ms"}, pending
+        assert review["phase"] == "pending_local_preview" and 0 < review["expires_in_ms"] <= 30000
+        assert ask_sky(uuid.uuid4().hex, action="targets")["result"]["isError"]
+        call("sky-review", Target=review["review"], Enabled=True, error="denied")
+        again = ask_sky(caller, action="targets")["result"]
+        assert json.loads(again["content"][0]["text"])["review"] == review["review"]
+        close()
+        command.remove("--allow-graphics")
+        sky_config.write_bytes(before_review)
+        print("PASS private Sky target review, caller isolation, no approval without foreground lease", flush=True)
         boot(False)
         assert [a["Channel"] for a in snap()["Agents"]] == ["test", "other"]
         target_path.write_text(json.dumps(target))

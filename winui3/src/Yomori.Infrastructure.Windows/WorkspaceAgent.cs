@@ -144,17 +144,17 @@ public sealed partial class WorkspaceAgent : IDisposable
             string.Equals(target.User, _target.Account, StringComparison.OrdinalIgnoreCase) && SeparateSession &&
             GpuCurrent(generation) && Readiness(generation) == "ready" ? generation : null;
     }
-    public async Task<Yomori.Contracts.SkyInspection> InspectForegroundAsync(string generation, CancellationToken stop)
+    public async Task<(Yomori.Contracts.SkyInspection View, string Reference)> InspectForegroundAsync(string generation, CancellationToken stop, string? reference = null)
     {
         if (!SeparateSession || !GpuCurrent(generation) || _server.CaptureEpoch(generation) is not int epoch)
             throw new InvalidOperationException("代理会话已改变。");
-        var (reply, _, _) = await _server.CaptureGpuAsync(new McpCallFrame { Op = "fullscreen_inspect" }, generation, stop, epoch);
+        var (reply, _, _) = await _server.CaptureGpuAsync(new McpCallFrame { Op = "fullscreen_inspect", Key = reference ?? "" }, generation, stop, epoch);
         if (!reply.Ok || !GpuCurrent(generation) || _server.CaptureEpoch(generation) != epoch)
             throw new InvalidOperationException("前台目标检查已撤销。");
         var foreground = SkyWindowMetadata.Read(reply.Data).Where(row => row.Foreground).Take(2).ToArray();
         if (foreground.Length != 1) throw new InvalidOperationException("无法唯一确定前台窗口。");
         var target = foreground[0];
-        return new(target.Exe, target.Width, target.Height);
+        return (new(target.Exe, target.Width, target.Height), target.Reference);
     }
     public string? MotionGeneration(GraphicsTarget target)
     {

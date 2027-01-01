@@ -66,9 +66,11 @@ internal sealed partial class WorkspaceDisplay : Window
                 try
                 {
                     string text;
+                    Guid? review = null;
                     try
                     {
                         var view = await _tiles[0].InspectSkyAsync(WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64());
+                        review = view.Review;
                         text = $"{view.Program} · {view.Width} × {view.Height}\n仅显示检查时的前台程序和客户区尺寸。未开启 AI 会话或授予控制权。";
                     }
                     catch (Exception error)
@@ -76,8 +78,27 @@ internal sealed partial class WorkspaceDisplay : Window
                         FailureLog.Write("workspace.sky-check", code: error.HResult, level: FailureLog.Level.Warning, localOnly: true);
                         text = error is InvalidOperationException ? error.Message : "检查失败，请重新确认当前画面。";
                     }
-                    if (!_closed && focus == basis && root.XamlRoot != null)
-                        await new ContentDialog { XamlRoot = root.XamlRoot, Title = "Skydive 目标检查", Content = text, CloseButtonText = "关闭" }.ShowAsync();
+                    if (_closed || focus != basis || root.XamlRoot == null) return;
+                    var prompt = new ContentDialog { XamlRoot = root.XamlRoot, Title = "Skydive 目标检查", Content = text,
+                        CloseButtonText = "关闭", DefaultButton = ContentDialogButton.Close };
+                    if (review is Guid code)
+                    {
+                        prompt.Content = $"{text}\n\nMCP 确认码 {code:N}\n请与发起方核对完整确认码。允许后仅返回一次上面的程序名和尺寸。请保持窗口在前台，请求发起 30 秒后失效。";
+                        prompt.PrimaryButtonText = "允许读取一次";
+                        prompt.CloseButtonText = "拒绝";
+                    }
+                    var decision = await prompt.ShowAsync();
+                    if (review is Guid ticket && !_closed && focus == basis)
+                    {
+                        try { await _tiles[0].ReviewSkyAsync(WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64(), ticket,
+                            decision == ContentDialogResult.Primary); }
+                        catch (InvalidOperationException error)
+                        {
+                            FailureLog.Write("workspace.sky-review", code: error.HResult, localOnly: true);
+                            if (!_closed && focus == basis && root.XamlRoot != null)
+                                await new ContentDialog { XamlRoot = root.XamlRoot, Title = "目标确认未生效", Content = error.Message, CloseButtonText = "关闭" }.ShowAsync();
+                        }
+                    }
                 }
                 catch (Exception error) { FailureLog.Write("workspace.sky-dialog", error, localOnly: true); }
                 finally { if (!_closed) inspect.IsEnabled = true; }

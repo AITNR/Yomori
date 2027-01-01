@@ -49,6 +49,13 @@ internal sealed class WorkspaceTile
         if (!CanInput || binding != _binding || reply.Sky == null) throw new InvalidOperationException("目标已变化，请重新检查。");
         return reply.Sky;
     }
+    internal async Task ReviewSkyAsync(long window, Guid code, bool approved)
+    {
+        if (!CanInput || _target.Mode != "direct_gpu") throw new InvalidOperationException("直传画面已变化。");
+        var command = Intent("sky-review") with { Enabled = approved, ViewerWindow = window, Target = code.ToString("N") };
+        var reply = await _client.SendAsync(command, Epoch);
+        if (reply.Error is { } error) throw new InvalidOperationException(error.Message);
+    }
     internal async Task<string> ClaimAsync(long window, bool relative)
     {
         if (!CanInput) throw new InvalidOperationException("请等待当前画面就绪。");

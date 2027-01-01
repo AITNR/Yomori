@@ -281,7 +281,7 @@ internal sealed partial class HostState : IDisposable
             var c = request.Command;
             if (request.Epoch != Epoch) return Failure(id, "resync", "identity", "后端已重启。", "请重新读取快照。");
             if (ShuttingDown) return Failure(id, _autoClosing.HasValue ? "auto-exit" : "closing", "admission", "后端正在退出。", "请稍后重连。");
-            if (id == Guid.Empty || c == null || c.Gesture != null || (c.ViewerWindow != null && c.Method != "sky-inspect") || (c.LogOptions != null && c.Method != "task-log") || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
+            if (id == Guid.Empty || c == null || c.Gesture != null || (c.ViewerWindow != null && c.Method is not ("sky-inspect" or "sky-review")) || (c.LogOptions != null && c.Method != "task-log") || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
                 (c.Endpoint != null) != (c.Method == "channel-target") || c.Endpoint?.Account?.Length > 128 || c.Endpoint?.Host?.Length > 160 ||
                 c.Channel?.Length > 64 || c.FromChannel?.Length > 64 || c.Scope?.Length > 10 || c.Version?.Length > 64 || c.Child?.Length > 64 ||
                 c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > (c.Method is "arguments" or "grant-arguments" ? 2048 : 120) || (c.FinishGeneration != null && c.Method != "queue-finish") || c.FinishGeneration?.Length > 180 || c.Executable?.Length > 180 || c.Time?.Length > 5)
@@ -292,6 +292,15 @@ internal sealed partial class HostState : IDisposable
             {
                 case "health": case "snapshot": return Project(id, c.Offset);
                 case "sky-inspect": return await InspectSkyAsync(id, c, peer, wait);
+                case "sky-review":
+                    ExpireSkyReview();
+                    if (_skyReview is not { Viewer: { } viewer, Approved: false } review || review.Peer != peer ||
+                        c.Operation != Guid.Empty || c.Enabled == null || c.Target != review.Code.ToString("N") ||
+                        viewer.Instance != c.Instance || viewer.Lease != c.Lease || viewer.Channel != c.Channel ||
+                        viewer.Binding != c.Binding || viewer.ViewerWindow != c.ViewerWindow)
+                        return Failure(id, "denied", "sky", "确认已过期或画面已变化。", "请重新检查目标。");
+                    _skyReview = c.Enabled == true ? review with { Approved = true } : null;
+                    return new(id, Position);
                 case "inspect-agent": return await InspectInstallationAsync(id, c, peer, wait);
                 case "repair-agent": return await RepairAgentAsync(id, c, peer);
                 case "preflight":
@@ -736,6 +745,7 @@ internal sealed partial class HostState : IDisposable
                 case "start":
                     _desktopPrompt = null;
                     _manualGrant = null;
+                    _skyReview = null;
                     var batch = Guid.NewGuid().ToString("N");
                     _owner.Start(batch, c.Target ?? "", revision, automatic, plans =>
                     {
@@ -835,6 +845,7 @@ internal sealed partial class HostState : IDisposable
             if (_desktopPrompt is { } pendingDesktop && (!pendingDesktop.Current(Environment.TickCount64) || _maintenance || _blocked))
                 _desktopPrompt = null;
             ExpireManualGrant();
+            ExpireSkyReview();
             if (_window is { } window && !_desktop.IsAlive(window)) RetireDesktop(window);
             var observed = _activity.Sequence;
             DrainTasks();

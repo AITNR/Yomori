@@ -77,7 +77,9 @@ internal sealed class WorkspaceMcp : IAsyncDisposable
                 try
                 {
                     using var doc = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 24 });
-                    result = await RpcAsync(doc.RootElement, timeout.Token);
+                    var caller = request.Headers["X-Yomori-Skydive-Client"];
+                    var sky = Guid.TryParseExact(caller, "N", out var key) && key.ToString("N") == caller ? key : Guid.Empty;
+                    result = await RpcAsync(doc.RootElement, sky, timeout.Token);
                 }
                 catch (JsonException) { result = Error(null, -32700, "Parse error"); }
                 if (result == null) { response.StatusCode = 202; continue; }
@@ -94,7 +96,7 @@ internal sealed class WorkspaceMcp : IAsyncDisposable
     private static object Error(object? id, int code, string message) => new { jsonrpc = "2.0", id, error = new { code, message } };
     private static bool Unique(JsonElement item) => item.ValueKind == JsonValueKind.Object &&
         item.EnumerateObject().Select(p => p.Name).Distinct().Count() == item.EnumerateObject().Count();
-    private async Task<object?> RpcAsync(JsonElement rpc, CancellationToken ct)
+    private async Task<object?> RpcAsync(JsonElement rpc, Guid sky, CancellationToken ct)
     {
         if (!Unique(rpc) || !rpc.TryGetProperty("jsonrpc", out var version) || version.ValueKind != JsonValueKind.String || !version.ValueEquals("2.0") ||
             !rpc.TryGetProperty("method", out var method) || method.ValueKind != JsonValueKind.String)
@@ -111,7 +113,7 @@ internal sealed class WorkspaceMcp : IAsyncDisposable
                 return Ok(new { protocolVersion = v is "2025-03-26" or "2024-11-05" ? v : "2025-06-18",
                     capabilities = new { tools = new { listChanged = false } }, serverInfo = new { name = "Yomori.Host", version = "1.0" } });
             case "ping": return Ok(new { });
-            case "tools/list": return Ok(new { tools = HostState.McpTools(_write && _state.McpMode == "write") });
+            case "tools/list": return Ok(new { tools = HostState.McpTools(_write && _state.McpMode == "write", sky != Guid.Empty && _state.SkyConfigured) });
             case "tools/call":
                 if (!Unique(p) || !p.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String)
                     return Error(id, -32602, "Invalid tool");
@@ -119,7 +121,12 @@ internal sealed class WorkspaceMcp : IAsyncDisposable
                 if (!Unique(args)) return Error(id, -32602, "Invalid arguments");
                 try
                 {
-                    var (value, failed) = await _state.McpAsync(name.GetString()!, args, _write, ct);
+                    var targets = name.ValueEquals("yomori_skydive");
+                    if (targets && (sky == Guid.Empty || !_state.SkyConfigured || args.EnumerateObject().Count() != 1 ||
+                        !args.TryGetProperty("action", out var action) || action.ValueKind != JsonValueKind.String || !action.ValueEquals("targets")))
+                        return Error(id, -32602, "Invalid tool or arguments");
+                    var (value, failed) = targets ? await _state.SkyTargetsAsync(sky, ct)
+                        : await _state.McpAsync(name.GetString()!, args, _write, ct);
                     var text = JsonSerializer.Serialize(value);
                     if (text.Length > MaxBytes) return Error(id, -32603, "Reduce page size");
                     return Ok(new { content = new[] { new { type = "text", text } }, isError = failed });

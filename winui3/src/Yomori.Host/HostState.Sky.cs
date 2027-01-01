@@ -5,9 +5,52 @@ namespace Yomori.Host;
 
 internal sealed partial class HostState
 {
-    // An explicit, one-shot metadata request cannot create an input or sharing lease.
+    // A caller may ask for one metadata response. Never serialize the agent reference,
+    // persist a decision, or turn a preview into an input or media grant.
+    private sealed record SkyReview(Guid Caller, Guid Code, long Started, Command? Viewer = null,
+        int Peer = 0, string? Generation = null, string? Reference = null, SkyInspection? View = null, bool Approved = false);
+    private SkyReview? _skyReview;
+    private bool SkyAvailable => McpMode != "off" && SkyConfigured && !ShuttingDown && !_blocked && !_maintenance &&
+        !_config.WizardPending && _active == null && _manualGrant == null && _inputOperation == null && _repairOperation == null;
+    private void ExpireSkyReview()
+    {
+        if (_skyReview is not { } review) return;
+        if (!SkyAvailable || Environment.TickCount64 - review.Started >= 30000 ||
+            review.Viewer is { } c && (!ManualInput.Focused(c.ViewerWindow ?? 0, review.Peer) ||
+                _viewers.GetValueOrDefault(c.Instance) != review.Peer || !_surfaces.TryGetValue(c.Instance, out var session) ||
+                !session.Owns(c.Lease) || session.Target.Version != _config.Version ||
+                !_gpu.TryGetValue(session.Target.Channel, out var gpu) || gpu.Retiring || gpu.View?.Binding != c.Binding))
+            _skyReview = null;
+    }
+    internal async Task<(object Result, bool Failed)> SkyTargetsAsync(Guid caller, CancellationToken ct)
+    {
+        static (object, bool) Denied() => (new { error = "unavailable" }, true);
+        await _gate.WaitAsync(ct);
+        try
+        {
+            ExpireSkyReview();
+            if (!SkyAvailable || caller == Guid.Empty) return Denied();
+            _config.CheckCurrent();
+            var review = _skyReview ??= new(caller, Guid.NewGuid(), Environment.TickCount64);
+            if (review.Caller != caller) return Denied();
+            if (!review.Approved || review.Viewer == null)
+                return (new { phase = "pending_local_preview", review = review.Code.ToString("N"), expires_in_ms =
+                    Math.Max(0, 30000 - (Environment.TickCount64 - review.Started)) }, false);
+            // _inspecting excludes concurrent reads. Consume on either outcome, including cancellation.
+            if (_inspecting.Contains(review.Viewer.Instance)) return Denied();
+            try
+            {
+                var reply = await InspectSkyAsync(Guid.NewGuid(), review.Viewer, review.Peer, ct, review);
+                if (reply.Sky is not { } view || !ReferenceEquals(_skyReview, review)) return Denied();
+                return (new { phase = "inspected", review = review.Code.ToString("N"), program = view.Program,
+                    width = view.Width, height = view.Height }, false);
+            }
+            finally { if (ReferenceEquals(_skyReview, review)) _skyReview = null; }
+        }
+        finally { _gate.Release(); }
+    }
     private readonly HashSet<Guid> _inspecting = [];
-    private async Task<Reply> InspectSkyAsync(Guid id, Command c, int peer, CancellationToken wait)
+    private async Task<Reply> InspectSkyAsync(Guid id, Command c, int peer, CancellationToken wait, SkyReview? delivery = null)
     {
         Reply Denied() => Failure(id, "denied", "sky", "无法确认独立窗口或本机代理。",
             "请在前台单路直传窗口中检查，先结束任务和人工输入。");
@@ -30,10 +73,13 @@ internal sealed partial class HostState
             catch (InvalidOperationException) { return false; }
         }
         if (!Current() || !_inspecting.Add(c.Instance)) return Denied();
+        ExpireSkyReview();
+        var pending = _skyReview;
         SkyInspection result;
+        string? reference = null;
         var started = Environment.TickCount64;
         _gate.Release();
-        try { result = await agent.InspectForegroundAsync(generation, wait); }
+        try { (result, reference) = await agent.InspectForegroundAsync(generation, wait, delivery?.Reference); }
         catch (Exception error)
         {
             Yomori.Services.FailureLog.Write("workspace.sky-inspect", code: error.HResult, correlation: c.Instance.ToString("N"), localOnly: true);
@@ -41,6 +87,17 @@ internal sealed partial class HostState
         }
         finally { await _gate.WaitAsync(); _inspecting.Remove(c.Instance); }
         if (result.Width == 0 || Environment.TickCount64 - started >= 6000 || !Current()) return Denied();
+        ExpireSkyReview();
+        if (delivery != null)
+        {
+            if (!ReferenceEquals(delivery, _skyReview) || delivery.Generation != generation || delivery.Reference != reference ||
+                delivery.View != result) return Denied();
+        }
+        else if (pending is { Viewer: null } && ReferenceEquals(pending, _skyReview))
+        {
+            _skyReview = pending with { Viewer = c, Peer = peer, Generation = generation, Reference = reference, View = result };
+            result = result with { Review = pending.Code };
+        }
         return new(id, Position, Sky: result);
     }
 }

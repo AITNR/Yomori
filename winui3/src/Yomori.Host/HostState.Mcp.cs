@@ -8,7 +8,8 @@ namespace Yomori.Host;
 
 internal sealed partial class HostState
 {
-    internal static object[] McpTools(bool write)
+    internal bool SkyConfigured => _allowGraphics && _config.ExternalSky && _agent != null;
+    internal static object[] McpTools(bool write, bool sky)
     {
         object Tool(string name, string description, object properties, bool readOnly, params string[] required) => new
         {
@@ -35,13 +36,16 @@ internal sealed partial class HostState
             fields["expected_profile"] = new { type = "string", pattern = "^[0-9A-F]{64}$" };
             fields["all_channels"] = new { type = "boolean" };
         }
-        return [Tool("yomori_status", "按批次与通道查询工作区运行记录，空通道 ID 对应本机。view=stats 需要 batch_id，分页查询脚本耗时和结果，不含任务名称或原始日志。",
+        object[] tools = [Tool("yomori_status", "按批次与通道查询工作区运行记录，空通道 ID 对应本机。view=stats 需要 batch_id，分页查询脚本耗时和结果，不含任务名称或原始日志。",
             new { channel = id, batch_id = batch, limit, cursor, view = new { @enum = new[] { "runs", "stats" } } }, true),
             Tool("yomori_tasks", "按 day 与 rule 查看安排，preview 指定 slot_id。" + (write ?
             "preflight 对今天的 date 规则逐通道只读预检，需提供时段和预览的版本。启停队列需明确规则、通道、时段和请求 ID，并将预览的 revision 和 profile_version 原样传入 expected_revision 和 expected_profile。启动还需指定今天及 channel_id 或 all_channels。含断开或注销收尾的队列请在受信任前端启动。stop 指定 batch_id 和通道范围，只确认停止受理。" : ""),
             fields, !write, "action"),
             Tool("yomori_scripts", "分页读取工作区脚本目录或当前传输状态。",
                 new { action = new { @enum = new[] { "catalog", "inspect" } }, projectId = id, limit, cursor }, true, "action")];
+        if (!sky) return tools;
+        return [.. tools, Tool("yomori_skydive", "仅 targets。请用同一客户端请求头在 30 秒内轮询，在本机直传窗口检查目标并核对确认码。仅返回一次程序名和尺寸，不共享画面或控制权。",
+            new { action = new { @enum = new[] { "targets" } } }, true, "action")];
     }
 
     internal async Task<(object Result, bool Failed)> McpAsync(string tool, JsonElement args, bool write, CancellationToken ct)
