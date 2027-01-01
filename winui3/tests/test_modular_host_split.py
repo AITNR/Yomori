@@ -389,7 +389,18 @@ class HostSplitChecks(unittest.TestCase):
         api = (src / "HostState.Mcp.cs").read_text("utf8")
         body = api.split("await _gate.WaitAsync(ct);", 1)[1]
         self.assertLess(body.index('if (McpMode == "off")'), body.index('if (tool == "yomori_status")'))
-        self.assertLess(body.index('write = write && McpMode == "write"'), body.index('_owner.Stop('))
+        # The two public verbs share a local function. Check both call sites under the gate.
+        self.assertEqual(api.count('_owner.Stop('), 1)
+        self.assertIn('_owner.Stop(batch, selected)', api.split('StopBatch(string batch, string? selected)', 1)[1])
+        self.assertEqual(api.count('StopBatch('), 3)
+        checked = body.split('write = write && McpMode == "write"', 1)[1]
+        self.assertEqual(checked.count('return StopBatch('), 2)
+        for guard in ('tool == "yomori_stop" && write', 'action == "stop" && write'):
+            branch = checked.split('if (' + guard + ')', 1)[1].split('}', 1)[0]
+            self.assertIn('return StopBatch(Id("batch_id").ToString("N"),', branch)
+        sky = (src / "HostState.Sky.cs").read_text("utf8").split('await _gate.WaitAsync(ct);', 1)[1]
+        self.assertLess(sky.index('writeOnly && (!write || McpMode != "write")'), sky.index('_navigationStop.Cancel()'))
+        self.assertIn('writeOnly: name.ValueEquals("yomori_stop")', (src / "WorkspaceMcp.cs").read_text("utf8"))
         self.assertNotIn('"revoke-mcp"', api)
         host = (src / "HostState.cs").read_text("utf8")
         revocation = host.split('case "revoke-mcp":', 1)[1].split('case "cancel-auto-exit":', 1)[0]

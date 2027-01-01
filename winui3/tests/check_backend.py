@@ -1413,8 +1413,7 @@ try:
         close()
         replay_checks(task, slot, scripts / "ui-lifecycle.flag")
         close()
-        local_dispatch_checks(task)
-        sky_checks(root)
+        # Complete the write-enabled fixture before local_dispatch_checks enables agent replay.
         boot(mcp="write")
         finish.unlink(missing_ok=True)
         stop_task = local_edit("save-task", Name="scoped stop", Executable="HostWorker.exe")["ObjectId"]
@@ -1432,6 +1431,8 @@ try:
         until(lambda: call("history")["History"][0], lambda r: r["Batch"] == batch and r["State"] == "stopped")
         close()
         print("PASS scoped MCP stop, caller-bound cancellation, no implicit broad stop and exact batch terminal", flush=True)
+        local_dispatch_checks(task)
+        sky_checks(root)
         owned_cleanup_check()
         locked_terminal_check()
         raise SystemExit(0)
