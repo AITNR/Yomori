@@ -47,6 +47,21 @@ internal sealed partial class HostState
                     expected_revision = new { type = "integer", minimum = 0 } }, true, "action", "section"),
             Tool("yomori_scripts", "分页读取工作区脚本目录或当前传输状态。",
                 new { action = new { @enum = new[] { "catalog", "inspect" } }, projectId = id, limit, cursor }, true, "action")];
+        if (write)
+        {
+            var stopFields = new Dictionary<string, object>
+            {
+                ["batch_id"] = batch, ["stop_queue"] = new { type = "boolean" },
+                ["channel"] = id, ["all_channels"] = new { type = "boolean" }
+            };
+            var stopHelp = "停止指定批次需同时提供 stop_queue=true、batch_id 以及 channel 或 all_channels=true。空字符串通道表示本机。仅确认受理，终态用 yomori_status 核对。不会停止本机人工输入。";
+            if (sky)
+            {
+                stopFields["review"] = batch;
+                stopHelp += "仅撤回原客户端的委派时只传 review。releasing 表示仍在等待释放。两种请求不能混用。";
+            }
+            tools = [.. tools, Tool("yomori_stop", stopHelp, stopFields, false)];
+        }
         if (!sky) return tools;
         var verbs = new List<string> { "targets", "observe", "poll", "cancel", "status", "start", "progress", "pause", "resume", "stop", "handoff", "result" };
         var scopes = new List<string> { "foreground_metadata", "foreground_preview" };
@@ -103,6 +118,12 @@ internal sealed partial class HostState
                 { channel_id = c.Channel, state = c.State, exit_code = c.ExitCode, finished = c.Finished }).ToArray()
         };
         static (object, bool) Fail(string error) => (new { error }, true);
+        (object, bool) StopBatch(string batch, string? selected)
+        {
+            if (!_owner.Stop(batch, selected)) return Fail("stale");
+            Changed("stop-requested", batch);
+            return (new { batch_id = batch, stop_requested = true }, false);
+        }
         await _gate.WaitAsync(ct);
         try
         {
@@ -170,6 +191,14 @@ internal sealed partial class HostState
                 return (Page(WorkspacePackages.Catalog(null).Where(p => project == null || p.Id == project)
                     .Select(p => new { projectId = p.Id, name = p.Name, game = p.Game, download = p.Download, mirror = p.Mirror })), false);
             }
+            if (tool == "yomori_stop" && write)
+            {
+                Only("batch_id", "channel", "all_channels", "stop_queue");
+                if (!args.TryGetProperty("stop_queue", out var stop) || stop.ValueKind != JsonValueKind.True ||
+                    Has("channel") == Has("all_channels") || Has("all_channels") && args.GetProperty("all_channels").ValueKind != JsonValueKind.True)
+                    throw new ArgumentException();
+                return StopBatch(Id("batch_id").ToString("N"), Field("channel"));
+            }
             if (tool != "yomori_tasks") throw new ArgumentException();
             var channel = Field("channel_id");
             var slot = Field("slot_id", 128);
@@ -182,10 +211,7 @@ internal sealed partial class HostState
             if (action == "stop" && write)
             {
                 Only("action", "batch_id", "all_channels", "channel_id");
-                var batch = Id("batch_id").ToString("N");
-                if (!_owner.Stop(batch, channel)) return Fail("stale");
-                Changed("stop-requested", batch);
-                return (new { batch_id = batch, stop_requested = true }, false);
+                return StopBatch(Id("batch_id").ToString("N"), channel);
             }
             if (!DateOnly.TryParseExact(Field("day"), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day))
                 throw new ArgumentException();

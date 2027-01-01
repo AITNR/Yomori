@@ -80,7 +80,7 @@ internal sealed partial class HostState
                 review.Generation == null || _agent?.All.FirstOrDefault(a => a.Channel == session.Target.Channel)?.InspectionGeneration(session.Target) != review.Generation))
             EndSkyReview(Environment.TickCount64 - review.Started >= 30000 ? "expired" : "revoked");
     }
-    internal async Task<(object Result, bool Failed)> SkyTargetsAsync(Guid caller, JsonElement args, bool write, CancellationToken ct)
+    internal async Task<(object Result, bool Failed)> SkyTargetsAsync(Guid caller, JsonElement args, bool write, CancellationToken ct, bool writeOnly = false)
     {
         if (caller == Guid.Empty || !SkyConfigured || !args.TryGetProperty("action", out var action) ||
             action.ValueKind != JsonValueKind.String) throw new ArgumentException();
@@ -134,7 +134,7 @@ internal sealed partial class HostState
         {
             ExpireSkyReview();
             _skyReceipts.RemoveAll(item => Environment.TickCount64 - item.Finished >= 300000);
-            if (McpMode == "off") return Denied();
+            if (McpMode == "off" || writeOnly && (!write || McpMode != "write")) return Denied();
             if (verb == "status") return (new { available = SkyAvailable && _skyReview == null && _skyReceipts.Count < 64,
                 scope = "foreground_metadata", control = write && NavigationAllowed, maxSamples = 5 }, false);
             if (!write && (navigation != null || verb == "execute")) return Denied();

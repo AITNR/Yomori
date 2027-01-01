@@ -671,6 +671,7 @@ def sky_checks(imported):
             assert metadata(action="status")["control"] == enabled
             tools = rpc("tools/list", **{header: caller})["result"]["tools"]
             tool, = (t for t in tools if t["name"] == "yomori_skydive")
+            assert ("yomori_stop" in {t["name"] for t in tools}) == (access == "write")
             fields = tool["inputSchema"]["properties"]
             assert ("execute" in fields["action"]["enum"]) == enabled
             assert {"key", "keys", "step"}.intersection(fields) == ({"key", "keys", "step"} if enabled else set())
@@ -725,6 +726,15 @@ def sky_checks(imported):
                 assert metadata(**sequence) == ended and ask_sky(caller, **changed)["result"]["isError"]
                 assert ask_sky(caller, action="execute", review=code, step=uuid.uuid4().hex)["result"]["isError"]
                 print("PASS sequence bounds, ordering, missing focus, pause, handoff and stale step rejection", flush=True)
+                current = metadata(**dict(sequence, request=uuid.uuid4().hex))["review"]
+                def emergency(who, **fields):
+                    return rpc("tools/call", dict(name="yomori_stop", arguments=fields), **{header: who})
+                assert emergency(uuid.uuid4().hex, review=current)["result"]["isError"]
+                assert emergency(caller, review=current, stop_queue=True)["error"]["code"] == -32602
+                assert not emergency(caller, review=code)["result"]["isError"]
+                assert sky_reply("progress", current)["phase"] == "pending_local_preview"
+                assert not emergency(caller, review=current)["result"]["isError"]
+                assert sky_reply("result", current)["phase"] == "cancelled"
                 orphan = dict(sequence, request=uuid.uuid4().hex)
                 orphan_id = metadata(**orphan)["review"]
                 assert sky_reply("pause", orphan_id)["phase"] == "paused"
@@ -1405,6 +1415,23 @@ try:
         close()
         local_dispatch_checks(task)
         sky_checks(root)
+        boot(mcp="write")
+        finish.unlink(missing_ok=True)
+        stop_task = local_edit("save-task", Name="scoped stop", Executable="HostWorker.exe")["ObjectId"]
+        stop_slot = local_edit("save-slot", Name=stop_task)["ObjectId"]
+        prior = count()
+        batch = local_edit("start", Target=stop_slot)["Run"]["Batch"]
+        until(count, lambda n: n == prior + 1)
+        request = dict(stop_queue=True, batch_id=batch)
+        for invalid in ({}, request, dict(request, channel="", all_channels=True), dict(request, all_channels=False)):
+            assert rpc("tools/call", dict(name="yomori_stop", arguments=invalid))["error"]["code"] == -32602
+        assert invoke("yomori_stop", True, **request, channel="foreign")["error"] == "stale"
+        assert invoke("yomori_stop", True, stop_queue=True, batch_id=uuid.uuid4().hex, all_channels=True)["error"] == "stale"
+        assert call("snapshot")["Snapshot"]["Active"]["Batch"] == batch
+        assert invoke("yomori_stop", **request, channel="") == dict(batch_id=batch, stop_requested=True)
+        until(lambda: call("history")["History"][0], lambda r: r["Batch"] == batch and r["State"] == "stopped")
+        close()
+        print("PASS scoped MCP stop, caller-bound cancellation, no implicit broad stop and exact batch terminal", flush=True)
         owned_cleanup_check()
         locked_terminal_check()
         raise SystemExit(0)

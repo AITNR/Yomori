@@ -122,7 +122,13 @@ internal sealed class WorkspaceMcp : IAsyncDisposable
                 try
                 {
                     var targets = name.ValueEquals("yomori_skydive");
-                    var (value, failed) = targets ? await _state.SkyTargetsAsync(sky, args, _write, ct)
+                    if (name.ValueEquals("yomori_stop") && args.TryGetProperty("review", out var review))
+                    {
+                        if (!_write || sky == Guid.Empty || args.EnumerateObject().Count() != 1) throw new ArgumentException();
+                        args = JsonSerializer.SerializeToElement(new { action = "stop", review });
+                        targets = true;
+                    }
+                    var (value, failed) = targets ? await _state.SkyTargetsAsync(sky, args, _write, ct, writeOnly: name.ValueEquals("yomori_stop"))
                         : await _state.McpAsync(name.GetString()!, args, _write, ct);
                     if (value is HostState.SkyImage image)
                         return Ok(new { content = new[] { new { type = "image", mimeType = "image/png", data = image.Png } }, isError = false });
