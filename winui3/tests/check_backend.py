@@ -577,7 +577,7 @@ def legacy_cleanup_checks(task, slot):
     calendar = root / "daily_orchestration.v2.json"
     doc = json.loads(calendar.read_text(encoding="utf-8-sig"))
     item = next(t for t in doc["Library"] if t["Id"] == task)
-    item["Task"].update(close_game_on_script_exit=True, preview_stall_enabled=True,
+    item["Task"].update(enable_watchdog=True, close_game_on_script_exit=True, preview_stall_enabled=True,
                         preview_stall_force_stop=True, preview_stall_seconds=120)
     calendar.write_text(json.dumps(doc), encoding="utf8")
     boot()
@@ -587,6 +587,25 @@ def legacy_cleanup_checks(task, slot):
         queue, = call("preflight", Target=slot, Revision=view["Revision"], Scope=view["TodayKey"],
                       Version=view["Profile"]["Version"])["Checks"]
         assert ("保留游戏" in queue["Problem"] if blocked else not queue["Problem"]), queue
+    def check_watchdog():
+        view = call("snapshot")["Snapshot"]
+        row = next(t for t in view["Tasks"] if t["Id"] == task)
+        assert row["LegacyWatchdog"] and row["PictureForceStop"] and row["CloseGameOnScriptExit"]
+        queue, = call("preflight", Target=slot, Revision=view["Revision"], Scope=view["TodayKey"],
+                      Version=view["Profile"]["Version"])["Checks"]
+        assert "旧版看门狗" in queue["Problem"], queue
+    check_watchdog()
+    local_edit("remove-watchdog", Target=task, Enabled=False, error="rejected")
+    change = uuid.uuid4().hex
+    local_edit("remove-watchdog", Target=task, Enabled=False, Name="confirm-remove", op=change)
+    check(True, True)
+    local_edit("undo", Target=change)
+    close()
+    boot()
+    check_watchdog()
+    local_edit("remove-watchdog", Target=task, Enabled=False, Name="confirm-remove")
+    local_edit("remove-watchdog", Target=task, Enabled=False, Name="confirm-remove", error="rejected")
+    print("PASS legacy watchdog confirmation, duplicate rejection, undo and restart", flush=True)
     check(True, True)
     local_edit("wait-keep-game", Target=task, Name="direct_process", error="rejected")
     local_edit("wait-mode", Target=task, Name="fire_and_continue", Enabled=True)

@@ -25,6 +25,7 @@ internal sealed partial class WorkspaceWindow
         panel.Children.Add(Row(ButtonFor("向目标通道追加等待", () => DurationAsync(true)),
             ButtonFor("修改已有等待", () => DurationAsync(true, true)), ButtonFor("设置所选任务超时", () => DurationAsync(false))));
         panel.Children.Add(Row(ButtonFor("设置脚本等待方式", WaitModeAsync), ButtonFor("设置通道路径", TaskPathsAsync), ButtonFor("通道静止提醒", PictureTaskAsync)));
+        panel.Children.Add(ButtonFor("移除旧版看门狗", RemoveWatchdogAsync));
         panel.Children.Add(Text(13, "脚本子任务从父任务启动时计时。同一秒到期时按列表顺序执行，父任务结束后取消尚未完成的子任务。"));
         panel.Children.Add(Row(_children, ButtonFor("添加", () => ChildDialogAsync(false)), ButtonFor("编辑", () => ChildDialogAsync(true))));
         panel.Children.Add(Row(ButtonFor("添加回放", () => ReplayDialogAsync(null)), ButtonFor("核对回放授权", ReplayGrantAsync)));
@@ -97,6 +98,18 @@ internal sealed partial class WorkspaceWindow
             throw new InvalidOperationException("通道或后台已改变，请重新核对。");
         await SendAsync(request with { Method = "task-paths", Operation = Guid.NewGuid(), Enabled = true,
             Executable = program.SelectedIndex == 0 ? null : programs[program.SelectedIndex], Name = log.Text.Trim() });
+    }
+    private async Task RemoveWatchdogAsync()
+    {
+        RequireClean();
+        var task = SelectedTask ?? throw new InvalidOperationException("请先选择任务。");
+        var revision = View.Revision;
+        if (!task.LegacyWatchdog) throw new InvalidOperationException("此任务没有开启旧版看门狗。");
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = task.Name,
+            Content = "工作区不支持旧版看门狗。移除后，所有引用该任务的时段都将不再要求此监控。超时和画面静止设置保持原样。",
+            PrimaryButtonText = "确认移除", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+            await SendAsync(new("remove-watchdog", Guid.NewGuid(), revision, task.Id, "confirm-remove", Enabled: false));
     }
     private async Task PictureTaskAsync()
     {
