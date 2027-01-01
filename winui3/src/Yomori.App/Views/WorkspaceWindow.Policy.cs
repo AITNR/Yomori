@@ -5,6 +5,45 @@ namespace Yomori;
 
 internal sealed partial class WorkspaceWindow
 {
+    private readonly ToggleSwitch _replayAccess = new() { Header = "本次允许本机回放" };
+    private readonly ToggleSwitch _repairAccess = new() { Header = "本次允许确认修复代理" };
+    private readonly ToggleSwitch _finishAccess = new() { Header = "本次允许确认通道收尾" };
+    private readonly ToggleSwitch _autoConnectAccess = new() { Header = "本次允许定时连接本机通道" };
+    private void AddLaunchPermissions()
+    {
+        static void Enable(ToggleSwitch option, bool available)
+        {
+            if (!available) option.IsOn = false;
+            option.IsEnabled = available;
+        }
+        void Sync()
+        {
+            Enable(_replayAccess, _allow.IsOn);
+            Enable(_shots, _agent.IsOn);
+            Enable(_repairAccess, _agent.IsOn);
+            Enable(_finishAccess, _agent.IsOn);
+            Enable(_autoConnectAccess, _agent.IsOn && _graphics.IsOn);
+            Enable(_manualAccess, _graphics.IsOn);
+        }
+        _agent.Toggled += (_, _) => Sync();
+        _allow.Toggled += (_, _) => Sync();
+        _graphics.Toggled += (_, _) => Sync();
+        Sync();
+        _launch.Children.Add(_repairAccess);
+        _launch.Children.Add(Text(13, "需管理员权限。仍须在代理检查中确认，才会写入本机副本和登录任务。"));
+        _launch.Children.Add(_finishAccess);
+        _launch.Children.Add(Text(13, "在队列中另行确认后可断开或注销目标会话。注销会关闭该账户的应用。"));
+    }
+    private static string AdditionalRights(WorkspacePolicy policy)
+    {
+        var rights = new List<string>();
+        if (policy.Shots) rights.Add("异常截图");
+        if (policy.Replay) rights.Add("本机回放");
+        if (policy.AgentRepair) rights.Add("代理修复");
+        if (policy.AutoConnect) rights.Add("定时连接");
+        if (policy.SessionFinish) rights.Add("通道收尾");
+        return rights.Count == 0 ? "无" : string.Join("、", rights);
+    }
     private readonly ToggleSwitch _loginTray = new() { Header = "登录 Windows 时启动此工作区托盘" };
     private readonly TextBlock _runtime = Text(13);
     private readonly Button _revokeMcpWrites = new() { Content = "撤销 MCP 写权限", IsEnabled = false };
@@ -77,7 +116,7 @@ internal sealed partial class WorkspaceWindow
         var startup = policy.Startup switch { "unavailable" => "无法读取启动项。", "conflict" => "同名启动项属于其他路径，已阻止修改。", _ => "" };
         if (policy.McpUntil is { } until) mcp += $"（{until.ToLocalTime():MM-dd HH:mm:ss} 关闭）";
         _runtime.Text = $"{startup}后端 PID {policy.HostPid} · {policy.Started.ToLocalTime():yyyy-MM-dd HH:mm:ss} 启动 · MCP {mcp}" +
-            $" · 画面租约 {policy.Viewers} · 待核实 {policy.Pending} · 代理{(policy.AgentEnabled ? "已启用" : "关闭")} · 系统远程桌面{(policy.DesktopEnabled ? "已授权" : "未授权")}";
+            $" · 画面租约 {policy.Viewers} · 待核实 {policy.Pending} · 代理{(policy.AgentEnabled ? "已启用" : "关闭")} · 系统远程桌面{(policy.DesktopEnabled ? "已授权" : "未授权")} · 后台额外权限：{AdditionalRights(policy)}";
     }
     private async Task OperationsAsync(int offset)
     {

@@ -585,7 +585,9 @@ internal sealed partial class HostState : IDisposable
             new(_config.Version, _config.Theme, _config.Local, _config.ChannelNotices, _config.Migrated,
                 _config.Channels().Select(c => new ProfileChannel(c.Id, c.Name, c.Enabled, c.Credential, c.Host, c.Account, c.Width, c.Height, c.InputLocked, c.AgentPort)).ToArray(), _config.TaskNotices, _config.AnalyzeLogs, _config.ModelInstalled, _config.UpdateChannel, _config.ScriptMirror,
                 new(_config.Startup.Status(), _config.WizardPending, _config.UploadChoice, false, McpMode, Environment.ProcessId,
-                    _started, _entries.Values.Count(Unresolved), _surfaces.Values.Sum(s => s.View.Viewers), _agent != null, DesktopAllowed, McpMode == "off" ? null : _mcpLimit?.Until), _config.AnalyzeHistory, _config.AutoExit),
+                    _started, _entries.Values.Count(Unresolved), _surfaces.Values.Sum(s => s.View.Viewers), _agent != null, DesktopAllowed, McpMode == "off" ? null : _mcpLimit?.Until,
+                    _workspace.AllowReplay, _agent?.AllowRepair == true, _agent?.AllowAutoConnect == true,
+                    _agent?.AllowFinish == true, _agent?.AllowShots == true), _config.AnalyzeHistory, _config.AutoExit),
             _surfaces.Values.Select(s => s.View).ToArray(), _allowGraphics, _packages.View, AllowInput,
             _autoExit is { } pending ? _entries[pending.Operation].Run?.Batch : null, doc.EffectiveScope(DateOnly.FromDateTime(now.DateTime)));
         return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);

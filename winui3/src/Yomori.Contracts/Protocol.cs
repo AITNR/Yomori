@@ -2,9 +2,9 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 48, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 49, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
-    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp", "today-edit", "manual-grant", "queue-preflight", "stop-script", "relative-motion", "agent-shots", "update-download", "desktop-prompt", "surface-prompt", "agent-repair", "launcher-monitor", "local-replay"];
+    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp", "today-edit", "manual-grant", "queue-preflight", "stop-script", "relative-motion", "agent-shots", "update-download", "desktop-prompt", "surface-prompt", "agent-repair", "launcher-monitor", "local-replay", "startup-rights"];
 }
 
 public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required, string? Build = null);
@@ -38,7 +38,8 @@ public sealed record ManualGesture(long Window, long Issued, string Kind, double
 public sealed record SurfaceView(Guid Instance, string Channel, string Mode, string State, int Pid,
     long? Capture, bool Mounted, bool LoggedIn, string? Error, int Viewers = 0);
 public sealed record WorkspacePolicy(string Startup, bool WizardPending, bool? UploadChoice, bool UploadActive,
-    string Mcp, int HostPid, DateTimeOffset Started, int Pending, int Viewers, bool AgentEnabled, bool DesktopEnabled, DateTimeOffset? McpUntil = null);
+    string Mcp, int HostPid, DateTimeOffset Started, int Pending, int Viewers, bool AgentEnabled, bool DesktopEnabled, DateTimeOffset? McpUntil = null,
+    bool Replay = false, bool AgentRepair = false, bool AutoConnect = false, bool SessionFinish = false, bool Shots = false);
 public sealed record OperationInfo(Guid Id, string Method, string State, string? Batch, string? Error);
 public sealed record ProfileView(string Version, string Theme, bool Local, bool ChannelNotices, bool Migrated,
     ProfileChannel[] Channels, bool TaskNotices = false, bool LogModel = false, bool ModelInstalled = false, string UpdateChannel = "stable", bool ScriptMirror = false, WorkspacePolicy? Policy = null, bool AnalyzeHistory = false, bool AutoExit = false);

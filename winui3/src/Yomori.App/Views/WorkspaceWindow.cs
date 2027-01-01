@@ -84,13 +84,17 @@ internal sealed partial class WorkspaceWindow : Window
         body.Children.Add(_startup);
         _launch.Children.Add(_allow);
         _launch.Children.Add(Text(13, "仅授权后端启动时 scripts 中已有的程序。请先确认整个目录可信，添加或更新程序后需重新启动后端并授权。"));
+        _launch.Children.Add(_replayAccess);
+        _launch.Children.Add(Text(13, "需允许本机程序。核对每个回放后，定时任务也可在界面关闭时移动鼠标并点击本机窗口。"));
         _launch.Children.Add(_agent);
-        _agent.Toggled += (_, _) => { _shots.IsEnabled = _agent.IsOn; if (!_agent.IsOn) _shots.IsOn = false; };
+        _launch.Children.Add(Text(13, "单通道需配置 agent-target.json 和 agent.key，多通道使用 agent-targets.json 和各自的 agent-通道名.key。单独启用监听仅允许向指定的本机 Windows 会话派发程序。"));
+        AddLaunchPermissions();
         _launch.Children.Add(_shots);
         _launch.Children.Add(Text(13, "仍按工作区配置决定超时或日志异常时是否截图。截图可能包含桌面隐私，保存在代理会话和工作区，本次重启后需重新授权。"));
-        _launch.Children.Add(Text(13, "单通道需配置 agent-target.json 和 agent.key，多通道使用 agent-targets.json 和各自的 agent-通道名.key。启用后可以向指定的本机 Windows 会话派发程序，不会部署代理或建立桌面连接。"));
         _launch.Children.Add(_graphics);
         _launch.Children.Add(Text(13, "允许手动启动独立的 ActiveX 或 FreeRDP 图形进程。连接前核对目标，工作区没有凭据时由 Windows 询问。关闭界面只解除显示。"));
+        _launch.Children.Add(_autoConnectAccess);
+        _launch.Children.Add(Text(13, "需同时启用代理和图形宿主。仅连接清单明确指定且已保存工作区凭据的本机通道。"));
         _launch.Children.Add(_manualAccess);
         _launch.Children.Add(Text(13, "在单路纹理窗口中手动开启后才能发送点击和单键，可分别开启鼠标拖动、键盘长按与 Ctrl 或 Shift 组合键。多画面保持只读，失焦后需重新开启。"));
         _launch.Children.Add(_desktop);
@@ -457,13 +461,20 @@ internal sealed partial class WorkspaceWindow : Window
         if (_allow.IsOn) start.ArgumentList.Add("--allow-local");
         if (_agent.IsOn) start.ArgumentList.Add("--allow-agent");
         if (_agent.IsOn && _shots.IsOn) start.ArgumentList.Add("--allow-shots");
+        if (_agent.IsOn && _repairAccess.IsOn) start.ArgumentList.Add("--allow-agent-repair");
+        if (_agent.IsOn && _finishAccess.IsOn) start.ArgumentList.Add("--allow-session-finish");
+        if (_allow.IsOn && _replayAccess.IsOn) start.ArgumentList.Add("--allow-replay");
+        if (_agent.IsOn && _graphics.IsOn && _autoConnectAccess.IsOn) start.ArgumentList.Add("--allow-auto-connect");
         if (_graphics.IsOn) start.ArgumentList.Add("--allow-graphics");
         if (_manualAccess.IsOn && !_graphics.IsOn) throw new InvalidOperationException("请先允许图形宿主，或关闭手动输入授权。");
         if (_manualAccess.IsOn) start.ArgumentList.Add("--allow-input");
         if (_desktop.IsOn) start.ArgumentList.Add("--allow-desktop");
         using var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动后端。");
+        _replayAccess.IsOn = _repairAccess.IsOn = _finishAccess.IsOn = _autoConnectAccess.IsOn = false;
+        _allow.IsOn = _agent.IsOn = _graphics.IsOn = _desktop.IsOn = false;
         await RefreshAsync();
-        _message.Text = "已接入独立后端。";
+        _message.Text = View.Profile?.Policy?.HostPid == process.Id ? "已接入独立后端。" :
+            "已接入原有后台。启动选项未应用，请在隐私与诊断中核对当前权限。";
     }
     private async Task SaveTaskAsync(bool edit)
     {

@@ -905,6 +905,8 @@ try:
     command.append("--allow-replay")
     boot()
     view = call("snapshot")["Snapshot"]
+    permissions = view["Profile"]["Policy"]
+    assert permissions["Replay"] and not any(permissions[k] for k in ("AgentRepair", "SessionFinish", "AutoConnect", "Shots"))
     selection = dict(Revision=view["Revision"], Target=timed_task, Channel="", Child=gui["Id"])
     replay_path = scripts / "plan.json"
     for invalid in [dict(version=2), dict(version=2, window=dict(process="Other"), steps=[dict(kind="annotated", xRel=0, yRel=0)]),
@@ -921,6 +923,7 @@ try:
     close()
     command.remove("--allow-replay")
     boot()
+    assert not call("snapshot")["Snapshot"]["Profile"]["Policy"]["Replay"]
     local_edit("undo", Target=change)
     print("PASS unapproved GUI subtask denied before parent launch and undo", flush=True)
     watch = dict(Target=timed_task, Name="process_name", Executable="HostWorker.exe")
