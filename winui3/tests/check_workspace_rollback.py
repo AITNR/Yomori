@@ -98,7 +98,25 @@ def retire_portable(target, retired):
             time.sleep(min(.1 * (2 ** attempt), 1))
 
 
-def interrupt_setup(scratch, target, setup):
+def replacement_state(target, previous, candidate):
+    # Ignore a missing/locked file during Inno's rename. Only complete, distinct
+    # images can witness either side of the interrupted upgrade.
+    changed, untouched = [], []
+    for name in map(Path, ('Yomori.exe', 'client/Yomori.Control.exe', 'server/Yomori.Host.exe')):
+        if previous[name] == candidate[name]:
+            continue
+        try:
+            current = digest(target / name)
+        except OSError:
+            continue
+        if current == candidate[name]:
+            changed.append(str(name))
+        elif current == previous[name]:
+            untouched.append(str(name))
+    return changed, untouched
+
+
+def interrupt_setup(scratch, target, setup, images=None):
     # Only the verified candidate on a disposable, elevated runner. Start suspended so
     # no Inno child can outlive the private job. Never search for installers by name.
     if os.getenv('RUNNER_ENVIRONMENT') != 'github-hosted' or os.getenv('GITHUB_ACTIONS') != 'true' or os.getenv('GH_TOKEN'):
@@ -127,7 +145,7 @@ def interrupt_setup(scratch, target, setup):
     marker = target / 'agent' / 'obsolete.fixture'
     marker.parent.mkdir()
     marker.write_text('disposable')
-    log = scratch / 'interrupted-setup.log'
+    log = scratch / ('interrupted-copy.log' if images else 'interrupted-setup.log')
     args = [str(setup), '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS',
             '/NOCLOSEAPPLICATIONS', f'/DIR={target}', f'/LOG={log}']
     job = create(None, None)
@@ -141,7 +159,7 @@ def interrupt_setup(scratch, target, setup):
         assigned = True
         check(resume(thread) == 1)
         deadline = time.monotonic() + 90
-        while marker.exists():
+        while marker.exists() or (images and not replacement_state(target, *images)[0]):
             if time.monotonic() >= deadline or _winapi.WaitForSingleObject(process, 5) == 0:
                 raise RuntimeError('Installer did not reach the replacement boundary')
         assert _winapi.WaitForSingleObject(process, 0) == 258  # WAIT_TIMEOUT
@@ -166,6 +184,11 @@ def interrupt_setup(scratch, target, setup):
                 if handle:
                     _winapi.CloseHandle(handle)
     assert log.is_file() and not marker.exists() and counters[9] >= 2
+    if images:
+        changed, untouched = replacement_state(target, *images)
+        assert changed and untouched, (changed, untouched)
+        print('PASS interrupted actual setup during replacement', changed, untouched, pid, counters[9], flush=True)
+        return
     print('PASS interrupted actual setup at legacy cleanup, isolated job drained', pid, counters[9], flush=True)
 
 
@@ -186,11 +209,13 @@ def interrupt_replacement(scratch, target, data, old, new, installed):
                                       '/NOCLOSEAPPLICATIONS', f'/DIR={target}', f'/LOG={log}'], timeout=120)
             assert refused.returncode != 0 and log.exists()
             assert all(digest(target / name) == expected for name, expected in old[2].items())
-        interrupt_setup(scratch, target, new[1])
-        assert snapshot() == saved and (target / 'config.json').read_bytes() == b'{"sentinel":"original"}'
-        install(old[1], target, 'recover-interrupted-setup')
-        assert all(digest(target / name) == expected for name, expected in old[2].items())
-        print('PASS reinstalled verified ancestor after real setup interruption', flush=True)
+        for phase, images in [('cleanup', None), ('copy', (old[2], new[2]))]:
+            interrupt_setup(scratch, target, new[1], images)
+            assert snapshot() == saved and (target / 'config.json').read_bytes() == b'{"sentinel":"original"}'
+            install(old[1], target, 'recover-interrupted-setup-' + phase)
+            assert all(digest(target / name) == expected for name, expected in old[2].items())
+            assert snapshot() == saved and (target / 'config.json').read_bytes() == b'{"sentinel":"original"}'
+            print('PASS reinstalled verified ancestor after real setup interruption', phase, flush=True)
         # Interruption after the host was replaced, before the paired client was copied.
         shutil.copyfile(new[0] / host, target / host)
         assert digest(target / host) == new[2][host] and digest(target / control) == old[2][control]

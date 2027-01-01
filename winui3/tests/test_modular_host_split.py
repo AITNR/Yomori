@@ -26,6 +26,22 @@ class HostSplitChecks(unittest.TestCase):
         self.assertLess(present.index('TryPresentDirect('), present.index('NoteDirectPresent()'))
         self.assertIn('MonitorPicture(false)', tile.split('private void DropCapture()', 1)[1])
 
+    def test_replacement_requires_distinct_complete_old_and_new_images(self):
+        from check_workspace_rollback import replacement_state, digest
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            app, client, host = map(Path, ('Yomori.exe', 'client/Yomori.Control.exe', 'server/Yomori.Host.exe'))
+            (root / app).write_bytes(b'new')
+            (root / client).parent.mkdir()
+            (root / client).write_bytes(b'old')
+            before = dict.fromkeys((app, client, host), digest(root / client))
+            after = dict.fromkeys(before, digest(root / app))
+            self.assertEqual(replacement_state(root, before, after), ([str(app)], [str(client)]))
+            (root / client).write_bytes(b'partial')
+            self.assertEqual(replacement_state(root, before, after), ([str(app)], []))
+            self.assertEqual(replacement_state(root, after, after), ([], []))
+
     def test_interrupted_setup_rejects_local_runs_and_job_tokens(self):
         from unittest.mock import patch
         from check_workspace_rollback import interrupt_setup
