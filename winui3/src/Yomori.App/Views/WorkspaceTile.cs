@@ -23,6 +23,17 @@ internal sealed class WorkspaceTile
     private RdpD3DRenderer? _renderer;
     private Guid _binding;
     private long _frames, _waiting;
+    private readonly WorkspaceProgress _published = new(20000), _presented = new(20000);
+    private void ObserveFrames(ulong? published, long? presented)
+    {
+        var active = _mounted && _panel.IsLoaded && _panel.Visibility == Visibility.Visible &&
+            _panel.ActualWidth > 0 && _panel.ActualHeight > 0;
+        var id = _target.Instance.ToString("N");
+        _published.Sample("gpu-publish", id, active ? published : null);
+        _presented.Sample("presentation", id, active && presented.HasValue ? (ulong)presented.Value : null);
+        if (_published.Quiet) _status.Text += " · 20 秒未观察到新发布帧";
+        else if (_presented.Quiet) _status.Text += " · 20 秒未观察到新呈现帧";
+    }
     private bool _verified;
     internal Grid Body { get; } = new();
     internal SurfaceView Target => _target;
@@ -219,7 +230,14 @@ internal sealed class WorkspaceTile
             if (_closed || _failed) { await ReleaseAsync(); return; }
             var label = view.Channel + " · " + WorkspaceWindow.SurfaceLabel(view);
             if (view.Error != null || view.State == "closing") throw new InvalidOperationException(label);
-            if (_target.Mode == "direct_gpu") { UpdateDirect(response.Gpu); _status.Text = view.Channel + " · " + _status.Text; return; }
+            if (_target.Mode == "direct_gpu")
+            {
+                UpdateDirect(response.Gpu);
+                _status.Text = view.Channel + " · " + _status.Text;
+                if (response.Gpu is { Phase: "stream" } stream) ObserveFrames(stream.Sequence, _frames);
+                else ObserveFrames(null, null);
+                return;
+            }
             if (_target.Mode == "mstscax")
             {
                 _status.Text = label + "。请在原生远程桌面窗口中操作。关闭此管理窗口可隐藏画面并保留连接。";
@@ -250,6 +268,7 @@ internal sealed class WorkspaceTile
                 if (!_capture.Bind(_panel)) throw new InvalidOperationException(_capture.LastError);
             }
             _status.Text = label + (_capture?.PresentedFrames > 0 ? $" · 已呈现 {_capture.PresentedFrames} 帧" : " · 等待首帧");
+            ObserveFrames(null, _capture?.PresentedFrames);
         }
         catch (Exception error)
         {

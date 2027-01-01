@@ -41,7 +41,18 @@ try
         state.TrayInstalled = await tray.Ready;
         state.AttachNotifications(tray);
     }
+    // The probe must still run if DispatchAsync holds the state gate. A completed tick
+    // proves admission through that same gate without issuing an artificial command.
+    long ticks = 0;
+    var progress = new Yomori.Services.WorkspaceProgress(15000);
+    using var watchdog = new Timer(_ =>
+    {
+        if (!Monitor.TryEnter(progress)) return;
+        try { progress.Sample("host-gate", state.Epoch.ToString("N"), (ulong)Interlocked.Read(ref ticks)); }
+        finally { Monitor.Exit(progress); }
+    }, null, 0, 1000);
     await state.TickAsync(closing.Token);
+    Interlocked.Increment(ref ticks);
     Console.WriteLine($"ready pid={Environment.ProcessId} workspace={workspaceId:N} epoch={state.Epoch:N}");
     var clock = TickAsync();
     try { await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => ListenAsync())); }
@@ -56,6 +67,7 @@ try
             while (await timer.WaitForNextTickAsync(closing.Token))
             {
                 await state.TickAsync(closing.Token);
+                Interlocked.Increment(ref ticks);
                 if (state.AutoExitReady) { closing.Cancel(); break; }
             }
         }

@@ -9,6 +9,17 @@ using Yomori.Services;
 // No external download or launch. The fixture apphost is only read as a known PE file.
 if (Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted" ||
     Environment.GetEnvironmentVariable("RUNNER_TEMP") is not { } temp) return 2;
+var hostProgress = new WorkspaceProgress(15000);
+var frameProgress = new WorkspaceProgress(20000);
+for (int second = 0; second <= 25; second++)
+{
+    bool? change = hostProgress.Observe(second * 1000, 1);
+    if (change != (second == 15 ? true : (bool?)null) || frameProgress.Observe(second * 1000, (ulong)second) != null)
+        throw new InvalidDataException("independent progress signals");
+}
+if (hostProgress.Observe(26000, 2) != false || hostProgress.Observe(60000, 2) != null || hostProgress.Quiet ||
+    frameProgress.Observe(27000, null) != null || frameProgress.Observe(97000, 25) != null || frameProgress.Quiet)
+    throw new InvalidDataException("resume and detach reset");
 var fixtureTask = AgentTaskInspection.WorkspacePrefix + Guid.NewGuid().ToString("N");
 var xmlFixture = AgentTaskInspection.LogonXml("test&user", @"C:\A & B\Agent.exe",
     "--agent --connect:127.0.0.1:14001 --workspace-agent", @"C:\A & B", fixtureTask, "0123456789abcdef");

@@ -64,6 +64,8 @@ public partial class App : Application
             _workspaceWindow = new WorkspaceWindow(workspace);
             Home = _workspaceWindow.Home;
             _workspaceWindow.Activate();
+            Services.UiHangWatchdog.Install(Helpers.WindowHelper.GetHwnd(_workspaceWindow));
+            _workspaceWindow.Closed += (_, _) => Services.UiHangWatchdog.Stop();
             return;
         }
         // 安装部署可能先生成 config.json，向导是否需要显示由独立的完成标记决定。

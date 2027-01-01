@@ -815,6 +815,9 @@ internal sealed partial class HostState : IDisposable
                 {
                     var online = InspectAgent(agent);
                     if (_online.GetValueOrDefault(agent.Channel) == online) continue;
+                    if (_online.TryGetValue(agent.Channel, out var prior) && prior.Online != online.Online)
+                        Yomori.Services.FailureLog.Write(online.Online ? "workspace.agent.online" : "workspace.agent.offline",
+                            correlation: agent.DiagnosticId, level: Yomori.Services.FailureLog.Level.Info, localOnly: true);
                     _online[agent.Channel] = online;
                     Changed("agent", agent.Channel);
                 }

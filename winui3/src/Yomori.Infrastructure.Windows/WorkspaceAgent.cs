@@ -21,6 +21,7 @@ public sealed partial class WorkspaceAgent : IDisposable
     private WorkspaceLogs.Remote? _remote;
     private Work? _shotOwner;
     public string Channel => _target.Channel;
+    public string DiagnosticId { get; } = Guid.NewGuid().ToString("N");
     internal int Port => _target.Port;
     public bool Online => _server.IsOnline;
     public int WaitForAgentSeconds => _target.WaitForAgentSeconds;
