@@ -71,7 +71,11 @@ internal sealed partial class WorkspaceDisplay : Window
                         var view = await _tiles[0].InspectSkyAsync(WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64());
                         text = $"{view.Program} · {view.Width} × {view.Height}\n仅显示检查时的前台程序和客户区尺寸。未开启 AI 会话或授予控制权。";
                     }
-                    catch (Exception error) { text = error is InvalidOperationException ? error.Message : "检查失败，请重新确认当前画面。"; }
+                    catch (Exception error)
+                    {
+                        FailureLog.Write("workspace.sky-check", code: error.HResult, level: FailureLog.Level.Warning, localOnly: true);
+                        text = error is InvalidOperationException ? error.Message : "检查失败，请重新确认当前画面。";
+                    }
                     if (!_closed && focus == basis && root.XamlRoot != null)
                         await new ContentDialog { XamlRoot = root.XamlRoot, Title = "Skydive 目标检查", Content = text, CloseButtonText = "关闭" }.ShowAsync();
                 }

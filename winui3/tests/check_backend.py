@@ -119,6 +119,57 @@ def write(method, revision=0, op=None, **fields):
     return call(method, Operation=op or uuid.uuid4().hex, Revision=revision, **fields)
 
 
+def sample_reopen(view, lease):
+    # New client process each time. Never connect the fixture desktop or issue input.
+    # A retained host and graphics worker must return to zero viewer leases on each cycle.
+    host, worker_pid = process.pid, view["Pid"]
+    epoch, samples, costs = None, [], []
+    def resources(cycle):
+        code = (f"Get-Process -Id {host},{worker_pid} -ErrorAction Stop | "
+                "Select-Object Id,HandleCount,PrivateMemorySize64,WorkingSet64,"
+                "@{Name='Threads';Expression={$_.Threads.Count}},@{Name='Start';Expression={$_.StartTime.ToFileTimeUtc()}} | "
+                "ConvertTo-Json -Compress")
+        rows = json.loads(subprocess.check_output(["pwsh", "-NoProfile", "-NonInteractive", "-Command", code], timeout=20))
+        assert sorted(row["Id"] for row in rows) == sorted([host, worker_pid])
+        assert all(row["HandleCount"] > 0 and row["Threads"] > 0 and row["PrivateMemorySize64"] > 0 for row in rows)
+        by_pid = {row["Id"]: row for row in rows}
+        if samples:
+            assert all(row["Start"] == samples[0]["processes"][pid]["Start"] for pid, row in by_pid.items())
+        samples.append(dict(cycle=cycle, processes=by_pid))
+    for cycle in range(1, 56):
+        owner = dict(lease, Lease=str(uuid.uuid4()))
+        observer = dict(lease, Lease=str(uuid.uuid4()), Name="observer")
+        messages = [dict(owner, Method="surface-mount")]
+        if cycle % 2 == 0:
+            messages.append(dict(observer, Method="surface-mount"))
+        messages += [dict(Method="snapshot"), dict(owner, Method="surface-unmount")]
+        if cycle % 2 == 0:
+            messages.append(dict(lease, Lease=observer["Lease"], Method="surface-unmount"))
+        messages.append(dict(Method="snapshot"))
+        started = time.perf_counter_ns()
+        output = subprocess.run([str(client), workspace, "view-requests"], timeout=20, check=True,
+            input="".join(json.dumps(m) + "\n" for m in messages), encoding="utf8", stdout=subprocess.PIPE)
+        elapsed = time.perf_counter_ns() - started
+        replies = [json.loads(line) for line in output.stdout.splitlines()]
+        assert len(replies) == len(messages) and all(not r["Error"] for r in replies), replies
+        epoch = epoch or replies[0]["Position"]["Epoch"]
+        assert all(r["Position"]["Epoch"] == epoch for r in replies)
+        for reply, expected in zip([r for r in replies if r.get("Snapshot")], [1 if cycle % 2 else 2, 0], strict=True):
+            state = reply["Snapshot"]
+            surface, = state["Surfaces"]
+            policy = state["Profile"]["Policy"]
+            assert policy["HostPid"] == host and policy["Viewers"] == surface["Viewers"] == expected
+            assert surface["Pid"] == worker_pid and surface["Instance"] == view["Instance"] and surface["Mounted"] == bool(expected)
+            assert surface["State"] == "ready" and not state["Active"]
+        if cycle > 5:
+            costs.append(elapsed)
+        if cycle % 10 == 5:
+            resources(cycle - 5)
+    assert len(costs) == 50 and len(samples) == 6
+    print("REOPEN_RESOURCES", json.dumps(dict(host=host, worker=worker_pid, epoch=epoch, warmup=5, cycles=50,
+          cycle_ns=costs, p95_ns=sorted(costs)[47], samples=samples), separators=(",", ":")), flush=True)
+
+
 def sample_control_latency(view, lease):
     # Include Control's stdio framing and each fresh authenticated Host pipe. Avoid
     # measuring Python JSON parsing or confusing renew admission with frame delivery.
@@ -1199,6 +1250,7 @@ try:
                 print("PASS dual view", mode, "one worker, either window can leave first, stale detach rejected", flush=True)
                 if mode == "mstscax_capture":
                     sample_control_latency(view, dict(lease, Lease=str(uuid.uuid4())))
+                    sample_reopen(view, lease)
             else:
                 call("surface-mount", **lease, Name="observer", error="stale")
             call("surface-mount", **dict(lease, Lease=str(uuid.uuid4())))
