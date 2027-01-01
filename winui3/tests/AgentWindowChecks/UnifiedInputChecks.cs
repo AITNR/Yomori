@@ -76,7 +76,7 @@ internal static class UnifiedInputChecks
             var session = new UnifiedInputSession(server, generation, epoch, "sky", binding, ct);
             bool current = true;
             Task<string> Send(string key) => session.NavigateOnceAsync(key, binding, 640, 360, () => current);
-            foreach (string key in new[] { "alt", "ctrl", "ctrl+v", "alt+tab", "ctrl+alt+left", "shift+shift+a", "win+r", "ctrl+a,b", "ctrl++a" })
+            foreach (string key in new[] { "shift+insert", "shift+delete", "ctrl+shift+delete", "alt", "ctrl", "ctrl+v", "alt+tab", "ctrl+alt+left", "shift+shift+a", "win+r", "ctrl+a,b", "ctrl++a" })
                 Require(await Send(key) == "rejected");
             foreach (var bad in new[] { "click:640:0:640:360", "click:0:360:640:360", "click:-1:0:640:360",
                 "click:0:1:800:600", "click:00:0:640:360", "click:1:1:640:360:right" })

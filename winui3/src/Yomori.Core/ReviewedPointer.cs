@@ -86,6 +86,8 @@ public static class ReviewedKey
         .Concat(Editing.Select(key => "ctrl+" + key))
         .Concat(Editing.Select(key => "ctrl+shift+" + key))
         .Concat(Arrows.Select(key => "alt+" + key))
-        .Concat(Arrows.Select(key => "alt+shift+" + key)).ToArray());
+        .Concat(Arrows.Select(key => "alt+shift+" + key))
+        // The agent rejects Shift together with either clipboard scan code, even with Ctrl.
+        .Where(key => key is not ("shift+insert" or "shift+delete" or "ctrl+shift+delete")).ToArray());
     public static bool Allowed(string? key) => key != null && Names.Contains(key);
 }

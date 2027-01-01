@@ -1506,7 +1506,7 @@ def isolated_catalog():
             tool, = (item for item in listing if item["name"] == "yomori_input")
             allowed = tool["inputSchema"]["properties"]["key"]["enum"]
             assert len(allowed) == len(set(allowed))
-            for invalid in ("alt+tab", "ctrl+v", "win+r", "ctrl+alt+left", "ctrl+ctrl+a", "shift+ctrl+a", "ctrl++a"):
+            for invalid in ("shift+insert", "shift+delete", "ctrl+shift+delete", "alt+tab", "ctrl+v", "win+r", "ctrl+alt+left", "ctrl+ctrl+a", "shift+ctrl+a", "ctrl++a"):
                 assert invalid not in allowed
                 assert pointer(action="start", key=invalid, request=uuid.uuid4().hex)["error"]["code"] == -32602
             for chord in ("ctrl+a", "ctrl+shift+left", "alt+right", "shift+tab"):
