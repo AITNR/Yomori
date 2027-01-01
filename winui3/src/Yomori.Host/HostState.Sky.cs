@@ -11,15 +11,16 @@ internal sealed partial class HostState
     private sealed record SkyReview(Guid Caller, Guid Code, long Started, bool Observe, int Remaining = 5, long Last = 0, Command? Viewer = null,
         int Peer = 0, string? Generation = null, string? Reference = null, SkyInspection? View = null, bool Approved = false,
         Guid Request = default, bool Paused = false, bool Preview = false, string? Navigation = null);
-    // Retain only operation identifiers and counters. Never keep the viewer, target or program in a receipt.
-    private sealed record SkyReceipt(Guid Caller, Guid Request, Guid Code, string Phase, int Delivered, long Finished, bool Preview, bool Navigation);
+    // Compare the original bounded scope in memory only. Never persist or echo the direction,
+    // and never retain a viewer, target, frame or program in a receipt.
+    private sealed record SkyReceipt(Guid Caller, Guid Request, Guid Code, string Phase, int Delivered, long Finished, bool Preview, string? Navigation);
     internal sealed record SkyImage(string Png, string Review);
     private readonly List<SkyReceipt> _skyReceipts = [];
     private void EndSkyReview(string phase)
     {
         if (_navigationStop != null) { _navigationStop.Cancel(); return; }
         if (_skyReview is { Request: var request } active && request != Guid.Empty)
-            _skyReceipts.Add(new(active.Caller, request, active.Code, phase, 5 - active.Remaining, Environment.TickCount64, active.Preview, active.Navigation != null));
+            _skyReceipts.Add(new(active.Caller, request, active.Code, phase, 5 - active.Remaining, Environment.TickCount64, active.Preview, active.Navigation));
         _skyReview = null;
     }
     private static object SkyStatus(SkyReview active) => new
@@ -30,7 +31,7 @@ internal sealed partial class HostState
     };
     private static object SkyStatus(SkyReceipt receipt) => new
     {
-        phase = receipt.Phase, review = receipt.Code.ToString("N"), scope = receipt.Navigation ? "foreground_navigation" : receipt.Preview ? "foreground_preview" : "foreground_metadata",
+        phase = receipt.Phase, review = receipt.Code.ToString("N"), scope = receipt.Navigation != null ? "foreground_navigation" : receipt.Preview ? "foreground_preview" : "foreground_metadata",
         delivered = receipt.Delivered, expires_in_ms = 0
     };
     private SkyReview? _skyReview;
@@ -101,7 +102,7 @@ internal sealed partial class HostState
             {
                 var prior = _skyReceipts.FirstOrDefault(item => item.Caller == caller &&
                     (request != Guid.Empty ? item.Request == request : item.Code == code));
-                if (prior != null) return verb == "start" && (prior.Preview != preview || prior.Navigation != (navigation != null)) ? Denied() : (SkyStatus(prior), false);
+                if (prior != null) return verb == "start" && (prior.Preview != preview || prior.Navigation != navigation) ? Denied() : (SkyStatus(prior), false);
             }
             if (_navigationStop != null)
             {

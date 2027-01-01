@@ -662,6 +662,9 @@ def sky_checks(imported):
                 final = sky_reply("handoff", code)
                 assert final["phase"] == "handed_off" and final["delivered"] == 0
                 assert sky_reply("result", code) == final
+                assert metadata(**navigation) == final and "key" not in final
+                for other in ("right", "up", "down"):
+                    assert ask_sky(caller, **dict(navigation, key=other))["result"]["isError"]
                 assert ask_sky(caller, action="execute", review=code)["result"]["isError"]
                 assert ask_sky(uuid.uuid4().hex, action="result", review=code)["result"]["isError"]
                 second = metadata(**dict(navigation, request=uuid.uuid4().hex))["review"]

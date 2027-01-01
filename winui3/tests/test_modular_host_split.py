@@ -211,6 +211,27 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn("_tasks.IsEnabled = false;", ui)
         self.assertIn("_tasks.IsEnabled = true; LoadTaskFields();", ui)
 
+    def test_soak_summary_requires_complete_matching_run(self):
+        import json
+        from summarize_host_soak import summarize
+        host = dict(Id=12, Start=23, Threads=8, HandleCount=400, PrivateMemorySize64=1200, WorkingSet64=1500)
+        rows = [dict(host=host, cycle=i, elapsed=576 * i, client_ns=(i + 1) * 1000000, retired=100 + i,
+                     epoch="a" * 32, viewers=1 + i % 2) for i in range(51)]
+
+        def lines(items):
+            return ["SOAK_SAMPLE " + json.dumps(row) for row in items] + ["PASS isolated reopen duration_seconds 28800"]
+
+        self.assertEqual(summarize(lines(rows), "8h")["client_ms"]["p95"], 49)
+        for invalid in (lines(rows)[:-1], lines(rows[:-1]), lines(rows) * 2):
+            with self.assertRaises(ValueError):
+                summarize(invalid, "8h")
+        for change in (dict(epoch="b" * 32), dict(host=dict(host, Start=24)), dict(viewers=1),
+                       dict(elapsed=575), dict(cycle=2), dict(client_ns=-1)):
+            with self.assertRaises(ValueError):
+                summarize(lines([rows[0], dict(rows[1], **change), *rows[2:]]), "8h")
+        with self.assertRaises(ValueError):
+            summarize(lines(rows), "smoke")
+
     def test_workspace_repair_requires_idle_peer_and_durable_confirmation(self):
         read = lambda path: (WINUI / "src" / path).read_text("utf8")
         host = read("Yomori.Host/HostState.cs")
