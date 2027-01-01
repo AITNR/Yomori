@@ -201,7 +201,7 @@ internal sealed partial class WorkspaceWindow
         var enabled = new ToggleSwitch { Header = "启用回放", IsOn = child?.Enabled ?? false };
         var form = new StackPanel { Spacing = 8 };
         form.Children.Add(name); form.Children.Add(profile); form.Children.Add(mode); form.Children.Add(delay); form.Children.Add(enabled);
-        form.Children.Add(Text(13, "开启后需要另行核对授权，关闭后跳过。仅操作本次启动的父程序窗口。通道回放需独立代理 3.2.34 以上，且只能启用一个回放子任务。"));
+        form.Children.Add(Text(13, "开启后需要另行核对授权，关闭后跳过。仅操作本次启动的父程序窗口。通道回放需独立代理 3.2.35 以上，且只能启用一个回放子任务。"));
         var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = task.Name + " · 回放",
             Content = new ScrollViewer { Content = form, MaxHeight = 420 }, PrimaryButtonText = "保存", CloseButtonText = "取消" };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;

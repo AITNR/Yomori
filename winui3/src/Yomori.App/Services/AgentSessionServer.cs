@@ -810,6 +810,10 @@ public sealed partial class AgentSessionServer : IDisposable
         string.IsNullOrEmpty(session.ActiveCommandId) && string.IsNullOrEmpty(session.LastCommandId) &&
         string.IsNullOrEmpty(session.LastPhase);
 
+    internal bool SupportsWorkspaceReplay(string generation) =>
+        _session is { IsFresh: true, WorkspaceReplayV1: true, Implementation: "rust" } peer &&
+        peer.Generation == generation && Version.TryParse(peer.Version, out var version) && version >= new Version(3, 2, 35);
+
     internal bool SupportsConditionalTerminal => _session is { IsFresh: true, ConditionalQueueTerminal: true };
 
     internal AckFrame? ReadConditionalAck(string generation, string id)
@@ -1463,6 +1467,7 @@ public sealed partial class AgentSessionServer : IDisposable
             ActiveCommandId = hello.ActiveCommandId;
             LastPhase = hello.LastPhase;
             SupportsPause = hello.SupportsPause;
+            WorkspaceReplayV1 = hello.WorkspaceReplayV1;
             ConditionalQueueTerminal = hello.ConditionalQueueTerminal;
             RawLogV1 = hello.RawLogV1;
         }
@@ -1476,6 +1481,7 @@ public sealed partial class AgentSessionServer : IDisposable
         public string? ConditionalId;
         public AckFrame? ConditionalAck;
         public StatusFrame? ConditionalStatus;
+        public bool WorkspaceReplayV1 { get; }
         public bool ConditionalQueueTerminal { get; }
         public bool RawLogV1 { get; }
         public RawLogArchivePump? RawArchive { get; set; }

@@ -166,8 +166,7 @@ public sealed partial class WorkspaceAgent : IDisposable
     public bool MoveRelative(GraphicsTarget target, string generation, int dx, int dy) =>
         MotionGeneration(target) == generation && _server.SendRelativeMouse(dx, dy, expectedGeneration: generation);
     internal bool CanReplay(string generation) => _workspace.AllowAgentReplay && SeparateSession &&
-        _server.Implementation == "rust" && Version.TryParse(_server.AgentVersion, out var version) &&
-        version >= new Version(3, 2, 34) && _server.IsCurrentGeneration(generation);
+        _server.SupportsWorkspaceReplay(generation);
     public bool SupportsProcessMonitor(string generation) => _server.Implementation == "rust" &&
         Version.TryParse(_server.AgentVersion, out var version) && version >= new Version(3, 2, 33) &&
         _server.IsCurrentGeneration(generation);

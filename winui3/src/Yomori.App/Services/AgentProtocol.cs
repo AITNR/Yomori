@@ -66,6 +66,7 @@ public sealed class AuthFrame : AgentFrame
 public sealed class HelloFrame : AgentFrame
 {
     [JsonPropertyName("rawLogV1")] public bool RawLogV1 { get; set; }
+    [JsonPropertyName("workspaceReplayV1")] public bool WorkspaceReplayV1 { get; set; }
     [JsonPropertyName("conditionalQueueTerminal")]
     public bool ConditionalQueueTerminal { get; set; }
 
@@ -544,6 +545,7 @@ public static class AgentProtocol
                 break;
             case HelloFrame f:
                 if (f.RawLogV1) fields["rawLogV1"] = true;
+                if (f.WorkspaceReplayV1) fields["workspaceReplayV1"] = true;
                 if (f.ConditionalQueueTerminal) fields["conditionalQueueTerminal"] = true;
                 fields["agentVersion"] = f.AgentVersion;
                 fields["impl"] = f.Impl;

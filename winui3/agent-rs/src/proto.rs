@@ -128,6 +128,8 @@ pub enum Frame {
         conditional_queue_terminal: bool,
         #[serde(rename = "rawLogV1", default, skip_serializing_if = "is_false")]
         raw_log_v1: bool,
+        #[serde(rename = "workspaceReplayV1", default, skip_serializing_if = "is_false")]
+        workspace_replay_v1: bool,
     },
     HelloOk {
         #[serde(default)]
@@ -608,6 +610,7 @@ mod tests {
             supports_pause: true,
             conditional_queue_terminal: true,
             raw_log_v1: false,
+            workspace_replay_v1: false,
         };
         let line = hello.to_line().unwrap();
         assert!(!line.contains("masExecutor"), "新代理不得通告 MAS 能力：{line}");

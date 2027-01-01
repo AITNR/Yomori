@@ -94,6 +94,7 @@ def run(exe, stall=False, worker=None, replay=False):
                         expected = hmac.digest(key, challenge + base64.b64decode(auth["agentNonce"]), "sha256")
                         assert hmac.compare_digest(base64.b64decode(auth["mac"]), expected)
                         hello = until(lambda m: m["type"] == "hello")
+                        assert hello.get("workspaceReplayV1", False) is replay
                         assert hello["impl"] == "rust" and hello["conditionalQueueTerminal"] is True
                         send(type="hello_ok", id="", serverVersion="isolated-wire-review", heartbeatSeconds=1)
                         return hello

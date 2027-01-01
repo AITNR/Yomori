@@ -591,7 +591,7 @@ def local_dispatch_checks(task):
     remote = local_edit("save-slot", Name=task, Channel="test")["ObjectId"]
     local_edit("wait-mode", Target=task, Name="process_name", Executable="HostWorker.exe", Enabled=True)
     prior = count()
-    for cycle, version in enumerate(("3.2.32", "3.2.33", "3.2.34", "3.2.34")):
+    for cycle, version in enumerate(("3.2.32", "3.2.33", "3.2.35", "3.2.35", "3.2.35", "3.2.34")):
         with socket.create_connection(("127.0.0.1", port), 10) as peer, peer.makefile("rb") as reader:
             def send(kind, ident="", **data):
                 peer.sendall((json.dumps(dict(type=kind, id=ident, **data)) + "\n").encode())
@@ -600,7 +600,7 @@ def local_dispatch_checks(task):
             mac = hmac.digest(key, base64.b64decode(challenge["nonce"]) + nonce, "sha256")
             send("auth", mac=encode(mac), agentNonce=encode(nonce))
             send("hello", impl="rust", agentVersion=version, user="fixture", sessionId=42, integrity="high",
-                 pid=os.getpid(), conditionalQueueTerminal=True)
+                 pid=os.getpid(), conditionalQueueTerminal=True, **({} if cycle == 4 else dict(workspaceReplayV1=True)))
             assert json.loads(reader.readline())["type"] == "hello_ok"
             until(lambda: call("snapshot")["Snapshot"]["AgentOnline"], bool)
             if cycle == 2:
@@ -630,7 +630,11 @@ def local_dispatch_checks(task):
                 plan.write_bytes(content + b" ")
                 local_edit("start", Target=remote, error="rejected")
                 plan.write_bytes(content)
-            if cycle == 3:
+            if cycle in (4, 5):
+                call("preview-replay", **select, error="denied")
+                local_edit("start", Target=remote, error="rejected")
+                print("PASS rejected missing workspace replay capability or old agent before dispatch", flush=True)
+            elif cycle == 3:
                 assert not call("preview-replay", **select)["Arguments"]["Approved"]
                 local_edit("start", Target=remote, error="rejected")
                 print("PASS channel replay approval bound to target, profile contents and agent generation", flush=True)

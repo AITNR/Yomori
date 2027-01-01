@@ -130,7 +130,7 @@ public sealed partial class LocalCalendar
         var target = config.Target(channel, ClientModes.DirectGpu);
         var generation = agent.Check(channel);
         if (target.InputLocked || config.AgentReadiness(agent) != "ready" || !agent.CanReplay(generation))
-            throw new InvalidOperationException("请确认输入未锁定，通道为独立本机会话且已连接 Rust 3.2.34 或更高版本的工作区代理。");
+            throw new InvalidOperationException("请确认输入未锁定，通道为独立本机会话且已连接 Rust 3.2.35 或更高版本的工作区代理。");
         return new(channel, generation, config.Version, channel + " · " + agent.FinishTarget);
     }
     private readonly HashSet<ReplayGrant> _replays = [];
