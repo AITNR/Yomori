@@ -345,6 +345,12 @@ internal static class UnifiedInputChecks
         agent.Reply(agent.Expect("input_end_v1"), true, "released");
         Require(await evidenceEnd);
         Console.WriteLine("PASS unified input: canonical array, duplicate fences, ordered TCP batch and release");
+        var folder = Path.Combine(Path.GetTempPath(), "workspace", "scripts");
+        string? SelectFile(string path) => Yomori.WorkspaceProgramSelection.Match(folder, path, ["App.exe", "plan.json"]);
+        Require(SelectFile(Path.Combine(folder, "APP.EXE")) == "App.exe");
+        foreach (var path in new[] { "App.exe", Path.Combine(folder, "..", "App.exe"), Path.Combine(folder, "child", "App.exe"),
+            Path.Combine(folder, "missing.exe"), Path.Combine(folder, "plan.json"), Path.Combine(folder + "2", "App.exe") })
+            Require(SelectFile(path) == null);
         foreach (var final in new[] { "ended", "delivered_released", "rejected", "unknown", "release_unknown" })
         {
             var states = new Queue<string>(new[] { "executing", "releasing", final });

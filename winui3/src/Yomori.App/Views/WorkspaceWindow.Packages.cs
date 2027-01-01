@@ -71,6 +71,21 @@ internal sealed partial class WorkspaceWindow
                 await GuardAsync(() => SavePreferenceAsync("update-channel", name: _releaseChannel.SelectedIndex == 1 ? "beta" : "stable"));
         };
     }
+    private async Task PickProgramAsync()
+    {
+        var picker = new Microsoft.Windows.Storage.Pickers.FileOpenPicker(AppWindow.Id);
+        picker.FileTypeFilter.Add(".exe");
+        var chosen = await picker.PickSingleFileAsync();
+        if (chosen == null || _closed.IsCancellationRequested) return;
+        var folder = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Yomori", "HostWorkspaces", _id.ToString("N"), "scripts");
+        var key = WorkspaceProgramSelection.Match(folder, chosen.Path, _scripts.Items.OfType<string>());
+        if (key == null)
+            throw new InvalidOperationException($"请选择此工作区 scripts 目录中已列出的程序。新文件请刷新后再选。已安装的脚本请使用「使用已安装入口」。目录为 {folder}");
+        _scripts.SelectedItem = key;
+        if (string.IsNullOrWhiteSpace(_name.Text)) _name.Text = System.IO.Path.GetFileNameWithoutExtension(key);
+        _name.Focus(FocusState.Programmatic);
+    }
     private async Task EditMirrorAsync()
     {
         var secret = new PasswordBox { Header = "仅在本工作区使用，保存到 Windows 凭据管理器" };

@@ -108,7 +108,7 @@ internal sealed partial class WorkspaceWindow : Window
         AddPackageControls();
         _online.Children.Add(Row(Text(20, "任务与日历"), ButtonFor("任务库与今日安排", () => OpenTasksAsync(false))));
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_name, "工作区任务名称");
-        _online.Children.Add(Row(_name, _scripts));
+        _online.Children.Add(Row(_name, _scripts, ButtonFor("选择程序文件", PickProgramAsync)));
         _online.Children.Add(Row(ButtonFor("添加任务", () => SaveTaskAsync(false)), ButtonFor("保存所选任务", () => SaveTaskAsync(true)),
             ButtonFor("放弃草稿", DiscardAsync)));
         AddRuleControls();
