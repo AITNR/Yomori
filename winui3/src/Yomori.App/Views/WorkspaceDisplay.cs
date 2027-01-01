@@ -57,7 +57,7 @@ internal sealed partial class WorkspaceDisplay : Window
         if (!multi && target.Mode == "direct_gpu")
         {
             var visual = new ToggleSwitch { OffContent = "静止提醒关", OnContent = "静止提醒开", MinWidth = 0 };
-            ToolTipService.SetToolTip(visual, "仅此窗口每 5 秒抽查直传画面。画面持续 60 秒基本未变时提示，不保存画面、不停止任务。");
+            ToolTipService.SetToolTip(visual, "此窗口每 5 秒抽查直传画面。持续 60 秒基本未变时同步提醒到工作区通道列表。仅上报帧序号、时间和稳定区域数量，不保存画面、不停止任务。");
             visual.Toggled += (_, _) => { if (!_closed && _tiles.Count == 1) _tiles[0].MonitorPicture(visual.IsOn); };
             bar.Children.Add(visual);
             var inspect = new Button { Content = "检查 Skydive 目标" };

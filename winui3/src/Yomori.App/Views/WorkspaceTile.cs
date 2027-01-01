@@ -28,6 +28,7 @@ internal sealed class WorkspaceTile
     private bool _awaitingPicture;
     private long _nextVisual;
     private ulong _publishedSequence;
+    private PictureProgress? _picture;
     internal void MonitorPicture(bool enabled)
     {
         ResetPicture();
@@ -41,6 +42,7 @@ internal sealed class WorkspaceTile
         _awaitingPicture = false;
         _nextVisual = 0;
         _publishedSequence = 0;
+        _picture = null;
     }
     private void ObservePicture(ulong published)
     {
@@ -55,7 +57,7 @@ internal sealed class WorkspaceTile
         var now = PreviewStallDetector.NowMs();
         if (now >= _nextVisual)
         {
-            if (_awaitingPicture) _visual.Interrupt();
+            if (_awaitingPicture) { _visual.Interrupt(); _picture = null; }
             _awaitingPicture = true;
             tap.Bind(this, PreviewStallRoute.DirectGpu, 1);
             tap.Request(this, now);
@@ -79,10 +81,12 @@ internal sealed class WorkspaceTile
         {
             _awaitingPicture = false;
             _visual.Observe(sample);
+            _picture = _visual.HasObservation ? new(_publishedSequence, Environment.TickCount64, _visual.ObservedMs, _visual.StableTiles) : null;
         }
         else if (_awaitingPicture && !tap.HasDemand)
         {
             _awaitingPicture = false;
+            _picture = null;
             tap.Cancel(this);
             _visual.Interrupt();
         }
@@ -201,7 +205,7 @@ internal sealed class WorkspaceTile
         await ReleaseAsync();
     }
     private Command Intent(string method) => new(method, Name: _observer && method == "surface-mount" ? "observer" : null, Channel: _target.Channel, Instance: _target.Instance, Lease: _lease,
-        Binding: _binding, Adapter: method == "surface-renew" ? _renderer?.AdapterLuid ?? 0 : 0);
+        Binding: _binding, Picture: method == "surface-renew" ? _picture : null, Adapter: method == "surface-renew" ? _renderer?.AdapterLuid ?? 0 : 0);
     private void UpdateDirect(GpuView? gpu)
     {
         if (gpu == null)
@@ -324,7 +328,7 @@ internal sealed class WorkspaceTile
                     ObserveFrames(stream.Sequence, _frames);
                     ObservePicture(stream.Sequence);
                 }
-                else ObserveFrames(null, null);
+                else { ResetPicture(); ObserveFrames(null, null); }
                 return;
             }
             if (_target.Mode == "mstscax")

@@ -35,3 +35,31 @@ internal sealed class WorkspaceProgress(long thresholdMs)
             level: quiet ? FailureLog.Level.Warning : FailureLog.Level.Info, localOnly: true);
     }
 }
+
+// A display can report an observation, never an instruction to stop a task.
+// The host independently requires continuity of both time and publication counters.
+internal sealed class WorkspacePictureProgress
+{
+    private long _start, _last;
+    private ulong _sequence;
+    internal bool Quiet { get; private set; }
+    internal bool Current(long now) => _last != 0 && now >= _last && now - _last <= 8000;
+    internal void Observe(long now, ulong published, ulong sequence, long sample, long observed, int tiles)
+    {
+        var valid = sample > 0 && sample <= now && sequence > 0 && sequence <= published &&
+            observed >= 0 && tiles is >= 0 and <= 16;
+        if (!valid || !Current(now) || sample < _last || sequence < _sequence)
+        {
+            _last = _start = 0;
+            _sequence = 0;
+            Quiet = false;
+            if (!valid || now - sample > 2000) return;
+        }
+        if (sample == _last && sequence == _sequence) return;
+        if (_last == 0 || sample <= _last || sequence <= _sequence || sequence - _sequence < 4 ||
+            tiles < 12 || observed < sample - _last) _start = sample;
+        _last = sample;
+        _sequence = sequence;
+        Quiet = sample - _start >= 60000 && observed >= 60000 && tiles >= 12;
+    }
+}

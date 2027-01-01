@@ -7,8 +7,10 @@ using Yomori.Models;
 using Yomori.Services;
 
 // No external download or launch. The fixture apphost is only read as a known PE file.
-if (Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted" ||
-    Environment.GetEnvironmentVariable("RUNNER_TEMP") is not { } temp) return 2;
+var local = args is ["--local-fixture"];
+var temp = local ? Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..")) : Environment.GetEnvironmentVariable("RUNNER_TEMP");
+if ((!local && Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted") ||
+    temp == null || !File.Exists(Path.Combine(temp, "worker", "HostWorker.exe"))) return 2;
 var skyTarget = new { process_exe = "Sample.exe", visible = true, foreground = true, window_ref = new string('a', 32),
     client_bounds = new[] { 10, 12, 650, 372 }, title = "private caption" };
 var visibleWindows = SkyWindowMetadata.Read(System.Text.Json.JsonSerializer.Serialize(new { windows = new[] {
@@ -16,6 +18,23 @@ var visibleWindows = SkyWindowMetadata.Read(System.Text.Json.JsonSerializer.Seri
     skyTarget with { client_bounds = new[] { 0, 0, 9999, 100 } }, skyTarget with { process_exe = "../Sample.exe" } } })).ToArray();
 if (visibleWindows is not [{ Exe: "Sample.exe", Width: 640, Height: 360, Foreground: true }])
     throw new InvalidDataException("sky foreground metadata");
+var picture = new WorkspacePictureProgress();
+for (int n = 0; n <= 12; n++)
+{
+    var now = 1000 + n * 5000;
+    var sequence = (ulong)(4 + n * 4);
+    picture.Observe(now, sequence, sequence, now, 60000, 12);
+    if (picture.Quiet != (n == 12)) throw new InvalidDataException("picture independent duration");
+    picture.Observe(now + 1000, sequence, sequence, now, 60000, 12);
+}
+if (!picture.Quiet || picture.Current(69001)) throw new InvalidDataException("picture expiry");
+picture.Observe(66000, 56, 56, 66000, 65000, 11);
+if (picture.Quiet) throw new InvalidDataException("picture changed");
+for (int n = 1; n <= 14; n++) picture.Observe(66000 + n * 5000, 56, 56, 66000 + n * 5000, 60000, 16);
+if (picture.Quiet) throw new InvalidDataException("frozen sequence counted as fresh frames");
+picture.Observe(140000, 60, 61, 140000, 60000, 16);
+if (picture.Current(140000)) throw new InvalidDataException("future sequence");
+Console.WriteLine("PASS picture continuity, stale and frozen publication, changed tiles and future sequence");
 var hostProgress = new WorkspaceProgress(15000);
 var frameProgress = new WorkspaceProgress(20000);
 for (int second = 0; second <= 25; second++)

@@ -11,10 +11,19 @@ import time
 import tempfile
 import uuid
 
-if os.getenv("GITHUB_ACTIONS") != "true" or sys.platform != "win32":
-    raise SystemExit("This test is for Windows Actions only")
+local_replay = sys.argv[1:2] == ["--local-replay"]
+if not __debug__ or sys.platform != "win32" or (not local_replay and os.getenv("GITHUB_ACTIONS") != "true"):
+    raise SystemExit("Full integration requires Windows Actions. Use --local-replay for the isolated failure fixture.")
 
-package, worker, agent_program = map(lambda p: Path(p).resolve(), sys.argv[1:])
+if local_replay:
+    build = Path(sys.argv[2]).resolve(strict=True)
+    scratch = tempfile.TemporaryDirectory(prefix="yomori-replay-check-")
+    package = Path(scratch.name)
+    for role in ("server", "client"):
+        shutil.copytree(build / "backend" / role, package / role)
+    worker = build / "worker"
+else:
+    package, worker, agent_program = map(lambda p: Path(p).resolve(), sys.argv[1:])
 server = package / "server" / "Yomori.Host.exe"
 client = package / "client" / "Yomori.Control.exe"
 assert server.is_file() and client.is_file()
@@ -341,7 +350,251 @@ def close():
     assert process.wait(10) == 0
 
 
+def local_edit(method, **fields):
+    return write(method, call("snapshot")["Snapshot"]["Revision"], **fields)
+
+
+def replay_checks(timed_task, timeout_slot, marker):
+    boot()
+    replay = dict(Target=timed_task, Name="回放", Executable="plan.json", Seconds=2, Enabled=True, Destination=0)
+    local_edit("save-replay", **dict(replay, Executable="../plan.json"), error="rejected")
+    change = uuid.uuid4().hex
+    local_edit("save-replay", **replay, op=change)
+    projected = next(t for t in call("snapshot")["Snapshot"]["Tasks"] if t["Id"] == timed_task)
+    gui, = projected["Children"]
+    assert gui["Kind"] == "gui_click" and gui["Locator"] == "annotated" and gui["Executable"] == "plan.json"
+    call("preview-replay", Target=timed_task, Child=gui["Id"], Channel="", error="denied")
+    prior_count = count()
+    local_edit("start", Target=timeout_slot, error="rejected")
+    assert count() == prior_count
+    close()
+    media = package / "agent-rust" / "gui"
+    media.mkdir(parents=True, exist_ok=True)
+    for leaf in ("GuiReplay.ps1", "GuiLocatorMath.cs", "GuiTemplateMatch.cs"):
+        if local_replay:
+            (media / leaf).write_text("exit 8\n")
+        else:
+            shutil.copyfile(Path(__file__).resolve().parents[1] / "tools" / leaf, media / leaf)
+    command.append("--allow-replay")
+    boot()
+    view = call("snapshot")["Snapshot"]
+    permissions = view["Profile"]["Policy"]
+    assert permissions["Replay"] and not any(permissions[k] for k in ("AgentRepair", "SessionFinish", "AutoConnect", "Shots"))
+    selection = dict(Revision=view["Revision"], Target=timed_task, Channel="", Child=gui["Id"])
+    replay_path = scripts / "plan.json"
+    for invalid in [dict(version=2), dict(version=2, window=dict(process="Other"), steps=[dict(kind="annotated", xRel=0, yRel=0)]),
+                    dict(version=2, window=dict(process="HostWorker"), steps=[dict(kind="annotated", xRel=1, yRel=0)])]:
+        replay_path.write_text(json.dumps(invalid))
+        call("preview-replay", **selection, error="invalid")
+    replay_path.write_text(json.dumps(dict(version=2, window=dict(process="HostWorker"), steps=[dict(kind="annotated", xRel=.3, yRel=.4)])))
+    offer = call("preview-replay", **selection)["Arguments"]
+    assert not offer["Approved"] and offer["Program"] == "HostWorker.exe"
+    # The next Control process cannot use the offer issued to a different PID.
+    call("grant-replay", **selection, Instance=offer["Confirmation"], Enabled=True, error="invalid")
+    call("grant-replay", **selection, Enabled=False)
+    assert count() == prior_count
+    local_edit("undo", Target=change)
+    change = uuid.uuid4().hex
+    local_edit("save-replay", **dict(replay, Destination=2), op=change)
+    view = call("snapshot")["Snapshot"]
+    control, = next(t for t in view["Tasks"] if t["Id"] == timed_task)["Children"]
+    assert control["Locator"] == "uia"
+    selection.update(Revision=view["Revision"], Child=control["Id"])
+    window = dict(c="Window", n="fixture", a="", i=0)
+    button = dict(c="Button", n="", a="ok", i=0)
+    action = dict(kind="click", button="left", path=[window, button], ms=10)
+    def profile(step):
+        replay_path.write_text(json.dumps(dict(version=1, window=dict(process="HostWorker"), actions=[step])))
+    for bad in [dict(action, kind="key"), dict(action, button="right"), dict(action, path=[window]),
+                dict(action, path=[window, dict(button, a="")]), dict(action, path=[window, dict(button, i=-1)])]:
+        profile(bad)
+        call("preview-replay", **selection, error="invalid")
+    profile(action)
+    offer = call("preview-replay", **selection)["Arguments"]
+    assert not offer["Approved"] and offer["Confirmation"]
+    local_edit("start", Target=timeout_slot, error="rejected")
+    assert count() == prior_count
+    # Deliberately inert component. No desktop API or real input even if the file-change check regresses.
+    fixture = media / "GuiReplay.ps1"
+    original_script = fixture.read_bytes()
+    fixture.write_text("exit 7\n")
+    import threading
+    confirmer = subprocess.Popen([str(client), workspace, "replay-requests"], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, encoding="utf8")
+    watchdog = threading.Timer(100, confirmer.kill)
+    watchdog.start()
+    def confirmation(method, **extra):
+        confirmer.stdin.write(json.dumps(dict(Method=method, **selection, **extra)) + "\n")
+        confirmer.stdin.flush()
+        return json.loads(confirmer.stdout.readline())
+    try:
+        token = confirmation("preview-replay")["Arguments"]["Confirmation"]
+        profile(dict(action, ms=20))
+        assert confirmation("grant-replay", Enabled=True, Instance=token)["Error"]["Code"] == "invalid"
+        profile(action)
+        assert confirmation("grant-replay", Enabled=True, Instance=token)["Error"]["Code"] == "invalid"
+        token = confirmation("preview-replay")["Arguments"]["Confirmation"]
+        assert confirmation("grant-replay", Enabled=True, Instance=token)["Arguments"]["Approved"]
+        assert confirmation("grant-replay", Enabled=True, Instance=token)["Error"]["Code"] == "invalid"
+        finish.unlink(missing_ok=True)
+        marker.touch()
+        began = time.monotonic()
+        failed = local_edit("start", Target=timeout_slot)["Run"]
+        until(count, lambda n: n == prior_count + 1)
+        terminal = until(lambda: call("operation", Operation=failed["Operation"])["Run"],
+                         lambda r: r["State"] != "running", 55)
+        print("replay terminal seconds", round(time.monotonic() - began, 2), flush=True)
+        assert terminal["State"] == "failed", terminal
+        events = call("activity", Target=failed["Batch"])["Activity"]
+        assert [e["State"] for e in reversed(events)] == ["started", "started", "failed", "failed"], events
+        assert all(e["Index"] == 1 for e in events), events
+        pid = int(starts.read_text().splitlines()[-1])
+        subprocess.run(["pwsh", "-NoProfile", "-Command", f"if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{exit 1}};exit 0"],
+                       check=True, timeout=10)
+        assert not confirmation("grant-replay", Enabled=False)["Arguments"]["Approved"]
+        print("PASS same-client approval, file replacement, single use, replay failure stops owned parent", flush=True)
+    finally:
+        finish.touch()
+        marker.unlink(missing_ok=True)
+        confirmer.stdin.close()
+        confirmer.wait(10)
+        watchdog.cancel()
+        confirmer.stdout.close()
+    close()
+    fixture.write_bytes(original_script)
+    command.remove("--allow-replay")
+    boot()
+    assert not call("snapshot")["Snapshot"]["Profile"]["Policy"]["Replay"]
+    local_edit("undo", Target=change)
+    print("PASS unapproved GUI subtask denied before parent launch and undo", flush=True)
+
+
+def sky_checks(imported):
+    sky_config = imported / "config.json"
+    before_review = sky_config.read_bytes()
+    preferences = json.loads(before_review.decode("utf-8-sig"))
+    preferences["skydive"] = dict(enabled=True, control_enabled=True, external_enabled=True)
+    sky_config.write_text(json.dumps(preferences))
+    command.append("--allow-graphics")
+    boot(False, mcp="read")
+    header = "X-Yomori-Skydive-Client"
+    caller = uuid.uuid4().hex
+    def available_for(who):
+        return {t["name"] for t in rpc("tools/list", **{header: who})["result"]["tools"]}
+    assert "yomori_skydive" not in available_for("invalid") and "yomori_skydive" in available_for(caller)
+    def ask_sky(who, **args):
+        return rpc("tools/call", dict(name="yomori_skydive", arguments=args), **{header: who})
+    for args in [dict(action="start"), dict(action="targets", channel="test")]:
+        assert ask_sky(caller, **args)["error"]["code"] == -32602
+    pending = ask_sky(caller, action="targets")["result"]
+    review = json.loads(pending["content"][0]["text"])
+    assert not pending["isError"] and set(review) == {"phase", "review", "expires_in_ms"}, pending
+    assert review["phase"] == "pending_local_preview" and 0 < review["expires_in_ms"] <= 30000
+    assert ask_sky(uuid.uuid4().hex, action="targets")["result"]["isError"]
+    call("sky-review", Target=review["review"], Enabled=True, error="denied")
+    again = ask_sky(caller, action="targets")["result"]
+    assert json.loads(again["content"][0]["text"])["review"] == review["review"]
+    code = review["review"]
+    for action in ("poll", "cancel"):
+        for bad in (None, "0" * 32, "A" * 32, 42):
+            assert ask_sky(caller, action=action, review=bad)["error"]["code"] == -32602
+        assert ask_sky(caller, action=action)["error"]["code"] == -32602
+        assert ask_sky(caller, action=action, review=code, extra=True)["error"]["code"] == -32602
+        assert ask_sky(uuid.uuid4().hex, action=action, review=code)["result"]["isError"]
+        assert ask_sky(caller, action=action, review=uuid.uuid4().hex)["result"]["isError"]
+    def sky_reply(action, key):
+        response = ask_sky(caller, action=action, review=key)["result"]
+        assert not response["isError"]
+        return json.loads(response["content"][0]["text"])
+    assert sky_reply("poll", code)["review"] == code
+    assert sky_reply("cancel", code) == {"phase": "cancelled", "review": code}
+    assert ask_sky(caller, action="poll", review=code)["result"]["isError"]
+    fresh = json.loads(ask_sky(caller, action="targets")["result"]["content"][0]["text"])["review"]
+    assert fresh != code
+    for action in ("poll", "cancel"):
+        assert ask_sky(caller, action=action, review=code)["result"]["isError"]
+    assert sky_reply("poll", fresh)["review"] == fresh
+    assert sky_reply("cancel", fresh)["phase"] == "cancelled"
+    observation = ask_sky(caller, action="observe")["result"]
+    assert not observation["isError"]
+    token = json.loads(observation["content"][0]["text"])["review"]
+    assert token not in (fresh, code)
+    assert ask_sky(caller, action="targets")["result"]["isError"]
+    assert ask_sky(caller, action="observe", review=token)["error"]["code"] == -32602
+    assert ask_sky(uuid.uuid4().hex, action="poll", review=token)["result"]["isError"]
+    call("sky-review", Target=fresh, Enabled=False)
+    call("sky-review", Target=token, Enabled=True, error="denied")
+    status = sky_reply("poll", token)
+    assert status["phase"] == "pending_local_preview" and set(status) == {"phase", "review", "expires_in_ms"}
+    assert sky_reply("cancel", token)["phase"] == "cancelled"
+    assert ask_sky(caller, action="poll", review=token)["result"]["isError"]
+    print("PASS Sky bounded observation separated from one-shot approval and stale local stop", flush=True)
+    print("PASS Sky poll and cancellation isolated by caller and review", flush=True)
+    close()
+    command.remove("--allow-graphics")
+    sky_config.write_bytes(before_review)
+    print("PASS private Sky target review, caller isolation, no approval without foreground lease", flush=True)
+
+
+def local_dispatch_checks(task):
+    # Synthetic peer only. No elevation or session operations, never execute received frames.
+    import base64
+    import hmac
+    key = os.urandom(32)
+    encode = lambda data: base64.b64encode(data).decode("ascii")
+    with socket.socket() as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        port = reserve.getsockname()[1]
+    (root / "agent.key").write_text(encode(key))
+    (root / "agent-target.json").write_text(json.dumps(dict(Channel="test", Account="fixture", Session=42, Port=port)))
+    command.append("--allow-agent")
+    boot(False)
+    remote = local_edit("save-slot", Name=task, Channel="test")["ObjectId"]
+    local_edit("wait-mode", Target=task, Name="process_name", Executable="HostWorker.exe", Enabled=True)
+    prior = count()
+    for version in ("3.2.32", "3.2.33"):
+        with socket.create_connection(("127.0.0.1", port), 10) as peer, peer.makefile("rb") as reader:
+            def send(kind, ident="", **data):
+                peer.sendall((json.dumps(dict(type=kind, id=ident, **data)) + "\n").encode())
+            nonce = os.urandom(32)
+            challenge = json.loads(reader.readline())
+            mac = hmac.digest(key, base64.b64decode(challenge["nonce"]) + nonce, "sha256")
+            send("auth", mac=encode(mac), agentNonce=encode(nonce))
+            send("hello", impl="rust", agentVersion=version, user="fixture", sessionId=42, integrity="high",
+                 pid=os.getpid(), conditionalQueueTerminal=True)
+            assert json.loads(reader.readline())["type"] == "hello_ok"
+            until(lambda: call("snapshot")["Snapshot"]["AgentOnline"], bool)
+            if version == "3.2.32":
+                local_edit("start", Target=remote, error="rejected")
+            else:
+                run = local_edit("start", Target=remote)["Run"]
+                packet = json.loads(reader.readline())
+                assert packet["type"] == "command" and packet["id"] == run["CommandId"]
+                step, = packet["tasks"]
+                assert step["wait_mode"] == "process_name" and not step.get("wait_process_name")
+                assert Path(step["workspace_monitor_path"]) == scripts / "HostWorker.exe"
+                send("ack", packet["id"], ok=False)
+                terminal = until(lambda: call("operation", Operation=run["Operation"])["Run"], lambda r: r["State"] != "running")
+                assert terminal["State"] == "failed" and count() == prior
+        until(lambda: call("snapshot")["Snapshot"]["AgentOnline"], lambda online: not online)
+    close()
+    print("PASS Host rejected older peer, exact workspace image, negative ACK without local launch", flush=True)
+
+
 try:
+    if local_replay:
+        boot()
+        initial = call("snapshot")["Snapshot"]
+        write("complete-wizard", initial["Revision"], Name="manual", Enabled=True, Version=initial["Profile"]["Version"])
+        local_edit("automatic", Enabled=False)
+        task = local_edit("save-task", Name="replay fixture", Executable="HostWorker.exe")["ObjectId"]
+        slot = local_edit("save-slot", Name=task)["ObjectId"]
+        close()
+        replay_checks(task, slot, scripts / "ui-lifecycle.flag")
+        close()
+        local_dispatch_checks(task)
+        sky_checks(root)
+        raise SystemExit(0)
     assert subprocess.run(command + ["--allow-input"], timeout=12).returncode == 2
     assert subprocess.run(command + ["--allow-shots"], timeout=12).returncode == 2
     assert subprocess.run(command + ["--allow-replay"], timeout=12).returncode == 2
@@ -691,8 +944,6 @@ try:
     finish.unlink()
     command = [str(server), "--workspace", workspace]
     boot()
-    def local_edit(method, **fields):
-        return write(method, call("snapshot")["Snapshot"]["Revision"], **fields)
 
     def children():
         return call("snapshot")["Snapshot"]["Tasks"][0]["Children"]
@@ -983,113 +1234,7 @@ try:
         marker.unlink(missing_ok=True)
     close()
     print("PASS real timeout cleanup and continuation, timeout policy undo", flush=True)
-    boot()
-    replay = dict(Target=timed_task, Name="回放", Executable="plan.json", Seconds=2, Enabled=True, Destination=0)
-    local_edit("save-replay", **dict(replay, Executable="../plan.json"), error="rejected")
-    change = uuid.uuid4().hex
-    local_edit("save-replay", **replay, op=change)
-    projected = next(t for t in call("snapshot")["Snapshot"]["Tasks"] if t["Id"] == timed_task)
-    gui, = projected["Children"]
-    assert gui["Kind"] == "gui_click" and gui["Locator"] == "annotated" and gui["Executable"] == "plan.json"
-    call("preview-replay", Target=timed_task, Child=gui["Id"], Channel="", error="denied")
-    prior_count = count()
-    local_edit("start", Target=timeout_slot, error="rejected")
-    assert count() == prior_count
-    close()
-    media = package / "agent-rust" / "gui"
-    media.mkdir(parents=True, exist_ok=True)
-    for leaf in ("GuiReplay.ps1", "GuiLocatorMath.cs", "GuiTemplateMatch.cs"):
-        shutil.copyfile(Path(__file__).resolve().parents[1] / "tools" / leaf, media / leaf)
-    command.append("--allow-replay")
-    boot()
-    view = call("snapshot")["Snapshot"]
-    permissions = view["Profile"]["Policy"]
-    assert permissions["Replay"] and not any(permissions[k] for k in ("AgentRepair", "SessionFinish", "AutoConnect", "Shots"))
-    selection = dict(Revision=view["Revision"], Target=timed_task, Channel="", Child=gui["Id"])
-    replay_path = scripts / "plan.json"
-    for invalid in [dict(version=2), dict(version=2, window=dict(process="Other"), steps=[dict(kind="annotated", xRel=0, yRel=0)]),
-                    dict(version=2, window=dict(process="HostWorker"), steps=[dict(kind="annotated", xRel=1, yRel=0)])]:
-        replay_path.write_text(json.dumps(invalid))
-        call("preview-replay", **selection, error="invalid")
-    replay_path.write_text(json.dumps(dict(version=2, window=dict(process="HostWorker"), steps=[dict(kind="annotated", xRel=.3, yRel=.4)])))
-    offer = call("preview-replay", **selection)["Arguments"]
-    assert not offer["Approved"] and offer["Program"] == "HostWorker.exe"
-    # The next Control process cannot use the offer issued to a different PID.
-    call("grant-replay", **selection, Instance=offer["Confirmation"], Enabled=True, error="invalid")
-    call("grant-replay", **selection, Enabled=False)
-    assert count() == prior_count
-    local_edit("undo", Target=change)
-    change = uuid.uuid4().hex
-    local_edit("save-replay", **dict(replay, Destination=2), op=change)
-    view = call("snapshot")["Snapshot"]
-    control, = next(t for t in view["Tasks"] if t["Id"] == timed_task)["Children"]
-    assert control["Locator"] == "uia"
-    selection.update(Revision=view["Revision"], Child=control["Id"])
-    window = dict(c="Window", n="fixture", a="", i=0)
-    button = dict(c="Button", n="", a="ok", i=0)
-    action = dict(kind="click", button="left", path=[window, button], ms=10)
-    def profile(step):
-        replay_path.write_text(json.dumps(dict(version=1, window=dict(process="HostWorker"), actions=[step])))
-    for bad in [dict(action, kind="key"), dict(action, button="right"), dict(action, path=[window]),
-                dict(action, path=[window, dict(button, a="")]), dict(action, path=[window, dict(button, i=-1)])]:
-        profile(bad)
-        call("preview-replay", **selection, error="invalid")
-    profile(action)
-    offer = call("preview-replay", **selection)["Arguments"]
-    assert not offer["Approved"] and offer["Confirmation"]
-    local_edit("start", Target=timeout_slot, error="rejected")
-    assert count() == prior_count
-    # Deliberately inert component. No desktop API or real input even if the file-change check regresses.
-    fixture = media / "GuiReplay.ps1"
-    original_script = fixture.read_bytes()
-    fixture.write_text("exit 7\n")
-    import threading
-    confirmer = subprocess.Popen([str(client), workspace, "replay-requests"], stdin=subprocess.PIPE,
-                                 stdout=subprocess.PIPE, encoding="utf8")
-    watchdog = threading.Timer(30, confirmer.kill)
-    watchdog.start()
-    def confirmation(method, **extra):
-        confirmer.stdin.write(json.dumps(dict(Method=method, **selection, **extra)) + "\n")
-        confirmer.stdin.flush()
-        return json.loads(confirmer.stdout.readline())
-    try:
-        token = confirmation("preview-replay")["Arguments"]["Confirmation"]
-        profile(dict(action, ms=20))
-        assert confirmation("grant-replay", Enabled=True, Instance=token)["Error"]["Code"] == "invalid"
-        profile(action)
-        assert confirmation("grant-replay", Enabled=True, Instance=token)["Error"]["Code"] == "invalid"
-        token = confirmation("preview-replay")["Arguments"]["Confirmation"]
-        assert confirmation("grant-replay", Enabled=True, Instance=token)["Arguments"]["Approved"]
-        assert confirmation("grant-replay", Enabled=True, Instance=token)["Error"]["Code"] == "invalid"
-        finish.unlink(missing_ok=True)
-        marker.touch()
-        failed = local_edit("start", Target=timeout_slot)["Run"]
-        until(count, lambda n: n == prior_count + 1)
-        terminal = until(lambda: call("operation", Operation=failed["Operation"])["Run"],
-                         lambda r: r["State"] != "running", 25)
-        assert terminal["State"] == "failed", terminal
-        events = call("activity", Target=failed["Batch"])["Activity"]
-        assert [e["State"] for e in reversed(events)] == ["started", "started", "failed", "failed"], events
-        assert all(e["Index"] == 1 for e in events), events
-        pid = int(starts.read_text().splitlines()[-1])
-        subprocess.run(["pwsh", "-NoProfile", "-Command", f"if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{exit 1}};exit 0"],
-                       check=True, timeout=10)
-        assert not confirmation("grant-replay", Enabled=False)["Arguments"]["Approved"]
-        print("PASS same-client approval, file replacement, single use, replay failure stops owned parent", flush=True)
-    finally:
-        finish.touch()
-        marker.unlink(missing_ok=True)
-        confirmer.stdin.close()
-        confirmer.wait(10)
-        watchdog.cancel()
-        confirmer.stdout.close()
-        fixture.write_bytes(original_script)
-    close()
-    command.remove("--allow-replay")
-    boot()
-    assert not call("snapshot")["Snapshot"]["Profile"]["Policy"]["Replay"]
-    local_edit("undo", Target=change)
-    print("PASS unapproved GUI subtask denied before parent launch and undo", flush=True)
+    replay_checks(timed_task, timeout_slot, marker)
     watch = dict(Target=timed_task, Name="process_name", Executable="HostWorker.exe")
     local_edit("wait-mode", **watch, error="rejected")
     local_edit("wait-mode", **dict(watch, Executable="../HostWorker.exe"), Enabled=True, error="rejected")
@@ -1786,70 +1931,7 @@ try:
             targets.write_text(json.dumps([target, duplicate]))
             assert subprocess.run(command, timeout=12).returncode == 5
         targets.write_text(json.dumps([target, other]))
-        sky_config = imported / "config.json"
-        before_review = sky_config.read_bytes()
-        preferences = json.loads(before_review.decode("utf-8-sig"))
-        preferences["skydive"] = dict(enabled=True, control_enabled=True, external_enabled=True)
-        sky_config.write_text(json.dumps(preferences))
-        command.append("--allow-graphics")
-        boot(False, mcp="read")
-        header = "X-Yomori-Skydive-Client"
-        caller = uuid.uuid4().hex
-        def available_for(who):
-            return {t["name"] for t in rpc("tools/list", **{header: who})["result"]["tools"]}
-        assert "yomori_skydive" not in available_for("invalid") and "yomori_skydive" in available_for(caller)
-        def ask_sky(who, **args):
-            return rpc("tools/call", dict(name="yomori_skydive", arguments=args), **{header: who})
-        for args in [dict(action="start"), dict(action="targets", channel="test")]:
-            assert ask_sky(caller, **args)["error"]["code"] == -32602
-        pending = ask_sky(caller, action="targets")["result"]
-        review = json.loads(pending["content"][0]["text"])
-        assert not pending["isError"] and set(review) == {"phase", "review", "expires_in_ms"}, pending
-        assert review["phase"] == "pending_local_preview" and 0 < review["expires_in_ms"] <= 30000
-        assert ask_sky(uuid.uuid4().hex, action="targets")["result"]["isError"]
-        call("sky-review", Target=review["review"], Enabled=True, error="denied")
-        again = ask_sky(caller, action="targets")["result"]
-        assert json.loads(again["content"][0]["text"])["review"] == review["review"]
-        code = review["review"]
-        for action in ("poll", "cancel"):
-            for bad in (None, "0" * 32, "A" * 32, 42):
-                assert ask_sky(caller, action=action, review=bad)["error"]["code"] == -32602
-            assert ask_sky(caller, action=action)["error"]["code"] == -32602
-            assert ask_sky(caller, action=action, review=code, extra=True)["error"]["code"] == -32602
-            assert ask_sky(uuid.uuid4().hex, action=action, review=code)["result"]["isError"]
-            assert ask_sky(caller, action=action, review=uuid.uuid4().hex)["result"]["isError"]
-        def sky_reply(action, key):
-            response = ask_sky(caller, action=action, review=key)["result"]
-            assert not response["isError"]
-            return json.loads(response["content"][0]["text"])
-        assert sky_reply("poll", code)["review"] == code
-        assert sky_reply("cancel", code) == {"phase": "cancelled", "review": code}
-        assert ask_sky(caller, action="poll", review=code)["result"]["isError"]
-        fresh = json.loads(ask_sky(caller, action="targets")["result"]["content"][0]["text"])["review"]
-        assert fresh != code
-        for action in ("poll", "cancel"):
-            assert ask_sky(caller, action=action, review=code)["result"]["isError"]
-        assert sky_reply("poll", fresh)["review"] == fresh
-        assert sky_reply("cancel", fresh)["phase"] == "cancelled"
-        observation = ask_sky(caller, action="observe")["result"]
-        assert not observation["isError"]
-        token = json.loads(observation["content"][0]["text"])["review"]
-        assert token not in (fresh, code)
-        assert ask_sky(caller, action="targets")["result"]["isError"]
-        assert ask_sky(caller, action="observe", review=token)["error"]["code"] == -32602
-        assert ask_sky(uuid.uuid4().hex, action="poll", review=token)["result"]["isError"]
-        call("sky-review", Target=fresh, Enabled=False)
-        call("sky-review", Target=token, Enabled=True, error="denied")
-        status = sky_reply("poll", token)
-        assert status["phase"] == "pending_local_preview" and set(status) == {"phase", "review", "expires_in_ms"}
-        assert sky_reply("cancel", token)["phase"] == "cancelled"
-        assert ask_sky(caller, action="poll", review=token)["result"]["isError"]
-        print("PASS Sky bounded observation separated from one-shot approval and stale local stop", flush=True)
-        print("PASS Sky poll and cancellation isolated by caller and review", flush=True)
-        close()
-        command.remove("--allow-graphics")
-        sky_config.write_bytes(before_review)
-        print("PASS private Sky target review, caller isolation, no approval without foreground lease", flush=True)
+        sky_checks(imported)
         boot(False)
         assert [a["Channel"] for a in snap()["Agents"]] == ["test", "other"]
         target_path.write_text(json.dumps(target))
@@ -2276,3 +2358,5 @@ finally:
         process.wait(10)
     if root.resolve() == base.resolve() / workspace and root.parent == base:
         shutil.rmtree(root)
+    if local_replay:
+        scratch.cleanup()

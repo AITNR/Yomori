@@ -10,8 +10,14 @@ internal sealed partial class HostState
     private readonly Dictionary<Guid, SurfaceView> _seen = new();
     private readonly Dictionary<Guid, int> _viewers = new();
     private readonly Dictionary<string, WorkspaceGpu> _gpu = new(StringComparer.Ordinal);
+    private readonly Dictionary<Guid, Yomori.Services.WorkspacePictureProgress> _pictures = new();
+    private SurfaceView PictureView(GraphicsSession session) => session.View with
+    {
+        PictureQuiet = _pictures.TryGetValue(session.Instance, out var progress) && progress.Quiet && progress.Current(Environment.TickCount64)
+    };
     private void RetireGpu(GraphicsSession session)
     {
+        _pictures.Remove(session.Instance);
         if (session.Target.Mode == "direct_gpu" && _gpu.TryGetValue(session.Target.Channel, out var current)) current.Retire();
     }
     private void CollectGpu()
@@ -131,7 +137,16 @@ internal sealed partial class HostState
             }
             if (direct && c.Method == "surface-unmount" && _gpu.TryGetValue(session.Target.Channel, out var ending))
                 gpu = ending.View with { Phase = "retiring" };
-            return new(id, Position, Surface: session.View, Gpu: gpu);
+            if (direct && c.Method == "surface-renew")
+            {
+                if (gpu is { Phase: "stream" } stream && stream.Binding == c.Binding && c.Picture is { } sample && session.Owns(c.Lease))
+                {
+                    if (!_pictures.TryGetValue(c.Instance, out var progress)) _pictures[c.Instance] = progress = new();
+                    progress.Observe(Environment.TickCount64, stream.Sequence, sample.Sequence, sample.SampleMs, sample.ObservedMs, sample.StableTiles);
+                }
+                else _pictures.Remove(c.Instance);
+            }
+            return new(id, Position, Surface: PictureView(session), Gpu: gpu);
         }
         catch (InvalidOperationException ex)
         { return Failure(id, "stale", "graphics", ex.Message, "请核对显示窗口和通道后重新接入。"); }
@@ -145,6 +160,10 @@ internal sealed partial class HostState
             var current = session.View;
             if (!current.Mounted) _viewers.Remove(id);
             if (!current.Mounted || current.State != "connected" || _maintenance || _blocked) RetireGpu(session);
+            if (_pictures.TryGetValue(id, out var picture) && (!picture.Current(Environment.TickCount64) ||
+                !_gpu.TryGetValue(current.Channel, out var subscription) || subscription.Retiring || subscription.View.Phase != "stream"))
+                _pictures.Remove(id);
+            current = PictureView(session);
             if (session.Ended)
             {
                 _surfaces.Remove(id);

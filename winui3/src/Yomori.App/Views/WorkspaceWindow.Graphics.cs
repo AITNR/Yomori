@@ -42,7 +42,7 @@ internal sealed partial class WorkspaceWindow
         foreach (var (id, display) in _displays.ToArray())
             if (surfaces.All(s => s.Instance != id) || display.Epoch != view.Position.Epoch) display.Close();
         _displayState.Text = !view.AllowGraphics ? "图形宿主未授权" : surfaces.Length == 0 ? "暂无图形连接" :
-            string.Join(Environment.NewLine, surfaces.Select(s => $"{s.Channel} · PID {s.Pid} · {s.Viewers} 个视图 · {SurfaceLabel(s)}"));
+            string.Join(Environment.NewLine, surfaces.Select(s => $"{s.Channel} · PID {s.Pid} · {s.Viewers} 个视图 · {SurfaceLabel(s)}{(s.PictureQuiet ? " · 画面至少 60 秒基本未变，请核对任务" : "")}"));
     }
     internal static string SurfaceLabel(SurfaceView surface) => surface.Error ?? (surface.State switch
     {

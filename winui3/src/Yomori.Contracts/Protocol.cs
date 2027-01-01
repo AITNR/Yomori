@@ -2,9 +2,9 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 52, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 53, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
-    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp", "today-edit", "manual-grant", "queue-preflight", "stop-script", "relative-motion", "agent-shots", "update-download", "desktop-prompt", "surface-prompt", "agent-repair", "launcher-monitor", "local-replay", "startup-rights", "sky-inspection", "sky-target-review", "sky-observe"];
+    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp", "today-edit", "manual-grant", "queue-preflight", "stop-script", "relative-motion", "agent-shots", "update-download", "desktop-prompt", "surface-prompt", "agent-repair", "launcher-monitor", "local-replay", "startup-rights", "sky-inspection", "sky-target-review", "sky-observe", "picture-progress"];
 }
 
 public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required, string? Build = null);
@@ -36,8 +36,9 @@ public sealed record ProfileChannel(string Id, string Name, bool Enabled, string
 public sealed record GpuView(Guid Binding, string Texture, string Sid, uint Width, uint Height,
     string Phase, ulong Sequence = 0, string? Error = null);
 public sealed record ManualGesture(long Window, long Issued, string Kind, double X, double Y, int Key = 0);
+public sealed record PictureProgress(ulong Sequence, long SampleMs, long ObservedMs, int StableTiles);
 public sealed record SurfaceView(Guid Instance, string Channel, string Mode, string State, int Pid,
-    long? Capture, bool Mounted, bool LoggedIn, string? Error, int Viewers = 0);
+    long? Capture, bool Mounted, bool LoggedIn, string? Error, int Viewers = 0, bool PictureQuiet = false);
 public sealed record WorkspacePolicy(string Startup, bool WizardPending, bool? UploadChoice, bool UploadActive,
     string Mcp, int HostPid, DateTimeOffset Started, int Pending, int Viewers, bool AgentEnabled, bool DesktopEnabled, DateTimeOffset? McpUntil = null,
     bool Replay = false, bool AgentRepair = false, bool AutoConnect = false, bool SessionFinish = false, bool Shots = false);
@@ -73,7 +74,8 @@ public sealed record Command(string Method, Guid Operation = default, long Revis
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? ExpectedDay = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? FinishGeneration = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] LogSettings? LogOptions = null,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] long? ViewerWindow = null);
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] long? ViewerWindow = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] PictureProgress? Picture = null);
 public sealed record Request(Guid Id, Guid Epoch, Command Command);
 public sealed record Reply(Guid Id, Cursor Position, Fault? Error = null, Snapshot? Snapshot = null,
     Change[]? Changes = null, RunInfo? Run = null, RunInfo[]? History = null, Notice[]? Notices = null,

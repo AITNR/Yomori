@@ -621,7 +621,7 @@ internal sealed partial class HostState : IDisposable
                     _started, _entries.Values.Count(Unresolved), _surfaces.Values.Sum(s => s.View.Viewers), _agent != null, DesktopAllowed, McpMode == "off" ? null : _mcpLimit?.Until,
                     _workspace.AllowReplay, _agent?.AllowRepair == true, _agent?.AllowAutoConnect == true,
                     _agent?.AllowFinish == true, _agent?.AllowShots == true), _config.AnalyzeHistory, _config.AutoExit),
-            _surfaces.Values.Select(s => s.View).ToArray(), _allowGraphics, _packages.View, AllowInput,
+            _surfaces.Values.Select(PictureView).ToArray(), _allowGraphics, _packages.View, AllowInput,
             _autoExit is { } pending ? _entries[pending.Operation].Run?.Batch : null, doc.EffectiveScope(DateOnly.FromDateTime(now.DateTime)));
         return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);
     }

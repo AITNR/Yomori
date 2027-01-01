@@ -12,6 +12,7 @@ import json
 import os
 import queue
 import secrets
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -22,7 +23,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 
-def run(exe, stall=False):
+def run(exe, stall=False, worker=None):
     evidence = {"test_scope": "rust_binary_loopback_tcp_current_windows_session",
                 "agent_sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
                 "cases": []}
@@ -103,9 +104,9 @@ def run(exe, stall=False):
                     def ack(id_):
                         return until(lambda m: m["type"] == "ack" and m["id"] == id_)["ok"]
 
-                    def terminal(id_, outcome, phase):
+                    def terminal(id_, outcome, phase, timeout=10):
                         frame = until(lambda m: m["type"] == "status" and m["id"] == id_
-                                      and m["phase"] in ("done", "error", "stopped"))
+                                      and m["phase"] in ("done", "error", "stopped"), timeout)
                         assert frame["terminalOutcome"] == outcome and frame["phase"] == phase
                         assert any(e["Kind"] == "finished" for e in frame["events"])
                         evidence["cases"].append({"case": outcome, "phase": phase, "finished_on_same_frame": True})
@@ -116,12 +117,6 @@ def run(exe, stall=False):
                         stall_round(root, send, until, ack, evidence)
                         return evidence
 
-                    command("0f0000000001", 8)
-                    assert ack("0f0000000001") is True
-                    command("0f0000000002", 1)
-                    assert ack("0f0000000002") is False
-                    send(type="stop", id="0f0000000001", emergency=False)
-                    terminal("0f0000000001", "cancelled", "stopped")
                     def require_idle(previous, phase):
                         nonlocal conn, received
                         # Terminal delivery precedes runner cleanup. Confirm the released
@@ -136,6 +131,59 @@ def run(exe, stall=False):
                         assert (state["lastCommandId"], state["lastPhase"]) == (previous, phase)
                         evidence["cases"].append({"case": "idle_after_terminal", "phase": phase})
 
+                    if worker is not None:
+                        image = worker.resolve(strict=True)
+                        if image.name != "HostWorker.exe" or stall:
+                            raise ValueError("Expected the isolated HostWorker fixture")
+                        work = root / "process fixture"
+                        work.mkdir()
+                        for suffix in (".exe", ".dll", ".deps.json", ".runtimeconfig.json"):
+                            shutil.copyfile(image.with_suffix(suffix), work / ("HostWorker" + suffix))
+                        (work / "fixture.flag").touch()
+                        program = str(work / image.name)
+                        receipt = work / "starts.txt"
+                        def watch(ticket):
+                            send(type="command", id=ticket, tasks=[dict(enabled=True, order=1, name="workspace image",
+                                 task_kind="script", script_path=program, wait_mode="process_name",
+                                 workspace_monitor_path=program, timeout_minutes=1, close_game_on_script_exit=False)],
+                                 shutdownAfterDone=False, enableTimeoutScreenshot=False, enableLogErrorScreenshot=False,
+                                 notifyOnTaskDone=False, notifyOnAllDone=False)
+                            assert ack(ticket) is True
+                        def wait_start():
+                            deadline = time.monotonic() + 10
+                            while not receipt.exists() or not receipt.read_text().strip():
+                                if time.monotonic() > deadline:
+                                    raise AssertionError("worker did not start")
+                                time.sleep(.05)
+                        with subprocess.Popen([program], cwd=work, creationflags=subprocess.CREATE_NO_WINDOW) as prior:
+                            try:
+                                wait_start()
+                                watch("0f0000000011")
+                                terminal("0f0000000011", "failed", "error")
+                                assert prior.poll() is None and receipt.read_text().splitlines() == [str(prior.pid)]
+                            finally:
+                                (work / "finish.flag").touch()
+                        (work / "finish.flag").unlink()
+                        receipt.unlink()
+                        require_idle("0f0000000011", "error")
+                        watch("0f0000000012")
+                        wait_start()
+                        time.sleep(3)
+                        start = time.monotonic()
+                        (work / "finish.flag").touch()
+                        terminal("0f0000000012", "completed", "done", timeout=35)
+                        elapsed = time.monotonic() - start
+                        assert elapsed >= 14 and len(receipt.read_text().splitlines()) == 1
+                        evidence["cases"].append({"case": "workspace_image", "prior_preserved": True,
+                                                  "absence_seconds": round(elapsed, 2)})
+                        return evidence
+
+                    command("0f0000000001", 8)
+                    assert ack("0f0000000001") is True
+                    command("0f0000000002", 1)
+                    assert ack("0f0000000002") is False
+                    send(type="stop", id="0f0000000001", emergency=False)
+                    terminal("0f0000000001", "cancelled", "stopped")
                     require_idle("0f0000000001", "stopped")
                     command("0f0000000003", 1)
                     assert ack("0f0000000003") is True
@@ -260,8 +308,9 @@ def main():
     parser.add_argument("agent", type=Path)
     parser.add_argument("evidence", type=Path)
     parser.add_argument("--stall",action="store_true")
+    parser.add_argument("--worker", type=Path)
     args = parser.parse_args()
-    result = run(args.agent.resolve(strict=True),args.stall)
+    result = run(args.agent.resolve(strict=True), args.stall, args.worker)
     with args.evidence.open("x", encoding="utf8") as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
         f.write("\n")
