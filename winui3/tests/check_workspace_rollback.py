@@ -98,6 +98,39 @@ def retire_portable(target, retired):
             time.sleep(min(.1 * (2 ** attempt), 1))
 
 
+def interrupt_replacement(scratch, target, data, old, new, installed):
+    # Simulate the exact on-disk boundary without terminating an installer or launching mixed files.
+    assert target.resolve().parent == scratch and data.parent.name == 'HostWorkspaces'
+    def snapshot():
+        return {p.relative_to(data): digest(p) for p in data.rglob('*') if p.is_file()}
+    saved = snapshot()
+    control = Path('client/Yomori.Control.exe')
+    host = Path('server/Yomori.Host.exe')
+    assert saved and old[2][control] != new[2][control] and old[2][host] != new[2][host]
+    if installed:
+        # The host is idle, but the other member of the pair is locked.
+        log = scratch / 'blocked-control.log'
+        with (target / control).open('rb'):
+            refused = subprocess.run([str(new[1]), '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS',
+                                      '/NOCLOSEAPPLICATIONS', f'/DIR={target}', f'/LOG={log}'], timeout=120)
+            assert refused.returncode != 0 and log.exists()
+            assert all(digest(target / name) == expected for name, expected in old[2].items())
+        # Interruption after the host was replaced, before the paired client was copied.
+        shutil.copyfile(new[0] / host, target / host)
+        assert digest(target / host) == new[2][host] and digest(target / control) == old[2][control]
+        print('PASS control lock blocked upgrade; staged partial installed replacement', flush=True)
+    else:
+        # A portable update loses its process between the two directory switches.
+        backup = scratch / 'interrupted-original'
+        retire_portable(target, backup)
+        assert not target.exists() and (backup / 'config.json').read_bytes() == b'{"sentinel":"original"}'
+        retire_portable(backup, target)
+        assert all(digest(target / name) == expected for name, expected in old[2].items())
+        print('PASS portable directory restored before publishing candidate', flush=True)
+    assert (target / 'config.json').read_bytes() == b'{"sentinel":"original"}' and snapshot() == saved
+    return saved
+
+
 def exercise(scratch, old, new, installed):
     mode = 'installed' if installed else 'portable'
     target = scratch / ('工作区 ' + mode)
@@ -117,6 +150,8 @@ def exercise(scratch, old, new, installed):
             # Preserve the latest state. Never copy the pre-upgrade workspace over it.
             shutil.copytree(data, scratch / (mode + '-latest'))
             before = protected()
+        if stage == 'upgrade':
+            pre_upgrade = interrupt_replacement(scratch, target, data, old, new, installed)
         if installed:
             install(setup, target, stage)
         else:
@@ -126,8 +161,10 @@ def exercise(scratch, old, new, installed):
         if stage == 'baseline':
             (target / 'config.json').write_bytes(b'{"sentinel":"original"}')
         elif stage == 'upgrade':
-            if installed:
-                assert (target / 'config.json').read_bytes() == b'{"sentinel":"original"}'
+            if not installed:
+                shutil.copyfile(scratch / 'retired-upgrade/config.json', target / 'config.json')
+            assert (target / 'config.json').read_bytes() == b'{"sentinel":"original"}'
+            assert pre_upgrade == {p.relative_to(data): digest(p) for p in data.rglob('*') if p.is_file()}
             (target / 'config.json').write_bytes(b'{"sentinel":"latest"}')
         elif not installed:
             shutil.copyfile(scratch / 'retired-rollback/config.json', target / 'config.json')

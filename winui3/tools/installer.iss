@@ -457,12 +457,12 @@ begin
   if PageID = AiPage.ID then Result := not FreshInstall;
 end;
 
-function HostCanBeReplaced(Directory: String): Boolean;
+function WorkspaceFileAvailable(Directory, RelativeName: String): Boolean;
 var
   Filename: String;
   Handle, Attempt, ErrorCode: Integer;
 begin
-  Filename := AddBackslash(Directory) + 'server\Yomori.Host.exe';
+  Filename := AddBackslash(Directory) + RelativeName;
   Result := False;
   { A process exit can precede the last file handle release. Never proceed on a timeout. }
   for Attempt := 1 to 21 do
@@ -481,17 +481,24 @@ begin
       Exit;
     end;
     if (Attempt = 1) or (Attempt = 21) then
-      MaintenanceLog('install.host-lock', 'attempt=' + IntToStr(Attempt) + ' win32=' + IntToStr(ErrorCode));
+      MaintenanceLog('install.host-lock', RelativeName + ' attempt=' + IntToStr(Attempt) + ' win32=' + IntToStr(ErrorCode));
     if (ErrorCode <> 32) and (ErrorCode <> 33) then Exit;
     if Attempt < 21 then Sleep(250);
   end;
+end;
+
+function HostCanBeReplaced(Directory: String): Boolean;
+begin
+  { A stopped Host does not imply that the standalone control client has exited. }
+  Result := WorkspaceFileAvailable(Directory, 'server\Yomori.Host.exe');
+  if Result then Result := WorkspaceFileAvailable(Directory, 'client\Yomori.Control.exe');
 end;
 
 function InitializeUninstall(): Boolean;
 begin
   Result := HostCanBeReplaced(ExpandConstant('{app}'));
   if not Result then
-    SuppressibleMsgBox('独立后端仍在运行或文件不可访问。请在工作区选择「退出全部」后重试。', mbError, MB_OK, IDOK);
+    SuppressibleMsgBox('工作区后台或控制客户端仍在运行，或文件不可访问。请选择「退出全部」，关闭独立控制客户端后重试。', mbError, MB_OK, IDOK);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -501,7 +508,7 @@ begin
   Result := '';
   Target := WizardDirValue;
   if not HostCanBeReplaced(Target) then
-    Result := '独立后端仍在运行或文件不可访问。请先在对应工作区选择「退出全部」，然后重试。'
+    Result := '工作区后台或控制客户端仍在运行，或文件不可访问。请选择「退出全部」，关闭独立控制客户端后重试。'
   else if WizardSilent and (InstallDirProblem <> '') and not HasExplicitInstallDir then
     Result := InstallDirProblem + ' 请在安装向导中确认目录，或使用 /DIR 明确指定目标目录。'
   else if (RegisteredInstallDir <> '') and (CompareText(Target, RegisteredInstallDir) = 0) and
