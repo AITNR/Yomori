@@ -1762,6 +1762,28 @@ try:
         call("sky-review", Target=review["review"], Enabled=True, error="denied")
         again = ask_sky(caller, action="targets")["result"]
         assert json.loads(again["content"][0]["text"])["review"] == review["review"]
+        code = review["review"]
+        for action in ("poll", "cancel"):
+            for bad in (None, "0" * 32, "A" * 32, 42):
+                assert ask_sky(caller, action=action, review=bad)["error"]["code"] == -32602
+            assert ask_sky(caller, action=action)["error"]["code"] == -32602
+            assert ask_sky(caller, action=action, review=code, extra=True)["error"]["code"] == -32602
+            assert ask_sky(uuid.uuid4().hex, action=action, review=code)["result"]["isError"]
+            assert ask_sky(caller, action=action, review=uuid.uuid4().hex)["result"]["isError"]
+        def sky_reply(action, key):
+            response = ask_sky(caller, action=action, review=key)["result"]
+            assert not response["isError"]
+            return json.loads(response["content"][0]["text"])
+        assert sky_reply("poll", code)["review"] == code
+        assert sky_reply("cancel", code) == {"phase": "cancelled", "review": code}
+        assert ask_sky(caller, action="poll", review=code)["result"]["isError"]
+        fresh = json.loads(ask_sky(caller, action="targets")["result"]["content"][0]["text"])["review"]
+        assert fresh != code
+        for action in ("poll", "cancel"):
+            assert ask_sky(caller, action=action, review=code)["result"]["isError"]
+        assert sky_reply("poll", fresh)["review"] == fresh
+        assert sky_reply("cancel", fresh)["phase"] == "cancelled"
+        print("PASS Sky poll and cancellation isolated by caller and review", flush=True)
         close()
         command.remove("--allow-graphics")
         sky_config.write_bytes(before_review)

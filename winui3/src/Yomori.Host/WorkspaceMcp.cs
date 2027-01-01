@@ -122,10 +122,7 @@ internal sealed class WorkspaceMcp : IAsyncDisposable
                 try
                 {
                     var targets = name.ValueEquals("yomori_skydive");
-                    if (targets && (sky == Guid.Empty || !_state.SkyConfigured || args.EnumerateObject().Count() != 1 ||
-                        !args.TryGetProperty("action", out var action) || action.ValueKind != JsonValueKind.String || !action.ValueEquals("targets")))
-                        return Error(id, -32602, "Invalid tool or arguments");
-                    var (value, failed) = targets ? await _state.SkyTargetsAsync(sky, ct)
+                    var (value, failed) = targets ? await _state.SkyTargetsAsync(sky, args, ct)
                         : await _state.McpAsync(name.GetString()!, args, _write, ct);
                     var text = JsonSerializer.Serialize(value);
                     if (text.Length > MaxBytes) return Error(id, -32603, "Reduce page size");

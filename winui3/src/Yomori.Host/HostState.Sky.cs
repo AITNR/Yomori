@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Yomori.Backend.Windows;
 using Yomori.Contracts;
 
@@ -22,14 +23,36 @@ internal sealed partial class HostState
                 !_gpu.TryGetValue(session.Target.Channel, out var gpu) || gpu.Retiring || gpu.View?.Binding != c.Binding))
             _skyReview = null;
     }
-    internal async Task<(object Result, bool Failed)> SkyTargetsAsync(Guid caller, CancellationToken ct)
+    internal async Task<(object Result, bool Failed)> SkyTargetsAsync(Guid caller, JsonElement args, CancellationToken ct)
     {
+        if (caller == Guid.Empty || !SkyConfigured || !args.TryGetProperty("action", out var action) ||
+            action.ValueKind != JsonValueKind.String) throw new ArgumentException();
+        var count = args.EnumerateObject().Count();
+        var code = Guid.Empty;
+        if (action.ValueEquals("targets"))
+        {
+            if (count != 1) throw new ArgumentException();
+        }
+        else if ((!action.ValueEquals("poll") && !action.ValueEquals("cancel")) || count != 2 ||
+            !args.TryGetProperty("review", out var key) || key.ValueKind != JsonValueKind.String ||
+            !Guid.TryParseExact(key.GetString(), "N", out code) || code == Guid.Empty ||
+            !key.ValueEquals(code.ToString("N"))) throw new ArgumentException();
         static (object, bool) Denied() => (new { error = "unavailable" }, true);
         await _gate.WaitAsync(ct);
         try
         {
             ExpireSkyReview();
-            if (!SkyAvailable || caller == Guid.Empty) return Denied();
+            if (!SkyAvailable) return Denied();
+            // A delayed poll or cancellation must never open or consume another review.
+            if (code != Guid.Empty)
+            {
+                if (_skyReview is not { } original || original.Caller != caller || original.Code != code) return Denied();
+                if (action.ValueEquals("cancel"))
+                {
+                    _skyReview = null;
+                    return (new { phase = "cancelled", review = code.ToString("N") }, false);
+                }
+            }
             _config.CheckCurrent();
             var review = _skyReview ??= new(caller, Guid.NewGuid(), Environment.TickCount64);
             if (review.Caller != caller) return Denied();
