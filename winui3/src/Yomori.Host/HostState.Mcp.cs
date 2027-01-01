@@ -168,7 +168,7 @@ internal sealed partial class HostState
                 var check = Preflight(Guid.NewGuid(), new Command("preflight", Revision: Number("expected_revision", -1),
                     Target: slot, Channel: channel, Scope: Field("day"), Version: Field("expected_profile")));
                 if (check.Error is { } problem) return Fail(problem.Code);
-                return (Page(check.Checks!.Select(row => new { channel_id = row.Channel, steps = row.Steps, ready = row.Problem == null })), false);
+                return (Page(check.Checks!.Select(row => new { channel_id = row.Channel, steps = row.Steps, ready = row.Problem == null && row.AgentWaitSeconds == 0, wait_for_agent_seconds = row.AgentWaitSeconds })), false);
             }
             if (!write || action is not ("start" or "disable" or "enable") || string.IsNullOrWhiteSpace(slot)) throw new ArgumentException();
             Only("action", "day", "rule", "channel_id", "all_channels", "slot_id", "request_id", "expected_revision", "expected_profile");

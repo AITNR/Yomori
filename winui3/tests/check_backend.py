@@ -431,7 +431,7 @@ try:
     assert rpc("tools/call", dict(name="yomori_status", arguments=dict(view="stats")))["error"]["code"] == -32602
     assert preview["queues"]["items"][0]["steps"][0]["task_id"] == task
     verify = dict(inputs, action="preflight", expected_revision=3, expected_profile=preview["profile_version"])
-    assert invoke("yomori_tasks", **verify)["items"] == [dict(channel_id="", steps=1, ready=True)]
+    assert invoke("yomori_tasks", **verify)["items"] == [dict(channel_id="", steps=1, ready=True, wait_for_agent_seconds=0)]
     assert invoke("yomori_tasks", fail=True, **dict(verify, expected_revision=2))["error"] == "stale"
     assert count() == 1
     inputs.update(action="start", request_id=uuid.uuid4().hex, expected_revision=3)
@@ -909,6 +909,38 @@ try:
         print("PASS approved process monitor restart, 15 second absence, continuation and undo", flush=True)
     finally:
         finish.touch()
+    mismatch = uuid.uuid4().hex
+    local_edit("wait-mode", Target=timed_task, Name="cmdline_keyword", Executable="absent-keyword-0431", Enabled=True, op=mismatch)
+    prior_count = count()
+    local_edit("start", Target=timeout_slot, error="rejected")
+    assert count() == prior_count
+    local_edit("undo", Target=mismatch)
+    for mode, keyword in [("cmdline_keyword", "hostworker.EXE"), ("window_title", "窗口 sample")]:
+        local_edit("wait-mode", Target=timed_task, Name=mode, Executable=" ", Enabled=True, error="rejected")
+        local_edit("wait-mode", Target=parent, Name=mode, Executable=keyword, Enabled=True, error="rejected")
+        monitor_op = uuid.uuid4().hex
+        local_edit("wait-mode", Target=timed_task, Name=mode, Executable=keyword, Enabled=True, op=monitor_op)
+        watched = next(t for t in call("snapshot")["Snapshot"]["Tasks"] if t["Id"] == timed_task)
+        assert watched["WaitMode"] == mode and watched["MonitorKeyword"] == keyword
+        caption = scripts / "caption.flag"
+        if mode == "window_title":
+            caption.touch()
+        previous_count = count()
+        finish.unlink(missing_ok=True)
+        try:
+            run = local_edit("start", Target=timeout_slot)["Run"]
+            until(count, lambda n: n == previous_count + 1)
+            time.sleep(2)
+            finish.touch()
+            terminal = until(lambda: call("operation", Operation=run["Operation"])["Run"], lambda r: r["State"] != "running", 40)
+            assert terminal["State"] == "completed" and count() == previous_count + 1, terminal
+            stats = call("stats-page", Target=run["Batch"])["Activity"]
+            assert stats[0]["DurationMs"] >= 15000 and len(stats) == 2, stats
+            local_edit("undo", Target=monitor_op)
+            print("PASS launcher monitor, 15 second absence and undo", mode, flush=True)
+        finally:
+            finish.touch()
+            caption.unlink(missing_ok=True)
     local_edit("wait-mode", Target=parent, Name="fire_and_continue", Enabled=True, error="rejected")
     local_edit("wait-mode", Target=timed_task, Name="fire_and_continue", error="rejected")
     detach_op = uuid.uuid4().hex
@@ -1584,6 +1616,10 @@ try:
         (sandbox / "fixture.flag").touch()
         boot(False)
         receipt = sandbox / "starts.txt"
+        offline = snap()
+        pending_checks = call("preflight", Revision=revision, Target=remote, Channel="test",
+                              Version=offline["Profile"]["Version"], Scope=offline["TodayKey"])["Checks"]
+        assert len(pending_checks) == 1 and pending_checks[0]["AgentWaitSeconds"] == 45 and not receipt.exists()
         cancelled = write("start", revision, Target=remote)["Run"]
         assert cancelled["Generation"] is None and cancelled["CommandId"] and not receipt.exists()
         call("stop", Target=cancelled["Batch"], Channel="test")

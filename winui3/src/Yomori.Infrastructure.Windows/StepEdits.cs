@@ -5,6 +5,12 @@ namespace Yomori.Backend.Windows;
 
 public sealed partial class LocalCalendar
 {
+    private static string MonitorKeyword(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value) || value.Length > 100 || value.Any(char.IsControl))
+            throw new InvalidOperationException("请填写 1 至 100 个字符的监控关键词，不允许控制字符。");
+        return value.Trim();
+    }
     private void EditStep(long revision, string method, string? task, string? child, string? name, string? executable,
         int? seconds, bool? enabled, int? destination, Yomori.Contracts.LogSettings? logOptions)
     {
@@ -45,8 +51,8 @@ public sealed partial class LocalCalendar
         }
         else if (method == "wait-mode")
         {
-            if (name is not (WaitModes.DirectProcess or WaitModes.FireAndContinue or WaitModes.ProcessName) ||
-                parent.WaitMode is not (WaitModes.DirectProcess or WaitModes.FireAndContinue or WaitModes.ProcessName) ||
+            if (name is not (WaitModes.DirectProcess or WaitModes.FireAndContinue or WaitModes.ProcessName or WaitModes.WindowTitle or WaitModes.CmdlineKeyword) ||
+                parent.WaitMode is not (WaitModes.DirectProcess or WaitModes.FireAndContinue or WaitModes.ProcessName or WaitModes.WindowTitle or WaitModes.CmdlineKeyword) ||
                 parent.ProcessKeywords.Count != 0 || parent.WindowKeywords.Count != 0 || parent.WindowProcessKeyword != null)
                 throw new InvalidOperationException("请保留已有的目标监控方式，在原任务编辑器中调整。");
             if (name == WaitModes.FireAndContinue && (enabled != true || parent.HasEnabledSubtasks))
@@ -57,6 +63,11 @@ public sealed partial class LocalCalendar
                     Path.GetFileName(executable) != executable)
                     throw new InvalidOperationException("请停用子任务，并确认要观察的本机程序。");
                 parent.WaitProcessName = Path.GetFileName(_workspace.ProgramPath(executable));
+            }
+            else if (name is WaitModes.WindowTitle or WaitModes.CmdlineKeyword)
+            {
+                if (enabled != true || parent.HasEnabledSubtasks) throw new InvalidOperationException("请先停用子任务，并确认本机监控范围。");
+                parent.WaitProcessName = MonitorKeyword(executable);
             }
             else parent.WaitProcessName = "";
             parent.WaitMode = name;
@@ -91,7 +102,7 @@ public sealed partial class LocalCalendar
                 if (child == null) items.Add(step);
             }
         }
-        if ((parent.WaitMode is WaitModes.FireAndContinue or WaitModes.ProcessName) && parent.HasEnabledSubtasks)
+        if ((parent.WaitMode is WaitModes.FireAndContinue or WaitModes.ProcessName or WaitModes.WindowTitle or WaitModes.CmdlineKeyword) && parent.HasEnabledSubtasks)
             throw new InvalidOperationException("请先改为等待脚本退出，再启用子任务。");
         library.Save();
     }

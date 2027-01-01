@@ -595,7 +595,8 @@ internal sealed partial class WorkspaceWindow : Window
         var lines = rows.Select(row =>
         {
             var name = basis.Profile?.Channels.FirstOrDefault(c => c.Id == row.Channel)?.Name ?? ChannelName(row.Channel);
-            return $"{name} · " + (row.Problem ?? $"{row.Steps} 步，检查通过");
+            return $"{name} · " + (row.Problem ?? (row.AgentWaitSeconds > 0
+                ? $"{row.Steps} 步，代理离线，启动后最多等待 {row.AgentWaitSeconds} 秒" : $"{row.Steps} 步，检查通过"));
         });
         return (rows.All(row => row.Problem == null), string.Join(Environment.NewLine, lines));
     }

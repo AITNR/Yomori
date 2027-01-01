@@ -567,7 +567,8 @@ internal sealed partial class HostState : IDisposable
                 t.Task.TimeoutMinutes, t.Task.ExternalLogActive ? _workspace.LogKey(t.Task.ExternalLogPath) : null,
                 new LogSettings(t.Task.ExternalLogEncoding, t.Task.ExternalLogView, t.Task.ExternalLogKeywordsText,
                     t.Task.ExternalLogFollowTail), t.Task.TimeoutAction, t.Task.WaitMode,
-                t.Task.WaitMode == Yomori.Models.WaitModes.ProcessName ? Path.GetFileName(t.Task.WaitProcessName) : null)).ToArray(),
+                t.Task.WaitMode == Yomori.Models.WaitModes.ProcessName ? Path.GetFileName(t.Task.WaitProcessName) : null,
+                t.Task.WaitMode is Yomori.Models.WaitModes.WindowTitle or Yomori.Models.WaitModes.CmdlineKeyword ? t.Task.WaitProcessName : null)).ToArray(),
             slots.Skip(offset).Take(Protocol.PageSize).Select(ProjectSlot).ToArray(),
             _active is Guid active ? _entries[active].Run : null, Runs.FirstOrDefault(), _inbox.Center.UnreadCount,
             _maintenance, _warning ?? (_allowLocal ? null : "未授权运行本机程序。"), FirstUnresolved, _allowLocal,
@@ -587,6 +588,9 @@ internal sealed partial class HostState : IDisposable
         if (c.Operation == Guid.Empty) return Failure(id, "missing-operation", "admission", "缺少操作 ID。", "请为本次意图生成唯一 ID。");
         var intent = c.Method == "arguments" ? c with { Name = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
             System.Text.Encoding.UTF8.GetBytes(c.Name ?? ""))) } : c;
+        if (c.Method == "wait-mode" && c.Name is "window_title" or "cmdline_keyword" && c.Executable != null)
+            intent = c with { Executable = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                System.Text.Encoding.UTF8.GetBytes(c.Executable))) };
         if (c.Method == "channel-target")
         {
             if (c.Target != null || c.Endpoint == null || c.Enabled != true)

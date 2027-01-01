@@ -56,7 +56,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
                     result = new("completed", null, null);
                 }
                 else result = await log.Panel.FollowAsync(work, i + 1, step, () => RunProcessAsync(work.Batch, step.File, step.Args, step.TimeoutMinutes, stop,
-                    (process, token) => ChildrenAsync(work, i + 1, step, process, token), step.TimeoutAction, step.WaitMode, step.MonitorPath));
+                    (process, token) => ChildrenAsync(work, i + 1, step, process, token), step.TimeoutAction, step.WaitMode, step.MonitorPath, step.MonitorKeyword));
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { result = new("stopped", null, null); }
             catch (Exception) { result = new("uncertain", null, "请核实程序退出和子任务清理结果。"); }
@@ -95,6 +95,8 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
     }
     // An observation is never a grant to stop the matching process. Only the launcher
     // returned by Start and its ordinary cancellation path are owned by this executor.
+    internal static bool CommandMatches(string path, string arguments, string keyword) =>
+        path.Contains(keyword, StringComparison.OrdinalIgnoreCase) || arguments.Contains(keyword, StringComparison.OrdinalIgnoreCase);
     private static bool? ObserveTarget(string path)
     {
         using var current = Process.GetCurrentProcess();
@@ -118,7 +120,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
         finally { foreach (var candidate in candidates) candidate.Dispose(); }
     }
 
-    private static async Task<Completion> MonitorAsync(Process launcher, string path, CancellationToken stop)
+    private static async Task<Completion> MonitorAsync(Process launcher, Func<bool?> observe, CancellationToken stop)
     {
         var progress = new Yomori.Services.Scripting.ScriptMonitorPolicy.Progress();
         var timer = Stopwatch.StartNew();
@@ -126,7 +128,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
         while (true)
         {
             stop.ThrowIfCancellationRequested();
-            var present = ObserveTarget(path);
+            var present = observe();
             var now = timer.Elapsed.TotalSeconds;
             if (present.HasValue) unknownSince = null;
             else if (now - (unknownSince ??= now) >= 180)
@@ -146,11 +148,14 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
 
     private async Task<Completion> RunProcessAsync(string batch, string file, string arguments, int timeout, CancellationToken stop,
         Func<Process, CancellationToken, Task>? children = null, string timeoutAction = TimeoutActions.StopAll,
-        string waitMode = WaitModes.DirectProcess, string? monitorPath = null)
+        string waitMode = WaitModes.DirectProcess, string? monitorPath = null, string? keyword = null)
     {
         var path = workspace.ApprovedPath(workspace.ProgramKey(file));
         if (!string.Equals(path, file, StringComparison.OrdinalIgnoreCase)) return new("failed", null, "任务目标已改变。");
         stop.ThrowIfCancellationRequested();
+        if (waitMode is WaitModes.CmdlineKeyword or WaitModes.WindowTitle && (string.IsNullOrWhiteSpace(keyword) ||
+            waitMode == WaitModes.CmdlineKeyword && !CommandMatches(path, arguments, keyword)))
+            return new("failed", null, "监控关键词与授权命令不匹配，未启动。");
         if (waitMode == WaitModes.ProcessName)
         {
             if (monitorPath == null || workspace.ApprovedPath(Path.GetFileName(monitorPath)) != monitorPath ||
@@ -182,7 +187,20 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
         var worker = children?.Invoke(process, limit.Token) ?? Task.CompletedTask;
         try
         {
-            if (monitorPath != null) return await MonitorAsync(process, monitorPath, limit.Token);
+            if (monitorPath != null) return await MonitorAsync(process, () => ObserveTarget(monitorPath), limit.Token);
+            if (waitMode == WaitModes.WindowTitle)
+                return await MonitorAsync(process, () => LauncherWindows.Contains(process, keyword!), limit.Token);
+            if (waitMode == WaitModes.CmdlineKeyword)
+            {
+                // Start succeeded with the verified arguments. Even a fast exit counts as a witnessed launch.
+                bool launched = true;
+                return await MonitorAsync(process, () =>
+                {
+                    if (!launched) return !process.HasExited;
+                    launched = false;
+                    return true;
+                }, limit.Token);
+            }
             if (waitMode == WaitModes.FireAndContinue)
             {
                 // Keep ownership through launch confirmation. Only a live, confirmed worker is detached.
