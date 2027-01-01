@@ -452,7 +452,7 @@ class RemoteCompletion(unittest.TestCase):
 
     def test_keep_is_the_effective_write_when_finish_is_called(self):
         queue = method(self.runner, "run_inner")
-        prefix, failed, _ = split_block(queue, "ifmatches!(outcome,RunOutcome::CleanupUnconfirmed|RunOutcome::ReplayFailed)")
+        prefix, failed, _ = split_block(queue, "ifmatches!(outcome,RunOutcome::CleanupUnconfirmed|RunOutcome::ReplayFailed|RunOutcome::WorkspaceCleanupFailed)")
         _, called, common = prefix.partition("letoutcome=self.run_one_task(")
         self.assertTrue(called)
         path = before_statement(failed, 'returnself.finish(false,message);')
@@ -498,7 +498,7 @@ class RemoteCompletion(unittest.TestCase):
     def test_each_run_inner_path_calls_finish_once_and_finish_publishes_once(self):
         queue = method(self.runner, "run_inner")
         _, zero, _ = split_block(queue, "iftotal==0")
-        _, cleanup, after_cleanup = split_block(queue, "ifmatches!(outcome,RunOutcome::CleanupUnconfirmed|RunOutcome::ReplayFailed)")
+        _, cleanup, after_cleanup = split_block(queue, "ifmatches!(outcome,RunOutcome::CleanupUnconfirmed|RunOutcome::ReplayFailed|RunOutcome::WorkspaceCleanupFailed)")
         _, stopped, after_stopped = split_block(after_cleanup, "ifstopped")
 
         self.assertEqual(zero.count("self.finish("), 1)
