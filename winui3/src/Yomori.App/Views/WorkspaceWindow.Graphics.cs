@@ -50,7 +50,8 @@ internal sealed partial class WorkspaceWindow
         _online.Children.Add(Row(_displayChannel, _mode));
         _online.Children.Add(Row(ButtonFor("连接画面", ConnectGraphicsAsync), ButtonFor("接回画面", ReattachAsync),
             ButtonFor("隐藏画面", HideGraphicsAsync), ButtonFor("断开连接", DisconnectGraphicsAsync)));
-        _online.Children.Add(Row(ButtonFor("加入多画面", JoinBoardAsync), ButtonFor("弹出单路", PopOutAsync)));
+        _online.Children.Add(Row(ButtonFor("加入多画面", JoinBoardAsync), ButtonFor("弹出单路", PopOutAsync),
+            ButtonFor("核对外部连接", () => ConnectGraphicsAsync(true))));
         _online.Children.Add(Text(13, "多画面最多四路，点击小画面切换主画面。ActiveX 纹理和 FreeRDP 可同时在多画面和单路显示。显存直传切换前会先释放原显示。"));
         _displayChannel.SelectionChanged += (_, _) => SyncObservation();
         _observePicture.Toggled += async (_, _) =>
@@ -101,7 +102,8 @@ internal sealed partial class WorkspaceWindow
             PrimaryButtonText = "确认", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
         return await dialog.ShowAsync() == ContentDialogResult.Primary;
     }
-    private async Task ConnectGraphicsAsync()
+    private Task ConnectGraphicsAsync() => ConnectGraphicsAsync(false);
+    private async Task ConnectGraphicsAsync(bool external)
     {
         if (!View.AllowGraphics) throw new InvalidOperationException("请在后端启动时允许工作区图形宿主。");
         var target = DisplayTarget;
@@ -109,34 +111,68 @@ internal sealed partial class WorkspaceWindow
         var epoch = View.Position.Epoch;
         var version = View.Profile!.Version;
         var current = View.Surfaces?.SingleOrDefault(s => s.Channel == target.Id);
-        if (current != null && (current.State != "ready" || current.Mode != mode))
+        if (current != null && ((!external && current.State != "ready") || current.Mode != mode))
             throw new InvalidOperationException("已有连接，请接回原画面或先断开。");
         var note = mode == "direct_gpu" ? " 仅限配置匹配的本机通道，需要可信证书和配套独立代理。接回画面时将启动该会话的桌面采集。" : mode == "embedded" ? " FreeRDP 需要受信任的服务器证书和 AVC444 GPU 直显支持。" : "";
         var instance = current?.Instance ?? Guid.NewGuid();
         var revision = View.Revision;
-        var prompt = await ReadAsync(new("surface-prompt", Revision: revision, Instance: instance, Channel: target.Id,
-            Name: mode, Version: version), epoch);
-        if (!Guid.TryParseExact(prompt.ObjectId, "N", out var operation) || operation == Guid.Empty)
-            throw new InvalidOperationException("未收到画面确认编号，请重新接入。");
-        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "连接到所选工作区通道？",
-            Content = $"{target.Host} · {target.Account} · {target.Width} × {target.Height}\n{_mode.SelectedItem}。请在 60 秒内确认。连接可能切换现有会话。{note}",
-            PrimaryButtonText = "确认", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
-        if (!await ConfirmConnectionAsync(dialog, operation, epoch)) return;
-        if (current == null)
-            await SendAsync(new("surface-prepare", instance, View.Revision, Name: mode, Channel: target.Id, Version: version, Enabled: true));
-        for (int i = 0; i < 25; i++)
+        string? invite = null;
+        string notice = "";
+        try
         {
-            if (View.Position.Epoch != epoch || View.Profile?.Version != version) throw new InvalidOperationException("后台或配置已改变，请重新核对目标。");
-            var prepared = View.Surfaces?.SingleOrDefault(s => s.Instance == instance);
-            if (prepared is not { State: "starting" }) break;
-            await Task.Delay(250, _closed.Token);
-            await RefreshAsync();
+            if (external)
+            {
+                var claim = await ReadAsync(new("surface-invite", Revision: revision, Instance: instance,
+                    Channel: target.Id, Name: mode, Version: version), epoch);
+                var parts = claim.ObjectId?.Split(':');
+                if (parts is not ["connect" or "disconnect", var code] || !Guid.TryParseExact(code, "N", out var key) || key == Guid.Empty)
+                    throw new InvalidOperationException("未收到有效的外部申请，请重新核对。");
+                invite = code;
+                notice = $"外部确认码 {code}\n请与发起人核对完整确认码。对方只能查询请求是否已受理。\n";
+                if (parts[0] == "disconnect")
+                {
+                    if (current == null) throw new InvalidOperationException("原连接不存在。");
+                    if (await ConfirmGraphicsAsync("同意外部断开申请？", notice + $"{target.Host} · {target.Account} · {target.Id}\n将关闭当前画面，不注销远程账户。"))
+                    {
+                        if (View.Position.Epoch != epoch) throw new InvalidOperationException("后台已重启，请重新核对。");
+                        await SendAsync(new("surface-close", Revision: revision, Target: invite, Name: mode, Instance: instance,
+                            Channel: target.Id, Version: version, Enabled: true));
+                    }
+                    return;
+                }
+            }
+            var prompt = await ReadAsync(new("surface-prompt", Revision: revision, Target: invite, Instance: instance, Channel: target.Id,
+                Name: mode, Version: version), epoch);
+            if (!Guid.TryParseExact(prompt.ObjectId, "N", out var operation) || operation == Guid.Empty)
+                throw new InvalidOperationException("未收到画面确认编号，请重新接入。");
+            var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = external ? "同意外部连接申请？" : "连接到所选工作区通道？",
+                Content = notice + $"{target.Host} · {target.Account} · {target.Width} × {target.Height}\n{_mode.SelectedItem}。请在申请发起后 60 秒内确认。连接可能切换现有会话。{note}",
+                PrimaryButtonText = "确认", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+            if (!await ConfirmConnectionAsync(dialog, operation, epoch)) return;
+            if (current == null)
+                await SendAsync(new("surface-prepare", instance, View.Revision, Name: mode, Channel: target.Id, Version: version, Enabled: true));
+            for (int i = 0; i < 25; i++)
+            {
+                if (View.Position.Epoch != epoch || View.Profile?.Version != version) throw new InvalidOperationException("后台或配置已改变，请重新核对目标。");
+                var prepared = View.Surfaces?.SingleOrDefault(s => s.Instance == instance);
+                if (prepared is not { State: "starting" }) break;
+                await Task.Delay(250, _closed.Token);
+                await RefreshAsync();
+            }
+            var ready = View.Surfaces?.SingleOrDefault(s => s.Instance == instance && s.State == "ready");
+            if (ready == null || View.Position.Epoch != epoch) throw new InvalidOperationException("图形进程尚未就绪，请查看工作区状态。");
+            await SendAsync(new("surface-connect", operation, revision, Name: mode, Channel: target.Id,
+                Version: version, Instance: instance, Enabled: true));
+            ShowDisplay(ready);
         }
-        var ready = View.Surfaces?.SingleOrDefault(s => s.Instance == instance && s.State == "ready");
-        if (ready == null || View.Position.Epoch != epoch) throw new InvalidOperationException("图形进程尚未就绪，请查看工作区状态。");
-        await SendAsync(new("surface-connect", operation, revision, Name: mode, Channel: target.Id,
-            Version: version, Instance: instance, Enabled: true));
-        ShowDisplay(ready);
+        finally
+        {
+            if (invite != null && !_closed.IsCancellationRequested && View.Position.Epoch == epoch)
+            {
+                try { await ReadAsync(new("decline-invite", Target: invite), epoch); }
+                catch (Exception error) { FailureLog.Write("workspace.dismiss-invite", code: error.HResult, localOnly: true); }
+            }
+        }
     }
     private SurfaceView ExistingSurface()
     {

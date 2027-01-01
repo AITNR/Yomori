@@ -333,6 +333,11 @@ internal sealed partial class HostState : IDisposable
                     }
                     catch (InvalidOperationException ex)
                     { return Failure(id, "invalid", "calendar-rule", ex.Message, "请检查日期或每周规则。"); }
+                case "surface-invite": return ClaimConnection(id, c, peer);
+                case "decline-invite":
+                    if (_connectionRequest is { } retiring && retiring.Peer == peer && retiring.Review.ToString("N") == c.Target)
+                        FinishConnectionRequest("declined");
+                    return new(id, Position);
                 case "surface-prompt":
                 case "desktop-prompt":
                     bool graphics = c.Method == "surface-prompt";
@@ -355,9 +360,12 @@ internal sealed partial class HostState : IDisposable
                         return Failure(id, "stale", "desktop", "日历或远程目标已改变。", "请刷新日历，修改远程目标后需重启后台。");
                     if (_desktopPrompt is { } waiting && waiting.Current(Environment.TickCount64) && waiting.Peer != peer)
                         return Failure(id, "busy", "desktop", "另一界面正在确认目标。", "请在原窗口取消或等待一分钟。");
+                    if (graphics && c.Target != null && !InviteMatches(c, peer, false))
+                        return Failure(id, "stale", "graphics", "外部连接申请已失效。", "请重新核对申请。");
                     _desktopPrompt = graphics
                         ? new(Guid.NewGuid(), peer, c.Revision, Environment.TickCount64, c.Instance, c.Channel, c.Name, c.Version)
                         : new(Guid.NewGuid(), peer, c.Revision, Environment.TickCount64);
+                    if (graphics && c.Target != null) _connectionRequest = _connectionRequest! with { Prompt = _desktopPrompt.Operation };
                     return new(id, Position, ObjectId: _desktopPrompt.Operation.ToString("N"));
                 case "dismiss-desktop":
                     if (_desktopPrompt is { } pending && pending.Operation == c.Instance && pending.Peer == peer)
@@ -378,6 +386,7 @@ internal sealed partial class HostState : IDisposable
                     // The pipe epoch scopes this one-way reduction. Never wait for HTTP workers under _gate.
                     if (c.Enabled != false || c.Target is not ("write" or "all"))
                         return Failure(id, "invalid", "mcp", "只能撤销已有授权。", "请选择撤销写权限或关闭访问。");
+                    FinishConnectionRequest("revoked");
                     if (_skyReview?.Navigation != null || c.Target == "all") EndSkyReview("revoked");
                     if (c.Target == "all")
                     {
@@ -675,6 +684,7 @@ internal sealed partial class HostState : IDisposable
             return Failure(id, "denied", "preflight", "此实例禁止启动程序。", "请核对工作区和脚本后显式授权本机执行。");
         if (c.Method == "open-desktop" || (c.Method == "surface-connect" && _allowGraphics && c.Enabled == true))
         {
+            if (_connectionRequest?.Prompt == c.Operation) CheckInvitation();
             if (_desktopPrompt is not { } prompt || (c.Method == "open-desktop"
                 ? !prompt.Matches(c.Operation, peer, c.Revision, Environment.TickCount64)
                 : c.Instance == Guid.Empty || !prompt.Matches(c.Operation, peer, c.Revision, Environment.TickCount64,
@@ -721,6 +731,8 @@ internal sealed partial class HostState : IDisposable
                     return Describe(id, entry);
                 case "surface-prepare": case "surface-connect":
                     key = StartSurface(c);
+                    if (c.Method == "surface-connect" && _connectionRequest?.Prompt == c.Operation)
+                        FinishConnectionRequest("connect_requested");
                     break;
                 case "open-desktop":
                     _window = _desktop.Open(c.Operation, _target!);
@@ -878,6 +890,7 @@ internal sealed partial class HostState : IDisposable
                 Changed("tray", null);
             }
             TickSurfaces();
+            if (_connectionRequest != null) CheckInvitation();
             if (_desktopPrompt is { } pendingDesktop && (!pendingDesktop.Current(Environment.TickCount64) || _maintenance || _blocked))
                 _desktopPrompt = null;
             ExpireManualGrant();

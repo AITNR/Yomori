@@ -704,6 +704,32 @@ def sky_checks(imported):
             tools = rpc("tools/list", **{header: caller})["result"]["tools"]
             tool, = (t for t in tools if t["name"] == "yomori_skydive")
             assert ("yomori_input" in {t["name"] for t in tools}) == enabled
+            assert ("yomori_connect" in {t["name"] for t in tools}) == (access == "write")
+            invite = dict(action="request", request=uuid.uuid4().hex, channel="test", mode="mstscax_capture", disconnect=False)
+            if access == "read":
+                assert scoped("connect", **invite)["error"]["code"] == -32602
+            elif local_replay:
+                before = call("snapshot")["Snapshot"]
+                assert not before["Surfaces"]
+                assert scoped("connect", **dict(invite, disconnect=True))["result"]["isError"]
+                for bad in (dict(invite, password="private"), dict(invite, channel=""), dict(invite, disconnect=1),
+                            dict(invite, mode="other"), dict(invite, request="0" * 32)):
+                    assert scoped("connect", **bad)["error"]["code"] == -32602
+                invited = value(scoped("connect", **invite))
+                review_id = invited["review"]
+                assert invited["phase"] == "pending_local_confirmation" and set(invited) == {"review", "phase", "disconnect", "expires_in_ms"}
+                assert value(scoped("connect", **invite))["review"] == review_id
+                assert scoped("connect", **dict(invite, mode="embedded"))["result"]["isError"]
+                assert scoped("connect", uuid.uuid4().hex, action="cancel", review=review_id)["result"]["isError"]
+                claim = dict(Revision=before["Revision"], Instance=str(uuid.uuid4()), Channel="test", Name="mstscax_capture", Version=before["Profile"]["Version"])
+                call("surface-invite", error="unavailable", **dict(claim, Name="embedded"))
+                assert call("surface-invite", **claim)["ObjectId"] == "connect:" + review_id
+                call("surface-invite", error="unavailable", **claim)
+                call("surface-prompt", error="stale", Target=review_id, **claim)
+                ended = value(scoped("connect", action="cancel", review=review_id))
+                assert ended["phase"] == "cancelled" and value(scoped("connect", **invite)) == ended
+                assert not call("snapshot")["Snapshot"]["Surfaces"]
+                print("PASS connection invitation bound to target, caller and viewer, no automatic connection or credential exposure", flush=True)
             assert ("yomori_stop" in {t["name"] for t in tools}) == (access == "write")
             fields = tool["inputSchema"]["properties"]
             assert ("execute" in fields["action"]["enum"]) == enabled

@@ -112,8 +112,15 @@ internal sealed partial class HostState
             else if (c.Method == "surface-close")
             {
                 if (c.Enabled != true || _active.HasValue) return Busy(id);
+                if (c.Target != null)
+                {
+                    if (!InviteMatches(c, peer, true)) return Failure(id, "stale", "graphics", "断开申请已失效。", "请核对原画面。");
+                    _config.CheckCurrent();
+                    if (_config.Target(c.Channel, c.Name) != session.Target) return Busy(id);
+                }
                 RetireGpu(session);
                 session.Close();
+                if (c.Target != null) FinishConnectionRequest("disconnect_requested");
             }
             else if (c.Method == "surface-mount")
             {

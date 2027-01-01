@@ -168,7 +168,7 @@ internal sealed class WorkspaceMcp : IAsyncDisposable
                         targets = true;
                     }
                     var (value, failed) = targets ? await _state.SkyTargetsAsync(sky, args, _write, ct, route, writeOnly: route is "yomori_stop" or "yomori_input")
-                        : await _state.McpAsync(name.GetString()!, args, _write, ct);
+                        : await _state.McpAsync(route, args, _write, ct, sky);
                     if (value is HostState.SkyImage image)
                         return Ok(new { content = new[] { new { type = "image", mimeType = "image/png", data = image.Png } }, isError = false });
                     var text = JsonSerializer.Serialize(value);

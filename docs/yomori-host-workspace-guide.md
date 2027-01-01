@@ -116,7 +116,9 @@ $id
 
 具有任务操作权限时，使用 yomori_tasks 的 preflight 检查当天安排。传入 day、rule=date、slot_id、expected_revision 和 expected_profile，可指定 channel_id。返回每个通道的 ready 和 steps，不会认领或启动任务。启动时仍会重新检查。
 
-协议 1.69 的独立工具需要 X-Yomori-Skydive-Client、外部授权和同一前台直传窗口。申请时用新的 32 位小写十六进制 request，核对本机完整确认码，后续传回 review。确认码与原工具和客户端绑定，不能跨工具复用。离开前台、手动撤回或满 30 秒就结束。
+协议 1.70 的 yomori_connect 需要已开启图形、外部操控和写权限。action=request 时同时传 request、channel、mode 和布尔值 disconnect。mode 为 mstscax、mstscax_capture、embedded 或 direct_gpu。申请不自动连接。在工作区远程画面选择对应通道和模式，点击「核对外部连接」，核对申请方提供的完整确认码及主机和账户后再决定是否同意。60 秒内无人处理会失效。用 review 查询 status 或 cancel。connect_requested 和 disconnect_requested 仅表示已受理，不表示已登录、已就绪或已断开。普通连接按钮仍是手动操作。
+
+协议 1.69 起的独立工具需要 X-Yomori-Skydive-Client、外部授权和同一前台直传窗口。申请时用新的 32 位小写十六进制 request，核对本机完整确认码，后续传回 review。确认码与原工具和客户端绑定，不能跨工具复用。离开前台、手动撤回或满 30 秒就结束。
 
 - yomori_window 和 yomori_screenshot 先 start，再 poll。前者只读程序与尺寸，后者需单独授权，只能取一张 PNG 缩略图。
 - yomori_frames 用 open 申请最多五张缩略图。本机另行允许后，progress 返回 step。acquire 同时传 review 与 step。每张间隔至少一秒，成功后重查 progress 获取下一张的票据。使用 close 提前结束。没有原始显存句柄或整屏画面。

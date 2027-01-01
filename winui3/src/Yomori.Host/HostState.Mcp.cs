@@ -63,6 +63,10 @@ internal sealed partial class HostState
             tools = [.. tools, Tool("yomori_stop", stopHelp, stopFields, false)];
         }
         if (!sky) return tools;
+        if (write) tools = [.. tools, Tool("yomori_connect", "request 用新 request、channel 通道编号、mode 和 disconnect 布尔值申请连接或断开。需要 X-Yomori-Skydive-Client。请在工作区选择同一通道和显示方式，点击核对外部连接并在 60 秒内核对完整确认码。用 review 查询 status 或 cancel。受理不代表已登录或已断开。",
+            new { action = new { @enum = new[] { "request", "status", "cancel" } }, channel = id,
+                mode = new { @enum = new[] { "mstscax", "mstscax_capture", "embedded", "direct_gpu" } },
+                disconnect = new { type = "boolean" }, request = batch, review = batch }, false, "action")];
         var verbs = new List<string> { "targets", "observe", "poll", "cancel", "status", "start", "progress", "pause", "resume", "stop", "handoff", "result" };
         var scopes = new List<string> { "foreground_metadata", "foreground_preview" };
         var skyFields = new Dictionary<string, object>
@@ -94,7 +98,7 @@ internal sealed partial class HostState
                 request = batch, review = batch, step = batch, key = skyFields["key"], keys = skyFields["keys"] }, false, "action")];
     }
 
-    internal async Task<(object Result, bool Failed)> McpAsync(string tool, JsonElement args, bool write, CancellationToken ct)
+    internal async Task<(object Result, bool Failed)> McpAsync(string tool, JsonElement args, bool write, CancellationToken ct, Guid caller = default)
     {
         void Only(params string[] allowed)
         {
@@ -141,6 +145,7 @@ internal sealed partial class HostState
             // A request may have authenticated or waited for this gate before revocation.
             if (McpMode == "off") return Fail("revoked");
             write = write && McpMode == "write";
+            if (tool == "yomori_connect" && write) return ConnectionCall(caller, args);
             if (tool == "yomori_status")
             {
                 Only("channel", "batch_id", "limit", "cursor", "view");
