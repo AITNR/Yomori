@@ -552,6 +552,37 @@ def sky_checks(imported):
     print("PASS private Sky target review, caller isolation, no approval without foreground lease", flush=True)
 
 
+def legacy_cleanup_checks(task, slot):
+    close()
+    calendar = root / "daily_orchestration.v2.json"
+    doc = json.loads(calendar.read_text(encoding="utf-8-sig"))
+    item = next(t for t in doc["Library"] if t["Id"] == task)
+    item["Task"]["close_game_on_script_exit"] = True
+    calendar.write_text(json.dumps(doc), encoding="utf8")
+    boot()
+    def check(expected, blocked):
+        view = call("snapshot")["Snapshot"]
+        assert next(t for t in view["Tasks"] if t["Id"] == task)["CloseGameOnScriptExit"] is expected
+        queue, = call("preflight", Target=slot, Revision=view["Revision"], Scope=view["TodayKey"],
+                      Version=view["Profile"]["Version"])["Checks"]
+        assert ("保留游戏" in queue["Problem"] if blocked else not queue["Problem"]), queue
+    check(True, True)
+    local_edit("wait-keep-game", Target=task, Name="direct_process", error="rejected")
+    local_edit("wait-mode", Target=task, Name="fire_and_continue", Enabled=True)
+    check(True, False)
+    change = uuid.uuid4().hex
+    local_edit("wait-keep-game", Target=task, Name="direct_process", Enabled=True, op=change)
+    check(False, False)
+    local_edit("undo", Target=change)
+    check(True, False)
+    local_edit("wait-mode", Target=task, Name="direct_process", Enabled=True)
+    check(True, True)
+    local_edit("wait-keep-game", Target=task, Name="direct_process", Enabled=True)
+    check(False, False)
+    assert not count()
+    print("PASS dormant cleanup preserved, explicit conversion and undo, no game process touched", flush=True)
+
+
 def concurrent_control_checks():
     from concurrent.futures import ThreadPoolExecutor
     import threading
@@ -816,6 +847,7 @@ try:
         task = local_edit("save-task", Name="replay fixture", Executable="HostWorker.exe")["ObjectId"]
         slot = local_edit("save-slot", Name=task)["ObjectId"]
         archive_checks(task, slot)
+        legacy_cleanup_checks(task, slot)
         concurrent_control_checks()
         close()
         replay_checks(task, slot, scripts / "ui-lifecycle.flag")

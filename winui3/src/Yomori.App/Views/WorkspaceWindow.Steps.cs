@@ -143,6 +143,15 @@ internal sealed partial class WorkspaceWindow
             1 => "window_title", 2 => "cmdline_keyword", _ => program != null ? "process_name" : "direct_process"
         };
         if (mode is "window_title" or "cmdline_keyword") program = keyword.Text.Trim();
+        if (mode == "direct_process" && task.CloseGameOnScriptExit)
+        {
+            var keep = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "脚本退出后保留游戏？",
+                Content = "该任务原本要求脚本退出后关闭游戏。独立工作区暂不支持此操作。确认后，该任务在工作区的所有通道都会等待脚本退出并保留游戏。可撤销。取消将保留原设置。",
+                PrimaryButtonText = "保留游戏并保存", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+            if (await keep.ShowAsync() == ContentDialogResult.Primary)
+                await SendAsync(new("wait-keep-game", Guid.NewGuid(), revision, task.Id, mode, Enabled: true));
+            return;
+        }
         if (mode == task.WaitMode && program == (task.MonitorKeyword ?? task.MonitorProgram)) return;
         await SendAsync(new("wait-mode", Guid.NewGuid(), revision, task.Id, mode, Executable: program, Enabled: true));
     }

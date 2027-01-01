@@ -62,8 +62,14 @@ public sealed partial class LocalCalendar
                 parent.ExternalLogFollowTail = logOptions.FollowTail;
             }
         }
-        else if (method == "wait-mode")
+        else if (method is "wait-mode" or "wait-keep-game")
         {
+            if (method == "wait-keep-game")
+            {
+                if (!parent.CloseGameOnScriptExit || enabled != true || name != WaitModes.DirectProcess || executable != null)
+                    throw new InvalidOperationException("请确认等待脚本退出并保留游戏，或刷新任务设置。");
+                parent.CloseGameOnScriptExit = false;
+            }
             if (name is not (WaitModes.DirectProcess or WaitModes.FireAndContinue or WaitModes.ProcessName or WaitModes.WindowTitle or WaitModes.CmdlineKeyword) ||
                 parent.WaitMode is not (WaitModes.DirectProcess or WaitModes.FireAndContinue or WaitModes.ProcessName or WaitModes.WindowTitle or WaitModes.CmdlineKeyword) ||
                 parent.ProcessKeywords.Count != 0 || parent.WindowKeywords.Count != 0 || parent.WindowProcessKeyword != null)

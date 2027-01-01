@@ -221,8 +221,10 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
                 task.WaitMode is not (WaitModes.DirectProcess or WaitModes.FireAndContinue or WaitModes.ProcessName or WaitModes.WindowTitle or WaitModes.CmdlineKeyword) || task.EnableWatchdog ||
                 task.ProcessKeywords.Count != 0 || task.WindowKeywords.Count != 0 || task.WindowProcessKeyword != null ||
                 (task.WaitMode == WaitModes.FireAndContinue && task.HasEnabledSubtasks) ||
-                task.PreviewStallEnabled || task.CloseGameOnScriptExit || task.TimeoutMinutes is < 0 or > 10080)
+                task.PreviewStallEnabled || task.TimeoutMinutes is < 0 or > 10080)
                 throw new InvalidOperationException("此任务需要尚未接入的执行能力，未启动。");
+            if (task.UsesScriptExitCleanup)
+                throw new InvalidOperationException("此任务要求脚本退出后关闭游戏。请在原入口运行，或在「设置脚本等待方式」中确认保留游戏。");
             var path = _workspace.ApprovedPath(_workspace.ProgramKey(task.ScriptPath));
             if (!string.Equals(task.ScriptPath, path, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("脚本不在当前工作区。");
