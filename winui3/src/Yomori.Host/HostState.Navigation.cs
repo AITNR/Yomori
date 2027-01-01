@@ -6,12 +6,23 @@ namespace Yomori.Host;
 internal sealed partial class HostState
 {
     private CancellationTokenSource? _navigationStop;
-    private sealed record LocalNavigation(Guid Code, Guid Instance, Guid Lease, Guid Binding, int Peer, string Phase, long At);
-    private LocalNavigation? _lastNavigation;
+    private sealed record LocalNavigation(Guid Code, Guid Instance, Guid Lease, Guid Binding, int Peer,
+        long? Window, string? Channel, string Phase, long At);
+    private readonly List<LocalNavigation> _localNavigation = [];
+    private void RememberNavigation(SkyReview review, string phase)
+    {
+        if (review is not { Approved: true, Navigation: not null, Viewer: { } viewer }) return;
+        long now = Environment.TickCount64;
+        _localNavigation.RemoveAll(r => now - r.At >= 30000);
+        if (phase is "revoked" or "expired" or "cancelled" or "handed_off") phase = "ended";
+        if (review.Sequence is { } plan) phase += $":{5 - review.Remaining}/{plan.Count}";
+        _localNavigation.Add(new(review.Code, viewer.Instance, viewer.Lease, viewer.Binding, review.Peer,
+            viewer.ViewerWindow, viewer.Channel, phase, now));
+    }
     private string? NavigationResult(Guid code, Command c, int peer) =>
-        _lastNavigation is { } last && last.Code == code && last.Instance == c.Instance && last.Lease == c.Lease &&
-        last.Binding == c.Binding && last.Peer == peer && Environment.TickCount64 - last.At is >= 0 and < 30000
-            ? last.Phase : null;
+        _localNavigation.FirstOrDefault(r => r.Code == code && r.Instance == c.Instance && r.Lease == c.Lease &&
+            r.Binding == c.Binding && r.Peer == peer && r.Window == c.ViewerWindow && r.Channel == c.Channel &&
+            Environment.TickCount64 - r.At is >= 0 and < 30000)?.Phase;
     private bool NavigationAllowed => AllowInput && McpMode == "write" && SkyConfigured;
     // Called only with the host gate. Never take this gate in the agent's write callback.
     private bool NavigationCurrent(SkyReview review)
@@ -77,7 +88,6 @@ internal sealed partial class HostState
         }
         if (review.Sequence is { } sequence && outcome.Delivery == "delivered" && outcome.Released && sequence.Delivered + 1 < sequence.Count)
             phase = "partial_released";
-        _lastNavigation = new(review.Code, viewer.Instance, viewer.Lease, viewer.Binding, review.Peer, phase, Environment.TickCount64);
         EndSkyReview(phase);
         if (uncertain) Block();
         Changed("sky-navigation", operation.ToString("N"));

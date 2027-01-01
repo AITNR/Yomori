@@ -80,6 +80,40 @@ internal static class UnifiedInputChecks
                 Require(await end);
             }
         }
+        var sequence = new NavigationSequence("down,left,left,up,right", 0, Guid.Empty).Resume();
+        var sessions = new HashSet<string>();
+        foreach (var direction in sequence.Order.Split(','))
+        {
+            var ticket = sequence.Ticket;
+            Require(sequence.Resolve(ticket) == direction);
+            var session = new UnifiedInputSession(server, generation, epoch, "sky", binding, ct);
+            var send = session.NavigateOnceAsync(direction, binding, 640, 360, () => true);
+            var capability = agent.Expect("window_input_capabilities");
+            agent.Reply(capability, true, capability.Text);
+            var open = agent.Expect("input_open_v1");
+            Require(sessions.Add(open.Key));
+            agent.Reply(open, true, "unified_input_v1");
+            var batch = agent.Expect("input_batch_v1");
+            Require(batch.Key == open.Key && batch.Text == JsonSerializer.Serialize(new[] { new { type = "key", keys = new[] { direction }, ms = 40 } }));
+            agent.Reply(batch, true, JsonSerializer.Serialize(new {
+                serial = 1, statuses = new[] { "succeeded" }, dispatched = 1, held = 0, ticks = 1,
+                first_us = 1, elapsed_us = 40000, reason = 0, attempted = false }));
+            string delivery = await send;
+            var end = session.EndAsync();
+            var release = agent.Expect("input_end_v1");
+            Require(release.Key == open.Key && !end.IsCompleted && sequence.Advance(delivery, false, true) == null);
+            agent.Reply(release, true, "released");
+            var next = sequence.Advance(delivery, await end, true);
+            if (sessions.Count < 5)
+            {
+                Require(next != null && next.Resolve(ticket) == null);
+                sequence = next!;
+            }
+            else Require(next == null && delivery == "delivered");
+        }
+        Require(sessions.Count == 5 && Yomori.SkyStop.Terminal("ended:2/5") && !Yomori.SkyStop.Terminal("armed:2/5"));
+        Require(Yomori.SkyStop.Message("release_unknown:2/5").Contains("2/5") && Yomori.SkyStop.Message("release_unknown:2/5").Contains("释放未确认"));
+        Console.WriteLine("PASS five ordered directions, unique owners, release between steps, stale ticket and local partial receipt");
         Console.WriteLine("PASS reviewed navigation, concurrent duplicates, revocation, contradictory receipt, zero and unconfirmed release");
     }
     private static async Task DispatchOrderAsync(AgentSessionServer server, FakeAgent agent, string generation, int epoch, CancellationToken ct)

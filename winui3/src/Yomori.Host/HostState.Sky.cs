@@ -20,7 +20,10 @@ internal sealed partial class HostState
     {
         if (_navigationStop != null) { _navigationStop.Cancel(); return; }
         if (_skyReview is { Request: var request } active && request != Guid.Empty)
+        {
+            RememberNavigation(active, phase);
             _skyReceipts.Add(new(active.Caller, request, active.Code, phase, 5 - active.Remaining, Environment.TickCount64, active.Preview, active.Navigation));
+        }
         _skyReview = null;
     }
     private static object SkyStatus(SkyReview active) => active.Sequence is { } plan ? new
@@ -126,7 +129,8 @@ internal sealed partial class HostState
                 if (_skyReview is not { } active || active.Caller != caller || active.Code != code) return Denied();
                 if (verb is "handoff" or "stop" or "cancel" or "pause") _navigationStop.Cancel();
                 else if (verb is not ("progress" or "result")) return Denied();
-                return (new { phase = _navigationStop.IsCancellationRequested ? "releasing" : "executing", review = code.ToString("N") }, false);
+                return (new { phase = _navigationStop.IsCancellationRequested ? "releasing" : "executing",
+                    review = code.ToString("N"), delivered = 5 - active.Remaining }, false);
             }
             if (!SkyAvailable || navigation != null && !NavigationAllowed) return Denied();
             if (verb == "start")

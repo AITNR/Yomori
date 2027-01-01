@@ -3,8 +3,15 @@ namespace Yomori;
 // Revocation only requests cancellation. Never send input while waiting for the final receipt.
 internal static class SkyStop
 {
-    internal static bool Terminal(string state) => state is "ended" or "partial_released" or "delivered_released" or "rejected" or "release_unknown" or "unknown";
-    internal static string Message(string state) => state switch
+    private static string Phase(string state) => state.Split(':', 2)[0];
+    internal static bool Terminal(string state) => Phase(state) is "ended" or "partial_released" or "delivered_released" or "rejected" or "release_unknown" or "unknown";
+    internal static string Message(string state)
+    {
+        var parts = state.Split(':', 2);
+        var prefix = parts.Length == 2 && Terminal(state) ? $"已确认投递 {parts[1]} 步。" : "";
+        return prefix + Detail(parts[0]);
+    }
+    private static string Detail(string state) => state switch
     {
         "ended" => "核对已结束。",
         "partial_released" => "已执行部分步骤，输入已释放，剩余步骤已取消。",
