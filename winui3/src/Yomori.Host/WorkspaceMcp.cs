@@ -96,6 +96,39 @@ internal sealed class WorkspaceMcp : IAsyncDisposable
     private static object Error(object? id, int code, string message) => new { jsonrpc = "2.0", id, error = new { code, message } };
     private static bool Unique(JsonElement item) => item.ValueKind == JsonValueKind.Object &&
         item.EnumerateObject().Select(p => p.Name).Distinct().Count() == item.EnumerateObject().Count();
+    // No arbitrary command forwarding. Only the selected tool determines its review scope.
+    private static JsonElement ScopedArgs(string route, JsonElement args)
+    {
+        if (!args.TryGetProperty("action", out var a) || a.ValueKind != JsonValueKind.String ||
+            args.TryGetProperty("scope", out _)) throw new ArgumentException();
+        var verb = a.GetString();
+        if (route == "yomori_frames")
+        {
+            if (verb is "progress" or "result") return args;
+            if (verb == "close" && args.EnumerateObject().Count() == 2 && args.TryGetProperty("review", out var review))
+                return JsonSerializer.SerializeToElement(new { action = "stop", review });
+            if (verb == "acquire" && args.EnumerateObject().Count() == 3 && args.TryGetProperty("review", out var id) &&
+                args.TryGetProperty("step", out var step))
+                return JsonSerializer.SerializeToElement(new { action = "acquire", review = id, step });
+            if (verb != "open") throw new ArgumentException();
+        }
+        else if (verb != "start")
+        {
+            if (verb is "progress" or "stop" or "result" || (route == "yomori_input"
+                ? verb is "execute" or "pause" or "resume" or "handoff" : verb == "poll")) return args;
+            throw new ArgumentException();
+        }
+        var fields = args.EnumerateObject().ToDictionary(p => p.Name, p => p.Value);
+        fields["action"] = JsonSerializer.SerializeToElement("start");
+        fields["scope"] = JsonSerializer.SerializeToElement(route switch
+        {
+            "yomori_window" => "foreground_metadata",
+            "yomori_input" => fields.ContainsKey("keys") ? "foreground_sequence" : "foreground_navigation",
+            "yomori_screenshot" or "yomori_frames" => "foreground_preview",
+            _ => throw new ArgumentException()
+        });
+        return JsonSerializer.SerializeToElement(fields);
+    }
     private async Task<object?> RpcAsync(JsonElement rpc, Guid sky, CancellationToken ct)
     {
         if (!Unique(rpc) || !rpc.TryGetProperty("jsonrpc", out var version) || version.ValueKind != JsonValueKind.String || !version.ValueEquals("2.0") ||
@@ -121,14 +154,20 @@ internal sealed class WorkspaceMcp : IAsyncDisposable
                 if (!Unique(args)) return Error(id, -32602, "Invalid arguments");
                 try
                 {
-                    var targets = name.ValueEquals("yomori_skydive");
+                    var route = name.GetString()!;
+                    var targets = route == "yomori_skydive";
+                    if (route is "yomori_window" or "yomori_screenshot" or "yomori_input" or "yomori_frames")
+                    {
+                        args = ScopedArgs(route, args);
+                        targets = true;
+                    }
                     if (name.ValueEquals("yomori_stop") && args.TryGetProperty("review", out var review))
                     {
                         if (!_write || sky == Guid.Empty || args.EnumerateObject().Count() != 1) throw new ArgumentException();
                         args = JsonSerializer.SerializeToElement(new { action = "stop", review });
                         targets = true;
                     }
-                    var (value, failed) = targets ? await _state.SkyTargetsAsync(sky, args, _write, ct, writeOnly: name.ValueEquals("yomori_stop"))
+                    var (value, failed) = targets ? await _state.SkyTargetsAsync(sky, args, _write, ct, route, writeOnly: route is "yomori_stop" or "yomori_input")
                         : await _state.McpAsync(name.GetString()!, args, _write, ct);
                     if (value is HostState.SkyImage image)
                         return Ok(new { content = new[] { new { type = "image", mimeType = "image/png", data = image.Png } }, isError = false });

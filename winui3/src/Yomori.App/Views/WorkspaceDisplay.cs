@@ -61,7 +61,7 @@ internal sealed partial class WorkspaceDisplay : Window
             visual.Toggled += (_, _) => { if (!_closed && _tiles.Count == 1) _tiles[0].MonitorPicture(visual.IsOn); };
             bar.Children.Add(visual);
             var inspect = new Button { Content = "检查 Skydive 目标" };
-            ToolTipService.SetToolTip(inspect, "先检查副会话前台程序和窗口尺寸。共享一张缩略图、单次方向键或固定顺序的多步方向键均需单独确认。");
+            ToolTipService.SetToolTip(inspect, "先检查副会话前台程序和窗口尺寸。共享一张或最多五张缩略图、单次方向键或固定顺序的多步方向键均需单独确认。");
             bar.Children.Add(inspect);
             var navigationStatus = new TextBlock { VerticalAlignment = VerticalAlignment.Center };
             bar.Children.Add(navigationStatus);
@@ -123,6 +123,7 @@ internal sealed partial class WorkspaceDisplay : Window
                             "armed" => "撤销方向键授权",
                             "executing" => "停止并释放输入",
                             "releasing" => "等待释放回执",
+                            _ when state.StartsWith("frames:", StringComparison.Ordinal) => $"已共享 {state[7..]}，点击撤销",
                             "sharing" => "撤销图片共享",
                             "paused" => "已暂停，点击停止核对",
                             _ => "停止限时核对"
@@ -150,7 +151,7 @@ internal sealed partial class WorkspaceDisplay : Window
                 try
                 {
                     if (observation is Guid current) { await RevokeAsync(current); return; }
-                    bool observe = false, preview = false;
+                    bool observe = false, preview = false, frames = false;
                     string? navigation = null;
                     string text;
                     Guid? review = null;
@@ -160,6 +161,7 @@ internal sealed partial class WorkspaceDisplay : Window
                         review = view.Review;
                         observe = view.Observe;
                         preview = view.Preview;
+                        frames = view.Frames;
                         navigation = view.Navigation;
                         text = $"{view.Program} · {view.Width} × {view.Height}\n仅显示检查时的前台程序和客户区尺寸。未开启 AI 会话或授予控制权。";
                     }
@@ -180,6 +182,12 @@ internal sealed partial class WorkspaceDisplay : Window
                             prompt.Title = "向 MCP 调用方共享一张窗口缩略图？";
                             prompt.Content = $"{text}\n\n确认码 {code:N}\n请核对完整确认码。允许后 30 秒时限内的下一次查询会读取此窗口当时的画面，可能包含个人信息。仅发送一张 PNG，不授予键盘或鼠标权限。离开前台即撤销。";
                             prompt.PrimaryButtonText = "允许共享一张";
+                        }
+                        if (frames)
+                        {
+                            prompt.Title = "向 MCP 调用方共享最多五张窗口缩略图？";
+                            prompt.Content = $"{text}\n\n确认码 {code:N}\n请核对完整确认码。申请发起后 30 秒内，对方可分次查看当前窗口，最多五张 PNG，可能包含个人信息。每次间隔至少一秒。离开前台即撤销，无键盘或鼠标权限。";
+                            prompt.PrimaryButtonText = "允许最多五张";
                         }
                         if (navigation != null)
                         {
@@ -213,7 +221,7 @@ internal sealed partial class WorkspaceDisplay : Window
                                 inspect.Content = navigation != null ? "撤销方向键授权" : preview ? "撤销图片共享" : "停止限时核对";
                             }
                             await _tiles[0].ReviewSkyAsync(WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64(), ticket,
-                                decision == ContentDialogResult.Primary, preview, navigation);
+                                decision == ContentDialogResult.Primary, preview, navigation, frames);
                             if (!_closed && observation == ticket) _ = ResetAsync(ticket);
                         }
                         catch (InvalidOperationException error)

@@ -81,7 +81,17 @@ internal sealed partial class HostState
             skyFields["step"] = batch;
             description += "方向键申请期间每 10 秒用原客户端查询 progress 或 result，15 秒失联自动结束，总时限仍为 30 秒。写入和输入均启用时可用 foreground_navigation 及 key 单独申请一次方向键，本机确认后使用 execute 和 review 投递。foreground_sequence 使用 keys 申请固定的 2 至 5 个方向，本机确认完整顺序后，每步 execute 都要带 review 和最新 step，暂停恢复后重新查询 progress。每步确认释放后才能继续，超时、失焦或交还即结束。状态未知不得重试。";
         }
-        return [.. tools, Tool("yomori_skydive", description, skyFields, false, "action")];
+        const string approval = "必须带原 X-Yomori-Skydive-Client 请求头。使用独立 request 申请，在本机直传窗口核对确认码并允许。后续调用传 review，离开前台或 30 秒到期即停止。";
+        var inspect = new { action = new { @enum = new[] { "start", "poll", "progress", "stop", "result" } }, request = batch, review = batch };
+        tools = [.. tools, Tool("yomori_skydive", description, skyFields, false, "action"),
+            Tool("yomori_window", "start 后用 poll 核对前台程序和尺寸，最多五次，间隔至少一秒。不会激活、关闭或操作窗口。" + approval, inspect, false, "action"),
+            Tool("yomori_screenshot", "start 后用 poll 取一张单独同意的前台窗口 PNG 缩略图。不会提供整屏或自动回退。" + approval, inspect, false, "action"),
+            Tool("yomori_frames", "open 申请最多五张前台窗口 PNG 缩略图，间隔至少一秒。用 progress 获取本次 step，acquire 传 review 和 step，每次成功后重新查询。close 结束，不提供显存句柄。" + approval,
+                new { action = new { @enum = new[] { "open", "progress", "acquire", "close", "result" } }, request = batch, review = batch, step = batch }, false, "action")];
+        if (!write || !input) return tools;
+        return [.. tools, Tool("yomori_input", "start 用 key 申请一次方向键，或 keys 申请 2 至 5 步固定顺序。确认后按步 execute，连续操作须带 progress 返回的最新 step。每 10 秒查询 progress，失联 15 秒撤回。未知结果不要重发。" + approval,
+            new { action = new { @enum = new[] { "start", "progress", "execute", "pause", "resume", "stop", "handoff", "result" } },
+                request = batch, review = batch, step = batch, key = skyFields["key"], keys = skyFields["keys"] }, false, "action")];
     }
 
     internal async Task<(object Result, bool Failed)> McpAsync(string tool, JsonElement args, bool write, CancellationToken ct)

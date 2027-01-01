@@ -524,6 +524,38 @@ def sky_checks(imported):
     def available_for(who):
         return {t["name"] for t in rpc("tools/list", **{header: who})["result"]["tools"]}
     assert "yomori_skydive" not in available_for("invalid") and "yomori_skydive" in available_for(caller)
+    def scoped(name, who=caller, **args):
+        return rpc("tools/call", dict(name="yomori_" + name, arguments=args), **{header: who})
+    def value(response):
+        assert not response["result"]["isError"], response
+        return json.loads(response["result"]["content"][0]["text"])
+    views = {"yomori_window", "yomori_screenshot", "yomori_frames"}
+    assert views <= available_for(caller) and not views.intersection(available_for("invalid"))
+    assert "yomori_input" not in available_for(caller)
+    for tool_name, scope in (("window", "foreground_metadata"), ("screenshot", "foreground_preview"), ("frames", "foreground_frames")):
+        params = dict(action="open" if tool_name == "frames" else "start", request=uuid.uuid4().hex)
+        assert scoped(tool_name, **params, scope="foreground_navigation")["error"]["code"] == -32602
+        assert scoped(tool_name, **params, channel="secret")["error"]["code"] == -32602
+        begun = value(scoped(tool_name, **params))
+        assert begun["phase"] == "pending_local_preview" and begun["scope"] == scope
+        ticket = begun["review"]
+        assert scoped(tool_name, uuid.uuid4().hex, action="progress", review=ticket)["result"]["isError"]
+        for other in ("window", "screenshot", "skydive", "frames"):
+            if other != tool_name:
+                assert scoped(other, action="progress", review=ticket)["result"]["isError"]
+        if tool_name == "frames":
+            assert begun["step"] is None and begun["total"] == 5
+            assert scoped(tool_name, action="acquire", review=ticket)["error"]["code"] == -32602
+            assert scoped(tool_name, action="acquire", review=ticket, step=uuid.uuid4().hex)["result"]["isError"]
+            assert scoped("screenshot", **dict(params, action="start"))["result"]["isError"]
+            call("sky-review", Target=ticket, Enabled=True, Name="confirm-five-previews", error="denied")
+        else:
+            assert value(scoped(tool_name, action="poll", review=ticket))["phase"] == "pending_local_preview"
+        ended = value(scoped(tool_name, action="close" if tool_name == "frames" else "stop", review=ticket))
+        assert ended["phase"] == "cancelled" and ended["scope"] == scope and ended["delivered"] == 0
+        assert value(scoped(tool_name, **params)) == ended
+        assert scoped("skydive", action="result", review=ticket)["result"]["isError"]
+    print("PASS scoped window, screenshot and frame tools, caller and receipt isolation, no preview without local approval", flush=True)
     def ask_sky(who, **args):
         return rpc("tools/call", dict(name="yomori_skydive", arguments=args), **{header: who})
     for args in [dict(action="start"), dict(action="targets", channel="test")]:
@@ -671,6 +703,7 @@ def sky_checks(imported):
             assert metadata(action="status")["control"] == enabled
             tools = rpc("tools/list", **{header: caller})["result"]["tools"]
             tool, = (t for t in tools if t["name"] == "yomori_skydive")
+            assert ("yomori_input" in {t["name"] for t in tools}) == enabled
             assert ("yomori_stop" in {t["name"] for t in tools}) == (access == "write")
             fields = tool["inputSchema"]["properties"]
             assert ("execute" in fields["action"]["enum"]) == enabled
@@ -684,6 +717,13 @@ def sky_checks(imported):
                 assert ask_sky(caller, **navigation)["result"]["isError"]
                 assert ask_sky(caller, **sequence)["result"]["isError"]
             else:
+                for direction in (dict(key="left"), dict(keys=["up", "left"])):
+                    delegated = value(scoped("input", action="start", request=uuid.uuid4().hex, **direction))
+                    delegated_id = delegated["review"]
+                    assert delegated["phase"] == "pending_local_preview"
+                    assert scoped("input", action="execute", review=delegated_id)["result"]["isError"]
+                    assert scoped("skydive", action="stop", review=delegated_id)["result"]["isError"]
+                    assert value(scoped("input", action="stop", review=delegated_id))["phase"] == "cancelled"
                 for invalid in ("ctrl", "LEFT", "left+right", 1, None):
                     assert ask_sky(caller, **dict(navigation, key=invalid))["error"]["code"] == -32602
                 assert ask_sky(caller, **dict(navigation, scope="foreground_preview"))["error"]["code"] == -32602

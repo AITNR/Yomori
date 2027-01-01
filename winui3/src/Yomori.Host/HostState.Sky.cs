@@ -10,10 +10,12 @@ internal sealed partial class HostState
     // persist a decision, or turn a preview into an input or media grant.
     private sealed record SkyReview(Guid Caller, Guid Code, long Started, bool Observe, int Remaining = 5, long Last = 0, Command? Viewer = null,
         int Peer = 0, string? Generation = null, string? Reference = null, SkyInspection? View = null, bool Approved = false,
-        Guid Request = default, bool Paused = false, bool Preview = false, string? Navigation = null, NavigationSequence? Sequence = null)
+        Guid Request = default, bool Paused = false, bool Preview = false, string? Navigation = null, NavigationSequence? Sequence = null,
+        string Tool = "yomori_skydive", Guid FrameTicket = default)
     {
         // Keep the review identity stable while a write awaits an agent response.
         // Only the matching caller's progress/result requests refresh this deadline.
+        internal bool Frames => Tool == "yomori_frames";
         private long _lastContact = Started;
         internal bool ContactLost()
         {
@@ -27,7 +29,7 @@ internal sealed partial class HostState
     }
     // Compare the original bounded scope in memory only. Never persist or echo the direction,
     // and never retain a viewer, target, frame or program in a receipt.
-    private sealed record SkyReceipt(Guid Caller, Guid Request, Guid Code, string Phase, int Delivered, long Finished, bool Preview, string? Navigation);
+    private sealed record SkyReceipt(Guid Caller, Guid Request, Guid Code, string Phase, int Delivered, long Finished, bool Preview, string? Navigation, string Tool);
     internal sealed record SkyImage(string Png, string Review);
     private readonly List<SkyReceipt> _skyReceipts = [];
     private void EndSkyReview(string phase)
@@ -36,11 +38,17 @@ internal sealed partial class HostState
         if (_skyReview is { Request: var request } active && request != Guid.Empty)
         {
             RememberNavigation(active, phase);
-            _skyReceipts.Add(new(active.Caller, request, active.Code, phase, 5 - active.Remaining, Environment.TickCount64, active.Preview, active.Navigation));
+            _skyReceipts.Add(new(active.Caller, request, active.Code, phase, 5 - active.Remaining, Environment.TickCount64, active.Preview, active.Navigation, active.Tool));
         }
         _skyReview = null;
     }
-    private static object SkyStatus(SkyReview active) => active.Sequence is { } plan ? new
+    private static object SkyStatus(SkyReview active) => active.Frames ? new
+    {
+        phase = active.Approved ? "ready" : "pending_local_preview", scope = "foreground_frames",
+        review = active.Code.ToString("N"), delivered = 5 - active.Remaining, total = 5,
+        step = active.Approved ? active.FrameTicket.ToString("N") : null,
+        expires_in_ms = Math.Max(0, 30000 - (Environment.TickCount64 - active.Started))
+    } : active.Sequence is { } plan ? new
     {
         phase = active.Paused ? "paused" : !active.Approved ? "pending_local_preview" : "ready",
         review = active.Code.ToString("N"), scope = "foreground_sequence", delivered = plan.Delivered, total = plan.Count,
@@ -54,7 +62,7 @@ internal sealed partial class HostState
     };
     private static object SkyStatus(SkyReceipt receipt) => new
     {
-        phase = receipt.Phase, review = receipt.Code.ToString("N"), scope = receipt.Navigation?.Contains(',') == true ? "foreground_sequence" : receipt.Navigation != null ? "foreground_navigation" : receipt.Preview ? "foreground_preview" : "foreground_metadata",
+        phase = receipt.Phase, review = receipt.Code.ToString("N"), scope = receipt.Tool == "yomori_frames" ? "foreground_frames" : receipt.Navigation?.Contains(',') == true ? "foreground_sequence" : receipt.Navigation != null ? "foreground_navigation" : receipt.Preview ? "foreground_preview" : "foreground_metadata",
         delivered = receipt.Delivered, expires_in_ms = 0
     };
     private SkyReview? _skyReview;
@@ -80,7 +88,7 @@ internal sealed partial class HostState
                 review.Generation == null || _agent?.All.FirstOrDefault(a => a.Channel == session.Target.Channel)?.InspectionGeneration(session.Target) != review.Generation))
             EndSkyReview(Environment.TickCount64 - review.Started >= 30000 ? "expired" : "revoked");
     }
-    internal async Task<(object Result, bool Failed)> SkyTargetsAsync(Guid caller, JsonElement args, bool write, CancellationToken ct, bool writeOnly = false)
+    internal async Task<(object Result, bool Failed)> SkyTargetsAsync(Guid caller, JsonElement args, bool write, CancellationToken ct, string route, bool writeOnly = false)
     {
         if (caller == Guid.Empty || !SkyConfigured || !args.TryGetProperty("action", out var action) ||
             action.ValueKind != JsonValueKind.String) throw new ArgumentException();
@@ -120,7 +128,7 @@ internal sealed partial class HostState
             preview = scope.ValueEquals("foreground_preview");
             request = Identifier(args, "request");
         }
-        else if (verb == "execute" && count == 3)
+        else if ((verb == "execute" || verb == "acquire" && route == "yomori_frames") && count == 3)
         {
             code = Identifier(args, "review");
             step = Identifier(args, "step");
@@ -135,6 +143,7 @@ internal sealed partial class HostState
             ExpireSkyReview();
             _skyReceipts.RemoveAll(item => Environment.TickCount64 - item.Finished >= 300000);
             if (McpMode == "off" || writeOnly && (!write || McpMode != "write")) return Denied();
+            if (route == "yomori_input" && !NavigationAllowed) return Denied();
             if (verb == "status") return (new { available = SkyAvailable && _skyReview == null && _skyReceipts.Count < 64,
                 scope = "foreground_metadata", control = write && NavigationAllowed, maxSamples = 5 }, false);
             if (!write && (navigation != null || verb == "execute")) return Denied();
@@ -142,8 +151,10 @@ internal sealed partial class HostState
             {
                 var prior = _skyReceipts.FirstOrDefault(item => item.Caller == caller &&
                     (request != Guid.Empty ? item.Request == request : item.Code == code));
+                if (prior != null && route != "yomori_stop" && prior.Tool != route) return Denied();
                 if (prior != null) return verb == "start" && (prior.Preview != preview || prior.Navigation != navigation) ? Denied() : (SkyStatus(prior), false);
             }
+            if (route != "yomori_stop" && _skyReview is { } bound && bound.Tool != route) return Denied();
             if (verb is "progress" or "result" && _skyReview is { Navigation: not null } live &&
                 live.Caller == caller && live.Code == code && _navigationStop?.IsCancellationRequested != true)
                 live.Touch(Environment.TickCount64);
@@ -162,7 +173,7 @@ internal sealed partial class HostState
                     return existing.Caller == caller && existing.Request == request && existing.Preview == preview && existing.Navigation == navigation ? (SkyStatus(existing), false) : Denied();
                 if (_skyReceipts.Count >= 64) return Denied();
                 _config.CheckCurrent();
-                _skyReview = new(caller, Guid.NewGuid(), Environment.TickCount64, true, Request: request, Preview: preview, Navigation: navigation,
+                _skyReview = new(caller, Guid.NewGuid(), Environment.TickCount64, true, Request: request, Preview: preview, Navigation: navigation, Tool: route,
                     Sequence: navigation?.Contains(',') == true ? new(navigation, 0, Guid.Empty) : null);
                 return (SkyStatus(_skyReview), false);
             }
@@ -170,6 +181,11 @@ internal sealed partial class HostState
             if (code != Guid.Empty)
             {
                 if (_skyReview is not { } original || original.Caller != caller || original.Code != code) return Denied();
+                if (verb == "acquire")
+                {
+                    if (!original.Frames || !original.Approved || original.FrameTicket != step || step == Guid.Empty) return Denied();
+                    verb = "poll";
+                }
                 if (verb == "execute")
                 {
                     if (original is not { Navigation: not null, Approved: true, Paused: false } || !NavigationAllowed) return Denied();
@@ -226,8 +242,9 @@ internal sealed partial class HostState
                 if (review.Preview)
                 {
                     if (png == null || ct.IsCancellationRequested) return Denied();
-                    _skyReview = review with { Remaining = review.Remaining - 1 };
-                    EndSkyReview("completed");
+                    _skyReview = review with { Remaining = review.Remaining - 1, Last = Environment.TickCount64,
+                        FrameTicket = review.Frames && review.Remaining > 1 ? Guid.NewGuid() : Guid.Empty };
+                    if (!review.Frames || review.Remaining == 1) EndSkyReview("completed");
                     return (new SkyImage(png, review.Code.ToString("N")), false);
                 }
                 if (review.Observe)
@@ -311,7 +328,7 @@ internal sealed partial class HostState
         else if (pending is { Viewer: null } && ReferenceEquals(pending, _skyReview))
         {
             _skyReview = pending with { Viewer = c, Peer = peer, Generation = generation, Reference = reference, View = result };
-            result = result with { Review = pending.Code, Observe = pending.Observe, Preview = pending.Preview, Navigation = pending.Navigation };
+            result = result with { Review = pending.Code, Observe = pending.Observe, Preview = pending.Preview, Navigation = pending.Navigation, Frames = pending.Frames };
         }
         return new(id, Position, Sky: result);
     }

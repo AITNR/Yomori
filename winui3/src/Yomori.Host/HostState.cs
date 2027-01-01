@@ -303,19 +303,19 @@ internal sealed partial class HostState : IDisposable
                         bound.Binding != c.Binding || bound.ViewerWindow != c.ViewerWindow)
                         return new(id, Position, ObjectId: "ended");
                     return new(id, Position, ObjectId: _navigationStop != null ? _navigationStop.IsCancellationRequested ? "releasing" : "executing" :
-                        progress.Paused ? "paused" : progress.Sequence is { } sequence ? $"armed:{sequence.Delivered}/{sequence.Count}" : progress.Navigation != null ? "armed" : progress.Preview ? "sharing" : "observing");
+                        progress.Paused ? "paused" : progress.Sequence is { } sequence ? $"armed:{sequence.Delivered}/{sequence.Count}" : progress.Navigation != null ? "armed" : progress.Frames ? $"frames:{5 - progress.Remaining}/5" : progress.Preview ? "sharing" : "observing");
                 case "sky-review":
                     ExpireSkyReview();
                     // A stale local stop is harmless after automatic expiry or the last poll.
                     if (c.Enabled == false && c.Operation == Guid.Empty && Guid.TryParseExact(c.Target, "N", out var stopCode) &&
                         stopCode != Guid.Empty && _skyReview?.Code != stopCode) return new(id, Position);
                     if (_skyReview is not { Viewer: { } viewer } review || review.Peer != peer || (review.Approved && c.Enabled != false) ||
-                        (c.Enabled == true && (review.Paused || (review.Navigation != null ? c.Name != "confirm-key-" + review.Navigation : review.Preview ? c.Name != "confirm-window-preview" : c.Name != null))) ||
+                        (c.Enabled == true && (review.Paused || (review.Navigation != null ? c.Name != "confirm-key-" + review.Navigation : review.Frames ? c.Name != "confirm-five-previews" : review.Preview ? c.Name != "confirm-window-preview" : c.Name != null))) ||
                         c.Operation != Guid.Empty || c.Enabled == null || c.Target != review.Code.ToString("N") ||
                         viewer.Instance != c.Instance || viewer.Lease != c.Lease || viewer.Channel != c.Channel ||
                         viewer.Binding != c.Binding || viewer.ViewerWindow != c.ViewerWindow)
                         return Failure(id, "denied", "sky", "确认已过期或画面已变化。", "请重新检查目标。");
-                    if (c.Enabled == true) _skyReview = review with { Approved = true, Sequence = review.Sequence?.Resume() };
+                    if (c.Enabled == true) _skyReview = review with { Approved = true, Sequence = review.Sequence?.Resume(), FrameTicket = review.Frames ? Guid.NewGuid() : Guid.Empty };
                     else EndSkyReview(review.Approved ? "handed_off" : "declined");
                     return new(id, Position);
                 case "inspect-agent": return await InspectInstallationAsync(id, c, peer, wait);
