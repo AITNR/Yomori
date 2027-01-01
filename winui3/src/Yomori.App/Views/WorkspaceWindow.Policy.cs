@@ -5,6 +5,7 @@ namespace Yomori;
 
 internal sealed partial class WorkspaceWindow
 {
+    private readonly ToggleSwitch _agentReplay = new() { Header = "本次允许通道回放" };
     private readonly ToggleSwitch _replayAccess = new() { Header = "本次允许本机回放" };
     private readonly ToggleSwitch _repairAccess = new() { Header = "本次允许确认修复代理" };
     private readonly ToggleSwitch _finishAccess = new() { Header = "本次允许确认通道收尾" };
@@ -20,6 +21,7 @@ internal sealed partial class WorkspaceWindow
         {
             Enable(_replayAccess, _allow.IsOn);
             Enable(_shots, _agent.IsOn);
+            Enable(_agentReplay, _agent.IsOn);
             Enable(_repairAccess, _agent.IsOn);
             Enable(_finishAccess, _agent.IsOn);
             Enable(_autoConnectAccess, _agent.IsOn && _graphics.IsOn);
@@ -29,6 +31,8 @@ internal sealed partial class WorkspaceWindow
         _allow.Toggled += (_, _) => Sync();
         _graphics.Toggled += (_, _) => Sync();
         Sync();
+        _launch.Children.Add(_agentReplay);
+        _launch.Children.Add(Text(13, "仅限本机其他会话。每条回放仍须核对程序、账户和文件后单独授权。代理重连后须重新确认。"));
         _launch.Children.Add(_repairAccess);
         _launch.Children.Add(Text(13, "需管理员权限。仍须在代理检查中确认，才会写入本机副本和登录任务。"));
         _launch.Children.Add(_finishAccess);
@@ -38,6 +42,7 @@ internal sealed partial class WorkspaceWindow
     {
         var rights = new List<string>();
         if (policy.Shots) rights.Add("异常截图");
+        if (policy.AgentReplay) rights.Add("通道回放");
         if (policy.Replay) rights.Add("本机回放");
         if (policy.AgentRepair) rights.Add("代理修复");
         if (policy.AutoConnect) rights.Add("定时连接");

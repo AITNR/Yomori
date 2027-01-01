@@ -188,6 +188,8 @@ pub struct SubtaskSpec {
     #[serde(default)]
     pub profile_path: String,
     #[serde(default)]
+    pub workspace_replay_digest: Option<String>,
+    #[serde(default)]
     pub script_path: String,
     #[serde(default)]
     pub args: String,

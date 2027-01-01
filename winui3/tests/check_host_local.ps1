@@ -31,6 +31,7 @@ try {
     & "$out/package/PackageRecoveryChecks.exe" --local-fixture | Tee-Object -FilePath "$out/packages.log"
     py -3.11 -B winui3/tests/conditional_queue_wire_smoke.py $agent "$out/agent-wire.json"
     py -3.11 -B winui3/tests/conditional_queue_wire_smoke.py $agent "$out/agent-process.json" --worker "$out/worker/HostWorker.exe"
+    py -3.11 -B winui3/tests/conditional_queue_wire_smoke.py $agent "$out/agent-replay.json" --worker "$out/worker/HostWorker.exe" --replay
     py -3.11 -B winui3/tests/check_backend.py --local-replay $out | Tee-Object -FilePath "$out/backend-fixture.log"
     $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
     $vs = & $locator -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath

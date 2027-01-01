@@ -508,8 +508,8 @@ internal sealed partial class HostState : IDisposable
                     try { return new(id, Position, Paths: _calendar.Paths(c)); }
                     catch (InvalidOperationException ex) { return Failure(id, "stale", "paths", ex.Message, "请刷新并重新选择通道。"); }
                 case "preview-replay": case "grant-replay":
-                    if (!_workspace.AllowReplay || !_allowLocal || peer <= 0 || _config.WizardPending || c.Operation != Guid.Empty)
-                        return Failure(id, "denied", "replay", "未授权本机回放。", "请核对工作区后台启动选项。");
+                    if ((string.IsNullOrEmpty(c.Channel) ? !_workspace.AllowReplay || !_allowLocal : !_workspace.AllowAgentReplay || _agent == null) || peer <= 0 || _config.WizardPending || c.Operation != Guid.Empty)
+                        return Failure(id, "denied", "replay", "未授权对应的本机或通道回放。", "请核对工作区后台启动选项。");
                     if (_maintenance || _blocked || _active.HasValue || _packages.Busy || _inputOperation.HasValue) return Busy(id);
                     if (_readingReplay && !(c.Method == "grant-replay" && c.Enabled == false)) return Busy(id);
                     async Task ReadReplayAsync(Action read)
@@ -620,7 +620,7 @@ internal sealed partial class HostState : IDisposable
                 new(_config.Startup.Status(), _config.WizardPending, _config.UploadChoice, false, McpMode, Environment.ProcessId,
                     _started, _entries.Values.Count(Unresolved), _surfaces.Values.Sum(s => s.View.Viewers), _agent != null, DesktopAllowed, McpMode == "off" ? null : _mcpLimit?.Until,
                     _workspace.AllowReplay, _agent?.AllowRepair == true, _agent?.AllowAutoConnect == true,
-                    _agent?.AllowFinish == true, _agent?.AllowShots == true), _config.AnalyzeHistory, _config.AutoExit),
+                    _agent?.AllowFinish == true, _agent?.AllowShots == true, _workspace.AllowAgentReplay), _config.AnalyzeHistory, _config.AutoExit),
             _surfaces.Values.Select(PictureView).ToArray(), _allowGraphics, _packages.View, AllowInput,
             _autoExit is { } pending ? _entries[pending.Operation].Run?.Batch : null, doc.EffectiveScope(DateOnly.FromDateTime(now.DateTime)));
         return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);

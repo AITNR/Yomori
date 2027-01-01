@@ -35,6 +35,9 @@ public sealed class SubtaskConfig : ObservableObject
     public int DelaySeconds { get => _delaySeconds; set => SetProperty(ref _delaySeconds, Math.Clamp(value, 0, 3600)); }
     [JsonPropertyName("locator")]
     public string Locator { get => _locator; set => SetProperty(ref _locator, value); }
+    [JsonPropertyName("workspace_replay_digest")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? WorkspaceReplayDigest { get; set; }
     [JsonPropertyName("profile_path")]
     public string ProfilePath { get => _profilePath; set => SetProperty(ref _profilePath, value); }
     [JsonPropertyName("script_path")]

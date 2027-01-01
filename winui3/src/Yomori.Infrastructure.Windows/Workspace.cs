@@ -10,6 +10,7 @@ public sealed partial class Workspace : IDisposable
     private readonly FileStream _lock;
     private readonly Dictionary<string, FileStream> _authorized = new(StringComparer.OrdinalIgnoreCase);
     public bool AllowReplay { get; init; }
+    public bool AllowAgentReplay { get; init; }
     public string Root { get; }
     public string Scripts => Path.Combine(Root, "scripts");
     internal string Packages => Path.Combine(Scripts, "packages");

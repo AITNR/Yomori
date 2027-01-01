@@ -23,7 +23,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 
-def run(exe, stall=False, worker=None):
+def run(exe, stall=False, worker=None, replay=False):
     evidence = {"test_scope": "rust_binary_loopback_tcp_current_windows_session",
                 "agent_sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
                 "cases": []}
@@ -41,7 +41,14 @@ def run(exe, stall=False, worker=None):
         server.listen(1)
         server.settimeout(8)
         port = server.getsockname()[1]
-        with subprocess.Popen([str(exe), "--agent", f"--connect:127.0.0.1:{port}"],
+        switches = []
+        if replay:
+            if not worker or stall:
+                raise ValueError("Replay fixture requires --worker")
+            exe = Path(shutil.copy2(exe, root / "Yomori.Agent.exe"))
+            (root / "agent.key").write_bytes(keyfile.read_bytes())
+            switches.append("--workspace-agent")
+        with subprocess.Popen([str(exe), "--agent", *switches, f"--connect:127.0.0.1:{port}"],
                               cwd=root, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
             try:
                 try:
@@ -142,6 +149,9 @@ def run(exe, stall=False, worker=None):
                         (work / "fixture.flag").touch()
                         program = str(work / image.name)
                         receipt = work / "starts.txt"
+                        if replay:
+                            replay_fixture(root, work, program, receipt, send, ack, terminal, require_idle, evidence)
+                            return evidence
                         def watch(ticket):
                             send(type="command", id=ticket, tasks=[dict(enabled=True, order=1, name="workspace image",
                                  task_kind="script", script_path=program, wait_mode="process_name",
@@ -250,6 +260,75 @@ def run(exe, stall=False, worker=None):
     return evidence
 
 
+def replay_fixture(root, work, program, receipt, send, ack, terminal, require_idle, evidence):
+    # Never load the production input scripts. Only compare process creation timestamps.
+    gui = root / "gui"
+    gui.mkdir()
+    profile = work / "sample.json"
+    profile.write_text(json.dumps(dict(version=2, window=dict(process="HostWorker"),
+                                       steps=[dict(kind="annotated", xRel=0.5, yRel=0.5)])))
+    files = [profile, gui / "GuiReplay.ps1", gui / "GuiLocatorMath.cs", gui / "GuiTemplateMatch.cs"]
+    files[1].write_text("""param($Mode, $InputFile, $WorkspaceProcess, $WorkspaceStarted, $WorkspaceHost, $WorkspaceHostStarted)
+$ErrorActionPreference = 'Stop'
+$parent = Get-Process -Id $WorkspaceProcess
+$agent = Get-Process -Id $WorkspaceHost
+if ($parent.StartTime.ToUniversalTime().Ticks -ne [long]$WorkspaceStarted -or
+    $agent.StartTime.ToUniversalTime().Ticks -ne [long]$WorkspaceHostStarted) { exit 8 }
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'checked.txt'), "$WorkspaceProcess $WorkspaceHost")
+if ($Mode -eq 'template') {
+    [IO.File]::WriteAllText((Join-Path (Split-Path $InputFile) 'finish.flag'), 'ok')
+    exit 0
+}
+exit 7
+""")
+    for component in files[2:]:
+        component.write_text("// fixture")
+    digest = hashlib.sha256(b"".join(hashlib.sha256(path.read_bytes()).digest() for path in files)).hexdigest().upper()
+    for number, fingerprint in enumerate(("0" * 64, digest)):
+        cmd = f"0f000000002{number}"
+        step = dict(id="fixture", kind="gui_click", name="inert", enabled=True, delay_seconds=1,
+                    locator="annotated", profile_path=str(profile), workspace_replay_digest=fingerprint)
+        task = dict(task_kind="script", enabled=True, script_path=program, name="fixture parent", wait_mode="direct_process",
+                    timeout_minutes=1, close_game_on_script_exit=False, subtasks=[step])
+        send(type="command", id=cmd, tasks=[task, dict(task, subtasks=[])], shutdownAfterDone=False,
+             enableTimeoutScreenshot=False, enableLogErrorScreenshot=False, notifyOnTaskDone=False, notifyOnAllDone=False)
+        assert ack(cmd) is True
+        terminal(cmd, "failed", "error", timeout=25)
+        if not number:
+            assert not receipt.exists() and not (gui / "checked.txt").exists()
+            require_idle(cmd, "error")
+        else:
+            pid, _ = (gui / "checked.txt").read_text().split()
+            assert receipt.read_text().splitlines() == [pid]
+            assert subprocess.run(["pwsh", "-NoProfile", "-Command",
+                f"if (Get-Process -Id {int(pid)} -ErrorAction SilentlyContinue) {{exit 1}}"], timeout=10).returncode == 0
+    require_idle(cmd, "error")
+    receipt.unlink()
+    (gui / "checked.txt").unlink()
+    template = work / "sample.png"
+    template.write_bytes(b"fixture template")
+    profile.write_text(json.dumps(dict(version=2, window=dict(process="HostWorker"),
+                                       steps=[dict(kind="template", imageFile=template.name)] * 2)))
+    files.insert(1, template)
+    step.update(locator="template", workspace_replay_digest=hashlib.sha256(
+        b"".join(hashlib.sha256(path.read_bytes()).digest() for path in files)).hexdigest().upper())
+    for cmd, data in [("0f0000000022", b"changed template"), ("0f0000000023", b"fixture template")]:
+        template.write_bytes(data)
+        send(type="command", id=cmd, tasks=[task], shutdownAfterDone=False,
+             enableTimeoutScreenshot=False, enableLogErrorScreenshot=False, notifyOnTaskDone=False, notifyOnAllDone=False)
+        assert ack(cmd) is True
+        if data.startswith(b"changed"):
+            terminal(cmd, "failed", "error")
+            assert not receipt.exists()
+            require_idle(cmd, "error")
+        else:
+            terminal(cmd, "completed", "done", timeout=25)
+            assert receipt.read_text().splitlines() == [(gui / "checked.txt").read_text().split()[0]]
+    evidence["cases"].append({"case": "workspace_replay", "mismatch_blocked": True,
+                              "template_replacement_blocked": True, "inert_script_completed": True,
+                              "creation_times": True, "failure_stops_parent_and_queue": True})
+
+
 def stall_round(root, send, until, ack, evidence):
     cmd = "0f0000000051"
     def mcp(op, key="", text=""):
@@ -309,8 +388,9 @@ def main():
     parser.add_argument("evidence", type=Path)
     parser.add_argument("--stall",action="store_true")
     parser.add_argument("--worker", type=Path)
+    parser.add_argument("--replay", action="store_true")
     args = parser.parse_args()
-    result = run(args.agent.resolve(strict=True), args.stall, args.worker)
+    result = run(args.agent.resolve(strict=True), args.stall, args.worker, args.replay)
     with args.evidence.open("x", encoding="utf8") as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
         f.write("\n")

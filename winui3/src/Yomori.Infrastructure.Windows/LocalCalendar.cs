@@ -241,10 +241,12 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             {
                 if (child.Kind == SubtaskConfig.GuiClickKind)
                 {
-                    if (channel.Length != 0 || string.IsNullOrEmpty(child.Id) || children.Any(c => c.Id == child.Id) ||
-                        task.Subtasks.Count(s => s.Id == child.Id) != 1 || !_workspace.AllowReplay)
-                        throw new InvalidOperationException("回放只支持单独授权的本机脚本和唯一子任务。");
-                    var replay = DescribeReplay(item, child);
+                    if (string.IsNullOrEmpty(child.Id) || children.Any(c => c.Id == child.Id) ||
+                        task.Subtasks.Count(s => s.Id == child.Id) != 1 ||
+                        (channel.Length == 0 ? !_workspace.AllowReplay : !_workspace.AllowAgentReplay || generation == null ||
+                         task.WaitMode != WaitModes.DirectProcess || task.Subtasks.Count(s => s.Enabled) != 1))
+                        throw new InvalidOperationException("请核对回放授权和子任务。通道回放须代理在线、直接等待父程序退出且只启用一个回放子任务。");
+                    var replay = DescribeReplay(item, child, channel);
                     if (!_replays.Contains(replay)) throw new InvalidOperationException("请重新核对回放配置和父程序并授权。");
                     children.Add(new(child.Id, child.Name, child.ProfilePath, child.DelaySeconds, Locator: child.Locator, Fingerprint: replay.Digest));
                     continue;

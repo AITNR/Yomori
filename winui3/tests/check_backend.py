@@ -542,17 +542,30 @@ def local_dispatch_checks(task):
     import hmac
     key = os.urandom(32)
     encode = lambda data: base64.b64encode(data).decode("ascii")
+    # RdpConfig normalizes ports outside 23200..23999. Leave 23200 for its default listener.
+    import random
     with socket.socket() as reserve:
-        reserve.bind(("127.0.0.1", 0))
-        port = reserve.getsockname()[1]
+        for port in random.sample(range(23201, 24000), 32):
+            try:
+                reserve.bind(("127.0.0.1", port))
+                break
+            except OSError:
+                continue
+        else:
+            raise RuntimeError("No free workspace fixture port")
     (root / "agent.key").write_text(encode(key))
     (root / "agent-target.json").write_text(json.dumps(dict(Channel="test", Account="fixture", Session=42, Port=port)))
-    command.append("--allow-agent")
+    manifest = root / "config.json"
+    local_config = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    local_config.setdefault("rdp", {})["channels"] = [dict(id="test", enabled=True, host="127.0.0.1", user="fixture",
+        name="synthetic", desktop_width=1280, desktop_height=720, agent_port=port)]
+    manifest.write_text(json.dumps(local_config))
+    command.extend(["--allow-agent", "--allow-agent-replay"])
     boot(False)
     remote = local_edit("save-slot", Name=task, Channel="test")["ObjectId"]
     local_edit("wait-mode", Target=task, Name="process_name", Executable="HostWorker.exe", Enabled=True)
     prior = count()
-    for version in ("3.2.32", "3.2.33"):
+    for cycle, version in enumerate(("3.2.32", "3.2.33", "3.2.34", "3.2.34")):
         with socket.create_connection(("127.0.0.1", port), 10) as peer, peer.makefile("rb") as reader:
             def send(kind, ident="", **data):
                 peer.sendall((json.dumps(dict(type=kind, id=ident, **data)) + "\n").encode())
@@ -564,15 +577,51 @@ def local_dispatch_checks(task):
                  pid=os.getpid(), conditionalQueueTerminal=True)
             assert json.loads(reader.readline())["type"] == "hello_ok"
             until(lambda: call("snapshot")["Snapshot"]["AgentOnline"], bool)
-            if version == "3.2.32":
+            if cycle == 2:
+                local_edit("wait-mode", Target=task, Name="direct_process", Enabled=True)
+                local_edit("save-replay", Target=task, Name="review", Executable="plan.json", Seconds=1, Enabled=True, Destination=2)
+                view = call("snapshot")["Snapshot"]
+                assert view["Profile"]["Policy"]["AgentReplay"] and not view["Profile"]["Policy"]["Replay"]
+                child, = next(item for item in view["Tasks"] if item["Id"] == task)["Children"]
+                select = dict(Channel="test", Target=task, Revision=view["Revision"], Child=child["Id"])
+                call("preview-replay", **dict(select, Channel=""), error="denied")
+                local_edit("start", Target=remote, error="rejected")
+                with subprocess.Popen([str(client), workspace, "replay-requests"], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, encoding="utf8") as approver:
+                    def confirm(method, **fields):
+                        approver.stdin.write(json.dumps(dict(Method=method, **select, **fields)) + "\n")
+                        approver.stdin.flush()
+                        reply = json.loads(approver.stdout.readline())
+                        assert reply["Error"] is None, reply["Error"]
+                        return reply["Arguments"]
+                    offer = confirm("preview-replay")
+                    assert "fixture" in offer["Text"] and not offer["Approved"]
+                    assert confirm("grant-replay", Enabled=True, Instance=offer["Confirmation"])["Approved"]
+                    approver.stdin.close()
+                    approver.wait(10)
+                plan = scripts / "plan.json"
+                content = plan.read_bytes()
+                plan.write_bytes(content + b" ")
+                local_edit("start", Target=remote, error="rejected")
+                plan.write_bytes(content)
+            if cycle == 3:
+                assert not call("preview-replay", **select)["Arguments"]["Approved"]
+                local_edit("start", Target=remote, error="rejected")
+                print("PASS channel replay approval bound to target, profile contents and agent generation", flush=True)
+            elif version == "3.2.32":
                 local_edit("start", Target=remote, error="rejected")
             else:
                 run = local_edit("start", Target=remote)["Run"]
                 packet = json.loads(reader.readline())
                 assert packet["type"] == "command" and packet["id"] == run["CommandId"]
                 step, = packet["tasks"]
-                assert step["wait_mode"] == "process_name" and not step.get("wait_process_name")
-                assert Path(step["workspace_monitor_path"]) == scripts / "HostWorker.exe"
+                if cycle == 2:
+                    sub, = step["subtasks"]
+                    assert sub["kind"] == "gui_click" and sub["locator"] == "uia" and Path(sub["profile_path"]) == plan
+                    assert sub["workspace_replay_digest"][:12] in offer["Text"]
+                else:
+                    assert step["wait_mode"] == "process_name" and not step.get("wait_process_name")
+                    assert Path(step["workspace_monitor_path"]) == scripts / "HostWorker.exe"
                 send("ack", packet["id"], ok=False)
                 terminal = until(lambda: call("operation", Operation=run["Operation"])["Run"], lambda r: r["State"] != "running")
                 assert terminal["State"] == "failed" and count() == prior
@@ -598,6 +647,8 @@ try:
     assert subprocess.run(command + ["--allow-input"], timeout=12).returncode == 2
     assert subprocess.run(command + ["--allow-shots"], timeout=12).returncode == 2
     assert subprocess.run(command + ["--allow-replay"], timeout=12).returncode == 2
+    assert subprocess.run(command + ["--allow-agent-replay"], timeout=12).returncode == 2
+    assert subprocess.run(command + ["--allow-agent", "--allow-agent-replay", "--allow-mcp-write"], timeout=12).returncode == 2
     assert subprocess.run(command + ["--allow-local", "--allow-replay", "--allow-mcp-write"], timeout=12).returncode == 2
     assert subprocess.run(command + ["--allow-agent-repair"], timeout=12).returncode == 2
     assert subprocess.run(command + ["--allow-auto-connect"], timeout=12).returncode == 2

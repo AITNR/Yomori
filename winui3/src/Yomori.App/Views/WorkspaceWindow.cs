@@ -465,6 +465,7 @@ internal sealed partial class WorkspaceWindow : Window
         start.ArgumentList.Add("--tray");
         if (_allow.IsOn) start.ArgumentList.Add("--allow-local");
         if (_agent.IsOn) start.ArgumentList.Add("--allow-agent");
+        if (_agent.IsOn && _agentReplay.IsOn) start.ArgumentList.Add("--allow-agent-replay");
         if (_agent.IsOn && _shots.IsOn) start.ArgumentList.Add("--allow-shots");
         if (_agent.IsOn && _repairAccess.IsOn) start.ArgumentList.Add("--allow-agent-repair");
         if (_agent.IsOn && _finishAccess.IsOn) start.ArgumentList.Add("--allow-session-finish");
@@ -475,7 +476,7 @@ internal sealed partial class WorkspaceWindow : Window
         if (_manualAccess.IsOn) start.ArgumentList.Add("--allow-input");
         if (_desktop.IsOn) start.ArgumentList.Add("--allow-desktop");
         using var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动后端。");
-        _replayAccess.IsOn = _repairAccess.IsOn = _finishAccess.IsOn = _autoConnectAccess.IsOn = false;
+        _agentReplay.IsOn = _replayAccess.IsOn = _repairAccess.IsOn = _finishAccess.IsOn = _autoConnectAccess.IsOn = false;
         _allow.IsOn = _agent.IsOn = _graphics.IsOn = _desktop.IsOn = false;
         await RefreshAsync();
         _message.Text = View.Profile?.Policy?.HostPid == process.Id ? "已接入独立后端。" :

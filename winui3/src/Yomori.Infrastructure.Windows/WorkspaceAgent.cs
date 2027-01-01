@@ -165,6 +165,9 @@ public sealed partial class WorkspaceAgent : IDisposable
     }
     public bool MoveRelative(GraphicsTarget target, string generation, int dx, int dy) =>
         MotionGeneration(target) == generation && _server.SendRelativeMouse(dx, dy, expectedGeneration: generation);
+    internal bool CanReplay(string generation) => _workspace.AllowAgentReplay && SeparateSession &&
+        _server.Implementation == "rust" && Version.TryParse(_server.AgentVersion, out var version) &&
+        version >= new Version(3, 2, 34) && _server.IsCurrentGeneration(generation);
     public bool SupportsProcessMonitor(string generation) => _server.Implementation == "rust" &&
         Version.TryParse(_server.AgentVersion, out var version) && version >= new Version(3, 2, 33) &&
         _server.IsCurrentGeneration(generation);
@@ -198,6 +201,17 @@ public sealed partial class WorkspaceAgent : IDisposable
                 var children = new List<SubtaskConfig>();
                 foreach (var child in step.Children)
                 {
+                    if (child.Locator != null)
+                    {
+                        if (!CanReplay(generation) || step.WaitMode != WaitModes.DirectProcess || step.Children.Count() != 1)
+                            return new("failed", null, "通道回放授权或目标已改变，未派发。");
+                        using var files = new Workspace.ReplayFiles(_workspace, file, child.File, child.Locator);
+                        if (files.Digest != child.Fingerprint) return new("failed", null, "回放文件已改变，未派发。");
+                        children.Add(new SubtaskConfig { Id = child.Id, Kind = SubtaskConfig.GuiClickKind, Name = child.Name,
+                            DelaySeconds = child.DelaySeconds, Locator = child.Locator, ProfilePath = files.Profile,
+                            WorkspaceReplayDigest = files.Digest });
+                        continue;
+                    }
                     var sub = _workspace.ApprovedPath(_workspace.ProgramKey(child.File));
                     if (sub != child.File) return new("failed", null, "子任务身份已改变，未派发。");
                     children.Add(new SubtaskConfig { Id = child.Id, Kind = SubtaskConfig.ScriptKind, Name = child.Name,

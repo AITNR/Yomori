@@ -217,6 +217,7 @@ pub enum RunOutcome {
     StopAll,
     StallClaimed,
     CleanupUnconfirmed,
+    ReplayFailed,
     Handoff,
 }
 
@@ -1239,6 +1240,10 @@ impl Runner {
             let token = self.start_log_tail(task);
             let outcome = self.run_one_task(task, index as i32 + 1, total, token);
             self.stop_log_tail(token);
+            if outcome == RunOutcome::ReplayFailed {
+                self.state.lock().unwrap().session_finish = finish_mode::KEEP;
+                return self.finish(false, "工作区回放未完成，未启动后续任务，请核实父程序状态。");
+            }
             if outcome==RunOutcome::CleanupUnconfirmed {
                 self.state.lock().unwrap().session_finish=finish_mode::KEEP;
                 return self.finish(false,"画面卡死，未确认脚本退出；后续任务未启动，请先检查残留脚本。");
@@ -1338,7 +1343,24 @@ impl Runner {
         // If a prior item may leave an input producer, keep its job as identity evidence until empty.
         let may_remain=task.is_script() && (wait_mode::normalize(&task.wait_mode)==wait_mode::FIRE_AND_CONTINUE ||
             timeout_action::normalize(&task.timeout_action)==timeout_action::SKIP_AND_CONTINUE);
-        let job=if seconds.is_some() {
+        let workspace = std::env::args_os().any(|arg| arg == "--workspace-agent");
+        let replay = task.subtasks.iter().find(|s| s.enabled && (s.workspace_replay_digest.is_some() ||
+            (workspace && s.kind == "gui_click")));
+        let _pins = if let Some(step) = replay {
+            let gui = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("gui")));
+            let files = gui.as_deref().filter(|_| workspace).and_then(|d| crate::gui_replay::verify_workspace(step, d));
+            if !workspace || files.is_none() || !task.is_script() || step.kind != "gui_click" ||
+                !matches!(step.locator.as_str(), "annotated" | "template" | "uia") || seconds.is_some() ||
+                task.wait_mode != wait_mode::DIRECT_PROCESS || task.subtasks.iter().filter(|s| s.enabled).count() != 1 ||
+                task.script_path.contains('%') || !std::path::Path::new(&task.script_path).is_absolute() ||
+                task.workspace_monitor_keyword.is_some() || task.workspace_monitor_path.is_some() ||
+                !task.script_path.to_ascii_lowercase().ends_with(".exe") || !monitor::build(task).is_direct() {
+                self.mark_task_error("回放授权、组件或目标程序不匹配，未启动");
+                return RunOutcome::ReplayFailed;
+            }
+            files
+        } else { None };
+        let job=if seconds.is_some() || replay.is_some() {
             proc::StallJob::strict().map(Arc::new)
                 .map_err(|e|self.log(&format!("无法建立本项自动强停 Job，未启用卡死强停：{e}"))).ok()
         } else if may_remain && !self.config.stall_guards.is_empty() {
@@ -1346,6 +1368,11 @@ impl Runner {
                 .map_err(|e|self.log(&format!("无法建立本项进程归属，仅提醒：{e}"))).ok()
         } else { None };
         *self.stall.lock().unwrap()=crate::stall::Attempt::begin(index,total,seconds.unwrap_or(0));
+        if replay.is_some() && job.is_none() {
+            self.mark_task_error("无法建立回放进程记录，未启动");
+            return RunOutcome::ReplayFailed;
+        }
+        let replay_failed = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
         let mut leave_running=false;
         let close_games = task.uses_script_exit_cleanup();
@@ -1354,11 +1381,12 @@ impl Runner {
         let mut script_exited = false;
         let enter_lock=Arc::new(Mutex::new(()));
         let mut worker=None;
-        let outcome=self.run_one_task_core(task,index,total,log_token,&mut || {
+        let outcome=self.run_one_task_core(task,index,total,log_token,&mut |identity| {
             if task.subtasks.iter().any(|step|step.enabled) {
                 let start=self.stop.active_time();
                 let (runner,item,flag,owner)=(self.clone(),task.clone(),cancel.clone(),job.clone());
-                worker=Some(std::thread::spawn(move ||runner.run_subtasks(&item,index,start,&flag,owner.as_deref())));
+                let failed = replay_failed.clone();
+                worker=Some(std::thread::spawn(move ||runner.run_subtasks(&item,index,start,&flag,owner.as_deref(),identity,&failed)));
             }
         },game_tracker.as_mut(),&mut script_exited,job.as_deref(),&cancel,&enter_lock,&mut leave_running);
         if outcome!=RunOutcome::StallClaimed {
@@ -1400,7 +1428,14 @@ impl Runner {
             return if self.stop.is_stopped(){RunOutcome::StopRequested}else{RunOutcome::Continue};
         }
         if let Some(w)=worker {
-            if w.join().is_err() {self.log.trace("agent_subtask_panic",&self.config.command_id,index,1,0);}
+            if w.join().is_err() {
+                self.log.trace("agent_subtask_panic",&self.config.command_id,index,1,0);
+                replay_failed.store(true, Ordering::Release);
+            }
+        }
+        if replay.is_some() && replay_failed.load(Ordering::Acquire) {
+            self.mark_task_error("工作区回放失败，未继续队列");
+            return RunOutcome::ReplayFailed;
         }
         // Join the enter dispatch critical section before the next task can
         // start, even after ordinary completion without a stall guard.
@@ -1420,7 +1455,8 @@ impl Runner {
         if self.stop.is_stopped() { RunOutcome::StopRequested } else { outcome }
     }
 
-    fn run_subtasks(&self, task: &TaskSpec, task_index: i32, start: Instant, cancel: &AtomicBool, job:Option<&proc::StallJob>) {
+    fn run_subtasks(&self, task: &TaskSpec, task_index: i32, start: Instant, cancel: &AtomicBool, job:Option<&proc::StallJob>,
+                     identity:Option<(u32,u64,u64)>, failed:&AtomicBool) {
         let mut steps: Vec<_> = task.subtasks.iter().filter(|step| step.enabled).collect();
         steps.sort_by_key(|step| step.delay_seconds);
         let cancelled = || self.stop.is_stopped() || cancel.load(Ordering::Acquire);
@@ -1453,7 +1489,7 @@ impl Runner {
                 let mut report = |stage, code| self.log.trace(stage, &self.config.command_id, task_index,
                     i64::from(code), startup.elapsed().as_millis() as u64);
                 if cancelled(){return Err("已取消".into());}
-                let (mut child, _replay_errors) = start_subtask(step, &self.log, replay_id.as_deref(), job, &mut report)?;
+                let (mut child, _replay_errors) = start_subtask(step, &self.log, replay_id.as_deref(), job, identity, &mut report)?;
                 let launched = self.stop.active_time();
                 loop {
                     self.stop.wait_for_subtask(cancel);
@@ -1507,7 +1543,16 @@ impl Runner {
             }
             match result {
                 Ok(()) => self.report_subtask(&label, "已完成", start, false),
-                Err(error) => self.report_subtask(&label, &format!("失败：{error}"), start, true),
+                Err(error) => {
+                    self.report_subtask(&label, &format!("失败：{error}"), start, true);
+                    if step.workspace_replay_digest.is_some() {
+                        failed.store(true, Ordering::Release);
+                        if let Some(owner) = job {
+                            if owner.cleanup().is_err() { self.mark_task_error("回放父程序退出未确认"); }
+                        }
+                        return;
+                    }
+                }
             }
         }
     }
@@ -1523,11 +1568,11 @@ impl Runner {
     }
 
     fn run_one_task_core(&self, task: &TaskSpec, index: i32, total: i32, log_token: Option<u64>,
-                         started: &mut dyn FnMut(), mut game_tracker: Option<&mut ScriptGameTracker<'_>>,
+                         started: &mut dyn FnMut(Option<(u32,u64,u64)>), mut game_tracker: Option<&mut ScriptGameTracker<'_>>,
                          script_exited: &mut bool,job:Option<&proc::StallJob>,cancel:&Arc<AtomicBool>,
                          enter_lock:&Arc<Mutex<()>>,leave_running:&mut bool) -> RunOutcome {
         if task.is_wait() {
-            started();
+            started(None);
             return self.run_wait_task(task, index, total);
         }
 
@@ -1707,7 +1752,7 @@ impl Runner {
         if !track_ok_ap {
             if let Some(tracker) = game_tracker.as_deref_mut() { tracker.begin(pid); }
         }
-        started();
+        started(if task.subtasks.iter().any(|s| s.workspace_replay_digest.is_some()) { owner.replay_identity() } else { None });
         self.log.trace("script_spawn", &self.config.command_id, index, i64::from(pid), 0);
         let process_names = process_names_for(task, &script_path);
         self.track(owner, pid, process_names.clone(), &name);
@@ -1979,7 +2024,7 @@ impl Runner {
                             return self.finish_task_with_log(task, pid, &name, index, total, started, message, true);
                         };
                         self.log.trace("script_exit", &self.config.command_id, index, i64::from(code), self.stop.elapsed(started).as_millis() as u64);
-                        if (image.is_some() || scoped.is_some()) && code != 0 {
+                        if (image.is_some() || scoped.is_some() || task.subtasks.iter().any(|s| s.workspace_replay_digest.is_some())) && code != 0 {
                             let message = format!("工作区脚本异常退出，退出码：{code}");
                             self.mark_task_error(&message);
                             return self.finish_task_with_log(task, pid, &name, index, total, started, &message, true);
@@ -3137,7 +3182,7 @@ fn expand_path(text: &str) -> Option<String> {
 ///
 /// `.bat` / `.cmd` 必须经 `cmd /d /s /c`，`.py` 走 `python`：直接 CreateProcess 一个
 /// 批处理会以 ERROR_BAD_EXE_FORMAT 失败，而错误信息完全看不出是"该用 cmd 起"。
-fn start_subtask(step: &task::SubtaskSpec, log: &Arc<AgentLog>, replay_id: Option<&str>,job:Option<&proc::StallJob>,
+fn start_subtask(step: &task::SubtaskSpec, log: &Arc<AgentLog>, replay_id: Option<&str>,job:Option<&proc::StallJob>,identity:Option<(u32,u64,u64)>,
     report: &mut impl FnMut(&'static str, i32))
     -> Result<(ProcessOwner, Option<crate::gui_replay::ErrorCapture>), String> {
     if step.kind == "script" {
@@ -3180,6 +3225,12 @@ fn start_subtask(step: &task::SubtaskSpec, log: &Arc<AgentLog>, replay_id: Optio
         .arg(script).args(["-Mode", &step.locator, "-InputFile", &profile])
         .env("YOMORI_GUI_REPLAY_ID", id)
         .current_dir(dir).creation_flags(0x08000000).stderr(std::process::Stdio::piped());
+    if step.workspace_replay_digest.is_some() {
+        let (pid, start, host) = identity.ok_or("无法核实回放父程序创建时间")?;
+        if profile != step.profile_path || !job.is_some_and(|j| j.contains(pid)) { return Err("回放目标已改变".into()); }
+        command.arg("-WorkspaceProcess").arg(pid.to_string()).arg("-WorkspaceStarted").arg(start.to_string())
+            .arg("-WorkspaceHost").arg(std::process::id().to_string()).arg("-WorkspaceHostStarted").arg(host.to_string());
+    }
     let mut child=if let Some(job)=job{job.spawn(&mut command,0x08000000)}else{command.spawn()}
         .map_err(|error| {
             log.trace("agent_gui_replay_start_failed", id, 0, i64::from(error.raw_os_error().unwrap_or(-1)), 0);

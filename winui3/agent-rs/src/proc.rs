@@ -748,7 +748,20 @@ pub(crate) enum ProcessStatus {
     Unknown,
 }
 
+fn creation_ticks(handle: isize) -> Option<u64> {
+    let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
+    if unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) } == 0 { return None; }
+    created.checked_add(504911232000000000) // Windows FILETIME to DateTime UTC ticks
+}
+
 impl ProcessOwner {
+    pub(crate) fn replay_identity(&self) -> Option<(u32, u64, u64)> {
+        let raw = match self {
+            ProcessOwner::Child(child) => child.as_raw_handle(),
+            ProcessOwner::Opened { handle, .. } => handle.as_raw_handle(),
+        };
+        Some((self.pid(), creation_ticks(raw as isize)?, creation_ticks(-1)?))
+    }
     pub fn pid(&self) -> u32 {
         match self {
             ProcessOwner::Child(child) => child.id(),

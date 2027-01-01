@@ -27,7 +27,7 @@ public sealed partial class Workspace
         internal int Count { get; }
         internal ReplayFiles(Workspace workspace, string program, string file, string mode)
         {
-            if (!workspace.AllowReplay || mode is not ("annotated" or "template" or "uia")) throw new InvalidOperationException("未授权本机回放。");
+            if ((!workspace.AllowReplay && !workspace.AllowAgentReplay) || mode is not ("annotated" or "template" or "uia")) throw new InvalidOperationException("未授权回放或定位方式无效。");
             Profile = Path.Combine(workspace.Scripts, ReplayLeaf(file, ".json"));
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             long total = 0;
@@ -119,33 +119,50 @@ public sealed partial class Workspace
 
 public sealed partial class LocalCalendar
 {
-    private sealed record ReplayGrant(string Task, long Version, string Child, string Program, string File, string Mode, string Digest, int Count);
+    private sealed record ReplayGrant(string Task, long Version, string Child, string Program, string File, string Mode, string Digest, int Count, ReplayScope Scope);
+    private sealed record ReplayScope(string Channel, string? Generation, string? Version, string Target);
+    private ReplayScope ReplayTarget(string channel)
+    {
+        if (channel.Length == 0 && _workspace.AllowReplay && allowLocal) return new("", null, null, "本机");
+        if (channel.Length == 0 || !_workspace.AllowAgentReplay || _agents == null)
+            throw new InvalidOperationException("未授权该通道回放。");
+        var agent = _agents.Require(channel);
+        var target = config.Target(channel, ClientModes.DirectGpu);
+        var generation = agent.Check(channel);
+        if (target.InputLocked || config.AgentReadiness(agent) != "ready" || !agent.CanReplay(generation))
+            throw new InvalidOperationException("请确认输入未锁定，通道为独立本机会话且已连接 Rust 3.2.34 或更高版本的工作区代理。");
+        return new(channel, generation, config.Version, channel + " · " + agent.FinishTarget);
+    }
     private readonly HashSet<ReplayGrant> _replays = [];
     private (Guid Token, int Peer, long At, long Revision, ReplayGrant Grant)? _offer;
-    private ReplayGrant DescribeReplay(TaskDefinition item, SubtaskConfig child)
+    private ReplayGrant DescribeReplay(TaskDefinition item, SubtaskConfig child, string channel)
     {
         var program = _workspace.ApprovedPath(_workspace.ProgramKey(item.Task.ScriptPath));
         if (program != item.Task.ScriptPath) throw new InvalidOperationException("请重新核对本机父程序。");
         using var pinned = new Workspace.ReplayFiles(_workspace, program, child.ProfilePath, child.Locator);
-        return new(item.Id, item.Version, child.Id, program, child.ProfilePath, child.Locator, pinned.Digest, pinned.Count);
+        return new(item.Id, item.Version, child.Id, program, child.ProfilePath, child.Locator, pinned.Digest, pinned.Count, ReplayTarget(channel));
     }
     private long _replayRequest;
     public async Task<ArgumentView> ReplayAsync(Command c, int peer, Func<Action, Task> outsideGate)
     {
         var doc = Read();
-        if (doc.Revision != c.Revision || c.Channel != "") throw new InvalidOperationException("请重新选择本机父任务。");
+        if (doc.Revision != c.Revision || c.Channel == null) throw new InvalidOperationException("请重新选择队列和父任务。");
         var item = doc.Library.SingleOrDefault(t => t.Id == c.Target && !t.Archived && t.Task.IsScriptTask)
             ?? throw new InvalidOperationException("父任务已改变。");
-        item = ResolvePaths(doc, item, "");
+        item = ResolvePaths(doc, item, c.Channel);
         var child = item.Task.Subtasks.SingleOrDefault(s => s.Id == c.Child && s.Kind == SubtaskConfig.GuiClickKind)
             ?? throw new InvalidOperationException("回放子任务已改变。");
         var request = ++_replayRequest;
         if (c.Method == "grant-replay" && c.Enabled == false)
         {
             _offer = null;
-            _replays.RemoveWhere(g => g.Task == item.Id && g.Child == child.Id);
+            _replays.RemoveWhere(g => g.Task == item.Id && g.Child == child.Id && g.Scope.Channel == c.Channel);
             return new("", "", false);
         }
+        var scope = ReplayTarget(c.Channel);
+        if (c.Channel.Length != 0 && (item.Task.WaitMode != WaitModes.DirectProcess ||
+            !child.Enabled || item.Task.Subtasks.Count(s => s.Enabled) != 1))
+            throw new InvalidOperationException("通道回放仅支持直接等待父程序退出且只启用一个回放子任务。");
         var pending = _offer;
         if (pending?.Peer == peer) _offer = null;
         var program = _workspace.ApprovedPath(_workspace.ProgramKey(item.Task.ScriptPath));
@@ -156,10 +173,10 @@ public sealed partial class LocalCalendar
         try
         {
             await outsideGate(() => files = new Workspace.ReplayFiles(_workspace, program, file, mode));
-            if (files == null || request != _replayRequest || Revision != doc.Revision ||
+            if (files == null || request != _replayRequest || Revision != doc.Revision || ReplayTarget(c.Channel) != scope ||
                 _workspace.ApprovedPath(_workspace.ProgramKey(program)) != program)
                 throw new InvalidOperationException("回放请求或任务已改变，请重新检查。");
-            var grant = new ReplayGrant(item.Id, item.Version, child.Id, program, file, mode, files.Digest, files.Count);
+            var grant = new ReplayGrant(item.Id, item.Version, child.Id, program, file, mode, files.Digest, files.Count, scope);
             return ConfirmReplay(c, peer, doc.Revision, grant, pending);
         }
         finally { files?.Dispose(); }
@@ -179,9 +196,9 @@ public sealed partial class LocalCalendar
                 offer.Revision != revision || Environment.TickCount64 - offer.At >= 60000 || offer.Grant != grant)
                 throw new InvalidOperationException("回放文件、任务或授权已改变，请重新确认。");
             _offer = null;
-            _replays.RemoveWhere(g => g.Task == grant.Task && g.Child == grant.Child);
+            _replays.RemoveWhere(g => g.Task == grant.Task && g.Child == grant.Child && g.Scope.Channel == grant.Scope.Channel);
             _replays.Add(grant);
         }
-        return new(_workspace.ProgramKey(grant.Program), $"{grant.File} · {grant.Count} 步 · {grant.Digest[..12]}", _replays.Contains(grant), token);
+        return new(_workspace.ProgramKey(grant.Program), $"{grant.Scope.Target} · {grant.File} · {grant.Count} 步 · {grant.Digest[..12]}", _replays.Contains(grant), token);
     }
 }
