@@ -25,10 +25,23 @@ try {
         [void][IO.Directory]::CreateDirectory((Split-Path -Parent (Join-Path $source $name)))
         [IO.File]::WriteAllText((Join-Path $source $name), $name)
     }
+    $native = (Get-FileHash (Join-Path $source 'YomoriSkydive.dll')).Hash
+    $peer = (Get-FileHash (Join-Path $source 'yomori-skydive.exe')).Hash
+    Add-Type -OutputAssembly (Join-Path $source 'Yomori.dll') -TypeDefinition @"
+[assembly: System.Reflection.AssemblyMetadata("SkydiveNativeHash", "$native")]
+[assembly: System.Reflection.AssemblyMetadata("SkydivePeerHash", "$peer")]
+public class PayloadFixture { }
+"@
     Copy-Item -LiteralPath $source -Destination $install -Recurse
     Assert-Pair $true 'baseline'
     $nested = [IO.Directory]::CreateDirectory((Join-Path $install 'nested')).FullName
-    foreach ($name in ($sky + $backend + $watchdog)) {
+    # Identical files in both directories can still fail the runtime integrity check.
+    foreach ($name in 'YomoriSkydive.dll', 'yomori-skydive.exe') {
+        foreach ($dir in $source, $install) { [IO.File]::WriteAllText((Join-Path $dir $name), 'changed') }
+        Assert-Pair $false "metadata mismatch $name"
+        foreach ($dir in $source, $install) { [IO.File]::WriteAllText((Join-Path $dir $name), $name) }
+    }
+    foreach ($name in (@('Yomori.dll') + $sky + $backend + $watchdog)) {
         $file = Join-Path $install $name
         Remove-Item -LiteralPath $file
         Assert-Pair $false "missing $name"
@@ -42,7 +55,7 @@ try {
     Assert-Pair $true 'restored'
     [IO.File]::WriteAllText((Join-Path $nested 'WindowInputProbe.exe'), 'probe')
     Assert-Pair $false 'probe'
-    Write-Host 'PASS 84 install/portable payload checks'
+    Write-Host 'PASS 94 install/portable payload checks'
 } finally {
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }
