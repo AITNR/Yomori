@@ -544,7 +544,10 @@ def archive_checks(task, slot):
     archived = call("snapshot")["Snapshot"]
     assert not archived["Tasks"] and archived["Archived"] == [dict(Id=task, Name="replay fixture")]
     assert archived["Today"][0]["Queues"][0]["Tasks"] == [task]
-    local_edit("start", Target=slot, error="rejected")
+    blocked = local_edit("start", Target=slot, error="rejected")
+    check = call("preflight", Target=slot, Revision=archived["Revision"], Version=archived["Profile"]["Version"],
+                 Scope=archived["TodayKey"], error="stale")
+    assert "均已归档" in blocked["Error"]["Message"] == check["Error"]["Message"]
     local_edit("archive-task", Target=task, Enabled=True, error="rejected")
     write("archive-task", before["Revision"], Target=task, Enabled=False, error="revision")
     local_edit("undo", Target=op)
@@ -560,6 +563,44 @@ def archive_checks(task, slot):
         assert not check["Problem"] and check["Steps"] == steps, check
     assert not count()
     print("PASS archive, duplicate, stale, undo, preserved references and mixed queue restoration", flush=True)
+
+
+def disconnect_during_dispatch(remote, reader, send):
+    import threading
+    # Close an actual subscriber before ACK, then a second one at terminal delivery.
+    for phase in ("dispatch", "terminal"):
+        with subprocess.Popen([str(client), workspace, "watch"], stdout=subprocess.PIPE, encoding="utf8") as observer:
+            watchdog = threading.Timer(20, observer.kill)
+            watchdog.start()
+            try:
+                view = json.loads(observer.stdout.readline())
+                assert view["Active"] is None
+                op = uuid.uuid4().hex
+                run = write("start", view["Revision"], Target=remote, op=op)["Run"]
+                packet = json.loads(reader.readline())
+                ident = run["CommandId"]
+                assert packet["type"] == "command" and packet["id"] == ident
+                if phase == "dispatch":
+                    observer.kill()
+                    observer.wait(5)
+                send("ack", ident, ok=True)
+                if phase == "terminal":
+                    active = json.loads(observer.stdout.readline())["Active"]
+                    assert active["CommandId"] == ident
+                send("status", ident, agentUser="fixture", machine=socket.gethostname(), phase="done", terminalOutcome="completed")
+                if phase == "terminal":
+                    observer.kill()
+                    observer.wait(5)
+            finally:
+                watchdog.cancel()
+                if observer.poll() is None:
+                    observer.kill()
+        result = until(lambda: call("operation", Operation=op)["Run"], lambda r: r["State"] != "running")
+        assert result["State"] == "completed" and result["CommandId"] == ident, result
+        assert write("start", view["Revision"], Target=remote, op=op)["Run"] == result
+        history = [r for r in call("history")["History"] if r["Batch"] == run["Batch"]]
+        assert len(history) == 1 and history[0]["CommandId"] == ident
+        print("PASS observer exit at", phase, "single terminal record after retry", flush=True)
 
 
 def local_dispatch_checks(task):
@@ -603,6 +644,8 @@ def local_dispatch_checks(task):
                  pid=os.getpid(), conditionalQueueTerminal=True, **({} if cycle == 4 else dict(workspaceReplayV1=True)))
             assert json.loads(reader.readline())["type"] == "hello_ok"
             until(lambda: call("snapshot")["Snapshot"]["AgentOnline"], bool)
+            if cycle == 1:
+                disconnect_during_dispatch(remote, reader, send)
             if cycle == 2:
                 local_edit("wait-mode", Target=task, Name="direct_process", Enabled=True)
                 local_edit("save-replay", Target=task, Name="review", Executable="plan.json", Seconds=1, Enabled=True, Destination=2)
@@ -631,7 +674,8 @@ def local_dispatch_checks(task):
                 local_edit("start", Target=remote, error="rejected")
                 plan.write_bytes(content)
             if cycle in (4, 5):
-                call("preview-replay", **select, error="denied")
+                refusal = call("preview-replay", **select, error="invalid")
+                assert "工作区代理" in refusal["Error"]["Message"]
                 local_edit("start", Target=remote, error="rejected")
                 print("PASS rejected missing workspace replay capability or old agent before dispatch", flush=True)
             elif cycle == 3:

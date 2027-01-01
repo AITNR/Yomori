@@ -530,7 +530,8 @@ internal sealed partial class HostState : IDisposable
                         var replayView = await _calendar.ReplayAsync(c, peer, ReadReplayAsync);
                         return new(id, Position, Arguments: replayView);
                     }
-                    catch (InvalidOperationException error) { return Failure(id, "invalid", "replay", error.Message, "请重新检查回放文件。"); }
+                    catch (InvalidOperationException error) { return Failure(id, "invalid", "replay", error.Message, string.IsNullOrEmpty(c.Channel)
+                        ? "请重新检查回放文件。" : "请核对通道、工作区代理和回放文件后重新授权。"); }
                 case "read-arguments": case "grant-arguments":
                     try
                     {

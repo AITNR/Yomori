@@ -109,11 +109,13 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             scope, out var selected);
         if (error != null || selected == null) throw new InvalidOperationException(error ?? "时段无效。");
         var archived = doc.Library.Where(t => t.Archived).Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
-        var queues = selected.Queues.Where(q => q.Enabled && (channel == null || q.ChannelId == channel) &&
-            !OnlyArchived(q, archived)).ToList();
-        if (queues.Count == 0 ||
-            queues.Select(q => q.ChannelId).Distinct(StringComparer.OrdinalIgnoreCase).Count() != queues.Count)
-            throw new InvalidOperationException("请启用至少一条队列，核对重复通道。");
+        var queues = selected.Queues.Where(q => q.Enabled && (channel == null || q.ChannelId == channel)).ToList();
+        if (queues.Count == 0) throw new InvalidOperationException("请先启用所选时段的队列。");
+        if (queues.Select(q => q.ChannelId).Distinct(StringComparer.OrdinalIgnoreCase).Count() != queues.Count)
+            throw new InvalidOperationException("所选时段包含重复通道，请核对队列。");
+        queues.RemoveAll(q => OnlyArchived(q, archived));
+        if (queues.Count == 0)
+            throw new InvalidOperationException("所选队列中启用的任务均已归档，请恢复任务或添加可执行任务。");
         return (doc, today, selected, queues);
     }
     public QueueCheck[] Preflight(string slot, long revision, DateTimeOffset now, string? channel, string day)
