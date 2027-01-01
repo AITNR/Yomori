@@ -494,6 +494,31 @@ def sky_checks(imported):
     sky_config.write_text(json.dumps(preferences))
     command.append("--allow-graphics")
     boot(False, mcp="read")
+    tool, = (t for t in rpc("tools/list")["result"]["tools"] if t["name"] == "yomori_config")
+    assert tool["annotations"]["readOnlyHint"] and tool["inputSchema"]["properties"]["action"]["enum"] == ["get"]
+    summary = invoke("yomori_config", action="get", section="calendar")
+    revision = summary["revision"]
+    assert revision == call("snapshot")["Snapshot"]["Revision"]
+    assert set(summary) == {"section", "revision", "calendar_mode", "counts"}
+    query = dict(action="get", section="task_library")
+    page = invoke("yomori_config", **query, limit=1)
+    assert page["revision"] == revision and summary["counts"]["library"] >= 1
+    row, = page["tasks"]["items"]
+    assert set(row) == {"id", "archived", "version"}
+    assert invoke("yomori_config", **query, task_id=row["id"])["item"] == row
+    cursor = page["tasks"]["next_cursor"]
+    if summary["counts"]["library"] > 1:
+        assert cursor == "1"
+        assert invoke("yomori_config", **query, cursor=cursor, expected_revision=revision)["tasks"]["items"][0] != row
+    else:
+        assert cursor is None
+        cursor = "1"
+        assert not invoke("yomori_config", **query, cursor=cursor, expected_revision=revision)["tasks"]["items"]
+    assert invoke("yomori_config", True, **query, cursor=cursor, expected_revision=revision+1) == {"error": "stale"}
+    for invalid in (dict(query, cursor=cursor), dict(query, task_id=row["id"], limit=1), dict(query, section="channels"),
+                    dict(query, section="tasks"), dict(query, action="settings_update"), dict(query, path="hidden")):
+        assert rpc("tools/call", dict(name="yomori_config", arguments=invalid))["error"]["code"] == -32602
+    print("PASS redacted calendar and task library metadata, revision-bound pages and denied configuration writes", flush=True)
     header = "X-Yomori-Skydive-Client"
     caller = uuid.uuid4().hex
     def available_for(who):
@@ -1400,7 +1425,7 @@ try:
     rpc("ping", path="/mcp/?token=wrong", status=403)
     assert rpc("initialize", dict(protocolVersion="2025-03-26"))["result"]["protocolVersion"] == "2025-03-26"
     tools = {t["name"]: t for t in rpc("tools/list")["result"]["tools"]}
-    assert set(tools) == {"yomori_status", "yomori_tasks", "yomori_scripts"}
+    assert set(tools) == {"yomori_status", "yomori_tasks", "yomori_scripts", "yomori_config"}
     assert tools["yomori_tasks"]["inputSchema"]["properties"]["action"]["enum"] == ["list", "preview"]
     assert rpc("tools/call", dict(name="yomori_tasks", arguments=dict(action="stop", all_channels=True,
                batch_id=uuid.uuid4().hex)))["error"]["code"] == -32602

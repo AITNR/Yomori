@@ -41,6 +41,10 @@ internal sealed partial class HostState
             Tool("yomori_tasks", "按 day 与 rule 查看安排，preview 指定 slot_id。" + (write ?
             "preflight 对今天的 date 规则逐通道只读预检，需提供时段和预览的版本。启停队列需明确规则、通道、时段和请求 ID，并将预览的 revision 和 profile_version 原样传入 expected_revision 和 expected_profile。启动还需指定今天及 channel_id 或 all_channels。含断开或注销收尾的队列请在受信任前端启动。stop 指定 batch_id 和通道范围，只确认停止受理。" : ""),
             fields, !write, "action"),
+            Tool("yomori_config", "仅支持 get。calendar 返回工作区日历版本、开关和规则数量。task_library 按 task_id 查询或分页列出任务编号、归档状态和版本，不含名称、路径、参数与凭据。翻页请传入上一页的 revision 作为 expected_revision，过期后从首页重读。",
+                new { action = new { @enum = new[] { "get" } }, section = new { @enum = new[] { "calendar", "task_library" } },
+                    task_id = new { type = "string", minLength = 1, maxLength = 160 }, limit, cursor,
+                    expected_revision = new { type = "integer", minimum = 0 } }, true, "action", "section"),
             Tool("yomori_scripts", "分页读取工作区脚本目录或当前传输状态。",
                 new { action = new { @enum = new[] { "catalog", "inspect" } }, projectId = id, limit, cursor }, true, "action")];
         if (!sky) return tools;
@@ -128,6 +132,30 @@ internal sealed partial class HostState
                     runs = Page(runs.Select(r => Run(r, selected))) }, false);
             }
             var action = Field("action");
+            if (tool == "yomori_config")
+            {
+                if (action != "get") throw new ArgumentException();
+                var section = Field("section");
+                if (section == "calendar")
+                {
+                    Only("action", "section");
+                    var calendar = _calendar.Read();
+                    return (new { section, revision = calendar.Revision, calendar_mode = calendar.CalendarMode,
+                        counts = new { library = calendar.Library.Count, archived = calendar.Library.Count(t => t.Archived),
+                            daily_slots = calendar.Daily.Count, week_rules = calendar.Week.Count, day_rules = calendar.Days.Count } }, false);
+                }
+                Only("action", "section", "task_id", "cursor", "limit", "expected_revision");
+                var taskId = Field("task_id", 160);
+                if (section != "task_library" || taskId != null && (string.IsNullOrWhiteSpace(taskId) || Has("cursor") || Has("limit")) ||
+                    offset != 0 && !Has("expected_revision")) throw new ArgumentException();
+                var library = _calendar.Read();
+                if (Number("expected_revision", library.Revision) != library.Revision) return Fail("stale");
+                var rows = library.Library.Select(t => new { id = t.Id, archived = t.Archived, version = t.Version });
+                if (taskId == null) return (new { section, revision = library.Revision, tasks = Page(rows) }, false);
+                var item = rows.SingleOrDefault(t => t.id == taskId);
+                if (item == null) return Fail("unknown");
+                return (new { section, revision = library.Revision, task_id = taskId, item }, false);
+            }
             if (tool == "yomori_scripts")
             {
                 if (action == "inspect")
