@@ -23,6 +23,7 @@
     <Compile Include="../Yomori.App/Services/AgentKeyStore.cs" Link="Production/Services/AgentKeyStore.cs" />
     <Compile Include="../Yomori.App/Services/RawLogArchive.cs" Link="Production/Services/RawLogArchive.cs" />
     <Compile Include="../Yomori.App/Services/FrameTimings.cs" Link="Production/Services/FrameTimings.cs" />
+    <Compile Include="../Yomori.App/Services/DirectFrameLayout.cs" Link="Production/Services/DirectFrameLayout.cs" />
     <Compile Include="../Yomori.App/Services/WindowActivation.cs" Link="Production/Services/WindowActivation.cs" />
     <Compile Include="../Yomori.App/Services/McpInputBatch.cs" Link="Production/Services/McpInputBatch.cs" />
     <Compile Include="../Yomori.App/Models/MonitorSpec.cs" Link="Production/Models/MonitorSpec.cs" />

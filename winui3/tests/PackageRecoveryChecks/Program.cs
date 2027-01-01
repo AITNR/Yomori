@@ -9,6 +9,13 @@ using Yomori.Services;
 // No external download or launch. The fixture apphost is only read as a known PE file.
 if (Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted" ||
     Environment.GetEnvironmentVariable("RUNNER_TEMP") is not { } temp) return 2;
+var skyTarget = new { process_exe = "Sample.exe", visible = true, foreground = true, window_ref = new string('a', 32),
+    client_bounds = new[] { 10, 12, 650, 372 }, title = "private caption" };
+var visibleWindows = SkyWindowMetadata.Read(System.Text.Json.JsonSerializer.Serialize(new { windows = new[] {
+    skyTarget, skyTarget with { visible = false }, skyTarget with { window_ref = "invalid" },
+    skyTarget with { client_bounds = new[] { 0, 0, 9999, 100 } }, skyTarget with { process_exe = "../Sample.exe" } } })).ToArray();
+if (visibleWindows is not [{ Exe: "Sample.exe", Width: 640, Height: 360, Foreground: true }])
+    throw new InvalidDataException("sky foreground metadata");
 var hostProgress = new WorkspaceProgress(15000);
 var frameProgress = new WorkspaceProgress(20000);
 for (int second = 0; second <= 25; second++)

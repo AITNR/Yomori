@@ -154,19 +154,11 @@ internal sealed partial class WindowGpuCapture : IDisposable
         if (target.Luid == 0) await target.BindAsync(ct).ConfigureAwait(false);
         long listedAt = Environment.TickCount64;
         var reply = await QueryAsync(target, new McpCallFrame { Op = "fullscreen_inspect" }, ct).ConfigureAwait(false);
-        using var doc = JsonDocument.Parse(reply.Data);
         var rows = new List<CodexWindow>();
-        foreach (var item in doc.RootElement.GetProperty("windows").EnumerateArray())
+        foreach (var item in SkyWindowMetadata.Read(reply.Data))
         {
-            string? exe = CodexRpc.Text(item, "process_exe"), reference = CodexRpc.Text(item, "window_ref");
-            if (exe is not { Length: >= 5 and <= 255 } || !exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
-                exe.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || reference == null || !WindowActivation.Token(reference) ||
-                !item.GetProperty("visible").GetBoolean()) continue;
-            var r = item.GetProperty("client_bounds");
-            int w = checked(r[2].GetInt32() - r[0].GetInt32()), h = checked(r[3].GetInt32() - r[1].GetInt32());
-            if (!DirectFrameLayout.SupportsSize(w, h)) continue;
-            string state = item.GetProperty("foreground").GetBoolean() ? " · 前台" : "";
-            rows.Add(new(target, exe, reference, $"{rows.Count + 1}. {exe} · {w}×{h}{state}", listedAt, Foreground: state.Length != 0));
+            string state = item.Foreground ? " · 前台" : "";
+            rows.Add(new(target, item.Exe, item.Reference, $"{rows.Count + 1}. {item.Exe} · {item.Width}×{item.Height}{state}", listedAt, Foreground: item.Foreground));
         }
         return rows;
     }

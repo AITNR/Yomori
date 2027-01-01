@@ -293,6 +293,7 @@ try:
     assert subprocess.run(command + ["--allow-auto-connect", "--allow-agent"], timeout=12).returncode == 2
     assert subprocess.run(command + ["--allow-mcp-write"], timeout=12).returncode == 5
     boot(False, "read")
+    call("sky-inspect", Channel="test", Instance=str(uuid.uuid4()), Binding=str(uuid.uuid4()), Enabled=True, error="denied")
     rpc("ping", Authorization="Bearer missing", status=401)
     rpc("ping", Origin="https://example.invalid", status=403)
     rpc("ping", path="/mcp/?token=wrong", status=403)

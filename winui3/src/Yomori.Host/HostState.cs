@@ -280,7 +280,7 @@ internal sealed partial class HostState : IDisposable
             var c = request.Command;
             if (request.Epoch != Epoch) return Failure(id, "resync", "identity", "后端已重启。", "请重新读取快照。");
             if (ShuttingDown) return Failure(id, _autoClosing.HasValue ? "auto-exit" : "closing", "admission", "后端正在退出。", "请稍后重连。");
-            if (id == Guid.Empty || c == null || c.Gesture != null || (c.LogOptions != null && c.Method != "task-log") || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
+            if (id == Guid.Empty || c == null || c.Gesture != null || (c.ViewerWindow != null && c.Method != "sky-inspect") || (c.LogOptions != null && c.Method != "task-log") || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
                 (c.Endpoint != null) != (c.Method == "channel-target") || c.Endpoint?.Account?.Length > 128 || c.Endpoint?.Host?.Length > 160 ||
                 c.Channel?.Length > 64 || c.FromChannel?.Length > 64 || c.Scope?.Length > 10 || c.Version?.Length > 64 || c.Child?.Length > 64 ||
                 c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > (c.Method is "arguments" or "grant-arguments" ? 2048 : 120) || (c.FinishGeneration != null && c.Method != "queue-finish") || c.FinishGeneration?.Length > 180 || c.Executable?.Length > 180 || c.Time?.Length > 5)
@@ -290,6 +290,7 @@ internal sealed partial class HostState : IDisposable
             switch (c.Method)
             {
                 case "health": case "snapshot": return Project(id, c.Offset);
+                case "sky-inspect": return await InspectSkyAsync(id, c, peer, wait);
                 case "inspect-agent": return await InspectInstallationAsync(id, c, peer, wait);
                 case "repair-agent": return await RepairAgentAsync(id, c, peer);
                 case "preflight":

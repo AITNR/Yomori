@@ -52,6 +52,33 @@ internal sealed partial class WorkspaceDisplay : Window
         Content = root;
         AppWindow.Resize(target.Mode == "mstscax" ? new Windows.Graphics.SizeInt32(540, 220) : new Windows.Graphics.SizeInt32(1120, 760));
         Add(target);
+        if (!multi && target.Mode == "direct_gpu")
+        {
+            var inspect = new Button { Content = "检查 Skydive 目标" };
+            ToolTipService.SetToolTip(inspect, "只检查副会话前台程序和窗口尺寸，不共享画面或控制权。");
+            bar.Children.Add(inspect);
+            int focus = 0;
+            Activated += (_, args) => { if (args.WindowActivationState == WindowActivationState.Deactivated) focus++; };
+            inspect.Click += async (_, _) =>
+            {
+                var basis = focus;
+                inspect.IsEnabled = false;
+                try
+                {
+                    string text;
+                    try
+                    {
+                        var view = await _tiles[0].InspectSkyAsync(WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64());
+                        text = $"{view.Program} · {view.Width} × {view.Height}\n仅显示检查时的前台程序和客户区尺寸。未开启 AI 会话或授予控制权。";
+                    }
+                    catch (Exception error) { text = error is InvalidOperationException ? error.Message : "检查失败，请重新确认当前画面。"; }
+                    if (!_closed && focus == basis && root.XamlRoot != null)
+                        await new ContentDialog { XamlRoot = root.XamlRoot, Title = "Skydive 目标检查", Content = text, CloseButtonText = "关闭" }.ShowAsync();
+                }
+                catch (Exception error) { FailureLog.Write("workspace.sky-dialog", error, localOnly: true); }
+                finally { if (!_closed) inspect.IsEnabled = true; }
+            };
+        }
         if (allowInput && !multi && target.Mode is "mstscax_capture" or "embedded" or "direct_gpu")
             AttachManualControl(bar, root, _tiles[0]);
         Closed += (_, _) =>
